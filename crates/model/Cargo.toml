@@ -49,6 +49,11 @@ name = "qwen35_run"
 test = true
 
 [[example]]
+name = "ds4_prune"
+# Its argument tests run with the crate's; the tool itself opens no device.
+test = true
+
+[[example]]
 name = "qwen4exp_run"
 # Its tests (the analysis of `--divergence`) run with the crate's.
 test = true

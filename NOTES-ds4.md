@@ -286,3 +286,58 @@ claves en `/tmp/ds4-mapping-report.md`.
   sintético SplitMix64. `deepseek41_gpu` pasa 3/3 con `ARES_TEST_CUDA=1`:
   picks iguales a la referencia en prefill/decode; rel_l2 máximo 0.0676
   (umbral 0.1). Tests unitarios 42 + 6 de referencia CPU.
+
+
+## Fase 5.2: perfil inicial de expertos (2026-12-23)
+
+- `data/expert-profile-ds4.bin`: convertido del perfil crudo de Project Maya
+  (`/home/iris/src/project-maya/data/expert-profile-ds4.bin`, commit
+  `58ad9406b09306780e809c23f8ec70463f398b73`, MIT; 40x384 `u32` little-endian,
+  61 440 B, sha256 `44fb8ea94ba449b1eb2218e867453ff432613ac7fa285ba7087bd683296c97e2`)
+  al formato `ExpertProfile` de Ares (ARESHEAT v2): 61 492 B, 36 B cabecera +
+  61 440 B de `f32` + 16 B ChainHash; sha256
+  `c6e9260f946a54617f56df91ff6547b945151c31a74488c9fb1a91833edefb25`; 15 276
+  expertos con calor; clave `9f1b8f1e5e3e60c3445e4edd3546b39d` para la
+  geometría/cabecera de UD-IQ1_S (40 capas, 5120 embd, 129280 vocab, 1048576
+  contexto, 384 expertos/6 usados/ff 2304, 5 partes, 1043 tensores,
+  232 973 760 224 B de tensores, tipos por capa IQ1_S/IQ2_XXS según el GGUF).
+  La clave se comprobó con `ds4_profile key` sobre la cabecera real (sin
+  ejecutar el modelo); `install` y `convert` reproducen el archivo byte a byte.
+- `crates/model/src/deepseek41/profile.rs`: `from_maya`, `from_counts`,
+  `from_heat`, `maya_counts`, `TOKENS=2048`; `Reference::record_routes` y
+  `take_route_counts` para contar rutas de un corpus (inglés/alemán/código/shell)
+  igual que `tools/ds4/profile.py make` (peso igual por entrada, cada capa a
+  2048 tokens * top_k, mínimo 1). Crédito Maya en cabecera y
+  `THIRD-PARTY-NOTICES`.
+- `crates/model/examples/ds4_profile.rs`: `key`, `convert --maya`,
+  `count --ids/--text-file`, `install --profile`; `--dir` escribe bajo
+  `<fingerprint>.experts` en el directorio de perfiles.
+- Servidor: `profile_dir` compartido en `load/mod.rs`; la carga `deepseek41`
+  calcula la clave, lee `<fingerprint>.experts`, registra found/none/ignored y
+  pasa `ExpertProfile` en `DeepSeek41Options::profile`. `Placement` valida la
+  clave; `StorePlan` reparte slots VRAM/RAM con la calor; `Part::open` siembra
+  la calor y rellena primero VRAM y luego RAM (`FillOrder::Heat`, parada 60 s).
+  Interfaz `DeepSeek41::profile()` para tests.
+- Verificado sin GPU: `cargo fmt --all --check`; `cargo check -p ares-model
+  --all-targets` y `-p ares-server --all-targets`; clippy `-p ares-model
+  -p ares-server --all-targets -- -D warnings`; `cargo test -p ares-model --lib
+  deepseek41` (47 OK), `--test deepseek41` (7 OK), `-p ares-server --lib
+  load::deepseek41` (8 OK). Host checks con `NVCC=/tmp/opencode/fake-nvcc.sh
+  ARES_CUDA_ARCHS=75` por la carga concurrente; no se tocaron kernels CUDA.
+- No verificado / pendiente: no se ejecutó modelo real ni tests GPU; el runtime
+  mínimo aún no guarda/actualiza el perfil tras servir (no hay bucle de usage
+  para DS4); el servidor aún no pasa `--ram`/`--vram` a `DeepSeek41Options`
+  (presupuestos de tiers pendientes de Fase 4); el llenado desde perfil al
+  abrir puede tardar y no se midió; el perfil incluido es de UD-IQ1_S, otro
+  quant/modelo necesita `ds4_profile convert/count`.
+
+
+## Fase 5 integrada (2026-12-23)
+
+- `ds4_prune` + `--expert-prune` en runtime/servidor; perfil inicial
+  `data/expert-profile-ds4.bin` (convertido de Maya, MIT, 61 492 B) + example
+  `ds4_profile` y carga en servidor; caché de Engram dimensionada por `--ram`
+  (`--row-cache`); capas tardías exactas (cono `keep=2668`, anclas de
+  checkpoint).
+- 71 tests de `deepseek41`, 9 de carga del servidor y clippy en verde; sin GPU
+  ni modelo real en esta integración.

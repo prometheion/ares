@@ -3,7 +3,6 @@
 //! whose use then writes the profile; and what serving a miss costs on this
 //! machine.
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -16,7 +15,6 @@ use ares_model::qwen4exp::device::{ProfileFound, ProfileReport, Qwen4Exp, Qwen4G
 use ares_runtime::{Model, Runtime};
 
 use crate::load::LoadError;
-use crate::plan::LoadOptions;
 
 /// A text of German, English and code, about 700 tokens, that the model reads
 /// once at the start (see [`warm_up`]).
@@ -40,24 +38,6 @@ const CUT_LIMIT: Duration = Duration::from_secs(300);
 
 /// How often the warm-up and the measurement of the price of a step say how far they are.
 pub(super) const PROGRESS_EVERY: Duration = Duration::from_secs(10);
-
-/// Where the usage profiles of the experts are kept: in the directory of the
-/// prompt cache when `--cache` names one (a file of its own next to the
-/// stores, which take only directories), otherwise in the user's cache
-/// directory (`$XDG_CACHE_HOME/ares`, `~/.cache/ares`). `None` when the user
-/// has neither.
-pub(super) fn profile_dir(options: &LoadOptions) -> Option<PathBuf> {
-    if let Some(dir) = &options.cache {
-        return Some(dir.clone());
-    }
-    let xdg = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
-    let base = xdg.or_else(|| {
-        std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .map(|home| PathBuf::from(home).join(".cache"))
-    })?;
-    Some(base.join("ares"))
-}
 
 /// Fills the tiers of experts before the first request: from the usage profile
 /// when there is one for this model file ([`Qwen4Exp::serving`]); otherwise

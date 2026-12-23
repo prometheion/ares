@@ -8,7 +8,8 @@ use ares_gguf::Gguf;
 use ares_gpu::{Cuda, Gpu, MAX_BATCH};
 use ares_runtime::expert_store::ExpertProfile;
 use ares_runtime::{
-    DeviceContext, Durable, FarPages, LinkSpec, Model, ModelError, PrefixCache, Split,
+    DeviceContext, Durable, FLOOR_PLACES, FarPages, LinkSpec, Model, ModelError, PrefixCache,
+    Split, SsdConfig, executor_ram,
 };
 use ares_state::PageLayout;
 use ares_tokenizer::{ChatOptions, Tokenizer};
@@ -22,10 +23,11 @@ use crate::deepseek41::runtime::engram;
 use crate::deepseek41::runtime::frame::LAYER_STAGE_BYTES;
 use crate::deepseek41::runtime::load::{LayoutPlan, plan_layout};
 use crate::deepseek41::runtime::part::Part;
-use crate::deepseek41::runtime::placement::{self, Placement};
+use crate::deepseek41::runtime::placement::{self, Placement, RamReservations};
 use crate::deepseek41::runtime::select;
 use crate::deepseek41::runtime::state::{self, DeviceCheckpointLayout};
 use crate::deepseek41::weights::Weights;
+use crate::mixture::{PruneSetup, prune_mask_bytes};
 use crate::pipeline::model::text_half;
 
 /// What the caller sets when opening a minimal `deepseek41` model.
@@ -36,15 +38,26 @@ pub struct DeepSeek41Options {
     pub max_rows: u32,
     /// The most sequence slots the part reserves state for.
     pub max_slots: u32,
-    /// Bytes of the Engram row cache, within [`DeepSeek41Options::ram_bytes`]
-    /// when that limit is given.
+    /// The explicit cap on the Engram row cache, in bytes: the cache is sized
+    /// to the hole `--ram` leaves after the executor, the model's pinned
+    /// staging, K/V in RAM, the prompt cache's floor and the expert tier's
+    /// floor, never above this cap. 0 disables the cache.
     pub row_cache: usize,
     /// Bytes of VRAM for the routed experts' slots; `None` keeps every routed
     /// expert in VRAM.
     pub vram_bytes: Option<u64>,
-    /// The `--ram` limit of the model's page-locked host memory: the step's
-    /// staging, the Engram row cache and the RAM tier of experts share it.
+    /// The full `--ram` limit of the engine, when one is named. The model
+    /// reserves the executor, K/V in RAM, the prompt cache's floor and SSD
+    /// transit out of it before planning the row cache and expert tiers.
     pub ram_bytes: Option<u64>,
+    /// K/V and sequence state of the context kept in host RAM, outside VRAM:
+    /// reserved before the Engram row cache. The minimal runtime keeps every
+    /// page in VRAM, so this is 0 today.
+    pub sequence_ram: u64,
+    /// Whether the prompt cache has a level on SSD (`--cache`): the plan
+    /// reserves its floor pages and checkpoint transit buffers inside
+    /// [`DeepSeek41Options::ram_bytes`].
+    pub cache_on_ssd: bool,
     /// A recorded expert usage profile to seed the tiers and the plan.
     pub profile: Option<ExpertProfile>,
     /// Reserved for the page planner; the minimal runtime keeps all pages in
@@ -52,6 +65,9 @@ pub struct DeepSeek41Options {
     pub near_pages: Option<u32>,
     /// The most wanted rows; 0 takes [`DeepSeek41Options::max_rows`].
     pub logit_rows: u32,
+    /// Pruning of picks whose expert only the file holds, and for
+    /// [`ares_gpu::PruneRule::Similar`] the table of similar experts.
+    pub expert_prune: Option<PruneSetup>,
 }
 
 impl Default for DeepSeek41Options {
@@ -62,9 +78,12 @@ impl Default for DeepSeek41Options {
             row_cache: 16 << 20,
             vram_bytes: None,
             ram_bytes: None,
+            sequence_ram: 0,
+            cache_on_ssd: false,
             profile: None,
             near_pages: None,
             logit_rows: 0,
+            expert_prune: None,
         }
     }
 }
@@ -92,6 +111,7 @@ pub struct DeepSeek41<B: Gpu = Cuda> {
     text: ModelText,
     rows: Arc<HostTable>,
     pinned_ram: u64,
+    row_cache_report: Arc<engram::RowCacheReport>,
     marker: PhantomData<B>,
 }
 
@@ -120,6 +140,49 @@ fn declared_checkpoint(config: &Config, layout: &LayoutPlan) -> Result<Declared,
     })
 }
 
+/// What `--ram` reserves before the model's pinned staging, Engram row cache
+/// and expert tier: the executor's step buffers, K/V kept in RAM, and the
+/// prompt cache's floor (checkpoints, plus pages and checkpoint transit when
+/// `--cache` uses the SSD level).
+fn ram_reservations(
+    config: &Config,
+    declared: &Declared,
+    opts: &DeepSeek41Options,
+) -> Result<RamReservations, OpenError> {
+    let logit_rows = if opts.logit_rows == 0 {
+        opts.max_rows
+    } else {
+        opts.logit_rows.min(opts.max_rows).max(1)
+    };
+    let executor =
+        executor_ram(1, opts.max_rows, opts.max_slots, logit_rows, config.n_vocab as u32, 0, 0);
+    let checkpoints = declared
+        .checkpoint
+        .checked_mul(u64::from(FLOOR_PLACES))
+        .ok_or_else(|| OpenError::Choice("the prompt cache's checkpoint floor overflows".into()))?;
+    let durable = opts.cache_on_ssd.then(|| {
+        crate::pipeline::model::durable(
+            std::slice::from_ref(declared),
+            ares_gpu::ENTRY_CELLS,
+            Vec::new,
+        )
+    });
+    let durable = durable.flatten();
+    let (ssd_pages, transit) = match &durable {
+        Some(durable) => (SsdConfig::floor_pages(durable), SsdConfig::transit_ram(durable)),
+        None => (0, 0),
+    };
+    let prompt_cache = checkpoints
+        .checked_add(ssd_pages)
+        .ok_or_else(|| OpenError::Choice("the prompt cache's RAM floor overflows".into()))?;
+    Ok(RamReservations {
+        executor,
+        sequence: opts.sequence_ram,
+        prompt_cache,
+        prompt_cache_transit: transit,
+    })
+}
+
 impl<B: Gpu> DeepSeek41<B> {
     /// Reads `gguf`, checks the options and plans the device layout and the
     /// expert tiers. No device is touched until [`Model::open`].
@@ -140,6 +203,9 @@ impl<B: Gpu> DeepSeek41<B> {
         }
         if opts.max_slots == 0 {
             return Err(OpenError::Choice("max_slots is 0".into()));
+        }
+        if let Some(setup) = &opts.expert_prune {
+            crate::deepseek41::prune::validate_setup(&config, setup).map_err(OpenError::Choice)?;
         }
         let longest = u32::try_from(config.n_ctx)
             .ok()
@@ -172,15 +238,25 @@ impl<B: Gpu> DeepSeek41<B> {
         let engram_base = engram::most_bytes(config.engram.as_ref(), 0, max_rows);
         let store_control =
             placement::store_pinned_control_bytes(config.n_layer, config.experts.count);
+        let prune_mask = if opts.expert_prune.is_some() {
+            prune_mask_bytes(config.n_layer, config.experts.count)
+        } else {
+            0
+        };
         let fixed_pinned = staging
             .checked_add(engram_base)
             .and_then(|bytes| bytes.checked_add(store_control))
+            .and_then(|bytes| bytes.checked_add(prune_mask))
             .ok_or_else(|| {
                 OpenError::Choice("the model's pinned staging overflows 64 bits".into())
             })?;
         let block = placement::file_block(&gguf);
-        let placement = Placement::new(&gguf, &config, &layout, &opts, block, fixed_pinned)?;
+        let reserved = ram_reservations(&config, &declared, &opts)?;
+        let placement =
+            Placement::new_with(&gguf, &config, &layout, &opts, block, fixed_pinned, reserved)?;
         let pinned_ram = placement.pinned_ram();
+        let report = Arc::new(engram::RowCacheReport::new());
+        report.prepare(placement.row_cache, placement.row_cache_requested);
         let mut opts = opts;
         opts.row_cache = placement.row_cache;
         let text = ModelText::new(name.into(), context, tokenizer, config.n_embd as u32);
@@ -195,6 +271,7 @@ impl<B: Gpu> DeepSeek41<B> {
             text,
             rows,
             pinned_ram,
+            row_cache_report: report,
             marker: PhantomData,
         })
     }
@@ -232,9 +309,21 @@ impl<B: Gpu> DeepSeek41<B> {
         &self.placement
     }
 
+    /// What the Engram row cache was planned for and how much it actually
+    /// holds: the explicit cap, the `--ram` room, allocation failures and
+    /// pressure shrinks.
+    pub fn row_cache_report(&self) -> engram::RowCacheSnapshot {
+        self.row_cache_report.snapshot()
+    }
+
     /// The configuration read from the file.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The expert usage profile the model started from, when one was given.
+    pub fn profile(&self) -> Option<&ExpertProfile> {
+        self.opts.profile.as_ref()
     }
 }
 
@@ -338,6 +427,7 @@ impl Model for DeepSeek41<Cuda> {
             &self.opts,
             self.context,
             &self.rows,
+            &self.row_cache_report,
             &mut cx,
         )?;
         if part.checkpoint_bytes != self.declared.checkpoint {

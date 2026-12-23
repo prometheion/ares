@@ -497,6 +497,15 @@ impl<B: Gpu> DeviceWeights<B> {
         Ok(Self { plan: plan.clone(), dense })
     }
 
+    /// Reads `len` floats of the dense arena at `at` back to the host.
+    pub fn read_f32(&self, at: u64, len: usize) -> Result<Vec<f32>, ModelError> {
+        let mut bytes = vec![0u8; len * 4];
+        self.dense
+            .read(at, &mut bytes)
+            .map_err(|e| ModelError::Invalid(format!("reading dense weights at {at}: {e}")))?;
+        Ok(bytes.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)).collect())
+    }
+
     /// Address of the dense tensor at `at`.
     pub fn dense_at(&self, at: u64) -> DevicePtr {
         self.dense.ptr(at)

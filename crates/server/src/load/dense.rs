@@ -470,6 +470,12 @@ impl Asked {
                 "--expert-prune does nothing for this model: it has no mixture of experts",
             ));
         }
+        if options.row_cache.is_some() {
+            return Err(refuse(format!(
+                "--row-cache: a {} model has no row table read from the file to cache",
+                A::NAME
+            )));
+        }
         // An architecture whose layers read or write the residual stream their own way runs on
         // one device or split by layers (`DenseArchitecture::TENSOR_SPLIT`); a tensor split
         // and its shares of the attention heads are refused by its name before a device is

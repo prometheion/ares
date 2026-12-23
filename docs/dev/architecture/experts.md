@@ -375,7 +375,9 @@ asked for, because it changes the output.
 - *The table of similar experts* (`ExpertNeighbours`, `<fingerprint>.near` beside the usage
   profile; made by `qwen4exp_prune calibrate` and `near`, `crates/model/examples/qwen4exp_prune`).
   What matters is how near a stand-in's output is to the pick's on the rows the router sends to
-  that pick.
+  that pick. DeepSeek-V4.1's minimal runtime applies the same rules on the host after its
+  `sqrt(softplus)` router, with `ds4_prune calibrate` and `near`
+  (`crates/model/examples/ds4_prune`); its table keeps the same format and key.
 
   <details>
   <summary>How the table is measured</summary>

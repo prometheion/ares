@@ -19,6 +19,8 @@
 
 mod ops;
 
+use std::sync::Mutex;
+
 use crate::deepseek41::config::{Config, Engram};
 use crate::deepseek41::error::{Error, Result};
 use crate::deepseek41::weights::{Matrix, Weights};
@@ -139,6 +141,26 @@ impl Window {
     }
 }
 
+/// One token's input to a layer's routed experts and the router's picks
+/// there, as the reference ran them: what the `ds4_prune` example calibrates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerCapture {
+    /// The layer.
+    pub layer: usize,
+    /// The layer's feed-forward input, `n_embd` values.
+    pub input: Vec<f32>,
+    /// The router's picked experts, strongest first.
+    pub ids: Vec<u32>,
+    /// Their weights, scaled by `expert_weights_scale`.
+    pub weights: Vec<f32>,
+}
+
+/// The router's selection of one layer for one row.
+struct Routed {
+    ids: Vec<u32>,
+    weights: Vec<f32>,
+}
+
 /// The forward pass of a model.
 #[derive(Debug)]
 pub struct Reference<'a, 'g> {
@@ -148,6 +170,7 @@ pub struct Reference<'a, 'g> {
     keep_residual: bool,
     freqs_window: Vec<f64>,
     freqs_comp: Vec<f64>,
+    routes: Option<Mutex<Vec<Vec<u64>>>>,
 }
 
 impl<'a, 'g> Reference<'a, 'g> {
@@ -172,7 +195,15 @@ impl<'a, 'g> Reference<'a, 'g> {
             f64::from(s.beta_fast),
             f64::from(s.beta_slow),
         );
-        Self { config, weights, threads, keep_residual: true, freqs_window, freqs_comp }
+        Self {
+            config,
+            weights,
+            threads,
+            keep_residual: true,
+            freqs_window,
+            freqs_comp,
+            routes: None,
+        }
     }
 
     /// Uses `threads` threads for the large multiplications and the heads.
@@ -185,6 +216,26 @@ impl<'a, 'g> Reference<'a, 'g> {
     pub fn keep_residual(mut self, keep: bool) -> Self {
         self.keep_residual = keep;
         self
+    }
+
+    /// Counts the routed experts picked in every layer, starting from zero;
+    /// the counts are taken and reset by [`Reference::take_route_counts`].
+    pub fn record_routes(mut self, on: bool) -> Self {
+        self.routes = on
+            .then(|| Mutex::new(vec![vec![0u64; self.config.experts.count]; self.config.n_layer]));
+        self
+    }
+
+    /// The routed expert counts since the last call, one row per layer and
+    /// expert, and resets them; `None` when routing is not recorded.
+    pub fn take_route_counts(&self) -> Option<Vec<Vec<u64>>> {
+        let routes = self.routes.as_ref()?;
+        let mut counts = routes.lock().unwrap_or_else(|error| error.into_inner());
+        let out = counts.clone();
+        for row in counts.iter_mut() {
+            row.fill(0);
+        }
+        Some(out)
     }
 
     /// The configuration.
@@ -255,6 +306,35 @@ impl<'a, 'g> Reference<'a, 'g> {
     ) -> Result<Window> {
         let mut copy = state.clone();
         self.forward(&mut copy, tokens, logits)
+    }
+
+    /// Runs `tokens` from `state` as [`Reference::forward`] does, updating the
+    /// state, and returns for every token the input and routing of every
+    /// layer's routed experts. The output tokens are part of the state's
+    /// progression; only the captures are returned.
+    pub fn capture(
+        &self,
+        state: &mut SequenceState,
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<LayerCapture>>> {
+        let c = self.config;
+        if tokens.is_empty() {
+            return Err(Error::NoTokens);
+        }
+        if let Some(&token) = tokens.iter().find(|&&t| t as usize >= c.n_vocab) {
+            return Err(Error::Token { token, n_vocab: c.n_vocab });
+        }
+        let end = state.position + tokens.len();
+        if end > c.n_ctx {
+            return Err(Error::Context { end, limit: c.n_ctx });
+        }
+        let mut out = Vec::with_capacity(tokens.len());
+        for &token in tokens {
+            let mut layers = Vec::with_capacity(c.n_layer);
+            self.step_token_with(state, token, &mut [], Some(&mut layers))?;
+            out.push(layers);
+        }
+        Ok(out)
     }
 
     /// Runs one layer on rows of the residual streams `residual` (`T * wide`
@@ -365,6 +445,16 @@ impl<'a, 'g> Reference<'a, 'g> {
         token: u32,
         residuals: &mut [Vec<f32>],
     ) -> Result<Vec<f32>> {
+        self.step_token_with(state, token, residuals, None)
+    }
+
+    fn step_token_with(
+        &self,
+        state: &mut SequenceState,
+        token: u32,
+        residuals: &mut [Vec<f32>],
+        mut capture: Option<&mut Vec<LayerCapture>>,
+    ) -> Result<Vec<f32>> {
         let c = self.config;
         let hc = c.hyper_connection.count;
         let n = c.n_embd;
@@ -427,7 +517,16 @@ impl<'a, 'g> Reference<'a, 'g> {
                 &c.hyper_connection,
             );
             let x_ffn = rms_row(&hc_pre(&h, &a_pre, n, hc), &lw.ffn_norm, c.rms_eps);
-            let moe_out = self.moe(layer, &x_ffn);
+            let routed = self.route(layer, &x_ffn);
+            if let Some(cap) = capture.as_deref_mut() {
+                cap.push(LayerCapture {
+                    layer,
+                    input: x_ffn.clone(),
+                    ids: routed.ids.clone(),
+                    weights: routed.weights.clone(),
+                });
+            }
+            let moe_out = self.moe_routed(layer, &x_ffn, &routed);
             h = hc_post(&moe_out, &res, &f_post, &f_comb, n, hc);
             pre = f_pre;
 
@@ -807,11 +906,10 @@ impl<'a, 'g> Reference<'a, 'g> {
         Ok(matmul(self.threads, &lw.output_b, &joined, 1))
     }
 
-    fn moe(&self, layer: usize, x: &[f32]) -> Vec<f32> {
+    fn route(&self, layer: usize, x: &[f32]) -> Routed {
         let c = self.config;
         let e = &c.experts;
         let lw = &self.weights.layers[layer];
-        let n = c.n_embd;
         let logits = matmul(self.threads, &lw.router, x, 1);
         let mut scores = vec![0.0f32; e.count];
         for (i, &logit) in logits.iter().enumerate() {
@@ -821,15 +919,34 @@ impl<'a, 'g> Reference<'a, 'g> {
         let mut order: Vec<usize> = (0..e.count).collect();
         order.sort_by(|&i, &j| biased[j].total_cmp(&biased[i]).then(i.cmp(&j)));
         let picked = &order[..e.used];
+        if let Some(routes) = &self.routes {
+            let mut counts = routes.lock().unwrap_or_else(|error| error.into_inner());
+            for &expert in picked {
+                counts[layer][expert] += 1;
+            }
+        }
         let sum: f64 = picked.iter().map(|&i| f64::from(scores[i])).sum();
+        let ids: Vec<u32> = picked.iter().map(|&i| i as u32).collect();
         let weights: Vec<f32> = picked
             .iter()
             .map(|&i| (f64::from(scores[i]) / (sum + 1e-20) * f64::from(e.weights_scale)) as f32)
             .collect();
+        Routed { ids, weights }
+    }
 
+    fn moe(&self, layer: usize, x: &[f32]) -> Vec<f32> {
+        let routed = self.route(layer, x);
+        self.moe_routed(layer, x, &routed)
+    }
+
+    fn moe_routed(&self, layer: usize, x: &[f32], routed: &Routed) -> Vec<f32> {
+        let c = self.config;
+        let n = c.n_embd;
+        let lw = &self.weights.layers[layer];
         let lim_routed = c.swiglu_clamp_exp[layer];
         let mut y = vec![0.0f32; n];
-        for (&id, &weight) in picked.iter().zip(&weights) {
+        for (&id, &weight) in routed.ids.iter().zip(&routed.weights) {
+            let id = id as usize;
             let gate_w = lw.gate_exps.expert(id);
             let up_w = lw.up_exps.expert(id);
             let down_w = lw.down_exps.expert(id);

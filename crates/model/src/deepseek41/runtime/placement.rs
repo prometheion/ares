@@ -11,11 +11,14 @@
 //! `IQ2_XXS/IQ2_XXS/IQ2_XXS`); the layout is built per layer from the file's
 //! own tensor types and widths.
 //!
-//! `--ram` is one limit for the model's page-locked memory. The plan puts
-//! the step staging and Engram reader buffers first, then the Engram row
-//! cache up to what was requested and the limit still leaves, and gives the
-//! rest to the expert tier in RAM, up to what its experts can use. The
-//! layout's 4 KiB piece rounding is reserved in the same accounting.
+//! `--ram` is one limit for the engine's memory. The plan puts what the
+//! engine needs to run first (the executor's step buffers, the model's pinned
+//! staging, the K/V kept in RAM and the prompt cache's floor and SSD
+//! transit), then the RAM tier of experts' floor, then the Engram row cache
+//! up to its explicit cap and the hole that is left, and gives the rest to
+//! the RAM tier of experts, up to what its experts can use. The layout's
+//! 4 KiB piece rounding is reserved in the same accounting, and the chosen
+//! row cache never makes the plan exceed the limit.
 
 use ares_gguf::Gguf;
 use ares_gpu::{ExpertShape, FarExpert};
@@ -45,6 +48,184 @@ const LAYOUT_PAGE: u64 = 4096;
 /// already unlinked after opening, or a path that is gone).
 const FALLBACK_BLOCK: usize = 4096;
 
+/// Host RAM the model must leave for users beside its own pinned staging,
+/// the row cache and the RAM tier of experts. The executor needs its step
+/// record, image stage and read-back buffers; a context kept partly in RAM
+/// needs its K/V; the prompt cache keeps a floor and, with its level on SSD,
+/// ordinary transit buffers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RamReservations {
+    /// Step record, image stage and read-back buffers of the executor.
+    pub executor: u64,
+    /// K/V and sequence state of the context kept in host RAM.
+    pub sequence: u64,
+    /// The prompt cache's floor in RAM (its checkpoint places and, with
+    /// `--cache`, the pages state passes through).
+    pub prompt_cache: u64,
+    /// Ordinary memory the prompt cache's SSD level keeps for checkpoints in
+    /// transit, outside the page-locked books but inside `--ram`.
+    pub prompt_cache_transit: u64,
+}
+
+impl RamReservations {
+    /// All reserved bytes, or `None` on overflow.
+    pub fn total(&self) -> Option<u64> {
+        self.executor
+            .checked_add(self.sequence)?
+            .checked_add(self.prompt_cache)?
+            .checked_add(self.prompt_cache_transit)
+    }
+}
+
+/// The inputs of the Engram row cache's share of `--ram`, before any memory
+/// is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RamShares {
+    /// The `--ram` limit for the whole engine, or `None` when none is named.
+    pub limit: Option<u64>,
+    /// Pinned staging, Engram reader buffers and store tables outside the
+    /// tier and the row cache.
+    pub fixed_pinned: u64,
+    /// What `--ram` must leave for the executor, K/V in RAM and prompt cache.
+    pub reserved: RamReservations,
+    /// The expert RAM tier's floor (at least [`RAM_SLOTS_PER_LAYER`] slots a
+    /// layer plus its staging).
+    pub tier_floor: u64,
+    /// All the expert RAM tier can use when every expert could fit.
+    pub tier_useful: u64,
+    /// The most bytes the Engram row cache may use: the explicit cap.
+    pub row_cache_requested: usize,
+}
+
+/// The split of `--ram` between the Engram row cache and the expert tier in
+/// RAM, and the row cache's explicit cap and room for the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RamChoice {
+    pub row_cache: usize,
+    pub row_cache_requested: usize,
+    /// Bytes `--ram` leaves for the row cache above the tier's floor and
+    /// layout rounding; `None` without a limit.
+    pub row_cache_room: Option<u64>,
+    pub tier_bytes: u64,
+    pub tier_reserved: u64,
+    pub pinned: u64,
+}
+
+/// Splits a `--ram` left after the model's fixed pinned memory and the
+/// reservations in `shares` between the Engram row cache and the expert RAM
+/// tier. The row cache is sized with the real hole the limit leaves, never
+/// above its explicit cap and never making the plan exceed the limit.
+pub fn plan_ram(shares: RamShares) -> Result<RamChoice, OpenError> {
+    let requested = u64::try_from(shares.row_cache_requested)
+        .map_err(|_| OpenError::Choice("the Engram row cache does not fit in memory".into()))?;
+    let tier_useful = shares.tier_useful.max(shares.tier_floor);
+    match shares.limit {
+        Some(limit) => {
+            let reserved = shares
+                .reserved
+                .total()
+                .ok_or_else(|| OpenError::Choice("the RAM reservations overflow 64 bits".into()))?;
+            let committed = shares
+                .fixed_pinned
+                .checked_add(reserved)
+                .ok_or_else(|| OpenError::Choice("the pinned RAM plan overflows 64 bits".into()))?;
+            let avail = limit.checked_sub(committed).ok_or_else(|| {
+                OpenError::Choice(format!(
+                    "--ram {limit} bytes leaves no room for the Engram row cache and the expert \
+                     tier: {committed} bytes come first ({} bytes of pinned staging and tables, \
+                     {} bytes of executor buffers, {} bytes of K/V in RAM, {} bytes of \
+                     prompt-cache floor and {} bytes of SSD transit)",
+                    shares.fixed_pinned,
+                    shares.reserved.executor,
+                    shares.reserved.sequence,
+                    shares.reserved.prompt_cache,
+                    shares.reserved.prompt_cache_transit,
+                ))
+            })?;
+            let max_overhead = layout_overhead_bound(avail);
+            let need_min = shares
+                .tier_floor
+                .checked_add(max_overhead)
+                .ok_or_else(|| OpenError::Choice("--ram needs overflow 64 bits".into()))?;
+            if avail < need_min {
+                return Err(OpenError::Choice(format!(
+                    "--ram {limit} bytes leaves {avail} bytes for the Engram row cache and the \
+                     expert tier after {committed} bytes committed first ({} bytes of pinned \
+                     staging and tables, {} bytes of executor buffers, {} bytes of K/V in RAM, \
+                     {} bytes of prompt-cache floor and {} bytes of SSD transit); the expert \
+                     tier needs at least {} bytes for {RAM_SLOTS_PER_LAYER} slots a layer plus \
+                     at most {max_overhead} bytes of layout rounding ({need_min} bytes), and the \
+                     Engram row cache has no room",
+                    shares.fixed_pinned,
+                    shares.reserved.executor,
+                    shares.reserved.sequence,
+                    shares.reserved.prompt_cache,
+                    shares.reserved.prompt_cache_transit,
+                    shares.tier_floor,
+                )));
+            }
+            let room = avail - need_min;
+            let cache = requested.min(room);
+            let tier_space = avail - cache;
+            let overhead = layout_overhead_bound(tier_space);
+            let tier = tier_space.saturating_sub(overhead).min(tier_useful);
+            if tier < shares.tier_floor {
+                return Err(OpenError::Choice(format!(
+                    "--ram {limit} bytes leaves {tier} bytes for the RAM tier of experts after \
+                     the {cache} bytes of row cache and layout rounding; {} bytes are needed for \
+                     {RAM_SLOTS_PER_LAYER} slots a layer",
+                    shares.tier_floor,
+                )));
+            }
+            let tier_reserved = tier
+                .checked_add(layout_overhead_bound(tier))
+                .ok_or_else(|| OpenError::Choice("the RAM tier reservation overflows".into()))?;
+            let pinned = shares
+                .fixed_pinned
+                .checked_add(cache)
+                .and_then(|bytes| bytes.checked_add(tier_reserved))
+                .ok_or_else(|| OpenError::Choice("the pinned RAM plan overflows 64 bits".into()))?;
+            if pinned.saturating_add(reserved) > limit {
+                return Err(OpenError::Choice(format!(
+                    "the pinned RAM plan of {pinned} bytes plus {reserved} bytes reserved for \
+                     the executor, K/V and prompt cache does not fit the --ram limit of {limit} \
+                     bytes"
+                )));
+            }
+            let cache = usize::try_from(cache).map_err(|_| {
+                OpenError::Choice("the Engram row cache does not fit in memory".into())
+            })?;
+            Ok(RamChoice {
+                row_cache: cache,
+                row_cache_requested: shares.row_cache_requested,
+                row_cache_room: Some(room),
+                tier_bytes: tier,
+                tier_reserved,
+                pinned,
+            })
+        }
+        None => {
+            let tier = shares.tier_floor;
+            let tier_reserved = tier
+                .checked_add(layout_overhead_bound(tier))
+                .ok_or_else(|| OpenError::Choice("the RAM tier reservation overflows".into()))?;
+            let pinned = shares
+                .fixed_pinned
+                .checked_add(requested)
+                .and_then(|bytes| bytes.checked_add(tier_reserved))
+                .ok_or_else(|| OpenError::Choice("the pinned RAM plan overflows 64 bits".into()))?;
+            Ok(RamChoice {
+                row_cache: shares.row_cache_requested,
+                row_cache_requested: shares.row_cache_requested,
+                row_cache_room: None,
+                tier_bytes: tier,
+                tier_reserved,
+                pinned,
+            })
+        }
+    }
+}
+
 /// The slot layout and tier budgets of the routed experts of every layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placement {
@@ -64,6 +245,11 @@ pub struct Placement {
     pub ram_reserved_bytes: u64,
     /// Bytes of the Engram row cache after `--ram` is applied.
     pub row_cache: usize,
+    /// The explicit cap the row cache was asked for before `--ram` clamped it.
+    pub row_cache_requested: usize,
+    /// Bytes `--ram` leaves for the row cache above the tier's floor and
+    /// layout rounding; `None` without a limit.
+    pub row_cache_room: Option<u64>,
     /// The `--ram` limit this plan was made for, if one was given.
     pub ram_limit: Option<u64>,
     /// Page-locked bytes of the step staging, Engram reader buffers and expert
@@ -71,6 +257,9 @@ pub struct Placement {
     pub fixed_pinned: u64,
     /// The read block size of the model files the plan used.
     pub block: usize,
+    /// What `--ram` had to leave for the executor, K/V in RAM and prompt
+    /// cache before the row cache and the expert tier.
+    pub reserved: RamReservations,
     /// The key of the expert usage profile for this model file and shape.
     pub profile_key: ProfileKey,
 }
@@ -87,6 +276,21 @@ impl Placement {
         block: usize,
         fixed_pinned: u64,
     ) -> Result<Self, OpenError> {
+        Self::new_with(gguf, config, layout, opts, block, fixed_pinned, RamReservations::default())
+    }
+
+    /// [`Placement::new`] with the `--ram` reservations the engine needs
+    /// before the model's own fixed staging, row cache and expert tier.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with(
+        gguf: &Gguf,
+        config: &Config,
+        layout: &LayoutPlan,
+        opts: &DeepSeek41Options,
+        block: usize,
+        fixed_pinned: u64,
+        reserved: RamReservations,
+    ) -> Result<Self, OpenError> {
         let shapes: Vec<ExpertShape> =
             layout.layers.iter().map(|layer| layer.expert_shape).collect();
         let key = profile_key(gguf, config, &shapes);
@@ -98,20 +302,23 @@ impl Placement {
                     .into(),
             ));
         }
-        Self::plan(
+        let row_cache = if config.engram.is_some() { opts.row_cache } else { 0 };
+        Self::plan_with(
             &shapes,
             config.experts.count,
             config.experts.used,
             opts.vram_bytes,
             opts.ram_bytes,
-            opts.row_cache as u64,
+            row_cache,
             block,
             fixed_pinned,
+            reserved,
             key,
         )
     }
 
-    /// Plans the tiers of `shapes` without a GGUF file.
+    /// Plans the tiers of `shapes` without a GGUF file, with the full `--ram`
+    /// limit and no reservations outside the model.
     #[allow(clippy::too_many_arguments)]
     pub fn plan(
         shapes: &[ExpertShape],
@@ -122,6 +329,37 @@ impl Placement {
         row_cache: u64,
         block: usize,
         fixed_pinned: u64,
+        profile_key: ProfileKey,
+    ) -> Result<Self, OpenError> {
+        let requested = usize::try_from(row_cache)
+            .map_err(|_| OpenError::Choice("the Engram row cache does not fit in memory".into()))?;
+        Self::plan_with(
+            shapes,
+            n_experts,
+            used,
+            vram,
+            ram,
+            requested,
+            block,
+            fixed_pinned,
+            RamReservations::default(),
+            profile_key,
+        )
+    }
+
+    /// Plans the tiers of `shapes` with the `--ram` reservations outside the
+    /// model and the explicit row-cache cap `row_cache`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_with(
+        shapes: &[ExpertShape],
+        n_experts: usize,
+        used: usize,
+        vram: Option<u64>,
+        ram: Option<u64>,
+        row_cache: usize,
+        block: usize,
+        fixed_pinned: u64,
+        reserved: RamReservations,
         profile_key: ProfileKey,
     ) -> Result<Self, OpenError> {
         if shapes.is_empty() || n_experts == 0 || used == 0 || used > n_experts {
@@ -201,59 +439,21 @@ impl Placement {
                 .ok_or_else(|| OpenError::Choice("RAM tier need overflows".into()))?;
         }
         let useful_ram = useful_ram.max(min_ram);
-
-        let (row_cache, ram_tier_bytes, ram_limit) = match ram {
-            Some(limit) => {
-                let avail = limit.checked_sub(fixed_pinned).ok_or_else(|| {
-                    OpenError::Choice(format!(
-                        "--ram {limit} bytes is less than the {fixed_pinned} bytes of page-locked \
-                         staging, Engram reader buffers and expert store tables the model needs \
-                         before a tier or the row cache"
-                    ))
-                })?;
-                let max_overhead = layout_overhead_bound(avail);
-                let need_min = min_ram
-                    .checked_add(max_overhead)
-                    .ok_or_else(|| OpenError::Choice("--ram needs overflow 64 bits".into()))?;
-                if avail < need_min {
-                    return Err(OpenError::Choice(format!(
-                        "--ram {limit} bytes leaves {avail} bytes after {fixed_pinned} bytes of \
-                         pinned staging and tables; the expert tiers need at least {min_ram} bytes \
-                         for {RAM_SLOTS_PER_LAYER} slots a layer plus {max_overhead} bytes of layout \
-                         rounding ({need_min} bytes), and the Engram row cache has no room"
-                    )));
-                }
-                let cache_budget = avail - need_min;
-                let cache = row_cache.min(cache_budget);
-                let tier_space = avail - cache;
-                let overhead = layout_overhead_bound(tier_space);
-                let tier = tier_space.saturating_sub(overhead).min(useful_ram);
-                if tier < min_ram {
-                    return Err(OpenError::Choice(format!(
-                        "--ram {limit} bytes leaves {tier} bytes for the RAM tier of experts after \
-                         the {cache} bytes of row cache and layout rounding; {min_ram} bytes are \
-                         needed for {RAM_SLOTS_PER_LAYER} slots a layer"
-                    )));
-                }
-                let cache = usize::try_from(cache).map_err(|_| {
-                    OpenError::Choice("the Engram row cache does not fit in memory".into())
-                })?;
-                (cache, tier, Some(limit))
-            }
-            None => {
-                let cache = usize::try_from(row_cache).map_err(|_| {
-                    OpenError::Choice("the Engram row cache does not fit in memory".into())
-                })?;
-                (cache, min_ram, None)
-            }
-        };
-        let ram_reserved_bytes = ram_tier_bytes
-            .checked_add(layout_overhead_bound(ram_tier_bytes))
-            .ok_or_else(|| OpenError::Choice("RAM tier reservation overflows".into()))?;
-        let pinned = fixed_pinned
-            .checked_add(row_cache as u64)
-            .and_then(|bytes| bytes.checked_add(ram_reserved_bytes))
-            .ok_or_else(|| OpenError::Choice("the pinned RAM plan overflows".into()))?;
+        let choice = plan_ram(RamShares {
+            limit: ram,
+            fixed_pinned,
+            reserved,
+            tier_floor: min_ram,
+            tier_useful: useful_ram,
+            row_cache_requested: row_cache,
+        })?;
+        let ram_tier_bytes = choice.tier_bytes;
+        let ram_reserved_bytes = choice.tier_reserved;
+        let ram_limit = ram;
+        let row_cache = choice.row_cache;
+        let row_cache_requested = choice.row_cache_requested;
+        let row_cache_room = choice.row_cache_room;
+        let pinned = choice.pinned;
         if let Some(limit) = ram_limit
             && pinned > limit
         {
@@ -270,9 +470,12 @@ impl Placement {
             ram_tier_bytes,
             ram_reserved_bytes,
             row_cache,
+            row_cache_requested,
+            row_cache_room,
             ram_limit,
             fixed_pinned,
             block,
+            reserved,
             profile_key,
         })
     }
@@ -463,8 +666,11 @@ mod tests {
     use crate::deepseek41::runtime::test_support::small_gguf_file;
     use crate::deepseek41::weights::Weights;
     use ares_core::GgmlType;
-    use ares_runtime::expert_store::{ExpertProfile, ExpertStore, HostRegion, StorePlan};
+    use ares_runtime::expert_store::{
+        ExpertProfile, ExpertStore, FillOrder, FillPace, FillTier, HostRegion, StorePlan,
+    };
     use ares_runtime::testing::HostSlots;
+    use ares_weights::ExpertHeat;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
@@ -721,5 +927,333 @@ mod tests {
         let placement =
             Placement::new(&gguf, &config, &layout, &opts, file_block(&gguf), 0).unwrap();
         assert_eq!(placement.profile_key, key);
+    }
+
+    #[test]
+    fn a_profile_steers_the_vram_and_ram_slots_and_the_fill_order() {
+        let (gguf, _keep) = TempGguf::new(4, false);
+        let config = Config::from_gguf(&gguf).unwrap();
+        let weights = Weights::load(&gguf, &config).unwrap();
+        let layout = plan_layout(&config, &weights).unwrap();
+        drop(weights);
+        let shapes: Vec<ExpertShape> = layout.layers.iter().map(|l| l.expert_shape).collect();
+        let key = profile_key(&gguf, &config, &shapes);
+        // Layer 0 routes to its two floor experts almost always; the other
+        // layers route flatly.
+        let mut profile = ExpertProfile::new(key);
+        profile.layer_mut(0).fill(1.0);
+        profile.layer_mut(0)[0] = 1000.0;
+        profile.layer_mut(0)[1] = 1000.0;
+        for layer in 1..4 {
+            profile.layer_mut(layer).fill(1.0);
+        }
+
+        let slot = shapes[0].slot_bytes().unwrap();
+        let floor = Placement::vram_floor_bytes(&shapes, config.experts.used).unwrap();
+        let vram = floor + 4 * slot;
+        let block = file_block(&gguf);
+        let stride = ram_slot_stride(&shapes[0], block).unwrap();
+        let ram_limit = 11 * stride + (16 << 10);
+        let placement = Placement::plan(
+            &shapes,
+            4,
+            config.experts.used,
+            Some(vram),
+            Some(ram_limit),
+            0,
+            block,
+            0,
+            key,
+        )
+        .unwrap();
+        assert!(placement.ram_tier_bytes >= 8 * stride, "{}", placement.ram_tier_bytes);
+        let map = expert_map(&gguf, config.n_layer).unwrap();
+        let reader = ares_io::Reader::open_gguf(&gguf, ares_io::Config::default()).unwrap();
+        let plan_with = |selected: Option<&ExpertProfile>| {
+            let heat = selected.map(|profile| {
+                let mut heat = ExpertHeat::new(4, 4, StoreConfig::HEAT_DECAY);
+                for layer in 0..4 {
+                    heat.layer_mut(layer).copy_from_slice(profile.layer(layer));
+                }
+                heat
+            });
+            StorePlan::new(
+                placement.store_config(),
+                &map,
+                &reader,
+                &placement.layers,
+                heat.as_ref(),
+            )
+            .unwrap()
+        };
+        let profiled = plan_with(Some(&profile));
+        let flat = plan_with(None);
+        let vram_slots = |plan: &StorePlan| (0..4).map(|l| plan.slots(l).0).collect::<Vec<_>>();
+        let ram_slots = |plan: &StorePlan| (0..4).map(|l| plan.slots(l).1).collect::<Vec<_>>();
+        assert_eq!(vram_slots(&profiled).iter().sum::<usize>(), 12);
+        assert_eq!(vram_slots(&flat), [3, 3, 3, 3]);
+        assert_ne!(vram_slots(&profiled), vram_slots(&flat));
+        assert!(
+            profiled.slots(0).0 < flat.slots(0).0,
+            "the peaked layer gives up VRAM slots: {:?}",
+            vram_slots(&profiled)
+        );
+        assert!(
+            ram_slots(&profiled).iter().all(|&slots| slots >= RAM_SLOTS_PER_LAYER),
+            "every layer keeps its RAM floor: {:?}",
+            ram_slots(&profiled)
+        );
+        assert_eq!(
+            ram_slots(&profiled).iter().sum::<usize>(),
+            ram_slots(&flat).iter().sum::<usize>()
+        );
+
+        let pools = profiled.device_pools(0);
+        let device = HostSlots::new(&pools, profiled.n_layers(), profiled.n_experts() as u32);
+        let region = HostRegion::unpinned(profiled.ram_bytes(), profiled.block());
+        let mut store = ExpertStore::new(profiled, map, reader, vec![device], region).unwrap();
+        for layer in 0..4 {
+            store.set_heat(layer, profile.layer(layer));
+        }
+        assert_eq!(store.heat().layer(0)[0], 1000.0);
+        let mut fill = store.plan_fill(&[0, 1, 2, 3], FillOrder::Heat);
+        let todo = fill.todo();
+        assert!(
+            todo.iter().any(|(layer, expert, tier)| {
+                *layer == 0 && *expert == 0 && *tier == FillTier::Vram
+            }),
+            "the hot expert comes into VRAM"
+        );
+        assert!(
+            todo.iter().any(|(layer, expert, tier)| {
+                *layer == 0 && *expert == 1 && *tier == FillTier::Vram
+            }),
+            "both hot experts come into VRAM"
+        );
+        assert!(
+            todo.iter().any(|(layer, _expert, tier)| *layer == 0 && *tier == FillTier::Ram),
+            "the next experts of the layer go to the RAM tier"
+        );
+        let mut seen_ram = false;
+        for (_, _, tier) in &todo {
+            if *tier == FillTier::Ram {
+                seen_ram = true;
+            } else {
+                assert!(!seen_ram, "VRAM slots are filled before the RAM tier");
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            store.advance_fill(&mut fill, FillPace::START).unwrap();
+            store.device_mut(0).run(usize::MAX);
+            store.poll().unwrap();
+            if fill.is_done() && store.is_quiet() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the fill did not finish");
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        assert!(store.in_vram(0, 0) && store.in_vram(0, 1));
+        assert!(store.in_ram(0, 2) && store.in_ram(0, 3));
+        assert_eq!(store.held(0), (2, 2));
+    }
+
+    #[test]
+    fn row_cache_is_sized_from_the_ram_hole_after_reserved_memory() {
+        let limit = 50u64 << 30;
+        let fixed = 200u64 << 20;
+        let reserved = RamReservations {
+            executor: 64 << 20,
+            sequence: 170 << 20,
+            prompt_cache: 12 << 20,
+            prompt_cache_transit: 4 << 20,
+        };
+        let tier_floor = 600u64 << 20;
+        let tier_useful = 80u64 << 30;
+        let requested = 2usize << 30;
+        let choice = plan_ram(RamShares {
+            limit: Some(limit),
+            fixed_pinned: fixed,
+            reserved,
+            tier_floor,
+            tier_useful,
+            row_cache_requested: requested,
+        })
+        .unwrap();
+        let reserved_total = reserved.total().unwrap();
+        let avail = limit - fixed - reserved_total;
+        let room = avail - tier_floor - layout_overhead_bound(avail);
+        let tier_space = avail - requested as u64;
+        let tier = tier_space.saturating_sub(layout_overhead_bound(tier_space)).min(tier_useful);
+        assert_eq!(choice.row_cache, requested);
+        assert_eq!(choice.row_cache_requested, requested);
+        assert_eq!(choice.row_cache_room, Some(room));
+        assert_eq!(choice.tier_bytes, tier);
+        assert_eq!(choice.tier_reserved, tier + layout_overhead_bound(tier));
+        assert_eq!(choice.pinned, fixed + requested as u64 + choice.tier_reserved);
+        assert!(choice.pinned + reserved_total <= limit);
+        assert!(choice.tier_bytes >= tier_floor);
+    }
+
+    #[test]
+    fn row_cache_is_cut_to_the_hole_and_never_exceeds_ram() {
+        let limit = 2u64 << 30;
+        let fixed = 128u64 << 20;
+        let reserved = RamReservations {
+            executor: 32 << 20,
+            sequence: 170 << 20,
+            prompt_cache: 10 << 20,
+            prompt_cache_transit: 2 << 20,
+        };
+        let tier_floor = 500u64 << 20;
+        let choice = plan_ram(RamShares {
+            limit: Some(limit),
+            fixed_pinned: fixed,
+            reserved,
+            tier_floor,
+            tier_useful: 10u64 << 30,
+            row_cache_requested: 2 << 30,
+        })
+        .unwrap();
+        let reserved_total = reserved.total().unwrap();
+        let avail = limit - fixed - reserved_total;
+        let room = avail - tier_floor - layout_overhead_bound(avail);
+        assert!(room < 2u64 << 30);
+        assert_eq!(choice.row_cache, room as usize);
+        assert_eq!(choice.row_cache_room, Some(room));
+        assert!(choice.row_cache < choice.row_cache_requested);
+        let tier_space = avail - choice.row_cache as u64;
+        assert_eq!(
+            choice.tier_bytes,
+            tier_space.saturating_sub(layout_overhead_bound(tier_space)).min(10 << 30)
+        );
+        assert!(choice.pinned + reserved_total <= limit);
+        assert!(choice.tier_bytes >= tier_floor);
+    }
+
+    #[test]
+    fn zero_row_cache_request_keeps_room_for_the_tier() {
+        let fixed = 128u64 << 20;
+        let reserved = RamReservations { executor: 32 << 20, ..Default::default() };
+        let tier_floor = 500u64 << 20;
+        let tier_useful = 4u64 << 30;
+        let limit = fixed + reserved.total().unwrap() + tier_floor + (2u64 << 30);
+        let choice = plan_ram(RamShares {
+            limit: Some(limit),
+            fixed_pinned: fixed,
+            reserved,
+            tier_floor,
+            tier_useful,
+            row_cache_requested: 0,
+        })
+        .unwrap();
+        assert_eq!(choice.row_cache, 0);
+        assert_eq!(
+            choice.row_cache_room,
+            Some(
+                limit
+                    - fixed
+                    - reserved.total().unwrap()
+                    - tier_floor
+                    - layout_overhead_bound(limit - fixed - reserved.total().unwrap())
+            )
+        );
+        assert!(choice.tier_bytes >= tier_floor);
+        assert!(choice.pinned + reserved.total().unwrap() <= limit);
+    }
+
+    #[test]
+    fn without_ram_the_row_cache_keeps_its_cap_and_the_tier_its_floor() {
+        let fixed = 100u64 << 20;
+        let requested = 1usize << 30;
+        let choice = plan_ram(RamShares {
+            limit: None,
+            fixed_pinned: fixed,
+            reserved: RamReservations { executor: 32 << 20, ..Default::default() },
+            tier_floor: 400u64 << 20,
+            tier_useful: 40u64 << 30,
+            row_cache_requested: requested,
+        })
+        .unwrap();
+        assert_eq!(choice.row_cache, requested);
+        assert_eq!(choice.row_cache_room, None);
+        assert_eq!(choice.tier_bytes, 400u64 << 20);
+        assert_eq!(choice.pinned, fixed + requested as u64 + choice.tier_reserved);
+    }
+
+    #[test]
+    fn a_ram_limit_below_the_reserved_shares_is_refused_by_name() {
+        let fixed = 100u64 << 20;
+        let reserved = RamReservations {
+            executor: 32 << 20,
+            sequence: 170 << 20,
+            prompt_cache: 10 << 20,
+            prompt_cache_transit: 2 << 20,
+        };
+        let committed = fixed + reserved.total().unwrap();
+        let error = plan_ram(RamShares {
+            limit: Some(committed - 1),
+            fixed_pinned: fixed,
+            reserved,
+            tier_floor: 400 << 20,
+            tier_useful: 4 << 30,
+            row_cache_requested: 1 << 30,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("--ram"), "{error}");
+        assert!(error.contains("Engram row cache"), "{error}");
+        assert!(error.contains("executor buffers"), "{error}");
+        assert!(error.contains("K/V in RAM"), "{error}");
+        assert!(error.contains("prompt-cache floor"), "{error}");
+        assert!(error.contains("SSD transit"), "{error}");
+        assert!(error.contains("pinned staging"), "{error}");
+    }
+
+    #[test]
+    fn a_ram_limit_without_the_tier_floor_and_cache_room_is_refused_by_name() {
+        let fixed = 100u64 << 20;
+        let reserved = RamReservations { executor: 32 << 20, ..Default::default() };
+        let tier_floor = 400u64 << 20;
+        let limit = fixed + reserved.total().unwrap() + tier_floor;
+        let error = plan_ram(RamShares {
+            limit: Some(limit),
+            fixed_pinned: fixed,
+            reserved,
+            tier_floor,
+            tier_useful: 4 << 30,
+            row_cache_requested: 1 << 30,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("--ram"), "{error}");
+        assert!(error.contains("Engram row cache has no room"), "{error}");
+        assert!(error.contains("executor buffers"), "{error}");
+    }
+
+    #[test]
+    fn an_overflowing_reservation_or_cache_cap_is_refused() {
+        let error = plan_ram(RamShares {
+            limit: Some(u64::MAX),
+            fixed_pinned: 1,
+            reserved: RamReservations { executor: u64::MAX, sequence: 1, ..Default::default() },
+            tier_floor: 1,
+            tier_useful: 1,
+            row_cache_requested: 0,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("reservations overflow"), "{error}");
+        let error = plan_ram(RamShares {
+            limit: None,
+            fixed_pinned: 1,
+            reserved: RamReservations::default(),
+            tier_floor: 1,
+            tier_useful: 1,
+            row_cache_requested: usize::MAX,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("overflows"), "{error}");
     }
 }

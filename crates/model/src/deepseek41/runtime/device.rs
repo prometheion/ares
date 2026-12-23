@@ -23,6 +23,11 @@ impl<B: MixtureGpu> DeepSeek41Device<B> {
     pub(crate) fn new(part: Part<B>, n_vocab: u32) -> Self {
         Self { part, n_vocab }
     }
+
+    /// What the routers pruned since the last call.
+    pub fn take_prune_stats(&mut self) -> crate::mixture::PruneStats {
+        self.part.take_prune_stats()
+    }
 }
 
 impl<B: MixtureGpu> DeviceModel<B> for DeepSeek41Device<B> {

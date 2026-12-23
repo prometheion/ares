@@ -745,6 +745,10 @@ struct StepPart {
     /// The rows are a replay: they rebuild recurrent state from cached cells
     /// and write no cell.
     replay: bool,
+    /// The rows of the segment's prompt after it up to the next position
+    /// whose state must be exact (a checkpoint due or the prompt's end), or 0
+    /// for a window or a segment that ends at one.
+    rows_to_anchor: u32,
 }
 
 impl StepPart {
@@ -1568,6 +1572,7 @@ impl Conductor {
                 kind: part.kind,
                 from: a.state_pos(),
                 replay: false,
+                rows_to_anchor: 0,
             };
             if let PartKind::Prefill { .. } = part.kind {
                 // Replayed rows and rows that write are steps of their own: a
@@ -1631,6 +1636,25 @@ impl Conductor {
                 let completes =
                     !step.replay && a.cells.len() + u64::from(step.rows) == u64::from(a.known);
                 step.kind = PartKind::Prefill { completes };
+                // The next position whose state must be exact: the next
+                // checkpoint due on the prompt's cache, or the prompt's end.
+                let known = u64::from(a.known);
+                let next = self
+                    .cache
+                    .as_ref()
+                    .filter(|_| a.enters_cache())
+                    .and_then(|cache| {
+                        cache.capture(
+                            a.prompt_len,
+                            &a.boundaries,
+                            a.checkpoint_at,
+                            step.from,
+                            known,
+                        )
+                    })
+                    .map_or(known, |at| at.min(known));
+                let end = step.from + u64::from(step.rows);
+                step.rows_to_anchor = u32::try_from(next.saturating_sub(end)).unwrap_or(u32::MAX);
             }
             self.parts.push(step);
         }

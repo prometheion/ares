@@ -274,17 +274,44 @@ impl RowCache {
     /// A cache for rows of `row_bytes` bytes within `budget` bytes of memory.
     /// A budget too small for one row gives a cache that holds nothing.
     pub fn new(row_bytes: usize, budget: usize) -> Self {
+        Self::try_new(row_bytes, budget).expect("allocating the row cache")
+    }
+
+    /// [`RowCache::new`] with fallible allocation: `Err` when the memory for
+    /// the cache cannot be reserved, leaving the caller to shrink its budget.
+    pub fn try_new(
+        row_bytes: usize,
+        budget: usize,
+    ) -> std::result::Result<Self, std::collections::TryReserveError> {
         let capacity = budget / (row_bytes + CACHE_ROW_OVERHEAD);
-        Self {
+        let mut index = IdMap::with_capacity_and_hasher(0, Default::default());
+        index.try_reserve(capacity)?;
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(capacity)?;
+        let mut referenced = Vec::new();
+        referenced.try_reserve_exact(capacity)?;
+        let len = capacity
+            .checked_mul(row_bytes)
+            .expect("the row cache size was checked before allocating it");
+        let mut data = Vec::new();
+        data.try_reserve_exact(len)?;
+        data.resize(len, 0);
+        Ok(Self {
             row_bytes,
             capacity,
-            index: IdMap::with_capacity_and_hasher(capacity, Default::default()),
-            rows: Vec::with_capacity(capacity),
-            referenced: Vec::with_capacity(capacity),
-            data: vec![0; capacity * row_bytes],
+            index,
+            rows,
+            referenced,
+            data,
             hand: 0,
             stats: CacheStats::default(),
-        }
+        })
+    }
+
+    /// Bytes of the cache's budget the cache can use: its rows and the
+    /// bookkeeping overhead of each slot.
+    pub fn budget(&self) -> usize {
+        self.capacity * (self.row_bytes + CACHE_ROW_OVERHEAD)
     }
 
     /// The most rows the cache holds.
@@ -486,8 +513,21 @@ impl RowReader {
     /// A reader of `table` through `reader`, with a cache of `cache_budget`
     /// bytes if it is not zero.
     pub fn new(reader: &Reader, table: RowTable, cache_budget: usize) -> Self {
-        let cache = (cache_budget > 0).then(|| RowCache::new(table.row_bytes(), cache_budget));
-        Self {
+        Self::try_new(reader, table, cache_budget).expect("allocating the row cache")
+    }
+
+    /// [`RowReader::new`] with fallible allocation of the row cache.
+    pub fn try_new(
+        reader: &Reader,
+        table: RowTable,
+        cache_budget: usize,
+    ) -> std::result::Result<Self, std::collections::TryReserveError> {
+        let cache = if cache_budget > 0 {
+            Some(RowCache::try_new(table.row_bytes(), cache_budget)?)
+        } else {
+            None
+        };
+        Ok(Self {
             table,
             cache,
             alignment: reader.buffer_alignment(),
@@ -495,7 +535,23 @@ impl RowReader {
             window: READ_WINDOW,
             in_flight: 0,
             made: 0,
+        })
+    }
+
+    /// Replaces the row cache with one for `cache_budget` bytes (0 removes
+    /// it). The old cache is given back before the new one is allocated, so a
+    /// shrink never holds both; a failure leaves no cache rather than the old
+    /// one, so the caller can report the lack of memory and keep its budget
+    /// accounting true.
+    pub fn set_cache_budget(
+        &mut self,
+        cache_budget: usize,
+    ) -> std::result::Result<(), std::collections::TryReserveError> {
+        self.cache = None;
+        if cache_budget > 0 {
+            self.cache = Some(RowCache::try_new(self.table.row_bytes(), cache_budget)?);
         }
+        Ok(())
     }
 
     /// The same reader with reads at the reader holding at most `bytes` of buffers together

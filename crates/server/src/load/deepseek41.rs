@@ -22,12 +22,14 @@ use ares_core::units::Bytes;
 use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::{Cuda, GpuDevice};
-use ares_model::deepseek41::runtime::placement::store_vram_control_bytes;
+use ares_model::deepseek41::runtime::placement::{self, profile_key, store_vram_control_bytes};
 use ares_model::deepseek41::runtime::state::DeviceCheckpointLayout;
 use ares_model::deepseek41::runtime::{DeepSeek41, DeepSeek41Options, LayoutPlan, plan_layout};
 use ares_model::deepseek41::{Config, Weights};
+use ares_model::mixture::PruneSetup;
 use ares_model::qwen4exp::device::Qwen4Gpu;
 use ares_runtime::Runtime;
+use ares_runtime::expert_store::{ExpertNeighbours, ExpertProfile, ProfileKey};
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{self, Held};
@@ -36,7 +38,10 @@ use super::host_heap::Booking;
 use super::phases::{self, Built, Pipeline, Placed};
 use super::ram::{Budget, Rest};
 use super::start::Engine;
-use super::{LoadError, Loaded, VRAM_HEADROOM, log_all_in_vram, log_context, model_error, refuse};
+use super::{
+    LoadError, Loaded, VRAM_HEADROOM, log_all_in_vram, log_context, model_error, profile_dir,
+    refuse,
+};
 use crate::models::Site;
 use crate::plan::{
     self, AttentionShares, Backend, DEFAULT_PARALLEL, LoadOptions, ProjectorWeights, Room,
@@ -46,6 +51,11 @@ use crate::plan::{
 /// The most rows of a step: one for each sequence. The model's many-row expert kernels are not
 /// part of its first runtime, so every step takes at most this many rows.
 const MAX_ROWS: u32 = ares_cuda::MAX_BATCH;
+
+/// The cap on the Engram row cache when the operator names no `--row-cache`: enough to hold the
+/// distinct rows of a long context with margin, and still a fraction of `--ram` once the
+/// executor, K/V, prompt cache and expert tier's floor are reserved.
+const DEFAULT_ROW_CACHE: usize = 1 << 30;
 
 /// Why a `deepseek41` model cannot draft: its DSpark drafter is not built yet.
 pub(super) const NO_DRAFTER: &str = "--drafters: a deepseek41 model has no drafter in this build \
@@ -212,8 +222,13 @@ impl Asked {
         if options.context == Some(0) {
             return Err(refuse("--context must be at least 1"));
         }
+        if options.row_cache.is_some() && config.engram.is_none() {
+            return Err(refuse(
+                "--row-cache: a deepseek41 model without an Engram block has no row table to cache",
+            ));
+        }
         if let Some(prune) = options.expert_prune
-            && prune.from_rank > config.experts.used as u32
+            && (prune.from_rank == 0 || prune.from_rank > config.experts.used as u32)
         {
             return Err(refuse(format!(
                 "--expert-prune: rank {} of the {} picks of a row",
@@ -225,12 +240,64 @@ impl Asked {
     }
 }
 
+/// What `--expert-prune` asks of the routers, with the table of similar
+/// experts for `similar`, which is kept beside the usage profile.
+fn expert_prune(
+    options: &LoadOptions,
+    gguf: &Gguf,
+    config: &Config,
+    layout: &LayoutPlan,
+) -> Result<Option<PruneSetup>, LoadError> {
+    let Some(asked) = options.expert_prune else { return Ok(None) };
+    if asked.from_rank == 0 || asked.from_rank > config.experts.used as u32 {
+        return Err(refuse(format!(
+            "--expert-prune: rank {} of the {} picks of a row",
+            asked.from_rank, config.experts.used
+        )));
+    }
+    let prune = ares_cuda::Prune::new(asked.rule, asked.from_rank - 1);
+    let near = if asked.rule == ares_cuda::PruneRule::Similar {
+        let dir = profile_dir(options).ok_or_else(|| {
+            refuse("--expert-prune similar: no directory for the table of similar experts")
+        })?;
+        let shapes: Vec<_> = layout.layers.iter().map(|layer| layer.expert_shape).collect();
+        let key = profile_key(gguf, config, &shapes);
+        let path = ExpertNeighbours::path(&key, &dir);
+        let table = ExpertNeighbours::read(&dir, &key)
+            .map_err(|e| refuse(format!("--expert-prune similar: {}: {e}", path.display())))?
+            .ok_or_else(|| {
+                refuse(format!(
+                    "--expert-prune similar: there is no table of similar experts for this \
+                     model file ({})",
+                    path.display()
+                ))
+            })?;
+        Some(Arc::new(table))
+    } else {
+        None
+    };
+    let setup = PruneSetup { prune, near };
+    ares_model::deepseek41::prune::validate_setup(config, &setup)
+        .map_err(|e| refuse(format!("--expert-prune: {e}")))?;
+    tracing::info!(
+        "expert pruning: {:?} from the {}. pick of a row on, for experts only the SSD holds; \
+         this changes the output",
+        asked.rule,
+        asked.from_rank
+    );
+    Ok(Some(setup))
+}
+
 /// Refuses what `options` ask of the `deepseek41` model of `gguf` that no load would do, before a
 /// device is touched and before the weights are read; `promised` is unused: no drafter is built
 /// for the model.
 pub(super) fn check(gguf: &Gguf, options: &LoadOptions, promised: bool) -> Result<(), LoadError> {
     let config = mixture_config(gguf)?;
-    Asked::read(gguf, &config, options, promised).map(drop)
+    // A table of similar experts is kept for a model file by its own data,
+    // which the check before a load may not have yet.
+    let prune = options.expert_prune.filter(|prune| prune.rule != ares_cuda::PruneRule::Similar);
+    let options = LoadOptions { expert_prune: prune, ..options.clone() };
+    Asked::read(gguf, &config, &options, promised).map(drop)
 }
 
 /// Loads the `deepseek41` model of `options`, whose file `gguf` is open, at `site`, and starts the
@@ -259,6 +326,45 @@ struct DeepSeekPlan {
     config: Config,
     asked: Asked,
     layout: LayoutPlan,
+    prune: Option<PruneSetup>,
+    profile: Option<ExpertProfile>,
+}
+
+/// Reads the expert usage profile of `key` from the user's cache directory
+/// (`profile_dir`). A profile that is there and not taken (another model file,
+/// damaged or older format) is named in the log and ignored; no profile is not
+/// an error.
+fn load_profile(options: &LoadOptions, key: &ProfileKey) -> Option<ExpertProfile> {
+    let Some(dir) = profile_dir(options) else {
+        tracing::info!(
+            "expert profile: no directory for one (--cache, $XDG_CACHE_HOME or $HOME); the \
+             routed experts start empty"
+        );
+        return None;
+    };
+    let path = key.path(&dir);
+    match ExpertProfile::read(&dir, key) {
+        Ok(Some(profile)) => {
+            tracing::info!(
+                "expert profile {}: found ({} experts with heat); the VRAM and RAM slots follow \
+                 the profile",
+                path.display(),
+                profile.known()
+            );
+            Some(profile)
+        }
+        Ok(None) => {
+            tracing::info!(
+                "expert profile {}: none for this model file; the routed experts start empty",
+                path.display()
+            );
+            None
+        }
+        Err(why) => {
+            tracing::warn!("expert profile {}: ignored: {why}", path.display());
+            None
+        }
+    }
 }
 
 impl Pipeline for DeepSeekLoad<'_> {
@@ -291,7 +397,11 @@ impl Pipeline for DeepSeekLoad<'_> {
             Bytes(layout.page_bytes),
             layout.sources,
         );
-        Ok(DeepSeekPlan { config, asked, layout })
+        let prune = expert_prune(self.options, &self.gguf, &config, &layout)?;
+        let shapes: Vec<_> = layout.layers.iter().map(|layer| layer.expert_shape).collect();
+        let profile_key = placement::profile_key(&self.gguf, &config, &shapes);
+        let profile = load_profile(self.options, &profile_key);
+        Ok(DeepSeekPlan { config, asked, layout, prune, profile })
     }
 
     fn hold_devices(&mut self, _plan: &DeepSeekPlan) -> Result<Vec<Held>, LoadError> {
@@ -326,7 +436,7 @@ impl Pipeline for DeepSeekLoad<'_> {
         D::Gpu: Qwen4Gpu + ares_runtime::Backend,
     {
         let DeepSeekLoad { gguf, options, site } = self;
-        let DeepSeekPlan { config, asked, layout } = plan;
+        let DeepSeekPlan { config, asked, layout, prune, profile } = plan;
         let one = held
             .first()
             .filter(|_| held.len() == 1)
@@ -352,14 +462,9 @@ impl Pipeline for DeepSeekLoad<'_> {
             plan::format_name(asked.kv.0),
             plan::format_name(asked.kv.1),
         );
-        if options.expert_prune.is_some() {
-            tracing::info!(
-                "plan: --expert-prune does nothing: the minimal runtime's expert store reads \
-                 every pick it misses without pruning"
-            );
-        }
         log_context(options, context, &why, pages, longest, parallel);
-        let BuiltDeepSeek { model, name, template } = build_model(gguf, options, &asked, longest)?;
+        let BuiltDeepSeek { model, name, template } =
+            build_model(gguf, options, &asked, longest, prune, profile)?;
         debug_assert_eq!(devices.len(), 1, "one CUDA device");
         Ok(Built {
             load: DeepSeek41Placed {
@@ -450,6 +555,8 @@ fn build_model(
     options: &LoadOptions,
     asked: &Asked,
     context: u32,
+    prune: Option<PruneSetup>,
+    profile: Option<ExpertProfile>,
 ) -> Result<BuiltDeepSeek, LoadError> {
     let name = options.name.clone().unwrap_or_else(|| crate::preset::id_of_file(&options.model));
     let tokenizer = Tokenizer::from_gguf(&gguf).map_err(model_error)?;
@@ -458,6 +565,11 @@ fn build_model(
         max_rows: asked.max_rows,
         max_slots: asked.parallel,
         logit_rows: asked.parallel,
+        expert_prune: prune,
+        profile,
+        row_cache: options.row_cache.unwrap_or(DEFAULT_ROW_CACHE),
+        ram_bytes: options.ram,
+        cache_on_ssd: options.cache.is_some(),
         ..DeepSeek41Options::default()
     };
     let model = DeepSeek41::<Cuda>::new(gguf, tokenizer, name.clone(), opts, context)
@@ -483,6 +595,7 @@ impl Placed for DeepSeek41Placed<'_> {
 
     fn budget(&mut self, model: &Arc<DeepSeek41<Cuda>>) -> Result<(Budget, Engine), LoadError> {
         let (options, parallel) = (self.options, self.parallel);
+        log_row_cache_plan(model, options);
         let budget = Budget::of(&**model, options, self.site, parallel, (0, 0), Rest::Cache, None)?;
         let engine = Engine {
             pages: self.pages,
@@ -536,10 +649,81 @@ impl Placed for DeepSeek41Placed<'_> {
                 _ => String::new(),
             },
         );
+        log_row_cache_opened(model);
         log_all_in_vram(self.context);
         let booking = Booking::of(&self.held, budget.lockable());
         Ok(Loaded::new(runtime, self.name, self.held, budget.takes(self.site)).booking(booking))
     }
+}
+
+/// Logs the Engram row cache's chosen size and why it was cut, before a
+/// device part asks the host for that memory.
+fn log_row_cache_plan(model: &Arc<DeepSeek41<Cuda>>, options: &LoadOptions) {
+    let placement = model.placement();
+    if model.config().engram.is_none() && placement.row_cache_requested == 0 {
+        return;
+    }
+    let requested = placement.row_cache_requested;
+    let chosen = placement.row_cache;
+    let cap = if options.row_cache.is_some() {
+        format!("the --row-cache cap of {} bytes", requested)
+    } else {
+        format!("the default row-cache cap of {} bytes", requested)
+    };
+    let limit = match (placement.ram_limit, placement.row_cache_room) {
+        (Some(limit), Some(room)) => format!(
+            "--ram {limit} leaves {room} bytes for it after {} fixed pinned bytes, {} executor \
+             bytes, {} K/V in RAM, {} prompt-cache floor, {} SSD transit and the expert RAM \
+             tier's {} bytes ({} reserved with layout rounding)",
+            placement.fixed_pinned,
+            placement.reserved.executor,
+            placement.reserved.sequence,
+            placement.reserved.prompt_cache,
+            placement.reserved.prompt_cache_transit,
+            placement.ram_tier_bytes,
+            placement.ram_reserved_bytes,
+        ),
+        (None, _) => "no --ram limit is named".to_owned(),
+        (Some(limit), None) => format!("--ram {limit}"),
+    };
+    if chosen < requested {
+        tracing::warn!(
+            "Engram row cache: {} chosen of {requested} requested ({cap}); {limit}; the cache \
+             was cut to the hole --ram leaves so the plan does not exceed the limit",
+            Bytes(chosen as u64),
+        );
+    } else {
+        tracing::info!(
+            "Engram row cache: {} chosen of {requested} requested ({cap}); {limit}",
+            Bytes(chosen as u64),
+        );
+    }
+}
+
+/// Logs any memory pressure or allocation failure the Engram feed met when
+/// the device part opened its cache (the actual budget can stay below the
+/// planned one only for that reason).
+fn log_row_cache_opened(model: &Arc<DeepSeek41<Cuda>>) {
+    let placement = model.placement();
+    if model.config().engram.is_none() && placement.row_cache_requested == 0 {
+        return;
+    }
+    let snapshot = model.row_cache_report();
+    if snapshot.failures == 0 && snapshot.budget == snapshot.planned {
+        return;
+    }
+    tracing::warn!(
+        "Engram row cache opened with {} of {} planned ({} rows of {} bytes), {} shrink(s), {} \
+         grow(s), {} allocation failure(s){}",
+        Bytes(snapshot.budget as u64),
+        Bytes(snapshot.planned as u64),
+        snapshot.capacity,
+        snapshot.row_bytes,
+        snapshot.shrinks,
+        snapshot.grows,
+        snapshot.failures,
+        snapshot.last_failure.as_ref().map_or(String::new(), |why| format!("; last: {why}")),
+    );
 }
 
 #[cfg(test)]
@@ -821,6 +1005,7 @@ mod tests {
             },
             "--expert-prune",
         );
+        refused(&|o| o.row_cache = Some(1 << 20), "--row-cache");
         // A similar table is allowed as far as the options know; its profile key is TODO.
         let mut prune = LoadOptions::new(path.clone());
         prune.expert_prune =
@@ -881,6 +1066,44 @@ mod tests {
     }
 
     #[test]
+    fn similar_pruning_loads_the_profile_table_and_refuses_a_missing_one() {
+        use ares_model::deepseek41::runtime::placement::profile_key;
+        use ares_runtime::expert_store::ExpertNeighbours;
+        let (path, gguf) = model_file("prune-table");
+        let config = Config::from_gguf(&gguf).unwrap();
+        let weights = Weights::load(&gguf, &config).unwrap();
+        let layout = plan_layout(&config, &weights).unwrap();
+        let shapes: Vec<_> = layout.layers.iter().map(|l| l.expert_shape).collect();
+        let key = profile_key(&gguf, &config, &shapes);
+        let dir =
+            std::env::temp_dir().join(format!("ares-server-ds4-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut options = LoadOptions::new(path.clone());
+        options.cache = Some(dir.clone());
+        options.expert_prune =
+            Some(ExpertPrune { rule: ares_cuda::PruneRule::Similar, from_rank: 1 });
+        let error = expert_prune(&options, &gguf, &config, &layout).unwrap_err();
+        assert!(error.to_string().contains("no table of similar experts"), "{error}");
+        let mut table = ExpertNeighbours::new(key, 1);
+        for layer in 0..config.n_layer {
+            for expert in 0..config.experts.count {
+                table.of_mut(layer, expert)[0] = ares_runtime::expert_store::Near {
+                    expert: ((expert + 1) % config.experts.count) as u16,
+                    closeness: 0.5,
+                    scale: 1.0,
+                };
+            }
+        }
+        table.write(&dir).unwrap();
+        let setup = expert_prune(&options, &gguf, &config, &layout).unwrap().unwrap();
+        assert_eq!(setup.prune.rule, ares_cuda::PruneRule::Similar);
+        assert_eq!(setup.prune.from_rank, 0);
+        assert!(setup.near.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn a_synthetic_file_plans_and_builds_the_model_without_a_device() {
         let (path, gguf) = model_file("build");
         let config = Config::from_gguf(&gguf).unwrap();
@@ -911,12 +1134,104 @@ mod tests {
             kv: Some(asked.kv),
             ..LoadOptions::new(path.clone())
         };
-        let built = build_model(gguf, &options, &asked, longest).unwrap();
+        let built = build_model(gguf, &options, &asked, longest, None, None).unwrap();
         assert_eq!(built.name, "synthetic");
         assert_eq!(built.model.card().context_length, 64);
         assert_eq!(built.model.max_rows(), 4);
         assert_eq!(built.model.logit_rows(), 2);
         assert_eq!(built.model.layout().sources, layout.sources);
+        assert!(built.model.profile().is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A temporary directory that goes away with the test.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("ares-server-ds4-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_profile_in_the_cache_directory_seeds_the_model_and_another_models_is_ignored() {
+        let (path, gguf) = model_file("profile");
+        let config = Config::from_gguf(&gguf).unwrap();
+        let weights = Weights::load(&gguf, &config).unwrap();
+        let layout = plan_layout(&config, &weights).unwrap();
+        drop(weights);
+        let shapes: Vec<_> = layout.layers.iter().map(|layer| layer.expert_shape).collect();
+        let key = placement::profile_key(&gguf, &config, &shapes);
+        let mut profile = ExpertProfile::new(key);
+        for layer in 0..config.n_layer {
+            for (expert, heat) in profile.layer_mut(layer).iter_mut().enumerate() {
+                *heat = (layer * 10 + expert) as f32;
+            }
+        }
+        let dir = TempDir::new("profile");
+        profile.write(&dir.0).unwrap();
+        let options = LoadOptions { cache: Some(dir.0.clone()), ..LoadOptions::new(path.clone()) };
+        assert_eq!(load_profile(&options, &key), Some(profile.clone()));
+
+        let asked = Asked {
+            kv: (CacheFormat::Q8, CacheFormat::Q8),
+            parallel: 1,
+            context: Some(64),
+            max_rows: 1,
+            step_rows: 1,
+        };
+        let built = build_model(gguf, &options, &asked, 64, None, Some(profile.clone())).unwrap();
+        assert_eq!(built.model.placement().profile_key, key);
+        assert_eq!(built.model.profile(), Some(&profile));
+
+        // A profile of another model left under this model's file name is ignored, and a build
+        // without it still starts with no profile.
+        let other = ProfileKey::new(
+            b"another model file",
+            config.n_layer as u32,
+            config.experts.count as u32,
+        );
+        let other_profile = ExpertProfile::new(other);
+        std::fs::write(key.path(&dir.0), other_profile.to_bytes()).unwrap();
+        assert_eq!(load_profile(&options, &key), None);
+        let (_, gguf) = model_file("profile-ignored");
+        let built = build_model(gguf, &options, &asked, 64, None, None).unwrap();
+        assert!(built.model.profile().is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_profile_of_another_model_file_is_refused_by_the_model() {
+        let (path, gguf) = model_file("profile-wrong");
+        let config = Config::from_gguf(&gguf).unwrap();
+        let other = ProfileKey::new(
+            b"another model file",
+            config.n_layer as u32,
+            config.experts.count as u32,
+        );
+        let profile = ExpertProfile::new(other);
+        let asked = Asked {
+            kv: (CacheFormat::Q8, CacheFormat::Q8),
+            parallel: 1,
+            context: Some(64),
+            max_rows: 1,
+            step_rows: 1,
+        };
+        let options = LoadOptions::new(path.clone());
+        let error = match build_model(gguf, &options, &asked, 64, None, Some(profile)) {
+            Ok(_) => panic!("a profile of another model file was accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("another deepseek41 model file or shape"), "{error}");
         let _ = std::fs::remove_file(path);
     }
 }

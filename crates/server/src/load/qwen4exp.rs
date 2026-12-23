@@ -57,14 +57,14 @@ use super::products::{experts_line, mixer_reads_line, products_line};
 use super::ram::{Budget, Rest};
 use super::start::Engine;
 use super::{
-    LoadError, Loaded, VRAM_HEADROOM, join, log_all_in_vram, log_context, model_error, refuse,
-    short,
+    LoadError, Loaded, VRAM_HEADROOM, join, log_all_in_vram, log_context, model_error, profile_dir,
+    refuse, short,
 };
 use crate::models::Site;
 use crate::plan::{
     self, Backend, CELLS_PER_PAGE, DEFAULT_PARALLEL, DraftDevice, Drafter, LoadOptions, SplitKind,
 };
-use tiers::{fill_tiers, log_expert_costs, profile_dir};
+use tiers::{fill_tiers, log_expert_costs};
 use watch::{watch_drafts, watch_reads};
 
 /// The most rows of a step that generates (the newest token of every sequence and the drafts
@@ -978,7 +978,7 @@ impl<B: Qwen4Gpu> Planning<'_, B> {
         pass_rows: u32,
     ) -> ModelOptions {
         let asked = self.asked;
-        ModelOptions {
+        let mut model = ModelOptions {
             part: Options {
                 kv: asked.kv,
                 keys: plan::SERVED_KEYS,
@@ -1005,7 +1005,11 @@ impl<B: Qwen4Gpu> Planning<'_, B> {
             roles_dir: profile_dir(self.options),
             bounds: self.bounds.clone(),
             ..ModelOptions::default()
+        };
+        if let Some(bytes) = self.options.row_cache {
+            model.row_cache = bytes;
         }
+        model
     }
 
     /// The pass rows the model of a probe `ModelOptions` reads prompts layer by layer in, as

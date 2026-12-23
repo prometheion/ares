@@ -18,7 +18,7 @@
 //! | --- | --- | --- |
 //! | kernel header | 8 | rows, segments, wanted rows, byte offset of the tree table (0 without one), byte offsets of segments, tokens, positions, wanted rows |
 //! | runtime header | 40 | magic, step number, counts of runs, updates, entries, commits, copies, corrections, masks and freed pages, byte offsets of the sections below, the longest segment, the longest commit, the words of a mask, the record's flags (1: drafts only, 2: the paused step is given up), the rows of the row worth and its offset, the image runs and their offset, the milliseconds a step that pauses may run before it pauses (0: no bound), what the engine had been asked when the conductor last took its commands (the low 32 bits), the count and the offset of the saves inside the step, the count and the offset of the scores, two words unused |
-//! | segments | 8 each | first row, rows, sequence slot, accepted rows, first position, flags (1: direct, 2: the model's own drafts, 4: replay, 8: draft tree), the drafter of a window whose drafts the model makes, 0 |
+//! | segments | 8 each | first row, rows, sequence slot, accepted rows, first position, flags (1: direct, 2: the model's own drafts, 4: replay, 8: draft tree), the drafter of a window whose drafts the model makes, the rows of a prompt segment after it up to its next exact-state anchor (a checkpoint or the prompt's end; 0: none or at its end; see [`RecordView::segment_rows_to_anchor`]) |
 //! | tokens | 1 per row | |
 //! | positions | 4 per row | the rotary position: time, height, width, extra; `(p, p, p, 0)` for text at rotary position `p` (see [Images](#images)) |
 //! | row extras | 3 per row | sequence slot, context, cell (the row's place in its sequence) |
@@ -503,6 +503,16 @@ impl<'a> RecordWriter<'a> {
         self.segs_written += 1;
         self.header[H_MAX_SEG_ROWS] = self.header[H_MAX_SEG_ROWS].max(rows);
         Ok(())
+    }
+
+    /// Sets how many rows of the segment's prompt come after this segment
+    /// before the next position whose state must be exact (a prompt-cache
+    /// checkpoint or the prompt's end). `0` puts the anchor at the segment's
+    /// end; a model that does not read it ignores it.
+    pub fn segment_rows_to_anchor(&mut self, rows: u32) -> Result<(), RecordFull> {
+        assert!(self.segs_written > 0, "a segment was written");
+        let at = HEADERS + (self.segs_written as usize - 1) * SEG_BYTES + 28;
+        self.put(at, &[rows])
     }
 
     /// Marks the segment written last as one draft tree.
@@ -1097,6 +1107,14 @@ impl<'a> RecordView<'a> {
         self.segment_at(self.header[4] as usize + i as usize * SEG_BYTES).0
     }
 
+    /// The prompt rows of segment `i` that come after it before the next
+    /// position whose state must be exact (a checkpoint or the prompt's end):
+    /// `0` when the segment ends there or carries no hint.
+    pub fn segment_rows_to_anchor(&self, i: u32) -> u32 {
+        assert!(i < self.segments(), "segment {i} of {}", self.segments());
+        self.word(self.header[4] as usize + i as usize * SEG_BYTES + 28)
+    }
+
     /// Whether segment `i` is a window whose draft rows take the tokens the
     /// model drafts itself.
     pub fn model_drafts(&self, i: u32) -> bool {
@@ -1552,6 +1570,18 @@ mod tests {
         );
         let (_, dims) = record.commit_record().unwrap();
         assert_eq!((dims.n_segs, dims.max_seg_rows), (1, 3));
+    }
+
+    #[test]
+    fn a_segment_records_the_rows_to_its_anchor() {
+        let mut buf = vec![0u8; 512];
+        let mut w = RecordWriter::new(&mut buf, 1, 1, 1).unwrap();
+        w.segment(0, 0, 1, true).unwrap();
+        w.segment_rows_to_anchor(5).unwrap();
+        w.row(Row { slot: 0, position: 0, token: 0, context: 0 }).unwrap();
+        let used = w.finish().unwrap();
+        let record = RecordView::new(&buf[..used]).unwrap();
+        assert_eq!(record.segment_rows_to_anchor(0), 5);
     }
 
     #[test]

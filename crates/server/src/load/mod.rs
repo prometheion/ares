@@ -54,7 +54,7 @@ mod ram;
 mod start;
 mod vram;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -169,6 +169,24 @@ fn alone(options: &LoadOptions) -> Site {
 
 pub(crate) fn refuse(message: impl Into<String>) -> LoadError {
     LoadError::Options(message.into())
+}
+
+/// Where the usage profiles of the experts are kept: in the directory of the
+/// prompt cache when `--cache` names one (a file of its own next to the
+/// stores, which take only directories), otherwise in the user's cache
+/// directory (`$XDG_CACHE_HOME/ares`, `~/.cache/ares`). `None` when the user
+/// has neither.
+pub(super) fn profile_dir(options: &LoadOptions) -> Option<PathBuf> {
+    if let Some(dir) = &options.cache {
+        return Some(dir.clone());
+    }
+    let xdg = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    let base = xdg.or_else(|| {
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| PathBuf::from(home).join(".cache"))
+    })?;
+    Some(base.join("ares"))
 }
 
 /// The architectures of [`MODEL_ARCHITECTURES`] as one line, for the refusal of an unknown one.

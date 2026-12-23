@@ -9,7 +9,6 @@ use ares_model::qwen4exp::device::{Placement, profile_key};
 use ares_runtime::expert_store::ExpertProfile;
 use ares_runtime::worth::{self, Ask, ExpertPrices};
 
-use super::profile_dir;
 use crate::plan::LoadOptions;
 
 /// The heat of the experts that the last run of this model left (its usage profile), or `None`
@@ -19,7 +18,7 @@ pub(super) fn usage_heat(
     gguf: &ares_gguf::Gguf,
     config: &Config,
 ) -> Option<ExpertProfile> {
-    let dir = profile_dir(options)?;
+    let dir = crate::load::profile_dir(options)?;
     ExpertProfile::read(&dir, &profile_key(gguf, config)).ok().flatten()
 }
 

@@ -218,6 +218,10 @@ pub struct LoadOptions {
     pub kv: Option<(CacheFormat, CacheFormat)>,
     /// The most host RAM the engine may use, in bytes.
     pub ram: Option<u64>,
+    /// The most bytes of the row cache of a table read from the file
+    /// (DeepSeek-V4.1's Engram rows or a Qwen4 n-gram table): an explicit cap
+    /// within `--ram`. `None`: the model's default.
+    pub row_cache: Option<usize>,
     /// The directory in which the prompt cache keeps state on SSD. `None`:
     /// the cache lives in the devices and in RAM alone.
     pub cache: Option<PathBuf>,
@@ -346,6 +350,7 @@ impl LoadOptions {
             parallel: None,
             kv: None,
             ram: None,
+            row_cache: None,
             cache: None,
             cache_size: None,
             cache_write_budget: None,

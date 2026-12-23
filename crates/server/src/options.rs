@@ -587,6 +587,16 @@ pub const OPTIONS: &[Opt] = &[
     )
     .heading("Host memory."),
     Opt::model(
+        "--row-cache",
+        "<SIZE>",
+        "The most RAM the row cache of a model's table read from the file may \
+         take, such as 1G or 512M: DeepSeek-V4.1's Engram rows or a Qwen4 n-gram \
+         table. For DeepSeek-V4.1 it is an explicit cap inside --ram and the cache \
+         is sized to the hole --ram leaves after the executor buffers, the K/V in \
+         RAM, the prompt cache's floor and the expert tier's floor; 0 disables it \
+         [default: 1G for DeepSeek-V4.1, the n-gram default otherwise]",
+    ),
+    Opt::model(
         "--cache",
         "<DIR>",
         "A directory in which the engine keeps the state of what it has computed (K and V, \
@@ -1528,6 +1538,13 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             load.ram =
                 Some(plan::parse_size(value).ok_or_else(|| invalid("--ram", value, expected))?);
         }
+        "--row-cache" => {
+            let expected = "a size such as 1G or 512M";
+            let bytes = plan::parse_size(value)
+                .and_then(|bytes| usize::try_from(bytes).ok())
+                .ok_or_else(|| invalid("--row-cache", value, expected))?;
+            load.row_cache = Some(bytes);
+        }
         "--cache" => {
             if value.trim().is_empty() {
                 return Err(invalid("--cache", value, "a directory"));
@@ -1755,6 +1772,21 @@ mod tests {
         // Every option that says "default" says it in the form the reader takes.
         for opt in OPTIONS.iter().filter(|opt| opt.help.contains("[default:")) {
             assert!(opt.stated_default().is_some_and(|text| !text.is_empty()), "{}", opt.flag);
+        }
+    }
+
+    #[test]
+    fn row_cache_option_takes_a_size_and_stays_within_usize() {
+        let mut model = ModelOptions::default();
+        assert_eq!(model.load.row_cache, None);
+        set(&mut model, "--row-cache", "2G").unwrap();
+        assert_eq!(model.load.row_cache, Some(2 << 30));
+        set(&mut model, "--row-cache", "0").unwrap();
+        assert_eq!(model.load.row_cache, Some(0));
+        for bad in ["", "fast", "-1", "1XB"] {
+            let error = set(&mut ModelOptions::default(), "--row-cache", bad).unwrap_err();
+            assert_eq!(error.flag, "--row-cache");
+            assert!(error.expected.contains("size"), "{}", error.expected);
         }
     }
 

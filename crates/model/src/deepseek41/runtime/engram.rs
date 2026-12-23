@@ -53,6 +53,9 @@
 //! I/O and table layout failures are reported with the [`RowReader`] /
 //! [`RowTable`] error that caused them.
 
+use std::collections::TryReserveError;
+use std::sync::{Arc, Mutex};
+
 use ares_core::GgmlType;
 use ares_gguf::Gguf;
 use ares_io::Config as IoConfig;
@@ -210,6 +213,94 @@ pub enum EngramError {
 
 /// The result type of this module.
 pub type Result<T> = std::result::Result<T, EngramError>;
+
+/// What the Engram row cache was planned for and what it actually holds,
+/// with the memory pressure and allocation failures it met.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowCacheSnapshot {
+    /// Bytes the plan chose for the row cache after `--ram` and its cap.
+    pub planned: usize,
+    /// The explicit cap the cache may never exceed.
+    pub limit: usize,
+    /// Bytes of row cache in use / allowed now.
+    pub budget: usize,
+    /// Rows the cache can hold at `budget`.
+    pub capacity: usize,
+    /// Bytes of one table row and its bookkeeping slot.
+    pub row_bytes: usize,
+    /// Times the cache was shrunk under memory pressure.
+    pub shrinks: u64,
+    /// Times the cache was grown within its cap.
+    pub grows: u64,
+    /// Allocation failures reported by the cache.
+    pub failures: u64,
+    /// Why the last allocation failed, if any.
+    pub last_failure: Option<String>,
+}
+
+/// Shared report written by the Engram feed of a device part and read by the
+/// loader's log.
+#[derive(Debug, Default)]
+pub struct RowCacheReport {
+    state: Mutex<RowCacheSnapshot>,
+}
+
+impl RowCacheReport {
+    /// A report before a cache is opened.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The report as it stands now.
+    pub fn snapshot(&self) -> RowCacheSnapshot {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn prepare(&self, planned: usize, limit: usize) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.planned = planned;
+        state.limit = limit;
+        state.budget = planned;
+    }
+
+    pub(crate) fn note_failure(&self, reason: String) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.failures = state.failures.saturating_add(1);
+        state.last_failure = Some(reason);
+    }
+
+    pub(crate) fn note_budget(
+        &self,
+        budget: usize,
+        capacity: usize,
+        row_bytes: usize,
+        shrink: bool,
+        grow: bool,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.budget = budget;
+        state.capacity = capacity;
+        state.row_bytes = row_bytes;
+        if shrink {
+            state.shrinks = state.shrinks.saturating_add(1);
+        }
+        if grow {
+            state.grows = state.grows.saturating_add(1);
+        }
+    }
+}
+
+/// How a device part opens the Engram row cache: the planned budget within
+/// the explicit cap, and the report the loader reads after the part opens.
+#[derive(Clone, Debug, Default)]
+pub struct EngramCache {
+    /// Bytes planned for the cache within the `--ram` hole.
+    pub budget: usize,
+    /// The explicit cap the cache may never exceed.
+    pub limit: usize,
+    /// Where the open's pressure and failures are written.
+    pub report: Option<Arc<RowCacheReport>>,
+}
 
 /// The bytes of one IQ4_NL Engram row for `e.row_dim` values, and the check
 /// that the kernel can decode it (`row_dim` a multiple of 32 up to 256, so
@@ -769,6 +860,28 @@ impl Store {
             }
         }
     }
+
+    fn cache_capacity(&self) -> usize {
+        match self {
+            Store::Disk(disk) => disk.rows.cache().map_or(0, RowCache::capacity),
+            Store::Memory(memory) => memory.cache.as_ref().map_or(0, RowCache::capacity),
+        }
+    }
+
+    /// Replaces the row cache with one for `budget` bytes; the old cache is
+    /// given back first and a failed allocation leaves no cache.
+    fn set_cache(&mut self, budget: usize) -> std::result::Result<(), TryReserveError> {
+        match self {
+            Store::Disk(disk) => disk.rows.set_cache_budget(budget),
+            Store::Memory(memory) => {
+                memory.cache = None;
+                if budget > 0 {
+                    memory.cache = Some(RowCache::try_new(memory.row_bytes, budget)?);
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 impl MemoryRows {
@@ -848,6 +961,12 @@ pub struct EngramFeed {
     completed: u64,
     completions: Vec<Completion>,
     sequences: Vec<Sequence>,
+    cache_limit: usize,
+    cache_budget: usize,
+    cache_shrinks: u64,
+    cache_grows: u64,
+    cache_failures: u64,
+    cache_report: Option<Arc<RowCacheReport>>,
 }
 
 impl EngramFeed {
@@ -861,11 +980,40 @@ impl EngramFeed {
         slots: u32,
         io_cpus: &[usize],
     ) -> Result<Self> {
+        let cache = EngramCache { budget: cache_bytes, limit: cache_bytes, report: None };
+        Self::open_with_cache(gguf, config, cache, slots, io_cpus)
+    }
+
+    /// [`EngramFeed::open`] with the cache budget, explicit cap and shared
+    /// report. The cache is allocated with fallible allocation; if memory is
+    /// short its budget is halved until it fits, with the failures and the
+    /// shrink recorded in the report (and the feed's counters).
+    pub fn open_with_cache(
+        gguf: &Gguf,
+        config: &Config,
+        cache: EngramCache,
+        slots: u32,
+        io_cpus: &[usize],
+    ) -> Result<Self> {
         let Some(e) = config.engram.clone() else {
-            return Ok(Self::from_parts(None, config.n_vocab, None, slots));
+            if let Some(report) = &cache.report {
+                report.prepare(0, cache.limit);
+                report.note_budget(0, 0, 0, false, false);
+            }
+            return Ok(Self::from_parts(None, config.n_vocab, None, slots, 0, 0, None));
         };
         let row_bytes = validate_engram(&e, config.n_vocab)?;
-        check_cache_bytes(row_bytes, cache_bytes)?;
+        let limit = cache.limit;
+        let planned = cache.budget.min(limit);
+        if let Some(report) = &cache.report {
+            report.prepare(planned, limit);
+        }
+        if let Err(error) = check_cache_bytes(row_bytes, planned) {
+            if let Some(report) = &cache.report {
+                report.note_failure(error.to_string());
+            }
+            return Err(error);
+        }
         let total_rows = total_table_rows(&e)?;
         let info = gguf.tensor(TABLE_TENSOR).ok_or(EngramError::MissingTable)?;
         if info.ty != GgmlType::IQ4_NL {
@@ -882,13 +1030,46 @@ impl EngramFeed {
                 expected_row_bytes: row_bytes,
             });
         }
-        let rows = RowReader::new(&reader, table, cache_bytes);
-        Ok(Self::from_parts(
+        let mut budget = planned;
+        let mut failures = 0u64;
+        let rows = loop {
+            match RowReader::try_new(&reader, table.clone(), budget) {
+                Ok(rows) => break rows,
+                Err(error) => {
+                    let reason = error.to_string();
+                    failures = failures.saturating_add(1);
+                    if let Some(report) = &cache.report {
+                        report.note_failure(reason.clone());
+                    }
+                    if budget == 0 {
+                        return Err(EngramError::Memory {
+                            what: "the Engram row cache",
+                            bytes: 0,
+                            reason,
+                        });
+                    }
+                    budget /= 2;
+                }
+            }
+        };
+        let capacity = rows.cache().map_or(0, RowCache::capacity);
+        let actual = if capacity == 0 { 0 } else { budget };
+        let shrunk = failures > 0 && actual < planned;
+        if let Some(report) = &cache.report {
+            report.note_budget(actual, capacity, row_bytes, shrunk, false);
+        }
+        let mut feed = Self::from_parts(
             Some(e),
             config.n_vocab,
             Some(Store::Disk(DiskRows { reader, rows })),
             slots,
-        ))
+            limit,
+            actual,
+            cache.report,
+        );
+        feed.cache_failures = failures;
+        feed.cache_shrinks = u64::from(shrunk);
+        Ok(feed)
     }
 
     /// A feed over an in-memory copy of the table, for tests and small
@@ -900,16 +1081,37 @@ impl EngramFeed {
         cache_bytes: usize,
         slots: u32,
     ) -> Result<Self> {
+        let cache = EngramCache { budget: cache_bytes, limit: cache_bytes, report: None };
+        Self::in_memory_with_cache(config, table, cache, slots)
+    }
+
+    /// [`EngramFeed::in_memory`] with an explicit cap and shared report.
+    pub fn in_memory_with_cache(
+        config: &Config,
+        table: Vec<u8>,
+        cache: EngramCache,
+        slots: u32,
+    ) -> Result<Self> {
         let Some(e) = config.engram.as_ref() else {
             if !table.is_empty() {
                 return Err(EngramError::Invalid(
                     "the configuration has no Engram block, but table bytes were given".into(),
                 ));
             }
-            return Ok(Self::from_parts(None, config.n_vocab, None, slots));
+            return Ok(Self::from_parts(None, config.n_vocab, None, slots, 0, 0, None));
         };
         let row_bytes = validate_engram(e, config.n_vocab)?;
-        check_cache_bytes(row_bytes, cache_bytes)?;
+        let limit = cache.limit;
+        let planned = cache.budget.min(limit);
+        if let Some(report) = &cache.report {
+            report.prepare(planned, limit);
+        }
+        if let Err(error) = check_cache_bytes(row_bytes, planned) {
+            if let Some(report) = &cache.report {
+                report.note_failure(error.to_string());
+            }
+            return Err(error);
+        }
         let total_rows = total_table_rows(e)?;
         let expected = usize::try_from(total_rows)
             .ok()
@@ -918,12 +1120,44 @@ impl EngramFeed {
         if table.len() != expected {
             return Err(EngramError::TableSize { bytes: table.len(), expected });
         }
-        let cache = (cache_bytes > 0).then(|| RowCache::new(row_bytes, cache_bytes));
-        let memory = MemoryRows::new(table, row_bytes, total_rows, cache);
-        Ok(Self::from_parts(Some(e.clone()), config.n_vocab, Some(Store::Memory(memory)), slots))
+        let cache_rows = if planned > 0 {
+            Some(RowCache::try_new(row_bytes, planned).map_err(|error| {
+                let reason = error.to_string();
+                if let Some(report) = &cache.report {
+                    report.note_failure(reason.clone());
+                }
+                EngramError::Memory { what: "the Engram row cache", bytes: planned, reason }
+            })?)
+        } else {
+            None
+        };
+        let capacity = cache_rows.as_ref().map_or(0, RowCache::capacity);
+        let actual = if capacity == 0 { 0 } else { planned };
+        if let Some(report) = &cache.report {
+            report.note_budget(actual, capacity, row_bytes, false, false);
+        }
+        let memory = MemoryRows::new(table, row_bytes, total_rows, cache_rows);
+        Ok(Self::from_parts(
+            Some(e.clone()),
+            config.n_vocab,
+            Some(Store::Memory(memory)),
+            slots,
+            limit,
+            actual,
+            cache.report,
+        ))
     }
 
-    fn from_parts(engram: Option<Engram>, vocab: usize, store: Option<Store>, slots: u32) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        engram: Option<Engram>,
+        vocab: usize,
+        store: Option<Store>,
+        slots: u32,
+        cache_limit: usize,
+        cache_budget: usize,
+        cache_report: Option<Arc<RowCacheReport>>,
+    ) -> Self {
         Self {
             engram,
             vocab,
@@ -942,6 +1176,12 @@ impl EngramFeed {
             sequences: (0..slots as usize)
                 .map(|_| Sequence { position: 0, recent: Vec::new() })
                 .collect(),
+            cache_limit,
+            cache_budget,
+            cache_shrinks: 0,
+            cache_grows: 0,
+            cache_failures: 0,
+            cache_report,
         }
     }
 
@@ -958,6 +1198,91 @@ impl EngramFeed {
     /// The bytes of one staged table row.
     pub fn row_bytes(&self) -> usize {
         self.store.as_ref().map_or(0, Store::row_bytes)
+    }
+
+    /// The explicit cap on the row cache.
+    pub fn cache_limit(&self) -> usize {
+        self.cache_limit
+    }
+
+    /// The row cache budget in use now.
+    pub fn cache_budget(&self) -> usize {
+        self.cache_budget
+    }
+
+    /// The rows the row cache can hold now.
+    pub fn cache_capacity(&self) -> usize {
+        self.store.as_ref().map_or(0, Store::cache_capacity)
+    }
+
+    /// Times the row cache was shrunk under memory pressure.
+    pub fn cache_shrinks(&self) -> u64 {
+        self.cache_shrinks
+    }
+
+    /// Times the row cache grew back within its cap.
+    pub fn cache_grows(&self) -> u64 {
+        self.cache_grows
+    }
+
+    /// Row-cache allocation failures met since opening.
+    pub fn cache_failures(&self) -> u64 {
+        self.cache_failures
+    }
+
+    /// Resizes the row cache to `budget` bytes within the explicit cap. This
+    /// is the elastic adjustment point: a caller under memory pressure
+    /// shrinks it, and one with room again grows it up to
+    /// [`EngramFeed::cache_limit`]. A failed allocation leaves the cache
+    /// empty, records the failure and returns the error naming the bytes.
+    pub fn set_cache_budget(&mut self, budget: usize) -> Result<usize> {
+        let Some(store) = self.store.as_mut() else {
+            self.cache_budget = 0;
+            return Ok(0);
+        };
+        if self.engram.is_none() {
+            self.cache_budget = 0;
+            return Ok(0);
+        }
+        let row_bytes = store.row_bytes();
+        let budget = budget.min(self.cache_limit);
+        if let Err(error) = check_cache_bytes(row_bytes, budget) {
+            self.cache_failures = self.cache_failures.saturating_add(1);
+            if let Some(report) = &self.cache_report {
+                report.note_failure(error.to_string());
+            }
+            return Err(error);
+        }
+        let previous = self.cache_budget;
+        match store.set_cache(budget) {
+            Ok(()) => {
+                let capacity = store.cache_capacity();
+                let actual = if capacity == 0 { 0 } else { budget };
+                self.cache_budget = actual;
+                let shrink = actual < previous;
+                let grow = actual > previous;
+                if shrink {
+                    self.cache_shrinks = self.cache_shrinks.saturating_add(1);
+                }
+                if grow {
+                    self.cache_grows = self.cache_grows.saturating_add(1);
+                }
+                if let Some(report) = &self.cache_report {
+                    report.note_budget(actual, capacity, row_bytes, shrink, grow);
+                }
+                Ok(actual)
+            }
+            Err(error) => {
+                self.cache_budget = 0;
+                self.cache_failures = self.cache_failures.saturating_add(1);
+                let reason = error.to_string();
+                if let Some(report) = &self.cache_report {
+                    report.note_failure(reason.clone());
+                    report.note_budget(0, 0, row_bytes, previous > 0, false);
+                }
+                Err(EngramError::Memory { what: "the Engram row cache", bytes: budget, reason })
+            }
+        }
     }
 
     /// The hash columns per token and Engram layer.
@@ -1680,8 +2005,18 @@ mod tests {
         let total_rows = total_table_rows(e).unwrap();
         check_cache_bytes(row_bytes, cache_bytes).unwrap();
         let cache = (cache_bytes > 0).then(|| RowCache::new(row_bytes, cache_bytes));
+        let actual =
+            if cache.as_ref().is_some_and(|cache| cache.capacity() > 0) { cache_bytes } else { 0 };
         let memory = MemoryRows::new(table, row_bytes, total_rows, cache);
-        EngramFeed::from_parts(Some(e.clone()), vocab, Some(Store::Memory(memory)), slots)
+        EngramFeed::from_parts(
+            Some(e.clone()),
+            vocab,
+            Some(Store::Memory(memory)),
+            slots,
+            cache_bytes,
+            actual,
+            None,
+        )
     }
 
     fn memory_reads(feed: &EngramFeed) -> u64 {
@@ -1897,8 +2232,16 @@ mod tests {
         let gguf = Gguf::open(&path).unwrap();
         let mut config = small_config(4, true);
         config.engram = Some(e.clone());
-        let mut feed = EngramFeed::open(&gguf, &config, 1024, 1, &[]).unwrap();
+        let report = Arc::new(RowCacheReport::new());
+        let cache = EngramCache { budget: 1024, limit: 2048, report: Some(report.clone()) };
+        let mut feed = EngramFeed::open_with_cache(&gguf, &config, cache, 1, &[]).unwrap();
         let _ = std::fs::remove_file(&path);
+        let snapshot = report.snapshot();
+        assert_eq!(snapshot.planned, 1024);
+        assert_eq!(snapshot.limit, 2048);
+        assert_eq!(snapshot.budget, 1024);
+        assert!(snapshot.capacity > 0);
+        assert_eq!(snapshot.failures, 0);
         assert!(feed.begin_sequence(0, 0).unwrap().is_none());
         let raw = [3u32, 5, 8];
         feed.ask(&[(0, &raw)]).unwrap();
@@ -2082,5 +2425,90 @@ mod tests {
         let mut broken = e.clone();
         broken.row_dim = 30;
         assert!(matches!(row_bytes(&broken), Err(EngramError::Invalid(_))));
+    }
+
+    #[test]
+    fn row_cache_resizes_under_pressure_within_its_explicit_cap() {
+        let e = synthetic_engram();
+        let row_bytes = row_bytes(&e).unwrap();
+        let table = synthetic_table(1200, row_bytes);
+        let report = Arc::new(RowCacheReport::new());
+        let slot = row_bytes + 25;
+        let cache =
+            EngramCache { budget: slot * 32, limit: slot * 64, report: Some(report.clone()) };
+        let mut config = small_config(4, true);
+        config.n_vocab = 64;
+        config.engram = Some(e.clone());
+        let mut feed = EngramFeed::in_memory_with_cache(&config, table, cache, 1).unwrap();
+        assert_eq!(feed.cache_limit(), slot * 64);
+        assert_eq!(feed.cache_budget(), slot * 32);
+        assert_eq!(feed.cache_capacity(), 32);
+        assert_eq!(report.snapshot().capacity, 32);
+
+        let smaller = feed.set_cache_budget(slot * 16).unwrap();
+        assert_eq!(smaller, slot * 16);
+        assert_eq!(feed.cache_capacity(), 16);
+        assert_eq!(feed.cache_shrinks(), 1);
+        assert_eq!(feed.cache_grows(), 0);
+        assert_eq!(report.snapshot().shrinks, 1);
+
+        let capped = feed.set_cache_budget(usize::MAX).unwrap();
+        assert_eq!(capped, slot * 64, "the explicit cap clamps growth");
+        assert_eq!(feed.cache_capacity(), 64);
+        assert_eq!(feed.cache_shrinks(), 1);
+        assert_eq!(feed.cache_grows(), 1);
+        assert_eq!(report.snapshot().budget, slot * 64);
+
+        let none = feed.set_cache_budget(0).unwrap();
+        assert_eq!(none, 0);
+        assert_eq!(feed.cache_capacity(), 0);
+        assert_eq!(feed.cache_shrinks(), 2);
+        feed.ask(&[(0, &[3u32])]).unwrap();
+        let staged = feed.rows().unwrap();
+        assert_eq!(staged.tokens(), 1);
+        assert_eq!(memory_reads(&feed), 48);
+    }
+
+    #[test]
+    fn row_cache_oversized_growth_failure_is_reported_and_keeps_the_cache() {
+        let e = Engram { row_dim: 256, ..synthetic_engram() };
+        let row_bytes = row_bytes(&e).unwrap();
+        let table = synthetic_table(1200, row_bytes);
+        let report = Arc::new(RowCacheReport::new());
+        let cache =
+            EngramCache { budget: row_bytes + 25, limit: usize::MAX, report: Some(report.clone()) };
+        let mut config = small_config(4, true);
+        config.n_vocab = 64;
+        config.engram = Some(e);
+        let mut feed = EngramFeed::in_memory_with_cache(&config, table, cache, 1).unwrap();
+        let before = feed.cache_budget();
+        let error = feed.set_cache_budget(usize::MAX).unwrap_err();
+        match error {
+            EngramError::Memory { what, .. } => assert_eq!(what, "the Engram row cache"),
+            other => panic!("unexpected error: {other}"),
+        }
+        assert_eq!(feed.cache_budget(), before);
+        assert_eq!(feed.cache_failures(), 1);
+        let snapshot = report.snapshot();
+        assert_eq!(snapshot.failures, 1);
+        assert!(snapshot.last_failure.is_some());
+        assert_eq!(snapshot.budget, before);
+        assert_ne!(before, usize::MAX);
+    }
+
+    #[test]
+    fn an_oversized_row_cache_budget_is_refused_before_allocation() {
+        let e = Engram { row_dim: 256, ..synthetic_engram() };
+        let row_bytes = row_bytes(&e).unwrap();
+        let table = synthetic_table(1200, row_bytes);
+        let report = Arc::new(RowCacheReport::new());
+        let cache =
+            EngramCache { budget: usize::MAX, limit: usize::MAX, report: Some(report.clone()) };
+        let mut config = small_config(4, true);
+        config.n_vocab = 64;
+        config.engram = Some(e);
+        let error = EngramFeed::in_memory_with_cache(&config, table, cache, 1).unwrap_err();
+        assert!(matches!(error, EngramError::Memory { what: "the Engram row cache", .. }));
+        assert_eq!(report.snapshot().failures, 1);
     }
 }

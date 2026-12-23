@@ -157,6 +157,7 @@ fn part_for(c: &Conductor, slot: u32) -> StepPart {
         kind: PartKind::Prefill { completes: false },
         from: a.state_pos(),
         replay: false,
+        rows_to_anchor: 0,
     }
 }
 

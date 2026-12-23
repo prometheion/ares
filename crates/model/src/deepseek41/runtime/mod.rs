@@ -28,6 +28,7 @@
 mod device;
 pub mod engram;
 mod frame;
+mod late;
 mod load;
 mod model;
 mod part;
@@ -36,7 +37,7 @@ mod select;
 pub mod state;
 
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 
 pub use device::DeepSeek41Device;
 pub use frame::Frame;

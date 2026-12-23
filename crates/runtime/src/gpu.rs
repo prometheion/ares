@@ -93,12 +93,34 @@ pub struct GpuConfig {
 /// The page-locked RAM an executor over `model` needs to run at all: the step
 /// record, the image stage and the read-back buffers of every device.
 pub fn required_ram(model: &dyn Model, max_slots: u32) -> u64 {
-    let max_rows = model.max_rows();
-    record::max_bytes(max_rows, max_slots, model.logit_rows(), model.vocab(), model.lora_count())
-        as u64
-        + image_stage_values(model) as u64 * 4
-        + model.devices() as u64 * read_back_bytes(model.logit_rows(), max_rows) as u64
-        + model.pinned_ram()
+    executor_ram(
+        model.devices(),
+        model.max_rows(),
+        max_slots,
+        model.logit_rows(),
+        model.vocab(),
+        model.lora_count(),
+        image_stage_values(model),
+    ) + model.pinned_ram()
+}
+
+/// The page-locked RAM an executor of the given shape needs to run at all,
+/// before the model's own [`Model::pinned_ram`]: the step record, the image
+/// stage and the read-back buffers of every device. A model planning its
+/// share of `--ram` before it is built calls this to reserve what the
+/// executor takes first.
+pub fn executor_ram(
+    devices: usize,
+    max_rows: u32,
+    max_slots: u32,
+    logit_rows: u32,
+    vocab: u32,
+    loras: u32,
+    image_stage_values: usize,
+) -> u64 {
+    record::max_bytes(max_rows, max_slots, logit_rows, vocab, loras) as u64
+        + image_stage_values as u64 * 4
+        + devices as u64 * read_back_bytes(logit_rows, max_rows) as u64
 }
 
 /// The most image rows one step takes: the stage holds that many. A step

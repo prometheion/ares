@@ -73,7 +73,7 @@ pub use placement::{
     DeviceMemory, DevicePlan, PartPlan, Placement, TensorChoice, TensorPlan, ram_tier_bytes,
     read_time,
 };
-pub use prune::{PruneMask, PruneSetup, PruneStats};
+pub use prune::{PruneMask, PruneSetup, PruneStats, prune_mask_bytes};
 pub use roles::{LayerTrial, RoleMemory, RoleTime, RoleTrial};
 pub use runtime::{
     ExpertCosts, NearPrice, OpenError, Qwen4Exp, StageReport, TierWant, WindowPrice, away_bytes,

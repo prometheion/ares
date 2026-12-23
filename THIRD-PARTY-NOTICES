@@ -470,7 +470,10 @@ activation roundings; after tools/ds4/ref.py, ref_gguf.py, engram_hash.py,
 pack_gguf.py and src/ds4/ds4_model.cu, ds4_kernels.cu of Project Maya; MIT).
 Also crates/cuda/kernels/ds4.cu and crates/cuda/src/ds4.rs (the DeepSeek-V4.1
 embedding, hyper-connection, compressor, indexer and reference-path kernels,
-after the same Maya files).
+after the same Maya files). Also crates/model/src/deepseek41/profile.rs and
+crates/model/examples/ds4_profile.rs (conversion and corpus counting of the
+starting expert profile, after tools/ds4/profile.py), and the counts of
+data/expert-profile-ds4.bin (Maya's data/expert-profile-ds4.bin; MIT).
 
 MIT License
 

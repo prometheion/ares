@@ -354,6 +354,30 @@ fn the_reference_runs_and_is_deterministic() {
 }
 
 #[test]
+fn the_reference_counts_the_routed_experts_it_picks() {
+    with_model(builder(4), |config, weights| {
+        let reference = Reference::new(config, weights).record_routes(true);
+        assert_eq!(reference.take_route_counts().unwrap(), vec![vec![0u64; 4]; 4]);
+        let tokens = [1, 2, 3, 2, 4];
+        reference.forward(&mut SequenceState::new(config), &tokens, LogitRows::None).unwrap();
+        let counts = reference.take_route_counts().unwrap();
+        assert_eq!(counts.len(), config.n_layer);
+        for row in &counts {
+            assert_eq!(row.len(), config.experts.count);
+            assert_eq!(row.iter().sum::<u64>(), (tokens.len() * config.experts.used) as u64);
+        }
+        assert!(counts.iter().any(|row| row.iter().any(|&count| count > 0)));
+        // Taking them resets the counts.
+        assert!(
+            reference.take_route_counts().unwrap().iter().all(|row| row.iter().all(|&c| c == 0))
+        );
+        // Without recording there is nothing to take.
+        let plain = Reference::new(config, weights);
+        assert!(plain.take_route_counts().is_none());
+    });
+}
+
+#[test]
 fn engram_hashes_use_the_compressed_token_map_and_pad() {
     let e = { with_model(builder(4), |config, _| config.engram.clone().unwrap()) };
     let rows = ares_model::deepseek41::reference::engram_hash_rows(&e, 0, 0, 5, &[]);

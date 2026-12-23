@@ -483,6 +483,7 @@ impl Conductor {
         let first_cell = part.from as u32;
         // The rows of a prompt are certain: recurrent state advances with them.
         writer.segment(part.slot, first_cell, part.rows, true).map_err(full)?;
+        writer.segment_rows_to_anchor(part.rows_to_anchor).map_err(full)?;
         if part.replay {
             writer.replay().map_err(full)?;
         }
