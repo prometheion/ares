@@ -32,13 +32,14 @@ pub(crate) fn image(name: &str) -> Result<&'static [u8]> {
         .ok_or_else(|| Error::NoSuchKernel(name.to_owned()))
 }
 
+/// The shader `name` as build.rs listed it: its variants and the rows of a workgroup.
+fn shader(name: &str) -> Result<&'static Image> {
+    IMAGES.iter().find(|i| i.name == name).ok_or_else(|| Error::NoSuchKernel(name.to_owned()))
+}
+
 /// Every variant of the shader `name`, in the order build.rs made them.
 pub(crate) fn variants(name: &str) -> Result<&'static [&'static [u8]]> {
-    IMAGES
-        .iter()
-        .find(|i| i.name == name)
-        .map(|i| i.variants)
-        .ok_or_else(|| Error::NoSuchKernel(name.to_owned()))
+    shader(name).map(|i| i.variants)
 }
 
 /// The name of the shader whose SPIR-V `spirv` is (with its variant's number after a `#` where
@@ -142,14 +143,24 @@ struct Weight {
     functions: Vec<Arc<Lazy>>,
 }
 
+/// The exact kernel of one quantized type on one device.
+#[derive(Debug, Clone)]
+struct Exact {
+    ty: GgmlType,
+    /// Output rows one workgroup computes: kept here, since a launch that looked it up in
+    /// [`IMAGES`] cost more host time than recording it (a decode step makes hundreds).
+    rows_per_group: u32,
+    /// One pipeline for each number of activation rows.
+    functions: Vec<Arc<Lazy>>,
+}
+
 /// The kernels of this module on one device.
 #[derive(Debug, Clone)]
 pub(crate) struct Quantized {
     quantize_act: Function,
     types: Vec<Weight>,
-    /// The exact kernels of the quantized types, one pipeline for each number of activation
-    /// rows.
-    exact: Vec<(GgmlType, Vec<Arc<Lazy>>)>,
+    /// The exact kernels of the quantized types.
+    exact: Vec<Exact>,
     /// The codebooks (`IQ_TABLES`) in device memory.
     tables: Arc<DeviceBuffer>,
 }
@@ -207,8 +218,12 @@ impl Quantized {
             .into_iter()
             .filter(|ty| has_exact_kernel(*ty))
             .map(|ty| {
-                let variants = variants(&format!("mmvx_{}", ty.name()))?;
-                Ok((ty, variants.iter().map(|v| Lazy::new(device, v)).collect()))
+                let image = shader(&format!("mmvx_{}", ty.name()))?;
+                Ok(Exact {
+                    ty,
+                    rows_per_group: MMVQ_WARPS * image.rows,
+                    functions: image.variants.iter().map(|v| Lazy::new(device, v)).collect(),
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         let tables = upload_tables(device)?;
@@ -219,7 +234,7 @@ impl Quantized {
     pub(crate) fn prepare(&self, types: &[GgmlType]) -> Result<()> {
         let wanted: Vec<&Weight> = self.types.iter().filter(|w| types.contains(&w.ty)).collect();
         let mut all: Vec<&Arc<Lazy>> = wanted.iter().flat_map(|w| w.functions.iter()).collect();
-        all.extend(self.exact.iter().filter(|(ty, _)| types.contains(ty)).flat_map(|(_, f)| f));
+        all.extend(self.exact.iter().filter(|e| types.contains(&e.ty)).flat_map(|e| &e.functions));
         crate::kernels::parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
     }
 
@@ -361,7 +376,8 @@ impl Quantized {
             // SAFETY: the float kernels read the f32 section only.
             return unsafe { self.matvec(stream, ty, w, q, y, n_in, n_out, n_batch, grid_limit) };
         }
-        let Some((_, functions)) = self.exact.iter().find(|(t, _)| *t == ty) else {
+        let Some(Exact { rows_per_group, functions, .. }) = self.exact.iter().find(|e| e.ty == ty)
+        else {
             return Err(Error::invalid(
                 "exact weight kernel type",
                 format!("{ty} holds no weights"),
@@ -390,9 +406,7 @@ impl Quantized {
             .u32(n_out)
             .u32(n_batch)
             .ptr(self.tables.ptr());
-        let rows_per_group = MMVQ_WARPS
-            * IMAGES.iter().find(|i| i.name == format!("mmvx_{}", ty.name())).map_or(4, |i| i.rows);
-        let groups = n_out.div_ceil(rows_per_group);
+        let groups = n_out.div_ceil(*rows_per_group);
         // SAFETY: the argument list matches mmvx.glsl (mmvf.glsl's with `tables`); the ranges are the
         // caller's guarantee.
         unsafe { function.launch(stream, crate::kernels::grid_1d(groups, grid_limit), args) }
