@@ -154,10 +154,13 @@ fn the_top_is_the_exact_top_with_ties() {
         let mut rng = common::Rng(0xd1f1a5 + ordinal as u64);
         // The widths: below a chunk, a chunk and one column more, a drafter's draft vocabulary
         // (the 27B's), Glimmer's head, a large vocabulary, and the last width the merge takes.
-        for n in [16usize, 100, 1000, 2048, 2049, 4096, 66_343, 117_083, 202_048] {
+        for n in [16usize, 100, 1000, 2048, 2049, 4096, 66_343, 117_083, 202_048, 786_432] {
             for rows in [1usize, 2, 7, 15, 16] {
                 // The widest cases once per shape with a few rows, the narrow ones with all.
                 if n > 100_000 && rows > 7 && rows != 15 {
+                    continue;
+                }
+                if n > 500_000 && rows > 2 {
                     continue;
                 }
                 for (i, shape) in SHAPES.into_iter().enumerate() {
