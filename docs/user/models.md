@@ -122,6 +122,12 @@ All 28 GGUF weight types load, in every tensor:
 | 4-bit floats | `MXFP4`, `NVFP4` |
 | Floats | `F32`, `F16`, `BF16` |
 
+llama.cpp's converter writes a scale beside each matrix of an NVFP4 or FP8 checkpoint
+(`<matrix>.scale`), which multiplies the matrix's products. Ares does not apply these scales: a
+file whose scales are all 1 loads, and a file with any other scale is refused by the scale's name.
+The scales of the inputs (`<matrix>.input_scale`) change nothing in Ares's products and are
+accepted.
+
 On Flash-Next the CPU computes the experts that are missing on the card. Its fast kernels cover
 the types of the Flash-Next files Ares was tested with. Experts in other types take a slower path
 on the CPU.

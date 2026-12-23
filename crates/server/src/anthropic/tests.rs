@@ -337,6 +337,10 @@ fn context_edits_are_read_with_anthropics_defaults_and_the_turns_counted() {
     let late = with(json!({"context_management": {"edits": [
         {"type": "clear_tool_uses_20250919"}, {"type": "clear_thinking_20251015"}]}}));
     assert!(refused(late).1.contains("first"));
+    // Each edit costs counts of the prompt: one of each kind (#398).
+    let twice = with(json!({"context_management": {"edits": [
+        {"type": "clear_tool_uses_20250919"}, {"type": "clear_tool_uses_20250919"}]}}));
+    assert!(refused(twice).1.contains("once"));
     for bad in [
         json!({"type": "clear_tool_uses_20250919", "trigger": {"type": "turns", "value": 1}}),
         json!({"type": "clear_tool_uses_20250919", "keep": {"type": "input_tokens", "value": 1}}),

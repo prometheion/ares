@@ -409,6 +409,39 @@ fn a_tensor_the_architecture_has_no_use_for_is_named() {
     );
 }
 
+/// llama.cpp's converter writes a scale of their own beside the matrices of an NVFP4 or FP8
+/// file (`<matrix>.scale`, which it multiplies into the matrix's products) and the scale of
+/// their inputs (`<matrix>.input_scale`, which it divides out before it rounds them and
+/// multiplies back after). Ares applies no scale of a matrix: a file whose scales are not 1 is
+/// refused by the scale's name, as it would compute every product of the matrix off by that
+/// factor. Scales of 1 change nothing, and an input's scale changes nothing in Ares's
+/// products, whose inputs are rounded with a scale for every 32 values: the file loads (#249).
+#[test]
+fn a_scale_of_a_matrix_is_refused_unless_it_is_one() {
+    let scaled = |name: &str, value: f32| {
+        let mut synth = Synth::new(Spec::default());
+        synth.tensors.push(common::Tensor::new(name.into(), vec![1], GgmlType::F32, vec![value]));
+        synth
+    };
+    let e = load_error(&scaled("token_embd.scale", 0.5).builder());
+    assert!(
+        matches!(&e, Error::File(FileError::MatrixScale { name, weight, value })
+            if name == "token_embd.scale" && weight == "token_embd.weight" && *value == 0.5),
+        "{e}"
+    );
+    assert!(e.to_string().contains("does not apply"), "{e}");
+    for (name, value) in [("token_embd.scale", 1.0), ("token_embd.input_scale", 3.5)] {
+        let synth = scaled(name, value);
+        let dir = TempDir::new("scale");
+        let gguf = Gguf::open(dir.file("model.gguf", &synth.builder().build())).unwrap();
+        let config = Config::from_gguf(&gguf).unwrap();
+        Weights::load(&gguf, &config).unwrap_or_else(|e| panic!("{name} = {value}: {e}"));
+    }
+    // A scale beside no matrix is a tensor the architecture has no use for.
+    let e = load_error(&scaled("blk.0.nothing.scale", 1.0).builder());
+    assert!(matches!(&e, Error::File(FileError::UnexpectedTensor { .. })), "{e}");
+}
+
 #[test]
 fn a_vocabulary_that_disagrees_with_the_embedding_table_is_refused() {
     let mut synth = Synth::new(Spec::default());

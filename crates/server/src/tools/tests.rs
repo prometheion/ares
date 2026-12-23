@@ -47,6 +47,16 @@ fn splitter_in(format: ToolFormat, parallel: bool) -> CallSplitter {
     CallSplitter::new(format, tools, parallel, "call_".into())
 }
 
+/// The splitters of the completions of one request read one copy of the tools' schemas, which
+/// can be most of a request (#401), and each gives its calls ids of its own.
+#[test]
+fn the_completions_of_a_request_share_the_schemas_of_its_tools() {
+    let first = splitter();
+    let second = first.with_id("call_other_".into());
+    assert!(second.shares_tools_with(&first));
+    assert_eq!(second.trigger(), first.trigger());
+}
+
 /// What a reply comes to: its content, and each call as its id, its name and
 /// its arguments.
 #[derive(Debug, Default, PartialEq, Eq)]
