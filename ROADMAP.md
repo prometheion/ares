@@ -97,8 +97,7 @@ These do not wait for the profile.
   - the prompt cache: #29, #364;
   - drafting and determinism: #356, #82, and what is left of #363;
   - server bounds: #402;
-  - inputs: #407 and #471 (NVFP4 files with a scale for each matrix);
-  - tests that fail for their own reasons: #487, #488.
+  - inputs: #471 (NVFP4 files with a scale for each matrix).
 - **Features:** #360, #27, #282, #328, #310, #312.
 - **FP4 on Blackwell** (#444): Basalt's prompt kernels for NVFP4 and MXFP4 files, taken over once such files load right (#471).
 
