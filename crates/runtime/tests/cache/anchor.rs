@@ -116,9 +116,9 @@ fn long(inside: bool) -> impl Fn(&mut SyntheticConfig) {
 /// A conversation of several turns whose last reply the client sends back in
 /// other words (thinking dropped, a call's arguments completed), after replies
 /// short and long enough for checkpoints of their own: each turn finds the text
-/// up to the last prompt's end and replays less than a page of it.
+/// up to the last prompt's end and replays no more of it than the turn before.
 #[test]
-fn every_turn_after_a_reply_sent_back_otherwise_resumes_at_the_last_prompt_s_end() {
+fn every_turn_after_a_reply_sent_back_otherwise_finds_the_last_prompt_and_replays_a_turn() {
     for inside in [true, false] {
         for reply in [6, 100] {
             let e = floor(inside, 1);
@@ -131,8 +131,10 @@ fn every_turn_after_a_reply_sent_back_otherwise_resumes_at_the_last_prompt_s_end
                 let (cached, replayed) = (got.report.cached_tokens, got.report.replayed_rows);
                 let case = format!("inside {inside}, replies of {reply}, turn {turn}");
                 assert!(cached + PAGE >= before, "{case}: {cached} of {before} found");
-                // A long reply's checkpoints outlast an anchor that spares half as much.
-                assert!(replayed <= PAGE.max(2 * reply), "{case}: {replayed} replayed");
+                // The state at the end of the reply may have taken the place of its prompt's
+                // anchor: the rows of the last turn then, from where that one resumed.
+                let turn_before = reply + 30 + 170 * (turn as u32).saturating_sub(1);
+                assert!(replayed <= turn_before + SPACING, "{case}: {replayed} replayed");
                 assert_eq!(got.run.text, fresh_run(long(inside), &text, reply).text, "{case}");
             }
             e.consistent();
@@ -455,4 +457,143 @@ fn a_replay_for_a_save_inside_a_step_that_found_no_place_says_so() {
     let replay = progress.first().and_then(|first| first.replay).expect("rows run again");
     assert_eq!((replay.from, replay.why), (2 * SPACING, LostState::NoPlace), "{replay:?}");
     e.consistent();
+}
+
+/// What an agent sends beside its long conversation between two turns, a title, a summary,
+/// two or three at once, does not cost the conversation its place: each turn replays no more
+/// than its last reply, but for the first, which may replay the rows since the checkpoint
+/// before the prompt's end. Until review 2 of #491 the anchors of requests that run or ran side by
+/// side outranked a conversation of any length, and every turn replayed all of it.
+#[test]
+fn short_requests_between_the_turns_of_a_long_conversation_leave_it_its_place() {
+    for (inside, slots, sides) in
+        [(true, 1, 3), (true, 2, 2), (true, 4, 1), (true, 4, 3), (false, 2, 2), (false, 4, 3)]
+    {
+        for room in [0, 3, 6] {
+            for (len, reply) in [(40, 10), (150, 10), (150, 150)] {
+                let ram = PinnedRam::new(4 << 20);
+                ram.want_experts(
+                    if room == 0 { 1 << 40 } else { (4 << 20) - room * CHECKPOINT },
+                    0,
+                );
+                let gate = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
+                let e = floor_with(inside, slots, ram, gated(&gate));
+                let mut text = text_of(36, 2000);
+                for turn in 0..5 {
+                    let got = e.ask(&text, 20);
+                    let case = format!(
+                        "inside {inside}, {slots} slots, room {room}, {sides} of {len} and {reply}, \
+                         turn {turn}: {:?}",
+                        got.report
+                    );
+                    let most = if turn == 1 { 2 * SPACING } else { 20 + PAGE };
+                    assert!(got.report.replayed_rows <= most, "{case}");
+                    text = format!("{text}{}{}", got.run.text, text_of(80 + turn, 60));
+                    let mut asks: Vec<String> =
+                        (0..sides).map(|i| text_of(9000 + 10 * turn + i, len)).collect();
+                    side_by_side(&e, &mut asks, &gate, reply, |_| String::new());
+                }
+                e.consistent();
+            }
+        }
+    }
+}
+
+/// A long conversation that never comes back gives its place up to a short one that goes on
+/// with side requests of its own, after a few turns.
+#[test]
+fn a_long_conversation_that_never_comes_back_makes_way_for_a_short_one() {
+    for inside in [true, false] {
+        for (gone, goes_on, sides) in [(3000, 300, 1), (3000, 700, 2), (1500, 300, 1)] {
+            let ram = PinnedRam::new(4 << 20);
+            ram.want_experts(1 << 40, 0);
+            let gate = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
+            let e = floor_with(inside, 4, ram, gated(&gate));
+            e.ask(&text_of(35, gone), 20);
+            let mut text = text_of(36, goes_on);
+            for turn in 0..9 {
+                let got = e.ask(&text, 20);
+                let case = format!("inside {inside}, {gone} and {goes_on}, turn {turn}");
+                let most = if turn < 4 { u32::MAX } else { 20 + PAGE };
+                assert!(got.report.replayed_rows <= most, "{case}: {:?}", got.report);
+                text = format!("{text}{}{}", got.run.text, text_of(80 + turn, 20));
+                let mut asks: Vec<String> =
+                    (0..sides).map(|i| text_of(9000 + 10 * turn + i, 40)).collect();
+                side_by_side(&e, &mut asks, &gate, 10, |_| String::new());
+            }
+            e.consistent();
+        }
+    }
+}
+
+/// An agent's turns whose replies come back whole with a longer result after each: most of
+/// them replay nothing, as the state at the reply's end takes the place of the prompt's
+/// anchor while the checkpoint the request resumed from stays. With the anchor kept instead,
+/// each turn replayed its reply.
+#[test]
+fn an_agent_s_turns_with_results_longer_than_the_replies_replay_little() {
+    for inside in [true, false] {
+        for (reply, result) in [(60u64, 200), (150, 400)] {
+            let (mut rows, mut turns) = (0, 0);
+            for seed in 0..4 {
+                let e = floor(inside, 1);
+                let mut rng = Rng(seed + 9);
+                let mut text = text_of(3000 + seed, 700 + 13 * seed as usize);
+                for turn in 0..20 {
+                    let say = (reply / 2 + rng.below(reply)) as u32;
+                    if text.len() as u32 + say >= 4000 {
+                        break;
+                    }
+                    let got = e.ask(&text, say);
+                    rows += got.report.replayed_rows;
+                    turns += 1;
+                    let more =
+                        text_of(7000 + 50 * seed + turn, (result / 2 + rng.below(result)) as usize);
+                    text = format!("{text}{}{more}", got.run.text);
+                }
+                e.consistent();
+            }
+            let case = format!("inside {inside}, replies of {reply}, results of {result}");
+            assert!(rows <= turns * 2 * PAGE, "{case}: {rows} rows in {turns} turns");
+        }
+    }
+}
+
+/// Requests that wait behind short ones that keep coming read their states from the drive a
+/// bounded number of times. Until review 2 of #491 the short prompts' anchors pushed a waiting
+/// one's state out, and it was read again after each start and end: 72 to 664 times during
+/// 1500 short requests.
+#[test]
+fn a_request_that_waits_under_load_reads_the_drive_a_few_times() {
+    for (inside, waiting) in [(true, 1), (true, 3), (false, 1), (false, 3)] {
+        let dir = TempDir::new("waits");
+        let ram = PinnedRam::new(4 << 20);
+        ram.want_experts(1 << 40, 0);
+        let e = floor_over(inside, 3, Some(store(&dir.0)), ram, |host| {
+            host.with_row_cost(Duration::from_micros(100), Duration::from_micros(1))
+        });
+        let texts: Vec<String> = (0..waiting).map(|i| text_of(5 + i, 1200)).collect();
+        let texts: Vec<String> = (texts.iter())
+            .map(|text| format!("{text}{}{}", e.ask(text, 20).run.text, text_of(60, 40)))
+            .collect();
+        for i in 0..4 {
+            e.ask(&text_of(700 + i, 700), 20);
+        }
+        let before = e.written().counters.ssd.imports;
+        let mut short =
+            (0..).map(|i| start(&e.rt, request(&text_of(5000 + i, 30), Some(8))).unwrap());
+        let mut line: std::collections::VecDeque<Handle> = short.by_ref().take(6).collect();
+        let asks: Vec<Handle> =
+            texts.iter().map(|text| start(&e.rt, request(text, Some(8))).unwrap()).collect();
+        for _ in 0..200 {
+            drop(line.pop_front().expect("others wait").finish());
+            line.extend(short.next());
+        }
+        line.into_iter().for_each(|other| drop(other.finish()));
+        asks.into_iter().for_each(|ask| drop(ask.finish()));
+        let imports = e.snapshot().counters.ssd.imports - before;
+        // Eight times at most for each (`ASKS` of the cache).
+        assert!(imports <= 8 * waiting, "inside {inside}, {waiting} wait: {imports} reads");
+        e.consistent();
+    }
 }

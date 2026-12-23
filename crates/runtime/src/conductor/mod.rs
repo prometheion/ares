@@ -120,7 +120,7 @@ use ares_state::{
     Boundary, Chain, ChainHash, Owner, PagePool, PageState, PrefixIndex, Priority, Resume, Sequence,
 };
 
-use crate::cache::{Asks, Cache, Checks};
+use crate::cache::{Cache, Checks};
 use crate::config::RuntimeConfig;
 use crate::exec::{Clock, ExecError, Executor, SequenceFault, StepMeta, StepOutput};
 use crate::image::{ImageInput, ImageName, ImageRows, ImageSpan, ImageStore, Spans, cell_name};
@@ -372,8 +372,8 @@ struct Active {
     waits_for: Option<ChainHash>,
     /// Whether the request was held back once at least.
     was_held: bool,
-    /// What it has asked the drive for.
-    asks: Asks,
+    /// How often it has asked the drive for its text ([`Cache::probe_for`]).
+    asks: u32,
     /// Whether pages of its prompt came back from RAM while it waited. It
     /// brings pages back once: two requests that wait would otherwise take
     /// the pool's pages from each other at every step.

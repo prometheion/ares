@@ -122,7 +122,7 @@ fn a_checkpoint_leaves_for_the_drive_before_the_machine_gets_its_place_back() {
     assert!(kept.store_states >= 4, "{kept:?}");
 
     // The same text on a machine that runs out of memory while the step
-    // with the third save is under way: the allowance of the prompt cache
+    // with the second save is under way: the allowance of the prompt cache
     // falls to its floor, one place, and the conductor is told to trim.
     let dir = TempDir::new("short");
     let memory = Arc::new(TestMachine::new(PLENTY));
@@ -132,7 +132,7 @@ fn a_checkpoint_leaves_for_the_drive_before_the_machine_gets_its_place_back() {
         config(Some(store(&dir.0))),
         memory.machine(),
         Some(Box::new(move |record| {
-            if saves(record) && seen.fetch_add(1, Ordering::SeqCst) == 2 {
+            if saves(record) && seen.fetch_add(1, Ordering::SeqCst) == 1 {
                 short.has(0);
             }
         })),

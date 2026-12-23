@@ -124,7 +124,7 @@ impl Conductor {
         // What the cache has for the prompt now. A request whose first
         // missing page another sequence is computing is held back. A request
         // that does not use the cache asks it nothing.
-        let mut asks = Asks::default();
+        let mut asks = 0;
         let (chain, cached, idle_full, idle_tail, waits_for, brought_back, wants) =
             match self.cache.as_mut().filter(|_| uses_cache) {
                 Some(cache) => {

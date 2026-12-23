@@ -16,21 +16,32 @@
 //! of its prompt's end, or until it is taken the one the request resumed from.
 //! Where that one lies within a page of the prompt's end already (a short
 //! message on a long history), it stays the anchor, and what is taken at the
-//! prompt's end is a plain one. The cache knows the anchors of as many
-//! conversations as run at once (the slots), the one used last first, from the
-//! start of a request on: a new one drops the oldest that ended before
-//! anything asks for a place.
+//! prompt's end is a plain one. The cache remembers the conversations of the
+//! last requests ([`CONVERSATIONS`]), each from the start of its request on.
+//! When the anchor of one has gone, the checkpoint before it is where the
+//! conversation goes on, and takes the anchor's part.
 //!
 //! What goes for room is the checkpoint that is likely to spare the next
-//! requests the fewest rows: the rows a prompt replays more without it (the
-//! distance to the checkpoint before it) times how likely one resumes there
-//! ([`Cache::next_to_go`]). The likelihoods, in shares of each other, for the
-//! newest conversation and those read side by side with it:
+//! requests the fewest rows ([`Cache::next_to_go`]). Its worth is
+//!
+//! - the rows a prompt replays more without it: the distance to the checkpoint
+//!   before it;
+//! - times the length of the text up to it: a long conversation comes back, and
+//!   a short text is often one question (a title, a summary) and nothing after;
+//! - times how likely a request resumes there, in shares of each other (below);
+//! - divided by the square of one more than the requests that have started
+//!   since it was used. The newest conversation's anchor and what comes after it
+//!   are not divided.
+//!
+//! The shares:
 //!
 //! - 16 for the last checkpoint after the anchor, of the reply or at its end: the
 //!   next turn of an agent sends the reply back whole;
 //! - 8 for the anchor: the reply comes back in other words (its thinking
-//!   dropped), or the same prompt is asked again;
+//!   dropped), or the same prompt is asked again. 4 against the state at its own
+//!   request's end while the checkpoint that request resumed from is there: a
+//!   reply in other words then costs the rows of one turn, and a whole one, which
+//!   is what most turns of an agent send, none;
 //! - 1 for the last checkpoint at or before the start of the last message, of a
 //!   request that resumed from nothing: the same text with another last message
 //!   parts there. A message longer than the spacing of checkpoints (a document
@@ -38,21 +49,19 @@
 //!   text nothing is known: the last checkpoint that lies the distance between
 //!   two messages' checkpoints before the end then, as one closer spares little
 //!   that the anchor does not;
-//! - 1/16 for any other of the conversation, which later ones have passed.
+//! - 32 for a root, where every new conversation of an agent starts. The text up
+//!   to it is short beside those of the conversations that start there;
+//! - 4 more, never divided, for the one the newest request resumed from, wherever
+//!   it lies: other requests may fork from it as this one did (#198);
+//! - 1 for any other, and 1/16 for one of the newest conversation or one that
+//!   later requests have passed.
 //!
-//! And for all of them:
-//!
-//! - 4 for a root, where every new conversation of an agent starts;
-//! - 4 more for the one the newest request resumed from, wherever it lies:
-//!   other requests may fork from it as this one did (#198);
-//! - 1 for any other, and 1/16 when later requests have passed it.
-//!
-//! Those of roots and of other conversations are divided by the requests that
-//! have started since the checkpoint was used. A checkpoint that comes in and
-//! is likely to spare less than all there are is not taken. The likelihoods
-//! are chosen by hand and checked with made-up histories
-//! (`tests/cache/histories.rs`): twice or half of one moves rows between the
-//! kinds of history and changes their sum by a few percent.
+//! A checkpoint that comes in and is likely to spare less than all there are is
+//! not taken, but for an anchor: a new conversation would replay its text at each
+//! turn while older ones hold the places. The shares are chosen by hand and
+//! checked with made-up histories (`tests/cache/histories.rs`): twice or half of
+//! one moves rows between the kinds of history and changes their sum by a few
+//! percent.
 //!
 //! With a level on SSD, what goes comes back in the time of about a page of
 //! rows, and counts for no more than that. What the drive does not get counts in
@@ -61,16 +70,13 @@
 //! not never reaches the drive: taking it only in place of one that comes back
 //! replayed twice the rows (2400 made-up histories).
 //!
-//! Two kinds outlast all others, whatever they spare: the anchor of a request
-//! that runs, but for its own new one, and before it the checkpoint a waiting
-//! request is to resume from and one that has just come back from the drive for
-//! it. Two that came back in one pump went in the trim after it for a remembered
-//! anchor, neither prompt found its own, and both read the drive again for ever
-//! (review 1 of #491). With a drive that gets the anchor of the request that
-//! runs, that one goes before those, as the waiting request would find its own
-//! gone as often as it came back and replay all of its text; and it goes for
-//! whatever comes in, as nothing of a prompt would reach the drive otherwise while
-//! another request waits.
+//! Where a waiting request is to resume, and what has just come back from the
+//! drive for one, outlasts all others, whatever it spares. Two that came back in
+//! one pump went in the trim after it for a remembered anchor, neither prompt
+//! found its own, and both read the drive again for ever (review 1 of #491). An
+//! anchor of a request that runs has no such rank: until review 2 it had, and two
+//! short requests side by side between the turns of a long conversation pushed
+//! that one out at every turn.
 
 use std::collections::VecDeque;
 
@@ -121,24 +127,20 @@ pub(super) enum For {
     Free,
 }
 
-/// Whether a request needs the checkpoint now, whatever it spares: what goes last goes last.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Kept {
-    Not,
-    /// The anchor of a request that runs, which the drive has or gets as it goes.
-    RunsAndComesBack,
-    Wanted,
-    Runs,
-}
+/// The conversations the cache remembers, or as many as run at once where that is more: the long
+/// one between an agent's side requests is one of the last few.
+const CONVERSATIONS: usize = 8;
 
 /// How likely a request resumes from a checkpoint, in shares of each other (the module
 /// documentation).
-const OTHER: u64 = 1024;
+const PASSED: u64 = 1;
+const OTHER: u64 = 16 * PASSED;
 const END: u64 = 16 * OTHER;
 const ANCHOR: u64 = 8 * OTHER;
-const ROOT: u64 = 4 * OTHER;
+/// The anchor against the state at its own request's end.
+const ANCHOR_OR_END: u64 = 4 * OTHER;
+const ROOT: u64 = 32 * OTHER;
 const RESUMED: u64 = 4 * OTHER;
-const PASSED: u64 = OTHER / 16;
 
 /// One request's conversation.
 #[derive(Clone, Copy, Debug)]
@@ -156,26 +158,14 @@ struct Turn {
     prompt_len: u64,
     /// Another last message parts from the prompt here at the earliest that counts.
     parts_at: u64,
-    /// When it began and ended, by [`Anchors::clock`]; `None` while it runs.
-    began: u64,
-    ended: Option<u64>,
-}
-
-impl Turn {
-    /// `self` was read side by side with `other`, from another checkpoint.
-    fn beside(&self, other: &Turn) -> bool {
-        self.ended.is_none_or(|ended| ended > other.began)
-            && (self.from.is_none() || self.from != other.from)
-    }
+    ended: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Anchors {
-    /// The conversation used last at the end; at most `slots` of them.
+    /// The conversation used last at the end; at most `most` of them.
     turns: Vec<Turn>,
-    slots: usize,
-    /// Counts the starts and ends of requests.
-    clock: u64,
+    most: usize,
     /// The index's clock as the newest requests started, the newest last.
     starts: VecDeque<u64>,
     /// Where each waiting request is to resume, and what came back from the drive
@@ -189,17 +179,7 @@ pub(super) struct Anchors {
 
 impl Anchors {
     pub(super) fn new(slots: u32) -> Self {
-        Self { slots: slots.max(1) as usize, ..Self::default() }
-    }
-
-    fn tick(&mut self) -> u64 {
-        self.clock += 1;
-        self.clock
-    }
-
-    /// The requests that have started and ended.
-    pub(super) fn turns_seen(&self) -> u64 {
-        self.clock
+        Self { most: CONVERSATIONS.max(slots as usize), ..Self::default() }
     }
 
     fn turn(&self, owner: Owner) -> Option<&Turn> {
@@ -208,13 +188,12 @@ impl Anchors {
 
     /// The conversation of `turn` is the one used last.
     fn used(&mut self, turn: Turn) {
-        self.turns.retain(|t| {
-            t.owner != turn.owner && (t.ended.is_none() || t.at.is_none() || t.at != turn.at)
-        });
+        self.turns
+            .retain(|t| t.owner != turn.owner && (!t.ended || t.at.is_none() || t.at != turn.at));
         self.turns.push(turn);
         // Those of requests that run outlast those of requests that ended.
-        while self.turns.len() > self.slots {
-            let first = self.turns.iter().position(|t| t.ended.is_some()).unwrap_or(0);
+        while self.turns.len() > self.most {
+            let first = self.turns.iter().position(|t| t.ended).unwrap_or(0);
             self.turns.remove(first);
         }
     }
@@ -294,7 +273,6 @@ impl Cache {
         let parts_at = (boundaries.iter().rev().nth(1).map(|part| part.at))
             .filter(|start| prompt_len.saturating_sub(*start) <= u64::from(spacing))
             .unwrap_or(near);
-        let began = self.anchors.tick();
         self.anchors.used(Turn {
             owner,
             at: None,
@@ -303,8 +281,7 @@ impl Cache {
             near: false,
             prompt_len,
             parts_at,
-            began,
-            ended: None,
+            ended: false,
         });
     }
 
@@ -320,7 +297,7 @@ impl Cache {
     /// goes on with is its own now.
     pub(super) fn anchored_at_start(&mut self, owner: Owner, hash: ChainHash) {
         let before = self.index.checkpoint_owner(hash);
-        self.anchors.turns.retain(|turn| turn.ended.is_none() || Some(turn.owner) != before);
+        self.anchors.turns.retain(|turn| !turn.ended || Some(turn.owner) != before);
         let Some(turn) = self.anchors.turn(owner) else { return };
         let page = u64::from(self.cells_per_page);
         let near = self.position(hash) + page >= turn.prompt_len;
@@ -334,11 +311,10 @@ impl Cache {
     /// The request `owner` has left the devices; with `kept`, what it computed
     /// stays in the cache, and its conversation is the one used last.
     pub(crate) fn turn_ended(&mut self, owner: Owner, kept: bool) {
-        let ended = Some(self.anchors.tick());
         let Some(i) = self.anchors.turns.iter().position(|turn| turn.owner == owner) else {
             return;
         };
-        let turn = Turn { ended, ..self.anchors.turns[i] };
+        let turn = Turn { ended: true, ..self.anchors.turns[i] };
         match (kept, turn.at) {
             (true, _) => self.anchors.used(turn),
             (false, Some(_)) => self.anchors.turns[i] = turn,
@@ -366,10 +342,28 @@ impl Cache {
     }
 
     /// The requests that have started since something was used last, that at `last_used` by the
-    /// index's clock; 1 for what the newest one uses.
-    fn age(&self, last_used: u64) -> u64 {
+    /// index's clock.
+    fn started_since(&self, last_used: u64) -> u64 {
         let later = self.anchors.starts.iter().rev().take_while(|start| **start >= last_used);
-        (later.count() as u64).max(1)
+        later.count() as u64
+    }
+
+    /// The conversations as they go on from the checkpoints there are: the anchor that has gone
+    /// hands its part to the one before it.
+    fn turns_now(&self, ranks: &[CheckpointRank]) -> Vec<Turn> {
+        let there = |at: ChainHash| ranks.iter().any(|rank| rank.hash == at);
+        let before = |turn: &Turn| {
+            (ranks.iter())
+                .filter(|rank| rank.by == Some(turn.owner) && rank.position < turn.prompt_len)
+                .max_by_key(|rank| rank.position)
+                .map(|rank| rank.hash)
+        };
+        (self.anchors.turns.iter())
+            .map(|turn| match turn.at.is_none_or(there) {
+                true => *turn,
+                false => Turn { at: before(turn), ..*turn },
+            })
+            .collect()
     }
 
     /// The checkpoint of the index that goes `why`; `None` when what comes in spares less.
@@ -378,33 +372,35 @@ impl Cache {
             return None;
         }
         let ranks = self.index.checkpoint_ranks(&self.policy);
-        let turns = &self.anchors.turns;
+        let turns = self.turns_now(&ranks);
         let resumed = self.resumed.map(|(_, hash)| hash);
         let new = match why {
             For::New(new) => Some(new),
             For::Floor | For::Trim | For::Free => None,
         };
         // The conversation it is for; for no one's, the one used last.
-        let newest = new.and_then(|new| self.anchors.turn(new.by)).or(turns.last());
-        // Of the newest request and those read beside it: the last checkpoint after the anchor,
-        // where the next turn resumes that sends the reply back whole. One of the reply that
-        // comes in takes that part over.
-        let goes_on: Vec<(&Turn, Option<ChainHash>)> = (turns.iter())
-            .filter(|turn| {
-                newest.is_some_and(|newest| turn.owner == newest.owner || turn.beside(newest))
-            })
-            .map(|turn| {
-                let anchor = turn.at.map_or(0, |at| self.position(at));
-                let last = (ranks.iter())
-                    .filter(|rank| rank.by == Some(turn.owner) && rank.position > anchor)
-                    .max_by_key(|rank| rank.position)
-                    .filter(|_| turn.at.is_some())
-                    .filter(|_| {
-                        !new.is_some_and(|new| new.what == Incoming::Reply && new.by == turn.owner)
-                    });
-                (turn, last.map(|rank| rank.hash))
-            })
-            .collect();
+        let newest =
+            new.and_then(|new| turns.iter().find(|turn| turn.owner == new.by)).or(turns.last());
+        let is_newest = |turn: &Turn| newest.is_some_and(|newest| newest.owner == turn.owner);
+        // The state at the end of the newest request comes in, or one of its reply.
+        let replies = new.is_some_and(|new| new.what == Incoming::Reply);
+        // The last checkpoint after a conversation's anchor, where the next turn resumes that
+        // sends the reply back whole. One of the reply that comes in takes that part over.
+        let last = |turn: &Turn| {
+            let anchor = turn.at.map(|at| self.position(at))?;
+            (ranks.iter())
+                .filter(|rank| rank.by == Some(turn.owner) && rank.position > anchor)
+                .max_by_key(|rank| rank.position)
+                .filter(|_| !(replies && is_newest(turn)))
+                .map(|rank| rank.hash)
+        };
+        let ends: Vec<(&Turn, ChainHash)> =
+            turns.iter().filter_map(|turn| Some((turn, last(turn)?))).collect();
+        // The anchor that gives way to its own request's end, as the checkpoint the request
+        // resumed from is there.
+        let or_end = (newest.filter(|turn| replies && turn.from != turn.at))
+            .filter(|turn| ranks.iter().any(|rank| Some(rank.hash) == turn.from))
+            .and_then(|turn| turn.at);
         // The checkpoint where another last message parts, of a request that resumed from
         // nothing: not one before it when a deeper one comes in.
         let before = (newest.filter(|turn| turn.from.is_none()))
@@ -417,43 +413,32 @@ impl Cache {
                     .map(|rank| rank.hash)
             });
         let page = u64::from(self.cells_per_page);
-        let spares = |rank: &CheckpointRank| {
+        let worth = |rank: &CheckpointRank| {
             let hash = Some(rank.hash);
             // What comes back does in the time of about a page of rows.
             let rows = match self.comes_back(rank) {
                 true => rank.rows_saved.min(page),
                 false => rank.rows_saved,
             };
+            let older = (1 + self.started_since(rank.last_used)).pow(2);
+            let anchor = turns.iter().filter(|turn| turn.at == hash).map(is_newest).max();
+            let end = ends.iter().filter(|(_, end)| *end == rank.hash);
+            let end = end.map(|(turn, _)| is_newest(turn)).max();
             let mine = newest.is_some_and(|turn| rank.by == Some(turn.owner));
-            let age = self.age(rank.last_used);
-            let mut chance = match () {
-                _ if goes_on.iter().any(|(turn, _)| turn.at == hash) => ANCHOR,
-                _ if goes_on.iter().any(|(_, last)| *last == hash) => END,
-                _ if rank.root => ROOT / age,
-                _ if before == hash => OTHER,
-                _ if mine || rank.aged => PASSED / age,
-                _ => OTHER / age,
+            let (share, by) = match (anchor, end) {
+                (Some(_), _) if or_end == hash => (ANCHOR_OR_END, 1),
+                (Some(newest), _) => (ANCHOR, if newest { 1 } else { older }),
+                (None, Some(newest)) => (END, if newest { 1 } else { older }),
+                _ if rank.root => (ROOT, older),
+                _ if before == hash => (OTHER, 1),
+                _ if mine || rank.aged => (PASSED, older),
+                _ => (OTHER, older),
             };
-            if resumed == hash {
-                chance += RESUMED;
-            }
-            rows * chance
+            let more = if resumed == hash { RESUMED } else { 0 };
+            let rows = rows * rank.position;
+            rows * share / by + rows * more
         };
-        let kept = |rank: &CheckpointRank| {
-            if self.anchors.wants(rank.hash) {
-                return Kept::Wanted;
-            }
-            let runs = |turn: &Turn| turn.ended.is_none() && turn.at == Some(rank.hash);
-            // The one a request takes its anchor in place of is not kept for it.
-            let own = |turn: &Turn| {
-                new.is_some_and(|new| new.what == Incoming::Anchor && new.by == turn.owner)
-            };
-            match turns.iter().any(|turn| runs(turn) && !own(turn)) {
-                true if self.comes_back(rank) => Kept::RunsAndComesBack,
-                true => Kept::Runs,
-                false => Kept::Not,
-            }
-        };
+        let wanted = |rank: &CheckpointRank| self.anchors.wants(rank.hash);
         let anchor = |hash| turns.iter().any(|turn| turn.at == Some(hash));
         // The first of the least: the ranking's order among equals.
         let (least, first) = (ranks.iter())
@@ -461,13 +446,13 @@ impl Cache {
             .filter(|rank| {
                 why != For::Free || (rank.aged && resumed != Some(rank.hash) && !anchor(rank.hash))
             })
-            .map(|rank| ((kept(rank), spares(rank)), rank))
+            .map(|rank| ((wanted(rank), worth(rank)), rank))
             .min_by_key(|(least, _)| *least)?;
         let goes = match new {
-            None => why != For::Free || least.0 == Kept::Not,
+            None => why != For::Free || !least.0,
             Some(Newcomer { what: Incoming::Anchor | Incoming::Awaited, .. }) => true,
-            Some(_) if self.ssd.is_some() => least.0 <= Kept::RunsAndComesBack,
-            Some(new) => least <= (Kept::Not, self.spares_new(new, &ranks)),
+            Some(_) if self.ssd.is_some() => !least.0,
+            Some(new) => least <= (false, self.worth_new(new, &ranks)),
         };
         goes.then_some(*first)
     }
@@ -492,8 +477,8 @@ impl Cache {
             && at.is_some_and(|(parent, depth)| self.text_worth(hash, parent, depth))
     }
 
-    /// The rows the checkpoint that comes in spares, weighed as those of the index.
-    fn spares_new(&self, new: Newcomer, ranks: &[CheckpointRank]) -> u64 {
+    /// What the checkpoint that comes in is worth, weighed as those of the index.
+    fn worth_new(&self, new: Newcomer, ranks: &[CheckpointRank]) -> u64 {
         let turn = self.anchors.turn(new.by);
         let before = (ranks.iter())
             .filter(|rank| rank.position < new.at)
@@ -504,14 +489,14 @@ impl Cache {
             .map(|rank| rank.position)
             .max()
             .unwrap_or(0);
-        let rows = new.at - before;
+        let rows = (new.at - before) * new.at;
         match new.what {
             Incoming::Anchor | Incoming::Awaited => u64::MAX,
             Incoming::Reply => rows * END,
             Incoming::Root => rows * ROOT,
             Incoming::Before => rows * OTHER,
             // Another one lies about a spacing before it, taken or not.
-            Incoming::Plain => rows.min(self.policy.prompt_interval.into()) * PASSED,
+            Incoming::Plain => rows.min(u64::from(self.policy.prompt_interval) * new.at) * PASSED,
         }
     }
 
