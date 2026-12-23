@@ -1,6 +1,7 @@
 //! The Vulkan backend: every method forwards to `ares-vulkan`'s twin, with the plain data
 //! converted from `ares-cuda`'s types.
 
+mod dflash;
 mod mixture;
 
 pub use mixture::NoExpertRows;
@@ -39,7 +40,7 @@ impl Gpu for Vulkan {
     type Mesh = ares_vulkan::Mesh;
     type Lane = ares_vulkan::Lane;
     type Parcel = ares_vulkan::Parcel;
-    type DflashKernels = NoDflash;
+    type DflashKernels = ares_vulkan::DflashKernels;
     type IndexerKernels = ares_vulkan::Q4Kernels;
     type NgramKernels = ares_vulkan::Q4Kernels;
     type TowerKernels = ares_vulkan::TowerKernels;
@@ -913,6 +914,13 @@ fn vk_rope(r: RopeParams) -> ares_vulkan::RopeParams {
         freq_base: r.freq_base,
         sections: r.sections,
         normal: r.normal,
+        yarn: r.yarn.map(|y| ares_vulkan::RopeYarn {
+            factor: y.factor,
+            low: y.low,
+            high: y.high,
+            keep: y.keep,
+            magnitude: y.magnitude,
+        }),
     }
 }
 
@@ -2050,309 +2058,6 @@ impl crate::SamplerKernels<Vulkan> for ares_vulkan::SamplerKernels {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    //! The conversions of the plain data: every value reaches `ares-vulkan`'s twin as it was,
-    //! field by field and variant by variant, and what Vulkan does not have is refused.
-
-    use super::*;
-
-    fn at(n: u64) -> DevicePtr {
-        DevicePtr::NULL.offset(n)
-    }
-
-    #[test]
-    fn addresses_cross_both_ways_unchanged() {
-        for raw in [0u64, 16, 0x7f12_3456_7890, u64::MAX] {
-            assert_eq!(vk(at(raw)).as_raw(), raw);
-            assert_eq!(ptr(vk(at(raw))), at(raw));
-        }
-    }
-
-    #[test]
-    fn the_enums_map_variant_by_variant() {
-        for (from, to) in [
-            (WeightLayout::File, ares_vulkan::Layout::File),
-            (WeightLayout::Device, ares_vulkan::Layout::Device),
-        ] {
-            assert_eq!(layout(from), to);
-        }
-        for (from, to) in [
-            (PrefillPath::Int8, ares_vulkan::PrefillPath::Int8),
-            (PrefillPath::F16, ares_vulkan::PrefillPath::F16),
-            (PrefillPath::F16Flush, ares_vulkan::PrefillPath::F16Flush),
-        ] {
-            assert_eq!(path(from), to);
-            assert_eq!(path_back(to), from);
-        }
-        for (from, to) in [
-            (Precision::Fast, ares_vulkan::Precision::Fast),
-            (Precision::Exact, ares_vulkan::Precision::Exact),
-        ] {
-            assert_eq!(precision(from), to);
-        }
-        for (from, to) in [
-            (ActivationForm::Int8, ares_vulkan::ActivationForm::Int8),
-            (ActivationForm::F16, ares_vulkan::ActivationForm::F16),
-        ] {
-            assert_eq!(form(from), to);
-            assert_eq!(form_back(to), from);
-        }
-        for (from, to) in
-            [(NormKind::Rms, ares_vulkan::NormKind::Rms), (NormKind::L2, ares_vulkan::NormKind::L2)]
-        {
-            assert_eq!(vk_norm_kind(from), to);
-        }
-        for (from, to) in [
-            (StateFormat::F32, ares_vulkan::StateFormat::F32),
-            (StateFormat::F16, ares_vulkan::StateFormat::F16),
-        ] {
-            assert_eq!(vk_state_format(from), to);
-        }
-        for (from, to) in [
-            (CommitSet::Deferred, ares_vulkan::CommitSet::Deferred),
-            (CommitSet::Direct, ares_vulkan::CommitSet::Direct),
-            (CommitSet::All, ares_vulkan::CommitSet::All),
-        ] {
-            assert_eq!(vk_commit_set(from), to);
-        }
-        for (from, to) in [
-            (OutputGate::Silu, ares_vulkan::OutputGate::Silu),
-            (OutputGate::Sigmoid, ares_vulkan::OutputGate::Sigmoid),
-        ] {
-            assert_eq!(vk_output_gate(from), to);
-        }
-        for (from, to) in [
-            (crate::KeyFormat::F32, ares_vulkan::KeyFormat::F32),
-            (crate::KeyFormat::F16, ares_vulkan::KeyFormat::F16),
-        ] {
-            assert_eq!(vk_key_format(from), to);
-        }
-        for (from, to) in [
-            (crate::SelectionRule::CellBudget, ares_vulkan::SelectionRule::CellBudget),
-            (crate::SelectionRule::WholeBlocks, ares_vulkan::SelectionRule::WholeBlocks),
-        ] {
-            assert_eq!(vk_selection(from), to);
-        }
-        for (from, to) in [(Wire::F16, ares_vulkan::Wire::F16), (Wire::F32, ares_vulkan::Wire::F32)]
-        {
-            assert_eq!(vk_wire(from), to);
-        }
-        for (from, to) in [
-            (CacheFormat::F16, ares_vulkan::CacheFormat::F16),
-            (CacheFormat::Q8, ares_vulkan::CacheFormat::Q8),
-            (CacheFormat::Q7, ares_vulkan::CacheFormat::Q7),
-            (CacheFormat::Q6, ares_vulkan::CacheFormat::Q6),
-            (CacheFormat::Q5, ares_vulkan::CacheFormat::Q5),
-            (CacheFormat::Q4, ares_vulkan::CacheFormat::Q4),
-        ] {
-            assert_eq!(cache_format(from), to);
-        }
-    }
-
-    #[test]
-    fn the_structures_keep_every_field() {
-        assert_eq!(
-            vk_dims(StepDims { n_rows: 1, n_segs: 2, max_seg_rows: 3, n_out: 4 }),
-            ares_vulkan::StepDims { n_rows: 1, n_segs: 2, max_seg_rows: 3, n_out: 4 }
-        );
-        let rows = EmbedRows {
-            ty: GgmlType::Q3_K,
-            n_vocab: 248_320,
-            n_embd: 5120,
-            kept: crate::KeptRows { rows: at(0x1000), tokens: at(0x2000), count: 7 },
-            staged: at(0x3000),
-        };
-        assert_eq!(
-            vk_embed_rows(&rows),
-            ares_vulkan::EmbedRows {
-                ty: GgmlType::Q3_K,
-                n_vocab: 248_320,
-                n_embd: 5120,
-                kept: ares_vulkan::KeptRows {
-                    rows: ares_vulkan::DevicePtr::from_raw(0x1000),
-                    tokens: ares_vulkan::DevicePtr::from_raw(0x2000),
-                    count: 7,
-                },
-                staged: ares_vulkan::DevicePtr::from_raw(0x3000),
-            }
-        );
-        assert_eq!(
-            vk_rope(RopeParams {
-                dim: 64,
-                freq_base: 1e7,
-                sections: [11, 11, 10, 0],
-                normal: false,
-            }),
-            ares_vulkan::RopeParams {
-                dim: 64,
-                freq_base: 1e7,
-                sections: [11, 11, 10, 0],
-                normal: false,
-            }
-        );
-        assert_eq!(
-            vk_attention_shape(AttentionShape {
-                n_head: 24,
-                n_kv_head: 4,
-                head_dim: 256,
-                separate_gate: false,
-                normal_rope: false
-            }),
-            ares_vulkan::AttentionShape {
-                n_head: 24,
-                n_kv_head: 4,
-                head_dim: 256,
-                separate_gate: false,
-                normal_rope: false
-            }
-        );
-        assert_eq!(
-            vk_recurrent_shape(RecurrentShape {
-                n_k_heads: 16,
-                n_v_heads: 48,
-                head_dim: 128,
-                conv_kernel: 4
-            }),
-            ares_vulkan::RecurrentShape {
-                n_k_heads: 16,
-                n_v_heads: 48,
-                head_dim: 128,
-                conv_kernel: 4
-            }
-        );
-        let geo = CacheGeometry {
-            k: CacheFormat::Q8,
-            v: CacheFormat::Q5,
-            head_dim: 256,
-            kv_heads: 4,
-            kv_total: 8,
-            first_kv_head: 2,
-            q_per_kv: 6,
-        };
-        assert_eq!(
-            geometry(&geo),
-            ares_vulkan::CacheGeometry {
-                k: ares_vulkan::CacheFormat::Q8,
-                v: ares_vulkan::CacheFormat::Q5,
-                head_dim: 256,
-                kv_heads: 4,
-                kv_total: 8,
-                first_kv_head: 2,
-                q_per_kv: 6,
-            }
-        );
-        let batch = SampleBatch {
-            logits: at(0x10),
-            stride: 1,
-            n_rows: 2,
-            capacity: 3,
-            n_local: 4,
-            tokens: at(0x20),
-            first: 5,
-            inverse: at(0x30),
-            vocab: 6,
-            params: at(0x40),
-            entries: at(0x50),
-            masks: at(0x60),
-            mask_words: 7,
-            out: at(0x70),
-            logprobs: at(0x80),
-            scratch: at(0x90),
-            exchange: at(0xa0),
-            devices: 8,
-            rank: 9,
-        };
-        let got = sample_batch(&batch);
-        let addresses = [
-            got.logits,
-            got.tokens,
-            got.inverse,
-            got.params,
-            got.entries,
-            got.masks,
-            got.out,
-            got.logprobs,
-            got.scratch,
-            got.exchange,
-        ]
-        .map(ares_vulkan::DevicePtr::as_raw);
-        assert_eq!(addresses, [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0]);
-        let numbers = [
-            got.stride,
-            got.n_rows,
-            got.capacity,
-            got.n_local,
-            got.first,
-            got.vocab,
-            got.mask_words,
-            got.devices,
-            got.rank,
-        ];
-        assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
-    }
-
-    /// The shapes of the indexer and the n-gram block keep every field: each is set to a value
-    /// of its own.
-    #[test]
-    fn the_qwen4exp_shapes_keep_every_field() {
-        let indexer =
-            crate::IndexerShape { n_head: 3, key_dim: 96, block: 4, top_k: 2048, rope_dim: 64 };
-        assert_eq!(
-            vk_indexer(indexer),
-            ares_vulkan::IndexerShape {
-                n_head: 3,
-                key_dim: 96,
-                block: 4,
-                top_k: 2048,
-                rope_dim: 64
-            }
-        );
-        let ngram = crate::NgramShape {
-            n_stream: 4,
-            n_embd: 2048,
-            heads: 16,
-            row_dim: 128,
-            ty: GgmlType::IQ4_NL,
-            conv_kernel: 4,
-            dilation: 3,
-        };
-        assert_eq!(
-            vk_ngram(ngram),
-            ares_vulkan::NgramShape {
-                n_stream: 4,
-                n_embd: 2048,
-                heads: 16,
-                row_dim: 128,
-                ty: GgmlType::IQ4_NL,
-                conv_kernel: 4,
-                dilation: 3,
-            }
-        );
-    }
-
-    #[test]
-    fn what_vulkan_lacks_is_refused_and_the_rest_converted() {
-        let (weight, out) = (at(0x100), at(0x200));
-        assert_eq!(vk_merge_norm(MergeNorm::None).unwrap(), ares_vulkan::MergeNorm::None);
-        assert_eq!(
-            vk_merge_norm(MergeNorm::Rows { weight, out }).unwrap(),
-            ares_vulkan::MergeNorm::Rows { weight: vk(weight), out: vk(out) }
-        );
-        assert_eq!(
-            vk_merge_norm(MergeNorm::Quantized { weight, act: out }).unwrap(),
-            ares_vulkan::MergeNorm::Quantized { weight: vk(weight), act: vk(out) }
-        );
-        for f16 in [
-            MergeNorm::F16 { weight, act: out },
-            MergeNorm::Both { weight, quantized: out, f16: out },
-        ] {
-            let error = vk_merge_norm(f16).unwrap_err();
-            assert!(error.to_string().contains("f16"), "{error}");
-        }
-    }
-}
-
 /// What a device of a Vulkan mesh refuses: the parts of CUDA's mesh that are not built here.
 fn not_built(mesh: &ares_vulkan::Mesh, what: &str) -> crate::Error {
     let device = mesh.devices().next().map_or_else(String::new, |d| d.info().name.clone());
@@ -3133,157 +2838,307 @@ impl crate::NgramKernels<Vulkan> for ares_vulkan::Q4Kernels {
     }
 }
 
-/// The DFlash drafter's kernels on Vulkan: not built. [`crate::DflashKernels::load`] refuses
-/// every device by name, so no value of this type exists.
-#[derive(Clone, Debug)]
-pub enum NoDflash {}
+#[cfg(test)]
+mod tests {
+    //! The conversions of the plain data: every value reaches `ares-vulkan`'s twin as it was,
+    //! field by field and variant by variant, and what Vulkan does not have is refused.
 
-#[allow(clippy::too_many_arguments)]
-impl crate::DflashKernels<Vulkan> for NoDflash {
-    fn load(device: &ares_vulkan::Device) -> Result<Self> {
-        Err(ares_vulkan::Error::Unsupported {
-            device: device.info().name.clone(),
-            reason: "the DFlash drafter's kernels are not built on Vulkan".into(),
+    use super::*;
+
+    fn at(n: u64) -> DevicePtr {
+        DevicePtr::NULL.offset(n)
+    }
+
+    #[test]
+    fn addresses_cross_both_ways_unchanged() {
+        for raw in [0u64, 16, 0x7f12_3456_7890, u64::MAX] {
+            assert_eq!(vk(at(raw)).as_raw(), raw);
+            assert_eq!(ptr(vk(at(raw))), at(raw));
         }
-        .into())
     }
 
-    unsafe fn tap(
-        &self,
-        _: &Stream,
-        _: DevicePtr,
-        _: u32,
-        _: u64,
-        _: u32,
-        _: DevicePtr,
-        _: u32,
-        _: u32,
-        _: u32,
-    ) -> Result<()> {
-        match *self {}
+    #[test]
+    fn the_enums_map_variant_by_variant() {
+        for (from, to) in [
+            (WeightLayout::File, ares_vulkan::Layout::File),
+            (WeightLayout::Device, ares_vulkan::Layout::Device),
+        ] {
+            assert_eq!(layout(from), to);
+        }
+        for (from, to) in [
+            (PrefillPath::Int8, ares_vulkan::PrefillPath::Int8),
+            (PrefillPath::F16, ares_vulkan::PrefillPath::F16),
+            (PrefillPath::F16Flush, ares_vulkan::PrefillPath::F16Flush),
+        ] {
+            assert_eq!(path(from), to);
+            assert_eq!(path_back(to), from);
+        }
+        for (from, to) in [
+            (Precision::Fast, ares_vulkan::Precision::Fast),
+            (Precision::Exact, ares_vulkan::Precision::Exact),
+        ] {
+            assert_eq!(precision(from), to);
+        }
+        for (from, to) in [
+            (ActivationForm::Int8, ares_vulkan::ActivationForm::Int8),
+            (ActivationForm::F16, ares_vulkan::ActivationForm::F16),
+        ] {
+            assert_eq!(form(from), to);
+            assert_eq!(form_back(to), from);
+        }
+        for (from, to) in
+            [(NormKind::Rms, ares_vulkan::NormKind::Rms), (NormKind::L2, ares_vulkan::NormKind::L2)]
+        {
+            assert_eq!(vk_norm_kind(from), to);
+        }
+        for (from, to) in [
+            (StateFormat::F32, ares_vulkan::StateFormat::F32),
+            (StateFormat::F16, ares_vulkan::StateFormat::F16),
+        ] {
+            assert_eq!(vk_state_format(from), to);
+        }
+        for (from, to) in [
+            (CommitSet::Deferred, ares_vulkan::CommitSet::Deferred),
+            (CommitSet::Direct, ares_vulkan::CommitSet::Direct),
+            (CommitSet::All, ares_vulkan::CommitSet::All),
+        ] {
+            assert_eq!(vk_commit_set(from), to);
+        }
+        for (from, to) in [
+            (OutputGate::Silu, ares_vulkan::OutputGate::Silu),
+            (OutputGate::Sigmoid, ares_vulkan::OutputGate::Sigmoid),
+        ] {
+            assert_eq!(vk_output_gate(from), to);
+        }
+        for (from, to) in [
+            (crate::KeyFormat::F32, ares_vulkan::KeyFormat::F32),
+            (crate::KeyFormat::F16, ares_vulkan::KeyFormat::F16),
+        ] {
+            assert_eq!(vk_key_format(from), to);
+        }
+        for (from, to) in [
+            (crate::SelectionRule::CellBudget, ares_vulkan::SelectionRule::CellBudget),
+            (crate::SelectionRule::WholeBlocks, ares_vulkan::SelectionRule::WholeBlocks),
+        ] {
+            assert_eq!(vk_selection(from), to);
+        }
+        for (from, to) in [(Wire::F16, ares_vulkan::Wire::F16), (Wire::F32, ares_vulkan::Wire::F32)]
+        {
+            assert_eq!(vk_wire(from), to);
+        }
+        for (from, to) in [
+            (CacheFormat::F16, ares_vulkan::CacheFormat::F16),
+            (CacheFormat::Q8, ares_vulkan::CacheFormat::Q8),
+            (CacheFormat::Q7, ares_vulkan::CacheFormat::Q7),
+            (CacheFormat::Q6, ares_vulkan::CacheFormat::Q6),
+            (CacheFormat::Q5, ares_vulkan::CacheFormat::Q5),
+            (CacheFormat::Q4, ares_vulkan::CacheFormat::Q4),
+        ] {
+            assert_eq!(cache_format(from), to);
+        }
     }
 
-    unsafe fn conv(
-        &self,
-        _: &Stream,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: u32,
-    ) -> Result<()> {
-        match *self {}
+    #[test]
+    fn the_structures_keep_every_field() {
+        assert_eq!(
+            vk_dims(StepDims { n_rows: 1, n_segs: 2, max_seg_rows: 3, n_out: 4 }),
+            ares_vulkan::StepDims { n_rows: 1, n_segs: 2, max_seg_rows: 3, n_out: 4 }
+        );
+        let rows = EmbedRows {
+            ty: GgmlType::Q3_K,
+            n_vocab: 248_320,
+            n_embd: 5120,
+            kept: crate::KeptRows { rows: at(0x1000), tokens: at(0x2000), count: 7 },
+            staged: at(0x3000),
+        };
+        assert_eq!(
+            vk_embed_rows(&rows),
+            ares_vulkan::EmbedRows {
+                ty: GgmlType::Q3_K,
+                n_vocab: 248_320,
+                n_embd: 5120,
+                kept: ares_vulkan::KeptRows {
+                    rows: ares_vulkan::DevicePtr::from_raw(0x1000),
+                    tokens: ares_vulkan::DevicePtr::from_raw(0x2000),
+                    count: 7,
+                },
+                staged: ares_vulkan::DevicePtr::from_raw(0x3000),
+            }
+        );
+        assert_eq!(
+            vk_rope(RopeParams {
+                dim: 64,
+                freq_base: 1e7,
+                sections: [11, 11, 10, 0],
+                normal: false,
+                yarn: None,
+            }),
+            ares_vulkan::RopeParams {
+                dim: 64,
+                freq_base: 1e7,
+                sections: [11, 11, 10, 0],
+                normal: false,
+                yarn: None,
+            }
+        );
+        assert_eq!(
+            vk_attention_shape(AttentionShape {
+                n_head: 24,
+                n_kv_head: 4,
+                head_dim: 256,
+                separate_gate: false,
+                normal_rope: false
+            }),
+            ares_vulkan::AttentionShape {
+                n_head: 24,
+                n_kv_head: 4,
+                head_dim: 256,
+                separate_gate: false,
+                normal_rope: false
+            }
+        );
+        assert_eq!(
+            vk_recurrent_shape(RecurrentShape {
+                n_k_heads: 16,
+                n_v_heads: 48,
+                head_dim: 128,
+                conv_kernel: 4
+            }),
+            ares_vulkan::RecurrentShape {
+                n_k_heads: 16,
+                n_v_heads: 48,
+                head_dim: 128,
+                conv_kernel: 4
+            }
+        );
+        let geo = CacheGeometry {
+            k: CacheFormat::Q8,
+            v: CacheFormat::Q5,
+            head_dim: 256,
+            kv_heads: 4,
+            kv_total: 8,
+            first_kv_head: 2,
+            q_per_kv: 6,
+        };
+        assert_eq!(
+            geometry(&geo),
+            ares_vulkan::CacheGeometry {
+                k: ares_vulkan::CacheFormat::Q8,
+                v: ares_vulkan::CacheFormat::Q5,
+                head_dim: 256,
+                kv_heads: 4,
+                kv_total: 8,
+                first_kv_head: 2,
+                q_per_kv: 6,
+            }
+        );
+        let batch = SampleBatch {
+            logits: at(0x10),
+            stride: 1,
+            n_rows: 2,
+            capacity: 3,
+            n_local: 4,
+            tokens: at(0x20),
+            first: 5,
+            inverse: at(0x30),
+            vocab: 6,
+            params: at(0x40),
+            entries: at(0x50),
+            masks: at(0x60),
+            mask_words: 7,
+            out: at(0x70),
+            logprobs: at(0x80),
+            scratch: at(0x90),
+            exchange: at(0xa0),
+            devices: 8,
+            rank: 9,
+        };
+        let got = sample_batch(&batch);
+        let addresses = [
+            got.logits,
+            got.tokens,
+            got.inverse,
+            got.params,
+            got.entries,
+            got.masks,
+            got.out,
+            got.logprobs,
+            got.scratch,
+            got.exchange,
+        ]
+        .map(ares_vulkan::DevicePtr::as_raw);
+        assert_eq!(addresses, [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0]);
+        let numbers = [
+            got.stride,
+            got.n_rows,
+            got.capacity,
+            got.n_local,
+            got.first,
+            got.vocab,
+            got.mask_words,
+            got.devices,
+            got.rank,
+        ];
+        assert_eq!(numbers, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
-    unsafe fn head_norm_rope(
-        &self,
-        _: &Stream,
-        _: DevicePtr,
-        _: Option<DevicePtr>,
-        _: u32,
-        _: u32,
-        _: DevicePtr,
-        _: f32,
-        _: f32,
-        _: u32,
-    ) -> Result<()> {
-        match *self {}
+    /// The shapes of the indexer and the n-gram block keep every field: each is set to a value
+    /// of its own.
+    #[test]
+    fn the_qwen4exp_shapes_keep_every_field() {
+        let indexer =
+            crate::IndexerShape { n_head: 3, key_dim: 96, block: 4, top_k: 2048, rope_dim: 64 };
+        assert_eq!(
+            vk_indexer(indexer),
+            ares_vulkan::IndexerShape {
+                n_head: 3,
+                key_dim: 96,
+                block: 4,
+                top_k: 2048,
+                rope_dim: 64
+            }
+        );
+        let ngram = crate::NgramShape {
+            n_stream: 4,
+            n_embd: 2048,
+            heads: 16,
+            row_dim: 128,
+            ty: GgmlType::IQ4_NL,
+            conv_kernel: 4,
+            dilation: 3,
+        };
+        assert_eq!(
+            vk_ngram(ngram),
+            ares_vulkan::NgramShape {
+                n_stream: 4,
+                n_embd: 2048,
+                heads: 16,
+                row_dim: 128,
+                ty: GgmlType::IQ4_NL,
+                conv_kernel: 4,
+                dilation: 3,
+            }
+        );
     }
 
-    unsafe fn ring_write(
-        &self,
-        _: &Stream,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: &crate::Ring,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: u32,
-        _: u32,
-    ) -> Result<()> {
-        match *self {}
-    }
-
-    unsafe fn attend(
-        &self,
-        _: &Stream,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: &crate::Ring,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: bool,
-        _: u32,
-        _: u32,
-        _: u32,
-    ) -> Result<()> {
-        match *self {}
-    }
-
-    unsafe fn swiglu(
-        &self,
-        _: &Stream,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: u32,
-    ) -> Result<()> {
-        match *self {}
-    }
-
-    unsafe fn top(
-        &self,
-        _: &Stream,
-        _: DevicePtr,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: u32,
-    ) -> Result<()> {
-        match *self {}
-    }
-
-    unsafe fn select(
-        &self,
-        _: &Stream,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: &crate::Selector,
-        _: u32,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: u32,
-    ) -> Result<()> {
-        match *self {}
-    }
-
-    unsafe fn tree(
-        &self,
-        _: &Stream,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: u32,
-        _: u32,
-        _: DevicePtr,
-        _: u32,
-    ) -> Result<()> {
-        match *self {}
+    #[test]
+    fn what_vulkan_lacks_is_refused_and_the_rest_converted() {
+        let (weight, out) = (at(0x100), at(0x200));
+        assert_eq!(vk_merge_norm(MergeNorm::None).unwrap(), ares_vulkan::MergeNorm::None);
+        assert_eq!(
+            vk_merge_norm(MergeNorm::Rows { weight, out }).unwrap(),
+            ares_vulkan::MergeNorm::Rows { weight: vk(weight), out: vk(out) }
+        );
+        assert_eq!(
+            vk_merge_norm(MergeNorm::Quantized { weight, act: out }).unwrap(),
+            ares_vulkan::MergeNorm::Quantized { weight: vk(weight), act: vk(out) }
+        );
+        for f16 in [
+            MergeNorm::F16 { weight, act: out },
+            MergeNorm::Both { weight, quantized: out, f16: out },
+        ] {
+            let error = vk_merge_norm(f16).unwrap_err();
+            assert!(error.to_string().contains("f16"), "{error}");
+        }
     }
 }

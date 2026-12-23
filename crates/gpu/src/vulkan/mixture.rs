@@ -461,6 +461,31 @@ impl crate::ExpertRowKernels<Vulkan> for NoExpertRows {
         _: DevicePtr,
         _: DevicePtr,
         _: DevicePtr,
+        _: DevicePtr,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn rows_sum_add(
+        &self,
+        _: &Stream,
+        _: &ExpertShape,
+        _: u32,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn rows_sum_fold(
+        &self,
+        _: &Stream,
+        _: &ExpertShape,
+        _: u32,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
     ) -> Result<()> {
         match *self {}
     }

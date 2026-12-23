@@ -871,11 +871,13 @@ impl<B: MixtureGpu> Runner<'_, B> {
                     // picks have reached the host, as in a step of the session.
                     let addresses = &self.addresses[mixer][i];
                     self.parts[mixer].experts_round(&env(mixer, i, None), i, addresses, None)?;
+                    self.parts[mixer].fold_experts(&env(mixer, i, None))?;
                     let picks = self.picks(mixer, i)?;
                     for &worker in workers {
                         let addresses = &self.addresses[worker][i];
                         let env = env(worker, i, None);
                         self.parts[worker].experts_round(&env, i, addresses, Some(&picks))?;
+                        self.parts[worker].fold_experts(&env)?;
                     }
                 }
             }
@@ -904,6 +906,7 @@ impl<B: MixtureGpu> Runner<'_, B> {
                     if rows > MAX_BATCH {
                         let addresses = &self.addresses[device][i];
                         self.parts[device].experts_round(&env, i, addresses, None)?;
+                        self.parts[device].fold_experts(&env)?;
                     }
                 }
                 let last = c.n_layer - 1;

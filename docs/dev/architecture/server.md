@@ -310,19 +310,25 @@ The same fields are the debug lines `request` and `request finished`.
 
 With `--log-format json` the figures are fields beside the text, and a line that says something a
 supervisor reads has an `event` field (under `fields`, where `tracing`'s JSON puts them):
-`load_plan` (split, devices), `device_loaded` (bytes of weights, state, K and V, taken and free,
-upload time), `load_phase` and `load_phase_done` (`phase`: `plan`, `devices`, `budget`, `start`,
-`warm-up`, `prices` or `log`; `ms` when it is done), `model_loaded` (`load_ms`,
-`since_start_ms`: the weights on the devices and the engine started, not yet the end of the
-load), `request_started` (`waited_ms`, prompt, cached and compute tokens), `request_finished`
-(`ended`: `stop`, `length`, `cancelled`, `error` or `refused`; the token counts and the times),
-`request_drafts`, `request_counted` and `exit` (the last line of a server that stopped for a
-failure: `code`, `reason`). For a model that streams its experts, `request_finished` has the
-experts of the steps the request ran in (`expert_picks`, `expert_hits`, `experts_from_ram`,
-`experts_from_disk`, `experts_on_their_way`, `expert_wait_ms`): after every step the conductor
-gives each of its requests what the model's counts grew by (`Conductor::count_experts`, read
-through `Model::expert_counts`, which takes nothing from the model's books). A step's experts
-serve all of its rows, so requests that ran together each count all of them.
+`load_plan` (split, devices), `load_context` (tokens, pages, the most a request holds, sequences),
+`load_formats` (K, V and a mixture's indexer keys), `load_ram` (the limit and what it is taken by:
+step buffers, the embedding table, the image tower, the buffers in transit to SSD, and what is left
+and for what; beside these, the bytes of one checkpoint and the prompt cache's floor, which lies
+within what is left), `load_estimate` (a mixture's estimate per device: weights,
+state, K and V per 1000 tokens, step buffers, expert slots, the experts it owns, what a plan may
+take), `device_loaded` (bytes of weights and of the state of all sequences, a dense model's K and V,
+a mixture's expert slots, taken and free, upload time), `load_phase` and `load_phase_done` (`phase`:
+`plan`, `devices`, `budget`, `start`, `warm-up`, `prices` or `log`; `ms` when it is done),
+`model_loaded` (`load_ms`, `since_start_ms`: the weights on the devices and the engine started, not
+yet the end of the load), `request_started` (`waited_ms`, prompt, cached and compute tokens),
+`request_finished` (`ended`: `stop`, `length`, `cancelled`, `error` or `refused`; the token counts
+and the times), `request_drafts`, `request_counted` and `exit` (the last line of a server that
+stopped for a failure: `code`, `reason`). For a model that streams its experts, `request_finished`
+has the experts of the steps the request ran in (`expert_picks`, `expert_hits`, `experts_from_ram`,
+`experts_from_disk`, `experts_on_their_way`, `expert_wait_ms`): after every step the conductor gives
+each of its requests what the model's counts grew by (`Conductor::count_experts`, read through
+`Model::expert_counts`, which takes nothing from the model's books). A step's experts serve all of
+its rows, so requests that ran together each count all of them.
 
 - **Refusals and failures.** One layer over all routes (`tell_refusals`, from the response's
   `error::Refused`) writes the method, path, status, code, request id and message: a warning, an
@@ -450,14 +456,26 @@ middle of a stream, a stop), `replay/tests.rs`, and `real_webui.rs` on the synth
 - The chat reader (`openai::request::content`) puts the file's text where the part stands, with a
   header naming the file, a closing line, and a blank line on either side.
 - A PDF is recognised by its media type or first bytes, never by name, and read by `lopdf` (MIT)
-  in the request's thread: the text of each page as its text operators give it, pages separated
-  by a blank line. A PDF has at most 4096 pages, its extracted text at most 4 MiB, and its page
-  content and font streams decompress to at most 16 MiB together (measuring and extracting a page
-  included). All PDFs of one request together give at most 16 MiB of text and decompress at most
-  64 MiB; each object or cross-reference stream may inflate to at most 16 MiB while loading.
+  in a process of its own: the text of each page as its text operators give it, pages separated
+  by a blank line. The server starts its own image (`/proc/self/exe`) with `ARES_READ_PDF` set to
+  what the request's PDFs used of their budget, writes the PDF to its standard input and reads
+  the text and the new budget from its standard output (`documents::serve_reader`). The release
+  build ends a process on a panic (`panic = "abort"`), so a panic in the parser could not be
+  caught in the server's own (#378): in the reader it ends that process alone. The reader may take
+  8 GiB of address space (`RLIMIT_AS`) and 60 seconds; a reader that dies, overflows its stack,
+  runs out of memory or is stopped refuses the PDF with the request's 400, and the server logs
+  what the reader said on its standard error. A reader that dies leaves no core dump: it sets its
+  core size to 0 and makes itself not dumpable (`PR_SET_DUMPABLE`), so the kernel hands its crash
+  to no core handler and `coredumpctl list` shows no crash of `ares` for a bad PDF (with the core
+  size alone, systemd-coredump still logs one each time). Starting the reader takes some tens of
+  milliseconds beside the parse (35 ms for `ares --version` of a debug build).
+- A PDF has at most 4096 pages, its extracted text at most 4 MiB, and its page content and font
+  streams decompress to at most 16 MiB together (measuring and extracting a page included). All
+  PDFs of one request together give at most 16 MiB of text and decompress at most 64 MiB; each
+  object or cross-reference stream may inflate to at most 16 MiB while loading.
 - Refused by name: a PDF with a password, one that does not parse, one without a text layer (no
-  character recognition), one past the page or text bound, a parser panic (caught), a document
-  at a URL or by file id.
+  character recognition), one past the page or text bound, one the reader failed on or took too
+  long for, a document at a URL or by file id.
 
 ## Several models
 

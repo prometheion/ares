@@ -1,0 +1,179 @@
+#version 450
+#include "attn_common.glsl"
+
+// Attention of the rows of each block over the ring cells of the last `window` positions
+// before the block and over the rows of the block (all of them, or with `causal` the rows up
+// to a row's own). A workgroup has 128 invocations: four clusters of 32, one row of the block
+// each, at row `r = 4 * gl_WorkGroupID.z + cluster`; grid (sequences, heads,
+// ceil(block / 4)). Head `h` reads KV head `h / (heads / kv_heads)`, head size 128.
+//
+// Per row `r` at position `P = seq.position + r`: the queries are scaled by `scale`; the ring
+// cells read are positions [max(seq.from, P - window + 1, 0), seq.position); then the block's
+// rows 0 .. seen - 1. Ring chunks of 32 cells: lane l scores cell first + l (its dot over the
+// 128 values in order, four half pairs per 16 bytes), the online softmax takes the clustered
+// maximum and `sum32`, the values are scattered from the lanes' probabilities by shuffles, lane
+// l holding dimensions 4 l .. 4 l + 3. The block rows are one more chunk. A cluster at a row
+// past the block skips its work; every barrier is reached by all invocations.
+layout(local_size_x = 128) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t q;
+    uint64_t k;
+    uint64_t v;
+    uint64_t ring;
+    uint64_t dst;
+    uint64_t seqs;
+    uint layer;
+    uint layers;
+    uint cells;
+    uint window;
+    uint block;
+    uint heads;
+    uint kv_heads;
+    uint causal;
+    float scale;
+} pc;
+
+const uint DIM = 128u;
+const float NEG_INF = -3.4028234663852886e+38;
+
+// The queries of the four rows of this workgroup, four values per cluster lane.
+shared vec4 qs[4][32];
+
+float q_get(uint row, uint col) {
+    return qs[row][col >> 2u][col & 3u];
+}
+
+void main() {
+    const uint qid = gl_WorkGroupID.x;
+    const uint head = gl_WorkGroupID.y;
+    const uint cluster = gl_LocalInvocationID.x >> 5;
+    const uint lane = lane32();
+    const uint r = 4u * gl_WorkGroupID.z + cluster;
+    const bool live = r < pc.block;
+
+    if (live) {
+        const uint64_t row = uint64_t(qid) * uint64_t(pc.block) + uint64_t(r);
+        const uint64_t at = 4ul * ((row * uint64_t(pc.heads) + uint64_t(head)) * uint64_t(DIM) +
+                                   uint64_t(lane) * 4ul);
+        qs[cluster][lane] = FloatVec4Ref(pc.q + at).v[0] * pc.scale;
+    }
+    barrier();
+    if (!live) {
+        return;
+    }
+
+    const uint head_ratio = pc.heads / pc.kv_heads;
+    const uint kh = head / head_ratio;
+    const uint kv = pc.kv_heads * DIM;
+    const uint slot = ld4(pc.seqs + 16ul * uint64_t(qid));
+    const uint position = ld4(pc.seqs + 16ul * uint64_t(qid) + 4ul);
+    const uint from = ld4(pc.seqs + 16ul * uint64_t(qid) + 8ul);
+
+    const int64_t at = int64_t(position) + int64_t(r);
+    int64_t lo = at - int64_t(pc.window) + 1;
+    if (lo < int64_t(from)) {
+        lo = int64_t(from);
+    }
+    if (lo < 0) {
+        lo = 0;
+    }
+    const int64_t hi = int64_t(position);
+
+    const uint64_t halves = uint64_t(pc.cells) * uint64_t(kv);
+    const uint64_t keys =
+        pc.ring + ((uint64_t(slot) * uint64_t(pc.layers) + uint64_t(pc.layer)) * 2ul) * 2ul *
+                       halves;
+    const uint64_t values = keys + 2ul * halves;
+
+    float m = NEG_INF;
+    float sum = 0.0;
+    float acc[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+    for (int64_t first = lo; first < hi; first += 32) {
+        const int64_t mine = first + int64_t(lane);
+        float s = NEG_INF;
+        if (mine < hi) {
+            const uint cell = uint(uint64_t(mine) % uint64_t(pc.cells));
+            const uint64_t krow = keys + 2ul * (uint64_t(cell) * uint64_t(kv) +
+                                                uint64_t(kh) * uint64_t(DIM));
+            float dot = 0.0;
+            for (uint i = 0; i < DIM; i += 8u) {
+                const uvec4 raw = ld16(krow + 2ul * uint64_t(i));
+                const vec2 p0 = unpackHalf2x16(raw.x);
+                const vec2 p1 = unpackHalf2x16(raw.y);
+                const vec2 p2 = unpackHalf2x16(raw.z);
+                const vec2 p3 = unpackHalf2x16(raw.w);
+                dot += p0.x * q_get(cluster, i) + p0.y * q_get(cluster, i + 1u);
+                dot += p1.x * q_get(cluster, i + 2u) + p1.y * q_get(cluster, i + 3u);
+                dot += p2.x * q_get(cluster, i + 4u) + p2.y * q_get(cluster, i + 5u);
+                dot += p3.x * q_get(cluster, i + 6u) + p3.y * q_get(cluster, i + 7u);
+            }
+            s = dot;
+        }
+        const float mn = max(m, cl_max(s));
+        const float p = mine < hi ? exp(s - mn) : 0.0;
+        const float fix = exp(m - mn);
+        sum = sum * fix + sum32(p);
+        for (uint e = 0; e < 4u; ++e) {
+            acc[e] *= fix;
+        }
+        m = mn;
+        const int64_t count = hi - first < 32 ? hi - first : 32;
+        for (int64_t j = 0; j < count; ++j) {
+            const float wj = subgroupShuffle(p, cluster_lane(uint(j)));
+            const uint cell = uint(uint64_t(first + j) % uint64_t(pc.cells));
+            const uint64_t vrow = values + 2ul * (uint64_t(cell) * uint64_t(kv) +
+                                                  uint64_t(kh) * uint64_t(DIM) +
+                                                  uint64_t(lane) * 4ul);
+            const uvec2 raw = ld8(vrow);
+            const vec2 v01 = unpackHalf2x16(raw.x);
+            const vec2 v23 = unpackHalf2x16(raw.y);
+            acc[0] += wj * v01.x;
+            acc[1] += wj * v01.y;
+            acc[2] += wj * v23.x;
+            acc[3] += wj * v23.y;
+        }
+    }
+
+    {
+        const uint seen = pc.causal != 0u ? r + 1u : pc.block;
+        float s = NEG_INF;
+        if (lane < seen) {
+            const uint64_t krow =
+                pc.k + 4ul * (((uint64_t(qid) * uint64_t(pc.block) + uint64_t(lane)) *
+                                   uint64_t(kv) +
+                               uint64_t(kh) * uint64_t(DIM)));
+            float dot = 0.0;
+            for (uint i = 0; i < DIM; ++i) {
+                dot += FloatRefRO(krow + 4ul * uint64_t(i)).v[0] * q_get(cluster, i);
+            }
+            s = dot;
+        }
+        const float mn = max(m, cl_max(s));
+        const float p = lane < seen ? exp(s - mn) : 0.0;
+        const float fix = exp(m - mn);
+        sum = sum * fix + sum32(p);
+        for (uint e = 0; e < 4u; ++e) {
+            acc[e] *= fix;
+        }
+        m = mn;
+        for (uint j = 0; j < seen; ++j) {
+            const float wj = subgroupShuffle(p, cluster_lane(j));
+            const uint64_t vrow =
+                pc.v + 4ul * (((uint64_t(qid) * uint64_t(pc.block) + uint64_t(j)) * uint64_t(kv) +
+                               uint64_t(kh) * uint64_t(DIM) + uint64_t(lane) * 4ul));
+            const vec4 v4 = FloatVec4Ref(vrow).v[0];
+            acc[0] += wj * v4.x;
+            acc[1] += wj * v4.y;
+            acc[2] += wj * v4.z;
+            acc[3] += wj * v4.w;
+        }
+    }
+
+    const uint64_t row = uint64_t(qid) * uint64_t(pc.block) + uint64_t(r);
+    const uint64_t out_at = 4ul * ((row * uint64_t(pc.heads) + uint64_t(head)) * uint64_t(DIM) +
+                                   uint64_t(lane) * 4ul);
+    LVec4(pc.dst + out_at).v[0] = vec4(
+        div_rn(acc[0], sum), div_rn(acc[1], sum), div_rn(acc[2], sum), div_rn(acc[3], sum));
+}

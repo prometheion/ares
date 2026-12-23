@@ -124,7 +124,7 @@ no chat template.
 The answer has OpenAI's shape and more: `usage.prompt_tokens_details.cached_tokens`
 (the part of the prompt the prompt cache gave), `usage.completion_tokens_details.reasoning_tokens`,
 `usage.context_limit` and `usage.context_remaining` (the most context the request could hold,
-the model's own, the pool's and `--max-request-context`'s, whichever is smallest, and what it had
+the model's own (past it, what YaRN reaches under `--max-request-context`), the pool's and `--max-request-context`'s, whichever is smallest, and what it had
 left when it ended: 0 for a reply that ended at the limit; a client can compact its conversation
 at a share of the limit; in a stream they come with the usage chunk),
 `timings` (llama.cpp's fields: `cache_n`, `prompt_n`, `prompt_ms`, `predicted_n`,
@@ -430,7 +430,9 @@ Refused with a 400 that names the part:
 
 - a PDF **without a text layer** (a scan, or pages that are pictures): its characters are not
   recognized, so send the text of the document;
-- a PDF **with a password**, and one that does not parse;
+- a PDF **with a password**, and one that does not parse, or that the parser fails on or takes longer
+  than a minute for (the server reads a PDF in a process of its own, so such a file ends that request
+  alone);
 - a document of another type: `image/svg+xml` is refused too (an image type is not `application/`, even
   though SVG is XML text; send it as `text/plain` or `application/xml` to have the markup read), and so
   are `application/zip` and the like;

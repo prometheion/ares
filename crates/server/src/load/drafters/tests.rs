@@ -13,6 +13,7 @@ use super::super::fetch::hub_server::{Act, SOURCE, Server, file_of, pace, scratc
 use super::*;
 use crate::load::DeviceLoader;
 use crate::models::Loader;
+use crate::plan::Backend;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -483,8 +484,13 @@ fn mistakes_of_the_options_are_refused_before_a_request() {
     let dflash = || Some(vec![Drafter::Dflash]);
     let error = refused(&|o| (o.drafters, o.split) = (dflash(), Some(SplitKind::Layer)));
     assert!(error.contains("not built for a layer split"), "{error}");
-    let error = refused(&|o| (o.drafters, o.backend) = (dflash(), Some(Backend::Vulkan)));
-    assert!(error.contains("not built on Vulkan"), "{error}");
+    // A DFlash drafter passes the check on Vulkan; where a driver fails is the load's to
+    // report.
+    let mut vulkan = w.options.clone();
+    vulkan.drafters = dflash();
+    vulkan.backend = Some(Backend::Vulkan);
+    let gguf = Gguf::open(&vulkan.model).unwrap();
+    check(&gguf, &vulkan).unwrap_or_else(|e| panic!("DFlash on Vulkan: {e}"));
     let error = refused(&|o| o.window = Some(99));
     assert!(error.contains("--window 99"), "{error}");
     let block = w.root.join("block.gguf");
@@ -1396,8 +1402,8 @@ fn a_drafter_device_is_taken_for_an_official_dflash_drafter_before_it_is_fetched
         assert!(error.contains(says), "{drafters:?} {device:?}: {error}");
     }
     // With no backend named, the default backend takes CUDA where the driver reports a device
-    // this build runs and accepts the official DFlash drafter; where the default is Vulkan
-    // (a host without a CUDA driver) the check refuses it. A driver that fails is the load's
+    // this build runs and accepts the official DFlash drafter, and the check passes where the
+    // default is Vulkan (a host without a CUDA driver) too. A driver that fails is the load's
     // to report.
     let default = LoadOptions {
         drafters: dflash.clone(),
@@ -1410,8 +1416,7 @@ fn a_drafter_device_is_taken_for_an_official_dflash_drafter_before_it_is_fetched
             check(&gguf, &default).unwrap_or_else(|e| panic!("default backend: {e}"));
         }
         Ok((Backend::Vulkan, _)) => {
-            let error = check(&gguf, &default).unwrap_err().to_string();
-            assert!(error.contains("not built on Vulkan"), "default backend: {error}");
+            check(&gguf, &default).unwrap_or_else(|e| panic!("default backend: {e}"));
         }
         Err(_) => {}
     }
@@ -1467,11 +1472,13 @@ fn the_first_load_measures_the_drafter_on_a_free_device_and_keeps_the_verdict() 
         let mut measure =
             |loaded: Loaded| Ok::<_, LoadError>((loaded, speeds.next().map(|s| speed(*s))));
         let first = host(&options).unwrap();
-        let loaded = away::weigh_by(first, &options, 1, &files, &setup, &mut measure, &mut one);
+        let device = (Backend::Cuda, 1);
+        let loaded =
+            away::weigh_by(first, &options, device, &files, &setup, &mut measure, &mut one);
         (loaded.map(|loaded| drop(loaded.unload())), asked)
     };
     let never = |_: usize, _: &LoadOptions| None;
-    let verdict = || away::kept(&files, &setup);
+    let verdict = || away::kept(&files, &setup, Backend::Cuda);
 
     // Faster there than both measurements beside: kept, and the model loaded there.
     let (loaded, asked) = run(&[27.0, 36.0, 27.0], &never);
@@ -1513,13 +1520,13 @@ fn the_first_load_measures_the_drafter_on_a_free_device_and_keeps_the_verdict() 
 /// A verdict kept for a setup decides the load's drafter device: the device it names, where it
 /// is the free one, goes into the plan's options; `beside` leaves them as they are; a verdict
 /// for another device, or none, is measured at a load that decides, and not at one that takes
-/// what is kept.
+/// what is kept. The verdicts of the two backends are kept apart.
 #[test]
 fn a_kept_verdict_is_the_drafters_device_and_another_free_device_is_measured() {
     let (_root, options, wanted, files) = with_a_dflash_file("drafters-away-kept");
     let gguf = Gguf::open(&options.model).unwrap();
     let setup = setup(&options);
-    let decided = |ordinal: u32, mode: Mode| {
+    let decided_on = |backend: Backend, ordinal: u32, mode: Mode| {
         let mut plan = Plan {
             options: options.clone(),
             settled: Vec::new(),
@@ -1530,17 +1537,30 @@ fn a_kept_verdict_is_the_drafters_device_and_another_free_device_is_measured() {
             left_out: Vec::new(),
             as_is: false,
         };
-        device_of_dflash(&options, &gguf, &wanted, ordinal, mode, &mut plan);
-        (plan.options.draft_device, plan.weigh_device.map(|(_, setup, device)| (setup, device)))
+        device_of_dflash(&options, &gguf, &wanted, (backend, ordinal), mode, &mut plan);
+        let weighed = plan.weigh_device.map(|(_, setup, (on, device))| {
+            assert_eq!(on, backend, "the device is measured on the load's backend");
+            (setup, device)
+        });
+        (plan.options.draft_device, weighed)
     };
+    let decided = |ordinal: u32, mode: Mode| decided_on(Backend::Cuda, ordinal, mode);
     assert_eq!(decided(1, Mode::Decide), (None, Some((setup.clone(), 1))), "nothing kept");
     assert_eq!(decided(1, Mode::UseKept), (None, None));
-    away::keep(&files, &setup, Some(1), "faster there");
+    away::keep(&files, &setup, Backend::Cuda, Some(1), "faster there");
     assert_eq!(decided(1, Mode::Decide), (Some(DraftDevice::Own(1, None)), None));
     assert_eq!(decided(1, Mode::UseKept), (Some(DraftDevice::Own(1, None)), None));
     assert_eq!(decided(2, Mode::Decide), (None, Some((setup.clone(), 2))), "another device");
-    away::keep(&files, &setup, None, "not faster there");
+    // A verdict on CUDA says nothing of the Vulkan device of the same number, which is measured
+    // and kept for itself.
+    let vulkan = (None, Some((setup.clone(), 1)));
+    assert_eq!(decided_on(Backend::Vulkan, 1, Mode::Decide), vulkan, "nothing kept on Vulkan");
+    away::keep(&files, &setup, Backend::Vulkan, Some(1), "faster there");
+    let there = (Some(DraftDevice::Own(1, None)), None);
+    assert_eq!(decided_on(Backend::Vulkan, 1, Mode::UseKept), there);
+    away::keep(&files, &setup, Backend::Cuda, None, "not faster there");
     assert_eq!(decided(1, Mode::Decide), (None, None));
+    assert_eq!(decided_on(Backend::Vulkan, 1, Mode::Decide), there, "kept apart");
     // Another setup is measured for itself.
     let other = LoadOptions { parallel: Some(2), ..options.clone() };
     assert_ne!(setup, super::setup(&other));

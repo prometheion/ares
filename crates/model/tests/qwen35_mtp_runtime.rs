@@ -332,6 +332,77 @@ fn the_text_with_dflash_drafts_is_the_text_without() {
     }
 }
 
+/// The text with DFlash drafts is the text without them through the dense pipeline on one
+/// Vulkan device (`ARES_TEST_VULKAN`, `ARES_TEST_QWEN38_27B_IQ2` and `ARES_TEST_DFLASH_27B`),
+/// greedy, and some drafts are accepted.
+#[test]
+fn the_text_with_dflash_drafts_is_the_text_without_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let Some(model) = env_path("ARES_TEST_QWEN38_27B_IQ2") else { return };
+    let Some(file) = env_path("ARES_TEST_DFLASH_27B") else { return };
+    let file = Arc::new(ares_model::dflash::File::open(&file).unwrap());
+    let questions = [
+        "Explain in three sentences why the sky is blue.",
+        "Erkläre in drei Sätzen, warum der Himmel blau ist.",
+        "Write a Python function that returns the n-th Fibonacci number.",
+    ];
+    let (plain, _) = answers_dense_on_vulkan(device, &model, None, 0, &questions);
+    let (drafted, counters) = answers_dense_on_vulkan(device, &model, Some(file), 7, &questions);
+    let (tested, accepted) = (counters.drafts_tested_at[2], counters.drafts_accepted_at[2]);
+    eprintln!(
+        "RES dflash on Vulkan: {} passes, {:.2} ms per drafting step; accepted by position {:?} \
+         of {:?}; {} tokens in {} steps",
+        counters.model_draft_steps,
+        counters.model_draft_us as f64 / 1e3 / counters.model_draft_steps.max(1) as f64,
+        &accepted[..7],
+        &tested[..7],
+        counters.tokens,
+        counters.steps,
+    );
+    same_answers("the DFlash drafts on Vulkan", &plain, &drafted, true, 5e-2);
+    assert!(tested[0] >= 20, "the DFlash drafter drafted on Vulkan: {tested:?}");
+    assert!(accepted[0] * 3 >= tested[0], "a third of the first drafts: {accepted:?}");
+}
+
+fn answers_dense_on_vulkan(
+    device: &ares_vulkan::Device,
+    model: &Path,
+    dflash: Option<Arc<ares_model::dflash::File>>,
+    drafts: u32,
+    questions: &[&str],
+) -> (Vec<Reply>, Counters) {
+    let options = kv_env::with_env(Options {
+        precision: Precision::Exact,
+        max_rows: 128,
+        logit_rows: 16,
+        window_rows: if drafts > 0 { drafts + 1 } else { 0 },
+        mtp: false,
+        dflash,
+        ..Options::default()
+    });
+    let (gguf, tokenizer) = common::opened(model);
+    let model =
+        Arc::new(Qwen35::new(gguf, tokenizer, "q", &Spread::Single, options, 1024).unwrap());
+    assert_eq!(model.placement().draft.is_some(), drafts > 0);
+    let config = RuntimeConfig {
+        pages: 20,
+        cells_per_page: 128,
+        max_slots: 2,
+        window_rows: drafts + 1,
+        ..RuntimeConfig::default()
+    };
+    let gpu = GpuConfig::new(&config, &*model);
+    let runtime = Runtime::start_gpu(model, vec![device.clone()], config, gpu).unwrap();
+    let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
+    let mut replies = Vec::new();
+    for (i, question) in questions.iter().enumerate() {
+        replies.push(ask(&runtime, 3 * i as u64 + 1, question, greedy.clone(), 48));
+    }
+    let counters = runtime.snapshot().expect("the engine runs").counters;
+    runtime.shutdown();
+    (replies, counters)
+}
+
 /// The MTP block drafts under a layer split too (on the last device, which
 /// holds the head and the final hidden states), and from a file of its own:
 /// `ARES_TEST_QWEN35_MTP_FILE` names a file of architecture `qwen35-mtp` with

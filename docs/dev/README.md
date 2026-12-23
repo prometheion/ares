@@ -178,6 +178,7 @@ variable, the same in every crate:
 | `ARES_TEST_QWEN35_MTP_FILE` | the 27B's MTP block in a file of its own (architecture `qwen35-mtp`) |
 | `ARES_TEST_DRAFT_VOCAB` | a draft vocabulary for the 27B's MTP block (`--draft-vocab`) |
 | `ARES_TEST_DFLASH_27B` | the 27B's DFlash2 drafter |
+| `ARES_TEST_DFLASH_GLIMMER` | Muse Glimmer 1.5 30B's DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`) |
 | `ARES_TEST_DSPARK_27B` | the 27B's DSpark drafter, which the DFlash kind refuses |
 | `ARES_TEST_DFLASH_FLASHNEXT` | Flash-Next's DFlash2 drafter |
 | `ARES_TEST_DFLASH_QWEN4_35B` | RadixArk's DFlash2 drafter of Qwen4-35B-A3B, converted by `tools/dflash-gguf.py` (any of its types) |
@@ -315,6 +316,7 @@ watchdog's test).
 | `tools/dflash-gguf.py` | turns a DFlash2 drafter published for SGLang into a `dflash` file |
 | `tools/dflash-sglang-ref.py` | writes SGLang's computation of that drafter in numpy, for `crates/model/tests/dflash.rs` |
 | `crates/tokenizer/examples/draft_vocab.rs`, `tools/draft-vocab.py` | make and check the draft vocabularies of `--draft-vocab` ([guide](../user/draft-vocab.md)) |
+| `crates/model/examples/dflash_bench.rs` | what the DFlash drafter costs per phase on CUDA or Vulkan, or its products alone (`--products-only`) ([measured](experiments/speculation.md#the-dflash-drafter-on-vulkan-measured-2026-12-22)) |
 | `python3 tools/check-doc-links.py` | checks links between documents, every mention of one, and every citation of a paragraph in the code (`<file>.md, "<name>"` or `"<name>" in <file>.md`); run it after moving or renaming a paragraph |
 
 The capture and reference programs keep a README with the commands used. They need model files

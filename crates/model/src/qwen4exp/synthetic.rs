@@ -86,6 +86,9 @@ pub struct Shape {
     pub rope_sections: [u32; 4],
     /// The rotary base.
     pub rope_base: f32,
+    /// YaRN of the file's own (`rope.scaling.*`, [`crate::yarn`]): its factor and the context
+    /// it scales from; `None` for none.
+    pub rope_scaling: Option<(f32, usize)>,
     /// Every `interval`-th layer is an attention layer.
     pub interval: usize,
     /// Indexer query heads.
@@ -143,6 +146,7 @@ impl Shape {
             rope_dim: 8,
             rope_sections: [2, 1, 1, 0],
             rope_base: 10000.0,
+            rope_scaling: None,
             interval: 4,
             indexer_heads: 3,
             indexer_dim: 10,
@@ -230,6 +234,7 @@ impl Shape {
             rope_dim: 64,
             rope_sections: [11, 11, 10, 0],
             rope_base: 10_000_000.0,
+            rope_scaling: None,
             interval: 4,
             indexer_heads: 4,
             indexer_dim: 128,
@@ -835,6 +840,11 @@ impl Synthetic {
         u(file, "rope.dimension_count", s.rope_dim);
         file.put(|f| f.u32_array("qwen4exp.rope.dimension_sections", &s.rope_sections));
         file.put(|f| f.f32("qwen4exp.rope.freq_base", s.rope_base));
+        if let Some((factor, original)) = s.rope_scaling {
+            file.put(|f| f.str("qwen4exp.rope.scaling.type", "yarn"));
+            file.put(|f| f.f32("qwen4exp.rope.scaling.factor", factor));
+            u(file, "rope.scaling.original_context_length", original);
+        }
         u(file, "full_attention_interval", s.interval);
         let mut attention: Vec<bool> = (0..s.n_layer).map(|l| s.is_attention(l)).collect();
         if block {

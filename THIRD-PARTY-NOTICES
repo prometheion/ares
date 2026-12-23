@@ -56,6 +56,12 @@ From its CUDA backend (ggml/src/ggml-cuda/mma.cuh at commit
 d92ea9bb126ab957849dd0c0f1f881a64de7dc86, the Turing branches of `mma`): the
 tensor-core products of Turing, m16n8k16 as two m16n8k8 and m16n8k32 as four
 m8n8k16 over the same fragment registers (crates/cuda/kernels/turing.cuh).
+From its rotary embedding at commit 71cc0a444e7dd81c600c660a3a863158bc7e2ddf
+(rope_yarn_ramp and rope_yarn in ggml/src/ggml-cpu/ops.cpp, themselves after
+https://github.com/jquesnelle/yarn under the MIT licence; ggml_rope_yarn_corr_dims
+in ggml/src/ggml.c; the magnitude as src/llama-context.cpp and src/llama-model.cpp
+set it): YaRN's scaling of rotary positions past the trained context
+(crates/model/src/yarn.rs and the rotary table kernels).
 From its Vulkan backend (op_gelu_erf of
 ggml/src/ggml-vulkan/vulkan-shaders/unary_ops.glsl at commit
 50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb): the approximation of erf in the

@@ -155,9 +155,17 @@ ARES_KERNEL ares_gather_rows(const AresStep* step, const float* x, const float* 
 // extra position otherwise). The angle is computed in f64: positions reach
 // 262144 and an f32 angle would be off by 1e-2 radians there. The table is
 // the same for every attention layer, so a step builds it once.
+// With `yarn_factor` above 0 the angles are scaled by YaRN past the trained
+// context: pair p's angle blends its interpolated angle (divided by the factor)
+// with the trained one, by a ramp that is `keep` up to pair `low` and 0 from
+// pair `high` on, and cosine and sine are multiplied by `magnitude`. This is
+// ggml's rope_yarn (ggml/src/ggml-cpu/ops.cpp at commit
+// 71cc0a444e7dd81c600c660a3a863158bc7e2ddf, MIT) in f64, as
+// crates/model/src/yarn.rs has it.
 // One block per row, one thread per pair.
 ARES_KERNEL ares_rope_table(const AresStep* step, float2* table, uint32_t rot, float freq_base, uint32_t s0,
-                            uint32_t s1, uint32_t s2, uint32_t s3, uint32_t normal) {
+                            uint32_t s1, uint32_t s2, uint32_t s3, uint32_t normal, float yarn_factor,
+                            uint32_t low, uint32_t high, float keep, float magnitude) {
     const uint32_t row = blockIdx.x;
     const uint32_t p = threadIdx.x;
     const uint32_t half = rot >> 1;
@@ -180,9 +188,17 @@ ARES_KERNEL ares_rope_table(const AresStep* step, float2* table, uint32_t rot, f
     }
     const double position = static_cast<double>(ares_step_pos(step)[static_cast<size_t>(row) * 4 + stream]);
     const double freq = pow(static_cast<double>(freq_base), -2.0 * static_cast<double>(p) / static_cast<double>(rot));
+    double angle = position * freq;
+    if (yarn_factor > 0.0f) {
+        const double y = (static_cast<double>(p) - static_cast<double>(low)) /
+                         fmax(0.001, static_cast<double>(high) - static_cast<double>(low));
+        const double mix = (1.0 - fmin(1.0, fmax(0.0, y))) * static_cast<double>(keep);
+        angle = angle / static_cast<double>(yarn_factor) * (1.0 - mix) + angle * mix;
+    }
     double s, c;
-    sincos(position * freq, &s, &c);
-    table[static_cast<size_t>(row) * half + p] = make_float2(static_cast<float>(c), static_cast<float>(s));
+    sincos(angle, &s, &c);
+    const double m = static_cast<double>(magnitude);
+    table[static_cast<size_t>(row) * half + p] = make_float2(static_cast<float>(c * m), static_cast<float>(s * m));
 }
 
 // ---------------------------------------------------------------------------

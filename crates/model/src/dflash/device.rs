@@ -24,12 +24,15 @@
 //!   whose drafts go straight into the step record's token array and into the
 //!   list the host reads.
 //!
-//! The products are the weight kernels of [`Kernels`] over the matrices as the
-//! file stores them, with their activations in 8 bits (the decode kernels up
-//! to 8 rows, the tile kernels above).
+//! The products are the weight kernels of the backend's [`ares_gpu::Kernels`]
+//! over the matrices as the file stores them: the decode kernels up to 8 rows,
+//! with their activations in 8 bits, and the tile kernels above, with their
+//! activations in 8 bits where the type has an integer tile kernel and in f16
+//! where it has not (on Vulkan every type but Q4_K); a device without a tile
+//! kernel of the type takes the decode kernels 8 rows at a time.
 
 use ares_core::{GgmlType, Ledger};
-use ares_cuda::{Kernels, MAX_BATCH, WeightRange};
+use ares_cuda::{MAX_BATCH, WeightRange};
 use ares_gpu::{
     Cuda, DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DevicePtr,
     DflashSelect, DflashSeq, Gpu, GpuDevice, PrefillPath, Ring, Selector,
@@ -281,9 +284,23 @@ fn scratch(c: &Config, setup: &DrafterSetup) -> Scratch {
     s.iv = take(inject * kv * 4);
     let widest = [d, ff, qd, (c.tap_values() as u64)].into_iter().max().unwrap_or(d) as u32;
     let rows = pass.max(inject) as u32;
-    let act = Kernels::quantized_activation_bytes(widest, MAX_BATCH)
-        .max(Kernels::prefill_activation_bytes(PrefillPath::Int8, widest, rows))
-        .max(Kernels::prefill_activation_bytes(PrefillPath::F16, widest, rows));
+    // The activation scratch of each backend's three calls: CUDA's are the larger (or
+    // equal), and both sizes are taken so that `bytes_of` stays without a backend.
+    let cuda_act = ares_cuda::Kernels::quantized_activation_bytes(widest, MAX_BATCH)
+        .max(ares_cuda::Kernels::prefill_activation_bytes(PrefillPath::Int8, widest, rows))
+        .max(ares_cuda::Kernels::prefill_activation_bytes(PrefillPath::F16, widest, rows));
+    let vulkan_act = ares_vulkan::Kernels::quantized_activation_bytes(widest, MAX_BATCH)
+        .max(ares_vulkan::Kernels::prefill_activation_bytes(
+            ares_vulkan::PrefillPath::Int8,
+            widest,
+            rows,
+        ))
+        .max(ares_vulkan::Kernels::prefill_activation_bytes(
+            ares_vulkan::PrefillPath::F16,
+            widest,
+            rows,
+        ));
+    let act = cuda_act.max(vulkan_act);
     s.act = take(act);
     s.len = len;
     s
@@ -582,13 +599,14 @@ impl<B: Gpu> Drafter<B> {
         // the matrix is on the device as the file stores it.
         unsafe {
             // The integer path where the type has one; the f16 path (exact weights, f16
-            // rows) for the floats and the types without.
+            // rows) for the floats and the types without; the decode kernels where the device
+            // has no tile kernel of the type (a Vulkan device without them).
             let path = if ty.is_quantized() && kernels.has_prefill_path(ty, PrefillPath::Int8) {
-                PrefillPath::Int8
+                Some(PrefillPath::Int8)
             } else {
-                PrefillPath::F16
+                kernels.has_prefill_path(ty, PrefillPath::F16).then_some(PrefillPath::F16)
             };
-            match range.path(Some(path)) {
+            match path.and_then(|path| range.path(Some(path))) {
                 Some(path) if rows > MAX_BATCH => {
                     kernels.prepare_prefill_activations(stream, path, x, act, n_in, rows)?;
                     kernels.matmul(stream, ty, path, w, act, y, n_in, n_out, rows)?;

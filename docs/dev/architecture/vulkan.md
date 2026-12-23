@@ -712,9 +712,33 @@ over it ([pipelines.md](pipelines.md)); `Model::open_vulkan` builds a part on Vu
 | CUDA graphs | a part launches kernel by kernel |
 | Two products in one launch (`matvec_two`) | separate launches (they overlap without a barrier) |
 | The tensor split (mesh slots and pushed sums) | the dense model takes one device; a mixture splits by layers; `--split tensor` refused by name |
-| The DFlash drafter | refused by name (`--drafters dflash`) |
 | The chunked delta rule of prompts | the row walk |
 | Many-row expert kernels, experts read in RAM | see below |
+
+### The DFlash drafter
+
+The DFlash drafter's kernels ([speculation.md](speculation.md#the-dflash-drafter)) are CUDA's:
+`crates/vulkan/src/dflash.rs` holds `DflashKernels` with the entry points and arguments of
+`ares_cuda::DflashKernels`, and the kernels are `shaders/dflash_*.comp`. The shapes that differ
+from CUDA's are the attention's, in workgroups of 128 invocations (four clusters of 32, one block
+row each), and the selector's rank, walked in shared chunks of 64 so that its rows stay inside
+16 KiB. The heads' norm and rotary turn take their angles exactly in double (Cody and Waite's
+reduction and Taylor series in `shaders/dflash_sincos.glsl`, with the frequency's base passed
+from the host), so the load needs `shaderFloat64` and refuses a device without it by name. The
+selector decodes every weight type `weight_value.glsl` takes.
+The draft tree (`dflash_tree.comp`) is CUDA's walk of one thread, on invocation 0 of a workgroup
+of 32 per sequence.
+A drafter's product of more than 8 rows (Muse Glimmer's block of 16, a prompt's inject) takes the
+tile kernels where the device has them for the weight's type, else the decode kernels 8 rows at a
+time (`Drafter::product_at`). The tile kernels of every type but Q4_K round the activations to f16
+where the decode kernels and CUDA's tiles of most types round them to int8, so the drafts of a wide
+pass may part from CUDA's, or from narrow passes', at a near tie (`model/tests/dflash.rs`).
+A mixture's greedy text with drafts is the text without, token for token, and the drafter on a
+device of its own drafts there what it drafts beside the head, once every expert has a slot in
+VRAM: Vulkan reads no expert where it lies in RAM, so a cold store's misses go to the CPU or to an
+upload as the costs of the moment say, and the CPU's arithmetic flips a near tie now and then (the
+made-up mixture of `model/tests/qwen4exp_runtime.rs`: the first text parted in 2 of 10 cold loads,
+in none of 10 with the tiers filled, whose log-probabilities equal the text's without drafts).
 
 ## The mixture models' kernels (#42)
 
@@ -807,7 +831,7 @@ over the backend and run by `load/phases.rs`'s `run`):
   refused).
 - **K and V**: beyond the near pages in RAM through the far pool, the near pages by the price
   measured at load.
-- **Drafting**: the MTP block as on CUDA; no DFlash drafter (`MixtureGpu::DFLASH` false).
+- **Drafting**: the MTP block and the DFlash drafter as on CUDA.
 - **The plan by numbers** (`outlook`, `ares setup`) plans the same, split by layers, with page 0
   alone near (it measures no price).
 - **Tests**: `qwen4exp_device`'s `every_layer_matches_the_reference_on_vulkan`, `real_qwen4`'s

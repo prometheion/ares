@@ -2610,13 +2610,46 @@ impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
         tile: u32,
         addresses: DevicePtr,
         plan: DevicePtr,
+        act: DevicePtr,
         hidden: DevicePtr,
-        out: DevicePtr,
+        sum: DevicePtr,
     ) -> Result<()> {
         // SAFETY: the caller keeps the contract of `ares_cuda::ExpertRowKernels::rows_down`.
         Ok(unsafe {
             ares_cuda::ExpertRowKernels::rows_down(
-                self, stream, shape, n_rows, tile, addresses, plan, hidden, out,
+                self, stream, shape, n_rows, tile, addresses, plan, act, hidden, sum,
+            )
+        }?)
+    }
+
+    unsafe fn rows_sum_add(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        n_rows: u32,
+        factors: DevicePtr,
+        sum: DevicePtr,
+        x: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertRowKernels::rows_sum_add`.
+        Ok(unsafe {
+            ares_cuda::ExpertRowKernels::rows_sum_add(self, stream, shape, n_rows, factors, sum, x)
+        }?)
+    }
+
+    unsafe fn rows_sum_fold(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        n_rows: u32,
+        factors: DevicePtr,
+        out: DevicePtr,
+        sum: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertRowKernels::rows_sum_fold`.
+        Ok(unsafe {
+            ares_cuda::ExpertRowKernels::rows_sum_fold(
+                self, stream, shape, n_rows, factors, out, sum,
             )
         }?)
     }
@@ -2631,12 +2664,12 @@ impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
-        out: DevicePtr,
+        sum: DevicePtr,
     ) -> Result<()> {
         // SAFETY: the caller keeps the contract of `ares_cuda::ExpertRowKernels::rows_experts`.
         Ok(unsafe {
             ares_cuda::ExpertRowKernels::rows_experts(
-                self, stream, shape, n_rows, tile, addresses, plan, act, hidden, out,
+                self, stream, shape, n_rows, tile, addresses, plan, act, hidden, sum,
             )
         }?)
     }

@@ -956,7 +956,9 @@ fn shares_text(shares: &[f64]) -> String {
 }
 
 /// The plan's line of the context: `context` tokens (`why`) in `pages` pages
-/// for `parallel` sequences, of which a request holds at most `longest`.
+/// for `parallel` sequences, of which a request holds at most `longest`, or
+/// what `--max-request-context` allows where that is less, as the engine holds
+/// a request to it.
 fn log_context(
     options: &LoadOptions,
     context: u32,
@@ -965,12 +967,109 @@ fn log_context(
     longest: u32,
     parallel: u32,
 ) {
+    let longest = options.max_request_context.map_or(longest, |most| longest.min(most));
     tracing::info!(
+        event = "load_context",
+        context_tokens = context,
+        pages,
+        request_max_tokens = longest,
+        parallel,
         "plan: context of {context} tokens for all sequences together ({why}), {pages} pages; a \
          request holds at most {longest} tokens; {parallel} sequence{} at once ({})",
         if parallel == 1 { "" } else { "s" },
         if options.parallel.is_some() { "as asked" } else { "the default" },
     );
+}
+
+/// The lines `log` writes in the JSON log, as `--log-format json` writes them: each line's
+/// `fields` hold its figures beside the text.
+#[cfg(test)]
+pub(crate) fn json_lines(log: impl FnOnce()) -> Vec<serde_json::Value> {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, log);
+    let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+/// The longest sequence a model whose file gives the context `trained` is served with
+/// (`ares_model::yarn::served_context`, #344): what the file's own scaling `file` reaches; or,
+/// when `--max-request-context` lets one request hold more (up to `--context`) and a load may
+/// scale the model's positions (`scalable`), the file's context times YaRN's factor; else the
+/// file's context. `--context` alone never turns YaRN on: it is the pool of all sequences.
+/// Silent: a load says it with [`log_rope`], an outlook does not.
+fn served_context(
+    options: &LoadOptions,
+    trained: u32,
+    file: Option<ares_model::yarn::Yarn>,
+    scalable: bool,
+) -> u32 {
+    let wanted = options
+        .max_request_context
+        .map_or(trained, |most| options.context.unwrap_or(trained).min(most));
+    ares_model::yarn::served_context(trained, file, scalable, wanted)
+}
+
+/// The load's lines on the rotation of a model whose file gives the context `trained`, served
+/// up to `served` ([`served_context`]): a warning when the load scales its positions by YaRN,
+/// and a note when `--context` passes the trained context with no `--max-request-context`.
+fn log_rope(
+    options: &LoadOptions,
+    trained: u32,
+    file: Option<ares_model::yarn::Yarn>,
+    scalable: bool,
+    served: u32,
+) {
+    if let Some(file) = file {
+        if served > trained {
+            tracing::info!(
+                "rope: the file scales its positions by YaRN, factor {}, from {} tokens: a \
+                 request may hold up to {served} tokens",
+                file.factor,
+                file.original_context
+            );
+        }
+        return;
+    }
+    if served > trained {
+        tracing::warn!(
+            "rope: --max-request-context lets one request hold more than the {trained} tokens \
+             the model was trained for: its positions are scaled by YaRN, factor {}, up to \
+             {served} tokens, which changes every reply a little (a --max-request-context of \
+             {trained} or less keeps them unscaled)",
+            served / trained
+        );
+    } else if scalable
+        && options.max_request_context.is_none()
+        && options.context.is_some_and(|context| context > trained)
+    {
+        tracing::info!(
+            "rope: --context is the pool of all sequences: one request holds at most the \
+             {trained} tokens the model was trained for (--max-request-context raises that, \
+             with YaRN)"
+        );
+    }
 }
 
 /// The load's last line of the context, for a model whose sequence state is all in VRAM.
@@ -986,6 +1085,45 @@ mod tests {
     use ares_runtime::DropLatch;
 
     use super::*;
+
+    /// YaRN by load (#344): only `--max-request-context` lets one request hold more than the
+    /// trained context, up to `--context`, and then the cap rises by the next power of two;
+    /// `--context` alone is the pool of all sequences and keeps it, as does a file that scales
+    /// itself.
+    #[test]
+    fn a_request_past_the_trained_context_is_served_under_yarn() {
+        let trained = 262_144;
+        let served = |context: Option<u32>, most: Option<u32>, file: bool| {
+            let options = LoadOptions {
+                context,
+                max_request_context: most,
+                ..LoadOptions::new("model.gguf")
+            };
+            let file = file.then(|| ares_model::yarn::Yarn::new(4.0, 65_536));
+            served_context(&options, trained, file, true)
+        };
+        assert_eq!(served(None, None, false), trained);
+        assert_eq!(served(Some(100_000), None, false), trained);
+        // The pool alone: four sequences of the trained context are not one of four times it.
+        assert_eq!(served(Some(1 << 20), None, false), trained);
+        assert_eq!(served(Some(400_000), None, false), trained);
+        // A bound past the trained context, within the pool.
+        assert_eq!(served(Some(1 << 20), Some(1 << 20), false), 1 << 20);
+        assert_eq!(served(Some(400_000), Some(1 << 20), false), 524_288);
+        assert_eq!(served(Some(1 << 20), Some(300_000), false), 524_288);
+        assert_eq!(served(Some(1 << 20), Some(trained), false), trained);
+        // A bound without a pool named holds no more than the trained context.
+        assert_eq!(served(None, Some(1 << 20), false), trained);
+        // A file's own scaling (4 times 65 536) keeps the file's context.
+        assert_eq!(served(Some(1 << 20), Some(1 << 20), true), trained);
+        // A model whose rotated layers are all windowed is never scaled at load.
+        let options = LoadOptions {
+            context: Some(1 << 21),
+            max_request_context: Some(1 << 21),
+            ..LoadOptions::new("model.gguf")
+        };
+        assert_eq!(served_context(&options, trained, None, false), trained);
+    }
 
     /// Memory of a model that another thread holds a moment after the runtime's last handle:
     /// set to freed by its drop, before its latch says it is gone.
@@ -1040,6 +1178,36 @@ mod tests {
         assert!(freed.lock().unwrap().is_none());
         drop(request);
         drop(tier);
+    }
+
+    /// A program that reads the JSON log takes the plan's context from fields, not from the
+    /// sentence (#310).
+    #[test]
+    fn the_plans_line_of_the_context_has_its_figures_as_fields() {
+        let options = LoadOptions::new("model.gguf");
+        let lines = json_lines(|| log_context(&options, 262_144, "as asked", 1024, 131_072, 2));
+        let [line] = lines.as_slice() else { panic!("{lines:?}") };
+        let fields = &line["fields"];
+        assert_eq!(fields["event"], "load_context");
+        assert_eq!(fields["context_tokens"], 262_144);
+        assert_eq!(fields["pages"], 1024);
+        assert_eq!(fields["request_max_tokens"], 131_072);
+        assert_eq!(fields["parallel"], 2);
+        // The text stays as it was.
+        let message = fields["message"].as_str().unwrap();
+        assert!(message.starts_with("plan: context of 262144 tokens"), "{message}");
+        // `--max-request-context` below what a sequence holds is the most a request holds, as the
+        // engine and `/v1/models` have it; one above it changes nothing.
+        for (bound, most) in [(100_000, 100_000), (200_000, 131_072)] {
+            let options =
+                LoadOptions { max_request_context: Some(bound), ..LoadOptions::new("model.gguf") };
+            let lines = json_lines(|| log_context(&options, 262_144, "as asked", 1024, 131_072, 2));
+            let fields = &lines[0]["fields"];
+            assert_eq!(fields["request_max_tokens"], most);
+            let message = fields["message"].as_str().unwrap();
+            let said = format!("a request holds at most {most} tokens");
+            assert!(message.contains(&said), "{message}");
+        }
     }
 
     /// `--help-json` lists these names and the loader dispatches through the same table, so an

@@ -22,56 +22,118 @@ use crate::plan::{Backend, DraftDevice, LoadOptions};
 /// (`super::setup`): the way it is measured and judged. A verdict of another is measured again.
 const WEIGH: u32 = 1;
 
-/// The device the drafter of a load with `options` may run on: a CUDA device of the machine
-/// that `--devices` leaves out, of a class this build runs ([`free_among`]).
-pub(super) fn free_device(options: &LoadOptions) -> Option<u32> {
+/// A device of the machine: its backend and its driver's number.
+pub(super) type Device = (Backend, u32);
+
+/// The device the drafter of a load with `options` may run on: a device of the load's backend
+/// that `--devices` leaves out, on a GPU the load does not use ([`free_among`]): on CUDA one of a
+/// class this build runs, on Vulkan a discrete GPU (an integrated one would draft slower than the
+/// model's card).
+pub(super) fn free_device(options: &LoadOptions) -> Option<Device> {
     options.devices.as_ref()?;
-    let known = ares_cuda::devices().ok()?;
-    let rooms: Vec<(u32, u64)> = known
-        .iter()
-        .filter(|info| info.check_class().is_ok())
-        .map(|info| (info.ordinal, crate::load::vram::room_before(info)))
-        .collect();
-    free_among(options, &rooms)
+    let (backend, _) = crate::load::devices::backend_of(options).ok()?;
+    let candidates: Vec<Candidate> = match backend {
+        Backend::Cuda => ares_cuda::devices()
+            .ok()?
+            .iter()
+            .map(|info| Candidate {
+                ordinal: info.ordinal,
+                room: info.check_class().is_ok().then(|| crate::load::vram::room_before(info)),
+                uuid: info.uuid,
+                pci: None,
+            })
+            .collect(),
+        // Vulkan says what a device has free only once it is open: its size stands for its room
+        // here, and the measurement decides.
+        Backend::Vulkan => ares_vulkan::devices()
+            .ok()?
+            .iter()
+            .map(|info| Candidate {
+                ordinal: info.ordinal,
+                room: (info.device_type == ares_vulkan::DeviceType::Discrete)
+                    .then_some(info.total_memory),
+                uuid: info.uuid,
+                pci: info.pci.map(|p| [p.domain, p.bus, p.device, p.function]),
+            })
+            .collect(),
+    };
+    free_among(options, &candidates).map(|ordinal| (backend, ordinal))
 }
 
-/// Of the CUDA devices `rooms` (ordinal, room), the one with the most room that a load with
-/// `options` does not use; `None` where `--devices` is not given (a load takes every device),
-/// names another backend, or leaves none out.
-fn free_among(options: &LoadOptions, rooms: &[(u32, u64)]) -> Option<u32> {
-    let named = options.devices.as_ref()?;
-    if options.device_backend.is_some_and(|b| b != Backend::Cuda)
-        || options.backend.is_some_and(|b| b != Backend::Cuda)
-    {
-        return None;
+/// A device of the load's backend, as [`free_among`] weighs it.
+#[derive(Clone, Copy, Debug)]
+struct Candidate {
+    ordinal: u32,
+    /// What the drafter would have there; `None` where it does not go there (a class this build
+    /// does not run, a GPU that is not discrete).
+    room: Option<u64>,
+    /// The GPU it is: Vulkan lists one GPU once for each driver that runs it (RADV and AMDVLK),
+    /// under two numbers with the same `deviceUUID` and PCI address.
+    uuid: [u8; 16],
+    pci: Option<[u32; 4]>,
+}
+
+impl Candidate {
+    /// Whether the two are one GPU. A UUID of zeros, which some drivers give, says nothing.
+    fn same_gpu(&self, other: &Candidate) -> bool {
+        (self.uuid != [0; 16] && self.uuid == other.uuid)
+            || (self.pci.is_some() && self.pci == other.pci)
     }
-    let free = rooms.iter().filter(|(ordinal, _)| !named.contains(ordinal));
-    free.max_by_key(|(_, room)| *room).map(|(ordinal, _)| *ordinal)
 }
 
-/// The verdict kept for `setup` (`super::setup`): `Some(Some(d))` where the drafter runs on
-/// CUDA device `d`, `Some(None)` where it stays beside the head, `None` where nothing is kept.
-pub(super) fn kept(files: &Files, setup: &str) -> Option<Option<u32>> {
-    let text = std::fs::read_to_string(files.by_setup(setup, "device")).ok()?;
-    read(&text, setup)
+/// Of the devices `candidates` of the load's backend, the one with the most room that a load
+/// with `options` does not use, neither by its number nor by its GPU; `None` where `--devices`
+/// is not given (a load takes every device) or leaves none out.
+fn free_among(options: &LoadOptions, candidates: &[Candidate]) -> Option<u32> {
+    let named = options.devices.as_ref()?;
+    let used: Vec<&Candidate> = candidates.iter().filter(|c| named.contains(&c.ordinal)).collect();
+    candidates
+        .iter()
+        .filter(|c| !named.contains(&c.ordinal) && !used.iter().any(|u| u.same_gpu(c)))
+        .filter_map(|c| c.room.map(|room| (c.ordinal, room)))
+        .max_by_key(|(_, room)| *room)
+        .map(|(ordinal, _)| ordinal)
 }
 
-/// A verdict's text for `setup`, as [`keep`] writes it.
-fn read(text: &str, setup: &str) -> Option<Option<u32>> {
+/// The name of the file of the verdict on `backend` beside the drafter's files: the setup does
+/// not name the backend, and the devices of two backends are numbered apart.
+fn verdict_file(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Cuda => "device",
+        Backend::Vulkan => "device-vulkan",
+    }
+}
+
+/// The file of the verdict for `setup` on `backend`.
+pub(super) fn verdict_path(files: &Files, setup: &str, backend: Backend) -> std::path::PathBuf {
+    files.by_setup(setup, verdict_file(backend))
+}
+
+/// The verdict kept for `setup` (`super::setup`) on `backend`: `Some(Some(d))` where the drafter
+/// runs on its device `d`, `Some(None)` where it stays beside the head, `None` where nothing is
+/// kept.
+pub(super) fn kept(files: &Files, setup: &str, backend: Backend) -> Option<Option<u32>> {
+    let text = std::fs::read_to_string(verdict_path(files, setup, backend)).ok()?;
+    read(&text, setup, backend)
+}
+
+/// A verdict's text for `setup` on `backend`, as [`keep`] writes it.
+fn read(text: &str, setup: &str, backend: Backend) -> Option<Option<u32>> {
     let mut lines = text.lines();
     let verdict = lines.next()?.trim();
     if lines.next()? != format!("setup {setup} device-weigh {WEIGH}") {
         return None;
     }
-    match verdict.strip_prefix("CUDA") {
+    match verdict.strip_prefix(backend.device_prefix()) {
         Some(ordinal) => ordinal.parse().ok().map(Some),
         None => (verdict == "beside").then_some(None),
     }
 }
 
-/// The text of the verdict for `setup`: the device (`CUDA1`) or `beside`, the setup, why.
-fn text(setup: &str, device: Option<u32>, why: &str) -> String {
-    let verdict = device.map_or("beside".to_owned(), |d| format!("CUDA{d}"));
+/// The text of the verdict for `setup` on `backend`: the device (`CUDA1`, `Vulkan1`) or
+/// `beside`, the setup, why.
+fn text(setup: &str, backend: Backend, device: Option<u32>, why: &str) -> String {
+    let verdict = device.map_or("beside".to_owned(), |d| backend.device_name(d));
     format!(
         "{verdict}\nsetup {setup} device-weigh {WEIGH}\n{why}\nmeasured by ares {}. Without this \
          file Ares measures again.\n",
@@ -79,31 +141,32 @@ fn text(setup: &str, device: Option<u32>, why: &str) -> String {
     )
 }
 
-/// Keeps the verdict for `setup`; a verdict that cannot be written is measured again.
-pub(super) fn keep(files: &Files, setup: &str, device: Option<u32>, why: &str) {
-    let path = files.by_setup(setup, "device");
+/// Keeps the verdict for `setup` on `backend`; a verdict that cannot be written is measured
+/// again.
+pub(super) fn keep(files: &Files, setup: &str, backend: Backend, device: Option<u32>, why: &str) {
+    let path = verdict_path(files, setup, backend);
     // A drafter by path that nothing was written of has no directory yet.
     let written = std::fs::create_dir_all(&files.dir)
-        .and_then(|()| write_whole(&path, text(setup, device, why).as_bytes()));
+        .and_then(|()| write_whole(&path, text(setup, backend, device, why).as_bytes()));
     if let Err(error) = written {
         tracing::warn!("{}: {error}: the next load measures again", path.display());
     }
 }
 
-/// Measures the model `loaded` with its DFlash drafter beside the head, on CUDA device
-/// `ordinal`, and beside again (`options` are those it was loaded with), keeps the verdict for
-/// `setup` beside the drafter's files, and returns the model loaded as it is faster. A stop
-/// ends the measurement with the model as it is loaded then.
+/// Measures the model `loaded` with its DFlash drafter beside the head, on `device`, and beside
+/// again (`options` are those it was loaded with), keeps the verdict for `setup` beside the
+/// drafter's files, and returns the model loaded as it is faster. A stop ends the measurement
+/// with the model as it is loaded then.
 pub(super) fn weigh(
     loaded: Loaded,
     options: &LoadOptions,
-    ordinal: u32,
+    device: Device,
     files: &Files,
     setup: &str,
     stop: &AtomicBool,
     one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
 ) -> Result<Loaded, LoadError> {
-    weigh_by(loaded, options, ordinal, files, setup, &mut |loaded| speed_of(loaded, stop), one)
+    weigh_by(loaded, options, device, files, setup, &mut |loaded| speed_of(loaded, stop), one)
 }
 
 /// What measures a loaded model: the model back, and its speed, `None` where a stop ended it.
@@ -114,15 +177,16 @@ pub(super) type Measure<'a> =
 pub(super) fn weigh_by(
     loaded: Loaded,
     options: &LoadOptions,
-    ordinal: u32,
+    (backend, ordinal): Device,
     files: &Files,
     setup: &str,
     measure: &mut Measure<'_>,
     one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
 ) -> Result<Loaded, LoadError> {
+    let name = backend.device_name(ordinal);
     tracing::info!(
-        "drafter dflash: whether it is faster on CUDA{ordinal}, a device the model does not use, \
-         is measured at the first load with these devices and options: beside the model's head, \
+        "drafter dflash: whether it is faster on {name}, a device the model does not use, is \
+         measured at the first load with these devices and options: beside the model's head, \
          there, and beside it again (three loads)"
     );
     let begun = Instant::now();
@@ -136,9 +200,9 @@ pub(super) fn weigh_by(
         // Another model of this server makes room, and a stop loads nothing.
         Err(LoadError::NoRoom(why)) => return Err(LoadError::NoRoom(why)),
         Err(error) => {
-            let why = format!("the load with the drafter on CUDA{ordinal} failed: {error}");
+            let why = format!("the load with the drafter on {name} failed: {error}");
             tracing::warn!("drafter dflash: it stays beside the head: {why}");
-            keep(files, setup, None, &why);
+            keep(files, setup, backend, None, &why);
             return one(options);
         }
     };
@@ -156,12 +220,12 @@ pub(super) fn weigh_by(
         if pays { "faster there than both" } else { "not surely faster there than both" },
         begun.elapsed().as_secs_f64()
     );
-    keep(files, setup, pays.then_some(ordinal), &said);
+    keep(files, setup, backend, pays.then_some(ordinal), &said);
     if !pays {
         tracing::info!("drafter dflash: it stays beside the head ({said})");
         return Ok(again);
     }
-    tracing::info!("drafter dflash: it runs on CUDA{ordinal}, a device of its own ({said})");
+    tracing::info!("drafter dflash: it runs on {name}, a device of its own ({said})");
     again.unload();
     match one(&there) {
         Err(LoadError::NoRoom(why)) => Err(LoadError::NoRoom(why)),
@@ -169,7 +233,7 @@ pub(super) fn weigh_by(
         // head, and the next tries the verdict again.
         Err(error) => {
             tracing::warn!(
-                "drafter dflash: the load with it on CUDA{ordinal} failed, so it is loaded \
+                "drafter dflash: the load with it on {name} failed, so it is loaded \
                  beside the model's head: {error}"
             );
             one(options)
@@ -183,20 +247,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_verdict_reads_back_for_its_setup_alone() {
-        for device in [Some(1), Some(12), None] {
-            let written = text("ares 0 weigh 3 devices Some([0])", device, "why");
-            assert_eq!(read(&written, "ares 0 weigh 3 devices Some([0])"), Some(device));
-            assert_eq!(read(&written, "ares 0 weigh 3 devices Some([1])"), None);
+    fn a_verdict_reads_back_for_its_setup_and_backend_alone() {
+        for backend in [Backend::Cuda, Backend::Vulkan] {
+            for device in [Some(1), Some(12), None] {
+                let written = text("ares 0 weigh 3 devices Some([0])", backend, device, "why");
+                let setup = "ares 0 weigh 3 devices Some([0])";
+                assert_eq!(read(&written, setup, backend), Some(device));
+                assert_eq!(read(&written, "ares 0 weigh 3 devices Some([1])", backend), None);
+            }
         }
-        assert_eq!(read("CUDAx\nsetup s device-weigh 1\n", "s"), None);
-        assert_eq!(read("Vulkan1\nsetup s device-weigh 1\n", "s"), None);
-        assert_eq!(read("beside\nsetup s device-weigh 0\n", "s"), None, "measured another way");
+        assert_eq!(read("CUDAx\nsetup s device-weigh 1\n", "s", Backend::Cuda), None);
+        assert_eq!(read("Vulkan1\nsetup s device-weigh 1\n", "s", Backend::Cuda), None);
+        assert_eq!(read("CUDA1\nsetup s device-weigh 1\n", "s", Backend::Vulkan), None);
+        assert_eq!(read("Vulkan1\nsetup s device-weigh 1\n", "s", Backend::Vulkan), Some(Some(1)));
+        let other = read("beside\nsetup s device-weigh 0\n", "s", Backend::Cuda);
+        assert_eq!(other, None, "measured another way");
+        assert_ne!(verdict_file(Backend::Cuda), verdict_file(Backend::Vulkan));
+    }
+
+    /// A device of `ordinal` with `room` on the GPU `gpu` (its UUID and PCI address).
+    fn candidate(ordinal: u32, room: Option<u64>, gpu: u8) -> Candidate {
+        Candidate { ordinal, room, uuid: [gpu; 16], pci: Some([0, u32::from(gpu), 0, 0]) }
     }
 
     #[test]
     fn the_free_device_is_one_the_load_leaves_out_with_the_most_room() {
-        let rooms: [(u32, u64); 3] = [(0, 10 << 30), (1, 11 << 30), (2, 4 << 30)];
+        let rooms = [
+            candidate(0, Some(10 << 30), 1),
+            candidate(1, Some(11 << 30), 2),
+            candidate(2, Some(4 << 30), 3),
+            candidate(3, None, 4),
+        ];
         let mut options = LoadOptions::new("m");
         assert_eq!(free_among(&options, &rooms), None, "a load takes every device");
         options.devices = Some(vec![0]);
@@ -204,9 +285,28 @@ mod tests {
         options.devices = Some(vec![1, 0]);
         assert_eq!(free_among(&options, &rooms), Some(2));
         options.devices = Some(vec![0, 1, 2]);
-        assert_eq!(free_among(&options, &rooms), None);
+        assert_eq!(free_among(&options, &rooms), None, "the drafter does not go to device 3");
+    }
+
+    /// One AMD card under RADV and AMDVLK is two Vulkan devices of one GPU: with the model on
+    /// one of them, the other is not a device of the drafter's own, by its UUID or its PCI
+    /// address alone.
+    #[test]
+    fn a_device_of_the_models_gpu_under_another_driver_is_not_free() {
+        let mut options = LoadOptions::new("m");
         options.devices = Some(vec![0]);
-        options.backend = Some(Backend::Vulkan);
-        assert_eq!(free_among(&options, &rooms), None, "the drafter's kernels are CUDA's");
+        let twins = [candidate(0, Some(16 << 30), 1), candidate(1, Some(16 << 30), 1)];
+        assert_eq!(free_among(&options, &twins), None);
+        let other = [twins[0], twins[1], candidate(2, Some(8 << 30), 2)];
+        assert_eq!(free_among(&options, &other), Some(2));
+        let by_uuid = [twins[0], Candidate { pci: None, ..twins[1] }];
+        assert_eq!(free_among(&options, &by_uuid), None, "the same UUID");
+        let by_pci = [twins[0], Candidate { uuid: [9; 16], ..twins[1] }];
+        assert_eq!(free_among(&options, &by_pci), None, "the same PCI address");
+        let unknown = [
+            Candidate { uuid: [0; 16], pci: None, ..twins[0] },
+            Candidate { uuid: [0; 16], pci: None, ..twins[1] },
+        ];
+        assert_eq!(free_among(&options, &unknown), Some(1), "UUIDs of zeros say nothing");
     }
 }

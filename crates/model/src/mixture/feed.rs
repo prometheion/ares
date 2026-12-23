@@ -1564,6 +1564,7 @@ mod tests {
                 choice,
                 route: Route::Peer,
                 routes: vec![Route::Peer; 2],
+                reads: Vec::new(),
             }),
             trial: None,
             layers: None,

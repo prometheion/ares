@@ -4,6 +4,25 @@ A release is one server binary for Linux x86_64, a tag `v<version>` on `main`, a
 release with the binary, its checksums and its notes. The workflow
 `.github/workflows/release.yml` makes all of it; nothing is released on a push.
 
+## Branches from 0.1.0 on
+
+| Branch | What lands there | Releases |
+| --- | --- | --- |
+| `main` | bug fixes for the released version, and documents | patches: 0.1.1, 0.1.2 |
+| `dev/0.2`, opened from the tag `v0.1.0` | everything else: features, speed work, new models, and changes to an option or an API | the next minor version |
+
+- **A pull request** for a bug users of the release meet goes to `main`; every other one goes to
+  `dev/0.2`. A bug that is only in `dev/0.2` is fixed there.
+- **Fixes flow one way:** `main` is merged into `dev/0.2` after each patch, and at least once a
+  week. Nothing is cherry-picked from `dev/0.2` to `main`: a fix both need is made on `main` first.
+- **Issues:** GitHub closes the issues a pull request names only on `main`. One fixed in `dev/0.2`
+  is closed by hand, with the version it comes in.
+- **Testers** get a binary of `dev/0.2` from a dry run of the release workflow on that branch, which
+  publishes nothing.
+- **The minor release:** `dev/0.2` is merged into `main` with a merge commit, not squashed, so that
+  its history stays. The release is then made on `main` as below, and `dev/0.3` is opened from its
+  tag.
+
 ## Making one
 
 1. On `main`, `CHANGELOG.md` has the lines of the release under `## Unreleased` (each pull

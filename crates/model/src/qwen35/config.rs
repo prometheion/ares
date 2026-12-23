@@ -134,7 +134,7 @@ impl Config {
     /// Reads and checks the configuration of the model in `gguf`.
     pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
         let keys = Keys::of(gguf, ARCHITECTURE)?;
-        keys.only_known(KNOWN_KEYS, "the qwen35 architecture")?;
+        keys.only_known(&[KNOWN_KEYS, crate::yarn::KEYS].concat(), "the qwen35 architecture")?;
 
         let block_count = keys.uint("block_count")?;
         if block_count > MAX_BLOCKS {
@@ -209,6 +209,7 @@ impl Config {
                     normal: false,
                     sections,
                     freq_base: keys.float("rope.freq_base")?,
+                    yarn: crate::yarn::Yarn::from_keys(&keys, n_ctx)?,
                 },
             },
             recurrent: Recurrent {
@@ -326,7 +327,13 @@ mod tests {
                 n_head: 24,
                 n_head_kv: 4,
                 head_dim: 256,
-                rope: Rope { dim: 64, normal: false, sections: [11, 11, 10, 0], freq_base: 1e7 },
+                rope: Rope {
+                    dim: 64,
+                    normal: false,
+                    sections: [11, 11, 10, 0],
+                    freq_base: 1e7,
+                    yarn: None,
+                },
             },
             recurrent: Recurrent {
                 conv_kernel: 4,

@@ -319,11 +319,11 @@ class Numbers(unittest.TestCase):
 
 
 class Work(unittest.TestCase):
-    def test_every_agent_has_files_and_a_language_of_its_own(self):
+    def test_every_agent_has_a_task_and_texts_of_its_own(self):
         agents = agent_load.plan(agent_load.arguments(["--agents", "8"]))
         first = [agent["said"][0] for agent in agents]
         self.assertEqual(len(set(first)), 8)
-        self.assertIn("Antworte immer auf Deutsch", first[1])
+        self.assertIn("searches, listings and configuration files", first[1])
         outputs = [output for agent in agents[:4] for output in agent["said"]]
         self.assertEqual(len(set(outputs)), len(outputs))
         for output in outputs:
