@@ -905,6 +905,23 @@ impl<B: Bench> Survey<'_, B> {
         (0..self.runs.len()).filter(open).collect()
     }
 
+    /// Of the lineups `open` against the model without drafters (`none`) the one that is likely
+    /// faster, for no more than a drafter may cost: the default, or the one that gains the most.
+    fn likely(&self, none: usize, open: &[usize]) -> Option<usize> {
+        let gain = |at: &usize| {
+            let run = &self.runs[*at];
+            if run.out.is_some() || short_of_context(run, &self.runs[none]) {
+                return None;
+            }
+            let found = compare(run, &self.runs[none])?;
+            (found.gain >= WORTH && found.affordable).then_some((*at, found.gain))
+        };
+        let likely: Vec<_> = open.iter().filter_map(gain).collect();
+        let default = likely.iter().find(|(at, _)| self.runs[*at].lineup == self.asks.default);
+        let most = || likely.iter().max_by(|a, b| a.1.total_cmp(&b.1));
+        default.or_else(most).map(|(at, _)| *at)
+    }
+
     /// The verdict over what was measured; `gave_up` says why nothing could be.
     fn verdict(&self, gave_up: Option<String>) -> Verdict {
         let took = LIMIT.saturating_sub(self.left(LIMIT)).as_secs_f64();
@@ -926,13 +943,23 @@ impl<B: Bench> Survey<'_, B> {
             |at| self.runs[at].lineup,
         );
         // Too slow to be measured is so at the next start too.
-        let open = match (best, &gave_up) {
+        let mut open = match (best, &gave_up) {
             (_, Some(_)) => Vec::new(),
             (Some(best), None) => self.not_told_apart(best),
             (None, None) => (0..self.runs.len())
                 .filter(|at| self.runs[*at].out.as_ref().is_some_and(|(_, good)| !good))
                 .collect(),
         };
+        // In doubt between a drafter and none the drafter drafts until they are told apart, the
+        // default before others.
+        let (mut best, mut lineup) = (best, lineup);
+        if let Some(none) = best.filter(|_| lineup == Lineup::NONE)
+            && let Some(drafts) = self.likely(none, &open)
+        {
+            open.retain(|at| *at != drafts);
+            open.push(none);
+            (best, lineup) = (Some(drafts), self.runs[drafts].lineup);
+        }
         let mut said: Vec<String> = Vec::new();
         said.extend(gave_up);
         for run in &self.runs {

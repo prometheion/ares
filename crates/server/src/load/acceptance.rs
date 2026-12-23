@@ -639,6 +639,8 @@ fn bound(x: &[f64]) -> Option<(f64, f64)> {
 pub(super) struct Against {
     /// Its answers are surely faster, for no more than a drafter may cost.
     pub pays: bool,
+    /// What its prompts and short answers surely lose is within what a drafter may cost.
+    pub affordable: bool,
     /// The gain of its answers as a share of the other's rate: the mean, and the least and the
     /// most it is by the one-sided 95 % bound.
     pub gain: f64,
@@ -735,7 +737,8 @@ impl Speed {
             );
         }
         let most = share(decode + decode_half);
-        Some(Against { pays: faster && affordable, gain: share(decode), least, most, said })
+        let pays = faster && affordable;
+        Some(Against { pays, affordable, gain: share(decode), least, most, said })
     }
 }
 

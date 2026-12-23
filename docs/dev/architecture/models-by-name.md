@@ -305,7 +305,8 @@ chosen of are loaded together, so one load tells of both; where they do not fit 
   the best so far where it surely pays against it (`Speed::against`,
   [speculation.md](speculation.md#what-drafts-by-default)) in every pair of their measurements. One
   that leaves a context under `recommend::USEFUL_CONTEXT` (65 536 tokens), where the other leaves
-  more, does not.
+  more, does not. In doubt between a drafter and none, with a likely gain of 3 % or more and no sure
+  cost beyond the rule, the drafter drafts until they are told apart (`likely`), the default first.
 - **Told apart or not** (`not_told_apart`). A gain of 10 % at the least counts by one look, a smaller
   sure one by a second look; a gain that is at most 3 % is none, and so is one that every pair of two
   looks at each says costs prompts too much. While a pair is open and time is left, the one measured

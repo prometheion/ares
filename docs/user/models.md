@@ -275,7 +275,7 @@ names the setup and the numbers. Delete it to measure again.
 - While two are too close to tell apart and time is left, both are loaded and measured again.
 - What is still open then, did not fit, or was not measured for want of time is named in the log and
   the file. The first load after the next start of the server measures those again, twice in all.
-  Until then the best so far drafts.
+  Until then the best so far drafts, and in doubt between a drafter and none the drafter.
 - A model too slow to be measured in the time keeps its MTP block, or the only drafter it has.
 - A drafter that cannot be had (no network) takes no part, and joins once it is there.
 

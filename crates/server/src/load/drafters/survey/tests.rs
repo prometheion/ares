@@ -349,15 +349,33 @@ fn what_is_not_told_apart_is_measured_again_and_then_left_open() {
     let found = run(&asks(&[MTP, NONE], MTP), &mut machine);
     let looks = machine.speeds().len();
     assert!((4..=2 * ROUNDS).contains(&looks), "{:?}", machine.speeds());
+    // In doubt the drafter drafts, as it did before.
     let open = &machine.verdict().open;
-    assert_eq!(open.len(), 1, "{}", machine.verdict().said);
-    assert_ne!(open[0], found.lineup);
+    assert_eq!((found.lineup, &open[..]), (MTP, &[NONE][..]), "{}", machine.verdict().said);
     // The next start compares those two alone.
     let mut again = Machine::new(&rates);
     let asks = asks(&[found.lineup, open[0]], found.lineup);
     again.dense = false;
     run(&asks, &mut again);
     assert!(again.speeds().iter().all(|lineup| ["mtp", "none"].contains(lineup)));
+}
+
+/// Of several drafters that are not told apart from none the default drafts, and where it is told
+/// apart the one that likely gains the most; one that costs the prompts too much does not.
+#[test]
+fn in_doubt_between_drafters_and_none_a_likely_one_drafts() {
+    let run_with = |mtp: f64, dflash: f64, prompts: f64| {
+        let mut machine = Machine::new(&[(MTP, mtp), (DFLASH, dflash), (NONE, 80.0)]);
+        (machine.noise, machine.load, machine.dense) = (0.2, 5.0, false);
+        machine.prompts = vec![(DFLASH, prompts)];
+        let lineup = run(&asks(&[MTP, DFLASH, NONE], MTP), &mut machine).lineup;
+        assert_eq!(machine.verdict().lineup, lineup);
+        assert!(!machine.verdict().open.contains(&lineup));
+        lineup
+    };
+    assert_eq!(run_with(88.0, 90.0, 1000.0), MTP);
+    assert_eq!(run_with(50.0, 90.0, 1000.0), DFLASH);
+    assert_eq!(run_with(50.0, 90.0, 700.0), NONE);
 }
 
 /// A model that has the DFlash drafter alone (Muse Glimmer) drafts with it where it pays: one load.
