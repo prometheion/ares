@@ -890,10 +890,24 @@ IQ2_XXS on Vulkan on the 4070 alone, load 2 to 4). Tokens a second, both rounds:
 | | tool | 90.1, 83.1 | 92.9, 89.3 | +5 % |
 | | 16K | 60.2, 50.3 | 53.2, 61.7 | +4 %, inside the spread |
 
-Price of a pass at load: the 27B 6.1 to 4.2 ms (the whole head, without a draft vocabulary), Glimmer
-9.9 and 10.9 to 5.5 ms, the 27B on Vulkan 7.1 to 6.5 ms. The prompt of 16K reads at the same speed.
-The servers are up in the same time (2 to 5 s) on A and B; laying out the drafter takes 0.26 to 0.30
-s of it on CUDA, and 0.3 and 1.5 s on Vulkan. Vulkan reserves no scratch for the top and the attention.
+Price of a pass at load: the 27B 6.1 to 4.2 ms (without a draft vocabulary, over the 155,200 of its
+248,320 tokens whose head rows the tensor split puts on the drafter's card), Glimmer 9.9 and 10.9 to
+5.5 ms, the 27B on Vulkan 7.1 to 6.5 ms. The prompt of 16K reads at the same speed on CUDA; on Vulkan
+its two readings scatter (A 457 and 492, B 495 and 428 tokens a second) and settle nothing.
+
+**The load**, as the servers' logs give it (`load_ms` of the finished load), seconds, both rounds:
+
+| Model | A | B |
+| --- | ---: | ---: |
+| 27B Q4_K_S, CUDA | 22.7, 19.9 | 20.7, 20.9 |
+| Muse Glimmer, CUDA | 20.1, 18.7 | 19.0, 18.5 |
+| 27B IQ2_XXS, Vulkan | 4.7, 10.5 | 7.0, 9.9 |
+
+CUDA loads no slower. Vulkan is not settled: the two pairs scatter by more than they differ, and in the
+first B is 2.3 s slower. What the drafter's load measures for its matrices in the device layout is 0.26 to
+0.30 s of B's on CUDA, and 1.48 and 0.30 s on Vulkan, where the drafter measures the kernels of Q6_K
+itself, which the model's own load had not. That clock starts after the drafter's upload and
+rearranging, which are in the whole load only. Vulkan reserves no scratch for the top and the attention.
 
 ## The DFlash drafter on Vulkan, measured (2026-12-22)
 
