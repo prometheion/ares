@@ -628,65 +628,6 @@ fn the_ram_tier_goes_by_the_experts_vram_does_not_hold() {
     assert_eq!(store.ram_reach(flat * 0.9), Some(len));
 }
 
-/// A loan of VRAM to a pass sends the experts of the slots it takes to RAM, and there their
-/// copies are worth what a copy of an expert VRAM lacks is (#248): beside a prompt cache the tier
-/// keeps them, during the loan and after it, so that the next pass finds them in RAM rather than
-/// on the drive. Before the first loan a copy of an expert VRAM holds is worth nothing there.
-#[test]
-fn the_copies_of_what_a_loan_takes_from_vram_are_worth_their_reads_in_ram() {
-    let mut rig = rig(8, 16, |config| config.rebalance_every = 0);
-    // Every expert of every layer is used, 0 to 3 in every step: RAM holds all sixteen of a
-    // layer, VRAM seven in its eight slots (it keeps one free between steps).
-    for step in 0..6u32 {
-        let picks: Vec<u32> = (0..4).chain((0..4).map(|k| 4 + (step * 4 + k) % 12)).collect();
-        rig.step(&[&picks, &picks, &picks]);
-    }
-    for layer in 0..LAYERS {
-        assert_eq!(rig.store.held(layer), (7, 16), "layer {layer}");
-    }
-    // Of a layer's sixteen RAM slots the first eight hold the experts after VRAM's eight by
-    // rank, the others copies: worth nothing beside a cache worth anything.
-    let before = rig.store.ram_reach(1e-30).expect("the layers have heat");
-    let cut = rig.store.ram_bytes().1 - before;
-    let stride = cut / (8 * LAYERS as u64);
-    assert_eq!(cut, 8 * LAYERS as u64 * stride);
-    assert!(stride >= SLOT_BYTES, "{stride}");
-
-    let lent = 6;
-    let loan = lend_one(&mut rig.store, lent * SLOT_BYTES).unwrap().expect("a loan");
-    rig.settle();
-    assert!(rig.store.scratch_ready(0).unwrap());
-    let took: usize = (0..LAYERS).map(|layer| 8 - rig.store.slots(layer).0).sum();
-    assert_eq!(took as u64, lent, "the loan's slots, {loan:?}");
-    // What the loan evicted went down to RAM, and RAM keeps its copies.
-    for layer in 0..LAYERS {
-        let (vram, ram) = rig.store.held(layer);
-        assert_eq!(ram, 16, "layer {layer}: {vram} in VRAM");
-    }
-    let on_loan = rig.store.ram_reach(1e-30).unwrap();
-    assert_eq!(on_loan, before + lent * stride, "the evicted experts' copies are kept");
-    rig.store.take_stats();
-    let picks: Vec<u32> = (0..EXPERTS).collect();
-    for layer in 0..LAYERS {
-        for expert in &picks {
-            assert!(rig.store.holds(layer, *expert), "layer {layer} expert {expert}");
-        }
-    }
-
-    // Back from the loan VRAM holds eight of each again, and their copies stay worth as much:
-    // the next pass lends as many slots.
-    rig.store.return_scratch(0).unwrap();
-    rig.settle();
-    for step in 0..2u32 {
-        let picks: Vec<u32> = (0..4).chain((0..4).map(|k| 4 + (step * 4 + k) % 12)).collect();
-        rig.step(&[&picks, &picks, &picks]);
-    }
-    let back: usize = (0..LAYERS).map(|layer| rig.store.slots(layer).0).sum();
-    assert_eq!(back, 8 * LAYERS);
-    assert_eq!(rig.store.ram_reach(1e-30).unwrap(), on_loan);
-    assert_eq!(rig.store.take_stats().demand_reads, 0, "nothing was read from the drive");
-}
-
 /// A layer's picks a step follow what the steps pick (review of #211): steps of several rows
 /// pick four experts of a layer where a row picks two, so an expert's share of the heat counts
 /// for four picks a step when the tier in RAM is weighed against the prompt cache and the pool

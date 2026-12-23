@@ -147,9 +147,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         shares.sort_by(|a, b| b.total_cmp(a));
         let read = self.read_ms.or(READ_MS_GUESS) / 1e3;
         let per_byte = self.picks_per_step * read / self.ram_slot_room(layer) as f64;
-        // Past the experts VRAM keeps while a pass borrows it (#248): a loan sends the others
-        // to RAM, where their copies spare that pass the reads.
-        let skip = self.vram_kept(layer);
+        let skip = self.vram.slots(layer);
         let planned = self.ram.locals(layer).len();
         Some(
             (0..planned).map(|k| shares.get(skip + k).copied().unwrap_or(0.0) * per_byte).collect(),

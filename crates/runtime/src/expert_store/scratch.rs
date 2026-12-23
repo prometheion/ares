@@ -121,17 +121,6 @@ impl<D: SlotDevice> ExpertStore<D> {
         found
     }
 
-    /// The VRAM slots of `layer` whose experts stay there when a pass borrows VRAM: those it
-    /// holds now, less the most a loan took from it since the load while no loan of its device
-    /// runs (#248). The experts of the others leave VRAM for each such pass, so in RAM a copy of
-    /// one is worth what a copy of an expert VRAM lacks is ([`ExpertStore::ram_slot_worth`]):
-    /// the tier keeps it beside a prompt cache, and the pass finds it in RAM, not on the drive.
-    pub(super) fn vram_kept(&self, layer: usize) -> usize {
-        let held = self.vram.slots(layer);
-        let on_loan = self.scratch.get(self.layers[layer].device).is_some_and(Option::is_some);
-        if on_loan { held } else { held.saturating_sub(self.loan_took[layer]) }
-    }
-
     /// Whether a loan may take slots of `layer`: any of the model's, and a drafter's where
     /// the promotions of hot experts fill its slots again when the loan is back
     /// ([`ExpertStore::return_scratch`]: a store with the CPU half). Without them its links
@@ -328,22 +317,12 @@ impl<D: SlotDevice> ExpertStore<D> {
         // A drafter's layer gives all its slots before the model's layers give any.
         let first: Vec<bool> =
             members.iter().map(|l| self.layers[*l].drafter && self.lends_layer(*l)).collect();
-        let held: Vec<usize> = members.iter().map(|l| self.vram.slots(*l)).collect();
+        let before: usize =
+            members.iter().zip(&first).filter(|(_, f)| **f).map(|(l, _)| self.vram.slots(*l)).sum();
         let lent = self.vacate_on_device(device, members, &lent, &floor, &first)?;
-        let mut drafters = 0;
-        for ((layer, first), held) in members.iter().zip(&first).zip(held) {
-            let took = held.saturating_sub(self.vram.slots(*layer));
-            if *first {
-                drafters += took;
-            }
-            // The experts of those slots leave VRAM for every pass that lends as much: in
-            // RAM their copies are worth what a read of them from the drive costs (#248).
-            if lent && took > self.loan_took[*layer] {
-                self.loan_took[*layer] = took;
-                self.worth_stale[*layer] = true;
-            }
-        }
-        self.stats.drafter_slots_lent += drafters as u64;
+        let after: usize =
+            members.iter().zip(&first).filter(|(_, f)| **f).map(|(l, _)| self.vram.slots(*l)).sum();
+        self.stats.drafter_slots_lent += before.saturating_sub(after) as u64;
         Ok(lent)
     }
 
