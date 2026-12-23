@@ -780,3 +780,81 @@ The 27B's code request runs in a fast and a slow mode on one build (main 107.4 a
 Price of a step (rows 1, 4, 8): the 27B with DFlash 24.3, 26.5, 30.2 on main and 24.2, 26.1, 29.2 on
 the tree; with the MTP block 24.1, 26.3, 29.5 and 24.1, 26.1, 29.2; Glimmer 24.1, 26.0, 28.3 on both (V7 and V5
 do not change its steps; its drafter's pass is where its gain is).
+
+## The pass takes the positions a window takes; its small kernels fused (2026-12-23, #14)
+
+The third batch of the lane: D7 (the final norm, the draft head, the best 16, the gate and the
+selector run for the positions the pass's windows take, not for the whole block) and D5 (the pass's
+small kernels fused: 20 kernels and 10 copies fewer a pass, 4 and 2 for each of the drafter's 5
+layers). Same set-up as the second batch: the 27B (`Qwen3.8-27B-UD-Q4_K_S.gguf`, `--kv q5`, its
+DFlash drafter, the English and German draft vocabulary) and Muse Glimmer 1.5
+(`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, its DFlash drafter) on the RTX 4070 and RTX 3060, tensor
+split, `--context 16384 --parallel 1`, greedy requests of 300 tokens (English, code, and a tool
+output to continue; no German), release servers built from `5fd60af7` (A, the end of the second
+batch), D7 (B) and D5 (C). One exclusive hold (02:15 to 02:23, the load of the last minute 3.6 at the first
+session and 2.5 at the end): A B C A B C for each model, then one nsys session of each build. The
+pairs are B against A for D7 and C against B for D5. The sessions are two for each build, so a
+difference of 3 % in the tokens a second is the spread (a reply is not the same text in every run:
+the 27B's code request has its fast and slow mode, 84 to 94 tokens a second, on every build).
+
+**The pass in the traces** (nsys, the drafter's device, the median of the pass of every round in the
+trace, 237 to 302 rounds; the three requests agree to 0.02 ms on every difference below), ms:
+
+| | A | D7 | D5 |
+| --- | ---: | ---: | ---: |
+| Glimmer, pass wall | 6.124 | 5.971 | 5.904 |
+| Glimmer, layers (the products) | 4.041 | 4.033 | 3.997 |
+| Glimmer, draft head | 0.990 | 0.924 | 0.931 |
+| Glimmer, best 16 and gate | 0.176 | 0.104 | 0.104 |
+| Glimmer, small kernels | 0.211 | 0.211 | 0.207 |
+| Glimmer, gaps in the pass | 0.111 | 0.112 | 0.080 |
+| Glimmer, kernels a pass | 165 | 165 | 145 |
+| Glimmer, the round | 34.526 | 34.500 | 34.341 |
+| 27B, pass wall | 3.695 | 3.697 | 3.623 |
+| 27B, layers (the products) | 2.357 | 2.358 | 2.320 |
+| 27B, small kernels | 0.139 | 0.139 | 0.131 |
+| 27B, gaps in the pass | 0.101 | 0.103 | 0.076 |
+| 27B, kernels a pass | 164 | 164 | 144 |
+
+**D7.** Glimmer drafts 15 positions of a block; the passes of its D7 trace take 4 (115 of 319), 5
+(110), 6 (24) or 7 (57) of them, and the load's probe 1 to 3. The final norm, the head, the best 16
+and the gate now run for those. The head of 15 rows ran on the tile kernel (973 us in a pass of the A
+trace) and of 8 rows or fewer it runs on the decode kernel (926 us); the best 16 and the gate fall by
+40 %. The pass is 0.153 ms shorter (2.5 %), 0.44 % of a round (plan: 0.2). The 27B's block of 8 has
+7 positions and 259 of the 280 passes in its D7 trace take all 7 (the rest are the load's probe): nothing
+moves (3.695 and 3.697 ms). Price of a pass at load, mean of rows 1 to 7: Glimmer 6.6 down to 5.5
+ms (the load's probe falls by 1.1 ms where the trace's pass falls by 0.15; I did not find why, and
+the trace's figure is the one for a round), the 27B 3.3 and 3.3. Tokens a second, the two pairs on
+Glimmer: English +5.5 and +2.7 %, code +2.8 and +2.5 %, tool output -0.7 and +1.7 %; the 27B:
+English +6.3 and -2.2 %, code +10.3 and -10.5 % (the modes), tool +0.4 and -0.3 %. That is inside the
+spread, as 0.44 % of a round must be. VRAM: none (the drafter's scratch reads 143.0 and 143.1 MiB on
+Glimmer, 104.9 on the 27B, before and after).
+
+**D5.** The pass is 0.067 ms shorter on Glimmer and 0.074 on the 27B (1.1 % and 2.0 % of the pass,
+0.2 % of a round; plan: 0.15 to 0.2 on Glimmer, 0.1 to 0.15 on the 27B, so about half of it). 20
+kernels fewer a pass on both (165 to 145 and 164 to 144), 10 copies fewer: the activations are
+converted once for q, k and v and once for gate and up (3 converts a layer fewer), q and k turn in
+one launch (1 kernel a layer fewer), and the copy and the add of the two sums became one kernel (2
+copies a layer fewer, no kernel). The gaps in the pass fall from 0.111 to 0.080 ms and from 0.101 to 0.076 ms. The probe's price of a pass
+moves 5.5 to 5.4 ms on Glimmer and 3.3 to 3.2 or 3.3 on the 27B. Tokens a second: Glimmer English -1.1 and -2.3 %, code
++5.5 and +2.9 %, tool +1.2 and -0.8 %; the 27B English -2.6 and +2.0 %, code -6.3 and +9.5 %
+(the modes), tool +1.6 and +1.3 %: the spread again. VRAM: none (no new scratch; the scratch of the
+activations is the old one, and the drafter's scratch reads as in D7).
+
+*The trade of D5, for whoever decides.* A gain of 0.07 ms a pass shows in the trace on both models and
+in every request (six of six medians) and in no tokens a second. It costs two kernels and their
+launch code in `crates/cuda` (the final norm is a copy of `ares_rms_norm_f32`'s body, so the two have
+the same bits, and a test holds them to it), two methods of `DflashKernels` that the Vulkan twin has
+to implement once #489's drafter is merged, and two tests. Nothing else depends on it:
+`git revert` of its commit applies to the branch's tip.
+
+**The drafts.** The tests hold the drafts: the made-up drafter's tokens, hidden rows and first tree
+nodes for a window of 1 to 3 positions are the pass of a whole block's, together and alone; the real
+drafters' (Flash-Next, the 27B, the 35B, Glimmer) hidden rows, tokens, shares and tree nodes for 1, half
+and all but one of the positions are the whole pass's, to the bit but for Glimmer's shares, which move by
+4.6e-4 (relative) at 1 and 7 positions, where its BF16 gate multiplies the rows on the decode kernel
+instead of the tile kernel, and which the test allows 1 % (and 0.0 at 14). The replies of the
+sessions, by the hash of their tokens: the 27B's English reply is one text in all nine sessions of the
+three builds; the others vary within one build as well (Glimmer's code request: 3 texts in the 3
+sessions of A, 3 in the 6 of D7 and D5; the 27B's tool request: 3 in A), so a different text between builds
+is not told from the build's own variation.
