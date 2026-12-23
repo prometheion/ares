@@ -27,6 +27,16 @@ impl crate::DflashKernels<Vulkan> for ares_vulkan::DflashKernels {
         Ok(ares_vulkan::DflashKernels::load(device)?)
     }
 
+    /// `dflash_top.comp` takes a row in one stage.
+    fn top_scratch_bytes(_rows: u32, _n: u32, _k: u32) -> u64 {
+        0
+    }
+
+    /// `dflash_attend.comp` reads the whole window in one stage.
+    fn attend_scratch_bytes(_sequences: u32, _heads: u32, _block: u32, _window: u32) -> u64 {
+        0
+    }
+
     unsafe fn tap(
         &self,
         stream: &Stream,
@@ -154,6 +164,7 @@ impl crate::DflashKernels<Vulkan> for ares_vulkan::DflashKernels {
         ring: &Ring,
         out: DevicePtr,
         seqs: DevicePtr,
+        _scratch: DevicePtr,
         layer: u32,
         window: u32,
         block: u32,
@@ -207,6 +218,7 @@ impl crate::DflashKernels<Vulkan> for ares_vulkan::DflashKernels {
         k: u32,
         cols: DevicePtr,
         vals: DevicePtr,
+        _scratch: DevicePtr,
         rows: u32,
     ) -> crate::Result<()> {
         // SAFETY: as in `tap`.

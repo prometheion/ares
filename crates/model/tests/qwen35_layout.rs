@@ -757,6 +757,56 @@ fn the_synthetic_model_in_either_layout_matches_the_reference() {
     }
 }
 
+/// What the load log tells of the choice of layouts (`layouts_line` of the server): the rows
+/// the probes were timed at, the shapes probed, and every matrix of the device counted in one
+/// layout or the other, for the measured choice and for the two fixed ones.
+#[test]
+fn the_report_of_the_layouts_tells_the_rows_and_the_matrices() {
+    let Some(device) = gpu() else { return };
+    let path = common::synthetic_qwen35_path();
+    let gguf = Gguf::open(path).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let mut counted = Vec::new();
+    for (name, layouts) in
+        [("measured", Layouts::default()), ("file", Layouts::File), ("device", Layouts::Device)]
+    {
+        let options = Options { layouts, max_rows: 256, logit_rows: 16, ..Options::default() };
+        let harness = Harness::open(device, &c.shape(), &w.tensors(), &options, 1, 512).unwrap();
+        let report = harness.part().layouts().clone();
+        eprintln!(
+            "RES {name}: {} shapes probed, decode rows {}, prompt rows {}, matrices {:?}, bytes {:?}, padding {}",
+            report.probes.len(),
+            report.decode_rows,
+            report.prompt_rows,
+            report.matrices,
+            report.bytes,
+            report.padding
+        );
+        assert_eq!(report.decode_rows, 1, "{name}: a decode step is one row");
+        assert!(report.prompt_rows > 0, "{name}: the rows of a prompt group");
+        assert!(report.matrices[0] + report.matrices[1] > 0, "{name}: no matrix was counted");
+        assert!(report.bytes[0] + report.bytes[1] > 0, "{name}: no bytes were counted");
+        match layouts {
+            Layouts::Measured { .. } => {
+                assert!(!report.probes.is_empty(), "the measured choice probes");
+                assert!(report.probes.iter().all(|p| p.decode_rows == report.decode_rows));
+            }
+            _ => assert!(report.probes.is_empty(), "{name}: a fixed layout probes nothing"),
+        }
+        counted.push((name, report.matrices));
+    }
+    // A fixed layout puts every matrix that can take it in the one layout.
+    let file = counted[1].1;
+    let device = counted[2].1;
+    assert_eq!(file[1], 0, "every matrix in the file's layout: {file:?}");
+    assert!(
+        device[1] > 0 && device[1] >= device[0],
+        "every matrix in the device layout: {device:?}"
+    );
+    assert_eq!(file[0] + file[1], device[0] + device[1], "the same matrices {file:?} {device:?}");
+}
+
 fn ask(runtime: &Runtime, id: u64, question: &str, sampling: Sampling, max_tokens: u32) -> String {
     let (tx, rx) = mpsc::channel();
     let text = Arc::new(Mutex::new(String::new()));

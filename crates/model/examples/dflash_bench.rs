@@ -221,7 +221,7 @@ where
     let room = <B::Device as ares_gpu::Device<B>>::room(device).unwrap();
     let mut ledger = Ledger::new("bench", room);
     let mask = rng.vec(d, 0.02);
-    let mut drafter = Drafter::open(&c, &w, device, &mut ledger, setup, mask).unwrap();
+    let mut drafter = Drafter::open(&c, &w, device, &kernels, &mut ledger, setup, mask).unwrap();
     let tap_rows =
         B::DeviceBuffer::new(device, u64::from(most_rows) * (taps * d * 4) as u64).unwrap();
     let values = rng.vec(most_rows as usize * taps * d, 1.0);

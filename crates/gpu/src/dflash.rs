@@ -14,6 +14,13 @@ use crate::{DevicePtr, Gpu, Result, Ring, Selector};
 #[allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 pub trait DflashKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     fn load(device: &B::Device) -> Result<Self>;
+    /// The bytes of the scratch [`DflashKernels::top`] works in for `rows` rows of `n` columns
+    /// and the best `k` of each: 0 where one stage does the whole row (Vulkan).
+    fn top_scratch_bytes(rows: u32, n: u32, k: u32) -> u64;
+    /// The bytes of the scratch [`DflashKernels::attend`] works in for `sequences` blocks of
+    /// `block` rows over a window of `window` cells: 0 where one stage reads the whole window
+    /// (Vulkan).
+    fn attend_scratch_bytes(sequences: u32, heads: u32, block: u32, window: u32) -> u64;
     unsafe fn tap(
         &self,
         stream: &B::Stream,
@@ -72,6 +79,7 @@ pub trait DflashKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         ring: &Ring,
         out: DevicePtr,
         seqs: DevicePtr,
+        scratch: DevicePtr,
         layer: u32,
         window: u32,
         block: u32,
@@ -97,6 +105,7 @@ pub trait DflashKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         k: u32,
         cols: DevicePtr,
         vals: DevicePtr,
+        scratch: DevicePtr,
         rows: u32,
     ) -> Result<()>;
     unsafe fn select(

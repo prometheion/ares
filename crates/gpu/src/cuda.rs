@@ -1620,6 +1620,14 @@ impl crate::DflashKernels<Cuda> for ares_cuda::DflashKernels {
         Ok(ares_cuda::DflashKernels::load(device)?)
     }
 
+    fn top_scratch_bytes(rows: u32, n: u32, k: u32) -> u64 {
+        ares_cuda::dflash_top_scratch_bytes(rows, n, k)
+    }
+
+    fn attend_scratch_bytes(sequences: u32, heads: u32, block: u32, window: u32) -> u64 {
+        ares_cuda::dflash_attend_scratch_bytes(sequences, heads, block, window)
+    }
+
     unsafe fn tap(
         &self,
         stream: &Stream,
@@ -1719,6 +1727,7 @@ impl crate::DflashKernels<Cuda> for ares_cuda::DflashKernels {
         ring: &ares_cuda::Ring,
         out: DevicePtr,
         seqs: DevicePtr,
+        scratch: DevicePtr,
         layer: u32,
         window: u32,
         block: u32,
@@ -1730,8 +1739,8 @@ impl crate::DflashKernels<Cuda> for ares_cuda::DflashKernels {
         // SAFETY: as above.
         Ok(unsafe {
             ares_cuda::DflashKernels::attend(
-                self, stream, q, k, v, ring, out, seqs, layer, window, block, causal, heads,
-                kv_heads, sequences,
+                self, stream, q, k, v, ring, out, seqs, scratch, layer, window, block, causal,
+                heads, kv_heads, sequences,
             )
         }?)
     }
@@ -1757,11 +1766,14 @@ impl crate::DflashKernels<Cuda> for ares_cuda::DflashKernels {
         k: u32,
         cols: DevicePtr,
         vals: DevicePtr,
+        scratch: DevicePtr,
         rows: u32,
     ) -> Result<()> {
         // SAFETY: as above.
         Ok(unsafe {
-            ares_cuda::DflashKernels::top(self, stream, logits, n, stride, k, cols, vals, rows)
+            ares_cuda::DflashKernels::top(
+                self, stream, logits, n, stride, k, cols, vals, scratch, rows,
+            )
         }?)
     }
 
