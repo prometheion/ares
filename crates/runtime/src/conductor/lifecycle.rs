@@ -398,7 +398,9 @@ impl Conductor {
             {
                 self.stats.counters.checkpoints_dropped += u64::from(cache.forget(evicted));
             }
+            // No tail for the cells of another text's: a state has nothing to hang on.
             Some(PrefixIndex::tail_hash(prior, rest))
+                .filter(|hash| cache.index.tail(*hash).is_some())
         };
         // The text it leaves, for the choice of the conversation kept above the tier (#332).
         let pages = &a.chain.hashes()[..full.min(a.chain.hashes().len())];
