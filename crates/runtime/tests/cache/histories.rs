@@ -698,10 +698,7 @@ fn every_request_of_a_made_up_history_ends_with_the_tokens_of_an_engine_without_
         for _ in 0..8 {
             scope.spawn(|| {
                 let reference = reference();
-                loop {
-                    let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                        break;
-                    };
+                while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let (case, rng) = Case::of(seed);
                     let author = Author { rng, reference: &reference, script: Vec::new(), asks: 0 };
                     let script = author.write(&case);
