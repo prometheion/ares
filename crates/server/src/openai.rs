@@ -147,6 +147,8 @@ async fn try_completion(
     let body = read_body(request, &app.config).await?;
     let id = next_request_id();
     let mut parsed = request::parse(endpoint, &body, id)?;
+    // What was read from the body is in `parsed`: the body is not kept while the reply runs.
+    drop(body);
     parsed.take_priority(priority.as_ref())?;
     let keeping = conversation
         .filter(|_| parsed.stream)
@@ -198,10 +200,18 @@ async fn respond(
 
     // The completions of a prompt are requests of their own, with their own
     // seeds: the engine computes the prompt once and the other requests start
-    // from what it cached.
+    // from what it cached. The engine keeps nothing of a request's prompt but
+    // its tokens, so each copy lives only until it is handed over, and the
+    // last completion takes the request itself: the prompt and the tools are
+    // not held while the replies run (#401).
     let mut runs = Vec::with_capacity(parsed.n as usize);
+    let mut template = Some(parsed.request);
     for i in 0..parsed.n {
-        let mut request = parsed.request.clone();
+        let mut request = if i + 1 == parsed.n {
+            template.take().expect("the request is taken by the last completion")
+        } else {
+            template.clone().expect("the request is there until the last completion")
+        };
         if i > 0 {
             request.id = next_request_id();
             request.sampling.seed =

@@ -11,6 +11,8 @@
 //! count of the prompt before and after it (a rendering and a tokenization,
 //! no device); an edit that changes nothing costs no count.
 
+use std::collections::{HashMap, HashSet};
+
 use ares_api::{Json, Message, Prompt, Role};
 
 use crate::error::ApiError;
@@ -142,15 +144,14 @@ pub(crate) async fn apply(
     for edit in edits {
         match edit {
             Edit::ClearThinking { keep } => {
-                let before = parsed.request.prompt.clone();
-                let turns = clear_thinking(messages(parsed)?, turns, *keep);
-                if turns == 0 {
+                if !clears_thinking(messages(parsed)?, turns, *keep) {
                     continue;
                 }
                 let was = match tokens {
                     Some(tokens) => tokens,
-                    None => count(lease, parsed, before).await?,
+                    None => count(lease, parsed, parsed.request.prompt.clone()).await?,
                 };
+                let turns = clear_thinking(messages(parsed)?, turns, *keep);
                 outcome.original_tokens.get_or_insert(was);
                 let now = count(lease, parsed, parsed.request.prompt.clone()).await?;
                 tokens = Some(now);
@@ -166,7 +167,8 @@ pub(crate) async fn apply(
                 }
                 let cleared: Vec<usize> = {
                     let keep_from = calls.len().saturating_sub(rule.keep);
-                    (0..keep_from).filter(|&i| !rule.exclude.contains(&calls[i].name)).collect()
+                    let exclude: HashSet<&str> = rule.exclude.iter().map(String::as_str).collect();
+                    (0..keep_from).filter(|&i| !exclude.contains(calls[i].name.as_str())).collect()
                 };
                 if cleared.is_empty() {
                     continue;
@@ -181,11 +183,14 @@ pub(crate) async fn apply(
                 {
                     continue;
                 }
-                let before = parsed.request.prompt.clone();
+                // Kept to be put back only when the clearing may not take away enough.
+                let before = rule.clear_at_least.map(|_| parsed.request.prompt.clone());
                 clear_calls(messages(parsed)?, &calls, &cleared, rule.clear_inputs);
                 let now = count(lease, parsed, parsed.request.prompt.clone()).await?;
                 let taken = was.saturating_sub(now);
-                if rule.clear_at_least.is_some_and(|least| taken < least) {
+                if let (Some(least), Some(before)) = (rule.clear_at_least, before)
+                    && taken < least
+                {
                     parsed.request.prompt = before;
                     continue;
                 }
@@ -206,11 +211,20 @@ fn messages(parsed: &mut Parsed) -> Result<&mut Vec<Message>, ApiError> {
     }
 }
 
-/// The tokens of the prompt `prompt` for the request of `parsed`.
+/// The tokens of the prompt `prompt` for the model of `parsed`: the count reads
+/// nothing else of the request, so nothing else is copied.
 async fn count(lease: &Lease, parsed: &Parsed, prompt: Prompt) -> Result<u32, ApiError> {
-    let mut request = parsed.request.clone();
-    request.prompt = prompt;
-    generate::count_prompt(lease, request).await
+    generate::count_of(lease, parsed.request.model.clone(), prompt).await
+}
+
+/// Whether [`clear_thinking`] would take any thinking out.
+fn clears_thinking(messages: &[Message], turns: &Turns, keep: Keep) -> bool {
+    let Keep::Turns(keep) = keep else { return false };
+    let first_kept = (turns.current + 1).saturating_sub(keep);
+    let assistant = messages.iter().filter(|m| m.role == Role::Assistant);
+    assistant
+        .zip(&turns.of_assistant)
+        .any(|(message, &turn)| turn < first_kept && message.reasoning_content.is_some())
 }
 
 /// Takes the thinking out of the messages of the assistant whose turn is
@@ -218,14 +232,11 @@ async fn count(lease: &Lease, parsed: &Parsed, prompt: Prompt) -> Result<u32, Ap
 fn clear_thinking(messages: &mut [Message], turns: &Turns, keep: Keep) -> u32 {
     let Keep::Turns(keep) = keep else { return 0 };
     let first_kept = (turns.current + 1).saturating_sub(keep);
-    let mut cleared: Vec<usize> = Vec::new();
+    let mut cleared: HashSet<usize> = HashSet::new();
     let assistant = messages.iter_mut().filter(|m| m.role == Role::Assistant);
     for (message, &turn) in assistant.zip(&turns.of_assistant) {
-        if turn < first_kept
-            && message.reasoning_content.take().is_some()
-            && !cleared.contains(&turn)
-        {
-            cleared.push(turn);
+        if turn < first_kept && message.reasoning_content.take().is_some() {
+            cleared.insert(turn);
         }
     }
     cleared.len() as u32
@@ -254,16 +265,34 @@ fn calls(messages: &[Message]) -> Vec<Call> {
 }
 
 /// Clears the results of the calls `cleared` (places in `calls`), and with
-/// `inputs` their arguments.
+/// `inputs` their arguments. A call's result is the first message of a tool
+/// after it that names its id, found in an index of the results made once: a
+/// search of the later messages for each call took calls times messages
+/// (#398).
 fn clear_calls(messages: &mut [Message], calls: &[Call], cleared: &[usize], inputs: bool) {
-    for &k in cleared {
-        let call = &calls[k];
-        for message in messages.iter_mut().skip(call.message + 1) {
-            if message.role == Role::Tool && message.tool_call_id.as_deref() == Some(&call.id) {
-                CLEARED_RESULT.clone_into(&mut message.content);
-                break;
+    let results: Vec<Option<usize>> = {
+        let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, message) in messages.iter().enumerate() {
+            if message.role == Role::Tool
+                && let Some(id) = message.tool_call_id.as_deref()
+            {
+                by_id.entry(id).or_default().push(i);
             }
         }
+        cleared
+            .iter()
+            .map(|&k| {
+                let call = &calls[k];
+                let places = by_id.get(call.id.as_str())?;
+                places.get(places.partition_point(|&i| i <= call.message)).copied()
+            })
+            .collect()
+    };
+    for (&k, result) in cleared.iter().zip(results) {
+        if let Some(i) = result {
+            CLEARED_RESULT.clone_into(&mut messages[i].content);
+        }
+        let call = &calls[k];
         if inputs && let Some(made) = messages[call.message].tool_calls.get_mut(call.place) {
             made.arguments = Json::Object(Vec::new());
         }
@@ -349,6 +378,40 @@ mod tests {
         assert_eq!(messages[5].content, "a long result");
         assert_eq!(messages[1].tool_calls[0].arguments, Json::Object(vec![]));
         assert_ne!(messages[1].tool_calls[1].arguments, Json::Object(vec![]));
+    }
+
+    /// A call's result is the first message of a tool after it that names its id, also where
+    /// an id comes again; and clearing finds the results of many calls from one index of them,
+    /// not by searching the later messages for each (#398).
+    #[test]
+    fn a_result_is_the_first_after_its_call_and_many_are_found_at_once() {
+        let mut messages = vec![
+            Message::new(Role::User, "q"),
+            result("x"),
+            assistant(None, &[("x", "read")]),
+            result("x"),
+            assistant(None, &[("x", "read")]),
+            result("x"),
+        ];
+        let found = calls(&messages);
+        clear_calls(&mut messages, &found, &[0], false);
+        assert_eq!(messages[1].content, "a long result", "before the call");
+        assert_eq!(messages[3].content, CLEARED_RESULT);
+        assert_eq!(messages[5].content, "a long result", "the next call's result");
+
+        let n = 20_000;
+        let mut messages = vec![Message::new(Role::User, "q")];
+        for i in 0..n {
+            messages.push(assistant(None, &[(&format!("c{i}"), "read")]));
+        }
+        for i in (0..n).rev() {
+            messages.push(result(&format!("c{i}")));
+        }
+        let found = calls(&messages);
+        let all: Vec<usize> = (0..n).collect();
+        clear_calls(&mut messages, &found, &all, false);
+        let cleared = messages.iter().filter(|m| m.content == CLEARED_RESULT).count();
+        assert_eq!(cleared, n);
     }
 
     #[test]

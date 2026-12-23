@@ -47,6 +47,9 @@ the release's notes.
 - A greedy reply is the same plain and streamed when drafts are verified as trees (#494)
 - Within one start, a mixture's greedy reply repeats when the GPUs compute every expert of a step: the routed experts add up in fixed point (#494)
 - A PDF that breaks the parser is refused with a 400, and the server stays up (#494)
+- `n` completions hold one copy of a large prompt and its tools, not `n` (#461)
+- Clearing old tool results from a long conversation (`context_management`) takes one pass; `clear_tool_uses_20250919` may be given once (#464)
+- An NVFP4 or FP8 file whose matrices have scales other than 1 is refused by the scale's name; scales of 1 load (#468)
 - A turn that parts near the end of a long prompt resumes there again, and does not replay all of it (#0)
 
 ### Other
