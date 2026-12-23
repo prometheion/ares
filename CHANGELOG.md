@@ -40,6 +40,7 @@ the release's notes.
 - Conversations past the context cut after a few counts (#463)
 - Prompts beside replies in larger steps, sized by a price of their own, and draft trees priced by the cells they read (#499)
 - Cold prompts of a mixture on CUDA 3.5 % slower, the price of the repeatable expert sums under Bug fixes (#494)
+- The DFlash drafter's pass takes a fifth to a half less time on CUDA, 3 to 30 % less on Vulkan (#506)
 
 ### Bug fixes
 

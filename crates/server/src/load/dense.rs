@@ -42,7 +42,7 @@ use super::files::{
 };
 use super::host_heap::{Booking, HeapCap};
 use super::phases::{self, Built, Pipeline, Placed};
-use super::products::{mixer_reads_line, products_line};
+use super::products::{dflash_layouts_line, layouts_line, mixer_reads_line, products_line};
 use super::ram::{Budget, Rest};
 use super::start::Engine;
 use super::{
@@ -1662,8 +1662,12 @@ fn log_taken<A: DenseArchitecture>(
                 &layouts.layout_tables
             )
         );
+        tracing::info!("device {}: {}", h.device.ordinal(), layouts_line(layouts));
         if let Some(line) = mixer_reads_line(&report.mixer_reads) {
             tracing::info!("device {}: {line}", h.device.ordinal());
+        }
+        if let Some(load) = &report.dflash {
+            tracing::info!("device {}: {}", h.device.ordinal(), dflash_layouts_line(load));
         }
         if let Some(note) = &report.tower_attention {
             tracing::info!("device {}: the image tower: {note}", h.device.ordinal());

@@ -12,7 +12,7 @@ pub mod device;
 pub mod reference;
 
 pub use config::{ARCHITECTURE, Config, Error, Weights};
-pub use device::{Drafter, DrafterBytes, DrafterSetup, PassSeq, TreeInject, bytes_of};
+pub use device::{Drafter, DrafterBytes, DrafterSetup, LayoutLoad, PassSeq, TreeInject, bytes_of};
 pub use reference::{
     Cells, DraftTree, Lattice, MtpLink, Reference, TreeNode, TreePolicy, grow_tree, mtp_tree,
 };
@@ -45,8 +45,8 @@ impl File {
         self.weights().map_or(0, |w| w.bytes())
     }
 
-    /// Opens the drafter on `device` for a model of `n_embd` values a row,
-    /// `n_layer` layers and `n_vocab` tokens, whose embedding of the mask token
+    /// Opens the drafter on `device` (whose kernels are `kernels`) for a model of `n_embd`
+    /// values a row, `n_layer` layers and `n_vocab` tokens, whose embedding of the mask token
     /// is `mask_row`: refused when the drafter does not fit the model.
     #[allow(clippy::too_many_arguments)]
     pub fn open_drafter<D: ares_gpu::GpuDevice>(
@@ -55,6 +55,7 @@ impl File {
         n_layer: usize,
         n_vocab: usize,
         device: &D,
+        kernels: &<D::Gpu as ares_gpu::Gpu>::Kernels,
         ledger: &mut ares_core::Ledger,
         setup: DrafterSetup,
         mask_row: Vec<f32>,
@@ -62,7 +63,7 @@ impl File {
         let invalid = |e: String| ares_runtime::ModelError::Invalid(e);
         self.config.fits(n_embd, n_layer, n_vocab).map_err(|e| invalid(e.to_string()))?;
         let w = self.weights().map_err(|e| invalid(e.to_string()))?;
-        Drafter::open(&self.config, &w, device, ledger, setup, mask_row)
+        Drafter::open(&self.config, &w, device, kernels, ledger, setup, mask_row)
     }
 }
 
