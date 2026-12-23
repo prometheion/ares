@@ -65,8 +65,7 @@ pub use ares_cuda::{
 };
 pub use ares_cuda::{
     DFLASH_ATTEND_QUERIES, DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K,
-    DFLASH_TOP_CHUNK, DflashSelect, DflashSeq, Ring, Selector, dflash_attend_scratch_bytes,
-    dflash_top_scratch_bytes,
+    DflashSelect, DflashSeq, Ring, Selector,
 };
 pub use ares_cuda::{
     EXPERT_MAX_EXPERTS, EXPERT_MAX_K, ExpertChoice, ExpertSample, ExpertShape, FarExpert,
