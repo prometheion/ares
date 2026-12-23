@@ -420,6 +420,9 @@ pub(crate) struct Cache {
     /// The engine ends ([`Cache::drain`]): until when what is due on the drive
     /// waits for the writer.
     draining: Option<Instant>,
+    /// Checkpoints whose page left RAM while the engine ends and that still wait
+    /// in their places for their turn ([`Cache::drain`]).
+    stop_states: HashMap<ChainHash, StateOut>,
     /// The pages the cache keeps in RAM whatever the allowance says, in
     /// bytes: the floor of pages, which checkpoints do not take.
     page_floor: u64,
@@ -542,6 +545,7 @@ impl Cache {
             follows: spared::Follows::default(),
             next_import: 0,
             draining: None,
+            stop_states: HashMap::new(),
             page_floor: 0,
             place_floor: 0,
             resumed: None,

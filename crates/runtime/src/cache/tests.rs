@@ -2828,3 +2828,29 @@ fn a_prompt_that_takes_its_pages_back_from_the_writer_finds_the_checkpoint_that_
         assert!(probe.resume.restore.is_some(), "{tag}");
     }
 }
+
+#[test]
+fn a_page_of_the_devices_takes_a_buffer_at_the_stop_and_no_checkpoint_goes_before_its_turn() {
+    // RAM is full of pages the drive has, with checkpoints it lacks. The pages of the newest
+    // conversation need their buffers: each buffer cost a checkpoint of 157 MB, written before
+    // the conversation, and two minutes at 70 MB/s were over before the first was whole.
+    let mut f = Following::with("stop-buffers", true, 12 * STATE + RESERVE * PAGE);
+    let mut devices = Devices::default();
+    let old: Vec<_> = (0..4).map(|i| two_turns(&mut f, i)).collect();
+    f.all_into_ram(&mut devices);
+    let ram = f.cache.in_ram.as_ref().unwrap();
+    for hash in ram.in_order() {
+        f.cache.clean(Item::Page, hash);
+    }
+    f.written();
+    let new: Vec<_> = (4..6).map(|i| two_turns(&mut f, i)).collect();
+    let order = stop_order(&mut f, &mut devices);
+    let ends = new.iter().rev().chain(old.iter().rev()).map(|(text, _)| text[2]);
+    assert_eq!(order[..6], ends.collect::<Vec<_>>());
+    assert_eq!(order.len(), 12);
+    let ssd = f.cache.ssd.as_ref().unwrap();
+    let pages = old.iter().chain(&new).flat_map(|(text, first)| text.iter().chain([first]));
+    assert!(pages.into_iter().all(|hash| ssd.stored(Kind::Page, *hash)));
+    assert!(order.iter().all(|hash| stored(&f, *hash)));
+    assert_eq!(f.cache.ram_counters().pages_dropped, 0);
+}

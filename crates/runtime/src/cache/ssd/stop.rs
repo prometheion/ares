@@ -7,6 +7,10 @@
 //! then it wrote every checkpoint before the first page. A drive at 70 MB/s
 //! spent the limit on fifty of them, nearly all replaced by later turns, and the
 //! next start found nothing (#482).
+//!
+//! A directory that is full gives up what was used longest ago. The stop writes
+//! the newest first, so it plans no more than the directory holds, and tells the
+//! store afterwards what matters most ([`PageStore::used_in_order`]).
 
 use std::cmp::Reverse;
 
@@ -29,6 +33,23 @@ enum Rank {
 /// on the drive ([`Entry::stored_depth`]).
 type Follows = (ChainHash, u32);
 
+/// The most bytes a page's and a checkpoint's record take on the drive.
+struct Sizes {
+    page: u64,
+    state: u64,
+}
+
+/// What the drive is to hold after the stop ([`Cache::plan_stop`]).
+struct Plan {
+    sizes: Sizes,
+    /// The bytes the directory still has room for.
+    left: u64,
+    records: Vec<(Kind, ChainHash)>,
+    planned: HashSet<(Kind, ChainHash)>,
+    /// The segments that hold records of the plan already, which are counted.
+    segments: HashSet<u32>,
+}
+
 impl Cache {
     /// Writes what is worth writing and the drive does not have, when the engine
     /// ends, in this order:
@@ -43,7 +64,8 @@ impl Cache {
     ///
     /// The order is the same whether or not the drive kept up before. After
     /// [`SsdConfig::stop_limit`] nothing more goes to the writer, and what it has
-    /// not begun is dropped. Then the threads stop.
+    /// not begun is dropped. Then the threads stop. Of what the directory cannot
+    /// hold, the end of this order is not written ([`Cache::plan_stop`]).
     pub(crate) fn drain(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) {
         self.release_landed(pool);
         self.settle_leaving(pool, exec);
@@ -67,9 +89,70 @@ impl Cache {
         let left_behind = self.left_behind();
         let states = self.states_at_stop(&left_behind);
         let replaced = states.partition_point(|(rank, _)| *rank < Rank::Replaced);
-        let mut done = HashSet::new();
+        let plan = self.plan_stop(&states, replaced, &left_behind);
+        self.used_in_order(&plan);
+        let mut run = Vec::new();
+        for record in &plan {
+            match *record {
+                (Kind::Page, hash) => run.push(hash),
+                (Kind::State, hash) => {
+                    self.stop_pages(pool, exec, &std::mem::take(&mut run));
+                    if !self.stop_is_over() {
+                        self.stop_state(pool, exec, hash, &left_behind);
+                    }
+                }
+            }
+        }
+        self.stop_pages(pool, exec, &run);
+        self.stop_writer(&states[..replaced]);
+
+        let Some(ssd) = &mut self.ssd else { return };
+        for job in &mut ssd.jobs {
+            std::mem::take(&mut job.held).release(pool);
+        }
+        ssd.jobs.clear();
+        ssd.close();
+        // What was written first is what the next engine gives up last.
+        self.used_in_order(&plan);
+    }
+
+    /// The store counts the records of `plan` as used last, the first of them most.
+    fn used_in_order(&self, plan: &[(Kind, ChainHash)]) {
+        if let Some(ssd) = &self.ssd {
+            ssd.shared.store().used_in_order(plan.iter().copied());
+        }
+    }
+
+    /// The records the drive is to hold after the stop, what matters most first
+    /// ([`Cache::drain`]): of `states`, the first `replaced` of which no later turn
+    /// replaced, with the pages before them, and of the other pages. A tail comes
+    /// after its state. Those the drive has already are among them.
+    ///
+    /// Only as much as the store can hold ([`PageStore::capacity`]): beyond that the store gives up what
+    /// was used longest ago, and that would be what the stop wrote first.
+    fn plan_stop(
+        &self,
+        states: &[(Rank, ChainHash)],
+        replaced: usize,
+        left_behind: &HashSet<ChainHash>,
+    ) -> Vec<(Kind, ChainHash)> {
+        let Some(ssd) = &self.ssd else { return Vec::new() };
+        let record = |room: u64| room + ares_store::BLOCK as u64;
+        let sizes = Sizes {
+            page: record(ssd.durable.page_room()),
+            state: record(ssd.durable.state_room()),
+        };
+        let waiting = ssd.with_writer(Some(Kind::Page)) as u64 * sizes.page
+            + ssd.with_writer(Some(Kind::State)) as u64 * sizes.state;
+        let mut plan = Plan {
+            sizes,
+            left: ssd.shared.store().capacity().saturating_sub(waiting),
+            records: Vec::new(),
+            planned: HashSet::new(),
+            segments: HashSet::new(),
+        };
         for (_, hash) in &states[..replaced] {
-            self.stop_text(pool, exec, *hash, &left_behind, &mut done);
+            self.plan_text(&mut plan, *hash, left_behind);
         }
         // The pages no checkpoint leads to: RAM's left the devices before theirs.
         let ram = self.in_ram.as_ref().map_or_else(Vec::new, RamLevel::in_order);
@@ -81,19 +164,73 @@ impl Cache {
         let cards = cards.filter(|page| self.worth.contains(&page.hash) || self.deep(page.depth));
         let pages: Vec<ChainHash> = ram.chain(cards.map(|page| page.hash)).collect();
         for hash in pages.into_iter().rev() {
-            self.stop_pages(pool, exec, hash, &mut done);
+            let way = self.way_to(&plan, hash);
+            if !self.plan_records(&mut plan, way) {
+                break;
+            }
         }
         for (_, hash) in &states[replaced..] {
-            self.stop_text(pool, exec, *hash, &left_behind, &mut done);
+            self.plan_text(&mut plan, *hash, left_behind);
         }
-        self.stop_writer(&states[..replaced]);
+        plan.records
+    }
 
-        let Some(ssd) = &mut self.ssd else { return };
-        for job in &mut ssd.jobs {
-            std::mem::take(&mut job.held).release(pool);
+    /// Plans the checkpoint `hash` with the pages of the text up to it: all of
+    /// them, or nothing when they do not fit.
+    fn plan_text(&self, plan: &mut Plan, hash: ChainHash, left_behind: &HashSet<ChainHash>) {
+        let on_drive = |ssd: &Ssd| ssd.has_or_queued(Kind::State, hash);
+        if !self.ssd.as_ref().is_some_and(on_drive) && !self.due_at_stop(hash, left_behind) {
+            return;
         }
-        ssd.jobs.clear();
-        ssd.close();
+        let mut records = self.way_to(plan, hash);
+        // A tail is worth nothing on the drive without its state.
+        let tail = self.is_tail(hash) && records.last() == Some(&(Kind::Page, hash));
+        let tail = tail.then(|| records.pop()).flatten();
+        records.push((Kind::State, hash));
+        records.extend(tail);
+        self.plan_records(plan, records);
+    }
+
+    /// The pages of the text up to the page or tail `hash` that `plan` lacks, the
+    /// first one first: a text is found on the drive from its start.
+    fn way_to(&self, plan: &Plan, hash: ChainHash) -> Vec<(Kind, ChainHash)> {
+        let (mut way, mut at) = (Vec::new(), hash);
+        while !plan.planned.contains(&(Kind::Page, at)) {
+            way.push((Kind::Page, at));
+            match self.follows_at_stop(at) {
+                Some((before, depth)) if depth > 1 => at = before,
+                _ => break,
+            }
+        }
+        way.reverse();
+        way
+    }
+
+    /// Adds `records` to `plan` when all of them fit. A segment that holds one of
+    /// them already stays as a whole.
+    fn plan_records(&self, plan: &mut Plan, records: Vec<(Kind, ChainHash)>) -> bool {
+        let Some(ssd) = &self.ssd else { return false };
+        let store = ssd.shared.store();
+        let (mut bytes, mut segments) = (0, Vec::new());
+        for (kind, hash) in &records {
+            bytes += match store.segment_of(*kind, *hash) {
+                Some((id, _)) if plan.segments.contains(&id) || segments.contains(&id) => 0,
+                Some((id, len)) => {
+                    segments.push(id);
+                    len
+                }
+                None if *kind == Kind::Page => plan.sizes.page,
+                None => plan.sizes.state,
+            };
+        }
+        if bytes > plan.left {
+            return false;
+        }
+        plan.left -= bytes;
+        plan.segments.extend(segments);
+        plan.planned.extend(records.iter().copied());
+        plan.records.extend(records);
+        true
     }
 
     /// Waits until the writer has written what it was given, or the stop's time
@@ -124,8 +261,8 @@ impl Cache {
             true,
             format!(
                 "the prompt cache's drive did not take everything in the {} s a stop gives it: \
-                 {found} of the {} checkpoints it still had to write for conversations that go on \
-                 are there with their pages, the newest first; the others are computed again",
+                 {found} of the {} checkpoints that conversations go on from are there \
+                 with their pages, the newest first; the others are computed again",
                 ssd.stop_limit.as_secs(),
                 wanted.len()
             ),
@@ -146,15 +283,9 @@ impl Cache {
         names.extend(self.index.each_page().filter(|p| p.checkpoint.is_some()).map(|p| p.hash));
         names.extend(self.index.cached_tails().into_iter().map(|tail| tail.hash));
         names.extend(self.taken_by.names());
-        let mut there = HashMap::new();
-        names.retain(|hash| {
-            let queued = |ssd: &Ssd| ssd.has_or_queued(Kind::State, *hash);
-            match self.ssd.as_ref().is_some_and(queued) {
-                // With every page there is nothing left to write.
-                true => !self.is_whole(*hash, &mut there, Self::follows_on_drive),
-                false => self.due_at_stop(*hash, left_behind),
-            }
-        });
+        let on_drive =
+            |hash| self.ssd.as_ref().is_some_and(|ssd: &Ssd| ssd.has_or_queued(Kind::State, hash));
+        names.retain(|hash| on_drive(*hash) || self.due_at_stop(*hash, left_behind));
 
         // For each request, how deep its last anchor lies.
         let mut anchors: HashMap<Owner, u64> = HashMap::new();
@@ -247,6 +378,7 @@ impl Cache {
         let entry = self.in_ram.as_ref().and_then(|ram| ram.get(hash));
         match entry.and_then(|entry| entry.checkpoint) {
             Some(held) => held.at_stop && !held.stored,
+            None if self.stop_states.contains_key(&hash) => true,
             None => !left_behind.contains(&hash) && self.index_stop_out(hash).is_some(),
         }
     }
@@ -267,35 +399,6 @@ impl Cache {
             return None;
         }
         self.stop_out(place, hash, prior, depth + 1)
-    }
-
-    /// The pages of the text up to the checkpoint `hash` go to the drive, then
-    /// the checkpoint, and then its page when that is a tail, which is worth
-    /// nothing there without it.
-    fn stop_text(
-        &mut self,
-        pool: &mut PagePool,
-        exec: &mut dyn Executor,
-        hash: ChainHash,
-        left_behind: &HashSet<ChainHash>,
-        done: &mut HashSet<ChainHash>,
-    ) {
-        let tail = self.is_tail(hash);
-        let to = match tail {
-            true => self.follows_at_stop(hash).filter(|(_, depth)| *depth > 1).map(|at| at.0),
-            false => Some(hash),
-        };
-        if let Some(to) = to {
-            self.stop_pages(pool, exec, to, done);
-        }
-        if self.stop_is_over() {
-            return;
-        }
-        self.stop_state(pool, exec, hash, left_behind);
-        let stated = |ssd: &Ssd| ssd.has_or_queued(Kind::State, hash);
-        if tail && self.ssd.as_ref().is_some_and(stated) && done.insert(hash) {
-            self.stop_write(pool, exec, &[hash]);
-        }
     }
 
     /// Whether `hash` names a tail, as far as the levels in memory know it.
@@ -323,7 +426,7 @@ impl Cache {
         let entry = self.in_ram.as_ref().and_then(|ram| ram.get(hash));
         let out = match entry.and_then(|entry| entry.checkpoint) {
             Some(_) => None,
-            None => self.index_stop_out(hash),
+            None => self.stop_states.remove(&hash).or_else(|| self.index_stop_out(hash)),
         };
         let place = out.as_ref().map(|out| out.place);
         if let Some(ssd) = &mut self.ssd
@@ -344,40 +447,21 @@ impl Cache {
         self.settle_leaving(pool, exec);
     }
 
-    /// The pages of the text up to the page `hash` that are not among `done` go
-    /// to the drive, the first one first: a text is found there from its start.
-    fn stop_pages(
-        &mut self,
-        pool: &mut PagePool,
-        exec: &mut dyn Executor,
-        hash: ChainHash,
-        done: &mut HashSet<ChainHash>,
-    ) {
-        if self.stop_is_over() {
-            return;
-        }
-        let (mut way, mut at) = (Vec::new(), hash);
-        while done.insert(at) {
-            way.push(at);
-            match self.follows_at_stop(at) {
-                Some((before, depth)) if depth > 1 => at = before,
-                _ => break,
-            }
-        }
-        way.reverse();
-        self.stop_write(pool, exec, &way);
-    }
-
     /// The pages and tails `names` go to the drive in this order, unless it has
     /// them: from their buffers in RAM, or from the devices through buffers of
     /// RAM, a batch at a time.
-    fn stop_write(&mut self, pool: &mut PagePool, exec: &mut dyn Executor, names: &[ChainHash]) {
+    fn stop_pages(&mut self, pool: &mut PagePool, exec: &mut dyn Executor, names: &[ChainHash]) {
         let (mut batch, mut notes) = (Vec::new(), Vec::new());
         for hash in names.iter().copied() {
             if self.stop_is_over() {
                 break;
             }
             if self.ssd.as_ref().is_none_or(|ssd| ssd.has_or_queued(Kind::Page, hash)) {
+                continue;
+            }
+            // The state of a tail may have found no buffer.
+            let stated = |ssd: &Ssd| ssd.has_or_queued(Kind::State, hash);
+            if self.is_tail(hash) && !self.ssd.as_ref().is_some_and(stated) {
                 continue;
             }
             if let Some(ram) = self.in_ram.as_ref().filter(|ram| ram.get(hash).is_some()) {

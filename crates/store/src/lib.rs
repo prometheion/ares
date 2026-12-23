@@ -839,6 +839,20 @@ impl Chores {
     }
 }
 
+/// The bytes free for this process on the drive of `dir`; `None` when it does not say.
+fn free_space(dir: &Path) -> Option<u64> {
+    let path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path ends with a NUL byte, and the call fills `stat` when it returns 0.
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stat.assume_init()
+    };
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
 /// Cuts the segment `file` to the `len` bytes its records take: what was
 /// preallocated past them goes back to the drive.
 fn cut(file: &SegFile, len: u64) {
@@ -1110,6 +1124,43 @@ impl PageStore {
             if due {
                 segment.stamped = Some(now);
                 self.chores.push(Chore::Stamp(segment.file.clone(), now));
+            }
+        }
+    }
+
+    /// The most bytes of records the store can hold as the drive is now: its limit, or what it has
+    /// and the drive's free space but for a new segment of each kind.
+    pub fn capacity(&self) -> u64 {
+        let free = free_space(&self.dir).unwrap_or(u64::MAX);
+        let on_drive =
+            (self.bytes.saturating_add(free)).saturating_sub(2 * self.config.segment_bytes);
+        on_drive.min(self.config.max_bytes)
+    }
+
+    /// The segment that holds the record of `kind` under `hash`, and the bytes of all its records:
+    /// they stay and go together.
+    pub fn segment_of(&self, kind: Kind, hash: ChainHash) -> Option<(u32, u64)> {
+        let id = self.index_of(kind).get(&hash.to_bytes())?.segment;
+        Some((id, self.segments.get(&id)?.len))
+    }
+
+    /// The segments of `records` count as used in this order, the first of them last, and all of
+    /// them after every other segment, also over a restart. For a caller that wrote what matters
+    /// most first.
+    pub fn used_in_order(&mut self, records: impl IntoIterator<Item = (Kind, ChainHash)>) {
+        let (mut order, mut seen) = (Vec::new(), HashSet::new());
+        for (kind, hash) in records {
+            let segment = self.segment_of(kind, hash);
+            order.extend(segment.map(|(id, _)| id).filter(|id| seen.insert(*id)));
+        }
+        let now = (self.now)();
+        for (i, id) in order.into_iter().enumerate().rev() {
+            self.clock += 1;
+            if let Some(segment) = self.segments.get_mut(&id) {
+                segment.last_used = self.clock;
+                segment.stamped = Some(now);
+                let at = now - Duration::from_nanos(i as u64);
+                self.chores.push(Chore::Stamp(segment.file.clone(), at));
             }
         }
     }
@@ -1426,13 +1477,13 @@ impl PageStore {
 }
 
 impl Drop for PageStore {
-    /// What was decided about files is carried out, and the segments being
-    /// written are cut to their records.
+    /// The segments being written are cut to their records, and what was decided
+    /// about files is carried out: after the cut, which changes a file's time.
     fn drop(&mut self) {
-        self.chores().run();
         for segment in self.active.iter().flatten().filter_map(|id| self.segments.get(id)) {
             cut(&segment.file, segment.len);
         }
+        self.chores().run();
     }
 }
 

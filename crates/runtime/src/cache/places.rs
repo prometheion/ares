@@ -278,18 +278,13 @@ impl Cache {
                 ram.shed();
                 return true;
             }
-            // The stop writes the checkpoints in an order of its own ([`Cache::drain`]).
-            if self.draining.is_some() {
-                let Some((item, hash)) = ram.first_free_at_stop() else { return false };
-                *dropped += self.ram_give_up(item, hash);
-                return true;
-            }
             if let Some((Class::Copy | Class::Free, item, hash)) = ram.first() {
                 *dropped += self.ram_give_up(item, hash);
                 return true;
             }
         }
-        if self.give_up_index_checkpoint(true) {
+        // The stop writes the index's in an order of its own ([`Cache::drain`]).
+        if self.draining.is_none() && self.give_up_index_checkpoint(true) {
             *dropped += 1;
             return true;
         }
@@ -323,9 +318,19 @@ impl Cache {
             }
         };
         let Some(held) = held else { return 0 };
-        // The stop writes no more than what is due then ([`Cache::drain`]).
-        let writes = self.draining.is_none() || held.at_stop;
-        let out = writes.then(|| self.state_out_of(&held, hash, parent, depth)).flatten();
+        if self.draining.is_some() {
+            // The stop writes what is due then, and in an order of its own: until its turn the
+            // checkpoint keeps its place, though its page gave the buffer up for another.
+            if held.at_stop && !held.stored {
+                let (place, keep, park) = (held.place, true, false);
+                let out = StateOut { place, hash, parent, depth, keep, park };
+                self.stop_states.insert(hash, out);
+                return 0;
+            }
+            self.give_up(held.place, None);
+            return 1;
+        }
+        let out = self.state_out_of(&held, hash, parent, depth);
         self.give_up(held.place, out);
         1
     }

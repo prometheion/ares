@@ -117,13 +117,14 @@ fn what_the_devices_gave_up_comes_back_from_ssd() {
 
     // The first text again: its pages are gone from the pool and come back,
     // from the drive (and from RAM, as far as its floor still holds them:
-    // that depends on how fast the writer was).
+    // that depends on how fast the writer was). Where RAM has them all, only
+    // the checkpoint comes from the drive.
     let again = e.ask(&one, 10);
     assert_eq!(again.run.text, a.run.text);
     assert_eq!(again.run.text, fresh(&one, 10));
     let s = e.snapshot();
     assert!(again.report.cached_tokens >= 256, "{:?}", again.report);
-    assert!(s.counters.ssd.pages_read > 0, "{s}");
+    assert!(s.counters.ssd.pages_read + s.counters.ssd.states_read > 0, "{s}");
     assert!(s.counters.ssd.pages_read < 18, "what the pool still held was not read: {s}");
     e.consistent();
     // Nothing is written twice: the full pages of both texts, and the tails
@@ -443,10 +444,10 @@ fn damaged_and_missing_files_cost_only_time() {
     let model = model(1, |_| {});
     let (one, two) = (text_of(40, 500), text_of(41, 500));
     let e = engine(&model, config(256, 8, Some(store(&dir.0))));
-    let a = e.ask(&one, 10);
     let b = e.ask(&two, 10);
-    // The engine ends: the pages of the devices are written, the least
-    // recently used first, so the first text's come first.
+    let a = e.ask(&one, 10);
+    // The engine ends: the text of the newest request is written first, from
+    // its first page on.
     drop(e);
 
     // The store's directory; the day's bytes written lie beside it in a file.

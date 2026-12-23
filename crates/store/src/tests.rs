@@ -463,6 +463,34 @@ fn the_order_of_use_carries_over_a_restart() {
 }
 
 #[test]
+fn what_matters_most_can_be_written_first_and_still_goes_last() {
+    let dir = TempDir::new("matters");
+    let config = Config { max_bytes: 6 * RECORD, segment_bytes: 2 * RECORD };
+    let hash = |i: u32| root_hash().extend(&[u64::from(i); 4]);
+    let page = vec![3u8; PAGE];
+    for restart in [false, true] {
+        let mut store = PageStore::open(&dir.0, fingerprint("a"), config).unwrap();
+        // Three segments. What was written first matters most, then the last.
+        for i in 0..6 {
+            put_page(&mut store, hash(i), root_hash(), 1, &page);
+        }
+        let first = store.segment_of(Kind::Page, hash(0)).unwrap();
+        assert_eq!(first, (store.segment_of(Kind::Page, hash(1)).unwrap().0, 2 * RECORD));
+        store.used_in_order([0, 1, 5, 9].map(|i| (Kind::Page, hash(i))));
+        if restart {
+            drop(store);
+            store = PageStore::open(&dir.0, fingerprint("a"), config).unwrap();
+        }
+        put_page(&mut store, hash(6), root_hash(), 1, &page);
+        let has = |i: u32| store.contains(Kind::Page, hash(i));
+        assert_eq!([0, 1, 2, 3, 4, 5].map(has), [true, true, false, false, true, true]);
+        drop(store);
+        std::fs::remove_dir_all(&dir.0).unwrap();
+        std::fs::create_dir_all(&dir.0).unwrap();
+    }
+}
+
+#[test]
 fn damage_costs_only_the_damaged_records() {
     let dir = TempDir::new("damage");
     let fp = fingerprint("a");

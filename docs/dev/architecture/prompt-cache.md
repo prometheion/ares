@@ -246,6 +246,12 @@ drive's rate for up to a minute.
   3. the other pages;
   4. the checkpoints that later turns replaced (`Cache::spared`).
 
+  A directory that is full gives up what was used longest ago, and that would be what the stop
+  wrote first. So the stop plans only what the store can hold (`PageStore::capacity`) and tells it
+  afterwards what matters most (`PageStore::used_in_order`), also for the next engine. A page in RAM
+  that the drive has gives its buffer up for a page of the devices; a checkpoint it carries stays in
+  its place until its turn.
+
   So a drive that is too slow for all of it costs a restart the replaced checkpoints first and the
   oldest conversations next. Until #482 every checkpoint went before the first page: at 70 MB/s
   about fifty of them took the two minutes, and the next start found nothing.
