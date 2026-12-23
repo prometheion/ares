@@ -1498,6 +1498,37 @@ fn giving_way_unlocks_the_places_it_gave_up_while_the_cache_is_within_its_allowa
 }
 
 #[test]
+fn the_floor_keeps_two_checkpoints_wherever_their_places_lie() {
+    // #491, Flash-Next over two cards: the second keeps 64 bytes of a sequence's state, whose
+    // places share chunks of many, and the first two places have a chunk of their own. A cache
+    // that had room for more places has its two checkpoints in places 2 and 3 when the tier of
+    // experts takes the rest: they hold a chunk of the small part more than places 0 and 1.
+    let mut f = Following::with("floor-places", false, 4 * STATE);
+    let _large = f.ram.place_chunks(None, STATE, 64, STATE as usize);
+    let _small = f.ram.place_chunks(None, 64, 64, 1024);
+    f.cache.place_floor = f.ram.places_held(&[0, 1]).unwrap();
+    f.ram.want_cache(5 * STATE, f.cache.place_floor, 0);
+    let mut devices = Devices::default();
+    let hashes = [f.hashes.clone(), f.text(1)].concat();
+    for hash in &hashes[..4] {
+        assert!(f.cache.save(0, *hash, Owner(1), false).taken);
+    }
+    f.ram.hold_places(&f.cache.pending_places()).unwrap();
+    written(&mut f.cache);
+    for hash in &hashes[..2] {
+        let id = f.cache.index.set_checkpoint(*hash, None).unwrap().unwrap();
+        f.cache.release(id);
+    }
+    assert_eq!(f.cache.places_in_use().collect::<Vec<_>>(), [2, 3]);
+    f.machine.has(0);
+    assert_eq!(f.ram.cache_allowance(), f.cache.place_floor);
+    assert!(f.cache.places_held() > f.cache.place_floor);
+    assert_eq!(f.trimmed(&mut devices), 0);
+    let (dropped, _) = f.cache.give_way(&mut f.pool, &mut devices, u64::MAX);
+    assert_eq!((dropped, f.cache.index.checkpoints()), (0, 2));
+}
+
+#[test]
 fn far_pages_leave_the_floor_its_place() {
     // The floor keeps two places (#198; one until 2026-12-06). Far pages that only the index
     // holds, which the floor does not keep (#200), were counted against its place (#98,

@@ -166,6 +166,10 @@ to keep them all (a place is 112.6 MiB on Flash-Next, 63.1 MiB on the 35B).
 Until #491 only one place besides the roots was guarded (`Cache::anchor`). With two, a request's
 end state took the anchor's place and left an older checkpoint of the same prompt: the same text
 with another question replayed 73 344 rows (170 s) of a prompt of 327 408 tokens on Flash-Next.
+And where the cache had room for more places until the K and V of the prompt took it, its two
+checkpoints lay in places that hold 9 984 bytes more than the floor's: every trim gave one up and
+kept the end state, and a prompt of 100 778 tokens was replayed whole (151 s to the first token,
+1.5 s since).
 
 **A long replay.** Replayed rows are read in the same passes as a prompt read anew, with the
 checkpoints they pass saved inside. A request that replays 1024 rows or more says so in the log

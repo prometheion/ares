@@ -340,7 +340,21 @@ impl Cache {
     /// the ranking, which keeps roots longest, would keep a long prompt's root and
     /// give up its anchor: the same prompt sent again then replayed all the cache
     /// held.
+    ///
+    /// The floor is as many checkpoints as it has places, wherever they lie. A
+    /// cache that had room for more has them in other places than the first two,
+    /// and those can hold a little more memory than the floor counts: on a card
+    /// that keeps 64 bytes of a sequence's state (a worker of a mixture) many
+    /// places share a chunk, which the first two do not lie in. `false` for two
+    /// such checkpoints, whose memory is over the floor's by less than a place.
+    /// Until #491 one of them went for 9 984 bytes, at every trim, and the end
+    /// state stayed: 99 328 rows replayed on Flash-Next over two cards.
     pub(super) fn give_up_toward_floor(&mut self) -> bool {
+        let in_ram = self.in_ram.as_ref().map_or(0, RamLevel::checkpoints);
+        let few = self.index.checkpoints() as u64 + in_ram <= u64::from(super::FLOOR_PLACES);
+        if few && self.places_held() < self.place_floor + self.bytes {
+            return false;
+        }
         self.give_up_first(For::Floor)
     }
 
