@@ -273,7 +273,7 @@ In the first A the drive counted as behind though it kept up: when RAM fills, al
 is due at once, and two seconds were too short for that. It has half a minute since; that and the
 fix of the places came after these five runs.
 
-**A second start.** Four conversations of nine turns (14.6K to 15.1K tokens) held at once, on a
-drive that fell behind once; the server stopped (80 s for 2.7 GB, builds beside it) and started
-again. Each conversation's next turn took all but 23 tokens from the drive (15154 of 15177, 14592
-of 14615, 14780 of 14803, 15054 of 15077), replayed nothing, and was answered in 1.4 to 2.0 s.
+**A second start.** Four conversations of nine turns (14.5K to 15.1K tokens) held at once, on a
+drive that fell behind once; the server stopped (94 s, 7.8 GB on the drive then, other work beside
+it) and started again. Each conversation's next turn took all but 23 tokens from the drive (15165
+of 15188, 14567 of 14590, 14775 of 14798, 15035 of 15058) and was answered in 1.5 to 1.7 s.
