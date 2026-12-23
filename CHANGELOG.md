@@ -54,6 +54,7 @@ the release's notes.
 - PDFs that take long to read no longer keep every other request and stream waiting (#502)
 - `n` completions hold one copy of a large prompt and its tools, not `n` (#461)
 - Clearing old tool results from a long conversation (`context_management`) takes one pass; `clear_tool_uses_20250919` may be given once (#464)
+- Clearing old tool results (`clear_tool_uses_20250919`) clears their images too (#511)
 - An NVFP4 or FP8 file whose matrices have scales other than 1 is refused by the scale's name; scales of 1 load (#468)
 - On Vulkan every load of a card cuts attention for the multiprocessors its driver reports, or measures once where it reports none; some loads of a dense model decoded 4.5 times slower at depth (#498)
 - The first load with `--drafters dflash` and a free card ends its measurement of where the drafter is faster within minutes (#498)
