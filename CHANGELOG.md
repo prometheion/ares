@@ -27,6 +27,7 @@ the release's notes.
 - One RAM limit for all page-locked memory, and a VRAM cap (#103, #217, #239)
 - A self-check for hardware reports (#118)
 - The JSON log has a request's experts, and `/v1/models` the phase of a load (#470, #473)
+- The JSON log has a load's context, formats, RAM, estimate and a mixture's devices as fields (#466)
 - YaRN for a request longer than the model was trained for, where `--max-request-context` allows one (#475)
 - The DFlash2 drafter on Vulkan, beside the model or on a card of its own (#489)
 
@@ -48,6 +49,9 @@ the release's notes.
 - A greedy reply is the same plain and streamed when drafts are verified as trees (#494)
 - Within one start, a mixture's greedy reply repeats when the GPUs compute every expert of a step: the routed experts add up in fixed point (#494)
 - A PDF that breaks the parser is refused with a 400, and the server stays up (#494)
+- `n` completions hold one copy of a large prompt and its tools, not `n` (#461)
+- Clearing old tool results from a long conversation (`context_management`) takes one pass; `clear_tool_uses_20250919` may be given once (#464)
+- An NVFP4 or FP8 file whose matrices have scales other than 1 is refused by the scale's name; scales of 1 load (#468)
 
 ### Other
 

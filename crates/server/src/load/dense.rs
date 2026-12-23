@@ -1493,6 +1493,9 @@ fn log_split(held: &[Held], split: SplitKind, why_split: &str, spread: &Spread, 
 /// The plan's line of the formats of K and V and the drafters.
 fn log_drafting(options: &LoadOptions, asked: &Asked, held: &[Held], placement: &Placement) {
     tracing::info!(
+        event = "load_formats",
+        k_format = plan::format_name(asked.kv.0),
+        v_format = plan::format_name(asked.kv.1),
         "plan: K in {}, V in {}; {}",
         plan::format_name(asked.kv.0),
         plan::format_name(asked.kv.1),
@@ -1756,6 +1759,33 @@ mod tests {
             kv_bytes: 3 << 30,
             pages: 1000,
         }
+    }
+
+    /// The formats of K and V are fields of a dense model's line too (#310), each its own.
+    #[test]
+    fn the_line_of_the_formats_has_them_as_fields() {
+        let asked = Asked {
+            kv: (CacheFormat::Q8, CacheFormat::Q5),
+            parallel: 1,
+            window: 1,
+            mtp: false,
+            mtp_file: None,
+            dflash: None,
+            promised: false,
+            vocabulary: None,
+            projector: None,
+            block_unbuilt: false,
+        };
+        let placement =
+            Placement { split: ares_runtime::Split::Single, devices: Vec::new(), draft: None };
+        let options = LoadOptions::new("model.gguf");
+        let lines = crate::load::json_lines(|| log_drafting(&options, &asked, &[], &placement));
+        let [line] = lines.as_slice() else { panic!("{lines:?}") };
+        let fields = &line["fields"];
+        assert_eq!(fields["event"], "load_formats");
+        assert_eq!(fields["k_format"], "q8");
+        assert_eq!(fields["v_format"], "q5");
+        assert!(fields.get("indexer_key_format").is_none(), "{fields}");
     }
 
     #[test]

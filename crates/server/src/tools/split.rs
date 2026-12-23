@@ -34,6 +34,7 @@
 //! what follows the first call, a call or not, is content.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ares_api::{Json, ToolFormat};
 use ares_grammar::calls::ValueTypes;
@@ -63,8 +64,9 @@ pub(crate) enum Part {
 #[derive(Debug, Clone)]
 pub(crate) struct CallSplitter {
     format: ToolFormat,
-    /// The schema of the arguments of each tool, by its name.
-    tools: HashMap<String, Json>,
+    /// The schema of the arguments of each tool, by its name: one map for the splitters of
+    /// every completion of a request, which can be large (#401).
+    tools: Arc<HashMap<String, Json>>,
     /// Whether a reply may have more than one call.
     parallel: bool,
     /// What the ids of the calls start with.
@@ -159,7 +161,7 @@ impl CallSplitter {
             json_drift: JsonDrift::of(&format),
             drifted: (String::new(), String::new()),
             format,
-            tools,
+            tools: Arc::new(tools),
             parallel,
             id,
             state: State::Text,
@@ -181,6 +183,12 @@ impl CallSplitter {
     /// with `id`.
     pub fn with_id(&self, id: String) -> Self {
         Self { id, ..self.clone() }
+    }
+
+    /// Whether `other` reads the same schemas, not a copy of them.
+    #[cfg(test)]
+    pub(crate) fn shares_tools_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.tools, &other.tools)
     }
 
     /// The marker that opens a call.
