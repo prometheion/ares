@@ -1,5 +1,0 @@
-   Compiling ares-runtime v0.0.1 (/var/tmp/ares-wt/anchor/crates/runtime)
-   Compiling ares-model v0.0.1 (/var/tmp/ares-wt/anchor/crates/model)
-   Compiling ares-server v0.0.1 (/var/tmp/ares-wt/anchor/crates/server)
-    Finished `test` profile [optimized + debuginfo] target(s) in 27.31s
-  Executable tests/cache/main.rs (/home/piggidragon/Services/Engine/target/agent-anchor/debug/build/ares-runtime/05f0fdadacf139c1/out/cache-05f0fdadacf139c1)
