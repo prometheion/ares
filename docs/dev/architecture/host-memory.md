@@ -370,7 +370,9 @@ second. The process's resident memory went from 192 to 1216 MiB and back to 192 
   chunk is not locked yet counts as locked in the sweep: its save waits for the next record,
   which locks it. The floor keeps two checkpoints wherever they lie (`give_up_toward_floor`): in
   other places than the first two they may hold up to a place more (a card that keeps 64 bytes of
-  a sequence's state has many places in a chunk). Until #491 one of them went for 9 984 bytes.
+  a sequence's state has many places in a chunk). A running request whose K and V need memory
+  leaves them that only while it is less than one page of its K and V. Until #491 one of them
+  went for 9 984 bytes.
 - The first use of a place waits for its lock before the step, on the conductor's thread (21 to
   22.5 ms for 93.5 MiB, 11.8 ms for 56.1 MiB, measured with the 27B). Locking ahead in the
   background is not built.

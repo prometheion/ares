@@ -346,13 +346,13 @@ impl Cache {
     /// and those can hold a little more memory than the floor counts: on a card
     /// that keeps 64 bytes of a sequence's state (a worker of a mixture) many
     /// places share a chunk, which the first two do not lie in. `false` for two
-    /// such checkpoints, whose memory is over the floor's by less than a place.
+    /// such checkpoints whose memory is over the floor's by less than `over`.
     /// Until #491 one of them went for 9 984 bytes, at every trim, and the end
     /// state stayed: 99 328 rows replayed on Flash-Next over two cards.
-    pub(super) fn give_up_toward_floor(&mut self) -> bool {
+    pub(super) fn give_up_toward_floor(&mut self, over: u64) -> bool {
         let in_ram = self.in_ram.as_ref().map_or(0, RamLevel::checkpoints);
         let few = self.index.checkpoints() as u64 + in_ram <= u64::from(super::FLOOR_PLACES);
-        if few && self.places_held() < self.place_floor + self.bytes {
+        if few && self.places_held() < self.place_floor + over {
             return false;
         }
         self.give_up_first(For::Floor)

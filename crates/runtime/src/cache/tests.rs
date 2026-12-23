@@ -1522,10 +1522,17 @@ fn the_floor_keeps_two_checkpoints_wherever_their_places_lie() {
     assert_eq!(f.cache.places_in_use().collect::<Vec<_>>(), [2, 3]);
     f.machine.has(0);
     assert_eq!(f.ram.cache_allowance(), f.cache.place_floor);
-    assert!(f.cache.places_held() > f.cache.place_floor);
+    let over = f.cache.places_held() - f.cache.place_floor;
+    assert!(over > 0);
     assert_eq!(f.trimmed(&mut devices), 0);
+    // A running request leaves them both while they hold less than a page of its K and V
+    // over the floor, and takes what is more.
+    f.cache.far = Some(FarPages { first: u32::MAX, page_bytes: over + 1 });
     let (dropped, _) = f.cache.give_way(&mut f.pool, &mut devices, u64::MAX);
     assert_eq!((dropped, f.cache.index.checkpoints()), (0, 2));
+    f.cache.far = Some(FarPages { first: u32::MAX, page_bytes: over });
+    let (dropped, _) = f.cache.give_way(&mut f.pool, &mut devices, u64::MAX);
+    assert_eq!((dropped, f.cache.index.checkpoints()), (1, 1));
 }
 
 #[test]
