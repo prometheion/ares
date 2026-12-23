@@ -49,7 +49,7 @@ impl Shared {
             let mut waiting = self.waiting();
             waiting.writing = false;
             self.changed.notify_all();
-            while waiting.bytes.is_empty() {
+            while waiting.bytes.is_empty() && waiting.lost == 0 {
                 waiting = self.changed.wait(waiting).unwrap_or_else(|e| e.into_inner());
             }
             std::mem::swap(&mut waiting.bytes, &mut taken);
@@ -174,10 +174,11 @@ mod tests {
             writeln!(queue, "line {i}").unwrap();
         }
         assert!(!queue.0.flush(Duration::ZERO), "nothing is written yet");
-        // Full: what comes is lost and counted.
-        let long = vec![b'x'; MOST];
-        assert_eq!(queue.write(&long).unwrap(), MOST);
-        assert!(queue.0.waiting().lost >= 1);
+        // What finds no room is lost and counted, whether or not the thread has taken the lines
+        // before it.
+        let long = vec![b'x'; MOST + 1];
+        assert_eq!(queue.write(&long).unwrap(), MOST + 1);
+        assert_eq!(queue.0.waiting().lost, 1);
         // It goes on: everything that was queued comes, in order.
         pipe.shut(false);
         assert!(queue.0.flush(Duration::from_secs(60)));
