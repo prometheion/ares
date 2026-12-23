@@ -552,3 +552,30 @@ claves en `/tmp/ds4-mapping-report.md`.
   activo.
 - Tests: `cargo test -p ares-model --lib deepseek41::runtime::` 62 OK;
   `cargo test -p ares-runtime --lib cache::` 57 OK + test nuevo de fallback.
+
+
+## DSpark integrado (2026-12-24)
+
+- Nuevo `ares_model::dspark::File` (abre el GGUF `dflash` DSpark, valida 78 tensores y guarda
+  `bytes` alineados a 256); el clasificador `dspark::is_dspark` lo separa de DFlash2 antes de
+  `dflash::File::open` y `drafters::Full::dflash` ya no lo trata como DFlash2 (no se recuantiza).
+- Servidor: `--drafters /ruta/DSpark.gguf` aceptado para `deepseek41` como `Drafter::File` y usado
+  tal cual (`as_is`, sin medir ni reescribir); se rechazan `mtp`, `dflash` oficial, ficheros que no
+  sean DSpark, `--draft-device`, `--draft-vocab`, `--mtp-window` y `--window`. El plan de VRAM
+  resta `dspark_bytes` (pesos + anillo/taps/rollback/scratch) antes de calcular slots de expertos y
+  lo registra en `load_plan`/`load_estimate`; `Engine.window=block+1=6`, `logit_rows>=slots*6`,
+  `own_rows=slots*6`, `draft_rows=6`, `draft_trees=false`.
+- Runtime: `DeepSeek41Options::dspark`; `runtime/dspark.rs` carga los 78 tensores en un arena VRAM,
+  captura taps de las capas objetivo (media HC) en fila y prefill, siembra anillos, ejecuta los 3
+  bloques con kernels existentes y hace cabeza Markov/confianza en host; `Part` atiende pasos
+  `drafts_only`, escribe la lista de drafts y tokens del record, guarda snapshots de estado por
+  fila de ventanas verify (rollback host/device + Engram) y en el commit restaura las filas
+  aceptadas y siembra sus taps. Los anillos DSpark aún no van en checkpoints (drafts obsoletos
+  posibles; la verificación mantiene la salida exacta).
+- `Reference::draft` corregido: replica la fila de embedding en los `hc` streams (antes indexaba
+  fuera de rango con `hc>1`).
+- Probado en host: `cargo fmt --all --check`, clippy `-p ares-model -p ares-server --all-targets
+  -- -D warnings`, test real `ARES_TEST_DSPARK_FILE` (parser + `File::open` + bytes arena), tests
+  nuevos de clasificación (`drafters` y servidor), `cargo check --workspace` con
+  `ARES_CUDA_ARCHS=75`. No se ejecutó GPU ni servidor real (según instrucción); el camino DSpark GPU
+  queda compilado y pendiente de validar contra la referencia CPU en tarjeta.

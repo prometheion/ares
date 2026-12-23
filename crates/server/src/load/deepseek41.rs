@@ -24,8 +24,8 @@ use ares_gguf::Gguf;
 use ares_gpu::{Cuda, GpuDevice};
 use ares_model::deepseek41::runtime::placement::{self, profile_key, store_vram_control_bytes};
 use ares_model::deepseek41::runtime::{
-    DeepSeek41, DeepSeek41Options, LayoutPlan, PREFILL_CHUNK_ROWS, plan_layout,
-    runtime_buffers_bytes_with_logits,
+    DeepSeek41, DeepSeek41Options, LayoutPlan, PREFILL_CHUNK_ROWS, dspark_device_bytes,
+    plan_layout, runtime_buffers_bytes_with_logits,
 };
 use ares_model::deepseek41::{Config, Weights};
 use ares_model::mixture::PruneSetup;
@@ -35,7 +35,7 @@ use ares_runtime::{Runtime, executor_device_bytes};
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{self, Held};
-use super::files::chat_options;
+use super::files::{MtpFiles, chat_options, drafter_files};
 use super::host_heap::Booking;
 use super::phases::{self, Built, Pipeline, Placed};
 use super::ram::{Budget, Rest};
@@ -64,10 +64,6 @@ const CUDA_MODULES_MARGIN: u64 = 128 * MIB;
 /// executor, K/V, prompt cache and expert tier's floor are reserved.
 const DEFAULT_ROW_CACHE: usize = 1 << 30;
 
-/// Why a `deepseek41` model cannot draft: its DSpark drafter is not built yet.
-pub(super) const NO_DRAFTER: &str = "--drafters: a deepseek41 model has no drafter in this build \
-                                     (DSpark is not built yet); use --drafters none or no option";
-
 /// The configuration of a `deepseek41` file: always a mixture of experts, with one shared expert
 /// and the Engram block where the file names it. A key this build does not know is refused.
 fn mixture_config(gguf: &Gguf) -> Result<Config, LoadError> {
@@ -86,6 +82,10 @@ struct Asked {
     max_rows: u32,
     /// The most rows of a step: `--batch-size`, 0 for the model's own maximum.
     step_rows: u32,
+    /// The DSpark drafter file, when one is named.
+    dspark: Option<Arc<ares_model::dspark::File>>,
+    /// The window of a draft round (the block rows plus the anchor), 1 without one.
+    draft_window: u32,
 }
 
 impl Asked {
@@ -99,8 +99,56 @@ impl Asked {
         options: &LoadOptions,
         _promised: bool,
     ) -> Result<Self, LoadError> {
-        if options.drafters.as_ref().is_some_and(|list| !list.is_empty()) {
-            return Err(refuse(NO_DRAFTER));
+        if options.drafters.iter().flatten().any(|d| *d == plan::Drafter::Mtp) {
+            return Err(refuse(
+                "--drafters mtp: a deepseek41 model has no MTP block; its drafter is DSpark, \
+                 named by its file path",
+            ));
+        }
+        if options.drafters.iter().flatten().any(|d| *d == plan::Drafter::Dflash) {
+            return Err(refuse(
+                "--drafters dflash: Ares knows no official DSpark drafter of a deepseek41 model; \
+                 a DSpark file is named by its path",
+            ));
+        }
+        let files = drafter_files(
+            options,
+            &MtpFiles { is_block: |_| false, described: "a deepseek41 model has no MTP block" },
+        )?;
+        if let Some(file) = &files.dflash {
+            return Err(refuse(format!(
+                "--drafters {}: a deepseek41 model drafts with DSpark, not a DFlash2 drafter",
+                file.gguf.path(0).display()
+            )));
+        }
+        if let Some((path, _)) = &files.mtp {
+            return Err(refuse(format!(
+                "--drafters {}: a deepseek41 model has no MTP block",
+                path.display()
+            )));
+        }
+        let dspark = files.dspark;
+        if let Some(file) = &dspark {
+            let named =
+                |e: String| refuse(format!("--drafters {}: {e}", file.gguf.path(0).display()));
+            file.config
+                .fits(config.n_embd, config.n_layer, config.n_vocab)
+                .map_err(|e| named(e.to_string()))?;
+            if let Some(meta) = &config.dspark {
+                if meta.noise_token != file.config.noise_token {
+                    return Err(named(format!(
+                        "the model's DSpark noise token is {}, the drafter's {}",
+                        meta.noise_token, file.config.noise_token
+                    )));
+                }
+                let taps: Vec<u32> = meta.target_layers.iter().map(|&l| l as u32).collect();
+                if taps != file.config.target_layers {
+                    return Err(named(format!(
+                        "the model's DSpark target layers are {taps:?}, the drafter's {:?}",
+                        file.config.target_layers
+                    )));
+                }
+            }
         }
         if options.ngram_table.is_some() {
             return Err(refuse(
@@ -110,23 +158,25 @@ impl Asked {
         }
         if options.window.is_some() {
             return Err(refuse(
-                "--window: a deepseek41 model has no drafter in this build, and a window is the \
-                 newest token and its drafts",
+                "--window: a deepseek41 model's draft window is the rows of its DSpark block \
+                 plus the anchor; it is not an option",
             ));
         }
         if options.draft_vocabulary.is_some() {
             return Err(refuse(
-                "--draft-vocab: a deepseek41 model has no drafter in this build, so it has no \
-                 draft vocabulary",
+                "--draft-vocab: a deepseek41 model drafts greedily with DSpark, without a draft \
+                 vocabulary",
             ));
         }
         if options.draft_device.is_some() {
-            return Err(refuse("--draft-device: a deepseek41 model has no drafter in this build"));
+            return Err(refuse(
+                "--draft-device: a deepseek41 model's DSpark drafter runs on the model's one \
+                 CUDA device; it has no device of its own",
+            ));
         }
         if options.mtp_window {
             return Err(refuse(
-                "--mtp-window: a deepseek41 model has no MTP block in this build (DSpark is not \
-                 built yet)",
+                "--mtp-window: a deepseek41 model has no MTP block (its drafter is DSpark)",
             ));
         }
         if options.mmproj.is_some()
@@ -239,8 +289,31 @@ impl Asked {
                 prune.from_rank, config.experts.used
             )));
         }
+        let draft_window = dspark.as_ref().map_or(1, |file| file.config.block as u32 + 1);
+        let needed_rows = parallel.saturating_mul(draft_window);
+        if dspark.is_some() && max_rows < needed_rows {
+            return Err(refuse(format!(
+                "--parallel {parallel}: a deepseek41 step with DSpark needs {needed_rows} rows \
+                 for the verify windows ({parallel} sequences of {draft_window} rows), and the \
+                 step holds {max_rows} rows (--ubatch-size)"
+            )));
+        }
         let step_rows = options.batch.unwrap_or(0);
-        Ok(Self { kv, parallel, context: options.context, max_rows, step_rows })
+        Ok(Self {
+            kv,
+            parallel,
+            context: options.context,
+            max_rows,
+            step_rows,
+            dspark,
+            draft_window,
+        })
+    }
+}
+
+impl Asked {
+    fn logit_rows(&self) -> u32 {
+        self.parallel.saturating_mul(self.draft_window).max(self.parallel).min(self.max_rows).max(1)
     }
 }
 
@@ -456,6 +529,18 @@ impl Pipeline for DeepSeekLoad<'_> {
         let expert_floor = placement::Placement::vram_floor_bytes(&shapes, config.experts.used)
             .ok_or_else(|| refuse("the DeepSeek-V4.1 expert slot floor overflows"))?;
         let plan_room = one.room.saturating_sub(CUDA_MODULES_MARGIN);
+        let dspark_bytes = match &asked.dspark {
+            Some(file) => dspark_device_bytes(
+                &config,
+                &layout,
+                &file.config,
+                file.bytes,
+                asked.max_rows,
+                parallel,
+            )
+            .map_err(model_error)?,
+            None => 0,
+        };
         let (context, longest, pages, why) = plan_context(
             &config,
             &layout,
@@ -463,46 +548,75 @@ impl Pipeline for DeepSeekLoad<'_> {
             plan_room,
             one.device.largest_buffer(),
             expert_floor,
+            dspark_bytes,
         )?;
         let usable = plan_room.saturating_sub(VRAM_HEADROOM);
         let table_stride = longest.div_ceil(plan::CELLS_PER_PAGE).max(1);
+        let logit_rows = asked.logit_rows();
         let buffers = runtime_buffers_bytes_with_logits(
             &config,
             &layout,
             longest,
             asked.max_rows,
             parallel,
-            parallel,
+            logit_rows,
         )
         .map_err(model_error)?
         .saturating_add(executor_device_bytes::<Cuda>(
             asked.max_rows,
             parallel,
             table_stride,
-            parallel,
+            logit_rows,
             config.n_vocab as u32,
             0,
         ))
-        .saturating_add(store_vram_control_bytes(config.n_layer, config.experts.count));
+        .saturating_add(store_vram_control_bytes(config.n_layer, config.experts.count))
+        .saturating_add(dspark_bytes);
         let page_bytes = u64::from(pages).saturating_mul(layout.page_bytes);
         let committed = layout.dense_bytes.saturating_add(buffers).saturating_add(page_bytes);
         let vram_available = usable.saturating_sub(committed);
         if vram_available < expert_floor {
             return Err(refuse(format!(
                 "the device has not enough VRAM for the {expert_floor} bytes of expert slots in \
-                 every layer beside the dense weights and {pages} pages ({} bytes)",
+                 every layer beside the dense weights and {pages} pages ({} bytes{})",
                 layout.dense_bytes.saturating_add(page_bytes),
+                if dspark_bytes > 0 {
+                    format!(", {} of DSpark drafter", Bytes(dspark_bytes))
+                } else {
+                    String::new()
+                }
             )));
         }
         let vram_bytes = vram_available.min(layout.expert_bytes.max(expert_floor));
         log_plan(one.device.ordinal(), &held, pages, parallel, vram_bytes);
         log_formats(asked.kv);
+        if let Some(file) = &asked.dspark {
+            tracing::info!(
+                event = "load_plan",
+                dspark_bytes,
+                dspark_blocks = file.config.n_layer,
+                dspark_block = file.config.block,
+                dspark_window = file.config.window,
+                "plan: DSpark drafter {} ({} layers, block of {}, window {}), {} of weights \
+                 and scratch in VRAM",
+                file.gguf.path(0).display(),
+                file.config.n_layer,
+                file.config.block,
+                file.config.window,
+                Bytes(dspark_bytes),
+            );
+        }
         tracing::info!(
             "plan: {} of expert slots in VRAM, {} dense, {} for buffers, {pages} pages of \
-             sequence state for {parallel} sequence(s)",
+             sequence state for {parallel} sequence(s){}",
             Bytes(vram_bytes),
             Bytes(layout.dense_bytes),
             Bytes(buffers),
+            if asked.dspark.is_some() {
+                format!(", and {} for the DSpark drafter", Bytes(dspark_bytes))
+            } else {
+                String::new()
+            },
         );
         let estimate = Estimate {
             weights: layout.dense_bytes,
@@ -527,6 +641,7 @@ impl Pipeline for DeepSeekLoad<'_> {
                 context,
                 pages,
                 step_rows: asked.step_rows,
+                window: asked.draft_window,
                 held,
                 start_began: None,
                 upload: None,
@@ -666,28 +781,31 @@ fn plan_context(
     room: u64,
     largest_buffer: u64,
     expert_vram: u64,
+    dspark_bytes: u64,
 ) -> Result<(u32, u32, u32, String), LoadError> {
     let model_context = u32::try_from(config.n_ctx).unwrap_or(u32::MAX);
     let context_guess = asked.context.map_or(model_context, |c| c.min(model_context)).max(1);
     let table_stride = context_guess.div_ceil(plan::CELLS_PER_PAGE).max(1);
+    let logit_rows = asked.logit_rows();
     let buffers = runtime_buffers_bytes_with_logits(
         config,
         layout,
         context_guess,
         asked.max_rows,
         asked.parallel,
-        asked.parallel,
+        logit_rows,
     )
     .map_err(model_error)?
     .saturating_add(executor_device_bytes::<Cuda>(
         asked.max_rows,
         asked.parallel,
         table_stride,
-        asked.parallel,
+        logit_rows,
         config.n_vocab as u32,
         0,
     ))
-    .saturating_add(store_vram_control_bytes(config.n_layer, config.experts.count));
+    .saturating_add(store_vram_control_bytes(config.n_layer, config.experts.count))
+    .saturating_add(dspark_bytes);
     let fixed = layout.dense_bytes.saturating_add(expert_vram).saturating_add(buffers);
     let room = Room {
         usable: room.saturating_sub(VRAM_HEADROOM),
@@ -750,13 +868,14 @@ fn build_model(
     let opts = DeepSeek41Options {
         max_rows: asked.max_rows,
         max_slots: asked.parallel,
-        logit_rows: asked.parallel,
+        logit_rows: asked.logit_rows(),
         expert_prune: prune,
         profile,
         row_cache: options.row_cache.unwrap_or(DEFAULT_ROW_CACHE),
         vram_bytes,
         ram_bytes: options.ram,
         cache_on_ssd: options.cache.is_some(),
+        dspark: asked.dspark.clone(),
         ..DeepSeek41Options::default()
     };
     let mut model = DeepSeek41::<Cuda>::new(gguf, tokenizer, name.clone(), opts, context)
@@ -777,6 +896,7 @@ struct DeepSeek41Placed<'a> {
     context: u32,
     pages: u32,
     step_rows: u32,
+    window: u32,
     held: Vec<Held>,
     start_began: Option<Instant>,
     upload: Option<std::time::Duration>,
@@ -792,7 +912,7 @@ impl Placed for DeepSeek41Placed<'_> {
         let engine = Engine {
             pages: self.pages,
             parallel,
-            window: 1,
+            window: self.window.max(1),
             max_rows: self.step_rows,
             context: self.context,
             prices_later: false,
@@ -1159,12 +1279,12 @@ mod tests {
             let error = super::check(&gguf, &options, false).unwrap_err().to_string();
             assert!(error.contains(says), "{error}");
         };
-        refused(&|o| o.drafters = Some(vec![plan::Drafter::Mtp]), "no drafter");
+        refused(&|o| o.drafters = Some(vec![plan::Drafter::Mtp]), "no MTP block");
         refused(
             &|o| o.ngram_table = Some(plan::NgramTable::File("table.gguf".into())),
             "--ngram-table",
         );
-        refused(&|o| o.drafters = Some(vec![plan::Drafter::Dflash]), "no drafter");
+        refused(&|o| o.drafters = Some(vec![plan::Drafter::Dflash]), "no official DSpark drafter");
         refused(&|o| o.window = Some(4), "--window");
         refused(&|o| o.draft_vocabulary = Some("v.txt".into()), "--draft-vocab");
         refused(&|o| o.draft_device = Some(DraftDevice::Head), "--draft-device");
@@ -1204,12 +1324,15 @@ mod tests {
     #[test]
     fn drafters_names_refuse_a_deepseek41_model() {
         let (path, gguf) = model_file("drafters");
-        let options = LoadOptions {
-            drafters: Some(vec![plan::Drafter::Mtp]),
-            ..LoadOptions::new(path.clone())
-        };
-        let error = super::super::drafters::check(&gguf, &options).unwrap_err().to_string();
-        assert!(error.contains("a deepseek41 model has no drafter"), "{error}");
+        for (drafter, says) in [
+            (plan::Drafter::Mtp, "a deepseek41 model has no MTP block"),
+            (plan::Drafter::Dflash, "no official DSpark drafter"),
+        ] {
+            let options =
+                LoadOptions { drafters: Some(vec![drafter]), ..LoadOptions::new(path.clone()) };
+            let error = super::super::drafters::check(&gguf, &options).unwrap_err().to_string();
+            assert!(error.contains(says), "{error}");
+        }
         let _ = std::fs::remove_file(path);
     }
 
@@ -1300,17 +1423,19 @@ mod tests {
             context: Some(64),
             max_rows: 4,
             step_rows: 4,
+            dspark: None,
+            draft_window: 1,
         };
         let weights = Weights::load(&gguf, &config).unwrap();
         let layout = plan_layout(&config, &weights).unwrap();
         drop(weights);
         let (context, longest, pages, why) =
-            plan_context(&config, &layout, &asked, 1 << 40, u64::MAX, 0).unwrap();
+            plan_context(&config, &layout, &asked, 1 << 40, u64::MAX, 0, 0).unwrap();
         assert_eq!(context, 64);
         assert_eq!(longest, 64);
         assert_eq!(pages, plan::pool_pages(64, 2));
         assert_eq!(why, "as asked");
-        let error = plan_context(&config, &layout, &asked, 0, u64::MAX, 0).unwrap_err();
+        let error = plan_context(&config, &layout, &asked, 0, u64::MAX, 0, 0).unwrap_err();
         assert!(error.to_string().contains("--context 64"), "{error}");
         let options = LoadOptions {
             name: Some("synthetic".to_owned()),
@@ -1341,6 +1466,8 @@ mod tests {
             context: Some(64),
             max_rows: 8,
             step_rows: 8,
+            dspark: None,
+            draft_window: 1,
         };
         let weights = Weights::load(&gguf, &config).unwrap();
         let layout = plan_layout(&config, &weights).unwrap();
@@ -1366,7 +1493,7 @@ mod tests {
         .saturating_add(store_vram_control_bytes(config.n_layer, config.experts.count));
         let fixed = layout.dense_bytes.saturating_add(buffers);
         let room = VRAM_HEADROOM.saturating_add(fixed);
-        let error = plan_context(&config, &layout, &asked, room, u64::MAX, 0).unwrap_err();
+        let error = plan_context(&config, &layout, &asked, room, u64::MAX, 0, 0).unwrap_err();
         let text = error.to_string();
         assert!(text.contains("--context 64"), "{text}");
         assert!(text.contains(&Bytes(fixed).to_string()), "{text}");
@@ -1417,6 +1544,8 @@ mod tests {
             context: Some(64),
             max_rows: 1,
             step_rows: 1,
+            dspark: None,
+            draft_window: 1,
         };
         let built =
             build_model(gguf, &options, &asked, 64, None, Some(profile.clone()), None).unwrap();
@@ -1466,6 +1595,8 @@ mod tests {
             context: Some(64),
             max_rows: 1,
             step_rows: 1,
+            dspark: None,
+            draft_window: 1,
         };
         let options = LoadOptions::new(path.clone());
         let error = match build_model(gguf, &options, &asked, 64, None, Some(profile), None) {
@@ -1485,6 +1616,8 @@ mod tests {
             context: Some(64),
             max_rows: 2,
             step_rows: 2,
+            dspark: None,
+            draft_window: 1,
         };
         let options = LoadOptions {
             name: Some("synthetic".to_owned()),

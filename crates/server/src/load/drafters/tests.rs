@@ -1703,3 +1703,37 @@ fn a_drafter_that_fails_on_its_own_device_is_loaded_beside_the_head_then_left_ou
     assert_eq!(plan.options.draft_device, None);
     assert_eq!(run(&|_| false), [(0, None)]);
 }
+
+#[test]
+fn a_dspark_file_of_deepseek41_goes_to_the_load_as_it_is_and_is_not_a_dflash2_drafter() {
+    let root = scratch("deepseek41-dspark");
+    let model_path = root.join("deepseek41.gguf");
+    ares_gguf::GgufBuilder::new()
+        .str("general.architecture", ares_model::deepseek41::config::ARCHITECTURE)
+        .write(&model_path)
+        .unwrap();
+    let drafter_path = root.join("dspark.gguf");
+    ares_gguf::GgufBuilder::new()
+        .str("general.architecture", ares_model::dflash::ARCHITECTURE)
+        .u32("dflash.hyper_connection.count", 4)
+        .write(&drafter_path)
+        .unwrap();
+    let options = LoadOptions {
+        drafters: Some(vec![Drafter::File(drafter_path.clone())]),
+        ..LoadOptions::new(model_path.clone())
+    };
+    let model = Gguf::open(&model_path).unwrap();
+    let (found, others) = wanted(&options, &model).unwrap();
+    assert!(found.is_empty(), "a DSpark file must not be requantized or measured");
+    assert_eq!(others, vec![Drafter::File(drafter_path.clone())]);
+    let drafter = Gguf::open(&drafter_path).unwrap();
+    assert!(ares_model::drafters::Full::of(&drafter).is_none());
+    assert!(ares_model::dspark::is_dspark(&drafter));
+
+    let wrong = root.join("other.gguf");
+    ares_gguf::GgufBuilder::new().str("general.architecture", "other").write(&wrong).unwrap();
+    let bad =
+        LoadOptions { drafters: Some(vec![Drafter::File(wrong)]), ..LoadOptions::new(model_path) };
+    let error = wanted(&bad, &model).unwrap_err().to_string();
+    assert!(error.contains("not a DSpark drafter"), "{error}");
+}

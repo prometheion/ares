@@ -267,7 +267,41 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
     if gguf.architecture() == Some(ares_model::deepseek41::config::ARCHITECTURE)
         && options.drafters.as_ref().is_some_and(|list| !list.is_empty())
     {
-        return Err(refuse(super::deepseek41::NO_DRAFTER));
+        let list = options.drafters.as_ref().expect("checked non-empty");
+        let mut dspark = Vec::new();
+        for drafter in list {
+            match drafter {
+                Drafter::Mtp => {
+                    return Err(refuse(
+                        "--drafters mtp: a deepseek41 model has no MTP block; its drafter is \
+                         DSpark, named by its file path",
+                    ));
+                }
+                Drafter::Dflash => {
+                    return Err(refuse(
+                        "--drafters dflash: Ares knows no official DSpark drafter of a deepseek41 \
+                         model; a DSpark file is named by its path",
+                    ));
+                }
+                Drafter::File(path) => {
+                    let file = Gguf::open(path)
+                        .map_err(|e| refuse(format!("--drafters {}: {e}", path.display())))?;
+                    if !ares_model::dspark::is_dspark(&file) {
+                        return Err(refuse(format!(
+                            "--drafters {}: not a DSpark drafter of a deepseek41 model (a DSpark \
+                             file is architecture 'dflash' with dflash.hyper_connection.count)",
+                            path.display()
+                        )));
+                    }
+                    dspark.push(Drafter::File(path.clone()));
+                }
+            }
+        }
+        if dspark.len() > 1 {
+            return Err(refuse("--drafters: one DSpark drafter at most"));
+        }
+        // The DSpark file is used as it is: no requantization or measurement.
+        return Ok((Vec::new(), dspark));
     }
     // A model the table knows drafts with its MTP block by default where the table says so, by
     // name or by a file of its family; a file the table does not know drafts with the block it
@@ -1389,7 +1423,13 @@ fn name_of(drafter: &Drafter) -> String {
         Drafter::Dflash => Kind::Dflash.name().to_owned(),
         Drafter::File(path) => Gguf::open(path)
             .ok()
-            .and_then(|file| Full::of(&file).map(|full| full.kind().name().to_owned()))
+            .and_then(|file| {
+                if ares_model::dspark::is_dspark(&file) {
+                    Some("dflash".to_owned())
+                } else {
+                    Full::of(&file).map(|full| full.kind().name().to_owned())
+                }
+            })
             .unwrap_or_else(|| path.display().to_string()),
     }
 }

@@ -575,6 +575,12 @@ impl Asked {
                             tensors blk.<n>.*)",
             },
         )?;
+        if let Some(file) = &files.dspark {
+            return Err(refuse(format!(
+                "--drafters {}: a DSpark drafter is for a deepseek41 model, not this one",
+                file.gguf.path(0).display()
+            )));
+        }
         let dflash = files.dflash;
         let in_model = options.drafters.iter().flatten().any(|d| *d == Drafter::Mtp);
         let mtp = match files.mtp {

@@ -537,9 +537,15 @@ impl Asked {
                 if config.n_nextn == 1 {
                     tracing::info!("drafter: none, {why}");
                 }
-                DrafterFiles { mtp: None, dflash: None }
+                DrafterFiles { mtp: None, dflash: None, dspark: None }
             }
         };
+        if let Some(file) = &files.dspark {
+            return Err(refuse(format!(
+                "--drafters {}: a DSpark drafter is for a deepseek41 model, not this one",
+                file.gguf.path(0).display()
+            )));
+        }
         let mtp_file = match files.mtp {
             Some((path, file)) => {
                 // Read before a device is touched: a block of another model

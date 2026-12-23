@@ -10,6 +10,7 @@ the release's notes.
 
 ### Features
 
+- DSpark drafter for DeepSeek-V4.1, loaded from its GGUF file as greedy draft windows verified by the model (#320)
 - Release binaries for Linux x86_64, with CUDA or Vulkan chosen at run time (#478)
 - Qwen4-35B-A3B, dense Qwen4 and Muse Glimmer 1.5 30B text (#188, #263, #271, #431)
 - Every other GPU through Vulkan: dense models, mixtures, K and V in RAM, images (#121, #293, #317, #459)

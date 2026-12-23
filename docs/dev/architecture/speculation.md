@@ -7,7 +7,7 @@ the fork's selection on top. Drafting is not a setting: it is how the engine gen
 | --- | --- | --- |
 | N-gram drafter (`ngram`) | continues the longest earlier occurrence of the current text, in this request or another: one suffix automaton over a corpus all sequences share (`NgramCorpus`, `NgramDrafter`; after TensorRT-LLM, SGLang and vLLM's suffix decoding), with a confidence per proposed token and a bound on memory. llama.cpp's map and cache variants are not built | built; takes part next to a model drafter, never alone |
 | MTP (`mtp`) | the model's own draft block: one more layer of its own kind | built for every model on one driver (`blocks/mtp.rs`) in every placement, from the model file or a file of the block. The chain and its picks stay on the device. A chain has up to the window's rows less one links (7 on the 27B, 3 on the mixtures by default) |
-| DFlash2 (`dflash`) | a small draft model that reads the target's hidden states at a few layers and proposes a block of tokens at once | built for the 27B and the mixtures on CUDA and Vulkan, not under a layer split. The pass keeps the lattice; the best-first tree is filled from it on the device (`ares_dflash_tree`) for every window and checked against the CPU reference (`dflash::Lattice::tree`) in tests. The kernels are `crates/cuda/kernels/dflash.cu` and `crates/vulkan/shaders/dflash_*.comp`. The chain walk stays for the chain paths. DSpark and DFlash 1 files are refused by name |
+| DFlash2 (`dflash`) | a small draft model that reads the target's hidden states at a few layers and proposes a block of tokens at once | built for the 27B and the mixtures on CUDA and Vulkan, not under a layer split. The pass keeps the lattice; the best-first tree is filled from it on the device (`ares_dflash_tree`) for every window and checked against the CPU reference (`dflash::Lattice::tree`) in tests. The kernels are `crates/cuda/kernels/dflash.cu` and `crates/vulkan/shaders/dflash_*.comp`. The chain walk stays for the chain paths. DSpark has its own drafter below; DFlash 1 files are refused by name |
 | Drafter selection | per step, for all sequences together: whose drafts go into each window, by expected tokens per millisecond of the whole step, from the step's price and the acceptance measured per drafter, position and sequence. A proposal that was not taken learns from what turned out right | `ares_sched::choose` |
 | Adaptive draft length | the length that maximises the same number; a chain also ends as it is made where one more link would not raise it ([below](#the-chain-is-cut-by-the-drafters-own-probability)) | built, in the same call |
 | Draft trees | several branches verified in one window, one row per node | built for every drafter (#21): the choice ranks tree offers by path chance, one row per node (`Offer::parents` in `crates/sched/src/window.rs`); DFlash grows a best-first lattice tree on the device (`ares_dflash_tree`; the CPU `dflash::grow_tree` is the reference it is checked against), the MTP block builds a tree from its links' candidate picks (`dflash::mtp_tree`, `blocks/mtp.rs`), and the n-gram drafter branches over suffix-automaton transitions best first by its acceptance table (`sched/src/ngram.rs`). Each tree is one record segment: row 0 is the newest token and rows 1.. are the selected nodes best first, with a per-row parent table and a depth-first traversal step word (`conductor::tree`). Shared blocks verify all nodes in one pass (attention ranges along ancestors, recurrent branch states saved in a device scratch slot, DFS traversal, n-gram and indexer ancestor reads); the accepted path commits its K/V rows at canonical cells and its recurrent/ngram/indexer inputs, MTP follow and DFlash taps by the path's source rows (`Commit::path`). Both the tree and the chain of the same pass compete as offers, in the same path-chance currency; the drafted nodes' first MoE layers' experts are read ahead from the store's online token route memory. Muse Glimmer verifies chains only (`DenseArchitecture::DRAFT_TREES`, false): the rows of a tree would read their sliding window over the cells of other rows, and a ring of a sliding layer has no commit for the cells of an accepted path, so its drafters offer chains and its plan keeps no tree memory |
@@ -467,6 +467,37 @@ on the direct kernel), and the difference did not grow with the context.
 
 </details>
 
+## The DSpark drafter
+
+DeepSeek-V4.1's DSpark drafter is a file of architecture `dflash` with
+`dflash.hyper_connection.count` (and its Markov tables): three DeepSeek-V4 blocks with single-pass
+hyper-connections, sliding-window attention over a shared 512-value K/V row, 128 routed experts
+with three picks and one shared expert, a Markov head over the target's output head and a
+confidence head. `ares_model::dspark` is the strict parser, tensor table and CPU reference; the
+server classifies the file by its metadata and tensors before the DFlash2 loader, uses it as it is
+(no Q4/Q2 rewrite or measurement) and refuses it for any model other than `deepseek41`. Named by
+`--drafters FILE`, it takes the place of the model's drafter as `DrafterKind::Dflash` with a chain
+of the block's tokens (five for the current file, greedy, no draft trees, no draft vocabulary and no
+`--draft-device`). One CUDA device suffices; parallel sequences share snapshots of the slot state.
+
+On the one device part, `runtime/dspark.rs` keeps all 78 tensors in one arena (aligned to 256
+bytes), a ring of `window` f32 K/V rows per block and slot, the tap rows of the step
+(`[target][row][n_embd]`, the mean of the hyper-connection streams entering layers 37, 38 and 39)
+and one scratch buffer. The three target-layer taps of a row are captured before the layer's work
+on the row path and in the layer-major prefill path for the last window rows of a chunk. Committed
+rows seed the rings with `fc`, `enc.output_norm`, each block's `kv` matrix, RoPE and fp8 rounding;
+a step that only drafts runs the three blocks with the existing hyper-connection, finishing,
+`dspark_attn`, SwiGLU and weighted-sum kernels, then applies the target output head on the device
+and the Markov and confidence heads on the host. Base logits are read back once per pass.
+
+A verify window (`!segment.direct`) runs row by row as before, but its host slot state and the
+device slot extent after every row are kept in a rollback buffer. The next record's commit restores
+the snapshot after the accepted rows, rebuilds the host and Engram state from the tokens of those
+rows and seeds the DSpark rings from their taps; rejected rows leave no trunk state, ring cell or
+page state behind. The ring is not part of a prompt-cache checkpoint yet (a restored sequence may
+propose stale drafts; verification still keeps the output exact). The plan subtracts the DSpark
+weights and scratch from VRAM before sizing the trunk's expert slots and logs `dspark_bytes`.
+
 ## Drafters as kinds
 
 A drafter is a kind the runtime knows, not a feature of one model. Each kind has one name
@@ -540,10 +571,11 @@ drafts ([qwen4-35b.md](../experiments/qwen4-35b.md)).
 
 **What is shared and what is the model's.** The loader reads the shape from the file (block size,
 taps, selector, convolution, rotary base and sections, window, mask token) and refuses by name a
-variant it does not run: DSpark (a Markov head, yarn rotary, drafts from the anchor), DFlash 1 (no
-selector), LiLiCorr, the DeepSeek-V4 and Mistral Large 4 drafters, gated attention, a vocabulary or
-head of its own, a norm per tap. Everything stateful is the drafter's: the fusion, the ring, the
-pass, the selector, the walk, the list. A model gives four things:
+variant it does not run: DFlash 1 (no selector), LiLiCorr, the DeepSeek-V4 and Mistral Large 4
+drafters, gated attention, a vocabulary or head of its own, a norm per tap. DSpark is a variant of
+the `dflash` architecture with its own parser, weights, CPU reference and drafter on the
+DeepSeek-V4.1 runtime below. Everything stateful is the drafter's: the fusion, the ring, the pass,
+the selector, the walk, the list. A model gives four things:
 
 | | The 27B (`dense/part/dflash.rs`) | The mixtures (`mixture/part/dflash.rs`) |
 | --- | --- | --- |

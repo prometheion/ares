@@ -196,7 +196,8 @@ part. Two runs of the same request without drafts may part there too.
 | a file of architecture `qwen35-mtp` or `qwen4exp-mtp` | the model's MTP block, from a file of its own | Flash-Next's block, for example `mtp-q2_0.gguf` |
 | Flash-Next's own MTP files (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of the GGUF repositories, architecture `qwen4exp`) | the model's MTP block, from a file of its own | `shared-` and self-contained variants alike (details below) |
 | the 27B's own MTP file (`MTP/mtp-Qwen3.8-27B-*.gguf`, architecture `qwen35`) | the model's MTP block, from a file of its own | its embedding and head are left; the model's are used |
-| a file of architecture `dflash` | a DFlash2 block drafter | not under a layer split |
+| a file of architecture `dflash` | a DFlash2 block drafter, or a DSpark drafter for DeepSeek-V4.1 | not under a layer split; a DSpark file is used as it is, greedy, on one CUDA device |
+| a DSpark file for DeepSeek-V4.1 (architecture `dflash` with `dflash.hyper_connection.count`) | DeepSeek-V4.1's three-block drafter | `--drafters FILE`; no Q4/Q2 rewrite, no `--draft-vocab` or `--draft-device` |
 | `none` | no drafter | the server does not speculate at all |
 | (always) | the n-gram drafter | takes part next to a model drafter, never alone |
 
@@ -226,8 +227,8 @@ the one that pays.
 </details>
 
 **Refused drafter files:**
-- DSpark drafters, all their variants;
 - DFlash 1 drafters (without the selector);
+- a DSpark file for any model other than DeepSeek-V4.1 (`deepseek41`);
 - Spark drafters (gated attention);
 - drafters with an embedding table, an output head or a vocabulary of their own.
 

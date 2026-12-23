@@ -49,13 +49,14 @@ pub(crate) struct MtpFiles {
 pub(crate) struct DrafterFiles {
     pub mtp: Option<(PathBuf, Gguf)>,
     pub dflash: Option<Arc<ares_model::dflash::File>>,
+    pub dspark: Option<Arc<ares_model::dspark::File>>,
 }
 
 pub(crate) fn drafter_files(
     options: &LoadOptions,
     mtp: &MtpFiles,
 ) -> Result<DrafterFiles, LoadError> {
-    let mut files = DrafterFiles { mtp: None, dflash: None };
+    let mut files = DrafterFiles { mtp: None, dflash: None, dspark: None };
     // A kind that is not in the model file is a file by now (`super::drafters`).
     if options.drafters.iter().flatten().any(|drafter| *drafter == Drafter::Dflash) {
         return Err(refuse(
@@ -68,14 +69,20 @@ pub(crate) fn drafter_files(
         let named = |e: String| refuse(format!("--drafters {}: {e}", path.display()));
         let gguf = Gguf::open(path).map_err(|e| named(e.to_string()))?;
         let dflash = gguf.architecture() == Some(ares_model::dflash::ARCHITECTURE);
+        let dspark = dflash && ares_model::dspark::is_dspark(&gguf);
         let block = (mtp.is_block)(&gguf);
-        if dflash && files.dflash.is_none() {
+        if dspark && files.dspark.is_none() {
+            let file = ares_model::dspark::File::open(path).map_err(|e| named(e.to_string()))?;
+            files.dspark = Some(Arc::new(file));
+        } else if dflash && !dspark && files.dflash.is_none() {
             let file = ares_model::dflash::File::open(path).map_err(|e| named(e.to_string()))?;
             files.dflash = Some(Arc::new(file));
         } else if block && files.mtp.is_none() {
             files.mtp = Some((path.clone(), gguf));
         } else if dflash || block {
-            return Err(refuse("--drafters: one MTP block and one DFlash drafter at most"));
+            return Err(refuse(
+                "--drafters: one MTP block and one DFlash or DSpark drafter at most",
+            ));
         } else {
             return Err(named(format!(
                 "a file of architecture '{}' is no drafter of this model ({}; a DFlash drafter is a \
