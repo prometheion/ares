@@ -847,6 +847,54 @@ three builds; the others vary within one build as well (Glimmer's code request: 
 sessions of A, 3 in the 6 of D7 and D5; the 27B's tool request: 3 in A), so a different text between builds
 is not told from the build's own variation.
 
+## The drafter's faster pass on both backends against main (2026-12-23, #14)
+
+The pass as it was merged: the top in two stages, the split attention and the selector in two kernels
+(CUDA), the matrices in the device layout and the positions a window takes (both backends). A is
+origin/main d2955218, B the branch with it merged; release builds; A B A B; under `gpu.sh shared`,
+other lanes' builds beside it.
+
+**The drafter alone on Vulkan** (`dflash_bench`, RTX 4070, the median of 40 runs, both rounds, load
+2 to 4), microseconds:
+
+| Phase | 27B, A | 27B, B | Glimmer, A | Glimmer, B |
+| --- | ---: | ---: | ---: | ---: |
+| inject, 1 row | 379, 380 | 380, 383 | 514, 515 | 504, 505 |
+| inject, 16 rows | 1,383, 1,397 | 424, 432 | 2,006, 1,989 | 648, 541 |
+| pass: layers | 7,594, 7,647 | 7,061, 7,333 | 15,988, 15,868 | 9,270, 9,022 |
+| **pass, total** | **12,696, 12,770** | **12,189, 12,449** | **22,957, 22,858** | **16,186, 16,009** |
+
+The device layout is what gains there: the 27B's pass 3 % and Glimmer's 30 %, whose 16 rows took the
+f16 tile kernels over the file's layout before. The bench drafts whole blocks, so the positions a
+window takes are not in it. Vulkan's top, attention and selector stay the shaders of one stage. The
+hidden states against the CPU reference are as near as CUDA's (0.44 % on the 27B, 0.55 % on
+Glimmer), and the made-up drafter's hidden rows are the same bits alone and in a pass of two or four.
+
+**Requests** (greedy, 300 tokens: English, code, a tool's output to continue, and a new story after a
+text of 15 to 16 thousand tokens; `--context 20480 --parallel 1`, each model's own DFlash drafter, no
+draft vocabulary; the Q4 models on the RTX 4070 and 3060 in a tensor split, load 8 to 16; the 27B
+IQ2_XXS on Vulkan on the 4070 alone, load 2 to 4). Tokens a second, both rounds:
+
+| Model | Request | A | B | Means |
+| --- | --- | ---: | ---: | ---: |
+| 27B Q4_K_S, CUDA | English | 108.2, 113.6 | 121.2, 120.9 | +9 % |
+| | code | 78.2, 90.2 | 93.5, 96.6 | +13 % |
+| | tool | 84.7, 92.2 | 102.4, 104.0 | +17 % |
+| | 16K | 61.7, 63.0 | 70.4, 71.4 | +14 % |
+| Muse Glimmer, CUDA | English | 51.3, 54.9 | 60.8, 59.0 | +13 % |
+| | code | 63.7, 62.5 | 73.3, 73.8 | +17 % |
+| | tool | 99.2, 97.5 | 110.7, 108.9 | +12 % |
+| | 16K | 48.1, 47.5 | 58.9, 57.4 | +22 % |
+| 27B IQ2_XXS, Vulkan | English | 82.5, 85.8 | 85.3, 87.3 | +3 % |
+| | code | 103.5, 106.9 | 109.7, 109.1 | +4 % |
+| | tool | 90.1, 83.1 | 92.9, 89.3 | +5 % |
+| | 16K | 60.2, 50.3 | 53.2, 61.7 | +4 %, inside the spread |
+
+Price of a pass at load: the 27B 6.1 to 4.2 ms (the whole head, without a draft vocabulary), Glimmer
+9.9 and 10.9 to 5.5 ms, the 27B on Vulkan 7.1 to 6.5 ms. The prompt of 16K reads at the same speed.
+The servers are up in the same time (2 to 5 s) on A and B; laying out the drafter takes 0.26 to 0.30
+s of it on CUDA, and 0.3 and 1.5 s on Vulkan. Vulkan reserves no scratch for the top and the attention.
+
 ## The DFlash drafter on Vulkan, measured (2026-12-22)
 
 The drafter's costs per phase on the RTX 4070, CUDA and Vulkan on the same card, from

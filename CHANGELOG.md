@@ -39,7 +39,7 @@ the release's notes.
 - QSA's sparse attention selection after Strata's (#298)
 - Conversations past the context cut after a few counts (#463)
 - Cold prompts of a mixture on CUDA 3.5 % slower, the price of the repeatable expert sums under Bug fixes (#494)
-- The DFlash drafter's pass takes a fifth to a half less time (#0)
+- The DFlash drafter's pass takes a fifth to a half less time on CUDA, 3 to 30 % less on Vulkan (#0)
 
 ### Bug fixes
 
