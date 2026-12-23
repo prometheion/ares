@@ -30,12 +30,10 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - #482: with `--cache` on a slow drive the running requests wait for it, and several agents get about a third less done (in work);
   - #496: Muse Glimmer keeps the whole context for its sliding-window layers with K and V in q7 to q4; the format must change nothing but the format.
 - **SSD streaming:** the 35B at Q8 and Flash-Next at Q4 on 32 GB of RAM and 12 GB of VRAM, at Strata's speed with much less RAM:
-  - #248 and #194: each expert read once per prompt, a whole layer ahead of the router, and a RAM tier that holds every expert the RAM allows;
-  - #93: experts read ahead of their use, within the drive's budget.
+  - #194 and #93: a turn of an agent reads less from the drive (about 11 GiB a turn on the 35B at Q8 today), and what it still reads comes ahead of its use, within the drive's budget.
 - **Speed:**
   - several agents at once, the first part of #451: the 27B finishes 17 % more turns since prompts are read in whole steps beside replies; the 35B is next, where Strata may be ahead;
   - #245 for agent runs: an idle conversation does not slow every later request;
-  - #304: mixture prompts stream the next layer's experts while the current one computes (about half of Strata's rate today; in work);
   - #423 and #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt).
 - **Vulkan** (#42, with the AMD testers):
   - #486: many-row expert kernels, so that mixtures read long prompts in wide steps (97 tokens a second on an RX 9070 XT today; in work);
@@ -57,7 +55,7 @@ Four pieces. The first decides what all speed work after it is about; bugs and f
 One profile of the whole engine, dense models and mixtures, for three goals in this order: many requests at once, several models side by side over the unified expert cache, and little RAM through SSD streaming. It is measured on agent runs: decode at long context, the prompt cache, and the short new part of each turn, not long cold prompts.
 
 **It sorts every open speed issue.** Each gets a number for what it would bring to a whole agent run, and is then built, joined with others into one design, or closed because it is not worth it. None of these is built before that:
-- mixtures and two cards: #196, #211, #338, #339, #342, #366, #414, #415, #425, #172;
+- mixtures and two cards: #248 and #304 (both built once: no gain for agent turns on the 35B at Q8), #196, #211, #338, #339, #342, #366, #414, #415, #425, #172;
 - the SSD: #210, K and V streamed beyond RAM, and what is left of cutting the drive's writes;
 - the prompt cache: #161, a turn asked again resumes at its prompt's end, and #455;
 - steps: #354, #341;
