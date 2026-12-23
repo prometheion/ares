@@ -632,10 +632,10 @@ fn checkpoint_of_a_ring<D: GpuDevice>(device: &D, format: CacheFormat) {
 }
 
 /// Checkpoints at positions inside a step, saved after it: another slot that goes on from each of
-/// them gives the logits of the sequence that ran on, up to the rounding of a step of fewer rows
-/// (the rows behind the checkpoint are computed again in a step of their own; on this model a
-/// ring of another text is thousands of times further off). The steps begin off the tile
-/// boundaries and wrap the ring.
+/// them gives the logits of the sequence that ran on, up to what other steps change: the rows
+/// behind the checkpoint are computed again in a step of their own, which rounds differently and
+/// finds a tile converted that the longer step read exact. A ring of another text is a hundred
+/// times further off. The steps begin off the tile boundaries and wrap the ring.
 #[test]
 fn a_checkpoint_inside_a_step_goes_on_as_the_sequence_did() {
     on_every_backend!(checkpoints_inside_steps);
@@ -694,7 +694,7 @@ fn checkpoints_inside_steps<D: GpuDevice>(device: &D, format: CacheFormat) {
             step(&mut h, 1, save.position as usize, end);
             let apart = distance(&step(&mut h, 1, end, end + 100), &want);
             assert!(
-                apart < 1e-3,
+                apart < 2e-2,
                 "{format:?}: from the checkpoint at {} inside the step at {pos}: {apart:.1e}",
                 save.position
             );
@@ -713,6 +713,6 @@ fn checkpoints_inside_steps<D: GpuDevice>(device: &D, format: CacheFormat) {
         step(&mut h, 1, pos - 100, pos);
         let other = distance(&step(&mut h, 1, pos, pos + 100), &want);
         eprintln!("RES checkpoints inside steps, another ring: {other:.1e}");
-        assert!(other > 1e-2, "the logits depend on the ring: {other:.1e}");
+        assert!(other > 0.5, "the logits depend on the ring: {other:.1e}");
     }
 }
