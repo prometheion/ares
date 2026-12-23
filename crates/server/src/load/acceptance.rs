@@ -312,13 +312,13 @@ pub(super) struct Extent {
 impl Extent {
     /// All of it: a prompt of some thousand tokens, and an answer to every text.
     const WHOLE: Self = Self { prompt: (8, 3), shorts: 4, texts: 8, tokens: 128 };
-    /// The extents a measurement in a given time chooses from ([`speed_within`]), the largest
-    /// first. The last asks as little as still tells a gain of the size a drafter's device makes
+    /// The extents a measurement in a given time goes through ([`speed_within`]), the smallest
+    /// first. That one asks as little as still tells a gain of the size a drafter's device makes
     /// (25 % and more, docs/dev/experiments/two-cards.md): four answers.
     const ALL: [Self; 3] = [
-        Self::WHOLE,
-        Self { prompt: (8, 1), shorts: 3, texts: 6, tokens: 64 },
         Self { prompt: (2, 1), shorts: 2, texts: 4, tokens: 32 },
+        Self { prompt: (8, 1), shorts: 3, texts: 6, tokens: 64 },
+        Self::WHOLE,
     ];
 
     /// The prompt that is read alone.
@@ -335,9 +335,9 @@ impl Extent {
         (0..each).chain(half..half + each).collect()
     }
 
-    /// The seconds a measurement of it takes at `read` seconds a byte of a prompt and `write`
-    /// seconds a token of an answer, with the pass that is not counted.
-    fn takes(&self, questions: &[&str], read: f64, write: f64) -> f64 {
+    /// The bytes of prompts it has read and the tokens it has written, with the pass that is not
+    /// counted.
+    fn work(&self, questions: &[&str]) -> (usize, u32) {
         let answered = self.answered(questions.len());
         let asked = answered.iter().copied().chain(0..self.shorts).chain(0..questions.len() / 2);
         let bytes = (PROMPTS + 1) * self.prompt(questions).len()
@@ -345,17 +345,14 @@ impl Extent {
         let tokens = answered.len() as u32 * self.tokens
             + self.shorts as u32 * SHORT_TOKENS
             + questions.len() as u32 / 2 * (self.tokens / 2);
-        read * bytes as f64 + write * f64::from(tokens)
+        (bytes, tokens)
     }
 
-    /// The largest extent that takes at most `seconds` ([`Extent::takes`]), or the seconds the
-    /// smallest takes where none does.
-    fn within(questions: &[&str], read: f64, write: f64, seconds: f64) -> Result<Self, f64> {
-        let takes = |extent: &Self| extent.takes(questions, read, write);
-        Self::ALL
-            .into_iter()
-            .find(|extent| takes(extent) <= seconds)
-            .ok_or_else(|| takes(&Self::ALL[Self::ALL.len() - 1]))
+    /// How long it takes at the most where `smaller` took `took`: as many times that as it reads
+    /// or writes more, whichever is more.
+    fn after(&self, smaller: &Self, took: Duration, questions: &[&str]) -> Duration {
+        let ((bytes, tokens), (fewer, less)) = (self.work(questions), smaller.work(questions));
+        took.mul_f64((bytes as f64 / fewer as f64).max(f64::from(tokens) / f64::from(less)))
     }
 }
 
@@ -392,67 +389,56 @@ pub(super) fn speed(loaded: &Loaded, stop: &AtomicBool) -> Result<Option<Speed>,
     }
 }
 
-/// Measures the speed of `loaded` in at most `time`. `extent` is what the models it is compared
-/// with were asked; the first of them has none, and what a small prompt and two short answers
-/// take there says how much fits into the time, which `extent` is then for the others. A model
-/// so slow that not even the least fits is given up at once, any other when its time is over.
+/// Measures the speed of `loaded` in at most `time`, by the smallest extent first and each larger
+/// one while what the one before took says that it ends in time too: the last that ended counts.
+/// `extent` is where that was for the model this one is compared with, which goes through the same
+/// extents then, so that both are measured in the same state; the first of them has none, and
+/// sets it. A model that does not end the smallest in its time is too slow.
 pub(super) fn speed_within(
     loaded: &Loaded,
     extent: &mut Option<Extent>,
     time: Duration,
     stop: &AtomicBool,
 ) -> Result<Within, LoadError> {
-    let until = Instant::now() + time;
-    let found = match *extent {
-        Some(extent) => Ok(Ok(extent)),
-        None => fitting(loaded, time, until, stop),
-    };
-    let speed = match found {
-        Ok(Ok(fits)) => {
-            *extent = Some(fits);
-            measured(loaded, fits, Some(until), stop)
-        }
-        Ok(Err(seconds)) => {
-            return Ok(Within::TooSlow(format!(
-                "the least that tells would take about {seconds:.0} s, and it may take {} s",
-                time.as_secs()
-            )));
-        }
-        Err(end) => Err(end),
-    };
-    match speed {
-        Ok(speed) => Ok(Within::Speed(speed)),
-        Err(End::Late) => {
-            Ok(Within::TooSlow(format!("it did not end in its {} s", time.as_secs())))
-        }
-        Err(End::Stopped) => Ok(Within::Stopped),
-        Err(End::Failed(error)) => Err(error),
-    }
+    let mut measure = |asked: &Extent, until| measured(loaded, *asked, Some(until), stop);
+    within(extent, time, &mut measure)
 }
 
-/// The largest extent whose measurement of `loaded` takes at most three quarters of `time`, by
-/// what the least prompt and two answers take now, or the seconds the least extent takes. The
-/// first requests of a load are the slowest and a longer prompt is read faster, so what fits
-/// here fits.
-fn fitting(
-    loaded: &Loaded,
+/// [`speed_within`], with an extent measured by `measure` until the time it is given.
+fn within(
+    extent: &mut Option<Extent>,
     time: Duration,
-    until: Instant,
-    stop: &AtomicBool,
-) -> Result<Result<Extent, f64>, End> {
+    measure: &mut dyn FnMut(&Extent, Instant) -> Result<Speed, End>,
+) -> Result<Within, LoadError> {
     let questions = questions();
-    let least = Extent::ALL[Extent::ALL.len() - 1];
-    let prompt = least.prompt(&questions);
-    let (_, took) = one(loaded, &prompt, 1, false, Some(until), stop)?;
-    let read = took.as_secs_f64() / prompt.len() as f64;
-    let (mut seconds, mut tokens) = (0.0, 0);
-    for question in &questions[..2] {
-        let (usage, took) = one(loaded, question, SHORT_TOKENS, false, Some(until), stop)?;
-        seconds += answer_seconds(&usage, took);
-        tokens += usage.completion_tokens.saturating_sub(1);
+    let until = Instant::now() + time;
+    let mut done: Option<(Extent, Speed, Duration)> = None;
+    for asked in &Extent::ALL {
+        let begun = Instant::now();
+        let goes_on = match (&done, &*extent) {
+            (None, _) => true,
+            (Some((last, ..)), Some(set)) => last != set,
+            (Some((last, _, took)), None) => begun + asked.after(last, *took, &questions) <= until,
+        };
+        if !goes_on {
+            break;
+        }
+        match measure(asked, until) {
+            Ok(speed) => done = Some((*asked, speed, begun.elapsed())),
+            // A larger one that did not end: the smaller counts, unless the other model was
+            // measured by the larger.
+            Err(End::Late) if done.is_some() && extent.is_none() => break,
+            Err(End::Late) => {
+                let why = format!("it did not end in its {:.0} s", time.as_secs_f64());
+                return Ok(Within::TooSlow(why));
+            }
+            Err(End::Stopped) => return Ok(Within::Stopped),
+            Err(End::Failed(error)) => return Err(error),
+        }
     }
-    let write = seconds / f64::from(tokens.max(1));
-    Ok(Extent::within(&questions, read, write, 0.75 * time.as_secs_f64()))
+    let (last, speed, _) = done.expect("the smallest extent ended or the function returned");
+    *extent = Some(last);
+    Ok(Within::Speed(speed))
 }
 
 /// The seconds of an answer after its first token, of the `took` it took in all.
@@ -699,27 +685,53 @@ mod tests {
         assert!(texts.iter().all(|text| text.len() > 100), "{texts:?}");
     }
 
-    /// What a measurement in a given time asks: all of it where that fits, less on a slower
-    /// machine, and nothing where the least does not fit.
+    /// A measurement in a given time goes from the smallest extent to the largest that ends in
+    /// time, and the models it is compared with go through the same.
     #[test]
     fn a_measurement_asks_as_much_as_fits_its_time() {
         let questions = questions();
-        // The 35B on two cards: a token of a prompt (about three bytes) in 1 ms, of an answer in
-        // 20 ms.
-        let fits = |read: f64, write: f64| Extent::within(&questions, read / 3.0, write, 45.0);
-        assert_eq!(fits(0.001, 0.020), Ok(Extent::ALL[0]));
-        assert_eq!(fits(0.003, 0.050), Ok(Extent::ALL[1]));
-        assert_eq!(fits(0.010, 0.100), Ok(Extent::ALL[2]));
-        // Flash-Next with its experts on the drive, on Vulkan: 20 tokens a second read, 8 written.
-        let seconds = fits(0.050, 0.125).unwrap_err();
-        assert!((60.0..240.0).contains(&seconds), "{seconds}");
+        let [small, middle, whole] = Extent::ALL;
+        assert_eq!(whole, Extent::WHOLE);
         for extent in Extent::ALL {
             let answered = extent.answered(questions.len());
             assert_eq!(answered.len(), extent.texts, "{answered:?}");
-            assert!(answered.iter().filter(|at| **at >= 4).count() * 2 == extent.texts);
+            assert_eq!(answered.iter().filter(|at| **at >= 4).count() * 2, extent.texts);
             assert!(extent.shorts >= 2 && extent.texts >= 4, "enough for a bound of the mean");
         }
-        assert_eq!(Extent::WHOLE.answered(8), [0, 1, 2, 3, 4, 5, 6, 7]);
+        // Each asks more than the one before it, by both measures.
+        for (less, more) in [(small, middle), (middle, whole)] {
+            let (a, b) = (less.work(&questions), more.work(&questions));
+            assert!(a.0 < b.0 && a.1 < b.1, "{a:?} {b:?}");
+        }
+        // A machine that needs `each` for a token of the smallest, in a time of 1 s.
+        let run = |extent: &mut Option<Extent>, each: f64| {
+            let mut asked = Vec::new();
+            let mut measure = |of: &Extent, until: Instant| {
+                asked.push(*of);
+                let takes = Duration::from_secs_f64(each * f64::from(of.work(&questions).1));
+                let left = until.saturating_duration_since(Instant::now());
+                std::thread::sleep(takes.min(left));
+                if takes > left { Err(End::Late) } else { Ok(Speed::default()) }
+            };
+            let found = within(extent, Duration::from_secs(1), &mut measure).unwrap();
+            (matches!(found, Within::Speed(_)), asked)
+        };
+        // Fast: all of it. Slower: up to the middle one, as the whole would not end in time.
+        let mut extent = None;
+        assert_eq!(run(&mut extent, 1e-6), (true, vec![small, middle, whole]));
+        assert_eq!(extent, Some(whole));
+        let mut extent = None;
+        assert_eq!(run(&mut extent, 0.5e-3), (true, vec![small, middle]));
+        assert_eq!(extent, Some(middle));
+        // The model it is compared with is asked the same, also where it could do more.
+        assert_eq!(run(&mut extent, 1e-6), (true, vec![small, middle]));
+        assert_eq!(extent, Some(middle));
+        // One that does not end the same in its time is too slow, and so is one that does not
+        // end the smallest.
+        assert_eq!(run(&mut extent, 2.5e-3), (false, vec![small, middle]));
+        let mut extent = None;
+        assert_eq!(run(&mut extent, 12e-3), (false, vec![small]));
+        assert_eq!(extent, None);
     }
 
     #[test]

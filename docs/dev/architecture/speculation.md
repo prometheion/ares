@@ -647,11 +647,11 @@ page-locked host memory between them otherwise.
   setup. The drafter goes there where it is surely faster than both measurements beside the head
   (where it is not faster than the first there is no second); the later loads read the verdict.
   The measurement takes at most five minutes (`away::LIMIT`) and one load more: the first of the
-  three has 60 s, the others 90 s each. A small prompt and two short answers of the first load say
-  which of three extents fits (`acceptance::speed_within`, `Extent`: from all the texts of the MTP
-  block's verdict down to four answers of 32 tokens), and all three loads are asked the same.
-  Where not even the least fits, or a load does not end in its time, the drafter stays beside the
-  head, the log says so and names the option, and that verdict is kept. A
+  three has 60 s, the others 90 s each. The first goes from the smallest of three extents
+  (`acceptance::speed_within`, `Extent`: four answers of 32 tokens) to the largest (all the texts of
+  the MTP block's verdict) as far as what the one before took says that the next ends in time, and
+  the others go through the same. Where a load does not end in its time, the drafter stays beside
+  the head, the log says so and names the option, and that verdict is kept. A
   device of a GPU the model is on is not unused: Vulkan lists one card once for each driver that
   runs it (RADV and AMDVLK), under two numbers with the same `deviceUUID` and PCI address, and
   `with_draft_device` refuses it by its UUID as it refuses the model's own number.

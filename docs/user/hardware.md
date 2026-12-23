@@ -174,9 +174,9 @@ Where `--devices` leaves a card of the load's backend unused (on Vulkan a discre
 `--draft-device` is not given, the first load measures which is faster, the drafter beside the model
 or on that card (three loads: beside, there, beside again), keeps the verdict for these options in
 the models directory and loads the faster; the later loads read it. The measurement ends within five
-minutes and one more load. It asks each load as much as fits a minute, and a model too slow for that,
-such as one whose experts mostly come from the drive, keeps the drafter beside it: the log says so,
-and that verdict is kept too. `--draft-device CUDA1` or `--draft-device head` chooses by hand,
+minutes and one more load. It asks each load as much as the first one answers in a minute, and a
+model too slow for the least of that, such as one whose experts mostly come from the drive, keeps the
+drafter beside it: the log says so, and that verdict is kept too. `--draft-device CUDA1` or `--draft-device head` chooses by hand,
 without a measurement. Where the drafter's card has lost the room since
 (another program took it), the load puts the drafter beside the model, and the model is served. With
 the model on an RTX 4070 and the drafter on an RTX 3060, the 35B decoded 25 to 36 % faster and
