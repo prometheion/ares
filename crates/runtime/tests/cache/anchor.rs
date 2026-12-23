@@ -477,7 +477,11 @@ fn short_requests_between_the_turns_of_a_long_conversation_leave_it_its_place() 
         [(true, 1, 3), (true, 2, 2), (true, 4, 1), (true, 4, 3), (false, 2, 2), (false, 4, 3)]
     {
         for room in [0, 3, 6] {
-            for (len, reply) in [(40, 10), (150, 10), (150, 150)] {
+            for (len, reply) in [(40, 10), (150, 150), (400, 60)] {
+                // Three at once of a fifth of its length each are worth more than it, once.
+                if len * sides as usize > 800 {
+                    continue;
+                }
                 let ram = PinnedRam::new(4 << 20);
                 ram.want_experts(
                     if room == 0 { 1 << 40 } else { (4 << 20) - room * CHECKPOINT },

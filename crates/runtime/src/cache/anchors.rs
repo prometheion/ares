@@ -19,7 +19,8 @@
 //! prompt's end is a plain one. The cache remembers the conversations of the
 //! last requests ([`CONVERSATIONS`]), each from the start of its request on.
 //! When the anchor of one has gone, the checkpoint before it is where the
-//! conversation goes on, and takes the anchor's part.
+//! conversation goes on, and takes the anchor's part; when there is none, the
+//! last one of the reply does.
 //!
 //! What goes for room is the checkpoint that is likely to spare the next
 //! requests the fewest rows ([`Cache::next_to_go`]). Its worth is
@@ -349,19 +350,21 @@ impl Cache {
     }
 
     /// The conversations as they go on from the checkpoints there are: the anchor that has gone
-    /// hands its part to the one before it.
-    fn turns_now(&self, ranks: &[CheckpointRank]) -> Vec<Turn> {
+    /// hands its part to the one before it, or else to the last one after it. Not to one after it
+    /// for the request `by` whose checkpoint comes in: that one goes on in its reply.
+    fn turns_now(&self, ranks: &[CheckpointRank], by: Option<Owner>) -> Vec<Turn> {
         let there = |at: ChainHash| ranks.iter().any(|rank| rank.hash == at);
-        let before = |turn: &Turn| {
+        let next = |turn: &Turn| {
             (ranks.iter())
-                .filter(|rank| rank.by == Some(turn.owner) && rank.position < turn.prompt_len)
-                .max_by_key(|rank| rank.position)
+                .filter(|rank| rank.by == Some(turn.owner))
+                .filter(|rank| rank.position < turn.prompt_len || by != Some(turn.owner))
+                .max_by_key(|rank| (rank.position < turn.prompt_len, rank.position))
                 .map(|rank| rank.hash)
         };
         (self.anchors.turns.iter())
             .map(|turn| match turn.at.is_none_or(there) {
                 true => *turn,
-                false => Turn { at: before(turn), ..*turn },
+                false => Turn { at: next(turn), ..*turn },
             })
             .collect()
     }
@@ -372,12 +375,12 @@ impl Cache {
             return None;
         }
         let ranks = self.index.checkpoint_ranks(&self.policy);
-        let turns = self.turns_now(&ranks);
         let resumed = self.resumed.map(|(_, hash)| hash);
         let new = match why {
             For::New(new) => Some(new),
             For::Floor | For::Trim | For::Free => None,
         };
+        let turns = self.turns_now(&ranks, new.map(|new| new.by));
         // The conversation it is for; for no one's, the one used last.
         let newest =
             new.and_then(|new| turns.iter().find(|turn| turn.owner == new.by)).or(turns.last());

@@ -136,7 +136,8 @@ checkpoint along.
 ranking alone gives an anchor up first: it lies closest after another checkpoint. So the cache
 remembers the conversations of the last eight requests (or as many as there are slots), and of each
 its anchor, from the request's start on: until it is taken, and where the prompt goes on for less than
-a page, that is the checkpoint the request resumed from; when it has gone, the checkpoint before it.
+a page, that is the checkpoint the request resumed from; when it has gone, the checkpoint before it, or else
+the last one of the reply.
 What goes is the checkpoint with the least of
 
 > rows a prompt replays more without it × length of the text up to it × share ÷ (1 + n)²
@@ -173,7 +174,7 @@ What that comes to where the cache is at its floor and without `--cache`:
   the end of the same text replays the rows since the checkpoint before its last message.
 - Conversations asked at the same time keep an anchor each, as far as the places go.
 - Short requests beside a long conversation (a title, a summary, several at once) do not cost it its
-  place. Until review 2 of #491 the anchors of running requests outlasted all others, and two such
+  place while they are much shorter than it. Until review 2 of #491 the anchors of running requests outlasted all others, and two such
   requests between the turns made every turn replay the whole conversation. A long conversation that
   never comes back makes way for a short one after a few turns.
 - Of conversations that take turns, as many go on from their anchors as there are places left; the

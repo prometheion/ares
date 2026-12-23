@@ -287,45 +287,64 @@ without `adopt` the page depth is 1 instead of 3 and the checkpoint saves 0 rows
 
 `crates/runtime/tests/cache/histories.rs` on the testing executor (no GPU; pages of 16 cells, a
 checkpoint every 128, contexts of 4096), seeds 0 to 11 999, each played on both ways of reading a
-prompt: main at 991ecc4a against the branch of #491. Rows replayed, over the plays both builds ended;
+prompt: main at 8135fbd9 against the branch of #491. Rows replayed, over the plays both builds ended;
 the counts do not depend on the load of the machine, but for when a drive has written and read.
 
 | Kind of history | No drive, floor of two places: main | branch | No drive, more room: main | branch | With a drive: main | branch |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| One conversation, replies sent back whole | 91 201 | 88 954 (-2 %) | 101 838 | 102 888 (+1 %) | 45 150 | 9 168 (-80 %) |
-| One conversation, replies trimmed or changed | 1 135 507 | 419 563 (-63 %) | 624 600 | 388 696 (-38 %) | 78 887 | 56 220 (-29 %) |
-| Another last message | 726 621 | 605 757 (-17 %) | 417 863 | 386 979 (-7 %) | 85 557 | 98 228 (+15 %) |
-| Conversations that take turns | 2 450 883 | 2 451 018 (0 %) | 1 270 989 | 1 088 791 (-14 %) | 86 269 | 103 477 (+20 %) |
-| Conversations side by side | 11 533 145 | 8 684 225 (-25 %) | 5 935 637 | 4 863 644 (-18 %) | 267 881 | 304 148 (+14 %) |
-| One system prompt | 2 739 132 | 2 674 471 (-2 %) | 1 673 358 | 1 461 620 (-13 %) | 118 315 | 158 612 (+34 %) |
-| Cancelled requests | 1 788 444 | 1 749 344 (-2 %) | 1 145 047 | 1 065 593 (-7 %) | 118 976 | 123 980 (+4 %) |
-| All of it | 3 230 497 | 2 763 476 (-14 %) | 1 668 141 | 1 451 517 (-13 %) | 140 806 | 164 031 (+16 %) |
-| Sum | 23 695 430 | 19 436 808 (-18 %) | 12 837 473 | 10 809 728 (-16 %) | 941 841 | 1 017 864 (+8 %) |
+| One conversation, replies sent back whole | 91 201 | 54 764 (-40 %) | 102 917 | 95 492 (-7 %) | 44 984 | 456 (-99 %) |
+| One conversation, replies trimmed or changed | 1 135 507 | 574 036 (-49 %) | 625 803 | 409 838 (-35 %) | 78 343 | 60 662 (-23 %) |
+| Another last message | 726 621 | 512 664 (-29 %) | 417 863 | 315 432 (-25 %) | 83 722 | 88 835 (+6 %) |
+| Conversations that take turns | 2 450 883 | 2 169 787 (-11 %) | 1 270 006 | 1 004 039 (-21 %) | 85 653 | 60 926 (-29 %) |
+| Conversations side by side | 11 524 569 | 8 320 041 (-28 %) | 5 935 463 | 4 563 152 (-23 %) | 268 642 | 235 237 (-12 %) |
+| One system prompt | 2 738 917 | 2 770 800 (+1 %) | 1 673 962 | 1 493 719 (-11 %) | 119 774 | 125 620 (+5 %) |
+| Cancelled requests | 1 779 552 | 1 582 960 (-11 %) | 1 145 635 | 987 538 (-14 %) | 118 142 | 112 297 (-5 %) |
+| All of it | 3 213 983 | 2 540 809 (-21 %) | 1 664 659 | 1 381 658 (-17 %) | 138 698 | 145 310 (+5 %) |
+| Sum | 23 661 233 | 18 525 861 (-22 %) | 12 836 308 | 10 250 868 (-20 %) | 937 958 | 829 343 (-12 %) |
 
-- With a drive the branch read 45 906 runs and checkpoints back where main read 77 152 (-41 %), and
-  wrote 340 028 checkpoints where main wrote 373 693 (-9 %).
-- 337 of main's 24 000 plays did not end or ended a reply too soon, all with a drive; none of the
-  branch's.
-- The shares were chosen on seeds below 4000. On 8000 to 11 999 alone the sums are -19 %, -15 % and
-  +11 %.
+- With a drive the branch read 45 315 runs and checkpoints back where main read 83 076 (-45 %), and
+  wrote 345 454 checkpoints where main wrote 373 765 (-8 %).
+- About 340 of main's 24 000 plays did not end within 6 s or ended a reply too soon, all with a drive;
+  none of the branch's.
+- The weights were chosen on seeds 0 to 1999 and checked on 2000 to 3999. On 4000 to 11 999 alone the
+  sums are -22 %, -20 % and -12 %.
 
-**An agent's turns** (the same executor and floor, no drive; a system prompt of 300 tokens, 12 turns, 12
-seeds a line, a temporary test). Rows replayed a turn, in wide steps that save inside their rows / in
-steps cut at the checkpoints:
+What a checkpoint is worth was tried in other ways on seeds 0 to 1999 (rows replayed against main: no
+drive at the floor / no drive with more room / with a drive):
+
+| | |
+| --- | ---: |
+| the first version: rows and shares only, the anchors of running requests last of all | -18 / -16 / +8 % |
+| the same without the rank of running requests | -19 / -18 / +2 % |
+| times the length of the text | -21 / -19 / +1 % |
+| all remembered conversations alike, divided by (1 + n)², an anchor that has gone hands its part on, the anchor of an agent's turn gives way to its end | -21 / -21 / +1 % |
+| the same, and a waiting request asks the drive eight times in all instead of three times after each start or end of another | -21 / -21 / -13 % |
+
+**An agent's turns** (the same executor and floor, no drive; a system prompt of 300 tokens, up to 12
+turns, 12 seeds a line, a temporary test). Rows replayed a turn, in wide steps that save inside their
+rows / in steps cut at the checkpoints:
 
 | Replies come back | New messages | Replies | main | branch |
 | --- | --- | --- | ---: | ---: |
-| whole | 40 to 200 | 6 to 25 | 17.7 / 18.6 | 18.1 / 22.7 |
-| whole | 4 to 40 | 6 to 60 | 15.2 / 16.5 | 2.0 / 6.9 |
-| whole | 20 to 100 | 30 to 120 | 14.8 / 16.3 | 2.3 / 4.1 |
-| one in five changed | 40 to 200 | 6 to 25 | 17.6 / 18.1 | 16.2 / 18.1 |
-| one in five changed | 4 to 40 | 6 to 60 | 20.7 / 27.1 | 12.7 / 16.8 |
-| one in five changed | 20 to 100 | 30 to 120 | 24.6 / 30.9 | 13.6 / 13.4 |
+| whole | 40 to 200 | 6 to 25 | 16.8 / 10.9 | 13.4 / 11.5 |
+| whole | 4 to 40 | 6 to 60 | 14.9 / 12.9 | 0.0 / 0.1 |
+| whole | 20 to 100 | 30 to 120 | 14.5 / 14.5 | 0.0 / 0.0 |
+| whole | 200 to 800 | 20 to 80 | 12.5 / 12.2 | 33.0 / 31.4 |
+| one in five changed | 40 to 200 | 6 to 25 | 19.6 / 13.0 | 15.4 / 9.5 |
+| one in five changed | 4 to 40 | 6 to 60 | 18.0 / 16.3 | 8.5 / 8.6 |
+| one in five changed | 20 to 100 | 30 to 120 | 28.1 / 28.2 | 21.6 / 23.4 |
+| one in five changed | 200 to 800 | 20 to 80 | 70.3 / 70.4 | 33.4 / 29.3 |
 
-A reply that is short beside the new message is replayed, as the anchor then spares more than twice as
-many rows as the state at the end. A share of 32 in place of 16 for that state brings the first line to
-13.0 / 17.6, and conversations that take turns at the floor from 2 % fewer rows than main to 6 % more
-(seeds 8000 to 9999); shares below 8 for the anchor lose it to the conversation beside it.
+A reply that is sent back whole after a much longer message is replayed (the fourth line), as the
+anchor then spares more than four times as many rows as the state at the end. A share of 2 in place of
+4 for the anchor there replays less after whole replies and more after changed ones.
+
+**Side requests** (the same executor; a conversation of 2000 tokens with replies of 20, and one to three
+requests of 40 to 400 tokens at once between its turns, 1 to 4 slots, room for two to four checkpoints).
+Rows replayed in the first turn after them and in each later one: main 35 to 355 or 995 and 3, the first
+version of #491 2019 to 2339 at every turn, now 227 and at most 35. A conversation of 300 to 700 tokens
+with side requests, after one of 3000 that never comes back: main replays all of it at every turn, the
+branch for the first two to four turns.
 
 **Flash-Next** (IQ2_XS, RTX 4070 and RTX 3060, `--ram 14G`, no `--cache`, load 13 on 16 cores, one run):
 a prompt of 20 712 tokens took 29.3 s to the first token, the same text with another question 1.54 s (88
