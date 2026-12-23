@@ -577,22 +577,6 @@ than 9 positions gets the former where the block's 15 had the latter, and its sh
 chances) differ in the fourth digit (the test allows a percent). The pass costs what its windows
 take: the load's price of the drafter by drafts follows it.
 
-**Fewer launches in a pass.** A layer of a pass is about 33 launches, most of them a few
-microseconds long with half a microsecond between them. Four of them are fused without changing a
-bit. The f16 activations of a product are prepared once for the products that read the same rows
-(q, k and v; gate and up), where each prepared them itself (`Drafter::products`). The residual and
-the attention's or the feed-forward's output are added by `add_to_f32` into a buffer of its own,
-where a copy and an in-place add ran, twice a layer. The heads of q and of k are normed and turned
-by one launch (`ares_dflash_head_norm_rope_qk`; the head's code is shared with the launch of one
-tensor, which the inject still uses). The final norm of every sequence's rows is one launch
-(`ares_dflash_final_norm`: the code of `ares_rms_norm_f32` over the rows a block's positions take,
-which a test holds to the main kernel's bits), where it was a launch for each sequence. A layer
-takes 27 launches, 30 fewer in the five layers of a pass. `the_heads_of_q_and_k_turn_in_one_launch_as_each_alone`
-and `the_final_norm_is_the_norm_of_each_row_it_takes` (`crates/cuda/tests/dflash.rs`) hold the two
-new kernels to the launches they replace, bit for bit; the pass's other parts are the same
-launches as before. On Vulkan the drafter's kernels are not built, so the two new methods of
-`DflashKernels` are stubs there like the others.
-
 **Memory**, on the drafter's device, in its ledger before the pool is sized: the weights in the device layout
 where their type has one (the file's bytes, rows rounded up to 16) and as the kept file stores
 them otherwise; the ring (5 layers x 2064 cells x 8 heads x 128 x K and V in f16 = 42 MiB per

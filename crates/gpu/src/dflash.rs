@@ -51,33 +51,6 @@ pub trait DflashKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         eps: f32,
         rows: u32,
     ) -> Result<()>;
-    unsafe fn head_norm_rope_qk(
-        &self,
-        stream: &B::Stream,
-        q: DevicePtr,
-        q_norm: Option<DevicePtr>,
-        q_heads: u32,
-        k: DevicePtr,
-        k_norm: Option<DevicePtr>,
-        k_heads: u32,
-        dim: u32,
-        positions: DevicePtr,
-        base: f32,
-        eps: f32,
-        rows: u32,
-    ) -> Result<()>;
-    unsafe fn final_norm(
-        &self,
-        stream: &B::Stream,
-        x: DevicePtr,
-        weight: DevicePtr,
-        y: DevicePtr,
-        n: u32,
-        block: u32,
-        positions: u32,
-        sequences: u32,
-        eps: f32,
-    ) -> Result<()>;
     unsafe fn ring_write(
         &self,
         stream: &B::Stream,

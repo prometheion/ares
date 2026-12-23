@@ -719,87 +719,23 @@ impl<B: Gpu> Drafter<B> {
         rows: u32,
         y: DevicePtr,
     ) -> Result<(), ModelError> {
+        let w = self.weight(m.at);
         if m.layout == WeightLayout::File {
-            let w = self.weight(m.at);
             return self.product_at(kernels, stream, m.ty, m.range, w, m.n_in, m.n_out, x, rows, y);
         }
-        self.prepare(kernels, stream, x, m.n_in, rows)?;
-        self.product_prepared(kernels, stream, m, rows, y)
-    }
-
-    /// The products `ys[i] = ms[i] x` of several matrices over the same `rows` rows at `x`: the
-    /// bits of each [`Drafter::product`], with the f16 activations prepared once when every
-    /// matrix is in the device layout and reads rows of the same width.
-    fn products(
-        &self,
-        kernels: &B::Kernels,
-        stream: &B::Stream,
-        ms: &[&DMat],
-        x: DevicePtr,
-        rows: u32,
-        ys: &[DevicePtr],
-    ) -> Result<(), ModelError> {
-        debug_assert_eq!(ms.len(), ys.len());
-        let shared = ms.iter().all(|m| m.layout != WeightLayout::File && m.n_in == ms[0].n_in);
-        if !shared {
-            for (m, &y) in ms.iter().zip(ys) {
-                self.product(kernels, stream, m, x, rows, y)?;
-            }
-            return Ok(());
-        }
-        self.prepare(kernels, stream, x, ms[0].n_in, rows)?;
-        for (m, &y) in ms.iter().zip(ys) {
-            self.product_prepared(kernels, stream, m, rows, y)?;
-        }
-        Ok(())
-    }
-
-    /// The f16 activations of `rows` rows of `n_in` f32 at `x`, in the scratch the products of
-    /// matrices in the device layout read.
-    fn prepare(
-        &self,
-        kernels: &B::Kernels,
-        stream: &B::Stream,
-        x: DevicePtr,
-        n_in: u32,
-        rows: u32,
-    ) -> Result<(), ModelError> {
-        // SAFETY: `x` holds `rows` rows of `n_in` f32, the activations' scratch the bytes of the
-        // widest input at the most rows.
+        let act = self.at(self.s.act);
+        // SAFETY: `x` holds `rows` rows of `n_in` f32 and `y` of `n_out`, the activations' scratch
+        // the bytes of the widest input at the most rows; the matrix is in the arena in its
+        // device layout (`open`).
         unsafe {
-            kernels.prepare_activations(
-                stream,
-                ActivationForm::F16,
-                x,
-                self.at(self.s.act),
-                n_in,
-                rows,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// `y = m x` of a matrix in the device layout for the activations [`Drafter::prepare`] made
-    /// of `rows` rows of `m.n_in` values.
-    fn product_prepared(
-        &self,
-        kernels: &B::Kernels,
-        stream: &B::Stream,
-        m: &DMat,
-        rows: u32,
-        y: DevicePtr,
-    ) -> Result<(), ModelError> {
-        debug_assert!(m.layout != WeightLayout::File);
-        // SAFETY: `y` holds `rows` rows of `n_out`; the matrix is in the arena in its device
-        // layout (`open`) and the activations in the scratch were prepared for `n_in`.
-        unsafe {
+            kernels.prepare_activations(stream, ActivationForm::F16, x, act, m.n_in, rows)?;
             kernels.product(
                 stream,
                 m.ty,
                 WeightLayout::Device,
                 Precision::Exact,
-                self.weight(m.at),
-                self.at(self.s.act),
+                w,
+                act,
                 y,
                 m.n_in,
                 m.n_out,
@@ -1301,7 +1237,7 @@ impl<B: Gpu> Drafter<B> {
         for l in 0..self.layers_run {
             self.pass_layer(kernels, stream, l, n)?;
         }
-        self.pass_norm(stream, n)
+        self.pass_norm(kernels, stream, n)
     }
 
     /// Writes the records of a pass of `seqs` on the host: the positions of
@@ -1415,20 +1351,31 @@ impl<B: Gpu> Drafter<B> {
             self.product(kernels, stream, &layer.attn_conv_proj, xn, rows, dynamic)?;
             let base = self.weight(layer.attn_conv_base);
             self.kernels.conv(stream, xn, dynamic, base, xc, d, group, kernel, 0, b, rows)?;
-            self.products(kernels, stream, &[&layer.q, &layer.k, &layer.v], xc, rows, &[q, k, v])?;
+            self.product(kernels, stream, &layer.q, xc, rows, q)?;
+            self.product(kernels, stream, &layer.k, xc, rows, k)?;
+            self.product(kernels, stream, &layer.v, xc, rows, v)?;
+            let (hd, base_r) = (c.head_dim as u32, c.rope_base);
             let qn = Some(self.weight(layer.q_norm));
             let kn = Some(self.weight(layer.k_norm));
-            self.kernels.head_norm_rope_qk(
+            self.kernels.head_norm_rope(
                 stream,
                 q,
                 qn,
                 c.n_head as u32,
+                hd,
+                positions,
+                base_r,
+                c.eps,
+                rows,
+            )?;
+            self.kernels.head_norm_rope(
+                stream,
                 k,
                 kn,
                 c.n_head_kv as u32,
-                c.head_dim as u32,
+                hd,
                 positions,
-                c.rope_base,
+                base_r,
                 c.eps,
                 rows,
             )?;
@@ -1452,7 +1399,8 @@ impl<B: Gpu> Drafter<B> {
             self.product(kernels, stream, &layer.out, o, rows, xn)?;
             self.kernels.conv(stream, xn, dynamic, base, a, d, group, kernel, 1, b, rows)?;
             // The feed-forward part reads x + attention.
-            kernels.add_to_f32(stream, ffn_in, x, a, rows * d)?;
+            stream.copy(ffn_in, x, rows as usize * d as usize * 4)?;
+            kernels.add_f32(stream, ffn_in, a, rows * d)?;
             kernels.rms_norm_f32(
                 stream,
                 ffn_in,
@@ -1465,12 +1413,14 @@ impl<B: Gpu> Drafter<B> {
             self.product(kernels, stream, &layer.ffn_conv_proj, xn, rows, dynamic)?;
             let fbase = self.weight(layer.ffn_conv_base);
             self.kernels.conv(stream, xn, dynamic, fbase, xc, d, group, kernel, 0, b, rows)?;
-            self.products(kernels, stream, &[&layer.gate, &layer.up], xc, rows, &[g1, g2])?;
+            self.product(kernels, stream, &layer.gate, xc, rows, g1)?;
+            self.product(kernels, stream, &layer.up, xc, rows, g2)?;
             let ff = c.n_ff as u32;
             self.kernels.swiglu(stream, g1, g2, g1, rows * ff)?;
             self.product(kernels, stream, &layer.down, g1, rows, xn)?;
             self.kernels.conv(stream, xn, dynamic, fbase, a, d, group, kernel, 1, b, rows)?;
-            kernels.add_to_f32(stream, x, ffn_in, a, rows * d)?;
+            stream.copy(x, ffn_in, rows as usize * d as usize * 4)?;
+            kernels.add_f32(stream, x, a, rows * d)?;
         }
         Ok(())
     }
@@ -1478,26 +1428,33 @@ impl<B: Gpu> Drafter<B> {
     /// The final norm of a pass of `n` sequences, of the rows that make drafts:
     /// rows 1 ..= `positions` of each block, gathered. Returns where they are and
     /// how many.
-    fn pass_norm(&self, stream: &B::Stream, n: u32) -> Result<(DevicePtr, u32), ModelError> {
+    fn pass_norm(
+        &self,
+        kernels: &B::Kernels,
+        stream: &B::Stream,
+        n: u32,
+    ) -> Result<(DevicePtr, u32), ModelError> {
         let c = &self.c;
         let (b, d) = (c.block as u32, c.n_embd as u32);
         let (s, x) = (self.s, self.at(self.s.x));
         let drafted = self.positions;
         let h = self.at(s.h);
-        // SAFETY: `x` holds the rows of every block of the pass, `h` `drafted` rows per
-        // sequence; the arena holds the weights.
-        unsafe {
-            self.kernels.final_norm(
-                stream,
-                x,
-                self.weight(self.w.output_norm),
-                h,
-                d,
-                b,
-                drafted,
-                n,
-                c.eps,
-            )?;
+        for i in 0..n {
+            // SAFETY: `x` holds the rows of every block of the pass, `h` `drafted` rows
+            // per sequence; the arena holds the weights.
+            unsafe {
+                let src = x.offset((u64::from(i) * u64::from(b) + 1) * u64::from(d) * 4);
+                let dst = h.offset(u64::from(i) * u64::from(drafted) * u64::from(d) * 4);
+                kernels.rms_norm_f32(
+                    stream,
+                    src,
+                    self.weight(self.w.output_norm),
+                    dst,
+                    d,
+                    drafted,
+                    c.eps,
+                )?;
+            }
         }
         Ok((h, n * drafted))
     }

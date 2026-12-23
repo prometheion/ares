@@ -169,8 +169,6 @@ pub struct DflashKernels {
     tap: Function,
     conv: Function,
     head_norm_rope: Function,
-    head_norm_rope_qk: Function,
-    final_norm: Function,
     ring_write: Function,
     attend_part: Function,
     attend_merge: Function,
@@ -196,8 +194,6 @@ impl DflashKernels {
             tap: module.function("ares_dflash_tap")?,
             conv: module.function("ares_dflash_conv")?,
             head_norm_rope: module.function("ares_dflash_head_norm_rope")?,
-            head_norm_rope_qk: module.function("ares_dflash_head_norm_rope_qk")?,
-            final_norm: module.function("ares_dflash_final_norm")?,
             ring_write: module.function("ares_dflash_ring_write")?,
             attend_part,
             attend_merge: module.function("ares_dflash_attend_merge")?,
@@ -322,90 +318,6 @@ impl DflashKernels {
             .u32(u32::from(norm.is_some()));
         // SAFETY: as documented.
         unsafe { self.head_norm_rope.launch(stream, [heads, rows, 1], [dim / 2, 1, 1], 0, args) }
-    }
-
-    /// [`DflashKernels::head_norm_rope`] of the heads of `q` (`q_heads` in each of its rows, norm
-    /// weights `q_norm`) and of `k` (`k_heads`, `k_norm`) in one launch, each head as it would be
-    /// alone: the same bits. A norm of `None` is no norm of that tensor's heads.
-    ///
-    /// # Safety
-    ///
-    /// `q` holds `rows * q_heads * dim` f32, `k` `rows * k_heads * dim`, `positions` `rows` u32,
-    /// each norm `dim` f32; `q` and `k` overlap nothing.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn head_norm_rope_qk(
-        &self,
-        stream: &Stream,
-        q: DevicePtr,
-        q_norm: Option<DevicePtr>,
-        q_heads: u32,
-        k: DevicePtr,
-        k_norm: Option<DevicePtr>,
-        k_heads: u32,
-        dim: u32,
-        positions: DevicePtr,
-        base: f32,
-        eps: f32,
-        rows: u32,
-    ) -> Result<()> {
-        if !dim.is_multiple_of(64) || dim > 512 {
-            return Err(invalid("dflash heads", format!("heads of {dim} values")));
-        }
-        if rows == 0 {
-            return Ok(());
-        }
-        let args = Args::new()
-            .ptr(q)
-            .ptr(q_norm.unwrap_or(DevicePtr::NULL))
-            .u32(q_heads)
-            .ptr(k)
-            .ptr(k_norm.unwrap_or(DevicePtr::NULL))
-            .u32(k_heads)
-            .u32(dim)
-            .ptr(positions)
-            .f32(base)
-            .f32(eps);
-        let grid = [q_heads + k_heads, rows, 1];
-        // SAFETY: as documented.
-        unsafe { self.head_norm_rope_qk.launch(stream, grid, [dim / 2, 1, 1], 0, args) }
-    }
-
-    /// The final norm of a pass: rows `1 ..= positions` of each of `sequences` blocks of `block`
-    /// rows of `n` values at `x` (`y = x / sqrt(mean(x^2) + eps) * weight`), one after the other
-    /// into `y`, as `Kernels::rms_norm_f32` norms each (the same bits), in one launch. `weight`
-    /// holds `n` values or is [`DevicePtr::NULL`].
-    ///
-    /// # Safety
-    ///
-    /// `x` holds `sequences * block` rows, `y` `sequences * positions` rows, `weight` `n` f32;
-    /// `positions < block`.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn final_norm(
-        &self,
-        stream: &Stream,
-        x: DevicePtr,
-        weight: DevicePtr,
-        y: DevicePtr,
-        n: u32,
-        block: u32,
-        positions: u32,
-        sequences: u32,
-        eps: f32,
-    ) -> Result<()> {
-        if positions == 0 || positions >= block {
-            return Err(invalid(
-                "dflash final norm",
-                format!("{positions} positions in a block of {block} rows"),
-            ));
-        }
-        if n == 0 || sequences == 0 {
-            return Ok(());
-        }
-        let args = Args::new().ptr(x).ptr(weight).ptr(y).u32(n).u32(block).u32(positions).f32(eps);
-        // SAFETY: as documented.
-        unsafe {
-            self.final_norm.launch(stream, [sequences * positions, 1, 1], [THREADS, 1, 1], 0, args)
-        }
     }
 
     /// Writes rows of keys and values (`kv` f32 each) into `ring` at layer

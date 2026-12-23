@@ -1720,50 +1720,6 @@ impl crate::DflashKernels<Cuda> for ares_cuda::DflashKernels {
         }?)
     }
 
-    unsafe fn head_norm_rope_qk(
-        &self,
-        stream: &Stream,
-        q: DevicePtr,
-        q_norm: Option<DevicePtr>,
-        q_heads: u32,
-        k: DevicePtr,
-        k_norm: Option<DevicePtr>,
-        k_heads: u32,
-        dim: u32,
-        positions: DevicePtr,
-        base: f32,
-        eps: f32,
-        rows: u32,
-    ) -> Result<()> {
-        // SAFETY: as above.
-        Ok(unsafe {
-            ares_cuda::DflashKernels::head_norm_rope_qk(
-                self, stream, q, q_norm, q_heads, k, k_norm, k_heads, dim, positions, base, eps,
-                rows,
-            )
-        }?)
-    }
-
-    unsafe fn final_norm(
-        &self,
-        stream: &Stream,
-        x: DevicePtr,
-        weight: DevicePtr,
-        y: DevicePtr,
-        n: u32,
-        block: u32,
-        positions: u32,
-        sequences: u32,
-        eps: f32,
-    ) -> Result<()> {
-        // SAFETY: as above.
-        Ok(unsafe {
-            ares_cuda::DflashKernels::final_norm(
-                self, stream, x, weight, y, n, block, positions, sequences, eps,
-            )
-        }?)
-    }
-
     unsafe fn ring_write(
         &self,
         stream: &Stream,

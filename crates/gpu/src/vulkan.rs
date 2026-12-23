@@ -3060,39 +3060,6 @@ impl crate::DflashKernels<Vulkan> for NoDflash {
         match *self {}
     }
 
-    unsafe fn head_norm_rope_qk(
-        &self,
-        _: &Stream,
-        _: DevicePtr,
-        _: Option<DevicePtr>,
-        _: u32,
-        _: DevicePtr,
-        _: Option<DevicePtr>,
-        _: u32,
-        _: u32,
-        _: DevicePtr,
-        _: f32,
-        _: f32,
-        _: u32,
-    ) -> Result<()> {
-        match *self {}
-    }
-
-    unsafe fn final_norm(
-        &self,
-        _: &Stream,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: f32,
-    ) -> Result<()> {
-        match *self {}
-    }
-
     unsafe fn ring_write(
         &self,
         _: &Stream,
