@@ -712,3 +712,50 @@ fn a_folder_that_is_no_store_is_left_alone() {
     );
     assert!(hex.join("photo.raw").exists(), "opening the store deleted {hex:?}");
 }
+
+/// A store whose removal stops half way stays a store, so that the next open counts what is
+/// left and removes it. A file system lists the newest file first, or last: what cannot be
+/// removed is made before the lock file and after it.
+#[test]
+fn a_store_that_was_removed_in_part_goes_at_the_next_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let config = Config { max_bytes: 3 * RECORD, segment_bytes: 3 * RECORD };
+    let tokens: Vec<u64> = (0..24).collect();
+    for before in [true, false] {
+        let dir = TempDir::new("removed-in-part");
+        let old_dir = dir.0.join(fingerprint("old").hex());
+        let stuck = old_dir.join("stuck");
+        let make_stuck = || {
+            std::fs::create_dir_all(&stuck).unwrap();
+            std::fs::write(stuck.join("file"), b"stays").unwrap();
+            allow(&stuck, 0o555);
+        };
+        if before {
+            make_stuck();
+        }
+        let large = Config { max_bytes: 12 * RECORD, ..config };
+        let mut old = PageStore::open(&dir.0, fingerprint("old"), large).unwrap();
+        put_conversation(&mut old, &tokens);
+        drop(old);
+        if !before {
+            make_stuck();
+        }
+
+        drop(PageStore::open(&dir.0, fingerprint("new"), config).unwrap());
+        if !stuck.exists() {
+            // Root may remove everything, so nothing stopped half way.
+            continue;
+        }
+        let locked = old_dir.join("LOCK").exists();
+        allow(&stuck, 0o755);
+        assert!(locked, "the rest of the store is not known as one (stuck first: {before})");
+        assert!(segments(&old_dir, "pages").is_empty(), "what can go has gone");
+
+        let nothing = Config { max_bytes: 0, ..config };
+        drop(PageStore::open(&dir.0, fingerprint("new"), nothing).unwrap());
+        assert!(!old_dir.exists(), "the next open removes the rest (stuck first: {before})");
+    }
+}

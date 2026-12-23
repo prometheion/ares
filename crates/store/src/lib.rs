@@ -676,6 +676,29 @@ fn is_store(path: &Path) -> bool {
     named && path.join("LOCK").is_file()
 }
 
+/// Removes the store at `path`, its lock file last: a removal that stops half
+/// way leaves what [`is_store`] still knows, so the next open counts the rest
+/// and removes it. What cannot be removed keeps nothing else from going.
+fn remove_store(path: &Path) -> io::Result<()> {
+    let lock = path.join("LOCK");
+    let mut whole = Ok(());
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path == lock {
+            continue;
+        }
+        let removed = match entry.file_type()?.is_dir() {
+            true => fs::remove_dir_all(&path),
+            false => fs::remove_file(&path),
+        };
+        whole = whole.and(removed);
+    }
+    whole?;
+    fs::remove_file(&lock)?;
+    fs::remove_dir(path)
+}
+
 /// The place of a record that is being written. Dropping it without
 /// [`PageStore::commit`] leaves nothing behind that a reader could find.
 #[derive(Debug)]
@@ -842,7 +865,7 @@ impl Chores {
                     let in_use = File::open(path.join("LOCK"))
                         .is_ok_and(|lock| matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
                     if !in_use {
-                        let _ = fs::remove_dir_all(&path);
+                        let _ = remove_store(&path);
                     }
                 }
             }
