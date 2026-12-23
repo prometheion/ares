@@ -27,8 +27,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - #491: a turn that parts at the end of a long prompt sometimes reads all of it again (in work);
   - #500: some loads of the 27B draft poorly for as long as the server runs (in work);
   - #501 with #483: the prompt cache keeps every agent's conversation where that spares more than the experts it displaces, not only the last one;
-  - #482: with `--cache` on a slow drive the running requests wait for it, and several agents get about a third less done (in work);
-  - #496: Muse Glimmer keeps the whole context for its sliding-window layers with K and V in q7 to q4; the format must change nothing but the format.
+  - #496: Muse Glimmer keeps the whole context for its sliding-window layers with K and V in q7 to q4; the format must change nothing but the format (in work).
 - **SSD streaming:** the 35B at Q8 and Flash-Next at Q4 on 32 GB of RAM and 12 GB of VRAM, at Strata's speed with much less RAM:
   - #194 and #93: a turn of an agent reads less from the drive (about 11 GiB a turn on the 35B at Q8 today), and what it still reads comes ahead of its use, within the drive's budget.
 - **Speed:**
