@@ -271,6 +271,9 @@ pub struct PartReport {
     /// Whether the fused reads of the part's stream mixers take one launch or two, per shape,
     /// measured on the device.
     pub mixer_reads: Vec<(ares_gpu::MixerReadShape, ares_gpu::ReadChoice)>,
+    /// What the DFlash drafter's load measured for the device layout, on the part that drives
+    /// the drafter: on the drafter's own device when it has one ([`super::AwayReport`]).
+    pub dflash: Option<crate::dflash::LayoutLoad>,
     /// What the device's ledger holds when the part is open, by name: what the
     /// plan's estimate is checked against.
     pub ledger: Vec<(String, u64)>,
@@ -309,6 +312,7 @@ impl PartReport {
             paths: part.prefill_paths(),
             experts: part.expert_choices(),
             mixer_reads: part.mixer_read_choices(),
+            dflash: part.dflash().map(|d| d.layouts().clone()),
             ledger: ledger.entries().map(|(name, bytes)| (name.to_owned(), bytes)).collect(),
             tower_attention: None,
         }

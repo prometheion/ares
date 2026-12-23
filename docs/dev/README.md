@@ -182,6 +182,7 @@ variable, the same in every crate:
 | `ARES_TEST_DSPARK_27B` | the 27B's DSpark drafter, which the DFlash kind refuses |
 | `ARES_TEST_DFLASH_FLASHNEXT` | Flash-Next's DFlash2 drafter |
 | `ARES_TEST_DFLASH_QWEN4_35B` | RadixArk's DFlash2 drafter of Qwen4-35B-A3B, converted by `tools/dflash-gguf.py` (any of its types) |
+| `ARES_TEST_DFLASH_GLIMMER` | Muse Glimmer's DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`: a block of 16, Q4_K and BF16 matrices) |
 | `ARES_TEST_FLASH_NEXT` | Qwen3.8-Flash-Next, the first part of its split file |
 | `ARES_TEST_FLASH_NEXT_MTP` | Flash-Next's MTP block (`mtp-q2_0.gguf`) |
 | `ARES_TEST_FLASH_NEXT_MTP_SOURCE` | Flash-Next's MTP block in many bits (`mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`), which a host test writes smaller |

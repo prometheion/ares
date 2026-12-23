@@ -501,6 +501,414 @@ with the chains in brackets:
   it is narrower); the encoder number of a DFlash drafter (`Kind::encoder`) is 2, so its files and
   choices written before are made again; an MTP block's stays 1, as its copies did not change.
 
+## The DFlash drafter's pass: top in two stages, device layout, split attention (2026-12-21, #14)
+
+The 27B (`Qwen3.8-27B-UD-Q4_K_S.gguf`, `--kv q5`, draft vocabulary of the English and German list)
+and Muse Glimmer 1.5 (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`) on the RTX 4070 and RTX 3060, tensor
+split, `--context 16384 --parallel 1`, the release server built from main `e2268083` (base) and
+from each commit of `dflash/drafter` in turn: D1 the top of 16 in two stages, D4 the drafter's
+matrices in the device layout, D2 the attention split over the ring's cells. Each pair ran A B A B
+in one exclusive hold of the cards (the load of the first of each four sessions is 2 to 11 on a host
+that other builds share; the sessions of a pair ran within 3 minutes). Greedy requests of 250
+tokens (German, English, code) with drafts, and an English request of 400 tokens after a prompt of
+3 900 tokens (the drafter's ring window of 2 048 cells full). "Price of a pass" is the log line
+"the price of a step was measured ... dflash by drafts" at load, per drafted row count.
+
+| Drafter pass, ms (rows 1 to 7) | base | D1 | D4 | D2 (short ring) |
+| --- | ---: | ---: | ---: | ---: |
+| 27B | 4.2 | 3.6 to 3.7 | 3.4 | 3.4 |
+| Muse Glimmer | 10.7 to 10.8 | 9.7 to 9.8 | 6.8 to 6.9 | 6.8 to 6.9 |
+
+D1 took 0.55 ms off the 27B's pass and 1.05 ms off Glimmer's (plan: 0.55 to 0.6 and about 1.0). D4
+took 0.25 ms off the 27B's (plan 0.4 to 0.5) and 2.95 ms off Glimmer's (plan 3.3: the BF16
+convolution projections and selector, 0.8 ms, stay in the file's layout).
+
+Tokens a second, per A B A B, the two runs of each side (the notes of each request: the fast and
+slow modes of the 27B's code request, 105 to 108 and 86 to 89, belong to the drafts the policy
+picked, not to the build):
+
+| 27B | German | English | code (slow mode) |
+| --- | ---: | ---: | ---: |
+| base | 81.4, 80.1 | 114.1, 116.9 | 86.0 |
+| D1 | 82.9, 82.1 | 121.3, 121.4 | 89.4 |
+| D1 | 82.6, 84.5 | 116.2, 115.0 | 88.2 |
+| D4 | 85.1, 84.4 | 121.3, 122.5 | 88.1, 88.5 |
+
+| Muse Glimmer | German | English | code |
+| --- | ---: | ---: | ---: |
+| base | 61.9, 56.5 | 53.5, 51.2 | 63.4, 64.8 |
+| D1 | 58.2, 57.6 | 52.9, 52.4 | 66.6, 68.1 |
+| D1 | 58.2, 58.9 | 53.1, 51.7 | 68.0, 67.2 |
+| D4 | 61.2, 64.5 | 57.7, 58.5 | 72.7, 69.5 |
+
+D1 is a gain of 0 to 5 % on the 27B and within the spread on Glimmer; D4 is 1 to 5 % on the 27B and 5
+to 11 % on Glimmer.
+
+**D2 at the full window.** A prompt whose reply retells the text is no test of it: with `long`
+(3 900 tokens, "explain the text above section by section") Muse Glimmer drafts from the earlier text
+and the DFlash drafter ran 16 passes in 400 tokens (103 us a launch of the old attend kernel, 220 to
+230 tokens a second, the same on D4 and D2). The prompt `long2` (the same text, then "set the text
+above aside, write a long new story") makes the drafter draft, and its ring window of 2 048 cells is
+full. Muse Glimmer, 400 tokens after 3 825 tokens of prompt, the builds D4 (A) and D2 (B) in turn,
+six pairs in two exclusive holds (load 1 to 3):
+
+| Muse Glimmer, tokens a second | 1 | 2 | 3 | 4 | 5 | 6 | mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| D4 | 50.0 | 53.8 | 51.7 | 49.7 | 51.6 | 50.3 | 51.2 |
+| D2 | 59.7 | 52.5 | 55.7 | 55.1 | 55.0 | 54.6 | 55.4 |
+
+D2 is 8 % faster here and above its D4 in 5 of the 6 pairs. A reply is not the same in two runs (the
+hashes of a run on one build differ too), so the counts of drafted and accepted tokens differ between
+sessions (556 to 797 drafted, 159 to 215 accepted) and a pair spreads by 3 to 6 tokens a second: the
+kernel trace is the exact part. nsys, the same request: the old `ares_dflash_attend` takes 3.215 ms
+of each pass (5 launches of 643 us, 147 passes), the split takes `ares_dflash_attend_part` 0.622 plus
+`ares_dflash_attend_merge` 0.019 ms (190 passes): 2.57 ms off a pass. The build with the fixes of the
+review (the same kernels) measured 57.7 tokens a second once.
+
+The 27B has the same ring and 32 heads. Its old kernel took 3.149 ms of a pass over 81 passes (the
+prompt `long`) and 3.335 ms over 114 (`mid2`: the first 10 000 characters of the text, 2 664 tokens,
+then the request for a new story), the split 0.409 (0.397 + 0.012) and 0.429 (0.416 + 0.013): 2.74
+and 2.91 ms off a pass. The 27B cannot run a long prompt with a new reply to its end (the failure
+below, on main too): of the 22 sessions with `long2` or `mid2` on the builds D4, D2 and the fixed head
+one finished (D4, `mid2`, 66.6 tokens a second), so there is no A B of tokens a second for the 27B at
+the full window, only the traces, which cover the passes that ran before the failure. The requests
+with the retelling prompt `long` ran: 75.1, 77.3, 74.9, 75.3 tokens a second on D4 and 83.7, 79.2 on
+D2. With short context the split changes nothing (the table above).
+
+**What it costs in VRAM** (the ledger lines of the load log, one sequence slot, `--parallel 1`):
+
+| Drafter's ledger | base | D1 | D4 | D2 |
+| --- | ---: | ---: | ---: | ---: |
+| Muse Glimmer: weights | 1.74 GiB | 1.74 GiB | 1.74 GiB | 1.74 GiB |
+| Muse Glimmer: scratch | 140.6 MiB | 140.7 MiB | 140.7 MiB | 143.1 MiB |
+| 27B: weights | 1.05 GiB | 1.05 GiB | 1.05 GiB | 1.05 GiB |
+| 27B: scratch | 103.7 MiB | 103.8 MiB | 103.8 MiB | 104.9 MiB |
+
+D1 adds 0.1 MiB of scratch a slot (the chunks' candidates, 8 bytes each, 16 a chunk of 2 048
+columns of a row). D4 adds nothing: the device layout takes the file's bytes with the rows rounded up
+to 16, and every matrix of both drafters has a multiple of 16 rows. D2 adds the partial results of
+the chunks, 528 bytes a query and chunk (`max_slots x heads x block x chunks x 528`: 2.4 MiB a slot on
+Glimmer, 32 x 16 x 9, and 1.1 MiB on the 27B, 32 x 8 x 9), so 9.6 MiB for the four slots of
+production's `--parallel 4` on Glimmer. Outside the ledger, at load only: the probe matrix of a table the
+drafter measures for a type the model has none of (16 to 96 MiB, freed on return: for both drafters
+the model's load had measured every type, the log says "no kernel table of its own"), and the file
+form of a matrix that lies too near the end of the arena to use its tail while it is rearranged: none
+on Glimmer (its two selector tables, 103 MB each, come last) and one on the 27B's drafter, by the sizes
+of its tensors the last Q6_K matrix (`ffn_down`, 70 MiB), which is freed once it is placed. The load
+line of the drafter ("DFlash drafter: 40 matrices in the device layout, 6 shapes ...; 258 ms" on
+Glimmer's RTX 4070, 51 matrices, 10 shapes, 288 ms on the 27B's) says what its load measured; the
+engine's start took the same with D1 and with D4 (the log's "started in": Glimmer 6.5 and 6.4 s, the
+27B 8.1 and 8.1 s).
+
+The first-load measurement of the form of the drafter (an empty `--models-dir`; the right drafts of
+three of the drafter as it is, with the Q2 form beside it, ± 0.05): the 27B 2.08 (Q2 2.08) on main,
+2.10 (2.05) with D1, 2.08 (2.04) with D4, 2.10 (2.05) with D2; Muse Glimmer 1.81 (Q2 1.70, Q4 1.84) on main, 1.81 (1.69, 1.86) with D1, 1.83
+(1.68, 1.88) with D4, 1.82 (1.70, 1.83) with D2. The drafts of the CPU reference and
+the drafter test's bounds are in [the architecture notes](../architecture/speculation.md).
+
+**A failure on main, found on the way.** On main `e2268083` the 27B with the DFlash drafter ends a
+request of a long prompt with drafts in an engine error: `row N: the sampler reported status 0x3 (a
+logit that is not finite)` or `CUDA_ERROR_ILLEGAL_ADDRESS`, and the model is taken down. With the
+retelling prompt `long` (3 900 tokens) about 4 runs of 10 fail, on every build of this branch alike; with
+a new reply (`long2`, 3 825 tokens, and `mid2`, 2 664 tokens) 6 of 6 requests fail on main's build and
+21 of 22 on the builds of this branch (D4, D2 and the fixed head; a few seconds after the prompt).
+Without drafts the request runs; the short prompts (74 tokens) run with drafts. The replies of one
+prompt with drafts also differ from run to run in their token hash (the same on the base build). It is
+not in the drafter's pass: the base build fails as often as the builds of this branch.
+
+Its cause is named by #472 (main `0aaaf293`, in this branch since the merge `4b6bdb91`): with K or V in
+q7 to q4 a draft tree's row cut its items by the table's kinds where the plan had swapped the tile,
+so the kernel read the exact pool at a page's number: NaN logits, an unmapped address, or another
+tile's cells. Not rerun on the merged tree with the retelling and new-reply prompts.
+
+## The selector's two kernels; one commit launch and the layouts for the window, dropped (2026-12-22, #14)
+
+The second batch of the lane: V7 (one commit launch for every recurrent layer, CUDA and Vulkan; dropped, below), D3
+(the selector's lattice in a block for each position, then the walk) and V5 (the weight layouts are
+chosen for the rows of the window; dropped after the review's A B A B, below). The 27B
+(`Qwen3.8-27B-UD-Q4_K_S.gguf`, `--kv q5`, the draft
+vocabulary of the English and German list, the DFlash drafter of its own or the model's MTP block)
+and Muse Glimmer 1.5 (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, its DFlash drafter) on the RTX 4070
+and RTX 3060, tensor split, `--context 16384 --parallel 1`, greedy requests of 300 tokens (German,
+English, code) with drafts, release servers built from each commit in turn (`73b587ef`, the end of
+the first batch, then V7, D3, V5), A B A B in one exclusive hold of the cards for each piece.
+
+**These pairs are from builds without #472.** With K and V in q5 and drafts, a draft tree's row on them
+could read the cells of another tile, a wrong value that nothing reports (#469, fixed by #472), so
+what a pair says of acceptance and of tokens a second is not to be quoted. What does not depend on it: the kernel times of the traces, the prices that
+the server measures at load (a step of each row count and a pass of the drafter, 38 steps), and the
+counts of launches. The tokens a second are in the tables for completeness and lie within the spread
+of two sessions of one build (a reply is not the same text in every run, and the 27B's code request
+has a fast and a slow mode, 84 to 92 and 105 to 112 tokens a second, on every build: for it the
+medians below say nothing). The comparison of the merged tree with main, with #472 in both, is the last table.
+
+**V7: the commit of the window before.** Every round of a model with recurrent layers begins with the
+commit of the window before: 48 layers of `ares_conv_commit` and `ares_delta_commit`. nsys on the 27B
+with the DFlash drafter (A B A B, three pairs for the prices and one trace of each build, the load average 3.4 to 8.1, 307 and 308 rounds in the traces), the run
+of commit kernels at the start of a round, median:
+
+| | launches | wall, RTX 4070 | busy, RTX 4070 | wall, RTX 3060 | busy, RTX 3060 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| each layer on its own | 96 | 0.592 ms | 0.535 ms | 0.622 ms | 0.535 ms |
+| all layers (V7) | 2 | 0.403 ms | 0.402 ms | 0.370 ms | 0.367 ms |
+
+The drafter's device saves 0.19 ms and the other 0.25 ms of every round (plan: 0.3 to 0.45). What is
+left is the bytes of the states, which each layer reads and writes once: 0.40 ms is what the 4070
+takes for them, so one launch over all layers was bound by the memory and not by the 96 launches and
+their gaps. The price of a step at load, mean over the three pairs (DFlash) and two (MTP), in ms:
+
+| rows | 3 | 4 | 5 | 6 | 8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DFlash, before | 25.83 | 26.50 | 27.20 | 28.10 | 30.07 |
+| DFlash, V7 | 25.63 | 26.27 | 27.07 | 28.03 | 29.93 |
+| MTP, before | 25.60 | 26.15 | 26.95 | 27.80 | 29.70 |
+| MTP, V7 | 25.50 | 26.10 | 26.90 | 27.65 | 29.45 |
+
+(at one row the price does not move: 24.2 and 24.2 ms with DFlash, 24.15 and 24.1 with MTP). Tokens a second, medians of three pairs
+(DFlash) and two (MTP), German, English, code: 84.9 against 84.6, 122.7 against 123.3, 83.9 against
+84.4 with DFlash; 82.9 against 82.1, 96.6 against 98.6, 75.1 against 75.3 with MTP. V7 is 0.2 ms of a
+round of 32.8 ms (0.6 %; the round's own part of it, `commit+stage`, 0.62 ms down to 0.43 ms): too
+little for a request's speed to show.
+
+**V7 was dropped at the merge (2026-12-23).** It cost 856 added lines, a trait method and a device
+table on both backends and a Vulkan twin to keep equal by hand, for 0.6 % of a round that no request
+shows.
+
+**D3: the selector.** `ares_dflash_select` was one block that walked the positions one after another
+(116.8 us on the 27B, 221.5 us on Glimmer, 297 to 393 passes a trace). `ares_dflash_lattice` is a
+block for each position and `ares_dflash_walk` a warp for each sequence: 21.0 and 6.9 us on the 27B,
+19.0 and 4.2 us on Glimmer. nsys, the pass of the drafter (median): 27B 3.733 ms down to 3.638 ms
+(0.095), Glimmer 7.254 ms down to 7.055 ms (0.199), as planned (0.1 and 0.2). The price of a pass at
+load, mean of the rows 1 to 7 over three pairs: 3.40 to 3.31 ms and 6.82 to 6.64 ms. Tokens a second,
+medians of three pairs, German, English, code: 85.6 against 85.5, 122.7 against 124.2 on the 27B
+(code is the mode lottery: 90.2 against 84.8), and 62.7 against 62.2, 57.0 against 59.2, 68.7
+against 71.1 on Glimmer. The lattice, the tokens and the drafts are the old kernel's to the bit
+(`the_lattice_and_walk_are_the_select`, run with the old kernel as well: 16 passes of each of
+8 shapes on both cards), the shares to 1e-5 (the device's `__expf`). VRAM: none. The lattice is the
+buffer the old kernel wrote (no allocation changed: the drafter's scratch reads 104.9 MiB on the 27B
+and 143.0 to 143.1 MiB on Glimmer before and after, the tenth of a MiB being the padding of the draft
+head's layout, which varies from load to load).
+
+**V5: layouts for the window (dropped).** The choice of a matrix's layout timed a decode step with
+one row; V5 took the rows of the window (at most 8) where the model drafts. The price of a step at
+load, mean of three pairs, in ms: 27B with DFlash 29.93 down to 29.23 at 8 rows (28.00 to 27.60 at 6,
+27.07 to 26.90 at 5, 26.27 to 26.10 at 4; at one row 24.17 and 24.20); 27B with the MTP block (two
+pairs) 29.50 to 29.15 at 8 rows, none at 3 and 4; Glimmer's steps do not change (28.27 and 28.23 at 8
+rows), but the price of a pass of its drafter fell from 6.65 to 5.65 ms (the draft head's layout is
+chosen for the rows of the window as well), the 27B's stayed 3.30. Those pairs were from builds
+without #472 and their tokens a second said little (27B with MTP, two pairs: German 84.9 against
+83.0, English 98.2 against 97.3, code 75.5 against 76.1; DFlash and Glimmer within 1 %, 73.3 against
+71.3 on Glimmer's code), and the 27B with its MTP block is what production runs, so the review of
+the batch asked for the A B A B that decides it, on the merged tree with #472 in both.
+
+*The A B A B that decides it.* One exclusive hold (20:59 to 21:06, 6 min 53 s, the load average 2.4
+at its start and 2.5 at its end), release servers built from `e7faf4c8`: B with V5, A with
+`decode_rows_of` returning 1, which is what reverting V5 does to the code; the load log of each
+server names the rows its layouts were timed at (the line added in the same round: "chosen by timing
+both at 1 row of a decode step" against "8 rows of a decode step, the rows of the drafter's
+window"). The 27B with its MTP block, four pairs; the 27B with the DFlash drafter and Glimmer, two
+pairs each; 300 tokens, greedy; the numbers are the tokens a second of a request, per session (the
+repeat of the German request in each session is not one: the n-gram drafter finds its own earlier
+reply and accepts 261 of 261 drafts at 263 to 266 tokens a second).
+
+| | request | A, V5 off | B, V5 on | change of the median |
+| --- | --- | --- | --- | ---: |
+| 27B, MTP block, 4 pairs | German | 83.4, 83.2, 81.8, 84.2 | 77.9, 82.7, 82.6, 77.9 | -3.7 % (mean -3.5 %) |
+| | English | 98.1, 93.1, 98.7, 97.4 | 91.9, 98.5, 98.2, 91.8 | -2.8 % (mean -1.8 %) |
+| | code | 91.9, 76.2, 75.1, 74.4 | 76.4, 75.6, 75.5, 75.7 | 0.0 % (the 91.9 is the mode lottery) |
+| 27B, DFlash, 2 pairs | German | 86.4, 83.9 | 85.5, 85.3 | +0.3 % |
+| | English | 120.0, 124.5 | 123.9, 124.1 | +1.4 % |
+| | code | 92.4, 84.1 | 92.9, 92.8 | +5.2 % (A's second session in the slow mode) |
+| Glimmer, 2 pairs | German | 63.0, 64.5 | 64.3, 64.8 | +1.2 % |
+| | English | 59.4, 62.0 | 61.9, 60.9 | +1.2 % |
+| | code | 74.5, 67.4 | 73.5, 68.3 | -0.1 % |
+
+V5 gains nothing a request's speed shows beyond 1 % (DFlash and Glimmer are inside the spread of two
+sessions of one build: Glimmer's English pairs are +4.3 % and -1.7 %), and where production runs,
+the 27B's German with its MTP block, three of four pairs are lower: -6.6, -0.7, +1.0, -7.5 %. The
+two slow sessions of B (the first and the fourth) are the same reply as the others (hash `6b9ed7`)
+with 317 drafted and 166 accepted against 361 and 180 in the other two, where A drafted 338 to 354
+and accepted 177 to 181; the price of a step at load, the price of an MTP draft (1.5 ms a link) and
+the layouts of the four B sessions are the same in all of them, so the cause is the path of the
+drafts, not a price or a layout that differs. Slow modes occur on A too (its second session's
+English, 93.1) and four pairs do not separate one from the other. So the pairs do not show that V5
+costs German, and none shows that it does not: the two pairs before (builds without #472, German
+85.4 and 84.4 against 83.2 and 82.7, -2.3 %) lean the same way, and the rule is that a speed path
+goes on the default path only if its A B gains and that nothing which slows German goes to
+production. V5 is dropped (`741a2740` is reverted in `6baef115`), and what it was worth stays in the
+table above for whoever wants to try it with more sessions: the step at 5 to 8 rows 0.1 to 0.7 ms
+cheaper, and Glimmer's pass 6.6 to 5.6 ms (a load without V5 also read 5.6 to 5.7 in one of its two
+sessions: the draft head's layout is among the choices that go either way within the probe's noise).
+One more reason against it: with V5 the layouts follow the drafter, so the text with drafts differs
+from the text without them (the model's text with drafts could be compared with the text without
+them only under the device layout). VRAM it did not change: the same weights on each device in both
+loads (27B with MTP block 8.88 GiB on the first card: 37 matrices of 959.9 MiB in the file's layout
+and 471 of 7.93 GiB in the device layout without V5, 23 of 614.9 MiB and 485 of 8.27 GiB with it,
+1.1 MiB of padding in both; Glimmer 8.05 and 8.07 GiB).
+
+**The lane against main.** One exclusive hold (16:58 to 17:03, the load 2.4 to 6.3), A B A B in two
+rounds, A is origin/main `3d6d7921` and B the merged tree `4b6bdb91`: the first batch (D1, D4, D2),
+V7, D3 and V5, with #472 in both. (V5 was in that tree and has been dropped since; the tree without it was not measured against main.
+In the fix round V5 moved the 27B's DFlash and Glimmer requests by 1 % at most and the 27B's German
+with the MTP block by -3.5 %, so these changes hold without V5 within about 1 %, and the +0.6 % of
+the MTP German may be higher without it.) The servers and requests as above (Glimmer with K and V in q8, the 27B
+with q5). Tokens a second, the median of the two rounds (the two rounds in brackets where they differ
+by more than 3 %):
+
+| model | request | main | the tree | change |
+| --- | --- | ---: | ---: | ---: |
+| 27B, DFlash | German | 80.3 (81.2, 79.5) | 86.3 (86.7, 85.9) | +7.5 % |
+| | English | 118.2 (115.9, 120.5) | 125.3 (123.8, 126.8) | +6.0 % |
+| | code | 93.7 (107.4, 80.1) | 91.6 (92.8, 90.3) | -2.3 %, the modes |
+| 27B, MTP block | German | 82.7 | 83.2 | +0.6 % |
+| | English | 96.5 | 96.9 | +0.5 % |
+| | code | 75.2 | 76.1 | +1.1 % |
+| Glimmer, DFlash | German | 54.9 | 65.3 | +18.9 % |
+| | English | 52.6 | 61.0 | +15.9 % |
+| | code | 61.9 | 73.6 | +18.9 % |
+
+The 27B's code request runs in a fast and a slow mode on one build (main 107.4 and 80.1, the tree
+92.8 and 90.3), so its -2.3 % says nothing. Price of a pass of the drafter at load (rows 1 to 7): the 27B 4.2 to 3.3 ms, Glimmer 10.8 to 5.6 and 5.7 ms.
+Price of a step (rows 1, 4, 8): the 27B with DFlash 24.3, 26.5, 30.2 on main and 24.2, 26.1, 29.2 on
+the tree; with the MTP block 24.1, 26.3, 29.5 and 24.1, 26.1, 29.2; Glimmer 24.1, 26.0, 28.3 on both (V7 and V5
+do not change its steps; its drafter's pass is where its gain is).
+
+## The pass takes the positions a window takes; its small kernels fused, dropped (2026-12-23, #14)
+
+The third batch of the lane: D7 (the final norm, the draft head, the best 16, the gate and the
+selector run for the positions the pass's windows take, not for the whole block) and D5 (the pass's
+small kernels fused: 20 kernels and 10 copies fewer a pass, 4 and 2 for each of the drafter's 5
+layers). Same set-up as the second batch: the 27B (`Qwen3.8-27B-UD-Q4_K_S.gguf`, `--kv q5`, its
+DFlash drafter, the English and German draft vocabulary) and Muse Glimmer 1.5
+(`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`, its DFlash drafter) on the RTX 4070 and RTX 3060, tensor
+split, `--context 16384 --parallel 1`, greedy requests of 300 tokens (English, code, and a tool
+output to continue; no German), release servers built from `5fd60af7` (A, the end of the second
+batch), D7 (B) and D5 (C). One exclusive hold (02:15 to 02:23, the load of the last minute 3.6 at the first
+session and 2.5 at the end): A B C A B C for each model, then one nsys session of each build. The
+pairs are B against A for D7 and C against B for D5. The sessions are two for each build, so a
+difference of 3 % in the tokens a second is the spread (a reply is not the same text in every run:
+the 27B's code request has its fast and slow mode, 84 to 94 tokens a second, on every build).
+
+**The pass in the traces** (nsys, the drafter's device, the median of the pass of every round in the
+trace, 237 to 302 rounds; the three requests agree to 0.02 ms on every difference below), ms:
+
+| | A | D7 | D5 |
+| --- | ---: | ---: | ---: |
+| Glimmer, pass wall | 6.124 | 5.971 | 5.904 |
+| Glimmer, layers (the products) | 4.041 | 4.033 | 3.997 |
+| Glimmer, draft head | 0.990 | 0.924 | 0.931 |
+| Glimmer, best 16 and gate | 0.176 | 0.104 | 0.104 |
+| Glimmer, small kernels | 0.211 | 0.211 | 0.207 |
+| Glimmer, gaps in the pass | 0.111 | 0.112 | 0.080 |
+| Glimmer, kernels a pass | 165 | 165 | 145 |
+| Glimmer, the round | 34.526 | 34.500 | 34.341 |
+| 27B, pass wall | 3.695 | 3.697 | 3.623 |
+| 27B, layers (the products) | 2.357 | 2.358 | 2.320 |
+| 27B, small kernels | 0.139 | 0.139 | 0.131 |
+| 27B, gaps in the pass | 0.101 | 0.103 | 0.076 |
+| 27B, kernels a pass | 164 | 164 | 144 |
+
+**D7.** Glimmer drafts 15 positions of a block; the passes of its D7 trace take 4 (115 of 319), 5
+(110), 6 (24) or 7 (57) of them, and the load's probe 1 to 3. The final norm, the head, the best 16
+and the gate now run for those. The head of 15 rows ran on the tile kernel (973 us in a pass of the A
+trace) and of 8 rows or fewer it runs on the decode kernel (926 us); the best 16 and the gate fall by
+40 %. The pass is 0.153 ms shorter (2.5 %), 0.44 % of a round (plan: 0.2). The 27B's block of 8 has
+7 positions and 259 of the 280 passes in its D7 trace take all 7 (the rest are the load's probe): nothing
+moves (3.695 and 3.697 ms). Price of a pass at load, mean of rows 1 to 7: Glimmer 5.7 to
+6.6 ms over A's three loads and 5.5 with D7 (A's own loads are 0.9 ms apart, so the trace's 0.15 ms is
+D7's figure), the 27B 3.3 and 3.3. Tokens a second, the two pairs on
+Glimmer: English +5.5 and +2.7 %, code +2.8 and +2.5 %, tool output -0.7 and +1.7 %; the 27B:
+English +6.3 and -2.2 %, code +10.3 and -10.5 % (the modes), tool +0.4 and -0.3 %. That is inside the
+spread, as 0.44 % of a round must be. VRAM: none (the drafter's scratch reads 143.0 and 143.1 MiB on
+Glimmer, 104.9 on the 27B, before and after).
+
+**D5.** The pass is 0.067 ms shorter on Glimmer and 0.074 on the 27B (1.1 % and 2.0 % of the pass,
+0.2 % of a round; plan: 0.15 to 0.2 on Glimmer, 0.1 to 0.15 on the 27B, so about half of it). 20
+kernels fewer a pass on both (165 to 145 and 164 to 144), 10 copies fewer: the activations are
+converted once for q, k and v and once for gate and up (3 converts a layer fewer), q and k turn in
+one launch (1 kernel a layer fewer), and the copy and the add of the two sums became one kernel (2
+copies a layer fewer, no kernel). The gaps in the pass fall from 0.111 to 0.080 ms and from 0.101 to 0.076 ms. The probe's price of a pass
+moves 5.5 to 5.4 ms on Glimmer and 3.3 to 3.2 or 3.3 on the 27B. Tokens a second: Glimmer English -1.1 and -2.3 %, code
++5.5 and +2.9 %, tool +1.2 and -0.8 %; the 27B English -2.6 and +2.0 %, code -6.3 and +9.5 %
+(the modes), tool +1.6 and +1.3 %: the spread again. VRAM: none (no new scratch; the scratch of the
+activations is the old one, and the drafter's scratch reads as in D7).
+
+**D5 was dropped at the merge (2026-12-23)**: two kernels, two methods of `DflashKernels` for each
+backend and a copy of the final norm's body, for 0.2 % of a round that no request shows.
+
+**The drafts.** The tests hold the drafts: the made-up drafter's tokens, hidden rows and first tree
+nodes for a window of 1 to 3 positions are the pass of a whole block's, together and alone; the real
+drafters' (Flash-Next, the 27B, the 35B, Glimmer) hidden rows, tokens, shares and tree nodes for 1, half
+and all but one of the positions are the whole pass's, to the bit but for Glimmer's shares, which move by
+4.6e-4 (relative) at 1 and 7 positions, where its BF16 gate multiplies the rows on the decode kernel
+instead of the tile kernel, and which the test allows 1 % (and 0.0 at 14). The replies of the
+sessions, by the hash of their tokens: the 27B's English reply is one text in all nine sessions of the
+three builds; the others vary within one build as well (Glimmer's code request: 3 texts in the 3
+sessions of A, 3 in the 6 of D7 and D5; the 27B's tool request: 3 in A), so a different text between builds
+is not told from the build's own variation.
+
+## The drafter's faster pass on both backends against main (2026-12-23, #14)
+
+The pass as it was merged: the top in two stages, the split attention and the selector in two kernels
+(CUDA), the matrices in the device layout and the positions a window takes (both backends). A is
+origin/main d2955218, B the branch with it merged; release builds; A B A B; under `gpu.sh shared`,
+other lanes' builds beside it.
+
+**The drafter alone on Vulkan** (`dflash_bench`, RTX 4070, the median of 40 runs, both rounds, load
+2 to 4), microseconds:
+
+| Phase | 27B, A | 27B, B | Glimmer, A | Glimmer, B |
+| --- | ---: | ---: | ---: | ---: |
+| inject, 1 row | 379, 380 | 380, 383 | 514, 515 | 504, 505 |
+| inject, 16 rows | 1,383, 1,397 | 424, 432 | 2,006, 1,989 | 648, 541 |
+| pass: layers | 7,594, 7,647 | 7,061, 7,333 | 15,988, 15,868 | 9,270, 9,022 |
+| **pass, total** | **12,696, 12,770** | **12,189, 12,449** | **22,957, 22,858** | **16,186, 16,009** |
+
+The device layout is what gains there: the 27B's pass 3 % and Glimmer's 30 %, whose 16 rows took the
+f16 tile kernels over the file's layout before. The bench drafts whole blocks, so the positions a
+window takes are not in it. Vulkan's top, attention and selector stay the shaders of one stage. The
+hidden states against the CPU reference are as near as CUDA's (0.44 % on the 27B, 0.55 % on
+Glimmer), and the made-up drafter's hidden rows are the same bits alone and in a pass of two or four.
+
+**Requests** (greedy, 300 tokens: English, code, a tool's output to continue, and a new story after a
+text of 15 to 16 thousand tokens; `--context 20480 --parallel 1`, each model's own DFlash drafter, no
+draft vocabulary; the Q4 models on the RTX 4070 and 3060 in a tensor split, load 8 to 16; the 27B
+IQ2_XXS on Vulkan on the 4070 alone, load 2 to 4). Tokens a second, both rounds:
+
+| Model | Request | A | B | Means |
+| --- | --- | ---: | ---: | ---: |
+| 27B Q4_K_S, CUDA | English | 108.2, 113.6 | 121.2, 120.9 | +9 % |
+| | code | 78.2, 90.2 | 93.5, 96.6 | +13 % |
+| | tool | 84.7, 92.2 | 102.4, 104.0 | +17 % |
+| | 16K | 61.7, 63.0 | 70.4, 71.4 | +14 % |
+| Muse Glimmer, CUDA | English | 51.3, 54.9 | 60.8, 59.0 | +13 % |
+| | code | 63.7, 62.5 | 73.3, 73.8 | +17 % |
+| | tool | 99.2, 97.5 | 110.7, 108.9 | +12 % |
+| | 16K | 48.1, 47.5 | 58.9, 57.4 | +22 % |
+| 27B IQ2_XXS, Vulkan | English | 82.5, 85.8 | 85.3, 87.3 | +3 % |
+| | code | 103.5, 106.9 | 109.7, 109.1 | +4 % |
+| | tool | 90.1, 83.1 | 92.9, 89.3 | +5 % |
+| | 16K | 60.2, 50.3 | 53.2, 61.7 | +4 %, inside the spread |
+
+Price of a pass at load: the 27B 6.1 to 4.2 ms (without a draft vocabulary, over the 155,200 of its
+248,320 tokens whose head rows the tensor split puts on the drafter's card), Glimmer 9.9 and 10.9 to
+5.5 ms, the 27B on Vulkan 7.1 to 6.5 ms. The prompt of 16K reads at the same speed on CUDA; on Vulkan
+its two readings scatter (A 457 and 492, B 495 and 428 tokens a second) and settle nothing.
+
+**The load**, as the servers' logs give it (`load_ms` of the finished load), seconds, both rounds:
+
+| Model | A | B |
+| --- | ---: | ---: |
+| 27B Q4_K_S, CUDA | 22.7, 19.9 | 20.7, 20.9 |
+| Muse Glimmer, CUDA | 20.1, 18.7 | 19.0, 18.5 |
+| 27B IQ2_XXS, Vulkan | 4.7, 10.5 | 7.0, 9.9 |
+
+CUDA loads no slower. Vulkan is not settled: the two pairs scatter by more than they differ, and in the
+first B is 2.3 s slower. What the drafter's load measures for its matrices in the device layout is 0.26 to
+0.30 s of B's on CUDA, and 1.48 and 0.30 s on Vulkan, where the drafter measures the kernels of Q6_K
+itself, which the model's own load had not. That clock starts after the drafter's upload and
+rearranging, which are in the whole load only. Vulkan reserves no scratch for the top and the attention.
+
 ## The DFlash drafter on Vulkan, measured (2026-12-22)
 
 The drafter's costs per phase on the RTX 4070, CUDA and Vulkan on the same card, from

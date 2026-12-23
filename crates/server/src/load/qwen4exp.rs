@@ -30,8 +30,9 @@ use ares_core::units::Bytes;
 use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
-use ares_model::mixture::PartReport;
+use ares_model::dflash::LayoutLoad;
 use ares_model::mixture::placement::{DevicePlan, READ_ROUNDS, layer_bounds};
+use ares_model::mixture::{AwayReport, PartReport};
 use ares_model::qwen4exp::device::{
     DeviceMemory, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options, Placement, PruneSetup,
     Qwen4Exp, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes, memory_of,
@@ -53,7 +54,7 @@ use super::files::{
 };
 use super::host_heap::{Booking, HeapCap};
 use super::phases::{self, Built, Pipeline, Placed};
-use super::products::{experts_line, mixer_reads_line, products_line};
+use super::products::{dflash_layouts_line, experts_line, mixer_reads_line, products_line};
 use super::ram::{Budget, Rest};
 use super::start::Engine;
 use super::{
@@ -2358,6 +2359,13 @@ fn log_device_loaded(device: u32, report: &PartReport, parallel: u32, taken: u64
     );
 }
 
+/// What the load of the DFlash drafter measured, under the device it was measured on: the
+/// drafter's own (`away`), or `beside`, the one with the head.
+fn log_drafter_layouts(beside: u32, away: Option<&AwayReport>, load: &LayoutLoad) {
+    let device = away.map_or(beside, |a| a.ordinal);
+    tracing::info!("device {device}: {}", dflash_layouts_line(load));
+}
+
 /// What each device took, by the parts' reports and the device's own, the
 /// slots of experts and the MTP block; starts the threads that log, while
 /// the model is served, what its reads and its MTP block do.
@@ -2393,6 +2401,9 @@ fn log_taken<B: MixtureGpu>(
         }
         if let Some(line) = mixer_reads_line(&report.mixer_reads) {
             tracing::info!("device {}: {line}", h.device.ordinal());
+        }
+        if let Some(load) = &report.dflash {
+            log_drafter_layouts(h.device.ordinal(), model.away_report().as_ref(), load);
         }
         if let Some(note) = &report.tower_attention {
             tracing::info!("device {}: the image tower: {note}", h.device.ordinal());
@@ -2746,6 +2757,7 @@ mod tests {
             paths: Vec::new(),
             experts: Vec::new(),
             mixer_reads: Vec::new(),
+            dflash: None,
             ledger: Vec::new(),
             tower_attention: None,
         };
@@ -2765,6 +2777,23 @@ mod tests {
         // The text says the state of one sequence, as it did.
         let message = fields["message"].as_str().unwrap();
         assert!(message.contains("recurrent state 63.0 MiB per sequence"), "{message}");
+    }
+
+    /// What the drafter's load measured is told under the device it was measured on: the one with
+    /// the head, or the drafter's own.
+    #[test]
+    fn a_mixtures_drafter_tells_its_layouts_under_its_device() {
+        let load = LayoutLoad { matrices: 40, shapes: 7, ..LayoutLoad::default() };
+        let away = AwayReport { ordinal: 1, taken: 1, room: 2 };
+        let lines = crate::load::json_lines(|| {
+            log_drafter_layouts(0, None, &load);
+            log_drafter_layouts(0, Some(&away), &load);
+        });
+        let said: Vec<&str> =
+            lines.iter().map(|l| l["fields"]["message"].as_str().unwrap()).collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].starts_with("device 0: DFlash drafter: 40 matrices"), "{said:?}");
+        assert!(said[1].starts_with("device 1: DFlash drafter: 40 matrices"), "{said:?}");
     }
 
     /// A mixture's estimate and formats have each figure under its own name (#310): no two here are

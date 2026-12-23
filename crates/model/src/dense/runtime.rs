@@ -110,6 +110,9 @@ pub struct PartReport {
     pub embedding: EmbeddingReport,
     /// Which weight matrices got which layout, and what the choice took.
     pub layouts: LayoutReport,
+    /// What the DFlash drafter's load measured for the device layout, on the device that holds
+    /// the drafter.
+    pub dflash: Option<crate::dflash::LayoutLoad>,
     /// Whether the fused reads of the stream mixers take one launch or two, per shape,
     /// measured on the device (empty for a model of one stream).
     pub mixer_reads: Vec<(ares_gpu::MixerReadShape, ares_gpu::ReadChoice)>,
@@ -676,6 +679,7 @@ impl<A: DenseArchitecture> Dense<A> {
             mtp: part.mtp_bytes(),
             embedding: part.embedding_report(),
             layouts: part.layouts().clone(),
+            dflash: part.dflash_layouts(),
             mixer_reads: part.mixer_read_choices(),
             ledger: cx.ledger.entries().map(|(name, bytes)| (name.to_owned(), bytes)).collect(),
             tower_attention: tower.as_ref().map(TowerAt::attention_note),

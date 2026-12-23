@@ -305,7 +305,14 @@ about 1.5 s per card). It then probes its own products in both layouts, for ever
 at one row and at a prompt group. Each group of matrices gets the layout that does not slow a
 decode step by more than a probe's noise (2 % of the group) and is fastest for prompts after
 that. The decode probe uses one row whether or not the model drafts: a choice that depended on
-the window could change the text with drafts.
+the window could change the text with drafts (it was tried with the rows of the drafter's window,
+at most 8, and dropped: the step at 5 to 8 rows got 0.1 to 0.7 ms cheaper and Glimmer's pass
+1.0 ms, but a request's speed moved by 1 % at most and the 27B's German with its MTP block by
+-3 %, `docs/dev/experiments/speculation.md`). The load log of every device says what the choice was
+made by and what it did: "weight layouts: 37 matrices in the file's layout (959.9 MiB), 471 in the
+device layout (7.93 GiB, 1.1 MiB of it padding), chosen by timing both at 1 row of a decode step and
+256 rows of a prompt group in 66 shapes; the weight products of a decode step take 20.36 ms as
+chosen, 20.46 ms with every matrix in the file's layout" (`layouts_line`).
 
 The choice varies a little between loads (probes within 2 % go either way). The 2- and 3-bit
 i-quants have no device layout and stay in the file's.
