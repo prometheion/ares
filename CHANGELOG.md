@@ -12,7 +12,7 @@ the release's notes.
 
 - Release binaries for Linux x86_64, with CUDA or Vulkan chosen at run time (#478)
 - Qwen4-35B-A3B, dense Qwen4 and Muse Glimmer 1.5 30B text (#188, #263, #271, #431)
-- Every other GPU through Vulkan: dense models, mixtures, K and V in RAM, images (#121, #293, #317, #459)
+- AMD GPUs through Vulkan: dense models, mixtures, K and V in RAM, images; Intel and integrated GPUs are not supported yet (#121, #293, #317, #459)
 - CUDA on Blackwell (12.0), and on Turing (7.5) untested (#156, #295)
 - Experts in VRAM, RAM and on the SSD, placed by value per byte, one pool for several models (#303, #316)
 - K and V in RAM for long contexts on mixtures and dense Qwen4 (#201, #347)
