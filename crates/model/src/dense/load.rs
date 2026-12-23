@@ -1080,15 +1080,31 @@ mod tests {
 
     /// Every byte the arena gets and from where, and the tables that name them: the offset,
     /// length, rearrangement and source of each tensor, in order.
-    fn describe(laid: &Laid<'_>, base: usize) -> String {
+    fn describe(laid: &Laid<'_>, base: usize, with_mtp: bool) -> String {
         let mut hash = Sha256::new();
         for item in &laid.items {
             hash.update(format!("\n{} {} {:?} ", item.at, item.source.len(), item.rearrange));
             hash_source(&mut hash, &item.source, base);
         }
-        // The tables as they printed before an attention's weights named their indexer (step
-        // 10): the dense pipeline reads none yet.
-        let tables = format!("{:?}", laid.tables).replace(", indexer: None", "");
+        // The tables as they printed when the digests were taken: without the fields added since,
+        // where they say that a model has none of it (an indexer; an adapter; Muse Glimmer's
+        // second norms and gate, its layers without rotation and its pairing of the rotated
+        // values). One that says otherwise stays, and changes the digest. The digest of the MTP
+        // block's model is older than a hand-over's weights (#297), which the other one names.
+        let mut tables = format!("{:?}", laid.tables);
+        let no_adapter = format!(", lora: {}", weights::NO_LORA);
+        for absent in [
+            ", indexer: None",
+            no_adapter.as_str(),
+            ", attn_post_norm: None, ffn_post_norm: None",
+            ", gate: None",
+            ", rope: true, normal_rope: false",
+        ] {
+            tables = tables.replace(absent, "");
+        }
+        if with_mtp {
+            tables = tables.replace(", inbound: None", "");
+        }
         hash.update(format!("{} {tables}", laid.len));
         format!("{:x}", hash.finalize())
     }
@@ -1147,7 +1163,7 @@ mod tests {
                         &device, &kernels, &layers, &c, &w, plan, draft, index, opts, None,
                     )
                     .unwrap();
-                    let digest = describe(&laid, base);
+                    let digest = describe(&laid, base, c.n_nextn == 1);
                     eprintln!("{layouts:?} {name}, device {index}: {} bytes, {digest}", laid.len);
                     all.update(digest);
                 }

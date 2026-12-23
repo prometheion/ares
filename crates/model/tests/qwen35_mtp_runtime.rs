@@ -217,6 +217,8 @@ fn answers_with(
         // The same seed gives the same text, whatever ran in the slot before
         // (a request with draft windows leaves steps of other sizes behind).
         let again = ask(&runtime, id + 3, question, sampled.clone(), 48);
+        // Two seeds would part at tokens of one distribution, which passes for a near tie below.
+        assert_eq!(again.logprobs.len(), texts[2 * i + 1].logprobs.len(), "the same seed");
         crate::common::helpers::assert_logprobs_close(
             &format!("a sampled answer is not reproducible ({drafts} drafts)"),
             &again.logprobs,

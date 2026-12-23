@@ -229,11 +229,13 @@ fn a_file_written_through_the_page_cache_is_on_the_drive_before_it_is_read_direc
 }
 
 /// The open flags of the descriptor this process holds on `path`, from
-/// `/proc/self/fdinfo`.
+/// `/proc/self/fdinfo`. The kernel names a file by its path without symbolic links, which the
+/// target directory may be reached through.
 fn open_flags_of(path: &std::path::Path) -> Option<i32> {
+    let path = path.canonicalize().ok()?;
     for entry in std::fs::read_dir("/proc/self/fd").ok()? {
         let entry = entry.ok()?;
-        if std::fs::read_link(entry.path()).ok().as_deref() == Some(path) {
+        if std::fs::read_link(entry.path()).ok().as_ref() == Some(&path) {
             let info = std::fs::read_to_string(format!(
                 "/proc/self/fdinfo/{}",
                 entry.file_name().to_string_lossy()

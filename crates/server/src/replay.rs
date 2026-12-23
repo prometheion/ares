@@ -18,8 +18,9 @@
 //! after `::` that the lookup of the id alone finds too. What is different
 //! here:
 //!
-//! - The request runs in a task of its own from the moment it is read
-//!   (`openai::try_completion`), its model's load and its prompt included, and
+//! - The request runs in a task of its own from the moment its body has arrived
+//!   (`openai::try_completion`), the reading of the body (a session begins at
+//!   its end), its model's load and its prompt included, and
 //!   its reply is written into the session by another; the client that sent the
 //!   request reads the session from its first byte, as a client that comes back
 //!   does. llama.cpp tees the bytes on their way to the wire and drains the
