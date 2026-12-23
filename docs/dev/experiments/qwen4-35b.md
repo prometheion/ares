@@ -2412,7 +2412,7 @@ wanted no more. After 64 steps without a hit it wanted all of it again and locke
 every step (about 35 ms each).
 
 `tools/agent-replay.py`, 50 turns, IQ3_XXS at `--ram 17G`, one run each under `gpu.sh shared` (load
-12 to 31, so times across the rows say little; the pieces do not depend on it):
+12 to 31, so times across the rows say little):
 
 | build (load) | pieces given at once | replies tok/s, by ten turns | experts from the drive | cache written |
 |---|---|---|---:|---:|
@@ -2435,6 +2435,12 @@ start of every run):
 | fix | 102.0 | 874 | 1.7 | 146 | 1315 | never |
 | fix | 85.2 | 1018 | 1.5 | 170 | 1165 | never |
 | main | 163.2 | 527 | 2.8 | 88 | 13329 | 3 times |
+
+How far main falls varies from run to run: it gave 62, 62, 49 and 40 pieces in the first run here,
+and 22, 23, 1 and 26 in the run of the table before, which took 90.4 s (load 19, 131 tok/s, 2183
+experts from the drive), inside the fix's range. Other runs of the fix took 116 to 147 s at loads of
+24 to 34. So main loses between nothing and about half, by how far the tier falls; the fix gave no
+piece in 5 of 5 runs.
 
 **The owner's case: Q8_0 on the RTX 4070 alone.** `--ram 22G` left 3.16 GiB of the host's RAM
 available at the load, too near the 3 GiB it must keep, so the runs took 19G alone on the machine
@@ -2464,9 +2470,10 @@ Beside other lanes' builds (`gpu.sh shared`, load 4 to 46, so the times across t
 | 30 turns, side request every 10 | main | 140, 294 | 15.5, then 1.8 from 424 s | 49896 | 350 | 501 |
 | 22 turns, every 4 | main | 52, 136, 239, 345, 480 | 1.8 from 89 s, 1.8 to 10.0 after | 93524 | 498 | 539 |
 | 18 turns, every 4 | main | 79, 167, 279, 338 | 1.8 from 144 s, 15.4 again at 338 s | 43458 | 304 | 367 |
-| 18 turns, every 4 | fix | 92, 176, 236 | 15.4 to 15.7 throughout | 22717 | 208 | 381 |
+| 18 turns, every 4 | fix | 92, 176, 236 | 15.0 to 15.7 throughout | 22717 | 208 | 381 |
 
-Main gave 13.4 to 13.8 GiB at one step in every one of these runs. In the second of them a turn's
+Main gave 13.4 to 13.8 GiB at one step in every one of these runs. In two more main runs beside
+builds no page was found in RAM, and the tier kept its size. In the second of them a turn's
 prompt took 8 to 12 s before that and 19 to 33 s after it, and its replies fell from 11 to 43 tok/s
 to 3 to 12. An 18-turn run of the fix before the last row was stopped at turn 9, as the builds left
 less than 3 GiB of RAM; its tier held. With 2 agents the two builds did 3.15 (main, load 23 to 17)
