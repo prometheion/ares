@@ -47,6 +47,7 @@ the release's notes.
 - `ares setup` says that Muse Glimmer is a dense model, not a mixture of experts (#485)
 - With `--mmproj-weights vram` a dense model that no device holds beside its image tower is split, not refused (#485)
 - `--drafters dflash` finds Muse Glimmer's drafter for a file of any of its quants, not only UD-Q4_K_XL (#495)
+- A chat template whose channels end with a longer marker than its turns no longer ends the server at a load (#510)
 - A greedy reply is the same plain and streamed when drafts are verified as trees (#494)
 - Within one start, a mixture's greedy reply repeats when the GPUs compute every expert of a step: the routed experts add up in fixed point (#494)
 - A PDF that breaks the parser is refused with a 400, and the server stays up (#494)
