@@ -1,0 +1,92 @@
+#version 450
+#include "attn_common.glsl"
+
+// The best k columns of each row of `n` logits (rows `stride` f32 apart), the best first and
+// equal values by the smaller column: grid (rows), 256 invocations (eight clusters of 32).
+// Round by round, the best column after the previous pick; each invocation scans every 256th
+// column, a 32-wide butterfly of (value, column) pairs merges a cluster, and invocation 0 merges
+// the eight partials in order and writes the pick. A row with no candidate left writes column
+// 0 and value -FLT_MAX.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t logits;
+    uint64_t cols;
+    uint64_t vals;
+    uint n;
+    uint stride;
+    uint k;
+} pc;
+
+// FLT_MAX, the largest finite f32.
+const float FLT_MAX = 3.4028234663852886e+38;
+
+shared float bv[8];
+shared uint bc[8];
+shared float last_v;
+shared uint last_c;
+
+bool before(float v, uint c, float bv, uint bc) {
+    return v > bv || (v == bv && c < bc);
+}
+
+void main() {
+    const uint row = uint(ares_group());
+    const uint tid = gl_LocalInvocationID.x;
+    const uint cluster = tid >> 5u;
+    const uint lane = lane32();
+    if (tid == 0u) {
+        last_v = FLT_MAX;
+        last_c = 0u;
+    }
+    barrier();
+    for (uint round = 0u; round < pc.k; ++round) {
+        const float lv = last_v;
+        const uint lc = last_c;
+        const bool first = round == 0u;
+        float v = -FLT_MAX;
+        uint c = 0xffffffffu;
+        for (uint i = tid; i < pc.n; i += 256u) {
+            const float x = FloatRefRO(
+                pc.logits + 4ul * (uint64_t(row) * uint64_t(pc.stride) + uint64_t(i))).v[0];
+            // Only what comes after the last pick.
+            if (!first && !before(lv, lc, x, i)) {
+                continue;
+            }
+            if (c == 0xffffffffu || before(x, i, v, c)) {
+                v = x;
+                c = i;
+            }
+        }
+        [[unroll]] for (uint h = 16u; h > 0u; h >>= 1) {
+            const float ov = subgroupShuffleXor(v, h);
+            const uint oc = subgroupShuffleXor(c, h);
+            if (oc != 0xffffffffu && (c == 0xffffffffu || before(ov, oc, v, c))) {
+                v = ov;
+                c = oc;
+            }
+        }
+        if (lane == 0u) {
+            bv[cluster] = v;
+            bc[cluster] = c;
+        }
+        barrier();
+        if (tid == 0u) {
+            for (uint w = 1u; w < 8u; ++w) {
+                if (bc[w] != 0xffffffffu && (c == 0xffffffffu || before(bv[w], bc[w], v, c))) {
+                    v = bv[w];
+                    c = bc[w];
+                }
+            }
+            if (c == 0xffffffffu) {
+                c = 0u;
+            }
+            const uint64_t at = 4ul * (uint64_t(row) * uint64_t(pc.k) + uint64_t(round));
+            B4(pc.cols + at).v[0] = c;
+            FloatRef(pc.vals + at).v[0] = v;
+            last_v = v;
+            last_c = c;
+        }
+        barrier();
+    }
+}

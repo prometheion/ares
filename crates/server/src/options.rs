@@ -383,8 +383,8 @@ pub const OPTIONS: &[Opt] = &[
     Opt::command(
         "--version",
         "",
-        "Print the version, the commit and the date of the build: ares <version> (<commit>, \
-         <date>)",
+        "Print what the build is: ares v<version> (<commit>, <date>) for a release, ares \
+         <commit> (<date>) for any other build",
     )
     .short("-V")
     .switch(None),
@@ -532,8 +532,8 @@ pub const OPTIONS: &[Opt] = &[
         "--context",
         "<TOKENS>",
         "Tokens of sequence state held for all sequences together; one request holds at \
-         most this or the model's own context. A model with full attention holds them in VRAM; \
-         one whose attention has an indexer (the qwen4 models) keeps its K and V in RAM inside \
+         most this or the model's own context (--max-request-context may raise that past the \
+         model's own, with YaRN). A model with full attention holds them in VRAM; one whose attention has an indexer (the qwen4 models) keeps its K and V in RAM inside \
          --ram and its indexer's keys in VRAM. A context whose K and V take more RAM than the \
          default gives them loads with a warning that says what is left for the experts and \
          the prompt cache [default: the model's own context, as far as VRAM holds it, or the \
@@ -756,8 +756,9 @@ pub const OPTIONS: &[Opt] = &[
         "--image-max-tokens",
         "<ROWS>",
         "The most rows (tokens) one image becomes, 8 to 4096; a larger image is shrunk to \
-         fit. The VRAM of the tower's scratch follows it (about 340 MiB at 4096) [default: \
-         4096, as llama.cpp]",
+         fit. The VRAM of the tower's scratch follows it (about 340 MiB at 4096 for Qwen's \
+         projector) [default: the projector's, as llama.cpp: 4096 for Qwen's, 1024 for Muse \
+         Glimmer's]",
     ),
     Opt::model(
         "--chat-var",
@@ -1124,7 +1125,9 @@ pub const OPTIONS: &[Opt] = &[
         "<TOKENS>",
         "The most context one request may hold, its prompt and reply together, whatever its \
          max_tokens says: a bound of the server that requests do not set and that never raises \
-         what the model and the pool allow. A prompt of this many tokens or more is refused \
+         what the pool allows. Past the model's own context it turns YaRN on: a request may \
+         then hold up to it, within --context, under positions scaled by the factor that \
+         reaches it, which the load warns of. A prompt of this many tokens or more is refused \
          (400, context_length_exceeded, naming it), a reply ends with length when prompt and \
          reply reach it, and truncation auto cuts to it. It reserves nothing: --context \
          divided by the agents that must run side by side keeps that many requests inside the \
@@ -1623,7 +1626,7 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             if !(plan::IMAGE_MIN_TOKENS..=plan::IMAGE_MAX_TOKENS).contains(&rows) {
                 return Err(invalid("--image-max-tokens", value, "a number of rows, 8 to 4096"));
             }
-            load.image_max_tokens = rows;
+            load.image_max_tokens = Some(rows);
         }
         "--chat-template-file" => {
             if value.trim().is_empty() {
@@ -1822,6 +1825,18 @@ mod tests {
             let key = opt["key"].as_str().unwrap();
             assert_eq!(opt["flag"], format!("--{key}"));
             assert_eq!(opt["env"], format!("ARES_{}", key.replace('-', "_").to_uppercase()));
+        }
+    }
+
+    /// A program that reads `ares` of `--help-json` learns its form from the help of
+    /// `--version`, so the help gives both lines `build.rs` makes.
+    #[test]
+    fn the_help_of_version_gives_both_forms_of_the_line() {
+        let help = OPTIONS.iter().find(|opt| opt.flag == "--version").unwrap().help;
+        let release = crate::describe::build_info(Some("v<version>"), "<commit>", "<date>");
+        let other = crate::describe::build_info(None, "<commit>", "<date>");
+        for line in [release, other] {
+            assert!(help.contains(&line), "{line} is not in: {help}");
         }
     }
 

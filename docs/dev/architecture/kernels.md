@@ -382,7 +382,21 @@ reads the picks.
 | --- | --- | --- |
 | Plan | `plan_rows` | From a route record (`n_rows * top_k` ids and weights), a stable counting sort by expert: an expert's pairs (row, pick) in order, cut into items of at most `tile` pairs (8, 16, 32 or 64). One launch up to 1024 pairs, three above (count and rank with `__match_any_sync`; counts to positions; scatter). Lists each expert's first position, the items `(expert, first, count)`, the row and router weight at each position and each pair's position. A pair whose id is out of range is dropped. The next kernels launch for the most items a plan can have and the surplus blocks return at once, so nothing waits for the count. |
 | Gate and up | `rows_gate_up` | A block takes an item and 64 hidden values, a warp 16: 16 rows of gate and of up against all pairs of the item, so the weights are read once for all of them, at the address a table of one `u64` per expert gives (0: absent). |
-| Down | `rows_down` | The same with down's type; the weighted output is added to the row with `red.add`. |
+| Down | `rows_down` | The same with down's type; the weighted output is added to the row's sum with `red.add`, in fixed point. |
+| Sums | `rows_sum_add`, `rows_sum_fold` | Sums computed elsewhere (the CPU's) into the rows' fixed-point sums; at the end of a layer each row's sum, rounded once to f32, into its output. |
+
+**The rows' sums are fixed point** (#363): a 64-bit integer a value, in units of `4^e / 2^32` for
+a row whose activations were divided by `2^e` (their largest magnitude lies in `[2^(e-1), 2^e)`;
+the experts' output grows as the square of their input). The router weight of a pair carries the
+row's power of two, so the products come out in the units of the sum and are rounded to the nearest
+unit before `red.add` (`ares_er_sum_shift`, `ares_er_fixed` in `expertrows_down.cuh`). Integers add
+to the same bits in any order: a row's sum depends neither on the schedule of the blocks, nor on
+which round of a layer computed which expert, nor on when the CPU's sums came. With f32 `red.add`
+the 35B's prompt steps of more than eight rows changed in their last bits from run to run, and a
+long prompt carried that into another first token. A unit is far finer than what an expert's f16
+hidden values and its weights carry; `rows_of_any_magnitude_keep_their_precision` and
+`a_rows_sum_is_the_same_bits_whatever_the_order_of_its_adds` (`tests/expert_rows.rs`) hold it to
+the exact layer and to the bits.
 
 **Gate and up, in detail.**
 
@@ -581,6 +595,15 @@ norm's gate.
 
 - **The rotary table is built per step in f64**: an f32 angle is off by about 0.01 rad at position
   262k.
+- **YaRN** scales the table's angles past the trained context (#344): the angles of low frequency
+  are divided by the factor, those of high frequency kept, a ramp blends the pairs between, and
+  cosine and sine take a magnitude. The CPU references and the devices take the same arithmetic
+  from `crates/model/src/yarn.rs`, a port of ggml's. A file's `rope.scaling.*` keys set it; else
+  a load turns it on only when `--max-request-context` lets one request hold more than the
+  trained context, never by `--context` alone (the factor rounded up to a power of two,
+  `yarn::served_context`), and the SSD cache's fingerprint names it. Muse
+  Glimmer, whose rotated layers are all windowed, has none; the DFlash drafter keeps its own
+  positions unscaled, which can only cost acceptance, never a token.
 - **A step record**, uploaded once per step, tells the kernels each row's sequence and state slot,
   positions, how many rows were accepted, and which rows are certain: a prompt row or a row
   without a draft writes its state directly and needs no commit.
@@ -695,8 +718,12 @@ bits, and each is fixed by the row alone:
    serves rows over a list of ranges (`qwen4exp`) and the MTP chain's links, whose results are
    proposals.
 3. **Entries** are the caller's: with `q7` to `q4`, rows past the position where a tile leaves the
-   newest cells read it converted, through the item's swapped entry for sparse rows as for
-   dense windows.
+   newest cells read it converted, through the item's swapped entry for sparse rows and the
+   nodes of a draft tree as for dense windows. An item reads entries of one kind, exact or
+   converted, and an entry's number is a slot of that kind's pool: the planner cuts a row's cells
+   by the kinds of the entries it reads, the swapped one included, and stops on an item that names
+   an entry of the other kind. Until 2026-12-22 the nodes of a tree were cut by the table's kind
+   and read the exact pool at a page's number (#469).
 
 **Wide windows.** A window of more than 48 vectors (9 rows of the 27B's 6 query heads per KV head,
 5 of Flash-Next's 12) is two items over the same pieces and decodes every cell twice; a server's

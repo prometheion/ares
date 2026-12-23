@@ -154,9 +154,17 @@ impl Conductor {
     ) {
         // What the step carries: every row and the cells it reads.
         let load = self.parts.iter().fold(Load::default(), |load, part| {
-            load.plus(load_of(self.span, part.from, part.rows))
+            load.plus(match part.kind {
+                PartKind::Prefill { .. } => load_of(self.span, part.from, part.rows),
+                PartKind::Window => {
+                    let a = self.slots[part.slot as usize].as_ref();
+                    window_load(self.span, part, a.is_some_and(|a| a.tree_layout.is_some()))
+                }
+            })
         });
         self.draft_ahead();
+        // The expert counts before the step, or before its drafters' step.
+        let experts_before = self.experts_before.take().or_else(|| self.model.expert_counts());
         // The devices.
         let step_ms = match self.run_on_devices(used) {
             Ok(ms) => ms,
@@ -168,7 +176,9 @@ impl Conductor {
         // A step the model paused, or one that went on where it was paused, did
         // part of its rows' work.
         if observe && !self.output.paused {
-            self.prices.observe(load, step_ms);
+            let prompt = self.parts.iter().any(|p| matches!(p.kind, PartKind::Prefill { .. }));
+            let prices = if prompt { &mut self.prompt_prices } else { &mut self.prices };
+            prices.observe(load, step_ms);
         }
         self.tally_cache_worth();
         // The round took its chains and its rows.
@@ -192,6 +202,7 @@ impl Conductor {
             };
             self.stats.record_device(device, times, notice);
         }
+        self.count_experts(experts_before);
         if self.output.paused {
             // The model stopped between two pieces of the step: its rows run again
             // later, alone, and go on there. What the record carried for the step
@@ -630,6 +641,7 @@ impl Conductor {
                 context: self.spec.reduce(a.states[newest], first_cell),
             };
             writer.row_at(root, a.spans.rotary(first_cell)).map_err(full)?;
+            self.lora_rows.extend_from_slice(&a.lora);
             let sampler = a.sampler.row(
                 first_cell,
                 &a.tokens,
@@ -649,6 +661,7 @@ impl Conductor {
                     context: self.spec.reduce(states[i], position),
                 };
                 writer.row_at(row, a.spans.rotary(position)).map_err(full)?;
+                self.lora_rows.extend_from_slice(&a.lora);
                 let sampler = a.sampler.row(
                     position,
                     &a.tokens,

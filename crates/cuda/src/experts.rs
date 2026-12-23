@@ -1710,6 +1710,12 @@ impl ExpertShape {
         self.rows_hidden_scales_offset(n_rows) + 4 * u64::from(self.n_ff / 64) * self.pairs(n_rows)
     }
 
+    /// Bytes of the fixed-point sums of the routed experts of `n_rows` rows that
+    /// [`ExpertRowKernels::rows_down`] adds to: 8 bytes a value, `n_embd` values a row.
+    pub fn rows_sum_bytes(&self, n_rows: u32) -> u64 {
+        8 * u64::from(self.n_embd) * u64::from(n_rows)
+    }
+
     fn rows_hidden_scales_offset(&self, n_rows: u32) -> u64 {
         (2 * u64::from(self.n_ff) * self.pairs(n_rows)).next_multiple_of(16)
     }
@@ -1722,7 +1728,10 @@ impl ExpertShape {
         self.rows_activation_scales_offset(n_rows) + 4 * u64::from(n_rows)
     }
 
-    fn rows_activation_scales_offset(&self, n_rows: u32) -> u64 {
+    /// Where the f32 factors of the rows lie in their activations ([`Self::rows_activation_bytes`]),
+    /// one a row: the power of two each row was divided by. They set the fixed point of the
+    /// rows' sums ([`ExpertRowKernels::rows_down`]).
+    pub fn rows_activation_scales_offset(&self, n_rows: u32) -> u64 {
         let lines = (u64::from(self.n_embd) * 2).div_ceil(128) + 1;
         ((lines | 1) * 128 * u64::from(n_rows)).next_multiple_of(16)
     }
@@ -1765,9 +1774,14 @@ fn tile_index(tile: u32) -> Result<usize> {
 /// 2. [`ExpertRowKernels::rows_gate_up`] computes `silu(gate x) * (up x)` of every
 ///    pair and leaves it as f16 in the hidden buffer.
 /// 3. [`ExpertRowKernels::rows_down`] multiplies the hidden values by down, scales by
-///    the router weights and adds to the rows with `red.add`: the order in which a row's
-///    picks are added depends on the schedule, so the sum can differ in its last bit from
-///    run to run.
+///    the router weights and adds to the rows' sums with `red.add`, in fixed point
+///    (64-bit integers, [`ExpertShape::rows_sum_bytes`], in units of 4^e / 2^32 for a row
+///    whose activations were divided by 2^e): integers add up to the same bits in any
+///    order, so a row's sum depends neither on the schedule nor on how its picks were
+///    divided between calls.
+/// 4. [`ExpertRowKernels::rows_sum_fold`] adds the rows' sums, rounded once to f32, to
+///    their outputs, once every call has added to them ([`ExpertRowKernels::rows_sum_add`]
+///    adds f32 sums computed elsewhere, such as the CPU's).
 ///
 /// [`ExpertRowKernels::rows_experts`] runs stages 2 and 3. The plan does not depend on
 /// where the experts are, so one plan serves several calls of stages 2 and 3 with
@@ -1810,6 +1824,8 @@ pub struct ExpertRowKernels {
     /// tile, for gate and up and for down.
     gate_up: Vec<(u64, [Function; 4])>,
     down: Vec<(u64, [Function; 4])>,
+    sum_add: Function,
+    sum_fold: Function,
 }
 
 impl ExpertRowKernels {
@@ -1867,6 +1883,8 @@ impl ExpertRowKernels {
             plan_scatter: module.function("ares_er_plan_scatter")?,
             gate_up,
             down,
+            sum_add: module.function("ares_er_sum_add")?,
+            sum_fold: module.function("ares_er_sum_fold")?,
         })
     }
 
@@ -2023,14 +2041,17 @@ impl ExpertRowKernels {
 
     /// Multiplies the hidden values of every pair of the plan whose expert has an
     /// address by the expert's down matrix and the pair's router weight, and adds the
-    /// product to the pair's row of `out` with `red.add`.
+    /// product to the pair's row of `sum`, the rows' fixed-point sums
+    /// ([`ExpertShape::rows_sum_bytes`]), with `red.add`. The sums are the same bits
+    /// whatever the order of the adds; [`ExpertRowKernels::rows_sum_fold`] adds them to the
+    /// rows' f32 outputs.
     ///
     /// # Safety
     ///
     /// Those of [`ExpertRowKernels::rows_gate_up`], and: `hidden` must hold what that
     /// wrote for this plan and these `addresses` (or for an address table with
-    /// the same experts present); `out` `n_rows * n_embd` f32, 4-byte aligned, overlapping
-    /// nothing else named.
+    /// the same experts present); `sum` [`ExpertShape::rows_sum_bytes`] for `n_rows` rows,
+    /// 8-byte aligned, overlapping nothing else named.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn rows_down(
         &self,
@@ -2040,14 +2061,16 @@ impl ExpertRowKernels {
         tile: u32,
         addresses: DevicePtr,
         plan: DevicePtr,
+        act: DevicePtr,
         hidden: DevicePtr,
-        out: DevicePtr,
+        sum: DevicePtr,
     ) -> Result<()> {
         let (pairs, index) = Self::check_call(shape, n_rows, tile)?;
         check_align("expert addresses", addresses, 8)?;
         check_align("plan", plan, 16)?;
+        check_align("activations", act, 16)?;
         check_align("hidden values", hidden, 16)?;
-        check_align("expert output", out, 4)?;
+        check_align("experts' sums", sum, 8)?;
         let geometry = || invalid("expert shape", "sizes overflow".into());
         let down_offset =
             u32::try_from(shape.down_offset().ok_or_else(geometry)?).map_err(|_| geometry())?;
@@ -2058,7 +2081,8 @@ impl ExpertRowKernels {
             .ptr(plan)
             .ptr(hidden)
             .ptr(hidden.offset(shape.rows_hidden_scales_offset(n_rows)))
-            .ptr(out)
+            .ptr(act.offset(shape.rows_activation_scales_offset(n_rows)))
+            .ptr(sum)
             // No scratch and the atomic sum: the kernel's other branch is kept for the layout
             // nvcc gives it (`kernels/expertrows_down.cuh`).
             .ptr(DevicePtr::NULL)
@@ -2092,13 +2116,82 @@ impl ExpertRowKernels {
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
-        out: DevicePtr,
+        sum: DevicePtr,
     ) -> Result<()> {
         // SAFETY: the caller's guarantees are those of the functions called.
         unsafe {
             self.rows_gate_up(stream, shape, n_rows, tile, addresses, plan, act, hidden)?;
-            self.rows_down(stream, shape, n_rows, tile, addresses, plan, hidden, out)
+            self.rows_down(stream, shape, n_rows, tile, addresses, plan, act, hidden, sum)
         }
+    }
+
+    /// Adds the f32 values of `n_rows` rows at `x` to their fixed-point sums at `sum` (as
+    /// [`ExpertRowKernels::rows_down`] adds a product): sums of experts computed elsewhere,
+    /// such as the CPU's. `factors` are the rows' factors, as their activations hold them
+    /// ([`ExpertShape::rows_activation_scales_offset`]). The sums are the same bits whatever
+    /// the order of the adds.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `sum` must address
+    /// `n_rows * n_embd` sums (8 bytes each, 8-byte aligned), `x` as many f32 values and
+    /// `factors` `n_rows` f32 values, `sum` overlapping neither.
+    pub unsafe fn rows_sum_add(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        factors: DevicePtr,
+        sum: DevicePtr,
+        x: DevicePtr,
+    ) -> Result<()> {
+        let values = Self::sum_values(shape, n_rows)?;
+        if values == 0 {
+            return Ok(());
+        }
+        check_align("experts' sums", sum, 8)?;
+        let args = Args::new().ptr(sum).ptr(x).ptr(factors).u32(shape.n_embd).u32(values);
+        // SAFETY: the argument list matches ares_er_sum_add; the ranges are the caller's
+        // guarantee.
+        unsafe { self.sum_add.launch(stream, [values.div_ceil(256), 1, 1], [256, 1, 1], 0, args) }
+    }
+
+    /// Adds the fixed-point sums of `n_rows` rows at `sum`, each rounded once to f32, to
+    /// their f32 values at `out`: the rows' sums of the routed experts into the layer's
+    /// output, once every [`ExpertRowKernels::rows_down`] and
+    /// [`ExpertRowKernels::rows_sum_add`] of the layer has added to them. `factors` as for
+    /// [`ExpertRowKernels::rows_sum_add`].
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `out` must address
+    /// `n_rows * n_embd` f32 values, `sum` as many sums (8 bytes each, 8-byte aligned) and
+    /// `factors` `n_rows` f32 values, `out` overlapping neither.
+    pub unsafe fn rows_sum_fold(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        factors: DevicePtr,
+        out: DevicePtr,
+        sum: DevicePtr,
+    ) -> Result<()> {
+        let values = Self::sum_values(shape, n_rows)?;
+        if values == 0 {
+            return Ok(());
+        }
+        check_align("experts' sums", sum, 8)?;
+        let args = Args::new().ptr(out).ptr(sum).ptr(factors).u32(shape.n_embd).u32(values);
+        // SAFETY: the argument list matches ares_er_sum_fold; the ranges are the caller's
+        // guarantee.
+        unsafe { self.sum_fold.launch(stream, [values.div_ceil(256), 1, 1], [256, 1, 1], 0, args) }
+    }
+
+    /// The values of `n_rows` rows of the shape, if they fit in 32 bits.
+    fn sum_values(shape: &ExpertShape, n_rows: u32) -> Result<u32> {
+        n_rows.checked_mul(shape.n_embd).ok_or_else(|| {
+            invalid("experts' sums", format!("{n_rows} rows of {} values", shape.n_embd))
+        })
     }
 }
 

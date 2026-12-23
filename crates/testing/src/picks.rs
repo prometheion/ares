@@ -41,7 +41,8 @@ impl TokenPick {
 /// tokens): the two runs then have the same distribution up to rounding, and
 /// the pick is one of its near-equal tokens. A different pick under a
 /// different distribution (a wrong state) fails. The tokens after the first
-/// that differs have different contexts and are not compared.
+/// that differs have different contexts and are not compared, and the runs may then end at
+/// different lengths. Runs without such a tie must be of one length.
 ///
 /// # Panics
 ///
@@ -55,10 +56,7 @@ pub fn assert_close(what: &str, got: &[TokenPick], want: &[TokenPick], limit: f3
 
 /// [`assert_close`] as a result, so that a test can show that it fails.
 pub fn close(got: &[TokenPick], want: &[TokenPick], limit: f32) -> Result<(), String> {
-    if want.len() != got.len() {
-        return Err(format!("{} tokens against {}", got.len(), want.len()));
-    }
-    if want.is_empty() {
+    if want.is_empty() || got.is_empty() {
         return Err("no token probability was reported".into());
     }
     for (i, (g, w)) in got.iter().zip(want).enumerate() {
@@ -92,6 +90,11 @@ pub fn close(got: &[TokenPick], want: &[TokenPick], limit: f32) -> Result<(), St
         }
         return Ok(());
     }
+    // The same tokens as far as the shorter goes: then it ended where the other went on. (After a
+    // near tie each run goes its own way, to its own end.)
+    if want.len() != got.len() {
+        return Err(format!("{} tokens against {}", got.len(), want.len()));
+    }
     Ok(())
 }
 
@@ -101,6 +104,19 @@ mod tests {
 
     fn pick(token: u32, logprob: f32, top: &[(u32, f32)]) -> TokenPick {
         TokenPick { token, logprob, top: top.to_vec() }
+    }
+
+    #[test]
+    fn runs_of_different_lengths_are_close_only_after_a_near_tie() {
+        let same = [pick(3, -1.0, &[]), pick(5, -2.0, &[])];
+        assert!(close(&same, &same[..1], 5e-2).unwrap_err().contains("2 tokens against 1"));
+        assert!(close(&same, &[], 5e-2).is_err() && close(&[], &same, 5e-2).is_err());
+        // Token 1 is a near tie, and one run ends soon after it.
+        let long = [same[0].clone(), pick(5, -2.0, &[(6, -2.01)]), pick(7, -1.0, &[])];
+        let short = [same[0].clone(), pick(6, -2.0, &[(5, -2.02)])];
+        assert_eq!(close(&long, &short, 5e-2), Ok(()));
+        let far = [same[0].clone(), pick(6, -1.0, &[(5, -2.5)])];
+        assert!(close(&long, &far, 5e-2).unwrap_err().contains("not a near tie"));
     }
 
     #[test]

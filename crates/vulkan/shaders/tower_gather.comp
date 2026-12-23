@@ -1,0 +1,27 @@
+#version 450
+#include "tower_common.glsl"
+
+// Rows by index (CUDA's `ares_tower_gather`): dst[r] = src[index[r]] for `n_rows` rows of
+// `width` f32 values (`width` a multiple of 4), `index` u32 values. One invocation per four
+// values.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t src;
+    uint64_t dst;
+    uint64_t index;
+    uint n_rows;
+    uint width;
+} pc;
+
+void main() {
+    const uint64_t c = ares_group() * 256 + gl_LocalInvocationID.x;
+    const uint quads = pc.width / 4;
+    if (c >= uint64_t(pc.n_rows) * quads) {
+        return;
+    }
+    const uint64_t r = c / quads;
+    const uint64_t q = c - r * quads;
+    const uint from = ldu(pc.index + 4 * r);
+    LVec4(pc.dst + 16 * c).v[0] = ldv4(pc.src + 16 * (uint64_t(from) * quads + q));
+}

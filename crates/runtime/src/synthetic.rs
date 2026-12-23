@@ -159,6 +159,10 @@ pub struct SyntheticConfig {
     /// The branch state slots the model says its steps hold for draft trees
     /// ([`Model::tree_branch_slots`]). `None`: what the rows of a step allow.
     pub tree_slots: Option<u32>,
+    /// The cells the model says a row reads ([`Model::attention_span`]). None of
+    /// its kernels reads any (0), but a test may give the executor a cost by
+    /// cells ([`crate::testing::HostExecutor::with_record_cost`]).
+    pub attention_span: u32,
     pub seed: u64,
 }
 
@@ -199,6 +203,7 @@ impl SyntheticConfig {
             mtp_probability: None,
             mtp_paused: Arc::default(),
             tree_slots: None,
+            attention_span: 0,
             seed: 0x5eed,
         }
     }
@@ -437,6 +442,9 @@ pub struct SyntheticModel {
     /// The LoRA adapters the model claims to have been loaded with: the records carry their
     /// scales, which the host executors do nothing with.
     lora: Option<crate::LoraModel>,
+    /// The expert counts the model claims, for a model that plays one that streams its experts
+    /// ([`SyntheticModel::counting_experts`]).
+    experts: Option<Mutex<ares_api::ExpertCounts>>,
 }
 
 impl SyntheticModel {
@@ -449,7 +457,35 @@ impl SyntheticModel {
             seen: Arc::default(),
             measured: Default::default(),
             lora: None,
+            experts: None,
         })
+    }
+
+    /// The model, playing one that streams its experts: the host executor counts for every
+    /// step of `rows` rows ([`SyntheticModel::count_step`]) as many picks and hits, one miss
+    /// from RAM and 10 µs of waiting.
+    pub fn counting_experts(mut self) -> Self {
+        self.experts = Some(Mutex::default());
+        self
+    }
+
+    /// Drops what the model counted, as the fill of a real model's tiers drops what its store
+    /// counted and its totals had not taken.
+    pub fn drop_expert_counts(&self) {
+        if let Some(experts) = &self.experts {
+            *experts.lock().unwrap() = ares_api::ExpertCounts::default();
+        }
+    }
+
+    /// Counts the experts of a step of `rows` rows, for a model that plays one that streams them.
+    pub fn count_step(&self, rows: u32) {
+        if let Some(experts) = &self.experts {
+            let mut experts = experts.lock().unwrap();
+            experts.picks += u64::from(rows);
+            experts.hits += u64::from(rows);
+            experts.from_ram += 1;
+            experts.wait_us += 10;
+        }
     }
 
     /// The model with LoRA adapters of these starting scales, in order.
@@ -589,6 +625,10 @@ impl Model for SyntheticModel {
         self.lora.clone()
     }
 
+    fn expert_counts(&self) -> Option<ares_api::ExpertCounts> {
+        Some(*self.experts.as_ref()?.lock().unwrap())
+    }
+
     fn measuring(&self, on: bool) {
         if !on {
             self.measured.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -669,8 +709,7 @@ impl Model for SyntheticModel {
     }
 
     fn attention_span(&self) -> u32 {
-        // No kernel of this model reads a sequence's earlier cells.
-        0
+        self.config.attention_span
     }
 
     fn context(&self) -> ContextSpec {

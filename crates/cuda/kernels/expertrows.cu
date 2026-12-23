@@ -21,3 +21,26 @@ ARES_ER_GATE_UP_SIZES(ares_er_gate_up_iq1_m, ErIQ1M)
 ARES_ER_GATE_UP_SIZES(ares_er_gate_up_iq1_s, ErIQ1S)
 
 ARES_ER_DOWN_SIZES(ares_er_down_q2_0, ErQ20)
+
+// sum[row][i] += x[row][i] in the units of the row's fixed-point sum, for `rows` rows of
+// `n_embd` values whose activations were divided by `factors[row]`: what the CPU computed of
+// a layer's experts, into the rows' sums. One thread per value.
+extern "C" __global__ void ares_er_sum_add(unsigned long long* sum, const float* x, const float* factors,
+                                           uint32_t n_embd, uint32_t values) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < values) {
+        sum[i] += ares_er_fixed(ldexpf(x[i], ares_er_sum_shift(factors[i / n_embd])));
+    }
+}
+
+// out[row][i] += sum[row][i], rounded once to f32, for `rows` rows of `n_embd` values as in
+// ares_er_sum_add: the routed experts' sum of each row into the layer's output, once every
+// round and the CPU have added to it. One thread per value.
+extern "C" __global__ void ares_er_sum_fold(float* out, const unsigned long long* sum, const float* factors,
+                                            uint32_t n_embd, uint32_t values) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < values) {
+        const float units = __ll2float_rn(static_cast<long long>(sum[i]));
+        out[i] += ldexpf(units, -ares_er_sum_shift(factors[i / n_embd]));
+    }
+}

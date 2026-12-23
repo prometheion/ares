@@ -388,15 +388,18 @@ impl<B: MixtureGpu> Flow<B> {
     /// Adds what the wide steps found since the last call to the totals. The experts of a
     /// layer that a wide step found in a slot are hits and the others are picks the store
     /// counts when it brings them (as misses, never as hits).
+    /// The totals are added to under the feed lock, so that what the feed has counted and the
+    /// totals always sum to every count once (`Qwen4Exp::expert_counts` reads both).
     pub(super) fn fold_wide(&self) {
-        let wide = self.lock_feed().take_wide();
+        let mut feed = self.lock_feed();
+        let wide = feed.take_wide();
         let found = wide.picked - wide.missing;
         let mut totals = self.totals.lock().unwrap_or_else(|e| e.into_inner());
         totals.picks += found;
         totals.hits += found;
-        totals.wait_us +=
-            (wide.compute_wait + wide.bring_wait + wide.round_wait).as_micros() as u64;
+        totals.wait_us += wide_wait_us(&wide);
         drop(totals);
+        drop(feed);
         self.wide.lock().unwrap_or_else(|e| e.into_inner()).add(&wide);
     }
 
@@ -1483,6 +1486,11 @@ fn kept_given_line(short: u64, kept: u64, of: Option<KeptConversation>) -> Strin
         Bytes(short),
         Bytes(kept)
     )
+}
+
+/// Microseconds the layers of wide steps waited for what they missed, as the totals count them.
+pub(super) fn wide_wait_us(wide: &WideStats) -> u64 {
+    (wide.compute_wait + wide.bring_wait + wide.round_wait).as_micros() as u64
 }
 
 #[cfg(test)]

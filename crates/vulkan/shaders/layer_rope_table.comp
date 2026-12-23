@@ -16,6 +16,13 @@
 //   wraps around the circle by itself and loses nothing;
 // - the frequency of pair p is r^p with r = freq_base^(-2 / rot), which the host passes as
 //   a fraction of 2^64 (`r64`), raised by squaring.
+// - YaRN (`inv64` not 0) multiplies pair p's turns by s = mix + (1 - mix) / factor, a
+//   fraction of 2^64 too: `inv64` is 1 / factor, `keep64` the share of the trained angle
+//   the pairs up to `low` keep, and the ramp falls from there to 0 at pair `high` by
+//   `ramp64` = (2^64 - 1) / (high - low) a pair. Cosine and sine are then multiplied by
+//   `magnitude`. This is ggml's rope_yarn (ggml/src/ggml-cpu/ops.cpp at commit
+//   71cc0a444e7dd81c600c660a3a863158bc7e2ddf, MIT), whose bounds are whole pairs, in
+//   integers.
 //
 // One invocation per (row, pair). Grid: ceil(n_rows * rot / 2 / 256) workgroups.
 layout(local_size_x = 256) in;
@@ -30,6 +37,12 @@ layout(push_constant, std430) uniform Push {
     uint s2;
     uint s3;
     uint normal;
+    uint64_t inv64;
+    uint64_t keep64;
+    uint64_t ramp64;
+    uint low;
+    uint high;
+    float magnitude;
 } pc;
 
 #include "trig.glsl"
@@ -69,11 +82,21 @@ void main() {
         }
         square = mulhi64(square, square);
     }
-    const uint64_t turns = is_one ? INV_TWO_PI : mulhi64(power, INV_TWO_PI);
+    uint64_t turns = is_one ? INV_TWO_PI : mulhi64(power, INV_TWO_PI);
+    if (pc.inv64 != 0) {
+        uint64_t mix = 0;
+        if (p <= pc.low) {
+            mix = pc.keep64;
+        } else if (p < pc.high) {
+            mix = mulhi64(pc.ramp64 * uint64_t(pc.high - p), pc.keep64);
+        }
+        // s = 1 / factor + mix (1 - 1 / factor); ~inv64 is 1 - 1 / factor less 2^-64.
+        turns = mulhi64(turns, pc.inv64 + mulhi64(mix, ~pc.inv64));
+    }
     // The angle in turns, modulo one turn: the product wraps. A negative position is its
     // two's complement, which is the same modulo 2^64.
     const uint64_t phase = uint64_t(int64_t(position)) * turns;
 
-    vec2 cs = ares_cos_sin_turns(phase);
+    vec2 cs = ares_cos_sin_turns(phase) * pc.magnitude;
     LVec2(pc.table + 8 * id).v[0] = cs;
 }

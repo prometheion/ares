@@ -28,7 +28,10 @@ A route of another API calls these and writes the pieces in its own format.
   [Speculation](speculation.md#the-text-with-drafts-is-the-text-without)).
 - **Prefix cache.** Always on. `usage.prompt_tokens_details.cached_tokens` says how much of the
   prompt came from the cache (as OpenAI writes it).
-- **`n` completions** are `n` requests that read the prompt once.
+- **`n` completions** are `n` requests that read the prompt once. Each copy of the request lives
+  only until the engine has its tokens, the last completion takes the request itself, and the
+  splitters of their tool calls share one map of the tools' schemas: a large prompt or a large set
+  of tools is not held `n` times, nor while the replies run.
 - **Probabilities** of the tokens come back streamed or not ([Sampling](sampling.md#probabilities)).
 - **Structured output.** `grammar`, `json_schema` and `response_format` on chat and completions; a
   model that thinks is free while it thinks.
@@ -708,13 +711,15 @@ model is known, because a trigger counts prompt tokens.
   by default, or `tool_uses`), except the last `keep.value` calls (3) and the tools in
   `exclude_tools`. `clear_tool_inputs` sets their arguments to `{}`. It does nothing when it would
   remove fewer than `clear_at_least` tokens. Anthropic does not publish its placeholder; this one
-  is Ares' own.
+  is Ares' own. It may be given once.
 - The response lists what changed the prompt in `context_management.applied_edits`
   (`cleared_thinking_turns` or `cleared_tool_uses`, and `cleared_input_tokens`), in the message
   and a stream's last `message_delta`; an empty list when nothing did; no member without edits.
   `/v1/messages/count_tokens` adds `context_management.original_input_tokens`.
 - The counts come from rendering and tokenizing before and after an edit that changes the prompt
-  (no device). A cleared result mid-conversation parts the prompt from the cached one there, as at
+  (no device); a count copies only the prompt, and the prompt is copied to be put back only for
+  `clear_at_least`. Finding what to clear takes one pass over the conversation, not one for each
+  call (#398). A cleared result mid-conversation parts the prompt from the cached one there, as at
   Anthropic; checkpoints at message boundaries limit the cost to the rows after it.
 
 **Claude Code.** Every request of Claude Code 2.1.301 has `context_management` with
@@ -832,9 +837,13 @@ Only this API's members are read: the chat route's sampler fields (`top_k`, `min
   conversation") the oldest turns leave whole until the prompt and one reply token fit. A turn is
   a user message and what follows up to the next (answer, calls, results, so no result loses its
   call). The leading system messages and the last turn stay; a conversation that does not fit with
-  its last turn alone gets the error. The number of turns is found by halving, counting the prompt
-  for each try (`responses::truncate`). The cut parts the prompt from a cached one at its first
-  turn.
+  its last turn alone gets the error. The whole prompt is counted once; when it does not fit, the
+  search for the number of turns starts at the turns that would fit if all were of a size (the
+  context over the whole count), steps from there twice as far each time until a try goes the
+  other way, then halves between the two (`responses::DropSearch`). A conversation just past the
+  context, as an agent's is at each turn, takes a few counts; one of which little fits starts near
+  its end. Each try counts only the turns it keeps, and copies only those (#399). The cut parts
+  the prompt from a cached one at its first turn.
 - **The usage.** `input_tokens` is the whole prompt, `input_tokens_details.cached_tokens` the part
   from the prefix cache, `output_tokens` what was generated, and
   `output_tokens_details.reasoning_tokens` the thinking. The response has the chat route's `timings`
@@ -844,7 +853,11 @@ Only this API's members are read: the chat route's sampler fields (`top_k`, `min
 - **Said back:** `instructions`, `max_output_tokens`, `temperature`, `top_p`, `tools`,
   `tool_choice`, `parallel_tool_calls`, `text`, `reasoning`, `metadata` and `user` as given (`null`
   where not given, except the model defaults named above), the `truncation` asked for (`disabled`
-  without one), `store: false`, `background: false`, `previous_response_id: null`.
+  without one), `store: false`, `background: false`, `previous_response_id: null`. They are said
+  back in `response.created`, `response.in_progress` and the response at the end, not in the
+  reports of progress, which come once a step of the prompt and name only the response; and
+  `metadata` is held to OpenAI's limits (16 pairs, keys of 64 characters, string values of 512).
+  The reply's size does not grow with the request's beyond that (#400).
 
 **Truncation and context shift elsewhere** (F18 of the feature checklist). A cut of a prompt to its
 last tokens is not built, and context shift is not possible:

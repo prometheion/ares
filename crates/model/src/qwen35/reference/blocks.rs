@@ -247,6 +247,7 @@ impl Reference<'_, '_> {
     fn rope_table_at(&self, at: [usize; 3]) -> Vec<(f64, f64)> {
         let rope = &self.config.attention.rope;
         let total: usize = rope.sections.iter().sum();
+        let correction = rope.yarn.map_or([0.0; 2], |y| y.correction(rope.dim, rope.freq_base));
         (0..rope.dim / 2)
             .map(|p| {
                 let sector = p % total;
@@ -257,8 +258,7 @@ impl Reference<'_, '_> {
                     || (kind == 0 && sector < 3 * s[0]);
                 let position = if in_section { at[kind] as f64 } else { 0.0 };
                 let freq = f64::from(rope.freq_base).powf(-2.0 * p as f64 / rope.dim as f64);
-                let angle = position * freq;
-                (angle.cos(), angle.sin())
+                crate::yarn::rotation(rope.yarn.as_ref(), position * freq, p, correction)
             })
             .collect()
     }

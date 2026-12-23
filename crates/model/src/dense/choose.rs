@@ -245,6 +245,10 @@ pub struct LayoutProbe {
 pub struct LayoutReport {
     /// The shapes that were probed.
     pub probes: Vec<LayoutProbe>,
+    /// The rows of a decode step the model's products were probed at (set by the load, not by
+    /// the chooser) and of a group of prompt rows.
+    pub decode_rows: u32,
+    pub prompt_rows: u32,
     /// What preparing an input by a launch of its own was measured to take:
     /// the width of the input, its rows, and the milliseconds for 8-bit
     /// activations and for f16.
@@ -486,6 +490,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             timed: HashMap::new(),
             preps: HashMap::new(),
             report: LayoutReport {
+                prompt_rows: prompt_rows.clamp(1, PROBE_PROMPT_ROWS),
                 full_rate: kernels.tensor_cores_full_rate(),
                 prefill_family: kernels.prefill_family(),
                 ..LayoutReport::default()

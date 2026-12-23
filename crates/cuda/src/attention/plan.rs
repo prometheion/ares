@@ -763,7 +763,12 @@ impl Planner {
         });
     }
 
-    /// A row of a draft tree that must have the bits it has alone in a step.
+    /// A row of a draft tree that must have the bits it has alone in a step: the row at cell
+    /// `pos` that sees `ranges` (the canonical cells before its window, then the cell of each
+    /// of its ancestors and its own, root first) is the row alone at the position of its depth,
+    /// whose cells are the same number from 0 on. It is cut into the pieces of that row alone
+    /// (`Planner::tree_pieces`). `swap` names one tile and the entry the row reads it from
+    /// instead of the table's, as in [`Planner::window`].
     pub fn tree_row(
         &mut self,
         table: u32,
@@ -779,9 +784,16 @@ impl Planner {
             "the table has {} entries, {need} are needed",
             entries.len()
         );
+        // The row reads the swapped tile from its entry, so its pieces are cut by that entry's
+        // kind, as a window's rows are.
+        let mut kinds = Self::kinds(entries);
+        if let Some((tile, entry)) = swap {
+            assert!((tile as usize) < kinds.len(), "tile {tile} is past the row's cells");
+            kinds[tile as usize] = entry & CONVERTED_BIT != 0;
+        }
         self.sparse.push(Sparse {
             table,
-            kinds: Self::kinds(entries),
+            kinds,
             row,
             pos,
             ranges: ranges.to_vec(),
@@ -823,6 +835,50 @@ impl Planner {
             }
         }
         out
+    }
+
+    /// The pieces of a row of a draft tree that sees `ranges`: the pieces of the row alone at
+    /// the position of its depth (`pieces_of_entries` over the cells `0..n`, `n` the cells the
+    /// tree row sees), with the `j`-th of those cells read from the `j`-th cell of `ranges`.
+    /// A kernel walks an item's cells in the order of its ranges, in chunks counted from the
+    /// item's first cell, so the tree row reads the same values in the same chunks and merges
+    /// the same partial states as the row alone: its bits. The cells past the canonical ones
+    /// are the window's own, in exact entries for both, so the kinds agree.
+    fn tree_pieces(kinds: &[bool], ranges: &[Range<u32>], pieces_wanted: u32) -> Vec<Piece> {
+        let total: u32 = ranges.iter().map(|r| r.end - r.start).sum();
+        // `ranges` cut at the `j`-th cell: the cells `from..to` of the list.
+        let cells = |from: u32, to: u32| -> Vec<Range<u32>> {
+            let mut out: Vec<Range<u32>> = Vec::new();
+            let mut before = 0;
+            for r in ranges {
+                let len = r.end - r.start;
+                let (a, b) = (from.max(before), to.min(before + len));
+                if a < b {
+                    let cell = r.start + (a - before)..r.start + (b - before);
+                    match out.last_mut() {
+                        Some(last) if last.end == cell.start => last.end = cell.end,
+                        _ => out.push(cell),
+                    }
+                }
+                before += len;
+            }
+            out
+        };
+        Self::pieces_of_entries(kinds, 0..total, pieces_wanted)
+            .into_iter()
+            .map(|piece| {
+                let ranges: Vec<Range<u32>> =
+                    piece.ranges.iter().flat_map(|r| cells(r.start, r.end)).collect();
+                debug_assert!(
+                    ranges
+                        .iter()
+                        .flat_map(|r| r.clone())
+                        .all(|cell| kinds[(cell / ENTRY_CELLS) as usize] == piece.converted),
+                    "a tree row reads a cell of another kind than its row alone"
+                );
+                Piece { converted: piece.converted, ranges }
+            })
+            .collect()
     }
 
     fn pieces_of_ranges(
@@ -1140,11 +1196,11 @@ impl Planner {
         for s in &self.sparse {
             let cells: u64 = s.ranges.iter().map(|r| u64::from(r.end - r.start)).sum();
             let wanted = if s.alone { alone_pieces } else { pieces_for(cells) };
-            // A tree row whose cells run on from the first is cut as a dense row alone is (its
-            // canonical cells contiguous from 0: the root row and a straight-line tree); a
-            // branch, and every row of a sparse layer, keeps the cut of a sparse row alone.
-            let pieces = if s.tree && s.ranges.len() == 1 && s.ranges[0].start == 0 {
-                Self::pieces_of_entries(&s.kinds, 0..s.ranges[0].end, alone_pieces)
+            // A row of a draft tree is cut as the row alone at the position of its depth (a
+            // branch too, whose ancestors' cells are not the ones before its own); every row
+            // of a sparse layer keeps the cut of a sparse row alone.
+            let pieces = if s.tree {
+                Self::tree_pieces(&s.kinds, &s.ranges, alone_pieces)
             } else {
                 Self::pieces_of_ranges(&s.kinds, &s.ranges, wanted, self.cfg.min_piece_cells)
             };
@@ -1288,6 +1344,20 @@ impl Builder {
             if let Some(window) = sliding {
                 assert_eq!(shape, 4, "a sliding item runs on the prompt kernel (shape Prompt128)");
                 assert!(window > 0, "a sliding item needs a window");
+            }
+            // An item reads the entries of one kind: the swapped tile in an item of the other
+            // would send the kernel to a slot by a page's number, or to a page by a slot's.
+            if swap_tile != 0
+                && piece.ranges.iter().any(|r| {
+                    (r.start / ENTRY_CELLS..r.end.div_ceil(ENTRY_CELLS)).contains(&(swap_tile - 1))
+                })
+            {
+                assert_eq!(
+                    piece.converted,
+                    swap_entry & CONVERTED_BIT != 0,
+                    "the item of tile {} names an entry of the other kind",
+                    swap_tile - 1
+                );
             }
             let ranges_off = self.plan.ranges.len() as u32;
             let mut before = 0;
@@ -1642,6 +1712,73 @@ mod tests {
         }
     }
 
+    /// The cells an item reads in the order the kernel walks them, each named by `name`.
+    fn walked(plan: &Plan, item: &AttnItem, name: impl Fn(u32) -> u32) -> Vec<u32> {
+        let ranges = &plan.ranges[item.ranges_off as usize..][..3 * item.n_ranges as usize];
+        ranges.chunks(3).flat_map(|r| r[0]..r[1]).map(name).collect()
+    }
+
+    #[test]
+    fn a_branch_of_a_tree_is_cut_as_the_row_alone_at_its_depth() {
+        let geo = geometry();
+        let cfg = PlanConfig::for_multiprocessors(28);
+        // Converted entries up to the one before the window's, which is exact as the window's
+        // are (a tile that leaves the newest cells: the swap below converts it for the row),
+        // with more cells before the window than one piece takes, so the row alone has several
+        // pieces.
+        let entries: Vec<u32> =
+            (0..40u32).map(|e| if e >= 36 { 500 + e } else { e | CONVERTED_BIT }).collect();
+        let base = 37 * ENTRY_CELLS + 10;
+        // Rows 0 (the newest token), 1 and 2 (two children of it), 3 (a child of row 2) and
+        // 4 (a child of row 3): row 4 is at depth 3, behind the rows 0, 2 and 3.
+        let path = [0u32, 2, 3, 4];
+        let depth = path.len() as u32 - 1;
+        let ranges: Vec<Range<u32>> = std::iter::once(0..base)
+            .chain(path.iter().map(|&row| base + row..base + row + 1))
+            .collect();
+        let pos = base + 4;
+        for swap in [None, Some((36u32, 900u32 | CONVERTED_BIT))] {
+            let mut tree = Planner::new(geo, cfg, 1);
+            tree.tree_row(0, &entries, 0, pos, &ranges, swap);
+            let tree = tree.finish();
+            let mut alone = Planner::new(geo, cfg, 1);
+            alone.window(0, &entries, 0, 1, base + depth, swap);
+            let alone = alone.finish();
+            // The cell a tree row reads in place of a cell of the row alone.
+            let logical = |cell: u32| match path.iter().position(|&row| base + row == cell) {
+                Some(at) => base + at as u32,
+                None => cell,
+            };
+            let items =
+                |plan: &Plan, name: &dyn Fn(u32) -> u32| -> Vec<(u32, u32, u32, Vec<u32>)> {
+                    let mut items: Vec<_> = plan
+                        .items
+                        .iter()
+                        .map(|i| (i.kv_head, i.slot, i.flags & !ITEM_CAUSAL, walked(plan, i, name)))
+                        .collect();
+                    items.sort_by_key(|i| (i.0, i.1));
+                    items
+                };
+            let tree_items = items(&tree, &logical);
+            let alone_items = items(&alone, &|cell| cell);
+            assert!(tree_items.len() > geo.kv_heads as usize, "several pieces");
+            assert_eq!(tree_items, alone_items, "swap {swap:?}");
+            assert_eq!(tree.rows[0].n_slots, alone.rows[0].n_slots);
+            // The swapped tile is read from its converted entry, as the row alone reads it.
+            if let Some((tile, _)) = swap {
+                let swapped = tree.items.iter().find(|i| {
+                    walked(&tree, i, |c| c).iter().any(|&cell| cell / ENTRY_CELLS == tile)
+                });
+                let swapped = swapped.expect("an item reads the swapped tile");
+                assert_ne!(swapped.flags & ITEM_CONVERTED, 0);
+                assert_eq!(
+                    (swapped.swap_tile, swapped.swap_entry),
+                    (tile + 1, 900 | CONVERTED_BIT)
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_window_cuts_every_row_as_the_row_alone_whatever_else_the_step_holds() {
         let geo = geometry();
@@ -1732,6 +1869,45 @@ mod tests {
             .collect();
         assert!(rows.len() > 1, "the row is cut into the budget's pieces");
         assert!(rows.iter().all(|i| !i.direct()));
+    }
+
+    /// The nodes of a draft tree from the point on where a tile leaves the newest cells read it
+    /// from the entry they are given, so their pieces are cut by that entry's kind. Until #469
+    /// they were cut by the table's: an item for exact entries that named a converted one, whose
+    /// page number the kernel took for a slot of the exact pool.
+    #[test]
+    fn a_row_of_a_tree_reads_a_tile_from_another_entry_in_an_item_of_its_kind() {
+        let geo = CacheGeometry { k: CacheFormat::Q5, v: CacheFormat::Q5, ..geometry() };
+        let cfg = PlanConfig::for_multiprocessors(28);
+        // Tile 0 exact, tiles 1 and 2 converted, tile 3 exact in the table and read converted
+        // (it leaves the newest cells inside the window), tiles 4 and 5 exact.
+        let mut entries: Vec<u32> = (0..6u32).map(|e| 100 + e).collect();
+        entries[1] |= CONVERTED_BIT;
+        entries[2] |= CONVERTED_BIT;
+        let swap = (3u32, 9 | CONVERTED_BIT);
+        // A path of the tree (its cells follow each other), and a branch.
+        let path: Vec<Range<u32>> = std::iter::once(0..645).collect();
+        for ranges in [path, vec![0..641, 643..645]] {
+            let mut planner = Planner::new(geo, cfg, 1);
+            planner.tree_row(0, &entries, 0, 644, &ranges, Some(swap));
+            let plan = planner.finish();
+            let mut cells = 0;
+            for item in plan.items.iter().filter(|i| i.kv_head == 0) {
+                assert_eq!((item.swap_tile, item.swap_entry), (swap.0 + 1, swap.1));
+                let list = &plan.ranges[item.ranges_off as usize..][..3 * item.n_ranges as usize];
+                for cell in list.chunks(3).flat_map(|r| r[0]..r[1]) {
+                    let tile = cell / ENTRY_CELLS;
+                    let entry = if tile == swap.0 { swap.1 } else { entries[tile as usize] };
+                    assert_eq!(
+                        item.flags & ITEM_CONVERTED != 0,
+                        entry & CONVERTED_BIT != 0,
+                        "cell {cell} of {ranges:?}"
+                    );
+                    cells += 1;
+                }
+            }
+            assert_eq!(cells, ranges.iter().map(|r| r.end - r.start).sum::<u32>());
+        }
     }
 
     #[test]

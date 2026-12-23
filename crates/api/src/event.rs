@@ -201,6 +201,12 @@ pub struct Usage {
     /// them per request.
     #[serde(default)]
     pub drafts: Option<Drafts>,
+    /// How the experts of the steps the request ran in were found
+    /// ([`ExpertCounts`](crate::ExpertCounts)); `None` from an engine whose model does not
+    /// stream its experts. Boxed: the usage travels in every reply's last event, which most
+    /// models leave without it.
+    #[serde(default)]
+    pub experts: Option<Box<crate::ExpertCounts>>,
     /// The most context this request could hold, prompt and reply together: the model's own,
     /// the pool's and `--max-request-context`, whichever is smallest. 0 from an engine that
     /// does not say.

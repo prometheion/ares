@@ -1,0 +1,23 @@
+#version 450
+#include "common.glsl"
+
+// out[i] = silu(gate[i]) * up[i]. Grid ceil(n / 256), 256 threads; the
+// workgroup index is folded into one logical dimension (ares_group).
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t gate;
+    uint64_t up;
+    uint64_t dst;
+    uint n;
+} pc;
+
+void main() {
+    const uint64_t g = ares_group() * 256ul + uint64_t(gl_LocalInvocationID.x);
+    if (g < uint64_t(pc.n)) {
+        const uint64_t at = 4ul * g;
+        const float x = FloatRefRO(pc.gate + at).v[0];
+        precise float d = 1.0 + exp(-x);
+        FloatRef(pc.dst + at).v[0] = div_rn(x, d) * FloatRefRO(pc.up + at).v[0];
+    }
+}

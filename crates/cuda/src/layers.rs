@@ -568,6 +568,27 @@ pub struct RopeParams {
     pub sections: [u32; 4],
     /// Plain adjacent-pair RoPE: every pair takes the token position, without sections.
     pub normal: bool,
+    /// How the angles are scaled past the trained context, `None` for not at all.
+    pub yarn: Option<RopeYarn>,
+}
+
+/// YaRN's scaling of the rotary angles past the trained context, as the table kernel takes
+/// it (`ares_model::yarn`): pair `p` turns by its angle times
+/// `mix + (1 - mix) / factor`, where `mix` is `keep` for `p <= low`, 0 for `p >= high` and
+/// falls linearly between, and cosine and sine are multiplied by `magnitude`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RopeYarn {
+    /// How many times the trained context the positions reach; more than 1.
+    pub factor: f32,
+    /// The last pair that keeps its angle whole (times `keep`).
+    pub low: u32,
+    /// The first pair whose angle is divided by `factor` whole.
+    pub high: u32,
+    /// The share of the trained angle the pairs up to `low` keep, from 0 to 1 (YaRN's
+    /// `ext_factor`).
+    pub keep: f32,
+    /// What cosine and sine are multiplied by.
+    pub magnitude: f32,
 }
 
 /// The shapes of attention's inputs.
@@ -967,6 +988,17 @@ impl LayerKernels {
             return Ok(());
         }
         let [s0, s1, s2, s3] = rope.sections;
+        // A factor of 0 is no scaling; cosine and sine are then taken as they are.
+        let yarn = rope.yarn.unwrap_or(RopeYarn {
+            factor: 0.0,
+            low: 0,
+            high: 0,
+            keep: 0.0,
+            magnitude: 1.0,
+        });
+        if rope.yarn.is_some() && !(yarn.factor > 1.0 && (0.0..=1.0).contains(&yarn.keep)) {
+            return Err(invalid("rope", format!("{rope:?}")));
+        }
         let args = Args::new()
             .ptr(step)
             .ptr(table)
@@ -976,7 +1008,12 @@ impl LayerKernels {
             .u32(s1)
             .u32(s2)
             .u32(s3)
-            .u32(u32::from(rope.normal));
+            .u32(u32::from(rope.normal))
+            .f32(yarn.factor)
+            .u32(yarn.low)
+            .u32(yarn.high)
+            .f32(yarn.keep)
+            .f32(yarn.magnitude);
         // SAFETY: the argument list matches ares_rope_table.
         unsafe {
             self.rope_table.launch(

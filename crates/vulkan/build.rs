@@ -130,10 +130,12 @@ const ATTENTION_ITEMS: [(&str, &[&str]); 4] = [
 /// The attention of the image tower (`shaders/tower_attention_tile.glsl`): a template compiled
 /// per head size (`TOWER_D`), the name, the template and its definitions. `src/tower.rs` names
 /// them the same way. The head size is a build variant of the kernel: 72 is the Qwen3.8
-/// projectors'.
-const TOWER_ATTENTION: [(&str, &str, &[&str]); 2] = [
+/// projectors', 96 Muse Glimmer's.
+const TOWER_ATTENTION: [(&str, &str, &[&str]); 4] = [
     ("tower_attention_tile_d72", "tower_attention_tile.glsl", &["-DTOWER_D=72"]),
     ("tower_attention_cm_d72", "tower_attention_cm.glsl", &["-DTOWER_D=72"]),
+    ("tower_attention_tile_d96", "tower_attention_tile.glsl", &["-DTOWER_D=96"]),
+    ("tower_attention_cm_d96", "tower_attention_cm.glsl", &["-DTOWER_D=96"]),
 ];
 
 /// The weight types of the experts' decode kernels (`shaders/expert_ffn.glsl`, a template over
@@ -288,7 +290,9 @@ fn main() {
         let name = source.file_stem().expect("a file name").to_string_lossy().into_owned();
         let weight = name.starts_with("mmvq_") || name.starts_with("mmvf_");
         let shape = if weight { shape_of(&name) } else { DEFAULT_SHAPE };
-        let batches: Vec<u32> = if shape.per_batch { (1..=8).collect() } else { vec![0] };
+        // Only the weight kernels are built for a number of rows. Any other shader is compiled
+        // once: more jobs would write the same file at the same time.
+        let batches: Vec<u32> = if weight && shape.per_batch { (1..=8).collect() } else { vec![0] };
         let mut variants = Vec::new();
         for n in batches {
             let file = if weight { format!("{name}_b{n}") } else { name.clone() };

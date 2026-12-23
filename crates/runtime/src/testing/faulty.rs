@@ -182,6 +182,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.expert_stats()
     }
 
+    fn expert_counts(&self) -> Option<ares_api::ExpertCounts> {
+        self.inner.expert_counts()
+    }
+
     fn far_pages(&self) -> Option<FarPages> {
         self.inner.far_pages()
     }

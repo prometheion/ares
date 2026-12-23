@@ -762,6 +762,14 @@ pub trait Model: Send + Sync + 'static {
         None
     }
 
+    /// The counts of [`Model::expert_stats`] that a request's report is made of, as they are
+    /// now, without taking from the model's books: cheap enough for the conductor to read after
+    /// every step and give each request the counts of the steps it ran in. `None` for a model
+    /// that does not stream its experts.
+    fn expert_counts(&self) -> Option<ares_api::ExpertCounts> {
+        None
+    }
+
     /// What the copies in VRAM of the far blocks of K and V did since the engine started, for
     /// a model that keeps such copies; `None` for any other.
     fn far_block_stats(&self) -> Option<ares_api::FarBlockStats> {

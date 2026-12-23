@@ -157,7 +157,10 @@ impl Config {
                 n_head,
                 n_head_kv,
                 head_dim,
-                rope: Rope { dim: rope_dim, normal: true, sections, freq_base },
+                // Only the sliding-window layers rotate, and none of them sees a
+                // distance past its window: positions past the trained context need
+                // no scaling, and the file's keys of one are refused.
+                rope: Rope { dim: rope_dim, normal: true, sections, freq_base, yarn: None },
             },
             sliding_window,
             sliding,

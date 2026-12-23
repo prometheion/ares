@@ -221,6 +221,7 @@ fn a_draft_vocabulary_of_the_block_is_read_before_a_device_is_touched() {
 #[test]
 fn an_ngram_table_for_a_model_without_one_is_refused_by_name() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("qwen4exp-binary");
+    std::fs::create_dir_all(&dir).unwrap();
     let table = dir.join("table.gguf_file");
     let (_, second) = Synthetic::small(3).bytes_split(None);
     std::fs::write(&table, second).unwrap();

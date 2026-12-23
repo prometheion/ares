@@ -370,6 +370,18 @@ struct ResponseBody<'a> {
     timings: Option<TimingsBody>,
 }
 
+/// The response as a report of progress names it: which response and how it stands, without
+/// what the response says back of its request. The reports come once a step of the prompt, and
+/// the request's tools and instructions can be most of a large body (#400).
+#[derive(Serialize)]
+struct ProgressResponse<'a> {
+    id: &'a str,
+    object: &'static str,
+    created_at: u64,
+    status: &'static str,
+    model: &'a str,
+}
+
 /// What an event says, next to its type and its number.
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -378,7 +390,7 @@ enum Body<'a> {
         response: &'a ResponseBody<'a>,
     },
     Progress {
-        response: &'a ResponseBody<'a>,
+        response: ProgressResponse<'a>,
         prompt_progress: ProgressBody,
     },
     Item {
@@ -521,7 +533,13 @@ impl Head {
     /// route for `return_progress`: `response.in_progress` with
     /// `prompt_progress`.
     pub fn progress(&self, progress: &Progress, sequence: &mut u64) -> Written {
-        let response = &self.body(&[], None);
+        let response = ProgressResponse {
+            id: &self.id,
+            object: "response",
+            created_at: self.created_at,
+            status: "in_progress",
+            model: &self.model,
+        };
         let prompt_progress = ProgressBody::from(progress);
         written("response.in_progress", sequence, Body::Progress { response, prompt_progress })
     }

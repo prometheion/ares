@@ -116,11 +116,18 @@ error that names it.
 
 ## What the binary is
 
-`ares --version` prints `ares_server::BUILD_INFO`: `ares <version> (<commit>, <date>)`. The first
-log line and `build_info` of `/props` say the same. `build.rs` takes the commit from
-`git rev-parse --short HEAD` at the top of a checkout, else from `ARES_BUILD_COMMIT` (for a
-`git archive` snapshot), else `unknown`. The date is the UTC day of the build, or
-`SOURCE_DATE_EPOCH`. The script runs again when HEAD moves, not on every edit.
+`ares --version` prints `ares_server::BUILD_INFO`: `ares v0.1.0 (<commit>, <date>)` for a
+release, `ares <commit> (<date>)` for any other build. The first log line and `build_info` of
+`/props` say the same. A release is a commit that carries the tag `v<version>` of the version in
+`Cargo.toml` (the release workflow sets both); a tag of another name or version does not name
+the build. `build.rs` takes the commit from
+`git rev-parse --short HEAD` at the top of a checkout. In a tree `git archive` wrote (GitHub's
+source archive of a release is one), it reads the commit and the tag from
+`crates/server/build/archive.txt`, which git fills in (`export-subst` in the `.gitattributes`
+beside it). Any other tree takes the commit from `ARES_BUILD_COMMIT`, else `unknown`. The date is
+the UTC day of the build, or `SOURCE_DATE_EPOCH`. The script runs again when HEAD moves or a tag
+is made, not on every edit; `crates/server/build/describe.rs` holds the calls of git and the
+reading of `archive.txt`, with their tests.
 
 ## Who may use the server
 
@@ -303,15 +310,25 @@ The same fields are the debug lines `request` and `request finished`.
 
 With `--log-format json` the figures are fields beside the text, and a line that says something a
 supervisor reads has an `event` field (under `fields`, where `tracing`'s JSON puts them):
-`load_plan` (split, devices), `device_loaded` (bytes of weights, state, K and V, taken and free,
-upload time), `load_phase` and `load_phase_done` (`phase`: `plan`, `devices`, `budget`, `start`,
-`warm-up`, `prices` or `log`; `ms` when it is done), `model_loaded` (`load_ms`,
-`since_start_ms`: the weights on the devices and the engine started, not yet the end of the
-load), `request_started` (`waited_ms`, prompt, cached and compute tokens), `request_finished`
-(`ended`: `stop`, `length`, `cancelled`, `error` or `refused`; the token counts and the times),
-`request_drafts`, `request_counted` and `exit` (the last line of a server that stopped for a
-failure: `code`, `reason`). A request's own expert figures are not in the fields: the engine
-counts the experts per model, not per request.
+`load_plan` (split, devices), `load_context` (tokens, pages, the most a request holds, sequences),
+`load_formats` (K, V and a mixture's indexer keys), `load_ram` (the limit and what it is taken by:
+step buffers, the embedding table, the image tower, the buffers in transit to SSD, and what is left
+and for what; beside these, the bytes of one checkpoint and the prompt cache's floor, which lies
+within what is left), `load_estimate` (a mixture's estimate per device: weights,
+state, K and V per 1000 tokens, step buffers, expert slots, the experts it owns, what a plan may
+take), `device_loaded` (bytes of weights and of the state of all sequences, a dense model's K and V,
+a mixture's expert slots, taken and free, upload time), `load_phase` and `load_phase_done` (`phase`:
+`plan`, `devices`, `budget`, `start`, `warm-up`, `prices` or `log`; `ms` when it is done),
+`model_loaded` (`load_ms`, `since_start_ms`: the weights on the devices and the engine started, not
+yet the end of the load), `request_started` (`waited_ms`, prompt, cached and compute tokens),
+`request_finished` (`ended`: `stop`, `length`, `cancelled`, `error` or `refused`; the token counts
+and the times), `request_drafts`, `request_counted` and `exit` (the last line of a server that
+stopped for a failure: `code`, `reason`). For a model that streams its experts, `request_finished`
+has the experts of the steps the request ran in (`expert_picks`, `expert_hits`, `experts_from_ram`,
+`experts_from_disk`, `experts_on_their_way`, `expert_wait_ms`): after every step the conductor gives
+each of its requests what the model's counts grew by (`Conductor::count_experts`, read through
+`Model::expert_counts`, which takes nothing from the model's books). A step's experts serve all of
+its rows, so requests that ran together each count all of them.
 
 - **Refusals and failures.** One layer over all routes (`tell_refusals`, from the response's
   `error::Refused`) writes the method, path, status, code, request id and message: a warning, an
@@ -331,7 +348,8 @@ counts the experts per model, not per request.
   every answer the conductor gives itself, so a monitor's counters never fall back) and `Runtime::snapshot_quick` asks it for fresh ones, waiting at most `MONITOR_WAIT`
   (250 ms) before it takes the kept copy (at most about a second old, or the last answer the conductor gave). A step of any kind
   that outlasts the wait, a mixture's decode step streaming experts among them, is answered so. The model's own gauges come from the server, not the engine:
-  `progress.rs` keeps a load's account (phase, bytes uploaded since it began: `ares_model::
+  `progress.rs` keeps a load's account (the phase a client sees, which each of `phases.rs`'s
+  phases sets as it begins: `Phase::shown`; bytes uploaded since it began: `ares_model::
   uploaded_bytes`, a counter of `blocks/arena.rs`'s `Reader::upload`) for `GET /v1/models` and
   `/models/sse`, and at its end the load's time and the VRAM it took of each device
   (`Lease::loaded_in`), for `ares_last_load_seconds` and `ares_vram_bytes{device}`.
@@ -438,14 +456,37 @@ middle of a stream, a stop), `replay/tests.rs`, and `real_webui.rs` on the synth
 - The chat reader (`openai::request::content`) puts the file's text where the part stands, with a
   header naming the file, a closing line, and a blank line on either side.
 - A PDF is recognised by its media type or first bytes, never by name, and read by `lopdf` (MIT)
-  in the request's thread: the text of each page as its text operators give it, pages separated
-  by a blank line. A PDF has at most 4096 pages, its extracted text at most 4 MiB, and its page
-  content and font streams decompress to at most 16 MiB together (measuring and extracting a page
-  included). All PDFs of one request together give at most 16 MiB of text and decompress at most
-  64 MiB; each object or cross-reference stream may inflate to at most 16 MiB while loading.
+  in a process of its own: the text of each page as its text operators give it, pages separated
+  by a blank line. The server starts its own image (`/proc/self/exe`) with `ARES_READ_PDF` set to
+  what the request's PDFs used of their budget, writes the PDF to its standard input and reads
+  the text and the new budget from its standard output (`documents::serve_reader`). The release
+  build ends a process on a panic (`panic = "abort"`), so a panic in the parser could not be
+  caught in the server's own (#378): in the reader it ends that process alone. The reader may take
+  8 GiB of address space (`RLIMIT_AS`) and 60 seconds; a reader that dies, overflows its stack,
+  runs out of memory or is stopped refuses the PDF with the request's 400, and the server logs
+  what the reader said on its standard error. A reader that dies leaves no core dump: it sets its
+  core size to 0 and makes itself not dumpable (`PR_SET_DUMPABLE`), so the kernel hands its crash
+  to no core handler and `coredumpctl list` shows no crash of `ares` for a bad PDF (with the core
+  size alone, systemd-coredump still logs one each time). Starting the reader takes some tens of
+  milliseconds beside the parse (35 ms for `ares --version` of a debug build).
+- The bodies of the completion, Messages and Responses routes, and the messages of `/tokenize`, are
+  read on tokio's blocking threads (`routes::read_apart`), not on the runtime's workers: the thread
+  that reads a PDF waits for its reader, and on a worker the other requests and streams of that
+  worker would wait with it, up to the 60 seconds. Bodies wait for a turn without a thread, so the
+  pool's threads stay for counts, statistics and loads. Those that may carry a PDF
+  (`documents::may_have_pdf`, a search of the body for a PDF's media type or the base64 of its
+  first bytes) have turns of their own, one a processor, and the others two a processor: PDFs that
+  take long keep other PDFs waiting, and the text that quotes the media type. A PDF the search
+  misses is read all the same, in a turn of the others. A chat that names its conversation is read
+  by the task that keeps it, so it goes on when its client leaves while it is read; its session
+  begins when it is read, and until then a `DELETE` of its stream does not find it.
+- A PDF has at most 4096 pages, its extracted text at most 4 MiB, and its page content and font
+  streams decompress to at most 16 MiB together (measuring and extracting a page included). All
+  PDFs of one request together give at most 16 MiB of text and decompress at most 64 MiB; each
+  object or cross-reference stream may inflate to at most 16 MiB while loading.
 - Refused by name: a PDF with a password, one that does not parse, one without a text layer (no
-  character recognition), one past the page or text bound, a parser panic (caught), a document
-  at a URL or by file id.
+  character recognition), one past the page or text bound, one the reader failed on or took too
+  long for, a document at a URL or by file id.
 
 ## Several models
 
@@ -580,12 +621,14 @@ together, the server alternates at the pace of its loads.
 
 One request that holds a model while it waits for another (a System One batch over several
 models) waits with `Models::acquire_beside`: when the load it waits for needs the room of a model
-it holds, which gives way only once it is let go, the wait ends instead of lasting forever. The
-batch then lets its models go and takes them one at a time, in the order the body first names
-them; models that fit together are still held together and run side by side (#387). Every name
-in the batch is checked before the first load, so a batch with a model that is not served loads
-nothing. The batch holds its models by their ids: two names of one model (an alias and the id)
-hold it once.
+it holds, which gives way only once it is let go, or when a model it holds is to give way to
+another client's load, the wait ends instead of lasting forever. The batch then lets its models
+go and takes them one at a time, in the order the body first names them, except that a model
+that is to give way to a load someone still waits for (`Models::gives_way`) comes last: taken
+first, it would be unloaded and loaded again for the batch. Models that fit together are still
+held together and run side by side (#387). Every name in the batch is checked before the first
+load, so a batch with a model that is not served loads nothing. The batch holds its models by
+their ids: two names of one model (an alias and the id) hold it once.
 
 **Idle unload.** A model with `idle-unload` is unloaded when no request has held it for that long,
 counted from the end of its last request (decision 19 of the feature checklist).

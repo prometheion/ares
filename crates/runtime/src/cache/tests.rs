@@ -389,7 +389,12 @@ impl Following {
         let config = RuntimeConfig {
             cells_per_page: PER_PAGE,
             cache_ram: budget,
-            ssd: ssd.then(|| SsdConfig { min_cells: least, ..SsdConfig::new(&dir, 1 << 30) }),
+            // As patient as the tests' own deadlines: a loaded machine does not exhaust it.
+            ssd: ssd.then(|| SsdConfig {
+                min_cells: least,
+                patience: Duration::from_secs(20),
+                ..SsdConfig::new(&dir, 1 << 30)
+            }),
             ..RuntimeConfig::default()
         };
         let spec =
@@ -485,7 +490,7 @@ impl Following {
             if counters.pending == 0 {
                 return counters;
             }
-            assert!(std::time::Instant::now() < deadline, "the writer is stuck");
+            assert!(std::time::Instant::now() < deadline, "the writer is stuck: {counters:?}");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -781,6 +786,16 @@ fn while_a_prompt_waits_the_writer_holds_checkpoints_back() {
     written(&mut f.cache);
     assert!(f.cache.give_up_index_checkpoint(false));
     f.pumped(&mut devices);
+    // Two went for want of buffers. The other two went with them when the last found no buffer
+    // (`Cache::state_room` ends the hold); where the writer had given one back, they wait on.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while f.cache.ssd_counters().states_written < 2 {
+        let counters = f.cache.ssd_counters();
+        assert!(std::time::Instant::now() < deadline, "the writer lets none go: {counters:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The prompt ends.
+    f.cache.hold_writes(false);
     let counters = f.written();
     assert_eq!((counters.states_written, counters.states_skipped), (4, 0));
 }

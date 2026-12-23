@@ -171,17 +171,18 @@ pub fn gated_head_norm(y0: &[f32], norm: &[f32], z: &[f32], eps: f32, out: &mut 
 /// w)`. Pair `i` rotates by `P(i) * freq_base^(-2 i / dim)`, where `P(i)` is
 /// `t`, `h` or `w` for `i % 3 == 0, 1, 2` while the pair lies inside that
 /// kind's section, and zero for a pair of the extra section. Text has `t = h =
-/// w =` the cell index. Angles are computed in `f64`.
+/// w =` the cell index. Angles are computed in `f64`, and scaled by YaRN when
+/// the model has it ([`crate::yarn`]).
 pub fn rope_table(rope: &Rope, pos: [f64; 3]) -> Vec<(f64, f64)> {
     let total: usize = rope.sections.iter().sum();
+    let correction = rope.yarn.map_or([0.0; 2], |y| y.correction(rope.dim, rope.freq_base));
     (0..rope.dim / 2)
         .map(|i| {
             let sector = i % total;
             let kind = sector % 3;
             let position = if sector < 3 * rope.sections[kind] { pos[kind] } else { 0.0 };
             let freq = f64::from(rope.freq_base).powf(-2.0 * i as f64 / rope.dim as f64);
-            let angle = position * freq;
-            (angle.cos(), angle.sin())
+            crate::yarn::rotation(rope.yarn.as_ref(), position * freq, i, correction)
         })
         .collect()
 }
@@ -510,7 +511,7 @@ mod tests {
 
     #[test]
     fn rotation_leaves_the_values_past_the_rotated_width() {
-        let rope_cfg = Rope { dim: 4, sections: [1, 1, 0, 0], freq_base: 100.0 };
+        let rope_cfg = Rope { dim: 4, sections: [1, 1, 0, 0], freq_base: 100.0, yarn: None };
         let table = rope_table(&rope_cfg, [3.0, 5.0, 7.0]);
         // Pair 0 reads t with frequency 1, pair 1 reads h with frequency 100^(-1/2).
         assert!((table[0].0 - 3.0f64.cos()).abs() < 1e-15);
@@ -521,6 +522,25 @@ mod tests {
         assert!((f64::from(head[2]) - 3.0f64.sin()).abs() < 1e-7);
         assert!((f64::from(head[1]) + 0.5f64.sin()).abs() < 1e-7);
         assert_eq!(head[4..], [9.0, 8.0]);
+    }
+
+    /// With YaRN every pair of every section takes the scaled rotation of its
+    /// own position, and without it the plain one.
+    #[test]
+    fn the_table_is_scaled_by_yarn() {
+        let yarn = crate::yarn::Yarn::new(4.0, 64);
+        let plain = Rope { dim: 8, sections: [2, 1, 1, 0], freq_base: 10_000.0, yarn: None };
+        let scaled = Rope { yarn: Some(yarn), ..plain.clone() };
+        let pos = [300.0, 40.0, 50.0];
+        let correction = yarn.correction(8, 10_000.0);
+        let (a, b) = (rope_table(&plain, pos), rope_table(&scaled, pos));
+        for i in 0..4 {
+            let kind = [0, 1, 2, 0][i];
+            let angle = pos[kind] * 10_000f64.powf(-2.0 * i as f64 / 8.0);
+            assert_eq!(a[i], (angle.cos(), angle.sin()));
+            assert_eq!(b[i], crate::yarn::rotation(Some(&yarn), angle, i, correction));
+        }
+        assert_ne!(a, b);
     }
 
     #[test]

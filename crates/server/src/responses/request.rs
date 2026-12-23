@@ -57,6 +57,12 @@ const NOTES: &[&str] =
 /// request.
 const RECORDS: &[&str] = &["metadata", "client_metadata", "prompt_cache_options"];
 
+/// OpenAI's limits on `metadata`, which every response says back: at most 16 pairs, a key of at
+/// most 64 characters and a value that is a string of at most 512 (#400).
+const METADATA_PAIRS: usize = 16;
+const METADATA_KEY: usize = 64;
+const METADATA_VALUE: usize = 512;
+
 /// What the instructions before a conversation are joined with: an empty
 /// line.
 const BETWEEN_INSTRUCTIONS: &str = "\n\n";
@@ -125,6 +131,9 @@ pub(crate) fn to_chat(body: &Json, purpose: Purpose) -> Result<(Json, Echo), Api
             _ => return Err(refuse(name, format!("{name} is not supported: {}", unserved(name)))),
         }
     }
+    if let Some(metadata) = fields.get("metadata") {
+        within_metadata_limits(metadata)?;
+    }
     let truncation = stateless(&fields)?;
 
     let mut chat = Chat::new();
@@ -182,6 +191,37 @@ pub(crate) fn to_chat(body: &Json, purpose: Purpose) -> Result<(Json, Echo), Api
         truncation,
     };
     Ok((object(chat), echo))
+}
+
+/// Refuses `metadata` beyond OpenAI's limits: it is said back in every response, so its size
+/// is bounded as OpenAI bounds it, not by the body's.
+fn within_metadata_limits(metadata: &Json) -> Result<(), ApiError> {
+    let Json::Object(pairs) = metadata else { return Ok(()) };
+    if pairs.len() > METADATA_PAIRS {
+        return Err(refuse(
+            "metadata",
+            format!("metadata has {} pairs: at most {METADATA_PAIRS}", pairs.len()),
+        ));
+    }
+    for (key, value) in pairs {
+        if key.chars().count() > METADATA_KEY {
+            return Err(refuse(
+                "metadata",
+                format!("a key of metadata has at most {METADATA_KEY} characters"),
+            ));
+        }
+        match value {
+            Json::String(text) if text.chars().count() <= METADATA_VALUE => {}
+            Json::String(_) => {
+                return Err(refuse(
+                    "metadata",
+                    format!("metadata.{key} has more than {METADATA_VALUE} characters"),
+                ));
+            }
+            other => return Err(wrong_type(&format!("metadata.{key}"), "a string", other)),
+        }
+    }
+    Ok(())
 }
 
 /// Why a member of the body that is not served is not.
@@ -653,6 +693,7 @@ fn refuse_part(at: &str, kind: &str) -> ApiError {
         "input_image" => "an image stands in a message of the user",
         "input_file" => "a file stands in a message of the user",
         "input_audio" => "audio cannot be read: input other than text is not built",
+        "input_video" | "video_url" => crate::images::NO_VIDEO,
         _ => "it is not a kind of part this server reads here",
     };
     refuse(at, format!("{at}: a part of the type '{kind}' is not supported: {why}"))

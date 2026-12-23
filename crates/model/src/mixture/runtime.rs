@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use ares_api::ExpertStats;
+use ares_api::{ExpertCounts, ExpertStats};
 use ares_gguf::Gguf;
 use ares_gpu::MAX_BATCH;
 use ares_runtime::expert_store::{ExpertTypes, FillStats, Serve, StoreStats};
@@ -39,7 +39,7 @@ use ares_state::PageLayout;
 use ares_tokenizer::{ChatOptions, Tokenizer};
 
 use super::feed::{Fill, Layout, MtpExperts};
-use super::flow::Flow;
+use super::flow::{Flow, wide_wait_us};
 use super::misses::WideStats;
 use super::mtp::{MtpDrafted, MtpReport, MtpTimes, Watch};
 use super::ngram;
@@ -55,10 +55,10 @@ use crate::blocks::slots::Declared;
 use crate::blocks::step;
 use crate::chat::ModelText;
 use crate::pipeline::model::{self, text_half};
-use crate::qwen3vl::Projector;
 use crate::qwen4exp::reference::mtp_config;
 use crate::qwen4exp::weights::{MtpWeights, Weights};
 use crate::qwen4exp::{Config, Error as FileError};
+use crate::vision::Projector;
 
 mod device;
 mod hand_over;
@@ -155,6 +155,9 @@ pub struct Qwen4Exp<B: MixtureGpu = Cuda> {
     away_report: Mutex<Option<AwayReport>>,
     /// The ordinals of the model's devices, in the order of its parts.
     ordinals: Vec<u32>,
+    /// The UUIDs of the GPUs those devices are (`MixtureGpu::identity`), in the same order: on
+    /// Vulkan one GPU may be listed twice, once for each of two drivers.
+    uuids: Vec<[u8; 16]>,
     /// The usage profile of the experts, for a model that keeps one.
     usage: Usage<B>,
     /// Set by the model's owner when it does not want the model any more:
@@ -227,18 +230,24 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             devices.iter().map(|d| ares_gpu::device_of(d).clone()).collect();
         let devices = devices.as_slice();
         let ordinals: Vec<u32> = devices.iter().map(|d| d.ordinal()).collect();
+        let uuids: Vec<[u8; 16]> = devices.iter().map(|d| B::identity(d).1).collect();
         let choice = |why: &str| Err(OpenError::Choice(why.to_owned()));
         if opts.part.pool_pages == 0 {
             return choice("the pools of K/V and keys need a number of pages");
         }
-        let config = Config::from_gguf(&gguf)?.mixture_only()?;
-        let longest = u32::try_from(config.n_ctx).ok().filter(|&n| n > 0).ok_or_else(|| {
+        let mut config = Config::from_gguf(&gguf)?.mixture_only()?;
+        let trained = u32::try_from(config.n_ctx).ok().filter(|&n| n > 0).ok_or_else(|| {
             OpenError::Choice(format!(
                 "the model's context length {} cannot be served",
                 config.n_ctx
             ))
         })?;
+        // Past the trained context the positions are scaled by YaRN (#344).
+        // Every attention layer of a mixture rotates its positions over the whole context.
+        let rope = &mut config.attention.rope;
+        let longest = crate::yarn::served_context(trained, rope.yarn, true, context);
         let context = context.clamp(1, longest);
+        rope.yarn = crate::yarn::served(rope.yarn, true, context, trained);
         if opts.part.cells != context {
             return choice("the cells of a sequence are the context of the model");
         }
@@ -343,6 +352,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             draft_device: None,
             away_report: Mutex::new(None),
             ordinals,
+            uuids,
             usage: Usage::default(),
             stop: Arc::default(),
             log: None,
@@ -503,9 +513,6 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     /// opens the parts.
     pub fn with_dflash(mut self, file: Arc<crate::dflash::File>) -> Result<Self, OpenError> {
         let choice = |why: String| Err(OpenError::Choice(why));
-        if !B::DFLASH {
-            return choice("the DFlash drafter's kernels are not built on this backend".into());
-        }
         if self.opts.part.window_rows < 2 {
             return choice("the DFlash drafter needs windows of at least two rows".into());
         }
@@ -605,10 +612,11 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         if self.dflash.is_none() {
             return choice("--draft-device without a model drafter does nothing".into());
         }
-        if let Some(index) = self.ordinals.iter().position(|d| *d == device.ordinal()) {
+        let (_, uuid) = B::identity(&device);
+        if let Some(index) = part_on(&self.ordinals, &self.uuids, device.ordinal(), uuid) {
             return choice(format!(
-                "--draft-device {}: the model is on that device (part {index}); the drafter \
-                 goes to a device the model does not use",
+                "--draft-device {}: the model is on that device or its GPU (part {index}); the \
+                 drafter goes to a device the model does not use",
                 device.ordinal()
             ));
         }
@@ -745,19 +753,19 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         let flow = self.flow.get()?;
         let n_experts = self.config.experts().count as u32;
         flow.fold_wide();
-        let (stats, ram_bytes, held) = {
-            let mut feed = flow.lock_feed();
-            let (vram, ram) = self.layout.model_layers().fold((0, 0), |(vram, ram), at| {
-                let (in_vram, in_ram) = feed.store.held(at);
-                (vram + in_vram as u64, ram + in_ram as u64)
-            });
-            let layers: Vec<usize> = self.layout.model_layers().collect();
-            let outside = experts_outside(&layers, self.layout.per_layer, n_experts, |at, e| {
-                feed.store.holds(at, e)
-            });
-            let held = (vram, ram, outside);
-            (feed.store.take_stats(), feed.store.ram_bytes().0, held)
-        };
+        let mut feed = flow.lock_feed();
+        let (vram, ram) = self.layout.model_layers().fold((0, 0), |(vram, ram), at| {
+            let (in_vram, in_ram) = feed.store.held(at);
+            (vram + in_vram as u64, ram + in_ram as u64)
+        });
+        let layers: Vec<usize> = self.layout.model_layers().collect();
+        let outside = experts_outside(&layers, self.layout.per_layer, n_experts, |at, e| {
+            feed.store.holds(at, e)
+        });
+        let held = (vram, ram, outside);
+        let (stats, ram_bytes) = (feed.store.take_stats(), feed.store.ram_bytes().0);
+        // The totals take what the store counted while the feed is still held, so that
+        // `expert_counts` never finds a count in neither.
         let mut totals = flow.totals.lock().unwrap_or_else(|e| e.into_inner());
         totals.ram_tier_bytes = ram_bytes;
         (totals.vram_experts, totals.ram_experts, totals.outside_experts) = held;
@@ -793,6 +801,8 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         totals.transit_adopted += stats.transit_adopted;
         totals.transit_guess_uploads += stats.transit_guess_uploads;
         totals.transit_guess_uploads_used += stats.transit_guess_uploads_used;
+        drop(totals);
+        drop(feed);
         Some(stats)
     }
 
@@ -907,6 +917,10 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             self.mtp.as_ref().map(|_| MTP_KV)
         );
         out.extend_from_slice(settings.as_bytes());
+        // K and the indexer's keys are stored rotated: another scaling is another store.
+        if let Some(yarn) = &self.config.attention.rope.yarn {
+            out.extend_from_slice(format!(" yarn {yarn:?}").as_bytes());
+        }
         for device in 0..self.placement.n_devices() {
             let PartPlan { role, first, shares, head, .. } =
                 self.placement.part(&self.config, device);
@@ -1001,6 +1015,25 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         self.take_store_stats()?;
         let totals = self.flow.get()?.totals.lock().unwrap_or_else(|e| e.into_inner());
         Some(*totals)
+    }
+
+    fn expert_counts(&self) -> Option<ExpertCounts> {
+        // What the store and the wide steps counted and the totals have not taken yet, beside
+        // the totals: both under the feed lock, under which the totals take them, so that each
+        // count is in one of them. Nothing is taken: `take_store_stats` keeps its meaning.
+        let flow = self.flow.get()?;
+        let feed = flow.lock_feed();
+        let (store, wide) = (feed.store.stats(), feed.wide());
+        let totals = flow.totals.lock().unwrap_or_else(|e| e.into_inner());
+        let found = wide.picked - wide.missing;
+        Some(ExpertCounts {
+            picks: totals.picks + store.picks + found,
+            hits: totals.hits + store.hits + found,
+            from_ram: totals.from_ram + store.miss_from_ram,
+            from_disk: totals.from_disk + store.miss_from_disk,
+            on_their_way: totals.on_their_way + store.miss_on_its_way,
+            wait_us: totals.wait_us + (store.wait_ms * 1e3) as u64 + wide_wait_us(wide),
+        })
     }
 
     fn far_block_stats(&self) -> Option<ares_api::FarBlockStats> {
@@ -1228,8 +1261,33 @@ fn places_for_every_expert(
     })
 }
 
+/// The part of a model on the devices `ordinals` (the GPUs `uuids`, in the order of its parts)
+/// that is on the device `ordinal`, or on its GPU `uuid` through another driver; `None` where the
+/// device is one the model does not use. A UUID of zeros, which some drivers give, says nothing.
+fn part_on(ordinals: &[u32], uuids: &[[u8; 16]], ordinal: u32, uuid: [u8; 16]) -> Option<usize> {
+    let known = uuid != [0; 16];
+    ordinals.iter().zip(uuids).position(|(o, u)| *o == ordinal || (known && *u == uuid))
+}
+
 #[cfg(test)]
 mod tests {
+    /// The drafter's own device is refused where the model has a part on it, by its number or,
+    /// on Vulkan, by its GPU: one card listed once for each of two drivers (RADV and AMDVLK)
+    /// is one GPU under two numbers.
+    #[test]
+    fn a_device_of_the_models_gpu_is_not_a_device_of_its_own() {
+        let (a, b, c) = ([1; 16], [2; 16], [3; 16]);
+        assert_eq!(super::part_on(&[0, 2], &[a, b], 2, b), Some(1));
+        assert_eq!(
+            super::part_on(&[0, 2], &[a, b], 1, a),
+            Some(0),
+            "the first's GPU, another number"
+        );
+        assert_eq!(super::part_on(&[0, 2], &[a, b], 1, c), None);
+        assert_eq!(super::part_on(&[0], &[[0; 16]], 1, [0; 16]), None, "zeros say nothing");
+        assert_eq!(super::part_on(&[0], &[[0; 16]], 0, [0; 16]), Some(0));
+    }
+
     /// Two devices that share every layer hold their own experts of it, each in a store layer
     /// of its own: an expert one of them holds is not outside, though the other's store layer
     /// lacks it (the gauge counted 9900 of 10 240 experts outside on two cards, #248).

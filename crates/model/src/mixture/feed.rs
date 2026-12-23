@@ -1245,6 +1245,11 @@ impl<B: MixtureGpu> Feed<B> {
         std::mem::take(&mut self.wide)
     }
 
+    /// What wide steps found and waited for since the last [`Feed::take_wide`], left in place.
+    pub(super) fn wide(&self) -> &WideStats {
+        &self.wide
+    }
+
     /// The step has ended on the devices.
     pub(super) fn end_step(&mut self) -> Result<(), Error> {
         Ok(self.store.end_step()?)
@@ -1524,6 +1529,7 @@ mod tests {
                 choice,
                 route: Route::Peer,
                 routes: vec![Route::Peer; 2],
+                reads: Vec::new(),
             }),
             trial: None,
             layers: None,

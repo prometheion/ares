@@ -115,7 +115,8 @@ cache's treatment and the sliding-window prompt tiles are described in
 [sequence-state.md](../architecture/sequence-state.md#sliding-window-rings),
 [prompt-cache.md](../architecture/prompt-cache.md) and
 [kernels.md](../architecture/kernels.md). Tensor split works for Muse Glimmer too (DFlash drafts
-on one device). The vision tower whose projector type is `muse-glimmer-1.5` is not built yet.
+on one device). The vision tower whose projector type is `muse-glimmer-1.5` is built
+(`muse_glimmer::vision`, [images.md](../architecture/images.md#muse-glimmers-projector)).
 DFlash drafter files use the existing `dflash` architecture with target taps
 `[2, 14, 26, 38, 50]`; the dense pipeline applies the model's logit scale and soft cap to the
 drafter's logits for its selector.

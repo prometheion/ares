@@ -70,6 +70,49 @@ pub struct ExpertStats {
     pub transit_guess_uploads_used: u64,
 }
 
+/// How the experts the routers picked were found, counted over steps: the model's counts since
+/// the engine started ([`ExpertStats`] has them with the rest), or a request's, which are those
+/// of the steps it ran in. A step's experts serve all of its rows, so requests that ran in one
+/// step each count all of that step's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpertCounts {
+    /// Experts the routers picked, and of them those in a VRAM slot.
+    pub picks: u64,
+    pub hits: u64,
+    /// The misses, by where the expert's bytes were: in the RAM tier, only in the file, or
+    /// already on their way.
+    pub from_ram: u64,
+    pub from_disk: u64,
+    pub on_their_way: u64,
+    /// Microseconds layers waited for what they missed, summed over layers.
+    pub wait_us: u64,
+}
+
+impl ExpertCounts {
+    /// What was counted after `earlier`, of counts that only grow.
+    pub fn since(&self, earlier: &Self) -> Self {
+        Self {
+            picks: self.picks.saturating_sub(earlier.picks),
+            hits: self.hits.saturating_sub(earlier.hits),
+            from_ram: self.from_ram.saturating_sub(earlier.from_ram),
+            from_disk: self.from_disk.saturating_sub(earlier.from_disk),
+            on_their_way: self.on_their_way.saturating_sub(earlier.on_their_way),
+            wait_us: self.wait_us.saturating_sub(earlier.wait_us),
+        }
+    }
+}
+
+impl std::ops::AddAssign for ExpertCounts {
+    fn add_assign(&mut self, other: Self) {
+        self.picks += other.picks;
+        self.hits += other.hits;
+        self.from_ram += other.from_ram;
+        self.from_disk += other.from_disk;
+        self.on_their_way += other.on_their_way;
+        self.wait_us += other.wait_us;
+    }
+}
+
 /// What the level of the prompt cache on SSD has done since the engine
 /// started, and what it holds; all zero for an engine without one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

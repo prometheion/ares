@@ -17,7 +17,7 @@ compatibility.
 | `qwen35` | Qwen3.8-27B (the tests use synthetic `qwen35` files) | dense: every weight on the GPUs |
 | `qwen4exp` with experts | Qwen3.8-Flash-Next, Qwen4-35B-A3B | mixture: experts in VRAM slots, a RAM tier and the file on the SSD |
 | `qwen4exp` without experts | a dense Qwen4 (Qwen4-27B is announced, not released; the tests use made-up files) | dense |
-| `muse-glimmer` | Muse Glimmer 1.5 30B's text transformer | dense: sliding-window attention layers in a per-sequence ring, tensor split, DFlash drafter; no image tower yet |
+| `muse-glimmer` | Muse Glimmer 1.5 30B's text transformer, and its image tower (`muse_glimmer::vision`, [images.md](images.md#muse-glimmers-projector)) | dense: sliding-window attention layers in a per-sequence ring, tensor split, DFlash drafter |
 
 On the development machine (two 12 GB cards, 31 GB of RAM, a 63.5 GiB file) Flash-Next runs
 only with streaming, so the mixture without streaming has no measurements there.
@@ -263,7 +263,9 @@ drafts that pay) or a **piece** of a prompt.
   takes the widest step, `--batch-size` rows, which a mixture may run on VRAM its expert slots
   lend ([Flash-Next's prompts](flash-next-prompts.md)). Once another request waits, pieces stay
   in the model's own memory (`Model::own_rows`, `--ubatch-size`), halved until the measured
-  price of a piece is at most `RuntimeConfig::piece_ms` (500 ms). Beside rounds a piece is
+  price of a piece is at most `RuntimeConfig::piece_ms` (`PIECE_MS`, 650 ms), from a table of
+  the prompts' own steps; a size given up is tried again when its price is old
+  ([The price of a step](speculation.md#the-price-of-a-step-is-a-table)). Beside rounds a piece is
   `Model::prompt_rows`, where the model's prompt kernels reach their rate (`qwen35` under a
   split: two groups of `pipeline_rows`, 256 each, since one group runs without the overlap of a
   second).
@@ -338,7 +340,7 @@ Prompt and generation used 0.99 of their two rates alone (the fork 0.96 to 0.97)
 piece and a round at once on two streams, as the fork's concurrent prefill does, has at most a
 few per cent to give over taking turns, so it is not built. Steps of 512 rows cost 0.96, 1.36,
 1.77 and 2.16 ms a row at 0, 8, 16 and 24k cells, one group of 256 1.55, 1.74 and 2.21: with
-`piece_ms` at 500 ms the pieces fall to one group from about 8k cells.
+`piece_ms` at 500 ms, as it was then, the pieces fell to one group from about 8k cells.
 
 </details>
 

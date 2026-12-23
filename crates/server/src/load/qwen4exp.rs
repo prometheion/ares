@@ -30,8 +30,9 @@ use ares_core::units::Bytes;
 use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
-use ares_model::mixture::placement::layer_bounds;
-use ares_model::qwen3vl::Projector;
+use ares_model::dflash::LayoutLoad;
+use ares_model::mixture::placement::{DevicePlan, READ_ROUNDS, layer_bounds};
+use ares_model::mixture::{AwayReport, PartReport};
 use ares_model::qwen4exp::device::{
     DeviceMemory, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options, Placement, PruneSetup,
     Qwen4Exp, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes, memory_of,
@@ -39,6 +40,7 @@ use ares_model::qwen4exp::device::{
     reads_layer_by_layer, slot_floors, step_rows, step_rows_for, tier_want, window_price,
 };
 use ares_model::qwen4exp::{Config, MtpWeights};
+use ares_model::vision::Projector;
 use ares_runtime::expert_store::{ExpertNeighbours, ExpertProfile};
 use ares_runtime::worth::{self, ExpertPrices};
 use ares_runtime::{Model, Runtime};
@@ -52,7 +54,7 @@ use super::files::{
 };
 use super::host_heap::{Booking, HeapCap};
 use super::phases::{self, Built, Pipeline, Placed};
-use super::products::{experts_line, mixer_reads_line, products_line};
+use super::products::{dflash_layouts_line, experts_line, mixer_reads_line, products_line};
 use super::ram::{Budget, Rest};
 use super::start::Engine;
 use super::{
@@ -95,11 +97,13 @@ const DRAFT_WINDOW: u32 = 4;
 /// each device, before the context is decided.
 const TRIAL_CONTEXT: u32 = 8192;
 
-/// The bytes a load reads of the model's file at random places, where the tier of experts cannot
-/// hold what it wants, to price an expert read from the drive for the near pages of K and V
-/// (`ares_runtime::worth::ExpertPrices::drive`): 32 reads of 1 MiB from four threads, about 10 ms on an NVMe drive and
-/// 0.2 s on a slow one.
+/// The bytes a load reads of the model's file at random places in a round, where the tier of
+/// experts cannot hold what it wants, to price an expert read from the drive for the near pages
+/// of K and V (`ares_runtime::worth::ExpertPrices::drive`): 32 reads of 1 MiB from four
+/// threads, some tens of milliseconds on an NVMe drive and 0.2 s on a slow one. The fastest of
+/// [`NEAR_DRIVE_ROUNDS`] rounds counts (`selfcheck::drive::random_rate`).
 const NEAR_DRIVE_READ: u64 = 32 << 20;
+const NEAR_DRIVE_ROUNDS: u32 = 3;
 
 /// The rows of the micro-batches a prompt read alone runs in (#409): `asked` (the own rows, or
 /// what `--ubatch-size` asks above them), never more than `--batch-size` `batch` where it is
@@ -211,13 +215,6 @@ impl Pipeline for MixtureLoad<'_> {
         debug_assert_eq!(held.len(), devices.len());
         let (draft, draft_held) = if draft { (devices.pop(), held.pop()) } else { (None, None) };
         let parallel = asked.parallel;
-        if !<D::Gpu as MixtureGpu>::DFLASH && asked.dflash.is_some() {
-            return Err(refuse(format!(
-                "--drafters dflash: a mixture's DFlash drafter is not built on {} yet; load it \
-                 with --drafters mtp or none",
-                <D::Gpu as ares_gpu::Gpu>::NAME
-            )));
-        }
         // How the devices share every layer is measured at load, and the state of
         // a sequence is laid out by it: the prompt cache on SSD keeps state that
         // another load reads only with the same split. With `--cache` the split
@@ -288,6 +285,11 @@ impl Pipeline for MixtureLoad<'_> {
         let bounds = shares_bounds(options, config.n_layer, devices.len())?;
         // On Vulkan the page-locked memory stays under the devices' host heap (#346).
         let heap = HeapCap::of_held(&held);
+        // The longest sequence, as the load serves it (YaRN past the trained context, #344);
+        // the default context stays the file's own, as in the dense pipeline.
+        let (trained, file) = (config.n_ctx as u32, config.attention.rope.yarn);
+        let longest_request = super::served_context(options, trained, file, true);
+        super::log_rope(options, trained, file, true, longest_request);
         let mut planning = Planning::<D::Gpu> {
             options,
             site,
@@ -298,6 +300,7 @@ impl Pipeline for MixtureLoad<'_> {
             own_rows,
             prompt_rows,
             model_context: config.n_ctx as u32,
+            longest_request,
             heap,
             lora: lora.clone(),
         };
@@ -311,7 +314,7 @@ impl Pipeline for MixtureLoad<'_> {
             planning.bounds = Some(bounds);
         }
         let (pages, near) = (context.pages, (context.near, context.far_copies, context.mtp_window));
-        let longest = context.tokens.min(config.n_ctx as u32);
+        let longest = context.tokens.min(planning.longest_request);
         let (spread, max_rows, pass_rows) =
             planning.steps(longest, pages, near, context.spread.clone())?;
         let opts = planning.session(longest, pages, near, spread, max_rows, pass_rows);
@@ -328,20 +331,8 @@ impl Pipeline for MixtureLoad<'_> {
         log_context(options, context.tokens, &context.why, pages, longest, parallel);
         log_drafting(&asked, draft_held.as_ref());
         for ((plan, h), per_page) in placement.devices.iter().zip(&held).zip(&page_bytes) {
-            tracing::info!(
-                "estimate, device {}: dense weights {}, recurrent state {}, K and V {} per 1000 \
-                 tokens, step buffers {}; room for expert slots {}, {:.1} % of the {} of experts it \
-                 owns; of the {} a plan may take",
-                h.device.ordinal(),
-                Bytes(plan.weights),
-                Bytes(plan.state),
-                Bytes(per_page * 1000 / u64::from(CELLS_PER_PAGE)),
-                Bytes(plan.step),
-                Bytes(plan.slots),
-                100.0 * plan.slot_share(),
-                Bytes(plan.experts),
-                Bytes(h.room),
-            );
+            let kv_per_1000 = per_page * 1000 / u64::from(CELLS_PER_PAGE);
+            log_estimate(h.device.ordinal(), plan, kv_per_1000, h.room);
         }
 
         // The model, built for the plan.
@@ -481,7 +472,7 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
     ) -> Result<Loaded, LoadError> {
         let (context, longest) = (&self.context, self.longest);
         log_expert_costs(model);
-        log_taken(model, &self.config, &self.held, self.options.ram)?;
+        log_taken(model, &self.config, &self.held, self.parallel, self.options.ram)?;
         match context.near {
             Some(near) => tracing::info!(
                 "context: {} tokens of sequence state; K and V in page-locked RAM as the \
@@ -956,7 +947,10 @@ struct Planning<'a, B: MixtureGpu> {
     /// layer, or in a step on lent VRAM where it does not: the own rows, or what
     /// `--ubatch-size` asks above them (#409).
     prompt_rows: u32,
+    /// The file's own context: the context when `--context` names none.
     model_context: u32,
+    /// The most one sequence holds: the file's context, or what YaRN reaches (#344).
+    longest_request: u32,
     /// The cap of the devices' host heap on page-locked memory (Vulkan; `None` on CUDA).
     heap: Option<HeapCap>,
 }
@@ -987,7 +981,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 logit_rows: asked.logit_rows(),
                 window_rows: asked.window_rows(),
                 max_slots: asked.parallel,
-                cells: context.min(self.model_context),
+                cells: context.min(self.longest_request),
                 pool_pages: pages,
                 near_pages: near,
                 far_copies,
@@ -1326,21 +1320,30 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let most = plan::near_room(slots, floors, parts, wanted, share);
         // The experts no tier holds are read from the drive when a step picks them: what such
         // a read takes, from the model's file as the self-check reads it at random places.
-        let drive = (held < 1.0)
-            .then(|| crate::selfcheck::drive::random_rate(&self.options.model, NEAR_DRIVE_READ));
+        let drive = (held < 1.0).then(|| {
+            crate::selfcheck::drive::random_rate(
+                &self.options.model,
+                NEAR_DRIVE_READ,
+                NEAR_DRIVE_ROUNDS,
+            )
+        });
         let (drive_rate, drive_said) = match drive {
             None => {
                 (None, "the tier of experts holds all it wants: a miss is an upload".to_owned())
             }
-            Some(Ok((direct, rate))) => (
-                Some(rate.bytes_per_second),
+            Some(Ok(rate)) => (
+                Some(rate.fastest.bytes_per_second),
                 format!(
                     "the tier of experts holds {:.0} % of what it wants, the rest is read from \
-                     the drive at {}/s (measured at random places{}, {} ms)",
+                     the drive at {}/s (the fastest of {} rounds of {} at random places{}, {} \
+                     ms; the slowest {}/s)",
                     held * 100.0,
-                    Bytes(rate.bytes_per_second as u64),
-                    if direct { "" } else { " through the page cache" },
-                    (rate.seconds * 1e3).round()
+                    Bytes(rate.fastest.bytes_per_second as u64),
+                    rate.rounds,
+                    Bytes(NEAR_DRIVE_READ),
+                    if rate.direct { "" } else { " through the page cache" },
+                    (rate.fastest.seconds * 1e3).round(),
+                    Bytes(rate.slowest as u64),
                 ),
             ),
             Some(Err(e)) => (
@@ -1424,9 +1427,10 @@ impl<B: MixtureGpu> Planning<'_, B> {
         }
         let mut choice = worth::near_pages(&devices, most);
         // The copies of far blocks, where every device keeps them: weighed at the longest
-        // sequence the context names with the near pages chosen without them, which they only
-        // shorten. With them a near page spares only the reads they miss.
-        let longest = self.options.context.unwrap_or(self.model_context);
+        // sequence, the context or less where one request holds less than the pool, with the
+        // near pages chosen without them, which they only shorten. With them a near page spares
+        // only the reads they miss.
+        let longest = self.options.context.unwrap_or(self.model_context).min(self.longest_request);
         let far = copies
             .iter()
             .zip(&devices)
@@ -1920,6 +1924,10 @@ pub(super) fn outlook(
     let config = mixture_config(gguf)?;
     let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL).min(MAX_ROWS);
     let model_context = config.n_ctx as u32;
+    // The longest sequence, as the load serves it (YaRN past the trained context, #344), without
+    // the load's lines: an outlook estimates and says nothing of the rotation.
+    let longest_request =
+        super::served_context(options, model_context, config.attention.rope.yarn, true);
     let memory: Vec<DeviceMemory> = devices
         .iter()
         .map(|device| {
@@ -2017,7 +2025,7 @@ pub(super) fn outlook(
     let kv_ram = ram.map_or(0, |ram| ram.bytes(all));
     let near = 1.min(all);
     let opts = Options {
-        cells: context.context().min(model_context),
+        cells: context.context().min(longest_request),
         pool_pages: all,
         near_pages: (near < all).then_some(near),
         ..base
@@ -2163,6 +2171,81 @@ fn log_split(held: &[Held], placement: &Placement, why_split: &str) {
             ),
         }
     );
+    if let Some(tensor) = &placement.tensor {
+        let devices: Vec<u32> = held.iter().map(|h| h.device.ordinal()).collect();
+        let share = tensor.choice.core_share;
+        if let Some(line) = mixer_reads_choice(&tensor.reads, tensor.mixer, &devices, share) {
+            tracing::info!("plan: {line}");
+        }
+    }
+}
+
+/// What the load measured of the devices that share every layer and what it chose by it: the
+/// time of a read of a stream mixer on each (`devices`: their ordinals), the mixer (`mixer`,
+/// an index into both) and by how much it is the fastest, or how much slower it is where it
+/// was given, and the mixer's share of the recurrent heads (`core_share`), which follows the
+/// times. `None` where nothing was measured.
+fn mixer_reads_choice(
+    reads: &[std::time::Duration],
+    mixer: usize,
+    devices: &[u32],
+    core_share: f64,
+) -> Option<String> {
+    if reads.len() != devices.len() || mixer >= reads.len() {
+        return None;
+    }
+    let us = |d: usize| reads[d].as_secs_f64() * 1e6;
+    let times =
+        join((0..reads.len()).map(|d| format!("device {} {:.1} us", devices[d], us(d))), ", ");
+    let others = (0..reads.len()).filter(|d| *d != mixer);
+    let next = others.min_by(|a, b| reads[*a].cmp(&reads[*b]))?;
+    let margin = |slow: usize, fast: usize| format!("{:.1} us", us(slow) - us(fast));
+    let choice = if reads[mixer] <= reads[next] {
+        format!("device {} mixes, the fastest by {}", devices[mixer], margin(next, mixer))
+    } else {
+        format!(
+            "device {} mixes as given, {} slower than device {}",
+            devices[mixer],
+            margin(mixer, next),
+            devices[next]
+        )
+    };
+    let heads = if core_share < 1.0 {
+        format!(" and computes {:.0} % of every layer's recurrent heads", 100.0 * core_share)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "a read of a stream mixer at load, the fastest of {READ_ROUNDS} rounds: {times}; \
+         {choice}{heads}"
+    ))
+}
+
+/// The plan's line of what one device takes, of the `room` a plan may take there, with K and V of
+/// `kv_per_1000` bytes for 1000 tokens.
+fn log_estimate(device: u32, plan: &DevicePlan, kv_per_1000: u64, room: u64) {
+    tracing::info!(
+        event = "load_estimate",
+        device,
+        weight_bytes = plan.weights,
+        state_bytes = plan.state,
+        kv_bytes_per_1000_tokens = kv_per_1000,
+        step_bytes = plan.step,
+        expert_slot_bytes = plan.slots,
+        expert_bytes = plan.experts,
+        room_bytes = room,
+        "estimate, device {device}: dense weights {}, recurrent state {}, K and V {} per 1000 \
+         tokens, step buffers {}; room for expert slots {}, {:.1} % of the {} of experts it owns; \
+         of the {} a plan may take",
+        Bytes(plan.weights),
+        Bytes(plan.state),
+        Bytes(kv_per_1000),
+        Bytes(plan.step),
+        Bytes(plan.slots),
+        100.0 * plan.slot_share(),
+        Bytes(plan.experts),
+        Bytes(room),
+    );
 }
 
 /// The plan's line of the formats of K and V and of the drafters.
@@ -2173,6 +2256,10 @@ fn log_drafting(asked: &Asked, draft: Option<&Held>) {
         None => "on the device that holds the output head".to_owned(),
     };
     tracing::info!(
+        event = "load_formats",
+        k_format = plan::format_name(asked.kv.0),
+        v_format = plan::format_name(asked.kv.1),
+        indexer_key_format = plan::key_format_name(plan::SERVED_KEYS),
         "plan: K in {}, V in {}, the indexer's pooled keys in {}; {}",
         plan::format_name(asked.kv.0),
         plan::format_name(asked.kv.1),
@@ -2239,6 +2326,46 @@ fn log_steps_taken<B: MixtureGpu>(
     }
 }
 
+/// The line of what device `device` took (`taken`, `free` left) by its part's report, for
+/// `parallel` sequences: `state_bytes` is the state of all of them, as a dense model's line
+/// has it (a mixture's state is all recurrent).
+fn log_device_loaded(device: u32, report: &PartReport, parallel: u32, taken: u64, free: u64) {
+    tracing::info!(
+        event = "device_loaded",
+        device,
+        weight_bytes = report.weights,
+        upload_ms = u64::try_from(report.upload.as_millis()).unwrap_or(u64::MAX),
+        expert_slots = report.n_slots,
+        expert_slot_bytes = report.slots,
+        state_bytes = report.state_per_slot * u64::from(parallel),
+        taken_bytes = taken,
+        free_bytes = free,
+        "device {} ({}): {:?} of layers {:?}, dense weights {} in {:.1} s, {} slots for experts \
+         in {}, recurrent state {} per sequence, K and V {} per 1000 tokens, step buffers {}; \
+         taken {}, free {}",
+        device,
+        report.device,
+        report.role,
+        report.layers,
+        Bytes(report.weights),
+        report.upload.as_secs_f64(),
+        report.n_slots,
+        Bytes(report.slots),
+        Bytes(report.state_per_slot),
+        Bytes(report.kv_per_1000),
+        Bytes(report.scratch),
+        Bytes(taken),
+        Bytes(free),
+    );
+}
+
+/// What the load of the DFlash drafter measured, under the device it was measured on: the
+/// drafter's own (`away`), or `beside`, the one with the head.
+fn log_drafter_layouts(beside: u32, away: Option<&AwayReport>, load: &LayoutLoad) {
+    let device = away.map_or(beside, |a| a.ordinal);
+    tracing::info!("device {device}: {}", dflash_layouts_line(load));
+}
+
 /// What each device took, by the parts' reports and the device's own, the
 /// slots of experts and the MTP block; starts the threads that log, while
 /// the model is served, what its reads and its MTP block do.
@@ -2246,37 +2373,14 @@ fn log_taken<B: MixtureGpu>(
     model: &Arc<Qwen4Exp<B>>,
     config: &Config,
     held: &[Held],
+    parallel: u32,
     asked_ram: Option<u64>,
 ) -> Result<(), LoadError> {
     for (h, report) in held.iter().zip(model.reports()) {
         let free = h.device.mem_info()?.free;
-        crate::progress::took(h.device.ordinal(), h.free.saturating_sub(free));
-        tracing::info!(
-            event = "device_loaded",
-            device = h.device.ordinal(),
-            weight_bytes = report.weights,
-            upload_ms = u64::try_from(report.upload.as_millis()).unwrap_or(u64::MAX),
-            expert_slots = report.n_slots,
-            expert_slot_bytes = report.slots,
-            taken_bytes = h.free.saturating_sub(free),
-            free_bytes = free,
-            "device {} ({}): {:?} of layers {:?}, dense weights {} in {:.1} s, {} slots for \
-             experts in {}, recurrent state {} per sequence, K and V {} per 1000 tokens, step \
-             buffers {}; taken {}, free {}",
-            h.device.ordinal(),
-            report.device,
-            report.role,
-            report.layers,
-            Bytes(report.weights),
-            report.upload.as_secs_f64(),
-            report.n_slots,
-            Bytes(report.slots),
-            Bytes(report.state_per_slot),
-            Bytes(report.kv_per_1000),
-            Bytes(report.scratch),
-            Bytes(h.free.saturating_sub(free)),
-            Bytes(free),
-        );
+        let taken = h.free.saturating_sub(free);
+        crate::progress::took(h.device.ordinal(), taken);
+        log_device_loaded(h.device.ordinal(), &report, parallel, taken, free);
         if !report.layer_slots.is_empty() {
             // The split the store planned (`Tier::plan`: by the usage profile's heat, value per
             // byte where a pool's slots cost the same upload), not the plan's model of it.
@@ -2297,6 +2401,9 @@ fn log_taken<B: MixtureGpu>(
         }
         if let Some(line) = mixer_reads_line(&report.mixer_reads) {
             tracing::info!("device {}: {line}", h.device.ordinal());
+        }
+        if let Some(load) = &report.dflash {
+            log_drafter_layouts(h.device.ordinal(), model.away_report().as_ref(), load);
         }
         if let Some(note) = &report.tower_attention {
             tracing::info!("device {}: the image tower: {note}", h.device.ordinal());
@@ -2624,6 +2731,205 @@ mod tests {
         assert!(!one_device_for_ram_tier(&split, &[true, false]), "a split was asked for");
         let devices = LoadOptions { devices: Some(vec![0, 1]), ..options };
         assert!(!one_device_for_ram_tier(&devices, &[true, false]), "devices were named");
+    }
+
+    /// A program that reads the JSON log takes a mixture's recurrent state from a field, as a
+    /// dense model's line has it: the state of all sequences (#310).
+    #[test]
+    fn a_mixtures_device_line_has_the_state_of_all_sequences_as_a_field() {
+        const MIB: u64 = 1 << 20;
+        let report = PartReport {
+            index: 0,
+            device: "a card".into(),
+            role: ares_model::mixture::Role::Whole,
+            layers: 0..40,
+            weights: 2048 * MIB,
+            slots: 8192 * MIB,
+            n_slots: 3280,
+            layer_slots: Vec::new(),
+            state_per_slot: 63 * MIB,
+            kv_per_1000: MIB,
+            keys_per_1000: 0,
+            scratch: 800 * MIB,
+            reserved: 0,
+            upload: std::time::Duration::from_millis(988),
+            full_rate: false,
+            paths: Vec::new(),
+            experts: Vec::new(),
+            mixer_reads: Vec::new(),
+            dflash: None,
+            ledger: Vec::new(),
+            tower_attention: None,
+        };
+        let lines =
+            crate::load::json_lines(|| log_device_loaded(0, &report, 4, 13_000 * MIB, 1_200 * MIB));
+        let [line] = lines.as_slice() else { panic!("{lines:?}") };
+        let fields = &line["fields"];
+        assert_eq!(fields["event"], "device_loaded");
+        assert_eq!(fields["device"], 0);
+        assert_eq!(fields["state_bytes"], 4 * 63 * MIB);
+        assert_eq!(fields["weight_bytes"], 2048 * MIB);
+        assert_eq!(fields["upload_ms"], 988);
+        assert_eq!(fields["expert_slots"], 3280);
+        assert_eq!(fields["expert_slot_bytes"], 8192 * MIB);
+        assert_eq!(fields["taken_bytes"], 13_000 * MIB);
+        assert_eq!(fields["free_bytes"], 1_200 * MIB);
+        // The text says the state of one sequence, as it did.
+        let message = fields["message"].as_str().unwrap();
+        assert!(message.contains("recurrent state 63.0 MiB per sequence"), "{message}");
+    }
+
+    /// What the drafter's load measured is told under the device it was measured on: the one with
+    /// the head, or the drafter's own.
+    #[test]
+    fn a_mixtures_drafter_tells_its_layouts_under_its_device() {
+        let load = LayoutLoad { matrices: 40, shapes: 7, ..LayoutLoad::default() };
+        let away = AwayReport { ordinal: 1, taken: 1, room: 2 };
+        let lines = crate::load::json_lines(|| {
+            log_drafter_layouts(0, None, &load);
+            log_drafter_layouts(0, Some(&away), &load);
+        });
+        let said: Vec<&str> =
+            lines.iter().map(|l| l["fields"]["message"].as_str().unwrap()).collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].starts_with("device 0: DFlash drafter: 40 matrices"), "{said:?}");
+        assert!(said[1].starts_with("device 1: DFlash drafter: 40 matrices"), "{said:?}");
+    }
+
+    /// A mixture's estimate and formats have each figure under its own name (#310): no two here are
+    /// the same, so one in another's place shows.
+    #[test]
+    fn a_mixtures_estimate_and_formats_have_their_figures_as_fields() {
+        const MIB: u64 = 1 << 20;
+        let plan = DevicePlan {
+            layers: 0..40,
+            head: true,
+            weights: 2400 * MIB,
+            state: 252 * MIB,
+            pools: 700 * MIB,
+            step: 802 * MIB,
+            slots: 8192 * MIB,
+            experts: 32_768 * MIB,
+        };
+        let lines = crate::load::json_lines(|| log_estimate(1, &plan, 7 * MIB, 13_445 * MIB));
+        let [line] = lines.as_slice() else { panic!("{lines:?}") };
+        let fields = &line["fields"];
+        assert_eq!(fields["event"], "load_estimate");
+        assert_eq!(fields["device"], 1);
+        assert_eq!(fields["weight_bytes"], 2400 * MIB);
+        assert_eq!(fields["state_bytes"], 252 * MIB);
+        assert_eq!(fields["kv_bytes_per_1000_tokens"], 7 * MIB);
+        assert_eq!(fields["step_bytes"], 802 * MIB);
+        assert_eq!(fields["expert_slot_bytes"], 8192 * MIB);
+        assert_eq!(fields["expert_bytes"], 32_768 * MIB);
+        assert_eq!(fields["room_bytes"], 13_445 * MIB);
+        assert_eq!(
+            fields["message"],
+            "estimate, device 1: dense weights 2.34 GiB, recurrent state 252.0 MiB, K and V 7.0 \
+             MiB per 1000 tokens, step buffers 802.0 MiB; room for expert slots 8.00 GiB, 25.0 % \
+             of the 32.00 GiB of experts it owns; of the 13.13 GiB a plan may take"
+        );
+
+        let asked = Asked {
+            kv: (CacheFormat::Q8, CacheFormat::Q5),
+            parallel: 4,
+            window: 8,
+            mtp: None,
+            dflash: None,
+            drafter_bytes: 0,
+            vocabulary: None,
+            prune: None,
+            projector: None,
+        };
+        let lines = crate::load::json_lines(|| log_drafting(&asked, None));
+        let [line] = lines.as_slice() else { panic!("{lines:?}") };
+        let fields = &line["fields"];
+        assert_eq!(fields["event"], "load_formats");
+        assert_eq!(fields["k_format"], "q8");
+        assert_eq!(fields["v_format"], "q5");
+        assert_eq!(fields["indexer_key_format"], "f16");
+    }
+
+    /// #363: the start log says how fast each device read a stream mixer and by how much the
+    /// mixer won, so a start that mixed on the slower card shows why.
+    #[test]
+    fn the_log_names_the_mixers_read_times_and_its_margin() {
+        let us = |us: u64| std::time::Duration::from_nanos(us * 100);
+        let reads = [us(248), us(391)];
+        assert_eq!(
+            mixer_reads_choice(&reads, 0, &[0, 1], 1.0).as_deref(),
+            Some(
+                "a read of a stream mixer at load, the fastest of 9 rounds: device 0 24.8 us, \
+                 device 1 39.1 us; device 0 mixes, the fastest by 14.3 us"
+            )
+        );
+        assert_eq!(
+            mixer_reads_choice(&reads, 1, &[0, 1], 0.4).as_deref(),
+            Some(
+                "a read of a stream mixer at load, the fastest of 9 rounds: device 0 24.8 us, \
+                 device 1 39.1 us; device 1 mixes as given, 14.3 us slower than device 0 and \
+                 computes 40 % of every layer's recurrent heads"
+            )
+        );
+        // Three devices: the margin is to the next fastest.
+        let three = [us(300), us(250), us(260)];
+        let line = mixer_reads_choice(&three, 1, &[2, 0, 1], 1.0).unwrap();
+        assert!(line.ends_with("device 0 mixes, the fastest by 1.0 us"), "{line}");
+        // Nothing measured (a plan by numbers), or reads that are not one a device.
+        assert_eq!(mixer_reads_choice(&[], 0, &[0, 1], 1.0), None);
+        assert_eq!(mixer_reads_choice(&reads, 0, &[0], 1.0), None);
+    }
+
+    /// A mixture file with YaRN keys of its own (#344) keeps its own context as the context a
+    /// load gives when `--context` names none, as the dense pipeline does: the scaling's reach
+    /// bounds one sequence, not the pool (review of #475).
+    #[test]
+    fn a_files_own_yarn_does_not_raise_the_default_context() {
+        use ares_model::qwen4exp::synthetic::{Shape, Synthetic, Types};
+        // At sizes the kernels take, as the server's tests of the mixture make it.
+        let small = Shape::small();
+        let trained = small.n_ctx;
+        let shape = Shape {
+            n_embd: 256,
+            mixer_rank: 32,
+            n_head: 8,
+            n_head_kv: 2,
+            head_dim: 128,
+            rope_dim: 64,
+            rope_sections: [11, 11, 10, 0],
+            rope_scaling: Some((4.0, trained)),
+            indexer_heads: 3,
+            indexer_dim: 128,
+            n_k_heads: 2,
+            n_v_heads: 4,
+            state_size: 128,
+            n_expert: 48,
+            n_expert_used: 3,
+            expert_ff: 64,
+            shared_ff: 64,
+            ngram: None,
+            ..small
+        };
+        let model = Synthetic { shape, seed: 1, types: Types::Shipped, lazy_type: None };
+        let dir = std::env::temp_dir().join(format!("ares-yarn-outlook-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.gguf");
+        model.write(&path).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let card = DeviceFacts {
+            ordinal: 0,
+            room: 16 << 30,
+            multiprocessors: 80,
+            bandwidth: 7e11,
+            rate_measured: false,
+            total: 16 << 30,
+            others: None,
+            largest_buffer: u64::MAX,
+        };
+        let options = LoadOptions::new(path.to_str().unwrap());
+        let found = outlook(&gguf, &options, &[card], false, 0, Backend::Cuda);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(found.unwrap().context, trained as u32);
     }
 
     /// `--ubatch-size` above the device default is the width of the micro-batches of a prompt

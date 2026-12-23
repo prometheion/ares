@@ -71,6 +71,7 @@ impl Model for Pictures {
                         pixels: Vec::new(),
                         nx,
                         ny,
+                        positions: ares_runtime::ImagePositions::Grid,
                     }),
                 });
                 out.tokens.extend(std::iter::repeat_n(PAD, (nx * ny) as usize));
@@ -466,6 +467,35 @@ fn a_paused_step_stages_its_image_rows_again_after_the_store_let_them_go() {
     assert!(seen.complaints.is_empty(), "{:#?}", seen.complaints);
     assert!(seen.paused >= 2, "{} pauses", seen.paused);
     assert_eq!(seen.passes, 2, "the paused step's rows were held for it, not computed again");
+    drop(seen);
+    runtime.shutdown();
+}
+
+/// An image of more rows than the tower takes is refused when its request comes in, by name:
+/// its pass would fail on the device, and a failed pass ends every request of the engine. The
+/// tower never sees it, and the requests beside and after it run.
+#[test]
+fn an_image_of_more_rows_than_the_tower_takes_ends_only_its_request() {
+    let (runtime, seen) = runtime(64);
+    let request = |prompt: &str| GenerateRequest {
+        lora: None,
+        model: "pictures".into(),
+        prompt: Prompt::Text(prompt.into()),
+        sampling: Sampling::default(),
+        max_tokens: Some(4),
+        ..common::request("", None)
+    };
+    let beside = start(&runtime, request("w [1,4,3] w w")).unwrap();
+    // 9 x 8 = 72 rows; the tower takes 64.
+    let error = start(&runtime, request("w [2,9,8] w")).unwrap().failure();
+    let EngineError::InvalidRequest(message) = &error else { panic!("{error}") };
+    assert!(message.contains("72 rows") && message.contains("at most 64"), "{message}");
+    assert_eq!(beside.finish().usage.completion_tokens, 4);
+    // The largest image the tower takes runs.
+    assert_eq!(ask(&runtime, "w [3,8,8] w", 3).usage.completion_tokens, 3);
+    let seen = seen.lock().unwrap();
+    assert!(seen.complaints.is_empty(), "{:#?}", seen.complaints);
+    assert_eq!(seen.passes, 2, "the image of 72 rows never reached the tower");
     drop(seen);
     runtime.shutdown();
 }

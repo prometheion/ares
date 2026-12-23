@@ -55,6 +55,21 @@ impl Conductor {
                 "the executor has no image stage for the rows of images".into(),
             ));
         }
+        // The tower's scratch holds the rows of the largest image: one of more rows would fail
+        // its pass, and a failed pass takes the engine down with every request in it.
+        if let Some(vision) = self.vision
+            && let Some(span) = images.iter().find(|s| s.image.rows() > vision.max_rows)
+        {
+            let image = &span.image;
+            return refuse(EngineError::InvalidRequest(format!(
+                "an image of {} x {} pixels became {} rows, and the model's image tower takes at \
+                 most {} (--image-max-tokens)",
+                image.width,
+                image.height,
+                image.rows(),
+                vision.max_rows
+            )));
+        }
         if let Some(info) = &self.lora
             && lora.len() != info.files.len()
         {
@@ -187,6 +202,7 @@ impl Conductor {
             computed: 0,
             progress: Default::default(),
             drafts: Default::default(),
+            experts: None,
             tokens,
             names,
             spans,

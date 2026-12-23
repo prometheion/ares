@@ -111,6 +111,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 python3 tools/check-doc-links.py
+python3 tools/release.py check
 ```
 
 GPU tests:
@@ -128,8 +129,14 @@ GPU tests:
 - **What counts most is agent runs.** Rank speed work by what it does for an agent turn: decode at
   64K to 512K depth, then the short prefill of each turn on top of the prompt cache. Cold long
   prefills come last. `tools/agent-replay.py` is the standard A/B beside runs at depth.
-- **More than English.** Every decode benchmark and A/B includes a German task beside English and
-  code. A token-frequency corpus (a draft vocabulary) includes German and shell text.
+- **Engines are compared by throughput.** With several agents, prompts are read while other
+  replies are written. `tools/agent-load.py` runs several agents at once against any
+  OpenAI-compatible server, with the same work for each engine, and reports the turns a minute and
+  the tokens a second of the whole run. Its head says what each engine needs. Compare only runs
+  with the same work id and no NOTE or FAILED line.
+- **What the texts are.** Every decode benchmark and A/B has English prose, code and the use of
+  tools (calls, and their output read back). A token-frequency corpus (a draft vocabulary) includes
+  German and shell text.
 - **A speed path goes on the default path** only if its A B A B gains, or a measurement at load
   picks it. Otherwise it stays off the default path.
 - **Where the numbers go.** Dated measurements go into `docs/dev/experiments/`.
@@ -165,7 +172,13 @@ GPU tests:
   - The body says why.
   - Commit as you go.
   - A coding agent ends its commits with a `Co-Authored-By:` line that names its model.
-- **Pull requests.** Work on a branch and open a pull request against `main`.
+- **Changelog.** Each pull request adds one short line under `## Unreleased` in `CHANGELOG.md`,
+  in its section (Breaking changes, Features, Performance, Bug fixes, Other), ending with its
+  number: `- <what changed> (#N)`. No prose. A release moves the lines under its version, and
+  they are its notes.
+- **Pull requests.** Work on a branch and open a pull request against `main`. Once 0.1.0 is out,
+  only fixes for the released version go there, and everything else goes to `dev/0.2`
+  (`docs/dev/releases.md`, "Branches from 0.1.0 on").
   - Its title follows the commit style.
   - It names the issues it closes (`Fixes #N`).
   - It says what ran (host checks, GPU tests, the A/B with numbers) and what did not.

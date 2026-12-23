@@ -1,0 +1,6 @@
+# What names a build of a tree without .git. git fills in the two lines below when it writes an
+# archive of a commit (export-subst in .gitattributes beside this file), as GitHub does for the
+# source archives of a release; build.rs reads them (build/describe.rs). In a checkout they keep
+# their placeholders and say nothing.
+commit: $Format:%H$
+describe: $Format:%(describe:tags=true,match=v[0-9]*)$

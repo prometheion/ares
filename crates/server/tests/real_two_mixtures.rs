@@ -86,12 +86,14 @@ fn two_mixtures_are_loaded_at_once_share_one_pool_and_answer_without_a_load_betw
         Some(path) => PathBuf::from(path),
         None => write(&dir, "a.gguf", &made_up(1), (GgmlType::IQ2_S, GgmlType::Q2_0)),
     };
+    // The first drafts with nothing: a real file's first load tries its drafters' forms, which
+    // is up to four loads more.
     let ini = dir.join("models.ini");
     std::fs::write(
         &ini,
         format!(
             "[*]\ndevices = {devices}\ncontext = 8192\nparallel = 1\nram = {limit}\n\n\
-             [first]\nmodel = {}\n\n\
+             [first]\nmodel = {}\ndrafters = none\n\n\
              [second]\nmodel = {}\n",
             first.display(),
             second.display()

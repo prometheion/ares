@@ -36,7 +36,7 @@ use crate::dense::Shape;
 use crate::dense::{DenseArchitecture, Tensors};
 use crate::pipeline::model::{self, text_half};
 use crate::pipeline::{self, step::Settle};
-use crate::qwen3vl::{Projector, TowerAt};
+use crate::vision::{Projector, TowerAt};
 
 /// How to spread the model over the devices.
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +110,9 @@ pub struct PartReport {
     pub embedding: EmbeddingReport,
     /// Which weight matrices got which layout, and what the choice took.
     pub layouts: LayoutReport,
+    /// What the DFlash drafter's load measured for the device layout, on the device that holds
+    /// the drafter.
+    pub dflash: Option<crate::dflash::LayoutLoad>,
     /// Whether the fused reads of the stream mixers take one launch or two, per shape,
     /// measured on the device (empty for a model of one stream).
     pub mixer_reads: Vec<(ares_gpu::MixerReadShape, ares_gpu::ReadChoice)>,
@@ -194,7 +197,8 @@ impl<A: DenseArchitecture> Dense<A> {
     /// Reads the configuration of `gguf`, whose text `tokenizer` reads and
     /// writes (`Tokenizer::from_gguf` of the same file), and decides the
     /// placement. `context` is the longest sequence the model is served with
-    /// (at most the model's own context). Nothing is uploaded until the
+    /// (at most the model's own context, or what YaRN reaches past it,
+    /// `crate::yarn::served_context`). Nothing is uploaded until the
     /// runtime opens the parts.
     pub fn new(
         gguf: Gguf,
@@ -220,13 +224,19 @@ impl<A: DenseArchitecture> Dense<A> {
                 .fits(shape.n_embd, shape.n_layer(), shape.n_vocab)
                 .map_err(|e| PlacementError(e.to_string()))?;
         }
-        let longest = u32::try_from(shape.n_ctx).ok().filter(|&n| n > 0).ok_or_else(|| {
+        let trained = u32::try_from(shape.n_ctx).ok().filter(|&n| n > 0).ok_or_else(|| {
             OpenError::Placement(PlacementError(format!(
                 "the model's context length {} cannot be served",
                 shape.n_ctx
             )))
         })?;
+        // Past the trained context the positions are scaled by YaRN (#344).
+        let mut shape = shape;
+        let scalable = shape.rotates_whole_context();
+        let rope = &mut shape.attention.rope;
+        let longest = crate::yarn::served_context(trained, rope.yarn, scalable, context);
         let context = context.clamp(1, longest);
+        rope.yarn = crate::yarn::served(rope.yarn, scalable, context, trained);
         let balance = (placement.split == Split::Tensor && placement.n_devices() > 1)
             .then(|| Balance::new(placement.n_devices()));
         let text = ModelText::new(name.into(), context, tokenizer, shape.n_embd as u32);
@@ -386,6 +396,10 @@ impl<A: DenseArchitecture> Dense<A> {
             self.placement.split
         );
         out.extend_from_slice(settings.as_bytes());
+        // K is stored rotated: another scaling is another store.
+        if let Some(yarn) = &self.shape.attention.rope.yarn {
+            out.extend_from_slice(format!(" yarn {yarn:?}").as_bytes());
+        }
         for device in &self.placement.devices {
             out.push(0xff);
             for block in &device.blocks {
@@ -665,6 +679,7 @@ impl<A: DenseArchitecture> Dense<A> {
             mtp: part.mtp_bytes(),
             embedding: part.embedding_report(),
             layouts: part.layouts().clone(),
+            dflash: part.dflash_layouts(),
             mixer_reads: part.mixer_read_choices(),
             ledger: cx.ledger.entries().map(|(name, bytes)| (name.to_owned(), bytes)).collect(),
             tower_attention: tower.as_ref().map(TowerAt::attention_note),

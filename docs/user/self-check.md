@@ -8,9 +8,10 @@ short Markdown summary for a
 Ares sends nothing anywhere and fetches no model: what you post is up to you. The correctness
 run uses a generated synthetic `qwen35` model ([The models](#the-models)).
 
-Most hardware Ares will meet was never tested by its developers: other NVIDIA classes, AMD and
-Intel through Vulkan, little RAM, slow drives. A report says what runs on your machine and how
-fast, in numbers that compare with other machines.
+Most hardware Ares will meet was never tested by its developers: other NVIDIA classes, AMD through
+Vulkan, little RAM, slow drives. Reports from Intel and integrated GPUs are welcome too, though Ares
+does not support them yet ([hardware.md](hardware.md#vulkan)). A report says what runs on your
+machine and how fast, in numbers that compare with other machines.
 
 ## Running it
 
@@ -162,7 +163,7 @@ does not tell is `null`.
 | `result` | `"passed"` when nothing failed and at least one placement of the correctness run passed; `"failed"` when a kernel or correctness check failed or did not run to an answer, or a scenario failed (a model that does not load, as one too large for the machine, is not a failure: its `attempts` say why); `"incomplete"` when nothing failed but no model ran against the reference (no device the loader serves it on), so that only the machine and the kernels were checked; `"running"` in a file the check did not finish |
 | `step` | the step the check was in when it wrote the file, as it printed it: in a finished report `null`, in a `"running"` one where it stopped |
 | `problems` | what failed, a line each |
-| `ares` | `info` (as `ares --version`), `version`, `commit` |
+| `ares` | `info` (as `ares --version`), `version` (the version of a release, as its tag names it; `null` for any other build), `commit` |
 | `settings` | `ram_bytes`, `vram`, `devices` as given; `places`; `models_dir` (searched too); the `context`, the tokens a decode writes (`generate`) and the `runs` of a scenario |
 | `machine.os` | `name`, `kernel`, `arch` |
 | `machine.cpu` | `model`, `cores` (physical), `threads`, `features` (`avx2`, `fma`, `f16c`, `avx_vnni`, `avx512f`, `avx512_vnni`) |

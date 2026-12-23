@@ -258,15 +258,39 @@ impl<'g> Table<'g> {
     /// Refuses the first tensor of the file that no one took and for which
     /// `ours` holds: it is not part of `of` (a noun, "the qwen35
     /// architecture").
+    ///
+    /// The scales llama.cpp's converter writes beside a matrix of an NVFP4 or
+    /// FP8 file are the exception. `<matrix>.scale` multiplies the matrix's
+    /// products, and Ares applies none: one that is not 1 is refused by its
+    /// name ([`FileError::MatrixScale`]), and one of 1 changes nothing.
+    /// `<matrix>.input_scale` divides the matrix's input before it is rounded
+    /// and multiplies the product back: Ares rounds an input with a scale for
+    /// every 32 values, so a scale of the whole input changes nothing (#249).
     pub(crate) fn finish(
         &self,
         of: &'static str,
         ours: impl Fn(&str) -> bool,
     ) -> Result<(), FileError> {
-        match self.unclaimed(ours) {
-            Some(extra) => Err(FileError::UnexpectedTensor { name: extra.name.clone(), of }),
-            None => Ok(()),
+        let unclaimed =
+            self.gguf.tensors().iter().filter(|t| ours(&t.name) && !self.claimed.contains(&t.name));
+        for extra in unclaimed {
+            let name = extra.name.as_str();
+            let scaled = |suffix: &str| {
+                let base = name.strip_suffix(suffix)?;
+                let weight = format!("{base}.weight");
+                self.gguf.tensor(&weight).is_some().then_some(weight)
+            };
+            if scaled(".input_scale").is_some() {
+                continue;
+            }
+            let Some(weight) = scaled(".scale") else {
+                return Err(FileError::UnexpectedTensor { name: name.to_owned(), of });
+            };
+            if let Some(value) = self.decode(extra)?.into_iter().find(|value| *value != 1.0) {
+                return Err(FileError::MatrixScale { name: name.to_owned(), weight, value });
+            }
         }
+        Ok(())
     }
 }
 

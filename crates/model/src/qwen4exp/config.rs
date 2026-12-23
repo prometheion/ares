@@ -77,6 +77,9 @@ pub struct Rope {
     /// The base of the geometric series of rotation frequencies
     /// (`rope.freq_base`).
     pub freq_base: f32,
+    /// How the angles are scaled past the trained context, `None` for not at
+    /// all (`rope.scaling.*`, [`crate::yarn`]).
+    pub yarn: Option<crate::yarn::Yarn>,
 }
 
 /// The attention layers.
@@ -305,7 +308,7 @@ impl Config {
     /// Reads and checks the configuration of the model in `gguf`.
     pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
         let keys = Keys::of(gguf, ARCHITECTURE)?;
-        keys.only_known(KNOWN_KEYS, "the qwen4exp architecture")?;
+        keys.only_known(&[KNOWN_KEYS, crate::yarn::KEYS].concat(), "the qwen4exp architecture")?;
         let inconsistent = |what: String| Err(Error::Inconsistent { what });
 
         let block_count = keys.uint("block_count")?;
@@ -472,7 +475,12 @@ impl Config {
                 n_head,
                 n_head_kv,
                 head_dim,
-                rope: Rope { dim: rope_dim, sections, freq_base: keys.float("rope.freq_base")? },
+                rope: Rope {
+                    dim: rope_dim,
+                    sections,
+                    freq_base: keys.float("rope.freq_base")?,
+                    yarn: crate::yarn::Yarn::from_keys(&keys, n_ctx)?,
+                },
             },
             indexer: Indexer {
                 n_head: keys.uint("attention.indexer.head_count")?,
@@ -815,6 +823,7 @@ impl Config {
                     normal: false,
                     sections: a.rope.sections,
                     freq_base: a.rope.freq_base,
+                    yarn: a.rope.yarn,
                 },
             },
             recurrent: shape::Recurrent {

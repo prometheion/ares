@@ -51,11 +51,13 @@
 //! priced from its neighbours, and the first step of that size corrects it.
 //! The measurements at load ([`PriceTable::measured`]) are the first entries:
 //! they give every size a price before a request runs, taken together under
-//! the same conditions, and are corrected like any other.
+//! the same conditions, and are corrected like any other. They also say what
+//! the rows cost with next to no context, so what a step takes beyond them is
+//! what its cells cost ([`PriceTable::per_cell_ms`]).
 
 use std::collections::BTreeMap;
 
-use crate::timing::{ContextFit, Load};
+use crate::timing::{ContextFit, ExcessFit, Load};
 
 /// How many measurements of a count are kept.
 const KEPT: usize = 8;
@@ -266,12 +268,30 @@ impl Curve {
     }
 }
 
+/// How much a step before the last weighs against it in the fit of what a
+/// cell costs: the fit remembers about the last 50 steps.
+const DECAY: f64 = 0.98;
+
 /// The price of a step: by its rows, and by the cells its rows read.
+///
+/// A table is of one kind of step. Rounds and steps for prompts have one each
+/// in the runtime: a cell costs a row that reads it alone (a rider, a node of a
+/// draft tree) about fifteen times what it costs one of the hundreds of rows
+/// of a prompt that read it together, so one term over both is wrong for both,
+/// and changes with whichever ran last.
 #[derive(Clone, Debug)]
 pub struct PriceTable {
     rows: Curve,
-    /// The context term: the fit of cost per cell over the steps that ran.
-    context: ContextFit,
+    /// What the load measured of each size, for the context term: empty for
+    /// a model whose steps wait for what they fetch, whose steps take longer
+    /// than the load's for other reasons than their cells.
+    load: Curve,
+    /// The context term where the load measured the rows: what steps took
+    /// beyond it, by the cells they read.
+    excess: ExcessFit,
+    /// The context term without the load's measurement: fitted with the rows
+    /// over the steps that ran. `None`: no such term ([`PriceTable::for_prompts`]).
+    context: Option<ContextFit>,
 }
 
 impl Default for PriceTable {
@@ -288,13 +308,34 @@ impl PriceTable {
     /// A table whose rows are priced as `estimate` says ([`Estimate::Mean`]
     /// for a model whose steps wait for what they fetch).
     pub fn with_estimate(estimate: Estimate) -> Self {
-        Self { rows: Curve::with_estimate(estimate), context: ContextFit::new(0.98) }
+        Self {
+            rows: Curve::with_estimate(estimate),
+            load: Curve::new(),
+            excess: ExcessFit::new(DECAY),
+            context: Some(ContextFit::new(DECAY)),
+        }
+    }
+
+    /// A table of the steps for prompts, whose rows are priced as `estimate`
+    /// says. A model whose steps wait for what they fetch runs few of them, and
+    /// a fit of three numbers over the first few reads what one of them waited
+    /// for as the cost of its cells; that cost is small beside the waiting, and
+    /// the rows' own price has it.
+    pub fn for_prompts(estimate: Estimate) -> Self {
+        let table = Self::with_estimate(estimate);
+        match estimate {
+            Estimate::WithoutLargest => table,
+            Estimate::Mean => Self { context: None, ..table },
+        }
     }
 
     /// The price of a step of `rows` rows measured at load, with next to no
     /// context and nothing else running. Replaces what the table had.
     pub fn measured(&mut self, rows: u32, ms: f64) {
         self.rows.set(rows, ms);
+        if self.rows.estimate == Estimate::WithoutLargest {
+            self.load.set(rows, ms);
+        }
     }
 
     /// Makes the price of every row count old ([`Curve::age`]): the tiers of
@@ -305,10 +346,15 @@ impl PriceTable {
         self.rows.age();
     }
 
-    /// Milliseconds a cell that a row reads adds: what attention costs per
+    /// Milliseconds a cell that the rows read adds: what attention costs per
     /// cell, from the steps that ran (0 until they tell).
     pub fn per_cell_ms(&self) -> f64 {
-        self.context.fit().map_or(0.0, |(_, _, per_cell)| per_cell)
+        if self.load.points.is_empty() {
+            let fit = self.context.as_ref().and_then(ContextFit::fit);
+            fit.map_or(0.0, |(_, _, per_cell)| per_cell)
+        } else {
+            self.excess.per_cell_ms()
+        }
     }
 
     /// The measured steps: rows and milliseconds with next to no context.
@@ -325,15 +371,18 @@ impl PriceTable {
         // The rows' own price is what is left when the context is taken out.
         let own = ms - self.per_cell_ms() * load.cells as f64;
         self.rows.observe(load.rows, own.max(0.0));
-        // The context term is fitted to the steps as they were: the fit has
-        // rows and cells as separate terms, and tells them apart wherever
-        // steps differ in both (a prompt's piece against a window deep in its
-        // context). A late step is not one of them: the fit is of least
-        // squares, and a step ten times too long would be read as ten times
-        // the cost of its cells. The rows' own price forgets a late step by
-        // its rule; the fit never sees one.
+        // The context term is fitted to the steps as they were, against what
+        // their rows took at load, or with rows and cells as separate terms
+        // where the load's price is no measure. A late step is not one of
+        // them: the fits are of least squares, and a step ten times too long
+        // would be read as ten times the cost of its cells. The rows' own price
+        // forgets a late step by its rule; the fits never see one.
         if expected.is_none_or(|expected| ms <= LATE * expected) {
-            self.context.observe(load, ms);
+            if let Some(at_load) = self.load.ms(load.rows) {
+                self.excess.observe(load, ms - at_load);
+            } else if let Some(context) = &mut self.context {
+                context.observe(load, ms);
+            }
         }
     }
 
@@ -344,7 +393,8 @@ impl PriceTable {
     }
 
     /// The price to try a step that carries `load` at: [`PriceTable::ms`],
-    /// with the rows at [`Curve::trial_ms`]. For the choice of a window.
+    /// with the rows at [`Curve::trial_ms`]. For the choice of a window, and
+    /// of the rows of a step for prompts.
     pub fn trial_ms(&self, load: Load) -> Option<f64> {
         Some(self.rows.trial_ms(load.rows)? + self.per_cell_ms() * load.cells as f64)
     }
@@ -417,7 +467,7 @@ mod tests {
         // step of that size runs.
         assert!(table.rows_ms(12).unwrap() > weights_ms(9));
         table.observe(Load::chunk(0, 12), 40.0);
-        assert_eq!(table.rows_ms(12), Some(40.0));
+        assert!((table.rows_ms(12).unwrap() - 40.0).abs() < 1e-3);
     }
 
     #[test]
@@ -440,6 +490,122 @@ mod tests {
         let deep = Load::chunk(150_000, 8);
         let got = table.ms(deep).unwrap();
         assert!((got - truth(deep)).abs() / truth(deep) < 0.05, "{got} against {}", truth(deep));
+    }
+
+    /// What the steps of the 27B take on an RTX 4070 and an RTX 3060: a round
+    /// by its rows and the passes over the cells before its windows, a step for
+    /// prompts by its rows and all the cells they read together.
+    fn round_ms(load: Load) -> f64 {
+        weights_ms(load.rows) + 2e-4 * load.cells as f64
+    }
+
+    fn prompt_ms(load: Load) -> f64 {
+        162.0 + 0.39 * f64::from(load.rows) + 1.1e-5 * load.cells as f64
+    }
+
+    #[test]
+    fn one_table_of_rounds_and_prompt_steps_is_wrong_for_both_and_two_are_right() {
+        // Two sequences generate at 16K cells, in trees, and a prompt is read
+        // beside them from 8K cells on, 256 rows a step.
+        let table = || {
+            let mut table = PriceTable::new();
+            for rows in 1..=16 {
+                table.measured(rows, weights_ms(rows));
+            }
+            for rows in [128, 256, 512] {
+                table.measured(rows, prompt_ms(Load { rows, cells: 0 }));
+            }
+            table
+        };
+        // The cost of a cell to a round and to a step for prompts, in ms.
+        let (mut shared, mut rounds, mut prompts) = (table(), table(), table());
+        for turn in 0..40u64 {
+            for round in 0..4u32 {
+                let rows = 2 + (turn as u32 * 3 + round * 5) % 14;
+                let load = Load::window(16_000 + 20 * turn, rows, false);
+                shared.observe(load, round_ms(load));
+                rounds.observe(load, round_ms(load));
+            }
+            let load = Load::chunk(8_000 + 256 * turn, 256);
+            shared.observe(load, prompt_ms(load));
+            prompts.observe(load, prompt_ms(load));
+        }
+        // The rows that did not run: a tree of 16 rows, a whole prompt step.
+        let (tree, whole) = (Load::window(30_000, 16, false), Load::chunk(20_000, 512));
+        let off = |table: &PriceTable, load, ms: f64| table.ms(load).unwrap() / ms - 1.0;
+        assert!(off(&rounds, tree, round_ms(tree)).abs() < 0.02);
+        assert!(off(&prompts, whole, prompt_ms(whole)).abs() < 0.02);
+        assert!(off(&shared, tree, round_ms(tree)) < -0.5);
+    }
+
+    #[test]
+    fn what_a_cell_costs_is_told_by_steps_of_one_size_and_depth() {
+        let mut table = PriceTable::new();
+        for rows in 1..=16 {
+            table.measured(rows, weights_ms(rows));
+        }
+        // One request at 32K cells whose windows are chains of eight rows.
+        for step in 0..20u64 {
+            let load = Load::window(32_000 + 5 * step, 8, true);
+            table.observe(load, round_ms(load));
+        }
+        assert!((table.per_cell_ms() / 2e-4 - 1.0).abs() < 0.07, "{}", table.per_cell_ms());
+        // So a tree of the same rows, which has not run, has its own price:
+        // 45 ms more than the chain.
+        let (chain, tree) = (Load::window(32_100, 8, true), Load::window(32_100, 8, false));
+        let (chain, more) = (table.ms(chain).unwrap(), round_ms(tree) - round_ms(chain));
+        assert!((table.ms(tree).unwrap() - chain) / more > 0.9);
+    }
+
+    #[test]
+    fn what_a_round_takes_beyond_its_cells_does_not_make_a_tree_dear() {
+        let mut table = PriceTable::new();
+        for rows in 1..=16 {
+            table.measured(rows, weights_ms(rows));
+        }
+        // One request at 4K cells whose windows are chains of eight rows, which
+        // take 1.5 ms more than at load beside their cells. A chain reads its
+        // cells once, 0.8 ms of them, so the 1.5 would be read as cells and
+        // counted eight times over in a tree.
+        for step in 0..20u64 {
+            let load = Load::window(4_000 + 5 * step, 8, true);
+            table.observe(load, round_ms(load) + 1.5);
+        }
+        let tree = Load::window(4_100, 8, false);
+        let (priced, takes) = (table.ms(tree).unwrap(), round_ms(tree) + 1.5);
+        assert!(priced > weights_ms(8) && priced <= takes, "{priced} for {takes}");
+    }
+
+    #[test]
+    fn steps_that_wait_for_what_they_fetch_say_nothing_of_cells_against_the_load() {
+        // Every step takes 20 ms more than at load, for experts.
+        let mut table = PriceTable::with_estimate(Estimate::Mean);
+        for rows in [1, 8, 16] {
+            table.measured(rows, weights_ms(rows));
+        }
+        for _ in 0..20 {
+            let load = Load::chunk(1_000, 8);
+            table.observe(load, weights_ms(8) + 20.0);
+        }
+        assert_eq!(table.per_cell_ms(), 0.0);
+    }
+
+    #[test]
+    fn what_the_prompts_of_a_mixture_wait_for_does_not_make_their_cells_dear() {
+        // The first prompts of a mixture, whose steps waited for experts as
+        // the load's did not.
+        let run = |mut table: PriceTable| {
+            for (rows, ms) in [(1, 10.0), (8, 20.0), (64, 70.0), (256, 138.0), (512, 198.0)] {
+                table.measured(rows, ms);
+            }
+            for (context, rows, ms) in [(500, 200, 180.0), (800, 60, 120.0), (3000, 100, 160.0)] {
+                table.observe(Load::chunk(context, rows), ms);
+            }
+            table.ms(Load::chunk(6000, 512)).unwrap()
+        };
+        // Fitted over three steps, their wait is the cost of cells.
+        assert!(run(PriceTable::with_estimate(Estimate::Mean)) > 450.0);
+        assert_eq!(run(PriceTable::for_prompts(Estimate::Mean)), 198.0);
     }
 
     #[test]

@@ -147,7 +147,6 @@ macro_rules! driver_api {
 
 driver_api! {
     fn init = "cuInit"(c_uint);
-    fn driver_get_version = "cuDriverGetVersion"(*mut c_int);
     fn get_error_name = "cuGetErrorName"(CUresult, *mut *const c_char);
     fn get_error_string = "cuGetErrorString"(CUresult, *mut *const c_char);
 
