@@ -103,6 +103,11 @@ ends (`boundary_reach`). A prompt read from its start in whole-page pieces is ne
 message boundary; its checkpoints lie up to a piece before them and at least a piece apart
 (for the 27B's 256-row pieces the 1024 cells decide; Flash-Next's pieces are larger).
 
+Two kinds of model take a checkpoint at a page boundary inside a step and are not cut there
+(`Model::saves_inside_steps`): one that reads a prompt layer by layer, in its wide steps, and one
+whose sequences keep nothing but [sliding-window rings](#sliding-window-rings) (Muse Glimmer), in
+every step (`Model::saves_inside_every_step`).
+
 ### What a prompt replays
 
 K and V come from every cached page and from a tail, however far the last checkpoint is behind
@@ -463,6 +468,12 @@ Entries of a sequence in a layer, for Muse Glimmer's window of 2048 cells and st
 - **Checkpoints** hold the sequence's converted and exact entries of every layer
   (`Part::ring_bytes_per_slot`, `checkpoint_bytes`). They are settled, so the entries are those
   of the checkpoint's position, and a restore says only that the slot has new ones.
+- **Checkpoints inside a step** (`Rings::settle_inside`, `Part::save_inside`). After a step a ring
+  still holds the window of every position inside the step. So where the rings are all that a
+  model keeps of a sequence, a checkpoint due inside a prompt's step is saved behind the step,
+  from the entries settled to its position, and does not cut the step. Cells behind the position
+  lie in the checkpoint too; a sequence that goes on from it writes them again before it reads
+  them.
 - **A replay** writes the ring (its append passes no replay exclusion), so a resumed prefix
   rebuilds it.
 - **Draft windows.** Rejected rows need no rollback: the next window overwrites their cells. A
