@@ -290,3 +290,5 @@ turns were computed anew (0 of 14.8K to 15.5K tokens from the cache, 13.3 to 14.
 without the change found everything in the same run (15188 of 15211, 14848 of 14876, 15483 of 15506,
 14749 of 14784): its steps had waited for the drive, so that 50 checkpoints were written before the
 stop, which took 65 s. So far the stop spares a drive only when it was behind while serving.
+The change on its first base found everything once more under the same conditions, because the drive
+was called behind 2.6 s before the stop: whether a restart finds anything hangs on that moment.
