@@ -556,8 +556,14 @@ the kernels that append new cells and convert exact tiles.
   an entry it names (the swapped tile of a window), as on CUDA.
 - The plan's state-slot and byte bounds (`PlanConfig::state_slots_bound`, `plan_bytes_bound`) are
   CUDA's, worked out for items of 16 vectors. The planner aims for three workgroups per
-  multiprocessor; Vulkan does not report the count, so it is measured at load as how many
-  workgroups of 1024 invocations run at once.
+  multiprocessor (`Device::multiprocessors`, `src/multiprocessors.rs`). NVIDIA's and AMD's drivers
+  report the count (`VK_NV_shader_sm_builtins`, `VK_AMD_shader_core_properties2` or
+  `VK_AMD_shader_core_properties`), so every load of a card cuts a step's attention
+  alike. Elsewhere (Intel) it is measured once for the process, as how many workgroups of 1024
+  invocations take the time of one; each launch is compared with the fastest of some sixty
+  launches of one workgroup around it: near ones, since the clocks of a card that was idle rise
+  while it is measured, and many, since other work on the card makes those longer too (#490,
+  [vulkan-kernels.md](../experiments/vulkan-kernels.md#the-count-of-multiprocessors-2026-12-22)).
 - Needs what the quantized weight kernels need, and subgroup shuffles.
 
 **Where it is behind CUDA.** One row of f16 over long contexts is memory-bound and close to CUDA.

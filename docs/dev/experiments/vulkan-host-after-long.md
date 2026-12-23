@@ -48,5 +48,7 @@ In A1, A2 and B2 the decode steps of the long prompt took 199 ms, 179 ms of it i
 of `attn_item_d256_v8[3,3]` (11.2 ms each); in B1 the same launches took 0.46 ms each and the
 step 27 ms (36.8 tok/s against 5.0). The same binary gave both (B1, B2), so it is not the fix;
 B1's prompt was read in other pieces (its price table differed). The documentation's table of
-the attention kernels has one row of `f16` over 32768 cells at 0.36 ms on this card. Not
-followed further here.
+the attention kernels has one row of `f16` over 32768 cells at 0.36 ms on this card. (Found on
+2026-12-22, #490: those loads had measured the card as one multiprocessor, and a step was cut into
+one item for each KV head;
+[vulkan-kernels.md](vulkan-kernels.md#the-count-of-multiprocessors-2026-12-22).)
