@@ -199,9 +199,11 @@ impl<'g> Full<'g> {
         (!tensors.is_empty()).then_some(Self { gguf, kind: Kind::Mtp, tensors, meta, experts })
     }
 
-    /// The DFlash drafter that `gguf` is.
+    /// The DFlash drafter that `gguf` is. A DSpark file is the `dflash`
+    /// architecture's other variant and is never rewritten or requantized by
+    /// the DFlash2 path.
     pub fn dflash(gguf: &'g Gguf) -> Option<Self> {
-        if gguf.architecture() != Some(dflash::ARCHITECTURE) {
+        if gguf.architecture() != Some(dflash::ARCHITECTURE) || crate::dspark::is_dspark(gguf) {
             return None;
         }
         // The tokens stay (the configuration counts them); what reads text with them does not.
@@ -510,6 +512,34 @@ mod tests {
             offset: 0,
             size: 0,
         }
+    }
+
+    #[test]
+    fn a_dspark_file_is_not_a_dflash2_drafter_to_rewrite() {
+        let dir = std::env::temp_dir();
+        let tag = format!("ares-dspark-classify-{}", std::process::id());
+        let dspark = dir.join(format!("{tag}-dspark.gguf"));
+        GgufBuilder::new()
+            .str("general.architecture", dflash::ARCHITECTURE)
+            .u32("dflash.hyper_connection.count", 4)
+            .write(&dspark)
+            .unwrap();
+        let file = Gguf::open(&dspark).unwrap();
+        assert!(crate::dspark::is_dspark(&file));
+        assert!(Full::dflash(&file).is_none());
+        assert!(Full::of(&file).is_none());
+
+        let dflash2 = dir.join(format!("{tag}-dflash2.gguf"));
+        GgufBuilder::new()
+            .str("general.architecture", dflash::ARCHITECTURE)
+            .write(&dflash2)
+            .unwrap();
+        let file = Gguf::open(&dflash2).unwrap();
+        assert!(!crate::dspark::is_dspark(&file));
+        assert!(Full::dflash(&file).is_some());
+        assert_eq!(Full::of(&file).unwrap().kind(), Kind::Dflash);
+        let _ = std::fs::remove_file(dspark);
+        let _ = std::fs::remove_file(dflash2);
     }
 
     #[test]

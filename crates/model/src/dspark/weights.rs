@@ -242,6 +242,67 @@ impl<'g> Weights<'g> {
         Ok(Self { fc, fc_out_norm, output_norm, markov_w1, markov_w2, conf_proj, layers })
     }
 
+    /// The raw bytes of `markov_w1.weight` (BF16 rows of `markov_rank` values).
+    pub fn markov_w1_raw(&self) -> &'g [u8] {
+        self.markov_w1.bytes()
+    }
+
+    /// The raw bytes of `markov_w2.weight` (BF16 rows of `markov_rank` values).
+    pub fn markov_w2_raw(&self) -> &'g [u8] {
+        self.markov_w2.bytes()
+    }
+
+    /// The bytes every tensor takes in a device arena whose tensors begin on
+    /// multiples of `align`.
+    pub fn bytes_aligned(&self, align: u64) -> u64 {
+        let mut cursor = 0u64;
+        let mut take = |bytes: u64| {
+            let at = cursor.next_multiple_of(align.max(1));
+            cursor = at + bytes.max(1);
+        };
+        take(self.fc.bytes().len() as u64);
+        take((self.fc_out_norm.len() * 4) as u64);
+        take((self.output_norm.len() * 4) as u64);
+        take(self.markov_w1.bytes().len() as u64);
+        take(self.markov_w2.bytes().len() as u64);
+        take((self.conf_proj.len() * 4) as u64);
+        for l in &self.layers {
+            for m in [
+                &l.q_a,
+                &l.q_b,
+                &l.kv,
+                &l.output_a,
+                &l.output_b,
+                &l.hc_attn_fn,
+                &l.hc_ffn_fn,
+                &l.router,
+                &l.shared_gate,
+                &l.shared_up,
+                &l.shared_down,
+            ] {
+                take(m.bytes().len() as u64);
+            }
+            for v in [
+                &l.attn_norm,
+                &l.attn_sinks,
+                &l.q_a_norm,
+                &l.kv_a_norm,
+                &l.hc_attn_base,
+                &l.hc_attn_scale,
+                &l.hc_ffn_base,
+                &l.hc_ffn_scale,
+                &l.ffn_norm,
+                &l.router_bias,
+            ] {
+                take((v.len() * 4) as u64);
+            }
+            for stack in [&l.gate_exps, &l.up_exps, &l.down_exps] {
+                take(stack.expert_bytes() as u64 * stack.n_expert() as u64);
+            }
+        }
+        cursor
+    }
+
     /// Total stored bytes of every tensor.
     pub fn bytes(&self) -> u64 {
         let vectors: u64 = self

@@ -117,7 +117,7 @@ impl<'a, 'g> Reference<'a, 'g> {
             .map(|&id| {
                 let row: Vec<f32> = embed(id).into_iter().map(bf16_round).collect();
                 assert_eq!(row.len(), n, "an embedding has {n} values");
-                row
+                row.repeat(hc)
             })
             .collect();
         let mut pre: Vec<Vec<f32>> = (0..t)
@@ -262,8 +262,8 @@ impl<'a, 'g> Reference<'a, 'g> {
             }
             let mut moe_out = Vec::with_capacity(t);
             let mut block_routes = Vec::with_capacity(t);
-            for r in 0..t {
-                let (y, ids) = self.moe(lw, &x_ffn[r]);
+            for x_r in &x_ffn {
+                let (y, ids) = self.moe(b, lw, x_r);
                 block_routes.push(ids);
                 moe_out.push(y);
             }
@@ -300,8 +300,8 @@ impl<'a, 'g> Reference<'a, 'g> {
         let mut tokens = Vec::with_capacity(t);
         let mut confidence = Vec::with_capacity(t);
         let mut prev = anchor;
-        for r in 0..t {
-            let normed = rms_row(&hidden[r], &self.w.output_norm, c.eps);
+        for hidden_r in &hidden {
+            let normed = rms_row(hidden_r, &self.w.output_norm, c.eps);
             let base = head(&normed);
             assert_eq!(base.len(), c.n_vocab, "the target head has {} values", c.n_vocab);
             let mut e = vec![0.0f32; c.markov_rank];
@@ -320,7 +320,7 @@ impl<'a, 'g> Reference<'a, 'g> {
             tokens.push(token);
             let mut conf = 0.0f64;
             for d in 0..n {
-                conf += f64::from(hidden[r][d]) * f64::from(self.w.conf_proj[d]);
+                conf += f64::from(hidden_r[d]) * f64::from(self.w.conf_proj[d]);
             }
             for d in 0..c.markov_rank {
                 conf += f64::from(e[d]) * f64::from(self.w.conf_proj[n + d]);
@@ -399,6 +399,7 @@ impl<'a, 'g> Reference<'a, 'g> {
 
     fn moe(
         &self,
+        layer: usize,
         lw: &crate::dspark::weights::LayerWeights<'_>,
         x: &[f32],
     ) -> (Vec<f32>, Vec<u32>) {
@@ -424,7 +425,7 @@ impl<'a, 'g> Reference<'a, 'g> {
             .map(|&i| (f64::from(scores[i]) / (sum + 1e-20) * f64::from(e.weights_scale)) as f32)
             .collect();
         let mut y = vec![0.0f32; n];
-        let limit = c.clamp_exp[0];
+        let limit = c.clamp_exp[layer];
         for (&expert, &weight) in picked.iter().zip(&weights) {
             let gate_m = lw.gate_exps.expert(expert);
             let up_m = lw.up_exps.expert(expert);
@@ -445,7 +446,7 @@ impl<'a, 'g> Reference<'a, 'g> {
         }
         let mut g = matmul(self.threads, &lw.shared_gate, x, 1);
         let mut u = matmul(self.threads, &lw.shared_up, x, 1);
-        let lim = c.clamp_shexp[0];
+        let lim = c.clamp_shexp[layer];
         for v in g.iter_mut() {
             *v = v.min(lim);
         }
