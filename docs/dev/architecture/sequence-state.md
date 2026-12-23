@@ -132,42 +132,50 @@ fewest rows (below). Among equals, and in the RAM level, go first (`PrefixIndex:
 A checkpoint goes without its K/V page; a page evicted from the end of a chain takes its
 checkpoint along.
 
-**The rows a checkpoint spares** (`crates/runtime/src/cache/anchors.rs`, `Cache::next_to_go`). The
-ranking alone gives an anchor up first: it lies closest after another checkpoint. So the cache knows
-each request's anchor from its start on (until it is taken, and where the prompt goes on for less
-than a page, the checkpoint the request resumed from), for as many conversations as there are slots,
-running ones before ended ones. It weighs each checkpoint by the rows a prompt replays more without it
-times how likely one resumes there. In shares of each other:
+**What a checkpoint is worth** (`crates/runtime/src/cache/anchors.rs`, `Cache::next_to_go`). The
+ranking alone gives an anchor up first: it lies closest after another checkpoint. So the cache
+remembers the conversations of the last eight requests (or as many as there are slots), and of each
+its anchor, from the request's start on: until it is taken, and where the prompt goes on for less than
+a page, that is the checkpoint the request resumed from; when it has gone, the checkpoint before it.
+What goes is the checkpoint with the least of
+
+> rows a prompt replays more without it × length of the text up to it × share ÷ (1 + n)²
+
+where n is the number of requests that have started since it was used. The length counts because a long
+conversation comes back, and a short text is often one question and nothing after. The shares:
 
 | Checkpoint | Share | Who resumes there |
 | --- | ---: | --- |
-| the last one after the anchor, of the reply or at its end | 16 | the next turn of an agent, which sends the reply back whole |
-| the anchor | 8 | a turn whose reply comes back in other words, the same prompt again |
-| a root | 4 / requests since it was used | a new conversation of the agent |
-| the one the newest request resumed from | 4 more | another request that forks from the same history (#198) |
+| the last one after a conversation's anchor, of the reply or at its end | 16 | the next turn of an agent, which sends the reply back whole |
+| a conversation's anchor | 8 | a turn whose reply comes back in other words, the same prompt again |
+| the anchor against the state at its own request's end, while the checkpoint that request resumed from is there | 4 | the same: from the older one it replays the rows of one turn |
+| a root | 32 | a new conversation of the agent; the text up to a root is short |
+| the one the newest request resumed from | 4 more, never divided | another request that forks from the same history (#198) |
 | of a request that resumed from nothing, the last one at or before the start of its last message | 1 | the same text with another last message |
-| any other | 1 / requests since it was used | an earlier conversation |
-| one that later checkpoints have passed | 1/16 / requests since it was used | an earlier turn |
+| any other | 1 | |
+| any other of the newest conversation, and one that later checkpoints have passed | 1/16 | an earlier turn |
 
-- The first two rows count for the newest conversation and those read side by side with it that did not
-  go on from the same checkpoint.
+- The newest conversation's first three rows are not divided by (1 + n)².
 - For a message longer than the spacing of checkpoints (a document with a question at its end) and for
   a plain text, "before the last message" is the last checkpoint at least
   `checkpoint_boundary_interval` before the prompt's end.
-- A checkpoint that comes in and is likely to spare less than each one there is not taken.
-- Whatever they spare, the anchor of a request that runs goes last, and before it where a waiting
-  request is to resume and what has just come back from the drive for one. With a drive that gets the
-  running request's anchor as it goes, that one goes first of the two, and for whatever comes in.
+- An anchor that comes in is always taken. Any other that is worth less than each one there is not.
+- Where a waiting request is to resume, and what has just come back from the drive for one, outlasts
+  all others.
 - With `--cache`, one that the drive has, or gets as it goes, counts for a page of rows at most. The
   state at a request's end and those of a short text are not written and count in full. Every
   checkpoint that comes in is taken: one that is not never reaches the drive.
 
 What that comes to where the cache is at its floor and without `--cache`:
 
-- A turn that goes on replays the reply, or nothing after a long one. Another question at the end of
-  the same text replays the rows since the checkpoint before its last message.
-- Conversations asked at the same time keep an anchor each, as far as the places go. "At the same time"
-  means that the second request waits or runs before the first one's anchor is taken.
+- A turn that sends the reply back whole replays nothing in most cases, and the reply at most. One
+  that sends it back in other words replays the rows of the turn before at most. Another question at
+  the end of the same text replays the rows since the checkpoint before its last message.
+- Conversations asked at the same time keep an anchor each, as far as the places go.
+- Short requests beside a long conversation (a title, a summary, several at once) do not cost it its
+  place. Until review 2 of #491 the anchors of running requests outlasted all others, and two such
+  requests between the turns made every turn replay the whole conversation. A long conversation that
+  never comes back makes way for a short one after a few turns.
 - Of conversations that take turns, as many go on from their anchors as there are places left; the
   others replay all of their text. For a model that keeps its K and V in RAM the places alone do not
   help: where the tier of experts takes the rest of `--ram`, the K and V beyond VRAM of one
@@ -192,7 +200,8 @@ checkpoints they pass saved inside. A request that replays 1024 rows or more say
 (`ares_api::LostState`).
 
 **The anchor and the end state.** With room for one checkpoint besides the roots, a request's end
-state takes the place of its own anchor only where it spares more than half as many rows. The next turn
+state takes the place of its own anchor only where it spares more than half as many rows (a quarter
+where the checkpoint the request resumed from is there). The next turn
 often parts from the cache inside the reply: Claude Code sends an Edit call back with a
 `"replace_all": false` the model never wrote, Qwen's templates drop an answer's thinking once a new
 question follows, a client asks the same prompt again. From the end state such a turn would replay

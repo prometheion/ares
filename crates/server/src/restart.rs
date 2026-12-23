@@ -142,6 +142,7 @@ pub fn restart_in_place(listener: OwnedFd, reason: &str) -> ! {
         argv.iter().map(|arg| arg.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
     let envp_ptrs: Vec<*const libc::c_char> =
         envp.iter().map(|var| var.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
+    crate::log_queue::flush();
     // SAFETY: the path, the arguments and the environment are NUL-terminated
     // strings in arrays that end with a null pointer, alive across the call.
     unsafe { libc::execve(c"/proc/self/exe".as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr()) };

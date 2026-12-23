@@ -209,3 +209,108 @@ second over all: branch 82.3 and 81.3, main 76.5 (second run). At the start of a
 fewer drafts a window for the same text (2.1 tokens against 4.9 to 5.7 for one task), from the
 load to the end of the server. Two of thirteen loads, on both builds, one of them with nothing beside.
 The kernels chosen, the VRAM taken and the chain's prices do not tell these loads from the others.
+
+## Four agents with the prompt cache on a slow drive (GitHub issue #482, 2026-12-22)
+
+`tools/agent-load.py` (four agents, ten turns each) on Qwen3.8-27B Q4_K_S, tensor split 0.625 /
+0.375 over the RTX 4070 and the RTX 3060, `--parallel 4 --context 131072 --ram 12G --kv q5` with
+the production draft vocabulary; the cache on a QLC NVMe drive (btrfs, 65 to 74 % full) that also
+holds the model and the log.
+
+**Where the step loop waited** (the code before, with a timer around each wait; load 13 at the
+start, builds beside):
+
+| Place | Waits | Time |
+| --- | --- | --- |
+| A checkpoint that RAM writes ahead finds every buffer with the writer | 182 | 42.6 s of 205 s |
+| A checkpoint that must leave its place, a page without room, a prompt's look | 0 | 0 |
+| The store's lock (the writer held it 20 ms or more twice, 88 ms at most) | | under 0.1 s |
+| The file of the day's bytes | | 6 ms |
+| Copies out of the places and the pool | 124 | 2.0 s |
+| Page-locking new buffers | 52 | 0.33 s |
+
+158 of the 182 waits ran out: the checkpoint counted as unwritten again, and the next step waited
+250 ms for the same one. Up to seven were due in one step (1.75 s). They were the ends of earlier
+turns' texts, which the same conversations had left behind.
+
+**The pauses.** With those waits gone, the first run of the new code still had two pauses of 40 and
+48 s with both cards idle, beside a build that filled the drive (I/O pressure 80 %), and 10.2 turns
+a minute. The log shows them: the thread that ended a request stamped one line at 17:59:23.06 and
+its next at 18:00:07.74. It sat in `write()` to the log file on the same drive and held the lock of
+standard error, and the conductor waited for that lock with a line of its own. The run of the
+issue with pauses of 41 and 24 s has gaps of the same shape. The log has a thread of its own since.
+
+**On a slow drive.** The drive writes anything between 60 and 480 MB/s by its state, so the server's
+own writes were held at 70 MB/s with a cgroup limit (`systemd-run --user --scope -p
+IOWriteBandwidthMax=...`, measured with `dd`: 71.6 MB/s). A B A B on the quiet machine (exclusive
+locks, load 2 to 4 at the start of each run), both with `--cache`, 2026-12-23, English, code and
+tools. "Before" is the code the change was first written on: `main` of 2026-12-22 with a change to
+the prompt cache that was not merged. The runs against `main` itself follow below.
+
+| | turns a minute | tokens/s | first token, median (worst) | written while serving | waited | both cards idle | stop |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| New, 1 | 15.44 | 32.9 | 5.9 s (25.1 s) | 4.69 GB | 0 | 3 of 151 s | 59 s |
+| Before, 1 | 9.54 | 20.4 | 7.5 s (44.2 s) | 10.62 GB | 356 waits ran out | 57 of 241 s | 74 s |
+| New, 2 | 15.61 | 33.3 | 5.4 s (17.5 s) | 2.92 GB | 0.5 s | 3 of 143 s | not measured |
+| Before, 2 | 8.70 | 18.6 | 9.0 s (42.8 s) | 10.97 GB | 444 waits ran out | 68 of 263 s | not measured |
+
+The share of the prompt from the cache was 87.2 % in all four. The second new run dropped five
+checkpoints for the drive, the first none. An earlier state of the change kept the places of
+checkpoints that waited for the drive: a running conversation's new one was not taken, and its next
+turn replayed 7562 rows, 62 s to its first token.
+
+**Against `main` as it is merged** (0a586516 with #499's prices for prompt steps, 2026-12-23, the same
+limit of 70 MB/s, one run each, builds allowed beside, load 8 and 4 at the start):
+
+| | turns a minute | tokens/s | first token, median (worst) | written while serving | waits that ran out | both cards idle | stop |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| New | 17.90 | 38.2 | 5.0 s (12.0 s) | 3.71 GB | 0 | 2 of 130 s | 64 s |
+| `main` | 10.41 | 22.2 | 7.0 s (30.6 s) | 9.80 GB | 368 | 58 of 223 s | 80 s |
+
+**On a drive that keeps up.** The new code on the same machine right after, without the limit (the
+writer took 267 MB/s): 15.24 turns a minute, 32.5 tokens/s, 10.31 GB with 62 checkpoints written
+while serving, nothing waited and nothing dropped, and the drive never counted as behind. The day
+before, on the drive at 236 to 480 MB/s: 16.57 and 16.46 turns a minute with `--cache`, 15.92 and
+16.58 without, 15.88 with the code before (22 waits ran out, 10.95 GB). In the first of those the
+drive counted as behind though it kept up: when RAM fills, all it holds alone is due at once, and
+two seconds of lacking buffers were taken for a slow drive. It counts as behind now only when as
+much waits after half a minute as before.
+
+**A second start.** Four conversations of nine turns (14.9K to 15.2K tokens) held at once with the
+writes at 70 MB/s; the drive fell behind once. The server stopped (78 s, 25 checkpoints and 532
+pages on the drive) and started again. Each conversation's next turn took its history from the drive
+and was answered in 1.9 to 2.1 s: all but 23 tokens where the turn kept the last reply (15170 of
+15193, 15145 of 15168), and all but 35 where the client had left that reply out (14876 of 14911,
+15192 of 15227), which resumes from the anchor of the last turn and not from its end.
+
+**A second start that found nothing.** The same after the change came onto `main`, twice
+(2026-12-23, load 12 and 44 at the start): the drive never counted as behind, the first start wrote
+9 and 7 checkpoints while serving, and the stop had about 50 to write. It wrote them before the
+first page and gave up on pages after 120 s, but its checkpoints had no limit: after 150 s it was
+still at them, and the script of the run killed it. The store held 55 and 59 pages of more than 500,
+and all four next turns were computed anew (0 of 14.8K to 15.5K tokens from the cache, 13.3 to
+14.1 s each). `main` without the change found everything in the same run (15188 of 15211, 14848 of
+14876, 15483 of 15506, 14749 of 14784): its steps had waited for the drive, so that 50 checkpoints
+were written before the stop, which took 65 s. In the run before this one the stop had left the
+replaced checkpoints out, because the drive was called behind while serving; whether a restart
+found anything hung on that.
+
+**A second start with the new order of the stop** (conversations whole, the newest first, replaced
+checkpoints last; 2026-12-23, the same four conversations and limit, builds allowed beside):
+
+| | load | written while serving | stop | on the drive after it | found by the next turns |
+| --- | --- | --- | --- | --- | --- |
+| New, 1 | 18 | 9 checkpoints | 124 s | 529 pages, 27 checkpoints | 15186 of 15209, 14720 of 14752, 15257 of 15280, 14575 of 14610 |
+| `main`, 1 | 39 | 54 checkpoints | 91 s | 529 pages, 67 checkpoints | 15156 of 15179, 14722 of 14757, 15288 of 15311, 14578 of 14613 |
+| `main`, 2 | 8 | 37 checkpoints | 138 s | 59 pages, 66 checkpoints | nothing in all four |
+| New, 2 | 15 | 10 checkpoints | 171 s | 527 pages, 46 checkpoints | 15186 of 15209, 14720 of 14755, 15263 of 15286, 14577 of 14612 |
+| `main`, 3 | 11 | 46 checkpoints | 79 s | 529 pages, 58 checkpoints | 11631 of 15138, 14710 of 14745, 15263 of 15286, 13069 of 14613 |
+
+The new stop used up its two minutes both times: all 14 and all 9 checkpoints that a conversation
+goes on from were there with their pages, and only replaced ones were missing. It takes longer than
+`main`'s mostly does, because `main` writes more while it serves and the new code writes the
+replaced checkpoints too as long as there is time. In the second run the writer needed another 51 s
+after the two minutes for the record it was at and the last sync. `main`'s second stop shows that
+its order loses everything as well once about thirty checkpoints or more are left. A first version of the order
+had 2 of 13 after two minutes: each page of the devices that needed a buffer of RAM took it from a
+page the drive had, and the checkpoint on that page, 157 MB, went to the drive before its turn.
