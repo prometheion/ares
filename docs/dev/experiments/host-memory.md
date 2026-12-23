@@ -308,3 +308,26 @@ the counts do not depend on the load of the machine, but for when a drive has wr
   branch's.
 - The shares were chosen on seeds below 4000. On 8000 to 11 999 alone the sums are -19 %, -15 % and
   +11 %.
+
+**An agent's turns** (the same executor and floor, no drive; a system prompt of 300 tokens, 12 turns, 12
+seeds a line, a temporary test). Rows replayed a turn, in wide steps that save inside their rows / in
+steps cut at the checkpoints:
+
+| Replies come back | New messages | Replies | main | branch |
+| --- | --- | --- | ---: | ---: |
+| whole | 40 to 200 | 6 to 25 | 17.7 / 18.6 | 18.1 / 22.7 |
+| whole | 4 to 40 | 6 to 60 | 15.2 / 16.5 | 2.0 / 6.9 |
+| whole | 20 to 100 | 30 to 120 | 14.8 / 16.3 | 2.3 / 4.1 |
+| one in five changed | 40 to 200 | 6 to 25 | 17.6 / 18.1 | 16.2 / 18.1 |
+| one in five changed | 4 to 40 | 6 to 60 | 20.7 / 27.1 | 12.7 / 16.8 |
+| one in five changed | 20 to 100 | 30 to 120 | 24.6 / 30.9 | 13.6 / 13.4 |
+
+A reply that is short beside the new message is replayed, as the anchor then spares more than twice as
+many rows as the state at the end. A share of 32 in place of 16 for that state brings the first line to
+13.0 / 17.6, and conversations that take turns at the floor from 2 % fewer rows than main to 6 % more
+(seeds 8000 to 9999); shares below 8 for the anchor lose it to the conversation beside it.
+
+**Flash-Next** (IQ2_XS, RTX 4070 and RTX 3060, `--ram 14G`, no `--cache`, load 13 on 16 cores, one run):
+a prompt of 20 712 tokens took 29.3 s to the first token, the same text with another question 1.54 s (88
+rows replayed), the first question again 1.25 s. Three agent turns after it took 1.76, 2.67 and 2.22 s
+(88, 373 and 173 rows replayed).
