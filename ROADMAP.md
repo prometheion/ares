@@ -17,7 +17,7 @@ Coming:
 
 In work:
 - **Draft trees** in every model: #458 Muse Glimmer's sliding-window layers (they work, but are not faster there yet). Trees are in both pipelines since #437.
-- **Faster DFlash** (#14): the drafter's own kernels made cheaper, then few-row verification kernels, so a step of 8 to 16 rows costs little more than one.
+- **Faster DFlash** (#14): the drafter itself is done (replies 9 to 22 % faster on CUDA); left are few-row verification kernels, so a step of 8 to 16 rows costs little more than one.
 
 ## 2. Before the first release
 
