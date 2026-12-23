@@ -13,6 +13,8 @@ use super::*;
 /// The prompt's spacing between checkpoints: eight pages, and a widest step of
 /// four of them (Flash-Next: 8192 cells in passes of up to 32 768 rows).
 const SPACING: u32 = 8 * PAGE;
+/// The spacing of a reply's checkpoints.
+const REPLY: u32 = 2 * PAGE;
 
 /// A recurrent model whose prompts are read in wide steps that save inside
 /// their rows (`inside`), or in steps cut at the checkpoints.
@@ -41,20 +43,33 @@ fn floor_with(
     ram: PinnedRam,
     adjust: impl FnOnce(HostExecutor) -> HostExecutor,
 ) -> Rig {
+    floor_over(inside, slots, None, ram, adjust)
+}
+
+/// [`floor_with`] over a level on SSD.
+fn floor_over(
+    inside: bool,
+    slots: u32,
+    ssd: Option<SsdConfig>,
+    ram: PinnedRam,
+    adjust: impl FnOnce(HostExecutor) -> HostExecutor,
+) -> Rig {
     let mut config = SyntheticConfig::small(Split::Single, 1);
     config.context_length = 4096;
     config.prefix_cache = Some(CHECKPOINT);
+    config.durable = ssd.is_some().then_some(1);
     shape(inside)(&mut config);
     let model = Arc::new(SyntheticModel::new(config).unwrap());
     let config = RuntimeConfig {
-        pages: 600,
+        pages: 1200,
         cells_per_page: PAGE,
         max_slots: slots,
         window_rows: 1,
         warm_up: false,
-        cache_ram: 64 * CHECKPOINT,
+        cache_ram: 64 * CHECKPOINT + ssd.as_ref().map_or(0, |_| FLOOR),
         checkpoint_prompt_interval: SPACING,
-        checkpoint_generation_interval: 2 * PAGE,
+        checkpoint_generation_interval: REPLY,
+        ssd,
         ..RuntimeConfig::default()
     };
     engine_with(&model, config, move |host| adjust(host.with_ram(ram)))
@@ -62,7 +77,7 @@ fn floor_with(
 
 /// Where the text parts after the anchor, less than a page is replayed; before
 /// it (always for a model whose anchor is the prompt's end itself), no more than
-/// the rows since the last checkpoint inside the prompt. Until #491 the rows replayed went from none over 432 to 896 to all 1888,
+/// the rows since the last checkpoint a spacing before the prompt's end. Until #491 the rows replayed went from none over 432 to 896 to all 1888,
 /// by the length of the prompt alone: the request's end state took the place
 /// of its anchor, which lay closest after another checkpoint, and where the
 /// other one lay in a place beyond the floor's the trim took that too.
@@ -78,7 +93,7 @@ fn the_same_text_with_another_question_resumes_near_its_end_at_every_length() {
             let (cached, replayed) = (got.report.cached_tokens, got.report.replayed_rows);
             assert!(cached + PAGE > len as u32, "inside {inside}, {len} tokens: {cached} found");
             let anchor = (len as u32 + 11) / PAGE * PAGE;
-            let most = if inside && anchor <= len as u32 { PAGE } else { SPACING + PAGE };
+            let most = if inside && anchor <= len as u32 { PAGE } else { 2 * SPACING + PAGE };
             assert!(replayed <= most, "inside {inside}, {len} tokens: {replayed} replayed");
             assert_eq!(got.run.text, fresh_run(long(inside), &other, 10).text, "{len} tokens");
             e.consistent();
@@ -143,7 +158,7 @@ fn a_tier_that_takes_the_places_while_a_prompt_is_read_leaves_its_anchor() {
             let got = e.ask(&format!("{text}{}", text_of(2, 12)), 10);
             let (cached, replayed) = (got.report.cached_tokens, got.report.replayed_rows);
             assert!(cached + PAGE > 1892, "inside {inside}, step {at}: {cached} found");
-            let most = if inside { PAGE } else { SPACING + PAGE };
+            let most = if inside { PAGE } else { 2 * SPACING + PAGE };
             assert!(replayed <= most, "inside {inside}, step {at}: {replayed} replayed");
             e.consistent();
         }
@@ -196,5 +211,243 @@ fn a_replay_of_a_whole_prompt_takes_the_steps_of_reading_it_and_says_why() {
     let replay = first.replay.expect("rows run again");
     assert_eq!((replay.rows, replay.from, replay.places), (report.replayed_rows, 0, 2));
     assert_eq!(replay.why, LostState::NewerTaken);
+    e.consistent();
+}
+
+/// Asks one request of `texts` each side by side, once all of them wait, with replies of
+/// `reply` tokens; `hold` holds a step while it is set, and `held` says that one is held.
+/// Each text goes on with its reply and `more` tokens, and the reports come back.
+fn side_by_side(
+    e: &Rig,
+    texts: &mut [String],
+    (hold, held): &(AtomicU32, AtomicU32),
+    reply: u32,
+    more: impl Fn(usize) -> String,
+) -> Vec<RequestReport> {
+    // A request that leaves the cache alone runs while the others come in.
+    held.store(0, Ordering::SeqCst);
+    hold.store(1, Ordering::SeqCst);
+    let first = ares_api::GenerateRequest { cache: false, ..request("hold", Some(1)) };
+    let first = start(&e.rt, first).unwrap();
+    while held.load(Ordering::SeqCst) == 0 {
+        std::thread::yield_now();
+    }
+    let asks: Vec<Handle> =
+        texts.iter().map(|text| start(&e.rt, request(text, Some(reply))).unwrap()).collect();
+    hold.store(0, Ordering::SeqCst);
+    drop(first.finish());
+    let ids: Vec<_> = asks.iter().map(|ask| ask.id).collect();
+    let runs: Vec<Run> = asks.into_iter().map(Handle::finish).collect();
+    for (i, run) in runs.iter().enumerate() {
+        texts[i] = format!("{}{}{}", texts[i], run.text, more(i));
+    }
+    let s = snapshot(&e.rt);
+    ids.iter().map(|id| *s.request(*id).expect("the request ended")).collect()
+}
+
+/// An executor that holds a step while the first number of `gate` is set.
+fn gated(gate: &Arc<(AtomicU32, AtomicU32)>) -> impl FnOnce(HostExecutor) -> HostExecutor {
+    let gate = gate.clone();
+    move |host| {
+        host.with_observer(move |_| {
+            while gate.0.load(Ordering::SeqCst) == 1 {
+                gate.1.store(1, Ordering::SeqCst);
+                std::thread::yield_now();
+            }
+        })
+    }
+}
+
+/// Agents that take turns and then ask side by side, over a level on SSD: two states
+/// come back from the drive in one pump, and both prompts find theirs or one of them
+/// goes on. In #491's first version the trim after the pump gave both up for the
+/// remembered anchor of the third conversation, and the prompts read the drive again
+/// for ever (review 1).
+#[test]
+fn states_that_come_back_from_the_drive_stay_for_the_prompts_that_wait_for_them() {
+    for (inside, n) in [(false, 3), (true, 3), (false, 2), (true, 2)] {
+        for _ in 0..3 {
+            let dir = TempDir::new("landed");
+            let ram = PinnedRam::new(4 << 20);
+            ram.want_experts(1 << 40, 0);
+            let gate = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
+            let e = floor_over(inside, n + 1, Some(store(&dir.0)), ram, gated(&gate));
+            let mut texts: Vec<String> =
+                (0..n as usize).map(|i| text_of(200 + i as u64, 900 + 200 * i)).collect();
+            for turn in 0..4 {
+                for (i, text) in texts.iter_mut().enumerate() {
+                    let got = e.ask(text, 20);
+                    let more = text_of(1000 + turn * 10 + i as u64, 60);
+                    *text = format!("{text}{}{more}", got.run.text);
+                }
+            }
+            for turn in 0..4 {
+                let more = |i| text_of(3000 + turn * 10 + i as u64, 60);
+                for report in side_by_side(&e, &mut texts, &gate, 20, more) {
+                    assert!(report.replayed_rows <= 4 * SPACING, "inside {inside}: {report:?}");
+                }
+            }
+            e.consistent();
+        }
+    }
+}
+
+/// Two conversations asked side by side round after round, without a drive: each goes on
+/// from its own anchor every time.
+#[test]
+fn conversations_asked_side_by_side_again_and_again_resume_from_their_own_anchors() {
+    for inside in [true, false] {
+        let ram = PinnedRam::new(4 << 20);
+        ram.want_experts(1 << 40, 0);
+        let gate = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
+        let e = floor_with(inside, 3, ram, gated(&gate));
+        let mut texts: Vec<String> =
+            (0..2).map(|i| text_of(80 + i, 900 + 200 * i as usize)).collect();
+        for round in 0..6 {
+            let more = |i| text_of(4000 + round * 10 + i as u64, 60);
+            for (i, report) in side_by_side(&e, &mut texts, &gate, 20, more).into_iter().enumerate()
+            {
+                // The reply of 20 tokens and what follows the anchor's page.
+                let case = format!("inside {inside}, round {round}, {i}: {report:?}");
+                assert!(report.replayed_rows <= 20 + PAGE, "{case}");
+                let new = report.prompt_tokens - report.cached_tokens;
+                assert!(round == 0 || new <= 60 + PAGE, "{case}");
+            }
+        }
+        e.consistent();
+    }
+}
+
+/// A request that waits for a slot keeps the checkpoint it is to resume from while another
+/// conversation goes on: until review 1 of #491 the anchor of the one that ran took its
+/// place, and the one that waited replayed its whole text.
+#[test]
+fn a_request_that_waits_keeps_the_checkpoint_it_is_to_resume_from() {
+    for inside in [true, false] {
+        let ram = PinnedRam::new(4 << 20);
+        ram.want_experts(1 << 40, 0);
+        let gate = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
+        let e = floor_with(inside, 3, ram, gated(&gate));
+        let mut texts: Vec<String> =
+            (0..2).map(|i| text_of(80 + i, 900 + 200 * i as usize)).collect();
+        side_by_side(&e, &mut texts, &gate, 20, |i| text_of(4000 + i as u64, 60));
+        // Two requests that leave the cache alone hold two of the three slots.
+        let others: Vec<Handle> = (0..2)
+            .map(|_| ares_api::GenerateRequest { cache: false, ..request("hold", Some(3000)) })
+            .map(|other| start(&e.rt, other).unwrap())
+            .collect();
+        others.iter().for_each(|other| drop(other.wait_for_text(1)));
+        let asks: Vec<Handle> =
+            texts.iter().map(|text| start(&e.rt, request(text, Some(20))).unwrap()).collect();
+        let ids: Vec<_> = asks.iter().map(|ask| ask.id).collect();
+        asks.into_iter().for_each(|ask| drop(ask.finish()));
+        let s = snapshot(&e.rt);
+        for id in ids {
+            let report = s.request(id).expect("the request ended");
+            assert!(report.replayed_rows <= 20 + PAGE, "inside {inside}: {report:?}");
+        }
+        others.into_iter().for_each(|other| drop(other.finish()));
+        e.consistent();
+    }
+}
+
+/// The same text with another last message, after other conversations and in an empty
+/// cache, with one slot and with several, as plain text and as a conversation whose
+/// messages the prompt names: it resumes from the last checkpoint before the message, at
+/// every length. In #491's first version the anchor of the conversation before took that
+/// checkpoint's place, and one inside the last message did at 4 of 12 lengths (review 1).
+#[test]
+fn another_last_message_resumes_before_it_after_other_conversations_too() {
+    use ares_api::Role;
+    for (inside, slots) in [(true, 1), (true, 4), (false, 1), (false, 4)] {
+        for (turns, named) in [(0, false), (1, true), (2, false), (2, true)] {
+            for len in (0..12).map(|i| 1500 + 53 * i) {
+                let e = floor(inside, slots);
+                let mut other = text_of(500, 700);
+                for turn in 0..turns {
+                    e.ask(&other, 10);
+                    other = format!("{other}{}", text_of(501 + turn, 200));
+                }
+                let text = text_of(36, len);
+                let ask = |last: u64| match named {
+                    false => e.ask(&format!("{text}{}", text_of(last, 60)), 10),
+                    true => {
+                        let messages = [
+                            (Role::User, text.clone()),
+                            (Role::Assistant, "Yes.".to_owned()),
+                            (Role::User, text_of(last, 60)),
+                        ];
+                        e.ask_chat(&messages, 10)
+                    }
+                };
+                ask(1);
+                let report = ask(2).report;
+                let case = format!("inside {inside}, {slots} slots, {turns} turns, {len}");
+                assert!(report.cached_tokens + PAGE > len as u32, "{case}: {report:?}");
+                let most = if named { SPACING + PAGE } else { 2 * SPACING };
+                assert!(report.replayed_rows <= most, "{case}, named {named}: {report:?}");
+                e.consistent();
+            }
+        }
+    }
+}
+
+/// An agent's turns, each of which sends the reply back whole with a tool's result after
+/// it: at most the spacing of a reply's checkpoints is replayed, however long the reply,
+/// and the same prompt asked again still finds its anchor.
+#[test]
+fn a_long_reply_that_comes_back_whole_is_not_replayed_and_the_anchor_stays() {
+    for inside in [true, false] {
+        for reply in [20, 200, 600] {
+            let e = floor(inside, 1);
+            let mut text = text_of(36, 1000);
+            for turn in 0..4 {
+                let got = e.ask(&text, reply);
+                let case = format!("inside {inside}, replies of {reply}, turn {turn}");
+                assert!(got.report.replayed_rows <= REPLY, "{case}: {:?}", got.report);
+                if turn == 3 {
+                    let again = e.ask(&text, 1).report;
+                    assert!(again.replayed_rows <= PAGE, "{case}, again: {again:?}");
+                    assert!(again.cached_tokens + PAGE >= again.prompt_tokens, "{case}: {again:?}");
+                }
+                text = format!("{text}{}{}", got.run.text, text_of(80 + turn, 40));
+            }
+            e.consistent();
+        }
+    }
+}
+
+/// Short questions on one long history, each with a long reply: the checkpoint they all
+/// resume from lies within a page of their prompts' ends, so it is their anchor and stays
+/// (#198), and the state at a reply's end takes the place of the one at the prompt's.
+#[test]
+fn short_questions_on_one_history_with_long_replies_all_resume_from_it() {
+    for inside in [true, false] {
+        let e = floor(inside, 1);
+        let history = text_of(36, 1009);
+        e.ask(&history, 10);
+        for question in 0..4 {
+            let text = format!("{history}{}", text_of(90 + question, 6));
+            let got = e.ask(&text, 200);
+            let case = format!("inside {inside}, question {question}: {:?}", got.report);
+            assert!(got.report.replayed_rows <= PAGE, "{case}");
+            assert!(got.report.cached_tokens >= 1008, "{case}");
+        }
+        e.consistent();
+    }
+}
+
+/// A checkpoint that was due inside a wide step and found no place is what the log
+/// names when a later prompt replays for it.
+#[test]
+fn a_replay_for_a_save_inside_a_step_that_found_no_place_says_so() {
+    let e = floor(true, 1);
+    let text = text_of(36, 500);
+    e.ask(&text, 1);
+    // The step had places for the anchor and one before it, not for the one between.
+    let other = request(&format!("{}{}", &text[..450], text_of(3, 40)), Some(1));
+    let (_, progress) = start(&e.rt, other).unwrap().finish_with_progress();
+    let replay = progress.first().and_then(|first| first.replay).expect("rows run again");
+    assert_eq!((replay.from, replay.why), (2 * SPACING, LostState::NoPlace), "{replay:?}");
     e.consistent();
 }

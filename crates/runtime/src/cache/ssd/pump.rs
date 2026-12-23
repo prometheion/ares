@@ -590,6 +590,7 @@ impl Cache {
             self.free(place);
             return;
         }
+        self.anchors.landed(hash);
         // Until a prompt finds it in the index, it is not asked for again:
         // a trim that took it before would make the prompt read it again and
         // again ([`Cache::want_state`]).
@@ -665,10 +666,11 @@ impl Cache {
         if let Some(evicted) = gone {
             self.forget(evicted);
         }
-        if let (true, Some((_, place, state_ok))) = (with_state, state)
-            && !(came && state_ok && self.hang(hash, place, owner, false))
-        {
-            self.free(place);
+        if let (true, Some((_, place, state_ok))) = (with_state, state) {
+            match came && state_ok && self.hang(hash, place, owner, false) {
+                true => self.anchors.landed(hash),
+                false => self.free(place),
+            }
         }
         match (came, &mut self.in_ram) {
             (true, Some(ram)) if ram.get(hash).is_none() => {

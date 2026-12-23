@@ -533,11 +533,11 @@ fn with_one_place_a_turn_that_keeps_the_reply_resumes_at_its_end() {
 fn a_short_text_s_checkpoint_is_written_once_the_next_turn_makes_the_text_long() {
     let dir = TempDir::new("short-anchor");
     let model = model(1, |_| {});
-    // A drive whose least text is 200 cells: the first turn's anchor (at 128 of 150) is not worth
-    // writing until the second turn makes the text long (#90: the first turn of an agent's
+    // A drive whose least text is 200 cells: the first turn's checkpoint at 96 of 150, the last one
+    // a spacing before its end, is not worth writing until the second turn makes the text long (#90: the first turn of an agent's
     // conversation is shorter than the drive's least text). The floor's two places (#198) keep it
     // while the second turn, which resumed from it, is the newest; the third turn, another text,
-    // takes the floor, and the anchor leaves its place for the drive. The turn that parts inside
+    // takes the floor, and the checkpoint leaves its place for the drive. The turn that parts inside
     // the first reply gets it back, from the buffer it was written from or from the drive: it
     // leaves before the second turn's own anchor (#491), whose write may take the buffer.
     let at = SsdConfig { min_cells: 200, ..store(&dir.0) };
@@ -553,7 +553,7 @@ fn a_short_text_s_checkpoint_is_written_once_the_next_turn_makes_the_text_long()
     let other = format!("{first}{}", text_of(103, 40));
     let c = e.ask(&other, 8);
     assert_eq!(c.run.text, fresh(&other, 8));
-    assert_eq!(c.report.replayed_rows, 22, "{:?}", c.report);
+    assert_eq!(c.report.replayed_rows, 150 - 96, "{:?}", c.report);
     let back = e.snapshot().counters.ssd;
     let came = |c: &SsdCounters| c.states_kept + c.states_read;
     assert_eq!(came(&back), came(&s.counters.ssd) + 1, "it came back once: {back:?}");

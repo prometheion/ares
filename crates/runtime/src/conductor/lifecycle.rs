@@ -124,7 +124,7 @@ impl Conductor {
         // What the cache has for the prompt now. A request whose first
         // missing page another sequence is computing is held back. A request
         // that does not use the cache asks it nothing.
-        let (chain, cached, idle_full, idle_tail, waits_for, brought_back) =
+        let (chain, cached, idle_full, idle_tail, waits_for, brought_back, wants) =
             match self.cache.as_mut().filter(|_| uses_cache) {
                 Some(cache) => {
                     let chain = cache.chain_for(&names, &lora_key);
@@ -139,6 +139,7 @@ impl Conductor {
                         probe.idle_tail,
                         waits,
                         probe.brought > 0,
+                        probe.wants,
                     )
                 }
                 None => (
@@ -148,6 +149,7 @@ impl Conductor {
                     false,
                     None,
                     false,
+                    None,
                 ),
             };
         let arrival = Arrival {
@@ -179,6 +181,10 @@ impl Conductor {
             self.admission.hold(seq);
             self.stats.counters.requests_held += 1;
         }
+        let owner = Owner(u64::from(seq.0));
+        if let Some(cache) = &mut self.cache {
+            cache.wants(owner, wants);
+        }
         self.waiting.push(Active {
             id,
             seq,
@@ -188,7 +194,7 @@ impl Conductor {
             boundaries,
             known: prompt_len,
             chain,
-            owner: Owner(u64::from(seq.0)),
+            owner,
             ran: false,
             replay_end: 0,
             replay_left: 0,
@@ -269,6 +275,9 @@ impl Conductor {
             // line and waits for the page.
             let a = &mut self.waiting[i];
             a.waits_for = Some(hash);
+            if let Some(cache) = &mut self.cache {
+                cache.wants(a.owner, probe.wants);
+            }
             if !a.was_held {
                 a.was_held = true;
                 self.stats.counters.requests_held += 1;
@@ -292,6 +301,9 @@ impl Conductor {
             // The accounting never starts more requests than there are
             // slots, so this is a bookkeeping bug and not load.
             let a = self.waiting.swap_remove(i);
+            if let Some(cache) = &mut self.cache {
+                cache.wants(a.owner, None);
+            }
             let _ = a.sink.send(Event::Error(EngineError::Internal(
                 "a request was started without a free slot".into(),
             )));
@@ -302,6 +314,8 @@ impl Conductor {
         let mut a = self.waiting.swap_remove(i);
         a.stop.started();
         if let (Some(cache), Some(probe)) = (&mut self.cache, probe) {
+            cache.wants(a.owner, None);
+            cache.turn_starts(a.owner, a.prompt_len, &a.boundaries);
             let counters = &mut self.stats.counters;
             let Resume { cached_cells: cached, restore, replay, .. } = probe.resume;
             a.cells = Sequence::from_shared(&mut self.pool, &probe.found.table(), cached);
@@ -425,6 +439,7 @@ impl Conductor {
                 a.looked_at = cache.evictions;
                 let names = &a.names[..a.known as usize];
                 let probe = cache.probe(&mut self.pool, None, &a.chain, names);
+                cache.wants(a.owner, probe.wants);
                 (
                     probe.resume.compute.end.saturating_sub(probe.resume.compute.start) as u32,
                     probe.idle_full,
@@ -521,6 +536,9 @@ impl Conductor {
     pub(super) fn dismiss(&mut self, i: usize, finish: FinishReason) {
         let mut a = self.waiting.swap_remove(i);
         let limit = self.request_limit();
+        if let Some(cache) = &mut self.cache {
+            cache.wants(a.owner, None);
+        }
         self.by_id.remove(&a.id);
         self.admission.remove(a.seq);
         if !a.sink.is_closed() {

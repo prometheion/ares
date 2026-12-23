@@ -340,7 +340,8 @@ The SSD level lies below the RAM level, which follows what the machine has
   with recurrent state.
 - **What the two places hold.** The anchor of the conversation used last and the checkpoint its
   request resumed from (`Cache::restore` notes it with its request; a checkpoint of another
-  request ends that), or for a request that resumed from nothing the last one before its anchor
+  request ends that), or for a request that resumed from nothing the last one before its last
+  message, and after a long reply the state at its end
   ([sequence-state.md](sequence-state.md#which-go-first)). The trim and the room for a save give
   both up last (`Cache::next_to_go`); a budget of one place keeps the anchor. At the floor the cache takes no more than these two places, even
   where the second's chunk has room for more (`Cache::policy_now`). So a conversation resumes

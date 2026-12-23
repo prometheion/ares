@@ -2,8 +2,15 @@
 
 use ares_state::Priority;
 
-use super::anchors::Incoming;
 use super::*;
+
+impl Cache {
+    /// [`Cache::save_as`] of a root or of a plain checkpoint.
+    fn save(&mut self, slot: u32, hash: ChainHash, owner: Owner, root: bool) -> Saved {
+        let incoming = if root { Incoming::Root } else { Incoming::Plain };
+        self.save_as(slot, hash, owner, root, incoming)
+    }
+}
 
 const PER_PAGE: u32 = 4;
 
@@ -185,14 +192,14 @@ fn a_place_whose_checkpoint_is_dropped_waits_for_the_restore_that_reads_it() {
     // another checkpoint is taken: the budget holds one, so the first is
     // dropped from the index, and its place is not reused yet.
     cache.restore(3, CheckpointId(0), Owner(1));
-    let second = cache.save_anchor(1, hashes[1], Owner(2), false);
+    let second = cache.save_as(1, hashes[1], Owner(2), false, Incoming::Anchor);
     assert_eq!((second.taken, second.dropped), (false, 1), "the only place is still read");
     assert_eq!(cache.index.checkpoint(hashes[0]), None);
     let (copies, _) = written(&mut cache);
     assert_eq!(copies, [StateCopy { kind: StateCopyKind::Restore, slot: 3, place: 0 }]);
 
     // With the record written the place is free for the next checkpoint.
-    assert!(cache.save_anchor(1, hashes[1], Owner(2), false).taken);
+    assert!(cache.save_as(1, hashes[1], Owner(2), false, Incoming::Anchor).taken);
     let (copies, _) = written(&mut cache);
     assert_eq!(copies, [StateCopy { kind: StateCopyKind::Save, slot: 1, place: 0 }]);
 }
@@ -205,12 +212,12 @@ fn a_restore_that_is_cancelled_frees_the_place_that_waited_for_it() {
     assert!(cache.save(0, hashes[0], Owner(1), false).taken);
     written(&mut cache);
     cache.restore(3, CheckpointId(0), Owner(1));
-    assert!(!cache.save_anchor(1, hashes[1], Owner(2), false).taken);
+    assert!(!cache.save_as(1, hashes[1], Owner(2), false, Incoming::Anchor).taken);
     // The sequence that was to restore it ended before the record: the
     // restore is not carried out, and the place is free.
     assert!(cache.cancel_restore(3));
     assert!(!cache.cancel_restore(3));
-    assert!(cache.save_anchor(1, hashes[1], Owner(2), false).taken);
+    assert!(cache.save_as(1, hashes[1], Owner(2), false, Incoming::Anchor).taken);
     let (copies, _) = written(&mut cache);
     assert_eq!(copies, [StateCopy { kind: StateCopyKind::Save, slot: 1, place: 0 }]);
 }
@@ -1785,6 +1792,9 @@ fn a_checkpoint_that_came_back_alone_and_went_again_is_not_asked_for_by_the_next
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(f.cache.index.checkpoint(hashes[2]).is_some(), "it hangs on its page");
+    // It is the waiting prompt's until that has looked (#491).
+    assert!(!f.cache.give_up_index_checkpoint(false));
+    f.cache.all_looked();
     // The index gives it up again before the prompt looks: the prompt goes on
     // with what the cache has, and the drive does not read it again and
     // again (the #104 kind of loop). A later look asks the drive again.

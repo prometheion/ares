@@ -601,7 +601,7 @@ impl Cache {
     }
 
     /// The checkpoint a step saved inside its rows into `place` (reserved by
-    /// [`Cache::reserve`]) is of the page named `hash`: as [`Cache::save`],
+    /// [`Cache::reserve`]) is of the page named `hash`: as [`Cache::save_as`],
     /// with the copy done already.
     pub(crate) fn attach(
         &mut self,
@@ -653,25 +653,9 @@ impl Cache {
     /// Takes a checkpoint of the state in `slot`, which is at the end of the
     /// page named `hash` or of the tail so named, unless the index has one
     /// there already. With `root`, it is at the end of a system prompt or a
-    /// tool list, and kept longest. The copy runs with the next record.
-    pub(crate) fn save(&mut self, slot: u32, hash: ChainHash, owner: Owner, root: bool) -> Saved {
-        let incoming = if root { Incoming::Root } else { Incoming::Plain };
-        self.save_as(slot, hash, owner, root, incoming)
-    }
-
-    /// [`Cache::save`] of the anchor of `owner`'s prompt, which outranks all
-    /// but the checkpoint the request resumed from ([`super::anchors`]).
-    pub(crate) fn save_anchor(
-        &mut self,
-        slot: u32,
-        hash: ChainHash,
-        owner: Owner,
-        root: bool,
-    ) -> Saved {
-        self.save_as(slot, hash, owner, root, Incoming::Anchor)
-    }
-
-    fn save_as(
+    /// tool list, and kept longest; `incoming` says what it pushes out
+    /// ([`super::anchors`]). The copy runs with the next record.
+    pub(crate) fn save_as(
         &mut self,
         slot: u32,
         hash: ChainHash,
@@ -744,7 +728,7 @@ impl Cache {
     }
 
     /// Takes the checkpoint of a request's live state at its end, as
-    /// [`Cache::save`], unless the budget holds one checkpoint besides the
+    /// [`Cache::save_as`], unless the budget holds one checkpoint besides the
     /// roots and that is a fresh one of the same request (its anchor). The
     /// end state lies less than a page and the reply's rows after the anchor,
     /// and the next turn of a conversation often parts from it inside the
@@ -772,15 +756,23 @@ impl Cache {
     /// question, which comes at once, looked before the write was done and
     /// replayed every row from the root (review 1 of #90: 6272 rows, 26 to
     /// 35 s to the first token against main's 7 to 12).
+    ///
+    /// After a reply as long as the spacing of a reply's checkpoints the end state
+    /// takes the place of the checkpoint the request resumed from instead, and where
+    /// that one is the anchor, the place of the one at the prompt's end
+    /// ([`super::anchors`]).
     pub(crate) fn save_end(&mut self, slot: u32, hash: ChainHash, owner: Owner) -> Saved {
-        if let Some(only) = self.anchor()
+        let (incoming, near) = self.incoming_end(owner, hash);
+        if incoming == Incoming::End
+            && !near
+            && let Some(only) = self.anchor()
             && only.by == Some(owner)
             && !only.aged
             && !self.ssd.as_ref().is_some_and(|ssd| ssd.stored(Kind::State, only.hash))
         {
             return Saved::default();
         }
-        let saved = self.save_as(slot, hash, owner, false, Incoming::End);
+        let saved = self.save_as(slot, hash, owner, false, incoming);
         if saved.taken {
             let index = &self.index;
             self.ends.retain(|end| index.checkpoint(*end).is_some());
@@ -840,7 +832,7 @@ impl Cache {
 
     /// The newest checkpoint is `owner`'s: the one another request resumed from is no longer the
     /// floor's.
-    fn newest_by(&mut self, owner: Owner) {
+    pub(super) fn newest_by(&mut self, owner: Owner) {
         if self.resumed.is_some_and(|(by, _)| by != owner) {
             self.resumed = None;
         }

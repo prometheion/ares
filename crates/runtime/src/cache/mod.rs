@@ -91,6 +91,7 @@ mod places;
 mod ram;
 mod ssd;
 
+pub(crate) use anchors::Incoming;
 pub use ram::RamCounters;
 
 /// The batches of transfers between the devices and host memory that the
@@ -123,6 +124,8 @@ pub(crate) struct Probe {
     pub idle_tail: bool,
     /// Pages and tails that came back from RAM for this look.
     pub brought: u32,
+    /// Where the prompt is to resume: the checkpoint it restores, or what it waits for.
+    pub wants: Option<ChainHash>,
 }
 
 /// What an eviction gave up.
@@ -1245,7 +1248,9 @@ impl Cache {
         let idle_full =
             found.pages.iter().copied().filter(|page| pool.refcount(*page) == 1).count() as u32;
         let idle_tail = found.tail.is_some_and(|tail| pool.refcount(tail.page) == 1);
-        Probe { found, resume, idle_full, idle_tail, brought }
+        let restored = resume.restore.and_then(|id| self.placed.get(&(id.0 as u32)).copied());
+        let wants = found.computing.map(|(hash, _)| hash).or(restored);
+        Probe { found, resume, idle_full, idle_tail, brought, wants }
     }
 
     /// The first position in `(from, to]` at which a checkpoint is due for a

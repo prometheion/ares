@@ -1386,6 +1386,7 @@ impl Conductor {
                 if a.brought_back { None } else { Some(&mut *self.exec) };
             let probe = cache.probe(&mut self.pool, exec, &a.chain, names);
             a.brought_back |= probe.brought > 0;
+            cache.wants(a.owner, probe.wants);
             if a.ran {
                 // It gave way and comes back: the rows the cache does not hold.
                 let rows = probe.resume.compute.end.saturating_sub(probe.resume.compute.start);
@@ -1403,6 +1404,7 @@ impl Conductor {
                 self.admission.hold(a.seq);
             }
         }
+        cache.all_looked();
     }
 
     /// Carries out who gives way and who starts.
@@ -1425,8 +1427,8 @@ impl Conductor {
     /// Those who wait come in before the plan of a step, so that a request that fits shares
     /// it.
     fn let_waiting_in(&mut self) {
+        self.refresh_waiting();
         if !self.waiting.is_empty() {
-            self.refresh_waiting();
             let outcome = self.settle();
             self.seat(&outcome);
             for a in self.waiting.iter_mut().filter(|a| !a.counted_waiting) {

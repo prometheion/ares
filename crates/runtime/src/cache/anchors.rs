@@ -13,25 +13,44 @@
 //! and 141 s after one of 99 432 where the trim gave up the older one too.
 //!
 //! So the cache knows each request's **anchor**: the checkpoint within a page
-//! of its prompt's end, or until it is taken the one the request resumed from,
-//! which is that already for a prompt that goes on for less than a page. It
-//! keeps those of as many conversations as run at once (the slots), the one
-//! used last first. What goes for room, first to last:
+//! of its prompt's end, or until it is taken the one the request resumed from.
+//! Where that one lies within a page of the prompt's end already (a short
+//! message on a long history), it stays the anchor, and what is taken at the
+//! prompt's end is a plain one. The cache keeps the anchors of as many
+//! conversations as run at once (the slots), the one used last first, from the
+//! start of a request on: a new one drops the oldest that ended before
+//! anything asks for a place. What goes for room, first to last:
 //!
-//! 1. what the ranking gives up, but the five below;
-//! 2. of a request that resumed from nothing, the last checkpoint before its
-//!    anchor: the same text with another last message parts before the anchor;
-//! 3. the anchors of the other conversations, the one used longest ago first;
+//! 1. what the ranking gives up, but the ones below;
+//! 2. the anchors of conversations that ended before the newest request began,
+//!    the one used longest ago first;
+//! 3. of a request that resumed from nothing, the last checkpoint at or before
+//!    the start of its last message: the same text with another last message
+//!    parts there. A message longer than the spacing of checkpoints (a document
+//!    with a question at its end) more likely parts near its end, and of a plain
+//!    text nothing is known: the last checkpoint that lies the distance between
+//!    two messages' checkpoints before the end then, as one closer spares little
+//!    that the anchor does not;
 //! 4. roots;
 //! 5. the checkpoint the newest request resumed from (#198);
-//! 6. the anchor of the conversation used last.
+//! 6. the anchors of conversations read side by side with the newest one, but
+//!    those that went on from the same checkpoint, which it stands in for;
+//! 7. the anchor of the conversation used last;
+//! 8. the checkpoint a waiting request is to resume from, and one that has
+//!    just come back from the drive for it: two that came back in one pump went
+//!    in the trim after it for a remembered anchor, neither prompt found its
+//!    own, and both read the drive again for ever (review 1 of #491);
+//! 9. the anchor of a request that runs.
 //!
-//! Only an anchor pushes out one of the last five, and a root one of the first
-//! two of them. An end state, a checkpoint inside a prompt or one of a reply
-//! that finds nothing else to push out is not taken: it spares the rows since
-//! the anchor, and the others up to all before it. With a level on SSD, what
-//! goes comes back: a checkpoint inside a prompt or of a reply pushes out the
-//! first two of the five then, and an end state the first.
+//! Only an anchor pushes out any of these. A root pushes out the first three. A
+//! checkpoint at or before the start of a new prompt's last message pushes out
+//! the first two. One of a reply, and the state at the end of a reply, as long
+//! as the spacing of a reply's checkpoints pushes out the third and, where it is
+//! no root, the fifth of its own request: the next turn of an agent, which
+//! sends the reply back whole, then replays less than that spacing, and the
+//! anchor stays. Any other checkpoint that finds only these is not taken: it
+//! spares the rows since the anchor, the others up to all before it. With a
+//! level on SSD, what goes comes back, and more goes ([`Cache::next_to_go`]).
 
 use std::collections::VecDeque;
 
@@ -53,7 +72,12 @@ pub(crate) enum Incoming {
     End,
     /// The end of a system prompt or a tool list.
     Root,
-    /// Any other: inside a prompt, or of a reply.
+    /// Of a request that resumed from nothing, one at or before the start of
+    /// its last message.
+    Before,
+    /// One of a reply at least the spacing of its checkpoints after the anchor.
+    Reply,
+    /// Any other inside a prompt.
     Plain,
 }
 
@@ -78,23 +102,45 @@ pub(super) enum Worth {
     Stored,
     /// When the memory goes down to the floor: the checkpoint used last.
     Newest,
-    /// The last one before the anchor of a request that resumed from nothing.
-    Before,
     /// By how long ago the conversation was used: the longest the least.
     Other(usize),
+    Before,
     Root,
     Resumed,
+    /// As [`Worth::Other`], of a conversation read side by side with the newest.
+    Beside(usize),
+    Last,
+    Wanted,
     Anchor,
 }
 
-/// The anchor of one request's conversation.
+/// One request's conversation.
 #[derive(Clone, Copy, Debug)]
 struct Turn {
     owner: Owner,
-    /// The page or tail its state is at the end of.
-    at: ChainHash,
-    /// The request has not ended.
-    runs: bool,
+    /// The page or tail its anchor's state is at the end of.
+    at: Option<ChainHash>,
+    /// The checkpoint it resumed from.
+    from: Option<ChainHash>,
+    /// The anchor lies within a page of the prompt's end: taken there, or where
+    /// the request resumed.
+    own: bool,
+    /// That one is where the request resumed.
+    near: bool,
+    prompt_len: u64,
+    /// Another last message parts from the prompt here at the earliest that counts.
+    parts_at: u64,
+    /// When it began and ended, by [`Anchors::clock`]; `None` while it runs.
+    began: u64,
+    ended: Option<u64>,
+}
+
+impl Turn {
+    /// `self` was read side by side with `other`, from another checkpoint.
+    fn beside(&self, other: &Turn) -> bool {
+        self.ended.is_none_or(|ended| ended > other.began)
+            && (self.from.is_none() || self.from != other.from)
+    }
 }
 
 #[derive(Default)]
@@ -102,6 +148,12 @@ pub(super) struct Anchors {
     /// The conversation used last at the end; at most `slots` of them.
     turns: Vec<Turn>,
     slots: usize,
+    /// Counts the starts and ends of requests.
+    clock: u64,
+    /// Where each waiting request is to resume, and what came back from the drive
+    /// since the waiting requests last looked.
+    wanted: HashMap<Owner, ChainHash>,
+    landed: Vec<ChainHash>,
     /// The checkpoints given up, the newest last, by the page they were at the
     /// end of (a tail's: the page before it).
     lost: VecDeque<(ChainHash, LostState)>,
@@ -112,12 +164,24 @@ impl Anchors {
         Self { slots: slots.max(1) as usize, ..Self::default() }
     }
 
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn turn(&self, owner: Owner) -> Option<&Turn> {
+        self.turns.iter().find(|turn| turn.owner == owner)
+    }
+
+    /// The conversation of `turn` is the one used last.
     fn used(&mut self, turn: Turn) {
-        self.turns.retain(|t| t.owner != turn.owner && t.at != turn.at);
+        self.turns.retain(|t| {
+            t.owner != turn.owner && (t.ended.is_none() || t.at.is_none() || t.at != turn.at)
+        });
         self.turns.push(turn);
         // Those of requests that run outlast those of requests that ended.
         while self.turns.len() > self.slots {
-            let first = self.turns.iter().position(|t| !t.runs).unwrap_or(0);
+            let first = self.turns.iter().position(|t| t.ended.is_some()).unwrap_or(0);
             self.turns.remove(first);
         }
     }
@@ -128,31 +192,90 @@ impl Anchors {
         }
         self.lost.push_back((page, why));
     }
+
+    /// The checkpoint at `hash` has come back from the drive for a request that waits.
+    pub(super) fn landed(&mut self, hash: ChainHash) {
+        self.landed.push(hash);
+    }
+
+    fn wants(&self, hash: ChainHash) -> bool {
+        self.landed.contains(&hash) || self.wanted.values().any(|wanted| *wanted == hash)
+    }
 }
 
 impl Cache {
-    /// Whether a checkpoint at `at` is the anchor of a prompt of `prompt_len`
-    /// cells whose parts end at `boundaries`.
-    pub(crate) fn at_anchor(&self, prompt_len: u32, boundaries: &[Boundary], at: u64) -> bool {
-        let prompt_len = u64::from(prompt_len);
-        at == self.policy.anchor(prompt_len) || at == self.policy.anchor_at(prompt_len, boundaries)
+    /// The request `owner` waits and is to resume from the checkpoint `at`, or waits no more
+    /// (`None`).
+    pub(crate) fn wants(&mut self, owner: Owner, at: Option<ChainHash>) {
+        match at {
+            Some(at) => self.anchors.wanted.insert(owner, at),
+            None => self.anchors.wanted.remove(&owner),
+        };
     }
 
-    /// What a checkpoint at `at` of a sequence is, whose prompt is
+    /// The waiting requests have looked at what the cache has ([`Cache::wants`]).
+    pub(crate) fn all_looked(&mut self) {
+        self.anchors.landed.clear();
+    }
+
+    /// What a checkpoint at `at` of `owner`'s sequence is, whose prompt is
     /// `prompt_len` cells long with the parts that end at `boundaries`.
-    pub(crate) fn incoming(&self, prompt_len: u32, boundaries: &[Boundary], at: u64) -> Incoming {
-        if self.at_anchor(prompt_len, boundaries, at) {
-            Incoming::Anchor
+    pub(crate) fn incoming(
+        &self,
+        owner: Owner,
+        prompt_len: u32,
+        boundaries: &[Boundary],
+        at: u64,
+    ) -> Incoming {
+        let prompt_len = u64::from(prompt_len);
+        let turn = self.anchors.turn(owner);
+        let page = self.policy.anchor(prompt_len);
+        if at == page || at == self.policy.anchor_at(prompt_len, boundaries) {
+            match turn {
+                Some(turn) if turn.near => Incoming::Plain,
+                _ => Incoming::Anchor,
+            }
+        } else if at > page {
+            Incoming::Reply
         } else if self.at_root(boundaries, at) {
             Incoming::Root
+        } else if turn.is_some_and(|turn| turn.from.is_none() && at <= turn.parts_at) {
+            Incoming::Before
         } else {
             Incoming::Plain
         }
     }
 
+    /// The request `owner` starts, with a prompt of `prompt_len` cells whose parts end at
+    /// `boundaries`. It is the newest: what an older one resumed from is no longer the floor's.
+    pub(crate) fn turn_starts(&mut self, owner: Owner, prompt_len: u32, boundaries: &[Boundary]) {
+        self.newest_by(owner);
+        let prompt_len = u64::from(prompt_len);
+        // The last two boundaries are the start and the end of the last message's text.
+        let spacing = self.policy.prompt_interval;
+        let near = prompt_len.saturating_sub(self.policy.boundary_interval.min(spacing).into());
+        let parts_at = (boundaries.iter().rev().nth(1).map(|part| part.at))
+            .filter(|start| prompt_len.saturating_sub(*start) <= u64::from(spacing))
+            .unwrap_or(near);
+        let began = self.anchors.tick();
+        self.anchors.used(Turn {
+            owner,
+            at: None,
+            from: None,
+            own: false,
+            near: false,
+            prompt_len,
+            parts_at,
+            began,
+            ended: None,
+        });
+    }
+
     /// The checkpoint at the end of `hash` is the anchor of `owner`'s prompt.
     pub(super) fn anchored(&mut self, owner: Owner, hash: ChainHash) {
-        self.anchors.used(Turn { owner, at: hash, runs: true });
+        if let Some(turn) = self.anchors.turn(owner) {
+            self.anchors.used(Turn { at: Some(hash), own: true, ..*turn });
+        }
     }
 
     /// The request `owner` resumes from the checkpoint at the end of `hash`,
@@ -160,20 +283,57 @@ impl Cache {
     /// goes on with is its own now.
     pub(super) fn anchored_at_start(&mut self, owner: Owner, hash: ChainHash) {
         let before = self.index.checkpoint_owner(hash);
-        self.anchors.turns.retain(|turn| turn.runs || Some(turn.owner) != before);
-        self.anchors.used(Turn { owner, at: hash, runs: true });
+        self.anchors.turns.retain(|turn| turn.ended.is_none() || Some(turn.owner) != before);
+        let Some(turn) = self.anchors.turn(owner) else { return };
+        let page = u64::from(self.cells_per_page);
+        let near = self.position(hash) + page >= turn.prompt_len;
+        if near {
+            // It goes to the drive as an anchor does.
+            self.ends.remove(&hash);
+        }
+        self.anchors.used(Turn { at: Some(hash), from: Some(hash), own: near, near, ..*turn });
     }
 
     /// The request `owner` has left the devices; with `kept`, what it computed
     /// stays in the cache, and its conversation is the one used last.
     pub(crate) fn turn_ended(&mut self, owner: Owner, kept: bool) {
+        let ended = Some(self.anchors.tick());
         let Some(i) = self.anchors.turns.iter().position(|turn| turn.owner == owner) else {
             return;
         };
-        let turn = Turn { runs: false, ..self.anchors.turns[i] };
-        match kept {
-            true => self.anchors.used(turn),
-            false => self.anchors.turns[i] = turn,
+        let turn = Turn { ended, ..self.anchors.turns[i] };
+        match (kept, turn.at) {
+            (true, _) => self.anchors.used(turn),
+            (false, Some(_)) => self.anchors.turns[i] = turn,
+            (false, None) => drop(self.anchors.turns.remove(i)),
+        }
+    }
+
+    /// What the state at the end of `owner`'s request is, at the end of `hash`: its anchor when
+    /// the request ended inside its prompt, which is asked again; a reply's checkpoint after a
+    /// long reply; and whether the anchor lies where the request resumed, so that the one taken
+    /// at the prompt's end may go for it.
+    pub(super) fn incoming_end(&self, owner: Owner, hash: ChainHash) -> (Incoming, bool) {
+        let Some(turn) = self.anchors.turn(owner) else { return (Incoming::End, false) };
+        let at = self.position(hash);
+        let anchor = turn.at.map_or(0, |anchor| self.position(anchor));
+        let what = if !turn.own && at < turn.prompt_len {
+            Incoming::Anchor
+        } else if at >= anchor + u64::from(self.policy.generation_interval) {
+            Incoming::Reply
+        } else {
+            Incoming::End
+        };
+        (what, turn.near)
+    }
+
+    /// The cells before the end of the page or tail `hash` of the index; 0 when it has none.
+    fn position(&self, hash: ChainHash) -> u64 {
+        let page = u64::from(self.cells_per_page);
+        match (self.index.page(hash), self.index.tail(hash)) {
+            (Some((.., depth)), _) => u64::from(depth) * page,
+            (None, Some((_, depth, cells))) => u64::from(depth) * page + cells as u64,
+            (None, None) => 0,
         }
     }
 
@@ -185,43 +345,65 @@ impl Cache {
         let ranks = self.index.checkpoint_ranks(&self.policy);
         let turns = &self.anchors.turns;
         let resumed = self.floor_resumed();
-        // The conversation used last: from now on the one whose anchor comes in.
-        let last = match why {
-            For::New(Incoming::Anchor, owner) => Some(owner),
-            _ => turns.last().map(|turn| turn.owner),
+        let drive = self.ssd.is_some();
+        let (incoming, by) = match why {
+            For::New(incoming, by) => (Some(incoming), Some(by)),
+            For::Floor | For::Free => (None, None),
         };
-        // The last checkpoint before the anchor, where that request resumed from
-        // nothing: of the others than the anchor the deepest the request took. Not
-        // while another request comes in, which has its own from then on.
-        let own = match why {
-            For::New(Incoming::Anchor, _) | For::Floor | For::Free => last,
-            For::New(_, owner) => last.filter(|last| *last == owner),
+        // The conversation it is for; for no one's, the one used last.
+        let mine = by.and_then(|by| self.anchors.turn(by));
+        let newest = match incoming {
+            Some(Incoming::Anchor) => mine,
+            _ => mine.or(turns.last()),
         };
-        let anchor = turns.iter().find(|turn| Some(turn.owner) == last).map(|turn| turn.at);
-        let before = (ranks.iter())
-            .filter(|rank| resumed.is_none() && own.is_some() && rank.by == own)
-            .filter(|rank| Some(rank.hash) != anchor && !self.ends.contains(&rank.hash))
-            .max_by_key(|rank| rank.position)
-            .map(|rank| rank.hash);
-        let newest = ranks.iter().map(|rank| rank.last_used).max().unwrap_or(0);
-        let passing = matches!(why, For::New(Incoming::End | Incoming::Plain, _));
+        // The checkpoint where another last message parts, of a request that resumed from
+        // nothing. Not while another request comes in, which has its own from then on, nor
+        // for a deeper one.
+        let cold = newest
+            .filter(|turn| by.is_none_or(|by| by == turn.owner) && turn.from.is_none())
+            .filter(|_| incoming != Some(Incoming::Before));
+        let before = cold.and_then(|turn| {
+            (ranks.iter())
+                .filter(|rank| rank.by == Some(turn.owner) && rank.position < turn.prompt_len)
+                .filter(|rank| Some(rank.hash) != turn.at && !self.ends.contains(&rank.hash))
+                .max_by_key(|rank| (rank.position <= turn.parts_at, rank.position))
+                .map(|rank| rank.hash)
+        });
+        let last_used = ranks.iter().map(|rank| rank.last_used).max().unwrap_or(0);
+        let reply = incoming == Some(Incoming::Reply);
+        let passing = reply || matches!(incoming, Some(Incoming::End | Incoming::Plain));
+        let passing = passing || incoming == Some(Incoming::Before);
+        // An end state and a reply's checkpoint take no other conversation's anchor.
+        let spares = incoming == Some(Incoming::End) || (reply && !drive);
+        let stored =
+            |hash| self.ssd.as_ref().is_some_and(|ssd| passing && ssd.stored(Kind::State, hash));
         let worth = |rank: &CheckpointRank| {
-            let turn = turns.iter().position(|turn| turn.at == rank.hash);
-            match turn {
-                Some(_)
-                    if passing
-                        && (self.ssd.as_ref())
-                            .is_some_and(|ssd| ssd.stored(Kind::State, rank.hash)) =>
-                {
-                    Worth::Stored
+            let hash = Some(rank.hash);
+            let own = newest.filter(|turn| turn.at == hash);
+            let turn = turns.iter().position(|turn| turn.at == hash);
+            if self.anchors.wants(rank.hash) {
+                return Worth::Wanted;
+            }
+            match (own, turn) {
+                (_, Some(_)) if stored(rank.hash) => Worth::Stored,
+                (Some(turn), _) if incoming != Some(Incoming::Anchor) => match turn.ended {
+                    None => Worth::Anchor,
+                    Some(_) => Worth::Last,
+                },
+                _ if resumed == hash => {
+                    let mine = self.resumed.is_some_and(|(owner, _)| Some(owner) == by);
+                    if reply && mine && !rank.root { Worth::Before } else { Worth::Resumed }
                 }
-                Some(i) if Some(turns[i].owner) == last => Worth::Anchor,
-                _ if resumed == Some(rank.hash) => Worth::Resumed,
+                (None, Some(i))
+                    if spares || newest.is_some_and(|newest| turns[i].beside(newest)) =>
+                {
+                    Worth::Beside(i)
+                }
                 _ if rank.root => Worth::Root,
-                Some(i) => Worth::Other(i),
-                None if before == Some(rank.hash) => Worth::Before,
-                None if why == For::Floor && rank.last_used == newest => Worth::Newest,
-                None => Worth::Ranked,
+                (None, Some(i)) => Worth::Other(i),
+                _ if before == hash => Worth::Before,
+                _ if why == For::Floor && rank.last_used == last_used => Worth::Newest,
+                _ => Worth::Ranked,
             }
         };
         // The first of the least worth: the ranking's order within it.
@@ -229,14 +411,14 @@ impl Cache {
             .filter(|rank| why != For::Free || rank.aged)
             .map(|rank| (worth(rank), rank))
             .min_by_key(|(worth, _)| *worth)?;
-        let others = Worth::Other(usize::MAX);
-        let most = match why {
-            For::Free => Worth::Ranked,
-            For::New(Incoming::Plain, _) if self.ssd.is_some() => others,
-            For::New(Incoming::End, _) if self.ssd.is_some() => Worth::Before,
-            For::New(Incoming::End | Incoming::Plain, _) => Worth::Stored,
-            For::New(Incoming::Root, _) => others,
-            For::New(Incoming::Anchor | Incoming::Awaited, _) | For::Floor => Worth::Anchor,
+        let most = match incoming {
+            Some(Incoming::Anchor | Incoming::Awaited) => Worth::Anchor,
+            None if why == For::Floor => Worth::Anchor,
+            None => Worth::Ranked,
+            Some(Incoming::Root | Incoming::Reply) => Worth::Before,
+            Some(_) if drive => Worth::Before,
+            Some(Incoming::Before) => Worth::Other(usize::MAX),
+            Some(Incoming::End | Incoming::Plain) => Worth::Stored,
         };
         (least <= most).then_some(*first)
     }
@@ -246,6 +428,13 @@ impl Cache {
     pub(super) fn lose(&mut self, hash: ChainHash, why: LostState) {
         let page = self.index.tail(hash).map_or(hash, |(prior, ..)| prior);
         self.anchors.lose(page, why);
+    }
+
+    /// The checkpoint due at the end of `hash` found no place, unless the index has one there.
+    pub(crate) fn no_place(&mut self, hash: ChainHash) {
+        if self.index.checkpoint(hash).is_none() {
+            self.lose(hash, LostState::NoPlace);
+        }
     }
 
     /// Why a prompt that shares the pages `shared` finds no checkpoint after

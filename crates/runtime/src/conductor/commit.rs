@@ -454,6 +454,14 @@ impl Conductor {
                 // positions, then the one at their end. A save inside that was due and
                 // found no place is passed over (the later ones are named all the same).
                 let cells = u64::from(self.pool.cells_per_page());
+                for &(slot, at) in &self.inner_due {
+                    let found = |save: &crate::InnerSave| {
+                        save.slot == slot && u64::from(save.position) == at
+                    };
+                    if slot == part.slot && at < reached && !self.inner.iter().any(found) {
+                        cache.no_place(a.chain.hashes()[(at / cells) as usize - 1]);
+                    }
+                }
                 let mut k = 0;
                 while k < self.inner.len() {
                     let save = self.inner[k];
@@ -466,23 +474,24 @@ impl Conductor {
                     let page = (at / cells) as usize;
                     let root = cache.at_root(&a.boundaries, at);
                     let hash = a.chain.hashes()[page - 1];
-                    let incoming = cache.incoming(a.prompt_len, &a.boundaries, at);
+                    let incoming = cache.incoming(a.owner, a.prompt_len, &a.boundaries, at);
                     let saved = cache.attach(save.place, hash, a.owner, root, incoming);
                     self.stats.counters.checkpoints_saved += u64::from(saved.taken);
                     self.stats.counters.checkpoints_dropped += u64::from(saved.dropped);
                     a.checkpoint_at = at;
                 }
-                let (last, mut from) = (a.checkpoint_at, part.from.max(a.checkpoint_at));
+                let (mut last, mut from) = (a.checkpoint_at, part.from.max(a.checkpoint_at));
                 while let Some(at) = cache.capture(a.prompt_len, &a.boundaries, last, from, reached)
                 {
                     if at < reached {
                         // Due inside the rows: a save planned there that found no place is
-                        // passed over; anything else ends the search, as a step that was not
+                        // passed over, and what is due after it counts from it, as in the
+                        // plan; anything else ends the search, as a step that was not
                         // cut there takes no checkpoint at its end.
                         if !self.inner_due.contains(&(part.slot, at)) {
                             break;
                         }
-                        from = at;
+                        (last, from) = (at, at);
                         continue;
                     }
                     let page = (at / cells) as usize;
@@ -515,10 +524,8 @@ impl Conductor {
                         }
                         PrefixIndex::tail_hash(prior, rest)
                     };
-                    let saved = match cache.at_anchor(a.prompt_len, &a.boundaries, at) {
-                        true => cache.save_anchor(part.slot, hash, a.owner, root),
-                        false => cache.save(part.slot, hash, a.owner, root),
-                    };
+                    let incoming = cache.incoming(a.owner, a.prompt_len, &a.boundaries, at);
+                    let saved = cache.save_as(part.slot, hash, a.owner, root, incoming);
                     self.stats.counters.checkpoints_saved += u64::from(saved.taken);
                     self.stats.counters.checkpoints_dropped += u64::from(saved.dropped);
                     // The spacing of later checkpoints counts from the page
