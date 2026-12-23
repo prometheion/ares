@@ -770,6 +770,19 @@ fn load_of(span: u32, context: u64, rows: u32) -> Load {
     Load { rows, cells: head.cells + u64::from(rows - below) * span }
 }
 
+/// Whether the rows of a chain read the cells before their window together,
+/// once for all of them: under dense attention. Where a row reads at most a
+/// span, it selects its cells by itself.
+fn reads_together(span: u32) -> bool {
+    span == u32::MAX
+}
+
+/// The load of the window `part` of a round, whose drafts are a `tree` or a
+/// chain, for a model whose rows read at most `span` cells each.
+fn window_load(span: u32, part: &StepPart, tree: bool) -> Load {
+    Load::window(part.from.min(u64::from(span)), part.rows, reads_together(span) && !tree)
+}
+
 /// What the admission accounting may ask about the pool.
 struct View<'a> {
     pool: &'a PagePool,
@@ -849,8 +862,13 @@ pub(crate) struct Conductor {
     by_id: HashMap<RequestId, Place>,
     next_seq: u32,
     active: usize,
-    /// What a step costs by its rows, measured at load and kept up to date.
+    /// What a round costs by its rows and the cells they read, measured at
+    /// load and kept up to date by the rounds that run.
     prices: PriceTable,
+    /// The same of a step for prompts, kept up to date by those: hundreds of
+    /// rows share a pass over their cells, so a cell costs them a fraction of
+    /// what it costs a round.
+    prompt_prices: PriceTable,
     /// The model's drafters, in its order, and what the engine knows of them:
     /// what their drafts are worth and cost, the bars of their links and the
     /// worth of a token.
@@ -1066,6 +1084,7 @@ impl Conductor {
             rx,
             active: 0,
             prices: PriceTable::with_estimate(estimate),
+            prompt_prices: PriceTable::for_prompts(estimate),
             drafting,
             drafters,
             bars: Vec::with_capacity(max_rows as usize),
@@ -1234,6 +1253,7 @@ impl Conductor {
             Command::Trim => {}
             Command::AgePrices => {
                 self.prices.age();
+                self.prompt_prices.age();
                 self.drafting.chains.iter_mut().for_each(ares_sched::Curve::age);
             }
             Command::MeasurePrices { reply } => {
@@ -1296,6 +1316,14 @@ impl Conductor {
         self.published.clone()
     }
 
+    /// What a step costs now by its rows, with next to no context: a round up
+    /// to the rows a round can have, a step for prompts above.
+    fn step_prices(&self) -> Vec<(u32, f64)> {
+        let most = self.model.draft_rows().max(self.config.max_slots);
+        let rounds = self.prices.points().filter(|(rows, _)| *rows <= most);
+        rounds.chain(self.prompt_prices.points().filter(|(rows, _)| *rows > most)).collect()
+    }
+
     /// A copy of the statistics as they are now.
     fn stats_copy(&mut self) -> StatsCopy {
         self.stats.counters.device_wakes = self.exec.device_wakes();
@@ -1307,7 +1335,7 @@ impl Conductor {
         StatsCopy {
             stats: self.stats.clone(),
             calibration: self.calibration.clone(),
-            step_ms: self.prices.points().collect(),
+            step_ms: self.step_prices(),
             chain_ms: self.drafting.chains.iter().map(|c| c.points().collect()).collect(),
             pages_free: self.pool.free_pages(),
             pages_capacity: self.pool.capacity(),
@@ -1450,16 +1478,24 @@ impl Conductor {
     /// The rows of a piece, the step for prompts while another request waits, with the
     /// deepest prompt at `deepest` cells: within the model's own memory, and as large as fits
     /// the time bound by the price of a step (halved until it does; a price not yet measured
-    /// fits).
+    /// fits). A size that was given up runs no more, so nothing would correct its price: once it
+    /// is old, the size next to the one that fits is tried again where it fits at the price to
+    /// try it at ([`PriceTable::trial_ms`]), and the step that runs measures it. Only the next
+    /// one: a size many times the one that fits would hold the others up for as many times the
+    /// bound.
     fn piece_rows(&self, deepest: u64) -> u32 {
-        let (span, prices) = (self.span, &self.prices);
+        let (span, prices) = (self.span, &self.prompt_prices);
+        let dear = |ms: Option<f64>| ms.is_some_and(|ms| ms > self.config.piece_ms);
         let mut piece = self.model.prompt_rows().min(self.model.own_rows()).min(self.max_rows);
-        while piece > MIN_PIECE
-            && prices.ms(load_of(span, deepest, piece)).is_some_and(|ms| ms > self.config.piece_ms)
-        {
+        let mut given_up = None;
+        while piece > MIN_PIECE && dear(prices.ms(load_of(span, deepest, piece))) {
+            given_up = Some(piece);
             piece = (piece / 2).max(MIN_PIECE);
         }
-        piece
+        match given_up {
+            Some(next) if !dear(prices.trial_ms(load_of(span, deepest, next))) => next,
+            _ => piece,
+        }
     }
 
     /// A turn for prompts while step `p` is paused: whether it goes on or another prompt
@@ -1861,7 +1897,7 @@ impl Conductor {
         let generating = self.generating_besides(paused_slot);
         let deepest = self.deepest_prompt();
         let piece = self.piece_rows(deepest);
-        let (span, prices) = (self.span, &self.prices);
+        let (span, prices) = (self.span, &self.prompt_prices);
         let standing = self.standing();
         let pending = Pending {
             generating,
@@ -2116,5 +2152,22 @@ mod tests {
         // A span of 10: rows at 8, 9 read their context, the rest the span.
         assert_eq!(load_of(10, 8, 5), Load { rows: 5, cells: 8 + 9 + 3 * 10 });
         assert_eq!(load_of(10, 50, 5), Load { rows: 5, cells: 50 });
+    }
+
+    #[test]
+    fn a_chain_reads_the_cells_before_its_window_once_and_a_tree_with_every_row() {
+        let part = StepPart {
+            slot: 0,
+            seq: SeqId(0),
+            from: 100,
+            rows: 5,
+            kind: PartKind::Window,
+            replay: false,
+        };
+        assert_eq!(window_load(u32::MAX, &part, false), Load { rows: 5, cells: 100 });
+        assert_eq!(window_load(u32::MAX, &part, true), Load { rows: 5, cells: 500 });
+        // Rows that select their cells: each its own span of them.
+        assert_eq!(window_load(10, &part, false), Load { rows: 5, cells: 50 });
+        assert_eq!(window_load(10, &part, true), Load { rows: 5, cells: 50 });
     }
 }

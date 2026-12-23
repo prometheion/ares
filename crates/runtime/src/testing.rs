@@ -96,6 +96,9 @@ pub use faulty::{Failure, Fault, Faulty};
 pub use machine::TestMachine;
 pub use slots::{HostShareState, HostSlots};
 
+/// The time of a step by what its record carries.
+type StepCost = Box<dyn Fn(&RecordView<'_>) -> Duration + Send>;
+
 /// A latch a test closes to hold steps back and opens to let them finish.
 #[derive(Clone, Debug)]
 pub struct Gate(Arc<(Mutex<bool>, Condvar)>);
@@ -161,8 +164,8 @@ pub struct HostExecutor {
     /// The logits the record's scores name, from the step that ran last.
     scores: Vec<f32>,
     delay: Duration,
-    /// The time of a step by its rows, in place of `delay`.
-    step_cost: Option<Box<dyn Fn(u32) -> Duration + Send>>,
+    /// The time of a step by what its record carries, in place of `delay`.
+    step_cost: Option<StepCost>,
     /// How long the step that was dispatched takes.
     step_delay: Duration,
     /// Whether a step takes the time it costs, and whether the executor tells
@@ -550,7 +553,17 @@ impl HostExecutor {
     /// Makes a step take what `cost` says of its rows, as a device does:
     /// not a line, but a table with edges, such as a second launch of the
     /// weight kernels from the ninth row on.
-    pub fn with_step_cost(mut self, cost: impl Fn(u32) -> Duration + Send + 'static) -> Self {
+    pub fn with_step_cost(self, cost: impl Fn(u32) -> Duration + Send + 'static) -> Self {
+        self.with_record_cost(move |record| cost(record.rows()))
+    }
+
+    /// Makes a step take what `cost` says of its record: not of its rows
+    /// alone, but of the cells they read too, which cost a window of drafts
+    /// more than the rows of a prompt.
+    pub fn with_record_cost(
+        mut self,
+        cost: impl Fn(&RecordView<'_>) -> Duration + Send + 'static,
+    ) -> Self {
         self.step_cost = Some(Box::new(cost));
         self
     }
@@ -830,7 +843,7 @@ impl Executor for HostExecutor {
         self.step_delay = draft_time
             + match (&self.step_cost, view.drafts_only()) {
                 (_, true) => Duration::ZERO,
-                (Some(cost), false) => cost(view.rows()),
+                (Some(cost), false) => cost(&view),
                 (None, false) => self.delay,
             };
         self.picks.clear();

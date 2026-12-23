@@ -39,6 +39,7 @@ the release's notes.
 - QSA's sparse attention selection after Strata's (#298)
 - Conversations past the context cut after a few counts (#463)
 - Mixtures on Vulkan read prompts in wide steps and layer by layer, on many-row expert kernels (#0)
+- Prompts beside replies in larger steps, sized by a price of their own, and draft trees priced by the cells they read (#499)
 - Cold prompts of a mixture on CUDA 3.5 % slower, the price of the repeatable expert sums under Bug fixes (#494)
 
 ### Bug fixes
@@ -61,3 +62,4 @@ the release's notes.
 - Requests' parsing and work bounded against untrusted input (#416, #417, #418)
 - Branches from 0.1.0 on: `main` takes the fixes, `dev/0.2` everything else (#497)
 - CI builds every kernel and shader on a machine that is not the author's (#3)
+- Tests no longer depend on the build folder, on each other or on where a reply ends (#503)

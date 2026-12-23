@@ -25,9 +25,10 @@ impl Conductor {
     /// Runs steps of every row count a window can have and of the sizes a
     /// prompt's piece comes in, which measure what a step costs on these
     /// devices (and, for a model with an MTP block, what each length of its
-    /// chain costs). The measurements are the table that drafts and pieces are
-    /// decided from, in place of what it held; every step that runs corrects
-    /// it afterwards. The steps work in slot 0 on pages they take from the
+    /// chain costs). The measurements are the tables that drafts and pieces are
+    /// decided from, in place of what they held: that of the rounds and that of
+    /// the steps for prompts start as the same, and every step that runs
+    /// corrects its own afterwards. The steps work in slot 0 on pages they take from the
     /// pool and give back, and the model learns nothing from them
     /// ([`Model::measuring`]). Call it while no request runs.
     pub(crate) fn measure(&mut self) -> Result<(), ExecError> {
@@ -97,7 +98,7 @@ impl Conductor {
         self.calibration = Some(Calibration {
             steps: (self.step_no - first_step) as u32,
             seconds: begun.elapsed().as_secs_f64(),
-            step_ms: self.prices.points().collect(),
+            step_ms: self.step_prices(),
             held,
             chain_ms: self.drafting.chains.iter().map(|c| c.points().collect()).collect(),
         });
@@ -133,6 +134,7 @@ impl Conductor {
         let held = held_to_more_rows(&mut measured);
         for (rows, ms) in measured {
             self.prices.measured(rows, ms);
+            self.prompt_prices.measured(rows, ms);
         }
         // Each drafter of the model: steps that only draft, for windows of 2
         // rows to the longest one sequence has, whose first row is the newest

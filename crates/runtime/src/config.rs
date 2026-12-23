@@ -5,6 +5,17 @@ use std::time::Duration;
 use ares_sched::NgramConfig;
 use ares_state::CheckpointPolicy;
 
+/// The longest a step for prompts takes beside another request, in milliseconds
+/// ([`RuntimeConfig::piece_ms`]): how long a reply stands still for somebody
+/// else's prompt, against how fast the prompt is read. A dense model reads its
+/// prompts fastest where both of its groups of rows are under way
+/// ([`crate::Model::prompt_rows`]): the 27B reads 25 to 37 % more rows a second
+/// in steps of 512 rows than in steps of 256, on an RTX 4070 and an RTX 3060,
+/// at every depth to 48K cells. Those steps take 0.44 s at 8K cells, 0.51 at 24K
+/// and 0.63 at 48K, so a bound of 500 ms gives the larger size up from 20K cells
+/// on, where the prompts of agents stand, and 650 ms keeps it to about 50K.
+pub const PIECE_MS: f64 = 650.0;
+
 /// The settings of the conductor and its bookkeeping.
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
@@ -100,7 +111,7 @@ pub struct RuntimeConfig {
     pub priority_gap: u32,
     /// The longest a step for prompts takes, in milliseconds, while another
     /// request waits (a prompt next to it, a sequence that generates): the
-    /// piece of prompt is halved until its measured price fits. A prompt read
+    /// piece of prompt is halved until its measured price fits (650 ms, `PIECE_MS`). A prompt read
     /// alone takes the widest step whatever it costs; a request that comes
     /// then waits for that step, and then for pieces of at most this long.
     pub piece_ms: f64,
@@ -163,7 +174,7 @@ impl Default for RuntimeConfig {
             generation_floor: 20.0,
             max_request_context: None,
             priority_gap: 10,
-            piece_ms: 500.0,
+            piece_ms: PIECE_MS,
             starvation_steps: 8,
             conductor_spin: Duration::from_millis(100),
             stats_window: crate::timing::DEFAULT_WINDOW,

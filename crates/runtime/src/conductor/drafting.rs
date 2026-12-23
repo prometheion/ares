@@ -219,12 +219,13 @@ impl Conductor {
             offers.push(own);
             asking.push(slot);
         }
+        let together = reads_together(self.span);
         let wishes: Vec<Wish<'_>> = asking
             .iter()
             .zip(&offers)
             .map(|(slot, offers)| {
                 let a = self.slots[*slot].as_ref().expect("asked");
-                Wish { reads: a.cells.len().min(span), offers }
+                Wish { reads: a.cells.len().min(span), together, offers }
             })
             .collect();
         // The prices a window is tried at: a size that has not run for long
@@ -504,7 +505,7 @@ impl Conductor {
             let a = self.slots[part.slot as usize].as_mut().expect("running");
             let Some(d) = part.model_drafter(a) else {
                 fixed += part.rows;
-                fixed_cells += load_of(self.span, part.from, part.rows).cells;
+                fixed_cells += window_load(self.span, part, a.tree_layout.is_some()).cells;
                 continue;
             };
             let base_id = d + 1;
@@ -581,10 +582,15 @@ impl Conductor {
                 offers
             })
             .collect();
+        let together = reads_together(self.span);
         let wishes: Vec<Wish<'_>> = asks
             .iter()
             .zip(&offers)
-            .map(|(ask, offers)| Wish { reads: self.parts[ask.index].from.min(span), offers })
+            .map(|(ask, offers)| Wish {
+                reads: self.parts[ask.index].from.min(span),
+                together,
+                offers,
+            })
             .collect();
         let step = |load: Load| {
             self.prices.trial_ms(Load { rows: load.rows + fixed, cells: load.cells + fixed_cells })
