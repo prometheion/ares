@@ -92,20 +92,6 @@ pub enum HandOver {
     Whole,
 }
 
-/// Whether a prompt read layer by layer streams the experts of the next layer that VRAM lacks
-/// ahead of their router (#304, `runtime/stream.rs`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Streams {
-    /// Where the link brings a layer's experts in no more time than a layer of the pass's rows
-    /// computes, as this machine measured both: what the engine runs.
-    #[default]
-    Measured,
-    /// Always where the store plans a stream, or never: for the tests and measurements of
-    /// either way.
-    Always,
-    Never,
-}
-
 /// The choices of a model on its devices.
 #[derive(Clone, Debug)]
 pub struct ModelOptions {
@@ -172,8 +158,6 @@ pub struct ModelOptions {
     pub roles_dir: Option<std::path::PathBuf>,
     /// How a pass read by layers is handed from one device to the next.
     pub hand_over: HandOver,
-    /// Whether a pass streams the experts of the next layer that VRAM lacks.
-    pub streams: Streams,
     /// For tests: the worker's thread comes late to the layers of a pass.
     pub worker_lag: Option<WorkerLag>,
 }
@@ -198,7 +182,6 @@ impl Default for ModelOptions {
             pass_rows: 0,
             roles_dir: None,
             hand_over: HandOver::Measured,
-            streams: Streams::Measured,
             worker_lag: None,
         }
     }

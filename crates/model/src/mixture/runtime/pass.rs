@@ -26,7 +26,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use ares_gpu::{Segment, StepRecord};
-use ares_runtime::expert_store::{ExpertStore, SlotDevice, StreamHalf};
+use ares_runtime::expert_store::{ExpertStore, SlotDevice};
 use ares_runtime::{Logits, ModelError, SequenceFault, StepContext};
 
 use super::super::feed::Feed;
@@ -40,7 +40,6 @@ use super::super::part::{
 };
 use super::device::Qwen4ExpDevice;
 use super::hand_over::{Choice, PartLoad, choose, counts_for};
-use super::stream::PassStream;
 use crate::blocks::rows;
 use crate::mixture::backend::prelude::*;
 use crate::mixture::options::HandOver;
@@ -303,31 +302,6 @@ pub(super) fn widths_to_try(own: u32, lent: u32, rows: u32) -> Vec<u32> {
     }
 }
 
-/// The layouts a pass of `rows` rows tries, in order, as (width, with the stream): each
-/// width of [`widths_to_try`] with the stream where the pass `streams` (`stream.rs`), then
-/// without it. A pass keeps the width its loan was planned for before it keeps its stream:
-/// the stream gives a compute-bound pass nothing, wider micro-batches give every pass less
-/// to route. On a loan `taken_over` from the pass before, a pass that streams tries the
-/// layouts with the stream alone: where none fits, a new loan may lend it.
-pub(super) fn layouts_to_try(
-    own: u32,
-    lent: u32,
-    rows: u32,
-    streams: bool,
-    taken_over: bool,
-) -> Vec<(u32, bool)> {
-    let mut tries = Vec::new();
-    for width in widths_to_try(own, lent, rows) {
-        if streams {
-            tries.push((width, true));
-        }
-        if !(streams && taken_over) {
-            tries.push((width, false));
-        }
-    }
-    tries
-}
-
 /// What each piece of a loan of `device` keeps for the scratch of micro-batches wider than
 /// the parts' own: the whole slots at the end of the piece's pool that the scratch's bytes
 /// take (`scratch`, per piece, as the frame laid it out when the parts were opened). The
@@ -422,22 +396,10 @@ impl<B: MixtureGpu> Flow<B> {
             ));
             loan.done = true;
         }
-        // Whether the pass streams on each device: decided once for the pass, whichever loan it
-        // takes (`stream.rs`).
-        let streams = match pass {
-            Some(key) => self.choose_streams(feed, key, far_slots),
-            None => Vec::new(),
-        };
         if let (Some(loan), Some(key)) = (current.as_mut(), pass)
             && loan.done
-            && let Some(placed) = self.place_pass_at_a_width(
-                feed,
-                key,
-                &loan.held,
-                Some(&loan.top),
-                far_slots,
-                &streams,
-            )?
+            && let Some(placed) =
+                self.place_pass_at_a_width(feed, key, &loan.held, Some(&loan.top), far_slots)?
         {
             let grouped = self.choose_hand_over(feed, key, placed.width);
             loan.lend_to(key, placed, grouped, self.pass_count.fetch_add(1, Ordering::AcqRel) + 1);
@@ -466,10 +428,11 @@ impl<B: MixtureGpu> Flow<B> {
         self.pass_go.store(0, Ordering::Release);
         let lendable: Vec<Vec<u64>> =
             (0..self.pass_sizes.len()).map(|d| feed.store.lendable_pieces(d)).collect();
-        let placed = self.place_pass_at_a_width(feed, key, &lendable, None, far_slots, &streams)?;
-        let PassPlaced { at, held, top, width } = placed.ok_or_else(|| {
-            invalid(format!("the expert slots cannot lend for a prompt of {} rows", key.rows))
-        })?;
+        let PassPlaced { at, held, top, width } = self
+            .place_pass_at_a_width(feed, key, &lendable, None, far_slots)?
+            .ok_or_else(|| {
+                invalid(format!("the expert slots cannot lend for a prompt of {} rows", key.rows))
+            })?;
         let generation = self.pass_count.fetch_add(1, Ordering::AcqRel) + 1;
         let grouped = self.choose_hand_over(feed, key, width);
         *current = Some(PassLoan {
@@ -533,10 +496,7 @@ impl<B: MixtureGpu> Flow<B> {
     /// `place_pass` at the width the model chose for the pass at load; where the slots lend
     /// less now than they did then (the tier gave slots back to other programs, #409) and
     /// cannot lend the scratch of that width beside the pass's rows, at the own rows, which
-    /// needs no scratch beside the parts' own. Where the pass `streams` and the slots cannot
-    /// lend the stream beside its rows at a width, it routes its experts at that width before
-    /// it tries a narrower one ([`layouts_to_try`]); a loan taken over from the pass before
-    /// (`before`) serves such a pass only with the stream, so that a new loan may lend it.
+    /// needs no scratch beside the parts' own.
     fn place_pass_at_a_width(
         &self,
         feed: &mut Feed<B>,
@@ -544,25 +504,9 @@ impl<B: MixtureGpu> Flow<B> {
         pieces: &[Vec<u64>],
         before: Option<&[Vec<u64>]>,
         far_slots: u32,
-        streams: &[bool],
     ) -> Result<Option<PassPlaced>, ModelError> {
-        let wanted = streams.iter().any(|s| *s);
-        let tries =
-            layouts_to_try(self.own_rows, self.pass_micro, key.rows, wanted, before.is_some());
-        for (width, stream) in tries {
-            let at = if stream { streams } else { &[] };
-            let placed = self.place_pass(feed, key, width, pieces, before, far_slots, at)?;
-            if let Some(placed) = placed {
-                if wanted
-                    && !stream
-                    && let Some(log) = &self.log
-                {
-                    log(&format!(
-                        "a pass of {} rows routes its experts: the slots cannot lend the stream \
-                         beside its rows in micro-batches of {width} now",
-                        key.rows
-                    ));
-                }
+        for width in widths_to_try(self.own_rows, self.pass_micro, key.rows) {
+            if let Some(placed) = self.place_pass(feed, key, width, pieces, before, far_slots)? {
                 return Ok(Some(placed));
             }
         }
@@ -578,8 +522,6 @@ impl<B: MixtureGpu> Flow<B> {
     /// not fit. Where the micro-batches of the pass are wider than the parts' own scratch,
     /// the loan holds their scratch as well: it takes the last slots of each pool, where the
     /// parts found it when they were opened, and the rows of the pass lie in the slots below.
-    /// On a device that `streams`, the loan holds the two halves of the stream too.
-    #[allow(clippy::too_many_arguments)]
     fn place_pass(
         &self,
         feed: &mut Feed<B>,
@@ -588,7 +530,6 @@ impl<B: MixtureGpu> Flow<B> {
         pieces: &[Vec<u64>],
         before: Option<&[Vec<u64>]>,
         far_slots: u32,
-        streams: &[bool],
     ) -> Result<Option<PassPlaced>, ModelError> {
         let (_, chunks) = shape_of(key.rows, width, self.own_rows, &key.cuts);
         let lend = before.is_none();
@@ -596,10 +537,6 @@ impl<B: MixtureGpu> Flow<B> {
         let mut free: Vec<Vec<u64>> = Vec::with_capacity(self.pass_sizes.len());
         let mut tops: Vec<Vec<u64>> = Vec::with_capacity(self.pass_sizes.len());
         for (device, sizes) in self.pass_sizes.iter().enumerate() {
-            let sizes = match streams.get(device) {
-                Some(true) => *sizes,
-                _ => sizes.without_stream(),
-            };
             // Only a pass whose micro-batches are wider than the own rows takes the scratch;
             // a loan that is taken over keeps what it holds for it, and serves a pass that
             // takes the scratch only where it holds it as a new loan would.
@@ -621,7 +558,7 @@ impl<B: MixtureGpu> Flow<B> {
                 .enumerate()
                 .map(|(k, bytes)| bytes.saturating_sub(top.get(k).copied().unwrap_or(0)))
                 .collect();
-            match PassLayout::new(&sizes, &chunks, &left, far_slots) {
+            match PassLayout::new(sizes, &chunks, &left, far_slots) {
                 Some(layout) => {
                     layouts.push(layout);
                     free.push(left);
@@ -637,15 +574,6 @@ impl<B: MixtureGpu> Flow<B> {
             let top = &tops[device];
             // What the loan of the pass before holds, which this pass is laid out in.
             let taken = pieces[device].clone();
-            // A pass given up while paused (a pause ends its step behind its kernels) may have
-            // left its stream's uploads of the next layers on their way into the loan, and this
-            // pass's rows lie where its halves lay: they land first. A new loan waits for them
-            // in `lend_pieces`.
-            while !lend && feed.store.streaming(device) {
-                self.check(started, "the stream of the pass before landed in its loan")?;
-                feed.store.poll().map_err(|e| invalid(e.to_string()))?;
-                std::hint::spin_loop();
-            }
             let asked: Vec<u64> = (0..pieces[device].len())
                 .map(|k| {
                     layout.held.get(k).copied().unwrap_or(0) + top.get(k).copied().unwrap_or(0)
@@ -673,9 +601,6 @@ impl<B: MixtureGpu> Flow<B> {
             let loans = feed.store.scratch_loans(device).unwrap_or_default();
             let starts = PassLayout::starts(&free[device]);
             let mut map = Vec::with_capacity(loans.len());
-            // Per piece the layout holds: where it starts in the layout, its pool and where in
-            // the pool its loan starts.
-            let mut homes = Vec::with_capacity(loans.len());
             let mut loans = loans.iter();
             let lent = if lend { &asked } else { &taken };
             for (k, bytes) in lent.iter().enumerate() {
@@ -688,26 +613,10 @@ impl<B: MixtureGpu> Flow<B> {
                     continue;
                 }
                 let (base, _) = feed.store.device(device).pool(loan.pool);
-                let first = u64::from(loan.first) * loan.stride;
-                map.push((starts[k], base.offset(first)));
-                homes.push((starts[k], loan.pool, first));
+                map.push((starts[k], base.offset(u64::from(loan.first) * loan.stride)));
             }
             let pieces = super::Pieces(map);
-            let mut at = layout.place(|offset| pieces.address(offset));
-            // The halves of the stream, as the store names them: a pool and a byte of it.
-            let plan = feed.store.stream_plan(device);
-            if let (Some(offsets), Some((slots, _))) = (layout.stream, plan) {
-                let half = |offset: u64| {
-                    let home = homes.iter().rposition(|(start, _, _)| *start <= offset)?;
-                    let (start, pool, first) = homes[home];
-                    Some(StreamHalf { pool, at: first + (offset - start), slots })
-                };
-                at.stream = match [half(offsets[0]), half(offsets[1])] {
-                    [Some(a), Some(b)] => Some([a, b]),
-                    _ => return Err(invalid("a half of a pass's stream without its loan")),
-                };
-            }
-            placed.push(at);
+            placed.push(layout.place(|offset| pieces.address(offset)));
             // A loan that was taken over keeps what it holds; the next pass is laid out in
             // that.
             held.push(if lend { asked } else { taken });
@@ -738,15 +647,13 @@ impl<B: MixtureGpu> Flow<B> {
     /// transit slots the layer before leaves free, while its micro-batches run. They count as a
     /// prediction's that names each for the rows that pick an expert of the layer on average
     /// (a row picks `top_k` of them), whose class of guesses (`transit.rs`) the layer's record
-    /// then counts as named or not. What the pass's stream brought (`streamed`, by expert, 0
-    /// where it did not) is guessed no more.
+    /// then counts as named or not.
     pub(super) fn guess_layer(
         &self,
         index: usize,
         layer: usize,
         rows: u32,
         routing: &Routing,
-        streamed: Option<&[u64]>,
     ) -> Result<(), ModelError> {
         let mut feed = self.lock_feed();
         let at = feed.layout().store_layer(index, layer);
@@ -754,9 +661,7 @@ impl<B: MixtureGpu> Flow<B> {
             return Ok(());
         }
         let n = feed.layout().shapes[at].n_experts;
-        let streamed =
-            |e: &u32| streamed.is_some_and(|t| t.get(*e as usize).is_some_and(|a| *a != 0));
-        let owned = |e: &u32| routing.owns(layer, *e) && !streamed(e);
+        let owned = |e: &u32| routing.owns(layer, *e);
         let experts: Vec<u32> = (0..n).filter(owned).collect();
         let each = (u64::from(rows) * u64::from(self.top_k) / u64::from(n.max(1))).max(1);
         let named = vec![u32::try_from(each).unwrap_or(u32::MAX); experts.len()];
@@ -1010,8 +915,6 @@ pub(super) struct PassRun<B: MixtureGpu = Cuda> {
     done: bool,
     /// The layer of the part whose experts the pass has guessed last.
     guessed: Option<usize>,
-    /// The stream of the experts VRAM lacks, where the pass streams (`stream.rs`).
-    stream: Option<PassStream<B>>,
 }
 
 impl<B: MixtureGpu> PassRun<B> {
@@ -1334,26 +1237,8 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                 model_layers,
             );
             step.share.fetch_max(at, Ordering::Relaxed);
-            let visits = run.groups.len() * n_layers;
             while run.layer < n_layers {
                 let i = run.layer;
-                // A pass that streams: the experts VRAM lacks of the next layer go up while this
-                // one computes (and this one's, at the pass's start), each behind the kernels
-                // that read its half last (`stream.rs`).
-                let visit = run.group * n_layers + i;
-                if let Some(stream) = &mut run.stream {
-                    let first = self.part.layer_range().start;
-                    let layer_of = |v: usize| first + v % n_layers;
-                    let mut feed = self.flow.lock_feed();
-                    stream.stream_to(
-                        &mut feed,
-                        self.index,
-                        visit + 1,
-                        visits,
-                        layer_of,
-                        &self.routing,
-                    )?;
-                }
                 // A layer that this call runs from its first micro-batch to its experts' end
                 // is timed (one that a pause cut in two is not).
                 let layer_began = (run.next == group.micro.start).then(Instant::now);
@@ -1444,11 +1329,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                     if run.next == group.micro.start + ahead && run.guessed != Some(i) {
                         run.guessed = Some(i);
                         let layer = self.part.layer_range().start + i;
-                        // What the stream brought is guessed no more.
-                        let streamed = run.stream.as_ref().and_then(|s| s.of(visit));
-                        let streamed = streamed.map(|(_, table)| table);
-                        let (index, rows) = (self.index, group.rows);
-                        self.flow.guess_layer(index, layer, rows, &self.routing, streamed)?;
+                        self.flow.guess_layer(self.index, layer, group.rows, &self.routing)?;
                     }
                     // How far the pass has got, for the progress of its prompt: what this part
                     // has seen done, the layers of the parts before for the micro-batches it
@@ -1502,15 +1383,10 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
                     group.rows,
                     &self.routing,
                     &run.picks,
-                    run.stream.as_ref().and_then(|s| s.of(visit)),
                 )?;
-                if let Some(stream) = &mut run.stream {
-                    stream.read_by(visit, env.stream)?;
-                }
                 self.flow.pump()?;
-                // Every placement measures its layers: the choice of a pass's hand-over (by
-                // layers) and of its stream rest on it.
                 if let Some(began) = layer_began
+                    && self.by_layers
                     && counts_for(group.rows, run.chunk)
                 {
                     let whole = run.groups.len() == 1;
@@ -1656,10 +1532,6 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         let stream = step.stream;
         let micro = micro_batches_at(key.rows, width, self.flow.own_rows, &key.cuts);
         let groups = groups_of(&at, &micro, grouped && self.by_layers && self.devices > 1)?;
-        let streamed = match at.stream {
-            Some(halves) => Some(PassStream::new(self.part.device(), halves)?),
-            None => None,
-        };
         self.part.pass_open(
             stream,
             &self.inputs.segments,
@@ -1790,15 +1662,13 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             ended: false,
             done: false,
             guessed: None,
-            stream: streamed,
         })
     }
 }
 
 /// The routed experts of layer `layer` of `part` (the `index`-th) for all rows of a pass,
 /// whose picks reach the host in `picks`: [`Misses`] over the rows, serving the store until
-/// they are computed, the first round reading what the pass `streamed` (its uploads' event and
-/// the experts' addresses) where it lies. Returns what the layer found and waited for.
+/// they are computed. Returns what the layer found and waited for.
 #[allow(clippy::too_many_arguments)]
 fn pass_experts<B: MixtureGpu>(
     part: &mut Part<B>,
@@ -1810,16 +1680,11 @@ fn pass_experts<B: MixtureGpu>(
     rows: u32,
     routing: &Routing,
     picks: &Arc<SpanPicks<B>>,
-    streamed: Option<(&B::Event, &[u64])>,
 ) -> Result<WideStats, ModelError> {
     // A worker computes its experts of the picks the mixer's router made.
     let relay = routing.mixer.is_some();
     if let Some(lag) = flow.worker_lag.filter(|_| relay) {
         flow.hold_worker(lag, layer, part.n_layers(), picks)?;
-    }
-    // The rounds that read what the pass streamed wait for its uploads, and for no later ones.
-    if let Some((arrived, _)) = streamed {
-        env.stream.wait_event(arrived)?;
     }
     let misses = {
         let feed = flow.lock_feed();
@@ -1835,7 +1700,6 @@ fn pass_experts<B: MixtureGpu>(
             picks.clone(),
             relay,
             &owned,
-            streamed.map(|(_, table)| table),
         )?
     };
     let mut turns = [Turn { part, index, env, routing, pass: true }];
@@ -1900,28 +1764,6 @@ mod tests {
         assert_eq!(widths_to_try(512, 512, 20000), vec![512]);
     }
 
-    /// A pass that streams keeps its width before its stream: where the slots cannot lend the
-    /// stream beside the lent width, it routes at that width, and only then tries the own rows
-    /// (with the stream first again). A pass that routes tries the widths alone. On the loan of
-    /// the pass before, a pass that streams tries only the layouts with the stream: where none
-    /// fits, it takes a new loan, which may lend the stream, before it routes.
-    #[test]
-    fn a_streaming_pass_gives_up_its_stream_before_its_width() {
-        assert_eq!(
-            layouts_to_try(512, 8192, 20000, true, false),
-            vec![(8192, true), (8192, false), (512, true), (512, false)]
-        );
-        assert_eq!(
-            layouts_to_try(512, 8192, 20000, false, false),
-            vec![(8192, false), (512, false)]
-        );
-        assert_eq!(layouts_to_try(512, 8192, 600, true, false), vec![(512, true), (512, false)]);
-        assert_eq!(layouts_to_try(512, 512, 20000, false, false), vec![(512, false)]);
-        assert_eq!(layouts_to_try(512, 8192, 20000, true, true), vec![(8192, true), (512, true)]);
-        assert_eq!(layouts_to_try(512, 512, 20000, true, true), vec![(512, true)]);
-        assert_eq!(layouts_to_try(512, 512, 20000, false, true), vec![(512, false)]);
-    }
-
     #[test]
     fn a_pass_spans_the_most_rows_that_fit() {
         assert_eq!(pass_span(512, 32768, |rows| rows <= 40000), 32768);
@@ -1950,7 +1792,7 @@ mod tests {
                 chunk
             })
             .collect();
-        PassAt { chunks, hidden: ares_gpu::DevicePtr::NULL, far_stage: None, stream: None }
+        PassAt { chunks, hidden: ares_gpu::DevicePtr::NULL, far_stage: None }
     }
 
     #[test]

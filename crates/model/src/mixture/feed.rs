@@ -848,28 +848,6 @@ impl<B: MixtureGpu> Feed<B> {
         self.firsts[index]..end
     }
 
-    /// The layers of the model whose experts part `index` computes: its range of layers, or
-    /// every layer where the devices share every layer.
-    pub(super) fn computed_layers(&self, index: usize) -> std::ops::Range<usize> {
-        match self.layout.per_layer > 1 {
-            true => 0..self.layout.model_layers().len() / self.layout.per_layer,
-            false => self.part_layers(index),
-        }
-    }
-
-    /// The experts of `layer` of the model that part `index` computes (all where it holds the
-    /// layer alone) and VRAM neither holds nor has on its way: what a pass's stream brings of
-    /// the layer (`runtime/stream.rs`).
-    pub(super) fn lacking(&self, index: usize, layer: usize) -> usize {
-        let at = self.layout.store_layer(index, layer);
-        let n = self.layout.shapes[at].n_experts as usize;
-        let owners = self.owners.as_ref().filter(|_| self.layout.per_layer > 1);
-        (0..n as u32)
-            .filter(|e| owners.is_none_or(|o| usize::from(o[layer * n + *e as usize]) == index))
-            .filter(|e| !self.store.in_vram(at, *e) && !self.store.vram_loading(at, *e))
-            .count()
-    }
-
     /// The layers of every part whose route records the store has.
     pub(super) fn followed(&self) -> &[usize] {
         &self.followed

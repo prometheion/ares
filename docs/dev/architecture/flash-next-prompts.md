@@ -387,43 +387,6 @@ every other request waiting for seconds.
 - *Guesses.* A pass guesses a layer's experts once its first micro-batches are on their way (as many
   as the ring sends ahead; "Guesses in wide steps and passes" in [`experts.md`](experts.md)); it
   does not run the wide step's next-layer router.
-- *The stream* (#304, `runtime/stream.rs`, `expert_store/stream.rs`). A pass of a thousand rows
-  and more picks nearly every expert of a layer, so it need not wait for the router to know which
-  ones VRAM lacks. Where the link brings them in no more time than a layer of the pass's rows
-  computes, as this machine measured both (the link by the device's clock, a probe of copies from
-  page-locked RAM at the load until the device has timed a stream's own uploads between two
-  events, against the stage costs of the passes before; logged at the load, "the link of CUDA0:
-  an expert of 1.13 MiB goes up ... in 45 us", and per pass and device, "a pass of 4096 rows on
-  device 0 streams its experts ahead of their routers: ..."; the store's host-timed uploads
-  ranged from 0 to 5 ms an expert on one load), the pass streams: its loan holds two halves of a
-  whole layer's experts beside its rows (`PassLayout::stream`, sized in the store's plan beside
-  transit, `StoreConfig::stream_slots`; the loan takes slots of every layer, so VRAM lacks more of
-  a layer while a pass runs than at the load, and the choice counts that share; the passes are
-  planned without the halves, and one whose loan has no room for them beside its rows routes at
-  its width: it gives up the stream before the lent micro-batches),
-  and at the start of each layer the experts of the next layer that
-  VRAM lacks and RAM holds go up into one half, the hottest first, while the layer computes from
-  the other. The device orders it, not the host: the uploads into a half wait for an event behind
-  the last rounds that read it, and a layer's first round waits for the event behind its uploads
-  and finds the streamed experts in its table. A streamed layer has no CPU share and guesses
-  nothing it streamed; what the stream did not bring (only in the file, beyond the half) comes
-  through transit after the record as before. Until both are measured (the first pass after a
-  load) and where the link is the slower, a pass routes its experts. A paused pass's step ends
-  behind its kernels, not behind the uploads of its next layers: a pass given up while paused
-  leaves them on their way into its loan, and a pass that takes the loan over waits until the store
-  has seen them land (`ExpertStore::streaming`) before its rows go where the halves lay. Lent with
-  the pass, the halves take no slot from decode (a permanent transit of a whole layer cost 80 slots
-  of VRAM); while a pass streams they hold 2 x 256 slots beside its rows (660 MiB on the 35B's
-  IQ3_XXS file), whose experts the first steps after the pass miss until they are back: the 16
-  tokens after a streamed prompt of 4K to 32K tokens came 13 to 23 % slower on an RTX 4070 and at
-  half to two thirds of the rate on an RTX 3060. What the stream gains is in agent turns: a turn's
-  pass of about 1500 rows computes a layer in milliseconds, and the router's wait for what VRAM
-  lacks was a large part of it (on the 35B a turn's prompt read 1037 to 1471 new tokens a second
-  with the stream, 716 to 1011 without it); a long prompt's layers compute for 170 to 350 ms, and
-  it takes the same time either way ("The stream against no stream" in
-  [`qwen4-35b.md`](../experiments/qwen4-35b.md)).
-  `ModelOptions::streams` forces either way for tests and measurements
-  (`a_pass_that_streams_what_vram_lacks_answers_as_one_that_routes`).
 - *The inbox by the cores.* A micro-batch's inbox (record, plan, hands), its n-gram rows and its
   embeddings go up by a copy kernel (`ares_copy_bytes`) that reads the ring's buffer, mapped for the
   device. A copy on the link's copy engine queued behind every upload enqueued before it on another

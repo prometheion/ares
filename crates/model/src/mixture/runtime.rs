@@ -66,7 +66,6 @@ mod near;
 mod parts;
 mod pass;
 mod plan;
-mod stream;
 
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::away::AwayReport;

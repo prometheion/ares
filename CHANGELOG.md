@@ -38,7 +38,6 @@ the release's notes.
 - Missed experts read in RAM by the card where the load measures it faster (#243)
 - QSA's sparse attention selection after Strata's (#298)
 - Conversations past the context cut after a few counts (#463)
-- Long prompts stream experts ahead of their router, with a RAM copy of every expert that fits (#0)
 - Prompts beside replies in larger steps, sized by a price of their own, and draft trees priced by the cells they read (#499)
 - Cold prompts of a mixture on CUDA 3.5 % slower, the price of the repeatable expert sums under Bug fixes (#494)
 

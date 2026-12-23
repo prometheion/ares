@@ -398,66 +398,6 @@ fn upload_time<B: MixtureGpu>(
     Ok(best)
 }
 
-/// Seconds a byte takes from page-locked RAM to `device`, uploaded in copies of `bytes`: the
-/// fastest of [`ROUNDS`] rounds of four copies, each copy of bytes no copy read before, so that
-/// no cache of the device serves them (other work on the link makes a round slower, never
-/// faster). The price of a pass's stream (`stream.rs`) until the device has timed its own
-/// uploads. Takes `4 * ROUNDS * bytes` of page-locked RAM and `bytes` of VRAM for a moment.
-pub(super) fn link_price<B: MixtureGpu>(
-    device: &B::Device,
-    bytes: u64,
-) -> Result<f64, ares_gpu::Error> {
-    let len = bytes.max(4096) as usize;
-    let copies = 4 * ROUNDS as usize;
-    let host = B::PinnedBuffer::new(device, copies * len)?;
-    let target = B::DeviceBuffer::new(device, len as u64)?;
-    let stream = B::Stream::new(device)?;
-    let mut best = f64::MAX;
-    for round in 0..ROUNDS as usize {
-        let (start, stop) = (B::Event::timed(device)?, B::Event::timed(device)?);
-        start.record(&stream)?;
-        for k in 0..4 {
-            // SAFETY: the host buffer holds `copies` times `len` bytes, the target `len`; both
-            // outlive the copies, which have run when `stop` is waited for.
-            unsafe {
-                stream.copy_from_host(
-                    target.ptr(),
-                    host.as_ptr().add((round * 4 + k) * len),
-                    len,
-                )?
-            };
-        }
-        stop.record(&stream)?;
-        stop.synchronize()?;
-        best = best.min(f64::from(stop.elapsed_ms_since(&start)?) / 1e3 / 4.0);
-    }
-    Ok(best / len as f64)
-}
-
-/// The page-locked bytes [`link_price`] takes for a moment for copies of `bytes`.
-pub(super) fn link_price_bytes(bytes: u64) -> u64 {
-    4 * u64::from(ROUNDS) * bytes.max(4096)
-}
-
-/// The load's line of the link of device `name`: what an expert of `stride` bytes takes at the
-/// price [`link_price`] measured, or why there is none.
-pub(super) fn link_line(name: &str, stride: u64, measured: &Result<f64, String>) -> String {
-    match measured {
-        Ok(per_byte) => format!(
-            "the link of {name}: an expert of {:.2} MiB goes up from page-locked RAM in {:.0} us \
-             ({:.1} GB/s, measured at the load): what a pass's stream is priced at until its own \
-             uploads are timed",
-            stride as f64 / (1 << 20) as f64,
-            per_byte * stride as f64 * 1e6,
-            1e-9 / per_byte,
-        ),
-        Err(e) => format!(
-            "the link of {name}: not measured ({e}); passes route their experts until a stream \
-             is timed"
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,28 +415,6 @@ mod tests {
             long: 32816,
             layer_bytes: 73_728,
             took: Duration::ZERO,
-        }
-    }
-
-    #[test]
-    fn the_line_of_a_link_says_what_an_expert_takes_in_one_sentence() {
-        // 1.5 MiB at 25 GB/s: 63 us.
-        let line = link_line("CUDA0", 3 << 19, &Ok(4e-11));
-        assert!(
-            line.starts_with(
-                "the link of CUDA0: an expert of 1.50 MiB goes up from page-locked RAM in 63 us \
-                 (25.0 GB/s, measured at the load)"
-            ),
-            "{line}"
-        );
-        let line = link_line("Vulkan1", 1 << 20, &Err("no memory".into()));
-        assert_eq!(
-            line,
-            "the link of Vulkan1: not measured (no memory); passes route their experts until a \
-             stream is timed"
-        );
-        for line in [link_line("CUDA0", 1 << 20, &Ok(4e-11)), line] {
-            assert!(!line.contains("  "), "a run of spaces in {line:?}");
         }
     }
 

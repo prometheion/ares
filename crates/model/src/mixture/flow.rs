@@ -30,7 +30,7 @@ use super::feed::Feed;
 use super::invalid;
 use super::misses::{Misses, Progress, SpanPicks, WideStats};
 use super::ngram::NgramFeed;
-use super::options::{HandOver, Streams, WorkerLag};
+use super::options::{HandOver, WorkerLag};
 use super::part::{HostFlags, Part, PassSizes, Pieces, StepEnv};
 use super::placement::Placement;
 use super::runtime::{Choice, PassKey, PassLoan, StageCost};
@@ -190,8 +190,6 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     pub(super) by_layers: bool,
     pub(super) hand_over: HandOver,
     pub(super) pass_choice: Mutex<Option<Choice>>,
-    /// Whether a pass streams the experts the devices lack (`runtime/stream.rs`).
-    pub(super) streams: Streams,
     /// How a test holds the worker's thread back in a pass.
     pub(super) worker_lag: Option<WorkerLag>,
     /// For tests with [`WorkerLag::LayersAwaitAsk`]: the last part has reached its hold.
@@ -368,7 +366,6 @@ impl<B: MixtureGpu> Flow<B> {
             by_layers: false,
             hand_over: HandOver::Measured,
             pass_choice: Mutex::new(None),
-            streams: Streams::Measured,
             worker_lag: None,
             layers_lag_at: AtomicBool::new(false),
             far: FarPools::default(),

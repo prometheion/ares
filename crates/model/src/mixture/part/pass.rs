@@ -38,7 +38,6 @@ use std::ops::Range;
 
 use ares_gpu::{DevicePtr, ExpertShape, PrefillPath};
 use ares_runtime::ModelError;
-use ares_runtime::expert_store::StreamHalf;
 
 use super::{Part, Pending, Phase, Role, StepEnv, StepPlan, invalid, wide};
 use crate::mixture::backend::prelude::*;
@@ -220,9 +219,6 @@ pub struct PassSizes {
     /// The bytes of one layer's converted entry of a page beyond VRAM on the part, 0 when
     /// none is (`blocks/far.rs`): the copy of a layer's far slots takes this per slot.
     far_entry: u64,
-    /// The bytes of a half of the stream of the experts of the next layer that VRAM lacks
-    /// (`expert_store/stream.rs` of `ares-runtime`), 0 for a pass that does not stream.
-    stream: u64,
 }
 
 /// Where the routed experts' sums of a chunk's rows lie ([`Part::pass_sums`]).
@@ -257,7 +253,6 @@ impl PassSizes {
                 down_ty: ares_core::GgmlType::Q2_0,
             },
             far_entry: 0,
-            stream: 0,
         }
     }
 
@@ -265,22 +260,6 @@ impl PassSizes {
     /// in host memory, `entry` bytes per page and layer ([`crate::blocks::far::FarPool`]).
     pub(crate) fn with_far(self, entry: u64) -> Self {
         Self { far_entry: entry, ..self }
-    }
-
-    /// The sizes of a part whose passes stream the experts its device lacks into two halves of
-    /// `half` bytes each (`ExpertStore::stream_plan`).
-    pub(crate) fn with_stream(self, half: u64) -> Self {
-        Self { stream: half, ..self }
-    }
-
-    /// The sizes of a pass that does not stream.
-    pub(crate) fn without_stream(self) -> Self {
-        Self { stream: 0, ..self }
-    }
-
-    /// The bytes of a half of the stream, 0 for a pass that does not stream.
-    pub(crate) fn stream_half(&self) -> u64 {
-        self.stream
     }
 
     /// The bytes of the buffers of a chunk of `rows` rows: the residual streams, the output
@@ -318,8 +297,6 @@ pub struct PassLayout {
     hidden: u64,
     /// The copy of one layer's far slots: its offset and its slots.
     far_stage: Option<(u64, u32)>,
-    /// The two halves of the stream, by their offsets ([`PassSizes::with_stream`]).
-    pub stream: Option<[u64; 2]>,
     /// The bytes each piece holds, without the pieces it does not reach.
     pub held: Vec<u64>,
 }
@@ -330,16 +307,12 @@ impl PassLayout {
     /// buffer is cut by the end of a piece, each starts at a multiple of 256 bytes. Empty
     /// `pieces`: one piece as large as it needs. `None` when the buffers do not fit. With
     /// `far_slots` on a part whose K and V lie partly in host memory, the copy of a layer's
-    /// first `far_slots` far slots comes first (in the first piece, the largest pool's). The
-    /// two halves of the stream of a part that streams follow it, each in one piece.
+    /// first `far_slots` far slots comes first (in the first piece, the largest pool's).
     pub fn new(sizes: &PassSizes, rows: &[u32], pieces: &[u64], far_slots: u32) -> Option<Self> {
         let stage = sizes.far_entry * u64::from(far_slots);
-        let mut buffers: Vec<u64> = Vec::with_capacity(rows.len() * BUFFERS + 4);
+        let mut buffers: Vec<u64> = Vec::with_capacity(rows.len() * BUFFERS + 2);
         if stage > 0 {
             buffers.push(stage);
-        }
-        if sizes.stream > 0 {
-            buffers.extend([sizes.stream; 2]);
         }
         buffers.extend(rows.iter().flat_map(|r| sizes.chunk(*r)));
         buffers.push(sizes.hidden(rows.iter().copied().max().unwrap_or(0)));
@@ -348,13 +321,8 @@ impl PassLayout {
             true => (Some((offsets[0], far_slots)), &offsets[1..]),
             false => (None, &offsets[..]),
         };
-        let (stream, offsets) = match sizes.stream > 0 {
-            true => (Some([offsets[0], offsets[1]]), &offsets[2..]),
-            false => (None, offsets),
-        };
         let chunks = offsets.as_chunks::<BUFFERS>().0.to_vec();
-        let hidden = *offsets.last()?;
-        Some(Self { chunks, rows: rows.to_vec(), hidden, far_stage, stream, held })
+        Some(Self { chunks, rows: rows.to_vec(), hidden: *offsets.last()?, far_stage, held })
     }
 
     /// Where the pieces start in the layout: piece `k` where the pieces before it end, as
@@ -395,7 +363,7 @@ impl PassLayout {
             })
             .collect();
         let far_stage = self.far_stage.map(|(at, slots)| (address(at), slots));
-        PassAt { chunks, hidden: address(self.hidden), far_stage, stream: None }
+        PassAt { chunks, hidden: address(self.hidden), far_stage }
     }
 }
 
@@ -455,9 +423,6 @@ pub struct PassAt {
     pub hidden: DevicePtr,
     /// The copy of one layer's far slots, and its slots ([`Part::pass_stage`]).
     pub far_stage: Option<(DevicePtr, u32)>,
-    /// Where the two halves of the stream lie, for a pass that streams the experts of the next
-    /// layer that VRAM lacks (`expert_store/stream.rs` of `ares-runtime`).
-    pub stream: Option<[StreamHalf; 2]>,
 }
 
 /// The attention plan of a micro-batch, made when the pass starts.
@@ -506,12 +471,6 @@ pub(super) struct State<B: MixtureGpu = Cuda> {
 }
 
 impl<B: MixtureGpu> Part<B> {
-    /// Whether the running pass streams the experts of the next layer that VRAM lacks: its
-    /// layers have no CPU share ([`Part::cpu_takes_part`]).
-    pub(super) fn pass_streams(&self) -> bool {
-        self.pass.as_ref().is_some_and(|pass| pass.at.stream.is_some())
-    }
-
     /// Whether the part can read prompts layer by layer: its own scratch takes steps wider
     /// than the decode kernels, so a micro-batch runs on the many-row kernels.
     pub fn takes_passes(&self) -> bool {
@@ -1383,7 +1342,6 @@ mod tests {
                 down_ty: ares_core::GgmlType::Q2_0,
             },
             far_entry: 0,
-            stream: 0,
         };
         let chunks = [1024, 512];
         let plain = PassLayout::new(&sizes, &chunks, &[], 100).unwrap();
@@ -1399,44 +1357,5 @@ mod tests {
         assert!(PassLayout::new(&far, &chunks, &pieces, 100).is_some());
         assert!(PassLayout::new(&far, &chunks, &[(99 << 20), 1 << 40], 100).is_some());
         assert!(PassLayout::new(&far, &chunks, &[(99 << 20)], 100).is_none());
-    }
-
-    /// The two halves of a pass's stream (#304) follow the copy of the far slots, each in one
-    /// piece, and the chunks come after them; a pass without the stream lays out nothing for
-    /// it.
-    #[test]
-    fn the_halves_of_the_stream_follow_the_far_copy_each_in_one_piece() {
-        let sizes = PassSizes {
-            streams: true,
-            wide: 4 * 1024,
-            n: 1024,
-            hc: 4,
-            shape: ExpertShape {
-                n_embd: 1024,
-                n_ff: 512,
-                n_experts: 64,
-                top_k: 8,
-                gate_ty: ares_core::GgmlType::IQ2_S,
-                down_ty: ares_core::GgmlType::Q2_0,
-            },
-            far_entry: 1 << 20,
-            stream: 0,
-        };
-        let chunks = [1024, 512];
-        let plain = PassLayout::new(&sizes, &chunks, &[], 2).unwrap();
-        assert_eq!(plain.stream, None);
-        let half = 3 << 20;
-        let streamed = sizes.with_stream(half);
-        let with = PassLayout::new(&streamed, &chunks, &[], 2).unwrap();
-        assert_eq!(with.far_stage, Some((0, 2)));
-        assert_eq!(with.stream, Some([2 << 20, 5 << 20]));
-        assert_eq!(with.chunks[0][0], 8 << 20, "the chunks after the halves");
-        assert_eq!(with.hidden - plain.hidden, 2 * half);
-        assert_eq!(PassLayout::new(&streamed.without_stream(), &chunks, &[], 2), Some(plain));
-        // In pieces: a half is not cut by the end of a piece.
-        let pieces = [(2 << 20) + half + (1 << 20), 1 << 40];
-        let cut = PassLayout::new(&streamed, &chunks, &pieces, 2).unwrap();
-        let second = PassLayout::starts(&pieces)[1];
-        assert_eq!(cut.stream, Some([2 << 20, second]));
     }
 }

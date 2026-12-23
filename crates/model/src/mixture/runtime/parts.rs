@@ -32,7 +32,7 @@ use super::super::placement::PartPlan;
 use super::super::prune::PruneMask;
 use super::super::resume::Resume;
 use super::device::Qwen4ExpDevice;
-use super::{Qwen4Exp, near, pass, widest_rows};
+use super::{Qwen4Exp, pass, widest_rows};
 use crate::blocks::far::{FarPool, FarPools, FarTotals};
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::away::{Away, AwayReport, DraftHead};
@@ -555,7 +555,6 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         let devices: Vec<B::Device> = build.devices.iter().flatten().cloned().collect();
         // Before the tier is page-locked: the probe's memory is booked under the same limit.
         let prices = price_in_ram::<B>(&devices, layout, self.opts.in_ram, serve, Some(ram))?;
-        let links = self.link_prices(&plan, &devices, ram)?;
         let tier = HostRegion::elastic(
             plan.ram_bytes(),
             ram_start as usize,
@@ -568,14 +567,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             .then(|| cpu_pool(self.opts.cpu_workers, 1 + n).map(|pool| (pool, serve)))
             .transpose()?;
         let mut store = build_store(plan, layout, map, reader, slots, tier, cpu)?;
-        let mut lines = decide_in_ram(&mut store, &devices, layout, self.opts.in_ram, &prices)?;
-        for (d, link) in links.into_iter().enumerate() {
-            let Some((per_byte, line)) = link else { continue };
-            if let Some(per_byte) = per_byte {
-                store.set_link_price(d, per_byte);
-            }
-            lines.push(line);
-        }
+        let lines = decide_in_ram(&mut store, &devices, layout, self.opts.in_ram, &prices)?;
         if let Some(log) = &self.log {
             for line in &lines {
                 log(line);
@@ -700,7 +692,6 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             worker_lag: self.opts.worker_lag,
             by_layers: self.placement.tensor.is_none(),
             hand_over: self.opts.hand_over,
-            streams: self.opts.streams,
             ..Flow::new(feed, ngram, n, self.opts.stall, o.own_rows(), used, ram.clone())
         };
         flow.pass_micro = build.pass_micro.max(o.own_rows());
@@ -722,40 +713,6 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         });
         build.flow = Some(flow);
         Ok(())
-    }
-
-    /// Per device, where a pass may stream the experts it lacks (`runtime/stream.rs`), what a
-    /// byte takes over its link from page-locked RAM, measured now ([`near::link_price`], its
-    /// memory booked under the limit for a moment), with a line for the log: the price of the
-    /// stream until the device has timed its own uploads. `None` for a device that does not
-    /// stream; a failed measurement leaves the link unmeasured, and passes route until a
-    /// stream is timed.
-    #[allow(clippy::type_complexity)]
-    fn link_prices(
-        &self,
-        plan: &StorePlan,
-        devices: &[B::Device],
-        ram: &PinnedRam,
-    ) -> Result<Vec<Option<(Option<f64>, String)>>, ModelError> {
-        let mut links = Vec::with_capacity(devices.len());
-        for (d, device) in devices.iter().enumerate() {
-            let Some((_, stride)) = plan.stream_plan(d).filter(|_| self.reads_layer_by_layer())
-            else {
-                links.push(None);
-                continue;
-            };
-            let what = "the probe of the link a pass streams over";
-            let measured =
-                ram.book_for_a_moment(near::link_price_bytes(stride), what).and_then(|booked| {
-                    let price = near::link_price::<B>(device, stride).map_err(|e| e.to_string());
-                    drop(booked);
-                    price
-                });
-            let name = format!("{}{}", B::NAME, device.ordinal());
-            let line = near::link_line(&name, stride, &measured);
-            links.push(Some((measured.ok(), line)));
-        }
-        Ok(links)
     }
 
     /// What the expert slots of `store` lend: the rows of the widest step a
@@ -805,29 +762,9 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             .map(|far| far.lock().unwrap_or_else(|e| e.into_inner()).slots())
             .max()
             .unwrap_or(0);
-        // A pass's loan holds the two halves of the stream of the experts the device lacks
-        // (`runtime/stream.rs`), as the store's plan sizes them, where a pass of more than the
-        // own rows fits beside them; where none would, passes do not stream. The passes are
-        // planned without them (their rows, their micro-batches' width and the loan kept for
-        // them): the stream takes no rows from a pass, and a pass whose loan has no room for
-        // the halves beside its rows routes its experts (with the halves planned in, the lent
-        // micro-batches of #409 no longer fitted beside a pass of the most rows).
-        let stream_half =
-            |d: usize| store.stream_plan(d).map_or(0, |(slots, stride)| u64::from(slots) * stride);
         build.pass_sizes = (0..n)
-            .map(|d| {
-                let sizes = PassSizes::of(c, self.placement.part(c, d).role);
-                sizes.with_far(far_entry(d)).with_stream(stream_half(d))
-            })
+            .map(|d| PassSizes::of(c, self.placement.part(c, d).role).with_far(far_entry(d)))
             .collect();
-        if build.pass_sizes.iter().any(|s| s.stream_half() > 0)
-            && !pass::pass_fits(&build.pass_sizes, &build.lendable, own, own, own + 1, far_slots)
-        {
-            for sizes in &mut build.pass_sizes {
-                *sizes = sizes.without_stream();
-            }
-        }
-        let planned: Vec<PassSizes> = build.pass_sizes.iter().map(|s| s.without_stream()).collect();
         // The scratch of a step wider than the own rows, as each device's slots lend it: what
         // the loan of a pass keeps at the end of each piece when its micro-batches are wider
         // than the own rows (#409), and what is left of each piece for the rows of the pass.
@@ -849,7 +786,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         }
         let mut pass_rows = match self.reads_layer_by_layer() {
             true => pass::pass_span(own, self.opts.pass_rows, |rows| {
-                pass::pass_fits(&planned, &build.lendable, own, own, rows, far_slots)
+                pass::pass_fits(&build.pass_sizes, &build.lendable, own, own, rows, far_slots)
             }),
             false => 0,
         };
@@ -865,7 +802,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
                 let fits_span = |span: u32| {
                     let width = pass::micro_width(own, rows, span);
                     let pieces = if width > own { &free } else { &build.lendable };
-                    pass::pass_fits(&planned, pieces, width, own, span, far_slots)
+                    pass::pass_fits(&build.pass_sizes, pieces, width, own, span, far_slots)
                 };
                 pass::pass_span(own, self.opts.pass_rows, fits_span)
             };
@@ -895,7 +832,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             let pass = match build.pass_rows {
                 0 => Vec::new(),
                 rows => pass::pass_held(
-                    &planned[d],
+                    &build.pass_sizes[d],
                     &free[d],
                     pass::micro_width(own, micro, rows),
                     own,

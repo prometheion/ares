@@ -591,20 +591,6 @@ impl<B: SlotMemory> Slots<B> {
         Ok(())
     }
 
-    /// Makes the uploads enqueued from now on wait for `event`: a pass's stream waits so for
-    /// the kernels that last read the half it uploads into (`stream.rs`).
-    pub fn uploads_wait(&mut self, event: &B::Event) -> Result<(), StoreError> {
-        self.stream.wait_event(event)?;
-        Ok(())
-    }
-
-    /// Records `event` behind the uploads enqueued so far: the kernels that read a streamed
-    /// layer wait for it, and for no upload enqueued later (`stream.rs`).
-    pub fn record_uploads(&mut self, event: &B::Event) -> Result<(), StoreError> {
-        event.record(&self.stream)?;
-        Ok(())
-    }
-
     fn slot_ptr(&self, pool: usize, slot: u32, offset: u64) -> DevicePtr {
         let (base, stride) = self.pool(pool);
         base.offset(u64::from(slot) * stride + offset)
