@@ -1044,3 +1044,42 @@ So the short measurement does not find the 35B's gain at every first load: with 
 the answers' rates scatter more than the gain, and a gain that is not sure keeps the drafter beside
 the head, for good. One of three runs found it. Open: to go on to a larger extent where the time is
 left and the answer is not sure.
+
+## MTP chains that stayed short for a server's whole life (2026-12-23, #500)
+
+Qwen3.8-27B UD-Q4_K_S with its MTP block on the RTX 4070 and the RTX 3060 (`--split tensor`, K and
+V in q5), loaded again and again, one coding request of 256 tokens after each load. The block's
+matrices had the same hash in every load, and the prices of a step and of a link were the same.
+
+| build | loads | short chains (mean under 3.7 tokens a window) | code, tok/s |
+| --- | ---: | ---: | --- |
+| main | 55 | 40 | 99 in a poor load, 121 to 134 in a good one |
+| siblings of a tree counted apart from the chain's links | 4 | 3 | 98 to 130 |
+| every link asked for | 8 | 0 | 129 to 136 |
+| the same, the build that was kept | 16 | 0 | 86 to 111, beside builds (load 20 to 40) |
+
+A trace of the policy showed the cause. In a poor load the first two tries of the third link failed.
+The position's rate stood at 0.15 for the request and 0.30 for the engine from then on, to the last
+digit, while links one and two were right 97 to 100 times in 100: no chain was asked for a third
+link again. In a good load the second try came a round later, was right, and the chains grew to five
+and six links. Which round tries first hangs on differences of a few percent in the prices.
+
+The 27B in a quiet machine (`gpu.sh exclusive`, load 2 to 3 after the first server), in the order main,
+fix, fix, main; 384 tokens a task, `tools/agent-load.py` with four agents of ten turns:
+
+| | main | fix | fix | main |
+| --- | ---: | ---: | ---: | ---: |
+| turns a minute | 17.81 | 18.50 | 18.68 | 17.47 |
+| a reply alone, tok/s | 41.7 | 50.2 | 47.5 | 40.4 |
+| 32K deep: English, two tasks | 49, 49 | 62, 67 | 62, 68 | 56, 61 |
+| 32K deep: code, two tasks | 64, 57 | 95, 110 | 95, 103 | 73, 68 |
+| 32K deep: tools, two tasks | 62, 91 | 75, 113 | 75, 110 | 69, 96 |
+| short: English, code, tools | 62, 72, 79 | 88, 129, 106 | 88, 126, 104 | 82, 93, 93 |
+| 2K: explain, tests, edit | 61, 69, 160 | 86, 111, 184 | 87, 112, 178 | 77, 85, 167 |
+
+Both of main's servers had short chains, the first one for its whole life. Against a good load of
+main from the same day (short English 86, code 127, tools 105) the fix is as fast. VRAM is the same.
+
+The 35B (IQ3_XXS with its Q8_0 MTP block, K and V in q8, six loads of each build in turn, load 5 to
+14) drafts and decodes the same with both: 122 to 132 tok/s on English and 179 to 183 on tools in
+the undisturbed loads.
