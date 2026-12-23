@@ -21,21 +21,25 @@ memory back in time when another program grows, with or without a named limit.
 | Prompt cache in RAM: checkpoints of recurrent state, pages that left the devices, and the far K and V of pages only the prompt cache holds on the devices | Elastic, lowest | Goes first (below). |
 
 **The tier against the prompt cache, by value per byte** (#211). Every 64 steps the conductor
-measures what a byte of the prompt cache spares (`conductor/worth.rs`). The tier holds only the
-RAM slots worth more than that (`ExpertStore::ram_reach`, `PinnedRam::set_experts_worth`). A
-slot's worth comes from its rank in the plan of its layer: the layer's share of the heat times
-the experts the layer picks a step, as the steps measured them. So the reach does not move with
-what the tier gave up. A slot is counted by the bytes of the region it takes, its piece's bytes
-over its slots, as the tier gives pieces up rounded to whole pages: the stride alone counted too
-few where it is no multiple of a page (blocks of 512 bytes, or a file read through the page
-cache). The hot set the tier tells the expert pool counts its RAM slots the same way. Until the
-cache's worth is measured, the tier holds all it can use. The weighing runs at the end of a step
-after the devices have ended it, and the books' claim of the machine is made outside the feed
-lock: the machine follows the tier on the thread that ended the step, and the tier's hook takes
-the feed lock to give pieces up (#374). A thread that takes
-the feed lock of a flow it already holds panics with a clear message instead of waiting for itself.
-In test and development builds the device worker catches the panic and fails the step; the release
-profile uses `panic = "abort"`, so a release build ends the process with that message instead.
+measures what a byte of the prompt cache spares (`conductor/worth.rs`). The tier holds only the RAM
+slots worth more than that (`ExpertStore::ram_reach`, `PinnedRam::set_experts_worth`), and the room
+beside them that the prompt cache does not take (`Books::cache_takes`: what it holds and its next
+checkpoints, a piece of the tier at least): the slots worth less go piece by piece as the cache
+fills, not all at once with room free. Where the machine's free memory or the shared cap leaves less
+than the limit, the machine divides in the same order ("Dividing" below). A slot's worth comes from
+its rank in the plan of its layer: the layer's share of the heat times the experts the layer picks a
+step, as the steps measured them. So the reach does not move with what the tier gave up. A slot is
+counted by the bytes of the region it takes, its piece's bytes over its slots, as the tier gives
+pieces up rounded to whole pages: the stride alone counted too few where it is no multiple of a page
+(blocks of 512 bytes, or a file read through the page cache). The hot set the tier tells the expert
+pool counts its RAM slots the same way. Until the cache's worth is measured, the tier holds all it
+can use. The weighing runs at the end of a step after the devices have ended it, and the books'
+claim of the machine is made outside the feed lock: the machine follows the tier on the thread that
+ended the step, and the tier's hook takes the feed lock to give pieces up (#374). A thread that
+takes the feed lock of a flow it already holds panics with a clear message instead of waiting for
+itself. In test and development builds the device worker catches the panic and fails the step; the
+release profile uses `panic = "abort"`, so a release build ends the process with that message
+instead.
 
 **How the prompt cache gives way.**
 
@@ -208,6 +212,8 @@ Below the limit every elastic user keeps to an **allowance**, the bytes it may h
 rank sets the allowances in one place (`Books::allowances`):
 
 - the tier may hold all the room the required users leave, less the prompt cache's floor;
+- where the tier's slots are weighed against the cache's pages (#211), it may hold the slots worth
+  more and the room the cache does not take;
 - the prompt cache holds what the tier does not want, at least its floor;
 - an engine that follows the machine holds each to the share the machine gives it above its
   floor (see "Dividing" below).
@@ -267,9 +273,9 @@ machine has.
 | Part of the rule | What it does |
 | --- | --- |
 | Headroom | What the engine leaves available: the kernel's high watermarks (`/proc/zoneinfo`) plus the fastest growth of other programs seen (bytes per second over the last four looks, the process's own taken out) times the engine's reaction time (the look period plus the slowest release seen). Until something else is seen it assumes 2 GiB/s and 100 ms. What was seen above the assumptions is halved every ten minutes. At most a sixteenth of the machine's RAM, so one jump of the numbers does not cost the engine its memory for an hour. |
-| Giving back | When less than the headroom is available, the elastic users together may hold that much less, at once: the checkpoints first, the tier when they have nothing left, the engines of a process alike. Required memory is never asked for. |
+| Giving back | When less than the headroom is available, the elastic users together may hold that much less, at once: the order of "Dividing" from its end (the checkpoints first, the tier when they have nothing left; of a weighed tier the slots worth less go before what the cache holds), the engines of a process alike. Only what an engine holds less in the end is timed as a release: room that goes from the tier to its cache is none. Required memory is never asked for. |
 | Taking | When more than the headroom plus a band (two pieces, or a quarter of the headroom when that is more) has been available for a while, the users may grow to the middle of the band. The wait starts at 3 s and doubles, up to 5 minutes, each time memory had to be given back within a minute of a take; a give long after the last take resets it. Memory free at a model's load is taken without the wait. |
-| Dividing | By rank: the tiers of all loaded mixtures first, then the checkpoints with what is left. The tiers are one pool: each model's hot set first, then the rest by the models' heat ("One pool for several models" in [`experts.md`](experts.md)). The watch over the devices' memory divides a device among its tiers the same way. |
+| Dividing | By rank (`divide_engines`): the tiers of all loaded mixtures first, then the checkpoints with what is left. A tier weighed against its cache's pages (#211) comes first only with the slots worth more; then what the caches hold and take next, then the tiers' other slots, then the caches with the rest. The tiers are one pool: each model's hot set first, then the rest by the models' heat ("One pool for several models" in [`experts.md`](experts.md)). The watch over the devices' memory divides a device among its tiers the same way. |
 
 <details>
 <summary>The headroom on the development machine</summary>
