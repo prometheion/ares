@@ -258,6 +258,14 @@ checkpoints for the drive, the first none. An earlier state of the change kept t
 checkpoints that waited for the drive: a running conversation's new one was not taken, and its next
 turn replayed 7562 rows, 62 s to its first token.
 
+**Against `main` as it is merged** (0a586516 with #499's prices for prompt steps, 2026-12-23, the same
+limit of 70 MB/s, one run each, builds allowed beside, load 8 and 4 at the start):
+
+| | turns a minute | tokens/s | first token, median (worst) | written while serving | waits that ran out | both cards idle | stop |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| New | 17.90 | 38.2 | 5.0 s (12.0 s) | 3.71 GB | 0 | 2 of 130 s | 64 s |
+| `main` | 10.41 | 22.2 | 7.0 s (30.6 s) | 9.80 GB | 368 | 58 of 223 s | 80 s |
+
 **On a drive that keeps up.** The new code on the same machine right after, without the limit (the
 writer took 267 MB/s): 15.24 turns a minute, 32.5 tokens/s, 10.31 GB with 62 checkpoints written
 while serving, nothing waited and nothing dropped, and the drive never counted as behind. The day
