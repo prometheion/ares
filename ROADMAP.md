@@ -25,20 +25,16 @@ The first release brings more testers. Before it come the bugs a user meets, the
 
 - **Bugs:**
   - #491: a turn that parts at the end of a long prompt sometimes reads all of it again (in work);
-  - #500: some loads of the 27B draft poorly for as long as the server runs;
+  - #500: some loads of the 27B draft poorly for as long as the server runs (in work);
   - #501 with #483: the prompt cache keeps every agent's conversation where that spares more than the experts it displaces, not only the last one;
   - #482: with `--cache` on a slow drive the running requests wait for it, and several agents get about a third less done (in work);
-  - #457 and #363: the same request gives the same tokens, from run to run and plain against streamed (in work);
-  - #455: the next turn of a drafted reply replays rows from the prompt cache (in work);
-  - #378: a panic in the PDF reader aborts a release build (in work);
-  - #496: Muse Glimmer keeps the whole context for its sliding-window layers with K and V in q7 to q4; the format must change nothing but the format;
-  - A test runs Muse Glimmer from the prompt cache past its attention window.
+  - #496: Muse Glimmer keeps the whole context for its sliding-window layers with K and V in q7 to q4; the format must change nothing but the format.
 - **SSD streaming:** the 35B at Q8 and Flash-Next at Q4 on 32 GB of RAM and 12 GB of VRAM, at Strata's speed with much less RAM:
   - #248 and #194: each expert read once per prompt, a whole layer ahead of the router, and a RAM tier that holds every expert the RAM allows;
   - #93: experts read ahead of their use, within the drive's budget.
 - **Speed:**
   - several agents at once, the first part of #451: the 27B finishes 17 % more turns since prompts are read in whole steps beside replies; the 35B is next, where Strata may be ahead;
-  - #161 and #245 for agent runs: a turn asked again resumes at its prompt's end (8 times slower than Strata today), and an idle conversation does not slow every later request;
+  - #245 for agent runs: an idle conversation does not slow every later request;
   - #304: mixture prompts stream the next layer's experts while the current one computes (about half of Strata's rate today; in work);
   - #423 and #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt).
 - **Vulkan** (#42, with the AMD and Intel testers):
@@ -48,7 +44,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
 - **Hardware:**
   - #207: integrated GPUs with unified memory;
   - #439, a transfer queue for uploads: built on a branch, no gain on NVIDIA, waiting for a measurement on an AMD card.
-- **Drafters by default:** #492: without `--drafters` Ares looks for a model's MTP block and DFlash drafter and uses the one that measures faster.
+- **Drafters by default:** #492: without `--drafters` Ares looks for a model's MTP block and DFlash drafter and uses the one that measures faster, or both (in work).
 - **Measurements for the README** (#314): the same setups for every engine, the 27B against llama.cpp and the 35B against Strata, with `tools/agent-load.py` (the 35B at Q8 and Flash-Next on one RTX 4070 with 512K context, 4 at once and about 22 GB of RAM; the 27B on two cards; the 35B and Flash-Next at once; on an RTX 4080 with about 40 GB of RAM the same plus the 27B), prompt and decode of one request, the throughput of four agents at once, and memory.
 - **The release** (#314): the workflow is built and a dry run passed (#478). It is started by hand from main once the points above are done, and brings tags, a version in `ares --version`, a minimal changelog by section (breaking changes, features, performance, bug fixes), and one server binary for Linux x86_64 that runs on CUDA (13 or newer; Turing to Blackwell) where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL.
 
@@ -65,6 +61,7 @@ One profile of the whole engine, dense models and mixtures, for three goals in t
 **It sorts every open speed issue.** Each gets a number for what it would bring to a whole agent run, and is then built, joined with others into one design, or closed because it is not worth it. None of these is built before that:
 - mixtures and two cards: #196, #211, #338, #339, #342, #366, #414, #415, #425, #172;
 - the SSD: #210, K and V streamed beyond RAM, and what is left of cutting the drive's writes;
+- the prompt cache: #161, a turn asked again resumes at its prompt's end, and #455;
 - steps: #354, #341;
 - drafting: #247, #22, #456, #57, #205, #358, #359;
 - dense Qwen4: #355, #365;
