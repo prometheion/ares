@@ -111,7 +111,7 @@ pub struct RuntimeConfig {
     pub priority_gap: u32,
     /// The longest a step for prompts takes, in milliseconds, while another
     /// request waits (a prompt next to it, a sequence that generates): the
-    /// piece of prompt is halved until its measured price fits ([`PIECE_MS`]). A prompt read
+    /// piece of prompt is halved until its measured price fits (650 ms, `PIECE_MS`). A prompt read
     /// alone takes the widest step whatever it costs; a request that comes
     /// then waits for that step, and then for pieces of at most this long.
     pub piece_ms: f64,

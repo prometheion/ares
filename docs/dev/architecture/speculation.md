@@ -111,10 +111,11 @@ where all have the same rows at the same depth (one request that decodes). A ste
 square of its cells, and hardly while its rows stand shallower than about 1,000 cells, where a busy
 machine's milliseconds would be read as dear cells. A model whose steps wait for what they fetch
 takes longer than at load for other reasons, so its term is fitted together with base and rows over
-the steps that ran (`ContextFit`). The prompts' table, which sees few steps, begins that fit with
-the load's measurements (`PriceTable::begin_context`): replayed over five traces of the 35B, a fit
-that began empty swung to four times the price of a cell and in one of them had a tenth of the
-plans halved.
+the steps that ran (`ContextFit`). The prompts' table of such a model has no term for cells
+(`PriceTable::for_prompts`): it sees few steps, and a fit over the first few reads what one waited
+for as the cost of its cells. Replayed over five traces of the 35B, a fit of its own had a tenth of
+one trace's plans halved; without the term none was, and the steps were priced as well as by the
+one table of before (off by half of a step's time on average, both: what they wait for decides).
 
 ### Acceptance is measured per drafter, position and sequence
 

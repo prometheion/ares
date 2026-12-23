@@ -290,8 +290,8 @@ pub struct PriceTable {
     /// beyond it, by the cells they read.
     excess: ExcessFit,
     /// The context term without the load's measurement: fitted with the rows
-    /// over the steps that ran.
-    context: ContextFit,
+    /// over the steps that ran. `None`: no such term ([`PriceTable::for_prompts`]).
+    context: Option<ContextFit>,
 }
 
 impl Default for PriceTable {
@@ -312,7 +312,20 @@ impl PriceTable {
             rows: Curve::with_estimate(estimate),
             load: Curve::new(),
             excess: ExcessFit::new(DECAY),
-            context: ContextFit::new(DECAY),
+            context: Some(ContextFit::new(DECAY)),
+        }
+    }
+
+    /// A table of the steps for prompts, whose rows are priced as `estimate`
+    /// says. A model whose steps wait for what they fetch runs few of them, and
+    /// a fit of three numbers over the first few reads what one of them waited
+    /// for as the cost of its cells; that cost is small beside the waiting, and
+    /// the rows' own price has it.
+    pub fn for_prompts(estimate: Estimate) -> Self {
+        let table = Self::with_estimate(estimate);
+        match estimate {
+            Estimate::WithoutLargest => table,
+            Estimate::Mean => Self { context: None, ..table },
         }
     }
 
@@ -322,19 +335,6 @@ impl PriceTable {
         self.rows.set(rows, ms);
         if self.rows.estimate == Estimate::WithoutLargest {
             self.load.set(rows, ms);
-        }
-    }
-
-    /// Takes the measurements at load as the first steps of the term fitted
-    /// over the steps that ran: for a table of few steps (those for prompts),
-    /// where the first three or four of them would otherwise set all three
-    /// numbers of the fit, and what one of them waited for would be read as the
-    /// cost of its cells. Changes nothing where the term is told against the
-    /// load.
-    pub fn begin_context(&mut self) {
-        let measured: Vec<(u32, f64)> = self.rows.points().collect();
-        for (rows, ms) in measured {
-            self.context.observe(Load::chunk(0, rows), ms);
         }
     }
 
@@ -350,7 +350,8 @@ impl PriceTable {
     /// cell, from the steps that ran (0 until they tell).
     pub fn per_cell_ms(&self) -> f64 {
         if self.load.points.is_empty() {
-            self.context.fit().map_or(0.0, |(_, _, per_cell)| per_cell)
+            let fit = self.context.as_ref().and_then(ContextFit::fit);
+            fit.map_or(0.0, |(_, _, per_cell)| per_cell)
         } else {
             self.excess.per_cell_ms()
         }
@@ -377,9 +378,10 @@ impl PriceTable {
         // would be read as ten times the cost of its cells. The rows' own price
         // forgets a late step by its rule; the fits never see one.
         if expected.is_none_or(|expected| ms <= LATE * expected) {
-            match self.load.ms(load.rows) {
-                Some(at_load) => self.excess.observe(load, ms - at_load),
-                None => self.context.observe(load, ms),
+            if let Some(at_load) = self.load.ms(load.rows) {
+                self.excess.observe(load, ms - at_load);
+            } else if let Some(context) = &mut self.context {
+                context.observe(load, ms);
             }
         }
     }
@@ -570,24 +572,21 @@ mod tests {
     }
 
     #[test]
-    fn the_first_steps_of_a_fit_that_begins_at_the_load_do_not_make_cells_dear() {
-        // A mixture's first prompts, whose steps waited for experts, the one
-        // that happens to stand deepest the longest.
-        let table = |begins: bool| {
-            let mut table = PriceTable::with_estimate(Estimate::Mean);
+    fn what_the_prompts_of_a_mixture_wait_for_does_not_make_their_cells_dear() {
+        // The first prompts of a mixture, whose steps waited for experts as
+        // the load's did not.
+        let run = |mut table: PriceTable| {
             for (rows, ms) in [(1, 10.0), (8, 20.0), (64, 70.0), (256, 138.0), (512, 198.0)] {
                 table.measured(rows, ms);
-            }
-            if begins {
-                table.begin_context();
             }
             for (context, rows, ms) in [(500, 200, 180.0), (800, 60, 120.0), (3000, 100, 160.0)] {
                 table.observe(Load::chunk(context, rows), ms);
             }
             table.ms(Load::chunk(6000, 512)).unwrap()
         };
-        assert!(table(false) > 450.0, "{}", table(false));
-        assert!(table(true) < 250.0, "{}", table(true));
+        // Fitted over three steps, their wait is the cost of cells.
+        assert!(run(PriceTable::with_estimate(Estimate::Mean)) > 450.0);
+        assert_eq!(run(PriceTable::for_prompts(Estimate::Mean)), 198.0);
     }
 
     #[test]

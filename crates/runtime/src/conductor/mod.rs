@@ -1084,7 +1084,7 @@ impl Conductor {
             rx,
             active: 0,
             prices: PriceTable::with_estimate(estimate),
-            prompt_prices: PriceTable::with_estimate(estimate),
+            prompt_prices: PriceTable::for_prompts(estimate),
             drafting,
             drafters,
             bars: Vec::with_capacity(max_rows as usize),
