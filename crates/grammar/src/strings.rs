@@ -130,7 +130,11 @@ fn string_rule(line: &str) -> Option<&str> {
 pub(crate) fn before(close: &str) -> String {
     let mut parts = vec![format!("~/(?s:.*{}.*)/", escaped(close))];
     for cut in 1..close.len() {
-        if close.is_char_boundary(cut) && close[cut..] == close[..close.len() - cut] {
+        let other = close.len() - cut;
+        if close.is_char_boundary(cut)
+            && close.is_char_boundary(other)
+            && close[cut..] == close[..other]
+        {
             parts.push(format!("~/(?s:.*{})/", escaped(&close[..cut])));
         }
     }
@@ -374,5 +378,15 @@ mod tests {
         assert_eq!(lexeme.matches('~').count(), 2, "{lexeme}");
         assert!(lexeme.contains("~/(?s:.*\n<\\/parameter>)/"), "{lexeme}");
         assert_eq!(before("</x>").matches('~').count(), 1);
+    }
+
+    #[test]
+    fn a_closing_tag_with_multibyte_characters_is_never_cut_inside_one() {
+        let close = "</\u{ff5c}DSML\u{ff5c} parameter>";
+        let lexeme = before(close);
+        assert!(lexeme.contains(&escaped(close)), "{lexeme}");
+        assert_eq!(lexeme.matches('~').count(), 1, "{lexeme}");
+        let calls = "</\u{ff5c}DSML\u{ff5c} calls>";
+        assert_eq!(before(calls).matches('~').count(), 1);
     }
 }

@@ -443,3 +443,14 @@ claves en `/tmp/ds4-mapping-report.md`.
   `.near`); chat/DSML solo en tests unitarios; Vulkan fuera de alcance.
 - Estado final del worktree: commits en `ds4/port`; sin procesos de prueba ni
   unidades systemd activas; GPU libre.
+
+
+## Fix: panico del grammar DSML con etiquetas UTF-8 (2026-12-23)
+
+- Una peticion con herramientas al router provoco 502 (`socket hang up`):
+  `strings::before` cortaba `close[..close.len()-cut]` sin comprobar que ese
+  indice fuese frontera de caracter; con `</U+FF5C DSML U+FF5C parameter>`
+  caia dentro de `｜` y hacia panic en un worker tokio de Ares.
+- Corregido comprobando ambas fronteras con `is_char_boundary`; test nuevo
+  `a_closing_tag_with_multibyte_characters_is_never_cut_inside_one`; tests de
+  `ares-grammar` (strings 6, calls 26) OK.
