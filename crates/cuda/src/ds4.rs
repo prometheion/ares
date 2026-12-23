@@ -65,8 +65,6 @@ pub struct DeepSeek41Kernels {
     attn_exact: Function,
     weighted_add: Function,
     copy_strided: Function,
-
-
 }
 
 impl DeepSeek41Kernels {
@@ -144,8 +142,12 @@ impl DeepSeek41Kernels {
             return Ok(());
         }
         let args = Args::new().ptr(h).ptr(out).u32(rows).u32(dim).u32(hc);
-        let n = rows.checked_mul(dim).ok_or_else(|| invalid("hc mean", "size overflows u32".into()))?;
-        unsafe { self.hc_mean.launch(stream, [n.div_ceil(THREADS), 1, 1], [THREADS, 1, 1], 0, args) }
+        let n =
+            rows.checked_mul(dim).ok_or_else(|| invalid("hc mean", "size overflows u32".into()))?;
+        // SAFETY: the caller guarantees the buffers hold the rows and values.
+        unsafe {
+            self.hc_mean.launch(stream, [n.div_ceil(THREADS), 1, 1], [THREADS, 1, 1], 0, args)
+        }
     }
 
     /// DSpark block attention over the ring and the block.
@@ -187,8 +189,11 @@ impl DeepSeek41Kernels {
             .u32(512)
             .f32(scale)
             .ptr(out);
-        let warps = n_block.checked_mul(n_head).ok_or_else(|| invalid("dspark attention", "size overflows u32".into()))?;
+        let warps = n_block
+            .checked_mul(n_head)
+            .ok_or_else(|| invalid("dspark attention", "size overflows u32".into()))?;
         let threads = 32u32;
+        // SAFETY: the caller guarantees the buffers hold the rows and values.
         unsafe { self.dspark_attn.launch(stream, [warps, 1, 1], [threads, 1, 1], 0, args) }
     }
 

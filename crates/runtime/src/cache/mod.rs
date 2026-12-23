@@ -1240,7 +1240,6 @@ impl Cache {
                 compute: cached..tokens.len() as u64,
             }
         };
-        let mut found = found;
         if self.replay_needs_checkpoint
             && self.recurrent
             && resume.cached_cells > 0
