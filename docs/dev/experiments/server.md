@@ -249,7 +249,7 @@ lacked the last fix, below):
 | | turns a minute | tokens/s | first token, median (worst) | written while serving | waited | both cards idle | stop |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | New, 1 | 14.46 | 30.8 | 5.4 s (62.0 s) | 6.07 GB | 0 | 12 of 157 s | 104 s |
-| Before, 1 | 10.68 | 22.8 | 7.6 s (32.9 s) | 10.12 GB | 285 waits ran out | 47 of 213 s | not noted |
+| Before, 1 | 10.68 | 22.8 | 7.6 s (32.9 s) | 10.12 GB | 285 waits ran out | 47 of 213 s | 69 s |
 | New, 2 | 16.25 | 34.7 | 5.8 s (14.1 s) | 4.64 GB | 0 | 0 of 139 s | 94 s |
 | Before, 2 | 10.08 | 21.5 | 7.9 s (40.5 s) | 9.48 GB | 324 waits ran out | 50 of 226 s | 119 s |
 
