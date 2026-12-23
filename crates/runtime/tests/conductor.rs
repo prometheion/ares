@@ -1641,6 +1641,42 @@ fn a_chain_ends_at_the_first_draft_its_drafter_is_unsure_of() {
     assert!(ms(&c) < 0.95 * ms(&p), "{} ms with the cut, {} without", ms(&c), ms(&p));
 }
 
+/// The drafts of the MTP block that are right a window, of a server whose text `seed` makes.
+/// The block is right 17 times in 20 at every link and says so, and a step of 24 ms and 0.7 ms
+/// a row makes a link of 1.5 ms worth its time while the chain is sure.
+fn right_a_window(seed: u64) -> f64 {
+    let model = model(|c| {
+        never_repeating(c);
+        c.seed = seed;
+        c.mtp_links = 7;
+        c.mtp_accuracy = vec![0.85];
+        c.mtp_probability = Some((0.95, 0.4));
+        c.context_length = 2048;
+    });
+    let config = RuntimeConfig { window_rows: 8, warm_up: true, ..config(true, 4096) };
+    let rt = runtime_with(&model, config, |e| {
+        e.with_step_cost(|rows| Duration::from_micros(24_000 + 700 * u64::from(rows)))
+            .with_link_cost(Duration::from_micros(1500))
+            .without_sleeping()
+    });
+    alone(&rt, "a text that is easy to draft", Some(600));
+    let c = snapshot(&rt).counters;
+    let windows: u64 = c.draft_lengths[1].iter().sum();
+    c.drafts_accepted_at[1].iter().sum::<u64>() as f64 / windows as f64
+}
+
+/// A position no chain gets to is never tested, so what the first tries of it said would stand
+/// for as long as the server runs: two unlucky third links kept every chain at two (#500).
+#[test]
+fn a_few_unlucky_links_do_not_keep_the_chains_of_a_server_short() {
+    let mut right: Vec<(f64, u64)> = (1..=40).map(|seed| (right_a_window(seed), seed)).collect();
+    right.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let median = right[right.len() / 2].0;
+    eprintln!("RES right drafts a window: least {:?}, median {median:.2}", &right[..4]);
+    assert!(median > 3.0, "{right:?}");
+    assert!(right[0].0 > 0.75 * median, "a server drafts poorly for its whole life: {right:?}");
+}
+
 #[test]
 fn the_window_is_the_room_and_not_the_length() {
     let (rt, _) = drafting_runtime(&[0.97], 4, true, None);

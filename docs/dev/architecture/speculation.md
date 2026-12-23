@@ -250,10 +250,16 @@ The conductor writes the table of chances and, for every draft row, the reach it
 picks and ends the chain at the first link whose bar the reach misses. There is no threshold of its
 own: a link that costs nothing is always made, one that costs more than a token never.
 
-A link not made comes back as no draft (`u32::MAX`). The choice of the chain's length knows it: a
+A link not made comes back as no draft (`u32::MAX`). The choice of a window's drafter knows it: a
 chain is priced by the links expected to be made (the share of drafts that leave a chain above each
-bar), and a draft row counts only as often as its link is made behind a right draft. So chains are
-asked longer than the average draft would carry, and the chain decides per token how far it goes.
+bar), and a draft row counts only as often as its link is made behind a right draft.
+
+Once a drafter has said what its drafts are worth, its chains are asked for as many links as the
+step has rows left for (`Conductor::want`): the bars end them, and rows that are not verified cost
+nothing. The acceptance per position chooses the drafter and sets the rate, never the length of
+such a chain. It did once, and a server could draft poorly for as long as it ran (#500): a position
+no chain gets to is never tested, so two unlucky first tries of the third link kept every chain at
+two.
 
 ## The chain runs in a step of its own
 
@@ -607,7 +613,8 @@ walks its suffix automaton's outgoing transitions from the longest matched conte
 children a node, by the corpus's acceptance table (`NgramDrafter::draft_tree`). One row carries one
 node, and a node costs one verification row, so the conductor offers a tree prefix by path chance
 with no leaf-path duplication. After the model's draft pass it lends unused draft-row room to
-tree-capable windows (DFlash asks for every link that room allows since its pass is fixed cost),
+tree-capable windows (DFlash asks for every link that room allows since its pass is fixed cost, the
+MTP block since its bars end the chain),
 then offers the tree and the chain of the same window to the scheduler in one currency and cuts
 the result to the rows the round grants.
 
