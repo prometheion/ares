@@ -1275,7 +1275,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     pub fn exact_bytes(&self) -> u64 {
         let slots = u64::from(self.max_slots);
         let own: u64 = self.ring_parts().map(|(_, (_, exact))| exact * slots).sum();
-        self.kv.bytes() + self.ring_kv.as_ref().map_or(0, |rings| rings.bytes() - own)
+        let rings = self.ring_kv.as_ref().and_then(|rings| rings.exact_buffer());
+        self.kv.bytes() + rings.map_or(0, |pool| pool.len() - own)
     }
 
     /// The exact slots of the attention blocks and of the MTP block: how many
