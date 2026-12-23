@@ -439,4 +439,31 @@ pub trait DeepSeek41Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Siz
         dst_stride: u32,
         dst_at: u32,
     ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::hc_mean`.
+    unsafe fn hc_mean(
+        &self,
+        stream: &B::Stream,
+        h: DevicePtr,
+        out: DevicePtr,
+        rows: u32,
+        dim: u32,
+        hc: u32,
+    ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::dspark_attn`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dspark_attn(
+        &self,
+        stream: &B::Stream,
+        q: DevicePtr,
+        sinks: DevicePtr,
+        ring: DevicePtr,
+        window: u32,
+        ring_len: u32,
+        ring_head: u32,
+        block_kv: DevicePtr,
+        n_block: u32,
+        n_head: u32,
+        scale: f32,
+        out: DevicePtr,
+    ) -> Result<()>;
 }

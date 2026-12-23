@@ -36,6 +36,8 @@ pub struct DeepSeek41Kernels {
     hc_split: Function,
     hc_pre_norm: Function,
     hc_post: Function,
+    hc_mean: Function,
+    dspark_attn: Function,
     rope_table: Function,
     finish_f32: Function,
     store_entry_rows: Function,
@@ -63,6 +65,8 @@ pub struct DeepSeek41Kernels {
     attn_exact: Function,
     weighted_add: Function,
     copy_strided: Function,
+
+
 }
 
 impl DeepSeek41Kernels {
@@ -90,6 +94,8 @@ impl DeepSeek41Kernels {
             hc_split: module.function("ares_ds4_hc_split")?,
             hc_pre_norm: module.function("ares_ds4_hc_pre_norm")?,
             hc_post: module.function("ares_ds4_hc_post")?,
+            hc_mean: module.function("ares_ds4_hc_mean")?,
+            dspark_attn: module.function("ares_ds4_dspark_attn")?,
             rope_table: module.function("ares_ds4_rope_table")?,
             finish_f32: module.function("ares_ds4_finish_f32")?,
             store_entry_rows: module.function("ares_ds4_store_entry_rows")?,
@@ -118,6 +124,72 @@ impl DeepSeek41Kernels {
             weighted_add: module.function("ares_ds4_weighted_add_f32")?,
             copy_strided: module.function("ares_ds4_copy_strided")?,
         })
+    }
+
+    /// Mean of the `hc` hyper-connection streams of each row.
+    ///
+    /// # Safety
+    ///
+    /// `h` holds `rows * hc * dim` f32 values and `out` `rows * dim` f32.
+    pub unsafe fn hc_mean(
+        &self,
+        stream: &Stream,
+        h: DevicePtr,
+        out: DevicePtr,
+        rows: u32,
+        dim: u32,
+        hc: u32,
+    ) -> Result<()> {
+        if rows == 0 || dim == 0 || hc == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(h).ptr(out).u32(rows).u32(dim).u32(hc);
+        let n = rows.checked_mul(dim).ok_or_else(|| invalid("hc mean", "size overflows u32".into()))?;
+        unsafe { self.hc_mean.launch(stream, [n.div_ceil(THREADS), 1, 1], [THREADS, 1, 1], 0, args) }
+    }
+
+    /// DSpark block attention over the ring and the block.
+    ///
+    /// # Safety
+    ///
+    /// `q` and `out` hold `n_block * n_head * 512` f32, `sinks` `n_head` f32,
+    /// `ring` `window * 512` f32 with `ring_len` valid cells from `ring_head`,
+    /// and `block_kv` `n_block * 512` f32.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dspark_attn(
+        &self,
+        stream: &Stream,
+        q: DevicePtr,
+        sinks: DevicePtr,
+        ring: DevicePtr,
+        window: u32,
+        ring_len: u32,
+        ring_head: u32,
+        block_kv: DevicePtr,
+        n_block: u32,
+        n_head: u32,
+        scale: f32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        if n_block == 0 || n_head == 0 {
+            return Ok(());
+        }
+        let args = Args::new()
+            .ptr(q)
+            .ptr(sinks)
+            .ptr(ring)
+            .u32(window)
+            .u32(ring_len)
+            .u32(ring_head)
+            .ptr(block_kv)
+            .u32(n_block)
+            .u32(n_head)
+            .u32(512)
+            .f32(scale)
+            .ptr(out);
+        let warps = n_block.checked_mul(n_head).ok_or_else(|| invalid("dspark attention", "size overflows u32".into()))?;
+        let threads = 32u32;
+        unsafe { self.dspark_attn.launch(stream, [warps, 1, 1], [threads, 1, 1], 0, args) }
     }
 
     /// Writes each embedding row rounded to bf16 into `hc` equal streams.

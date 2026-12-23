@@ -3639,4 +3639,34 @@ impl crate::DeepSeek41Kernels<Vulkan> for NoDeepSeek41 {
     ) -> Result<()> {
         match *self {}
     }
+
+    unsafe fn hc_mean(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn dspark_attn(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: f32,
+        _: DevicePtr,
+    ) -> Result<()> {
+        match *self {}
+    }
 }

@@ -3845,4 +3845,41 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
             )
         }?)
     }
+
+    unsafe fn hc_mean(
+        &self,
+        stream: &Stream,
+        h: DevicePtr,
+        out: DevicePtr,
+        rows: u32,
+        dim: u32,
+        hc: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of the CUDA method.
+        Ok(unsafe { ares_cuda::DeepSeek41Kernels::hc_mean(self, stream, h, out, rows, dim, hc) }?)
+    }
+
+    unsafe fn dspark_attn(
+        &self,
+        stream: &Stream,
+        q: DevicePtr,
+        sinks: DevicePtr,
+        ring: DevicePtr,
+        window: u32,
+        ring_len: u32,
+        ring_head: u32,
+        block_kv: DevicePtr,
+        n_block: u32,
+        n_head: u32,
+        scale: f32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of the CUDA method.
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::dspark_attn(
+                self, stream, q, sinks, ring, window, ring_len, ring_head, block_kv, n_block,
+                n_head, scale, out,
+            )
+        }?)
+    }
 }

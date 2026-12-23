@@ -2338,3 +2338,78 @@ ARES_KERNEL ares_ds4_copy_strided(const float* src, float* dst, uint32_t rows,
     dst[static_cast<uint64_t>(r) * dst_stride + dst_at + c] =
         src[static_cast<uint64_t>(r) * src_stride + src_at + c];
 }
+
+// Mean of the `hc` hyper-connection streams of every row: `h` is `rows`
+// rows of `hc * dim` f32 values, `out` `rows * dim`. Grid ceil(rows*dim/256).
+ARES_KERNEL ares_ds4_hc_mean(const float* h, float* out, uint32_t rows,
+                             uint32_t dim, uint32_t hc) {
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t total = static_cast<uint64_t>(rows) * dim;
+    if (idx >= total || dim == 0 || hc == 0) return;
+    const uint32_t r = static_cast<uint32_t>(idx / dim);
+    const uint32_t d = static_cast<uint32_t>(idx % dim);
+    const float* row = h + static_cast<uint64_t>(r) * dim * hc;
+    double sum = 0.0;
+    for (uint32_t s = 0; s < hc; ++s) sum += static_cast<double>(row[static_cast<uint64_t>(s) * dim + d]);
+    out[idx] = static_cast<float>(sum / static_cast<double>(hc));
+}
+
+// DSpark block attention: every row of the `n_block` block queries sees the
+// `ring_len` ring cells (`ring_head` is the ring slot of the oldest) and all
+// `n_block` block K/V rows (one shared 512-value vector each). One warp per
+// (row, head), 512 values per head, f32 score and values, f64 sums.
+ARES_KERNEL ares_ds4_dspark_attn(const float* q, const float* sinks,
+                                 const float* ring, uint32_t window,
+                                 uint32_t ring_len, uint32_t ring_head,
+                                 const float* block_kv, uint32_t n_block,
+                                 uint32_t n_head, uint32_t head_dim, float scale,
+                                 float* out) {
+    const uint32_t warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t total_heads = n_block * n_head;
+    if (warp >= total_heads || head_dim != 512) return;
+    const uint32_t t = warp / n_head;
+    const uint32_t head = warp % n_head;
+    const float* qh = q + (static_cast<uint64_t>(t) * n_head + head) * 512;
+    __shared__ double sc[256];
+    const uint32_t n_keys = ring_len + n_block;
+    for (uint32_t k = 0; k < n_keys; ++k) {
+        const float* key;
+        if (k < ring_len) {
+            const uint32_t slot = (ring_head + k) % window;
+            key = ring + static_cast<uint64_t>(slot) * 512;
+        } else {
+            key = block_kv + static_cast<uint64_t>(k - ring_len) * 512;
+        }
+        double part = 0.0;
+        for (uint32_t d = lane; d < 512; d += 32) {
+            part += static_cast<double>(qh[d]) * static_cast<double>(key[d]);
+        }
+        const double s = ares_ds4_warp_sum_d(part) * static_cast<double>(scale);
+        if (lane == 0) sc[k] = s;
+        __syncwarp();
+    }
+    const double sink = static_cast<double>(sinks[head]);
+    double m = sink;
+    for (uint32_t k = 0; k < n_keys; ++k) m = fmax(m, sc[k]);
+    double den = exp(sink - m);
+    for (uint32_t k = 0; k < n_keys; ++k) {
+        sc[k] = exp(sc[k] - m);
+        den += sc[k];
+    }
+    float* oh = out + (static_cast<uint64_t>(t) * n_head + head) * 512;
+    for (uint32_t d = lane; d < 512; d += 32) {
+        double acc = 0.0;
+        for (uint32_t k = 0; k < n_keys; ++k) {
+            const float* key;
+            if (k < ring_len) {
+                const uint32_t slot = (ring_head + k) % window;
+                key = ring + static_cast<uint64_t>(slot) * 512;
+            } else {
+                key = block_kv + static_cast<uint64_t>(k - ring_len) * 512;
+            }
+            acc += sc[k] * static_cast<double>(key[d]);
+        }
+        oh[d] = static_cast<float>(acc / den);
+    }
+}
