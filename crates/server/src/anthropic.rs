@@ -137,11 +137,12 @@ use self::reply::{BlockEvent, Blocks, Content, Head, block_event, stop_reason};
 use crate::ReasoningFormat;
 use crate::answer::{Writer, Written, answer};
 use crate::chat_body::Purpose;
+use crate::documents::may_have_pdf;
 use crate::error::{Anthropic, ApiError};
 use crate::generate::{self, End};
 use crate::models::Lease;
 use crate::openai::request::{Endpoint, PRIORITY_HEADER, Parsed, from_json, read_json};
-use crate::routes::{App, json_response, next_request_id, read_body};
+use crate::routes::{App, json_response, next_request_id, read_apart, read_body};
 use crate::sorter::{Piece, Sorter};
 
 /// `POST /v1/messages`.
@@ -174,13 +175,17 @@ pub(crate) async fn method_not_allowed(request: Request) -> Response {
 /// `reasoning_content`.
 async fn read(
     app: &App,
-    body: &[u8],
+    body: Vec<u8>,
     priority: Option<&HeaderValue>,
     id: RequestId,
     purpose: Purpose,
 ) -> Result<Read, ApiError> {
-    let (chat, asked) = request::to_chat(&read_json(body)?, purpose)?;
-    let mut parsed = from_json(Endpoint::Chat, &chat, id).map_err(request::renamed)?;
+    let with_pdf = may_have_pdf(&body);
+    let (mut parsed, asked) = read_apart(with_pdf, move || {
+        let (chat, asked) = request::to_chat(&read_json(&body)?, purpose)?;
+        Ok((from_json(Endpoint::Chat, &chat, id).map_err(request::renamed)?, asked))
+    })
+    .await?;
     parsed.take_priority(priority)?;
     let (sorter, lease) =
         generate::prepare(app, &mut parsed, Some(ReasoningFormat::Auto), "messages", purpose)
@@ -210,7 +215,7 @@ async fn try_messages(app: App, request: Request) -> Result<Response, ApiError> 
     let body = read_body(request, &app.config).await?;
     let id = next_request_id();
     let Read { parsed, sorter, lease, omit_thinking, edits } =
-        read(&app, &body, priority.as_ref(), id, Purpose::Reply).await?;
+        read(&app, body, priority.as_ref(), id, Purpose::Reply).await?;
     let head = Head {
         id: format!("msg_{id}"),
         model: parsed.request.model.clone(),
@@ -227,7 +232,7 @@ async fn try_messages(app: App, request: Request) -> Result<Response, ApiError> 
 async fn try_count(app: App, request: Request) -> Result<Response, ApiError> {
     let body = read_body(request, &app.config).await?;
     let Read { parsed, lease, edits, .. } =
-        read(&app, &body, None, next_request_id(), Purpose::Count).await?;
+        read(&app, body, None, next_request_id(), Purpose::Count).await?;
     let tokens = generate::count_prompt(&lease, parsed.request).await?;
     // With edits, the tokens before them too, as Anthropic counts them.
     Ok(json_response(match edits {
