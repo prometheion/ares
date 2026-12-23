@@ -63,3 +63,4 @@ the release's notes.
 - Requests' parsing and work bounded against untrusted input (#416, #417, #418)
 - Branches from 0.1.0 on: `main` takes the fixes, `dev/0.2` everything else (#497)
 - CI builds every kernel and shader on a machine that is not the author's (#3)
+- Tests no longer depend on the build folder, on each other or on where a reply ends (#503)

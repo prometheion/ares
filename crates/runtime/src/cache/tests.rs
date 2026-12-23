@@ -412,7 +412,9 @@ impl Following {
 
     /// [`Following::with`] whose level on SSD writes texts of `least` cells.
     fn with_least(tag: &str, ssd: bool, budget: u64, least: u32) -> Self {
-        Self::shaped(tag, ssd, budget, |ssd| SsdConfig { min_cells: least, ..ssd })
+        // As patient as the tests' own deadlines: a loaded machine does not exhaust it.
+        let patience = Duration::from_secs(20);
+        Self::shaped(tag, ssd, budget, |ssd| SsdConfig { min_cells: least, patience, ..ssd })
     }
 
     /// A drive that stands still from the start ([`Gate`]) under a cache that never waits for
@@ -548,7 +550,7 @@ impl Following {
             if counters.pending == 0 {
                 return counters;
             }
-            assert!(std::time::Instant::now() < deadline, "the writer is stuck");
+            assert!(std::time::Instant::now() < deadline, "the writer is stuck: {counters:?}");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -848,7 +850,8 @@ fn while_a_prompt_waits_the_writer_holds_checkpoints_back() {
     f.pumped(&mut devices);
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while f.cache.ssd_counters().states_written == 0 {
-        assert!(std::time::Instant::now() < deadline, "the writer holds every buffer");
+        let counters = f.cache.ssd_counters();
+        assert!(std::time::Instant::now() < deadline, "the writer lets none go: {counters:?}");
         std::thread::sleep(Duration::from_millis(1));
     }
     // How many of the others go now depends on when the writer had the first one done: it may

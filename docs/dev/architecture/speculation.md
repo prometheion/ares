@@ -653,7 +653,8 @@ The server always asks for trees (`plan::SERVED_TREES`, passed as `Options::tree
 weight kernels round them: queries, keys and values equal to 3e-5, attention to 4e-4 (the ring is
 f16), the feed-forward input to 2e-3, and after five layers the hidden states to 1.4 % (27B) and 3 %
 (Flash-Next). Every draft of a pass is the reference's, and 14 to 16 of the 16 candidates per
-position are shared.
+position are shared. Where the type has no int8 kernel for a prompt's rows (Q8_0 on Vulkan), they
+are rounded to f16 on their way into the ring, and attention is 1 % apart (27B).
 
 ### On a device of its own
 
