@@ -66,11 +66,20 @@
 //!
 //! # Threads
 //!
-//! The index is one object behind `&mut self`; the bytes are moved outside of
-//! it. [`PageStore::begin`] reserves the place of a record and
-//! [`PageStore::locate`] finds one; the [`Pending`] and [`Located`] they
-//! return do the I/O on any thread, with no reference to the store, and
-//! [`PageStore::commit`] makes a written record known.
+//! The index is one object behind `&mut self`, and no call of it but
+//! [`PageStore::open`] and the drop touches the drive: whoever shares the
+//! store behind a lock never waits for a file under it (#482).
+//!
+//! - [`PageStore::begin`] reserves the place of a record and
+//!   [`PageStore::locate`] finds one; the [`Pending`] and [`Located`] they
+//!   return do the I/O on any thread, with no reference to the store, and
+//!   [`PageStore::commit`] makes a written record known.
+//! - A segment that a record needs first is made outside too
+//!   ([`Begun::Segment`]).
+//! - What the index decides about files (the end of a full segment cut off, a
+//!   segment removed for room, a time of use stamped) is taken with
+//!   [`PageStore::chores`] and carried out by [`Chores::run`]. The thread that
+//!   writes runs them after each record; the drop runs what is left.
 //!
 //! The store holds opaque bytes. Which parts of the state a record's parts
 //! are is the business of whoever owns the devices; each part carries a tag of
@@ -554,6 +563,8 @@ pub struct PageStore {
     clock: u64,
     bytes: u64,
     now: Now,
+    /// What the index decided about files and nobody has carried out yet.
+    chores: Vec<Chore>,
     evicted: u64,
     /// Whether a new segment takes its size on the drive at once, and
     /// whether segments are made without copy on write.
@@ -735,6 +746,121 @@ impl Flush {
     }
 }
 
+/// What [`PageStore::begin`] came to.
+#[derive(Debug)]
+pub enum Begun {
+    /// The store has the record.
+    Stored,
+    /// The record needs a segment first: make it ([`NewSegment::make`]), hand
+    /// it to the store ([`PageStore::add_segment`]) and begin again.
+    Segment(NewSegment),
+    /// The record's place.
+    Record(Pending),
+}
+
+/// A segment file that is to be made.
+#[derive(Debug)]
+pub struct NewSegment {
+    path: PathBuf,
+    id: u32,
+    kind: Kind,
+    bytes: u64,
+    no_cow: bool,
+    preallocate: bool,
+}
+
+/// A segment file that was made ([`NewSegment::make`]).
+#[derive(Debug)]
+pub struct MadeSegment {
+    id: u32,
+    kind: Kind,
+    file: SegFile,
+}
+
+impl NewSegment {
+    /// Makes the file, with no reference to the store.
+    pub fn make(self) -> Result<MadeSegment> {
+        let file = SegFile::open(&self.path, true).map_err(io_error(&self.path))?;
+        // Both only help: a segment without them works as before.
+        if self.no_cow {
+            let _ = no_cow(&file.buffered);
+        }
+        if self.preallocate {
+            let _ = preallocate(&file.buffered, self.bytes);
+        }
+        Ok(MadeSegment { id: self.id, kind: self.kind, file })
+    }
+}
+
+/// Something the index decided about a file.
+#[derive(Debug)]
+enum Chore {
+    /// The segment was used at this time.
+    Stamp(Arc<SegFile>, SystemTime),
+    /// The segment is full: what was preallocated past its records goes back
+    /// to the drive.
+    Cut(Arc<SegFile>, u64),
+    /// The segment was given up.
+    Remove(PathBuf),
+    /// The store of another fingerprint makes room, unless another process
+    /// uses it.
+    RemoveStore(PathBuf),
+}
+
+/// File work of the store that was decided under its lock and is done
+/// outside of it ([`PageStore::chores`]).
+#[derive(Debug, Default)]
+#[must_use = "the work is done by `run`"]
+pub struct Chores(Vec<Chore>);
+
+impl Chores {
+    /// Carries the work out. A file that is gone, or that the drive refuses,
+    /// costs nothing but its space.
+    pub fn run(self) {
+        for chore in self.0 {
+            match chore {
+                Chore::Stamp(file, at) => {
+                    let _ = file.buffered.set_modified(at);
+                }
+                Chore::Cut(file, len) => cut(&file, len),
+                Chore::Remove(path) => {
+                    let _ = fs::remove_file(path);
+                }
+                Chore::RemoveStore(path) => {
+                    // Leave a store alone that another process is using.
+                    let in_use = File::open(path.join("LOCK"))
+                        .is_ok_and(|lock| matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
+                    if !in_use {
+                        let _ = fs::remove_dir_all(&path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The bytes free for this process on the drive of `dir`; `None` when it does not say.
+fn free_space(dir: &Path) -> Option<u64> {
+    let path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path ends with a NUL byte, and the call fills `stat` when it returns 0.
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stat.assume_init()
+    };
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+/// Cuts the segment `file` to the `len` bytes its records take: what was
+/// preallocated past them goes back to the drive.
+fn cut(file: &SegFile, len: u64) {
+    if file.buffered.metadata().is_ok_and(|meta| meta.len() > len) {
+        let _ = file.buffered.set_len(len);
+    }
+}
+
 impl PageStore {
     /// Opens the store of `fingerprint` under `root`, creating it if needed.
     ///
@@ -793,6 +919,7 @@ impl PageStore {
             clock: 0,
             bytes: 0,
             now,
+            chores: Vec::new(),
             evicted: 0,
             preallocate: file_system != FileSystem::Memory,
             no_cow,
@@ -835,6 +962,7 @@ impl PageStore {
         store.foreign.sort_by_key(|f| std::cmp::Reverse(f.modified));
 
         store.evict_to_fit();
+        store.chores().run();
         Ok(store)
     }
 
@@ -965,6 +1093,13 @@ impl PageStore {
         children.into_iter().flatten().map(|hash| ChainHash::from_bytes(*hash))
     }
 
+    /// Where the page or tail `hash` lies in its text, if it is stored: the page it follows and
+    /// its number.
+    pub fn follows(&self, hash: ChainHash) -> Option<(ChainHash, u32)> {
+        let location = self.index_of(Kind::Page).get(&hash.to_bytes())?;
+        Some((ChainHash::from_bytes(location.parent), location.depth))
+    }
+
     /// What is stored under `hash`, without reading it or counting as a use.
     #[cfg(test)]
     pub(crate) fn stat(&self, kind: Kind, hash: ChainHash) -> Option<Stored> {
@@ -987,8 +1122,45 @@ impl PageStore {
                 now.duration_since(at).map_or(true, |since| since > Duration::from_secs(60))
             });
             if due {
-                let _ = segment.file.buffered.set_modified(now);
                 segment.stamped = Some(now);
+                self.chores.push(Chore::Stamp(segment.file.clone(), now));
+            }
+        }
+    }
+
+    /// The most bytes of records the store can hold as the drive is now: its limit, or what it has
+    /// and the drive's free space but for a new segment of each kind.
+    pub fn capacity(&self) -> u64 {
+        let free = free_space(&self.dir).unwrap_or(u64::MAX);
+        let on_drive =
+            (self.bytes.saturating_add(free)).saturating_sub(2 * self.config.segment_bytes);
+        on_drive.min(self.config.max_bytes)
+    }
+
+    /// The segment that holds the record of `kind` under `hash`, and the bytes of all its records:
+    /// they stay and go together.
+    pub fn segment_of(&self, kind: Kind, hash: ChainHash) -> Option<(u32, u64)> {
+        let id = self.index_of(kind).get(&hash.to_bytes())?.segment;
+        Some((id, self.segments.get(&id)?.len))
+    }
+
+    /// The segments of `records` count as used in this order, the first of them last, and all of
+    /// them after every other segment, also over a restart. For a caller that wrote what matters
+    /// most first.
+    pub fn used_in_order(&mut self, records: impl IntoIterator<Item = (Kind, ChainHash)>) {
+        let (mut order, mut seen) = (Vec::new(), HashSet::new());
+        for (kind, hash) in records {
+            let segment = self.segment_of(kind, hash);
+            order.extend(segment.map(|(id, _)| id).filter(|id| seen.insert(*id)));
+        }
+        let now = (self.now)();
+        for (i, id) in order.into_iter().enumerate().rev() {
+            self.clock += 1;
+            if let Some(segment) = self.segments.get_mut(&id) {
+                segment.last_used = self.clock;
+                segment.stamped = Some(now);
+                let at = now - Duration::from_nanos(i as u64);
+                self.chores.push(Chore::Stamp(segment.file.clone(), at));
             }
         }
     }
@@ -1017,8 +1189,10 @@ impl PageStore {
     /// the lengths `lens`. `parent` is the hash of the page before it (the root
     /// for a first page) and `depth` the number of the page in its chain.
     ///
-    /// Returns `None` and reserves nothing when such a record is stored
-    /// already. The record exists once [`Pending::write`] has run and
+    /// Reserves nothing when such a record is stored already
+    /// ([`Begun::Stored`]), or when the record needs a segment that is not made
+    /// yet ([`Begun::Segment`]); one thread at a time begins records. The
+    /// record exists once [`Pending::write`] has run and
     /// [`PageStore::commit`] was told; a reservation that is dropped is a gap
     /// that the next record of the segment overwrites or the next open cuts.
     pub fn begin(
@@ -1028,11 +1202,11 @@ impl PageStore {
         parent: ChainHash,
         depth: u32,
         lens: &[u32],
-    ) -> Result<Option<Pending>> {
+    ) -> Result<Begun> {
         let key = hash.to_bytes();
         if let Some(segment) = self.index_of(kind).get(&key).map(|l| l.segment) {
             self.touch(segment);
-            return Ok(None);
+            return Ok(Begun::Stored);
         }
         if lens.len() > MAX_PARTS {
             return Err(Error::TooManyParts { parts: lens.len() });
@@ -1043,44 +1217,24 @@ impl PageStore {
         }
         let which = kind as usize;
         let has_room = |segment: &Segment| segment.len + record <= self.config.segment_bytes;
-        let id = match self.active[which].filter(|id| self.segments.get(id).is_some_and(has_room)) {
-            Some(id) => id,
-            None => {
-                if let Some(full) = self.active[which] {
-                    self.trim(full);
-                }
-                let id = self.segments.keys().next_back().map_or(0, |last| last + 1);
-                let path = segment_path(&self.dir, id, kind);
-                let file = SegFile::open(&path, true).map_err(io_error(&path))?;
-                // Both only help: a segment without them works as before.
-                if self.no_cow {
-                    let _ = no_cow(&file.buffered);
-                }
-                if self.preallocate {
-                    let _ = preallocate(&file.buffered, self.config.segment_bytes);
-                }
-                self.segments.insert(
-                    id,
-                    Segment {
-                        file: Arc::new(file),
-                        kind,
-                        len: 0,
-                        last_used: 0,
-                        stamped: None,
-                        hashes: Vec::new(),
-                        dirty: false,
-                    },
-                );
-                self.active[which] = Some(id);
-                id
-            }
+        let Some(id) = self.active[which].filter(|id| self.segments.get(id).is_some_and(has_room))
+        else {
+            let id = self.segments.keys().next_back().map_or(0, |last| last + 1);
+            return Ok(Begun::Segment(NewSegment {
+                path: segment_path(&self.dir, id, kind),
+                id,
+                kind,
+                bytes: self.config.segment_bytes,
+                no_cow: self.no_cow,
+                preallocate: self.preallocate,
+            }));
         };
         let segment = self.segments.get(&id).expect("the active segment");
         let mut parts = [(0, 0); MAX_PARTS];
         for (part, len) in parts.iter_mut().zip(lens) {
             part.0 = *len;
         }
-        Ok(Some(Pending {
+        Ok(Begun::Record(Pending {
             file: segment.file.clone(),
             kind,
             hash: key,
@@ -1095,6 +1249,34 @@ impl PageStore {
             },
             written: false,
         }))
+    }
+
+    /// Records of its kind are appended to `made` from now on; the segment
+    /// they went to before is cut to them.
+    pub fn add_segment(&mut self, made: MadeSegment) {
+        let MadeSegment { id, kind, file } = made;
+        let full = self.active[kind as usize].replace(id);
+        if let Some(full) = full.and_then(|id| self.segments.get(&id)) {
+            self.chores.push(Chore::Cut(full.file.clone(), full.len));
+        }
+        self.segments.insert(
+            id,
+            Segment {
+                file: Arc::new(file),
+                kind,
+                len: 0,
+                last_used: 0,
+                stamped: None,
+                hashes: Vec::new(),
+                dirty: false,
+            },
+        );
+    }
+
+    /// The file work decided since the last call, to carry out outside of the
+    /// store.
+    pub fn chores(&mut self) -> Chores {
+        Chores(std::mem::take(&mut self.chores))
     }
 
     /// Makes the record `pending` wrote known, and says how many bytes of
@@ -1155,11 +1337,17 @@ impl PageStore {
             let record = parts.iter().map(|part| part.len as u64).sum();
             return Err(Error::TooLarge { record, segment: self.config.segment_bytes });
         }
-        let Some(mut pending) = self.begin(kind, hash, parent, depth, &lens)? else {
-            return Ok(false);
+        let mut pending = loop {
+            match self.begin(kind, hash, parent, depth, &lens)? {
+                Begun::Stored => return Ok(false),
+                Begun::Segment(new) => self.add_segment(new.make()?),
+                Begun::Record(pending) => break pending,
+            }
         };
         pending.write(parts)?;
-        Ok(self.commit(pending).is_some())
+        let stored = self.commit(pending).is_some();
+        self.chores().run();
+        Ok(stored)
     }
 
     /// Finds the record of `kind` under `hash`, which counts as a use.
@@ -1234,16 +1422,6 @@ impl PageStore {
         segments
     }
 
-    /// Cuts the segment `id` to its records: what was preallocated past them
-    /// goes back to the drive.
-    fn trim(&self, id: u32) {
-        let Some(segment) = self.segments.get(&id) else { return };
-        let long = segment.file.buffered.metadata().is_ok_and(|meta| meta.len() > segment.len);
-        if long {
-            let _ = segment.file.buffered.set_len(segment.len);
-        }
-    }
-
     fn remove_segment(&mut self, id: u32) {
         let Some(segment) = self.segments.remove(&id) else { return };
         for hash in &segment.hashes {
@@ -1253,7 +1431,7 @@ impl PageStore {
         }
         self.bytes -= segment.len;
         self.evicted += 1;
-        let _ = fs::remove_file(&segment.file.path);
+        self.chores.push(Chore::Remove(segment.file.path.clone()));
     }
 
     /// The segment to give up next: one that nothing reaches before one that
@@ -1277,12 +1455,7 @@ impl PageStore {
         let foreign_bytes = |foreign: &[Foreign]| foreign.iter().map(|f| f.bytes).sum::<u64>();
         while self.bytes + foreign_bytes(&self.foreign) > self.config.max_bytes {
             if let Some(foreign) = self.foreign.pop() {
-                // Leave a store alone that another process is using.
-                let in_use = File::open(foreign.path.join("LOCK"))
-                    .is_ok_and(|lock| matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
-                if !in_use {
-                    let _ = fs::remove_dir_all(&foreign.path);
-                }
+                self.chores.push(Chore::RemoveStore(foreign.path));
                 continue;
             }
             let Some(id) = self.victim() else { break };
@@ -1291,7 +1464,8 @@ impl PageStore {
     }
 
     /// Gives up segments until at least `bytes` are free again, whatever the
-    /// limit says: for a drive that is full. Returns the bytes freed.
+    /// limit says: for a drive that is full. Returns the bytes that are free once
+    /// [`PageStore::chores`] have run.
     pub fn make_room(&mut self, bytes: u64) -> u64 {
         let before = self.bytes;
         while before - self.bytes < bytes {
@@ -1303,11 +1477,13 @@ impl PageStore {
 }
 
 impl Drop for PageStore {
-    /// The segments being written are cut to their records.
+    /// The segments being written are cut to their records, and what was decided
+    /// about files is carried out: after the cut, which changes a file's time.
     fn drop(&mut self) {
-        for id in self.active.into_iter().flatten() {
-            self.trim(id);
+        for segment in self.active.iter().flatten().filter_map(|id| self.segments.get(id)) {
+            cut(&segment.file, segment.len);
         }
+        self.chores().run();
     }
 }
 

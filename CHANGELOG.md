@@ -59,6 +59,8 @@ the release's notes.
 - The first load with `--drafters dflash` and a free card ends its measurement of where the drafter is faster within minutes (#498)
 - Muse Glimmer's sliding layers keep only their window with `--kv q7` to `q4` too, so a smaller format takes less VRAM (#0)
 - The RAM tier of experts gives slots to the prompt cache only as the cache fills; it gave nearly all of them for a few pages, and an agent's turns could run at half speed (#508)
+- The prompt cache on a slow drive drops entries instead of making running requests wait (#512)
+- A log file on a busy drive no longer stops the requests that run (#512)
 
 ### Other
 
