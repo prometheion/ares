@@ -452,7 +452,7 @@ pub(super) struct State<B: MixtureGpu = Cuda> {
     staged: Option<(usize, u32)>,
 }
 
-impl<B: MixtureGpu> Part<B> {
+impl<B: Qwen4Gpu> Part<B> {
     /// Whether the part can read prompts layer by layer: its own scratch takes steps wider
     /// than the decode kernels, so a micro-batch runs on the many-row kernels.
     pub fn takes_passes(&self) -> bool {

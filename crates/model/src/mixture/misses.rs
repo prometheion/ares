@@ -302,7 +302,10 @@ impl<B: MixtureGpu> Misses<B> {
         layer: usize,
         source: Option<Arc<Board<B>>>,
         owned: &dyn Fn(u32) -> bool,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, Error>
+    where
+        B: Qwen4Gpu,
+    {
         let rows = env.record.dims().n_rows;
         Self::begin_with(part, env, feed, index, layer, 0, rows, source, None, owned)
     }
@@ -323,7 +326,10 @@ impl<B: MixtureGpu> Misses<B> {
         span: Arc<SpanPicks<B>>,
         relay: bool,
         owned: &dyn Fn(u32) -> bool,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, Error>
+    where
+        B: Qwen4Gpu,
+    {
         let board = relay.then(|| part.board());
         Self::begin_with(part, env, feed, index, layer, first, rows, board, Some(span), owned)
     }
@@ -340,7 +346,10 @@ impl<B: MixtureGpu> Misses<B> {
         source: Option<Arc<Board<B>>>,
         span: Option<Arc<SpanPicks<B>>>,
         owned: &dyn Fn(u32) -> bool,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, Error>
+    where
+        B: Qwen4Gpu,
+    {
         let at = feed.layout().store_layer(index, part.layer_range().start + layer);
         let n_experts = feed.layout().shapes[at].n_experts;
         // An expert the many-row kernels cannot hold is in no round (#76): the record refuses
@@ -398,7 +407,10 @@ impl<B: MixtureGpu> Misses<B> {
         feed: &mut Feed<B>,
         routed: bool,
         owned: &dyn Fn(u32) -> bool,
-    ) -> Result<Progress, Error> {
+    ) -> Result<Progress, Error>
+    where
+        B: Qwen4Gpu,
+    {
         loop {
             if !matches!(self.stage, Stage::Record | Stage::Split | Stage::Done) {
                 self.serve_cpu(part, env, feed)?;
@@ -600,7 +612,10 @@ impl<B: MixtureGpu> Misses<B> {
         part: &mut Part<B>,
         env: &StepEnv<'_, B>,
         feed: &mut Feed<B>,
-    ) -> Result<Progress, Error> {
+    ) -> Result<Progress, Error>
+    where
+        B: Qwen4Gpu,
+    {
         let ended = *self.rounds_ended.get_or_insert_with(Instant::now);
         if !self.serve_cpu(part, env, feed)? {
             return Ok(Progress::Waiting);
@@ -698,7 +713,10 @@ impl<B: MixtureGpu> Misses<B> {
         part: &mut Part<B>,
         env: &StepEnv<'_, B>,
         feed: &mut Feed<B>,
-    ) -> Result<bool, Error> {
+    ) -> Result<bool, Error>
+    where
+        B: Qwen4Gpu,
+    {
         if self.cpu.as_ref().is_some_and(WideCpu::is_done) {
             let cpu = self.cpu.take().expect("the CPU's part");
             let rows = cpu.rows();

@@ -30,8 +30,8 @@ use ares_cuda::{
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::qwen4exp::device::{
-    InRam, IndexerOut, LayerOut, MixtureGpu, ModelOptions, Options, PHASES, Phase, Probe, Profile,
-    PruneSetup, RoleMemory, Rows, Session, SessionOptions, Spread, Wanted, near_price,
+    InRam, IndexerOut, LayerOut, ModelOptions, Options, PHASES, Phase, Probe, Profile, PruneSetup,
+    Qwen4Gpu, RoleMemory, Rows, Session, SessionOptions, Spread, Wanted, near_price,
 };
 use ares_model::qwen4exp::reference::pieces;
 use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
@@ -158,7 +158,7 @@ fn session<'g, D: GpuDevice>(
     kv: CacheFormat,
 ) -> Session<'g, D::Gpu>
 where
-    D::Gpu: MixtureGpu,
+    D::Gpu: Qwen4Gpu,
 {
     let opts = options(devices.len(), c.n_layer, kv);
     let mut session = Session::open(gguf, c, w, devices, opts).expect("the model opens");
@@ -423,7 +423,7 @@ fn the_price_of_k_and_v_in_ram_is_measured_on_cuda_and_on_vulkan() {
 /// Measures the price of K and V in RAM on `device` for `config` and checks what it gave.
 fn near_price_on<D: GpuDevice>(device: &D, config: &Config, backend: &str)
 where
-    D::Gpu: MixtureGpu<Device = D>,
+    D::Gpu: Qwen4Gpu<Device = D>,
 {
     for kv in [CacheFormat::Q8, CacheFormat::Q6] {
         let price = near_price::<D::Gpu>(device, config, (kv, kv), 1 << 20).unwrap();
@@ -444,7 +444,7 @@ where
 /// [`every_layer_matches_the_reference`] on `devices`, which on CUDA reach each other by `route`.
 fn every_layer_matches<D: GpuDevice + Clone>(devices: Vec<D>, route: Option<Route>)
 where
-    D::Gpu: MixtureGpu,
+    D::Gpu: Qwen4Gpu,
 {
     let synthetic = model(11);
     let gguf = open("layers", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
@@ -1418,7 +1418,7 @@ fn windows_and_commits_give_what_certain_rows_give() {
 /// logits from a run with every expert in its slot.
 fn run_with_misses<D: GpuDevice + Clone>(devices: &[D], serve: Serve) -> f64
 where
-    D::Gpu: MixtureGpu,
+    D::Gpu: Qwen4Gpu,
 {
     run_with_misses_tuned(devices, serve, "", |_, _| {}).0
 }
@@ -1432,7 +1432,7 @@ fn run_with_misses_tuned<D: GpuDevice + Clone>(
     tune: impl Fn(&Config, &mut SessionOptions),
 ) -> (f64, StoreStats)
 where
-    D::Gpu: MixtureGpu,
+    D::Gpu: Qwen4Gpu,
 {
     let synthetic = model(31);
     let name = format!("misses-{serve:?}{tag}");
@@ -1896,7 +1896,7 @@ impl Probe for Fed<'_> {
 /// and of the residual after the layer.
 fn layers_with_misses<D: GpuDevice + Clone>(devices: &[D], serve: Serve) -> [f64; 3]
 where
-    D::Gpu: MixtureGpu,
+    D::Gpu: Qwen4Gpu,
 {
     layers_with_misses_of(devices, serve, GgmlType::IQ2_S, GgmlType::Q2_0)
 }
@@ -1910,7 +1910,7 @@ fn layers_with_misses_of<D: GpuDevice + Clone>(
     down_ty: GgmlType,
 ) -> [f64; 3]
 where
-    D::Gpu: MixtureGpu,
+    D::Gpu: Qwen4Gpu,
 {
     let synthetic = model_of(31, down_ty);
     let name = format!("fed-{serve:?}-{gate_ty}-{down_ty}");

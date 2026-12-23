@@ -35,6 +35,7 @@ impl Gpu for Cuda {
     type Lane = ares_cuda::Lane;
     type Parcel = ares_cuda::Parcel;
     type DflashKernels = ares_cuda::DflashKernels;
+    type DeepSeek41Kernels = ares_cuda::DeepSeek41Kernels;
     type IndexerKernels = ares_cuda::Q4Kernels;
     type NgramKernels = ares_cuda::Q4Kernels;
     type TowerKernels = ares_cuda::TowerKernels;
@@ -2986,5 +2987,647 @@ impl crate::ExchangeKernels<Cuda> for ares_cuda::Q4Kernels {
     ) -> Result<()> {
         // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::relay`.
         Ok(unsafe { ares_cuda::Q4Kernels::relay(self, stream, from, to, n_flags, bytes) }?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
+    fn load(device: &ares_cuda::Device) -> Result<Self> {
+        Ok(ares_cuda::DeepSeek41Kernels::load(device)?)
+    }
+
+    unsafe fn embed_streams(
+        &self,
+        stream: &Stream,
+        row: DevicePtr,
+        h: DevicePtr,
+        rows: u32,
+        dim: u32,
+        hc: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::embed_streams`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::embed_streams(self, stream, row, h, rows, dim, hc)
+        }?)
+    }
+
+    unsafe fn init_pre(&self, stream: &Stream, pre: DevicePtr, rows: u32, hc: u32) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::init_pre`.
+
+        Ok(unsafe { ares_cuda::DeepSeek41Kernels::init_pre(self, stream, pre, rows, hc) }?)
+    }
+
+    unsafe fn hc_mix(
+        &self,
+        stream: &Stream,
+        h: DevicePtr,
+        fn_ptr: DevicePtr,
+        hcdim: u32,
+        n_mix: u32,
+        rows: u32,
+        eps: f32,
+        mixes: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::hc_mix`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::hc_mix(
+                self, stream, h, fn_ptr, hcdim, n_mix, rows, eps, mixes,
+            )
+        }?)
+    }
+
+    unsafe fn hc_split(
+        &self,
+        stream: &Stream,
+        mixes: DevicePtr,
+        scale: DevicePtr,
+        base: DevicePtr,
+        hc: u32,
+        iters: u32,
+        eps: f32,
+        rows: u32,
+        pre: DevicePtr,
+        post: DevicePtr,
+        comb: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::hc_split`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::hc_split(
+                self, stream, mixes, scale, base, hc, iters, eps, rows, pre, post, comb,
+            )
+        }?)
+    }
+
+    unsafe fn hc_pre_norm(
+        &self,
+        stream: &Stream,
+        h: DevicePtr,
+        mix: DevicePtr,
+        weight: DevicePtr,
+        dim: u32,
+        hc: u32,
+        rows: u32,
+        eps: f32,
+        x: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::hc_pre_norm`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::hc_pre_norm(
+                self, stream, h, mix, weight, dim, hc, rows, eps, x,
+            )
+        }?)
+    }
+
+    unsafe fn hc_post(
+        &self,
+        stream: &Stream,
+        y: DevicePtr,
+        res: DevicePtr,
+        post: DevicePtr,
+        comb: DevicePtr,
+        dim: u32,
+        hc: u32,
+        rows: u32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::hc_post`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::hc_post(
+                self, stream, y, res, post, comb, dim, hc, rows, out,
+            )
+        }?)
+    }
+
+    unsafe fn swiglu_clamp_quant(
+        &self,
+        stream: &Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        lim: f32,
+        act: DevicePtr,
+        n_values: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::swiglu_clamp_quant`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::swiglu_clamp_quant(
+                self, stream, gate, up, lim, act, n_values,
+            )
+        }?)
+    }
+
+    unsafe fn swiglu_clamp_f16(
+        &self,
+        stream: &Stream,
+        gate: DevicePtr,
+        up: DevicePtr,
+        lim: f32,
+        act: DevicePtr,
+        n_rows: u32,
+        n_in: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::swiglu_clamp_f16`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::swiglu_clamp_f16(
+                self, stream, gate, up, lim, act, n_rows, n_in,
+            )
+        }?)
+    }
+
+    unsafe fn engram_dequant(
+        &self,
+        stream: &Stream,
+        staged: DevicePtr,
+        out: DevicePtr,
+        rows: u32,
+        row_bytes: u32,
+        row_dim: u32,
+        ty: GgmlType,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::engram_dequant`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::engram_dequant(
+                self, stream, staged, out, rows, row_bytes, row_dim, ty,
+            )
+        }?)
+    }
+
+    unsafe fn engram_gate(
+        &self,
+        stream: &Stream,
+        h: DevicePtr,
+        kv: DevicePtr,
+        w: DevicePtr,
+        hc: u32,
+        dim: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::engram_gate`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::engram_gate(self, stream, h, kv, w, hc, dim, rows, eps)
+        }?)
+    }
+
+    unsafe fn rope_table(
+        &self,
+        stream: &Stream,
+        positions: DevicePtr,
+        table: DevicePtr,
+        rot: u32,
+        rows: u32,
+        freq_base: f32,
+        factor: f32,
+        original_context: u32,
+        beta_fast: f32,
+        beta_slow: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::rope_table`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::rope_table(
+                self,
+                stream,
+                positions,
+                table,
+                rot,
+                rows,
+                freq_base,
+                factor,
+                original_context,
+                beta_fast,
+                beta_slow,
+            )
+        }?)
+    }
+
+    unsafe fn finish_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        n_vec: u32,
+        len: u32,
+        stride: u64,
+        weight: Option<DevicePtr>,
+        eps: f32,
+        rope_dim: u32,
+        vectors_per_position: u32,
+        rope: Option<DevicePtr>,
+        inverse: bool,
+        quant: u32,
+        dst_f16: bool,
+        dst: Option<DevicePtr>,
+        dst_stride: u64,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::finish_f32`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::finish_f32(
+                self,
+                stream,
+                x,
+                n_vec,
+                len,
+                stride,
+                weight,
+                eps,
+                rope_dim,
+                vectors_per_position,
+                rope,
+                inverse,
+                quant,
+                dst_f16,
+                dst,
+                dst_stride,
+            )
+        }?)
+    }
+
+    unsafe fn store_entry_rows(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        n_vec: u32,
+        len: u32,
+        src_stride: u64,
+        cells: Option<DevicePtr>,
+        cell0: u32,
+        cell_step: u32,
+        attn_table: DevicePtr,
+        table_base: u32,
+        exact_pool: Option<DevicePtr>,
+        conv_pool: DevicePtr,
+        geo: &CacheGeometry,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::store_entry_rows`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::store_entry_rows(
+                self, stream, src, n_vec, len, src_stride, cells, cell0, cell_step, attn_table,
+                table_base, exact_pool, conv_pool, geo,
+            )
+        }?)
+    }
+
+    unsafe fn store_index_keys(
+        &self,
+        stream: &Stream,
+        src: DevicePtr,
+        n_vec: u32,
+        key_dim: u32,
+        src_stride: u64,
+        cells: Option<DevicePtr>,
+        key_table: DevicePtr,
+        table_base: u32,
+        key_pool: DevicePtr,
+        slot_bytes: u64,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::store_index_keys`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::store_index_keys(
+                self, stream, src, n_vec, key_dim, src_stride, cells, key_table, table_base,
+                key_pool, slot_bytes,
+            )
+        }?)
+    }
+
+    unsafe fn compress_pool(
+        &self,
+        stream: &Stream,
+        kv_proj: DevicePtr,
+        gate_proj: DevicePtr,
+        weight: DevicePtr,
+        kv_state: DevicePtr,
+        score_state: DevicePtr,
+        ratio: u32,
+        p0: i64,
+        rows: u32,
+        dim: u32,
+        eps: f32,
+        latent: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::compress_pool`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::compress_pool(
+                self,
+                stream,
+                kv_proj,
+                gate_proj,
+                weight,
+                kv_state,
+                score_state,
+                ratio,
+                p0,
+                rows,
+                dim,
+                eps,
+                latent,
+            )
+        }?)
+    }
+
+    unsafe fn indexer_rope_table(
+        &self,
+        stream: &Stream,
+        positions: DevicePtr,
+        table: DevicePtr,
+        rot: u32,
+        rows: u32,
+        freq_base: f32,
+        factor: f32,
+        original_context: u32,
+        beta_fast: f32,
+        beta_slow: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::indexer_rope_table`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::indexer_rope_table(
+                self,
+                stream,
+                positions,
+                table,
+                rot,
+                rows,
+                freq_base,
+                factor,
+                original_context,
+                beta_fast,
+                beta_slow,
+            )
+        }?)
+    }
+
+    unsafe fn indexer_query_finish(
+        &self,
+        stream: &Stream,
+        q: DevicePtr,
+        rope: DevicePtr,
+        out: DevicePtr,
+        rows: u32,
+        n_head: u32,
+        key_dim: u32,
+        rope_dim: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::indexer_query_finish`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::indexer_query_finish(
+                self, stream, q, rope, out, rows, n_head, key_dim, rope_dim,
+            )
+        }?)
+    }
+
+    unsafe fn indexer_key_finish(
+        &self,
+        stream: &Stream,
+        k: DevicePtr,
+        k_norm: DevicePtr,
+        rope: DevicePtr,
+        key_table: DevicePtr,
+        key_pool: DevicePtr,
+        table_base: u32,
+        cell0: u32,
+        rows: u32,
+        key_dim: u32,
+        rope_dim: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::indexer_key_finish`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::indexer_key_finish(
+                self, stream, k, k_norm, rope, key_table, key_pool, table_base, cell0, rows,
+                key_dim, rope_dim, eps,
+            )
+        }?)
+    }
+
+    unsafe fn indexer_score(
+        &self,
+        stream: &Stream,
+        q: DevicePtr,
+        w: DevicePtr,
+        wscale: f32,
+        key_pool: DevicePtr,
+        key_table: DevicePtr,
+        table_base: u32,
+        key_dim: u32,
+        n_head: u32,
+        n_cells: DevicePtr,
+        cand_mask: Option<DevicePtr>,
+        cand_block: u32,
+        mask_stride_words: u32,
+        rows: u32,
+        max_cells: u32,
+        scores: DevicePtr,
+        score_stride: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::indexer_score`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::indexer_score(
+                self,
+                stream,
+                q,
+                w,
+                wscale,
+                key_pool,
+                key_table,
+                table_base,
+                key_dim,
+                n_head,
+                n_cells,
+                cand_mask,
+                cand_block,
+                mask_stride_words,
+                rows,
+                max_cells,
+                scores,
+                score_stride,
+            )
+        }?)
+    }
+
+    unsafe fn candidate_max(
+        &self,
+        stream: &Stream,
+        scores: DevicePtr,
+        n_cells: DevicePtr,
+        block_scores: DevicePtr,
+        rows: u32,
+        score_stride: u32,
+        block_stride: u32,
+        block: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::candidate_max`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::candidate_max(
+                self,
+                stream,
+                scores,
+                n_cells,
+                block_scores,
+                rows,
+                score_stride,
+                block_stride,
+                block,
+            )
+        }?)
+    }
+
+    unsafe fn candidate_blocks(
+        &self,
+        stream: &Stream,
+        block_scores: DevicePtr,
+        n_blocks: DevicePtr,
+        mask_words: DevicePtr,
+        rows: u32,
+        block_stride: u32,
+        topk_blocks: u32,
+        mask_stride_words: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::candidate_blocks`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::candidate_blocks(
+                self,
+                stream,
+                block_scores,
+                n_blocks,
+                mask_words,
+                rows,
+                block_stride,
+                topk_blocks,
+                mask_stride_words,
+            )
+        }?)
+    }
+
+    unsafe fn select_cells(
+        &self,
+        stream: &Stream,
+        scores: DevicePtr,
+        n_cells: DevicePtr,
+        cells: DevicePtr,
+        counts: DevicePtr,
+        rows: u32,
+        score_stride: u32,
+        top_k: u32,
+        cell_stride: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::select_cells`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::select_cells(
+                self,
+                stream,
+                scores,
+                n_cells,
+                cells,
+                counts,
+                rows,
+                score_stride,
+                top_k,
+                cell_stride,
+            )
+        }?)
+    }
+
+    unsafe fn sparse_attn(
+        &self,
+        stream: &Stream,
+        geo: &CacheGeometry,
+        items: DevicePtr,
+        ranges: DevicePtr,
+        rows: DevicePtr,
+        row_ids: DevicePtr,
+        n_items: u32,
+        tables: DevicePtr,
+        exact_pool: DevicePtr,
+        converted_pool: DevicePtr,
+        far_pool: DevicePtr,
+        far_map: DevicePtr,
+        far_blocks: DevicePtr,
+        q: DevicePtr,
+        st_acc: DevicePtr,
+        st_lse: DevicePtr,
+        scale: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::sparse_attn`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::sparse_attn(
+                self,
+                stream,
+                geo,
+                items,
+                ranges,
+                rows,
+                row_ids,
+                n_items,
+                tables,
+                exact_pool,
+                converted_pool,
+                far_pool,
+                far_map,
+                far_blocks,
+                q,
+                st_acc,
+                st_lse,
+                scale,
+            )
+        }?)
+    }
+
+    unsafe fn attn_merge(
+        &self,
+        stream: &Stream,
+        rows: DevicePtr,
+        st_acc: DevicePtr,
+        st_lse: DevicePtr,
+        sinks: DevicePtr,
+        n_rows: u32,
+        n_head: u32,
+        dim: u32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::attn_merge`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::attn_merge(
+                self, stream, rows, st_acc, st_lse, sinks, n_rows, n_head, dim, out,
+            )
+        }?)
+    }
+
+    unsafe fn attn_finish(
+        &self,
+        stream: &Stream,
+        out: DevicePtr,
+        positions: DevicePtr,
+        freqs: DevicePtr,
+        n_rows: u32,
+        n_head: u32,
+        dim: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::DeepSeek41Kernels::attn_finish`.
+
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::attn_finish(
+                self, stream, out, positions, freqs, n_rows, n_head, dim,
+            )
+        }?)
     }
 }

@@ -240,3 +240,17 @@ claves en `/tmp/ds4-mapping-report.md`.
   `a_row_of_a_window_has_the_bits_it_has_alone` falla con
   `CUDA_ERROR_ILLEGAL_ADDRESS` en la 2080 Ti; el resto de atención pasa al
   ejecutarse aislado. Investigar si es previo/ajeno a los kernels nuevos.
+
+
+## Fase 4: base del runtime (2026-12-23)
+
+- `ares-gpu`: trait `DeepSeek41Kernels<Gpu>` con los 26 métodos y reenvío CUDA;
+  Vulkan rechaza por nombre con `NoDeepSeek41`.
+- `ares-model`: `MixtureGpu` separado de `Qwen4Gpu` para que `Feed`/`Flow`/
+  `Board`/`Usage`/`PruneMask` sirvan a otros modelos; `runtime/state.rs`
+  (layout/checkpoint versionado, 11 tests) y `runtime/engram.rs` (hash exacto,
+  feed sobre `RowReader`, 6 tests).
+- `ares-server`: arquitectura `deepseek41` registrada, validación de opciones y
+  esqueleto de carga (`load/deepseek41.rs`); la carga real queda tras
+  `TODO(deepseek41)` porque falta `DeepSeek41` en el runtime.
+- Clippy y tests unitarios de state/engram y servidor en verde.

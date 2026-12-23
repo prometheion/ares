@@ -3,12 +3,13 @@
 //! The mixture's parts, flow and store are generic over the backend (`B: MixtureGpu`) and
 //! monomorphized: every kernel goes through `ares-gpu`'s traits (`Kernels`, `LayerKernels`,
 //! `AttentionKernels`, `ExpertKernels`, `ExpertRowKernels`, `MixerKernels`,
-//! `ExchangeKernels`, `IndexerKernels`, `NgramKernels`). This trait holds the few things
-//! those traits do not cover: the slot memory of the expert store (`SlotMemory`), the
+//! `ExchangeKernels`, `IndexerKernels`, `NgramKernels`). [`MixtureGpu`] holds the few
+//! things those traits do not cover: the slot memory of the expert store (`SlotMemory`), the
 //! planner's configuration the mixture sizes its partial states for, the route between
 //! devices and their peer access, host memory the device reads and writes in place, and
 //! the escape of kernels that wait for a peer. CUDA has all of them; Vulkan refuses by name
-//! what it lacks (the exchange between devices on every layer, #42).
+//! what it lacks (the exchange between devices on every layer, #42). [`Qwen4Gpu`] adds the
+//! Qwen4-Experts kernels and how the model opens its parts on each backend.
 
 use ares_gpu::{Cuda, DevicePtr, Gpu, Route, Vulkan};
 use ares_runtime::{DeviceContext, DeviceModel, ModelError};
@@ -51,10 +52,6 @@ pub trait MixtureGpu: SlotMemory {
     /// than `MAX_BATCH` rows takes; where not, every step takes at most that many rows and a
     /// prompt goes through the decode kernels a step at a time.
     const EXPERT_ROWS: bool;
-
-    /// The kernels of [`Q4`] on `device`.
-    #[doc(hidden)]
-    fn q4(device: &Self::Device) -> Result<Q4<Self>, ModelError>;
 
     /// The planner's configuration on the device of `attention`, where the part's frame sized
     /// the partial states for `sized` (CUDA's configuration without waves of prompt rows
@@ -117,6 +114,17 @@ pub trait MixtureGpu: SlotMemory {
     /// measurement of the device.
     fn multiprocessors(device: &Self::Device) -> u32;
 
+    /// The bytes of VRAM the engine may take of `device` at most: its memory, less a cap the
+    /// operator set.
+    fn memory_limit(device: &Self::Device) -> u64;
+}
+
+/// A backend that runs the Qwen4-Experts mixture.
+pub trait Qwen4Gpu: MixtureGpu {
+    /// The kernels of [`Q4`] on `device`.
+    #[doc(hidden)]
+    fn q4(device: &Self::Device) -> Result<Q4<Self>, ModelError>;
+
     /// [`Model::open`](ares_runtime::Model::open) of `model` on a CUDA device.
     #[doc(hidden)]
     fn open_cuda(
@@ -130,10 +138,6 @@ pub trait MixtureGpu: SlotMemory {
         model: &Qwen4Exp<Self>,
         cx: DeviceContext<'_, Vulkan>,
     ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError>;
-
-    /// The bytes of VRAM the engine may take of `device` at most: its memory, less a cap the
-    /// operator set.
-    fn memory_limit(device: &Self::Device) -> u64;
 }
 
 impl MixtureGpu for Cuda {
@@ -142,30 +146,6 @@ impl MixtureGpu for Cuda {
     const EXCHANGE: bool = true;
     const DFLASH: bool = true;
     const EXPERT_ROWS: bool = true;
-
-    fn open_cuda(
-        model: &Qwen4Exp<Self>,
-        cx: DeviceContext<'_, Cuda>,
-    ) -> Result<Box<dyn DeviceModel<Cuda>>, ModelError> {
-        model.open_here(cx)
-    }
-
-    fn open_vulkan(
-        _model: &Qwen4Exp<Self>,
-        _cx: DeviceContext<'_, Vulkan>,
-    ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
-        Err(invalid("the model was opened for CUDA devices, not Vulkan ones"))
-    }
-
-    fn q4(device: &ares_cuda::Device) -> Result<Q4<Self>, ModelError> {
-        let kernels = ares_cuda::Q4Kernels::load(device)?;
-        Ok(Q4 {
-            mixer: kernels.clone(),
-            exchange: kernels.clone(),
-            indexer: kernels.clone(),
-            ngram: kernels,
-        })
-    }
 
     fn plan_config(
         attention: &ares_cuda::AttentionKernels,
@@ -234,6 +214,32 @@ impl MixtureGpu for Cuda {
     }
 }
 
+impl Qwen4Gpu for Cuda {
+    fn q4(device: &ares_cuda::Device) -> Result<Q4<Self>, ModelError> {
+        let kernels = ares_cuda::Q4Kernels::load(device)?;
+        Ok(Q4 {
+            mixer: kernels.clone(),
+            exchange: kernels.clone(),
+            indexer: kernels.clone(),
+            ngram: kernels,
+        })
+    }
+
+    fn open_cuda(
+        model: &Qwen4Exp<Self>,
+        cx: DeviceContext<'_, Cuda>,
+    ) -> Result<Box<dyn DeviceModel<Cuda>>, ModelError> {
+        model.open_here(cx)
+    }
+
+    fn open_vulkan(
+        _model: &Qwen4Exp<Self>,
+        _cx: DeviceContext<'_, Vulkan>,
+    ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
+        Err(invalid("the model was opened for CUDA devices, not Vulkan ones"))
+    }
+}
+
 impl MixtureGpu for Vulkan {
     // Refused by name by `ares_vulkan::ExpertKernels` (#214).
     const READS_IN_RAM: bool = false;
@@ -244,30 +250,6 @@ impl MixtureGpu for Vulkan {
     const DFLASH: bool = false;
     // `ares_gpu::NoExpertRows`: refused by name at load.
     const EXPERT_ROWS: bool = false;
-
-    fn open_cuda(
-        _model: &Qwen4Exp<Self>,
-        _cx: DeviceContext<'_, Cuda>,
-    ) -> Result<Box<dyn DeviceModel<Cuda>>, ModelError> {
-        Err(invalid("the model was opened for Vulkan devices, not CUDA ones"))
-    }
-
-    fn open_vulkan(
-        model: &Qwen4Exp<Self>,
-        cx: DeviceContext<'_, Vulkan>,
-    ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
-        model.open_here(cx)
-    }
-
-    fn q4(device: &ares_vulkan::Device) -> Result<Q4<Self>, ModelError> {
-        let kernels = ares_vulkan::Q4Kernels::load(device)?;
-        Ok(Q4 {
-            mixer: kernels.clone(),
-            exchange: kernels.clone(),
-            indexer: kernels.clone(),
-            ngram: kernels,
-        })
-    }
 
     fn plan_config(
         attention: &ares_vulkan::AttentionKernels,
@@ -343,6 +325,32 @@ impl MixtureGpu for Vulkan {
     }
 }
 
+impl Qwen4Gpu for Vulkan {
+    fn q4(device: &ares_vulkan::Device) -> Result<Q4<Self>, ModelError> {
+        let kernels = ares_vulkan::Q4Kernels::load(device)?;
+        Ok(Q4 {
+            mixer: kernels.clone(),
+            exchange: kernels.clone(),
+            indexer: kernels.clone(),
+            ngram: kernels,
+        })
+    }
+
+    fn open_cuda(
+        _model: &Qwen4Exp<Self>,
+        _cx: DeviceContext<'_, Cuda>,
+    ) -> Result<Box<dyn DeviceModel<Cuda>>, ModelError> {
+        Err(invalid("the model was opened for Vulkan devices, not CUDA ones"))
+    }
+
+    fn open_vulkan(
+        model: &Qwen4Exp<Self>,
+        cx: DeviceContext<'_, Vulkan>,
+    ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
+        model.open_here(cx)
+    }
+}
+
 /// The planner's configuration of each Vulkan device, kept for the process from its first
 /// measurement (`AttentionKernels::load` measures the workgroups the device runs at once,
 /// which may come out a step of its ladder apart from one load to the next): the placement,
@@ -381,7 +389,7 @@ mod kept_plan {
 
 /// The traits of `ares-gpu` whose methods the mixture calls, for `use prelude::*`.
 pub(crate) mod prelude {
-    pub(crate) use super::MixtureGpu;
+    pub(crate) use super::{MixtureGpu, Qwen4Gpu};
     pub(crate) use ares_gpu::{
         AttentionKernels as _, Device as _, DeviceBuffer as _, Event as _, ExchangeKernels as _,
         ExpertKernels as _, ExpertRowKernels as _, Kernels as _, Lane as _, LayerKernels as _,

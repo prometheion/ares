@@ -12,7 +12,7 @@ use ares_api::{
     Engine, Event, EventSink, ExpertStats, GenerateRequest, Prompt, RequestId, Sampling,
 };
 use ares_core::units::{Bytes, MIB};
-use ares_model::qwen4exp::device::{MixtureGpu, ProfileFound, ProfileReport, Qwen4Exp};
+use ares_model::qwen4exp::device::{ProfileFound, ProfileReport, Qwen4Exp, Qwen4Gpu};
 use ares_runtime::{Model, Runtime};
 
 use crate::load::LoadError;
@@ -66,7 +66,7 @@ pub(super) fn profile_dir(options: &LoadOptions) -> Option<PathBuf> {
 /// stops; the model was given it, [`Qwen4Exp::with_stop`]) the fill ends at
 /// its next turn and the warm-up is cancelled: the model is loaded with what
 /// its tiers hold, for the stop to unload it.
-pub(super) fn fill_tiers<B: MixtureGpu>(
+pub(super) fn fill_tiers<B: Qwen4Gpu>(
     runtime: &Runtime,
     model: &Qwen4Exp<B>,
     name: &str,
@@ -161,7 +161,7 @@ fn after() -> String {
 /// Measures the price of a step on the tiers the fill left ([`Runtime::measure_prices`]), with a
 /// line when it starts, what it read of the experts every [`PROGRESS_EVERY`], and the table of
 /// prices when it ends ([`super::log_prices`] gives the time).
-pub(super) fn measure_prices<B: MixtureGpu>(
+pub(super) fn measure_prices<B: Qwen4Gpu>(
     runtime: &Runtime,
     model: &Qwen4Exp<B>,
 ) -> Result<(), LoadError> {
@@ -227,7 +227,7 @@ fn experts_line(now: &ExpertStats, then: &ExpertStats, seconds: f64) -> String {
 
 /// Logs what serving a miss costs on this machine, as the expert store
 /// measured it: a CPU job by the types of the experts, an upload by device.
-pub(super) fn log_expert_costs<B: MixtureGpu>(model: &Qwen4Exp<B>) {
+pub(super) fn log_expert_costs<B: Qwen4Gpu>(model: &Qwen4Exp<B>) {
     let Some(costs) = model.expert_costs() else { return };
     let us = |t: Option<f64>| t.map_or("-".to_owned(), |t| format!("{:.0}", t * 1e6));
     let cpu = costs
@@ -289,7 +289,7 @@ impl WarmUp {
 /// of a thousand tokens, against ten seconds once the slots are filled). Says
 /// how far it is every [`PROGRESS_EVERY`]; cut after [`WARM_UP_BOUND`] or when
 /// `stop` is set (the request is cancelled, and what its steps used stays).
-fn warm_up<B: MixtureGpu>(
+fn warm_up<B: Qwen4Gpu>(
     runtime: &Runtime,
     model: &Qwen4Exp<B>,
     name: &str,

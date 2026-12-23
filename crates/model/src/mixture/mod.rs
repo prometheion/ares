@@ -57,7 +57,7 @@ mod usage;
 mod yielding;
 
 pub use crate::pipeline::away::AwayReport;
-pub use backend::MixtureGpu;
+pub use backend::{MixtureGpu, Qwen4Gpu};
 pub use board::Board;
 pub use feed::Fill;
 pub use load::{LayerShare, Role};

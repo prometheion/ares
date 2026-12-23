@@ -122,7 +122,7 @@ impl OpenError {
 }
 
 /// A `qwen4exp` model file, placed.
-pub struct Qwen4Exp<B: MixtureGpu = Cuda> {
+pub struct Qwen4Exp<B: Qwen4Gpu = Cuda> {
     gguf: Arc<Gguf>,
     config: Config,
     opts: ModelOptions,
@@ -188,7 +188,7 @@ pub struct Qwen4Exp<B: MixtureGpu = Cuda> {
     gone: DropLatch,
 }
 
-impl<B: MixtureGpu> std::fmt::Debug for Qwen4Exp<B> {
+impl<B: Qwen4Gpu> std::fmt::Debug for Qwen4Exp<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Qwen4Exp")
             .field("name", &self.text.name)
@@ -209,7 +209,7 @@ pub struct StageReport {
     pub group_wait: Option<f64>,
 }
 
-impl<B: MixtureGpu> Qwen4Exp<B> {
+impl<B: Qwen4Gpu> Qwen4Exp<B> {
     /// Reads the configuration of `gguf` and decides the placement on
     /// `devices`. `tokenizer` is the model's (`Tokenizer::from_gguf`);
     /// `context` is the longest sequence the model is served with
@@ -866,7 +866,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     }
 }
 
-impl<B: MixtureGpu> Qwen4Exp<B> {
+impl<B: Qwen4Gpu> Qwen4Exp<B> {
     /// Whether the model on `devices` devices reads a prompt wider than the parts' own
     /// scratch layer by layer: asked for, with micro-batches the many-row kernels take, K and
     /// V without an exact pool (whose tiles convert per step for every layer at once), no
@@ -924,7 +924,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
     }
 }
 
-impl<B: MixtureGpu> Model for Qwen4Exp<B> {
+impl<B: Qwen4Gpu> Model for Qwen4Exp<B> {
     text_half!();
 
     fn vocab(&self) -> u32 {
@@ -1186,7 +1186,7 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
     }
 }
 
-impl<B: MixtureGpu> Qwen4Exp<B> {
+impl<B: Qwen4Gpu> Qwen4Exp<B> {
     /// Records the pairs one part bound, and once every part has opened checks that every
     /// adapter pair was bound somewhere and drops the host's dequantized copies.
     pub(super) fn note_lora_part(&self, part: &Part<B>) -> Result<(), ModelError> {

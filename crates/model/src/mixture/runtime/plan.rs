@@ -337,7 +337,7 @@ fn lend_pieces(slots: u64, floor: u64, sizes: &[(u64, usize)], largest: u64) -> 
 /// closed again, and under `Spread::Trial` the split by layers beside them
 /// (`roles.rs`): the placement's `Placement::trial` says what that found. A
 /// caller that places the model again pins the choice.
-pub fn place<B: MixtureGpu>(
+pub fn place<B: Qwen4Gpu>(
     gguf: &Gguf,
     devices: &[B::Device],
     opts: &ModelOptions,
@@ -437,7 +437,7 @@ pub fn place_for<C: ares_gpu::PlanConfig>(
     )
 }
 
-pub(super) fn place_in<B: MixtureGpu>(
+pub(super) fn place_in<B: Qwen4Gpu>(
     gguf: &Gguf,
     config: &Config,
     weights: &Weights<'_>,

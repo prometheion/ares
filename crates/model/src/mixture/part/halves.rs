@@ -17,7 +17,7 @@ use crate::mixture::backend::prelude::*;
 use crate::pipeline::halves::{Buffer, Input, Mark, Ops};
 use crate::pipeline::weights::{AttentionW, IndexerW, Mat, RecurrentW};
 
-impl<B: MixtureGpu> Part<B> {
+impl<B: Qwen4Gpu> Part<B> {
     /// Where the indexer of layer `at` keeps its pooled keys.
     fn index_key_table(&self, env: &StepEnv<'_, B>, at: &AttentionAt) -> Keys {
         Keys {
@@ -34,7 +34,7 @@ impl<B: MixtureGpu> Part<B> {
     }
 }
 
-impl<B: MixtureGpu> Ops for Part<B> {
+impl<B: Qwen4Gpu> Ops for Part<B> {
     type Env<'e> = StepEnv<'e, B>;
     type RecurrentAt = RecurrentAt;
     /// The layer's index in the part, and where its pools and state are.

@@ -144,7 +144,7 @@ struct PlanBox {
     ram_start: u64,
 }
 
-impl<B: MixtureGpu> Qwen4Exp<B> {
+impl<B: Qwen4Gpu> Qwen4Exp<B> {
     /// Opens the part of the device thread `cx` is of, the parts of the other
     /// devices at the same time on their threads.
     pub(super) fn open_part(

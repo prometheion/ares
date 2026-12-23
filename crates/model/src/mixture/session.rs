@@ -286,7 +286,7 @@ impl<B: MixtureGpu> Deref for StoreRef<'_, B> {
 }
 
 /// A model on its devices, stepped by hand.
-pub struct Session<'g, B: MixtureGpu = Cuda> {
+pub struct Session<'g, B: Qwen4Gpu = Cuda> {
     c: Config,
     /// The weights the session was opened from, which it does not outlive.
     _weights: &'g Weights<'g>,
@@ -322,13 +322,13 @@ pub struct Session<'g, B: MixtureGpu = Cuda> {
     lora_scales_at: Vec<(B::PinnedBuffer, DevicePtr)>,
 }
 
-impl<B: MixtureGpu> std::fmt::Debug for Session<'_, B> {
+impl<B: Qwen4Gpu> std::fmt::Debug for Session<'_, B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session").field("placement", &self.placement).finish_non_exhaustive()
     }
 }
 
-impl<'g, B: MixtureGpu> Session<'g, B> {
+impl<'g, B: Qwen4Gpu> Session<'g, B> {
     /// Opens the model of `gguf` on `devices`: places the layers, uploads
     /// the dense weights, and builds the expert store with empty tiers
     /// ([`Session::fill`] fills them). A dense model is refused by name
@@ -1196,7 +1196,7 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
     }
 }
 
-impl<B: MixtureGpu> Drop for Session<'_, B> {
+impl<B: Qwen4Gpu> Drop for Session<'_, B> {
     fn drop(&mut self) {
         // Nothing of the session may be freed under a kernel that still
         // runs, and nothing may synchronise with a device while a kernel

@@ -27,7 +27,7 @@ use ares_gpu::GpuDevice;
 use ares_model::lora::LoraSet;
 use ares_model::qwen4exp::device::{HandOver, StageReport};
 use ares_model::qwen4exp::device::{
-    MixtureGpu, ModelOptions, MtpDrafted, MtpWindow, Options, Qwen4Exp, Rows, Session,
+    ModelOptions, MtpDrafted, MtpWindow, Options, Qwen4Exp, Qwen4Gpu, Rows, Session,
     SessionOptions, Spread, Wanted, WorkerLag,
 };
 use ares_model::qwen4exp::reference::Observer;
@@ -214,7 +214,7 @@ fn options(
 
 /// The model of the runtime with the made-up words (a prompt is `t5 t9 ...`, a token
 /// prints as `t5 `), with its prefix cache or without.
-fn made<B: MixtureGpu>(inner: &Arc<Qwen4Exp<B>>, cache: Cache) -> Wrapped {
+fn made<B: Qwen4Gpu>(inner: &Arc<Qwen4Exp<B>>, cache: Cache) -> Wrapped {
     Wrapped::new(inner.clone()).words().cache(cache == Cache::On)
 }
 
@@ -371,7 +371,7 @@ fn start_on<D: GpuDevice>(
     cache: Cache,
 ) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
 where
-    D::Gpu: MixtureGpu + ares_runtime::Backend,
+    D::Gpu: Qwen4Gpu + ares_runtime::Backend,
 {
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
@@ -541,7 +541,7 @@ fn submit_sampled(
 /// device's: a made-up model has near ties that the difference flips. What a
 /// test compares with the session's answer, whose experts all have slots, is
 /// therefore an answer from a store that was filled.
-fn warm<B: MixtureGpu>(model: &Qwen4Exp<B>) {
+fn warm<B: Qwen4Gpu>(model: &Qwen4Exp<B>) {
     let n_experts = model.config().experts().count as u32;
     model
         .fill(&mut |_| (0..n_experts).collect())
@@ -559,7 +559,7 @@ fn warm<B: MixtureGpu>(model: &Qwen4Exp<B>) {
 }
 
 /// No expert a step picked since `warm` was missing from its slot.
-fn assert_nothing_missed<B: MixtureGpu>(model: &Qwen4Exp<B>, what: &str) {
+fn assert_nothing_missed<B: Qwen4Gpu>(model: &Qwen4Exp<B>, what: &str) {
     let stats = model.take_store_stats().expect("the parts are open");
     assert!(stats.picks > 0 && stats.picks == stats.hits, "{what}: {stats:?}");
 }
@@ -1091,7 +1091,7 @@ fn start_near_on<D: GpuDevice>(
     cells: u32,
 ) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
 where
-    D::Gpu: MixtureGpu + ares_runtime::Backend,
+    D::Gpu: Qwen4Gpu + ares_runtime::Backend,
 {
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
@@ -1262,7 +1262,7 @@ fn copies_of_far_blocks_change_no_token() {
 }
 
 /// Fills the tiers as [`warm`] does; whether every expert has a slot in VRAM.
-fn fill_every_slot<B: MixtureGpu>(model: &Qwen4Exp<B>) -> bool {
+fn fill_every_slot<B: Qwen4Gpu>(model: &Qwen4Exp<B>) -> bool {
     let n_experts = model.config().experts().count as u32;
     model
         .fill(&mut |_| (0..n_experts).collect())
@@ -2077,7 +2077,7 @@ fn start_passing_near_on<D: GpuDevice>(
     config: RuntimeConfig,
 ) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
 where
-    D::Gpu: MixtureGpu + ares_runtime::Backend,
+    D::Gpu: Qwen4Gpu + ares_runtime::Backend,
 {
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
@@ -4041,7 +4041,7 @@ fn start_window_on<D: GpuDevice>(
     window: MtpWindow,
 ) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
 where
-    D::Gpu: MixtureGpu + ares_runtime::Backend,
+    D::Gpu: Qwen4Gpu + ares_runtime::Backend,
 {
     start_window_files_on(
         devices,
@@ -4061,7 +4061,7 @@ fn start_window_files_on<D: GpuDevice>(
     window: MtpWindow,
 ) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
 where
-    D::Gpu: MixtureGpu + ares_runtime::Backend,
+    D::Gpu: Qwen4Gpu + ares_runtime::Backend,
 {
     start_window_files_sized(devices, files, placement, (near, pass), window, None)
 }
@@ -4077,7 +4077,7 @@ fn start_window_files_sized<D: GpuDevice>(
     slot_bytes: Option<u64>,
 ) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
 where
-    D::Gpu: MixtureGpu + ares_runtime::Backend,
+    D::Gpu: Qwen4Gpu + ares_runtime::Backend,
 {
     let gguf = Gguf::open(files.0).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
@@ -4117,7 +4117,7 @@ where
 /// The model of `runtime` answers a prompt drafting with its MTP block from a filled store, and
 /// each link of the block's chains drafts what the reference's chain drafts from the same cells
 /// (a near tie excepted). Shuts the runtime down.
-fn drafts_what_the_reference_drafts<B: MixtureGpu>(
+fn drafts_what_the_reference_drafts<B: Qwen4Gpu>(
     what: &str,
     runtime: Runtime,
     model: &Qwen4Exp<B>,
@@ -4128,7 +4128,7 @@ fn drafts_what_the_reference_drafts<B: MixtureGpu>(
 /// [`drafts_what_the_reference_drafts`] for `prompt`, the block's links over the newest
 /// `newest` cells when given, in the reference as on the device (#327); `all_hit`: every pick of
 /// the answer found its expert in a slot (no pass took them).
-fn drafts_what_the_reference_drafts_over<B: MixtureGpu>(
+fn drafts_what_the_reference_drafts_over<B: Qwen4Gpu>(
     what: &str,
     runtime: Runtime,
     model: &Qwen4Exp<B>,
@@ -4857,7 +4857,7 @@ fn start_far_on<D: GpuDevice>(
     draft: bool,
 ) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
 where
-    D::Gpu: MixtureGpu + ares_runtime::Backend,
+    D::Gpu: Qwen4Gpu + ares_runtime::Backend,
 {
     let gguf = Gguf::open(gguf_path(seed)).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
@@ -4917,7 +4917,7 @@ fn drafts_with_the_blocks_k_and_v_in_ram_change_no_token_on_vulkan() {
 
 /// The replies of a model `start` opens (with its MTP block when asked) with page 0 alone in
 /// VRAM, without drafts and with: what differs.
-fn far_drafts_change_no_token<B: MixtureGpu>(
+fn far_drafts_change_no_token<B: Qwen4Gpu>(
     what: &str,
     start: impl Fn(bool) -> (Runtime, Arc<Qwen4Exp<B>>),
 ) -> Vec<String> {
@@ -5518,14 +5518,14 @@ const TREE_SLOT_BYTES: u64 = 5 << 20;
 /// A mixture's own MTP block drafts best-first trees from the sampler's candidates (no tree of
 /// the test's): they change no token of a greedy answer, a tree segment runs, and its accepted
 /// path is carried into the next step. `runtime` is over [`tree_files`]; shuts it down.
-fn mtp_tree_answers_unchanged<B: MixtureGpu>(runtime: Runtime, model: &Qwen4Exp<B>, what: &str) {
+fn mtp_tree_answers_unchanged<B: Qwen4Gpu>(runtime: Runtime, model: &Qwen4Exp<B>, what: &str) {
     warm(model);
     mtp_tree_answers(runtime, model, what);
 }
 
 /// [`mtp_tree_answers_unchanged`] for a model whose tiers are filled as they are (its experts
 /// may lack a slot in VRAM): what the store counted over the answers with trees.
-fn mtp_tree_answers<B: MixtureGpu>(
+fn mtp_tree_answers<B: Qwen4Gpu>(
     runtime: Runtime,
     model: &Qwen4Exp<B>,
     what: &str,

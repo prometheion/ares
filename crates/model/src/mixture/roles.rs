@@ -182,7 +182,7 @@ fn layer_candidates(layers: usize, devices: usize) -> Vec<Vec<usize>> {
 /// Times the `candidates` splits by layers as [`trial`] times the roles: the parts of each,
 /// every expert in a slot of zeros, a wide step of the model's rows and decode steps. Keeps
 /// the split whose wide step is fastest (its decode step where the model runs no wide step).
-pub(super) fn layer_trial<B: MixtureGpu>(
+pub(super) fn layer_trial<B: Qwen4Gpu>(
     gguf: &Gguf,
     c: &Config,
     w: &Weights<'_>,
@@ -238,7 +238,7 @@ pub(super) fn layer_trial<B: MixtureGpu>(
 /// [`layer_trial`] of the candidates of `devices`, or the bounds a trial of the same model,
 /// cards, driver and binary kept in `dir` when they still fit the devices; a trial measured
 /// now is written there. `None` when no split was timed.
-pub(super) fn remembered_layer_bounds<B: MixtureGpu>(
+pub(super) fn remembered_layer_bounds<B: Qwen4Gpu>(
     gguf: &Gguf,
     c: &Config,
     w: &Weights<'_>,
@@ -327,7 +327,7 @@ pub(super) type Routes<'a> = (Route, &'a [Route]);
 /// when the choice it kept is of the kind asked now ([`of_the_choices`]) and fits the
 /// devices now; a trial measured now is written there.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn remembered_or_trial<B: MixtureGpu>(
+pub(super) fn remembered_or_trial<B: Qwen4Gpu>(
     gguf: &Gguf,
     c: &Config,
     w: &Weights<'_>,
@@ -396,7 +396,7 @@ fn wide_rows(part: &Options) -> u32 {
 /// wide step. The patched driver with peer access and the system's without it can report
 /// the same version, so the routes are a part of their own: a trial measured with peer writes
 /// is not kept for a load through host memory, nor the other way.
-fn memory_name<B: MixtureGpu>(
+fn memory_name<B: Qwen4Gpu>(
     gguf: &Gguf,
     devices: &[B::Device],
     routes: Routes<'_>,
@@ -573,7 +573,7 @@ fn place<C: ares_gpu::PlanConfig>(
 /// every layer when `devices` name one card twice ([`SHARE_ONE_CARD`]); when none is left, the
 /// first is kept, and placing it says why it does not fit.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn trial<B: MixtureGpu>(
+pub(super) fn trial<B: Qwen4Gpu>(
     gguf: &Gguf,
     c: &Config,
     w: &Weights<'_>,
@@ -653,7 +653,7 @@ fn is_out_of_memory(e: &Error) -> bool {
 /// The median decode step and the fastest wide step of `placement`'s parts,
 /// opened with `opts` and every expert in a slot of zeros.
 #[allow(clippy::too_many_arguments)]
-fn time_choice<B: MixtureGpu>(
+fn time_choice<B: Qwen4Gpu>(
     gguf: &Gguf,
     c: &Config,
     w: &Weights<'_>,
@@ -802,7 +802,7 @@ fn time_choice<B: MixtureGpu>(
 }
 
 /// The steps of a trial on the parts of one choice.
-struct Runner<'a, B: MixtureGpu = Cuda> {
+struct Runner<'a, B: Qwen4Gpu = Cuda> {
     c: &'a Config,
     parts: &'a mut [Part<B>],
     streams: &'a [B::Stream],
@@ -824,7 +824,7 @@ struct Runner<'a, B: MixtureGpu = Cuda> {
     ngram: u64,
 }
 
-impl<B: MixtureGpu> Runner<'_, B> {
+impl<B: Qwen4Gpu> Runner<'_, B> {
     /// One step of `rows` rows of the sequence, timed from its first launch to
     /// the end of every device.
     fn step(&mut self, rows: u32) -> Result<Duration, Error> {

@@ -256,7 +256,7 @@ impl<B: MixtureGpu> State<B> {
     }
 }
 
-impl<B: MixtureGpu> Part<B> {
+impl<B: Qwen4Gpu> Part<B> {
     /// Whether the dense products of a step of `rows` rows run on the tile kernels.
     pub(super) fn is_wide(rows: u32) -> bool {
         rows > MAX_BATCH

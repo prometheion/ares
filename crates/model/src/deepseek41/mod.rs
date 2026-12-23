@@ -8,6 +8,7 @@
 pub mod config;
 mod error;
 pub mod reference;
+pub mod runtime;
 pub mod weights;
 
 pub use config::{ARCHITECTURE, Config};

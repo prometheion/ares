@@ -1052,7 +1052,10 @@ impl<B: MixtureGpu> Flow<B> {
         index: usize,
         env: &StepEnv<'_, B>,
         i: usize,
-    ) -> Result<(), ModelError> {
+    ) -> Result<(), ModelError>
+    where
+        B: Qwen4Gpu,
+    {
         self.throttle(index)?;
         let began = Instant::now();
         let held = if part.splits_at_experts() {
@@ -1080,7 +1083,10 @@ impl<B: MixtureGpu> Flow<B> {
         index: usize,
         env: &StepEnv<'_, B>,
         layers: std::ops::Range<usize>,
-    ) -> Result<(), ModelError> {
+    ) -> Result<(), ModelError>
+    where
+        B: Qwen4Gpu,
+    {
         self.throttle(index)?;
         let began = Instant::now();
         let mut idle = Duration::ZERO;
@@ -1111,7 +1117,10 @@ impl<B: MixtureGpu> Flow<B> {
         index: usize,
         env: &StepEnv<'_, B>,
         i: usize,
-    ) -> Result<(), ModelError> {
+    ) -> Result<(), ModelError>
+    where
+        B: Qwen4Gpu,
+    {
         env.stream.flush()?;
         let began = Instant::now();
         let mut served = Duration::ZERO;
@@ -1191,7 +1200,10 @@ impl<B: MixtureGpu> Flow<B> {
         turns: &mut [Turn<'_, '_, B>],
         misses: &mut [Misses<B>],
         what: &str,
-    ) -> Result<(), ModelError> {
+    ) -> Result<(), ModelError>
+    where
+        B: Qwen4Gpu,
+    {
         let (mut started, mut seen) = (Instant::now(), self.progress());
         loop {
             let mut done = true;
@@ -1333,7 +1345,7 @@ type StepWindows<'a> = (&'a [(u32, u32)], Option<&'a [f32]>);
 /// One part's share of a layer whose experts it computes in rounds: the part (the
 /// `index`-th), the step as it sees it, who routes for it, and whether the layer is one of a
 /// pass (whose picks come with the pass).
-pub(super) struct Turn<'a, 'e, B: MixtureGpu = Cuda> {
+pub(super) struct Turn<'a, 'e, B: Qwen4Gpu = Cuda> {
     pub(super) part: &'a mut Part<B>,
     pub(super) index: usize,
     pub(super) env: &'a StepEnv<'e, B>,
@@ -1345,7 +1357,7 @@ pub(super) struct Turn<'a, 'e, B: MixtureGpu = Cuda> {
 /// the first round of each is enqueued with the experts that have a slot, then the store is
 /// served until the misses are brought and computed (`Misses`). The parts of a layer that
 /// two devices share are given together by a thread that drives both.
-pub(super) fn wide_layer<B: MixtureGpu>(
+pub(super) fn wide_layer<B: Qwen4Gpu>(
     flow: &Flow<B>,
     layer: usize,
     turns: &mut [Turn<'_, '_, B>],

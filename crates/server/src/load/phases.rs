@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ares_gpu::GpuDevice;
-use ares_model::qwen4exp::device::MixtureGpu;
+use ares_model::qwen4exp::device::Qwen4Gpu;
 use ares_runtime::{Backend, Model, Runtime};
 
 use super::devices::{Devices, Held};
@@ -148,7 +148,7 @@ pub(super) trait Pipeline: Sized {
         devices: Vec<D>,
     ) -> Result<Built<impl Placed, D>, LoadError>
     where
-        D::Gpu: MixtureGpu + Backend;
+        D::Gpu: Qwen4Gpu + Backend;
 }
 
 /// A model built for its devices, and what the load starts it with.

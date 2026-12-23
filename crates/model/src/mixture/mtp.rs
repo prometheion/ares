@@ -156,7 +156,7 @@ struct Asked {
     links: u32,
 }
 
-pub(super) struct MtpBlock<B: MixtureGpu = Cuda> {
+pub(super) struct MtpBlock<B: Qwen4Gpu = Cuda> {
     part: Part<B>,
     driver: Driver<B>,
     layers: B::LayerKernels,
@@ -177,14 +177,14 @@ pub(super) struct MtpBlock<B: MixtureGpu = Cuda> {
     report: MtpReport,
 }
 
-impl<B: MixtureGpu> std::fmt::Debug for MtpBlock<B> {
+impl<B: Qwen4Gpu> std::fmt::Debug for MtpBlock<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MtpBlock").field("report", &self.report).finish_non_exhaustive()
     }
 }
 
 /// The block's part as the driver drives it.
-struct BlockLayer<'a, B: MixtureGpu = Cuda> {
+struct BlockLayer<'a, B: Qwen4Gpu = Cuda> {
     part: &'a mut Part<B>,
     serial: &'a mut u32,
     pools: DevicePtr,
@@ -192,7 +192,7 @@ struct BlockLayer<'a, B: MixtureGpu = Cuda> {
     head_rows: u32,
 }
 
-impl<B: MixtureGpu> BlockLayer<'_, B> {
+impl<B: Qwen4Gpu> BlockLayer<'_, B> {
     /// The step of the block for `rows`, whose input starts from the rows'
     /// hidden states and embeddings.
     fn env<'b>(&mut self, rows: &'b Rows<'b, B>, input: DevicePtr) -> StepEnv<'b, B> {
@@ -216,7 +216,7 @@ impl<B: MixtureGpu> BlockLayer<'_, B> {
     }
 }
 
-impl<B: MixtureGpu> MtpLayer<B> for BlockLayer<'_, B> {
+impl<B: Qwen4Gpu> MtpLayer<B> for BlockLayer<'_, B> {
     fn lag(&self) -> u32 {
         1
     }
@@ -284,7 +284,7 @@ impl<B: MixtureGpu> MtpLayer<B> for BlockLayer<'_, B> {
     }
 }
 
-impl<B: MixtureGpu> MtpBlock<B> {
+impl<B: Qwen4Gpu> MtpBlock<B> {
     /// Builds the block on `device`, next to the model part `index` that
     /// holds the output head `output` (in the order of `view`, whose tokens
     /// `head_tokens` names on the device). `opts` are the model part's: the

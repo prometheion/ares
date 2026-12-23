@@ -33,9 +33,10 @@ use ares_gpu::GpuDevice;
 use ares_model::mixture::placement::layer_bounds;
 use ares_model::qwen4exp::device::{
     DeviceMemory, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options, Placement, PruneSetup,
-    Qwen4Exp, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes, memory_of,
-    mtp_page_bytes, near_price, page_parts, page_parts_for, place, place_for, profile_key,
-    reads_layer_by_layer, slot_floors, step_rows, step_rows_for, tier_want, window_price,
+    Qwen4Exp, Qwen4Gpu, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes,
+    memory_of, mtp_page_bytes, near_price, page_parts, page_parts_for, place, place_for,
+    profile_key, reads_layer_by_layer, slot_floors, step_rows, step_rows_for, tier_want,
+    window_price,
 };
 use ares_model::qwen4exp::{Config, MtpWeights};
 use ares_model::vision::Projector;
@@ -200,7 +201,7 @@ impl Pipeline for MixtureLoad<'_> {
         mut devices: Vec<D>,
     ) -> Result<Built<impl Placed, D>, LoadError>
     where
-        D::Gpu: MixtureGpu + ares_runtime::Backend,
+        D::Gpu: Qwen4Gpu + ares_runtime::Backend,
     {
         let MixtureLoad { gguf, options, site, stop, spread, draft } = self;
         let MixturePlan { config, asked, lora } = plan;
@@ -407,7 +408,7 @@ struct MixturePlaced<'a, B> {
     _backend: PhantomData<B>,
 }
 
-impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
+impl<B: Qwen4Gpu> Placed for MixturePlaced<'_, B> {
     type Model = Qwen4Exp<B>;
 
     const WARMS_UP: bool = true;
@@ -681,7 +682,7 @@ impl Asked {
     /// `model` with what was asked of it besides its options: the usage
     /// profile of its experts, the draft vocabulary, the drafters and the
     /// projector, whose tower runs on device `tower_at` of `held`.
-    fn attach<B: MixtureGpu>(
+    fn attach<B: Qwen4Gpu>(
         self,
         mut model: Qwen4Exp<B>,
         options: &LoadOptions,
@@ -940,7 +941,7 @@ impl FarBlocksMap {
 
 /// What a load plans with: what was asked, the devices, and the rows of a
 /// step in the parts' own memory.
-struct Planning<'a, B: MixtureGpu> {
+struct Planning<'a, B: Qwen4Gpu> {
     options: &'a LoadOptions,
     lora: Option<Arc<ares_model::lora::LoraSet>>,
     site: &'a Site,
@@ -961,7 +962,7 @@ struct Planning<'a, B: MixtureGpu> {
     heap: Option<HeapCap>,
 }
 
-impl<B: MixtureGpu> Planning<'_, B> {
+impl<B: Qwen4Gpu> Planning<'_, B> {
     /// The model's options for `context` tokens in `pages` pages (`near` of
     /// them in VRAM, with `far_copies` copies of far blocks a layer, and the MTP block's links
     /// over `mtp_window`), spread as `spread`, with steps of up to `max_rows` rows and, where
@@ -2205,12 +2206,7 @@ fn log_drafting(asked: &Asked, draft: Option<&Held>) {
 /// planned (`own_rows` in the parts' own memory, `max_rows` on lent VRAM,
 /// `pass_rows` of a pass, 0 for none). Nothing when it is what the plan's
 /// line said.
-fn log_steps_taken<B: MixtureGpu>(
-    model: &Qwen4Exp<B>,
-    own_rows: u32,
-    max_rows: u32,
-    pass_rows: u32,
-) {
+fn log_steps_taken<B: Qwen4Gpu>(model: &Qwen4Exp<B>, own_rows: u32, max_rows: u32, pass_rows: u32) {
     let planned = if pass_rows > own_rows { pass_rows } else { max_rows };
     if model.max_rows() == planned {
         return;
@@ -2242,7 +2238,7 @@ fn log_steps_taken<B: MixtureGpu>(
 /// What each device took, by the parts' reports and the device's own, the
 /// slots of experts and the MTP block; starts the threads that log, while
 /// the model is served, what its reads and its MTP block do.
-fn log_taken<B: MixtureGpu>(
+fn log_taken<B: Qwen4Gpu>(
     model: &Arc<Qwen4Exp<B>>,
     config: &Config,
     held: &[Held],
@@ -2523,12 +2519,12 @@ impl SavedSpread {
         dir.join(format!("{stem}.split"))
     }
 
-    fn devices<B: MixtureGpu>(devices: &[B::Device]) -> String {
+    fn devices<B: Qwen4Gpu>(devices: &[B::Device]) -> String {
         join(devices.iter().map(|d| B::identity(d).0), ", ")
     }
 
     /// The split kept for `model` on `devices`, if there is one for them.
-    fn read<B: MixtureGpu>(dir: &Path, model: &Path, devices: &[B::Device]) -> Option<Self> {
+    fn read<B: Qwen4Gpu>(dir: &Path, model: &Path, devices: &[B::Device]) -> Option<Self> {
         let file = Self::file(dir, model);
         let text = std::fs::read_to_string(&file).ok()?;
         let value = |key: &str| {
@@ -2556,7 +2552,7 @@ impl SavedSpread {
 
     /// Keeps `choice` (`None`: by layers) for `model` on `devices`; a file that cannot be
     /// written costs the next load the measurement, which the log says.
-    fn write<B: MixtureGpu>(
+    fn write<B: Qwen4Gpu>(
         dir: &Path,
         model: &Path,
         devices: &[B::Device],

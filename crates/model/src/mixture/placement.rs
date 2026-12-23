@@ -755,7 +755,7 @@ fn core_shares(
 /// How long a read of a stream mixer of the model's sizes takes on `device`:
 /// the two fused launches over weights of the first layer's types, which are
 /// bound by the device's memory as the model's dense products are.
-pub fn read_time<B: MixtureGpu>(
+pub fn read_time<B: Qwen4Gpu>(
     device: &B::Device,
     c: &Config,
     w: &Weights<'_>,
@@ -862,7 +862,7 @@ pub(super) struct Chosen<C> {
 /// Measures a read of a stream mixer on each device that shares the layers, and, unless
 /// `spread` gives the workers' role, times the roles on them (`roles.rs`, a few seconds), and
 /// under [`Spread::Trial`] the split by layers beside them.
-pub(super) fn choose<B: MixtureGpu>(
+pub(super) fn choose<B: Qwen4Gpu>(
     gguf: &Gguf,
     c: &Config,
     w: &Weights<'_>,

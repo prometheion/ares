@@ -18,7 +18,7 @@ use ares_gpu::{MatvecPart, MatvecTwo};
 use super::{DevicePtr, GgmlType, Mat, ModelError, Part, SharedW};
 use crate::mixture::backend::prelude::*;
 
-impl<B: MixtureGpu> Part<B> {
+impl<B: Qwen4Gpu> Part<B> {
     /// `ya = a x` and `yb = b x` for the `rows` rows of activations at `act`, and with `side`
     /// (an F32 matrix and its output) that product too. In a decode step whose `a` and `b`
     /// are of one type and read the same columns, one launch where the backend has it; otherwise [`Part::product`]

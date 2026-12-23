@@ -34,7 +34,7 @@ impl Frame {
     }
 }
 
-impl<B: MixtureGpu> Part<B> {
+impl<B: Qwen4Gpu> Part<B> {
     /// What a checkpoint keeps of the part: its slot of the arena.
     pub(crate) fn arena_extent(&self) -> Extent {
         self.state.extent()

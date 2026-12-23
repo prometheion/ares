@@ -579,7 +579,7 @@ struct StepPlan<B: MixtureGpu = Cuda> {
 }
 
 /// One device's part of the model.
-pub struct Part<B: MixtureGpu = Cuda> {
+pub struct Part<B: Qwen4Gpu = Cuda> {
     index: usize,
     role: Role,
     /// Whether the part starts the residual from the embeddings.
@@ -736,7 +736,7 @@ pub struct Part<B: MixtureGpu = Cuda> {
     head_tokens: Option<B::DeviceBuffer>,
 }
 
-impl<B: MixtureGpu> std::fmt::Debug for Part<B> {
+impl<B: Qwen4Gpu> std::fmt::Debug for Part<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Part")
             .field("index", &self.index)
@@ -766,7 +766,7 @@ pub struct PartSetup<'a, B: MixtureGpu = Cuda> {
     pub ledger: &'a mut Ledger,
 }
 
-impl<B: MixtureGpu> Part<B> {
+impl<B: Qwen4Gpu> Part<B> {
     /// Builds a part: uploads its dense weights and reserves and allocates
     /// its state, pools and scratch.
     pub fn open(

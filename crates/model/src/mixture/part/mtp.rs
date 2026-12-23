@@ -90,7 +90,7 @@ impl<B: MixtureGpu> State<B> {
     }
 }
 
-impl<B: MixtureGpu> Part<B> {
+impl<B: Qwen4Gpu> Part<B> {
     /// Builds the part of an MTP block: `c` is the block as a model of one
     /// layer (`reference::mtp_config`), `w` its weights, and `output` the
     /// model's output head on `device` with its description

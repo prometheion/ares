@@ -17,7 +17,9 @@
 //! - `dense.rs` loads a dense model, all of it on the devices; `qwen4exp.rs`
 //!   a mixture of experts whose dense parts are on the devices and whose
 //!   experts follow the router through slots in VRAM, a tier in RAM and the
-//!   file. Each fills in the skeleton's phases.
+//!   file. Each fills in the skeleton's phases. `deepseek41.rs` reads and
+//!   checks a DeepSeek-V4.1 mixture; its device runtime is not built yet, so
+//!   its load stops where that runtime would be built.
 //! - `files.rs` reads what a load needs besides the model file: the
 //!   drafters, the draft vocabulary, the projector, the chat template.
 //! - `fetch.rs` fetches the files of a model by name that are not there.
@@ -35,6 +37,7 @@
 //!   start, what the engine found when it started; and the price of a step.
 
 mod acceptance;
+mod deepseek41;
 mod dense;
 mod devices;
 mod drafters;
@@ -104,6 +107,7 @@ const MODEL_ARCHITECTURES: &[ModelArchitecture] = &[
         name: ares_model::muse_glimmer::config::ARCHITECTURE,
         load: load_muse_glimmer,
     },
+    ModelArchitecture { name: ares_model::deepseek41::config::ARCHITECTURE, load: load_deepseek41 },
 ];
 
 /// The `general.architecture` values of the models this build loads as a main model, in a
@@ -576,7 +580,7 @@ impl Loader for DeviceLoader {
 pub(crate) mod outlook {
     use ares_gguf::Gguf;
 
-    use super::{DeviceFacts, LoadError, LoadOptions, dense, qwen4exp};
+    use super::{DeviceFacts, LoadError, LoadOptions, deepseek41, dense, qwen4exp};
 
     pub(crate) use super::dense::Outlook as Dense;
     pub(crate) use super::qwen4exp::Outlook as Experts;
@@ -587,6 +591,11 @@ pub(crate) mod outlook {
         options: &LoadOptions,
         devices: &[DeviceFacts],
     ) -> Result<Dense, LoadError> {
+        if gguf.architecture() == Some(ares_model::deepseek41::config::ARCHITECTURE) {
+            return Err(super::refuse(
+                "a deepseek41 model is a mixture of experts, not a dense model",
+            ));
+        }
         if gguf.architecture() == Some(ares_model::muse_glimmer::config::ARCHITECTURE) {
             return dense::outlook::<ares_model::muse_glimmer::Architecture>(
                 gguf,
@@ -620,11 +629,21 @@ pub(crate) mod outlook {
         drafter_bytes: u64,
         backend: crate::plan::Backend,
     ) -> Result<Experts, LoadError> {
+        if gguf.architecture() == Some(ares_model::deepseek41::config::ARCHITECTURE) {
+            return Err(super::refuse(
+                "a deepseek41 model's plan for recommend is not built yet: its device runtime \
+                 (ares_model::deepseek41::runtime::DeepSeek41) is still to be written",
+            ));
+        }
         qwen4exp::outlook(gguf, options, devices, peers, drafter_bytes, backend)
     }
 
     /// What the MTP block of the mixture of `gguf` keeps on its device besides its own tensors.
     pub(crate) fn drafter_rows(gguf: &Gguf) -> u64 {
+        if gguf.architecture() == Some(ares_model::deepseek41::config::ARCHITECTURE) {
+            // A deepseek41 model drafts with no drafter in this build (DSpark is not built).
+            return 0;
+        }
         qwen4exp::drafter_rows(gguf)
     }
 
@@ -662,6 +681,9 @@ pub(crate) mod outlook {
             }
             Some(ares_model::qwen4exp::config::ARCHITECTURE) => {
                 qwen4exp::check(gguf, options, promised)
+            }
+            Some(ares_model::deepseek41::config::ARCHITECTURE) => {
+                deepseek41::check(gguf, options, promised)
             }
             // The load says which architectures there are.
             _ => Ok(()),
@@ -823,6 +845,19 @@ fn load_qwen4exp(
         );
     }
     qwen4exp::load(gguf, options, site, stop, begun)
+}
+
+/// Loads a `deepseek41` model (DeepSeek-V4.1-Flash), a mixture of experts on one CUDA device.
+/// Its device runtime is not built yet: the file and its options are checked, and the load is
+/// refused where the runtime would be built (`load/deepseek41.rs`).
+fn load_deepseek41(
+    gguf: Gguf,
+    options: &LoadOptions,
+    site: &Site,
+    stop: &Arc<AtomicBool>,
+    begun: Instant,
+) -> Result<Loaded, LoadError> {
+    deepseek41::load(gguf, options, site, stop, begun)
 }
 
 /// How long a load waits for the loaded models' tiers of experts to make room on a device.
@@ -1026,7 +1061,7 @@ mod tests {
     #[test]
     fn the_model_architectures_are_the_loaders_dispatch_table() {
         let names: Vec<&str> = architectures().collect();
-        assert_eq!(names, ["qwen35", "qwen4exp", "muse-glimmer"]);
+        assert_eq!(names, ["qwen35", "qwen4exp", "muse-glimmer", "deepseek41"]);
         let mut unique = names.clone();
         unique.sort_unstable();
         unique.dedup();

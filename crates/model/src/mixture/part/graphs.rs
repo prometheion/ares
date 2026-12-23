@@ -38,7 +38,7 @@ pub(super) struct Behind {
     pub(super) token: u32,
 }
 
-impl<B: MixtureGpu> Part<B> {
+impl<B: Qwen4Gpu> Part<B> {
     /// Whether the layers of a step of `rows` rows run as recorded pieces: on CUDA, for a step
     /// that is not wide and not a pass, on a part that holds whole layers (one device, or a
     /// split by layers), hands misses to its kernels and keeps no profile (whose marks the host
@@ -140,6 +140,6 @@ impl<B: MixtureGpu> Part<B> {
     }
 }
 
-fn rows_bytes<B: MixtureGpu>(part: &Part<B>, b: Behind) -> usize {
+fn rows_bytes<B: Qwen4Gpu>(part: &Part<B>, b: Behind) -> usize {
     super::cpu_act_bytes(part.n as usize, b.rows as usize)
 }

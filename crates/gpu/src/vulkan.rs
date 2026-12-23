@@ -40,6 +40,7 @@ impl Gpu for Vulkan {
     type Lane = ares_vulkan::Lane;
     type Parcel = ares_vulkan::Parcel;
     type DflashKernels = NoDflash;
+    type DeepSeek41Kernels = NoDeepSeek41;
     type IndexerKernels = ares_vulkan::Q4Kernels;
     type NgramKernels = ares_vulkan::Q4Kernels;
     type TowerKernels = ares_vulkan::TowerKernels;
@@ -3282,6 +3283,406 @@ impl crate::DflashKernels<Vulkan> for NoDflash {
         _: u32,
         _: u32,
         _: DevicePtr,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+}
+
+/// The DeepSeek-V4.1 kernels on Vulkan: not built. [`crate::DeepSeek41Kernels::load`] refuses
+/// every device by name, so no value of this type exists.
+#[derive(Clone, Debug)]
+pub enum NoDeepSeek41 {}
+
+#[allow(clippy::too_many_arguments)]
+impl crate::DeepSeek41Kernels<Vulkan> for NoDeepSeek41 {
+    fn load(device: &ares_vulkan::Device) -> Result<Self> {
+        Err(ares_vulkan::Error::Unsupported {
+            device: device.info().name.clone(),
+            reason: "DeepSeek-V4.1 kernels are CUDA-only".into(),
+        }
+        .into())
+    }
+
+    unsafe fn embed_streams(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn init_pre(&self, _: &Stream, _: DevicePtr, _: u32, _: u32) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn hc_mix(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: f32,
+        _: DevicePtr,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn hc_split(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: f32,
+        _: u32,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn hc_pre_norm(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: f32,
+        _: DevicePtr,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn hc_post(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: DevicePtr,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn swiglu_clamp_quant(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: f32,
+        _: DevicePtr,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn swiglu_clamp_f16(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: f32,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn engram_dequant(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: GgmlType,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn engram_gate(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: f32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn rope_table(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: f32,
+        _: f32,
+        _: u32,
+        _: f32,
+        _: f32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn finish_f32(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u64,
+        _: Option<DevicePtr>,
+        _: f32,
+        _: u32,
+        _: u32,
+        _: Option<DevicePtr>,
+        _: bool,
+        _: u32,
+        _: bool,
+        _: Option<DevicePtr>,
+        _: u64,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn store_entry_rows(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u64,
+        _: Option<DevicePtr>,
+        _: u32,
+        _: u32,
+        _: DevicePtr,
+        _: u32,
+        _: Option<DevicePtr>,
+        _: DevicePtr,
+        _: &CacheGeometry,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn store_index_keys(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u64,
+        _: Option<DevicePtr>,
+        _: DevicePtr,
+        _: u32,
+        _: DevicePtr,
+        _: u64,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn compress_pool(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: i64,
+        _: u32,
+        _: u32,
+        _: f32,
+        _: DevicePtr,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn indexer_rope_table(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: f32,
+        _: f32,
+        _: u32,
+        _: f32,
+        _: f32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn indexer_query_finish(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn indexer_key_finish(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: f32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn indexer_score(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: f32,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: DevicePtr,
+        _: Option<DevicePtr>,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: DevicePtr,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn candidate_max(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn candidate_blocks(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn select_cells(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn sparse_attn(
+        &self,
+        _: &Stream,
+        _: &CacheGeometry,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: f32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn attn_merge(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: DevicePtr,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn attn_finish(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
         _: u32,
     ) -> Result<()> {
         match *self {}

@@ -35,12 +35,12 @@ use crate::mixture::backend::prelude::*;
 use ares_gpu::Cuda;
 
 /// A device's checkpoints: what one keeps, and the places for them.
-pub(super) struct Resume<B: MixtureGpu = Cuda> {
+pub(super) struct Resume<B: Qwen4Gpu = Cuda> {
     places: Places<B>,
     checkpoint: Checkpoint,
 }
 
-impl<B: MixtureGpu> Resume<B> {
+impl<B: Qwen4Gpu> Resume<B> {
     /// The checkpoints of the device of `part`: `checkpoints` places in
     /// `ram`. `block` is the MTP block where it is on this device;
     /// `ngram` the bytes the n-gram feed keeps of a sequence on the device
@@ -154,7 +154,7 @@ impl<B: MixtureGpu> Resume<B> {
 
 /// Everything a page holds on the device: the part's K/V group and pooled
 /// keys in the pools at `pools`, then the MTP block's in its own.
-fn pages<'a, B: MixtureGpu>(
+fn pages<'a, B: Qwen4Gpu>(
     part: &'a mut Part<B>,
     block: Option<&'a mut MtpBlock<B>>,
     pools: DevicePtr,
@@ -171,14 +171,14 @@ fn pages<'a, B: MixtureGpu>(
 }
 
 /// What one record's copies borrow of the device.
-struct Holder<'a, B: MixtureGpu = Cuda> {
+struct Holder<'a, B: Qwen4Gpu = Cuda> {
     resume: &'a mut Resume<B>,
     part: &'a mut Part<B>,
     block: Option<&'a mut MtpBlock<B>>,
     flow: &'a Flow<B>,
 }
 
-impl<B: MixtureGpu> Copies<B> for Holder<'_, B> {
+impl<B: Qwen4Gpu> Copies<B> for Holder<'_, B> {
     fn places(&mut self) -> &mut Places<B> {
         &mut self.resume.places
     }

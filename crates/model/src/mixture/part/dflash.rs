@@ -29,7 +29,7 @@ use crate::mixture::backend::prelude::*;
 use crate::pipeline::away::{Away, DraftHead};
 use crate::pipeline::dflash::{Hooks, TapAt};
 
-impl<B: MixtureGpu> Part<B> {
+impl<B: Qwen4Gpu> Part<B> {
     /// Opens the drafter of `file` on this part, which must hold the streams
     /// of every layer the drafter reads and the head. `mask_row` is the
     /// model's embedding of the mask token. With `away` the drafter is on that

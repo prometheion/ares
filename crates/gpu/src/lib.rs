@@ -22,6 +22,7 @@
 mod arena;
 mod attention;
 mod cuda;
+mod deepseek41;
 mod dflash;
 mod experts;
 mod host;
@@ -38,6 +39,7 @@ mod vulkan;
 pub use arena::Arena;
 pub use ares_vulkan::HostGate;
 pub use attention::{AttentionKernels, ListedRow, Plan, PlanBuffers, PlanConfig, Planner};
+pub use deepseek41::DeepSeek41Kernels;
 pub use dflash::DflashKernels;
 pub use experts::{ExpertKernels, ExpertRowKernels};
 pub use host::{FarTable, HostDevice, HostLock, HostPinned, driver_host_bytes_outside_rss};
@@ -51,7 +53,7 @@ pub use sampler::{SamplePlan, SamplerKernels};
 pub use tower::TowerKernels;
 
 pub use cuda::Cuda;
-pub use vulkan::{NoDflash, NoExpertRows, Vulkan};
+pub use vulkan::{NoDeepSeek41, NoDflash, NoExpertRows, Vulkan};
 
 pub use ares_cuda::{
     ActivationForm, AttendBuffers, AttentionShape, AttnRow, CacheFormat, CacheGeometry, CommitSet,
@@ -212,6 +214,7 @@ pub trait Gpu: Sized + Copy + Send + Sync + std::fmt::Debug + 'static {
     /// A hand-over in flight on a [`Lane`].
     type Parcel: Send + std::fmt::Debug;
     type DflashKernels: DflashKernels<Self>;
+    type DeepSeek41Kernels: DeepSeek41Kernels<Self>;
     type IndexerKernels: IndexerKernels<Self>;
     type NgramKernels: NgramKernels<Self>;
     type TowerKernels: TowerKernels<Self>;

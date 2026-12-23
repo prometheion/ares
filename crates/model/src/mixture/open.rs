@@ -38,7 +38,7 @@ use crate::qwen4exp::weights::Weights;
 /// Opens the part of device `index` (`device`, booked in `ledger`) as
 /// `placement` places it, with the token rows it stages a step's rows from.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn open_part<B: MixtureGpu>(
+pub(super) fn open_part<B: Qwen4Gpu>(
     c: &Config,
     w: &Weights<'_>,
     opts: &Options,
@@ -157,7 +157,7 @@ pub(super) struct Peer {
 impl Peer {
     /// What `part` tells its peers, before any loan: where they write to it, after it took its
     /// route ([`Part::take_route`]).
-    pub(super) fn of<B: MixtureGpu>(part: &Part<B>) -> Self {
+    pub(super) fn of<B: Qwen4Gpu>(part: &Part<B>) -> Self {
         Self {
             ports: part.ports(),
             mailbox: part.mailbox_ports(),
@@ -173,7 +173,7 @@ impl Peer {
 /// whose ([`Placement::peer_owners`]); a worker its mixer and its regions of the mixer's
 /// exchange buffer, which are the workers' in their order (of those that compute a share of a
 /// layer's first half for that half's output).
-pub(super) fn connect<B: MixtureGpu>(
+pub(super) fn connect<B: Qwen4Gpu>(
     part: &mut Part<B>,
     placement: &Placement,
     c: &Config,
@@ -213,7 +213,7 @@ pub(super) fn connect<B: MixtureGpu>(
 }
 
 /// [`connect`] for the parts of every device, opened on one thread.
-pub(super) fn connect_all<B: MixtureGpu>(
+pub(super) fn connect_all<B: Qwen4Gpu>(
     parts: &mut [Part<B>],
     placement: &Placement,
     c: &Config,
@@ -282,7 +282,7 @@ pub struct PartReport {
 impl PartReport {
     /// The report of `part`, the `index`-th, with expert slots of `slots` bytes, `layer_slots`
     /// of them for each of its layers, and what `ledger` has booked on its device.
-    pub(super) fn of<B: MixtureGpu>(
+    pub(super) fn of<B: Qwen4Gpu>(
         part: &Part<B>,
         index: usize,
         slots: u64,

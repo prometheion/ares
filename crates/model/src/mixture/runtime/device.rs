@@ -28,7 +28,7 @@ use crate::vision::TowerAt;
 use ares_gpu::Cuda;
 
 /// A part behind the runtime's interface.
-pub(super) struct Qwen4ExpDevice<B: MixtureGpu = Cuda> {
+pub(super) struct Qwen4ExpDevice<B: Qwen4Gpu = Cuda> {
     /// The image tower, on the part that runs it.
     pub(super) tower: Option<TowerAt<B>>,
     pub(super) index: usize,
@@ -88,7 +88,7 @@ pub(super) struct Qwen4ExpDevice<B: MixtureGpu = Cuda> {
     pub(super) faults: Vec<SequenceFault>,
 }
 
-impl<B: MixtureGpu> Qwen4ExpDevice<B> {
+impl<B: Qwen4Gpu> Qwen4ExpDevice<B> {
     /// The part of device `index` of `model`, opened: its routing, the flow the
     /// device threads share, its checkpoints, and what of the image tower and
     /// the drafters it holds.
@@ -156,20 +156,20 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
     }
 }
 
-impl<B: MixtureGpu> std::fmt::Debug for Qwen4ExpDevice<B> {
+impl<B: Qwen4Gpu> std::fmt::Debug for Qwen4ExpDevice<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Qwen4ExpDevice").field("index", &self.index).finish_non_exhaustive()
     }
 }
 
-impl<B: MixtureGpu> Drop for Qwen4ExpDevice<B> {
+impl<B: Qwen4Gpu> Drop for Qwen4ExpDevice<B> {
     fn drop(&mut self) {
         // The flags go with the part: no thread writes them from here on.
         self.flow.close_exit(self.index);
     }
 }
 
-impl<B: MixtureGpu> Qwen4ExpDevice<B> {
+impl<B: Qwen4Gpu> Qwen4ExpDevice<B> {
     /// The kernels of this part that wait for the other part's can be let go from now on
     /// ([`Flow::drain`]).
     pub(super) fn open_exit(&self, device: &B::Device) -> Result<(), ModelError> {
@@ -524,7 +524,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
     }
 }
 
-impl<B: MixtureGpu> Settle<StepContext<'_, B>> for Qwen4ExpDevice<B> {
+impl<B: Qwen4Gpu> Settle<StepContext<'_, B>> for Qwen4ExpDevice<B> {
     fn commit(&mut self, step: &StepContext<'_, B>) -> Result<(), ModelError> {
         // The draft windows of the step before: how many rows count.
         if !self.part.has_deferred() {
@@ -604,7 +604,7 @@ impl<B: MixtureGpu> Settle<StepContext<'_, B>> for Qwen4ExpDevice<B> {
     }
 }
 
-impl<B: MixtureGpu> DeviceModel<B> for Qwen4ExpDevice<B> {
+impl<B: Qwen4Gpu> DeviceModel<B> for Qwen4ExpDevice<B> {
     fn logit_tokens(&self) -> DevicePtr {
         self.part.head_tokens()
     }

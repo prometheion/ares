@@ -263,6 +263,11 @@ fn older_said(named: &Named, title: &str, by_name: bool, by_default: bool) -> St
 /// The drafters `options` ask for with the model of `gguf`, which may be a header alone. A file that
 /// is no drafter at all is left to the load, which says what it is: it is in the second list.
 fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafter>), LoadError> {
+    if gguf.architecture() == Some(ares_model::deepseek41::config::ARCHITECTURE)
+        && options.drafters.as_ref().is_some_and(|list| !list.is_empty())
+    {
+        return Err(refuse(super::deepseek41::NO_DRAFTER));
+    }
     // A model the table knows drafts with its MTP block by default where the table says so, by
     // name or by a file of its family; a file the table does not know drafts with the block it
     // carries. A mixture's block by default is weighed then (`weigh_block`), and an older block

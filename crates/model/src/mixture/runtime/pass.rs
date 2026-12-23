@@ -924,7 +924,7 @@ impl<B: MixtureGpu> PassRun<B> {
     }
 }
 
-impl<B: MixtureGpu> Qwen4ExpDevice<B> {
+impl<B: Qwen4Gpu> Qwen4ExpDevice<B> {
     /// The pass the step is, if it is one: a step of one prompt wider than the parts' own
     /// scratch, on a model that reads such prompts layer by layer; and a step of one prompt of
     /// the own rows that reads K and V in host memory ([`Qwen4ExpDevice::stages_far`]).
@@ -1670,7 +1670,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
 /// whose picks reach the host in `picks`: [`Misses`] over the rows, serving the store until
 /// they are computed. Returns what the layer found and waited for.
 #[allow(clippy::too_many_arguments)]
-fn pass_experts<B: MixtureGpu>(
+fn pass_experts<B: Qwen4Gpu>(
     part: &mut Part<B>,
     flow: &Flow<B>,
     index: usize,

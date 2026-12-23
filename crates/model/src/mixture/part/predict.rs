@@ -81,7 +81,7 @@ impl<B: MixtureGpu> State<B> {
     }
 }
 
-impl<B: MixtureGpu> Part<B> {
+impl<B: Qwen4Gpu> Part<B> {
     /// Enqueues the prediction of the picks of the layers after layer `i` of the part for the
     /// `rows` rows of a decode step: `act` holds the rows the router of layer `i` read, and
     /// the router's event has been recorded on the step's stream. Nothing for a part without
