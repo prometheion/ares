@@ -366,9 +366,8 @@ impl<B: Gpu> Group<B> {
         let slots = if layers.is_empty() { 0 } else { slots };
         let forms =
             (slots > 0).then(|| Forms::new(slots, pages, newest_cells(formats.0, formats.1)));
-        let (forms, rings) = (forms, None);
         Self::with_tiles(
-            device, ledger, what, layers, forms, rings, slots, max_slots, stride, own_table,
+            device, ledger, what, layers, forms, None, slots, max_slots, stride, own_table,
             tree_rows,
         )
     }
@@ -404,6 +403,8 @@ impl<B: Gpu> Group<B> {
         )
     }
 
+    /// The group of `layers` whose tiles `forms` or `rings` places, with `slots` entries in its
+    /// exact pool.
     #[allow(clippy::too_many_arguments)]
     fn with_tiles<D: GpuDevice<Gpu = B>>(
         device: &D,
