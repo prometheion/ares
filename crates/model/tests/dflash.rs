@@ -3,7 +3,8 @@
 //!
 //! The files: `ARES_TEST_DFLASH_27B` (Qwen3.8-27B-DFlash2), `ARES_TEST_DFLASH_FLASHNEXT`
 //! (Qwen3.8-Flash-Next-DFlash2), `ARES_TEST_DFLASH_QWEN4_35B` (RadixArk's Qwen4-35B-A3B-Dflash2,
-//! converted by `tools/dflash-gguf.py`) and `ARES_TEST_DSPARK_27B` (the 27B's DSpark
+//! converted by `tools/dflash-gguf.py`), `ARES_TEST_DFLASH_GLIMMER` (Muse Glimmer's drafter, a
+//! block of 16 on BF16 and Q4_K matrices) and `ARES_TEST_DSPARK_27B` (the 27B's DSpark
 //! drafter, which the DFlash kind refuses). A test skips the files that are not
 //! named. The device test needs `ARES_TEST_CUDA=1` (`ARES_TEST_DEVICE` names the
 //! device, default 0); its taps, embedding rows and head are random, so it
@@ -17,7 +18,7 @@ use ares_core::{GgmlType, Ledger};
 use ares_gguf::Gguf;
 use ares_gpu::{
     Cuda, Device as _, DeviceBuffer as _, DevicePtr, Gpu, Kernels as _, PrefillPath, Stream as _,
-    Vulkan,
+    Vulkan, WeightLayout,
 };
 use ares_model::dflash::{
     Cells, Config, Drafter, DrafterSetup, Error, PassSeq, Reference, Weights,
@@ -228,10 +229,10 @@ fn read_f32<B: Gpu>(buf: &B::DeviceBuffer, at: u64, n: usize) -> Vec<f32> {
 }
 
 /// The reference with its activations rounded where the device's weight kernels round them: for
-/// quantized matrices, which multiply 8-bit activations; float matrices (BF16) take them as they
-/// are.
-fn like_the_device(reference: Reference<'_>) -> Reference<'_> {
-    if reference.w.layers[0].q.ty().is_quantized() { reference.rounding() } else { reference }
+/// quantized matrices, which multiply f16 activations in the device layout and 8-bit ones in the
+/// file's; a drafter of float matrices (BF16) alone takes them as they are.
+fn like_the_device(reference: Reference<'_>, layout: WeightLayout) -> Reference<'_> {
+    if reference.w.layers[0].q.ty().is_quantized() { reference.rounding(layout) } else { reference }
 }
 
 /// One drafter on the device against the reference: a prompt of 50 rows, a
@@ -266,7 +267,10 @@ fn device_against_reference<B: Gpu>(path: &PathBuf, device: &B::Device) {
     // The reference: the kept rows only, its activations rounded as the
     // device's weight kernels round them (the exact one differs from both by
     // that rounding, which grows over the five layers).
-    let reference = like_the_device(Reference::new(c.clone(), w.clone()));
+    let kernels = B::Kernels::load(device).unwrap();
+    let q = &w.layers[0].q;
+    let layout = kernels.layout_for(q.ty(), q.cols() as u32);
+    let reference = like_the_device(Reference::new(c.clone(), w.clone()), layout);
     let mut cells = Cells::default();
     let kept: Vec<f32> = tap_rows[..PROMPT + KEPT].concat();
     let positions: Vec<u32> = (0..(PROMPT + KEPT) as u32).collect();
@@ -275,7 +279,6 @@ fn device_against_reference<B: Gpu>(path: &PathBuf, device: &B::Device) {
     let chain = lattice.chain();
 
     // The device: every row, the rejected ones included.
-    let kernels = B::Kernels::load(device).unwrap();
     let stream = B::Stream::new(device).unwrap();
     let mut ledger = Ledger::new("test", device.mem_info().unwrap().0);
     let setup = DrafterSetup {
@@ -286,7 +289,7 @@ fn device_against_reference<B: Gpu>(path: &PathBuf, device: &B::Device) {
         trees: true,
     };
     let mut drafter: Drafter<B> =
-        Drafter::open(&c, &w, device, &mut ledger, setup, mask.clone()).unwrap();
+        Drafter::open(&c, &w, device, &kernels, &mut ledger, setup, mask.clone()).unwrap();
     for (from, rows) in [(0, PROMPT), (PROMPT, WINDOW)] {
         let step: Vec<(u32, u32)> = (from..from + rows).map(|p| (0, p as u32)).collect();
         drafter.begin_step(&stream, &step).unwrap();
@@ -326,7 +329,14 @@ fn device_against_reference<B: Gpu>(path: &PathBuf, device: &B::Device) {
         println!("{}: ring off by {:.4} (rms, relative)", path.display(), (err / norm).sqrt());
         assert!((err / norm).sqrt() < 0.01, "the ring's cells are off by {}", (err / norm).sqrt());
     }
-    let seqs = [PassSeq { slot: 0, position, newest, record_row: u32::MAX, wanted: 7, place: 0 }];
+    let seqs = [PassSeq {
+        slot: 0,
+        position,
+        newest,
+        record_row: u32::MAX,
+        wanted: c.drafts() as u32,
+        place: 0,
+    }];
     let embed = |token: u32| {
         assert_eq!(token, newest);
         anchor.clone()
@@ -334,7 +344,7 @@ fn device_against_reference<B: Gpu>(path: &PathBuf, device: &B::Device) {
     // The pass after its first layer and after two: the conv, attention and
     // feed-forward parts on their own, before rounding differences grow.
     for layers in [1, 2] {
-        let mut part = like_the_device(Reference::new(c.clone(), w.clone()));
+        let mut part = like_the_device(Reference::new(c.clone(), w.clone()), layout);
         part.layers = layers;
         let want = part.pass(&cells, 0, position, newest, (&anchor, &mask), &head_of, None);
         drafter.run_layers(layers);
@@ -347,13 +357,21 @@ fn device_against_reference<B: Gpu>(path: &PathBuf, device: &B::Device) {
         let norm: f32 = want.iter().map(|v| v * v).sum::<f32>().sqrt();
         println!("{}: after {layers} layers off by {:.5}", path.display(), err / norm);
         if layers == 1 {
-            // The prompt's rows went into the ring through the type's tile kernel. Where that
-            // rounds the activations to f16 and not to int8 as the reference does (Vulkan's for
-            // every type but Q4_K, CUDA's for the types without an int8 kernel), what is attended is as far apart as a layer may be.
-            let ty = w.layers[0].q.ty();
+            // How far what is attended may be apart. The device layout's weights are f16 with their
+            // scale and minimum rounded to f16 first (`S * code + C`), which the reference does not
+            // do: q, k and v measure 0.0006 to 0.00095 against it and keep their bounds, the
+            // softmax carries that error into the attention, which measures up to 0.0033 (the 35B
+            // drafter). In the file's layout the prompt's rows went into the ring through the
+            // type's tile kernel: where that rounds the activations to f16 and not to int8 as the
+            // reference does, what is attended is as far apart as a layer may be.
+            let ty = q.ty();
             let alike = !ty.is_quantized() || kernels.has_prefill_path(ty, PrefillPath::Int8);
-            let most = if alike { (2e-3, 1e-2) } else { (0.03, 0.03) };
-            layer_zero(&c, &w, &cells, position, (&anchor, &mask), &drafter, most);
+            let most = match layout {
+                WeightLayout::Device => (4e-3, 1e-2),
+                WeightLayout::File if alike => (2e-3, 1e-2),
+                WeightLayout::File => (0.03, 0.03),
+            };
+            layer_zero(&c, &w, &cells, position, (&anchor, &mask), &drafter, layout, most);
         }
         // A difference of one unit in a rounded activation where the inputs
         // differ by the order of sums grows through the products of a layer.
@@ -479,24 +497,92 @@ fn device_against_reference<B: Gpu>(path: &PathBuf, device: &B::Device) {
         }
         before = index(chain[j].0).unwrap();
     }
+
+    // A window that takes only some of the drafts runs only those positions through the final
+    // norm, the head, the candidates and the selector, and drafts what the pass of a whole block
+    // drafts: its hidden rows and tokens to the bit, and the first nodes of the tree (their
+    // places, tokens and depths). The shares and chances are the whole block's to a fraction of a
+    // percent: a selector gate that is a BF16 matrix (Muse Glimmer's) multiplies up to 8 rows on
+    // the decode kernels, whose activations are exact, and more on the tile kernels, whose
+    // activations are rounded to f16, so a window of fewer than 9 positions has a gate that is
+    // the closer to the reference where the whole block's 15 had the other.
+    let full_probs: Vec<f32> = (0..c.drafts() as u32).map(|j| drafter.prob(j)).collect();
+    let mut takes = vec![1, c.drafts() / 2, c.drafts() - 1];
+    takes.retain(|t| (1..c.drafts()).contains(t));
+    takes.dedup();
+    for take in takes {
+        let part = [PassSeq { wanted: take as u32, ..seqs[0] }];
+        let (_, rows) = drafter.pass_layers(&kernels, &stream, &part, &embed).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(
+            rows as usize,
+            take,
+            "{}: a pass of {take} drafts runs as many rows",
+            name(path)
+        );
+        let scratch = drafter.lattice().0;
+        let h_part = read_f32::<B>(scratch, h_off, take * d);
+        assert!(h_part == h[..take * d], "{}: {take} hidden rows differ", name(path));
+        scratch.write(logits_at, &bytes[..bytes.len() / c.drafts() * take]).unwrap();
+        drafter
+            .pass_select(&kernels, &stream, DevicePtr::NULL, DevicePtr::NULL, drafts.ptr())
+            .unwrap();
+        stream.synchronize().unwrap();
+        let mut raw = vec![0u8; 64];
+        drafts.read(0, &mut raw).unwrap();
+        let words: Vec<u32> =
+            raw.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        assert_eq!(words[..take], drafted[..take], "{}: drafts of {take} positions", name(path));
+        let near = |got: f32, want: f32| (got - want).abs() <= 1e-2 * want.abs();
+        let mut apart = 0f32;
+        for j in 0..take as u32 {
+            let (got, want) = (drafter.prob(j), full_probs[j as usize]);
+            apart = apart.max((got - want).abs() / want);
+            assert!(near(got, want), "{}: share {j} of {take} is {got}, whole {want}", name(path));
+            let (node, whole) = (drafter.tree_node(j).unwrap(), tree[j as usize]);
+            assert_eq!(
+                (node.token, node.parent, node.depth),
+                (whole.token, whole.parent, whole.depth),
+                "{}: tree node {j} of {take}",
+                name(path)
+            );
+            assert!(near(node.chance, whole.chance), "{}: chance of node {j}", name(path));
+        }
+        println!(
+            "{}: {take} positions draft the first {take} of the whole block's; shares {apart:.1e} \
+             apart at most",
+            name(path)
+        );
+    }
+}
+
+/// A file's name, for the messages of a test over several.
+fn name(path: &std::path::Path) -> String {
+    path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
 }
 
 #[test]
 fn the_drafter_on_the_device_drafts_what_the_reference_drafts() {
     if common::gpu::enabled() {
         let device = common::gpu::gpu().unwrap();
-        for name in
-            ["ARES_TEST_DFLASH_FLASHNEXT", "ARES_TEST_DFLASH_27B", "ARES_TEST_DFLASH_QWEN4_35B"]
-        {
+        for name in [
+            "ARES_TEST_DFLASH_FLASHNEXT",
+            "ARES_TEST_DFLASH_27B",
+            "ARES_TEST_DFLASH_QWEN4_35B",
+            "ARES_TEST_DFLASH_GLIMMER",
+        ] {
             if let Some(path) = file(name) {
                 device_against_reference::<Cuda>(&path, device);
             }
         }
     }
     if let Some(device) = common::gpu::vulkan() {
-        for name in
-            ["ARES_TEST_DFLASH_FLASHNEXT", "ARES_TEST_DFLASH_27B", "ARES_TEST_DFLASH_QWEN4_35B"]
-        {
+        for name in [
+            "ARES_TEST_DFLASH_FLASHNEXT",
+            "ARES_TEST_DFLASH_27B",
+            "ARES_TEST_DFLASH_QWEN4_35B",
+            "ARES_TEST_DFLASH_GLIMMER",
+        ] {
             if let Some(path) = file(name) {
                 device_against_reference::<Vulkan>(&path, device);
             }
@@ -508,6 +594,7 @@ fn the_drafter_on_the_device_drafts_what_the_reference_drafts() {
 /// functions, activations rounded), against the device's buffers after a
 /// pass of one layer: where a difference starts. `most` is how far the attention's output and
 /// the feed-forward part's input, which read the ring, may be apart.
+#[allow(clippy::too_many_arguments)]
 fn layer_zero<B: Gpu>(
     c: &Config,
     w: &Weights<'_>,
@@ -515,14 +602,15 @@ fn layer_zero<B: Gpu>(
     position: u32,
     rows: (&[f32], &[f32]),
     drafter: &Drafter<B>,
+    layout: WeightLayout,
     most: (f32, f32),
 ) {
-    use ares_model::dflash::reference::{conv, product, rms_norm, rope, round_activations};
+    use ares_model::dflash::reference::{conv, product, product_like_device, rms_norm, rope};
     let (d, b, hd) = (c.n_embd, c.block, c.head_dim);
     let lw = &w.layers[0];
     let rounds = w.layers[0].q.ty().is_quantized();
     let mul = |m, x: &[f32]| {
-        if rounds { product(m, &round_activations(x)) } else { product(m, x) }
+        if rounds { product_like_device(m, layout, x) } else { product(m, x) }
     };
     let mut x = rows.0.to_vec();
     for _ in 1..b {
@@ -603,13 +691,16 @@ fn layer_zero<B: Gpu>(
 /// The drafts of a pass of the made-up drafter for the sequences `seqs`, each of whose prompts
 /// (`taps` rows of every tap, one row per position from 0) went into its ring: with `together`
 /// every prompt in one step and every window in one pass, else a step and a pass per sequence.
-/// Returns the drafts in the order of the windows and the final hidden rows of each window.
+/// Returns the drafts in the order of the windows, the final hidden rows of each window and the
+/// nodes of its tree. Sequence `s` takes `wanted[s]` drafts: its drafts, rows and nodes are that
+/// many, and the pass runs as many positions as the most any of its group takes.
 fn drafts_of<B: Gpu>(
     device: &B::Device,
     path: &std::path::Path,
     taps: &[Vec<Vec<f32>>],
     together: bool,
-) -> (Vec<Vec<u32>>, Vec<Vec<f32>>) {
+    wanted: &[u32],
+) -> Drafts {
     let gguf = Gguf::open(path).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
@@ -622,7 +713,8 @@ fn drafts_of<B: Gpu>(
         DrafterSetup { max_slots: n as u32, max_rows: 256, window_rows: 4, head_rows, trees: true };
     let mut rng = Normal(0x0dd5_eed5);
     let mask = rng.vec(d, 0.02);
-    let mut drafter: Drafter<B> = Drafter::open(&c, &w, device, &mut ledger, setup, mask).unwrap();
+    let mut drafter: Drafter<B> =
+        Drafter::open(&c, &w, device, &kernels, &mut ledger, setup, mask).unwrap();
     // A head of Q8_0 rows, one per token of the vocabulary.
     let values = rng.vec(head_rows as usize * d, 4.0 / (d as f32).sqrt());
     let ty = ares_core::GgmlType::Q8_0;
@@ -639,6 +731,7 @@ fn drafts_of<B: Gpu>(
     let groups: Vec<Vec<usize>> =
         if together { vec![(0..n).collect()] } else { (0..n).map(|s| vec![s]).collect() };
     let (mut out, mut hidden) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+    let mut trees = vec![Vec::new(); n];
     for group in groups {
         // The prompts of the group in one step, row after row of each.
         let rows: Vec<(u32, u32)> = group
@@ -658,7 +751,7 @@ fn drafts_of<B: Gpu>(
             held.push(buf);
         }
         drafter.inject(&kernels, &stream).unwrap();
-        let wanted = c.drafts() as u32;
+        let per = c.drafts();
         let seqs: Vec<PassSeq> = group
             .iter()
             .enumerate()
@@ -667,11 +760,13 @@ fn drafts_of<B: Gpu>(
                 position: taps[s].len() as u32,
                 newest: newest(s),
                 record_row: u32::MAX,
-                wanted,
-                place: i as u32 * wanted,
+                wanted: wanted[s],
+                place: (i * per) as u32,
             })
             .collect();
+        let positions = group.iter().map(|&s| wanted[s] as usize).max().unwrap();
         let (h, rows) = drafter.pass_layers(&kernels, &stream, &seqs, &embed).unwrap();
+        assert_eq!(rows as usize, group.len() * positions, "a pass runs the positions it takes");
         drafter.head_product(&kernels, &stream, ty, range, head.ptr(), h, rows).unwrap();
         stream.synchronize().unwrap();
         let (scratch, _, h_off, _) = drafter.lattice();
@@ -681,15 +776,15 @@ fn drafts_of<B: Gpu>(
             .unwrap();
         stream.synchronize().unwrap();
         drop(held);
-        let mut raw = vec![0u8; group.len() * c.drafts() * 4];
+        let mut raw = vec![0u8; group.len() * per * 4];
         drafts.read(0, &mut raw).unwrap();
         let words: Vec<u32> =
             raw.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
-        let per = c.drafts();
         for (i, &s) in group.iter().enumerate() {
-            out[s] = words[i * per..(i + 1) * per].to_vec();
-            hidden[s] = hidden_rows[i * per * d..(i + 1) * per * d].to_vec();
-            let tree: Vec<_> = (i * per..(i + 1) * per)
+            let take = wanted[s] as usize;
+            out[s] = words[i * per..i * per + take].to_vec();
+            hidden[s] = hidden_rows[i * positions * d..(i * positions + take) * d].to_vec();
+            let tree: Vec<_> = (i * per..i * per + take)
                 .map(|p| drafter.tree_node(p as u32).expect("a tree node"))
                 .collect();
             for (j, node) in tree.iter().enumerate() {
@@ -699,10 +794,14 @@ fn drafts_of<B: Gpu>(
             for j in 1..tree.len() {
                 assert!(tree[j].chance <= tree[j - 1].chance * 1.0001, "sequence {s}: best first");
             }
+            trees[s] = tree;
         }
     }
-    (out, hidden)
+    (out, hidden, trees)
 }
+
+/// What [`drafts_of`] returns: per sequence its drafts, its final hidden rows and its tree.
+type Drafts = (Vec<Vec<u32>>, Vec<Vec<f32>>, Vec<Vec<ares_cuda::DflashTreeNode>>);
 
 /// The drafter drafts for several sequences at once (`--parallel`): their prompts go into
 /// their rings in one step and their windows through one pass, whose rows are every window's
@@ -742,8 +841,9 @@ fn several_sequences_on<B: Gpu>(device: &B::Device) {
         let taps: Vec<Vec<Vec<f32>>> = (0..n)
             .map(|s| (0..20 + 7 * s).map(|_| rng.vec(c.tap_values(), 1.0)).collect())
             .collect();
-        let (alone, alone_h) = drafts_of::<B>(device, &path, &taps, false);
-        let (together, together_h) = drafts_of::<B>(device, &path, &taps, true);
+        let all = vec![c.drafts() as u32; n];
+        let (alone, alone_h, _) = drafts_of::<B>(device, &path, &taps, false, &all);
+        let (together, together_h, _) = drafts_of::<B>(device, &path, &taps, true, &all);
         for s in 0..n {
             let pairs = || alone_h[s].iter().zip(&together_h[s]);
             let off = pairs().map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
@@ -762,6 +862,71 @@ fn several_sequences_on<B: Gpu>(device: &B::Device) {
                 assert!(
                     share < wide_bound,
                     "{n} sequences: sequence {s}'s hidden rows are {share} off (within {wide_bound})"
+                );
+            }
+        }
+    }
+}
+
+/// A window takes only the positions it wants: the final norm, the head, the candidates and the
+/// selector of a pass run for the most drafts any window of the pass takes, not for a whole
+/// block, and every window drafts what it drafts in a pass of whole blocks, to the bit: its
+/// first `wanted` drafts, their hidden rows and the nodes of its best-first tree (which reads a
+/// position per level of depth). The made-up drafter, two and four sequences that want one,
+/// two and a block's drafts each, in one pass against each in a pass of whole blocks.
+#[test]
+fn a_window_takes_only_the_positions_it_wants() {
+    if common::gpu::enabled() {
+        a_window_takes_on::<Cuda>(common::gpu::gpu().unwrap());
+    }
+    if let Some(device) = common::gpu::vulkan() {
+        a_window_takes_on::<Vulkan>(device);
+    }
+}
+
+fn a_window_takes_on<B: Gpu>(device: &B::Device) {
+    let dir = common::TempDir::new("dflash-wanted");
+    let path = dir.file("small.gguf", &common::dflash::on_device(false).build());
+    let c = Config::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
+    assert!(c.drafts() >= 3, "the test wants a block of at least three drafts");
+    let mut rng = Normal(0x7a1_5eed);
+    for wanted in [vec![1u32, 3], vec![2, 1, 2, 1], vec![1, 1], vec![3, 3]] {
+        let n = wanted.len();
+        let taps: Vec<Vec<Vec<f32>>> = (0..n)
+            .map(|s| (0..20 + 7 * s).map(|_| rng.vec(c.tap_values(), 1.0)).collect())
+            .collect();
+        let all = vec![c.drafts() as u32; n];
+        let (whole, whole_h, whole_trees) = drafts_of::<B>(device, &path, &taps, false, &all);
+        let (part, part_h, part_trees) = drafts_of::<B>(device, &path, &taps, true, &wanted);
+        let (lone, lone_h, lone_trees) = drafts_of::<B>(device, &path, &taps, false, &wanted);
+        for s in 0..n {
+            let take = wanted[s] as usize;
+            println!(
+                "{wanted:?}, sequence {s}: drafts {:?} of a pass of whole blocks, {:?} together, {:?} alone",
+                &whole[s][..take],
+                part[s],
+                lone[s]
+            );
+            for (what, drafts, hidden, tree) in
+                [("together", &part, &part_h, &part_trees), ("alone", &lone, &lone_h, &lone_trees)]
+            {
+                assert_eq!(drafts[s], whole[s][..take], "{wanted:?}, {what}: sequence {s} drafts");
+                // The layers run whole blocks in every pass: their rows are those of a pass of
+                // whole blocks to the bit while its products run on the decode kernels, as in
+                // `several_sequences_in_one_pass_draft_what_each_drafts_alone`.
+                let have = &hidden[s];
+                let want = &whole_h[s][..take * c.n_embd];
+                if what == "alone" || n * c.block <= ares_gpu::MAX_BATCH as usize {
+                    assert!(have == want, "{wanted:?}, {what}: sequence {s}'s hidden rows differ");
+                } else {
+                    let err: f32 = have.iter().zip(want).map(|(a, b)| (a - b) * (a - b)).sum();
+                    let norm: f32 = want.iter().map(|a| a * a).sum();
+                    assert!((err / norm).sqrt() < 0.01, "{wanted:?}, {what}: sequence {s}'s rows");
+                }
+                assert_eq!(
+                    tree[s],
+                    whole_trees[s][..take],
+                    "{wanted:?}, {what}: sequence {s}'s tree is not the prefix of the whole one's"
                 );
             }
         }
@@ -812,7 +977,8 @@ fn drafter_run<B: Gpu>(path: &std::path::Path, device: &B::Device) -> DeviceOutc
         head_rows: HEAD as u32,
         trees: true,
     };
-    let mut drafter: Drafter<B> = Drafter::open(&c, &w, device, &mut ledger, setup, mask).unwrap();
+    let mut drafter: Drafter<B> =
+        Drafter::open(&c, &w, device, &kernels, &mut ledger, setup, mask).unwrap();
     for (from, rows) in [(0, PROMPT), (PROMPT, window)] {
         let step: Vec<(u32, u32)> = (from..from + rows).map(|p| (0, p as u32)).collect();
         drafter.begin_step(&stream, &step).unwrap();

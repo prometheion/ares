@@ -70,6 +70,12 @@ The log says which backend and why.
 | The 27B and the smaller `qwen35` models | one device; images with `--mmproj` (the tower runs on that device) |
 | Flash-Next and Qwen4 35B-A3B | one device, or a range of layers on each of several; experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
 
+**Intel and integrated GPUs are not supported yet.** Ares does not refuse them, and a model may
+load and run there, but the engine is not tuned for them and hardly tested on them: expect slow
+prompts, and on integrated GPUs garbled replies where a step takes too long (below). Support is
+planned for 0.2.0 ([#256](https://github.com/prometheion/ares/issues/256),
+[#207](https://github.com/prometheion/ares/issues/207)).
+
 **Devices.** A load without `--devices` takes the discrete GPUs when there is one, and leaves out
 an integrated GPU next to it (the one in most desktop processors), with a log line. A device that
 cannot run the model is skipped and logged as on CUDA: below Vulkan 1.2, or without what the

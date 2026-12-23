@@ -45,7 +45,8 @@ The rest of this page writes `ares` for the binary: `ares-linux-x86_64/ares` her
 <details>
 <summary>No NVIDIA card of the tested classes, or an old <code>glslc</code></summary>
 
-**Without such a card** (an AMD or Intel GPU) build with no CUDA toolkit: no `nvcc` on `PATH`,
+**Without such a card** (an AMD GPU; Intel and integrated GPUs are
+[not supported yet](hardware.md#vulkan)) build with no CUDA toolkit: no `nvcc` on `PATH`,
 and none of `NVCC`, `CUDA_PATH`, `CUDA_HOME` or `ARES_CUDA_ARCHS` set. The build then warns that
 `ares-cuda` has no kernels, and the server runs every GPU through Vulkan. Do not install a
 distribution's `nvidia-cuda-toolkit`: the build would find its `nvcc` (often CUDA 12) and try to

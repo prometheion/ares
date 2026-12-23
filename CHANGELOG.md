@@ -12,7 +12,7 @@ the release's notes.
 
 - Release binaries for Linux x86_64, with CUDA or Vulkan chosen at run time (#478)
 - Qwen4-35B-A3B, dense Qwen4 and Muse Glimmer 1.5 30B text (#188, #263, #271, #431)
-- Every other GPU through Vulkan: dense models, mixtures, K and V in RAM, images (#121, #293, #317, #459)
+- AMD GPUs through Vulkan: dense models, mixtures, K and V in RAM, images; Intel and integrated GPUs are not supported yet (#121, #293, #317, #459)
 - CUDA on Blackwell (12.0), and on Turing (7.5) untested (#156, #295)
 - Experts in VRAM, RAM and on the SSD, placed by value per byte, one pool for several models (#303, #316)
 - K and V in RAM for long contexts on mixtures and dense Qwen4 (#201, #347)
@@ -41,6 +41,7 @@ the release's notes.
 - Mixtures on Vulkan read prompts in wide steps and layer by layer, on many-row expert kernels (#0)
 - Prompts beside replies in larger steps, sized by a price of their own, and draft trees priced by the cells they read (#499)
 - Cold prompts of a mixture on CUDA 3.5 % slower, the price of the repeatable expert sums under Bug fixes (#494)
+- The DFlash drafter's pass takes a fifth to a half less time on CUDA, 3 to 30 % less on Vulkan (#506)
 
 ### Bug fixes
 

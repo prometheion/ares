@@ -64,8 +64,8 @@ pub use ares_cuda::{
     Arrival, Arrivals, Departure, Departures, MixerMatrix, MixerReadShape, ReadChoice, ReadWrite,
 };
 pub use ares_cuda::{
-    DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DflashSelect, DflashSeq,
-    Ring, Selector,
+    DFLASH_ATTEND_QUERIES, DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K,
+    DflashSelect, DflashSeq, Ring, Selector,
 };
 pub use ares_cuda::{
     EXPERT_MAX_EXPERTS, EXPERT_MAX_K, ExpertChoice, ExpertSample, ExpertShape, FarExpert,
