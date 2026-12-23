@@ -172,7 +172,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
 
     /// Queues checkpoints at positions inside the rows of the step just enqueued, behind it:
     /// for a part whose only state of a sequence is its sliding-window rings, which still hold
-    /// the window of every such position ([`rings_alone`]).
+    /// the window of every such position (`rings_alone`).
     pub fn save_inside(
         &mut self,
         stream: &B::Stream,
