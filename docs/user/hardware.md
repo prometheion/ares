@@ -176,7 +176,8 @@ or on that card (three loads: beside, there, beside again), keeps the verdict fo
 the models directory and loads the faster; the later loads read it. This measurement ends within
 five minutes and one more load. It asks each load as much as the first one answers in a minute, or
 in less where the model loads slowly. A model too slow for that, such as one whose experts mostly
-come from the drive, keeps the drafter beside it: the log says so, and that verdict is kept too. The
+come from the drive, keeps the drafter beside it: the log says so, and that verdict is kept too. So
+does a gain that is not sure: other work on the machine during this first load can hide it. The
 first load with a drafter also chooses the drafter's form, as it is or in two bits, before this
 measurement; that comes on top and has no limit of its own (for Flash-Next on Vulkan it took 3
 minutes with `--ram 10G` and 5 with `--ram 16G`). `--draft-device CUDA1` or `--draft-device head`

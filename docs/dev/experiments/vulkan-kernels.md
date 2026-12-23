@@ -258,6 +258,21 @@ measures again after it has read its weights, with the card idle meanwhile, so t
 and the plan was cut for 1. The planner then aimed for 3 items and gave each of the 4 KV heads one
 that reads the whole context.
 
+Where a driver reports no count it is still measured, and other work on the card can also make the
+answer too high: it lengthens the launches of one workgroup that a launch is compared with. On a
+simulated device of 64 multiprocessors where each launch has the same chance to be longer by one or
+two turns (500 series each), the wrong answers were:
+
+| launches made longer | 20 % | 35 % | 50 % | 65 % | 80 % |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| compared with four single launches right beside it | 1 | 18 | 251, up to 182 | 493, up to 182 | 500, up to 204 |
+| compared with the fastest of 64 around it (kept) | 0 | 0 | 0 | 0 | 0 |
+
+At 90 % the kept way was wrong in 3 of 500. On the cards (2026-12-23, `gpu.sh shared`, load 3 to 10)
+it measured 46 on the RTX 4070 and 27 on the RTX 3060, whose drivers report 46 and 28, in 8 of 8
+series each at rest, every other one after 3 s idle, and in 16 of 16 each beside another process's
+attention tests, which ended during the last of them. A series took 0.2 to 1.0 s.
+
 The 27B (IQ2_XXS, no drafters, 15,765 tokens of prompt) says the same. With the count set to 1
 (`ARES_TEST_VULKAN_MULTIPROCESSORS=1`) it reserves the slow loads' 218.3 KiB of attention plans and
 221.9 MiB of step scratch and decodes at their 9.3 tokens a second. With the driver's count ten loads

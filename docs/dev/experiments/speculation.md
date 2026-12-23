@@ -622,3 +622,17 @@ kept from a load before (2026-12-23, `gpu.sh shared`, load 9 to 11, `--context 8
 The next load of Flash-Next, which reads the verdict, was up in 32.5 s. Its first load with an empty
 models directory, the Q2 write (77 s) and the drafter's own measurement (110 s) included, was up in
 223 s, with 32 s for the device's (a version before, which estimated the time).
+
+The same two again after the time of the loads was set aside (2026-12-23, `gpu.sh shared`, builds
+beside it; the first of the three had 58 to 59 s, so the change did not decide these):
+
+| model | load average | the measurement | verdict |
+| --- | ---: | --- | --- |
+| 35B | 22 | 101 s, four answers of 32 tokens a load | beside: answers +30.1 %, but -13.9 % at the least |
+| 35B | 11 | 110 s, six answers of 64 tokens a load | beside: answers +10.1 %, but -17.3 % at the least |
+| Flash-Next, empty models directory | 15 | given up after 59 s, up after 195 s | beside |
+
+So the short measurement does not find the 35B's gain at every first load: with builds on the CPU
+the answers' rates scatter more than the gain, and a gain that is not sure keeps the drafter beside
+the head, for good. One of three runs found it. Open: to go on to a larger extent where the time is
+left and the answer is not sure.
