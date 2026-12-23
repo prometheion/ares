@@ -43,7 +43,7 @@ use crate::error::ApiError;
 use crate::generate::prepare;
 use crate::models::{AcquireError, Lease};
 use crate::openai::request::{self, Endpoint, Fields};
-use crate::routes::{App, json_body, next_request_id, read_body, wanted};
+use crate::routes::{App, json_body, next_request_id, read_apart, read_body, wanted};
 
 /// `GET /props`.
 pub(crate) async fn props(State(app): State<App>, request: Request) -> Response {
@@ -290,7 +290,7 @@ async fn try_tokenize(app: App, request: Request) -> Result<Response, ApiError> 
         }
     }
     let (lease, prompt, model) = if members.iter().any(|(key, _)| key == "messages") {
-        chat_prompt(&app, members).await?
+        chat_prompt(&app, members, crate::documents::may_have_pdf(&body)).await?
     } else {
         text_prompt(&app, members).await?
     };
@@ -332,10 +332,11 @@ async fn try_tokenize(app: App, request: Request) -> Result<Response, ApiError> 
     Ok(json_body(&Json::object([("tokens", Json::Array(tokens))])))
 }
 
-/// A chat request's prompt, as the chat route prepares it.
+/// A chat request's prompt, as the chat route prepares it; `with_pdf` as `read_apart` takes it.
 async fn chat_prompt(
     app: &App,
     mut members: Vec<(String, Json)>,
+    with_pdf: bool,
 ) -> Result<(Lease, Prompt, String), ApiError> {
     // A name that is missing, null or empty is no name: the model that is loaded (503 if none),
     // as `named` takes it for the other forms.
@@ -345,7 +346,9 @@ async fn chat_prompt(
         let (_, id) = loaded(app, None).await?;
         members.push(("model".to_owned(), Json::String(id)));
     }
-    let mut parsed = request::from_json(Endpoint::Chat, &Json::Object(members), next_request_id())?;
+    let id = next_request_id();
+    let read = move || request::from_json(Endpoint::Chat, &Json::Object(members), id);
+    let mut parsed = read_apart(with_pdf, read).await?;
     let (_, lease) = prepare(app, &mut parsed, None, "chat", Purpose::Count).await?;
     Ok((lease, parsed.request.prompt, parsed.request.model))
 }
