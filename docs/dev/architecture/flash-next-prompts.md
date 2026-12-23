@@ -410,8 +410,16 @@ every other request waiting for seconds.
   behind its kernels, not behind the uploads of its next layers: a pass given up while paused
   leaves them on their way into its loan, and a pass that takes the loan over waits until the store
   has seen them land (`ExpertStore::streaming`) before its rows go where the halves lay. Lent with
-  the pass, the halves cost decode nothing (a permanent transit of a whole layer cost 80 slots of
-  VRAM).
+  the pass, the halves take no slot from decode (a permanent transit of a whole layer cost 80 slots
+  of VRAM); while a pass streams they hold 2 x 256 slots beside its rows (660 MiB on the 35B's
+  IQ3_XXS file), whose experts the first steps after the pass miss until they are back: the 16
+  tokens after a streamed prompt of 4K to 32K tokens came 13 to 23 % slower on an RTX 4070 and at
+  half to two thirds of the rate on an RTX 3060. What the stream gains is in agent turns: a turn's
+  pass of about 1500 rows computes a layer in milliseconds, and the router's wait for what VRAM
+  lacks was a large part of it (on the 35B a turn's prompt read 1037 to 1471 new tokens a second
+  with the stream, 716 to 1011 without it); a long prompt's layers compute for 170 to 350 ms, and
+  it takes the same time either way ("The stream against no stream" in
+  [`qwen4-35b.md`](../experiments/qwen4-35b.md)).
   `ModelOptions::streams` forces either way for tests and measurements
   (`a_pass_that_streams_what_vram_lacks_answers_as_one_that_routes`).
 - *The inbox by the cores.* A micro-batch's inbox (record, plan, hands), its n-gram rows and its

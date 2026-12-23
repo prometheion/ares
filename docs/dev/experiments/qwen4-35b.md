@@ -2477,3 +2477,116 @@ exclusive` against main (main, then cbb50cc8; fd8f7b47, then main):
 - The replies: the 32K one is the same in all four. The 121K one takes one of three wordings:
   main's two runs here differ from each other (one is that of the eight runs above), cbb50cc8's
   is main's second, fd8f7b47's a third. Main differs from itself at 121K as well (#457).
+
+**The stream against no stream** (the review round, 2026-12-22 23:21 to 2026-12-23 05:17, four
+holds under `gpu.sh exclusive`). The review asked for the stream's own effect: every run above had
+#248 and the stream together. Three release builds: the fix round's head 894b4d01 (`br`, the stream
+on `Streams::Measured`, its link measured at the load), the same with `Streams::Never` as the
+default (`never`: #248 alone; a scratch build, not committed) and origin/main fd6ac6c8 (`main`).
+The same model, `--context 131072`, greedy, 16 tokens after each prompt, the prompts above and a
+German one of 16057 tokens (four German manual pages, `man`, `lscpu`, `dmesg` and `flock`, asked
+for a summary in German; every reply answered in German). Each run waited up to 30 s for the
+1-minute load to fall below 1.5; the load at its start is noted. Runs that loaded from a cold page
+cache (the first of a hold, or one after a run that pinned 21 GiB) took 120 to 159 s to be ready
+instead of 15 to 34 s; their prompt times are those of the others.
+
+The links, measured at the load and by the device's clock of each stream: an expert of 1.29 MiB
+takes 56 us to the RTX 4070 (24.1 GB/s) and 409 us to the RTX 3060 (3.3 GB/s, PCIe 3.0 x4); the
+passes' timed streams 61 us and 454 us.
+
+**RTX 4070 alone, `--ram 21G`**: prompt seconds, decode tok/s of the 16 tokens after the 4K, German,
+32K (and 121K) prompts, passes streamed/routed, the least MemAvailable:
+
+| run (load) | ready s | warm | 4K | German | 32K | 121K | decode after | streamed/routed | MiB |
+|---|---:|---:|---:|---:|---:|---:|---|---:|---:|
+| main, hold 1 (2.41) | 159.0 | 2.66 | 2.02 | 7.75 | 14.42 | 52.43 | 96.0, 81.3, 76.9, 77.0 | - | 17554 |
+| never, hold 1 (1.82) | 16.3 | 4.11 | 2.20 | 8.05 | 14.49 | 53.25 | 93.4, 82.8, 75.1, 97.2 | - | 9482 |
+| br, hold 1 (1.39) | 17.5 | 3.97 | 2.11 | 7.87 | 14.59 | 53.23 | 73.3, 65.2, 66.2, 98.6 | 8/2 | 9474 |
+| br, hold 2 (3.60) * | 21.8 | 5.04 | 2.81 | 9.66 | 16.93 | | 77.2, 62.0, 65.7 | 4/2 | 12406 |
+| never, hold 2 (1.70) | 16.9 | 3.81 | 2.16 | 7.89 | 14.51 | | 96.5, 80.4, 76.9 | - | 12135 |
+| main, hold 2 (1.42) | 15.3 | 4.00 | 2.16 | 7.69 | 14.36 | | 96.0, 80.1, 72.5 | - | 19770 |
+| never, hold 3 (4.00) | 16.6 | 3.81 | 2.16 | 7.91 | 14.68 | | 98.8, 81.7, 76.4 | - | 12178 |
+| br, hold 3 (1.75) | 15.2 | 3.96 | 2.11 | 7.78 | 14.38 | | 75.7, 63.9, 66.4 | 4/2 | 12109 |
+
+\* This load took the other plan of the near pages (K and V of the first 732 pages near, 7.73 GiB
+for expert slots, against 256 to 281 pages and 8.16 to 8.31 GiB in every other run): its prompts
+are not comparable. Hold 3 loaded until the plan had at most 500 pages near.
+
+**RTX 3060 alone, `--ram 21G`**:
+
+| run (load) | ready s | warm | 4K | German | 32K | decode after | streamed/routed | MiB |
+|---|---:|---:|---:|---:|---:|---|---:|---:|
+| never, hold 1 (1.23) | 139.3 | 5.01 | 4.11 | 15.40 | 30.99 | 44.6, 31.5, 28.9 | - | 10875 |
+| br, hold 1 (2.21) | 20.1 | 5.54 | 4.00 | 14.60 | 31.03 | 24.6, 16.8, 17.7 | 4/2 | 10537 |
+| br, hold 2 (1.48) | 20.0 | 5.54 | 4.00 | 15.31 | 31.18 | 22.4, 17.0, 19.3 | 4/2 | 10592 |
+| never, hold 2 (1.45) | 20.9 | 5.65 | 4.10 | 14.98 | 31.30 | 46.7, 31.1, 27.1 | - | 10612 |
+
+**The agent replay** (`tools/agent-replay.py`, 50 turns of 48 tokens with a side request every 10,
+its sources fixed at the fix round's head, a fresh `--cache` directory each run; on the 4070 alone at
+`--ram 21G`): the prompts' and the replies' seconds over the 50 turns (the server's), the turns'
+wall seconds; the new tokens over the prompt seconds; the decode rate (the tokens the server's
+lines count over the replies' seconds) of the first ten turns and of the rest; what the prompt
+cache wrote to the drive. About 1.91 million prompt tokens a run, 1.83 million of them from the
+cache: 75037 new tokens, about 1500 a turn.
+
+| run (load) | ready s | prompt s | reply s | wall s | new tok/s | decode tok/s, turns 1-10 / 11-50 | streamed/routed | GiB written |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| br, hold 2 (2.41) | 127.8 | 51.02 | 11.92 | 63.21 | 1471 | 174 / 108 | 16/47 | 2.15 |
+| never, hold 2 (2.86) | 24.1 | 75.33 | 27.52 | 103.28 | 996 | 179 / 49 | - | 2.72 |
+| never, hold 3 (1.69) | 33.5 | 104.86 | 13.49 | 118.65 | 716 | | - | |
+| br, hold 3 (4.23) | 19.2 | 65.18 | 11.83 | 77.34 | 1151 | | 17/37 | |
+| br, hold 3 (1.80) | 19.1 | 65.26 | 15.89 | 81.44 | 1150 | 155 / 84 | 17/37 | 1.84 |
+| never, hold 3 (1.76) | 18.6 | 74.23 | 19.10 | 93.84 | 1011 | 152 / 76 | - | 1.90 |
+| main, hold 4 (2.39) | 18.0 | 75.34 | 9.75 | 85.31 | 996 | 154 / 136 | - | 0 |
+| br, hold 4 (2.62) | 18.6 | 72.39 | 21.05 | 93.87 | 1037 | 169 / 77 | 17/37 | 1.65 |
+| br, hold 4 (2.23) | 19.2 | 67.12 | 14.63 | 82.05 | 1118 | 161 / 82 | 17/37 | 2.79 |
+| main, hold 4 (2.33) | 17.4 | 73.45 | 9.59 | 84.39 | 1022 | 175 / 134 | - | 0 |
+
+(Hold 3's first runs lack the columns their turn files give: its second runs had the same names
+and wrote over them.)
+
+- **Long prompts.** With the stream and without it the prompts take the same time on both cards,
+  within the spread of the runs: 4K 2.11 s against 2.16-2.20 s, German 7.78-7.87 against
+  7.89-8.05, 32K 14.38-14.59 against 14.49-14.68, 121K 53.23 against 53.25 on the 4070; 4.00
+  against 4.10-4.11, 14.60-15.31 against 14.98-15.40, 31.03-31.18 against 30.99-31.30 on the
+  3060, where the link is seven times slower and still carries what a layer lacks (130 to 155
+  experts, 8 to 62 ms) in a fraction of what a layer of these passes computes (173 to 354 ms).
+  Main takes the same times as the branch without the stream (#248 alone).
+- **Agent turns, the prompts.** A turn's prompt reads faster with the stream: 1037 to 1471 new
+  tokens a second in five runs, against 716 to 1011 without it and 996 and 1022 on main. A turn's
+  pass of about 1500 rows computes a layer in milliseconds, so what its router waits for is a
+  large part of it, and the stream brings that during the layer before.
+- **Agent turns, the replies: slower on the branch, with the stream and without it.** From the
+  11th turn on (about 16K tokens of context) the branch decodes 76 to 108 tokens a second with
+  the stream and 49 to 76 without it, against 134 and 136 on main; the first ten turns decode
+  at 152 to 179 on all three. The branch's prompt cache wrote 1.65 to 2.79 GiB to the drive from
+  turn 39 on, main's nothing, but the replies were slower from turn 11. The decode after a single
+  long prompt (the tables above) is not slower without the stream, so this is in the turns over
+  the cache, and it comes from what #248 (or the rest of the branch outside the stream) changes:
+  its cause is not found. With the faster prompts and the slower replies, the replay's wall time
+  is about main's with the stream (63.2 to 93.9 s, 79.6 in the mean, against 84.4 and 85.3) and
+  above it without (93.8 to 118.7 s). Against the branch without the stream, the stream won all
+  three pairs (63.2 against 103.3 s, 77.3 and 81.4 against 118.7 and 93.8 s).
+- **The decode after a long prompt that streamed** is slower for its first tokens: 16 tokens at
+  73-76, 64-65 and 66 tok/s after the 4K, German and 32K prompts on the 4070 (the runs on one
+  plan), against 93-99, 80-83 and 75-77 without the stream (main 96, 80-81, 73-77); on the 3060 22-25, 17 and 18-19
+  against 45-47, 31-32 and 27-29. A streaming pass's loan holds the two halves beside its rows
+  (2 x 256 x 1.29 MiB, 660 MiB on this file): during the prompts VRAM held 440 to 700 experts fewer
+  than without the stream (the least of the store's samples in hold 1), and the first steps after it
+  miss what the loan sent out until it is back. After the 121K prompt, whose reply came later,
+  it was 98.6 against 97.2. The first second of a reply after a cold long prompt pays for it;
+  an agent turn does not (its replies were not slower).
+- **VRAM.** The halves are lent with the pass and go back with it: decode keeps every slot it had.
+  While a streaming pass runs, they take 2 x 256 slots of the expert slots per device beside the
+  pass's rows (660 MiB on the IQ3_XXS file, 7.9 % of the 8.1 to 8.2 GiB of expert slots on either
+  card). The loan of a pass that routes is the same without them.
+- **Load and unload.** Ready after 15.2-17.5 s (br), 16.3-18.6 s (never) and 15.3 s (main) from a
+  warm page cache on one card, 17.4-24.1 s for the replay's server (a `--cache` directory), 40.2 s
+  (main) and 41.4 s (br) on both cards at `--ram 12G` from a warm page cache: the same. The probe of the link adds 12 copies of an expert per device that may stream to the
+  load (0.7 ms on the 4070, 4.9 ms on the 3060, beside 15.5 MiB of page-locked memory for them
+  for that moment). Unloads took 0.7-1.0 s; a replay's server, with its prompt cache to
+  end, took 30.3 and 33.2 s on main and 2.2 to 24.9 s on the branch.
+- **The replies** to the German prompt are German in every run ("Der Text umfasst vier
+  Handbuchseiten (Manpages) ..."), in six wordings; the most common ("... aus Linux-Systemen")
+  came from all three builds. The 32K reply takes six wordings too, its most common from all
+  three builds: near ties that go either way (#457).
