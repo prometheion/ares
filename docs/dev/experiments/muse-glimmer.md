@@ -126,3 +126,29 @@ the rows' rings 29.2 and 22.6 MiB); only the
 K/V pages would double to 4.26 GiB and no longer fit the 12 GiB card beside its weights.
 The weights upload runs on both cards in parallel; a first load from the page cache took
 15.5 to 17.9 s, a stop and release 296 to 422 ms.
+
+## Rings with every format of K and V (2026-12-23, #496)
+
+Until then the sliding layers kept full-context pages with `--kv q7` to `q4`, whose newest tiles
+are exact: `main` is c90a87be, the branch holds every format in the rings
+([sequence-state.md](../architecture/sequence-state.md#sliding-window-rings)).
+
+VRAM the driver counts for the server after the load (`nvidia-smi`, MiB), `UD-IQ2_XXS`,
+`--context 131072`:
+
+| `--kv` | Tensor split over both cards, `--parallel 1`: `main` | branch | One RTX 4070, `--parallel 1`: branch | Tensor split, `--parallel 4`: branch | One RTX 4070, `--parallel 4`: branch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `f16` | 12098 | 12098 | does not fit | 12402 | |
+| `q8` | 11272 | 11272 | 11044 | 11440 | 11208 |
+| `q7` | 13602 | 11256 | 11014 | 11444 | 11202 |
+| `q6` | 13186 | 11146 | 10906 | 11328 | 11082 |
+| `q5` | 12772 | 11034 | 10796 | 11212 | |
+| `q4` | 12360 | 10934 | 10692 | 11106 | |
+
+- The pages of the 13 global layers are what a format shrinks: 91 MiB from `q8` to `q7`, 104 MiB
+  for each bit after it.
+- Against that `q7` has exact entries, which `q8` has not: 15 MiB of the global layers for one
+  sequence and 39 MiB for four, and 20 MiB of the rings for the tiles of a step. A sequence's own
+  ring takes 51.8 MiB with both. The attention of a format with a tile mean also reserves 24 MiB
+  more scratch on one card and 36 MiB on two. So with four sequences `q7` takes as much as `q8` at
+  this context, and less from a longer one on.

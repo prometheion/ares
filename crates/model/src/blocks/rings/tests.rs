@@ -137,6 +137,17 @@ impl Memory {
     fn save(&mut self, slot: u32) -> Saved {
         let work = self.rings.settle();
         self.run(work);
+        self.copy(slot)
+    }
+
+    /// The bytes of a checkpoint of `slot` at `cells`, inside its last step.
+    fn save_inside(&mut self, slot: u32, cells: u32) -> Saved {
+        let work = self.rings.settle_inside(slot, cells).unwrap();
+        self.run(work);
+        self.copy(slot)
+    }
+
+    fn copy(&self, slot: u32) -> Saved {
         let part =
             |pool: &[Tile], n: u32| pool[(slot * n) as usize..((slot + 1) * n) as usize].to_vec();
         (
@@ -328,6 +339,43 @@ fn a_checkpoint_at_every_offset_in_a_tile_goes_on_in_another_slot() {
             memory.step(&[(prompt(0, pos, shape.rows), 1, NONE_WRONG)]);
         }
     }
+}
+
+/// Checkpoints at positions inside a step, taken after it: a sequence that goes on from each of
+/// them reads what it would read without the step, and the sequence itself goes on from the
+/// step's end. Every offset of the step in a tile, every page boundary inside it and its ends.
+#[test]
+fn a_checkpoint_inside_a_step_is_taken_after_the_step() {
+    for shape in shapes() {
+        for offset in (0..TILE).step_by(9) {
+            let mut memory = Memory::new(shape, 2);
+            let mut pos = 0;
+            let lead = [offset.min(shape.rows), shape.rows, shape.rows, shape.rows];
+            for rows in lead.into_iter().filter(|rows| *rows > 0) {
+                memory.step(&[(prompt(0, pos, rows), 1, NONE_WRONG)]);
+                let (from, end) = (pos, pos + rows);
+                let inside = (from + 1..end).filter(|at| at % TILE == 0 || at % 50 == 0);
+                let saves: Vec<(u32, Saved)> =
+                    inside.map(|at| (at, memory.save_inside(0, at))).collect();
+                pos = end;
+                for (at, saved) in saves {
+                    memory.restore(1, &saved);
+                    let mut to = at;
+                    for rows in [1, 40.min(shape.rows), shape.rows, shape.rows] {
+                        memory.step(&[(prompt(1, to, rows), 1, NONE_WRONG)]);
+                        to += rows;
+                    }
+                }
+            }
+            memory.step(&[(prompt(0, pos, shape.rows), 1, NONE_WRONG)]);
+        }
+    }
+    // Only a position of a step whose rows are certain.
+    let mut memory = Memory::new(RingShape::new(512, (CacheFormat::Q8, CacheFormat::Q8), 128), 1);
+    memory.step(&[(prompt(0, 0, 100), 1, NONE_WRONG)]);
+    assert!(memory.rings.settle_inside(0, 101).is_err());
+    memory.step(&[(draft(0, 100, 8), 1, 8)]);
+    assert!(memory.rings.settle_inside(0, 104).is_err());
 }
 
 /// A request that is cancelled in the middle of a tile that is not converted: the slot goes to

@@ -931,6 +931,42 @@ impl<B: Gpu> Group<B> {
         }
     }
 
+    /// Settles the rings behind a step for checkpoints at positions inside its rows (`points`:
+    /// the slot and the cells, by position for each slot), and calls `save` with the number of
+    /// each once the slot's entries are those of its position.
+    pub(crate) fn settle_rings_inside(
+        &mut self,
+        kernels: Option<&B::AttentionKernels>,
+        stream: &B::Stream,
+        pool: DevicePtr,
+        status: DevicePtr,
+        points: &[(u32, u32)],
+        mut save: impl FnMut(usize) -> Result<(), ModelError>,
+    ) -> Result<(), ModelError> {
+        let rings = self.rings.as_mut().ok_or_else(|| invalid("a group without rings"))?;
+        let works: Vec<Work> = points
+            .iter()
+            .map(|&(slot, cells)| rings.settle_inside(slot, cells))
+            .collect::<Result<_, _>>()
+            .map_err(invalid)?;
+        // One upload for all of them: a second one would wait for the step to run.
+        let jobs: Vec<Convert> = works.iter().flat_map(|w| w.convert.iter().copied()).collect();
+        let mut at = match jobs.is_empty() {
+            true => DevicePtr::NULL,
+            false => self.upload(stream, &jobs, 0)?,
+        };
+        for (i, work) in works.iter().enumerate() {
+            let n = work.convert.len() as u32;
+            self.convert_uploaded(kernels, stream, pool, status, at, n)?;
+            self.move_entries(stream, work)?;
+            save(i)?;
+            if n > 0 {
+                at = at.offset(u64::from(n) * 8);
+            }
+        }
+        Ok(())
+    }
+
     /// Queues the conversions of `work` and the moves behind them, in every layer.
     fn carry_out(
         &mut self,
@@ -942,6 +978,11 @@ impl<B: Gpu> Group<B> {
         region: usize,
     ) -> Result<(), ModelError> {
         self.convert(kernels, stream, pool, status, &work.convert, region)?;
+        self.move_entries(stream, work)
+    }
+
+    /// Queues the moves of `work` in every layer.
+    fn move_entries(&self, stream: &B::Stream, work: &Work) -> Result<(), ModelError> {
         for layer in self.layers.iter().filter(|_| !work.moves.is_empty()) {
             let entry = layer.geo.exact_entry_bytes();
             let place = |number: u32| self.exact().offset(layer.exact + u64::from(number) * entry);
@@ -1012,8 +1053,24 @@ impl<B: Gpu> Group<B> {
         if jobs.is_empty() {
             return Ok(());
         }
-        let kernels = kernels.ok_or_else(|| invalid("attention kernels"))?;
         let device_jobs = self.upload(stream, jobs, region)?;
+        self.convert_uploaded(kernels, stream, pages, status, device_jobs, jobs.len() as u32)
+    }
+
+    /// Queues the `n` conversions that lie at `device_jobs`, in every layer of the group.
+    fn convert_uploaded(
+        &self,
+        kernels: Option<&B::AttentionKernels>,
+        stream: &B::Stream,
+        pages: DevicePtr,
+        status: DevicePtr,
+        device_jobs: DevicePtr,
+        n: u32,
+    ) -> Result<(), ModelError> {
+        if n == 0 {
+            return Ok(());
+        }
+        let kernels = kernels.ok_or_else(|| invalid("attention kernels"))?;
         for layer in &self.layers {
             let far = self.far_of(layer)?;
             // SAFETY: the jobs name exact slots and pages of the pools of this
@@ -1024,7 +1081,7 @@ impl<B: Gpu> Group<B> {
                     stream,
                     &layer.geo,
                     device_jobs,
-                    jobs.len() as u32,
+                    n,
                     self.exact().offset(layer.exact),
                     pages.offset(layer.pool),
                     far,

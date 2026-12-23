@@ -31,7 +31,9 @@
 //! of the window that left the newest cells are converted, and those still among them move
 //! from the step entries to the sequence's own. Between steps the entries
 //! therefore depend on the sequence's position alone, and a restored sequence
-//! needs only [`Rings::restored`].
+//! needs only [`Rings::restored`]. The ring after a step also holds the window of every
+//! position inside the step: a checkpoint there is saved after the step, from the entries
+//! settled to that position ([`Rings::settle_inside`]), and cuts no step.
 //!
 //! Everything here is plain data; the K/V group launches the conversions and
 //! the copies and writes the table.
@@ -174,6 +176,8 @@ struct Step {
     done: u32,
     /// The cells that are certain, once they are known.
     cells: Option<u32>,
+    /// The last position inside the step that was settled for a checkpoint.
+    saved: u32,
 }
 
 /// A sequence slot's ring.
@@ -272,6 +276,31 @@ impl Rings {
     fn settle_slot(&mut self, slot: u32, work: &mut Work) {
         let Some(step) = self.slots[slot as usize].step else { return };
         let Some(cells) = step.cells else { return };
+        let done = self.settle_to(slot, &step, cells, work);
+        self.slots[slot as usize] = Slot { settled: Some((cells, done)), step: None };
+    }
+
+    /// The work that makes the sequence's own entries, after the rows of its last step, those
+    /// of its first `cells` cells, a position inside the step: what a checkpoint there holds.
+    /// The cells behind the position that lie in them are written again by whoever goes on from
+    /// it. The entries of the step stay, so that later positions and the step's end can follow,
+    /// in this order.
+    pub(crate) fn settle_inside(&mut self, slot: u32, cells: u32) -> Result<Work, String> {
+        let step = self.slots[slot as usize].step;
+        let Some(step) = step.filter(|s| {
+            s.cells == Some(s.end) && (s.pos0..=s.end).contains(&cells) && cells >= s.saved
+        }) else {
+            return Err(format!("slot {slot} has no certain step around cell {cells}"));
+        };
+        let mut work = Work::default();
+        let done = self.settle_to(slot, &step, cells, &mut work);
+        self.slots[slot as usize].step = Some(Step { done, saved: cells, ..step });
+        Ok(work)
+    }
+
+    /// The conversions and moves of `step` up to `cells` cells of its sequence; the first tile
+    /// that is not converted after them.
+    fn settle_to(&self, slot: u32, step: &Step, cells: u32, work: &mut Work) -> u32 {
         let mut done = step.done;
         if let Some(newest) = self.shape.newest {
             let first = RingShape::first_exact(newest, cells);
@@ -279,17 +308,19 @@ impl Rings {
             // their converted entries are the later tiles' too.
             let read = done.max(self.first_live(cells));
             work.convert.extend((read..first).map(|tile| Convert {
-                exact: self.exact(slot, &step, tile),
+                exact: self.exact(slot, step, tile),
                 page: self.converted(slot, tile),
             }));
             let beyond = (step.first + self.shape.newest_tiles()).max(first);
-            work.moves.extend((beyond..cells.div_ceil(TILE)).map(|tile| Move {
-                from: self.exact(slot, &step, tile),
-                to: self.own(slot, tile),
-            }));
+            work.moves.extend(
+                (beyond..cells.div_ceil(TILE)).map(|tile| Move {
+                    from: self.exact(slot, step, tile),
+                    to: self.own(slot, tile),
+                }),
+            );
             done = done.max(first);
         }
-        self.slots[slot as usize] = Slot { settled: Some((cells, done)), step: None };
+        done
     }
 
     /// Prepares a step: settles the sequences, then gives the tiles of the step's rows their
@@ -339,7 +370,7 @@ impl Rings {
                 }
             }
             let cells = r.settles.then_some(end);
-            let step = Step { pos0: r.pos0, end, first, base, done, cells };
+            let step = Step { pos0: r.pos0, end, first, base, done, cells, saved: r.pos0 };
             self.slots[r.slot as usize] = Slot { settled: None, step: Some(step) };
             if newest.is_some() {
                 base += end.div_ceil(TILE).saturating_sub(first + self.shape.newest_tiles());

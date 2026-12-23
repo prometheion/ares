@@ -25,7 +25,7 @@ mod common;
 use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Precision, Segment, StateFormat};
 use ares_gguf::Gguf;
-use ares_gpu::GpuDevice;
+use ares_gpu::{Gpu, GpuDevice};
 use ares_model::qwen35::Architecture;
 use ares_model::qwen35::device::{Harness, Options};
 use ares_model::qwen35::{Config, Weights};
@@ -629,4 +629,90 @@ fn checkpoint_of_a_ring<D: GpuDevice>(device: &D, format: CacheFormat) {
         h.read_state(0).unwrap(),
         "the restored slot's ring equals the one that ran on"
     );
+}
+
+/// Checkpoints at positions inside a step, saved after it: another slot that goes on from each of
+/// them gives the logits of the sequence that ran on, up to the rounding of a step of fewer rows
+/// (the rows behind the checkpoint are computed again in a step of their own; on this model a
+/// ring of another text is thousands of times further off). The steps begin off the tile
+/// boundaries and wrap the ring.
+#[test]
+fn a_checkpoint_inside_a_step_goes_on_as_the_sequence_did() {
+    on_every_backend!(checkpoints_inside_steps);
+}
+
+fn checkpoints_inside_steps<D: GpuDevice>(device: &D, format: CacheFormat) {
+    let file = model(Blocks::Attention, GgmlType::F32);
+    let dir = TempDir::new("ring-inside");
+    let gguf = Gguf::open(dir.file("model.gguf", &file)).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let opts = Options {
+        precision: Precision::Fast,
+        kv: (format, format),
+        max_rows: 300,
+        logit_rows: 16,
+        window_rows: 16,
+        ..Options::default()
+    };
+    let mut shape = c.shape();
+    shape.windows = vec![Some(512); shape.n_layer()];
+    shape.n_ctx = 1920;
+    let ids = tokens(1900, 0x000A_11DD);
+    let (tensors, ram) = (w.tensors(), 128 << 20);
+    let mut h =
+        Rig::<D>::open_with_checkpoints(device, &shape, &tensors, &opts, 2, 1920, 2, ram).unwrap();
+    assert!(h.part().ringed_layers() > 0);
+    let step = |h: &mut Rig<D>, slot: u32, from: usize, to: usize| -> Vec<f32> {
+        let rows = to - from;
+        let at = segment(slot, from, rows, true);
+        h.step(&at, &ids[from..to], &[rows as u32 - 1]).unwrap()
+    };
+    let distance = |a: &[f32], b: &[f32]| -> f64 {
+        let square = |x: f32| f64::from(x) * f64::from(x);
+        let apart: f64 = a.iter().zip(b).map(|(a, b)| square(a - b)).sum();
+        (apart / b.iter().map(|b| square(*b)).sum::<f64>()).sqrt()
+    };
+    let mut worst = 0.0f64;
+    step(&mut h, 0, 0, 37);
+    let mut pos = 37;
+    while pos + 600 <= ids.len() {
+        // Slot 0 takes a step; the checkpoints of its two page boundaries are saved behind it.
+        step(&mut h, 0, pos, pos + 300);
+        let page = pos.next_multiple_of(128);
+        let saves = [page, page + 128].map(|at| ares_runtime::InnerSave {
+            slot: 0,
+            place: u32::from(at != page),
+            position: at as u32,
+        });
+        h.save_inside(&saves).unwrap();
+        let end = pos + 300;
+        let want = step(&mut h, 0, end, end + 100);
+        for save in saves {
+            h.restore_state(1, save.place).unwrap();
+            // The rows behind the checkpoint are computed again, as those of another turn.
+            step(&mut h, 1, save.position as usize, end);
+            let apart = distance(&step(&mut h, 1, end, end + 100), &want);
+            assert!(
+                apart < 1e-3,
+                "{format:?}: from the checkpoint at {} inside the step at {pos}: {apart:.1e}",
+                save.position
+            );
+            worst = worst.max(apart);
+        }
+        pos = end + 100;
+    }
+    eprintln!("RES checkpoints inside steps, {} {format:?}: {worst:.1e}", <D::Gpu as Gpu>::NAME);
+    if format == CacheFormat::Q8 {
+        // The same step behind another text's ring.
+        h.step(&segment(1, 0, 300, true), &tokens(300, 7), &[]).unwrap();
+        for at in (300..pos - 100).step_by(100) {
+            h.step(&segment(1, at, 100, true), &tokens(100, at as u64), &[]).unwrap();
+        }
+        let want = step(&mut h, 0, pos, pos + 100);
+        step(&mut h, 1, pos - 100, pos);
+        let other = distance(&step(&mut h, 1, pos, pos + 100), &want);
+        eprintln!("RES checkpoints inside steps, another ring: {other:.1e}");
+        assert!(other > 1e-2, "the logits depend on the ring: {other:.1e}");
+    }
 }

@@ -70,8 +70,8 @@ use crate::blocks::step;
 pub use crate::blocks::slots::CopyTimes;
 pub use block::{block_input_bytes, block_rows};
 pub use mtp::{MtpBytes, MtpChain, MtpStep, MtpTimes};
-pub(crate) use resume::declared;
 pub use resume::{checkpoint_bytes, state_slot_bytes};
+pub(crate) use resume::{declared, rings_alone};
 
 pub use crate::blocks::PAGE_ENTRY;
 

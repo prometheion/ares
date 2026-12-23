@@ -454,6 +454,15 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         Ok(())
     }
 
+    /// Saves checkpoints at positions inside the rows of the last step
+    /// ([`Part::save_inside`]).
+    pub fn save_inside(&mut self, saves: &[ares_runtime::InnerSave]) -> Result<(), ModelError> {
+        self.part.hold_places(saves)?;
+        self.part.save_inside(&self.stream, saves)?;
+        self.stream.synchronize()?;
+        Ok(())
+    }
+
     /// Restores checkpoint `place` into `slot`.
     pub fn restore_state(&mut self, slot: u32, place: u32) -> Result<(), ModelError> {
         self.part.restore_state(&self.stream, slot, place)?;

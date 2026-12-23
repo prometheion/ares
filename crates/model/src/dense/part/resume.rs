@@ -22,7 +22,7 @@
 //! so that the entries of a checkpoint are those of its position.
 
 use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu, StateFormat};
-use ares_runtime::{DeviceTransfer, ModelError, RecordView, TransferKind};
+use ares_runtime::{DeviceTransfer, InnerSave, ModelError, RecordView, TransferKind};
 
 use super::{MTP_KV, Options, Part, geometry, invalid};
 use crate::blocks::recurrent;
@@ -73,6 +73,15 @@ pub fn checkpoint_bytes(c: &Shape, placement: &Placement, index: usize, opts: &O
     state_slot_bytes(c, placement, index, opts.state)
         + super::ring_bytes(c, placement, index, opts)
         + carry
+}
+
+/// Whether the rings of its sliding layers are all that a model keeps of a sequence besides the
+/// pages, on every device of `placement`: then a checkpoint at any position inside a step can be
+/// taken after it ([`Part::save_inside`]).
+pub(crate) fn rings_alone(c: &Shape, placement: &Placement, opts: &Options) -> bool {
+    let rings = |d| super::ring_bytes(c, placement, d, opts);
+    (0..placement.n_devices()).all(|d| checkpoint_bytes(c, placement, d, opts) == rings(d))
+        && (0..placement.n_devices()).any(|d| rings(d) > 0)
 }
 
 /// What device `index` of `placement` keeps of a sequence and of a page, for
@@ -153,6 +162,39 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             rings.settle_rings(self.attention.as_ref(), stream, pool.ptr(), status)?;
         }
         self.places.save(stream, &self.checkpoint, slot, place, &[])
+    }
+
+    /// Locks the places of the checkpoints a step saves inside its rows, where a step's saves
+    /// lock theirs: not behind the step's kernels.
+    pub fn hold_places(&mut self, saves: &[InnerSave]) -> Result<(), ModelError> {
+        saves.iter().try_for_each(|save| self.places.hold(save.slot, save.place))
+    }
+
+    /// Queues checkpoints at positions inside the rows of the step just enqueued, behind it:
+    /// for a part whose only state of a sequence is its sliding-window rings, which still hold
+    /// the window of every such position ([`rings_alone`]).
+    pub fn save_inside(
+        &mut self,
+        stream: &B::Stream,
+        saves: &[InnerSave],
+    ) -> Result<(), ModelError> {
+        if saves.is_empty() {
+            return Ok(());
+        }
+        if self.checkpoint.bytes() != self.ring_bytes_per_slot() {
+            return Err(invalid("a checkpoint inside a step holds sliding-window rings alone"));
+        }
+        // A device that holds global layers alone keeps nothing of a sequence.
+        let (Some(rings), Some(pool)) = (&mut self.ring_kv, &self.ring_pool) else {
+            return Ok(());
+        };
+        let status = self.scratch.ptr().offset(self.s.status);
+        let points: Vec<(u32, u32)> = saves.iter().map(|s| (s.slot, s.position)).collect();
+        let (places, checkpoint) = (&mut self.places, &self.checkpoint);
+        let kernels = self.attention.as_ref();
+        rings.settle_rings_inside(kernels, stream, pool.ptr(), status, &points, |i| {
+            places.save(stream, checkpoint, saves[i].slot, saves[i].place, &[])
+        })
     }
 
     /// Copies `place` into the slot: the opposite of [`Part::save_state`].

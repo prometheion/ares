@@ -516,6 +516,14 @@ impl<A: DenseArchitecture> Model for Dense<A> {
         Some(model::prefix_cache(&self.declared()))
     }
 
+    fn saves_inside_steps(&self) -> u32 {
+        u32::from(self.saves_inside_every_step())
+    }
+
+    fn saves_inside_every_step(&self) -> bool {
+        super::part::rings_alone(&self.shape, &self.placement, &self.options)
+    }
+
     fn durable(&self, cells_per_page: u32) -> Option<Durable> {
         model::durable(&self.declared(), cells_per_page, || self.state_fingerprint())
     }
@@ -857,6 +865,9 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
         // The commit of the step before, the pages, the tables, the MTP block's following
         // and the copies of the prefix cache (`pipeline::step`); then this step.
         pipeline::step::settle(self, record, step)?;
+        let saves: Vec<ares_runtime::InnerSave> =
+            (0..record.inner_saves()).map(|i| record.inner_save(i)).collect();
+        self.part.hold_places(&saves)?;
         // A record without rows carries the commit and the copies alone (the
         // saves that wait for a record when the engine ends): nothing of the
         // model runs.
@@ -922,7 +933,7 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
         // The rows of the step's image cells, which the part that embeds copies
         // over the rows it gathers.
         self.part.splice_rows(rows::image_splices(record, step.image_stage, self.part.width()));
-        self.part.enqueue(&StepEnv {
+        let logits = self.part.enqueue(&StepEnv {
             trees: &self.inputs.trees,
             tree_parents: &self.inputs.tree_parents,
             stream: step.stream,
@@ -934,7 +945,9 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
             pages: step.pages,
             exchange: (step.devices > 1).then_some(&exchange),
             replay: &self.inputs.replay,
-        })
+        })?;
+        self.part.save_inside(step.stream, &saves)?;
+        Ok(logits)
     }
 
     fn tower(&mut self, stream: &B::Stream, job: &mut TowerJob) -> Result<(), ModelError> {

@@ -93,7 +93,8 @@ pub struct SyntheticConfig {
     /// `max_rows`, a piece of prompt while others run up to this.
     pub own_rows: u32,
     /// Whether the model saves states inside a prompt step wider than its own
-    /// rows ([`Model::saves_inside_steps`]).
+    /// rows ([`Model::saves_inside_steps`]), and without `own_rows` inside every
+    /// step ([`Model::saves_inside_every_step`]).
     pub inner_saves: bool,
     /// Whether the model says that it pauses a prompt step wider than its own
     /// rows between pieces ([`Model::pauses_wide_steps`]); the executor plays
@@ -741,6 +742,10 @@ impl Model for SyntheticModel {
 
     fn saves_inside_steps(&self) -> u32 {
         if self.config.inner_saves { 4 } else { 0 }
+    }
+
+    fn saves_inside_every_step(&self) -> bool {
+        self.config.inner_saves && self.config.own_rows == 0
     }
 
     fn pauses_wide_steps(&self) -> bool {
