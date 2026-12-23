@@ -26,6 +26,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
 - **Bugs:**
   - #491: a turn that parts at the end of a long prompt sometimes reads all of it again (in work);
   - #500: some loads of the 27B draft poorly for as long as the server runs;
+  - #501 with #483: the prompt cache keeps every agent's conversation where that spares more than the experts it displaces, not only the last one;
   - #482: with `--cache` on a slow drive the running requests wait for it, and several agents get about a third less done (in work);
   - #457 and #363: the same request gives the same tokens, from run to run and plain against streamed (in work);
   - #455: the next turn of a drafted reply replays rows from the prompt cache (in work);
@@ -93,7 +94,7 @@ First #320 DeepSeek-V4.1-Flash, then #411 Mistral 5 Nano.
 
 These do not wait for the profile.
 - **Bugs:**
-  - the prompt cache: #29, #364, and #483, a long conversation kept in RAM that takes the experts' room;
+  - the prompt cache: #29, #364;
   - drafting and determinism: #356, #82, and what is left of #363;
   - server bounds: #402;
   - inputs: #407 and #471 (NVFP4 files with a scale for each matrix);
