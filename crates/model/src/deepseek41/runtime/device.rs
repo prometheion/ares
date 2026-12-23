@@ -1,7 +1,8 @@
 //! One device's part behind the runtime's [`DeviceModel`] interface.
 
 use ares_runtime::{
-    DeviceModel, DeviceTransfer, Logits, ModelError, SequenceFault, StepContext, TransferContext,
+    DeviceModel, DeviceTransfer, Logits, ModelDrafts, ModelError, SequenceFault, StepContext,
+    TransferContext,
 };
 
 use crate::deepseek41::runtime::part::Part;
@@ -36,8 +37,7 @@ impl<B: MixtureGpu> DeviceModel<B> for DeepSeek41Device<B> {
     }
 
     fn enqueue(&mut self, step: &StepContext<'_, B>) -> Result<Option<Logits>, ModelError> {
-        let r = self.part.enqueue(step);
-        r
+        self.part.enqueue(step)
     }
 
     fn transfer(
@@ -54,5 +54,17 @@ impl<B: MixtureGpu> DeviceModel<B> for DeepSeek41Device<B> {
 
     fn step_failed(&mut self, _stream: &B::Stream) {
         self.part.clear_faults();
+    }
+
+    fn model_drafts(&self) -> Option<ModelDrafts> {
+        self.part.model_drafts().map(|(ptr, tokens)| ModelDrafts { ptr, tokens })
+    }
+
+    fn model_draft_ms(&mut self) -> f64 {
+        self.part.draft_ms()
+    }
+
+    fn model_draft_probs(&mut self, out: &mut Vec<f32>) {
+        out.extend_from_slice(self.part.draft_probs());
     }
 }

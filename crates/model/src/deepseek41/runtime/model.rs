@@ -8,8 +8,8 @@ use ares_gguf::Gguf;
 use ares_gpu::{Cuda, Gpu};
 use ares_runtime::expert_store::ExpertProfile;
 use ares_runtime::{
-    DeviceContext, Durable, FLOOR_PLACES, FarPages, LinkSpec, Model, ModelError, PrefixCache,
-    Split, SsdConfig, executor_ram,
+    DeviceContext, Drafter, DrafterKind, Durable, FLOOR_PLACES, FarPages, LinkSpec, Model,
+    ModelError, PrefixCache, Split, SsdConfig, executor_ram,
 };
 use ares_state::PageLayout;
 use ares_tokenizer::{ChatOptions, Tokenizer};
@@ -77,6 +77,8 @@ pub struct DeepSeek41Options {
     /// Pruning of picks whose expert only the file holds, and for
     /// [`ares_gpu::PruneRule::Similar`] the table of similar experts.
     pub expert_prune: Option<PruneSetup>,
+    /// The DSpark drafter file, when the model drafts with one.
+    pub dspark: Option<Arc<crate::dspark::File>>,
 }
 
 impl Default for DeepSeek41Options {
@@ -93,6 +95,7 @@ impl Default for DeepSeek41Options {
             near_pages: None,
             logit_rows: 0,
             expert_prune: None,
+            dspark: None,
         }
     }
 }
@@ -200,7 +203,7 @@ impl<B: Gpu> DeepSeek41<B> {
         gguf: Gguf,
         tokenizer: Tokenizer,
         name: impl Into<String>,
-        opts: DeepSeek41Options,
+        mut opts: DeepSeek41Options,
         context: u32,
     ) -> Result<Self, OpenError> {
         let gguf = Arc::new(gguf);
@@ -213,6 +216,27 @@ impl<B: Gpu> DeepSeek41<B> {
         }
         if opts.max_slots == 0 {
             return Err(OpenError::Choice("max_slots is 0".into()));
+        }
+        if let Some(file) = &opts.dspark {
+            crate::deepseek41::runtime::check_target(&config, &file.config)
+                .map_err(|e| OpenError::Choice(e.to_string()))?;
+            let window = file.config.block as u32 + 1;
+            let needed = opts
+                .max_slots
+                .checked_mul(window)
+                .ok_or_else(|| OpenError::Choice("the draft window rows overflow".into()))?;
+            if opts.max_rows < needed {
+                return Err(OpenError::Choice(format!(
+                    "DSpark drafting needs max_rows at least {needed} ({} slots of {window} rows), \
+                     got {}",
+                    opts.max_slots, opts.max_rows
+                )));
+            }
+            opts.logit_rows = if opts.logit_rows == 0 {
+                opts.max_rows
+            } else {
+                opts.logit_rows.max(needed).min(opts.max_rows)
+            };
         }
         if let Some(setup) = &opts.expert_prune {
             crate::deepseek41::prune::validate_setup(&config, setup).map_err(OpenError::Choice)?;
@@ -271,7 +295,6 @@ impl<B: Gpu> DeepSeek41<B> {
         report.prepare(placement.row_cache, placement.row_cache_requested);
         let usage =
             Usage::open(None, placement.profile_key, opts.profile.as_ref(), Arc::new(|_| {}));
-        let mut opts = opts;
         opts.row_cache = placement.row_cache;
         let text = ModelText::new(name.into(), context, tokenizer, config.n_embd as u32);
         Ok(Self {
@@ -396,9 +419,8 @@ impl Model for DeepSeek41<Cuda> {
     }
 
     fn own_rows(&self) -> u32 {
-        // Decode steps carry one row per sequence (the model has no drafters);
-        // the layer-major prompt chunk is the wide step, sized up to max_rows.
-        self.opts.max_slots.max(1)
+        let window = self.opts.dspark.as_ref().map_or(1u32, |file| file.config.block as u32 + 1);
+        self.opts.max_slots.max(1).saturating_mul(window)
     }
 
     fn prompt_rows(&self) -> u32 {
@@ -421,15 +443,31 @@ impl Model for DeepSeek41<Cuda> {
     }
 
     fn logit_rows(&self) -> u32 {
-        if self.opts.logit_rows == 0 {
+        let base = if self.opts.logit_rows == 0 {
             self.opts.max_rows
         } else {
             self.opts.logit_rows.min(self.opts.max_rows).max(1)
+        };
+        match &self.opts.dspark {
+            Some(file) => {
+                let needed = self.opts.max_slots.saturating_mul(file.config.block as u32 + 1);
+                base.max(needed).min(self.opts.max_rows)
+            }
+            None => base,
         }
     }
 
     fn draft_rows(&self) -> u32 {
-        0
+        self.opts.dspark.as_ref().map_or(0, |file| file.config.block as u32 + 1)
+    }
+
+    fn drafters(&self) -> Vec<Drafter> {
+        match &self.opts.dspark {
+            Some(file) => {
+                vec![Drafter { kind: DrafterKind::Dflash, drafts: file.config.block as u32 }]
+            }
+            None => Vec::new(),
+        }
     }
 
     fn attention_span(&self) -> u32 {

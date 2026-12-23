@@ -49,6 +49,7 @@ use crate::blocks::PAGE_ENTRY;
 use crate::blocks::rows::HostTable;
 use crate::blocks::slots::{self, Checkpoint, Copies, Extent, Places};
 use crate::deepseek41::config::Config;
+use crate::deepseek41::runtime::dspark::DsparkDevice;
 use crate::deepseek41::runtime::engram::{self, EngramCache, EngramFeed, RowCacheReport};
 use crate::deepseek41::runtime::experts::BatchPicks;
 use crate::deepseek41::runtime::frame::{
@@ -211,8 +212,6 @@ fn fill_from_heat<B: MixtureGpu>(
     Ok(())
 }
 
-/// Temporary residual trace for comparing the row path with the batch path.
-
 /// What one row of the step carries on the host while `Part::enqueue` plans
 /// and launches it.
 struct RowMeta {
@@ -289,6 +288,17 @@ impl<B: MixtureGpu> std::fmt::Debug for PrefillRuntime<B> {
     }
 }
 
+/// A draft window waiting for the next step's commit: the host state before
+/// the window, the tokens of its rows and the tap rows it captured.
+#[derive(Clone)]
+struct PendingVerify {
+    pos0: u32,
+    rows: u32,
+    tokens: Vec<u32>,
+    tap_rows: Vec<Option<u32>>,
+    pre_host: SlotHostState,
+}
+
 /// One device's part of a `deepseek41` model.
 pub struct Part<B: MixtureGpu> {
     pub config: Config,
@@ -362,6 +372,11 @@ pub struct Part<B: MixtureGpu> {
     scores_dev: B::DeviceBuffer,
     block_scores_dev: B::DeviceBuffer,
     cand_mask_dev: B::DeviceBuffer,
+    dspark: Option<DsparkDevice<B>>,
+    pending_verify: Vec<Option<PendingVerify>>,
+    draft_probs: Vec<f32>,
+    draft_count: u32,
+    draft_ms: f64,
 }
 
 fn put_u32(buf: &mut [u8], at: usize, value: u32) {
@@ -927,6 +942,20 @@ impl<B: MixtureGpu> Part<B> {
         let engram = EngramFeed::open_with_cache(gguf, config, cache, max_slots, &[])
             .map_err(|e| ModelError::Invalid(format!("Engram feed: {e}")))?;
 
+        let dspark = match &opts.dspark {
+            Some(file) => Some(DsparkDevice::<B>::load(
+                cx.device,
+                cx.stream,
+                cx.ledger,
+                file,
+                config,
+                layout,
+                max_rows,
+                max_slots,
+                slot_stride,
+            )?),
+            None => None,
+        };
         let mut kv_offsets = Vec::with_capacity(layout.sources);
         let mut key_offsets = Vec::with_capacity(layout.sources);
         let entry_bytes = layout.kv_entry_bytes;
@@ -1020,6 +1049,11 @@ impl<B: MixtureGpu> Part<B> {
             scores_dev,
             block_scores_dev,
             cand_mask_dev,
+            dspark,
+            pending_verify: vec![None; max_slots as usize],
+            draft_probs: Vec::new(),
+            draft_count: 0,
+            draft_ms: 0.0,
         })
     }
 
@@ -1227,6 +1261,286 @@ impl<B: MixtureGpu> Part<B> {
         Ok(())
     }
 
+    /// Applies the commit of the step before: restores the host and device
+    /// state of the accepted rows of each verify window and seeds the DSpark
+    /// rings from their taps.
+    fn apply_commits(&mut self, step: &StepContext<'_, B>) -> Result<(), ModelError> {
+        let commits: Vec<_> = (0..step.record.commits()).map(|i| step.record.commit(i)).collect();
+        for commit in commits {
+            if commit.slot >= self.max_slots {
+                return Err(ModelError::Invalid(format!(
+                    "a commit names slot {} of {}",
+                    commit.slot, self.max_slots
+                )));
+            }
+            if commit.tree {
+                return Err(ModelError::Invalid(
+                    "DeepSeek-V4.1 runtime: draft tree commits are not supported".into(),
+                ));
+            }
+            let slot = commit.slot;
+            let Some(pending) = self.pending_verify[slot as usize].take() else { continue };
+            let accepted = commit.accepted.min(pending.rows);
+            if accepted == 0 {
+                self.pending_verify[slot as usize] = Some(pending);
+                continue;
+            }
+            if pending.pos0 != commit.position {
+                return Err(ModelError::Invalid(format!(
+                    "the commit of slot {slot} at cell {} names a window at cell {}",
+                    commit.position, pending.pos0
+                )));
+            }
+            let accepted_n = accepted as usize;
+            let mut host = pending.pre_host.clone();
+            for &token in &pending.tokens[..accepted_n] {
+                host.push_token(&self.config, token)
+                    .map_err(|e| ModelError::Invalid(format!("sequence host state: {e}")))?;
+            }
+            self.slots[slot as usize] = host;
+            if self.config.engram.is_some() {
+                let pos = self.slots[slot as usize].position() as u32;
+                let recent = self.slots[slot as usize].recent_tokens().to_vec();
+                self.engram
+                    .restore_state(slot, pos, &recent)
+                    .map_err(|e| ModelError::Invalid(format!("Engram feed: {e}")))?;
+            }
+            if self.dspark.is_some() {
+                let state = self.state.ptr().offset(u64::from(slot) * self.slot_stride);
+                let mut positions = Vec::new();
+                let mut taps = Vec::new();
+                for i in 0..accepted_n {
+                    if let Some(tr) = pending.tap_rows.get(i).copied().flatten() {
+                        positions.push(pending.pos0 + i as u32);
+                        taps.push(tr);
+                    }
+                }
+                if let Some(ds) = self.dspark.as_mut() {
+                    ds.restore_state(step.stream, state, slot, accepted, self.slot_stride)?;
+                    if !taps.is_empty() {
+                        ds.seed_rows(
+                            step.stream,
+                            &self.ds4,
+                            step.kernels,
+                            slot,
+                            &positions,
+                            &taps,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the verify windows of the step for the next commit and seeds
+    /// the DSpark rings of every direct row from its taps.
+    fn finish_dspark_step(
+        &mut self,
+        step: &StepContext<'_, B>,
+        metas: &[RowMeta],
+        direct_row: &[bool],
+        pre_hosts: &[Option<SlotHostState>],
+        tap_base: u32,
+    ) -> Result<(), ModelError> {
+        let record = &step.record;
+        for i in 0..record.segments() {
+            let segment = record.segment(i);
+            if segment.direct || segment.n_rows == 0 {
+                continue;
+            }
+            let slot = segment.slot as usize;
+            if slot >= self.max_slots as usize {
+                return Err(ModelError::Invalid(format!(
+                    "a window names slot {} of {}",
+                    segment.slot, self.max_slots
+                )));
+            }
+            if self.pending_verify[slot].is_some() {
+                return Err(ModelError::Invalid(format!(
+                    "slot {slot} has two draft windows waiting for a commit"
+                )));
+            }
+            let mut tokens = Vec::with_capacity(segment.n_rows as usize);
+            let mut tap_rows = Vec::with_capacity(segment.n_rows as usize);
+            let cap = self.dspark.as_ref().map_or(0, |ds| ds.tap_rows());
+            for k in 0..segment.n_rows {
+                let r = (segment.row0 + k) as usize;
+                let Some(meta) = metas.get(r) else {
+                    return Err(ModelError::Invalid(format!(
+                        "a window names row {r} past {} rows",
+                        metas.len()
+                    )));
+                };
+                tokens.push(meta.token);
+                let tr = r as u32;
+                tap_rows.push((tr >= tap_base && tr - tap_base < cap).then_some(tr - tap_base));
+            }
+            let Some(pre_host) = pre_hosts[slot].clone() else {
+                return Err(ModelError::Invalid(format!(
+                    "slot {slot}: a verify window has no host state before it"
+                )));
+            };
+            self.pending_verify[slot] = Some(PendingVerify {
+                pos0: segment.pos0 as u32,
+                rows: segment.n_rows,
+                tokens,
+                tap_rows,
+                pre_host,
+            });
+        }
+        let cap = match self.dspark.as_ref() {
+            Some(ds) => ds.tap_rows(),
+            None => return Ok(()),
+        };
+        let mut i = 0usize;
+        while i < metas.len() {
+            if !direct_row.get(i).copied().unwrap_or(false)
+                || metas[i].skip
+                || (i as u32) < tap_base
+            {
+                i += 1;
+                continue;
+            }
+            let slot = metas[i].slot;
+            let mut positions = Vec::new();
+            let mut taps = Vec::new();
+            let mut j = i;
+            while j < metas.len()
+                && direct_row.get(j).copied().unwrap_or(false)
+                && !metas[j].skip
+                && metas[j].slot == slot
+                && (j == i || metas[j].pos == metas[j - 1].pos.wrapping_add(1))
+            {
+                let tr = j as u32 - tap_base;
+                if tr < cap {
+                    positions.push(metas[j].pos);
+                    taps.push(tr);
+                }
+                j += 1;
+            }
+            if !positions.is_empty() {
+                let Some(ds) = self.dspark.as_mut() else { break };
+                ds.seed_rows(step.stream, &self.ds4, step.kernels, slot, &positions, &taps)?;
+            }
+            i = j.max(i + 1);
+        }
+        Ok(())
+    }
+
+    /// Runs a step that only drafts: every window segment's DSpark chain,
+    /// written to the drafter's list and to the record's token rows.
+    fn run_drafts_only(&mut self, step: &StepContext<'_, B>) -> Result<(), ModelError> {
+        let started = Instant::now();
+        let record = &step.record;
+        let Some(_) = self.dspark.as_ref() else {
+            return Err(ModelError::Invalid(
+                "DeepSeek-V4.1 runtime: a drafts-only step without a DSpark drafter".into(),
+            ));
+        };
+        let n_vocab = self.config.n_vocab as u32;
+        let output = self.layout.output;
+        let output_ptr = self.mat(&output);
+        let rows = self.rows.clone();
+        let block = self.dspark.as_ref().expect("checked above").config().block as u32;
+        let mut tokens_all: Vec<u32> = Vec::new();
+        let mut probs_all: Vec<f32> = Vec::new();
+        let mut writes: Vec<(DevicePtr, usize, u32)> = Vec::new();
+        for i in 0..record.segments() {
+            let segment = record.segment(i);
+            match record.drafter(i) {
+                Some(1) => {}
+                None => continue,
+                other => {
+                    return Err(ModelError::Invalid(format!(
+                        "DeepSeek-V4.1 runtime: drafter {other:?} of a drafts-only step is not \
+                         the DSpark drafter"
+                    )));
+                }
+            }
+            if segment.slot >= self.max_slots {
+                return Err(ModelError::Invalid(format!(
+                    "a window names slot {} of {}",
+                    segment.slot, self.max_slots
+                )));
+            }
+            if segment.pos0 < 0 {
+                return Err(ModelError::Invalid("a draft window has a negative cell".into()));
+            }
+            let count = segment.n_rows.saturating_sub(1);
+            if count == 0 {
+                continue;
+            }
+            if count > block {
+                return Err(ModelError::Invalid(format!(
+                    "a draft window asks for {count} drafts; the DSpark file makes {block}"
+                )));
+            }
+            let anchor = record.row(segment.row0).token;
+            if anchor >= n_vocab {
+                return Err(ModelError::Invalid(format!(
+                    "a draft window anchor {anchor} is outside the vocabulary of {n_vocab}"
+                )));
+            }
+            let p0 = segment.pos0 as u32;
+            let (tokens, confidence) = {
+                let ds = self.dspark.as_mut().expect("checked above");
+                ds.draft(
+                    step.stream,
+                    &self.ds4,
+                    step.kernels,
+                    segment.slot,
+                    p0,
+                    anchor,
+                    count,
+                    &rows,
+                    &output,
+                    output_ptr,
+                )?
+            };
+            if tokens.len() < count as usize {
+                return Err(ModelError::Invalid(format!(
+                    "the DSpark drafter made {} drafts, the window asks for {count}",
+                    tokens.len()
+                )));
+            }
+            let start = tokens_all.len();
+            tokens_all.extend_from_slice(&tokens[..count as usize]);
+            probs_all.extend_from_slice(&confidence[..count as usize]);
+            let dest = step
+                .record_on_device
+                .offset(record.tokens_offset())
+                .offset(u64::from(segment.row0 + 1) * 4);
+            writes.push((dest, start, count));
+        }
+        if !tokens_all.is_empty() {
+            let ds = self.dspark.as_mut().expect("checked above");
+            ds.publish_tokens(step.stream, &tokens_all, &writes)?;
+        }
+        step.stream.synchronize()?;
+        self.draft_count = tokens_all.len() as u32;
+        self.draft_probs = probs_all;
+        self.draft_ms = started.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    /// Where the step enqueued last left its own drafted tokens, and how many.
+    pub fn model_drafts(&self) -> Option<(DevicePtr, u32)> {
+        (self.draft_count > 0)
+            .then(|| self.dspark.as_ref().map(|ds| (ds.draft_list_ptr(), self.draft_count)))
+            .flatten()
+    }
+
+    /// The probabilities of the drafts of the step that ran last.
+    pub fn draft_probs(&self) -> &[f32] {
+        &self.draft_probs
+    }
+
+    /// Milliseconds the DSpark drafter took in the step that ran last.
+    pub fn draft_ms(&self) -> f64 {
+        self.draft_ms
+    }
+
     /// Enqueues one step of up to `max_rows` rows on the stream.
     pub fn enqueue(&mut self, step: &StepContext<'_, B>) -> Result<Option<Logits>, ModelError> {
         // The warm-up and the steps that measure what a step costs run token 0 at every
@@ -1235,6 +1549,9 @@ impl<B: MixtureGpu> Part<B> {
         self.store.learn(!self.usage.is_measuring());
         let record = &step.record;
         self.faults.clear();
+        self.draft_count = 0;
+        self.draft_probs.clear();
+        self.draft_ms = 0.0;
         let rows = record.rows() as usize;
         if rows > self.max_rows as usize {
             return Err(ModelError::Invalid(format!(
@@ -1242,12 +1559,9 @@ impl<B: MixtureGpu> Part<B> {
                 self.max_rows
             )));
         }
-        if record.drafts_only()
-            || (0..record.segments()).any(|i| record.tree(i) || record.model_drafts(i))
-        {
+        if (0..record.segments()).any(|i| record.tree(i)) {
             return Err(ModelError::Invalid(
-                "DeepSeek-V4.1 minimal runtime: draft windows, draft trees and model drafts are not supported"
-                    .into(),
+                "DeepSeek-V4.1 runtime: draft trees are not supported by DSpark".into(),
             ));
         }
         let mut replay_rows = Vec::new();
@@ -1310,11 +1624,18 @@ impl<B: MixtureGpu> Part<B> {
                 key_bytes,
             )?;
         }
+        // The commit of the step before runs before the copies and the rows.
+        if self.dspark.is_some() || record.commits() > 0 {
+            self.apply_commits(step)?;
+        }
         // The prefix cache's copies run after the table updates and before the
         // rows: saves, page copies, restores.
         slots::enqueue_copies(self, step.stream, step.pages, record)?;
         if rows == 0 {
             return Ok(None);
+        }
+        if record.drafts_only() {
+            return self.run_drafts_only(step).map(|_| None);
         }
 
         // Which rows want logits, in the record's run order.
@@ -1496,6 +1817,53 @@ impl<B: MixtureGpu> Part<B> {
             }
         }
 
+        // Which rows are direct (all of a verify window's rows are not) and
+        // the host state before each slot's verify window.
+        let mut direct_row = vec![true; rows];
+        let mut pre_hosts: Vec<Option<SlotHostState>> = vec![None; self.max_slots as usize];
+        for i in 0..record.segments() {
+            let segment = record.segment(i);
+            if segment.direct {
+                continue;
+            }
+            if segment.slot >= self.max_slots {
+                return Err(ModelError::Invalid(format!(
+                    "a window names slot {} of {}",
+                    segment.slot, self.max_slots
+                )));
+            }
+            if segment.row0 as usize + segment.n_rows as usize > rows {
+                return Err(ModelError::Invalid(format!(
+                    "a window's rows {}..{} are past {rows} rows",
+                    segment.row0,
+                    segment.row0 + segment.n_rows
+                )));
+            }
+            let Some(ds) = &self.dspark else {
+                return Err(ModelError::Invalid(
+                    "DeepSeek-V4.1 runtime: a draft window without a DSpark drafter".into(),
+                ));
+            };
+            if segment.n_rows > ds.window_rows() {
+                return Err(ModelError::Invalid(format!(
+                    "a draft window of {} rows; the DSpark drafter holds {}",
+                    segment.n_rows,
+                    ds.window_rows()
+                )));
+            }
+            for k in 0..segment.n_rows {
+                direct_row[(segment.row0 + k) as usize] = false;
+            }
+            let slot = segment.slot as usize;
+            if pre_hosts[slot].is_none() {
+                pre_hosts[slot] = Some(self.slots[slot].clone());
+            }
+        }
+        let tap_info = self.dspark.as_ref().map(|ds| {
+            let keep = rows.min(ds.config().window) as u32;
+            (rows as u32 - keep, keep)
+        });
+
         // Advance the host state that checkpoints carry over every row that
         // runs, replay rows included: the window tokens and the recent Engram
         // ids.
@@ -1573,6 +1941,7 @@ impl<B: MixtureGpu> Part<B> {
             && replay_rows.is_empty()
             && self.prune.is_none()
             && self.route_prior == 0.0
+            && direct_row.iter().all(|&direct| direct)
             && metas.iter().all(|meta| !meta.skip)
             && metas.windows(2).all(|pair| {
                 pair[0].slot == pair[1].slot && pair[1].pos == pair[0].pos.wrapping_add(1)
@@ -1593,6 +1962,17 @@ impl<B: MixtureGpu> Part<B> {
             // step. `moe` releases each layer's picks after launching its
             // kernels so the next row can bring other experts into the same
             // slots.
+            let mut verify_at: Vec<Option<(u32, u32)>> = vec![None; rows];
+            for i in 0..record.segments() {
+                let segment = record.segment(i);
+                if !segment.direct {
+                    for k in 0..segment.n_rows {
+                        if ((segment.row0 + k) as usize) < rows {
+                            verify_at[(segment.row0 + k) as usize] = Some((segment.slot, k));
+                        }
+                    }
+                }
+            }
             for (r, meta) in metas.iter().enumerate() {
                 if meta.skip {
                     continue;
@@ -1604,8 +1984,31 @@ impl<B: MixtureGpu> Part<B> {
                     result = Err(error);
                     break;
                 }
+                if let Some((slot, k)) = verify_at[r]
+                    && let Some(ds) = self.dspark.as_ref()
+                {
+                    let state = self.state.ptr().offset(u64::from(slot) * self.slot_stride);
+                    if let Err(error) =
+                        ds.snapshot_state(step.stream, state, slot, k, self.slot_stride)
+                    {
+                        result = Err(error);
+                        break;
+                    }
+                }
                 self.usage.end_row();
             }
+        }
+        if result.is_ok()
+            && self.dspark.is_some()
+            && let Err(error) = self.finish_dspark_step(
+                step,
+                &metas,
+                &direct_row,
+                &pre_hosts,
+                tap_info.map_or(0, |(base, _)| base),
+            )
+        {
+            result = Err(error);
         }
         if result.is_ok() {
             if let Err(error) = step.stream.synchronize() {
@@ -1776,7 +2179,7 @@ impl<B: MixtureGpu> Part<B> {
         step: &StepContext<'_, B>,
         r: usize,
         meta: &RowMeta,
-        _metas: &[RowMeta],
+        metas: &[RowMeta],
     ) -> Result<(), ModelError> {
         let n = self.config.n_embd;
         let hc = self.config.hyper_connection.count;
@@ -1793,6 +2196,11 @@ impl<B: MixtureGpu> Part<B> {
         let slot = meta.slot;
         let pos = meta.pos;
         let embed_at = r as u64 * n as u64 * 4;
+        let tap_row = self.dspark.as_ref().and_then(|ds| {
+            let keep = metas.len().min(ds.config().window);
+            let base = metas.len() - keep;
+            (r >= base && r - base < ds.tap_rows() as usize).then_some((r - base) as u32)
+        });
 
         // Residual streams start as the token embedding rounded to bf16.
         // SAFETY: the staged embedding row and `h` hold one row's values; the
@@ -1813,6 +2221,16 @@ impl<B: MixtureGpu> Part<B> {
         let late = self.late;
         let distance = if meta.wanted.is_some() { 0 } else { meta.distance };
         for layer in 0..n_layer {
+            if let (Some(ds), Some(tr)) = (self.dspark.as_ref(), tap_row)
+                && let Some(k) = ds.tap_index(layer)
+            {
+                let out = ds.tap_ptr(k, tr);
+                // SAFETY: `h` holds the row's `hc` streams and `out` one row
+                // of `n` values.
+                unsafe {
+                    self.ds4.hc_mean(stream, h, out, 1, n as u32, hc as u32)?;
+                }
+            }
             let work = match late {
                 Some(late) => late.work(layer, distance, meta.replay),
                 None => LayerWork::Full,
@@ -1830,7 +2248,7 @@ impl<B: MixtureGpu> Part<B> {
                 let cols = e.cols();
                 let layers = e.layers.len().max(1);
                 let layer_bytes = self.engram_row_bytes / layers as u64;
-                let layer_at = ef.layer_index as u64 * _metas.len() as u64 * layer_bytes
+                let layer_at = ef.layer_index as u64 * metas.len() as u64 * layer_bytes
                     + r as u64 * layer_bytes;
                 let staged =
                     self.engram_dev.as_ref().expect("Engram staging").ptr().offset(layer_at);
@@ -3411,14 +3829,12 @@ impl<B: MixtureGpu> Part<B> {
             prune_stats = Some((row.picks, row.touched, row.stood_in));
             let mut out_ids: Vec<u32> = Vec::with_capacity(ids.len());
             let mut out_weights: Vec<f32> = Vec::with_capacity(ids.len());
-            for computed in row.computed {
-                if let Some((expert, weight)) = computed {
-                    if let Some(index) = out_ids.iter().position(|&e| e == expert) {
-                        out_weights[index] += weight;
-                    } else {
-                        out_ids.push(expert);
-                        out_weights.push(weight);
-                    }
+            for (expert, weight) in row.computed.into_iter().flatten() {
+                if let Some(index) = out_ids.iter().position(|&e| e == expert) {
+                    out_weights[index] += weight;
+                } else {
+                    out_ids.push(expert);
+                    out_weights.push(weight);
                 }
             }
             (out_ids, out_weights)
@@ -3947,8 +4363,7 @@ impl<B: MixtureGpu> Part<B> {
             _ => None,
         });
         let rope_idx = self.prefill_at(pf.rope_table2);
-        if indexer.is_some() {
-            let (k_mat, _) = indexer.expect("checked above");
+        if let Some((k_mat, _)) = indexer {
             let k_idx = self.prefill_at(pf.k_idx);
             self.matmul_rows(step, &k_mat, latent, k_idx, rows)?;
             self.prefill_rope_rows(step, true, positions, rows, true, rope_idx)?;
@@ -4394,6 +4809,24 @@ impl<B: MixtureGpu> Part<B> {
         let shared_gate_buf = self.prefill_at(pf.shared_gate);
         let shared_up_buf = self.prefill_at(pf.shared_up);
 
+        if let Some(ds) = self.dspark.as_ref()
+            && let Some(k) = ds.tap_index(layer)
+        {
+            let total = metas.len();
+            let keep = total.min(ds.config().window);
+            let base = total - keep;
+            let start = full_start.max(base);
+            let end = (full_start + rows as usize).min(total);
+            if end > start {
+                let src = h_ptr.offset((start - full_start) as u64 * u64::from(wide) * 4);
+                let out = ds.tap_ptr(k, (start - base) as u32);
+                // SAFETY: the retained rows lie in the residual scratch and
+                // each tap row holds `n` values.
+                unsafe {
+                    self.ds4.hc_mean(stream, src, out, (end - start) as u32, n, hc)?;
+                }
+            }
+        }
         // SAFETY: all scratch buffers are sized by `PrefillFrame` for `rows`
         // rows; weights and dense pointers are live in the arena.
         unsafe {
@@ -5272,6 +5705,9 @@ impl<B: MixtureGpu> Part<B> {
         if self.places.place_refused(place) {
             return Ok(());
         }
+        // TODO: the DSpark rings are not part of a checkpoint yet. A sequence
+        // restored here starts with stale ring cells; its drafts may be wrong
+        // and are rejected by verification, which keeps the output exact.
         let state = SlotHostState::restore_checkpoint(&self.config, &host)
             .map_err(|e| ModelError::Invalid(format!("checkpoint host state: {e}")))?;
         if self.config.engram.is_some() {

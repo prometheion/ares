@@ -30,6 +30,7 @@
 //! ranges.
 
 mod device;
+mod dspark;
 pub mod engram;
 pub mod experts;
 mod frame;
@@ -46,6 +47,8 @@ pub mod usage;
 pub(crate) mod test_support;
 
 pub use device::DeepSeek41Device;
+pub(crate) use dspark::check_target;
+pub use dspark::dspark_device_bytes;
 pub use experts::BatchPicks;
 pub use frame::Frame;
 pub use load::{
