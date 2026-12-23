@@ -106,7 +106,7 @@ fn malformed_sizes_are_refused_before_allocating() {
         matches!(&e, Error::File(FileError::BadKey { key, .. }) if key == "qwen4exp.context_length"),
         "{e}"
     );
-    let e = refused("heads", 8, 4096, (1u64 << 63) + 4);
+    let e = refused("heads-ngram", 8, 4096, (1u64 << 63) + 4);
     assert!(
         matches!(&e, Error::Inconsistent { what } if what.contains("overflow the head count")),
         "{e}"
@@ -162,7 +162,7 @@ fn a_file_that_does_not_describe_the_architecture_is_refused() {
 
     let mut model = Synthetic::small(1);
     model.shape.n_v_heads = 5;
-    let err = Config::from_gguf(&open("heads", &model.bytes())).unwrap_err();
+    let err = Config::from_gguf(&open("heads-per-ngram", &model.bytes())).unwrap_err();
     assert!(matches!(err, Error::Inconsistent { .. }), "{err}");
 
     // A tensor of another shape than the configuration gives it.

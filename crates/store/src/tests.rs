@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime};
 use ares_state::ChainHash;
 
 use crate::{
-    Aligned, BLOCK, Config, Error, FileSystem, Fingerprint, Kind, PageStore, Part, has_no_cow,
-    padded,
+    Aligned, BLOCK, Begun, Config, Error, FileSystem, Fingerprint, Kind, PageStore, Part, Pending,
+    has_no_cow, padded,
 };
 
 const PER_PAGE: u32 = 4;
@@ -53,6 +53,18 @@ fn page_bytes(tokens: &[u64], i: usize) -> Vec<u8> {
 
 fn put_page(store: &mut PageStore, hash: ChainHash, parent: ChainHash, depth: u32, bytes: &[u8]) {
     assert!(store.put(Kind::Page, hash, parent, depth, &[Part::whole(bytes)]).unwrap());
+}
+
+/// The place of a first page whose parts have the lengths `lens`, in a segment
+/// made for it when none has room.
+fn begin_page(store: &mut PageStore, hash: ChainHash, lens: &[u32]) -> Pending {
+    loop {
+        match store.begin(Kind::Page, hash, root_hash(), 1, lens).unwrap() {
+            Begun::Record(pending) => return pending,
+            Begun::Segment(new) => store.add_segment(new.make().unwrap()),
+            Begun::Stored => panic!("the page is stored"),
+        }
+    }
 }
 
 /// Stores every full page of `tokens`, a checkpoint on every second page, and
@@ -183,8 +195,7 @@ fn parts_are_read_into_aligned_buffers_outside_of_the_store() {
         *byte = (i * 13) as u8;
     }
     let len = 2 * BLOCK + 77;
-    let mut pending =
-        store.begin(Kind::Page, hash, root_hash(), 1, &[len as u32, 5]).unwrap().unwrap();
+    let mut pending = begin_page(&mut store, hash, &[len as u32, 5]);
     // Nothing is known before the record is written and committed.
     assert!(store.locate(Kind::Page, hash).is_none());
     let small = [1u8, 2, 3, 4, 5];
@@ -211,7 +222,7 @@ fn parts_are_read_into_aligned_buffers_outside_of_the_store() {
     // A record that was begun and not written is not there after a restart,
     // and the next record takes its place.
     let lost = root_hash().extend(&[2; 4]);
-    let pending = store.begin(Kind::Page, lost, root_hash(), 1, &[100]).unwrap().unwrap();
+    let pending = begin_page(&mut store, lost, &[100]);
     assert!(store.commit(pending).is_none(), "nothing was written");
     put_page(&mut store, root_hash().extend(&[3; 4]), root_hash(), 1, &[9; 100]);
     drop(store);
@@ -251,8 +262,7 @@ fn memory_the_kernel_cannot_pin_goes_through_the_transit_buffer_with_direct_io()
     // caller's buffer fails with EFAULT.
     REFUSE.set(true);
     USED.set(0);
-    let mut pending =
-        store.begin(Kind::Page, hash, root_hash(), 1, &[len as u32, 3]).unwrap().unwrap();
+    let mut pending = begin_page(&mut store, hash, &[len as u32, 3]);
     pending
         .write(&[Part { buf: &source, len, tag: 1 }, Part { buf: &small, len: 3, tag: 2 }])
         .unwrap();
@@ -310,6 +320,7 @@ fn the_least_recently_used_segments_go_when_the_limit_is_reached() {
 
     // A drive that is full gets room whatever the limit says.
     assert_eq!(store.make_room(1), 3 * RECORD);
+    store.chores().run();
     assert_eq!(store.len(), 9);
 
     // The limit also holds after a restart with a smaller budget.
@@ -449,6 +460,34 @@ fn the_order_of_use_carries_over_a_restart() {
     assert!(store.contains(Kind::Page, hash(0)), "used last before the restart");
     assert!(!store.contains(Kind::Page, hash(2)), "the second segment was the oldest");
     assert!(store.contains(Kind::Page, hash(4)));
+}
+
+#[test]
+fn what_matters_most_can_be_written_first_and_still_goes_last() {
+    let dir = TempDir::new("matters");
+    let config = Config { max_bytes: 6 * RECORD, segment_bytes: 2 * RECORD };
+    let hash = |i: u32| root_hash().extend(&[u64::from(i); 4]);
+    let page = vec![3u8; PAGE];
+    for restart in [false, true] {
+        let mut store = PageStore::open(&dir.0, fingerprint("a"), config).unwrap();
+        // Three segments. What was written first matters most, then the last.
+        for i in 0..6 {
+            put_page(&mut store, hash(i), root_hash(), 1, &page);
+        }
+        let first = store.segment_of(Kind::Page, hash(0)).unwrap();
+        assert_eq!(first, (store.segment_of(Kind::Page, hash(1)).unwrap().0, 2 * RECORD));
+        store.used_in_order([0, 1, 5, 9].map(|i| (Kind::Page, hash(i))));
+        if restart {
+            drop(store);
+            store = PageStore::open(&dir.0, fingerprint("a"), config).unwrap();
+        }
+        put_page(&mut store, hash(6), root_hash(), 1, &page);
+        let has = |i: u32| store.contains(Kind::Page, hash(i));
+        assert_eq!([0, 1, 2, 3, 4, 5].map(has), [true, true, false, false, true, true]);
+        drop(store);
+        std::fs::remove_dir_all(&dir.0).unwrap();
+        std::fs::create_dir_all(&dir.0).unwrap();
+    }
 }
 
 #[test]
@@ -594,6 +633,45 @@ fn a_segment_takes_its_size_at_once_and_is_cut_to_its_records() {
     let mut out = Vec::new();
     assert!(store.read(Kind::Page, hash(3), &mut out).unwrap().is_some());
     assert_eq!(out, [page]);
+}
+
+#[test]
+fn the_index_decides_about_files_and_leaves_the_work_to_whoever_runs_its_chores() {
+    let dir = TempDir::new("chores");
+    let fp = fingerprint("a");
+    // Two records a segment, two segments.
+    let config = Config { max_bytes: 4 * RECORD, segment_bytes: 2 * RECORD };
+    let mut store = PageStore::open(&dir.0, fp, config).unwrap();
+    let hash = |i: u32| root_hash().extend(&[u64::from(i); 4]);
+    let page = vec![0xabu8; PAGE];
+    let files = || segments(&dir.0.join(fp.hex()), "pages");
+    let write = |store: &mut PageStore, i: u32| {
+        let mut pending = begin_page(store, hash(i), &[PAGE as u32]);
+        pending.write(&[Part::whole(&page)]).unwrap();
+        assert!(store.commit(pending).is_some());
+    };
+    // Whoever begins a record that needs a segment is told so, and nothing is made yet: a
+    // store behind a lock makes nobody wait for a file (#482).
+    let begun = store.begin(Kind::Page, hash(0), root_hash(), 1, &[PAGE as u32]).unwrap();
+    assert!(matches!(begun, Begun::Segment(_)));
+    assert_eq!(files().len(), 0);
+    for i in 0..5 {
+        write(&mut store, i);
+    }
+    // The fifth record is beyond the limit: the first segment's records are not known any
+    // more, and its file goes with the chores.
+    assert_eq!((store.contains(Kind::Page, hash(0)), store.len()), (false, 3));
+    assert_eq!(store.bytes(), 3 * RECORD);
+    assert_eq!(files().len(), 3);
+    store.chores().run();
+    assert_eq!(files().len(), 2);
+    // Nobody runs the last ones: the drop does.
+    for i in 5..7 {
+        write(&mut store, i);
+    }
+    assert_eq!(files().len(), 3);
+    drop(store);
+    assert_eq!(files().len(), 2);
 }
 
 #[test]

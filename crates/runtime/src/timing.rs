@@ -699,7 +699,8 @@ impl fmt::Display for Snapshot {
             writeln!(
                 f,
                 "prefix cache on SSD: {} pages and {} checkpoints written ({} bytes, {} failed, \
-                 {} checkpoints skipped, {} waiting), {} pages and {} checkpoints read ({} \
+                 {} checkpoints skipped, {} waiting; the steps waited {:.1} ms for the drive, \
+                 which was too slow for {} pages and {} checkpoints), {} pages and {} checkpoints read ({} \
                  bytes) in {} runs ({} cut); the store holds {} pages and {} checkpoints in {} \
                  bytes",
                 s.pages_written,
@@ -708,6 +709,9 @@ impl fmt::Display for Snapshot {
                 s.write_errors,
                 s.states_skipped,
                 s.pending,
+                s.waited_ns as f64 / 1e6,
+                s.pages_behind,
+                s.states_behind,
                 s.pages_read,
                 s.states_read,
                 s.bytes_read,
