@@ -17,9 +17,10 @@
 //! - `dense.rs` loads a dense model, all of it on the devices; `qwen4exp.rs`
 //!   a mixture of experts whose dense parts are on the devices and whose
 //!   experts follow the router through slots in VRAM, a tier in RAM and the
-//!   file. Each fills in the skeleton's phases. `deepseek41.rs` reads and
-//!   checks a DeepSeek-V4.1 mixture; its device runtime is not built yet, so
-//!   its load stops where that runtime would be built.
+//!   file. Each fills in the skeleton's phases. `deepseek41.rs` loads a
+//!   DeepSeek-V4.1 mixture on its one CUDA device with the minimal runtime
+//!   over `ares_model::deepseek41::runtime::DeepSeek41` (routed experts in
+//!   VRAM/RAM/SSD tiers, every page in VRAM, checkpoints and prompt cache).
 //! - `files.rs` reads what a load needs besides the model file: the
 //!   drafters, the draft vocabulary, the projector, the chat template.
 //! - `fetch.rs` fetches the files of a model by name that are not there.
@@ -847,9 +848,8 @@ fn load_qwen4exp(
     qwen4exp::load(gguf, options, site, stop, begun)
 }
 
-/// Loads a `deepseek41` model (DeepSeek-V4.1-Flash), a mixture of experts on one CUDA device.
-/// Its device runtime is not built yet: the file and its options are checked, and the load is
-/// refused where the runtime would be built (`load/deepseek41.rs`).
+/// Loads a `deepseek41` model (DeepSeek-V4.1-Flash), a mixture of experts on one CUDA device,
+/// through the phases skeleton and its minimal runtime (`load/deepseek41.rs`).
 fn load_deepseek41(
     gguf: Gguf,
     options: &LoadOptions,

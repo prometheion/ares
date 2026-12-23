@@ -235,13 +235,18 @@ fn builder(n_layer: usize, with_engram: bool) -> GgufBuilder {
     b
 }
 
-pub(crate) fn small_gguf(n_layer: usize, with_engram: bool) -> Gguf {
+pub(crate) fn small_gguf_file(n_layer: usize, with_engram: bool) -> (Gguf, PathBuf) {
     let bytes = builder(n_layer, with_engram).build();
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let path: PathBuf =
+    let path =
         std::env::temp_dir().join(format!("ares-ds4-runtime-{}-{n}.gguf", std::process::id()));
     std::fs::write(&path, bytes).unwrap();
     let gguf = Gguf::open(&path).unwrap();
+    (gguf, path)
+}
+
+pub(crate) fn small_gguf(n_layer: usize, with_engram: bool) -> Gguf {
+    let (gguf, path) = small_gguf_file(n_layer, with_engram);
     let _ = std::fs::remove_file(&path);
     gguf
 }

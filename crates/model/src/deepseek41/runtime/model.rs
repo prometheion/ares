@@ -6,13 +6,15 @@ use std::sync::Arc;
 
 use ares_gguf::Gguf;
 use ares_gpu::{Cuda, Gpu, MAX_BATCH};
+use ares_runtime::expert_store::ExpertProfile;
 use ares_runtime::{
     DeviceContext, Durable, FarPages, LinkSpec, Model, ModelError, PrefixCache, Split,
 };
 use ares_state::PageLayout;
-use ares_tokenizer::Tokenizer;
+use ares_tokenizer::{ChatOptions, Tokenizer};
 
 use crate::blocks::rows::{HostTable, TOKEN_EMBD};
+use crate::blocks::slots::Declared;
 use crate::chat::ModelText;
 use crate::deepseek41::config::Config;
 use crate::deepseek41::runtime::device::DeepSeek41Device;
@@ -20,6 +22,9 @@ use crate::deepseek41::runtime::engram;
 use crate::deepseek41::runtime::frame::LAYER_STAGE_BYTES;
 use crate::deepseek41::runtime::load::{LayoutPlan, plan_layout};
 use crate::deepseek41::runtime::part::Part;
+use crate::deepseek41::runtime::placement::{self, Placement};
+use crate::deepseek41::runtime::select;
+use crate::deepseek41::runtime::state::{self, DeviceCheckpointLayout};
 use crate::deepseek41::weights::Weights;
 use crate::pipeline::model::text_half;
 
@@ -31,8 +36,17 @@ pub struct DeepSeek41Options {
     pub max_rows: u32,
     /// The most sequence slots the part reserves state for.
     pub max_slots: u32,
-    /// Bytes of the Engram row cache.
+    /// Bytes of the Engram row cache, within [`DeepSeek41Options::ram_bytes`]
+    /// when that limit is given.
     pub row_cache: usize,
+    /// Bytes of VRAM for the routed experts' slots; `None` keeps every routed
+    /// expert in VRAM.
+    pub vram_bytes: Option<u64>,
+    /// The `--ram` limit of the model's page-locked host memory: the step's
+    /// staging, the Engram row cache and the RAM tier of experts share it.
+    pub ram_bytes: Option<u64>,
+    /// A recorded expert usage profile to seed the tiers and the plan.
+    pub profile: Option<ExpertProfile>,
     /// Reserved for the page planner; the minimal runtime keeps all pages in
     /// VRAM and ignores a far split.
     pub near_pages: Option<u32>,
@@ -46,6 +60,9 @@ impl Default for DeepSeek41Options {
             max_rows: MAX_BATCH,
             max_slots: 1,
             row_cache: 16 << 20,
+            vram_bytes: None,
+            ram_bytes: None,
+            profile: None,
             near_pages: None,
             logit_rows: 0,
         }
@@ -70,6 +87,8 @@ pub struct DeepSeek41<B: Gpu = Cuda> {
     opts: DeepSeek41Options,
     context: u32,
     layout: LayoutPlan,
+    placement: Placement,
+    declared: Declared,
     text: ModelText,
     rows: Arc<HostTable>,
     pinned_ram: u64,
@@ -83,13 +102,27 @@ impl<B: Gpu> std::fmt::Debug for DeepSeek41<B> {
             .field("context", &self.context)
             .field("max_rows", &self.opts.max_rows)
             .field("max_slots", &self.opts.max_slots)
+            .field("vram_bytes", &self.placement.vram_bytes)
+            .field("ram_tier_bytes", &self.placement.ram_tier_bytes)
+            .field("row_cache", &self.placement.row_cache)
             .finish_non_exhaustive()
     }
 }
 
+/// What this model's one device part keeps of a sequence and of a page.
+fn declared_checkpoint(config: &Config, layout: &LayoutPlan) -> Result<Declared, OpenError> {
+    let checkpoint = DeviceCheckpointLayout::new(config, layout.kv_entry_bytes)
+        .map_err(|e| OpenError::Choice(format!("checkpoint layout: {e}")))?;
+    Ok(Declared {
+        checkpoint: checkpoint.total_bytes,
+        groups: Vec::new(),
+        arrays: layout.page_bytes,
+    })
+}
+
 impl<B: Gpu> DeepSeek41<B> {
-    /// Reads `gguf`, checks the options and plans the device layout. No device
-    /// is touched until [`Model::open`].
+    /// Reads `gguf`, checks the options and plans the device layout and the
+    /// expert tiers. No device is touched until [`Model::open`].
     pub fn new(
         gguf: Gguf,
         tokenizer: Tokenizer,
@@ -116,6 +149,11 @@ impl<B: Gpu> DeepSeek41<B> {
         let weights = Weights::load(&gguf, &config)?;
         let layout = plan_layout(&config, &weights)?;
         drop(weights);
+        let declared = declared_checkpoint(&config, &layout)?;
+        let map = placement::expert_map(&gguf, config.n_layer)?;
+        let shapes: Vec<_> = layout.layers.iter().map(|layer| layer.expert_shape).collect();
+        placement::verify_expert_map(&map, &shapes)?;
+        drop(map);
         let rows = Arc::new(HostTable::mapped(gguf.clone(), TOKEN_EMBD).map_err(OpenError::Model)?);
         let max_rows = opts.max_rows;
         let max_slots = opts.max_slots;
@@ -124,13 +162,27 @@ impl<B: Gpu> DeepSeek41<B> {
         let engram_row_bytes = config.engram.as_ref().map_or(0u64, |e| {
             e.layers.len() as u64 * (e.cols() as u64 * engram::row_bytes(e).unwrap_or(0) as u64)
         });
+        let selection = select::selection_layout(&config, context);
         let staging = max_rows as u64 * config.n_embd as u64 * 4
             + max_rows as u64 * config.n_layer as u64 * LAYER_STAGE_BYTES as u64
             + max_rows as u64 * engram_row_bytes
             + key_bytes
-            + max_rows as u64 * 4 * 2;
-        let pinned_ram =
-            staging + engram::most_bytes(config.engram.as_ref(), opts.row_cache, max_rows);
+            + max_rows as u64 * 4 * 2
+            + selection.pinned_bytes;
+        let engram_base = engram::most_bytes(config.engram.as_ref(), 0, max_rows);
+        let store_control =
+            placement::store_pinned_control_bytes(config.n_layer, config.experts.count);
+        let fixed_pinned = staging
+            .checked_add(engram_base)
+            .and_then(|bytes| bytes.checked_add(store_control))
+            .ok_or_else(|| {
+                OpenError::Choice("the model's pinned staging overflows 64 bits".into())
+            })?;
+        let block = placement::file_block(&gguf);
+        let placement = Placement::new(&gguf, &config, &layout, &opts, block, fixed_pinned)?;
+        let pinned_ram = placement.pinned_ram();
+        let mut opts = opts;
+        opts.row_cache = placement.row_cache;
         let text = ModelText::new(name.into(), context, tokenizer, config.n_embd as u32);
         Ok(Self {
             gguf,
@@ -138,6 +190,8 @@ impl<B: Gpu> DeepSeek41<B> {
             opts,
             context,
             layout,
+            placement,
+            declared,
             text,
             rows,
             pinned_ram,
@@ -145,9 +199,37 @@ impl<B: Gpu> DeepSeek41<B> {
         })
     }
 
+    /// Renders chat prompts with `options`: whether the model thinks, and the
+    /// variables a server passes to the chat template.
+    pub fn with_chat_options(mut self, options: ChatOptions) -> Self {
+        self.text.set_chat_options(options);
+        self
+    }
+
+    /// Everything besides the tokens that changes the bytes of a page or of a
+    /// checkpoint as the single device part hands them out.
+    fn state_fingerprint(&self) -> Vec<u8> {
+        let mut out = crate::pipeline::model::fingerprint_files("deepseek41", &self.gguf, None);
+        out.extend_from_slice(&state::config_tag(&self.config));
+        let settings = format!(
+            "device cuda 0 page {} kv {} keys {} checkpoint {} formats q8/q8 q8-keys f16-keys precision fp8/fp4 state-version 1",
+            self.layout.page_bytes,
+            self.layout.kv_entry_bytes,
+            self.layout.key_slot_bytes,
+            self.declared.checkpoint
+        );
+        out.extend_from_slice(settings.as_bytes());
+        out
+    }
+
     /// The planned layout (also used by tests and the server plan).
     pub fn layout(&self) -> &LayoutPlan {
         &self.layout
+    }
+
+    /// The planned expert tiers, slot layout and budgets.
+    pub fn placement(&self) -> &Placement {
+        &self.placement
     }
 
     /// The configuration read from the file.
@@ -221,11 +303,15 @@ impl Model for DeepSeek41<Cuda> {
     }
 
     fn prefix_cache(&self) -> Option<PrefixCache> {
-        None
+        Some(crate::pipeline::model::prefix_cache(std::slice::from_ref(&self.declared)))
     }
 
-    fn durable(&self, _cells_per_page: u32) -> Option<Durable> {
-        None
+    fn durable(&self, cells_per_page: u32) -> Option<Durable> {
+        crate::pipeline::model::durable(
+            std::slice::from_ref(&self.declared),
+            cells_per_page,
+            || self.state_fingerprint(),
+        )
     }
 
     fn far_pages(&self) -> Option<FarPages> {
@@ -248,13 +334,57 @@ impl Model for DeepSeek41<Cuda> {
             &self.gguf,
             &self.config,
             &self.layout,
+            &self.placement,
             &self.opts,
             self.context,
             &self.rows,
             &mut cx,
         )?;
+        if part.checkpoint_bytes != self.declared.checkpoint {
+            return Err(ModelError::Invalid(format!(
+                "a checkpoint of the device part takes {} bytes; the model declared {}",
+                part.checkpoint_bytes, self.declared.checkpoint
+            )));
+        }
         Ok(Box::new(DeepSeek41Device::new(part, self.config.n_vocab as u32)))
     }
 
     fn abandon(&self, _part: usize) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deepseek41::runtime::test_support::small_gguf;
+
+    #[test]
+    fn declared_checkpoint_and_pages_match_the_state_layout() {
+        let gguf = small_gguf(4, true);
+        let config = Config::from_gguf(&gguf).unwrap();
+        let weights = Weights::load(&gguf, &config).unwrap();
+        let layout = plan_layout(&config, &weights).unwrap();
+        let declared = declared_checkpoint(&config, &layout).unwrap();
+        let state = DeviceCheckpointLayout::new(&config, layout.kv_entry_bytes).unwrap();
+        assert_eq!(declared.checkpoint, state.total_bytes);
+        assert_eq!(declared.arrays, layout.page_bytes);
+        assert!(declared.groups.is_empty());
+
+        let cache = crate::pipeline::model::prefix_cache(std::slice::from_ref(&declared));
+        assert_eq!(cache.checkpoint_bytes, vec![state.total_bytes]);
+        assert_eq!(cache.tails_per_slot, Some(crate::blocks::slots::TAILS_PER_SLOT));
+        assert_eq!(cache.bytes(), state.total_bytes);
+
+        let durable = crate::pipeline::model::durable(std::slice::from_ref(&declared), 128, || {
+            b"fp".to_vec()
+        })
+        .unwrap();
+        assert_eq!(durable.page_bytes, vec![layout.page_bytes]);
+        assert_eq!(durable.state_bytes, vec![state.total_bytes]);
+        assert_eq!(durable.settle_cells, 0);
+        assert_eq!(durable.fingerprint, b"fp");
+        assert!(
+            crate::pipeline::model::durable(std::slice::from_ref(&declared), 64, Vec::new)
+                .is_none()
+        );
+    }
 }

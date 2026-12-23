@@ -506,21 +506,7 @@ impl CheckpointLayout {
         }
         let extent_bytes = at;
 
-        let ngram_keep = config.engram.as_ref().map_or(0, |e| e.ngram_size - 1);
-        let recent_bytes = u32_bytes(ngram_keep, "recent tokens")?;
-        let window_tokens_bytes = u32_bytes(a.sliding_window, "window tokens")?;
-        let tokens_bytes = add_bytes(recent_bytes, window_tokens_bytes, "checkpoint host")?;
-        let host_bytes = add_bytes(CHECKPOINT_HOST_HEADER_BYTES, tokens_bytes, "checkpoint host")?;
-        if u32::try_from(host_bytes).is_err() {
-            return Err(inconsistent(format!(
-                "checkpoint host block of {host_bytes} bytes does not fit a 32-bit size"
-            )));
-        }
-        let recent = Region { offset: CHECKPOINT_HOST_HEADER_BYTES, bytes: recent_bytes };
-        let window_tokens = Region {
-            offset: add_bytes(CHECKPOINT_HOST_HEADER_BYTES, recent_bytes, "checkpoint host")?,
-            bytes: window_tokens_bytes,
-        };
+        let (ngram_keep, host, host_bytes) = checkpoint_host_layout(config)?;
         let total_bytes = add_bytes(extent_bytes, host_bytes, "checkpoint layout")?;
         Ok(Self {
             config_tag: config_tag(config),
@@ -533,15 +519,156 @@ impl CheckpointLayout {
             ngram_keep,
             windows,
             sources,
-            host: CheckpointHostLayout {
-                header: Region { offset: 0, bytes: CHECKPOINT_HOST_HEADER_BYTES },
-                recent,
-                window_tokens,
-            },
+            host,
         })
     }
 
     /// Where the raw window of `layer` lies in the extent.
+    pub fn window(&self, layer: usize) -> Option<Region> {
+        self.windows.get(layer).copied()
+    }
+
+    /// Where the pending compressor input of `layer` lies, for a source layer
+    /// with ratio above 1.
+    pub fn pending(&self, layer: usize) -> Option<Region> {
+        self.sources.iter().find(|s| s.layer == layer).and_then(|s| s.pending)
+    }
+}
+
+/// Where the fixed host block of a checkpoint lies and the sizes of its token
+/// slots, for `config`: the host header, the recent Engram token slots and the
+/// raw window token slots.
+fn checkpoint_host_layout(config: &Config) -> StateResult<(usize, CheckpointHostLayout, u64)> {
+    let a = &config.attention;
+    let ngram_keep = config.engram.as_ref().map_or(0, |e| e.ngram_size - 1);
+    let recent_bytes = u32_bytes(ngram_keep, "recent tokens")?;
+    let window_tokens_bytes = u32_bytes(a.sliding_window, "window tokens")?;
+    let tokens_bytes = add_bytes(recent_bytes, window_tokens_bytes, "checkpoint host")?;
+    let host_bytes = add_bytes(CHECKPOINT_HOST_HEADER_BYTES, tokens_bytes, "checkpoint host")?;
+    if u32::try_from(host_bytes).is_err() {
+        return Err(inconsistent(format!(
+            "checkpoint host block of {host_bytes} bytes does not fit a 32-bit size"
+        )));
+    }
+    let recent = Region { offset: CHECKPOINT_HOST_HEADER_BYTES, bytes: recent_bytes };
+    let window_tokens = Region {
+        offset: add_bytes(CHECKPOINT_HOST_HEADER_BYTES, recent_bytes, "checkpoint host")?,
+        bytes: window_tokens_bytes,
+    };
+    Ok((
+        ngram_keep,
+        CheckpointHostLayout {
+            header: Region { offset: 0, bytes: CHECKPOINT_HOST_HEADER_BYTES },
+            recent,
+            window_tokens,
+        },
+        host_bytes,
+    ))
+}
+
+/// Byte offsets and sizes of the device-side checkpoint of one `deepseek41`
+/// sequence as the runtime stores it: one converted window entry per layer,
+/// the fixed partial compressor inputs of the ratio-2 source layers and the
+/// versioned host block.
+///
+/// The converted window entries are the bytes the attention kernels read, one
+/// `window_entry_bytes` block per layer, and the pending inputs are the raw
+/// f32 rows the compressor kernels read. The offset of a window entry and a
+/// pending input is the same in every sequence slot; `extent_bytes` is padded
+/// to a whole number of window entries so that a slot's windows can be found
+/// by scaling their slot number by `slot_entries`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceCheckpointLayout {
+    /// The configuration tag the host block carries.
+    pub config_tag: [u8; 32],
+    /// Bytes of one layer's converted window entry.
+    pub window_entry_bytes: u64,
+    /// Bytes of the device slot extent.
+    pub extent_bytes: u64,
+    /// Bytes of the host block.
+    pub host_bytes: u64,
+    /// Bytes of the whole checkpoint (`extent_bytes + host_bytes`).
+    pub total_bytes: u64,
+    /// Model layers.
+    pub n_layer: usize,
+    /// Window capacity in cells.
+    pub window_cells: usize,
+    /// Recent Engram token slots.
+    pub ngram_keep: usize,
+    /// Bytes of a slot extent in window entries (`extent_bytes /
+    /// window_entry_bytes`): the slot scale of the window tables.
+    pub slot_entries: u64,
+    /// Window regions in the extent, in layer order.
+    pub windows: Vec<Region>,
+    /// Source layers in ascending layer order and their pending regions.
+    pub sources: Vec<CheckpointSourceLayout>,
+    /// Regions of the host block.
+    pub host: CheckpointHostLayout,
+}
+
+impl DeviceCheckpointLayout {
+    /// The device checkpoint layout of `config` whose converted window entry
+    /// takes `window_entry_bytes` bytes (a multiple of 64).
+    pub fn new(config: &Config, window_entry_bytes: u64) -> StateResult<Self> {
+        check_config(config)?;
+        if window_entry_bytes == 0 || !window_entry_bytes.is_multiple_of(EXTENT_ALIGNMENT) {
+            return Err(inconsistent(format!(
+                "a converted window entry of {window_entry_bytes} bytes is not a non-zero multiple of {EXTENT_ALIGNMENT}"
+            )));
+        }
+        let a = &config.attention;
+        let mut at = 0u64;
+        let mut windows = Vec::with_capacity(config.n_layer);
+        for _ in 0..config.n_layer {
+            windows.push(Region { offset: at, bytes: window_entry_bytes });
+            at = add_bytes(at, window_entry_bytes, "checkpoint extent")?;
+        }
+        let mut sources = Vec::with_capacity(a.kv_source_layers.len());
+        for &layer in &a.kv_source_layers {
+            let ratio = a.compress_ratios[layer];
+            let pending = if ratio > 1 {
+                let values = rows_width(ratio - 1, config.n_embd, "pending compression input")?;
+                let bytes = f32_bytes(values, "pending compression input")?;
+                let offset = align_up(at, EXTENT_ALIGNMENT)?;
+                let region = Region { offset, bytes };
+                at = align_up(add_bytes(offset, bytes, "checkpoint extent")?, EXTENT_ALIGNMENT)?;
+                Some(region)
+            } else {
+                None
+            };
+            sources.push(CheckpointSourceLayout { layer, ratio, pending });
+        }
+        let extent_bytes = align_up(at, window_entry_bytes)?;
+        let slot_entries = extent_bytes / window_entry_bytes;
+        let u32_entries = u32::try_from(slot_entries).map_err(|_| {
+            inconsistent(format!(
+                "a slot extent of {slot_entries} window entries does not fit a window table entry"
+            ))
+        })?;
+        if u32_entries >= (1 << 30) {
+            return Err(inconsistent(format!(
+                "a slot extent of {slot_entries} window entries does not fit the 30-bit slot field"
+            )));
+        }
+        let (ngram_keep, host, host_bytes) = checkpoint_host_layout(config)?;
+        let total_bytes = add_bytes(extent_bytes, host_bytes, "checkpoint layout")?;
+        Ok(Self {
+            config_tag: config_tag(config),
+            window_entry_bytes,
+            extent_bytes,
+            host_bytes,
+            total_bytes,
+            n_layer: config.n_layer,
+            window_cells: a.sliding_window,
+            ngram_keep,
+            slot_entries,
+            windows,
+            sources,
+            host,
+        })
+    }
+
+    /// Where the converted window entry of `layer` lies in the extent.
     pub fn window(&self, layer: usize) -> Option<Region> {
         self.windows.get(layer).copied()
     }
@@ -780,6 +907,227 @@ impl SlotState {
         state.validate(config)?;
         Ok(state)
     }
+}
+
+/// The host half of a sequence checkpoint that the runtime carries: the cell
+/// of the next token, the newest compressed Engram token ids and the raw
+/// tokens of the sliding window. The converted windows and pending inputs are
+/// the device's bytes of the checkpoint extent; this is what the host block
+/// of a checkpoint keeps of the sequence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotHostState {
+    position: usize,
+    recent: Vec<u32>,
+    window_tokens: Vec<u32>,
+}
+
+impl SlotHostState {
+    /// The host state of a sequence that has not seen a token.
+    pub fn new(_config: &Config) -> Self {
+        Self { position: 0, recent: Vec::new(), window_tokens: Vec::new() }
+    }
+
+    /// Builds and checks a host state.
+    pub fn from_parts(
+        config: &Config,
+        position: usize,
+        recent: Vec<u32>,
+        window_tokens: Vec<u32>,
+    ) -> StateResult<Self> {
+        let state = Self { position, recent, window_tokens };
+        state.validate(config)?;
+        Ok(state)
+    }
+
+    /// The cell of the next token.
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    /// The newest compressed token ids for Engram, oldest first.
+    pub fn recent_tokens(&self) -> &[u32] {
+        &self.recent
+    }
+
+    /// The raw tokens of the sliding window, oldest first.
+    pub fn window_tokens(&self) -> &[u32] {
+        &self.window_tokens
+    }
+
+    /// Starts the sequence over at cell 0.
+    pub fn reset(&mut self) {
+        self.position = 0;
+        self.recent.clear();
+        self.window_tokens.clear();
+    }
+
+    /// Advances the host state over the raw token `token` and the cell
+    /// `self.position`. The caller resets the state first for a sequence that
+    /// starts again at cell 0.
+    pub fn push_token(&mut self, config: &Config, token: u32) -> StateResult<()> {
+        check_config(config)?;
+        if u64::from(token) >= config.n_vocab as u64 {
+            return Err(inconsistent(format!(
+                "token {token} is outside the vocabulary of {}",
+                config.n_vocab
+            )));
+        }
+        let position = self
+            .position
+            .checked_add(1)
+            .ok_or_else(|| inconsistent("the sequence position overflows"))?;
+        if position > config.n_ctx {
+            return Err(inconsistent(format!(
+                "position {position} is past the context of {}",
+                config.n_ctx
+            )));
+        }
+        self.position = position;
+        self.window_tokens.push(token);
+        let keep_window = config.attention.sliding_window;
+        let surplus = self.window_tokens.len().saturating_sub(keep_window);
+        if surplus > 0 {
+            self.window_tokens.drain(..surplus);
+        }
+        if let Some(engram) = &config.engram {
+            let mapped = *engram.token_map.get(token as usize).ok_or_else(|| {
+                inconsistent(format!("token {token} has no Engram token map entry"))
+            })?;
+            if u64::from(mapped) >= u64::from(engram.compressed_vocab) {
+                return Err(inconsistent(format!(
+                    "mapped Engram token {mapped} is outside the compressed vocabulary of {}",
+                    engram.compressed_vocab
+                )));
+            }
+            self.recent.push(mapped);
+            let keep = engram.ngram_size.saturating_sub(1);
+            let surplus = self.recent.len().saturating_sub(keep);
+            if surplus > 0 {
+                self.recent.drain(..surplus);
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the host state against the configuration.
+    pub fn validate(&self, config: &Config) -> StateResult<()> {
+        check_config(config)?;
+        if self.position > config.n_ctx {
+            return Err(inconsistent(format!(
+                "position {} is past the context of {}",
+                self.position, config.n_ctx
+            )));
+        }
+        let a = &config.attention;
+        let keep = config.engram.as_ref().map_or(0, |e| e.ngram_size - 1);
+        let recent_len = self.position.min(keep);
+        if self.recent.len() != recent_len {
+            return Err(inconsistent(format!(
+                "{} recent Engram tokens, expected {recent_len}",
+                self.recent.len()
+            )));
+        }
+        if let Some(engram) = &config.engram {
+            for &token in &self.recent {
+                if u64::from(token) >= u64::from(engram.compressed_vocab) {
+                    return Err(inconsistent(format!(
+                        "recent Engram token {token} is outside the compressed vocabulary of {}",
+                        engram.compressed_vocab
+                    )));
+                }
+            }
+        }
+        let window_len = self.position.min(a.sliding_window);
+        if self.window_tokens.len() != window_len {
+            return Err(inconsistent(format!(
+                "{} window tokens, expected {window_len}",
+                self.window_tokens.len()
+            )));
+        }
+        for &token in &self.window_tokens {
+            if u64::from(token) >= config.n_vocab as u64 {
+                return Err(inconsistent(format!(
+                    "window token {token} is outside the vocabulary of {}",
+                    config.n_vocab
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes the host block of a checkpoint of `config`.
+    pub fn save_checkpoint(&self, config: &Config) -> StateResult<Vec<u8>> {
+        self.validate(config)?;
+        encode_checkpoint_host(config, self.position, &self.recent, &self.window_tokens)
+    }
+
+    /// Restores a host block written by [`SlotHostState::save_checkpoint`].
+    pub fn restore_checkpoint(config: &Config, host: &[u8]) -> StateResult<Self> {
+        let (position, recent, window_tokens) = decode_checkpoint_host(config, host)?;
+        Self::from_parts(config, position, recent, window_tokens)
+    }
+}
+
+/// Encodes the host block of a checkpoint for a sequence at `position` with
+/// its recent Engram ids and raw window tokens.
+pub fn encode_checkpoint_host(
+    config: &Config,
+    position: usize,
+    recent: &[u32],
+    window_tokens: &[u32],
+) -> StateResult<Vec<u8>> {
+    check_config(config)?;
+    if position > config.n_ctx {
+        return Err(inconsistent(format!(
+            "position {position} is past the context of {}",
+            config.n_ctx
+        )));
+    }
+    let (ngram_keep, host, host_bytes) = checkpoint_host_layout(config)?;
+    if recent.len() != position.min(ngram_keep) {
+        return Err(inconsistent(format!(
+            "{} recent Engram tokens for position {position}, expected {}",
+            recent.len(),
+            position.min(ngram_keep)
+        )));
+    }
+    if window_tokens.len() != position.min(config.attention.sliding_window) {
+        return Err(inconsistent(format!(
+            "{} window tokens for position {position}, expected {}",
+            window_tokens.len(),
+            position.min(config.attention.sliding_window)
+        )));
+    }
+    let tag = config_tag(config);
+    encode_host_values(
+        &tag,
+        host_bytes,
+        &host,
+        ngram_keep,
+        config.attention.sliding_window,
+        position,
+        recent,
+        window_tokens,
+    )
+}
+
+/// Decodes the host block of a checkpoint.
+pub fn decode_checkpoint_host(
+    config: &Config,
+    host: &[u8],
+) -> StateResult<(usize, Vec<u32>, Vec<u32>)> {
+    check_config(config)?;
+    let (ngram_keep, regions, host_bytes) = checkpoint_host_layout(config)?;
+    let tag = config_tag(config);
+    decode_host_values(
+        &tag,
+        host_bytes,
+        &regions,
+        ngram_keep,
+        config.attention.sliding_window,
+        config,
+        host,
+    )
 }
 
 /// The exact state of one `deepseek41` sequence: the per-slot checkpoint
@@ -1628,29 +1976,52 @@ fn decode_extent(
 }
 
 fn encode_host(layout: &CheckpointLayout, slot: &SlotState) -> StateResult<Vec<u8>> {
-    let host_bytes = as_usize(layout.host_bytes, "checkpoint host")?;
-    let mut out = vec![0u8; host_bytes];
+    encode_host_values(
+        &layout.config_tag,
+        layout.host_bytes,
+        &layout.host,
+        layout.ngram_keep,
+        layout.window_cells,
+        slot.position,
+        &slot.recent,
+        &slot.window_tokens,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_host_values(
+    config_tag: &[u8; 32],
+    host_bytes: u64,
+    host: &CheckpointHostLayout,
+    ngram_keep: usize,
+    window_cells: usize,
+    position: usize,
+    recent: &[u32],
+    window_tokens: &[u32],
+) -> StateResult<Vec<u8>> {
+    let host_len = as_usize(host_bytes, "checkpoint host")?;
+    let mut out = vec![0u8; host_len];
     out[..CHECKPOINT_HOST_MAGIC.len()].copy_from_slice(&CHECKPOINT_HOST_MAGIC);
     put_u32(&mut out, HOST_OFF_VERSION, CHECKPOINT_HOST_VERSION);
     put_u32(
         &mut out,
         HOST_OFF_BYTES,
-        u32::try_from(layout.host_bytes)
+        u32::try_from(host_bytes)
             .map_err(|_| inconsistent("checkpoint host size does not fit a u32"))?,
     );
     put_u32(&mut out, HOST_OFF_FLAGS, 0);
-    put_u64(&mut out, HOST_OFF_POSITION, as_u64(slot.position, "position")?);
-    put_u32(&mut out, HOST_OFF_RECENT_LEN, as_u32(slot.recent.len(), "recent length")?);
+    put_u64(&mut out, HOST_OFF_POSITION, as_u64(position, "position")?);
+    put_u32(&mut out, HOST_OFF_RECENT_LEN, as_u32(recent.len(), "recent length")?);
     put_u32(
         &mut out,
         HOST_OFF_WINDOW_TOKENS_LEN,
-        as_u32(slot.window_tokens.len(), "window token length")?,
+        as_u32(window_tokens.len(), "window token length")?,
     );
-    put_u32(&mut out, HOST_OFF_RECENT_SLOTS, as_u32(layout.ngram_keep, "recent token slots")?);
-    put_u32(&mut out, HOST_OFF_WINDOW_SLOTS, as_u32(layout.window_cells, "window token slots")?);
-    out[HOST_TAG_AT..HOST_TAG_AT + 32].copy_from_slice(&layout.config_tag);
-    write_u32_slots(&mut out, layout.host.recent, &slot.recent, "recent tokens")?;
-    write_u32_slots(&mut out, layout.host.window_tokens, &slot.window_tokens, "window tokens")?;
+    put_u32(&mut out, HOST_OFF_RECENT_SLOTS, as_u32(ngram_keep, "recent token slots")?);
+    put_u32(&mut out, HOST_OFF_WINDOW_SLOTS, as_u32(window_cells, "window token slots")?);
+    out[HOST_TAG_AT..HOST_TAG_AT + 32].copy_from_slice(config_tag);
+    write_u32_slots(&mut out, host.recent, recent, "recent tokens")?;
+    write_u32_slots(&mut out, host.window_tokens, window_tokens, "window tokens")?;
     let checksum = Sha256::digest(&out);
     out[HOST_CHECKSUM_AT..HOST_CHECKSUM_AT + 32].copy_from_slice(&checksum);
     Ok(out)
@@ -1661,8 +2032,29 @@ fn decode_host(
     config: &Config,
     host: &[u8],
 ) -> StateResult<(usize, Vec<u32>, Vec<u32>)> {
-    let host_bytes = as_usize(layout.host_bytes, "checkpoint host")?;
-    check_len(host.len(), host_bytes)?;
+    decode_host_values(
+        &layout.config_tag,
+        layout.host_bytes,
+        &layout.host,
+        layout.ngram_keep,
+        layout.window_cells,
+        config,
+        host,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_host_values(
+    config_tag: &[u8; 32],
+    host_bytes: u64,
+    regions: &CheckpointHostLayout,
+    ngram_keep: usize,
+    window_cells: usize,
+    config: &Config,
+    host: &[u8],
+) -> StateResult<(usize, Vec<u32>, Vec<u32>)> {
+    let host_len = as_usize(host_bytes, "checkpoint host")?;
+    check_len(host.len(), host_len)?;
     if host[..CHECKPOINT_HOST_MAGIC.len()] != CHECKPOINT_HOST_MAGIC[..] {
         return Err(StateError::Magic);
     }
@@ -1671,10 +2063,9 @@ fn decode_host(
         return Err(StateError::Version { found: version, expected: CHECKPOINT_HOST_VERSION });
     }
     let declared_bytes = get_u32(host, HOST_OFF_BYTES)?;
-    if u64::from(declared_bytes) != layout.host_bytes {
+    if u64::from(declared_bytes) != host_bytes {
         return Err(header_error(format!(
-            "checkpoint host is {declared_bytes} bytes, expected {}",
-            layout.host_bytes
+            "checkpoint host is {declared_bytes} bytes, expected {host_bytes}"
         )));
     }
     let flags = get_u32(host, HOST_OFF_FLAGS)?;
@@ -1692,16 +2083,16 @@ fn decode_host(
         )));
     }
     let recent_len = get_u32(host, HOST_OFF_RECENT_LEN)?;
-    let expected_recent = position.min(layout.ngram_keep);
+    let expected_recent = position.min(ngram_keep);
     check_u32_field("recent length", recent_len, expected_recent)?;
     let window_len = get_u32(host, HOST_OFF_WINDOW_TOKENS_LEN)?;
-    let expected_window = position.min(layout.window_cells);
+    let expected_window = position.min(window_cells);
     check_u32_field("window token length", window_len, expected_window)?;
     let recent_slots = get_u32(host, HOST_OFF_RECENT_SLOTS)?;
-    check_u32_field("recent token slots", recent_slots, layout.ngram_keep)?;
+    check_u32_field("recent token slots", recent_slots, ngram_keep)?;
     let window_slots = get_u32(host, HOST_OFF_WINDOW_SLOTS)?;
-    check_u32_field("window token slots", window_slots, layout.window_cells)?;
-    if host[HOST_TAG_AT..HOST_TAG_AT + 32] != layout.config_tag[..] {
+    check_u32_field("window token slots", window_slots, window_cells)?;
+    if host[HOST_TAG_AT..HOST_TAG_AT + 32] != config_tag[..] {
         return Err(StateError::Config {
             what: "the checkpoint host block was written for another configuration".into(),
         });
@@ -1714,9 +2105,9 @@ fn decode_host(
     if host[HOST_CHECKSUM_AT..HOST_CHECKSUM_AT + 32] != checksum[..] {
         return Err(StateError::Checksum);
     }
-    let recent = read_u32_slots(host, layout.host.recent, expected_recent, "recent tokens")?;
+    let recent = read_u32_slots(host, regions.recent, expected_recent, "recent tokens")?;
     let window_tokens =
-        read_u32_slots(host, layout.host.window_tokens, expected_window, "window tokens")?;
+        read_u32_slots(host, regions.window_tokens, expected_window, "window tokens")?;
     Ok((position, recent, window_tokens))
 }
 
@@ -2462,5 +2853,102 @@ mod tests {
         let restored = SlotState::restore_checkpoint(&config, &extent_a, &host_a).unwrap();
         assert_eq!(restored, *state.slot());
         assert_ne!(state, other);
+    }
+
+    #[test]
+    fn device_checkpoint_layout_places_converted_windows_and_pending_inputs() {
+        let config = small_config(true);
+        let entry = 256u64;
+        let layout = DeviceCheckpointLayout::new(&config, entry).unwrap();
+        let host = CheckpointLayout::new(&config).unwrap();
+        assert_eq!(layout.windows.len(), 4);
+        assert_eq!(layout.windows[0], Region { offset: 0, bytes: entry });
+        assert_eq!(layout.windows[1], Region { offset: entry, bytes: entry });
+        assert_eq!(layout.window(3), Some(Region { offset: 3 * entry, bytes: entry }));
+        assert_eq!(
+            layout.sources.iter().map(|s| (s.layer, s.ratio)).collect::<Vec<_>>(),
+            vec![(2, 2), (3, 1)]
+        );
+        assert_eq!(layout.pending(2), Some(Region { offset: 4 * entry, bytes: 64 * 4 }));
+        assert_eq!(layout.pending(3), None);
+        assert_eq!(layout.extent_bytes, 5 * entry);
+        assert_eq!(layout.slot_entries, 5);
+        assert_eq!(layout.host_bytes, host.host_bytes);
+        assert_eq!(layout.host, host.host);
+        assert_eq!(layout.total_bytes, layout.extent_bytes + host.host_bytes);
+        assert_eq!(layout.config_tag, host.config_tag);
+
+        let no_engram = small_config(false);
+        let layout = DeviceCheckpointLayout::new(&no_engram, entry).unwrap();
+        assert_eq!(layout.ngram_keep, 0);
+        assert_eq!(layout.host_bytes, CHECKPOINT_HOST_HEADER_BYTES + 4 * 4);
+
+        assert!(DeviceCheckpointLayout::new(&config, 0).is_err());
+        assert!(DeviceCheckpointLayout::new(&config, 40).is_err());
+
+        let real = real_config();
+        let entry = 139_264u64;
+        let layout = DeviceCheckpointLayout::new(&real, entry).unwrap();
+        assert_eq!(layout.extent_bytes, layout.slot_entries * entry);
+        assert!(layout.extent_bytes >= 40 * entry + 3 * 5120 * 4);
+        assert_eq!(
+            layout.sources.iter().map(|s| s.pending.is_some()).collect::<Vec<_>>(),
+            vec![true, true, true, false]
+        );
+    }
+
+    #[test]
+    fn slot_host_state_tracks_tokens_and_roundtrips_its_checkpoint() {
+        let config = small_config(true);
+        let mut state = SlotHostState::new(&config);
+        for token in [1u32, 5, 7, 9, 3, 4] {
+            state.push_token(&config, token).unwrap();
+        }
+        assert_eq!(state.position(), 6);
+        assert_eq!(state.window_tokens(), &[7, 9, 3, 4]);
+        assert_eq!(state.recent_tokens(), &[3, 4]);
+
+        let host = state.save_checkpoint(&config).unwrap();
+        assert_eq!(
+            host.len() as u64,
+            DeviceCheckpointLayout::new(&config, 256).unwrap().host_bytes
+        );
+        assert_eq!(SlotHostState::restore_checkpoint(&config, &host).unwrap(), state);
+
+        let mut bad = host.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert_eq!(
+            SlotHostState::restore_checkpoint(&config, &bad).unwrap_err(),
+            StateError::Checksum
+        );
+        assert!(matches!(
+            SlotHostState::restore_checkpoint(&config, &host[..host.len() - 1]).unwrap_err(),
+            StateError::Truncated { .. }
+        ));
+
+        let mut other = config.clone();
+        other.n_ctx += 1;
+        assert!(matches!(
+            SlotHostState::restore_checkpoint(&other, &host).unwrap_err(),
+            StateError::Config { .. }
+        ));
+
+        state.reset();
+        assert_eq!(state.position(), 0);
+        assert!(state.recent_tokens().is_empty());
+        assert!(state.window_tokens().is_empty());
+        assert_eq!(
+            SlotHostState::restore_checkpoint(&config, &state.save_checkpoint(&config).unwrap())
+                .unwrap(),
+            state
+        );
+
+        assert!(state.push_token(&config, config.n_vocab as u32).is_err());
+        let mut full = SlotHostState::new(&config);
+        for _ in 0..config.n_ctx {
+            full.push_token(&config, 1).unwrap();
+        }
+        assert!(full.push_token(&config, 1).is_err());
     }
 }

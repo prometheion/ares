@@ -291,6 +291,12 @@ impl<B: Gpu> Places<B> {
         }
     }
 
+    /// Whether `place` found no room for its memory since the last call, so
+    /// its copy was not made.
+    pub(crate) fn place_refused(&self, place: u32) -> bool {
+        self.refused.iter().any(|r| r.place == place)
+    }
+
     /// The places that found no room since the last call, as one fault each for the
     /// slot's request: it ends with the lack of memory named, and the step goes on for the
     /// others. The places are tried again the next time a copy names them.

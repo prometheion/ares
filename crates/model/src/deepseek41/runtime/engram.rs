@@ -1101,11 +1101,33 @@ impl EngramFeed {
                 saved.len()
             )));
         }
-        let compressed_vocab = self.engram.as_ref().map(|e| e.compressed_vocab);
         let mut recent = Vec::new();
         reserve(&mut recent, count, "Engram restored window")?;
         for index in 0..count {
-            let token = word(8 + 4 * index);
+            recent.push(word(8 + 4 * index));
+        }
+        self.restore_state(slot, position, &recent)
+    }
+
+    /// Restores the sequence in `slot` to cell `position` with `recent` being
+    /// its newest compressed token ids, oldest first. Used by a checkpoint
+    /// whose host block carries the position and the mapped tokens itself.
+    pub fn restore_state(&mut self, slot: u32, position: u32, recent: &[u32]) -> Result<()> {
+        let slots = self.sequences.len();
+        if slot as usize >= slots {
+            return Err(EngramError::Slot { slot, slots });
+        }
+        let keep = self.engram.as_ref().map_or(0, |e| e.ngram_size.saturating_sub(1));
+        if recent.len() > keep {
+            return Err(EngramError::State(format!(
+                "{} recent tokens of an Engram sequence; the feed keeps at most {keep}",
+                recent.len()
+            )));
+        }
+        let compressed_vocab = self.engram.as_ref().map(|e| e.compressed_vocab);
+        let mut restored = Vec::new();
+        reserve(&mut restored, recent.len(), "Engram restored window")?;
+        for &token in recent {
             if let Some(vocab) = compressed_vocab
                 && u64::from(token) >= u64::from(vocab)
             {
@@ -1113,11 +1135,11 @@ impl EngramFeed {
                     "recent mapped token {token} is outside the {vocab} compressed token ids"
                 )));
             }
-            recent.push(token);
+            restored.push(token);
         }
         let sequence = &mut self.sequences[slot as usize];
         sequence.position = position;
-        sequence.recent = recent;
+        sequence.recent = restored;
         Ok(())
     }
 
@@ -1581,6 +1603,12 @@ fn copy_span(
 mod tests {
     use super::*;
     use crate::deepseek41::reference;
+    use crate::deepseek41::runtime::test_support::small_config;
+    use ares_gguf::GgufBuilder;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    static DISK_TEST: AtomicU64 = AtomicU64::new(0);
 
     fn synthetic_engram() -> Engram {
         let layers = vec![1, 14];
@@ -1850,6 +1878,60 @@ mod tests {
         assert_eq!(feed.position(0), 9);
         assert!(feed.begin_sequence(0, 0).unwrap().is_none());
         assert_eq!(feed.position(0), 0);
+    }
+
+    #[test]
+    fn disk_feed_reads_rows_of_a_real_iq4_nl_gguf_through_row_reader() {
+        let mut e = synthetic_engram();
+        e.token_map.truncate(32);
+        let rows = total_table_rows(&e).unwrap();
+        let row_bytes = row_bytes(&e).unwrap();
+        let table = synthetic_table(rows, row_bytes);
+        let bytes = GgufBuilder::new()
+            .tensor(TABLE_TENSOR, &[e.row_dim as u64, rows], GgmlType::IQ4_NL, table.clone())
+            .build();
+        let n = DISK_TEST.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("ares-ds4-engram-disk-{}-{n}.gguf", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let mut config = small_config(4, true);
+        config.engram = Some(e.clone());
+        let mut feed = EngramFeed::open(&gguf, &config, 1024, 1, &[]).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(feed.begin_sequence(0, 0).unwrap().is_none());
+        let raw = [3u32, 5, 8];
+        feed.ask(&[(0, &raw)]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !feed.is_done() {
+            feed.poll();
+            assert!(Instant::now() < deadline, "the disk Engram feed did not finish");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        let staged = feed.rows().unwrap();
+        assert_eq!(staged.tokens(), 3);
+        assert_eq!(staged.layers(), 2);
+        assert_eq!(staged.cols(), e.cols());
+        assert_eq!(staged.row_bytes(), row_bytes);
+        let mut recent = Vec::new();
+        for (at, &token) in raw.iter().enumerate() {
+            for layer in 0..e.layers.len() {
+                let expected = expected_rows(&e, layer, at, token, &recent);
+                for (column, row) in expected.into_iter().enumerate() {
+                    let start = row as usize * row_bytes;
+                    assert_eq!(
+                        staged.row(layer, at, column).unwrap(),
+                        &table[start..start + row_bytes],
+                        "token {token} at {at} layer {layer} column {column}"
+                    );
+                }
+            }
+            recent.push(e.token_map[token as usize]);
+            if recent.len() > 3 {
+                recent.remove(0);
+            }
+        }
+        feed.advance(0, &raw).unwrap();
     }
 
     #[test]

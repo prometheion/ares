@@ -11,9 +11,11 @@ use ares_runtime::ModelError;
 
 use crate::deepseek41::config::Config;
 
-/// The bytes of one row's and one layer's attention description in the host
-/// staging buffer: two [`AttnItem`](ares_gpu::AttnRow)s, their ranges, the row
-/// and its row-id.
+/// The bytes of one row's and one layer's static attention description in the
+/// host staging buffer: the window [`AttnItem`](ares_gpu::AttnRow), its range,
+/// the row and its row-id. The compressed item and its selected-cell ranges
+/// live in the selection buffers; an item always covers one row (`n_rows = 1`)
+/// and the row names one or two pieces (`n_slots >= 1`).
 pub const LAYER_STAGE_BYTES: usize = 192;
 pub const LAYER_ITEMS_OFF: usize = 0;
 pub const LAYER_RANGES_OFF: usize = 96;

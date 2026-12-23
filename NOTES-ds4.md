@@ -267,3 +267,14 @@ claves en `/tmp/ds4-mapping-report.md`.
 - Tool format DSML de DeepSeek en `ares-api`/`tokenizer`/`grammar`/`server`,
   con parser streaming y tests; documentos actualizados.
 - Clippy y tests filtrados de model/tokenizer/server en verde.
+
+
+## Fase 4: runtime conectado al servidor (2026-12-23)
+
+- Fusionados: selección top-k/rangos del indexer, checkpoints/prompt cache,
+  tiers/Engram SSD mínimos, carga real del servidor `deepseek41` con
+  `phases::run` y test `deepseek41_gpu`.
+- 38 tests unitarios de runtime, 6 de carga del servidor y clippy en verde.
+- Test GPU sintético `prefill_and_decode_match_the_reference` se ejecuta en la
+  2080 Ti pero falla: logits rel L2 1.2724 (umbral 0.1). Pendiente depurar el
+  forward del runtime mínimo contra la referencia.

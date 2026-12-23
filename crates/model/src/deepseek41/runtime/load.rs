@@ -1,6 +1,6 @@
-//! The weights of a `deepseek41` model on one device: the dense tensors in one
-//! arena and every routed expert in VRAM (a slot per expert, laid out as the
-//! expert kernels expect).
+//! The weights of a `deepseek41` model on one device: the dense tensors in
+//! one arena, while the routed experts live in the expert store's tiers
+//! (VRAM slots, RAM tier and SSD reads) and are not uploaded here.
 //!
 //! [`LayoutPlan`] is the host-side description of that layout. It is built
 //! from the borrowed [`Weights`] and needs no device, so it is what the unit
@@ -411,17 +411,17 @@ fn write_matrix<B: Gpu>(
     Ok(())
 }
 
-/// The dense and expert weight arenas on a device.
+/// The dense weight arena on a device. The routed experts are in the expert
+/// store's tiers, not here; [`LayoutPlan::layers`] still carries their shapes
+/// and slot layout for the store's plan.
 #[derive(Debug)]
 pub struct DeviceWeights<B: Gpu> {
     pub plan: LayoutPlan,
     dense: Arena<B>,
-    experts: Arena<B>,
 }
 
 impl<B: Gpu> DeviceWeights<B> {
-    /// Reserves and uploads every dense weight and every routed expert of
-    /// `weights` into VRAM.
+    /// Reserves and uploads every dense weight of `weights` into VRAM.
     pub fn load(
         device: &B::Device,
         weights: &Weights<'_>,
@@ -494,46 +494,7 @@ impl<B: Gpu> DeviceWeights<B> {
             write_matrix(&dense, &f.shared_up, &w.shared_up)?;
             write_matrix(&dense, &f.shared_down, &w.shared_down)?;
         }
-
-        ledger.reserve("DeepSeek-V4.1 routed experts", plan.expert_bytes)?;
-        let experts = Arena::new(device, plan.expert_bytes, &plan.expert_starts())?;
-        for (layer, (w, f)) in weights.layers.iter().zip(&plan.layers).enumerate() {
-            let shape = &f.expert_shape;
-            let slot = shape.slot_bytes().ok_or_else(|| {
-                ModelError::Invalid(format!("layer {layer}: expert slot has no size"))
-            })?;
-            let up_offset = shape.up_offset().ok_or_else(|| {
-                ModelError::Invalid(format!("layer {layer}: expert up offset has no size"))
-            })?;
-            let down_offset = shape.down_offset().ok_or_else(|| {
-                ModelError::Invalid(format!("layer {layer}: expert down offset has no size"))
-            })?;
-            let gate_bytes = shape.gate_bytes().ok_or_else(|| {
-                ModelError::Invalid(format!("layer {layer}: expert gate has no size"))
-            })?;
-            let down_bytes = shape.down_bytes().ok_or_else(|| {
-                ModelError::Invalid(format!("layer {layer}: expert down has no size"))
-            })?;
-            for e in 0..shape.n_experts as usize {
-                let at = f.expert_at + e as u64 * slot;
-                let gate = w.gate_exps.expert(e);
-                let up = w.up_exps.expert(e);
-                let down = w.down_exps.expert(e);
-                if gate.bytes().len() as u64 != gate_bytes
-                    || up.bytes().len() as u64 != gate_bytes
-                    || down.bytes().len() as u64 != down_bytes
-                {
-                    return Err(ModelError::Invalid(format!(
-                        "layer {layer} expert {e}: matrix sizes do not match {}x{}",
-                        shape.n_embd, shape.n_ff
-                    )));
-                }
-                experts.write(at, gate.bytes())?;
-                experts.write(at + up_offset, up.bytes())?;
-                experts.write(at + down_offset, down.bytes())?;
-            }
-        }
-        Ok(Self { plan: plan.clone(), dense, experts })
+        Ok(Self { plan: plan.clone(), dense })
     }
 
     /// Address of the dense tensor at `at`.
@@ -549,11 +510,6 @@ impl<B: Gpu> DeviceWeights<B> {
     /// Address of a vector of floats.
     pub fn vec(&self, at: u64) -> DevicePtr {
         self.dense.ptr(at)
-    }
-
-    /// Address of a layer's expert pool.
-    pub fn expert_pool(&self, layer: &LayerLayout) -> DevicePtr {
-        self.experts.ptr(layer.expert_at)
     }
 }
 

@@ -89,6 +89,12 @@ impl<B: Gpu> std::fmt::Debug for Links<B> {
 }
 
 impl<B: Gpu> Links<B> {
+    /// Paths for one device part: no sums and no lanes. A device part that
+    /// uses no link can be driven directly with these.
+    pub fn single() -> Self {
+        Self { collective: None, lanes: Vec::new(), abort: AtomicBool::new(false) }
+    }
+
     /// Builds the paths `split` needs over `devices`, whose streams are
     /// `streams` (in the same order).
     pub(crate) fn new(

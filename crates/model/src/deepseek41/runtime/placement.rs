@@ -1,0 +1,725 @@
+//! The host side of the routed experts' tiers on one device: the shape and
+//! slot layout of every layer of the model, the [`ExpertStore`] budgets of
+//! VRAM and host RAM, and the parts of the RAM limit that belong to the
+//! Engram row cache and the step's pinned staging.
+//!
+//! The minimal runtime runs one row at a time and resolves each row's picks
+//! synchronously. A store step is therefore one row: every layer keeps at
+//! least one row's `top_k` slots in VRAM and [`RAM_SLOTS_PER_LAYER`] slots in
+//! the RAM tier for experts that leave VRAM. The real model has three expert
+//! layouts (`IQ1_S/IQ1_S/IQ1_S`, `IQ1_S/IQ1_S/IQ2_XXS` and
+//! `IQ2_XXS/IQ2_XXS/IQ2_XXS`); the layout is built per layer from the file's
+//! own tensor types and widths.
+//!
+//! `--ram` is one limit for the model's page-locked memory. The plan puts
+//! the step staging and Engram reader buffers first, then the Engram row
+//! cache up to what was requested and the limit still leaves, and gives the
+//! rest to the expert tier in RAM, up to what its experts can use. The
+//! layout's 4 KiB piece rounding is reserved in the same accounting.
+
+use ares_gguf::Gguf;
+use ares_gpu::{ExpertShape, FarExpert};
+use ares_io::ExpertMap;
+use ares_runtime::expert_store::{LayerSpec, PIECE, ProfileKey, StoreConfig, ram_matrix_bytes};
+
+use crate::deepseek41::config::Config;
+use crate::deepseek41::runtime::load::LayoutPlan;
+use crate::deepseek41::runtime::model::{DeepSeek41Options, OpenError};
+
+/// Rows of one store step: the minimal runtime runs one row at a time.
+pub const STEP_ROWS: u32 = 1;
+
+/// Free VRAM slots kept per layer between rows.
+pub const VRAM_RESERVE: usize = 0;
+
+/// The fewest RAM slots a layer keeps in the tier in host memory.
+pub const RAM_SLOTS_PER_LAYER: usize = 2;
+
+/// Bytes of one piece of the RAM tier's layout (`ares_runtime::expert_store::PIECE`).
+const LAYOUT_PIECE: u64 = PIECE as u64;
+
+/// Bytes of the layout's page rounding.
+const LAYOUT_PAGE: u64 = 4096;
+
+/// The block size used for a file that cannot be probed (a synthetic test file
+/// already unlinked after opening, or a path that is gone).
+const FALLBACK_BLOCK: usize = 4096;
+
+/// The slot layout and tier budgets of the routed experts of every layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placement {
+    /// One spec per layer, in the order of the model's layers, all on device 0.
+    pub layers: Vec<LayerSpec>,
+    /// The expert shape of every layer, in the same order.
+    pub shapes: Vec<ExpertShape>,
+    /// The routed experts per layer.
+    pub n_experts: usize,
+    /// The experts a row picks (`top_k`).
+    pub top_k: u32,
+    /// Bytes of VRAM the expert slots may take.
+    pub vram_bytes: u64,
+    /// Bytes of the RAM tier the store may plan for expert slots.
+    pub ram_tier_bytes: u64,
+    /// An upper bound on the RAM tier's region after the layout's page rounding.
+    pub ram_reserved_bytes: u64,
+    /// Bytes of the Engram row cache after `--ram` is applied.
+    pub row_cache: usize,
+    /// The `--ram` limit this plan was made for, if one was given.
+    pub ram_limit: Option<u64>,
+    /// Page-locked bytes of the step staging, Engram reader buffers and expert
+    /// store tables that lie outside the RAM tier and the row cache.
+    pub fixed_pinned: u64,
+    /// The read block size of the model files the plan used.
+    pub block: usize,
+    /// The key of the expert usage profile for this model file and shape.
+    pub profile_key: ProfileKey,
+}
+
+impl Placement {
+    /// Plans the tiers of `layout` with the budgets in `opts`, `fixed_pinned`
+    /// bytes of pinned memory outside the tier and row cache, and the model
+    /// file's read `block`.
+    pub fn new(
+        gguf: &Gguf,
+        config: &Config,
+        layout: &LayoutPlan,
+        opts: &DeepSeek41Options,
+        block: usize,
+        fixed_pinned: u64,
+    ) -> Result<Self, OpenError> {
+        let shapes: Vec<ExpertShape> =
+            layout.layers.iter().map(|layer| layer.expert_shape).collect();
+        let key = profile_key(gguf, config, &shapes);
+        if let Some(profile) = &opts.profile
+            && profile.key() != &key
+        {
+            return Err(OpenError::Choice(
+                "the expert usage profile was made for another deepseek41 model file or shape"
+                    .into(),
+            ));
+        }
+        Self::plan(
+            &shapes,
+            config.experts.count,
+            config.experts.used,
+            opts.vram_bytes,
+            opts.ram_bytes,
+            opts.row_cache as u64,
+            block,
+            fixed_pinned,
+            key,
+        )
+    }
+
+    /// Plans the tiers of `shapes` without a GGUF file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan(
+        shapes: &[ExpertShape],
+        n_experts: usize,
+        used: usize,
+        vram: Option<u64>,
+        ram: Option<u64>,
+        row_cache: u64,
+        block: usize,
+        fixed_pinned: u64,
+        profile_key: ProfileKey,
+    ) -> Result<Self, OpenError> {
+        if shapes.is_empty() || n_experts == 0 || used == 0 || used > n_experts {
+            return Err(OpenError::Choice(format!(
+                "DeepSeek-V4.1 expert tiers need at least one layer of experts and 1..={n_experts} \
+                 picks a row, got {} layers and {used} of {n_experts}",
+                shapes.len()
+            )));
+        }
+        let block = block.max(1);
+        for (layer, shape) in shapes.iter().enumerate() {
+            if shape.n_experts as usize != n_experts || shape.top_k as usize != used {
+                return Err(OpenError::Choice(format!(
+                    "layer {layer} has {} experts of {n_experts} and picks {} of {used}",
+                    shape.n_experts, shape.top_k
+                )));
+            }
+        }
+        let mut specs = Vec::with_capacity(shapes.len());
+        let mut slot_bytes = Vec::with_capacity(shapes.len());
+        let mut total_slots_bytes = 0u64;
+        for (layer, shape) in shapes.iter().enumerate() {
+            let slot = shape.slot_bytes().ok_or_else(|| {
+                OpenError::Choice(format!("layer {layer}: expert shape has no whole-block slot"))
+            })?;
+            let up = shape.up_offset().ok_or_else(|| {
+                OpenError::Choice(format!("layer {layer}: expert shape has no up offset"))
+            })?;
+            let down = shape.down_offset().ok_or_else(|| {
+                OpenError::Choice(format!("layer {layer}: expert shape has no down offset"))
+            })?;
+            specs.push(LayerSpec {
+                device: 0,
+                offsets: [0, up, down],
+                slot_bytes: slot,
+                drafter: false,
+            });
+            slot_bytes.push(slot);
+            total_slots_bytes = total_slots_bytes
+                .checked_add(slot.checked_mul(n_experts as u64).ok_or_else(|| {
+                    OpenError::Choice(format!("layer {layer}: expert slot bytes overflow"))
+                })?)
+                .ok_or_else(|| OpenError::Choice("expert tiers overflow 64 bits".into()))?;
+        }
+
+        let sum_slot_bytes = slot_bytes.iter().try_fold(0u64, |sum, bytes| {
+            sum.checked_add(*bytes)
+                .ok_or_else(|| OpenError::Choice("expert slots overflow 64 bits".into()))
+        })?;
+        let required_vram = sum_slot_bytes
+            .checked_mul(used as u64)
+            .ok_or_else(|| OpenError::Choice("expert VRAM floor overflows".into()))?;
+        let vram_bytes = vram.unwrap_or(total_slots_bytes);
+        if vram_bytes < required_vram {
+            return Err(OpenError::Choice(format!(
+                "the VRAM budget of {vram_bytes} bytes does not hold the {used} expert slots each \
+                 of the {} layers needs for one row ({required_vram} bytes)",
+                shapes.len()
+            )));
+        }
+
+        let mut min_ram = 0u64;
+        let mut useful_ram = 0u64;
+        for (layer, shape) in shapes.iter().enumerate() {
+            let stride = ram_slot_stride(shape, block).ok_or_else(|| {
+                OpenError::Choice(format!("layer {layer}: expert matrices overflow"))
+            })?;
+            min_ram = min_ram
+                .checked_add(stride.checked_mul(RAM_SLOTS_PER_LAYER as u64).ok_or_else(|| {
+                    OpenError::Choice(format!("layer {layer}: RAM slot bytes overflow"))
+                })?)
+                .ok_or_else(|| OpenError::Choice("RAM tier floor overflows".into()))?;
+            useful_ram = useful_ram
+                .checked_add(stride.checked_mul(n_experts as u64).ok_or_else(|| {
+                    OpenError::Choice(format!("layer {layer}: RAM slot bytes overflow"))
+                })?)
+                .ok_or_else(|| OpenError::Choice("RAM tier need overflows".into()))?;
+        }
+        let useful_ram = useful_ram.max(min_ram);
+
+        let (row_cache, ram_tier_bytes, ram_limit) = match ram {
+            Some(limit) => {
+                let avail = limit.checked_sub(fixed_pinned).ok_or_else(|| {
+                    OpenError::Choice(format!(
+                        "--ram {limit} bytes is less than the {fixed_pinned} bytes of page-locked \
+                         staging, Engram reader buffers and expert store tables the model needs \
+                         before a tier or the row cache"
+                    ))
+                })?;
+                let max_overhead = layout_overhead_bound(avail);
+                let need_min = min_ram
+                    .checked_add(max_overhead)
+                    .ok_or_else(|| OpenError::Choice("--ram needs overflow 64 bits".into()))?;
+                if avail < need_min {
+                    return Err(OpenError::Choice(format!(
+                        "--ram {limit} bytes leaves {avail} bytes after {fixed_pinned} bytes of \
+                         pinned staging and tables; the expert tiers need at least {min_ram} bytes \
+                         for {RAM_SLOTS_PER_LAYER} slots a layer plus {max_overhead} bytes of layout \
+                         rounding ({need_min} bytes), and the Engram row cache has no room"
+                    )));
+                }
+                let cache_budget = avail - need_min;
+                let cache = row_cache.min(cache_budget);
+                let tier_space = avail - cache;
+                let overhead = layout_overhead_bound(tier_space);
+                let tier = tier_space.saturating_sub(overhead).min(useful_ram);
+                if tier < min_ram {
+                    return Err(OpenError::Choice(format!(
+                        "--ram {limit} bytes leaves {tier} bytes for the RAM tier of experts after \
+                         the {cache} bytes of row cache and layout rounding; {min_ram} bytes are \
+                         needed for {RAM_SLOTS_PER_LAYER} slots a layer"
+                    )));
+                }
+                let cache = usize::try_from(cache).map_err(|_| {
+                    OpenError::Choice("the Engram row cache does not fit in memory".into())
+                })?;
+                (cache, tier, Some(limit))
+            }
+            None => {
+                let cache = usize::try_from(row_cache).map_err(|_| {
+                    OpenError::Choice("the Engram row cache does not fit in memory".into())
+                })?;
+                (cache, min_ram, None)
+            }
+        };
+        let ram_reserved_bytes = ram_tier_bytes
+            .checked_add(layout_overhead_bound(ram_tier_bytes))
+            .ok_or_else(|| OpenError::Choice("RAM tier reservation overflows".into()))?;
+        let pinned = fixed_pinned
+            .checked_add(row_cache as u64)
+            .and_then(|bytes| bytes.checked_add(ram_reserved_bytes))
+            .ok_or_else(|| OpenError::Choice("the pinned RAM plan overflows".into()))?;
+        if let Some(limit) = ram_limit
+            && pinned > limit
+        {
+            return Err(OpenError::Choice(format!(
+                "the pinned RAM plan of {pinned} bytes does not fit the --ram limit of {limit} bytes"
+            )));
+        }
+        Ok(Self {
+            layers: specs,
+            shapes: shapes.to_vec(),
+            n_experts,
+            top_k: used as u32,
+            vram_bytes,
+            ram_tier_bytes,
+            ram_reserved_bytes,
+            row_cache,
+            ram_limit,
+            fixed_pinned,
+            block,
+            profile_key,
+        })
+    }
+
+    /// The store's configuration for this plan: one row a step, `top_k` picks,
+    /// no free VRAM slots between rows, and the planned tiers.
+    pub fn store_config(&self) -> StoreConfig {
+        let mut config =
+            StoreConfig::new(STEP_ROWS, self.top_k, vec![self.vram_bytes], self.ram_tier_bytes);
+        config.vram_reserve = VRAM_RESERVE;
+        config.ram_piece = LAYOUT_PIECE;
+        config
+    }
+
+    /// The pinned bytes the model reports for this plan: fixed staging and
+    /// tables, the Engram row cache and the RAM tier's reserved region.
+    pub fn pinned_ram(&self) -> u64 {
+        self.fixed_pinned + self.row_cache as u64 + self.ram_reserved_bytes
+    }
+
+    /// Bytes of VRAM the expert slots of one row's picks need in every layer.
+    pub fn vram_floor_bytes(shapes: &[ExpertShape], used: usize) -> Option<u64> {
+        shapes.iter().try_fold(0u64, |sum, shape| {
+            let slots = shape.slot_bytes()?.checked_mul(used as u64)?;
+            sum.checked_add(slots)
+        })
+    }
+
+    /// Bytes the RAM tier needs for its floors of two slots a layer at `block`.
+    pub fn ram_floor_bytes(shapes: &[ExpertShape], block: usize) -> Option<u64> {
+        let block = block.max(1);
+        shapes.iter().try_fold(0u64, |sum, shape| {
+            let stride = ram_slot_stride(shape, block)?;
+            sum.checked_add(stride.checked_mul(RAM_SLOTS_PER_LAYER as u64)?)
+        })
+    }
+}
+
+/// Bytes of one expert's slot in the RAM tier of `shape`, for reads in `block`
+/// bytes: each matrix rounded to the blocks its read covers.
+pub fn ram_slot_stride(shape: &ExpertShape, block: usize) -> Option<u64> {
+    let gate = usize::try_from(shape.gate_bytes()?).ok()?;
+    let down = usize::try_from(shape.down_bytes()?).ok()?;
+    let block = block.max(1);
+    [gate, gate, down]
+        .into_iter()
+        .try_fold(0u64, |sum, len| sum.checked_add(ram_matrix_bytes(len, block) as u64))
+}
+
+/// An upper bound on the alignment bytes `Layout::new` adds to a RAM tier of
+/// `tier_bytes` bytes: at most one 4 KiB page per piece of the (at most
+/// three) pools, plus a fixed piece for the zone's last bytes.
+pub fn layout_overhead_bound(tier_bytes: u64) -> u64 {
+    (4 + tier_bytes / LAYOUT_PIECE).saturating_mul(LAYOUT_PAGE)
+}
+
+/// Pinned bytes the expert store's tables take outside its tiers: the entry
+/// ring and the per-layer tables of experts in RAM (`ares_cuda::FarExpert`).
+pub fn store_pinned_control_bytes(n_layers: usize, n_experts: usize) -> u64 {
+    let entry_ring = 4 * (1 << 16) as u64;
+    let far_ring = FarExpert::BYTES * (1 << 12) as u64;
+    let far_tables = n_layers as u64 * n_experts as u64 * FarExpert::BYTES;
+    entry_ring + far_tables + far_ring
+}
+
+/// VRAM bytes the expert store's tables take beside its slot pools: the slot
+/// tables of every layer and the per-expert records of experts in RAM.
+pub fn store_vram_control_bytes(n_layers: usize, n_experts: usize) -> u64 {
+    let table = 4 * n_layers as u64 * n_experts as u64;
+    let far = n_layers as u64 * n_experts as u64 * FarExpert::BYTES;
+    table + far
+}
+
+/// The read block size of the model's files: the largest block `Reader` will
+/// use across the GGUF's parts, or [`FALLBACK_BLOCK`] when a part cannot be
+/// probed (a synthetic test file already unlinked).
+pub fn file_block(gguf: &Gguf) -> usize {
+    let config = ares_io::Config::default();
+    let mut block = 0u64;
+    for part in 0..gguf.n_parts() {
+        match ares_io::Reader::block_of(gguf.path(part as u16), &config) {
+            Ok(bytes) => block = block.max(bytes),
+            Err(_) => return FALLBACK_BLOCK,
+        }
+    }
+    usize::try_from(block.max(1)).unwrap_or(FALLBACK_BLOCK)
+}
+
+/// The expert map of a `deepseek41` model: its three stacked expert tensors
+/// per layer, in the order gate, up and down that [`LayerSpec::offsets`] uses.
+pub fn expert_map(gguf: &Gguf, n_layer: usize) -> Result<ExpertMap, OpenError> {
+    let mut layers = Vec::with_capacity(n_layer);
+    for layer in 0..n_layer {
+        layers.push(vec![
+            format!("blk.{layer}.ffn_gate_exps.weight"),
+            format!("blk.{layer}.ffn_up_exps.weight"),
+            format!("blk.{layer}.ffn_down_exps.weight"),
+        ]);
+    }
+    ExpertMap::new(gguf, &layers).map_err(|error| {
+        OpenError::Choice(format!("the DeepSeek-V4.1 routed expert table: {error}"))
+    })
+}
+
+/// Checks that the file's expert tensors of every layer hold the numbers of
+/// experts and bytes per expert its shape says.
+pub fn verify_expert_map(map: &ExpertMap, shapes: &[ExpertShape]) -> Result<(), OpenError> {
+    if map.n_layers() < shapes.len() {
+        return Err(OpenError::Choice(format!(
+            "the expert table has {} layers for a model of {}",
+            map.n_layers(),
+            shapes.len()
+        )));
+    }
+    for (layer, shape) in shapes.iter().enumerate() {
+        if map.n_experts(layer) != Some(shape.n_experts as usize) {
+            return Err(OpenError::Choice(format!(
+                "layer {layer}: the file has {:?} experts, the configuration {}",
+                map.n_experts(layer),
+                shape.n_experts
+            )));
+        }
+        let gate = shape.gate_bytes().ok_or_else(|| {
+            OpenError::Choice(format!("layer {layer}: gate expert width has no whole blocks"))
+        })?;
+        let down = shape.down_bytes().ok_or_else(|| {
+            OpenError::Choice(format!("layer {layer}: down expert width has no whole blocks"))
+        })?;
+        let ranges = map
+            .ranges(layer, 0)
+            .ok_or_else(|| OpenError::Choice(format!("layer {layer}: the file has no expert 0")))?;
+        let lens: Vec<u64> = ranges.map(|range| range.len as u64).collect();
+        if lens != [gate, gate, down] {
+            return Err(OpenError::Choice(format!(
+                "layer {layer}: expert matrices are {lens:?} bytes, the expert shape needs \
+                 {gate}/{gate}/{down}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The key of the expert usage profile of a `deepseek41` model file: the
+/// architecture tag, the expert geometry, the per-layer types and the sizes
+/// and count of the file's tensors.
+pub fn profile_key(gguf: &Gguf, config: &Config, shapes: &[ExpertShape]) -> ProfileKey {
+    let mut identity = Vec::new();
+    identity.extend_from_slice(b"deepseek41 experts 1\0");
+    for word in [
+        config.n_layer as u64,
+        config.n_embd as u64,
+        config.n_vocab as u64,
+        config.n_ctx as u64,
+        config.experts.count as u64,
+        config.experts.used as u64,
+        config.experts.ff as u64,
+        gguf.n_parts() as u64,
+        gguf.tensors().len() as u64,
+    ] {
+        identity.extend_from_slice(&word.to_le_bytes());
+    }
+    for shape in shapes {
+        identity.extend_from_slice(
+            format!(
+                "{}:{}:{}:{}:{:?}:{:?};",
+                shape.n_embd,
+                shape.n_ff,
+                shape.n_experts,
+                shape.top_k,
+                shape.gate_ty,
+                shape.down_ty
+            )
+            .as_bytes(),
+        );
+    }
+    let mut total = 0u64;
+    for tensor in gguf.tensors() {
+        total = total.wrapping_add(tensor.size);
+    }
+    identity.extend_from_slice(&total.to_le_bytes());
+    ProfileKey::new(&identity, config.n_layer as u32, config.experts.count as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deepseek41::runtime::load::plan_layout;
+    use crate::deepseek41::runtime::test_support::small_gguf_file;
+    use crate::deepseek41::weights::Weights;
+    use ares_core::GgmlType;
+    use ares_runtime::expert_store::{ExpertProfile, ExpertStore, HostRegion, StorePlan};
+    use ares_runtime::testing::HostSlots;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct TempGguf {
+        path: PathBuf,
+    }
+
+    impl TempGguf {
+        fn new(n_layer: usize, with_engram: bool) -> (Gguf, Self) {
+            let (gguf, path) = small_gguf_file(n_layer, with_engram);
+            (gguf, Self { path })
+        }
+    }
+
+    impl Drop for TempGguf {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn shape(gate_ty: GgmlType, down_ty: GgmlType) -> ExpertShape {
+        ExpertShape { n_embd: 5120, n_ff: 2304, n_experts: 384, top_k: 6, gate_ty, down_ty }
+    }
+
+    fn real_shapes() -> Vec<ExpertShape> {
+        let first = shape(GgmlType::IQ1_S, GgmlType::IQ1_S);
+        let second = shape(GgmlType::IQ1_S, GgmlType::IQ2_XXS);
+        let third = shape(GgmlType::IQ2_XXS, GgmlType::IQ2_XXS);
+        let mut shapes = Vec::with_capacity(40);
+        shapes.extend(std::iter::repeat_n(first, 20));
+        shapes.extend(std::iter::repeat_n(second, 14));
+        shapes.extend(std::iter::repeat_n(third, 6));
+        shapes
+    }
+
+    fn test_key(shapes: &[ExpertShape]) -> ProfileKey {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut identity = format!("deepseek41 placement test {n}");
+        for shape in shapes {
+            identity.push_str(&format!(
+                "{}:{}:{:?}:{:?};",
+                shape.n_embd, shape.n_ff, shape.gate_ty, shape.down_ty
+            ));
+        }
+        ProfileKey::new(identity.as_bytes(), 40, 384)
+    }
+
+    #[test]
+    fn the_three_real_layer_types_have_the_expected_slot_sizes() {
+        let shapes = [
+            shape(GgmlType::IQ1_S, GgmlType::IQ1_S),
+            shape(GgmlType::IQ1_S, GgmlType::IQ2_XXS),
+            shape(GgmlType::IQ2_XXS, GgmlType::IQ2_XXS),
+        ];
+        let want = [6_912_000u64, 7_649_280, 9_123_840];
+        for (shape, want) in shapes.iter().zip(want) {
+            shape.check().expect("the real layer type is supported");
+            assert_eq!(shape.slot_bytes(), Some(want));
+            assert_eq!(shape.expert_bytes(), Some(want));
+        }
+        let stride = ram_slot_stride(&shapes[0], 4096).unwrap();
+        let gate = 2_304_000usize.next_multiple_of(4096) + 4096;
+        assert_eq!(stride, 3 * gate as u64);
+        assert!(stride > want[0]);
+    }
+
+    #[test]
+    fn one_row_of_the_real_model_fits_a_small_vram_budget_and_reports_its_floor() {
+        let shapes = real_shapes();
+        assert_eq!(Placement::vram_floor_bytes(&shapes, 6), Some(1_800_437_760));
+        let floor = Placement::ram_floor_bytes(&shapes, 4096).unwrap();
+        let key = test_key(&shapes);
+        let fixed = 1u64 << 30;
+        let limit = fixed + floor + (1u64 << 30) + (16 << 20);
+        let placement = Placement::plan(
+            &shapes,
+            384,
+            6,
+            Some(6u64 << 30),
+            Some(limit),
+            4u64 << 30,
+            4096,
+            fixed,
+            key,
+        )
+        .unwrap();
+        assert!(placement.vram_bytes >= 1_800_437_760);
+        assert!(placement.row_cache < 4usize << 30, "the limit clamps the row cache");
+        assert_eq!(placement.ram_limit, Some(limit));
+        assert!(placement.ram_tier_bytes >= floor);
+        assert!(placement.pinned_ram() <= limit, "{}", placement.pinned_ram());
+        assert_eq!(
+            placement.pinned_ram(),
+            placement.fixed_pinned + placement.row_cache as u64 + placement.ram_reserved_bytes
+        );
+    }
+
+    #[test]
+    fn a_ram_limit_without_room_for_the_tier_floor_is_refused_by_name() {
+        let shapes = real_shapes();
+        let floor = Placement::ram_floor_bytes(&shapes, 4096).unwrap();
+        let fixed = 1u64 << 30;
+        let error = Placement::plan(
+            &shapes,
+            384,
+            6,
+            Some(6u64 << 30),
+            Some(fixed + floor),
+            1 << 20,
+            4096,
+            fixed,
+            test_key(&shapes),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("--ram"), "{error}");
+        assert!(error.contains("Engram row cache"), "{error}");
+    }
+
+    #[test]
+    fn a_vram_budget_below_one_rows_picks_is_refused_by_name() {
+        let shapes = real_shapes();
+        let error =
+            Placement::plan(&shapes, 384, 6, Some(1u64 << 30), None, 0, 4096, 0, test_key(&shapes))
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("VRAM budget"), "{error}");
+        assert!(error.contains("6 expert slots"), "{error}");
+    }
+
+    #[test]
+    fn the_default_plan_keeps_every_expert_in_vram_and_the_ram_floor_in_ram() {
+        let shapes = real_shapes();
+        let placement =
+            Placement::plan(&shapes, 384, 6, None, None, 16 << 20, 4096, 0, test_key(&shapes))
+                .unwrap();
+        let all: u64 = shapes.iter().map(|s| s.slot_bytes().unwrap() * 384).sum();
+        assert_eq!(placement.vram_bytes, all);
+        assert_eq!(placement.ram_limit, None);
+        assert_eq!(placement.row_cache, 16 << 20);
+        assert_eq!(placement.ram_tier_bytes, Placement::ram_floor_bytes(&shapes, 4096).unwrap());
+    }
+
+    #[test]
+    fn the_small_model_layout_matches_its_expert_map_and_plans_a_store() {
+        let (gguf, _keep) = TempGguf::new(4, false);
+        let config = Config::from_gguf(&gguf).unwrap();
+        let weights = Weights::load(&gguf, &config).unwrap();
+        let layout = plan_layout(&config, &weights).unwrap();
+        let shapes: Vec<ExpertShape> = layout.layers.iter().map(|l| l.expert_shape).collect();
+        let map = expert_map(&gguf, config.n_layer).unwrap();
+        verify_expert_map(&map, &shapes).unwrap();
+        assert_eq!(map.n_layers(), 4);
+        let floor = Placement::vram_floor_bytes(&shapes, config.experts.used).unwrap();
+        let opts = DeepSeek41Options {
+            vram_bytes: Some(floor),
+            ram_bytes: Some(16 << 20),
+            row_cache: 1 << 20,
+            ..Default::default()
+        };
+        let block = file_block(&gguf);
+        let fixed = 1 << 20;
+        let placement = Placement::new(&gguf, &config, &layout, &opts, block, fixed).unwrap();
+        assert_eq!(placement.layers.len(), 4);
+        for (spec, shape) in placement.layers.iter().zip(&shapes) {
+            assert_eq!(spec.device, 0);
+            assert_eq!(spec.offsets, [0, shape.up_offset().unwrap(), shape.down_offset().unwrap()]);
+            assert_eq!(spec.slot_bytes, shape.slot_bytes().unwrap());
+            assert!(!spec.drafter);
+        }
+        let reader = ares_io::Reader::open_gguf(&gguf, ares_io::Config::default()).unwrap();
+        let plan = StorePlan::new(placement.store_config(), &map, &reader, &placement.layers, None)
+            .unwrap();
+        assert_eq!(plan.n_layers(), 4);
+        assert_eq!(plan.n_experts(), 4);
+        for layer in 0..4 {
+            assert_eq!(
+                plan.slots(layer).0,
+                config.experts.used,
+                "layer {layer} keeps one row's picks in VRAM"
+            );
+            assert!(plan.slots(layer).1 >= RAM_SLOTS_PER_LAYER);
+        }
+        assert!(plan.vram_bytes(0) <= placement.vram_bytes);
+        assert!(plan.ram_bytes() as u64 <= placement.ram_reserved_bytes);
+        assert!(placement.pinned_ram() <= opts.ram_bytes.unwrap());
+    }
+
+    #[test]
+    fn the_store_reads_picks_from_the_file_into_a_slot_and_writes_its_table() {
+        let (gguf, _keep) = TempGguf::new(4, false);
+        let config = Config::from_gguf(&gguf).unwrap();
+        let weights = Weights::load(&gguf, &config).unwrap();
+        let layout = plan_layout(&config, &weights).unwrap();
+        let shapes: Vec<ExpertShape> = layout.layers.iter().map(|l| l.expert_shape).collect();
+        let map = expert_map(&gguf, config.n_layer).unwrap();
+        let floor = Placement::vram_floor_bytes(&shapes, config.experts.used).unwrap();
+        let opts = DeepSeek41Options {
+            vram_bytes: Some(floor),
+            ram_bytes: Some(16 << 20),
+            row_cache: 0,
+            ..Default::default()
+        };
+        let block = file_block(&gguf);
+        let placement = Placement::new(&gguf, &config, &layout, &opts, block, 1 << 20).unwrap();
+        let reader = ares_io::Reader::open_gguf(&gguf, ares_io::Config::default()).unwrap();
+        let plan = StorePlan::new(placement.store_config(), &map, &reader, &placement.layers, None)
+            .unwrap();
+        let device =
+            HostSlots::new(&plan.device_pools(0), plan.n_layers(), plan.n_experts() as u32);
+        let region = HostRegion::unpinned(plan.ram_bytes(), plan.block());
+        let mut store = ExpertStore::new(plan, map, reader, vec![device], region).unwrap();
+        store.begin_step().unwrap();
+        let picks = [0u32, 3];
+        store.routed(0, &picks).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            store.poll().unwrap();
+            store.device_mut(0).run(usize::MAX);
+            if picks.iter().all(|&expert| store.in_vram(0, expert)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the store did not bring the picks");
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        for &expert in &picks {
+            assert!(store.device(0).entry(0, expert) >= 0, "expert {expert} has a table entry");
+        }
+        assert!(store.stats().demand_reads >= 1, "the picks came from the file");
+        assert!(store.stats().uploads >= 2);
+        store.end_step().unwrap();
+    }
+
+    #[test]
+    fn a_profile_key_names_the_architecture_and_named_profile_is_accepted() {
+        let (gguf, _keep) = TempGguf::new(4, false);
+        let config = Config::from_gguf(&gguf).unwrap();
+        let weights = Weights::load(&gguf, &config).unwrap();
+        let layout = plan_layout(&config, &weights).unwrap();
+        let shapes: Vec<ExpertShape> = layout.layers.iter().map(|l| l.expert_shape).collect();
+        let key = profile_key(&gguf, &config, &shapes);
+        assert_eq!(key.layers, 4);
+        assert_eq!(key.experts, 4);
+        let mut profile = ExpertProfile::new(key);
+        for layer in 0..4 {
+            for (i, heat) in profile.layer_mut(layer).iter_mut().enumerate() {
+                *heat = (layer + i) as f32;
+            }
+        }
+        let opts = DeepSeek41Options { profile: Some(profile), ..Default::default() };
+        let placement =
+            Placement::new(&gguf, &config, &layout, &opts, file_block(&gguf), 0).unwrap();
+        assert_eq!(placement.profile_key, key);
+    }
+}
