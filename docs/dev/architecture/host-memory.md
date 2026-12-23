@@ -21,23 +21,23 @@ memory back in time when another program grows, with or without a named limit.
 | Prompt cache in RAM: checkpoints of recurrent state, pages that left the devices, and the far K and V of pages only the prompt cache holds on the devices | Elastic, lowest | Goes first (below). |
 
 **The tier against the prompt cache, by value per byte** (#211). Every 64 steps the conductor
-measures what a byte of the prompt cache spares (`conductor/worth.rs`). The tier holds only the
-RAM slots worth more than that (`ExpertStore::ram_reach`, `PinnedRam::set_experts_worth`), and the
-room beside them that the prompt cache does not take (`Books::cache_takes`: what it holds and its
-next checkpoints, a piece of the tier at least): the slots worth less go piece by piece as the
-cache fills, not all at once with room free. A slot's worth comes from its rank in the plan of its layer: the layer's share of the heat times
-the experts the layer picks a step, as the steps measured them. So the reach does not move with
-what the tier gave up. A slot is counted by the bytes of the region it takes, its piece's bytes
-over its slots, as the tier gives pieces up rounded to whole pages: the stride alone counted too
-few where it is no multiple of a page (blocks of 512 bytes, or a file read through the page
-cache). The hot set the tier tells the expert pool counts its RAM slots the same way. Until the
-cache's worth is measured, the tier holds all it can use. The weighing runs at the end of a step
-after the devices have ended it, and the books' claim of the machine is made outside the feed
-lock: the machine follows the tier on the thread that ended the step, and the tier's hook takes
-the feed lock to give pieces up (#374). A thread that takes
-the feed lock of a flow it already holds panics with a clear message instead of waiting for itself.
-In test and development builds the device worker catches the panic and fails the step; the release
-profile uses `panic = "abort"`, so a release build ends the process with that message instead.
+measures what a byte of the prompt cache spares (`conductor/worth.rs`). The tier holds only the RAM
+slots worth more than that (`ExpertStore::ram_reach`, `PinnedRam::set_experts_worth`), and the room
+beside them that the prompt cache does not take (`Books::cache_takes`: what it holds and its next
+checkpoints, a piece of the tier at least): the slots worth less go piece by piece as the cache
+fills, not all at once with room free. A slot's worth comes from its rank in the plan of its layer:
+the layer's share of the heat times the experts the layer picks a step, as the steps measured them.
+So the reach does not move with what the tier gave up. A slot is counted by the bytes of the region
+it takes, its piece's bytes over its slots, as the tier gives pieces up rounded to whole pages: the
+stride alone counted too few where it is no multiple of a page (blocks of 512 bytes, or a file read
+through the page cache). The hot set the tier tells the expert pool counts its RAM slots the same
+way. Until the cache's worth is measured, the tier holds all it can use. The weighing runs at the
+end of a step after the devices have ended it, and the books' claim of the machine is made outside
+the feed lock: the machine follows the tier on the thread that ended the step, and the tier's hook
+takes the feed lock to give pieces up (#374). A thread that takes the feed lock of a flow it already
+holds panics with a clear message instead of waiting for itself. In test and development builds the
+device worker catches the panic and fails the step; the release profile uses `panic = "abort"`, so a
+release build ends the process with that message instead.
 
 **How the prompt cache gives way.**
 

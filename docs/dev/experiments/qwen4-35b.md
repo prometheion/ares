@@ -2390,206 +2390,125 @@ Each of 128 dimensions takes the larger of its two products, so a run's bound li
 scores of its blocks, and above T: no run can be skipped, and a pre-pass would only add its reads
 (an eighth of the keys' bytes). Not built.
 
-## Prompts with the stream, a tier for every expert and the read-ahead (2026-12-22, branch `experts/stream-prompts`, #304, #248, #194)
+## Experts streamed ahead of the router, and the RAM tier's collapse in agent turns (2026-12-22 and 23, branch `experts/stream-prompts`, #304, #248, #211)
 
-The branch's three commits against main (d3b2d745), release builds of both, one A B A B per
-setup under `gpu.sh exclusive` (every second round in the other order; each run waited for the
-1-minute load to fall below 1.5, or 4 minutes; the load at its start is noted). UD-Q4_K_XL was no
-longer on the machine: the runs load Swift's GSQ-RCO IQ3_XXS (40 layers of 256 experts, 11.28 GiB
-of experts), `--context 131072`, greedy, prompts of 4036, 33689 and 121352 tokens after a warm
-prompt of 5029, 16 tokens written after each. The host has 31 GiB and about 27 GiB available, so
-`--ram 26G` would leave less than the 3 GiB the host keeps: one card ran at `--ram 21G`, where
-the tier has room for every expert, and both cards at `--ram 12G`. Prompt seconds; decode tok/s
-of the four prompts; the store's drive misses of each; the RAM tier; passes that streamed and
-routed; the least MemAvailable during the run.
+The branch began as two changes: a pass that reads a prompt layer by layer copied the experts VRAM
+lacks to the card one layer ahead, before their router had run (#304), and the RAM tier kept a copy
+of every expert, those VRAM holds too (#248). Its agent runs showed slower replies than main's, and
+their cause is on main as well: the RAM tier gave nearly all it held for a few MiB of the prompt
+cache's pages (#211). The fix of that stays. The stream is out again.
 
-**RTX 4070 alone, `--devices 0 --ram 21G`** (VRAM for 71 % of the experts):
+All runs: release builds, `--context 131072`, `--drafters mtp`, greedy, thinking off, on the RTX
+4070 alone unless a table says otherwise. The host has 31 GiB. IQ3_XXS is Swift's GSQ-RCO file
+(11.28 GiB of experts, all of them in VRAM and RAM); Q8_0 is Swift's file, whose experts do not fit
+into both.
 
-| run (load) | warm | 4K | 32K | 121K | decode | drive misses | tier GiB | streamed/routed | MemAvailable MiB |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| main, 1 (1.39) | 2.48 | 2.05 | 14.46 | 53.08 | 89.3, 98.2, 85.6, 71.4 | 1, 0, 30, 1634 | 5.34 | 0, 0 | 17395 |
-| branch, 1 (1.39) | 3.74 | 2.17 | 14.32 | 52.88 | 106.3, 77.6, 78.0, 110.8 | 1009, 0, 0, 0 | 11.85 | 6, 3 | 9392 |
-| branch, 2 (1.49) | 3.96 | 2.16 | 14.34 | 53.18 | 91.6, 84.2, 73.5, 104.5 | 1019, 0, 0, 0 | 11.85 | 6, 3 | 9318 |
-| main, 2 (1.48) | 4.04 | 2.21 | 14.51 | 60.08 | 86.5, 108.6, 74.5, 20.0 | 1049, 10, 12, 2330 | 4.46 | 0, 0 | 17133 |
+**The cause.** Every 64 steps the tier is held to the RAM slots that spare a step more per byte than
+the prompt cache's pages do. The pages' worth is their hits times the time to compute a page again,
+over the bytes of pages the cache has in RAM. In a replay those are one or two pages of 1.7 MB. When
+a side request found its page there, a byte of the cache looked worth more than any slot of an
+expert, and the tier gave all above its floor at once, for a cache that held 0.1 to 0.3 GiB and
+wanted no more. After 64 steps without a hit it wanted all of it again and locked a piece before
+every step (about 35 ms each).
 
-**RTX 4070 and 3060, `--devices 0,1 --ram 12G`** (both on every layer, VRAM for every expert
-each card owns):
+`tools/agent-replay.py`, 50 turns, IQ3_XXS at `--ram 17G`, one run each under `gpu.sh shared` (load
+12 to 31, so times across the rows say little; the pieces do not depend on it):
 
-| run (load) | warm | 4K | 32K | 121K | decode | drive misses | tier GiB | streamed/routed | MemAvailable MiB |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| main, 1 (1.15) | 3.52 | 2.77 | 27.89 | 74.94 | 114.0, 88.6, 91.5, 103.1 | 61, 25, 35, 21 | 0.49 | 0, 0 | 21689 |
-| branch, 1 (1.43) | 5.03 | 2.96 | 20.79 | 74.70 | 106.8, 92.3, 84.5, 101.7 | 1053, 3, 34, 422 | 10.52 | 14, 4 | 13646 |
-| branch, 2 (1.39) | 4.52 | 2.79 | 21.01 | 75.05 | 87.1, 95.9, 71.1, 102.1 | 1125, 3, 33, 465 | 10.52 | 14, 4 | 13516 |
-| main, 2 (1.40) | 4.80 | 3.25 | 21.11 | 75.09 | 50.0, 91.2, 61.7, 63.2 | 1564, 435, 1060, 2539 | 0.49 | 0, 0 | 21647 |
+| build (load) | pieces given at once | replies tok/s, by ten turns | experts from the drive | cache written |
+|---|---|---|---:|---:|
+| main | 22, 23, 1, 26 | 138, 130, 134, 103, 172 | 2183 | 0 |
+| main + #248 | 182 (11.0 GiB), 143, 151 | 75, 26, 36, 173, 243 | 9442 | 2.33 GiB |
+| main + the fix | none | 107, 125, 162, 146, 228 | 1173 | 0 |
 
-- **Time.** Within the spread of the runs on both setups: 4K 2.16-2.17 s against 2.05-2.21 s on
-  one card, 2.79-2.96 s against 2.77-3.25 s on two; 32K 14.32-14.34 s against 14.46-14.51 s and
-  20.79-21.01 s against 21.11-27.89 s; 121K 52.88-53.18 s against 53.08-60.08 s and 74.70-75.05 s
-  against 74.94-75.09 s. In the passes that streamed (6 of 9 on one card, 14 of 18 on two) a
-  layer of their rows computed 45-443 ms and the link took 1.1-70 ms for what VRAM lacked: these
-  prompts are bound by the layers' compute, not by the link, so bringing the experts ahead of
-  the router saves nothing measurable here. The measured upload of an expert the choice rests on ranged
-  from 7 us to 4.2 ms on one load (the store's uploads under the pass's own traffic): one pass
-  of 30338 rows routed on that.
-- **The drive** (#248). On one card the branch's tier holds 11.85 GiB, a copy of every expert,
-  where main's holds 4.46-5.34 GiB: the 121K prompt read no expert from the drive (main: 1634
-  and 2330 misses, 4.1 GB), and 32K none (main 12-30). The time did not change with it. On two
-  cards VRAM holds every expert a card owns, and the branch's tier of 10.52 GiB (main 0.49 GiB)
-  holds copies no loan has needed yet: the 121K prompt missed 422-465 experts on the drive against
-  21 and 2539 on main. That the loan of the stream's two halves (a whole layer each) sends more
-  out of VRAM is likely, not checked.
-- **The first prompt after the load** took 3.74-5.03 s on the branch against 2.48-4.80 s on main.
-  The branch read 1009-1125 experts from the drive in it every time (the larger tier's fill,
-  and a read-ahead into the tier's free slots that these runs had and that the review round took
-  out again: it reads only into empty slots, so it acts only while the tier fills after a load,
-  and these runs did not count it); main read 1-61 when it loaded first and 1049-1564 when it
-  loaded after the branch.
-- **Memory.** The branch's run kept at least 9.3 GiB available on one card (main 17.1 GiB) and
-  13.5 GiB on two (main 21.6 GiB): the tier's page-locked copies.
-- **Decode** after the prompts (16 tokens, so the spread is wide): 77.6-110.8 tok/s against
-  71.4-108.6 on one card, with one run of main at 20.0 after the 121K prompt; 71.1-106.8 against
-  50.0-114.0 on two. 256 tokens after the warm prompt and the 4K one on one card (one round, main
-  first, at loads 1.48 and 1.38; the second round was given up to free the build gate): main
-  117.1 and 121.2 tok/s, the branch 124.2 and 123.9. Decode is not slower.
-- **The replies** (their first 80 characters): the 32K and 121K ones are the same in all eight
-  runs. The 4K one takes one of three wordings, each in main's runs and the branch's; the warm
-  one one of four, three of them in main's runs (the branch's fourth differs from one of them
-  from its 75th character on). Main's own runs differ from each other in both (#457).
+With #248 the tier was 11.8 GiB instead of 4.3 to 5.2, so there was more to give, and that is the
+branch's regression: 49 to 108 tok/s from the 11th turn on against main's 134 to 136 at
+`--ram 21G` (exclusive holds), with the stream and without it. The cache's writes were the tier
+taking its room back.
 
-**After the fixes** (the passes planned without the stream's halves, 71916e46; a pass that
-streams keeps its lent width before its stream, cbb50cc8; a loan taken over serves a streaming
-pass only with its stream, fd8f7b47), one card at `--ram 21G`, two more rounds under `gpu.sh
-exclusive` against main (main, then cbb50cc8; fd8f7b47, then main):
+**The fix, on a file that fits into VRAM and RAM.** The same replay, IQ3_XXS at `--ram 17G`, main
+against main with the fix in the order A B B A, one job under `gpu.sh shared` (load 17 to 19 at the
+start of every run):
 
-| run (load) | warm | 4K | 32K | 121K | drive misses | tier GiB | streamed/routed | MemAvailable MiB |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| main, 3 (1.46) | 3.97 | 2.20 | 14.54 | 55.32 | 1027, 5, 16, 2319 | 4.46 | 0, 0 | 16860 |
-| cbb50cc8 (1.46) | 4.10 | 2.17 | 14.47 | 52.97 | 1007, 0, 0, 0 | 11.85 | 5, 6 | 9261 |
-| fd8f7b47 (1.43) | 3.87 | 2.14 | 14.38 | 52.83 | 1024, 0, 0, 0 | 11.85 | 6, 3 | 9161 |
-| main, 4 (1.35) | 3.66 | 2.17 | 14.46 | 54.71 | 990, 5, 31, 2377 | 4.46 | 0, 0 | 16812 |
+| build | wall s | prompts tok/s | first token s | replies tok/s | experts from the drive | pieces given |
+|---|---:|---:|---:|---:|---:|---:|
+| main | 156.4 | 569 | 2.6 | 74 | 23479 | 4 times |
+| fix | 102.0 | 874 | 1.7 | 146 | 1315 | never |
+| fix | 85.2 | 1018 | 1.5 | 170 | 1165 | never |
+| main | 163.2 | 527 | 2.8 | 88 | 13329 | 3 times |
 
-- The times are those of the runs above, within their spread; in these two rounds the 121K
-  prompt took 52.83-52.97 s against main's 54.71-55.32 s, with no expert read from the drive
-  against 2319 and 2377. At cbb50cc8 two passes of 30338 and 16844 rows routed on a loan taken
-  over from the pass before, where the stream did not fit beside their rows; at fd8f7b47 6 of 9
-  passes stream, as in the first runs. One pass took the stream on an upload measured at 0 us
-  (no upload since the one before).
-- The replies: the 32K one is the same in all four. The 121K one takes one of three wordings:
-  main's two runs here differ from each other (one is that of the eight runs above), cbb50cc8's
-  is main's second, fd8f7b47's a third. Main differs from itself at 121K as well (#457).
+**The owner's case: Q8_0 on the RTX 4070 alone.** `--ram 22G` left 3.16 GiB of the host's RAM
+available at the load, too near the 3 GiB it must keep, so the runs took 19G alone on the machine
+and 17G beside builds. `agent-replay.py` with 18 turns and a side request every 4 (so that the
+second one falls into the run), `agent-load.py` with 2 agents of 4 turns.
 
-**The stream against no stream** (the review round, 2026-12-22 23:21 to 2026-12-23 05:17, four
-holds under `gpu.sh exclusive`). The review asked for the stream's own effect: every run above had
-#248 and the stream together. Three release builds: the fix round's head 894b4d01 (`br`, the stream
-on `Streams::Measured`, its link measured at the load), the same with `Streams::Never` as the
-default (`never`: #248 alone; a scratch build, not committed) and origin/main fd6ac6c8 (`main`).
-The same model, `--context 131072`, greedy, 16 tokens after each prompt, the prompts above and a
-German one of 16057 tokens (four German manual pages, `man`, `lscpu`, `dmesg` and `flock`, asked
-for a summary in German; every reply answered in German). Each run waited up to 30 s for the
-1-minute load to fall below 1.5; the load at its start is noted. Runs that loaded from a cold page
-cache (the first of a hold, or one after a run that pinned 21 GiB) took 120 to 159 s to be ready
-instead of 15 to 34 s; their prompt times are those of the others.
+Alone on the machine (`gpu.sh exclusive`, two holds, in the order of the rows):
 
-The links, measured at the load and by the device's clock of each stream: an expert of 1.29 MiB
-takes 56 us to the RTX 4070 (24.1 GB/s) and 409 us to the RTX 3060 (3.3 GB/s, PCIe 3.0 x4); the
-passes' timed streams 61 us and 454 us.
+| run | build | turns/min | prompts tok/s | first token s | replies tok/s | read from the drive GiB | tier GiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| replay | main | 6.4 | 185 | 7.8 | 40.0 | 149 | 17.4-17.7 |
+| replay | fix | 7.2 | 202 | 7.2 | 39.0 | 144 | 17.4-17.7 |
+| replay | fix | 5.5 | 149 | 9.7 | 34.8 | 143 | 17.4-17.7 |
+| replay | main | 7.3 | 206 | 7.1 | 39.4 | 144 | 17.4-17.7 |
+| 2 agents | fix | 3.9 | 207 | 14.4 | 16.3 | 101 | 17.5-17.7 |
+| 2 agents | main | 4.5 | 237 | 12.6 | 17.6 | 102 | 17.5-17.7 |
 
-**RTX 4070 alone, `--ram 21G`**: prompt seconds, decode tok/s of the 16 tokens after the 4K, German,
-32K (and 121K) prompts, passes streamed/routed, the least MemAvailable:
+The two are the same here: no side request found its page in RAM (the drive had taken it before), so
+the tier kept its size on main too. The second run of each pair was the faster one, whichever build
+it was; in the fix's slow replay the drive gave a fifth of its rate for a minute.
 
-| run (load) | ready s | warm | 4K | German | 32K | 121K | decode after | streamed/routed | MiB |
-|---|---:|---:|---:|---:|---:|---:|---|---:|---:|
-| main, hold 1 (2.41) | 159.0 | 2.66 | 2.02 | 7.75 | 14.42 | 52.43 | 96.0, 81.3, 76.9, 77.0 | - | 17554 |
-| never, hold 1 (1.82) | 16.3 | 4.11 | 2.20 | 8.05 | 14.49 | 53.25 | 93.4, 82.8, 75.1, 97.2 | - | 9482 |
-| br, hold 1 (1.39) | 17.5 | 3.97 | 2.11 | 7.87 | 14.59 | 53.23 | 73.3, 65.2, 66.2, 98.6 | 8/2 | 9474 |
-| br, hold 2 (3.60) * | 21.8 | 5.04 | 2.81 | 9.66 | 16.93 | | 77.2, 62.0, 65.7 | 4/2 | 12406 |
-| never, hold 2 (1.70) | 16.9 | 3.81 | 2.16 | 7.89 | 14.51 | | 96.5, 80.4, 76.9 | - | 12135 |
-| main, hold 2 (1.42) | 15.3 | 4.00 | 2.16 | 7.69 | 14.36 | | 96.0, 80.1, 72.5 | - | 19770 |
-| never, hold 3 (4.00) | 16.6 | 3.81 | 2.16 | 7.91 | 14.68 | | 98.8, 81.7, 76.4 | - | 12178 |
-| br, hold 3 (1.75) | 15.2 | 3.96 | 2.11 | 7.78 | 14.38 | | 75.7, 63.9, 66.4 | 4/2 | 12109 |
+Beside other lanes' builds (`gpu.sh shared`, load 4 to 46, so the times across the rows say little),
+`--ram 17G`:
 
-\* This load took the other plan of the near pages (K and V of the first 732 pages near, 7.73 GiB
-for expert slots, against 256 to 281 pages and 8.16 to 8.31 GiB in every other run): its prompts
-are not comparable. Hold 3 loaded until the plan had at most 500 pages near.
+| run | build | a page found in RAM after s | the tier after it GiB | experts from the drive | read from the drive GiB | wall s |
+|---|---|---|---|---:|---:|---:|
+| 30 turns, side request every 10 | main | 140, 294 | 15.5, then 1.8 from 424 s | 49896 | 350 | 501 |
+| 22 turns, every 4 | main | 52, 136, 239, 345, 480 | 1.8 from 89 s, 1.8 to 10.0 after | 93524 | 498 | 539 |
+| 18 turns, every 4 | main | 79, 167, 279, 338 | 1.8 from 144 s, 15.4 again at 338 s | 43458 | 304 | 367 |
+| 18 turns, every 4 | fix | 92, 176, 236 | 15.4 to 15.7 throughout | 22717 | 208 | 381 |
 
-**RTX 3060 alone, `--ram 21G`**:
+Main gave 13.4 to 13.8 GiB at one step in every one of these runs. In the second of them a turn's
+prompt took 8 to 12 s before that and 19 to 33 s after it, and its replies fell from 11 to 43 tok/s
+to 3 to 12. An 18-turn run of the fix before the last row was stopped at turn 9, as the builds left
+less than 3 GiB of RAM; its tier held. With 2 agents the two builds did 3.15 (main, load 23 to 17)
+and 3.43 (fix, load 16 to 10) turns a minute; no page was found in RAM there.
 
-| run (load) | ready s | warm | 4K | German | 32K | decode after | streamed/routed | MiB |
-|---|---:|---:|---:|---:|---:|---|---:|---:|
-| never, hold 1 (1.23) | 139.3 | 5.01 | 4.11 | 15.40 | 30.99 | 44.6, 31.5, 28.9 | - | 10875 |
-| br, hold 1 (2.21) | 20.1 | 5.54 | 4.00 | 14.60 | 31.03 | 24.6, 16.8, 17.7 | 4/2 | 10537 |
-| br, hold 2 (1.48) | 20.0 | 5.54 | 4.00 | 15.31 | 31.18 | 22.4, 17.0, 19.3 | 4/2 | 10592 |
-| never, hold 2 (1.45) | 20.9 | 5.65 | 4.10 | 14.98 | 31.30 | 46.7, 31.1, 27.1 | - | 10612 |
+**The stream (#304), taken out.** Its case was agent turns on a file larger than VRAM and RAM. There
+it never ran: over 12 turns of Q8_0 at `--ram 17G` 0 of 21 passes streamed. A turn's new part is a
+few hundred to two thousand rows, too few to measure a layer's compute, and the 200 experts of
+3.2 MiB a layer lacks take the link 28 ms where such a pass computes a layer in 12 to 20. Those
+turns wait for the drive, about 11 GiB each. Cold prompts on IQ3_XXS took the same time with the
+stream and without it (`--ram 21G`, seconds, exclusive holds, loads 1.2 to 4.0):
 
-**The agent replay** (`tools/agent-replay.py`, 50 turns of 48 tokens with a side request every 10,
-its sources fixed at the fix round's head, a fresh `--cache` directory each run; on the 4070 alone at
-`--ram 21G`): the prompts' and the replies' seconds over the 50 turns (the server's), the turns'
-wall seconds; the new tokens over the prompt seconds; the decode rate (the tokens the server's
-lines count over the replies' seconds) of the first ten turns and of the rest; what the prompt
-cache wrote to the drive. About 1.91 million prompt tokens a run, 1.83 million of them from the
-cache: 75037 new tokens, about 1500 a turn.
+| card | build | 4K | 16K | 32K | 121K |
+|---|---|---:|---:|---:|---:|
+| RTX 4070 | stream | 2.11 | 7.78-7.87 | 14.38-14.59 | 53.23 |
+| | no stream | 2.16-2.20 | 7.89-8.05 | 14.49-14.68 | 53.25 |
+| | main | 2.02-2.16 | 7.69-7.75 | 14.36-14.42 | 52.43 |
+| RTX 3060 | stream | 4.00 | 14.60-15.31 | 31.03-31.18 | |
+| | no stream | 4.10-4.11 | 14.98-15.40 | 30.99-31.30 | |
 
-| run (load) | ready s | prompt s | reply s | wall s | new tok/s | decode tok/s, turns 1-10 / 11-50 | streamed/routed | GiB written |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| br, hold 2 (2.41) | 127.8 | 51.02 | 11.92 | 63.21 | 1471 | 174 / 108 | 16/47 | 2.15 |
-| never, hold 2 (2.86) | 24.1 | 75.33 | 27.52 | 103.28 | 996 | 179 / 49 | - | 2.72 |
-| never, hold 3 (1.69) | 33.5 | 104.86 | 13.49 | 118.65 | 716 | | - | |
-| br, hold 3 (4.23) | 19.2 | 65.18 | 11.83 | 77.34 | 1151 | | 17/37 | |
-| br, hold 3 (1.80) | 19.1 | 65.26 | 15.89 | 81.44 | 1150 | 155 / 84 | 17/37 | 1.84 |
-| never, hold 3 (1.76) | 18.6 | 74.23 | 19.10 | 93.84 | 1011 | 152 / 76 | - | 1.90 |
-| main, hold 4 (2.39) | 18.0 | 75.34 | 9.75 | 85.31 | 996 | 154 / 136 | - | 0 |
-| br, hold 4 (2.62) | 18.6 | 72.39 | 21.05 | 93.87 | 1037 | 169 / 77 | 17/37 | 1.65 |
-| br, hold 4 (2.23) | 19.2 | 67.12 | 14.63 | 82.05 | 1118 | 161 / 82 | 17/37 | 2.79 |
-| main, hold 4 (2.33) | 17.4 | 73.45 | 9.59 | 84.39 | 1022 | 175 / 134 | - | 0 |
+A layer of these passes computes for 45 to 443 ms, and what it lacks takes the link 1 to 70 ms. The
+16 tokens after such a prompt were 13 to 23 % slower on the RTX 4070 and ran at half to two thirds of
+their rate on the RTX 3060, because the stream's two halves (660 MiB) sent more experts out of VRAM.
 
-(Hold 3's first runs lack the columns their turn files give: its second runs had the same names
-and wrote over them.)
+One result spoke for it: in the 50-turn replay on IQ3_XXS at `--ram 21G` the branch read an agent's
+new tokens at 1037 to 1471 a second with the stream (five runs) and at 716 to 1011 without it
+(three), main at 996 and 1022. All of these had the tier's collapse, the branch's larger than
+main's. The stream was not measured on that file with the tier fixed.
 
-- **Long prompts.** With the stream and without it the prompts take the same time on both cards,
-  within the spread of the runs: 4K 2.11 s against 2.16-2.20 s, German 7.78-7.87 against
-  7.89-8.05, 32K 14.38-14.59 against 14.49-14.68, 121K 53.23 against 53.25 on the 4070; 4.00
-  against 4.10-4.11, 14.60-15.31 against 14.98-15.40, 31.03-31.18 against 30.99-31.30 on the
-  3060, where the link is seven times slower and still carries what a layer lacks (130 to 155
-  experts, 8 to 62 ms) in a fraction of what a layer of these passes computes (173 to 354 ms).
-  Main takes the same times as the branch without the stream (#248 alone).
-- **Agent turns, the prompts.** A turn's prompt reads faster with the stream: 1037 to 1471 new
-  tokens a second in five runs, against 716 to 1011 without it and 996 and 1022 on main. A turn's
-  pass of about 1500 rows computes a layer in milliseconds, so what its router waits for is a
-  large part of it, and the stream brings that during the layer before.
-- **Agent turns, the replies: slower on the branch, with the stream and without it.** From the
-  11th turn on (about 16K tokens of context) the branch decodes 76 to 108 tokens a second with
-  the stream and 49 to 76 without it, against 134 and 136 on main; the first ten turns decode
-  at 152 to 179 on all three. The branch's prompt cache wrote 1.65 to 2.79 GiB to the drive from
-  turn 39 on, main's nothing, but the replies were slower from turn 11. The decode after a single
-  long prompt (the tables above) is not slower without the stream, so this is in the turns over
-  the cache, and it comes from what #248 (or the rest of the branch outside the stream) changes:
-  its cause is not found. With the faster prompts and the slower replies, the replay's wall time
-  is about main's with the stream (63.2 to 93.9 s, 79.6 in the mean, against 84.4 and 85.3) and
-  above it without (93.8 to 118.7 s). Against the branch without the stream, the stream won all
-  three pairs (63.2 against 103.3 s, 77.3 and 81.4 against 118.7 and 93.8 s).
-- **The decode after a long prompt that streamed** is slower for its first tokens: 16 tokens at
-  73-76, 64-65 and 66 tok/s after the 4K, German and 32K prompts on the 4070 (the runs on one
-  plan), against 93-99, 80-83 and 75-77 without the stream (main 96, 80-81, 73-77); on the 3060 22-25, 17 and 18-19
-  against 45-47, 31-32 and 27-29. A streaming pass's loan holds the two halves beside its rows
-  (2 x 256 x 1.29 MiB, 660 MiB on this file): during the prompts VRAM held 440 to 700 experts fewer
-  than without the stream (the least of the store's samples in hold 1), and the first steps after it
-  miss what the loan sent out until it is back. After the 121K prompt, whose reply came later,
-  it was 98.6 against 97.2. The first second of a reply after a cold long prompt pays for it;
-  an agent turn does not (its replies were not slower).
-- **VRAM.** The halves are lent with the pass and go back with it: decode keeps every slot it had.
-  While a streaming pass runs, they take 2 x 256 slots of the expert slots per device beside the
-  pass's rows (660 MiB on the IQ3_XXS file, 7.9 % of the 8.1 to 8.2 GiB of expert slots on either
-  card). The loan of a pass that routes is the same without them.
-- **Load and unload.** Ready after 15.2-17.5 s (br), 16.3-18.6 s (never) and 15.3 s (main) from a
-  warm page cache on one card, 17.4-24.1 s for the replay's server (a `--cache` directory), 40.2 s
-  (main) and 41.4 s (br) on both cards at `--ram 12G` from a warm page cache: the same. The probe of the link adds 12 copies of an expert per device that may stream to the
-  load (0.7 ms on the 4070, 4.9 ms on the 3060, beside 15.5 MiB of page-locked memory for them
-  for that moment). Unloads took 0.7-1.0 s; a replay's server, with its prompt cache to
-  end, took 30.3 and 33.2 s on main and 2.2 to 24.9 s on the branch.
-- **The replies** to the German prompt are German in every run ("Der Text umfasst vier
-  Handbuchseiten (Manpages) ..."), in six wordings; the most common ("... aus Linux-Systemen")
-  came from all three builds. The 32K reply takes six wordings too, its most common from all
-  three builds: near ties that go either way (#457).
+**A RAM copy of every expert (#248), taken out.** The replay above at IQ3_XXS, `--ram 17G`, one job
+under `gpu.sh shared` in the order of the rows:
+
+| build (load) | wall s | replies tok/s | experts from the drive | tier GiB | cache written | least MemAvailable |
+|---|---:|---:|---:|---:|---:|---:|
+| fix + #248 (8) | 143.8 | 106 | 1085 | 11.8 | 2.2 GiB | 4.6 GiB |
+| fix (24) | 146.5 | 120 | 1216 | 4.2 | 0 | 9.5 GiB |
+| fix (34) | 138.3 | 106 | 1460 | 5.2 | 0 | 7.9 GiB |
+| fix + #248 (17), stopped at turn 45 | over 180 | 50 | 1139 | 11.8 | | |
+
+Turns gain nothing from the copies, and they take the prompt cache's room. On a file larger than
+RAM they have no room at all. Only cold prompts of 121K tokens read less: none of their experts came
+from the drive, where main read 1634 to 2377, in 52.8 to 53.2 s against 53.1 to 60.1.
 
 ## The routed experts' sums in fixed point, and the plan from start to start (2026-12-22, branch `fix/determinism`, #363)
 
