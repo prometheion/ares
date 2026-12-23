@@ -1146,6 +1146,18 @@ What these runs changed in the way it is measured:
   drafts from then on, with the block still open. A drive under load decides more there than the
   drafters do.
 
+**On Vulkan and beside another model** (2026-12-24, 23bb742b, beside builds, load 4 to 21), first
+loads without `--drafters` on the RTX 4070:
+
+| Model | Setup | Measured, tok/s | Drafts | First load | A later load |
+| --- | --- | --- | --- | ---: | ---: |
+| Muse Glimmer UD-IQ2_XXS | Vulkan, one sequence, `--context 4096` | dflash (Q2, Q4 does not fit) 144.0; none 34.0 | dflash | 77 s | 17 s |
+| 35B IQ3_XXS | Vulkan, `--ram 8G`, 65 536 tokens | mtp 45.3 cold, 80.7 again; none 52.8, 40.7 | mtp | 318 s | 20 s |
+| 35B IQ3_XXS | CUDA, a server's `--ram 8G`, the 0.8B loaded on the RTX 3060 | mtp 87.8, 76.7; none 101.5 | none | 332 s | 17 s beside it, 15 s alone |
+
+The last one was loaded three times more, beside the small model and alone, so with another rest
+of the server's RAM: it measured once.
+
 Not seen by the measurement: its prompt has 2000 tokens at the most. Flash-Next reads a prompt of 12 000
 tokens at less than half the speed with a DFlash2 drafter (274 against 646), since such a prompt is not
 read layer by layer then; Muse Glimmer reads one 8 % slower.
