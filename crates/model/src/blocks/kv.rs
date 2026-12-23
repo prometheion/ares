@@ -361,6 +361,9 @@ impl<B: Gpu> Group<B> {
         own_table: bool,
         tree_rows: u32,
     ) -> Result<Self, ModelError> {
+        // Without layers in the pages (all of them in rings, or none on this device) there is
+        // nothing to keep exact.
+        let slots = if layers.is_empty() { 0 } else { slots };
         let forms =
             (slots > 0).then(|| Forms::new(slots, pages, newest_cells(formats.0, formats.1)));
         let (forms, rings) = (forms, None);
