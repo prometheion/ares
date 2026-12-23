@@ -91,12 +91,6 @@ impl Pace {
         waiting >= before && self.short(now)
     }
 
-    /// Whether the drive is behind or was within [`CALM_MOST`].
-    pub fn slow(&mut self, now: Instant) -> bool {
-        self.behind(now)
-            || self.kept_up.is_some_and(|at| now.saturating_duration_since(at) < CALM_MOST)
-    }
-
     /// Whether the drive is behind.
     pub fn behind(&mut self, now: Instant) -> bool {
         let Some(last) = self.behind else { return false };
@@ -146,13 +140,11 @@ mod tests {
         assert!(pace.behind(start + ms(49_000)));
         assert!(!pace.behind(start + ms(50_000)));
         // Behind again at once: twice as long, and no news.
-        assert!(pace.slow(start + ms(51_000)));
         assert!(!pace.short(start + ms(51_000)));
         assert!(pace.behind(start + ms(51_000 + 59_000)));
         assert!(!pace.behind(start + ms(51_000 + 60_000)));
         // Long after that it is news again, and the calm is short.
         let later = start + ms(3_600_000);
-        assert!(!pace.slow(later));
         assert!(pace.short(later));
         assert!(!pace.behind(later + CALM));
     }

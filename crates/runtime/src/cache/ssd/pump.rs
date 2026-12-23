@@ -1,5 +1,5 @@
 //! The cache's side of the level on SSD: the pump's rounds that bring runs
-//! back from the drive and write what leaves RAM, and the drain at the end.
+//! back from the drive and write what leaves RAM.
 
 use super::*;
 use ares_core::units::Bytes;
@@ -32,7 +32,7 @@ impl Cache {
     /// drain writes everything.
     pub(crate) fn hold_writes(&mut self, hold: bool) {
         if let Some(ssd) = &self.ssd {
-            ssd.hold(hold && !self.draining);
+            ssd.hold(hold && self.draining.is_none());
         }
     }
 
@@ -65,7 +65,7 @@ impl Cache {
         notes: &mut Vec<Note>,
         out: &StateOut,
     ) -> Option<Vec<TransitPart>> {
-        if !self.draining && self.ssd.as_mut()?.behind() && self.spares(out) {
+        if self.draining.is_none() && self.ssd.as_mut()?.behind() && self.spares(out) {
             return None;
         }
         loop {
@@ -76,7 +76,7 @@ impl Cache {
                 self.carry_out(pool, exec, std::mem::take(batch), std::mem::take(notes));
                 continue;
             }
-            if out.keep && !self.draining {
+            if out.keep && self.draining.is_none() {
                 return None;
             }
             // The writer gives buffers back only when it writes: the
@@ -88,12 +88,12 @@ impl Cache {
             if ssd.holding() {
                 ssd.hold(false);
             }
-            let wait = !self.yielding && (self.draining || !ssd.behind());
+            let wait = !self.yielding && (self.draining.is_some() || !ssd.behind());
             if wait {
                 match self.wait_for_writer(Some(Kind::State)) {
                     Wait::Done => continue,
                     Wait::Idle => return None,
-                    Wait::Late if self.draining => return None,
+                    Wait::Late if self.draining.is_some() => return None,
                     Wait::Late => self.ssd.as_mut()?.short(),
                 }
             }
@@ -172,7 +172,7 @@ impl Cache {
     /// because the drive does not keep up.
     fn state_lost(&mut self, hash: ChainHash, behind: bool) {
         // Nothing is tried again once the engine ends.
-        let stays = self.not_on_its_way(hash) && !self.draining;
+        let stays = self.not_on_its_way(hash) && self.draining.is_none();
         if let Some(ssd) = &mut self.ssd
             && !stays
         {
@@ -191,7 +191,8 @@ impl Cache {
 
     /// Waits for the writer to finish a record, which gives its buffer back:
     /// within what the budget of the step loop has left ([`pace`]) while the
-    /// engine runs, as long as the drive takes when it ends. Not when the writer
+    /// engine runs, and until the stop's time is over when it ends
+    /// ([`Cache::drain`]). Not when the writer
     /// has none of the `kind` that is wanted. This is the one place where the
     /// step loop waits for the drive.
     pub(in crate::cache) fn wait_for_writer(&mut self, kind: Option<Kind>) -> Wait {
@@ -202,12 +203,15 @@ impl Cache {
         }
         let done = ssd.from_writer.try_recv().ok().or_else(|| {
             let begun = Instant::now();
-            let most = if draining { DRAIN_LIMIT } else { ssd.pace.left(begun) };
+            let most = match draining {
+                Some(end) => end.saturating_duration_since(begun),
+                None => ssd.pace.left(begun),
+            };
             if most.is_zero() {
                 return None;
             }
             let done = ssd.from_writer.recv_timeout(most).ok();
-            if !draining {
+            if draining.is_none() {
                 let spent = begun.elapsed();
                 ssd.pace.waited(spent);
                 ssd.counters.waited_ns += spent.as_nanos() as u64;
@@ -866,192 +870,6 @@ impl Cache {
             }
             _ => self.recycle(parts, false),
         }
-    }
-
-    /// Writes everything worth writing that the drive does not have, when
-    /// the engine ends: the checkpoints first (a few large records, which
-    /// pass through a few buffers), then the pages, what only RAM holds the
-    /// coldest first, then the pages of the devices. Waits for the writer,
-    /// at most for [`DRAIN_LIMIT`], and stops the threads.
-    pub(crate) fn drain(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) {
-        self.release_landed(pool);
-        self.settle_leaving(pool, exec);
-        let Some(ssd) = &mut self.ssd else { return };
-        // Runs that come back are for requests that are gone. A checkpoint one of
-        // them took back from the writer goes there again.
-        let mut taken_back = Vec::new();
-        for job in &mut ssd.jobs {
-            job.failed = true;
-            taken_back.extend(job.state_parts.take().map(|parts| (job.unwritten(), parts)));
-        }
-        self.draining = true;
-        ssd.hold(false);
-        for (unwritten, parts) in taken_back {
-            self.let_go(unwritten, parts, false);
-        }
-        if self.ssd.as_ref().and_then(Ssd::parked).is_some_and(|parked| parked.due) {
-            self.write_parked();
-        }
-        let begun = Instant::now();
-        let order = self.in_ram.as_ref().map_or_else(Vec::new, |ram| ram.in_order());
-        let cards = self.index.cached_pages();
-        let left_behind = self.left_behind();
-        // Checkpoints: of RAM, and of the devices' pages, as far as they are
-        // due at the stop ([`Cache::stop_out`]). One whose save waits for a
-        // record is not in its place yet and is not written; the conductor
-        // runs the saves that wait (a request's end state) in a record of
-        // their own before the drain (#81), so none waits here. A drive that
-        // did not keep up lately is spared those whose conversation resumes
-        // from a deeper one ([`Cache::spared`]): the stop would wait for
-        // gigabytes of them, and the pages, which come after them, would miss
-        // [`DRAIN_LIMIT`] (#482).
-        let tails = self.index.cached_tails();
-        let mut spared = HashSet::new();
-        if self.ssd.as_mut().is_some_and(Ssd::slow) {
-            let on_cards = cards.iter().filter(|page| page.checkpoint.is_some());
-            let on_cards = on_cards.map(|page| page.hash).chain(tails.iter().map(|tail| tail.hash));
-            for hash in order.iter().copied().chain(on_cards) {
-                if self.holds_checkpoint(hash) && self.spared(hash) {
-                    spared.insert(hash);
-                }
-            }
-        }
-        let saved = |cache: &Self, place: u32| !cache.saves.iter().any(|copy| copy.place == place);
-        for hash in &order {
-            let entry = self.in_ram.as_ref().and_then(|ram| ram.get(*hash));
-            // Also one whose page is with the writer, as many are on a slow drive.
-            let held = entry.and_then(|entry| entry.checkpoint);
-            let due = held.filter(|h| h.at_stop && !h.stored && saved(self, h.place));
-            if due.is_some() && spared.contains(hash) {
-                self.state_lost(*hash, true);
-            } else if due.is_some() {
-                self.clean(Item::Checkpoint, *hash);
-                self.settle_leaving(pool, exec);
-            }
-        }
-        for page in &cards {
-            if let Some(id) = page.checkpoint
-                && !left_behind.contains(&page.hash)
-                && saved(self, id.0 as u32)
-                && let Some(mut out) =
-                    self.stop_out(id.0 as u32, page.hash, page.parent, page.depth)
-            {
-                if spared.contains(&page.hash) {
-                    self.state_lost(page.hash, true);
-                    continue;
-                }
-                out.keep = true;
-                self.ssd.as_mut().expect("checked above").queue(Kind::State, page.hash);
-                self.states_out.push(out);
-                self.settle_leaving(pool, exec);
-            }
-        }
-        // And the states at the ends of the devices' tails (an anchor at the
-        // end of a message, a request's end), one deeper than their pages.
-        let min_cells = self.ssd.as_ref().map_or(0, |ssd| ssd.min_cells());
-        for tail in &tails {
-            // A tail of a text shorter than the level's least, counted by its
-            // cells and not by its page's number (a request's end state, which
-            // reaches the drive since #81, of a short conversation).
-            let cells = u64::from(tail.depth) * u64::from(self.cells_per_page);
-            if cells + tail.tokens.len() as u64 <= min_cells.saturating_sub(1) {
-                continue;
-            }
-            let place = tail.checkpoint.0 as u32;
-            if !saved(self, place) {
-                if let Some(ssd) = &mut self.ssd {
-                    ssd.counters.states_skipped += 1;
-                }
-                continue;
-            }
-            if let Some(mut out) = self.stop_out(place, tail.hash, tail.prior, tail.depth + 1) {
-                if spared.contains(&tail.hash) {
-                    self.state_lost(tail.hash, true);
-                    continue;
-                }
-                out.keep = true;
-                self.ssd.as_mut().expect("checked above").queue(Kind::State, tail.hash);
-                self.states_out.push(out);
-                self.settle_leaving(pool, exec);
-            }
-        }
-        // Pages: what only RAM holds, from its buffers.
-        for hash in &order {
-            let due = self.in_ram.as_ref().and_then(|ram| ram.get(*hash)).is_some_and(|entry| {
-                entry.worth && !entry.stored && entry.writes_whole() && entry.parts.is_some()
-            });
-            if due {
-                self.clean(Item::Page, *hash);
-            }
-        }
-        // And the devices' pages, through buffers of RAM, a batch at a time.
-        let (mut batch, mut notes) = (Vec::new(), Vec::new());
-        for page in &cards {
-            let worth = self.worth.contains(&page.hash) || self.deep(page.depth);
-            let ssd = self.ssd.as_ref().expect("checked above");
-            let in_ram = self.in_ram.as_ref().is_some_and(|ram| ram.get(page.hash).is_some());
-            if !worth || in_ram || ssd.has_or_queued(Kind::Page, page.hash) {
-                continue;
-            }
-            let room = self.page_room(pool, exec, &mut batch, &mut notes, Some(0));
-            let Some(parts) = room else { break };
-            self.ssd.as_mut().expect("checked above").queue(Kind::Page, page.hash);
-            batch.push(Transfer {
-                kind: TransferKind::PageOut,
-                object: page.page.0,
-                keep_form: false,
-                tail: false,
-                parts,
-                ok: false,
-            });
-            notes.push(Note::CardsOut { hash: page.hash, parent: page.parent, depth: page.depth });
-            if batch.len() as u64 >= RESERVE {
-                self.carry_out(pool, exec, std::mem::take(&mut batch), std::mem::take(&mut notes));
-            }
-            if begun.elapsed() > DRAIN_LIMIT {
-                break;
-            }
-        }
-        // And the devices' tails whose states went to the drive.
-        for tail in &tails {
-            let ssd = self.ssd.as_ref().expect("checked above");
-            let in_ram = self.in_ram.as_ref().is_some_and(|ram| ram.get(tail.hash).is_some());
-            let stated = ssd.has_or_queued(Kind::State, tail.hash);
-            if !stated || in_ram || ssd.has_or_queued(Kind::Page, tail.hash) {
-                continue;
-            }
-            let room = self.page_room(pool, exec, &mut batch, &mut notes, Some(0));
-            let Some(parts) = room else { break };
-            self.ssd.as_mut().expect("checked above").queue(Kind::Page, tail.hash);
-            batch.push(Transfer {
-                kind: TransferKind::PageOut,
-                object: tail.page.0,
-                keep_form: false,
-                tail: false,
-                parts,
-                ok: false,
-            });
-            let depth = tail.depth + 1;
-            notes.push(Note::CardsOut { hash: tail.hash, parent: tail.prior, depth });
-            if batch.len() as u64 >= RESERVE {
-                self.carry_out(pool, exec, std::mem::take(&mut batch), std::mem::take(&mut notes));
-            }
-            if begun.elapsed() > DRAIN_LIMIT {
-                break;
-            }
-        }
-        self.carry_out(pool, exec, batch, notes);
-        // The writer finishes what it has.
-        while self.ssd.as_ref().is_some_and(|ssd| ssd.writing > 0) && begun.elapsed() < DRAIN_LIMIT
-        {
-            self.wait_for_writer(None);
-        }
-        let Some(ssd) = &mut self.ssd else { return };
-        for job in &mut ssd.jobs {
-            std::mem::take(&mut job.held).release(pool);
-        }
-        ssd.jobs.clear();
-        ssd.close();
     }
 }
 

@@ -62,6 +62,19 @@ pub(super) struct Follows {
     after: HashMap<ChainHash, Vec<ChainHash>>,
 }
 
+impl TakenBy {
+    /// The checkpoints that are remembered, also those no level holds any more.
+    pub fn names(&self) -> impl Iterator<Item = ChainHash> + '_ {
+        self.of.keys().copied()
+    }
+
+    /// The request whose checkpoint `hash` is, and whether it is the state at that
+    /// request's end.
+    pub fn request(&self, hash: ChainHash) -> Option<(Owner, bool)> {
+        self.of.get(&hash).map(|taken| (taken.by, taken.end))
+    }
+}
+
 impl Cache {
     /// The request `owner` takes the checkpoint `hash`, or finds it where it
     /// would have taken one.
@@ -200,7 +213,7 @@ impl Cache {
     /// The page before the tail `hash`, its tokens and the pages that begin
     /// with them, as far as they are known: not of a page, nor of a tail that an
     /// engine before this one wrote.
-    fn tail_text(&self, hash: ChainHash) -> Option<(ChainHash, &[u64], &[ChainHash])> {
+    pub(super) fn tail_text(&self, hash: ChainHash) -> Option<(ChainHash, &[u64], &[ChainHash])> {
         self.index.tail_text(hash).or_else(|| {
             let text = self.taken_by.of.get(&hash)?.text.as_ref()?;
             Some((text.prior, &text.tokens, &text.extended_by))

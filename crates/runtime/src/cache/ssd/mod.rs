@@ -83,7 +83,7 @@
 //! computes from there), a full drive gives up old segments, and a directory
 //! that is gone is made again. None of it reaches a request.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -106,6 +106,7 @@ mod day;
 mod pace;
 mod pump;
 mod queue;
+mod stop;
 
 /// The longest tail under `prior` with the state at its end that `rest`
 /// starts with, of `store`, of those `wanted` takes: its name and its cells.
@@ -150,8 +151,8 @@ const READ_AHEAD: usize = RESERVE as usize / 2;
 /// without it: the engine before this one may hold it a moment longer, and a
 /// process forked from this one holds its lock until it runs its program.
 const LOCKED_PATIENCE: Duration = Duration::from_secs(1);
-/// How long an engine that ends waits for the writer at most.
-const DRAIN_LIMIT: Duration = Duration::from_secs(120);
+/// [`SsdConfig::stop_limit`] unless the config says another.
+const STOP_LIMIT: Duration = Duration::from_secs(120);
 
 /// Where the level on SSD lies and how large it may get.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,6 +175,9 @@ pub struct SsdConfig {
     /// rarely; the tests of the level, which count what was written, give it a time that a
     /// loaded machine does not exhaust.
     pub patience: Duration,
+    /// How long the drive has at most to take what an engine that ends still holds
+    /// ([`SsdConfig::new`]: two minutes). What a next start needs goes first.
+    pub stop_limit: Duration,
     /// The most bytes the level writes in a day (any 24 hours), `--cache-write-budget`:
     /// once they are written, it keeps only what RAM holds until the oldest of them is a day
     /// old, and reads on as before. `None`: no limit.
@@ -251,6 +255,7 @@ impl SsdConfig {
             segment_bytes: ares_store::Config::default().segment_bytes,
             min_cells: 2048,
             patience: PATIENCE,
+            stop_limit: STOP_LIMIT,
             write_budget: None,
             log: None,
             before_write: None,
@@ -637,6 +642,8 @@ pub(crate) struct Ssd {
     min_cells: u64,
     /// How long the loop may wait for the writer, and whether that keeps up.
     pace: Pace,
+    /// How long the drive has when the engine ends ([`SsdConfig::stop_limit`]).
+    stop_limit: Duration,
     /// The model resumes only from a checkpoint.
     recurrent: bool,
     pub(super) free_states: Vec<Vec<TransitPart>>,
@@ -831,6 +838,7 @@ impl Ssd {
             durable: durable.clone(),
             min_cells: u64::from(config.min_cells),
             pace: Pace::new(config.patience, Instant::now()),
+            stop_limit: config.stop_limit,
             recurrent,
             free_states: Vec::new(),
             made_states: 0,
@@ -866,11 +874,6 @@ impl Ssd {
     /// Whether the drive does not keep up with what the cache gives it.
     pub(super) fn behind(&mut self) -> bool {
         self.pace.behind(Instant::now())
-    }
-
-    /// Whether the drive is behind or was a short while ago.
-    pub(super) fn slow(&mut self) -> bool {
-        self.pace.slow(Instant::now())
     }
 
     /// Something that must leave RAM finds every buffer with the writer, and
@@ -1243,7 +1246,7 @@ impl Ssd {
     /// Whether the checkpoint `hash` comes back alone already or lies in a
     /// buffer ([`Ssd::keeps`]): the drive need not have it, since the writer may
     /// have given it back ([`Cache::await_states`]).
-    fn at_hand(&self, hash: ChainHash) -> bool {
+    pub(super) fn at_hand(&self, hash: ChainHash) -> bool {
         self.keeps(hash) || self.coming_alone(hash).is_some()
     }
 

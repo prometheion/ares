@@ -1079,6 +1079,13 @@ impl PageStore {
         children.into_iter().flatten().map(|hash| ChainHash::from_bytes(*hash))
     }
 
+    /// Where the page or tail `hash` lies in its text, if it is stored: the page it follows and
+    /// its number.
+    pub fn follows(&self, hash: ChainHash) -> Option<(ChainHash, u32)> {
+        let location = self.index_of(Kind::Page).get(&hash.to_bytes())?;
+        Some((ChainHash::from_bytes(location.parent), location.depth))
+    }
+
     /// What is stored under `hash`, without reading it or counting as a use.
     #[cfg(test)]
     pub(crate) fn stat(&self, kind: Kind, hash: ChainHash) -> Option<Stored> {

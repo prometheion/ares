@@ -244,7 +244,8 @@ issue with pauses of 41 and 24 s has gaps of the same shape. The log has a threa
 own writes were held at 70 MB/s with a cgroup limit (`systemd-run --user --scope -p
 IOWriteBandwidthMax=...`, measured with `dd`: 71.6 MB/s). A B A B on the quiet machine (exclusive
 locks, load 2 to 4 at the start of each run), both with `--cache`, 2026-12-23, English, code and
-tools:
+tools. "Before" is the code the change was first written on: `main` of 2026-12-22 with a change to
+the prompt cache that was not merged. The runs against `main` itself follow below.
 
 | | turns a minute | tokens/s | first token, median (worst) | written while serving | waited | both cards idle | stop |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -282,13 +283,14 @@ and was answered in 1.9 to 2.1 s: all but 23 tokens where the turn kept the last
 15193, 15145 of 15168), and all but 35 where the client had left that reply out (14876 of 14911,
 15192 of 15227), which resumes from the anchor of the last turn and not from its end.
 
-**A second start that finds nothing.** The same on `main`'s newer base, twice (2026-12-23, load 12 and
-44 at the start): the drive never counted as behind, the first start wrote 9 and 7 checkpoints while
-serving, and the stop had about 50 to write. They come before the pages and took the 120 s that a
-stop has at most (`DRAIN_LIMIT`): the store held 55 and 59 pages of more than 500, and all four next
-turns were computed anew (0 of 14.8K to 15.5K tokens from the cache, 13.3 to 14.1 s each). `main`
-without the change found everything in the same run (15188 of 15211, 14848 of 14876, 15483 of 15506,
-14749 of 14784): its steps had waited for the drive, so that 50 checkpoints were written before the
-stop, which took 65 s. So far the stop spares a drive only when it was behind while serving.
-The change on its first base found everything once more under the same conditions, because the drive
-was called behind 2.6 s before the stop: whether a restart finds anything hangs on that moment.
+**A second start that found nothing.** The same after the change came onto `main`, twice
+(2026-12-23, load 12 and 44 at the start): the drive never counted as behind, the first start wrote
+9 and 7 checkpoints while serving, and the stop had about 50 to write. It wrote them before the
+first page and gave up on pages after 120 s, but its checkpoints had no limit: after 150 s it was
+still at them, and the script of the run killed it. The store held 55 and 59 pages of more than 500,
+and all four next turns were computed anew (0 of 14.8K to 15.5K tokens from the cache, 13.3 to
+14.1 s each). `main` without the change found everything in the same run (15188 of 15211, 14848 of
+14876, 15483 of 15506, 14749 of 14784): its steps had waited for the drive, so that 50 checkpoints
+were written before the stop, which took 65 s. In the run before this one the stop had left the
+replaced checkpoints out, because the drive was called behind while serving; whether a restart
+found anything hung on that.

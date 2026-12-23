@@ -278,6 +278,12 @@ impl Cache {
                 ram.shed();
                 return true;
             }
+            // The stop writes the checkpoints in an order of its own ([`Cache::drain`]).
+            if self.draining.is_some() {
+                let Some((item, hash)) = ram.first_free_at_stop() else { return false };
+                *dropped += self.ram_give_up(item, hash);
+                return true;
+            }
             if let Some((Class::Copy | Class::Free, item, hash)) = ram.first() {
                 *dropped += self.ram_give_up(item, hash);
                 return true;
@@ -317,7 +323,9 @@ impl Cache {
             }
         };
         let Some(held) = held else { return 0 };
-        let out = self.state_out_of(&held, hash, parent, depth);
+        // The stop writes no more than what is due then ([`Cache::drain`]).
+        let writes = self.draining.is_none() || held.at_stop;
+        let out = writes.then(|| self.state_out_of(&held, hash, parent, depth)).flatten();
         self.give_up(held.place, out);
         1
     }

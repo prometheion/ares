@@ -150,6 +150,11 @@ impl WriteQueue {
         waiting.jobs.remove(at)
     }
 
+    /// Takes everything back that the writer has not begun.
+    pub fn take_all(&self) -> VecDeque<WriteJob> {
+        std::mem::take(&mut self.waiting().jobs)
+    }
+
     /// The checkpoints the writer has not begun, the oldest first.
     pub fn states(&self) -> Vec<ChainHash> {
         let waiting = self.waiting();

@@ -206,9 +206,7 @@ writer, those it has not begun are taken back unwritten (`Cache::give_way`).
 
 A drive that keeps up gets what it always got: the checkpoints it could be spared too, for a turn
 asked again. What was not written and is still in RAM or on the devices when the engine ends is
-written then, so a restart finds the conversations. Only when the drive was behind in the last 8
-minutes are the spared checkpoints left out: the stop would wait for gigabytes of them, and the
-pages, which are written after the checkpoints, would miss its limit of 120 s.
+written then, in the order of the next section.
 
 The log says once when the drive falls behind. `/metrics` has the time the steps waited
 (`ares_cache_ssd_behind_wait_nanoseconds_total`) and what was dropped for the drive
@@ -236,8 +234,21 @@ drive's rate for up to a minute.
 | A short text's checkpoint | waits unwritten in a spare buffer (`Ssd::parked`, one at a time, first to go when a buffer is wanted) and goes to the drive once a long enough prompt shares it (`Cache::probe`, `Cache::write_parked`). An agent's first turn is under 2048 cells and the index gives its anchor up between turns; the second turn makes the text long. |
 | A tail with its end state (a prompt's anchor at the end of its last message, a request's end) | like a page: a page record under its tail hash, one deeper than the page it hangs under, and a state record beside it. Not a tail whose state has gone, nor one of a text shorter than the level's least. |
 | A request's end state | not when the index gives it up: the next turn that keeps the reply resumes there while it is in its place |
-| At an engine's end (clean stop, unload in router mode) | everything worth writing the drive lacks: checkpoints first (at page boundaries and tail ends deep enough, that no later request left behind: `Cache::stop_out`), then what only RAM holds, coldest first, then the devices' pages. The engine waits for the writer up to two minutes. |
+| At an engine's end (clean stop, unload in router mode) | everything worth writing the drive lacks (of checkpoints those at page boundaries and tail ends deep enough, that no later request left behind: `Cache::stop_out`), what a next start needs first: below. |
 
+- **The stop writes conversations whole** (`Cache::drain`, `cache/ssd/stop.rs`). The drive has two
+  minutes for everything (`SsdConfig::stop_limit`); what the writer has not begun then is dropped,
+  and the log says how many conversations are there. The order is the same whether or not the drive
+  kept up before:
+  1. for each request, the newest first, its last anchor and then its end, unless a later turn
+     replaced them, each after the pages before it;
+  2. the other checkpoints that no later turn replaced (roots, those inside a prompt);
+  3. the other pages;
+  4. the checkpoints that later turns replaced (`Cache::spared`).
+
+  So a drive that is too slow for all of it costs a restart the replaced checkpoints first and the
+  oldest conversations next. Until #482 every checkpoint went before the first page: at 70 MB/s
+  about fifty of them took the two minutes, and the next start found nothing.
 - **Writes give way to prompts.** The writer holds checkpoints back while a prompt waits or is
   computed (`Cache::hold_writes`, set by the conductor before every pump) and writes pages only;
   a checkpoint that must leave its place and finds every buffer with the writer releases them.
@@ -278,8 +289,11 @@ devices found nothing on the drive.)
    The probe takes it back, and RAM brings it to the devices (`Cache::await_transit`); it is
    written when it leaves RAM again. A checkpoint on its way out comes back the same way, from
    the buffer it waits in (`Cache::await_states`), and its buffer goes to the writer again once it
-   hangs in the index, or when that fails or the engine ends (`Cache::let_go`). Only for the record the writer has begun does
-   the probe wait, within the step loop's budget.
+   hangs in the index, or when that fails or the engine ends (`Cache::let_go`). Only for the
+   record the writer has begun does the probe wait, within the step loop's budget. RAM often gives
+   a conversation's checkpoint to the drive before its pages. So RAM brings its pages back up to a
+   checkpoint that is on the drive or on its way there as well (`Cache::import_from_ram`), and the
+   checkpoint then comes alone.
 2. **Where the run ends.** With recurrent state, at its deepest checkpoint in the store; pages
    behind it would be replayed row by row, as slow as computing them. No checkpoint, nothing
    brought back.

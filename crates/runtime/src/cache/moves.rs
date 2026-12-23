@@ -281,8 +281,11 @@ impl Cache {
                 self.carry_out(pool, exec, std::mem::take(batch), std::mem::take(notes));
                 continue;
             }
-            if self.draining || !self.ssd.as_mut()?.behind() {
-                self.clean_ahead();
+            if self.draining.is_some() || !self.ssd.as_mut()?.behind() {
+                // The stop has an order of its own ([`Cache::drain`]).
+                if self.draining.is_none() {
+                    self.clean_ahead();
+                }
                 match self.wait_for_writer(Some(Kind::Page)) {
                     Wait::Done => continue,
                     // The writer has no page: it gets the coldest one RAM can give.
@@ -291,7 +294,7 @@ impl Cache {
                         self.clean(Item::Page, coldest?);
                         continue;
                     }
-                    Wait::Late if self.draining => return None,
+                    Wait::Late if self.draining.is_some() => return None,
                     Wait::Late => self.ssd.as_mut()?.short(),
                 }
             }
@@ -714,6 +717,23 @@ impl Cache {
         }
     }
 
+    /// The tails that RAM has, or has handed the writer, where the pages end that
+    /// RAM can bring back of `chain` between `have` and `total`, as far as the
+    /// text `looked` goes on with them whole.
+    pub(super) fn tails_in_ram(
+        &self,
+        chain: &Chain,
+        looked: &[u64],
+        have: usize,
+        total: usize,
+    ) -> Vec<ChainHash> {
+        let Some(ram) = &self.in_ram else { return Vec::new() };
+        let at = have + run_of(&self.index, &chain.hashes()[have..total], |hash| ram.ready(hash));
+        let rest = &looked[at * self.cells_per_page as usize..];
+        let tails = ram.each_tail_under(chain.before(at));
+        tails.filter(|(_, tokens)| rest.starts_with(tokens)).map(|(hash, _)| hash).collect()
+    }
+
     /// Copies what RAM holds after the `found` pages of the index for a
     /// prompt of `tokens` (named in `chain`) back to the devices, where it
     /// enters the index. For a model with recurrent state the run ends at
@@ -735,21 +755,31 @@ impl Cache {
         let total = (looked.len() / per_page).min(chain.hashes().len());
         let names = &chain.hashes()[have.min(total)..total];
         let run = run_of(&self.index, names, |hash| ram.ready(hash));
+        // A checkpoint RAM has, or one that comes back alone once the pages are in
+        // the index ([`Cache::want_state`]): on the drive, on its way there or in a
+        // buffer. Pages that a prompt took back from the writer are only here, while
+        // their checkpoint went before them: neither level had both, and the
+        // prompt was computed from its start (#482).
+        let has_state = |hash: ChainHash| {
+            ram.get(hash).is_some_and(|entry| entry.checkpoint.is_some())
+                || self
+                    .ssd
+                    .as_ref()
+                    .is_some_and(|ssd| ssd.at_hand(hash) || ssd.has_or_queued(Kind::State, hash))
+        };
         // A tail where the run ends, unless the index has a better one.
         let rest = &looked[(have + run) * per_page..];
         let tail = (found.tail.is_none() || run > 0)
             .then(|| {
                 let tails = ram.tails_under(chain.before(have + run)).map(|(hash, entry)| {
-                    ((hash, entry.checkpoint.is_some()), entry.tail.as_deref().unwrap_or(&[]))
+                    ((hash, has_state(hash)), entry.tail.as_deref().unwrap_or(&[]))
                 });
                 best_tail(tails, rest)
             })
             .flatten()
             .map(|((hash, checkpoint), shared, whole)| (shared, whole, checkpoint, hash));
         let (run, tail) = if self.recurrent {
-            let deepest = deepest(names, run, |hash| {
-                ram.get(hash).is_some_and(|entry| entry.checkpoint.is_some())
-            });
+            let deepest = deepest(names, run, has_state);
             // The drive goes on: pages with a state after the run, or a tail
             // with the state at its end where the run ends (an anchor whose
             // state RAM no longer has): RAM gives its pages, the drive the rest.

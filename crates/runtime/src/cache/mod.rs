@@ -417,9 +417,9 @@ pub(crate) struct Cache {
     follows: spared::Follows,
     /// The next owner of a run brought back from RAM.
     next_import: u64,
-    /// The engine ends: what is due on the drive waits for the writer as
-    /// long as it takes.
-    draining: bool,
+    /// The engine ends ([`Cache::drain`]): until when what is due on the drive
+    /// waits for the writer.
+    draining: Option<Instant>,
     /// The pages the cache keeps in RAM whatever the allowance says, in
     /// bytes: the floor of pages, which checkpoints do not take.
     page_floor: u64,
@@ -541,7 +541,7 @@ impl Cache {
             taken_by: spared::TakenBy::default(),
             follows: spared::Follows::default(),
             next_import: 0,
-            draining: false,
+            draining: None,
             page_floor: 0,
             place_floor: 0,
             resumed: None,
@@ -872,7 +872,9 @@ impl Cache {
     /// never written, and the cache stayed busy and above its allowance for good).
     pub(super) fn far_waiting(&self, pool: &PagePool) -> (u64, u64) {
         let Some(far) = self.far else { return (0, 0) };
-        let Some(ssd) = self.ssd.as_ref().filter(|_| !self.draining) else { return (0, 0) };
+        let Some(ssd) = self.ssd.as_ref().filter(|_| self.draining.is_none()) else {
+            return (0, 0);
+        };
         let queued = |page: &CachedPage| ssd.queued.contains(&(Kind::Page, page.hash));
         let order = self.index.eviction_order(
             pool,
@@ -900,7 +902,7 @@ impl Cache {
     /// the engine ends is written then, if the drive lacks it.
     pub(super) fn write_far_ahead(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) {
         let (Some(far), Some(ssd)) = (self.far, &self.ssd) else { return };
-        if self.draining || self.giving_way || self.far_held == 0 {
+        if self.draining.is_some() || self.giving_way || self.far_held == 0 {
             return;
         }
         let pressed = self.far_pressed || self.far_pressed_now;
@@ -1211,6 +1213,9 @@ impl Cache {
             let total = (looked.len() / self.cells_per_page as usize).min(chain.hashes().len());
             let have = found.pages.len().min(total);
             self.await_transit(&chain.hashes()[have..total]);
+            // And the tail that goes on where those end.
+            let tails = self.tails_in_ram(chain, looked, have, total);
+            self.await_transit(&tails);
         }
         if let (Some(exec), None) = (exec, found.computing) {
             brought = self.import_from_ram(pool, exec, chain, tokens, &found);

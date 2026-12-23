@@ -288,6 +288,15 @@ impl RamLevel {
         })
     }
 
+    /// The tails under `prior`, also those whose bytes are away, with their tokens.
+    pub fn each_tail_under(&self, prior: ChainHash) -> impl Iterator<Item = (ChainHash, &[u64])> {
+        self.tails
+            .get(&prior)
+            .into_iter()
+            .flatten()
+            .filter_map(|hash| Some((*hash, self.entries.get(hash)?.tail.as_deref()?)))
+    }
+
     /// Every entry, the first to go first: for writing everything out.
     pub fn in_order(&self) -> Vec<ChainHash> {
         let mut hashes: Vec<(u64, ChainHash)> =
@@ -312,6 +321,19 @@ impl RamLevel {
                     && self.entries.get(hash).is_some_and(|entry| entry.checkpoint.is_none())
             })
             .map(|(.., hash)| *hash)
+    }
+
+    /// What goes first of what goes for nothing while the engine ends: a page
+    /// with a checkpoint that is still due on the drive last, since that would go
+    /// with it, before its turn.
+    pub fn first_free_at_stop(&self) -> Option<(Item, ChainHash)> {
+        let free = || self.order.iter().take_while(|(class, ..)| *class != Class::Dirty);
+        let due = |hash: &ChainHash| {
+            let held = self.entries.get(hash).and_then(|entry| entry.checkpoint);
+            held.is_some_and(|held| held.at_stop && !held.stored)
+        };
+        let first = free().find(|(_, _, item, hash)| *item == Item::Checkpoint || !due(hash));
+        first.or_else(|| free().next()).map(|(_, _, item, hash)| (*item, *hash))
     }
 
     /// The page that goes first of those that are written before they go.
