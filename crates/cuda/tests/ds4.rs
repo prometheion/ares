@@ -3263,7 +3263,7 @@ mod ds4_attention_tests {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
 
-    fn run_plan(
+    fn run_plan_states(
         gpu: &AttnGpu,
         store: &AttnStore,
         plan: &PlanData,
@@ -3271,7 +3271,7 @@ mod ds4_attention_tests {
         q: &[f32],
         sinks: &[f32],
         far: Option<FarInputs<'_>>,
-    ) -> Vec<f32> {
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         assert_eq!(plan.rows.len(), n_rows);
         assert_eq!(q.len(), n_rows * HEADS * D);
         assert_eq!(sinks.len(), HEADS);
@@ -3334,7 +3334,22 @@ mod ds4_attention_tests {
                 )
                 .unwrap();
         }
-        gpu.read_f32(&out, n_rows * HEADS * D)
+        let acc = gpu.read_f32(&st_acc, plan.slots as usize * HEADS * D);
+        let lse = gpu.read_f32(&st_lse, plan.slots as usize * HEADS);
+        let out = gpu.read_f32(&out, n_rows * HEADS * D);
+        (acc, lse, out)
+    }
+
+    fn run_plan(
+        gpu: &AttnGpu,
+        store: &AttnStore,
+        plan: &PlanData,
+        n_rows: usize,
+        q: &[f32],
+        sinks: &[f32],
+        far: Option<FarInputs<'_>>,
+    ) -> Vec<f32> {
+        run_plan_states(gpu, store, plan, n_rows, q, sinks, far).2
     }
 
     fn make_query(pos: usize, freqs: &[f64], seed: usize) -> Vec<f32> {
@@ -3478,6 +3493,150 @@ mod ds4_attention_tests {
         }
     }
 
+    fn reference_piece_lse(
+        store: &AttnStore,
+        tables: &[usize],
+        cells: &[usize],
+        qh: &[f32],
+    ) -> f64 {
+        let scale = (D as f64).powf(-0.5);
+        let mut sum = 0.0f64;
+        for &cell in cells {
+            let v = store.decoded(tables[cell / 128], cell % 128);
+            sum += (dot64(qh, &v) * scale).exp();
+        }
+        if sum == 0.0 { f64::NEG_INFINITY } else { sum.log2() }
+    }
+
+    #[test]
+    fn attn_online_subchunks_tails_masked_rows_and_lse_match_reference() {
+        let Some(gpus) = gpus() else { return };
+        let gpu = AttnGpu::new(&gpus[0]);
+        let freqs = attn_rope_freqs(64, 160000.0, 0, 1.0, 32.0, 1.0);
+        let sparse512: Vec<usize> = (0..512).map(|i| 2 * i).collect();
+        let cases = vec![
+            RowCase { pos: 0, sel: vec![], split: false },
+            RowCase { pos: 15, sel: vec![], split: false },
+            RowCase { pos: 16, sel: vec![], split: false },
+            RowCase { pos: 63, sel: vec![], split: false },
+            RowCase { pos: 64, sel: vec![], split: false },
+            RowCase { pos: 200, sel: vec![], split: false },
+            RowCase {
+                pos: 130,
+                sel: vec![3, 5, 6, 10, 16, 17, 20, 30, 44, 80, 120, 130],
+                split: true,
+            },
+            RowCase { pos: 1023, sel: sparse512.clone(), split: false },
+            RowCase { pos: 77, sel: vec![11, 40, 41, 42, 77], split: false },
+        ];
+        let sinks = attn_sinks();
+        let mut q_all = Vec::with_capacity(cases.len() * HEADS * D);
+        for (i, case) in cases.iter().enumerate() {
+            q_all.extend(make_query(case.pos as usize, &freqs, 300 + i));
+        }
+        for fmt in [CacheFormat::Q8, CacheFormat::F16] {
+            let mut store = AttnStore::new(fmt);
+            let win_tables: Vec<usize> =
+                (0..WINDOW_CELLS / 128).map(|_| store.add_converted()).collect();
+            let comp_tables: Vec<usize> =
+                (0..COMP_CELLS / 128).map(|_| store.add_converted()).collect();
+            for cell in 0..WINDOW_CELLS {
+                let mut v = attn_values(D, 100 + cell);
+                attn_rope_f32(&mut v[D - 64..], &freqs, cell, false);
+                attn_fp8_round(&mut v, 32);
+                store.put(win_tables[cell / 128], cell % 128, &v);
+            }
+            for cell in 0..COMP_CELLS {
+                let mut v = attn_values(D, 10000 + cell);
+                attn_rope_f32(&mut v[D - 64..], &freqs, cell, false);
+                attn_fp4_round(&mut v, 16, true);
+                store.put(comp_tables[cell / 128], cell % 128, &v);
+            }
+            let plan = build_plan(&cases, win_tables[0] as u32, comp_tables[0] as u32, true);
+            let (acc, lse, got) =
+                run_plan_states(&gpu, &store, &plan, cases.len(), &q_all, &sinks, None);
+            assert_eq!(acc.len(), plan.slots as usize * HEADS * D);
+            assert_eq!(lse.len(), plan.slots as usize * HEADS);
+            let want =
+                reference_attention(&store, &win_tables, &comp_tables, &cases, &q_all, &sinks);
+            let rel = rel_max(&got, &want);
+            assert!(rel <= 3e-3, "{fmt:?}: online subchunks relative error {rel}");
+
+            // The window piece of pos=16 spans 16 + 1 cells (one full subchunk
+            // and a one-row tail) and the split compressed piece of pos=130
+            // spans 12 cells in two items. Check their base-2 log-sums too.
+            let slot16 = plan.rows[2].slot_base as usize;
+            for h in 0..HEADS {
+                let q16 = &q_all[(2 * HEADS + h) * D..(2 * HEADS + h + 1) * D];
+                let lse16 = reference_piece_lse(
+                    &store,
+                    &win_tables,
+                    &(0..=16usize).collect::<Vec<_>>(),
+                    q16,
+                );
+                let got_lse = f64::from(lse[slot16 * HEADS + h]);
+                assert!(
+                    (got_lse - lse16).abs() <= 5e-3,
+                    "{fmt:?} pos=16 head {h}: lse {got_lse} vs {lse16}"
+                );
+            }
+            let row130 = &plan.rows[6];
+            assert_eq!(row130.n_slots, 3);
+            let slot = (row130.slot_base + 1) as usize;
+            let q130 = &q_all[6 * HEADS * D..7 * HEADS * D];
+            let expected_cells: Vec<usize> = vec![3, 5, 6, 10, 16, 17];
+            for h in 0..HEADS {
+                let want_lse = reference_piece_lse(
+                    &store,
+                    &comp_tables,
+                    &expected_cells,
+                    &q130[h * D..(h + 1) * D],
+                );
+                let got_lse = f64::from(lse[slot * HEADS + h]);
+                assert!(
+                    (got_lse - want_lse).abs() <= 5e-3,
+                    "{fmt:?} compressed head {h}: lse {got_lse} vs {want_lse}"
+                );
+            }
+
+            // All cells masked: no piece has mass, so the state is zero and
+            // its log-sum is -inf, and the merge leaves only the sink weight.
+            let null_plan = PlanData {
+                items: vec![AttnItem {
+                    table: win_tables[0] as u32,
+                    row0: 0,
+                    n_rows: 1,
+                    kv_head: 0,
+                    ranges_off: 0,
+                    n_ranges: 1,
+                    total: 25,
+                    flags: ITEM_CONVERTED,
+                    slot: 0,
+                    swap_tile: 0,
+                    swap_entry: 0,
+                    window: 0,
+                }],
+                ranges: vec![0, 0, 0],
+                rows: vec![AttnRow {
+                    table: win_tables[0] as u32,
+                    pos: 24,
+                    slot_base: 0,
+                    n_slots: 1,
+                }],
+                slots: 1,
+            };
+            let q0 = make_query(24, &freqs, 9300);
+            let (null_acc, null_lse, null_out) =
+                run_plan_states(&gpu, &store, &null_plan, 1, &q0, &sinks, None);
+            assert!(null_acc.iter().all(|&v| v == 0.0), "{fmt:?}: masked acc not zero");
+            assert!(
+                null_lse.iter().all(|&v| v == f32::NEG_INFINITY),
+                "{fmt:?}: masked lse not -inf"
+            );
+            assert!(null_out.iter().all(|&v| v == 0.0), "{fmt:?}: masked merge not zero");
+        }
+    }
+
     #[test]
     fn attn_exact_f16_entries_match_reference() {
         let Some(gpus) = gpus() else { return };
@@ -3486,6 +3645,10 @@ mod ds4_attention_tests {
         let cases = vec![
             RowCase { pos: 0, sel: vec![], split: false },
             RowCase { pos: 9, sel: vec![], split: false },
+            RowCase { pos: 15, sel: vec![], split: false },
+            RowCase { pos: 16, sel: vec![], split: false },
+            RowCase { pos: 63, sel: vec![], split: false },
+            RowCase { pos: 64, sel: vec![], split: false },
             RowCase { pos: 127, sel: vec![], split: false },
             RowCase { pos: 128, sel: vec![], split: false },
             RowCase { pos: 200, sel: vec![], split: false },

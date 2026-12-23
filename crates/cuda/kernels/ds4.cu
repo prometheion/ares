@@ -1382,17 +1382,14 @@ static __device__ __forceinline__ int ares_ds4_attn_tile_offset(int row, int col
 }
 
 // Decodes the 32 values of group `part` of one stored row into four 8-half
-// pieces of the staged tile at local row `sr`. A null row (masked cell) stores
-// zeros; its score is -inf and its weight is zero.
+// pieces of the staged tile at local row `sr`. `p` is non-null; the caller
+// stages zeros for masked cells.
 template <int FMT>
 static __device__ __forceinline__ void ares_ds4_attn_stage_row(
     uint16_t* tile, int sr, int part, const uint8_t* p) {
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
-        uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        if (p != nullptr) {
-            v = decode_unit<FMT>(p, part, q);
-        }
+        const uint4 v = decode_unit<FMT>(p, part, q);
         *reinterpret_cast<uint4*>(tile + ares_ds4_attn_tile_offset(sr, part * 32 + q * 8)) = v;
     }
 }
@@ -1400,8 +1397,8 @@ static __device__ __forceinline__ void ares_ds4_attn_stage_row(
 // Sparse attention of one block per 8 query heads of one item row.
 //
 // Grid: (n_items * (G / 8), 1, 1), block 256 (8 warps, one warp per head of
-// the block). Shared memory: static, 16 KiB staged tile + 2 KiB scores + 608 B
-// pointers and running state (~19 KiB, no dynamic shared).
+// the block). Shared memory: static, 16 KiB staged tile + 512 B scores + 512 B
+// row pointers + 96 B running state (~17 KiB, no dynamic shared).
 //
 // Each item is one row (`item.n_rows == 1`, its 64 heads are `G` query heads
 // of `item.kv_head`), and holds a flat list of `(start, end, before)` ranges of
@@ -1428,7 +1425,7 @@ extern "C" __global__ void __launch_bounds__(ARES_DS4_ATTN_THREADS, 3) ares_ds4_
     const uint8_t* far_pool, const int* far_map, const uint8_t* far_blocks, const float* q,
     float* st_acc, float* st_lse, uint64_t cfg, float scale_log2) {
     __shared__ __align__(16) uint8_t tile_store[ARES_DS4_ATTN_STAGE * ARES_DS4_ATTN_D * 2];
-    __shared__ float sc[ARES_DS4_ATTN_HEADS_PER_BLOCK][ARES_DS4_ATTN_TILE];
+    __shared__ float sc[ARES_DS4_ATTN_HEADS_PER_BLOCK][ARES_DS4_ATTN_STAGE];
     __shared__ const uint8_t* rowp[ARES_DS4_ATTN_TILE];
     __shared__ float m_run[ARES_DS4_ATTN_HEADS_PER_BLOCK];
     __shared__ float den_run[ARES_DS4_ATTN_HEADS_PER_BLOCK];
@@ -1500,7 +1497,14 @@ extern "C" __global__ void __launch_bounds__(ARES_DS4_ATTN_THREADS, 3) ares_ds4_
     auto stage = [&](int s0, int ns) {
         if (sr >= ns) return;
         const uint8_t* p = rowp[s0 + sr];
-        if (kf == FMT_Q8) {
+        if (p == nullptr) {
+            const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                *reinterpret_cast<uint4*>(tile + ares_ds4_attn_tile_offset(sr, part * 32 + q * 8)) =
+                    z;
+            }
+        } else if (kf == FMT_Q8) {
             ares_ds4_attn_stage_row<FMT_Q8>(tile, sr, part, p);
         } else {
             ares_ds4_attn_stage_row<FMT_F16>(tile, sr, part, p);
@@ -1512,7 +1516,8 @@ extern "C" __global__ void __launch_bounds__(ARES_DS4_ATTN_THREADS, 3) ares_ds4_
         const int nt = min(ARES_DS4_ATTN_TILE, total - t0);
 
         // ---- the cells of this tile: range entry, masks, and the K row of
-        // each cell (K == V in DeepSeek-V4.1)
+        // each cell (K == V in DeepSeek-V4.1). A masked cell is staged as
+        // zeros, scored as -inf and enters V with weight zero.
         if (tid < nt) {
             const uint32_t j = (uint32_t)(t0 + tid);
             const uint8_t* p = nullptr;
@@ -1555,17 +1560,22 @@ extern "C" __global__ void __launch_bounds__(ARES_DS4_ATTN_THREADS, 3) ares_ds4_
         }
         __syncthreads();
 
-        // ---- scores of the tile in subchunks of 16 staged rows
+        // ---- one pass over the 16-cell subchunks: stage K, score and update
+        // the online softmax, then accumulate the same rows as V. K == V in
+        // DeepSeek-V4.1, so the staged tile serves both products and there is
+        // no second stage. The online rescale order (base 2) is mathematically
+        // the same as the tile-wide softmax but rounds in f32 per subchunk.
         for (int s0 = 0; s0 < nt; s0 += ARES_DS4_ATTN_STAGE) {
             const int ns = min(ARES_DS4_ATTN_STAGE, nt - s0);
             stage(s0, ns);
             __syncthreads();
+
+            // Score the staged rows for this warp's head; lane r keeps the
+            // score of local row r (ns <= 16, so at most one row per lane).
+            float my_score = -INFINITY;
             for (int r = 0; r < ns; ++r) {
                 const int row_tile = s0 + r;
-                if (rowp[row_tile] == nullptr) {
-                    if (lane == 0) sc[warp][row_tile] = -INFINITY;
-                    continue;
-                }
+                if (rowp[row_tile] == nullptr) continue;
                 const uint4 a =
                     *reinterpret_cast<const uint4*>(tile + ares_ds4_attn_tile_offset(r, lane * 16));
                 const uint4 b = *reinterpret_cast<const uint4*>(
@@ -1582,64 +1592,52 @@ extern "C" __global__ void __launch_bounds__(ARES_DS4_ATTN_THREADS, 3) ares_ds4_
                     s = fmaf(qr[8 + x], __half2float(__ushort_as_half(pb[x])), s);
                 }
                 s = ares_warp_sum(s);
-                if (lane == 0) sc[warp][row_tile] = s * scale_log2;
+                if (lane == r) my_score = s * scale_log2;
             }
-            __syncthreads();
-        }
 
-        // ---- online softmax of each head over this tile (base 2)
-        {
+            // Online softmax (base 2) of this head over this subchunk.
             const float m_old = m_run[warp];
-            __syncwarp();
-            float m_tile = -INFINITY;
-            for (int j = lane; j < nt; j += 32) {
-                m_tile = fmaxf(m_tile, sc[warp][j]);
-            }
-            m_tile = ares_ds4_attn_warp_max(m_tile);
-            const float m_new = fmaxf(m_old, m_tile);
-            float s = 0.0f;
-            for (int j = lane; j < nt; j += 32) {
-                const float v = sc[warp][j];
-                const float p = m_new == -INFINITY ? 0.0f : exp2f(v - m_new);
-                sc[warp][j] = p;
-                s += p;
-            }
-            s = ares_warp_sum(s);
-            __syncwarp();
+            const float m_sub = ares_ds4_attn_warp_max(my_score);
+            const float m_new = fmaxf(m_old, m_sub);
+            const bool empty = m_new == -INFINITY;
+            const float p = (!empty && lane < ns) ? exp2f(my_score - m_new) : 0.0f;
+            if (lane < ARES_DS4_ATTN_STAGE) sc[warp][lane] = p;
+            const float s = ares_warp_sum(p);
             if (lane == 0) {
-                const float ts =
-                    m_new == -INFINITY ? 1.0f : (m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new));
+                const float ts = m_new == m_old
+                                     ? 1.0f
+                                     : (m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new));
                 tile_scale[warp] = ts;
                 den_run[warp] = den_run[warp] * ts + s;
                 m_run[warp] = m_new;
             }
-        }
-        __syncthreads();
-
-        // ---- re-stage the subchunks and accumulate weights * V
-#pragma unroll
-        for (int h = 0; h < ARES_DS4_ATTN_HEADS_PER_BLOCK; ++h) {
-            const float ts = tile_scale[h];
-            o0[h] *= ts;
-            o1[h] *= ts;
-        }
-        for (int s0 = 0; s0 < nt; s0 += ARES_DS4_ATTN_STAGE) {
-            const int ns = min(ARES_DS4_ATTN_STAGE, nt - s0);
-            stage(s0, ns);
             __syncthreads();
+
+            // Rescale the accumulators of all heads and add this subchunk's V
+            // from the tile still in shared memory.
+#pragma unroll
+            for (int h = 0; h < ARES_DS4_ATTN_HEADS_PER_BLOCK; ++h) {
+                const float ts = tile_scale[h];
+                o0[h] *= ts;
+                o1[h] *= ts;
+            }
             for (int r = 0; r < ns; ++r) {
-                const int row_tile = s0 + r;
                 const uint32_t pr = *reinterpret_cast<const uint32_t*>(
                     tile + ares_ds4_attn_tile_offset(r, c));
                 const float2 vv = __half22float2(*reinterpret_cast<const __half2*>(&pr));
 #pragma unroll
                 for (int h = 0; h < ARES_DS4_ATTN_HEADS_PER_BLOCK; ++h) {
-                    const float w = sc[h][row_tile];
+                    const float w = sc[h][r];
                     o0[h] = fmaf(w, vv.x, o0[h]);
                     o1[h] = fmaf(w, vv.y, o1[h]);
                 }
             }
-            __syncthreads();
+
+            // The next subchunk overwrites the tile and scores, so wait for
+            // the V pass. The final subchunk of a tile needs no barrier: the
+            // V pass reads no rowp, and the next tile's metadata barrier orders
+            // it before the next stage.
+            if (s0 + ARES_DS4_ATTN_STAGE < nt) __syncthreads();
         }
     }
 
