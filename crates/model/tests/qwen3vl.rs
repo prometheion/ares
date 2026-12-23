@@ -63,6 +63,20 @@ fn the_size_rule_gives_the_sizes_of_llama_cpp() {
     assert_eq!(size(4032, 3024, 1024), (1152, 864));
     assert_eq!(size(1170, 2532, 1024), (672, 1504));
     assert_eq!(size(1024, 1024, 300), (544, 544));
+    // Still too many after that: the longer side cut to the limit (#407). A thin strip, and a
+    // small image that the enlarging takes past a small limit.
+    assert_eq!(size(16384, 1, 8), (256, 32));
+    assert_eq!(size(1, 16384, 64), (32, 2048));
+    assert_eq!(size(64, 64, 8), (96, 64));
+    for max_rows in [8, 9, 12, 31, 64, 300, 1024, 4096] {
+        for w in [1usize, 7, 31, 33, 64, 100, 239, 1000, 5000, 16384] {
+            for h in [1usize, 7, 31, 33, 64, 100, 239, 1000, 5000, 16384] {
+                let (tw, th) = size(w, h, max_rows);
+                let rows = (tw / 32) * (th / 32);
+                assert!((1..=max_rows).contains(&rows), "{w} x {h} -> {rows} rows of {max_rows}");
+            }
+        }
+    }
     for (w, h) in [(1usize, 9000usize), (7777, 3), (4096, 4096), (333, 555)] {
         let (tw, th) = size(w, h, 4096);
         assert!(

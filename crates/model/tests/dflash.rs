@@ -347,7 +347,13 @@ fn device_against_reference<B: Gpu>(path: &PathBuf, device: &B::Device) {
         let norm: f32 = want.iter().map(|v| v * v).sum::<f32>().sqrt();
         println!("{}: after {layers} layers off by {:.5}", path.display(), err / norm);
         if layers == 1 {
-            layer_zero(&c, &w, &cells, position, (&anchor, &mask), &drafter);
+            // The prompt's rows went into the ring through the type's tile kernel. Where that
+            // rounds the activations to f16 and not to int8 as the reference does (Vulkan's for
+            // every type but Q4_K, CUDA's for the types without an int8 kernel), what is attended is as far apart as a layer may be.
+            let ty = w.layers[0].q.ty();
+            let alike = !ty.is_quantized() || kernels.has_prefill_path(ty, PrefillPath::Int8);
+            let most = if alike { (2e-3, 1e-2) } else { (0.03, 0.03) };
+            layer_zero(&c, &w, &cells, position, (&anchor, &mask), &drafter, most);
         }
         // A difference of one unit in a rounded activation where the inputs
         // differ by the order of sums grows through the products of a layer.
@@ -500,7 +506,8 @@ fn the_drafter_on_the_device_drafts_what_the_reference_drafts() {
 
 /// The first layer of a pass step by step on the CPU (the reference's own
 /// functions, activations rounded), against the device's buffers after a
-/// pass of one layer: where a difference starts.
+/// pass of one layer: where a difference starts. `most` is how far the attention's output and
+/// the feed-forward part's input, which read the ring, may be apart.
 fn layer_zero<B: Gpu>(
     c: &Config,
     w: &Weights<'_>,
@@ -508,6 +515,7 @@ fn layer_zero<B: Gpu>(
     position: u32,
     rows: (&[f32], &[f32]),
     drafter: &Drafter<B>,
+    most: (f32, f32),
 ) {
     use ares_model::dflash::reference::{conv, product, rms_norm, rope, round_activations};
     let (d, b, hd) = (c.n_embd, c.block, c.head_dim);
@@ -584,11 +592,11 @@ fn layer_zero<B: Gpu>(
             }
         }
     }
-    report("o", &o, 2e-3);
+    report("o", &o, most.0);
     let attn = mul(&lw.out, &o);
     let a = conv(c, &attn, &dynamic, &base, 1);
     let ffn_in: Vec<f32> = a.iter().zip(&x).map(|(a, x)| a + x).collect();
-    report("ffn_in", &ffn_in, 1e-2);
+    report("ffn_in", &ffn_in, most.1);
     let _ = d;
 }
 

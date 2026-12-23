@@ -469,6 +469,17 @@ middle of a stream, a stop), `replay/tests.rs`, and `real_webui.rs` on the synth
   to no core handler and `coredumpctl list` shows no crash of `ares` for a bad PDF (with the core
   size alone, systemd-coredump still logs one each time). Starting the reader takes some tens of
   milliseconds beside the parse (35 ms for `ares --version` of a debug build).
+- The bodies of the completion, Messages and Responses routes, and the messages of `/tokenize`, are
+  read on tokio's blocking threads (`routes::read_apart`), not on the runtime's workers: the thread
+  that reads a PDF waits for its reader, and on a worker the other requests and streams of that
+  worker would wait with it, up to the 60 seconds. Bodies wait for a turn without a thread, so the
+  pool's threads stay for counts, statistics and loads. Those that may carry a PDF
+  (`documents::may_have_pdf`, a search of the body for a PDF's media type or the base64 of its
+  first bytes) have turns of their own, one a processor, and the others two a processor: PDFs that
+  take long keep other PDFs waiting, and the text that quotes the media type. A PDF the search
+  misses is read all the same, in a turn of the others. A chat that names its conversation is read
+  by the task that keeps it, so it goes on when its client leaves while it is read; its session
+  begins when it is read, and until then a `DELETE` of its stream does not find it.
 - A PDF has at most 4096 pages, its extracted text at most 4 MiB, and its page content and font
   streams decompress to at most 16 MiB together (measuring and extracting a page included). All
   PDFs of one request together give at most 16 MiB of text and decompress at most 64 MiB; each

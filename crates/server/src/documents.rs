@@ -44,6 +44,18 @@ use std::time::Duration;
 
 use crate::error::ApiError;
 
+/// Whether the body of a request may carry a PDF, by its bytes before anything of it is read: a
+/// PDF's media type, or the base64 of a PDF's first bytes. It is a guess, which says where a body
+/// waits for its turn (`routes::read_apart`) and not how it is read. A text that quotes either is
+/// taken for a PDF. A PDF is missed when its media type is written another way (in capitals, or
+/// with `\u` escapes) and its first bytes are not at its start or are broken up.
+pub(crate) fn may_have_pdf(body: &[u8]) -> bool {
+    // JSON is UTF-8; what is not is refused when it is read.
+    std::str::from_utf8(body).is_ok_and(|body| {
+        ["JVBERi", PDF_MEDIA_TYPE, r"application\/pdf"].iter().any(|sign| body.contains(sign))
+    })
+}
+
 /// The text of a document and its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Document {
@@ -1076,6 +1088,25 @@ mod tests {
         let greedy = format!("cat >/dev/null; printf 'ok {} 0\nx'", MAX_REQUEST_PDF_TEXT + 1);
         let over = read_with(shell(&greedy), Duration::from_secs(30), b"%PDF-x", &mut budget);
         assert_eq!(over, Err(too_much_text_in_request()));
+    }
+
+    #[test]
+    fn a_body_with_a_pdf_is_known_before_it_is_read() {
+        let mut file = String::new();
+        crate::base64::encode(b"%PDF-1.7 and more", &mut file);
+        for with in [
+            format!(r#"{{"file_data":"data:application/octet-stream;base64,{file}"}}"#),
+            format!(r#"{{"file_data":"{file}"}}"#),
+            r#"{"file_data":"JVBERi14"}"#.to_owned(),
+            r#"{"media_type":"application/pdf","data":"bm9uZQ=="}"#.to_owned(),
+            r#"{"media_type":"application\/pdf","data":"bm9uZQ=="}"#.to_owned(),
+        ] {
+            assert!(may_have_pdf(with.as_bytes()), "{with}");
+        }
+        for without in ["", "%PDF", r#"{"content":"a report"}"#] {
+            assert!(!may_have_pdf(without.as_bytes()), "{without}");
+        }
+        assert!(!may_have_pdf(b"\xff application/pdf"), "not JSON");
     }
 
     #[test]

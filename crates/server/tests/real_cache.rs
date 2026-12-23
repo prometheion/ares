@@ -13,7 +13,9 @@
 //! test over two devices needs `ARES_TEST_QWEN38_27B_IQ2` (Qwen3.8-27B
 //! IQ2_XXS), which it splits over devices 0 and 1 with K and V in `q5`, the
 //! formats that keep new pages in another form than old ones; with one device
-//! it skips. The test of a mixture of experts runs on each one named:
+//! it skips. The test of Muse Glimmer's sliding window needs `ARES_TEST_MUSE_IQ2`
+//! (Muse Glimmer 1.5 30B in IQ2_XXS). The test of a mixture of experts runs on
+//! each one named:
 //! Qwen3.8-Flash-Next (`ARES_TEST_FLASH_NEXT`, the first of its two files) and
 //! Qwen4-35B-A3B (`ARES_TEST_QWEN4_35B`, the first part of its split file), on
 //! the devices of `ARES_TEST_DEVICES` (default both).
@@ -333,6 +335,82 @@ fn pages_in_two_forms_on_two_devices_resume_from_ssd() {
         "q5",
     ];
     resumes_after_a_restart_and_after_eviction(&model, &flags, "cache-two-forms", 1, true);
+}
+
+/// Muse Glimmer's sliding layers keep only their newest 2048 cells, in a ring of the sequence
+/// that travels with its checkpoints and not in the cache's pages. The conversation is more
+/// than twice as long as the window, so a second turn that got its pages back and not its ring
+/// would read another conversation's cells, or none, in those layers. It is asked from the
+/// devices after another conversation took the slot's ring, from the drive after a restart and
+/// from RAM after eviction, and each reply is the one of a server that computed the turn from
+/// nothing. Few rows are replayed each time: a replay of the whole window would write the ring
+/// anew and hide one that did not come back.
+#[test]
+fn muse_glimmer_resumes_a_conversation_longer_than_its_attention_window() {
+    let Some(model) = model_file("ARES_TEST_MUSE_IQ2", "Muse Glimmer 1.5 30B for one card") else {
+        return;
+    };
+    let cache = scratch("cache-glimmer").display().to_string();
+    let device = test_device().to_string();
+    let flags = ["--devices", &device, "--context", "10240", "--parallel", "2", "--cache", &cache];
+    let name = name_of(&model);
+    // About ten tokens a line: the tokenizer reads up to three digits as one.
+    let lines = 460;
+
+    // A server that never saw the conversation says what the second turn is.
+    let first = format!("{}{}", facts(1, lines), question(7));
+    let plain = serve(&args(&model, &flags[..6]), port(5));
+    let one = complete(&plain, &name, &first, 12, true);
+    plain.stop();
+    // It asks for a fact in the middle of the window.
+    let asked = lines - 70;
+    let second = format!("{first}{}\n{}", one.text, question(asked));
+    let plain = serve(&args(&model, &flags[..6]), port(5));
+    let cold = complete(&plain, &name, &second, 12, true);
+    plain.stop();
+    assert_eq!(cold.cached_tokens, 0);
+    assert!(cold.prompt_tokens > 2 * 2048, "longer than twice the window: {cold:?}");
+    assert!(cold.text.contains(&code_of(1, asked).to_string()), "{cold:?}");
+
+    let resumed = |server: &Client, what: &str| {
+        let count = |name: &str| server.metric(name);
+        let before =
+            ["replayed_rows_total", "cache_ram_pages_read_total", "cache_ssd_pages_read_total"]
+                .map(|name| (name, count(name)));
+        let said = complete(server, &name, &second, 12, true);
+        let [replayed, ram, ssd] = before.map(|(name, before)| count(name) - before);
+        eprintln!(
+            "RES glimmer {what}: {} of {} prompt tokens from the cache, {replayed} rows replayed, \
+             {ram} pages from RAM, {ssd} from the drive, first token after {:.0} ms",
+            said.cached_tokens, said.prompt_tokens, said.first_ms
+        );
+        assert!(said.cached_tokens > 2 * 2048, "{what}: {said:?}");
+        assert!(replayed < 256, "{what}: {replayed} rows replayed");
+        assert_same(what, &said, &cold, true);
+        (ram, ssd)
+    };
+
+    let mut server = serve(&args(&model, &flags), port(5));
+    let rings = server.logged().iter().any(|line| line.contains("per-sequence rings"));
+    assert!(rings, "the sliding layers keep their cells in rings: {:#?}", server.logged());
+    assert_eq!(complete(&server, &name, &first, 12, true).text, one.text, "the first turn");
+    // A shorter conversation takes the slot, and its ring, and leaves the pages of the first.
+    turns(&server, &name, 2, 200, true);
+    // The partly used page at its end may have left for RAM: the other conversation has such
+    // pages too, and the devices keep few of them.
+    let (ram, ssd) = resumed(&server, "from the devices");
+    assert!(ram <= 1 && ssd == 0, "every full page was on the devices: {ram} and {ssd} came");
+    server.stop();
+
+    let server = serve(&args(&model, &flags), port(5));
+    let (_, ssd) = resumed(&server, "from the drive");
+    assert!(ssd > 0, "the pages came from the drive");
+    for seed in 2..6 {
+        turns(&server, &name, seed, lines, true);
+    }
+    let (ram, _) = resumed(&server, "from RAM");
+    assert!(ram > 16, "the window's pages came from RAM, and not the last alone: {ram}");
+    server.stop();
 }
 
 #[test]
