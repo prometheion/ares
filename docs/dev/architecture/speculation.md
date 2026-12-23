@@ -643,9 +643,17 @@ page-locked host memory between them otherwise.
 - **At load** (`load/drafters/away.rs`). Where `--devices` leaves a device of the load's backend
   unused (on Vulkan a discrete one) and `--draft-device` is not given, the first load with these
   options measures the model with the drafter beside the head, on the unused device with the most
-  room, and beside the head again (`acceptance::speed`, as for the MTP block's verdict), and
-  keeps the verdict beside the drafter's files for the setup. The drafter goes there where it is
-  surely faster than both measurements beside the head; the later loads read the verdict. A
+  room, and beside the head again, and keeps the verdict beside the drafter's files for the
+  setup. The drafter goes there where it is surely faster than both measurements beside the head
+  (where it is not faster than the first there is no second); the later loads read the verdict.
+  The measurement takes at most five minutes (`away::LIMIT`) and one load more. Its two loads are set
+  aside first, by what the load before them took: of what they leave, the first of the three has
+  at most 60 s, the others 90 s each. Where a load takes so long that a measurement has no time
+  left, it is not begun, and the reason kept names the load. The first goes from the smallest of three extents
+  (`acceptance::speed_within`, `Extent`: four answers of 32 tokens) to the largest (all the texts of
+  the MTP block's verdict) as far as what the one before took says that the next ends in time, and
+  the others go through the same. Where a load does not end in its time, the drafter stays beside
+  the head, the log says so and names the option, and that verdict is kept. A
   device of a GPU the model is on is not unused: Vulkan lists one card once for each driver that
   runs it (RADV and AMDVLK), under two numbers with the same `deviceUUID` and PCI address, and
   `with_draft_device` refuses it by its UUID as it refuses the model's own number.
