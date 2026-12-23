@@ -1185,8 +1185,9 @@ fn pieces_of(rt: &Runtime, steps: &Steps, prompt: &str) -> Vec<u32> {
 fn what_a_cell_costs_the_rounds_does_not_halve_the_steps_of_a_prompt() {
     // The turns of agents: 800 rows each on top of 2000 cells the cache has. 128
     // of them take 1.8 ms at the most, below the bound of 2. The rounds of two
-    // sequences beside them, one deep in its context and one not, pay fifteen times as much for a cell: one price for both had the
-    // steps of the prompts halved, and nothing said again what 128 rows cost.
+    // sequences beside them, one deep in its context and one not, pay fifteen
+    // times as much for a cell: one price for both had the steps of the prompts
+    // halved, and nothing said again what 128 rows cost.
     let steps: Steps = Arc::default();
     let (rt, generating) = deep_generating(&steps, 1e6, |_| 1);
     let shallow = start(&rt, request(&Rng(22).prompt(500), None)).unwrap();
@@ -1521,9 +1522,10 @@ fn windows_priced_out_on_a_cold_start_are_tried_again_and_chosen_when_they_pay()
     alone(&rt, "a long and easy text", Some(700));
     // For as long as the windows' prices are current nothing is drafted: a
     // row that costs 9 ms is not worth a draft. After 256 rounds (the step of
-    // the prompt before them is none) they are old and tried at the price of the one row that runs, and from the first
-    // trial on the windows are measured warm and chosen: the whole launch,
-    // once the drafts have shown how good they are.
+    // the prompt before them is none) they are old and tried at the price of
+    // the one row that runs, and from the first trial on the windows are
+    // measured warm and chosen: the whole launch, once the drafts have shown how
+    // good they are.
     let seen: Vec<Seen> = steps.lock().unwrap()[warm_up..].to_vec();
     let first = seen.iter().position(|s| s.windows > 0).expect("a window");
     assert_eq!(first, ares_sched::PRICE_OLD as usize + 2, "the first window");
