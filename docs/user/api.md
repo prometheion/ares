@@ -430,7 +430,9 @@ Refused with a 400 that names the part:
 
 - a PDF **without a text layer** (a scan, or pages that are pictures): its characters are not
   recognized, so send the text of the document;
-- a PDF **with a password**, and one that does not parse;
+- a PDF **with a password**, and one that does not parse, or that the parser fails on or takes longer
+  than a minute for (the server reads a PDF in a process of its own, so such a file ends that request
+  alone);
 - a document of another type: `image/svg+xml` is refused too (an image type is not `application/`, even
   though SVG is XML text; send it as `text/plain` or `application/xml` to have the markup read), and so
   are `application/zip` and the like;

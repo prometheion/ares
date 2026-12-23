@@ -13,9 +13,11 @@
 //! pass, in *chunks* of whole micro-batches (the many-row kernels index their input and
 //! output by row, so each buffer of a chunk is one range): the residual streams, the output
 //! of the layer's mixture of experts with its inject values (which the next read writes to
-//! the streams), the experts' f16 input and the router's picks, and the plan of the
-//! many-row kernels; the hidden values of the experts of one chunk are shared by the chunks.
-//! About 56 KiB a row on Flash-Next, against the 0.5 to 0.7 MiB of a wide step's scratch.
+//! the streams), the experts' f16 input and the router's picks, the plan of the many-row
+//! kernels, and the routed experts' fixed-point sums, which every round of the layer adds to
+//! and its end adds to the output (`wide.rs`, `Part::fold_experts`); the hidden values of the
+//! experts of one chunk are shared by the chunks. About 76 KiB a row on Flash-Next (20 of them
+//! the sums), against the 0.5 to 0.7 MiB of a wide step's scratch.
 //! Where the K and V of the context lie partly in host memory (`blocks/far.rs`), the loan
 //! also holds a copy of one layer's far slots, which every micro-batch's attention reads in
 //! place of the far pool ([`Part::pass_stage`]): a row reads the cells of its own pick, so
@@ -219,8 +221,20 @@ pub struct PassSizes {
     far_entry: u64,
 }
 
+/// Where the routed experts' sums of a chunk's rows lie ([`Part::pass_sums`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ChunkSums {
+    /// The chunk's first row among the running group's, and its rows.
+    pub first: u32,
+    pub rows: u32,
+    /// The rows' fixed-point sums, their output, and the factors of their activations.
+    pub sum: DevicePtr,
+    pub out: DevicePtr,
+    pub factors: DevicePtr,
+}
+
 /// The buffers of a chunk, in the order [`PassSizes::chunk`] gives their bytes.
-const BUFFERS: usize = 6;
+const BUFFERS: usize = 7;
 
 impl PassSizes {
     /// The sizes on a part of `role` of the model `c`.
@@ -250,8 +264,8 @@ impl PassSizes {
 
     /// The bytes of the buffers of a chunk of `rows` rows: the residual streams, the output
     /// of the mixture of experts, its inject values, the experts' f16 input, the record of
-    /// the picks and the plan of the many-row kernels (the streams and the inject values
-    /// only on a part that holds the streams).
+    /// the picks, the plan of the many-row kernels and the routed experts' fixed-point sums
+    /// (the streams and the inject values only on a part that holds the streams).
     fn chunk(&self, rows: u32) -> [u64; BUFFERS] {
         let r = u64::from(rows);
         let streams = u64::from(self.streams);
@@ -262,6 +276,7 @@ impl PassSizes {
             self.shape.rows_activation_bytes(rows),
             wide::record_bytes(&self.shape, rows),
             wide::plan_bytes(&self.shape, rows),
+            self.shape.rows_sum_bytes(rows),
         ]
     }
 
@@ -341,6 +356,7 @@ impl PassLayout {
                     xf16: address(at[3]),
                     record: address(at[4]),
                     plan: address(at[5]),
+                    sum: address(at[6]),
                 };
                 first += rows;
                 chunk
@@ -395,6 +411,8 @@ pub struct ChunkAt {
     pub xf16: DevicePtr,
     pub record: DevicePtr,
     pub plan: DevicePtr,
+    /// The routed experts' fixed-point sums of the chunk's rows.
+    pub sum: DevicePtr,
 }
 
 /// Where a pass keeps its rows on a part.
@@ -653,7 +671,7 @@ impl<B: MixtureGpu> Part<B> {
         Ok(())
     }
 
-    /// Sets the group of chunks this part runs now (`pass_round`, `pass_outputs`,
+    /// Sets the group of chunks this part runs now (`pass_round`, `pass_sums`,
     /// `pass_rows` and `pass_record_to_host` work on its chunks and rows). A new group starts
     /// the copy of the far slots from its first micro-batch again.
     pub fn pass_group(&mut self, group: Range<usize>) -> Result<(), ModelError> {
@@ -995,20 +1013,22 @@ impl<B: MixtureGpu> Part<B> {
         Some((state.at.chunks[chunk].first + row0 - group_first, all, pass_rows))
     }
 
-    /// While a pass runs: where the outputs of the running group's rows lie, per chunk its
-    /// first row among the group's, its rows and its output.
-    pub(super) fn pass_outputs(&self) -> Option<Vec<(u32, u32, DevicePtr)>> {
+    /// While a pass runs: where the routed experts' sums of the running group's rows lie, per
+    /// chunk, its first row counted among the group's, for experts of `shape`.
+    pub(super) fn pass_sums(&self, shape: &ExpertShape) -> Option<Vec<ChunkSums>> {
         let state = self.pass.as_ref().filter(|p| p.active)?;
         if state.group.is_empty() || state.group.end > state.at.chunks.len() {
             return None;
         }
         let group_first = state.at.chunks[state.group.start].first;
-        Some(
-            state.at.chunks[state.group.clone()]
-                .iter()
-                .map(|c| (c.first - group_first, c.rows, c.out))
-                .collect(),
-        )
+        let sums = state.at.chunks[state.group.clone()].iter().map(|c| ChunkSums {
+            first: c.first - group_first,
+            rows: c.rows,
+            sum: c.sum,
+            out: c.out,
+            factors: c.xf16.offset(shape.rows_activation_scales_offset(c.rows)),
+        });
+        Some(sums.collect())
     }
 
     /// In a pass: copies the experts' f16 input of the running micro-batch's `rows` rows,
@@ -1101,6 +1121,7 @@ impl<B: MixtureGpu> Part<B> {
                 if first {
                     wide.kernels
                         .plan_rows(stream, &shape, c.rows, tile, c.record, c.plan, token)?;
+                    stream.fill(c.sum, 0, shape.rows_sum_bytes(c.rows) as usize)?;
                 }
                 wide.kernels.rows_gate_up(
                     stream,
@@ -1119,8 +1140,9 @@ impl<B: MixtureGpu> Part<B> {
                     tile,
                     table,
                     c.plan,
+                    c.xf16,
                     state.at.hidden,
-                    c.out,
+                    c.sum,
                 )?;
             }
         }

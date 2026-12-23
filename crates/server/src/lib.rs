@@ -102,6 +102,9 @@ use tokio::sync::{Notify, watch};
 
 pub use crate::access::Access;
 use crate::bridge::Stop;
+pub use crate::documents::{
+    READER as PDF_READER, read_pdfs_with, serve_reader as serve_pdf_reader,
+};
 use crate::error::ApiError;
 use crate::models::Models;
 pub use crate::reasoning::ReasoningFormat;

@@ -272,9 +272,10 @@ fn main() -> Result<()> {
                 let record_buf = DeviceBuffer::new(&device, record.len() as u64)?;
                 record_buf.write(0, &record)?;
                 let hidden = DeviceBuffer::new(&device, shape.rows_hidden_bytes(n_rows))?;
-                let out = DeviceBuffer::new(&device, 4 * u64::from(n_rows) * n as u64)?;
+                // The rows' sums of the routed experts, in fixed point.
+                let sum = DeviceBuffer::new(&device, shape.rows_sum_bytes(n_rows))?;
                 // SAFETY: as above.
-                unsafe { stream.fill(out.ptr(), 0, 4 * n_rows as usize * n)? };
+                unsafe { stream.fill(sum.ptr(), 0, sum.len() as usize)? };
 
                 // The decode kernels: the same rows in batches of eight.
                 let old_us = {
@@ -393,8 +394,9 @@ fn main() -> Result<()> {
                                 tile,
                                 table_at(i),
                                 plan.ptr(),
+                                act.ptr(),
                                 hidden.ptr(),
-                                out.ptr(),
+                                sum.ptr(),
                             )
                         }
                     })?;
@@ -419,7 +421,7 @@ fn main() -> Result<()> {
                                 plan.ptr(),
                                 act.ptr(),
                                 hidden.ptr(),
-                                out.ptr(),
+                                sum.ptr(),
                             )
                         }
                     })?;

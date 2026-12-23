@@ -165,7 +165,7 @@ cells.
 | --- | --- |
 | Steps of up to eight rows with every miss uploaded (`Serve::Stream`) | The same. A text gives its first run's logits when read again after `Session::restart` in the same slot, after other texts there, and in another process; in a layer split and a tensor split, in any order of texts. |
 | The CPU computing misses | Other bits, accepted (the owner's rule): its sums are not the device's (two runs differ by KL 0.006, top-1 96.8 %, over 1000 tokens). |
-| Wide steps | Other bits, accepted: a wide step's rounds add experts into the rows with `red.add` in arrival order (KL 0.0065). Runtime tests judge every token. Where an answer parts from the reference's later on, a router picked at a near tie along the prompt (#168): on the made-up models every pick of the device is the top-k of the reference's router run on the device's own input to it (in the n-gram layer too, behind the n-gram block computed from the device's residual), and the first pick that parts from the reference lies 3e-4 to 5e-4 of the logits' RMS from the next (`qwen4exp_device`, `picks_that_are_not_the_references_are_near_ties`); later rows then read a residual further off than one step's error. So the judge takes a token that is a near tie of the reference (0.13 of the RMS, `assert_near_the_reference`); where the prompt ran in wide steps or a pass layer by layer (`assert_near_the_reference_after_drift`) also one within three near ties (0.39) of the reference, exact or rounding as the decode kernels do (`Reference::round_activations`): the furthest seen was 0.301 behind the exact reference and 0.328 behind the rounding one (a prompt passed layer by layer); the answer of another made-up model lies 0.6 and then 1.4 to 5 behind. |
+| Wide steps | Other bits than steps of up to eight rows, accepted: the many-row kernels read f16 rows and their sums of a row's experts are fixed point, the same bits in whatever order the rounds and the CPU's sums add (#363; until 2026-12-21 f32 `red.add` in arrival order, so two runs differed already, KL 0.0065). Where the CPU takes misses of a wide step, which it takes depends on when the experts arrive. Runtime tests judge every token. Where an answer parts from the reference's later on, a router picked at a near tie along the prompt (#168): on the made-up models every pick of the device is the top-k of the reference's router run on the device's own input to it (in the n-gram layer too, behind the n-gram block computed from the device's residual), and the first pick that parts from the reference lies 3e-4 to 5e-4 of the logits' RMS from the next (`qwen4exp_device`, `picks_that_are_not_the_references_are_near_ties`); later rows then read a residual further off than one step's error. So the judge takes a token that is a near tie of the reference (0.13 of the RMS, `assert_near_the_reference`); where the prompt ran in wide steps or a pass layer by layer (`assert_near_the_reference_after_drift`) also one within three near ties (0.39) of the reference, exact or rounding as the decode kernels do (`Reference::round_activations`): the furthest seen was 0.301 behind the exact reference and 0.328 behind the rounding one (a prompt passed layer by layer); the answer of another made-up model lies 0.6 and then 1.4 to 5 behind. |
 | Two loads, tensor split | The same for the same files, options and cards (#167): a device owns the share of experts its room for slots covers (`Placement::owner`), figured from the room it would have if nothing else held its memory (`ares_gpu::Device::room_of_whole`: the whole memory less the reserve, or the cap; `DeviceMemory::share_basis`) and taken in 64ths (`SHARE_STEPS`), so the free VRAM at load moves no owner. The slots themselves still follow the free VRAM (a device owns about as many experts with less room, and misses more of them). The worker's role is the trial's, remembered per model and cards (`roles.rs`); without a directory to keep it in it is timed at every load and may differ. A layer split has no such division. |
 
 Why decode steps repeat: what depends on the run (which tier holds an expert, when an upload
@@ -339,8 +339,11 @@ decided at load:
    miss where it is served from. An upload where the RAM tier holds all it wants; for the share of
    its want RAM does not hold (`KvRam::tier_held`) also a read from the drive, at the rate the load
    measures on the model's file (32 MiB at random places from four threads, as the self-check
-   reads). A 2 MiB read at 3 GB/s is about 0.7 ms against an upload's 85 us, so on a machine short
-   of RAM (#194) a slot spares several times more and fewer pages stay near.
+   reads; the fastest of three rounds at other places, since other work on the drive makes a round
+   slower and never faster: one round gave 0.79 to 1.17 GiB/s from start to start on one machine,
+   and the price of 1024 far copies as slots followed it from 864 to 1300 us, #363). A 2 MiB read
+   at 3 GB/s is about 0.7 ms against an upload's 85 us, so on a machine short of RAM (#194) a slot
+   spares several times more and fewer pages stay near.
 4. *By value per byte* (`crates/runtime/src/worth.rs`, `server/src/load/qwen4exp/value.rs`). The
    load reads the usage profile before it plans (`value::usage_heat`) and prices each device's
    slots layer by layer: a slot holding the `n`th hottest expert the device owns of a layer spares
@@ -363,9 +366,29 @@ decided at load:
 
 A model without experts gains nothing from VRAM as slots and keeps as many near pages as fit. The
 load logs what it measured and decided (`plan: near pages of K and V by value per byte: ...; per
-device: ...`, with the tier's holding and the drive's rate) and the store's split per layer
+device: ...`, with the tier's holding, the drive's rate and its slowest round, and for the near
+page after the last and for the copies of far blocks what they would spare and cost: the margin
+the plan won by) and the store's split per layer
 (`device N: the expert store's VRAM slots per layer, layers F on: [...]`). The outlook (`ares
 setup`, the self-check) measures nothing and counts page 0 alone.
+
+What may change the plan from one start to the next with the same binary, flags and machine: the
+usage profile (it learns from every request, and a load reads it before it plans; in one server of
+#363 the last slot of a layer spared 49 to 60 us at the first load and 22 to 28 us at the three
+after it, and the copies won from the second on), the share of
+its want the RAM tier holds (the RAM free at load), the VRAM free at load, and the measured prices,
+of which the drive's rate varied most. The decisions are where gain and cost cross, so a near page
+or the copies flip where they win by little; the log says by how much. On two cards on every
+layer the mixer is measured too, as the device whose reads are fastest
+([`devices.md`](devices.md), "The second card as an expert tier"); another mixer is another
+plan, and the replies of the two differ in their last bits. So may the price of a step measured
+at load, which decides how a prompt is cut into steps. Within one start a greedy reply repeats
+bit for bit where the GPUs compute every expert of a step (the routed experts add in fixed
+point); where the CPU computes misses, which it takes follows when experts arrive, and its own
+arithmetic moved the 35B's log-probs by up to 0.14 nats from the first generated token on (Q6_K,
+`--ram 8G`), enough to flip a near tie. From start to start, with every expert on the GPUs, its
+tokens held over eight starts and its log-probs were the same bits in five
+([`qwen4-35b.md`](../experiments/qwen4-35b.md), "The routed experts' sums in fixed point").
 
 Not built (#211): near pages per layer (the attention kernels would take a near count per layer
 instead of the table's far bit), and the locality of the indexer's picks (page 0 and the system
