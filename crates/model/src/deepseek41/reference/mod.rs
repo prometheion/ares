@@ -17,7 +17,7 @@
 //! tokens one after another, which is how the model is causal and how a long
 //! generation avoids recomputing the prefix.
 
-mod ops;
+pub(crate) mod ops;
 
 use std::sync::Mutex;
 

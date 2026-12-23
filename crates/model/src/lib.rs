@@ -23,6 +23,7 @@ pub mod deepseek41;
 pub mod dense;
 pub mod dflash;
 pub mod drafters;
+pub mod dspark;
 pub mod files;
 pub mod lora;
 pub mod mixture;
