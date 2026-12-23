@@ -170,11 +170,11 @@ impl Asked {
                 "shares of the attention heads do nothing for a deepseek41 model on one device",
             ));
         }
-        let kv = options.kv.unwrap_or((CacheFormat::Q8, CacheFormat::Q8));
-        if kv != (CacheFormat::Q8, CacheFormat::Q8) {
+        let kv = options.kv.unwrap_or((CacheFormat::F16, CacheFormat::F16));
+        if kv != (CacheFormat::F16, CacheFormat::F16) {
             return Err(refuse(format!(
-                "--kv {},{}: a deepseek41 model keeps K in q8 and V in q8 in this build (its \
-                 pages are q8)",
+                "--kv {},{}: a deepseek41 model keeps K in f16 and V in f16 in this build (its \
+                 rounded rows are exact in f16)",
                 plan::format_name(kv.0),
                 plan::format_name(kv.1),
             )));
@@ -956,7 +956,7 @@ mod tests {
             parallel: Some(MAX_ROWS),
             batch: Some(MAX_ROWS),
             ubatch: Some(MAX_ROWS),
-            kv: Some((CacheFormat::Q8, CacheFormat::Q8)),
+            kv: Some((CacheFormat::F16, CacheFormat::F16)),
             ..options
         };
         super::super::outlook::check(&gguf, &single, false).unwrap();
@@ -994,7 +994,7 @@ mod tests {
         refused(&|o| o.devices = Some(vec![0, 1]), "--devices");
         refused(&|o| o.shares = Some(vec![0.5, 0.5]), "--shares");
         refused(&|o| o.attention = AttentionShares::Given(vec![0.5, 0.5]), "attention heads");
-        refused(&|o| o.kv = Some((CacheFormat::F16, CacheFormat::F16)), "--kv");
+        refused(&|o| o.kv = Some((CacheFormat::Q8, CacheFormat::Q8)), "--kv");
         refused(&|o| o.batch = Some(MAX_ROWS + 8), "--batch-size");
         refused(&|o| o.ubatch = Some(MAX_ROWS + 8), "--ubatch-size");
         refused(&|o| o.parallel = Some(MAX_ROWS + 1), "--parallel");
@@ -1047,17 +1047,17 @@ mod tests {
             parallel: Some(2),
             batch: Some(4),
             ubatch: Some(4),
-            kv: Some((CacheFormat::Q8, CacheFormat::Q8)),
+            kv: Some((CacheFormat::F16, CacheFormat::F16)),
             ..LoadOptions::new(path.clone())
         };
         let asked = Asked::read(&gguf, &config, &options, false).unwrap();
-        assert_eq!(asked.kv, (CacheFormat::Q8, CacheFormat::Q8));
+        assert_eq!(asked.kv, (CacheFormat::F16, CacheFormat::F16));
         assert_eq!(asked.parallel, 2);
         assert_eq!(asked.context, Some(64));
         assert_eq!(asked.max_rows, 4);
         assert_eq!(asked.step_rows, 4);
         let default = Asked::read(&gguf, &config, &LoadOptions::new(path.clone()), false).unwrap();
-        assert_eq!(default.kv, (CacheFormat::Q8, CacheFormat::Q8));
+        assert_eq!(default.kv, (CacheFormat::F16, CacheFormat::F16));
         assert_eq!(default.parallel, DEFAULT_PARALLEL);
         assert_eq!(default.context, None);
         assert_eq!(default.max_rows, MAX_ROWS);
@@ -1108,7 +1108,7 @@ mod tests {
         let (path, gguf) = model_file("build");
         let config = Config::from_gguf(&gguf).unwrap();
         let asked = Asked {
-            kv: (CacheFormat::Q8, CacheFormat::Q8),
+            kv: (CacheFormat::F16, CacheFormat::F16),
             parallel: 2,
             context: Some(64),
             max_rows: 4,
@@ -1183,7 +1183,7 @@ mod tests {
         assert_eq!(load_profile(&options, &key), Some(profile.clone()));
 
         let asked = Asked {
-            kv: (CacheFormat::Q8, CacheFormat::Q8),
+            kv: (CacheFormat::F16, CacheFormat::F16),
             parallel: 1,
             context: Some(64),
             max_rows: 1,
@@ -1220,7 +1220,7 @@ mod tests {
         );
         let profile = ExpertProfile::new(other);
         let asked = Asked {
-            kv: (CacheFormat::Q8, CacheFormat::Q8),
+            kv: (CacheFormat::F16, CacheFormat::F16),
             parallel: 1,
             context: Some(64),
             max_rows: 1,

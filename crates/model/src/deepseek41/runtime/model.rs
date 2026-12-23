@@ -289,7 +289,7 @@ impl<B: Gpu> DeepSeek41<B> {
         let mut out = crate::pipeline::model::fingerprint_files("deepseek41", &self.gguf, None);
         out.extend_from_slice(&state::config_tag(&self.config));
         let settings = format!(
-            "device cuda 0 page {} kv {} keys {} checkpoint {} formats q8/q8 q8-keys f16-keys precision fp8/fp4 state-version 1",
+            "device cuda 0 page {} kv {} keys {} checkpoint {} formats f16/f16 f16-keys precision fp8/fp4 state-version 1",
             self.layout.page_bytes,
             self.layout.kv_entry_bytes,
             self.layout.key_slot_bytes,

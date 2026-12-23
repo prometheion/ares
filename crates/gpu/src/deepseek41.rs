@@ -352,4 +352,72 @@ pub trait DeepSeek41Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Siz
         n_head: u32,
         dim: u32,
     ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::matvec_precise`.
+    unsafe fn matvec_precise(
+        &self,
+        stream: &B::Stream,
+        ty: GgmlType,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+    ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::rope_table_f64`.
+    unsafe fn rope_table_f64(
+        &self,
+        stream: &B::Stream,
+        positions: DevicePtr,
+        table: DevicePtr,
+        rot: u32,
+        rows: u32,
+        freqs: DevicePtr,
+    ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::finish_exact`.
+    unsafe fn finish_exact(
+        &self,
+        stream: &B::Stream,
+        x: DevicePtr,
+        n_vec: u32,
+        len: u32,
+        stride: u64,
+        weight: Option<DevicePtr>,
+        eps: f32,
+        rope_dim: u32,
+        vectors_per_position: u32,
+        rope: Option<DevicePtr>,
+        inverse: bool,
+        quant: u32,
+        dst: Option<DevicePtr>,
+        dst_stride: u64,
+    ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::attn_exact`.
+    unsafe fn attn_exact(
+        &self,
+        stream: &B::Stream,
+        q: DevicePtr,
+        sinks: DevicePtr,
+        win_pool: DevicePtr,
+        pos: u32,
+        win_cap: u32,
+        win_rows: u32,
+        comp_pool: DevicePtr,
+        page_table: DevicePtr,
+        table_base: u32,
+        entry_bytes: u32,
+        row_bytes: u32,
+        cells: DevicePtr,
+        n_cells: u32,
+        out: DevicePtr,
+    ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::weighted_add_f32`.
+    unsafe fn weighted_add_f32(
+        &self,
+        stream: &B::Stream,
+        out: DevicePtr,
+        x: DevicePtr,
+        n: u32,
+        weight: f32,
+    ) -> Result<()>;
 }

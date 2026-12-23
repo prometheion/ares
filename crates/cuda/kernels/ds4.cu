@@ -1,6 +1,6 @@
 // The DeepSeek-V4.1 kernels of the reference path: embedding streams,
 // hyper-connections and their initial state, the rotaries and row finishing
-// (norm, RoPE, reference roundings), the storage of q8 rows and indexer keys,
+// (norm, RoPE, reference roundings), the storage of q8/f16 rows and indexer keys,
 // sparse attention, the compressor pool, the indexer queries, keys, scores,
 // candidate blocks and selection, the clamped SwiGLU of the shared expert, and
 // the Engram row dequantisation and gate.
@@ -31,6 +31,97 @@ static __device__ __forceinline__ float ares_ds4_bf16_round(float x) {
     return __uint_as_float(bits);
 }
 
+static __device__ __forceinline__ double ares_ds4_warp_sum_d(double v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, offset);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ double ares_ds4_block_sum_d(double v, double* partial) {
+    v = ares_ds4_warp_sum_d(v);
+    const uint32_t lane = threadIdx.x & 31u;
+    if (lane == 0u) partial[threadIdx.x >> 5] = v;
+    __syncthreads();
+    const uint32_t n_warps = blockDim.x >> 5;
+    return ares_ds4_warp_sum_d(lane < n_warps ? partial[lane] : 0.0);
+}
+
+// y = W x for one activation row, summing each output in double from the f32 values
+// of the weights and activations. Grid ceil(n_out / 8), block 256 (8 warps of one
+// output row).
+template <uint32_t TY>
+static __device__ __forceinline__ void ares_ds4_mv_precise(const uint8_t* __restrict__ w,
+                                                            const int8_t* __restrict__ aq,
+                                                            float* __restrict__ y, uint32_t n_in,
+                                                            uint32_t n_out, uint32_t n_batch) {
+    using T = AresWeight<TY>;
+    const float* __restrict__ x =
+        reinterpret_cast<const float*>(aq + ares_act_x_offset(static_cast<size_t>(n_batch) * n_in));
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= n_out) return;
+    const size_t row_bytes = static_cast<size_t>(n_in / T::VALUES) * T::BYTES;
+    const uint8_t* wrow = w + static_cast<size_t>(row) * row_bytes;
+    double acc = 0.0;
+    for (uint32_t e = lane; e < n_in; e += 32u) {
+        acc += static_cast<double>(T::value(wrow, e)) *
+               static_cast<double>(x[static_cast<size_t>(e)]);
+    }
+    acc = ares_ds4_warp_sum_d(acc);
+    if (lane == 0u && row < n_out) y[row] = static_cast<float>(acc);
+}
+
+#define ARES_DS4_MV_PRECISE(NAME, TY)                                                          \
+    extern "C" __global__ void __launch_bounds__(256) ares_ds4_mv_precise_##NAME(             \
+        const uint8_t* w, const int8_t* aq, float* y, uint32_t n_in, uint32_t n_out,          \
+        uint32_t n_batch) {                                                                    \
+        ares_ds4_mv_precise<TY>(w, aq, y, n_in, n_out, n_batch);                               \
+    }
+ARES_DS4_MV_PRECISE(q4_K, 12)
+ARES_DS4_MV_PRECISE(q5_K, 13)
+ARES_DS4_MV_PRECISE(q6_K, 14)
+ARES_DS4_MV_PRECISE(q3_K, 11)
+ARES_DS4_MV_PRECISE(q2_K, 10)
+ARES_DS4_MV_PRECISE(iq4_xs, 23)
+ARES_DS4_MV_PRECISE(iq4_nl, 20)
+ARES_DS4_MV_PRECISE(iq3_s, 21)
+ARES_DS4_MV_PRECISE(iq3_xxs, 18)
+ARES_DS4_MV_PRECISE(iq2_s, 22)
+ARES_DS4_MV_PRECISE(iq2_xs, 17)
+ARES_DS4_MV_PRECISE(iq2_xxs, 16)
+ARES_DS4_MV_PRECISE(iq1_s, 19)
+ARES_DS4_MV_PRECISE(iq1_m, 29)
+ARES_DS4_MV_PRECISE(q8_0, 8)
+ARES_DS4_MV_PRECISE(q4_0, 2)
+ARES_DS4_MV_PRECISE(q4_1, 3)
+ARES_DS4_MV_PRECISE(q5_0, 6)
+ARES_DS4_MV_PRECISE(q5_1, 7)
+ARES_DS4_MV_PRECISE(tq1_0, 34)
+ARES_DS4_MV_PRECISE(tq2_0, 35)
+ARES_DS4_MV_PRECISE(mxfp4, 39)
+ARES_DS4_MV_PRECISE(nvfp4, 40)
+ARES_DS4_MV_PRECISE(q1_0, 41)
+ARES_DS4_MV_PRECISE(q2_0, 42)
+ARES_DS4_MV_PRECISE(f32, 0)
+ARES_DS4_MV_PRECISE(f16, 1)
+ARES_DS4_MV_PRECISE(bf16, 30)
+
+static __device__ __forceinline__ float ares_ds4_silu_exact(float x) {
+    return static_cast<float>(static_cast<double>(x) / (1.0 + exp(-static_cast<double>(x))));
+}
+
+static __device__ __forceinline__ float ares_ds4_swiglu_exact(float g, float u, float lim) {
+    if (lim > 0.0f) {
+        if (g > lim) g = lim;
+        if (u > lim) u = lim;
+        else if (u < -lim) u = -lim;
+    }
+    return ares_ds4_silu_exact(g) * u;
+}
+
 // h[(row * hc + s) * dim + e] = bf16(row[row * dim + e]) for s < hc.
 // Grid rows, 256 threads.
 ARES_KERNEL ares_ds4_embed_streams(const float* row, float* h, uint32_t rows, uint32_t dim,
@@ -58,32 +149,41 @@ ARES_KERNEL ares_ds4_init_pre(float* pre, uint32_t rows, uint32_t hc) {
 // mixes[row * 32 + m] = (h · fn[m]) / rms(h). Grid (n_mix, rows), 256 threads.
 ARES_KERNEL ares_ds4_hc_mix(const float* h, const float* fn, uint32_t hcdim, uint32_t n_mix,
                             uint32_t rows, float eps, float* mixes) {
-    __shared__ float partial[32];
+    __shared__ double partial[32];
     const uint32_t m = blockIdx.x;
     const uint32_t r = blockIdx.y;
     if (m >= n_mix || r >= rows) return;
     const float* row = h + uint64_t(r) * hcdim;
     const float* f = fn + uint64_t(m) * hcdim;
-    float dot = 0.0f;
-    float ss = 0.0f;
+    double dot = 0.0;
+    double ss = 0.0;
     const uint32_t words = hcdim / 4;
     const float4* rv = reinterpret_cast<const float4*>(row);
     const float4* fv = reinterpret_cast<const float4*>(f);
     for (uint32_t i = threadIdx.x; i < words; i += blockDim.x) {
         const float4 a = rv[i];
         const float4 b = fv[i];
-        dot += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-        ss += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+        dot += static_cast<double>(a.x) * static_cast<double>(b.x) +
+               static_cast<double>(a.y) * static_cast<double>(b.y) +
+               static_cast<double>(a.z) * static_cast<double>(b.z) +
+               static_cast<double>(a.w) * static_cast<double>(b.w);
+        ss += static_cast<double>(a.x) * static_cast<double>(a.x) +
+              static_cast<double>(a.y) * static_cast<double>(a.y) +
+              static_cast<double>(a.z) * static_cast<double>(a.z) +
+              static_cast<double>(a.w) * static_cast<double>(a.w);
     }
     for (uint32_t i = words * 4 + threadIdx.x; i < hcdim; i += blockDim.x) {
-        const float a = row[i];
-        dot += a * f[i];
+        const double a = static_cast<double>(row[i]);
+        const double b = static_cast<double>(f[i]);
+        dot += a * b;
         ss += a * a;
     }
-    dot = ares_block_sum(dot, partial);
+    dot = ares_ds4_block_sum_d(dot, partial);
     __syncthreads();
-    ss = ares_block_sum(ss, partial);
-    mixes[uint64_t(r) * 32 + m] = dot * rsqrtf(ss / float(hcdim) + eps);
+    ss = ares_ds4_block_sum_d(ss, partial);
+    const double inv = 1.0 / sqrt(ss / static_cast<double>(hcdim) + static_cast<double>(eps));
+    const float cast_dot = static_cast<float>(dot);
+    mixes[uint64_t(r) * 32 + m] = static_cast<float>(static_cast<double>(cast_dot) * inv);
 }
 
 // Splits the mixes of each row into pre, post and comb, with the sinkhorn
@@ -95,6 +195,7 @@ ARES_KERNEL ares_ds4_hc_split(const float* mixes, const float* scale, const floa
     if (r >= rows || hc == 0 || hc > 8) return;
     if (threadIdx.x != 0) return;
     const float* mix = mixes + uint64_t(r) * 32;
+    const double e = static_cast<double>(eps);
     for (uint32_t s = 0; s < 8; ++s) {
         pre[uint64_t(r) * 8 + s] = 0.0f;
         post[uint64_t(r) * 8 + s] = 0.0f;
@@ -103,53 +204,57 @@ ARES_KERNEL ares_ds4_hc_split(const float* mixes, const float* scale, const floa
         comb_out[uint64_t(r) * 64 + s] = 0.0f;
     }
     for (uint32_t i = 0; i < hc; ++i) {
-        float raw = mix[i] * scale[0] + base[i];
-        pre[uint64_t(r) * 8 + i] = 1.0f / (1.0f + expf(-raw)) + eps;
-        raw = mix[hc + i] * scale[1] + base[hc + i];
-        post[uint64_t(r) * 8 + i] = 2.0f / (1.0f + expf(-raw));
+        double raw = static_cast<double>(mix[i]) * static_cast<double>(scale[0]) +
+                     static_cast<double>(base[i]);
+        pre[uint64_t(r) * 8 + i] =
+            static_cast<float>(1.0 / (1.0 + exp(-raw)) + e);
+        raw = static_cast<double>(mix[hc + i]) * static_cast<double>(scale[1]) +
+              static_cast<double>(base[hc + i]);
+        post[uint64_t(r) * 8 + i] = static_cast<float>(2.0 / (1.0 + exp(-raw)));
     }
-    float c[64];
+    double c[64];
     for (uint32_t j = 0; j < hc; ++j) {
-        float m = -FLT_MAX;
+        double m = -DBL_MAX;
         for (uint32_t k = 0; k < hc; ++k) {
             const uint32_t at = 2 * hc + j * hc + k;
-            const float raw = mix[at] * scale[2] + base[at];
+            const double raw = static_cast<double>(mix[at]) * static_cast<double>(scale[2]) +
+                               static_cast<double>(base[at]);
             c[j * hc + k] = raw;
-            m = fmaxf(m, raw);
+            m = fmax(m, raw);
         }
-        float sum = 0.0f;
+        double sum = 0.0;
         for (uint32_t k = 0; k < hc; ++k) {
-            const float e = expf(c[j * hc + k] - m);
-            c[j * hc + k] = e;
-            sum += e;
+            const double ex = exp(c[j * hc + k] - m);
+            c[j * hc + k] = ex;
+            sum += ex;
         }
         for (uint32_t k = 0; k < hc; ++k) {
-            c[j * hc + k] = c[j * hc + k] / sum + eps;
+            c[j * hc + k] = c[j * hc + k] / sum + e;
         }
     }
     for (uint32_t k = 0; k < hc; ++k) {
-        float col = 0.0f;
+        double col = 0.0;
         for (uint32_t j = 0; j < hc; ++j) col += c[j * hc + k];
-        const float den = col + eps;
+        const double den = col + e;
         for (uint32_t j = 0; j < hc; ++j) c[j * hc + k] /= den;
     }
     for (uint32_t it = 1; it < iters; ++it) {
         for (uint32_t j = 0; j < hc; ++j) {
-            float row = 0.0f;
+            double row = 0.0;
             for (uint32_t k = 0; k < hc; ++k) row += c[j * hc + k];
-            const float den = row + eps;
+            const double den = row + e;
             for (uint32_t k = 0; k < hc; ++k) c[j * hc + k] /= den;
         }
         for (uint32_t k = 0; k < hc; ++k) {
-            float col = 0.0f;
+            double col = 0.0;
             for (uint32_t j = 0; j < hc; ++j) col += c[j * hc + k];
-            const float den = col + eps;
+            const double den = col + e;
             for (uint32_t j = 0; j < hc; ++j) c[j * hc + k] /= den;
         }
     }
     for (uint32_t j = 0; j < hc; ++j) {
         for (uint32_t k = 0; k < hc; ++k) {
-            comb_out[uint64_t(r) * 64 + j * hc + k] = c[j * hc + k];
+            comb_out[uint64_t(r) * 64 + j * hc + k] = static_cast<float>(c[j * hc + k]);
         }
     }
 }
@@ -158,30 +263,33 @@ ARES_KERNEL ares_ds4_hc_split(const float* mixes, const float* scale, const floa
 // where weight may be absent. Grid rows, 1024 threads.
 ARES_KERNEL ares_ds4_hc_pre_norm(const float* h, const float* mix, const float* weight,
                                  uint32_t dim, uint32_t hc, uint32_t rows, float eps, float* x) {
-    __shared__ float partial[32];
+    __shared__ double partial[32];
     const uint32_t r = blockIdx.x;
     if (r >= rows) return;
     float* out = x + uint64_t(r) * dim;
     const float* row = h + uint64_t(r) * hc * dim;
     const float* p = mix + uint64_t(r) * 32;
     float local[8];
-    float ss = 0.0f;
+    double ss = 0.0;
     uint32_t count = 0;
     for (uint32_t e = threadIdx.x; e < dim; e += blockDim.x) {
-        float v = 0.0f;
+        double v = 0.0;
         for (uint32_t s = 0; s < hc; ++s) {
-            v += p[s] * row[uint64_t(s) * dim + e];
+            v += static_cast<double>(p[s]) * static_cast<double>(row[uint64_t(s) * dim + e]);
         }
-        if (count < 8) local[count] = v;
-        ss += v * v;
+        const float vf = static_cast<float>(v);
+        if (count < 8) local[count] = vf;
+        const double xd = static_cast<double>(vf);
+        ss += xd * xd;
         ++count;
     }
-    ss = ares_block_sum(ss, partial);
-    const float inv = rsqrtf(ss / float(dim) + eps);
+    ss = ares_ds4_block_sum_d(ss, partial);
+    const double inv = 1.0 / sqrt(ss / static_cast<double>(dim) + static_cast<double>(eps));
     uint32_t i = 0;
     for (uint32_t e = threadIdx.x; e < dim; e += blockDim.x, ++i) {
-        const float v = i < 8 ? local[i] : 0.0f;
-        out[e] = v * inv * (weight != nullptr ? weight[e] : 1.0f);
+        const double v = i < 8 ? static_cast<double>(local[i]) : 0.0;
+        const double w = weight != nullptr ? static_cast<double>(weight[e]) : 1.0;
+        out[e] = static_cast<float>(v * inv * w);
     }
 }
 
@@ -194,19 +302,19 @@ ARES_KERNEL ares_ds4_hc_post(const float* y, const float* res, const float* post
     const uint32_t e = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t r = blockIdx.y;
     if (e >= dim || r >= rows) return;
-    const float yv = y[uint64_t(r) * dim + e];
-    float rv[8];
+    const double yv = static_cast<double>(y[uint64_t(r) * dim + e]);
+    double rv[8];
     for (uint32_t j = 0; j < hc; ++j) {
-        rv[j] = res[(uint64_t(r) * hc + j) * dim + e];
+        rv[j] = static_cast<double>(res[(uint64_t(r) * hc + j) * dim + e]);
     }
     const float* p = post + uint64_t(r) * 8;
     const float* c = comb + uint64_t(r) * 64;
     for (uint32_t k = 0; k < hc; ++k) {
-        float sum = p[k] * yv;
+        double sum = static_cast<double>(p[k]) * yv;
         for (uint32_t j = 0; j < hc; ++j) {
-            sum += c[j * hc + k] * rv[j];
+            sum += static_cast<double>(c[j * hc + k]) * rv[j];
         }
-        out[(uint64_t(r) * hc + k) * dim + e] = sum;
+        out[(uint64_t(r) * hc + k) * dim + e] = static_cast<float>(sum);
     }
 }
 
@@ -477,7 +585,8 @@ ARES_KERNEL ares_ds4_finish_f32(float* x, uint32_t n_vec, uint32_t len, uint64_t
 // --- Storing rows into Ares' attention pools -------------------------------
 
 // Stores n_vec rows of len f32 values as q8 rows of Ares in both the K and the
-// V row of the cell of a converted entry, or as f16 rows of an exact entry.
+// V row of the cell of a converted entry, as f16 rows of a converted entry when
+// the geometry is f16/f16, or as f16 rows of an exact entry.
 // Cell v is cells[v], or cell0 + v * cell_step when cells is null. Its entry
 // is attn_table[table_base + cell / 128]. The pools use AttnGeo from cfg; the
 // geometry is the DeepSeek one with one KV head, whose local head 0 is written.
@@ -511,20 +620,30 @@ ARES_KERNEL ares_ds4_store_entry_rows(const float* src, uint32_t n_vec, uint32_t
         uint8_t* head = conv_pool + static_cast<size_t>(slot) * g.entry_c;
         uint8_t* dst_k = head + g.k_rows_off + static_cast<size_t>(cell_in_tile) * g.rbk;
         uint8_t* dst_v = head + g.v_rows_off + static_cast<size_t>(cell_in_tile) * g.rbv;
-        for (uint32_t group = warp; group < groups; group += group_step) {
-            const float value = row[static_cast<size_t>(group) * 32 + lane];
-            const float rotated = rotate32(value, lane);
-            uint8_t* encoded = group_bytes[warp];
-            encode_group(rotated, 8, encoded, lane);
-            __syncwarp();
-            uint8_t* k_out = dst_k + static_cast<size_t>(group) * 34;
-            uint8_t* v_out = dst_v + static_cast<size_t>(group) * 34;
-            for (uint32_t i = lane; i < 34; i += 32) {
-                const uint8_t byte = encoded[i];
-                k_out[i] = byte;
-                v_out[i] = byte;
+        if (g.kf == FMT_F16 && g.vf == FMT_F16) {
+            for (uint32_t group = warp; group < groups; group += group_step) {
+                const float value = row[static_cast<size_t>(group) * 32 + lane];
+                const unsigned short half = static_cast<unsigned short>(to_f16_saturating(value));
+                const size_t at = (static_cast<size_t>(group) * 32 + lane) * 2;
+                *reinterpret_cast<unsigned short*>(dst_k + at) = half;
+                *reinterpret_cast<unsigned short*>(dst_v + at) = half;
             }
-            __syncwarp();
+        } else {
+            for (uint32_t group = warp; group < groups; group += group_step) {
+                const float value = row[static_cast<size_t>(group) * 32 + lane];
+                const float rotated = rotate32(value, lane);
+                uint8_t* encoded = group_bytes[warp];
+                encode_group(rotated, 8, encoded, lane);
+                __syncwarp();
+                uint8_t* k_out = dst_k + static_cast<size_t>(group) * 34;
+                uint8_t* v_out = dst_v + static_cast<size_t>(group) * 34;
+                for (uint32_t i = lane; i < 34; i += 32) {
+                    const uint8_t byte = encoded[i];
+                    k_out[i] = byte;
+                    v_out[i] = byte;
+                }
+                __syncwarp();
+            }
         }
     } else {
         uint8_t* head = exact_pool + static_cast<size_t>(entry) * g.entry_e;
@@ -652,7 +771,7 @@ ARES_KERNEL ares_ds4_compress_pool(const float* kv_proj, const float* gate_proj,
                                    const float* weight, float* kv_state, float* score_state,
                                    uint32_t ratio, int64_t p0, uint32_t rows, uint32_t dim,
                                    float eps, float* latent) {
-    __shared__ float partial[32];
+    __shared__ double partial[32];
     const uint32_t tid = threadIdx.x;
 
     if (ratio == 1) {
@@ -660,16 +779,19 @@ ARES_KERNEL ares_ds4_compress_pool(const float* kv_proj, const float* gate_proj,
         if (t >= rows) return;
         const float* x = kv_proj + (size_t)t * dim;
         float* out = latent + (size_t)t * dim;
-        float ss = 0.0f;
+        double ss = 0.0;
         for (uint32_t e = tid; e < dim; e += blockDim.x) {
             const float v = x[e];
             out[e] = v;
-            ss += v * v;
+            const double d = static_cast<double>(v);
+            ss += d * d;
         }
-        ss = ares_block_sum(ss, partial);
-        const float inv = rsqrtf(ss / (float)dim + eps);
+        ss = ares_ds4_block_sum_d(ss, partial);
+        const double inv = 1.0 / sqrt(ss / static_cast<double>(dim) + static_cast<double>(eps));
         for (uint32_t e = tid; e < dim; e += blockDim.x) {
-            out[e] = out[e] * inv * weight[e];
+            const double v = static_cast<double>(out[e]);
+            const double w = static_cast<double>(weight[e]);
+            out[e] = static_cast<float>(v * inv * w);
         }
         return;
     }
@@ -685,29 +807,33 @@ ARES_KERNEL ares_ds4_compress_pool(const float* kv_proj, const float* gate_proj,
         __syncthreads();
         if ((pos + 1) % (int64_t)ratio != 0) continue;
 
-        float ss = 0.0f;
+        double ss = 0.0;
         float* out = latent + (size_t)g * dim;
         for (uint32_t e = tid; e < dim; e += blockDim.x) {
-            float m = -FLT_MAX;
+            double m = -DBL_MAX;
             for (uint32_t s = 0; s < ratio; ++s) {
-                m = fmaxf(m, score_state[(size_t)s * dim + e]);
+                m = fmax(m, static_cast<double>(score_state[(size_t)s * dim + e]));
             }
-            float den = 0.0f;
+            double den = 0.0;
             for (uint32_t s = 0; s < ratio; ++s) {
-                den += expf(score_state[(size_t)s * dim + e] - m);
+                den += exp(static_cast<double>(score_state[(size_t)s * dim + e]) - m);
             }
-            float acc = 0.0f;
+            double acc = 0.0;
             for (uint32_t s = 0; s < ratio; ++s) {
-                acc += kv_state[(size_t)s * dim + e] *
-                       (expf(score_state[(size_t)s * dim + e] - m) / den);
+                const double w = exp(static_cast<double>(score_state[(size_t)s * dim + e]) - m) / den;
+                acc += w * static_cast<double>(kv_state[(size_t)s * dim + e]);
             }
-            out[e] = acc;
-            ss += acc * acc;
+            const float af = static_cast<float>(acc);
+            out[e] = af;
+            const double ad = static_cast<double>(af);
+            ss += ad * ad;
         }
-        ss = ares_block_sum(ss, partial);
-        const float inv = rsqrtf(ss / (float)dim + eps);
+        ss = ares_ds4_block_sum_d(ss, partial);
+        const double inv = 1.0 / sqrt(ss / static_cast<double>(dim) + static_cast<double>(eps));
         for (uint32_t e = tid; e < dim; e += blockDim.x) {
-            out[e] = out[e] * inv * weight[e];
+            const double v = static_cast<double>(out[e]);
+            const double w = static_cast<double>(weight[e]);
+            out[e] = static_cast<float>(v * inv * w);
         }
         ++g;
         __syncthreads();
@@ -1676,8 +1802,8 @@ ARES_KERNEL ares_ds4_swiglu_clamp_quant(const float* gate, const float* up, floa
     if (live) {
         const float4 g = reinterpret_cast<const float4*>(gate)[chunk];
         const float4 u = reinterpret_cast<const float4*>(up)[chunk];
-        y = make_float4(ares_swiglu_clamped(g.x, u.x, lim), ares_swiglu_clamped(g.y, u.y, lim),
-                        ares_swiglu_clamped(g.z, u.z, lim), ares_swiglu_clamped(g.w, u.w, lim));
+        y = make_float4(ares_ds4_swiglu_exact(g.x, u.x, lim), ares_ds4_swiglu_exact(g.y, u.y, lim),
+                        ares_ds4_swiglu_exact(g.z, u.z, lim), ares_ds4_swiglu_exact(g.w, u.w, lim));
     }
     ares_quant_chunk(y, live, chunk, q, n_values);
 }
@@ -1844,5 +1970,241 @@ ARES_KERNEL ares_ds4_engram_gate(float* h, const float* kv, const float* w, uint
             cached ? static_cast<double>(hv[j]) : static_cast<double>(h[hbase + e]);
         const double value = static_cast<double>(kv[vbase + e]);
         h[hbase + e] = static_cast<float>(old + g * value);
+    }
+}
+
+// --- Accurate runtime kernels ----------------------------------------------
+
+ARES_KERNEL ares_ds4_rope_table_f64(const int32_t* positions, double2* table, uint32_t rot,
+                                    uint32_t rows, const double* freqs) {
+    const uint32_t row = blockIdx.x;
+    if (row >= rows || rot == 0 || (rot & 1u) != 0) return;
+    const uint32_t half = rot >> 1;
+    const double position = static_cast<double>(positions[row]);
+    for (uint32_t p = threadIdx.x; p < half; p += blockDim.x) {
+        double s, c;
+        sincos(position * freqs[p], &s, &c);
+        table[static_cast<size_t>(row) * half + p] = make_double2(c, s);
+    }
+}
+
+ARES_KERNEL ares_ds4_finish_exact(float* x, uint32_t n_vec, uint32_t len, uint64_t stride,
+                                  const float* weight, float eps, uint32_t rope_dim,
+                                  uint32_t vectors_per_position, const double2* rope,
+                                  uint32_t inverse, uint32_t quant, float* dst,
+                                  uint64_t dst_stride) {
+    __shared__ double partial[32];
+    const uint32_t v = blockIdx.x;
+    const uint32_t block = blockDim.x;
+    if (v >= n_vec) return;
+    float r[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+        r[j] = e < len ? x[static_cast<size_t>(v) * stride + e] : 0.0f;
+    }
+    if (weight != nullptr) {
+        double sum_squares = 0.0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+            if (e < len) {
+                const double value = static_cast<double>(r[j]);
+                sum_squares += value * value;
+            }
+        }
+        sum_squares = ares_ds4_block_sum_d(sum_squares, partial);
+        const double inv = 1.0 / sqrt(sum_squares / static_cast<double>(len) + static_cast<double>(eps));
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+            if (e < len) {
+                const double value = static_cast<double>(r[j]);
+                const double w = static_cast<double>(weight[e]);
+                r[j] = static_cast<float>(value * inv * w);
+            }
+        }
+    }
+    if (rope_dim != 0 && rope_dim <= len && rope != nullptr) {
+        const uint32_t start = len - rope_dim;
+        const uint32_t half = rope_dim >> 1;
+        const float2* unused = nullptr;
+        (void)unused;
+        const double2* row_table =
+            rope + static_cast<size_t>(v / vectors_per_position) * half;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+            const float value = r[j];
+            const float other = __shfl_xor_sync(0xffffffffu, value, 1);
+            if (e < len && e >= start) {
+                const uint32_t pair = (e - start) >> 1;
+                const double2 cs = row_table[pair];
+                const double c = cs.x;
+                const double s = inverse ? -cs.y : cs.y;
+                const double x0 = (threadIdx.x & 1u) ? static_cast<double>(other)
+                                                     : static_cast<double>(value);
+                const double x1 = (threadIdx.x & 1u) ? static_cast<double>(value)
+                                                     : static_cast<double>(other);
+                r[j] = (threadIdx.x & 1u) ? static_cast<float>(x0 * s + x1 * c)
+                                          : static_cast<float>(x0 * c - x1 * s);
+            }
+        }
+    }
+    if (quant == 1) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+            double amax = static_cast<double>(warp_max32(fabsf(r[j])));
+            if (amax < 1e-4) amax = 1e-4;
+            const double scale = ares_ds4_pow2_ceil(amax / 448.0);
+            if (e < len) r[j] = ares_ds4_fp8_value(r[j], scale);
+        }
+    } else if (quant == 2) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+            float amax_f = fabsf(r[j]);
+#pragma unroll
+            for (int offset = 8; offset > 0; offset >>= 1) {
+                amax_f = fmaxf(amax_f, __shfl_xor_sync(0xffffffffu, amax_f, offset));
+            }
+            double amax = static_cast<double>(amax_f);
+            const double floor_amax = 6.0 * ares_ds4_pow2(-9);
+            if (amax < floor_amax) amax = floor_amax;
+            const double scale = static_cast<double>(
+                ares_ds4_e4m3_round(static_cast<float>(amax / 6.0)));
+            if (e < len) r[j] = ares_ds4_fp4_value(r[j], scale);
+        }
+    } else if (quant == 3) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+            double amax = static_cast<double>(warp_max32(fabsf(r[j])));
+            const double floor_amax = 6.0 * ares_ds4_pow2(-126);
+            if (amax < floor_amax) amax = floor_amax;
+            const double scale = ares_ds4_pow2_ceil(amax / 6.0);
+            if (e < len) r[j] = ares_ds4_fp4_value(r[j], scale);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+        if (e < len) {
+            const float value = r[j];
+            if (dst != nullptr) {
+                dst[static_cast<size_t>(v) * dst_stride + e] = value;
+            } else {
+                x[static_cast<size_t>(v) * stride + e] = value;
+            }
+        }
+    }
+}
+
+// Exact attention of one row of 64 query heads over the sliding window and the
+// selected compressed cells, all in double and cast once to f32.
+ARES_KERNEL ares_ds4_attn_exact(const float* q, const float* sinks, const uint8_t* win_pool,
+                                uint32_t pos, uint32_t win_cap, uint32_t win_rows,
+                                const uint8_t* comp_pool, const uint32_t* page_table,
+                                uint32_t table_base, uint32_t entry_bytes, uint32_t row_bytes,
+                                const uint32_t* cells, uint32_t n_cells, float* out) {
+    extern __shared__ double scores[];
+    __shared__ double warp_sums[2][4];
+    __shared__ double sh_max;
+    __shared__ double sh_den;
+    const int head = blockIdx.x;
+    if (head >= 64) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const double scale = 1.0 / sqrt(512.0);
+    double qv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t d = tid + j * 128u;
+        qv[j] = static_cast<double>(q[static_cast<size_t>(head) * 512 + d]);
+    }
+    const __half* (*unused_fn)(uint32_t) = nullptr;
+    (void)unused_fn;
+    auto cell_row = [&](uint32_t t) -> const __half* {
+        if (t < win_rows) {
+            const uint32_t p = pos + 1u - win_rows + t;
+            const uint32_t ring = p % win_cap;
+            return reinterpret_cast<const __half*>(
+                win_pool + static_cast<size_t>(ring) * row_bytes);
+        }
+        const uint32_t cell = cells[t - win_rows];
+        const uint32_t entry =
+            page_table[static_cast<size_t>(table_base) + static_cast<size_t>(cell / 128u)];
+        const uint32_t slot = entry & 0x7fffffffu;
+        return reinterpret_cast<const __half*>(
+            comp_pool + static_cast<size_t>(slot) * entry_bytes +
+            static_cast<size_t>(cell % 128u) * row_bytes);
+    };
+    const uint32_t total = win_rows + n_cells;
+    if (tid == 0) sh_max = -INFINITY;
+    __syncthreads();
+    double max_s = -INFINITY;
+    for (uint32_t t = 0; t < total; ++t) {
+        const __half* row = cell_row(t);
+        double part = 0.0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t d = tid + j * 128u;
+            part += qv[j] * static_cast<double>(__half2float(row[d]));
+        }
+        part = ares_ds4_warp_sum_d(part);
+        if (lane == 0u) warp_sums[t & 1u][warp] = part;
+        __syncthreads();
+        if (tid == 0u) {
+            const uint32_t par = t & 1u;
+            const double dot = warp_sums[par][0] + warp_sums[par][1] +
+                               warp_sums[par][2] + warp_sums[par][3];
+            const double s = dot * scale;
+            scores[t] = s;
+            if (s > max_s) max_s = s;
+        }
+    }
+    const double sink = static_cast<double>(sinks[head]);
+    if (tid == 0u) sh_max = fmax(max_s, fmax(sink, -1e30));
+    __syncthreads();
+    const double m = sh_max;
+    double sum_p = 0.0;
+    for (uint32_t i = tid; i < total; i += 128u) {
+        const double p = exp(scores[i] - m);
+        scores[i] = p;
+        sum_p += p;
+    }
+    sum_p = ares_ds4_warp_sum_d(sum_p);
+    if (lane == 0u) warp_sums[0][warp] = sum_p;
+    __syncthreads();
+    if (tid == 0u) {
+        sh_den = exp(sink - m) + warp_sums[0][0] + warp_sums[0][1] +
+                 warp_sums[0][2] + warp_sums[0][3];
+    }
+    __syncthreads();
+    const double den = sh_den;
+    double acc[4] = {0.0, 0.0, 0.0, 0.0};
+    for (uint32_t t = 0; t < total; ++t) {
+        const double p = scores[t];
+        const __half* row = cell_row(t);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t d = tid + j * 128u;
+            acc[j] += p * static_cast<double>(__half2float(row[d]));
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t d = tid + j * 128u;
+        out[static_cast<size_t>(head) * 512 + d] = static_cast<float>(acc[j] / den);
+    }
+}
+
+ARES_KERNEL ares_ds4_weighted_add_f32(float* out, const float* x, uint32_t n, float weight) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = static_cast<float>(static_cast<double>(out[i]) +
+                                    static_cast<double>(weight) * static_cast<double>(x[i]));
     }
 }

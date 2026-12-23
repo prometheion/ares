@@ -3630,4 +3630,134 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
             )
         }?)
     }
+
+    unsafe fn matvec_precise(
+        &self,
+        stream: &Stream,
+        ty: ares_core::GgmlType,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of the CUDA method.
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::matvec_precise(
+                self, stream, ty, w, q, y, n_in, n_out, n_batch,
+            )
+        }?)
+    }
+
+    unsafe fn rope_table_f64(
+        &self,
+        stream: &Stream,
+        positions: DevicePtr,
+        table: DevicePtr,
+        rot: u32,
+        rows: u32,
+        freqs: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of the CUDA method.
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::rope_table_f64(
+                self, stream, positions, table, rot, rows, freqs,
+            )
+        }?)
+    }
+
+    unsafe fn finish_exact(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        n_vec: u32,
+        len: u32,
+        stride: u64,
+        weight: Option<DevicePtr>,
+        eps: f32,
+        rope_dim: u32,
+        vectors_per_position: u32,
+        rope: Option<DevicePtr>,
+        inverse: bool,
+        quant: u32,
+        dst: Option<DevicePtr>,
+        dst_stride: u64,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of the CUDA method.
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::finish_exact(
+                self,
+                stream,
+                x,
+                n_vec,
+                len,
+                stride,
+                weight,
+                eps,
+                rope_dim,
+                vectors_per_position,
+                rope,
+                inverse,
+                quant,
+                dst,
+                dst_stride,
+            )
+        }?)
+    }
+
+    unsafe fn attn_exact(
+        &self,
+        stream: &Stream,
+        q: DevicePtr,
+        sinks: DevicePtr,
+        win_pool: DevicePtr,
+        pos: u32,
+        win_cap: u32,
+        win_rows: u32,
+        comp_pool: DevicePtr,
+        page_table: DevicePtr,
+        table_base: u32,
+        entry_bytes: u32,
+        row_bytes: u32,
+        cells: DevicePtr,
+        n_cells: u32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of the CUDA method.
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::attn_exact(
+                self,
+                stream,
+                q,
+                sinks,
+                win_pool,
+                pos,
+                win_cap,
+                win_rows,
+                comp_pool,
+                page_table,
+                table_base,
+                entry_bytes,
+                row_bytes,
+                cells,
+                n_cells,
+                out,
+            )
+        }?)
+    }
+
+    unsafe fn weighted_add_f32(
+        &self,
+        stream: &Stream,
+        out: DevicePtr,
+        x: DevicePtr,
+        n: u32,
+        weight: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of the CUDA method.
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::weighted_add_f32(self, stream, out, x, n, weight)
+        }?)
+    }
 }

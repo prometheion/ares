@@ -341,3 +341,18 @@ claves en `/tmp/ds4-mapping-report.md`.
   checkpoint).
 - 71 tests de `deepseek41`, 9 de carga del servidor y clippy en verde; sin GPU
   ni modelo real en esta integración.
+
+
+## Fase 4: slice real bit-exacto (2026-12-23)
+
+- Causa de la divergencia: productos int8 de Ares, caché q8 doble-cuantizada y
+  aritmética f32 frente a f64 de la referencia (saltos FP8/FP4).
+- Corregido con: caché F16/F16 para DeepSeek, kernel `matvec_precise` (f64 desde
+  pesos decodificados f32) en gpu/cuda, matemáticas f64 de hyper-connections,
+  compresor, SwiGLU, router host, `rope_table_f64`, `finish_exact`,
+  `attn_exact` y `weighted_add_f32`; loader por defecto f16/f16.
+- En `/tmp/ds4-slice-real.gguf` (4 capas reales): logits del prompt bit-exactos
+  contra `ds4_run` (rel_l2 0.0), greedy 16 tokens idénticos; test sintético GPU
+  rel_l2 0.0; servidor con caché de prompt reutiliza 4 tokens y mismo texto.
+- Verificado por el agente: `cargo test --workspace` 3429 OK, clippy workspace
+  OK, `ares-cuda --test ds4` 37/37, `deepseek41_gpu` 3/3.

@@ -123,7 +123,7 @@ impl Spec {
 /// 64-bit LCG on `i` and `seed` gives successive samples of one arithmetic
 /// progression; in the wide matrices (`attn_output_a` is 256 by 4096) that
 /// leaves them strongly correlated and low rank, so the reference's fp8/fp4
-/// discontinuities amplify the unavoidable q8 cache rounding past 0.1.
+/// discontinuities amplify a tiny cache or arithmetic rounding past 0.1.
 fn values(count: usize, seed: u64) -> Vec<f32> {
     (0..count)
         .map(|i| {

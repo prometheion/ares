@@ -156,6 +156,10 @@ pub struct Part<B: MixtureGpu> {
     frame: Frame,
     ds4: B::DeepSeek41Kernels,
     experts: B::ExpertKernels,
+    rope_freq_window: B::DeviceBuffer,
+    rope_freq_comp: B::DeviceBuffer,
+    router_bias_host: Vec<Vec<f32>>,
+    route_logits_stage: B::PinnedBuffer,
     faults: Vec<SequenceFault>,
     scratch: B::DeviceBuffer,
     state: B::DeviceBuffer,
@@ -199,6 +203,41 @@ pub struct Part<B: MixtureGpu> {
 
 fn put_u32(buf: &mut [u8], at: usize, value: u32) {
     buf[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn rope_frequencies(
+    dim: usize,
+    original_context: usize,
+    base: f64,
+    factor: f64,
+    beta_fast: f64,
+    beta_slow: f64,
+) -> Vec<f64> {
+    let mut freqs: Vec<f64> =
+        (0..dim / 2).map(|i| 1.0 / base.powf(2.0 * i as f64 / dim as f64)).collect();
+    if original_context > 0 {
+        let corr = |rot: f64| -> f64 {
+            dim as f64 * (original_context as f64 / (rot * 2.0 * std::f64::consts::PI)).ln()
+                / (2.0 * base.ln())
+        };
+        let low = corr(beta_fast).floor().max(0.0);
+        let high = corr(beta_slow).ceil().min((dim - 1) as f64);
+        let den = (high - low).max(1e-3);
+        for (i, f) in freqs.iter_mut().enumerate() {
+            let ramp = ((i as f64 - low) / den).clamp(0.0, 1.0);
+            let smooth = 1.0 - ramp;
+            *f = *f / factor * (1.0 - smooth) + *f * smooth;
+        }
+    }
+    freqs
+}
+
+fn f64_bytes(values: &[f64]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * 8);
+    for v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes
 }
 
 fn key_table_bytes(max_slots: u32, table_stride: u32) -> usize {
@@ -317,6 +356,9 @@ impl<B: MixtureGpu> Part<B> {
             Weights::load(gguf, config).map_err(|e| ModelError::Invalid(e.to_string()))?;
         let weights = DeviceWeights::load(cx.device, &weights_file, layout, cx.ledger)?;
         drop(weights_file);
+        let router_bias_host = (0..config.n_layer)
+            .map(|l| weights.read_f32(layout.layers[l].router_bias, config.experts.count))
+            .collect::<Result<Vec<_>, _>>()?;
 
         let map = placement::expert_map(gguf, config.n_layer)
             .map_err(|e| ModelError::Invalid(e.to_string()))?;
@@ -443,6 +485,7 @@ impl<B: MixtureGpu> Part<B> {
         });
         let engram_bytes = max_rows as u64 * engram_row_bytes;
         let scalar_bytes = (max_rows as u64 * 4).max(16);
+        let route_logits_bytes = (config.experts.count as u64 * 4).max(16);
         let total = state_bytes
             + window_tables_bytes
             + key_bytes as u64
@@ -451,7 +494,8 @@ impl<B: MixtureGpu> Part<B> {
             + if engram_bytes > 0 { engram_bytes } else { 0 }
             + scalar_bytes * 2
             + frame.bytes
-            + selection.device_bytes;
+            + selection.device_bytes
+            + route_logits_bytes;
         cx.ledger.reserve("DeepSeek-V4.1 runtime buffers", total)?;
 
         let device = cx.device;
@@ -503,6 +547,30 @@ impl<B: MixtureGpu> Part<B> {
         let block_scores_dev = B::DeviceBuffer::new(device, selection.block_scores_bytes)?;
         let cand_mask_dev = B::DeviceBuffer::new(device, selection.mask_bytes)?;
 
+        let a = &config.attention;
+        let s = &a.rope_scaling;
+        let freq_window = rope_frequencies(
+            a.rope_dim,
+            0,
+            f64::from(a.rope_freq_base),
+            f64::from(s.factor),
+            f64::from(s.beta_fast),
+            f64::from(s.beta_slow),
+        );
+        let freq_comp = rope_frequencies(
+            a.rope_dim,
+            s.original_context,
+            f64::from(a.compress_rope_freq_base),
+            f64::from(s.factor),
+            f64::from(s.beta_fast),
+            f64::from(s.beta_slow),
+        );
+        let freq_bytes = (freq_window.len() * 8).max(16) as u64;
+        let rope_freq_window = B::DeviceBuffer::new(device, freq_bytes)?;
+        rope_freq_window.write(0, &f64_bytes(&freq_window))?;
+        let rope_freq_comp = B::DeviceBuffer::new(device, freq_bytes)?;
+        rope_freq_comp.write(0, &f64_bytes(&freq_comp))?;
+        let route_logits_stage = B::PinnedBuffer::new(device, route_logits_bytes as usize)?;
         let ds4 = <B::DeepSeek41Kernels as ares_gpu::DeepSeek41Kernels<B>>::load(device)?;
         let experts = <B::ExpertKernels as ares_gpu::ExpertKernels<B>>::load(device)?;
         let cache = EngramCache {
@@ -551,6 +619,10 @@ impl<B: MixtureGpu> Part<B> {
             frame,
             ds4,
             experts,
+            rope_freq_window,
+            rope_freq_comp,
+            router_bias_host,
+            route_logits_stage,
             faults: Vec::new(),
             scratch,
             state,
@@ -675,7 +747,7 @@ impl<B: MixtureGpu> Part<B> {
         // before the product reads it on the same stream.
         unsafe {
             step.kernels.quantize_activations(step.stream, x, act, n_in, 1)?;
-            step.kernels.matvec(step.stream, ty, w, act, y, n_in, n_out, 1)?;
+            self.ds4.matvec_precise(step.stream, ty, w, act, y, n_in, n_out, 1)?;
         }
         Ok(())
     }
@@ -691,14 +763,9 @@ impl<B: MixtureGpu> Part<B> {
     ) -> Result<(), ModelError> {
         let a = &self.config.attention;
         let s = &a.rope_scaling;
-        let (base, original) = if compressed {
-            (a.compress_rope_freq_base, s.original_context as u32)
-        } else {
-            (a.rope_freq_base, 0)
-        };
         let table = self.at(self.frame.rope);
         // SAFETY: `positions` holds one i32 position, `table` has room for
-        // `rot/2` float2 pairs, both on the stream's device.
+        // `rot/2` pairs, both on the stream's device.
         unsafe {
             if indexer {
                 self.ds4.indexer_rope_table(
@@ -707,24 +774,25 @@ impl<B: MixtureGpu> Part<B> {
                     table,
                     a.rope_dim as u32,
                     1,
-                    base,
+                    a.compress_rope_freq_base,
                     s.factor,
-                    original,
+                    s.original_context as u32,
                     s.beta_fast,
                     s.beta_slow,
                 )?;
             } else {
-                self.ds4.rope_table(
+                let freqs = if compressed {
+                    self.rope_freq_comp.ptr()
+                } else {
+                    self.rope_freq_window.ptr()
+                };
+                self.ds4.rope_table_f64(
                     step.stream,
                     positions,
                     table,
                     a.rope_dim as u32,
                     1,
-                    base,
-                    s.factor,
-                    original,
-                    s.beta_fast,
-                    s.beta_slow,
+                    freqs,
                 )?;
             }
         }
@@ -1426,7 +1494,7 @@ impl<B: MixtureGpu> Part<B> {
             // SAFETY: qr holds one row of q_lora_rank values, qr_norm/q/rope are
             // scratch sized for one row.
             unsafe {
-                self.ds4.finish_f32(
+                self.ds4.finish_exact(
                     stream,
                     qr,
                     1,
@@ -1439,7 +1507,6 @@ impl<B: MixtureGpu> Part<B> {
                     None,
                     false,
                     0,
-                    false,
                     Some(qr_norm),
                     q_lora_rank as u64,
                 )?;
@@ -1449,7 +1516,7 @@ impl<B: MixtureGpu> Part<B> {
             // SAFETY: q has n_head heads of head_dim values; the rope table has
             // one row.
             unsafe {
-                self.ds4.finish_f32(
+                self.ds4.finish_exact(
                     stream,
                     q,
                     n_head as u32,
@@ -1462,7 +1529,6 @@ impl<B: MixtureGpu> Part<B> {
                     Some(rope),
                     false,
                     0,
-                    false,
                     None,
                     0,
                 )?;
@@ -1472,7 +1538,7 @@ impl<B: MixtureGpu> Part<B> {
             self.matvec(step, &lw.kv, x, kv)?;
             // SAFETY: as above; kv has one vector of head_dim values.
             unsafe {
-                self.ds4.finish_f32(
+                self.ds4.finish_exact(
                     stream,
                     kv,
                     1,
@@ -1485,7 +1551,6 @@ impl<B: MixtureGpu> Part<B> {
                     Some(rope),
                     false,
                     1,
-                    false,
                     None,
                     0,
                 )?;
@@ -1494,7 +1559,7 @@ impl<B: MixtureGpu> Part<B> {
             let ring = pos % window_cap;
             // Store the raw window row into the layer's per-slot converted entry.
             // SAFETY: the window pool slot and table entry exist for `slot`; the
-            // geometry is the same converted q8 geometry as the pages.
+            // geometry is the same converted f16 geometry as the pages.
             unsafe {
                 self.ds4.store_entry_rows(
                     stream,
@@ -1621,7 +1686,7 @@ impl<B: MixtureGpu> Part<B> {
                 // SAFETY: `latent` holds one normalized cell; the finishing
                 // kernel rotates its last rope_dim values and rounds it to fp4.
                 unsafe {
-                    self.ds4.finish_f32(
+                    self.ds4.finish_exact(
                         stream,
                         latent,
                         1,
@@ -1634,7 +1699,6 @@ impl<B: MixtureGpu> Part<B> {
                         Some(rope),
                         false,
                         2,
-                        false,
                         None,
                         0,
                     )?;
@@ -1699,87 +1763,47 @@ impl<B: MixtureGpu> Part<B> {
             }
         }
 
-        // Attention over the window and the compressed cells of the source.
-        let n_slots = if ratio > 0 && cells > 0 && top_k > 0 { 2 } else { 1 };
-        let stage = self
-            .row_stage_dev
-            .ptr()
-            .offset(((r * self.config.n_layer + layer) as u64) * LAYER_STAGE_BYTES as u64);
-        let ranges = stage.offset(LAYER_RANGES_OFF as u64);
-        let rows_ptr = stage.offset(LAYER_ROW_OFF as u64);
-        let row_ids = stage.offset(LAYER_ROW_IDS_OFF as u64);
-        let st_acc = self.at(self.frame.attn_acc);
-        let st_lse = self.at(self.frame.attn_lse);
-        let scale = 1.0f32 / (head_dim as f32).sqrt();
-        let window_item = stage.offset(LAYER_ITEMS_OFF as u64);
-        // SAFETY: the staged item/range/row arrays for this row and layer name
-        // the window pool slot and the scratch states.
-        unsafe {
-            self.ds4.sparse_attn(
-                stream,
-                &self.geo,
-                window_item,
-                ranges,
-                rows_ptr,
-                row_ids,
-                1,
-                self.window_tables.ptr(),
-                DevicePtr::NULL,
-                self.window_pool_base(layer),
-                DevicePtr::NULL,
-                DevicePtr::NULL,
-                DevicePtr::NULL,
-                q,
-                st_acc,
-                st_lse,
-                scale,
-            )?;
-        }
-        if n_slots == 2 {
+        // Attention over the window and the selected compressed cells of the source.
+        let need_comp = ratio > 0 && cells > 0 && top_k > 0;
+        let n_cells = if need_comp {
             if !selected.ready || selected.count == 0 {
                 return Err(ModelError::Invalid(format!(
                     "layer {layer}: compressed attention at position {pos} has no indexer selection"
                 )));
             }
-            let pool = self.source_pool(step.pages, layer).ok_or_else(|| {
+            selected.count
+        } else {
+            0
+        };
+        let win_rows = (pos as usize + 1).min(sliding_window) as u32;
+        let win_pool = self.window_pool_base(layer).offset(u64::from(slot) * self.slot_stride);
+        let comp_pool = if n_cells > 0 {
+            self.source_pool(step.pages, layer).ok_or_else(|| {
                 ModelError::Invalid(format!("layer {layer}: no compressed K/V pool"))
-            })?;
-            // SAFETY: the selection item and its ranges were staged for this
-            // row's last indexer source; the cell ranges name entries in the
-            // source's pool through the step's page table.
-            unsafe {
-                self.ds4.sparse_attn(
-                    stream,
-                    &self.geo,
-                    self.select_item_dev.ptr(),
-                    self.select_ranges_dev.ptr(),
-                    rows_ptr,
-                    row_ids,
-                    1,
-                    step.tables,
-                    DevicePtr::NULL,
-                    pool,
-                    DevicePtr::NULL,
-                    DevicePtr::NULL,
-                    DevicePtr::NULL,
-                    q,
-                    st_acc,
-                    st_lse,
-                    scale,
-                )?;
-            }
-        }
-        // SAFETY: the state slots and sinks are scratch/weights of the arena.
+            })?
+        } else {
+            DevicePtr::NULL
+        };
+        let cells_ptr = if n_cells > 0 { self.select_cells_dev.ptr() } else { DevicePtr::NULL };
+        // SAFETY: the window and compressed pools hold the f16 rows the indices
+        // name; q, sinks and o are the row's scratch, and the selected cells lie
+        // in the step's page table.
         unsafe {
-            self.ds4.attn_merge(
+            self.ds4.attn_exact(
                 stream,
-                rows_ptr,
-                st_acc,
-                st_lse,
+                q,
                 self.dense(lw.attn_sinks),
-                1,
-                n_head as u32,
-                head_dim as u32,
+                win_pool,
+                pos,
+                sliding_window as u32,
+                win_rows,
+                comp_pool,
+                step.tables,
+                slot * self.table_stride,
+                self.layout.kv_entry_bytes as u32,
+                (head_dim as u32) * 2,
+                cells_ptr,
+                n_cells,
                 o,
             )?;
         }
@@ -1787,7 +1811,7 @@ impl<B: MixtureGpu> Part<B> {
         // SAFETY: `o` holds n_head heads of head_dim values; finish rotates
         // inversely and rounds to fp8.
         unsafe {
-            self.ds4.finish_f32(
+            self.ds4.finish_exact(
                 stream,
                 o,
                 n_head as u32,
@@ -1800,7 +1824,6 @@ impl<B: MixtureGpu> Part<B> {
                 Some(rope),
                 true,
                 1,
-                false,
                 None,
                 0,
             )?;
@@ -2089,8 +2112,6 @@ impl<B: MixtureGpu> Part<B> {
             let slots = self.store.device(device);
             (slots.table(layer), slots.pool(pool_index).0)
         };
-        let router_ptr = self.mat(&router);
-        let router_bias_ptr = self.dense(router_bias);
         // Routed experts add into the output, so it starts at zero.
         // SAFETY: `out` has room for one row of `n_embd` values; the router
         // weights and bias are in the dense arena and the slot table is the
@@ -2098,35 +2119,78 @@ impl<B: MixtureGpu> Part<B> {
         unsafe {
             stream.fill(out, 0, n * 4)?;
             step.kernels.quantize_activations(stream, x, act, n as u32, 1)?;
-            let token = step.record.step().wrapping_add(1).max(1);
-            self.experts.route_sqrt_softplus(
-                stream,
-                &shape,
-                router_ptr,
-                act,
-                logits,
-                router_bias_ptr,
-                table,
-                record,
-                1,
-                token,
-                weights_scale,
-            )?;
         }
-        // The minimal runtime has no asynchronous flow: it reads the route
-        // record back and lets the store resolve its picks before launching
-        // the expert kernel. This is a deliberate concurrency debt; see the
-        // module notes and `docs/dev/experiments`.
-        stream.synchronize()?;
-        let mut bytes = vec![0u8; shape.record_bytes(1) as usize];
-        self.scratch.read(self.frame.route_record, &mut bytes)?;
-        let (mut picks, ids, weights, mut n_groups) = {
-            let record_view = RouteRecord::parse(&bytes, shape.top_k, 1).ok_or_else(|| {
-                ModelError::Invalid(format!(
-                    "layer {layer}: the router left a route record the host \
-                     cannot read"
-                ))
-            })?;
+        let mut route_record_bytes = Vec::new();
+        let (mut picks, ids, weights, mut n_groups) = if self.prune.is_none() {
+            // SAFETY: the router matrix, prepared activations and logits buffer
+            // are live device memory for this stream.
+            unsafe {
+                self.ds4.matvec_precise(
+                    stream,
+                    router.ty,
+                    self.mat(&router),
+                    act,
+                    logits,
+                    n as u32,
+                    self.config.experts.count as u32,
+                    1,
+                )?;
+            }
+            let logit_bytes = self.config.experts.count * 4;
+            // SAFETY: the pinned staging holds one f32 per expert and is not
+            // written until this copy has been synchronized.
+            unsafe {
+                stream.copy_to_host(self.route_logits_stage.as_mut_ptr(), logits, logit_bytes)?;
+            }
+            stream.synchronize()?;
+            let logits_host: Vec<f32> = self.route_logits_stage[..logit_bytes]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect();
+            let bias = &self.router_bias_host[layer];
+            let softplus = |x: f64| if x > 34.0 { x } else { x.exp().ln_1p() };
+            let scores: Vec<f32> =
+                logits_host.iter().map(|&logit| softplus(f64::from(logit)).sqrt() as f32).collect();
+            let biased: Vec<f32> = scores.iter().zip(bias).map(|(&score, &b)| score + b).collect();
+            let mut order: Vec<usize> = (0..self.config.experts.count).collect();
+            order.sort_by(|&i, &j| biased[j].total_cmp(&biased[i]).then(i.cmp(&j)));
+            let picked = &order[..shape.top_k as usize];
+            let sum: f64 = picked.iter().map(|&i| f64::from(scores[i])).sum();
+            let ids: Vec<u32> = picked.iter().map(|&i| i as u32).collect();
+            let weights: Vec<f32> = picked
+                .iter()
+                .map(|&i| (f64::from(scores[i]) / (sum + 1e-20) * f64::from(weights_scale)) as f32)
+                .collect();
+            (ids.clone(), ids, weights, shape.top_k)
+        } else {
+            let token = step.record.step().wrapping_add(1).max(1);
+            // SAFETY: the caller's buffers and the dense/router pointers.
+            unsafe {
+                self.experts.route_sqrt_softplus(
+                    stream,
+                    &shape,
+                    self.mat(&router),
+                    act,
+                    logits,
+                    self.dense(router_bias),
+                    table,
+                    record,
+                    1,
+                    token,
+                    weights_scale,
+                )?;
+            }
+            stream.synchronize()?;
+            route_record_bytes.resize(shape.record_bytes(1) as usize, 0);
+            self.scratch.read(self.frame.route_record, &mut route_record_bytes)?;
+            let record_view =
+                RouteRecord::parse(&route_record_bytes, shape.top_k, 1).ok_or_else(|| {
+                    ModelError::Invalid(format!(
+                        "layer {layer}: the router left a route record the host cannot read"
+                    ))
+                })?;
             let ids: Vec<u32> = record_view.ids(0).collect();
             let weights: Vec<f32> = record_view.weights(0).collect();
             let picks: Vec<u32> = record_view.groups().map(|group| group.expert).collect();
@@ -2200,39 +2264,84 @@ impl<B: MixtureGpu> Part<B> {
                 {
                     let store = &self.store;
                     crate::deepseek41::prune::rewrite_record_groups(
-                        &mut bytes,
+                        &mut route_record_bytes,
                         shape.top_k,
                         &groups,
                         |expert| store.vram_slot(layer, expert),
                     )
                     .map_err(ModelError::Invalid)?;
                 }
-                self.scratch.write(self.frame.route_record, &bytes)?;
+                self.scratch.write(self.frame.route_record, &route_record_bytes)?;
             } else {
                 self.resolve_experts(layer, &picks)?;
             }
         } else {
             self.resolve_experts(layer, &picks)?;
         }
-        // SAFETY: every picked expert is in a VRAM slot of the store and its
-        // table entry is committed; the pool and table are the store's and
-        // stay fixed for the step.
-        unsafe {
-            self.experts.experts_clamped(
-                stream,
-                &shape,
-                pool,
-                table,
-                None,
-                record,
-                act,
-                hidden,
-                out,
-                None,
-                1,
-                Some(n_groups),
-                clamp_exp,
-            )?;
+        if self.prune.is_none() {
+            let slot_bytes = shape.slot_bytes().ok_or_else(|| {
+                ModelError::Invalid(format!("layer {layer}: expert shape has no slot"))
+            })?;
+            let up_offset = shape.up_offset().ok_or_else(|| {
+                ModelError::Invalid(format!("layer {layer}: expert shape has no up offset"))
+            })?;
+            let down_offset = shape.down_offset().ok_or_else(|| {
+                ModelError::Invalid(format!("layer {layer}: expert shape has no down offset"))
+            })?;
+            let gate = self.at(self.frame.shared_gate);
+            let up = self.at(self.frame.shared_up);
+            let down = self.at(self.frame.shared_out);
+            for (&expert, &weight) in ids.iter().zip(&weights) {
+                let slot = self.store.vram_slot(layer, expert).ok_or_else(|| {
+                    ModelError::Invalid(format!(
+                        "layer {layer}: expert {expert} has no VRAM slot after resolving"
+                    ))
+                })?;
+                let base = pool.offset(u64::from(slot) * slot_bytes);
+                let gate_ptr = base;
+                let up_ptr = base.offset(up_offset);
+                let down_ptr = base.offset(down_offset);
+                self.matvec_raw(step, shape.gate_ty, gate_ptr, n as u32, ff as u32, x, gate)?;
+                self.matvec_raw(step, shape.gate_ty, up_ptr, n as u32, ff as u32, x, up)?;
+                // SAFETY: gate and up hold `ff` f32 values and shared_act is the
+                // activation layout of `ff` values; the kernel writes its f32 copy.
+                unsafe {
+                    self.ds4
+                        .swiglu_clamp_quant(stream, gate, up, clamp_exp, shared_act, ff as u32)?;
+                    self.ds4.matvec_precise(
+                        stream,
+                        shape.down_ty,
+                        down_ptr,
+                        shared_act,
+                        down,
+                        ff as u32,
+                        n as u32,
+                        1,
+                    )?;
+                    self.ds4.weighted_add_f32(stream, out, down, n as u32, weight)?;
+                }
+            }
+        } else {
+            // SAFETY: every picked expert is in a VRAM slot of the store and its
+            // table entry is committed; the pool and table are the store's and
+            // stay fixed for the step.
+            unsafe {
+                self.experts.experts_clamped(
+                    stream,
+                    &shape,
+                    pool,
+                    table,
+                    None,
+                    record,
+                    act,
+                    hidden,
+                    out,
+                    None,
+                    1,
+                    Some(n_groups),
+                    clamp_exp,
+                )?;
+            }
         }
         // Shared expert with the layer's clamp, added without a scalar gate.
         self.matvec(step, &shared_gate, x, gate)?;
@@ -2241,7 +2350,7 @@ impl<B: MixtureGpu> Part<B> {
         // layout for `ff`, and shared_down reads it.
         unsafe {
             self.ds4.swiglu_clamp_quant(stream, gate, up, clamp_shexp, shared_act, ff as u32)?;
-            step.kernels.matvec(
+            self.ds4.matvec_precise(
                 stream,
                 shared_down.ty,
                 self.mat(&shared_down),
@@ -2251,7 +2360,7 @@ impl<B: MixtureGpu> Part<B> {
                 n as u32,
                 1,
             )?;
-            step.kernels.add_f32(stream, out, shared_out, n as u32)?;
+            self.ds4.weighted_add_f32(stream, out, shared_out, n as u32, 1.0)?;
         }
         Ok(())
     }

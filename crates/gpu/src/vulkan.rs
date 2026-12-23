@@ -3687,4 +3687,82 @@ impl crate::DeepSeek41Kernels<Vulkan> for NoDeepSeek41 {
     ) -> Result<()> {
         match *self {}
     }
+
+    unsafe fn matvec_precise(
+        &self,
+        _: &Stream,
+        _: ares_core::GgmlType,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn rope_table_f64(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: DevicePtr,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn finish_exact(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u64,
+        _: Option<DevicePtr>,
+        _: f32,
+        _: u32,
+        _: u32,
+        _: Option<DevicePtr>,
+        _: bool,
+        _: u32,
+        _: Option<DevicePtr>,
+        _: u64,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn attn_exact(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: DevicePtr,
+        _: u32,
+        _: DevicePtr,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn weighted_add_f32(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: f32,
+    ) -> Result<()> {
+        match *self {}
+    }
 }

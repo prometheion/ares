@@ -1,7 +1,7 @@
 //! The DeepSeek-V4.1 kernels of `kernels/ds4.cu`: the embedding streams, the
 //! initial hyper-connection state, the mix and split of the hyper-connections,
 //! their pre-norm and their post step, the rotary table, the finishing of rows
-//! (norm, RoPE, reference roundings) and the storage of q8 rows and indexer
+//! (norm, RoPE, reference roundings) and the storage of q8/f16 rows and indexer
 //! keys in the attention pools, the sparse attention, its merge and finish, the
 //! compressor pool, the indexer queries, keys, scores, candidate blocks and
 //! cell selection, the clamped SwiGLU of the shared expert, and the Engram row
@@ -9,6 +9,7 @@
 
 use crate::device::Device;
 use crate::error::{Result, check_align, invalid};
+use crate::kernels::types;
 use crate::memory::DevicePtr;
 use crate::module::{Args, Function, Module};
 use crate::stream::Stream;
@@ -50,6 +51,11 @@ pub struct DeepSeek41Kernels {
     swiglu_clamp_f16: Function,
     engram_dequant: Function,
     engram_gate: Function,
+    mv_precise: Vec<Option<Function>>,
+    rope_table_f64: Function,
+    finish_exact: Function,
+    attn_exact: Function,
+    weighted_add: Function,
 }
 
 impl DeepSeek41Kernels {
@@ -81,6 +87,14 @@ impl DeepSeek41Kernels {
             swiglu_clamp_f16: module.function("ares_ds4_swiglu_clamp_f16")?,
             engram_dequant: module.function("ares_ds4_engram_dequant")?,
             engram_gate: module.function("ares_ds4_engram_gate")?,
+            mv_precise: types::TYPES
+                .iter()
+                .map(|t| module.function(&format!("ares_ds4_mv_precise_{}", t.ty.name())).map(Some))
+                .collect::<Result<Vec<_>>>()?,
+            rope_table_f64: module.function("ares_ds4_rope_table_f64")?,
+            finish_exact: module.function("ares_ds4_finish_exact")?,
+            attn_exact: module.function("ares_ds4_attn_exact")?,
+            weighted_add: module.function("ares_ds4_weighted_add_f32")?,
         })
     }
 
@@ -676,16 +690,19 @@ impl DeepSeek41Kernels {
     }
 
     /// Stores `n_vec` rows of `len` f32 values into the K and V rows of the
-    /// attention cache cells as q8 rows of Ares (converted entries), or as
-    /// saturating f16 rows (exact entries).
+    /// attention cache cells as q8 rows of Ares (converted entries), as f16
+    /// rows of converted entries when `geo` is f16/f16, or as saturating f16
+    /// rows of exact entries.
     ///
     /// Cell `v` is `cells[v]` when `cells` is present, else
     /// `cell0 + v * cell_step`. Its entry is
     /// `attn_table[table_base + cell / 128]`. A converted entry (bit 31 set)
-    /// is written into `conv_pool`: the q8 row (`544` bytes for 512 values,
-    /// encoded like `ares_quant::encode_row(Q8)`) goes to the cell's K row and
-    /// the same bytes to its V row. An exact entry (bit 31 clear) is written
-    /// into `exact_pool` as the cell's K and V f16 rows in the exact layout.
+    /// is written into `conv_pool`: with q8 geometry the q8 row (`544` bytes
+    /// for 512 values, encoded like `ares_quant::encode_row(Q8)`) goes to the
+    /// cell's K row and the same bytes to its V row; with f16 geometry each
+    /// row is the cell's K and V f16 values. An exact entry (bit 31 clear) is
+    /// written into `exact_pool` as the cell's K and V f16 rows in the exact
+    /// layout.
     /// `src` rows are `src_stride` f32 values apart (`>= len`).
     ///
     /// `geo` is the converted-pool geometry. Phase 3 stores one shared KV head:
@@ -727,9 +744,12 @@ impl DeepSeek41Kernels {
                 "a row of {len} values is not a multiple of 32 at most 4095"
             )));
         }
-        if geo.k != CacheFormat::Q8 || geo.v != CacheFormat::Q8 {
+        let pair = (geo.k, geo.v);
+        if pair != (CacheFormat::Q8, CacheFormat::Q8)
+            && pair != (CacheFormat::F16, CacheFormat::F16)
+        {
             return Err(invalid(format!(
-                "the store writes q8 rows, got K {:?} and V {:?}",
+                "the store writes q8 or f16 rows, got K {:?} and V {:?}",
                 geo.k, geo.v
             )));
         }
@@ -1586,5 +1606,285 @@ impl DeepSeek41Kernels {
         // SAFETY: the caller's contract; one block per (row, head), 256
         // threads, no shared memory.
         unsafe { self.attn_finish.launch(stream, [n_rows, n_head, 1], [256, 1, 1], 0, args) }
+    }
+}
+
+impl DeepSeek41Kernels {
+    /// `y = W x` for one activation row with the products accumulated in f64 from
+    /// the weights and activations as f32.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `w` holds the
+    /// matrix as GGUF stores it, `q` the prepared activations of `n_in` values
+    /// (16-byte aligned), and `y` `n_out` f32 values (4-byte aligned).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn matvec_precise(
+        &self,
+        stream: &Stream,
+        ty: ares_core::GgmlType,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+    ) -> Result<()> {
+        let Some(index) = types::index(ty) else {
+            return Err(invalid("precise matvec", format!("{ty} is not a weight type")));
+        };
+        if n_batch != 1 {
+            return Err(invalid(
+                "precise matvec",
+                format!("{n_batch} activation rows; the precise kernel takes one"),
+            ));
+        }
+        let block_values = ty.block_values();
+        if n_in == 0 || !n_in.is_multiple_of(block_values) {
+            return Err(invalid(
+                "precise matvec",
+                format!("{n_in} columns are not a whole number of {ty} blocks of {block_values}"),
+            ));
+        }
+        let align = match ty {
+            ares_core::GgmlType::F32 => 4,
+            ares_core::GgmlType::F16 | ares_core::GgmlType::BF16 => 2,
+            _ => types::TYPES[index].exact_align.unwrap_or(2),
+        };
+        check_align("precise matvec", w, align)?;
+        check_align("precise matvec", q, 16)?;
+        check_align("precise matvec", y, 4)?;
+        if n_out == 0 {
+            return Ok(());
+        }
+        let function = self.mv_precise[index]
+            .as_ref()
+            .ok_or_else(|| invalid("precise matvec", format!("no kernel for {ty}")))?;
+        let args = Args::new().ptr(w).ptr(q).ptr(y).u32(n_in).u32(n_out).u32(n_batch);
+        let grid = [n_out.div_ceil(8), 1, 1];
+        // SAFETY: the caller's guarantees and the argument list of the kernel.
+        unsafe { function.launch(stream, grid, [256, 1, 1], 0, args) }
+    }
+
+    /// Builds the rotary table of `rows` positions as `double2` pairs from the
+    /// device frequency table `freqs` of `rot / 2` doubles.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `positions`
+    /// holds `rows` i32 values, `table` `rows * (rot / 2)` `double2` pairs, and
+    /// `freqs` `rot / 2` f64 values, all aligned to their element sizes.
+    pub unsafe fn rope_table_f64(
+        &self,
+        stream: &Stream,
+        positions: DevicePtr,
+        table: DevicePtr,
+        rot: u32,
+        rows: u32,
+        freqs: DevicePtr,
+    ) -> Result<()> {
+        if rot == 0 || !rot.is_multiple_of(2) || rot > 2048 {
+            return Err(invalid(
+                "rope table f64",
+                format!("rot {rot} is not an even value in 2..=2048"),
+            ));
+        }
+        check_align("rope table f64", positions, 4)?;
+        check_align("rope table f64", table, 8)?;
+        check_align("rope table f64", freqs, 8)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(positions).ptr(table).u32(rot).u32(rows).ptr(freqs);
+        // SAFETY: the caller's guarantees and the argument list of the kernel.
+        unsafe {
+            self.rope_table_f64.launch(
+                stream,
+                [rows, 1, 1],
+                [(rot / 2).next_multiple_of(32), 1, 1],
+                0,
+                args,
+            )
+        }
+    }
+
+    /// Finishes rows with the reference arithmetic in double: optional RMS norm,
+    /// optional RoPE with a `double2` table, an optional reference rounding and an
+    /// f32 output.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `x` holds
+    /// `n_vec` rows of `len` f32 values at `stride`, `weight` (when present)
+    /// `len` f32 values, `rope` (when present) `n_vec / vectors_per_position`
+    /// rows of `rope_dim / 2` `double2` pairs, and `dst` (when present) `n_vec`
+    /// rows of `len` f32 values at `dst_stride`. Pointers are aligned to their
+    /// element sizes; `dst` may equal `x` only with the same stride.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn finish_exact(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        n_vec: u32,
+        len: u32,
+        stride: u64,
+        weight: Option<DevicePtr>,
+        eps: f32,
+        rope_dim: u32,
+        vectors_per_position: u32,
+        rope: Option<DevicePtr>,
+        inverse: bool,
+        quant: u32,
+        dst: Option<DevicePtr>,
+        dst_stride: u64,
+    ) -> Result<()> {
+        let invalid = |detail: String| crate::error::Error::Invalid {
+            what: "DeepSeek-V4.1 finishing",
+            detail,
+        };
+        if len == 0 || !len.is_multiple_of(32) || len > 2048 {
+            return Err(invalid(format!(
+                "a row of {len} values is not a multiple of 32 at most 2048"
+            )));
+        }
+        if stride < u64::from(len) {
+            return Err(invalid(format!("the row stride {stride} is less than {len} values")));
+        }
+        if vectors_per_position == 0 {
+            return Err(invalid("vectors_per_position is 0".into()));
+        }
+        if rope_dim != 0 {
+            if !rope_dim.is_multiple_of(32) || rope_dim > len {
+                return Err(invalid(format!(
+                    "a rotated width of {rope_dim} is not a multiple of 32 at most {len}"
+                )));
+            }
+            if rope.is_none() {
+                return Err(invalid(format!("a rotated width of {rope_dim} needs a rope table")));
+            }
+        }
+        if quant > 3 {
+            return Err(invalid(format!("quant {quant} is not in 0..=3")));
+        }
+        check_align("finish exact", x, 4)?;
+        if let Some(w) = weight {
+            check_align("finish exact", w, 4)?;
+        }
+        if let Some(r) = rope {
+            check_align("finish exact", r, 8)?;
+        }
+        if let Some(d) = dst {
+            check_align("finish exact", d, 4)?;
+            if dst_stride < u64::from(len) {
+                return Err(invalid(format!(
+                    "the destination stride {dst_stride} is less than {len} values"
+                )));
+            }
+            if d == x && dst_stride != stride {
+                return Err(invalid("in-place output requires the source stride".into()));
+            }
+        }
+        if n_vec == 0 {
+            return Ok(());
+        }
+        let args = Args::new()
+            .ptr(x)
+            .u32(n_vec)
+            .u32(len)
+            .u64(stride)
+            .ptr(weight.unwrap_or(DevicePtr::NULL))
+            .f32(eps)
+            .u32(rope_dim)
+            .u32(vectors_per_position)
+            .ptr(rope.unwrap_or(DevicePtr::NULL))
+            .u32(u32::from(inverse))
+            .u32(quant)
+            .ptr(dst.unwrap_or(DevicePtr::NULL))
+            .u64(dst_stride);
+        // SAFETY: the caller's guarantees and the argument list of the kernel.
+        unsafe { self.finish_exact.launch(stream, [n_vec, 1, 1], [256, 1, 1], 0, args) }
+    }
+
+    /// Computes one row's attention in double over the sliding window and selected
+    /// compressed cells of the f16 converted cache.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `q` `64 * 512`
+    /// f32 values, `sinks` 64 f32 values, `win_pool` the layer's converted f16
+    /// window entry, `comp_pool` the source layer's converted f16 page pool,
+    /// `page_table` the sequence's page table entries from `table_base`, `cells`
+    /// `n_cells` u32 indices, and `out` `64 * 512` f32 values. `win_cap` is the
+    /// sliding window and `entry_bytes`/`row_bytes` describe the pools.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn attn_exact(
+        &self,
+        stream: &Stream,
+        q: DevicePtr,
+        sinks: DevicePtr,
+        win_pool: DevicePtr,
+        pos: u32,
+        win_cap: u32,
+        win_rows: u32,
+        comp_pool: DevicePtr,
+        page_table: DevicePtr,
+        table_base: u32,
+        entry_bytes: u32,
+        row_bytes: u32,
+        cells: DevicePtr,
+        n_cells: u32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        check_align("attn exact", q, 4)?;
+        check_align("attn exact", sinks, 4)?;
+        check_align("attn exact", win_pool, 2)?;
+        check_align("attn exact", comp_pool, 2)?;
+        check_align("attn exact", page_table, 4)?;
+        check_align("attn exact", cells, 4)?;
+        check_align("attn exact", out, 4)?;
+        if win_cap == 0 || row_bytes < 2 * 512 || entry_bytes < row_bytes * 128 {
+            return Err(invalid("attn exact", "bad cache geometry".into()));
+        }
+        let total = win_rows as usize + n_cells as usize;
+        let shared = total * 8;
+        let args = Args::new()
+            .ptr(q)
+            .ptr(sinks)
+            .ptr(win_pool)
+            .u32(pos)
+            .u32(win_cap)
+            .u32(win_rows)
+            .ptr(comp_pool)
+            .ptr(page_table)
+            .u32(table_base)
+            .u32(entry_bytes)
+            .u32(row_bytes)
+            .ptr(cells)
+            .u32(n_cells)
+            .ptr(out);
+        // SAFETY: the caller's guarantees and the argument list of the kernel.
+        unsafe { self.attn_exact.launch(stream, [64, 1, 1], [128, 1, 1], shared as u32, args) }
+    }
+
+    /// `out[i] = (float)((double)out[i] + (double)weight * (double)x[i])`.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `out` and `x`
+    /// each hold `n` f32 values, 4-byte aligned.
+    pub unsafe fn weighted_add_f32(
+        &self,
+        stream: &Stream,
+        out: DevicePtr,
+        x: DevicePtr,
+        n: u32,
+        weight: f32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(out).ptr(x).u32(n).f32(weight);
+        // SAFETY: the caller's guarantees and the argument list of the kernel.
+        unsafe { self.weighted_add.launch(stream, [n.div_ceil(256), 1, 1], [256, 1, 1], 0, args) }
     }
 }

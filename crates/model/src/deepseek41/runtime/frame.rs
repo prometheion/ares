@@ -132,7 +132,7 @@ impl Frame {
         let engram_rows = take(engram_rows_len as u64 * 4);
         let engram_kv = take(engram_kv_len as u64 * 4);
         let act = take(ares_quant::act::Layout::of(max_input as u64).bytes);
-        let rope = take(a.rope_dim as u64 * 4);
+        let rope = take(a.rope_dim as u64 * 8);
         let attn_acc = take(2 * a.n_head as u64 * a.head_dim as u64 * 4);
         let attn_lse = take(2 * a.n_head as u64 * 4);
         let logits = take(max_rows as u64 * c.n_vocab as u64 * 4);

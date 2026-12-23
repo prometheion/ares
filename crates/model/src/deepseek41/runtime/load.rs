@@ -174,11 +174,16 @@ impl LayoutPlan {
 }
 
 /// The cache geometry of the compressed K/V and indexer keys on one device.
+///
+/// The model's reference rounds K and V to the fp8/fp4 grids of `finish_f32`;
+/// every value on those grids is exact in f16, so storing K and V as f16 keeps
+/// the reference's rounded rows exactly (the engine's q8 would round them a
+/// second time).
 pub fn cache_geometry(config: &Config) -> ares_gpu::CacheGeometry {
     let a = &config.attention;
     ares_gpu::CacheGeometry {
-        k: ares_gpu::CacheFormat::Q8,
-        v: ares_gpu::CacheFormat::Q8,
+        k: ares_gpu::CacheFormat::F16,
+        v: ares_gpu::CacheFormat::F16,
         head_dim: a.head_dim as u32,
         kv_heads: 1,
         kv_total: 1,
