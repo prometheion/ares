@@ -611,3 +611,26 @@ fn segments_on_btrfs_are_made_without_copy_on_write() {
     assert!(has_no_cow(&open(&dir.0.join(fp.hex()))), "the store's directory");
     assert!(has_no_cow(&open(&segments(&dir.0.join(fp.hex()), "pages")[0])), "its segment");
 }
+
+/// The user's own folders beside the store are not the store's to delete.
+#[test]
+fn a_folder_that_is_no_store_is_left_alone() {
+    let dir = TempDir::new("not-a-store");
+    let models = dir.0.join("my-models");
+    std::fs::create_dir_all(models.join("nested")).unwrap();
+    std::fs::write(models.join("model.gguf"), vec![7u8; 64 << 10]).unwrap();
+    std::fs::write(models.join("nested").join("notes.txt"), b"mine").unwrap();
+    // A name like a fingerprint's alone does not make a store either.
+    let hex = dir.0.join(fingerprint("b").hex());
+    std::fs::create_dir(&hex).unwrap();
+    std::fs::write(hex.join("photo.raw"), vec![7u8; 64 << 10]).unwrap();
+    // Nor does a lock file alone.
+    std::fs::write(models.join("LOCK"), b"").unwrap();
+    let config = Config { max_bytes: 32 << 10, segment_bytes: 16 << 10 };
+    let _store = PageStore::open(&dir.0, fingerprint("a"), config).unwrap();
+    assert!(
+        models.join("nested").join("notes.txt").exists(),
+        "opening the store deleted {models:?}"
+    );
+    assert!(hex.join("photo.raw").exists(), "opening the store deleted {hex:?}");
+}
