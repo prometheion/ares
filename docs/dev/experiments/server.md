@@ -281,3 +281,12 @@ pages on the drive) and started again. Each conversation's next turn took its hi
 and was answered in 1.9 to 2.1 s: all but 23 tokens where the turn kept the last reply (15170 of
 15193, 15145 of 15168), and all but 35 where the client had left that reply out (14876 of 14911,
 15192 of 15227), which resumes from the anchor of the last turn and not from its end.
+
+**A second start that finds nothing.** The same on `main`'s newer base, twice (2026-12-23, load 12 and
+44 at the start): the drive never counted as behind, the first start wrote 9 and 7 checkpoints while
+serving, and the stop had about 50 to write. They come before the pages and took the 120 s that a
+stop has at most (`DRAIN_LIMIT`): the store held 55 and 59 pages of more than 500, and all four next
+turns were computed anew (0 of 14.8K to 15.5K tokens from the cache, 13.3 to 14.1 s each). `main`
+without the change found everything in the same run (15188 of 15211, 14848 of 14876, 15483 of 15506,
+14749 of 14784): its steps had waited for the drive, so that 50 checkpoints were written before the
+stop, which took 65 s. So far the stop spares a drive only when it was behind while serving.
