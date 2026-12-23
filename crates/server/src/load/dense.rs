@@ -26,7 +26,7 @@ use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::dense::{
     Dense, DenseArchitecture, EmbeddingReport, Estimate, Footprint, Options, Placement, Shape,
-    Spread, checkpoint_bytes, fit_shares,
+    Spread, checkpoint_bytes, draft_window_limit, fit_shares,
 };
 use ares_model::qwen4exp::device::MixtureGpu;
 use ares_model::vision::{self, Projector};
@@ -589,6 +589,14 @@ impl Asked {
         let drafts = mtp || dflash.is_some() || promised;
         if options.window.is_some() && !drafts {
             return Err(refuse("--window without a model drafter does nothing"));
+        }
+        if let Some(most) = draft_window_limit(kv.0, kv.1).filter(|most| window > *most) {
+            return Err(refuse(format!(
+                "--window {window}: with --kv {},{} a window has at most {most} rows, no more than \
+                 the newest cells these formats keep exact",
+                plan::format_name(kv.0),
+                plan::format_name(kv.1),
+            )));
         }
         let vocabulary = match &options.draft_vocabulary {
             Some(_) if !drafts => {
@@ -1999,6 +2007,27 @@ mod tests {
             .expect("the keys of the context pass the largest buffer");
         assert!(!matches!(refused, LoadError::NoRoom(_)), "{refused}");
         assert!(refused.to_string().contains("makes no buffer over"), "{refused}");
+    }
+
+    /// A window longer than the formats of K and V let a step verify is refused at the load, and
+    /// not at the first step that drafts so many rows.
+    #[test]
+    fn a_window_past_the_exact_cells_is_refused_at_the_load() {
+        use ares_model::muse_glimmer::Architecture;
+        let named = ares_hub::table::named("muse-glimmer").unwrap();
+        let (header, bytes) = named.header(named.quant("UD-IQ2_XXS").unwrap(), false);
+        let gguf = Gguf::hollow(&header, bytes).unwrap();
+        let config = planned::<Architecture>(&gguf).unwrap();
+        let read = |kv: CacheFormat, window: u32| {
+            let (kv, window) = (Some((kv, kv)), Some(window));
+            let options = LoadOptions { kv, window, ..LoadOptions::new("m.gguf") };
+            // A drafter is promised: it is fetched later.
+            Asked::read::<Architecture>(&gguf, &config, &options, true, &MUSEGLIMMER).map(drop)
+        };
+        assert!(read(CacheFormat::Q7, 32).is_ok() && read(CacheFormat::Q8, 200).is_ok());
+        assert!(read(CacheFormat::Q4, 128).is_ok());
+        let refused = read(CacheFormat::Q7, 33).unwrap_err().to_string();
+        assert!(refused.contains("--window 33") && refused.contains("at most 32"), "{refused}");
     }
 
     /// #481: a device holds a model alone only with the image tower beside it where the tower's

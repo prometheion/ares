@@ -1842,7 +1842,7 @@ impl Group {
 
 /// The most rows of a draft window of a group whose K and V are in these
 /// formats, when the formats bound them (`forms::window_limit`).
-pub(crate) fn draft_window_limit(k: CacheFormat, v: CacheFormat) -> Option<u32> {
+pub fn draft_window_limit(k: CacheFormat, v: CacheFormat) -> Option<u32> {
     has_exact(k, v).then(|| window_limit(newest_cells(k, v)))
 }
 
