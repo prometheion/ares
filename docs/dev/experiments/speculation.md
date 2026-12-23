@@ -569,10 +569,10 @@ per second (drafts accepted of proposed):
   ms against 23.4 ms. Its load reserved 218.3 KiB of attention plans and 221.9 MiB of step scratch
   where every fast load reserved 231.4 KiB and 225.8 MiB, and its texts differ from A2's on every
   task. A plan's bytes follow the planner's target (`PlanConfig::plan_bytes_bound`,
-  `crates/vulkan/src/attention/plan.rs`), which a dense model's part measures again when it loads
-  its attention kernels (`dense/part.rs`, `resident_workgroups`), a ladder step apart from one load
-  to the next; a mixture keeps the first measurement for the process (`kept_plan`), a dense part
-  does not. Five loads more under `gpu.sh shared`, with the file's pages dropped from the page
+  `crates/vulkan/src/attention/plan.rs`), which a dense model's part measured again when it loaded
+  its attention kernels, and which came out as that of a card of one multiprocessor after an idle
+  gap ([vulkan-kernels.md](vulkan-kernels.md#the-count-of-multiprocessors-2026-12-22); the driver's
+  count since #490). Five loads more under `gpu.sh shared`, with the file's pages dropped from the page
   cache before three of them: three took the small plan, among them one of the branch without
   drafts (C) and one of main (A), which both decoded the 16K German summary at 9.3 tok/s with
   the same text; a load of main and one of the branch (from a cold file) took the big plan and
@@ -609,3 +609,30 @@ thousand tokens and the answers, at most 90 s of them), as on CUDA, where the 35
 307 s in all ([two-cards.md](two-cards.md)); on Vulkan every miss is uploaded or computed on the
 CPU, so a mixture whose experts come from the drive pays far more for it. The verdict is kept, and
 `--draft-device` skips the measurement.
+
+Since then the measurement ends within five minutes ([the
+architecture](../architecture/speculation.md#on-a-device-of-its-own)). With the drafter's own choice
+kept from a load before (2026-12-23, `gpu.sh shared`, load 9 to 11, `--context 8192 --parallel 1`):
+
+| model, model's card and free card | the measurement | verdict | up after |
+| --- | --- | --- | ---: |
+| Qwen4 35B-A3B Q6_K, `--ram 16G`, CUDA, RTX 4070 and RTX 3060 | 160 s, six answers of 64 tokens a load | on the 3060: answers +10.4 % (+2.4 % at the least) and +24.3 % (+14.6 %) | 219 s |
+| Flash-Next IQ2_XS, `--ram 10G`, Vulkan, the same cards | given up after 60 s, in the first of the three | beside the head | 90 s |
+
+The next load of Flash-Next, which reads the verdict, was up in 32.5 s. Its first load with an empty
+models directory, the Q2 write (77 s) and the drafter's own measurement (110 s) included, was up in
+223 s, with 32 s for the device's (a version before, which estimated the time).
+
+The same two again after the time of the loads was set aside (2026-12-23, `gpu.sh shared`, builds
+beside it; the first of the three had 58 to 59 s, so the change did not decide these):
+
+| model | load average | the measurement | verdict |
+| --- | ---: | --- | --- |
+| 35B | 22 | 101 s, four answers of 32 tokens a load | beside: answers +30.1 %, but -13.9 % at the least |
+| 35B | 11 | 110 s, six answers of 64 tokens a load | beside: answers +10.1 %, but -17.3 % at the least |
+| Flash-Next, empty models directory | 15 | given up after 59 s, up after 195 s | beside |
+
+So the short measurement does not find the 35B's gain at every first load: with builds on the CPU
+the answers' rates scatter more than the gain, and a gain that is not sure keeps the drafter beside
+the head, for good. One of three runs found it. Open: to go on to a larger extent where the time is
+left and the answer is not sure.

@@ -345,7 +345,7 @@ every other request waiting for seconds.
   or when the record's time for the step has passed (`RecordView::pause_after`). Nothing of a paused
   step is committed. The conductor keeps its part, plans the other sequences without it, and writes
   its rows again in its turn: alone when nothing else runs (no time bound); else in the share's turns
-  for prompts, for about `piece_ms` (500 ms) beside generation, without a bound while nothing
+  for prompts, for about `piece_ms` (650 ms) beside generation, without a bound while nothing
   generates.
   - *Who goes first in such a turn.* Another prompt goes first only when it is the planner's first
     (by priority, then a starved one, then the fewest rows left) and a piece of the own rows reads it

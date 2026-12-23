@@ -9,6 +9,7 @@ use ares_hub::table::Licence;
 use ares_hub::{File, Quant};
 use ares_model::qwen4exp::synthetic::Synthetic;
 
+use super::super::acceptance::{Asked, Within};
 use super::super::fetch::hub_server::{Act, SOURCE, Server, file_of, pace, scratch};
 use super::*;
 use crate::load::DeviceLoader;
@@ -1469,12 +1470,23 @@ fn the_first_load_measures_the_drafter_on_a_free_device_and_keeps_the_verdict() 
             fails(asked.len(), o).map_or_else(|| host(o), Err)
         };
         let mut speeds = speeds.iter();
-        let mut measure =
-            |loaded: Loaded| Ok::<_, LoadError>((loaded, speeds.next().map(|s| speed(*s))));
+        let mut measure = |loaded: Loaded, _: &mut Option<Asked>, time: Duration| {
+            assert!(time <= away::LATER);
+            let found = match speeds.next() {
+                Some(0.0) => Within::TooSlow("it did not end in its time".to_owned()),
+                Some(rate) => Within::Speed(speed(*rate)),
+                None => Within::Stopped,
+            };
+            Ok::<_, LoadError>((loaded, found))
+        };
         let first = host(&options).unwrap();
-        let device = (Backend::Cuda, 1);
-        let loaded =
-            away::weigh_by(first, &options, device, &files, &setup, &mut measure, &mut one);
+        let place = away::Place {
+            device: (Backend::Cuda, 1),
+            files: &files,
+            setup: &setup,
+            load: Duration::ZERO,
+        };
+        let loaded = away::weigh_by(first, &options, &place, &Instant::now, &mut measure, &mut one);
         (loaded.map(|loaded| drop(loaded.unload())), asked)
     };
     let never = |_: usize, _: &LoadOptions| None;
@@ -1485,11 +1497,38 @@ fn the_first_load_measures_the_drafter_on_a_free_device_and_keeps_the_verdict() 
     assert!(loaded.is_ok());
     assert_eq!(asked, [own, None, own]);
     assert_eq!(verdict(), Some(Some(1)));
+    // Not faster than the first: beside, kept, without another measurement.
+    let (loaded, asked) = run(&[36.0, 27.0], &never);
+    assert!(loaded.is_ok());
+    assert_eq!(asked, [own, None]);
+    assert_eq!(verdict(), Some(None));
+    let text = || fs::read_to_string(files.by_setup(&setup, "device")).unwrap();
+    assert!(text().contains("not surely faster there than beside the head"), "{}", text());
     // Not faster than the second: beside, kept, and the third load is the model's.
     let (loaded, asked) = run(&[27.0, 36.0, 36.0], &never);
     assert!(loaded.is_ok());
     assert_eq!(asked, [own, None]);
     assert_eq!(verdict(), Some(None));
+    // Too slow for the time it has (0.0): given up where that shows, beside, kept, and the model
+    // comes back loaded beside.
+    let loads = [
+        (vec![0.0], vec![], "beside the head it did not end"),
+        (vec![27.0, 0.0], vec![own, None], "with the drafter on CUDA1 it did not end"),
+        (vec![27.0, 36.0, 0.0], vec![own, None], "beside the head again it did not end"),
+    ];
+    for (speeds, loads, says) in loads {
+        fs::remove_file(files.by_setup(&setup, "device")).unwrap();
+        let (loaded, asked) = run(&speeds, &never);
+        assert!(loaded.is_ok());
+        assert_eq!(asked, loads, "{speeds:?}");
+        assert_eq!(verdict(), Some(None), "{speeds:?}");
+        assert!(text().contains("given up after") && text().contains(says), "{}", text());
+    }
+    // A stop keeps nothing.
+    fs::remove_file(files.by_setup(&setup, "device")).unwrap();
+    let (loaded, asked) = run(&[27.0], &never);
+    assert!(loaded.is_ok());
+    assert_eq!((asked, verdict()), (vec![own], None));
     // The load there fails: beside, kept, the model loaded beside.
     let broken = |_: usize, o: &LoadOptions| {
         o.draft_device.map(|_| LoadError::Model("the drafter's device: out of memory".into()))
@@ -1497,7 +1536,7 @@ fn the_first_load_measures_the_drafter_on_a_free_device_and_keeps_the_verdict() 
     let (loaded, asked) = run(&[27.0, 36.0, 27.0], &broken);
     assert!(loaded.is_ok());
     assert_eq!(asked, [own, None]);
-    let text = fs::read_to_string(files.by_setup(&setup, "device")).unwrap();
+    let text = text();
     assert!(text.starts_with("beside\n") && text.contains("out of memory"), "{text}");
     // No room beside another model: passed on, nothing kept, the server makes room.
     fs::remove_file(files.by_setup(&setup, "device")).unwrap();
@@ -1515,6 +1554,70 @@ fn the_first_load_measures_the_drafter_on_a_free_device_and_keeps_the_verdict() 
     assert!(loaded.is_ok());
     assert_eq!(asked, [own, None, own, None]);
     assert_eq!(verdict(), Some(Some(1)), "the next load tries the verdict again");
+}
+
+/// The measurement sets the time of its two loads aside: a model that loads slowly gets shorter
+/// measurements and still a verdict. Where a load leaves a measurement no time, it is not begun,
+/// and the verdict names the load.
+#[test]
+fn the_measurement_of_the_drafters_device_counts_its_loads() {
+    let (_root, options, _, files) = with_a_dflash_file("drafters-away-time");
+    let setup = setup(&options);
+    let secs = Duration::from_secs;
+    let begun = Instant::now();
+    // The load before took `before` and each later one the next of `loads`. The drafter is faster
+    // on its device; each measurement needs `needs`, or as much as it has where that is less.
+    let run = |before: u64, loads: &[u64], needs: u64| {
+        let clock = Cell::new(Duration::ZERO);
+        let (mut loads, mut times) = (loads.iter(), Vec::new());
+        let mut one = |o: &LoadOptions| {
+            clock.set(clock.get() + secs(*loads.next().expect("no more loads than these")));
+            super::super::host::load(o, Instant::now())
+        };
+        let mut rates = [27.0, 36.0, 27.0].into_iter();
+        let mut measure = |loaded: Loaded, set: &mut Option<Asked>, time: Duration| {
+            times.push(time.as_secs());
+            let took = time.min(secs(needs));
+            clock.set(clock.get() + took);
+            set.get_or_insert(Asked::whole(took));
+            Ok::<_, LoadError>((loaded, Within::Speed(speed(rates.next().unwrap()))))
+        };
+        let first = super::super::host::load(&options, Instant::now()).unwrap();
+        let place = away::Place {
+            device: (Backend::Cuda, 1),
+            files: &files,
+            setup: &setup,
+            load: secs(before),
+        };
+        let now = || begun + clock.get();
+        let loaded = away::weigh_by(first, &options, &place, &now, &mut measure, &mut one).unwrap();
+        loaded.unload();
+        let text = fs::read_to_string(files.by_setup(&setup, "device")).unwrap();
+        (times, away::kept(&files, &setup, Backend::Cuda).unwrap(), text)
+    };
+
+    // Fast loads: a minute, and more for the others.
+    let (times, verdict, text) = run(20, &[20, 20, 20], 60);
+    assert_eq!((times, verdict), (vec![60, 90, 90], Some(1)), "{text}");
+    // Loads of 70 s: shorter measurements, and the same verdict (a minute for the first left the
+    // third 30 s for as much).
+    let (times, verdict, text) = run(70, &[70, 70, 70], 60);
+    assert_eq!((times, verdict), (vec![40, 60, 60], Some(1)), "{text}");
+    // The load before read the files from the drive, those after it found them in RAM.
+    let (times, verdict, text) = run(200, &[30, 30, 30], 60);
+    assert_eq!((times, verdict), (vec![15, 90, 90], Some(1)), "{text}");
+    // The load there takes far longer than the one before: not measured there.
+    let (times, verdict, text) = run(20, &[200, 20], 60);
+    assert_eq!((times, verdict), (vec![60], None), "{text}");
+    assert!(text.contains("with the drafter on CUDA1 it was not measured: its load took 200 s"));
+    // The load beside again does.
+    let (times, verdict, text) = run(20, &[20, 150], 60);
+    assert_eq!((times, verdict), (vec![60, 90], None), "{text}");
+    assert!(text.contains("beside the head again it was not measured: its load took 150 s"));
+    // No load ends within the limit: nothing is measured, nothing loaded again.
+    let (times, verdict, text) = run(290, &[], 60);
+    assert_eq!((times, verdict), (vec![], None), "{text}");
+    assert!(text.contains("it loads in 290 s, and all of it may take 300 s"), "{text}");
 }
 
 /// A verdict kept for a setup decides the load's drafter device: the device it names, where it

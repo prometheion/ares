@@ -8,19 +8,59 @@
 //! `acceptance::speed`; the drafter goes there where it is surely faster than both
 //! measurements beside the head. `--draft-device` names the device, or `head`, and measures
 //! nothing.
+//!
+//! The measurement has a limit ([`LIMIT`]), its two loads included: what they take is set aside
+//! first, by the load before them, and each model is asked only as much as fits its share of the
+//! rest ([`acceptance::speed_within`]). A model too slow for the least of that (a mixture whose
+//! experts come from the drive took 25 minutes), or one that loads too slowly to leave the time,
+//! keeps its drafter beside the head.
 
 use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ares_hub::dir::write_whole;
 
-use super::{Files, speed_of};
-use crate::load::{LoadError, Loaded, acceptance};
+use super::Files;
+use crate::load::acceptance::{self, Asked, Within};
+use crate::load::{LoadError, Loaded};
 use crate::plan::{Backend, DraftDevice, LoadOptions};
 
 /// What a verdict on the drafter's device holds for, beside the setup of its drafter
 /// (`super::setup`): the way it is measured and judged. A verdict of another is measured again.
 const WEIGH: u32 = 1;
+
+/// The most the measurement takes, its loads included; the load after it, where one is needed,
+/// comes on top.
+pub(super) const LIMIT: Duration = Duration::from_secs(300);
+
+/// The most the first of its three measurements takes, and each of the two after it, which ask
+/// the same of a model that may be slower there: half as much again.
+pub(super) const FIRST: Duration = Duration::from_secs(60);
+pub(super) const LATER: Duration = Duration::from_secs(90);
+
+/// The least the first has, however long the load before it took: that one may have read files
+/// from the drive which the loads after it find in RAM.
+pub(super) const FIRST_LEAST: Duration = Duration::from_secs(15);
+
+/// The time of the first measurement where a load takes `load`: its part of what two loads leave
+/// of [`LIMIT`]. `None` where not even one load ends within it.
+fn first_share(load: Duration) -> Option<Duration> {
+    // One part, and half as much again for each of the two after it.
+    let part = LIMIT.saturating_sub(2 * load) / 4;
+    (load + FIRST_LEAST < LIMIT).then(|| part.clamp(FIRST_LEAST, FIRST))
+}
+
+/// The time of the second measurement, with `left` of [`LIMIT`], where the load before it took
+/// `load`: half of what another such load leaves.
+fn second_share(left: Duration, load: Duration) -> Duration {
+    (left.saturating_sub(load) / 2).min(LATER)
+}
+
+/// Whether a measurement may end in `share` that took `took` with the drafter elsewhere: no
+/// place of a drafter makes a model twice as fast.
+fn may_end(share: Duration, took: Duration) -> bool {
+    !share.is_zero() && 2 * share >= took
+}
 
 /// A device of the machine: its backend and its driver's number.
 pub(super) type Device = (Backend, u32);
@@ -153,45 +193,105 @@ pub(super) fn keep(files: &Files, setup: &str, backend: Backend, device: Option<
     }
 }
 
-/// Measures the model `loaded` with its DFlash drafter beside the head, on `device`, and beside
-/// again (`options` are those it was loaded with), keeps the verdict for `setup` beside the
-/// drafter's files, and returns the model loaded as it is faster. A stop ends the measurement
-/// with the model as it is loaded then.
+/// What is measured beside the model: the device the drafter may go to, where the verdict is
+/// kept, and what a load takes.
+pub(super) struct Place<'a> {
+    pub device: Device,
+    pub files: &'a Files,
+    pub setup: &'a str,
+    /// What the load before the measurement took.
+    pub load: Duration,
+}
+
+/// Measures the model `loaded` with its DFlash drafter beside the head, on the device of
+/// `place`, and beside again (`options` are those it was loaded with), keeps the verdict for the
+/// setup beside the drafter's files, and returns the model loaded as it is faster. A stop ends
+/// the measurement with the model as it is loaded then, and so does its [`LIMIT`], with the
+/// drafter beside the head and that verdict kept.
 pub(super) fn weigh(
     loaded: Loaded,
     options: &LoadOptions,
-    device: Device,
-    files: &Files,
-    setup: &str,
+    place: &Place<'_>,
     stop: &AtomicBool,
     one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
 ) -> Result<Loaded, LoadError> {
-    weigh_by(loaded, options, device, files, setup, &mut |loaded| speed_of(loaded, stop), one)
+    let mut measure = |loaded: Loaded, asked: &mut Option<Asked>, time: Duration| {
+        match acceptance::speed_within(&loaded, asked, time, stop) {
+            Ok(found) => Ok((loaded, found)),
+            // As `super::speed_of`: the load that follows finds the memory given back.
+            Err(error) => {
+                loaded.unload();
+                Err(error)
+            }
+        }
+    };
+    weigh_by(loaded, options, place, &Instant::now, &mut measure, one)
 }
 
-/// What measures a loaded model: the model back, and its speed, `None` where a stop ended it.
+/// What measures a loaded model in at most the time it is given, asking what the first
+/// measurement asked: the model back, and what was found.
 pub(super) type Measure<'a> =
-    dyn FnMut(Loaded) -> Result<(Loaded, Option<acceptance::Speed>), LoadError> + 'a;
+    dyn FnMut(Loaded, &mut Option<Asked>, Duration) -> Result<(Loaded, Within), LoadError> + 'a;
 
-/// [`weigh`], with the model measured by `measure`.
+/// [`weigh`], with the model measured by `measure` and the time told by `now`.
 pub(super) fn weigh_by(
     loaded: Loaded,
     options: &LoadOptions,
-    (backend, ordinal): Device,
-    files: &Files,
-    setup: &str,
+    place: &Place<'_>,
+    now: &dyn Fn() -> Instant,
     measure: &mut Measure<'_>,
     one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
 ) -> Result<Loaded, LoadError> {
+    let Place { device: (backend, ordinal), files, setup, load } = *place;
     let name = backend.device_name(ordinal);
     tracing::info!(
         "drafter dflash: whether it is faster on {name}, a device the model does not use, is \
          measured at the first load with these devices and options: beside the model's head, \
-         there, and beside it again (three loads)"
+         there, and beside it again (three loads, given up after {} minutes); --draft-device \
+         {name} or --draft-device head chooses without a measurement",
+        LIMIT.as_secs() / 60
     );
-    let begun = Instant::now();
-    let (loaded, first) = measure(loaded)?;
-    let Some(first) = first else { return Ok(loaded) };
+    let begun = now();
+    let elapsed = || now().saturating_duration_since(begun);
+    let left = || LIMIT.saturating_sub(elapsed());
+    let given_up = |place: &str, why: &str| {
+        let why = format!("given up after {:.0} s: {place} {why}", elapsed().as_secs_f64());
+        tracing::warn!(
+            "drafter dflash: it stays beside the head, not measured to be the faster place: the \
+             measurement was {why}; --draft-device {name} puts it there, and without {} the next \
+             load measures again",
+            verdict_path(files, setup, backend).display()
+        );
+        keep(files, setup, backend, None, &why);
+    };
+    let limit = LIMIT.as_secs();
+    let Some(share) = first_share(load) else {
+        let load = load.as_secs_f64();
+        given_up("it", &format!("loads in {load:.0} s, and all of it may take {limit} s"));
+        return Ok(loaded);
+    };
+    // Why a later measurement is not begun, whose load took `load` and left it `share`.
+    let no_time = |share: Duration, load: Duration, took: Duration| {
+        format!(
+            "it was not measured: its load took {:.0} s, which leaves {:.0} of the {limit} s for \
+             what took {:.0} s before",
+            load.as_secs_f64(),
+            share.as_secs_f64(),
+            took.as_secs_f64()
+        )
+    };
+    let mut asked = None;
+    let (loaded, found) = measure(loaded, &mut asked, share)?;
+    let first = match found {
+        Within::Speed(speed) => speed,
+        Within::TooSlow(why) => {
+            given_up("beside the head", &why);
+            return Ok(loaded);
+        }
+        Within::Stopped => return Ok(loaded),
+    };
+    let took = asked.map_or(Duration::ZERO, |asked: Asked| asked.took);
+    let loading = now();
     loaded.unload();
     let there =
         LoadOptions { draft_device: Some(DraftDevice::Own(ordinal, None)), ..options.clone() };
@@ -206,25 +306,64 @@ pub(super) fn weigh_by(
             return one(options);
         }
     };
-    let (away, measured) = measure(away)?;
-    let Some(measured) = measured else { return Ok(away) };
+    let load = now().saturating_duration_since(loading);
+    let share = second_share(left(), load);
+    if !may_end(share, took) {
+        given_up(&format!("with the drafter on {name}"), &no_time(share, load, took));
+        away.unload();
+        return one(options);
+    }
+    let (away, found) = measure(away, &mut asked, share)?;
+    let measured = match found {
+        Within::Speed(speed) => speed,
+        Within::TooSlow(why) => {
+            given_up(&format!("with the drafter on {name}"), &why);
+            away.unload();
+            return one(options);
+        }
+        Within::Stopped => return Ok(away),
+    };
+    let loading = now();
     away.unload();
-    let (again, second) = measure(one(options)?)?;
-    let Some(second) = second else { return Ok(again) };
     let (before, said_before) = measured.pays_against(&first);
-    let (after, said_after) = measured.pays_against(&second);
-    let pays = before && after;
-    let said = format!(
-        "{}: against the first measurement beside the head {said_before}; against the second \
-         {said_after}; measured in {:.0} s",
-        if pays { "faster there than both" } else { "not surely faster there than both" },
-        begun.elapsed().as_secs_f64()
-    );
-    keep(files, setup, backend, pays.then_some(ordinal), &said);
-    if !pays {
+    let beside = |said: String| {
+        let said = format!("{said}; measured in {:.0} s", elapsed().as_secs_f64());
         tracing::info!("drafter dflash: it stays beside the head ({said})");
+        keep(files, setup, backend, None, &said);
+    };
+    // Not faster than the first measurement: no second one makes it faster than both.
+    if !before {
+        beside(format!("not surely faster there than beside the head: {said_before}"));
+        return one(options);
+    }
+    let again = one(options)?;
+    let load = now().saturating_duration_since(loading);
+    let share = left().min(LATER);
+    if !may_end(share, took) {
+        given_up("beside the head again", &no_time(share, load, took));
         return Ok(again);
     }
+    let (again, found) = measure(again, &mut asked, share)?;
+    let second = match found {
+        Within::Speed(speed) => speed,
+        Within::TooSlow(why) => {
+            given_up("beside the head again", &why);
+            return Ok(again);
+        }
+        Within::Stopped => return Ok(again),
+    };
+    let (pays, said_after) = measured.pays_against(&second);
+    let said = format!(
+        "against the first measurement beside the head {said_before}; against the second \
+         {said_after}"
+    );
+    if !pays {
+        beside(format!("not surely faster there than both: {said}"));
+        return Ok(again);
+    }
+    let said =
+        format!("faster there than both: {said}; measured in {:.0} s", elapsed().as_secs_f64());
+    keep(files, setup, backend, Some(ordinal), &said);
     tracing::info!("drafter dflash: it runs on {name}, a device of its own ({said})");
     again.unload();
     match one(&there) {
@@ -263,6 +402,28 @@ mod tests {
         let other = read("beside\nsetup s device-weigh 0\n", "s", Backend::Cuda);
         assert_eq!(other, None, "measured another way");
         assert_ne!(verdict_file(Backend::Cuda), verdict_file(Backend::Vulkan));
+    }
+
+    /// The shares of the three measurements and two loads as long as the one before them never
+    /// pass the limit, and a load as long as the 35B's leaves the first its whole minute.
+    #[test]
+    fn two_loads_are_set_aside_before_the_measurements_share_the_limit() {
+        assert_eq!(first_share(Duration::ZERO), Some(FIRST));
+        assert_eq!(first_share(Duration::from_secs(28)), Some(FIRST));
+        assert_eq!(first_share(Duration::from_secs(70)), Some(Duration::from_secs(40)));
+        assert_eq!(first_share(Duration::from_secs(200)), Some(FIRST_LEAST));
+        assert_eq!(first_share(LIMIT), None);
+        for seconds in 0..=120 {
+            let load = Duration::from_secs(seconds);
+            let first = first_share(load).unwrap();
+            let second = second_share(LIMIT - first - load, load);
+            assert!(2 * second >= 3 * first, "{seconds} s: {first:?}, then {second:?}");
+            assert!(first + 2 * load + 2 * second <= LIMIT, "{seconds} s");
+        }
+        assert_eq!(second_share(Duration::from_secs(80), Duration::from_secs(90)), Duration::ZERO);
+        assert!(!may_end(Duration::ZERO, Duration::ZERO));
+        assert!(may_end(Duration::from_secs(20), Duration::from_secs(40)));
+        assert!(!may_end(Duration::from_secs(19), Duration::from_secs(40)));
     }
 
     /// A device of `ordinal` with `room` on the GPU `gpu` (its UUID and PCI address).
