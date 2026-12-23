@@ -285,14 +285,12 @@ the same card. No measured run of several models against another engine exists.
   Ti, 5060 Ti and 4080 ([features.md](features.md), [results-2026-11.md](../dev/experiments/results-2026-11.md#the-machines)). RTX
   20 (Turing) runs as well: a tester's RTX 2080 Ti served Flash-Next at about 25 tokens a second
   ([#26](https://github.com/prometheion/ares/issues/26)).
-  AMD and Intel through Vulkan (`--backend vulkan`) for the 27B, Flash-Next and Qwen4-35B, with
-  experts in VRAM, RAM and the SSD, but prompts go eight rows a step, no tensor split and no
-  DFlash2 ([hardware.md](hardware.md#vulkan)). This path is partly proven: it is measured on
-  NVIDIA cards (RTX 4070, Qwen4-35B, a dev build, one run each, 2026-12-13: prompts 136-150 tok/s against CUDA's 1,048 at 32k, decode 70
-  to 93 % of CUDA's; [qwen4-35b-vulkan.md](../dev/experiments/qwen4-35b-vulkan.md)). On AMD, the
-  one tester's RX 9070 XT hit a silent first start and slow steps
-  ([#345](https://github.com/prometheion/ares/issues/345),
-  [#438](https://github.com/prometheion/ares/issues/438), both open). Intel is not measured.
+  AMD through Vulkan (`--backend vulkan`) for the 27B, Flash-Next and Qwen4-35B, with experts in
+  VRAM, RAM and the SSD and DFlash2, but a mixture's prompts go eight rows a step and there is no
+  tensor split ([hardware.md](hardware.md#vulkan)). This path is partly proven: a tester's RX 9070 XT
+  decodes Qwen4-35B at 47 to 74 tokens a second, but reads its prompts at only 97
+  ([#486](https://github.com/prometheion/ares/issues/486)). Intel and integrated GPUs are not
+  supported yet; they are planned for 0.2.0.
 - **Strata**: Windows, Linux and Mac; NVIDIA RTX 20 to 50, AMD RX 7700 to 7900, RX 9060 and 9070,
   AI PRO R9700 (RX 6800 and 6900 experimental), Intel Arc on Linux, Apple Silicon, Strix Halo, DGX
   Spark ([Strata's README](https://github.com/Niko1221/Strata/blob/4f07a6b18/README.md#supported-hardware), its supported hardware).
@@ -303,7 +301,7 @@ the same card. No measured run of several models against another engine exists.
 - **llama.cpp**: CPU, CUDA, HIP, SYCL, Vulkan, Metal and more
   ([docs/build.md](https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md)).
 
-On AMD and Intel today, llama.cpp and Strata are better proven than Ares.
+On AMD today, llama.cpp and Strata are better proven than Ares, and on Intel only they are an option.
 
 Ares supports only the newest model families and refuses older ones
 ([how-it-works.md](how-it-works.md)); llama.cpp runs far more models.
@@ -346,5 +344,5 @@ has not measured either, so this page makes no claim about their speed or overhe
 - Ares against upstream llama.cpp with several requests at once.
 - Two real mixtures in one Ares server, and requests for two models at the same moment
   ([#120](https://github.com/prometheion/ares/issues/120)).
-- Ares on Intel GPUs; Ares on AMD after the fix of [#438](https://github.com/prometheion/ares/issues/438).
+- Ares on AMD against another engine on the same card.
 - vLLM and SGLang on any of the machines.

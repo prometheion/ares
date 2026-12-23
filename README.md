@@ -33,7 +33,7 @@ Ares aims at the cost per user: more users and more models on the machine you ha
 | Prompt cache on the SSD | with `--cache`, all models in one directory, a daily write limit | an SSD tier for parked conversations, kept over restarts opt-in | conversations on disk, kept over restarts (`--conversation-cache-disk-mib`, opt-in) | slots saved and restored by hand (`--slot-save-path`) |
 | Decisions (Jev mode, `/v1/systemone`) | from any loaded chat model, beside its chat requests | no | no | no |
 | A mixture larger than VRAM and RAM | experts in VRAM, RAM and on the SSD, under one limit | full speed wants RAM for all experts plus about 10 GB; from the SSD "much slower" | experts in VRAM, on a peer card, in RAM and on the SSD | experts on the CPU, through the page cache |
-| GPUs | NVIDIA RTX 20 to 50 (CUDA), AMD and Intel (Vulkan) | NVIDIA, AMD, Intel Arc, Apple | NVIDIA Blackwell | nearly all |
+| GPUs | NVIDIA RTX 20 to 50 (CUDA), AMD (Vulkan) | NVIDIA, AMD, Intel Arc, Apple | NVIDIA Blackwell | nearly all |
 | Systems | Linux | Windows, Linux, Mac | Linux, Windows | nearly all |
 
 ### Measured
