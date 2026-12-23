@@ -83,7 +83,9 @@ pub mod worth;
 /// The most branch states a draft tree traversal can save in one slot byte.
 pub const MAX_TREE_BRANCH_SLOTS: u32 = 255;
 pub use ares_state::Boundary;
-pub use cache::{FLOOR_PLACES, RamCounters, SsdConfig, SsdCounters, SsdLog, TransferCounters};
+pub use cache::{
+    FLOOR_PLACES, RamCounters, SsdConfig, SsdCounters, SsdGate, SsdLog, TransferCounters,
+};
 pub use conductor::{HOLD_STEPS_WHILE, SequenceInfo, token_hash};
 pub use config::RuntimeConfig;
 pub use engine::Runtime;

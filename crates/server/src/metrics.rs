@@ -217,6 +217,25 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
             ssd.checkpoints_skipped,
         ),
         (
+            "cache_ssd_behind_wait_nanoseconds_total",
+            "counter",
+            "Time the engine's steps waited for the prompt cache's writer",
+            ssd.waited_ns,
+        ),
+        (
+            "cache_ssd_behind_pages_dropped_total",
+            "counter",
+            "Pages worth keeping that were not written to SSD because the drive did not keep up",
+            ssd.pages_behind,
+        ),
+        (
+            "cache_ssd_behind_checkpoints_dropped_total",
+            "counter",
+            "Checkpoints of recurrent state that were not written to SSD because the drive did \
+             not keep up",
+            ssd.checkpoints_behind,
+        ),
+        (
             "cache_ssd_checkpoints_held_total",
             "counter",
             "Checkpoints of recurrent state the writer held back while a prompt waited or was computed",

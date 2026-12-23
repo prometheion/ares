@@ -88,6 +88,7 @@ pub const FLOOR_PLACES: u32 = 2;
 mod moves;
 mod places;
 mod ram;
+mod spared;
 mod ssd;
 
 pub use ram::RamCounters;
@@ -102,7 +103,7 @@ pub struct TransferCounters {
     pub ns: u64,
 }
 use ram::{Class, Entry, Held, Item, RamLevel};
-pub use ssd::{SsdConfig, SsdCounters, SsdLog};
+pub use ssd::{SsdConfig, SsdCounters, SsdGate, SsdLog};
 
 /// The pages RAM keeps room for at any time: when it is full, the coldest of
 /// what only it holds is written ahead, so that this many pages can come in
@@ -183,6 +184,10 @@ struct StateOut {
     park: bool,
 }
 
+/// The name, parent and number of a checkpoint that was due on the drive and that a prompt
+/// took back from the writer: its buffer goes to the writer again ([`Cache::let_go`]).
+type Unwritten = (ChainHash, ChainHash, u32);
+
 /// What one transfer of a batch is for.
 enum Note {
     /// A page that left the devices, into RAM.
@@ -218,6 +223,8 @@ enum Note {
     /// of the index, into the transfer's place.
     StateAlone {
         job: u64,
+        /// It was taken back from the writer: it goes there again.
+        unwritten: Option<Unwritten>,
     },
 }
 
@@ -404,11 +411,18 @@ pub(crate) struct Cache {
     /// ([`Cache::save_end`]): not written when the index gives them up.
     ends: HashSet<ChainHash>,
     cursors: HashMap<Owner, usize>,
+    /// Who took each checkpoint, and what goes on from what, for what a drive
+    /// that does not keep up is spared ([`spared`]).
+    taken_by: spared::TakenBy,
+    follows: spared::Follows,
     /// The next owner of a run brought back from RAM.
     next_import: u64,
-    /// The engine ends: what is due on the drive waits for the writer as
-    /// long as it takes.
-    draining: bool,
+    /// The engine ends ([`Cache::drain`]): until when what is due on the drive
+    /// waits for the writer.
+    draining: Option<Instant>,
+    /// Checkpoints whose page left RAM while the engine ends and that still wait
+    /// in their places for their turn ([`Cache::drain`]).
+    stop_states: HashMap<ChainHash, StateOut>,
     /// The pages the cache keeps in RAM whatever the allowance says, in
     /// bytes: the floor of pages, which checkpoints do not take.
     page_floor: u64,
@@ -527,8 +541,11 @@ impl Cache {
             worth: HashSet::new(),
             ends: HashSet::new(),
             cursors: HashMap::new(),
+            taken_by: spared::TakenBy::default(),
+            follows: spared::Follows::default(),
             next_import: 0,
-            draining: false,
+            draining: None,
+            stop_states: HashMap::new(),
             page_floor: 0,
             place_floor: 0,
             resumed: None,
@@ -859,7 +876,9 @@ impl Cache {
     /// never written, and the cache stayed busy and above its allowance for good).
     pub(super) fn far_waiting(&self, pool: &PagePool) -> (u64, u64) {
         let Some(far) = self.far else { return (0, 0) };
-        let Some(ssd) = self.ssd.as_ref().filter(|_| !self.draining) else { return (0, 0) };
+        let Some(ssd) = self.ssd.as_ref().filter(|_| self.draining.is_none()) else {
+            return (0, 0);
+        };
         let queued = |page: &CachedPage| ssd.queued.contains(&(Kind::Page, page.hash));
         let order = self.index.eviction_order(
             pool,
@@ -887,7 +906,7 @@ impl Cache {
     /// the engine ends is written then, if the drive lacks it.
     pub(super) fn write_far_ahead(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) {
         let (Some(far), Some(ssd)) = (self.far, &self.ssd) else { return };
-        if self.draining || self.giving_way || self.far_held == 0 {
+        if self.draining.is_some() || self.giving_way || self.far_held == 0 {
             return;
         }
         let pressed = self.far_pressed || self.far_pressed_now;
@@ -1198,6 +1217,9 @@ impl Cache {
             let total = (looked.len() / self.cells_per_page as usize).min(chain.hashes().len());
             let have = found.pages.len().min(total);
             self.await_transit(&chain.hashes()[have..total]);
+            // And the tail that goes on where those end.
+            let tails = self.tails_in_ram(chain, looked, have, total);
+            self.await_transit(&tails);
         }
         if let (Some(exec), None) = (exec, found.computing) {
             brought = self.import_from_ram(pool, exec, chain, tokens, &found);
