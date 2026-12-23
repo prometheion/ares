@@ -1503,7 +1503,7 @@ fn the_floor_keeps_two_checkpoints_wherever_their_places_lie() {
     // places share chunks of many, and the first two places have a chunk of their own. A cache
     // that had room for more places has its two checkpoints in places 2 and 3 when the tier of
     // experts takes the rest: they hold a chunk of the small part more than places 0 and 1.
-    let mut f = Following::with("floor-places", false, 4 * STATE);
+    let mut f = Following::with("floor-places", false, 4 * STATE + PAGE);
     let _large = f.ram.place_chunks(None, STATE, 64, STATE as usize);
     let _small = f.ram.place_chunks(None, 64, 64, 1024);
     f.cache.place_floor = f.ram.places_held(&[0, 1]).unwrap();
