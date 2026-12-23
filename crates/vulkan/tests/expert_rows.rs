@@ -939,6 +939,62 @@ fn rows_of_any_magnitude_keep_their_precision() {
     }
 }
 
+/// Sixteen hidden values in a row that are all zero (their rows of gate are zero) take no
+/// precision from the others of their pair, however small those are. The blocks of a pair are
+/// brought to its largest exponent, and a block of zeros has the lowest there is: with an exponent
+/// of 0 it pushed the values of a row of small activations to the bottom of an f16, and an
+/// expert's output was lost (hidden values of about 2^-28).
+#[test]
+fn a_block_of_zeros_takes_no_precision_from_small_values() {
+    let Some(gpus) = gpus() else { return };
+    let shape = ExpertShape {
+        n_embd: 512,
+        n_ff: 128,
+        n_experts: 6,
+        top_k: 2,
+        gate_ty: GgmlType::BF16,
+        down_ty: GgmlType::BF16,
+    };
+    let zeros = 32..48;
+    let mut nth = 0;
+    let layer = layer_of("a block of zeros".to_owned(), shape, 11, &mut |rng, _, values| {
+        // Gate, up and down of an expert in turn.
+        let gate = nth % 3 == 0;
+        nth += 1;
+        let zero = |i: usize| gate && zeros.contains(&(i / shape.n_embd as usize));
+        (0..values)
+            .flat_map(|i| {
+                let v = 0.03 * rng.activation();
+                let bits = if zero(i) { 0 } else { (v.to_bits() >> 16) as u16 };
+                bits.to_le_bytes()
+            })
+            .collect()
+    });
+    let n = shape.n_embd as usize;
+    let mut rng = Rng(17);
+    let factors = [1.0f32, 1e-2, 1e-3, 1e-4, 1e-5];
+    let n_rows = 4 * factors.len() as u32;
+    let mut x = activations(&mut rng, n_rows, shape.n_embd);
+    for (row, x) in x.chunks_exact_mut(n).enumerate() {
+        x.iter_mut().for_each(|v| *v *= factors[row % factors.len()]);
+    }
+    let picks = picks(&Pattern::Random, &shape, n_rows, &mut rng);
+    let exact = exact(&layer, &x, &picks, n_rows, &|_| true);
+    for gpu in gpus {
+        for tile in ROWS_TILES {
+            let run = run(gpu, &layer, &x, &picks, n_rows, tile, &|_| true);
+            for (row, factor) in (0..n_rows as usize).zip(factors.iter().cycle()) {
+                let values = row * n..(row + 1) * n;
+                let pairs = run.out[values.clone()].iter().zip(&exact.out[values]);
+                let dev = relative_rms(pairs.map(|(g, e)| (f64::from(*g), *e)));
+                let name = &gpu.device.info().name;
+                eprintln!("{name}, tile {tile}, row {row} of activations of {factor}: {dev:.2e}");
+                assert!(dev <= 2e-3, "{name}, tile {tile}, row {row} ({factor}): off by {dev}");
+            }
+        }
+    }
+}
+
 /// The output of a row is the same bits however its experts were divided between rounds,
 /// in whatever order the rounds ran and sums from elsewhere came, and run after run: the
 /// experts of a layer of a wide step are computed in rounds as the host brings them and the

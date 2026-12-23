@@ -5,6 +5,7 @@
 // d92ea9bb126ab957849dd0c0f1f881a64de7dc86).
 
 const uint HIDDEN_BLOCK = 16;  // hidden values that share an exponent
+const int LEAST_EXPONENT = -100;  // of a block, and the one of a block of zeros
 
 float er_silu(float x) { return x / (1.0 + exp(-x)); }
 
@@ -256,10 +257,14 @@ void epilogue(uint weight_tile, PlanAt l) {
         v[j] = er_silu(g) * u;
         m = max(m, abs(v[j]));
     }
-    int e = 0;
-    if (m > 0.0 && !isinf(m) && !isnan(m)) {
+    // The down kernel brings the blocks of a pair to its largest exponent: a block of zeros must
+    // not be the one that sets it.
+    int e = LEAST_EXPONENT;
+    if (isinf(m) || isnan(m)) {
+        e = 0;
+    } else if (m > 0.0) {
         const float f = frexp(m, e);
-        e = clamp(e, -100, 100);
+        e = clamp(e, LEAST_EXPONENT, 100);
     }
     const float inv = ldexp(1.0, -e);
     uvec4 packed[2];

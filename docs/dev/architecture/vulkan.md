@@ -956,7 +956,7 @@ its plan byte for byte (`RowsPlan` reads both backends').
 - **Hidden values** are f16, each block of 16 of a pair divided by a power of two whose exponent (a
   signed byte) lies behind the values: CUDA keeps an f32 per 64, in as many bytes. The down kernel
   brings a pair's blocks to its largest exponent as it loads them, since a cooperative matrix takes
-  no factor per column.
+  no factor per column. A block of zeros has the least exponent, so that it never sets the pair's.
 - **The sum into a row** is fixed point in 64-bit integers, in CUDA's units (`expert_rows_sum.glsl`,
   `expert_rows_sum.comp`; [kernels.md](kernels.md)), added atomically: the same bits in any order.
   It needs `shaderBufferInt64Atomics`, which NVIDIA's driver, RADV and ANV have on every GPU.
@@ -965,8 +965,9 @@ its plan byte for byte (`RowsPlan` reads both backends').
 - Not built: f16 sums on the tiles (`mm_th`'s form), an int8 path, a kernel for items of 8 pairs.
 - **Tests** (`tests/expert_rows.rs`, CUDA's twins with the same bounds): the plan, every type in both
   roles and at real widths against the exact layer, missing experts, a row alone and in a batch, rows
-  of any magnitude, a row's sum in any order of its adds; `ARES_TEST_VULKAN_PLAIN=1` runs them on the tiles. Through the traits against
-  CUDA: `crates/gpu/tests/mixture_traits.rs`; in the pipeline: the `_on_vulkan` twins of
+  of any magnitude, small values beside a block of zeros, a row's sum in any order of its adds;
+  `ARES_TEST_VULKAN_PLAIN=1` runs them on the tiles. Through the traits against CUDA:
+  `crates/gpu/tests/mixture_traits.rs`; in the pipeline: the `_on_vulkan` twins of
   `qwen4exp_device` and `qwen4exp_runtime`.
 
 Speed: [vulkan-mixture-kernels.md](../experiments/vulkan-mixture-kernels.md).
