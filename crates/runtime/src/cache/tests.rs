@@ -848,14 +848,15 @@ fn while_a_prompt_waits_the_writer_holds_checkpoints_back() {
     written(&mut f.cache);
     assert!(f.cache.give_up_index_checkpoint(false));
     f.pumped(&mut devices);
+    // Two went for want of buffers. The other two went with them when the last found no buffer
+    // (`Cache::state_room` ends the hold); where the writer had given one back, they wait on.
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while f.cache.ssd_counters().states_written == 0 {
+    while f.cache.ssd_counters().states_written < 2 {
         let counters = f.cache.ssd_counters();
         assert!(std::time::Instant::now() < deadline, "the writer lets none go: {counters:?}");
         std::thread::sleep(Duration::from_millis(1));
     }
-    // How many of the others go now depends on when the writer had the first one done: it may
-    // hold two that leave a buffer free. All do once no prompt waits.
+    // The prompt ends.
     f.cache.hold_writes(false);
     let counters = f.written();
     assert_eq!((counters.states_written, counters.states_skipped), (4, 0));
