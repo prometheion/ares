@@ -4905,11 +4905,15 @@ fn rows_experts_with_swiglu_clamp_match_reference() {
                 "{gate_ty}/{down_ty}: clamp changed no rows hidden byte"
             );
             // rows_experts_clamped: same hidden as the gate and up launch, and
-            // the output of down on the device's hidden values.
+            // the output of down on the device's hidden values. The down kernels add to the
+            // rows' fixed-point sums, which rows_sum_fold adds once to the output.
             let hidden_c = moe_empty(device, shape.rows_hidden_bytes(n_rows));
             let out_c = moe_empty(device, 4 * u64::from(n_rows) * n as u64);
+            let sum_c = moe_empty(device, shape.rows_sum_bytes(n_rows));
             let hidden_s = moe_empty(device, shape.rows_hidden_bytes(n_rows));
             let out_s = moe_empty(device, 4 * u64::from(n_rows) * n as u64);
+            let sum_s = moe_empty(device, shape.rows_sum_bytes(n_rows));
+            let factors = act.ptr().offset(shape.rows_activation_scales_offset(n_rows));
             // SAFETY: buffers sized for this shape, rows and tile.
             unsafe {
                 rows_k
@@ -4922,7 +4926,7 @@ fn rows_experts_with_swiglu_clamp_match_reference() {
                         plan.ptr(),
                         act.ptr(),
                         hidden_c.ptr(),
-                        out_c.ptr(),
+                        sum_c.ptr(),
                         10.0,
                     )
                     .unwrap();
@@ -4947,9 +4951,16 @@ fn rows_experts_with_swiglu_clamp_match_reference() {
                         tile,
                         addresses_buf.ptr(),
                         plan.ptr(),
+                        act.ptr(),
                         hidden_s.ptr(),
-                        out_s.ptr(),
+                        sum_s.ptr(),
                     )
+                    .unwrap();
+                rows_k
+                    .rows_sum_fold(&stream, &shape, n_rows, factors, out_c.ptr(), sum_c.ptr())
+                    .unwrap();
+                rows_k
+                    .rows_sum_fold(&stream, &shape, n_rows, factors, out_s.ptr(), sum_s.ptr())
                     .unwrap();
             }
             let hidden_c_bytes =

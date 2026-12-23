@@ -154,7 +154,13 @@ impl Conductor {
     ) {
         // What the step carries: every row and the cells it reads.
         let load = self.parts.iter().fold(Load::default(), |load, part| {
-            load.plus(load_of(self.span, part.from, part.rows))
+            load.plus(match part.kind {
+                PartKind::Prefill { .. } => load_of(self.span, part.from, part.rows),
+                PartKind::Window => {
+                    let a = self.slots[part.slot as usize].as_ref();
+                    window_load(self.span, part, a.is_some_and(|a| a.tree_layout.is_some()))
+                }
+            })
         });
         self.draft_ahead();
         // The expert counts before the step, or before its drafters' step.
@@ -170,7 +176,9 @@ impl Conductor {
         // A step the model paused, or one that went on where it was paused, did
         // part of its rows' work.
         if observe && !self.output.paused {
-            self.prices.observe(load, step_ms);
+            let prompt = self.parts.iter().any(|p| matches!(p.kind, PartKind::Prefill { .. }));
+            let prices = if prompt { &mut self.prompt_prices } else { &mut self.prices };
+            prices.observe(load, step_ms);
         }
         self.tally_cache_worth();
         // The round took its chains and its rows.

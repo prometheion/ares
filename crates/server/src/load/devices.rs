@@ -1012,12 +1012,11 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
         );
     }
     let ordinals = preferred;
-    // What the attention's planner aims for on a device is measured when its kernels load
-    // (Vulkan reports no count of multiprocessors): the plan reads it as CUDA's
-    // multiprocessors, which its planner aims three blocks at.
     let open = |ordinal: u32| -> ares_vulkan::Result<(ares_vulkan::Device, u32)> {
         let device = ares_vulkan::Device::open(ordinal)?;
-        let attention = ares_vulkan::AttentionKernels::load(&device)?;
+        // A device the attention kernels do not run on is left out here, by name.
+        ares_vulkan::AttentionKernels::load(&device)?;
+        let multiprocessors = device.multiprocessors()?.count;
         // The streams of the steps take the timestamps of the step profile (`--step-profile`).
         // A device whose queue writes no timestamps serves all the same: its profile lines
         // have the host's side only.
@@ -1026,7 +1025,7 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
                 "Vulkan device {ordinal}: the step profile has no device times for it: {error}"
             );
         }
-        Ok((device, attention.plan_config().target_blocks))
+        Ok((device, multiprocessors))
     };
     let opened = survivors(
         ordinals
@@ -1039,7 +1038,7 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
     let ordinals = opened.iter().map(|(device, _)| device.info().ordinal).collect();
     let reports = ares_vulkan::device_reports().unwrap_or_default();
     let mut held = Vec::new();
-    for (device, target_blocks) in opened {
+    for (device, multiprocessors) in opened {
         if let Some(report) = reports.get(device.info().ordinal as usize) {
             tracing::info!("device {}: {}", device.info().ordinal, kernel_widths(report));
         }
@@ -1058,7 +1057,7 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
             pci: info.pci.map_or(ares_cuda::PciAddress { domain: 0, bus: 0, device: 0 }, |p| {
                 ares_cuda::PciAddress { domain: p.domain, bus: p.bus, device: p.device }
             }),
-            multiprocessors: target_blocks.div_ceil(3).max(1),
+            multiprocessors,
             memory_bus_width_bits: 0,
             memory_clock_khz: 0,
             max_shared_per_block_optin: 0,
@@ -1247,12 +1246,22 @@ pub(crate) fn bandwidth(info: &DeviceInfo) -> f64 {
     f64::from(info.memory_bus_width_bits) * f64::from(info.memory_clock_khz) * 1e3
 }
 
+/// The multiprocessors of a Vulkan device, `count` of them, and where the number is from: the
+/// attention of a step is cut for it.
+fn multiprocessors_line(device: &Opened, count: u32) -> String {
+    let measured = match device {
+        Opened::Vulkan(device, _) => device.multiprocessors().is_ok_and(|found| found.measured),
+        Opened::Cuda(_) => false,
+    };
+    let from = if measured { "measured" } else { "by its driver" };
+    format!("{count} multiprocessors or compute units ({from})")
+}
+
 pub(crate) fn describe(held: &Held) {
     let info = held.device.info();
     if held.device.cuda().is_none() {
         tracing::info!(
-            "device {}: {} on {}, {} of {} free{}, {} work-groups at once (measured), PCI \
-             {}{}; {}: a plan may take {}",
+            "device {}: {} on {}, {} of {} free{}, {}, PCI {}{}; {}: a plan may take {}",
             info.ordinal,
             info.name,
             held.device.backend(),
@@ -1265,7 +1274,7 @@ pub(crate) fn describe(held: &Held) {
                     Bytes(e.process)
                 ))
                 .unwrap_or_default(),
-            info.multiprocessors,
+            multiprocessors_line(&held.device, info.multiprocessors),
             info.pci,
             pci_link(info).map(|link| format!(" ({link})")).unwrap_or_default(),
             held.limit,

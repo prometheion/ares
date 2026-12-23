@@ -27,6 +27,9 @@ the release's notes.
 - One RAM limit for all page-locked memory, and a VRAM cap (#103, #217, #239)
 - A self-check for hardware reports (#118)
 - The JSON log has a request's experts, and `/v1/models` the phase of a load (#470, #473)
+- The JSON log has a load's context, formats, RAM, estimate and a mixture's devices as fields (#466)
+- YaRN for a request longer than the model was trained for, where `--max-request-context` allows one (#475)
+- The DFlash2 drafter on Vulkan, beside the model or on a card of its own (#489)
 
 ### Performance
 
@@ -35,11 +38,30 @@ the release's notes.
 - Missed experts read in RAM by the card where the load measures it faster (#243)
 - QSA's sparse attention selection after Strata's (#298)
 - Conversations past the context cut after a few counts (#463)
+- Prompts beside replies in larger steps, sized by a price of their own, and draft trees priced by the cells they read (#499)
+- Cold prompts of a mixture on CUDA 3.5 % slower, the price of the repeatable expert sums under Bug fixes (#494)
 
 ### Bug fixes
 
+- `ares setup` says that Muse Glimmer is a dense model, not a mixture of experts (#485)
+- With `--mmproj-weights vram` a dense model that no device holds beside its image tower is split, not refused (#485)
+- `--drafters dflash` finds Muse Glimmer's drafter for a file of any of its quants, not only UD-Q4_K_XL (#495)
+- A greedy reply is the same plain and streamed when drafts are verified as trees (#494)
+- Within one start, a mixture's greedy reply repeats when the GPUs compute every expert of a step: the routed experts add up in fixed point (#494)
+- A PDF that breaks the parser is refused with a 400, and the server stays up (#494)
+- A thin or small image that came out over `--image-max-tokens` is cut to it, not refused (#504)
+- PDFs that take long to read no longer keep every other request and stream waiting (#502)
+- `n` completions hold one copy of a large prompt and its tools, not `n` (#461)
+- Clearing old tool results from a long conversation (`context_management`) takes one pass; `clear_tool_uses_20250919` may be given once (#464)
+- An NVFP4 or FP8 file whose matrices have scales other than 1 is refused by the scale's name; scales of 1 load (#468)
+- On Vulkan every load of a card cuts attention for the multiprocessors its driver reports, or measures once where it reports none; some loads of a dense model decoded 4.5 times slower at depth (#498)
+- The first load with `--drafters dflash` and a free card ends its measurement of where the drafter is faster within minutes (#498)
+
 ### Other
 
-- `tools/agent-load.py` compares engines by the throughput of several agents at once (#479, #484)
+- `tools/agent-load.py` compares engines by the throughput of several agents at once (#479, #484, #493)
 - Requests' parsing and work bounded against untrusted input (#416, #417, #418)
+- Branches from 0.1.0 on: `main` takes the fixes, `dev/0.2` everything else (#497)
 - CI builds every kernel and shader on a machine that is not the author's (#3)
+- A test resumes Muse Glimmer from the prompt cache past its attention window (#505)
+- Tests no longer depend on the build folder, on each other or on where a reply ends (#503)

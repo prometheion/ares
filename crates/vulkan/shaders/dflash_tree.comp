@@ -1,0 +1,189 @@
+#version 450
+#include "common.glsl"
+
+// The best-first draft tree of each sequence of a pass, from the lattice the selector kept:
+// CUDA's `ares_dflash_tree` and its helper (crates/cuda/kernels/dflash.cu:410-550). Grid
+// (sequences), 32 invocations; invocation 0 does all the work, as on CUDA. The heap holds at
+// most 64 nodes in shared memory (six arrays, 1.5 KiB), best-first by log probability, ties by
+// the lower sequence number. Per place one `DflashTreeNode` per node: token, parent index (-1
+// for a child of the newest token, -2 for an unused place), depth (1-based) and chance of the
+// path. The head's logits alone are weighted `0.6` toward the selector's score and divided by
+// temperature `1.5`; at most four children are made per node.
+layout(local_size_x = 32) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer UIntRef { uint v[]; };
+
+layout(push_constant, std430) uniform Push {
+    uint64_t vals;
+    uint64_t lattice;
+    uint64_t seqs;
+    uint64_t tree;
+    uint k;
+    uint positions;
+} pc;
+
+const uint TREE_CAP = 64u;
+const uint MAX_K = 16u;
+// The largest finite f32 and the smallest normal one.
+const float FLT_MAX = 3.4028234663852886e+38;
+const float FLT_MIN = 1.1754943508222875e-38;
+
+shared float h_logp[TREE_CAP];
+shared uint h_seq[TREE_CAP];
+shared int h_parent[TREE_CAP];
+shared uint h_depth[TREE_CAP];
+shared uint h_token[TREE_CAP];
+shared uint h_pred[TREE_CAP];
+
+void swap_nodes(uint a, uint b) {
+    float tl = h_logp[a]; h_logp[a] = h_logp[b]; h_logp[b] = tl;
+    uint ts = h_seq[a]; h_seq[a] = h_seq[b]; h_seq[b] = ts;
+    int tp = h_parent[a]; h_parent[a] = h_parent[b]; h_parent[b] = tp;
+    uint td = h_depth[a]; h_depth[a] = h_depth[b]; h_depth[b] = td;
+    uint tt = h_token[a]; h_token[a] = h_token[b]; h_token[b] = tt;
+    uint tq = h_pred[a]; h_pred[a] = h_pred[b]; h_pred[b] = tq;
+}
+
+bool better(uint a, uint b) {
+    return h_logp[a] > h_logp[b] || (h_logp[a] == h_logp[b] && h_seq[a] < h_seq[b]);
+}
+
+void tree_children(
+    uint q, uint k, uint positions, uint depth, uint pred, int parent, float parent_logp,
+    inout uint heap, inout uint order
+) {
+    if (depth >= positions) {
+        return;
+    }
+    const uint at = q * positions + depth;
+    const uint stride = k + k * k;
+    const uint64_t row = pc.lattice + 4ul * (uint64_t(at) * uint64_t(stride));
+    const uint64_t scores = row + 4ul * uint64_t(k);
+    const uint64_t unary = pc.vals + 4ul * (uint64_t(at) * uint64_t(k));
+    float logits[MAX_K];
+    float best = -FLT_MAX;
+    for (uint c = 0u; c < k; ++c) {
+        const float u = FloatRefRO(unary + 4ul * uint64_t(c)).v[0];
+        const float score =
+            FloatRefRO(scores + 4ul * (uint64_t(pred) * uint64_t(k) + uint64_t(c))).v[0];
+        const float s = u + 0.6 * (score - u);
+        logits[c] = div_rn(s, 1.5);
+        best = max(best, logits[c]);
+    }
+    float sum = 0.0;
+    for (uint c = 0u; c < k; ++c) {
+        sum += exp(logits[c] - best);
+    }
+    if (isnan(best) || isnan(sum)) {
+        return;
+    }
+    sum = max(sum, FLT_MIN);
+    bool used[MAX_K];
+    for (uint c = 0u; c < k; ++c) {
+        used[c] = false;
+    }
+    const uint branch = min(k, 4u);
+    for (uint r = 0u; r < branch; ++r) {
+        int pick = -1;
+        float pbest = -1.0;
+        for (uint c = 0u; c < k; ++c) {
+            if (used[c]) {
+                continue;
+            }
+            const float p = div_rn(exp(logits[c] - best), sum);
+            if (p > pbest) {
+                pbest = p;
+                pick = int(c);
+            }
+        }
+        if (pick < 0 || pbest <= 0.0) {
+            break;
+        }
+        used[pick] = true;
+        if (heap >= TREE_CAP) {
+            break;
+        }
+        const uint idx = heap;
+        h_logp[idx] = parent_logp + log(pbest);
+        h_seq[idx] = order;
+        order += 1u;
+        h_parent[idx] = parent;
+        h_depth[idx] = depth + 1u;
+        h_token[idx] = uint(FloatRefRO(row + 4ul * uint64_t(uint(pick))).v[0]);
+        h_pred[idx] = uint(pick);
+        heap += 1u;
+        uint i = idx;
+        while (i > 0u) {
+            const uint up = (i - 1u) >> 1;
+            if (!better(i, up)) {
+                break;
+            }
+            swap_nodes(i, up);
+            i = up;
+        }
+    }
+}
+
+void main() {
+    if (gl_LocalInvocationID.x != 0u) {
+        return;
+    }
+    const uint q = uint(ares_group());
+    const uint64_t seq_at = 16ul * uint64_t(q);
+    const uint k = pc.k;
+    const uint positions = pc.positions;
+    const uint wanted = WordRef(pc.seqs + seq_at + 8ul).v[0];
+    const uint place = WordRef(pc.seqs + seq_at + 12ul).v[0];
+    uint heap = 0u;
+    uint order = 0u;
+    tree_children(q, k, positions, 0u, 0u, -1, 0.0, heap, order);
+    uint made = 0u;
+    while (heap > 0u && made < wanted) {
+        const float logp = h_logp[0];
+        const int parent = h_parent[0];
+        const uint depth = h_depth[0];
+        const uint token = h_token[0];
+        const uint pred = h_pred[0];
+        heap -= 1u;
+        if (heap > 0u) {
+            h_logp[0] = h_logp[heap];
+            h_seq[0] = h_seq[heap];
+            h_parent[0] = h_parent[heap];
+            h_depth[0] = h_depth[heap];
+            h_token[0] = h_token[heap];
+            h_pred[0] = h_pred[heap];
+            uint i = 0u;
+            for (;;) {
+                const uint l = 2u * i + 1u;
+                const uint r = l + 1u;
+                uint top = i;
+                if (l < heap && better(l, top)) {
+                    top = l;
+                }
+                if (r < heap && better(r, top)) {
+                    top = r;
+                }
+                if (top == i) {
+                    break;
+                }
+                swap_nodes(i, top);
+                i = top;
+            }
+        }
+        const uint64_t at = 16ul * (uint64_t(place) + uint64_t(made));
+        UIntRef(pc.tree + at).v[0] = token;
+        UIntRef(pc.tree + at + 4ul).v[0] = uint(parent);
+        UIntRef(pc.tree + at + 8ul).v[0] = depth;
+        FloatRef(pc.tree + at + 12ul).v[0] = min(exp(logp), 1.0);
+        const int node_index = int(made);
+        made += 1u;
+        tree_children(q, k, positions, depth, pred, node_index, logp, heap, order);
+    }
+    for (uint j = made; j < wanted; ++j) {
+        const uint64_t at = 16ul * (uint64_t(place) + uint64_t(j));
+        UIntRef(pc.tree + at).v[0] = 0u;
+        UIntRef(pc.tree + at + 4ul).v[0] = 0xfffffffeu;
+        UIntRef(pc.tree + at + 8ul).v[0] = 0u;
+        FloatRef(pc.tree + at + 12ul).v[0] = 0.0;
+    }
+}

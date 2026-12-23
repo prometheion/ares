@@ -155,8 +155,13 @@ fn indexer_step<B: Gpu>(device: &B::Device, (n_head, key_dim): (u32, u32)) -> Wr
     let kernels = B::Kernels::load(device).unwrap();
     let layers = B::LayerKernels::load(&kernels).unwrap();
     let rope = s.put(&vec![0u8; n_rows * shape.rope_dim as usize / 2 * 8]);
-    let params =
-        RopeParams { dim: shape.rope_dim, freq_base: 1e7, sections: [6, 5, 5, 0], normal: false };
+    let params = RopeParams {
+        dim: shape.rope_dim,
+        freq_base: 1e7,
+        sections: [6, 5, 5, 0],
+        normal: false,
+        yarn: None,
+    };
     unsafe { layers.rope_table(&s.stream, s.at(step), dims, s.at(rope), params).unwrap() };
 
     let iq = s.put(&floats(&rng.floats(n_rows * heads * id)));

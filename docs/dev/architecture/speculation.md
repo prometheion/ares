@@ -7,7 +7,7 @@ the fork's selection on top. Drafting is not a setting: it is how the engine gen
 | --- | --- | --- |
 | N-gram drafter (`ngram`) | continues the longest earlier occurrence of the current text, in this request or another: one suffix automaton over a corpus all sequences share (`NgramCorpus`, `NgramDrafter`; after TensorRT-LLM, SGLang and vLLM's suffix decoding), with a confidence per proposed token and a bound on memory. llama.cpp's map and cache variants are not built | built; takes part next to a model drafter, never alone |
 | MTP (`mtp`) | the model's own draft block: one more layer of its own kind | built for every model on one driver (`blocks/mtp.rs`) in every placement, from the model file or a file of the block. The chain and its picks stay on the device. A chain has up to the window's rows less one links (7 on the 27B, 3 on the mixtures by default) |
-| DFlash2 (`dflash`) | a small draft model that reads the target's hidden states at a few layers and proposes a block of tokens at once | built for the 27B and the mixtures, not under a layer split. The pass keeps the lattice; the best-first tree is filled from it on the device (`ares_dflash_tree`) for every window and checked against the CPU reference (`dflash::Lattice::tree`) in tests. The chain walk stays for the chain paths. DSpark and DFlash 1 files are refused by name |
+| DFlash2 (`dflash`) | a small draft model that reads the target's hidden states at a few layers and proposes a block of tokens at once | built for the 27B and the mixtures on CUDA and Vulkan, not under a layer split. The pass keeps the lattice; the best-first tree is filled from it on the device (`ares_dflash_tree`) for every window and checked against the CPU reference (`dflash::Lattice::tree`) in tests. The kernels are `crates/cuda/kernels/dflash.cu` and `crates/vulkan/shaders/dflash_*.comp`. The chain walk stays for the chain paths. DSpark and DFlash 1 files are refused by name |
 | Drafter selection | per step, for all sequences together: whose drafts go into each window, by expected tokens per millisecond of the whole step, from the step's price and the acceptance measured per drafter, position and sequence. A proposal that was not taken learns from what turned out right | `ares_sched::choose` |
 | Adaptive draft length | the length that maximises the same number; a chain also ends as it is made where one more link would not raise it ([below](#the-chain-is-cut-by-the-drafters-own-probability)) | built, in the same call |
 | Draft trees | several branches verified in one window, one row per node | built for every drafter (#21): the choice ranks tree offers by path chance, one row per node (`Offer::parents` in `crates/sched/src/window.rs`); DFlash grows a best-first lattice tree on the device (`ares_dflash_tree`; the CPU `dflash::grow_tree` is the reference it is checked against), the MTP block builds a tree from its links' candidate picks (`dflash::mtp_tree`, `blocks/mtp.rs`), and the n-gram drafter branches over suffix-automaton transitions best first by its acceptance table (`sched/src/ngram.rs`). Each tree is one record segment: row 0 is the newest token and rows 1.. are the selected nodes best first, with a per-row parent table and a depth-first traversal step word (`conductor::tree`). Shared blocks verify all nodes in one pass (attention ranges along ancestors, recurrent branch states saved in a device scratch slot, DFS traversal, n-gram and indexer ancestor reads); the accepted path commits its K/V rows at canonical cells and its recurrent/ngram/indexer inputs, MTP follow and DFlash taps by the path's source rows (`Commit::path`). Both the tree and the chain of the same pass compete as offers, in the same path-chance currency; the drafted nodes' first MoE layers' experts are read ahead from the store's online token route memory. Muse Glimmer verifies chains only (`DenseArchitecture::DRAFT_TREES`, false): the rows of a tree would read their sliding window over the cells of other rows, and a ring of a sliding layer has no commit for the cells of an accepted path, so its drafters offer chains and its plan keeps no tree memory |
@@ -86,8 +86,49 @@ row is a second launch (25.4 ms of weights for 8 rows of the 27B, 31.0 for 16).
 - and windows whose draft rows the block fills, from 2 rows to the longest window, for the time of
   its chain by length.
 
-The steps that run keep the table true ([below](#prices-that-stay-true)). A context term (per cell
-a row reads) is fitted separately (`ares_sched::PriceTable`).
+The steps that run keep the table true ([below](#prices-that-stay-true)).
+
+**Rounds and steps for prompts have a table each** (`ares_sched::PriceTable`,
+`Conductor::prices` and `prompt_prices`). Both start from the load's measurement, and each step
+corrects its own. The drafts are chosen from the rounds' table. The size of a prompt's step, the
+share and what computing a page of the prompt cache again costs come from the prompts'. A table has a term for the cells its rows read, and a cell costs a round
+about fifteen times what it costs a prompt's step, whose hundreds of rows read it together (27B on
+the two cards: 0.20 ms against 0.013 for 1,000 cells). One term over both followed whichever ran
+last, and had prompts read in steps too small.
+
+**The cells of a round are those its rows really read** (`Load::window`):
+
+- the rows of a chain read the cells before the window together, once, whatever the chain's length;
+- every row of a tree reads them again, since the rows see different ancestors
+  (`Planner::tree_row`). A tree of eight rows costs the 27B about 45 ms more than a chain of eight
+  at 32K cells and 1 ms more at 1K, so trees are chosen at the start of a context and chains deep
+  in one;
+- where a row selects its cells (`Model::attention_span`), every row counts its own span.
+
+**What a cell costs is what steps take beyond the load's price of their rows**, over the cells they
+read: one number, a line through zero (`ExcessFit`). Every step that reads cells tells it, also
+where all have the same rows at the same depth (one request that decodes). A step counts by the
+square of its cells, and hardly while it reads fewer than about 1,000 cells for each of its rows,
+where a busy machine's milliseconds would be read as dear cells. A chain reads its cells once for
+all of its rows, so one of eight rows counts by half at 8K cells, where a tree does at 1K. That is
+on purpose: a round takes a millisecond or more beyond the load's price whatever it reads. Replayed
+over two traces of the 27B with the term learnt from chains alone, trees between 8K and 16K cells
+were priced 3.2 and 5.9 ms above what they took, and 3.9 and 8.8 ms with the damping by how often
+the cells are read.
+
+The rows that ride along in a prompt's step count their cells with the prompt's, at the same price,
+although each reads them alone. With replies much deeper than the prompts (100K cells against 8K)
+the term comes out too high, and the next deep prompt can start in smaller steps until its own
+steps have corrected it. Taking the riders' cells out at the rounds' price changed nothing in six
+traces of agents up to 30K cells deep (the steps off by 9 to 14 ms on average, both ways).
+
+A model whose steps wait for what they fetch
+takes longer than at load for other reasons, so its term is fitted together with base and rows over
+the steps that ran (`ContextFit`). The prompts' table of such a model has no term for cells
+(`PriceTable::for_prompts`): it sees few steps, and a fit over the first few reads what one waited
+for as the cost of its cells. Replayed over five traces of the 35B, a fit of its own had a tenth of
+one trace's plans halved; without the term none was, and the steps were priced as well as by the
+one table of before (off by half of a step's time on average, both: what they wait for decides).
 
 ### Acceptance is measured per drafter, position and sequence
 
@@ -153,6 +194,12 @@ without the size and is replaced by one step at the trial price. A size not take
 trial price cannot pay at any price. Trying costs at most two steps per size in 256, and their rows
 still verify drafts. The prompt's share of the time (`Share`) reads the plain prices, so a trial
 price never shortens a prompt's turn.
+
+The size of a prompt's step follows the same rule (`Conductor::piece_rows`): it is halved while its
+price is above `RuntimeConfig::piece_ms`, and once the price of the size above the one that fits is
+old (256 steps for prompts without it), that size is taken where it fits at the trial price. Only
+the next size, so that a trial takes about twice the time of a step that fits and not many times
+(`a_size_of_a_prompts_steps_that_was_given_up_is_tried_again_and_taken_back`).
 
 **The measurement at load stays.** It gives every size a price before the first request, all taken
 under the same conditions, which fixes the table's shape (where a launch ends), and its first steps
@@ -375,6 +422,14 @@ that row alone gives after the `k` rows before it were committed, bit for bit:
 - the weight kernels give a row the same product in any launch of a decode step;
 - the recurrent blocks carry their state from row to row as single steps store it;
 - attention plans every generated row as if it were the only row of its step ([Devices](devices.md)).
+  A node of a draft tree is the row alone at its depth: it reads the cells before the window and
+  its ancestors' cells (`kv::tree_row_cells`), and the planner cuts them into the pieces it cuts
+  the cells of a chain row at that position into (`Planner::tree_pieces`), with the tile a step
+  of its own would read converted. Which shape a step verifies, a tree, a chain or no drafts, is
+  chosen by measured prices and the acceptance a server has learnt so far, so it differs between
+  one request and the next; the reply cannot. Until 2026-12-21 the planner cut the rows of a
+  branch by the ranges they read, and the same greedy request gave other tokens asked plain and
+  streamed on the 27B (#457).
 
 | Test | What |
 | --- | --- |
@@ -519,8 +574,9 @@ row's sequence.
 at load) are uploaded with the pass's records. The layers run on the decode kernels (8 rows a
 sequence) with 8-bit activations like the model's own decode products; the head is the model's. The
 best 16 per row, the selector's gate, the scores and the walk are kernels of `kernels/dflash.cu`
-(one block per sequence for the selector, which decodes the table rows it needs). The drafts go into
-the step record's token array and the step's list at the window's place.
+and `shaders/dflash_*.comp` (one block per sequence for the selector, which decodes the table
+rows it needs). The drafts go into the step record's token array and the step's list at the
+window's place.
 
 **Memory**, on the drafter's device, in its ledger before the pool is sized: the weights as the kept
 file stores them; the ring (5 layers x 2064 cells x 8 heads x 128 x K and V in f16 = 42 MiB per
@@ -597,7 +653,8 @@ The server always asks for trees (`plan::SERVED_TREES`, passed as `Options::tree
 weight kernels round them: queries, keys and values equal to 3e-5, attention to 4e-4 (the ring is
 f16), the feed-forward input to 2e-3, and after five layers the hidden states to 1.4 % (27B) and 3 %
 (Flash-Next). Every draft of a pass is the reference's, and 14 to 16 of the 16 candidates per
-position are shared.
+position are shared. Where the type has no int8 kernel for a prompt's rows (Q8_0 on Vulkan), they
+are rounded to f16 on their way into the ring, and attention is 1 % apart (27B).
 
 ### On a device of its own
 
@@ -631,13 +688,24 @@ page-locked host memory between them otherwise.
   own books, started from its room when the drafter opens: two pieces of the lane, the copy of
   the draft head, the drafter's weights, ring and scratch. A drafter that does not fit is
   refused with what holds the device.
-- **At load** (`load/drafters/away.rs`). Where `--devices` leaves a CUDA device of the machine
-  unused and `--draft-device` is not given, the first load with these options measures the model
-  with the drafter beside the head, on the unused device with the most room, and beside the head
-  again (`acceptance::speed`, as for the MTP block's verdict), and keeps the verdict beside the
-  drafter's files for the setup. The drafter goes there where it is surely faster than both
-  measurements beside the head; the later loads read the verdict. `--draft-device head` keeps it
-  beside the head and measures nothing, `--draft-device <DEVICE>` puts it there. A load with the
+- **At load** (`load/drafters/away.rs`). Where `--devices` leaves a device of the load's backend
+  unused (on Vulkan a discrete one) and `--draft-device` is not given, the first load with these
+  options measures the model with the drafter beside the head, on the unused device with the most
+  room, and beside the head again, and keeps the verdict beside the drafter's files for the
+  setup. The drafter goes there where it is surely faster than both measurements beside the head
+  (where it is not faster than the first there is no second); the later loads read the verdict.
+  The measurement takes at most five minutes (`away::LIMIT`) and one load more. Its two loads are set
+  aside first, by what the load before them took: of what they leave, the first of the three has
+  at most 60 s, the others 90 s each. Where a load takes so long that a measurement has no time
+  left, it is not begun, and the reason kept names the load. The first goes from the smallest of three extents
+  (`acceptance::speed_within`, `Extent`: four answers of 32 tokens) to the largest (all the texts of
+  the MTP block's verdict) as far as what the one before took says that the next ends in time, and
+  the others go through the same. Where a load does not end in its time, the drafter stays beside
+  the head, the log says so and names the option, and that verdict is kept. A
+  device of a GPU the model is on is not unused: Vulkan lists one card once for each driver that
+  runs it (RADV and AMDVLK), under two numbers with the same `deviceUUID` and PCI address, and
+  `with_draft_device` refuses it by its UUID as it refuses the model's own number.
+  `--draft-device head` keeps it beside the head and measures nothing, `--draft-device <DEVICE>` puts it there. A load with the
   drafter there that fails (the device lost room to another program since the verdict) is loaded
   with it beside the head, and only a load that fails there too goes without drafters and without
   the option; a DFlash drafter the plan leaves out (a fetch that failed, a kept `none`) takes

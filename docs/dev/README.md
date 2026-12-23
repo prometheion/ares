@@ -178,6 +178,7 @@ variable, the same in every crate:
 | `ARES_TEST_QWEN35_MTP_FILE` | the 27B's MTP block in a file of its own (architecture `qwen35-mtp`) |
 | `ARES_TEST_DRAFT_VOCAB` | a draft vocabulary for the 27B's MTP block (`--draft-vocab`) |
 | `ARES_TEST_DFLASH_27B` | the 27B's DFlash2 drafter |
+| `ARES_TEST_DFLASH_GLIMMER` | Muse Glimmer 1.5 30B's DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`) |
 | `ARES_TEST_DSPARK_27B` | the 27B's DSpark drafter, which the DFlash kind refuses |
 | `ARES_TEST_DFLASH_FLASHNEXT` | Flash-Next's DFlash2 drafter |
 | `ARES_TEST_DFLASH_QWEN4_35B` | RadixArk's DFlash2 drafter of Qwen4-35B-A3B, converted by `tools/dflash-gguf.py` (any of its types) |
@@ -189,7 +190,7 @@ variable, the same in every crate:
 | `ARES_TEST_QWEN4_35B_MTP` | Qwen4-35B-A3B's MTP block alone (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`), beside the one every quant carries |
 | `ARES_TEST_QWEN4_35B_UNCENSORED` | AtomicChat's uncensored edit of the 35B in one file (`Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf`), for `real_qwen4` |
 | `ARES_TEST_MUSE` | Muse Glimmer 1.5 30B (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`) |
-| `ARES_TEST_MUSE_IQ2` | Muse Glimmer 1.5 30B in IQ2_XXS (`Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf`, one card), which `real_images` serves with its projector on CUDA and on Vulkan |
+| `ARES_TEST_MUSE_IQ2` | Muse Glimmer 1.5 30B in IQ2_XXS (`Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf`, one card), which `real_images` serves with its projector on CUDA and on Vulkan, and `real_cache` past its attention window |
 | `ARES_TEST_MUSE_MMPROJ` | Muse Glimmer's image projector (`mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`), for the tower's tests and `real_images` |
 | `ARES_TEST_QWEN4_T2` | T2, the made-up dense Qwen4 of the 35B's widths (`q4synth OUT dense-35b q4_k`), for `qwen4_dense` |
 | `ARES_TEST_QWEN4_T2_BYTES` | T2 with a byte-level vocabulary (`q4synth OUT dense-35b q4_k 1 bytes`), which `real_qwen4_dense` serves |
@@ -228,6 +229,7 @@ variable, the same in every crate:
 | `ARES_TEST_VULKAN_CHECK_MATRICES` | `1` checks the cooperative matrices against the host at load on every device, also where the driver is trusted (the check of #440 runs on the RTX cards); read by `ares` itself too | off |
 | `ARES_TEST_VULKAN_STEP` | read by `ares` itself: records the Vulkan steps without the levers named (`barriers`, `batches`, `independent`, `all`), to time each one | off |
 | `ARES_TEST_VULKAN_MAX_BUFFER` | read by `ares` itself: every Vulkan device makes no buffer larger than these bytes, as a driver with a small `maxBufferSize` says (AMD's RADV and Intel's ANV: `4294967292`), so the paths that cut buffers under it run on any card (#322) | the driver's |
+| `ARES_TEST_VULKAN_MULTIPROCESSORS` | read by `ares` itself: every Vulkan device cuts its attention for this many multiprocessors, as a smaller or a larger card does; `measured` measures them as on a device whose driver reports none (#490) | the driver's |
 | `ARES_TEST_VULKAN_HOST_PAGES` | read by `ares` itself: `allocated` gives every Vulkan device the driver's memory for what it reads from RAM (the tier of experts, K and V beyond VRAM), as AMD's drivers take it (#438); `imported` imports host pages even on AMD's drivers, as before #438 (the comparison, and the bench's `register` mode) | by the driver |
 | `ARES_TEST_SPREAD` | `tensor`: both devices on every layer in `qwen4exp_device` | split by layers |
 | `ARES_TEST_MIXER` | which of the two devices holds the streams under `ARES_TEST_SPREAD=tensor` | `0` |
@@ -315,6 +317,7 @@ watchdog's test).
 | `tools/dflash-gguf.py` | turns a DFlash2 drafter published for SGLang into a `dflash` file |
 | `tools/dflash-sglang-ref.py` | writes SGLang's computation of that drafter in numpy, for `crates/model/tests/dflash.rs` |
 | `crates/tokenizer/examples/draft_vocab.rs`, `tools/draft-vocab.py` | make and check the draft vocabularies of `--draft-vocab` ([guide](../user/draft-vocab.md)) |
+| `crates/model/examples/dflash_bench.rs` | what the DFlash drafter costs per phase on CUDA or Vulkan, or its products alone (`--products-only`) ([measured](experiments/speculation.md#the-dflash-drafter-on-vulkan-measured-2026-12-22)) |
 | `python3 tools/check-doc-links.py` | checks links between documents, every mention of one, and every citation of a paragraph in the code (`<file>.md, "<name>"` or `"<name>" in <file>.md`); run it after moving or renaming a paragraph |
 
 The capture and reference programs keep a README with the commands used. They need model files

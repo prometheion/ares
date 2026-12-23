@@ -26,7 +26,8 @@ kernels of its non-matrix parts are in [vulkan.md, "Tower kernels"](vulkan.md#to
 **Pixels** (`image`), each operation as llama.cpp's `mtmd` does it:
 
 1. The size rule: both sides to the nearest multiple of 32 pixels (ties to the even multiple),
-   then scaled into the limits of 8 and 4096 rows by default.
+   then scaled into the limits of 8 and 4096 rows by default. An image that is still over the
+   limit has its longer side cut to it (llama.cpp keeps the size; the scratch holds the limit).
 2. A bicubic resize in the 22-bit fixed point of Pillow's resampling (`image::resize`, which
    takes Pillow's Lanczos filter of three lobes as well, for Muse Glimmer's projector).
 3. `(value / 255 - mean) / std`.
@@ -348,7 +349,9 @@ On one device, chosen by the server from what the devices report:
 Which device computes a block faster is not measured at load. The tower's VRAM
 (`Projector::vram_bytes`: the two slots or all the weights, plus the largest image's scratch,
 337 MiB at 4096 rows) is taken off that device before anything is planned there, so the context
-or the expert slots give it up, and the part reserves it in its ledger at load. The scratch's
+or the expert slots give it up, and the part reserves it in its ledger at load. A dense model that
+goes on one device alone takes the tower there: with the weights in VRAM a device holds the model
+alone only with the tower beside it, else the model is split (#481). The scratch's
 last region also takes the image's rows at the end of the pass, which are read back to the host
 from there.
 

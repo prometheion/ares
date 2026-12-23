@@ -1,0 +1,43 @@
+#version 450
+#include "attn_common.glsl"
+
+// Row r's keys and values (kv values each) into its sequence's ring, as f16:
+// the ring of slot s, layer l holds the keys of `cells` cells, then their
+// values, at ((s * layers + l) * 2 + part) * cells * kv halves; position p is
+// cell p % cells. A row whose slot is ~0 is skipped. Grid (rows), 256 threads.
+// The halves are written in pairs as one word (kv is a multiple of 128).
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t k;
+    uint64_t v;
+    uint64_t ring;
+    uint64_t slots;
+    uint64_t positions;
+    uint layer;
+    uint layers;
+    uint cells;
+    uint kv;
+} pc;
+
+void main() {
+    const uint r = gl_WorkGroupID.x;
+    const uint slot = ld4(pc.slots + 4ul * uint64_t(r));
+    if (slot == 0xffffffffu) return;
+    const uint cell = ld4(pc.positions + 4ul * uint64_t(r)) % pc.cells;
+    const uint64_t halves = uint64_t(pc.cells) * uint64_t(pc.kv);
+    const uint64_t keys =
+        pc.ring + ((uint64_t(slot) * uint64_t(pc.layers) + uint64_t(pc.layer)) * 2ul) *
+            2ul * halves +
+        uint64_t(cell) * uint64_t(pc.kv) * 2ul;
+    const uint64_t values = keys + halves * 2ul;
+    for (uint p = gl_LocalInvocationID.x; p < pc.kv / 2u; p += 256u) {
+        const uint64_t at = 4ul * (uint64_t(r) * uint64_t(pc.kv) + 2ul * uint64_t(p));
+        const uint k0 = f2h(FloatRefRO(pc.k + at).v[0]);
+        const uint k1 = f2h(FloatRefRO(pc.k + at + 4ul).v[0]);
+        const uint v0 = f2h(FloatRefRO(pc.v + at).v[0]);
+        const uint v1 = f2h(FloatRefRO(pc.v + at + 4ul).v[0]);
+        B4(keys + 4ul * uint64_t(p)).v[0] = k0 | (k1 << 16);
+        B4(values + 4ul * uint64_t(p)).v[0] = v0 | (v1 << 16);
+    }
+}

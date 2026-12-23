@@ -9,7 +9,7 @@ use ares_hub::{Named, Quant};
 
 use super::{Offer, Options, Steps, Survey, Terminal, preset};
 use crate::options::{self, ModelOptions};
-use crate::recommend::View;
+use crate::recommend::{self, View};
 
 /// Why setup ended without a preset. What it said of it is written already.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,12 +222,12 @@ fn runs_here(offer: &Offer) -> bool {
     offer.recommendation.quants.iter().any(|view| runs(view).is_ok())
 }
 
-/// What a model is, in a few words.
+/// What a model is, in a few words, by the pipeline it runs on.
 fn kind(named: &Named) -> &'static str {
-    if named.architecture == ares_model::qwen35::config::ARCHITECTURE {
-        "dense, all of it in VRAM"
-    } else {
-        "a mixture of experts in VRAM, RAM and on the drive"
+    match recommend::is_dense(named) {
+        Ok(true) => "dense, all of it in VRAM",
+        Ok(false) => "a mixture of experts in VRAM, RAM and on the drive",
+        Err(_) => "a model this build does not run",
     }
 }
 
@@ -406,6 +406,23 @@ fn place(terminal: &mut dyn Terminal, here: &Path, text: &str) -> Result<PathBuf
 mod tests {
     use super::*;
     use crate::recommend::Recommendation;
+
+    /// Every model of the table is said to be what its tensors make it: a mixture where they hold
+    /// experts, else dense. Muse Glimmer was called a mixture.
+    #[test]
+    fn each_model_of_the_table_is_said_to_be_what_it_is() {
+        for named in ares_hub::table::models() {
+            let tensors = named.tensors(&named.quants[0], false);
+            let said = match tensors.iter().any(|tensor| tensor.name.contains("_exps.")) {
+                true => "a mixture of experts in VRAM, RAM and on the drive",
+                false => "dense, all of it in VRAM",
+            };
+            assert_eq!(kind(named), said, "{}", named.name);
+        }
+        let of = |name: &str| kind(ares_hub::table::named(name).unwrap());
+        assert!(of("muse-glimmer").starts_with("dense"));
+        assert!(of("qwen4-35b-a3b").starts_with("a mixture"));
+    }
 
     #[test]
     fn the_plan_of_a_model_with_a_dflash_drafter_and_no_mtp_block_names_it() {

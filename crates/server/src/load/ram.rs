@@ -293,8 +293,8 @@ impl Budget {
                 Bytes(bytes)
             ),
         };
-        match self.rest {
-            Rest::Cache => tracing::info!(
+        let said = match self.rest {
+            Rest::Cache => format!(
                 "plan: RAM, at most {} for the engine ({}): {} for its step buffers{}{transit}, \
                  the rest for the prompt cache in RAM, the pages that left the devices and \
                  checkpoints of recurrent state, {} each over all devices, {}; the memory is \
@@ -334,7 +334,7 @@ impl Budget {
                     ),
                 }
             ),
-            Rest::Experts => tracing::info!(
+            Rest::Experts => format!(
                 "plan: RAM, at most {} for the engine ({}): {} for its step buffers{transit}, the \
                  rest for the tier of experts first, which holds the experts that have no slot in \
                  VRAM as far as the memory goes, gives pieces back when the machine needs them, \
@@ -362,7 +362,23 @@ impl Budget {
                     ),
                 },
             ),
-        }
+        };
+        tracing::info!(
+            event = "load_ram",
+            ram_bytes = self.ram,
+            step_buffer_bytes = self.step_buffers(),
+            table_bytes = self.table,
+            tower_bytes = self.tower,
+            rest_bytes = self.cache_ram(),
+            rest_for = match self.rest {
+                Rest::Cache => "prompt_cache",
+                Rest::Experts => "experts",
+            },
+            checkpoint_bytes = self.checkpoint,
+            floor_bytes = self.floor,
+            transit_bytes = self.transit,
+            "{said}"
+        );
     }
 }
 
@@ -483,6 +499,32 @@ mod tests {
 
     fn site(beside: bool) -> Site {
         Site { beside, ram: None, ram_is_rest: false, shared: None }
+    }
+
+    /// A program that reads the JSON log takes the plan's RAM from fields, not from the sentence
+    /// (#310).
+    #[test]
+    fn the_plans_line_of_the_ram_has_its_figures_as_fields() {
+        let plan = Budget { table: 128 * MIB, tower: 96 * MIB, ..budget(16 * GIB, 2 * GIB) };
+        let lines = crate::load::json_lines(|| plan.log());
+        let [line] = lines.as_slice() else { panic!("{lines:?}") };
+        let fields = &line["fields"];
+        assert_eq!(fields["event"], "load_ram");
+        assert_eq!(fields["ram_bytes"], 16 * GIB + 512 * MIB);
+        assert_eq!(fields["step_buffer_bytes"], 2 * GIB - (128 + 96) * MIB);
+        assert_eq!(fields["table_bytes"], 128 * MIB);
+        assert_eq!(fields["tower_bytes"], 96 * MIB);
+        assert_eq!(fields["rest_bytes"], 14 * GIB);
+        assert_eq!(fields["rest_for"], "experts");
+        assert_eq!(fields["checkpoint_bytes"], 64 * MIB);
+        assert_eq!(fields["floor_bytes"], 256 * MIB);
+        assert_eq!(fields["transit_bytes"], 512 * MIB);
+        let message = fields["message"].as_str().unwrap();
+        assert!(message.starts_with("plan: RAM, at most 16.50 GiB for the engine"), "{message}");
+        // A model without experts leaves the rest to the prompt cache.
+        let cache = Budget { rest: Rest::Cache, ..budget(16 * GIB, 2 * GIB) };
+        let lines = crate::load::json_lines(|| cache.log());
+        assert_eq!(lines[0]["fields"]["rest_for"], "prompt_cache");
     }
 
     #[test]

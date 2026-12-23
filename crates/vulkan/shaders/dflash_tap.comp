@@ -1,0 +1,33 @@
+#version 450
+#include "common.glsl"
+
+// dst[r * dst_pitch + i] = (1 / n) * sum over s of
+// src[s * stream_pitch + r * row_pitch + i]. One workgroup per 256 values of a row, a grid
+// row per row of the output.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t src;
+    uint n;
+    uint64_t stream_pitch;
+    uint row_pitch;
+    uint64_t dst;
+    uint dst_pitch;
+    uint d;
+} pc;
+
+void main() {
+    const uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    const uint r = gl_WorkGroupID.y;
+    if (i >= pc.d) return;
+    precise float sum = 0.0;
+    for (uint s = 0; s < pc.n; ++s) {
+        const uint64_t at =
+            uint64_t(s) * pc.stream_pitch + uint64_t(r) * uint64_t(pc.row_pitch) + uint64_t(i);
+        precise float next = sum + FloatRefRO(pc.src + 4ul * at).v[0];
+        sum = next;
+    }
+    const uint64_t dst_at = uint64_t(r) * uint64_t(pc.dst_pitch) + uint64_t(i);
+    FloatRef(pc.dst + 4ul * dst_at).v[0] =
+        pc.n == 1u ? sum : div_rn(sum, float(pc.n));
+}

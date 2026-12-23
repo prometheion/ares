@@ -1127,6 +1127,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 freq_base: rope.freq_base,
                 sections: rope.sections.map(|s| s as u32),
                 normal: rope.normal,
+                yarn: rope.yarn.map(|y| y.device(rope.dim, rope.freq_base)),
             },
             attn_head_dim: c.attention.head_dim as u32,
             scratch,

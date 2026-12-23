@@ -1,0 +1,43 @@
+#version 450
+#include "common.glsl"
+
+// The dynamic convolution of side `side` (0 before the part, 1 after) over
+// rows that come in blocks of `block`: y[t][c] = sum over taps j < min(kernel,
+// block) with j <= t of (dyn[t][g(c) + groups * (j + kernel * side)] +
+// base[c + d * (j + kernel * side)]) * x[t - j][c], g(c) = c / group.
+// Grid (ceil(d / 256), rows), 256 threads.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t x;
+    uint64_t dyn;
+    uint64_t base;
+    uint64_t y;
+    uint d;
+    uint group;
+    uint kernel;
+    uint side;
+    uint block;
+} pc;
+
+void main() {
+    const uint c = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.y;
+    if (c >= pc.d) return;
+    const uint groups = pc.d / pc.group;
+    const uint values = groups * pc.kernel * 2u;
+    const uint t = row % pc.block;
+    const uint g = c / pc.group;
+    float sum = 0.0;
+    for (uint j = 0; j < pc.kernel && j < pc.block; ++j) {
+        if (j > t) break;
+        const uint at = j + pc.kernel * pc.side;
+        const float w =
+            FloatRefRO(pc.dyn + 4ul * (uint64_t(row) * uint64_t(values) +
+                                        uint64_t(g + groups * at))).v[0] +
+            FloatRefRO(pc.base + 4ul * (uint64_t(c) + uint64_t(pc.d) * uint64_t(at))).v[0];
+        sum += w * FloatRefRO(
+                        pc.x + 4ul * (uint64_t(row - j) * uint64_t(pc.d) + uint64_t(c))).v[0];
+    }
+    FloatRef(pc.y + 4ul * (uint64_t(row) * uint64_t(pc.d) + uint64_t(c))).v[0] = sum;
+}

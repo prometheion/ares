@@ -21,7 +21,9 @@
 //!   kernels take their rows in launches, so the price has edges), measured on
 //!   the devices at load and kept true by the steps that run (a late step
 //!   moves nothing, and a size that has not run for long is tried again), with
-//!   a term for the cells the rows read, fitted to the steps that ran.
+//!   a term for the cells the rows read, from what the steps that ran took
+//!   beyond the load's price of their rows. Rounds and steps for prompts have a
+//!   table each.
 //! - [`Acceptance`] is how often a drafter's drafts are accepted, per
 //!   position, for a sequence, starting from what the engine has seen.
 //!   [`choose`] picks, for the whole step, whose drafts go into each

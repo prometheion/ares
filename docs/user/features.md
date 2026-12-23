@@ -10,17 +10,18 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | | Qwen3.8 27B (`qwen35`, dense) | Flash-Next and Qwen4 35B-A3B (`qwen4exp`, mixtures of experts) |
 | --- | --- | --- |
 | Placements | one card, tensor split, layer split | one card, split by layers, both cards on every layer; the second card's role (experts only, or also a share of the dense parts) measured at the first load and kept per model, cards, driver and binary ([hardware.md](hardware.md#the-roles-of-the-cards)) |
-| Weight types | all 28 GGUF types | all 28, in every tensor |
+| Weight types | all 28 GGUF types; the per-matrix scales of NVFP4 and FP8 files must be 1 ([models.md](models.md#weight-types)) | all 28, in every tensor; the same for those scales |
 | K and V | `f16`, `q8` to `q4`, K and V apart (`--kv`) | the same; the MTP block's in `q4` |
 | The indexer's pooled keys | none (full attention) | `f16` |
 | Larger than VRAM | no | experts in VRAM slots, a RAM tier and on the SSD |
 | Context | `--context`, or the model's own (262 144) as far as VRAM holds it | `--context`, or the model's own as far as the indexer's keys fit in VRAM and K and V in RAM ([options.md](options.md#sequence-state)) |
+| Past the trained context | YaRN, from the file's `rope.scaling` keys, or when `--max-request-context` lets one request hold more than the model's own context: the factor rounded up to 2, 4 and so on ([models.md](models.md#past-the-trained-context)) | the same; the indexer's keys and the MTP block too |
 | MTP drafts | the block in the model file or in a file of its own | the same, also Strata's packing ([models.md](models.md#drafters)) |
 | DFlash2 drafts | chains or best-first draft trees, one card or tensor split | chains or best-first draft trees, one card or both cards on every layer |
 | Prompt cache | RAM and SSD levels | RAM and SSD levels; its RAM is what the expert tier leaves |
 | Images | with `--mmproj`; Muse Glimmer through its own projector; video is refused by name | with `--mmproj`; a dense Qwen4 too |
 | N-gram table from another file | `--ngram-table` reads the 35B's table in BF16, Q8_0, Q5_1 or IQ4_NL from a file or, by type, one that is fetched in place of the quant's own; a quant without its second file runs ([models.md](models.md#the-35bs-n-gram-table-from-another-file)) | the same (Qwen4 35B-A3B) |
-| Vulkan (`--backend vulkan`) | one card; images with `--mmproj`, no DFlash2 | one card or split by layers, K and V in RAM, steps of up to eight rows, the MTP block, images with `--mmproj`; no tensor split or DFlash2 ([hardware.md](hardware.md#vulkan)) |
+| Vulkan (`--backend vulkan`) | one card; images with `--mmproj`, DFlash2 | one card or split by layers, K and V in RAM, steps of up to eight rows, the MTP block and DFlash2, images with `--mmproj`; no tensor split ([hardware.md](hardware.md#vulkan)) |
 | LoRA adapters | llama.cpp GGUF adapters (`--lora`, `--lora-scaled`), scales per request (`lora`) or by `/lora-adapters`; dense projections, stream mixers, shared experts, the output head and the token embedding ([options.md](options.md#lora-adapters)); routed experts, the router, convolution taps, the n-gram table and the MTP block are refused by name | the same |
 
 ## Speed
@@ -33,7 +34,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | An MTP block on a mixture only where it pays | drafts by default where the first load measures that it pays ([models.md](models.md#when-the-mtp-block-drafts)) |
 | An older MTP block is named | a 35B file whose block its makers replaced drafts with none by default and says so at load, with the remedies ([models.md](models.md#an-older-mtp-block-of-qwen4-35b-a3b)) |
 | DFlash2 drafters made for SGLang | `tools/dflash-gguf.py` writes one as a `dflash` file in BF16, Q8_0 or Q4_K_M; causal drafters run beside Inco AI's ([models.md](models.md#a-dflash2-drafter-made-for-sglang)) |
-| Draft trees | DFlash2, MTP and n-gram windows verify a best-first tree one row per node, or the greedy chain, whichever the step's rate chooses; DFlash2, MTP and n-gram run on CUDA and Vulkan (DFlash2 CUDA only); always on, with no option: on the 27B and the 35B they measure within noise or faster than chains on every prompt; on a mixture whose experts are in RAM and on the SSD (Flash-Next) they verify and answer as chains do, and their speed there is not measured; Muse Glimmer verifies chains only |
+| Draft trees | DFlash2, MTP and n-gram windows verify a best-first tree one row per node, or the greedy chain, whichever the step's rate chooses; DFlash2, MTP and n-gram run on CUDA and Vulkan; always on, with no option: on the 27B and the 35B they measure within noise or faster than chains on every prompt; on a mixture whose experts are in RAM and on the SSD (Flash-Next) they verify and answer as chains do, and their speed there is not measured; Muse Glimmer verifies chains only |
 | Exact drafts | on the 27B the text with drafts is token for token the text without |
 | A drafter on a card of its own | a mixture's DFlash drafter on a card the model does not use, where the first load measures it faster, or as `--draft-device` says; the model's card keeps the room for experts ([hardware.md](hardware.md#a-drafter-on-a-card-of-its-own)) |
 | Draft vocabularies | `--draft-vocab` limits the tokens the model drafters propose; ready English lists for the Qwen and Muse tokenizers, and a tool for your own ([draft-vocab.md](draft-vocab.md)) |

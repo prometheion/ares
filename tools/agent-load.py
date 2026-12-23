@@ -7,8 +7,8 @@ the whole run. The work is the same for every engine (Ares, llama-server, Strata
 
 - `--agents` agents start `--stagger` seconds apart. They share one system prompt (the texts of
   their tools and this repository's AGENTS.md). Each has a task and files of its own: Rust
-  sources, German prose with sources, English documents, and documents and sources in turn. The
-  second agent works in German.
+  sources, the output of searches, listings and configuration files, English documents, and
+  documents and sources in turn.
 - Each of the `--turns` turns sends the whole conversation. It has grown by the engine's own reply
   and by a tool output of `--tool-chars` characters (about 2K tokens). Before each next request
   `--tool-seconds` pass, as if the tool ran.
@@ -63,6 +63,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import signal
 import statistics
 import subprocess
@@ -72,7 +73,6 @@ import time
 import urllib.parse
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-GERMAN = pathlib.Path(__file__).resolve().parent / "agent-load-german.txt"
 
 RULES = """You are a coding agent in a terminal. You work on one task over many turns, together with
 a harness that runs your tools.
@@ -81,7 +81,7 @@ a harness that runs your tools.
   call yourself and never ask for one: answer in plain text.
 - After each tool output say what it shows, how it bears on the task, what is still open and what
   you want to see next. Go into detail: every answer has at least 400 words.
-- Answer in the language of the task. Name files, functions and settings exactly as they are written.
+- Name files, functions and settings exactly as they are written.
 - Do not repeat a file back, and do not invent content that you have not seen."""
 
 # name, what it does, parameters (name, type, what it is)
@@ -113,10 +113,9 @@ ROLES = [
     ("rust", "Task: find out how this code handles memory that runs out, and where an error could be lost on "
              "its way to the caller. You get the source files one after another.",
      "Go on with the task: explain in detail what this output shows."),
-    ("german", "Aufgabe: Du überarbeitest das Betriebshandbuch eines kleinen Servers zu Hause. Prüfe die Texte und "
-               "die Dateien, die du nacheinander bekommst, und erkläre, was ins Handbuch gehört und was fehlt. "
-               "Antworte immer auf Deutsch.",
-     "Mach mit der Aufgabe weiter: Erkläre ausführlich auf Deutsch, was diese Ausgabe zeigt."),
+    ("tools", "Task: find out how this project is laid out and built, and what its checks run, from the output of "
+              "searches, listings and configuration files. You get one output after another.",
+     "Go on with the task: explain in detail what this output shows."),
     ("english", "Task: write a guide for a new developer from the documents you are given one after another. Say "
                 "what each contributes, and where two of them disagree.",
      "Go on with the task: explain in detail what this output shows."),
@@ -142,14 +141,47 @@ def pieces(files, chars):
                 yield f"{path.relative_to(REPO)} (from character {start}):\n{piece}"
 
 
-def german_pieces(chars):
-    """Whole paragraphs of the German text, at least `chars` characters each time, round and round."""
-    paragraphs = itertools.cycle(GERMAN.read_text().strip().split("\n\n"))
-    while True:
-        taken = []
-        while sum(map(len, taken)) < chars:
-            taken.append(next(paragraphs))
-        yield "handbuch/entwurf.txt:\n" + "\n\n".join(taken)
+# What the agent of the tools searches for.
+SEARCHES = ("unsafe", "TODO|not built", "#\\[test\\]", "tracing::(warn|error)", "pub trait", "Mutex", "impl Drop", "env::var")
+
+
+def tool_pieces(lane, chars):
+    """What the tools of an agent return but whole files, `chars` characters each: matches of a search,
+    a listing of a directory, and a configuration file or a script, in turn."""
+    sources = sorted(REPO.glob("crates/*/src/**/*.rs"))
+
+    def matches():
+        for turn in itertools.count(lane):
+            pattern = SEARCHES[turn % len(SEARCHES)]
+            wanted = re.compile(pattern)
+            lines, size = [], 0
+            for path in sources[(7 * turn) % len(sources) :] + sources[: (7 * turn) % len(sources)]:
+                for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+                    if wanted.search(line) and size < chars:
+                        lines.append(f"{path.relative_to(REPO)}:{number}:{line.strip()[:160]}")
+                        size += len(lines[-1]) + 1
+                if size >= chars:
+                    break
+            yield f"search pattern={pattern!r} path=crates\n" + "\n".join(lines)[:chars]
+
+    def listings():
+        crates = sorted({path.parent for path in REPO.glob("crates/*/*/**/*") if path.is_file()})
+        for turn in itertools.count(3 * lane):
+            lines, size = [], 0
+            for directory in crates[turn % len(crates) :] + crates[: turn % len(crates)]:
+                for path in sorted(p for p in directory.iterdir() if p.is_file()):
+                    if size < chars:
+                        lines.append(f"-rw-r--r-- {path.stat().st_size:>9} {path.relative_to(REPO)}")
+                        size += len(lines[-1]) + 1
+                if size >= chars:
+                    break
+            yield "list depth=9\n" + "\n".join(lines)[:chars]
+
+    configured = [*sorted(REPO.glob(".github/workflows/*.yml")), REPO / "Cargo.toml", REPO / "Cargo.lock",
+                  *sorted(REPO.glob("crates/*/Cargo.toml")), *sorted(REPO.glob("tools/*.py"))]
+    first = 5 * lane % len(configured)
+    whole = itertools.cycle(list(pieces(configured[first:] + configured[:first], chars)))
+    return itertools.chain.from_iterable(zip(matches(), listings(), whole))
 
 
 def tool_outputs(agent, chars):
@@ -165,10 +197,8 @@ def tool_outputs(agent, chars):
         return rust
     if kind == "english":
         return english
-    if kind == "german":
-        # A third is German prose, the rest source: an agent that works in German reads code too.
-        code = pieces(sorted(REPO.glob("crates/*/src/**/*.rs"))[lane::LANES], chars * 2 // 3)
-        return (f"{prose}\n\n{source}" for prose, source in zip(german_pieces(chars // 3), code))
+    if kind == "tools":
+        return tool_pieces(lane, chars)
     return itertools.chain.from_iterable(zip(english, rust))
 
 

@@ -69,7 +69,7 @@ The log says which backend and why.
 | --- | --- |
 | The 27B and the smaller `qwen35` models | one device; images with `--mmproj` (the tower runs on that device) |
 | Flash-Next and Qwen4 35B-A3B | one device, or a range of layers on each of several; experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
-| Both | steps of up to eight rows, so a prompt is read eight tokens a step, much slower than on CUDA; no DFlash2 drafter |
+| Both | steps of up to eight rows, so a prompt is read eight tokens a step, much slower than on CUDA |
 
 **Devices.** A load without `--devices` takes the discrete GPUs when there is one, and leaves out
 an integrated GPU next to it (the one in most desktop processors), with a log line. A device that
@@ -157,10 +157,10 @@ device order: CUDA0 (430 GB/s), CUDA1 (330 GB/s) (the fastest by the copy rate m
 
 ### A drafter on a card of its own
 
-`--draft-device CUDA1` puts a mixture's DFlash drafter (`--drafters dflash`) on a card the model
-does not use (`--devices 0`): the model on the cards `--devices` names, the drafter with its
-context and buffers on the other one. The model's card keeps that room for its expert slots. The
-drafter makes there the drafts it makes beside the model.
+`--draft-device CUDA1` (`Vulkan1` on Vulkan) puts a mixture's DFlash drafter (`--drafters
+dflash`) on a card the model does not use (`--devices 0`): the model on the cards `--devices`
+names, the drafter with its context and buffers on the other one. The model's card keeps that
+room for its expert slots. The drafter makes there the drafts it makes beside the model.
 
 The drafter makes the drafts of a step that only drafts while the model's card waits, so a slower
 card makes them more slowly; the drafts of other steps cost the model's card nothing but the copy
@@ -170,18 +170,29 @@ of the step's rows. The log names the card and what the drafter took there:
 drafter: device CUDA1 holds the DFlash drafter, 1.77 GiB of the 11.57 GiB it had room for (...)
 ```
 
-Where `--devices` leaves a CUDA card unused and `--draft-device` is not given, the first load
-measures which is faster, the drafter beside the model or on that card (three loads: beside,
-there, beside again), keeps the verdict for these options in the models directory and loads the
-faster; the later loads read it. `--draft-device head` keeps the drafter beside the model without a
-measurement. Where the drafter's card has lost the room since (another program took it), the load
-puts the drafter beside the model, and the model is served. With the model on an RTX 4070 and the drafter on an RTX 3060, the 35B decoded 25 to
-36 % faster and Flash-Next 28 %: the 4070 kept 1.3 and 1.5 GiB more for experts.
+Where `--devices` leaves a card of the load's backend unused (on Vulkan a discrete one) and
+`--draft-device` is not given, the first load measures which is faster, the drafter beside the model
+or on that card (three loads: beside, there, beside again), keeps the verdict for these options in
+the models directory and loads the faster; the later loads read it. This measurement ends within
+five minutes and one more load. It asks each load as much as the first one answers in a minute, or
+in less where the model loads slowly. A model too slow for that, such as one whose experts mostly
+come from the drive, keeps the drafter beside it: the log says so, and that verdict is kept too. So
+does a gain that is not sure: other work on the machine during this first load can hide it. The
+first load with a drafter also chooses the drafter's form, as it is or in two bits, before this
+measurement; that comes on top and has no limit of its own (for Flash-Next on Vulkan it took 3
+minutes with `--ram 10G` and 5 with `--ram 16G`). `--draft-device CUDA1` or `--draft-device head`
+chooses by hand, without a measurement. Where the drafter's card has lost the room since (another
+program took it), the load puts the drafter beside the model, and the model is served. With the
+model on an RTX 4070 and the drafter on an RTX 3060, the 35B decoded 25 to 36 % faster and
+Flash-Next 28 %: the 4070 kept 1.3 and 1.5 GiB more for experts. On Vulkan, with the same two cards,
+Flash-Next's drafter on the 3060 had the drafts accepted that it had beside the model (44 of 57 in
+both places), and its step that only drafts took 127 ms there against 55 ms beside the model.
 
 The card must be of the model's backend, and the drafter the DFlash drafter: the MTP block, which
 Flash-Next and the 35B draft with by default, does not go there, so name the DFlash drafter
 (`--drafters dflash`). Not built yet: the MTP block there, the 27B, and a card the model uses
-too.
+too. On Vulkan a card that two drivers list (RADV and AMDVLK) is one card under two names: with
+the model on one, the other is not a card of the drafter's own.
 
 ### Device names
 

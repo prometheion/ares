@@ -193,7 +193,9 @@ pub trait ExpertKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
 
 /// The experts for any number of rows (prompts and windows): the picks sorted by expert on
 /// the device into a plan, and tile kernels over the plan's items, with
-/// `ares_cuda::ExpertRowKernels`'s methods of these names.
+/// `ares_cuda::ExpertRowKernels`'s methods of these names. The routed experts of a row add
+/// up in fixed point (`ares_cuda::ExpertShape::rows_sum_bytes`), the same bits in any order,
+/// and [`ExpertRowKernels::rows_sum_fold`] adds them to the rows' outputs.
 ///
 /// # Safety
 ///
@@ -233,8 +235,27 @@ pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         tile: u32,
         addresses: DevicePtr,
         plan: DevicePtr,
+        act: DevicePtr,
         hidden: DevicePtr,
+        sum: DevicePtr,
+    ) -> Result<()>;
+    unsafe fn rows_sum_add(
+        &self,
+        stream: &B::Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        factors: DevicePtr,
+        sum: DevicePtr,
+        x: DevicePtr,
+    ) -> Result<()>;
+    unsafe fn rows_sum_fold(
+        &self,
+        stream: &B::Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        factors: DevicePtr,
         out: DevicePtr,
+        sum: DevicePtr,
     ) -> Result<()>;
     unsafe fn rows_experts(
         &self,
@@ -246,12 +267,12 @@ pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
-        out: DevicePtr,
+        sum: DevicePtr,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee covers both launches.
         unsafe {
             self.rows_gate_up(stream, shape, n_rows, tile, addresses, plan, act, hidden)?;
-            self.rows_down(stream, shape, n_rows, tile, addresses, plan, hidden, out)
+            self.rows_down(stream, shape, n_rows, tile, addresses, plan, act, hidden, sum)
         }
     }
     /// As `ares_cuda::ExpertRowKernels::rows_gate_up_clamped`: when `lim > 0`,
@@ -283,7 +304,7 @@ pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
-        out: DevicePtr,
+        sum: DevicePtr,
         lim: f32,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee covers both launches.
@@ -291,7 +312,7 @@ pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
             self.rows_gate_up_clamped(
                 stream, shape, n_rows, tile, addresses, plan, act, hidden, lim,
             )?;
-            self.rows_down(stream, shape, n_rows, tile, addresses, plan, hidden, out)
+            self.rows_down(stream, shape, n_rows, tile, addresses, plan, act, hidden, sum)
         }
     }
 }

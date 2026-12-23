@@ -814,7 +814,13 @@ mod tests {
                 n_head: 24,
                 n_head_kv: 4,
                 head_dim: 256,
-                rope: Rope { dim: 64, normal: false, sections: [11, 11, 10, 0], freq_base: 1e7 },
+                rope: Rope {
+                    dim: 64,
+                    normal: false,
+                    sections: [11, 11, 10, 0],
+                    freq_base: 1e7,
+                    yarn: None,
+                },
             },
             recurrent: Recurrent {
                 conv_kernel: 4,

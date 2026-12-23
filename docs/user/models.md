@@ -122,9 +122,36 @@ All 28 GGUF weight types load, in every tensor:
 | 4-bit floats | `MXFP4`, `NVFP4` |
 | Floats | `F32`, `F16`, `BF16` |
 
+llama.cpp's converter writes a scale beside each matrix of an NVFP4 or FP8 checkpoint
+(`<matrix>.scale`), which multiplies the matrix's products. Ares does not apply these scales: a
+file whose scales are all 1 loads, and a file with any other scale is refused by the scale's name.
+The scales of the inputs (`<matrix>.input_scale`) change nothing in Ares's products and are
+accepted.
+
 On Flash-Next the CPU computes the experts that are missing on the card. Its fast kernels cover
 the types of the Flash-Next files Ares was tested with. Experts in other types take a slower path
 on the CPU.
+
+## Past the trained context
+
+A model is trained to a context of its own: 262 144 tokens for Qwen3.8 27B and Flash-Next. Qwen4
+35B-A3B's files say 1 048 576, so Ares serves it unscaled up to that. Past it the model has never
+seen the positions, so Ares scales them with YaRN, as llama.cpp and vLLM do:
+
+- A file that carries llama.cpp's `rope.scaling` keys is run with the scaling they name; one of
+  another kind than `yarn` is refused.
+- Otherwise YaRN turns on only when `--max-request-context` lets one request hold more than the
+  model's own context, up to `--context`. The factor is the ratio rounded up to a power of two
+  (`--context 1048576 --max-request-context 1048576` over 262 144: 4), and a request may then hold
+  up to the factor times the model's own context. The load warns of it in a line that starts with
+  `rope:`.
+- `--context` alone never turns it on: it is the context of all sequences together, so
+  `--context 524288 --parallel 4` answers as it would without YaRN, with at most the model's own
+  context a request. The load's log says that `--max-request-context` would raise it.
+- YaRN changes every position a little, also the short ones.
+
+The scaling is part of what the prompt cache on SSD keeps its pages under: pages written under
+another one are not read.
 
 ## K and V formats
 
@@ -165,7 +192,7 @@ part. Two runs of the same request without drafts may part there too.
 | `--drafters` | Drafter | Note |
 | --- | --- | --- |
 | `mtp` | the model's MTP block: the one in the model file, else the official one, which is fetched | [when it drafts](#when-the-mtp-block-drafts) |
-| `dflash` | the model's DFlash2 drafter (Inco AI's), which is fetched | not under a layer split, not on Vulkan (dense model and mixture alike) |
+| `dflash` | the model's DFlash2 drafter (Inco AI's), which is fetched | not under a layer split |
 | a file of architecture `qwen35-mtp` or `qwen4exp-mtp` | the model's MTP block, from a file of its own | Flash-Next's block, for example `mtp-q2_0.gguf` |
 | Flash-Next's own MTP files (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of the GGUF repositories, architecture `qwen4exp`) | the model's MTP block, from a file of its own | `shared-` and self-contained variants alike (details below) |
 | the 27B's own MTP file (`MTP/mtp-Qwen3.8-27B-*.gguf`, architecture `qwen35`) | the model's MTP block, from a file of its own | its embedding and head are left; the model's are used |
