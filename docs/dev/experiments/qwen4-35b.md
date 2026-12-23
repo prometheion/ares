@@ -2442,6 +2442,12 @@ experts from the drive), inside the fix's range. Other runs of the fix took 116 
 24 to 34. So main loses between nothing and about half, by how far the tier falls; the fix gave no
 piece in 5 of 5 runs.
 
+Later the machine's division got the same order (the slots worth more, what the cache takes, the
+other slots), for a machine or a shared cap that leaves less than the limit. One more replay of that
+build at the same settings (`gpu.sh shared`, load 12): 78.6 s, prompts 1134 tok/s, replies 143
+tok/s, 41 experts from the drive, no piece given. The case it is for, a machine with less free
+memory than the limit, is covered by host tests only and was not measured on a model.
+
 **The owner's case: Q8_0 on the RTX 4070 alone.** `--ram 22G` left 3.16 GiB of the host's RAM
 available at the load, too near the 3 GiB it must keep, so the runs took 19G alone on the machine
 and 17G beside builds. `agent-replay.py` with 18 turns and a side request every 4 (so that the
