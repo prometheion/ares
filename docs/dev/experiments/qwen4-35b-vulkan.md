@@ -81,36 +81,53 @@ tok/s.
 ## Prompts on the many-row expert kernels (#486, 2026-12-23)
 
 The same model in Swift's IQ3_XXS (experts in IQ1_M to IQ3_S and Q4_K; UD-Q4_K_XL is not on the
-machine any more), `--ram 12G --context 65536 --parallel 1 --drafters none`, greedy, 128 tokens after
-each prompt, release builds. main is 10ca1253 (steps of 8 rows), the branch a9535e4c. One hold of
-the quiet lock, in the order main, branch, main, branch, CUDA (branch), CUDA (main), 03:57-04:09,
-load 3 to 8 at the starts. The tiers start from one kept expert profile.
+machine any more), `--ram 12G --context 65536 --parallel 1 --drafters none`, greedy, release builds,
+RTX 4070 alone, driver 620.85. main is 0a586516 (steps of 8 rows), the branch 6ff0a5bb. One hold of
+the quiet lock, 18:00-18:11, main and branch in turn, CUDA last, load 0 to 9 at the starts. Every
+load starts from the same copy of an expert profile and of the engine's cache.
 
-RTX 4070 alone, tokens a second:
+Prompts, then the decode of 128 tokens after each, tokens a second:
 
 | | 4037 tokens, English | 16 864, English | 16 117, code | decode after them |
 | --- | --- | --- | --- | --- |
-| main, Vulkan | 273, 278 | 276, 275 | 273, 271 | 56.5, 56.4, 56.9; 58.1, 58.2, 56.3 |
-| branch, Vulkan | 1650, 1622 | 1731, 1743 | 1874, 1847 | 51.1, 49.5, 50.7; 50.8, 50.6, 52.6 |
-| CUDA | 1945, 1955 | 2062, 2149 | 2135, 2300 | 110, 98, 104; 112, 105, 106 |
+| main, Vulkan | 251, 260 | 270, 274 | 271, 278 | 55.3, 53.9, 53.3; 54.7, 57.7, 53.7 |
+| branch, Vulkan | 1385, 1593 | 1797, 1793 | 1850, 1881 | 61.5, 58.0, 58.9; 62.2, 58.2, 58.5 |
+| CUDA (branch) | 1790 | 2064 | 2147 | 110, 99, 103 |
 
-- Prompts are read 6.0 to 6.9 times as fast as before, at 81 to 87 % of CUDA's rate. A prompt of 33 690
-  tokens ran at 1779 against CUDA's 2280 (one run each, other work beside them).
-- **The first tokens after a prompt are written about 12 % slower.** The 8-row steps moved a prompt's
-  experts into VRAM while they read it (at 15 s for 4000 tokens); a pass brings each expert once,
-  through transit, and leaves the tiers nearly as they were, so the reply's first tokens miss more:
-  about 3300 of the 41 000 picks of 128 tokens. CUDA's passes do the same. The scratch of 512-row
-  steps also takes 326 MiB, 360 of 7920 expert slots.
-- Both cards split by layers: 4037 tokens at 1389 and 1761 against main's 216 and 233, decode 45.0
-  and 46.4 against 47.8 and 44.7, both with 36 and 4 layers. The bounds are now those with the fastest
-  wide step, as on CUDA; main has no wide step on Vulkan and goes by its decode step, and under load it
-  took 32 and 8.
-- **Q6_K**, whose experts fit a third in VRAM (3560 of 10 240, `--ram 16G`): 972 tokens a second for the
-  16 864 tokens (load 9).
-- **Without cooperative matrices** (`ARES_TEST_VULKAN_PLAIN=1`, the experts and the dense products on
-  tiles in shared memory): 710 and 765 tokens a second for 4037 and 16 864 tokens (load 6 to 12).
+Replies of 384 tokens to a prompt of 670, read anew and then from the cache, three loads each:
 
-**Loading.** The start phase takes 3.3 to 3.6 s with the driver's cache of compiled kernels, as before.
-The first start on a machine compiles 132 kernels instead of 96: 30 to 67 s of compiler time over all
-cores, 8.4 to 11 s for the phase. On two cards the first start also times the splits by layers, which
-compiles the kernels for each: 68 s for the devices phase instead of 42.
+| | after the prompt | from the cache | the device idle between batches |
+| --- | --- | --- | --- |
+| main, Vulkan | 59.3, 58.8, 58.0 | 60.0, 60.4, 60.3 | 3.1 to 3.8 ms a step |
+| branch, Vulkan | 64.5, 65.2, 64.1 | 65.3, 65.5, 65.1 | 2.0 to 2.3 ms a step |
+
+- Prompts are read 5.5 to 6.9 times as fast as before, at 77 to 89 % of CUDA's rate.
+- **Decode is 8 to 10 % faster, by a fault that was found on the way.** The first builds of the
+  branch wrote 8 to 12 % slower than main, also with steps of 8 rows, the same slots and the same
+  misses. The cause was not the wide steps: the launch of an exact weight kernel
+  (`matvec_exact`, 240 a decode step) looked its rows up in the list of all shaders and made the
+  kernel's name anew for each entry it passed. main passed about 430 entries, the branch, with the
+  many-row kernels in front, 710: some 170 000 strings a step. The rows are now kept beside the
+  pipelines. Ruled out before by measurement: the feature `shaderBufferInt64Atomics` switched on at
+  the device, and one pipeline more. The device thread's samples (`nsys`) showed it.
+- **What the wide steps cost a reply**: the scratch of 512 rows takes 326 MiB, 360 of 7920 expert
+  slots, as on CUDA. A reply of 384 tokens from the cache missed 511 to 541 experts instead of 396
+  to 406, about one more in three steps.
+- Q6_K, both cards and the tiles in shared memory were measured before that fault was found
+  (a9535e4c and earlier), so their decode is too low:
+  - Both cards split by layers: 4037 tokens at 1389 and 1761 against main's 216 and 233, decode 45.0
+    and 46.4 against 47.8 and 44.7, both with 36 and 4 layers. The bounds are now those with the
+    fastest wide step, as on CUDA; main has no wide step on Vulkan and goes by its decode step, and
+    under load it took 32 and 8.
+  - **Q6_K**, whose experts fit a third in VRAM (3560 of 10 240, `--ram 16G`): 972 tokens a second
+    for the 16 864 tokens (load 9).
+  - **Without cooperative matrices** (`ARES_TEST_VULKAN_PLAIN=1`, the experts and the dense products
+    on tiles in shared memory): 710 and 765 tokens a second for 4037 and 16 864 tokens (load 6 to
+    12).
+
+**Loading.** With the driver's cache of compiled kernels the start phase takes 3.8 to 3.9 s against
+main's 3.8 to 4.1; pricing the steps takes 1.2 s instead of 0.3, since it times the wide steps too.
+The first start on a machine compiles 128 kernels instead of 92: 30 s of compiler time over all
+cores instead of 3, and 7.9 to 8.7 s for the phase instead of 5.7 to 6.2. On two cards the first
+start also times the splits by layers, which compiles the kernels for each: 68 s for the devices
+phase instead of 42.
