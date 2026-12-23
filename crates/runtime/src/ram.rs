@@ -67,7 +67,7 @@ pub use machine::{Look, Machine, Meminfo, MemorySource, Rule, Verdict};
 
 use crate::FLOOR_PLACES;
 use crate::error::RuntimeError;
-use crate::expert_store::{Claim, Locked, Locker, Place, PoolSeat, StoreError, worth_past};
+use crate::expert_store::{Claim, Locked, Locker, PIECE, Place, PoolSeat, StoreError, worth_past};
 use crate::model::ModelError;
 
 /// The conversation whose K and V beyond VRAM rank above the tier of experts (#246), as the
@@ -253,14 +253,22 @@ impl Books {
         (self.place_floor + self.pages_floor).min(self.cache_want)
     }
 
+    /// What the prompt cache holds now and may take next: as much as its floor (two checkpoint
+    /// places and its pages) more, at least a piece of the tier's; no more than it can use.
+    fn cache_takes(&self) -> u64 {
+        let floor = self.cache_floor();
+        let next = floor.max(PIECE as u64);
+        self.cache_usage().max(floor).saturating_add(next).min(self.cache_want.max(floor))
+    }
+
     /// What the tier of experts can use: all it wants, or where the prompt cache's pages are
-    /// worth more per byte than its coldest slots, the bytes worth more than those (#211), never
-    /// below its floor.
+    /// worth more per byte than its coldest slots, the bytes worth more than those (#211) and
+    /// the room beside them that the prompt cache does not take: a slot worth little still
+    /// spares more than memory nobody uses. Never below its floor.
     fn experts_reach(&self) -> u64 {
-        match self.experts_worth {
-            Some(worth) => self.experts_want.min(worth.max(self.experts_floor())),
-            None => self.experts_want,
-        }
+        let Some(worth) = self.experts_worth else { return self.experts_want };
+        let unused = self.elastic_room().saturating_sub(self.cache_takes());
+        self.experts_want.min(worth.max(self.experts_floor()).max(unused))
     }
 
     /// What the tier of experts and the prompt cache may hold now, by rank:
@@ -1917,26 +1925,39 @@ mod tests {
         assert_eq!(ram.used(), 10 * MIB);
     }
 
-    /// The tier of experts holds no more beside the prompt cache than its slots that spare a
-    /// step more per byte than the cache's pages (#211), never less than its floor; the cache
-    /// may have the rest. Until the worth says something, the tier takes all it wants as
-    /// before.
+    /// The tier of experts gives the prompt cache the room of the slots that spare a step less
+    /// per byte than the cache's pages (#211), as far as the cache takes it and never below the
+    /// tier's floor: what the cache does not use stays the tier's. Until the worth says
+    /// something, the tier takes all it wants as before. The tier used to fall to what was worth
+    /// more at once, with gigabytes of the limit free, and locked all of it again when the
+    /// cache's pages had no hits for a while.
     #[test]
-    fn the_tier_beside_the_prompt_cache_holds_what_is_worth_more_per_byte() {
-        let ram = PinnedRam::new(100 * MIB);
-        ram.want_cache(80 * MIB, MIB, 0);
-        ram.want_experts(90 * MIB, 10 * MIB);
-        assert_eq!(ram.experts_allowance(), 99 * MIB, "all but the cache's floor");
-        assert_eq!(ram.cache_allowance(), 10 * MIB, "what the tier does not want");
+    fn the_tier_gives_slots_worth_less_only_for_what_the_prompt_cache_takes() {
+        let ram = PinnedRam::new(1000 * MIB);
+        ram.want_cache(800 * MIB, 10 * MIB, 0);
+        ram.want_experts(900 * MIB, 100 * MIB);
+        assert_eq!(ram.experts_allowance(), 990 * MIB, "all but the cache's floor");
+        assert_eq!(ram.cache_allowance(), 100 * MIB, "what the tier does not want");
         ram.set_cache_worth(1e-12);
         assert_eq!(ram.cache_worth(), 1e-12);
-        ram.set_experts_worth(Some(40 * MIB));
-        assert_eq!(ram.experts_allowance(), 40 * MIB);
-        assert_eq!(ram.cache_allowance(), 60 * MIB, "the cache has what the tier leaves");
+        // The cache holds nothing yet: the tier leaves its floor and the next piece.
+        ram.set_experts_worth(Some(400 * MIB));
+        assert_eq!(ram.experts_allowance(), 900 * MIB, "all it wants fits beside the cache");
+        assert_eq!(ram.cache_allowance(), 100 * MIB);
+        // What the cache takes comes from the slots worth less, a piece ahead of it.
+        ram.book_cache(300 * MIB, "a checkpoint").unwrap();
+        assert_eq!(ram.experts_allowance(), 636 * MIB);
+        assert_eq!(ram.cache_allowance(), 364 * MIB, "room for the next");
+        // It stops at the slots worth more, and at the tier's floor.
+        ram.book_cache(290 * MIB, "a checkpoint").unwrap();
+        assert_eq!(ram.experts_allowance(), 400 * MIB);
+        assert_eq!(ram.cache_allowance(), 600 * MIB, "the cache has what the tier leaves");
         ram.set_experts_worth(Some(MIB));
-        assert_eq!(ram.experts_allowance(), 10 * MIB, "the floor stays");
+        assert_eq!(ram.experts_allowance(), 346 * MIB);
+        ram.book_cache(200 * MIB, "a checkpoint").unwrap();
+        assert_eq!(ram.experts_allowance(), 200 * MIB, "the cache can use no more than 800");
         ram.set_experts_worth(None);
-        assert_eq!(ram.experts_allowance(), 99 * MIB);
+        assert_eq!(ram.experts_allowance(), 990 * MIB);
     }
 
     #[test]

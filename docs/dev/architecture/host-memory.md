@@ -22,8 +22,10 @@ memory back in time when another program grows, with or without a named limit.
 
 **The tier against the prompt cache, by value per byte** (#211). Every 64 steps the conductor
 measures what a byte of the prompt cache spares (`conductor/worth.rs`). The tier holds only the
-RAM slots worth more than that (`ExpertStore::ram_reach`, `PinnedRam::set_experts_worth`). A
-slot's worth comes from its rank in the plan of its layer: the layer's share of the heat times
+RAM slots worth more than that (`ExpertStore::ram_reach`, `PinnedRam::set_experts_worth`), and the
+room beside them that the prompt cache does not take (`Books::cache_takes`: what it holds and its
+next checkpoints, a piece of the tier at least): the slots worth less go piece by piece as the
+cache fills, not all at once with room free. A slot's worth comes from its rank in the plan of its layer: the layer's share of the heat times
 the experts the layer picks a step, as the steps measured them. So the reach does not move with
 what the tier gave up. A slot is counted by the bytes of the region it takes, its piece's bytes
 over its slots, as the tier gives pieces up rounded to whole pages: the stride alone counted too
