@@ -209,6 +209,27 @@ fn the_real_template_compiles_with_the_supported_dialect() {
     assert_eq!(format.prompt_off, "");
     assert!(format.on_by_default && format.effort && format.switchable());
     assert!(format.refused_efforts.is_empty());
+
+    let tools = tokenizer.tool_format().expect("the template writes DSML calls");
+    assert_eq!(tools.trigger(), format!("<{DSML} calls>"));
+    let dsml = tools.dsml.clone().expect("the DSML form");
+    assert_eq!(dsml.before_calls, "\n\n");
+    assert_eq!(dsml.calls_open, format!("<{DSML} calls>"));
+    assert_eq!(dsml.calls_gap, "\n");
+    assert_eq!(dsml.between_calls, "\n");
+    assert_eq!(dsml.before_calls_close, "\n");
+    assert_eq!(dsml.calls_close, format!("</{DSML} calls>"));
+    assert_eq!(dsml.invoke_open, format!("<{DSML} invoke name=\""));
+    assert_eq!(dsml.name_close, "\">");
+    assert_eq!(dsml.invoke_gap, "\n");
+    assert_eq!(dsml.invoke_close, format!("</{DSML} invoke>"));
+    assert_eq!(dsml.param_open, format!("<{DSML} parameter name=\""));
+    assert_eq!(dsml.key_close, "\" string=\"");
+    assert_eq!(dsml.string_value, "true");
+    assert_eq!(dsml.json_value, "false");
+    assert_eq!(dsml.value_open, "\">");
+    assert_eq!(dsml.param_close, format!("</{DSML} parameter>"));
+    assert_eq!(dsml.between_params, "\n");
 }
 
 #[test]

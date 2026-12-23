@@ -66,6 +66,7 @@ fn calls_in(text: bool, content: &str, with_path: bool) -> String {
         call_close: "</function>\n</tool_call>".into(),
         before_calls: "\n\n".into(),
         between_calls: "\n".into(),
+        dsml: None,
     };
     let write: ares_api::Json = serde_json::from_str(&if with_path {
         format!(

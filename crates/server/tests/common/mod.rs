@@ -551,6 +551,7 @@ pub fn qwen_tools() -> ToolFormat {
         call_close: "</function>\n</tool_call>".into(),
         before_calls: "\n\n".into(),
         between_calls: "\n".into(),
+        dsml: None,
     }
 }
 

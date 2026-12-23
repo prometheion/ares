@@ -55,6 +55,12 @@ pub struct ChatFormat {
 /// arguments follow as a JSON object, and `call_close` is `"}\n</tool_call>"`.
 /// `param_open`, `key_close` and `param_close` are empty
 /// ([`ToolFormat::json_arguments`]).
+///
+/// The third form is DeepSeek-V4.1's DSML (`dsml` is set): a block of calls,
+/// each with the name in a tag, and each argument named and typed by a
+/// `string="true"` or `string="false"` attribute. A string stands as it is;
+/// every other value is JSON. The pieces of `dsml` are the ones of that form;
+/// the fields above then describe one call for callers that still read them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolFormat {
     /// From the start of a call to the name of the tool
@@ -76,6 +82,62 @@ pub struct ToolFormat {
     pub before_calls: String,
     /// What it writes between two calls (`"\n"`).
     pub between_calls: String,
+    /// The DSML form of DeepSeek-V4.1, when the template writes calls in it.
+    #[serde(default)]
+    pub dsml: Option<DsmlFormat>,
+}
+
+/// How a template writes calls in DeepSeek-V4.1's DSML form: a block of
+/// calls, each call with a tag naming the tool, and each argument with a tag
+/// naming it and a `string` attribute that tells whether its value is text
+/// or JSON.
+///
+/// The pieces are what the template writes around the tags, names and values.
+/// The template of DeepSeek-V4.1 writes a block opened by `calls_open`,
+/// with the calls separated by `between_calls`, each call opened by
+/// `invoke_open`, then the name, `name_close`, `invoke_gap`, its arguments,
+/// `invoke_gap`, `invoke_close`, and the block closed by `calls_close`.
+/// Each argument is opened by `param_open`, then the key, `key_close`,
+/// `string_value` or `json_value`, `value_open`, the value, `param_close`,
+/// with `between_params` between two arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DsmlFormat {
+    /// What the template writes between the text of a message and the block
+    /// (`"\n\n"`).
+    pub before_calls: String,
+    /// The tag that opens the block of calls.
+    pub calls_open: String,
+    /// Between the tag that opens the block and its first call (`"\n"`).
+    pub calls_gap: String,
+    /// Between two calls (`"\n"`).
+    pub between_calls: String,
+    /// Between the last call and the tag that closes the block (`"\n"`).
+    pub before_calls_close: String,
+    /// The tag that closes the block of calls.
+    pub calls_close: String,
+    /// From the start of a call to the opening quote of the name.
+    pub invoke_open: String,
+    /// After the name, closing its quote and tag (`"\"` + `>`).
+    pub name_close: String,
+    /// Between the tag of the name and the first argument, and between the
+    /// last argument and the closing tag of the call (`"\n"`).
+    pub invoke_gap: String,
+    /// The tag that closes a call.
+    pub invoke_close: String,
+    /// Before the name of an argument.
+    pub param_open: String,
+    /// Between the name of an argument and its type attribute.
+    pub key_close: String,
+    /// The value of the type attribute when the value is text (`"true"`).
+    pub string_value: String,
+    /// The value of the type attribute when the value is JSON (`"false"`).
+    pub json_value: String,
+    /// After the type attribute, closing it and the tag (`"\""` + `>`).
+    pub value_open: String,
+    /// After the value.
+    pub param_close: String,
+    /// Between two arguments (`"\n"`).
+    pub between_params: String,
 }
 
 impl ToolFormat {
@@ -87,14 +149,21 @@ impl ToolFormat {
     }
 
     /// The text that tells a call has begun: the start of `call_open` up to
-    /// its first white space (`"<tool_call>"`).
+    /// its first white space (`"<tool_call>"`), or the tag that opens the
+    /// block of DSML calls.
     pub fn trigger(&self) -> &str {
+        if let Some(dsml) = &self.dsml {
+            return &dsml.calls_open;
+        }
         let end = self.call_open.find(|c: char| c.is_ascii_whitespace());
         &self.call_open[..end.unwrap_or(self.call_open.len())]
     }
 
     /// What follows the trigger in `call_open` (`"\n<function="`).
     pub fn after_trigger(&self) -> &str {
+        if let Some(dsml) = &self.dsml {
+            return self.call_open.strip_prefix(dsml.calls_open.as_str()).unwrap_or("");
+        }
         &self.call_open[self.trigger().len()..]
     }
 }

@@ -398,7 +398,7 @@ duplicates in linear time; a request past either limit or with a repeated name i
 **The format is read off the template** (`ToolFormat::detect` in `ares-tokenizer`): it renders an
 assistant message calling made-up tools with made-up arguments, takes the texts between names,
 keys and values as the format's pieces, and accepts them only if they reproduce the rendered calls
-exactly. Two forms are understood. The first is the one Qwen3.8-27B, Qwen3.8-Flash-Next and
+exactly. Three forms are understood. The first is the one Qwen3.8-27B, Qwen3.8-Flash-Next and
 the Qwen3.5 models write (llama.cpp's Qwen3-Coder format):
 
 ```text
@@ -429,6 +429,14 @@ from its closing quote to the arguments, and `call_close` starts with the bracke
 object. A template in any other form (the arguments as a string of JSON, the name after the
 arguments, several calls in one array) has no format here; a request with tools for it gets a 400
 that says so.
+
+The third is DeepSeek-V4.1's DSML (`ToolFormat::dsml`, its pieces in `DsmlFormat`): a block of
+calls, each with the name in a tag, and each argument with a `string` attribute that says whether
+its value is text (`string="true"`) or JSON (`string="false"`). The opening tag of the block is
+the format's trigger; the parser reads its calls, and its arguments as strings or JSON by the
+attribute, in the server's splitter. The grammar writes the same typed form: the attribute
+follows the schema of each argument (`string="true"` for a string, `string="false"` with a JSON
+value otherwise, either for a value that may be both), and the block's tags wrap the calls.
 
 Hermes' own templates write no text for an assistant turn that calls tools (the turn is
 `<|im_start|>assistant` and then the calls), so the probe's answer text is not in the rendering.

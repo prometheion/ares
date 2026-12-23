@@ -54,6 +54,7 @@ fn tagged(trigger: &str) -> ToolFormat {
         call_close: "</function> </tool_call>".into(),
         before_calls: "  ".into(),
         between_calls: " ".into(),
+        dsml: None,
     }
 }
 
@@ -69,6 +70,7 @@ fn hermes(trigger: &str) -> ToolFormat {
         call_close: "} </tool_call>".into(),
         before_calls: " ".into(),
         between_calls: " ".into(),
+        dsml: None,
     }
 }
 

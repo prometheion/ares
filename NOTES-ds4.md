@@ -254,3 +254,16 @@ claves en `/tmp/ds4-mapping-report.md`.
   esqueleto de carga (`load/deepseek41.rs`); la carga real queda tras
   `TODO(deepseek41)` porque falta `DeepSeek41` en el runtime.
 - Clippy y tests unitarios de state/engram y servidor en verde.
+
+
+## Fase 4: runtime mínimo y DSML (2026-12-23)
+
+- `crates/model/src/deepseek41/runtime/{model,device,load,frame,part}.rs`: runtime
+  mínimo de un dispositivo/una fila a la vez, todos los expertos en VRAM,
+  ventana q8 por capa, K/V comprimida y claves en páginas de VRAM, Engram por
+  feed; 21 tests unitarios. Limitaciones: sin tiers, sin selección top-k del
+  indexer cableada (>top_k celdas rechazado), sin checkpoints/prompt cache,
+  sin MTP/DFlash/multi-GPU/Vulkan.
+- Tool format DSML de DeepSeek en `ares-api`/`tokenizer`/`grammar`/`server`,
+  con parser streaming y tests; documentos actualizados.
+- Clippy y tests filtrados de model/tokenizer/server en verde.

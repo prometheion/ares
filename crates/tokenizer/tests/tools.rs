@@ -43,6 +43,7 @@ fn tagged() -> ares_api::ToolFormat {
         call_close: "</function>\n</tool_call>".into(),
         before_calls: "\n\n".into(),
         between_calls: "\n".into(),
+        dsml: None,
     }
 }
 
@@ -147,6 +148,7 @@ fn json_object() -> ares_api::ToolFormat {
         call_close: "}\n</tool_call>".into(),
         before_calls: "\n".into(),
         between_calls: "\n".into(),
+        dsml: None,
     }
 }
 

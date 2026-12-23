@@ -32,6 +32,7 @@ fn calls() -> CallSplitter {
         call_close: "</function>\n</tool_call>".into(),
         before_calls: "\n\n".into(),
         between_calls: "\n".into(),
+        dsml: None,
     };
     let weather: ares_api::Json = serde_json::from_value(json!({
         "type": "object",
@@ -293,6 +294,7 @@ fn a_reply_in_channels_sorts_its_reasoning_commentary_and_atem_call() {
         call_close: "</atem:invoke>\n</atem:function_calls>".into(),
         before_calls: String::new(),
         between_calls: String::new(),
+        dsml: None,
     };
     let weather: ares_api::Json = serde_json::from_value(json!({
         "type": "object",

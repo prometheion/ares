@@ -152,7 +152,7 @@ fn kept_tokens(tokenizer: &Tokenizer) -> Vec<Kept> {
         }
     }
     if let Some(tools) = tokenizer.tool_format() {
-        for text in [
+        let mut texts = vec![
             &tools.call_open,
             &tools.name_close,
             &tools.param_open,
@@ -161,7 +161,29 @@ fn kept_tokens(tokenizer: &Tokenizer) -> Vec<Kept> {
             &tools.call_close,
             &tools.before_calls,
             &tools.between_calls,
-        ] {
+        ];
+        if let Some(dsml) = &tools.dsml {
+            texts.extend([
+                &dsml.before_calls,
+                &dsml.calls_open,
+                &dsml.calls_gap,
+                &dsml.between_calls,
+                &dsml.before_calls_close,
+                &dsml.calls_close,
+                &dsml.invoke_open,
+                &dsml.name_close,
+                &dsml.invoke_gap,
+                &dsml.invoke_close,
+                &dsml.param_open,
+                &dsml.key_close,
+                &dsml.string_value,
+                &dsml.json_value,
+                &dsml.value_open,
+                &dsml.param_close,
+                &dsml.between_params,
+            ]);
+        }
+        for text in texts {
             tokenizer.encode(text, special).into_iter().for_each(|id| add(id, "tool-call tags"));
         }
     }

@@ -3,7 +3,7 @@
 
 mod common;
 
-use ares_api::{Interrupt, Json, Shape, Start, Structure, ToolFormat};
+use ares_api::{DsmlFormat, Interrupt, Json, Shape, Start, Structure, ToolFormat};
 use ares_grammar::Source;
 use ares_grammar::calls::{CallRule, Callable};
 use common::*;
@@ -19,6 +19,7 @@ fn format() -> ToolFormat {
         call_close: "</function>\n</tool_call>".into(),
         before_calls: "\n\n".into(),
         between_calls: "\n".into(),
+        dsml: None,
     }
 }
 
@@ -726,6 +727,7 @@ fn json_format() -> ToolFormat {
         call_close: "}\n</tool_call>".into(),
         before_calls: "\n".into(),
         between_calls: "\n".into(),
+        dsml: None,
     }
 }
 
@@ -789,6 +791,152 @@ fn a_tool_that_the_json_form_cannot_write_is_refused() {
     assert!(rule("a\"b").is_err());
     assert!(rule("a\\b").is_err());
     assert!(rule("a\nb").is_err());
+}
+
+const DSML: &str = "\u{ff5c}DSML\u{ff5c}";
+
+fn dsml_format() -> ToolFormat {
+    let calls_open = format!("<{DSML} calls>");
+    let calls_close = format!("</{DSML} calls>");
+    let invoke_open = format!("<{DSML} invoke name=\"");
+    let invoke_close = format!("</{DSML} invoke>");
+    let param_open = format!("<{DSML} parameter name=\"");
+    let param_close = format!("</{DSML} parameter>");
+    ToolFormat {
+        call_open: format!("{calls_open}\n{invoke_open}"),
+        name_close: "\">\n".into(),
+        param_open: param_open.clone(),
+        key_close: "\" string=\"true\">".into(),
+        param_close: format!("{param_close}\n"),
+        call_close: format!("{invoke_close}\n{calls_close}"),
+        before_calls: "\n\n".into(),
+        between_calls: "\n".into(),
+        dsml: Some(DsmlFormat {
+            before_calls: "\n\n".into(),
+            calls_open,
+            calls_gap: "\n".into(),
+            between_calls: "\n".into(),
+            before_calls_close: "\n".into(),
+            calls_close,
+            invoke_open,
+            name_close: "\">".into(),
+            invoke_gap: "\n".into(),
+            invoke_close,
+            param_open,
+            key_close: "\" string=\"".into(),
+            string_value: "true".into(),
+            json_value: "false".into(),
+            value_open: "\">".into(),
+            param_close,
+            between_params: "\n".into(),
+        }),
+    }
+}
+
+fn dsml_call(name: &str, arguments: &[(&str, &str, bool)]) -> String {
+    let mut text = format!("<{DSML} calls>\n<{DSML} invoke name=\"{name}\">\n");
+    for (at, (key, value, is_string)) in arguments.iter().enumerate() {
+        if at > 0 {
+            text.push('\n');
+        }
+        text.push_str(&format!(
+            "<{DSML} parameter name=\"{key}\" string=\"{}\">{value}</{DSML} parameter>",
+            if *is_string { "true" } else { "false" }
+        ));
+    }
+    text.push_str(&format!("\n</{DSML} invoke>\n</{DSML} calls>"));
+    text
+}
+
+fn dsml_lark(rule: &Rule) -> String {
+    let (weather, format) = (weather(), dsml_format());
+    let tools = [
+        Callable { name: "get_weather", parameters: Some(&weather) },
+        Callable { name: "get", parameters: None },
+    ];
+    CallRule { format: &format, tools: &tools, parallel: rule.parallel, triggered: rule.triggered }
+        .lark()
+        .expect("a grammar")
+}
+
+#[test]
+fn a_dsml_call_is_a_sentence_with_typed_arguments() {
+    let toy = toy();
+    let lark = dsml_lark(&WHOLE);
+    let plain = dsml_call(
+        "get_weather",
+        &[
+            ("city", "Köln", true),
+            ("days", "3", false),
+            ("where", r#"{"lat": 50.9}"#, false),
+            ("note", "hi", true),
+        ],
+    );
+    assert!(is_sentence(&toy, &lark, &plain), "{lark}");
+    assert!(is_sentence(&toy, &lark, &format!("\n\n{plain}")));
+    assert!(is_sentence(&toy, &dsml_lark(&WHOLE), &dsml_call("get", &[])));
+    let lark = dsml_lark(&Rule { parallel: true, triggered: true });
+    let after = plain.strip_prefix(&format!("<{DSML} calls>")).expect("the block opens the call");
+    assert!(is_sentence(&toy, &lark, after), "{lark}");
+    assert!(!is_sentence(&toy, &lark, &plain));
+    assert!(taken(&toy, &lark, &plain).0 < plain.len());
+}
+
+#[test]
+fn a_dsml_argument_has_the_type_its_schema_names() {
+    let toy = toy();
+    let lark = dsml_lark(&WHOLE);
+    let whole = |arguments: &[(&str, &str, bool)]| {
+        is_sentence(&toy, &lark, &dsml_call("get_weather", arguments))
+    };
+    let with = |key: &str, value: &str, is_string: bool| {
+        whole(&[("city", "Köln", true), ("days", "3", false), (key, value, is_string)])
+    };
+    assert!(whole(&[("city", "any text <b>", true), ("days", "3", false)]));
+    assert!(!whole(&[("city", "any text", false), ("days", "3", false)]));
+    assert!(whole(&[("city", "Köln", true), ("days", "14", false)]));
+    assert!(!whole(&[("city", "Köln", true), ("days", "14", true)]));
+    assert!(!whole(&[("city", "Köln", true), ("days", "three", false)]));
+    assert!(with("unit", "fahrenheit", true));
+    assert!(!with("unit", "kelvin", true) && !with("unit", "\"celsius\"", true));
+    assert!(with("where", r#"{"lat": 50.9}"#, false));
+    assert!(!with("where", "north", false));
+    assert!(with("note", "text", true) && with("note", "null", false));
+}
+
+#[test]
+fn dsml_calls_follow_each_other_only_when_several_are_allowed() {
+    let toy = toy();
+    let open = format!("<{DSML} calls>\n");
+    let close = format!("\n</{DSML} calls>");
+    let one = dsml_call("get", &[]);
+    let inner = one.strip_prefix(&open).unwrap().strip_suffix(&close).unwrap();
+    let two = format!("{open}{inner}\n{inner}{close}");
+    let many = dsml_lark(&WHOLE);
+    assert!(is_sentence(&toy, &many, &two));
+    let single = dsml_lark(&Rule { parallel: false, triggered: false });
+    assert!(is_sentence(&toy, &single, &one));
+    let (n, ends) = taken(&toy, &single, &two);
+    assert!(n < two.len() && !ends);
+    assert!(taken(&toy, &many, &format!("{one}\nDone.")).0 < one.len() + 5);
+}
+
+#[test]
+fn a_tool_that_the_dsml_form_cannot_write_is_refused() {
+    let format = dsml_format();
+    let rule = |name: &str, schema: Option<&Json>| {
+        let tools = [Callable { name, parameters: schema }];
+        CallRule { format: &format, tools: &tools, parallel: true, triggered: true }.lark()
+    };
+    assert!(rule("get_weather", None).is_ok());
+    assert!(rule("a\"b", None).is_err());
+    assert!(rule("a\nb", None).is_err());
+    let key = schema(json!({"type": "object", "properties": {"a\"b": {}}}));
+    assert!(rule("f", Some(&key)).is_err());
+    let value = schema(
+        json!({"type": "object", "properties": {"k": {"enum": ["a\n</\u{ff5c}DSML\u{ff5c} parameter>\nb"]}}}),
+    );
+    assert!(rule("f", Some(&value)).is_err());
 }
 
 #[test]

@@ -632,9 +632,33 @@ pub fn preserved_tags(tokenizer: &Tokenizer, format: &ChatFormat) -> Vec<u32> {
             tools.param_close.as_str(),
             tools.call_close.as_str(),
         ]);
+        if let Some(dsml) = &tools.dsml {
+            texts.extend([
+                dsml.calls_open.as_str(),
+                dsml.calls_close.as_str(),
+                dsml.invoke_open.as_str(),
+                dsml.name_close.as_str(),
+                dsml.invoke_gap.as_str(),
+                dsml.invoke_close.as_str(),
+                dsml.param_open.as_str(),
+                dsml.key_close.as_str(),
+                dsml.string_value.as_str(),
+                dsml.json_value.as_str(),
+                dsml.value_open.as_str(),
+                dsml.param_close.as_str(),
+                dsml.between_params.as_str(),
+                dsml.between_calls.as_str(),
+            ]);
+        }
     }
     let mut ids: Vec<u32> = Vec::new();
     for text in texts {
+        if let Some(id) = tokenizer.special_token_id(text)
+            && tokenizer.kind(id) == Some(ares_tokenizer::TokenKind::Control)
+        {
+            ids.push(id);
+            continue;
+        }
         for word in text.split_ascii_whitespace() {
             if let Some(id) = tokenizer.special_token_id(word)
                 && tokenizer.kind(id) == Some(ares_tokenizer::TokenKind::Control)

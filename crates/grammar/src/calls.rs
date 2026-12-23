@@ -3,9 +3,10 @@
 //! A model writes a call as its chat template writes the calls of earlier
 //! turns ([`ToolFormat`]): the name of the tool in a tag, and each argument
 //! between a tag that names it and a tag that closes it, or the name and the
-//! arguments as one JSON object between tags. [`CallRule::lark`]
-//! writes the grammar of such calls for the tools of a request, after the
-//! grammar llama-server builds for the same format:
+//! arguments as one JSON object between tags, or DeepSeek-V4.1's DSML block
+//! of invokes whose arguments say in their tag whether the value is text or
+//! JSON. [`CallRule::lark`] writes the grammar of such calls for the tools of
+//! a request, after the grammar llama-server builds for the same format:
 //!
 //! - the name is one of the tools';
 //! - the arguments are the properties of the tool's schema: the required ones
@@ -23,7 +24,7 @@
 //! - a call may be followed by white space and, when several calls are
 //!   allowed, by another call; then the reply ends.
 
-use ares_api::{Json, ToolFormat};
+use ares_api::{DsmlFormat, Json, ToolFormat};
 
 use crate::schema::with_options;
 use crate::{Error, strings};
@@ -266,10 +267,13 @@ impl CallRule<'_> {
     /// a key that holds what the format ends it with, a string of an `enum`
     /// that holds the tag that closes a value.
     pub fn lark(&self) -> Result<String, Error> {
-        let format = self.format;
         if self.tools.is_empty() {
             return Err(Error::Schema("there is no tool to call".into()));
         }
+        if let Some(dsml) = &self.format.dsml {
+            return self.lark_dsml(dsml);
+        }
+        let format = self.format;
         let mut rules = Vec::new();
         let mut uses_text = false;
         let (mut first, mut next) = (Vec::new(), Vec::new());
@@ -312,6 +316,166 @@ impl CallRule<'_> {
             lark.push('\n');
         }
         Ok(lark)
+    }
+
+    /// The grammar of the DSML form of calls: a block of invokes, each call
+    /// with the type of every argument in its `string` attribute.
+    fn lark_dsml(&self, format: &DsmlFormat) -> Result<String, Error> {
+        let mut rules = Vec::new();
+        let mut uses_text = false;
+        let mut calls = Vec::new();
+        for (index, tool) in self.tools.iter().enumerate() {
+            let name = tool.name;
+            if name.is_empty()
+                || name.contains(&format.name_close)
+                || name.contains(['"', '\\'])
+                || name.chars().any(char::is_control)
+            {
+                return Err(Error::Schema(format!(
+                    "the tool name {name:?} cannot be written in the model's format for calls"
+                )));
+            }
+            let body = self.body_dsml(index, tool, format, &mut rules, &mut uses_text)?;
+            let header = literal(&format!("{}{}{}", format.invoke_open, name, format.name_close));
+            rules.push(format!("c{index}: {header} WS? {body}{}", literal(&format.invoke_close)));
+            calls.push(format!("c{index}"));
+        }
+        let mut lark = String::new();
+        if self.triggered {
+            lark.push_str("start: WS? first");
+        } else {
+            lark.push_str(&format!("start: WS? {} WS? first", literal(&format.calls_open)));
+        }
+        if self.parallel {
+            lark.push_str(" (WS? first)*");
+        }
+        lark.push_str(&format!(" WS? {} WS?\n", literal(&format.calls_close)));
+        lark.push_str(&format!("first: {}\n", calls.join(" | ")));
+        lark.push_str(&format!("WS: {SPACE}\n"));
+        if uses_text {
+            lark.push_str(&format!("text[suffix={}]: /(?s:.*)/\n", literal(&format.param_close)));
+        }
+        for rule in rules {
+            lark.push_str(&rule);
+            lark.push('\n');
+        }
+        Ok(lark)
+    }
+
+    /// The arguments of a DSML call of tool `index` as an expression (empty
+    /// for none, or ending in a blank), with the rules it uses added to
+    /// `rules`. Every argument's rule carries the whitespace after it.
+    fn body_dsml(
+        &self,
+        index: usize,
+        tool: &Callable<'_>,
+        format: &DsmlFormat,
+        rules: &mut Vec<String>,
+        uses_text: &mut bool,
+    ) -> Result<String, Error> {
+        let root = tool.parameters.unwrap_or(&Json::Null);
+        let object = resolve(root, root, 0);
+        let properties =
+            object.and_then(|o| o.get("properties")).and_then(Json::as_object).unwrap_or(&[]);
+        let is_required = |key: &str| {
+            object
+                .and_then(|o| o.get("required"))
+                .and_then(Json::as_array)
+                .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(key)))
+        };
+        let (mut required, mut optional) = (Vec::new(), Vec::new());
+        for (at, (key, schema)) in properties.iter().enumerate() {
+            if key.is_empty()
+                || key.contains(&format.key_close)
+                || key.contains('"')
+                || key.chars().any(char::is_control)
+            {
+                return Err(Error::Schema(format!(
+                    "the argument {key:?} of the tool {:?} cannot be written in the model's \
+                     format for calls",
+                    tool.name
+                )));
+            }
+            let open = literal(&format!("{}{key}{}", format.param_open, format.key_close));
+            let kinds = ValueTypes::of_schema(schema, root);
+            let mut alternatives = Vec::new();
+            if kinds.has_string() {
+                let string_open = literal(&format!("{}{}", format.string_value, format.value_open));
+                let value = if let Some(strings) =
+                    choices(schema, root).filter(|_| kinds.only_string())
+                {
+                    if let Some(bad) = strings.iter().find(|s| s.contains(&format.param_close)) {
+                        return Err(Error::Schema(format!(
+                            "the value {bad:?} of the argument {key:?} of the tool {:?} holds \
+                             the tag that closes a value",
+                            tool.name
+                        )));
+                    }
+                    let closed = |s: &String| literal(&format!("{s}{}", format.param_close));
+                    format!("({})", strings.iter().map(closed).collect::<Vec<_>>().join(" | "))
+                } else if let Some(held) = kinds
+                    .only_string()
+                    .then(|| resolve(schema, root, 0))
+                    .flatten()
+                    .map(strings::rules)
+                    .transpose()?
+                    .flatten()
+                {
+                    let close = &format.param_close;
+                    rules.push(format!(
+                        "s{index}_{at}[suffix={}]: {held} & {}",
+                        literal(close),
+                        strings::before(close)
+                    ));
+                    format!("s{index}_{at}")
+                } else {
+                    *uses_text = true;
+                    "text".to_owned()
+                };
+                alternatives.push(format!("{open} {string_open} {value}"));
+            }
+            if !kinds.only_string() {
+                rules.push(format!("j{index}_{at}: %json {}", embedded(schema, root)?));
+                let json_open = literal(&format!("{}{}", format.json_value, format.value_open));
+                alternatives.push(format!(
+                    "{open} {json_open} j{index}_{at} {}",
+                    literal(&format.param_close)
+                ));
+            }
+            let content = match alternatives.as_slice() {
+                [one] => one.clone(),
+                many => format!("({})", many.join(" | ")),
+            };
+            let rule = format!("p{index}_{at}");
+            rules.push(format!("{rule}: {content} WS?"));
+            if is_required(key) { required.push(rule) } else { optional.push(rule) }
+        }
+
+        let mut body = String::new();
+        match required.len() {
+            0 => {}
+            n if n == 1 || n > MAX_PERMUTED => {
+                body.push_str(&required.join(" "));
+                body.push(' ');
+            }
+            n => {
+                for left in 1u32..(1 << n) {
+                    let alternatives: Vec<String> = (0..n)
+                        .filter(|bit| left >> bit & 1 != 0)
+                        .map(|bit| match left & !(1 << bit) {
+                            0 => required[bit].clone(),
+                            rest => format!("{} r{index}_{rest}", required[bit]),
+                        })
+                        .collect();
+                    rules.push(format!("r{index}_{left}: {}", alternatives.join(" | ")));
+                }
+                body.push_str(&format!("r{index}_{} ", (1u32 << n) - 1));
+            }
+        }
+        if !optional.is_empty() {
+            body.push_str(&format!("({})* ", optional.join(" | ")));
+        }
+        Ok(body)
     }
 
     /// The arguments of tool `index` as an expression (empty for none, or

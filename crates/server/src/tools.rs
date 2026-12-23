@@ -47,6 +47,7 @@
 //! rest of the thinking is then content), and the white space before it
 //! stays in `reasoning_content`.
 
+mod dsml;
 mod recover;
 mod split;
 
@@ -291,8 +292,9 @@ pub(crate) fn apply(
             "tools",
             "tools are not supported with this model: its chat template writes the calls of \
              tools in no form this server reads (it reads calls written as \
-             <function=NAME><parameter=KEY>VALUE</parameter></function> between tags, or as one \
-             JSON object {\"name\": NAME, \"arguments\": {...}} between tags)",
+             <function=NAME><parameter=KEY>VALUE</parameter></function> between tags, as one \
+             JSON object {\"name\": NAME, \"arguments\": {...}} between tags, or in \
+             DeepSeek-V4.1's DSML form)",
         ));
     };
     if thinking.channels && matches!(asked.choice, Choice::Required | Choice::Named(_)) {

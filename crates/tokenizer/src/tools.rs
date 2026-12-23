@@ -31,13 +31,26 @@
 //! </tool_call>
 //! ```
 //!
+//! The third is DeepSeek-V4.1's DSML: a block of calls, each with the name in
+//! a tag, and each argument named with a `string` attribute that tells whether
+//! its value is text or JSON.
+//!
+//! ```text
+//! <|DSML| calls>
+//! <|DSML| invoke name="NAME">
+//! <|DSML| parameter name="KEY" string="true">VALUE</|DSML| parameter>
+//! <|DSML| parameter name="NUMBER" string="false">3</|DSML| parameter>
+//! </|DSML| invoke>
+//! </|DSML| calls>
+//! ```
+//!
 //! The pieces are checked: the calls of the rendered message are written again
 //! from the pieces, and a template whose text is not exactly that has no format
 //! here. Templates that write a call another way (the arguments as a string
 //! of JSON, the name after the arguments, several calls in one array) are
 //! among those.
 
-use ares_api::{ChannelFormat, Json, Tool, ToolCall, ToolFormat};
+use ares_api::{ChannelFormat, DsmlFormat, Json, Tool, ToolCall, ToolFormat};
 
 use crate::chat::{ChatOptions, ChatTemplate, Message};
 
@@ -62,7 +75,9 @@ pub(crate) fn detect(template: &ChatTemplate) -> Option<ToolFormat> {
     // The names stand in the list of tools too, which comes first.
     if let Some(at) = text.find(ANSWER) {
         let calls = &text[at + ANSWER.len()..];
-        return tagged(calls, false).or_else(|| json_object(calls, false));
+        return tagged(calls, false)
+            .or_else(|| json_object(calls, false))
+            .or_else(|| dsml(calls, false));
     }
     // A template that writes no text for an assistant turn that calls tools
     // (Hermes' does not) has no answer to start from: render again without
@@ -71,7 +86,7 @@ pub(crate) fn detect(template: &ChatTemplate) -> Option<ToolFormat> {
     // call is the piece that precedes the calls; what comes before that is
     // the template's own turn start.
     let text = rendered(template, false)?;
-    tagged(&text, true).or_else(|| json_object(&text, true))
+    tagged(&text, true).or_else(|| json_object(&text, true)).or_else(|| dsml(&text, true))
 }
 
 /// What the text before the first call and the text between two calls have
@@ -140,6 +155,7 @@ fn tagged(calls: &str, bare: bool) -> Option<ToolFormat> {
         call_close: call_close.to_owned(),
         before_calls: before_calls.to_owned(),
         between_calls: between_calls.to_owned(),
+        dsml: None,
     };
     let pieces = [
         &format.call_open,
@@ -199,6 +215,7 @@ fn json_object(calls: &str, bare: bool) -> Option<ToolFormat> {
         call_close: call_close.to_owned(),
         before_calls: before_calls.to_owned(),
         between_calls: between_calls.to_owned(),
+        dsml: None,
     };
     let pieces = [&format.call_open, &format.name_close, &format.call_close];
     // The marker that tells a call has begun is a tag: a call that starts with
@@ -216,6 +233,234 @@ fn json_object(calls: &str, bare: bool) -> Option<ToolFormat> {
         text.extend([&format.call_open, *name, &format.name_close, *object, &format.call_close]);
     }
     calls[skip..].starts_with(&text).then_some(format)
+}
+
+/// The DSML form in `calls`: a block of invokes whose arguments carry their
+/// type in an attribute. The pieces are read off the gaps between the probes
+/// of the three calls and checked against the rendering.
+fn dsml(calls: &str, bare: bool) -> Option<ToolFormat> {
+    let mut rest = calls;
+    let mut gaps = Vec::new();
+    for probe in
+        [FIRST, TEXT_KEY, TEXT_VALUE, NUMBER_KEY, NUMBER_VALUE, SECOND, LAST_KEY, LAST_VALUE, THIRD]
+    {
+        let at = rest.find(probe)?;
+        gaps.push(&rest[..at]);
+        rest = &rest[at + probe.len()..];
+    }
+    let tail = rest;
+    let [
+        lead,
+        name_to_key,
+        text_key_to_value,
+        value_to_next_key,
+        number_key_to_value,
+        value_to_second,
+        second_to_key,
+        second_key_to_value,
+        second_value_to_third,
+    ] = gaps[..]
+    else {
+        return None;
+    };
+    if name_to_key != second_to_key
+        || text_key_to_value != second_key_to_value
+        || value_to_second != second_value_to_third
+    {
+        return None;
+    }
+
+    // From the name of a call to the name of its first key: the name's close,
+    // the gap after it, and the opening tag with the quote of the key.
+    let param_open = &name_to_key[name_to_key.rfind('<')?..];
+    let name_prefix = name_to_key.strip_suffix(param_open)?;
+    let name_close_end = name_prefix.trim_end_matches(|c: char| c.is_ascii_whitespace()).len();
+    let name_close = &name_prefix[..name_close_end];
+    let invoke_gap = &name_prefix[name_close_end..];
+
+    // From the end of the first value to the next key: the closing tag of the
+    // argument, the gap between arguments and the next argument's opening tag.
+    let after_param_close = value_to_next_key.strip_suffix(param_open)?;
+    let param_close_end =
+        after_param_close.trim_end_matches(|c: char| c.is_ascii_whitespace()).len();
+    let param_close = &after_param_close[..param_close_end];
+    let between_params = &after_param_close[param_close_end..];
+
+    // The pieces between a key and its value: the closing quote of the key,
+    // the type attribute with its value, and the opening tag with the quote
+    // of the value. The two gaps differ only in the attribute's value.
+    let prefix_len = common_prefix_len(text_key_to_value, number_key_to_value);
+    if prefix_len >= text_key_to_value.len() || prefix_len >= number_key_to_value.len() {
+        return None;
+    }
+    let key_close = &text_key_to_value[..prefix_len];
+    let true_tail = &text_key_to_value[prefix_len..];
+    let false_tail = &number_key_to_value[prefix_len..];
+    let true_quote = true_tail.rfind('"')?;
+    let false_quote = false_tail.rfind('"')?;
+    let value_open = &true_tail[true_quote..];
+    if value_open != &false_tail[false_quote..] {
+        return None;
+    }
+    let string_value = &true_tail[..true_quote];
+    let json_value = &false_tail[..false_quote];
+
+    // From the end of the last value of one call to the name of the second:
+    // the closing tag of the argument, the closing tag of the call, the gap
+    // between calls, and the opening tag with the quote of the name.
+    let after_param = value_to_second.strip_prefix(param_close)?;
+    let invoke_open_at = after_param.rfind('<')?;
+    let invoke_open = &after_param[invoke_open_at..];
+    let before_invoke = &after_param[..invoke_open_at];
+    let before_invoke_end = before_invoke.trim_end_matches(|c: char| c.is_ascii_whitespace()).len();
+    let between_calls = &before_invoke[before_invoke_end..];
+    let before_invoke = &before_invoke[..before_invoke_end];
+    let invoke_close = before_invoke.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if invoke_close.is_empty() {
+        return None;
+    }
+
+    // From the answer to the name of the first call: what the template writes
+    // before the block, the tag that opens it, the gap after it and the
+    // opening tag with the quote of the name.
+    let before_calls_open = lead.strip_suffix(invoke_open)?;
+    let before_calls_end =
+        before_calls_open.trim_end_matches(|c: char| c.is_ascii_whitespace()).len();
+    let calls_gap = &before_calls_open[before_calls_end..];
+    let before_calls_tag = &before_calls_open[..before_calls_end];
+    let calls_open_at = before_calls_tag.rfind('<')?;
+    let calls_open = &before_calls_tag[calls_open_at..];
+    let before_calls = &before_calls_tag[..calls_open_at];
+
+    // After the third call's name: its close, the gaps of an empty call, the
+    // close of the call, the gap after the block and the tag that closes it.
+    let tail = tail.strip_prefix(name_close)?;
+    let tail = tail.strip_prefix(invoke_gap)?;
+    let tail = tail.strip_prefix(invoke_gap)?;
+    let tail = tail.strip_prefix(invoke_close)?;
+    let before_close_end =
+        tail.len() - tail.trim_start_matches(|c: char| c.is_ascii_whitespace()).len();
+    let before_calls_close = &tail[..before_close_end];
+    let calls_close_rest = &tail[before_close_end..];
+    let calls_close_end = calls_close_rest.find('>')? + 1;
+    let calls_close = &calls_close_rest[..calls_close_end];
+    if !calls_close.starts_with('<') {
+        return None;
+    }
+
+    let mut before_calls = before_calls;
+    let mut skip = 0;
+    if bare {
+        let white = before_calls.len()
+            - before_calls.trim_end_matches(|c: char| c.is_ascii_whitespace()).len();
+        skip = before_calls.len() - white;
+        before_calls = &before_calls[skip..];
+    }
+
+    let pieces = [
+        calls_open,
+        invoke_open,
+        name_close,
+        param_open,
+        key_close,
+        string_value,
+        json_value,
+        value_open,
+        param_close,
+        invoke_close,
+        calls_close,
+    ];
+    if pieces.iter().any(|piece| piece.is_empty())
+        || string_value == json_value
+        || !invoke_open.starts_with('<')
+        || !param_open.starts_with('<')
+        || !value_open.contains('>')
+        || !name_close.contains('>')
+    {
+        return None;
+    }
+
+    let dsml = DsmlFormat {
+        before_calls: before_calls.to_owned(),
+        calls_open: calls_open.to_owned(),
+        calls_gap: calls_gap.to_owned(),
+        between_calls: between_calls.to_owned(),
+        before_calls_close: before_calls_close.to_owned(),
+        calls_close: calls_close.to_owned(),
+        invoke_open: invoke_open.to_owned(),
+        name_close: name_close.to_owned(),
+        invoke_gap: invoke_gap.to_owned(),
+        invoke_close: invoke_close.to_owned(),
+        param_open: param_open.to_owned(),
+        key_close: key_close.to_owned(),
+        string_value: string_value.to_owned(),
+        json_value: json_value.to_owned(),
+        value_open: value_open.to_owned(),
+        param_close: param_close.to_owned(),
+        between_params: between_params.to_owned(),
+    };
+    let legacy = ToolFormat {
+        call_open: format!("{}{}{}", dsml.calls_open, dsml.calls_gap, dsml.invoke_open),
+        name_close: format!("{}{}", dsml.name_close, dsml.invoke_gap),
+        param_open: dsml.param_open.clone(),
+        key_close: format!("{}{}{}", dsml.key_close, dsml.string_value, dsml.value_open),
+        param_close: format!("{}{}", dsml.param_close, dsml.between_params),
+        call_close: format!("{}{}{}", dsml.invoke_close, dsml.before_calls_close, dsml.calls_close),
+        before_calls: dsml.before_calls.clone(),
+        between_calls: dsml.between_calls.clone(),
+        dsml: Some(dsml),
+    };
+    calls[skip..].starts_with(&written_dsml(legacy.dsml.as_ref()?)).then_some(legacy)
+}
+
+/// One argument of a DSML probe call: its key, its value and whether the
+/// value is text.
+type DsmlProbeArgument<'a> = (&'a str, &'a str, bool);
+
+/// One probe call of the DSML form: its name and its arguments.
+type DsmlProbeCall<'a> = (&'a str, &'a [DsmlProbeArgument<'a>]);
+
+/// The calls of the probe message as the pieces of the DSML form write them.
+fn written_dsml(format: &DsmlFormat) -> String {
+    let mut text = format.before_calls.clone();
+    text.push_str(&format.calls_open);
+    text.push_str(&format.calls_gap);
+    let calls: [DsmlProbeCall<'_>; 3] = [
+        (FIRST, &[(TEXT_KEY, TEXT_VALUE, true), (NUMBER_KEY, NUMBER_VALUE, false)]),
+        (SECOND, &[(LAST_KEY, LAST_VALUE, true)]),
+        (THIRD, &[]),
+    ];
+    for (index, (name, arguments)) in calls.iter().enumerate() {
+        if index > 0 {
+            text.push_str(&format.between_calls);
+        }
+        text.push_str(&format.invoke_open);
+        text.push_str(name);
+        text.push_str(&format.name_close);
+        text.push_str(&format.invoke_gap);
+        for (argument, (key, value, is_string)) in arguments.iter().enumerate() {
+            if argument > 0 {
+                text.push_str(&format.between_params);
+            }
+            text.push_str(&format.param_open);
+            text.push_str(key);
+            text.push_str(&format.key_close);
+            text.push_str(if *is_string { &format.string_value } else { &format.json_value });
+            text.push_str(&format.value_open);
+            text.push_str(value);
+            text.push_str(&format.param_close);
+        }
+        text.push_str(&format.invoke_gap);
+        text.push_str(&format.invoke_close);
+    }
+    text.push_str(&format.before_calls_close);
+    text.push_str(&format.calls_close);
+    text
+}
+
+/// The byte length of the common prefix of `a` and `b`.
+fn common_prefix_len(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).map(|(c, _)| c.len_utf8()).sum()
 }
 
 /// The call body of a template whose replies are channels: each tool call
@@ -259,6 +504,7 @@ fn channel_format(template: &ChatTemplate, channels: &ChannelFormat) -> Option<T
         call_close: call_close.to_owned(),
         before_calls: String::new(),
         between_calls: String::new(),
+        dsml: None,
     };
     let pieces = [
         &format.call_open,
@@ -430,7 +676,8 @@ mod tests {
                 call_close: "</function>\n</tool_call>".into(),
                 before_calls: "\n\n".into(),
                 between_calls: "\n".into(),
-            }
+                dsml: None,
+            },
         );
         assert_eq!(format.trigger(), "<tool_call>");
     }
@@ -471,13 +718,75 @@ mod tests {
                 call_close: "}\n</tool_call>".into(),
                 before_calls: "\n".into(),
                 between_calls: "\n".into(),
-            }
+                dsml: None,
+            },
         );
         assert!(format.json_arguments());
         assert_eq!(format.trigger(), "<tool_call>");
         assert_eq!(format.after_trigger(), "\n{\"name\": \"");
         // The tagged form is not.
         assert!(!detect(&template(TAGGED)).expect("a format").json_arguments());
+    }
+
+    /// The DSML form of DeepSeek-V4.1: a block of calls with typed arguments.
+    const DSML_TEMPLATE: &str = "{%- for m in messages -%}\
+        {%- if m.role == 'assistant' -%}{{- m.content -}}\
+        {%- for tc in m.tool_calls -%}\
+        {%- set fn = tc.function -%}\
+        {%- if loop.first -%}{{- '\\n\\n<\u{ff5c}DSML\u{ff5c} calls>\\n' -}}{%- endif -%}\
+        {%- if not loop.first -%}{{- '\\n' -}}{%- endif -%}\
+        {{- '<\u{ff5c}DSML\u{ff5c} invoke name=\"' + fn.name + '\">\\n' -}}\
+        {%- for k, v in fn.arguments|items -%}\
+        {%- if not loop.first -%}{{- '\\n' -}}{%- endif -%}\
+        {{- '<\u{ff5c}DSML\u{ff5c} parameter name=\"' + k + '\" string=\"' + ('true' if v is string else 'false') + '\">' + (v if v is string else v|tojson) + '</\u{ff5c}DSML\u{ff5c} parameter>' -}}\
+        {%- endfor -%}\
+        {{- '\\n</\u{ff5c}DSML\u{ff5c} invoke>' -}}\
+        {%- endfor -%}\
+        {{- '\\n</\u{ff5c}DSML\u{ff5c} calls>' -}}\
+        {%- endif -%}\
+        {%- endfor -%}";
+
+    #[test]
+    fn the_dsml_tags_of_a_call_are_read_off_the_template() {
+        let format = detect(&template(DSML_TEMPLATE)).expect("a DSML format");
+        assert_eq!(format.trigger(), "<\u{ff5c}DSML\u{ff5c} calls>");
+        assert_eq!(format.after_trigger(), "\n<\u{ff5c}DSML\u{ff5c} invoke name=\"");
+        let dsml = format.dsml.clone().expect("the DSML pieces");
+        assert_eq!(dsml.before_calls, "\n\n");
+        assert_eq!(dsml.calls_open, "<\u{ff5c}DSML\u{ff5c} calls>");
+        assert_eq!(dsml.calls_gap, "\n");
+        assert_eq!(dsml.between_calls, "\n");
+        assert_eq!(dsml.before_calls_close, "\n");
+        assert_eq!(dsml.calls_close, "</\u{ff5c}DSML\u{ff5c} calls>");
+        assert_eq!(dsml.invoke_open, "<\u{ff5c}DSML\u{ff5c} invoke name=\"");
+        assert_eq!(dsml.name_close, "\">");
+        assert_eq!(dsml.invoke_gap, "\n");
+        assert_eq!(dsml.invoke_close, "</\u{ff5c}DSML\u{ff5c} invoke>");
+        assert_eq!(dsml.param_open, "<\u{ff5c}DSML\u{ff5c} parameter name=\"");
+        assert_eq!(dsml.key_close, "\" string=\"");
+        assert_eq!((dsml.string_value.as_str(), dsml.json_value.as_str()), ("true", "false"));
+        assert_eq!(dsml.value_open, "\">");
+        assert_eq!(dsml.param_close, "</\u{ff5c}DSML\u{ff5c} parameter>");
+        assert_eq!(dsml.between_params, "\n");
+        assert!(!format.json_arguments());
+
+        // Another template spelling the block and the tags differently is read
+        // the same way.
+        let other = DSML_TEMPLATE.replace(" calls>", "function_calls>");
+        let format = detect(&template(&other)).expect("the other DSML format");
+        let dsml = format.dsml.expect("the DSML pieces");
+        assert_eq!(dsml.calls_open, "<\u{ff5c}DSML\u{ff5c}function_calls>");
+        assert_eq!(dsml.calls_close, "</\u{ff5c}DSML\u{ff5c}function_calls>");
+
+        // A template without the type attribute, or with the block missing, is
+        // no form this knows.
+        let untyped = DSML_TEMPLATE
+            .replace("'\" string=\"' + ('true' if v is string else 'false') + '\">'", "'\">'");
+        assert_eq!(detect(&template(&untyped)), None);
+        let no_block = DSML_TEMPLATE
+            .replace("{{- '\\n\\n<\u{ff5c}DSML\u{ff5c} calls>\\n' -}}", "")
+            .replace("{{- '\\n</\u{ff5c}DSML\u{ff5c} calls>' -}}", "");
+        assert_eq!(detect(&template(&no_block)), None);
     }
 
     /// A template that frames replies in named channels and writes each tool
@@ -519,7 +828,8 @@ mod tests {
                 call_close: "</atem:invoke>\n</atem:function_calls>".into(),
                 before_calls: String::new(),
                 between_calls: String::new(),
-            }
+                dsml: None,
+            },
         );
         assert_eq!(format.trigger(), "<atem:function_calls>");
         let thinking = template.thinking_format().expect("channel thinking");

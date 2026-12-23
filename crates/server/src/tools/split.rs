@@ -38,6 +38,7 @@ use std::collections::HashMap;
 use ares_api::{Json, ToolFormat};
 use ares_grammar::calls::ValueTypes;
 
+use super::dsml::DsmlSplitter;
 use super::recover::{Drift, JsonDrift, Opening};
 use crate::sorter::{is_space, partial_suffix};
 
@@ -101,6 +102,8 @@ pub(crate) struct CallSplitter {
     /// Whether text other than white space and the code fence came before
     /// the object held as a call of the JSON form: then it is not read as one.
     led: bool,
+    /// The splitter of the DSML form, when the model writes calls in it.
+    dsml: Option<DsmlSplitter>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +157,8 @@ impl CallSplitter {
         parallel: bool,
         id: String,
     ) -> Self {
+        let dsml =
+            format.dsml.clone().map(|format| DsmlSplitter::new(format, parallel, id.clone()));
         Self {
             drift: Drift::of(&format),
             json_drift: JsonDrift::of(&format),
@@ -174,13 +179,18 @@ impl CallSplitter {
             json_off: false,
             spoke: false,
             led: false,
+            dsml,
         }
     }
 
     /// The same splitter for another reply, whose calls have ids that start
     /// with `id`.
     pub fn with_id(&self, id: String) -> Self {
-        Self { id, ..self.clone() }
+        let mut next = Self { id: id.clone(), ..self.clone() };
+        if let Some(dsml) = &self.dsml {
+            next.dsml = Some(dsml.with_id(id));
+        }
+        next
     }
 
     /// The marker that opens a call.
@@ -193,11 +203,14 @@ impl CallSplitter {
     /// request does not offer, a drifted call that failed its schema, and a
     /// call the end of the reply cut.
     pub fn unread(&self) -> usize {
-        self.unread
+        self.dsml.as_ref().map_or(self.unread, DsmlSplitter::unread)
     }
 
     /// Takes the next piece of the answer.
     pub fn push(&mut self, text: &str) -> Vec<Part> {
+        if let Some(dsml) = &mut self.dsml {
+            return dsml.push(text);
+        }
         self.buffer.push_str(text);
         self.sort()
     }
@@ -205,6 +218,9 @@ impl CallSplitter {
     /// Takes the end of the answer: what was held back is sorted as it is. A
     /// call that the end cuts stays as far as it came.
     pub fn finish(&mut self) -> Vec<Part> {
+        if let Some(dsml) = &mut self.dsml {
+            return dsml.finish();
+        }
         self.finished = true;
         let parts = self.sort();
         if !matches!(self.state, State::Text | State::ObjectEnd) {
