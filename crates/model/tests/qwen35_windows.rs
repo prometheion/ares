@@ -483,7 +483,7 @@ fn a_step_that_touches_one_tile_more_than_the_ring_has_pages_reads_what_the_page
     let mut ring = Harness::open(device, &ring_shape, &w.tensors(), &opts, 2, cells).unwrap();
     let mut pages = Harness::open(device, &pages_shape, &w.tensors(), &opts, 2, cells).unwrap();
     assert!(ring.part().ringed_layers() > 0 && pages.part().ringed_layers() == 0);
-    assert_eq!(ring.part().ring_pages(), 5);
+    assert_eq!(ring.part().ring_entries(), (5, 0));
     // Two sequences run steps of 128 rows after a first step of 1 or of 127 rows: their steps
     // begin one cell past a tile boundary (at 1, 129, ..., 513, 641, ...) or one cell before
     // one (at 127, 255, ...). The ring wraps from 640. Both end with rows alone.
@@ -542,7 +542,7 @@ fn a_checkpoint_of_a_wrapped_ring_replays_into_another_slot() {
     let mut h =
         Harness::open_with_checkpoints(device, &shape, &w.tensors(), &opts, 2, cells, 2, 64 << 20)
             .unwrap();
-    assert_eq!(h.part().ring_pages(), 5, "640 cells: the ring wraps from position 640");
+    assert_eq!(h.part().ring_entries(), (5, 0), "640 cells: the ring wraps from position 640");
     assert!(h.part().checkpoint_bytes() > 0, "a checkpoint holds the rings");
     let run = |h: &mut Harness, slot: u32, from: usize, to: usize, replay: bool| -> Vec<Vec<u32>> {
         let mut out = Vec::new();

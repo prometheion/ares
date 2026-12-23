@@ -361,7 +361,7 @@ fn pipeline_on_one_device<D: ares_gpu::GpuDevice>(device: &D, run: &Run) {
     )
     .unwrap();
     assert!(harness.part().ringed_layers() > 0, "the sliding layers keep a ring");
-    assert_eq!(harness.part().ring_pages(), 3);
+    assert_eq!(harness.part().ring_entries(), (3, 0));
     let mut worst = 0.0f64;
     for &(first, rows) in &run.steps {
         let seg =

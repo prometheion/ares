@@ -18,7 +18,8 @@
 //! **A replay** appends nothing to the shared pages: its rows read the cells
 //! that are cached already and only advance the recurrent state. The
 //! sliding-window rings are written by replay rows like any other rows, so a
-//! resumed prefix rebuilds them.
+//! resumed prefix rebuilds them. A save settles them first (`blocks/rings.rs`),
+//! so that the entries of a checkpoint are those of its position.
 
 use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu, StateFormat};
 use ares_runtime::{DeviceTransfer, ModelError, RecordView, TransferKind};
@@ -85,10 +86,8 @@ pub(crate) fn declared(c: &Shape, placement: &Placement, index: usize, opts: &Op
         .enumerate()
         .filter_map(|(layer, slice)| {
             let slice = slice.as_ref()?;
-            (c.is_attention(layer)
-                && !slice.heads.is_empty()
-                && !c.ringed(layer, opts.kv, opts.max_rows))
-            .then(|| geometry(c, opts.kv, slice.heads.len() as u32))
+            (c.is_attention(layer) && !slice.heads.is_empty() && !c.ringed(layer, opts.max_rows))
+                .then(|| geometry(c, opts.kv, slice.heads.len() as u32))
         })
         .collect();
     let mut groups = vec![GroupDecl { formats: opts.kv, layers: attention }];
@@ -148,6 +147,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         place: u32,
     ) -> Result<(), ModelError> {
         self.state.check(slot)?;
+        // The rings are saved as they are at the sequence's position.
+        let status = self.at(self.s.status);
+        if let (Some(rings), Some(pool)) = (&mut self.ring_kv, &self.ring_pool) {
+            rings.settle_rings(self.attention.as_ref(), stream, pool.ptr(), status)?;
+        }
         self.places.save(stream, &self.checkpoint, slot, place, &[])
     }
 
@@ -159,6 +163,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         place: u32,
     ) -> Result<(), ModelError> {
         self.state.check(slot)?;
+        if let Some(rings) = &mut self.ring_kv {
+            rings.restored_ring(slot);
+        }
         self.places.restore(stream, &self.checkpoint, slot, place, &mut [])
     }
 

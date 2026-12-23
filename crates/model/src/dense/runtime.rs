@@ -88,10 +88,10 @@ pub struct PartReport {
     /// The part of [`PartReport::state_bytes_per_slot`] in sliding-window rings.
     pub ring_bytes_per_slot: u64,
     /// Attention layers with a sliding window on this device, those of them in a ring, and
-    /// the pages of one sequence's ring.
+    /// the entries of one sequence's ring in a layer ([`Part::ring_entries`]).
     pub sliding_layers: usize,
     pub ringed_layers: usize,
-    pub ring_pages: u32,
+    pub ring_entries: (u32, u32),
     /// One checkpoint of this device's share: the recurrent state of a
     /// sequence and, where the MTP block is, its carry row.
     pub checkpoint_bytes: u64,
@@ -670,7 +670,7 @@ impl<A: DenseArchitecture> Dense<A> {
             ring_bytes_per_slot: part.ring_bytes_per_slot(),
             sliding_layers: part.sliding_layers(),
             ringed_layers: part.ringed_layers(),
-            ring_pages: part.ring_pages(),
+            ring_entries: part.ring_entries(),
             checkpoint_bytes: part.checkpoint_bytes(),
             scratch_bytes: part.scratch_bytes(),
             kept_bytes: part.kept_bytes(),

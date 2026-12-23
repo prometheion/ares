@@ -429,8 +429,7 @@ impl<A: DenseArchitecture> Placed for DensePlaced<'_, A> {
         budget: &Budget,
     ) -> Result<Loaded, LoadError> {
         let (context, pages) = (self.context, self.pages);
-        let kv = self.options.kv.unwrap_or(Options::default().kv);
-        log_taken(model, &self.held, &self.footprint, self.parallel, pages, kv)?;
+        log_taken(model, &self.held, &self.footprint, self.parallel, pages)?;
         match self.near.pages {
             Some(first) => tracing::info!(
                 "context: {context} tokens of sequence state: the recurrent state and the \
@@ -1540,7 +1539,6 @@ fn log_taken<A: DenseArchitecture>(
     footprint: &[Footprint],
     parallel: u32,
     pages: u32,
-    kv: (CacheFormat, CacheFormat),
 ) -> Result<(), LoadError> {
     for ((h, report), f) in held.iter().zip(model.reports()).zip(footprint) {
         let state = report.state_bytes_per_slot * u64::from(parallel);
@@ -1641,10 +1639,9 @@ fn log_taken<A: DenseArchitecture>(
                 rings_line(&Rings {
                     sliding_layers: report.sliding_layers,
                     ringed_layers: report.ringed_layers,
-                    ring_pages: report.ring_pages,
+                    ring_entries: report.ring_entries,
                     ring_bytes_per_sequence: report.ring_bytes_per_slot,
                     parallel,
-                    kv,
                     kv_bytes,
                     pages,
                 })
@@ -1680,10 +1677,9 @@ fn log_taken<A: DenseArchitecture>(
 struct Rings {
     sliding_layers: usize,
     ringed_layers: usize,
-    ring_pages: u32,
+    ring_entries: (u32, u32),
     ring_bytes_per_sequence: u64,
     parallel: u32,
-    kv: (CacheFormat, CacheFormat),
     /// The K and V pages of every attention layer of the device, sliding or not.
     kv_bytes: u64,
     pages: u32,
@@ -1693,36 +1689,29 @@ struct Rings {
 /// and what the sliding layers keep instead.
 fn rings_line(r: &Rings) -> String {
     if r.ringed_layers > 0 {
+        let (pages, exact) = r.ring_entries;
+        let exact = match exact {
+            0 => String::new(),
+            tiles => format!(" with {tiles} more tiles kept exact"),
+        };
         return format!(
-            "{} of {} sliding-window layers keep their K and V in {}-page per-sequence rings \
-             ({} per sequence, {} for {} sequences)",
+            "{} of {} sliding-window layers keep their K and V in {pages}-page per-sequence \
+             rings{exact} ({} per sequence, {} for {} sequences)",
             r.ringed_layers,
             r.sliding_layers,
-            r.ring_pages,
             Bytes(r.ring_bytes_per_sequence),
             Bytes(r.ring_bytes_per_sequence * u64::from(r.parallel)),
             r.parallel,
         );
     }
-    let instead = format!(
-        "the {} sliding layers keep full-context pages instead (the K and V of all layers take \
-         {} in all, up to {} pages)",
+    format!(
+        "sliding-window rings are off: the context is no larger than a ring would be; the {} \
+         sliding layers keep full-context pages instead (the K and V of all layers take {} in \
+         all, up to {} pages)",
         r.sliding_layers,
         Bytes(r.kv_bytes),
         r.pages,
-    );
-    if r.kv.0.has_mean() || r.kv.1.has_mean() {
-        format!(
-            "sliding-window rings are off with K and V as {:?}/{:?}: a format with a tile mean \
-             keeps exact entries, which a ring does not hold; {instead}, and while the newest \
-             tiles are exact a prompt row past its window becomes a sparse item of its own",
-            r.kv.0, r.kv.1,
-        )
-    } else {
-        format!(
-            "sliding-window rings are off: the context is no larger than a ring would be; {instead}"
-        )
-    }
+    )
 }
 
 /// Where the token embedding of a device lies, for the report at start.
@@ -1752,14 +1741,13 @@ mod tests {
     use super::super::devices::Elsewhere;
     use super::*;
 
-    fn rings(ringed: usize, kv: (CacheFormat, CacheFormat)) -> Rings {
+    fn rings(ringed: usize, ring_entries: (u32, u32)) -> Rings {
         Rings {
             sliding_layers: 39,
             ringed_layers: ringed,
-            ring_pages: 20,
+            ring_entries,
             ring_bytes_per_sequence: 50 << 20,
             parallel: 2,
-            kv,
             kv_bytes: 3 << 30,
             pages: 1000,
         }
@@ -1794,27 +1782,23 @@ mod tests {
 
     #[test]
     fn the_ring_line_says_per_sequence_and_for_all_of_them() {
-        let q8 = (CacheFormat::Q8, CacheFormat::Q8);
-        let line = rings_line(&rings(39, q8));
+        let line = rings_line(&rings(39, (20, 0)));
         assert!(line.contains("39 of 39 sliding-window layers"), "{line}");
         assert!(line.contains("20-page per-sequence rings"), "{line}");
-        assert!(line.contains("(50.0 MiB per sequence, 100.0 MiB for 2 sequences)"), "{line}");
+        assert!(
+            line.contains("rings (50.0 MiB per sequence, 100.0 MiB for 2 sequences)"),
+            "{line}"
+        );
+        // A format with a tile mean keeps the first and the newest tiles exact.
+        let line = rings_line(&rings(39, (16, 3)));
+        assert!(line.contains("16-page per-sequence rings with 3 more tiles kept exact"), "{line}");
     }
 
     #[test]
     fn the_ring_line_names_why_the_rings_are_off() {
-        // A format with a tile mean keeps exact entries.
-        let q4 = (CacheFormat::Q4, CacheFormat::Q4);
-        let line = rings_line(&rings(0, q4));
-        assert!(line.contains("rings are off with K and V as Q4/Q4"), "{line}");
-        assert!(line.contains("tile mean"), "{line}");
-        assert!(line.contains("the K and V of all layers take"), "{line}");
-        assert!(line.contains("sparse item of its own"), "{line}");
-        // A format without one, where the context is no larger than a ring: not the format.
-        let q8 = (CacheFormat::Q8, CacheFormat::Q8);
-        let line = rings_line(&rings(0, q8));
+        let line = rings_line(&rings(0, (0, 0)));
         assert!(line.contains("the context is no larger than a ring would be"), "{line}");
-        assert!(!line.contains("tile mean") && !line.contains("sparse item"), "{line}");
+        assert!(line.contains("the K and V of all layers take"), "{line}");
         assert!(line.contains("the 39 sliding layers keep full-context pages"), "{line}");
     }
 

@@ -13,6 +13,8 @@
 
 use ares_gpu::{CacheFormat, ENTRY_CELLS, OutputGate};
 
+use crate::blocks::rings::{self, RingShape};
+
 /// Rotary position embedding of the attention layers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rope {
@@ -273,49 +275,36 @@ impl Shape {
             .any(|l| self.is_attention(l) && self.rotates(l) && self.window(l).is_none())
     }
 
-    /// Whether layer `layer` can keep its K and V in a per-sequence ring of
-    /// `window` cells rather than in the full-context pages: a sliding layer
-    /// whose formats have no exact entries and whose attention has no indexer.
-    pub(crate) fn ring_layer(&self, layer: usize, formats: (CacheFormat, CacheFormat)) -> bool {
-        self.window(layer).is_some()
-            && !formats.0.has_mean()
-            && !formats.1.has_mean()
-            && self.indexer(layer).is_none()
+    /// Whether layer `layer` can keep its K and V in a per-sequence ring rather than in the
+    /// full-context pages: a sliding layer whose attention has no indexer.
+    fn ring_layer(&self, layer: usize) -> bool {
+        self.window(layer).is_some() && self.indexer(layer).is_none()
     }
 
-    /// The pages of one sequence's ring for the sliding layers: the window's tiles plus the
-    /// tiles a step of `max_rows` rows can span. A step writes the cells of all its rows before
-    /// any row reads, and its first row reads back to `window - 1` cells before itself, so the
-    /// step's live span is `window + max_rows - 1` cells. The cell of position `p` is
-    /// `p % (128 * pages)`, so a step overwrites a cell a row of it still reads only when the
-    /// span is longer than the ring; `ceil(window / 128) + ceil(max_rows / 128)` pages hold
-    /// `window + max_rows` cells. A tile is only the unit of the page table here: a ring layer's
-    /// formats have no tile mean, so a page holds nothing but its cells and a step that begins
-    /// and ends partway into tiles needs no page beyond that. 0 when the model has no ring layer
-    /// or a full context is no larger.
-    pub(crate) fn ring_pages(&self, formats: (CacheFormat, CacheFormat), max_rows: u32) -> u32 {
-        let has_ring = (0..self.n_layer()).any(|layer| self.ring_layer(layer, formats));
-        if !has_ring {
-            return 0;
-        }
-        let Some(window) = self.windows.iter().flatten().copied().max() else { return 0 };
-        let cells = ENTRY_CELLS as usize;
-        let window_pages = window.div_ceil(cells) as u32;
-        let step_pages = max_rows.max(1).div_ceil(ENTRY_CELLS);
-        let pages = window_pages + step_pages;
-        let context_pages = (self.n_ctx as u64).div_ceil(u64::from(ENTRY_CELLS)) as u32;
-        if pages < context_pages { pages } else { 0 }
+    /// The widest window of the layers that keep a ring with steps of up to `max_rows` rows.
+    /// `None` when the model has no such layer, or when the context has no more tiles than the
+    /// window and a step.
+    fn ring_window(&self, max_rows: u32) -> Option<u32> {
+        let layers = (0..self.n_layer()).filter(|&layer| self.ring_layer(layer));
+        let window = layers.filter_map(|layer| self.window(layer)).max()? as u32;
+        let context = (self.n_ctx as u64).div_ceil(u64::from(ENTRY_CELLS));
+        (u64::from(rings::span_tiles(window, max_rows)) < context).then_some(window)
     }
 
-    /// Whether layer `layer` uses a per-sequence ring under `formats` and
-    /// `max_rows`.
-    pub(crate) fn ringed(
+    /// The rings of the sliding layers with steps of up to `max_rows` rows, where they have
+    /// some. The `formats` of K and V decide the entries of a ring, not whether there is one.
+    pub(crate) fn rings(
         &self,
-        layer: usize,
         formats: (CacheFormat, CacheFormat),
         max_rows: u32,
-    ) -> bool {
-        self.ring_layer(layer, formats) && self.ring_pages(formats, max_rows) > 0
+    ) -> Option<RingShape> {
+        Some(RingShape::new(self.ring_window(max_rows)?, formats, max_rows))
+    }
+
+    /// Whether layer `layer` keeps its K and V in a per-sequence ring with steps of up to
+    /// `max_rows` rows.
+    pub(crate) fn ringed(&self, layer: usize, max_rows: u32) -> bool {
+        self.ring_layer(layer) && self.ring_window(max_rows).is_some()
     }
 
     /// The width of the query, key and value rows of an attention layer:
@@ -371,20 +360,21 @@ mod tests {
         }
     }
 
+    /// The sliding layers have a ring with every format of K and V, and none in a context no
+    /// larger than the window and a step.
     #[test]
-    fn sliding_layers_have_a_ring_of_the_window_and_a_steps_tiles() {
-        let q8 = (CacheFormat::Q8, CacheFormat::Q8);
-        let q4 = (CacheFormat::Q4, CacheFormat::Q4);
-        let shape = sliding_shape(1 << 20);
-        assert_eq!(shape.ring_pages(q8, 512), 20, "16 window tiles and 4 step tiles");
-        assert!(shape.ringed(0, q8, 512));
-        assert!(shape.ringed(2, q8, 512));
-        assert!(!shape.ringed(3, q8, 512), "a global layer stays in the pages");
-        // A tile mean keeps exact entries, which a ring does not hold yet.
-        assert_eq!(shape.ring_pages(q4, 512), 0);
-        assert!(!shape.ringed(0, q4, 512));
-        // A context no larger than the ring keeps the pages.
-        assert_eq!(sliding_shape(2048).ring_pages(q8, 512), 0);
+    fn the_sliding_layers_have_a_ring_with_every_format() {
+        use CacheFormat::{F16, Q4, Q5, Q6, Q7, Q8};
+        let (shape, small) = (sliding_shape(1 << 20), sliding_shape(20 * 128));
+        for format in [F16, Q8, Q7, Q6, Q5, Q4] {
+            assert!(shape.rings((format, format), 512).is_some(), "{format:?}");
+            // 16 window tiles and 4 step tiles.
+            assert!(small.rings((format, format), 512).is_none());
+            assert!(small.rings((format, format), 384).is_some());
+        }
+        assert!(shape.ringed(0, 512) && shape.ringed(2, 512));
+        assert!(!shape.ringed(3, 512), "a global layer stays in the pages");
+        assert!(!small.ringed(0, 512));
     }
 
     /// A model whose rotated layers are all windowed (Muse Glimmer's layout: the global
@@ -410,7 +400,7 @@ mod tests {
             for max_rows in [1u32, 16, 127, 128, 129, 512, 1024] {
                 let mut shape = sliding_shape(1 << 20);
                 shape.windows = vec![Some(window); 4];
-                let pages = u64::from(shape.ring_pages(q8, max_rows));
+                let pages = u64::from(shape.rings(q8, max_rows).unwrap().converted());
                 let span = window as u64 + u64::from(max_rows) - 1;
                 assert!(128 * pages >= span, "window {window}, {max_rows} rows: {pages} pages");
                 assert_eq!(
