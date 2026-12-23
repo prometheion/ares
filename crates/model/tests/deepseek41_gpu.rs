@@ -119,11 +119,19 @@ impl Spec {
     }
 }
 
+/// Independent pseudorandom values in [-0.06, 0.06] from SplitMix64. A plain
+/// 64-bit LCG on `i` and `seed` gives successive samples of one arithmetic
+/// progression; in the wide matrices (`attn_output_a` is 256 by 4096) that
+/// leaves them strongly correlated and low rank, so the reference's fp8/fp4
+/// discontinuities amplify the unavoidable q8 cache rounding past 0.1.
 fn values(count: usize, seed: u64) -> Vec<f32> {
     (0..count)
         .map(|i| {
-            let x = (i as u64).wrapping_mul(6364136223846793005).wrapping_add(seed);
-            let top = ((x >> 33) as u32) % 2001;
+            let mut z = seed.wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let top = ((z >> 32) as u32) % 2001;
             (top as f32 - 1000.0) / 1000.0 * 0.06
         })
         .collect()

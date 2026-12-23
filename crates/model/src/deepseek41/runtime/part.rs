@@ -1225,8 +1225,9 @@ impl<B: MixtureGpu> Part<B> {
             )?;
         }
         if let Some(ordinal) = meta.wanted {
-            let logits =
-                self.at(self.frame.logits).offset(u64::from(ordinal) * u64::from(n as u32) * 4);
+            let logits = self
+                .at(self.frame.logits)
+                .offset(u64::from(ordinal) * u64::from(self.config.n_vocab as u32) * 4);
             self.matvec(step, &self.layout.output, final_x, logits)?;
         }
         Ok(())

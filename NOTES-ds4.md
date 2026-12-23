@@ -278,3 +278,11 @@ claves en `/tmp/ds4-mapping-report.md`.
 - Test GPU sintético `prefill_and_decode_match_the_reference` se ejecuta en la
   2080 Ti pero falla: logits rel L2 1.2724 (umbral 0.1). Pendiente depurar el
   forward del runtime mínimo contra la referencia.
+
+
+## Fase 4: runtime sintético GPU corregido (2026-12-23)
+
+- Corregido offset de logits por fila (`n_embd` -> `n_vocab`) y generador
+  sintético SplitMix64. `deepseek41_gpu` pasa 3/3 con `ARES_TEST_CUDA=1`:
+  picks iguales a la referencia en prefill/decode; rel_l2 máximo 0.0676
+  (umbral 0.1). Tests unitarios 42 + 6 de referencia CPU.
