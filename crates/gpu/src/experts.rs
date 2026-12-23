@@ -50,6 +50,23 @@ pub trait ExpertKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n_rows: u32,
         token: u32,
     ) -> Result<()>;
+    /// As `ares_cuda::ExpertKernels::route_sqrt_softplus`: the DeepSeek-V4.1
+    /// router with `sqrt(softplus(logit))` scores, f32 bias, top-k and weights
+    /// scaled by `route_scale`; Vulkan refuses it by name.
+    unsafe fn route_sqrt_softplus(
+        &self,
+        stream: &B::Stream,
+        shape: &ExpertShape,
+        router: DevicePtr,
+        act: DevicePtr,
+        logits: DevicePtr,
+        bias: DevicePtr,
+        slot_table: DevicePtr,
+        record: DevicePtr,
+        n_rows: u32,
+        token: u32,
+        route_scale: f32,
+    ) -> Result<()>;
     unsafe fn route_pruned(
         &self,
         stream: &B::Stream,
@@ -152,6 +169,26 @@ pub trait ExpertKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n_rows: u32,
         groups: Option<u32>,
     ) -> Result<()>;
+    /// As `ares_cuda::ExpertKernels::experts_clamped`: when `lim > 0`, the gate
+    /// is capped at `lim` and the up value clamped to `[-lim, lim]` before
+    /// `silu(gate) * up`; Vulkan refuses it by name.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn experts_clamped(
+        &self,
+        stream: &B::Stream,
+        shape: &ExpertShape,
+        pool: DevicePtr,
+        slot_table: DevicePtr,
+        far: Option<DevicePtr>,
+        record: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        out: DevicePtr,
+        host: Option<DevicePtr>,
+        n_rows: u32,
+        groups: Option<u32>,
+        lim: f32,
+    ) -> Result<()>;
 }
 
 /// The experts for any number of rows (prompts and windows): the picks sorted by expert on
@@ -214,6 +251,46 @@ pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         // SAFETY: the caller's guarantee covers both launches.
         unsafe {
             self.rows_gate_up(stream, shape, n_rows, tile, addresses, plan, act, hidden)?;
+            self.rows_down(stream, shape, n_rows, tile, addresses, plan, hidden, out)
+        }
+    }
+    /// As `ares_cuda::ExpertRowKernels::rows_gate_up_clamped`: when `lim > 0`,
+    /// the gate is capped at `lim` and the up value clamped to `[-lim, lim]`
+    /// before `silu(gate) * up`; no backend has it on Vulkan.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn rows_gate_up_clamped(
+        &self,
+        stream: &B::Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        tile: u32,
+        addresses: DevicePtr,
+        plan: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        lim: f32,
+    ) -> Result<()>;
+    /// As `ares_cuda::ExpertRowKernels::rows_experts_clamped`: gate and up with
+    /// the clamp, then down unchanged.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn rows_experts_clamped(
+        &self,
+        stream: &B::Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        tile: u32,
+        addresses: DevicePtr,
+        plan: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        out: DevicePtr,
+        lim: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee covers both launches.
+        unsafe {
+            self.rows_gate_up_clamped(
+                stream, shape, n_rows, tile, addresses, plan, act, hidden, lim,
+            )?;
             self.rows_down(stream, shape, n_rows, tile, addresses, plan, hidden, out)
         }
     }

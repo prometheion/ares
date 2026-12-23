@@ -2373,6 +2373,40 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
         }?)
     }
 
+    unsafe fn route_sqrt_softplus(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        router: DevicePtr,
+        act: DevicePtr,
+        logits: DevicePtr,
+        bias: DevicePtr,
+        slot_table: DevicePtr,
+        record: DevicePtr,
+        n_rows: u32,
+        token: u32,
+        route_scale: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of
+        // `ares_cuda::ExpertKernels::route_sqrt_softplus`.
+        Ok(unsafe {
+            ares_cuda::ExpertKernels::route_sqrt_softplus(
+                self,
+                stream,
+                shape,
+                router,
+                act,
+                logits,
+                bias,
+                slot_table,
+                record,
+                n_rows,
+                token,
+                route_scale,
+            )
+        }?)
+    }
+
     unsafe fn route_pruned(
         &self,
         stream: &Stream,
@@ -2553,6 +2587,31 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
             )
         }?)
     }
+
+    unsafe fn experts_clamped(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        pool: DevicePtr,
+        slot_table: DevicePtr,
+        far: Option<DevicePtr>,
+        record: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        out: DevicePtr,
+        host: Option<DevicePtr>,
+        n_rows: u32,
+        groups: Option<u32>,
+        lim: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::experts_clamped`.
+        Ok(unsafe {
+            ares_cuda::ExpertKernels::experts_clamped(
+                self, stream, shape, pool, slot_table, far, record, act, hidden, out, host, n_rows,
+                groups, lim,
+            )
+        }?)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2637,6 +2696,49 @@ impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
         Ok(unsafe {
             ares_cuda::ExpertRowKernels::rows_experts(
                 self, stream, shape, n_rows, tile, addresses, plan, act, hidden, out,
+            )
+        }?)
+    }
+
+    unsafe fn rows_gate_up_clamped(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        n_rows: u32,
+        tile: u32,
+        addresses: DevicePtr,
+        plan: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        lim: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of
+        // `ares_cuda::ExpertRowKernels::rows_gate_up_clamped`.
+        Ok(unsafe {
+            ares_cuda::ExpertRowKernels::rows_gate_up_clamped(
+                self, stream, shape, n_rows, tile, addresses, plan, act, hidden, lim,
+            )
+        }?)
+    }
+
+    unsafe fn rows_experts_clamped(
+        &self,
+        stream: &Stream,
+        shape: &crate::ExpertShape,
+        n_rows: u32,
+        tile: u32,
+        addresses: DevicePtr,
+        plan: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        out: DevicePtr,
+        lim: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of
+        // `ares_cuda::ExpertRowKernels::rows_experts_clamped`.
+        Ok(unsafe {
+            ares_cuda::ExpertRowKernels::rows_experts_clamped(
+                self, stream, shape, n_rows, tile, addresses, plan, act, hidden, out, lim,
             )
         }?)
     }

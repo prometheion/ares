@@ -146,6 +146,26 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
         }?)
     }
 
+    unsafe fn route_sqrt_softplus(
+        &self,
+        _: &Stream,
+        _: &ExpertShape,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: f32,
+    ) -> Result<()> {
+        Err(unsupported(
+            self.device(),
+            "the sqrt(softplus) router with bias is CUDA-only in this phase",
+        ))
+    }
+
     unsafe fn route_pruned(
         &self,
         stream: &Stream,
@@ -406,6 +426,28 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
             )
         }?)
     }
+
+    unsafe fn experts_clamped(
+        &self,
+        _: &Stream,
+        _: &ExpertShape,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: Option<DevicePtr>,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: Option<DevicePtr>,
+        _: u32,
+        _: Option<u32>,
+        _: f32,
+    ) -> Result<()> {
+        Err(unsupported(
+            self.device(),
+            "the clamped expert kernels (silu clamp of gate and up) are not built on Vulkan",
+        ))
+    }
 }
 
 /// The many-row expert kernels on Vulkan: not built. [`crate::ExpertRowKernels::load`] refuses
@@ -447,6 +489,21 @@ impl crate::ExpertRowKernels<Vulkan> for NoExpertRows {
         _: DevicePtr,
         _: DevicePtr,
         _: DevicePtr,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn rows_gate_up_clamped(
+        &self,
+        _: &Stream,
+        _: &ExpertShape,
+        _: u32,
+        _: u32,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: f32,
     ) -> Result<()> {
         match *self {}
     }

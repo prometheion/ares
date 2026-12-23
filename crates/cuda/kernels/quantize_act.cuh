@@ -73,3 +73,57 @@ ARES_KERNEL ares_quantize_act(const float* x, int8_t* q, uint32_t n_values) {
         }
     }
 }
+
+// Sum of `v` over the `n` lanes of an aligned group of lanes (n = 2, 4, 8, ...).
+template <int N>
+static __device__ __forceinline__ float ares_group_sum(float v) {
+#pragma unroll
+    for (int offset = N / 2; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, offset);
+    }
+    return v;
+}
+
+template <int N>
+static __device__ __forceinline__ float ares_group_max(float v) {
+#pragma unroll
+    for (int offset = N / 2; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
+    }
+    return v;
+}
+
+// Quantizes one float4 chunk (4 consecutive values) of a buffer of `n_values`
+// values. Groups of 32 values are 8 consecutive chunks held by 8 consecutive
+// lanes of an aligned group, so every lane of the warp must call this with the
+// same control flow (lanes without data pass zeros and `live` = false).
+// `chunk` is the index of the float4 in the whole buffer. The arithmetic is
+// that of ares_quantize_act.
+static __device__ __forceinline__ void ares_quant_chunk(float4 v, bool live, size_t chunk, int8_t* q,
+                                                        size_t n_values) {
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = ares_group_max<8>(amax);
+    const float d = amax / 127.0f;
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    if (amax != 0.0f) {
+        c0 = roundf(v.x / d);
+        c1 = roundf(v.y / d);
+        c2 = roundf(v.z / d);
+        c3 = roundf(v.w / d);
+    }
+    // The codes are integers of at most 127 in magnitude: exact in any order.
+    const float sum_codes = ares_group_sum<8>((c0 + c1) + (c2 + c3));
+    if (live) {
+        const uint32_t packed = (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(c0)))) |
+                                (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(c1))) << 8) |
+                                (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(c2))) << 16) |
+                                (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(c3))) << 24);
+        reinterpret_cast<uint32_t*>(q)[chunk] = packed;
+        uint8_t* base = reinterpret_cast<uint8_t*>(q);
+        reinterpret_cast<float4*>(base + ares_act_x_offset(n_values))[chunk] = v;
+        if ((threadIdx.x & 7) == 0) {
+            reinterpret_cast<float2*>(base + ares_act_ds_offset(n_values))[chunk >> 3] =
+                make_float2(d, d * sum_codes);
+        }
+    }
+}

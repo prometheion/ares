@@ -215,3 +215,28 @@ claves en `/tmp/ds4-mapping-report.md`.
   `pre_init_is_identity`).
 - Siguiente: RoPE/finish/almacenamiento q8, compresor, indexer, atención,
   router/FFN con clamp, Engram.
+
+
+## Fase 3: kernels CUDA completos (2026-12-23)
+
+- Integrados en `crates/cuda/kernels/ds4.cu` + `crates/cuda/src/ds4.rs`:
+  roundings de la referencia, RoPE/yarn, `finish_f32`, almacenamiento q8/f16 y
+  claves del indexer, compresor ratio 1/2, indexer (query/key/score/candidatos/
+  selección top-k), atención dispersa + merge + finish, router sqrt(softplus)+bias
+  top-6, expertos con clamp (decode y many-row) y SwiGLU compartido con clamp,
+  Engram dequant IQ4_NL + gate.
+- `crates/cuda/tests/ds4.rs`: 37 tests, 37 OK con `ARES_TEST_CUDA=1 --test-threads=1`.
+- `cargo fmt --all --check`, `cargo clippy -p ares-model -p ares-cuda -p ares-gpu
+  --all-targets -- -D warnings` OK.
+- Bugs corregidos tras revisión: test MoE many-row con 32 filas (record de plan
+  sin `host_record`), guardas de atención para filas de una pieza/multi-fila,
+  NaN en SwiGLU con clamp, `__launch_bounds__(1024)` en SwiGLU f16, validación
+  temprana de Engram dequant. Tolerancias MoE ajustadas a cuantización f16/int8
+  (0.75 pasos en hidden int8; 5e-3 rel RMS en hidden f16).
+- Pendiente de Fase 4: conectar `DeepSeek41Kernels` al trait de `ares-gpu`,
+  construir planes de atención por fila con `n_slots >= 1` (los ítems `n_rows=1`),
+  y soportar `ATTN_FAR_BIT` en `store_entry_rows` si la K/V va al pool lejano.
+- Nota: al ejecutar toda la suite `ares-cuda`, `tests/attention.rs`
+  `a_row_of_a_window_has_the_bits_it_has_alone` falla con
+  `CUDA_ERROR_ILLEGAL_ADDRESS` en la 2080 Ti; el resto de atención pasa al
+  ejecutarse aislado. Investigar si es previo/ajeno a los kernels nuevos.

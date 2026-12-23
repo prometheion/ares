@@ -30,6 +30,7 @@
 
 #include "common.cuh"
 #include "expert_layout.cuh"
+#include "layer_math.cuh"
 
 // The maximum of `v` over all threads of the block, returned to every thread.
 // `partial` as in ares_block_sum.
@@ -322,6 +323,83 @@ ARES_KERNEL ares_expert_group(
         }
     }
     ares_expert_write_groups(rows, weight, slot_of, record, n_experts, n_rows * k, token, rows_of);
+}
+
+// ---------------------------------------------------------------------------
+// The DeepSeek-V4.1 router: the value of an expert is its score
+// `sqrt(softplus(logit))`, its ranking value is `score + bias`, the K largest
+// ranking values are picked (equal values: lower index first), and the weights
+// are the picked scores over their sum plus 1e-20, times `route_scale`.
+//
+// The same shared memory and rank as the softmax router (`ares_rank_top`); the
+// bias is f32 per expert and the weights come from the scores, not the biased
+// values.
+static __device__ __forceinline__ float ares_ds4_router_score(float logit) {
+    return sqrtf(ares_softplus(logit));
+}
+
+static __device__ __forceinline__ float ares_expert_pick_row_sqrt_softplus(
+    const float* logits, const float* bias, uint32_t* ids, float* weights, uint32_t n_experts,
+    uint32_t k, float route_scale, AresPickShared& sh) {
+    const uint32_t e = threadIdx.x;
+    const bool live = e < n_experts;
+    const float score = live ? ares_ds4_router_score(logits[e]) : 0.0f;
+    const float biased = live ? score + bias[e] : -INFINITY;
+    const uint32_t rank = ares_rank_top(biased, live, k, sh.rank);
+    const bool picked = live && rank < k;
+    if (picked) {
+        sh.top[rank] = score;
+    }
+    __syncthreads();
+    float w = -1.0f;
+    if (picked) {
+        float sum = 0.0f;
+        for (uint32_t j = 0; j < k; j++) {
+            sum += sh.top[j];
+        }
+        w = score / (sum + 1e-20f) * route_scale;
+        ids[rank] = e;
+        weights[rank] = w;
+    }
+    __syncthreads();
+    return w;
+}
+
+// ares_expert_select for the DeepSeek-V4.1 router: one row.
+ARES_KERNEL ares_expert_select_sqrt_softplus(
+    const float* logits, const float* bias, uint32_t n_experts, uint32_t k, float route_scale,
+    const int32_t* slot_of, uint8_t* record, uint32_t token) {
+    __shared__ AresPickShared sh;
+    __shared__ uint32_t rows_of[ARES_EXPERT_MAX_EXPERTS];
+    uint32_t* ids = reinterpret_cast<uint32_t*>(record + sizeof(AresRouteHeader));
+    float* weights = reinterpret_cast<float*>(record + sizeof(AresRouteHeader) + 4 * static_cast<size_t>(k));
+    float weight[ARES_MAX_BATCH];
+#pragma unroll
+    for (int b = 0; b < ARES_MAX_BATCH; b++) {
+        weight[b] = 0.0f;
+    }
+    const float w = ares_expert_pick_row_sqrt_softplus(logits, bias, ids, weights, n_experts, k, route_scale, sh);
+    weight[0] = w;
+    ares_expert_write_groups(w >= 0.0f ? 1u : 0u, weight, slot_of, record, n_experts, k, token, rows_of);
+}
+
+// ares_expert_pick for the DeepSeek-V4.1 router: a block per row, leaving each
+// expert's weight for ares_expert_group in `logits`.
+ARES_KERNEL ares_expert_pick_sqrt_softplus(
+    float* logits, const float* bias, uint8_t* record, uint32_t n_experts, uint32_t k,
+    float route_scale, uint32_t n_rows, uint32_t row0, uint32_t record_rows) {
+    __shared__ AresPickShared sh;
+    const uint32_t b = blockIdx.x;
+    const uint32_t cap = record_rows * k;
+    const size_t at = static_cast<size_t>(row0 + b) * k;
+    uint32_t* ids = reinterpret_cast<uint32_t*>(record + sizeof(AresRouteHeader)) + at;
+    float* weights =
+        reinterpret_cast<float*>(record + sizeof(AresRouteHeader) + 4 * static_cast<size_t>(cap)) + at;
+    float* row = logits + static_cast<size_t>(b) * n_experts;
+    const float w = ares_expert_pick_row_sqrt_softplus(row, bias, ids, weights, n_experts, k, route_scale, sh);
+    if (threadIdx.x < n_experts) {
+        row[threadIdx.x] = w;
+    }
 }
 
 // ---------------------------------------------------------------------------

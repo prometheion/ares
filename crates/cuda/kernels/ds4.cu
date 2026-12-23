@@ -1,13 +1,28 @@
 // The DeepSeek-V4.1 kernels of the reference path: embedding streams,
-// hyper-connections and their initial state.
+// hyper-connections and their initial state, the rotaries and row finishing
+// (norm, RoPE, reference roundings), the storage of q8 rows and indexer keys,
+// sparse attention, the compressor pool, the indexer queries, keys, scores,
+// candidate blocks and selection, the clamped SwiGLU of the shared expert, and
+// the Engram row dequantisation and gate.
 //
 // Written from the `deepseek41` CPU reference and the design of Project Maya
 // (https://github.com/mw00/project-maya, src/ds4/ds4_kernels.cu, commit
-// 58ad9406b09306780e809c23f8ec70463f398b73, MIT).
+// 58ad9406b09306780e809c23f8ec70463f398b73, MIT). The arithmetic of the
+// roundings is the one of crates/model/src/deepseek41/reference/ops.rs, in
+// double precision; the q8 row bytes are those of crates/quant/src/kv.rs
+// (encode_row), through attn_codec.cuh.
 
 #include "common.cuh"
+#include "attn_kernel.cuh"
+#include "attn_layout.cuh"
+#include "attn_prompt.cuh"
+#include "layer_act_f16_layout.cuh"
+#include "layer_math.cuh"
+#include "quantize_act.cuh"
+#include "weight_value.cuh"
 
 #include <cfloat>
+#include <cmath>
 
 static __device__ __forceinline__ float ares_ds4_bf16_round(float x) {
     uint32_t bits = __float_as_uint(x);
@@ -192,5 +207,1642 @@ ARES_KERNEL ares_ds4_hc_post(const float* y, const float* res, const float* post
             sum += c[j * hc + k] * rv[j];
         }
         out[(uint64_t(r) * hc + k) * dim + e] = sum;
+    }
+}
+
+// --- Reference roundings (ops.rs:8-106), in double -------------------------
+
+// 2^e as a normal double; e is in [-1022, 1023].
+static __device__ __forceinline__ double ares_ds4_pow2(int e) {
+    return __longlong_as_double(static_cast<long long>(e + 1023) << 52);
+}
+
+// 2^ceil(log2(x)) for a positive normal double, from the exponent and
+// mantissa bits alone, so no libm rounding can move an exact power of two.
+static __device__ __forceinline__ double ares_ds4_pow2_ceil(double x) {
+    const unsigned long long bits = static_cast<unsigned long long>(__double_as_longlong(x));
+    const int exponent = static_cast<int>((bits >> 52) & 0x7ffull) - 1023;
+    const bool exact_power = (bits & 0x000fffffffffffffull) == 0ull;
+    return ares_ds4_pow2(exact_power ? exponent : exponent + 1);
+}
+
+// e4m3_round of the reference: the finite E4M3FN grid, saturating at 448,
+// ties to even, with subnormals of step 2^-9. Input and output are f32.
+static __device__ __forceinline__ float ares_ds4_e4m3_round(float value) {
+    double x = static_cast<double>(value);
+    if (x < -448.0) x = -448.0;
+    if (x > 448.0) x = 448.0;
+    if (x == 0.0) return static_cast<float>(x);
+    const double sign = __double_as_longlong(x) < 0 ? -1.0 : 1.0;
+    const double a = fabs(x);
+    if (a < 0.015625) {
+        // Below the smallest normal 2^-6; subnormal step 2^-9.
+        double q = rint(a * 512.0);
+        if (q < 0.0) q = 0.0;
+        if (q > 8.0) q = 8.0;
+        return static_cast<float>(sign * q * ares_ds4_pow2(-9));
+    }
+    // The exponent field of a normal double is floor(log2(a)); a >= 2^-6.
+    const unsigned long long bits = static_cast<unsigned long long>(__double_as_longlong(a));
+    int exponent = static_cast<int>((bits >> 52) & 0x7ffull) - 1023;
+    const double scaled = a * ares_ds4_pow2(3 - exponent);
+    int m = static_cast<int>(rint(scaled));
+    if (m == 16) {
+        exponent += 1;
+        m = 8;
+    }
+    if (exponent > 8) return static_cast<float>(sign * 448.0);
+    if (exponent == 8 && m > 14) m = 14;
+    const double rounded = (static_cast<double>(m) / 8.0) * ares_ds4_pow2(exponent);
+    return static_cast<float>(sign * rounded);
+}
+
+// e2m1_round of the reference: the grid {0, 0.5, 1, 1.5, 2, 3, 4, 6} with the
+// sign of x, ties to the even mantissa. Written as thresholds of the same grid.
+static __device__ __forceinline__ double ares_ds4_e2m1_round(double x) {
+    const double sign = __double_as_longlong(x) < 0 ? -1.0 : 1.0;
+    const double a = fabs(x);
+    if (a >= 6.0) return sign * 6.0;
+    double level;
+    if (a <= 0.25) {
+        level = 0.0;
+    } else if (a < 0.75) {
+        level = 0.5;
+    } else if (a <= 1.25) {
+        level = 1.0;
+    } else if (a < 1.75) {
+        level = 1.5;
+    } else if (a <= 2.5) {
+        level = 2.0;
+    } else if (a < 3.5) {
+        level = 3.0;
+    } else if (a <= 5.0) {
+        level = 4.0;
+    } else {
+        level = 6.0;
+    }
+    return sign * level;
+}
+
+// One value of fp8_round(..., 32) with the group's power-of-two scale.
+static __device__ __forceinline__ float ares_ds4_fp8_value(float value, double scale) {
+    double scaled = static_cast<double>(value) / scale;
+    if (scaled < -448.0) scaled = -448.0;
+    if (scaled > 448.0) scaled = 448.0;
+    const float rounded = ares_ds4_e4m3_round(static_cast<float>(scaled));
+    return static_cast<float>(static_cast<double>(rounded) * scale);
+}
+
+// One value of fp4_round with the group's E4M3 or power-of-two scale.
+static __device__ __forceinline__ float ares_ds4_fp4_value(float value, double scale) {
+    double q = static_cast<double>(value) / scale;
+    if (q < -6.0) q = -6.0;
+    if (q > 6.0) q = 6.0;
+    return static_cast<float>(ares_ds4_e2m1_round(q) * scale);
+}
+
+// --- Rotary table ----------------------------------------------------------
+
+// table[row][p] = (cos, sin) of positions[row] * freq[p], for p < rot / 2.
+// freq[p] = base^(-2p/rot), with the yarn ramp of ops.rs:110-135 when
+// original_context > 0. Grid rows, block 32 (one pair per lane; more pairs
+// loop). The table is float2; the angle and sincos are in double.
+ARES_KERNEL ares_ds4_rope_table(const int32_t* positions, float2* table, uint32_t rot, uint32_t rows,
+                                float freq_base, float factor, uint32_t original_context, float beta_fast,
+                                float beta_slow) {
+    const uint32_t row = blockIdx.x;
+    if (row >= rows || rot == 0 || (rot & 1u) != 0) return;
+    const uint32_t half = rot >> 1;
+    const double base = static_cast<double>(freq_base);
+    const double log_base = log(base);
+    const double scale_factor = static_cast<double>(factor);
+    constexpr double pi = 3.14159265358979323846264338327950288;
+    double low = 0.0;
+    double high = 0.0;
+    double den = 1.0;
+    if (original_context > 0) {
+        const double original = static_cast<double>(original_context);
+        const double corr_fast =
+            static_cast<double>(rot) * log(original / (static_cast<double>(beta_fast) * 2.0 * pi)) /
+            (2.0 * log_base);
+        const double corr_slow =
+            static_cast<double>(rot) * log(original / (static_cast<double>(beta_slow) * 2.0 * pi)) /
+            (2.0 * log_base);
+        low = floor(corr_fast);
+        if (low < 0.0) low = 0.0;
+        high = ceil(corr_slow);
+        const double cap = static_cast<double>(rot - 1);
+        if (high > cap) high = cap;
+        den = high - low;
+        if (den < 1e-3) den = 1e-3;
+    }
+    const double position = static_cast<double>(positions[row]);
+    for (uint32_t p = threadIdx.x; p < half; p += blockDim.x) {
+        double freq = 1.0 / pow(base, 2.0 * static_cast<double>(p) / static_cast<double>(rot));
+        if (original_context > 0) {
+            double ramp = (static_cast<double>(p) - low) / den;
+            if (ramp < 0.0) ramp = 0.0;
+            if (ramp > 1.0) ramp = 1.0;
+            const double smooth = 1.0 - ramp;
+            freq = freq / scale_factor * (1.0 - smooth) + freq * smooth;
+        }
+        double sine, cosine;
+        sincos(position * freq, &sine, &cosine);
+        table[static_cast<size_t>(row) * half + p].x = static_cast<float>(cosine);
+        table[static_cast<size_t>(row) * half + p].y = static_cast<float>(sine);
+    }
+}
+
+// --- Norm, RoPE, rounding and output ---------------------------------------
+
+// Finishes n_vec rows of len f32 values each, in blocks of 256 threads:
+//   1. if weight != null: x = x * rsqrt(mean(x^2) + eps) * weight;
+//   2. if rope_dim != 0: adjacent-pair RoPE of the last rope_dim values, with
+//      the table row v / vectors_per_position; inverse conjugates;
+//   3. if quant != 0: reference rounding per group: 1 fp8 block 32,
+//      2 fp4 block 16 with E4M3 scale, 3 fp4 block 32 with power-of-two scale;
+//   4. write f32 to dst with dst_stride (or to x when dst is null) or f16
+//      halves to dst when dst_f16 != 0.
+// The strides are in elements of their arrays (f32 for x and f32 dst, f16 for
+// a half dst). len must be a multiple of 32 and at most 8 * 256 = 2048; rope_dim
+// is 0 or a multiple of 32 at most len; vectors_per_position is at least 1.
+// Every thread loads its values before writing, so x may be updated in place.
+ARES_KERNEL ares_ds4_finish_f32(float* x, uint32_t n_vec, uint32_t len, uint64_t stride, const float* weight,
+                                float eps, uint32_t rope_dim, uint32_t vectors_per_position, const float2* rope,
+                                uint32_t inverse, uint32_t quant, uint32_t dst_f16, float* dst,
+                                uint64_t dst_stride) {
+    __shared__ float partial[32];
+    const uint32_t v = blockIdx.x;
+    const uint32_t block = blockDim.x;
+    if (v >= n_vec) return;
+    float r[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+        r[j] = e < len ? x[static_cast<size_t>(v) * stride + e] : 0.0f;
+    }
+    if (weight != nullptr) {
+        float sum_squares = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+            if (e < len) sum_squares += r[j] * r[j];
+        }
+        sum_squares = ares_block_sum(sum_squares, partial);
+        const float inv = rsqrtf(sum_squares / static_cast<float>(len) + eps);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+            if (e < len) r[j] = r[j] * inv * weight[e];
+        }
+    }
+    if (rope_dim != 0 && rope_dim <= len && rope != nullptr) {
+        const uint32_t start = len - rope_dim;
+        const uint32_t half = rope_dim >> 1;
+        const uint32_t lane = threadIdx.x & 31u;
+        const float2* row_table =
+            rope + static_cast<size_t>(v / vectors_per_position) * half;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+            const float value = r[j];
+            // All lanes call the shuffle; only the pairs of the rotated tail use it.
+            const float other = __shfl_xor_sync(0xffffffffu, value, 1);
+            if (e < len && e >= start) {
+                const uint32_t pair = (e - start) >> 1;
+                const float2 cs = row_table[pair];
+                const float c = cs.x;
+                const float s = inverse ? -cs.y : cs.y;
+                const float a = (lane & 1u) ? other : value;
+                const float b = (lane & 1u) ? value : other;
+                r[j] = (lane & 1u) ? (a * s + b * c) : (a * c - b * s);
+            }
+        }
+    }
+    if (quant == 1) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+            double amax = static_cast<double>(warp_max32(fabsf(r[j])));
+            if (amax < 1e-4) amax = 1e-4;
+            const double scale = ares_ds4_pow2_ceil(amax / 448.0);
+            if (e < len) r[j] = ares_ds4_fp8_value(r[j], scale);
+        }
+    } else if (quant == 2) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+            float amax_f = fabsf(r[j]);
+#pragma unroll
+            for (int offset = 8; offset > 0; offset >>= 1) {
+                amax_f = fmaxf(amax_f, __shfl_xor_sync(0xffffffffu, amax_f, offset));
+            }
+            double amax = static_cast<double>(amax_f);
+            const double floor_amax = 6.0 * ares_ds4_pow2(-9);
+            if (amax < floor_amax) amax = floor_amax;
+            const double scale = static_cast<double>(
+                ares_ds4_e4m3_round(static_cast<float>(amax / 6.0)));
+            if (e < len) r[j] = ares_ds4_fp4_value(r[j], scale);
+        }
+    } else if (quant == 3) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+            double amax = static_cast<double>(warp_max32(fabsf(r[j])));
+            const double floor_amax = 6.0 * ares_ds4_pow2(-126);
+            if (amax < floor_amax) amax = floor_amax;
+            const double scale = ares_ds4_pow2_ceil(amax / 6.0);
+            if (e < len) r[j] = ares_ds4_fp4_value(r[j], scale);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t e = threadIdx.x + static_cast<uint32_t>(j) * block;
+        if (e < len) {
+            const float value = r[j];
+            if (dst != nullptr) {
+                if (dst_f16 != 0) {
+                    reinterpret_cast<__half*>(dst)[static_cast<size_t>(v) * dst_stride + e] =
+                        __float2half_rn(value);
+                } else {
+                    dst[static_cast<size_t>(v) * dst_stride + e] = value;
+                }
+            } else {
+                x[static_cast<size_t>(v) * stride + e] = value;
+            }
+        }
+    }
+}
+
+// --- Storing rows into Ares' attention pools -------------------------------
+
+// Stores n_vec rows of len f32 values as q8 rows of Ares in both the K and the
+// V row of the cell of a converted entry, or as f16 rows of an exact entry.
+// Cell v is cells[v], or cell0 + v * cell_step when cells is null. Its entry
+// is attn_table[table_base + cell / 128]. The pools use AttnGeo from cfg; the
+// geometry is the DeepSeek one with one KV head, whose local head 0 is written.
+// A converted entry is encoded as encode_row(Q8): rotate32 and encode_group
+// with 8 bits (34 bytes per group of 32 values), and the same bytes go to K and
+// V. An exact entry gets saturating f16 (to_f16_saturating, as encode_row(F16)).
+// Grid n_vec, block 256; len is a multiple of 32.
+ARES_KERNEL ares_ds4_store_entry_rows(const float* src, uint32_t n_vec, uint32_t len, uint64_t src_stride,
+                                      const uint32_t* cells, uint32_t cell0, uint32_t cell_step,
+                                      const uint32_t* attn_table, uint32_t table_base, uint8_t* exact_pool,
+                                      uint8_t* conv_pool, uint64_t cfg) {
+    __shared__ uint8_t group_bytes[8][34];
+    const uint32_t v = blockIdx.x;
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warps = blockDim.x >> 5;
+    if (v >= n_vec || warp >= 8) return;
+    const uint32_t group_step = warps < 8 ? warps : 8;
+    const AttnGeo g = attn_geo(cfg);
+    const uint64_t cell =
+        cells != nullptr ? static_cast<uint64_t>(cells[v])
+                         : static_cast<uint64_t>(cell0) + static_cast<uint64_t>(v) * cell_step;
+    const uint32_t entry =
+        attn_table[static_cast<size_t>(table_base) + static_cast<size_t>(cell / ATTN_TILE_CELLS)];
+    const uint32_t cell_in_tile = static_cast<uint32_t>(cell % ATTN_TILE_CELLS);
+    const uint32_t groups = len >> 5;
+    const float* row = src + static_cast<size_t>(v) * src_stride;
+    if (entry & ATTN_CONVERTED_BIT) {
+        const uint32_t slot = entry & ~ATTN_CONVERTED_BIT;
+        // DeepSeek has one KV head; the pool holds it at local head 0.
+        uint8_t* head = conv_pool + static_cast<size_t>(slot) * g.entry_c;
+        uint8_t* dst_k = head + g.k_rows_off + static_cast<size_t>(cell_in_tile) * g.rbk;
+        uint8_t* dst_v = head + g.v_rows_off + static_cast<size_t>(cell_in_tile) * g.rbv;
+        for (uint32_t group = warp; group < groups; group += group_step) {
+            const float value = row[static_cast<size_t>(group) * 32 + lane];
+            const float rotated = rotate32(value, lane);
+            uint8_t* encoded = group_bytes[warp];
+            encode_group(rotated, 8, encoded, lane);
+            __syncwarp();
+            uint8_t* k_out = dst_k + static_cast<size_t>(group) * 34;
+            uint8_t* v_out = dst_v + static_cast<size_t>(group) * 34;
+            for (uint32_t i = lane; i < 34; i += 32) {
+                const uint8_t byte = encoded[i];
+                k_out[i] = byte;
+                v_out[i] = byte;
+            }
+            __syncwarp();
+        }
+    } else {
+        uint8_t* head = exact_pool + static_cast<size_t>(entry) * g.entry_e;
+        uint8_t* dst_k = head + static_cast<size_t>(cell_in_tile) * 2 * g.D;
+        uint8_t* dst_v =
+            head + static_cast<size_t>(ATTN_TILE_CELLS) * 2 * g.D +
+            static_cast<size_t>(cell_in_tile) * 2 * g.D;
+        for (uint32_t group = warp; group < groups; group += group_step) {
+            const float value = row[static_cast<size_t>(group) * 32 + lane];
+            const unsigned short half = static_cast<unsigned short>(to_f16_saturating(value));
+            const size_t at = (static_cast<size_t>(group) * 32 + lane) * 2;
+            *reinterpret_cast<unsigned short*>(dst_k + at) = half;
+            *reinterpret_cast<unsigned short*>(dst_v + at) = half;
+        }
+    }
+}
+
+// Copies n_vec f16 keys of key_dim values into the indexer key pool. Cell v is
+// cells[v], or v when cells is null. Its slot is key_table[table_base +
+// cell / 128]; the key goes to the cell's place in that slot, key_dim * 2
+// bytes (i.e. (cell % 128) * key_dim * 2 bytes into the slot). src_stride and
+// slot_bytes are in halves and bytes respectively. Grid n_vec, block 128.
+ARES_KERNEL ares_ds4_store_index_keys(const __half* src, uint32_t n_vec, uint32_t key_dim, uint64_t src_stride,
+                                      const uint32_t* cells, const uint32_t* key_table, uint32_t table_base,
+                                      uint8_t* key_pool, uint64_t slot_bytes) {
+    const uint32_t v = blockIdx.x;
+    if (v >= n_vec) return;
+    const uint64_t cell = cells != nullptr ? static_cast<uint64_t>(cells[v]) : static_cast<uint64_t>(v);
+    const uint32_t slot =
+        key_table[static_cast<size_t>(table_base) + static_cast<size_t>(cell / ATTN_TILE_CELLS)];
+    uint8_t* dst = key_pool + static_cast<size_t>(slot) * slot_bytes +
+                   static_cast<size_t>(cell % ATTN_TILE_CELLS) * static_cast<size_t>(key_dim) * 2;
+    const uint8_t* row = reinterpret_cast<const uint8_t*>(src + static_cast<size_t>(v) * src_stride);
+    const size_t bytes = static_cast<size_t>(key_dim) * 2;
+    for (size_t i = threadIdx.x; i < bytes; i += blockDim.x) dst[i] = row[i];
+}
+
+// Phase 3 kernels of the DeepSeek-V4.1 path: the compressor pool, the
+// indexer's query and key finishing, its cell scores, its candidate block
+// mask and its top-k selection.
+//
+// Written from the `deepseek41` CPU reference
+// (crates/model/src/deepseek41/reference/{mod,ops}.rs) and from Project Maya
+// (https://github.com/mw00/project-maya, src/ds4/ds4_kernels.cu at commit
+// 58ad9406b09306780e809c23f8ec70463f398b73, MIT). The radix selection follows
+// the structure of Ares's q4_select.cuh (Strata, MIT; see THIRD-PARTY-NOTICES).
+//
+// The attention headers provide the swizzle, ldmatrix and mma helpers.
+
+#define DS4_INDEX_HEADS 32u
+#define DS4_INDEX_KEY_DIM 128u
+#define DS4_INDEX_ROPE_DIM 64u
+#define DS4_INDEX_ENTRY_CELLS 128u
+#define DS4_INDEX_TILE_CELLS 64u
+#define DS4_INDEX_KEY_SLOT_BYTES (DS4_INDEX_ENTRY_CELLS * DS4_INDEX_KEY_DIM * 2u)
+
+// ---------------------------------------------------------------------------
+// Helpers: reference roundings and the ordered key of a float.
+
+// 2^ceil(log2(x)) for a positive normal x (the reference's round scale).
+static __device__ __forceinline__ float ares_ds4_pow2_ceil(float x) {
+    const uint32_t b = __float_as_uint(x);
+    const int e = (int)((b >> 23) & 0xffu) - 127 + ((b & 0x7fffffu) != 0u ? 1 : 0);
+    return __uint_as_float((uint32_t)(e + 127) << 23);
+}
+
+// The E2M1 grid {0, 0.5, 1, 1.5, 2, 3, 4, 6}, ties to the even mantissa.
+static __device__ __forceinline__ float ares_ds4_e2m1_round(float v) {
+    const float a = fabsf(v);
+    float r;
+    if (a <= 0.25f) r = 0.0f;
+    else if (a < 0.75f) r = 0.5f;
+    else if (a <= 1.25f) r = 1.0f;
+    else if (a < 1.75f) r = 1.5f;
+    else if (a <= 2.5f) r = 2.0f;
+    else if (a < 3.5f) r = 3.0f;
+    else if (a <= 5.0f) r = 4.0f;
+    else r = 6.0f;
+    return copysignf(r, v);
+}
+
+// `fp4_round(values, 32, e4m3_scale=false)` for one warp: lane `l` holds value
+// l of the group. Every lane of the warp must call it.
+static __device__ __forceinline__ float ares_ds4_round_fp4_pow2(float v) {
+    float a = fabsf(v);
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, offset));
+    }
+    const float floor_amax = 6.0f * 1.1754943508222875e-38f;  // 6 * 2^-126
+    const float scale = ares_ds4_pow2_ceil(__fdiv_rn(fmaxf(a, floor_amax), 6.0f));
+    const float q = fminf(fmaxf(__fdiv_rn(v, scale), -6.0f), 6.0f);
+    return __fmul_rn(ares_ds4_e2m1_round(q), scale);
+}
+
+// A float as an unsigned key whose order is `f32::total_cmp`'s: larger floats
+// have larger keys. `-inf` is 0x007fffff and `-0.0` is ordered below `+0.0`.
+static __device__ __forceinline__ uint32_t ares_ds4_ord_key(float f) {
+    const uint32_t b = __float_as_uint(f);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+// ---------------------------------------------------------------------------
+// Compressor pool.
+//
+// `compress_pool` consumes projected rows (`comp.kv @ x` and `comp.gate @ x`)
+// in order and carries the incomplete block in `[ratio][dim]` state arrays.
+//
+//   ratio == 1: latent[t] = rms_norm(kv_proj[t], weight), one block per row
+//               (grid.x = rows; the state pointers and gate_proj are unused).
+//   ratio > 1 : one block walks t = 0..rows-1, writes slot (p0 + t) % ratio
+//               and, when (p0 + t + 1) % ratio == 0, mixes all slots with a
+//               per-dimension softmax of score_state and writes the next
+//               latent row:
+//                 m[d] = max_s score_state[s][d]
+//                 w[d] = exp(score_state[s][d] - m[d]) / sum_s exp(...)
+//                 l[d] = sum_s w[d] * kv_state[s][d]
+//                 latent[g][d] = l[d] * rsqrt(mean(l^2) + eps) * weight[d]
+//               The g-th latent row is cell floor(p0 / ratio) + g.
+//
+// Grid (rows,1,1) for ratio 1, (1,1,1) for ratio > 1. Block is 512 threads for
+// dim <= 512 and 1024 threads otherwise (dim may exceed the block: each thread
+// strides over the dimensions). Shared memory is `float partial[32]` (128 B).
+ARES_KERNEL ares_ds4_compress_pool(const float* kv_proj, const float* gate_proj,
+                                   const float* weight, float* kv_state, float* score_state,
+                                   uint32_t ratio, int64_t p0, uint32_t rows, uint32_t dim,
+                                   float eps, float* latent) {
+    __shared__ float partial[32];
+    const uint32_t tid = threadIdx.x;
+
+    if (ratio == 1) {
+        const uint32_t t = blockIdx.x;
+        if (t >= rows) return;
+        const float* x = kv_proj + (size_t)t * dim;
+        float* out = latent + (size_t)t * dim;
+        float ss = 0.0f;
+        for (uint32_t e = tid; e < dim; e += blockDim.x) {
+            const float v = x[e];
+            out[e] = v;
+            ss += v * v;
+        }
+        ss = ares_block_sum(ss, partial);
+        const float inv = rsqrtf(ss / (float)dim + eps);
+        for (uint32_t e = tid; e < dim; e += blockDim.x) {
+            out[e] = out[e] * inv * weight[e];
+        }
+        return;
+    }
+
+    uint32_t g = 0;
+    for (uint32_t t = 0; t < rows; ++t) {
+        const int64_t pos = p0 + (int64_t)t;
+        const uint32_t slot = (uint32_t)(pos % (int64_t)ratio);
+        for (uint32_t e = tid; e < dim; e += blockDim.x) {
+            kv_state[(size_t)slot * dim + e] = kv_proj[(size_t)t * dim + e];
+            score_state[(size_t)slot * dim + e] = gate_proj[(size_t)t * dim + e];
+        }
+        __syncthreads();
+        if ((pos + 1) % (int64_t)ratio != 0) continue;
+
+        float ss = 0.0f;
+        float* out = latent + (size_t)g * dim;
+        for (uint32_t e = tid; e < dim; e += blockDim.x) {
+            float m = -FLT_MAX;
+            for (uint32_t s = 0; s < ratio; ++s) {
+                m = fmaxf(m, score_state[(size_t)s * dim + e]);
+            }
+            float den = 0.0f;
+            for (uint32_t s = 0; s < ratio; ++s) {
+                den += expf(score_state[(size_t)s * dim + e] - m);
+            }
+            float acc = 0.0f;
+            for (uint32_t s = 0; s < ratio; ++s) {
+                acc += kv_state[(size_t)s * dim + e] *
+                       (expf(score_state[(size_t)s * dim + e] - m) / den);
+            }
+            out[e] = acc;
+            ss += acc * acc;
+        }
+        ss = ares_block_sum(ss, partial);
+        const float inv = rsqrtf(ss / (float)dim + eps);
+        for (uint32_t e = tid; e < dim; e += blockDim.x) {
+            out[e] = out[e] * inv * weight[e];
+        }
+        ++g;
+        __syncthreads();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Indexer rotary table.
+//
+// `table[row][p] = (cos, sin)(positions[row] * freq[p])`, `p < rot / 2`, with
+// the yarn correction of the reference when `original_context > 0`; computed in
+// double and stored as f32 pairs. Grid rows, block next multiple of 32 of
+// rot / 2 (32 for the model's rot = 64).
+ARES_KERNEL ares_ds4_indexer_rope_table(const int32_t* positions, float2* table, uint32_t rows,
+                                        uint32_t rot, float freq_base, float factor,
+                                        uint32_t original_context, float beta_fast,
+                                        float beta_slow) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t half = rot >> 1;
+    const uint32_t p = threadIdx.x;
+    if (row >= rows || p >= half) return;
+    const double base = (double)freq_base;
+    double f = pow(base, -2.0 * (double)p / (double)rot);
+    if (original_context > 0) {
+        const double pi = 3.14159265358979323846;
+        const double orig = (double)original_context;
+        const double corr_fast = (double)rot * log(orig / ((double)beta_fast * 2.0 * pi)) /
+                                 (2.0 * log(base));
+        const double corr_slow = (double)rot * log(orig / ((double)beta_slow * 2.0 * pi)) /
+                                 (2.0 * log(base));
+        const double low = fmax(0.0, floor(corr_fast));
+        const double high = fmin((double)(rot - 1), ceil(corr_slow));
+        const double den = fmax(high - low, 1e-3);
+        const double ramp = fmin(fmax(((double)p - low) / den, 0.0), 1.0);
+        const double smooth = 1.0 - ramp;
+        f = f / (double)factor * (1.0 - smooth) + f * smooth;
+    }
+    double s, c;
+    sincos((double)positions[row] * f, &s, &c);
+    table[(size_t)row * half + p] = make_float2((float)c, (float)s);
+}
+
+// ---------------------------------------------------------------------------
+// Indexer query finishing: per head of 128 values,
+//   q = fp4_round(rope(q[key_dim - rope_dim ..], table[row], false), 32, pow2)
+// One block of 128 threads per (row, head). Every warp is one group of 32
+// values for the per-group scale; the rotated tail is warps 2 and 3.
+// `q` and `out` are `[rows][n_head][key_dim]` f32 and may alias. Grid
+// rows * n_head, block 128, no shared memory.
+ARES_KERNEL ares_ds4_indexer_query_finish(const float* q, const float2* ropet, float* out,
+                                          uint32_t rows, uint32_t n_head, uint32_t key_dim,
+                                          uint32_t rope_dim) {
+    const uint32_t items = rows * n_head;
+    const uint32_t item = blockIdx.x;
+    if (item >= items) return;
+    const uint32_t e = threadIdx.x;
+    if (e >= key_dim) return;
+    const uint32_t row = item / n_head;
+    float v = q[(size_t)item * key_dim + e];
+    if (e >= key_dim - rope_dim) {
+        const uint32_t p = (e - (key_dim - rope_dim)) >> 1;
+        const float2 cs = ropet[(size_t)row * (rope_dim >> 1) + p];
+        const float other = __shfl_xor_sync(0xffffffffu, v, 1);
+        v = (e & 1u) ? __fmaf_rn(other, cs.y, __fmul_rn(v, cs.x))
+                     : __fmaf_rn(-other, cs.y, __fmul_rn(v, cs.x));
+    }
+    v = ares_ds4_round_fp4_pow2(v);
+    out[(size_t)item * key_dim + e] = v;
+}
+
+// ---------------------------------------------------------------------------
+// Indexer key finishing and key-pool store.
+//
+// Per cell (one block of 128 threads):
+//   k = rms_norm(k[row], k_norm)
+//   k = rope(k[64..], table[row], false)
+//   k = fp4_round(k, 32, pow2)
+//   key_pool[key_table[table_base + cell / 128]][cell % 128] = f16(k)
+// where cell = cell0 + row. The key pool slot layout is the QSA key layout
+// (`q4_indexer.cuh`): 128 cells of 128 f16 values, 32768 bytes per slot.
+// Grid rows, block 128, shared `float partial[32]`.
+ARES_KERNEL ares_ds4_indexer_key_finish(const float* k, const float* k_norm, const float2* ropet,
+                                        const uint32_t* key_table, uint8_t* key_pool,
+                                        uint32_t table_base, uint32_t cell0, uint32_t rows,
+                                        uint32_t key_dim, uint32_t rope_dim, float eps) {
+    __shared__ float partial[32];
+    const uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    const uint32_t e = threadIdx.x;
+    if (e >= key_dim) return;
+    const float x = k[(size_t)r * key_dim + e];
+    float ss = x * x;
+    ss = ares_block_sum(ss, partial);
+    const float inv = rsqrtf(ss / (float)key_dim + eps);
+    float v = x * inv * k_norm[e];
+    if (e >= key_dim - rope_dim) {
+        const uint32_t p = (e - (key_dim - rope_dim)) >> 1;
+        const float2 cs = ropet[(size_t)r * (rope_dim >> 1) + p];
+        const float other = __shfl_xor_sync(0xffffffffu, v, 1);
+        v = (e & 1u) ? __fmaf_rn(other, cs.y, __fmul_rn(v, cs.x))
+                     : __fmaf_rn(-other, cs.y, __fmul_rn(v, cs.x));
+    }
+    v = ares_ds4_round_fp4_pow2(v);
+    const uint32_t cell = cell0 + r;
+    const uint32_t slot = key_table[table_base + cell / DS4_INDEX_ENTRY_CELLS];
+    __half* dst = reinterpret_cast<__half*>(
+        key_pool + (size_t)slot * DS4_INDEX_KEY_SLOT_BYTES +
+        (size_t)(cell % DS4_INDEX_ENTRY_CELLS) * key_dim * 2u);
+    dst[e] = __float2half_rn(v);
+}
+
+// ---------------------------------------------------------------------------
+// Indexer cell scores.
+//
+// score[row][cell] = sum_{h < n_head} max(dot(q[row][h], key[cell]), 0) * w[row][h] * wscale
+// for cell < n_cells[row]. A masked row (`cand_mask` not null) writes -INFINITY
+// for a cell whose candidate block bit ((cell / cand_block) bit in
+// `cand_mask[row * mask_stride_words + block / 32]`) is zero. Cells past
+// n_cells[row] are not written.
+//
+// The key pool is the QSA layout: cell j of a sequence at `table_base` is in
+// slot key_table[table_base + j / 128], offset (j % 128) * 128 * 2 bytes. Keys
+// and queries are staged as f16 tiles in shared memory and multiplied as
+// 16 heads x 16 values by 16 values x 8 cells with `mma_f32` (m16n8k16, two
+// m16n8k8 on Turing). Grid (ceil(max_cells / 64), rows), block 256 (8 warps,
+// 8 cells per warp); static shared memory is 24704 bytes: a 16-byte aligned
+// buffer of 32 x 128 f16 queries plus 64 x 128 f16 keys (24576 B) and 32 f32
+// head weights (128 B). The host requires n_head == 32 and key_dim == 128.
+ARES_KERNEL ares_ds4_indexer_score(const float* q, const float* w, float wscale,
+                                   const uint8_t* key_pool, const uint32_t* key_table,
+                                   uint32_t table_base, uint32_t key_dim, uint32_t n_head,
+                                   const uint32_t* n_cells, const uint32_t* cand_mask,
+                                   uint32_t cand_block, uint32_t mask_stride_words,
+                                   uint32_t rows, uint32_t max_cells, float* scores,
+                                   uint32_t score_stride) {
+    __shared__ __align__(16) uint8_t ci_smem[DS4_INDEX_HEADS * DS4_INDEX_KEY_DIM * 2u +
+                                               DS4_INDEX_TILE_CELLS * DS4_INDEX_KEY_DIM * 2u];
+    __shared__ float ws[DS4_INDEX_HEADS];
+    __half* qs = reinterpret_cast<__half*>(ci_smem);
+    __half* kt = qs + DS4_INDEX_HEADS * DS4_INDEX_KEY_DIM;
+
+    const uint32_t row = blockIdx.y;
+    if (row >= rows) return;
+    const uint32_t n = n_cells[row];
+    const uint32_t cell0 = blockIdx.x * DS4_INDEX_TILE_CELLS;
+    if (n == 0 || cell0 >= n || cell0 >= max_cells) return;
+
+    const uint32_t tid = threadIdx.x;
+    const float* qrow = q + (size_t)row * n_head * key_dim;
+    for (uint32_t i = tid; i < DS4_INDEX_HEADS * DS4_INDEX_KEY_DIM; i += blockDim.x) {
+        const uint32_t h = i / DS4_INDEX_KEY_DIM;
+        const uint32_t e = i % DS4_INDEX_KEY_DIM;
+        float v = 0.0f;
+        if (h < n_head && e < key_dim) {
+            v = qrow[(size_t)h * key_dim + e];
+        }
+        qs[swz<128>((int)h, (int)e)] = __float2half_rn(v);
+    }
+    for (uint32_t i = tid; i < DS4_INDEX_TILE_CELLS * DS4_INDEX_KEY_DIM; i += blockDim.x) {
+        const uint32_t lc = i / DS4_INDEX_KEY_DIM;
+        const uint32_t e = i % DS4_INDEX_KEY_DIM;
+        const uint32_t cell = cell0 + lc;
+        float v = 0.0f;
+        if (cell < n && e < key_dim) {
+            const uint32_t slot =
+                key_table[table_base + cell / DS4_INDEX_ENTRY_CELLS];
+            const uint8_t* src =
+                key_pool + (size_t)slot * DS4_INDEX_KEY_SLOT_BYTES +
+                (size_t)(cell % DS4_INDEX_ENTRY_CELLS) * key_dim * 2u + (size_t)e * 2u;
+            v = __half2float(*reinterpret_cast<const __half*>(src));
+        }
+        kt[swz<128>((int)lc, (int)e)] = __float2half_rn(v);
+    }
+    if (tid < DS4_INDEX_HEADS) {
+        ws[tid] = tid < n_head ? w[(size_t)row * n_head + tid] * wscale : 0.0f;
+    }
+    __syncthreads();
+
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t tq = lane & 3u;
+    const uint32_t local_base = warp * 8u;
+    float sum0 = 0.0f, sum1 = 0.0f;
+    const uint32_t ksteps = key_dim / 16u;
+
+#pragma unroll
+    for (uint32_t h0 = 0; h0 < DS4_INDEX_HEADS; h0 += 16) {
+        if (h0 >= n_head) break;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t ks = 0; ks < ksteps; ++ks) {
+            const uint32_t arow = h0 + (lane & 7u) + ((lane >> 3) & 1u) * 8u;
+            const uint32_t apiece = 2u * ks + (lane >> 4);
+            const uint32_t brow = local_base + (lane & 7u);
+            const uint32_t bpiece = 2u * ks + ((lane >> 3) & 1u);
+            uint32_t a[4];
+            uint32_t b[4];
+            const __half* aptr =
+                qs + arow * DS4_INDEX_KEY_DIM +
+                (((apiece ^ (lane & 7u))) << 3);
+            const __half* bptr =
+                kt + brow * DS4_INDEX_KEY_DIM +
+                (((bpiece ^ (brow & 7u))) << 3);
+            ldmatrix_x4(a, aptr);
+            ldmatrix_x2(b, bptr);
+            mma_f32(acc, a, b[0], b[1]);
+        }
+        const uint32_t ha = h0 + g;
+        const uint32_t hb = ha + 8u;
+        const float wa = ha < n_head ? ws[ha] : 0.0f;
+        const float wb = hb < n_head ? ws[hb] : 0.0f;
+        sum0 += fmaxf(acc[0], 0.0f) * wa + fmaxf(acc[2], 0.0f) * wb;
+        sum1 += fmaxf(acc[1], 0.0f) * wa + fmaxf(acc[3], 0.0f) * wb;
+    }
+    sum0 += __shfl_xor_sync(0xffffffffu, sum0, 4);
+    sum0 += __shfl_xor_sync(0xffffffffu, sum0, 8);
+    sum0 += __shfl_xor_sync(0xffffffffu, sum0, 16);
+    sum1 += __shfl_xor_sync(0xffffffffu, sum1, 4);
+    sum1 += __shfl_xor_sync(0xffffffffu, sum1, 8);
+    sum1 += __shfl_xor_sync(0xffffffffu, sum1, 16);
+
+    if (g == 0) {
+        const uint32_t cell_a = cell0 + local_base + 2u * tq;
+        const uint32_t cell_b = cell_a + 1u;
+        const uint32_t* mask_row =
+            cand_mask != nullptr ? cand_mask + (size_t)row * mask_stride_words : nullptr;
+        if (cell_a < n) {
+            float out = sum0;
+            if (mask_row != nullptr) {
+                const uint32_t block = cell_a / cand_block;
+                if (((mask_row[block >> 5] >> (block & 31u)) & 1u) == 0u) out = -INFINITY;
+            }
+            scores[(size_t)row * score_stride + cell_a] = out;
+        }
+        if (cell_b < n) {
+            float out = sum1;
+            if (mask_row != nullptr) {
+                const uint32_t block = cell_b / cand_block;
+                if (((mask_row[block >> 5] >> (block & 31u)) & 1u) == 0u) out = -INFINITY;
+            }
+            scores[(size_t)row * score_stride + cell_b] = out;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Candidate block maximum.
+//
+// block_scores[row][b] = max of scores[row][b * block .. min((b+1)*block, n)].
+// The row's last (possibly incomplete) block is pinned to +INFINITY, as in the
+// reference (`candidate_blocks`). Grid (ceil(max_blocks / 256), rows), block
+// 256, no shared memory.
+ARES_KERNEL ares_ds4_candidate_max(const float* scores, const uint32_t* n_cells,
+                                   float* block_scores, uint32_t rows, uint32_t score_stride,
+                                   uint32_t block_stride, uint32_t block) {
+    const uint32_t r = blockIdx.y;
+    if (r >= rows) return;
+    const uint32_t n = n_cells[r];
+    const uint32_t nb = (n + block - 1u) / block;
+    const uint32_t b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= nb) return;
+    const uint32_t start = b * block;
+    const uint32_t end = min(start + block, n);
+    const float* row = scores + (size_t)r * score_stride;
+    float m = -INFINITY;
+    for (uint32_t p = start; p < end; ++p) {
+        m = fmaxf(m, row[p]);
+    }
+    if (b == (n - 1u) / block) m = INFINITY;
+    block_scores[(size_t)r * block_stride + b] = m;
+}
+
+// ---------------------------------------------------------------------------
+// Radix threshold and selection helpers (see q4_select.cuh).
+
+// Finds the k-th largest key among `row[0..n)` and returns it in shared[0];
+// shared[2] gets how many of the keys equal to it are taken. `k` is in
+// 1..=n. Uses shared `hist[256]` and `shared[4]`. All threads of the block
+// participate.
+static __device__ __forceinline__ void ares_ds4_kth_largest(const float* row, uint32_t n,
+                                                            uint32_t k, uint32_t* hist,
+                                                            uint32_t* shared) {
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0) {
+        shared[0] = 0u;
+        shared[1] = 0u;
+        shared[2] = k;
+    }
+    __syncthreads();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (uint32_t i = tid; i < 256; i += blockDim.x) hist[i] = 0u;
+        __syncthreads();
+        const uint32_t prefix = shared[0];
+        const uint32_t mask = shared[1];
+        for (uint32_t i = tid; i < n; i += blockDim.x) {
+            const uint32_t key = ares_ds4_ord_key(row[i]);
+            if ((key & mask) == prefix) {
+                atomicAdd(&hist[(key >> shift) & 0xffu], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const uint32_t rem = shared[2];
+            uint32_t cum = 0u;
+            for (int d = 255; d >= 0; --d) {
+                const uint32_t h = hist[d];
+                if (cum + h >= rem) {
+                    shared[0] = prefix | ((uint32_t)d << shift);
+                    shared[1] = mask | (0xffu << shift);
+                    shared[2] = rem - cum;
+                    break;
+                }
+                cum += h;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Candidate block mask. Selects the min(topk_blocks, n_blocks[row]) blocks
+// with the largest `block_scores[row][b]` (ties by lower block index) and sets
+// bit b of `mask_words[row * mask_stride_words + b / 32]` for each selected
+// block whose score is strictly greater than -INFINITY. The row's words are
+// zeroed first; bits past n_blocks stay zero. Grid (rows,1,1), block 512.
+ARES_KERNEL __launch_bounds__(512) ares_ds4_candidate_blocks(
+    const float* block_scores, const uint32_t* n_blocks, uint32_t* mask_words, uint32_t rows,
+    uint32_t block_stride, uint32_t topk_blocks, uint32_t mask_stride_words) {
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t warp_eq[32];
+    __shared__ uint32_t shared[8];
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+    const uint32_t tid = threadIdx.x;
+    uint32_t* mask_row = mask_words + (size_t)row * mask_stride_words;
+    for (uint32_t w = tid; w < mask_stride_words; w += blockDim.x) mask_row[w] = 0u;
+    __syncthreads();
+    const uint32_t nb = n_blocks[row];
+    if (nb == 0) return;
+    const uint32_t k = min(topk_blocks, nb);
+    if (k == 0) return;
+    const float* scores = block_scores + (size_t)row * block_stride;
+    if (k >= nb) {
+        for (uint32_t b = tid; b < nb; b += blockDim.x) {
+            if (scores[b] > -INFINITY) {
+                atomicOr(&mask_row[b >> 5], 1u << (b & 31u));
+            }
+        }
+        return;
+    }
+    ares_ds4_kth_largest(scores, nb, k, hist, shared);
+    const uint32_t thr = shared[0];
+    const uint32_t rem_ties = shared[2];
+    if (tid == 0) shared[4] = 0u;
+    __syncthreads();
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t warps = blockDim.x >> 5;
+    const unsigned below = (1u << lane) - 1u;
+    for (uint32_t i0 = 0; i0 < nb; i0 += blockDim.x) {
+        const uint32_t i = i0 + tid;
+        const float s = i < nb ? scores[i] : 0.0f;
+        const uint32_t key = i < nb ? ares_ds4_ord_key(s) : 0u;
+        const bool gt = i < nb && key > thr;
+        const bool eq = i < nb && key == thr;
+        const unsigned be = __ballot_sync(0xffffffffu, eq);
+        if (lane == 0) warp_eq[warp] = (uint32_t)__popc(be);
+        const uint32_t seen = shared[4];
+        __syncthreads();
+        uint32_t eq_before = 0u, eq_chunk = 0u;
+        for (uint32_t w = 0; w < warps; ++w) {
+            const uint32_t c = warp_eq[w];
+            eq_chunk += c;
+            if (w < warp) eq_before += c;
+        }
+        const uint32_t tie_rank = seen + eq_before + (uint32_t)__popc(be & below);
+        const bool sel = i < nb && (gt || (eq && tie_rank < rem_ties));
+        if (sel && s > -INFINITY) {
+            atomicOr(&mask_row[i >> 5], 1u << (i & 31u));
+        }
+        __syncthreads();
+        if (tid == 0) shared[4] = seen + eq_chunk;
+        __syncthreads();
+    }
+}
+
+// Top-k cells of each row, returned in ascending cell order.
+//
+// Picks min(top_k, n_cells[row]) cells with the largest score (ties by lower
+// cell index), then writes their indices sorted ascending into
+// `cells[row * cell_stride + 0 .. count)` and `counts[row]`. `counts` and
+// `cells` are u32 arrays; cells past the count are not written. Grid
+// (rows,1,1), block 512.
+ARES_KERNEL __launch_bounds__(512) ares_ds4_select_cells(
+    const float* scores, const uint32_t* n_cells, uint32_t* cells, uint32_t* counts,
+    uint32_t rows, uint32_t score_stride, uint32_t top_k, uint32_t cell_stride) {
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t warp_eq[32];
+    __shared__ uint32_t warp_sel[32];
+    __shared__ uint32_t shared[8];
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t n = n_cells[row];
+    if (n == 0 || top_k == 0) {
+        if (tid == 0) counts[row] = 0u;
+        return;
+    }
+    uint32_t* out = cells + (size_t)row * cell_stride;
+    const uint32_t k = min(top_k, n);
+    if (k >= n) {
+        for (uint32_t i = tid; i < n; i += blockDim.x) out[i] = i;
+        if (tid == 0) counts[row] = n;
+        return;
+    }
+    const float* row_scores = scores + (size_t)row * score_stride;
+    ares_ds4_kth_largest(row_scores, n, k, hist, shared);
+    const uint32_t thr = shared[0];
+    const uint32_t rem_ties = shared[2];
+    if (tid == 0) {
+        shared[4] = 0u;  // equal keys seen in previous chunks
+        shared[5] = 0u;  // cells written
+    }
+    __syncthreads();
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t warps = blockDim.x >> 5;
+    const unsigned below = (1u << lane) - 1u;
+    for (uint32_t i0 = 0; i0 < n; i0 += blockDim.x) {
+        const uint32_t i = i0 + tid;
+        const uint32_t key = i < n ? ares_ds4_ord_key(row_scores[i]) : 0u;
+        const bool gt = i < n && key > thr;
+        const bool eq = i < n && key == thr;
+        const unsigned be = __ballot_sync(0xffffffffu, eq);
+        if (lane == 0) warp_eq[warp] = (uint32_t)__popc(be);
+        const uint32_t seen = shared[4];
+        __syncthreads();
+        uint32_t eq_before = 0u, eq_chunk = 0u;
+        for (uint32_t w = 0; w < warps; ++w) {
+            const uint32_t c = warp_eq[w];
+            eq_chunk += c;
+            if (w < warp) eq_before += c;
+        }
+        const uint32_t tie_rank = seen + eq_before + (uint32_t)__popc(be & below);
+        const bool sel = i < n && (gt || (eq && tie_rank < rem_ties));
+        const unsigned ms = __ballot_sync(0xffffffffu, sel);
+        if (lane == 0) warp_sel[warp] = (uint32_t)__popc(ms);
+        __syncthreads();
+        const uint32_t written = shared[5];
+        uint32_t sel_before = 0u;
+        for (uint32_t w = 0; w < warp; ++w) sel_before += warp_sel[w];
+        const uint32_t at = written + sel_before + (uint32_t)__popc(ms & below);
+        if (sel) out[at] = i;
+        __syncthreads();
+        if (tid == 0) {
+            shared[4] = seen + eq_chunk;
+            uint32_t chunk_sel = 0u;
+            for (uint32_t w = 0; w < warps; ++w) chunk_sel += warp_sel[w];
+            shared[5] = written + chunk_sel;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) counts[row] = shared[5];
+}
+
+// DeepSeek-V4.1 attention: sparse window + selected compressed cells + sinks.
+//
+// Written for the DeepSeek-V4.1 attention of `crates/model/src/deepseek41`
+// (head_dim 512, 64 query heads, one KV head, K and V of a cell the same
+// vector) and the page layout of Ares (`attn_layout.cuh`, `attn_decode.cuh`).
+// The arithmetic follows the CPU reference (`reference/mod.rs` attention):
+// per head a softmax over the sliding window, the selected compressed cells
+// and the learned sink, then inverse RoPE of the last 64 values and
+// `fp8_round(32)` of the output. For `q8` rows the query is rotated once by
+// the 32-point WHT (in 16-value halves per lane, bit-identical to `rotate32`),
+// the score reads the rotated decoded rows, and each piece's output is
+// un-rotated once before it becomes a partial state.
+//
+// The pieces are Ares `AttnItem`s: one item is one row's 64 query heads over
+// its ranges of cells in one kind of entry (`ITEM_CONVERTED` or exact `f16`).
+// Window rows and compressed cells can be separate items (and separate
+// launches if their pools live in different attention layers), each writing one
+// partial state (`st_acc`, `st_lse`); `ares_ds4_attn_merge` combines the pieces
+// and adds the sink once. `ares_ds4_attn_finish` applies the reference finish
+// (inverse RoPE of the last 64 values per head and `fp8_round(32)`).
+//
+// Written from the CPU reference and the design of Project Maya
+// (https://github.com/mw00/project-maya, src/ds4/ds4_kernels.cu at commit
+// 58ad9406b09306780e809c23f8ec70463f398b73, MIT) and reuses the Ares
+// attention headers (`attn_kernel.cuh`, `attn_decode.cuh`, `attn_layout.cuh`,
+// `attn_codec.cuh`).
+
+#define ARES_DS4_ATTN_D 512
+#define ARES_DS4_ATTN_HEADS 64
+#define ARES_DS4_ATTN_HEADS_PER_BLOCK 8
+#define ARES_DS4_ATTN_THREADS 256
+#define ARES_DS4_ATTN_STAGE 16
+#define ARES_DS4_ATTN_TILE 64
+#define ARES_DS4_LOG2_E 1.4426950408889634f
+
+static __device__ __forceinline__ float ares_ds4_attn_warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    }
+    return v;
+}
+
+// The 32-point orthonormal WHT of the q8 format, folded into 16 values per
+// lane: lane 2g holds group g's values 0..15, lane 2g+1 values 16..31. The
+// in-thread stages 1, 2, 4 and 8 are the butterfly of `rotate32`, and stage 16
+// is one cross-lane exchange with the paired lane (lower gets a + b, upper
+// a - b). Every operation is explicit round-to-nearest, and the single
+// multiply by 1/sqrt(32) (`0x3e3504f3`) comes after all stages.
+static __device__ __forceinline__ void ares_ds4_attn_rotate16(float (&v)[16], int lane) {
+#pragma unroll
+    for (int h = 1; h < 16; h <<= 1) {
+#pragma unroll
+        for (int base = 0; base < 16; base += 2 * h) {
+#pragma unroll
+            for (int j = 0; j < h; ++j) {
+                const float a = v[base + j];
+                const float b = v[base + j + h];
+                v[base + j] = __fadd_rn(a, b);
+                v[base + j + h] = __fsub_rn(a, b);
+            }
+        }
+    }
+    const bool odd = (lane & 1) != 0;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const float other = __shfl_xor_sync(0xffffffffu, v[j], 1);
+        v[j] = odd ? __fsub_rn(other, v[j]) : __fadd_rn(v[j], other);
+    }
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        v[j] = __fmul_rn(v[j], __uint_as_float(0x3e3504f3u));
+    }
+}
+
+// Offset of half `col` in row `row` of a 16 x 512 f16 tile: the 8-half pieces
+// p of row r are stored at p ^ (r & 7), the same swizzle as `swz<512>` in
+// `attn_prompt.cuh`. `row` is local to the staged subchunk.
+static __device__ __forceinline__ int ares_ds4_attn_tile_offset(int row, int col) {
+    const int chunk = (col >> 3) ^ (row & 7);
+    return row * ARES_DS4_ATTN_D + (chunk << 3) + (col & 7);
+}
+
+// Decodes the 32 values of group `part` of one stored row into four 8-half
+// pieces of the staged tile at local row `sr`. A null row (masked cell) stores
+// zeros; its score is -inf and its weight is zero.
+template <int FMT>
+static __device__ __forceinline__ void ares_ds4_attn_stage_row(
+    uint16_t* tile, int sr, int part, const uint8_t* p) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (p != nullptr) {
+            v = decode_unit<FMT>(p, part, q);
+        }
+        *reinterpret_cast<uint4*>(tile + ares_ds4_attn_tile_offset(sr, part * 32 + q * 8)) = v;
+    }
+}
+
+// Sparse attention of one block per 8 query heads of one item row.
+//
+// Grid: (n_items * (G / 8), 1, 1), block 256 (8 warps, one warp per head of
+// the block). Shared memory: static, 16 KiB staged tile + 2 KiB scores + 608 B
+// pointers and running state (~19 KiB, no dynamic shared).
+//
+// Each item is one row (`item.n_rows == 1`, its 64 heads are `G` query heads
+// of `item.kv_head`), and holds a flat list of `(start, end, before)` ranges of
+// cells. The range's table entry is `attn_entry` (`tables[item.table + cell /
+// 128]`, with the item's `swap_tile` override when present). `ITEM_CONVERTED`
+// items read the converted entries in `conv_pool` (also the far pool and the
+// optional copies in `far_blocks` through `conv_rows`); other items read the
+// exact `f16` rows in `exact_pool`. The kernel reads only the K row; K and V
+// of every cell are the same vector.
+//
+// `ITEM_CAUSAL` masks cells past `rows[row].pos`; `ITEM_SLIDING` with
+// `item.window > 0` masks cells before the newest `window` up to that
+// position. Items of runs of positions can therefore carry a full `0..pos+1`
+// range, or the planner can list only the visible ranges.
+//
+// States: item `slot` writes `st_acc[(slot * Hq + hl) * 512]` and
+// `st_lse[slot * Hq + hl]` with `slot = rows[row].slot_base + item.slot`,
+// `Hq = kv_heads * G` and `hl = item.kv_head * G + local_head`. The output is
+// in the original domain (un-rotated for q8 V) and normalized by the piece's
+// own log-sum; the sink and other pieces enter in `ares_ds4_attn_merge`.
+extern "C" __global__ void __launch_bounds__(ARES_DS4_ATTN_THREADS, 3) ares_ds4_sparse_attn(
+    const AttnItem* items, const uint32_t* ranges, const AttnRow* rows, const uint32_t* row_ids,
+    const uint32_t* tables, const uint8_t* exact_pool, const uint8_t* conv_pool,
+    const uint8_t* far_pool, const int* far_map, const uint8_t* far_blocks, const float* q,
+    float* st_acc, float* st_lse, uint64_t cfg, float scale_log2) {
+    __shared__ __align__(16) uint8_t tile_store[ARES_DS4_ATTN_STAGE * ARES_DS4_ATTN_D * 2];
+    __shared__ float sc[ARES_DS4_ATTN_HEADS_PER_BLOCK][ARES_DS4_ATTN_TILE];
+    __shared__ const uint8_t* rowp[ARES_DS4_ATTN_TILE];
+    __shared__ float m_run[ARES_DS4_ATTN_HEADS_PER_BLOCK];
+    __shared__ float den_run[ARES_DS4_ATTN_HEADS_PER_BLOCK];
+    __shared__ float tile_scale[ARES_DS4_ATTN_HEADS_PER_BLOCK];
+
+    const AttnGeo g = attn_geo(cfg);
+    if (g.D != ARES_DS4_ATTN_D || g.G == 0 || (g.G & 7) != 0) return;
+    const int blocks_per_item = (int)(g.G >> 3);
+    const int item_idx = (int)(blockIdx.x / (uint32_t)blocks_per_item);
+    const int group = (int)(blockIdx.x % (uint32_t)blocks_per_item);
+    const AttnItem it = items[item_idx];
+    if (it.n_rows != 1 || it.kv_head != 0) return;
+    const int G = (int)g.G;
+    const int Hq = (int)g.H * G;
+    const int tid = (int)threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int sr = tid >> 4;
+    const int part = tid & 15;
+    const int local = group * ARES_DS4_ATTN_HEADS_PER_BLOCK + warp;
+
+    uint16_t* tile = reinterpret_cast<uint16_t*>(tile_store);
+    const uint32_t row = row_ids[it.row0];
+    const AttnRow ar = rows[row];
+    if (ar.n_slots == 0 || it.slot >= ar.n_slots) return;
+    const uint32_t pos = ar.pos;
+    const bool conv = (it.flags & ITEM_CONVERTED) != 0;
+    const int kf = conv ? g.kf : FMT_F16;
+    if (kf != FMT_F16 && kf != FMT_Q8) return;
+    const bool rotated = conv && fmt_rotated(g.kf);
+    const bool unrotate = conv && fmt_rotated(g.vf);
+
+    if (tid < ARES_DS4_ATTN_HEADS_PER_BLOCK) {
+        m_run[tid] = -INFINITY;
+        den_run[tid] = 0.0f;
+    }
+
+    // ---- the query of this warp's head: 16 values of this lane, WHT-rotated
+    // when the stored rows are q8 (rotated domain)
+    const size_t head_global = (size_t)(g.head0 + it.kv_head) * G + local;
+    const float* qptr = q + ((size_t)row * g.kv_total * G + head_global) * ARES_DS4_ATTN_D;
+    float qr[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        qr[j] = qptr[lane * 16 + j];
+    }
+    if (rotated) ares_ds4_attn_rotate16(qr, lane);
+
+    float o0[ARES_DS4_ATTN_HEADS_PER_BLOCK];
+    float o1[ARES_DS4_ATTN_HEADS_PER_BLOCK];
+#pragma unroll
+    for (int h = 0; h < ARES_DS4_ATTN_HEADS_PER_BLOCK; ++h) {
+        o0[h] = 0.0f;
+        o1[h] = 0.0f;
+    }
+
+    uint32_t cell_lo = 0;
+    uint32_t cell_hi = it.flags & ITEM_CAUSAL ? pos : 0xffffffffu;
+    if ((it.flags & ITEM_SLIDING) && it.window > 0) {
+        const uint32_t p1 = pos + 1;
+        cell_lo = p1 > it.window ? p1 - it.window : 0;
+    }
+
+    const int total = (int)it.total;
+    const uint32_t* rg = ranges + it.ranges_off;
+    const int n_ranges = (int)it.n_ranges;
+    const int c = tid * 2;
+
+    auto stage = [&](int s0, int ns) {
+        if (sr >= ns) return;
+        const uint8_t* p = rowp[s0 + sr];
+        if (kf == FMT_Q8) {
+            ares_ds4_attn_stage_row<FMT_Q8>(tile, sr, part, p);
+        } else {
+            ares_ds4_attn_stage_row<FMT_F16>(tile, sr, part, p);
+        }
+    };
+
+    __syncthreads();
+    for (int t0 = 0; t0 < total; t0 += ARES_DS4_ATTN_TILE) {
+        const int nt = min(ARES_DS4_ATTN_TILE, total - t0);
+
+        // ---- the cells of this tile: range entry, masks, and the K row of
+        // each cell (K == V in DeepSeek-V4.1)
+        if (tid < nt) {
+            const uint32_t j = (uint32_t)(t0 + tid);
+            const uint8_t* p = nullptr;
+            if (n_ranges > 0) {
+                int lo = 0, hi = n_ranges - 1;
+                while (lo < hi) {
+                    const int mid = (lo + hi + 1) >> 1;
+                    if (rg[3 * mid + 2] <= j) {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                const uint32_t start = rg[3 * lo];
+                const uint32_t end = rg[3 * lo + 1];
+                const uint32_t before = rg[3 * lo + 2];
+                if (j >= before && j < before + (end - start)) {
+                    const uint32_t cell = start + (j - before);
+                    if (cell >= cell_lo && cell <= cell_hi) {
+                        const uint32_t ent = attn_entry(it, tables, cell);
+                        if (conv) {
+                            const uint8_t* kp;
+                            const uint8_t* vp;
+                            conv_rows(
+                                g, conv_pool, far_pool, far_map, far_blocks,
+                                ent & ~ATTN_CONVERTED_BIT, cell % ATTN_TILE_CELLS, (int)it.kv_head,
+                                kp, vp);
+                            p = kp;
+                        } else {
+                            const size_t slot =
+                                (size_t)(ent & ~(ATTN_CONVERTED_BIT | ATTN_FAR_BIT));
+                            p = exact_pool + slot * g.entry_e +
+                                (size_t)it.kv_head * g.head_e +
+                                (size_t)(cell % ATTN_TILE_CELLS) * 2 * ARES_DS4_ATTN_D;
+                        }
+                    }
+                }
+            }
+            rowp[tid] = p;
+        }
+        __syncthreads();
+
+        // ---- scores of the tile in subchunks of 16 staged rows
+        for (int s0 = 0; s0 < nt; s0 += ARES_DS4_ATTN_STAGE) {
+            const int ns = min(ARES_DS4_ATTN_STAGE, nt - s0);
+            stage(s0, ns);
+            __syncthreads();
+            for (int r = 0; r < ns; ++r) {
+                const int row_tile = s0 + r;
+                if (rowp[row_tile] == nullptr) {
+                    if (lane == 0) sc[warp][row_tile] = -INFINITY;
+                    continue;
+                }
+                const uint4 a =
+                    *reinterpret_cast<const uint4*>(tile + ares_ds4_attn_tile_offset(r, lane * 16));
+                const uint4 b = *reinterpret_cast<const uint4*>(
+                    tile + ares_ds4_attn_tile_offset(r, lane * 16 + 8));
+                const uint16_t* pa = reinterpret_cast<const uint16_t*>(&a);
+                const uint16_t* pb = reinterpret_cast<const uint16_t*>(&b);
+                float s = 0.0f;
+#pragma unroll
+                for (int x = 0; x < 8; ++x) {
+                    s = fmaf(qr[x], __half2float(__ushort_as_half(pa[x])), s);
+                }
+#pragma unroll
+                for (int x = 0; x < 8; ++x) {
+                    s = fmaf(qr[8 + x], __half2float(__ushort_as_half(pb[x])), s);
+                }
+                s = ares_warp_sum(s);
+                if (lane == 0) sc[warp][row_tile] = s * scale_log2;
+            }
+            __syncthreads();
+        }
+
+        // ---- online softmax of each head over this tile (base 2)
+        {
+            const float m_old = m_run[warp];
+            __syncwarp();
+            float m_tile = -INFINITY;
+            for (int j = lane; j < nt; j += 32) {
+                m_tile = fmaxf(m_tile, sc[warp][j]);
+            }
+            m_tile = ares_ds4_attn_warp_max(m_tile);
+            const float m_new = fmaxf(m_old, m_tile);
+            float s = 0.0f;
+            for (int j = lane; j < nt; j += 32) {
+                const float v = sc[warp][j];
+                const float p = m_new == -INFINITY ? 0.0f : exp2f(v - m_new);
+                sc[warp][j] = p;
+                s += p;
+            }
+            s = ares_warp_sum(s);
+            __syncwarp();
+            if (lane == 0) {
+                const float ts =
+                    m_new == -INFINITY ? 1.0f : (m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new));
+                tile_scale[warp] = ts;
+                den_run[warp] = den_run[warp] * ts + s;
+                m_run[warp] = m_new;
+            }
+        }
+        __syncthreads();
+
+        // ---- re-stage the subchunks and accumulate weights * V
+#pragma unroll
+        for (int h = 0; h < ARES_DS4_ATTN_HEADS_PER_BLOCK; ++h) {
+            const float ts = tile_scale[h];
+            o0[h] *= ts;
+            o1[h] *= ts;
+        }
+        for (int s0 = 0; s0 < nt; s0 += ARES_DS4_ATTN_STAGE) {
+            const int ns = min(ARES_DS4_ATTN_STAGE, nt - s0);
+            stage(s0, ns);
+            __syncthreads();
+            for (int r = 0; r < ns; ++r) {
+                const int row_tile = s0 + r;
+                const uint32_t pr = *reinterpret_cast<const uint32_t*>(
+                    tile + ares_ds4_attn_tile_offset(r, c));
+                const float2 vv = __half22float2(*reinterpret_cast<const __half2*>(&pr));
+#pragma unroll
+                for (int h = 0; h < ARES_DS4_ATTN_HEADS_PER_BLOCK; ++h) {
+                    const float w = sc[h][row_tile];
+                    o0[h] = fmaf(w, vv.x, o0[h]);
+                    o1[h] = fmaf(w, vv.y, o1[h]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // ---- the piece's normalized output in the original domain, and its log2
+    // sum of exponentials. The staged tile's 16 KiB is reused for the 8x512
+    // floats of this block's heads.
+    __syncthreads();
+    float* out_tile = reinterpret_cast<float*>(tile_store);
+#pragma unroll
+    for (int h = 0; h < ARES_DS4_ATTN_HEADS_PER_BLOCK; ++h) {
+        const float den = den_run[h];
+        const float inv = den > 0.0f ? 1.0f / den : 0.0f;
+        out_tile[h * ARES_DS4_ATTN_D + c] = o0[h] * inv;
+        out_tile[h * ARES_DS4_ATTN_D + c + 1] = o1[h] * inv;
+    }
+    __syncthreads();
+
+    if (local < G) {
+        const int hl = (int)it.kv_head * G + local;
+        const uint32_t slot = ar.slot_base + it.slot;
+        if (lane == 0) {
+            const float den = den_run[warp];
+            st_lse[(size_t)slot * Hq + hl] =
+                den > 0.0f ? m_run[warp] + log2f(den) : -INFINITY;
+        }
+        float* dst = st_acc + ((size_t)slot * Hq + hl) * ARES_DS4_ATTN_D;
+#pragma unroll
+        for (int gi = 0; gi < ARES_DS4_ATTN_D / 32; ++gi) {
+            float x = out_tile[warp * ARES_DS4_ATTN_D + gi * 32 + lane];
+            if (unrotate) x = rotate32(x, lane);
+            dst[gi * 32 + lane] = x;
+        }
+    }
+}
+
+// Merges the partial states of each row and adds the learned attention sink.
+// Grid: (n_rows, n_head, 1), block 256, no shared memory.
+//
+// `rows[row].slot_base + i` for `i < rows[row].n_slots` names the states;
+// `st_acc[(slot * n_head + h) * dim]`, `st_lse[slot * n_head + h]` (base 2);
+// `sinks[h]` is scaled by log2(e). Rows with zero slots are left untouched.
+// The output `out[(row * n_head + h) * dim]` is in the original domain; call
+// `ares_ds4_attn_finish` for inverse RoPE + `fp8_round(32)`.
+extern "C" __global__ void __launch_bounds__(ARES_DS4_ATTN_THREADS) ares_ds4_attn_merge(
+    const AttnRow* rows, const float* st_acc, const float* st_lse, const float* sinks,
+    uint32_t n_rows, uint32_t n_head, uint32_t dim, float* out) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t h = blockIdx.y;
+    if (row >= n_rows || h >= n_head || dim == 0) return;
+    const AttnRow r = rows[row];
+    if (r.n_slots == 0) return;
+    const float sink_log2 = sinks[h] * ARES_DS4_LOG2_E;
+    float m = sink_log2;
+    for (uint32_t i = 0; i < r.n_slots; ++i) {
+        const uint32_t slot = r.slot_base + i;
+        m = fmaxf(m, st_lse[(size_t)slot * n_head + h]);
+    }
+    const bool empty = m == -INFINITY;
+    const float wsink = empty ? 0.0f : exp2f(sink_log2 - m);
+    for (uint32_t e = threadIdx.x; e < dim; e += blockDim.x) {
+        float x = 0.0f;
+        if (!empty) {
+            float acc = 0.0f;
+            float den = wsink;
+            for (uint32_t i = 0; i < r.n_slots; ++i) {
+                const uint32_t slot = r.slot_base + i;
+                const float lse = st_lse[(size_t)slot * n_head + h];
+                const float w = exp2f(lse - m);
+                den += w;
+                acc = fmaf(w, st_acc[((size_t)slot * n_head + h) * dim + e], acc);
+            }
+            if (den > 0.0f) x = acc / den;
+        }
+        out[((size_t)row * n_head + h) * dim + e] = x;
+    }
+}
+
+// Software E4M3 round of `e4m3_round` in the reference (ties to even,
+// saturating at +-448, subnormals of 2^-9). The value is f32; the arithmetic
+// is f64 as in the reference.
+static __device__ __forceinline__ float ares_ds4_attn_e4m3_round(float x) {
+    const double xd = fmin(fmax((double)x, -448.0), 448.0);
+    if (xd == 0.0) return (float)xd;
+    const double sign = xd < 0.0 ? -1.0 : 1.0;
+    const double a = fabs(xd);
+    if (a < 0.015625) {
+        double q = rint(a * 512.0);
+        q = fmin(fmax(q, 0.0), 8.0);
+        return (float)(sign * q * 0.001953125);
+    }
+    int exp = (int)floor(log2(a));
+    const double scaled = a * exp2((double)(3 - exp));
+    int m = (int)rint(scaled);
+    if (m == 16) {
+        exp += 1;
+        m = 8;
+    }
+    if (exp > 8) return (float)(sign * 448.0);
+    if (exp == 8 && m > 14) m = 14;
+    const double value = (double)m / 8.0 * exp2((double)exp);
+    return (float)(sign * value);
+}
+
+// The reference finish of the attention output: inverse RoPE of the last 64
+// values of each head (the frequencies are the layer's `rope_dim / 2` f64
+// frequencies, forward at `positions[row]` with the sign negated), then
+// `fp8_round(32)` over the head's 512 values. Grid (n_rows, n_head, 1), block
+// 256, no shared memory. The table is shared by `finish_f32` in the ds4 module
+// when that kernel is present; this one is self-contained for tests.
+extern "C" __global__ void __launch_bounds__(ARES_DS4_ATTN_THREADS) ares_ds4_attn_finish(
+    float* out, const uint32_t* positions, const double* freqs, uint32_t n_rows, uint32_t n_head,
+    uint32_t dim) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t h = blockIdx.y;
+    if (row >= n_rows || h >= n_head || dim != ARES_DS4_ATTN_D) return;
+    float* v = out + ((size_t)row * n_head + h) * ARES_DS4_ATTN_D;
+    const uint32_t pos = positions[row];
+
+    if (threadIdx.x < 32) {
+        const int i = (int)threadIdx.x;
+        const double angle = (double)pos * freqs[i] * -1.0;
+        double s, c;
+        sincos(angle, &s, &c);
+        const int at = (int)dim - 64 + 2 * i;
+        const double x0 = (double)v[at];
+        const double x1 = (double)v[at + 1];
+        v[at] = (float)(x0 * c - x1 * s);
+        v[at + 1] = (float)(x0 * s + x1 * c);
+    }
+    __syncthreads();
+
+    const int lane = (int)threadIdx.x & 31;
+    const int warp = (int)threadIdx.x >> 5;
+    const int nwarps = (int)(blockDim.x >> 5);
+    const int groups = (int)dim / 32;
+    for (int grp = warp; grp < groups; grp += nwarps) {
+        const int at = grp * 32 + lane;
+        double amax = fabs((double)v[at]);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            amax = fmax(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        }
+        amax = fmax(amax, 1e-4);
+        const double scale = exp2(ceil(log2(amax / 448.0)));
+        const double q = fmin(fmax((double)v[at] / scale, -448.0), 448.0);
+        const float rounded = ares_ds4_attn_e4m3_round((float)q);
+        v[at] = (float)((double)rounded * scale);
+    }
+}
+
+// SwiGLU of the shared expert with the layer's clamp, quantized for the down
+// product: y = silu(min(gate, lim)) * clamp(up, -lim, lim) over n_values (a
+// multiple of 32) in the layout of ares_quantize_act. Grid
+// ceil(n_values / 4 / 256), 256 threads.
+ARES_KERNEL ares_ds4_swiglu_clamp_quant(const float* gate, const float* up, float lim, int8_t* q,
+                                        uint32_t n_values) {
+    const size_t chunk = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const bool live = chunk < (n_values >> 2);
+    float4 y = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (live) {
+        const float4 g = reinterpret_cast<const float4*>(gate)[chunk];
+        const float4 u = reinterpret_cast<const float4*>(up)[chunk];
+        y = make_float4(ares_swiglu_clamped(g.x, u.x, lim), ares_swiglu_clamped(g.y, u.y, lim),
+                        ares_swiglu_clamped(g.z, u.z, lim), ares_swiglu_clamped(g.w, u.w, lim));
+    }
+    ares_quant_chunk(y, live, chunk, q, n_values);
+}
+
+// SwiGLU of the shared expert with the layer's clamp as f16 activations: y =
+// silu(min(gate, lim)) * clamp(up, -lim, lim) for n_rows rows of n_in values (a
+// multiple of 32), in the layout of ares_swiglu_f16. Grid n_rows, one block
+// per row.
+ARES_KERNEL ares_ds4_swiglu_clamp_f16(const float* gate, const float* up_in, float lim, __half* out,
+                                      uint32_t n_rows, uint32_t n_in) {
+    __shared__ float partial[32];
+    const uint32_t row = blockIdx.x;
+    const uint32_t chunks = n_in >> 2;
+    const float4* g = reinterpret_cast<const float4*>(gate + static_cast<size_t>(row) * n_in);
+    const float4* u = reinterpret_cast<const float4*>(up_in + static_cast<size_t>(row) * n_in);
+    float4 y[ARES_SWIGLU_F16_RESIDENT];
+    float m = 0.0f;
+#pragma unroll
+    for (int k = 0; k < ARES_SWIGLU_F16_RESIDENT; k++) {
+        const uint32_t c = threadIdx.x + k * blockDim.x;
+        y[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (c < chunks) {
+            const float4 gg = g[c];
+            const float4 uu = u[c];
+            y[k] = make_float4(ares_swiglu_clamped(gg.x, uu.x, lim), ares_swiglu_clamped(gg.y, uu.y, lim),
+                               ares_swiglu_clamped(gg.z, uu.z, lim), ares_swiglu_clamped(gg.w, uu.w, lim));
+        }
+        m = fmaxf(m, ares_f16_act_max4(y[k]));
+    }
+    m = ares_f16_act_block_max(m, partial);
+    float down, up;
+    ares_f16_act_scale(m, &down, &up);
+    __half* dst = out + static_cast<size_t>(row) * ares_f16_act_pitch(n_in);
+#pragma unroll
+    for (int k = 0; k < ARES_SWIGLU_F16_RESIDENT; k++) {
+        const uint32_t c = threadIdx.x + k * blockDim.x;
+        if (c < chunks) {
+            ares_f16_act_store(dst, c, y[k], down);
+        }
+    }
+    if (threadIdx.x == 0) {
+        ares_f16_act_factors(out, n_in, n_rows)[row] = up;
+    }
+}
+
+// Engram kernels of DeepSeek-V4.1: the IQ4_NL table rows decoded to f32
+// rounded to bf16, and the per-stream gate and value update of the residual.
+//
+// The formulas follow `crates/model/src/deepseek41/reference/mod.rs`
+// (`apply_engram`, `engram_hash_rows`) and `reference/ops.rs` (`bf16_round`).
+// The IQ4_NL decoder is the shared one of `weight_value.cuh` (the same
+// `ares_kvalues_iq4nl` table as `ares_quant`).
+
+// The most bytes of one IQ4_NL row staged in shared memory: 256 values = 8
+// blocks of 18 bytes = 144 bytes, the real Engram row.
+#define ARES_DS4_ENGRAM_MAX_ROW_BYTES 144
+
+// The values of one thread of a 256-thread block for a row of 5120 values
+// (the model's `n_embd`), kept in registers between the sums and the update.
+#define ARES_DS4_ENGRAM_RESIDENT 20
+
+// `staged` holds `rows` IQ4_NL rows, each `row_dim` values in `row_bytes`
+// bytes (`row_dim = 256`, `row_bytes = 144`), row after row. Row `r` is one
+// hash column of one token (`r = token * cols + column`, with
+// `cols = (ngram_size - 1) * heads_per_ngram`), staged by the host in the
+// order `engram_hash_rows` returns the hashes. The output row
+// `out[r * row_dim + e]` is `bf16_round(d * kvalues[nibble])`, so the rows of
+// one token are the `cols * row_dim` input values of `engram_kv`.
+//
+// Grid rows, 256 threads, one shared row buffer of at most 144 bytes.
+ARES_KERNEL ares_ds4_engram_dequant(const uint8_t* staged, uint32_t rows, uint32_t row_bytes,
+                                    uint32_t row_dim, uint32_t ty, float* out) {
+    __shared__ __align__(16) uint8_t sh[ARES_DS4_ENGRAM_MAX_ROW_BYTES];
+    const uint32_t r = blockIdx.x;
+    if (r >= rows) return;
+    const uint8_t* row = staged + uint64_t(r) * row_bytes;
+    for (uint32_t b = threadIdx.x; b < row_bytes; b += blockDim.x) {
+        sh[b] = row[b];
+    }
+    __syncthreads();
+    float* dst = out + uint64_t(r) * row_dim;
+    for (uint32_t e = threadIdx.x; e < row_dim; e += blockDim.x) {
+        const float v = ares_embed_value(sh, ty, e);
+        dst[e] = ares_ds4_bf16_round(v);
+    }
+}
+
+static __device__ __forceinline__ double ares_ds4_warp_sum_f64(double v) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, offset);
+    }
+    return v;
+}
+
+static __device__ __forceinline__ double ares_ds4_block_sum_f64(double v, double* partial) {
+    v = ares_ds4_warp_sum_f64(v);
+    const uint32_t lane = threadIdx.x & 31;
+    if (lane == 0) {
+        partial[threadIdx.x >> 5] = v;
+    }
+    __syncthreads();
+    const uint32_t n_warps = blockDim.x >> 5;
+    return ares_ds4_warp_sum_f64(lane < n_warps ? partial[lane] : 0.0);
+}
+
+// Applies the Engram gate and value update of every stream of every token, in
+// place. `h` is `[rows][hc][dim]` f32; `kv` is `[rows][hc + 1][dim]` f32, the
+// `engram_kv @ gathered` product of each token with the keys in streams
+// `0..hc` and the shared value in stream `hc`; `w` is `[hc][dim]` f32
+// (`engram_gate.weight`, stream-major). For each row `t` and stream `s`:
+//
+//   sh  = sum_d h[s][d]^2
+//   sk  = sum_d kv[s][d]^2
+//   sd  = sum_d h[s][d] * w[s][d] * kv[s][d]       (the sums in f64)
+//   dot = sd * (1 / sqrt(sh / dim + eps))
+//            * (1 / sqrt(sk / dim + eps)) / sqrt(dim)
+//   gate = sigmoid(copysign(sqrt(max(abs(dot), 1e-6)), dot))
+//   h[s][d] += gate * kv[hc][d]
+//
+// `gate` is rounded to f32 before the update, as the reference does. Grid
+// `(hc, rows)`, 256 threads, shared 32 doubles (256 B).
+ARES_KERNEL ares_ds4_engram_gate(float* h, const float* kv, const float* w, uint32_t hc,
+                                 uint32_t dim, uint32_t rows, float eps) {
+    __shared__ double partial[32];
+    const uint32_t s = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (s >= hc || t >= rows) return;
+    const uint64_t hbase = (uint64_t(t) * hc + s) * dim;
+    const uint64_t kvbase = uint64_t(t) * (hc + 1) * dim;
+    const uint64_t kbase = kvbase + uint64_t(s) * dim;
+    const uint64_t vbase = kvbase + uint64_t(hc) * dim;
+    const uint64_t wbase = uint64_t(s) * dim;
+    const bool cached = dim <= blockDim.x * ARES_DS4_ENGRAM_RESIDENT;
+    float hv[ARES_DS4_ENGRAM_RESIDENT];
+    double sh = 0.0;
+    double sk = 0.0;
+    double sd = 0.0;
+    uint32_t j = 0;
+    for (uint32_t e = threadIdx.x; e < dim; e += blockDim.x, ++j) {
+        const float he = h[hbase + e];
+        const float ke = kv[kbase + e];
+        const float we = w[wbase + e];
+        if (cached) hv[j] = he;
+        sh += static_cast<double>(he) * static_cast<double>(he);
+        sk += static_cast<double>(ke) * static_cast<double>(ke);
+        sd += static_cast<double>(he) * static_cast<double>(we) * static_cast<double>(ke);
+    }
+    sh = ares_ds4_block_sum_f64(sh, partial);
+    __syncthreads();
+    sk = ares_ds4_block_sum_f64(sk, partial);
+    __syncthreads();
+    sd = ares_ds4_block_sum_f64(sd, partial);
+    const double width = static_cast<double>(dim);
+    const double rms_h = 1.0 / sqrt(sh / width + static_cast<double>(eps));
+    const double rms_k = 1.0 / sqrt(sk / width + static_cast<double>(eps));
+    double dot = sd * (rms_h * rms_k);
+    dot *= 1.0 / sqrt(width);
+    const double signed_dot = copysign(sqrt(fmax(fabs(dot), 1e-6)), dot);
+    const float gate = static_cast<float>(1.0 / (1.0 + exp(-signed_dot)));
+    const double g = static_cast<double>(gate);
+    j = 0;
+    for (uint32_t e = threadIdx.x; e < dim; e += blockDim.x, ++j) {
+        const double old =
+            cached ? static_cast<double>(hv[j]) : static_cast<double>(h[hbase + e]);
+        const double value = static_cast<double>(kv[vbase + e]);
+        h[hbase + e] = static_cast<float>(old + g * value);
     }
 }

@@ -288,6 +288,7 @@ impl ExpertKernels {
                             None,
                             n_rows,
                             groups,
+                            0.0,
                             choice,
                             launch,
                         )?

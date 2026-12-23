@@ -73,7 +73,7 @@ template <class T, int NB, int STAGES>
 static __device__ __forceinline__ void ares_er_gate_up(
     const uint64_t* __restrict__ expert_addr, uint32_t up_offset, uint8_t* plan_bytes, const __half* __restrict__ xh,
     const float* __restrict__ xscale, __half* __restrict__ hidden, float* __restrict__ hscale, uint32_t n_embd, uint32_t n_ff,
-    uint32_t n_experts, uint32_t n_pairs) {
+    uint32_t n_experts, uint32_t n_pairs, float lim) {
     constexpr uint32_t NMAX = 8 * NB;
     constexpr uint32_t STAGE_BYTES = NMAX * 256;
     extern __shared__ __align__(16) uint8_t smem[];
@@ -217,8 +217,8 @@ static __device__ __forceinline__ void ares_er_gate_up(
             for (int e = 0; e < 2; e++) {
                 const uint32_t col = nb * 8 + 2 * t + e;
                 const float s = col < count ? xscale[rows_sm[col]] : 0.0f;
-                const float h0 = ares_silu(acc_g[nb][e] * s) * (acc_u[nb][e] * s);
-                const float h1 = ares_silu(acc_g[nb][2 + e] * s) * (acc_u[nb][2 + e] * s);
+                const float h0 = ares_swiglu_clamped(acc_g[nb][e] * s, acc_u[nb][e] * s, lim);
+                const float h1 = ares_swiglu_clamped(acc_g[nb][2 + e] * s, acc_u[nb][2 + e] * s, lim);
                 acc_g[nb][e] = h0;
                 acc_g[nb][2 + e] = h1;
                 float m = fmaxf(fabsf(h0), fabsf(h1));
@@ -266,9 +266,10 @@ static __device__ __forceinline__ void ares_er_gate_up(
 #define ARES_ER_GATE_UP_KERNEL(NAME, T, NB, STAGES)                                                        \
     extern "C" __global__ void __launch_bounds__(ARES_ER_THREADS) NAME(                                   \
         const uint64_t* expert_addr, uint32_t up_offset, uint8_t* plan, const __half* xh, const float* xscale, \
-        __half* hidden, float* hscale, uint32_t n_embd, uint32_t n_ff, uint32_t n_experts, uint32_t n_pairs) { \
+        __half* hidden, float* hscale, uint32_t n_embd, uint32_t n_ff, uint32_t n_experts, uint32_t n_pairs, \
+        float lim) {                                                                                         \
         ares_er_gate_up<T, NB, STAGES>(expert_addr, up_offset, plan, xh, xscale, hidden, hscale, n_embd, n_ff, \
-                                       n_experts, n_pairs);                                                \
+                                       n_experts, n_pairs, lim);                                             \
     }
 
 // The gate and up kernels of a type by tile (8 NB pairs): the stages of activations in

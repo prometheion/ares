@@ -190,7 +190,7 @@ template <class T, int NB>
 static __device__ __forceinline__ void ares_expert_gate_up_whole_rows(
     const uint8_t* gate, const uint8_t* up, const int8_t* __restrict__ aq, const float2* __restrict__ ad,
     const uint8_t* smem, uint32_t mask, uint32_t n_in, uint32_t n_ff, uint32_t tile, uint32_t warp,
-    uint32_t lane, float (&hidden)[ARES_MAX_BATCH][32]) {
+    uint32_t lane, float lim, float (&hidden)[ARES_MAX_BATCH][32]) {
     constexpr int GPW = 32 / T::LANES;
     constexpr int VPG = 32 / (ARES_EXPERT_GU_WARPS * GPW);
     static_assert(VPG >= 1 && ARES_EXPERT_GU_WARPS * GPW * VPG == 32, "a block is one group of 32 values");
@@ -267,7 +267,7 @@ static __device__ __forceinline__ void ares_expert_gate_up_whole_rows(
                 u += __shfl_xor_sync(0xffffffffu, u, offset);
             }
             if (sub == 0 && i < static_cast<int>(n_sel)) {
-                hidden[sel[i]][in_tile] = ares_silu(g) * u;
+                hidden[sel[i]][in_tile] = ares_swiglu_clamped(g, u, lim);
             }
         }
     }
@@ -300,7 +300,7 @@ static __device__ __forceinline__ void ares_expert_gate_up(
     const AresFarExpert* far, const uint8_t* __restrict__ record, const int8_t* __restrict__ aq,
     int8_t* __restrict__ hq,
     float2* __restrict__ hds, const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows,
-    uint32_t k, uint32_t order) {
+    uint32_t k, uint32_t order, float lim) {
     static_assert(32 % T::LANES == 0, "a block is shared by whole lanes of a warp");
     constexpr int VALUES = 32 / WARPS;
     static_assert(WARPS * VALUES == 32 && VALUES % P == 0, "a block is one group of 32 values");
@@ -375,7 +375,7 @@ static __device__ __forceinline__ void ares_expert_gate_up(
             const float2* ad =
                 reinterpret_cast<const float2*>(aq + ares_act_ds_offset(static_cast<size_t>(n_rows) * n_in));
             ares_expert_gate_up_whole_rows<T, NB>(gate, up, aq, ad, smem, mask, n_in, n_ff, tile, warp, lane,
-                                                  hidden);
+                                                  lim, hidden);
         }
     } else if (found) {
         const size_t row_bytes = static_cast<size_t>(n_in / T::BLOCK_VALUES) * T::BLOCK_BYTES;
@@ -407,7 +407,7 @@ static __device__ __forceinline__ void ares_expert_gate_up(
                         const float g = ares_warp_sum(acc[0][b]);
                         const float u = ares_warp_sum(acc[1][b]);
                         if (lane == 0) {
-                            hidden[b][in_tile] = ares_silu(g) * u;
+                            hidden[b][in_tile] = ares_swiglu_clamped(g, u, lim);
                         }
                     }
                 }
@@ -439,7 +439,7 @@ static __device__ __forceinline__ void ares_expert_gate_up(
                             const float g = ares_warp_sum(acc[2 * p][b]);
                             const float u = ares_warp_sum(acc[2 * p + 1][b]);
                             if (lane == 0) {
-                                hidden[b][warp * VALUES + v + p] = ares_silu(g) * u;
+                                hidden[b][warp * VALUES + v + p] = ares_swiglu_clamped(g, u, lim);
                             }
                         }
                     }
@@ -761,9 +761,9 @@ static __device__ __forceinline__ void ares_expert_down_rows(
         const uint8_t* pool, uint64_t stride, uint32_t up_offset, const int32_t* slot_of,       \
         const AresFarExpert* far, const uint8_t* record, const int8_t* aq, int8_t* hq,          \
         float2* hds, const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows,  \
-        uint32_t k, uint32_t order) {                                                           \
+        uint32_t k, uint32_t order, float lim) {                                                \
         ares_expert_gate_up<T, NB, false>(pool, stride, up_offset, slot_of, far, record, aq, hq, \
-                                          hds, host, n_in, n_ff, n_rows, k, order);              \
+                                          hds, host, n_in, n_ff, n_rows, k, order, lim);         \
     }
 
 // The same in the plain form's second shape: 4 warps of 8 values, 2 at a time, with at least
@@ -776,10 +776,10 @@ static __device__ __forceinline__ void ares_expert_down_rows(
         const uint8_t* pool, uint64_t stride, uint32_t up_offset, const int32_t* slot_of,       \
         const AresFarExpert* far, const uint8_t* record, const int8_t* aq, int8_t* hq,          \
         float2* hds, const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows,  \
-        uint32_t k, uint32_t order) {                                                           \
+        uint32_t k, uint32_t order, float lim) {                                                \
         ares_expert_gate_up<T, NB, false, 4, 2>(pool, stride, up_offset, slot_of, far, record,  \
                                                 aq, hq, hds, host, n_in, n_ff, n_rows, k,       \
-                                                order);                                         \
+                                                order, lim);                                    \
     }
 
 // The same in the whole-row form.
@@ -788,9 +788,9 @@ static __device__ __forceinline__ void ares_expert_down_rows(
         const uint8_t* pool, uint64_t stride, uint32_t up_offset, const int32_t* slot_of,       \
         const AresFarExpert* far, const uint8_t* record, const int8_t* aq, int8_t* hq,          \
         float2* hds, const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows,  \
-        uint32_t k, uint32_t order) {                                                           \
+        uint32_t k, uint32_t order, float lim) {                                                \
         ares_expert_gate_up<T, NB, true>(pool, stride, up_offset, slot_of, far, record, aq, hq,  \
-                                         hds, host, n_in, n_ff, n_rows, k, order);               \
+                                         hds, host, n_in, n_ff, n_rows, k, order, lim);          \
     }
 
 // Defines the down kernel `NAME` for the weight type `T` and steps of up to NB rows.

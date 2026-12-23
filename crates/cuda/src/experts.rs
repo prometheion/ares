@@ -653,6 +653,8 @@ pub struct ExpertKernels {
     select: Function,
     pick: Function,
     group: Function,
+    select_sqrt_softplus: Function,
+    pick_sqrt_softplus: Function,
     select_pruned: Function,
     pick_pruned: Function,
     predict_logits: Function,
@@ -722,6 +724,8 @@ impl ExpertKernels {
             select: module.function("ares_expert_select")?,
             pick: module.function("ares_expert_pick")?,
             group: module.function("ares_expert_group")?,
+            select_sqrt_softplus: module.function("ares_expert_select_sqrt_softplus")?,
+            pick_sqrt_softplus: module.function("ares_expert_pick_sqrt_softplus")?,
             select_pruned: module.function("ares_expert_select_pruned")?,
             pick_pruned: module.function("ares_expert_pick_pruned")?,
             predict_logits: module.function("ares_expert_predict_logits")?,
@@ -803,6 +807,86 @@ impl ExpertKernels {
             self.logits(stream, shape, router, act, logits, n_rows)?;
             self.select(stream, shape, logits, slot_table, record, n_rows, token)
         }
+    }
+
+    /// Routes `n_rows` rows through the DeepSeek-V4.1 router: the router's logits
+    /// ([`ExpertKernels::logits`]), then for each expert
+    /// `score = sqrt(softplus(logit))`, `biased = score + bias`, the `top_k`
+    /// experts with the largest biased score (equal values: the lower index
+    /// first), and the weights `score / (sum of picked scores + 1e-20) *
+    /// route_scale`. Everything goes into the route record at `record` as
+    /// [`ExpertKernels::route`] writes it.
+    ///
+    /// # Safety
+    ///
+    /// Those of [`ExpertKernels::route`], with `bias` `n_experts` f32 values,
+    /// 4-byte aligned, on the stream's device, alive and unchanged until the
+    /// launches have run.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn route_sqrt_softplus(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        router: DevicePtr,
+        act: DevicePtr,
+        logits: DevicePtr,
+        bias: DevicePtr,
+        slot_table: DevicePtr,
+        record: DevicePtr,
+        n_rows: u32,
+        token: u32,
+        route_scale: f32,
+    ) -> Result<()> {
+        shape.check()?;
+        check_rows(n_rows)?;
+        check_align("router matrix", router, 4)?;
+        check_align("activations", act, 16)?;
+        check_align("router logits", logits, 4)?;
+        check_align("router bias", bias, 4)?;
+        check_align("slot table", slot_table, 4)?;
+        check_align("route record", record, 4)?;
+        // SAFETY: the caller's guarantee.
+        unsafe { self.logits(stream, shape, router, act, logits, n_rows)? };
+        let threads = shape.n_experts.next_multiple_of(32);
+        if n_rows == 1 {
+            let args = Args::new()
+                .ptr(logits)
+                .ptr(bias)
+                .u32(shape.n_experts)
+                .u32(shape.top_k)
+                .f32(route_scale)
+                .ptr(slot_table)
+                .ptr(record)
+                .u32(token);
+            // SAFETY: the argument list matches ares_expert_select_sqrt_softplus.
+            return unsafe {
+                self.select_sqrt_softplus.launch(stream, [1, 1, 1], [threads, 1, 1], 0, args)
+            };
+        }
+        let args = Args::new()
+            .ptr(logits)
+            .ptr(bias)
+            .ptr(record)
+            .u32(shape.n_experts)
+            .u32(shape.top_k)
+            .f32(route_scale)
+            .u32(n_rows)
+            .u32(0)
+            .u32(n_rows);
+        // SAFETY: the argument list matches ares_expert_pick_sqrt_softplus.
+        unsafe {
+            self.pick_sqrt_softplus.launch(stream, [n_rows, 1, 1], [threads, 1, 1], 0, args)?
+        };
+        let args = Args::new()
+            .ptr(logits)
+            .ptr(slot_table)
+            .ptr(record)
+            .u32(shape.n_experts)
+            .u32(shape.top_k)
+            .u32(n_rows)
+            .u32(token);
+        // SAFETY: the argument list matches ares_expert_group.
+        unsafe { self.group.launch(stream, [1, 1, 1], [threads, 1, 1], 0, args) }
     }
 
     /// [`ExpertKernels::route`] with pruning: the same picks and weights go
@@ -1320,6 +1404,55 @@ impl ExpertKernels {
                 host,
                 n_rows,
                 groups,
+                0.0,
+                &choice,
+                Launch::Both,
+            )
+        }
+    }
+
+    /// [`ExpertKernels::experts`] with the DeepSeek-V4.1 clamp: when `lim > 0`,
+    /// each picked expert's gate is capped at `lim` and its up value clamped to
+    /// `[-lim, lim]` before `silu(gate) * up`. `lim` of 0 or less clamps nothing
+    /// and computes what [`ExpertKernels::experts`] computes.
+    ///
+    /// # Safety
+    ///
+    /// Those of [`ExpertKernels::experts`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn experts_clamped(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        pool: DevicePtr,
+        slot_table: DevicePtr,
+        far: Option<DevicePtr>,
+        record: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        out: DevicePtr,
+        host: Option<DevicePtr>,
+        n_rows: u32,
+        groups: Option<u32>,
+        lim: f32,
+    ) -> Result<()> {
+        let choice = self.choice(shape);
+        // SAFETY: the caller's guarantee.
+        unsafe {
+            self.experts_with(
+                stream,
+                shape,
+                pool,
+                slot_table,
+                far,
+                record,
+                act,
+                hidden,
+                out,
+                host,
+                n_rows,
+                groups,
+                lim,
                 &choice,
                 Launch::Both,
             )
@@ -1347,6 +1480,7 @@ impl ExpertKernels {
         host: Option<DevicePtr>,
         n_rows: u32,
         groups: Option<u32>,
+        lim: f32,
         choice: &ExpertChoice,
         launch: Launch,
     ) -> Result<()> {
@@ -1402,7 +1536,8 @@ impl ExpertKernels {
             .u32(shape.n_ff)
             .u32(n_rows)
             .u32(shape.top_k)
-            .u32(order);
+            .u32(order)
+            .f32(lim);
         let tiles = shape.n_ff / GATE_UP_VALUES;
         let (gate_up, threads) = match gate_up_w4 {
             Some(w4) => (w4, GATE_UP_W4_THREADS),
@@ -1990,6 +2125,35 @@ impl ExpertRowKernels {
         act: DevicePtr,
         hidden: DevicePtr,
     ) -> Result<()> {
+        // SAFETY: the caller's guarantee.
+        unsafe {
+            self.rows_gate_up_clamped(
+                stream, shape, n_rows, tile, addresses, plan, act, hidden, 0.0,
+            )
+        }
+    }
+
+    /// [`ExpertRowKernels::rows_gate_up`] with the DeepSeek-V4.1 clamp: when
+    /// `lim > 0`, every output's gate is capped at `lim` and its up value clamped
+    /// to `[-lim, lim]` before `silu(gate) * up`; `lim` of 0 or less clamps
+    /// nothing.
+    ///
+    /// # Safety
+    ///
+    /// Those of [`ExpertRowKernels::rows_gate_up`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rows_gate_up_clamped(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        tile: u32,
+        addresses: DevicePtr,
+        plan: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        lim: f32,
+    ) -> Result<()> {
         let (pairs, index) = Self::check_call(shape, n_rows, tile)?;
         check_align("expert addresses", addresses, 8)?;
         check_align("plan", plan, 16)?;
@@ -2013,7 +2177,8 @@ impl ExpertRowKernels {
             .u32(shape.n_embd)
             .u32(shape.n_ff)
             .u32(shape.n_experts)
-            .u32(pairs);
+            .u32(pairs)
+            .f32(lim);
         let grid = [layout.max_items(), shape.n_ff / ROWS_WEIGHT_ROWS, 1];
         let shared = rows_gate_up_shared(*table, tile) as u32;
         // SAFETY: the argument list matches the ares_er_gate_up_* kernels; the ranges
@@ -2096,7 +2261,40 @@ impl ExpertRowKernels {
     ) -> Result<()> {
         // SAFETY: the caller's guarantees are those of the functions called.
         unsafe {
-            self.rows_gate_up(stream, shape, n_rows, tile, addresses, plan, act, hidden)?;
+            self.rows_experts_clamped(
+                stream, shape, n_rows, tile, addresses, plan, act, hidden, out, 0.0,
+            )
+        }
+    }
+
+    /// [`ExpertRowKernels::rows_experts`] with the DeepSeek-V4.1 clamp, applied
+    /// by [`ExpertRowKernels::rows_gate_up_clamped`]; the down product is the
+    /// same one as [`ExpertRowKernels::rows_down`]. `lim` of 0 or less clamps
+    /// nothing.
+    ///
+    /// # Safety
+    ///
+    /// Those of [`ExpertRowKernels::rows_gate_up_clamped`] and
+    /// [`ExpertRowKernels::rows_down`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn rows_experts_clamped(
+        &self,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        tile: u32,
+        addresses: DevicePtr,
+        plan: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        out: DevicePtr,
+        lim: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantees are those of the functions called.
+        unsafe {
+            self.rows_gate_up_clamped(
+                stream, shape, n_rows, tile, addresses, plan, act, hidden, lim,
+            )?;
             self.rows_down(stream, shape, n_rows, tile, addresses, plan, hidden, out)
         }
     }
