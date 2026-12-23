@@ -91,6 +91,7 @@ mod places;
 mod ram;
 mod ssd;
 
+use anchors::For;
 pub(crate) use anchors::Incoming;
 pub use ram::RamCounters;
 
@@ -111,6 +112,18 @@ pub use ssd::{SsdConfig, SsdCounters, SsdGate, SsdLog};
 /// without waiting for the drive. With a level on SSD it is also the floor of
 /// pages: what passes through RAM on its way to the drive and back.
 pub(crate) const RESERVE: u64 = 16;
+
+/// How often a waiting request asks the drive while no request starts or ends: for a run, for the
+/// checkpoint of it that went again, and once more as it starts.
+const ASKS: u32 = 3;
+
+/// What a waiting request has asked the drive for ([`Cache::probe_for`]): how many times since
+/// `seen` requests had started and ended.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Asks {
+    seen: u64,
+    count: u32,
+}
 
 /// What a look into the index found for a text.
 pub(crate) struct Probe {
@@ -1174,6 +1187,42 @@ impl Cache {
         chain: &Chain,
         tokens: &[u64],
     ) -> Probe {
+        self.look(pool, exec, chain, tokens, true)
+    }
+
+    /// [`Cache::probe`] for a request that waits, which has asked the drive for `asks` so far.
+    /// Once it has asked [`ASKS`] times and no request has started or ended since, it goes on
+    /// with what the devices have. What came back can go again before the request starts: what
+    /// comes for several at once can be more than the cache holds, and a place may lie in a chunk
+    /// that the allowance has no room for. Until 2026-12-23 each look asked the drive again then,
+    /// for ever (#491, found by `tests/cache/histories.rs`).
+    pub(crate) fn probe_for(
+        &mut self,
+        pool: &mut PagePool,
+        exec: Option<&mut dyn Executor>,
+        chain: &Chain,
+        tokens: &[u64],
+        asks: &mut Asks,
+    ) -> Probe {
+        let seen = self.anchors.turns_seen();
+        if asks.seen != seen {
+            *asks = Asks { seen, count: 0 };
+        }
+        let imports = |cache: &Self| cache.ssd.as_ref().map_or(0, |ssd| ssd.imports());
+        let before = imports(self);
+        let probe = self.look(pool, exec, chain, tokens, asks.count < ASKS);
+        asks.count += u32::from(imports(self) != before);
+        probe
+    }
+
+    fn look(
+        &mut self,
+        pool: &mut PagePool,
+        exec: Option<&mut dyn Executor>,
+        chain: &Chain,
+        tokens: &[u64],
+        ask: bool,
+    ) -> Probe {
         let mut exec = exec;
         let looked = &tokens[..tokens.len() - 1];
         let mut found = self.index.lookup_chain(chain, looked);
@@ -1214,7 +1263,7 @@ impl Cache {
         }
         // What the index does not have may be on SSD: a run of pages that is
         // brought back holds the prompt as a page that is being computed does.
-        if self.ssd.is_some() && found.computing.is_none() {
+        if ask && self.ssd.is_some() && found.computing.is_none() {
             let total = looked.len() / self.cells_per_page as usize;
             let owner = self.import_owner();
             // Where the cache can resume already: what comes back must lie deeper.
@@ -1231,7 +1280,7 @@ impl Cache {
                 ssd.want(&mut self.index, chain, looked, cells, have, total, beyond, owner);
         }
         // A checkpoint the index lost on a page it holds may be on the drive.
-        if self.recurrent && self.ssd.is_some() && found.computing.is_none() {
+        if ask && self.recurrent && self.ssd.is_some() && found.computing.is_none() {
             found.computing = self.want_state(&found, tokens.len() as u64);
         }
         let cached = found.cells(self.cells_per_page).min(tokens.len() as u64);

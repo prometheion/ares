@@ -249,11 +249,12 @@ devices found nothing on the drive.)
    next look does not ask the store for that run again (`Ssd::cut`); the prompt computes from
    what the cache has, and a later look tries again. Without this, a run that never found a
    place was read about 17 times a second while its prompt waited for ever.
-9. **Asked again as it starts.** A prompt looks again as it starts, as what it waited for may have
-   gone, and goes back in line for what the drive has, but once only until another request has
-   started or ended (`Active::asked_late`); else it starts with what the devices have. What comes back
-   for several prompts can be more than the cache holds: each found its own gone as it started, asked
-   for it again, and all of them went back in line for ever (#491).
+9. **Asked three times.** What came back can go again before the prompt starts: what comes for
+   several prompts can be more than the cache holds, and a place may lie in a chunk that the allowance
+   has no room for. The trim after a pump leaves what has just come back (`For::Trim`), and a prompt
+   asks the drive again when it finds its own gone, also as it starts; but while no other request
+   starts or ends only three times (`Cache::probe_for`), then it starts with what the devices have.
+   Each look asked again before, for ever (#491).
 10. **Pages for those that run.** A run gives its pages of the pool up when a running request finds
     no other (`Cache::runs_give_way`), and is cut. Without this the running request was ended with
     `length` in the middle of its reply, as one that fills the pool alone (#491).

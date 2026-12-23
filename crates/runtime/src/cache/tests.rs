@@ -2,7 +2,7 @@
 
 use ares_state::Priority;
 
-use super::anchors::{For, Newcomer};
+use super::anchors::Newcomer;
 use super::*;
 
 impl Cache {

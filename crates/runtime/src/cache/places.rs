@@ -3,7 +3,7 @@
 
 use ares_api::LostState;
 
-use super::anchors::{For, Incoming, Newcomer};
+use super::anchors::{Incoming, Newcomer};
 use super::*;
 
 /// How a free place ranks for a new checkpoint, the least first: whether the
@@ -342,13 +342,13 @@ impl Cache {
     /// such checkpoints whose memory is over the floor's by less than `over`.
     /// Until #491 one of them went for 9 984 bytes, at every trim, and the end
     /// state stayed: 99 328 rows replayed on Flash-Next over two cards.
-    pub(super) fn give_up_toward_floor(&mut self, over: u64) -> bool {
+    pub(super) fn give_up_toward_floor(&mut self, over: u64, why: For) -> bool {
         let in_ram = self.in_ram.as_ref().map_or(0, RamLevel::checkpoints);
         let few = self.index.checkpoints() as u64 + in_ram <= u64::from(super::FLOOR_PLACES);
         if few && self.places_held() < self.place_floor + over {
             return false;
         }
-        self.give_up_first(For::Floor)
+        self.give_up_first(why)
     }
 
     /// Gives up the checkpoint of the index that goes first ([`super::anchors`]).
@@ -359,7 +359,7 @@ impl Cache {
         self.lose(
             first.hash,
             match why {
-                For::Floor => LostState::MemoryTaken,
+                For::Floor | For::Trim => LostState::MemoryTaken,
                 For::New(..) | For::Free => LostState::NewerTaken,
             },
         );

@@ -840,6 +840,11 @@ impl Ssd {
         }
     }
 
+    /// The runs and checkpoints asked for so far.
+    pub(super) fn imports(&self) -> u64 {
+        self.counters.imports
+    }
+
     /// Whether anything is on its way: the conductor does not sleep for long
     /// while it is.
     fn busy(&self) -> bool {

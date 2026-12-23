@@ -419,7 +419,7 @@ impl Cache {
                 Some((_, Item::Checkpoint, hash)) => {
                     dropped += self.ram_give_up(Item::Checkpoint, hash);
                 }
-                None if self.give_up_toward_floor(self.bytes) => dropped += 1,
+                None if self.give_up_toward_floor(self.bytes, For::Trim) => dropped += 1,
                 None => break,
             }
         }
@@ -550,7 +550,7 @@ impl Cache {
         // not lie in stay for less than a page of K and V: what is more is the running
         // sequences'.
         let over = page_bytes.min(self.bytes);
-        while self.places_held() > self.place_floor && self.give_up_toward_floor(over) {
+        while self.places_held() > self.place_floor && self.give_up_toward_floor(over, For::Floor) {
             dropped += 1;
             gone = true;
         }

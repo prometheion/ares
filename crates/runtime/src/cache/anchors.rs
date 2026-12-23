@@ -114,6 +114,9 @@ pub(super) enum For {
     New(Newcomer),
     /// The memory goes down to the floor.
     Floor,
+    /// The same between steps: what has come back from the drive stays until the requests that
+    /// wait for it have looked ([`Cache::all_looked`]).
+    Trim,
     /// Room for anything: only what later requests have left behind goes.
     Free,
 }
@@ -191,6 +194,11 @@ impl Anchors {
 
     fn tick(&mut self) -> u64 {
         self.clock += 1;
+        self.clock
+    }
+
+    /// The requests that have started and ended.
+    pub(super) fn turns_seen(&self) -> u64 {
         self.clock
     }
 
@@ -374,7 +382,7 @@ impl Cache {
         let resumed = self.resumed.map(|(_, hash)| hash);
         let new = match why {
             For::New(new) => Some(new),
-            For::Floor | For::Free => None,
+            For::Floor | For::Trim | For::Free => None,
         };
         // The conversation it is for; for no one's, the one used last.
         let newest = new.and_then(|new| self.anchors.turn(new.by)).or(turns.last());
@@ -449,6 +457,7 @@ impl Cache {
         let anchor = |hash| turns.iter().any(|turn| turn.at == Some(hash));
         // The first of the least: the ranking's order among equals.
         let (least, first) = (ranks.iter())
+            .filter(|rank| why != For::Trim || !self.anchors.landed.contains(&rank.hash))
             .filter(|rank| {
                 why != For::Free || (rank.aged && resumed != Some(rank.hash) && !anchor(rank.hash))
             })

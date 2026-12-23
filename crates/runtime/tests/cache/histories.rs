@@ -24,7 +24,7 @@
 
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use ares_api::{Engine, Event, FinishReason, Role};
@@ -35,6 +35,11 @@ use super::*;
 
 /// The seeds that stay in the suite: every kind of history several times.
 const SEEDS: Range<u64> = 0..96;
+/// And those that found something: a request ended in the middle of its reply for a run from the
+/// drive that held the pool (780), prompts that waited for ever for a checkpoint of the drive as
+/// the writer held every buffer (52, 396, 796) and as it went each time before the prompt started
+/// (2095).
+const FOUND: [u64; 5] = [52, 396, 780, 796, 2095];
 
 const CONTEXT: u32 = 4096;
 /// The prompt's spacing between checkpoints, and the widest step (Flash-Next: 8192 cells in
@@ -670,31 +675,33 @@ fn reference() -> Runtime {
     Runtime::start(model.clone(), Box::new(host), config).unwrap()
 }
 
-/// The seeds to play: [`SEEDS`], or those `ARES_TEST_HISTORIES` names (`from..to`, or one).
-fn seeds() -> (Range<u64>, bool) {
-    let Ok(named) = std::env::var("ARES_TEST_HISTORIES") else { return (SEEDS, false) };
+/// The seeds to play: [`SEEDS`] and [`FOUND`], or those `ARES_TEST_HISTORIES` names (`from..to`,
+/// or one).
+fn seeds() -> (Vec<u64>, bool) {
+    let Ok(named) = std::env::var("ARES_TEST_HISTORIES") else {
+        return (SEEDS.chain(FOUND).collect(), false);
+    };
     let number = |text: &str| text.trim().parse::<u64>().expect("a seed");
     match named.split_once("..") {
-        Some((from, to)) => (number(from)..number(to), true),
-        None => (number(&named)..number(&named) + 1, true),
+        Some((from, to)) => ((number(from)..number(to)).collect(), true),
+        None => (vec![number(&named)], true),
     }
 }
 
 #[test]
 fn every_request_of_a_made_up_history_ends_with_the_tokens_of_an_engine_without_a_cache() {
     let (seeds, by_hand) = seeds();
-    let says = seeds.end - seeds.start == 1;
-    let next = AtomicU64::new(seeds.start);
+    let says = seeds.len() == 1;
+    let next = AtomicUsize::new(0);
     let failed = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
                 let reference = reference();
                 loop {
-                    let seed = next.fetch_add(1, Ordering::Relaxed);
-                    if seed >= seeds.end {
+                    let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) else {
                         break;
-                    }
+                    };
                     let (case, rng) = Case::of(seed);
                     let author = Author { rng, reference: &reference, script: Vec::new(), asks: 0 };
                     let script = author.write(&case);

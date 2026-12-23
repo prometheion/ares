@@ -124,13 +124,15 @@ impl Conductor {
         // What the cache has for the prompt now. A request whose first
         // missing page another sequence is computing is held back. A request
         // that does not use the cache asks it nothing.
+        let mut asks = Asks::default();
         let (chain, cached, idle_full, idle_tail, waits_for, brought_back, wants) =
             match self.cache.as_mut().filter(|_| uses_cache) {
                 Some(cache) => {
                     let chain = cache.chain_for(&names, &lora_key);
                     // What RAM has of it comes back now, before the step is
                     // planned, so that the accounting sees the pages it took.
-                    let probe = cache.probe(&mut self.pool, Some(&mut *self.exec), &chain, &names);
+                    let exec = Some(&mut *self.exec as &mut dyn Executor);
+                    let probe = cache.probe_for(&mut self.pool, exec, &chain, &names, &mut asks);
                     let waits = probe.found.computing.map(|(hash, _)| hash);
                     (
                         chain,
@@ -201,6 +203,7 @@ impl Conductor {
             checkpoint_at: 0,
             waits_for,
             was_held: waits_for.is_some(),
+            asks,
             brought_back,
             looked_at: self.cache.as_ref().map_or(0, |cache| cache.evictions),
             cached_prompt: 0,
@@ -260,8 +263,9 @@ impl Conductor {
         let uses_cache = self.waiting[i].cache;
         let probe = match self.cache.as_mut().filter(|_| uses_cache) {
             Some(cache) => {
-                let a = &self.waiting[i];
-                Some(cache.probe(&mut self.pool, None, &a.chain, &a.names[..a.known as usize]))
+                let a = &mut self.waiting[i];
+                let names = &a.names[..a.known as usize];
+                Some(cache.probe_for(&mut self.pool, None, &a.chain, names, &mut a.asks))
             }
             None => None,
         };
