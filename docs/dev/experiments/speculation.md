@@ -1140,7 +1140,11 @@ What these runs changed in the way it is measured:
   against the least gain that stayed open at every start; four times the cost against the mean gain
   is an answer.
 - **In doubt** between a drafter and none the drafter stands: Flash-Next's block gained 12.9 % in the
-  mean and was not surely faster, and by hand it is, on code and tool calls.
+  mean and was not surely faster, and by hand it is, on code and tool calls. Its second start measured
+  what was open again, beside a copy of 104 GB on the same drive (499 s in all): none 22.2 tok/s cold
+  and 45.2 warm, the DFlash2 drafter 38.9 and 40.5, the block 34.0 before the time was over. None
+  drafts from then on, with the block still open. A drive under load decides more there than the
+  drafters do.
 
 Not seen by the measurement: its prompt has 2000 tokens at the most. Flash-Next reads a prompt of 12 000
 tokens at less than half the speed with a DFlash2 drafter (274 against 646), since such a prompt is not
