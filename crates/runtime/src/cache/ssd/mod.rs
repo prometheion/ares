@@ -407,6 +407,18 @@ const SYNC_EVERY: Duration = Duration::from_secs(10);
 /// How often the writer looks whether the checkpoints it holds back may go.
 const HOLD_LOOK: Duration = Duration::from_millis(5);
 
+/// The checkpoint of those the writer holds back that is written now: the oldest, once the hold
+/// is off, or once it holds every buffer. A prompt that gives up more checkpoints than it holds
+/// waits for the drive then as it waited before the hold, not for the end of the prompt, and one
+/// that waits for a checkpoint from the drive gets a buffer to read it into. Until 2026-12-23 only
+/// a checkpoint that came while the hold was on was counted: one that came in the moment it was
+/// off joined those held, and when it was on again the writer sat on every buffer. The prompt
+/// then waited for a buffer and the writer for the prompt, for ever (#491, found by
+/// `tests/cache/histories.rs`).
+fn held_next(held: &mut VecDeque<WriteJob>, hold: bool) -> Option<WriteJob> {
+    if hold && held.len() < STATE_BUFFERS { None } else { held.pop_front() }
+}
+
 fn writer(shared: Arc<Shared>, jobs: Receiver<WriteJob>, done: Sender<WriteDone>) {
     // When the oldest record that no sync has covered was written.
     let mut unsynced: Option<Instant> = None;
@@ -414,8 +426,7 @@ fn writer(shared: Arc<Shared>, jobs: Receiver<WriteJob>, done: Sender<WriteDone>
     // first. Pages are not: RAM waits for their buffers to make room.
     let mut held: VecDeque<WriteJob> = VecDeque::new();
     loop {
-        if !held.is_empty() && !shared.hold.load(Ordering::Acquire) {
-            let job = held.pop_front().expect("checked above");
+        if let Some(job) = held_next(&mut held, shared.hold.load(Ordering::Acquire)) {
             if !write_one(&shared, job, &mut unsynced, &done) {
                 break;
             }
@@ -453,23 +464,9 @@ fn writer(shared: Arc<Shared>, jobs: Receiver<WriteJob>, done: Sender<WriteDone>
         // Until 2026-12-07 it was written at once, ahead of them, and such a prompt read it from
         // the drive.
         let hold = shared.hold.load(Ordering::Acquire);
-        if job.kind == Kind::State && !hold && !held.is_empty() {
+        if job.kind == Kind::State && (hold || !held.is_empty()) {
+            shared.held.fetch_add(u64::from(hold), Ordering::Relaxed);
             held.push_back(job);
-            continue;
-        }
-        if job.kind == Kind::State && hold {
-            shared.held.fetch_add(1, Ordering::Relaxed);
-            held.push_back(job);
-            // When it holds every buffer, the oldest goes: a prompt that
-            // gives up more checkpoints than it holds waits for the drive as
-            // it waited before the hold, not for the end of the prompt.
-            if held.len() < STATE_BUFFERS {
-                continue;
-            }
-            let job = held.pop_front().expect("pushed above");
-            if !write_one(&shared, job, &mut unsynced, &done) {
-                break;
-            }
             continue;
         }
         if !write_one(&shared, job, &mut unsynced, &done) {
@@ -1239,6 +1236,23 @@ impl Drop for Ssd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However the held checkpoints came to be as many as there are buffers, one goes.
+    #[test]
+    fn the_writer_never_holds_every_buffer() {
+        let job = |i: usize| WriteJob {
+            kind: Kind::State,
+            hash: ChainHash::root(&i.to_le_bytes()),
+            parent: ChainHash::root(b""),
+            depth: 1,
+            parts: Vec::new(),
+        };
+        let mut held: VecDeque<WriteJob> = (0..STATE_BUFFERS).map(job).collect();
+        let first = held_next(&mut held, true).expect("one goes though the hold is on");
+        assert_eq!(first.hash, job(0).hash);
+        assert!(held_next(&mut held, true).is_none(), "the others wait for the prompt");
+        assert!(held_next(&mut held, false).is_some());
+    }
 
     #[test]
     fn the_hourly_line_names_the_hour_the_day_and_the_whole() {
