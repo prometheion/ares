@@ -812,9 +812,9 @@ session run on Vulkan devices with the kernels above.
 - **Prompts** run as on CUDA: wide steps, steps on lent VRAM and passes layer by layer
   ([flash-next-prompts.md](flash-next-prompts.md)) on the
   [many-row expert kernels](#the-many-row-expert-kernels). A device that cannot run those
-  (`MixtureGpu::no_expert_rows`: no `shaderFloat16` or `shaderBufferInt64Atomics`, or under 39 424
-  bytes of shared memory) reads
-  a prompt through the decode kernels eight rows a step, and the load's log says why;
+  (`MixtureGpu::no_expert_rows`: no `shaderFloat16` or `shaderBufferInt64Atomics`, under 39 424
+  bytes of shared memory, or workgroups of fewer than 1024 invocations) reads a prompt through the
+  decode kernels eight rows a step, and the load's log says why;
   `--ubatch-size` or `--batch-size` above eight is refused there by name.
 - **One queue** serves a device's streams: the misses a round waits for go up between the
   kernels, not beside them as over CUDA's copy engine.
