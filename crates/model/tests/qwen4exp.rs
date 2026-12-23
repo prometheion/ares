@@ -106,7 +106,7 @@ fn malformed_sizes_are_refused_before_allocating() {
         matches!(&e, Error::File(FileError::BadKey { key, .. }) if key == "qwen4exp.context_length"),
         "{e}"
     );
-    let e = refused("heads", 8, 4096, (1u64 << 63) + 4);
+    let e = refused("heads-ngram", 8, 4096, (1u64 << 63) + 4);
     assert!(
         matches!(&e, Error::Inconsistent { what } if what.contains("overflow the head count")),
         "{e}"
