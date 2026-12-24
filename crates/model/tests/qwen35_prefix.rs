@@ -69,7 +69,14 @@ fn floor_locks(parts: &[u64]) -> u64 {
 
 const PAGE: u32 = 128;
 
+/// The served model, when tests open GPUs of either backend ([`layouts`]).
 fn model_path() -> Option<common::ModelFile> {
+    let (cuda, vulkan) = (common::gpu::enabled(), common::gpu::vulkan_enabled());
+    (cuda || vulkan).then(common::synthetic_qwen35_path)
+}
+
+/// The served model for a test on CUDA alone.
+fn cuda_path() -> Option<common::ModelFile> {
     common::gpu::enabled().then(common::synthetic_qwen35_path)
 }
 
@@ -80,20 +87,24 @@ enum Layout {
     Card(u32),
     Tensor,
     Layer,
+    /// Everything on one Vulkan device.
+    VulkanCard(u32),
+    /// Two Vulkan devices, split by layers.
+    VulkanLayer,
 }
 
 impl Layout {
     fn spread(self) -> Spread {
         match self {
-            Layout::Card(_) => Spread::Single,
+            Layout::Card(_) | Layout::VulkanCard(_) => Spread::Single,
             Layout::Tensor => Spread::Tensor(vec![0.625, 0.375]),
-            Layout::Layer => Spread::Layer(vec![0.5, 0.5]),
+            Layout::Layer | Layout::VulkanLayer => Spread::Layer(vec![0.5, 0.5]),
         }
     }
 
     fn ordinals(self) -> Vec<u32> {
         match self {
-            Layout::Card(n) => vec![n],
+            Layout::Card(n) | Layout::VulkanCard(n) => vec![n],
             _ => vec![0, 1],
         }
     }
@@ -101,12 +112,21 @@ impl Layout {
 
 /// The layouts this machine can run.
 fn layouts() -> Vec<Layout> {
-    let count = device_count().unwrap();
-    let mut all = vec![Layout::Card(0)];
-    if count >= 2 {
-        all.extend([Layout::Card(1), Layout::Tensor, Layout::Layer]);
-    } else {
-        eprintln!("one GPU: the second card and the splits are not tested");
+    use common::gpu::TestDevice;
+    let mut all = Vec::new();
+    if common::gpu::enabled() {
+        all.push(Layout::Card(0));
+        if device_count().unwrap() >= 2 {
+            all.extend([Layout::Card(1), Layout::Tensor, Layout::Layer]);
+        } else {
+            eprintln!("one GPU: the second card and the splits are not tested");
+        }
+    }
+    if common::gpu::vulkan_enabled() {
+        all.push(Layout::VulkanCard(0));
+        if ares_vulkan::Device::count() >= 2 {
+            all.push(Layout::VulkanLayer);
+        }
     }
     all
 }
@@ -124,7 +144,7 @@ type Tweak<'a> = &'a dyn Fn(&mut RuntimeConfig, u64);
 /// The executor of the devices, remembering the picks of every step: the token
 /// and the logit of each row whose logits were wanted.
 struct Recording {
-    inner: GpuExecutor,
+    inner: Box<dyn Executor>,
     picks: Arc<Mutex<Vec<Pick>>>,
 }
 
@@ -247,16 +267,21 @@ fn rig_built(
     let model: Arc<dyn Model> =
         if cached { model } else { Arc::new(Wrapped::new(model).cache(false)) };
     let gpu = GpuConfig::new(&config, &*model);
-    let devices = layout
-        .ordinals()
-        .into_iter()
-        .map(|ordinal| Device::open(ordinal, Wait::Block).unwrap())
-        .collect();
-    let picks = Arc::new(Mutex::new(Vec::new()));
-    let executor = Recording {
-        inner: GpuExecutor::start_following(model.clone(), devices, gpu, machine).unwrap(),
-        picks: picks.clone(),
+    let inner: Box<dyn Executor> = match layout {
+        Layout::VulkanCard(_) | Layout::VulkanLayer => {
+            let open = <ares_vulkan::Device as common::gpu::TestDevice>::open;
+            let devices: Vec<ares_vulkan::Device> =
+                layout.ordinals().into_iter().map(open).collect();
+            Box::new(GpuExecutor::start_following(model.clone(), devices, gpu, machine).unwrap())
+        }
+        _ => {
+            let open = |ordinal| Device::open(ordinal, Wait::Block).unwrap();
+            let devices: Vec<Device> = layout.ordinals().into_iter().map(open).collect();
+            Box::new(GpuExecutor::start_following(model.clone(), devices, gpu, machine).unwrap())
+        }
     };
+    let picks = Arc::new(Mutex::new(Vec::new()));
+    let executor = Recording { inner, picks: picks.clone() };
     let runtime = Runtime::start(model, Box::new(executor), config).unwrap();
     // What the model says a checkpoint takes on each device is what its parts
     // took when they were opened.
@@ -730,7 +755,7 @@ fn a_row_computed_in_a_step_of_another_size_differs_by_rounding_only() {
     // prompt: rows replayed from a checkpoint, the last row alone. This reads
     // one prompt in steps of several sizes on one card and compares every
     // row's top logit with the steps of 128 rows.
-    let Some(path) = model_path() else { return };
+    let Some(path) = cuda_path() else { return };
     let options = Options {
         precision: Precision::Exact,
         max_rows: 128,
@@ -819,7 +844,7 @@ fn a_row_computed_in_a_step_of_another_size_differs_by_rounding_only() {
 #[test]
 fn the_checkpoints_give_their_memory_back_when_the_machine_runs_short() {
     use ares_runtime::{Machine, Rule};
-    let Some(path) = model_path() else { return };
+    let Some(path) = cuda_path() else { return };
     let resident = || {
         let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
         let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:")).unwrap_or("0 kB");
@@ -919,7 +944,7 @@ fn the_checkpoints_give_their_memory_back_when_the_machine_runs_short() {
 #[test]
 fn a_prompt_resumes_from_ssd_on_a_machine_without_room_for_checkpoints() {
     use ares_runtime::{Machine, Rule, SsdConfig};
-    let Some(path) = model_path() else { return };
+    let Some(path) = cuda_path() else { return };
     let written = |rig: &Rig, states: u64| {
         for _ in 0..2000 {
             let ssd = rig.snapshot().counters.ssd;

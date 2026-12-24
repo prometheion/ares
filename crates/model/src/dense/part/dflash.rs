@@ -8,10 +8,11 @@
 //!   memory, decoded on the host: the newest token of each sequence that
 //!   drafts, and the mask token once at open.
 //! - **Its draft head** is the draft plan's: the first rows of the output head
-//!   on the device that embeds (the draft vocabulary when there is one), in
+//!   on the drafter's device (the draft vocabulary when there is one), in
 //!   whatever layout they have, multiplied by the part's own products.
 //!
-//! The drafter is on the device of the draft plan. A layer split has none.
+//! The drafter is on the device of the draft plan. Under a layer split that is the last one,
+//! which gets the taps of the layers before its own with the rows (`part/handover.rs`).
 
 use ares_core::Ledger;
 use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu};
@@ -100,10 +101,14 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.dflash.inject_tree(kernels, stream, commits)
     }
 
-    /// Before block `i` (of the model, this part holds every block on the
-    /// drafter's device): the residual stream of the step's rows (of the
-    /// group being enqueued) when block `i` is a target layer.
+    /// Before block `i` of this part: the residual stream of the step's rows (of the
+    /// group being enqueued) when the block is a target layer, for the drafter here or
+    /// on its way to the drafter's device.
     pub(super) fn dflash_tap(&mut self, env: &StepEnv<'_, B>, i: usize) -> Result<(), ModelError> {
+        let layer = self.w.blocks[i].layer;
+        if !self.dflash.is_some() {
+            return self.hand_tap(env, layer);
+        }
         let x =
             self.scratch.ptr().offset(self.s.x + u64::from(self.row_base) * u64::from(self.d) * 4);
         let at = TapAt {
@@ -114,7 +119,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             first: self.row_base,
             rows: env.dims.n_rows,
         };
-        self.dflash.tap(&self.kernels, env.stream, i, || at)
+        self.dflash.tap(&self.kernels, env.stream, layer, || at)
     }
 
     /// After the model's blocks: the step's rows into the drafter's ring.
@@ -143,13 +148,13 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.lora_step.set(None);
         let active = std::mem::take(&mut self.lora_active);
         let result = (|| {
-            let embed = self.embed.as_ref().ok_or_else(|| {
+            let table = self.dflash_table.as_ref().ok_or_else(|| {
                 invalid("the DFlash drafter needs the embedding table in host memory")
             })?;
-            let shape = embed.table().shape();
+            let shape = table.shape();
             let decode = |token: u32| -> Vec<f32> {
                 let mut out = vec![0f32; shape.n_embd as usize];
-                if let Some(row) = embed.table().row(token) {
+                if let Some(row) = table.row(token) {
                     // A row of whole blocks decodes; a token past the table is
                     // zeros, as the gather gives it.
                     let _ = ares_quant::dequantize(shape.ty, row, &mut out);

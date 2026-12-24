@@ -17,11 +17,10 @@
 
 use ares_core::units::MIB;
 use ares_gguf::Gguf;
-use ares_runtime::Split;
 
 use super::part::{
     Options, attention_state_bytes, block_input_bytes, block_rows, exact_bytes, page_bytes,
-    page_parts, ring_bytes,
+    page_parts, ring_bytes, taps_bytes,
 };
 use super::placement::{
     DevicePlan, Placement, PlacementError, block_parts, block_whole_parts, matrix_bytes,
@@ -164,11 +163,14 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
     /// (`ares_runtime::Model::pinned_ram` without the image tower), known before it is built, so
     /// the plan of a context whose K and V lie in RAM leaves it out.
     pub fn pinned_table(&self, placement: &Placement, options: &Options) -> u64 {
-        if !placement.stages_rows(&self.shape) {
+        let stages = placement.stages_rows(&self.shape);
+        // A DFlash drafter reads the rows of the tokens its passes begin with there too.
+        if !stages && (options.dflash.is_none() || placement.draft.is_none()) {
             return 0;
         }
         let table = super::load::table_shape(&self.tensors.embedding);
-        table.bytes() + crate::blocks::rows::Stage::locked_bytes(&table, options.max_rows)
+        let stage = crate::blocks::rows::Stage::locked_bytes(&table, options.max_rows);
+        table.bytes() + if stages { stage } else { 0 }
     }
 
     /// Where `spread` puts the weights, with the drafter where the model
@@ -176,8 +178,8 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
     /// or a file of its own) drafts with it when the options ask for it and
     /// windows may carry drafts, on the device with the first rows of the head
     /// (the one that embeds, or the last one of a layer split). A DFlash
-    /// drafter reads taps of the model's layers on the device that embeds,
-    /// which a layer split does not give it.
+    /// drafter goes there too, and under a layer split gets the taps of the
+    /// layers before with the rows.
     pub fn place(
         &self,
         spread: &Spread,
@@ -191,7 +193,7 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
         let vocabulary = options.draft_vocabulary.as_deref();
         if drafts && mtp {
             placement.with_mtp(c, vocabulary)
-        } else if drafts && options.dflash.is_some() && placement.split != Split::Layer {
+        } else if drafts && options.dflash.is_some() {
             placement.with_head_view(c, vocabulary, false)
         } else {
             Ok(placement)
@@ -353,6 +355,7 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
                     per_sequence += two.total() - one.total();
                     step_extra += one.scratch + one.records;
                 }
+                step_extra += taps_bytes(c, placement, index, options);
                 let logits = u64::from(options.logit_rows) * 4 * (d + plan.head.len() as u64);
                 let sms =
                     multiprocessors.get(index).or(multiprocessors.last()).copied().unwrap_or(1);

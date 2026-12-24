@@ -348,8 +348,9 @@ fn the_text_with_dflash_drafts_is_the_text_without_on_vulkan() {
         "Erkläre in drei Sätzen, warum der Himmel blau ist.",
         "Write a Python function that returns the n-th Fibonacci number.",
     ];
-    let (plain, _) = answers_dense_on_vulkan(device, &model, None, 0, &questions);
-    let (drafted, counters) = answers_dense_on_vulkan(device, &model, Some(file), 7, &questions);
+    let one = (&Spread::Single, vec![device.clone()]);
+    let (plain, _) = answers_dense_on(one.clone(), &model, (false, None), 0, &questions);
+    let (drafted, counters) = answers_dense_on(one, &model, (false, Some(file)), 7, &questions);
     let (tested, accepted) = (counters.drafts_tested_at[2], counters.drafts_accepted_at[2]);
     eprintln!(
         "RES dflash on Vulkan: {} passes, {:.2} ms per drafting step; accepted by position {:?} \
@@ -366,10 +367,90 @@ fn the_text_with_dflash_drafts_is_the_text_without_on_vulkan() {
     assert!(accepted[0] * 3 >= tested[0], "a third of the first drafts: {accepted:?}");
 }
 
-fn answers_dense_on_vulkan(
-    device: &ares_vulkan::Device,
+/// Under a layer split the drafters are on the last device: the MTP block, and a DFlash drafter
+/// that gets the taps of the layers the first device holds with the rows (`part/handover.rs`).
+/// The greedy text of two devices with either, with both and with none is one text, and the
+/// DFlash drafter's drafts are accepted as often as on one device, where it reads the taps
+/// itself: wrong taps draft wrong tokens, which no text shows. On CUDA (`ARES_TEST_CUDA`) and on
+/// Vulkan (`ARES_TEST_VULKAN`), with the 27B in a file one card holds, with its draft block
+/// (`ARES_TEST_QWEN38_27B_IQ2`), and its drafter (`ARES_TEST_DFLASH_27B`).
+#[test]
+fn drafters_under_a_layer_split_draft_what_they_draft_on_one_device() {
+    if common::gpu::enabled() {
+        drafters_under_a_layer_split_on::<Device>();
+    }
+    if common::gpu::vulkan_enabled() {
+        drafters_under_a_layer_split_on::<ares_vulkan::Device>();
+    }
+}
+
+fn drafters_under_a_layer_split_on<D: common::gpu::TestDevice>() {
+    let Some(model) = env_path("ARES_TEST_QWEN38_27B_IQ2") else { return };
+    let Some(file) = env_path("ARES_TEST_DFLASH_27B") else { return };
+    if D::count() < 2 {
+        eprintln!("skipped: a layer split needs two devices");
+        return;
+    }
+    let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
+    let file = Arc::new(ares_model::dflash::File::open(&file).unwrap());
+    let has_block = {
+        let gguf = Gguf::open(&model).unwrap();
+        gguf.u64("qwen35.nextn_predict_layers").is_some_and(|n| n > 0)
+    };
+    let questions = [
+        "Explain in three sentences why the sky is blue.",
+        "Write a Python function that returns the n-th Fibonacci number.",
+        "Write a bash one-liner that lists the ten largest files below the current directory.",
+    ];
+    let layer = Spread::Layer(vec![0.6, 0.4]);
+    let one = || (&Spread::Single, vec![D::open(0)]);
+    let two = || (&layer, vec![D::open(0), D::open(1)]);
+    let rate = |c: &Counters| {
+        let (tested, accepted) = (&c.drafts_tested_at[2], &c.drafts_accepted_at[2]);
+        accepted[..7].iter().sum::<u64>() as f64 / tested[..7].iter().sum::<u64>().max(1) as f64
+    };
+    let dflash = || (false, Some(file.clone()));
+    let (_, alone) = answers_dense_on(one(), &model, dflash(), 7, &questions);
+    let (plain, _) = answers_dense_on(two(), &model, (false, None), 0, &questions);
+    let (drafted, counters) = answers_dense_on(two(), &model, dflash(), 7, &questions);
+    eprintln!(
+        "RES {backend}, DFlash on the last of two devices: {:.3} of the drafts accepted, {:.3} on \
+         one device; {} tokens in {} steps, {} on one",
+        rate(&counters),
+        rate(&alone),
+        counters.tokens,
+        counters.steps,
+        alone.steps,
+    );
+    same_answers("DFlash under a layer split", &plain, &drafted, true, 5e-2);
+    assert!(counters.drafts_tested_at[2][0] >= 20, "{counters:?}");
+    assert!((rate(&counters) - rate(&alone)).abs() < 0.1, "{} {}", rate(&counters), rate(&alone));
+    if has_block {
+        for dflash in [None, Some(file.clone())] {
+            let both = dflash.is_some();
+            let (drafted, counters) =
+                answers_dense_on(two(), &model, (true, dflash), 7, &questions);
+            let (tested, accepted) = (counters.drafts_tested_at[1], counters.drafts_accepted_at[1]);
+            eprintln!(
+                "RES {backend}, the MTP block on the last of two devices (DFlash beside it: \
+                 {both}): accepted {:?} of {:?}; {} tokens in {} steps",
+                &accepted[..3],
+                &tested[..3],
+                counters.tokens,
+                counters.steps,
+            );
+            same_answers("the MTP block under a layer split", &plain, &drafted, true, 5e-2);
+            assert!(both || tested[0] >= 20, "the block drafted: {tested:?}");
+        }
+    }
+}
+
+/// The greedy answers to `questions` of the 27B at `model` placed and on devices as `on` says,
+/// with the MTP block or not and a DFlash drafter or none (`drafters`).
+fn answers_dense_on<D: common::gpu::TestDevice>(
+    on: (&Spread, Vec<D>),
     model: &Path,
-    dflash: Option<Arc<ares_model::dflash::File>>,
+    drafters: (bool, Option<Arc<ares_model::dflash::File>>),
     drafts: u32,
     questions: &[&str],
 ) -> (Vec<Reply>, Counters) {
@@ -378,13 +459,12 @@ fn answers_dense_on_vulkan(
         max_rows: 128,
         logit_rows: 16,
         window_rows: if drafts > 0 { drafts + 1 } else { 0 },
-        mtp: false,
-        dflash,
+        mtp: drafters.0,
+        dflash: drafters.1,
         ..Options::default()
     });
     let (gguf, tokenizer) = common::opened(model);
-    let model =
-        Arc::new(Qwen35::new(gguf, tokenizer, "q", &Spread::Single, options, 1024).unwrap());
+    let model = Arc::new(Qwen35::new(gguf, tokenizer, "q", on.0, options, 1024).unwrap());
     assert_eq!(model.placement().draft.is_some(), drafts > 0);
     let config = RuntimeConfig {
         pages: 20,
@@ -394,7 +474,7 @@ fn answers_dense_on_vulkan(
         ..RuntimeConfig::default()
     };
     let gpu = GpuConfig::new(&config, &*model);
-    let runtime = Runtime::start_gpu(model, vec![device.clone()], config, gpu).unwrap();
+    let runtime = Runtime::start_gpu(model, on.1, config, gpu).unwrap();
     let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
     let mut replies = Vec::new();
     for (i, question) in questions.iter().enumerate() {

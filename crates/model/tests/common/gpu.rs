@@ -164,10 +164,11 @@ pub fn download(buffer: &DeviceBuffer, bytes: u64) -> Vec<u8> {
 }
 
 /// A device of the tests on either backend: how many there are, one opened by its ordinal
-/// among them, and whether a model splits over several of them there.
+/// among them, and whether the backend has the tensor split (both have the split by layers).
 pub trait TestDevice: ares_gpu::GpuDevice<Gpu: ares_runtime::Backend> {
-    /// Whether a model splits over several devices on this backend (CUDA; not built on Vulkan).
-    const SPLITS: bool;
+    /// Whether a dense model takes a tensor split on this backend (CUDA; not built on Vulkan,
+    /// whose devices split by layers).
+    const TENSOR_SPLIT: bool;
     /// The devices the tests can open.
     fn count() -> u32;
     /// Device `ordinal` of [`TestDevice::count`].
@@ -175,7 +176,7 @@ pub trait TestDevice: ares_gpu::GpuDevice<Gpu: ares_runtime::Backend> {
 }
 
 impl TestDevice for Device {
-    const SPLITS: bool = true;
+    const TENSOR_SPLIT: bool = true;
 
     fn count() -> u32 {
         device_count().expect("the CUDA driver")
@@ -225,7 +226,7 @@ fn vulkan_devices() -> &'static [ares_vulkan::Device] {
 }
 
 impl TestDevice for ares_vulkan::Device {
-    const SPLITS: bool = false;
+    const TENSOR_SPLIT: bool = false;
 
     fn count() -> u32 {
         vulkan_devices().len() as u32

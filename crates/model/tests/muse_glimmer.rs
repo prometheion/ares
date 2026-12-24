@@ -410,30 +410,50 @@ fn the_dense_pipeline_matches_the_reference_on_one_device() {
     }
 }
 
-/// Under a tensor split of two CUDA devices (which exercises the post-norm merges) and under a
-/// layer split of them, in steps the same, the logits of the whole vocabulary of the rows a step
-/// asks for.
+/// Over two devices, in steps the same, the logits of the whole vocabulary of the rows a step
+/// asks for: under a tensor split (which exercises the post-norm merges; CUDA) and under a
+/// split by layers (CUDA and Vulkan), whole and in groups of rows.
 #[test]
-fn the_dense_pipeline_matches_the_reference_under_both_splits() {
-    use ares_model::dense::Spread;
-    if common::gpu::gpu().is_none() {
-        return;
+fn the_dense_pipeline_matches_the_reference_over_two_devices() {
+    if common::gpu::enabled() {
+        pipeline_over_two_devices::<ares_cuda::Device>();
     }
-    if ares_cuda::device_count().unwrap_or(0) < 2 {
-        eprintln!("one GPU: the splits are not tested");
+    if common::gpu::vulkan_enabled() {
+        pipeline_over_two_devices::<ares_vulkan::Device>();
+    }
+}
+
+fn pipeline_over_two_devices<D: common::gpu::TestDevice>() {
+    use ares_model::dense::Spread;
+    let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
+    if D::count() < 2 {
+        eprintln!("one GPU: the splits are not tested on {backend}");
         return;
     }
     let dir = TempDir::new("pipeline-split");
     let run = pipeline_run(&dir);
     for format in FORMATS {
-        pipeline_on_two_devices(&run, &Spread::Tensor(vec![0.5, 0.5]), format);
-        pipeline_on_two_devices(&run, &Spread::Layer(vec![0.5, 0.5]), format);
+        if D::TENSOR_SPLIT {
+            let what = format!("{backend}, tensor split, K and V as {format:?}");
+            split_matches::<D>(&what, &run, Spread::Tensor(vec![0.5, 0.5]), 256, format);
+        }
+        for (rows, how) in [(256, "whole"), (8, "in groups of 8 rows")] {
+            let what = format!("{backend}, split by layers {how}, K and V as {format:?}");
+            split_matches::<D>(&what, &run, Spread::Layer(vec![0.5, 0.5]), rows, format);
+        }
     }
 }
 
-fn pipeline_on_two_devices(run: &Run, spread: &ares_model::dense::Spread, format: CacheFormat) {
-    use ares_cuda::{Device, Wait};
-    use ares_model::dense::{Dense, Rows, Scoring, Session, Wanted};
+/// The logits of `run`'s steps placed as `spread` over two devices, whose steps are cut into
+/// groups of `pipeline_rows` rows, against the reference's.
+fn split_matches<D: common::gpu::TestDevice>(
+    what: &str,
+    run: &Run,
+    spread: ares_model::dense::Spread,
+    pipeline_rows: u32,
+    format: CacheFormat,
+) {
+    use ares_model::dense::{Dense, Options, Rows, Scoring, Session, Wanted};
     use ares_model::muse_glimmer::Architecture;
     use std::sync::Arc;
     let model = Arc::new(
@@ -441,13 +461,13 @@ fn pipeline_on_two_devices(run: &Run, spread: &ares_model::dense::Spread, format
             Gguf::open(&run.path).unwrap(),
             common::model::byte_tokenizer(None),
             "muse",
-            spread,
-            pipeline_options(format),
+            &spread,
+            Options { pipeline_rows, ..pipeline_options(format) },
             CELLS,
         )
         .unwrap(),
     );
-    let devices: Vec<Device> = (0..2).map(|i| Device::open(i, Wait::Block).unwrap()).collect();
+    let devices: Vec<D> = (0..2).map(D::open).collect();
     let mut session = Session::start(model, devices, 1, CELLS, 256 << 20).unwrap();
     let (tokens, steps, all) = (&run.tokens, &run.steps, &run.all);
     let mut worst = 0.0f64;
@@ -470,16 +490,13 @@ fn pipeline_on_two_devices(run: &Run, spread: &ares_model::dense::Spread, format
             let error = rel_rms(&scored.scores[row * VOCAB..(row + 1) * VOCAB], want);
             assert!(
                 error < 5e-2,
-                "{spread:?}, {format:?}, row {} of the step at {first}: {error:.2e}",
+                "{what}: row {} of the step at {first}: {error:.2e}",
                 first_wanted + row
             );
             worst = worst.max(error);
         }
     }
-    eprintln!(
-        "RES Muse pipeline, {spread:?}, K and V as {format:?}: logits within {worst:.2e} of the \
-             reference"
-    );
+    eprintln!("RES Muse pipeline, {what}: logits within {worst:.2e} of the reference");
 }
 
 /// A model with sliding-window layers verifies chains only: the rows of a draft tree would read
