@@ -5680,3 +5680,51 @@ fn output_a_grouped_matches_separate_group_launches_bit_for_bit() {
         }
     }
 }
+
+/// The on-device DeepSeek-V4.1 router pick (opt-in `ARES_DS4_ROUTER_GPU=1`
+/// in the runtime) against the host `Part::moe` arithmetic. The device's f64
+/// exp/log1p/sqrt may differ from the host libm by an ulp, so weights use a
+/// small relative tolerance and ids must agree.
+#[test]
+fn router_pick_matches_host_reference() {
+    let Some(gpus) = gpus() else { return };
+    let gpu = Gpu::new(&gpus[0]);
+    let mut rng = Rng(0x726f7574_6572_7069);
+    let n_experts = 384usize;
+    let top_k = 6usize;
+    let logits: Vec<f32> = (0..n_experts).map(|_| rng.activation() * 2.0).collect();
+    let bias: Vec<f32> = (0..n_experts).map(|_| rng.unit() * 0.05).collect();
+    let logits_buf = gpu.floats(&logits);
+    let bias_buf = gpu.floats(&bias);
+    let ids_buf = gpu.empty(top_k);
+    let weights_buf = gpu.empty(top_k);
+    // SAFETY: the buffers hold the router logits, bias and the two pick lists.
+    unsafe {
+        gpu.kernels
+            .router_pick(
+                &gpu.stream,
+                logits_buf.ptr(),
+                bias_buf.ptr(),
+                ids_buf.ptr(),
+                weights_buf.ptr(),
+                n_experts as u32,
+                top_k as u32,
+                1.5,
+            )
+            .unwrap();
+    }
+    let (want_ids, want_weights) = moe_route_reference(&logits, &bias, top_k, 1.5);
+    gpu.stream.synchronize().unwrap();
+    let mut id_bytes = vec![0u8; top_k * 4];
+    ids_buf.read(0, &mut id_bytes).unwrap();
+    let got_ids: Vec<u32> =
+        id_bytes.as_chunks::<4>().0.iter().map(|chunk| u32::from_le_bytes(*chunk)).collect();
+    let got_weights = gpu.read(&weights_buf, top_k);
+    assert_eq!(got_ids, want_ids);
+    for (j, (&got, &want)) in got_weights.iter().zip(&want_weights).enumerate() {
+        assert!(
+            (got - want).abs() <= 1e-5 * want.abs().max(1e-6),
+            "pick {j}: {got} against {want} (ids {got_ids:?})"
+        );
+    }
+}

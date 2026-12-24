@@ -437,6 +437,19 @@ pub trait DeepSeek41Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Siz
         n_cells: u32,
         out: DevicePtr,
     ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::router_pick`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn router_pick(
+        &self,
+        stream: &B::Stream,
+        logits: DevicePtr,
+        bias: DevicePtr,
+        ids: DevicePtr,
+        weights: DevicePtr,
+        n_experts: u32,
+        top_k: u32,
+        route_scale: f32,
+    ) -> Result<()>;
     /// As `ares_cuda::DeepSeek41Kernels::output_a_grouped`.
     #[allow(clippy::too_many_arguments)]
     unsafe fn output_a_grouped(

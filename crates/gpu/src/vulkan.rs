@@ -3635,6 +3635,20 @@ impl crate::DeepSeek41Kernels<Vulkan> for NoDeepSeek41 {
         match *self {}
     }
 
+    unsafe fn router_pick(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: f32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
     unsafe fn output_a_grouped(
         &self,
         _: &Stream,

@@ -2526,6 +2526,65 @@ ARES_DS4_OUTPUT_A_GROUPED_FLOAT(ares_ds4_output_a_grouped_f32, AresF32)
 ARES_DS4_OUTPUT_A_GROUPED_FLOAT(ares_ds4_output_a_grouped_f16, AresF16)
 ARES_DS4_OUTPUT_A_GROUPED_FLOAT(ares_ds4_output_a_grouped_bf16, AresBF16)
 
+// DeepSeek-V4.1 router pick on the device: one block of `n_experts` threads
+// (rounded to whole warps). For every expert the score is
+// `sqrt(softplus(logit))` in f64 then rounded to f32, the ranking value is
+// `score + bias` in f32, and `top_k` experts are picked by descending ranking
+// value with ties to the lower index. The picked weights are
+// `score / (sum of picked scores + 1e-20) * route_scale` in f64 then rounded to
+// f32, the order and arithmetic of the host router in `Part::moe`. The same
+// math functions on another libm can differ by an ulp; the runtime keeps this
+// path opt-in (`ARES_DS4_ROUTER_GPU=1`) until its A/B and picks are checked.
+#define DS4_ROUTER_MAX_EXPERTS 1024u
+#define DS4_ROUTER_MAX_PICKS 64u
+
+static __device__ __forceinline__ int32_t ares_ds4_float_order(float v) {
+    const uint32_t bits = __float_as_uint(v);
+    return static_cast<int32_t>(bits ^ ((bits & 0x80000000u) ? 0x7fffffffu : 0u));
+}
+
+ARES_KERNEL ares_ds4_router_pick(const float* logits, const float* bias, uint32_t* ids,
+                                 float* weights, uint32_t n_experts, uint32_t top_k,
+                                 float route_scale) {
+    __shared__ float sh_score[DS4_ROUTER_MAX_EXPERTS];
+    __shared__ int32_t sh_order[DS4_ROUTER_MAX_EXPERTS];
+    __shared__ float sh_top[DS4_ROUTER_MAX_PICKS];
+    if (n_experts > DS4_ROUTER_MAX_EXPERTS || top_k > DS4_ROUTER_MAX_PICKS || top_k == 0) {
+        return;
+    }
+    const uint32_t e = threadIdx.x;
+    const bool live = e < n_experts;
+    float score = 0.0f;
+    if (live) {
+        const double x = static_cast<double>(logits[e]);
+        const double sp = x > 34.0 ? x : log1p(exp(x));
+        score = static_cast<float>(sqrt(sp));
+        sh_score[e] = score;
+        sh_order[e] = ares_ds4_float_order(score + bias[e]);
+    }
+    __syncthreads();
+    uint32_t rank = top_k;
+    if (live) {
+        const int32_t mine = sh_order[e];
+        rank = 0;
+        for (uint32_t j = 0; j < n_experts; ++j) {
+            const int32_t other = sh_order[j];
+            if (other > mine || (other == mine && j < e)) ++rank;
+        }
+        if (rank < top_k) {
+            sh_top[rank] = score;
+            ids[rank] = e;
+        }
+    }
+    __syncthreads();
+    if (live && rank < top_k) {
+        double sum = 0.0;
+        for (uint32_t j = 0; j < top_k; ++j) sum += static_cast<double>(sh_top[j]);
+        weights[rank] = static_cast<float>((static_cast<double>(score) / (sum + 1e-20)) *
+                                           static_cast<double>(route_scale));
+    }
+}
+
 ARES_KERNEL ares_ds4_weighted_add_f32(float* out, const float* x, uint32_t n, float weight) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {

@@ -112,6 +112,20 @@ fn output_a_grouped_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("ARES_DS4_OUTPUT_A_GROUPED").as_deref() == Ok("1"))
 }
 
+/// `ARES_DS4_ROUTER_GPU=1` runs the top-k pick of the DeepSeek-V4.1 router
+/// on the device (`ares_ds4_router_pick`) after the same exact logits and
+/// copies only the picked ids and weights to the host. It still synchronizes
+/// once per layer (the host decides the store misses); it skips the host's
+/// scoring, sort and 384-logit copy. Off by default until its picks and A/B
+/// are checked; pruning and route priors keep the host path.
+fn router_gpu_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("ARES_DS4_ROUTER_GPU").as_deref() == Ok("1"))
+}
+
+const DS4_ROUTER_MAX_EXPERTS: usize = 1024;
+const DS4_ROUTER_MAX_PICKS: u32 = 64;
+
 /// How long one layer waits for the store to bring a miss into a VRAM slot
 /// before the step fails: a drive that does not answer must not hang the
 /// engine.
@@ -4002,6 +4016,7 @@ impl<B: MixtureGpu> Part<B> {
         let clamp_exp = self.config.swiglu_clamp_exp[layer];
         let clamp_shexp = self.config.swiglu_clamp_shexp[layer];
         let router = self.layout.layers[layer].router;
+        let router_bias = self.layout.layers[layer].router_bias;
         let shared_gate = self.layout.layers[layer].shared_gate;
         let shared_up = self.layout.layers[layer].shared_up;
         let shared_down = self.layout.layers[layer].shared_down;
@@ -4036,41 +4051,94 @@ impl<B: MixtureGpu> Part<B> {
                 1,
             )?;
         }
-        let logit_bytes = self.config.experts.count * 4;
-        // SAFETY: the pinned staging holds one f32 per expert and is not
-        // written until this copy has been synchronized.
-        unsafe {
-            stream.copy_to_host(self.route_logits_stage.as_mut_ptr(), logits, logit_bytes)?;
-        }
-        stream.synchronize()?;
-        let logits_host: Vec<f32> = self.route_logits_stage[..logit_bytes]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|chunk| f32::from_le_bytes(*chunk))
-            .collect();
-        let bias = &self.router_bias_host[layer];
-        let softplus = |x: f64| if x > 34.0 { x } else { x.exp().ln_1p() };
-        let scores: Vec<f32> =
-            logits_host.iter().map(|&logit| softplus(f64::from(logit)).sqrt() as f32).collect();
-        let biased: Vec<f32> = scores.iter().zip(bias).map(|(&score, &b)| score + b).collect();
-        let mut order: Vec<usize> = (0..self.config.experts.count).collect();
-        if self.route_prior > 0.0 {
-            let resident: Vec<bool> = (0..self.config.experts.count)
-                .map(|expert| self.store.in_vram(layer, expert as u32))
+        let use_gpu_router = router_gpu_enabled()
+            && self.prune.is_none()
+            && self.route_prior <= 0.0
+            && self.config.experts.count <= DS4_ROUTER_MAX_EXPERTS
+            && shape.top_k > 0
+            && shape.top_k <= DS4_ROUTER_MAX_PICKS
+            && shape.top_k <= self.config.experts.count as u32
+            && 2 * shape.top_k as usize <= self.config.experts.count;
+        let (ids, weights, scores, biased) = if use_gpu_router {
+            let k = shape.top_k;
+            let picks_dev = self.at(self.frame.route_record);
+            let ids_dev = picks_dev;
+            let weights_dev = picks_dev.offset(u64::from(k) * 4);
+            let bytes = 4 * k as usize;
+            // SAFETY: the pinned staging holds one f32 per expert, at least
+            // the `2 * k` f32 values of the picks; the router logits and bias
+            // are live and the record has room for `k` ids and weights.
+            unsafe {
+                self.ds4.router_pick(
+                    stream,
+                    logits,
+                    self.dense(router_bias),
+                    ids_dev,
+                    weights_dev,
+                    self.config.experts.count as u32,
+                    k,
+                    weights_scale,
+                )?;
+                stream.copy_to_host(self.route_logits_stage.as_mut_ptr(), ids_dev, bytes)?;
+                stream.copy_to_host(
+                    self.route_logits_stage.as_mut_ptr().add(bytes),
+                    weights_dev,
+                    bytes,
+                )?;
+            }
+            stream.synchronize()?;
+            let stage = &self.route_logits_stage[..2 * bytes];
+            let ids: Vec<u32> = stage[..bytes]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| u32::from_le_bytes(*chunk))
                 .collect();
-            let score = |i: usize| biased[i] + if resident[i] { self.route_prior } else { 0.0 };
-            order.sort_by(|&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
+            let weights: Vec<f32> = stage[bytes..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect();
+            (ids, weights, Vec::new(), Vec::new())
         } else {
-            order.sort_by(|&i, &j| biased[j].total_cmp(&biased[i]).then(i.cmp(&j)));
-        }
-        let picked = &order[..shape.top_k as usize];
-        let sum: f64 = picked.iter().map(|&i| f64::from(scores[i])).sum();
-        let ids: Vec<u32> = picked.iter().map(|&i| i as u32).collect();
-        let weights: Vec<f32> = picked
-            .iter()
-            .map(|&i| (f64::from(scores[i]) / (sum + 1e-20) * f64::from(weights_scale)) as f32)
-            .collect();
+            let logit_bytes = self.config.experts.count * 4;
+            // SAFETY: the pinned staging holds one f32 per expert and is not
+            // written until this copy has been synchronized.
+            unsafe {
+                stream.copy_to_host(self.route_logits_stage.as_mut_ptr(), logits, logit_bytes)?;
+            }
+            stream.synchronize()?;
+            let logits_host: Vec<f32> = self.route_logits_stage[..logit_bytes]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect();
+            let bias = &self.router_bias_host[layer];
+            let softplus = |x: f64| if x > 34.0 { x } else { x.exp().ln_1p() };
+            let scores: Vec<f32> =
+                logits_host.iter().map(|&logit| softplus(f64::from(logit)).sqrt() as f32).collect();
+            let biased: Vec<f32> = scores.iter().zip(bias).map(|(&score, &b)| score + b).collect();
+            let mut order: Vec<usize> = (0..self.config.experts.count).collect();
+            if self.route_prior > 0.0 {
+                let resident: Vec<bool> = (0..self.config.experts.count)
+                    .map(|expert| self.store.in_vram(layer, expert as u32))
+                    .collect();
+                let score = |i: usize| biased[i] + if resident[i] { self.route_prior } else { 0.0 };
+                order.sort_by(|&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
+            } else {
+                order.sort_by(|&i, &j| biased[j].total_cmp(&biased[i]).then(i.cmp(&j)));
+            }
+            let picked = &order[..shape.top_k as usize];
+            let sum: f64 = picked.iter().map(|&i| f64::from(scores[i])).sum();
+            let ids: Vec<u32> = picked.iter().map(|&i| i as u32).collect();
+            let weights: Vec<f32> = picked
+                .iter()
+                .map(|&i| (f64::from(scores[i]) / (sum + 1e-20) * f64::from(weights_scale)) as f32)
+                .collect();
+            (ids, weights, scores, biased)
+        };
         self.usage.record_routes(layer, &ids, &weights);
         let mut prune_stats = None;
         let (ids, weights) = if let Some(prune) = self.prune.as_ref() {

@@ -3865,6 +3865,33 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
         }?)
     }
 
+    unsafe fn router_pick(
+        &self,
+        stream: &Stream,
+        logits: DevicePtr,
+        bias: DevicePtr,
+        ids: DevicePtr,
+        weights: DevicePtr,
+        n_experts: u32,
+        top_k: u32,
+        route_scale: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of the CUDA method.
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::router_pick(
+                self,
+                stream,
+                logits,
+                bias,
+                ids,
+                weights,
+                n_experts,
+                top_k,
+                route_scale,
+            )
+        }?)
+    }
+
     unsafe fn output_a_grouped(
         &self,
         stream: &Stream,

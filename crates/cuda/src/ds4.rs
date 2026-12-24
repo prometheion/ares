@@ -64,6 +64,7 @@ pub struct DeepSeek41Kernels {
     finish_exact: Function,
     attn_exact: Function,
     attn_f32: Function,
+    router_pick: Function,
     output_a_grouped: Vec<Option<Function>>,
     output_a_grouped_walks: Vec<bool>,
     multiprocessors: u32,
@@ -134,6 +135,7 @@ impl DeepSeek41Kernels {
             finish_exact: module.function("ares_ds4_finish_exact")?,
             attn_exact: module.function("ares_ds4_attn_exact")?,
             attn_f32: module.function("ares_ds4_attn_f32")?,
+            router_pick: module.function("ares_ds4_router_pick")?,
             output_a_grouped,
             output_a_grouped_walks,
             multiprocessors,
@@ -2138,6 +2140,59 @@ impl DeepSeek41Kernels {
             .u32(dst_at);
         // SAFETY: the argument list matches ares_ds4_copy_strided.
         unsafe { self.copy_strided.launch(stream, [blocks, 1, 1], [256, 1, 1], 0, args) }
+    }
+
+    /// Picks the DeepSeek-V4.1 router's top-k experts on the device, writing
+    /// the `top_k` ids and weights in rank order (largest biased score first,
+    /// ties to the lower index). The score and weight arithmetic follows the
+    /// host router in `Part::moe`: `sqrt(softplus(logit))` and the weight sum
+    /// in f64, the biased ranking value and the final weights in f32.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `logits` and
+    /// `bias` hold `n_experts` f32 values, `ids` `top_k` u32 values and
+    /// `weights` `top_k` f32 values; `1 <= top_k <= n_experts <= 1024` and
+    /// `top_k <= 64`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn router_pick(
+        &self,
+        stream: &Stream,
+        logits: DevicePtr,
+        bias: DevicePtr,
+        ids: DevicePtr,
+        weights: DevicePtr,
+        n_experts: u32,
+        top_k: u32,
+        route_scale: f32,
+    ) -> Result<()> {
+        check_align("router logits", logits, 4)?;
+        check_align("router bias", bias, 4)?;
+        check_align("router ids", ids, 4)?;
+        check_align("router weights", weights, 4)?;
+        if n_experts == 0 || n_experts > 1024 {
+            return Err(invalid(
+                "router pick",
+                format!("{n_experts} experts; the kernel holds 1 to 1024"),
+            ));
+        }
+        if top_k == 0 || top_k > 64 || top_k > n_experts {
+            return Err(invalid(
+                "router pick",
+                format!("{top_k} picks of {n_experts} experts; the kernel holds 1 to 64"),
+            ));
+        }
+        let threads = n_experts.next_multiple_of(32);
+        let args = Args::new()
+            .ptr(logits)
+            .ptr(bias)
+            .ptr(ids)
+            .ptr(weights)
+            .u32(n_experts)
+            .u32(top_k)
+            .f32(route_scale);
+        // SAFETY: the caller's guarantees and the argument list of the kernel.
+        unsafe { self.router_pick.launch(stream, [1, 1, 1], [threads, 1, 1], 0, args) }
     }
 
     /// Grouped attention output projection: `groups` products
