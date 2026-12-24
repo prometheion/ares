@@ -135,7 +135,7 @@ impl Memory {
 
     /// The bytes of a checkpoint of `slot`.
     fn save(&mut self, slot: u32) -> Saved {
-        let work = self.rings.settle();
+        let work = self.rings.settle_for_save(slot).unwrap();
         self.run(work);
         self.copy(slot)
     }
@@ -376,6 +376,27 @@ fn a_checkpoint_inside_a_step_is_taken_after_the_step() {
     assert!(memory.rings.settle_inside(0, 101).is_err());
     memory.step(&[(draft(0, 100, 8), 1, 8)]);
     assert!(memory.rings.settle_inside(0, 104).is_err());
+}
+
+/// A window reaches past the position from which its first tile is read converted, and its commit
+/// never comes: how many of its rows count is not known, so there is nothing to save.
+#[test]
+fn a_checkpoint_behind_a_window_without_its_commit_is_refused() {
+    for format in FORMATS {
+        let mut memory = Memory::new(RingShape::new(512, (format, format), 128), 2);
+        for (pos, rows) in [(0, 128), (128, 128), (256, 124)] {
+            memory.step(&[(prompt(0, pos, rows), 1, NONE_WRONG)]);
+        }
+        memory.step(&[(draft(0, 380, 8), 1, 8), (prompt(1, 0, 20), 2, NONE_WRONG)]);
+        let error = memory.rings.settle_for_save(0).unwrap_err();
+        assert!(error.contains("slot 0 has a draft window without a commit"), "{error}");
+        // Another sequence's checkpoint does not depend on it.
+        assert!(memory.rings.settle_for_save(1).is_ok());
+        memory.rings.settled(0, 386);
+        let saved = memory.save(0);
+        memory.restore(1, &saved);
+        memory.step(&[(prompt(1, 386, 40), 1, NONE_WRONG)]);
+    }
 }
 
 /// A request that is cancelled in the middle of a tile that is not converted: the slot goes to

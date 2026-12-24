@@ -447,7 +447,7 @@ Entries of a sequence in a layer, for Muse Glimmer's window of 2048 cells and st
 | converted: the tiles of the window, and without exact entries those of a step | `t % n` | 20 | 16 | 16 | 15 |
 | exact: the newest tiles, enough for a draft window | `t % n` | | 2 | 3 | 4 |
 | exact: the first tile, while the window sees it | | | 1 | 1 | 1 |
-| shared by all sequences, exact: what a prompt step appends beyond the newest tiles | by the step | | 4 | 3 | 3 |
+| shared by all sequences, exact: what a prompt step appends beyond the newest tiles; for one sequence, and with four `q6` has 5 | by the step | | 4 | 3 | 3 |
 
 - **Without exact entries** a step writes the cells of all its rows before any row reads, and its
   first row reads back to `window - 1` cells before itself: the live span is
@@ -463,7 +463,8 @@ Entries of a sequence in a layer, for Muse Glimmer's window of 2048 cells and st
   whichever sequences that has, and before a checkpoint is saved: tiles that left the newest
   cells are converted, and tiles still among them move from the shared entries to the
   sequence's own. The rows of a prompt are certain at once, those of a draft window when its
-  commit says how many count. A sequence that waits therefore never holds shared entries that
+  commit says how many count; until then a checkpoint of the sequence is refused
+  (`Rings::settle_for_save`). A sequence that waits therefore never holds shared entries that
   another one needs.
 - **Checkpoints** hold the sequence's converted and exact entries of every layer
   (`Part::ring_bytes_per_slot`, `checkpoint_bytes`). They are settled, so the entries are those

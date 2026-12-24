@@ -159,7 +159,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         // The rings are saved as they are at the sequence's position.
         let status = self.at(self.s.status);
         if let (Some(rings), Some(pool)) = (&mut self.ring_kv, &self.ring_pool) {
-            rings.settle_rings(self.attention.as_ref(), stream, pool.ptr(), status)?;
+            rings.settle_rings(self.attention.as_ref(), stream, slot, pool.ptr(), status)?;
         }
         self.places.save(stream, &self.checkpoint, slot, place, &[])
     }

@@ -178,9 +178,11 @@ nothing but light work (load 2.5 to 5).
   have. `q8` has the same cost on `main`.
 - With `--drafters dflash --window 16` two requests' replies equal the undrafted ones up to a near
   tie with `q8`, `q6` and `q4`, also when both run at once; an image is read alike.
-- **`f16`** is as fast as on `main`: 1041 and 1016 tok/s against 1027 and 1013 for the 14.6K prompt,
-  decode 43.5 and 42.9 against 43.1 and 41.2 tok/s (two runs each, builds beside them).
-- **Vulkan** (one RTX 4070, `q6`, A B B A twice, load 14 to 31) is as fast as on `main`: 527 against
-  524 tok/s for the 14.6K prompt, 486 against 492 for another of 16.8K; decode at 2K 30.3 against
-  30.7 tok/s in four runs. Its prompt rows past the window are sparse items of their own on either
-  build.
+- **`f16`**, two runs of each build with other builds beside them (load 20 to 23): the 14.6K prompt
+  ran at 1041 and 1016 tok/s on `main`, at 1027 and 1013 on the branch; decode at 2K at 43.5 and
+  42.9 tok/s on `main`, at 43.1 and 41.2 on the branch. The branch is 1 % slower on the prompt and
+  2 % on decode by these means, less than two runs of one build differ.
+- **Vulkan** (one RTX 4070, `q6`, A B B A twice, load 14 to 31): the 14.6K prompt ran at 527 tok/s
+  on `main` and 524 on the branch, another of 16.8K at 486 on `main` and 492 on the branch; decode
+  at 2K, in two runs of each, at 30.3 tok/s on `main` and 30.7 on the branch. The prompt rows past
+  the window are sparse items of their own on either build.

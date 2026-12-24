@@ -910,17 +910,18 @@ impl<B: Gpu> Group<B> {
         self.carry_out(kernels, stream, pool, status, &work, 1)
     }
 
-    /// Settles the rings, so that the entries of every sequence are those of its position and
-    /// can be saved.
+    /// Settles the rings, so that the entries of `slot` are those of its position and can be
+    /// saved. An error when a commit of the slot is missing.
     pub(crate) fn settle_rings(
         &mut self,
         kernels: Option<&B::AttentionKernels>,
         stream: &B::Stream,
+        slot: u32,
         pool: DevicePtr,
         status: DevicePtr,
     ) -> Result<(), ModelError> {
         let Some(rings) = &mut self.rings else { return Ok(()) };
-        let work = rings.settle();
+        let work = rings.settle_for_save(slot).map_err(invalid)?;
         self.carry_out(kernels, stream, pool, status, &work, 0)
     }
 
@@ -1891,14 +1892,6 @@ fn write_table<B: Gpu>(
         *sending = true;
     }
     Ok(())
-}
-
-impl Group {
-    /// The most rows of a draft window of a group, when its formats bound
-    /// them ([`draft_window_limit`]), for the code that names the group of CUDA.
-    pub(crate) fn window_limit(k: CacheFormat, v: CacheFormat) -> Option<u32> {
-        draft_window_limit(k, v)
-    }
 }
 
 /// The most rows of a draft window of a group whose K and V are in these

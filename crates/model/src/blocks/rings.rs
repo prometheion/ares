@@ -27,7 +27,7 @@
 //! too, which all sequences share ([`RingShape::step_entries`]).
 //!
 //! What a step leaves is **settled** before the next step, whichever sequences
-//! that has, and before a checkpoint is saved ([`Rings::settle`]): the tiles
+//! that has, and before a checkpoint is saved ([`Rings::settle_for_save`]): the tiles
 //! of the window that left the newest cells are converted, and those still among them move
 //! from the step entries to the sequence's own. Between steps the entries
 //! therefore depend on the sequence's position alone, and a restored sequence
@@ -264,8 +264,17 @@ impl Rings {
         }
     }
 
+    /// [`Rings::settle`] before a checkpoint of `slot` is saved. A slot whose last step is a draft
+    /// window without a commit has no position that a checkpoint could hold.
+    pub(crate) fn settle_for_save(&mut self, slot: u32) -> Result<Work, String> {
+        if self.slots[slot as usize].step.is_some_and(|step| step.cells.is_none()) {
+            return Err(format!("slot {slot} has a draft window without a commit"));
+        }
+        Ok(self.settle())
+    }
+
     /// Settles what the last steps left, for every sequence whose cells are certain.
-    pub(crate) fn settle(&mut self) -> Work {
+    fn settle(&mut self) -> Work {
         let mut work = Work::default();
         for slot in 0..self.slots.len() as u32 {
             self.settle_slot(slot, &mut work);
