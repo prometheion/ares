@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use ares_api::LostState;
+use ares_api::{GenerateRequest, LostState};
 use ares_runtime::{FarPages, PinnedRam, SsdGate};
 
 use super::*;
@@ -608,8 +608,10 @@ fn a_request_that_waits_under_load_reads_the_drive_a_few_times() {
             e.ask(&text_of(700 + i, 700), 20);
         }
         let before = e.written().counters.ssd.imports;
-        let mut short =
-            (0..).map(|i| start(&e.rt, request(&text_of(5000 + i, 30), Some(8))).unwrap());
+        // Of a better priority, though not by enough to take a running one's place: of its own
+        // priority only a bounded number go ahead of a request that waits.
+        let better = |text: &str| GenerateRequest { priority: -1, ..request(text, Some(8)) };
+        let mut short = (0..).map(|i| start(&e.rt, better(&text_of(5000 + i, 30))).unwrap());
         let mut line: std::collections::VecDeque<Handle> = short.by_ref().take(6).collect();
         let asks: Vec<Handle> =
             texts.iter().map(|text| start(&e.rt, request(text, Some(8))).unwrap()).collect();
