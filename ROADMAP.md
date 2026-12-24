@@ -35,8 +35,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - #245 for agent runs: an idle conversation does not slow every later request;
   - #423 and #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt).
 - **Vulkan** (#42, with the AMD testers):
-  - #486: many-row expert kernels, so that mixtures read long prompts in wide steps (97 tokens a second on an RX 9070 XT today; in work);
-  - several cards and `--vram`.
+  - several cards and `--vram` (in work).
 - **Hardware:**
   - #439, a transfer queue for uploads: built on a branch, no gain on NVIDIA, waiting for a measurement on an AMD card.
 - **Drafters by default:** #492: without `--drafters` Ares looks for a model's MTP block and DFlash drafter and uses the one that measures faster, or both (in work).
