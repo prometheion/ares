@@ -120,14 +120,8 @@ impl Route {
     /// memory, otherwise through page-locked host memory. A device is its own peer. What
     /// goes from one device to one other (a [`Lane`] of a split by layers) takes the route of
     /// its pair, so that three cards of which two reach each other directly use that link.
-    ///
-    /// Two AMD cards go through the host: the kernels of the direct route wait in a loop for a
-    /// word in their own VRAM that the other card writes, and HIP promises such writes to be
-    /// seen only from the next launch on. A card has yet to show whether they are (#514).
+    /// Two AMD cards go through the host ([`peer_access`]).
     pub fn pair(a: &Device, b: &Device) -> Result<Self> {
-        if a.ordinal() != b.ordinal() && a.info().gfx.is_some() {
-            return Ok(Route::Host);
-        }
         let (a, b) = (a.ordinal(), b.ordinal());
         Ok(if a == b || (peer_access(a, b)?.0 && peer_access(b, a)?.0) {
             Route::Peer

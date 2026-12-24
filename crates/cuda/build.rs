@@ -285,6 +285,9 @@ fn compile_hip(compiler: &Path, rocm: &Path, archs: &[&str], out_dir: &Path) {
         }
         let mut cmd = Command::new(compiler);
         cmd.args(["-x", "hip", "--cuda-device-only", "--gpu-bundle-output", "-c"]);
+        // A fifth of the size (124 MB for the three generic targets otherwise); HIP unpacks a
+        // module when it loads it. Version 2 of the format is the one every ROCm 7 reads.
+        cmd.arg("--offload-compress").env("COMPRESSED_BUNDLE_FORMAT_VERSION", "2");
         cmd.args(["-O3", "-std=c++20", "-fno-exceptions", "-mno-wavefrontsize64"]);
         // The device libraries of a ROCm and a clang of different ages differ in the list of
         // address spaces; and nvcc's `#pragma unroll` may ask for what clang's cannot do.

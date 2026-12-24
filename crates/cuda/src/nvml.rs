@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 use libloading::Library;
 
 use crate::device::PciAddress;
+use crate::driver::Vendor;
 use crate::error::{Error, Result};
 
 type NvmlReturn = c_int;
@@ -209,7 +210,8 @@ pub struct DeviceUse {
     pub others: Vec<Process>,
     /// The device drives a display: NVML's display active (a display is
     /// initialised on it) or display mode (a display is connected; newer
-    /// drivers no longer say).
+    /// drivers no longer say). False on an AMD card: Linux's DRM knows its
+    /// displays ([`crate::vram::displays`]).
     pub display: bool,
 }
 
@@ -225,9 +227,12 @@ impl DeviceUse {
     }
 }
 
-/// What NVML reports of the device at `pci`: an error when NVML cannot be
-/// loaded or does not know the device.
+/// What NVML reports of the device at `pci`, or on an AMD card Linux's amdgpu driver
+/// (`amdgpu.rs`): an error when NVML cannot be loaded or does not know the device.
 pub fn device_use(pci: PciAddress) -> Result<DeviceUse> {
+    if let Some(seen) = crate::amdgpu::device_use(pci) {
+        return seen;
+    }
     let api = api()?;
     let device = api.device(pci)?;
     let (total, free, reserved) = match api.memory_v2 {
@@ -264,9 +269,16 @@ pub fn device_use(pci: PciAddress) -> Result<DeviceUse> {
     Ok(DeviceUse { total, free, reserved, own, others: processes, display })
 }
 
-/// Whether NVML can be used, and why not.
-pub fn nvml_available() -> Result<()> {
-    api().map(drop)
+/// Whether [`device_use`] can count the memory of `vendor`'s devices, and why not: on NVIDIA's
+/// cards NVML does.
+pub fn use_is_counted(vendor: Vendor) -> Result<()> {
+    match vendor {
+        Vendor::Nvidia => api().map(drop),
+        Vendor::Amd if crate::amdgpu::amd_gpus().is_empty() => Err(Error::Amdgpu(
+            "the kernel's compute driver (/sys/class/kfd) knows no AMD card".to_owned(),
+        )),
+        Vendor::Amd => Ok(()),
+    }
 }
 
 #[cfg(test)]

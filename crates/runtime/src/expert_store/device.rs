@@ -388,7 +388,10 @@ impl<B: SlotMemory> Slots<B> {
         let table_bytes = 4 * n_layers as u64 * u64::from(n_experts);
         vram.reserve("expert slot tables", table_bytes)?;
         pinned.reserve(
-            pinned_name(pinned, format!("expert table entries {}{}", B::NAME, device.ordinal())),
+            pinned_name(
+                pinned,
+                format!("expert table entries {}{}", device.backend_name(), device.ordinal()),
+            ),
             4 * ENTRY_RING as u64,
         )?;
         let tables = B::DeviceBuffer::new(device, table_bytes)?;
@@ -462,7 +465,10 @@ impl<B: SlotMemory> Slots<B> {
         let bytes = n_layers * u64::from(self.n_experts) * FarExpert::BYTES;
         vram.reserve("expert tables in RAM", bytes)?;
         pinned.reserve(
-            pinned_name(pinned, format!("expert tables in RAM {}{}", B::NAME, device.ordinal())),
+            pinned_name(
+                pinned,
+                format!("expert tables in RAM {}{}", device.backend_name(), device.ordinal()),
+            ),
             bytes + FarExpert::BYTES * FAR_RING as u64,
         )?;
         let table = B::DeviceBuffer::new(&device, bytes.max(16))?;
@@ -524,8 +530,10 @@ impl<B: SlotMemory> Slots<B> {
         let bytes = share_bytes.next_multiple_of(16);
         let total = n_layers * bytes;
         vram.reserve("expert host shares", total)?;
-        let name =
-            pinned_name(pinned, format!("expert host shares {}{}", B::NAME, device.ordinal()));
+        let name = pinned_name(
+            pinned,
+            format!("expert host shares {}{}", device.backend_name(), device.ordinal()),
+        );
         pinned.reserve(name, total)?;
         let buffer = B::DeviceBuffer::new(device, total.max(16))?;
         // SAFETY: the whole buffer, on this stream's device.

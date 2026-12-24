@@ -114,6 +114,21 @@ pub(super) fn summary(report: &Report) -> String {
             ),
         }
     );
+    if let Some(hip) = &m.hip {
+        let _ = writeln!(
+            s,
+            "| HIP | {} |",
+            match &hip.error {
+                Some(error) => format!("not available: {error}"),
+                None => format!(
+                    "ROCm's HIP {}{}, build runs {}",
+                    or_dash(hip.driver_api.as_deref()),
+                    hip.library.as_ref().map(|l| format!(", library `{l}`")).unwrap_or_default(),
+                    hip.built_classes.join(", ")
+                ),
+            }
+        );
+    }
     let _ = writeln!(
         s,
         "| Vulkan | {} |",
@@ -174,13 +189,15 @@ pub(super) fn summary(report: &Report) -> String {
     }
 
     // The GPUs.
-    if !m.cuda.devices.is_empty() || !m.vulkan.devices.is_empty() {
+    let hip_devices = m.hip.as_ref().map_or(0, |hip| hip.devices.len());
+    if !m.cuda.devices.is_empty() || hip_devices > 0 || !m.vulkan.devices.is_empty() {
         let _ = writeln!(s, "| GPU | Backend | Class | VRAM | PCIe | Display | Runs |");
         let _ = writeln!(s, "| --- | --- | --- | --- | --- | --- | --- |");
-        for d in &m.cuda.devices {
+        let hip = m.hip.iter().flat_map(|hip| hip.devices.iter().map(|d| ("HIP", d)));
+        for (backend, d) in m.cuda.devices.iter().map(|d| ("CUDA", d)).chain(hip) {
             let _ = writeln!(
                 s,
-                "| {}: {} | CUDA | {} ({}) | {} | {} | {} | {} |",
+                "| {}: {} | {backend} | {} ({}) | {} | {} | {} | {} |",
                 d.ordinal,
                 d.name,
                 d.class,
@@ -223,14 +240,29 @@ pub(super) fn summary(report: &Report) -> String {
                         Some(_) => format!("{runs}; not used: a discrete GPU is beside it"),
                         None => runs.to_owned(),
                     };
-                    d.cuda_ordinal.map_or(runs.clone(), |o| format!("{runs}; is CUDA {o}"))
+                    match (d.cuda_ordinal, d.hip_ordinal) {
+                        (Some(o), _) => format!("{runs}; is CUDA {o}"),
+                        (None, Some(o)) => format!("{runs}; is HIP {o}"),
+                        (None, None) => runs,
+                    }
                 },
             );
+        }
+        for d in m.hip.iter().flat_map(|hip| &hip.devices) {
+            if let Some(visible) = d.visible_vram_bytes.filter(|bytes| *bytes < d.vram_bytes) {
+                let _ = writeln!(
+                    s,
+                    "\nHIP {}: the processor reaches {} MiB of its memory (Resizable BAR is off).",
+                    d.ordinal,
+                    visible >> 20
+                );
+            }
         }
         let links: Vec<String> = m
             .cuda
             .links
             .iter()
+            .chain(m.hip.iter().flat_map(|hip| &hip.links))
             .map(|l| format!("{} → {} {}", l.from, l.to, if l.peer_access { "yes" } else { "no" }))
             .collect();
         if !links.is_empty() {

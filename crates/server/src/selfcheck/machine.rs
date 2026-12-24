@@ -1,8 +1,11 @@
 //! What the machine is: its OS, CPU, RAM, GPUs and the backends that see
-//! them. Facts the system, the CUDA driver, NVML and Vulkan report; nothing is
+//! them. Facts the system, the CUDA driver, NVML, HIP and Vulkan report; nothing is
 //! measured here and nothing is opened on a device.
 
+use ares_cuda::Vendor;
 use serde::Serialize;
+
+use crate::plan::Backend;
 
 /// The machine, as a report names it.
 #[derive(Debug, Clone, Serialize)]
@@ -11,7 +14,40 @@ pub struct Machine {
     pub cpu: Cpu,
     pub ram: Ram,
     pub cuda: Cuda,
+    /// AMD's cards through HIP, in the fields of [`Cuda`]; absent on a machine without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hip: Option<Cuda>,
     pub vulkan: Vulkan,
+    /// Whether the check runs CUDA's devices or HIP's ([`native_of`]): one process drives one.
+    #[serde(skip)]
+    pub native: Backend,
+}
+
+impl Machine {
+    /// The devices of CUDA or of HIP, whichever `backend` is.
+    pub fn devices_of(&self, backend: Backend) -> &[CudaDevice] {
+        match (backend, &self.hip) {
+            (Backend::Cuda, _) => &self.cuda.devices,
+            (Backend::Hip, Some(hip)) => &hip.devices,
+            _ => &[],
+        }
+    }
+}
+
+/// Whether a check runs CUDA's devices or HIP's: what `asked` says (`--backend`, or the names of
+/// `--devices`), else CUDA's where the driver reports one this build runs, else HIP's where
+/// there is an AMD card this build has kernels for, tested or not, since a check is how one
+/// shows that it runs right.
+pub fn native_of(asked: Option<Backend>) -> Backend {
+    if let Some(asked @ (Backend::Cuda | Backend::Hip)) = asked {
+        return asked;
+    }
+    let runs = |gpu: &ares_cuda::AmdGpu| gpu.gfx.runs(ares_cuda::BUILT_GFX);
+    let cuda = || {
+        ares_cuda::devices_of(Vendor::Nvidia)
+            .is_ok_and(|known| known.iter().any(|info| info.check_class().is_ok()))
+    };
+    if ares_cuda::amd_gpus().iter().any(runs) && !cuda() { Backend::Hip } else { Backend::Cuda }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,10 +112,10 @@ pub struct Cuda {
 pub struct CudaDevice {
     pub ordinal: u32,
     pub name: String,
-    /// `8.9`.
+    /// `8.9`; on an AMD card its target, `gfx1201`.
     pub compute_capability: String,
-    /// The architecture's name, `Ada`.
-    pub class: &'static str,
+    /// The architecture's name, `Ada`, `RDNA 4`.
+    pub class: String,
     /// Whether this build runs the device; else why not.
     pub runs: bool,
     pub refused: Option<String>,
@@ -94,6 +130,12 @@ pub struct CudaDevice {
     pub display: Option<bool>,
     /// What other processes held on the device when the check began.
     pub others_bytes: Option<u64>,
+    /// An AMD GPU of the processor, whose memory is the system's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub integrated: bool,
+    /// How much of an AMD card's memory the processor reaches: all with a resizable BAR.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible_vram_bytes: Option<u64>,
 }
 
 /// A device's link to its slot, as Linux reports it.
@@ -122,11 +164,13 @@ pub struct Vulkan {
 }
 
 impl Vulkan {
-    /// The devices a check with `--devices` `devices` looks at: that option names CUDA ordinals,
-    /// and a Vulkan device that is one of them (by UUID) follows it; a device that is none is taken.
+    /// The devices a check with `--devices` `devices` looks at: that option names CUDA ordinals
+    /// (or HIP ones), and a Vulkan device that is one of them (by UUID, or by its place on the PCI
+    /// bus) follows it; a device that is none is taken.
     pub fn listed(&self, devices: Option<&[u32]>) -> Vec<&VulkanDevice> {
         let wanted = |ordinal: u32| devices.is_none_or(|list| list.contains(&ordinal));
-        self.devices.iter().filter(|d| d.cuda_ordinal.is_none_or(wanted)).collect()
+        let is = |d: &&VulkanDevice| d.cuda_ordinal.or(d.hip_ordinal).is_none_or(wanted);
+        self.devices.iter().filter(is).collect()
     }
 }
 
@@ -159,6 +203,9 @@ pub struct VulkanDevice {
     pub pci: Option<String>,
     /// The CUDA device that is the same GPU, by UUID.
     pub cuda_ordinal: Option<u32>,
+    /// The HIP device that is the same GPU, by its place on the PCI bus.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hip_ordinal: Option<u32>,
     /// The driver by its own name and version text, `radv`, `Mesa 25.2.4`.
     pub driver_name: Option<String>,
     pub driver_info: Option<String>,
@@ -200,7 +247,9 @@ pub fn host(ram_limit: Option<u64>) -> Machine {
             links: Vec::new(),
             built_classes: Vec::new(),
         },
+        hip: None,
         vulkan: Vulkan { error: Some(NOT_ASKED.into()), devices: Vec::new() },
+        native: Backend::Cuda,
     }
 }
 
@@ -288,8 +337,8 @@ pub fn class_of(major: u32, minor: u32) -> &'static str {
     }
 }
 
-fn pcie(pci: &str) -> Option<PcieLink> {
-    let base = format!("/sys/bus/pci/devices/{pci}");
+fn pcie(pci: ares_cuda::PciAddress) -> Option<PcieLink> {
+    let base = ares_cuda::link_directory(pci).display().to_string();
     let speed = read(&format!("{base}/current_link_speed"))?;
     let width = read(&format!("{base}/current_link_width"))?.parse().ok()?;
     Some(PcieLink {
@@ -302,20 +351,51 @@ fn pcie(pci: &str) -> Option<PcieLink> {
 
 /// The CUDA driver and its devices.
 pub fn cuda() -> Cuda {
-    let library = std::env::var_os(ares_cuda::LIBRARY_ENV).map(|p| p.to_string_lossy().into());
+    of_vendor(
+        Vendor::Nvidia,
+        "/sys/module/nvidia/version",
+        ares_cuda::BUILT_CLASSES.iter().map(|(major, minor)| format!("{major}.{minor}")).collect(),
+    )
+}
+
+/// HIP and its devices; `None` on a machine without an AMD GPU. A build without kernels for them
+/// does not load HIP.
+pub fn hip() -> Option<Cuda> {
+    if ares_cuda::amd_gpus().is_empty() {
+        return None;
+    }
+    // The module of a kernel's own amdgpu has no version; the one of AMD's package has.
+    let module = "/sys/module/amdgpu/version";
+    let built: Vec<String> = ares_cuda::BUILT_GFX.iter().map(|t| (*t).to_owned()).collect();
+    if built.is_empty() {
+        return Some(Cuda {
+            driver_api: None,
+            kernel_module: read(module),
+            library: None,
+            error: Some("this build has no kernels for AMD's cards".to_owned()),
+            devices: Vec::new(),
+            links: Vec::new(),
+            built_classes: built,
+        });
+    }
+    Some(of_vendor(Vendor::Amd, module, built))
+}
+
+/// The driver of `vendor` and its devices, with the version its kernel `module` says and the
+/// classes this build has code for, `built`. The links between the devices are asked for the
+/// vendor whose cards the check runs alone.
+fn of_vendor(vendor: Vendor, module: &str, built: Vec<String>) -> Cuda {
+    let library = std::env::var_os(vendor.library_env()).map(|p| p.to_string_lossy().into());
     let mut cuda = Cuda {
         driver_api: None,
-        kernel_module: read("/sys/module/nvidia/version"),
+        kernel_module: read(module),
         library,
         error: None,
         devices: Vec::new(),
         links: Vec::new(),
-        built_classes: ares_cuda::BUILT_CLASSES
-            .iter()
-            .map(|(major, minor)| format!("{major}.{minor}"))
-            .collect(),
+        built_classes: built,
     };
-    let known = match ares_cuda::devices() {
+    let known = match ares_cuda::devices_of(vendor) {
         Ok(known) => known,
         Err(error) => {
             cuda.error = Some(error.to_string());
@@ -323,7 +403,7 @@ pub fn cuda() -> Cuda {
         }
     };
     cuda.driver_api =
-        ares_cuda::driver_version().ok().map(|(major, minor)| format!("{major}.{minor}"));
+        ares_cuda::driver_version(vendor).ok().map(|(major, minor)| format!("{major}.{minor}"));
     for info in &known {
         let (major, minor) = info.compute_capability;
         let refused = info.check_class().err().map(|e| e.to_string());
@@ -336,8 +416,14 @@ pub fn cuda() -> Cuda {
         cuda.devices.push(CudaDevice {
             ordinal: info.ordinal,
             name: info.name.clone(),
-            compute_capability: format!("{major}.{minor}"),
-            class: class_of(major, minor),
+            compute_capability: info
+                .gfx
+                .map_or_else(|| format!("{major}.{minor}"), |gfx| gfx.to_string()),
+            class: match info.gfx {
+                // "RDNA 4" of "RDNA 4 (gfx1201, RX 9070)".
+                Some(gfx) => gfx.class_name().split(" (").next().unwrap_or_default().to_owned(),
+                None => class_of(major, minor).to_owned(),
+            },
             runs: refused.is_none(),
             refused,
             vram_bytes: info.total_memory,
@@ -345,11 +431,16 @@ pub fn cuda() -> Cuda {
             memory_bus_bits: info.memory_bus_width_bits,
             memory_clock_mhz: info.memory_clock_khz / 1000,
             l2_cache_bytes: info.l2_cache_bytes,
-            pcie: pcie(&pci),
+            pcie: pcie(info.pci),
             pci,
             display,
             others_bytes: used.map(|u| u.others_bytes()),
+            integrated: info.is_integrated(),
+            visible_vram_bytes: ares_cuda::visible_memory(info.pci).map(|(visible, _)| visible),
         });
+    }
+    if ares_cuda::vendor() != vendor {
+        return cuda;
     }
     for a in &known {
         for b in &known {
@@ -386,16 +477,25 @@ fn driver_version(vendor: u32, version: u32) -> String {
     }
 }
 
-/// The Vulkan devices, by the loader and their drivers.
-pub fn vulkan() -> Vulkan {
+/// The Vulkan devices, by the loader and their drivers. `hip` is what [`hip`] found, whose
+/// devices are named as the same GPUs where it has some.
+pub fn vulkan(hip: Option<&Cuda>) -> Vulkan {
+    let hip = hip.filter(|found| !found.devices.is_empty());
     let devices = match ares_vulkan::devices() {
         Ok(devices) => devices,
         Err(error) => return Vulkan { error: Some(error.to_string()), devices: Vec::new() },
     };
     // The CUDA devices by UUID, to name the same GPU in both.
-    let uuids: Vec<([u8; 16], u32)> = ares_cuda::devices()
+    let uuids: Vec<([u8; 16], u32)> = ares_cuda::devices_of(Vendor::Nvidia)
         .map(|known| known.iter().map(|info| (info.uuid, info.ordinal)).collect())
         .unwrap_or_default();
+    // HIP's by the PCI bus: its UUIDs are not Vulkan's.
+    let places: Vec<(ares_cuda::PciAddress, u32)> = match hip {
+        Some(_) => ares_cuda::devices_of(Vendor::Amd)
+            .map(|known| known.iter().map(|info| (info.pci, info.ordinal)).collect())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let reports = ares_vulkan::device_reports().unwrap_or_default();
     let devices = devices
         .into_iter()
@@ -418,6 +518,12 @@ pub fn vulkan() -> Vulkan {
                 vram_bytes: info.total_memory,
                 pci: info.pci.map(|pci| pci.to_string()),
                 cuda_ordinal: uuids.iter().find(|(uuid, _)| *uuid == info.uuid).map(|(_, o)| *o),
+                hip_ordinal: info.pci.and_then(|p| {
+                    let at = (p.domain, p.bus, p.device);
+                    let same =
+                        |pci: &ares_cuda::PciAddress| (pci.domain, pci.bus, pci.device) == at;
+                    places.iter().find(|(pci, _)| same(pci)).map(|(_, ordinal)| *ordinal)
+                }),
                 driver_name: report.map(|r| r.driver_name.clone()),
                 driver_info: report.map(|r| r.driver_info.clone()),
                 subgroup_size: info.subgroup_size,

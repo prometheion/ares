@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::driver::{Driver, Vendor, driver};
+use crate::driver::{Driver, Vendor, driver, driver_of};
 use crate::error::{Error, Result};
 use crate::hip::{self, Gfx};
 use crate::sys::*;
@@ -70,6 +70,12 @@ pub const BUILT_CLASSES: &[(u32, u32)] = include!(concat!(env!("OUT_DIR"), "/cla
 /// without ROCm's compiler.
 pub const BUILT_GFX: &[&str] = include!(concat!(env!("OUT_DIR"), "/gfx.rs"));
 
+/// The AMD targets, as [`BUILT_GFX`] names them, whose cards have shown that they compute right
+/// through HIP: a passed self-check and a real model on a card of that generation. The server
+/// takes HIP by itself only for these; for the others the operator names it, and Vulkan runs
+/// them otherwise. **None yet** (#514).
+pub const TESTED_GFX: &[&str] = &[];
+
 /// Whether this is a test build of the Turing paths (`ARES_CUDA_TURING_PATHS=1`, see
 /// `build.rs`): every class's machine code takes the paths the kernels have for Turing (7.5),
 /// and the crate makes the choices it makes on a Turing card ([`DeviceInfo::turing_paths`]),
@@ -97,6 +103,17 @@ impl DeviceInfo {
     /// what fits Turing then. An AMD card takes them too (`kernels/turing.cuh`).
     pub fn turing_paths(&self) -> bool {
         self.compute_capability == (7, 5) || TURING_PATHS || self.gfx.is_some()
+    }
+
+    /// Whose device it is.
+    pub fn vendor(&self) -> Vendor {
+        if self.gfx.is_some() { Vendor::Amd } else { Vendor::Nvidia }
+    }
+
+    /// Whether the device is a GPU in the processor, whose memory is the system's. None of the
+    /// NVIDIA classes this crate runs is.
+    pub fn is_integrated(&self) -> bool {
+        self.gfx.is_some_and(Gfx::is_integrated)
     }
 
     /// The device's class in words: its generation, compute capability and cards, "Ada (8.9,
@@ -169,25 +186,38 @@ pub enum Wait {
     Block,
 }
 
-/// The number of CUDA devices the driver reports.
+/// The number of devices the driver reports.
 pub fn device_count() -> Result<u32> {
-    let driver = driver()?;
+    count(driver()?)
+}
+
+fn count(driver: &Driver) -> Result<u32> {
     let mut count: c_int = 0;
     // SAFETY: the pointer is valid for the write of one int.
     driver.check("cuDeviceGetCount", unsafe { (driver.api.device_get_count)(&mut count) })?;
     Ok(count.max(0) as u32)
 }
 
-/// Describes every CUDA device without opening any of them.
+/// Describes every device of the vendor whose cards the process drives without opening any of
+/// them.
 pub fn devices() -> Result<Vec<DeviceInfo>> {
-    let driver = driver()?;
-    (0..device_count()?).map(|ordinal| Ok(describe(driver, ordinal)?.1)).collect()
+    describe_all(driver()?)
+}
+
+/// Describes every device of `vendor` without opening any of them and without deciding whose
+/// cards the process drives ([`crate::choose_vendor`]).
+pub fn devices_of(vendor: Vendor) -> Result<Vec<DeviceInfo>> {
+    describe_all(driver_of(vendor)?)
+}
+
+fn describe_all(driver: &Driver) -> Result<Vec<DeviceInfo>> {
+    (0..count(driver)?).map(|ordinal| Ok(describe(driver, ordinal)?.1)).collect()
 }
 
 fn describe(driver: &Driver, ordinal: u32) -> Result<(CUdevice, DeviceInfo)> {
-    let count = device_count()?;
+    let count = count(driver)?;
     if ordinal >= count {
-        return Err(Error::NoSuchDevice { ordinal, count });
+        return Err(Error::NoSuchDevice { vendor: driver.vendor(), ordinal, count });
     }
     let api = &driver.api;
     let mut handle: CUdevice = 0;
@@ -223,7 +253,9 @@ fn describe(driver: &Driver, ordinal: u32) -> Result<(CUdevice, DeviceInfo)> {
         Vendor::Nvidia => None,
         Vendor::Amd => match hip::gfx(handle) {
             Ok(gfx) => gfx,
-            Err(code) => return Err(driver.check("hipGetDeviceProperties", code).unwrap_err()),
+            Err(code) => {
+                return Err(driver.check("hipGetDevicePropertiesR0600", code).unwrap_err());
+            }
         },
     };
 
@@ -260,10 +292,21 @@ fn shared_per_block(reported: u32) -> u32 {
     if TURING_PATHS { reported.min(TURING_SHARED_PER_BLOCK) } else { reported }
 }
 
-/// Whether the driver lets `from` read and write the memory of `to` directly
+/// Whether the engine may let `from` read and write the memory of `to` directly
 /// (peer access over PCIe), and the driver's rank of that link (higher is
 /// faster; 0 when unsupported). Opens neither device.
+///
+/// It is what the driver says ([`driver_peer_access`]), but for AMD's cards, where it is false:
+/// the kernels of the direct route wait in a loop for a word in their own VRAM that the other
+/// card writes, and HIP promises such writes to be seen only from the next launch on. A card has
+/// yet to show whether they are (#514).
 pub fn peer_access(from: u32, to: u32) -> Result<(bool, u32)> {
+    let (access, rank) = driver_peer_access(from, to)?;
+    Ok((access && driver()?.vendor() == Vendor::Nvidia, rank))
+}
+
+/// What the driver says of the direct link from `from` to `to`, as [`peer_access`] gives it.
+pub fn driver_peer_access(from: u32, to: u32) -> Result<(bool, u32)> {
     let driver = driver()?;
     let (from, _) = describe(driver, from)?;
     let (to, _) = describe(driver, to)?;
@@ -419,14 +462,22 @@ impl Device {
         // SAFETY: both pointers are valid for the write of one size.
         let code = unsafe { (driver.api.mem_get_info)(&mut free, &mut total) };
         driver.check("cuMemGetInfo", code)?;
-        Ok(MemInfo { free: free as u64, total: total as u64 })
+        let mut free = free as u64;
+        // HIP does not count what programs that draw hold on the card, and the amdgpu driver not
+        // what the compute driver keeps back for page tables: the less of the two is free.
+        if self.info().gfx.is_some()
+            && let Some(Ok(seen)) = crate::amdgpu::device_use(self.info().pci)
+        {
+            free = free.min(seen.free);
+        }
+        Ok(MemInfo { free, total: total as u64 })
     }
 
     /// What the engine may still take of this device: what the driver reports
     /// free, less the reserve the server keeps there for other programs, and
     /// under a cap no more than the cap leaves beside what the process holds
     /// there ([`crate::vram`]). Every plan asks this, not [`Device::mem_info`].
-    /// A cap needs NVML, which counts what the process holds.
+    /// A cap needs a count of what the process holds ([`crate::device_use`]).
     pub fn room(&self) -> Result<u64> {
         let free = self.mem_info()?.free;
         let limit = crate::vram::vram_limit(self.ordinal());
@@ -555,6 +606,10 @@ mod tests {
         assert_eq!(card.check_class().is_ok(), Gfx(0x1201).runs(BUILT_GFX));
         assert!(card.turing_paths());
         assert_eq!(card.class_name(), "RDNA 4 (gfx1201, RX 9070)");
+        // What the server takes by itself is machine code the default build has.
+        for tested in TESTED_GFX {
+            assert!(tested.ends_with("-generic"), "{tested}");
+        }
     }
 
     #[test]

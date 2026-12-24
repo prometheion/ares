@@ -215,7 +215,7 @@ impl MixtureGpu for Cuda {
     }
 
     fn driver_version() -> String {
-        format!("{:?}", ares_cuda::driver_version().ok())
+        format!("{:?}", ares_cuda::driver_version(ares_cuda::vendor()).ok())
     }
 
     fn identity(device: &ares_cuda::Device) -> (String, [u8; 16]) {

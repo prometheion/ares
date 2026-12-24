@@ -353,7 +353,9 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         let mut ledgers: Vec<Ledger> = devices
             .iter()
             .zip(&memory)
-            .map(|(device, m)| Ledger::new(format!("{}{}", B::NAME, device.ordinal()), m.budget))
+            .map(|(device, m)| {
+                Ledger::new(format!("{}{}", device.backend_name(), device.ordinal()), m.budget)
+            })
             .collect();
         // The embedding table where the file is mapped: the part that embeds
         // stages a step's rows from it.

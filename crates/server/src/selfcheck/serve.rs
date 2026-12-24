@@ -82,9 +82,10 @@ impl Served {
     }
 }
 
-/// What this process holds on each CUDA device now, where NVML says.
+/// What this process holds on each CUDA or HIP device now, where NVML or the amdgpu driver says.
 fn vram_of_process() -> Vec<(u32, u64)> {
-    let Ok(devices) = ares_cuda::devices() else { return Vec::new() };
+    let Some(vendor) = ares_cuda::chosen_vendor() else { return Vec::new() };
+    let Ok(devices) = ares_cuda::devices_of(vendor) else { return Vec::new() };
     devices
         .iter()
         .filter_map(|info| {

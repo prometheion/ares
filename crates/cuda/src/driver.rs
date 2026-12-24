@@ -7,7 +7,7 @@ use libloading::Library;
 
 use crate::error::{Error, Result};
 use crate::hip;
-use crate::sys::{Api, CONTEXT_FATAL_ERRORS, CUDA_SUCCESS, CUresult};
+use crate::sys::{Api, CONTEXT_FATAL_ERRORS, CUDA_SUCCESS, CUresult, hip_call};
 
 pub(crate) struct Driver {
     pub(crate) api: Api,
@@ -74,7 +74,9 @@ pub const LIBRARY_ENV: &str = "ARES_LIBCUDA";
 /// `build.rs`.
 pub const DRIVER_NEEDED: (u32, u32) = (include!(concat!(env!("OUT_DIR"), "/driver_needed.rs")), 0);
 
-static DRIVER: OnceLock<std::result::Result<Driver, Error>> = OnceLock::new();
+/// The drivers, NVIDIA's and AMD's: each loaded when it is first asked.
+static DRIVERS: [OnceLock<std::result::Result<Driver, Error>>; 2] =
+    [OnceLock::new(), OnceLock::new()];
 
 static VENDOR: OnceLock<Vendor> = OnceLock::new();
 
@@ -96,9 +98,14 @@ pub fn vendor() -> Vendor {
     })
 }
 
+/// Whose cards this process drives, where that has been decided.
+pub fn chosen_vendor() -> Option<Vendor> {
+    VENDOR.get().copied()
+}
+
 /// The vendor for a message: what the process drives, without deciding it.
 pub(crate) fn vendor_named() -> Vendor {
-    VENDOR.get().copied().unwrap_or(Vendor::Nvidia)
+    chosen_vendor().unwrap_or(Vendor::Nvidia)
 }
 
 /// Opens the vendor's library.
@@ -117,13 +124,23 @@ fn open(vendor: Vendor) -> Result<Library> {
         }
         opened => opened,
     };
-    library.map_err(|e| Error::LibraryNotFound(format!("{}: {e}", path.to_string_lossy())))
+    library.map_err(|e| Error::LibraryNotFound(vendor, format!("{}: {e}", path.to_string_lossy())))
 }
 
 /// The process-wide driver, loaded and initialised on first use. Every later
 /// call returns the same outcome, including the same error.
 pub(crate) fn driver() -> Result<&'static Driver> {
-    DRIVER.get_or_init(|| Driver::load(vendor())).as_ref().map_err(Clone::clone)
+    driver_of(vendor())
+}
+
+/// The driver of `vendor`, to be asked what it reports. It does not decide whose cards the
+/// process drives ([`choose_vendor`]): only [`driver`] opens a device.
+pub(crate) fn driver_of(vendor: Vendor) -> Result<&'static Driver> {
+    let place = match vendor {
+        Vendor::Nvidia => &DRIVERS[0],
+        Vendor::Amd => &DRIVERS[1],
+    };
+    place.get_or_init(|| Driver::load(vendor)).as_ref().map_err(Clone::clone)
 }
 
 impl Driver {
@@ -147,7 +164,7 @@ impl Driver {
                 Vendor::Amd => hip::bind(&library).and_then(|()| Api::bind_hip(library)),
             }
         }
-        .map_err(Error::MissingSymbol)?;
+        .map_err(|symbol| Error::MissingSymbol(vendor, symbol))?;
         let driver = Driver { api, version, vendor };
         // SAFETY: cuInit takes flags, which must be 0.
         driver.check("cuInit", unsafe { (driver.api.init)(0) })?;
@@ -181,7 +198,10 @@ impl Driver {
             }
         };
         let error = Error::Driver {
-            call,
+            call: match self.vendor {
+                Vendor::Nvidia => call,
+                Vendor::Amd => hip_call(call),
+            },
             code,
             name: text(self.api.get_error_name),
             description: text(self.api.get_error_string),
@@ -207,8 +227,8 @@ unsafe fn version_of(library: &Library, vendor: Vendor) -> Result<i32> {
     };
     // SAFETY: the caller guarantees this is the vendor's library, whose symbol has this
     // signature (cuda.h, hip_runtime_api.h).
-    let get =
-        unsafe { library.get::<GetVersion>(symbol) }.map_err(|_| Error::MissingSymbol(call))?;
+    let get = unsafe { library.get::<GetVersion>(symbol) }
+        .map_err(|_| Error::MissingSymbol(vendor, call))?;
     let mut version = 0;
     // SAFETY: the pointer is valid for the write of one int; the call needs no cuInit.
     let code = unsafe { get(&mut version) };
@@ -238,7 +258,7 @@ fn check_version(vendor: Vendor, found: (u32, u32)) -> Result<()> {
         Vendor::Amd => (hip::API_MAJOR, 0),
     };
     if found < needed {
-        return Err(Error::DriverTooOld { found, needed });
+        return Err(Error::DriverTooOld { vendor, found, needed });
     }
     Ok(())
 }
@@ -256,9 +276,10 @@ pub fn devices_lost() -> Option<String> {
     LOST.get().cloned()
 }
 
-/// The CUDA version the installed driver implements, as `(major, minor)`.
-pub fn driver_version() -> Result<(u32, u32)> {
-    Ok(driver()?.version())
+/// The version of CUDA (of HIP) the driver of `vendor` implements, as `(major, minor)`. Does
+/// not decide whose cards the process drives.
+pub fn driver_version(vendor: Vendor) -> Result<(u32, u32)> {
+    Ok(driver_of(vendor)?.version())
 }
 
 #[cfg(test)]
@@ -277,7 +298,7 @@ mod tests {
         assert!(check_version(as_driver(major + 1, 0)).is_ok());
         let old = check_version(as_driver(major - 1, 9)).unwrap_err();
         assert!(
-            matches!(old, Error::DriverTooOld { found, needed } if found == (major - 1, 9)
+            matches!(old, Error::DriverTooOld { found, needed, .. } if found == (major - 1, 9)
                 && needed == DRIVER_NEEDED),
             "{old:?}"
         );
@@ -286,5 +307,17 @@ mod tests {
         assert!(said.contains(&format!("{major}.0 or newer")), "{said}");
         // No promise for the GPUs: a newer driver runs only a GPU of a class this build has.
         assert!(!said.contains("through CUDA"), "{said}");
+    }
+
+    #[test]
+    fn messages_name_the_vendor_whose_driver_failed() {
+        let old = check_version(Vendor::Amd, (6, 4)).unwrap_err().to_string();
+        assert!(old.contains("the HIP driver implements HIP 6.4") && !old.contains("580"), "{old}");
+        let missing = Error::LibraryNotFound(Vendor::Amd, "libamdhip64.so.7: none".to_owned());
+        assert!(missing.to_string().starts_with("the HIP driver library could not"), "{missing}");
+        assert_eq!(hip_call("cuMemAlloc"), "hipMalloc");
+        assert_eq!(hip_call("cuCtxSynchronize"), "hipDeviceSynchronize");
+        // One with an adapter: the function it stands for.
+        assert_eq!(hip_call("cuMemcpyPeerAsync"), "hipMemcpyPeerAsync");
     }
 }

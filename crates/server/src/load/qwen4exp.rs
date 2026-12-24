@@ -753,13 +753,14 @@ struct OnDevices {
 fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, LoadError> {
     let backend = backend(options)?;
     // Refused before a device is opened: the exchange of devices that share every layer is
-    // CUDA's. Several Vulkan devices split the model by layers.
-    if backend == Backend::Vulkan && options.split == Some(SplitKind::Tensor) {
-        return Err(refuse(
+    // CUDA's. Several Vulkan or AMD devices split the model by layers.
+    if backend != Backend::Cuda && options.split == Some(SplitKind::Tensor) {
+        return Err(refuse(format!(
             "--split tensor: devices that share every layer of a mixture exchange its values in \
-             each other's memory, which is not built on Vulkan; --split layer gives each device \
+             each other's memory, which is not built on {}; --split layer gives each device \
              a range of layers",
-        ));
+            backend.name()
+        )));
     }
     let (_, mut held) = hold_devices_on(options, backend)?;
     match options.split {
@@ -812,6 +813,9 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
         None if backend == Backend::Vulkan => {
             (Spread::Layers, "a range of layers each (Vulkan devices share no layer)")
         }
+        None if backend == Backend::Hip => {
+            (Spread::Layers, "a range of layers each (AMD's cards share no layer yet)")
+        }
         None if held.len() == 2 => (
             Spread::Auto,
             "both on every layer when each can write the other's memory, otherwise a range of \
@@ -827,7 +831,7 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
     if let (Some(t), Some(projector)) = (tower_at, &asked.projector) {
         held[t].room = held[t].room.saturating_sub(projector.vram_bytes());
     }
-    if backend == Backend::Cuda {
+    if backend != Backend::Vulkan {
         describe_links(&held)?;
     }
     let draft = match options.draft_device {
@@ -853,7 +857,7 @@ fn hold_draft_device(
             "--draft-device {}: the model runs on {}, and a drafter on a device of another \
              backend in the same process is not built yet",
             named.map_or(String::new(), |b| b.device_name(ordinal)),
-            backend_name_of(backend),
+            backend.name(),
         )));
     }
     if let Some(h) = held.iter().find(|h| h.device.ordinal() == ordinal) {
@@ -874,14 +878,6 @@ fn hold_draft_device(
         opened.pop().ok_or_else(|| refuse(format!("--draft-device {ordinal}: no such device")))?;
     tracing::info!("plan: the drafter runs on {}, a device of its own", device.name());
     Ok(device)
-}
-
-/// The backend's name for a line of the log.
-fn backend_name_of(backend: Backend) -> &'static str {
-    match backend {
-        Backend::Cuda => "CUDA",
-        Backend::Vulkan => "Vulkan",
-    }
 }
 
 /// The context of a load: its tokens, its pages, and where they lie.
@@ -1920,10 +1916,13 @@ pub(super) fn outlook(
     // another's memory); steps of at most `MAX_ROWS` rows; K and V beyond the near pages in
     // page-locked RAM, as on CUDA.
     let vulkan = backend == Backend::Vulkan;
-    if vulkan && options.split == Some(SplitKind::Tensor) {
-        return Err(refuse("--split tensor: a mixture's tensor split is not built on Vulkan"));
+    if backend != Backend::Cuda && options.split == Some(SplitKind::Tensor) {
+        return Err(refuse(format!(
+            "--split tensor: a mixture's tensor split is not built on {}",
+            backend.name()
+        )));
     }
-    let peers = peers && !vulkan;
+    let peers = peers && backend == Backend::Cuda;
     let config = mixture_config(gguf)?;
     let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL).min(MAX_ROWS);
     let model_context = config.n_ctx as u32;
