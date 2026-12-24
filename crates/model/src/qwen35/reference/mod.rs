@@ -43,7 +43,7 @@ use crate::qwen35::config::Config;
 use crate::qwen35::error::{Error, Result};
 use crate::qwen35::weights::{Matrix, Mixer, Weights};
 
-use crate::reference::rms_norm;
+use crate::reference::{conv_advance, logits_of, rms_norm};
 
 /// What a sequence carries from token to token.
 #[derive(Clone, Debug, PartialEq)]
@@ -183,8 +183,7 @@ impl Window {
 
     /// The logits of `row`, when it has some.
     pub fn logits_of(&self, row: usize) -> Option<&[f32]> {
-        let i = self.logit_rows.iter().position(|&r| r == row)?;
-        Some(&self.logits[i * self.n_vocab..(i + 1) * self.n_vocab])
+        logits_of(&self.logit_rows, &self.logits, self.n_vocab, row)
     }
 }
 
@@ -437,16 +436,7 @@ impl<'a, 'g> Reference<'a, 'g> {
                     LayerRows::Recurrent { qkv, q, k, v, g, beta },
                 ) => {
                     let cd = r.conv_dim();
-                    // The new window is the last `kk` columns of the old window
-                    // followed by the accepted inputs.
-                    let old = conv.clone();
-                    for c in 0..cd {
-                        for i in 0..kk {
-                            let at = accepted + i;
-                            conv[c * kk + i] =
-                                if at < kk { old[c * kk + at] } else { qkv[(at - kk) * cd + c] };
-                        }
-                    }
+                    conv_advance(conv, kk, qkv, cd, accepted);
                     for t in 0..accepted {
                         blocks::advance_delta(r, delta, q, k, v, g, beta, t);
                         self.storage.round(delta, r.head_v_dim, r.head_k_dim);

@@ -1,0 +1,22 @@
+# What llama.cpp computed for the tiny nemochonk model in the published types (`Synthetic::tiny(1)`
+# with `Types::Shipped`: Q8_0, the experts in MXFP4, with its MTP block) and its first tokens.
+# Read by `the_published_types_give_what_llama_cpp_computed_for_them`.
+#
+# Made on 2026-12-24 with https://github.com/ggml-org/llama.cpp (MIT) at commit 50283ac0, CPU
+# backend with AVX2, as the other fixture, `nemochonk-tiny.txt`, and printed by
+# `cargo run -p ares-model --example nemochonk -- fixture CAPTURE_DIR 2`. Only two rows: in row 2 a
+# value lies on the edge between two codes of the rounding (the README, "Quantized types").
+#
+# logits ROW: the logits of tokens 0, 32, 64, ..., 480. draft-logits ROW: the same of the MTP
+# block's cells. experts LAYER ROW: the routed experts.
+tokens 429 118 310
+logits 0 -3.71469 -2.67486 4.53990 0.46171 1.69074 -0.96388 2.02438 -1.81070 -1.10808 -2.89016 0.91025 -0.32841 0.44872 1.59086 1.52666 -0.81796
+logits 1 -1.71771 1.32433 0.83898 0.42853 0.15316 -2.16441 3.86854 -0.52338 3.30852 -1.29494 -0.23836 0.03770 -0.71662 6.63656 0.25575 4.46242
+draft-logits 0 -1.48014 2.97182 -2.88096 8.59484 -0.59813 -0.43567 2.05359 0.36490 0.83191 2.50520 0.51624 -3.18931 -3.33785 0.92716 -3.84158 -2.96010
+draft-logits 1 -0.05825 1.68259 -3.75738 1.97578 -2.20681 0.13113 4.75058 2.66026 0.26871 1.31708 -1.92381 -7.36459 -4.26465 2.27681 -2.31404 -0.63561
+experts 2 0 0 4 5 15
+experts 2 1 0 3 5 6
+experts 3 0 5 11 13 14
+experts 3 1 8 11 12 13
+experts 5 0 0 9 11 12
+experts 5 1 1 4 10 12

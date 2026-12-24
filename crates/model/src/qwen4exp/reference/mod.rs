@@ -68,6 +68,7 @@ use crate::qwen4exp::weights::{
     StreamMixer, Weights,
 };
 
+use crate::reference::{conv_advance, logits_of};
 use ops::{matmul, par_ranges};
 use pieces::{conv_silu, delta_step, l2_norm};
 
@@ -334,8 +335,7 @@ impl Window {
 
     /// The logits of `row`, when it has some.
     pub fn logits_of(&self, row: usize) -> Option<&[f32]> {
-        let i = self.logit_rows.iter().position(|&r| r == row)?;
-        Some(&self.logits[i * self.n_vocab..(i + 1) * self.n_vocab])
+        logits_of(&self.logit_rows, &self.logits, self.n_vocab, row)
     }
 }
 
@@ -818,16 +818,7 @@ impl<'a, 'g> Reference<'a, 'g> {
                     LayerRows::Recurrent { qkv, q, k, v, g, beta },
                 ) => {
                     let cd = r.conv_dim();
-                    // The new window is the last `kk` columns of the old window
-                    // followed by the accepted inputs.
-                    let old = conv.clone();
-                    for ch in 0..cd {
-                        for i in 0..kk {
-                            let at = accepted + i;
-                            conv[ch * kk + i] =
-                                if at < kk { old[ch * kk + at] } else { qkv[(at - kk) * cd + ch] };
-                        }
-                    }
+                    conv_advance(conv, kk, qkv, cd, accepted);
                     let (s, kd, vd, nv) = (r.head_dim, r.key_dim(), r.value_dim(), r.n_v_heads);
                     for t in 0..accepted {
                         for h in 0..nv {
@@ -1240,7 +1231,8 @@ impl<'a, 'g> Reference<'a, 'g> {
                     }
                 };
                 let at = t * q_dim + h * hd;
-                pieces::attend(&q[at..at + hd], &gate[at..at + hd], &cells[t], key, value, o);
+                let read = cells[t].iter().map(|&cell| (key(cell), value(cell)));
+                pieces::attend(&q[at..at + hd], &gate[at..at + hd], read, o);
             }
             out
         });

@@ -44,6 +44,10 @@ name = "q4trace"
 path = "tools/q4trace.rs"
 
 [[example]]
+name = "nemochonk"
+path = "tools/nemochonk.rs"
+
+[[example]]
 name = "qwen35_run"
 # Its tests (the analysis of `--quality`) run with the crate's.
 test = true

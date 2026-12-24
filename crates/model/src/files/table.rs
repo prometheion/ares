@@ -104,6 +104,67 @@ impl<'g> Matrix<'g> {
     }
 }
 
+/// The matrices of all routed experts of one kind in a layer, as stored:
+/// expert `e` is the `e`-th contiguous slab of `rows` rows. Nothing is read
+/// until an expert is asked for.
+///
+/// A file that stores two kinds in one tensor (the MTP block's gate and up)
+/// gives two stacks over the same bytes: the slabs of a stack are then `stride`
+/// bytes apart and start `skip` bytes into the tensor.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpertStack<'g> {
+    ty: GgmlType,
+    n_expert: usize,
+    rows: usize,
+    cols: usize,
+    data: &'g [u8],
+    /// Bytes from one expert's slab to the next, and where the first starts.
+    stride: usize,
+    skip: usize,
+    /// Bytes of one expert's matrix.
+    size: usize,
+}
+
+impl<'g> ExpertStack<'g> {
+    /// The element type the experts are stored in.
+    pub fn ty(&self) -> GgmlType {
+        self.ty
+    }
+
+    /// The number of experts.
+    pub fn n_expert(&self) -> usize {
+        self.n_expert
+    }
+
+    /// The stored bytes of one expert's matrix.
+    pub fn expert_bytes(&self) -> usize {
+        self.size
+    }
+
+    /// Where the matrix of expert 0 starts in the tensor that holds the stack,
+    /// and the bytes from one expert's matrix to the next: what a reader of the
+    /// file needs to fetch one expert.
+    pub fn span(&self) -> (usize, usize) {
+        (self.skip, self.stride)
+    }
+
+    /// The stored bytes of the whole tensor that holds the stack.
+    pub(crate) fn tensor_bytes(&self) -> &'g [u8] {
+        self.data
+    }
+
+    /// The matrix of expert `expert`: a view of its bytes in the mapped file.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `expert` is out of range.
+    pub fn expert(&self, expert: usize) -> Matrix<'g> {
+        assert!(expert < self.n_expert, "the layer has {} experts", self.n_expert);
+        let at = self.skip + expert * self.stride;
+        Matrix::new(self.ty, self.rows, self.cols, &self.data[at..at + self.size])
+    }
+}
+
 /// The tensors of one file, taken by name; the names taken are kept, so that
 /// a tensor no one took can be refused at the end.
 pub(crate) struct Table<'g> {
@@ -210,6 +271,46 @@ impl<'g> Table<'g> {
             Some(both) => Ok((both.slice(0..rows_a), both.slice(rows_a..rows_a + rows_b))),
             None => Ok((self.matrix(a, cols, rows_a)?, self.matrix(b, cols, rows_b)?)),
         }
+    }
+
+    /// The matrices of `n_expert` experts, each `rows` rows of `cols` values, stored as the
+    /// tensor `name`, one expert after the other.
+    pub(crate) fn experts(
+        &mut self,
+        name: &str,
+        cols: usize,
+        rows: usize,
+        n_expert: usize,
+    ) -> Result<ExpertStack<'g>, FileError> {
+        let info = self.info(name, &[cols as u64, rows as u64, n_expert as u64])?;
+        let data = self.rows(info, cols, (rows * n_expert) as u64)?;
+        let size = data.len() / n_expert;
+        Ok(ExpertStack { ty: info.ty, n_expert, rows, cols, data, stride: size, skip: 0, size })
+    }
+
+    /// Two stacks stored as one tensor, each expert's `rows` rows of the first
+    /// followed by its `rows` rows of the second.
+    pub(crate) fn fused_experts(
+        &mut self,
+        name: &str,
+        cols: usize,
+        rows: usize,
+        n_expert: usize,
+    ) -> Result<[ExpertStack<'g>; 2], FileError> {
+        let info = self.info(name, &[cols as u64, 2 * rows as u64, n_expert as u64])?;
+        let data = self.rows(info, cols, (2 * rows * n_expert) as u64)?;
+        let stride = data.len() / n_expert;
+        let size = stride / 2;
+        Ok([0, size].map(|skip| ExpertStack {
+            ty: info.ty,
+            n_expert,
+            rows,
+            cols,
+            data,
+            stride,
+            skip,
+            size,
+        }))
     }
 
     /// The stored bytes of `info`.
