@@ -46,7 +46,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | --- | --- |
 | [`speculation.md`](experiments/speculation.md) | the draft chain, Flash-Next's MTP block, the n-gram drafter, the MTP driver, the draft policy, DFlash |
 | [`draft-trees.md`](experiments/draft-trees.md) | draft trees against chains on the 27B |
-| [`deepseek41-decode.md`](experiments/deepseek41-decode.md) | DeepSeek-V4.1 decode kernels: Phase 4 flags, arithmetic and Gate 4 checks |
+| [`deepseek41-decode.md`](experiments/deepseek41-decode.md) | DeepSeek-V4.1 decode: Phase 0 per-step breakdown and Gate 0, Phase 4 flags and Gate 4 checks |
 | [`two-cards.md`](experiments/two-cards.md) | both models placed on two cards, the tensor split's scratch, attention heads by context, the second card's role |
 | [`flash-next.md`](experiments/flash-next.md) | Flash-Next's decode through the server, K and V beyond VRAM, files in any type, the usage profile, loans, reading ahead, pruning |
 | [`flash-next-prompts.md`](experiments/flash-next-prompts.md) | wide steps, their float matrices, transit, lent VRAM, passes layer by layer |
