@@ -2137,7 +2137,6 @@ fn a_model_that_needs_a_boundary_checkpoint_computes_a_partial_prefix_fresh() {
     assert_eq!(probe.resume.compute, 0..12);
 }
 
-
 // --- a drive that does not keep up (#482) --------------------------------
 
 /// The checkpoints that leave the cache for the drive in this pump, by the page they hang on.
