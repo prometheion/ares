@@ -10,7 +10,7 @@
 //!   sentence, and no fields. A sentence of several lines is set off by a rule above and below.
 //! - [`for_people`] and [`in_full`] say which events each form takes. The full log takes of the
 //!   lines for people those with a field `event`, which say what it has not said otherwise.
-//! - A request has a short number ([`number`]) in place of its id.
+//! - A request has a short number (`number`) in place of its id.
 //!
 //! `main.rs` says which form goes where (`start_log`).
 

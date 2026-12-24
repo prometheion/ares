@@ -355,7 +355,7 @@ fn log_panics() {
     }));
 }
 
-/// Where the log goes, and in which form ([`ares_server::say`]). Standard error
+/// Where the log goes, and in which form ([`say`](mod@ares_server::say)). Standard error
 /// (stdout is for output a user asks for, like --help) has the short form for
 /// people. The full log goes to the file of `--log-file`, beside that where
 /// `terminal` is set; without a file it takes the place of the short form when

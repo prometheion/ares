@@ -1980,11 +1980,12 @@ fn alone(options: &LoadOptions) {
     if waits.is_empty() {
         return;
     }
-    let Ok(gguf) = super::open(options) else { return };
+    let (Ok(gguf), Ok(dir)) = (super::open(options), names::dir(options)) else { return };
     let model = fingerprint(&gguf);
     let mut tried = RETRIED.lock().unwrap_or_else(|e| e.into_inner());
     waits.retain(|path| {
-        let ours = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&model));
+        let ours = path.starts_with(dir.root())
+            && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&model));
         if ours {
             tried.remove(path);
         }

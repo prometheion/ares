@@ -1,4 +1,4 @@
-//! The requests that run, as the log for people tells of them ([`crate::say`]).
+//! The requests that run, as the log for people tells of them ([`say`](mod@crate::say)).
 //!
 //! A request has one line when it is done ([`done`]). It has one before that only where somebody
 //! would wonder: when it waits for its turn, and while a long prompt is read, every
@@ -211,8 +211,10 @@ fn read_so_far(p: &Progress) -> String {
 /// The line of a request of `model` that ended by `finish`.
 pub(crate) fn done(id: RequestId, model: &str, finish: FinishReason, usage: &Usage, t: &Timings) {
     let took = |ms: f64| Duration::from_secs_f64(ms.max(0.0) / 1e3);
-    let rows = t.prompt_tokens + usage.replayed_prompt_tokens;
-    let mut said = read(rows, t.cached_tokens, took(t.prompt_ms));
+    // What the engine ran again of the cached tokens was read, not saved.
+    let again = usage.replayed_prompt_tokens;
+    let cached = t.cached_tokens.saturating_sub(again);
+    let mut said = read(t.prompt_tokens + again, cached, took(t.prompt_ms));
     let rate = t.generated_per_second().map_or("-".to_owned(), |rate| format!("{rate:.1}"));
     said.push_str(&format!(" | wrote {:>6} {rate:>6} tok/s", t.generated_tokens));
     said.push_str(&format!(" | first token {}", time(took(t.first_ms))));
@@ -372,6 +374,8 @@ mod tests {
                 |n, finish, usage, timings: Timings| done(id(n), "m", finish, &usage, &timings);
             end(1, FinishReason::Length, usage(12_112, 0, 0), timings(12_112, 0, 9, Some((3, 3))));
             end(12, FinishReason::Stop, usage(3_633, 1_669, 12), timings(1_964, 1_669, 301, None));
+            let replayed = Usage { replayed_prompt_tokens: 16, ..usage(100, 40, 0) };
+            end(13, FinishReason::Stop, replayed, timings(60, 40, 9, None));
             cut_off(id(3), "m", None, 0, Duration::from_millis(3_200));
         });
         let lines: Vec<&str> = said.lines().collect();
@@ -382,6 +386,8 @@ mod tests {
                  tok/s | first token 8.7 s | drafts 100 % right | length limit",
                 "#12   done      read    1964 +   1669 cached    226 tok/s | wrote    301  300.0 \
                  tok/s | first token 8.7 s | waited 12 s | stop",
+                "#13   done      read      76 +     24 cached      9 tok/s | wrote      9    8.0 \
+                 tok/s | first token 8.7 s | stop",
                 "#3    cancelled read       0 +      0 cached      - tok/s | wrote      0 | after \
                  3.2 s",
             ]

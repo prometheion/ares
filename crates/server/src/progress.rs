@@ -1,21 +1,21 @@
 //! What a load has done so far, and what it took (#312), for clients and for the log.
 //!
-//! The loaders (`load/`) say where they are with [`phase`], [`doing`], [`total`] and [`took`], from
+//! The loaders (`load/`) say where they are with [`phase`], `doing`, [`total`] and [`took`], from
 //! the thread that runs the load; [`Models`](crate::models::Models) opens the account with [`begin`]
 //! and closes it with [`finish`], and anyone may read an open one with [`of`] (`GET /v1/models`,
 //! `GET /models/sse`). The bytes done are the weights the process has uploaded to devices since
 //! the load began (`ares_model::uploaded_bytes`), so two loads at once would share them: the
 //! models are loaded one at a time.
 //!
-//! The account is also what the log says to people ([`crate::say`]):
+//! The account is also what the log says to people ([`say`](mod@crate::say)):
 //!
-//! - [`fact`] is one line of what the load came to: the devices, the context, where the experts
-//!   are. A load that only tries something ([`tries`]) keeps its facts, and those of the load that
+//! - `fact` is one line of what the load came to: the devices, the context, where the experts
+//!   are. A load that only tries something (`tries`) keeps its facts, and those of the load that
 //!   serves are written at the end.
-//! - A first start that measures says so before it does ([`first_start`]), then each of its steps
-//!   ([`step`]) and what came of it, and ends with a block of its own ([`ready`]).
-//! - One thread, which runs while something is open, says a line whenever [`SILENCE`] has passed
-//!   without one: where the loads are, and what the requests do ([`crate::running`]). So nothing
+//! - A first start that measures says so before it does (`first_start`), then each of its steps
+//!   (`step`) and what came of it, and ends with a block of its own (`ready`).
+//! - One thread, which runs while something is open, says a line whenever `SILENCE` has passed
+//!   without one: where the loads are, and what the requests do (`crate::running`). So nothing
 //!   that takes long needs a timer of its own.
 
 use std::cell::RefCell;

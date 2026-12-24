@@ -143,7 +143,7 @@ pub struct Config {
     /// its response starts without it (see `generate::Generation::first`).
     pub stream_wait: Duration,
     /// The server listens before its one model is loaded, and says until then that it loads
-    /// ([`routes::until_loaded`]).
+    /// (`routes::until_loaded`).
     pub tells_the_load: bool,
 }
 
