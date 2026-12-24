@@ -1,14 +1,16 @@
 //! Predicted picks of the next layers' routers for the decode row.
 //!
-//! Opt-in with `ARES_DS4_PREFETCH=1`. After a layer's router has run, the
-//! routers of the next one or two layers are applied on the device to the
-//! same prepared activation row (`ExpertKernels::logits_rows`, F32 like the
-//! routers). Their logits are copied to the host with one event; the host
-//! ranks them with the DeepSeek-V4.1 `sqrt(softplus(logit)) + bias` rule and
-//! hands the picks to `ExpertStore::ahead`, which reads only experts no tier
-//! holds into room nobody uses in the RAM tier. The prediction never takes a
-//! slot from a member the RAM tier needs and never changes what the model
-//! computes.
+//! Opt-in with `ARES_DS4_PREFETCH=1`; `ARES_DS4_PREFETCH=observe` runs the
+//! same prediction and logs its precision and recall against the actual
+//! router picks without reading anything into a tier. After a layer's router
+//! has run, the routers of the next one or two layers are applied on the
+//! device to the same prepared activation row (`ExpertKernels::logits_rows`,
+//! F32 like the routers). Their logits are copied to the host with one event;
+//! the host ranks them with the DeepSeek-V4.1 `sqrt(softplus(logit)) + bias`
+//! rule and hands the picks to `ExpertStore::ahead`, which reads only experts
+//! no tier holds into room nobody uses in the RAM tier. The prediction never
+//! takes a slot from a member the RAM tier needs and never changes what the
+//! model computes.
 //!
 //! The exact host router is f64 (`matvec_precise`); the prediction uses the
 //! F32 logits kernel, as the mixture pipeline's predictions do, so a near tie
@@ -32,14 +34,117 @@ use crate::mixture::MixtureGpu;
 /// The most layers ahead a decode row predicts.
 pub(super) const MAX_AHEAD: usize = 2;
 
-fn parse_flag(value: Option<&str>) -> bool {
-    matches!(value, Some("1" | "true" | "yes" | "on"))
+/// Router margin buckets for the observation log: below 0.01, below 0.05,
+/// below 0.2 and 0.2 or more (including an exhaustive list).
+pub(super) const MARGIN_BUCKETS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    Off,
+    Observe,
+    Prefetch,
 }
 
-/// Whether the predicted read-ahead is enabled for this process.
+fn parse_mode(value: Option<&str>) -> Mode {
+    let Some(value) = value.map(str::trim) else { return Mode::Off };
+    if value.eq_ignore_ascii_case("observe") {
+        return Mode::Observe;
+    }
+    if ["1", "true", "yes", "on"].iter().any(|flag| value.eq_ignore_ascii_case(flag)) {
+        Mode::Prefetch
+    } else {
+        Mode::Off
+    }
+}
+
+/// The prediction mode of this process.
+pub(super) fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_mode(std::env::var("ARES_DS4_PREFETCH").ok().as_deref()))
+}
+
+/// Whether the prediction buffers are needed for this process.
 pub(super) fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| parse_flag(std::env::var("ARES_DS4_PREFETCH").ok().as_deref()))
+    mode() != Mode::Off
+}
+
+fn margin_bucket(margin: f32) -> usize {
+    if margin >= 0.2 {
+        MARGIN_BUCKETS - 1
+    } else if margin >= 0.05 {
+        2
+    } else if margin >= 0.01 {
+        1
+    } else {
+        0
+    }
+}
+
+/// One prediction of a target layer, with the router margin that produced it.
+pub(super) struct Prediction {
+    pub(super) target: usize,
+    pub(super) distance: usize,
+    pub(super) experts: Vec<u32>,
+    pub(super) margin: f32,
+}
+
+/// Counts of one distance and margin bucket of observations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ObserveTally {
+    pub(super) predictions: u64,
+    pub(super) named: u64,
+    pub(super) picked: u64,
+    pub(super) actual: u64,
+}
+
+impl ObserveTally {
+    fn add(&mut self, other: Self) {
+        self.predictions += other.predictions;
+        self.named += other.named;
+        self.picked += other.picked;
+        self.actual += other.actual;
+    }
+}
+
+/// Predictions compared against the actual router picks of their target layer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ObserveStats {
+    pub(super) by_distance: [[ObserveTally; MARGIN_BUCKETS]; MAX_AHEAD],
+}
+
+impl ObserveStats {
+    pub(super) fn record(
+        &mut self,
+        distance: usize,
+        margin: f32,
+        predicted: &[u32],
+        actual: &[u32],
+    ) {
+        let distance = distance.clamp(1, MAX_AHEAD) - 1;
+        let bucket = margin_bucket(margin);
+        let picked = predicted.iter().filter(|expert| actual.contains(expert)).count() as u64;
+        let tally = &mut self.by_distance[distance][bucket];
+        tally.predictions += 1;
+        tally.named += predicted.len() as u64;
+        tally.picked += picked;
+        tally.actual += actual.len() as u64;
+    }
+
+    pub(super) fn distance(&self, distance: usize) -> ObserveTally {
+        self.by_distance[distance.clamp(1, MAX_AHEAD) - 1].iter().fold(
+            ObserveTally::default(),
+            |mut total, tally| {
+                total.add(*tally);
+                total
+            },
+        )
+    }
+
+    pub(super) fn total(&self) -> ObserveTally {
+        let mut total = self.distance(1);
+        total.add(self.distance(2));
+        total
+    }
 }
 
 /// The bytes of one layer's router logits on the device and of the staging
@@ -89,8 +194,14 @@ pub(super) fn targets(
 
 /// The best `top_k` experts of one router row from its logits and bias, in
 /// the order of the host router of `Part::moe`: `sqrt(softplus(logit)) +
-/// bias` in f64 -> f32, largest first, lower index on ties.
-pub(super) fn router_picks(logits: &[f32], bias: &[f32], top_k: usize) -> Result<Vec<u32>, String> {
+/// bias` in f64 -> f32, largest first, lower index on ties. Also returns the
+/// router margin: the biased score of the last pick minus that of the next
+/// candidate (`+inf` when every expert is picked).
+pub(super) fn router_picks_with_margin(
+    logits: &[f32],
+    bias: &[f32],
+    top_k: usize,
+) -> Result<(Vec<u32>, f32), String> {
     if logits.len() != bias.len() {
         return Err(format!(
             "router logits have {} values and the bias {}",
@@ -112,7 +223,10 @@ pub(super) fn router_picks(logits: &[f32], bias: &[f32], top_k: usize) -> Result
         })
         .collect();
     order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    Ok(order.into_iter().take(top_k).map(|(expert, _)| expert).collect())
+    let margin =
+        if top_k < order.len() { order[top_k - 1].1 - order[top_k].1 } else { f32::INFINITY };
+    let experts = order[..top_k].iter().map(|&(expert, _)| expert).collect();
+    Ok((experts, margin))
 }
 
 struct Pending {
@@ -129,17 +243,25 @@ pub(super) struct Prefetch<B: MixtureGpu> {
     logit_bytes: u64,
     depth: usize,
     pending: Option<Pending>,
+    mode: Mode,
     /// The router picks of each layer of the previous decode token, kept as
     /// a prediction for this token's same layer.
     previous: Vec<Vec<u32>>,
-    /// Whether this step is a one-row decode step that may read ahead.
-    observe: bool,
+    /// Whether this step is a one-row decode step that may predict.
+    eligible: bool,
+    /// Predictions waiting for their target layer's actual router picks.
+    observed: Vec<Prediction>,
+    /// Observation tallies of the running step.
+    step_observations: ObserveStats,
+    /// Observation lines logged so far.
+    observed_steps: u64,
 }
 
 impl<B: MixtureGpu> Prefetch<B> {
     /// Allocates the prediction buffers when `ARES_DS4_PREFETCH` enables it.
     pub(super) fn open(device: &B::Device, config: &Config) -> Result<Option<Self>, ModelError> {
-        if !enabled() {
+        let mode = mode();
+        if mode == Mode::Off {
             return Ok(None);
         }
         let logit_bytes = logits_max(config);
@@ -147,13 +269,23 @@ impl<B: MixtureGpu> Prefetch<B> {
         let logits = B::DeviceBuffer::new(device, len)?;
         let stage = B::PinnedBuffer::new(device, len as usize)?;
         let done = B::Event::new(device)?;
-        tracing::info!(
-            "DeepSeek-V4.1 expert prefetch: predicting the next {} layer(s) into free RAM-tier \
-             room; {} VRAM bytes and {} pinned bytes",
-            MAX_AHEAD,
-            len,
-            len
-        );
+        if mode == Mode::Observe {
+            tracing::info!(
+                "DeepSeek-V4.1 expert prefetch observe: predicting the next {} layer(s) without \
+                 moving data; {} VRAM bytes and {} pinned bytes",
+                MAX_AHEAD,
+                len,
+                len
+            );
+        } else {
+            tracing::info!(
+                "DeepSeek-V4.1 expert prefetch: predicting the next {} layer(s) into free RAM-tier \
+                 room; {} VRAM bytes and {} pinned bytes",
+                MAX_AHEAD,
+                len,
+                len
+            );
+        }
         Ok(Some(Self {
             logits,
             stage,
@@ -161,33 +293,47 @@ impl<B: MixtureGpu> Prefetch<B> {
             logit_bytes,
             depth: 0,
             pending: None,
-            previous: vec![Vec::new(); config.n_layer],
-            observe: false,
+            mode,
+            previous: if mode == Mode::Prefetch {
+                vec![Vec::new(); config.n_layer]
+            } else {
+                Vec::new()
+            },
+            eligible: false,
+            observed: Vec::new(),
+            step_observations: ObserveStats::default(),
+            observed_steps: 0,
         }))
     }
 
     /// Begins a step: clears the pending prediction and, outside one-row
-    /// decode steps, the previous token's picks. `observe` tells whether this
-    /// step is a one-row decode step that may read ahead and keep its picks
-    /// for the next token.
-    pub(super) fn begin_step(&mut self, observe: bool) {
+    /// decode steps, the previous token's picks. `eligible` tells whether this
+    /// step is a one-row decode step that may predict and read ahead.
+    pub(super) fn begin_step(&mut self, eligible: bool) {
         self.pending = None;
         self.depth = 0;
-        self.observe = observe;
-        if !observe {
+        self.eligible = eligible;
+        self.observed.clear();
+        self.step_observations = ObserveStats::default();
+        if !eligible {
             for picks in &mut self.previous {
                 picks.clear();
             }
         }
     }
 
-    pub(super) fn observe_step(&self) -> bool {
-        self.observe
+    pub(super) fn eligible_step(&self) -> bool {
+        self.eligible
+    }
+
+    pub(super) fn observing(&self) -> bool {
+        self.mode == Mode::Observe
     }
 
     /// Keeps the router's picks of `layer` as the next token's prediction.
     pub(super) fn remember(&mut self, layer: usize, ids: &[u32]) {
-        if self.observe
+        if self.mode == Mode::Prefetch
+            && self.eligible
             && let Some(slot) = self.previous.get_mut(layer)
         {
             slot.clear();
@@ -272,15 +418,15 @@ impl<B: MixtureGpu> Prefetch<B> {
     }
 
     /// Waits for the pending prediction's copy and returns its picked experts
-    /// for layers at or after `current_layer`, each as (target layer, distance,
-    /// experts most likely first). The prediction is optional: a failed wait
-    /// drops it and gives no reads.
+    /// for layers at or after `current_layer`, each with its distance and
+    /// router margin. The prediction is optional: a failed wait drops it and
+    /// gives no reads.
     pub(super) fn take(
         &mut self,
         current_layer: usize,
         biases: &[Vec<f32>],
         top_k: usize,
-    ) -> Vec<(usize, usize, Vec<u32>)> {
+    ) -> Vec<Prediction> {
         let Some(pending) = self.pending.take() else { return Vec::new() };
         if self.done.synchronize().is_err() {
             return Vec::new();
@@ -303,14 +449,111 @@ impl<B: MixtureGpu> Prefetch<B> {
             let Some(bytes) = self.stage.get(start..start + logit_bytes) else { continue };
             let logits: Vec<f32> =
                 bytes.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)).collect();
-            let Ok(experts) = router_picks(&logits, bias, top_k) else { continue };
+            let Ok((experts, margin)) = router_picks_with_margin(&logits, bias, top_k) else {
+                continue;
+            };
             if experts.is_empty() {
                 continue;
             }
             let distance = target.saturating_sub(pending.source).clamp(1, MAX_AHEAD);
-            out.push((target, distance, experts));
+            out.push(Prediction { target, distance, experts, margin });
         }
         out
+    }
+
+    /// Keeps a prediction until its target layer's router picks are known.
+    pub(super) fn observe_prediction(&mut self, prediction: Prediction) {
+        self.observed.push(prediction);
+    }
+
+    /// Compares the observations of `layer` against its actual router picks and
+    /// tallies their precision and recall by distance and margin.
+    pub(super) fn observe_actual(&mut self, layer: usize, actual: &[u32]) {
+        if self.mode != Mode::Observe {
+            return;
+        }
+        let mut i = 0;
+        while i < self.observed.len() {
+            let target = self.observed[i].target;
+            if target > layer {
+                i += 1;
+                continue;
+            }
+            let prediction = self.observed.swap_remove(i);
+            if target == layer {
+                self.step_observations.record(
+                    prediction.distance,
+                    prediction.margin,
+                    &prediction.experts,
+                    actual,
+                );
+            }
+        }
+    }
+
+    /// Logs the observation tallies of the finished step.
+    pub(super) fn log_observe_step(&mut self) {
+        let stats = std::mem::take(&mut self.step_observations);
+        if self.mode != Mode::Observe || !self.eligible {
+            return;
+        }
+        self.observed_steps += 1;
+        let total = stats.total();
+        let d1 = stats.distance(1);
+        let d2 = stats.distance(2);
+        let d1b = stats.by_distance[0];
+        let d2b = stats.by_distance[1];
+        tracing::debug!(
+            target: "ares_ds4_breakdown",
+            "ds4 prefetch observe step={} predictions={} named={} picked={} actual={} \
+             d1_predictions={} d1_named={} d1_picked={} d1_actual={} \
+             d2_predictions={} d2_named={} d2_picked={} d2_actual={} \
+             d1_m_lt_0_01_named={} d1_m_lt_0_01_picked={} d1_m_lt_0_01_actual={} \
+             d1_m_lt_0_05_named={} d1_m_lt_0_05_picked={} d1_m_lt_0_05_actual={} \
+             d1_m_lt_0_2_named={} d1_m_lt_0_2_picked={} d1_m_lt_0_2_actual={} \
+             d1_m_ge_0_2_named={} d1_m_ge_0_2_picked={} d1_m_ge_0_2_actual={} \
+             d2_m_lt_0_01_named={} d2_m_lt_0_01_picked={} d2_m_lt_0_01_actual={} \
+             d2_m_lt_0_05_named={} d2_m_lt_0_05_picked={} d2_m_lt_0_05_actual={} \
+             d2_m_lt_0_2_named={} d2_m_lt_0_2_picked={} d2_m_lt_0_2_actual={} \
+             d2_m_ge_0_2_named={} d2_m_ge_0_2_picked={} d2_m_ge_0_2_actual={}",
+            self.observed_steps,
+            total.predictions,
+            total.named,
+            total.picked,
+            total.actual,
+            d1.predictions,
+            d1.named,
+            d1.picked,
+            d1.actual,
+            d2.predictions,
+            d2.named,
+            d2.picked,
+            d2.actual,
+            d1b[0].named,
+            d1b[0].picked,
+            d1b[0].actual,
+            d1b[1].named,
+            d1b[1].picked,
+            d1b[1].actual,
+            d1b[2].named,
+            d1b[2].picked,
+            d1b[2].actual,
+            d1b[3].named,
+            d1b[3].picked,
+            d1b[3].actual,
+            d2b[0].named,
+            d2b[0].picked,
+            d2b[0].actual,
+            d2b[1].named,
+            d2b[1].picked,
+            d2b[1].actual,
+            d2b[2].named,
+            d2b[2].picked,
+            d2b[2].actual,
+            d2b[3].named,
+            d2b[3].picked,
+            d2b[3].actual,
+        );
     }
 }
 
@@ -323,22 +566,69 @@ mod tests {
 
     #[test]
     fn the_prefetch_flag_is_opt_in() {
-        assert!(!parse_flag(None));
-        assert!(!parse_flag(Some("0")));
-        assert!(!parse_flag(Some("off")));
-        assert!(parse_flag(Some("1")));
-        assert!(parse_flag(Some("true")));
+        assert_eq!(parse_mode(None), Mode::Off);
+        assert_eq!(parse_mode(Some("0")), Mode::Off);
+        assert_eq!(parse_mode(Some("off")), Mode::Off);
+        assert_eq!(parse_mode(Some("1")), Mode::Prefetch);
+        assert_eq!(parse_mode(Some("true")), Mode::Prefetch);
+        assert_eq!(parse_mode(Some("observe")), Mode::Observe);
+        assert_eq!(parse_mode(Some(" OBSERVE ")), Mode::Observe);
     }
 
     #[test]
     fn router_picks_follow_sqrt_softplus_plus_bias_and_lower_index_ties() {
+        let picks = |logits: &[f32], bias: &[f32], top_k: usize| {
+            router_picks_with_margin(logits, bias, top_k).map(|(picks, _)| picks)
+        };
         let logits = [0.0f32, 0.0, 5.0, 1.0];
         let bias = [10.0f32, 9.0, -10.0, 0.0];
-        assert_eq!(router_picks(&logits, &bias, 2).unwrap(), vec![0, 1]);
-        assert_eq!(router_picks(&[0.0, 0.0, 0.0], &[0.0; 3], 2).unwrap(), vec![0, 1]);
-        assert!(router_picks(&logits, &bias, 0).is_err());
-        assert!(router_picks(&logits, &bias, 5).is_err());
-        assert!(router_picks(&logits, &bias[..2], 1).is_err());
+        assert_eq!(picks(&logits, &bias, 2).unwrap(), vec![0, 1]);
+        assert_eq!(picks(&[0.0, 0.0, 0.0], &[0.0; 3], 2).unwrap(), vec![0, 1]);
+        assert!(picks(&logits, &bias, 0).is_err());
+        assert!(picks(&logits, &bias, 5).is_err());
+        assert!(picks(&logits, &bias[..2], 1).is_err());
+    }
+
+    #[test]
+    fn router_margin_is_the_gap_between_the_last_pick_and_the_next() {
+        let logits = [0.0f32, 0.0, 0.0];
+        let bias = [0.5f32, 0.2, 0.1];
+        let (picks, margin) = router_picks_with_margin(&logits, &bias, 2).unwrap();
+        assert_eq!(picks, vec![0, 1]);
+        assert!((margin - 0.1).abs() < 1e-6);
+        let (picks, margin) = router_picks_with_margin(&logits, &bias, 3).unwrap();
+        assert_eq!(picks, vec![0, 1, 2]);
+        assert!(margin.is_infinite());
+        assert_eq!(margin_bucket(0.0), 0);
+        assert_eq!(margin_bucket(0.01), 1);
+        assert_eq!(margin_bucket(0.05), 2);
+        assert_eq!(margin_bucket(0.2), 3);
+        assert_eq!(margin_bucket(f32::INFINITY), 3);
+    }
+
+    #[test]
+    fn observations_tally_precision_and_recall_by_distance_and_margin() {
+        let mut stats = ObserveStats::default();
+        stats.record(1, 0.3, &[1, 2], &[1, 3]);
+        stats.record(1, 0.0, &[4, 5], &[5]);
+        stats.record(2, 0.08, &[6], &[6, 7]);
+        let d1 = stats.distance(1);
+        assert_eq!(d1, ObserveTally { predictions: 2, named: 4, picked: 2, actual: 3 });
+        let d2 = stats.distance(2);
+        assert_eq!(d2, ObserveTally { predictions: 1, named: 1, picked: 1, actual: 2 });
+        assert_eq!(stats.total(), ObserveTally { predictions: 3, named: 5, picked: 3, actual: 5 });
+        assert_eq!(
+            stats.by_distance[0][3],
+            ObserveTally { predictions: 1, named: 2, picked: 1, actual: 2 }
+        );
+        assert_eq!(
+            stats.by_distance[0][0],
+            ObserveTally { predictions: 1, named: 2, picked: 1, actual: 1 }
+        );
+        assert_eq!(
+            stats.by_distance[1][2],
+            ObserveTally { predictions: 1, named: 1, picked: 1, actual: 2 }
+        );
     }
 
     #[test]

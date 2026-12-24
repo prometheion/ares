@@ -487,9 +487,21 @@ mod tests {
             hits: 7,
             miss_from_ram: 3,
             upload_bytes: 100,
+            predicted: 12,
+            predicted_picked: 5,
+            predicted_in_file: 4,
+            predicted_in_file_picked: 2,
+            ahead_reads: 3,
+            ahead_read_bytes: 300,
+            ahead_used: 2,
+            ahead_wasted: 1,
+            ahead_left: 1,
+            ahead_miss_ms: vec![0.5],
             ..Default::default()
         };
         breakdown.log("decode", "row", 1, false, 10.0, Some(&stats));
         assert_eq!(breakdown.step, 1);
+        breakdown.log("decode", "row", 1, false, 10.0, None);
+        assert_eq!(breakdown.step, 2);
     }
 }

@@ -1,8 +1,10 @@
 # DeepSeek-V4.1 decode: Phase 3 implementation slice (2026-12-24)
 
 Status: code and host checks only; no GPU or SSD measurements were run in this worktree.
-Branch `ds4/decode-phase3`, base `cbd3ef6`. This file is a handoff note and does not
-replace the running Phase 0/1/4 measurements in `deepseek41-decode.md`.
+Original slice on branch `ds4/decode-phase3` (base `cbd3ef6`), ported to `ds4/plan-phase3`
+(base `05a05a1`) with the observation-only mode and `ExpertStore::ahead_observe`. This
+file is a handoff note and does not replace the running Phase 0/1/4 measurements in
+`deepseek41-decode.md`.
 
 ## Predicted read-ahead (`ARES_DS4_PREFETCH=1`, opt-in, default off)
 
@@ -35,6 +37,43 @@ router has run:
   steps until a class qualifies, then every step up to the qualified depth. The
   prediction never changes collected tokens or logits.
 
+## Observation-only mode (`ARES_DS4_PREFETCH=observe`, no reads)
+
+`ARES_DS4_PREFETCH=observe` runs the same F32 router prediction on every eligible
+one-row decode step, predicts both next layers unconditionally (it does not call
+`ahead_depth`), and records the predictions with `ExpertStore::ahead_observe`: the
+store counts `predicted`, `predicted_picked`, `predicted_in_file`,
+`predicted_in_file_picked` and `ahead_odds` exactly as `ahead` does but starts no
+guess and no file read, so `ahead_reads`, `ahead_used`, `ahead_wasted`, `ahead_left`
+and `guess_reads` stay 0 and no tier changes. The observation buffers have the same
+3072 VRAM / 3072 pinned bytes and kernel cost as `ARES_DS4_PREFETCH=1`; use observe for
+prediction quality, not as a speed baseline.
+
+At the end of every eligible decode step, observe mode also logs one extra line to
+target `ares_ds4_breakdown` at `debug` (no extra `RUST_LOG` target needed):
+
+```
+ds4 prefetch observe step=... predictions=... named=... picked=... actual=... \
+d1_predictions=... d1_named=... d1_picked=... d1_actual=... \
+d2_predictions=... d2_named=... d2_picked=... d2_actual=... \
+d1_m_lt_0_01_named=... d1_m_lt_0_01_picked=... d1_m_lt_0_01_actual=... ...
+d2_m_ge_0_2_named=... d2_m_ge_0_2_picked=... d2_m_ge_0_2_actual=...
+```
+
+`d1` is a prediction one layer ahead and `d2` two layers ahead. `named` counts
+predicted picks compared (top-k per prediction), `picked` counts those that were in
+the actual router picks of the target layer, and `actual` counts the actual top-k
+picks of each target layer that had such a prediction; precision is
+`picked / named` and recall is `picked / actual` (per distance and per bucket, then
+summed over the 256-token run). The margin is the biased router score of the last
+pick minus that of the next candidate (`sqrt(softplus(logit)) + bias`); the buckets
+are `<0.01`, `0.01-0.05`, `0.05-0.2` and `>=0.2` (`ge_0_2`, including an exhaustive
+pick list). Only the next-layer router predictions are in these lines; the
+previous-token picks used by `ARES_DS4_PREFETCH=1` are not part of observe mode.
+Predictions whose target layer does not run (late skip/source-only, end of row) are
+dropped and not counted. The distance/bucket counts can also be seen in aggregate in
+`ExpertStore::ahead_odds` (not logged per step).
+
 Breakdown logging (`ARES_DS4_BREAKDOWN=1`, target `ares_ds4_breakdown=debug`) now adds
 `predicted_picked`, `predicted_in_file`, `predicted_in_file_picked`, `ahead_wasted`,
 `ahead_left`, `ahead_miss_n` and `ahead_miss_sum_ms` per step. Use:
@@ -43,6 +82,8 @@ Breakdown logging (`ARES_DS4_BREAKDOWN=1`, target `ares_ds4_breakdown=debug`) no
   held (the relevant prediction hit rate);
 - `predicted_picked / predicted`: hit rate over all named picks, held ones included;
 - `ahead_used / ahead_reads`: share of started read-ahead reads then picked.
+  In observe mode the `predicted_*` counters come from `ahead_observe` and the
+  `ahead_*` read counters stay 0.
 
 ## Gate 3 commands for the parent (GPU host)
 
@@ -54,7 +95,25 @@ B A B pairs on the same machine, fresh `--cache` directory per process, no draft
 256 tokens (same text set as the Gate 0/1 prompts). Record
 `cut -d' ' -f1-3 /proc/loadavg` for every run.
 
-A (baseline, flag off):
+First run the observation mode alone (does not need the A/B pair, one fresh cache per
+prompt/context) to measure prediction quality and check that it moves no data:
+
+```sh
+ARES_DS4_BREAKDOWN=1 ARES_DS4_PREFETCH=observe RUST_LOG=info,ares_ds4_breakdown=debug \
+  <binary> --model <DeepSeek-V4.1-UD-IQ1_S.gguf> --cache <fresh-dir> --ram 50G \
+  --context 131072 --parallel 1 --batch-size 1024 --ubatch-size 1024 --devices 0 \
+  --backend cuda --drafters none --host 127.0.0.1 --port 18083
+```
+
+From the `ds4 prefetch observe` lines sum `*_named`, `*_picked` and `*_actual` per
+distance and per margin bucket over the 256 decode steps and report precision
+(`picked / named`) and recall (`picked / actual`) for `d1`, `d2`, the four margin
+buckets and the total. From the breakdown lines confirm `predicted_picked / predicted`,
+`predicted_in_file_picked / predicted_in_file` and that `ahead_reads`, `ahead_used`,
+`ahead_wasted`, `ahead_left` and `guess_reads` are all 0; check greedy token hashes
+equal A. Do not use observe-mode throughput as a speed result.
+
+Then run the alternating A B A B pairs for the actual read-ahead. A (baseline, flag off):
 
 ```sh
 ARES_DS4_BREAKDOWN=1 RUST_LOG=info,ares_ds4_breakdown=debug <binary> \
@@ -77,7 +136,12 @@ Gate 3 checks: SSD wait per token (`wait_file_ms` / `disk_miss_sum_ms`) down at 
 and report `predicted_picked / predicted`), token hashes unchanged against A, and record
 `total_ms`, `demand_read_bytes`, `ahead_reads`, `ahead_used`, `ahead_wasted`, `ahead_left`
 and load. Measure prediction cost against A as well; the F32 logits kernels run on the
-decode stream before the shared expert and its time is outside `gpu_ms` spans.
+decode stream before the shared expert and its time is outside `gpu_ms` spans. Note
+that `ahead_reads` near 0 with `ahead_left > 0` means reads did not start: the RAM
+tier had no spare room (`Want::Spare`), the class was not yet worth a read, or the
+prediction named no expert outside the tiers; the observe shape separates prediction
+quality from those bounds. The observation lines cover only one-row decode; multi-row
+verify/prompt steps are not predicted and have no metrics.
 
 ## Pruning (`--expert-prune`, existing opt-in, default off)
 
@@ -126,10 +190,21 @@ cargo run --release -p ares-io --example expert_bench -- <DeepSeek-V4.1-UD-IQ1_S
 
 ## Remaining Phase 3 work
 
-- Run the Gate 3 A B A B and SSD bench above; if prediction hit rate is below 60 %,
-  inspect `ahead_odds` by distance and place and consider predicting only the next
-  layer or adding a device-side bias-aware pick kernel (CUDA already has
+- Run the observe pass, Gate 3 A B A B and SSD bench above; if prediction hit rate is
+  below 60 %, inspect the observe precision/recall by distance and margin and
+  `ahead_odds` by distance and place, then consider predicting only the next layer or
+  adding a device-side bias-aware pick kernel (CUDA already has
   `pick_rows_into_sqrt_softplus`; Vulkan does not yet build it).
+- RAM-to-VRAM speculative H2D is not implemented: `ExpertStore::ahead` reads only into
+  spare RAM-tier room (`Want::Spare`) and never uploads ahead to VRAM. Extend only if
+  the observe metrics and the `ARES_DS4_PREFETCH=1` SSD wait pass Gate 3; it must cap
+  speculative bytes, keep high-margin predictions only and avoid evicting hot experts.
+- Observation metrics are per-step counts of one-row decode predictions only; the
+  margin is the F32 predicted router's top-k gap. The observe lines compare the full
+  top-k prediction of the target layer against its actual picks, held-tier experts
+  included; the store's `predicted_in_file*` counters count only predicted experts no
+  tier held at the time of the prediction, and `predicted*` counts every named expert
+  once per target layer per step.
 - The prediction kernels currently run on the decode stream; if measured cost is
   material, move them to a side stream with an event like the mixture prediction path.
 - Extend predictions to multi-row decode/verify rows and a first-layer token table if

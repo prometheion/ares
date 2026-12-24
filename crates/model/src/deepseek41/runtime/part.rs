@@ -2258,7 +2258,7 @@ impl<B: MixtureGpu> Part<B> {
             && self.layout.layers.iter().all(|layer| layer.expert_shape.check_rows().is_ok())
             && self.prefill_work_is_suffix(&metas);
         self.begin_expert_batch(step.stream)?;
-        let prefetch_observe = self.prefetch.is_some()
+        let prefetch_eligible = self.prefetch.is_some()
             && !batch
             && rows == 1
             && self.prune.is_none()
@@ -2267,10 +2267,18 @@ impl<B: MixtureGpu> Part<B> {
                 .first()
                 .is_some_and(|meta| meta.wanted.is_some() && !meta.replay && !meta.skip);
         if let Some(prefetch) = self.prefetch.as_mut() {
-            prefetch.begin_step(prefetch_observe);
+            prefetch.begin_step(prefetch_eligible);
         }
-        let prefetch_depth =
-            if prefetch_observe { self.store.ahead_depth(1, prefetch::MAX_AHEAD) } else { 0 };
+        let observing = self.prefetch.as_ref().is_some_and(prefetch::Prefetch::observing);
+        let prefetch_depth = if prefetch_eligible {
+            if observing {
+                prefetch::MAX_AHEAD
+            } else {
+                self.store.ahead_depth(1, prefetch::MAX_AHEAD)
+            }
+        } else {
+            0
+        };
         if let Some(prefetch) = self.prefetch.as_mut() {
             prefetch.set_depth(prefetch_depth);
         }
@@ -2408,6 +2416,9 @@ impl<B: MixtureGpu> Part<B> {
                     "rows"
                 };
                 b.log(kind, detail, rows, batch, total_ms, stats.as_ref());
+            }
+            if let Some(prefetch) = self.prefetch.as_mut() {
+                prefetch.log_observe_step();
             }
         } else if let Some(b) = &mut self.breakdown {
             b.begin();
@@ -4292,26 +4303,45 @@ impl<B: MixtureGpu> Part<B> {
 
     /// Hands the pending prediction of the previous layer to the store's
     /// read-ahead and lets the store start its reads before this layer's
-    /// router runs.
+    /// router runs. In `observe` mode the prediction is only recorded, with no
+    /// read started.
     fn take_prefetch(&mut self, layer: usize) -> Result<(), ModelError> {
+        if self.prefetch.is_none() {
+            return Ok(());
+        }
         let top_k = self.config.experts.used;
-        let observe = self.prefetch.as_ref().is_some_and(prefetch::Prefetch::observe_step);
-        let previous: Vec<u32> = if observe {
-            self.prefetch.as_ref().map(|p| p.previous(layer).to_vec()).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let observing = self.prefetch.as_ref().is_some_and(prefetch::Prefetch::observing);
         let predictions = match self.prefetch.as_mut() {
             Some(prefetch) => prefetch.take(layer, &self.router_bias_host, top_k),
             None => return Ok(()),
         };
+        if observing {
+            for prediction in predictions {
+                self.store.ahead_observe(
+                    prediction.target,
+                    &prediction.experts,
+                    prediction.distance,
+                    1,
+                );
+                if let Some(prefetch) = self.prefetch.as_mut() {
+                    prefetch.observe_prediction(prediction);
+                }
+            }
+            return Ok(());
+        }
+        let eligible = self.prefetch.as_ref().is_some_and(prefetch::Prefetch::eligible_step);
+        let previous: Vec<u32> = if eligible {
+            self.prefetch.as_ref().map(|p| p.previous(layer).to_vec()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut current = Vec::new();
         let mut later = Vec::new();
-        for (target, distance, experts) in predictions {
-            if target == layer {
-                current = experts;
+        for prediction in predictions {
+            if prediction.target == layer {
+                current = prediction.experts;
             } else {
-                later.push((target, distance, experts));
+                later.push((prediction.target, prediction.distance, prediction.experts));
             }
         }
         for expert in previous {
@@ -4333,7 +4363,7 @@ impl<B: MixtureGpu> Part<B> {
     }
 
     /// Enqueues the prediction of the next layers' routers after `layer`'s
-    /// router has run, when `ARES_DS4_PREFETCH=1` enabled it for this step.
+    /// router has run, when `ARES_DS4_PREFETCH` enabled it for this step.
     fn enqueue_prefetch(
         &mut self,
         step: &StepContext<'_, B>,
@@ -4525,6 +4555,9 @@ impl<B: MixtureGpu> Part<B> {
                 .collect();
             (ids, weights, scores, biased)
         };
+        if let Some(prefetch) = self.prefetch.as_mut() {
+            prefetch.observe_actual(layer, &ids);
+        }
         self.enqueue_prefetch(step, layer, &shape, act);
         if let Some(prefetch) = self.prefetch.as_mut() {
             prefetch.remember(layer, &ids);
