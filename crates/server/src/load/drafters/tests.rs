@@ -754,6 +754,11 @@ fn a_verdict_that_cannot_be_written_holds_until_the_server_stops() {
     let dir = w.root.join(DRAFTERS);
     let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
     mode(0o555);
+    // Root writes there all the same (CI's container runs the tests as root).
+    if fs::write(dir.join("probe"), "").is_ok() {
+        mode(0o755);
+        return;
+    }
     let path = w.plan().keep.unwrap().0;
     let (first, _) = loads_unless(&w, false, &|_| None);
     let (second, asked) = loads_unless(&w, false, &|_| None);
