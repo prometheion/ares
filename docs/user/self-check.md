@@ -104,7 +104,9 @@ the first that loads with the check's context is measured.
 4. **Correctness.** The synthetic `qwen35` model is loaded on each CUDA device the build runs; on
    two or more devices
    also in a tensor split and a layer split; and on each Vulkan device the server would choose,
-   as `--backend vulkan` loads it (a GPU that CUDA also runs gets both rows). Each writes 24
+   as `--backend vulkan` loads it (a GPU that CUDA also runs gets both rows), and on all of them
+   together in a layer split where there are two or more cards. The log beside the report says how
+   the rows go between them (`link 0 -> 1`). Each writes 24
    tokens of a fixed prompt, greedy, with each token's probability. The CPU reference then reads
    the same tokens. Each token must be the reference's most probable one or at most 0.5 nats
    below it (a near tie), and its log-probability within 0.5 nats of the reference's. A broken

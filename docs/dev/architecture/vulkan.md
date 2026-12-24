@@ -409,6 +409,22 @@ importer already holds for something else, so a probe that wrote through it corr
 cards import, at the speed of CUDA's host route. Direct routes are built and untested for lack of
 hardware.
 
+A split by layers hands its rows over on the best route each pair of neighbours has; a mesh finds it
+by a real exchange when it is made, and the load log names it (`link 0 -> 1: rows go ...`):
+
+| Route | Needs | Which cards |
+| --- | --- | --- |
+| Straight into the other's memory (`Peer`) | memory exported by one driver and imported by the other | RADV between two AMD cards may have it; none here |
+| Host memory both reach (`Host`) | host pages both import, and semaphores one shares with the other (one driver) | two NVIDIA cards |
+| The host copies (`Staged`) | nothing | everything else: an AMD card beside any other (AMD's drivers take no host pages, #438), and cards of two vendors, whose drivers share no semaphore |
+
+On the staged route the sender copies a parcel into a host buffer of its own, the receiving
+device's thread waits for it, copies it into a buffer of its device and enqueues the rest. The
+sender's thread goes on meanwhile (`Links::receive` waits outside the lane's lock), so the devices
+still work on different groups of a prompt at once. `ARES_TEST_VULKAN_HOST_PAGES=allocated` puts
+the cards here on it: the 27B read prompts and replied within what two loads of the other route
+differ by ([vulkan-cards.md](../experiments/vulkan-cards.md#two-cards)).
+
 ### Driver crashes at exit
 
 The NVIDIA driver (615.78) has crashed at process exit with devices still alive, and while
@@ -704,7 +720,15 @@ over it ([pipelines.md](pipelines.md)); `Model::open_vulkan` builds a part on Vu
   reads it.
 - **The plan's facts** of a Vulkan device are the loader's; the attention kernels' measured
   concurrent workgroups stand for CUDA's multiprocessors. Its room is the free memory of the
-  driver's budget, without CUDA's reserve or cap.
+  driver's budget, without CUDA's reserve, and under `--vram` no more than the cap leaves
+  ([Devices](devices.md#the-cap-on-vulkan)).
+- **Several devices** split a dense model by layers through the code CUDA's split by layers runs
+  (`dense/part.rs`, `dense/part/handover.rs`, the runtime's `Links`): the same placement by shares
+  of the weights' bytes, the same groups of 256 rows of a prompt of which two devices work on
+  different ones at once, the MTP block and the DFlash drafter on the last device
+  ([Speculation](speculation.md#under-a-layer-split)), checkpoints and pages of each device's part in
+  the prompt cache. It is taken where no single device holds the model, and with `--split layer`; a
+  tensor split is refused by name.
 - **Other programs count against the budget** (RADV's budget of a heap is the heap less the larger
   of the process's count and the kernel's count of the whole card). The device log and a refusal
   for room say what is held elsewhere (other programs, and this process's CUDA contexts) and what
@@ -717,7 +741,7 @@ over it ([pipelines.md](pipelines.md)); `Model::open_vulkan` builds a part on Vu
 | --- | --- |
 | CUDA graphs | a part launches kernel by kernel |
 | Two products in one launch (`matvec_two`) | separate launches (they overlap without a barrier) |
-| The tensor split (mesh slots and pushed sums) | the dense model takes one device; a mixture splits by layers; `--split tensor` refused by name |
+| The tensor split (mesh slots and pushed sums) | a split by layers, of a dense model and of a mixture; `--split tensor` refused by name |
 | The chunked delta rule of prompts | the row walk |
 | Experts read in RAM | see below |
 
