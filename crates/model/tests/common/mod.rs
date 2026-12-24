@@ -38,6 +38,12 @@ pub fn opened(path: impl AsRef<Path>) -> (Gguf, Tokenizer) {
     (gguf, tokenizer)
 }
 
+/// The tensors by role of the model in `gguf`, as the dense pipeline reads them, by its row in
+/// the table of architectures.
+pub fn tensors(gguf: &Gguf) -> ares_model::dense::Tensors<'_> {
+    (ares_model::architectures::of(gguf).unwrap().tensors)(gguf).unwrap()
+}
+
 /// A freshly written synthetic served `qwen35` file with `q4_K` matrices, the
 /// byte-level vocabulary and unbiased weights (`Shape::served`), removed when
 /// the guard is dropped.

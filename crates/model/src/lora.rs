@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use ares_gguf::Gguf;
 
+use crate::architectures;
 use crate::files::fingerprint;
 
 /// Which side of the low-rank pair is which: a matrix's two sides, or the embedding table's
@@ -376,10 +377,10 @@ fn load_one(
 /// Whether the base model's tensor `name` belongs to its MTP block, which runs without the
 /// step's per-row scales.
 fn is_mtp_target(base: &Gguf, name: &str) -> bool {
-    let arch = base.architecture().unwrap_or("");
-    if !matches!(arch, "qwen35" | "qwen4exp") {
+    let Some(architecture) = architectures::of(base).filter(|a| a.block.is_some()) else {
         return false;
-    }
+    };
+    let arch = architecture.name;
     if name.starts_with("mtp.") || name.contains(".nextn.") {
         return true;
     }

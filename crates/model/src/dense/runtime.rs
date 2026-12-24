@@ -3,6 +3,7 @@
 //! [`DeviceModel`] that turns the runtime's step into the part's.
 
 use std::collections::{HashSet, VecDeque};
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,6 +27,7 @@ use super::part::{
 };
 use super::placement::{HalfShares, Placement, PlacementError};
 use super::plan::Estimate;
+use crate::architectures;
 use crate::blocks::far::{FarPools, NoTier};
 use crate::blocks::mtp::MtpDrafted;
 use crate::blocks::rows::{self, EmbeddingReport, HostTable};
@@ -129,7 +131,7 @@ pub struct PartReport {
 pub enum OpenError {
     /// The architecture refused the file.
     #[error(transparent)]
-    Model(Box<dyn std::error::Error + Send + Sync>),
+    Model(#[from] architectures::Error),
     #[error(transparent)]
     Placement(#[from] PlacementError),
     #[error("the projector: {0}")]
@@ -139,7 +141,6 @@ pub enum OpenError {
 /// A model file of a dense architecture `A`, placed.
 pub struct Dense<A: DenseArchitecture> {
     gguf: Gguf,
-    config: A::Config,
     shape: Shape,
     placement: Placement,
     options: Options,
@@ -173,6 +174,7 @@ pub struct Dense<A: DenseArchitecture> {
     /// Which pairs the opened parts bound, and how many parts have opened.
     lora_bound: Mutex<HashSet<(u32, String)>>,
     lora_opened: AtomicUsize,
+    architecture: PhantomData<A>,
 }
 
 impl<A: DenseArchitecture> std::fmt::Debug for Dense<A> {
@@ -183,13 +185,6 @@ impl<A: DenseArchitecture> std::fmt::Debug for Dense<A> {
             .field("split", &self.placement.split)
             .field("devices", &self.placement.n_devices())
             .finish_non_exhaustive()
-    }
-}
-
-impl OpenError {
-    /// The architecture's refusal of a file.
-    fn model(error: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self::Model(Box::new(error))
     }
 }
 
@@ -213,11 +208,11 @@ impl<A: DenseArchitecture> Dense<A> {
         options.trees = options.trees && A::DRAFT_TREES;
         // Where the weights and the drafter go: the placement the server's
         // estimate was made for.
-        let (config, shape, placement, pinned) = {
-            let estimate = Estimate::<A>::for_options(&gguf, &options).map_err(OpenError::model)?;
+        let (shape, placement, pinned) = {
+            let estimate = Estimate::<A>::for_options(&gguf, &options)?;
             let placement = estimate.place(spread, &options)?;
             let pinned = estimate.pinned_table(&placement, &options);
-            (estimate.config().clone(), estimate.shape().clone(), placement, pinned)
+            (estimate.shape().clone(), placement, pinned)
         };
         if let Some(file) = &options.dflash {
             file.config
@@ -262,7 +257,6 @@ impl<A: DenseArchitecture> Dense<A> {
         let lora_set = options.lora.take();
         Ok(Self {
             gguf,
-            config,
             shape,
             placement,
             options,
@@ -278,6 +272,7 @@ impl<A: DenseArchitecture> Dense<A> {
             lora_info,
             lora_bound: Mutex::new(HashSet::new()),
             lora_opened: AtomicUsize::new(0),
+            architecture: PhantomData,
         })
     }
 
@@ -304,11 +299,6 @@ impl<A: DenseArchitecture> Dense<A> {
     pub fn with_chat_options(mut self, options: ChatOptions) -> Self {
         self.text.set_chat_options(options);
         self
-    }
-
-    /// The model's configuration.
-    pub fn config(&self) -> &A::Config {
-        &self.config
     }
 
     /// The model's shape, as the pipeline reads it.
@@ -349,10 +339,10 @@ impl<A: DenseArchitecture> Dense<A> {
 
     /// The model's tensors by role, with the MTP block of the file the options name in place
     /// of the model file's own.
-    fn tensors(&self) -> Result<Tensors<'_>, A::Error> {
-        let mut tensors = A::tensors(&self.gguf, &self.config)?;
+    fn tensors(&self) -> Result<Tensors<'_>, architectures::Error> {
+        let mut tensors = (A::row().tensors)(&self.gguf)?;
         if let Some(file) = &self.options.mtp_file {
-            tensors.mtp = Some(A::mtp_file(file, &self.config)?);
+            tensors.mtp = Some(A::row().block_of(file, &self.gguf)?);
         }
         Ok(tensors)
     }
@@ -500,7 +490,7 @@ impl<A: DenseArchitecture> Model for Dense<A> {
     }
 
     fn attention_tree_rows(&self) -> Option<u32> {
-        A::attention_tree_rows(&self.config)
+        self.shape.attention_tree_rows()
     }
 
     fn draft_trees(&self) -> bool {

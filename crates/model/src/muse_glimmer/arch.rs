@@ -2,13 +2,11 @@
 //! its layer graph (attention with a separate output gate, post-norms and a feed-forward part)
 //! and its logit scale and soft cap.
 
-use ares_gguf::Gguf;
 use ares_gpu::{DevicePtr, Gpu};
 use ares_runtime::ModelError;
 
 use crate::dense::arch::{HalfKind, LayerHalf};
-use crate::dense::{DenseArchitecture, DraftBlock, Part, Shape, StepEnv, Tensors, halves};
-use crate::muse_glimmer::{Config, Error, Weights};
+use crate::dense::{DenseArchitecture, Part, StepEnv, halves};
 
 /// The `muse-glimmer` architecture.
 #[derive(Clone, Copy, Debug, Default)]
@@ -23,24 +21,6 @@ impl DenseArchitecture for Architecture {
     const DRAFT_TREES: bool = false;
     // A tensor split sums the halves' partial results and applies the post-norm to the sum
     // before the residual add (`dense/part/tensor.rs`).
-    type Config = Config;
-    type Error = Error;
-
-    fn config(gguf: &Gguf) -> Result<Config, Error> {
-        Config::from_gguf(gguf)
-    }
-
-    fn shape(config: &Config) -> Shape {
-        config.shape()
-    }
-
-    fn tensors<'g>(gguf: &'g Gguf, config: &Config) -> Result<Tensors<'g>, Error> {
-        Ok(Weights::load(gguf, config)?.into())
-    }
-
-    fn mtp_file<'g>(_file: &'g Gguf, _config: &Config) -> Result<DraftBlock<'g>, Error> {
-        Err(Error::Inconsistent { what: "a muse-glimmer model has no MTP block".into() })
-    }
 
     fn embedding_input<B: Gpu>(
         part: &mut Part<B, Self>,

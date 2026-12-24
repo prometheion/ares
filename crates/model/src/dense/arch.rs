@@ -1,6 +1,6 @@
 //! What a dense architecture gives the dense pipeline (`docs/dev/architecture/pipelines.md`):
-//! its name, how its configuration, shape and tensors are read from its file, and its layer
-//! graph, as llama.cpp's `llm_build_*` functions are builders over shared operations. The
+//! its name, by which its row in the table of architectures ([`crate::architectures`]) reads its
+//! files, and its layer graph, as llama.cpp's `llm_build_*` functions are builders over shared operations. The
 //! pipeline is generic over it ([`super::Part`], [`super::Dense`]) and monomorphized: a step
 //! makes no dynamic call into the architecture.
 //!
@@ -24,13 +24,12 @@
 //! does not know (an attention with an indexer, a block in front of a mixer) is a new kind of
 //! [`LayerHalf`] and new operations there, not code in a model (pipelines.md, "Qwen4 dense").
 
-use ares_gguf::Gguf;
 use ares_gpu::{DevicePtr, Gpu};
 use ares_runtime::{ModelError, Split};
 
 use super::load::{AttentionW, BlockW, FfnW, RecurrentW};
 use super::part::{AttentionAt, Part, RecurrentAt, StepEnv};
-use super::{DraftBlock, Shape, Tensors};
+use crate::architectures::{self, Architecture};
 
 /// A dense architecture: what the pipeline asks of it.
 pub trait DenseArchitecture: Sized + Send + Sync + 'static {
@@ -59,29 +58,11 @@ pub trait DenseArchitecture: Sized + Send + Sync + 'static {
     /// rows of a tree read their window over the cells of other rows, and a ring of a sliding
     /// layer has no commit for the cells of an accepted path. A model of it keeps no tree memory.
     const DRAFT_TREES: bool = true;
-    /// Its configuration as the file states it.
-    type Config: Clone + std::fmt::Debug + Send + Sync + 'static;
-    /// Why a file is refused.
-    type Error: std::error::Error + Send + Sync + 'static;
 
-    /// The configuration of `gguf`, refused by name when the file is not of this architecture.
-    fn config(gguf: &Gguf) -> Result<Self::Config, Self::Error>;
-
-    /// The shape the pipeline reads.
-    fn shape(config: &Self::Config) -> Shape;
-
-    /// The longest sequence (in cells) in which the model verifies a draft tree:
-    /// a model whose sparse attention selects cells past a dense limit verifies
-    /// chains there, not trees. `None`: a tree can be verified anywhere.
-    fn attention_tree_rows(_config: &Self::Config) -> Option<u32> {
-        None
+    /// Its row in the table of architectures: how its files are read.
+    fn row() -> &'static Architecture {
+        architectures::named(Self::NAME).expect("a dense architecture has its row in the table")
     }
-
-    /// The tensors of `gguf` by role, checked against the configuration.
-    fn tensors<'g>(gguf: &'g Gguf, config: &Self::Config) -> Result<Tensors<'g>, Self::Error>;
-
-    /// The MTP block of `file`, a file of the block alone, for a model of `config`.
-    fn mtp_file<'g>(file: &'g Gguf, config: &Self::Config) -> Result<DraftBlock<'g>, Self::Error>;
 
     /// Applies what an architecture does to the embedding rows before the first block, after
     /// the gather has put them at `x` (`n_embd` f32 values a row).
@@ -201,27 +182,6 @@ mod tests {
         const NAME: &'static str = "streams";
         const MTP_LABEL: &'static str = "streams MTP block";
         const TENSOR_SPLIT: bool = false;
-        type Config = <qwen35::Architecture as DenseArchitecture>::Config;
-        type Error = <qwen35::Architecture as DenseArchitecture>::Error;
-
-        fn config(gguf: &Gguf) -> Result<Self::Config, Self::Error> {
-            qwen35::Architecture::config(gguf)
-        }
-
-        fn shape(config: &Self::Config) -> Shape {
-            qwen35::Architecture::shape(config)
-        }
-
-        fn tensors<'g>(gguf: &'g Gguf, config: &Self::Config) -> Result<Tensors<'g>, Self::Error> {
-            qwen35::Architecture::tensors(gguf, config)
-        }
-
-        fn mtp_file<'g>(
-            file: &'g Gguf,
-            config: &Self::Config,
-        ) -> Result<DraftBlock<'g>, Self::Error> {
-            qwen35::Architecture::mtp_file(file, config)
-        }
 
         fn enqueue_half<B: Gpu>(
             _part: &mut Part<B, Self>,

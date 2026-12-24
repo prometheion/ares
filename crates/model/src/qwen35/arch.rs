@@ -5,14 +5,11 @@
 //! are the pipeline's defaults: the RMS norm of the residual stream, the sum into it, the output
 //! norm.
 
-use ares_gguf::Gguf;
 use ares_gpu::Gpu;
 use ares_runtime::ModelError;
 
 use crate::dense::arch::{HalfKind, LayerHalf};
-use crate::dense::{DenseArchitecture, DraftBlock, Part, Shape, StepEnv, Tensors, halves};
-use crate::qwen35::weights::mtp_of_file;
-use crate::qwen35::{Config, Error, Weights};
+use crate::dense::{DenseArchitecture, Part, StepEnv, halves};
 
 /// The `qwen35` architecture: Qwen3.5 and Qwen3.8 dense.
 #[derive(Clone, Copy, Debug, Default)]
@@ -21,24 +18,6 @@ pub struct Architecture;
 impl DenseArchitecture for Architecture {
     const NAME: &'static str = "qwen35";
     const MTP_LABEL: &'static str = "qwen35 MTP block";
-    type Config = Config;
-    type Error = Error;
-
-    fn config(gguf: &Gguf) -> Result<Config, Error> {
-        Config::from_gguf(gguf)
-    }
-
-    fn shape(config: &Config) -> Shape {
-        config.shape()
-    }
-
-    fn tensors<'g>(gguf: &'g Gguf, config: &Config) -> Result<Tensors<'g>, Error> {
-        Ok(Weights::load(gguf, config)?.into())
-    }
-
-    fn mtp_file<'g>(file: &'g Gguf, config: &Config) -> Result<DraftBlock<'g>, Error> {
-        Ok(DraftBlock::Layer(Box::new(mtp_of_file(file, config)?.into())))
-    }
 
     fn enqueue_half<B: Gpu>(
         part: &mut Part<B, Self>,

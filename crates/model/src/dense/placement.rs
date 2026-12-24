@@ -592,6 +592,7 @@ mod tests {
             n_stream: 1,
             mixer_rank: 0,
             ff: vec![17408; 64],
+            lookup: None,
             n_vocab: 248_320,
             n_ctx: 262_144,
             rms_eps: 1e-6,

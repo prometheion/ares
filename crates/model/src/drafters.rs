@@ -26,8 +26,8 @@ use ares_core::GgmlType;
 use ares_gguf::{Gguf, GgufBuilder, Planned, TensorInfo, Writer};
 use sha2::{Digest, Sha256};
 
-use crate::qwen4exp::weights::MtpForm;
-use crate::{dflash, qwen4exp, qwen35};
+use crate::architectures::{self, BlockForm};
+use crate::dflash;
 
 /// The most output one piece of a tensor has for a thread.
 const PIECE: usize = 8 << 20;
@@ -154,9 +154,6 @@ impl std::fmt::Debug for Work<'_> {
     }
 }
 
-/// Which tensors of a file are the drafter's.
-type Holds = Box<dyn Fn(&str) -> bool>;
-
 impl<'g> Full<'g> {
     /// The drafter that `gguf` holds: the block among the tensors of a model file, or a file of a
     /// drafter alone.
@@ -166,35 +163,8 @@ impl<'g> Full<'g> {
 
     /// The MTP block that `gguf` holds.
     pub fn mtp(gguf: &'g Gguf) -> Option<Self> {
-        let meta = GgufBuilder::new();
-        let (meta, experts, holds): (_, _, Holds) = match gguf.architecture()? {
-            qwen35::config::ARCHITECTURE | qwen35::MTP_ARCHITECTURE => {
-                let (layer, width) = qwen35::weights::mtp_layer(gguf)?;
-                let arch = qwen35::MTP_ARCHITECTURE;
-                let meta = meta
-                    .str("general.architecture", arch)
-                    .u32(&format!("{arch}.block_count"), layer + 1)
-                    .u32(&format!("{arch}.embedding_length"), width);
-                let prefix = format!("blk.{layer}.");
-                (meta, false, Box::new(move |name| name.starts_with(&prefix)))
-            }
-            qwen4exp::config::ARCHITECTURE | qwen4exp::weights::MTP_ARCHITECTURE => {
-                let form = MtpForm::of(gguf)?;
-                let meta = match form {
-                    MtpForm::Packed { .. } => {
-                        meta.str("general.architecture", qwen4exp::weights::MTP_ARCHITECTURE)
-                    }
-                    MtpForm::Named { layer, .. } => {
-                        let arch = qwen4exp::config::ARCHITECTURE;
-                        meta.str("general.architecture", arch)
-                            .u32(&format!("{arch}.block_count"), layer as u32 + 1)
-                            .u32(&format!("{arch}.nextn_predict_layers"), 1)
-                    }
-                };
-                (meta, true, Box::new(move |name| form.holds(name)))
-            }
-            _ => return None,
-        };
+        let (_, block) = architectures::of_block(gguf)?;
+        let BlockForm { meta, experts, holds } = (block.form)(gguf)?;
         let tensors: Vec<_> = gguf.tensors().iter().filter(|t| holds(&t.name)).collect();
         (!tensors.is_empty()).then_some(Self { gguf, kind: Kind::Mtp, tensors, meta, experts })
     }

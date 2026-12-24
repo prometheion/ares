@@ -20,16 +20,13 @@
 //! Within the indexer's dense limit a row reads all its cells, which is the attention without
 //! the indexer; past it, the cells the indexer selects (`dense/part/index.rs`).
 
-use ares_gguf::Gguf;
 use ares_gpu::Gpu;
 use ares_runtime::ModelError;
 
 use crate::dense::arch::{HalfKind, LayerHalf};
-use crate::dense::{DenseArchitecture, DraftBlock, Part, Shape, StepEnv, Tensors, halves};
+use crate::dense::{DenseArchitecture, Part, StepEnv, halves};
 use crate::pipeline::halves::{self as shared, Ops};
 use crate::pipeline::weights::{AttentionW, RecurrentW};
-use crate::qwen4exp::weights::MtpWeights;
-use crate::qwen4exp::{Config, Error, Weights};
 
 /// The recurrent or attention half of a layer on a part of either pipeline, with where its
 /// state lies there.
@@ -75,40 +72,6 @@ impl DenseArchitecture for Architecture {
     // faster than the split by layers and reads prompts 1.4 to 1.5 times slower, so a load
     // takes it only when asked.
     const TENSOR_SPLIT_BY_DEFAULT: bool = false;
-    type Config = Config;
-    type Error = Error;
-
-    fn config(gguf: &Gguf) -> Result<Config, Error> {
-        let config = Config::from_gguf(gguf)?;
-        if !config.is_dense() {
-            return Err(Error::NotDense { what: "experts" });
-        }
-        if config.ngram.is_some() {
-            return Err(Error::NotDense { what: "the n-gram block (ple.*)" });
-        }
-        Ok(config)
-    }
-
-    fn shape(config: &Config) -> Shape {
-        config.shape()
-    }
-
-    fn attention_tree_rows(config: &Config) -> Option<u32> {
-        config.attention_layers.iter().any(|a| *a).then(|| config.indexer.dense_limit() as u32)
-    }
-
-    fn tensors<'g>(gguf: &'g Gguf, config: &Config) -> Result<Tensors<'g>, Error> {
-        let mut tensors = Weights::load(gguf, config)?.dense_tensors()?;
-        // A file that carries its block as the layer after its own drafts with it.
-        if config.n_nextn == 1 {
-            tensors.mtp = Some(Self::mtp_file(gguf, config)?);
-        }
-        Ok(tensors)
-    }
-
-    fn mtp_file<'g>(file: &'g Gguf, config: &Config) -> Result<DraftBlock<'g>, Error> {
-        Ok(DraftBlock::Streams(Box::new(MtpWeights::load(file, config)?.dense_block()?)))
-    }
 
     fn read_half<B: Gpu>(
         part: &mut Part<B, Self>,

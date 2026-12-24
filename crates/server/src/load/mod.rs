@@ -59,6 +59,7 @@ use ares_api::Engine;
 use ares_core::units::{Bytes, MIB};
 use ares_gguf::Gguf;
 use ares_hub::Hub;
+use ares_model::architectures::{self, Architecture};
 use ares_runtime::{DropWatch, Runtime};
 
 pub use devices::list_devices;
@@ -85,62 +86,66 @@ use crate::progress::fact;
 /// code) and for whatever else lives on the card.
 pub(crate) const VRAM_HEADROOM: u64 = 256 * MIB;
 
-/// The signature of every model's load, called from `load_until`.
-type ModelLoad =
-    fn(Gguf, &LoadOptions, &Site, &Arc<AtomicBool>, Instant) -> Result<Loaded, LoadError>;
-
-/// One architecture of a model this build loads as a main model: its `general.architecture`,
-/// the pipeline its files run on and the load that runs it. [`MODEL_ARCHITECTURES`] is the one
-/// table `load_until` dispatches through and `ares --help-json` lists, so an architecture cannot
-/// be loaded without being named there.
-struct ModelArchitecture {
-    name: &'static str,
-    /// Whether a file of it runs on the dense pipeline; the others run on the mixtures'.
-    dense: fn(&Gguf) -> Result<bool, LoadError>,
-    load: ModelLoad,
-}
-
-/// The architectures that have an implementation on the devices, in the stable order
-/// `ares --help-json` lists them. Drafter files (`dflash`, the MTP blocks) are not main models.
-const MODEL_ARCHITECTURES: &[ModelArchitecture] = &[
-    ModelArchitecture {
-        name: ares_model::qwen35::config::ARCHITECTURE,
-        dense: |_| Ok(true),
-        load: load_qwen35,
-    },
-    ModelArchitecture {
-        name: ares_model::qwen4exp::config::ARCHITECTURE,
-        dense: dense_qwen4,
-        load: load_qwen4exp,
-    },
-    ModelArchitecture {
-        name: ares_model::muse_glimmer::config::ARCHITECTURE,
-        dense: |_| Ok(true),
-        load: load_muse_glimmer,
-    },
-];
-
 /// The `general.architecture` values of the models this build loads as a main model, in a
-/// stable order: the list `ares --help-json` gives as `architectures`.
+/// stable order: the list `ares --help-json` gives as `architectures`. Drafter files (`dflash`,
+/// the MTP blocks) are not main models.
 pub fn architectures() -> impl Iterator<Item = &'static str> {
-    MODEL_ARCHITECTURES.iter().map(|architecture| architecture.name)
+    architectures::ARCHITECTURES.iter().map(|architecture| architecture.name)
 }
 
 /// Whether `architecture` is one of the models this build loads as a main model.
 pub fn is_implemented(architecture: &str) -> bool {
-    architectures().any(|name| name == architecture)
+    architectures::named(architecture).is_some()
+}
+
+/// The architecture of the model of `gguf`, refused by its name where this build runs none of it.
+fn architecture_of(gguf: &Gguf) -> Result<&'static Architecture, LoadError> {
+    let name = gguf.architecture().ok_or(LoadError::NoArchitecture)?;
+    architectures::named(name).ok_or_else(|| LoadError::Architecture(name.to_owned()))
+}
+
+/// The pipeline that runs a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipelineKind {
+    /// All of the model on the devices.
+    Dense,
+    /// Experts in tiers of VRAM, RAM and the drive.
+    Mixture,
+}
+
+/// The pipeline of the model of `gguf` (which may be a header alone), by its shape and never by
+/// its name.
+fn pipeline_of(gguf: &Gguf) -> Result<PipelineKind, LoadError> {
+    let shape = (architecture_of(gguf)?.shape)(gguf).map_err(model_error)?;
+    Ok(if shape.has_experts() { PipelineKind::Mixture } else { PipelineKind::Dense })
 }
 
 /// Whether the model of `gguf` (which may be a header alone) runs on the dense pipeline, all of it
-/// on the devices, and not on the mixtures': [`MODEL_ARCHITECTURES`] says so of each architecture.
+/// on the devices, and not on the mixtures'.
 pub(crate) fn is_dense(gguf: &Gguf) -> Result<bool, LoadError> {
-    let architecture = gguf.architecture().ok_or(LoadError::NoArchitecture)?;
-    let model = MODEL_ARCHITECTURES
-        .iter()
-        .find(|model| model.name == architecture)
-        .ok_or_else(|| LoadError::Architecture(architecture.to_owned()))?;
-    (model.dense)(gguf)
+    Ok(pipeline_of(gguf)? == PipelineKind::Dense)
 }
+
+/// Runs `$run` with `$A` the type of the dense architecture of `$gguf`.
+macro_rules! as_architecture {
+    ($gguf:expr, $A:ident => $run:expr) => {
+        match $gguf.architecture() {
+            Some(ares_model::muse_glimmer::config::ARCHITECTURE) => {
+                type $A = ares_model::muse_glimmer::Architecture;
+                $run
+            }
+            Some(ares_model::qwen4exp::config::ARCHITECTURE) => {
+                type $A = ares_model::qwen4exp::Architecture;
+                $run
+            }
+            _ => {
+                type $A = ares_model::qwen35::Architecture;
+                $run
+            }
+        }
+    };
+}
+use as_architecture;
 
 /// Why a model could not be loaded.
 #[derive(Debug, thiserror::Error)]
@@ -197,7 +202,7 @@ pub(crate) fn refuse(message: impl Into<String>) -> LoadError {
     LoadError::Options(message.into())
 }
 
-/// The architectures of [`MODEL_ARCHITECTURES`] as one line, for the refusal of an unknown one.
+/// The architectures of the table as one line, for the refusal of an unknown one.
 fn architecture_names() -> String {
     architectures().collect::<Vec<_>>().join(", ")
 }
@@ -630,7 +635,9 @@ impl Loader for DeviceLoader {
 pub(crate) mod outlook {
     use ares_gguf::Gguf;
 
-    use super::{DeviceFacts, LoadError, LoadOptions, dense, qwen4exp};
+    use super::{
+        DeviceFacts, LoadError, LoadOptions, PipelineKind, architectures, dense, qwen4exp,
+    };
 
     pub(crate) use super::dense::Outlook as Dense;
     pub(crate) use super::qwen4exp::Outlook as Experts;
@@ -642,31 +649,7 @@ pub(crate) mod outlook {
         devices: &[DeviceFacts],
         backend: crate::plan::Backend,
     ) -> Result<Dense, LoadError> {
-        if gguf.architecture() == Some(ares_model::muse_glimmer::config::ARCHITECTURE) {
-            return dense::outlook::<ares_model::muse_glimmer::Architecture>(
-                gguf,
-                options,
-                devices,
-                backend,
-                &dense::MUSEGLIMMER,
-            );
-        }
-        match super::dense_qwen4(gguf)? {
-            true => dense::outlook::<ares_model::qwen4exp::Architecture>(
-                gguf,
-                options,
-                devices,
-                backend,
-                &dense::QWEN4_DENSE,
-            ),
-            false => dense::outlook::<ares_model::qwen35::Architecture>(
-                gguf,
-                options,
-                devices,
-                backend,
-                &dense::QWEN35,
-            ),
-        }
+        super::as_architecture!(gguf, A => dense::outlook::<A>(gguf, options, devices, backend))
     }
 
     /// A mixture of experts.
@@ -693,36 +676,15 @@ pub(crate) mod outlook {
         options: &LoadOptions,
         promised: bool,
     ) -> Result<(), LoadError> {
-        match gguf.architecture() {
-            Some(ares_model::qwen35::config::ARCHITECTURE) => {
-                dense::check::<ares_model::qwen35::Architecture>(
-                    gguf,
-                    options,
-                    promised,
-                    &dense::QWEN35,
-                )
+        // The load says which architectures there are.
+        if architectures::of(gguf).is_none() {
+            return Ok(());
+        }
+        match super::pipeline_of(gguf)? {
+            PipelineKind::Dense => {
+                super::as_architecture!(gguf, A => dense::check::<A>(gguf, options, promised))
             }
-            Some(ares_model::muse_glimmer::config::ARCHITECTURE) => {
-                dense::check::<ares_model::muse_glimmer::Architecture>(
-                    gguf,
-                    options,
-                    promised,
-                    &dense::MUSEGLIMMER,
-                )
-            }
-            Some(ares_model::qwen4exp::config::ARCHITECTURE) if super::dense_qwen4(gguf)? => {
-                dense::check::<ares_model::qwen4exp::Architecture>(
-                    gguf,
-                    options,
-                    promised,
-                    &dense::QWEN4_DENSE,
-                )
-            }
-            Some(ares_model::qwen4exp::config::ARCHITECTURE) => {
-                qwen4exp::check(gguf, options, promised)
-            }
-            // The load says which architectures there are.
-            _ => Ok(()),
+            PipelineKind::Mixture => qwen4exp::check(gguf, options, promised),
         }
     }
 }
@@ -827,11 +789,13 @@ fn load_until(
     if architecture == host::ARCHITECTURE {
         return host::load(options, begun);
     }
-    let model = MODEL_ARCHITECTURES
-        .iter()
-        .find(|model| model.name == architecture)
-        .ok_or(LoadError::Architecture(architecture))?;
-    (model.load)(gguf, options, site, stop, begun)
+    match pipeline_of(&gguf)? {
+        PipelineKind::Dense => {
+            tracing::info!("load: a {architecture} file without experts, on the dense pipeline");
+            as_architecture!(&gguf, A => dense::load::<A>(gguf, options, site, begun))
+        }
+        PipelineKind::Mixture => qwen4exp::load(gguf, options, site, stop, begun),
+    }
 }
 
 /// The end of the load of `loaded` for people: what drafts, and whether a `stop` came meanwhile.
@@ -865,56 +829,6 @@ fn log_model(gguf: &Gguf, options: &LoadOptions, architecture: &str) {
 /// ([`drafters`]).
 pub(crate) fn of_one_load(target: &str) -> bool {
     target.starts_with(module_path!()) && !target.starts_with(concat!(module_path!(), "::drafters"))
-}
-
-/// Loads a `qwen35` model on the dense pipeline.
-fn load_qwen35(
-    gguf: Gguf,
-    options: &LoadOptions,
-    site: &Site,
-    _stop: &Arc<AtomicBool>,
-    begun: Instant,
-) -> Result<Loaded, LoadError> {
-    dense::load::<ares_model::qwen35::Architecture>(gguf, options, site, begun, &dense::QWEN35)
-}
-
-/// Loads a `muse-glimmer` model on the dense pipeline.
-fn load_muse_glimmer(
-    gguf: Gguf,
-    options: &LoadOptions,
-    site: &Site,
-    _stop: &Arc<AtomicBool>,
-    begun: Instant,
-) -> Result<Loaded, LoadError> {
-    dense::load::<ares_model::muse_glimmer::Architecture>(
-        gguf,
-        options,
-        site,
-        begun,
-        &dense::MUSEGLIMMER,
-    )
-}
-
-/// Loads a `qwen4exp` model: a file whose layers have no experts goes to the dense pipeline, by
-/// the file; the others to the mixture pipeline.
-fn load_qwen4exp(
-    gguf: Gguf,
-    options: &LoadOptions,
-    site: &Site,
-    stop: &Arc<AtomicBool>,
-    begun: Instant,
-) -> Result<Loaded, LoadError> {
-    if dense_qwen4(&gguf)? {
-        tracing::info!("load: a qwen4exp file without experts, on the dense pipeline");
-        return dense::load::<ares_model::qwen4exp::Architecture>(
-            gguf,
-            options,
-            site,
-            begun,
-            &dense::QWEN4_DENSE,
-        );
-    }
-    qwen4exp::load(gguf, options, site, stop, begun)
 }
 
 /// How long a load waits for the loaded models' tiers of experts to make room on a device.
@@ -965,7 +879,7 @@ fn make_room_beside(options: &LoadOptions) -> Vec<ares_runtime::vram::RoomHold> 
 }
 
 /// Refuses `--ngram-table` for a model that has no n-gram table to replace: a file of another
-/// architecture, or a `qwen4exp` one without the n-gram block (the table would be read by no one).
+/// architecture, or one without the n-gram block (the table would be read by no one).
 fn check_ngram_table(
     gguf: &Gguf,
     options: &LoadOptions,
@@ -976,19 +890,17 @@ fn check_ngram_table(
         crate::plan::NgramTable::File(file) => format!("--ngram-table {}", file.display()),
         crate::plan::NgramTable::Type(ty) => format!("--ngram-table {ty}"),
     };
-    let config = match architecture == ares_model::qwen4exp::config::ARCHITECTURE {
-        true => Some(ares_model::qwen4exp::Config::from_gguf(gguf).map_err(model_error)?),
-        false => None,
-    };
-    if let Some(ngram) = config.as_ref().and_then(|config| config.ngram.as_ref()) {
+    let shape =
+        architectures::of(gguf).map(|a| (a.shape)(gguf)).transpose().map_err(model_error)?;
+    if let Some(lookup) = shape.and_then(|shape| shape.lookup) {
         let file = gguf.replacing().map_or(options.model.clone(), Path::to_path_buf);
         tracing::info!(
             "the n-gram table is read from {}: {} rows of {} values as {}, in place of the \
              model's own",
             file.display(),
-            ngram.table_rows,
-            ngram.row_dim,
-            ngram.table_type
+            lookup.rows,
+            lookup.row_dim,
+            lookup.ty
         );
         return Ok(());
     }
@@ -997,15 +909,6 @@ fn check_ngram_table(
          n-gram block; Qwen4 35B-A3B has one)",
         options.model.display()
     )))
-}
-
-/// Whether `gguf` is a `qwen4exp` file whose layers have no experts: the dense pipeline's
-/// (Q8 of `docs/dev/architecture/pipelines.md`), decided by the file, never by its name.
-fn dense_qwen4(gguf: &Gguf) -> Result<bool, LoadError> {
-    if gguf.architecture() != Some(ares_model::qwen4exp::config::ARCHITECTURE) {
-        return Ok(false);
-    }
-    Ok(ares_model::qwen4exp::Config::from_gguf(gguf).map_err(model_error)?.is_dense())
 }
 
 /// Opens the model file of `options`; one that is not there may have been meant as a model by name.
@@ -1298,7 +1201,7 @@ mod tests {
         }
     }
 
-    /// `--help-json` lists these names and the loader dispatches through the same table, so an
+    /// `--help-json` lists these names and the loader asks the same table, so an
     /// architecture the build runs cannot be left out of the list. Drafter files are not models
     /// the server loads as its main model.
     #[test]

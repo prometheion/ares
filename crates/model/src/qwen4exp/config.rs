@@ -775,11 +775,11 @@ impl Config {
         (a.n_head * a.head_dim, a.n_head_kv * a.head_dim)
     }
 
-    /// The shape the dense pipeline reads of a dense model (Q7 of
-    /// `docs/dev/architecture/pipelines.md`): its streams and their mixer's rank, an indexer
+    /// The shape of the model ([`crate::architectures`]), all of which the dense pipeline reads
+    /// of a dense one (Q7 of `docs/dev/architecture/pipelines.md`): its streams and their mixer's rank, an indexer
     /// on every attention layer, the recurrent output gated by the sigmoid (llama.cpp's, which
-    /// the reference takes; the GGUF has no key for it), and each layer's dense width. A layer
-    /// of experts has no dense width: 0 (the dense pipeline opens dense files only).
+    /// the reference takes; the GGUF has no key for it), and each layer's dense width, 0 for a
+    /// layer of experts.
     pub fn shape(&self) -> crate::dense::Shape {
         use crate::dense::shape::{self, LayerKind};
         let ix = &self.indexer;
@@ -810,6 +810,11 @@ impl Config {
                     FeedForward::Experts => 0,
                 })
                 .collect(),
+            lookup: self.ngram.as_ref().map(|ngram| shape::Lookup {
+                rows: ngram.table_rows,
+                row_dim: ngram.row_dim,
+                ty: ngram.table_type,
+            }),
             n_vocab: self.n_vocab,
             n_ctx: self.n_ctx,
             rms_eps: self.rms_eps,

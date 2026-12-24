@@ -85,6 +85,7 @@ the release's notes.
 - The prompt cache on a slow drive drops entries instead of making running requests wait (#512)
 - A log file on a busy drive no longer stops the requests that run (#512)
 - A longer prompt no longer waits without end behind shorter ones that keep coming: after 32 later requests it goes first (#534)
+- The self-check no longer takes a file of the 27B's MTP block alone for the model (#0)
 
 ### Other
 

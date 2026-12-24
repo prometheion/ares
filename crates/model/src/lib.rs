@@ -17,6 +17,7 @@
 //! (`docs/dev/architecture/pipelines.md`). [`nemochonk`] (Mistral 5 Nano, a mixture) has its
 //! configuration, weights, CPU reference and made-up models, and no pipeline runs it yet.
 
+pub mod architectures;
 mod blocks;
 pub use blocks::arena::uploaded_bytes;
 pub mod chat;

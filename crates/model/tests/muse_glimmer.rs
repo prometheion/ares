@@ -357,11 +357,11 @@ fn compared_rows(rows: usize) -> Vec<u32> {
 /// through the prompt, the ring's wrap and the decode rows, with every format of K and V.
 fn pipeline_on_one_device<D: ares_gpu::GpuDevice>(device: &D, run: &Run, format: CacheFormat) {
     use ares_cuda::Segment;
-    use ares_model::dense::{DenseArchitecture, Harness};
+    use ares_model::dense::Harness;
     use ares_model::muse_glimmer::Architecture;
     let gguf = Gguf::open(&run.path).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
-    let tensors = Architecture::tensors(&gguf, &c).unwrap();
+    let tensors = common::tensors(&gguf);
     let mut harness = Harness::<D::Gpu, Architecture>::open(
         device,
         &c.shape(),

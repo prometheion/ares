@@ -19,8 +19,9 @@
 use std::ops::Range;
 
 use ares_core::GgmlType;
-use ares_gguf::Gguf;
+use ares_gguf::{Gguf, GgufBuilder};
 
+use crate::architectures::BlockForm;
 pub use crate::files::{ExpertStack, Matrix};
 use crate::files::{FileError, Table};
 use crate::qwen4exp::config::{Config, FeedForward, NGRAM_TABLE};
@@ -397,7 +398,7 @@ const MTP_PREFIX: &str = "mtp.";
 
 /// How a file holds the MTP block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MtpForm {
+enum MtpForm {
     /// As Strata packs it: a file of the architecture [`MTP_ARCHITECTURE`],
     /// or (`in_model`) a model file with the same tensors among the model's.
     Packed { in_model: bool },
@@ -413,7 +414,7 @@ pub(crate) enum MtpForm {
 impl MtpForm {
     /// How `gguf` holds the block; `None` when it is no file of a block or of
     /// the model.
-    pub(crate) fn of(gguf: &Gguf) -> Option<Self> {
+    fn of(gguf: &Gguf) -> Option<Self> {
         let model = super::config::ARCHITECTURE;
         match gguf.architecture()? {
             MTP_ARCHITECTURE => Some(Self::Packed { in_model: false }),
@@ -439,7 +440,7 @@ impl MtpForm {
     }
 
     /// Whether a tensor of the file is one of the block's.
-    pub(crate) fn holds(self, name: &str) -> bool {
+    fn holds(self, name: &str) -> bool {
         match self {
             Self::Packed { in_model } => !in_model || name.starts_with(MTP_PREFIX),
             Self::Named { layer, .. } => {
@@ -448,6 +449,22 @@ impl MtpForm {
             }
         }
     }
+}
+
+/// The MTP block that `gguf` holds, a model file or a file of the block alone.
+pub(crate) fn block_form(gguf: &Gguf) -> Option<BlockForm> {
+    let form = MtpForm::of(gguf)?;
+    let meta = GgufBuilder::new();
+    let meta = match form {
+        MtpForm::Packed { .. } => meta.str("general.architecture", MTP_ARCHITECTURE),
+        MtpForm::Named { layer, .. } => {
+            let arch = super::config::ARCHITECTURE;
+            meta.str("general.architecture", arch)
+                .u32(&format!("{arch}.block_count"), layer as u32 + 1)
+                .u32(&format!("{arch}.nextn_predict_layers"), 1)
+        }
+    };
+    Some(BlockForm { meta, experts: true, holds: Box::new(move |name| form.holds(name)) })
 }
 
 impl MtpWeights<'_> {
@@ -886,7 +903,7 @@ impl<'g> Weights<'g> {
     /// stream mixers, its recurrent or attention part with the indexer, and its dense
     /// feed-forward part, and the mixer in front of the head. A layer with experts, or the
     /// n-gram block, is refused by name ([`Error::NotDense`]). The MTP block is not among them:
-    /// `Architecture::tensors` adds it (`DraftBlock::Streams`), and the dense pipeline runs it as
+    /// the table's row ([`crate::architectures`]) adds it (`DraftBlock::Streams`), and the dense pipeline runs it as
     /// a part of one layer of the model's kind (`dense/part/block.rs`, pipelines.md, Q7).
     pub fn dense_tensors(self) -> Result<crate::dense::Tensors<'g>> {
         use crate::dense::Tensors;

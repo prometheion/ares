@@ -572,16 +572,16 @@ fn the_dense_pipeline_runs_a_dense_qwen4_as_the_reference_within_its_dense_limit
 
 fn dense_pipeline_on<D: ares_gpu::GpuDevice>(device: &D) {
     use ares_cuda::{CacheFormat, Segment};
-    use ares_model::dense::{DenseArchitecture, Harness, Options};
+    use ares_model::dense::{Harness, Options};
     use ares_model::qwen4exp::Architecture;
     let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
     let model = dense_at_kernel_sizes(7);
     let gguf = open("dense-pipeline", &model.bytes());
-    let config = Architecture::config(&gguf).expect("a dense qwen4exp file");
+    let config = Config::from_gguf(&gguf).expect("a dense qwen4exp file");
     let weights = Weights::load(&gguf, &config).unwrap();
     let reference = Reference::new(&config, &weights);
-    let tensors = Architecture::tensors(&gguf, &config).unwrap();
-    let dense = Architecture::shape(&config);
+    let tensors = common::tensors(&gguf);
+    let dense = config.shape();
     let limit = config.indexer.dense_limit();
     for kv in [CacheFormat::F16, CacheFormat::Q8] {
         let opts = Options {
@@ -715,15 +715,15 @@ fn past_the_limit_of<D: ares_gpu::GpuDevice>(
     kvs: &[ares_cuda::CacheFormat],
 ) {
     use ares_cuda::Segment;
-    use ares_model::dense::{DenseArchitecture, Harness, Options};
+    use ares_model::dense::{Harness, Options};
     use ares_model::qwen4exp::Architecture;
     let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
     let gguf = open(&format!("dense-past-limit-{indexer}"), &model.bytes());
-    let config = Architecture::config(&gguf).expect("a dense qwen4exp file");
+    let config = Config::from_gguf(&gguf).expect("a dense qwen4exp file");
     let weights = Weights::load(&gguf, &config).unwrap();
     let reference = Reference::new(&config, &weights);
-    let tensors = Architecture::tensors(&gguf, &config).unwrap();
-    let dense = Architecture::shape(&config);
+    let tensors = common::tensors(&gguf);
+    let dense = config.shape();
     let limit = config.indexer.dense_limit();
     let n_vocab = config.n_vocab;
     for &kv in kvs {
@@ -878,7 +878,7 @@ fn the_dense_estimate_counts_the_stream_mixers_and_the_indexer() {
 fn t2_runs_on_the_dense_pipeline_as_the_reference() {
     use ares_cuda::{CacheFormat, Segment};
     use ares_gpu::Cuda;
-    use ares_model::dense::{DenseArchitecture, Harness, Options};
+    use ares_model::dense::{Harness, Options};
     use ares_model::qwen4exp::Architecture;
     let Some(device) = common::gpu::gpu() else { return };
     let Some(path) = std::env::var_os("ARES_TEST_QWEN4_T2").map(PathBuf::from) else {
@@ -886,11 +886,11 @@ fn t2_runs_on_the_dense_pipeline_as_the_reference() {
         return;
     };
     let gguf = Gguf::open(&path).unwrap();
-    let config = Architecture::config(&gguf).expect("a dense qwen4exp file");
+    let config = Config::from_gguf(&gguf).expect("a dense qwen4exp file");
     let weights = Weights::load(&gguf, &config).unwrap();
     let reference = Reference::new(&config, &weights);
-    let tensors = Architecture::tensors(&gguf, &config).unwrap();
-    let dense = Architecture::shape(&config);
+    let tensors = common::tensors(&gguf);
+    let dense = config.shape();
     let opts = Options {
         kv: (CacheFormat::F16, CacheFormat::F16),
         max_rows: 8,
@@ -1195,17 +1195,17 @@ fn the_dense_qwen4_picks_the_same_tokens_with_its_k_and_v_in_ram_on_vulkan() {
 #[test]
 fn the_dense_qwen4_reads_an_images_rows_at_their_rotary_positions_as_the_reference() {
     use ares_cuda::{CacheFormat, Precision, Segment};
-    use ares_model::dense::{DenseArchitecture, Harness, Options};
+    use ares_model::dense::{Harness, Options};
     use ares_model::qwen4exp::{Architecture, Inputs};
     use ares_runtime::{ImageInput, ImageSpan, Spans};
     let Some(device) = common::gpu::gpu() else { return };
     let model = dense_at_kernel_sizes(5);
     let gguf = open("dense-image", &model.bytes());
-    let config = Architecture::config(&gguf).expect("a dense qwen4exp file");
+    let config = Config::from_gguf(&gguf).expect("a dense qwen4exp file");
     let weights = Weights::load(&gguf, &config).unwrap();
     let reference = Reference::new(&config, &weights);
-    let tensors = Architecture::tensors(&gguf, &config).unwrap();
-    let dense = Architecture::shape(&config);
+    let tensors = common::tensors(&gguf);
+    let dense = config.shape();
     // Text, an image of 4 x 3 rows, text; the image's rows are made of two token embeddings
     // each, so that their size is a token's.
     let (nx, ny, first) = (4u32, 3u32, 6u32);

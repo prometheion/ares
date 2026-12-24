@@ -11,6 +11,7 @@
 //! and for the server. `qwen35::Config::shape` fills this one for Qwen3.5 and
 //! Qwen3.8 dense.
 
+use ares_core::GgmlType;
 use ares_gpu::{CacheFormat, ENTRY_CELLS, OutputGate};
 
 use crate::blocks::rings::{self, RingShape};
@@ -147,6 +148,13 @@ pub enum LayerKind {
     Recurrent,
 }
 
+/// What the dense pipeline does not run of a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the dense pipeline runs models without {what}")]
+pub struct NotDense {
+    pub what: &'static str,
+}
+
 /// Everything of a dense model the pipeline needs that is not a weight.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shape {
@@ -163,8 +171,11 @@ pub struct Shape {
     /// stream.
     pub mixer_rank: usize,
     /// The width of the feed-forward part of each layer, in order (one entry per layer of
-    /// [`Shape::layers`]).
+    /// [`Shape::layers`]); 0 for a layer of experts.
     pub ff: Vec<usize>,
+    /// The table a token's row is looked up in by the hash of the tokens before it (the n-gram
+    /// block of qwen4exp), where the model has one.
+    pub lookup: Option<Lookup>,
     /// The number of tokens: the rows of the embedding table.
     pub n_vocab: usize,
     /// The longest context the model was trained for.
@@ -197,7 +208,33 @@ pub struct Shape {
     pub logit_softcap: Option<f32>,
 }
 
+/// The hashed n-gram table of a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lookup {
+    pub rows: u64,
+    /// The values of a row.
+    pub row_dim: usize,
+    /// The type the file stores the rows in.
+    pub ty: GgmlType,
+}
+
 impl Shape {
+    /// Whether a layer has experts: the model is the mixture pipeline's then, and the dense
+    /// pipeline's otherwise.
+    pub fn has_experts(&self) -> bool {
+        self.ff.contains(&0)
+    }
+
+    /// Refuses, by its name, what the dense pipeline does not run.
+    pub fn check_dense(&self) -> Result<(), NotDense> {
+        let what = match (self.has_experts(), &self.lookup) {
+            (true, _) => "experts",
+            (_, Some(_)) => "the n-gram block (ple.*)",
+            _ => return Ok(()),
+        };
+        Err(NotDense { what })
+    }
+
     /// The number of layers of the model, without the next-token-prediction
     /// layers.
     pub fn n_layer(&self) -> usize {
@@ -226,6 +263,13 @@ impl Shape {
     /// their kind) has too; `None` when they have none.
     pub fn attention_indexer(&self) -> Option<Indexer> {
         (0..self.n_layer()).find_map(|layer| self.indexer(layer))
+    }
+
+    /// The longest sequence (in cells) in which a draft tree is verified: past the dense limit of
+    /// an indexer a row reads the cells it selects, and there chains are verified, not trees.
+    /// `None`: a tree can be verified anywhere.
+    pub fn attention_tree_rows(&self) -> Option<u32> {
+        self.attention_indexer().map(|indexer| indexer.dense_limit() as u32)
     }
 
     /// The width of the feed-forward part of layer `layer`.
@@ -327,6 +371,7 @@ mod tests {
             n_stream: 1,
             mixer_rank: 0,
             ff: vec![128; 4],
+            lookup: None,
             n_vocab: 32,
             n_ctx,
             rms_eps: 1e-5,

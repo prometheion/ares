@@ -15,6 +15,8 @@
 //!
 //! [`Dense::new`]: super::Dense::new
 
+use std::marker::PhantomData;
+
 use ares_core::units::MIB;
 use ares_gguf::Gguf;
 
@@ -27,6 +29,7 @@ use super::placement::{
     stream_mixer_bytes, streams_block_bytes,
 };
 use super::runtime::Spread;
+use crate::architectures::Error;
 use crate::blocks::indexer::SCORE_ROWS;
 use crate::dense::arch::check_split;
 use crate::dense::{DenseArchitecture, DraftBlock, Shape, Tensors};
@@ -108,48 +111,46 @@ pub struct Whole {
     pub per_device: u64,
 }
 
-/// A model file of architecture `A` read for the plan: its configuration, the
-/// shape the pipeline reads, and its tensors by role (no weight is read).
+/// A model file of architecture `A` read for the plan: the shape the pipeline reads and the
+/// tensors by role (no weight is read).
 pub struct Estimate<'a, A: DenseArchitecture> {
-    config: A::Config,
+    gguf: &'a Gguf,
     shape: Shape,
     tensors: Tensors<'a>,
+    architecture: PhantomData<A>,
 }
 
 impl<A: DenseArchitecture> std::fmt::Debug for Estimate<'_, A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Estimate").field("config", &self.config).finish_non_exhaustive()
+        f.debug_struct("Estimate").field("shape", &self.shape).finish_non_exhaustive()
     }
 }
 
 impl<'a, A: DenseArchitecture> Estimate<'a, A> {
-    /// Reads the configuration and the tensor table of `gguf`.
-    pub fn new(gguf: &'a Gguf) -> Result<Self, A::Error> {
-        let config = A::config(gguf)?;
-        let tensors = A::tensors(gguf, &config)?;
-        Ok(Self { shape: A::shape(&config), config, tensors })
+    /// Reads the shape and the tensor table of `gguf`. What the dense pipeline does not run of it
+    /// is refused by name.
+    pub fn new(gguf: &'a Gguf) -> Result<Self, Error> {
+        let shape = (A::row().shape)(gguf)?;
+        shape.check_dense().map_err(Error::of)?;
+        let tensors = (A::row().tensors)(gguf)?;
+        Ok(Self { gguf, shape, tensors, architecture: PhantomData })
     }
 
     /// The same with the MTP block of `file` (for `qwen35`, architecture
     /// [`crate::qwen35::MTP_ARCHITECTURE`]) in place of the model file's: a
     /// file that is no MTP block of this model is refused by what it is.
-    pub fn with_mtp_file(mut self, file: &'a Gguf) -> Result<Self, A::Error> {
-        self.tensors.mtp = Some(A::mtp_file(file, &self.config)?);
+    pub fn with_mtp_file(mut self, file: &'a Gguf) -> Result<Self, Error> {
+        self.tensors.mtp = Some(A::row().block_of(file, self.gguf)?);
         Ok(self)
     }
 
     /// [`Estimate::new`] with the MTP block's file that `options` names.
-    pub fn for_options(gguf: &'a Gguf, options: &'a Options) -> Result<Self, A::Error> {
+    pub fn for_options(gguf: &'a Gguf, options: &'a Options) -> Result<Self, Error> {
         let estimate = Self::new(gguf)?;
         match &options.mtp_file {
             Some(file) => estimate.with_mtp_file(file),
             None => Ok(estimate),
         }
-    }
-
-    /// The model's configuration.
-    pub fn config(&self) -> &A::Config {
-        &self.config
     }
 
     /// The model's shape, as the pipeline reads it.
