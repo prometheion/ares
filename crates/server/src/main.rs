@@ -16,7 +16,7 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use ares_server::load::DeviceLoader;
+use ares_server::load::{DeviceLoader, vendor_of};
 use ares_server::models::{AcquireError, Models, SystemClock};
 use ares_server::options;
 use ares_server::preset::Presets;
@@ -100,7 +100,8 @@ async fn serve() -> ExitCode {
         Some(all)
     });
     let loads: Vec<_> = presets.models.iter().map(|preset| &preset.options.load).collect();
-    if let Err(error) = ares_server::load::set_vram_cap(vram, used.as_deref(), &loads) {
+    if let Err(error) = ares_server::load::set_vram_cap(vram, used.as_deref(), || vendor_of(&loads))
+    {
         eprintln!("error: {error}\nrun 'ares --help' for the options");
         return ExitCode::from(2);
     }
@@ -258,8 +259,7 @@ fn test_switches() -> Result<(), String> {
 async fn self_check(check: cli::SelfCheck) -> ExitCode {
     let cli::SelfCheck { check, vram, mut log } = check;
     let used = check.devices.as_deref();
-    let load = check.load_options();
-    if let Err(error) = ares_server::load::set_vram_cap(vram, used, &[&load]) {
+    if let Err(error) = ares_server::load::set_vram_cap(vram, used, || check.vendor()) {
         eprintln!("error: {error}\nrun 'ares --help' for the options");
         return ExitCode::from(2);
     }
@@ -319,7 +319,9 @@ async fn run_setup(setup: cli::Setup) -> ExitCode {
         let _ = ares_server::options::set(&mut devices, flag, value);
     }
     let load = &devices.load;
-    if let Err(error) = ares_server::load::set_vram_cap(vram, load.devices.as_deref(), &[load]) {
+    if let Err(error) =
+        ares_server::load::set_vram_cap(vram, load.devices.as_deref(), || vendor_of(&[load]))
+    {
         eprintln!("error: {error}\nrun 'ares --help' for the options");
         return ExitCode::from(2);
     }

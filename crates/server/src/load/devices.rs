@@ -745,7 +745,7 @@ fn with_amd_cards(
 /// Whose devices the models with the options `loads` use through CUDA or HIP, for what is asked
 /// of a driver before a load (`--vram`): AMD's where one names them or the automatic choice is
 /// HIP, else NVIDIA's.
-pub(crate) fn vendor_of(loads: &[&LoadOptions]) -> Vendor {
+pub fn vendor_of(loads: &[&LoadOptions]) -> Vendor {
     let named = |load: &&LoadOptions| load.backend.or(load.device_backend);
     let hip = loads.iter().any(|load| named(load) == Some(Backend::Hip))
         || loads.iter().any(|load| named(load).is_none())

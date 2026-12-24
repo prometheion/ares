@@ -34,6 +34,7 @@ mod text;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
+use ares_cuda::Vendor;
 use serde::Serialize;
 
 use self::bench::{Plan, Scenario};
@@ -108,6 +109,13 @@ pub struct Options {
 }
 
 impl Options {
+    /// Whose cards the check drives beside Vulkan's ([`machine::native_of`]), which is what `--vram`
+    /// counts: a check takes an AMD card this build has kernels for, tested or not, where a
+    /// server by itself takes Vulkan ([`crate::load::vendor_of`]).
+    pub fn vendor(&self) -> Vendor {
+        machine::native_of(self.backend).vendor().unwrap_or(Vendor::Nvidia)
+    }
+
     /// The facts of the machine as a load takes them.
     pub fn load_options(&self) -> LoadOptions {
         LoadOptions {
@@ -1184,6 +1192,17 @@ mod tests {
         let summary = report::summary(&report);
         assert!(summary.contains("| 0: Radeon 0 | HIP | RDNA 4 (gfx1201) |"), "{summary}");
         assert!(summary.contains("256 MiB of its memory"), "{summary}");
+    }
+
+    #[test]
+    fn a_checks_vram_cap_counts_the_cards_the_check_drives() {
+        let vendor = |backend| Options { backend, ..blank_options() }.vendor();
+        assert_eq!(vendor(Some(Backend::Hip)), Vendor::Amd);
+        assert_eq!(vendor(Some(Backend::Cuda)), Vendor::Nvidia);
+        // By itself, and beside Vulkan, whatever the survey says the check drives.
+        for asked in [None, Some(Backend::Vulkan)] {
+            assert_eq!(Some(vendor(asked)), machine::native_of(asked).vendor());
+        }
     }
 
     fn blank_options() -> Options {

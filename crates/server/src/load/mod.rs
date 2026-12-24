@@ -61,10 +61,10 @@ use ares_gguf::Gguf;
 use ares_hub::Hub;
 use ares_runtime::{DropWatch, Runtime};
 
-pub use devices::list_devices;
 pub(crate) use devices::{
     DeviceFacts, Held, automatic_backend, bandwidth, native_rates, usable_native, usable_vulkan,
 };
+pub use devices::{list_devices, vendor_of};
 pub(crate) use drafters::LIMIT as DRAFTERS_LIMIT;
 pub(crate) use drafters::chosen_since as drafters_chosen;
 pub(crate) use drafters::downloading as drafters_downloading;

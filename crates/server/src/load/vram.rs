@@ -23,16 +23,17 @@ static CAP: Mutex<Option<VramCap>> = Mutex::new(None);
 
 /// Sets the server's cap (`None`: none), after checking it against the
 /// devices the driver reports and `used`, the devices the models may use
-/// (`None`: all). `loads` are the models' options, which say whose devices they
-/// are (`load::devices::vendor_of`). A cap needs a count of what the process holds
+/// (`None`: all). `vendor` says whose devices they are, and is asked only for a cap: for a server
+/// [`super::vendor_of`] its models' options, for a self-check the vendor it drives
+/// (`selfcheck::Options::vendor`). A cap needs a count of what the process holds
 /// on a device: NVML's, or the amdgpu driver's. `Err` says why the cap cannot be.
 pub fn set_vram_cap(
     cap: Option<VramCap>,
     used: Option<&[u32]>,
-    loads: &[&LoadOptions],
+    vendor: impl FnOnce() -> Vendor,
 ) -> Result<(), String> {
     if let Some(cap) = &cap {
-        let vendor = super::devices::vendor_of(loads);
+        let vendor = vendor();
         ares_cuda::use_is_counted(vendor).map_err(|e| {
             let counter = match vendor {
                 Vendor::Nvidia => "NVML (libnvidia-ml.so.1, which comes with the NVIDIA driver)",
