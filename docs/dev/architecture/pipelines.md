@@ -137,6 +137,20 @@ refused with the names it has.
 Rows are held to llama.cpp: the golden ids of the corpus, and millions of texts through
 `examples/fuzz.rs`.
 
+**A chat template** is a Jinja program that MiniJinja parses and runs. Between the two,
+`crates/tokenizer/src/jinja/translate.rs` walks the syntax tree once. It refuses what is outside the
+dialect, by name and line. It gives the operators and slices llama.cpp's meaning, by making them
+filters of this crate. And it puts in what a rendering pays: a loop its items times the size of its
+body, a macro its body at each call, every operation the text and the lists it makes
+(`jinja/budget.rs`). A rendering ends with an error past 512 MiB or 500 million steps, so a template
+from a file nobody vouches for cannot hold the server or its memory.
+
+How far the dialect reaches is a list, not a claim: `crates/tokenizer/tests/collection.rs` runs
+llama.cpp's collection of templates and names those that do not load and the prompts that differ,
+each with the reason. A template that asks `strftime_now is defined` goes without the date, as
+Muse Glimmer's does: a date in the prompt ends the prompt cache's use of it every midnight. One that
+calls `strftime_now` without asking gets it, in UTC.
+
 ## Qwen4 dense
 
 Qwen4-27B (announced, not released) is a dense model of Qwen4-35B-A3B's architecture: Gated

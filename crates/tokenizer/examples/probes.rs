@@ -43,7 +43,9 @@ struct Reference {
 
 impl Reference {
     fn start(path: &str) -> Self {
-        let mut child = Command::new(path)
+        // A template that asks for a string of 100 GB gets it from llama.cpp.
+        let mut child = Command::new("sh")
+            .args(["-c", "ulimit -v 4000000; exec \"$0\"", path])
             .env("CUDA_VISIBLE_DEVICES", "")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
