@@ -57,7 +57,7 @@ AMD card.
 
 ```sh
 export ARES_TEST_CUDA=1
-t() { timeout 1800 cargo test -p ares-cuda --no-fail-fast --test $1 -- --test-threads=1 2>&1 | tee test-$1.txt; }
+t() { timeout 1800 cargo test -p ares-cuda --no-fail-fast --test $1 -- --test-threads=1 ${@:2} 2>&1 | tee test-$1.txt; }
 t gpu           # memory, streams, events
 t mmvq          # weights, few rows
 t mmvq_two
@@ -67,7 +67,7 @@ t layers        # the recurrent layers
 t attention
 t far_blocks
 t sampler
-t experts       # a mixture's experts, few rows
+t experts --skip waited --skip claimed --skip in_ram   # a mixture's experts, few rows
 t expert_rows   # and many
 t q4            # Qwen4's mixers and its choice of blocks
 t dflash
@@ -77,6 +77,10 @@ t tower         # images
 
 Three tests of `gpu` (`a_region_...` and `the_room_of_a_device_...`) count the VRAM this process holds,
 by the amdgpu driver's files. A failure there is about `--vram`, not about the kernels.
+
+The four tests left out of `experts` have a kernel wait for what the host sends while it runs. The
+server does not do that on AMD's cards, and nobody knows whether it works there. Run them last, and
+alone: `t experts waited claimed in_ram`. They may hang for minutes.
 
 ### 3. The same without the matrix cores
 

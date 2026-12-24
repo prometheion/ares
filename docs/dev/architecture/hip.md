@@ -242,5 +242,16 @@ kernel over the device layout, whole models, and all of RDNA 2. What the emulato
 instructions; it has no caches, no waves that race, no clock. Nothing here says anything of speed.
 
 **The host side** ran against a library with HIP's functions that copies in RAM and runs no kernel:
-the choice of the backend, `--list-devices`, loads on one card and in both splits of a dense model,
-`--vram`, the self-check.
+the choice of the backend, `--list-devices`, `--vram`, the self-check. A second such library knew
+the kernels of the AMD machine code and held every launch to them: that the kernel is there, how many
+arguments it takes, that each pointer lies in memory the engine has, the threads and the shared
+memory. On it the server ran whole requests, a load, a prompt of thousands of tokens, a reply, a second
+turn from the prompt cache, probabilities and the unload:
+
+| Model | Cards |
+| --- | --- |
+| a made-up dense `qwen35` | one; two, split by tensor and by layers |
+| Qwen4-35B-A3B IQ3_XXS with its MTP block and most experts on the drive | one; two, split by layers |
+
+217 kernels were launched, and every launch fitted. No launched kernel waits for another card. What
+the answers said means nothing, since nothing was computed.
