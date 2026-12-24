@@ -430,6 +430,13 @@ pub trait Event<B: Gpu>: Send + Sync + std::fmt::Debug + Sized {
     /// An event that also takes the time it is reached.
     fn timed(device: &B::Device) -> Result<Self>;
     fn record(&self, stream: &B::Stream) -> Result<()>;
+    /// [`Event::record`] that does not submit the work before it on its own, for the start of a
+    /// timed run: Vulkan sends the run in the same submission (`ares_vulkan::Event::mark`), so
+    /// that the time holds no wait for the host. CUDA sends every launch as it is enqueued: a
+    /// record like any other.
+    fn mark(&self, stream: &B::Stream) -> Result<()> {
+        self.record(stream)
+    }
     /// [`Event::record`] on a stream that may be recording a CUDA graph: the graph records the
     /// event each time it runs, so that the host and other streams can wait for that point of
     /// it (`ares_cuda::Event::record_in_graph`). Elsewhere a record like any other.

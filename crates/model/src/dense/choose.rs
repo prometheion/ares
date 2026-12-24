@@ -44,10 +44,11 @@
 //! shapes are timed in passes, each over all of them, until the two fastest times of each at the
 //! rows of a decode step agree within [`AGREE_WITHIN`], in [`MOST_PASSES`] at most. (The rows of
 //! a prompt group take three times as long and only choose between assignments that differ by
-//! much more than the noise: the first pass times them.) And a timed run starts behind launches
-//! of the same product that do not count, so that the device is still busy with those while the
-//! host records and submits the run: on Vulkan the start's stamp goes out in a submission of its
-//! own, and the time the device then waited for the host counted as the kernels'.
+//! much more than the noise: the first pass times them.) And no time holds the device's wait for
+//! the host: a run, its two stamps and a few launches ahead that do not count go to the device
+//! as one piece of work (`Event::mark`: on Vulkan one submission). A start that Vulkan submits
+//! on its own is passed while the host still records and submits the run, which added a few
+//! microseconds a launch to the shortest products, in some loads and not in others.
 //!
 //! **Matrices that read the same input** are decided together, because they
 //! share its preparation: the file's layout reads 8-bit activations at a few
@@ -410,7 +411,7 @@ impl<B: Gpu> Probe<B> {
         for _ in 0..burst.div_ceil(LEAD_PART) {
             launches(self)?;
         }
-        self.start.record(&self.stream)?;
+        self.start.mark(&self.stream)?;
         for _ in 0..burst {
             launches(self)?;
         }

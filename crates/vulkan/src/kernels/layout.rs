@@ -766,10 +766,10 @@ impl Kernels {
         }
         let (start, end) = (Event::timed(device)?, Event::timed(device)?);
         let timed = |launch: &dyn Fn() -> Result<()>| -> Result<f32> {
-            // One launch ahead that does not count: the start's stamp is submitted on its own,
-            // and the device must not wait for the host behind it.
+            // One launch ahead that does not count, for the caches; the run follows it in the same
+            // submission, so that its time holds no wait for the host.
             launch()?;
-            start.record(&stream)?;
+            start.mark(&stream)?;
             for _ in 0..BURST {
                 launch()?;
             }
