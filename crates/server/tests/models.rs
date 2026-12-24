@@ -408,6 +408,50 @@ async fn requests_for_a_model_that_is_loading_wait_for_the_one_load() {
     assert_eq!(w.machine.log(), ["load a"], "one load serves all three");
 }
 
+/// A server of one model answers while it loads it: 503 with llama-server's words and how far it is,
+/// so that whoever waits for the 200 of `/health` waits on, and a request that runs the model waits
+/// for the load. Once it was loaded the routes answer as ever, also when it is unloaded.
+#[tokio::test]
+async fn a_server_that_loads_its_one_model_says_so() {
+    let w = world("[a]\nmodel = /a.gguf\ncontext = 4\nload-on-startup = true\n", &[10]);
+    let weights = w.machine.latch("a");
+    let config = Config { tells_the_load: true, ..Config::default() };
+    let app = router_over(w.models.clone(), config);
+    for path in ["/health", "/v1/models", "/props", "/metrics", "/slots"] {
+        let response = get(&app, path).await;
+        assert_eq!(response.headers()["retry-after"], "5", "{path}");
+        let (status, answer) = json(response).await;
+        assert_eq!(status, 503, "{path}: {answer}");
+        let error = &answer["error"];
+        assert!(error["message"].as_str().unwrap().starts_with("Loading model: "), "{answer}");
+        assert_eq!((&error["type"], &error["code"]), (&"unavailable_error".into(), &503.into()));
+        assert_eq!(answer["load"]["phase"], "planning", "{answer}");
+        assert!(answer["load"]["doing"].is_string() && answer["load"]["elapsed_seconds"].is_u64());
+        assert!(answer["load"].get("first_start").is_none(), "{answer}");
+    }
+    // Its own answer comes after the load.
+    let chat = r#"{"model": "a", "messages": [{"role": "user", "content": "hi"}]}"#;
+    let asked = tokio::spawn({
+        let app = app.clone();
+        async move { json(post(&app, "/v1/chat/completions", chat).await).await }
+    });
+    w.until_logged("load a").await;
+    assert!(!asked.is_finished());
+    weights.open();
+    let (status, answer) = asked.await.unwrap();
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(get(&app, "/health").await.status(), 200);
+    assert_eq!(get(&app, "/v1/models").await.status(), 200);
+    w.models.ask_unload("a").unwrap();
+    w.until("a", "unloaded").await;
+    assert_eq!(get(&app, "/health").await.status(), 200, "the server is there");
+
+    // A server of several models, which loads them as they are named, is ready from the start.
+    let several = world(THREE, &[10, 10]);
+    let app = router_over(several.models.clone(), Config::default());
+    assert_eq!(get(&app, "/health").await.status(), 200);
+}
+
 #[tokio::test]
 async fn a_request_that_goes_away_while_it_waits_leaves_no_load_behind_it() {
     let w = world(THREE, &[10, 10]);
@@ -1067,6 +1111,24 @@ async fn while_a_model_is_fetched_the_others_are_loaded_used_and_unloaded() {
     w.until("a", "unloaded").await;
     drop(w.models.acquire("a").await.unwrap());
     assert_eq!(w.machine.log()[6..], ["unload a", "load a"]);
+}
+
+/// The account of a fetch ends with it: the load it was for may never come, and one that does has a
+/// time of its own.
+#[tokio::test]
+async fn a_fetch_nobody_waits_for_any_more_leaves_no_load_open() {
+    // The accounts are the process's, so the model has a name of this test alone.
+    let account = || ares_server::progress::of("only-fetched");
+    let w = world("[only-fetched]\nmodel = /a.gguf\ncontext = 4\n", &[10]);
+    let there = w.machine.absent("only-fetched", Ok(()));
+    let gone = w.request("only-fetched");
+    w.until_logged("fetch only-fetched with None").await;
+    assert!(account().is_some());
+    gone.abort();
+    let _ = gone.await;
+    there.open();
+    eventually("the account to be closed", || account().is_none()).await;
+    assert!(!w.machine.log().iter().any(|line| line == "load only-fetched"));
 }
 
 #[tokio::test]

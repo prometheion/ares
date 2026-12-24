@@ -8,6 +8,7 @@
 //! was the right state.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use ares_runtime::{RuntimeConfig, SsdConfig, SsdGate, SsdLog, SyntheticConfig, SyntheticModel};
@@ -599,15 +600,13 @@ fn with_one_place_a_turn_that_keeps_the_reply_resumes_at_its_end() {
 fn a_short_text_s_checkpoint_is_written_once_the_next_turn_makes_the_text_long() {
     let dir = TempDir::new("short-anchor");
     let model = model(1, |_| {});
-    // A drive whose least text is 200 cells: the first turn's anchor (at 128 of 150) is not worth
-    // writing until the second turn makes the text long (#90: the first turn of an agent's
+    // A drive whose least text is 200 cells: the first turn's checkpoint at 96 of 150, the last one
+    // a spacing before its end, is not worth writing until the second turn makes the text long (#90: the first turn of an agent's
     // conversation is shorter than the drive's least text). The floor's two places (#198) keep it
     // while the second turn, which resumed from it, is the newest; the third turn, another text,
-    // takes the floor, and the anchor leaves its place for the drive. The turn that parts inside
-    // the first reply gets it back from the buffer it was written from, without a read: it left
-    // last, after the second turn's checkpoints, which the writer may hold back while prompts are
-    // computed (`Cache::hold_writes`). Until 2026-12-07 the writer wrote a checkpoint that came as
-    // the hold ended ahead of those it held, and now and then the anchor was read from the drive.
+    // takes the floor, and the checkpoint leaves its place for the drive. The turn that parts inside
+    // the first reply gets it back, from the buffer it was written from or from the drive: it
+    // leaves before the second turn's own anchor (#491), whose write may take the buffer.
     let at = SsdConfig { min_cells: 200, ..store(&dir.0) };
     let e = engine(&model, config(256, 1, Some(at)));
     let first = text_of(100, 150);
@@ -621,10 +620,10 @@ fn a_short_text_s_checkpoint_is_written_once_the_next_turn_makes_the_text_long()
     let other = format!("{first}{}", text_of(103, 40));
     let c = e.ask(&other, 8);
     assert_eq!(c.run.text, fresh(&other, 8));
-    assert_eq!(c.report.replayed_rows, 22, "{:?}", c.report);
+    assert_eq!(c.report.replayed_rows, 150 - 96, "{:?}", c.report);
     let back = e.snapshot().counters.ssd;
-    let came = (back.states_kept - s.counters.ssd.states_kept, back.states_read);
-    assert_eq!(came, (1, s.counters.ssd.states_read), "from its buffer, not the drive: {back:?}");
+    let came = |c: &SsdCounters| c.states_kept + c.states_read;
+    assert_eq!(came(&back), came(&s.counters.ssd) + 1, "it came back once: {back:?}");
     e.consistent();
 
     // Short conversations alone write nothing, as before #90: until review 2
@@ -751,5 +750,50 @@ fn requests_that_share_a_run_from_ssd_wait_for_it_together() {
     assert_eq!(s.counters.ssd.imports, 1, "one run serves all four: {s}");
     // 38 pages and the tail of the request's end (608).
     assert_eq!(s.counters.ssd.pages_read, 39, "{s}");
+    e.consistent();
+}
+
+/// A run that comes back from the drive for a request that waits held its pages of the pool, and
+/// the request that ran, which found no other, was ended in the middle of its reply as one that
+/// fills the pool alone (found by `histories`, seed 780).
+#[test]
+fn a_run_from_the_drive_gives_way_to_the_request_that_runs() {
+    let dir = TempDir::new("gives_way");
+    let model = model(7, |_| {});
+    // 41 pages of the pool's 64.
+    let long = text_of(1, 640);
+    let e = engine(&model, config(64, 8, Some(store(&dir.0))));
+    let first = e.ask(&long, 10);
+    drop(e);
+
+    // The drive reads 24 pages of the run, and the others once the running request has ended.
+    let (reads, ended) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+    let gate = {
+        let ended = ended.clone();
+        SsdGate(Arc::new(move || {
+            let late = reads.fetch_add(1, Ordering::SeqCst) >= 24;
+            while late && !ended.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }))
+    };
+    let ssd = SsdConfig { before_read: Some(gate), ..store(&dir.0) };
+    // Steps slow enough for the drive to come between them.
+    let e = engine_with(&model, config(64, 8, Some(ssd)), |host| {
+        host.with_observer(|_| std::thread::sleep(Duration::from_micros(200)))
+    });
+    // 13 pages, and 45 with its reply.
+    let runs = text_of(2, 200);
+    let running = start(&e.rt, request(&runs, Some(520))).expect("accepted");
+    wait_until("the other request runs", &e.rt, |all| !all.is_empty());
+    let second = format!("{long}{}{}", first.run.text, text_of(3, 30));
+    let waits = start(&e.rt, request(&second, Some(10))).expect("accepted");
+    let running = running.finish();
+    ended.store(true, Ordering::SeqCst);
+    assert_eq!(running.text, fresh(&runs, 520));
+    assert_eq!(waits.finish().text, fresh(&second, 10));
+    let s = e.snapshot();
+    assert_eq!(s.counters.requests_exhausted, 0, "{s}");
+    assert!(s.counters.ssd.imports_cut > 0, "the run had room beside the reply: {s}");
     e.consistent();
 }

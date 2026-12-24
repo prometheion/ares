@@ -282,3 +282,94 @@ hangs on main after the weighing line and passed in 1.14 s on the branch; the ex
 test passed in 0.67 s and `ares-runtime --test gpu` passed all 13 tests in 14.5 s. The host tests
 for #357 and #260 fail before their fixes: the paused probe test reports the overrun notes, and
 without `adopt` the page depth is 1 instead of 3 and the checkpoint saves 0 rows instead of 4.
+
+## Which checkpoints the prompt cache keeps: made-up histories, 2026-12-23 (#491)
+
+`crates/runtime/tests/cache/histories.rs` on the testing executor (no GPU; pages of 16 cells, a
+checkpoint every 128, contexts of 4096), seeds 0 to 11 999, each played on both ways of reading a
+prompt: main at 8135fbd9 against the branch of #491. Rows replayed, over the plays both builds ended;
+the counts do not depend on the load of the machine, but for when a drive has written and read.
+
+| Kind of history | No drive, floor of two places: main | branch | No drive, more room: main | branch | With a drive: main | branch |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| One conversation, replies sent back whole | 91 201 | 51 369 (-44 %) | 102 917 | 93 326 (-9 %) | 44 984 | 0 (-100 %) |
+| One conversation, replies trimmed or changed | 1 135 507 | 555 226 (-51 %) | 625 803 | 406 930 (-35 %) | 78 343 | 59 655 (-24 %) |
+| Another last message | 726 621 | 402 251 (-45 %) | 417 863 | 302 929 (-28 %) | 83 722 | 83 760 (+0 %) |
+| Conversations that take turns | 2 450 883 | 2 020 094 (-18 %) | 1 270 006 | 950 591 (-25 %) | 85 653 | 74 065 (-14 %) |
+| Conversations side by side | 11 524 569 | 8 058 586 (-30 %) | 5 935 463 | 4 445 521 (-25 %) | 268 642 | 232 153 (-14 %) |
+| One system prompt | 2 738 917 | 2 786 261 (+2 %) | 1 673 962 | 1 473 704 (-12 %) | 119 774 | 131 763 (+10 %) |
+| Cancelled requests | 1 779 552 | 1 563 849 (-12 %) | 1 145 635 | 977 127 (-15 %) | 118 142 | 121 332 (+3 %) |
+| All of it | 3 213 983 | 2 458 120 (-24 %) | 1 664 659 | 1 343 340 (-19 %) | 138 698 | 144 324 (+4 %) |
+| Sum | 23 661 233 | 17 895 756 (-24 %) | 12 836 308 | 9 993 468 (-22 %) | 937 958 | 844 112 (-10 %) |
+
+- With a drive the branch read 43 867 runs and checkpoints back where main read 83 076 (-47 %), and
+  wrote 345 673 checkpoints where main wrote 373 765 (-8 %). These sums move by a few percent from
+  build to build, as the drive's time does not stand still.
+- 340 of main's 24 000 plays did not end within 6 s or ended a reply too soon, all with a drive; none
+  of the branch's.
+- The weights were chosen on seeds 0 to 3999. On 4000 to 11 999 alone the sums are -24 %, -22 % and
+  -11 %.
+
+What a checkpoint is worth was tried in other ways on seeds 0 to 1999 (rows replayed against main: no
+drive at the floor / no drive with more room / with a drive):
+
+| | |
+| --- | ---: |
+| the first version: rows and shares only, the anchors of running requests last of all | -18 / -16 / +8 % |
+| the same without the rank of running requests | -19 / -18 / +2 % |
+| times the length of the text | -21 / -19 / +1 % |
+| all remembered conversations alike, divided by (1 + n)², an anchor that has gone hands its part on, the anchor of an agent's turn gives way to its end | -21 / -21 / +1 % |
+| the same, and a waiting request asks the drive eight times in all instead of three times after each start or end of another | -21 / -21 / -13 % |
+| the same, and with nothing else left the last checkpoint of a reply stands for the anchor | -23 / -22 / -13 % |
+
+**An agent's turns** (the same executor and floor, no drive; a system prompt of 300 tokens, up to 12
+turns, 12 seeds a line, a temporary test). Rows replayed a turn, in wide steps that save inside their
+rows / in steps cut at the checkpoints:
+
+| Replies come back | New messages | Replies | main | branch |
+| --- | --- | --- | ---: | ---: |
+| whole | 40 to 200 | 6 to 25 | 16.8 / 10.9 | 13.4 / 11.5 |
+| whole | 4 to 40 | 6 to 60 | 14.9 / 12.9 | 0.0 / 0.1 |
+| whole | 20 to 100 | 30 to 120 | 14.5 / 14.5 | 0.0 / 0.0 |
+| whole | 200 to 800 | 20 to 80 | 12.5 / 12.2 | 33.0 / 31.4 |
+| one in five changed | 40 to 200 | 6 to 25 | 19.6 / 13.0 | 15.4 / 9.5 |
+| one in five changed | 4 to 40 | 6 to 60 | 18.0 / 16.3 | 8.5 / 8.6 |
+| one in five changed | 20 to 100 | 30 to 120 | 28.1 / 28.2 | 21.6 / 23.4 |
+| one in five changed | 200 to 800 | 20 to 80 | 70.3 / 70.4 | 33.4 / 29.3 |
+
+A reply that is sent back whole after a much longer message is replayed (the fourth line), as the
+anchor then spares more than four times as many rows as the state at the end. A share of 2 in place of
+4 for the anchor there replays less after whole replies and more after changed ones.
+
+**Side requests** (the same executor; a conversation of 2000 tokens with replies of 20, and one to three
+requests of 40 to 400 tokens at once between its turns, 1 to 4 slots, room for two to four checkpoints).
+Rows replayed over the five turns after the first: main at most 1007, the first version of #491 10 895
+(the whole text at every turn), now at most 262. Three requests of 400 tokens at once, a fifth of the
+conversation each, still cost it one whole replay (2054 rows). A conversation of 300 to 700 tokens with
+side requests, after one of 3000 that never comes back: main replays all of it at every turn, the branch
+at the first two or three.
+
+**Flash-Next** (IQ2_XS, RTX 4070 and RTX 3060, builds of other branches beside the runs, one run a column,
+the left one before the last two faults below were fixed; seconds to the first token):
+
+| | 20K tokens, `--ram 12G`, no `--cache`, load 33 | 96K tokens and 44K beside it, `--ram 8G`, `--cache`, load 24 | the same, load 18 |
+| --- | ---: | ---: | ---: |
+| cold | 26.7 | 131.9 (the other one 67.8) | 129.4 (64.1) |
+| next turn | 2.4 | 8.6 (19.4) | 7.3 (7.9) |
+| next turn after a title and a summary at once | 0.8 | 7.0 | 9.1 |
+| the same again | 1.1 | 4.2 | 8.9 |
+| the last message changed | 1.2 | 3.5 | 2.8 |
+| the reply sent back in other words | 1.1 | 2.1 | 3.2 |
+| the other conversation again, after all of that | | 75.2: its K and V had gone | 8.7 |
+| the first prompt again | 25.5: replayed, two places | 6.5 | 4.1 |
+
+On the way to these numbers the runs found three faults that the testing executor had not shown. With
+`--ram 8G` and `--cache` they made the second to fourth line 91 to 143 s each:
+
+- the trim kept the partly used page of a conversation's last turn only, and the checkpoint before it
+  went with its page (27 s for the last message changed at 20K, without `--cache`);
+- two checkpoints whose pages waited for the drive held both places;
+- the tier of experts held the room of both places.
+
+Main's cache at #512 did not answer the second turn of the 96K conversation within 548 s in the same
+order of requests (`--ram 12G`, one run, load 13).

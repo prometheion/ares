@@ -1,6 +1,9 @@
 //! The checkpoint places: a new place with room made for it, what goes for
 //! nothing first, the saves, restores and copies of the next record.
 
+use ares_api::LostState;
+
+use super::anchors::{Incoming, Newcomer};
 use super::*;
 
 /// How a free place ranks for a new checkpoint, the least first: whether the
@@ -8,20 +11,28 @@ use super::*;
 /// what it adds, and how long ago it was freed.
 type Rank = (bool, bool, u64, usize);
 
+/// A state from the drive for whoever waits for it.
+const NOBODYS: Newcomer = Newcomer { what: Incoming::Awaited, by: Owner(u64::MAX), at: 0 };
+
 impl Cache {
     /// The place of a new checkpoint, with room made for it, and how many
     /// checkpoints that cost. What goes for nothing makes room first; then,
     /// when the checkpoints are as many as the allowance holds, those of
-    /// pages that left the devices go before those of the index.
-    pub(super) fn new_place(&mut self) -> (Option<u32>, u32) {
+    /// pages that left the devices go before those of the index. `None` when
+    /// all it holds spares more than `new` ([`anchors`]).
+    ///
+    /// [`anchors`]: super::anchors
+    pub(super) fn new_place(&mut self, new: Newcomer) -> (Option<u32>, u32) {
         let mut dropped = 0;
         while self.held() + self.least_adds() > self.allowance()
             && self.give_up_for_a_place(&mut dropped)
         {}
-        let capacity = self.policy_now().capacity();
-        dropped += self.make_room_for_one();
-        // No room for even one checkpoint now: none is taken.
-        if capacity == 0 {
+        // The places a step's saves have been given count: what it saves would
+        // otherwise lie beyond the places the allowance holds, and the next trim
+        // give up more than those (#491).
+        let (room, gone) = self.make_room_for_one(new, self.reserved.len());
+        dropped += gone;
+        if !room {
             return (None, dropped);
         }
         let place = self.free_place(&mut dropped);
@@ -41,7 +52,7 @@ impl Cache {
     pub(super) fn import_place(&mut self) -> (Option<u32>, u32) {
         let mut dropped = 0;
         loop {
-            let (place, more) = self.new_place();
+            let (place, more) = self.new_place(NOBODYS);
             dropped += more;
             if place.is_some() {
                 return (place, dropped);
@@ -57,19 +68,20 @@ impl Cache {
     }
 
     /// Gives checkpoints up until the index and RAM hold one fewer than the
-    /// budget allows, those of pages that left the devices before those of the
-    /// index; returns how many went.
-    pub(super) fn make_room_for_one(&mut self) -> u32 {
-        let capacity = self.policy_now().capacity();
+    /// budget allows, with `reserved` places taken for others beside them,
+    /// those of pages that left the devices before those of the index; whether
+    /// there is room for `new` then, and how many went.
+    fn make_room_for_one(&mut self, new: Newcomer, reserved: usize) -> (bool, u32) {
+        let capacity = self.policy_now().capacity() as u64;
         let in_ram = |cache: &Self| cache.in_ram.as_ref().map_or(0, |ram| ram.checkpoints());
         let mut dropped = 0;
-        while self.index.checkpoints() as u64 + in_ram(self) + 1 > capacity as u64 {
-            if !self.give_up_ram_checkpoint() && !self.give_up_index_checkpoint(false) {
-                break;
+        while self.index.checkpoints() as u64 + in_ram(self) + reserved as u64 + 1 > capacity {
+            if !self.give_up_ram_checkpoint() && !self.give_up_first(For::New(new)) {
+                return (false, dropped);
             }
             dropped += 1;
         }
-        dropped
+        (true, dropped)
     }
 
     /// A place for a checkpoint whose memory the limit of the books holds: a
@@ -239,6 +251,29 @@ impl Cache {
         dropped
     }
 
+    /// What the limit lacks of room for the places of the floor that hold nothing now, the first
+    /// ones: none of them is taken without it ([`Cache::free_place`]). The tier of experts gives
+    /// it ([`Model::make_room_for_places`]).
+    ///
+    /// [`Model::make_room_for_places`]: crate::Model::make_room_for_places
+    pub(crate) fn floor_lacks(&self) -> u64 {
+        let Some(books) = self.books.as_ref().filter(|_| self.recurrent) else { return 0 };
+        let floor = FLOOR_PLACES.min(self.capacity);
+        let used: Vec<u32> = self.places_in_use().collect();
+        let free = (0..floor).filter(|place| !used.contains(place));
+        let free: Vec<u32> = free.take((floor as usize).saturating_sub(used.len())).collect();
+        let room = books.unbooked().saturating_sub(self.pending_locks());
+        books.places_lock(&free).saturating_sub(room)
+    }
+
+    /// Locks the memory of the places the next record saves into, which [`Cache::fit_saves`] found
+    /// room for. `false` when the limit has none after all: the tier of experts and the machine's
+    /// watcher change the books beside the conductor.
+    pub(crate) fn hold_saves(&self) -> bool {
+        let books = self.books.as_ref();
+        books.is_none_or(|books| books.hold_places(&self.pending_places()).is_ok())
+    }
+
     /// What the saves of the next record still lack of the room their places lock once
     /// [`Cache::fit_saves`] has given up all it may, and the slot whose restore reads the place
     /// of such a save. Those saves stay: a follow-up turn resumes from the state its
@@ -284,7 +319,7 @@ impl Cache {
             }
         }
         // The stop writes the index's in an order of its own ([`Cache::drain`]).
-        if self.draining.is_none() && self.give_up_index_checkpoint(true) {
+        if self.draining.is_none() && self.give_up_left_behind() {
             *dropped += 1;
             return true;
         }
@@ -337,55 +372,70 @@ impl Cache {
 
     /// Gives up the checkpoint that goes first of those that hang on pages
     /// in RAM; with a level on SSD the end of a conversation that the drive
-    /// lacks goes last ([`Cache::least_in_ram`]). `false` when there is none.
+    /// lacks goes last ([`Cache::least_in_ram`]), and those whose page is with the
+    /// writer after all others: their place is as good as any. `false` when there is
+    /// none.
+    ///
+    /// Until 2026-12-24 one whose page was with the writer stayed until that was
+    /// written. Behind a slow drive two such held both places of the floor: no
+    /// request could take a checkpoint nor get one back from the drive, and every
+    /// turn of a conversation replayed all of its text (Flash-Next at `--ram 8G`
+    /// with `--cache`, 96 000 rows a turn).
     pub(super) fn give_up_ram_checkpoint(&mut self) -> bool {
-        let first = |cache: &Self| cache.in_ram.as_ref().and_then(RamLevel::first_checkpoint);
-        let Some(hash) = self.least_in_ram().or_else(|| first(self)) else { return false };
+        let ready = |cache: &Self| cache.in_ram.as_ref().and_then(RamLevel::first_checkpoint);
+        let away = |cache: &Self| {
+            let held = cache.in_ram.as_ref()?.checkpoints_in_order();
+            held.first().map(|(_, hash)| *hash)
+        };
+        let first = self.least_in_ram().or_else(|| ready(self)).or_else(|| away(self));
+        let Some(hash) = first else { return false };
         self.ram_give_up(Item::Checkpoint, hash) > 0
     }
 
-    /// Gives up the checkpoint of the index that its ranking drops first, or,
-    /// with `left_behind`, only one that later requests have left behind. It
-    /// goes to the drive when it is due there ([`Cache::index_state_out`]).
-    /// The checkpoint the newest request resumed from goes last: it is one of
-    /// the two the floor keeps ([`super::FLOOR_PLACES`]), and the save that asks
-    /// for room becomes the newest. `false` when there is none.
-    pub(super) fn give_up_index_checkpoint(&mut self, left_behind: bool) -> bool {
-        self.give_up_ranked(left_behind, false)
+    /// Gives up a checkpoint of the index that later requests have left behind
+    /// and no conversation goes on from. `false` when there is none.
+    pub(super) fn give_up_left_behind(&mut self) -> bool {
+        self.give_up_first(For::Free)
     }
 
-    /// [`Cache::give_up_index_checkpoint`] when the memory goes down to the floor
-    /// ([`Cache::trim`], [`Cache::give_way`]): the checkpoint used last (the deepest
-    /// of those) and the one the newest request resumed from go last, whatever the
-    /// ranking says. The floor's places are there so that a conversation goes on
-    /// from its last checkpoint and another turn of the same history from where
-    /// that one began (#198), and the ranking, which keeps roots longest, would
-    /// keep a long prompt's root and give up its anchor: the same prompt sent again
-    /// then replayed all the cache held.
-    pub(super) fn give_up_toward_floor(&mut self) -> bool {
-        self.give_up_ranked(false, true)
+    /// Gives up a checkpoint of the index as the memory goes down to the floor
+    /// ([`Cache::trim`], [`Cache::give_way`]): what a conversation goes on from
+    /// goes last, the anchor of the one used last after all others. The floor's
+    /// places are there so that a conversation goes on from its last prompt's end
+    /// and another turn of the same history from where that one began (#198), and
+    /// the ranking, which keeps roots longest, would keep a long prompt's root and
+    /// give up its anchor: the same prompt sent again then replayed all the cache
+    /// held.
+    ///
+    /// The floor is as many checkpoints as it has places, wherever they lie. A
+    /// cache that had room for more has them in other places than the first two,
+    /// and those can hold a little more memory than the floor counts: on a card
+    /// that keeps 64 bytes of a sequence's state (a worker of a mixture) many
+    /// places share a chunk, which the first two do not lie in. `false` for two
+    /// such checkpoints whose memory is over the floor's by less than `over`.
+    /// Until #491 one of them went for 9 984 bytes, at every trim, and the end
+    /// state stayed: 99 328 rows replayed on Flash-Next over two cards.
+    pub(super) fn give_up_toward_floor(&mut self, over: u64, why: For) -> bool {
+        let in_ram = self.in_ram.as_ref().map_or(0, RamLevel::checkpoints);
+        let few = self.index.checkpoints() as u64 + in_ram <= u64::from(super::FLOOR_PLACES);
+        if few && self.places_held() < self.place_floor + over {
+            return false;
+        }
+        self.give_up_first(why)
     }
 
-    fn give_up_ranked(&mut self, left_behind: bool, keep_newest: bool) -> bool {
-        if self.index.checkpoints() == 0 {
-            return false;
-        }
-        let ranks = self.index.checkpoint_ranks(&self.policy);
-        let newest = (ranks.iter().max_by_key(|rank| (rank.last_used, rank.position)))
-            .filter(|_| keep_newest)
-            .map(|rank| rank.hash);
-        let resumed = self.floor_resumed();
-        let kept = |rank: &&CheckpointRank| Some(rank.hash) == newest || Some(rank.hash) == resumed;
-        let Some(first) = (ranks.iter().find(|rank| !kept(rank)))
-            .or_else(|| ranks.iter().find(|rank| Some(rank.hash) != newest))
-            .or(ranks.first())
-        else {
-            return false;
-        };
-        let first = *first;
-        if left_behind && !first.aged {
-            return false;
-        }
+    /// Gives up the checkpoint of the index that goes first ([`super::anchors`]).
+    /// It goes to the drive when it is due there ([`Cache::index_state_out`]).
+    /// `false` when none may go.
+    pub(super) fn give_up_first(&mut self, why: For) -> bool {
+        let Some(first) = self.next_to_go(why) else { return false };
+        self.lose(
+            first.hash,
+            match why {
+                For::Floor | For::Trim => LostState::MemoryTaken,
+                For::New(..) | For::Free => LostState::NewerTaken,
+            },
+        );
         let out = self.index_state_out(first.checkpoint.0 as u32, first.hash);
         let Ok(Some(id)) = self.index.set_checkpoint(first.hash, None) else { return false };
         self.give_up(id.0 as u32, out);
@@ -594,17 +644,26 @@ impl Cache {
     /// found none for the anchor inside its rows until 2026-11-29: the same
     /// turn of an agent asked again replayed every row from the turn before's
     /// end (#90, 6135 rows of 6833). Without a drive the place stays the end
-    /// state's, as before: an anchor in the one place keeps the request's end
-    /// state out ([`Cache::save_end`]) with nowhere to keep it, and the
+    /// state's, as before: an anchor in the one place can keep the request's
+    /// end state out ([`Cache::save_end`]) with nowhere to keep it, and the
     /// agent's next turn, which sends the reply back whole after a tool call,
     /// replays the reply from the anchor (measured once on the test machine:
-    /// 234 rows, 10.2 s to the first token, against 180 rows and 5.4 s).
-    pub(crate) fn reserve(&mut self) -> (Option<u32>, u32) {
+    /// 234 rows, 10.2 s to the first token, against 180 rows and 5.4 s). With
+    /// the floor's two places the anchor has its own.
+    pub(crate) fn reserve(
+        &mut self,
+        incoming: Incoming,
+        owner: Owner,
+        at: u64,
+    ) -> (Option<u32>, u32) {
         if !self.recurrent || self.capacity == 0 {
             return (None, 0);
         }
-        let (mut place, dropped) = self.new_place();
-        if place.is_none() && self.ssd.is_some() && self.policy_now().capacity() > 0 {
+        let new = Newcomer { what: incoming, by: owner, at };
+        let (mut place, dropped) = self.new_place(new);
+        let read = self.ssd.is_some() || self.policy_now().capacity() >= FLOOR_PLACES as usize;
+        let taken = self.reserved.len();
+        if place.is_none() && read && self.make_room_for_one(new, taken).0 {
             place = self.deferred.pop();
             if let Some(place) = place {
                 self.mark(place, true);
@@ -615,7 +674,7 @@ impl Cache {
     }
 
     /// The checkpoint a step saved inside its rows into `place` (reserved by
-    /// [`Cache::reserve`]) is of the page named `hash`: as [`Cache::save`],
+    /// [`Cache::reserve`]) is of the page named `hash`: as [`Cache::save_as`],
     /// with the copy done already.
     pub(crate) fn attach(
         &mut self,
@@ -623,26 +682,41 @@ impl Cache {
         hash: ChainHash,
         owner: Owner,
         root: bool,
+        incoming: Incoming,
     ) -> Saved {
         self.newest_by(owner);
         self.taken(hash, owner, root);
         self.reserved.retain(|p| *p != place);
         if self.index.checkpoint(hash).is_some() {
-            if root {
-                self.index.mark_root(hash);
-            }
+            self.named(hash, owner, root, incoming);
             self.free(place);
             return Saved::default();
         }
         // The places were taken before the step, when the index did not hold the saves
         // inside it before this one: room is made now, as a save at a step's end makes it,
         // so that a later save pushes an earlier one out as it would after a cut.
-        let dropped = self.make_room_for_one();
-        let taken = self.hang(hash, place, owner, root);
-        if !taken {
-            self.free(place);
+        let new = Newcomer { what: incoming, by: owner, at: self.position(hash) };
+        let (room, dropped) = self.make_room_for_one(new, 0);
+        let taken = room && self.hang(hash, place, owner, root);
+        match taken {
+            true => self.named(hash, owner, root, incoming),
+            false => {
+                self.lose(hash, LostState::NoPlace);
+                self.free(place);
+            }
         }
         Saved { taken, dropped }
+    }
+
+    /// The index has the checkpoint `incoming` at `hash`: it is marked as what
+    /// it is, also where another text left it there.
+    fn named(&mut self, hash: ChainHash, owner: Owner, root: bool, incoming: Incoming) {
+        if root {
+            self.index.mark_root(hash);
+        }
+        if incoming == Incoming::Anchor {
+            self.anchored(owner, hash);
+        }
     }
 
     /// A place reserved for a save inside a step that holds nothing after all.
@@ -654,8 +728,16 @@ impl Cache {
     /// Takes a checkpoint of the state in `slot`, which is at the end of the
     /// page named `hash` or of the tail so named, unless the index has one
     /// there already. With `root`, it is at the end of a system prompt or a
-    /// tool list, and kept longest. The copy runs with the next record.
-    pub(crate) fn save(&mut self, slot: u32, hash: ChainHash, owner: Owner, root: bool) -> Saved {
+    /// tool list, and kept longest; `incoming` says what it pushes out
+    /// ([`super::anchors`]). The copy runs with the next record.
+    pub(crate) fn save_as(
+        &mut self,
+        slot: u32,
+        hash: ChainHash,
+        owner: Owner,
+        root: bool,
+        incoming: Incoming,
+    ) -> Saved {
         self.newest_by(owner);
         if !self.recurrent || self.capacity == 0 {
             return Saved::default();
@@ -663,16 +745,19 @@ impl Cache {
         self.taken(hash, owner, root);
         if self.index.checkpoint(hash).is_some() {
             // A root of this prompt that another text keeps as a plain one.
-            if root {
-                self.index.mark_root(hash);
-            }
+            self.named(hash, owner, root, incoming);
             return Saved::default();
         }
-        let (place, dropped) = self.new_place();
-        let Some(place) = place else { return Saved { taken: false, dropped } };
+        let new = Newcomer { what: incoming, by: owner, at: self.position(hash) };
+        let (place, dropped) = self.new_place(new);
+        let Some(place) = place else {
+            self.lose(hash, LostState::NoPlace);
+            return Saved { taken: false, dropped };
+        };
         let taken = self.hang(hash, place, owner, root);
         match taken {
             true => {
+                self.named(hash, owner, root, incoming);
                 self.saves.push(StateCopy { kind: StateCopyKind::Save, slot, place });
                 self.save_owners.insert(place, owner);
             }
@@ -720,44 +805,30 @@ impl Cache {
     }
 
     /// Takes the checkpoint of a request's live state at its end, as
-    /// [`Cache::save`], unless the budget holds one checkpoint besides the
-    /// roots and that is a fresh one of the same request (its anchor). The
-    /// end state lies less than a page and the reply's rows after the anchor,
-    /// and the next turn of a conversation often parts from it inside the
-    /// reply: Claude Code sends back a call of its Edit tool with an argument
-    /// the model never wrote, Qwen's templates leave out the thinking of an
-    /// answer once a new question follows, and a client asks the same prompt
-    /// again. With the end state in the one place such a turn replays every
-    /// row it shares after the roots; with the anchor, the reply's rows.
+    /// [`Cache::save_as`]: in the place of the one that is likely to spare less
+    /// ([`super::anchors`]). The end state lies less than a page and the
+    /// reply's rows after the request's anchor, and the next turn of a
+    /// conversation often parts from it inside the reply: Claude Code sends
+    /// back a call of its Edit tool with an argument the model never wrote,
+    /// Qwen's templates leave out the thinking of an answer once a new question
+    /// follows, and a client asks the same prompt again. With the end state in
+    /// the one place such a turn replays every row it shares after the roots;
+    /// with the anchor, the reply's rows. So where there is one place besides
+    /// the roots' the anchor keeps it, unless the reply is long beside what the
+    /// anchor spares.
     ///
-    /// The roots count: they go after every other checkpoint, so once they
-    /// hold all places but one, the conversations have that one place, as
-    /// with a budget of one.
-    ///
-    /// With a level on SSD the end state takes the place all the same from an
-    /// anchor at a page boundary (Flash-Next's, and a prompt's whose last
-    /// message ends where a step does not) that the drive has: it was written
-    /// ahead while the reply was computed ([`Cache::write_anchor_ahead`]) and
-    /// comes back alone for a turn that parts inside the reply
-    /// ([`Cache::want_state`]), and a turn that keeps the reply, as an agent's
-    /// next turn after a tool call does, resumes at the end. Until 2026-11-29
-    /// the end state stayed out there too: once the anchor of the agent's
-    /// second turn was taken (#90), the third turn replayed the 245 rows of the
-    /// second's reply and its last page. For a few hours it took the place
-    /// from an anchor that went to the drive only as it left: a chat's next
-    /// question, which comes at once, looked before the write was done and
-    /// replayed every row from the root (review 1 of #90: 6272 rows, 26 to
-    /// 35 s to the first token against main's 7 to 12).
+    /// With a level on SSD the end state takes the place all the same: the
+    /// anchor was written ahead while the reply was computed
+    /// ([`Cache::write_anchor_ahead`]) and comes back alone for a turn that
+    /// parts inside the reply ([`Cache::want_state`]), and a turn that keeps
+    /// the reply, as an agent's next turn after a tool call does, resumes at
+    /// the end. Until 2026-11-29 the end state stayed out there too: once the
+    /// anchor of the agent's second turn was taken (#90), the third turn
+    /// replayed the 245 rows of the second's reply and its last page.
     pub(crate) fn save_end(&mut self, slot: u32, hash: ChainHash, owner: Owner) -> Saved {
         self.own_anchor(owner);
-        if let Some(only) = self.anchor()
-            && only.by == Some(owner)
-            && !only.aged
-            && !self.ssd.as_ref().is_some_and(|ssd| ssd.stored(Kind::State, only.hash))
-        {
-            return Saved::default();
-        }
-        let saved = self.save(slot, hash, owner, false);
+        let incoming = self.incoming_end(owner, hash);
+        let saved = self.save_as(slot, hash, owner, false, incoming);
         if saved.taken {
             self.taken_at_end(hash);
             let index = &self.index;
@@ -818,7 +889,7 @@ impl Cache {
 
     /// The newest checkpoint is `owner`'s: the one another request resumed from is no longer the
     /// floor's.
-    fn newest_by(&mut self, owner: Owner) {
+    pub(super) fn newest_by(&mut self, owner: Owner) {
         if self.resumed.is_some_and(|(by, _)| by != owner) {
             self.resumed = None;
         }
@@ -827,7 +898,7 @@ impl Cache {
     /// The checkpoint the newest request resumed from, which the cache keeps beside the newest
     /// where its budget holds the places of the floor ([`super::FLOOR_PLACES`]); `None` where it
     /// holds fewer (a budget of one place), which the newest checkpoint takes.
-    fn floor_resumed(&self) -> Option<ChainHash> {
+    pub(super) fn floor_resumed(&self) -> Option<ChainHash> {
         let places = self.policy_now().capacity();
         self.resumed.filter(|_| places >= super::FLOOR_PLACES as usize).map(|(_, hash)| hash)
     }
@@ -840,6 +911,7 @@ impl Cache {
         if let Some(hash) = self.placed.get(&place).copied() {
             self.resumed = Some((owner, hash));
             self.taken_up(hash, owner);
+            self.anchored_at_start(owner, hash);
         }
         self.restores.push(StateCopy { kind: StateCopyKind::Restore, slot, place });
     }

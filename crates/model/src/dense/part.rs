@@ -39,6 +39,7 @@ use crate::dense::{DraftBlock, Tensors};
 mod block;
 mod dflash;
 mod graph;
+mod handover;
 mod index;
 #[path = "mtp.rs"]
 mod mtp;
@@ -69,6 +70,7 @@ use crate::blocks::step;
 
 pub use crate::blocks::slots::CopyTimes;
 pub use block::{block_input_bytes, block_rows};
+pub(crate) use handover::{parcel_rows, taps_bytes, taps_crossing};
 pub use mtp::{MtpBytes, MtpChain, MtpStep, MtpTimes};
 pub use resume::{checkpoint_bytes, state_slot_bytes};
 pub(crate) use resume::{declared, rings_alone};
@@ -148,13 +150,14 @@ pub struct Options {
     /// [`crate::qwen35::MTP_ARCHITECTURE`]), in place of the model file's.
     pub mtp_file: Option<Arc<ares_gguf::Gguf>>,
     /// A DFlash drafter from a file of its own: it drafts when windows may
-    /// carry drafts, on the device that embeds (not under a layer split).
+    /// carry drafts, on the device with the first rows of the output head (the last one of a
+    /// layer split, which gets the taps of the others' layers, `part/handover.rs`).
     pub dflash: Option<Arc<crate::dflash::File>>,
     /// Whether the drafters offer best-first draft trees and the model
     /// verifies them. False offers chains only, for alternating measurements;
     /// tree-only memory is then not allocated.
     pub trees: bool,
-    /// Under a layer split, the rows a device hands to the next at a time: a
+    /// Under a layer split, the most rows a device hands to the next at a time: a
     /// step of at least twice as many certain rows is cut into groups of this
     /// size, and the devices work on different groups of the step at once.
     /// Under a tensor split, a step of more certain rows than this is cut
@@ -530,6 +533,11 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     /// A DFlash drafter from a file of its own, on the device of the draft
     /// plan.
     dflash: crate::pipeline::dflash::Hooks<B>,
+    /// The taps of a drafter on the last device of a layer split that devices before it give
+    /// (`part/handover.rs`).
+    taps: Option<handover::Taps<B>>,
+    /// The token embedding table on the host, where the drafter decodes the row of a token.
+    dflash_table: Option<Arc<HostTable>>,
     /// The blocks of steps of few rows, recorded as CUDA graphs in pieces (by the piece's
     /// first block), and whether steps use them.
     graphs: StepGraphs<usize>,
@@ -974,6 +982,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         // needs it alone: to stage the step's rows when it embeds, or the
         // rows of the tokens the MTP block reads that it does not keep.
         let needs_table = w.embedding.is_some_and(|e| e.stages());
+        let given = table.clone();
         let table = match (table, needs_table, &w.embedding) {
             (Some(table), true, _) => Some(table),
             (None, true, Some(e)) => {
@@ -983,6 +992,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             }
             _ => None,
         };
+        let host_table = given.or_else(|| table.clone());
         let embed = match (&w.embedding, &table) {
             (Some(e), Some(table)) if e.embeds => {
                 Some(Stage::new(&device.host(), table.clone(), opts.max_rows)?)
@@ -1047,7 +1057,18 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         };
         let dflash =
             dflash::open(c, weights, placement, opts, index, device, kernels, ledger, max_slots)?;
+        // The drafter's device decodes the rows of the tokens a pass begins with on the host.
+        let dflash_table = match (&dflash, host_table) {
+            (None, _) => None,
+            (Some(_), Some(table)) => Some(table),
+            (Some(_), None) => {
+                let m = &weights.embedding;
+                let (host, shape) = (device.host(), super::load::table_shape(m));
+                Some(Arc::new(HostTable::pinned(&host, shape, |bytes| read_matrix(m, bytes))?))
+            }
+        };
         let streams = streams_of(c, &w, dflash.is_some(), device)?;
+        let taps = handover::Taps::open(placement, opts, index, c.n_embd as u32, device, ledger)?;
         let dense_limit = c.layers.iter().find_map(|kind| match kind {
             super::LayerKind::Attention { indexer: Some(ix) } => Some(ix.dense_limit() as u32),
             _ => None,
@@ -1174,6 +1195,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             mtp,
             inbound: None,
             dflash: crate::pipeline::dflash::Hooks::new(dflash),
+            taps,
+            dflash_table,
             graphs: StepGraphs::default(),
             // The pending write and the residual's buffer of several streams are the host's
             // state between the halves, which a recorded step would not move.
@@ -1938,17 +1961,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
 
     /// Takes the rows of the step (or group) from the device before.
     fn enqueue_receive(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
-        let exchange =
-            env.exchange.ok_or_else(|| invalid("a layer split needs the paths between devices"))?;
-        // A residual of several streams arrives whole, with the write of the device before's
-        // last half taken in.
-        let width = self.residual_width();
-        let bytes = env.dims.n_rows as usize * width as usize * 4;
-        let received = exchange.receive()?;
-        // SAFETY: the parcel holds the rows and `x` has room for them; the
-        // copy is ordered after the parcel's arrival by the stream.
-        unsafe { env.stream.copy(self.rows(self.s.x, width), received, bytes)? };
-        exchange.release()?;
+        self.receive_residual(env)?;
         self.streams_received();
         self.mark(env.stream, Phase::Exchange)
     }
@@ -1957,14 +1970,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// layer split.
     fn enqueue_handover(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         if self.split == Split::Layer && self.index + 1 < self.n_devices {
-            let exchange = env
-                .exchange
-                .ok_or_else(|| invalid("a layer split needs the paths between devices"))?;
             let (residual, width) = match self.streams.is_some() {
                 true => (self.streams_hand_over(env)?, self.residual_width()),
                 false => (self.rows(self.s.x, self.d), self.d),
             };
-            exchange.send(residual, env.dims.n_rows * width)?;
+            self.send_residual(env, residual, width)?;
             self.mark(env.stream, Phase::Exchange)?;
         }
         Ok(())

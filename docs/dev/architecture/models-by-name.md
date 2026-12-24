@@ -172,8 +172,8 @@ drafter is the model file's block, a file the operator named, or the model's **o
 - **Default.** Without `--drafters` a model may draft with every drafter it has (`wanted`): the MTP
   block where the table says so (`Named::mtp_by_default`, false for Muse Glimmer, which has none), or
   for a file of a model the table does not know where the file carries one; and the official DFlash
-  drafter (`Named::dflash`), but under a layer split. Which of them draft is measured at the first
-  load with a setup ([Chosen by measurement](#chosen-by-measurement)). `Named::dflash` is empty where
+  drafter (`Named::dflash`), but for a mixture under a layer split. Which of them draft is
+  measured at the first load with a setup ([Chosen by measurement](#chosen-by-measurement)). `Named::dflash` is empty where
   the drafter's makers state no licence (the 35B's), so such a drafter is never fetched.
   `tools/hub-table.py` refuses `mtp_by_default` where the family's quant at the table's revision
   carries another block than `Named::mtp`.
@@ -361,8 +361,7 @@ chosen of are loaded together, so one load tells of both; where they do not fit 
   load; the drafter that loads then removes it. One kept in this process counts as tried.
   Deleting a `.held` file tries again at once.
 - **What a load left out is said.** `Loaded::drafting` lists the drafters the model drafts with
-  and those left out with why (a dense file's block under a layer split, which the load takes as
-  it is, among the first). `/props` shows them (`drafters`), `/metrics` counts them
+  and those left out with why. `/props` shows them (`drafters`), `/metrics` counts them
   (`ares_drafters_active`, `ares_drafters_left_out` for those `--drafters` names), and every load
   that leaves out a named drafter warns.
 

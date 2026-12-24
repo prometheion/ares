@@ -10,14 +10,18 @@
 //! evicted, kept in RAM, wrote to the drive and read back were the right ones;
 //! and the counters and the per-request reports say how much it computed.
 //!
+//! - [`anchor`]: the checkpoint at a prompt's end on the floor of two places.
+//! - [`histories`]: made-up histories of conversations, by seed.
 //! - [`prefix`]: the index on the devices: pages, tails, checkpoints, replays.
 //! - [`ram`]: the level in RAM, and the books that follow the machine.
 //! - [`ssd`]: the level on SSD, across engines.
 //! - [`ssd_ram`]: the two together, while the machine's memory comes and goes.
 
+mod anchor;
 #[path = "../common/mod.rs"]
 mod common;
 mod decisions;
+mod histories;
 mod prefix;
 mod ram;
 mod ssd;

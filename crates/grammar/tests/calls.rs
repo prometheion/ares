@@ -4,8 +4,8 @@
 mod common;
 
 use ares_api::{Interrupt, Json, Shape, Start, Structure, ToolFormat};
-use ares_grammar::Source;
 use ares_grammar::calls::{CallRule, Callable};
+use ares_grammar::{Error, Source};
 use common::*;
 use serde_json::{Value, json};
 
@@ -159,6 +159,25 @@ fn a_value_follows_the_schema_of_its_argument() {
     // An object, through the reference into the tool's definitions.
     assert!(with("where", r#"{"lat": 50.9}"#));
     assert!(!with("where", r#"{"lat": "north"}"#) && !with("where", r#"{"lon": 1}"#));
+}
+
+/// The schemas of the arguments go through the same screen as a schema of the
+/// request, in both forms a call has.
+#[test]
+fn a_number_the_engine_cannot_hold_is_refused_in_a_tool() {
+    let parameters = schema(json!({
+        "type": "object",
+        "properties": {"id": {"enum": [1_234_567_890_123_456_789_i64]}},
+    }));
+    let tools = [Callable { name: "delete", parameters: Some(&parameters) }];
+    for format in [format(), json_format()] {
+        let rule = CallRule { format: &format, tools: &tools, parallel: false, triggered: false };
+        let error = rule.lark().expect_err("the engine would round the number");
+        assert!(
+            matches!(&error, Error::Schema(m) if m.contains("1234567890123456789")),
+            "{error:?}"
+        );
+    }
 }
 
 #[test]

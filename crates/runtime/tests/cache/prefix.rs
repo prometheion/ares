@@ -967,7 +967,10 @@ fn every_page_a_request_used_is_named_as_freed_once_it_ended() {
 /// `role: text` and a line break, and the reply after `assistant: `. The
 /// parts of a conversation end where the text of a message starts and ends;
 /// the system prompt's and the first message's are the roots.
-fn chat(messages: &[(ares_api::Role, String)], max_tokens: u32) -> ares_api::GenerateRequest {
+pub(super) fn chat(
+    messages: &[(ares_api::Role, String)],
+    max_tokens: u32,
+) -> ares_api::GenerateRequest {
     let mut request = request("", Some(max_tokens));
     request.prompt = ares_api::Prompt::Chat {
         messages: messages
@@ -983,7 +986,7 @@ fn chat(messages: &[(ares_api::Role, String)], max_tokens: u32) -> ares_api::Gen
 
 /// The text the synthetic model renders a conversation as, for a request of
 /// plain text that has the same tokens and no boundaries.
-fn rendered(messages: &[(ares_api::Role, String)]) -> String {
+pub(super) fn rendered(messages: &[(ares_api::Role, String)]) -> String {
     let mut text: String =
         messages.iter().map(|(role, content)| format!("{}: {content}\n", role.as_str())).collect();
     text.push_str("assistant: ");
@@ -991,7 +994,11 @@ fn rendered(messages: &[(ares_api::Role, String)]) -> String {
 }
 
 impl Rig {
-    fn ask_chat(&self, messages: &[(ares_api::Role, String)], max_tokens: u32) -> Answer {
+    pub(super) fn ask_chat(
+        &self,
+        messages: &[(ares_api::Role, String)],
+        max_tokens: u32,
+    ) -> Answer {
         let request = chat(messages, max_tokens);
         let id = request.id;
         let run = run_one(&self.rt, request);

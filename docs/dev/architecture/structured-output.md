@@ -216,6 +216,13 @@ text at 415 (`the_grammar_costs_what_the_mask_costs_per_step` in
 ## Errors
 
 - A grammar or schema the engine refuses is a 400 that names the field and the problem.
+- A number of a schema that the engine cannot hold is a 400 that names it, for a schema of the
+  request and for a tool's arguments (`numbers.rs` in `ares-grammar`). The engine reads numbers as
+  doubles, so an integer past 2^53 in `const` or `enum` would be written as another one; it
+  negates integer bounds unchecked, so a `maximum` below the 64-bit integers would overflow the
+  stack and end the server; and it follows every remainder of a `multipleOf` with no limit on its
+  first step, so together they may be at most 2^20 (without the decimal point). A `minimum` at or
+  below the smallest 64-bit integer is moved to the least bound the engine holds, 1024 above it.
 - `grammar` together with `json_schema` or `response_format` is a 400 (llama-server silently takes
   one).
 - If the engine fails mid-reply (it ran out of the fuel it gives a grammar, or the grammar allows

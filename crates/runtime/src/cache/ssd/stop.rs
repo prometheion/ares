@@ -129,7 +129,9 @@ impl Cache {
     /// after its state. Those the drive has already are among them.
     ///
     /// Only as much as the store can hold ([`PageStore::capacity`]): beyond that the store gives up what
-    /// was used longest ago, and that would be what the stop wrote first.
+    /// was used longest ago, and that would be what the stop wrote first. What the segments hold that
+    /// the stop writes on in counts too: without it a plan that just fitted lost the first pages of the
+    /// newest conversation, and the next start found nothing of it.
     fn plan_stop(
         &self,
         states: &[(Rank, ChainHash)],
@@ -144,12 +146,17 @@ impl Cache {
         };
         let waiting = ssd.with_writer(Some(Kind::Page)) as u64 * sizes.page
             + ssd.with_writer(Some(Kind::State)) as u64 * sizes.state;
+        let (capacity, open): (u64, Vec<_>) = {
+            let store = ssd.shared.store();
+            (store.capacity(), store.open_segments().collect())
+        };
+        let written = open.iter().map(|(_, bytes)| bytes).sum::<u64>();
         let mut plan = Plan {
             sizes,
-            left: ssd.shared.store().capacity().saturating_sub(waiting),
+            left: capacity.saturating_sub(waiting + written),
             records: Vec::new(),
             planned: HashSet::new(),
-            segments: HashSet::new(),
+            segments: open.into_iter().map(|(id, _)| id).collect(),
         };
         for (_, hash) in &states[..replaced] {
             self.plan_text(&mut plan, *hash, left_behind);

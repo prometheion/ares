@@ -27,7 +27,7 @@ async fn slow_app(engine: &std::sync::Arc<MockEngine>) -> Router {
         std::fs::write(&reader, script).unwrap();
         std::fs::set_permissions(&reader, std::fs::Permissions::from_mode(0o755)).unwrap();
         // Named before the routes name the `ares` binary, it is the reader they use.
-        ares_server::read_pdfs_with(reader);
+        ares_server::read_files_with(reader);
     });
     app(engine).await
 }

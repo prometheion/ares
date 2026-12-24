@@ -865,7 +865,8 @@ impl Executor for HostExecutor {
                     format!("a step of {} rows in {} segments", view.rows(), view.segments()),
                 );
             }
-            let paused = self.pauses.as_ref().and_then(Pauses::paused_slot);
+            let paused = (self.pauses.as_ref().filter(|_| !view.gives_up_paused()))
+                .and_then(Pauses::paused_slot);
             if let Some(slot) = paused
                 && (0..view.segments()).any(|i| view.segment(i).slot != slot)
             {

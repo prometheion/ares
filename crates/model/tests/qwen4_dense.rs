@@ -940,14 +940,21 @@ fn dense_at_kernel_sizes(seed: u64) -> Synthetic {
 /// two cards exchange with peer access or through host memory, as the driver has it.
 #[test]
 fn the_dense_qwen4_picks_the_references_tokens_on_every_placement() {
-    if std::env::var_os("ARES_TEST_CUDA").is_none() {
-        eprintln!("skipped: set ARES_TEST_CUDA=1 to run this test");
+    let (cuda, vulkan) = (common::gpu::enabled(), common::gpu::vulkan_enabled());
+    if !cuda && !vulkan {
         return;
     }
     let model = dense_at_kernel_sizes(11);
     let path = dir().join("q4d-dense-session.gguf");
     std::fs::write(&path, model.bytes()).unwrap();
-    picks_on_every_placement("T1", &path, &model.shape.tokens(160, 13), 30, 16, 8);
+    let prompt = model.shape.tokens(160, 13);
+    if cuda {
+        picks_on_every_placement::<ares_cuda::Device>("T1", &path, &prompt, 30, 16, 8);
+    }
+    if vulkan {
+        let label = "T1 on Vulkan";
+        picks_on_every_placement::<ares_vulkan::Device>(label, &path, &prompt, 30, 16, 8);
+    }
 }
 
 /// T2 (`ARES_TEST_QWEN4_T2`, as above) through the executor on every placement, split by
@@ -964,19 +971,30 @@ fn t2_picks_the_references_tokens_on_every_placement() {
         return;
     };
     // T2 has no MTP block: no draft windows. Steps of 16 rows, in two groups where cut.
-    picks_on_every_placement("T2", &path, &Shape::dense_35b().tokens(40, 7), 12, 16, 0);
+    picks_on_every_placement::<ares_cuda::Device>(
+        "T2",
+        &path,
+        &Shape::dense_35b().tokens(40, 7),
+        12,
+        16,
+        0,
+    );
 }
 
 /// The placements of the dense pipeline's tests: one device; two by layers, whole and in groups
-/// of eight rows; two by tensors, whole and in groups (where there are two devices), as (name,
-/// spread, ordinals, rows of a group).
-fn placements(label: &str) -> Vec<(&'static str, ares_model::dense::Spread, Vec<u32>, u32)> {
+/// of eight rows; two by tensors, whole and in groups (where there are two devices, and on CUDA),
+/// as (name, spread, ordinals, rows of a group).
+fn placements<D: common::gpu::TestDevice>(
+    label: &str,
+) -> Vec<(&'static str, ares_model::dense::Spread, Vec<u32>, u32)> {
     use ares_cuda::{Device, Wait};
     use ares_model::dense::Spread;
     let mut placements = vec![("one device", Spread::Single, vec![0], 0)];
-    if ares_cuda::device_count().unwrap_or(0) >= 2 {
+    if D::count() >= 2 {
         placements.push(("by layers", Spread::Layer(vec![0.5, 0.5]), vec![0, 1], 0));
         placements.push(("by layers in groups", Spread::Layer(vec![0.5, 0.5]), vec![0, 1], 8));
+    }
+    if D::count() >= 2 && D::TENSOR_SPLIT {
         placements.push(("by tensors", Spread::Tensor(vec![0.5, 0.5]), vec![0, 1], 0));
         placements.push(("by tensors in groups", Spread::Tensor(vec![0.5, 0.5]), vec![0, 1], 8));
         let route = ares_cuda::Route::between(&[
@@ -991,10 +1009,9 @@ fn placements(label: &str) -> Vec<(&'static str, ares_model::dense::Spread, Vec<
 /// The cells of a sequence in the sessions of [`session_picks`]: two pages.
 const SESSION_CELLS: u32 = 256;
 
-/// The CUDA devices of `ordinals`.
-fn cuda_devices(ordinals: &[u32]) -> Vec<ares_cuda::Device> {
-    use ares_cuda::{Device, Wait};
-    ordinals.iter().map(|d| Device::open(*d, Wait::Block).unwrap()).collect()
+/// The devices of `ordinals`.
+fn devices_of<D: common::gpu::TestDevice>(ordinals: &[u32]) -> Vec<D> {
+    ordinals.iter().map(|d| D::open(*d)).collect()
 }
 
 /// The picks of the model at `path` placed as `spread` on `devices` (prompts handed over in
@@ -1077,7 +1094,7 @@ where
 /// two by tensors, whole and in groups) picks the reference's best or a near tie at every row
 /// of `prompt` in steps of `step` rows and of `written` tokens written after it, with room for
 /// draft windows of `window_rows` rows.
-fn picks_on_every_placement(
+fn picks_on_every_placement<D: common::gpu::TestDevice>(
     label: &str,
     path: &Path,
     prompt: &[u32],
@@ -1089,8 +1106,8 @@ fn picks_on_every_placement(
     let config = Config::from_gguf(&gguf).unwrap();
     let weights = Weights::load(&gguf, &config).unwrap();
     let reference = Reference::new(&config, &weights);
-    for (name, spread, ordinals, pipeline_rows) in placements(label) {
-        let placed = (&spread, cuda_devices(&ordinals), pipeline_rows);
+    for (name, spread, ordinals, pipeline_rows) in placements::<D>(label) {
+        let placed = (&spread, devices_of::<D>(&ordinals), pipeline_rows);
         let (picks, text) = session_picks(path, placed, prompt, written, step, window_rows, None);
         // Every pick against the reference's logits of its row, along the text written.
         let window =
@@ -1128,8 +1145,8 @@ fn the_dense_qwen4_picks_the_same_tokens_with_its_k_and_v_in_ram_on_every_placem
     let path = dir().join("q4d-dense-far.gguf");
     std::fs::write(&path, model.bytes()).unwrap();
     let prompt = model.shape.tokens(160, 13);
-    for (name, spread, ordinals, pipeline_rows) in placements("T1 far") {
-        let placed = || (&spread, cuda_devices(&ordinals), pipeline_rows);
+    for (name, spread, ordinals, pipeline_rows) in placements::<ares_cuda::Device>("T1 far") {
+        let placed = || (&spread, devices_of::<ares_cuda::Device>(&ordinals), pipeline_rows);
         let (vram, _) = session_picks(&path, placed(), &prompt, 30, 16, 8, None);
         let (ram, _) = session_picks(&path, placed(), &prompt, 30, 16, 8, Some(1));
         let first = vram.iter().zip(&ram).position(|(a, b)| a != b);
@@ -1143,26 +1160,30 @@ fn the_dense_qwen4_picks_the_same_tokens_with_its_k_and_v_in_ram_on_every_placem
 }
 
 /// [`the_dense_qwen4_picks_the_same_tokens_with_its_k_and_v_in_ram_on_every_placement`] on one
-/// Vulkan device: the far pools of `blocks/far.rs` in host memory the device imports, read by
+/// Vulkan device and on two split by layers: the far pools of `blocks/far.rs` in host memory the device imports, read by
 /// the attention's shaders.
 #[test]
 fn the_dense_qwen4_picks_the_same_tokens_with_its_k_and_v_in_ram_on_vulkan() {
-    use ares_model::dense::Spread;
-    let Some(device) = common::gpu::vulkan() else { return };
+    if !common::gpu::vulkan_enabled() {
+        return;
+    }
     let model = dense_at_kernel_sizes(11);
     let path = dir().join("q4d-dense-far-vulkan.gguf");
     std::fs::write(&path, model.bytes()).unwrap();
     let prompt = model.shape.tokens(160, 13);
-    let placed = || (&Spread::Single, vec![device.clone()], 0);
-    let (vram, _) = session_picks(&path, placed(), &prompt, 30, 16, 8, None);
-    let (ram, _) = session_picks(&path, placed(), &prompt, 30, 16, 8, Some(1));
-    let first = vram.iter().zip(&ram).position(|(a, b)| a != b);
-    eprintln!(
-        "RES dense Qwen4 T1 on Vulkan: {} picks with the K and V of page 1 in RAM, the first \
-         that differs from all in VRAM at {first:?}",
-        ram.len()
-    );
-    assert_eq!(vram, ram, "K and V in RAM changed a pick on Vulkan");
+    let far = "T1 far on Vulkan";
+    for (name, spread, ordinals, pipeline_rows) in placements::<ares_vulkan::Device>(far) {
+        let placed = || (&spread, devices_of::<ares_vulkan::Device>(&ordinals), pipeline_rows);
+        let (vram, _) = session_picks(&path, placed(), &prompt, 30, 16, 8, None);
+        let (ram, _) = session_picks(&path, placed(), &prompt, 30, 16, 8, Some(1));
+        let first = vram.iter().zip(&ram).position(|(a, b)| a != b);
+        eprintln!(
+            "RES dense Qwen4 T1 on Vulkan, {name}: {} picks with the K and V of page 1 in RAM, \
+             the first that differs from all in VRAM at {first:?}",
+            ram.len()
+        );
+        assert_eq!(vram, ram, "{name}: K and V in RAM changed a pick on Vulkan");
+    }
 }
 
 /// #321: images on a dense Qwen4. An image's rows on the dense pipeline (`dense::Harness`, the

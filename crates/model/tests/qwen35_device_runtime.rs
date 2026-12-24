@@ -91,7 +91,7 @@ fn every_placement_agrees_with_the_reference() {
 fn every_placement_agrees_with_the_reference_on<D: TestDevice>() {
     eprintln!("RES backend {}", <D::Gpu as Gpu>::NAME);
     let (path, german, english) = model_and_prompts();
-    let two = D::SPLITS && D::count() >= 2;
+    let two = D::count() >= 2;
     if !two {
         eprintln!("one GPU: the splits are not tested");
     }
@@ -109,7 +109,7 @@ fn every_placement_agrees_with_the_reference_on<D: TestDevice>() {
         for precision in [Precision::Exact, Precision::Fast] {
             let mut texts: Vec<(String, Vec<u32>)> = Vec::new();
             let mut placements = vec![("single", Spread::Single, vec![0u32])];
-            if two {
+            if two && D::TENSOR_SPLIT {
                 placements.push(("tensor", Spread::Tensor(vec![0.625, 0.375]), vec![0, 1]));
                 // The attention heads by shares of their own: blocks whose
                 // heads are all on the second card, as the rounding is
@@ -119,6 +119,8 @@ fn every_placement_agrees_with_the_reference_on<D: TestDevice>() {
                     Spread::TensorWithAttention(vec![0.625, 0.375], vec![1.0, 3.0]),
                     vec![0, 1],
                 ));
+            }
+            if two {
                 placements.push(("layer", Spread::Layer(vec![0.5, 0.5]), vec![0, 1]));
             }
             for (name, spread, ordinals) in placements {
@@ -178,7 +180,9 @@ fn every_placement_agrees_with_the_reference_on<D: TestDevice>() {
                 ("layer in groups", Spread::Layer(vec![0.5, 0.5])),
                 ("tensor in groups", Spread::Tensor(vec![0.625, 0.375])),
             ];
-            for (name, spread) in in_groups.into_iter().filter(|_| two) {
+            let runs =
+                |spread: &Spread| two && (D::TENSOR_SPLIT || matches!(spread, Spread::Layer(_)));
+            for (name, spread) in in_groups.into_iter().filter(|(_, spread)| runs(spread)) {
                 let opts = Options { pipeline_rows: 16, ..options(precision) };
                 let (gguf, tokenizer) = common::opened(&path);
                 let model =
@@ -323,7 +327,7 @@ fn graphs_give_the_bits_of_their_launches_on_every_placement_on<D: TestDevice>()
     let (path, a, b) = model_and_prompts();
     assert!(a.len() >= 80 && b.len() >= 70, "prompts of {} and {} tokens", a.len(), b.len());
     let mut placements = vec![("one device", Spread::Single, vec![0u32], Wire::F16)];
-    if D::SPLITS && D::count() >= 2 {
+    if D::TENSOR_SPLIT && D::count() >= 2 {
         let tensor = Spread::Tensor(vec![0.625, 0.375]);
         placements.push(("tensor split", tensor.clone(), vec![0, 1], Wire::F16));
         placements.push(("tensor split, f32 merges", tensor, vec![0, 1], Wire::F32));
@@ -926,13 +930,16 @@ fn a_row_of_a_draft_window_picks_what_it_picks_alone_on<D: TestDevice>() {
     eprintln!("RES backend {}", <D::Gpu as Gpu>::NAME);
     let (path, german, english) = model_and_prompts();
     let mut placements = vec![("one device", Spread::Single, vec![0u32])];
-    if D::SPLITS && D::count() >= 2 {
+    let two = D::count() >= 2;
+    if two && D::TENSOR_SPLIT {
         placements.push(("tensor split", Spread::Tensor(vec![0.625, 0.375]), vec![0, 1]));
         placements.push((
             "tensor split, attention 1:3",
             Spread::TensorWithAttention(vec![0.625, 0.375], vec![1.0, 3.0]),
             vec![0, 1],
         ));
+    }
+    if two {
         placements.push(("layer split", Spread::Layer(vec![0.5, 0.5]), vec![0, 1]));
     } else {
         eprintln!("one device: the splits are skipped");
@@ -997,12 +1004,12 @@ fn a_scored_step_reports_the_probabilities_of_its_picks_on<D: TestDevice>() {
     eprintln!("RES backend {}", <D::Gpu as Gpu>::NAME);
     let (path, _german, ids) = model_and_prompts();
     let mut placements = vec![("one device", Spread::Single, vec![0u32], Wire::F16)];
-    if D::SPLITS && D::count() >= 2 {
+    if D::TENSOR_SPLIT && D::count() >= 2 {
         let tensor = Spread::Tensor(vec![0.625, 0.375]);
         placements.push(("tensor split, f16 merges", tensor.clone(), vec![0, 1], Wire::F16));
         placements.push(("tensor split, f32 merges", tensor, vec![0, 1], Wire::F32));
     } else {
-        eprintln!("one GPU: the split is not tested");
+        eprintln!("one GPU, or no tensor split on this backend: the split is not tested");
     }
     let mut split = Vec::new();
     for (name, spread, ordinals, wire) in placements {

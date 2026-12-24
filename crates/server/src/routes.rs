@@ -37,6 +37,45 @@ pub(crate) struct App {
     pub streams: Arc<crate::replay::Streams>,
 }
 
+/// The layer that tells whoever asks a server that loads its one model that it does
+/// ([`Config::tells_the_load`]; `None`: every route answers as it is). Until the first load has
+/// ended, a route answers 503 with `Loading model`, as llama-server does, and how far the load is
+/// (`load`, as `/v1/models` has it): `/health` as well, so that nothing takes the server for ready
+/// that waits for its 200. Open are `/models/sse`, which tells of the load itself, and what runs
+/// the model, which waits for the load; but not for a first start that measures, which is told, as
+/// it takes minutes.
+pub(crate) async fn until_loaded(
+    State(models): State<Option<Arc<Models>>>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(load) = models.and_then(|models| models.first_load()) else {
+        return next.run(request).await;
+    };
+    let (path, post) = (request.uri().path(), request.method() == axum::http::Method::POST);
+    let runs = post && path.starts_with("/v1/") && load.first.is_none();
+    if runs || path == "/models/sse" {
+        return next.run(request).await;
+    }
+    let error = ApiError::loading(&load);
+    let mut body = ares_api::Json::object([(
+        "error",
+        ares_api::Json::object([
+            ("message", error.message.as_str().into()),
+            ("type", error.kind.into()),
+            ("code", u32::from(error.status.as_u16()).into()),
+        ]),
+    )]);
+    body.insert("load", crate::openai::reply::load_json(&load));
+    let mut response = (error.status, json_body(&body)).into_response();
+    if let Some(seconds) = error.retry_after {
+        response.headers_mut().insert(header::RETRY_AFTER, seconds.into());
+    }
+    response.extensions_mut().insert(Quiet);
+    response.extensions_mut().insert(crate::error::Refused(error));
+    response
+}
+
 pub(crate) async fn health() -> Response {
     json_body(&ares_api::Json::object([("status", "ok".into())]))
 }
@@ -285,14 +324,15 @@ pub(crate) async fn tell_refusals(request: Request, next: axum::middleware::Next
     let (method, uri) = (request.method().clone(), request.uri().clone());
     let response = next.run(request).await;
     let status = response.status();
-    let unrouted = response.extensions().get::<Unrouted>().is_some();
+    let quiet = response.extensions().get::<Quiet>().is_some();
     if status.is_client_error() || status.is_server_error() {
         let at = format!("{method} {}", uri.path());
         match response.extensions().get::<crate::error::Refused>() {
             // A path nobody serves is a client's guess (a page that probes,
             // a scanner), not a fault of a request: debug. A route that
             // refuses with a 404 of its own (a stored response) stays a warning.
-            Some(refused) if unrouted => {
+            // Nor is a monitor's look at a server that loads one.
+            Some(refused) if quiet => {
                 tracing::debug!("{at}: {status} {}", refused.0.message);
             }
             Some(refused) => refused.0.tell(&at),
@@ -302,13 +342,14 @@ pub(crate) async fn tell_refusals(request: Request, next: axum::middleware::Next
     response
 }
 
-/// Marks the response to a path no route has, for [`tell_refusals`].
+/// Marks the response to a path no route has, and one of [`until_loaded`], for
+/// [`tell_refusals`].
 #[derive(Clone, Copy)]
-struct Unrouted;
+struct Quiet;
 
 pub(crate) async fn not_found(request: Request) -> Response {
     let mut response = ApiError::not_found(request.uri().path()).into_response();
-    response.extensions_mut().insert(Unrouted);
+    response.extensions_mut().insert(Quiet);
     response
 }
 
@@ -433,6 +474,7 @@ async fn read_whole(request: Request, limit: usize) -> Result<Vec<u8>, ApiError>
 pub(crate) fn next_request_id() -> RequestId {
     static NEXT: LazyLock<AtomicU64> = LazyLock::new(|| {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        crate::say::numbers_from(nanos as u64);
         AtomicU64::new(nanos as u64)
     });
     RequestId(NEXT.fetch_add(1, Ordering::Relaxed))

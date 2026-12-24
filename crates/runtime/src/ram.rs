@@ -1825,7 +1825,9 @@ impl PlaceChunks {
 
     /// Where place `place` is, and whether its chunk had to be locked for
     /// this call. The memory stays where it is while the conductor has the
-    /// place in use ([`PinnedRam::place_live`]).
+    /// place in use ([`PinnedRam::place_live`]). A part whose places hold no byte (one of a
+    /// split by layers with nothing but attention layers: what a checkpoint keeps is
+    /// elsewhere) locks nothing for them, and nothing may be read or written there.
     pub fn pointer(&self, place: u32) -> Result<(*mut u8, bool), ModelError> {
         if place >= self.capacity {
             return Err(ModelError::Invalid(format!(
@@ -1833,6 +1835,9 @@ impl PlaceChunks {
                  have",
                 self.capacity
             )));
+        }
+        if self.bytes == 0 {
+            return Ok((std::ptr::NonNull::dangling().as_ptr(), false));
         }
         let index = self.chunk_of(place);
         let (first, places) = self.chunk_places(index);
@@ -2016,6 +2021,21 @@ mod tests {
         // Its next copy books the chunk again, where the limit has room.
         assert!(places.pointer(0).unwrap().1);
         assert_eq!(ram.checkpoints(), 6 * MIB);
+    }
+
+    /// A device part without any state a checkpoint keeps: the places of the others lock as they
+    /// come into use, and none of its own is an allocation of nothing, which the drivers refuse.
+    #[test]
+    fn a_part_whose_places_hold_nothing_locks_nothing() {
+        let ram = PinnedRam::new(100 * MIB);
+        let state = ram.place_chunks(None, MIB, 9, 4 * MIB as usize);
+        let none = ram.place_chunks(None, 0, 9, 4 * MIB as usize);
+        ram.hold_places(&[0, 5]).unwrap();
+        assert_eq!((ram.checkpoints(), state.locked(), none.locked()), (6 * MIB, 6 * MIB, 0));
+        assert!(state.held(5).is_some() && none.held(5).is_none(), "nothing is locked for it");
+        assert!(!none.pointer(5).unwrap().1);
+        assert!(none.pointer(9).is_err(), "a place past the capacity is still a mistake");
+        assert_eq!(ram.places_lock(&[1, 4, 6]), 3 * MIB, "the chunk of place 6 alone");
     }
 
     /// #305: a place whose chunk the limit has no room for is a lack of room that the part

@@ -201,3 +201,51 @@ fn cuda_takes_host_pages_in_place_and_refuses_to_allocate() {
     let error = host.allocated(1 << 20, false).unwrap_err().to_string();
     assert!(error.contains("CUDA locks the host's own pages"), "{error}");
 }
+
+/// Under a cap (`--vram`) what a plan may take of a Vulkan device is what the cap leaves beside
+/// what the process holds there, and falls by what it takes; without one it is what is free. What
+/// the process holds is counted by the largest count there is, and never less than the driver's
+/// own budget says.
+#[test]
+fn the_room_of_a_vulkan_device_follows_its_cap() {
+    use ares_cuda::vram::VramLimit;
+    if std::env::var_os("ARES_TEST_VULKAN").is_none() {
+        eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open GPUs");
+        return;
+    }
+    const MIB: u64 = 1 << 20;
+    leave_at_exit();
+    for ordinal in ares_vulkan::test_devices().expect("the Vulkan loader") {
+        let device = ares_vulkan::Device::open(ordinal).unwrap();
+        let name = device.info().name.clone();
+        let own = ares_gpu::own_vram(&device);
+        assert!(own.bytes >= device.own_usage().unwrap_or(0), "{name}: {own:?}");
+        let (free, total) = device.mem_info().map(|m| (m.free, m.total)).unwrap();
+        let cap = own.bytes + 512 * MIB;
+        if free < cap {
+            eprintln!("skipped: {name} has {} MiB free", free / MIB);
+            continue;
+        }
+        let room = || ares_gpu::Device::room(&device).unwrap();
+        ares_gpu::set_vulkan_vram_limit(ordinal, Some(VramLimit::Cap(cap)));
+        let before = room();
+        let held = ares_vulkan::DeviceBuffer::new(&device, 256 * MIB).unwrap();
+        let after = room();
+        eprintln!(
+            "RES {name}: {} MiB held by {:?}, {} by VK_EXT_memory_budget; room under a cap {} MiB, \
+             {} with 256 MiB taken",
+            own.bytes / MIB,
+            own.count,
+            device.own_usage().unwrap_or(0) / MIB,
+            before / MIB,
+            after / MIB
+        );
+        assert!(before.abs_diff(512 * MIB) <= 16 * MIB, "{name}: {} MiB", before / MIB);
+        assert!((before - after).abs_diff(256 * MIB) <= 16 * MIB, "{name}: {before} {after}");
+        assert_eq!(ares_gpu::Device::room_of_whole(&device).unwrap(), total.min(cap));
+        ares_gpu::set_vulkan_vram_limit(ordinal, None);
+        assert!(room() > 512 * MIB, "{name}: without a cap");
+        drop(held);
+        std::mem::forget(device);
+    }
+}
