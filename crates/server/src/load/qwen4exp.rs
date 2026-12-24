@@ -827,9 +827,7 @@ fn hold_and_spread(options: &LoadOptions, asked: &Asked) -> Result<OnDevices, Lo
     if let (Some(t), Some(projector)) = (tower_at, &asked.projector) {
         held[t].room = held[t].room.saturating_sub(projector.vram_bytes());
     }
-    if backend == Backend::Cuda {
-        describe_links(&held)?;
-    }
+    describe_links(&held)?;
     let draft = match options.draft_device {
         Some(DraftDevice::Own(ordinal, named)) => {
             Some(hold_draft_device(options, backend, &held, ordinal, named)?)
@@ -1955,7 +1953,11 @@ pub(super) fn outlook(
     let total: Vec<(u64, u64)> = devices
         .iter()
         .map(|device| {
-            let total = memory_of(device.total, ares_cuda::vram::vram_limit(device.ordinal));
+            let limit = match vulkan {
+                true => ares_gpu::vulkan_vram_limit(device.ordinal),
+                false => ares_cuda::vram::vram_limit(device.ordinal),
+            };
+            let total = memory_of(device.total, limit);
             (total, device.largest_buffer)
         })
         .collect();

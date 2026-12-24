@@ -660,6 +660,11 @@ impl Device {
         usage.get(self.0.physical.device_heap).copied()
     }
 
+    /// The bytes of device memory this process has allocated through this device.
+    pub fn allocated(&self) -> u64 {
+        self.0.allocated.load(Ordering::Relaxed)
+    }
+
     /// The driver's budget and this process's usage of every heap, in the heaps' order
     /// (`VK_EXT_memory_budget`); `None` without the extension.
     pub(crate) fn budget(&self) -> Option<(Vec<u64>, Vec<u64>)> {

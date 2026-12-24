@@ -3,6 +3,7 @@
 
 mod dflash;
 mod mixture;
+pub(crate) mod vram;
 
 use ares_core::GgmlType;
 use ares_vulkan::Stream;
@@ -93,10 +94,18 @@ impl crate::Device<Vulkan> for ares_vulkan::Device {
         Ok((info.free, info.total))
     }
 
-    /// The free memory as the driver's budget reports it: the server's reserve and cap of
-    /// VRAM (`ares_cuda::vram`) count CUDA devices only so far.
+    /// The free memory as the driver's budget reports it, and under a cap no more than the cap
+    /// leaves beside what the process holds there (`vulkan/vram.rs`).
     fn room(&self) -> Result<u64> {
-        Ok(ares_vulkan::Device::mem_info(self)?.free)
+        let free = ares_vulkan::Device::mem_info(self)?.free;
+        let limit = vram::vulkan_vram_limit(self.ordinal());
+        let own = limit.map(|_| vram::own_vram(self).bytes);
+        Ok(ares_cuda::vram::room_under(free, limit, own).unwrap_or(0))
+    }
+
+    fn room_of_whole(&self) -> Result<u64> {
+        let total = ares_vulkan::Device::mem_info(self)?.total;
+        Ok(ares_cuda::vram::room_of_whole(total, vram::vulkan_vram_limit(self.ordinal())))
     }
 
     fn host(&self) -> crate::HostDevice {
