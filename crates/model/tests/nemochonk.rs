@@ -14,7 +14,10 @@ use std::path::PathBuf;
 use ares_core::GgmlType;
 use ares_gguf::Gguf;
 use ares_model::files::FileError;
-use ares_model::nemochonk::synthetic::{FAVOURED, FORGETFUL, Holds, Shape, Synthetic, Types};
+use ares_model::nemochonk::reference::{L2_EPS, pieces};
+use ares_model::nemochonk::synthetic::{
+    FAVOURED, FORGETFUL, Faint, Holds, Shape, Synthetic, Types,
+};
 use ares_model::nemochonk::weights::{FeedForwardWeights, Mixer};
 use ares_model::nemochonk::{
     Config, Error, FeedForward, LogitRows, MtpState, MtpWeights, Recorder, Reference,
@@ -346,6 +349,90 @@ fn the_tiny_model_has_the_cases_it_was_made_for() {
     assert_eq!(delta.a[1], FORGETFUL);
 }
 
+/// Each epsilon of the architecture is added somewhere to a square that is about as small: a
+/// kernel with another epsilon gives other numbers for this model.
+#[test]
+fn every_epsilon_decides_something_in_the_tiny_model() {
+    let model = Synthetic::tiny(1);
+    assert_eq!(model.shape.faint(), Faint { delta: Some(4), routed: Some(3), indexer: Some(5) });
+    let gguf = open("epsilons", &model.bytes(Holds::Model));
+    let config = Config::from_gguf(&gguf).expect("config");
+    let weights = Weights::load(&gguf, &config).expect("weights");
+    let reference = Reference::new(&config, &weights);
+    let tokens = model.shape.tokens(48, 1);
+    let (n, wide) = (tokens.len(), config.n_embd);
+    let mut seen = Recorder::default();
+    reference
+        .window_observed(&SequenceState::new(&config), &tokens, LogitRows::None, &mut seen)
+        .expect("window");
+    let matmul = ares_model::reference::matmul;
+    let near = |what: &str, eps: f32, squares: Vec<f64>| {
+        // Half of the rows at least, so that no odd row decides.
+        let mut squares = squares;
+        squares.sort_by(f64::total_cmp);
+        let ratio = squares[squares.len() / 2] / f64::from(eps);
+        assert!((0.1..10.0).contains(&ratio), "{what}: {ratio} times the epsilon");
+    };
+    let mean_square =
+        |x: &[f32]| x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / x.len() as f64;
+    let variance = |x: &[f32]| {
+        let mean = x.iter().map(|&v| f64::from(v)).sum::<f64>() / x.len() as f64;
+        mean_square(x) - mean * mean
+    };
+
+    // The read of layer 0: three times the embedding, each with its weight.
+    let read: f64 = weights.layers[0].streams.read.iter().map(|&w| f64::from(w)).sum();
+    let embedding = seen.tensor_of(None, "embedding").expect("seen");
+    let squares = embedding.chunks_exact(wide).map(|x| mean_square(x) * read * read).collect();
+    near("the read of layer 0", config.rms_eps, squares);
+
+    // A query head and a key head of a recurrent layer, behind the convolution.
+    let Mixer::Delta(delta) = &weights.layers[4].mixer else { panic!("layer 4 is recurrent") };
+    let x = seen.tensor_of(Some(4), "attn_in").expect("seen");
+    let (heads, width) = (model.shape.delta_heads, model.shape.state_size);
+    for (what, matrix, first, head) in
+        [("a query", &delta.q, 0, 0), ("a key", &delta.k, heads * width, heads - 1)]
+    {
+        let raw = matmul(1, matrix, x, n);
+        let channels = matrix.rows();
+        let (taps, start) = (&delta.conv[first * 4..][..channels * 4], vec![0.0; channels * 3]);
+        let mixed = ares_model::reference::conv_silu(taps, 3, &start, &raw, channels, n);
+        let squares = mixed
+            .chunks_exact(channels)
+            .map(|row| mean_square(&row[head * width..][..width]) * width as f64)
+            .collect();
+        near(what, L2_EPS, squares);
+    }
+
+    // The indexer's two norms.
+    let Mixer::Attention(attention) = &weights.layers[5].mixer else { panic!("attention") };
+    let x = seen.tensor_of(Some(5), "attn_in").expect("seen");
+    let keys = matmul(1, &attention.indexer_k, x, n);
+    near("the indexer's query", 1e-6, x.chunks_exact(wide).map(variance).collect());
+    let keys = keys.chunks_exact(model.shape.indexer_dim).map(variance).collect();
+    near("the indexer's key", 1e-6, keys);
+
+    // The sum of the routed experts, as the experts' own matrices give it.
+    let FeedForwardWeights::Experts { moe, .. } =
+        &weights.layers[3].second.as_ref().expect("E").ffn
+    else {
+        panic!("layer 3 has experts")
+    };
+    let latent = matmul(1, &moe.latent_down, seen.tensor_of(Some(3), "moe_in").expect("seen"), n);
+    let sums = latent.chunks_exact(model.shape.latent).enumerate().map(|(row, x)| {
+        let (ids, picked) = &seen.routing[&(3, row)];
+        let mut sum = vec![0.0f32; model.shape.latent];
+        for (&id, &weight) in ids.iter().zip(picked) {
+            let mut inner = matmul(1, &moe.up.expert(id as usize), x, 1);
+            pieces::clamped_relu2(&mut inner, config.clamp);
+            let out = matmul(1, &moe.down.expert(id as usize), &inner, 1);
+            sum.iter_mut().zip(out).for_each(|(sum, out)| *sum += weight * out);
+        }
+        mean_square(&sum)
+    });
+    near("the routed experts", config.rms_eps, sums.collect());
+}
+
 #[test]
 fn a_row_has_the_same_bits_alone_in_a_window_and_after_a_commit() {
     let model = Synthetic::tiny(3);
@@ -412,8 +499,16 @@ fn a_row_has_the_same_bits_alone_in_a_window_and_after_a_commit() {
     let mut state = MtpState::new();
     reference.mtp_commit(&mut state, &follow, n - 1).expect("commit");
     let drafts = reference.draft_chain(&head, &state, last, 9, 3).expect("chain");
-    assert_eq!(drafts[0], follow.draft(n - 1).expect("logits"));
     assert_eq!(state.position(), n - 1, "the cells of a chain are provisional");
+    assert_eq!(drafts[0], follow.draft(n - 1).expect("logits"));
+    let (mut y, mut token) = (last.to_vec(), 9);
+    for (link, &draft) in drafts.iter().enumerate() {
+        let row = reference.draft_window(&head, &state, &y, &[token], LogitRows::All);
+        let row = row.expect("a link");
+        assert_eq!(row.draft(0), Some(draft), "link {link}");
+        reference.mtp_commit(&mut state, &row, 1).expect("commit");
+        (y, token) = (row.state, draft);
+    }
 }
 
 #[test]
@@ -471,10 +566,12 @@ fn a_layer_run_alone_gives_the_rows_of_the_window() {
     }
 }
 
-/// The published types: experts in MXFP4, the other matrices in Q8_0. The reference
-/// multiplies what the file holds and rounds no activation.
+/// The published types: experts in MXFP4, the other matrices in Q8_0. llama.cpp rounds the
+/// input of such a matrix to int8 codes, and the reference does the same here. In the rows of
+/// the fixture no value lies on the edge between two codes, so nothing but float rounding
+/// remains between the two; in later rows of the same text one does, and falls on the other side.
 #[test]
-fn the_published_types_are_decoded_where_they_lie() {
+fn the_published_types_give_what_llama_cpp_computed_for_them() {
     let model = Synthetic::tiny(1).types(Types::Shipped);
     let gguf = open("shipped", &model.bytes(Holds::ModelAndBlock));
     let config = Config::from_gguf(&gguf).expect("config");
@@ -483,16 +580,75 @@ fn the_published_types_are_decoded_where_they_lie() {
     let FeedForwardWeights::Experts { moe, .. } = &second.ffn else { panic!("experts") };
     assert_eq!((moe.up.ty(), moe.down.ty()), (GgmlType::MXFP4, GgmlType::MXFP4));
     assert_eq!((moe.latent_down.ty(), moe.router.ty()), (GgmlType::Q8_0, GgmlType::F32));
-    let tokens = model.shape.tokens(36, 1);
-    let reference = Reference::new(&config, &weights);
-    let shipped =
-        reference.window(&SequenceState::new(&config), &tokens, LogitRows::All).expect("window");
-    assert!(shipped.logits.iter().all(|v| v.is_finite()));
+
+    let fixture = include_str!("golden/nemochonk-tiny-shipped.txt");
+    let tokens = ids(fixture, "tokens");
+    let (rows, drafts) = (lines(fixture, "logits"), lines(fixture, "draft-logits"));
+    let n = rows.len();
+    // The last token is only what the block's last cell is paired with.
+    assert_eq!((tokens.len(), drafts.len()), (n + 1, n));
+    assert_eq!(tokens, model.shape.tokens(48, 1)[..=n], "the fixture is of these tokens");
+    let run = |rounded: bool| {
+        let reference = Reference::new(&config, &weights).round_as_llama_cpp(rounded);
+        let mut seen = Recorder::default();
+        let state = SequenceState::new(&config);
+        let window = reference.window_observed(&state, &tokens[..n], LogitRows::All, &mut seen);
+        let window = window.expect("window");
+        let head = MtpWeights::load(&gguf, &config).expect("the MTP block");
+        let (y, paired) = (&window.final_mix, &tokens[1..]);
+        let block = reference.draft_window(&head, &MtpState::new(), y, paired, LogitRows::All);
+        (window.logits, block.expect("the block").logits, seen)
+    };
+    let (logits, block, seen) = run(true);
+    let vocab = config.n_vocab;
+    for (row, (line, draft)) in rows.iter().zip(&drafts).enumerate() {
+        close("the model", line, &logits[row * vocab..][..vocab]);
+        close("the MTP block", draft, &block[row * vocab..][..vocab]);
+    }
+    let experts = lines(fixture, "experts");
+    assert_eq!(experts.len(), 3 * n);
+    for line in &experts {
+        let (ids, _) = &seen.routing[&(line[0] as usize, line[1] as usize)];
+        assert_eq!(sorted(ids), line[2..], "layer {}, row {}", line[0], line[1]);
+    }
+
+    // Without the rounding, which is the default, the logits are others: near ones, though the
+    // second row picks another expert in two layers.
+    let (exact, ..) = run(false);
+    let square = |x: &mut dyn Iterator<Item = f32>| x.map(|v| f64::from(v).powi(2)).sum::<f64>();
+    let apart = square(&mut exact.iter().zip(&logits).map(|(a, b)| a - b));
+    let apart = (apart / square(&mut logits.iter().copied())).sqrt();
+    assert!((1e-4..0.5).contains(&apart), "{apart} of the logits");
 }
 
-/// The lines of the fixture that begin with `name`, each its numbers.
-fn lines(name: &str) -> Vec<Vec<f64>> {
-    include_str!("golden/nemochonk-tiny.txt")
+/// The largest difference of a logit from llama.cpp's. Logits have a deviation of about 3.
+const LOGIT: f64 = 1e-4;
+
+/// Holds every 32nd logit of a row to a line of a fixture: the row and those logits.
+fn close(name: &str, line: &[f64], logits: &[f32]) {
+    let row = line[0];
+    assert_eq!(line.len() - 1, logits.len() / 32);
+    for (own, &other) in logits.iter().step_by(32).zip(&line[1..]) {
+        let own = f64::from(*own);
+        assert!((own - other).abs() < LOGIT, "{name}, row {row}: {own} against {other}");
+    }
+}
+
+/// Experts or cells as a set, in the numbers of a fixture.
+fn sorted(ids: &[u32]) -> Vec<f64> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.into_iter().map(f64::from).collect()
+}
+
+/// The tokens of the fixture's line `name`.
+fn ids(fixture: &str, name: &str) -> Vec<u32> {
+    lines(fixture, name)[0].iter().map(|&v| v as u32).collect()
+}
+
+/// The lines of a fixture that begin with `name`, each its numbers.
+fn lines(fixture: &str, name: &str) -> Vec<Vec<f64>> {
+    fixture
         .lines()
         .filter_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
         .map(|rest| rest.split(' ').map(|word| word.parse().expect("a number")).collect())
@@ -504,16 +660,15 @@ fn lines(name: &str) -> Vec<Vec<f64>> {
 /// llama.cpp rounds no activation, and what remains between the two is rounding.
 #[test]
 fn the_tiny_model_gives_what_llama_cpp_computed_for_it() {
-    /// The largest difference of a logit. They have a deviation of about 3.
-    const LOGIT: f64 = 1e-4;
+    let fixture = include_str!("golden/nemochonk-tiny.txt");
     let model = Synthetic::tiny(1);
     let gguf = open("llama", &model.bytes(Holds::ModelAndBlock));
     let config = Config::from_gguf(&gguf).expect("config");
     let weights = Weights::load(&gguf, &config).expect("weights");
     let head = MtpWeights::load(&gguf, &config).expect("the MTP block");
     let reference = Reference::new(&config, &weights);
-    let ids = |name: &str| -> Vec<u32> { lines(name)[0].iter().map(|&v| v as u32).collect() };
-    let tokens = ids("tokens");
+    let lines = |name: &str| lines(fixture, name);
+    let tokens = ids(fixture, "tokens");
     assert_eq!(tokens, model.shape.tokens(48, 1), "the fixture is of these tokens");
     let n = tokens.len();
 
@@ -523,15 +678,6 @@ fn the_tiny_model_gives_what_llama_cpp_computed_for_it() {
         reference.window_observed(&state, &tokens, LogitRows::All, &mut seen).expect("window");
     reference.commit(&mut state, &window, n).expect("commit");
 
-    // Every 32nd logit of a row.
-    let close = |name: &str, line: &[f64], logits: &[f32]| {
-        let row = line[0];
-        assert_eq!(line.len() - 1, logits.len() / 32);
-        for (own, &other) in logits.iter().step_by(32).zip(&line[1..]) {
-            let own = f64::from(*own);
-            assert!((own - other).abs() < LOGIT, "{name}, row {row}: {own} against {other}");
-        }
-    };
     let rows = lines("logits");
     assert_eq!(rows.len(), n);
     for (row, line) in rows.iter().enumerate() {
@@ -539,11 +685,6 @@ fn the_tiny_model_gives_what_llama_cpp_computed_for_it() {
     }
 
     // The experts and the cells of some rows, as sets.
-    let sorted = |ids: &[u32]| {
-        let mut ids = ids.to_vec();
-        ids.sort_unstable();
-        ids.into_iter().map(f64::from).collect::<Vec<_>>()
-    };
     let (experts, cells) = (lines("experts"), lines("cells"));
     assert_eq!((experts.len(), cells.len()), (3 * 10, 2 * 4));
     for line in &experts {
@@ -553,6 +694,18 @@ fn the_tiny_model_gives_what_llama_cpp_computed_for_it() {
     for line in &cells {
         let (cells, _) = &seen.selection[&(line[0] as usize, line[1] as usize)];
         assert_eq!(sorted(cells), line[2..], "layer {}, row {}", line[0], line[1]);
+    }
+    // The scores behind that choice, with their scale: of every fourth cell.
+    let scores = lines("scores");
+    assert_eq!(scores.len(), cells.len());
+    for line in &scores {
+        let (layer, row) = (line[0] as usize, line[1] as usize);
+        let (_, own) = &seen.selection[&(layer, row)];
+        assert_eq!(line.len() - 2, own.len().div_ceil(4));
+        for (own, &other) in own.iter().step_by(4).zip(&line[2..]) {
+            let own = f64::from(*own);
+            assert!((own - other).abs() < 5e-5, "layer {layer}, row {row}: {own}, not {other}");
+        }
     }
 
     // The matrices of the recurrent layers behind the window.
@@ -568,7 +721,7 @@ fn the_tiny_model_gives_what_llama_cpp_computed_for_it() {
     }
 
     // The MTP block: every cell whose next token is known, then a chain on its own state.
-    let paired = ids("draft-tokens");
+    let paired = ids(fixture, "draft-tokens");
     let rows = lines("draft-logits");
     assert_eq!((paired.len(), rows.len()), (n - 1 + 3, n - 1 + 3));
     let (before, last) = window.final_mix.split_at((n - 1) * config.n_embd);
@@ -587,11 +740,27 @@ fn the_tiny_model_gives_what_llama_cpp_computed_for_it() {
             reference.draft_window(&head, &state, &y, &[token], LogitRows::All).expect("a link");
         close("a link", line, &row.logits);
         reference.mtp_commit(&mut state, &row, 1).expect("commit");
-        if let Some(&next) = paired.get(n + link) {
-            assert_eq!(row.draft(0), Some(next), "link {link}");
-        }
         y = row.state;
     }
+
+    // The same chain in one call, against llama.cpp's three picks.
+    let drafts = ids(fixture, "drafts");
+    assert_eq!(drafts[..2], paired[n..], "each draft is what the next link is paired with");
+    let mut state = MtpState::new();
+    reference.mtp_commit(&mut state, &follow, n - 1).expect("commit");
+    let chain = reference.draft_chain(&head, &state, last, paired[n - 1], 3).expect("a chain");
+    assert_eq!(chain, drafts);
+    // A chain whose links all start from the trunk's state drafts something else.
+    let (mut token, mut wrong) = (paired[n - 1], Vec::new());
+    for _ in 0..3 {
+        let row = reference.draft_window(&head, &state, last, &[token], LogitRows::All);
+        let row = row.expect("a link");
+        reference.mtp_commit(&mut state, &row, 1).expect("commit");
+        token = row.draft(0).expect("logits");
+        wrong.push(token);
+    }
+    assert_eq!(wrong[0], drafts[0]);
+    assert!(wrong[1] != drafts[1] && wrong[2] != drafts[2], "{wrong:?} and {drafts:?}");
 }
 
 /// The shape of the tests is the shape the documents and the fixture speak of.

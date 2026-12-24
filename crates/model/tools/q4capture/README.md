@@ -159,18 +159,26 @@ cargo run -p ares-model --example nemochonk -- compare $W/nemo/nemochonk-f32.ggu
 cargo run -p ares-model --example nemochonk -- fixture $W/nemo-all
 ```
 
+The fixture of the published types (`tests/golden/nemochonk-tiny-shipped.txt`) is made the same way
+from `write $W/nemo shipped 1 48`, with `fixture $W/nemo-shipped 2` at the end.
+
 `CAP_CHUNK=1` feeds the tokens one by one, `CAP_DRAFT=3` runs the MTP block over the sequence
 and then a chain of three links. A row is compared by the RMS of the difference over the RMS of
 the reference's row:
 
 | Run | Residual, worst row of any layer | Matrices of the state | Logits, worst row | MTP block, worst row | Experts, cells | Picks |
 | --- | --- | --- | --- | --- | --- | --- |
-| f32, one call | 1.6e-6 | 1.5e-6 | 1.7e-6 | 1.9e-6 | the same | 48 of 48, links 3 of 3 |
-| f32, token by token | 1.5e-6 | 1.5e-6 | 1.5e-6 | 2.1e-6 | the same | 48 of 48, 3 of 3 |
-| f32, calls of five | 1.6e-6 | 1.5e-6 | 1.7e-6 | 1.9e-6 | the same | 48 of 48, 3 of 3 |
-| f32, seed 2, 200 tokens | 1.7e-6 | 1.6e-6 | 1.8e-6 | 2.7e-6 | the same | 200 of 200, 3 of 3 |
+| f32, one call | 2.6e-6 | 2.5e-6 | 2.8e-6 | 2.7e-6 | the same | 48 of 48, links 3 of 3 |
+| f32, token by token | 2.4e-6 | 2.1e-6 | 2.5e-6 | 2.9e-6 | the same | 48 of 48, 3 of 3 |
+| f32, calls of five | 2.6e-6 | 2.5e-6 | 2.8e-6 | 2.7e-6 | the same | 48 of 48, 3 of 3 |
+| f32, seed 2, 200 tokens | 2.8e-6 | 2.4e-6 | 2.9e-6 | 4.2e-6 | the same | 200 of 200, 3 of 3 |
 
-The largest difference of a logit is 2e-5.
+The largest difference of a logit is 4e-5, of a score of the indexer 1.4e-5.
+
+**Epsilons.** The tiny model has one faint place for each (`Shape::faint`, and the embeddings, which
+have the published file's scale). A wrong epsilon in the reads of the streams, the queries or the keys
+of the delta product, either norm of the indexer, the norm of the routed experts or the norms of the MTP
+block moves a logit by 0.005 to 5, where llama.cpp and the reference are 4e-5 apart.
 
 **The order of equal scores is open.** A cell that no head of the indexer likes scores exactly 0.
 Where the limit of the budget lies among such cells, llama.cpp keeps others than the reference (the
@@ -182,7 +190,8 @@ behind it differed. It has eight now, and a test checks that no row of the fixtu
 and gives every layer llama.cpp's own input ("on their input"), so that nothing adds up over the
 layers. For the tiny model in the published types (`write $W/nemo shipped 1 48`: Q8_0, the experts in
 MXFP4) the median row of every layer is then 1e-7 apart. In the other rows a value lies on the edge
-between two codes and falls on the other side; that costs 1e-4 to 2e-3 in its layer.
+between two codes and falls on the other side; that costs 1e-4 to 8e-3 in its layer. Rows 0 and 1 have
+no such value in any layer: they are 1.2e-7 apart at the end, and are the fixture of these types.
 
 **The published file** (50 GB) is read with `CAP_TEXT`, a text the model's vocabulary cuts, and
 `CAP_BLOCK`, the file of the MTP block alone, with `EXTRA=--no-repack`. llama.cpp reads a whole file

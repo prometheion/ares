@@ -24,6 +24,11 @@
 //! - The first recurrent layer without a second half has one head with the
 //!   largest decay factor of the published file ([`FORGETFUL`]): it forgets its
 //!   state at every token.
+//! - Every epsilon of the architecture decides something. An epsilon shows only
+//!   where the square it is added to is about as small, so one place is faint
+//!   for each: the embeddings have the published file's scale ([`EMBEDDING`]) and
+//!   layer 0 reads them with its small weights ([`FAINT_READ`]); and [`Faint`]
+//!   names the layers of the others.
 
 use std::path::Path;
 
@@ -47,6 +52,37 @@ pub const FAVOURED: usize = 5;
 /// `ssm_a` of the last head of the first layer that is a recurrent mixer alone:
 /// the largest in the published file.
 pub const FORGETFUL: f32 = -2550.0;
+
+/// The RMS of an embedding. In the published file the mean square of a token's
+/// is 1e-4 to 5e-4 (measured on a text of code), near the epsilon of the norms.
+pub const EMBEDDING: f32 = 0.014;
+
+/// What the mixer of layer 0 reads of each stream, as in the published file,
+/// where the three weights add up to 0.149. The mean square of the read is then
+/// 4.4e-6, less than the epsilon of 1e-5 in the norm behind it.
+const FAINT_READ: Spread = Spread { mean: 0.05, scale: 0.005 };
+
+/// The RMS of what the epsilons of a layer in [`Faint`] are added to: near the
+/// root of 1e-6, the epsilon of the layer norms.
+const FAINT: f32 = 1e-3;
+
+/// The layers of a made-up model with a value as small as an epsilon. `None`
+/// where the model has no layer of the kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Faint {
+    /// The last layer that is a recurrent mixer alone. The convolution's taps of
+    /// its first query head and of its last key head, in every update, are so
+    /// small that the squares of a head add up to about 1e-6. The two are apart
+    /// because a query's length alone cancels in the norm behind the head.
+    pub delta: Option<usize>,
+    /// The last recurrent layer with experts: the sum of its routed experts has a
+    /// mean square of about 1e-5.
+    pub routed: Option<usize>,
+    /// The last attention layer: its input, which the indexer's queries are
+    /// normed from, and the indexer's keys in front of their norm have a variance
+    /// of about 1e-6. The matrices that read the input make up for it.
+    pub indexer: Option<usize>,
+}
 
 /// What one layer of a made-up model is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +191,20 @@ impl Shape {
         }
     }
 
+    /// The layers whose epsilons decide something.
+    pub fn faint(&self) -> Faint {
+        let last = |attention, second: Option<Second>| {
+            self.layers.iter().rposition(|kind| {
+                kind.attention == attention && second.is_none_or(|second| kind.second == second)
+            })
+        };
+        Faint {
+            delta: last(false, Some(Second::None)),
+            routed: last(false, Some(Second::Experts)),
+            indexer: last(true, None),
+        }
+    }
+
     /// A sequence of `n` tokens that depends on `seed`.
     pub fn tokens(&self, n: usize, seed: u64) -> Vec<u32> {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -213,6 +263,13 @@ struct Spread {
     scale: f32,
 }
 
+impl Spread {
+    /// The same values, each `factor` times as large.
+    fn times(self, factor: f32) -> Self {
+        Self { mean: self.mean * factor, scale: self.scale * factor }
+    }
+}
+
 impl Synthetic {
     /// The model of [`Shape::tiny`] with `seed`, all `f32`.
     pub fn tiny(seed: u64) -> Self {
@@ -240,7 +297,7 @@ impl Synthetic {
         let s = &self.shape;
         let mut file = File { of: self, builder: self.metadata(holds != Holds::Model) };
         let n = s.n_embd;
-        file.matrix("token_embd.weight", &[n, s.n_vocab], (n as f32).sqrt());
+        file.matrix("token_embd.weight", &[n, s.n_vocab], EMBEDDING * (n as f32).sqrt());
         file.matrix("output.weight", &[n, s.n_vocab], 3.0);
         if holds != Holds::Block {
             file.vector("output_norm.weight", n, NORM);
@@ -322,10 +379,12 @@ impl Synthetic {
         let s = &self.shape;
         let n = s.n_embd;
         let name = |what: &str| format!("blk.{at}.{what}");
-        file.vector(&name("attn_norm.weight"), n, NORM);
-        file.streams(at, "attn");
+        let faint = s.faint().indexer == Some(at);
+        let norm = if faint { NORM.times(FAINT) } else { NORM };
+        file.vector(&name("attn_norm.weight"), n, norm);
+        file.streams(at, "attn", if at == 0 { FAINT_READ } else { READ });
         if kind.attention {
-            self.attention(file, at);
+            self.attention(file, at, faint);
         } else {
             self.delta(file, at, kind);
         }
@@ -333,7 +392,7 @@ impl Synthetic {
             return;
         }
         file.vector(&name("ffn_norm.weight"), n, NORM);
-        file.streams(at, "ffn");
+        file.streams(at, "ffn", READ);
         if kind.second == Second::Dense {
             file.matrix(&name("ffn_up.weight"), &[n, s.dense_ff], UP_GAIN);
             file.matrix(&name("ffn_down.weight"), &[s.dense_ff, n], DOWN_GAIN);
@@ -357,7 +416,17 @@ impl Synthetic {
         file.matrix(&name("ssm_beta.weight"), &[n, UPDATES * heads], 2.0);
         let channels = keys + UPDATES * (keys + values);
         let taps = Spread { mean: 0.0, scale: 0.5 };
-        file.floats(&name("ssm_conv1d.weight"), &[s.conv_kernel, channels], taps, |_, tap| tap);
+        // The squares of a head's `state_size` values, each half its input, whose RMS is
+        // about 1.5, add up to 1e-6 with this.
+        let small = 1e-3 / (0.75 * (s.state_size as f32).sqrt());
+        let faint = s.faint().delta == Some(at);
+        file.floats(&name("ssm_conv1d.weight"), &[s.conv_kernel, channels], taps, |i, tap| {
+            // The query's heads, then the keys': update by update, the heads inside.
+            let head = i / s.conv_kernel / s.state_size;
+            let update_key = (heads..(1 + UPDATES) * heads).contains(&head);
+            let chosen = head == 0 || (update_key && head % heads == heads - 1);
+            if faint && chosen { tap * small } else { tap }
+        });
         file.vector(&name("ssm_dt.bias"), heads, Spread { mean: 0.0, scale: 1.0 });
         file.vector(&name("ssm_norm.weight"), values, NORM);
         // -exp(A_log): negative, over two orders of magnitude.
@@ -370,19 +439,22 @@ impl Synthetic {
         });
     }
 
-    fn attention(&self, file: &mut File<'_>, at: usize) {
+    /// The attention of layer `at`. With `faint` its input is [`FAINT`] times as large as in the
+    /// other layers: only the indexer's own norms are to see it.
+    fn attention(&self, file: &mut File<'_>, at: usize, faint: bool) {
         let s = &self.shape;
         let (n, id) = (s.n_embd, s.indexer_dim);
         let name = |what: &str| format!("blk.{at}.{what}");
         // The products of queries and keys have a deviation of about 2, so the
         // softmax is not flat.
-        file.matrix(&name("attn_q.weight"), &[n, s.n_head * s.head_dim], 1.5);
-        file.matrix(&name("attn_k.weight"), &[n, s.head_dim], 1.5);
-        file.matrix(&name("attn_v.weight"), &[n, s.head_dim], 1.5);
+        let gain = if faint { 1.5 / FAINT } else { 1.5 };
+        file.matrix(&name("attn_q.weight"), &[n, s.n_head * s.head_dim], gain);
+        file.matrix(&name("attn_k.weight"), &[n, s.head_dim], gain);
+        file.matrix(&name("attn_v.weight"), &[n, s.head_dim], gain);
         file.matrix(&name("attn_output.weight"), &[s.n_head * s.head_dim, n], 1.5);
         file.matrix(&name("indexer.attn_q_b.weight"), &[n, s.indexer_heads * id], 1.5);
         file.matrix(&name("indexer.attn_k.weight"), &[n, id], 1.5);
-        file.matrix(&name("indexer.proj.weight"), &[n, s.indexer_heads], 1.5);
+        file.matrix(&name("indexer.proj.weight"), &[n, s.indexer_heads], gain);
         for (which, len) in [("q_norm", n), ("k_norm", id)] {
             file.vector(&name(&format!("indexer.{which}.weight")), len, NORM);
             let bias = Spread { mean: 0.0, scale: 0.1 };
@@ -404,7 +476,9 @@ impl Synthetic {
         });
         file.matrix(&name("ffn_latent_down.weight"), &[n, latent], 1.0);
         file.matrix(&name("ffn_up_exps.weight"), &[latent, ff, s.n_expert], UP_GAIN);
-        file.matrix(&name("ffn_down_exps.weight"), &[ff, latent, s.n_expert], DOWN_GAIN);
+        // The sum of an ordinary layer's picks has an RMS of about 1.
+        let down = if s.faint().routed == Some(at) { DOWN_GAIN * 3.0 * FAINT } else { DOWN_GAIN };
+        file.matrix(&name("ffn_down_exps.weight"), &[ff, latent, s.n_expert], down);
         file.vector(&name("ffn_routed_norm.weight"), latent, NORM);
         file.matrix(&name("ffn_latent_up.weight"), &[latent, n], 1.0);
         file.matrix(&name("ffn_up_shexp.weight"), &[n, ff], UP_GAIN);
@@ -422,7 +496,7 @@ impl Synthetic {
         {
             file.vector(&name(&format!("{norm}.weight")), n, NORM);
         }
-        self.attention(file, at);
+        self.attention(file, at, false);
         self.experts(file, at);
     }
 }
@@ -490,11 +564,11 @@ impl File<'_> {
         self.floats(name, &[len], spread, |_, value| value);
     }
 
-    /// Adds the stream weights of the half `which` of layer `at`.
-    fn streams(&mut self, at: usize, which: &str) {
+    /// Adds the stream weights of the half `which` of layer `at`, which reads `read`.
+    fn streams(&mut self, at: usize, which: &str, read: Spread) {
         let hc = self.of.shape.n_stream;
         let name = |what: &str| format!("blk.{at}.hc_{which}_{what}.weight");
-        self.vector(&name("read"), hc, READ);
+        self.vector(&name("read"), hc, read);
         self.vector(&name("write"), hc, Spread { mean: 1.0, scale: 0.2 });
         // Between 0.90 and 0.97, as in the published model.
         let keep = Spread { mean: 0.935, scale: 0.0095 };

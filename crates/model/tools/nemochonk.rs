@@ -4,7 +4,7 @@
 //! ```sh
 //! cargo run -p ares-model --example nemochonk -- write OUT_DIR [f32|shipped] [SEED] [TOKENS]
 //! cargo run -p ares-model --example nemochonk -- compare MODEL.gguf CAPTURE_DIR [rounded] [BLOCK.gguf]
-//! cargo run -p ares-model --example nemochonk -- fixture CAPTURE_DIR
+//! cargo run -p ares-model --example nemochonk -- fixture CAPTURE_DIR [ROWS]
 //! ```
 //!
 //! `write` writes `OUT_DIR/nemochonk-<types>.gguf`, the tiny model with its MTP
@@ -22,13 +22,15 @@
 //! `BLOCK.gguf` is the file of the MTP block alone, for a model file without it.
 //!
 //! `fixture` prints the numbers of a dump that `tests/nemochonk.rs` holds the
-//! reference to (`tests/golden/nemochonk-tiny.txt`).
+//! reference to (`tests/golden/nemochonk-tiny.txt`). With `ROWS` it prints only the
+//! logits and the experts of the first rows, for a file in the published types
+//! (`tests/golden/nemochonk-tiny-shipped.txt`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use ares_gguf::Gguf;
-use ares_model::nemochonk::synthetic::{Holds, Synthetic, Types};
+use ares_model::nemochonk::synthetic::{Holds, Shape, Synthetic, Types};
 use ares_model::nemochonk::weights::{FeedForwardWeights, Moe};
 use ares_model::nemochonk::{
     Config, LogitRows, MtpState, MtpWeights, Recorder, Reference, SequenceState, Weights,
@@ -39,6 +41,9 @@ type AnyError = Box<dyn std::error::Error>;
 
 /// Every which logit the fixture keeps.
 const LOGIT_STEP: usize = 32;
+
+/// Every which cell's score the fixture keeps.
+const SCORE_STEP: usize = 4;
 
 fn main() -> Result<(), AnyError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -51,8 +56,10 @@ fn main() -> Result<(), AnyError> {
             compare(Path::new(model), &Dump::open(dump)?, rounded, block)
         }
         ["fixture", dump] => fixture(&Dump::open(dump)?),
+        ["fixture", dump, rows] => first_rows(&Dump::open(dump)?, rows.parse()?),
         _ => Err("usage: nemochonk write OUT_DIR [f32|shipped] [SEED] [TOKENS] | \
-                  compare MODEL.gguf CAPTURE_DIR [rounded] [BLOCK.gguf] | fixture CAPTURE_DIR"
+                  compare MODEL.gguf CAPTURE_DIR [rounded] [BLOCK.gguf] | \
+                  fixture CAPTURE_DIR [ROWS]"
             .into()),
     }
 }
@@ -124,6 +131,14 @@ impl Dump {
             cells.retain(|&cell| cell as usize <= row);
         }
         Some(lists)
+    }
+
+    /// The scores the indexer of `layer` gives the cells each row sees.
+    fn scores(&self, layer: usize) -> Option<Vec<Vec<f32>>> {
+        let file = format!("indexer_score-{layer}.0.f32");
+        let values = self.f32s(&file)?;
+        let rows = values.chunks_exact(self.width(&file)?).enumerate();
+        Some(rows.map(|(row, scores)| scores[..=row].to_vec()).collect())
     }
 
     /// The residual behind `layer`, stream after stream in each row: a value of every stream
@@ -263,6 +278,15 @@ fn compare(model: &Path, dump: &Dump, rounded: bool, block: Option<&Path>) -> Re
             let ours = (0..n).map(|row| seen.selection[&(layer, row)].0.clone());
             println!("layer {layer}: other cells in {} rows", differing(ours, &theirs));
         }
+        if let Some(theirs) = dump.scores(layer) {
+            // A row that sees no more than the budget has no scores in the reference.
+            let apart = theirs.iter().enumerate().flat_map(|(row, theirs)| {
+                let ours = &seen.selection[&(layer, row)].1;
+                ours.iter().zip(theirs).map(|(a, b)| (a - b).abs())
+            });
+            let apart = apart.fold(0.0f32, f32::max);
+            println!("layer {layer}: scores, largest difference {apart:.1e}");
+        }
         if let Some(sizes) = sizes(layer)
             && let Some(theirs) = dump.state(layer, sizes)
             && let Some(ours) = state.delta(layer)
@@ -328,26 +352,52 @@ fn compare(model: &Path, dump: &Dump, rounded: bool, block: Option<&Path>) -> Re
     Ok(())
 }
 
-fn fixture(dump: &Dump) -> Result<(), AnyError> {
-    let shape = Synthetic::tiny(1).shape;
-    let missing = |what: &str| format!("the dump has no {what}");
-    let logits = |file: &str, name: &str| -> Result<(), AnyError> {
-        let all = dump.f32s(file).ok_or_else(|| missing(file))?;
-        for (row, values) in all.chunks_exact(shape.n_vocab).enumerate() {
-            let kept: Vec<String> =
-                values.iter().step_by(LOGIT_STEP).map(|v| format!("{v:.5}")).collect();
-            println!("{name} {row} {}", kept.join(" "));
+fn missing(what: &str) -> String {
+    format!("the dump has no {what}")
+}
+
+fn list(values: &[u32]) -> String {
+    values.iter().map(u32::to_string).collect::<Vec<_>>().join(" ")
+}
+
+/// Prints the logits the fixture keeps of the first `rows` rows of `file`.
+fn print_logits(dump: &Dump, file: &str, name: &str, rows: usize) -> Result<(), AnyError> {
+    let all = dump.f32s(file).ok_or_else(|| missing(file))?;
+    for (row, values) in all.chunks_exact(Shape::tiny().n_vocab).enumerate().take(rows) {
+        let kept: Vec<String> =
+            values.iter().step_by(LOGIT_STEP).map(|v| format!("{v:.5}")).collect();
+        println!("{name} {row} {}", kept.join(" "));
+    }
+    Ok(())
+}
+
+fn first_rows(dump: &Dump, rows: usize) -> Result<(), AnyError> {
+    println!("tokens {}", list(&dump.tokens[..=rows]));
+    print_logits(dump, "logits.f32", "logits", rows)?;
+    print_logits(dump, "draft-logits.f32", "draft-logits", rows)?;
+    for layer in 0..Shape::tiny().layers.len() {
+        if let Some(experts) = dump.lists("ffn_moe_topk", layer) {
+            for (row, experts) in experts.iter().enumerate().take(rows) {
+                println!("experts {layer} {row} {}", list(experts));
+            }
         }
-        Ok(())
-    };
-    let list = |values: &[u32]| values.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+    }
+    Ok(())
+}
+
+fn fixture(dump: &Dump) -> Result<(), AnyError> {
+    let shape = Shape::tiny();
     println!("tokens {}", list(&dump.tokens));
-    logits("logits.f32", "logits")?;
+    print_logits(dump, "logits.f32", "logits", usize::MAX)?;
     println!(
         "draft-tokens {}",
         list(&numbers(&std::fs::read_to_string(dump.dir.join("draft-tokens.txt"))?)?)
     );
-    logits("draft-logits.f32", "draft-logits")?;
+    print_logits(dump, "draft-logits.f32", "draft-logits", usize::MAX)?;
+    // The links of the chain stand behind the cells whose next token the sequence has.
+    let all = dump.f32s("draft-logits.f32").ok_or_else(|| missing("draft-logits.f32"))?;
+    let links = all.chunks_exact(shape.n_vocab).skip(dump.tokens.len() - 1);
+    println!("drafts {}", list(&links.map(|row| largest(row) as u32).collect::<Vec<_>>()));
     for (layer, kind) in shape.layers.iter().enumerate() {
         for row in (0..dump.tokens.len()).rev().step_by(5) {
             if let Some(experts) = dump.lists("ffn_moe_topk", layer) {
@@ -356,6 +406,10 @@ fn fixture(dump: &Dump) -> Result<(), AnyError> {
             if kind.attention && row >= shape.top_k {
                 let cells = dump.cells(layer).ok_or_else(|| missing("indexer_top_k"))?;
                 println!("cells {layer} {row} {}", list(&cells[row]));
+                let scores = dump.scores(layer).ok_or_else(|| missing("indexer_score"))?;
+                let kept = scores[row].iter().step_by(SCORE_STEP);
+                let kept: Vec<String> = kept.map(|v| format!("{v:.6}")).collect();
+                println!("scores {layer} {row} {}", kept.join(" "));
             }
         }
         if !kind.attention {
