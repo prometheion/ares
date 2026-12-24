@@ -8,7 +8,9 @@
 //! A download is long and networks are not steady. Once something of a file is there, an outage is
 //! waited out for a long while ([`Pace::patience`](crate::client::Pace); for an optional file, only
 //! once a byte of it came in this fetch); what came is safe from a
-//! crash and a loss of power (`part.rs`); and whatever ends the download, it says what is kept.
+//! crash and a loss of power (`part.rs`); and whatever ends the download, it says what is kept. A
+//! file nobody asked for has a limit instead ([`Hub::unasked`]), and is given up as soon as the rate
+//! says that it would take longer.
 
 use std::borrow::Borrow;
 use std::fs::{self, File as DiskFile};
@@ -68,6 +70,12 @@ pub enum FetchError {
     Busy { path: PathBuf },
     #[error("{path}: {source}")]
     Io { path: PathBuf, source: io::Error },
+    #[error(
+        "{url}: {left} of it are left, which at {rate}/s take longer than the {} s a file nobody \
+         asked for may hold up a load; what came is kept",
+        limit.as_secs()
+    )]
+    TooSlow { url: String, left: Bytes, rate: Bytes, limit: Duration },
     #[error("the download was stopped; the same command goes on from what came of it")]
     Stopped,
 }
@@ -365,6 +373,23 @@ impl Download<'_> {
         self.begun.elapsed().saturating_sub(self.waited)
     }
 
+    /// Ends a download with a limit ([`Pace::limit`](crate::client::Pace)) that would take longer:
+    /// by its rate, once a twentieth of the limit says what that is.
+    fn in_time(&self, part: &Part) -> Result<(), FetchError> {
+        let Some(limit) = self.hub.pace().limit else { return Ok(()) };
+        let ran = self.begun.elapsed();
+        if ran < limit / 20 {
+            return Ok(());
+        }
+        let left = self.file.bytes - part.have().min(self.file.bytes);
+        let rate = self.fetched as f64 / ran.as_secs_f64().max(1e-3);
+        if left == 0 || ran.as_secs_f64() + left as f64 / rate <= limit.as_secs_f64() {
+            return Ok(());
+        }
+        let (url, left, rate) = (self.url.to_owned(), Bytes(left), Bytes(rate as u64));
+        Err(FetchError::TooSlow { url, left, rate, limit })
+    }
+
     /// How much the next range asks for.
     fn range(&self) -> u64 {
         let pace = self.hub.pace();
@@ -437,7 +462,9 @@ impl Download<'_> {
                 return Err(FetchError::Stopped);
             }
             match event {
-                Err(RecvTimeoutError::Timeout) => {}
+                // What does not answer at all ends by the waits of its request.
+                Err(RecvTimeoutError::Timeout) if self.fetched == 0 => {}
+                Err(RecvTimeoutError::Timeout) => self.in_time(part)?,
                 Err(RecvTimeoutError::Disconnected) => return cut("the request ended"),
                 Ok(Event::Begins { from, end: behind }) => {
                     // A server without ranges sends all of it: it is taken from the start.
@@ -457,6 +484,7 @@ impl Download<'_> {
                         fetched: self.fetched,
                         time: self.time(),
                     });
+                    self.in_time(part)?;
                 }
                 Ok(Event::Ends) if part.have() == end => return Ok(Ended::Whole),
                 Ok(Event::Ends) => return cut("the connection ended early"),

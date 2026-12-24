@@ -37,6 +37,16 @@ fn cache_home() -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cache-home")
 }
 
+/// The drafters the tests name for the file `model` where they say nothing of them, if Ares's table
+/// knows the model: the MTP block the file carries, or none. Named by nobody, a known model's first
+/// load fetches every drafter it has and measures them for minutes.
+pub fn drafters_of(model: &Path) -> Option<&'static str> {
+    let gguf = ares_gguf::Gguf::open(model).ok()?;
+    let data = |name: &str| gguf.tensor(name).map(|tensor| gguf.data(tensor));
+    ares_hub::table::family(gguf.architecture()?, &data)?;
+    Some(if ares_model::drafters::Full::mtp(&gguf).is_some() { "mtp" } else { "none" })
+}
+
 /// The port `offset` of a suite whose ports start at `ARES_TEST_PORT`, or at
 /// `base` when that is not set.
 pub fn port(base: u16, offset: u16) -> u16 {
@@ -52,11 +62,15 @@ pub const ENGLISH: &str = "Explain in three sentences why the sky is blue.";
 /// fails instead of hanging.
 pub const LIMIT: Duration = Duration::from_secs(60);
 
-/// `ares --model <model>` started on `port` with exactly `flags`; nothing it
-/// does may take longer than `limit`.
+/// `ares --model <model>` started on `port` with exactly `flags`, and the
+/// drafters of [`drafters_of`] where they name none; nothing it does may take
+/// longer than `limit`.
 pub fn serve_model(model: &Path, port: u16, flags: &[&str], limit: Duration) -> Server {
     let mut command = ares();
     command.arg("--model").arg(model).args(["--port", &port.to_string()]).args(flags);
+    if let Some(drafters) = drafters_of(model).filter(|_| !flags.contains(&"--drafters")) {
+        command.args(["--drafters", drafters]);
+    }
     Server::start(command, limit)
 }
 

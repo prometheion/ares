@@ -945,6 +945,30 @@ pub(crate) fn usable_cuda(options: &LoadOptions) -> Result<Vec<DeviceInfo>, Load
     Ok(used)
 }
 
+/// The devices a load with `options` would use, in words: the backend, and of each its number, name
+/// and memory. No device is opened.
+pub(crate) fn hardware(options: &LoadOptions) -> Result<String, LoadError> {
+    let (backend, _) = backend_of(options)?;
+    let used: Vec<(u32, String, u64)> = match backend {
+        Backend::Cuda => {
+            let used = usable_cuda(options)?.into_iter();
+            used.map(|info| (info.ordinal, info.name, info.total_memory)).collect()
+        }
+        Backend::Vulkan => {
+            let used = usable_vulkan(options)?.into_iter();
+            used.map(|info| (info.ordinal, info.name, info.total_memory)).collect()
+        }
+    };
+    Ok(hardware_said(backend, &used))
+}
+
+fn hardware_said(backend: Backend, used: &[(u32, String, u64)]) -> String {
+    let each = used.iter().map(|(ordinal, name, memory)| {
+        format!("{} {name} {memory}", backend.device_name(*ordinal))
+    });
+    format!("[{}]", join(each, ", "))
+}
+
 /// The Vulkan devices a load with `options` would use, as [`usable_cuda`].
 pub(crate) fn usable_vulkan(
     options: &LoadOptions,
@@ -1440,6 +1464,14 @@ fn split_rates(measured: &[Option<f64>], reported: &[f64]) -> (Vec<f64>, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hardware_of_a_load_is_its_backend_names_and_memory() {
+        let cards = [(0, "RTX 4070".to_owned(), 12), (1, "RTX 3060".to_owned(), 11)];
+        let said = hardware_said(Backend::Cuda, &cards);
+        assert_eq!(said, "[CUDA0 RTX 4070 12, CUDA1 RTX 3060 11]");
+        assert_ne!(said, hardware_said(Backend::Vulkan, &cards));
+    }
 
     /// Item 4 of chunk G2: a split's shares go by the copy rates measured at load where every
     /// device of several has one, else by the bandwidth the devices report.

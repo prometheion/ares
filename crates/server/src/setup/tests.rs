@@ -248,12 +248,31 @@ fn the_35b_gets_a_preset_that_drafts_by_default() {
     let mut terminal = Script::new(&["3", &quant, "y", "q4.ini"]);
     let path = run(&options(), &mut terminal, &mut steps).unwrap();
     let out = terminal.out;
-    assert!(out.contains("Loading it once to choose the drafter"), "{out}");
+    assert!(out.contains("Loading it once to choose what drafts"), "{out}");
+    assert!(out.contains("measures its drafters, for at most 8 minutes"), "{out}");
     assert!(!out.contains("no drafter"), "{out}");
     let presets = read(&path);
     assert_eq!(presets.models[0].id, "qwen4-35b-a3b");
     assert_eq!(presets.models[0].options.load.drafters, None);
     assert_eq!(steps.loaded[0].load.drafters, None);
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("drafters"));
+}
+
+/// Muse Glimmer has no MTP block and drafts with its DFlash drafter by default: its preset leaves
+/// that to the load too, which says what it chose.
+#[test]
+fn muse_glimmer_gets_a_preset_that_drafts_by_default() {
+    let mut steps = Fake::new("muse-drafts");
+    let kept = "dflash: what drafts on this machine (dflash 80.0 tok/s; none 40.0 tok/s)";
+    steps.load = Ok(vec![kept.to_owned()]);
+    let mut terminal = Script::new(&["4", "", "y", "muse.ini"]);
+    let path = run(&options(), &mut terminal, &mut steps).unwrap();
+    let out = terminal.out;
+    assert!(out.contains("Loading it once to choose what drafts"), "{out}");
+    assert!(out.contains(&format!("  drafter {kept}")), "{out}");
+    let presets = read(&path);
+    assert_eq!(presets.models[0].id, "muse-glimmer");
+    assert_eq!(presets.models[0].options.load.drafters, None);
     assert!(!std::fs::read_to_string(&path).unwrap().contains("drafters"));
 }
 
