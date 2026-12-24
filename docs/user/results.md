@@ -27,19 +27,15 @@ measurements, of builds since changed, are in
 | Machine | Setup | Engine | Prompt, 1 | Decode, 1 | 4 agents, turns a minute | 4 agents, tokens a second | VRAM | RAM |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | C | Qwen4-35B-A3B Q8, the RTX 4070 alone, 512K context | Ares | | | | | | |
-| | | llama.cpp | | | | | | |
 | | | Strata | | | | | | |
 | C | Qwen3.8-Flash-Next IQ2_XS, the RTX 4070 alone, 512K context | Ares | | | | | | |
-| | | llama.cpp | | | | | | |
 | | | Strata | | | | | | |
 | C | Qwen3.8-27B Q4_K_S, both cards | Ares | | | | | | |
 | | | llama.cpp | | | | | | |
 | C | Qwen4-35B-A3B Q8 and Flash-Next IQ2_XS at once, the RTX 4070 alone | Ares | | | | | | |
 | A | Qwen4-35B-A3B Q8 | Ares | | | | | | |
-| | | llama.cpp | | | | | | |
 | | | Strata | | | | | | |
 | A | Qwen3.8-Flash-Next IQ2_XS | Ares | | | | | | |
-| | | llama.cpp | | | | | | |
 | | | Strata | | | | | | |
 | A | Qwen3.8-27B Q4_K_S | Ares | | | | | | |
 | | | llama.cpp | | | | | | |

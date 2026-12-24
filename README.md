@@ -44,10 +44,8 @@ same time. Filled in for the first release; every number is in [Results](docs/us
 
 | Setup | Against | Prompt | Decode | Four agents | Memory |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B Q8, one RTX 4070 12 GB, about 22 GB of RAM | llama.cpp | | | | |
-| | Strata | | | | |
-| Qwen3.8-Flash-Next IQ2_XS, one RTX 4070 12 GB, about 22 GB of RAM | llama.cpp | | | | |
-| | Strata | | | | |
+| Qwen4-35B-A3B Q8, one RTX 4070 12 GB, about 22 GB of RAM | Strata | | | | |
+| Qwen3.8-Flash-Next IQ2_XS, one RTX 4070 12 GB, about 22 GB of RAM | Strata | | | | |
 | Qwen3.8-27B Q4_K_S, RTX 4070 + RTX 3060 | llama.cpp | | | | |
 | Qwen3.8-27B Q4_K_S, one RTX 4080 16 GB | llama.cpp | | | | |
 
