@@ -239,10 +239,12 @@ a layer or two before their records (`mixture/part/predict.rs`, `expert_store/ah
   (`Feed::follow_predictions`; a list of another step is ignored), each expert to its owner's
   half with two devices on every layer. `ExpertStore::ahead` takes them for a layer the step has
   not routed: what a tier holds or what is on its way is left alone, the rest is read into the RAM
-  tier as guesses, likeliest first, behind every demand read. A read ahead takes a slot only when
-  its read starts, and only room nobody uses (`Want::Spare`: a free slot, an unused guess, a copy
-  of an expert VRAM holds). It never displaces a member a later step may need (when it did, the
-  generating steps after a prompt read 14 experts a step from the file instead of 6 to 8).
+  tier as guesses, likeliest first, behind every demand read. `ExpertStore::ahead_observe` counts
+  the same predictions, picks and odds without queuing a read (an observation-only mode). A read
+  ahead takes a slot only when its read starts, and only room nobody uses (`Want::Spare`: a free
+  slot, an unused guess, a copy of an expert VRAM holds). It never displaces a member a later step
+  may need (when it did, the generating steps after a prompt read 14 experts a step from the file
+  instead of 6 to 8).
 - *Only what is picked more often than not.* Once the tiers hold what a text uses, an expert no
   tier holds is one the text has not used, and a prediction naming it is mostly wrong (3 % picked
   on two cards with `--ram 8G`). So the store counts, per prediction distance and list place,

@@ -540,6 +540,7 @@ impl<B: MixtureGpu> Breakdown<B> {
         let disk_miss_sum = sum_f32(&s.disk_miss_ms);
         let cpu_ms_sum = sum_f32(&s.cpu_ms);
         let cpu_done_ms_sum = sum_f32(&s.cpu_done_ms);
+        let ahead_miss_sum = sum_f32(&s.ahead_miss_ms);
         tracing::debug!(
             target: "ares_ds4_breakdown",
             "ds4 breakdown step={} kind={} detail={} rows={} batch={} total_ms={:.2} \
@@ -558,8 +559,10 @@ impl<B: MixtureGpu> Breakdown<B> {
              split_link_experts={} split_pred_cpu_ms={:.2} split_pred_link_ms={:.2} \
              split_pred_max_ms={:.2} split_cpu_ms={:.2} split_cpu_queue_ms={:.2} \
              split_link_queue_ms={:.2} split_max_ms={:.2} failed_reads={} promotions={} \
-             loans={} evictions={} demotions={} moved_slots={} predicted={} ahead_reads={} \
-             ahead_read_bytes={} ahead_used={} wait_ms={:.2} wait_cpu_ms={:.2} \
+             loans={} evictions={} demotions={} moved_slots={} predicted={} predicted_picked={} \
+             predicted_in_file={} predicted_in_file_picked={} ahead_reads={} \
+             ahead_read_bytes={} ahead_used={} ahead_wasted={} ahead_left={} \
+             ahead_miss_n={} ahead_miss_sum_ms={:.2} wait_ms={:.2} wait_cpu_ms={:.2} \
              wait_ram_ms={:.2} wait_file_ms={:.2} wait_way_ms={:.2} waits_cpu={} \
              waits_ram={} waits_file={} waits_way={} engram_ask_ms={:.2} \
              engram_wait_ms={:.2} engram_reqs={} engram_done={} engram_bytes={} \
@@ -633,9 +636,16 @@ impl<B: MixtureGpu> Breakdown<B> {
             s.demotions,
             s.moved_slots,
             s.predicted,
+            s.predicted_picked,
+            s.predicted_in_file,
+            s.predicted_in_file_picked,
             s.ahead_reads,
             s.ahead_read_bytes,
             s.ahead_used,
+            s.ahead_wasted,
+            s.ahead_left,
+            s.ahead_miss_ms.len(),
+            ahead_miss_sum,
             s.wait_ms,
             s.wait_last_ms[0],
             s.wait_last_ms[1],
@@ -708,9 +718,21 @@ mod tests {
             hits: 7,
             miss_from_ram: 3,
             upload_bytes: 100,
+            predicted: 12,
+            predicted_picked: 5,
+            predicted_in_file: 4,
+            predicted_in_file_picked: 2,
+            ahead_reads: 3,
+            ahead_read_bytes: 300,
+            ahead_used: 2,
+            ahead_wasted: 1,
+            ahead_left: 1,
+            ahead_miss_ms: vec![0.5],
             ..Default::default()
         };
         breakdown.log("decode", "row", 1, false, 10.0, Some(&stats));
         assert_eq!(breakdown.step, 1);
+        breakdown.log("decode", "row", 1, false, 10.0, None);
+        assert_eq!(breakdown.step, 2);
     }
 }

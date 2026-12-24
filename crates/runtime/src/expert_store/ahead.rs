@@ -137,6 +137,8 @@ impl Odds {
 enum State {
     /// A tier held it or it was on its way when it was named: nothing to read.
     Held,
+    /// In no tier, and observed without a read ([`ExpertStore::ahead_observe`]).
+    Observed,
     /// In no tier: waits in the guess queue for room.
     Queued,
     /// Its read has started.
@@ -263,15 +265,36 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// Nothing happens between steps, for a layer whose record has arrived, or for a
     /// drafter's layer.
     pub fn ahead(&mut self, layer: usize, experts: &[u32], distance: usize, rows: usize) {
+        self.ahead_predict(layer, experts, distance, rows, true);
+    }
+
+    /// Counts a prediction exactly like [`ExpertStore::ahead`] but reads nothing: experts no
+    /// tier holds stay named as observed, are counted in `predicted`, `predicted_picked`,
+    /// `predicted_in_file` and `predicted_in_file_picked` and teach `ahead_odds`, and no
+    /// guess enters the RAM tier. It is the observation-only mode of the decode prediction.
+    pub fn ahead_observe(&mut self, layer: usize, experts: &[u32], distance: usize, rows: usize) {
+        self.ahead_predict(layer, experts, distance, rows, false);
+    }
+
+    fn ahead_predict(
+        &mut self,
+        layer: usize,
+        experts: &[u32],
+        distance: usize,
+        rows: usize,
+        read: bool,
+    ) {
         if !self.in_step
             || self.phase.get(layer) != Some(&Phase::Ahead)
             || self.layers[layer].drafter
         {
             return;
         }
-        self.ahead.predicted = true;
+        if read {
+            self.ahead.predicted = true;
+        }
         let n_experts = self.heat.n_experts();
-        let mut read = Vec::new();
+        let mut want = Vec::new();
         for (place, &expert) in experts.iter().enumerate() {
             if expert as usize >= n_experts {
                 continue;
@@ -280,7 +303,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             let class = Odds::class(rows, distance, place);
             if let Some((state, named)) = self.ahead.named.get_mut(&key) {
                 // A nearer prediction counts for the expert from now on.
-                if *state == State::Queued && class.0 < named.0 {
+                if matches!(*state, State::Queued | State::Observed) && class.0 < named.0 {
                     *named = class;
                 }
                 continue;
@@ -293,14 +316,16 @@ impl<D: SlotDevice> ExpertStore<D> {
                 || ram.is_loading(expert);
             let state = if held {
                 State::Held
-            } else {
-                read.push(expert);
+            } else if read {
+                want.push(expert);
                 State::Queued
+            } else {
+                State::Observed
             };
             self.ahead.named.insert(key, (state, class));
         }
-        if !read.is_empty() {
-            self.guesses.guess(&mut self.ram.sets, layer, &read, self.step);
+        if !want.is_empty() {
+            self.guesses.guess(&mut self.ram.sets, layer, &want, self.step);
         }
     }
 
@@ -361,7 +386,7 @@ impl<D: SlotDevice> ExpertStore<D> {
                 self.stats.predicted_in_file_picked += u64::from(picked);
             }
             match state {
-                State::Held => {}
+                State::Held | State::Observed => {}
                 State::Queued => self.stats.ahead_left += 1,
                 State::Reading(read) if picked => {
                     self.stats.ahead_used += 1;
@@ -391,7 +416,7 @@ impl<D: SlotDevice> ExpertStore<D> {
     pub(super) fn ahead_end_step(&mut self, step_ms: Option<f64>) {
         for (_, (state, _)) in std::mem::take(&mut self.ahead.named) {
             match state {
-                State::Held => {}
+                State::Held | State::Observed => {}
                 State::Queued => self.stats.ahead_left += 1,
                 State::Reading(_) | State::Arrived => self.stats.ahead_wasted += 1,
             }

@@ -380,6 +380,39 @@ fn reads_ahead_start_where_predictions_have_been_picked_more_often_than_not() {
 }
 
 #[test]
+fn observing_a_prediction_counts_its_picks_without_reading() {
+    let mut rig = rig(4, 8, recent_first);
+    rig.store.begin_step().unwrap();
+    rig.store.routed(0, &[1]).unwrap();
+    rig.settle();
+    let named = cold(&rig, 1, 2);
+    rig.store.ahead_observe(1, &named, 1, 1);
+    rig.store.poll().unwrap();
+    rig.settle();
+    assert_eq!((rig.store.stats().predicted, rig.store.stats().ahead_reads), (2, 0));
+    assert_eq!(rig.store.stats().guess_reads, 0, "observe starts no read");
+    for &expert in &named {
+        assert!(!rig.store.in_ram(1, expert), "observe moves no expert into RAM");
+        assert!(!rig.store.in_vram(1, expert));
+    }
+    assert_eq!(rig.store.routed(1, &[named[0]]).unwrap(), 1);
+    rig.settle();
+    rig.assert_usable(1, named[0]);
+    rig.store.end_step().unwrap();
+    rig.settle();
+    let stats = rig.store.take_stats();
+    assert_eq!((stats.predicted, stats.predicted_picked), (2, 1));
+    assert_eq!((stats.predicted_in_file, stats.predicted_in_file_picked), (2, 1));
+    assert_eq!(
+        (stats.ahead_reads, stats.ahead_used, stats.ahead_wasted, stats.ahead_left),
+        (0, 0, 0, 0)
+    );
+    let odds = rig.store.ahead_odds();
+    assert_eq!(odds[0][0], (1.0, 1.0));
+    assert_eq!(odds[0][1], (1.0, 0.0));
+}
+
+#[test]
 fn a_step_predicts_only_as_far_as_a_place_is_worth_a_read_and_now_and_then() {
     let mut rig = rig(4, 8, recent_first);
     // Before any counts no place qualifies: one step in eight predicts, as far as it can.
@@ -1019,6 +1052,35 @@ mod hybrid {
             rig.until("settled", |store| store.is_settled() && store.device(0).waiting() == 0);
             rig.store.return_scratch(0).unwrap();
         }
+    }
+
+    #[test]
+    fn a_ram_expert_guessed_ahead_is_served_to_the_cpu_by_route_row() {
+        let mut rig = rig(4, 4, Serve::Cpu);
+        let act = rig.act.clone();
+        rig.store.begin_step().unwrap();
+        rig.store.guess_experts(1, &[3]);
+        rig.until("the guess", |store| store.in_ram(1, 3));
+        rig.store.ahead_observe(1, &[3, 5], 1, 1);
+        let mut routing = rig.store.route_row(1, &[3], &act, f32::INFINITY).unwrap();
+        assert_eq!(routing.missing, 0);
+        let cpu = routing.cpu.take().expect("the RAM hit goes to the CPU");
+        assert_eq!(cpu.experts(), &[3]);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !cpu.is_done() {
+            assert!(Instant::now() < deadline, "the CPU job never ended");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        let mut out = vec![0.0f32; 256];
+        rig.store.finish_row_cpu(cpu, &mut out).unwrap();
+        assert_close(&out, &reference(1, &act, &[group(3, 1.0)]));
+        rig.store.end_step().unwrap();
+        rig.until("settled", |store| store.is_settled() && store.device(0).waiting() == 0);
+        let stats = rig.store.take_stats();
+        assert_eq!((stats.predicted, stats.predicted_picked), (2, 1));
+        assert_eq!((stats.predicted_in_file, stats.predicted_in_file_picked), (1, 0));
+        assert_eq!(stats.ahead_reads, 0);
+        assert_eq!((stats.cpu_experts, stats.cpu_pairs), (1, 1));
     }
 
     #[test]
