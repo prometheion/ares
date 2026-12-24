@@ -4673,9 +4673,9 @@ impl<B: MixtureGpu> Part<B> {
 
             // Add the routed contributions in pick order, whatever order the tiers
             // let them be computed in, so a residency change cannot change the sum.
+            bd_start(&mut self.breakdown, step, DENSE)?;
             // SAFETY: every contribution was written before this code on the same
             // stream, and out/shared_result are live scratch rows.
-            bd_start(&mut self.breakdown, step, DENSE)?;
             unsafe {
                 for (index, &weight) in weights.iter().enumerate() {
                     let contrib = contrib_base.offset(index as u64 * n as u64 * 4);

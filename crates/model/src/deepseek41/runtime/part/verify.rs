@@ -292,7 +292,7 @@ impl<B: MixtureGpu> Part<B> {
             || ff == 0
             || a.head_dim == 0
             || a.output_groups == 0
-            || q_dim % a.output_groups != 0
+            || !q_dim.is_multiple_of(a.output_groups)
         {
             return false;
         }
@@ -359,10 +359,10 @@ impl<B: MixtureGpu> Part<B> {
                 }
             }
         }
-        if let Some(late) = self.late {
-            if (0..self.config.n_layer).any(|layer| late.work(layer, 0, false) != LayerWork::Full) {
-                return false;
-            }
+        if let Some(late) = self.late
+            && (0..self.config.n_layer).any(|layer| late.work(layer, 0, false) != LayerWork::Full)
+        {
+            return false;
         }
         let base = &slice[0];
         if base.slot >= self.max_slots || base.replay || base.skip || base.wanted.is_none() {
@@ -1510,7 +1510,7 @@ impl<B: MixtureGpu> Part<B> {
 
             // Stateful attention, compressor, selection and window writes in
             // row order inside the layer.
-            for j in 0..rows as usize {
+            for (j, selected_row) in selected.iter_mut().enumerate().take(rows as usize) {
                 let r = r0 + j;
                 let meta = &metas[r];
                 let x_row = x.offset(j as u64 * n as u64 * 4);
@@ -1555,7 +1555,7 @@ impl<B: MixtureGpu> Part<B> {
                     o_row,
                     cells_out,
                     mask_out,
-                    &mut selected[j],
+                    selected_row,
                 )?;
                 self.verify_copy_window_to_delta(
                     stream, slot, layer, meta.pos, delta_new, window_off,
@@ -1815,13 +1815,12 @@ impl<B: MixtureGpu> Part<B> {
 
             // Routed experts stay row-ordered inside the layer so the store's
             // step, pick order and residency semantics are exactly `moe`'s.
-            for j in 0..rows as usize {
+            for (j, (ids, weights)) in routes.iter().enumerate().take(rows as usize) {
                 let x_row = x.offset(j as u64 * n as u64 * 4);
                 let out_row = moe_out.offset(j as u64 * n as u64 * 4);
                 let shared_row = shared_out.offset(j as u64 * n as u64 * 4);
                 self.store.device_mut(0).fence(stream).map_err(store_error)?;
                 self.prepare_prune();
-                let (ids, weights) = &routes[j];
                 self.verify_moe_routed_row(step, layer, x_row, out_row, shared_row, ids, weights)?;
             }
             // SAFETY: moe_out and h2 are both `rows * hc * n` / `rows * n`.

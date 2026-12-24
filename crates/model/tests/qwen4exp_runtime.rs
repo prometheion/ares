@@ -25,6 +25,7 @@ use ares_cuda::{CacheFormat, Device, Wait, device_count};
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_gpu::GpuDevice;
 use ares_model::lora::LoraSet;
+use ares_model::mixture::MixtureGpu;
 use ares_model::qwen4exp::device::{HandOver, StageReport};
 use ares_model::qwen4exp::device::{
     ModelOptions, MtpDrafted, MtpWindow, Options, Qwen4Exp, Qwen4Gpu, Rows, Session,
@@ -5585,7 +5586,7 @@ where
 
 /// The model's reports have what the load of its made-up drafter measured, once: a mixture
 /// measures no table of the device layout itself, so the drafter's Q8_0 is its own.
-fn assert_drafter_layouts_reported<B: MixtureGpu>(model: &Qwen4Exp<B>) {
+fn assert_drafter_layouts_reported<B: MixtureGpu + Qwen4Gpu>(model: &Qwen4Exp<B>) {
     let loads: Vec<_> = model.reports().into_iter().filter_map(|r| r.dflash).collect();
     let [load] = loads.as_slice() else { panic!("one part drives the drafter: {loads:?}") };
     eprintln!("RES the drafter's layouts: {load:?}");

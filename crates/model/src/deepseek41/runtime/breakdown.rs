@@ -274,12 +274,12 @@ impl<B: MixtureGpu> Breakdown<B> {
         let mut i = 1;
         while i < self.used {
             let end = self.marks[i];
-            if end != START && self.marks[i - 1] == START {
-                if let Ok(v) = self.events[i].elapsed_ms_since(&self.events[i - 1]) {
-                    if (end as usize) < PHASES {
-                        ms[end as usize] += f64::from(v);
-                    }
-                }
+            if end != START
+                && self.marks[i - 1] == START
+                && let Ok(v) = self.events[i].elapsed_ms_since(&self.events[i - 1])
+                && (end as usize) < PHASES
+            {
+                ms[end as usize] += f64::from(v);
             }
             i += 1;
         }
@@ -461,11 +461,13 @@ mod tests {
             (0, 0, 0, 0, false)
         );
         assert_eq!(breakdown.router_sync_ms, 0.0);
-        let mut stats = StoreStats::default();
-        stats.picks = 10;
-        stats.hits = 7;
-        stats.miss_from_ram = 3;
-        stats.upload_bytes = 100;
+        let stats = StoreStats {
+            picks: 10,
+            hits: 7,
+            miss_from_ram: 3,
+            upload_bytes: 100,
+            ..Default::default()
+        };
         breakdown.log("decode", "row", 1, false, 10.0, Some(&stats));
         assert_eq!(breakdown.step, 1);
     }
