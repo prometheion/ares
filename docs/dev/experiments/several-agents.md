@@ -28,7 +28,7 @@ builds beside it. The first token is that of the turns after the first.
 | --- | ---: | ---: |
 | The whole run | 257 s | 162, 178 s |
 | Later turns that read all of their text again | 6 of 16 | none |
-| Rows replayed | 103 130 | 85, 196 |
+| Rows replayed | 52 051 | 85, 196 |
 | First token, median | 25.9 s | 11.9, 13.6 s |
 | First token, the longest | 114.5 s | 55.9, 65.7 s |
 | Decode, median over the replies | 55 ms a token | 53, 55 ms |
@@ -42,7 +42,7 @@ of main.
 | --- | ---: | ---: |
 | The whole run | 241 s | 173 s |
 | Later turns that read all of their text again | 4 of 12 | none |
-| Rows replayed | 63 223 | 14 |
+| Rows replayed | 31 989 | 14 |
 | First token, median | 29.3 s | 21.6 s |
 | First token, the longest | 122.0 s | 84.8 s |
 | Decode, median over the replies | 105 ms a token | 79 ms |
@@ -52,8 +52,8 @@ of main.
 Decode is measured between prompts that are read, so fewer replays make it look faster; it is not a
 claim about a step.
 
-Main's turns that read all of their text did so for want of a checkpoint place. Two agents with longer tool runs show
-the other loss: `--agents 2 --turns 4 --reply-tokens 120 --tool-chars 16000 --tool-seconds 15 --stagger
+Main's turns that read all of their text did so for want of a checkpoint place. Two agents with longer
+tool runs show the other loss: `--agents 2 --turns 4 --reply-tokens 120 --tool-chars 16000 --tool-seconds 15 --stagger
 20`, `--parallel 2`, other lanes' builds on the machine (load 9 to 13, main first).
 
 | Flash-Next, two agents | Main | Branch |
@@ -61,7 +61,7 @@ the other loss: `--agents 2 --turns 4 --reply-tokens 120 --tool-chars 16000 --to
 | The whole run | 171 s | 121 s |
 | Prompt tokens of later turns found in the cache | 55 % | 72 % |
 | Turns that found only the first 6 900 tokens of a text of 9 400 to 17 000, the K and V beyond gone | 3 of 6 | none |
-| Rows replayed | 31 754 | 1 |
+| Rows replayed | 16 138 | 1 |
 | First token of later turns, median, longest | 22.5, 50.8 s | 10.1, 11.9 s |
 | Decode, median over the replies | 26 ms a token | 23 ms |
 | Experts read from the drive | 48 017 | 31 832 |
@@ -78,8 +78,10 @@ the first table, beside other lanes' builds, main first):
 | Written to the drive | 2.9 GB | 2.9 GB | 2.8 GB | 2.8 GB |
 | The tier in RAM at the end | 10.62 GiB | 10.38 GiB | 10.31 GiB | 9.94 GiB |
 
-These times hold no comparison: the drive and the cores were shared. Six places spare 128 replayed rows
-of 191 000 cached and take 350 MiB more from the experts than three.
+These times hold no comparison: the drive and the cores were shared, and the run with six places was the
+fastest. Six places spare 128 replayed rows of 191 000 cached and take 350 MiB more from the experts than
+three. So three rest on the count of replayed rows here and on the made-up histories below, whose
+places cost next to nothing; a quiet A B A B of three against six places was not run.
 
 The 35B as in the second table, with `--cache`: main 197 s, 142 rows replayed, first token 20.9 s in the
 median and 73 s at the longest; the branch 195 s, 14 rows, 21.1 and 88 s; the tier at the end 8.91 and
@@ -106,17 +108,49 @@ builds (load 9 to 19), so compare their counts and not their times.
   If the issue's prompt did the same, its 609 tokens a second over the 496 203 new ones are 1 284 over
   all 1 046 603.
 - **The cold prompt** loses next to nothing to the kept conversation at this size, on main either
-  (1 759 tokens a second beside it, 1 679 without). It is read in three steps of up to 32 768 rows, each
-  reads what is not in RAM once, and with `--ram 9G` most experts come from the drive anyway. The branch
-  keeps both conversations: 1.5 GiB times three steps is a few seconds against a minute for each. That
-  is 1 to 3 % more experts read. So the weighing gave nothing up here, and the loss of the issue did not
-  show on main: the case is too small on this machine.
-- **At the size of the issue**, by its own numbers: a cold prompt of 1 046 603 tokens takes 32 such
-  steps, the kept 3.83 GiB are 123 GiB more to read, and it took about 540 s longer. The conversation
-  would have spared its next turn about 560 s, half as likely after another request: 280 s. So the rule
-  gives it up there. The unit test
-  `a_conversation_gives_way_to_a_long_prompt_that_reads_the_experts_from_the_drive` holds it to that; it
-  was not run on a real model.
+  (1 759 tokens a second beside it, 1 679 without). It is read in three steps of up to 32 768 rows, and
+  with `--ram 9G` most experts come from the drive anyway. The branch keeps both conversations, which is
+  1 to 3 % more experts read.
+
+**A pool that fills.** In the issue the context is as long as the prompt, so the pool of pages has no
+room for the kept conversation beside it: the cache gives it up from its end as the prompt comes.
+IQ3_XXS on the RTX 4070 alone, `--ram 6.6G --parallel 1 --context 262144`, where VRAM and RAM hold all
+experts between prompts; beside other lanes' builds, load 9 falling to 3, main alone:
+
+| In this order, one server | Tokens | From the cache, all replayed | First token | Experts from the drive |
+| --- | ---: | ---: | ---: | ---: |
+| Cold, `cache_prompt: false` | 234 423 | 0 | 117.9 s | 15 991 |
+| The long prompt, cold | 242 495 | 0 | 127.4 s | 15 685 |
+| Shares its first half | 245 080 | 124 800 | 158.4 s | 17 919 |
+| The first again, beside 1.54 GiB of kept K and V | 234 423 | 0 | 129.1 s | 16 054 |
+
+- **The resumed prompt slower than a cold one** shows on main: 158 s against 127 s. It replays all that
+  it found. This branch does not change that.
+- **The halved cold prompt** does not show. The last run is 9 % behind the first, in one run each beside
+  other work, and reads as many experts from the drive.
+
+**What a displaced byte costs a prompt read in wide steps.** The same cold prompt of 119 272 tokens
+(four steps) with Q6_K on the RTX 4070 alone, a fresh server each, beside other lanes' builds (load 2 to
+11), so the bytes are sound and the times are not:
+
+| `--ram` | Read from the drive during the prompt | Waited for experts | First token |
+| --- | ---: | ---: | ---: |
+| 6G | 63.3, 60.7 GB | 25.6, 23.4 s | 64.7, 66.2 s |
+| 9G | 47.0 GB | 34.3 s | 75.5 s |
+| 12G | 33.4, 33.3 GB | 39.7, 15.7 s | 108.6, 56.9 s |
+
+- 6 GiB less for the tier are 28 to 30 GB more to read in four steps: 1.1 to 1.2 reads for each displaced
+  byte and step. The rule counts one.
+- What that costs in time these runs do not settle: the quietest pair is 9 s apart, a third of what the
+  drive needs for the bytes (about 1 GB/s here), since it reads beside the compute; the first run at 12G
+  shared the drive and was the slowest of all.
+
+**At the size of the issue** the rule therefore keeps the conversation on most drives. A cold prompt of
+1 046 603 tokens takes 32 such steps, so 3.83 GiB are 132 GB to read: 44 s at 3 GB/s, against 243 s that
+the next turn would be spared at even odds. It gives way on a drive below about 0.54 GB/s (the unit test
+`the_conversation_of_483_gives_way_to_a_cold_prompt_on_a_slow_drive_alone`). The issue saw 540 s lost,
+which this account does not explain unless its drive gave 0.24 GB/s or less. The counters
+`ares_expert_read_bytes_total` and `ares_expert_wait_microseconds_total` of such a run would tell.
 
 ### Made-up histories
 
@@ -163,4 +197,4 @@ What was tried on the seeds 0 to 99 (sum of both ways, seconds, without a drive 
 
 So without a drive the number of places decides, and three do with one. How likely the turn is and how
 long it is away move the sum by 2 % at most in these histories; both matter where a conversation does
-not come back, which #483 is.
+not come back.
