@@ -446,10 +446,11 @@ impl Shared {
             (Some(why), _) => tracing::info!(model = %entry.preset.id, "{status} ({why})"),
             (None, _) => tracing::info!(model = %entry.preset.id, "{status}"),
         }
-        // The start of a server's one model and its end are told as the server's own.
-        if status != "failed" && status != "loaded" && crate::say::names_models() {
+        // A load that ends well says so itself, and that of a server's one model is its start.
+        let loads = status == "loading" && say::names_models();
+        if loads || matches!(status, "unloading" | "unloaded") {
             let why = reason.as_ref().map_or(String::new(), |why| format!(" ({why})"));
-            say!("{:<10}{}{why}", capital(status), crate::say::name(&entry.preset.id));
+            say!("{:<10}{}{why}", capital(status), say::name(&entry.preset.id));
         }
         let _ = self.events.send(ModelEvent { model: entry.preset.id.clone(), status, reason });
     }
