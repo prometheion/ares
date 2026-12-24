@@ -4451,8 +4451,7 @@ impl<B: MixtureGpu> Part<B> {
                     }
                 }
                 let pass_has = ids.iter().any(|&expert| {
-                    !cpu_experts.contains(&expert)
-                        && residents.contains(&expert) == (pass == 0)
+                    !cpu_experts.contains(&expert) && residents.contains(&expert) == (pass == 0)
                 });
                 if pass_has {
                     bd_start(&mut self.breakdown, step, EXPERTS)?;
