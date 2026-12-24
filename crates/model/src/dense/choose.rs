@@ -41,8 +41,10 @@
 //! **When the probe times.** The fastest of a few runs in a row does not help where the device is
 //! slow for all of them: another program's work on it, a clock on its way up, a driver that
 //! watches a kernel (NVIDIA's Vulkan driver runs one 4 times slower for a second, #533). So the
-//! shapes are timed in passes, each over all of them, until the two fastest times of each agree
-//! within [`AGREE_WITHIN`], in [`MOST_PASSES`] at most. And a timed run starts behind launches
+//! shapes are timed in passes, each over all of them, until the two fastest times of each at the
+//! rows of a decode step agree within [`AGREE_WITHIN`], in [`MOST_PASSES`] at most. (The rows of
+//! a prompt group take three times as long and only choose between assignments that differ by
+//! much more than the noise: the first pass times them.) And a timed run starts behind launches
 //! of the same product that do not count, so that the device is still busy with those while the
 //! host records and submits the run: on Vulkan the start's stamp goes out in a submission of its
 //! own, and the time the device then waited for the host counted as the kernels'.
@@ -62,11 +64,8 @@
 //! layout. Decode steps come first: a token is waited for one step at a
 //! time, so by default an assignment is taken only if it does not make the
 //! decode step slower, and of those the one that reads prompts fastest. What
-//! "not slower" means is about two percent of the group's time, more than a
-//! probe's noise ([`tie_limit`]: many matrices share a shape, so a shape whose
-//! cost lies at the limit would send a tenth of the model to the one side in
-//! one load and to the other in the next; the limit is therefore put where no
-//! shape lies near it); of assignments that are equal in both, the one with the most
+//! "not slower" means is [`AS_GOOD_WITHIN`], two percent of the group's
+//! time; of assignments that are equal in both, the one with the most
 //! matrices in the device layout is taken, because there the exact
 //! arithmetic costs nothing. The decode rows are one, or the rows of a
 //! window when the model verifies its own drafts in every step, where the
@@ -140,15 +139,15 @@ impl Default for Layouts {
 }
 
 /// An assignment whose cost (a fraction that is 1 in the file's layout, or
-/// the weighted sum of two) is within a limit between these two of the
-/// cheapest counts as as good ([`tie_limit`]); of those the one that reads prompts fastest is taken, and of equals
+/// the weighted sum of two) is within this of the cheapest counts as as
+/// good; of those the one that reads prompts fastest is taken, and of equals
 /// the one with the most matrices in the device layout. It is what the
 /// choice may cost a group's decode time at most, and the noise of a probe:
 /// the same shape measured in two loads differs by one to three percent
 /// (clocks, and whatever else ran), and at half a percent a third of the
 /// matrices were left in the file's layout by that noise, a different third
 /// in every load, which made the numbers of two loads of a model differ.
-const AS_GOOD_WITHIN: [f64; 2] = [0.01, 0.03];
+const AS_GOOD_WITHIN: f64 = 0.02;
 /// The most bytes of weights (or the L2 cache and a quarter, if that is more)
 /// and of results a probe product moves. A larger matrix is probed with fewer
 /// rows; both layouts are bound by memory there.
@@ -168,7 +167,7 @@ const BURST_MANY: u32 = 2;
 /// The part of a run's launches that go ahead of it without counting, at least one.
 const LEAD_PART: u32 = 4;
 /// Two times of a product agree when they are this close: the noise of a probe, as in
-/// [`AS_GOOD_WITHIN`] without what else ran.
+/// [`AS_GOOD_WITHIN`].
 const AGREE_WITHIN: f64 = 0.02;
 /// The most passes over the shapes; two do where nothing disturbs the device.
 const MOST_PASSES: usize = 6;
@@ -486,9 +485,6 @@ pub(crate) struct Chooser<'a, B: Gpu = Cuda> {
     /// Milliseconds of preparing rows of a width in each form
     /// (`[int8, f16]`), by how, width and rows.
     preps: HashMap<(Prep, u32, u32), [Least; 2]>,
-    /// The limit up to which a matrix in the device layout counts as as good as in the file's
-    /// ([`tie_limit`] over the shapes probed).
-    as_good: f64,
     report: LayoutReport,
 }
 
@@ -520,7 +516,6 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             timed: HashMap::new(),
             least: Vec::new(),
             preps: HashMap::new(),
-            as_good: tie_limit([]),
             report: LayoutReport {
                 prompt_rows: prompt_rows.clamp(1, PROBE_PROMPT_ROWS),
                 full_rate: kernels.tensor_cores_full_rate(),
@@ -682,9 +677,8 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             };
             units.entry(key).or_default().push(i);
         }
-        // Per unit: its groups, its combinations with what each costs above the cheapest and its
-        // prompt fraction, and the times of each combination (the last: the file's layout).
-        let mut weighed = Vec::with_capacity(units.len());
+        let mut decided: Vec<Vec<WeightLayout>> = vec![Vec::new(); groups.len()];
+        let (mut decode_ms, mut prompt_ms) = ([0.0f64; 2], [0.0f64; 2]);
         for ((kind, _), members) in units {
             let slack = match kind {
                 0 => prompt_slack,
@@ -729,26 +723,17 @@ impl<'a, B: Gpu> Chooser<'a, B> {
                 })
                 .collect();
             let cheapest = costs.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
-            let above: Vec<(f64, f64)> =
-                costs.iter().map(|(cost, prompt)| (cost - cheapest, *prompt)).collect();
-            let ms: Vec<[f64; 2]> = picks.iter().map(|pick| times(pick)).collect();
-            weighed.push((members, picks, above, ms, reference));
-        }
-        let as_good = tie_limit(weighed.iter().flat_map(|u| u.2.iter().map(|(above, _)| *above)));
-        let mut decided: Vec<Vec<WeightLayout>> = vec![Vec::new(); groups.len()];
-        let (mut decode_ms, mut prompt_ms) = ([0.0f64; 2], [0.0f64; 2]);
-        for (members, picks, above, ms, reference) in weighed {
             // Of the combinations that are as good, the one that reads
             // prompts fastest; of equals the first, which has the most
             // matrices in the device layout.
             let mut best = 0;
             let mut best_prompt = f64::INFINITY;
-            for (i, (above, prompt)) in above.iter().enumerate() {
-                if *above <= as_good && *prompt < best_prompt - 1e-9 {
+            for (i, (cost, prompt)) in costs.iter().enumerate() {
+                if *cost <= cheapest + AS_GOOD_WITHIN && *prompt < best_prompt - 1e-9 {
                     (best, best_prompt) = (i, *prompt);
                 }
             }
-            let chosen = ms[best];
+            let chosen = times(&picks[best]);
             let finite = |ms: f64| if ms.is_finite() { ms } else { 0.0 };
             decode_ms = [decode_ms[0] + finite(reference[0]), decode_ms[1] + finite(chosen[0])];
             prompt_ms = [prompt_ms[0] + finite(reference[1]), prompt_ms[1] + finite(chosen[1])];
@@ -824,17 +809,17 @@ impl<'a, B: Gpu> Chooser<'a, B> {
         shapes.sort_by_key(|(probe, ..)| *probe);
         let mut preps: Vec<_> = self.preps.keys().copied().collect();
         preps.sort_by_key(|(_, n_in, n)| (*n_in, *n));
-        let open = |times: &[Least]| times.iter().any(|t| !t.agrees(AGREE_WITHIN));
+        let open = |times: [Least; 2]| times.iter().any(|t| !t.agrees(AGREE_WITHIN));
         for _ in 1..MOST_PASSES {
             let mut again = false;
             for ((ty, n_out, n_in), rows, t) in shapes.iter().map(|(_, key, t)| (key.0, key.1, t)) {
-                if open(self.least[t.probe].as_flattened()) {
-                    self.time(ty, n_out, n_in, rows, t.eligible, room, t.probe)?;
+                if open(self.least[t.probe].map(|rows| rows[0])) {
+                    self.time(ty, n_out, n_in, rows, t.eligible, room, t.probe, 1)?;
                     again = true;
                 }
             }
             for &(prep, n_in, n) in &preps {
-                if open(&self.preps[&(prep, n_in, n)]) {
+                if open(self.preps[&(prep, n_in, n)]) {
                     self.time_prep(prep, n_in, n, room)?;
                     again = true;
                 }
@@ -850,11 +835,6 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             let ms = self.preps[&(prep, n_in, n)].map(ms);
             self.report.preparations.push((n_in, n, ms));
         }
-        self.as_good = tie_limit(self.report.probes.iter().map(|p| {
-            let (device, file) = (p.device_ms.map(f64::from), p.file_ms.map(f64::from));
-            relative_cost(device, file, 0.0, prompt_weight)
-                - relative_cost(file, file, 0.0, prompt_weight)
-        }));
         groups.iter().map(|group| self.cost(group, prompt_weight, room)).collect()
     }
 
@@ -885,7 +865,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
                 let (device, file) = (p.device_ms.map(f64::from), p.file_ms.map(f64::from));
                 let cost = relative_cost(device, file, 0.0, prompt_weight);
                 let as_file = relative_cost(file, file, 0.0, prompt_weight);
-                match t.eligible && cost <= as_file + self.as_good {
+                match t.eligible && cost <= as_file + AS_GOOD_WITHIN {
                     true => WeightLayout::Device,
                     false => WeightLayout::File,
                 }
@@ -929,8 +909,12 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             self.report.tables += begun.elapsed();
         }
         let probe = self.report.probes.len();
-        self.least.push(Default::default());
-        self.time(ty, n_out, n_in, rows, eligible, room, probe)?;
+        let mut least = [[Least::default(); 2]; 2];
+        if rows[1] == 0 {
+            least.iter_mut().for_each(|layout| layout[1].add(0.0));
+        }
+        self.least.push(least);
+        self.time(ty, n_out, n_in, rows, eligible, room, probe, 2)?;
         let [file_ms, device_ms] = self.least[probe].map(|rows| rows.map(ms));
         let mut file_f16 = [false; 2];
         for (f16, n) in file_f16.iter_mut().zip(rows) {
@@ -1083,7 +1067,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
     /// Times the product of a matrix of this type and shape with each of
     /// `rows` (0: not measured) in the file's layout and in the device layout
     /// (the file's again for a matrix that cannot have it) once more, for the
-    /// probe `at` of the report.
+    /// probe `at` of the report; only the first `kinds` of `rows`.
     #[allow(clippy::too_many_arguments)]
     fn time(
         &mut self,
@@ -1094,6 +1078,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
         eligible: bool,
         room: u64,
         at: usize,
+        kinds: usize,
     ) -> Result<(), ModelError> {
         let begun = Instant::now();
         let (device, kernels, precision) = (self.device, self.kernels, self.precision);
@@ -1136,9 +1121,8 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             unsafe { probe.stream.fill(x, 0x3c, probe.x.len() as usize)? };
         }
 
-        for (i, n) in rows.into_iter().enumerate() {
+        for (i, n) in rows.into_iter().take(kinds).enumerate() {
             if n == 0 {
-                self.least[at].iter_mut().for_each(|layout| layout[i].add(0.0));
                 continue;
             }
             let burst = if n <= 2 * MAX_BATCH { BURST_FEW } else { BURST_MANY };
@@ -1225,10 +1209,10 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             // in turn measured the file's layout 2 to 4 microseconds slower
             // at one row than runs of its own, on both cards, and the model's
             // steps agree with the latter.)
-            // (With many rows the launch ahead of a run has done that, and one run is long.)
-            let (warm, rounds) = if burst == BURST_FEW { (1, ROUNDS) } else { (0, 1) };
+            // (With many rows the launch ahead of a run has done that.)
+            let warm = usize::from(burst == BURST_FEW);
             let best_file = if file_runs {
-                ares_core::timing::fastest(1, warm, rounds, |_| {
+                ares_core::timing::fastest(1, warm, ROUNDS, |_| {
                     probe.run(burst, |probe| {
                         let w = probe.place(w_bytes);
                         file(&probe.stream, w)
@@ -1238,7 +1222,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
                 f32::INFINITY
             };
             let best_device = if eligible {
-                ares_core::timing::fastest(1, warm, rounds, |_| {
+                ares_core::timing::fastest(1, warm, ROUNDS, |_| {
                     probe.run(burst, |probe| {
                         let w = probe.place(w_bytes);
                         rearranged(&probe.stream, w)
@@ -1322,24 +1306,9 @@ fn relative_cost(ms: [f64; 2], reference: [f64; 2], prompt_slack: f64, prompt_we
     fraction(0, 0.0) + prompt_weight * fraction(1, prompt_slack)
 }
 
-/// The milliseconds of a thing timed.
+/// The milliseconds of a thing timed; 0 for one that was not (a matrix that reads no prompts).
 fn ms(least: Least) -> f32 {
     least.time() as f32
-}
-
-/// The limit up to which an assignment counts as as good as the cheapest, for `above`, what the
-/// assignments to choose from cost above it: the middle of the widest stretch between the two
-/// limits of [`AS_GOOD_WITHIN`] in which none of them lies. So the noise of a load's probes does
-/// not carry one across the limit that another load found on its other side. Two percent where
-/// none lies between the limits.
-fn tie_limit(above: impl IntoIterator<Item = f64>) -> f64 {
-    let [low, high] = AS_GOOD_WITHIN;
-    let mut marks: Vec<f64> = above.into_iter().filter(|a| *a > low && *a < high).collect();
-    marks.extend([low, high]);
-    marks.sort_by(f64::total_cmp);
-    let widest = marks.windows(2).max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])));
-    let widest = widest.expect("two limits");
-    (widest[0] + widest[1]) / 2.0
 }
 
 /// The bytes of weights the probes cycle through: the device's weights, within its free memory
@@ -1367,20 +1336,6 @@ mod tests {
         // Never below twice the L2 cache nor the least the probes take.
         assert_eq!(probe_room(1 << 20, 46 * GIB, 0, 4 * GIB), PROBE_WEIGHT_BYTES);
         assert_eq!(probe_room(1 << 20, 46 * GIB, 48 << 20, 4 * GIB), 96 << 20);
-    }
-
-    #[test]
-    fn the_limit_of_a_tie_stays_clear_of_every_shape() {
-        let near = |a: f64, b: f64| (a - b).abs() < 1e-12;
-        assert!(near(tie_limit([]), 0.02));
-        // Costs outside the limits do not move it, nor those that cannot run.
-        assert!(near(tie_limit([-0.08, 0.0, 0.01, 0.12, f64::INFINITY, f64::NAN]), 0.02));
-        // A shape at two percent, measured on either side of it in two loads, falls on the same
-        // side of the limit in both.
-        let (one, other) = (0.0195, 0.0205);
-        assert!(one > tie_limit([one, 0.021]) && other > tie_limit([other, 0.021]));
-        assert!(near(tie_limit([0.0145]), 0.02225));
-        assert!(near(tie_limit([0.0125, 0.0285]), 0.0205));
     }
 
     #[test]

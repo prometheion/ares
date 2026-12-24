@@ -159,8 +159,13 @@ impl Conductor {
                 self.probe(rows, shape, pages)
             },
         )?;
-        // The longest step was the one that found the clocks down.
-        if short(1, times[0]) {
+        // The longest step is the one that found the clocks down. Where its rows then cost more
+        // than those of the next, prompts would be read in smaller steps from here on and never
+        // correct it: once more.
+        if sizes.len() > 1
+            && times[0] / f64::from(steps[0].0) > times[1] / f64::from(steps[1].0)
+            && short(1, times[0])
+        {
             times[0] = times[0].min(self.probe(steps[0].0, steps[0].1, pages)?);
         }
         let mut measured: Vec<(u32, f64)> = Vec::with_capacity(sizes.len());
