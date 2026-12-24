@@ -49,6 +49,7 @@ the release's notes.
 - Prompts beside replies in larger steps, sized by a price of their own, and draft trees priced by the cells they read (#499)
 - Cold prompts of a mixture on CUDA 3.5 % slower, the price of the repeatable expert sums under Bug fixes (#494)
 - The DFlash drafter's pass takes a fifth to a half less time on CUDA, 3 to 30 % less on Vulkan (#506)
+- A mixture's prompt no longer reads experts from the SSD on a guess: an agent's turn on the 35B at Q8 reads 15 % less from it (#539)
 
 ### Bug fixes
 
@@ -85,6 +86,7 @@ the release's notes.
 - The prompt cache on a slow drive drops entries instead of making running requests wait (#512)
 - A log file on a busy drive no longer stops the requests that run (#512)
 - A longer prompt no longer waits without end behind shorter ones that keep coming: after 32 later requests it goes first (#534)
+- On Vulkan the weight layouts of a dense model vary much less from load to load, and drafts are priced right after a cold start (#538)
 
 ### Other
 

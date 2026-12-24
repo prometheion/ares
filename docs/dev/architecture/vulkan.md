@@ -96,6 +96,33 @@ step levers by name to time each with one build: `barriers` (every source in eve
 `batches` (every batch 256 commands), `independent` (no command runs beside another), or `all`.
 Results are the same either way.
 
+### NVIDIA's driver profiles running pipelines
+
+NVIDIA's own driver (seen with 620.85.02) takes a profile of each busy compute pipeline once a
+process: for 1.2 to 1.5 s it runs the pipeline 3.5 to 4.5 times slower, then puts a rebuilt one in
+its place that is up to 2.5 % faster (#533;
+[`experiments/vulkan-pauses.md`](../experiments/vulkan-pauses.md)). A prompt that meets it takes
+0.1 to 4.7 s longer. The engine does nothing about it:
+
+- **Whom it meets.** Only NVIDIA cards that run through Vulkan: AMD's and Intel's drivers are
+  others, and the NVIDIA classes the CUDA build runs go through CUDA, whose kernels keep their speed.
+- **When.** Once for each pipeline that runs much, from about 4 s of work on, so in the first
+  minutes after a load. When the driver begins varies from start to start.
+- **How to tell.** A line of `--step-profile 1` has a few kernels at about four times their usual
+  time and the others as ever, at full clocks; the process has a thread `[vkrt] Analysis` that is
+  busy while the card is. `vk_steady_bench` (`crates/vulkan/examples`) shows it without a model.
+- **What does not stop it.** `VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT`, capturing the
+  compiler's statistics, a pipeline cache of one's own, pipelines from binaries
+  (`VK_KHR_pipeline_binary`), `VK_NV_device_diagnostics_config`. The driver documents no switch.
+- **What does.** Shader objects (`VK_EXT_shader_object`) are not profiled: with every kernel made
+  as one, 18 of 18 prompts were within 1.1 %. That would be a second way to make and bind every
+  kernel, for one driver, so it is not built.
+
+Anything measured on a device can meet such a moment, on any vendor's (another program's work, a
+clock on its way up). So what is measured at load is measured in passes, not in rounds one after
+another (`ares_core::timing::Least` and `in_passes`): [the layouts](devices.md#weight-layouts-measured-at-load)
+and [the price of a step](speculation.md#the-price-of-a-step-is-a-table).
+
 ### Queues and devices
 
 A device has one queue, so its streams do not run concurrently. Separate devices have no events

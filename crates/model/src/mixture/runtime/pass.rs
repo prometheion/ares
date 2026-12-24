@@ -642,9 +642,10 @@ impl<B: MixtureGpu> Flow<B> {
     }
 
     /// The next layer of a pass of `rows` rows (`layer` of the model, on part `index`): the
-    /// experts the part computes and no tier holds are read ahead into staging, as far as the
-    /// store's half of it for guesses goes, and those the RAM tier holds go up into the
-    /// transit slots the layer before leaves free, while its micro-batches run. They count as a
+    /// experts the part computes that the RAM tier holds go up into the transit slots the layer
+    /// before leaves free, while its micro-batches run. What no tier holds waits for the record:
+    /// read on a guess, a third of it was for nothing, in front of what the record then named
+    /// (`docs/dev/experiments/qwen4-35b.md`, "A pass reads nothing on a guess"). They count as a
     /// prediction's that names each for the rows that pick an expert of the layer on average
     /// (a row picks `top_k` of them), whose class of guesses (`transit.rs`) the layer's record
     /// then counts as named or not.
@@ -661,8 +662,8 @@ impl<B: MixtureGpu> Flow<B> {
             return Ok(());
         }
         let n = feed.layout().shapes[at].n_experts;
-        let owned = |e: &u32| routing.owns(layer, *e);
-        let experts: Vec<u32> = (0..n).filter(owned).collect();
+        let guessed = |e: &u32| routing.owns(layer, *e) && feed.store.in_ram(at, *e);
+        let experts: Vec<u32> = (0..n).filter(guessed).collect();
         let each = (u64::from(rows) * u64::from(self.top_k) / u64::from(n.max(1))).max(1);
         let named = vec![u32::try_from(each).unwrap_or(u32::MAX); experts.len()];
         feed.store.transit_guess(at, &experts, Some(&named)).map_err(|e| invalid(e.to_string()))
