@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use ares_api::LostState;
-use ares_runtime::{FarPages, PinnedRam};
+use ares_runtime::{FarPages, PinnedRam, SsdGate};
 
 use super::*;
 
@@ -650,5 +650,56 @@ fn the_tail_a_short_turn_resumed_from_stays_with_its_conversation_s_far_pages() 
             }
             e.consistent();
         }
+    }
+}
+
+/// A long conversation and a shorter one that take turns, then short requests at once between
+/// the long one's turns, over a drive that is slower than the engine: the long one resumes near
+/// its end each time. Until 2026-12-24 checkpoints whose pages waited for the drive held both
+/// places of the floor, and each of its turns replayed all of its text.
+#[test]
+fn behind_a_slow_drive_a_conversation_keeps_a_place_beside_short_requests() {
+    for (inside, page_bytes) in [(true, 256), (true, 64), (false, 256), (false, 64)] {
+        let dir = TempDir::new("behind");
+        let ram = PinnedRam::new(4 << 20);
+        ram.want_experts(1 << 40, 0);
+        let gate =
+            |ms| Some(SsdGate(Arc::new(move || std::thread::sleep(Duration::from_millis(ms)))));
+        let ssd = SsdConfig {
+            before_write: gate(10),
+            before_read: gate(5),
+            patience: Duration::from_millis(250),
+            ..store(&dir.0)
+        };
+        let far = Some(FarPages { first: 4, page_bytes });
+        let e = floor_of(inside, 4, Some(ssd), far, ram, |host| {
+            host.with_row_cost(Duration::from_micros(100), Duration::from_micros(20))
+        });
+        let ask = |text: &mut String, reply: u32, k: u64| {
+            let got = e.ask(text, reply);
+            *text = format!("{text}{}{}", got.run.text, text_of(8000 + k, 20));
+            got.report
+        };
+        let (mut long, mut short) = (text_of(70, 3000), text_of(71, 1400));
+        for turn in 0..2 {
+            ask(&mut long, 60, turn);
+            ask(&mut short, 40, 10 + turn);
+        }
+        let mut replayed = 0;
+        for turn in 0..4 {
+            let asks: Vec<Handle> = [(80, 4), (120, 12)]
+                .iter()
+                .map(|(len, reply)| (text_of(9000 + 10 * turn + len, *len as usize), *reply))
+                .map(|(text, reply)| start(&e.rt, request(&text, Some(reply))).unwrap())
+                .collect();
+            asks.into_iter().for_each(|ask| drop(ask.finish()));
+            replayed += ask(&mut long, 10, 20 + turn).replayed_rows;
+        }
+        // One whole replay may be left where the drive and the engine race; four were there.
+        assert!(
+            replayed < 2 * 3000,
+            "inside {inside}, {page_bytes}: {replayed} rows in four turns"
+        );
+        e.consistent();
     }
 }

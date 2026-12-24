@@ -357,10 +357,23 @@ impl Cache {
 
     /// Gives up the checkpoint that goes first of those that hang on pages
     /// in RAM; with a level on SSD the end of a conversation that the drive
-    /// lacks goes last ([`Cache::least_in_ram`]). `false` when there is none.
+    /// lacks goes last ([`Cache::least_in_ram`]), and those whose page is with the
+    /// writer after all others: their place is as good as any. `false` when there is
+    /// none.
+    ///
+    /// Until 2026-12-24 one whose page was with the writer stayed until that was
+    /// written. Behind a slow drive two such held both places of the floor: no
+    /// request could take a checkpoint nor get one back from the drive, and every
+    /// turn of a conversation replayed all of its text (Flash-Next at `--ram 8G`
+    /// with `--cache`, 96 000 rows a turn).
     pub(super) fn give_up_ram_checkpoint(&mut self) -> bool {
-        let first = |cache: &Self| cache.in_ram.as_ref().and_then(RamLevel::first_checkpoint);
-        let Some(hash) = self.least_in_ram().or_else(|| first(self)) else { return false };
+        let ready = |cache: &Self| cache.in_ram.as_ref().and_then(RamLevel::first_checkpoint);
+        let away = |cache: &Self| {
+            let held = cache.in_ram.as_ref()?.checkpoints_in_order();
+            held.first().map(|(_, hash)| *hash)
+        };
+        let first = self.least_in_ram().or_else(|| ready(self)).or_else(|| away(self));
+        let Some(hash) = first else { return false };
         self.ram_give_up(Item::Checkpoint, hash) > 0
     }
 
