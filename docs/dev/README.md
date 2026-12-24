@@ -84,6 +84,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`qwen4exp-architecture.md`](studies/qwen4exp-architecture.md) | 2026-11-10 | The specification of `qwen4exp` (Qwen3.8 Flash-Next) |
 | [`muse-glimmer-architecture.md`](studies/muse-glimmer-architecture.md) | with the code | The specification of `muse-glimmer` (Muse Glimmer 1.5 30B's text transformer) that the CPU reference implements |
 | [`qwen4-dense.md`](studies/qwen4-dense.md) | 2026-12-07 | The dense Qwen4 before its release: what transformers and llama.cpp say, the shape Ares plans with, the file Ares reads |
+| [`general-pipelines.md`](studies/general-pipelines.md) | 2026-12-24 | The two pipelines made general: where a name or an assumption decides today, what six models that may come need, the description, the table of architectures, the tests and the steps |
 | [`kv-real-data.md`](studies/kv-real-data.md) | 2026-11-09 | The K/V formats measured on attention data captured from real models |
 | [`feature-checklist.md`](studies/feature-checklist.md) | 2026-11-11 | What the other engines have, one row per capability, and where Ares stood |
 | [`engines-survey.md`](studies/engines-survey.md) | 2026-11-09 | Techniques of other engines worth taking, by feature |
