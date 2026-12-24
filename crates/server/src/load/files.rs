@@ -139,7 +139,7 @@ pub(crate) fn open_projector(
     // load will run on.
     let (backend, _) = super::devices::backend_of(options)?;
     let layout = match backend {
-        Backend::Cuda => vision::Layout::of::<ares_gpu::Cuda>(),
+        Backend::Cuda | Backend::Hip => vision::Layout::of::<ares_gpu::Cuda>(),
         Backend::Vulkan => vision::Layout::of::<ares_gpu::Vulkan>(),
     };
     let max_rows = options.image_max_tokens.map(|rows| rows as usize);

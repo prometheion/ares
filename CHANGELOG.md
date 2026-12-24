@@ -29,6 +29,7 @@ the release's notes.
 - The JSON log has a request's experts, and `/v1/models` the phase of a load (#470, #473)
 - The JSON log has a load's context, formats, RAM, estimate and a mixture's devices as fields (#466)
 - YaRN for a request longer than the model was trained for, where `--max-request-context` allows one (#475)
+- AMD cards through ROCm's HIP with `--backend hip`, in builds with ROCm's compiler; untested on any card (#514)
 - The DFlash2 drafter on Vulkan, beside the model or on a card of its own (#489)
 
 ### Performance

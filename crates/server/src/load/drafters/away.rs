@@ -66,26 +66,27 @@ fn may_end(share: Duration, took: Duration) -> bool {
 pub(super) type Device = (Backend, u32);
 
 /// The device the drafter of a load with `options` may run on: a device of the load's backend
-/// that `--devices` leaves out, on a GPU the load does not use ([`free_among`]): on CUDA one of a
-/// class this build runs, on Vulkan a discrete GPU (an integrated one would draft slower than the
+/// that `--devices` leaves out, on a GPU the load does not use ([`free_among`]): on CUDA and
+/// HIP one of a class this build runs, on Vulkan a discrete GPU (an integrated one would draft slower than the
 /// model's card).
 pub(super) fn free_device(options: &LoadOptions) -> Option<Device> {
     options.devices.as_ref()?;
     let (backend, _) = crate::load::devices::backend_of(options).ok()?;
-    let candidates: Vec<Candidate> = match backend {
-        Backend::Cuda => ares_cuda::devices()
+    let candidates: Vec<Candidate> = match backend.vendor() {
+        Some(vendor) => ares_cuda::devices_of(vendor)
             .ok()?
             .iter()
             .map(|info| Candidate {
                 ordinal: info.ordinal,
-                room: info.check_class().is_ok().then(|| crate::load::vram::room_before(info)),
+                room: (info.check_class().is_ok() && !info.is_integrated())
+                    .then(|| crate::load::vram::room_before(info)),
                 uuid: info.uuid,
                 pci: None,
             })
             .collect(),
         // Vulkan says what a device has free only once it is open: its size stands for its room
         // here, and the measurement decides.
-        Backend::Vulkan => ares_vulkan::devices()
+        None => ares_vulkan::devices()
             .ok()?
             .iter()
             .map(|info| Candidate {
@@ -140,6 +141,7 @@ fn free_among(options: &LoadOptions, candidates: &[Candidate]) -> Option<u32> {
 fn verdict_file(backend: Backend) -> &'static str {
     match backend {
         Backend::Cuda => "device",
+        Backend::Hip => "device-hip",
         Backend::Vulkan => "device-vulkan",
     }
 }
@@ -387,7 +389,7 @@ mod tests {
 
     #[test]
     fn a_verdict_reads_back_for_its_setup_and_backend_alone() {
-        for backend in [Backend::Cuda, Backend::Vulkan] {
+        for backend in [Backend::Cuda, Backend::Hip, Backend::Vulkan] {
             for device in [Some(1), Some(12), None] {
                 let written = text("ares 0 weigh 3 devices Some([0])", backend, device, "why");
                 let setup = "ares 0 weigh 3 devices Some([0])";

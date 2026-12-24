@@ -14,7 +14,8 @@
 //! 2. the models in the places the user names and in the models directory
 //!    ([`found`]);
 //! 3. the decode kernels on every device of both backends, against the CPU
-//!    ([`kernels`]);
+//!    ([`kernels`]); both are Vulkan and CUDA, or HIP on a machine with AMD's cards
+//!    ([`machine::native_of`]);
 //! 4. the synthetic `qwen35` model on every device and placement, against the
 //!    CPU reference ([`correct`]);
 //! 5. the scenarios of the mode on each model that is there ([`bench`](mod@bench)).
@@ -102,6 +103,20 @@ pub struct Options {
     pub vram: Option<String>,
     /// `--devices`.
     pub devices: Option<Vec<u32>>,
+    /// `--backend`, or the backend `--devices` names its devices on.
+    pub backend: Option<Backend>,
+}
+
+impl Options {
+    /// The facts of the machine as a load takes them.
+    pub fn load_options(&self) -> LoadOptions {
+        LoadOptions {
+            ram: self.ram,
+            devices: self.devices.clone(),
+            backend: self.backend,
+            ..LoadOptions::new("")
+        }
+    }
 }
 
 /// The JSON file: see `docs/user/self-check.md` for every field.
@@ -186,7 +201,7 @@ pub struct ModelFound {
 /// One placement of the correctness run.
 #[derive(Debug, Clone, Serialize)]
 pub struct Check {
-    /// `cuda` or `vulkan`.
+    /// `cuda`, `hip` or `vulkan`.
     pub backend: &'static str,
     pub devices: Vec<u32>,
     /// The devices by name, in the same order: what the row of the summary says it runs on.
@@ -318,13 +333,30 @@ pub async fn run(options: &Options) -> Result<Report, String> {
     // The first write, before any driver: a place that cannot be written fails now,
     // not after an hour.
     progress.save()?;
-    progress.report.machine.cuda = tokio::task::spawn_blocking(machine::cuda)
-        .await
-        .map_err(|e| format!("the survey of the CUDA devices failed: {e}"))?;
+    let asked = options.backend;
+    let survey = move || {
+        let native = machine::native_of(asked);
+        if let Some(vendor) = native.vendor() {
+            ares_cuda::choose_vendor(vendor);
+        }
+        (native, machine::cuda())
+    };
+    (progress.report.machine.native, progress.report.machine.cuda) =
+        tokio::task::spawn_blocking(survey)
+            .await
+            .map_err(|e| format!("the survey of the CUDA devices failed: {e}"))?;
+    if !ares_cuda::amd_gpus().is_empty() {
+        progress.at("the machine: HIP".into());
+        progress.report.machine.hip = tokio::task::spawn_blocking(machine::hip)
+            .await
+            .map_err(|e| format!("the survey of the HIP devices failed: {e}"))?;
+    }
     progress.at("the machine: the Vulkan drivers".into());
-    progress.report.machine.vulkan = tokio::task::spawn_blocking(machine::vulkan)
-        .await
-        .map_err(|e| format!("the survey of the Vulkan devices failed: {e}"))?;
+    let hip = progress.report.machine.hip.clone();
+    progress.report.machine.vulkan =
+        tokio::task::spawn_blocking(move || machine::vulkan(hip.as_ref()))
+            .await
+            .map_err(|e| format!("the survey of the Vulkan devices failed: {e}"))?;
 
     progress.at("the models".into());
     let mut places = options.places.clone();
@@ -498,8 +530,7 @@ async fn drive_test(
 /// the drive test. No device is opened and nothing is fetched.
 async fn recommendations(options: &Options, progress: &mut Progress<'_>) -> Vec<Recommendation> {
     progress.at("the quants of the models by name".into());
-    let mut load = LoadOptions::new("");
-    (load.ram, load.devices) = (options.ram, options.devices.clone());
+    let load = options.load_options();
     let drive = progress.report.drive.as_ref().map_or_else(DriveFacts::default, |drive| {
         let random = drive.random.as_ref().map(|rate| rate.bytes_per_second);
         DriveFacts { rotational: drive.rotational, random }
@@ -540,18 +571,52 @@ fn drive_place(place: &Path, candidates: &[Candidate]) -> (PathBuf, Option<PathB
 /// would not use it.
 type Probe = (&'static str, u32, String, Option<String>, Option<String>);
 
-/// The kernel check on every CUDA device this build runs and every Vulkan device, of
+/// Of the devices of CUDA and of HIP, each with its backend and why the check does not run it:
+/// this build does not, or the check runs the other vendor's ([`machine::native_of`]).
+fn native_devices<'a>(
+    machine: &'a Machine,
+    options: &Options,
+) -> Vec<(&'static str, &'a machine::CudaDevice, Option<String>)> {
+    let wanted = |ordinal: u32| options.devices.as_ref().is_none_or(|list| list.contains(&ordinal));
+    let native = machine.native;
+    let other = if native == Backend::Cuda { Backend::Hip } else { Backend::Cuda };
+    let mut found: Vec<_> = machine
+        .devices_of(native)
+        .iter()
+        .filter(|d| wanted(d.ordinal))
+        .map(|d| (native.option(), d, d.refused.clone()))
+        .collect();
+    // `--devices` names the native ones: it leaves none of the others.
+    if options.devices.is_none() {
+        found.extend(machine.devices_of(other).iter().map(|d| {
+            let why = format!(
+                "one process runs CUDA's devices or HIP's, and this check runs {}'s: --devices {} \
+                 checks this one",
+                native.name(),
+                other.device_name(d.ordinal)
+            );
+            (other.option(), d, Some(d.refused.clone().unwrap_or(why)))
+        }));
+    }
+    found
+}
+
+/// Why the server does not serve on the device `d` of HIP: it is the processor's GPU beside a card.
+fn beside_a_card(machine: &Machine, d: &machine::CudaDevice) -> Option<String> {
+    let card = machine.devices_of(Backend::Hip).iter().any(|other| !other.integrated);
+    (d.integrated && card).then(|| machine::BESIDE_DISCRETE.to_owned())
+}
+
+/// The kernel check on every CUDA (or HIP) device this build runs and every Vulkan device, of
 /// those `--devices` leaves (it names CUDA devices; a Vulkan device that is one of them by
 /// UUID follows it), one device at a time, each named as the step before it runs.
 async fn kernel_checks(options: &Options, progress: &mut Progress<'_>) {
-    let wanted = |ordinal: u32| options.devices.as_ref().is_none_or(|list| list.contains(&ordinal));
     let machine = &progress.report.machine;
-    let mut devices: Vec<Probe> = machine
-        .cuda
-        .devices
-        .iter()
-        .filter(|d| wanted(d.ordinal))
-        .map(|d| ("cuda", d.ordinal, d.name.clone(), d.refused.clone(), None))
+    let mut devices: Vec<Probe> = native_devices(machine, options)
+        .into_iter()
+        .map(|(backend, d, skipped)| {
+            (backend, d.ordinal, d.name.clone(), skipped, beside_a_card(machine, d))
+        })
         .collect();
     // A device the server would not serve on is still checked, and its result kept apart.
     let listed = machine.vulkan.listed(options.devices.as_deref());
@@ -600,7 +665,7 @@ async fn kernel_checks(options: &Options, progress: &mut Progress<'_>) {
 fn kernel_check(check: &mut KernelCheck) {
     let ordinal = check.device;
     let opened = match check.backend {
-        "cuda" => ares_cuda::Device::open(ordinal, ares_cuda::Wait::Block)
+        "cuda" | "hip" => ares_cuda::Device::open(ordinal, ares_cuda::Wait::Block)
             .map(|device| kernels::check::<ares_gpu::Cuda>(&device, check))
             .map_err(|e| e.to_string()),
         _ => ares_vulkan::Device::open(ordinal)
@@ -624,6 +689,8 @@ fn model_options(file: &Path, options: &Options, context: u32) -> ModelOptions {
     let mut model = ModelOptions::default();
     model.load.model = file.to_owned();
     model.load.devices = options.devices.clone();
+    // As a server would choose without it, but where the check was asked for HIP.
+    model.load.backend = options.backend.filter(|b| *b == Backend::Hip);
     model.load.ram = options.ram;
     model.load.context = Some(context);
     model.load.parallel = Some(1);
@@ -633,27 +700,24 @@ fn model_options(file: &Path, options: &Options, context: u32) -> ModelOptions {
 /// A placement of the correctness run: the backend, its devices, the split.
 type Placement = (&'static str, Vec<u32>, SplitKind);
 
-/// The placements of the correctness run on the CUDA devices this build runs
-/// (each alone, then all of them in a tensor split and in a layer split) and
+/// The placements of the correctness run on the devices of `native` (`cuda` or `hip`) this build
+/// runs (each alone, then all of them in a tensor split and in a layer split) and
 /// on the Vulkan devices (each alone).
-fn placements(cuda: &[u32], vulkan: &[u32]) -> Vec<Placement> {
+fn placements((native, devices): (&'static str, &[u32]), vulkan: &[u32]) -> Vec<Placement> {
     let mut placements: Vec<Placement> =
-        cuda.iter().map(|&d| ("cuda", vec![d], SplitKind::Single)).collect();
-    if cuda.len() >= 2 {
-        placements.push(("cuda", cuda.to_vec(), SplitKind::Tensor));
-        placements.push(("cuda", cuda.to_vec(), SplitKind::Layer));
+        devices.iter().map(|&d| (native, vec![d], SplitKind::Single)).collect();
+    if devices.len() >= 2 {
+        placements.push((native, devices.to_vec(), SplitKind::Tensor));
+        placements.push((native, devices.to_vec(), SplitKind::Layer));
     }
     placements.extend(vulkan.iter().map(|&d| ("vulkan", vec![d], SplitKind::Single)));
     placements
 }
 
-/// Sets `model` to load on `backend` (`cuda` or `vulkan`), as `--backend` names it: the
+/// Sets `model` to load on `backend` (`cuda`, `hip` or `vulkan`), as `--backend` names it: the
 /// devices of a placement are that backend's ordinals.
 fn on_backend(model: &mut ModelOptions, backend: &str) {
-    model.load.backend = Some(match backend {
-        "cuda" => Backend::Cuda,
-        _ => Backend::Vulkan,
-    });
+    model.load.backend = Backend::of_option(backend);
 }
 
 /// The Vulkan devices of the correctness run, of `devices` (those `--devices` leaves), each with
@@ -687,7 +751,9 @@ fn vulkan_placements(devices: &[&VulkanDevice]) -> Vec<(u32, Option<String>)> {
 /// The names of the devices `ordinals` of `backend`, for the rows of the correctness run.
 fn device_names(machine: &Machine, backend: &str, ordinals: &[u32]) -> Vec<String> {
     let name = |ordinal: u32| match backend {
-        "cuda" => machine.cuda.devices.iter().find(|d| d.ordinal == ordinal).map(|d| &d.name),
+        "cuda" | "hip" => Backend::of_option(backend)
+            .and_then(|b| machine.devices_of(b).iter().find(|d| d.ordinal == ordinal))
+            .map(|d| &d.name),
         _ => machine.vulkan.devices.iter().find(|d| d.ordinal == ordinal).map(|d| &d.name),
     };
     ordinals.iter().filter_map(|&ordinal| name(ordinal).cloned()).collect()
@@ -770,11 +836,11 @@ async fn correctness(options: &Options, progress: &mut Progress<'_>) {
         load_seconds: None,
         judged: None,
     };
-    let wanted = |ordinal: u32| options.devices.as_ref().is_none_or(|list| list.contains(&ordinal));
+    let native = machine.native.option();
     let mut runnable = Vec::new();
-    for device in machine.cuda.devices.iter().filter(|d| wanted(d.ordinal)) {
-        match &device.refused {
-            Some(why) => checks.push(skipped("cuda", vec![device.ordinal], why.clone())),
+    for (backend, device, why) in native_devices(machine, options) {
+        match why.or_else(|| beside_a_card(machine, device)) {
+            Some(why) => checks.push(skipped(backend, vec![device.ordinal], why)),
             None => runnable.push(device.ordinal),
         }
     }
@@ -786,7 +852,7 @@ async fn correctness(options: &Options, progress: &mut Progress<'_>) {
             None => vulkan.push(ordinal),
         }
     }
-    let planned = placements(&runnable, &vulkan);
+    let planned = placements((native, &runnable), &vulkan);
     if planned.is_empty() {
         progress.report.correctness = checks;
         return;
@@ -795,7 +861,7 @@ async fn correctness(options: &Options, progress: &mut Progress<'_>) {
         Ok(model) => model,
         Err(why) => {
             if !runnable.is_empty() || vulkan.is_empty() {
-                checks.push(skipped("cuda", runnable, why.clone()));
+                checks.push(skipped(native, runnable, why.clone()));
             }
             if !vulkan.is_empty() {
                 checks.push(skipped("vulkan", vulkan, why));
@@ -1047,9 +1113,10 @@ mod tests {
 
     #[test]
     fn placements_cover_each_device_and_both_splits() {
-        assert!(placements(&[], &[]).is_empty());
-        assert_eq!(placements(&[1], &[]), vec![("cuda", vec![1], SplitKind::Single)]);
-        let two = placements(&[0, 1], &[0]);
+        assert!(placements(("cuda", &[]), &[]).is_empty());
+        assert_eq!(placements(("cuda", &[1]), &[]), vec![("cuda", vec![1], SplitKind::Single)]);
+        assert_eq!(placements(("hip", &[1]), &[]), vec![("hip", vec![1], SplitKind::Single)]);
+        let two = placements(("cuda", &[0, 1]), &[0]);
         assert_eq!(two.len(), 5);
         assert_eq!(two[2], ("cuda", vec![0, 1], SplitKind::Tensor));
         assert_eq!(two[3], ("cuda", vec![0, 1], SplitKind::Layer));
@@ -1059,6 +1126,77 @@ mod tests {
         assert_eq!(model.load.backend, Some(Backend::Vulkan));
         on_backend(&mut model, "cuda");
         assert_eq!(model.load.backend, Some(Backend::Cuda));
+    }
+
+    fn hip_card(ordinal: u32) -> machine::CudaDevice {
+        machine::CudaDevice {
+            ordinal,
+            name: format!("Radeon {ordinal}"),
+            compute_capability: "gfx1201".into(),
+            class: "RDNA 4".into(),
+            runs: true,
+            refused: None,
+            vram_bytes: 16 << 30,
+            multiprocessors: 32,
+            memory_bus_bits: 256,
+            memory_clock_mhz: 1258,
+            l2_cache_bytes: 8 << 20,
+            pci: "0000:03:00.0".into(),
+            pcie: None,
+            display: Some(true),
+            others_bytes: Some(1 << 30),
+            integrated: false,
+            visible_vram_bytes: Some(256 << 20),
+        }
+    }
+
+    /// AMD's cards are checked through HIP where the check runs HIP's devices; where it runs
+    /// CUDA's they are named with the way to check them, and a report of a machine without one
+    /// has no word of HIP.
+    #[test]
+    fn amds_cards_are_checked_through_hip() {
+        let mut options = blank_options();
+        let mut report = blank_report();
+        assert!(!serde_json::to_string(&report).unwrap().contains("hip"));
+        assert!(!report::summary(&report).contains("HIP"));
+        let mut hip = report.machine.cuda.clone();
+        (hip.error, hip.devices) = (None, vec![hip_card(0), hip_card(1)]);
+        report.machine.hip = Some(hip);
+        let found = |report: &Report, options: &Options| -> Vec<(&'static str, u32, bool)> {
+            native_devices(&report.machine, options)
+                .iter()
+                .map(|(backend, d, why)| (*backend, d.ordinal, why.is_none()))
+                .collect()
+        };
+        assert_eq!(found(&report, &options), [("hip", 0, false), ("hip", 1, false)]);
+        let named = &native_devices(&report.machine, &options)[1].2;
+        assert!(named.as_deref().unwrap().contains("--devices ROCm1"), "{named:?}");
+        report.machine.native = Backend::Hip;
+        assert_eq!(found(&report, &options), [("hip", 0, true), ("hip", 1, true)]);
+        // The processor's GPU beside a card is checked, and its result kept apart.
+        let mut igpu = hip_card(2);
+        igpu.integrated = true;
+        assert_eq!(beside_a_card(&report.machine, &hip_card(0)), None);
+        assert!(beside_a_card(&report.machine, &igpu).is_some());
+        options.devices = Some(vec![1]);
+        assert_eq!(found(&report, &options), [("hip", 1, true)]);
+        assert_eq!(device_names(&report.machine, "hip", &[1]), ["Radeon 1"]);
+        let summary = report::summary(&report);
+        assert!(summary.contains("| 0: Radeon 0 | HIP | RDNA 4 (gfx1201) |"), "{summary}");
+        assert!(summary.contains("256 MiB of its memory"), "{summary}");
+    }
+
+    fn blank_options() -> Options {
+        Options {
+            mode: Mode::Quick,
+            places: Vec::new(),
+            models_dir: None,
+            out: PathBuf::new(),
+            ram: None,
+            vram: None,
+            devices: None,
+            backend: None,
+        }
     }
 
     pub(super) fn vulkan_device(ordinal: u32, kind: &'static str) -> VulkanDevice {
@@ -1073,6 +1211,7 @@ mod tests {
             vram_bytes: 16 << 30,
             pci: None,
             cuda_ordinal: None,
+            hip_ordinal: None,
             driver_name: None,
             driver_info: None,
             subgroup_size: 64,
@@ -1172,15 +1311,7 @@ mod tests {
     async fn a_vulkan_only_machine_names_the_vulkan_device() {
         let dir = crate::load::hub_server::scratch("selfcheck-vulkan-only");
         let out = dir.join("report.json");
-        let options = Options {
-            mode: Mode::Quick,
-            places: Vec::new(),
-            models_dir: None,
-            out: out.clone(),
-            ram: None,
-            vram: None,
-            devices: None,
-        };
+        let options = Options { out: out.clone(), ..blank_options() };
         let mut report = blank_report();
         let mut device = vulkan_device(0, "discrete");
         device.unusable = Some("it implements Vulkan 1.1".into());
@@ -1203,15 +1334,7 @@ mod tests {
     async fn a_device_the_server_passes_over_is_kept_apart_and_out_of_the_verdict() {
         let dir = crate::load::hub_server::scratch("kernels-apart");
         let out = dir.join("report.json");
-        let options = Options {
-            mode: Mode::Quick,
-            places: Vec::new(),
-            models_dir: None,
-            out: out.clone(),
-            ram: None,
-            vram: None,
-            devices: None,
-        };
+        let options = Options { out: out.clone(), ..blank_options() };
         let mut report = blank_report();
         // The engine cannot open either device: nothing is asked of a driver.
         let mut discrete = vulkan_device(0, "discrete");

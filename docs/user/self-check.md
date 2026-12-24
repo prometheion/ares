@@ -69,7 +69,7 @@ the first that loads with the check's context is measured.
 
 | Step | What it checks |
 | --- | --- |
-| 1. The machine | the OS, CPU, RAM, every GPU through CUDA and through Vulkan, peer access |
+| 1. The machine | the OS, CPU, RAM, every GPU through CUDA (AMD's through HIP) and through Vulkan, peer access |
 | 2. The drive | how fast the largest model file in the first place named reads, and the recommended quants |
 | 3. The kernels | every device of both backends against the CPU, without a model |
 | 4. Correctness | the synthetic `qwen35` model on every device and placement against the CPU reference |
@@ -85,6 +85,12 @@ the first that loads with the check's context is measured.
    device with its vendor, driver (name and version), subgroup widths, f16 and f64 arithmetic,
    cooperative matrix shapes, integer dot products, and what of the engine cannot run on it and
    why.
+   On a machine with an AMD GPU also HIP's version and its devices, with the fields of CUDA's.
+   The check runs CUDA's devices or HIP's, since one process runs only one of them: CUDA's where
+   there is one this build runs, else HIP's in a build with kernels for the card. `--devices ROCm0`
+   asks for HIP, and then the scenarios run through it too; without it they run on the backend a
+   server would choose, which for an AMD card is Vulkan
+   ([hardware.md](hardware.md#amd-cards-through-hip)).
 2. **The drive** of the first place named: its model and file system, and how fast the largest
    model file there reads past the page cache, in order by one reader in blocks of 8 MiB (1 GiB
    quick, 4 GiB full) and in reads of 1 MiB at random places from four threads (256 MiB, 1 GiB).
@@ -169,7 +175,8 @@ does not tell is `null`.
 | `machine.cpu` | `model`, `cores` (physical), `threads`, `features` (`avx2`, `fma`, `f16c`, `avx_vnni`, `avx512f`, `avx512_vnni`) |
 | `machine.ram` | `total_bytes`, `available_bytes` at the start, `limit_bytes` (`--ram`) |
 | `machine.cuda` | `driver_api` (the CUDA version of the driver), `kernel_module` (the NVIDIA driver's version), `library` (`ARES_LIBCUDA`), `error`, `built_classes`; `devices[]`: `ordinal`, `name`, `compute_capability`, `class`, `runs`, `refused`, `vram_bytes`, `multiprocessors`, `memory_bus_bits`, `memory_clock_mhz`, `l2_cache_bytes`, `pci`, `pcie` (`speed`, `width`, `max_speed`, `max_width`), `display`, `others_bytes` (what other programs held); `links[]`: `from`, `to`, `peer_access`, `rank` |
-| `machine.vulkan` | `error`; `devices[]`: `ordinal`, `name`, `vendor`, `device_id`, `kind`, `api_version`, `driver_version`, `driver_name`, `driver_info`, `vram_bytes`, `pci`, `cuda_ordinal` (the same GPU in CUDA), `subgroup_size`, `subgroup_range` (min and max a pipeline may require), `required_subgroup`, `shader_float16`, `shader_float64`, `cooperative_matrix` (the shapes), `integer_dot_product`, and why the engine cannot use the device (`unusable`) or its weight kernels, attention or sampler (`quantized_unsupported`, `attention_unsupported`, `sampler_unsupported`) |
+| `machine.hip` | only on a machine with an AMD GPU: the fields of `machine.cuda` for HIP (`driver_api` is HIP's version, `compute_capability` the card's target, such as `gfx1201`, `multiprocessors` pairs of compute units), `integrated` where it is a GPU of the processor, and `visible_vram_bytes`, how much of the card's memory the processor reaches (all of it with a resizable BAR) |
+| `machine.vulkan` | `error`; `devices[]`: `ordinal`, `name`, `vendor`, `device_id`, `kind`, `api_version`, `driver_version`, `driver_name`, `driver_info`, `vram_bytes`, `pci`, `cuda_ordinal` (the same GPU in CUDA), `hip_ordinal` (in HIP, where there is one), `subgroup_size`, `subgroup_range` (min and max a pipeline may require), `required_subgroup`, `shader_float16`, `shader_float64`, `cooperative_matrix` (the shapes), `integer_dot_product`, and why the engine cannot use the device (`unusable`) or its weight kernels, attention or sampler (`quantized_unsupported`, `attention_unsupported`, `sampler_unsupported`) |
 | `drive` | `path` (the directory, absolute), `device`, `model`, `rotational`, `filesystem`, `file` (the file read), `direct_io`, `sequential` and `random` (`bytes`, `block_bytes`, `threads`, `seconds`, `bytes_per_second`), `error`; `wear` of an NVMe drive (`used_percent` of its rated endurance, `spare_percent`, `spare_threshold_percent`, `written_bytes`, `read_bytes`, `power_on_hours`, `critical_warning`) or why it was not read (`wear_error`) |
 | `models[]` | per model (`role`: `small`, `dense`, `flash-next`, `flash-next-drafter`, `qwen4`): `name`, `files[]` found in the order they are tried (`path`, `bytes`, `role`, `file_type` as llama.cpp numbers the weight types, `known`), `source` and `download` (of a model by name the first file of the quant recommended here, `null` where none is) |
 | `passed_over` | files that were no model of the check, or could not be read |

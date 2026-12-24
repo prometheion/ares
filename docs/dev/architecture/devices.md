@@ -505,6 +505,8 @@ loaded models together.
 - The room under a cap is the free memory, and no more than the cap less what the process holds
   there now, so a second model sees what the first took.
 - A cap replaces the reserve on its device. Without NVML a cap is refused.
+- On AMD's cards Linux's amdgpu driver counts in NVML's place, here and in the reserve and the
+  watch below ([HIP](hip.md), "What a card holds").
 - Refused at start: 0; a device the driver does not report or `--devices` leaves out; a device
   named twice; a size above what NVML says the card has (12 282 MiB for the RTX 4070, the driver's
   own 326 MiB included).

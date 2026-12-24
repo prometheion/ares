@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use ares_api::Json;
 use ares_core::GgmlType;
 use ares_core::units::Bytes;
-use ares_cuda::{CacheFormat, KeyFormat, PruneRule};
+use ares_cuda::{CacheFormat, KeyFormat, PruneRule, Vendor};
 use ares_gguf::Gguf;
 
 /// The cells of a page of sequence state: what the attention kernels store
@@ -43,18 +43,63 @@ pub const DEFAULT_PARALLEL: u32 = 4;
 pub const SINGLE_DEVICE_MIN_CONTEXT: u32 = 8192;
 
 /// The device layer a model runs on (`--backend`): a fact about the machine, whose GPUs CUDA
-/// runs (the classes it was tested on) or the Vulkan backend runs (every other GPU).
+/// runs (the classes it was tested on), HIP runs (AMD's cards of a build with kernels for them)
+/// or the Vulkan backend runs (every other GPU).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     Cuda,
+    /// AMD's cards through ROCm's HIP: the crates of CUDA, on the other vendor's driver.
+    Hip,
     Vulkan,
 }
 
 impl Backend {
-    /// The backend's name in a device's name, as llama.cpp names devices: `CUDA0`, `Vulkan1`.
+    /// The backend's name in the log and in messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            Backend::Cuda => "CUDA",
+            Backend::Hip => "HIP",
+            Backend::Vulkan => "Vulkan",
+        }
+    }
+
+    /// What `--backend` calls it, and a report.
+    pub fn option(self) -> &'static str {
+        match self {
+            Backend::Cuda => "cuda",
+            Backend::Hip => "hip",
+            Backend::Vulkan => "vulkan",
+        }
+    }
+
+    /// The backend `--backend` calls `name`.
+    pub fn of_option(name: &str) -> Option<Self> {
+        [Backend::Cuda, Backend::Hip, Backend::Vulkan].into_iter().find(|b| b.option() == name)
+    }
+
+    /// The vendor whose driver it is; `None` for Vulkan, which is every vendor's.
+    pub fn vendor(self) -> Option<Vendor> {
+        match self {
+            Backend::Cuda => Some(Vendor::Nvidia),
+            Backend::Hip => Some(Vendor::Amd),
+            Backend::Vulkan => None,
+        }
+    }
+
+    /// The backend of the devices of `vendor`.
+    pub fn of_vendor(vendor: Vendor) -> Self {
+        match vendor {
+            Vendor::Nvidia => Backend::Cuda,
+            Vendor::Amd => Backend::Hip,
+        }
+    }
+
+    /// The backend's name in a device's name, as llama.cpp names devices: `CUDA0`, `ROCm0`,
+    /// `Vulkan1`.
     pub fn device_prefix(self) -> &'static str {
         match self {
             Backend::Cuda => "CUDA",
+            Backend::Hip => "ROCm",
             Backend::Vulkan => "Vulkan",
         }
     }
@@ -67,7 +112,7 @@ impl Backend {
 
 /// The devices of a list as `--devices` names them: by the driver's number on the backend of
 /// the load (`0,1`), or by name across backends as llama.cpp names them (`CUDA0,CUDA1`,
-/// `Vulkan0`; the case of the backend's name does not matter). Gives the numbers in the order
+/// `ROCm0`, `Vulkan0`; the case of the backend's name does not matter). Gives the numbers in the order
 /// named and the backend the names give. One list names devices of one backend (a model's parts
 /// run on one), and either names or numbers.
 pub fn device_names(value: &str) -> Result<(Vec<u32>, Option<Backend>), String> {
@@ -79,15 +124,16 @@ pub fn device_names(value: &str) -> Result<(Vec<u32>, Option<Backend>), String> 
         let this = match prefix.to_ascii_lowercase().as_str() {
             "" => None,
             "cuda" => Some(Backend::Cuda),
+            "rocm" => Some(Backend::Hip),
             "vulkan" => Some(Backend::Vulkan),
             _ => {
                 return Err(format!(
-                    "{item:?} is no device: a number (0) or a name (CUDA0, Vulkan0)"
+                    "{item:?} is no device: a number (0) or a name (CUDA0, ROCm0, Vulkan0)"
                 ));
             }
         };
         let ordinal: u32 = digits.parse().map_err(|_| {
-            format!("{item:?} is no device: a number (0) or a name (CUDA0, Vulkan0)")
+            format!("{item:?} is no device: a number (0) or a name (CUDA0, ROCm0, Vulkan0)")
         })?;
         match backend {
             Some(seen) if seen != this => {
@@ -193,9 +239,10 @@ pub struct LoadOptions {
     /// file. `None`: the file's name without its extension.
     pub name: Option<String>,
     /// The device layer the model runs on; `None`: CUDA where its driver reports a device of
-    /// a class this build runs, else Vulkan.
+    /// a class this build runs, HIP where there is an AMD card of a generation it was tested on,
+    /// else Vulkan.
     pub backend: Option<Backend>,
-    /// The devices to use, by the driver's index (CUDA's, or the Vulkan loader's), in the
+    /// The devices to use, by the driver's index (CUDA's, HIP's or the Vulkan loader's), in the
     /// order `--devices` names them: the first is the main device.
     pub devices: Option<Vec<u32>>,
     /// The backend `--devices` named its devices on, when it named them by name (`CUDA0`,
@@ -1187,6 +1234,12 @@ mod tests {
         assert_eq!(device_names("CUDA1, cuda0"), Ok((vec![1, 0], Some(Backend::Cuda))));
         assert_eq!(device_names("Vulkan0"), Ok((vec![0], Some(Backend::Vulkan))));
         assert_eq!(Backend::Vulkan.device_name(2), "Vulkan2");
+        assert_eq!(device_names("ROCm0,rocm1"), Ok((vec![0, 1], Some(Backend::Hip))));
+        assert_eq!(Backend::Hip.device_name(1), "ROCm1");
+        for backend in [Backend::Cuda, Backend::Hip, Backend::Vulkan] {
+            assert_eq!(Backend::of_option(backend.option()), Some(backend));
+            assert!(backend.vendor().is_none_or(|v| Backend::of_vendor(v) == backend));
+        }
         let two = device_names("CUDA0,Vulkan0").unwrap_err();
         assert!(two.contains("two backends"), "{two}");
         let mixed = device_names("CUDA0,1").unwrap_err();

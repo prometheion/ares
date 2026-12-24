@@ -2,7 +2,8 @@
 
 `ares-cuda` also drives AMD's cards, through the HIP runtime of ROCm 7 and newer. **No AMD card has
 run it yet** (#514): the kernels compile, and some of them have run in an emulator (below). The
-server does not offer it yet; AMD's cards run through [Vulkan](vulkan.md).
+server runs it when `--backend hip` or `--devices ROCm0` asks for it; by itself it runs AMD's cards
+through [Vulkan](vulkan.md).
 
 ## One crate, one driver table
 
@@ -19,12 +20,47 @@ call the same functions by other names, and every later change would have to be 
 
 - **One vendor a process** (`choose_vendor`). Events, memory and peer access of the two do not mix.
   Nobody chose: NVIDIA, or AMD where the build has kernels for it and there is no CUDA library.
+  Either driver can be asked for its devices without choosing (`devices_of`).
 - **A device's class** is its compute capability on NVIDIA and its target on AMD
   (`DeviceInfo::gfx`, `gfx1201`). A card runs only what the build has machine code for.
-- **Several AMD cards** exchange through host memory (`Route::pair`). The kernels of the direct
-  route wait for a word another card writes into their VRAM, and HIP keeps VRAM coherent only from
-  one launch to the next.
+- **Several AMD cards** exchange through host memory (`peer_access` is false for them, whatever
+  HIP says). The kernels of the direct route wait for a word another card writes into their VRAM,
+  and HIP keeps VRAM coherent only from one launch to the next.
 - **The library** is loaded at run time, `libamdhip64.so.7` or the one `ARES_LIBHIP` names.
+
+## The server
+
+| Matter | On AMD's cards |
+| --- | --- |
+| Choice without `--backend` | `load/devices.rs`, `automatic_backend`: CUDA first, as before; else HIP where Linux knows a card whose target is in `TESTED_GFX`; else Vulkan. **`TESTED_GFX` is empty**: a generation enters it when a self-check passed and a real model ran on a card of it. The reason in the log says what `--backend hip` would try. HIP's library is loaded only for a card of the list, for `--backend hip`, for `--list-devices` and for the self-check, and never on a machine without an AMD GPU |
+| Names | `ROCm0`, as llama.cpp's build for HIP names them; the log's backend is HIP |
+| Integrated GPUs | left out beside a card, as on Vulkan (`Gfx::is_integrated`, by the target) |
+| Missing experts in a step | the step is split at each layer's experts, as on Vulkan (`ExpertHandoff::Split`): a kernel must not wait for a word in its VRAM that a copy of another stream writes, and HIP may put both streams into one hardware queue, where the copy would wait for the kernel |
+| A mixture on several cards | a range of layers each: `--split tensor` is refused, since a worker's kernels wait in a step for missing experts |
+| Steps of few rows | launched kernel by kernel, without graphs; `ARES_TEST_HIP_GRAPHS=1` records them for a dense model |
+| Checking the split at the experts without an AMD card | `ARES_TEST_SPLIT_EXPERTS=1` runs it on NVIDIA's |
+| Self-check | runs HIP's devices, tested or not, where there is no NVIDIA card this build runs |
+
+**What a card holds** (`crates/cuda/src/amdgpu.rs`). NVML's place is taken by files of Linux's
+amdgpu driver: `mem_info_vram_used` of the card, and what each compute process allocated there by
+`/sys/class/kfd/kfd/proc/<pid>/vram_<gpu id>` (in a container, whose pids are others, the counters
+of the process's own open files). What no compute process holds is the desktop's and the kernel's,
+and counts as other programs' for the reserve. Free is the less of that and of `hipMemGetInfo`:
+HIP does not count what programs that draw hold, since the kernel would move it out for a compute
+process, and the files do not count what KFD keeps back for page tables.
+
+**The link** is read at the upper port of the card's own PCIe switch: the GPU's link to that switch
+always reports full speed, whatever the slot gives.
+
+**The planners' numbers.** HIP counts a pair of compute units as one multiprocessor (a work group
+processor, in which our blocks run): 32 on an RX 9070 XT, with 4 SIMDs and 128 KB of shared memory
+each, which is about what the plans mean by one. Its memory clock is not NVIDIA's: at one clock
+GDDR6 moves 16 bits a pin there and 2 bits by NVIDIA's count. Only the ratio of a load's devices
+is used, and only where their copy rate was not measured.
+
+**The first lines of a load** say whether the machine reaches all of a card's memory (resizable
+BAR) and at what rate the card copies inside it, by its own clock. That rate needs memory, a stream
+and timed events, so a sensible one (some hundred GB/s) says that these work.
 
 ## One source for the kernels
 
@@ -51,6 +87,12 @@ Checked on 2026-12-24 with clang 23.1.7 and the headers of ROCm 10.2, without a 
   the integer functions give what numpy gives, and so do the Q8_0 kernels for decode
   (`ares_mmvq_q8_0`) and for prompts (`ares_mm_i8s`, `f16s` and `hs`);
 - the source nvcc sees is the same as before for every default class.
+
+The host side ran without a card: what is read of the amdgpu driver against files made by hand, the
+choice of the backend against made-up devices, and the whole server (`--list-devices`, loads on one
+card and in both splits of a dense model, `--vram`, the self-check) against a library that has HIP's
+functions, copies in RAM and runs no kernel. No call of the real HIP has been made, and no mixture has
+run on this path.
 
 An emulator shows arithmetic and layouts. It says nothing of speed, of caches or of what one card
 sees of another's writes.

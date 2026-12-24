@@ -32,7 +32,7 @@ OPTIONS:
 const TAIL: &str = "
 The log level is set with the RUST_LOG environment variable (default: info).
 ARES_LIBCUDA names the driver library to load instead of the system's
-libcuda.so.1.
+libcuda.so.1, ARES_LIBHIP the one instead of ROCm's libamdhip64.so.7.
 ";
 
 /// The column the help of an option starts in, and the width of a line.
@@ -684,13 +684,15 @@ pub fn parse_with(
         return Ok(Command::Setup(Box::new(Setup { setup, vram, log })));
     }
     if let Some(mode) = self_check {
-        // The self-check names CUDA devices by their numbers, and checks Vulkan's beside them.
+        // The self-check names CUDA or HIP devices by their numbers, and checks Vulkan's beside
+        // them.
         if model.load.device_backend == Some(ares_server::plan::Backend::Vulkan) {
             return Err(CliError::Refused {
                 flag: "--devices",
                 value: "Vulkan devices".to_owned(),
-                why: "the self-check takes the CUDA devices' numbers (or CUDA0, CUDA1) and checks \
-                      the Vulkan devices of those cards beside them"
+                why: "the self-check takes the CUDA devices' numbers (or CUDA0, CUDA1; ROCm0 for \
+                      an AMD card through HIP) and checks the Vulkan devices of those cards \
+                      beside them"
                     .to_owned(),
             });
         }
@@ -703,6 +705,7 @@ pub fn parse_with(
             ram: model.load.ram,
             vram: vram_given,
             devices: model.load.devices,
+            backend: model.load.device_backend,
             models_dir: model.load.models_dir,
         };
         let summary = ares_server::selfcheck::summary_path(&check.out);

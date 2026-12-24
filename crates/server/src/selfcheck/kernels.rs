@@ -56,7 +56,7 @@ const TYPES: [(GgmlType, &[usize]); 21] = [
 /// What the check of one device gave.
 #[derive(Debug, Clone, Serialize)]
 pub struct KernelCheck {
-    /// `cuda` or `vulkan`.
+    /// `cuda`, `hip` or `vulkan`.
     pub backend: &'static str,
     pub device: u32,
     pub name: String,
