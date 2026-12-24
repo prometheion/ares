@@ -84,7 +84,7 @@ These do not wait for the profile.
   - server bounds: #402;
   - inputs: #471 (NVFP4 files with a scale for each matrix).
 - **Features:** #360, #27, #282, #328, #310, #312.
-- **AMD through HIP/ROCm** (#514): Ares's CUDA kernels compiled for AMD cards, with what Caldera (Basalt on ROCm) has worked out for them. The code is on `dev/0.2` (#527), compiled and partly checked in an emulator; no card has run it yet. Once testers have shown that it runs and is faster than Vulkan on the same card, it becomes the way for Radeon cards from RDNA 2 on.
+- **AMD through HIP/ROCm** (#514): Ares's CUDA kernels compiled for AMD cards, with what Caldera (Basalt on ROCm) has worked out for them. The code is on `dev/0.2` (#527), compiled, and its kernels compute the right numbers in an emulator (#535); no card has run it yet ([how to test it](https://github.com/prometheion/ares/blob/dev/0.2/docs/dev/hip-testing.md)). Once testers have shown that it runs and is faster than Vulkan on the same card, it becomes the way for Radeon cards from RDNA 2 on.
 - **Vulkan** is then for what CUDA and HIP do not reach: Intel's GPUs (#256, the subgroup width), integrated GPUs with unified memory (#207), and older cards without fast 16-bit floats or matrix units. What was planned to tune it for new Radeon cards (#439, a transfer queue for uploads; attention for wide windows in #42) waits for the comparison with HIP.
 - **FP4 on Blackwell** (#444): Basalt's prompt kernels for NVFP4 and MXFP4 files, taken over once such files load right (#471).
 
