@@ -29,9 +29,9 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Feature | In one line |
 | --- | --- |
 | Speculative decoding | model drafters and the n-gram drafter; a step verifies as many drafts as pay, by their probability and the measured price of a step |
-| Drafters by kind | `--drafters mtp` or `dflash`: fetched where the file has none, written in 4 and 2 bits, the fewest bits that draft as well kept ([models.md](models.md#drafters)) |
+| Drafters by default | the MTP block, the DFlash2 drafter, both or none, whichever the first load measures to be fastest on the machine ([models.md](models.md#what-drafts-by-default)) |
+| Drafters by kind | `--drafters mtp` or `dflash`: fetched where the file has none, written in 4 and 2 bits, the fewest bits that draft as well kept, a smaller one where that does not fit ([models.md](models.md#drafters)) |
 | A failed drafter | a model that does not load with its drafters loads without them, and `/props` and `/metrics` say so ([models.md](models.md#the-first-load-with-a-drafter)) |
-| An MTP block on a mixture only where it pays | drafts by default where the first load measures that it pays ([models.md](models.md#when-the-mtp-block-drafts)) |
 | An older MTP block is named | a 35B file whose block its makers replaced drafts with none by default and says so at load, with the remedies ([models.md](models.md#an-older-mtp-block-of-qwen4-35b-a3b)) |
 | DFlash2 drafters made for SGLang | `tools/dflash-gguf.py` writes one as a `dflash` file in BF16, Q8_0 or Q4_K_M; causal drafters run beside Inco AI's ([models.md](models.md#a-dflash2-drafter-made-for-sglang)) |
 | Draft trees | DFlash2, MTP and n-gram windows verify a best-first tree one row per node, or the greedy chain, whichever the step's rate chooses; DFlash2, MTP and n-gram run on CUDA and Vulkan; always on, with no option: on the 27B and the 35B they measure within noise or faster than chains on every prompt; on a mixture whose experts are in RAM and on the SSD (Flash-Next) they verify and answer as chains do, and their speed there is not measured; Muse Glimmer verifies chains only |

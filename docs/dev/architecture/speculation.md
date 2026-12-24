@@ -29,22 +29,14 @@ Four decisions. None of them is a flag or a constant of one machine.
 
 ### Drafting is always on
 
-The operator chooses which model drafters take part (`--drafters`) and the room for windows
+The operator may choose which model drafters take part (`--drafters`) and the room for windows
 (`--window`). The n-gram drafter costs nothing to ask and takes part whenever at least one model
 drafter does, never alone: a server without a model drafter (`--drafters none`, a file without a
 block) does not speculate, and the plan says so.
 
-| Model | Default `--drafters` |
-| --- | --- |
-| a dense model whose file carries an MTP block | `mtp` |
-| a model the table knows, by name or by file (`Named::mtp_by_default`, [Models by name](models-by-name.md)) | `mtp`; a mixture's block is weighed at its first load (below) |
-| a mixture the table does not know whose file carries an MTP block | `mtp`, weighed at its first load (below) |
-| a file whose block is older than the table's (`older_by_default`) | none |
-
-DFlash is never part of the default: it is fetched on first use, and is named with `--drafters
-dflash`. `--drafters` names drafters by kind (`mtp`, `dflash`) or by file. A kind the model file
-does not carry is fetched, and every drafter is written in Q4 and Q2 at its first load and kept
-by the drafts that are right ([Models by name](models-by-name.md#the-drafters)).
+`--drafters` names drafters by kind (`mtp`, `dflash`) or by file. A kind the model file does not
+carry is fetched, and every drafter is written in Q4 and Q2 at its first load and kept by the drafts
+that are right ([Models by name](models-by-name.md#the-drafters)).
 
 **Where the block drafts.** Alone or under a tensor split: on the device that embeds. Under a
 layer split: on the last device, which holds the head, for every model (Flash-Next with its own
@@ -52,27 +44,29 @@ MTP file on an RTX 3060 and an RTX 4070 without peer access accepted 0.56 to 0.6
 [two-small-cards.md](../experiments/two-small-cards.md)). A DFlash drafter does not run under a
 layer split (#22).
 
-**A mixture's block by default is weighed** once per setup at its first load
-(`load/drafters.rs`, `acceptance::speed`). The block takes VRAM the expert tiers would have, and
-its windows read experts that may be in no tier, so on some devices the model is faster without
-it.
+### What drafts by default
 
-- The load measures the model's speed with the block, without it, and with it again, as a server
-  drafts.
-- Each measurement with the block is set against the one without
-  (`acceptance::Speed::pays_against`). It pays when answers are surely faster and prompts and short
-  answers are not surely slower, or slower by at most 5 % (the mean) where answers gain at least
-  four times as much (`COST` and `GAIN_PER_COST` in `load/acceptance.rs`, the one place of the
-  rule).
-- Both measurements say it pays: it drafts. Neither: it is left out. They disagree: the machine
-  drifted more than the block changes anything, and the default stands.
-- The log gives the verdict with its numbers. A `.pays` file per setup and build keeps them
-  (`<model>-mtp-<source>.<hash of the setup>.pays`). The setup includes the way of weighing
-  (`WEIGH` in `load/drafters.rs`), so a verdict of an older rule is measured again.
-- Named with `--drafters`, the block is used without weighing.
+Without `--drafters` the first load with a setup measures it (#492): the model with its MTP block,
+with its DFlash drafter, with both and with none, as far as it has them. How the load goes through
+them, in what time, and what is kept is in
+[Models by name](models-by-name.md#chosen-by-measurement). It is measured because it depends on the
+machine: a drafter takes VRAM the expert tiers or the context would have, its windows read experts
+that may be in no tier, and two drafters together draft better than one only where their passes cost
+less than what the second gets right.
+
+One lineup pays against a cheaper one (`acceptance::Speed::against`) when its answers are surely
+faster and its prompts and short answers are not surely slower, or slower by at most 5 % (the mean)
+where the answers gain at least four times as much (`COST` and `GAIN_PER_COST` in
+`load/acceptance.rs`, the one place of the rule). The log gives the verdict with its numbers.
+
+- A dense model file the table does not know that carries a block drafts with it, not measured: the
+  block takes little VRAM, and it is asked only where that pays.
+- A file whose block is older than the table's (`older_by_default`) does not draft with it.
+- What `--drafters` names drafts without the comparison.
 
 Qwen4-35B-A3B's block on two 12 GiB cards makes answers 45 % faster and prompts 2 to 3 % slower,
-so it drafts ([qwen4-35b.md](../experiments/qwen4-35b.md)).
+so it drafts ([qwen4-35b.md](../experiments/qwen4-35b.md)). The lineups of the 27B, Flash-Next and
+Muse Glimmer are in [the measurement](../experiments/speculation.md#what-drafts-by-default-chosen-at-the-first-load-measured-2026-12-23-492).
 
 ### The price of a step is a table
 
@@ -250,10 +244,16 @@ The conductor writes the table of chances and, for every draft row, the reach it
 picks and ends the chain at the first link whose bar the reach misses. There is no threshold of its
 own: a link that costs nothing is always made, one that costs more than a token never.
 
-A link not made comes back as no draft (`u32::MAX`). The choice of the chain's length knows it: a
+A link not made comes back as no draft (`u32::MAX`). The choice of a window's drafter knows it: a
 chain is priced by the links expected to be made (the share of drafts that leave a chain above each
-bar), and a draft row counts only as often as its link is made behind a right draft. So chains are
-asked longer than the average draft would carry, and the chain decides per token how far it goes.
+bar), and a draft row counts only as often as its link is made behind a right draft.
+
+Once a drafter has said what its drafts are worth, its chains are asked for as many links as the
+step has rows left for (`Conductor::want`): the bars end them, and rows that are not verified cost
+nothing. The acceptance per position chooses the drafter and sets the rate, never the length of
+such a chain. It did once, and a server could draft poorly for as long as it ran (#500): a position
+no chain gets to is never tested, so two unlucky first tries of the third link kept every chain at
+two.
 
 ## The chain runs in a step of its own
 
@@ -679,7 +679,8 @@ walks its suffix automaton's outgoing transitions from the longest matched conte
 children a node, by the corpus's acceptance table (`NgramDrafter::draft_tree`). One row carries one
 node, and a node costs one verification row, so the conductor offers a tree prefix by path chance
 with no leaf-path duplication. After the model's draft pass it lends unused draft-row room to
-tree-capable windows (DFlash asks for every link that room allows since its pass is fixed cost),
+tree-capable windows (DFlash asks for every link that room allows since its pass is fixed cost, the
+MTP block since its bars end the chain),
 then offers the tree and the chain of the same window to the scheduler in one currency and cuts
 the result to the rows the round grants.
 
@@ -773,20 +774,13 @@ page-locked host memory between them otherwise.
   own books, started from its room when the drafter opens: two pieces of the lane, the copy of
   the draft head, the drafter's weights, ring and scratch. A drafter that does not fit is
   refused with what holds the device.
-- **At load** (`load/drafters/away.rs`). Where `--devices` leaves a device of the load's backend
-  unused (on Vulkan a discrete one) and `--draft-device` is not given, the first load with these
-  options measures the model with the drafter beside the head, on the unused device with the most
-  room, and beside the head again, and keeps the verdict beside the drafter's files for the
-  setup. The drafter goes there where it is surely faster than both measurements beside the head
-  (where it is not faster than the first there is no second); the later loads read the verdict.
-  The measurement takes at most five minutes (`away::LIMIT`) and one load more. Its two loads are set
-  aside first, by what the load before them took: of what they leave, the first of the three has
-  at most 60 s, the others 90 s each. Where a load takes so long that a measurement has no time
-  left, it is not begun, and the reason kept names the load. The first goes from the smallest of three extents
-  (`acceptance::speed_within`, `Extent`: four answers of 32 tokens) to the largest (all the texts of
-  the MTP block's verdict) as far as what the one before took says that the next ends in time, and
-  the others go through the same. Where a load does not end in its time, the drafter stays beside
-  the head, the log says so and names the option, and that verdict is kept. A
+- **At load** (`load/drafters/away.rs`, `survey.rs`). Where `--devices` leaves a device of the load's
+  backend unused (on Vulkan a discrete one) and `--draft-device` is not given, the first load with
+  these options compares the DFlash drafter alone there and beside the head, among the other lineups
+  or, where `--drafters dflash` names it, by themselves
+  ([Models by name](models-by-name.md#chosen-by-measurement)). It is measured there first, on the
+  unused device with the most room, and goes there where it is surely faster. With the MTP block it
+  stays beside the head: the block is not built for a load whose drafter is elsewhere. A
   device of a GPU the model is on is not unused: Vulkan lists one card once for each driver that
   runs it (RADV and AMDVLK), under two numbers with the same `deviceUUID` and PCI address, and
   `with_draft_device` refuses it by its UUID as it refuses the model's own number.

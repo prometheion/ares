@@ -26,8 +26,9 @@ use crate::plan::{DEFAULT_PARALLEL, LoadOptions};
 /// The drafts of a window while they are counted.
 const DRAFTS: usize = 3;
 
-/// The questions the model answers, German and English, prose and code, each behind a line `---`. The
-/// answers to the second half are thought about first.
+/// The questions the model answers, English prose, code and tool calls, each behind a line `---`. The
+/// answers to the second half are thought about first. The first of each half are what a short
+/// measurement asks ([`Extent::answered`]): prose and code, code and tool calls.
 const TEXTS: &str = include_str!("acceptance/texts.txt");
 
 /// The tokens of an answer.
@@ -36,9 +37,9 @@ const TOKENS: u32 = 192;
 /// The answers that are written at once: both models have rows for the windows of two.
 const AT_ONCE: usize = 2;
 
-/// The chains that are enough, and the time that is.
+/// The chains that are enough, and the most time a count takes.
 const CHAINS: u64 = 500;
-const LIMIT: Duration = Duration::from_secs(45);
+pub(super) const COUNT_LIMIT: Duration = Duration::from_secs(45);
 
 /// The chains below which nothing can be said.
 const LEAST: u64 = 100;
@@ -127,12 +128,14 @@ impl std::fmt::Display for Measured {
 }
 
 /// Measures the drafter of `kind` that `loaded` drafts with: on the first `texts` texts, or on as many
-/// as make enough chains in the time there is. `None` when `stop` was set before it was done.
+/// as make enough chains in `time` (at most [`COUNT_LIMIT`]), whose last answers it cuts short.
+/// `None` when `stop` was set before it was done.
 pub(super) fn measure(
     loaded: &Loaded,
     kind: Kind,
     options: &LoadOptions,
     texts: Option<usize>,
+    time: Duration,
     stop: &AtomicBool,
 ) -> Result<Option<Measured>, LoadError> {
     let runtime = &loaded.runtime;
@@ -143,7 +146,7 @@ pub(super) fn measure(
     let window = options.window.unwrap_or(u32::MAX).saturating_sub(1);
     runtime.measure_drafts(Some((drafter, window.min(DRAFTS as u32))));
     let at_once = AT_ONCE.min(options.parallel.unwrap_or(DEFAULT_PARALLEL) as usize).max(1);
-    let found = written(loaded, drafter, texts, at_once, stop);
+    let found = written(loaded, drafter, texts, at_once, time.min(COUNT_LIMIT), stop);
     runtime.measure_drafts(None);
     // What steps cost was seen with windows no policy chose.
     runtime.age_prices();
@@ -155,6 +158,7 @@ fn written(
     drafter: DrafterKind,
     texts: Option<usize>,
     at_once: usize,
+    time: Duration,
     stop: &AtomicBool,
 ) -> Result<Option<Measured>, LoadError> {
     let gone = || LoadError::Start("the engine ended while its drafter was measured".to_owned());
@@ -173,7 +177,7 @@ fn written(
     let mut measured = Measured::default();
     while measured.texts < texts.unwrap_or(questions.len()) {
         let next = measured.texts..(measured.texts + at_once).min(questions.len());
-        if next.is_empty() || !answers(loaded, &questions, next.clone(), stop)? {
+        if next.is_empty() || !answers(loaded, &questions, next.clone(), begun + time, stop)? {
             break;
         }
         measured.texts = next.end;
@@ -182,8 +186,8 @@ fn written(
             measured.tested[at] = now.0[at] - before.0[at];
             measured.accepted[at] = now.1[at] - before.1[at];
         }
-        let enough = measured.tested[0] >= CHAINS || begun.elapsed() >= LIMIT;
-        if texts.is_none() && enough {
+        let enough = texts.is_none() && measured.tested[0] >= CHAINS;
+        if enough || begun.elapsed() >= time {
             break;
         }
     }
@@ -207,11 +211,13 @@ fn prompt(format: Option<&ChatFormat>, question: &str, thinking: bool) -> Prompt
     }
 }
 
-/// Has the model answer `questions[which]`, all at once; `false` when `stop` ended them.
+/// Has the model answer `questions[which]`, all at once, as far as it comes until `until`; `false`
+/// when `stop` ended them.
 fn answers(
     loaded: &Loaded,
     questions: &[&str],
     which: std::ops::Range<usize>,
+    until: Instant,
     stop: &AtomicBool,
 ) -> Result<bool, LoadError> {
     let runtime = &loaded.runtime;
@@ -256,6 +262,10 @@ fn answers(
                 ids.iter().for_each(|id| runtime.cancel(*id));
                 return Ok(false);
             }
+            Err(_) if Instant::now() >= until => {
+                ids.iter().for_each(|id| runtime.cancel(*id));
+                break;
+            }
             Err(_) if runtime.failure().is_some() => {
                 return Err(LoadError::Start(runtime.failure().unwrap_or_default()));
             }
@@ -266,9 +276,10 @@ fn answers(
 }
 
 /// How fast a loaded model writes and reads with the policy of a server (its drafters drafting only
-/// where that pays), for the question whether its drafter pays on these devices at all
-/// ([`super::drafters`]): the decode rate of each of the texts, written one at a time, the rate of
-/// a prompt of the texts read three times, and short answers whole (prompt and all).
+/// where that pays), for the question whether a drafter pays on these devices at all
+/// and which of them does ([`super::drafters`]): the decode rate of each of the texts, written one at
+/// a time, the rate of a prompt of the texts read three times, and short answers whole (prompt and
+/// all).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Speed {
     /// Tokens per second of the answers after their prompts, by the text's place in [`TEXTS`].
@@ -280,9 +291,10 @@ pub(super) struct Speed {
     pub short: Vec<(usize, f64)>,
 }
 
-/// What a drafter may cost prompts and short answers ([`Speed::pays_against`]): where either is
+/// What a drafter may cost prompts and short answers ([`Speed::against`]): where either is
 /// surely slower with it, the drafter pays only where that cost (the mean) is at most `COST` and
-/// its answers are faster, at the least, by `GAIN_PER_COST` times the cost. On two 12 GiB cards
+/// its answers, surely faster, gain `GAIN_PER_COST` times the cost (the mean too: how far the
+/// texts are apart in what they gain is no doubt about the gain). On two 12 GiB cards
 /// Qwen4 35B-A3B's MTP block makes answers 45 % faster and prompts 2 to 3 % slower
 /// (docs/dev/experiments/qwen4-35b.md, 2026-12-09): such a block drafts.
 const COST: f64 = 0.05;
@@ -290,9 +302,6 @@ const GAIN_PER_COST: f64 = 4.0;
 
 /// The prompt's reads.
 const PROMPTS: usize = 3;
-
-/// The time the answers of a measurement without a limit of its own may take.
-const SPEED_LIMIT: Duration = Duration::from_secs(90);
 
 /// The tokens of a short answer.
 const SHORT_TOKENS: u32 = 16;
@@ -378,8 +387,8 @@ impl Asked {
 enum End {
     /// A stop ended it.
     Stopped,
-    /// The time of the measurement was over.
-    Late,
+    /// The time of the measurement was over: what was measured by then.
+    Late(Speed),
     Failed(LoadError),
 }
 
@@ -397,42 +406,60 @@ fn questions() -> Vec<&'static str> {
     TEXTS.split("\n---\n").map(str::trim).collect()
 }
 
-/// Measures the speed of `loaded` ([`Speed`]); `None` when `stop` ended it.
-pub(super) fn speed(loaded: &Loaded, stop: &AtomicBool) -> Result<Option<Speed>, LoadError> {
-    match measured(loaded, Extent::WHOLE, None, stop) {
-        Ok(speed) => Ok(Some(speed)),
-        Err(End::Failed(error)) => Err(error),
-        Err(End::Stopped | End::Late) => Ok(None),
-    }
+/// The time of a measurement ([`speed_within`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Time {
+    /// What it goes on in to a larger extent.
+    pub share: Duration,
+    /// The most the smallest extent takes, for a slow model.
+    pub most: Duration,
 }
 
-/// Measures the speed of `loaded` in at most `time`, by the smallest extent first and each larger
+/// Measures the speed of `loaded` in its `time`, by the smallest extent first and each larger
 /// one while what the one before took says that it ends in time too: the last that ended counts.
 /// `set` is where that was for the model this one is compared with, which goes through the same
 /// extents then, so that both are measured in the same state; the first of them has none, and
-/// sets it. A model that does not end the smallest in its time is too slow.
+/// sets it. A model that does not end the smallest in its time is too slow; one that is compared
+/// with another counts by the answers it gave in its time, where they are enough ([`ENOUGH`]).
+/// Without `drafts` its
+/// requests ask for none: the model as it is without its drafters, but for what those hold.
 pub(super) fn speed_within(
     loaded: &Loaded,
+    drafts: bool,
     set: &mut Option<Asked>,
-    time: Duration,
+    time: Time,
     stop: &AtomicBool,
 ) -> Result<Within, LoadError> {
-    let mut measure = |asked: &Extent, until| measured(loaded, *asked, Some(until), stop);
-    within(set, time, &mut measure)
+    let context = loaded.runtime.models().first().map_or(0, |card| card.context_length);
+    let mut measure = |asked: &Extent, until| measured(loaded, *asked, drafts, until, stop);
+    within(set, time, context as usize, &mut measure)
 }
 
-/// [`speed_within`], with an extent measured by `measure` until the time it is given.
+/// The answers that say how fast a model is that did not end in its time: the others are compared
+/// with it on these texts.
+const ENOUGH: usize = 3;
+
+/// The tokens a chat template puts around a question, at the most.
+const TEMPLATE: usize = 256;
+
+/// [`speed_within`], with an extent measured by `measure` until the time it is given, of a model
+/// whose request holds `context` tokens: an extent whose requests may not fit is not asked.
 fn within(
     set: &mut Option<Asked>,
-    time: Duration,
+    Time { share, most }: Time,
+    context: usize,
     measure: &mut dyn FnMut(&Extent, Instant) -> Result<Speed, End>,
 ) -> Result<Within, LoadError> {
     let questions = questions();
     let started = Instant::now();
-    let until = started + time;
+    let until = started + share;
     // The last that ended, its time, and that of all up to it.
     let mut done: Option<(Extent, Speed, Duration, Duration)> = None;
-    for asked in &Extent::ALL {
+    // A text has no more tokens than bytes.
+    let fits = |asked: &&Extent| {
+        asked.prompt(&questions).len() + asked.tokens as usize + TEMPLATE <= context
+    };
+    for asked in Extent::ALL.iter().filter(fits) {
         let begun = Instant::now();
         let goes_on = match (&done, &*set) {
             (None, _) => true,
@@ -444,21 +471,30 @@ fn within(
         if !goes_on {
             break;
         }
-        match measure(asked, until) {
+        // The least has the time it may take at the most, and so has all that another set.
+        let end = if done.is_none() || set.is_some() { started + most } else { until };
+        match measure(asked, end) {
             Ok(speed) => done = Some((*asked, speed, begun.elapsed(), started.elapsed())),
             // A larger one that did not end: the smaller counts, unless the other model was
             // measured by the larger.
-            Err(End::Late) if done.is_some() && set.is_none() => break,
-            Err(End::Late) => {
-                let why = format!("it did not end in its {:.0} s", time.as_secs_f64());
+            Err(End::Late(_)) if done.is_some() && set.is_none() => break,
+            Err(End::Late(speed)) => {
+                // The answers it gave, else those to the extent before it, on the same texts.
+                let before = done.take().map(|(_, speed, ..)| speed);
+                let gave = std::iter::once(speed).chain(before).filter(|_| set.is_some());
+                if let Some(speed) = gave.into_iter().find(|s| s.decode.len() >= ENOUGH) {
+                    return Ok(Within::Speed(speed));
+                }
+                let why = format!("it did not end in its {:.0} s", most.as_secs_f64());
                 return Ok(Within::TooSlow(why));
             }
             Err(End::Stopped) => return Ok(Within::Stopped),
             Err(End::Failed(error)) => return Err(error),
         }
     }
-    let (extent, speed, _, took) =
-        done.expect("the smallest extent ended or the function returned");
+    let Some((extent, speed, _, took)) = done else {
+        return Ok(Within::TooSlow(format!("its context of {context} tokens is too short for it")));
+    };
     set.get_or_insert(Asked { extent, took });
     Ok(Within::Speed(speed))
 }
@@ -469,18 +505,20 @@ fn answer_seconds(usage: &ares_api::Usage, took: Duration) -> f64 {
     took.saturating_sub(before).as_secs_f64()
 }
 
-/// Measures the speed of `loaded` over `extent`, by `until` where it has an end.
+/// Measures the speed of `loaded` over `extent`, by `until`; its requests draft or do not.
 fn measured(
     loaded: &Loaded,
     extent: Extent,
-    until: Option<Instant>,
+    drafts: bool,
+    until: Instant,
     stop: &AtomicBool,
 ) -> Result<Speed, End> {
     loaded.runtime.measure_drafts(None);
     let questions = questions();
     let prompt = extent.prompt(&questions);
-    let ask =
-        |question: &str, tokens, thinking| one(loaded, question, tokens, thinking, until, stop);
+    let ask = |question: &str, tokens, thinking| {
+        one(loaded, question, tokens, thinking, drafts, until, stop)
+    };
     let mut found = Speed::default();
     // A pass that is not counted first: the start leaves the tiers and the drive's cache as the
     // load before left them, and two loads measured one after the other would be measured in
@@ -502,15 +540,15 @@ fn measured(
             found.short.push((at, 1.0 / took));
         }
     }
-    let begun = Instant::now();
     for at in extent.answered(questions.len()) {
-        let (usage, took) = ask(questions[at], extent.tokens, at >= questions.len() / 2)?;
+        let answer = ask(questions[at], extent.tokens, at >= questions.len() / 2);
+        let (usage, took) = match answer {
+            Err(End::Late(_)) => return Err(End::Late(found)),
+            answer => answer?,
+        };
         let decode = answer_seconds(&usage, took);
         if usage.completion_tokens > 1 && decode > 0.0 {
             found.decode.push((at, f64::from(usage.completion_tokens - 1) / decode));
-        }
-        if until.is_none() && begun.elapsed() >= SPEED_LIMIT {
-            break;
         }
     }
     Ok(found)
@@ -524,7 +562,8 @@ fn one(
     question: &str,
     tokens: u32,
     thinking: bool,
-    until: Option<Instant>,
+    drafts: bool,
+    until: Instant,
     stop: &AtomicBool,
 ) -> Result<(ares_api::Usage, Duration), End> {
     let runtime = &loaded.runtime;
@@ -537,7 +576,7 @@ fn one(
         sampling: Sampling { temperature: Some(0.0), ..Sampling::default() },
         max_tokens: Some(tokens),
         stop: Vec::new(),
-        draft: true,
+        draft: drafts,
         cache: false,
         structure: None,
         priority: 0,
@@ -568,9 +607,9 @@ fn one(
             Err(_) if runtime.failure().is_some() => {
                 return Err(End::Failed(LoadError::Start(runtime.failure().unwrap_or_default())));
             }
-            Err(_) if until.is_some_and(|until| Instant::now() >= until) => {
+            Err(_) if Instant::now() >= until => {
                 runtime.cancel(id);
-                return Err(End::Late);
+                return Err(End::Late(Speed::default()));
             }
             Err(_) => {}
         }
@@ -595,14 +634,59 @@ fn bound(x: &[f64]) -> Option<(f64, f64)> {
     Some((mean, t95(x.len()) * (var / n).sqrt()))
 }
 
+/// How a model compares with another by its speed ([`Speed::against`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Against {
+    /// Its answers are surely faster, for no more than a drafter may cost.
+    pub pays: bool,
+    /// What its prompts and short answers surely lose is within what a drafter may cost.
+    pub affordable: bool,
+    /// The gain of its answers as a share of the other's rate: the mean, and the least and the
+    /// most it is by the one-sided 95 % bound.
+    pub gain: f64,
+    pub least: f64,
+    pub most: f64,
+    /// The numbers, in words.
+    pub said: String,
+}
+
 impl Speed {
-    /// Whether a model that drafts, measured as `self`, pays against itself without the drafter,
-    /// measured as `plain` on the same texts: its answers are surely faster (the mean of the
-    /// logarithms of the rates' ratios, text by text, above 0 by its one-sided 95 % bound), and
-    /// neither its prompt (the difference of the mean logarithms of the reads within the bound of
-    /// their spread) nor its short answers (text by text) are surely slower, or by little against
-    /// what the answers gain ([`COST`], [`GAIN_PER_COST`]). With the reasons, in words.
-    pub fn pays_against(&self, plain: &Self) -> (bool, String) {
+    /// The tokens a second of the answers: the geometric mean over the texts.
+    pub fn rate(&self) -> f64 {
+        let logs = self.decode.iter().map(|(_, rate)| rate.ln()).sum::<f64>();
+        (logs / self.decode.len().max(1) as f64).exp()
+    }
+
+    /// Several measurements of one model as one: every text's mean rate (geometric), and every read
+    /// of the prompt.
+    pub fn together(all: &[Self]) -> Self {
+        let mean = |of: &dyn Fn(&Self) -> &Vec<(usize, f64)>| {
+            let mut texts: Vec<usize> =
+                all.iter().flat_map(|s| of(s).iter().map(|t| t.0)).collect();
+            texts.sort_unstable();
+            texts.dedup();
+            let rate = |text: usize| {
+                let of_text = all.iter().flat_map(|s| of(s).iter().filter(|t| t.0 == text));
+                let logs: Vec<f64> = of_text.map(|(_, rate)| rate.ln()).collect();
+                (text, (logs.iter().sum::<f64>() / logs.len() as f64).exp())
+            };
+            texts.into_iter().map(rate).collect::<Vec<_>>()
+        };
+        Self {
+            decode: mean(&|speed| &speed.decode),
+            prompt: all.iter().flat_map(|speed| speed.prompt.iter().copied()).collect(),
+            short: mean(&|speed| &speed.short),
+        }
+    }
+
+    /// How a model that drafts, measured as `self`, does against one that drafts with less or
+    /// nothing, measured as `plain` on the same texts. It pays where its answers are surely faster
+    /// (the mean of the logarithms of the rates' ratios, text by text, above 0 by its one-sided
+    /// 95 % bound), and neither its prompt (the difference of the mean logarithms of the reads
+    /// within the bound of their spread) nor its short answers (text by text) are surely slower, or
+    /// by little against what the answers gain ([`COST`], [`GAIN_PER_COST`]). `None` where too few
+    /// answers were measured to compare.
+    pub fn against(&self, plain: &Self) -> Option<Against> {
         let paired = |mine: &[(usize, f64)], theirs: &[(usize, f64)]| -> Vec<f64> {
             mine.iter()
                 .filter_map(|(at, rate)| {
@@ -612,10 +696,9 @@ impl Speed {
         };
         let ratios = paired(&self.decode, &plain.decode);
         let short = bound(&paired(&self.short, &plain.short));
-        let pct = |log: f64| (log.exp() - 1.0) * 100.0;
-        let Some((decode, decode_half)) = bound(&ratios) else {
-            return (false, "too few answers were measured to compare".to_owned());
-        };
+        let share = |log: f64| log.exp() - 1.0;
+        let pct = |log: f64| share(log) * 100.0;
+        let (decode, decode_half) = bound(&ratios)?;
         let logs = |x: &[f64]| x.iter().map(|v| v.ln()).collect::<Vec<_>>();
         let (with, without) = (logs(&self.prompt), logs(&plain.prompt));
         let prompt = match (bound(&with), bound(&without)) {
@@ -628,8 +711,8 @@ impl Speed {
             found.filter(|(d, half)| d + half < 0.0).map(|(d, _)| 1.0 - d.exp())
         };
         let cost = surely(prompt).into_iter().chain(surely(short)).fold(0.0, f64::max);
-        let gain = (decode - decode_half).exp() - 1.0;
-        let affordable = cost <= COST && gain >= GAIN_PER_COST * cost;
+        let least = share(decode - decode_half);
+        let affordable = cost <= COST && share(decode) >= GAIN_PER_COST * cost;
         let range = |found: Option<(f64, f64)>| {
             found.map_or("unmeasured".to_owned(), |(d, half)| {
                 format!("{:+.1} % ({:+.1} % at the most)", pct(d), pct(d + half))
@@ -638,7 +721,7 @@ impl Speed {
         let mut said = format!(
             "answers {:+.1} % ({:+.1} % at the least, {} texts), prompts {}, short answers {}",
             pct(decode),
-            pct(decode - decode_half),
+            100.0 * least,
             ratios.len(),
             range(prompt),
             range(short),
@@ -646,14 +729,27 @@ impl Speed {
         if cost > 0.0 {
             said += &format!(
                 "; a sure cost of {:.1} %, {} what a drafter may cost (at most {:.0} %, and the \
-                 answers {:.0} times as much faster at the least)",
+                 answers {:.0} times as much faster)",
                 cost * 100.0,
                 if affordable { "within" } else { "beyond" },
                 COST * 100.0,
                 GAIN_PER_COST,
             );
         }
-        (faster && affordable, said)
+        let most = share(decode + decode_half);
+        let pays = faster && affordable;
+        Some(Against { pays, affordable, gain: share(decode), least, most, said })
+    }
+}
+
+impl std::fmt::Display for Speed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:.1} tok/s", self.rate())?;
+        if !self.prompt.is_empty() {
+            let mean = self.prompt.iter().sum::<f64>() / self.prompt.len() as f64;
+            write!(f, ", prompts {mean:.0}")?;
+        }
+        Ok(())
     }
 }
 
@@ -662,6 +758,11 @@ mod tests {
     use ares_api::Json;
 
     use super::*;
+
+    /// Whether `with` pays against `plain`, and the numbers in words.
+    fn pays_against(with: &Speed, plain: &Speed) -> (bool, String) {
+        with.against(plain).map_or((false, String::new()), |found| (found.pays, found.said))
+    }
 
     fn of(tested: [u64; 3], accepted: [u64; 3]) -> Measured {
         Measured { tested, accepted, texts: 8 }
@@ -725,6 +826,8 @@ mod tests {
             let (a, b) = (less.work(&questions), more.work(&questions));
             assert!(a.0 < b.0 && a.1 < b.1, "{a:?} {b:?}");
         }
+        let one = Duration::from_secs(1);
+        let second = Time { share: one, most: one };
         // A machine that needs `each` for a token of the smallest, in a time of 1 s.
         let run = |set: &mut Option<Asked>, each: f64| {
             let mut asked = Vec::new();
@@ -733,9 +836,9 @@ mod tests {
                 let takes = Duration::from_secs_f64(each * f64::from(of.work(&questions).1));
                 let left = until.saturating_duration_since(Instant::now());
                 std::thread::sleep(takes.min(left));
-                if takes > left { Err(End::Late) } else { Ok(Speed::default()) }
+                if takes > left { Err(End::Late(Speed::default())) } else { Ok(Speed::default()) }
             };
-            let found = within(set, Duration::from_secs(1), &mut measure).unwrap();
+            let found = within(set, second, 65_536, &mut measure).unwrap();
             (matches!(found, Within::Speed(_)), asked)
         };
         // Fast: all of it. Slower: up to the middle one, as the whole would not end in time.
@@ -753,11 +856,49 @@ mod tests {
         assert_eq!(run(&mut set, 1e-6), (true, vec![small, middle]));
         assert_eq!(set, first, "the first one's, with its time");
         // One that does not end the same in its time is too slow, and so is one that does not
-        // end the smallest.
+        // end the smallest; it counts by its answers where it gave enough of them.
         assert_eq!(run(&mut set, 2.5e-3), (false, vec![small, middle]));
+        let of = |answers: usize, rate: f64| Speed {
+            decode: (0..answers).map(|text| (text, rate)).collect(),
+            ..Speed::default()
+        };
+        for (first, partly, counts) in
+            [(4, ENOUGH, Some(40.0)), (4, ENOUGH - 1, Some(39.0)), (2, ENOUGH - 1, None)]
+        {
+            let mut measure = |asked: &Extent, _| match *asked == small {
+                true => Ok(of(first, 39.0)),
+                false => Err(End::Late(of(partly, 40.0))),
+            };
+            let found = within(&mut set.clone(), second, 65_536, &mut measure).unwrap();
+            let rate = match found {
+                Within::Speed(speed) => Some(speed.rate().round()),
+                _ => None,
+            };
+            assert_eq!(rate, counts, "{first} answers, then {partly}");
+        }
         let mut set = None;
         assert_eq!(run(&mut set, 12e-3), (false, vec![small]));
         assert_eq!(set, None);
+        // The least may take longer than the share, in which nothing more is asked then.
+        let mut asked = Vec::new();
+        let mut measure = |of: &Extent, until: Instant| {
+            asked.push((*of, until > Instant::now() + Duration::from_millis(100)));
+            std::thread::sleep(Duration::from_millis(30));
+            Ok(Speed::default())
+        };
+        let time = Time { share: Duration::from_millis(20), most: one };
+        assert!(matches!(within(&mut None, time, 65_536, &mut measure), Ok(Within::Speed(_))));
+        assert_eq!(asked, [(small, true)]);
+        // A short context: only what its requests hold, and nothing where that is not the least.
+        let mut asked = Vec::new();
+        let mut measure = |of: &Extent, _| {
+            asked.push(*of);
+            Ok(Speed::default())
+        };
+        let mut held = |context| within(&mut None, second, context, &mut measure);
+        assert!(matches!(held(4096), Ok(Within::Speed(_))));
+        assert!(matches!(held(512), Ok(Within::TooSlow(_))));
+        assert_eq!(asked, [small, middle]);
     }
 
     #[test]
@@ -770,22 +911,22 @@ mod tests {
         let plain = of(&[30.0, 32.0, 35.0, 31.0, 33.0, 30.0], &[1000.0, 1010.0, 990.0]);
         // A tenth faster on every text, prompts as fast.
         let fast = of(&[33.0, 35.2, 38.5, 34.1, 36.3, 33.0], &[995.0, 1005.0, 1000.0]);
-        let (pays, said) = fast.pays_against(&plain);
+        let (pays, said) = pays_against(&fast, &plain);
         assert!(pays, "{said}");
         assert!(said.starts_with("answers +10.0 %"), "{said}");
         // Faster on some, slower on others: not surely faster.
         let mixed = of(&[36.0, 28.0, 38.5, 29.0, 36.3, 28.0], &[1000.0, 1000.0, 1000.0]);
-        assert!(!mixed.pays_against(&plain).0);
+        assert!(!pays_against(&mixed, &plain).0);
         // Faster answers, surely slower prompts: by a tenth, more than a drafter may cost.
         let slow = of(&[33.0, 35.2, 38.5, 34.1, 36.3, 33.0], &[900.0, 905.0, 895.0]);
-        let (pays, said) = slow.pays_against(&plain);
+        let (pays, said) = pays_against(&slow, &plain);
         assert!(!pays && said.contains("a sure cost of 10.0 %, beyond"), "{said}");
         // Faster answers, surely slower short answers.
         let late = Speed { short: vec![(0, 0.7), (1, 0.75), (2, 0.65)], ..fast.clone() };
-        let (pays, said) = late.pays_against(&plain);
+        let (pays, said) = pays_against(&late, &plain);
         assert!(!pays && said.contains("short answers -29"), "{said}");
         // Too few answers say nothing.
-        assert!(!of(&[40.0], &[]).pays_against(&plain).0);
+        assert!(!pays_against(&of(&[40.0], &[]), &plain).0);
         assert_eq!(t95(8), 1.895);
     }
 
@@ -804,7 +945,7 @@ mod tests {
             prompt: vec![1000.0 * prompt; 3],
             short: plain.short.iter().map(|(at, rate)| (*at, rate * short)).collect(),
         };
-        let pays = |gain, prompt, short| with(gain, prompt, short).pays_against(&plain);
+        let pays = |gain, prompt, short| pays_against(&with(gain, prompt, short), &plain);
         // Answers 30 % faster: prompts up to 5 % slower.
         let (yes, said) = pays(1.30, 0.951, 1.0);
         assert!(yes && said.contains("a sure cost of 4.9 %, within"), "{said}");

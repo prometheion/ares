@@ -244,14 +244,14 @@ impl Conductor {
         };
         let mut asked = vec![false; self.drafters.len()];
         // Each window's rows beyond its newest token, and whether its model
-        // drafter can verify a tree beyond the links it asked for.
+        // drafter is asked for as many links as the step has room for.
         let mut extras: Vec<(usize, usize, bool)> = Vec::with_capacity(asking.len());
         for (slot, choice) in asking.iter().zip(choices) {
             let a = self.slots[*slot].as_mut().expect("asked");
             let Choice { drafter, drafts } = choice;
             let drafts = drafts as usize;
             let mut extra_rows = drafts;
-            let mut tree_room = false;
+            let mut every_link = false;
             match drafter {
                 Some(id) if id == NGRAM && !a.ngram_tree.is_empty() => {
                     let taken = drafts.min(a.ngram_tree.len());
@@ -303,7 +303,21 @@ impl Conductor {
                     // A chain that is measured ends at no bar.
                     let bar = |need: &f32| if self.measured.is_some() { 0.0 } else { *need };
                     a.model_needs.extend(needs.iter().take(drafts.saturating_sub(1)).map(bar));
-                    tree_room = tree_within && self.drafters[d].kind == DrafterKind::Dflash;
+                    every_link = match self.drafters[d].kind {
+                        // The block computes its whole window in one pass: a
+                        // link more costs no draft time, and its rows can
+                        // hold a tree.
+                        DrafterKind::Dflash => tree_within,
+                        // The drafter ends its chain itself, where what it
+                        // says of its drafts no longer pays for a link. The
+                        // average of a position does not end it before: one
+                        // that no chain gets to is never tested, and what a
+                        // few unlucky first tries made of it would keep
+                        // every chain short for as long as the server runs.
+                        DrafterKind::Mtp => {
+                            self.measured.is_none() && self.drafting.confidences[d].informed()
+                        }
+                    };
                 }
                 None => {
                     a.tree_nodes.clear();
@@ -320,40 +334,30 @@ impl Conductor {
                     a.model_acceptance[d].fade(UNASKED_SEQUENCE);
                 }
             }
-            extras.push((*slot, extra_rows, tree_room));
+            extras.push((*slot, extra_rows, every_link));
         }
-        // Room the step's draft rows did not take is lent to the model
-        // drafters that can offer a tree: the grades of its branches cost
-        // verification rows of their own, and the round after the draft pass
-        // decides how many to verify once the tree is known.
+        // The room the step's draft rows did not take is lent to the windows
+        // that ask for every link. Links ended by their bars and rows that
+        // are not verified cost nothing: the round after the draft pass
+        // takes the tree or the start of the chain that pays.
         let used: usize = extras.iter().map(|(_, rows, _)| *rows).sum();
         let mut room = (spare_rows as usize).saturating_sub(used);
-        for (slot, rows, tree_room) in extras.iter_mut() {
-            let a = self.slots[*slot].as_ref().expect("asked");
-            let d = a.model_drafter.filter(|_| *tree_room);
-            if let Some(d) = d
-                && room > 0
-            {
-                let most = self.drafters[d].drafts as usize;
-                let cap = (a.draft_cap as usize).min(most);
-                let grant = cap.saturating_sub(*rows).min(room);
-                *rows += grant;
-                room -= grant;
+        for (slot, rows, _) in extras.iter_mut().filter(|(_, _, every_link)| *every_link) {
+            let a = self.slots[*slot].as_mut().expect("asked");
+            let Some(d) = a.model_drafter.filter(|_| *rows > 0) else { continue };
+            let most = (a.draft_cap as usize).min(self.drafters[d].drafts as usize);
+            let grant = most.saturating_sub(*rows).min(room);
+            *rows += grant;
+            room -= grant;
+            // A drafter that is measured makes the links it is told to; its
+            // tree has the rows.
+            if self.measured.is_some() {
+                continue;
             }
-            if let Some(d) = d
-                && self.measured.is_none()
-                && self.drafters[d].kind == DrafterKind::Dflash
-                && *rows > 0
-            {
-                // The block computes its whole window in one pass; asking it
-                // for every link its rows could verify costs no more draft
-                // time, and the round after picks the tree or chain prefix
-                // that pays.
-                *rows = (*rows).min(self.drafters[d].drafts as usize);
-                let a = self.slots[*slot].as_mut().expect("asked");
-                a.draft_links = Some(*rows as u32);
-                a.draft.resize(*rows, 0);
-            }
+            a.draft_links = Some(*rows as u32);
+            a.draft.resize(*rows, 0);
+            a.model_needs.truncate(1);
+            a.model_needs.extend(self.drafting.needs[d].iter().take(*rows - 1));
         }
         for (slot, extra_rows, _) in extras {
             if let Some(request) = self.requests.iter_mut().find(|r| r.seq.0 == slot as u32) {

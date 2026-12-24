@@ -44,6 +44,12 @@ impl Confidence {
         Self { tested: [0.0; BINS], accepted: [0.0; BINS], keep }
     }
 
+    /// Whether any draft was verified whose drafter gave its probability: the
+    /// drafter knows then where its chains end ([`need`]).
+    pub fn informed(&self) -> bool {
+        self.tested.iter().any(|tested| *tested > 0.0)
+    }
+
     /// The range of `p`. A probability that is not a number is in the lowest.
     pub fn bin(p: f32) -> usize {
         if p.is_nan() { 0 } else { ((p.clamp(0.0, 1.0) * BINS as f32) as usize).min(BINS - 1) }
@@ -135,6 +141,7 @@ mod tests {
     fn a_chance_starts_at_the_probability_and_follows_what_is_observed() {
         let mut seen = Confidence::new(1.0);
         // Nothing measured: the middle of the range.
+        assert!(!seen.informed());
         assert_eq!(seen.chance(0.97), 15.5 / 16.0);
         assert_eq!(seen.chance(0.30), 4.5 / 16.0);
         assert_eq!(seen.mean(0.6), 0.6);

@@ -30,6 +30,7 @@ the release's notes.
 - The JSON log has a load's context, formats, RAM, estimate and a mixture's devices as fields (#466)
 - YaRN for a request longer than the model was trained for, where `--max-request-context` allows one (#475)
 - The DFlash2 drafter on Vulkan, beside the model or on a card of its own (#489)
+- Without `--drafters` the first load measures the MTP block, DFlash2, both and none and keeps the fastest; Muse Glimmer drafts with DFlash2 by default (#519)
 
 ### Performance
 
@@ -62,6 +63,8 @@ the release's notes.
 - An NVFP4 or FP8 file whose matrices have scales other than 1 is refused by the scale's name; scales of 1 load (#468)
 - On Vulkan every load of a card cuts attention for the multiprocessors its driver reports, or measures once where it reports none; some loads of a dense model decoded 4.5 times slower at depth (#498)
 - The first load with `--drafters dflash` and a free card ends its measurement of where the drafter is faster within minutes (#498)
+- A server that drafts with an MTP block no longer keeps short chains, and slower replies, for as long as it runs after a few unlucky drafts (#519)
+- With several requests at once a dense model's MTP block drafts each from its own hidden state (#519)
 - The RAM tier of experts gives slots to the prompt cache only as the cache fills; it gave nearly all of them for a few pages, and an agent's turns could run at half speed (#508)
 - The prompt cache on a slow drive drops entries instead of making running requests wait (#512)
 - A log file on a busy drive no longer stops the requests that run (#512)

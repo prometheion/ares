@@ -65,6 +65,7 @@ pub use devices::list_devices;
 pub(crate) use devices::{
     DeviceFacts, Held, bandwidth, cuda_rates, default_backend, usable_cuda, usable_vulkan,
 };
+pub(crate) use drafters::LIMIT as DRAFTERS_LIMIT;
 pub(crate) use drafters::chosen_since as drafters_chosen;
 pub(crate) use drafters::downloading as drafters_downloading;
 #[cfg(test)]
@@ -181,7 +182,13 @@ pub(crate) fn short(site: &Site, error: LoadError) -> LoadError {
 
 /// The site of a model that is loaded alone, with the RAM its options name.
 fn alone(options: &LoadOptions) -> Site {
-    Site { beside: false, ram: options.ram, ram_is_rest: false, shared: None }
+    Site {
+        beside: false,
+        ram: options.ram,
+        named_ram: options.ram,
+        ram_is_rest: false,
+        shared: None,
+    }
 }
 
 pub(crate) fn refuse(message: impl Into<String>) -> LoadError {
@@ -532,12 +539,25 @@ pub struct DeviceLoader {
     stop: Arc<AtomicBool>,
     hub: Option<Hub>,
     drafters: drafters::Mode,
+    /// A drafter nobody named is waited for as one that was ([`DeviceLoader::patient`]).
+    patient: bool,
 }
 
 impl DeviceLoader {
     /// A loader that fetches from `hub` what a model by name needs.
     pub fn fetching(hub: Hub) -> Self {
-        Self { stop: Arc::default(), hub: Some(hub), drafters: drafters::Mode::Decide }
+        Self {
+            stop: Arc::default(),
+            hub: Some(hub),
+            drafters: drafters::Mode::Decide,
+            patient: false,
+        }
+    }
+
+    /// The same for whoever watches the downloads and has nothing served meanwhile (`ares setup`): a
+    /// drafter nobody named is fetched however long that takes.
+    pub fn patient(self) -> Self {
+        Self { patient: true, ..self }
     }
 }
 
@@ -548,10 +568,16 @@ impl Loader for DeviceLoader {
         site: &Site,
     ) -> Result<Box<dyn Unit>, LoadFailure> {
         let mut options = preset.options.load.clone();
-        options.ram = site.ram;
+        // What is kept of the drafters is for the RAM that was named; each load has what the
+        // other models leave of it.
+        options.ram = site.named_ram;
         let loaded = crate::names::resolve(&options).and_then(|options| {
-            let mut one = |options: &LoadOptions| load_until(options, site, &self.stop);
-            drafters::load(&options, self.drafters, &self.stop, &vram::rooms, &mut one)
+            let mut one = |options: &LoadOptions| {
+                let options = LoadOptions { ram: site.ram, ..options.clone() };
+                load_until(&options, site, &self.stop)
+            };
+            let (mode, rooms) = (self.drafters, &vram::rooms);
+            drafters::load(&options, mode, site.beside, &self.stop, rooms, &mut one)
         });
         match loaded {
             Ok(loaded) => Ok(Box::new(loaded)),
@@ -566,10 +592,10 @@ impl Loader for DeviceLoader {
         }
     }
 
-    fn fetches(&self, preset: &crate::preset::Preset) -> Option<String> {
+    fn fetches(&self, preset: &crate::preset::Preset, ram: Option<u64>) -> Option<String> {
         self.hub.as_ref()?;
-        let options = &preset.options.load;
-        crate::names::missing(options).or_else(|| drafters::missing(options))
+        let options = LoadOptions { ram, ..preset.options.load.clone() };
+        crate::names::missing(&options).or_else(|| drafters::missing(&options))
     }
 
     fn fetch(&self, preset: &crate::preset::Preset, ram: Option<u64>) -> Result<(), LoadFailure> {
@@ -578,7 +604,7 @@ impl Loader for DeviceLoader {
         let survey = |options: &LoadOptions, dir: &std::path::Path| {
             crate::recommend::Machine::survey(options, Some(dir))
         };
-        fetch::fetch(hub, &options, &survey, &self.stop)
+        fetch::fetch(hub, &options, &survey, self.patient, &self.stop)
             .map_err(|error| LoadFailure::Failed(error.to_string()))
     }
 

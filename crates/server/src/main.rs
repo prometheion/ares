@@ -297,7 +297,8 @@ async fn run_setup(setup: cli::Setup) -> ExitCode {
     log_panics();
 
     // The one client there is, as the server's: what it fetches is what the model needs.
-    let loader = Arc::new(DeviceLoader::fetching(ares_hub::Hub::hugging_face()));
+    let loader = DeviceLoader::fetching(ares_hub::Hub::hugging_face()).patient();
+    let loader = Arc::new(loader);
     let mut steps =
         ares_server::setup::DeviceSteps::new(loader.clone(), tokio::runtime::Handle::current());
     // A signal ends a download or the load and keeps what came of it; at a question it ends setup.

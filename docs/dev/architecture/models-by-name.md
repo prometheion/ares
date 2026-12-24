@@ -93,6 +93,7 @@ It is the data directory, not the cache directory: 80 GB a user asked for should
 | Ranges | the first is 64 MiB, the next as much as the rate so far brings in 60 s (16 MiB to 4 GiB), each with a new `resolve`, since the signed URL expires. A cut range keeps what came. |
 | Outages | While nothing of a file is there, five failures in a row end it, so a machine without the network is told within seconds. Once a byte of it came, or its part was there at the start, or another file of the same download came, it tries for 30 minutes without a new byte, waiting 1 s doubling to 60 s (`Pace`; the log says the numbers). A byte is new when the part was never that long. A wrong certificate then counts as an outage too (a portal in place of the host); a status such as 404, a redirect elsewhere and another file under the name still end it at once. |
 | Optional files | `Hub::optional` (a drafter) waits so only once a byte came in this fetch, not for an earlier start's part alone: without the network the model loads without its drafter. |
+| Files nobody asked for | `Hub::unasked` (a drafter by default, `FETCH_LIMIT` 5 minutes): one try, 5 s to connect, 10 s for an answer, 15 s for a connection that broke. After a twentieth of the limit the rate decides: a download that would end behind the limit is given up (`FetchError::TooSlow`) and its part stays. The failure is remembered (`UNFETCHED`), so the process does not try again. `ares setup`, whose user watches the download, waits as for a named one (`DeviceLoader::patient`). |
 | Own thread | A request runs on a thread of its own that hands over what comes, so a stop ends a hanging wait, connect or read within 50 ms. Whatever ends a download, `Progress::Kept` says how much stays and where. |
 | Links and space | A file whose bytes are ready under another name is hard-linked; free space for everything else is checked before the first byte, with 1 GiB to spare. |
 
@@ -125,7 +126,7 @@ sit behind a trait (`Steps`: survey, fetch, load) and the dialogue runs over lin
 | --- | --- |
 | Survey | `Machine::survey` and `recommend`, as a server's first start makes them (the drive is not measured, so a drive counts as slow only where it spins) |
 | Fetch | `Loader::fetch` of a `DeviceLoader` with the one client there is, made by `main`; its progress on the terminal is the part's size on disk, read once a second |
-| Load | a `Models` of that loader in `Decide` mode: it writes the drafter in four and two bits and chooses one, as a server's first start would, and is unloaded. The choice is read from the `.choice` files it wrote. |
+| Load | a `Models` of that loader in `Decide` mode: it writes the drafters in four and two bits and measures which form of each is kept and which of them draft, as a server's first start would, and is unloaded. What it chose is read from the `.choice` and `.lineup` files it wrote. |
 
 - What was begun (`Dir::begun`) is offered first, so a setup killed in a download, in writing the
   drafter or before the preset goes on where it was.
@@ -147,7 +148,10 @@ sit behind a trait (`Steps`: survey, fetch, load) and the dialogue runs over lin
 - The facts are the driver's and NVML's, without opening a device: free memory less the reserve
   of a device others use, or the `--vram` cap, less 256 MiB for a context not there yet. Memory
   this process holds counts as free, since its models can be unloaded.
-- The MTP block is counted as a fetched one is kept, in Q4, where the file has none.
+- The drafters are counted as a load decides without a measurement (`drafters_of`): the MTP block as
+  a fetched one is kept, in Q4, where the file has none; a DFlash drafter where the model has no
+  block, on one device, where it leaves a useful context (`USEFUL_CONTEXT`). A DFlash drafter that may
+  join a block is not counted: a load takes it only where it leaves that context.
 - The choice is kept in `recommended` before the download begins, so a start after a cut one, on
   a machine with other programs running, goes on with the same quant.
 
@@ -165,17 +169,17 @@ drafter is the model file's block, a file the operator named, or the model's **o
 - **Family.** The official drafter belongs to every file of the model's family: `table::family`
   compares the sha256 of the norms (`Named::family`), so every quant, and a finetune that left the
   norms, gets it, and a model with other norms never does (`--drafters mtp` refuses it by name).
-- **Default.** For a model the table knows, by name or by a file whose family it matches, the
-  default is `mtp` where the table says so (`Named::mtp_by_default`, true for the Qwen models and
-  false for Muse Glimmer, which has no MTP block and whose official drafter is `Named::dflash`),
-  else none. A file of a model the table does not know that carries an MTP block drafts with it by
-  default too. A mixture's block by default is weighed at its first load with a setup
-  ([speculation.md](speculation.md), "The policy"). DFlash is never a default.
-  `tools/hub-table.py` refuses true where the family's quant at the table's revision carries
-  another block than `Named::mtp`.
-- **Setup's preset.** `ares setup` writes `drafters = none` where the field is false and no
-  `drafters` key where it is true, so the preset loads as the model by name does (a named
-  `drafters = mtp` would skip the weighing of a mixture's block).
+- **Default.** Without `--drafters` a model may draft with every drafter it has (`wanted`): the MTP
+  block where the table says so (`Named::mtp_by_default`, false for Muse Glimmer, which has none), or
+  for a file of a model the table does not know where the file carries one; and the official DFlash
+  drafter (`Named::dflash`), but under a layer split. Which of them draft is measured at the first
+  load with a setup ([Chosen by measurement](#chosen-by-measurement)). `Named::dflash` is empty where
+  the drafter's makers state no licence (the 35B's), so such a drafter is never fetched.
+  `tools/hub-table.py` refuses `mtp_by_default` where the family's quant at the table's revision
+  carries another block than `Named::mtp`.
+- **Setup's preset.** `ares setup` writes no `drafters` key for a model with a drafter to draft with
+  (`Named::drafts_by_default`, all of the table), so the preset loads as the model by name does; a
+  named list would skip the comparison. It writes `drafters = none` for one without.
 
 **An older block, and files of an older revision.** The 35B's table names unsloth's quants and
 block of revision 252c8a4e and takes the quants of 85a51187 too (the same files but for the part
@@ -231,6 +235,7 @@ like any other.
   <model>-mtp-<source>-q4.gguf, -q2.gguf    what is chosen from; afterwards the one that is kept
   <model>-mtp-<source>.choice               what is kept, with the numbers it was chosen by
   <model>-mtp-<source>.<setup>.held         what loaded without a decision with one setup, and why
+  <model>.<setup>.lineup                    which drafters draft with one setup, with the numbers
   download/<repository>/<file>              a drafter while it comes; removed when both are written
 ```
 
@@ -250,30 +255,94 @@ like any other.
 
 ### Chosen by measurement
 
-`decide`, `load/acceptance.rs`. The first load of a model with a drafter loads the model with each
-candidate in turn, by the loader and with the operator's options, and counts the right drafts.
-Nothing is planned for a drafter that is not there, the kept one's plan is its own, and no device
-part knows of this.
+`load/drafters/survey.rs` is what a first load measures, as one plan (`Asks`) with one limit
+(`survey::LIMIT`, 8 minutes) and one line in the log that says what is measured, the limit and how to
+skip it (`announced`). It loads and measures through a trait (`Bench`), so the tests decide over
+made-up speeds, sizes and times.
+
+- **The time.** The limit begins once the first load, which is a load's own, has ended. The load of
+  what is chosen is set aside, and nothing is begun that would not end in time by what the one before
+  it took. The forms have half of it where lineups are compared after them.
+- **Nothing is planned** for a drafter that is not there, the chosen one's plan is its own, and no
+  device part knows of this: each trial is the operator's whole load.
+
+**First the form of each drafter** (`choose_forms`, `load/acceptance.rs`). The drafters nothing was
+chosen of are loaded together, so one load tells of both; where they do not fit together, each alone.
 
 1. The baseline: the drafter as it is, or Q4 of a download (Q8_0 is not kept).
-2. Q2, then Q4. The first that gets at least 97 % of the baseline's right drafts of three is kept
-   and loaded. None: the baseline is loaded again.
+2. Q2, then Q4. The first that gets at least 97 % of the baseline's right drafts of three is kept.
+   None: the baseline.
 
 | Rule | What |
 | --- | --- |
 | The measure | `E = a1 + a1 a2 + a1 a2 a3`, the right drafts of a chain of three, `a_k` the share of drafts at place `k` that are right when those before are |
 | Forced drafts | A serving model cannot be asked: it takes drafts only as far as they pay, fewer and surer ones from a less sure drafter, and the n-gram drafter drafts beside it. So `Runtime::measure_drafts` makes every window carry three drafts of the one drafter, whatever they cost, and nothing else drafts. Prices are aged afterwards. |
-| The questions | eight fixed ones (German and English, prose, code, JSON; half thought about first), two at once, 192 tokens each, most probable token, no prompt cache; until 500 chains are tested or 45 s are over. One not thought about takes the `--reasoning-effort` level out of its prompt, as a client request that turns thinking off does (`reasoning::thinking_variables`): Qwen4's template refuses `enable_thinking` false beside a level. The text does not depend on the drafter, so candidates are compared on the texts the baseline was measured on. |
+| The questions | eight fixed ones (English prose, code and tool calls; half thought about first), two at once, 192 tokens each, most probable token, no prompt cache; until 500 chains are tested or 45 s are over. One not thought about takes the `--reasoning-effort` level out of its prompt, as a client request that turns thinking off does (`reasoning::thinking_variables`): Qwen4's template refuses `enable_thinking` false beside a level. The text does not depend on the drafter, so candidates are compared on the texts the baseline was measured on. |
 | Left rows | a window row the model left (an expert on the drive) tests no draft: with Flash-Next and little RAM the second and third drafts are tested by fewer chains; the log says how many |
 | Too few | fewer than 100 chains say nothing: the baseline is kept, so it is not tried at every start |
 | Undecided | a baseline that does not load (too large for the cards), a candidate that does not load, and a failed measurement leave it undecided; the model is served with what loaded |
-| Held | where the cause is the drafter's own (`Blame`), it is kept with the reason in a `.held` file of the setup (devices, limits, context and drafting options, as the weighing's `.pays` files are), so the next load with that setup takes it without measuring. Another setup decides for itself (a drafter that did not fit at 262,144 tokens may at 131,072), and nothing is removed. |
+| Late | no time for another form, or none to count in after a long load: the baseline stays, held for the setup and tried again at the first load of a server's start, twice in all (`TRIES`) |
+| Held | where the cause is the drafter's own (`Blame`), it is kept with the reason in a `.held` file of the setup (devices, limits, context and drafting options), so the next load with that setup takes it without measuring. Another setup decides for itself (a drafter that did not fit at 262,144 tokens may at 131,072), and nothing is removed. What is held for a setup goes before what was chosen. |
 | Stop | no result: nothing is written, the next load measures |
+
+**Then which of them draft** (`weigh`), where there is more than one lineup (`lineups`):
+
+| Model | Lineups, in the order they are measured |
+| --- | --- |
+| dense, both drafters | both, `mtp`, none, `dflash` |
+| mixture, both | both, `mtp`, `dflash`, none |
+| DFlash alone | `dflash`, none |
+| mixture, the block alone | `mtp`, none |
+| dense, the block alone | not compared |
+| a mixture with a device free | `dflash` there in its place, and beside the head last; also where `--drafters dflash` names it |
+
+- **The measure** is the speed of whole answers as a server drafts (`acceptance::speed_within`,
+  `Speed`): the first lineup goes from the smallest of three extents (four answers of 32 tokens) to
+  the largest (eight of 128) as far as its share of the time allows, and the others go through the
+  same. Another has 1.6 times what the first took; one that is slower counts by the texts it answered
+  by then, three at the least. A dense model is measured without drafts on the load with a drafter (`draft: false`), whose
+  weights cost it no speed; a mixture is loaded without, since its expert slots grow.
+- **Who drafts** (`beats`): from the cheapest lineup up, one that costs more VRAM takes the place of
+  the best so far where it surely pays against it (`Speed::against`,
+  [speculation.md](speculation.md#what-drafts-by-default)) in every pair of their measurements. One
+  that leaves a context under `recommend::USEFUL_CONTEXT` (65 536 tokens), where the other leaves
+  more, does not. In doubt between a drafter and none, with a likely gain of 3 % or more and no sure
+  cost beyond the rule, the drafter drafts until they are told apart (`likely`), the default first.
+- **Told apart or not** (`not_told_apart`). A gain of 10 % at the least counts by one look, a smaller
+  sure one by a second look; a gain that is at most 3 % is none, and so is one that every pair of two
+  looks at each says costs prompts too much. While a pair is open and time is left, the one measured
+  less often is loaded and measured again, three times at the most. A mixture finds more of its
+  experts in the file cache from load to load (Flash-Next read prompts at 84, 217, 279 and 454
+  tokens/s in four lineups one after the other), so one that lost to a lineup measured after it is
+  measured once more, and only that counts. What stays open is kept with the
+  verdict and measured again, alone, at the first load of a server's start, twice in all. What did
+  not load is tried at every start: it says so at once, before anything is measured.
+- **No room beside another model.** Where nobody named the drafters, a lineup that `NoRoom` refuses is
+  out like one that does not load, and no other model is unloaded for it; only where the model alone
+  has no room is that passed on. The first load without another model tries it again in the same
+  process (`BESIDE`), and so it does what left too short a context beside another model.
+- **Kept** (`KeptLineup`, `Choosing`) in `<model>.<hash of the setup>.lineup`: the lineup, the setup,
+  what is open, the tries and the numbers. The setup names the build, the way of weighing (`WEIGH`),
+  the devices with their backend, names and memory (`hardware`), limits and formats, the sources of
+  the drafters that could be had, and the free device. Its `ram` is what the operator named
+  (`Site::named_ram`), not what other models leave, and is in it only for a mixture or K and V in RAM.
+  Where the file cannot be written the process remembers it (`UNWRITTEN`).
+  A drafter the verdict leaves out is neither fetched nor written again with that setup, and `/props`
+  lists it under `drafters.left_out` with the file.
+- **Fits** (`fit`). A lineup whose load fails is loaded with the next smaller form of the drafter that
+  saves the most by it, down to the smallest (`Bench::smaller`); a form that is not there is written,
+  from the source or, for a download that is gone, from the largest file written of it. What fits so
+  is held for the setup. A lineup no form of which loads is out, and stays open for the next start.
+  Where none but the model alone loads, the verdict is kept only once that did.
+- **What was chosen does not load** (`fit_any`, `Asks::fallbacks`), or its file is gone: the default
+  lineup drafts, then none. Where that is the drafter's own fault, the verdict becomes what loaded,
+  with what did not left open (`Plan::hold_fallback`). Of two drafters that were named and do not fit
+  together the one that fits drafts.
 
 - **A drafter never stops a model being served.** A load that fails with its drafters, for any
   reason, is loaded again without them, with the error in the log (`load`). A load that fails
   without them fails (the trunk is at fault; nothing of the drafter is written); a lack of room
-  beside another model is made room for. Where no form of a drafter loaded and the model then
+  beside another model is made room for, for a drafter only where it was named. Where no form of a drafter loaded and the model then
   loads without it, `none` is held for the setup where the failure is the drafter's own, and later
   loads with it leave the drafter out and say so. A baseline that loaded and was measured and then
   does not load again writes nothing.
@@ -297,21 +366,23 @@ part knows of this.
   (`ares_drafters_active`, `ares_drafters_left_out` for those `--drafters` names), and every load
   that leaves out a named drafter warns.
 
-With `mtp` and `dflash` both open, each is chosen by itself and both are loaded. The self-check
+The self-check
 and `ares_server::load` (tests, examples) use what was kept (Q4 of a download nothing was chosen
-of yet) and write and measure nothing (`Mode::UseKept`, none).
+of yet; the lineup kept for the setup, else the MTP block, or DFlash where there is none) and write
+and measure nothing (`Mode::UseKept`, none).
 
 A trial is the operator's whole load, its SSD prompt-cache store included (the questions are
-asked with `cache: false`, so nothing is written to it): the chosen drafter's trial is the load
-that stays. What it took is in
-[experiments/speculation.md](../experiments/speculation.md#the-drafters-in-four-and-two-bits-chosen-at-load-measured-2026-12-01).
+asked with `cache: false`, so nothing is written to it): the trial of what is chosen is the load
+that stays, where it was the last. What it took is in
+[experiments/speculation.md](../experiments/speculation.md#what-drafts-by-default-chosen-at-the-first-load-measured-2026-12-23-492).
 
 ### When it cannot be had
 
 | Case | What happens |
 | --- | --- |
+| No models directory (neither `HOME` nor `XDG_DATA_HOME`) | a drafter that was named is refused; by default the model loads without an official one, and with the block of its file as it is |
 | No network, a wrong checksum, a source with another file | the model loads without that drafter, with the reason and the place for the file in the log; `--window` and `--draft-vocab` are left out of that load when nothing drafts |
-| Too little disk | refused with the numbers (the download, and as much again for what is written of it) |
+| Too little disk | for a drafter that was named refused with the numbers (the download, and as much again for what is written of it); by default the load goes on without it |
 | A block that is there but cannot be written smaller (no directory, no room) | used as it is |
 | A stop | ends the fetch, the writing and the choice, and no load follows; a download's part stays and the next start goes on from it |
 | Options no load would do | refused before anything is fetched or written (`drafters::check`: the loader's own check, with a drafter that is only promised); what depends on the devices, such as one that is not there, is refused by the load behind it |

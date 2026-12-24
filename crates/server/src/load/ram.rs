@@ -498,7 +498,7 @@ mod tests {
     }
 
     fn site(beside: bool) -> Site {
-        Site { beside, ram: None, ram_is_rest: false, shared: None }
+        Site { beside, ram: None, named_ram: None, ram_is_rest: false, shared: None }
     }
 
     /// A program that reads the JSON log takes the plan's RAM from fields, not from the sentence

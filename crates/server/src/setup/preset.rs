@@ -40,11 +40,11 @@ pub(super) fn text(
     text
 }
 
-/// The drafters of the preset: none where a load by name drafts with no drafter by default
-/// (`Named::mtp_by_default`); else no key, so that the preset loads as the model by name does,
-/// with the default and what it decides (a mixture's first load with a setup weighs its block).
+/// The drafters of the preset: none for a model that has none to draft with by default
+/// (`Named::drafts_by_default`); else no key, so that the preset loads as the model by name does,
+/// with what its first load with a setup measures to draft best.
 pub(super) fn drafters(named: &Named) -> Option<&'static str> {
-    (!named.mtp_by_default).then_some("none")
+    (!named.drafts_by_default()).then_some("none")
 }
 
 /// `ares.ini` in `dir`, or the first of `ares-2.ini`, `ares-3.ini`, ... that is not there.
