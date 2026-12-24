@@ -8,9 +8,10 @@ short Markdown summary for a
 Ares sends nothing anywhere and fetches no model: what you post is up to you. The correctness
 run uses a generated synthetic `qwen35` model ([The models](#the-models)).
 
-Most hardware Ares will meet was never tested by its developers: other NVIDIA classes, AMD and
-Intel through Vulkan, little RAM, slow drives. A report says what runs on your machine and how
-fast, in numbers that compare with other machines.
+Most hardware Ares will meet was never tested by its developers: other NVIDIA classes, AMD through
+Vulkan, little RAM, slow drives. Reports from Intel and integrated GPUs are welcome too, though Ares
+does not support them yet ([hardware.md](hardware.md#vulkan)). A report says what runs on your
+machine and how fast, in numbers that compare with other machines.
 
 ## Running it
 

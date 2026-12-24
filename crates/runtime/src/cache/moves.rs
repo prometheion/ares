@@ -2,6 +2,7 @@
 //! devices, the room RAM keeps, the trim to the allowance, a run that comes
 //! back from RAM, and the batches of transfers with what they came to.
 
+use super::ssd::{Parked, Wait};
 use super::*;
 
 impl Cache {
@@ -37,7 +38,11 @@ impl Cache {
         evicted: Evicted,
         left_behind: &HashSet<ChainHash>,
     ) -> bool {
-        let Evicted { page, checkpoint, root, hash, parent, depth, tail, .. } = evicted;
+        let Evicted { page, checkpoint, root, hash, parent, depth, tail, extended_by, .. } =
+            evicted;
+        if let Some(tokens) = &tail {
+            self.tail_left(hash, parent, tokens, extended_by);
+        }
         // A tail is kept on the drive with the state at its end (where a later
         // prompt resumes), and only so; its number there is one more than the
         // page it hangs under.
@@ -47,7 +52,10 @@ impl Cache {
         let stored = self.ssd.as_ref().is_some_and(|ssd| ssd.has_or_queued(Kind::State, hash));
         let at_stop =
             worth && self.deep(depth + u32::from(tail.is_some())) && !left_behind.contains(&hash);
-        let held = checkpoint.map(|id| Held { place: id.0 as u32, worth, at_stop, stored, root });
+        let held = checkpoint.map(|id| {
+            let place = id.0 as u32;
+            Held { place, worth, at_stop, stored, root }
+        });
         let Some(ram) = &mut self.in_ram else {
             // Nothing below the devices: the checkpoint goes with its page.
             if let Some(held) = held {
@@ -143,7 +151,8 @@ impl Cache {
                     .ssd
                     .as_ref()
                     .is_some_and(|ssd| !ssd.has_or_queued(Kind::Page, leaving.hash));
-            match self.page_room(pool, exec, batch, notes, precious) {
+            let depth = precious.then_some(leaving.depth);
+            match self.page_room(pool, exec, batch, notes, depth) {
                 Some(parts) => {
                     batch.push(Transfer {
                         kind: TransferKind::PageOut,
@@ -155,7 +164,12 @@ impl Cache {
                     });
                     notes.push(Note::ToRam(leaving));
                 }
-                None => self.lost(leaving),
+                None => {
+                    self.lost(leaving);
+                    if precious {
+                        self.count_page_behind();
+                    }
+                }
             }
         }
         // Checkpoints out of their places, for the drive. Making room for
@@ -164,7 +178,7 @@ impl Cache {
             // One that is not due waits in a buffer that is spare now, or goes.
             let room = match out.park {
                 true => self.ssd.as_mut().and_then(|ssd| ssd.park_buffer()),
-                false => self.state_room(pool, exec, batch, notes),
+                false => self.state_room(pool, exec, batch, notes, &out),
             };
             match room {
                 Some(parts) => {
@@ -242,30 +256,53 @@ impl Cache {
     }
 
     /// [`Cache::ram_buffer`] for a page that is added to `batch`. A
-    /// `precious` page (one that would be lost otherwise) waits for room when
-    /// there is no other way: the buffers in the batch so far go into RAM
-    /// first, and the writer writes what only RAM holds, briefly.
+    /// `precious` page, given by its number in its text, would be lost
+    /// otherwise: the buffers in the batch so far go into RAM first, and then
+    /// the writer writes what only RAM holds, for which the loop waits within
+    /// its budget ([`Cache::wait_for_writer`]). When the drive does not keep up,
+    /// a page that is worth less goes unwritten instead
+    /// ([`Cache::displace_page`]). Reads that hold the buffers do not make a
+    /// drive one that does not keep up.
     pub(super) fn page_room(
         &mut self,
         pool: &mut PagePool,
         exec: &mut dyn Executor,
         batch: &mut Vec<Transfer>,
         notes: &mut Vec<Note>,
-        precious: bool,
+        precious: Option<u32>,
     ) -> Option<Vec<crate::exec::TransitPart>> {
         loop {
             if let Some(parts) = self.ram_buffer() {
                 return Some(parts);
             }
-            if !precious || self.ssd.is_none() {
-                return None;
-            }
+            // While room is made for running sequences nothing comes into RAM.
+            let depth = precious.filter(|_| self.ssd.is_some() && !self.giving_way)?;
             if !batch.is_empty() {
                 self.carry_out(pool, exec, std::mem::take(batch), std::mem::take(notes));
                 continue;
             }
-            self.clean_ahead();
-            if !self.wait_for_writer() {
+            if self.draining.is_some() || !self.ssd.as_mut()?.behind() {
+                // The stop has an order of its own ([`Cache::drain`]).
+                if self.draining.is_none() {
+                    self.clean_ahead();
+                }
+                match self.wait_for_writer(Some(Kind::Page)) {
+                    Wait::Done => continue,
+                    // The writer has no page: it gets the coldest one RAM can give.
+                    Wait::Idle => {
+                        let coldest = self.in_ram.as_ref().and_then(RamLevel::first_dirty_page);
+                        self.clean(Item::Page, coldest?);
+                        continue;
+                    }
+                    Wait::Late if self.draining.is_some() => return None,
+                    Wait::Late => self.ssd.as_mut()?.short(),
+                }
+            }
+            if !self.displace_page(depth) {
+                let ssd = self.ssd.as_mut()?;
+                if ssd.with_writer(Some(Kind::Page)) > 0 {
+                    ssd.short();
+                }
                 return None;
             }
         }
@@ -274,11 +311,13 @@ impl Cache {
     /// Gives what only RAM holds to the writer, the coldest first, until it
     /// is no more than the allowance less room for [`RESERVE`] pages and one
     /// checkpoint: what comes next then finds room without waiting for the
-    /// drive.
+    /// drive. Of checkpoints no more than buffers are spare, and none that a
+    /// drive that is behind is spared ([`Cache::spared`]): they stay in their
+    /// places, and a later pump looks again.
     pub(super) fn clean_ahead(&mut self) {
-        if self.ssd.is_none() {
-            return;
-        }
+        let Some(ssd) = &mut self.ssd else { return };
+        let (behind, spare) = (ssd.behind(), ssd.spare_state_buffers());
+        let mut lacks = false;
         let Some(ram) = &self.in_ram else { return };
         let reserve = RESERVE * ram.page_bytes() + self.bytes;
         let room = self.allowance().saturating_sub(reserve);
@@ -291,9 +330,25 @@ impl Cache {
         for (item, hash) in ram.dirty_in_order() {
             let Some(ram) = &self.in_ram else { return };
             if ram.dirty_bytes(self.bytes) + places <= room {
-                return;
+                break;
+            }
+            if item == Item::Checkpoint {
+                if self.states_out.len() >= spare {
+                    lacks = true;
+                    continue;
+                }
+                if behind && self.spared(hash) {
+                    continue;
+                }
             }
             self.clean(item, hash);
+        }
+        let dirty = self.in_ram.as_ref().map_or(0, |ram| ram.dirty_bytes(self.bytes));
+        let page = self.in_ram.as_ref().map_or(0, RamLevel::page_bytes);
+        if let Some(ssd) = &mut self.ssd {
+            let pages = ssd.with_writer(Some(Kind::Page)) as u64;
+            let states = ssd.with_writer(Some(Kind::State)) as u64;
+            ssd.ahead(lacks.then_some(dirty + pages * page + states * self.bytes));
         }
     }
 
@@ -529,7 +584,9 @@ impl Cache {
             self.yielding = false;
             return (dropped, gone);
         }
-        // What is in a transfer or with the writer goes when it is back.
+        // What is in a transfer goes when it is back, and what is with the writer after this.
+        let held = |cache: &Self| cache.in_ram.as_ref().map_or(0, RamLevel::bytes);
+        let before = held(self);
         let ready: Vec<ChainHash> = self.in_ram.as_ref().map_or_else(Vec::new, |ram| {
             ram.in_order().into_iter().filter(|hash| ram.ready(*hash)).collect()
         });
@@ -544,6 +601,8 @@ impl Cache {
             ram.shed();
             gone = true;
         }
+        let freed = freed + (before - held(self));
+        gone |= self.give_way_from_writer(short.saturating_sub(freed), &mut dropped) > 0;
         // The floor: its places as the books count them (a place that shares a
         // chunk holds the chunk, #78), the newest checkpoint and the one its request
         // resumed from (#198).
@@ -581,6 +640,33 @@ impl Cache {
             ram.shed();
         }
         before.saturating_sub(ram.bytes())
+    }
+
+    /// Gives up pages that wait for the writer while the cache gives way, until `need` bytes
+    /// went or RAM is at its floor, and returns the bytes that went. A drive that keeps up has
+    /// written them within the budget of the step loop ([`Cache::wait_for_writer`]) and loses
+    /// nothing; from any other the pages it has not begun are taken back unwritten, the ends of
+    /// texts first. Until they were, a slow drive held memory that a running request ended for.
+    fn give_way_from_writer(&mut self, need: u64, dropped: &mut u32) -> u64 {
+        let held = |cache: &Self| cache.in_ram.as_ref().map_or(0, RamLevel::bytes);
+        let before = held(self);
+        while before - held(self) < need && held(self) > self.page_floor {
+            match self.wait_for_writer(Some(Kind::Page)) {
+                Wait::Done => {}
+                Wait::Idle => break,
+                Wait::Late => match self.take_page_back(0) {
+                    Some(went) => *dropped += went.unwrap_or(0),
+                    None => break,
+                },
+            }
+            while let Some((_, item, hash)) = self.in_ram.as_ref().and_then(RamLevel::first) {
+                *dropped += self.ram_give_up(item, hash);
+            }
+            if let Some(ram) = &mut self.in_ram {
+                ram.shed();
+            }
+        }
+        before - held(self)
     }
 
     /// The owner a run that comes back from RAM or the drive is announced to
@@ -631,6 +717,23 @@ impl Cache {
         }
     }
 
+    /// The tails that RAM has, or has handed the writer, where the pages end that
+    /// RAM can bring back of `chain` between `have` and `total`, as far as the
+    /// text `looked` goes on with them whole.
+    pub(super) fn tails_in_ram(
+        &self,
+        chain: &Chain,
+        looked: &[u64],
+        have: usize,
+        total: usize,
+    ) -> Vec<ChainHash> {
+        let Some(ram) = &self.in_ram else { return Vec::new() };
+        let at = have + run_of(&self.index, &chain.hashes()[have..total], |hash| ram.ready(hash));
+        let rest = &looked[at * self.cells_per_page as usize..];
+        let tails = ram.each_tail_under(chain.before(at));
+        tails.filter(|(_, tokens)| rest.starts_with(tokens)).map(|(hash, _)| hash).collect()
+    }
+
     /// Copies what RAM holds after the `found` pages of the index for a
     /// prompt of `tokens` (named in `chain`) back to the devices, where it
     /// enters the index. For a model with recurrent state the run ends at
@@ -652,21 +755,31 @@ impl Cache {
         let total = (looked.len() / per_page).min(chain.hashes().len());
         let names = &chain.hashes()[have.min(total)..total];
         let run = run_of(&self.index, names, |hash| ram.ready(hash));
+        // A checkpoint RAM has, or one that comes back alone once the pages are in
+        // the index ([`Cache::want_state`]): on the drive, on its way there or in a
+        // buffer. Pages that a prompt took back from the writer are only here, while
+        // their checkpoint went before them: neither level had both, and the
+        // prompt was computed from its start (#482).
+        let has_state = |hash: ChainHash| {
+            ram.get(hash).is_some_and(|entry| entry.checkpoint.is_some())
+                || self
+                    .ssd
+                    .as_ref()
+                    .is_some_and(|ssd| ssd.at_hand(hash) || ssd.has_or_queued(Kind::State, hash))
+        };
         // A tail where the run ends, unless the index has a better one.
         let rest = &looked[(have + run) * per_page..];
         let tail = (found.tail.is_none() || run > 0)
             .then(|| {
                 let tails = ram.tails_under(chain.before(have + run)).map(|(hash, entry)| {
-                    ((hash, entry.checkpoint.is_some()), entry.tail.as_deref().unwrap_or(&[]))
+                    ((hash, has_state(hash)), entry.tail.as_deref().unwrap_or(&[]))
                 });
                 best_tail(tails, rest)
             })
             .flatten()
             .map(|((hash, checkpoint), shared, whole)| (shared, whole, checkpoint, hash));
         let (run, tail) = if self.recurrent {
-            let deepest = deepest(names, run, |hash| {
-                ram.get(hash).is_some_and(|entry| entry.checkpoint.is_some())
-            });
+            let deepest = deepest(names, run, has_state);
             // The drive goes on: pages with a state after the run, or a tail
             // with the state at its end where the run ends (an anchor whose
             // state RAM no longer has): RAM gives its pages, the drive the rest.
@@ -870,24 +983,19 @@ impl Cache {
                 Note::StateOut(out) => {
                     let ssd = self.ssd.as_mut().expect("only with a level on SSD");
                     match (ok, out.park) {
-                        (true, true) => ssd.park(out.hash, out.parent, out.depth, parts),
+                        (true, true) => {
+                            let StateOut { hash, parent, depth, .. } = out;
+                            ssd.park(Parked { hash, parent, depth, parts, due: false });
+                        }
                         (false, true) => ssd.free_states.push(parts),
                         (true, false) => {
-                            ssd.write(Kind::State, out.hash, out.parent, out.depth, parts)
+                            let StateOut { hash, parent, depth, .. } = out;
+                            ssd.write(Kind::State, hash, parent, depth, parts)
                         }
                         (false, false) => {
-                            ssd.unqueue(Kind::State, out.hash);
                             ssd.free_states.push(parts);
                             ssd.counters.states_skipped += 1;
-                            if let Some(ram) = &mut self.in_ram {
-                                ram.update(out.hash, |entry| {
-                                    if let Some(held) = &mut entry.checkpoint
-                                        && held.place == out.place
-                                    {
-                                        held.stored = false;
-                                    }
-                                });
-                            }
+                            self.not_on_its_way(out.hash);
                         }
                     }
                 }
@@ -897,7 +1005,10 @@ impl Cache {
                         ssd.free_states.push(parts);
                     }
                 }
-                Note::StateAlone { job } => self.state_alone(job, object, parts, ok),
+                Note::StateAlone { job, unwritten } => {
+                    let landed = self.state_alone(job, object, ok);
+                    self.let_go(unwritten, parts, landed);
+                }
                 Note::PageIn { job, index } => {
                     let state = state_in.take_if(|(of, ..)| *of == job);
                     self.page_in(pool, job, index, object, parts, ok, state);

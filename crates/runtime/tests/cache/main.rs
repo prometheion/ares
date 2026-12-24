@@ -79,8 +79,10 @@ fn store(dir: &Path) -> SsdConfig {
         min_cells: MIN_CELLS,
         segment_bytes: 64 << 10,
         // The tests count what the writer wrote: a machine under load that makes the engine wait
-        // a quarter of a second for it must not make the engine skip a checkpoint (#235).
-        patience: Duration::from_secs(2),
+        // for it must not make the engine skip a checkpoint (#235). It is one budget over all
+        // waits of an engine (#482), and builds beside the tests keep a drive busy for longer than
+        // twenty seconds: it is beyond every deadline of the tests, which end one that is stuck.
+        patience: Duration::from_secs(600),
         ..SsdConfig::new(dir, 1 << 30)
     }
 }

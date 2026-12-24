@@ -1001,10 +1001,10 @@ impl<B: MixtureGpu> Flow<B> {
                 }
                 feed.end_step()?;
                 // Every [`WEIGH_EVERY`] steps the tier of experts weighs its RAM slots
-                // against what a byte of the prompt cache spares (#211): the books hold it
-                // to the slots worth more, and it gives what is above that back at once. The
-                // prompt cache takes the room; it still gives way first when required memory
-                // needs room. The books' claim of the machine is made outside the feed lock:
+                // against what a byte of the prompt cache spares (#211): the slots worth less
+                // are the prompt cache's to take, and the tier gives them piece by piece as the
+                // cache fills. The cache still gives way first when required memory needs room.
+                // The books' claim of the machine is made outside the feed lock:
                 // it follows the tier on this thread, and the tier's hook takes the feed lock
                 // (#374).
                 if self.weigh_due() {

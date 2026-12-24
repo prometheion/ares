@@ -24,9 +24,14 @@
 //!   whose drafts go straight into the step record's token array and into the
 //!   list the host reads.
 //!
-//! The products are the weight kernels of the backend's [`ares_gpu::Kernels`]
-//! over the matrices as the file stores them: the decode kernels up to 8 rows,
-//! with their activations in 8 bits, and the tile kernels above, with their
+//! The products are the weight kernels of the backend's [`ares_gpu::Kernels`]. A
+//! matrix of a type with a device layout (the K-quants, Q8_0 and the others
+//! `ares_quant::layout` lays out) is rearranged at open into that layout, on a
+//! device with the kernels for it ([`ares_gpu::Kernels::layout_for`]), and
+//! multiplied with f16 activations, by kernels that read it once for up to 16
+//! rows. The other matrices (BF16, and every one on a Vulkan device without
+//! cooperative matrices) stay as the file stores them: the decode kernels up to 8
+//! rows, with their activations in 8 bits, and the tile kernels above, with their
 //! activations in 8 bits where the type has an integer tile kernel and in f16
 //! where it has not (on Vulkan every type but Q4_K); a device without a tile
 //! kernel of the type takes the decode kernels 8 rows at a time.
@@ -34,8 +39,9 @@
 use ares_core::{GgmlType, Ledger};
 use ares_cuda::{MAX_BATCH, WeightRange};
 use ares_gpu::{
-    Cuda, DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DevicePtr,
-    DflashSelect, DflashSeq, Gpu, GpuDevice, PrefillPath, Ring, Selector,
+    ActivationForm, Cuda, DFLASH_ATTEND_QUERIES, DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK,
+    DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DevicePtr, DflashSelect, DflashSeq, Gpu, GpuDevice,
+    LayoutSummary, Precision, PrefillPath, Ring, Selector, WeightLayout,
 };
 use ares_gpu::{
     DeviceBuffer as _, DflashKernels as _, Event as _, Kernels as _, PinnedBuffer as _, Stream as _,
@@ -45,14 +51,17 @@ use ares_runtime::ModelError;
 use super::config::{Config, Matrix, Vector, Weights};
 use crate::blocks::invalid;
 
-/// A matrix in the drafter's arena, as the file stores it.
+/// A matrix in the drafter's arena, in the device layout where its type has one, else as the
+/// file stores it.
 #[derive(Clone, Copy, Debug)]
 struct DMat {
     ty: GgmlType,
     n_in: u32,
     n_out: u32,
     at: u64,
-    /// What the size of a float matrix's weights leaves of the tile kernels.
+    layout: WeightLayout,
+    /// What the size of a float matrix's weights leaves of the tile kernels (a matrix in the
+    /// file's layout).
     range: WeightRange,
 }
 
@@ -90,6 +99,20 @@ struct DWeights {
     table_row_bytes: u32,
 }
 
+impl DWeights {
+    /// Every matrix of the arena that a product multiplies: the tables of the selector are not
+    /// among them.
+    fn matrices(&self) -> Vec<&DMat> {
+        let mut all: Vec<&DMat> = self.fc.iter().collect();
+        all.push(&self.selector_hidden);
+        for l in &self.layers {
+            all.extend([&l.attn_conv_proj, &l.q, &l.k, &l.v, &l.out]);
+            all.extend([&l.ffn_conv_proj, &l.gate, &l.up, &l.down]);
+        }
+        all
+    }
+}
+
 /// Offsets of the scratch.
 #[derive(Clone, Copy, Debug, Default)]
 struct Scratch {
@@ -110,6 +133,10 @@ struct Scratch {
     logits: u64,
     cols: u64,
     vals: u64,
+    /// The candidates of the chunks of the top's first stage.
+    top: u64,
+    /// The partial results of the attention's chunks.
+    attend: u64,
     gate: u64,
     lattice: u64,
     drafts: u64,
@@ -175,6 +202,21 @@ impl DrafterBytes {
     }
 }
 
+/// What the drafter's load measured on its device for the matrices in the device layout, for
+/// the load log: the kernels of a type the model had not measured, and the launches of the
+/// few-row products of the drafter's shapes (a shape the model measured keeps its plan).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LayoutLoad {
+    /// Matrices of the drafter in the device layout, and the distinct shapes (type, rows,
+    /// columns) among them.
+    pub matrices: usize,
+    pub shapes: usize,
+    /// The tables of the types the drafter measured itself.
+    pub tables: Vec<LayoutSummary>,
+    /// How long the tables and the shapes' launches took.
+    pub took: std::time::Duration,
+}
+
 /// How the drafter is sized on its device.
 #[derive(Clone, Copy, Debug)]
 pub struct DrafterSetup {
@@ -192,11 +234,12 @@ pub struct DrafterSetup {
 }
 
 /// The sizes of the drafter on a device, before anything is allocated: what a
-/// placement counts in its VRAM plan.
+/// placement counts in its VRAM plan. The scratch is CUDA's, the larger of the two
+/// backends' (Vulkan's top and attention need none).
 pub fn bytes_of(c: &Config, w: &Weights<'_>, setup: &DrafterSetup) -> DrafterBytes {
     let (weights, ring, cells) = arena_and_ring(c, w, setup);
     let _ = cells;
-    let s = scratch(c, setup);
+    let s = scratch::<Cuda>(c, setup);
     DrafterBytes { weights, ring, scratch: s.len, records: record_bytes(c, setup) }
 }
 
@@ -204,15 +247,43 @@ fn ring_cells(c: &Config, setup: &DrafterSetup) -> u32 {
     (c.window + c.block.max(setup.window_rows as usize)) as u32
 }
 
+/// The bytes of a matrix of `ty` with `n_out` rows of `n_in` values in the arena: in the device
+/// layout (the rows rounded up to 16) where its type has one, else the file's `file_bytes`. Both
+/// backends' device layouts are the same bytes, and a device that keeps the file's needs no more.
+fn arena_bytes(ty: GgmlType, n_out: usize, n_in: usize, file_bytes: usize) -> u64 {
+    let (n_out, n_in) = (n_out as u32, n_in as u32);
+    if ares_cuda::Kernels::has_device_layout(ty, n_in) {
+        ares_cuda::Kernels::layout_bytes(ty, WeightLayout::Device, n_out, n_in)
+            .unwrap_or(file_bytes as u64)
+    } else {
+        file_bytes as u64
+    }
+}
+
 fn arena_and_ring(c: &Config, w: &Weights<'_>, setup: &DrafterSetup) -> (u64, u64, u32) {
     let cells = ring_cells(c, setup);
     let kv = (c.n_head_kv * c.head_dim) as u32;
     let ring = u64::from(setup.max_slots) * Ring::slot_bytes(c.n_layer as u32, cells, kv);
     // Every tensor at a multiple of 256 bytes, the fusion in one part per tap.
-    let round = |bytes: usize| (bytes as u64).next_multiple_of(256);
+    let round = |bytes: u64| bytes.next_multiple_of(256);
     let taps = c.target_layers.len();
-    let matrices: u64 = w.matrices().iter().skip(1).map(|m| round(m.bytes().len())).sum::<u64>()
-        + taps as u64 * round(w.fc.bytes().len() / taps);
+    // The selector's two tables are read a row at a time by token: they stay as the file stores
+    // them, the other matrices are in the device layout where their type has one.
+    let tables = [&w.selector_successor, &w.selector_predecessor];
+    let matrices: u64 = w
+        .matrices()
+        .iter()
+        .skip(1)
+        .map(|m| {
+            if tables.iter().any(|t| std::ptr::eq(*t, *m)) {
+                round(m.bytes().len() as u64)
+            } else {
+                round(arena_bytes(m.ty(), m.rows(), m.cols(), m.bytes().len()))
+            }
+        })
+        .sum::<u64>()
+        + taps as u64
+            * round(arena_bytes(w.fc.ty(), w.fc.rows(), c.n_embd, w.fc.bytes().len() / taps));
     let vectors: u64 = w
         .layers
         .iter()
@@ -220,7 +291,7 @@ fn arena_and_ring(c: &Config, w: &Weights<'_>, setup: &DrafterSetup) -> (u64, u6
             [&l.attn_norm, &l.attn_conv_base, &l.q_norm, &l.k_norm, &l.ffn_norm, &l.ffn_conv_base]
         })
         .chain([&w.fc_out_norm, &w.output_norm])
-        .map(|v| round(v.data.len()))
+        .map(|v| round(v.data.len() as u64))
         .sum();
     (matrices + vectors, ring, cells)
 }
@@ -242,7 +313,7 @@ fn record_bytes(c: &Config, setup: &DrafterSetup) -> u64 {
     .next_multiple_of(256)
 }
 
-fn scratch(c: &Config, setup: &DrafterSetup) -> Scratch {
+fn scratch<B: Gpu>(c: &Config, setup: &DrafterSetup) -> Scratch {
     let (d, hd) = (c.n_embd as u64, c.head_dim as u64);
     let pass = u64::from(setup.max_slots) * c.block as u64;
     let drafted = u64::from(setup.max_slots) * c.drafts() as u64;
@@ -272,6 +343,13 @@ fn scratch(c: &Config, setup: &DrafterSetup) -> Scratch {
     s.logits = take(drafted * u64::from(setup.head_rows) * 4);
     s.cols = take(drafted * k * 4);
     s.vals = take(drafted * k * 4);
+    s.top = take(B::DflashKernels::top_scratch_bytes(drafted as u32, setup.head_rows, k as u32));
+    s.attend = take(B::DflashKernels::attend_scratch_bytes(
+        setup.max_slots,
+        c.n_head as u32,
+        c.block as u32,
+        c.window as u32,
+    ));
     s.gate = take(drafted * c.selector_rank as u64 * 4);
     s.lattice = take(drafted * (k + k * k) * 4);
     s.drafts = take(drafted * 4);
@@ -341,12 +419,17 @@ pub struct Drafter<B: Gpu = Cuda> {
     tree_pending: bool,
     /// The sequences of the pass being enqueued.
     pass: Vec<PassSeq>,
+    /// The draft positions the pass being enqueued runs through the final norm, the head, the
+    /// candidates and the selector: the most any of its windows takes, at most a block's drafts.
+    positions: u32,
     /// The drafts' shares of the last pass, copied to the host.
     probs_host: B::PinnedBuffer,
     /// The tree nodes of the last pass, one [`ares_cuda::DflashTreeNode`] per place.
     tree_host: B::PinnedBuffer,
     /// Whether the drafter fills best-first trees for its passes.
     trees: bool,
+    /// What the load measured for the device layout.
+    layouts: LayoutLoad,
     drafted: u32,
     clock: [B::Event; 2],
     clock_pending: bool,
@@ -359,34 +442,43 @@ impl<B: Gpu> Drafter<B> {
     /// Uploads the drafter's weights and reserves its ring and scratch on the
     /// device, in `ledger` first: a drafter that does not fit is refused with
     /// what holds the device's memory. `mask_row` is the model's embedding of
-    /// the mask token.
+    /// the mask token. `kernels` are the device's: the matrices of a type with a
+    /// device layout are rearranged with them, and the launches of their products
+    /// are measured on them, for the calls that follow to use the same.
     pub fn open<D: GpuDevice<Gpu = B>>(
         c: &Config,
         w: &Weights<'_>,
         device: &D,
+        kernels: &B::Kernels,
         ledger: &mut Ledger,
         setup: DrafterSetup,
         mask_row: Vec<f32>,
     ) -> Result<Self, ModelError> {
         let device = ares_gpu::device_of(device);
+        // The limit of queries is that of CUDA's attention kernel. Vulkan's shader has none, but a
+        // drafter runs on both backends or on neither (the known ones have 32 and 64).
         if c.head_dim as u32 != DFLASH_HEAD_DIM
             || c.block as u32 > DFLASH_MAX_BLOCK
             || c.top_k as u32 > DFLASH_MAX_TOP_K
             || c.selector_rank as u32 > DFLASH_MAX_RANK
+            || c.n_head_kv == 0
+            || !c.n_head.is_multiple_of(c.n_head_kv)
+            || (c.n_head / c.n_head_kv * c.block) as u32 > DFLASH_ATTEND_QUERIES
         {
             return Err(invalid(format!(
-                "a DFlash drafter with heads of {}, blocks of {}, {} candidates and a selector of \
-                 rank {}: the kernels take heads of {DFLASH_HEAD_DIM}, blocks up to \
-                 {DFLASH_MAX_BLOCK}, up to {DFLASH_MAX_TOP_K} candidates and a rank up to \
-                 {DFLASH_MAX_RANK}",
-                c.head_dim, c.block, c.top_k, c.selector_rank
+                "a DFlash drafter with heads of {}, blocks of {}, {} heads over {} K/V heads, {} \
+                 candidates and a selector of rank {}: the kernels take heads of \
+                 {DFLASH_HEAD_DIM}, blocks up to {DFLASH_MAX_BLOCK}, up to \
+                 {DFLASH_ATTEND_QUERIES} queries (heads per K/V head times the block) for each \
+                 K/V head, up to {DFLASH_MAX_TOP_K} candidates and a rank up to {DFLASH_MAX_RANK}",
+                c.head_dim, c.block, c.n_head, c.n_head_kv, c.top_k, c.selector_rank
             )));
         }
         if mask_row.len() != c.n_embd {
             return Err(invalid("the mask token's row has another width than the drafter"));
         }
         let (weights, ring_bytes, cells) = arena_and_ring(c, w, &setup);
-        let s = scratch(c, &setup);
+        let s = scratch::<B>(c, &setup);
         let records = record_bytes(c, &setup);
         ledger.reserve("dflash drafter: weights", weights)?;
         ledger.reserve("dflash drafter: keys and values of the last window", ring_bytes)?;
@@ -395,21 +487,63 @@ impl<B: Gpu> Drafter<B> {
 
         // The arena, laid out on the host and uploaded in one copy per tensor.
         let arena = B::DeviceBuffer::new(device, weights)?;
-        let mut end = 0u64;
-        let mut put = |bytes: &[u8]| -> Result<u64, ModelError> {
-            let at = end;
+        let end = std::cell::Cell::new(0u64);
+        let place = |bytes: u64| {
+            let at = end.get();
+            end.set((at + bytes).next_multiple_of(256));
+            at
+        };
+        let put = |bytes: &[u8]| -> Result<u64, ModelError> {
+            let at = place(bytes.len() as u64);
             arena.write(at, bytes)?;
-            end = (at + bytes.len() as u64).next_multiple_of(256);
             Ok(at)
         };
-        let mut mat = |m: &Matrix<'_>| -> Result<DMat, ModelError> {
-            Ok(DMat {
-                ty: m.ty(),
-                n_in: m.cols() as u32,
-                n_out: m.rows() as u32,
-                at: put(m.bytes())?,
-                range: WeightRange::of(m.ty(), m.bytes()),
-            })
+        // A matrix in its device layout is uploaded in the file's and rearranged by a kernel, so
+        // its file form needs a place for a moment: the end of the arena, which the tensors
+        // written later overwrite, or for the last matrices, whose own place reaches into that
+        // end, a buffer of its own.
+        let stream = B::Stream::new(device)?;
+        let mat = |m: &Matrix<'_>| -> Result<DMat, ModelError> {
+            let (ty, n_in, n_out) = (m.ty(), m.cols() as u32, m.rows() as u32);
+            if kernels.layout_for(ty, n_in) == WeightLayout::File {
+                return Ok(DMat {
+                    ty,
+                    n_in,
+                    n_out,
+                    at: put(m.bytes())?,
+                    layout: WeightLayout::File,
+                    range: WeightRange::of(ty, m.bytes()),
+                });
+            }
+            let size = B::Kernels::layout_bytes(ty, WeightLayout::Device, n_out, n_in)
+                .ok_or_else(|| invalid("a matrix's rows are not whole steps of its type"))?;
+            let at = place(size);
+            let file = m.bytes();
+            let tail = weights
+                .checked_sub(file.len() as u64)
+                .map(|t| t / 256 * 256)
+                .filter(|t| *t >= at + size);
+            let own;
+            let from = match tail {
+                Some(t) => {
+                    arena.write(t, file)?;
+                    arena.ptr().offset(t)
+                }
+                None => {
+                    own = B::DeviceBuffer::new(device, file.len() as u64)?;
+                    own.write(0, file)?;
+                    own.ptr()
+                }
+            };
+            // SAFETY: `from` holds the matrix in the file's layout (the write above has reached
+            // the device), the arena at `at` the bytes of its device layout, and the two do not
+            // overlap; both are aligned to 256 bytes.
+            unsafe {
+                kernels.rearrange(&stream, ty, from, arena.ptr().offset(at), n_out, n_in)?;
+            }
+            // The place of the file form is written again by the next tensor.
+            stream.synchronize()?;
+            Ok(DMat { ty, n_in, n_out, at, layout: WeightLayout::Device, range: WeightRange::Any })
         };
         // The fusion in one matrix per tap: the columns of each tap are whole
         // blocks of every row.
@@ -451,8 +585,7 @@ impl<B: Gpu> Drafter<B> {
                 ffn_conv_base: 0,
             });
         }
-        drop(mat);
-        let mut vector = |v: &Vector<'_>| put(&v.data);
+        let vector = |v: &Vector<'_>| put(&v.data);
         for (dl, l) in layers.iter_mut().zip(&w.layers) {
             dl.attn_norm = vector(&l.attn_norm)?;
             dl.attn_conv_base = vector(&l.attn_conv_base)?;
@@ -480,6 +613,31 @@ impl<B: Gpu> Drafter<B> {
             table_ty: table.ty(),
             table_row_bytes: (table.bytes().len() / table.rows()) as u32,
         };
+        // Which kernel of the device layout serves the rows above 16, and how the few-row kernels
+        // launch for each shape, as measured on this device (the model's own load measured the
+        // types and shapes it uses, which are kept): the products take them from `kernels`.
+        let begun = std::time::Instant::now();
+        let mut shapes: Vec<(GgmlType, u32, u32)> = Vec::new();
+        let mut matrices = 0;
+        for m in dw.matrices().into_iter().filter(|m| m.layout == WeightLayout::Device) {
+            matrices += 1;
+            if !shapes.contains(&(m.ty, m.n_out, m.n_in)) {
+                shapes.push((m.ty, m.n_out, m.n_in));
+            }
+        }
+        let mut seen: Vec<GgmlType> = Vec::new();
+        let mut tables: Vec<LayoutSummary> = Vec::new();
+        for &(ty, n_out, n_in) in &shapes {
+            if !seen.contains(&ty) {
+                seen.push(ty);
+                let table: LayoutSummary = kernels.layout_table(ty)?.into();
+                if !table.measured {
+                    tables.push(kernels.measure_layout(ty)?.into());
+                }
+            }
+            kernels.tune_layout_over(ty, n_out, n_in, &arena)?;
+        }
+        let layouts = LayoutLoad { matrices, shapes: shapes.len(), tables, took: begun.elapsed() };
         let ring = B::DeviceBuffer::new(device, ring_bytes)?;
         let scratch_buf = B::DeviceBuffer::new(device, s.len)?;
         // Records: the inject's rows, an accepted tree path's rows, then the
@@ -523,10 +681,12 @@ impl<B: Gpu> Drafter<B> {
             inject_rows: 0,
             taps: 0,
             tree_pending: false,
+            positions: 0,
             pass: Vec::new(),
             probs_host: B::PinnedBuffer::new(device, drafted * 4)?,
             tree_host: B::PinnedBuffer::new(device, drafted * 16)?,
             trees: setup.trees,
+            layouts,
             drafted: 0,
             clock: [B::Event::timed(device)?, B::Event::timed(device)?],
             clock_pending: false,
@@ -537,6 +697,11 @@ impl<B: Gpu> Drafter<B> {
 
     pub fn config(&self) -> &Config {
         &self.c
+    }
+
+    /// What the load measured for the matrices in the device layout.
+    pub fn layouts(&self) -> &LayoutLoad {
+        &self.layouts
     }
 
     /// What the drafter takes on its device.
@@ -561,7 +726,12 @@ impl<B: Gpu> Drafter<B> {
         self.arena.ptr().offset(offset)
     }
 
-    /// `y = m x` for `rows` rows of activations at `x`.
+    /// `y = m x` for `rows` rows of activations at `x`: in the device layout with f16
+    /// activations, by the few-row kernels up to 16 rows and the device's table above; as the
+    /// file stores it by [`Drafter::product_at`]. A row's bits are the same in any batch and
+    /// launch, so that a sequence drafts what it drafts alone: that holds on the few-row kernels
+    /// and, above them, for the shapes with f32 sums ([`Precision::Exact`]; those of
+    /// [`Precision::Fast`] on a capped card sum in f16 and differ by shape).
     fn product(
         &self,
         kernels: &B::Kernels,
@@ -572,7 +742,29 @@ impl<B: Gpu> Drafter<B> {
         y: DevicePtr,
     ) -> Result<(), ModelError> {
         let w = self.weight(m.at);
-        self.product_at(kernels, stream, m.ty, m.range, w, m.n_in, m.n_out, x, rows, y)
+        if m.layout == WeightLayout::File {
+            return self.product_at(kernels, stream, m.ty, m.range, w, m.n_in, m.n_out, x, rows, y);
+        }
+        let act = self.at(self.s.act);
+        // SAFETY: `x` holds `rows` rows of `n_in` f32 and `y` of `n_out`, the activations' scratch
+        // the bytes of the widest input at the most rows; the matrix is in the arena in its
+        // device layout (`open`).
+        unsafe {
+            kernels.prepare_activations(stream, ActivationForm::F16, x, act, m.n_in, rows)?;
+            kernels.product(
+                stream,
+                m.ty,
+                WeightLayout::Device,
+                Precision::Exact,
+                w,
+                act,
+                y,
+                m.n_in,
+                m.n_out,
+                rows,
+            )?;
+        }
+        Ok(())
     }
 
     /// `y = w x` for a matrix `w` of type `ty` as the file stores it, `rows`
@@ -1037,9 +1229,12 @@ impl<B: Gpu> Drafter<B> {
 
     /// The first part of a pass: the blocks of `seqs` through the layers and
     /// the final norm. `embed` is the model's embedding of a token, as f32.
-    /// Returns where the rows that make drafts are (`block - 1` per sequence,
-    /// rows of `n_embd`) and how many: the model multiplies them by its draft
-    /// head into [`Drafter::logits`].
+    /// Returns where the rows that make drafts are (per sequence as many as the
+    /// most drafts any window of the pass takes, rows of `n_embd`) and how many:
+    /// the model multiplies them by its draft head into [`Drafter::logits`]. The
+    /// layers run the whole block, whose attention is not causal, but no window
+    /// takes more drafts than its `wanted`, so the rows after the most any takes
+    /// go no further than the layers.
     pub fn pass_layers(
         &mut self,
         kernels: &B::Kernels,
@@ -1058,6 +1253,7 @@ impl<B: Gpu> Drafter<B> {
         }
         self.clock[0].record(stream)?;
         self.pass = seqs.to_vec();
+        self.positions = seqs.iter().map(|s| s.wanted).max().unwrap_or(0).max(1);
         let n = seqs.len() as u32;
         self.stage_pass(seqs, embed)?;
         self.upload_pass(stream, n)?;
@@ -1214,6 +1410,7 @@ impl<B: Gpu> Drafter<B> {
                 &ring,
                 o,
                 self.rec(self.pass_seqs),
+                self.at(s.attend),
                 l as u32,
                 c.window as u32,
                 b,
@@ -1252,8 +1449,8 @@ impl<B: Gpu> Drafter<B> {
     }
 
     /// The final norm of a pass of `n` sequences, of the rows that make drafts:
-    /// rows 1 .. block of each block, gathered. Returns where they are and how
-    /// many.
+    /// rows 1 ..= `positions` of each block, gathered. Returns where they are and
+    /// how many.
     fn pass_norm(
         &self,
         kernels: &B::Kernels,
@@ -1263,7 +1460,7 @@ impl<B: Gpu> Drafter<B> {
         let c = &self.c;
         let (b, d) = (c.block as u32, c.n_embd as u32);
         let (s, x) = (self.s, self.at(self.s.x));
-        let drafted = c.drafts() as u32;
+        let drafted = self.positions;
         let h = self.at(s.h);
         for i in 0..n {
             // SAFETY: `x` holds the rows of every block of the pass, `h` `drafted` rows
@@ -1306,7 +1503,7 @@ impl<B: Gpu> Drafter<B> {
     ) -> Result<(), ModelError> {
         let c = self.c.clone();
         let n = self.pass.len() as u32;
-        let drafted = c.drafts() as u32;
+        let drafted = self.positions;
         let rows = n * drafted;
         let s = self.s;
         let k = c.top_k as u32;
@@ -1321,6 +1518,7 @@ impl<B: Gpu> Drafter<B> {
                 k,
                 self.at(s.cols),
                 self.at(s.vals),
+                self.at(s.top),
                 rows,
             )?;
         }

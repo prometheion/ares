@@ -19,6 +19,8 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
+use ares_gpu::WeightLayout;
+
 use super::config::{Config, LayerWeights, Matrix, Weights};
 
 /// `x` (rows of `m.cols()` values) times the matrix: rows of `m.rows()`
@@ -64,6 +66,23 @@ pub fn product(m: &Matrix<'_>, x: &[f32]) -> Vec<f32> {
 /// ([`ares_quant::act`]).
 pub fn round_activations(x: &[f32]) -> Vec<f32> {
     ares_quant::act::dequantized(x)
+}
+
+/// `x` times the matrix `m` as the products of a device read their activations that lays its
+/// matrices out in `layout` (`ares_gpu::Kernels::layout_for`): in f16 for the matrices in the
+/// device layout (the types `ares_quant::layout` lays out) and the float matrices (BF16), in 8
+/// bits ([`round_activations`]) for the other quantized ones, which are all of them on a device
+/// that keeps the file's layout. The device layout's weights are f16 too (a value is
+/// `S * code + C` with S and C rounded to f16 first): its product is 1e-3 from this one, not
+/// exactly it.
+pub fn product_like_device(m: &Matrix<'_>, layout: WeightLayout, x: &[f32]) -> Vec<f32> {
+    let laid = layout == WeightLayout::Device && ares_quant::layout::has_layout(m.ty(), m.cols());
+    if m.ty().is_quantized() && !laid {
+        return product(m, &round_activations(x));
+    }
+    let f16: Vec<f32> =
+        x.iter().map(|v| ares_quant::f16_to_f32(ares_quant::f32_to_f16(*v))).collect();
+    product(m, &f16)
 }
 
 /// Row `token` of a table of rows (the selector's), decoded.
@@ -528,9 +547,9 @@ pub fn argmax(row: &[f32]) -> usize {
 pub struct Reference<'g> {
     pub c: Config,
     pub w: Weights<'g>,
-    /// Whether the products round their activations as the device's weight
-    /// kernels do ([`round_activations`]); exact f32 otherwise.
-    pub rounds: bool,
+    /// The layout of the device whose weight kernels' rounding of the activations the products
+    /// take ([`product_like_device`]); exact f32 without one.
+    pub rounds: Option<WeightLayout>,
     /// The layers a pass runs: all but in tests that compare a part of it.
     pub layers: usize,
 }
@@ -538,18 +557,21 @@ pub struct Reference<'g> {
 impl<'g> Reference<'g> {
     pub fn new(c: Config, w: Weights<'g>) -> Self {
         let layers = c.n_layer;
-        Self { c, w, rounds: false, layers }
+        Self { c, w, rounds: None, layers }
     }
 
-    /// The reference with the device's rounding of activations: what the
-    /// drafter on the device computes up to the order of its sums.
-    pub fn rounding(mut self) -> Self {
-        self.rounds = true;
+    /// The reference with the rounding of activations of a device that lays the matrices out in
+    /// `layout`: what the drafter on the device computes up to the order of its sums.
+    pub fn rounding(mut self, layout: WeightLayout) -> Self {
+        self.rounds = Some(layout);
         self
     }
 
     fn mul(&self, m: &Matrix<'_>, x: &[f32]) -> Vec<f32> {
-        if self.rounds { product(m, &round_activations(x)) } else { product(m, x) }
+        match self.rounds {
+            Some(layout) => product_like_device(m, layout, x),
+            None => product(m, x),
+        }
     }
 
     /// Stores the cells of rows whose taps are `taps` (rows of

@@ -6,10 +6,13 @@
 //! is measured, capped or not, and the faster path runs; there is no option for
 //! another (issue #54).
 
+use ares_core::units::Bytes;
 use ares_cuda::{
     ExpertChoice, ExpertShape, MixerReadShape, PrefillChoice, PrefillPath, READ_ROWS, ReadChoice,
 };
 use ares_gpu::{LayoutSummary, MatrixCheck, MatrixOutcome, PrefillFamily, PrefillKernels};
+use ares_model::dense::LayoutReport;
+use ares_model::dflash::LayoutLoad;
 
 use super::join;
 
@@ -198,6 +201,60 @@ fn rows_taking(other: [bool; 4]) -> String {
     if rows.is_empty() { "none".to_owned() } else { rows.join(", ") }
 }
 
+/// The log's line of how the weights of one device were laid out, without its number: how many
+/// matrices took the file's layout and how many the device layout, the rows of a decode step and
+/// of a prompt group the choice was timed at, how many shapes were probed, and what the weight
+/// products of a decode step add up to as chosen and with every matrix in the file's layout.
+/// Where nothing was probed (the layouts were fixed, or the products are exact) the line says so.
+pub(crate) fn layouts_line(layouts: &LayoutReport) -> String {
+    let [file, device] = layouts.matrices;
+    let [file_bytes, device_bytes] = layouts.bytes;
+    let counts = format!(
+        "{file} matrices in the file's layout ({}), {device} in the device layout ({}, {} of \
+         it padding)",
+        Bytes(file_bytes),
+        Bytes(device_bytes),
+        Bytes(layouts.padding)
+    );
+    if layouts.probes.is_empty() {
+        return format!("weight layouts: {counts}; none probed (the layouts are fixed)");
+    }
+    let rows = |n: u32| if n == 1 { "1 row".to_owned() } else { format!("{n} rows") };
+    let [file_ms, chosen_ms] = layouts.decode_ms;
+    format!(
+        "weight layouts: {counts}, chosen by timing both at {} of a decode step and {} of \
+         a prompt group in {} shapes; the weight products of a decode step take {chosen_ms:.2} ms \
+         as chosen, {file_ms:.2} ms with every matrix in the file's layout",
+        rows(layouts.decode_rows),
+        rows(layouts.prompt_rows),
+        layouts.probes.len(),
+    )
+}
+
+/// The log's line of what the DFlash drafter's load measured for its matrices in the device
+/// layout on one device, without its number: the types whose kernels it measured itself (the
+/// model's own are kept), how many shapes the matrices have, and how long the measuring took
+/// (not the upload and the rearranging before it).
+pub(crate) fn dflash_layouts_line(load: &LayoutLoad) -> String {
+    if load.matrices == 0 {
+        return "DFlash drafter: all matrices in the file's layout".to_owned();
+    }
+    let tables = if load.tables.is_empty() {
+        "no kernel table of its own (the model's measured every type it has)".to_owned()
+    } else {
+        format!(
+            "kernels of the device layout measured: {}",
+            join(load.tables.iter().map(table_text), ", ")
+        )
+    };
+    format!(
+        "DFlash drafter: {} matrices in the device layout, {} shapes; {tables}; measured in {:.0} ms",
+        load.matrices,
+        load.shapes,
+        load.took.as_secs_f64() * 1000.0
+    )
+}
+
 /// The log's line of the experts' decode kernels of one device, without its number: per shape
 /// of its layers with two kernels to choose from, which one each number of rows takes and the
 /// probe's times (microseconds a layer at 1, 2, 4 and 8 rows); `None` when no shape has two.
@@ -371,6 +428,87 @@ mod tests {
         assert_eq!(
             products_line(true, false, Some(int8_only), &[], &[]),
             "the tile kernels in shared memory sum f16 products in f32"
+        );
+    }
+
+    /// The drafter's load line says which types it measured and how many shapes it has.
+    #[test]
+    fn the_drafters_layouts_are_told_in_a_line() {
+        use ares_gpu::{LayoutBucket, LayoutKernelSummary};
+        let kernel =
+            |name, probe_ms| LayoutKernelSummary { name, f32_accumulation: true, probe_ms };
+        let table = LayoutSummary {
+            ty: GgmlType::Q6_K,
+            measured: true,
+            rows: vec![LayoutBucket {
+                up_to_rows: u32::MAX,
+                fast: kernel("tile", 0.5),
+                exact: kernel("tile", 0.5),
+            }],
+        };
+        let measured = LayoutLoad {
+            matrices: 40,
+            shapes: 7,
+            tables: vec![table],
+            took: std::time::Duration::from_millis(63),
+        };
+        assert_eq!(
+            dflash_layouts_line(&measured),
+            "DFlash drafter: 40 matrices in the device layout, 7 shapes; kernels of the device \
+             layout measured: q6_K tile above (f32 sums, 0.500 ms); measured in 63 ms"
+        );
+        let kept = LayoutLoad { tables: Vec::new(), ..measured };
+        assert_eq!(
+            dflash_layouts_line(&kept),
+            "DFlash drafter: 40 matrices in the device layout, 7 shapes; no kernel table of its \
+             own (the model's measured every type it has); measured in 63 ms"
+        );
+        // A BF16 drafter, or a device without the layout's kernels: nothing was measured.
+        assert_eq!(
+            dflash_layouts_line(&LayoutLoad::default()),
+            "DFlash drafter: all matrices in the file's layout"
+        );
+    }
+
+    /// The load log says which layouts the weights got and at which rows the choice was timed.
+    #[test]
+    fn the_layouts_of_the_weights_are_told_with_the_rows_they_were_timed_at() {
+        use ares_model::dense::LayoutProbe;
+        let probe = LayoutProbe {
+            ty: GgmlType::IQ4_XS,
+            n_out: 5120,
+            n_in: 5120,
+            decode_rows: 1,
+            prompt_rows: 256,
+            file_ms: [0.2, 1.0],
+            device_ms: [0.19, 0.9],
+            matrices: [3, 5],
+        };
+        let measured = LayoutReport {
+            probes: vec![probe, probe],
+            decode_rows: 1,
+            prompt_rows: 256,
+            matrices: [37, 471],
+            bytes: [1006489600, 8514437120],
+            padding: 1 << 20,
+            decode_ms: [20.46, 20.36],
+            ..LayoutReport::default()
+        };
+        assert_eq!(
+            layouts_line(&measured),
+            "weight layouts: 37 matrices in the file's layout (959.9 MiB), 471 in the device \
+             layout (7.93 GiB, 1.0 MiB of it padding), chosen by timing both at 1 row of a decode \
+             step and 256 rows of a prompt group in 2 shapes; the weight products of a decode \
+             step take 20.36 ms as chosen, 20.46 ms with every matrix in the file's layout"
+        );
+        // The rows are told as they were, whichever a load times a decode step at.
+        let wider = LayoutReport { decode_rows: 8, ..measured.clone() };
+        assert!(layouts_line(&wider).contains("at 8 rows of a decode step and 256 rows"));
+        let fixed = LayoutReport { probes: Vec::new(), ..measured };
+        assert_eq!(
+            layouts_line(&fixed),
+            "weight layouts: 37 matrices in the file's layout (959.9 MiB), 471 in the device \
+             layout (7.93 GiB, 1.0 MiB of it padding); none probed (the layouts are fixed)"
         );
     }
 
