@@ -34,7 +34,8 @@ use std::time::{Duration, Instant};
 use ares_core::{GgmlType, Ledger};
 use ares_gpu::{
     CacheGeometry, Device as _, DeviceBuffer as _, DevicePtr, ENTRY_CELLS, Event as _,
-    ExpertRowKernels as _, ExpertShape, PinnedBuffer as _, PrefillPath, Stream as _,
+    ExpertRowKernels as _, ExpertShape, MatvecPart, MatvecTwo, PinnedBuffer as _, PrefillPath,
+    Stream as _,
 };
 use ares_runtime::expert_store::{
     ExpertStore, FillOrder, FillPace, HostRegion, Slots, StoreConfig, StoreError, StorePlan,
@@ -1212,6 +1213,57 @@ impl<B: MixtureGpu> Part<B> {
             }
         }
         Ok(())
+    }
+
+    /// Two products that read the same prepared activations: one
+    /// [`MatvecTwo`] launch when the backend has it for both matrices, with
+    /// the bits of the two separate launches; otherwise one
+    /// [`Part::product_of_prepared`] per matrix, both reading `act_a`/`act_b`.
+    #[allow(clippy::too_many_arguments)]
+    fn product_two_prepared(
+        &self,
+        step: &StepContext<'_, B>,
+        ty_a: GgmlType,
+        w_a: DevicePtr,
+        y_a: DevicePtr,
+        n_out_a: u32,
+        n_in_a: u32,
+        act_a: DevicePtr,
+        ty_b: GgmlType,
+        w_b: DevicePtr,
+        y_b: DevicePtr,
+        n_out_b: u32,
+        n_in_b: u32,
+        act_b: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let one_launch = exact_mode() == 0
+            && step.kernels.has_matvec_two()
+            && ty_a == ty_b
+            && n_in_a == n_in_b
+            && act_a == act_b
+            && <B::Kernels as ares_gpu::Kernels<B>>::has_fast_matvec(ty_a);
+        if one_launch {
+            let two = MatvecTwo {
+                ty: ty_a,
+                first: MatvecPart { w: w_a, y: y_a, n_out: n_out_a },
+                second: Some(MatvecPart { w: w_b, y: y_b, n_out: n_out_b }),
+                side: None,
+                scale: None,
+            };
+            // SAFETY: the caller sizes both matrices, outputs and the prepared
+            // row; neither output overlaps the other or the input.
+            unsafe {
+                step.kernels.matvec_two(step.stream, &two, act_a, n_in_a, 1)?;
+            }
+            Ok(())
+        } else {
+            // SAFETY: as for `product_of_prepared` on each matrix.
+            unsafe {
+                self.product_of_prepared(step, ty_a, w_a, act_a, y_a, n_in_a, n_out_a)?;
+                self.product_of_prepared(step, ty_b, w_b, act_b, y_b, n_in_b, n_out_b)?;
+            }
+            Ok(())
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2530,10 +2582,35 @@ impl<B: MixtureGpu> Part<B> {
         let rope = self.at(self.frame.rope);
         let pos_ptr = self.positions_dev.ptr().offset(r as u64 * 4);
         let rot_ptr = if ratio > 1 { self.rot_dev.ptr().offset(r as u64 * 4) } else { pos_ptr };
+        let act_x = self.at(self.frame.act_x);
+        // Every projection that reads the normed `x` of this layer reuses one
+        // prepared activation row: q_a, kv, the compressor and the indexer
+        // projection.
+        // SAFETY: `x` is one row of `n_embd` f32 values, `act_x` has room for
+        // its prepared form, and every reader runs after this on the stream.
+        unsafe {
+            step.kernels.quantize_activations(stream, x, act_x, n as u32, 1)?;
+        }
 
         if !source_only {
-            // Queries: q_a -> q_a_norm -> q_b -> RoPE.
-            self.matvec(step, &lw.q_a, x, qr)?;
+            // Queries: q_a -> q_a_norm -> q_b -> RoPE. The shared K/V product
+            // reads the same prepared `x`, so both leave in one launch when
+            // the backend has `matvec_two` for them.
+            self.product_two_prepared(
+                step,
+                lw.q_a.ty,
+                self.mat(&lw.q_a),
+                qr,
+                lw.q_a.n_out,
+                lw.q_a.n_in,
+                act_x,
+                lw.kv.ty,
+                self.mat(&lw.kv),
+                kv,
+                lw.kv.n_out,
+                lw.kv.n_in,
+                act_x,
+            )?;
             // SAFETY: qr holds one row of q_lora_rank values, qr_norm/q/rope are
             // scratch sized for one row.
             unsafe {
@@ -2578,8 +2655,7 @@ impl<B: MixtureGpu> Part<B> {
             }
 
             // Shared K/V: kv -> rms norm -> RoPE -> fp8 rounding.
-            self.matvec(step, &lw.kv, x, kv)?;
-            // SAFETY: as above; kv has one vector of head_dim values.
+            // SAFETY: above; kv has one vector of head_dim values.
             unsafe {
                 self.ds4.finish_exact(
                     stream,
@@ -2632,7 +2708,19 @@ impl<B: MixtureGpu> Part<B> {
             let latent = self.at(self.frame.latent);
             let mut new_cell: Option<u32> = None;
             if ratio == 1 {
-                self.matvec(step, &comp.kv, x, ck)?;
+                // SAFETY: comp.kv reads the prepared `x` in `act_x` and writes
+                // one row of head_dim values into `ck`.
+                unsafe {
+                    self.product_of_prepared(
+                        step,
+                        comp.kv.ty,
+                        self.mat(&comp.kv),
+                        act_x,
+                        ck,
+                        comp.kv.n_in,
+                        comp.kv.n_out,
+                    )?;
+                }
                 // SAFETY: ck holds one row of head_dim values, latent receives
                 // the normalized latent row; compressor weights are in the arena.
                 unsafe {
@@ -2664,13 +2752,45 @@ impl<B: MixtureGpu> Part<B> {
                 let pending = self.pending_ptr(slot, layer).ok_or_else(|| {
                     ModelError::Invalid(format!("layer {layer}: no pending buffer"))
                 })?;
-                self.matvec(step, &comp.kv, pending, ck)?;
-                self.matvec(step, &comp.kv, x, ck.offset(head_dim as u64 * 4))?;
                 let gate = comp.gate.ok_or_else(|| {
                     ModelError::Invalid(format!("layer {layer}: ratio 2 compressor has no gate"))
                 })?;
-                self.matvec(step, &gate, pending, cg)?;
-                self.matvec(step, &gate, x, cg.offset(head_dim as u64 * 4))?;
+                let act = self.at(self.frame.act);
+                // SAFETY: `pending` is one row of n_embd f32 values and `act`
+                // has room for its prepared form.
+                unsafe {
+                    step.kernels.quantize_activations(stream, pending, act, comp.kv.n_in, 1)?;
+                }
+                self.product_two_prepared(
+                    step,
+                    comp.kv.ty,
+                    self.mat(&comp.kv),
+                    ck,
+                    comp.kv.n_out,
+                    comp.kv.n_in,
+                    act,
+                    gate.ty,
+                    self.mat(&gate),
+                    cg,
+                    gate.n_out,
+                    gate.n_in,
+                    act,
+                )?;
+                self.product_two_prepared(
+                    step,
+                    comp.kv.ty,
+                    self.mat(&comp.kv),
+                    ck.offset(head_dim as u64 * 4),
+                    comp.kv.n_out,
+                    comp.kv.n_in,
+                    act_x,
+                    gate.ty,
+                    self.mat(&gate),
+                    cg.offset(head_dim as u64 * 4),
+                    gate.n_out,
+                    gate.n_in,
+                    act_x,
+                )?;
                 let kv_state = self.at(self.frame.compress_kv_state);
                 let gate_state = self.at(self.frame.compress_gate_state);
                 // SAFETY: the two projected rows and state buffers hold ratio
@@ -2800,7 +2920,16 @@ impl<B: MixtureGpu> Part<B> {
                 )?;
             }
             if cells > 0 && top_k > 0 {
-                self.select_cells_for_row(step, layer, ix, source_layer, slot, cells, x, selected)?;
+                self.select_cells_for_row(
+                    step,
+                    layer,
+                    ix,
+                    source_layer,
+                    slot,
+                    cells,
+                    act_x,
+                    selected,
+                )?;
             } else {
                 selected.ready = true;
                 selected.count = 0;
@@ -3591,7 +3720,7 @@ impl<B: MixtureGpu> Part<B> {
         source_layer: usize,
         slot: u32,
         cells: u32,
-        x: DevicePtr,
+        x_act: DevicePtr,
         selected: &mut Selected,
     ) -> Result<(), ModelError> {
         let a = &self.config.attention.indexer;
@@ -3634,7 +3763,19 @@ impl<B: MixtureGpu> Part<B> {
                 16,
             )?;
         }
-        self.matvec(step, &ix.proj, x, iw)?;
+        // SAFETY: `x_act` holds the prepared layer input and `iw` one row of
+        // the indexer's head count.
+        unsafe {
+            self.product_of_prepared(
+                step,
+                ix.proj.ty,
+                self.mat(&ix.proj),
+                x_act,
+                iw,
+                ix.proj.n_in,
+                ix.proj.n_out,
+            )?;
+        }
         let wscale = (f64::from(key_dim).powf(-0.5) * f64::from(n_head).powf(-0.5)) as f32;
         let mask_arg = if layer > candidate_source {
             if !selected.candidate {
@@ -3931,9 +4072,23 @@ impl<B: MixtureGpu> Part<B> {
         let shared_result = self.at(self.frame.attn_out);
         // The shared expert does not depend on the routed picks: enqueue it
         // while the misses of the layer are on their way to VRAM, into a
-        // buffer the routed rounds do not use.
-        self.matvec(step, &shared_gate, x, gate)?;
-        self.matvec(step, &shared_up, x, up)?;
+        // buffer the routed rounds do not use. Both products read the
+        // prepared `x` in `act`.
+        self.product_two_prepared(
+            step,
+            shared_gate.ty,
+            self.mat(&shared_gate),
+            gate,
+            shared_gate.n_out,
+            shared_gate.n_in,
+            act,
+            shared_up.ty,
+            self.mat(&shared_up),
+            up,
+            shared_up.n_out,
+            shared_up.n_in,
+            act,
+        )?;
         // SAFETY: gate/up hold one row of `ff`, shared_act has the prepared
         // layout for `ff`, and shared_down reads it.
         unsafe {
@@ -3985,8 +4140,21 @@ impl<B: MixtureGpu> Part<B> {
                 let up_ptr = base.offset(up_offset);
                 let down_ptr = base.offset(down_offset);
                 let contrib = contrib_base.offset(index as u64 * n as u64 * 4);
-                self.matvec_raw(step, shape.gate_ty, gate_ptr, n as u32, ff as u32, x, gate)?;
-                self.matvec_raw(step, shape.gate_ty, up_ptr, n as u32, ff as u32, x, up)?;
+                self.product_two_prepared(
+                    step,
+                    shape.gate_ty,
+                    gate_ptr,
+                    gate,
+                    ff as u32,
+                    n as u32,
+                    act,
+                    shape.gate_ty,
+                    up_ptr,
+                    up,
+                    ff as u32,
+                    n as u32,
+                    act,
+                )?;
                 // SAFETY: gate and up hold `ff` f32 values and shared_act is the
                 // activation layout of `ff` values; the kernel writes its f32 copy.
                 unsafe {
