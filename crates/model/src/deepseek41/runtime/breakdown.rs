@@ -33,7 +33,10 @@
 //! starts. `cpu_wait_ms` is the wall time in `moe` waiting for the CPU
 //! workers' jobs of the layer, summed over the layers that used them; the
 //! store's own CPU timings are `cpu_rec_ms_sum` (`cpu_ms`) and
-//! `cpu_done_ms_sum` (`cpu_done_ms`).
+//! `cpu_done_ms_sum` (`cpu_done_ms`). The decode row's split predictions of
+//! the CPU and the link are `split_pred_cpu_ms` and `split_pred_link_ms`,
+//! beside `split_cpu_ms` (the measured CPU job time), `split_cpu_experts`,
+//! `split_link_experts` and `split_layers`.
 //!
 //! **Engram.** `engram_wait_ms` is the wall time in `finish_engram_batch`
 //! (waiting for the row reads and copying them into staging); `engram_read_*`
@@ -328,7 +331,9 @@ impl<B: MixtureGpu> Breakdown<B> {
              transit_ahead_reads={} transit_uploads={} transit_upload_bytes={} \
              cpu_experts={} cpu_jobs={} cpu_busy_ms={:.2} cpu_wait_layers={} \
              cpu_wait_ms={:.2} cpu_rec_n={} cpu_rec_ms_sum={:.2} cpu_done_n={} \
-             cpu_done_ms_sum={:.2} failed_reads={} promotions={} \
+             cpu_done_ms_sum={:.2} split_layers={} split_cpu_experts={} \
+             split_link_experts={} split_pred_cpu_ms={:.2} split_pred_link_ms={:.2} \
+             split_cpu_ms={:.2} failed_reads={} promotions={} \
              loans={} evictions={} demotions={} moved_slots={} predicted={} ahead_reads={} \
              ahead_read_bytes={} ahead_used={} wait_ms={:.2} wait_cpu_ms={:.2} \
              wait_ram_ms={:.2} wait_file_ms={:.2} wait_way_ms={:.2} waits_cpu={} \
@@ -387,6 +392,12 @@ impl<B: MixtureGpu> Breakdown<B> {
             cpu_ms_sum,
             s.cpu_done_ms.len(),
             cpu_done_ms_sum,
+            s.split_layers,
+            s.split_cpu_experts,
+            s.split_link_experts,
+            s.split_pred_cpu_ms,
+            s.split_pred_link_ms,
+            s.split_cpu_ms,
             s.failed_reads,
             s.promotions,
             s.loans,

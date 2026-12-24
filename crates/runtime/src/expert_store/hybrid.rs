@@ -157,6 +157,10 @@ impl CostModel {
     /// A CPU job of `pairs` pairs of a layer whose experts have the types
     /// `types` took `time`.
     pub fn record_job(&mut self, types: ExpertTypes, pairs: usize, time: Duration) {
+        self.record_job_at(types, size_class(pairs), pairs, time);
+    }
+
+    fn record_job_at(&mut self, types: ExpertTypes, class: usize, pairs: usize, time: Duration) {
         if pairs == 0 {
             return;
         }
@@ -164,7 +168,14 @@ impl CostModel {
             self.cpu.push((types, [Mean::default(); SIZES]));
             self.cpu.len() - 1
         });
-        self.cpu[at].1[size_class(pairs)].add(time.as_secs_f64() / pairs as f64);
+        self.cpu[at].1[class].add(time.as_secs_f64() / pairs as f64);
+    }
+
+    /// A CPU job of a decode row's `experts` experts, each with one pair,
+    /// took `time`: theirs is the time of one pair of one expert per expert,
+    /// because experts share no decoded weights, unlike rows of one expert.
+    pub fn record_decode_job(&mut self, types: ExpertTypes, experts: usize, time: Duration) {
+        self.record_job_at(types, 0, experts, time);
     }
 
     /// One expert took `time` on the upload stream of `device`.
@@ -188,9 +199,28 @@ impl CostModel {
         Some(per_pair * pairs as f64)
     }
 
+    /// The expected time of a decode row's CPU job over `experts` experts,
+    /// each with one pair: each expert pays the one-pair time (`job_time` of
+    /// one pair) because its weights are decoded for itself.
+    pub fn row_job_time(&self, types: ExpertTypes, experts: usize) -> Option<f64> {
+        if experts == 0 {
+            return Some(0.0);
+        }
+        Some(self.job_time(types, 1)? * experts as f64)
+    }
+
     /// The expected time of one upload on `device`; `None` before any was timed.
     pub fn upload_time(&self, device: usize) -> Option<f64> {
         self.upload[device].get()
+    }
+
+    /// The expected time of `uploads` uploads on `device`; `None` before any
+    /// upload was timed.
+    pub fn link_time(&self, device: usize, uploads: usize) -> Option<f64> {
+        if uploads == 0 {
+            return Some(0.0);
+        }
+        Some(self.upload_time(device)? * uploads as f64)
     }
 
     /// The pairs of types whose jobs were timed, in the order they were first
@@ -216,6 +246,19 @@ impl CostModel {
         queued: usize,
     ) -> Vec<bool> {
         self.split_by(|pairs| self.job_time(types, pairs), device, misses, queued)
+    }
+
+    /// [`CostModel::split`] for a decode row's misses, where every miss is one
+    /// pair of a different expert: the CPU's time is one one-pair time per
+    /// expert ([`CostModel::row_job_time`]).
+    pub fn split_row(
+        &self,
+        types: ExpertTypes,
+        device: usize,
+        misses: &[Miss],
+        queued: usize,
+    ) -> Vec<bool> {
+        self.split_by(|pairs| self.row_job_time(types, pairs), device, misses, queued)
     }
 
     /// [`CostModel::split`] with the CPU's time for a number of pairs given
@@ -1259,11 +1302,10 @@ fn start_job(
 }
 
 /// Bytes of a matrix of `ty` for a job that is only timed: they vary, so that
-/// the codebook lookups do, and every byte is below 0x40, which keeps every
-/// scale (an f16 wherever it lies) small and finite. The bytes that hold the
-/// exponent of a float, or of a block of MXFP4, are set so that no weight is
-/// subnormal or near it: the products with such weights are subnormal, which
-/// a CPU computes many times slower, and no real weight is.
+/// the codebook lookups do, and their scales are normal f16 values or the
+/// moderate float and block scales of the types that have none, so no weight
+/// is subnormal or near it: the products with such weights are subnormal,
+/// which a CPU computes many times slower, and no real weight is.
 pub(super) fn timing_bytes(ty: GgmlType, len: usize, seed: usize) -> Vec<u8> {
     let mut bytes: Vec<u8> =
         (0..len).map(|i| ((i * 31 + seed * 17) ^ (i >> 7)) as u8 & 0x3f).collect();
@@ -1274,10 +1316,52 @@ pub(super) fn timing_bytes(ty: GgmlType, len: usize, seed: usize) -> Vec<u8> {
         GgmlType::F32 => (4, 3, 0x38, 0x07),
         GgmlType::F16 | GgmlType::BF16 => (2, 1, 0x38, 0x07),
         GgmlType::MXFP4 => (ty.block_bytes() as usize, 0, 0x78, 0x03),
-        _ => return bytes,
+        _ => (0, 0, 0, 0),
     };
-    for value in bytes.chunks_exact_mut(width) {
-        value[at] = exponent | (value[at] & mask);
+    if width != 0 {
+        for value in bytes.chunks_exact_mut(width) {
+            value[at] = exponent | (value[at] & mask);
+        }
+        return bytes;
+    }
+    // The f16 scale of the quantized types: 0x2c00 is 2^-4, a normal value.
+    const NORMAL: [u8; 2] = 0x2c00u16.to_le_bytes();
+    let block = ty.block_bytes() as usize;
+    if block == 0 {
+        return bytes;
+    }
+    match ty {
+        GgmlType::NVFP4 => {
+            for blk in bytes.chunks_exact_mut(block) {
+                blk[..4].fill(0x18);
+            }
+        }
+        GgmlType::IQ1_M => {
+            for blk in bytes.chunks_exact_mut(block) {
+                for (nibble, at) in [0u8, 0, 0xC, 0x2].into_iter().enumerate() {
+                    let byte = 49 + 2 * nibble;
+                    blk[byte] = (blk[byte] & 0x0f) | (at << 4);
+                }
+            }
+        }
+        _ => {
+            let offsets: &[usize] = match ty {
+                GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2],
+                GgmlType::Q2_K => &[80, 82],
+                GgmlType::Q6_K => &[208],
+                GgmlType::Q3_K => &[108],
+                GgmlType::TQ1_0 => &[52],
+                GgmlType::TQ2_0 => &[64],
+                _ => &[0],
+            };
+            for blk in bytes.chunks_exact_mut(block) {
+                for &at in offsets {
+                    if at + 2 <= blk.len() {
+                        blk[at..at + 2].copy_from_slice(&NORMAL);
+                    }
+                }
+            }
+        }
     }
     bytes
 }
@@ -1444,6 +1528,32 @@ mod tests {
     }
 
     #[test]
+    fn calibration_bytes_decode_to_normal_weights() {
+        for ty in [
+            GgmlType::IQ1_S,
+            GgmlType::IQ1_M,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ4_XS,
+            GgmlType::Q4_K,
+            GgmlType::Q2_0,
+            GgmlType::F16,
+        ] {
+            let block = ty.block_bytes() as usize;
+            let blocks = 2;
+            let bytes = timing_bytes(ty, block * blocks, 1);
+            let mut out = vec![0.0f32; ty.block_values() as usize * blocks];
+            ares_quant::dequantize(ty, &bytes, &mut out).unwrap();
+            assert!(out.iter().all(|v| v.is_finite()), "{ty}: not finite");
+            let largest = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(largest > 1e-3 && largest < 1e3, "{ty}: largest weight {largest}");
+            assert!(
+                out.iter().all(|v| *v == 0.0 || v.abs() > 1e-6),
+                "{ty}: a subnormal or near-subnormal weight"
+            );
+        }
+    }
+
+    #[test]
     fn job_times_come_from_the_nearest_size() {
         let mut m = CostModel::new(1);
         assert_eq!(m.job_time(FAST, 3), None);
@@ -1455,6 +1565,41 @@ mod tests {
         assert!(near(m.job_time(FAST, 6), 600e-6));
         assert!(near(m.job_time(FAST, 40), 4000e-6));
         assert_eq!(m.job_time(FAST, 0), Some(0.0));
+    }
+
+    #[test]
+    fn a_decode_row_charges_every_expert_its_one_row_time() {
+        let mut m = CostModel::new(1);
+        // One expert: 100 us for one row; 160 us for eight rows (20 us a pair
+        // amortized over the rows of one expert).
+        m.record_job(FAST, 1, Duration::from_micros(100));
+        m.record_job(FAST, 8, Duration::from_micros(160));
+        m.record_upload(0, Duration::from_micros(150));
+        let near = |t: Option<f64>, want: f64| t.is_some_and(|t| (t - want).abs() < 1e-9);
+        assert!(near(m.job_time(FAST, 8), 160e-6));
+        assert!(near(m.row_job_time(FAST, 1), 100e-6));
+        assert!(near(m.row_job_time(FAST, 6), 600e-6));
+        let misses = [miss(1, 1.0); 6];
+        // Six misses of one pair each: the old size-class model took the
+        // eight-row class and chose all six on the CPU; the row time is six
+        // single-expert times, so four experts on the CPU and two uploads end
+        // at 400 us (at 450 us with three uploads).
+        assert_eq!(m.split(FAST, 0, &misses, 0).iter().filter(|c| **c).count(), 6);
+        assert_eq!(m.split_row(FAST, 0, &misses, 0).iter().filter(|c| **c).count(), 4);
+    }
+
+    #[test]
+    fn a_decode_job_updates_the_one_pair_class() {
+        let mut m = CostModel::new(1);
+        m.record_job(FAST, 1, Duration::from_micros(100));
+        m.record_job(FAST, 8, Duration::from_micros(160));
+        // Four experts with one row each took 800 us: 200 us per expert,
+        // averaged with the 100 us one-pair time.
+        m.record_decode_job(FAST, 4, Duration::from_micros(800));
+        let near = |t: Option<f64>, want: f64| t.is_some_and(|t| (t - want).abs() < 1e-9);
+        assert!(near(m.job_time(FAST, 1), 150e-6));
+        assert!(near(m.row_job_time(FAST, 4), 600e-6));
+        assert!(near(m.job_time(FAST, 8), 160e-6));
     }
 
     /// What the pairing took: heat, expert, on loan, the member that leaves and its heat.

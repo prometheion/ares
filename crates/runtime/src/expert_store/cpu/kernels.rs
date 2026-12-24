@@ -13,7 +13,7 @@
 //! portable and uses AVX2 for its sums only where the caller says the CPU
 //! has it.
 //!
-//! - **Gate and up** (IQ2_S, IQ2_XXS, IQ1_M, IQ3_XXS, IQ4_XS, Q4_K, Q5_K): row `j` of
+//! - **Gate and up** (IQ2_S, IQ2_XXS, IQ1_M, IQ1_S, IQ3_XXS, IQ4_XS, Q4_K, Q5_K): row `j` of
 //!   both matrices is multiplied with the same activations in one pass. For
 //!   every 32 values the weights are decoded once (codebook magnitudes by a
 //!   gather or by loads, or IQ4_XS's levels by a shuffle; signs; the integer
@@ -36,6 +36,9 @@
 //!   multiply the hidden codes stored in that order with `maddubs` (or
 //!   AVX-VNNI's `dpbusd`) into an exact integer sum per block; a minimum is
 //!   added times the hidden codes' sum.
+//! - **Down in blocks of 256** (IQ1_S, IQ2_XXS): each 32-value sub-block is
+//!   decoded as in the gate and up kernels and multiplied with the hidden
+//!   codes in value order, with the same exact integer sums per 32 values.
 //! - **Every other weight type**, for gate and up and for down, and every type
 //!   on a CPU without x86-64-v3 ([`GateKind::Other`], [`DownKind::Other`]):
 //!   a row of the matrix is decoded
@@ -297,11 +300,17 @@ unsafe fn decode_iq2_s_loads(t: &Tables, blk: *const u8, ib: usize) -> Decoded {
 unsafe fn decode_iq2_xxs_loads(t: &Tables, blk: *const u8, ib: usize) -> Decoded {
     // SAFETY: as in the gather form; indices of 8 and of 7 bits.
     unsafe {
-        let index = u64::from(blk.add(2 + 8 * ib).cast::<u32>().read_unaligned());
-        let grid = load4(t.iq2xxs_grid.as_ptr(), _pdep_u64(index, 0x00ff_00ff_00ff_00ff));
+        let index = blk.add(2 + 8 * ib).cast::<u32>().read_unaligned();
+        let grid_index =
+            _mm_cvtsi128_si64(_mm_cvtepu8_epi16(_mm_cvtsi32_si128(index as i32))) as u64;
+        let grid = load4(t.iq2xxs_grid.as_ptr(), grid_index);
         let aux = blk.add(6 + 8 * ib).cast::<u32>().read_unaligned();
-        let negative =
-            load4(t.iq2xxs_signs.as_ptr(), _pdep_u64(u64::from(aux), 0x007f_007f_007f_007f));
+        let signs = _mm_and_si128(
+            _mm_srlv_epi32(_mm_set1_epi32(aux as i32), _mm_setr_epi32(0, 7, 14, 21)),
+            _mm_set1_epi32(0x7f),
+        );
+        let sign_index = _mm_cvtsi128_si64(_mm_packus_epi32(signs, _mm_setzero_si128())) as u64;
+        let negative = load4(t.iq2xxs_signs.as_ptr(), sign_index);
         let scales = _mm256_set1_epi16((2 * (aux >> 28) + 1) as i16);
         (grid, _mm256_or_si256(negative, _mm256_set1_epi8(1)), scales)
     }
@@ -328,6 +337,35 @@ unsafe fn decode_iq1_m_loads(t: &Tables, blk: *const u8, ib: usize) -> Decoded {
         let delta_bits = (qh >> 3 & 1) | (qh >> 6 & 2) | (qh >> 9 & 4) | (qh >> 12 & 8);
         let deltas = _mm256_load_si256(t.iq1_deltas.as_ptr().add(delta_bits as usize).cast());
         let delta_scales = _mm256_sign_epi16(_mm256_srai_epi16::<3>(scales), deltas);
+        (grid, scales, delta_scales)
+    }
+}
+
+/// [`decode_iq1_s`] with loads instead of a gather.
+///
+/// # Safety
+///
+/// As [`decode_iq1_s`].
+#[inline]
+#[target_feature(enable = "avx2,fma,bmi2")]
+unsafe fn decode_iq1_s_loads(t: &Tables, blk: *const u8, ib: usize) -> Decoded {
+    // SAFETY: as in the gather form; the four indices have 11 bits each.
+    unsafe {
+        let low = blk.add(2 + 4 * ib).cast::<u32>().read_unaligned();
+        let qh = u32::from(blk.add(34 + 2 * ib).cast::<u16>().read_unaligned());
+        let low16 = _mm_cvtepu8_epi16(_mm_cvtsi32_si128(low as i32));
+        let high = _mm_slli_epi32::<8>(_mm_and_si128(
+            _mm_srlv_epi32(_mm_set1_epi32(qh as i32), _mm_setr_epi32(0, 3, 6, 9)),
+            _mm_set1_epi32(7),
+        ));
+        let high16 = _mm_packus_epi32(high, _mm_setzero_si128());
+        let index = _mm_cvtsi128_si64(_mm_or_si128(low16, high16)) as u64;
+        let grid = load4(t.iq1_grid_plus1.as_ptr(), index);
+        let scale = (qh >> 12) & 7;
+        let scales =
+            _mm256_load_si256(t.iq1_scales.as_ptr().add((scale | (scale << 3)) as usize).cast());
+        let delta_bits = (scale | if qh & 0x8000 != 0 { 8 } else { 0 }) as usize;
+        let delta_scales = _mm256_load_si256(t.iq1_s_delta_scales.as_ptr().add(delta_bits).cast());
         (grid, scales, delta_scales)
     }
 }
@@ -372,6 +410,19 @@ unsafe fn iq1_block_scale(blk: *const u8) -> f32 {
     let sc: [u16; 4] = unsafe { blk.add(48).cast::<[u16; 4]>().read_unaligned() };
     let bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
     _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(bits)))) * 0.125
+}
+
+/// The scale of an IQ1_S block, its f16 times the 1/8 by which the kernel's
+/// integers are larger (it computes `8 g + delta sign` for `g + delta / 8`).
+///
+/// # Safety
+///
+/// `blk` must address a whole block (50 bytes).
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn iq1_s_block_scale(blk: *const u8) -> f32 {
+    // SAFETY: the block starts with its f16 scale.
+    unsafe { f16_at(blk) * 0.125 }
 }
 
 /// IQ3_XXS, values `32 ib ..` of the block at `blk`:
@@ -596,12 +647,49 @@ unsafe fn decode_iq1_m(t: &Tables, blk: *const u8, ib: usize) -> Decoded {
     }
 }
 
-/// Defines the gate and up product of one hidden row for IQ1_M. A weight is
-/// `scale * (g + delta / 8)` with `g` in -1, 0, 1, so a group of 8 gives
-/// `scale * (8 sum(g q) + delta sign * sum(q))` eighths: the second term
+/// IQ1_S, values `32 ib ..` of the block at `blk`
+/// (`{ f16 d; u8 qs[32]; u16 qh[8] }`): the grid values raised by one (0, 1,
+/// 2 as unsigned bytes), the scales `8 (2 s + 1)` of the whole sub-block, and
+/// `(delta - 8) (2 s + 1)` in every lane: the delta of +-1/8 and the bias the
+/// raised grid adds. A weight is `d (2 s + 1) (g + delta / 8)`, so for
+/// activation codes `q` the integer product is
+/// `8 (2 s + 1) sum(g' q) + (delta sign - 8) (2 s + 1) sum(q)`.
+///
+/// # Safety
+///
+/// `blk` must address a whole block (50 bytes) and `ib` be below 8.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn decode_iq1_s(t: &Tables, blk: *const u8, ib: usize) -> Decoded {
+    // SAFETY: the reads are inside the block; an 11-bit index is inside the
+    // grid of 2048 entries, 3 scale bits and one sign bit inside their tables.
+    unsafe {
+        let low = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(
+            blk.add(2 + 4 * ib).cast::<i32>().read_unaligned(),
+        ));
+        let qh = u32::from(blk.add(34 + 2 * ib).cast::<u16>().read_unaligned());
+        // Three high bits per group, at bits 0, 3, 6 and 9.
+        let high = _mm_and_si128(
+            _mm_srlv_epi32(_mm_set1_epi32(qh as i32), _mm_setr_epi32(0, 3, 6, 9)),
+            _mm_set1_epi32(7),
+        );
+        let index = _mm_or_si128(low, _mm_slli_epi32::<8>(high));
+        let grid = _mm256_i32gather_epi64::<8>(t.iq1_grid_plus1.as_ptr().cast(), index);
+        let scale = (qh >> 12) & 7;
+        let scales =
+            _mm256_load_si256(t.iq1_scales.as_ptr().add((scale | (scale << 3)) as usize).cast());
+        let delta_bits = (scale | if qh & 0x8000 != 0 { 8 } else { 0 }) as usize;
+        let delta_scales = _mm256_load_si256(t.iq1_s_delta_scales.as_ptr().add(delta_bits).cast());
+        (grid, scales, delta_scales)
+    }
+}
+
+/// Defines the gate and up product of one hidden row for IQ1_M and IQ1_S. A
+/// weight is `scale * (g + delta / 8)` with `g` in -1, 0, 1, so a group of 8
+/// gives `scale * (8 sum(g q) + delta sign * sum(q))` eighths: the second term
 /// comes from the sums of the codes that the caller prepared.
 macro_rules! iq1_gate_up_row {
-    ($name:ident, $decode:ident) => {
+    ($name:ident, $decode:ident, $block_bytes:expr, $scale:ident, $biased:literal) => {
         /// # Safety
         ///
         /// `gate` and `up` must address `blocks` whole blocks, and every row
@@ -618,7 +706,11 @@ macro_rules! iq1_gate_up_row {
             #[inline]
             #[target_feature(enable = "avx2,fma")]
             fn dot(w: Decoded, q: __m256i, sum8: __m256i, da: __m256, acc: __m256) -> __m256 {
-                let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(w.0), _mm256_sign_epi8(q, w.0));
+                let pairs = if $biased {
+                    _mm256_maddubs_epi16(w.0, q)
+                } else {
+                    _mm256_maddubs_epi16(_mm256_abs_epi8(w.0), _mm256_sign_epi8(q, w.0))
+                };
                 let sums =
                     _mm256_add_epi32(_mm256_madd_epi16(pairs, w.1), _mm256_madd_epi16(sum8, w.2));
                 _mm256_fmadd_ps(_mm256_cvtepi32_ps(sums), da, acc)
@@ -628,7 +720,7 @@ macro_rules! iq1_gate_up_row {
             for b in 0..blocks {
                 // SAFETY: as in the IQ2 kernel, with the group sums of the chunk.
                 unsafe {
-                    let (gb, ub) = (gate.add(56 * b), up.add(56 * b));
+                    let (gb, ub) = (gate.add($block_bytes * b), up.add($block_bytes * b));
                     let mut blk_g = [_mm256_setzero_ps(); R];
                     let mut blk_u = [_mm256_setzero_ps(); R];
                     for ib in 0..8 {
@@ -645,8 +737,8 @@ macro_rules! iq1_gate_up_row {
                             blk_u[r] = dot(wu, q, sum8, da, blk_u[r]);
                         }
                     }
-                    let dg = _mm256_set1_ps(iq1_block_scale(gb));
-                    let du = _mm256_set1_ps(iq1_block_scale(ub));
+                    let dg = _mm256_set1_ps($scale(gb));
+                    let du = _mm256_set1_ps($scale(ub));
                     for r in 0..R {
                         acc_g[r] = _mm256_fmadd_ps(blk_g[r], dg, acc_g[r]);
                         acc_u[r] = _mm256_fmadd_ps(blk_u[r], du, acc_u[r]);
@@ -660,8 +752,10 @@ macro_rules! iq1_gate_up_row {
     };
 }
 
-iq1_gate_up_row!(gate_up_row_iq1_m, decode_iq1_m);
-iq1_gate_up_row!(gate_up_row_iq1_m_loads, decode_iq1_m_loads);
+iq1_gate_up_row!(gate_up_row_iq1_m, decode_iq1_m, 56, iq1_block_scale, false);
+iq1_gate_up_row!(gate_up_row_iq1_m_loads, decode_iq1_m_loads, 56, iq1_block_scale, false);
+iq1_gate_up_row!(gate_up_row_iq1_s, decode_iq1_s, 50, iq1_s_block_scale, true);
+iq1_gate_up_row!(gate_up_row_iq1_s_loads, decode_iq1_s_loads, 50, iq1_s_block_scale, true);
 
 /// The 6-bit scale and minimum of group `j` (0..8) of a Q4_K or Q5_K block
 /// from its 12 packed bytes (ggml's `get_scale_min_k4`).
@@ -797,6 +891,7 @@ pub(super) enum GateKind {
     Iq2S,
     Iq2Xxs,
     Iq1M,
+    Iq1S,
     Iq3Xxs,
     Iq4Xs,
     Q4K,
@@ -809,7 +904,7 @@ pub(super) enum GateKind {
 
 impl GateKind {
     /// The kinds with a kernel of their own, in the order of [`GateKind::index`].
-    pub(super) const WRITTEN: [GateKind; 8] = [
+    pub(super) const WRITTEN: [GateKind; 9] = [
         Self::Iq2S,
         Self::Iq2Xxs,
         Self::Iq1M,
@@ -818,6 +913,7 @@ impl GateKind {
         Self::Q4K,
         Self::Q5K,
         Self::Q2_0,
+        Self::Iq1S,
     ];
 
     /// The kind of gate and up matrices of `ty`; `None` for a type that holds
@@ -827,6 +923,7 @@ impl GateKind {
             GgmlType::IQ2_S => Some(Self::Iq2S),
             GgmlType::IQ2_XXS => Some(Self::Iq2Xxs),
             GgmlType::IQ1_M => Some(Self::Iq1M),
+            GgmlType::IQ1_S => Some(Self::Iq1S),
             GgmlType::IQ3_XXS => Some(Self::Iq3Xxs),
             GgmlType::IQ4_XS => Some(Self::Iq4Xs),
             GgmlType::Q4_K => Some(Self::Q4K),
@@ -839,7 +936,7 @@ impl GateKind {
     /// The class of the kind among those a thread measures itself in
     /// (`ThreadSpeed`): its place in [`GateKind::WRITTEN`]. The decoded path
     /// has none of its own and takes the first: what a team compares is how
-    /// its threads differ, which is their cores and not the type.
+    /// its threads differ, which are their cores and not the type.
     pub(super) fn index(self) -> usize {
         match self {
             Self::Iq2S | Self::Other(_) => 0,
@@ -850,12 +947,13 @@ impl GateKind {
             Self::Q4K => 5,
             Self::Q5K => 6,
             Self::Q2_0 => 7,
+            Self::Iq1S => 8,
         }
     }
 
     /// Whether the kernel fetches codebook entries, by a gather or by loads.
     pub(super) fn has_codebook(self) -> bool {
-        matches!(self, Self::Iq2S | Self::Iq2Xxs | Self::Iq1M | Self::Iq3Xxs)
+        matches!(self, Self::Iq2S | Self::Iq2Xxs | Self::Iq1M | Self::Iq1S | Self::Iq3Xxs)
     }
 
     pub(super) fn ty(self) -> GgmlType {
@@ -863,6 +961,7 @@ impl GateKind {
             Self::Iq2S => GgmlType::IQ2_S,
             Self::Iq2Xxs => GgmlType::IQ2_XXS,
             Self::Iq1M => GgmlType::IQ1_M,
+            Self::Iq1S => GgmlType::IQ1_S,
             Self::Iq3Xxs => GgmlType::IQ3_XXS,
             Self::Iq4Xs => GgmlType::IQ4_XS,
             Self::Q4K => GgmlType::Q4_K,
@@ -886,6 +985,10 @@ impl GateKind {
 pub(super) enum DownKind {
     Q2_0,
     Block32(Block32),
+    /// IQ1_S blocks of 256 values (50 bytes).
+    Iq1S,
+    /// IQ2_XXS blocks of 256 values (66 bytes).
+    Iq2Xxs,
     Other(GgmlType),
 }
 
@@ -949,10 +1052,22 @@ impl DownKind {
     pub(super) fn of(ty: GgmlType) -> Option<Self> {
         match ty {
             GgmlType::Q2_0 => Some(Self::Q2_0),
+            GgmlType::IQ1_S => Some(Self::Iq1S),
+            GgmlType::IQ2_XXS => Some(Self::Iq2Xxs),
             ty => match Block32::of(ty) {
                 Some(kind) => Some(Self::Block32(kind)),
                 None => holds_weights(ty).then_some(Self::Other(ty)),
             },
+        }
+    }
+
+    /// The gate type whose per-core gather/loads choice this down kind uses;
+    /// `None` where the down kernel fetches no codebook.
+    pub(super) fn codebook_index(self) -> Option<usize> {
+        match self {
+            Self::Iq1S => Some(GateKind::Iq1S.index()),
+            Self::Iq2Xxs => Some(GateKind::Iq2Xxs.index()),
+            _ => None,
         }
     }
 
@@ -963,6 +1078,8 @@ impl DownKind {
         match self {
             Self::Q2_0 => GgmlType::Q2_0,
             Self::Block32(kind) => kind.ty(),
+            Self::Iq1S => GgmlType::IQ1_S,
+            Self::Iq2Xxs => GgmlType::IQ2_XXS,
             Self::Other(ty) => ty,
         }
     }
@@ -972,7 +1089,7 @@ impl DownKind {
     pub(super) fn order(self) -> Order {
         match self {
             Self::Q2_0 => Order::Planes,
-            Self::Block32(_) | Self::Other(_) => Order::Values,
+            Self::Block32(_) | Self::Iq1S | Self::Iq2Xxs | Self::Other(_) => Order::Values,
         }
     }
 }
@@ -1279,6 +1396,12 @@ pub(super) unsafe fn gate_up_tile(
                             }
                             (GateKind::Iq1M, false) => {
                                 gate_up_row_iq1_m_loads::<$n>(t, g, u, blocks, &batch, &mut out)
+                            }
+                            (GateKind::Iq1S, true) => {
+                                gate_up_row_iq1_s::<$n>(t, g, u, blocks, &batch, &mut out)
+                            }
+                            (GateKind::Iq1S, false) => {
+                                gate_up_row_iq1_s_loads::<$n>(t, g, u, blocks, &batch, &mut out)
                             }
                             (GateKind::Iq3Xxs, true) => {
                                 gate_up_row_iq3_xxs::<$n>(t, g, u, blocks, &batch, &mut out)
@@ -1708,6 +1831,114 @@ fn bytes_dot_vnni(magnitudes: __m256i, q: __m256i) -> __m256i {
 block32_down_row!(down_row_block32_avx2, "avx2,fma,f16c", bytes_dot_avx2);
 block32_down_row!(down_row_block32_vnni, "avx2,fma,f16c,avxvnni", bytes_dot_vnni);
 
+/// Defines the down product of `J` rows of a matrix of IQ1_S or IQ2_XXS
+/// blocks (256 values) for `R` (expert, row) pairs that share the expert, with
+/// hidden values in the order [`Order::Values`]. The hidden codes and their
+/// scales are loaded once a 32-value sub-block for all `J` rows. `$body`
+/// accumulates that sub-block into `blk[j][r]` and is given
+/// `(blk, w, q, da, sum, j, r)`.
+macro_rules! grid_down_row {
+    ($name:ident, $decode:ident, $block_bytes:expr, $scale:ident, |$blk:ident, $w:ident, $q:ident, $da:ident, $sum:ident, $j:ident, $r:ident| $body:block) => {
+        /// The products of `J` rows of the matrix, side by side.
+        ///
+        /// # Safety
+        ///
+        /// Every row must address `blocks` whole blocks, and every hidden the
+        /// arrays of `256 * blocks` values as [`store_hidden`] filled them in
+        /// the order [`Order::Values`].
+        #[inline]
+        #[target_feature(enable = "avx2,fma,f16c,bmi2")]
+        unsafe fn $name<const R: usize, const J: usize>(
+            t: &Tables,
+            rows: [*const u8; J],
+            blocks: usize,
+            hidden: &[Hidden; R],
+            out: &mut [[f32; R]; J],
+        ) {
+            let mut acc = [[_mm256_setzero_ps(); R]; J];
+            for b in 0..blocks {
+                // SAFETY: block b of the rows, and the hidden arrays of its
+                // chunks with their sums and scales, are inside what the
+                // caller vouches for.
+                unsafe {
+                    let mut $blk = [[_mm256_setzero_ps(); R]; J];
+                    for ib in 0..8 {
+                        let chunk = 8 * b + ib;
+                        let mut $q = [_mm256_setzero_si256(); R];
+                        let mut $da = [_mm256_setzero_ps(); R];
+                        let mut $sum = [0i32; R];
+                        for r in 0..R {
+                            let h = &hidden[r];
+                            $q[r] = _mm256_loadu_si256(h.q.add(32 * chunk).cast());
+                            $da[r] = _mm256_set1_ps(*h.scale.add(2 * chunk));
+                            $sum[r] = *h.sum.add(2 * chunk) + *h.sum.add(2 * chunk + 1);
+                        }
+                        for $j in 0..J {
+                            let row = rows[$j].add($block_bytes * b);
+                            let $w = $decode(t, row, ib);
+                            for $r in 0..R {
+                                $body
+                            }
+                        }
+                    }
+                    for j in 0..J {
+                        let dw = _mm256_set1_ps($scale(rows[j].add($block_bytes * b)));
+                        for r in 0..R {
+                            acc[j][r] = _mm256_fmadd_ps($blk[j][r], dw, acc[j][r]);
+                        }
+                    }
+                }
+            }
+            for j in 0..J {
+                for r in 0..R {
+                    out[j][r] = hsum(acc[j][r]);
+                }
+            }
+        }
+    };
+}
+
+grid_down_row!(
+    down_row_iq2_xxs,
+    decode_iq2_xxs,
+    66,
+    iq2_block_scale,
+    |blk, w, q, da, sum, j, r| {
+        blk[j][r] = dot32(w, q[r], da[r], blk[j][r]);
+    }
+);
+grid_down_row!(
+    down_row_iq2_xxs_loads,
+    decode_iq2_xxs_loads,
+    66,
+    iq2_block_scale,
+    |blk, w, q, da, sum, j, r| {
+        blk[j][r] = dot32(w, q[r], da[r], blk[j][r]);
+    }
+);
+grid_down_row!(down_row_iq1_s, decode_iq1_s, 50, iq1_s_block_scale, |blk, w, q, da, sum, j, r| {
+    let pairs = _mm256_maddubs_epi16(w.0, q[r]);
+    let sums = _mm256_madd_epi16(pairs, w.1);
+    let delta_scale = i32::from(_mm_cvtsi128_si32(_mm256_castsi256_si128(w.2)) as i16);
+    let delta = _mm256_setr_epi32(delta_scale * sum[r], 0, 0, 0, 0, 0, 0, 0);
+    let sums = _mm256_add_epi32(sums, delta);
+    blk[j][r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sums), da[r], blk[j][r]);
+});
+grid_down_row!(
+    down_row_iq1_s_loads,
+    decode_iq1_s_loads,
+    50,
+    iq1_s_block_scale,
+    |blk, w, q, da, sum, j, r| {
+        let pairs = _mm256_maddubs_epi16(w.0, q[r]);
+        let sums = _mm256_madd_epi16(pairs, w.1);
+        let delta_scale = i32::from(_mm_cvtsi128_si32(_mm256_castsi256_si128(w.2)) as i16);
+        let delta = _mm256_setr_epi32(delta_scale * sum[r], 0, 0, 0, 0, 0, 0, 0);
+        let sums = _mm256_add_epi32(sums, delta);
+        blk[j][r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sums), da[r], blk[j][r]);
+    }
+);
+
 /// One expert of a down task: its matrix and the pairs of the rows that use
 /// it, with each row's index in the step and its weight for the expert.
 #[derive(Clone, Copy, Debug)]
@@ -1724,16 +1955,18 @@ pub(super) struct DownExpert<'a> {
 ///
 /// # Safety
 ///
-/// The CPU must have AVX2, FMA and F16C, and AVX-VNNI if `vnni`. Every
-/// `down` must address `n_out` rows of `n_ff` values of `kind`'s type with
-/// `first + count <= n_out`; an expert's `hidden`, `row` and `weight` are as long as
-/// each other (1 to 8), the hiddens complete for `n_ff` values; `out` must
-/// address `(n_rows - 1) * stride + count` values (`stride >= count`) of which
-/// nobody else writes these, and every `row` be below `n_rows`.
+/// The CPU must have AVX2, FMA, F16C and BMI2, and AVX-VNNI if `vnni`.
+/// Every `down` must address `n_out` rows of `n_ff` values of `kind`'s type
+/// with `first + count <= n_out`; an expert's `hidden`, `row` and `weight` are
+/// as long as each other (1 to 8), the hiddens complete for `n_ff` values;
+/// `out` must address `(n_rows - 1) * stride + count` values (`stride >=
+/// count`) of which nobody else writes these, and every `row` be below
+/// `n_rows`.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn down_rows(
     t: &Tables,
     vnni: bool,
+    gather: bool,
     kind: DownKind,
     experts: &[DownExpert<'_>],
     n_ff: usize,
@@ -1750,8 +1983,10 @@ pub(super) unsafe fn down_rows(
             DownKind::Other(ty) => {
                 down_rows_decoded(true, ty, experts, n_ff, n_rows, first, count, out, stride)
             }
-            _ if vnni => down_rows_vnni(t, kind, experts, n_ff, n_rows, first, count, out, stride),
-            _ => down_rows_avx2(t, kind, experts, n_ff, n_rows, first, count, out, stride),
+            _ if vnni => {
+                down_rows_vnni(t, gather, kind, experts, n_ff, n_rows, first, count, out, stride)
+            }
+            _ => down_rows_avx2(t, gather, kind, experts, n_ff, n_rows, first, count, out, stride),
         }
     }
 }
@@ -1771,6 +2006,7 @@ macro_rules! down_rows_in {
         #[target_feature(enable = $features)]
         unsafe fn $name(
             t: &Tables,
+            gather: bool,
             kind: DownKind,
             experts: &[DownExpert<'_>],
             n_ff: usize,
@@ -1785,6 +2021,8 @@ macro_rules! down_rows_in {
                 DownKind::Block32(kind) => {
                     (n_ff / 32, n_ff / 32 * kind.ty().block_bytes() as usize)
                 }
+                DownKind::Iq1S => (n_ff / 256, n_ff / 256 * 50),
+                DownKind::Iq2Xxs => (n_ff / 256, n_ff / 256 * 66),
                 // The decoded path is the caller's.
                 DownKind::Other(_) => return,
             };
@@ -1836,6 +2074,28 @@ macro_rules! down_rows_in {
                                         DownKind::Block32(Block32::Iq4Nl) => {
                                             block32!(Block32::Iq4Nl)
                                         }
+                                        DownKind::Iq1S => {
+                                            if gather {
+                                                down_row_iq1_s::<$n, $j>(
+                                                    t, rows, blocks, &batch, &mut dots,
+                                                );
+                                            } else {
+                                                down_row_iq1_s_loads::<$n, $j>(
+                                                    t, rows, blocks, &batch, &mut dots,
+                                                );
+                                            }
+                                        }
+                                        DownKind::Iq2Xxs => {
+                                            if gather {
+                                                down_row_iq2_xxs::<$n, $j>(
+                                                    t, rows, blocks, &batch, &mut dots,
+                                                );
+                                            } else {
+                                                down_row_iq2_xxs_loads::<$n, $j>(
+                                                    t, rows, blocks, &batch, &mut dots,
+                                                );
+                                            }
+                                        }
                                         DownKind::Other(_) => {}
                                     }
                                 }
@@ -1878,8 +2138,13 @@ macro_rules! down_rows_in {
     };
 }
 
-down_rows_in!(down_rows_avx2, "avx2,fma,f16c", down_row_q2_0_avx2, down_row_block32_avx2);
-down_rows_in!(down_rows_vnni, "avx2,fma,f16c,avxvnni", down_row_q2_0_vnni, down_row_block32_vnni);
+down_rows_in!(down_rows_avx2, "avx2,fma,f16c,bmi2", down_row_q2_0_avx2, down_row_block32_avx2);
+down_rows_in!(
+    down_rows_vnni,
+    "avx2,fma,f16c,bmi2,avxvnni",
+    down_row_q2_0_vnni,
+    down_row_block32_vnni
+);
 
 #[cfg(test)]
 mod tests {
@@ -2030,6 +2295,7 @@ mod tests {
             GgmlType::Q2_0,
             GgmlType::IQ2_S,
             GgmlType::IQ2_XXS,
+            GgmlType::IQ1_S,
         ];
         let downs = [
             GgmlType::Q5_0,
@@ -2088,6 +2354,39 @@ mod tests {
         }
     }
 
+    /// IQ1_S and IQ2_XXS as gate and up and as down, in both the gather
+    /// and the loads forms and with and without AVX-VNNI, agree with the
+    /// reference.
+    #[test]
+    fn iq1_s_and_iq2_xxs_blocks_agree_with_the_reference() {
+        use super::super::Decode;
+        let detected = Features::detect();
+        let mut forms = vec![
+            detected.without_vnni().with_decode(Decode::Gather),
+            detected.without_vnni().with_decode(Decode::Loads),
+        ];
+        if detected.vnni {
+            forms.push(detected.with_decode(Decode::Gather));
+            forms.push(detected.with_decode(Decode::Loads));
+        }
+        for features in forms {
+            for (gate_ty, down_ty) in [
+                (GgmlType::IQ1_S, GgmlType::IQ1_S),
+                (GgmlType::IQ1_S, GgmlType::IQ2_XXS),
+                (GgmlType::IQ2_XXS, GgmlType::IQ1_S),
+                (GgmlType::IQ2_XXS, GgmlType::IQ2_XXS),
+            ] {
+                for n_rows in [1, 3, 8] {
+                    let error = check_at(gate_ty, down_ty, 512, 512, n_rows, features);
+                    assert!(
+                        error.is_finite() && error < 2e-3,
+                        "{gate_ty} and {down_ty}, {n_rows} rows, {features:?}: {error:e}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A written kernel and the decoded path compute the same products: an expert of each
     /// pair of types the written kernels take, through both, agrees to rounding.
     #[test]
@@ -2100,6 +2399,10 @@ mod tests {
             (GgmlType::Q5_K, GgmlType::Q4_0),
             (GgmlType::Q2_0, GgmlType::Q2_0),
             (GgmlType::IQ2_S, GgmlType::Q8_0),
+            (GgmlType::IQ1_S, GgmlType::IQ1_S),
+            (GgmlType::IQ1_S, GgmlType::IQ2_XXS),
+            (GgmlType::IQ2_XXS, GgmlType::IQ1_S),
+            (GgmlType::IQ2_XXS, GgmlType::IQ2_XXS),
         ] {
             let written = sums_of(gate_ty, down_ty, features, false);
             let decoded = sums_of(gate_ty, down_ty, features, true);
@@ -2125,6 +2428,10 @@ mod tests {
             (GgmlType::IQ3_XXS, GgmlType::Q5_0),
             (GgmlType::IQ2_S, GgmlType::Q2_0),
             (GgmlType::IQ1_M, GgmlType::IQ4_NL),
+            (GgmlType::IQ1_S, GgmlType::IQ1_S),
+            (GgmlType::IQ1_S, GgmlType::IQ2_XXS),
+            (GgmlType::IQ2_XXS, GgmlType::IQ1_S),
+            (GgmlType::IQ2_XXS, GgmlType::IQ2_XXS),
             (GgmlType::Q4_K, GgmlType::Q8_0),
             (GgmlType::Q6_K, GgmlType::Q5_1),
         ] {
