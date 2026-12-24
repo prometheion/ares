@@ -42,6 +42,14 @@
 //!    `4 kk + i`; `HB = 2`: as `LB = 2`.
 //! 3. **Headers**: what the scales are made of, see [`Header`].
 //!
+//! # The lanes of AMD's cards through HIP
+//!
+//! The kernels `ares-cuda` builds for AMD multiply a tile as the 16 columns of the cards' matrix
+//! cores (`kernels/hip/products.cuh`). There lane `l` holds of weight row `l % 16` the values
+//! `8 (l / 16)` to `8 (l / 16) + 7` of a slab, in four pairs `i`: the values `2 i` and `2 i + 1`
+//! of the eight. Pair `i` lies where `a_i` does above ([`Lanes::Rows`]); the sections, their
+//! sizes and the headers are the same.
+//!
 //! So the word of lane `l` of step `s` of tile `m` in a plane of `B` bits starts
 //! at word `((m * steps + s) * 32 + l) * B` of the plane, and the planes are
 //! `tiles * steps * 32 * B` words long. All sections are whole multiples of 16
@@ -186,6 +194,25 @@ fn plane_shift(bits: usize, kk: usize, i: usize) -> usize {
     }
 }
 
+/// Which values of a tile a lane finds in its words of the planes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lanes {
+    /// Those of its registers of an `mma.m16n8k16` A fragment: NVIDIA's cards and Vulkan.
+    Fragments,
+    /// Those of one weight row: AMD's cards through HIP.
+    Rows,
+}
+
+impl Lanes {
+    /// The row within the tile and the first value within the slab of 16 of pair `i` of `lane`.
+    fn pair(self, lane: usize, i: usize) -> (usize, usize) {
+        match self {
+            Self::Fragments => (lane / 4 + 8 * (i & 1), 2 * (lane % 4) + 8 * (i >> 1)),
+            Self::Rows => (lane % 16, 8 * (lane / 16) + 2 * i),
+        }
+    }
+}
+
 /// Why [`rearrange`] refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LayoutError {
@@ -196,8 +223,21 @@ pub enum LayoutError {
 }
 
 /// Rearranges the matrix `file` (`rows` rows of `cols` values of `ty` as in the
-/// model file) into its device layout in `out` ([`rearranged_bytes`] bytes).
+/// model file) into its device layout in `out` ([`rearranged_bytes`] bytes), with the
+/// lanes of NVIDIA's cards and of Vulkan.
 pub fn rearrange(
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    file: &[u8],
+    out: &mut [u8],
+) -> Result<(), LayoutError> {
+    rearrange_for(Lanes::Fragments, ty, rows, cols, file, out)
+}
+
+/// [`rearrange`] for the given `lanes`.
+pub fn rearrange_for(
+    lanes: Lanes,
     ty: GgmlType,
     rows: usize,
     cols: usize,
@@ -239,16 +279,16 @@ pub fn rearrange(
         for unit in 0..tiles * steps * 32 * bits {
             let (word, lane) = (unit % bits, (unit / bits) % 32);
             let (step, tile) = ((unit / bits / 32) % steps, unit / bits / 32 / steps);
-            let (g, t) = (lane / 4, lane % 4);
             let mut out = 0u32;
             for kk in 0..4 {
                 for i in 0..4 {
-                    let row = tile * 16 + g + 8 * (i & 1);
+                    let (row, value) = lanes.pair(lane, i);
+                    let row = tile * 16 + row;
                     if plane_word(bits, kk, i) != word {
                         continue;
                     }
                     for e in 0..2 {
-                        let k = step * 64 + kk * 16 + 2 * t + 8 * (i >> 1) + e;
+                        let k = step * 64 + kk * 16 + value + e;
                         let Some(b) = block(row, k / block_values) else { continue };
                         let code = (spec.code)(b, k % block_values);
                         let field = if high {
@@ -354,6 +394,7 @@ mod tests {
 
     /// The code of value `k` of `row`, read back from the planes of a layout.
     fn code_in_layout(
+        lanes: Lanes,
         spec: &Spec,
         layout: &[u8],
         rows: usize,
@@ -364,10 +405,15 @@ mod tests {
         let (tiles, steps) = (rows.div_ceil(16), cols / 64);
         let (tile, r) = (row / 16, row % 16);
         let (step, kk, v) = (k / 64, (k % 64) / 16, k % 16);
-        // Register a_i holds row g + 8 (i & 1), values 2t + 8 (i >> 1) and the next.
-        let (g, i, t, e) = (r % 8, r / 8 + 2 * (v / 8), (v % 8) / 2, v % 2);
+        let (lane, i, e) = match lanes {
+            // Register a_i of lane 4g + t holds row g + 8 (i & 1), values 2t + 8 (i >> 1) and the
+            // next.
+            Lanes::Fragments => (4 * (r % 8) + (v % 8) / 2, r / 8 + 2 * (v / 8), v % 2),
+            // Lane r + 16 h holds row r, the values 8 h + 2 i and the next.
+            Lanes::Rows => (r + 16 * (v / 8), (v % 8) / 2, v % 2),
+        };
         let word = |at: usize| u32::from_le_bytes(layout[4 * at..4 * at + 4].try_into().unwrap());
-        let unit = (tile * steps + step) * 32 + 4 * g + t;
+        let unit = (tile * steps + step) * 32 + lane;
         let field = |base: usize, bits: usize| {
             if bits == 0 {
                 return 0;
@@ -406,6 +452,8 @@ mod tests {
                 let file = random(rows * row_bytes, 0x9e3779b97f4a7c15 ^ (rows * cols) as u64);
                 let mut layout = vec![0xAAu8; rearranged_bytes(ty, rows, cols).unwrap()];
                 rearrange(ty, rows, cols, &file, &mut layout).unwrap();
+                let mut by_rows = vec![0x55u8; layout.len()];
+                rearrange_for(Lanes::Rows, ty, rows, cols, &file, &mut by_rows).unwrap();
                 for row in 0..rows.next_multiple_of(16) {
                     for k in 0..cols {
                         let want = if row < rows {
@@ -414,10 +462,20 @@ mod tests {
                         } else {
                             0
                         };
-                        let have = code_in_layout(&spec, &layout, rows, cols, row, k);
-                        assert_eq!(have, want, "{ty} {rows} x {cols}: row {row}, value {k}");
+                        for (lanes, bytes) in [(Lanes::Fragments, &layout), (Lanes::Rows, &by_rows)]
+                        {
+                            let have = code_in_layout(lanes, &spec, bytes, rows, cols, row, k);
+                            assert_eq!(
+                                have, want,
+                                "{ty} {rows} x {cols}, {lanes:?}: row {row}, value {k}"
+                            );
+                        }
                     }
                 }
+                // The lanes concern the planes alone.
+                let planes =
+                    rows.div_ceil(16) * cols / 64 * 32 * (spec.low_bits + spec.high_bits) * 4;
+                assert_eq!(layout[planes..], by_rows[planes..], "{ty} {rows} x {cols}: headers");
             }
         }
     }
