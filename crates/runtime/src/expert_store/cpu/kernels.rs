@@ -1080,6 +1080,7 @@ pub(super) unsafe fn gate_up_tile_decoded(
     rows: &[RowIn],
     hidden: &[Hidden],
     order: Order,
+    clamp: f32,
 ) {
     // The activations the device kernels multiply: code times the scale of its 32.
     let mut x = vec![0.0f32; rows.len() * n_in];
@@ -1104,7 +1105,7 @@ pub(super) unsafe fn gate_up_tile_decoded(
             for (r, x) in x.chunks_exact(n_in).enumerate() {
                 let g = dot(vector, wg.as_ptr(), x.as_ptr(), n_in);
                 let u = dot(vector, wu.as_ptr(), x.as_ptr(), n_in);
-                h[r][v] = silu(g) * u;
+                h[r][v] = swiglu(g, u, clamp);
             }
         }
     }
@@ -1183,6 +1184,24 @@ fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+/// `silu(gate) * up` with the DeepSeek-V4.1 SwiGLU clamp: when `clamp > 0`
+/// the gate is capped above and the up value is clamped to both sides.
+#[inline]
+fn swiglu(g: f32, u: f32, clamp: f32) -> f32 {
+    let (mut gate, mut up) = (g, u);
+    if clamp > 0.0 {
+        if gate > clamp {
+            gate = clamp;
+        }
+        if up > clamp {
+            up = clamp;
+        } else if up < -clamp {
+            up = -clamp;
+        }
+    }
+    silu(gate) * up
+}
+
 /// Hidden values `32 tile ..` of one expert for the rows that use it:
 /// `silu(gate x) * (up x)`, quantized per row to int8 with one scale and
 /// stored for the down product ([`store_hidden`]).
@@ -1210,16 +1229,19 @@ pub(super) unsafe fn gate_up_tile(
     rows: &[RowIn],
     hidden: &[Hidden],
     order: Order,
+    clamp: f32,
 ) {
     if let GateKind::Other(ty) = kind {
         // SAFETY: the caller's guarantees are the function's.
         return unsafe {
-            gate_up_tile_decoded(true, ty, gate, up, n_in, tile, rows, hidden, order)
+            gate_up_tile_decoded(true, ty, gate, up, n_in, tile, rows, hidden, order, clamp)
         };
     }
     if kind == GateKind::Q2_0 {
         // SAFETY: the caller's guarantees are the function's.
-        return unsafe { gate_up_tile_q2_0(vnni, gate, up, n_in, tile, rows, hidden, order) };
+        return unsafe {
+            gate_up_tile_q2_0(vnni, gate, up, n_in, tile, rows, hidden, order, clamp)
+        };
     }
     let blocks = n_in / 256;
     let row_bytes = blocks * kind.block_bytes();
@@ -1280,7 +1302,7 @@ pub(super) unsafe fn gate_up_tile(
                         }
                     }
                     for (r, [gate, up]) in out.into_iter().enumerate() {
-                        h[at + r][v] = silu(gate) * up;
+                        h[at + r][v] = swiglu(gate, up, clamp);
                     }
                 }};
             }
@@ -1317,6 +1339,7 @@ unsafe fn gate_up_tile_q2_0(
     rows: &[RowIn],
     hidden: &[Hidden],
     order: Order,
+    clamp: f32,
 ) {
     let blocks = n_in / 64;
     let row_bytes = blocks * 18;
@@ -1345,7 +1368,7 @@ unsafe fn gate_up_tile_q2_0(
                         }
                     }
                     for r in 0..$n {
-                        h[at + r][v] = silu(dg[r]) * du[r];
+                        h[at + r][v] = swiglu(dg[r], du[r], clamp);
                     }
                 }};
             }

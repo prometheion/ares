@@ -235,6 +235,7 @@ pub(crate) fn thread_speed(vector: bool) -> ThreadSpeed {
                         &[row],
                         &[hidden],
                         Order::Values,
+                        f32::INFINITY,
                     );
                 }
                 if round >= 3 {
@@ -328,6 +329,7 @@ pub struct LayerJob {
     n_ff: usize,
     n_out: usize,
     n_rows: usize,
+    clamp: f32,
     experts: Vec<JobExpert>,
     q: Vec<i8>,
     ds: Vec<u8>,
@@ -401,6 +403,25 @@ impl LayerJob {
         act: &[u8],
         experts: &[CpuExpert],
     ) -> Result<Self, CpuError> {
+        // SAFETY: the caller's guarantee.
+        unsafe { Self::new_clamped(features, shape, n_rows, act, experts, f32::INFINITY) }
+    }
+
+    /// [`LayerJob::new`] with the DeepSeek SwiGLU clamp `clamp`: when
+    /// `clamp > 0` the gate is capped above and the up value is clamped to
+    /// both sides before `silu(gate) * up`; `f32::INFINITY` clamps nothing.
+    ///
+    /// # Safety
+    ///
+    /// As [`LayerJob::new`].
+    pub unsafe fn new_clamped(
+        features: Features,
+        shape: &ExpertShape,
+        n_rows: usize,
+        act: &[u8],
+        experts: &[CpuExpert],
+        clamp: f32,
+    ) -> Result<Self, CpuError> {
         let (kind, down, q, ds, sum8, planes) = Self::inputs(features, shape, n_rows, act, true)?;
         let mut list = Vec::with_capacity(experts.len());
         for expert in experts {
@@ -422,7 +443,9 @@ impl LayerJob {
             });
         }
         // SAFETY: the caller's guarantee.
-        unsafe { Self::build(kind, down, features, shape, n_rows, q, ds, sum8, planes, list) }
+        unsafe {
+            Self::build(kind, down, features, shape, n_rows, clamp, q, ds, sum8, planes, list)
+        }
     }
 
     /// A job for `experts` of a layer of `shape` and the `n_rows` rows whose activations are
@@ -440,6 +463,24 @@ impl LayerJob {
         n_rows: usize,
         act: &[u8],
         experts: &[RowsExpert],
+    ) -> Result<Self, CpuError> {
+        // SAFETY: the caller's guarantee.
+        unsafe { Self::with_rows_clamped(features, shape, n_rows, act, experts, f32::INFINITY) }
+    }
+
+    /// [`LayerJob::with_rows`] with the DeepSeek SwiGLU clamp `clamp`; see
+    /// [`LayerJob::new_clamped`].
+    ///
+    /// # Safety
+    ///
+    /// As [`LayerJob::with_rows`].
+    pub unsafe fn with_rows_clamped(
+        features: Features,
+        shape: &ExpertShape,
+        n_rows: usize,
+        act: &[u8],
+        experts: &[RowsExpert],
+        clamp: f32,
     ) -> Result<Self, CpuError> {
         let (kind, down, q, ds, sum8, planes) = Self::inputs(features, shape, n_rows, act, false)?;
         let mut list = Vec::with_capacity(experts.len());
@@ -464,7 +505,9 @@ impl LayerJob {
             });
         }
         // SAFETY: the caller's guarantee.
-        unsafe { Self::build(kind, down, features, shape, n_rows, q, ds, sum8, planes, list) }
+        unsafe {
+            Self::build(kind, down, features, shape, n_rows, clamp, q, ds, sum8, planes, list)
+        }
     }
 
     /// What a job reads of `act`, the activations of `n_rows` rows: the kinds of its
@@ -527,6 +570,7 @@ impl LayerJob {
         features: Features,
         shape: &ExpertShape,
         n_rows: usize,
+        clamp: f32,
         q: Vec<i8>,
         ds: Vec<u8>,
         sum8: Vec<Lanes16>,
@@ -585,6 +629,7 @@ impl LayerJob {
             n_ff,
             n_out: n_in,
             n_rows,
+            clamp,
             experts: list,
             q,
             ds,
@@ -699,6 +744,7 @@ impl LayerJob {
                         &rows[..n],
                         &hidden[..n],
                         order,
+                        self.clamp,
                     ),
                     kind => kernels::gate_up_tile(
                         tables,
@@ -712,6 +758,7 @@ impl LayerJob {
                         &rows[..n],
                         &hidden[..n],
                         order,
+                        self.clamp,
                     ),
                 }
             }
@@ -1024,6 +1071,67 @@ mod tests {
                 check(ty, 256, 128, rows, features.without_vnni().with_decode(Decode::Loads));
                 check(ty, 256, 128, rows, features.with_decode(Decode::Gather));
             }
+        }
+    }
+
+    #[test]
+    fn the_swiglu_clamp_agrees_with_the_reference() {
+        let features = Features::detect();
+        let (n_in, n_ff, clamp) = (512usize, 192usize, 0.005f32);
+        for (gate_ty, down_ty) in [
+            (GgmlType::IQ2_S, GgmlType::Q2_0),
+            (GgmlType::IQ1_M, GgmlType::Q2_0),
+            (GgmlType::IQ4_XS, GgmlType::Q2_0),
+            (GgmlType::Q4_K, GgmlType::Q2_0),
+            (GgmlType::F32, GgmlType::F32),
+        ] {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (gate_ty as u64) << 8 ^ down_ty as u64);
+            let shape = ExpertShape {
+                n_embd: n_in as u32,
+                n_ff: n_ff as u32,
+                n_experts: 16,
+                top_k: 2,
+                gate_ty,
+                down_ty,
+            };
+            let m = [
+                random_matrix(&mut rng, gate_ty, n_ff * n_in),
+                random_matrix(&mut rng, gate_ty, n_ff * n_in),
+                random_matrix(&mut rng, down_ty, n_in * n_ff),
+            ];
+            let x: Vec<f32> = (0..n_in).map(|_| 4.0 * (rng.unit() - 0.5)).collect();
+            let act = quantize_activations(&x, n_in);
+            let expert = CpuExpert {
+                gate: m[0].as_ptr(),
+                up: m[1].as_ptr(),
+                down: m[2].as_ptr(),
+                rows: 1,
+                weight: [0.7; MAX_ROWS],
+            };
+            // SAFETY: the matrices are whole and outlive the job.
+            let job = unsafe { LayerJob::new_clamped(features, &shape, 1, &act, &[expert], clamp) }
+                .expect("a job");
+            job.work();
+            let got = job.sums().expect("the job has run");
+            let xq = dequantized_act(&act, n_in, 1);
+            let want = reference_clamped(
+                &decoded(gate_ty, &m[0]),
+                &decoded(gate_ty, &m[1]),
+                &decoded(down_ty, &m[2]),
+                &xq,
+                n_ff,
+                true,
+                clamp,
+            );
+            let (mut err, mut norm) = (0.0f64, 0.0f64);
+            let g: Vec<f64> = got.iter().map(|v| f64::from(*v)).collect();
+            let w: Vec<f64> = want.iter().map(|v| 0.7 * v).collect();
+            for (a, b) in g.iter().zip(&w) {
+                err += (a - b) * (a - b);
+                norm += b * b;
+            }
+            let error = (err / norm).sqrt();
+            assert!(error.is_finite() && error < 2e-3, "{gate_ty} and {down_ty}: {error:e}");
         }
     }
 
