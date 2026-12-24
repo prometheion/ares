@@ -27,7 +27,7 @@
 //! - Every epsilon of the architecture decides something. An epsilon shows only
 //!   where the square it is added to is about as small, so one place is faint
 //!   for each: the embeddings have the published file's scale ([`EMBEDDING`]) and
-//!   layer 0 reads them with its small weights ([`FAINT_READ`]); and [`Faint`]
+//!   layer 0 reads them with its small weights, 0.05 a stream; and [`Faint`]
 //!   names the layers of the others.
 
 use std::path::Path;
