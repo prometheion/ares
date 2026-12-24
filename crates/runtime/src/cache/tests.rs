@@ -1561,6 +1561,24 @@ fn the_saves_of_a_step_whose_room_was_taken_are_given_up_before_it_runs() {
 }
 
 #[test]
+fn a_place_whose_room_goes_after_the_look_is_not_locked_and_the_next_look_gives_the_save_up() {
+    // Flash-Next at `--ram 8G`, 2026-12-24: the tier of experts grew into the room between the
+    // look and the step's hand-over, whose lock of the place failed the engine.
+    let mut f = Following::with("fit-race", false, 4 * STATE);
+    let _places = f.ram.place_chunks(None, STATE, 64, STATE as usize);
+    let hashes = f.hashes.clone();
+    assert!(f.cache.save(0, hashes[2], Owner(1), false).taken);
+    let mut inner = Vec::new();
+    assert_eq!(f.cache.fit_saves(&mut inner), 0, "room enough");
+    assert_eq!(f.cache.places_short(), None);
+    f.ram.require(f.ram.unbooked()).unwrap();
+    assert!(!f.cache.hold_saves(), "the room has gone");
+    assert_eq!(f.cache.fit_saves(&mut inner), 1, "the next look gives the save up");
+    assert_eq!(f.cache.places_short(), None);
+    assert!(f.cache.hold_saves());
+}
+
+#[test]
 fn a_save_that_a_restore_of_the_step_reads_names_the_restore_when_its_place_has_no_room() {
     // 2026-12-16, the 35B at `--ram 10G`: a 64K follow-up resumed from the state its
     // conversation's last turn saved with the same record, into a place whose memory was not

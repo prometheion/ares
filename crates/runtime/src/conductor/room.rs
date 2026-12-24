@@ -13,6 +13,10 @@ use ares_state::PageId;
 
 use super::*;
 
+/// How often the room for the step's places is looked for when somebody takes it before they are
+/// locked. After that the hand-over says what the memory lacks.
+const LOOKS: u32 = 8;
+
 impl Conductor {
     /// Makes room for the K and V beyond VRAM of the pages in use once the
     /// planned step (`self.parts`) has run, before its record is written. A
@@ -34,12 +38,24 @@ impl Conductor {
     /// ends while the others go on. Until 2026-12-16 the step's lock of the place failed the
     /// engine instead, and the model was taken down (the 35B at `--ram 10G`, a 64K follow-up:
     /// "the checkpoint places of the step: ... no room for 63.1 MiB more of checkpoints").
+    ///
+    /// The places are locked here, right after the look: the tier of experts and the machine's
+    /// watcher change the books meanwhile. Until 2026-12-24 the step's hand-over locked them, and
+    /// when the room had gone in between the engine failed and the model was taken down
+    /// (Flash-Next at `--ram 8G` with `--cache`).
     fn make_places_room(&mut self) -> Result<(), String> {
         let mut past = false;
+        let mut looks = LOOKS;
         loop {
             let Some(cache) = &mut self.cache else { return Ok(()) };
             self.stats.counters.checkpoints_dropped += u64::from(cache.fit_saves(&mut self.inner));
-            let Some((short, slot)) = cache.places_short() else { return Ok(()) };
+            let Some((short, slot)) = cache.places_short() else {
+                looks -= 1;
+                if cache.hold_saves() || looks == 0 {
+                    return Ok(());
+                }
+                continue;
+            };
             if !past {
                 past = true;
                 self.model.make_room_for_places(short).map_err(|e| e.to_string())?;

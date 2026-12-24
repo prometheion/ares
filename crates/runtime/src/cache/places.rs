@@ -251,6 +251,14 @@ impl Cache {
         dropped
     }
 
+    /// Locks the memory of the places the next record saves into, which [`Cache::fit_saves`] found
+    /// room for. `false` when the limit has none after all: the tier of experts and the machine's
+    /// watcher change the books beside the conductor.
+    pub(crate) fn hold_saves(&self) -> bool {
+        let books = self.books.as_ref();
+        books.is_none_or(|books| books.hold_places(&self.pending_places()).is_ok())
+    }
+
     /// What the saves of the next record still lack of the room their places lock once
     /// [`Cache::fit_saves`] has given up all it may, and the slot whose restore reads the place
     /// of such a save. Those saves stay: a follow-up turn resumes from the state its
