@@ -91,7 +91,7 @@ static __device__ ARES_HIP_INLINE void attn_body(
 
     const AttnItem it = items[blockIdx.x];
     const AttnGeo g = attn_geo(cfg);
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int tid = threadIdx.x, warp = ARES_WARP_UNIFORM(tid >> 5), lane = tid & 31;
     const bool mma_warp = warp < W;
     const int mt = warp % MT, cg = warp / MT;
     const int gq = lane >> 2, tq = lane & 3;
@@ -291,12 +291,14 @@ static __device__ ARES_HIP_INLINE void attn_body(
 
         const uint32_t* m = meta + (c % 3) * CHUNK * 3;
         const uint32_t* el = elist + (c % 3) * (ME + 1);
-        const int nent = (int)el[ME];
+        const int nent = ARES_WARP_UNIFORM((int)el[ME]);
 
         // decode the chunk to f16 tiles
 #if ARES_HIP
-        attn_decode_any<D, NT, CHUNK, false>(kf, raw + (size_t)((c & 1) * 2) * rawcap, rbk, m, nc, Kt, QS, tid);
-        attn_decode_any<D, NT, CHUNK, true>(vf, raw + (size_t)((c & 1) * 2 + 1) * rawcap, rbv, m, nc, Vt, 0, tid);
+        attn_decode_any<D, NT, CHUNK, false>(kf, raw + (size_t)((c & 1) * 2) * rawcap, rbk, m, nc, Kt, QS,
+                                             ares_tile_anew(tid));
+        attn_decode_any<D, NT, CHUNK, true>(vf, raw + (size_t)((c & 1) * 2 + 1) * rawcap, rbv, m, nc, Vt, 0,
+                                            ares_tile_anew(tid));
 #else
         decode_side_any<D, NT, CHUNK>(kf, raw + (size_t)((c & 1) * 2) * rawcap, rbk, m, nc, Kt, QS, tid);
         decode_side_any<D, NT, CHUNK>(vf, raw + (size_t)((c & 1) * 2 + 1) * rawcap, rbv, m, nc, Vt, QS, tid);
@@ -348,9 +350,12 @@ static __device__ ARES_HIP_INLINE void attn_body(
 #pragma unroll
             for (int ks = 0; ks < D / 16; ++ks) {
                 const uint32_t col = (uint32_t)ks * 32;
+                const AresTileB query = ares_tile_column_at([&](int piece) ARES_HIP_INLINE -> uint32_t {
+                    return qat + (uint32_t)piece * 16 + col;
+                });
                 ares_tile_mma(s, [&](int row, int piece) ARES_HIP_INLINE -> uint32_t {
-                    return kat + (uint32_t)row * (QS * 2) + col + (uint32_t)piece * 16;
-                }, ares_tile_column_at(qat + col, qat + col + 16));
+                    return kat + (uint32_t)row * (QS * 2) + (uint32_t)piece * 16 + col;
+                }, query);
                 ares_tile_fence(s);
             }
             // the mean term, the mask, the online softmax over the 16 cells
@@ -386,11 +391,12 @@ static __device__ ARES_HIP_INLINE void attn_body(
             // the mean of the V tile(s): the weights of an entry's cells are gathered, and its mean
             // is added when another entry begins (entries follow each other with the cells)
             if (v_mean) {
-                const int e_last = (int)m[(cb + 15) * 3 + 2];
-                for (int e = (int)m[cb * 3 + 2]; e <= e_last; ++e) {
-                    if (el[e] != v_open) {
+                const int e_last = ares_hip_uniform((int)m[(cb + 15) * 3 + 2]);
+                for (int e = ares_hip_uniform((int)m[cb * 3 + 2]); e <= e_last; ++e) {
+                    const uint32_t entry = ares_hip_uniform(el[e]);
+                    if (entry != v_open) {
                         v_mean_flush();
-                        v_open = el[e];
+                        v_open = entry;
                     }
 #pragma unroll
                     for (int i = 0; i < 8; ++i) wv += e_of[i] == e ? s[i] : 0.0f;
@@ -400,7 +406,7 @@ static __device__ ARES_HIP_INLINE void attn_body(
 #pragma unroll
             for (int dt = 0; dt < D / 16; ++dt) {
                 ares_tile_mma(ot[dt], [&](int row, int piece) ARES_HIP_INLINE -> uint32_t {
-                    return vat + (uint32_t)(dt * 16 + row) * 32 + (uint32_t)piece * 16;
+                    return vat + (uint32_t)row * 32 + (uint32_t)piece * 16 + (uint32_t)dt * 512;
                 }, weights);
                 ares_tile_fence(ot[dt]);
             }

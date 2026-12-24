@@ -75,12 +75,21 @@ ARES_TILE_FN void ares_tile_fence(T& v) {
     asm volatile("" : "+v"(v) : : "memory");
 }
 
-// The lane's column of B from shared memory: K 0-7 lie at `at0`, K 8-15 at `at1`.
-ARES_TILE_FN AresTileB ares_tile_column_at(uint32_t at0, uint32_t at1) {
+// `v`, computed anew from here on: what an address is made of, so that a loop does not carry every
+// address it takes in some branch.
+template <class T>
+ARES_TILE_FN T ares_tile_anew(T v) {
+    asm volatile("" : "+v"(v));
+    return v;
+}
+
+// The lane's column of B from shared memory: K 8 piece .. 8 piece + 7 lie at `at(piece)`.
+template <class At>
+ARES_TILE_FN AresTileB ares_tile_column_at(const At& at) {
 #if ARES_HIP_TILES == 12
-    return ares_tile_load8(ares_tile_half() ? at1 : at0);
+    return ares_tile_load8(at(ares_tile_half()));
 #else
-    return ares_tile_load16(at0, at1);
+    return ares_tile_load16(at(0), at(1));
 #endif
 }
 

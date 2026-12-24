@@ -79,7 +79,7 @@ static __device__ ARES_HIP_INLINE void attn_prompt_tiles(
 
     const AttnItem it = items[blockIdx.x];
     const AttnGeo g = attn_geo(cfg);
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int tid = threadIdx.x, warp = ares_hip_uniform(tid >> 5), lane = tid & 31;
     const int half = lane >> 4, vec = warp * 16 + (lane & 15);
     const bool conv = (it.flags & ITEM_CONVERTED) != 0;
     const int kf = conv ? g.kf : FMT_F16, vf = conv ? g.vf : FMT_F16;
@@ -101,6 +101,8 @@ static __device__ ARES_HIP_INLINE void attn_prompt_tiles(
         lim_min = min(lim_min, __shfl_xor_sync(0xffffffffu, lim_min, h));
         if (SLIDING) low_max = max(low_max, __shfl_xor_sync(0xffffffffu, low_max, h));
     }
+    lim_min = ares_hip_uniform(lim_min);
+    low_max = ares_hip_uniform(low_max);
 
     // ---- the warp's 16 queries: scaled, rotated where K is, f16; four rows in flight at once
     for (int v0 = warp * 16; v0 < warp * 16 + 16; v0 += 4) {
@@ -134,8 +136,8 @@ static __device__ ARES_HIP_INLINE void attn_prompt_tiles(
     auto entry_of = [&](uint32_t cell) ARES_HIP_INLINE -> uint32_t { return tables[it.table + cell / ATTN_TILE_CELLS]; };
     const int rbk = GROUPS * fmt_group_bytes(kf), rbv = GROUPS * fmt_group_bytes(vf);
     uint32_t raw[PER][PROMPT_RAW_WORDS];
-    auto unit_of = [&](int i, int& side, int& row, int& grp) ARES_HIP_INLINE {
-        const int u = tid + i * NT;
+    auto unit_of = [&](int t, int i, int& side, int& row, int& grp) ARES_HIP_INLINE {
+        const int u = t + i * NT;
         side = u / (C * GROUPS);
         row = (u % (C * GROUPS)) / GROUPS;
         grp = u % GROUPS;
@@ -152,10 +154,11 @@ static __device__ ARES_HIP_INLINE void attn_prompt_tiles(
     };
     // the quantized groups of chunk c into registers, where they arrive while the products run
     auto prefetch = [&](int c) ARES_HIP_INLINE {
+        const int t = ares_tile_anew(tid);
 #pragma unroll
         for (int i = 0; i < PER; ++i) {
             int side, row, grp;
-            unit_of(i, side, row, grp);
+            unit_of(t, i, side, row, grp);
             const int f = side == 0 ? kf : vf;
             const uint32_t cell = start + (uint32_t)c * C + row;
             if (f != FMT_F16 && cell < end) attn_load_group_any(f, stored(cell, side, grp), raw[i]);
@@ -163,10 +166,11 @@ static __device__ ARES_HIP_INLINE void attn_prompt_tiles(
     };
     // the thread's units of chunk c into the tiles, zero past the range; f16 is read here
     auto fill = [&](int c) ARES_HIP_INLINE {
+        const int t = ares_tile_anew(tid);
 #pragma unroll
         for (int i = 0; i < PER; ++i) {
             int side, row, grp;
-            unit_of(i, side, row, grp);
+            unit_of(t, i, side, row, grp);
             const int f = side == 0 ? kf : vf;
             const uint32_t cell = start + (uint32_t)c * C + row;
             if (f != FMT_F16 && cell < end) {
@@ -252,7 +256,9 @@ static __device__ ARES_HIP_INLINE void attn_prompt_tiles(
         AresTileC s[2] = {ares_tile_zero(), ares_tile_zero()};
 #pragma unroll
         for (int ks = 0; ks < TILES; ++ks) {
-            const AresTileB b = ares_tile_column_at(piece_at(qat, vec, 2 * ks), piece_at(qat, vec, 2 * ks + 1));
+            const AresTileB b = ares_tile_column_at([&](int piece) ARES_HIP_INLINE -> uint32_t {
+                return piece_at(qat, vec, 2 * ks + piece);
+            });
 #pragma unroll
             for (int t = 0; t < 2; ++t) {
                 ares_tile_mma(s[t], [&](int row, int piece) ARES_HIP_INLINE -> uint32_t {

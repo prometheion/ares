@@ -30,6 +30,7 @@
 #ifndef ARES_HIP
 #define ARES_HIP 0
 #define ARES_HIP_INLINE
+#define ARES_WARP_UNIFORM(v) v
 #endif
 
 #if ARES_HIP

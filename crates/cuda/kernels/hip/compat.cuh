@@ -229,6 +229,15 @@ static __device__ __forceinline__ int ares_hip_all(uint32_t, bool predicate) { r
 #define __ballot_sync ares_hip_ballot
 #define __all_sync ares_hip_all
 
+// A value that is the same in every lane of the wave, told to the compiler, which knows it of the
+// block's index and of arguments but not of `threadIdx.x >> 5`: it goes to a scalar register, and
+// a branch or a loop on it needs no masks and no second copy of what the loop changes.
+static __device__ __forceinline__ int ares_hip_uniform(int v) { return __builtin_amdgcn_readfirstlane(v); }
+static __device__ __forceinline__ uint32_t ares_hip_uniform(uint32_t v) {
+    return static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(v)));
+}
+#define ARES_WARP_UNIFORM(v) ares_hip_uniform(v)
+
 // The lanes whose value is this lane's: one turn per value the wave holds.
 static __device__ __forceinline__ uint32_t ares_hip_match_any(uint32_t, uint32_t v) {
     uint32_t mine = 0;
