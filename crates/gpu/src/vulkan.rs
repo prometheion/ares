@@ -3635,6 +3635,20 @@ impl crate::DeepSeek41Kernels<Vulkan> for NoDeepSeek41 {
         match *self {}
     }
 
+    unsafe fn output_a_grouped(
+        &self,
+        _: &Stream,
+        _: GgmlType,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> Result<()> {
+        match *self {}
+    }
+
     unsafe fn weighted_add_f32(
         &self,
         _: &Stream,

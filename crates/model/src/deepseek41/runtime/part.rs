@@ -102,6 +102,16 @@ fn attn_f32_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("ARES_DS4_ATTN_F32").as_deref() == Ok("1"))
 }
 
+/// `ARES_DS4_OUTPUT_A_GROUPED=1` runs the decode row's grouped attention
+/// output projection as one activation quantization and one grouped kernel
+/// launch instead of one quantize and one matvec per group. Off by default for
+/// the first A/B; exact modes and backends without the fast matvec keep the
+/// per-group path.
+fn output_a_grouped_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("ARES_DS4_OUTPUT_A_GROUPED").as_deref() == Ok("1"))
+}
+
 /// How long one layer waits for the store to bring a miss into a VRAM slot
 /// before the step fails: a drive that does not answer must not hang the
 /// engine.
@@ -3033,21 +3043,52 @@ impl<B: MixtureGpu> Part<B> {
 
         // Grouped output projection.
         let group_cols = q_dim / output_groups;
-        let row_bytes = lw.output_a.row_bytes();
-        for g in 0..output_groups {
-            let input = o.offset(g as u64 * group_cols as u64 * 4);
-            let output = joined.offset(g as u64 * output_lora_rank as u64 * 4);
-            let weight =
-                self.mat(&lw.output_a).offset(g as u64 * output_lora_rank as u64 * row_bytes);
-            self.matvec_raw(
-                step,
-                lw.output_a.ty,
-                weight,
-                group_cols as u32,
-                output_lora_rank as u32,
-                input,
-                output,
-            )?;
+        let grouped = output_a_grouped_enabled()
+            && exact_mode() == 0
+            && output_groups > 0
+            && output_groups <= ares_gpu::MAX_BATCH as usize
+            && <B::Kernels as ares_gpu::Kernels<B>>::has_fast_matvec(lw.output_a.ty);
+        if grouped {
+            let group_act = self.at(self.frame.group_act);
+            // SAFETY: `o` holds `output_groups * group_cols` values, `group_act`
+            // holds their prepared rows, and the grouped kernel writes
+            // `output_groups * output_lora_rank` values into `joined`.
+            unsafe {
+                step.kernels.quantize_activations(
+                    stream,
+                    o,
+                    group_act,
+                    group_cols as u32,
+                    output_groups as u32,
+                )?;
+                self.ds4.output_a_grouped(
+                    stream,
+                    lw.output_a.ty,
+                    self.mat(&lw.output_a),
+                    group_act,
+                    joined,
+                    group_cols as u32,
+                    output_lora_rank as u32,
+                    output_groups as u32,
+                )?;
+            }
+        } else {
+            let row_bytes = lw.output_a.row_bytes();
+            for g in 0..output_groups {
+                let input = o.offset(g as u64 * group_cols as u64 * 4);
+                let output = joined.offset(g as u64 * output_lora_rank as u64 * 4);
+                let weight =
+                    self.mat(&lw.output_a).offset(g as u64 * output_lora_rank as u64 * row_bytes);
+                self.matvec_raw(
+                    step,
+                    lw.output_a.ty,
+                    weight,
+                    group_cols as u32,
+                    output_lora_rank as u32,
+                    input,
+                    output,
+                )?;
+            }
         }
         self.matvec(step, &lw.output_b, joined, attn_out)?;
         Ok(())

@@ -19,6 +19,11 @@
 #include "layer_act_f16_layout.cuh"
 #include "layer_math.cuh"
 #include "quantize_act.cuh"
+#include "mmvq_q4_K.cuh"
+#include "mmvq_kquants.cuh"
+#include "mmvq_iquants.cuh"
+#include "mmvq_more.cuh"
+#include "mmvq_float.cuh"
 #include "weight_value.cuh"
 
 #include <cfloat>
@@ -2418,6 +2423,108 @@ ARES_KERNEL ares_ds4_attn_f32(const float* q, const float* sinks, const uint8_t*
         out[static_cast<size_t>(head) * 512 + d] = acc[j] / den;
     }
 }
+
+// Grouped attention output projection of one row: `groups` independent
+// products `y[g * n_out + r] = W_g[r] . x_g` of `n_in` values (`W_g` starts at
+// `g * n_out` rows of the base matrix, `x_g` is activation row `g` of the
+// prepared batch the host quantized in one `quantize_activations` call). Every
+// tile of output rows is computed by `ares_mmvq_tile`/`ares_mmvf_tile` with
+// `n_batch = 1`, so each output has the bits of the separate per-group
+// `Kernels::matvec` launch. Grid: all tiles of all groups (or a walking grid
+// for a type with a large codebook).
+#define ARES_DS4_OUTPUT_A_TILE_ROWS (ARES_MMVQ_WARPS * ARES_MMVQ_ROWS)
+
+template <class T>
+static __device__ __forceinline__ void ares_ds4_output_a_grouped_quant(
+    const uint8_t* __restrict__ w, const int8_t* __restrict__ act, float* __restrict__ y,
+    uint32_t n_in, uint32_t n_out, uint32_t groups) {
+    __shared__ __align__(16) uint8_t smem[T::SMEM_BYTES > 0 ? T::SMEM_BYTES : 1];
+    if (T::SMEM_BYTES > 0) {
+        T::init(smem, threadIdx.x, ARES_MMVQ_WARPS * 32);
+        __syncthreads();
+    }
+    const uint32_t tiles_per_group =
+        (n_out + ARES_DS4_OUTPUT_A_TILE_ROWS - 1) / ARES_DS4_OUTPUT_A_TILE_ROWS;
+    const uint32_t total_tiles = groups * tiles_per_group;
+    const size_t row_bytes = static_cast<size_t>(n_in / T::BLOCK_VALUES) * T::BLOCK_BYTES;
+    const size_t group_weight_bytes = static_cast<size_t>(n_out) * row_bytes;
+    const uint32_t groups_per_row = n_in >> 5;
+    const float2* ad_base = reinterpret_cast<const float2*>(
+        act + ares_act_ds_offset(static_cast<size_t>(groups) * n_in));
+    for (uint32_t tile_all = blockIdx.x; tile_all < total_tiles; tile_all += gridDim.x) {
+        const uint32_t g = tile_all / tiles_per_group;
+        const uint32_t tile = tile_all % tiles_per_group;
+        const uint8_t* wg = w + static_cast<size_t>(g) * group_weight_bytes;
+        const int8_t* aq = act + static_cast<size_t>(g) * n_in;
+        const float2* ad = ad_base + static_cast<size_t>(g) * groups_per_row;
+        float* yg = y + static_cast<size_t>(g) * n_out;
+        ares_mmvq_tile<T, ARES_MMVQ_WARPS, ARES_MMVQ_ROWS>(
+            wg, aq, ad, yg, n_in, n_out, 1, tile, smem, nullptr);
+    }
+}
+
+template <class T>
+static __device__ __forceinline__ void ares_ds4_output_a_grouped_float(
+    const uint8_t* __restrict__ w, const int8_t* __restrict__ act, float* __restrict__ y,
+    uint32_t n_in, uint32_t n_out, uint32_t groups) {
+    const uint32_t tiles_per_group =
+        (n_out + ARES_DS4_OUTPUT_A_TILE_ROWS - 1) / ARES_DS4_OUTPUT_A_TILE_ROWS;
+    const uint32_t total_tiles = groups * tiles_per_group;
+    const size_t row_bytes = static_cast<size_t>(n_in) * T::ELEM_BYTES;
+    const size_t group_weight_bytes = static_cast<size_t>(n_out) * row_bytes;
+    const float* x_base = reinterpret_cast<const float*>(
+        act + ares_act_x_offset(static_cast<size_t>(groups) * n_in));
+    for (uint32_t tile_all = blockIdx.x; tile_all < total_tiles; tile_all += gridDim.x) {
+        const uint32_t g = tile_all / tiles_per_group;
+        const uint32_t tile = tile_all % tiles_per_group;
+        const uint8_t* wg = w + static_cast<size_t>(g) * group_weight_bytes;
+        const float* xg = x_base + static_cast<size_t>(g) * n_in;
+        float* yg = y + static_cast<size_t>(g) * n_out;
+        ares_mmvf_tile<T, ARES_MMVQ_WARPS, ARES_MMVQ_ROWS>(
+            wg, xg, yg, n_in, n_out, 1, tile, nullptr);
+    }
+}
+
+#define ARES_DS4_OUTPUT_A_GROUPED_KERNEL(NAME, T)                                              \
+    extern "C" __global__ void __launch_bounds__(ARES_MMVQ_WARPS * 32) NAME(                  \
+        const uint8_t* w, const int8_t* act, float* y, uint32_t n_in, uint32_t n_out,         \
+        uint32_t groups) {                                                                    \
+        ares_ds4_output_a_grouped_quant<T>(w, act, y, n_in, n_out, groups);                    \
+    }
+#define ARES_DS4_OUTPUT_A_GROUPED_FLOAT(NAME, T)                                               \
+    extern "C" __global__ void __launch_bounds__(ARES_MMVQ_WARPS * 32) NAME(                  \
+        const uint8_t* w, const int8_t* act, float* y, uint32_t n_in, uint32_t n_out,         \
+        uint32_t groups) {                                                                    \
+        ares_ds4_output_a_grouped_float<T>(w, act, y, n_in, n_out, groups);                    \
+    }
+
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q4_K, EngQ4K)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q5_K, EngQ5K)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q6_K, EngQ6K)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q3_K, EngQ3K)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq4_xs, EngIQ4XS)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq4_nl, EngIQ4NL)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq3_s, EngIQ3S)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq3_xxs, EngIQ3XXS)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq2_s, EngIQ2S)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq2_xs, EngIQ2XS)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq2_xxs, EngIQ2XXS)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq1_s, EngIQ1S)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq1_m, EngIQ1M)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q8_0, EngQ80)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q4_0, EngQ40)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q4_1, EngQ41)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q5_0, EngQ50)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q5_1, EngQ51)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_tq1_0, EngTQ10)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_tq2_0, EngTQ20)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_mxfp4, EngMXFP4)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_nvfp4, EngNVFP4)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q1_0, EngQ10)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q2_0, EngQ20)
+ARES_DS4_OUTPUT_A_GROUPED_FLOAT(ares_ds4_output_a_grouped_f32, AresF32)
+ARES_DS4_OUTPUT_A_GROUPED_FLOAT(ares_ds4_output_a_grouped_f16, AresF16)
+ARES_DS4_OUTPUT_A_GROUPED_FLOAT(ares_ds4_output_a_grouped_bf16, AresBF16)
 
 ARES_KERNEL ares_ds4_weighted_add_f32(float* out, const float* x, uint32_t n, float weight) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;

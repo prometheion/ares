@@ -5598,3 +5598,85 @@ fn precise_matvec_batch_matches_one_row_launches_bit_for_bit() {
         }
     }
 }
+
+/// The grouped attention output projection computes every output with the bits
+/// of the separate per-group quantize and `Kernels::matvec` launches, for every
+/// weight type and groups that do not fill a tile.
+#[test]
+fn output_a_grouped_matches_separate_group_launches_bit_for_bit() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(0x6f7574_7075_7461);
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let kernels = Kernels::load(device).unwrap();
+        for ty in TYPES {
+            let bv = ty.block_values() as usize;
+            let n_in = (bv * 8).max(256);
+            let (groups, n_out) = (3usize, 9usize);
+            let w = random_blocks(&mut rng, ty, groups * n_out * (n_in / bv));
+            let row_bytes = w.len() / (groups * n_out);
+            let x: Vec<f32> = (0..groups * n_in).map(|_| rng.activation()).collect();
+            let dw = ds4_rfs_bytes(&gpu, &w);
+            let dx = ds4_rfs_bytes(&gpu, &f32_bytes(&x));
+            let act_bytes =
+                Kernels::quantized_activation_bytes(n_in as u32, groups as u32) as usize;
+            let dact = ds4_rfs_sentinel(&gpu, act_bytes);
+            let one_bytes = Kernels::quantized_activation_bytes(n_in as u32, 1) as usize;
+            let dact_one = ds4_rfs_sentinel(&gpu, one_bytes);
+            let dy = ds4_rfs_sentinel(&gpu, groups * n_out * 4);
+            let dy_ref = ds4_rfs_sentinel(&gpu, groups * n_out * 4);
+            // SAFETY: every buffer is sized for these shapes above.
+            unsafe {
+                kernels
+                    .quantize_activations(
+                        &gpu.stream,
+                        dx.ptr(),
+                        dact.ptr(),
+                        n_in as u32,
+                        groups as u32,
+                    )
+                    .unwrap();
+                gpu.kernels
+                    .output_a_grouped(
+                        &gpu.stream,
+                        ty,
+                        dw.ptr(),
+                        dact.ptr(),
+                        dy.ptr(),
+                        n_in as u32,
+                        n_out as u32,
+                        groups as u32,
+                    )
+                    .unwrap();
+                for g in 0..groups {
+                    kernels
+                        .quantize_activations(
+                            &gpu.stream,
+                            dx.ptr().offset((g * n_in * 4) as u64),
+                            dact_one.ptr(),
+                            n_in as u32,
+                            1,
+                        )
+                        .unwrap();
+                    kernels
+                        .matvec(
+                            &gpu.stream,
+                            ty,
+                            dw.ptr().offset((g * n_out * row_bytes) as u64),
+                            dact_one.ptr(),
+                            dy_ref.ptr().offset((g * n_out * 4) as u64),
+                            n_in as u32,
+                            n_out as u32,
+                            1,
+                        )
+                        .unwrap();
+                }
+            }
+            let got = gpu.read(&dy, groups * n_out);
+            let want = gpu.read(&dy_ref, groups * n_out);
+            for (at, (&a, &b)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{ty}, output {at}: {a} against {b}");
+            }
+        }
+    }
+}

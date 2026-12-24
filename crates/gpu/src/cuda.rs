@@ -3865,6 +3865,25 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
         }?)
     }
 
+    unsafe fn output_a_grouped(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevicePtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        groups: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of the CUDA method.
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::output_a_grouped(
+                self, stream, ty, w, act, y, n_in, n_out, groups,
+            )
+        }?)
+    }
+
     unsafe fn weighted_add_f32(
         &self,
         stream: &Stream,

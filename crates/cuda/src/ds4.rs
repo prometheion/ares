@@ -64,6 +64,9 @@ pub struct DeepSeek41Kernels {
     finish_exact: Function,
     attn_exact: Function,
     attn_f32: Function,
+    output_a_grouped: Vec<Option<Function>>,
+    output_a_grouped_walks: Vec<bool>,
+    multiprocessors: u32,
     weighted_add: Function,
     copy_strided: Function,
 }
@@ -86,6 +89,16 @@ impl DeepSeek41Kernels {
             .iter()
             .map(|t| module.function(&format!("ares_ds4_mv_precise_{}", t.ty.name())).map(Some))
             .collect::<Result<Vec<_>>>()?;
+        let mut output_a_grouped = Vec::with_capacity(types::TYPES.len());
+        let mut output_a_grouped_walks = Vec::with_capacity(types::TYPES.len());
+        for t in types::TYPES.iter() {
+            let function =
+                module.function(&format!("ares_ds4_output_a_grouped_{}", t.ty.name()))?;
+            let (_, shared) = function.resources()?;
+            output_a_grouped_walks.push(shared >= crate::kernels::DECODE_WALK_TABLE_BYTES);
+            output_a_grouped.push(Some(function));
+        }
+        let multiprocessors = device.info().multiprocessors;
         Ok(Self {
             embed_streams: module.function("ares_ds4_embed_streams")?,
             init_pre: module.function("ares_ds4_init_pre")?,
@@ -121,6 +134,9 @@ impl DeepSeek41Kernels {
             finish_exact: module.function("ares_ds4_finish_exact")?,
             attn_exact: module.function("ares_ds4_attn_exact")?,
             attn_f32: module.function("ares_ds4_attn_f32")?,
+            output_a_grouped,
+            output_a_grouped_walks,
+            multiprocessors,
             weighted_add: module.function("ares_ds4_weighted_add_f32")?,
             copy_strided: module.function("ares_ds4_copy_strided")?,
         })
@@ -2122,6 +2138,70 @@ impl DeepSeek41Kernels {
             .u32(dst_at);
         // SAFETY: the argument list matches ares_ds4_copy_strided.
         unsafe { self.copy_strided.launch(stream, [blocks, 1, 1], [256, 1, 1], 0, args) }
+    }
+
+    /// Grouped attention output projection: `groups` products
+    /// `y[g * n_out + r] = W_g[r] . x_g` of `n_in` values from one prepared
+    /// activation batch (`quantize_activations` with `n_batch = groups` over
+    /// the contiguous group inputs). Each output is bit for bit the separate
+    /// per-group `Kernels::matvec` launch.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `w` holds
+    /// `groups * n_out` rows of `n_in` values of `ty`, `act` the prepared
+    /// batch of `groups` rows of `n_in` values, and `y` `groups * n_out` f32
+    /// values; the ranges do not overlap.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn output_a_grouped(
+        &self,
+        stream: &Stream,
+        ty: ares_core::GgmlType,
+        w: DevicePtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        groups: u32,
+    ) -> Result<()> {
+        let Some(index) = types::index(ty) else {
+            return Err(invalid("output a grouped", format!("{ty} is not a weight type")));
+        };
+        let Some(function) = self.output_a_grouped[index].as_ref() else {
+            return Err(invalid(
+                "output a grouped",
+                format!("{ty} has no grouped projection kernel"),
+            ));
+        };
+        let block_values = ty.block_values();
+        if n_in == 0 || !n_in.is_multiple_of(block_values) {
+            return Err(invalid(
+                "output a grouped",
+                format!(
+                    "{n_in} columns are not a whole number of {ty} blocks of {block_values} values"
+                ),
+            ));
+        }
+        if n_out == 0 || groups == 0 {
+            return Ok(());
+        }
+        check_align("weight matrix", w, types::TYPES[index].decode_align)?;
+        check_align("quantized activations", act, 16)?;
+        check_align("output", y, 4)?;
+        let tiles_per_group = n_out.div_ceil(crate::kernels::MMVQ_ROWS_PER_BLOCK);
+        let tiles = groups
+            .checked_mul(tiles_per_group)
+            .ok_or_else(|| invalid("output a grouped", "tile count overflows".into()))?;
+        let blocks = if self.output_a_grouped_walks[index] {
+            tiles.min(crate::kernels::DECODE_WALK_BLOCKS_PER_SM * self.multiprocessors)
+        } else {
+            tiles
+        };
+        let args = Args::new().ptr(w).ptr(act).ptr(y).u32(n_in).u32(n_out).u32(groups);
+        // SAFETY: the caller's guarantees and the argument list of the kernel.
+        unsafe {
+            function.launch(stream, [blocks, 1, 1], [crate::kernels::MMVQ_THREADS, 1, 1], 0, args)
+        }
     }
 
     /// `out[i] = (float)((double)out[i] + (double)weight * (double)x[i])`.
