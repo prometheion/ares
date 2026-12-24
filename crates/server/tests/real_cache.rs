@@ -347,28 +347,47 @@ fn pages_in_two_forms_on_two_devices_resume_from_ssd() {
 /// devices after another conversation took the slot's ring, from the drive after a restart and
 /// from RAM after eviction, and each reply is the one of a server that computed the turn from
 /// nothing. Few rows are replayed each time: a replay of the whole window would write the ring
-/// anew and hide one that did not come back.
+/// anew and hide one that did not come back. With `q6` a ring has converted tiles and exact ones,
+/// and both come back.
 #[test]
 fn muse_glimmer_resumes_a_conversation_longer_than_its_attention_window() {
     let Some(model) = model_file("ARES_TEST_MUSE_IQ2", "Muse Glimmer 1.5 30B for one card") else {
         return;
     };
-    let cache = scratch("cache-glimmer").display().to_string();
+    for kv in ["q8", "q6"] {
+        glimmer_resumes(&model, kv);
+    }
+}
+
+fn glimmer_resumes(model: &Path, kv: &str) {
+    let cache = scratch(&format!("cache-glimmer-{kv}")).display().to_string();
     let device = test_device().to_string();
-    let flags = ["--devices", &device, "--context", "10240", "--parallel", "2", "--cache", &cache];
-    let name = name_of(&model);
+    let flags = [
+        "--devices",
+        &device,
+        "--context",
+        "10240",
+        "--parallel",
+        "2",
+        "--kv",
+        kv,
+        "--cache",
+        &cache,
+    ];
+    let own = flags.len() - 2;
+    let name = name_of(model);
     // About ten tokens a line: the tokenizer reads up to three digits as one.
     let lines = 460;
 
     // A server that never saw the conversation says what the second turn is.
     let first = format!("{}{}", facts(1, lines), question(7));
-    let plain = serve(&args(&model, &flags[..6]), port(5));
+    let plain = serve(&args(model, &flags[..own]), port(5));
     let one = complete(&plain, &name, &first, 12, true);
     plain.stop();
     // It asks for a fact in the middle of the window.
     let asked = lines - 70;
     let second = format!("{first}{}\n{}", one.text, question(asked));
-    let plain = serve(&args(&model, &flags[..6]), port(5));
+    let plain = serve(&args(model, &flags[..own]), port(5));
     let cold = complete(&plain, &name, &second, 12, true);
     plain.stop();
     assert_eq!(cold.cached_tokens, 0);
@@ -383,7 +402,7 @@ fn muse_glimmer_resumes_a_conversation_longer_than_its_attention_window() {
         let said = complete(server, &name, &second, 12, true);
         let [replayed, ram, ssd] = before.map(|(name, before)| count(name) - before);
         eprintln!(
-            "RES glimmer {what}: {} of {} prompt tokens from the cache, {replayed} rows replayed, \
+            "RES glimmer {kv} {what}: {} of {} prompt tokens from the cache, {replayed} rows replayed, \
              {ram} pages from RAM, {ssd} from the drive, first token after {:.0} ms",
             said.cached_tokens, said.prompt_tokens, said.first_ms
         );
@@ -393,7 +412,7 @@ fn muse_glimmer_resumes_a_conversation_longer_than_its_attention_window() {
         (ram, ssd)
     };
 
-    let mut server = serve(&args(&model, &flags), port(5));
+    let mut server = serve(&args(model, &flags), port(5));
     let rings = server.logged().iter().any(|line| line.contains("per-sequence rings"));
     assert!(rings, "the sliding layers keep their cells in rings: {:#?}", server.logged());
     assert_eq!(complete(&server, &name, &first, 12, true).text, one.text, "the first turn");
@@ -405,7 +424,7 @@ fn muse_glimmer_resumes_a_conversation_longer_than_its_attention_window() {
     assert!(ram <= 1 && ssd == 0, "every full page was on the devices: {ram} and {ssd} came");
     server.stop();
 
-    let server = serve(&args(&model, &flags), port(5));
+    let server = serve(&args(model, &flags), port(5));
     let (_, ssd) = resumed(&server, "from the drive");
     assert!(ssd > 0, "the pages came from the drive");
     for seed in 2..6 {

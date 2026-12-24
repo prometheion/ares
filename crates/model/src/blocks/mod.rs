@@ -49,6 +49,7 @@ pub(crate) mod kv;
 pub(crate) mod mixer;
 pub(crate) mod mtp;
 pub(crate) mod recurrent;
+pub(crate) mod rings;
 pub(crate) mod rows;
 pub(crate) mod slots;
 pub(crate) mod step;

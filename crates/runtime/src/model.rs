@@ -787,6 +787,14 @@ pub trait Model: Send + Sync + 'static {
         0
     }
 
+    /// Whether [`Model::saves_inside_steps`] holds for every step of prompt rows, also one no
+    /// wider than [`Model::own_rows`]: a model whose only state of a sequence is the window of
+    /// its sliding layers, whose ring after a step still holds the window of every position
+    /// inside it.
+    fn saves_inside_every_step(&self) -> bool {
+        false
+    }
+
     /// Whether a step of the model can wait for what it fetches while it
     /// runs (experts that no tier in VRAM holds). The dearest of its steps is
     /// then the step's own cost and not other work on the machine, and the

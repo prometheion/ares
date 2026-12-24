@@ -126,3 +126,85 @@ the rows' rings 29.2 and 22.6 MiB); only the
 K/V pages would double to 4.26 GiB and no longer fit the 12 GiB card beside its weights.
 The weights upload runs on both cards in parallel; a first load from the page cache took
 15.5 to 17.9 s, a stop and release 296 to 422 ms.
+
+## Rings with every format of K and V (2026-12-23, #496)
+
+Until then the sliding layers kept full-context pages with `--kv q7` to `q4`, whose newest tiles
+are exact: `main` is c90a87be, the branch holds every format in the rings
+([sequence-state.md](../architecture/sequence-state.md#sliding-window-rings)).
+
+VRAM the driver counts for the server after the load (`nvidia-smi`, MiB), `UD-IQ2_XXS`,
+`--context 131072`:
+
+| `--kv` | Tensor split over both cards, `--parallel 1`: `main` | branch | One RTX 4070, `--parallel 1`: branch | Tensor split, `--parallel 4`: branch | One RTX 4070, `--parallel 4`: branch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `f16` | 12098 | 12098 | does not fit | 12402 | |
+| `q8` | 11272 | 11272 | 11044 | 11440 | 11208 |
+| `q7` | 13602 | 11256 | 11014 | 11444 | 11202 |
+| `q6` | 13186 | 11146 | 10906 | 11328 | 11082 |
+| `q5` | 12772 | 11034 | 10796 | 11212 | |
+| `q4` | 12360 | 10934 | 10692 | 11106 | |
+
+- The pages of the 13 global layers are what a format shrinks: 91 MiB from `q8` to `q7`, 104 MiB
+  for each bit after it.
+- Against that `q7` has exact entries, which `q8` has not: 15 MiB of the global layers for one
+  sequence and 39 MiB for four, and 20 MiB of the rings for the tiles of a step. A sequence's own
+  ring takes 51.8 MiB with both. The attention of a format with a tile mean also reserves 24 MiB
+  more scratch on one card and 36 MiB on two. So with four sequences `q7` takes as much as `q8` at
+  this context, and less from a longer one on.
+
+Speed, `main` against the branch in the order A B B A, tensor split over both cards,
+`--context 81920 --parallel 1`, no drafter, greedy, Rust source as text. Decode is 128 tokens
+behind the prompt. The first five rows ran alone on the machine (load 2 to 5), the last two beside
+nothing but light work (load 2.5 to 5).
+
+| | `q6`, `main` | `q6`, branch | `q8`, `main` | `q8`, branch |
+| --- | ---: | ---: | ---: | ---: |
+| decode at 2K, tok/s | 43.4 43.9, 43.1 43.6 | 43.2 43.7, 43.0 43.6 | 43.4 43.6, 43.5 43.6 | 43.5 43.6, 43.4 43.5 |
+| decode at 61K, tok/s | 36.3, 36.6 | 36.6, 36.4 | 37.8, 37.7 | 37.9, 37.7 |
+| cold prompt of 2K, tok/s | 1026 1051, 1012 1040 | 999 1027, 989 1019 | 1002 1017, 1001 1016 | 1004 1033, 1000 1029 |
+| cold prompt of 14.6K, tok/s | 818, 811 | 1012, 1004 | 1023, 1023 | 1031, 1024 |
+| cold prompt of 61K, tok/s | 729, 730 | 912, 904 | 936, 933 | 943, 933 |
+| `tools/agent-replay.py`, 15 turns: new prompt tokens, tok/s | 772, 765 | 902, 892 | 604, 599 | 920, 920 |
+| the same, sum of the turns, s | 41.3, 42.7 | 38.4, 38.6 | 49.4, 49.7 | 36.7, 36.7 |
+
+- **Long prompts with `q6`** are 24 % faster: the rows past the window run as sliding prompt tiles
+  with exact tiles too (`Planner::sliding`), where each was a sparse item of its own.
+- **An agent's turns** are a prompt of 1000 to 1500 new tokens each. A ring is state, so a prompt's
+  step ended at every checkpoint due inside it, two or three times a turn. With the rings alone
+  `q6` read these turns at 590 tok/s, slower than full pages, as `q8` did on `main`. A checkpoint inside a step
+  is now saved behind the step, which makes the turns 53 % faster with `q8` and 17 % with `q6`.
+- **A cold prompt of 2K with `q6`** is 2 % slower: it saves checkpoints, which full pages did not
+  have. `q8` has the same cost on `main`.
+- **An edit inside a message replays with `q6` too.** Full pages resumed at any page; a ring resumes
+  from a checkpoint, and those lie where messages end. Two prompts of one message of 6900 tokens,
+  asked again cut at 4700 and 5400 tokens, replayed 4480 and 5248 rows, up to 12 s to the first
+  token with both at once. The rings of `q8` have always resumed so. Behind a message's end little
+  is replayed (the next item).
+- **DFlash, two requests at once and an image** (DFlash with `--window 16`, `--parallel 2`, tensor
+  split, 2026-12-24), with 5e45912f as `main`: two cold conversations of 6900 and 7000 tokens in
+  messages of about 1300; a second turn of 200 and 330 new tokens; the same turn with another end;
+  both conversations cut after the fourth message; an image beside a cold prompt. The third and
+  fourth resume from checkpoints saved inside steps (75 to 110 rows computed, at most 384 replayed
+  for both). Each of the 10 replies a format was compared with the same request alone, undrafted and
+  without the prompt cache:
+
+  | | `q6`, `main` (full pages) | `q6`, branch | `q8`, `main` | `q8`, branch |
+  | --- | ---: | ---: | ---: | ---: |
+  | replies with the code or colour asked for | 10 | 10 | 10 | 10 |
+  | replies alike for all tokens (up to 160) | 5 | 3 | 5 | 3 |
+  | tokens both say before they part | 1042 | 837 | 974 | 931 |
+  | their log probabilities apart, mean | 0.0110 | 0.0105 | 0.0106 | 0.0106 |
+  | the same at 99 % and at most | 0.109, 0.387 | 0.105, 0.202 | 0.102, 0.351 | 0.095, 0.224 |
+  | where they part, the reference's gap between the two tokens, at most | 0.353 | 0.260 | 0.380 | 0.254 |
+
+  So the replies part at near ties, on `main` as on the branch, and the rings and the checkpoints
+  inside steps add no error to what batching and drafting have on `main`.
+- **`f16`**, two runs of each build with other builds beside them (load 20 to 23): the 14.6K prompt
+  ran at 1041 and 1016 tok/s on `main`, at 1027 and 1013 on the branch; decode at 2K at 43.5 and
+  42.9 tok/s on `main`, at 43.1 and 41.2 on the branch. The branch is 1 % slower on the prompt and
+  2 % on decode by these means, less than two runs of one build differ.
+- **Vulkan** (one RTX 4070, `q6`, A B B A twice, load 14 to 31): the 14.6K prompt ran at 527 tok/s
+  on `main` and 524 on the branch, another of 16.8K at 486 on `main` and 492 on the branch; decode
+  at 2K, in two runs of each, at 30.3 tok/s on `main` and 30.7 on the branch. The prompt rows past
+  the window are sparse items of their own on either build.

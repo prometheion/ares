@@ -1625,10 +1625,13 @@ impl Conductor {
                 }
                 let to = step.from + u64::from(step.rows);
                 // A model that saves the state inside a step wider than its own rows (a
-                // prompt read layer by layer) takes the checkpoints due inside its rows there,
-                // and the step goes on.
+                // prompt read layer by layer), or inside every step, takes the checkpoints due
+                // inside its rows there, and the step goes on.
                 let margin = self.model.saves_inside_steps();
-                let inside = !step.replay && margin > 0 && step.rows > self.model.own_rows();
+                let saving = |rows: u32| {
+                    rows > self.model.own_rows() || self.model.saves_inside_every_step()
+                };
+                let inside = !step.replay && margin > 0 && saving(step.rows);
                 let named = self.inner_due.len();
                 if let Some(cache) = self.cache.as_ref().filter(|_| a.enters_cache()) {
                     let (mut last, mut from) = (a.checkpoint_at, step.from);
@@ -1654,7 +1657,7 @@ impl Conductor {
                 // nothing inside): it then ends at the first of them instead.
                 let end = step.from + u64::from(step.rows);
                 if let Some(&(_, at)) = self.inner_due.get(named)
-                    && (step.rows <= self.model.own_rows()
+                    && (!saving(step.rows)
                         || self.inner_due[named..].iter().any(|s| s.1 + u64::from(margin) > end))
                 {
                     step.rows = (at - step.from) as u32;

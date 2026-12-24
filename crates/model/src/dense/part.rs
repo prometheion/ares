@@ -63,14 +63,15 @@ use crate::blocks::indexer::{self, Indexer};
 use crate::blocks::invalid;
 use crate::blocks::kv;
 use crate::blocks::recurrent::{self, Recurrent};
+use crate::blocks::rings::RingShape;
 use crate::blocks::slots::{Arena, Checkpoint, Extent, Places};
 use crate::blocks::step;
 
 pub use crate::blocks::slots::CopyTimes;
 pub use block::{block_input_bytes, block_rows};
 pub use mtp::{MtpBytes, MtpChain, MtpStep, MtpTimes};
-pub(crate) use resume::declared;
 pub use resume::{checkpoint_bytes, state_slot_bytes};
+pub(crate) use resume::{declared, rings_alone};
 
 pub use crate::blocks::PAGE_ENTRY;
 
@@ -484,8 +485,8 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     ring_kv: Option<kv::Group<B>>,
     /// The per-sequence rings of those sliding layers, layer-major, outside the engine's pages.
     ring_pool: Option<B::DeviceBuffer>,
-    /// The ring pages of one sequence.
-    ring_pages: u32,
+    /// The entries of those rings.
+    rings: Option<RingShape>,
     plan_config: B::PlanConfig,
     /// The attention plans of the step, by group, whether of the ring group, number of KV
     /// heads and sliding window.
@@ -580,15 +581,13 @@ pub fn page_parts(c: &Shape, placement: &Placement, index: usize, opts: &Options
         .enumerate()
         .filter_map(|(layer, slice)| {
             let slice = slice.as_ref()?;
-            (c.is_attention(layer)
-                && !slice.heads.is_empty()
-                && !c.ringed(layer, opts.kv, opts.max_rows))
-            .then(|| {
-                (
-                    geometry(c, opts.kv, slice.heads.len() as u32).converted_entry_bytes(),
-                    keys(c.indexer(layer)),
-                )
-            })
+            (c.is_attention(layer) && !slice.heads.is_empty() && !c.ringed(layer, opts.max_rows))
+                .then(|| {
+                    (
+                        geometry(c, opts.kv, slice.heads.len() as u32).converted_entry_bytes(),
+                        keys(c.indexer(layer)),
+                    )
+                })
         })
         // The MTP block's keys and values, on the device that holds it.
         .chain(placement.mtp().filter(|d| d.device == index).map(|_| {
@@ -600,24 +599,32 @@ pub fn page_parts(c: &Shape, placement: &Placement, index: usize, opts: &Options
     blocks.fold((0, 0), |(kv, k), (a, b)| (kv + a, k + b))
 }
 
-/// The bytes one sequence's ring of the sliding layers takes on device `index`.
+/// The rings of the sliding layers and the geometry of each such layer on device `index`;
+/// nothing where the layers stay in the pages.
+fn ring_layers(
+    c: &Shape,
+    placement: &Placement,
+    index: usize,
+    opts: &Options,
+) -> Option<(RingShape, Vec<CacheGeometry>)> {
+    let rings = c.rings(opts.kv, opts.max_rows)?;
+    let layers = placement.devices[index].blocks.iter().enumerate();
+    let geos = layers.filter_map(|(layer, slice)| {
+        let slice = slice.as_ref()?;
+        (c.ringed(layer, opts.max_rows) && !slice.heads.is_empty())
+            .then(|| geometry(c, opts.kv, slice.heads.len() as u32))
+    });
+    Some((rings, geos.collect()))
+}
+
+/// The bytes one sequence's rings of the sliding layers take on device `index`.
 pub(crate) fn ring_bytes(c: &Shape, placement: &Placement, index: usize, opts: &Options) -> u64 {
-    let pages = c.ring_pages(opts.kv, opts.max_rows);
-    if pages == 0 {
-        return 0;
-    }
-    placement.devices[index]
-        .blocks
-        .iter()
-        .enumerate()
-        .filter_map(|(layer, slice)| {
-            let slice = slice.as_ref()?;
-            (c.ring_layer(layer, opts.kv) && !slice.heads.is_empty()).then(|| {
-                u64::from(pages)
-                    * geometry(c, opts.kv, slice.heads.len() as u32).converted_entry_bytes()
-            })
-        })
-        .sum()
+    let Some((rings, geos)) = ring_layers(c, placement, index, opts) else { return 0 };
+    let of = |geo| {
+        let (converted, exact) = rings.sequence_bytes(geo);
+        converted + exact
+    };
+    geos.iter().map(of).sum()
 }
 
 /// The bytes of VRAM a page takes on average on a device under `placement` in a
@@ -639,9 +646,10 @@ pub fn vram_page_bytes(
     }
 }
 
-/// The bytes of exact K/V entries a device holds for `slots` sequences, when
-/// the formats of `opts` have a tile mean: the exact pool of its attention
-/// blocks and of its MTP block.
+/// The bytes of exact K/V entries a device holds for `slots` sequences beside
+/// their rings, when the formats of `opts` have a tile mean: the exact pool of
+/// its attention blocks and of its MTP block, and the step entries of the
+/// rings.
 pub fn exact_bytes(
     c: &Shape,
     placement: &Placement,
@@ -656,10 +664,8 @@ pub fn exact_bytes(
         .enumerate()
         .filter_map(|(layer, slice)| {
             let slice = slice.as_ref()?;
-            (c.is_attention(layer)
-                && !slice.heads.is_empty()
-                && !c.ringed(layer, opts.kv, opts.max_rows))
-            .then(|| geometry(c, opts.kv, slice.heads.len() as u32))
+            (c.is_attention(layer) && !slice.heads.is_empty() && !c.ringed(layer, opts.max_rows))
+                .then(|| geometry(c, opts.kv, slice.heads.len() as u32))
         })
         .collect();
     let draft: Vec<CacheGeometry> = placement
@@ -668,7 +674,10 @@ pub fn exact_bytes(
         .map(|_| geometry(c, MTP_KV, c.attention.n_head_kv as u32))
         .into_iter()
         .collect();
-    kv::exact_pool_bytes(&main, kv::slots_for(opts.kv.0, opts.kv.1, sizing))
+    let steps = ring_layers(c, placement, index, opts)
+        .map_or(0, |(rings, geos)| geos.iter().map(|geo| rings.step_bytes(geo, slots)).sum());
+    steps
+        + kv::exact_pool_bytes(&main, kv::slots_for(opts.kv.0, opts.kv.1, sizing))
         + kv::exact_pool_bytes(&draft, kv::slots_for(MTP_KV.0, MTP_KV.1, sizing))
 }
 
@@ -910,27 +919,17 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         // table, outside the engine's full-context pages.
         let ring_layers: Vec<kv::Layer> =
             survey.attention_at.iter().flatten().filter(|at| at.kv.ring).map(|at| at.kv).collect();
-        let ring_pages = survey.ring_pages;
-        let ring_kv = if ring_layers.is_empty() {
-            None
-        } else {
-            let mut group = kv::Group::new(
+        let ring_kv = match survey.rings.filter(|_| !ring_layers.is_empty()) {
+            Some(rings) => Some(kv::Group::of_rings(
                 device,
                 ledger,
                 &format!("{name} sliding-window layers"),
                 ring_layers,
-                opts.kv,
-                0,
-                0,
+                rings,
                 max_slots,
                 table_stride,
-                true,
-                // The rows of a draft tree have no commit into a ring: a model with rings
-                // verifies chains (`DenseArchitecture::DRAFT_TREES`).
-                0,
-            )?;
-            group.init_ring_table(max_slots, ring_pages)?;
-            Some(group)
+            )?),
+            None => None,
         };
         let ring_pool = if survey.ring_pool > 0 {
             ledger.reserve(format!("{name} sliding-window rings"), survey.ring_pool)?;
@@ -1087,14 +1086,17 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             // A draft block of the model's kind carries its indexer's keys in its own slots.
             checkpoint.extents.extend(m.block().map(|b| b.state.extent()));
         }
-        if let Some(pool) = &ring_pool {
-            for at in survey.attention_at.iter().flatten().filter(|at| at.kv.ring) {
-                let bytes = u64::from(ring_pages) * at.kv.geo.converted_entry_bytes();
-                checkpoint.extents.push(Extent {
-                    base: pool.ptr().offset(at.kv.pool),
-                    stride: bytes,
-                    bytes,
-                });
+        // The sequence's rings: the converted entries of every layer, and its exact ones.
+        if let (Some(rings), Some(pool), Some(group)) = (&survey.rings, &ring_pool, &ring_kv) {
+            for layer in group.layers() {
+                let (converted, exact) = rings.sequence_bytes(&layer.geo);
+                let mut push = |base: DevicePtr, bytes: u64| {
+                    checkpoint.extents.push(Extent { base, stride: bytes, bytes });
+                };
+                push(pool.ptr().offset(layer.pool), converted);
+                if exact > 0 {
+                    push(group.exact_pool(layer), exact);
+                }
             }
         }
         let places =
@@ -1149,7 +1151,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             kv,
             ring_kv,
             ring_pool,
-            ring_pages,
+            rings: survey.rings,
             plan_config,
             plans: Vec::new(),
             plan_host: B::PinnedBuffer::new(device, plan_bytes as usize)?,
@@ -1216,21 +1218,23 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.streams.as_ref().map_or_else(Vec::new, |s| s.kernels.read_choices())
     }
 
-    /// The pages of one sequence's sliding-window ring.
-    pub fn ring_pages(&self) -> u32 {
-        self.ring_pages
+    /// The entries of one sequence's sliding-window ring in a layer: converted (or the only
+    /// ones, for formats without a tile mean) and exact.
+    pub fn ring_entries(&self) -> (u32, u32) {
+        self.rings.map_or((0, 0), |rings| (rings.converted(), rings.exact()))
+    }
+
+    /// The layers in the sliding-window rings, with the bytes of a sequence's entries in each.
+    fn ring_parts(&self) -> impl Iterator<Item = (&kv::Layer, (u64, u64))> {
+        let layers = self.ring_kv.iter().flat_map(|group| group.layers());
+        self.rings
+            .into_iter()
+            .flat_map(move |rings| layers.clone().map(move |l| (l, rings.sequence_bytes(&l.geo))))
     }
 
     /// Bytes of the sliding-window rings per sequence on this device.
     pub fn ring_bytes_per_slot(&self) -> u64 {
-        self.ring_pool.as_ref().map_or(0, |_| {
-            self.attention_at
-                .iter()
-                .flatten()
-                .filter(|at| at.kv.ring)
-                .map(|at| u64::from(self.ring_pages) * at.kv.geo.converted_entry_bytes())
-                .sum()
-        })
+        self.ring_parts().map(|(_, (converted, exact))| converted + exact).sum()
     }
 
     /// Bytes of state per sequence on this device: the recurrent state, and the
@@ -1266,9 +1270,13 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     }
 
     /// Bytes of exact K/V entries of the attention blocks (and their page
-    /// table), when their formats have a tile mean.
+    /// table), when their formats have a tile mean, beside those of the
+    /// sequences' rings.
     pub fn exact_bytes(&self) -> u64 {
-        self.kv.bytes()
+        let slots = u64::from(self.max_slots);
+        let own: u64 = self.ring_parts().map(|(_, (_, exact))| exact * slots).sum();
+        let rings = self.ring_kv.as_ref().and_then(|rings| rings.exact_buffer());
+        self.kv.bytes() + rings.map_or(0, |pool| pool.len() - own)
     }
 
     /// The exact slots of the attention blocks and of the MTP block: how many
@@ -1615,6 +1623,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let (kernels, status) = (self.attention.as_ref(), self.at(self.s.status));
         let (stream, tables, pages) = (env.stream, env.tables, env.pages);
         self.kv.prepare(kernels, stream, &reaches, &self.page_tab, tables, pages, status, true)?;
+        if let (Some(group), Some(pool)) = (&mut self.ring_kv, &self.ring_pool) {
+            group.prepare_rings(kernels, stream, &reaches, pool.ptr(), status)?;
+        }
         self.prepare_mtp_kv(env, &reaches)
     }
 
@@ -1696,6 +1707,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let settled: Vec<(u32, u32)> =
             accepted.iter().map(|&(slot, _, rows)| (slot, rows)).collect();
         self.kv.commit_windows(&settled, &self.page_tab);
+        if let Some(rings) = &mut self.ring_kv {
+            rings.commit_windows(&settled, &self.page_tab);
+        }
         if let Some(m) = &mut self.mtp {
             let (kv, page_tab) = m.kv_mut(&self.page_tab);
             kv.commit_windows(&settled, page_tab);
@@ -2301,13 +2315,17 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             self.state.buffer().read(u64::from(slot) * slot_bytes, &mut arena)?;
             out.extend_from_slice(&arena);
         }
-        if let Some(pool) = &self.ring_pool {
-            for at in self.attention_at.iter().flatten().filter(|at| at.kv.ring) {
-                let bytes = u64::from(self.ring_pages) * at.kv.geo.converted_entry_bytes();
-                let mut layer = vec![0u8; bytes as usize];
-                pool.read(at.kv.pool + u64::from(slot) * bytes, &mut layer)?;
-                out.extend_from_slice(&layer);
+        let mut read = |pool: Option<&B::DeviceBuffer>, at: u64, bytes: u64| {
+            let mut entries = vec![0u8; bytes as usize];
+            if let Some(pool) = pool.filter(|_| bytes > 0) {
+                pool.read(at + u64::from(slot) * bytes, &mut entries)?;
             }
+            out.extend_from_slice(&entries);
+            Ok::<_, ModelError>(())
+        };
+        for (layer, (converted, exact)) in self.ring_parts() {
+            read(self.ring_pool.as_ref(), layer.pool, converted)?;
+            read(self.ring_kv.as_ref().and_then(|g| g.exact_buffer()), layer.exact, exact)?;
         }
         Ok(out)
     }

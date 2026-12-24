@@ -42,6 +42,7 @@ mod session;
 pub mod shape;
 pub mod tensors;
 
+pub use crate::blocks::kv::draft_window_limit;
 pub use crate::blocks::mtp::MtpDrafted;
 pub use crate::blocks::rows::EmbeddingReport;
 pub use arch::{DenseArchitecture, LayerHalf};
