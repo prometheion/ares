@@ -27,7 +27,7 @@
 //! ([`RamLevel::left_the_cards`]), so a text gives up its end here before its
 //! start too.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use ares_state::ChainHash;
 
@@ -453,6 +453,20 @@ impl RamLevel {
             entry.stamp = stamp;
             change(entry);
         });
+    }
+
+    /// What is named in `names` was used last: it goes after all else of its class.
+    pub fn used_last(&mut self, names: &HashSet<ChainHash>) {
+        let mut named: Vec<(u64, ChainHash)> = (self.entries.iter())
+            .filter(|(hash, _)| names.contains(*hash))
+            .map(|(hash, entry)| (entry.stamp, *hash))
+            .collect();
+        named.sort_unstable();
+        for (_, hash) in named {
+            self.clock += 1;
+            let stamp = self.clock;
+            self.update(hash, |entry| entry.stamp = stamp);
+        }
     }
 
     /// Takes the bytes of `hash` out for a transfer or a write; the entry

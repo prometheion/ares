@@ -212,6 +212,11 @@ impl Anchors {
         self.landed.push(hash);
     }
 
+    /// Where the requests that wait go on.
+    pub(super) fn awaited(&self) -> impl Iterator<Item = ChainHash> + '_ {
+        self.wanted.values().chain(&self.landed).copied()
+    }
+
     fn wants(&self, hash: ChainHash) -> bool {
         self.landed.contains(&hash) || self.wanted.values().any(|wanted| *wanted == hash)
     }

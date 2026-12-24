@@ -67,24 +67,34 @@ pub(crate) use machine::{Follow, share};
 pub use machine::{Look, Machine, Meminfo, MemorySource, Rule, Verdict};
 
 use crate::error::RuntimeError;
-use crate::expert_store::{Claim, Locked, Locker, PIECE, Place, PoolSeat, StoreError, worth_past};
+use crate::expert_store::{Claim, Locked, Locker, Place, PoolSeat, StoreError, Worth, worth_past};
 use crate::model::ModelError;
 
-/// The conversation whose K and V beyond VRAM rank above the tier of experts (#246), as the
-/// prompt cache chose it among the requests that ended last (#332): the one that holds the
-/// most of its text in the cache for how many requests ended after it, so that a short side
-/// request does not displace a long history and a conversation the client went on with takes
-/// the rank after a few turns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KeptConversation {
-    /// The request's number among those that ended: names the conversation in the log.
-    pub request: u64,
-    /// The cells of its text the cache holds, on the devices and beyond.
+/// The conversations in the prompt cache that rank above the tier of experts, as the cache weighed
+/// them (`cache/weigh.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    /// How many there are, and the cells of their texts.
+    pub conversations: u32,
     pub cells: u64,
-    /// How many requests ended after it.
-    pub requests_after: u64,
-    /// Of how many recent requests it was chosen.
-    pub among: usize,
+    /// Bytes of K and V beyond VRAM that only the prompt cache holds.
+    pub far: u64,
+    /// Bytes of checkpoints and pages in RAM above the prompt cache's floor.
+    pub own: u64,
+    /// The bytes of the tier whose slots spare more than the last of them.
+    pub before: u64,
+}
+
+/// What the tier of experts in RAM spares, for the weighing of the prompt cache against it: told
+/// by the tier as its steps measure it ([`PinnedRam::set_experts_worth`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExpertsWorth {
+    /// What a byte of its slots spares a step, in seconds, the most worth first: the picks of the
+    /// expert the slot holds times a read from the drive.
+    pub slots: Worth,
+    /// Seconds a byte takes from the drive. A prompt read in wide steps picks nearly every
+    /// expert, so each byte that is not in RAM costs it this much a step.
+    pub drive: f64,
 }
 
 /// Who holds the engine's page-locked memory, by rank: what the executor
@@ -109,12 +119,12 @@ struct Books {
     context: u64,
     context_target: u64,
     context_cached: u64,
-    /// Of `context_cached`, the pages of the conversation used last: the owner's rule of
-    /// 2026-12-09 (#246) ranks them above the tier of experts, so its next turn resumes from the
-    /// cache. They count like the K/V of running sequences: in neither share of the elastic users.
+    /// Of `context_cached`, the pages of the conversations that spare more than the experts they
+    /// displace ([`PinnedRam::set_kept`]). They count like the K/V of running sequences: in neither
+    /// share of the elastic users.
     context_kept: u64,
-    /// Which conversation that is and why ([`PinnedRam::set_kept_conversation`]).
-    kept_conversation: Option<KeptConversation>,
+    /// Those conversations.
+    kept: Kept,
     /// The prompt cache in RAM: checkpoints of recurrent state and pages.
     cache: u64,
     /// The bytes of `cache` that are pages; the rest are checkpoints.
@@ -126,14 +136,8 @@ struct Books {
     /// nothing more to give are `experts_stuck`).
     experts_want: u64,
     experts_floor: u64,
-    /// The bytes of the tier worth more per byte than the prompt cache's (#211,
-    /// [`PinnedRam::set_experts_worth`]): what the cache cannot take from it. Beside them it
-    /// holds the room the cache does not take ([`Books::experts_reach`]). `None` while that says
-    /// nothing (the cache's worth not measured yet, or no heat): all it wants.
-    experts_worth: Option<u64>,
-    /// What a byte of the prompt cache in RAM spares a step, as the conductor measured it
-    /// ([`PinnedRam::set_cache_worth`]); 0 before.
-    cache_worth: f64,
+    /// What the tier's slots spare, `None` before it has measured it.
+    experts_worth: Option<ExpertsWorth>,
     /// What the tier held when it last found nothing more to give (its slots
     /// busy, or at their fewest): its floor until it gives or takes a piece
     /// again, which forgets it. 0: none.
@@ -209,7 +213,7 @@ impl Books {
         format!(
             "the buffers the engine needs to run (the step record, the read-back, the model's own) \
              hold {}, the K/V beyond VRAM {} (of which the prompt \
-             cache's {}, and of that the conversation used last {}), the tier of experts {} (it \
+             cache's {}, and of that the conversations kept above the tier {}), the tier of experts {} (it \
              cannot give up {}), the prompt cache {}",
             Bytes(self.required),
             Bytes(self.context),
@@ -254,51 +258,31 @@ impl Books {
         (self.place_floor + self.pages_floor).min(self.cache_want)
     }
 
-    /// What the prompt cache holds now and may take next: as much as its floor (its checkpoint
-    /// places and pages) more, at least a piece of the tier's; no more than it can use.
-    fn cache_takes(&self) -> u64 {
-        let floor = self.cache_floor();
-        let next = floor.max(PIECE as u64);
-        self.cache_usage().max(floor).saturating_add(next).min(self.cache_want.max(floor))
+    /// The bytes of the tier that come before the conversations kept above the rest of it: the
+    /// slots that spare more than they do, and what it cannot give up.
+    fn experts_before(&self) -> u64 {
+        self.kept.before.min(self.experts_want).max(self.experts_floor())
     }
 
-    /// The bytes of the tier of experts that rank above the prompt cache: all it wants, or where
-    /// the cache's pages are worth more per byte than its coldest slots, the bytes worth more
-    /// than those (#211). Never below its floor.
-    fn experts_first(&self) -> u64 {
-        match self.experts_worth {
-            Some(worth) => self.experts_want.min(worth.max(self.experts_floor())),
-            None => self.experts_want,
-        }
-    }
-
-    /// What the tier of experts can use: all it wants, or where the prompt cache's pages are
-    /// worth more per byte than its coldest slots, the bytes worth more than those (#211) and
-    /// the room beside them that the prompt cache does not take: a slot worth little still
-    /// spares more than memory nobody uses. Never below its floor.
-    fn experts_reach(&self) -> u64 {
-        let unused = self.elastic_room().saturating_sub(self.cache_takes());
-        self.experts_first().max(unused.min(self.experts_want))
+    /// What the conversations kept above the tier hold of the prompt cache's own bookings above
+    /// its floor, as far as the limit has room beside the slots that spare more.
+    fn cache_kept(&self) -> u64 {
+        let before = self.experts_before() + self.cache_floor();
+        self.kept.own.min(self.elastic_room().saturating_sub(before))
     }
 
     /// What the tier of experts and the prompt cache may hold now, by rank:
     /// the tier all the room the limit leaves the two but the prompt cache's
-    /// floor, the prompt cache what the tier does not want (or holds), at
-    /// least its floor; each no more than the machine lets it hold above its
-    /// floor.
+    /// floor and the conversations kept above the tier, the prompt cache what
+    /// the tier does not want (or holds), at least its floor; each no more than
+    /// the machine lets it hold above its floor.
     fn allowances(&self) -> (u64, u64) {
-        let room = self.elastic_room();
         let cache_floor = self.cache_floor();
-        let mut experts = self
-            .experts_floor()
-            .saturating_add(self.experts_allow)
-            .min(room.saturating_sub(cache_floor));
-        if self.experts_worth.is_some() {
-            experts = experts.min(self.experts_reach());
-        }
-        let tier = self.experts_reach().max(self.experts);
-        let left = room.saturating_sub(tier).saturating_sub(cache_floor);
-        (experts, cache_floor + self.cache_allow.min(left))
+        let room = self.elastic_room().saturating_sub(cache_floor);
+        let most = room.saturating_sub(self.cache_kept());
+        let experts = self.experts_floor().saturating_add(self.experts_allow).min(most);
+        let tier = self.experts_want.min(most).max(self.experts);
+        (experts, cache_floor + self.cache_allow.min(room.saturating_sub(tier)))
     }
 
     /// What the tier of experts and the prompt cache can use above their
@@ -307,20 +291,21 @@ impl Books {
     fn wants(&self) -> (Want, Want) {
         let floors = self.experts_floor() + self.cache_floor();
         let room = self.elastic_room().saturating_sub(floors);
-        let experts = self.experts_reach().saturating_sub(self.experts_floor()).min(room);
+        let kept = self.cache_kept();
+        let experts = self.experts_want.saturating_sub(self.experts_floor()).min(room - kept);
         let cache = self.cache_want.saturating_sub(self.cache_floor()).min(room - experts);
-        let experts_first = self.experts_first().saturating_sub(self.experts_floor());
-        let cache_first = self.cache_takes().saturating_sub(self.cache_floor());
-        (
-            Want { most: experts, first: experts_first.min(experts) },
-            Want { most: cache, first: cache_first.min(cache) },
-        )
+        // Without a conversation above the tier all of it comes first.
+        let before = match kept {
+            0 => experts,
+            _ => (self.experts_before() - self.experts_floor()).min(experts),
+        };
+        (Want { most: experts, first: before }, Want { most: cache, first: kept.min(cache) })
     }
 }
 
 /// What an elastic user can use above its floor, and the part of it that is served before the
-/// other user's rest ([`machine`]): of the tier of experts the slots worth more than the prompt
-/// cache's pages, of the prompt cache what it holds and takes next.
+/// other user's rest ([`machine`]): of the tier of experts the slots that spare more than the
+/// conversations kept above it, of the prompt cache those conversations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Want {
     pub most: u64,
@@ -522,14 +507,13 @@ impl PinnedRam {
             context_target: 0,
             context_cached: 0,
             context_kept: 0,
-            kept_conversation: None,
+            kept: Kept::default(),
             cache: 0,
             pages: 0,
             experts: 0,
             experts_want: 0,
             experts_floor: 0,
             experts_worth: None,
-            cache_worth: 0.0,
             experts_stuck: 0,
             cache_want: 0,
             place_floor: 0,
@@ -636,29 +620,58 @@ impl PinnedRam {
         books.context_kept = books.context_kept.min(bytes);
     }
 
-    /// Of those, `bytes` are the pages of the conversation used last: they rank above the tier
-    /// of experts, with the K/V of running sequences, so that its next turn finds its history
-    /// (#246). Never more than [`PinnedRam::context_cached`].
-    pub fn set_context_kept(&self, bytes: u64) {
-        let mut books = self.books();
-        books.context_kept = bytes.min(books.context_cached);
+    /// Which conversations of the prompt cache rank above the tier of experts, as the cache weighed
+    /// them: what they hold is not the tier's to take, and what running sequences need they give
+    /// after all else.
+    pub fn set_kept(&self, kept: Kept) {
+        let changed = {
+            let mut books = self.books();
+            // The machine shares out what the cache holds of its own above the floor.
+            let shared = |kept: Kept| (kept.own > 0).then_some((kept.own, kept.before));
+            let changed = shared(books.kept) != shared(kept);
+            books.context_kept = kept.far.min(books.context_cached);
+            books.kept = kept;
+            changed
+        };
+        if changed && let Some(machine) = &self.shared.machine {
+            machine.claim();
+        }
     }
 
     /// Bytes of the K/V beyond VRAM that only the prompt cache holds and that rank above the
-    /// tier of experts ([`PinnedRam::set_context_kept`]).
+    /// tier of experts ([`PinnedRam::set_kept`]).
     pub fn context_kept(&self) -> u64 {
         self.books().context_kept
     }
 
-    /// Which conversation holds the K/V that rank above the tier of experts, and why it was
-    /// chosen, for the log (#332). `None` while the prompt cache knows no request that ended.
-    pub fn set_kept_conversation(&self, kept: Option<KeptConversation>) {
-        self.books().kept_conversation = kept;
+    /// [`PinnedRam::set_kept`].
+    pub fn kept(&self) -> Kept {
+        self.books().kept
     }
 
-    /// [`PinnedRam::set_kept_conversation`].
-    pub fn kept_conversation(&self) -> Option<KeptConversation> {
-        self.books().kept_conversation
+    /// The room the limit leaves the tier of experts and the prompt cache beside the prompt
+    /// cache's floor, with the conversations kept above the tier counted as theirs.
+    pub(crate) fn room_to_weigh(&self) -> u64 {
+        let books = self.books();
+        let limit = books.elastic_room().saturating_sub(books.cache_floor());
+        let machine = (books.experts_floor())
+            .saturating_add(books.experts_allow)
+            .saturating_add(books.cache_allow);
+        limit.min(machine).saturating_add(books.context_kept)
+    }
+
+    /// The bytes of the tier of experts whose slots spare more a step than `per_byte`, with what
+    /// the tier cannot give up. `None` before the tier has measured what they spare.
+    pub(crate) fn experts_above(&self, per_byte: f64) -> Option<u64> {
+        let books = self.books();
+        let slots = &books.experts_worth.as_ref()?.slots;
+        let less: u64 = slots.iter().filter(|(_, worth)| *worth <= per_byte).map(|s| s.0).sum();
+        Some(books.experts_want.saturating_sub(less).max(books.experts_floor()))
+    }
+
+    /// Seconds a byte of the experts takes from the drive, as the tier measured it.
+    pub(crate) fn drive_seconds(&self) -> Option<f64> {
+        self.books().experts_worth.as_ref().map(|worth| worth.drive)
     }
 
     /// `len` bytes of address space for the K/V of the context beyond VRAM
@@ -720,33 +733,10 @@ impl PinnedRam {
         }
     }
 
-    /// The bytes of the tier of experts whose slots spare a step more per byte than the prompt
-    /// cache's pages ([`PinnedRam::cache_worth`]), at least its floor, or `None` where that
-    /// says nothing (#211): the prompt cache may take the room of the other slots as it fills,
-    /// though it still gives way first when required memory needs room. What the cache does not
-    /// take stays the tier's.
-    pub fn set_experts_worth(&self, bytes: Option<u64>) {
-        let changed = {
-            let mut books = self.books();
-            let changed = books.experts_worth != bytes;
-            books.experts_worth = bytes;
-            changed
-        };
-        if changed && let Some(machine) = &self.shared.machine {
-            machine.claim();
-        }
-    }
-
-    /// What a byte of the prompt cache in RAM spares a step, as measured
-    /// (`ares_runtime::worth::CacheWorth::per_byte`): the hits of its pages and what computing
-    /// them again costs.
-    pub fn set_cache_worth(&self, per_byte: f64) {
-        self.books().cache_worth = per_byte.max(0.0);
-    }
-
-    /// What a byte of the prompt cache in RAM spares a step ([`PinnedRam::set_cache_worth`]).
-    pub fn cache_worth(&self) -> f64 {
-        self.books().cache_worth
+    /// What the slots of the tier of experts spare, as its steps measured it: the prompt cache
+    /// weighs its conversations against it.
+    pub fn set_experts_worth(&self, worth: Option<ExpertsWorth>) {
+        self.books().experts_worth = worth;
     }
 
     /// The tier of experts is a model's in the pool of the process's expert tiers: the
@@ -1970,39 +1960,34 @@ mod tests {
         assert_eq!(ram.used(), 10 * MIB);
     }
 
-    /// The tier of experts gives the prompt cache the room of the slots that spare a step less
-    /// per byte than the cache's pages (#211), as far as the cache takes it and never below the
-    /// tier's floor: what the cache does not use stays the tier's. Until the worth says
-    /// something, the tier takes all it wants as before. The tier used to fall to what was worth
-    /// more at once, with gigabytes of the limit free, and locked all of it again when the
-    /// cache's pages had no hits for a while.
+    /// The tier of experts gives the prompt cache the room of the conversations that spare more
+    /// than its slots, and no more: what they do not hold stays the tier's. It keeps the slots
+    /// that spare more than they do, and its floor.
     #[test]
-    fn the_tier_gives_slots_worth_less_only_for_what_the_prompt_cache_takes() {
+    fn the_tier_gives_the_room_of_the_conversations_that_spare_more_and_no_more() {
         let ram = PinnedRam::new(1000 * MIB);
         ram.want_cache(800 * MIB, 10 * MIB, 0);
         ram.want_experts(900 * MIB, 100 * MIB);
-        assert_eq!(ram.experts_allowance(), 990 * MIB, "all but the cache's floor");
-        assert_eq!(ram.cache_allowance(), 100 * MIB, "what the tier does not want");
-        ram.set_cache_worth(1e-12);
-        assert_eq!(ram.cache_worth(), 1e-12);
-        // The cache holds nothing yet: the tier leaves its floor and the next piece.
-        ram.set_experts_worth(Some(400 * MIB));
-        assert_eq!(ram.experts_allowance(), 900 * MIB, "all it wants fits beside the cache");
-        assert_eq!(ram.cache_allowance(), 100 * MIB);
-        // What the cache takes comes from the slots worth less, a piece ahead of it.
-        ram.book_cache(300 * MIB, "a checkpoint").unwrap();
-        assert_eq!(ram.experts_allowance(), 636 * MIB);
-        assert_eq!(ram.cache_allowance(), 364 * MIB, "room for the next");
-        // It stops at the slots worth more, and at the tier's floor.
-        ram.book_cache(290 * MIB, "a checkpoint").unwrap();
-        assert_eq!(ram.experts_allowance(), 400 * MIB);
-        assert_eq!(ram.cache_allowance(), 600 * MIB, "the cache has what the tier leaves");
-        ram.set_experts_worth(Some(MIB));
-        assert_eq!(ram.experts_allowance(), 346 * MIB);
-        ram.book_cache(200 * MIB, "a checkpoint").unwrap();
-        assert_eq!(ram.experts_allowance(), 200 * MIB, "the cache can use no more than 800");
-        ram.set_experts_worth(None);
-        assert_eq!(ram.experts_allowance(), 990 * MIB);
+        let allowed = || (ram.experts_allowance() / MIB, ram.cache_allowance() / MIB);
+        assert_eq!(allowed(), (990, 100), "all but the floor, and what the tier does not want");
+        let kept = |own: u64, before: u64| Kept {
+            conversations: 1,
+            own: own * MIB,
+            before: before * MIB,
+            ..Kept::default()
+        };
+        ram.set_kept(kept(300, 400));
+        assert_eq!(allowed(), (690, 310));
+        // What the tier still holds of it is not there yet.
+        ram.book_experts(900 * MIB).unwrap();
+        assert_eq!(allowed(), (690, 100));
+        ram.release_experts(900 * MIB);
+        ram.set_kept(kept(950, 400));
+        assert_eq!(allowed(), (400, 600));
+        ram.set_kept(kept(950, 0));
+        assert_eq!(allowed(), (100, 900), "the tier's floor");
+        ram.set_kept(Kept::default());
+        assert_eq!(allowed(), (990, 100));
     }
 
     #[test]
@@ -2299,20 +2284,17 @@ mod tests {
         }
     }
 
-    /// The order of #211 holds where the machine's free memory is less than the limit: the tier
-    /// keeps the slots worth more than the cache's pages, the cache fills with the rest. The
-    /// tier used to count the limit's room as unused, take all the machine had and leave the
-    /// cache its floor (review of the fix).
+    /// The order holds where the machine's free memory is less than the limit: the tier keeps the
+    /// slots that spare more than the conversations kept above the rest, these fill what is left.
     #[test]
-    fn the_prompt_cache_worth_more_fills_where_the_machine_has_less_than_the_limit() {
+    fn conversations_that_spare_more_fill_where_the_machine_has_less_than_the_limit() {
         for limit in [20 * GIB, 64 * GIB] {
             let (sim, machine) = Sim::new(32 * GIB, 16 * GIB);
             let ram = sim.engine(&machine, limit, GIB);
             tier(&ram, 40 * GIB);
             cache(&ram, 30 * GIB);
             assert!(ram.experts() > 14 * GIB, "all of it before the weighing");
-            ram.set_experts_worth(Some(4 * GIB));
-            assert!(ram.experts() > 13 * GIB, "an empty cache costs the tier a piece");
+            ram.set_kept(Kept { own: 30 * GIB, before: 4 * GIB, ..Kept::default() });
             settle(&sim, &machine, &[&ram]);
             assert!(ram.experts().abs_diff(4 * GIB) <= 2 * PIECE, "{}", ram.experts());
             assert!(ram.checkpoints() > 10 * GIB, "{}", ram.checkpoints());
@@ -2320,15 +2302,15 @@ mod tests {
         }
     }
 
-    /// When another program grows, the slots worth less than the cache's pages go first, then
-    /// the cache; the tier never grows at the cache's cost.
+    /// When another program grows, the slots that spare less than the conversations kept above them
+    /// go first, then those; the tier never grows at their cost.
     #[test]
     fn another_program_takes_the_slots_worth_less_and_then_the_prompt_cache() {
         let (sim, machine) = Sim::new(32 * GIB, 12 * GIB);
         let ram = sim.engine(&machine, 20 * GIB, GIB);
         tier(&ram, 40 * GIB);
         cache(&ram, 8 * GIB);
-        ram.set_experts_worth(Some(4 * GIB));
+        ram.set_kept(Kept { own: 8 * GIB, before: 4 * GIB, ..Kept::default() });
         settle(&sim, &machine, &[&ram]);
         assert_eq!(ram.checkpoints(), 8 * GIB);
         // Slots that went to the cache are no slow release: the headroom stays small.
@@ -2358,7 +2340,7 @@ mod tests {
 
     /// The same under the cap that several engines share, with the machine's memory to spare.
     #[test]
-    fn the_prompt_caches_worth_more_fill_under_a_shared_cap() {
+    fn conversations_that_spare_more_fill_under_a_shared_cap() {
         let (sim, machine) = Sim::new(64 * GIB, 0);
         let engines = [(); 2].map(|()| {
             let ram = sim.engine(&machine, 64 * GIB, GIB);
@@ -2372,7 +2354,7 @@ mod tests {
         }
         sim.run(&machine, 1000);
         for ram in &engines {
-            ram.set_experts_worth(Some(4 * GIB));
+            ram.set_kept(Kept { own: 30 * GIB, before: 4 * GIB, ..Kept::default() });
         }
         settle(&sim, &machine, &[&engines[0], &engines[1]]);
         for ram in &engines {

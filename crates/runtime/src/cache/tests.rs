@@ -400,6 +400,8 @@ struct Following {
     dir: std::path::PathBuf,
     /// The writer stands still at its next record while this is shut.
     gate: Arc<Gate>,
+    /// The steps that have run, for a weighing.
+    steps: u64,
 }
 
 /// A drive that a test makes stand still and go on.
@@ -513,7 +515,7 @@ impl Following {
         assert!(cache.ssd_problem.is_none(), "{:?}", cache.ssd_problem);
         let mut pool = PagePool::new(64, PER_PAGE);
         let hashes = three_pages(&mut cache, &mut pool);
-        Self { cache, pool, hashes, ram, machine, dir, gate }
+        Self { cache, pool, hashes, ram, machine, dir, gate, steps: 0 }
     }
 
     /// Text `i` of three pages, which the index holds and nobody else.
@@ -547,8 +549,32 @@ impl Following {
             Priority::NORMAL,
         );
         seq.release(&mut self.pool);
-        self.cache.ended(chain.hashes(), None);
+        self.cache.request_started();
+        self.cache.ended(chain.hashes(), None, self.steps);
         chain.hashes().to_vec()
+    }
+
+    /// [`Following::ended`] with a checkpoint at the text's end, from which its next turn goes on.
+    fn turn(&mut self, i: u32, pages: usize) -> Vec<ChainHash> {
+        let hashes = self.ended(i, pages);
+        let saved = self.cache.save(0, *hashes.last().unwrap(), Owner(u64::from(i)), false);
+        assert!(saved.taken, "a place for text {i}");
+        written(&mut self.cache);
+        hashes
+    }
+
+    /// The cache weighs its conversations: a row takes a millisecond to read, and the prompts
+    /// that are read now still take `prompts` steps.
+    fn weigh(&mut self, prompts: f64) -> crate::ram::Kept {
+        self.cache.weigh(&self.pool, &Steps { ran: self.steps, prompts, a_row: 1e-3 });
+        self.ram.kept()
+    }
+
+    /// A tier of experts that wants all the limit leaves, whose bytes spare a step `slots` (bytes
+    /// and seconds a byte) and take `drive` seconds a byte to read.
+    fn tier(&self, slots: &[(u64, f64)], drive: f64) {
+        self.ram.want_experts(self.ram.limit(), 0);
+        self.ram.set_experts_worth(Some(crate::ExpertsWorth { slots: slots.into(), drive }));
     }
 
     /// The pool pages of the pages of `hashes` the index holds.
@@ -1393,12 +1419,14 @@ fn far_pages_due_on_the_drive_are_written_ahead_and_go_once_they_are_there() {
 fn a_running_request_takes_as_many_far_pages_as_it_needs_those_the_drive_has_first() {
     // #331: giving way took every far page the cache held, unwritten, for a request that
     // needed one piece of a far pool. It takes what goes for nothing first, then the ends of
-    // older texts, the conversation kept above the tier last, and only as much as is short.
-    let mut f = Following::with("far-short", true, STATE + RESERVE * PAGE + 64 * PAGE);
+    // older texts, the conversations kept above the tier last, and only as much as is short.
+    let mut f = Following::with("far-short", true, 2 * STATE + RESERVE * PAGE + 64 * PAGE);
     f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
     let mut devices = Devices::default();
+    // Without a checkpoint no turn goes on from it: it ranks below the tier.
     let older = f.ended(1, 6);
-    let newer = f.ended(2, 6);
+    let newer = f.turn(2, 6);
+    f.weigh(0.0);
     f.trimmed(&mut devices);
     let kept = f.ram.context_kept();
     assert_eq!(kept, 6 * PAGE, "the newer conversation is kept");
@@ -1423,38 +1451,104 @@ fn a_running_request_takes_as_many_far_pages_as_it_needs_those_the_drive_has_fir
     running.release(&mut f.pool);
 }
 
+/// What a byte of a far page spares a turn that is certain: its four cells, a millisecond each.
+const SPARED: f64 = 4e-3 / PAGE as f64;
+
 #[test]
-fn a_short_side_request_does_not_displace_the_long_conversation_kept_above_the_tier() {
-    // #332: the conversation kept above the tier was the chain of the far page used last, so an
-    // agent's short side request (a title, a summary) displaced the long history it served. It
-    // is the request that holds the most pages for the requests that ended after it.
-    let mut f = Following::with("side", true, STATE + RESERVE * PAGE + 64 * PAGE);
+fn every_conversation_that_spares_more_than_the_experts_it_displaces_is_kept() {
+    // #501: only the conversation used last ranked above the tier of experts, so that agents that
+    // took turns read their texts again.
+    let mut f = Following::with("several", false, 8 * STATE);
     f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
     let mut devices = Devices::default();
-    let long = f.ended(1, 20);
-    let side = f.ended(2, 2);
-    f.ram.want_experts(f.ram.limit(), 0);
+    let long = f.turn(1, 20);
+    f.steps = 64;
+    let side = f.turn(2, 2);
+    // Two requests ago and 64 steps away the long one spares a sixty-fourth of half of its rows a
+    // step; the experts spare a little less.
+    f.tier(&[(1 << 30, SPARED / 2.0 / 64.0 * 0.99)], 0.0);
+    let kept = f.weigh(0.0);
+    assert_eq!((kept.conversations, kept.cells, kept.far), (2, 88, 22 * PAGE));
+    assert_eq!(kept.own, 0, "the floor has room for both checkpoints");
     f.trimmed(&mut devices);
-    let kept = |f: &Following, hashes: &[ChainHash]| {
-        let pages = f.pages_of(hashes);
-        !pages.is_empty() && pages.iter().all(|page| f.cache.far_newest.contains(page))
-    };
-    assert!(kept(&f, &long), "the long one stays");
-    assert!(!kept(&f, &side));
-    let of = f.ram.kept_conversation().expect("the cache names it");
-    assert_eq!((of.cells, of.requests_after, of.among), (20 * u64::from(PER_PAGE), 1, 2));
-    // Two more side requests: 20 pages three requests ago still outweigh 2 pages now.
-    f.ended(3, 2);
-    f.ended(4, 2);
+    assert_eq!((f.pages_of(&long).len(), f.pages_of(&side).len()), (20, 2));
+    // The tier may hold all but them.
+    f.ram.set_context_target(f.ram.context_cached());
+    assert_eq!(f.ram.experts_allowance(), f.ram.limit() - 22 * PAGE - 2 * STATE);
+    // They spare a little more: the long one gives way, the side request, used just now, stays.
+    f.tier(&[(1 << 30, SPARED / 2.0 / 64.0 * 1.01)], 0.0);
+    let kept = f.weigh(0.0);
+    assert_eq!((kept.conversations, kept.far), (1, 2 * PAGE));
     f.trimmed(&mut devices);
-    assert!(kept(&f, &long));
-    // A conversation the client goes on with takes the rank once it outweighs the older one's
-    // age: 8 pages now against 20 pages four requests ago.
-    let other = f.ended(5, 8);
+    assert_eq!((f.pages_of(&long).len(), f.pages_of(&side).len()), (0, 2));
+    // As long again, and three requests that had no use of it, and it goes too.
+    f.tier(&[(1 << 30, SPARED / 4.0 / 64.0 * 1.01)], 0.0);
+    f.steps = 128;
+    (0..3).for_each(|_| f.cache.request_started());
+    assert_eq!(f.weigh(0.0).conversations, 0);
     f.trimmed(&mut devices);
-    assert!(kept(&f, &other));
-    assert!(!kept(&f, &long));
-    assert_eq!(f.ram.kept_conversation().map(|of| of.requests_after), Some(0));
+    assert_eq!(f.ram.context_cached(), 0);
+}
+
+#[test]
+fn a_conversation_gives_way_to_a_long_prompt_that_reads_the_experts_from_the_drive() {
+    // #483: a conversation of 908 544 tokens held 3.8 GiB while a prompt of as many that could not
+    // use it read the experts from the drive at every step, at half its speed.
+    let mut f = Following::with("long-prompt", false, 8 * STATE);
+    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+    let mut devices = Devices::default();
+    let text = f.turn(1, 20);
+    f.tier(&[(1 << 30, 1e-12)], SPARED / 200.0);
+    assert_eq!(f.weigh(0.0).conversations, 1);
+    // Another prompt starts, which makes the turn half as likely, and takes 90 steps; or 110.
+    f.cache.request_started();
+    assert_eq!(f.weigh(90.0).conversations, 1);
+    f.trimmed(&mut devices);
+    assert_eq!(f.pages_of(&text).len(), 20);
+    assert_eq!(f.weigh(110.0).conversations, 0);
+    f.trimmed(&mut devices);
+    assert!(f.pages_of(&text).is_empty());
+    // Not where the tier has all it wants beside the conversation: nothing is displaced.
+    let text = f.turn(2, 20);
+    f.ram.want_experts(1 << 20, 0);
+    f.cache.request_started();
+    assert_eq!(f.weigh(110.0).conversations, 1);
+    f.trimmed(&mut devices);
+    assert_eq!(f.pages_of(&text).len(), 20);
+}
+
+#[test]
+fn a_conversation_on_the_drive_is_worth_the_time_to_read_it_back() {
+    // With `--cache` a conversation comes back from the drive: it gives way to experts that a
+    // conversation that is read again would outrank. One too short for the drive is read again.
+    for (least, stays) in [(PER_PAGE, false), (200, true)] {
+        let mut f = Following::with_least("worth-drive", true, 8 * STATE + RESERVE * PAGE, least);
+        f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+        let mut devices = Devices::default();
+        let text = f.turn(1, 20);
+        // It takes a fiftieth of the time to read it back, its checkpoint with it.
+        let drive = 80e-3 / 50.0 / (20 * PAGE + STATE) as f64;
+        f.tier(&[(1 << 30, SPARED / 10.0)], drive);
+        assert_eq!(f.weigh(0.0).conversations, u32::from(stays), "texts of {least} cells");
+        f.settled(&mut devices);
+        // Some of its pages may use what the floor's places leave.
+        assert_eq!(f.pages_of(&text).len() == 20, stays);
+        let written = f.written();
+        assert_eq!(written.pages_written > 0, !stays, "{written:?}");
+    }
+}
+
+#[test]
+fn a_conversation_a_request_waits_for_is_kept_whatever_its_age() {
+    let mut f = Following::with("awaited", false, 8 * STATE);
+    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+    let text = f.turn(1, 20);
+    f.steps = 1000;
+    (0..9).for_each(|_| f.cache.request_started());
+    f.tier(&[(1 << 30, SPARED / 2.0)], 0.0);
+    assert_eq!(f.weigh(0.0).conversations, 0);
+    f.cache.wants(Owner(7), text.last().copied());
+    assert_eq!(f.weigh(0.0).conversations, 1);
 }
 
 #[test]
@@ -1481,51 +1575,6 @@ fn the_far_pages_only_the_cache_holds_give_way_to_the_tier_of_experts() {
     let kept = f.ram.context_cached() - f.ram.context_kept();
     assert!(kept <= 2 * STATE, "the tier takes their room: {kept}");
     assert!(f.cache.held() <= f.cache.allowance());
-}
-
-#[test]
-fn the_far_pages_of_the_conversation_used_last_rank_above_the_tier_of_experts() {
-    // The owner's rule (2026-12-09, #246): at `--ram 24G` the tier of experts took what the
-    // cache's far pages held, and the next turn of the newest conversation found 198k of 786k
-    // tokens and read the rest again, with nothing in the log. The K and V of the one most
-    // recently used conversation rank above the tier: it gives way for them, and the older
-    // conversations stay prompt cache, the lowest rank.
-    let mut f = Following::with("newest", true, STATE + RESERVE * PAGE + 64 * PAGE);
-    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
-    let mut devices = Devices::default();
-    let texts: Vec<Vec<ChainHash>> = (0..12).map(|i| f.text(i)).collect();
-    f.ram.want_experts(f.ram.limit(), 0);
-    f.settled(&mut devices);
-    let kept = f.ram.context_kept();
-    assert!(kept > 0, "the newest conversation's far pages are kept");
-    assert_eq!(kept, f.cache.far_kept);
-    let newest = texts.last().unwrap();
-    assert!(newest.iter().all(|hash| f.cache.index.holds(*hash)), "its pages are cached");
-    let older = &texts[..texts.len() - 1];
-    assert!(
-        older.iter().flatten().filter(|hash| f.cache.index.holds(**hash)).count() < 3 * 11,
-        "the older conversations gave way"
-    );
-    // The tier gives way: what is left of the limit beside the K/V of the newest conversation is
-    // all it may hold.
-    f.ram.set_context_target(f.ram.context_cached());
-    let room = f.ram.limit() - f.ram.context_kept();
-    assert!(f.ram.experts_allowance() <= room, "{}", f.ram.experts_allowance());
-    assert!(f.cache.held() <= f.cache.allowance());
-    // A later conversation takes the rank: the one before it is prompt cache again.
-    let later = f.text(12);
-    f.trimmed(&mut devices);
-    let pages = |f: &Following, hashes: &[ChainHash]| -> Vec<PageId> {
-        hashes.iter().filter_map(|hash| f.cache.index.page(*hash).map(|(page, ..)| page)).collect()
-    };
-    assert!(later.iter().all(|hash| f.cache.index.holds(*hash)));
-    assert!(pages(&f, &later).iter().all(|page| f.cache.far_newest.contains(page)));
-    assert!(pages(&f, newest).iter().all(|page| !f.cache.far_newest.contains(page)));
-    assert_eq!(f.ram.context_kept(), 3 * PAGE);
-    assert_eq!(f.ram.context_kept(), f.cache.far_kept);
-    // A running sequence outranks it (`give_way`): then nothing is kept.
-    f.cache.give_way(&mut f.pool, &mut devices, u64::MAX);
-    assert_eq!(f.ram.context_kept(), 0);
 }
 
 #[test]
@@ -1823,12 +1872,10 @@ fn a_trim_keeps_no_far_page_beyond_the_deepest_checkpoint_it_keeps() {
     assert!(f.cache.save(0, history[4], Owner(1), false).taken);
     assert!(f.cache.save(0, history[9], Owner(1), false).taken);
     written(&mut f.cache);
-    // Another conversation was used since: the history is prompt cache, not the one kept (#246).
-    // A conversation that leads nowhere (no checkpoint) is none to keep: it is the newer one,
-    // with a checkpoint at its end.
-    let newer_text = f.text(50);
-    assert!(f.cache.save(1, newer_text[2], Owner(2), false).taken);
-    written(&mut f.cache);
+    // Another conversation ended since, which ranks above the tier (#246): the history is prompt
+    // cache.
+    f.turn(50, 3);
+    f.weigh(0.0);
     f.trimmed(&mut devices);
     let (newer, kept) = (3 * PAGE, f.ram.context_kept());
     assert_eq!(kept, newer, "the newer conversation's far pages");

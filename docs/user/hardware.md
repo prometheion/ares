@@ -318,7 +318,7 @@ scope the server runs in (cgroup `memory.max`) where that is lower.
 | --- | --- |
 | What the engine needs to run | step buffers, the token embedding table (27B), the image tower's weights, the checkpoint places that are always kept, and with `--cache` the pages on their way to the SSD. It is taken first; a limit below it is refused with every share named. |
 | The tier of experts | Flash-Next and Qwen4 35B-A3B: the experts that have no slot in VRAM. It takes the rest, and gives memory up for the K and V of a long context beyond VRAM. |
-| The prompt cache in RAM | K and V that left the devices, and checkpoints of recurrent state. It takes what the tier leaves. Where its pages come back often, it also takes the room of the tier's experts that are picked more seldom than they are worth (measured while the engine runs). |
+| The prompt cache in RAM | K and V that left the devices, and checkpoints of recurrent state. It takes what the tier leaves. A conversation also takes the room of experts where its next turn is spared more time than reading them from the SSD costs, by what the engine measures while it runs: most conversations of the last minutes without `--cache`, few with it, since they come back from the SSD. |
 
 The checkpoint places that are always kept are one for each request that can run at once
 (`--parallel`) and two more, so that every agent's next turn finds where its conversation goes on; with

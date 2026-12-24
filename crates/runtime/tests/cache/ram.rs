@@ -92,34 +92,6 @@ fn a_conversation_resumes_from_ram_after_the_devices_gave_it_up() {
     e.consistent();
 }
 
-/// What a byte of the prompt cache in RAM spares a step is measured while the engine runs and
-/// told to its RAM books (#211): the pages prompts took back from RAM, times what computing a
-/// page again costs by the price of a step for prompts, over the bytes the cache holds there.
-/// Before a page came back it is worth nothing.
-#[test]
-fn the_prompt_cache_in_ram_is_worth_its_pages_that_came_back() {
-    let model = model();
-    let ram = PinnedRam::new(1 << 30);
-    let books = ram.clone();
-    // A step for a prompt takes 20 ms, a round of one row next to nothing.
-    let cost = |rows| Duration::from_millis(if rows > 1 { 20 } else { 0 });
-    let e = engine_with(&model, config(32, 64, None), move |host| {
-        host.with_ram(books).with_step_cost(cost)
-    });
-    let (one, two) = (text_of(1, 300), text_of(2, 300));
-    let a = e.ask(&one, 80);
-    e.ask(&two, 10);
-    assert_eq!(ram.cache_worth(), 0.0, "no page came back yet");
-    let second = format!("{one}{}{}", a.run.text, text_of(3, 40));
-    e.ask(&second, 80);
-    let s = snapshot(&e.rt);
-    assert!(s.counters.ram.pages_read > 0, "{s}");
-    // What it says a page takes to compute again: that of a prompt's step, not of a round.
-    let hits_per_step = s.counters.ram.pages_read as f64 / 64.0;
-    let recompute = ram.cache_worth() * s.counters.ram.bytes as f64 / hits_per_step;
-    assert!((0.01..0.04).contains(&recompute), "{recompute} s a page: {s}");
-}
-
 #[test]
 fn nothing_is_written_while_ram_holds_a_conversation_and_all_of_it_when_the_engine_ends() {
     let dir = TempDir::new("held");
