@@ -25,6 +25,8 @@ mod common;
 use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Precision, Segment, StateFormat};
 use ares_gguf::Gguf;
+use ares_gpu::{Gpu, GpuDevice};
+use ares_model::qwen35::Architecture;
 use ares_model::qwen35::device::{Harness, Options};
 use ares_model::qwen35::{Config, Weights};
 use common::gpu::gpu;
@@ -242,17 +244,17 @@ fn a_row_of_a_window_has_the_logits_of_the_row_alone_for_every_block_and_format(
     }
 }
 
-/// Sliding layers: the rows of a draft window, some with a rejected draft, give the logits
-/// and the stored state of the row alone. Q8 keeps sliding layers in the ring; Q5 and Q4
-/// keep them in the shared pages, where a tile that leaves the newest cells inside a window
-/// is read exact before its leaving point and converted from it on.
+/// Sliding layers, whose K and V lie in rings with every format: the rows of a draft window,
+/// some with a rejected draft, give the logits and the stored state of the row alone. With a
+/// tile mean, a tile that leaves the newest cells inside a window is read exact before its
+/// leaving point and converted from it on.
 #[test]
 fn sliding_rows_of_windows_equal_the_rows_alone() {
     let Some(device) = gpu() else { return };
     let ids = tokens(4500, 0x0051_1DE5);
     let mut rng = Rng(0xD4AF_7001);
     let file = model(Blocks::Attention, GgmlType::F32);
-    for format in [CacheFormat::Q8, CacheFormat::Q5, CacheFormat::Q4] {
+    for format in FORMATS {
         let what = format!("sliding window, K and V as {format:?}");
         let covered = windows_equal_single_rows(
             device,
@@ -389,6 +391,21 @@ fn every_block_gives_a_row_of_a_window_what_it_gives_the_row_alone() {
     }
 }
 
+/// What is on the graphics cards the tests may open, of either backend, with every format of K
+/// and V.
+macro_rules! on_every_backend {
+    ($test:ident) => {
+        if let Some(device) = gpu() {
+            FORMATS.into_iter().for_each(|format| $test(device, format));
+        }
+        if let Some(device) = common::gpu::vulkan() {
+            FORMATS.into_iter().for_each(|format| $test(device, format));
+        }
+    };
+}
+
+type Rig<D> = ares_model::dense::Harness<<D as GpuDevice>::Gpu, Architecture>;
+
 /// A sliding layer kept in a per-sequence ring gives the logits and the
 /// stored state of the same layer kept in full-context pages: two made-up
 /// attention-only models with the same sliding windows, one whose context is
@@ -397,7 +414,10 @@ fn every_block_gives_a_row_of_a_window_what_it_gives_the_row_alone() {
 /// exactly the ring's pages (so every layer stays in the full-context pages).
 #[test]
 fn a_ring_of_sliding_layers_matches_the_full_pages_after_it_wraps() {
-    let Some(device) = gpu() else { return };
+    on_every_backend!(ring_against_pages);
+}
+
+fn ring_against_pages<D: GpuDevice>(device: &D, format: CacheFormat) {
     let file = model(Blocks::Attention, GgmlType::F32);
     let dir = TempDir::new("ring");
     let gguf = Gguf::open(dir.file("model.gguf", &file)).unwrap();
@@ -405,7 +425,7 @@ fn a_ring_of_sliding_layers_matches_the_full_pages_after_it_wraps() {
     let w = Weights::load(&gguf, &c).unwrap();
     let opts = Options {
         precision: Precision::Fast,
-        kv: (CacheFormat::Q8, CacheFormat::Q8),
+        kv: (format, format),
         max_rows: 128,
         logit_rows: 16,
         window_rows: 16,
@@ -418,7 +438,7 @@ fn a_ring_of_sliding_layers_matches_the_full_pages_after_it_wraps() {
         let mut shape = c.shape();
         shape.windows = windows.clone();
         shape.n_ctx = n_ctx;
-        let mut h = Harness::open(device, &shape, &w.tensors(), &opts, 2, 1000).unwrap();
+        let mut h = Rig::<D>::open(device, &shape, &w.tensors(), &opts, 2, 1000).unwrap();
         let ids = tokens(960, 0x000A_11AA);
         let mut out = Vec::new();
         for at in (0..900).step_by(100) {
@@ -445,7 +465,10 @@ fn a_ring_of_sliding_layers_matches_the_full_pages_after_it_wraps() {
     assert!(ring_state > 0, "the ring pages are per-slot state");
     assert_eq!(pages.len(), ring.len());
     for (i, (p, r)) in pages.iter().zip(&ring).enumerate() {
-        assert_eq!(p, r, "step {i}: a ringed sliding layer differs from the full pages");
+        assert_eq!(
+            p, r,
+            "{format:?}, step {i}: a ringed sliding layer differs from the full pages"
+        );
     }
 }
 
@@ -455,7 +478,10 @@ fn a_ring_of_sliding_layers_matches_the_full_pages_after_it_wraps() {
 /// after the ring wraps, the ringed layers give the logits of the same layers in full pages.
 #[test]
 fn a_step_that_touches_one_tile_more_than_the_ring_has_pages_reads_what_the_pages_read() {
-    let Some(device) = gpu() else { return };
+    on_every_backend!(steps_across_tiles);
+}
+
+fn steps_across_tiles<D: GpuDevice>(device: &D, format: CacheFormat) {
     let file = model(Blocks::Attention, GgmlType::F32);
     let dir = TempDir::new("ring-span");
     let gguf = Gguf::open(dir.file("model.gguf", &file)).unwrap();
@@ -463,7 +489,7 @@ fn a_step_that_touches_one_tile_more_than_the_ring_has_pages_reads_what_the_page
     let w = Weights::load(&gguf, &c).unwrap();
     let opts = Options {
         precision: Precision::Fast,
-        kv: (CacheFormat::Q8, CacheFormat::Q8),
+        kv: (format, format),
         max_rows: 128,
         logit_rows: 16,
         window_rows: 16,
@@ -480,10 +506,12 @@ fn a_step_that_touches_one_tile_more_than_the_ring_has_pages_reads_what_the_page
     // 5 ring pages (4 window, 1 step) against 10 context pages; the pages model has exactly 5
     // context pages, so its rings are off.
     let (ring_shape, pages_shape) = (shape_with(1280), shape_with(640));
-    let mut ring = Harness::open(device, &ring_shape, &w.tensors(), &opts, 2, cells).unwrap();
-    let mut pages = Harness::open(device, &pages_shape, &w.tensors(), &opts, 2, cells).unwrap();
+    let mut ring = Rig::<D>::open(device, &ring_shape, &w.tensors(), &opts, 2, cells).unwrap();
+    let mut pages = Rig::<D>::open(device, &pages_shape, &w.tensors(), &opts, 2, cells).unwrap();
     assert!(ring.part().ringed_layers() > 0 && pages.part().ringed_layers() == 0);
-    assert_eq!(ring.part().ring_pages(), 5);
+    if format == CacheFormat::Q8 {
+        assert_eq!(ring.part().ring_entries(), (5, 0));
+    }
     // Two sequences run steps of 128 rows after a first step of 1 or of 127 rows: their steps
     // begin one cell past a tile boundary (at 1, 129, ..., 513, 641, ...) or one cell before
     // one (at 127, 255, ...). The ring wraps from 640. Both end with rows alone.
@@ -507,7 +535,7 @@ fn a_step_that_touches_one_tile_more_than_the_ring_has_pages_reads_what_the_page
             assert_eq!(
                 bits(&a),
                 bits(&b),
-                "slot {slot}: step at {pos} of {len} rows: ring vs pages"
+                "{format:?}, slot {slot}: step at {pos} of {len} rows: ring vs pages"
             );
         }
     }
@@ -520,7 +548,10 @@ fn a_step_that_touches_one_tile_more_than_the_ring_has_pages_reads_what_the_page
 /// that copied no ring bytes leaves the cells of the window before the checkpoint empty.
 #[test]
 fn a_checkpoint_of_a_wrapped_ring_replays_into_another_slot() {
-    let Some(device) = gpu() else { return };
+    on_every_backend!(checkpoint_of_a_ring);
+}
+
+fn checkpoint_of_a_ring<D: GpuDevice>(device: &D, format: CacheFormat) {
     let file = model(Blocks::Attention, GgmlType::F32);
     let dir = TempDir::new("ring-checkpoint");
     let gguf = Gguf::open(dir.file("model.gguf", &file)).unwrap();
@@ -528,7 +559,7 @@ fn a_checkpoint_of_a_wrapped_ring_replays_into_another_slot() {
     let w = Weights::load(&gguf, &c).unwrap();
     let opts = Options {
         precision: Precision::Fast,
-        kv: (CacheFormat::Q8, CacheFormat::Q8),
+        kv: (format, format),
         max_rows: 128,
         logit_rows: 16,
         window_rows: 16,
@@ -540,11 +571,13 @@ fn a_checkpoint_of_a_wrapped_ring_replays_into_another_slot() {
     let cells = 1280;
     let ids = tokens(1200, 0x000A_11CC);
     let mut h =
-        Harness::open_with_checkpoints(device, &shape, &w.tensors(), &opts, 2, cells, 2, 64 << 20)
+        Rig::<D>::open_with_checkpoints(device, &shape, &w.tensors(), &opts, 2, cells, 2, 64 << 20)
             .unwrap();
-    assert_eq!(h.part().ring_pages(), 5, "640 cells: the ring wraps from position 640");
+    if format == CacheFormat::Q8 {
+        assert_eq!(h.part().ring_entries(), (5, 0), "the ring wraps from position 640");
+    }
     assert!(h.part().checkpoint_bytes() > 0, "a checkpoint holds the rings");
-    let run = |h: &mut Harness, slot: u32, from: usize, to: usize, replay: bool| -> Vec<Vec<u32>> {
+    let run = |h: &mut Rig<D>, slot: u32, from: usize, to: usize, replay: bool| -> Vec<Vec<u32>> {
         let mut out = Vec::new();
         let mut pos = from;
         while pos < to {
@@ -587,10 +620,99 @@ fn a_checkpoint_of_a_wrapped_ring_replays_into_another_slot() {
     assert_eq!(h.read_state(1).unwrap(), at_900, "a replayed slot holds the ring of the run");
     // ... and continues as the sequence that ran on.
     let got = run(&mut h, 1, 900, 1100, false);
-    assert_eq!(got, want, "a restored, replayed slot continues like the sequence that ran on");
+    assert_eq!(
+        got, want,
+        "{format:?}: a restored, replayed slot continues like the sequence that ran on"
+    );
     assert_eq!(
         h.read_state(1).unwrap(),
         h.read_state(0).unwrap(),
         "the restored slot's ring equals the one that ran on"
     );
+}
+
+/// Checkpoints at positions inside a step, saved after it: another slot that goes on from each of
+/// them gives the logits of the sequence that ran on, up to what other steps change: the rows
+/// behind the checkpoint are computed again in a step of their own, which rounds differently and
+/// finds a tile converted that the longer step read exact. A ring of another text is a hundred
+/// times further off. The steps begin off the tile boundaries and wrap the ring.
+#[test]
+fn a_checkpoint_inside_a_step_goes_on_as_the_sequence_did() {
+    on_every_backend!(checkpoints_inside_steps);
+}
+
+fn checkpoints_inside_steps<D: GpuDevice>(device: &D, format: CacheFormat) {
+    let file = model(Blocks::Attention, GgmlType::F32);
+    let dir = TempDir::new("ring-inside");
+    let gguf = Gguf::open(dir.file("model.gguf", &file)).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let opts = Options {
+        precision: Precision::Fast,
+        kv: (format, format),
+        max_rows: 300,
+        logit_rows: 16,
+        window_rows: 16,
+        ..Options::default()
+    };
+    let mut shape = c.shape();
+    shape.windows = vec![Some(512); shape.n_layer()];
+    shape.n_ctx = 1920;
+    let ids = tokens(1900, 0x000A_11DD);
+    let (tensors, ram) = (w.tensors(), 128 << 20);
+    let mut h =
+        Rig::<D>::open_with_checkpoints(device, &shape, &tensors, &opts, 2, 1920, 2, ram).unwrap();
+    assert!(h.part().ringed_layers() > 0);
+    let step = |h: &mut Rig<D>, slot: u32, from: usize, to: usize| -> Vec<f32> {
+        let rows = to - from;
+        let at = segment(slot, from, rows, true);
+        h.step(&at, &ids[from..to], &[rows as u32 - 1]).unwrap()
+    };
+    let distance = |a: &[f32], b: &[f32]| -> f64 {
+        let square = |x: f32| f64::from(x) * f64::from(x);
+        let apart: f64 = a.iter().zip(b).map(|(a, b)| square(a - b)).sum();
+        (apart / b.iter().map(|b| square(*b)).sum::<f64>()).sqrt()
+    };
+    let mut worst = 0.0f64;
+    step(&mut h, 0, 0, 37);
+    let mut pos = 37;
+    while pos + 600 <= ids.len() {
+        // Slot 0 takes a step; the checkpoints of its two page boundaries are saved behind it.
+        step(&mut h, 0, pos, pos + 300);
+        let page = pos.next_multiple_of(128);
+        let saves = [page, page + 128].map(|at| ares_runtime::InnerSave {
+            slot: 0,
+            place: u32::from(at != page),
+            position: at as u32,
+        });
+        h.save_inside(&saves).unwrap();
+        let end = pos + 300;
+        let want = step(&mut h, 0, end, end + 100);
+        for save in saves {
+            h.restore_state(1, save.place).unwrap();
+            // The rows behind the checkpoint are computed again, as those of another turn.
+            step(&mut h, 1, save.position as usize, end);
+            let apart = distance(&step(&mut h, 1, end, end + 100), &want);
+            assert!(
+                apart < 2e-2,
+                "{format:?}: from the checkpoint at {} inside the step at {pos}: {apart:.1e}",
+                save.position
+            );
+            worst = worst.max(apart);
+        }
+        pos = end + 100;
+    }
+    eprintln!("RES checkpoints inside steps, {} {format:?}: {worst:.1e}", <D::Gpu as Gpu>::NAME);
+    if format == CacheFormat::Q8 {
+        // The same step behind another text's ring.
+        h.step(&segment(1, 0, 300, true), &tokens(300, 7), &[]).unwrap();
+        for at in (300..pos - 100).step_by(100) {
+            h.step(&segment(1, at, 100, true), &tokens(100, at as u64), &[]).unwrap();
+        }
+        let want = step(&mut h, 0, pos, pos + 100);
+        step(&mut h, 1, pos - 100, pos);
+        let other = distance(&step(&mut h, 1, pos, pos + 100), &want);
+        eprintln!("RES checkpoints inside steps, another ring: {other:.1e}");
+        assert!(other > 0.5, "the logits depend on the ring: {other:.1e}");
+    }
 }

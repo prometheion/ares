@@ -1703,6 +1703,32 @@ fn checkpoints_inside_a_step_serve_a_later_prompt() {
     }
 }
 
+/// A model whose sequences keep nothing but a window of cells saves the state inside every step,
+/// also one no wider than its own rows: a prompt is read in as few steps as without a cache, and
+/// a later prompt finds the checkpoints as it finds those at the ends of steps.
+#[test]
+fn a_model_that_saves_inside_every_step_is_not_cut_at_its_checkpoints() {
+    let mut rng = Rng(22);
+    let prompt = rng.prompt(200);
+    let later = format!("{}{}", head(&prompt, 150), rng.prompt(30));
+    let steps = |inside: bool| {
+        let shape = |c: &mut SyntheticConfig| c.inner_saves = inside;
+        let e = engine(&model(Some(CHECKPOINT), shape), config(256, 16));
+        let first = e.ask(&prompt, 20);
+        assert_eq!(first.run.text, fresh_run(shape, &prompt, 20).text, "inside: {inside}");
+        let c = e.snapshot().counters;
+        assert!(c.checkpoints_saved >= 9, "inside: {inside}, {} checkpoints", c.checkpoints_saved);
+        let second = e.ask(&later, 20);
+        assert_eq!(second.run.text, fresh_run(shape, &later, 20).text, "inside: {inside}");
+        assert!(second.report.cached_tokens >= 128, "{:?}", second.report);
+        assert_eq!(second.report.replayed_rows, 0, "{:?}", second.report);
+        e.consistent();
+        c.steps
+    };
+    let (cut, inside) = (steps(false), steps(true));
+    assert!(inside + 8 <= cut, "{inside} steps with saves inside, {cut} cut at checkpoints");
+}
+
 /// An agent's next turn right after the last (a short turn, then the whole conversation and a
 /// long tool result): the end state of the short turn is saved with the next record, into the
 /// one place there is, and the next turn restores it in that same record. Its rows are read in

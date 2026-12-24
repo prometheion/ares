@@ -92,6 +92,7 @@ pub fn merge_texts() -> Vec<String> {
 /// A complete model file with the vocabulary, in which tests change what they
 /// are about. A key can be replaced or left out; extra keys are added at the end.
 pub struct Tiny {
+    architecture: &'static str,
     model: Option<ares_gguf_value::Str>,
     pre: Option<String>,
     tokens: Option<Vec<String>>,
@@ -117,6 +118,7 @@ mod ares_gguf_value {
 
 pub fn tiny() -> Tiny {
     Tiny {
+        architecture: "tiny",
         model: Some(ares_gguf_value::Str::Text("gpt2".into())),
         pre: Some("qwen35".into()),
         tokens: Some(token_texts()),
@@ -127,6 +129,11 @@ pub fn tiny() -> Tiny {
 }
 
 impl Tiny {
+    pub fn architecture(mut self, name: &'static str) -> Self {
+        self.architecture = name;
+        self
+    }
+
     pub fn model(mut self, model: &str) -> Self {
         self.model = Some(ares_gguf_value::Str::Text(model.into()));
         self
@@ -198,7 +205,7 @@ impl Tiny {
     }
 
     pub fn builder(&self) -> GgufBuilder {
-        let mut b = GgufBuilder::new().str("general.architecture", "tiny");
+        let mut b = GgufBuilder::new().str("general.architecture", self.architecture);
         match &self.model {
             Some(ares_gguf_value::Str::Text(model)) => b = b.str("tokenizer.ggml.model", model),
             Some(ares_gguf_value::Str::Number(n)) => b = b.u32("tokenizer.ggml.model", *n),

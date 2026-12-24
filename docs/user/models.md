@@ -11,7 +11,7 @@ Ares runs three model architectures from GGUF files. A model's id is one of:
 | --- | --- | --- |
 | `qwen35` | Qwen3.8 27B (the tests use synthetic `qwen35` files) | dense, with its MTP block; all of it on the devices |
 | `qwen4exp` | Qwen3.8 Flash-Next, Qwen4 35B-A3B; a dense Qwen4 (a file without experts) | mixture of experts; the experts live in VRAM slots, in a RAM tier and in the model file on the SSD. A dense Qwen4 runs as a dense model, but for the K and V beyond its first pages, which lie in RAM as a mixture's |
-| `muse-glimmer` | Muse Glimmer 1.5 30B (text, and images with `--mmproj`) | dense: three sliding-window attention layers with RoPE, then a global layer without RoPE; sliding layers keep the newest 2048 cells in a per-sequence ring and global layers in the shared pages; a tensor split is supported |
+| `muse-glimmer` | Muse Glimmer 1.5 30B (text, and images with `--mmproj`) | dense: three sliding-window attention layers with RoPE, then a global layer without RoPE; sliding layers keep the newest 2048 cells in a per-sequence ring, whatever `--kv` is, and global layers in the shared pages; a tensor split is supported |
 
 Any other architecture is refused at load ("this build runs qwen35, qwen4exp, muse-glimmer"), and so is a
 file that names none. A split model loads from any of its parts.

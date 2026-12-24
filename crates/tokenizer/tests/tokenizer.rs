@@ -67,6 +67,26 @@ fn qwen4_takes_a_word_that_is_a_token_whole() {
 }
 
 #[test]
+fn muse_glimmer_from_an_older_converter_reads_as_inkling2() {
+    let file = |architecture, pre| tiny().architecture(architecture).pre(pre);
+    let named = |architecture, pre| file(architecture, pre).load("older");
+    let text = "hello world12345\n\n  hello";
+    let inkling2 = named("muse-glimmer", "inkling2").expect("load").encode(text, plain());
+    let older = named("muse-glimmer", "llama4").expect("load").encode(text, plain());
+    assert_eq!(older, inkling2);
+    // It is the same tokenizer: a draft vocabulary made for one serves the other.
+    let print = |architecture, pre| {
+        let (_dir, gguf) = file(architecture, pre).open("older-print");
+        ares_tokenizer::fingerprint(&gguf)
+    };
+    assert_eq!(print("muse-glimmer", "llama4"), print("muse-glimmer", "inkling2"));
+    assert_ne!(print("tiny", "llama4"), print("tiny", "inkling2"));
+    // The name alone says nothing of the vocabulary: any other model with it is refused.
+    let refused = named("tiny", "llama4").map(|_| ()).unwrap_err().to_string();
+    assert!(refused.contains("'llama4'"), "{refused}");
+}
+
+#[test]
 fn cuts_the_text_into_words_before_merging() {
     let t = tiny_tokenizer("words");
     // "hello" and " world" never merge across the space, although "o" + " " ... exists as bytes.

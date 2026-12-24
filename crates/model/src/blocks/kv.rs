@@ -27,6 +27,11 @@
 //! for the model's attention layers, writes into the step's) and brings it up
 //! to date at the start of every step, from [`Forms`].
 //!
+//! The layers with a sliding window keep their cells in rings of the sequences
+//! instead of the engine's pages: a group of their own, with entries, a pool of
+//! exact ones and a table of the same kind, which [`Rings`] fills in
+//! ([`Group::prepare_rings`]).
+//!
 //! The products that feed a group, the norms, the queries and which kernel
 //! runs at which row count are the model's.
 
@@ -46,6 +51,7 @@ use ares_runtime::ModelError;
 
 use super::far::{FarCopies, FarLayers, converted_entry, far_copies_paused};
 use super::forms::{Ahead, Convert, Exhausted, Forms, Reach, exact_slots, window_limit};
+use super::rings::{Place, RingShape, Rings, Work};
 use super::{PAGE_ENTRY, invalid};
 
 /// The exact cells at the end of a sequence that a policy with these formats
@@ -303,6 +309,8 @@ struct TreeSaved<B: Gpu> {
 pub(crate) struct Group<B: Gpu = Cuda> {
     layers: Vec<Layer>,
     forms: Option<Forms>,
+    /// Where the tiles of the rings lie, for the group of the sliding-window layers.
+    rings: Option<Rings>,
     exact: Option<B::DeviceBuffer>,
     /// The table of the group on the device, when it is not the step's.
     own: Option<B::DeviceBuffer>,
@@ -334,7 +342,7 @@ pub(crate) struct Group<B: Gpu = Cuda> {
 }
 
 impl<B: Gpu> Group<B> {
-    /// The group of `layers`, whose K and V are in `formats`, with `slots`
+    /// The group of `layers` in the engine's pages, whose K and V are in `formats`, with `slots`
     /// exact slots (none for a group without exact entries). `own_table` gives
     /// the group a table of its own; a group with exact entries has one when
     /// it is not the step's (`step_table`: its entries are written into the
@@ -353,8 +361,65 @@ impl<B: Gpu> Group<B> {
         own_table: bool,
         tree_rows: u32,
     ) -> Result<Self, ModelError> {
+        // Without layers in the pages (all of them in rings, or none on this device) there is
+        // nothing to keep exact.
+        let slots = if layers.is_empty() { 0 } else { slots };
+        let forms =
+            (slots > 0).then(|| Forms::new(slots, pages, newest_cells(formats.0, formats.1)));
+        Self::with_tiles(
+            device, ledger, what, layers, forms, None, slots, max_slots, stride, own_table,
+            tree_rows,
+        )
+    }
+
+    /// The group of the sliding-window `layers` whose cells lie in rings of `shape`, one per
+    /// sequence, outside the engine's pages. Its table is its own.
+    pub(crate) fn of_rings<D: GpuDevice<Gpu = B>>(
+        device: &D,
+        ledger: &mut Ledger,
+        what: &str,
+        layers: Vec<Layer>,
+        shape: RingShape,
+        max_slots: u32,
+        stride: u32,
+    ) -> Result<Self, ModelError> {
+        let rings = Rings::new(shape, max_slots);
+        let exact = rings.exact_entries();
+        // The rows of a draft tree have no commit into a ring: a model with rings verifies
+        // chains (`DenseArchitecture::DRAFT_TREES`).
+        let tree_rows = 0;
+        Self::with_tiles(
+            device,
+            ledger,
+            what,
+            layers,
+            None,
+            Some(rings),
+            exact,
+            max_slots,
+            stride,
+            true,
+            tree_rows,
+        )
+    }
+
+    /// The group of `layers` whose tiles `forms` or `rings` places, with `slots` entries in its
+    /// exact pool.
+    #[allow(clippy::too_many_arguments)]
+    fn with_tiles<D: GpuDevice<Gpu = B>>(
+        device: &D,
+        ledger: &mut Ledger,
+        what: &str,
+        layers: Vec<Layer>,
+        forms: Option<Forms>,
+        rings: Option<Rings>,
+        slots: u32,
+        max_slots: u32,
+        stride: u32,
+        own_table: bool,
+        tree_rows: u32,
+    ) -> Result<Self, ModelError> {
         let device = ares_gpu::device_of(device);
-        let newest = newest_cells(formats.0, formats.1);
         let geos: Vec<CacheGeometry> = layers.iter().map(|layer| layer.geo).collect();
         let entries = max_slots as usize * stride as usize;
         let exact_bytes = exact_pool_bytes(&geos, slots);
@@ -419,7 +484,8 @@ impl<B: Gpu> Group<B> {
         };
         Ok(Self {
             layers,
-            forms: (slots > 0).then(|| Forms::new(slots, pages, newest)),
+            forms,
+            rings,
             exact: (slots > 0).then(|| B::DeviceBuffer::new(device, exact_bytes)).transpose()?,
             own,
             stride,
@@ -433,39 +499,6 @@ impl<B: Gpu> Group<B> {
             copies: None,
             tree,
         })
-    }
-
-    /// Gives a ring group's table the mapping of every sequence slot's logical
-    /// tile to the slot's ring page. The ring group keeps no conductor entries:
-    /// its table is static for the life of the part.
-    pub(crate) fn init_ring_table(
-        &mut self,
-        max_slots: u32,
-        ring_pages: u32,
-    ) -> Result<(), ModelError> {
-        let Some(own) = &self.own else {
-            return Err(invalid("a ring group needs a table of its own"));
-        };
-        if ring_pages == 0 || self.mirror.is_empty() {
-            return Err(invalid("a ring group has no ring pages"));
-        }
-        // The table is written once, below, and `prepare` never runs for a ring group: the
-        // pinned stage that `prepare_table` would fill has no use. (A group with a table of
-        // its own and no exact slots elsewhere needs it, for it is the only writer of that
-        // table.)
-        self.stage = None;
-        let stride = self.stride as usize;
-        let mut bytes = Vec::with_capacity(self.mirror.len() * 4);
-        for slot in 0..max_slots {
-            let base = slot * ring_pages;
-            for tile in 0..stride {
-                let entry = (base + (tile as u32 % ring_pages)) | super::PAGE_ENTRY;
-                self.mirror[slot as usize * stride + tile] = entry;
-                bytes.extend_from_slice(&entry.to_le_bytes());
-            }
-        }
-        own.write(0, &bytes)?;
-        Ok(())
     }
 
     /// The converted entries of the pages from `far.near` on lie in a far pool
@@ -652,9 +685,14 @@ impl<B: Gpu> Group<B> {
         }
     }
 
+    /// The layers of the group.
+    pub(crate) fn layers(&self) -> std::slice::Iter<'_, Layer> {
+        self.layers.iter()
+    }
+
     /// The group has exact entries.
     pub(crate) fn has_exact(&self) -> bool {
-        self.forms.is_some()
+        self.exact.is_some()
     }
 
     /// Bytes the pool and the table take on the device.
@@ -775,7 +813,10 @@ impl<B: Gpu> Group<B> {
     /// from a position inside the window on, in the step last prepared, while
     /// the group's table names its exact entry.
     pub(crate) fn ahead(&self, slot: u32) -> Option<Ahead> {
-        self.forms.as_ref().and_then(|forms| forms.ahead(slot))
+        match &self.rings {
+            Some(rings) => rings.ahead(slot),
+            None => self.forms.as_ref().and_then(|forms| forms.ahead(slot)),
+        }
     }
 
     /// The shadow rows of the draft windows of `segments` in the step last prepared
@@ -828,8 +869,131 @@ impl<B: Gpu> Group<B> {
         for &(slot, accepted) in accepted {
             let Some(&(_, pos0)) = self.windows.iter().find(|(s, _)| *s == slot) else { continue };
             self.settled(slot, pos0 + accepted, conductor);
+            if let Some(rings) = &mut self.rings {
+                rings.settled(slot, pos0 + accepted);
+            }
         }
         self.windows.clear();
+    }
+
+    /// [`Group::prepare`] for the group of the rings, whose converted entries start at `pool`:
+    /// settles what the steps before left, for every sequence, and names the entries of the
+    /// tiles the rows read and write in the group's table.
+    pub(crate) fn prepare_rings(
+        &mut self,
+        kernels: Option<&B::AttentionKernels>,
+        stream: &B::Stream,
+        reaches: &[Reach],
+        pool: DevicePtr,
+        status: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let rings = self.rings.as_mut().ok_or_else(|| invalid("a group without rings"))?;
+        let work = rings.prepare(reaches).map_err(invalid)?;
+        let rings = &*rings;
+        let place = |slot: u32, tile: u32| match rings.place(slot, tile) {
+            Place::Exact(entry) => entry,
+            Place::Converted(entry) => entry | PAGE_ENTRY,
+        };
+        let runs = reaches.iter().map(|r| (r.slot, rings.live(r.slot)));
+        let table = self.own.as_ref().map(|buffer| buffer.ptr());
+        let sent = &mut self.sent[0];
+        write_table::<B>(
+            stream,
+            table.ok_or_else(|| invalid("the rings have no table"))?,
+            (&mut self.mirror, self.stage.as_mut(), self.stride),
+            (sent, &mut self.sending[0]),
+            runs,
+            place,
+        )?;
+        self.windows.clear();
+        self.windows.extend(reaches.iter().filter(|r| !r.settles).map(|r| (r.slot, r.pos0)));
+        self.carry_out(kernels, stream, pool, status, &work, 1)
+    }
+
+    /// Settles the rings, so that the entries of `slot` are those of its position and can be
+    /// saved. An error when a commit of the slot is missing.
+    pub(crate) fn settle_rings(
+        &mut self,
+        kernels: Option<&B::AttentionKernels>,
+        stream: &B::Stream,
+        slot: u32,
+        pool: DevicePtr,
+        status: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let Some(rings) = &mut self.rings else { return Ok(()) };
+        let work = rings.settle_for_save(slot).map_err(invalid)?;
+        self.carry_out(kernels, stream, pool, status, &work, 0)
+    }
+
+    /// The ring of `slot` holds what a checkpoint saved.
+    pub(crate) fn restored_ring(&mut self, slot: u32) {
+        if let Some(rings) = &mut self.rings {
+            rings.restored(slot);
+        }
+    }
+
+    /// Settles the rings behind a step for checkpoints at positions inside its rows (`points`:
+    /// the slot and the cells, by position for each slot), and calls `save` with the number of
+    /// each once the slot's entries are those of its position.
+    pub(crate) fn settle_rings_inside(
+        &mut self,
+        kernels: Option<&B::AttentionKernels>,
+        stream: &B::Stream,
+        pool: DevicePtr,
+        status: DevicePtr,
+        points: &[(u32, u32)],
+        mut save: impl FnMut(usize) -> Result<(), ModelError>,
+    ) -> Result<(), ModelError> {
+        let rings = self.rings.as_mut().ok_or_else(|| invalid("a group without rings"))?;
+        let works: Vec<Work> = points
+            .iter()
+            .map(|&(slot, cells)| rings.settle_inside(slot, cells))
+            .collect::<Result<_, _>>()
+            .map_err(invalid)?;
+        // One upload for all of them: a second one would wait for the step to run.
+        let jobs: Vec<Convert> = works.iter().flat_map(|w| w.convert.iter().copied()).collect();
+        let mut at = match jobs.is_empty() {
+            true => DevicePtr::NULL,
+            false => self.upload(stream, &jobs, 0)?,
+        };
+        for (i, work) in works.iter().enumerate() {
+            let n = work.convert.len() as u32;
+            self.convert_uploaded(kernels, stream, pool, status, at, n)?;
+            self.move_entries(stream, work)?;
+            save(i)?;
+            if n > 0 {
+                at = at.offset(u64::from(n) * 8);
+            }
+        }
+        Ok(())
+    }
+
+    /// Queues the conversions of `work` and the moves behind them, in every layer.
+    fn carry_out(
+        &mut self,
+        kernels: Option<&B::AttentionKernels>,
+        stream: &B::Stream,
+        pool: DevicePtr,
+        status: DevicePtr,
+        work: &Work,
+        region: usize,
+    ) -> Result<(), ModelError> {
+        self.convert(kernels, stream, pool, status, &work.convert, region)?;
+        self.move_entries(stream, work)
+    }
+
+    /// Queues the moves of `work` in every layer.
+    fn move_entries(&self, stream: &B::Stream, work: &Work) -> Result<(), ModelError> {
+        for layer in self.layers.iter().filter(|_| !work.moves.is_empty()) {
+            let entry = layer.geo.exact_entry_bytes();
+            let place = |number: u32| self.exact().offset(layer.exact + u64::from(number) * entry);
+            for m in &work.moves {
+                // SAFETY: both entries are in the exact pool of the layer, and a step entry is
+                // never a sequence's own.
+                unsafe { stream.copy(place(m.to), place(m.from), entry as usize)? };
+            }
+        }
+        Ok(())
     }
 
     /// The first part of [`Group::prepare`]: the forms and the table. Returns
@@ -855,55 +1019,23 @@ impl<B: Gpu> Group<B> {
         if self.mirror.is_empty() {
             return Ok(Vec::new());
         }
-        self.wait_sent(0)?;
-        let Some(stage) = &mut self.stage else { return Ok(Vec::new()) };
-        let table = self.own.as_ref().map_or(step_table, |buffer| buffer.ptr());
-        let mut used = 0usize;
-        for r in reaches {
-            let base = r.slot as usize * stride;
-            let mut tile = 0u32;
-            let end = r.tiles().end;
-            while tile < end {
-                let near = self.far.as_ref().map(|far| far.near);
-                let want = |tile: u32| {
-                    let page = conductor[base + tile as usize] & !PAGE_ENTRY;
-                    match self.forms.as_ref().map(|forms| forms.entry(page, PAGE_ENTRY)) {
-                        Some(exact) if exact & PAGE_ENTRY == 0 => exact,
-                        _ => converted_entry(near, page),
-                    }
-                };
-                if self.mirror[base + tile as usize] == want(tile) {
-                    tile += 1;
-                    continue;
-                }
-                // A run of entries that differ is written with one copy.
-                let first = tile;
-                while tile < end && self.mirror[base + tile as usize] != want(tile) {
-                    let value = want(tile);
-                    self.mirror[base + tile as usize] = value;
-                    let at = used * 4;
-                    stage[at..at + 4].copy_from_slice(&value.to_le_bytes());
-                    used += 1;
-                    tile += 1;
-                }
-                let n = (tile - first) as usize;
-                // SAFETY: the run is `n` entries of the sequence's row of the
-                // table, which holds `stride` entries per slot, and the staged
-                // words are in the pinned buffer, which is not written again
-                // before the step has run.
-                unsafe {
-                    stream.copy_from_host(
-                        table.offset((base as u64 + u64::from(first)) * 4),
-                        stage.as_ptr().add((used - n) * 4),
-                        n * 4,
-                    )?;
-                }
+        let near = self.far.as_ref().map(|far| far.near);
+        let forms = self.forms.as_ref();
+        let entry = |slot: u32, tile: u32| {
+            let page = conductor[slot as usize * stride + tile as usize] & !PAGE_ENTRY;
+            match forms.map(|forms| forms.entry(page, PAGE_ENTRY)) {
+                Some(exact) if exact & PAGE_ENTRY == 0 => exact,
+                _ => converted_entry(near, page),
             }
-        }
-        if used > 0 {
-            self.sent[0].record(stream)?;
-            self.sending[0] = true;
-        }
+        };
+        write_table::<B>(
+            stream,
+            self.own.as_ref().map_or(step_table, |buffer| buffer.ptr()),
+            (&mut self.mirror, self.stage.as_mut(), self.stride),
+            (&mut self.sent[0], &mut self.sending[0]),
+            reaches.iter().map(|r| (r.slot, r.tiles())),
+            entry,
+        )?;
         Ok(self.forms.as_mut().map(Forms::take_jobs).unwrap_or_default())
     }
 
@@ -922,8 +1054,24 @@ impl<B: Gpu> Group<B> {
         if jobs.is_empty() {
             return Ok(());
         }
-        let kernels = kernels.ok_or_else(|| invalid("attention kernels"))?;
         let device_jobs = self.upload(stream, jobs, region)?;
+        self.convert_uploaded(kernels, stream, pages, status, device_jobs, jobs.len() as u32)
+    }
+
+    /// Queues the `n` conversions that lie at `device_jobs`, in every layer of the group.
+    fn convert_uploaded(
+        &self,
+        kernels: Option<&B::AttentionKernels>,
+        stream: &B::Stream,
+        pages: DevicePtr,
+        status: DevicePtr,
+        device_jobs: DevicePtr,
+        n: u32,
+    ) -> Result<(), ModelError> {
+        if n == 0 {
+            return Ok(());
+        }
+        let kernels = kernels.ok_or_else(|| invalid("attention kernels"))?;
         for layer in &self.layers {
             let far = self.far_of(layer)?;
             // SAFETY: the jobs name exact slots and pages of the pools of this
@@ -934,7 +1082,7 @@ impl<B: Gpu> Group<B> {
                     stream,
                     &layer.geo,
                     device_jobs,
-                    jobs.len() as u32,
+                    n,
                     self.exact().offset(layer.exact),
                     pages.offset(layer.pool),
                     far,
@@ -1106,40 +1254,31 @@ impl<B: Gpu> Group<B> {
             let end = pos0 + s.n_rows;
             let need = end.div_ceil(ENTRY_CELLS) as usize;
             let entries = &self.entries(conductor)[table as usize..table as usize + need];
-            let sparse = |planner: &mut B::Planner,
-                          rows: Range<u32>,
-                          entries: &[u32],
-                          alone: bool,
-                          swap: Option<(u32, u32)>| {
-                for i in rows {
-                    let pos = pos0 + i;
-                    let range = window_start(pos, window)..pos + 1;
-                    let ranges = std::slice::from_ref(&range);
-                    if alone {
-                        planner.sparse_alone(table, entries, s.row0 + i, pos, ranges, swap);
-                    } else {
-                        planner.sparse(table, entries, s.row0 + i, pos, ranges);
-                    }
-                }
-            };
             if !(s.direct && s.n_rows > 1) {
+                let alone = |planner: &mut B::Planner, rows: Range<u32>, swap| {
+                    for i in rows {
+                        let pos = pos0 + i;
+                        let range = window_start(pos, window)..pos + 1;
+                        let ranges = std::slice::from_ref(&range);
+                        planner.sparse_alone(table, entries, s.row0 + i, pos, ranges, swap);
+                    }
+                };
                 // A decode row or a row of a draft window: planned as the row alone would
                 // be, and from the position a tile leaves the newest cells on it reads the
                 // tile converted ([`Group::ahead`]).
                 match self.ahead(s.slot).filter(|a| pos0 < a.from && a.from < end) {
-                    None => sparse(planner, 0..s.n_rows, entries, true, None),
+                    None => alone(planner, 0..s.n_rows, None),
                     Some(a) => {
                         let before = a.from - pos0;
-                        sparse(planner, 0..before, entries, true, None);
+                        alone(planner, 0..before, None);
                         let swap = Some((a.tile, self.converted_entry(a.page)));
-                        sparse(planner, before..s.n_rows, entries, true, swap);
+                        alone(planner, before..s.n_rows, swap);
                     }
                 }
                 continue;
             }
-            // A prompt segment: rows before the window starts are causal dense rows, which
-            // the prompt kernel batches; rows past it become sliding prompt tiles when their
-            // entries are all converted (the ring layers').
+            // A prompt segment: rows before the window starts are causal dense rows, rows past
+            // it sliding prompt tiles; the prompt kernel batches both.
             let dense = if pos0 < window { (window - pos0).min(s.n_rows) } else { 0 };
             if dense > 0 {
                 planner.dense(table, entries, s.row0, dense, pos0);
@@ -1148,13 +1287,7 @@ impl<B: Gpu> Group<B> {
             if rest == 0 {
                 continue;
             }
-            let rest_pos = pos0 + dense;
-            let first_tile = (window_start(rest_pos, window) / ENTRY_CELLS) as usize;
-            if entries[first_tile..].iter().all(|e| e & PAGE_ENTRY != 0) {
-                planner.sliding(table, entries, s.row0 + dense, rest, rest_pos, window);
-            } else {
-                sparse(planner, dense..s.n_rows, entries, false, None);
-            }
+            planner.sliding(table, entries, s.row0 + dense, rest, pos0 + dense, window);
         }
     }
 
@@ -1706,17 +1839,64 @@ impl<B: Gpu> Group<B> {
     }
 }
 
-impl Group {
-    /// The most rows of a draft window of a group, when its formats bound
-    /// them ([`draft_window_limit`]), for the code that names the group of CUDA.
-    pub(crate) fn window_limit(k: CacheFormat, v: CacheFormat) -> Option<u32> {
-        draft_window_limit(k, v)
+/// Brings a group's `table` on the device up to date: for each run of tiles of a sequence's
+/// slot, the entries `entry` gives that differ from the mirror of the table, staged and sent.
+/// `sent` is the event behind the last copy from the stage, and whether it is on its way.
+fn write_table<B: Gpu>(
+    stream: &B::Stream,
+    table: DevicePtr,
+    (mirror, stage, stride): (&mut [u32], Option<&mut B::PinnedBuffer>, u32),
+    (sent, sending): (&mut B::Event, &mut bool),
+    runs: impl Iterator<Item = (u32, Range<u32>)>,
+    entry: impl Fn(u32, u32) -> u32,
+) -> Result<(), ModelError> {
+    if std::mem::take(sending) {
+        sent.synchronize()?;
     }
+    let Some(stage) = stage else { return Ok(()) };
+    let mut used = 0usize;
+    for (slot, tiles) in runs {
+        let base = (slot * stride) as usize;
+        let (mut tile, end) = (tiles.start, tiles.end);
+        while tile < end {
+            if mirror[base + tile as usize] == entry(slot, tile) {
+                tile += 1;
+                continue;
+            }
+            // A run of entries that differ is written with one copy.
+            let first = tile;
+            while tile < end && mirror[base + tile as usize] != entry(slot, tile) {
+                let value = entry(slot, tile);
+                mirror[base + tile as usize] = value;
+                let at = used * 4;
+                stage[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                used += 1;
+                tile += 1;
+            }
+            let n = (tile - first) as usize;
+            // SAFETY: the run is `n` entries of the sequence's row of the
+            // table, which holds `stride` entries per slot, and the staged
+            // words are in the pinned buffer, which is not written again
+            // before the step has run.
+            unsafe {
+                stream.copy_from_host(
+                    table.offset((base as u64 + u64::from(first)) * 4),
+                    stage.as_ptr().add((used - n) * 4),
+                    n * 4,
+                )?;
+            }
+        }
+    }
+    if used > 0 {
+        sent.record(stream)?;
+        *sending = true;
+    }
+    Ok(())
 }
 
 /// The most rows of a draft window of a group whose K and V are in these
 /// formats, when the formats bound them (`forms::window_limit`).
-pub(crate) fn draft_window_limit(k: CacheFormat, v: CacheFormat) -> Option<u32> {
+pub fn draft_window_limit(k: CacheFormat, v: CacheFormat) -> Option<u32> {
     has_exact(k, v).then(|| window_limit(newest_cells(k, v)))
 }
 
