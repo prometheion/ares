@@ -2449,6 +2449,7 @@ fn log_taken<B: MixtureGpu>(
                 "{all} in the file: {vram} fit in VRAM, {ram_slots} in RAM ({}){}",
                 Bytes(ram_bytes),
                 match outside {
+                    0 if vram + ram_slots > all => ", some of them in both".to_owned(),
                     0 => String::new(),
                     more => format!(", {more} are read from the drive when they are needed"),
                 }
