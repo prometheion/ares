@@ -598,3 +598,61 @@ claves en `/tmp/ds4-mapping-report.md`.
   la aceptación real del q2) antes de fijar DSpark como mejora de velocidad.
 - Anillo DSpark aún no está en checkpoints de caché de prefijo; la verificación
   mantiene la salida exacta aunque los borradores restaurados se rechacen.
+
+## DSpark: pasada de draft acelerada y verificación (2026-12-24)
+
+- Pasada de draft en `runtime/dspark.rs`:
+  - Carles Markov en dispositivo: `markov_w2` (BF16) con `matvec_precise` por
+    token; `markov_w1` se decodifica en host por fila; argmax y confianza en host.
+    Se eliminó la copia host de `markov_w2_raw` (66 MiB).
+  - Productos densos y de expertos por lotes sobre las filas del bloque (trozos
+    de hasta `MAX_BATCH=8`): `q_a/q_b/kv`, `output_a` por grupos con
+    `copy_strided`, `output_b`, router, expert compartido, gate/up/down de
+    expertos enrutados y cabeza de salida; `act_x` precomputa activaciones por
+    fila. Expertos con `matvec_exact` f32 (antes `matvec` int8).
+  - Test GPU nuevo en `runtime/dspark.rs` contra la referencia CPU con el fichero
+    real (`ARES_TEST_CUDA=1`, `ARES_TEST_DSPARK_FILE`): siembra de anillos y draft
+    con cabeza cero, embeddings/taps sintéticos; tokens Markov idénticos y
+    diferencia de confianza 3.9e-5 con expertos f32 exactos (2.2e-4 con int8).
+  - Coste de draft (warmup `dflash by drafts`, 1..5 drafts, 2080 Ti, UD-IQ1_S,
+    DSpark IQ2_XXS, `--ram 53G`, `ARES_CUDA_ARCHS=75`):
+    - antes: 100.3 / 148.2 / 208.3 / 254.5 / 300.6 ms;
+    - Markov GPU + lotes con `matvec` int8: 21.4 / 21.1 / 25.2 / 25.6 / 26.6 ms;
+    - con expertos f32 exactos (elegido): 35.1 / 35.3 / 37.1 / 40.3 / 41.3 ms.
+- Exactitud de salida (mismo build, caché fresca, `--context 131072 --parallel 1`,
+  puerto 18083, carga del host ~3–5):
+  - Prompt EN "Write a short sentence about the ocean." 24 tokens:
+    - sin drafter: 4105 ms eval, 5.60 tok/s, `token_hash` b13b8523b3c26d25;
+    - con DSpark (verificación por filas): 6903 ms eval, 3.33 tok/s,
+      `token_hash` b13b8523b3c26d25 (texto idéntico), aceptación global 11/27,
+      `dflash` 9/15 (pos 0: 6/8 = 75 %, pos 1: 1/4 = 25 %), `ngram` 2/3.
+  - Prompt "The capital of France is" 24 tokens: sin drafter 4133 ms, 5.57 tok/s,
+    hash 6f63b6e4f5a5e39a; con DSpark 7581 ms, 3.03 tok/s, hash idéntico.
+    `dflash` 3/11 (pos 0: 3/9 = 33 %, pos 1: 0/2).
+  - El test GPU contra la referencia descarta un fallo de geometría/Markov; la
+    baja aceptación del segundo borrador es calidad del drafter IQ2_XXS (y del
+    trunk q8 por defecto, que ya cae en bucles en esos prompts).
+  - Memoria: 18.42 GiB VRAM tomados (6.15 densos, 6.52 slots, 3.92 DSpark,
+    buffers/páginas), 1.84 GiB libres; RSS ~52.1 GiB; carga 48.9 s.
+- Verificación:
+  - La ruta por filas (exacta) sigue costando ~36 filas objetivo para 24 tokens
+    en el prompt EN (verifica la ventana entera aunque falle el primer borrador):
+    318 ms/token vs 178 ms/token sin drafter. Los snapshots de estado por fila
+    (~5.2 MiB) no son el cuello; las filas seriales sí.
+  - Se probó una ruta batch layer-major para ventanas verify (prefill path) con
+    snapshot pre-ventana, snapshots de pending por fila y restauración de celdas
+    del anillo sobrescritas por filas rechazadas (compilado y medido, revertido):
+    precios warmup de ventana 4/5/6 filas 324/332/349 ms (vs 313/370/454 serial),
+    pero con tokens distintos en real 5.36 s / 4.29 tok/s en el prompt EN (vs
+    4.10 s / 5.60 sin drafter) y **texto distinto** ("The ocean has fish..." vs
+    "The ocean is deep..."): la ruta prefill usa otra aritmética (matmul tensor
+    core f16, `finish_f32`, atención prompt) y rompe la salida exacta. Revertido.
+  - Siguiente trabajo para ganar velocidad: verificación por lotes con la
+    aritmética exacta de la ruta decode (matvec decode por fila agrupado por
+    experto + `finish_exact` + atención directa) o una ventana más corta cuando
+    la confianza calibrada del segundo borrador es baja; con aceptación ~60 % en
+    pos 0 y el coste de expertos del tier SSD, batchear solo ahorra poco.
+- Checks host: `cargo fmt --all --check`, clippy `-p ares-model -p ares-server
+  --all-targets -- -D warnings`, `cargo check --workspace` con
+  `ARES_CUDA_ARCHS=75`, `cargo test -p ares-model --lib deepseek41::runtime::`
+  (63 OK), test GPU DSpark real, `python3 tools/check-doc-links.py`.
