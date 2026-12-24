@@ -69,7 +69,8 @@ Unicode case (upper is anything but a lowercase letter, lower anything but an up
 case one, as `o200k_words` of llama.cpp since ggml-org/llama.cpp#35163; the earlier ASCII-only
 rule of `tekken_words_c` is gone), numbers in runs of up to three, punctuation with
 one leading space and trailing `\r\n/`, and llama.cpp's `ignore_merges`: a pre-tokenized word
-that is a token is that token. The chat template writes ATEM turns: assistant replies are named
+that is a token is that token. Files from converters older than the name say `llama4`, with
+the same vocabulary and merges, and are read the same way. The chat template writes ATEM turns: assistant replies are named
 channels (`<|start|>assistant to=self<|message|>...<|eom|>`, then commentary/user content or one
 channel per tool call) and tool calls are `<atem:function_calls>` bodies. The channel framing is
 read off the template: `self` goes to reasoning, other recipients to content (where the tool

@@ -257,6 +257,9 @@ impl Vocab {
             "qwen35" => Pre::Qwen35,
             "qwen4" => Pre::Qwen4,
             "inkling2" => Pre::Inkling2,
+            // Converters older than the name wrote GPT-4o's into Muse Glimmer's files, whose
+            // vocabulary and merges are the same.
+            "llama4" if gguf.str("general.architecture") == Some("muse-glimmer") => Pre::Inkling2,
             other => return Err(Error::UnsupportedPre { pre: other.to_owned() }),
         };
         // These change the text before the vocabulary sees it, and only for other
