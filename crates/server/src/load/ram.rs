@@ -5,8 +5,8 @@
 //! What the engine needs to run at all is taken from the limit first: its
 //! step buffers and what a model or the prompt cache cannot do without (the
 //! image tower's weights in RAM, a token embedding table in page-locked
-//! memory, two checkpoint places, the pages and checkpoints on their way to
-//! the prompt cache on SSD). A limit below their sum is refused, and the
+//! memory, the checkpoint places the prompt cache always keeps, the pages and
+//! checkpoints on their way to the prompt cache on SSD). A limit below their sum is refused, and the
 //! refusal names every share. The rest goes to the tier of experts first,
 //! where the model has one, and to the prompt cache in RAM.
 
@@ -86,6 +86,8 @@ pub(crate) struct Budget {
     tower: u64,
     /// One checkpoint of recurrent state over all devices.
     checkpoint: u64,
+    /// The checkpoint places the prompt cache always keeps.
+    places: u32,
     /// What the prompt cache keeps whatever the machine has: a checkpoint
     /// place as the devices lock it ([`ares_runtime::PrefixCache::floor_bytes`]), and with
     /// a store on SSD the pages that state passes through.
@@ -149,9 +151,10 @@ impl Budget {
         });
         let durable = ssd.as_ref().and_then(|_| model.durable(CELLS_PER_PAGE));
         let transit = durable.as_ref().map_or(0, SsdConfig::transit_ram);
-        // The one place the cache keeps whatever the machine has, as the
+        // The places the cache keeps whatever the machine has, as the
         // devices lock it: a chunk of places where places share one (#78).
-        let place = cache.as_ref().map_or(0, |cache| cache.floor_bytes());
+        let place =
+            cache.as_ref().map_or(0, |cache| cache.floor_bytes(parallel, durable.is_some()));
         let floor = place + durable.as_ref().map_or(0, SsdConfig::floor_pages);
         let mut budget = Self {
             ram: 0,
@@ -160,6 +163,7 @@ impl Budget {
             table,
             tower,
             checkpoint,
+            places: ares_runtime::floor_places(parallel, durable.is_some()),
             floor,
             transit,
             ssd,
@@ -247,21 +251,21 @@ impl Budget {
         match (self.floor, self.durable, self.rest) {
             (0, _, _) => {}
             (_, true, _) => needs.push((
-                "two checkpoints of recurrent state (the newest and the one its request resumed \
-                 from) and the pages on their way to the prompt cache on SSD or back \
+                "the checkpoints of recurrent state the prompt cache always keeps (three with \
+                 --cache) and the pages on their way to the prompt cache on SSD or back \
                  (page-locked)",
                 self.floor,
             )),
             (_, false, Rest::Cache) => needs.push((
-                "two checkpoints of recurrent state (the newest and the one its request resumed \
-                 from), which the prompt cache in RAM keeps whatever the machine has \
+                "the checkpoints of recurrent state (one for each request that can run at once \
+                 and two more), which the prompt cache in RAM keeps whatever the machine has \
                  (page-locked)",
                 self.floor,
             )),
             (_, false, Rest::Experts) => needs.push((
-                "two checkpoints of recurrent state (the newest and the one its request resumed \
-                 from), which the prompt cache in RAM keeps whatever the tier of experts holds \
-                 (page-locked)",
+                "the checkpoints of recurrent state (one for each request that can run at once \
+                 and two more), which the prompt cache in RAM keeps whatever the tier of experts \
+                 holds (page-locked)",
                 self.floor,
             )),
         }
@@ -320,17 +324,19 @@ impl Budget {
                     (0, _) => String::new(),
                     (_, true) => format!(
                         ", down to {} that state passes through on its way to the prompt cache's \
-                         store on SSD and back, two checkpoint places as the devices lock them \
+                         store on SSD and back, {} checkpoint places as the devices lock them \
                          and pages, which are kept whatever the machine has; only what leaves \
                          RAM is written there, and what is worth keeping when the model is \
                          unloaded",
-                        Bytes(self.floor)
+                        Bytes(self.floor),
+                        self.places
                     ),
                     (_, false) => format!(
-                        ", down to {}, two checkpoint places as the devices lock them (the \
-                         newest and the one its request resumed from; a chunk of places where \
+                        ", down to {}, {} checkpoint places as the devices lock them (one for \
+                         each request that can run at once and two more; a chunk of places where \
                          places are small), which are kept whatever the machine has",
-                        Bytes(self.floor)
+                        Bytes(self.floor),
+                        self.places
                     ),
                 }
             ),
@@ -350,15 +356,17 @@ impl Budget {
                     (0, _) => String::new(),
                     (bytes, true) => format!(
                         ", and {} that state passes through on its way to the prompt cache's \
-                         store on SSD and back, two checkpoint places as the devices lock them \
+                         store on SSD and back, {} checkpoint places as the devices lock them \
                          and pages, which the cache keeps whatever the tier holds",
-                        Bytes(bytes)
+                        Bytes(bytes),
+                        self.places
                     ),
                     (bytes, false) => format!(
-                        ", and {} for two checkpoint places as the devices lock them (the \
-                         newest and the one its request resumed from; a chunk of places where \
+                        ", and {} for {} checkpoint places as the devices lock them (one for \
+                         each request that can run at once and two more; a chunk of places where \
                          places are small), which the cache keeps whatever the tier holds",
-                        Bytes(bytes)
+                        Bytes(bytes),
+                        self.places
                     ),
                 },
             ),
@@ -490,6 +498,7 @@ mod tests {
             table: 0,
             tower: 0,
             checkpoint: 64 * MIB,
+            places: 4,
             floor: 256 * MIB,
             transit,
             ssd: None,

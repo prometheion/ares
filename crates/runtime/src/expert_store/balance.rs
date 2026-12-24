@@ -13,13 +13,15 @@ use std::time::{Duration, Instant};
 
 use ares_weights::{LayerNeed, SplitRule, split_slots};
 
+use crate::ram::ExpertsWorth;
+
 use super::{ExpertStore, Place, READ_MS_GUESS, SlotDevice, StoreError, Worth};
 
 /// The most steps of a [`Worth`] the store tells the pool.
 const WORTH_STEPS: usize = 64;
 
 /// The steps the mean of a layer's picks a step follows ([`ExpertStore::tally_picks`]): as
-/// many as the prompt cache's worth is measured over (`conductor/worth.rs`).
+/// many as between two weighings of the prompt cache (`cache/weigh.rs`).
 const PICKS_SPAN: f64 = 64.0;
 
 /// Which of a pool's layers give `need` slots by value per byte (#211): each next slot the one
@@ -145,8 +147,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         }
         let mut shares: Vec<f64> = heat.iter().map(|h| f64::from(h.max(0.0)) / total).collect();
         shares.sort_by(|a, b| b.total_cmp(a));
-        let read = self.read_ms.or(READ_MS_GUESS) / 1e3;
-        let per_byte = self.picks_per_step * read / self.ram_slot_room(layer) as f64;
+        let per_byte = self.picks_per_step * self.drive_seconds();
         let skip = self.vram.slots(layer);
         let planned = self.ram.locals(layer).len();
         Some(
@@ -161,26 +162,39 @@ impl<D: SlotDevice> ExpertStore<D> {
         self.pieces.layout.slot_room(self.ram.pool_of[layer])
     }
 
-    /// The bytes of the tier in RAM worth more per byte than `per_byte`, what a byte of the
-    /// prompt cache in RAM spares a step (#211): of the slots the plan gave each layer, those
-    /// whose rank is worth more (`ExpertStore::ram_slot_worth`), never fewer than the layer's
-    /// floor, with the tier's staging. The answer depends on the heat and the prices, not on
-    /// what the tier gave up before: held to it, the tier stays where it is. `None` where that
-    /// says nothing: no worth of the cache measured, or no heat yet.
-    pub fn ram_reach(&self, per_byte: f64) -> Option<u64> {
-        if per_byte <= 0.0 {
-            return None;
-        }
-        let mut cut = 0u64;
+    /// What the slots of the tier in RAM spare a step, for the prompt cache, which weighs its
+    /// conversations against them: of the slots the plan gave each layer those above its floor, by
+    /// rank (`ExpertStore::ram_slot_worth`), and the time a byte takes from the drive. The answer
+    /// depends on the heat and the prices, not on what the tier gave up before: held to it, the
+    /// tier stays where it is. `None` while no layer has heat.
+    pub fn ram_worth(&self) -> Option<ExpertsWorth> {
+        let mut slots = Vec::new();
         let mut known = false;
         for layer in (0..self.layers.len()).filter(|l| !self.layers[*l].drafter) {
             let Some(worth) = self.ram_slot_worth(layer) else { continue };
             known = true;
-            let floor = self.ram.floor[layer].min(worth.len());
-            let keep = (floor..worth.len()).find(|k| worth[*k] <= per_byte).unwrap_or(worth.len());
-            cut += (worth.len() - keep) as u64 * self.ram_slot_room(layer);
+            let room = self.ram_slot_room(layer);
+            let above = worth.into_iter().skip(self.ram.floor[layer]);
+            slots.extend(above.map(|per_byte| (room, per_byte)));
         }
-        known.then(|| (self.region.len() as u64).saturating_sub(cut))
+        known.then(|| ExpertsWorth { slots: steps_of(slots), drive: self.drive_seconds() })
+    }
+
+    /// Seconds a byte of the experts takes from the drives under load, as the reader measured it
+    /// lately; before that, by what a read that a step waits for takes.
+    fn drive_seconds(&self) -> f64 {
+        let rate: f64 = (self.reader.drive_stats().iter())
+            .map(|drive| match drive.shared_ns_per_mib {
+                0 => drive.alone_ns_per_mib,
+                shared => shared,
+            })
+            .filter(|ns| *ns > 0)
+            .map(|ns| f64::from(1 << 20) / (ns as f64 / 1e9))
+            .sum();
+        match rate > 0.0 {
+            true => 1.0 / rate,
+            false => self.read_ms.or(READ_MS_GUESS) / 1e3 / self.ram_slot_room(0).max(1) as f64,
+        }
     }
 
     /// What the store's bytes in each place spare a step, for the pool's division across models

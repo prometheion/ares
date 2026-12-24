@@ -583,9 +583,10 @@ does, with levels in RAM and on SSD ([`prompt-cache.md`](prompt-cache.md)). What
 - **Memory.** A checkpoint of the IQ2_XS file is about 112 MiB over the two cards in `f32` (36
   recurrent layers of 48 value heads of 128 x 128; the block adds its 40 KiB carry and its
   indexer's 1.8 KiB). The places are the prompt cache's, the lowest user of `--ram`; with a full
-  tier the cache holds only its floor, two places, which as a rule keep the
-  anchor of the conversation used last and the checkpoint its request resumed from, so the next turn
-  and another turn of the same history each replay only the rows after them ([`host-memory.md`](host-memory.md)).
+  tier the cache holds its floor (a place for each request that can run at once and two more, three
+  places with `--cache`), which as a rule keeps the anchors of the last conversations and the
+  checkpoint the newest request resumed from, so the next turn of each
+  and another turn of the same history replay only the rows after them ([`host-memory.md`](host-memory.md)).
 
 <details>
 <summary>Measured: a second turn from the cache</summary>

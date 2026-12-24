@@ -690,7 +690,7 @@ pub struct KvRam {
 impl KvRam {
     /// The RAM for K and V of a model whose K and V lie in RAM, for every pipeline: `ram` is what
     /// the engine may lock and what decided it ([`RamFrom`]), less what the engine needs to run ([`RUN_RAM`] and the prompt cache's
-    /// floor of `checkpoints`, [`ares_runtime::FLOOR_PLACES`] checkpoints of recurrent state);
+    /// floor of `checkpoints`, [`ares_runtime::floor_places`] checkpoints of recurrent state);
     /// `tier` and `tier_floor` what the tier of experts wants and keeps (0 for a dense model);
     /// `per_page` what a page's K and V take in RAM over all devices. Page 0 alone is near
     /// ([`KvRam::with_near`]).

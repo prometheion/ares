@@ -92,34 +92,6 @@ fn a_conversation_resumes_from_ram_after_the_devices_gave_it_up() {
     e.consistent();
 }
 
-/// What a byte of the prompt cache in RAM spares a step is measured while the engine runs and
-/// told to its RAM books (#211): the pages prompts took back from RAM, times what computing a
-/// page again costs by the price of a step for prompts, over the bytes the cache holds there.
-/// Before a page came back it is worth nothing.
-#[test]
-fn the_prompt_cache_in_ram_is_worth_its_pages_that_came_back() {
-    let model = model();
-    let ram = PinnedRam::new(1 << 30);
-    let books = ram.clone();
-    // A step for a prompt takes 20 ms, a round of one row next to nothing.
-    let cost = |rows| Duration::from_millis(if rows > 1 { 20 } else { 0 });
-    let e = engine_with(&model, config(32, 64, None), move |host| {
-        host.with_ram(books).with_step_cost(cost)
-    });
-    let (one, two) = (text_of(1, 300), text_of(2, 300));
-    let a = e.ask(&one, 80);
-    e.ask(&two, 10);
-    assert_eq!(ram.cache_worth(), 0.0, "no page came back yet");
-    let second = format!("{one}{}{}", a.run.text, text_of(3, 40));
-    e.ask(&second, 80);
-    let s = snapshot(&e.rt);
-    assert!(s.counters.ram.pages_read > 0, "{s}");
-    // What it says a page takes to compute again: that of a prompt's step, not of a round.
-    let hits_per_step = s.counters.ram.pages_read as f64 / 64.0;
-    let recompute = ram.cache_worth() * s.counters.ram.bytes as f64 / hits_per_step;
-    assert!((0.01..0.04).contains(&recompute), "{recompute} s a page: {s}");
-}
-
 #[test]
 fn nothing_is_written_while_ram_holds_a_conversation_and_all_of_it_when_the_engine_ends() {
     let dir = TempDir::new("held");
@@ -477,8 +449,8 @@ fn pages_in_ram_never_leave_a_checkpoint_without_memory_the_limit_can_lock() {
 fn a_chunk_of_places_given_back_finds_its_room_again_beside_pages_in_ram() {
     let dir = TempDir::new("chunk");
     // Checkpoints of 32 pages each, in chunks of four places after the first
-    // (places 0 and 1, the floor's, alone), as a device part locks places
-    // under half a chunk. The limit holds the floor (its two places), two
+    // (the floor's three, alone), as a device part locks places
+    // under half a chunk. The limit holds the floor (its places), two
     // chunks of four places and 48 pages.
     let mut config = SyntheticConfig::small(Split::Single, 1);
     config.context_length = 2048;
@@ -491,8 +463,8 @@ fn a_chunk_of_places_given_back_finds_its_room_again_beside_pages_in_ram() {
         ..self::config(32, 0, Some(store(&dir.0)))
     };
     let place = 32 * PAGE_BYTES;
-    // The floor's two places, which the books lock alone (#198).
-    let floor = 2 * place;
+    // The floor's places, which the books lock alone (#198).
+    let floor = 3 * place;
     let limit = floor + FLOOR + 8 * place + 48 * PAGE_BYTES;
     let (e, ram) = following(&model, budget, memory.machine(), limit);
     let ask = |i: u64| {
@@ -513,7 +485,7 @@ fn a_chunk_of_places_given_back_finds_its_room_again_beside_pages_in_ram() {
     );
 
     // The machine runs short: the cache gives its checkpoints and pages up
-    // down to its floor, two places as the books count them (#78: the cache
+    // down to its floor, as the books count it (#78: the cache
     // counted places and the books chunks, and a chunk of four stayed locked
     // for the one place of the floor, above the allowance), and the chunks in
     // which no place is in use go back as the conductor gives them up.

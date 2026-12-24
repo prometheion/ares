@@ -590,9 +590,8 @@ fn the_ram_tier_goes_by_the_experts_vram_does_not_hold() {
     assert_eq!(vram, [2, 2, 2]);
     assert_eq!(ram, [2, 2, 8], "VRAM {vram:?}");
 
-    // Beside a prompt cache worth something, the tier holds the RAM slots worth more per byte
-    // (#211): none of the flat layer's when the cache is worth more than any slot, all of them
-    // when it is worth less than the coldest; nothing is said while the cache is worth nothing.
+    // The tier says what its RAM slots above the layers' floors spare, for the prompt cache, which
+    // may take the room of those that spare less than its conversations (#211, #501).
     let device = HostSlots::new(&plan.device_pools(0), LAYERS, EXPERTS);
     let region = HostRegion::unpinned(plan.ram_bytes(), plan.block());
     // A slot counts the bytes of the region it takes. Where the stride is no multiple of a
@@ -601,20 +600,23 @@ fn the_ram_tier_goes_by_the_experts_vram_does_not_hold() {
     // layer kept six slots.
     let (len, room) = (plan.ram_bytes() as u64, plan.ram_slot_room(0));
     let mut store = ExpertStore::new(plan, map, reader, vec![device], region).unwrap();
-    assert_eq!(store.ram_reach(1e-30), None, "no heat yet");
+    assert_eq!(store.ram_worth(), None, "no heat yet");
     for layer in 0..LAYERS {
         store.set_heat(layer, heat.layer(layer));
     }
-    assert_eq!(store.ram_reach(0.0), None);
-    assert_eq!(store.ram_reach(1e-30), Some(len), "every slot is worth more");
-    let all_cut = store.ram_reach(1.0).unwrap();
+    // What is left of the tier without the slots that spare no more than `worth`.
+    let reach = |store: &ExpertStore<HostSlots>, worth: f64| {
+        let slots = store.ram_worth().expect("the layers have heat").slots;
+        len - slots.iter().filter(|(_, spared)| *spared <= worth).map(|(b, _)| b).sum::<u64>()
+    };
+    assert_eq!(reach(&store, 1e-30), len, "every slot spares more");
+    let all_cut = reach(&store, 1.0);
     assert_eq!(len - all_cut, 6 * room, "down to the floors of 2 a layer: {ram:?}");
     // A RAM slot of the flat layer spares a step its expert's picks (2 of 16 a step) times a
-    // read from the drive (the store's guess of 3 ms until one was timed), per byte the slot
-    // takes; layers 0 and 1 are at their floors.
-    let flat = 2.0 / 16.0 * 3e-3 / room as f64;
-    assert_eq!(store.ram_reach(flat * 0.9), Some(len));
-    assert_eq!(store.ram_reach(flat * 1.1), Some(all_cut));
+    // read of its bytes from the drive; layers 0 and 1 are at their floors.
+    let flat = 2.0 / 16.0 * store.ram_worth().unwrap().drive;
+    assert_eq!(reach(&store, flat * 0.9), len);
+    assert_eq!(reach(&store, flat * 1.1), all_cut);
 
     // Held to that reach, the tier gives up the flat layer's slots, and the reach stays where
     // it was: it goes by rank, not by the slots the tier holds now. It used to count only the
@@ -624,8 +626,8 @@ fn the_ram_tier_goes_by_the_experts_vram_does_not_hold() {
     store.shrink_ram(Duration::from_secs(1)).unwrap();
     assert!(store.ram_bytes().0 <= all_cut, "{:?} for {all_cut}", store.ram_bytes());
     assert_eq!(store.slots(2).1, 2, "the flat layer gave its slots above its floor");
-    assert_eq!(store.ram_reach(flat * 1.1), Some(all_cut));
-    assert_eq!(store.ram_reach(flat * 0.9), Some(len));
+    assert_eq!(reach(&store, flat * 1.1), all_cut);
+    assert_eq!(reach(&store, flat * 0.9), len);
 }
 
 /// A layer's picks a step follow what the steps pick (review of #211): steps of several rows

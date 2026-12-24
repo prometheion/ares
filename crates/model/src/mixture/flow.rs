@@ -24,7 +24,7 @@ use ares_core::units::Bytes;
 use ares_gpu::DevicePtr;
 use ares_runtime::expert_store::PoolSeat;
 use ares_runtime::vram::{VramHeld, VramUser};
-use ares_runtime::{DropLatch, KeptConversation, ModelError, PinnedRam, RecordView, SequenceFault};
+use ares_runtime::{DropLatch, Kept, ModelError, PinnedRam, RecordView, SequenceFault};
 
 use super::feed::Feed;
 use super::invalid;
@@ -59,9 +59,9 @@ pub(super) const LEAD_LAYERS: usize = 6;
 /// before the device threads leave it.
 const DRAIN: Duration = Duration::from_secs(5);
 
-/// Steps between two weighings of the tier of experts' RAM against the prompt cache's
-/// ([`Flow::weigh_ram`]).
-const WEIGH_EVERY: usize = 64;
+/// Steps between two times the tier of experts says what its slots in RAM spare
+/// ([`PinnedRam::set_experts_worth`]).
+const TELL_WORTH_EVERY: usize = 64;
 
 /// How often a failed step lets the kernels go that wait for the other device
 /// ([`Flow::release_waiters`]).
@@ -136,9 +136,8 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     pub(super) moved_at: Mutex<(u64, Instant, Instant)>,
     /// Reads of the n-gram table's rows done the last time anyone looked.
     pub(super) ngram_seen: AtomicU64,
-    /// The conversation kept above the tier whose giving way was told last
-    /// ([`KeptConversation::request`], `u64::MAX` for one the cache did not name): the log says
-    /// it once, not at every step that takes some of it.
+    /// The tokens of the conversations kept above the tier when the log last said that they give
+    /// way: it says it once, not at every step that takes some of them.
     pub(super) kept_told: AtomicU64,
     /// What the store counted, summed over the times it was read.
     pub(super) totals: Mutex<ExpertStats>,
@@ -333,7 +332,8 @@ impl<B: MixtureGpu> Flow<B> {
             followed: (0..parts).map(|_| AtomicUsize::new(0)).collect(),
             begun: AtomicU64::new(0),
             finished: AtomicUsize::new(0),
-            worth_steps: AtomicUsize::new(0),
+            // The first step tells it, too.
+            worth_steps: AtomicUsize::new(TELL_WORTH_EVERY - 1),
             failed: AtomicBool::new(false),
             uploads_seen: AtomicU64::new(0),
             stall,
@@ -561,14 +561,11 @@ impl<B: MixtureGpu> Flow<B> {
         }
         if short > 0
             && let Some(log) = &self.log
-            && let kept = self.ram.context_kept()
-            && kept > 0
+            && let kept = self.ram.kept()
+            && kept.far > 0
+            && self.kept_told.swap(kept.cells, Ordering::AcqRel) != kept.cells
         {
-            let of = self.ram.kept_conversation();
-            let named = of.map_or(u64::MAX, |of| of.request);
-            if self.kept_told.swap(named, Ordering::AcqRel) != named {
-                log(&kept_given_line(short, kept, of));
-            }
+            log(&kept_given_line(short, kept));
         }
         Ok(short)
     }
@@ -956,29 +953,13 @@ impl<B: MixtureGpu> Flow<B> {
         }
     }
 
-    /// Whether this step is a step on which the tier of experts weighs its RAM slots (#211):
-    /// every [`WEIGH_EVERY`] steps.
-    fn weigh_due(&self) -> bool {
-        if self.worth_steps.fetch_add(1, Ordering::AcqRel) + 1 < WEIGH_EVERY {
+    /// Whether the tier of experts says at this step what its slots in RAM spare: every [`TELL_WORTH_EVERY`] steps.
+    fn worth_due(&self) -> bool {
+        if self.worth_steps.fetch_add(1, Ordering::AcqRel) + 1 < TELL_WORTH_EVERY {
             return false;
         }
         self.worth_steps.store(0, Ordering::Release);
         true
-    }
-
-    /// The tier of experts gives what is above its allowance back at once, after the books
-    /// took what its RAM slots are worth ([`PinnedRam::set_experts_worth`]). Called under the
-    /// feed lock, with no claim of the machine in it.
-    fn shrink_to_allowance(&self, feed: &mut Feed<B>) -> Result<(), ModelError> {
-        let allowance = self.ram.experts_allowance();
-        if feed.store.ram_bytes().0 > allowance {
-            feed.store.set_ram_target(allowance);
-            feed.store.shrink_ram(Duration::ZERO).map_err(|e| invalid(e.to_string()))?;
-            if feed.store.ram_at_floor() {
-                self.ram.experts_floor(feed.store.ram_bytes().0);
-            }
-        }
-        Ok(())
     }
 
     /// A part has ended its step on the device: the last of them ends it for
@@ -1000,19 +981,10 @@ impl<B: MixtureGpu> Flow<B> {
                     feed.store.set_vram_target(d, allowed.load(Ordering::Acquire));
                 }
                 feed.end_step()?;
-                // Every [`WEIGH_EVERY`] steps the tier of experts weighs its RAM slots
-                // against what a byte of the prompt cache spares (#211): the slots worth less
-                // are the prompt cache's to take, and the tier gives them piece by piece as the
-                // cache fills. The cache still gives way first when required memory needs room.
-                // The books' claim of the machine is made outside the feed lock:
-                // it follows the tier on this thread, and the tier's hook takes the feed lock
-                // (#374).
-                if self.weigh_due() {
-                    let reach = feed.store.ram_reach(self.ram.cache_worth());
-                    drop(feed);
-                    self.ram.set_experts_worth(reach);
-                    feed = self.lock_feed();
-                    self.shrink_to_allowance(&mut feed)?;
+                // Every [`TELL_WORTH_EVERY`] steps the tier of experts says what its RAM slots spare: the
+                // prompt cache weighs its conversations against them (`cache/weigh.rs`).
+                if self.worth_due() {
+                    self.ram.set_experts_worth(feed.store.ram_worth());
                 }
                 // What the tier gave up at the end of this step is unlocked
                 // here, where every device has ended the step and none has
@@ -1469,22 +1441,22 @@ fn ungiven_line(
     )
 }
 
-/// The log line of the K and V of the conversation kept above the tier of experts (#246) that
+/// The log line of the K and V of the conversations kept above the tier of experts (#246) that
 /// the prompt cache starts to give up: running requests lack `short` bytes of the RAM limit for
 /// theirs, and the tier has nothing more to give. The cache gives up as much as they need, the
-/// end of the text first, and what it wrote ahead to the drive comes back from there (#331).
-fn kept_given_line(short: u64, kept: u64, of: Option<KeptConversation>) -> String {
-    let which = match of {
-        Some(of) => format!("the conversation of {} tokens kept above the tier", of.cells),
-        None => "the conversation used last".to_owned(),
-    };
+/// conversation worth least first and of it the end of the text, and what it wrote ahead to the
+/// drive comes back from there (#331).
+fn kept_given_line(short: u64, kept: Kept) -> String {
     format!(
         "running requests need {} more of the RAM limit for K and V beyond VRAM and the tier of \
          experts has no more to give: the prompt cache gives up as much as they need of the K \
-         and V of {which} ({} in RAM), the end of its text first; what the drive has of it comes \
-         back from there, and its next turn reads the rest again",
+         and V of the {} conversation(s) of {} tokens kept above the tier ({} in RAM), those worth \
+         least first; what the drive has of them comes back from there, and their next turns read \
+         the rest again",
         Bytes(short),
-        Bytes(kept)
+        kept.conversations,
+        kept.cells,
+        Bytes(kept.far)
     )
 }
 
@@ -1525,13 +1497,11 @@ mod tests {
 
     /// The K and V that rank above the tier of experts are never given up silently (#246).
     #[test]
-    fn the_line_of_the_kept_conversation_giving_way_says_how_much_and_what_it_costs() {
-        let line = kept_given_line(3 << 30, 5 << 30, None);
+    fn the_line_of_the_kept_conversations_giving_way_says_how_much_and_what_it_costs() {
+        let kept = Kept { conversations: 2, cells: 512_000, far: 5 << 30, ..Kept::default() };
+        let line = kept_given_line(3 << 30, kept);
         assert!(line.contains("3.00 GiB") && line.contains("5.00 GiB"), "{line}");
-        assert!(line.contains("reads the rest again"), "{line}");
-        let of = KeptConversation { request: 7, cells: 512_000, requests_after: 1, among: 3 };
-        let line = kept_given_line(3 << 30, 5 << 30, Some(of));
-        assert!(line.contains("512000 tokens"), "{line}");
+        assert!(line.contains("512000 tokens") && line.contains("read the rest again"), "{line}");
     }
 
     /// Past its allowance the tier aims below what it holds by what the far pieces lack, never

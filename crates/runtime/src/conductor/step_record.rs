@@ -192,7 +192,7 @@ impl Conductor {
             let prices = if prompt { &mut self.prompt_prices } else { &mut self.prices };
             prices.observe(load, step_ms);
         }
-        self.tally_cache_worth();
+        self.tally_prompt_pace(step_ms);
         // The round took its chains and its rows.
         let step_ms = step_ms + chain_ms;
         let waiting = self.prompt_rows.iter().any(|rows| *rows > 0);

@@ -656,9 +656,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         if let Some(log) = self.log.clone() {
             let (vram_log, balance_log) = (log.clone(), log.clone());
             let books = ram.clone();
-            feed.store.on_shrink(Box::new(move |shrink| {
-                log(&shrink_line(&shrink, books.context_kept(), books.kept_conversation()))
-            }));
+            feed.store.on_shrink(Box::new(move |shrink| log(&shrink_line(&shrink, books.kept()))));
             let names = ordinals.clone();
             feed.store.on_vram_shrink(Box::new(move |shrink| {
                 vram_log(&vram_shrink_line(&shrink, names.get(shrink.device).copied()))
@@ -995,42 +993,24 @@ fn balance_line(moved: &Balanced, ordinal: Option<u32>) -> String {
 
 /// The log line of a shrink of the tier of experts in RAM.
 ///
-/// `kept` is what the K and V of the conversation used last hold in RAM: they rank above the
-/// tier, so it gives way for them (#246).
-fn shrink_line(
-    shrink: &RamShrink,
-    kept: u64,
-    of: Option<ares_runtime::KeptConversation>,
-) -> String {
+/// `kept` are the conversations of the prompt cache that rank above the tier: it gives way for them
+/// (#246, #501).
+fn shrink_line(shrink: &RamShrink, kept: ares_runtime::Kept) -> String {
     use ares_core::units::Bytes;
     let RamShrink { pieces, bytes, held, target, at_floor } = *shrink;
     let floor = if at_floor { "; it is at its floor and keeps the rest" } else { "" };
-    // Which conversation stays and why (#332).
-    let conversation = match of {
-        _ if kept == 0 => String::new(),
-        Some(of) => format!(
-            "; the K and V of the conversation of {} tokens that {}, {} of them in RAM, rank \
-             above the tier and stay: of the last {} requests it holds the most of its text in \
-             the prompt cache for the requests that ended after it, so its next turn finds its \
-             history there",
-            of.cells,
-            match of.requests_after {
-                0 => "ended last".to_owned(),
-                1 => "ended one request before the last".to_owned(),
-                n => format!("ended {n} requests before the last"),
-            },
-            Bytes(kept),
-            of.among,
-        ),
-        None => format!(
-            "; the K and V of the conversation used last, {} of them in RAM, rank above the tier \
-             and stay, so that its next turn finds its history in the prompt cache",
-            Bytes(kept)
+    let conversations = match (kept.far + kept.own, kept.conversations) {
+        (0, _) => String::new(),
+        (_, n) => format!(
+            "; {n} conversation(s) of the prompt cache, {} tokens with {} in RAM, spare their next \
+             turns more than the experts they displace cost, and stay",
+            kept.cells,
+            Bytes(kept.far + kept.own),
         ),
     };
     format!(
         "the tier of experts in RAM gave {pieces} piece(s), {}, back to the machine: it holds {} \
-         and may hold {}{floor}{conversation}",
+         and may hold {}{floor}{conversations}",
         Bytes(bytes),
         Bytes(held),
         Bytes(target),
@@ -1040,4 +1020,31 @@ fn shrink_line(
 /// The meeting of the parts of `n` devices while they open.
 pub(super) fn meeting<B: MixtureGpu>(n: usize) -> Meeting<Build<B>> {
     Meeting::new(Build::new(n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tier says for whom it gave way, where that is the prompt cache: a conversation that
+    /// holds nothing the tier could have had is not named.
+    #[test]
+    fn the_line_of_a_shrink_names_the_conversations_that_hold_the_room() {
+        let shrink = RamShrink {
+            pieces: 1,
+            bytes: 1 << 26,
+            held: 1 << 30,
+            target: 1 << 30,
+            at_floor: false,
+        };
+        let kept = |far| ares_runtime::Kept {
+            conversations: 3,
+            cells: 30_000,
+            far,
+            ..ares_runtime::Kept::default()
+        };
+        assert!(!shrink_line(&shrink, kept(0)).contains("conversation"));
+        let line = shrink_line(&shrink, kept(1 << 29));
+        assert!(line.contains("3 conversation(s)") && line.contains("512.0 MiB"), "{line}");
+    }
 }

@@ -244,7 +244,7 @@ impl SsdConfig {
     /// The pages of page-locked RAM the prompt cache keeps whatever the
     /// machine has when it has a level on SSD, for a model that is
     /// `durable`: what state passes through on its way to the drive and
-    /// back. Beside them the cache keeps one checkpoint place.
+    /// back. Beside them the cache keeps its checkpoint places ([`crate::floor_places`]).
     pub fn floor_pages(durable: &Durable) -> u64 {
         RESERVE * durable.page_room()
     }
@@ -607,6 +607,9 @@ struct Import {
     alone: bool,
     /// The checkpoint was due on the drive and the prompt took it back from the writer.
     unwritten: bool,
+    /// When a prompt asked for it, and the bytes that came from the drive so far.
+    begun: Instant,
+    read: u64,
 }
 
 /// What a wait for the writer came to ([`Cache::wait_for_writer`]).
@@ -699,6 +702,9 @@ pub(crate) struct Ssd {
     ///
     /// [`Cache::release_landed`]: super::Cache::release_landed
     landed: Vec<Sequence>,
+    /// The seconds and the bytes of the runs that came back, the later ones counting more
+    /// ([`Ssd::seconds_a_byte`]).
+    came_back: (f64, f64),
     pub(super) counters: SsdCounters,
 }
 
@@ -871,6 +877,7 @@ impl Ssd {
             next_job: 0,
             cut: HashSet::new(),
             landed: Vec::new(),
+            came_back: (0.0, 0.0),
             counters: SsdCounters { enabled: true, ..SsdCounters::default() },
         })
     }
@@ -957,6 +964,22 @@ impl Ssd {
     /// The runs and checkpoints asked for so far.
     pub(super) fn imports(&self) -> u64 {
         self.counters.imports
+    }
+
+    /// Seconds a byte took from the drive in the last runs that came back, from the look that asked
+    /// for them to their last page in the pool. `None` before one has.
+    pub(super) fn seconds_a_byte(&self) -> Option<f64> {
+        let (seconds, bytes) = self.came_back;
+        (bytes > 0.0).then(|| seconds / bytes)
+    }
+
+    /// The run `job` is over: what it read counts as much as all runs before it.
+    fn run_is_over(&mut self, job: &Import) {
+        if job.read > 0 {
+            let (seconds, bytes) = self.came_back;
+            let took = job.begun.elapsed().as_secs_f64();
+            self.came_back = ((seconds + took) / 2.0, (bytes + job.read as f64) / 2.0);
+        }
     }
 
     /// Whether anything is on its way: the conductor does not sleep for long
@@ -1245,6 +1268,8 @@ impl Ssd {
             failed: false,
             alone: false,
             unwritten: false,
+            begun: Instant::now(),
+            read: 0,
         });
         self.next_job += 1;
         self.counters.imports += 1;
@@ -1304,6 +1329,8 @@ impl Ssd {
             failed: false,
             alone: true,
             unwritten: unwritten.unwrap_or(false),
+            begun: Instant::now(),
+            read: 0,
         });
         self.next_job += 1;
         self.counters.imports += 1;
@@ -1333,6 +1360,8 @@ impl Ssd {
             failed: false,
             alone: false,
             unwritten: false,
+            begun: Instant::now(),
+            read: 0,
         });
         self.next_job += 1;
         id

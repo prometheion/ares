@@ -73,6 +73,7 @@ the release's notes.
 - Clearing old tool results (`clear_tool_uses_20250919`) clears their images too (#511)
 - An NVFP4 or FP8 file whose matrices have scales other than 1 is refused by the scale's name; scales of 1 load (#468)
 - A turn that parts near the end of a long prompt resumes there again, and does not replay all of it (#529)
+- Agents that take turns on a mixture whose experts do not all fit resume from the prompt cache; a conversation stays while its next turn is spared more than the experts in its room cost, and a checkpoint place is kept for each parallel request (#537)
 - With `--cache`, prompts that wait for the drive no longer wait for ever, and no longer end another request's reply early (#529)
 - On Vulkan every load of a card cuts attention for the multiprocessors its driver reports, or measures once where it reports none; some loads of a dense model decoded 4.5 times slower at depth (#498)
 - The first load with `--drafters dflash` and a free card ends its measurement of where the drafter is faster within minutes (#498)

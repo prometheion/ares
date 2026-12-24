@@ -393,7 +393,7 @@ impl StorePlan {
 
     /// Bytes of the region a slot of `layer` takes in the RAM tier: [`StorePlan::ram_slot_bytes`]
     /// and its share of the page its piece is rounded up to. The tier gives up and takes back
-    /// these, and [`ExpertStore::ram_reach`] counts in them.
+    /// these, and [`ExpertStore::ram_worth`] counts in them.
     pub fn ram_slot_room(&self, layer: usize) -> u64 {
         self.layout.slot_room(self.ram.pool_of[layer])
     }

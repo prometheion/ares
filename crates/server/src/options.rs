@@ -575,8 +575,8 @@ pub const OPTIONS: &[Opt] = &[
         "The most RAM the whole engine may use, such as 16G or 512M, for all loaded models \
          together; ram in a model's section of a preset file is that model's part of it, \
          and a model without one takes what is left. What the engine needs to run is taken \
-         from it first (two checkpoints of recurrent state, the newest and the one its \
-         request resumed from, and with --cache the pages and checkpoints state passes \
+         from it first (checkpoints of recurrent state, one for each request that can run at \
+         once and two more; with --cache three, and the pages that state passes \
          through on its way to the drive and back); the rest is \
          for the experts of a mixture of experts that have no slot in VRAM, and then for \
          the prompt cache in RAM: the K and V that left the devices and the checkpoints of \

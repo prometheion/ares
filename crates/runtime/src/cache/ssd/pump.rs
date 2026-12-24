@@ -422,6 +422,7 @@ impl Cache {
             let state = done.index == STATE;
             if done.ok && !job.failed {
                 ssd.counters.bytes_read += done.bytes;
+                job.read += done.bytes;
                 if state {
                     ssd.counters.states_read += 1;
                     job.state_parts = Some(done.parts);
@@ -707,6 +708,7 @@ impl Cache {
                 ssd.counters.imports_cut += 1;
                 ssd.cut(job.pages.last().map(|page| page.0));
             }
+            ssd.run_is_over(&job);
             self.index.withdraw(job.owner);
             ssd.landed.push(std::mem::take(&mut job.held));
             for parts in std::mem::take(&mut job.ready).into_values() {

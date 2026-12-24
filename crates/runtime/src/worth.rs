@@ -8,12 +8,12 @@
 //! - **a page of K and V** in VRAM spares the cells a decode row reads of it, on every
 //!   attention layer of the device, times what a cell costs from RAM more than from VRAM
 //!   ([`KvPages`]);
-//! - **a page of the prompt cache** spares its chance of being asked again times what it costs
-//!   to compute again ([`CacheWorth`]).
+//! - **a conversation of the prompt cache** spares what its next turn would read again, times how
+//!   likely that turn is (`cache/weigh.rs`, which weighs it against the experts in RAM).
 //!
 //! Each of these is a list of units whose gains do not grow ([`Ask`]): the hottest expert of a
 //! layer first, the first pages of K and V first (the newest cells of a short sequence are read
-//! whole, those of a long one in part), the prompt cache's hits spread over what it holds. So
+//! whole, those of a long one in part). So
 //! dividing a place unit by unit to the ask whose next unit spares most per byte ([`fill`])
 //! gives the most a place can spare, up to the last unit. Required data keeps its floor
 //! (`Ask::floor`), whatever it is worth.
@@ -131,30 +131,6 @@ impl KvPages {
         let length = f64::from(page.saturating_add(1)) * cells;
         let read = (f64::from(self.read_cells) / length).min(1.0);
         cells * read * self.far_cell * f64::from(self.layers)
-    }
-}
-
-/// What the prompt cache's pages in RAM are worth, as measured while the engine runs: the
-/// pages a prompt took back from RAM per step, what computing a page again costs, and the
-/// bytes the cache held meanwhile.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct CacheWorth {
-    /// Pages prompts took back from RAM per step, over the window measured.
-    pub hits_per_step: f64,
-    /// Seconds computing a page's cells again takes (a prompt step's rows of a page).
-    pub recompute: f64,
-    /// The bytes the cache held in RAM, over the window.
-    pub bytes: u64,
-}
-
-impl CacheWorth {
-    /// What a byte of the cache spares a step: its hits spread evenly over what it holds. A
-    /// cache with no hits, or none measured, is worth nothing.
-    pub fn per_byte(&self) -> f64 {
-        if self.bytes == 0 || self.hits_per_step <= 0.0 {
-            return 0.0;
-        }
-        self.hits_per_step * self.recompute.max(0.0) / self.bytes as f64
     }
 }
 
@@ -719,12 +695,5 @@ mod tests {
         let mut fast = card(10, ample, 1.0);
         fast.kv.far_cell = 0.5e-9;
         assert_eq!(near_pages(&[fast], 10_000).pages, 1);
-    }
-
-    #[test]
-    fn the_prompt_cache_is_worth_its_hits_spread_over_its_bytes() {
-        let worth = CacheWorth { hits_per_step: 0.5, recompute: 4e-3, bytes: 1 << 20 };
-        assert!((worth.per_byte() - 0.5 * 4e-3 / f64::from(1u32 << 20)).abs() < 1e-18);
-        assert_eq!(CacheWorth::default().per_byte(), 0.0);
     }
 }
