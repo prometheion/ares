@@ -50,7 +50,7 @@ pub use ngram::NgramKernels;
 pub use sampler::{SamplePlan, SamplerKernels};
 pub use tower::TowerKernels;
 
-pub use cuda::{Cuda, record_hip_graphs, split_at_experts};
+pub use cuda::{Cuda, record_hip_graphs, split_at_experts, wait_on_hip};
 pub use vulkan::Vulkan;
 
 pub use ares_cuda::{

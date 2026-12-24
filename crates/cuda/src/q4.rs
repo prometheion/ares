@@ -2387,7 +2387,7 @@ impl Q4Kernels {
     /// - the card is NVIDIA's. The second half's blocks spin until the first half's are done,
     ///   which ends only if a block starts no later than one with a higher number. NVIDIA's
     ///   cards do that, HIP promises no order between the blocks of a launch, and no AMD card
-    ///   has shown it: a wrong guess hangs the card. `ARES_HIP_READ_ONE=1` tries it there.
+    ///   has shown it: a wrong guess hangs the card. `ARES_TEST_HIP_READ_ONE=1` tries it there.
     ///
     /// Errors as the two launches do.
     fn one_launch(
@@ -2409,7 +2409,7 @@ impl Q4Kernels {
         }
         matrix_code(up, rank)?;
         if self.device.info().gfx.is_some()
-            && std::env::var_os("ARES_HIP_READ_ONE").is_none_or(|v| v != "1")
+            && std::env::var_os("ARES_TEST_HIP_READ_ONE").is_none_or(|v| v != "1")
         {
             return Ok(None);
         }

@@ -200,7 +200,7 @@ sees of another's writes.
   kernels can still wait. On RDNA 4 the copy engine writes past the L2 cache, so they empty the
   caches after a wait and read the host's sums past them.
 - **The mixers' read in one launch** is off on AMD: its second half spins until the first half's
-  blocks are done, and HIP promises no order between the blocks of a launch. `ARES_HIP_READ_ONE=1`
+  blocks are done, and HIP promises no order between the blocks of a launch. `ARES_TEST_HIP_READ_ONE=1`
   tries it.
 
 Checked in the emulator of RDNA 4 with the crate's own tests, through a stand-in for the driver

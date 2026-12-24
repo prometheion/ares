@@ -58,12 +58,20 @@ impl Gpu for Cuda {
 
 static HIP_GRAPHS: AtomicBool = AtomicBool::new(false);
 static SPLIT_AT_EXPERTS: AtomicBool = AtomicBool::new(false);
+static HIP_WAITS: AtomicBool = AtomicBool::new(false);
 
 /// Has the steps on NVIDIA's cards split at the experts as those on AMD's are
 /// ([`crate::ExpertHandoff::Split`]), so that this path can be checked against the reference
 /// where there is no AMD card (`ARES_TEST_SPLIT_EXPERTS`).
 pub fn split_at_experts() {
     SPLIT_AT_EXPERTS.store(true, Ordering::Relaxed);
+}
+
+/// Has the expert kernels on AMD's cards wait for a missing expert as those on NVIDIA's do
+/// ([`crate::ExpertHandoff::Device`]), so that a tester can see whether they get it, and what the
+/// split costs (`ARES_TEST_HIP_WAIT`).
+pub fn wait_on_hip() {
+    HIP_WAITS.store(true, Ordering::Relaxed);
 }
 
 /// Has the steps on AMD's cards recorded as HIP graphs where CUDA's are, so that a tester can
@@ -120,9 +128,9 @@ impl crate::Device<Cuda> for ares_cuda::Device {
     /// queue, where the copy would wait for the kernel.
     fn expert_handoff(&self) -> crate::ExpertHandoff {
         match self.info().gfx {
-            Some(_) => crate::ExpertHandoff::Split,
+            Some(_) if !HIP_WAITS.load(Ordering::Relaxed) => crate::ExpertHandoff::Split,
             None if SPLIT_AT_EXPERTS.load(Ordering::Relaxed) => crate::ExpertHandoff::Split,
-            None => crate::ExpertHandoff::Device,
+            _ => crate::ExpertHandoff::Device,
         }
     }
 }
