@@ -133,6 +133,17 @@ macro_rules! hip_function {
     };
 }
 
+/// HIP's name of a function of the table for a message: its symbol; for one with an adapter
+/// none, since the adapter calls another (`hip_call` has the names of those).
+macro_rules! hip_name {
+    ($symbol:literal) => {
+        Some($symbol)
+    };
+    ({$adapter:path}) => {
+        None
+    };
+}
+
 macro_rules! driver_api {
     ($( fn $name:ident = $symbol:literal, $hip:tt ( $($arg:ty),* ); )*) => {
         /// The bound driver functions. The library stays loaded for as long
@@ -181,7 +192,30 @@ macro_rules! driver_api {
                 Ok(Self { _library: library, $($name),* })
             }
         }
+
+        /// The functions of the table: CUDA's symbol, and HIP's where it has the same form.
+        const NAMES: &[(&str, Option<&str>)] = &[$( ($symbol, hip_name!($hip)) ),*];
     };
+}
+
+/// What HIP calls the function `call` of CUDA, for the messages on AMD's cards.
+pub(crate) fn hip_call(call: &'static str) -> &'static str {
+    let named = |symbol: &str| symbol == call || symbol.trim_end_matches("_v2") == call;
+    if let Some((_, Some(hip))) = NAMES.iter().find(|(cuda, _)| named(cuda)) {
+        return hip;
+    }
+    match call {
+        "cuDeviceGetAttribute" => "hipDeviceGetAttribute",
+        "cuDeviceGetP2PAttribute" => "hipDeviceGetP2PAttribute",
+        "cuDevicePrimaryCtxSetFlags" => "hipSetDeviceFlags",
+        "cuCtxSetCurrent" => "hipSetDevice",
+        "cuCtxEnablePeerAccess" => "hipDeviceEnablePeerAccess",
+        "cuMemHostRegister" => "hipHostRegister",
+        "cuMemcpyAsync" => "hipMemcpyAsync",
+        "cuMemcpyPeerAsync" => "hipMemcpyPeerAsync",
+        "cuGraphExecUpdate" => "hipGraphExecUpdate",
+        other => other,
+    }
 }
 
 driver_api! {

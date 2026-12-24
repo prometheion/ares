@@ -27,6 +27,7 @@
 //! ordinary code that enqueues kernels on streams; shapes are arguments, so a
 //! batch of any shape runs without rebuilding anything.
 
+mod amdgpu;
 mod attention;
 mod device;
 mod dflash;
@@ -51,6 +52,7 @@ mod sys;
 mod tower;
 pub mod vram;
 
+pub use amdgpu::{AmdGpu, amd_gpus, link_directory, visible_memory};
 pub use attention::{
     ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttendBuffers,
     AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat, CacheGeometry, ENTRY_CELLS,
@@ -59,8 +61,9 @@ pub use attention::{
     Planner,
 };
 pub use device::{
-    BUILT_CLASSES, BUILT_GFX, Device, DeviceInfo, MemInfo, PciAddress, TURING_PATHS,
-    TURING_SHARED_PER_BLOCK, Wait, device_count, devices, peer_access,
+    BUILT_CLASSES, BUILT_GFX, Device, DeviceInfo, MemInfo, PciAddress, TESTED_GFX, TURING_PATHS,
+    TURING_SHARED_PER_BLOCK, Wait, device_count, devices, devices_of, driver_peer_access,
+    peer_access,
 };
 pub use dflash::{
     DFLASH_ATTEND_CHUNK, DFLASH_ATTEND_QUERIES, DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK,
@@ -68,7 +71,8 @@ pub use dflash::{
     Ring, Selector, dflash_attend_scratch_bytes, dflash_top_scratch_bytes,
 };
 pub use driver::{
-    DRIVER_NEEDED, LIBRARY_ENV, Vendor, choose_vendor, devices_lost, driver_version, vendor,
+    DRIVER_NEEDED, LIBRARY_ENV, Vendor, choose_vendor, chosen_vendor, devices_lost, driver_version,
+    vendor,
 };
 pub use error::{Error, Result};
 pub use escape::Escape;
@@ -97,7 +101,7 @@ pub use layers::{MERGE_MAX_WIDTH, MergeNorm, Wire, partial_wire_bytes};
 pub use memory::{DeviceBuffer, DevicePtr, HostRegistration, PinnedBuffer};
 pub use mesh::{Lane, Mesh, PUSH_MAX_ROWS, PUSH_MAX_VALUES, Parcel, PushSlot, Route};
 pub use module::{Args, Function, MAX_ARGS, Module};
-pub use nvml::{DeviceUse, Process, device_use, nvml_available};
+pub use nvml::{DeviceUse, Process, device_use, use_is_counted};
 pub use q4::{
     Arrival, Arrivals, Departure, Departures, HAND_OVER_MAX_PIECES, INDEXER_MAX_KEY_DIM,
     INDEXER_MAX_QUERY_VALUES, IndexerShape, KeyFormat, ListHandOver, MixerMatrix, MixerReadShape,

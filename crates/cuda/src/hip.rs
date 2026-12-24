@@ -305,6 +305,12 @@ impl Gfx {
         }
     }
 
+    /// Whether the target is of GPUs in a processor, whose memory is the system's. No card has
+    /// one of these.
+    pub fn is_integrated(self) -> bool {
+        matches!(self.0, 0x1033 | 0x1035..=0x1037 | 0x1103 | 0x1150..=0x1153)
+    }
+
     /// Whether machine code of one of the targets `built` runs on this card: its own or its
     /// generation's generic one.
     pub fn runs(self, built: &[&str]) -> bool {
@@ -315,9 +321,11 @@ impl Gfx {
     /// The generation in words, "RDNA 4 (gfx1201, RX 9070)".
     pub fn class_name(self) -> String {
         let (generation, cards) = match self.0 {
+            0x1030..=0x1036 if self.is_integrated() => ("RDNA 2", ", integrated"),
             0x1030..=0x1036 => ("RDNA 2", ", RX 6000"),
-            0x1100..=0x1103 => ("RDNA 3", ", RX 7000"),
-            0x1150..=0x1153 => ("RDNA 3.5", ""),
+            0x1103 => ("RDNA 3", ", integrated"),
+            0x1100..=0x1102 => ("RDNA 3", ", RX 7000"),
+            0x1150..=0x1153 => ("RDNA 3.5", ", integrated"),
             0x1200 => ("RDNA 4", ", RX 9060"),
             0x1201 => ("RDNA 4", ", RX 9070"),
             _ => return self.to_string(),
@@ -357,6 +365,17 @@ mod tests {
         // An Instinct card or RDNA 1: the kernels are not written for them.
         assert!(!Gfx(0x942).runs(&["gfx10-3-generic", "gfx11-generic", "gfx12-generic"]));
         assert!(!Gfx(0x1010).runs(&["gfx10-3-generic"]));
+    }
+
+    #[test]
+    fn the_gpus_of_processors_are_told_from_cards() {
+        for (gfx, integrated) in [(0x1036, true), (0x1151, true), (0x1103, true)] {
+            assert_eq!(Gfx(gfx).is_integrated(), integrated, "{gfx:x}");
+            assert!(Gfx(gfx).class_name().ends_with(", integrated)"), "{gfx:x}");
+        }
+        for card in [0x1030, 0x1032, 0x1100, 0x1102, 0x1200, 0x1201] {
+            assert!(!Gfx(card).is_integrated(), "{card:x}");
+        }
     }
 
     #[test]

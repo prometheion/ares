@@ -4,18 +4,17 @@ use crate::memory::DevicePtr;
 /// Why a CUDA operation failed.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
-    #[error("the {vendor} driver library could not be loaded: {0}", vendor = vendor_named())]
-    LibraryNotFound(String),
+    #[error("the {0} driver library could not be loaded: {1}")]
+    LibraryNotFound(Vendor, String),
     #[error(
-        "the {vendor} driver library lacks {0}; the driver is older than this engine supports \
+        "the {0} driver library lacks {1}; the driver is older than this engine supports \
          ({oldest} or newer is needed)",
-        vendor = vendor_named(),
-        oldest = match vendor_named() {
+        oldest = match .0 {
             Vendor::Nvidia => "CUDA 13.0",
             Vendor::Amd => "ROCm 7.0",
         }
     )]
-    MissingSymbol(&'static str),
+    MissingSymbol(Vendor, &'static str),
     /// The driver implements an older CUDA than this build needs ([`crate::DRIVER_NEEDED`]).
     /// It says nothing of the GPUs: whether a newer driver runs them depends on their classes,
     /// which this driver is not asked for.
@@ -25,15 +24,14 @@ pub enum Error {
         .found.1,
         .needed.0,
         .needed.1,
-        driver_series(.needed.0),
-        vendor = vendor_named()
+        driver_series(*.vendor, .needed.0),
     )]
-    DriverTooOld { found: (u32, u32), needed: (u32, u32) },
+    DriverTooOld { vendor: Vendor, found: (u32, u32), needed: (u32, u32) },
     /// A driver call returned an error code.
     #[error("{call} failed: {name} ({code}): {description}")]
     Driver { call: &'static str, code: i32, name: String, description: String },
-    #[error("there is no CUDA device {ordinal} (the driver reports {count})")]
-    NoSuchDevice { ordinal: u32, count: u32 },
+    #[error("there is no {vendor} device {ordinal} (the driver reports {count})")]
+    NoSuchDevice { vendor: Vendor, ordinal: u32, count: u32 },
     /// The device is of a class this build has no machine code for
     /// ([`crate::DeviceInfo::check_class`]); `built` names the classes it has.
     #[error(
@@ -57,11 +55,15 @@ pub enum Error {
     /// call ([`crate::device_use`]).
     #[error("NVML: {0}")]
     Nvml(String),
+    /// Linux's amdgpu driver did not say what an AMD card holds ([`crate::device_use`]).
+    #[error("amdgpu: {0}")]
+    Amdgpu(String),
     /// A kernel left an error in its context for good earlier in this process, and the driver
     /// refuses every device to the process since ([`crate::devices_lost`]).
     #[error(
-        "the CUDA driver refuses every device to this process since a kernel failed ({0}); only \
-         a new process can use them"
+        "the {vendor} driver refuses every device to this process since a kernel failed ({0}); \
+         only a new process can use them",
+        vendor = vendor_named()
     )]
     DevicesLost(String),
 }
@@ -85,9 +87,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// The NVIDIA driver series that first implements CUDA `major`, where it is known, for the
 /// message of [`Error::DriverTooOld`].
-fn driver_series(major: u32) -> &'static str {
-    match major {
-        13 => " (an NVIDIA driver of the 580 series or newer)",
+fn driver_series(vendor: Vendor, major: u32) -> &'static str {
+    match (vendor, major) {
+        (Vendor::Nvidia, 13) => " (an NVIDIA driver of the 580 series or newer)",
         _ => "",
     }
 }
