@@ -767,7 +767,11 @@ fn make(
             "writing a smaller copy of the drafter ({})",
             level.name().to_uppercase()
         ));
-        say!("Drafter   writes a smaller copy of it, {}, once", level.name().to_uppercase());
+        say!(
+            "Drafter   writes a smaller copy of the {} drafter, {}, once",
+            full.kind().name(),
+            level.name().to_uppercase()
+        );
         let path = files.level(*level);
         let written = full
             .write(*level, &files.about, &path, work)
