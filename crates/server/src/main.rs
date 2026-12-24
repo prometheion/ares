@@ -29,10 +29,13 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 fn main() -> ExitCode {
-    // The server's image started again to read one PDF of a request (`documents`): nothing of
-    // the server runs in it.
+    // The server's image started again to read one PDF or image of a request (`reader`):
+    // nothing of the server runs in it.
     if let Some(budget) = std::env::var_os(ares_server::PDF_READER) {
         return ares_server::serve_pdf_reader(&budget.to_string_lossy());
+    }
+    if let Some(left) = std::env::var_os(ares_server::IMAGE_READER) {
+        return ares_server::serve_image_reader(&left.to_string_lossy());
     }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build();
     match runtime {
@@ -45,9 +48,9 @@ fn main() -> ExitCode {
 }
 
 async fn serve() -> ExitCode {
-    // The PDFs of requests are read by this image started again (`/proc/self/exe`, the file
+    // The PDFs and images of requests are read by this image started again (`/proc/self/exe`, the file
     // this process runs even when a newer binary took its name).
-    ares_server::read_pdfs_with(std::path::PathBuf::from("/proc/self/exe"));
+    ares_server::read_files_with(std::path::PathBuf::from("/proc/self/exe"));
     // Only the variables of Ares' own options are read (`ARES_CONTEXT`), never
     // a name without the prefix, but `HOME` for a `~` in `--self-check-models`.
     let environment = |name: &str| std::env::var_os(name);

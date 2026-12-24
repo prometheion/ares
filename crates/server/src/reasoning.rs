@@ -731,18 +731,20 @@ impl Splitter {
     }
 
     /// The start of the reply: the tag, or the first text of the content.
-    /// False when more text is needed to tell.
+    /// White space a model writes before the tag is layout, as the runtime
+    /// takes it. False when more text is needed to tell.
     fn lead(&mut self) -> bool {
         let tag = &self.layout.start_tag;
-        if let Some(rest) = self.buffer.strip_prefix(tag.as_str()) {
+        let text = self.buffer.trim_start_matches(is_space);
+        if let Some(rest) = text.strip_prefix(tag.as_str()) {
             let Some(skip) = skip(rest, &self.layout.after_start, self.finished) else {
                 return false;
             };
-            self.buffer.drain(..tag.len() + skip);
+            self.buffer.drain(..self.buffer.len() - rest.len() + skip);
             self.state = State::Reasoning;
             true
-        } else if !self.finished && tag.starts_with(self.buffer.as_str()) {
-            // Empty so far, or the start of the tag.
+        } else if !self.finished && tag.starts_with(text) {
+            // Nothing but white space so far, or the start of the tag.
             false
         } else {
             self.state = State::Content;

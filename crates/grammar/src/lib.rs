@@ -7,6 +7,7 @@ mod error;
 mod formats;
 mod gbnf;
 mod guide;
+mod numbers;
 mod schema;
 mod strings;
 mod vocab;

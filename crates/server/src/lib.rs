@@ -76,6 +76,7 @@ pub mod plan;
 pub mod preset;
 pub mod progress;
 mod props;
+mod reader;
 mod reasoning;
 pub mod recommend;
 mod replay;
@@ -104,11 +105,11 @@ use tokio::sync::{Notify, watch};
 
 pub use crate::access::Access;
 use crate::bridge::Stop;
-pub use crate::documents::{
-    READER as PDF_READER, read_pdfs_with, serve_reader as serve_pdf_reader,
-};
+pub use crate::documents::{READER as PDF_READER, serve_reader as serve_pdf_reader};
 use crate::error::ApiError;
+pub use crate::images::{READER as IMAGE_READER, serve_reader as serve_image_reader};
 use crate::models::Models;
+pub use crate::reader::read_files_with;
 pub use crate::reasoning::ReasoningFormat;
 
 /// What the binary is: `ares <tag> (<commit>, <date of the build>)` for a release, `ares

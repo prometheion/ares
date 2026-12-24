@@ -367,6 +367,11 @@ text, byte for byte, and it counts in `ares_unread_tool_calls_total`.
 `json_object` without a `schema` it holds). The thinking stays free; the rule
 binds the answer after it.
 
+A schema with a number a grammar cannot hold is refused by name: an integer past 2^53
+that is not exact as a double in `const` or `enum` (give such an id as a string), a
+`maximum` below the 64-bit integers, or `multipleOf` of more than 1048576 together. This
+holds for the schemas of tools too.
+
 ## Images
 
 Images need `--mmproj`; without it they are refused.

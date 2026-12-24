@@ -520,7 +520,11 @@ middle of a stream, a stop), `replay/tests.rs`, and `real_webui.rs` on the synth
   core size to 0 and makes itself not dumpable (`PR_SET_DUMPABLE`), so the kernel hands its crash
   to no core handler and `coredumpctl list` shows no crash of `ares` for a bad PDF (with the core
   size alone, systemd-coredump still logs one each time). Starting the reader takes some tens of
-  milliseconds beside the parse (35 ms for `ares --version` of a debug build).
+  milliseconds beside the parse in a debug build (35 ms for `ares --version`) and 1.5 ms in a
+  release build.
+- An image is decoded the same way (`images::serve_reader`, `ARES_READ_IMAGE` with the bytes of
+  pixels the request may still take; `reader.rs` holds what both share): the PNG and WebP decoders
+  panic on some damaged files, which would end the server. The pixels come back over the pipe.
 - The bodies of the completion, Messages and Responses routes, and the messages of `/tokenize`, are
   read on tokio's blocking threads (`routes::read_apart`), not on the runtime's workers: the thread
   that reads a PDF waits for its reader, and on a worker the other requests and streams of that
