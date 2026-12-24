@@ -58,6 +58,8 @@ Before the profile, so that it measures the code that stays. A new model becomes
 
 One profile of the whole engine, dense models and mixtures, for three goals in this order: many requests at once, several models side by side over the unified expert cache, and little RAM through SSD streaming. It is measured on agent runs: decode at long context, the prompt cache, and the short new part of each turn, not long cold prompts.
 
+**It compares with other engines.** Each stage is set beside the fastest engine for that model and card (Strata, Basalt, llama.cpp, on AMD Radiance and Caldera) and beside what the card's peak allows, so that it shows where time is lost and not only where it goes.
+
 **It sorts every open speed issue.** Each gets a number for what it would bring to a whole agent run, and is then built, joined with others into one design, or closed because it is not worth it. None of these is built before that:
 - mixtures and two cards: #248 and #304 (both built once: no gain for agent turns on the 35B at Q8), #196, #211, #338, #339, #342, #366, #414, #415, #425, #172;
 - the SSD: #210, K and V streamed beyond RAM, and what is left of cutting the drive's writes;
