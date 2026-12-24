@@ -39,6 +39,44 @@ The products of the tensor cores go through `matrix.cuh`, from Caldera: NVIDIA's
 into the order of AMD's matrix cores and back around every product. That is right and slow. The
 kernels that matter are to keep their tiles in AMD's order.
 
+### Attention and the recurrent layers
+
+Attention and the chunked delta rule keep their tiles in the order of AMD's matrix cores
+(`kernels/hip/tiles.cuh`): a lane is one column of a result and holds 8 of its 16 rows, and those
+registers are the next product's operand as they lie.
+
+- **Decode and prompt attention** (`attn_kernel.cuh`, `hip/attn_prompt_tiles.cuh`): the vectors are the
+  lanes. `S^T = K Q^T` leaves a vector's scores in its own two lanes, so the softmax needs one
+  exchange, and its weights are the operand of `O^T = V^T P^T`. A tile of V is stored across when it
+  is decoded: written once, read by every warp of the block.
+- **The prompt kernels with integer scores** are the f16 kernel. AMD's cores take 16 values of K a
+  product whatever their type, so scores of 15-bit queries would be twice the products.
+- **The direct kernels** (`attn_direct.cuh`, up to 8 vectors, the usual decode step) use no matrix
+  cores. A query is `256 hi + lo` with both bytes signed, so four codes meet it in two `dot4`
+  instructions, with the same exact integer sums as NVIDIA's `dp2a`.
+- **Loads.** There is no `cp.async` and no prefetch, and a load in flight holds registers. Rows are
+  read several at a time: four rows of K and V into shared memory, four groups of a key, eight cells
+  of values.
+- **The chunked delta rule** (`hip/delta_chunk_tiles.cuh`, after Caldera): a lane is a value column of
+  the state. The two triangular products run in f32 in the lanes, and one block barrier a chunk
+  stands in place of the `mbarrier` ring. AMD's cards take the row walk by default, until one has
+  timed both (`DELTA_CHUNK_CLASSES`).
+- **Plain products.** A build with `ARES_HIP_PLAIN=1` computes every tile with dot products
+  (`v_dot2_f32_f16`) that read the rows of the operand from shared memory: RDNA 2's only path, and
+  the one to hold the matrix cores against. The direct kernels and the row walk are the same in both.
+
+Registers decide how clang must be written for: it does not promote an array that a loop indexes
+unless the loop is unrolled whole, it loads every operand of an unrolled loop first, and it takes
+`threadIdx.x >> 5` for a value that differs between lanes. `ARES_HIP_ORDER`, `ares_tile_fence`,
+`ARES_WARP_UNIFORM`, `ARES_HIP_INLINE` and `ARES_HIP_THREADS` (`hip/compat.cuh`, empty for nvcc) tell
+it otherwise. No attention kernel spills on RDNA 2, 3 or 4.
+
+Checked in the emulator (RDNA 4 and RDNA 3 machine code, matrix cores and plain products): every
+pair of K and V formats, tile means, range lists, pieces, sliding windows and copies of far blocks
+against numpy over the stored bytes; the encoder bit for bit against `ares-quant` (golden files and
+random tiles); the crate's own tests of attention, of the far blocks and of the delta rule. RDNA 2 is
+only compiled: the emulator does not know it.
+
 `build.rs` compiles the modules with ROCm's clang where it finds one (`ROCM_PATH`, `HIPCXX`), for a
 generic target per generation or for those `ARES_HIP_ARCHS` names. No other build needs ROCm.
 
