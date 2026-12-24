@@ -5,8 +5,8 @@ use crate::qwen35::config::Recurrent;
 use crate::qwen35::reference::{LayerRows, Reference};
 use crate::qwen35::weights::{AttentionWeights, RecurrentWeights};
 use crate::reference::{
-    conv_silu, delta_step, dot, l2_norm, par_ranges, rms_norm, rms_scale, sigmoid, silu, softplus,
-    widen,
+    attend, conv_silu, delta_step, l2_norm, par_ranges, rms_norm, rms_scale, sigmoid, silu,
+    softplus,
 };
 
 /// Advances all value heads of one recurrent block over row `t` of the kept
@@ -185,7 +185,6 @@ impl Reference<'_, '_> {
 
         // Causal attention: row t sees the committed positions and rows 0..=t.
         let group = a.n_head / a.n_head_kv;
-        let scale = 1.0 / (hd as f64).sqrt();
         let (k_all, v_all) = (&k, &v);
         let heads = par_ranges(self.threads, n * a.n_head, (start + n) * hd * 2, |items| {
             let mut out = Vec::with_capacity(items.len() * hd);
@@ -193,7 +192,6 @@ impl Reference<'_, '_> {
                 let (t, h) = (item / a.n_head, item % a.n_head);
                 let kv_head = h / group;
                 let visible = start + t + 1;
-                let qh = widen(&q[t * q_dim + h * hd..][..hd]);
                 let key = |j: usize| -> &[f32] {
                     if j < start {
                         &k_cache[j * kv_dim + kv_head * hd..][..hd]
@@ -208,20 +206,14 @@ impl Reference<'_, '_> {
                         &v_all[(j - start) * kv_dim + kv_head * hd..][..hd]
                     }
                 };
-                let scores: Vec<f64> = (0..visible).map(|j| dot(&qh, key(j)) * scale).collect();
-                let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
-                let total: f64 = weights.iter().sum();
-                let mut acc = vec![0.0f64; hd];
-                for (j, &wj) in weights.iter().enumerate() {
-                    for (a, &vv) in acc.iter_mut().zip(value(j)) {
-                        *a += wj * f64::from(vv);
-                    }
-                }
+                let sum = attend(
+                    &q[t * q_dim + h * hd..][..hd],
+                    (0..visible).map(|j| (key(j), value(j))),
+                );
                 // Output gate: sigmoid of the second half of the projection.
-                for (d, a) in acc.iter().enumerate() {
+                for (d, a) in sum.iter().enumerate() {
                     let gate_value = f64::from(gate[t * q_dim + h * hd + d]);
-                    out.push((a / total * sigmoid(gate_value)) as f32);
+                    out.push((a * sigmoid(gate_value)) as f32);
                 }
             }
             out

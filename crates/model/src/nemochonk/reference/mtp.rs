@@ -23,6 +23,7 @@
 
 use crate::nemochonk::error::Result;
 use crate::nemochonk::weights::MtpWeights;
+use crate::reference::{argmax, logits_of};
 
 use super::{Cells, LogitRows, Observer, Reference, Routing, check_commit, pieces};
 
@@ -78,21 +79,13 @@ impl MtpWindow {
 
     /// The logits of `row`, when it has some.
     pub fn logits_of(&self, row: usize) -> Option<&[f32]> {
-        let i = self.logit_rows.iter().position(|&r| r == row)?;
-        Some(&self.logits[i * self.n_vocab..(i + 1) * self.n_vocab])
+        logits_of(&self.logit_rows, &self.logits, self.n_vocab, row)
     }
 
     /// The token a row drafts: the largest of its logits, the lowest token of
     /// equal ones. `None` for a row without logits.
     pub fn draft(&self, row: usize) -> Option<u32> {
-        let logits = self.logits_of(row)?;
-        let mut best = 0;
-        for (token, &logit) in logits.iter().enumerate() {
-            if logit > logits[best] {
-                best = token;
-            }
-        }
-        Some(best as u32)
+        self.logits_of(row).map(|logits| argmax(logits) as u32)
     }
 }
 

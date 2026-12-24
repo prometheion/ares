@@ -43,11 +43,13 @@ pub use crate::qwen4exp::reference::{LogitRows, Observer, Recorder, Routing};
 /// Each is a pure function over slices with one documented order of summation.
 pub mod pieces {
     pub use super::blocks::{
-        attend, cell_score, clamped_relu2, delta_product, experts_sum, gated_head_norm, layer_norm,
-        route, select_cells, stream_read, stream_write,
+        cell_score, clamped_relu2, delta_product, experts_sum, gated_head_norm, layer_norm, route,
+        select_cells, stream_read, stream_write,
     };
     pub use crate::qwen4exp::reference::pieces::decay;
-    pub use crate::reference::{conv_silu, l2_norm, matmul, rms_norm, sigmoid, silu, softplus};
+    pub use crate::reference::{
+        attend, conv_silu, l2_norm, matmul, rms_norm, sigmoid, silu, softplus,
+    };
 }
 
 use std::collections::BTreeMap;
@@ -58,7 +60,7 @@ use crate::nemochonk::weights::{
     AttentionWeights, DeltaWeights, DenseFfn, FeedForwardWeights, Matrix, Mixer, Moe, Streams,
     Weights,
 };
-use crate::reference::{matmul, par_ranges};
+use crate::reference::{conv_advance, logits_of, matmul, par_ranges};
 
 /// The epsilon in the norm of queries and keys of the delta product. The
 /// architecture fixes it; it is not the RMS norms'.
@@ -233,8 +235,7 @@ impl Window {
 
     /// The logits of `row`, when it has some.
     pub fn logits_of(&self, row: usize) -> Option<&[f32]> {
-        let i = self.logit_rows.iter().position(|&r| r == row)?;
-        Some(&self.logits[i * self.n_vocab..(i + 1) * self.n_vocab])
+        logits_of(&self.logit_rows, &self.logits, self.n_vocab, row)
     }
 }
 
@@ -714,13 +715,14 @@ impl<'a, 'g> Reference<'a, 'g> {
         let heads = par_ranges(self.threads, n * a.n_head, longest * hd * 2, |items| {
             let mut out = vec![0.0f32; items.len() * hd];
             for (item, out) in items.zip(out.chunks_exact_mut(hd)) {
-                pieces::attend(
-                    &q[item * hd..(item + 1) * hd],
-                    &picked[item / a.n_head],
-                    |at| cell(&cells.k, &own.k, hd, at as usize),
-                    |at| cell(&cells.v, &own.v, hd, at as usize),
-                    out,
-                );
+                let read = picked[item / a.n_head].iter().map(|&at| {
+                    let at = at as usize;
+                    (cell(&cells.k, &own.k, hd, at), cell(&cells.v, &own.v, hd, at))
+                });
+                let sum = pieces::attend(&q[item * hd..(item + 1) * hd], read);
+                for (out, sum) in out.iter_mut().zip(sum) {
+                    *out = sum as f32;
+                }
             }
             out
         });
@@ -834,16 +836,7 @@ fn check_commit(position: usize, start: usize, rows: usize, accepted: usize) -> 
 
 /// Applies the first `accepted` rows of a recurrent layer's window to its state.
 fn commit_delta(d: &Delta, conv: &mut [f32], delta: &mut [f32], rows: &DeltaRows, accepted: usize) {
-    // The last inputs of the old ones followed by the accepted rows'.
-    let (kk, cd) = (d.conv_kernel - 1, d.conv_dim());
-    let old = conv.to_vec();
-    for ch in 0..cd {
-        for i in 0..kk {
-            let at = accepted + i;
-            conv[ch * kk + i] =
-                if at < kk { old[ch * kk + at] } else { rows.qkv[(at - kk) * cd + ch] };
-        }
-    }
+    conv_advance(conv, d.conv_kernel - 1, &rows.qkv, d.conv_dim(), accepted);
     for (head, s) in delta.chunks_exact_mut(d.key_dim * d.value_dim).enumerate() {
         for t in 0..accepted {
             rows.step(d, t, head, s, None);

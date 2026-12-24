@@ -82,40 +82,6 @@ pub fn select_cells(top_k: usize, scores: &[f32]) -> Vec<u32> {
     order
 }
 
-/// One query head over a list of cells:
-///
-/// ```text
-/// w[c] = softmax over the cells of (q . key(c)) / sqrt(q.len())
-/// out  = sum_c w[c] * value(c)
-/// ```
-///
-/// Scores are [`dot`]s; the softmax subtracts the largest score, sums the
-/// exponentials in list order and divides once at the end; the weighted sum
-/// of the values runs in list order.
-pub fn attend<'a>(
-    q: &[f32],
-    cells: &[u32],
-    key: impl Fn(u32) -> &'a [f32],
-    value: impl Fn(u32) -> &'a [f32],
-    out: &mut [f32],
-) {
-    let q = widen(q);
-    let scale = 1.0 / (q.len() as f64).sqrt();
-    let scores: Vec<f64> = cells.iter().map(|&c| dot(&q, key(c)) * scale).collect();
-    let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
-    let total: f64 = weights.iter().sum();
-    let mut sum = vec![0.0f64; out.len()];
-    for (&cell, w) in cells.iter().zip(&weights) {
-        for (sum, &v) in sum.iter_mut().zip(value(cell)) {
-            *sum += w * f64::from(v);
-        }
-    }
-    for (o, sum) in out.iter_mut().zip(&sum) {
-        *o = (sum / total) as f32;
-    }
-}
-
 /// One token for one head of the delta product, changing the matrix `s`
 /// (`[value][key]`, stored as `f32`):
 ///
