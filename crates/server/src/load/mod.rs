@@ -843,9 +843,9 @@ fn log_model(gguf: &Gguf, options: &LoadOptions, architecture: &str) {
     let name = options.model.file_stem().unwrap_or_default().to_string_lossy();
     // Its parts are one model.
     let name = name.split("-00001-of-").next().unwrap_or_default();
-    let trained = number("context_length").unwrap_or(0);
-    let size = Bytes(gguf.file_size());
-    fact("Model", format_args!("{name}, {size}, {kind}, trained for {trained} tokens"));
+    let trained = number("context_length")
+        .map_or(String::new(), |trained| format!(", trained for a context of {trained} tokens"));
+    fact("Model", format_args!("{name}, {}, {kind}{trained}", Bytes(gguf.file_size())));
 }
 
 /// Whether the log's `target` is that of one load, not of the choice among several

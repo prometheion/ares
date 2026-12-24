@@ -492,7 +492,7 @@ mod tests {
         });
         assert_eq!(said, "Context   65536 tokens\n");
         // `tries` is the process's: the warnings of a load on another thread are not looked at.
-        let said = told(|| {
+        let (said, _) = logged(|| {
             begin(model);
             first_start(Duration::from_secs(480), false, "", None);
             begin_tries(3);
