@@ -60,6 +60,8 @@ impl<B: Gpu> Collective<B> {
 
 struct LaneLink<B: Gpu> {
     lane: B::Lane,
+    /// The parcels its ring holds.
+    slots: usize,
     state: Mutex<LaneState<B>>,
 }
 
@@ -68,6 +70,9 @@ struct LaneState<B: Gpu> {
     sent: VecDeque<B::Parcel>,
     /// Parcels the receiver has taken and not released.
     received: VecDeque<B::Parcel>,
+    /// The slots that hold a parcel sent and not released: those in the two queues and the one
+    /// the receiver is taking.
+    held: usize,
 }
 
 /// The paths a model uses between its device parts, built by the runtime from
@@ -124,13 +129,16 @@ impl<B: Gpu> Links<B> {
                 });
             }
             Split::Layer => {
-                let mesh = B::Mesh::new(devices, 1)?;
-                for hop in 0..devices.len().saturating_sub(1) {
+                // A mesh for each pair, so that each takes the best route the two have.
+                for pair in devices.windows(2) {
+                    let mesh = B::Mesh::new(pair, 1)?;
                     lanes.push(LaneLink {
-                        lane: B::Lane::new(&mesh, hop, hop + 1, spec.lane_slots, spec.lane_values)?,
+                        lane: B::Lane::new(&mesh, 0, 1, spec.lane_slots, spec.lane_values)?,
+                        slots: spec.lane_slots as usize,
                         state: Mutex::new(LaneState {
                             sent: VecDeque::with_capacity(spec.lane_slots as usize),
                             received: VecDeque::with_capacity(spec.lane_slots as usize),
+                            held: 0,
                         }),
                     });
                 }
@@ -335,7 +343,9 @@ impl<B: Gpu> Links<B> {
 
     /// Enqueues, on `stream` of the sending device of hop `hop`, the hand-over
     /// of `n` f32 values at `src` to the next device, and queues the parcel
-    /// for [`Links::receive`].
+    /// for [`Links::receive`]. Waits on the host while every slot of the ring holds
+    /// a parcel the next device's thread has not released yet: that thread only waits
+    /// for parcels that were sent, so it gets there.
     pub fn send(
         &self,
         hop: usize,
@@ -344,13 +354,23 @@ impl<B: Gpu> Links<B> {
         n: u32,
     ) -> Result<(), ModelError> {
         let link = &self.lanes[hop];
-        let mut state = link.state.lock().expect("lane state");
-        // SAFETY: `stream` is the sending device's stream and `src` addresses
-        // `n` values on it, alive until the step has run (the caller's
-        // buffers). Lane calls are serialised by the lock.
-        let parcel = unsafe { link.lane.send_f32(stream, src, n)? };
-        state.sent.push_back(parcel);
-        Ok(())
+        let mut done = None;
+        self.wait_until(|| {
+            let mut state = link.state.lock().expect("lane state");
+            if state.held >= link.slots {
+                return false;
+            }
+            // SAFETY: `stream` is the sending device's stream and `src` addresses
+            // `n` values on it, alive until the step has run (the caller's
+            // buffers). Lane calls are serialised by the lock.
+            let parcel = unsafe { link.lane.send_f32(stream, src, n) };
+            done = Some(parcel.map(|parcel| {
+                state.held += 1;
+                state.sent.push_back(parcel);
+            }));
+            true
+        })?;
+        Ok(done.expect("set when the wait ended")?)
     }
 
     /// Enqueues, on `stream` of the receiving device, the wait for the oldest
@@ -359,18 +379,20 @@ impl<B: Gpu> Links<B> {
     /// enqueued that parcel.
     pub fn receive(&self, hop: usize, stream: &B::Stream) -> Result<DevicePtr, ModelError> {
         let link = &self.lanes[hop];
-        let mut received = None;
+        let mut taken = None;
         self.wait_until(|| {
-            let mut state = link.state.lock().expect("lane state");
-            let Some(parcel) = state.sent.pop_front() else { return false };
-            // SAFETY: `stream` is the receiving device's stream and the
-            // parcel came from this lane. Lane calls are serialised by the
-            // lock.
-            let ptr = unsafe { link.lane.receive(stream, &parcel) };
-            received = Some(ptr.inspect(|_| state.received.push_back(parcel)));
-            true
+            taken = link.state.lock().expect("lane state").sent.pop_front();
+            taken.is_some()
         })?;
-        Ok(received.expect("set when the wait ended")?)
+        let parcel = taken.expect("set when the wait ended");
+        // Outside the lock: where the host carries the parcels, this waits for the sending
+        // device, whose thread goes on sending meanwhile.
+        // SAFETY: `stream` is the receiving device's stream and the parcel came from this lane;
+        // this device's thread alone receives and releases, and the sends beside it are of
+        // later parcels.
+        let at = unsafe { link.lane.receive(stream, &parcel)? };
+        link.state.lock().expect("lane state").received.push_back(parcel);
+        Ok(at)
     }
 
     /// Enqueues, on `stream`, the end of the use of the oldest received
@@ -382,6 +404,8 @@ impl<B: Gpu> Links<B> {
         let parcel = state.received.pop_front().ok_or_else(|| {
             ModelError::Invalid("a parcel is released that was not received".into())
         })?;
-        Ok(link.lane.release(stream, parcel)?)
+        link.lane.release(stream, parcel)?;
+        state.held -= 1;
+        Ok(())
     }
 }
