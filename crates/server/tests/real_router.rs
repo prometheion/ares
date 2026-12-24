@@ -25,7 +25,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use ares_cuda::{Device, Wait};
-use common::process::{Server, ares};
+use common::process::{Server, ares, drafters_of};
 use common::scratch;
 use common::socket::Reply;
 use common::{model_file, small_model_file, test_device};
@@ -55,6 +55,12 @@ fn serve(ini: &Path, port: u16) -> Server {
     let mut command = ares();
     command.arg("--models-preset").arg(ini).args(["--port", &port.to_string()]);
     Server::start(command, LIMIT)
+}
+
+/// The keys of a preset's section for the file `model`, with the drafters the tests name for it.
+fn section(model: &Path) -> String {
+    let drafters = drafters_of(model).map(|named| format!("\ndrafters = {named}"));
+    format!("model = {}{}", model.display(), drafters.unwrap_or_default())
 }
 
 /// A short completion by `model`, which is loaded for it if it is not.
@@ -187,9 +193,9 @@ fn a_model_that_needs_both_cards_takes_the_place_of_an_idle_one() {
     let ini = scratch("router-replace").join("models.ini");
     // The first is held to one device; the second takes what it needs.
     let text = format!(
-        "[one-card]\nmodel = {}\ndevices = 0\ncontext = 8192\n\n[both-cards]\nmodel = {}\n",
-        medium.display(),
-        large.display()
+        "[one-card]\n{}\ndevices = 0\ncontext = 8192\n\n[both-cards]\n{}\n",
+        section(&medium),
+        section(&large)
     );
     std::fs::write(&ini, text).unwrap();
     let devices = [0, 1].map(|ordinal| Device::open(ordinal, Wait::Block).expect("a device"));
@@ -265,10 +271,10 @@ fn mixture_is_loaded_again(tag: &str, mixture: &Path, large: &Path, at: u16) {
     let ram = std::env::var("ARES_TEST_FLASH_RAM").unwrap_or_else(|_| "8G".to_owned());
     let ini = scratch(&format!("router-{tag}")).join("models.ini");
     let text = format!(
-        "[*]\ndevices = 0,1\ncontext = 8192\n\n[mixture]\nmodel = {}\nram = {ram}\n\n\
-         [both-cards]\nmodel = {}\n",
-        mixture.display(),
-        large.display()
+        "[*]\ndevices = 0,1\ncontext = 8192\n\n[mixture]\n{}\nram = {ram}\n\n\
+         [both-cards]\n{}\n",
+        section(mixture),
+        section(large)
     );
     std::fs::write(&ini, text).unwrap();
     let mut server = serve(&ini, port(at));

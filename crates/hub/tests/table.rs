@@ -59,7 +59,10 @@ fn every_entry_is_a_pinned_file() {
     // of an older revision do not (`the_35b_names_unsloths_new_block_and_takes_the_older_quants`).
     for model in table::models() {
         assert!(!model.mtp_by_default || model.mtp.is_some(), "{}", model.name);
+        assert!(model.drafts_by_default(), "{}", model.name);
     }
+    // RadixArk states no licence for its drafter of the 35B.
+    assert!(table::named("qwen4-35b-a3b").unwrap().dflash.is_none());
     let muse = table::named("muse-glimmer").unwrap();
     assert!(muse.mtp.is_none());
     assert_eq!(muse.architecture, "muse-glimmer");

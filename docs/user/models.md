@@ -78,9 +78,10 @@ other programs keep, or with `--vram`.
 | 27B | in the file, but not in its five smallest quants (IQ1 and IQ2); for those it is fetched beside them |
 | Flash-Next | in no quant; it is fetched beside them |
 | Qwen4 35B-A3B | in every quant |
-| Muse Glimmer 1.5 30B | no MTP block; its official drafter is DFlash (`--drafters dflash`) |
+| Muse Glimmer 1.5 30B | no MTP block; it drafts with its official DFlash2 drafter by default |
 
-[What is fetched](#what-is-fetched) names the files.
+[What is fetched](#what-is-fetched) names the files, and [what drafts by default](#what-drafts-by-default)
+says whether the block drafts.
 
 ### Files on disk
 
@@ -191,7 +192,8 @@ part. Two runs of the same request without drafts may part there too.
 
 | `--drafters` | Drafter | Note |
 | --- | --- | --- |
-| `mtp` | the model's MTP block: the one in the model file, else the official one, which is fetched | [when it drafts](#when-the-mtp-block-drafts) |
+| (not given) | what the model has: its MTP block, its DFlash2 drafter, both or none | measured at the first load ([what drafts by default](#what-drafts-by-default)) |
+| `mtp` | the model's MTP block: the one in the model file, else the official one, which is fetched | not fetched under a layer split |
 | `dflash` | the model's DFlash2 drafter (Inco AI's), which is fetched | not under a layer split |
 | a file of architecture `qwen35-mtp` or `qwen4exp-mtp` | the model's MTP block, from a file of its own | Flash-Next's block, for example `mtp-q2_0.gguf` |
 | Flash-Next's own MTP files (`MTP/mtp-Qwen3.8-Flash-Next-*.gguf` of the GGUF repositories, architecture `qwen4exp`) | the model's MTP block, from a file of its own | `shared-` and self-contained variants alike (details below) |
@@ -201,7 +203,7 @@ part. Two runs of the same request without drafts may part there too.
 | (always) | the n-gram drafter | takes part next to a model drafter, never alone |
 
 One MTP block and one DFlash drafter may take part together, separated by a comma. A file you
-name is always the one that drafts. A request can turn drafting off for itself with
+name is always the one that drafts, and so is a kind you name. A request can turn drafting off for itself with
 `"draft": false`.
 
 `--draft-vocab` limits the tokens a model drafter proposes ([draft-vocab.md](draft-vocab.md) has
@@ -231,43 +233,69 @@ the one that pays.
 - Spark drafters (gated attention);
 - drafters with an embedding table, an output head or a vocabulary of their own.
 
-### When the MTP block drafts
+### What drafts by default
 
-| Case | MTP block |
+Without `--drafters`, Ares looks which drafters the model has: the MTP block in the model file or
+the official one, and the official DFlash2 drafter. The first load measures which of them is
+faster on this machine and keeps the answer. What you name with `--drafters` always wins, and
+skips the comparison.
+
+| Model | What is compared |
 | --- | --- |
-| A model the table knows, by name or by file | drafts with its block by default where the table says so, except a Qwen4 35B-A3B file with the [older block](#an-older-mtp-block-of-qwen4-35b-a3b) |
-| A mixture that drafts with its block by default, by name or by file | the first load with a setup measures whether the block pays (below) |
-| A dense model file the table does not know that carries a block | drafts by default |
-| A mixture file the table does not know that carries a block | drafts by default; the block is weighed like a named model's |
-| Muse Glimmer 1.5 30B, by name or by file | no MTP block; `--drafters dflash` drafts with its DFlash file |
-| `--drafters mtp` named | drafts; whether it pays is not measured |
-| A file without a block, whose model Ares does not know | `--drafters mtp` is refused |
-| A dense model under a layer split | drafts with the block its file carries, on the split's last card, and with no other; none is fetched |
+| Qwen3.8 27B, Qwen3.8 Flash-Next, by name or by a file of theirs | the MTP block; DFlash2; both together; none |
+| Muse Glimmer 1.5 30B, by name or by file | DFlash2; none (it has no MTP block) |
+| Qwen4 35B-A3B, by name or by file | the MTP block; none (its DFlash2 drafter has no stated licence and is not fetched). A file with the [older block](#an-older-mtp-block-of-qwen4-35b-a3b) drafts with none |
+| A mixture file Ares does not know that carries a block | the block; none |
+| A dense file Ares does not know that carries a block | nothing: the block drafts |
+| Any model under a layer split | nothing: the block its file carries drafts, and no DFlash2 drafter |
 
-DFlash is never a default; name it with `--drafters dflash`.
+The first load answers the same eight questions (English prose, code and tool calls) with each of
+them, as a server would, and compares the speed of whole answers, prompts and short answers:
+- One that takes more VRAM drafts only where its answers are surely faster. A gain within the
+  noise goes to the one with less.
+- Its prompts and short answers may be slower by at most 5 %, and only where its answers gain at
+  least four times that.
+- A drafter that leaves a context under 65 536 tokens, where the model has more without it, does
+  not draft by default. `--context` or `--drafters` says otherwise.
+- Where `--devices` leaves a card unused, a mixture's DFlash2 drafter alone is measured there too
+  ([hardware.md](hardware.md#a-drafter-on-a-card-of-its-own)).
 
-<details><summary>Whether a mixture's block pays</summary>
+**How long it takes.** All that a first load measures, the forms of the drafters
+([below](#the-first-load-with-a-drafter)) included, has one limit: 8 minutes beside the load
+itself. One line of the log says what is measured, the limit and how to skip it. Later loads
+take the answer; only what it left open is measured again (below).
 
-A setup is the devices, `--vram`, `--ram`, the split, the context, the sequences, and K and V.
-At the first load with a setup, Ares measures the model's answers, prompts and short answers with
-the block, without it, and with it again. It leaves the block out only where both measurements
-say it does not pay.
+**What is kept.** The answer holds for a setup: the cards (backend, name and memory), `--vram`,
+the split, the context, the sequences, K and V, and for a model that keeps experts or K and V in
+RAM the `--ram` you name, for the model or the server. What other loaded models leave of it does
+not count. Another setup, another card, or another version of Ares, measures for itself. It lies in `drafters` of the models directory, in a file `<model>.<hash>.lineup` that
+names the setup and the numbers. Delete it to measure again.
 
-The block pays where:
-- its answers are surely faster, and its prompts and short answers not surely slower; or
-- its prompts and short answers are slower by at most 5 %, and its answers faster by at least
-  four times that.
+<details><summary>When the answer is not sure</summary>
 
-This takes three or four loads and a few minutes. The verdict is kept per setup and Ares version
-in `drafters`, in a file `<model>-mtp-<source>.<hash>.pays` that names the setup and the numbers.
-Delete it to measure again. A verdict written under another rule is measured again.
+- While two are too close to tell apart and time is left, both are loaded and measured again.
+- What is still open then, or was not measured for want of time, is named in the log and the file.
+  The first load after the next start of the server measures those again, twice in all.
+  Until then the best so far drafts, and in doubt between a drafter and none the drafter.
+- A model too slow to be measured in the time keeps its MTP block, or the only drafter it has.
+- A drafter that cannot be had (no network) takes no part, and joins once it is there.
+- What did not load is out, and the first load after every start of the server tries it again. If
+  the drafter that was chosen does not load later on, or its file is gone, the model drafts with
+  its MTP block where it has one, and else with none.
+- In a models directory that cannot be written to, the answer holds until the server stops.
 
 </details>
 
+**Beside other models.** For a drafter you did not name, Ares unloads no other model. One that has
+no room beside them is left out of that load, down to none; the first load of the model alone
+tries it. A drafter you name has its room made.
+
 ### What is fetched
 
-`mtp` and `dflash` fetch from Hugging Face, at the revision and with the sha256 of Ares's table,
-as a model by name does ([options.md](options.md#a-model-by-name)).
+A drafter that takes part, by default or named, is fetched from Hugging Face into the models
+directory, at the revision and with the sha256 of Ares's table, as a model by name is
+([options.md](options.md#a-model-by-name)). One that was measured not to draft with a setup is not
+fetched again for it.
 
 | Model | Kind | File | Download | Kept (Q4, Q2) |
 | --- | --- | --- | --- | --- |
@@ -321,13 +349,15 @@ picks the drafter's form:
 1. It writes the drafter in 4 and in 2 bits.
 2. It loads the model with the drafter as it is (a download: in 4 bits), then in 2 bits, then in
    4 if need be.
+   Two drafters are loaded together, so one load tells of both.
 3. It counts the right drafts on eight fixed questions.
 4. It keeps what drafts at least 97 % as well in the fewest bits, where the measurement is sure of
    it (one-sided 95 %, by the spread of its chains). Where the counts cannot tell, it keeps the
    drafter as it is.
 
-The log says the numbers. This takes up to four loads and a minute of measuring. Every later load
-takes the kept file at once. It lies in `drafters` of the models directory, with a `.choice` file
+The log says the numbers. This takes up to four loads and a minute of measuring, within the limit
+[above](#what-drafts-by-default); `--drafters none` measures nothing. Every later load takes the
+kept file at once. It lies in `drafters` of the models directory, with a `.choice` file
 beside it that says what was measured; delete that file and the next load measures again.
 
 The download is deleted once both files are written and compared with it. A file you named is
@@ -338,6 +368,10 @@ never changed or deleted.
 - **No decision.** Where the measurement cannot decide (the drafter as it is does not fit, or the
   measurement fails), what loaded is kept, with the reason, for the same devices, limits and
   context only. Another context or other limits measure for themselves.
+- **A form does not fit.** Where the form that was chosen (on other cards, say) does not fit with
+  this setup, the next smaller one is written and loaded, and kept for this setup.
+- **No time.** Where the limit is over before the form is chosen, the first form stays, and the
+  first load after the next start tries again, twice in all.
 - **No form loads.** Where no form of the drafter loads but the model does without it, later
   loads with that setup leave the drafter out, and a `.held` file beside it says so.
   - This is kept only where the failure is the drafter's own: it does not fit by the plan, or it
@@ -357,8 +391,13 @@ never changed or deleted.
 **Without the network**, or with a wrong checksum, the model loads without that drafter and the
 log says so. It names the place to put the file by hand:
 `<models-dir>/drafters/download/<repository>/<file>`. Ares deletes it there like a download.
+- A drafter you did not name hardly holds up the model: Ares tries once, for some seconds, and
+  gives the download up as soon as its rate says that it would take more than 5 minutes. It tries
+  again at the next start of the server. `--drafters dflash` (or `mtp`) fetches it however long
+  that takes, and `ares setup` does too; `--drafters mtp` or `none` skips it.
 - A download that was cut goes on at the next start.
-- Too little disk space is refused with the numbers; `--drafters none` loads without.
+- Too little disk space for a drafter you named is refused with the numbers; `--drafters none`
+  loads without. For one that nobody named the load goes on without it.
 
 ### A DFlash2 drafter made for SGLang
 
@@ -379,8 +418,8 @@ It writes `Qwen4-35B-A3B-DFlash2-BF16.gguf` and `-Q8_0.gguf`. With `--types bf16
 a variant Ares does not run.
 
 Name the file with `--drafters`; at its first load Ares writes it in 4 and 2 bits, as above.
-RadixArk states no licence for its drafter, so `--drafters dflash` fetches none for Qwen4
-35B-A3B; a file you name is used.
+RadixArk states no licence for its drafter, so Ares fetches none for Qwen4 35B-A3B, by default or
+with `--drafters dflash`; a file you name is used.
 
 ## Images
 

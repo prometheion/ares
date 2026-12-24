@@ -32,11 +32,10 @@ pub struct Named {
     /// The official MTP block, for the files that carry none, where the model has one. Its
     /// revision may be newer than the quants' (`source`).
     pub mtp: Option<Single>,
-    /// Whether a load of this model, by name or by a file whose family matches it, drafts with
-    /// the MTP block when `--drafters` is not given (and `ares setup` writes no `drafters` key;
-    /// else `drafters = none`). Where a mixture's block drafts by default, its first load with a
-    /// setup measures whether it pays there (`ares-server`'s drafters), and leaves it out where
-    /// it does not. A file of the model that carries an older block ([`Named::older_mtp`], the
+    /// Whether a load of this model, by name or by a file whose family matches it, may draft with
+    /// the MTP block when `--drafters` is not given. Where the model is a mixture or has a DFlash
+    /// drafter too ([`Named::dflash`]), its first load with a setup measures what drafts there
+    /// (`ares-server`'s drafters). A file of the model that carries an older block ([`Named::older_mtp`], the
     /// quants of Qwen4 35B-A3B's revision 85a51187, which the table takes too) drafts with none
     /// by default. The quants of the table's revision carry the block of [`Named::mtp`] where it
     /// drafts by default (`tools/hub-table.py` checks it).
@@ -45,7 +44,9 @@ pub struct Named {
     /// quants of the source's revisions before the block's), by which a file with such a block is
     /// told ([`Named::carries_older_block`]). Empty where there is no older block.
     pub older_mtp: &'static [Norm],
-    /// The official DFlash drafter, where there is one.
+    /// The official DFlash drafter, where there is one whose makers state a licence: it is fetched
+    /// for a load without `--drafters`, which measures whether it drafts. A drafter without a
+    /// licence is not named here (RadixArk's of Qwen4 35B-A3B).
     pub dflash: Option<Single>,
     /// The n-gram table of the model in other precisions, files of their own: any quant takes
     /// one of them in place of its own table (`--ngram-table`). Empty where the model has none
@@ -244,6 +245,11 @@ const NGRAM_TABLE: &str = "per_layer_token_embd.weight";
 const WRITTEN: &str = "the table's data is written by tools/hub-table.py";
 
 impl Named {
+    /// Whether a load without `--drafters` has a drafter to draft with.
+    pub fn drafts_by_default(&self) -> bool {
+        self.mtp_by_default || self.dflash.is_some()
+    }
+
     /// Whether a file of `architecture` is of this model, by the bytes of the tensors no quantizer
     /// touches (`data`, of a tensor by its name). Every quant of the model is, and a finetune that
     /// left them; a finetune that trained them is not.

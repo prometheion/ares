@@ -1428,7 +1428,7 @@ pub(super) fn outlook<A: DenseArchitecture>(
         _ => devices.to_vec(),
     };
     let room = on.iter().map(|device| device.room.saturating_sub(VRAM_HEADROOM)).sum();
-    let site = Site { beside: false, ram: None, ram_is_rest: false, shared: None };
+    let site = Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
     let mut outlook = Outlook {
         split,
         devices: on.iter().map(|device| device.ordinal).collect(),
@@ -1929,7 +1929,8 @@ mod tests {
             tower: None,
             heap: None,
         };
-        let site = Site { beside: false, ram: None, ram_is_rest: false, shared: None };
+        let site =
+            Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
         let placement = plan.estimate.place(&Spread::Single, &part).unwrap();
         let on = |room: u64| DeviceFacts { room, ..device(None) };
         let model_context = config.n_ctx as u32;
@@ -1991,7 +1992,8 @@ mod tests {
         // Review 2: a named context whose keys pass a device's largest buffer is refused by that
         // buffer next to other models too, not as no room that unloads one for nothing (#257).
         let bound = DeviceFacts { largest_buffer: keys / 2, ..big };
-        let beside = Site { beside: true, ram: None, ram_is_rest: false, shared: None };
+        let beside =
+            Site { beside: true, ram: None, named_ram: None, ram_is_rest: false, shared: None };
         let named = LoadOptions { context: Some(model_context), ..ram(8 * gib) };
         let footprint = plan.footprint_of(&placement, std::slice::from_ref(&bound));
         let refused = plan
@@ -2077,7 +2079,8 @@ mod tests {
         // Neither holds both: split, and the split has room for the context asked for.
         let devices = on([just, just], tower);
         assert_eq!(split(&with_tower, &devices), SplitKind::Tensor);
-        let site = Site { beside: false, ram: None, ram_is_rest: false, shared: None };
+        let site =
+            Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
         let (spread, _) =
             with_tower.spread(&options, &config, &site, &devices, SplitKind::Tensor).unwrap();
         assert!(with_tower.holds(&devices, &spread).unwrap());
