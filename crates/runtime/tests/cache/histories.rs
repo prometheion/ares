@@ -1,7 +1,7 @@
 //! Made-up histories of conversations, each from a seed, played on both ways of reading a
 //! prompt: in wide steps that save inside their rows, and in steps cut at the checkpoints.
 //!
-//! A [`Case`] says what the engine has (1 to 4 slots, the floor of two checkpoint places, a
+//! A [`Case`] says what the engine has (1 to 4 slots, the floor of checkpoint places, a
 //! roomier limit or one that shrinks and grows, no level below the devices, RAM, a fast or a
 //! slow drive) and its script what the clients do (a [`Kind`] of history). The script is made
 //! before it is played, from the replies of an engine without a cache, so it is the same
@@ -21,6 +21,12 @@
 //! requests, the rows it replayed and computed, the runs that came back from the drive, the
 //! checkpoints written to it, and the milliseconds it took. One seed alone also prints its script
 //! and what each request came to.
+//!
+//! Beside them are agents that work side by side on a machine whose tier of experts wants all the
+//! RAM there is ([`Case::agents`], `ARES_TEST_AGENTS=0..400`): the model keeps their K and V in host
+//! memory, and the test keeps account of what the experts they displace would cost
+//! ([`Tier`]). Their lines (`A`) end with the byte-steps of experts displaced, in MiB, and the
+//! milliseconds that reading the prompts and the experts took by the prices of the test.
 
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -28,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use ares_api::{Engine, Event, FinishReason, Role};
-use ares_runtime::{FarPages, PinnedRam, SsdGate};
+use ares_runtime::{ExpertsWorth, FarPages, PinnedRam, SsdGate};
 
 use super::prefix::{chat, rendered};
 use super::*;
@@ -113,6 +119,8 @@ struct Case {
     far: Option<u32>,
     /// A wide step that saves inside its rows pauses between pieces.
     pauses: bool,
+    /// So many agents work beside a tier of experts that wants all the RAM.
+    agents: Option<u32>,
 }
 
 /// A request, and the reply of an engine without a cache.
@@ -178,6 +186,27 @@ impl Case {
             pages: if chance(&mut rng, 70) { 1200 } else { 300 + rng.below(200) as u32 },
             far: chance(&mut rng, 20).then(|| 4 + rng.below(60) as u32),
             pauses: chance(&mut rng, 50),
+            agents: None,
+        };
+        (case, rng)
+    }
+
+    /// Two to six agents that work at once, in as many slots or fewer.
+    fn agents(seed: u64) -> (Self, Rng) {
+        let (case, mut rng) = Self::of(seed ^ 0xa9e2_7500);
+        let agents = 2 + rng.below(5) as u32;
+        let case = Self {
+            // Most go on; some begin anew, ask again or go away, or send a prompt of their own.
+            kind: [Kind::SideBySide, Kind::SideBySide, Kind::System, Kind::Everything]
+                [rng.below(4) as usize],
+            slots: (agents - rng.below(3) as u32).clamp(1, 4),
+            room: Room::Floor,
+            allowance: 0,
+            level: [Level::Ram, Level::Ram, Level::Fast, Level::Slow][rng.below(4) as usize],
+            pages: 1200,
+            far: Some(4 + rng.below(30) as u32),
+            agents: Some(agents),
+            ..case
         };
         (case, rng)
     }
@@ -309,6 +338,7 @@ impl Author<'_> {
         let (one, all) = (matches!(kind, GoesOn | Reworded | LastMessage), kind == Everything);
         let system = (kind == System || all).then(|| self.text(100..900));
         let several = 2 + self.rng.below(3) as usize;
+        let several = case.agents.map_or(several, |agents| agents as usize);
         let mut conversations: Vec<Conversation> = Vec::new();
         for _ in 0..if one { 1 } else { several } {
             let c = self.begins(system.as_deref().filter(|_| kind == System));
@@ -483,6 +513,41 @@ impl Drop for Opens {
     }
 }
 
+/// What the tier of experts of [`Case::agents`] spares, by the prices of the test: a row of a
+/// prompt takes [`ROW`], a byte of K and V of it 180 times as long to compute as an expert's to read
+/// from the drive (Flash-Next: 1.4 ms and 12 KiB a row, 1.5 GB/s), and the experts in RAM are picked
+/// from three steps in ten down to one in a thousand.
+struct Tier {
+    slots: Vec<(u64, f64)>,
+    drive: f64,
+}
+
+/// Seconds a row of a prompt takes, and the bytes a page of K and V takes in host memory.
+const ROW: f64 = 1e-3;
+const FAR_PAGE: u64 = 4096;
+
+impl Tier {
+    fn new() -> Self {
+        let drive = ROW * f64::from(PAGE) / FAR_PAGE as f64 / 180.0;
+        let picks = |slot: u32| 0.3 * (1.0f64 / 300.0).powf(f64::from(slot) / 63.0);
+        let slots = (0..64).map(|slot| (LIMIT_OF_RAM / 64, picks(slot) * drive)).collect();
+        Self { slots, drive }
+    }
+
+    /// The milliseconds a step of `rows` rows takes longer with `gone` bytes of the tier displaced,
+    /// those worth least: a wide step picks all of them.
+    fn costs(&self, gone: u64, rows: u32) -> f64 {
+        let mut left = gone;
+        let slots = self.slots.iter().rev().map(|(bytes, worth)| {
+            let bytes = left.min(*bytes);
+            left -= bytes;
+            let worth = if rows >= SPACING { self.drive } else { *worth };
+            bytes as f64 * worth * 1e3
+        });
+        slots.sum()
+    }
+}
+
 /// What a history cost.
 #[derive(Clone, Copy, Debug, Default)]
 struct Cost {
@@ -492,9 +557,18 @@ struct Cost {
     /// Runs that came back from the drive, and checkpoints written to it while an engine ran.
     imports: u64,
     written: u64,
+    /// Beside a tier of experts: the byte-steps of it that were displaced, and the milliseconds
+    /// its misses took.
+    displaced: f64,
+    missed: f64,
 }
 
 impl Cost {
+    /// What reading the prompts and the experts took, by the prices of the test.
+    fn seconds(&self) -> f64 {
+        self.missed / 1e3 + (self.replayed + self.computed) as f64 * ROW
+    }
+
     /// Counts what the level on SSD of an engine has done, once nothing is left to write.
     fn drive(&mut self, e: &Rig) {
         let s = e.written();
@@ -509,6 +583,7 @@ fn engine_of(
     ram: &PinnedRam,
     stage: &Arc<Stage>,
     slow: &Arc<AtomicBool>,
+    lost: &Arc<Mutex<(f64, f64)>>,
     dir: &Path,
 ) -> Rig {
     let mut shape = SyntheticConfig::small(Split::Single, 1);
@@ -519,7 +594,8 @@ fn engine_of(
     shape.own_rows = 16;
     shape.inner_saves = inside;
     shape.pauses_wide_steps = inside;
-    shape.far_pages = case.far.map(|first| FarPages { first, page_bytes: 256 });
+    let page_bytes = if case.agents.is_some() { FAR_PAGE } else { 256 };
+    shape.far_pages = case.far.map(|first| FarPages { first, page_bytes });
     let model = Arc::new(SyntheticModel::new(shape).unwrap());
     let gate = |wait: Duration| {
         let slow = slow.clone();
@@ -549,7 +625,26 @@ fn engine_of(
     };
     engine_with(&model, config, |host| {
         let stage = stage.clone();
-        let host = host.with_ram(ram.clone()).with_observer(move |_| stage.step_begins());
+        let (tier, books, lost) = (Tier::new(), ram.clone(), lost.clone());
+        let agents = case.agents.is_some();
+        let host = host.with_ram(ram.clone()).with_observer(move |record| {
+            if agents {
+                // The books of a model: its K and V in host memory that only the cache holds.
+                books.set_context_target(books.context_cached());
+                let gone = books.limit() - books.experts_allowance();
+                let mut lost = lost.lock().unwrap_or_else(|e| e.into_inner());
+                lost.0 += gone as f64;
+                lost.1 += tier.costs(gone, record.rows());
+            }
+            stage.step_begins();
+        });
+        let host = match agents {
+            true => host
+                .with_step_cost(|rows| Duration::from_secs_f64(ROW * f64::from(rows)))
+                .without_sleeping(),
+            false => host,
+        };
+
         if inside && case.pauses { host.with_pauses(16, 3) } else { host }
     })
 }
@@ -602,8 +697,14 @@ fn play(case: &Case, script: &Script, inside: bool, says: bool) -> Cost {
     let slow = Arc::new(AtomicBool::new(case.level == Level::Slow));
     let ram = PinnedRam::new(LIMIT_OF_RAM);
     ram.want_experts(wanted(case.allowance), 0);
+    if case.agents.is_some() {
+        ram.want_experts(LIMIT_OF_RAM, 0);
+        let Tier { slots, drive } = Tier::new();
+        ram.set_experts_worth(Some(ExpertsWorth { slots: slots.into(), drive }));
+    }
     let stage = Arc::new(Stage::default());
-    let mut e = engine_of(case, inside, &ram, &stage, &slow, &dir.0);
+    let lost = Arc::new(Mutex::new((0.0, 0.0)));
+    let mut e = engine_of(case, inside, &ram, &stage, &slow, &lost, &dir.0);
     let _opens = Opens(stage.clone());
     let mut cost = Cost::default();
     let mut running: Vec<Running<'_>> = Vec::new();
@@ -644,7 +745,7 @@ fn play(case: &Case, script: &Script, inside: bool, says: bool) -> Cost {
                 cost.drive(&e);
                 e.consistent();
                 drop(e);
-                e = engine_of(case, inside, &ram, &stage, &slow, &dir.0);
+                e = engine_of(case, inside, &ram, &stage, &slow, &lost, &dir.0);
             }
         }
     }
@@ -654,6 +755,7 @@ fn play(case: &Case, script: &Script, inside: bool, says: bool) -> Cost {
     slow.store(false, Ordering::SeqCst);
     cost.drive(&e);
     e.consistent();
+    (cost.displaced, cost.missed) = *lost.lock().unwrap();
     cost
 }
 
@@ -675,12 +777,9 @@ fn reference() -> Runtime {
     Runtime::start(model.clone(), Box::new(host), config).unwrap()
 }
 
-/// The seeds to play: [`SEEDS`] and [`FOUND`], or those `ARES_TEST_HISTORIES` names (`from..to`,
-/// or one).
-fn seeds() -> (Vec<u64>, bool) {
-    let Ok(named) = std::env::var("ARES_TEST_HISTORIES") else {
-        return (SEEDS.chain(FOUND).collect(), false);
-    };
+/// The seeds to play: `else_these`, or those the variable `name` names (`from..to`, or one).
+fn seeds(name: &str, else_these: Vec<u64>) -> (Vec<u64>, bool) {
+    let Ok(named) = std::env::var(name) else { return (else_these, false) };
     let number = |text: &str| text.trim().parse::<u64>().expect("a seed");
     match named.split_once("..") {
         Some((from, to)) => ((number(from)..number(to)).collect(), true),
@@ -690,8 +789,31 @@ fn seeds() -> (Vec<u64>, bool) {
 
 #[test]
 fn every_request_of_a_made_up_history_ends_with_the_tokens_of_an_engine_without_a_cache() {
-    let (seeds, by_hand) = seeds();
+    let (seeds, by_hand) = seeds("ARES_TEST_HISTORIES", SEEDS.chain(FOUND).collect());
+    played(&seeds, by_hand, Case::of);
+}
+
+/// Agents that work side by side beside a tier of experts that wants all the RAM (#501). By the
+/// prices of the test the prompts and the experts read without a drive for the cache take 377 s
+/// here; until 2026-12-24, when one conversation ranked above the tier and the floor had two places,
+/// they took 678 s.
+#[test]
+fn agents_beside_a_tier_of_experts_end_with_the_tokens_of_an_engine_without_a_cache() {
+    let (seeds, by_hand) = seeds("ARES_TEST_AGENTS", (0..24).collect());
+    let costs = played(&seeds, by_hand, Case::agents);
+    let without = costs.iter().filter(|(case, _)| !case.ssd()).map(|(_, cost)| cost.seconds());
+    let seconds: f64 = without.sum();
+    assert!(by_hand || seconds < 450.0, "{seconds:.0} s without a drive");
+}
+
+/// Plays the seeds in both ways of reading a prompt, and returns what each case cost.
+fn played(
+    seeds: &[u64],
+    by_hand: bool,
+    case_of: impl Fn(u64) -> (Case, Rng) + Sync,
+) -> Vec<(Case, Cost)> {
     let says = seeds.len() == 1;
+    let costs = Mutex::new(Vec::new());
     let next = AtomicUsize::new(0);
     let failed = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -699,7 +821,7 @@ fn every_request_of_a_made_up_history_ends_with_the_tokens_of_an_engine_without_
             scope.spawn(|| {
                 let reference = reference();
                 while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let (case, rng) = Case::of(seed);
+                    let (case, rng) = case_of(seed);
                     let author = Author { rng, reference: &reference, script: Vec::new(), asks: 0 };
                     let script = author.write(&case);
                     if says {
@@ -725,7 +847,24 @@ fn every_request_of_a_made_up_history_ends_with_the_tokens_of_an_engine_without_
                             let cost = play(&case, &script, inside, says);
                             (cost, begun.elapsed())
                         }));
+                        if let Ok((cost, _)) = &played {
+                            costs.lock().unwrap().push((case, *cost));
+                        }
                         match played {
+                            Ok((c, _)) if by_hand && case.agents.is_some() => println!(
+                                "A {seed} {} {} {:?} {inside} {:?} {} {} {} {} {} {:.1} {:.1}",
+                                case.agents.unwrap_or(0),
+                                case.slots,
+                                case.level,
+                                case.kind,
+                                c.requests,
+                                c.replayed,
+                                c.computed,
+                                c.imports,
+                                c.written,
+                                c.displaced / f64::from(1 << 20),
+                                c.seconds() * 1e3,
+                            ),
                             Ok((c, took)) if by_hand => println!(
                                 "H {seed} {:?} {} {:?} {:?} {} {} {inside} {} {} {} {} {} {}",
                                 case.kind,
@@ -754,4 +893,5 @@ fn every_request_of_a_made_up_history_ends_with_the_tokens_of_an_engine_without_
     });
     let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "histories that failed (seed, saves inside steps): {failed:?}");
+    costs.into_inner().unwrap()
 }
