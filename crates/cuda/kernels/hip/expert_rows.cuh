@@ -105,7 +105,7 @@ static __device__ __forceinline__ void ares_er_gate_up_amd(
         return reinterpret_cast<const uint8_t*>(xh + static_cast<size_t>(rows_sm[r]) * pitch);
     });
 
-    const uint8_t* gate = reinterpret_cast<const uint8_t*>(addr);
+    const uint8_t* gate = ares_hip_global(reinterpret_cast<const uint8_t*>(addr));
     const size_t row_bytes = static_cast<size_t>(n_embd / T::BLOCK_VALUES) * (T::BLOCK_BYTES);
     const uint32_t row0 = tile * 64 + warp * 16;
     const uint8_t* wrow[2] = {gate + (row0 + row) * row_bytes, gate + up_offset + (row0 + row) * row_bytes};
@@ -282,7 +282,7 @@ static __device__ __forceinline__ void ares_er_down_amd(
         *reinterpret_cast<ARES_HIP_LDS float*>(stage + scale_to) = scale;
     };
 
-    const uint8_t* down = reinterpret_cast<const uint8_t*>(addr) + down_offset;
+    const uint8_t* down = ares_hip_global(reinterpret_cast<const uint8_t*>(addr)) + down_offset;
     const size_t row_bytes = static_cast<size_t>(n_ff / D::BLOCK_VALUES) * D::BLOCK_BYTES;
     const uint32_t row0 = tile * 64 + warp * 16;
     const uint8_t* wrow = down + (row0 + row) * row_bytes;

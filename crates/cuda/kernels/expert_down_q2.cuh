@@ -115,7 +115,7 @@ static __device__ __forceinline__ void ares_expert_down_fields_q20(
             const uint32_t g = min(g0 + x, n_groups - 1);
             masks[x] = g0 + x < n_groups ? groups[g].rows : 0u;
             const uint8_t* down =
-                ares_expert_down_at(pool, stride, down_offset, slot_of, far, groups[g].expert);
+                ARES_GLOBAL(ares_expert_down_at(pool, stride, down_offset, slot_of, far, groups[g].expert));
             found[x] = down != nullptr;
 #pragma unroll
             for (int r = 0; r < RPL; r++) {

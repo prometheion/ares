@@ -371,8 +371,8 @@ static __device__ __forceinline__ void ares_expert_gate_up(
     }
     // Where the expert's gate and up are: its slot, or RAM; nowhere when it never arrived.
     const bool found = slot >= 0 || slot == ARES_EXPERT_IN_RAM;
-    const uint8_t* gate = slot >= 0 ? pool + static_cast<size_t>(slot) * stride : far_found[0];
-    const uint8_t* up = slot >= 0 ? gate + up_offset : far_found[1];
+    const uint8_t* gate = ARES_GLOBAL(slot >= 0 ? pool + static_cast<size_t>(slot) * stride : far_found[0]);
+    const uint8_t* up = ARES_GLOBAL(slot >= 0 ? gate + up_offset : far_found[1]);
 
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31;
@@ -551,7 +551,7 @@ static __device__ __forceinline__ void ares_expert_down(
             on_host = true;
             continue;
         }
-        const uint8_t* down = ares_expert_down_at(pool, stride, down_offset, slot_of, far, group.expert);
+        const uint8_t* down = ARES_GLOBAL(ares_expert_down_at(pool, stride, down_offset, slot_of, far, group.expert));
         float part[ROWS][ARES_MAX_BATCH];
 #pragma unroll
         for (int r = 0; r < ROWS; r++) {
@@ -672,7 +672,7 @@ static __device__ __forceinline__ void ares_expert_down_rows(
             on_host = true;
             continue;
         }
-        const uint8_t* down = ares_expert_down_at(pool, stride, down_offset, slot_of, far, group.expert);
+        const uint8_t* down = ARES_GLOBAL(ares_expert_down_at(pool, stride, down_offset, slot_of, far, group.expert));
         if (down == nullptr) {
             // No slot even now: the gate and up kernel gave up waiting.
 #pragma unroll

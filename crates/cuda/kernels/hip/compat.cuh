@@ -187,6 +187,15 @@ static __device__ __forceinline__ uint32_t ares_hip_lds(const void* p) {
 #undef __cvta_generic_to_shared
 #define __cvta_generic_to_shared ares_hip_lds
 
+// A pointer into global memory, said to the compiler: one that came out of memory (an address
+// in a table, one a lane left in LDS) could point anywhere to it, and every access through it
+// becomes a flat one, which waits for LDS and global memory both.
+template <class T>
+static __device__ __forceinline__ T* ares_hip_global(T* p) {
+    // Through an integer: a cast there and back is dropped before it is made use of.
+    return (T*)reinterpret_cast<__attribute__((address_space(1))) T*>(reinterpret_cast<uintptr_t>(p));
+}
+
 #undef __trap
 #define __trap() __builtin_trap()
 

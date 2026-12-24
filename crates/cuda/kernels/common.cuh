@@ -20,6 +20,14 @@
 // The most rows of activations one launch of a weight kernel handles.
 #define ARES_MAX_BATCH 8
 
+// Around a pointer into global memory that a kernel read from memory: AMD's compiler is told
+// what it is (hip/compat.cuh); nvcc's loads do not differ.
+#if ARES_HIP
+#define ARES_GLOBAL(...) ares_hip_global(__VA_ARGS__)
+#else
+#define ARES_GLOBAL(...) __VA_ARGS__
+#endif
+
 // The sum of `v` over the 32 lanes of a warp, returned to every lane.
 static __device__ __forceinline__ float ares_warp_sum(float v) {
     for (int offset = 16; offset > 0; offset >>= 1) {
