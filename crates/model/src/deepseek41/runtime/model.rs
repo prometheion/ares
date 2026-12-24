@@ -220,7 +220,7 @@ impl<B: Gpu> DeepSeek41<B> {
         if let Some(file) = &opts.dspark {
             crate::deepseek41::runtime::check_target(&config, &file.config)
                 .map_err(|e| OpenError::Choice(e.to_string()))?;
-            let window = file.config.block as u32 + 1;
+            let window = file.config.drafts() + 1;
             let needed = opts
                 .max_slots
                 .checked_mul(window)
@@ -419,7 +419,7 @@ impl Model for DeepSeek41<Cuda> {
     }
 
     fn own_rows(&self) -> u32 {
-        let window = self.opts.dspark.as_ref().map_or(1u32, |file| file.config.block as u32 + 1);
+        let window = self.opts.dspark.as_ref().map_or(1u32, |file| file.config.drafts() + 1);
         self.opts.max_slots.max(1).saturating_mul(window)
     }
 
@@ -450,7 +450,7 @@ impl Model for DeepSeek41<Cuda> {
         };
         match &self.opts.dspark {
             Some(file) => {
-                let needed = self.opts.max_slots.saturating_mul(file.config.block as u32 + 1);
+                let needed = self.opts.max_slots.saturating_mul(file.config.drafts() + 1);
                 base.max(needed).min(self.opts.max_rows)
             }
             None => base,
@@ -458,13 +458,13 @@ impl Model for DeepSeek41<Cuda> {
     }
 
     fn draft_rows(&self) -> u32 {
-        self.opts.dspark.as_ref().map_or(0, |file| file.config.block as u32 + 1)
+        self.opts.dspark.as_ref().map_or(0, |file| file.config.drafts() + 1)
     }
 
     fn drafters(&self) -> Vec<Drafter> {
         match &self.opts.dspark {
             Some(file) => {
-                vec![Drafter { kind: DrafterKind::Dflash, drafts: file.config.block as u32 }]
+                vec![Drafter { kind: DrafterKind::Dflash, drafts: file.config.drafts() }]
             }
             None => Vec::new(),
         }

@@ -289,7 +289,7 @@ impl Asked {
                 prune.from_rank, config.experts.used
             )));
         }
-        let draft_window = dspark.as_ref().map_or(1, |file| file.config.block as u32 + 1);
+        let draft_window = dspark.as_ref().map_or(1, |file| file.config.drafts() + 1);
         let needed_rows = parallel.saturating_mul(draft_window);
         if dspark.is_some() && max_rows < needed_rows {
             return Err(refuse(format!(
