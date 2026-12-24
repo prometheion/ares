@@ -41,7 +41,7 @@ fn texts() -> Vec<Text> {
         let ids = || rest.split(' ').map(|id| id.parse().expect("a token")).collect();
         let row = || {
             let words: Vec<&str> = rest.split(' ').skip(1).collect();
-            let pairs = words.chunks_exact(2);
+            let pairs = words.as_chunks::<2>().0.iter();
             pairs
                 .map(|p| (p[0].parse().expect("a token"), p[1].parse().expect("a logit")))
                 .collect()

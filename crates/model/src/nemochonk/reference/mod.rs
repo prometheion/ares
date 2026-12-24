@@ -55,7 +55,8 @@ use std::collections::BTreeMap;
 use crate::nemochonk::config::{Attention, Config, Delta, Experts, FeedForward, Mixer as Kind};
 use crate::nemochonk::error::{Error, Result};
 use crate::nemochonk::weights::{
-    AttentionWeights, DeltaWeights, DenseFfn, FeedForwardWeights, Matrix, Mixer, Moe, Weights,
+    AttentionWeights, DeltaWeights, DenseFfn, FeedForwardWeights, Matrix, Mixer, Moe, Streams,
+    Weights,
 };
 use crate::reference::{matmul, par_ranges};
 
@@ -271,7 +272,7 @@ impl<'a, 'g> Reference<'a, 'g> {
     }
 
     /// Every product with a matrix in a quantized type multiplies its input
-    /// rounded as llama.cpp's CPU backend rounds it ([`llama_cpp_rounding`]).
+    /// rounded as llama.cpp's CPU backend rounds it (`llama_cpp_rounding`).
     /// Not the model's arithmetic: it tells the effect of that rounding from a
     /// difference that matters when the reference is compared with llama.cpp on
     /// a quantized file. (The devices' kernels round a little differently,
@@ -500,7 +501,7 @@ impl<'a, 'g> Reference<'a, 'g> {
     ) -> (LayerRows, Routing) {
         let c = self.config;
         let w = &self.weights.layers[layer];
-        let write = |h: &mut [f32], streams: &crate::nemochonk::weights::Streams, out: &[f32]| {
+        let write = |h: &mut [f32], streams: &Streams, out: &[f32]| {
             for (h, out) in h.chunks_exact_mut(c.wide()).zip(out.chunks_exact(c.n_embd)) {
                 pieces::stream_write(h, &streams.keep, &streams.write, out);
             }
