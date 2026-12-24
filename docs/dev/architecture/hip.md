@@ -1,8 +1,9 @@
 # AMD's cards through HIP
 
-`ares-cuda` also drives AMD's cards, through the HIP runtime of ROCm 7 and newer (#514). **No AMD
-card has run it yet**: every kernel compiles for RDNA 2, 3, 3.5 and 4, and many have run in an
-emulator ([What has been checked](#what-has-been-checked)). The server runs it when `--backend hip`
+`ares-cuda` also drives AMD's cards, through the HIP runtime of ROCm 7 and newer (#514). **One card
+has run it, an RX 9070 XT** (RDNA 4), and it computed right; for RDNA 2 and 3 every kernel
+compiles, and those of RDNA 3 have run in an emulator
+([What has been checked](#what-has-been-checked)). The server runs it when `--backend hip`
 or `--devices ROCm0` asks for it; by itself it runs AMD's cards through [Vulkan](vulkan.md). Who has
 a card finds the steps in [Testing an AMD card through HIP](../hip-testing.md).
 
@@ -33,10 +34,10 @@ call the same functions by other names, and every later change would have to be 
 
 | Matter | On AMD's cards |
 | --- | --- |
-| Choice without `--backend` | `load/devices.rs`, `automatic_backend`: CUDA first, as before; else HIP where Linux knows a card whose target is in `TESTED_GFX`; else Vulkan. **`TESTED_GFX` is empty**: a generation enters it when a self-check passed and a real model ran on a card of it. The reason in the log says what `--backend hip` would try. HIP's library is loaded only for a card of the list, for `--backend hip`, for `--list-devices` and for the self-check, and never on a machine without an AMD GPU |
+| Choice without `--backend` | `load/devices.rs`, `automatic_backend`: CUDA first, as before; else HIP where Linux knows a card whose target is in `TESTED_GFX`; else Vulkan. **`TESTED_GFX` is empty**: a generation enters it when a self-check passed and a real model ran on a card of it, no slower than through Vulkan. RDNA 4 lacks the last. The reason in the log says what `--backend hip` would try. HIP's library is loaded only for a card of the list, for `--backend hip`, for `--list-devices` and for the self-check, and never on a machine without an AMD GPU |
 | Names | `ROCm0`, as llama.cpp's build for HIP names them; the log's backend is HIP |
 | Integrated GPUs | left out beside a card, as on Vulkan (`Gfx::is_integrated`, by the target) |
-| Missing experts in a step | the step is split at each layer's experts, as on Vulkan (`ExpertHandoff::Split`): a kernel must not wait for a word in its VRAM that a copy of another stream writes, and HIP may put both streams into one hardware queue, where the copy would wait for the kernel |
+| Missing experts in a step | the step is split at each layer's experts, as on Vulkan (`ExpertHandoff::Split`): a kernel must not wait for a word that a copy of another stream writes ([why](#the-experts)) |
 | A mixture on several cards | a range of layers each: `--split tensor` is refused, since a worker's kernels wait in a step for missing experts |
 | Steps of few rows | launched kernel by kernel, without graphs; `ARES_TEST_HIP_GRAPHS=1` records them for a dense model |
 | Checking the split at the experts without an AMD card | `ARES_TEST_SPLIT_EXPERTS=1` runs it on NVIDIA's |
@@ -50,12 +51,26 @@ and counts as other programs' for the reserve. Free is the less of that and of `
 HIP does not count what programs that draw hold, since the kernel would move it out for a compute
 process, and the files do not count what KFD keeps back for page tables.
 
+- **Memory given back** is wiped first: the kernel clears it (`amdgpu_bo_release_notify`) and lowers
+  `mem_info_vram_used` only then, some milliseconds after HIP's free returned. Until then nobody
+  holds it by the files. `Device::mem_info` waits for that, where what nobody holds has grown since
+  the last look (`free_once_wiped`, at most 2 s).
+- **What HIP keeps.** With a process's first stream ROCr sets 140 MiB of the card aside as scratch
+  memory for kernels (`GpuAgent::ReserveScratch`, `HSA_SCRATCH_SINGLE_LIMIT`), and gives it back only
+  when the process ends. So do up to four hardware queues with what belongs to them, and the
+  heaps it hands small buffers out of. On an RX 9070 XT it was 289 and 290 MiB, for a model of
+  0.5 GB as for one with 14 GB in VRAM. A load opens a stream before it counts, and an unload
+  names what HIP kept beside that; it warns of a loss above 512 MiB in all (`HIP_KEEPS`).
+
 **The link** is read at the upper port of the card's own PCIe switch: the GPU's link to that switch
 always reports full speed, whatever the slot gives.
 
 **The planners' numbers.** HIP counts a pair of compute units as one multiprocessor (a work group
-processor, in which our blocks run): 32 on an RX 9070 XT, with 4 SIMDs and 128 KB of shared memory
-each, which is about what the plans mean by one. Its memory clock is not NVIDIA's: at one clock
+processor, in which our blocks run): 32 on an RX 9070 XT, whose 64 compute units `rocminfo` names,
+with 4 SIMDs and 128 KB of shared memory each, which is about what the plans mean by one. Its count
+of the blocks that fit on one (`Function::blocks_per_multiprocessor`) is by the same pair, so the
+products of the two are right. Such a pair holds two blocks of the prompt attention, where NVIDIA's
+multiprocessor holds one; the server's plans still count one. Its memory clock is not NVIDIA's: at one clock
 GDDR6 moves 16 bits a pin there and 2 bits by NVIDIA's count. Only the ratio of a load's devices
 is used, and only where their copy rate was not measured.
 
@@ -67,7 +82,8 @@ and timed events, so a sensible one (some hundred GB/s) says that these work.
 V in RAM and the tier of experts as ranges of host addresses. CUDA maps registered memory so. HIP's
 runtime does where Linux's amdgpu driver has the SVM interface, which it uses by itself, and gives
 another address where it has not (`libhsakmt`, `fmm.c`). A load then ends with an error that says so
-(`ContextRegion::lock`, `lock_for_device`); it reads no wrong memory. A card has to show which it is.
+(`ContextRegion::lock`, `lock_for_device`); it reads no wrong memory. On Linux 7.3 with
+`CONFIG_HSA_AMD_SVM=y` a mixture ran with half of its experts in RAM.
 
 ## One source for the kernels
 
@@ -175,12 +191,18 @@ it otherwise. No attention kernel spills on RDNA 2, 3 or 4.
   without a column in the tile of 8 pairs read another lane's.
 - **An output that is no number** becomes the lowest one of a row's sum, as on NVIDIA
   (`ares_er_fixed`); clang's own conversion makes 0 of a NaN, which would hide it.
-- **A missing expert** is not waited for inside a kernel. HIP runs all streams of a process on a
-  few hardware queues, and a kernel that spins holds its queue, in which the upload it waits for may
-  stand. The step is split at the layer instead, as on Vulkan (`ExpertHandoff::Split`). The kernels
-  can still wait, and `ARES_TEST_HIP_WAIT=1` has them do it, so that a tester can see whether that
-  works and what the split costs. On RDNA 4 the copy engine writes past the L2 cache, so they empty
-  the caches after a wait and read the host's sums past them.
+- **A missing expert** is not waited for inside a kernel: AMD's kernels have no wait
+  (`ARES_EXPERT_MAX_POLLS`). They look once for a slot, a claim, the address of an expert in RAM and
+  the host's sums, and where there is none the rows get NaN. The step is split at the layer
+  instead, as on Vulkan (`ExpertHandoff::Split`): the host hands every miss over, and the stream
+  waits for the events behind those copies before the kernels are launched (`Slots::hand_over`).
+  Two things forbid the wait:
+  - *A word is seen half written.* HIP copies up to 16 KB with a kernel (`__amd_rocclr_copyBuffer`),
+    which stores what is left of 16 bytes one byte after the other, the lowest first. An address of
+    8 bytes is all such a rest. The first card that ran the waiting kernels read the lower 3 and 4
+    bytes of one, and faulted there.
+  - *The copy may never run.* HIP runs all streams of a process on a few hardware queues, and a
+    kernel that spins holds its queue, in which the copy it waits for may stand.
 - **The mixers' read in one launch** is off on AMD: its second half spins until the first half's
   blocks are done, and HIP promises no order between the blocks of a launch. `ARES_TEST_HIP_READ_ONE=1`
   tries it.
@@ -222,6 +244,19 @@ large f16 tile (`tile_shapes`).
 
 ## What has been checked
 
+**On a card** (a tester's RX 9070 XT, gfx1201, ROCm 10.2, Linux 7.3.8, at `43599a4`, 2026-12-24):
+
+- The self-check, and every GPU test of the crate but four. None of the four was a wrong product,
+  and all failed the same without the matrix cores.
+- `experts_in_ram_...` read a half written address (above). `a_prompt_step_cut_...` held the blocks of
+  the prompt attention to NVIDIA's count. `the_room_of_a_device_...` counted free VRAM before the
+  kernel had wiped what the test gave back.
+- `a_claimed_expert_...` failed without a fault, and its message was lost. `hipStreamQuery` explains it:
+  it answers for a marker it enqueues when it is asked, so the first answer after a kernel is "not
+  yet", and the test compared two answers.
+- Qwen3.5-0.8B and Qwen4-35B-A3B UD-Q4_K_XL (half of its experts in RAM, drafts from its MTP block): the
+  answers begin as through Vulkan, a second turn resumes from the prompt cache.
+
 By 2026-12-24, without a card:
 
 | What | How |
@@ -240,11 +275,11 @@ against numpy, most through the crate's own GPU tests, whose host code ran on a 
 | Attention, far blocks, the encoder | every pair of K and V formats, windows, range lists; matrix cores and dot products |
 | Layers, the delta rule in chunks and row by row | the crate's tests |
 | Many-row experts | every weight type in every tile; matrix cores and, on RDNA 4, without |
-| Router and decode experts, mixers, selection | the crate's tests, but for those in which the host acts while a kernel waits; the mixers on RDNA 4 only |
+| Router and decode experts, mixers, selection | the crate's tests; the mixers on RDNA 4 only |
 | Sampler, DFlash, LoRA, tower | the crate's tests; the sampler bit for bit |
 | Weight products | every kernel the host launches, for every weight type, against a second decoder and in the crate's tests ([below](#the-weight-kernels-against-a-second-decoder)); matrix cores and dot products |
 
-**Never run, not even there:** whole models, and all of RDNA 2. What the emulator runs are the
+**Never run, not even there:** all of RDNA 2, and whole models on RDNA 3. What the emulator runs are the
 instructions; it has no caches, no waves that race, no clock. Nothing here says anything of speed.
 
 **Shared memory** is checked access by access against the bytes a launch asked for, in the tests of
