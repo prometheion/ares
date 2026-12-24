@@ -348,8 +348,16 @@ static __device__ __forceinline__ void ares_expert_gate_up(
                     }
                 }
                 slot = *entry;
+                ARES_POLL_PAUSE
             }
         }
+#if ARES_HIP
+        // The expert came after the router ran: its bytes may have reached the memory behind
+        // a cache. The barrier below empties the first cache of the block's other waves.
+        if (group->slot < 0) {
+            ares_hip_arrived();
+        }
+#endif
         slot_found = slot;
     }
     if (T::SMEM_BYTES > 0) {
@@ -579,15 +587,16 @@ static __device__ __forceinline__ void ares_expert_down(
 
     // The host's sums, waited for like a slot: by the one thread of the warp
     // that writes the outputs. Sums that never arrive poison the rows.
-    const float* host_sum = nullptr;
+    const ARES_ARRIVING float* host_sum = nullptr;
     bool host_lost = false;
     if (on_host && lane == 0) {
         const volatile uint32_t* done = reinterpret_cast<const volatile uint32_t*>(&host->done);
         uint32_t polls = 0;
         while (*done != mine && ++polls != ARES_EXPERT_MAX_POLLS) {
+            ARES_POLL_PAUSE
         }
         host_lost = *done != mine;
-        host_sum = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(host) + ARES_HOST_SUM_OFFSET);
+        host_sum = reinterpret_cast<const ARES_ARRIVING float*>(reinterpret_cast<const uint8_t*>(host) + ARES_HOST_SUM_OFFSET);
     }
 
 #pragma unroll
@@ -725,15 +734,16 @@ static __device__ __forceinline__ void ares_expert_down_rows(
     }
 
     // The host's sums, waited for like a slot (ares_expert_down).
-    const float* host_sum = nullptr;
+    const ARES_ARRIVING float* host_sum = nullptr;
     bool host_lost = false;
     if (on_host) {
         const volatile uint32_t* done = reinterpret_cast<const volatile uint32_t*>(&host->done);
         uint32_t polls = 0;
         while (*done != mine && ++polls != ARES_EXPERT_MAX_POLLS) {
+            ARES_POLL_PAUSE
         }
         host_lost = *done != mine;
-        host_sum = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(host) + ARES_HOST_SUM_OFFSET);
+        host_sum = reinterpret_cast<const ARES_ARRIVING float*>(reinterpret_cast<const uint8_t*>(host) + ARES_HOST_SUM_OFFSET);
     }
 #pragma unroll
     for (int r = 0; r < R; r++) {
