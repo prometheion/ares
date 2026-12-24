@@ -59,7 +59,8 @@
 //!
 //! A checkpoint that comes in and is likely to spare less than all there are is
 //! not taken, but for an anchor: a new conversation would replay its text at each
-//! turn while older ones hold the places. The shares are chosen by hand and
+//! turn while older ones hold the places. Of several in one step only the first is
+//! taken so. The shares are chosen by hand and
 //! checked with made-up histories (`tests/cache/histories.rs`): twice or half of
 //! one moves rows between the kinds of history and changes their sum by a few
 //! percent.
@@ -453,7 +454,10 @@ impl Cache {
             .min_by_key(|(least, _)| *least)?;
         let goes = match new {
             None => why != For::Free || !least.0,
-            Some(Newcomer { what: Incoming::Anchor | Incoming::Awaited, .. }) => true,
+            Some(Newcomer { what: Incoming::Awaited, .. }) => true,
+            // The first of a step: the places it has been given are not among those that go, and
+            // the anchors of two short prompts would leave a long conversation none.
+            Some(Newcomer { what: Incoming::Anchor, .. }) if self.reserved.is_empty() => true,
             Some(_) if self.ssd.is_some() => !least.0,
             Some(new) => least <= (false, self.worth_new(new, &ranks)),
         };
@@ -494,7 +498,8 @@ impl Cache {
             .unwrap_or(0);
         let rows = (new.at - before) * new.at;
         match new.what {
-            Incoming::Anchor | Incoming::Awaited => u64::MAX,
+            Incoming::Awaited => u64::MAX,
+            Incoming::Anchor => rows * ANCHOR,
             Incoming::Reply => rows * END,
             Incoming::Root => rows * ROOT,
             Incoming::Before => rows * OTHER,

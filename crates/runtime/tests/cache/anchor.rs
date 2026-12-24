@@ -54,15 +54,15 @@ fn floor_over(
     ram: PinnedRam,
     adjust: impl FnOnce(HostExecutor) -> HostExecutor,
 ) -> Rig {
-    floor_of(inside, slots, ssd, None, ram, adjust)
+    floor_of(inside, slots, ssd, |_| {}, ram, adjust)
 }
 
-/// [`floor_over`] with a model that keeps the pages `far` names in host memory.
+/// [`floor_over`] with a model that `more` shapes further.
 fn floor_of(
     inside: bool,
     slots: u32,
     ssd: Option<SsdConfig>,
-    far: Option<FarPages>,
+    more: impl Fn(&mut SyntheticConfig),
     ram: PinnedRam,
     adjust: impl FnOnce(HostExecutor) -> HostExecutor,
 ) -> Rig {
@@ -70,8 +70,8 @@ fn floor_of(
     config.context_length = 4096;
     config.prefix_cache = Some(CHECKPOINT);
     config.durable = ssd.is_some().then_some(1);
-    config.far_pages = far;
     shape(inside)(&mut config);
+    more(&mut config);
     let model = Arc::new(SyntheticModel::new(config).unwrap());
     let config = RuntimeConfig {
         pages: 1200,
@@ -489,35 +489,39 @@ fn short_requests_between_the_turns_of_a_long_conversation_leave_it_its_place() 
     for (inside, slots, sides) in
         [(true, 1, 3), (true, 2, 2), (true, 4, 1), (true, 4, 3), (false, 2, 2), (false, 4, 3)]
     {
-        for room in [0, 3, 6] {
-            for (len, reply) in [(40, 10), (150, 150), (400, 60)] {
-                // Three at once of a fifth of its length each are worth more than it, once.
-                if len * sides as usize > 800 {
-                    continue;
-                }
-                let ram = PinnedRam::new(4 << 20);
-                ram.want_experts(
-                    if room == 0 { 1 << 40 } else { (4 << 20) - room * CHECKPOINT },
-                    0,
-                );
-                let gate = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
-                let e = floor_with(inside, slots, ram, gated(&gate));
-                let mut text = text_of(36, 2000);
-                for turn in 0..5 {
-                    let got = e.ask(&text, 20);
-                    let case = format!(
-                        "inside {inside}, {slots} slots, room {room}, {sides} of {len} and {reply}, \
-                         turn {turn}: {:?}",
-                        got.report
+        // Also a model that saves inside every step, whose steps hold several prompts.
+        for own_rows in [16, 0] {
+            for room in [0, 3, 6] {
+                for (len, reply) in [(40, 10), (150, 150), (400, 60)] {
+                    // Three at once of a fifth of its length each are worth more than it, once.
+                    if len * sides as usize > 800 {
+                        continue;
+                    }
+                    let ram = PinnedRam::new(4 << 20);
+                    ram.want_experts(
+                        if room == 0 { 1 << 40 } else { (4 << 20) - room * CHECKPOINT },
+                        0,
                     );
-                    let most = if turn == 1 { 2 * SPACING } else { 20 + PAGE };
-                    assert!(got.report.replayed_rows <= most, "{case}");
-                    text = format!("{text}{}{}", got.run.text, text_of(80 + turn, 60));
-                    let mut asks: Vec<String> =
-                        (0..sides).map(|i| text_of(9000 + 10 * turn + i, len)).collect();
-                    side_by_side(&e, &mut asks, &gate, reply, |_| String::new());
+                    let gate = Arc::new((AtomicU32::new(0), AtomicU32::new(0)));
+                    let every = |c: &mut SyntheticConfig| c.own_rows = own_rows;
+                    let e = floor_of(inside, slots, None, every, ram, gated(&gate));
+                    let mut text = text_of(36, 2000);
+                    for turn in 0..5 {
+                        let got = e.ask(&text, 20);
+                        let case = format!(
+                            "inside {inside}, own rows {own_rows}, {slots} slots, room {room}, \
+                             {sides} of {len} and {reply}, turn {turn}: {:?}",
+                            got.report
+                        );
+                        let most = if turn == 1 { 2 * SPACING } else { 20 + PAGE };
+                        assert!(got.report.replayed_rows <= most, "{case}");
+                        text = format!("{text}{}{}", got.run.text, text_of(80 + turn, 60));
+                        let mut asks: Vec<String> =
+                            (0..sides).map(|i| text_of(9000 + 10 * turn + i, len)).collect();
+                        side_by_side(&e, &mut asks, &gate, reply, |_| String::new());
+                    }
+                    e.consistent();
                 }
-                e.consistent();
             }
         }
     }
@@ -634,7 +638,7 @@ fn the_tail_a_short_turn_resumed_from_stays_with_its_conversation_s_far_pages() 
             let ram = PinnedRam::new(4 << 20);
             ram.want_experts(1 << 40, 0);
             let far = Some(FarPages { first: 4, page_bytes: 256 });
-            let e = floor_of(inside, 4, None, far, ram, |host| host);
+            let e = floor_of(inside, 4, None, |c| c.far_pages = far, ram, |host| host);
             let mut text = text_of(36, 1000);
             for turn in 0..6 {
                 let got = e.ask(&text, reply);
@@ -672,9 +676,14 @@ fn behind_a_slow_drive_a_conversation_keeps_a_place_beside_short_requests() {
             ..store(&dir.0)
         };
         let far = Some(FarPages { first: 4, page_bytes });
-        let e = floor_of(inside, 4, Some(ssd), far, ram, |host| {
-            host.with_row_cost(Duration::from_micros(100), Duration::from_micros(20))
-        });
+        let e = floor_of(
+            inside,
+            4,
+            Some(ssd),
+            |c| c.far_pages = far,
+            ram,
+            |host| host.with_row_cost(Duration::from_micros(100), Duration::from_micros(20)),
+        );
         let ask = |text: &mut String, reply: u32, k: u64| {
             let got = e.ask(text, reply);
             *text = format!("{text}{}{}", got.run.text, text_of(8000 + k, 20));

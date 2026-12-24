@@ -165,7 +165,7 @@ conversation comes back, and a short text is often one question and nothing afte
 - For a message longer than the spacing of checkpoints (a document with a question at its end) and for
   a plain text, "before the last message" is the last checkpoint at least
   `checkpoint_boundary_interval` before the prompt's end.
-- An anchor that comes in is always taken. Any other that is worth less than each one there is not.
+- An anchor that comes in is always taken, of several in one step the first. Any other that is worth less than each one there is not.
 - Where a waiting request is to resume, and what has just come back from the drive for one, outlasts
   all others.
 - With `--cache`, one that the drive has, or gets as it goes, counts for a page of rows at most. The
