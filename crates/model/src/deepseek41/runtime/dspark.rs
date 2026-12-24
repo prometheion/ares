@@ -7,6 +7,8 @@
 //! logits of the target model's output head, token by token; the token choice
 //! and the confidence head run on the host.
 
+use std::time::Instant;
+
 use ares_core::{GgmlType, Ledger};
 use ares_gpu::{
     DeepSeek41Kernels as _, DeviceBuffer as _, DevicePtr, Kernels as _, MAX_BATCH,
@@ -420,7 +422,6 @@ impl<B: MixtureGpu> DsparkDevice<B> {
         let fc = mat_from_file(&weights.fc, fc_at)?;
         let fc_out_norm = take((weights.fc_out_norm.len() * 4) as u64);
         let output_norm = take((weights.output_norm.len() * 4) as u64);
-        let markov_w1 = take(weights.markov_w1_raw().len() as u64);
         let markov_w2 = take(weights.markov_w2_raw().len() as u64);
         let conf_proj = take((weights.conf_proj.len() * 4) as u64);
         let mut layers = Vec::with_capacity(weights.layers.len());
@@ -516,7 +517,6 @@ impl<B: MixtureGpu> DsparkDevice<B> {
         weights_buf.write(fc.at, weights.fc.bytes())?;
         weights_buf.write(fc_out_norm, &f32_bytes(&weights.fc_out_norm))?;
         weights_buf.write(output_norm, &f32_bytes(&weights.output_norm))?;
-        weights_buf.write(markov_w1, weights.markov_w1_raw())?;
         weights_buf.write(markov_w2, weights.markov_w2_raw())?;
         weights_buf.write(conf_proj, &f32_bytes(&weights.conf_proj))?;
         for (lw, dev) in weights.layers.iter().zip(&layers) {
@@ -870,6 +870,10 @@ impl<B: MixtureGpu> DsparkDevice<B> {
                 trunk_output.n_in, trunk_output.n_out, c.n_vocab
             )));
         }
+        if want == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let started = Instant::now();
 
         let off = self.off;
         let h = self.s(off.h);
@@ -945,6 +949,11 @@ impl<B: MixtureGpu> DsparkDevice<B> {
         }
         let rope_table = self.s(off.rope_table);
 
+        let mut unique_experts = Vec::with_capacity(c.n_layer);
+        let mut unique_expert_bytes = 0u64;
+        let mut expert_read_bytes = 0u64;
+        let mut expert_picks = 0u64;
+        let block_started = Instant::now();
         for b in 0..c.n_layer {
             let lw = self.layers[b];
             // Attention half: mixes -> pre-norm -> attention -> hc_post.
@@ -1248,6 +1257,24 @@ impl<B: MixtureGpu> DsparkDevice<B> {
                     .collect();
                 picks_rows.push(picked.iter().zip(weights).map(|(&e, w)| (e as u32, w)).collect());
             }
+            let block_expert_bytes = lw.gate_exps.stride + lw.up_exps.stride + lw.down_exps.stride;
+            let mut seen = vec![false; n_experts as usize];
+            let mut unique = 0u64;
+            let mut picks = 0u64;
+            for picks_row in &picks_rows {
+                picks += picks_row.len() as u64;
+                for &(expert, _) in picks_row {
+                    let expert = expert as usize;
+                    if !seen[expert] {
+                        seen[expert] = true;
+                        unique += 1;
+                    }
+                }
+            }
+            unique_experts.push(unique);
+            unique_expert_bytes += unique * block_expert_bytes;
+            expert_read_bytes += picks * block_expert_bytes;
+            expert_picks += picks;
             // MoE for every row, chunked: the shared expert and the routed
             // experts share the prepared activations of the chunk's rows.
             // SAFETY: moe_out holds `t * n` values and is zeroed once.
@@ -1361,18 +1388,21 @@ impl<B: MixtureGpu> DsparkDevice<B> {
             }
         }
 
+        let block_ms = block_started.elapsed().as_secs_f64() * 1e3;
+        let head_started = Instant::now();
+        let out_rows = want as usize;
         // Final collapse with the last FFN pre, no norm.
-        let h_bytes = t as usize * wide as usize * 4;
-        let pre_bytes = t as usize * 8 * 4;
-        // SAFETY: h has `t * wide` f32 and pre_lag `t * 8`; the pinned stages
-        // have the same sizes.
+        let h_bytes = out_rows * wide as usize * 4;
+        let pre_bytes = out_rows * 8 * 4;
+        // SAFETY: h has `want * wide` f32 and pre_lag `want * 8`; the pinned
+        // stages have the same sizes.
         unsafe {
             stream.copy_to_host(self.h_stage.as_mut_ptr(), h, h_bytes)?;
             stream.copy_to_host(self.pre_stage.as_mut_ptr(), pre_lag, pre_bytes)?;
         }
         stream.synchronize()?;
-        let mut hidden = vec![0.0f32; t as usize * n as usize];
-        for r in 0..t as usize {
+        let mut hidden = vec![0.0f32; out_rows * n as usize];
+        for r in 0..out_rows {
             for d in 0..n as usize {
                 let mut sum = 0.0f32;
                 for s in 0..hc as usize {
@@ -1395,7 +1425,7 @@ impl<B: MixtureGpu> DsparkDevice<B> {
             }
         }
         // Normalized head inputs (the reference's output norm).
-        for r in 0..t as usize {
+        for r in 0..out_rows {
             let row = &hidden[r * n as usize..(r + 1) * n as usize];
             let sum_sq: f64 = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
             let scale = 1.0 / (sum_sq / n as f64 + f64::from(eps)).sqrt();
@@ -1405,17 +1435,13 @@ impl<B: MixtureGpu> DsparkDevice<B> {
                 self.head_stage[at..at + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
-        // SAFETY: head_stage and head_in hold `t * n` f32 values.
+        // SAFETY: head_stage and head_in hold `want * n` f32 values.
         unsafe {
-            stream.copy_from_host(
-                head_in,
-                self.head_stage.as_ptr(),
-                t as usize * n as usize * 4,
-            )?;
+            stream.copy_from_host(head_in, self.head_stage.as_ptr(), out_rows * n as usize * 4)?;
         }
         let mut at = 0u32;
-        while at < t {
-            let batch = (t - at).min(chunk_max);
+        while at < want {
+            let batch = (want - at).min(chunk_max);
             let head_at = head_in.offset(u64::from(at * n) * 4);
             let logits_at = logits.offset(u64::from(at) * c.n_vocab as u64 * 4);
             // SAFETY: head_at has `batch * n`, logits_at `batch * n_vocab`.
@@ -1434,8 +1460,8 @@ impl<B: MixtureGpu> DsparkDevice<B> {
             }
             at += batch;
         }
-        let logits_bytes = t as usize * c.n_vocab * 4;
-        // SAFETY: logits holds `t * n_vocab` f32 and logits_stage the same.
+        let logits_bytes = out_rows * c.n_vocab * 4;
+        // SAFETY: logits holds `want * n_vocab` f32 and logits_stage the same.
         unsafe {
             stream.copy_to_host(self.logits_stage.as_mut_ptr(), logits, logits_bytes)?;
         }
@@ -1517,6 +1543,24 @@ impl<B: MixtureGpu> DsparkDevice<B> {
             confidence.push(crate::reference::sigmoid(conf) as f32);
             prev = token;
         }
+        let head_ms = head_started.elapsed().as_secs_f64() * 1e3;
+        let total_ms = started.elapsed().as_secs_f64() * 1e3;
+        tracing::debug!(
+            event = "dspark_draft",
+            rows = t,
+            drafts = want,
+            unique_experts = ?unique_experts,
+            expert_unique_bytes = unique_expert_bytes,
+            expert_read_bytes = expert_read_bytes,
+            expert_picks = expert_picks,
+            block_ms,
+            head_ms,
+            total_ms,
+            "DSpark draft: {want}/{t} rows, unique experts {unique_experts:?}, \
+             {unique_expert_bytes} unique expert bytes, {expert_read_bytes} read bytes, \
+             {expert_picks} picks; blocks {block_ms:.2} ms, head {head_ms:.2} ms, total \
+             {total_ms:.2} ms"
+        );
         Ok((tokens, confidence))
     }
 

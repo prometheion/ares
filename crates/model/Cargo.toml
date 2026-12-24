@@ -30,6 +30,7 @@ libc.workspace = true
 # The names of images: a digest of the pixels the tower is given.
 sha2 = "0.10"
 thiserror.workspace = true
+tracing = "0.1"
 
 [[example]]
 name = "q4synth"
