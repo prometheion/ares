@@ -74,8 +74,8 @@ pub(crate) const MMVQ_ROWS_PER_BLOCK: u32 = 8;
 /// more warps resident: persistent launches of those lost 10% of the speed of IQ2_XS and
 /// IQ3_S. Which kernel walks is read from the kernel when it is loaded: its static shared
 /// memory is its codebook, so the launch and the kernel cannot disagree.
-const DECODE_WALK_TABLE_BYTES: u32 = 16384;
-const DECODE_WALK_BLOCKS_PER_SM: u32 = 12;
+pub(crate) const DECODE_WALK_TABLE_BYTES: u32 = 16384;
+pub(crate) const DECODE_WALK_BLOCKS_PER_SM: u32 = 12;
 
 /// One shape of the prefill kernels (`kernels/prefill.cu`): the weight rows and
 /// activation rows a thread block computes, and its threads.

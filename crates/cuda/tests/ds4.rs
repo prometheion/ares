@@ -3676,6 +3676,96 @@ mod ds4_attention_tests {
         assert!(rel <= 1e-4, "exact f16: relative error {rel}");
     }
 
+    // The f32 row attention option (`ARES_DS4_ATTN_F32=1` in the runtime): the
+    // same converted f16 window ring, selected compressed cells and sinks as
+    // `attn_exact`, with f32 arithmetic before the unchanged f64 finish. The
+    // tolerance is the f32 accumulation error against the f64 reference.
+    #[test]
+    fn attn_f32_matches_reference_over_window_and_compressed_cells() {
+        let Some(gpus) = gpus() else { return };
+        let gpu = AttnGpu::new(&gpus[0]);
+        let freqs = attn_rope_freqs(64, 160000.0, 0, 1.0, 32.0, 1.0);
+        let cases = vec![
+            RowCase { pos: 0, sel: vec![], split: false },
+            RowCase { pos: 9, sel: vec![2, 7], split: false },
+            RowCase {
+                pos: 127,
+                sel: vec![0, 2, 5, 9, 17, 31, 32, 47, 60, 63, 100, 127],
+                split: false,
+            },
+            RowCase {
+                pos: 130,
+                sel: vec![3, 5, 6, 10, 16, 17, 20, 30, 44, 80, 120, 130],
+                split: false,
+            },
+        ];
+        let sinks = attn_sinks();
+        let mut q_all = Vec::with_capacity(cases.len() * HEADS * D);
+        for (i, case) in cases.iter().enumerate() {
+            q_all.extend(make_query(case.pos as usize, &freqs, 700 + i));
+        }
+        let mut store = AttnStore::new(CacheFormat::F16);
+        let win_tables: Vec<usize> = (0..2).map(|_| store.add_converted()).collect();
+        for token in 0..=130 {
+            let mut v = attn_values(D, 6000 + token);
+            attn_rope_f32(&mut v[D - 64..], &freqs, token, false);
+            attn_fp8_round(&mut v, 32);
+            // The ring holds the newest WINDOW cells in slot 0; the reference
+            // reads the same values through the global token's page.
+            store.put(win_tables[0], token % WINDOW, &v);
+            store.put(win_tables[token / WINDOW], token % WINDOW, &v);
+        }
+        let comp_tables: Vec<usize> = (0..2).map(|_| store.add_converted()).collect();
+        for cell in 0..=130u32 {
+            let mut v = attn_values(D, 8000 + cell as usize);
+            attn_rope_f32(&mut v[D - 64..], &freqs, cell as usize, false);
+            attn_fp8_round(&mut v, 32);
+            store.put(comp_tables[cell as usize / 128], (cell % 128) as usize, &v);
+        }
+        let want = reference_attention(&store, &win_tables, &comp_tables, &cases, &q_all, &sinks);
+        let conv_buf = upload(&gpu.device, &store.conv);
+        let tables_buf = upload(&gpu.device, &u32_bytes(&store.tables));
+        let q_buf = upload_f32(&gpu.device, &q_all);
+        let sinks_buf = upload_f32(&gpu.device, &sinks);
+        let entry_bytes = store.geo.converted_entry_bytes() as u32;
+        let row_bytes = (2 * D) as u32;
+        let out = gpu.zeros_f32(HEADS * D);
+        for (r, case) in cases.iter().enumerate() {
+            let cells: Vec<u32> = case.sel.iter().map(|&c| c as u32).collect();
+            let cells_buf = upload(&gpu.device, &u32_bytes(&cells));
+            let win_rows = (case.pos + 1).min(WINDOW as u32);
+            let q = q_buf.ptr().offset((r * HEADS * D * 4) as u64);
+            // SAFETY: the store's converted entry for the window ring and the
+            // compressed pages hold the f16 rows; q, sinks, cells and out are
+            // sized for one row.
+            unsafe {
+                gpu.kernels
+                    .attn_f32(
+                        &gpu.stream,
+                        q,
+                        sinks_buf.ptr(),
+                        conv_buf.ptr(),
+                        case.pos,
+                        WINDOW as u32,
+                        win_rows,
+                        conv_buf.ptr(),
+                        tables_buf.ptr(),
+                        comp_tables[0] as u32,
+                        entry_bytes,
+                        row_bytes,
+                        cells_buf.ptr(),
+                        cells.len() as u32,
+                        out.ptr(),
+                    )
+                    .unwrap();
+            }
+            let got = gpu.read_f32(&out, HEADS * D);
+            let at = r * HEADS * D;
+            let rel = rel_max(&got, &want[at..at + HEADS * D]);
+            assert!(rel <= 2e-3, "f32 attention row {r} (pos {}): relative error {rel}", case.pos);
+        }
+    }
+
     #[test]
     fn attn_causal_tokens_mask_future_cells() {
         let Some(gpus) = gpus() else { return };
@@ -5506,5 +5596,135 @@ fn precise_matvec_batch_matches_one_row_launches_bit_for_bit() {
                     .is_err()
             );
         }
+    }
+}
+
+/// The grouped attention output projection computes every output with the bits
+/// of the separate per-group quantize and `Kernels::matvec` launches, for every
+/// weight type and groups that do not fill a tile.
+#[test]
+fn output_a_grouped_matches_separate_group_launches_bit_for_bit() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(0x006f_7574_7075_7461);
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let kernels = Kernels::load(device).unwrap();
+        for ty in TYPES {
+            let bv = ty.block_values() as usize;
+            let n_in = (bv * 8).max(256);
+            let (groups, n_out) = (3usize, 9usize);
+            let w = random_blocks(&mut rng, ty, groups * n_out * (n_in / bv));
+            let row_bytes = w.len() / (groups * n_out);
+            let x: Vec<f32> = (0..groups * n_in).map(|_| rng.activation()).collect();
+            let dw = ds4_rfs_bytes(&gpu, &w);
+            let dx = ds4_rfs_bytes(&gpu, &f32_bytes(&x));
+            let act_bytes =
+                Kernels::quantized_activation_bytes(n_in as u32, groups as u32) as usize;
+            let dact = ds4_rfs_sentinel(&gpu, act_bytes);
+            let one_bytes = Kernels::quantized_activation_bytes(n_in as u32, 1) as usize;
+            let dact_one = ds4_rfs_sentinel(&gpu, one_bytes);
+            let dy = ds4_rfs_sentinel(&gpu, groups * n_out * 4);
+            let dy_ref = ds4_rfs_sentinel(&gpu, groups * n_out * 4);
+            // SAFETY: every buffer is sized for these shapes above.
+            unsafe {
+                kernels
+                    .quantize_activations(
+                        &gpu.stream,
+                        dx.ptr(),
+                        dact.ptr(),
+                        n_in as u32,
+                        groups as u32,
+                    )
+                    .unwrap();
+                gpu.kernels
+                    .output_a_grouped(
+                        &gpu.stream,
+                        ty,
+                        dw.ptr(),
+                        dact.ptr(),
+                        dy.ptr(),
+                        n_in as u32,
+                        n_out as u32,
+                        groups as u32,
+                    )
+                    .unwrap();
+                for g in 0..groups {
+                    kernels
+                        .quantize_activations(
+                            &gpu.stream,
+                            dx.ptr().offset((g * n_in * 4) as u64),
+                            dact_one.ptr(),
+                            n_in as u32,
+                            1,
+                        )
+                        .unwrap();
+                    kernels
+                        .matvec(
+                            &gpu.stream,
+                            ty,
+                            dw.ptr().offset((g * n_out * row_bytes) as u64),
+                            dact_one.ptr(),
+                            dy_ref.ptr().offset((g * n_out * 4) as u64),
+                            n_in as u32,
+                            n_out as u32,
+                            1,
+                        )
+                        .unwrap();
+                }
+            }
+            let got = gpu.read(&dy, groups * n_out);
+            let want = gpu.read(&dy_ref, groups * n_out);
+            for (at, (&a, &b)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{ty}, output {at}: {a} against {b}");
+            }
+        }
+    }
+}
+
+/// The on-device DeepSeek-V4.1 router pick (opt-in `ARES_DS4_ROUTER_GPU=1`
+/// in the runtime) against the host `Part::moe` arithmetic. The device's f64
+/// exp/log1p/sqrt may differ from the host libm by an ulp, so weights use a
+/// small relative tolerance and ids must agree.
+#[test]
+fn router_pick_matches_host_reference() {
+    let Some(gpus) = gpus() else { return };
+    let gpu = Gpu::new(&gpus[0]);
+    let mut rng = Rng(0x726f_7574_6572_7069);
+    let n_experts = 384usize;
+    let top_k = 6usize;
+    let logits: Vec<f32> = (0..n_experts).map(|_| rng.activation() * 2.0).collect();
+    let bias: Vec<f32> = (0..n_experts).map(|_| rng.unit() * 0.05).collect();
+    let logits_buf = gpu.floats(&logits);
+    let bias_buf = gpu.floats(&bias);
+    let ids_buf = gpu.empty(top_k);
+    let weights_buf = gpu.empty(top_k);
+    // SAFETY: the buffers hold the router logits, bias and the two pick lists.
+    unsafe {
+        gpu.kernels
+            .router_pick(
+                &gpu.stream,
+                logits_buf.ptr(),
+                bias_buf.ptr(),
+                ids_buf.ptr(),
+                weights_buf.ptr(),
+                n_experts as u32,
+                top_k as u32,
+                1.5,
+            )
+            .unwrap();
+    }
+    let (want_ids, want_weights) = moe_route_reference(&logits, &bias, top_k, 1.5);
+    gpu.stream.synchronize().unwrap();
+    let mut id_bytes = vec![0u8; top_k * 4];
+    ids_buf.read(0, &mut id_bytes).unwrap();
+    let got_ids: Vec<u32> =
+        id_bytes.as_chunks::<4>().0.iter().map(|chunk| u32::from_le_bytes(*chunk)).collect();
+    let got_weights = gpu.read(&weights_buf, top_k);
+    assert_eq!(got_ids, want_ids);
+    for (j, (&got, &want)) in got_weights.iter().zip(&want_weights).enumerate() {
+        assert!(
+            (got - want).abs() <= 1e-5 * want.abs().max(1e-6),
+            "pick {j}: {got} against {want} (ids {got_ids:?})"
+        );
     }
 }
