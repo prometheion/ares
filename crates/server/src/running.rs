@@ -7,10 +7,13 @@
 //! columns, so that the eye can follow one where several run:
 //!
 //! ```text
-//! 03:07:01  #4    reading   read    8272 +      0 cached   1244 tok/s | 68 %, 3 s left | beside it 3 write 118 tok/s
+//! 03:07:01  #4    reading   read    8272 +      0 cached   1244 tok/s | 68 % of 12112, 3 s left | beside it 3 write 118 tok/s together
 //! 03:07:07  #4    done      read   12112 +      0 cached   1392 tok/s | wrote    8   48.7 tok/s | first token 8.7 s
 //! 03:07:11        running   4 write 118 tok/s together, 1 waits
 //! ```
+//!
+//! Speeds and the time that is left are worked out at the time of the line, so an engine that hangs
+//! shows, and what has not moved for [`STALLS`] is said to.
 //!
 //! The bridge says what a request does; the one thread that watches over what takes long
 //! ([`crate::progress`]) looks every second whether a line is due ([`look`]).
@@ -31,14 +34,18 @@ const WAITS: Duration = Duration::from_secs(2);
 const READS_EVERY: Duration = Duration::from_secs(5);
 /// How often a line sums up the replies that are written.
 const WRITES_EVERY: Duration = Duration::from_secs(10);
+/// An engine that reports nothing for this long is said to do so.
+const STALLS: Duration = Duration::from_secs(10);
 
 /// One request.
 struct Row {
     model: String,
     since: Instant,
-    /// The last report of its prompt, and when it came.
-    prompt: Option<(Progress, Instant)>,
+    /// The last report of its prompt.
+    prompt: Option<Progress>,
     written: u32,
+    /// When the last report of its prompt or its reply came.
+    moved: Instant,
     /// The log has said that it waits.
     waits: bool,
 }
@@ -48,11 +55,19 @@ struct Board {
     rows: BTreeMap<u64, Row>,
     /// The tokens all requests have written.
     written: u64,
-    /// The last line that summed them up: when, and the tokens then.
-    summed: Option<(Instant, u64)>,
+    /// When the last line summed them up.
+    summed: Option<Instant>,
+    /// Since when replies are written without a line, and the tokens then: the speed is that since.
+    writes: Option<(Instant, u64)>,
 }
 
-static BOARD: Mutex<Board> = Mutex::new(Board { rows: BTreeMap::new(), written: 0, summed: None });
+impl Board {
+    const fn new() -> Self {
+        Self { rows: BTreeMap::new(), written: 0, summed: None, writes: None }
+    }
+}
+
+static BOARD: Mutex<Board> = Mutex::new(Board::new());
 
 fn board() -> MutexGuard<'static, Board> {
     BOARD.lock().unwrap_or_else(|e| e.into_inner())
@@ -66,14 +81,12 @@ pub(crate) fn began(id: RequestId, model: &str) {
 
 /// How far its prompt has got.
 pub(crate) fn reads(id: RequestId, progress: &Progress) {
-    if let Some(row) = board().rows.get_mut(&id.0) {
-        row.prompt = Some((*progress, Instant::now()));
-    }
+    board().reads(id, *progress, Instant::now());
 }
 
 /// It has written `tokens` so far.
 pub(crate) fn writes(id: RequestId, tokens: u32) {
-    board().writes(id, tokens);
+    board().writes(id, tokens, Instant::now());
 }
 
 /// It has left the engine.
@@ -97,16 +110,28 @@ pub(crate) fn look() {
 impl Board {
     fn add(&mut self, id: RequestId, model: &str, now: Instant) {
         if self.rows.is_empty() {
-            self.summed = Some((now, self.written));
+            self.summed = Some(now);
         }
         let model = model.to_owned();
-        self.rows.insert(id.0, Row { model, since: now, prompt: None, written: 0, waits: false });
+        let row = Row { model, since: now, prompt: None, written: 0, moved: now, waits: false };
+        self.rows.insert(id.0, row);
     }
 
-    fn writes(&mut self, id: RequestId, tokens: u32) {
+    fn reads(&mut self, id: RequestId, progress: Progress, now: Instant) {
+        if let Some(row) = self.rows.get_mut(&id.0) {
+            (row.prompt, row.moved) = (Some(progress), now);
+        }
+    }
+
+    fn writes(&mut self, id: RequestId, tokens: u32, now: Instant) {
+        let first = self.rows.values().all(|row| row.written == 0);
         if let Some(row) = self.rows.get_mut(&id.0) {
             self.written += u64::from(tokens.saturating_sub(row.written));
-            row.written = tokens;
+            (row.written, row.moved) = (tokens, now);
+        }
+        // The time before the first of them writes is not theirs.
+        if first {
+            self.writes = Some((now, self.written));
         }
     }
 
@@ -117,18 +142,22 @@ impl Board {
         for (id, row) in &mut self.rows {
             if row.prompt.is_none() && !row.waits && now.duration_since(row.since) >= WAITS {
                 row.waits = true;
-                let what =
-                    format!("for its turn: {running} run{}", if running == 1 { "s" } else { "" });
+                let what = match running {
+                    0 => "to start".to_owned(),
+                    1 => "for its turn: 1 runs".to_owned(),
+                    n => format!("for its turn: {n} run"),
+                };
                 lines.push(of_request(*id, "waits", &(what + &of_model(&row.model))));
             }
         }
-        let (at, before) = self.summed.unwrap_or((now, self.written));
-        let passed = now.duration_since(at);
-        // The prompt that has been read the longest.
+        let passed = now.duration_since(self.summed.unwrap_or(now));
+        // The prompt that has been read the longest; one that is read and has no reply yet only
+        // where that takes long.
         let long = |row: &&Row| {
+            let still = now.duration_since(row.moved);
             row.written == 0
-                && row.prompt.is_some_and(|(p, said)| {
-                    p.processed < p.total && p.elapsed + now.duration_since(said) >= READS_EVERY
+                && row.prompt.is_some_and(|p| {
+                    p.elapsed + still >= READS_EVERY && (p.processed < p.total || still >= STALLS)
                 })
         };
         let reading = self.rows.iter().filter(|(_, row)| long(row)).min_by_key(|(_, r)| r.since);
@@ -137,20 +166,32 @@ impl Board {
         if passed < every || (reading.is_none() && !writes) {
             return lines;
         }
-        let rate = (self.written - before) as f64 / passed.as_secs_f64();
+        let (since, before) = self.writes.unwrap_or((now, self.written));
+        let span = now.duration_since(since).as_secs_f64();
+        let rate = if span > 0.0 { (self.written - before) as f64 / span } else { 0.0 };
         match reading {
             Some((id, row)) => {
-                let (progress, _) = row.prompt.expect("it is read");
+                let still = now.duration_since(row.moved);
+                let progress = row.prompt.expect("it is read");
+                let progress = Progress { elapsed: progress.elapsed + still, ..progress };
                 let beside = match self.others(Some(*id), rate) {
                     others if others.is_empty() => others,
                     others => format!(" | beside it {others}"),
                 };
-                let what = format!("{}{beside}{}", read_so_far(&progress), of_model(&row.model));
+                let read = read_so_far(&progress, still);
+                let what = format!("{read}{beside}{}", of_model(&row.model));
                 lines.push(of_request(*id, "reading", &what));
             }
-            None => lines.push(format!("{:6}{:<10}{}", "", "running", self.others(None, rate))),
+            None => {
+                let writes = self.rows.values().filter(|row| row.written > 0);
+                let still = writes.map(|row| now.duration_since(row.moved)).min();
+                let still = stalled(still.unwrap_or_default());
+                let what = self.others(None, rate);
+                lines.push(format!("{:6}{:<10}{what}{still}", "", "running"));
+            }
         }
-        self.summed = Some((now, self.written));
+        self.summed = Some(now);
+        self.writes = Some((now, self.written));
         lines
     }
 
@@ -194,11 +235,21 @@ fn read(read: u32, cached: u32, took: Duration) -> String {
     format!("read {read:>7} + {cached:>6} cached {rate:>6} tok/s")
 }
 
-/// A prompt that is being read: its columns, the share that is done and the time that is left.
-fn read_so_far(p: &Progress) -> String {
+/// That nothing was reported for the time `still`, where that is long.
+fn stalled(still: Duration) -> String {
+    match still >= STALLS {
+        true => format!(", no progress for {}", time(Duration::from_secs(still.as_secs()))),
+        false => String::new(),
+    }
+}
+
+/// A prompt that is being read: its columns, the share that is done and the time that is left, or
+/// that nothing was reported of it for the time `still`.
+fn read_so_far(p: &Progress, still: Duration) -> String {
     let done = p.processed.saturating_sub(p.cached);
     let share = 100.0 * f64::from(p.processed) / f64::from(p.total.max(1));
     let left = match done {
+        _ if still >= STALLS => stalled(still),
         0 => String::new(),
         done => {
             let each = p.elapsed.div_f64(f64::from(done));
@@ -274,10 +325,6 @@ mod tests {
         Progress { total, cached, processed, elapsed: Duration::from_secs(seconds) }
     }
 
-    fn board() -> Board {
-        Board { rows: BTreeMap::new(), written: 0, summed: None }
-    }
-
     /// The numbers of requests count from 1 here: `number` counts from the process's first id.
     fn id(n: u64) -> RequestId {
         RequestId(n.wrapping_sub(number(0)))
@@ -285,18 +332,20 @@ mod tests {
 
     #[test]
     fn four_agents_have_one_line_every_ten_seconds() {
-        let mut board = board();
+        let mut board = Board::new();
         let start = Instant::now();
         let at = |seconds: u64| start + Duration::from_secs(seconds);
         for n in 1..=4 {
             board.add(id(n), "m", start);
         }
+        for n in 1..=3 {
+            board.writes(id(n), 1, start);
+        }
         let mut lines = Vec::new();
         for second in 1..=60 {
             for n in 1..=3 {
-                board.rows.get_mut(&id(n).0).unwrap().prompt =
-                    Some((progress(100, 0, 100, 1), start));
-                board.writes(id(n), 10 * second);
+                board.reads(id(n), progress(100, 0, 100, 1), at(u64::from(second)));
+                board.writes(id(n), 10 * second, at(u64::from(second)));
             }
             lines.extend(board.due(at(u64::from(second))));
         }
@@ -310,7 +359,7 @@ mod tests {
 
     #[test]
     fn one_long_prompt_at_a_time_has_lines_and_the_others_stand_in_them() {
-        let mut board = board();
+        let mut board = Board::new();
         let start = Instant::now();
         let at = |seconds: u64| start + Duration::from_secs(seconds);
         for n in 1..=3 {
@@ -319,13 +368,11 @@ mod tests {
         let mut lines = Vec::new();
         for second in 4..=20u32 {
             let now = at(u64::from(second));
-            let mut reads = |n: u64, p: Progress| {
-                board.rows.get_mut(&id(n).0).unwrap().prompt = Some((p, now));
-            };
+            let mut reads = |n: u64, p: Progress| board.reads(id(n), p, now);
             reads(1, progress(100, 0, 100, 1));
             reads(2, progress(42_000, 2_000, 2_000 * second, u64::from(second)));
             reads(3, progress(42_000, 0, 1_000 * second, u64::from(second)));
-            board.writes(id(1), 20 * second);
+            board.writes(id(1), 20 * second, now);
             lines.extend(board.due(now));
         }
         // The first from the fifth second of the prompt on, then every five.
@@ -341,14 +388,56 @@ mod tests {
 
     #[test]
     fn a_short_request_has_no_line_before_its_end() {
-        let mut board = board();
+        let mut board = Board::new();
         let start = Instant::now();
         board.add(id(1), "m", start);
-        board.rows.get_mut(&id(1).0).unwrap().prompt = Some((progress(48, 0, 48, 0), start));
+        board.reads(id(1), progress(48, 0, 48, 0), start);
         for second in 1..=9 {
-            board.writes(id(1), 40 * second);
-            assert!(board.due(start + Duration::from_secs(u64::from(second))).is_empty());
+            let now = start + Duration::from_secs(u64::from(second));
+            board.writes(id(1), 40 * second, now);
+            assert!(board.due(now).is_empty());
         }
+    }
+
+    /// An engine that hangs shows: the time that is left does not stand still, and the line says
+    /// that nothing moves, while a prompt is read, before the first token and in a reply.
+    #[test]
+    fn what_does_not_move_is_said_to() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut board = Board::new();
+        board.add(id(1), "m", start);
+        board.reads(id(1), progress(30_000, 0, 10_000, 5), at(5));
+        let moves = "#1    reading   read   10000 +      0 cached   2000 tok/s | 33 % of 30000, ";
+        assert_eq!(board.due(at(5)), [format!("{moves}10 s left")]);
+        let stands = "#1    reading   read   10000 +      0 cached    167 tok/s | 33 % of 30000, ";
+        assert_eq!(board.due(at(60)), [format!("{stands}no progress for 55 s")]);
+        board.reads(id(1), progress(30_000, 0, 30_000, 70), at(70));
+        assert!(board.due(at(75)).is_empty(), "the first token is on its way");
+        assert!(board.due(at(90))[0].ends_with("100 % of 30000, no progress for 20 s"));
+        board.writes(id(1), 1, at(91));
+        board.writes(id(1), 10, at(94));
+        assert_eq!(board.due(at(101)), ["      running   1 writes 1 tok/s"]);
+        assert_eq!(
+            board.due(at(200)),
+            ["      running   1 writes 0 tok/s, no progress for 1 min 46 s"]
+        );
+    }
+
+    /// The speed of the replies has nothing of the time before the first of them, and a request
+    /// that waits where nothing runs waits to start.
+    #[test]
+    fn the_first_line_has_the_speed_of_the_replies_alone() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut board = Board::new();
+        board.add(id(1), "m", start);
+        assert_eq!(board.due(at(3)), ["#1    waits     to start"]);
+        board.reads(id(1), progress(100, 0, 100, 4), at(4));
+        for second in 4..=10u32 {
+            board.writes(id(1), 1 + 100 * (second - 4), at(u64::from(second)));
+        }
+        assert_eq!(board.due(at(10)), ["      running   1 writes 100 tok/s"]);
     }
 
     #[test]
