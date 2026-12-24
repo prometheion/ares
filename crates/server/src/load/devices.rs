@@ -705,7 +705,7 @@ pub(crate) fn hold_devices_on(
 /// and given shares of the attention heads keep the driver's order: each share is the device's
 /// at its place in that order (as llama.cpp's `-ts` takes them, and as the estimate before a
 /// load counts them), so a measured order would move a share to another device.
-fn fixed_order(options: &LoadOptions) -> Option<&'static str> {
+pub(crate) fn fixed_order(options: &LoadOptions) -> Option<&'static str> {
     if options.devices.is_some() {
         Some("as --devices names them")
     } else if options.shares.is_some() {
@@ -977,9 +977,19 @@ pub(crate) fn usable_vulkan(
     if known.is_empty() {
         return Err(refuse("the Vulkan loader reports no device"));
     }
-    let ordinals = vulkan_ordinals(options, &known)?;
-    let used = preferred(&known, &ordinals, options.devices.is_some());
-    Ok(known.into_iter().filter(|info| used.contains(&info.ordinal)).collect())
+    usable_vulkan_of(options, &known)
+}
+
+/// [`usable_vulkan`] of the devices `known`.
+pub(super) fn usable_vulkan_of(
+    options: &LoadOptions,
+    known: &[ares_vulkan::DeviceInfo],
+) -> Result<Vec<ares_vulkan::DeviceInfo>, LoadError> {
+    let ordinals = vulkan_ordinals(options, known)?;
+    let used = preferred(known, &ordinals, options.devices.is_some());
+    // In the order they are named, as a load takes them.
+    let info = |ordinal: &u32| known.iter().find(|info| info.ordinal == *ordinal).cloned();
+    Ok(used.iter().filter_map(info).collect())
 }
 
 /// What of `tried` (a device each, or why it cannot run the model) the load keeps: those that
@@ -1479,7 +1489,7 @@ fn split_rates(measured: &[Option<f64>], reported: &[f64]) -> (Vec<f64>, bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -1629,7 +1639,10 @@ mod tests {
         assert!(!warns_of_the_driver(Backend::Cuda, false, &[(8, 6)], yes));
     }
 
-    fn vulkan_card(ordinal: u32, device_type: ares_vulkan::DeviceType) -> ares_vulkan::DeviceInfo {
+    pub(in crate::load) fn vulkan_card(
+        ordinal: u32,
+        device_type: ares_vulkan::DeviceType,
+    ) -> ares_vulkan::DeviceInfo {
         ares_vulkan::DeviceInfo {
             ordinal,
             name: format!("GPU {ordinal}"),

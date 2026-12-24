@@ -1055,39 +1055,68 @@ impl VramCap {
         }
     }
 
-    /// Whether the cap fits the devices the driver reports (`ordinal`, the
-    /// bytes it has) and the devices the models may use (`None`: all of them).
-    /// A cap on a device that is not there or that no model uses does
-    /// nothing, and one above what a device has cannot be: they are errors.
-    /// A cap of all a device has is one: the device keeps no reserve.
-    pub fn check(&self, devices: &[(u32, u64)], used: Option<&[u32]>) -> Result<(), String> {
-        let named: Vec<u32> = match self {
-            Self::Every(_) => {
-                used.map_or_else(|| devices.iter().map(|d| d.0).collect(), <[u32]>::to_vec)
-            }
-            Self::Each(each) => each.iter().map(|(d, _)| *d).collect(),
-        };
-        for ordinal in named {
-            let Some((_, total)) = devices.iter().find(|(d, _)| *d == ordinal) else {
-                let known: Vec<String> = devices.iter().map(|d| d.0.to_string()).collect();
-                return Err(format!(
-                    "there is no device {ordinal}; the driver reports {}",
-                    if known.is_empty() { "none".to_owned() } else { known.join(", ") }
-                ));
+    /// Whether the cap fits the devices of the backends the models run on. One size has to fit
+    /// every device a model may use. A device named by its number has to be there and be used on
+    /// at least one of the backends, and its size has to fit it on each that uses it: a cap on a
+    /// device that is not there or that no model uses does nothing, and one above what a device
+    /// has cannot be. A cap of all a device has is one: the device keeps no reserve.
+    pub fn check(&self, backends: &[BackendDevices]) -> Result<(), String> {
+        let names = |of: fn(&BackendDevices) -> Vec<u32>| {
+            let each = |b: &BackendDevices| {
+                of(b).into_iter().map(|device| b.backend.device_name(device)).collect::<Vec<_>>()
             };
-            if used.is_some_and(|used| !used.contains(&ordinal)) {
-                return Err(format!("device {ordinal} is not one the engine uses (--devices)"));
+            let names: Vec<String> = backends.iter().flat_map(each).collect();
+            if names.is_empty() { "none".to_owned() } else { names.join(", ") }
+        };
+        if let Self::Each(each) = self {
+            for (ordinal, _) in each {
+                if !backends.iter().any(|b| b.size(*ordinal).is_some()) {
+                    return Err(format!(
+                        "there is no device {ordinal}; there are {}",
+                        names(|b| b.sizes.iter().map(|(device, _)| *device).collect())
+                    ));
+                }
+                if !backends.iter().any(|b| b.used.contains(ordinal)) {
+                    return Err(format!(
+                        "device {ordinal} is not one the engine uses (--devices); it uses {}",
+                        names(|b| b.used.clone())
+                    ));
+                }
             }
-            let cap = self.of(ordinal).unwrap_or(0);
-            if cap > *total {
-                return Err(format!(
-                    "{} for device {ordinal} is more than the {} it has ({total} bytes)",
-                    Bytes(cap),
-                    Bytes(*total)
-                ));
+        }
+        for devices in backends {
+            for ordinal in &devices.used {
+                let (Some(cap), Some(total)) = (self.of(*ordinal), devices.size(*ordinal)) else {
+                    continue;
+                };
+                if cap > total {
+                    return Err(format!(
+                        "{} for {} is more than the {} it has ({total} bytes)",
+                        Bytes(cap),
+                        devices.backend.device_name(*ordinal),
+                        Bytes(total)
+                    ));
+                }
             }
         }
         Ok(())
+    }
+}
+
+/// The devices of one backend, as [`VramCap::check`] looks at them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendDevices {
+    pub backend: Backend,
+    /// The number and the size in bytes of every device the driver reports.
+    pub sizes: Vec<(u32, u64)>,
+    /// The numbers of those the models may use, each once.
+    pub used: Vec<u32>,
+}
+
+impl BackendDevices {
+    /// The size of device `ordinal`, if there is one.
+    fn size(&self, ordinal: u32) -> Option<u64> {
+        self.sizes.iter().find(|(device, _)| *device == ordinal).map(|(_, bytes)| *bytes)
     }
 }
 
@@ -1565,25 +1594,51 @@ mod tests {
     }
 
     #[test]
-    fn a_vram_cap_must_hold_something_back_on_a_device_the_engine_uses() {
+    fn a_vram_cap_must_fit_the_devices_the_engine_uses() {
         let gib = 1u64 << 30;
-        let cards = [(0, 12 * gib), (1, 12 * gib)];
-        assert_eq!(VramCap::Every(10 * gib).check(&cards, None), Ok(()));
-        assert_eq!(VramCap::Every(12 * gib).check(&cards, None), Ok(()));
-        let said = VramCap::Every(13 * gib).check(&cards, None).unwrap_err();
+        let cards = |used: &[u32]| {
+            let sizes = vec![(0, 12 * gib), (1, 12 * gib)];
+            [BackendDevices { backend: Backend::Cuda, sizes, used: used.to_vec() }]
+        };
+        assert_eq!(VramCap::Every(10 * gib).check(&cards(&[0, 1])), Ok(()));
+        assert_eq!(VramCap::Every(12 * gib).check(&cards(&[0, 1])), Ok(()));
+        let said = VramCap::Every(13 * gib).check(&cards(&[0, 1])).unwrap_err();
         assert_eq!(
             said,
-            "13.00 GiB for device 0 is more than the 12.00 GiB it has (12884901888 bytes)"
+            "13.00 GiB for CUDA0 is more than the 12.00 GiB it has (12884901888 bytes)"
         );
         let each = VramCap::Each(vec![(1, 8 * gib)]);
-        assert_eq!(each.check(&cards, None), Ok(()));
-        assert_eq!(each.check(&cards, Some(&[0, 1])), Ok(()));
-        let said = each.check(&cards, Some(&[0])).unwrap_err();
-        assert_eq!(said, "device 1 is not one the engine uses (--devices)");
-        let said = VramCap::Each(vec![(2, gib)]).check(&cards, None).unwrap_err();
-        assert_eq!(said, "there is no device 2; the driver reports 0, 1");
-        // One size for every device holds for the devices that are used.
-        assert_eq!(VramCap::Every(gib).check(&cards, Some(&[1])), Ok(()));
+        assert_eq!(each.check(&cards(&[0, 1])), Ok(()));
+        let said = each.check(&cards(&[0])).unwrap_err();
+        assert_eq!(said, "device 1 is not one the engine uses (--devices); it uses CUDA0");
+        let said = VramCap::Each(vec![(2, gib)]).check(&cards(&[0, 1])).unwrap_err();
+        assert_eq!(said, "there is no device 2; there are CUDA0, CUDA1");
+    }
+
+    /// A server with models on both backends: a number is a device of either, and its size is
+    /// held against the device where a model uses it.
+    #[test]
+    fn a_vram_cap_by_device_number_has_to_be_right_on_one_backend_only() {
+        let gib = 1u64 << 30;
+        let on = |vulkan: &[u32]| {
+            let cuda = vec![(0, 12 * gib), (1, 12 * gib)];
+            // The same card, and an integrated GPU no model uses.
+            let other = vec![(0, 12 * gib), (1, 5 * gib)];
+            [
+                BackendDevices { backend: Backend::Cuda, sizes: cuda, used: vec![0, 1] },
+                BackendDevices { backend: Backend::Vulkan, sizes: other, used: vulkan.to_vec() },
+            ]
+        };
+        let each = VramCap::Each(vec![(0, 10 * gib), (1, 11 * gib)]);
+        assert_eq!(each.check(&on(&[0])), Ok(()));
+        assert_eq!(VramCap::Every(11 * gib).check(&on(&[0])), Ok(()));
+        // Where a model uses the small device, the message says on which backend.
+        for cap in [each, VramCap::Every(11 * gib)] {
+            let said = cap.check(&on(&[0, 1])).unwrap_err();
+            assert!(said.starts_with("11.00 GiB for Vulkan1 is more than the 5.00 GiB"), "{said}");
+        }
+        let said = VramCap::Each(vec![(2, gib)]).check(&on(&[0])).unwrap_err();
+        assert_eq!(said, "there is no device 2; there are CUDA0, CUDA1, Vulkan0, Vulkan1");
     }
 
     /// A plan under a cap is the plan of devices that have what the cap leaves: the pages of

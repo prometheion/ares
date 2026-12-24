@@ -16,7 +16,9 @@ use ares_core::units::Bytes;
 use ares_cuda::Device;
 use ares_cuda::vram::{VramLimit, set_vram_limit};
 
-use crate::plan::{Backend, LoadOptions, VramCap};
+use crate::plan::{Backend, BackendDevices, LoadOptions, VramCap};
+
+use super::LoadError;
 
 /// The cap the server was started with.
 static CAP: Mutex<Option<VramCap>> = Mutex::new(None);
@@ -30,53 +32,68 @@ pub fn set_vram_cap(cap: Option<VramCap>, loads: &[LoadOptions]) -> Result<(), S
     if let Some(cap) = &cap {
         let any = [LoadOptions::new("")];
         let loads = if loads.is_empty() { &any } else { loads };
-        for (backend, sizes, used) in devices_of(loads).map_err(|e| format!("--vram: {e}"))? {
-            if backend == Backend::Cuda {
-                ares_cuda::nvml_available().map_err(|e| {
-                    format!(
-                        "--vram needs NVML (libnvidia-ml.so.1, which comes with the NVIDIA \
-                         driver) to count what the engine holds on a device: {e}"
-                    )
-                })?;
-            }
-            cap.check(&sizes, used.as_deref()).map_err(|why| format!("--vram: {why}"))?;
+        let devices = devices_of(loads, used_by, sizes_of).map_err(|e| format!("--vram: {e}"))?;
+        if devices.iter().any(|devices| devices.backend == Backend::Cuda) {
+            ares_cuda::nvml_available().map_err(|e| {
+                format!(
+                    "--vram needs NVML (libnvidia-ml.so.1, which comes with the NVIDIA driver) \
+                     to count what the engine holds on a device: {e}"
+                )
+            })?;
         }
+        cap.check(&devices).map_err(|why| format!("--vram: {why}"))?;
     }
     *CAP.lock().unwrap_or_else(|e| e.into_inner()) = cap;
     Ok(())
 }
 
-/// The devices of a backend: their numbers and sizes, and those the loads may use (`None`: all).
-type Used = (Backend, Vec<(u32, u64)>, Option<Vec<u32>>);
-
-/// The devices of every backend that `loads` run on.
-fn devices_of(loads: &[LoadOptions]) -> Result<Vec<Used>, super::LoadError> {
-    let mut found: Vec<Used> = Vec::new();
+/// The devices of every backend that `loads` run on: `used` gives the backend of a load and the
+/// numbers of the devices it may use, `sizes` the devices of a backend.
+fn devices_of(
+    loads: &[LoadOptions],
+    used: impl Fn(&LoadOptions) -> Result<(Backend, Vec<u32>), LoadError>,
+    sizes: impl Fn(Backend) -> Result<Vec<(u32, u64)>, LoadError>,
+) -> Result<Vec<BackendDevices>, LoadError> {
+    let mut found: Vec<BackendDevices> = Vec::new();
     for load in loads {
-        let (backend, _) = super::devices::backend_of(load)?;
-        let used = match (&load.devices, backend) {
-            (None, _) => None,
-            (Some(devices), Backend::Cuda) => Some(devices.clone()),
-            // By the loader's numbers, whatever `--devices` named them by.
-            (Some(_), Backend::Vulkan) => {
-                let used = super::devices::usable_vulkan(load)?;
-                Some(used.iter().map(|info| info.ordinal).collect())
+        let (backend, used) = used(load)?;
+        let at = match found.iter().position(|known| known.backend == backend) {
+            Some(at) => at,
+            None => {
+                found.push(BackendDevices { backend, sizes: sizes(backend)?, used: Vec::new() });
+                found.len() - 1
             }
         };
-        match found.iter_mut().find(|(known, _, _)| *known == backend) {
-            Some((_, _, all)) => {
-                *all = all.take().zip(used).map(|(all, more)| [all, more].concat());
+        let all = &mut found[at].used;
+        for ordinal in used {
+            if !all.contains(&ordinal) {
+                all.push(ordinal);
             }
-            None => found.push((backend, sizes_of(backend)?, used)),
         }
     }
     Ok(found)
 }
 
+/// The backend of a load with `options` and the driver's numbers of the devices it may use. Those
+/// a load leaves out by itself are not among them: an integrated GPU beside a discrete one, the
+/// second driver of a card, a CUDA device of a class this build does not run.
+fn used_by(options: &LoadOptions) -> Result<(Backend, Vec<u32>), LoadError> {
+    let (backend, _) = super::devices::backend_of(options)?;
+    let used = match backend {
+        Backend::Cuda => {
+            super::devices::usable_cuda(options)?.iter().map(|info| info.ordinal).collect()
+        }
+        Backend::Vulkan => {
+            super::devices::usable_vulkan(options)?.iter().map(|info| info.ordinal).collect()
+        }
+    };
+    Ok((backend, used))
+}
+
 /// The number and the size of every device of `backend`: what a device has, the driver's own
 /// reserve included where NVML says it, which is the size the card is sold with and what an
 /// operator names.
-fn sizes_of(backend: Backend) -> Result<Vec<(u32, u64)>, super::LoadError> {
+fn sizes_of(backend: Backend) -> Result<Vec<(u32, u64)>, LoadError> {
     let whole = |pci: Option<ares_cuda::PciAddress>, reported: u64| {
         let seen = pci.and_then(|pci| ares_cuda::device_use(pci).ok());
         seen.map_or(reported, |seen| seen.total.max(reported))
@@ -189,5 +206,94 @@ pub(crate) fn limit(device: &Device) -> Result<String, ares_cuda::Error> {
                 }
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ares_vulkan::DeviceType;
+
+    const GIB: u64 = 1 << 30;
+
+    /// A desktop with a card of 16 GiB and the integrated GPU of its processor, the integrated
+    /// one first or last in the loader's order.
+    fn desktop(integrated_first: bool) -> Vec<ares_vulkan::DeviceInfo> {
+        use super::super::devices::tests::vulkan_card;
+        let sized = |ordinal, kind, gib| ares_vulkan::DeviceInfo {
+            total_memory: gib * GIB,
+            ..vulkan_card(ordinal, kind)
+        };
+        match integrated_first {
+            true => vec![sized(0, DeviceType::Integrated, 5), sized(1, DeviceType::Discrete, 16)],
+            false => vec![sized(0, DeviceType::Discrete, 16), sized(1, DeviceType::Integrated, 5)],
+        }
+    }
+
+    fn on(backend: Backend, devices: Option<Vec<u32>>) -> LoadOptions {
+        LoadOptions { backend: Some(backend), devices, ..LoadOptions::new("") }
+    }
+
+    /// The check of a cap on a machine with the Vulkan devices `vulkan` and two CUDA cards of 12
+    /// GiB, for a server with `loads`.
+    fn check(
+        cap: &str,
+        loads: &[LoadOptions],
+        vulkan: &[ares_vulkan::DeviceInfo],
+    ) -> Result<(), String> {
+        let used = |load: &LoadOptions| {
+            let backend = load.backend.expect("the tests name one");
+            Ok(match backend {
+                Backend::Cuda => (backend, load.devices.clone().unwrap_or_else(|| vec![0, 1])),
+                Backend::Vulkan => {
+                    let used = super::super::devices::usable_vulkan_of(load, vulkan)?;
+                    (backend, used.iter().map(|info| info.ordinal).collect())
+                }
+            })
+        };
+        let sizes = |backend| {
+            Ok(match backend {
+                Backend::Cuda => vec![(0, 12 * GIB), (1, 12 * GIB)],
+                Backend::Vulkan => {
+                    vulkan.iter().map(|info| (info.ordinal, info.total_memory)).collect()
+                }
+            })
+        };
+        let devices = devices_of(loads, used, sizes).map_err(|e| e.to_string())?;
+        VramCap::parse(cap).unwrap().check(&devices)
+    }
+
+    /// One size without `--devices` is held against the card a load takes, not against the
+    /// integrated GPU it leaves out; named, that one counts.
+    #[test]
+    fn one_cap_is_not_held_against_a_device_a_load_leaves_out() {
+        for integrated_first in [false, true] {
+            let known = desktop(integrated_first);
+            let load = on(Backend::Vulkan, None);
+            assert_eq!(check("10G", std::slice::from_ref(&load), &known), Ok(()));
+            let said = check("17G", &[load], &known).unwrap_err();
+            assert!(said.contains("is more than the 16.00 GiB it has"), "{said}");
+            let said = check("10G", &[on(Backend::Vulkan, Some(vec![0, 1]))], &known).unwrap_err();
+            assert!(said.contains("is more than the 5.00 GiB it has"), "{said}");
+        }
+        // A cap on the integrated GPU by its number does nothing there, and says so.
+        let said = check("1:4G", &[on(Backend::Vulkan, None)], &desktop(false)).unwrap_err();
+        assert!(said.starts_with("device 1 is not one the engine uses"), "{said}");
+    }
+
+    /// A cap by device number of a server with one model on CUDA's two cards and one on the first
+    /// Vulkan device.
+    #[test]
+    fn a_cap_by_number_serves_models_on_both_backends() {
+        let known = desktop(false);
+        let loads = [on(Backend::Cuda, Some(vec![0, 1])), on(Backend::Vulkan, Some(vec![0]))];
+        assert_eq!(check("0:10G,1:11G", &loads, &known), Ok(()));
+        // The order of the models does not matter, nor a second one on the same devices.
+        let turned = [loads[1].clone(), loads[0].clone(), loads[1].clone()];
+        assert_eq!(check("0:10G,1:11G", &turned, &known), Ok(()));
+        let said = check("0:10G,1:11G", &loads[1..], &known).unwrap_err();
+        assert_eq!(said, "device 1 is not one the engine uses (--devices); it uses Vulkan0");
+        let said = check("0:13G", &loads, &known).unwrap_err();
+        assert!(said.starts_with("13.00 GiB for CUDA0 is more"), "{said}");
     }
 }
