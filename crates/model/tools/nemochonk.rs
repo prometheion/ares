@@ -3,29 +3,37 @@
 //!
 //! ```sh
 //! cargo run -p ares-model --example nemochonk -- write OUT_DIR [f32|shipped] [SEED] [TOKENS]
-//! cargo run -p ares-model --example nemochonk -- compare MODEL.gguf CAPTURE_DIR [rounded]
+//! cargo run -p ares-model --example nemochonk -- compare MODEL.gguf CAPTURE_DIR [rounded] [BLOCK.gguf]
 //! cargo run -p ares-model --example nemochonk -- fixture CAPTURE_DIR
 //! ```
 //!
 //! `write` writes `OUT_DIR/nemochonk-<types>.gguf`, the tiny model with its MTP
 //! block, and `OUT_DIR/prompt.tokens`. The defaults are `f32`, seed 1 and 48
-//! tokens. `compare` runs the reference on the tokens of a dump `q4capture` made
-//! of the file and prints, per layer, how far the two are apart: the residual
-//! behind the layer, the rows whose experts or cells differ, the matrices of a
-//! recurrent layer at the end, then the logits and those of the MTP block where
-//! the dump has it (`CAP_DRAFT`). With `rounded` the reference rounds the input of every
-//! quantized matrix as llama.cpp does. `fixture` prints the numbers of a dump that
-//! `tests/nemochonk.rs` holds the reference to
-//! (`tests/golden/nemochonk-tiny.txt`).
+//! tokens.
+//!
+//! `compare` runs the reference on the tokens of a dump `q4capture` made of the
+//! file and prints how far the two are apart. Per layer: the residual behind it,
+//! the same where the layer is given llama.cpp's own input, the rows whose
+//! experts or cells differ, the matrices of a recurrent layer at the end. Then
+//! the logits, and those of the MTP block where the dump has it (`CAP_DRAFT`).
+//! For a row whose experts differ it prints the lead of the reference's pick over
+//! llama.cpp's: a near tie, or a difference that matters. With `rounded` the
+//! reference rounds the input of every quantized matrix as llama.cpp does.
+//! `BLOCK.gguf` is the file of the MTP block alone, for a model file without it.
+//!
+//! `fixture` prints the numbers of a dump that `tests/nemochonk.rs` holds the
+//! reference to (`tests/golden/nemochonk-tiny.txt`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use ares_gguf::Gguf;
 use ares_model::nemochonk::synthetic::{Holds, Synthetic, Types};
+use ares_model::nemochonk::weights::{FeedForwardWeights, Moe};
 use ares_model::nemochonk::{
     Config, LogitRows, MtpState, MtpWeights, Recorder, Reference, SequenceState, Weights,
 };
+use ares_model::reference::{matmul, sigmoid};
 
 type AnyError = Box<dyn std::error::Error>;
 
@@ -37,11 +45,14 @@ fn main() -> Result<(), AnyError> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
         ["write", out, ref rest @ ..] => write(Path::new(out), rest),
-        ["compare", model, dump] => compare(Path::new(model), &Dump::open(dump)?, false),
-        ["compare", model, dump, "rounded"] => compare(Path::new(model), &Dump::open(dump)?, true),
+        ["compare", model, dump, ref rest @ ..] => {
+            let rounded = rest.first() == Some(&"rounded");
+            let block = rest.get(usize::from(rounded)).map(Path::new);
+            compare(Path::new(model), &Dump::open(dump)?, rounded, block)
+        }
         ["fixture", dump] => fixture(&Dump::open(dump)?),
         _ => Err("usage: nemochonk write OUT_DIR [f32|shipped] [SEED] [TOKENS] | \
-                  compare MODEL.gguf CAPTURE_DIR [rounded] | fixture CAPTURE_DIR"
+                  compare MODEL.gguf CAPTURE_DIR [rounded] [BLOCK.gguf] | fixture CAPTURE_DIR"
             .into()),
     }
 }
@@ -115,6 +126,20 @@ impl Dump {
         Some(lists)
     }
 
+    /// The residual behind `layer`, stream after stream in each row: a value of every stream
+    /// lies beside the others in the dump.
+    fn residual(&self, layer: usize, config: &Config) -> Option<Vec<f32>> {
+        let theirs = self.f32s(&format!("l_out-{layer}.0.f32"))?;
+        let mut rows = vec![0.0f32; theirs.len()];
+        let wide = config.wide();
+        for (row, theirs) in rows.chunks_exact_mut(wide).zip(theirs.chunks_exact(wide)) {
+            for (i, &value) in theirs.iter().enumerate() {
+                row[i % config.n_stream * config.n_embd + i / config.n_stream] = value;
+            }
+        }
+        Some(rows)
+    }
+
     /// The matrices of a recurrent layer behind the last call, `[head][value][key]`:
     /// llama.cpp keeps a square one for each head, whose further rows are 0.
     fn state(&self, layer: usize, [heads, values, keys]: [usize; 3]) -> Option<Vec<f32>> {
@@ -165,17 +190,46 @@ fn differing(ours: impl Iterator<Item = Vec<u32>>, theirs: &[Vec<u32>]) -> usize
         .count()
 }
 
+/// Prints the rows whose experts differ, with the lead the reference's own pick has over the one
+/// llama.cpp took: the score is `sigmoid(router @ input) + bias`.
+fn experts(what: &str, moe: &Moe<'_>, seen: &Recorder, layer: usize, theirs: &[Vec<u32>]) {
+    let Some(input) = seen.tensor_of(Some(layer), "moe_in") else { return };
+    let width = moe.router.cols();
+    let mut rows = 0;
+    for (row, input) in input.chunks_exact(width).enumerate() {
+        let (ids, _) = &seen.routing[&(layer, row)];
+        let own: Vec<u32> = ids.iter().filter(|id| !theirs[row].contains(id)).copied().collect();
+        if own.is_empty() {
+            continue;
+        }
+        rows += 1;
+        let other = theirs[row].iter().filter(|id| !ids.contains(id));
+        let logits = matmul(1, &moe.router, input, 1);
+        let score =
+            |id: u32| sigmoid(f64::from(logits[id as usize])) + f64::from(moe.bias[id as usize]);
+        let least = own.iter().map(|&id| score(id)).fold(f64::INFINITY, f64::min);
+        let most = other.map(|&id| score(id)).fold(f64::NEG_INFINITY, f64::max);
+        println!(
+            "{what}: row {row} has {} other experts, a lead of {:.1e}",
+            own.len(),
+            least - most
+        );
+    }
+    println!("{what}: other experts in {rows} rows");
+}
+
 fn largest(row: &[f32]) -> usize {
     (0..row.len()).fold(0, |best, i| if row[i] > row[best] { i } else { best })
 }
 
-fn compare(model: &Path, dump: &Dump, rounded: bool) -> Result<(), AnyError> {
+fn compare(model: &Path, dump: &Dump, rounded: bool, block: Option<&Path>) -> Result<(), AnyError> {
     let gguf = Gguf::open(model)?;
     let config = Config::from_gguf(&gguf)?;
     let weights = Weights::load(&gguf, &config)?;
     let reference = Reference::new(&config, &weights).round_as_llama_cpp(rounded);
     let n = dump.tokens.len();
-    let mut state = SequenceState::new(&config);
+    let empty = SequenceState::new(&config);
+    let mut state = empty.clone();
     let mut seen = Recorder::default();
     let window = reference.window_observed(&state, &dump.tokens, LogitRows::All, &mut seen)?;
     reference.commit(&mut state, &window, n)?;
@@ -185,21 +239,25 @@ fn compare(model: &Path, dump: &Dump, rounded: bool) -> Result<(), AnyError> {
         ares_model::nemochonk::Mixer::Attention(_) => None,
     };
     for layer in 0..config.n_layer() {
-        if let Some(theirs) = dump.f32s(&format!("l_out-{layer}.0.f32")) {
-            // A value of every stream lies beside the others there.
-            let mut ours = vec![0.0f32; theirs.len()];
-            for (t, row) in window.residual[layer].chunks_exact(config.wide()).enumerate() {
-                for (i, &value) in row.iter().enumerate() {
-                    let (stream, at) = (i / config.n_embd, i % config.n_embd);
-                    ours[t * config.wide() + at * config.n_stream + stream] = value;
-                }
+        if let Some(theirs) = dump.residual(layer, &config) {
+            println!("layer {layer}: residual {}", distance(&window.residual[layer], &theirs, n));
+            // The layer on llama.cpp's own input: what it adds by itself.
+            let input = match layer {
+                0 => seen.tensor_of(None, "embedding").map(|x| {
+                    x.chunks_exact(config.n_embd).flat_map(|x| x.repeat(config.n_stream)).collect()
+                }),
+                _ => dump.residual(layer - 1, &config),
+            };
+            if let Some(input) = input {
+                let out = reference.block(layer, &empty, &input, &mut ());
+                println!("layer {layer}: on their input {}", distance(&out, &theirs, n));
             }
-            println!("layer {layer}: residual {}", distance(&ours, &theirs, n));
         }
-        if let Some(theirs) = dump.lists("ffn_moe_topk", layer) {
-            let k = window.routing[layer].ids.len() / n;
-            let ours = window.routing[layer].ids.chunks_exact(k).map(<[u32]>::to_vec);
-            println!("layer {layer}: other experts in {} rows", differing(ours, &theirs));
+        if let Some(theirs) = dump.lists("ffn_moe_topk", layer)
+            && let Some(second) = &weights.layers[layer].second
+            && let FeedForwardWeights::Experts { moe, .. } = &second.ffn
+        {
+            experts(&format!("layer {layer}"), moe, &seen, layer, &theirs);
         }
         if let Some(theirs) = dump.cells(layer) {
             let ours = (0..n).map(|row| seen.selection[&(layer, row)].0.clone());
@@ -224,14 +282,39 @@ fn compare(model: &Path, dump: &Dump, rounded: bool) -> Result<(), AnyError> {
 
     let Some(theirs) = dump.f32s("draft-logits.f32") else { return Ok(()) };
     let paired = numbers(&std::fs::read_to_string(dump.dir.join("draft-tokens.txt"))?)?;
-    let head = MtpWeights::load(&gguf, &config)?;
+    let alone = block.map(Gguf::open).transpose()?;
+    let head = MtpWeights::load(alone.as_ref().unwrap_or(&gguf), &config)?;
     let (cells, wide) = (n - 1, config.n_embd);
     let (before, last) = window.final_mix.split_at(cells * wide);
     let mut state = MtpState::new();
-    let follow = reference.draft_window(&head, &state, before, &paired[..cells], LogitRows::All)?;
+    let mut seen = Recorder::default();
+    let follow = reference.draft_window_observed(
+        &head,
+        &state,
+        before,
+        &paired[..cells],
+        LogitRows::All,
+        &mut seen,
+    )?;
+    if let Some(theirs) = dump.lists("ffn_moe_topk", config.n_layer()) {
+        experts("MTP block", &head.moe, &seen, config.n_layer(), &theirs);
+    }
     reference.mtp_commit(&mut state, &follow, cells)?;
     let (their_cells, their_links) = theirs.split_at(cells * config.n_vocab);
     println!("MTP block, its cells: {}", distance(&follow.logits, their_cells, cells));
+    // The block on llama.cpp's own state of the model.
+    if let Some(y) = dump.f32s("result_norm.0.f32") {
+        let y = &y[..cells * wide];
+        let alone =
+            reference.draft_window(&head, &MtpState::new(), y, &paired[..cells], LogitRows::All)?;
+        println!("MTP block on their input: {}", distance(&alone.logits, their_cells, cells));
+    }
+    if cells < 64 {
+        let rows = follow.logits.chunks_exact(config.n_vocab);
+        for (row, (own, theirs)) in rows.zip(their_cells.chunks_exact(config.n_vocab)).enumerate() {
+            println!("MTP block, cell {row}: {}", distance(own, theirs, 1));
+        }
+    }
     let mut y = last.to_vec();
     for (link, theirs) in their_links.chunks_exact(config.n_vocab).enumerate() {
         let token = paired[cells + link];

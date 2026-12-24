@@ -52,8 +52,6 @@ pub mod pieces {
 
 use std::collections::BTreeMap;
 
-use ares_core::GgmlType;
-
 use crate::nemochonk::config::{Attention, Config, Delta, Experts, FeedForward, Mixer as Kind};
 use crate::nemochonk::error::{Error, Result};
 use crate::nemochonk::weights::{
@@ -273,12 +271,11 @@ impl<'a, 'g> Reference<'a, 'g> {
     }
 
     /// Every product with a matrix in a quantized type multiplies its input
-    /// rounded as llama.cpp's CPU backend rounds it: encoded as Q8_0, int8
-    /// codes with an `f16` scale per 32 values. Not the model's arithmetic: it
-    /// tells the effect of that rounding from a difference that matters when
-    /// the reference is compared with llama.cpp on a quantized file. (The
-    /// devices' kernels keep the scale in `f32`, [`ares_quant::act`].) Off by
-    /// default.
+    /// rounded as llama.cpp's CPU backend rounds it ([`llama_cpp_rounding`]).
+    /// Not the model's arithmetic: it tells the effect of that rounding from a
+    /// difference that matters when the reference is compared with llama.cpp on
+    /// a quantized file. (The devices' kernels round a little differently,
+    /// [`ares_quant::act`].) Off by default.
     pub fn round_as_llama_cpp(mut self, round: bool) -> Self {
         self.rounded = round;
         self
@@ -292,15 +289,11 @@ impl<'a, 'g> Reference<'a, 'g> {
 
     /// [`Reference::product`] on `threads` threads.
     fn product_on(&self, threads: usize, w: &Matrix<'_>, x: &[f32], n: usize) -> Vec<f32> {
-        if !(self.rounded && w.ty().is_quantized()) {
-            return matmul(threads, w, x, n);
+        if self.rounded && w.ty().is_quantized() {
+            matmul(threads, w, &llama_cpp_rounding(x), n)
+        } else {
+            matmul(threads, w, x, n)
         }
-        let bytes = GgmlType::Q8_0.bytes_for(x.len() as u64).expect("rows of whole blocks");
-        let mut codes = vec![0u8; bytes as usize];
-        let mut rounded = vec![0.0f32; x.len()];
-        ares_quant::quantize(GgmlType::Q8_0, x, &mut codes).expect("finite values");
-        ares_quant::dequantize(GgmlType::Q8_0, &codes, &mut rounded).expect("just encoded");
-        matmul(threads, w, &rounded, n)
     }
 
     /// The configuration.
@@ -809,6 +802,24 @@ impl<'a, 'g> Reference<'a, 'g> {
     }
 }
 
+/// `x` as llama.cpp's CPU backend multiplies it with a quantized matrix on a
+/// processor with AVX2: int8 codes with an `f16` scale per 32 values. The codes
+/// are `x * (127 / amax)`, ties to even. Its portable encoder, which
+/// [`ares_quant::quantize`] repeats, divides by the scale and rounds halves away
+/// from zero. The inputs of the first layer of a quantized file are scaled Q8_0
+/// embeddings and hold many exact ties, so the two differ there.
+fn llama_cpp_rounding(x: &[f32]) -> Vec<f32> {
+    let mut rounded = Vec::with_capacity(x.len());
+    for group in x.chunks(32) {
+        let amax = group.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let scale = ares_quant::f16_to_f32(ares_quant::f32_to_f16(amax / 127.0));
+        // A group too small for an `f16` scale is 0 there, whatever its codes are.
+        let codes = if scale > 0.0 { 127.0 / amax } else { 0.0 };
+        rounded.extend(group.iter().map(|v| (v * codes).round_ties_even() * scale));
+    }
+    rounded
+}
+
 /// Refuses a commit that does not fit a state at `position`.
 fn check_commit(position: usize, start: usize, rows: usize, accepted: usize) -> Result<()> {
     if accepted > rows {
@@ -836,5 +847,21 @@ fn commit_delta(d: &Delta, conv: &mut [f32], delta: &mut [f32], rows: &DeltaRows
         for t in 0..accepted {
             rows.step(d, t, head, s, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::llama_cpp_rounding;
+
+    #[test]
+    fn a_tie_goes_to_the_even_code_and_a_tiny_group_to_zero() {
+        let mut x = [0.0f32; 64];
+        (x[0], x[1], x[2]) = (127.0, 2.5, -3.5);
+        // Squares of small values can be so small that 127 over the largest is infinite.
+        (x[32], x[33]) = (1e-38, 1e-39);
+        let rounded = llama_cpp_rounding(&x);
+        assert_eq!(rounded[..4], [127.0, 2.0, -4.0, 0.0]);
+        assert_eq!(rounded[32..], [0.0; 32]);
     }
 }

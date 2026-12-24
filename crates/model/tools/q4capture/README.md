@@ -177,18 +177,40 @@ Where the limit of the budget lies among such cells, llama.cpp keeps others than
 lower cells). That was one row of 48 while the tiny model had four indexer heads, and everything
 behind it differed. It has eight now, and a test checks that no row of the fixture has such a limit.
 
-**Quantized types** (`write $W/nemo shipped 1 48`: Q8_0, the experts in MXFP4, as the published
-file). llama.cpp rounds the input of every quantized matrix to Q8_0. The reference does not, and the
-two are 1e-2 apart in layer 0 and pick the same token in 37 of 48 rows of this random model. With
-`compare ... rounded` the reference rounds as llama.cpp does: then the median row agrees to 1e-7 up
-to layer 3. In the other rows a value lies on the edge between two codes and falls on the other
-side, and the difference grows from there. So the distance is that rounding.
+**Quantized types.** llama.cpp rounds the input of every quantized matrix to int8 codes with an
+`f16` scale per 32 values. The reference does not. `compare ... rounded` makes it round the same way,
+and gives every layer llama.cpp's own input ("on their input"), so that nothing adds up over the
+layers. For the tiny model in the published types (`write $W/nemo shipped 1 48`: Q8_0, the experts in
+MXFP4) the median row of every layer is then 1e-7 apart. In the other rows a value lies on the edge
+between two codes and falls on the other side; that costs 1e-4 to 2e-3 in its layer.
 
 **The published file** (50 GB) is read with `CAP_TEXT`, a text the model's vocabulary cuts, and
-`CAP_BLOCK`, the file of the MTP block alone, with `EXTRA=--no-repack`. llama.cpp reads
-a whole file ahead when it maps it. On a machine with less memory than that, preload a library
-whose `mmap` drops `MAP_POPULATE` and whose `posix_madvise`, `posix_fadvise` and `madvise` ignore the
-advice to read ahead: then only what the tokens use is read.
+`CAP_BLOCK`, the file of the MTP block alone, with `EXTRA=--no-repack`. llama.cpp reads a whole file
+ahead when it maps it. On a machine with less memory than that, preload a library whose `mmap` drops
+`MAP_POPULATE` and whose `posix_madvise`, `posix_fadvise` and `madvise` ignore the advice to read
+ahead: then only what the tokens use is read. The dumps of three texts are the fixture of
+`tests/nemochonk_real.rs`; its distances, the reference exact, UD-Q4_K_XL, by the three largest logits
+of each row:
+
+| Text | Tokens | The model: picks, mean, largest | The MTP block: picks, mean, largest |
+| --- | ---: | --- | --- |
+| English | 14 | 14 of 14, 0.070, 0.30 | 16 of 16, 0.134, 0.51 |
+| German | 13 | 12 of 13, 0.062, 0.37 | 14 of 15, 0.131, 0.46 |
+| code | 33 | 33 of 33, 0.060, 0.26 | 35 of 35, 0.209, 1.83 |
+
+Free running, the reference does not come nearer when it rounds as well: one other code in an early
+layer is enough to make later layers pick other experts at near ties. So the layers were compared one
+by one, on llama.cpp's own input, for the 33 tokens of the code text (`CAP_NODES=l_out-`):
+
+- 33 of the 40 layers are 6e-9 to 2e-7 apart in the median row. Every kind of layer is among them.
+- Layer 0 is 2.3e-3 apart. Its input is Q8_0 embeddings times a few factors, so 0.3 % of its values
+  lie on an edge, 150 times what chance gives, and the last bit of a float decides them. Given
+  llama.cpp's own bits as the mixer's input, a separate transcription in numpy is 2e-7 apart.
+- Layers 7, 17, 19, 22, 32 and 36 are 4e-4 to 1.5e-3 apart in the median row. In 7, 22 and 32 a
+  single code of the 101 376 in the mixer's input fell on the other side, in row 0 or 3, and attention
+  hands that row's key and value to every row behind it. Each stage of these layers, given
+  llama.cpp's result of the stage before, is 1e-7 apart: queries, keys and values, softmax, shared
+  expert, router, routed experts and their sum. 17, 19 and 36 were not taken apart.
 
 ## 8. What this does not check of `qwen4exp`
 
