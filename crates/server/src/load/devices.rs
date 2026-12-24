@@ -2146,8 +2146,9 @@ mod tests {
     /// remains and refused when none does, for every device and for `--devices`.
     #[test]
     fn devices_of_a_class_this_build_does_not_run_are_skipped() {
-        // No build has code for 7.0 or 6.1: `build.rs` builds nothing below 7.5.
-        let runs = ares_cuda::BUILT_CLASSES[0];
+        // No build has code for 7.0 or 6.1: `build.rs` builds nothing below 7.5. One without the
+        // CUDA toolkit runs no class at all.
+        let Some(&runs) = ares_cuda::BUILT_CLASSES.first() else { return };
         let known =
             [cuda_card(0, (7, 0)), cuda_card(1, runs), cuda_card(2, (6, 1)), cuda_card(3, runs)];
         assert_eq!(runnable(&known, &[0, 1, 2, 3]).unwrap(), [1, 3]);
