@@ -82,6 +82,8 @@ mod replay;
 pub mod resident;
 mod responses;
 mod routes;
+mod running;
+pub mod say;
 pub mod selfcheck;
 pub mod setup;
 mod sorter;
@@ -140,6 +142,9 @@ pub struct Config {
     /// How long a streamed reply waits for the engine's first step before
     /// its response starts without it (see `generate::Generation::first`).
     pub stream_wait: Duration,
+    /// The server listens before its one model is loaded, and says until then that it loads
+    /// ([`routes::until_loaded`]).
+    pub tells_the_load: bool,
 }
 
 impl Default for Config {
@@ -152,6 +157,7 @@ impl Default for Config {
             timeout: Duration::from_secs(600),
             log_text: false,
             stream_wait: Duration::from_secs(10),
+            tells_the_load: false,
         }
     }
 }
@@ -172,6 +178,7 @@ pub fn router_over(models: Arc<Models>, config: Config) -> Router {
 
 fn routes_over(models: Arc<Models>, config: Config, stop: Stop) -> Router {
     let access = Arc::new(config.access.clone());
+    let loads = config.tells_the_load.then(|| models.clone());
     Router::new()
         .route("/health", get(routes::health))
         .route("/metrics", get(metrics::metrics))
@@ -205,6 +212,7 @@ fn routes_over(models: Arc<Models>, config: Config, stop: Stop) -> Router {
         .fallback(routes::not_found)
         .method_not_allowed_fallback(routes::method_not_allowed)
         .with_state(routes::App { models, config, stop, streams: Arc::default() })
+        .layer(axum::middleware::from_fn_with_state(loads, routes::until_loaded))
         .layer(axum::middleware::from_fn_with_state(access, access::guard))
         .layer(axum::middleware::from_fn(routes::tell_refusals))
 }

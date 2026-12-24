@@ -21,7 +21,8 @@ use super::socket::{Reply, request_bytes};
 pub fn ares() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ares"));
     command.env("XDG_CACHE_HOME", cache_home()).env("XDG_DATA_HOME", data_home());
-    command.env_remove("RUST_LOG").stdin(Stdio::null());
+    // The full log on standard error, which the tests read by its text.
+    command.env("RUST_LOG", "info").stdin(Stdio::null());
     command
 }
 
@@ -183,6 +184,11 @@ impl Server {
         });
         let client = Client { address: String::new(), model: String::new(), limit };
         Self { child, lines, log: Vec::new(), client }
+    }
+
+    /// The server listens at `address`: for one started with [`Server::spawn`].
+    pub fn at(&mut self, address: String) {
+        self.client.address = address;
     }
 
     /// Reads log lines until one contains `needle`.

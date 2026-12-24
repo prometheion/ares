@@ -309,6 +309,8 @@ fn a_model_with_both_drafters_compares_them_once() {
     let first = w.plan();
     assert_eq!(first.asks.lineups, [BOTH, MTP, DFLASH, NONE]);
     assert_eq!((first.asks.default, first.asks.open.len()), (MTP, 2));
+    // Two forms of each, counted together, and four lineups of up to three looks.
+    assert_eq!((first.asks.steps(), first.asks.most()), (2 + 4 * 3, LIMIT));
     let said = announced(&first);
     for words in [
         "the form that is kept of the mtp drafter (MTP/mtp.gguf of someone/Model-GGUF: Q4 (",
@@ -397,6 +399,55 @@ fn a_first_load_measures_and_a_second_one_does_not() {
     assert_eq!(again.drafting().active, drafting.active);
     again.unload();
     assert_eq!(*asked.borrow(), [names.len()], "one load");
+}
+
+/// What the log says to people of a first load that measures: the block before the first download,
+/// a line for each step, and the block at the end with what was chosen. A second load has none of it.
+#[test]
+fn a_first_load_says_that_it_is_one_and_how_far_it_is() {
+    let mut w = world_with("both-said", true, Some(&dflash_file()));
+    w.options.context = Some(4096);
+    let mut one = |options: &LoadOptions| super::super::host::load(options, Instant::now());
+    let model = "a-model-that-starts-first";
+    let mut finished = None;
+    let mut run = |finished: &mut Option<_>| {
+        crate::say::tests::logged(|| {
+            crate::progress::begin(model);
+            w.fetch().unwrap();
+            crate::progress::fetched(true);
+            crate::progress::begin(model);
+            let loaded = load(&w.options, Mode::Decide, false, &STOP, &|_| None, &mut one).unwrap();
+            *finished = Some(crate::progress::finish());
+            loaded.unload();
+        })
+    };
+    let (short, full) = run(&mut finished);
+    let at = |what: &str| short.find(what).unwrap_or_else(|| panic!("no '{what}' in {short}"));
+    let begins = at("FIRST START of a-model-that-starts-first with these settings");
+    assert!(short.contains("up to about 10 minutes") || short.contains("up to about 9 minutes"));
+    assert!(short.contains("It is done once") && short.contains("--drafters none"), "{short}");
+    assert!(begins < at("Download  mtp.gguf"), "before anything is waited for: {short}");
+    assert_eq!(short.matches("FIRST START").count(), 1, "{short}");
+    assert!(at("Step 1 of up to ") < at("Step 2 of up to "), "{short}");
+    assert!(short.contains(": times answers without a drafter"), "{short}");
+    assert!(short.contains(" tok/s written"), "{short}");
+    assert!(full.contains("\"event\":\"first_start\"") && !full.contains("====="), "{full}");
+    assert!(full.contains("\"event\":\"load_step\""), "{full}");
+    let (end, _) = crate::say::tests::logged(|| {
+        crate::progress::ready_at(model, &finished.take().unwrap(), "http://here", true);
+    });
+    assert!(end.contains("  READY after ") && end.contains("  Chosen: answering with"), "{end}");
+    assert!(end.contains("The server answers on http://here"), "{end}");
+
+    let (short, _) = run(&mut finished);
+    assert!(!short.contains("FIRST START") && !short.contains("Step "), "{short}");
+    let (end, _) = crate::say::tests::logged(|| {
+        crate::progress::ready_at(model, &finished.take().unwrap(), "http://here", true);
+    });
+    assert!(
+        end.contains("Ready     after ") && end.contains(", listening on http://here"),
+        "{end}"
+    );
 }
 
 /// Without a drafter that could not be had the others are compared, and that is kept apart: once it

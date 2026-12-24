@@ -148,21 +148,32 @@ pub(crate) fn log_ssd(runtime: &Runtime, ssd: Option<&SsdConfig>) {
              in RAM alone: {why}",
             ssd.dir.display()
         ),
-        None => tracing::info!(
-            "prompt cache on SSD: {}, at most {} for everything in it{}; this model's store \
+        None => {
+            crate::progress::fact(
+                "Cache",
+                format_args!(
+                    "{} holds {} of prompts, at most {}",
+                    ssd.dir.display(),
+                    Bytes(held.store_bytes),
+                    Bytes(ssd.max_bytes)
+                ),
+            );
+            tracing::info!(
+                "prompt cache on SSD: {}, at most {} for everything in it{}; this model's store \
              holds {} pages and {} checkpoints in {}; texts of {} tokens and more are \
              written when they leave RAM, and when the model is unloaded",
-            ssd.dir.display(),
-            Bytes(ssd.max_bytes),
-            ssd.write_budget.map_or(String::new(), |day| format!(
-                ", and it writes at most {} a day",
-                Bytes(day)
-            )),
-            held.store_pages,
-            held.store_states,
-            Bytes(held.store_bytes),
-            ssd.min_cells
-        ),
+                ssd.dir.display(),
+                Bytes(ssd.max_bytes),
+                ssd.write_budget.map_or(String::new(), |day| format!(
+                    ", and it writes at most {} a day",
+                    Bytes(day)
+                )),
+                held.store_pages,
+                held.store_states,
+                Bytes(held.store_bytes),
+                ssd.min_cells
+            );
+        }
     }
 }
 
@@ -185,6 +196,12 @@ pub(crate) fn log_prices(runtime: &Runtime, drafters: &[ares_runtime::Drafter]) 
     };
     if let Some(warning) = long_step_warning(&calibration.step_ms) {
         tracing::warn!("{warning}");
+    }
+    if let Some((1, ms)) = calibration.step_ms.first().filter(|(_, ms)| *ms > 0.0) {
+        crate::progress::fact(
+            "Speed",
+            format_args!("a token takes {ms:.1} ms, so {:.0} tok/s before drafts", 1e3 / ms),
+        );
     }
     tracing::info!(
         "the price of a step was measured in {:.1} s ({} steps), in ms by rows: {}{held}{}",

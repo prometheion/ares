@@ -762,6 +762,10 @@ fn make(
     fs::create_dir_all(&files.dir).map_err(|e| format!("{}: {e}", files.dir.display()))?;
     Writer::sweep(&files.dir);
     for level in levels.iter().filter(|level| !files.has(**level)) {
+        crate::progress::doing(format!(
+            "writing a smaller copy of the drafter ({})",
+            level.name().to_uppercase()
+        ));
         let path = files.level(*level);
         let written = full
             .write(*level, &files.about, &path, work)
@@ -1017,6 +1021,13 @@ fn fetch_into(
     let unasked = options.drafters.is_none() && !patient;
     let hub = if unasked { hub.unasked(FETCH_LIMIT) } else { hub.optional() };
     let block = Full::mtp(gguf).is_some();
+    // What nothing was chosen of yet is measured once it is there.
+    if missing.iter().any(|(_, _, files)| files.chosen().is_none()) {
+        let bytes = missing.iter().map(|(_, single, _)| single.file.bytes).sum();
+        let what = format!("{} for that", Bytes(bytes));
+        crate::progress::total(gguf.file_size());
+        crate::progress::first_start(LIMIT, false, SKIP, Some(&what));
+    }
     for (wanted, single, files) in missing {
         let skip = match wanted.kind {
             Kind::Dflash if block => "--drafters mtp or none loads without it",
@@ -1744,6 +1755,11 @@ fn drafts_said(lineup: Lineup) -> String {
     }
 }
 
+/// What the opening words of a first start say of how to do without it.
+const SKIP: &str = "What it chooses is a drafter: a small helper that guesses the next words, so that \
+                    replies come faster.\nTo start at once without one: --drafters none (replies are \
+                    then slower).";
+
 /// The line of the log that says what a first load measures, how long that may take and how to
 /// skip it.
 fn announced(plan: &Plan) -> String {
@@ -1810,6 +1826,10 @@ pub(super) fn load(
     }
     if plan.asks.measures() {
         tracing::info!("{}", announced(&plan));
+        crate::progress::total(super::open(options)?.file_size());
+        let again = plan.keep.as_ref().is_some_and(|(_, _, tries)| *tries > 1);
+        crate::progress::first_start(plan.asks.most(), again, SKIP, None);
+        crate::progress::begin_tries(plan.asks.steps());
     }
     let mut real = Real {
         plan: &plan,
@@ -2116,6 +2136,7 @@ impl Bench for Real<'_, '_> {
         if let Some(before) = self.loaded.take() {
             before.unload();
         }
+        crate::progress::another_load();
         for kind in lineup.kinds() {
             if let (Choice::Level(level), Some(part)) = (forms.get(kind), self.part(kind))
                 && self.writes
@@ -2172,12 +2193,17 @@ impl Bench for Real<'_, '_> {
         };
         let begun = Instant::now();
         crate::progress::phase("measuring");
+        crate::progress::doing("writing texts and counting the guesses that are right");
         let texts = self.texts[kind as usize];
         let options = &self.plan.options;
         let found = acceptance::measure(loaded, kind, options, texts, time, self.stop)?;
         if let Some(found) = found {
             let seconds = begun.elapsed().as_secs_f64();
             tracing::info!("drafter {}: {found}, in {seconds:.1} s", kind.name());
+            // The mean, without how it was counted.
+            let said = found.to_string();
+            let mean = said.split(", ").next().unwrap_or_default();
+            crate::progress::came_out(&format!("{}: {mean}", kind.name()));
         }
         self.texts[kind as usize] = texts.or(found.map(|found| found.texts));
         Ok(found)
@@ -2193,6 +2219,7 @@ impl Bench for Real<'_, '_> {
             return Ok(Within::Stopped);
         };
         crate::progress::phase("measuring");
+        crate::progress::doing("answering questions against the clock");
         acceptance::speed_within(loaded, drafts, asked, time, self.stop)
     }
 
@@ -2229,6 +2256,10 @@ impl Bench for Real<'_, '_> {
             (false, false) if verdict.unloaded.is_empty() => (verdict.open.clone(), *tries),
             (false, false) => (verdict.unloaded.clone(), TRIES - 1),
         };
+        // The speeds, without how they compare.
+        let speeds = verdict.said.split("; ").filter(|part| part.contains(" tok/s"));
+        let speeds = super::join(speeds.map(|part| part.split(',').next().unwrap_or(part)), "; ");
+        crate::progress::chose(format!("answering {} ({speeds})", verdict.lineup.words()));
         let mut more = String::new();
         if !measured.is_empty() {
             let next = match tries < TRIES && open.contains(&measured[0]) {
@@ -2286,6 +2317,7 @@ fn keep_chosen(files: &Files, chosen: &Chosen) {
     let (why, late) = match &chosen.how {
         How::Decided => {
             tracing::info!("drafter {kind}: {} is kept. {measured}", files.said(form));
+            crate::progress::chose(format!("of the drafter {kind} {}", files.said(form)));
             if let Err(error) = files.keep(form, &format!("{measured}\n{about}")) {
                 let path = files.choice();
                 tracing::warn!(

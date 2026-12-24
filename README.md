@@ -87,7 +87,9 @@ git clone https://github.com/prometheion/ares.git && cd ares \
 ```
 
 `ares setup` looks at the machine, asks for a model and a quant, fetches them and writes
-`ares.ini`. The server then answers on `127.0.0.1:8000`, over the OpenAI and Anthropic APIs.
+`ares.ini`. The server then answers on `127.0.0.1:8000`, over the OpenAI and Anthropic APIs. The
+first start with a model takes some minutes longer, because Ares measures once what is fastest on
+your machine; the log says how far it is.
 
 <details>
 <summary>No NVIDIA card, or an old <code>glslc</code></summary>

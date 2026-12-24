@@ -85,6 +85,17 @@ impl Phase {
             Phase::Log => "what each device took",
         }
     }
+
+    /// What whoever waits for the load reads of it; `None`: the phase takes no time.
+    fn waited_for(self) -> Option<&'static str> {
+        match self {
+            Phase::Plan | Phase::Devices => Some("looking at the model and the devices"),
+            Phase::Start => Some("reading the weights"),
+            Phase::WarmUp => Some("filling the memory with the experts used most"),
+            Phase::Prices => Some("measuring how long a step takes"),
+            Phase::Budget | Phase::Log => None,
+        }
+    }
 }
 
 /// The phase a load is in, and since when: a line as a phase begins, and one as it ends with
@@ -100,6 +111,9 @@ impl Phases {
         self.end();
         if let Some(shown) = phase.shown() {
             crate::progress::phase(shown);
+        }
+        if let Some(what) = phase.waited_for() {
+            crate::progress::doing(what);
         }
         tracing::info!(
             event = "load_phase",
@@ -223,7 +237,9 @@ pub(super) fn run<P: Pipeline>(
             serve(pipeline.place(plan, held, devices)?, phases, options, site, begun)
         }
         Devices::Vulkan(devices) => {
-            serve(pipeline.place(plan, held, devices)?, phases, options, site, begun)
+            let built = pipeline.place(plan, held, devices)?;
+            crate::progress::compiles();
+            serve(built, phases, options, site, begun)
         }
     }
 }
