@@ -48,8 +48,10 @@ use super::{
     WAITED_FILE, Wanted, classify_miss,
 };
 
+mod decode;
 mod wide;
 
+pub use decode::{RowCpu, RowRouting};
 pub use wide::{WideCpu, WidePick};
 
 /// How the store serves an expert a step needs that is in no slot.
@@ -315,6 +317,9 @@ pub(super) struct Hybrid {
     pool: CpuPool,
     shapes: Vec<ExpertShape>,
     serve: Serve,
+    /// Whether hot experts of the RAM tier move into VRAM between steps
+    /// ([`ExpertStore::promote_hot`]).
+    pub(super) promote: bool,
     rule: SwapRule,
     pub(super) model: CostModel,
     /// The layers of the running step that wait for the host's sums.
@@ -367,6 +372,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             pool,
             shapes,
             serve,
+            promote: true,
             rule: SwapRule::default(),
             model,
             open: Vec::new(),
@@ -402,6 +408,15 @@ impl<D: SlotDevice> ExpertStore<D> {
         debug_assert!(!self.in_step, "between steps only");
         if let Some(hybrid) = self.hybrid.as_mut() {
             hybrid.serve = serve;
+        }
+    }
+
+    /// Whether the CPU half moves hot experts of the RAM tier into VRAM
+    /// between steps ([`ExpertStore::promote_hot`]).
+    pub fn set_cpu_promotions(&mut self, on: bool) {
+        debug_assert!(!self.in_step, "between steps only");
+        if let Some(hybrid) = self.hybrid.as_mut() {
+            hybrid.promote = on;
         }
     }
 
@@ -891,7 +906,9 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// step that needs the expert gets it from the CPU. As many uploads may be
     /// on the link as it has time for beside the uploads steps wait for.
     pub(super) fn promote_hot(&mut self) -> Result<(), StoreError> {
-        let Some(hybrid) = self.hybrid.as_ref() else { return Ok(()) };
+        let Some(hybrid) = self.hybrid.as_ref().filter(|hybrid| hybrid.promote) else {
+            return Ok(());
+        };
         let rule = hybrid.rule;
         let room: Vec<usize> = (0..self.devices.len()).map(|d| hybrid.promotion_room(d)).collect();
         // Per layer, the hottest candidates (members on loan and experts in

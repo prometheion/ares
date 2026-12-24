@@ -105,7 +105,7 @@ pub use device::{CudaSlots, SlotDevice, SlotMemory, Slots, VRAM_PIECE};
 pub use elastic::RamShrink;
 use elastic::{Layout, Pieces};
 pub use fill::{FillOrder, FillPace, FillStats, FillTier, TierFill};
-pub use hybrid::{CostModel, ExpertTypes, Miss, Serve, WideCpu, WidePick};
+pub use hybrid::{CostModel, ExpertTypes, Miss, RowCpu, RowRouting, Serve, WideCpu, WidePick};
 pub use near::{ExpertNeighbours, NEAR_FORMAT, Near};
 pub(crate) use pool::worth_past;
 pub use pool::{Claim, ExpertPool, Held, Place, PoolSeat, SlotClass, Worth, divide};
@@ -1533,7 +1533,9 @@ impl<D: SlotDevice> ExpertStore<D> {
         {
             self.rebalance()?;
         }
-        if self.serve() == Serve::Stream {
+        if self.serve() == Serve::Stream
+            || !self.hybrid.as_ref().is_some_and(|hybrid| hybrid.promote)
+        {
             // All removals first, then the copies down: the next step waits
             // for the removals only.
             let mut evicted = Vec::new();

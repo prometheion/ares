@@ -36,8 +36,11 @@ use ares_gpu::{
     CacheGeometry, Device as _, DeviceBuffer as _, DevicePtr, ENTRY_CELLS, Event as _,
     ExpertRowKernels as _, ExpertShape, PinnedBuffer as _, PrefillPath, Stream as _,
 };
+use ares_runtime::expert_store::cpu::{
+    CpuPool, Placement as CpuPlacement, Topology, act_bytes as cpu_act_bytes,
+};
 use ares_runtime::expert_store::{
-    ExpertStore, FillOrder, FillPace, HostRegion, Slots, StoreConfig, StoreError, StorePlan,
+    ExpertStore, FillOrder, FillPace, HostRegion, Serve, Slots, StoreConfig, StoreError, StorePlan,
     StoreStats,
 };
 use ares_runtime::{
@@ -89,6 +92,22 @@ fn exact_mode() -> u8 {
         Ok("1") => 1,
         Ok("2") => 2,
         _ => 0,
+    })
+}
+
+/// How decode expert misses in the RAM tier are served: `ARES_DS4_CPU=0`
+/// (or `off`, `false`, `no`, `stream`) leaves them to uploads, `ARES_DS4_CPU=cpu`
+/// (or `always`) forces the CPU, and the default (`measured`) lets the store's
+/// measured cost model choose between the CPU and the link.
+fn cpu_serve() -> Option<Serve> {
+    static MODE: std::sync::OnceLock<Option<Serve>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("ARES_DS4_CPU").ok().map(|value| value.to_ascii_lowercase());
+        match value.as_deref() {
+            Some("0" | "off" | "false" | "no" | "stream") => None,
+            Some("cpu" | "always") => Some(Serve::Cpu),
+            _ => Some(Serve::Measured),
+        }
     })
 }
 
@@ -336,6 +355,8 @@ pub struct Part<B: MixtureGpu> {
     rope_freq_comp: B::DeviceBuffer,
     router_bias_host: Vec<Vec<f32>>,
     route_logits_stage: B::PinnedBuffer,
+    cpu_act_stage: B::PinnedBuffer,
+    cpu_contrib_stage: B::PinnedBuffer,
     faults: Vec<SequenceFault>,
     scratch: B::DeviceBuffer,
     state: B::DeviceBuffer,
@@ -659,6 +680,18 @@ impl<B: MixtureGpu> Part<B> {
             .map_err(|e| ModelError::Invalid(e.to_string()))?;
         let reader = ares_io::Reader::open_gguf(gguf, ares_io::Config::default())
             .map_err(|e| bad(format!("opening the expert files: {e}")))?;
+        let cpu = match cpu_serve() {
+            Some(serve) => {
+                let cpu_placement = CpuPlacement::for_machine(&Topology::read(), 1);
+                let pool = CpuPool::new(&cpu_placement, Duration::from_millis(20))
+                    .map_err(|e| bad(format!("the CPU workers of the expert store: {e}")))?;
+                reader
+                    .run_on(pool.free_cpus())
+                    .map_err(|e| bad(format!("binding the expert reader: {e}")))?;
+                Some((pool, serve))
+            }
+            None => None,
+        };
         let heat = opts.profile.as_ref().map(|profile| {
             let mut heat =
                 ExpertHeat::new(config.n_layer, config.experts.count, StoreConfig::HEAT_DECAY);
@@ -717,6 +750,10 @@ impl<B: MixtureGpu> Part<B> {
             .map_err(store_error)?;
         let mut store =
             ExpertStore::new(plan, map, reader, vec![slots], region).map_err(store_error)?;
+        if let Some((pool, serve)) = cpu {
+            store.enable_cpu(pool, placement.shapes.clone(), serve).map_err(store_error)?;
+            store.set_cpu_promotions(false);
+        }
         if let Some(profile) = &opts.profile {
             for layer in 0..config.n_layer {
                 store.set_heat(layer, profile.layer(layer));
@@ -871,6 +908,11 @@ impl<B: MixtureGpu> Part<B> {
         let rope_freq_comp = B::DeviceBuffer::new(device, freq_bytes)?;
         rope_freq_comp.write(0, &f64_bytes(&freq_comp))?;
         let route_logits_stage = B::PinnedBuffer::new(device, route_logits_bytes as usize)?;
+        let cpu_act_bytes = cpu_act_bytes(config.n_embd, 1).next_multiple_of(16).max(16);
+        let cpu_contrib_bytes =
+            (config.experts.used as u64 * config.n_embd as u64 * 4).max(16) as usize;
+        let cpu_act_stage = B::PinnedBuffer::new(device, cpu_act_bytes)?;
+        let cpu_contrib_stage = B::PinnedBuffer::new(device, cpu_contrib_bytes)?;
         let ds4 = <B::DeepSeek41Kernels as ares_gpu::DeepSeek41Kernels<B>>::load(device)?;
         let experts = <B::ExpertKernels as ares_gpu::ExpertKernels<B>>::load(device)?;
         let row_experts = <B::ExpertRowKernels as ares_gpu::ExpertRowKernels<B>>::load(device)?;
@@ -1032,6 +1074,8 @@ impl<B: MixtureGpu> Part<B> {
             rope_freq_comp,
             router_bias_host,
             route_logits_stage,
+            cpu_act_stage,
+            cpu_contrib_stage,
             faults: Vec::new(),
             scratch,
             state,
@@ -3826,12 +3870,20 @@ impl<B: MixtureGpu> Part<B> {
             )?;
         }
         let logit_bytes = self.config.experts.count * 4;
-        // SAFETY: the pinned staging holds one f32 per expert and is not
-        // written until this copy has been synchronized.
+        let cpu_act_len = cpu_act_bytes(n, 1);
+        let cpu_serves = self.store.serve() != Serve::Stream;
+        // SAFETY: the pinned staging holds one f32 per expert and, with a
+        // CPU half, the quantized activations; neither is written until this
+        // copy has been synchronized.
         unsafe {
             stream.copy_to_host(self.route_logits_stage.as_mut_ptr(), logits, logit_bytes)?;
+            if cpu_serves {
+                stream.copy_to_host(self.cpu_act_stage.as_mut_ptr(), act, cpu_act_len)?;
+            }
         }
         stream.synchronize()?;
+        let act_host =
+            if cpu_serves { self.cpu_act_stage[..cpu_act_len].to_vec() } else { Vec::new() };
         let logits_host: Vec<f32> = self.route_logits_stage[..logit_bytes]
             .as_chunks::<4>()
             .0
@@ -3904,120 +3956,183 @@ impl<B: MixtureGpu> Part<B> {
         picks.sort_unstable();
         picks.dedup();
         let failed_reads = self.store.stats().failed_reads;
-        let missing = if picks.is_empty() {
-            0
-        } else {
-            let missing = self.store.routed(layer, &picks).map_err(store_error)?;
-            if missing == 0 {
-                self.store.poll().map_err(store_error)?;
-            }
-            missing
-        };
-        let resident: Vec<u32> =
-            ids.iter().copied().filter(|&expert| self.store.in_vram(layer, expert)).collect();
+        let mut routing =
+            self.store.route_row(layer, &picks, &act_host, clamp_exp).map_err(store_error)?;
+        let residents = std::mem::take(&mut routing.residents);
+        let missing = routing.missing;
+        let mut cpu = routing.cpu.take();
+        let cpu_experts: Vec<u32> =
+            cpu.as_ref().map(|handle| handle.experts().to_vec()).unwrap_or_default();
+        let link_picks: Vec<u32> =
+            picks.iter().copied().filter(|expert| !cpu_experts.contains(expert)).collect();
 
-        let slot_bytes = shape.slot_bytes().ok_or_else(|| {
-            ModelError::Invalid(format!("layer {layer}: expert shape has no slot"))
-        })?;
-        let up_offset = shape.up_offset().ok_or_else(|| {
-            ModelError::Invalid(format!("layer {layer}: expert shape has no up offset"))
-        })?;
-        let down_offset = shape.down_offset().ok_or_else(|| {
-            ModelError::Invalid(format!("layer {layer}: expert shape has no down offset"))
-        })?;
-        let gate = self.at(self.frame.shared_gate);
-        let up = self.at(self.frame.shared_up);
-        let contrib_base = self.at(self.frame.moe_contrib);
-        let shared_result = self.at(self.frame.attn_out);
-        // The shared expert does not depend on the routed picks: enqueue it
-        // while the misses of the layer are on their way to VRAM, into a
-        // buffer the routed rounds do not use.
-        self.matvec(step, &shared_gate, x, gate)?;
-        self.matvec(step, &shared_up, x, up)?;
-        // SAFETY: gate/up hold one row of `ff`, shared_act has the prepared
-        // layout for `ff`, and shared_down reads it.
-        unsafe {
-            self.ds4.swiglu_clamp_quant(stream, gate, up, clamp_shexp, shared_act, ff as u32)?;
-            self.product_of_prepared(
-                step,
-                shared_down.ty,
-                self.mat(&shared_down),
-                shared_act,
-                shared_result,
-                ff as u32,
-                n as u32,
-            )?;
-        }
-        for pass in 0..2 {
-            if pass == 1 && missing > 0 {
-                let deadline = Instant::now() + STORE_WAIT;
-                loop {
-                    self.store.poll().map_err(store_error)?;
-                    if picks.iter().all(|&expert| self.store.in_vram(layer, expert)) {
-                        break;
+        let result = (|| -> Result<(), ModelError> {
+            let slot_bytes = shape.slot_bytes().ok_or_else(|| {
+                ModelError::Invalid(format!("layer {layer}: expert shape has no slot"))
+            })?;
+            let up_offset = shape.up_offset().ok_or_else(|| {
+                ModelError::Invalid(format!("layer {layer}: expert shape has no up offset"))
+            })?;
+            let down_offset = shape.down_offset().ok_or_else(|| {
+                ModelError::Invalid(format!("layer {layer}: expert shape has no down offset"))
+            })?;
+            let gate = self.at(self.frame.shared_gate);
+            let up = self.at(self.frame.shared_up);
+            let contrib_base = self.at(self.frame.moe_contrib);
+            let shared_result = self.at(self.frame.attn_out);
+            // The shared expert does not depend on the routed picks: enqueue it
+            // while the misses of the layer are on their way to VRAM, into a
+            // buffer the routed rounds do not use.
+            self.matvec(step, &shared_gate, x, gate)?;
+            self.matvec(step, &shared_up, x, up)?;
+            // SAFETY: gate/up hold one row of `ff`, shared_act has the prepared
+            // layout for `ff`, and shared_down reads it.
+            unsafe {
+                self.ds4.swiglu_clamp_quant(
+                    stream,
+                    gate,
+                    up,
+                    clamp_shexp,
+                    shared_act,
+                    ff as u32,
+                )?;
+                self.product_of_prepared(
+                    step,
+                    shared_down.ty,
+                    self.mat(&shared_down),
+                    shared_act,
+                    shared_result,
+                    ff as u32,
+                    n as u32,
+                )?;
+            }
+            for pass in 0..2 {
+                if pass == 1 && missing > 0 {
+                    let deadline = Instant::now() + STORE_WAIT;
+                    loop {
+                        self.store.poll().map_err(store_error)?;
+                        if link_picks.iter().all(|&expert| self.store.in_vram(layer, expert)) {
+                            break;
+                        }
+                        if self.store.stats().failed_reads > failed_reads {
+                            return Err(ModelError::Invalid(format!(
+                                "DeepSeek-V4.1 expert store: reading the experts of layer {layer} \
+                                 failed"
+                            )));
+                        }
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(ModelError::Invalid(format!(
+                                "DeepSeek-V4.1 expert store: timed out waiting for the experts of \
+                                 layer {layer}"
+                            )));
+                        }
+                        std::hint::spin_loop();
                     }
-                    if self.store.stats().failed_reads > failed_reads {
-                        return Err(ModelError::Invalid(format!(
-                            "DeepSeek-V4.1 expert store: reading the experts of layer {layer} failed"
-                        )));
+                }
+                for (index, &expert) in ids.iter().enumerate() {
+                    if cpu_experts.contains(&expert) {
+                        continue;
                     }
-                    let now = Instant::now();
-                    if now >= deadline {
-                        return Err(ModelError::Invalid(format!(
-                            "DeepSeek-V4.1 expert store: timed out waiting for the experts of layer {layer}"
-                        )));
+                    let is_resident = residents.contains(&expert);
+                    if is_resident != (pass == 0) {
+                        continue;
                     }
+                    let slot = self.store.vram_slot(layer, expert).ok_or_else(|| {
+                        ModelError::Invalid(format!(
+                            "layer {layer}: expert {expert} has no VRAM slot after resolving"
+                        ))
+                    })?;
+                    let base = pool.offset(u64::from(slot) * slot_bytes);
+                    let gate_ptr = base;
+                    let up_ptr = base.offset(up_offset);
+                    let down_ptr = base.offset(down_offset);
+                    let contrib = contrib_base.offset(index as u64 * n as u64 * 4);
+                    self.matvec_raw(step, shape.gate_ty, gate_ptr, n as u32, ff as u32, x, gate)?;
+                    self.matvec_raw(step, shape.gate_ty, up_ptr, n as u32, ff as u32, x, up)?;
+                    // SAFETY: gate and up hold `ff` f32 values and shared_act is the
+                    // activation layout of `ff` values; the kernel writes its f32 copy.
+                    unsafe {
+                        self.ds4.swiglu_clamp_quant(
+                            stream, gate, up, clamp_exp, shared_act, ff as u32,
+                        )?;
+                        self.product_of_prepared(
+                            step,
+                            shape.down_ty,
+                            down_ptr,
+                            shared_act,
+                            contrib,
+                            ff as u32,
+                            n as u32,
+                        )?;
+                    }
+                }
+            }
+            if let Some(handle) = cpu.take() {
+                let cpu_list = handle.experts().to_vec();
+                let mut spins = 0u32;
+                while !handle.is_done() {
                     std::hint::spin_loop();
+                    spins = spins.wrapping_add(1);
+                    if spins.is_multiple_of(1024) {
+                        std::thread::yield_now();
+                    }
+                }
+                let n_usize = n;
+                let mut outputs = vec![0.0f32; cpu_list.len() * n_usize];
+                self.store.finish_row_cpu(handle, &mut outputs).map_err(store_error)?;
+                {
+                    let stage = self.cpu_contrib_stage.as_mut_ptr();
+                    for (k, &expert) in cpu_list.iter().enumerate() {
+                        let source = outputs[k * n_usize..(k + 1) * n_usize].as_ptr().cast::<u8>();
+                        for (index, &id) in ids.iter().enumerate() {
+                            if id == expert {
+                                // SAFETY: `index` is below ids.len() <= top_k, the stage holds
+                                // top_k rows, and `source` has one row of n_embd values.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        source,
+                                        stage.add(index * n_usize * 4),
+                                        n_usize * 4,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                for (index, &id) in ids.iter().enumerate() {
+                    if !cpu_list.contains(&id) {
+                        continue;
+                    }
+                    let contrib = contrib_base.offset(index as u64 * n as u64 * 4);
+                    // SAFETY: the stage holds this row and is not changed until the next
+                    // layer's router copy has been synchronized; the GPU contributions of
+                    // this layer were enqueued before this copy on the same stream.
+                    unsafe {
+                        let src = self.cpu_contrib_stage.as_ptr().add(index * n_usize * 4);
+                        stream.copy_from_host(contrib, src, n_usize * 4)?;
+                    }
                 }
             }
-            for (index, &expert) in ids.iter().enumerate() {
-                let is_resident = resident.contains(&expert);
-                if is_resident != (pass == 0) {
-                    continue;
-                }
-                let slot = self.store.vram_slot(layer, expert).ok_or_else(|| {
-                    ModelError::Invalid(format!(
-                        "layer {layer}: expert {expert} has no VRAM slot after resolving"
-                    ))
-                })?;
-                let base = pool.offset(u64::from(slot) * slot_bytes);
-                let gate_ptr = base;
-                let up_ptr = base.offset(up_offset);
-                let down_ptr = base.offset(down_offset);
-                let contrib = contrib_base.offset(index as u64 * n as u64 * 4);
-                self.matvec_raw(step, shape.gate_ty, gate_ptr, n as u32, ff as u32, x, gate)?;
-                self.matvec_raw(step, shape.gate_ty, up_ptr, n as u32, ff as u32, x, up)?;
-                // SAFETY: gate and up hold `ff` f32 values and shared_act is the
-                // activation layout of `ff` values; the kernel writes its f32 copy.
-                unsafe {
-                    self.ds4
-                        .swiglu_clamp_quant(stream, gate, up, clamp_exp, shared_act, ff as u32)?;
-                    self.product_of_prepared(
-                        step,
-                        shape.down_ty,
-                        down_ptr,
-                        shared_act,
-                        contrib,
-                        ff as u32,
-                        n as u32,
-                    )?;
-                }
-            }
-        }
 
-        // Add the routed contributions in pick order, whatever order the tiers
-        // let them be computed in, so a residency change cannot change the sum.
-        // SAFETY: every contribution was written before this code on the same
-        // stream, and out/shared_result are live scratch rows.
-        unsafe {
-            for (index, &weight) in weights.iter().enumerate() {
-                let contrib = contrib_base.offset(index as u64 * n as u64 * 4);
-                self.ds4.weighted_add_f32(stream, out, contrib, n as u32, weight)?;
+            // Add the routed contributions in pick order, whatever order the tiers
+            // let them be computed in, so a residency change cannot change the sum.
+            // SAFETY: every contribution was written before this code on the same
+            // stream, and out/shared_result are live scratch rows.
+            unsafe {
+                for (index, &weight) in weights.iter().enumerate() {
+                    let contrib = contrib_base.offset(index as u64 * n as u64 * 4);
+                    self.ds4.weighted_add_f32(stream, out, contrib, n as u32, weight)?;
+                }
+                self.ds4.weighted_add_f32(stream, out, shared_result, n as u32, 1.0)?;
             }
-            self.ds4.weighted_add_f32(stream, out, shared_result, n as u32, 1.0)?;
+            self.store.finished(layer, &picks);
+            Ok(())
+        })();
+        if let Some(handle) = cpu {
+            self.store.abandon_row_cpu(handle);
         }
-        self.store.finished(layer, &picks);
-        Ok(())
+        result
     }
 
     fn prefill_at(&self, offset: u64) -> DevicePtr {
