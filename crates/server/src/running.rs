@@ -144,8 +144,8 @@ impl Board {
                 row.waits = true;
                 let what = match running {
                     0 => "to start".to_owned(),
-                    1 => "for its turn: 1 runs".to_owned(),
-                    n => format!("for its turn: {n} run"),
+                    1 => "for its turn: 1 is running".to_owned(),
+                    n => format!("for its turn: {n} are running"),
                 };
                 lines.push(of_request(*id, "waits", &(what + &of_model(&row.model))));
             }
@@ -349,7 +349,7 @@ mod tests {
             }
             lines.extend(board.due(at(u64::from(second))));
         }
-        assert_eq!(lines[0], "#4    waits     for its turn: 3 run");
+        assert_eq!(lines[0], "#4    waits     for its turn: 3 are running");
         assert_eq!(lines.len(), 1 + 6, "{lines:#?}");
         assert!(
             lines[1..].iter().all(|l| l == "      running   3 write 30 tok/s together, 1 waits"),
