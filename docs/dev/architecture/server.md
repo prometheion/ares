@@ -180,7 +180,7 @@ Every place where the engine chooses between requests honours it:
 
 | Place | Rule |
 | --- | --- |
-| The line (`ares_sched::Admission`) | by priority first; within one priority: a request that gave way comes back first, a starved one goes first and holds back its own and worse priorities (never better ones), then the fewest uncached rows |
+| The line (`ares_sched::Admission`) | by priority first; within one priority: a request that gave way comes back first, then a starved one, which 32 others started ahead of (later ones of its own priority, any of a worse one, also one that came back after it gave way), and which holds back its own and worse priorities (never better ones); then the fewest uncached rows. Starts of a better priority do not count: a worse one waits for them without a bound |
 | Giving way | a request that does not fit (no place under `--parallel`, or no pages) makes running requests of a worse priority give way: worst priority first, then the one a shortage would pick (fewest generated tokens), as many as it takes, or none if all of them would not make it fit. Only when the newcomer is better by more than `priority_gap` (10; `RuntimeConfig::priority_gap`; 0: any better one) |
 | A shortage of pages | spills the worst priority first, then by the usual rule |
 | The rows of a step (`ares_sched::plan`) | newest tokens, decisions, drafts and prompts go to the better priority first; a starved prompt jumps a shorter one only within its own priority |
@@ -228,7 +228,10 @@ A request's log line names its priority.
   worse prompt owing generation twice its time, the gap. `crates/sched/tests/admission.rs` is a
   randomized test with one, two or three priorities and gaps of 0, 1, 2 and the default 10: a
   shortage spills the worst priority first, a running request gives way only to a better one, a
-  spilled request still in line holds back its own and every worse priority.
+  spilled request still in line holds back its own and every worse priority, and at most the
+  bound of later requests of its own priority and of any of a worse one start ahead of one that
+  waits (also with requests held back, put back in line and made to give way, on one place and on
+  four).
 - `crates/runtime/tests/priority.rs` (synthetic model through the conductor): priority 0 takes
   the one place of a long priority-5 request and ends first, the long one comes back and says
   what it says alone; with gap 10 a request 5 or 10 better waits and one 11 better takes the

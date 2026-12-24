@@ -18,13 +18,17 @@
 //! - nobody is spilled unless the step's required claims exceed the free and
 //!   evictable pages, the victims are the ones with the fewest generated
 //!   tokens, and none of them could have stayed;
-//! - a waiting request is overtaken by later arrivals of its own or a worse
-//!   priority in at most `starvation_passes` passes, and when arrivals stop,
-//!   every request is admitted and ends;
+//! - a waiting request is overtaken by at most `starvation_starts` others,
+//!   later ones of its own priority or any of a worse one, and when arrivals
+//!   stop, every request is admitted and ends;
 //! - with several priorities: a shortage spills the worst priority first, a
 //!   running request gives way to a newcomer only for a better priority, and
 //!   a spilled request that stays in line holds back its own and every worse
 //!   priority.
+//!
+//! A second one plays the line alone, for a number of places: requests held
+//! back at random, put back in line after they were let in, and made to give
+//! way.
 
 use std::collections::BTreeMap;
 
@@ -84,8 +88,8 @@ struct Req {
     generated: u32,
     /// For a spilled request: the prefixes it needs again.
     wanted: Vec<(usize, u32)>,
-    /// Passes in which a later arrival of its own or a worse priority was
-    /// admitted while this one waited.
+    /// Later arrivals of its own priority that were admitted while this one
+    /// waited, and all of a worse one that were or that came back.
     overtaken: u32,
     /// A lower number first.
     priority: i32,
@@ -313,7 +317,7 @@ fn run(
     let mut config = AdmissionConfig::new(capacity, PER_PAGE);
     config.output_clip = clip;
     config.priority_gap = gap;
-    config.starvation_passes = STARVATION;
+    config.starvation_starts = STARVATION;
     let mut a = Admission::new(config);
     let mut world = World { capacity, docs: BTreeMap::new(), next_doc: 0, reqs: BTreeMap::new() };
     let mut next_seq = 0u32;
@@ -732,23 +736,30 @@ fn run(
             world.reqs.remove(&seq);
         }
 
-        // Overtaking: a later arrival of the same or a worse priority was
-        // admitted while an earlier one, never spilled, still waits.
+        // Overtaking: a later arrival of the same priority was admitted, or
+        // one of a worse priority was or came back, while one never spilled
+        // still waits.
         let admitted: Vec<(u64, i32)> = out
             .admit
             .iter()
             .filter_map(|s| world.reqs.get(&s.0).map(|r| (r.order, r.priority)))
             .collect();
+        let resumed: Vec<i32> =
+            out.resume.iter().filter_map(|s| world.reqs.get(&s.0).map(|r| r.priority)).collect();
         for r in world.reqs.values_mut().filter(|r| r.phase == Phase::Waiting) {
-            if admitted.iter().any(|&(order, priority)| order > r.order && priority >= r.priority) {
-                r.overtaken += 1;
-                totals.overtaken_max = totals.overtaken_max.max(r.overtaken);
-                assert!(
-                    r.overtaken <= STARVATION,
-                    "seed {seed} pass {pass_no}: overtaken in {} passes",
-                    r.overtaken
-                );
-            }
+            r.overtaken += admitted
+                .iter()
+                .filter(|&&(order, priority)| {
+                    priority > r.priority || (priority == r.priority && order > r.order)
+                })
+                .count() as u32;
+            r.overtaken += resumed.iter().filter(|&&priority| priority > r.priority).count() as u32;
+            totals.overtaken_max = totals.overtaken_max.max(r.overtaken);
+            assert!(
+                r.overtaken <= STARVATION,
+                "seed {seed} pass {pass_no}: overtaken by {}",
+                r.overtaken
+            );
         }
         totals.waited += world.reqs.values().filter(|r| r.phase != Phase::Running).count() as u64;
         // The accounting agrees with the world about who runs.
@@ -803,4 +814,176 @@ fn admission_never_overcommits_and_never_starves() {
     assert!(totals.evicted > 1000, "evicted {}", totals.evicted);
     assert!(totals.outranked > 50, "outranked {}", totals.outranked);
     assert_eq!(totals.overtaken_max, STARVATION, "the starvation bound was never reached");
+}
+
+/// A request of the test of the line, by its number: it came in that order.
+#[derive(Clone, Copy, Debug)]
+struct InLine {
+    priority: i32,
+    phase: Phase,
+    held: bool,
+    /// Later ones of its own priority and all of a worse one that started
+    /// before it.
+    overtaken: u32,
+    /// The pass it was made to give way in.
+    spilled_in: u32,
+}
+
+/// A pool whose free pages are always enough.
+struct Ample;
+
+impl PoolView for Ample {
+    fn evictable(&mut self) -> u32 {
+        0
+    }
+
+    fn releasable(&mut self, _: SeqId) -> u32 {
+        0
+    }
+}
+
+/// Plays the line for `slots` places, with pages for everybody, and checks
+/// each start against everyone who waits. Returns how often a request that was
+/// not held was at the bound, and how often one gave way.
+fn play_the_line(seed: u64, slots: u32, priorities: u64, passes: u32) -> (u32, u32) {
+    const FREE: u32 = 1 << 20;
+    let mut rng = Rng(seed);
+    let mut a = Admission::new(AdmissionConfig {
+        max_running: slots,
+        starvation_starts: STARVATION,
+        priority_gap: 0,
+        ..AdmissionConfig::new(FREE, PER_PAGE)
+    });
+    let mut line: BTreeMap<u32, InLine> = BTreeMap::new();
+    let (mut next, mut at_bound, mut gave_way) = (0, 0, 0);
+    for pass in 1.. {
+        let draining = pass > passes;
+        if draining && line.is_empty() {
+            break;
+        }
+        assert!(pass < passes + 10_000, "seed {seed}: the line never emptied");
+        // More requests than places, most of them short.
+        let room = 6 * slots as usize;
+        while !draining && line.len() < room && rng.below(4) != 0 {
+            next += 1;
+            let rows = if rng.below(6) == 0 { 500 } else { 1 + rng.below(60) as u32 };
+            let priority = rng.below(priorities) as i32;
+            a.enqueue(Arrival {
+                seq: SeqId(next),
+                prompt_cells: rows,
+                cached_cells: 0,
+                idle_cached_pages: 0,
+                idle_cached_tail: false,
+                max_new_tokens: 16,
+                priority,
+            })
+            .unwrap();
+            let held = rng.below(8) == 0;
+            if held {
+                a.hold(SeqId(next));
+            }
+            let phase = Phase::Waiting;
+            line.insert(next, InLine { priority, phase, held, overtaken: 0, spilled_in: 0 });
+        }
+        for (seq, r) in line.iter_mut().filter(|(_, r)| r.held) {
+            if rng.below(8) == 0 {
+                a.refresh(SeqId(*seq), 0, 0, false);
+                r.held = false;
+            }
+        }
+
+        let out = a.begin(FREE).settle(&mut Ample);
+        let context = format!("seed {seed} pass {pass}: {out:?} of {line:?}");
+        for seq in &out.spill {
+            let r = line.get_mut(&seq.0).expect("known");
+            (r.phase, r.spilled_in) = (Phase::Spilled, pass);
+            gave_way += 1;
+        }
+        // Who started ahead of whom in this pass.
+        let mut ahead: Vec<(u32, u32)> = Vec::new();
+        // In the order they were seated: by priority, and in a priority the
+        // resumed ones first.
+        let mut seated: Vec<SeqId> = out.resume.iter().chain(&out.admit).copied().collect();
+        seated.sort_by_key(|seq| line[&seq.0].priority);
+        for seq in &seated {
+            let InLine { priority, phase, .. } = line[&seq.0];
+            let resumed = phase == Phase::Spilled;
+            line.get_mut(&seq.0).expect("known").phase = Phase::Running;
+            for (other, r) in &mut line {
+                let candidate = match r.phase {
+                    Phase::Running => continue,
+                    Phase::Waiting => !r.held,
+                    Phase::Spilled => r.spilled_in < pass,
+                };
+                // Nobody goes ahead of a better priority that could go, nor of
+                // one of its own that gave way.
+                if candidate {
+                    assert!(r.priority >= priority, "{context}: {seq:?} before {other}");
+                    let gave_way = r.phase == Phase::Spilled && r.priority == priority;
+                    assert!(resumed || !gave_way, "{context}: {seq:?} before {other}");
+                }
+                let earlier = !resumed && r.priority == priority && *other < seq.0;
+                if r.phase == Phase::Waiting && (earlier || r.priority < priority) {
+                    // The bound, of one that is not held.
+                    assert!(
+                        r.held || r.overtaken < STARVATION,
+                        "{context}: {seq:?} before {other}"
+                    );
+                    r.overtaken += 1;
+                    ahead.push((seq.0, *other));
+                    at_bound += u32::from(!r.held && r.overtaken == STARVATION);
+                }
+            }
+        }
+        // A place is empty only when everyone who waits is held.
+        let running = line.values().filter(|r| r.phase == Phase::Running).count();
+        assert!(running <= slots as usize, "{context}");
+        if running < slots as usize {
+            let waits = |r: &InLine| match r.phase {
+                Phase::Running => false,
+                Phase::Waiting => !r.held,
+                Phase::Spilled => r.spilled_in < pass,
+            };
+            assert!(!line.values().any(waits), "{context}: a place is empty");
+        }
+
+        // One that was let in may miss a page another one computes.
+        for seq in &out.admit {
+            if rng.below(6) == 0 {
+                a.put_back(*seq, 0, 0, false);
+                let r = line.get_mut(&seq.0).expect("known");
+                (r.phase, r.held) = (Phase::Waiting, true);
+                // It started ahead of nobody after all.
+                for (_, other) in ahead.iter().filter(|(started, _)| *started == seq.0) {
+                    line.get_mut(other).expect("known").overtaken -= 1;
+                }
+            }
+        }
+        line.retain(|seq, r| {
+            let ends = r.phase == Phase::Running && rng.below(3) == 0;
+            if ends {
+                a.finished(SeqId(*seq));
+            }
+            !ends
+        });
+    }
+    assert_eq!((a.running(), a.waiting()), (0, 0));
+    (at_bound, gave_way)
+}
+
+#[test]
+fn every_request_starts_after_a_bounded_number_of_later_ones() {
+    let (mut at_bound, mut gave_way) = (0, 0);
+    for seed in 1..=20u64 {
+        for slots in [1, 4] {
+            for priorities in [1, 3] {
+                let seed = seed.wrapping_mul(0x9e3779b97f4a7c15);
+                let (bound, spilled) = play_the_line(seed, slots, priorities, 1000);
+                at_bound += bound;
+                gave_way += spilled;
+            }
+        }
+    }
+    assert!(at_bound > 1000, "at the bound {at_bound}");
+    assert!(gave_way > 1000, "gave way {gave_way}");
 }

@@ -20,8 +20,9 @@ use std::time::Instant;
 
 use ares_cuda::{Device, DeviceBuffer, DevicePtr, SampleBatch, SamplePlan, SamplerKernels, Stream};
 use ares_sampler::{
-    Entry, LogprobOut, Logprobs, Mirostat, Order, SAMPLE_STATUS_EMPTY, SAMPLE_STATUS_NONFINITE,
-    SampleParams, SamplePick, SampleRow, Stage, TokenMask, sample_reference,
+    Entry, LOGPROBS_MAX, LogprobOut, Logprobs, Mirostat, Order, SAMPLE_STATUS_EMPTY,
+    SAMPLE_STATUS_NONFINITE, SampleParams, SamplePick, SampleRow, Stage, TokenMask,
+    sample_reference,
 };
 use common::{f32_bytes, gpus, u32_bytes, upload};
 
@@ -266,6 +267,9 @@ impl Slice {
         let masks = (!masks.is_empty()).then(|| upload(device, &u32_bytes(&masks)));
         let out = DeviceBuffer::new(device, (rows.len() * SamplePick::BYTES) as u64).unwrap();
         let lp = DeviceBuffer::new(device, (rows.len() * LogprobOut::BYTES) as u64).unwrap();
+        // What an earlier step may have left there: every record says it has a full list.
+        let stale = (LOGPROBS_MAX as u32).to_le_bytes().repeat(rows.len() * LogprobOut::BYTES / 4);
+        lp.write(0, &stale).unwrap();
         let scratch = DeviceBuffer::new(device, SamplerKernels::scratch_bytes(n_rows)).unwrap();
         let exchange = DeviceBuffer::new(
             device,
@@ -781,15 +785,24 @@ fn a_row_with_nothing_left_is_reported() {
     let n = 5000;
     let rows = vec![row(&mut rng, n, Shape::Peaked), row(&mut rng, n, Shape::Peaked)];
     let sampled = SampleParams { temperature: 0.8, top_k: 20, seed: 5, ..SampleParams::GREEDY };
-    let params = vec![sampled.row(3), sampled.row(3)];
-    let mut extras = Extras::none(2);
-    extras.masks[0] = Some(TokenMask::none(n as u32));
-    for cuts in [vec![], vec![n / 2]] {
-        let got = run(device, &kernels, &rows, &params, &extras, &cuts, None);
-        for records in &got {
-            assert_eq!(records.picks[0].token, u32::MAX);
-            assert_ne!(records.picks[0].status & SAMPLE_STATUS_EMPTY, 0);
-            assert_eq!(records.picks[1].status, 0);
+    for after_chain in [false, true] {
+        let logprobs = Logprobs { top: 4, chosen: true, after_chain };
+        let sampled = SampleParams { logprobs, ..sampled };
+        let params = vec![sampled.row(3), sampled.row(3)];
+        let mut extras = Extras::none(2);
+        extras.masks[0] = Some(TokenMask::none(n as u32));
+        for cuts in [vec![], vec![n / 2]] {
+            let got = run(device, &kernels, &rows, &params, &extras, &cuts, None);
+            for records in &got {
+                assert_eq!(records.picks[0].token, u32::MAX);
+                assert_ne!(records.picks[0].status & SAMPLE_STATUS_EMPTY, 0);
+                assert_eq!(records.picks[1].status, 0);
+                let list = &records.logprobs[0];
+                assert_eq!(list.chosen, f32::NEG_INFINITY);
+                // Of the model's own probabilities there is a list all the same.
+                assert_eq!(list.n, if after_chain { 0 } else { 4 });
+                assert_eq!(records.logprobs[1].n, 4);
+            }
         }
     }
 }

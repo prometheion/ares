@@ -91,7 +91,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Models by name | `--model qwen3.8-27b`, `qwen3.8-flash-next`, `qwen4-35b-a3b` or `muse-glimmer`: the quant recommended for the machine or any of unsloth's, fetched once and checked ([options.md](options.md#a-model-by-name)) |
 | Setup | `ares setup`: two questions, the download, the drafter chosen by one load, and a preset file ([quickstart.md](quickstart.md#set-it-up)) |
 | Several models | `--models-preset <file.ini>`: loaded on request, aliases, idle unload, load and unload routes ([options.md](options.md#the-preset-file)) |
-| The line | `--queue <N>` bounds it (503 with `Retry-After`); `--timeout` for slow clients ([options.md](options.md#the-line-of-requests)) |
+| The line | the prompt with the least left to compute starts first, and a longer one after at most 32 later ones; `--queue <N>` bounds it (503 with `Retry-After`); `--timeout` for slow clients ([options.md](options.md#the-line-of-requests)) |
 | Watchdog | a step longer than `--watchdog` (600 s) ends its requests with 503, and the server restarts in place |
 | Step profile | `--step-profile <STEPS>`: a log line of where a device's steps go ([options.md](options.md#the-line-of-requests)) |
 | Logs and metrics | a short log for people: a start in about 15 lines, a line for each request, the progress of whatever takes long, every refusal with its reason; the full log in a file or as JSON; Prometheus metrics ([quickstart.md](quickstart.md#logs-and-metrics)) |

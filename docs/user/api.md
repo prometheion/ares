@@ -238,7 +238,7 @@ that generates (for clients that cannot add a field, such as Claude Code with
 
 | Place | What a better priority gets |
 | --- | --- |
-| the line | it is taken first |
+| the line | it is taken first; within one priority the prompt with the least left to compute goes first, but at most 32 later requests start before one that waits (starts of a worse priority count too) |
 | a full device | running requests whose priority is worse by more than 10 give way (see below); their state goes to the prompt cache and they resume later |
 | a step | its rows go first; a prompt that outranks every generating request is read at once; a prompt of a worse priority than a generating one takes a third of the time at most, so that the better request keeps about two thirds of its pace (of the same priority, `--generation-floor` is the rate it keeps) |
 | a full `--queue` | it takes the place of the worst waiting request of a worse priority (which gets 503), else it is refused itself |

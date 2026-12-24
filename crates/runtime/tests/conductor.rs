@@ -401,6 +401,39 @@ fn a_request_in_line_can_be_cancelled_and_the_others_go_on() {
     assert_eq!(s.pages_free, s.pages_capacity);
 }
 
+/// A prompt that is longer than the ones that keep coming starts after a bounded number of
+/// them (#530; it had not started after 1500).
+#[test]
+fn a_longer_prompt_does_not_wait_for_ever_behind_shorter_ones() {
+    for slots in [1, 4] {
+        let model = model(|_| {});
+        let config = RuntimeConfig { max_slots: slots, ..config(false, 4096) };
+        let rt = runtime_with(&model, config, |e| e);
+        let mut short = (0..).map(|i| {
+            start(&rt, request(&format!("a short prompt, number {i:06}"), Some(2))).unwrap()
+        });
+        // Always more of them in line than there are places.
+        let mut line: std::collections::VecDeque<Handle> = short.by_ref().take(16).collect();
+        let ended = Arc::new(AtomicBool::new(false));
+        let seen = ended.clone();
+        let long = start_seen(&rt, request(&"longer ".repeat(6), Some(2)), move |event| {
+            if matches!(event, Event::Done { .. }) {
+                seen.store(true, Ordering::Release);
+            }
+        })
+        .unwrap();
+        let mut others = 0;
+        while !ended.load(Ordering::Acquire) {
+            assert!(others < 200, "{slots} places: it waits behind {others} others");
+            line.pop_front().expect("others wait").finish();
+            line.extend(short.next());
+            others += 1;
+        }
+        assert_eq!(long.finish().usage.completion_tokens, 2);
+        line.into_iter().for_each(|other| drop(other.finish()));
+    }
+}
+
 #[test]
 fn a_prompt_the_pool_cannot_hold_is_the_one_refusal() {
     // 4 pages of 16 cells in a context of 512: a prompt of 64 tokens leaves
