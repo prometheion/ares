@@ -285,8 +285,9 @@ fn range(first: i64, second: Option<i64>, step: Option<i64>) -> Result<Vec<Value
     let span = if low < high { high.abs_diff(low) } else { 0 };
     let count = usize::try_from(span.div_ceil(step.unsigned_abs())).unwrap_or(usize::MAX);
     budget::items(count)?;
-    // Every number but the one behind the last lies between the bounds.
-    Ok((0..count).map(|i| Value::from(start + step * i as i64)).collect())
+    // Each number lies between the bounds, though its distance from the start may not fit.
+    let number = |i: usize| start.wrapping_add(step.wrapping_mul(i as i64));
+    Ok((0..count).map(|i| Value::from(number(i))).collect())
 }
 
 /// `item[name]`, where a text can lead through several (`function.name`) and digits count in a

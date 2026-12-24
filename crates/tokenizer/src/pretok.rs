@@ -135,6 +135,8 @@ pub(crate) fn rules(name: &str) -> Option<Rules> {
 /// Cuts `text` into words and calls `emit` with each, in order. The words
 /// cover the text without gaps. `text` must be valid UTF-8 by llama.cpp's
 /// rules, that is, the result of [`crate::unicode::sanitize`].
+///
+/// `emit` is called at one place, so that what it does is compiled into the loop.
 pub(crate) fn split<'a>(
     text: &'a [u8],
     rules: Rules,
@@ -142,14 +144,18 @@ pub(crate) fn split<'a>(
     mut emit: impl FnMut(&'a [u8]),
 ) {
     let mut start = 0;
-    while start < text.len() {
-        let (c, len) = cpt_at(text, start);
-        let class = classes.class(c);
-        if class == NUMBER {
-            start = numbers(text, start, rules.digits, classes, &mut emit);
-            continue;
-        }
-        let end = word_end(text, start, Char { c, class, end: start + len }, rules, classes);
+    // Up to where a run of numbers is known to be groups of three.
+    let mut threes = 0;
+    while let Some(first) = char_at(text, start, classes) {
+        let end = if first.class != NUMBER {
+            word_end(text, start, first, rules, classes)
+        } else if rules.digits == Digits::Single {
+            first.end
+        } else {
+            let end;
+            (end, threes) = number_end(text, first, rules.digits, start < threes, threes, classes);
+            end
+        };
         emit(&text[start..end]);
         start = end;
     }
@@ -190,75 +196,62 @@ fn run_end(
     at
 }
 
-/// Emits the words of the run of number characters that starts at `start`, and returns its end.
-/// The run is cut at once: groups from the right then cost two looks at each character, however
-/// long the run is.
-#[inline(always)]
-fn numbers<'a>(
-    text: &'a [u8],
-    start: usize,
+/// Where the word that starts with the number character `first` ends. `in_threes` says that it
+/// starts a group of three of a run seen before; the first word of a run counted from the right
+/// says in `threes` where the run ends. So a run is counted once, however long it is.
+#[inline(never)]
+fn number_end(
+    text: &[u8],
+    first: Char,
     digits: Digits,
+    in_threes: bool,
+    mut threes: usize,
     classes: &Classes,
-    emit: &mut impl FnMut(&'a [u8]),
-) -> usize {
-    // How many characters the word at hand still takes, and how many a later one does.
-    let (mut room, group) = match digits {
-        Digits::Single => (1, 1),
-        Digits::Threes => (3, 3),
-        Digits::ThreesFromRight => {
-            let mut count = 0usize;
-            run_end(text, start, classes, |next| {
+) -> (usize, usize) {
+    let more = match digits {
+        Digits::Single => 0,
+        Digits::ThreesFromRight if !in_threes => {
+            let mut behind = 0usize;
+            threes = run_end(text, first.end, classes, |next| {
                 let number = next.class == NUMBER;
-                count += usize::from(number);
+                behind += usize::from(number);
                 number
             });
-            ((count - 1) % 3 + 1, 3)
+            behind % 3
         }
+        Digits::Threes | Digits::ThreesFromRight => 2,
     };
-    let mut word = start;
-    let end = {
-        let (word, room) = (&mut word, &mut room);
-        let mut at = start;
-        while let Some(next) = char_at(text, at, classes).filter(|next| next.class == NUMBER) {
-            if *room == 0 {
-                emit(&text[*word..at]);
-                (*word, *room) = (at, group);
-            }
-            *room -= 1;
-            at = next.end;
-        }
-        at
-    };
-    emit(&text[word..end]);
-    end
+    let mut left = more;
+    let end = run_end(text, first.end, classes, |next| {
+        let takes = left > 0 && next.class == NUMBER;
+        left = left.saturating_sub(1);
+        takes
+    });
+    (end, threes)
 }
 
 /// Where the word that starts with `first`, at `start`, ends. `first` is no number character.
 #[inline(always)]
 fn word_end(text: &[u8], start: usize, first: Char, rules: Rules, classes: &Classes) -> usize {
-    if rules.contractions == Contractions::Apart
-        && first.c == u32::from(b'\'')
+    if first.c == u32::from(b'\'')
+        && rules.contractions == Contractions::Apart
         && let Some(end) = contraction_end(text, first.end, ascii_letter)
     {
         return end;
     }
 
+    let by_case = rules.letters == Letters::ByCase;
+
     // A word of letters. One character that is not a line break or a number may stand in front
     // of it, or the first letter itself starts it.
     let breaks_line = |c: u32| c == u32::from(b'\r') || c == u32::from(b'\n');
-    let body = if is_letter(first.class) {
-        Some(start)
-    } else if !breaks_line(first.c)
-        && char_at(text, first.end, classes).is_some_and(|next| is_letter(next.class))
-    {
-        Some(first.end)
-    } else {
-        None
-    };
-    if let Some(body) = body {
-        let end = match rules.letters {
-            Letters::Together => run_end(text, body, classes, |next| is_letter(next.class)),
-            Letters::ByCase => case_word_end(text, body, classes),
+    let second = char_at(text, first.end, classes);
+    let starts = is_letter(first.class);
+    if starts || (!breaks_line(first.c) && second.is_some_and(|next| is_letter(next.class))) {
+        let end = if by_case {
+            case_word_end(text, if starts { start } else { first.end }, classes)
+        } else {
+            run_end(text, first.end, classes, |next| is_letter(next.class))
         };
         if rules.contractions == Contractions::WithWord && text.get(end) == Some(&b'\'') {
             return contraction_end(text, end + 1, folded_letter).unwrap_or(end);
@@ -267,13 +260,12 @@ fn word_end(text: &[u8], start: usize, first: Char, rules: Rules, classes: &Clas
     }
 
     // An optional space, then punctuation: characters that are none of white space, letter and
-    // number, then any line breaks. Marks are punctuation there unless the letters take them.
-    let marks = rules.letters != Letters::Together;
+    // number, then any line breaks. Marks are punctuation there where letters are cut by case.
     let punctuation =
-        |class: Class| !matches!(class, SPACE | LETTER | NUMBER) && (marks || class != MARK);
-    let run = if first.c == u32::from(b' ') { first.end } else { start };
-    if char_at(text, run, classes).is_some_and(|next| punctuation(next.class)) {
-        let mut end = run_end(text, run, classes, |next| punctuation(next.class));
+        |class: Class| !matches!(class, SPACE | LETTER | NUMBER) && (by_case || class != MARK);
+    let run = if first.c == u32::from(b' ') { second } else { Some(first) };
+    if let Some(run) = run.filter(|run| punctuation(run.class)) {
+        let mut end = run_end(text, run.end, classes, |next| punctuation(next.class));
         while text
             .get(end)
             .is_some_and(|b| matches!(b, b'\r' | b'\n') || (rules.slashes && *b == b'/'))

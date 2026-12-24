@@ -6,7 +6,8 @@
 Every Qwen3.5 and Qwen3.8 model has the same vocabulary, so any of their files will
 do; the tests of this crate compare with the result for whichever model they are
 given. Qwen4 (`tokenizer.ggml.pre = qwen4`) has a vocabulary of its own and its result
-goes to qwen4_ids.txt, Mistral 5 Nano's (`tekken-num3`) to tekken-num3_ids.txt: any file with its vocabulary will do, also one of only the metadata
+goes to qwen4_ids.txt, that of Mistral 5 Nano (`tekken-num3`) to tekken-num3_ids.txt: any
+file with its vocabulary will do, also one of only the metadata
 of a model file's first part. The file has one line per corpus file and mode, "name TAB mode TAB ids", where
 mode is `special` (the text of control tokens is turned into the tokens, which is what
 chat prompts need) or `plain`, and the ids are separated by spaces.

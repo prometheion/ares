@@ -58,6 +58,8 @@
 //!   llama.cpp's `inkling2` pre-tokenizer sets `special_bos_id` to null (a
 //!   llama.cpp that reads the file's `bos_token_id` back adds the same BOS); a
 //!   raw `/completion` prompt that starts with the BOS text gets it twice.
+//! - llama.cpp writes Muse Glimmer's `<|start|>` and `<|message|>` into text also where
+//!   control tokens are to be left out; here they are left out like the others.
 //! - In templates, a few things follow Python, for which the templates were written, where
 //!   llama.cpp does something else: letters beyond ASCII have an upper and a lower case;
 //!   an index into a string and a loop over one go by characters and not by bytes; a macro
