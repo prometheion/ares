@@ -22,6 +22,7 @@ use std::collections::{BinaryHeap, HashMap};
 use ares_gpu::WeightLayout;
 
 use super::config::{Config, LayerWeights, Matrix, Weights};
+use crate::reference::argmax;
 
 /// `x` (rows of `m.cols()` values) times the matrix: rows of `m.rows()`
 /// values. The weights are decoded a row at a time, on all cores.
@@ -529,17 +530,6 @@ pub fn grow_tree(
         );
     }
     DraftTree { nodes }
-}
-
-/// The first index of the largest value.
-pub fn argmax(row: &[f32]) -> usize {
-    let mut best = 0;
-    for (i, v) in row.iter().enumerate() {
-        if *v > row[best] {
-            best = i;
-        }
-    }
-    best
 }
 
 /// The drafter on the CPU.

@@ -685,6 +685,9 @@ Mistakes that are easy to make here, each with the test that finds it on the tin
 9. The clamp left out on one path. *`ffn_up` matrices scaled by 8, so that `tanh` bends. A larger input does nothing: it is
    normed.*
 10. The draft block fed with the state in front of `output_norm`. *Two links against the reference.*
+11. One epsilon for another (1e-5 for the RMS norms, 1e-6 for the indexer's norms and the queries and keys of the
+   recurrent layers). *Embeddings of the published scale (an RMS of 0.014) with small read weights in block 0, and one
+   block each with small taps, small routed outputs and a small input of the indexer: elsewhere no epsilon shows.*
 
 What the tiny file cannot show: the speed, the memory plan, how the picks spread, the tokenizer on real text, and
 rounding over 40 blocks.

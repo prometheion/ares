@@ -273,38 +273,17 @@ pub fn select_cells(rule: SelectionRule, indexer: &Indexer, n: usize, scores: &[
     cells
 }
 
-/// One query head over a list of cells:
-///
-/// ```text
-/// w[c] = softmax over the cells of (q . key(c)) / sqrt(q.len())
-/// out  = (sum_c w[c] * value(c)) * sigmoid(gate)
-/// ```
-///
-/// Scores are [`dot`]s; the softmax subtracts the largest score, sums the
-/// exponentials in list order and divides once at the end; the weighted sum
-/// of the values runs in list order.
+/// One query head over a list of cells, each its key and its value:
+/// `out = attention * sigmoid(gate)`, the attention that of
+/// [`crate::reference::attend`].
 pub fn attend<'a>(
     q: &[f32],
     gate: &[f32],
-    cells: &[u32],
-    key: impl Fn(u32) -> &'a [f32],
-    value: impl Fn(u32) -> &'a [f32],
+    cells: impl Iterator<Item = (&'a [f32], &'a [f32])>,
     out: &mut [f32],
 ) {
-    let qh = widen(q);
-    let scale = 1.0 / (q.len() as f64).sqrt();
-    let scores: Vec<f64> = cells.iter().map(|&c| dot(&qh, key(c)) * scale).collect();
-    let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
-    let total: f64 = weights.iter().sum();
-    let mut acc = vec![0.0f64; out.len()];
-    for (&c, &w) in cells.iter().zip(&weights) {
-        for (a, &v) in acc.iter_mut().zip(value(c)) {
-            *a += w * f64::from(v);
-        }
-    }
-    for ((o, a), &g) in out.iter_mut().zip(&acc).zip(gate) {
-        *o = (a / total * sigmoid(f64::from(g))) as f32;
+    for ((o, a), &g) in out.iter_mut().zip(crate::reference::attend(q, cells)).zip(gate) {
+        *o = (a * sigmoid(f64::from(g))) as f32;
     }
 }
 

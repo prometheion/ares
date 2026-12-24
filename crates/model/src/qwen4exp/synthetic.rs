@@ -1088,7 +1088,14 @@ impl Synthetic {
             }
             Content::Made { name, values: Values::MadeUp { rms } } => {
                 let per_row = cols / ty.block_values() as usize;
-                self.made_up_blocks(name, ty, dims, *rms, rows.start * per_row..rows.end * per_row)
+                made_up_blocks(
+                    self.seed,
+                    name,
+                    ty,
+                    dims,
+                    *rms,
+                    rows.start * per_row..rows.end * per_row,
+                )
             }
             Content::Made { name, values } => {
                 let (scale, mean, negate) = match *values {
@@ -1096,7 +1103,8 @@ impl Synthetic {
                     Values::NegExp { scale, mean } => (scale, mean, true),
                     Values::MadeUp { .. } => unreachable!("matched above"),
                 };
-                let mut v = self.normal_at(name, rows.start * cols, rows.len() * cols, scale, mean);
+                let (first, count) = (rows.start * cols, rows.len() * cols);
+                let mut v = normal_at(self.seed, name, first, count, scale, mean);
                 if negate {
                     v.iter_mut().for_each(|x| *x = -x.exp());
                 }
@@ -1117,82 +1125,86 @@ impl Synthetic {
             }
         }
     }
+}
 
-    /// The blocks `blocks` of valid blocks of `ty` for a tensor of `dims` whose rows have
-    /// `dims[0]` values: every byte is drawn from the seed and the tensor's name, and the
-    /// scales of a block are then set so that the decoded values have about the RMS `rms`
-    /// ([`set_scale`]). For the quantized types, in which any bytes are a block once the
-    /// scales are finite. Any range of blocks is the same bytes as in the whole tensor.
-    fn made_up_blocks(
-        &self,
-        name: &str,
-        ty: GgmlType,
-        dims: &[usize],
-        rms: f32,
-        blocks: Range<usize>,
-    ) -> Vec<u8> {
-        let (values, block) = (ty.block_values() as usize, ty.block_bytes() as usize);
-        assert!(dims[0].is_multiple_of(values), "{ty} cannot hold rows of {} values", dims[0]);
-        let n_blocks = dims.iter().product::<usize>() / values;
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for byte in name.bytes() {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        let start = hash ^ self.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5eed;
-        // The `k`-th draw (from 0) of the tensor's sequence: byte `k` of the blocks, then the
-        // jitter of each block.
-        let draw = |k: usize| splitmix(start.wrapping_add((k as u64 + 1).wrapping_mul(GOLDEN)));
-        let bytes_of = |range: Range<usize>| -> Vec<u8> {
-            range
-                .flat_map(|b| (b * block..(b + 1) * block).map(|k| (draw(k) >> 32) as u8))
-                .collect()
-        };
-        // What the bytes decode to with a scale of one, over the first blocks.
-        let sample = n_blocks.min(64);
-        let mut first = bytes_of(0..sample);
-        for blk in first.chunks_exact_mut(block) {
-            set_scale(ty, blk, 1.0);
-        }
-        let mut decoded = vec![0.0f32; sample * values];
-        ares_quant::dequantize(ty, &first, &mut decoded)
-            .unwrap_or_else(|e| panic!("tensor '{name}' as {ty}: {e}"));
-        let unit = (decoded.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>()
-            / decoded.len() as f64)
-            .sqrt() as f32;
-        let mut data = bytes_of(blocks.clone());
-        for (blk, b) in data.chunks_exact_mut(block).zip(blocks) {
-            // Between 0.75 and 1.25 times the scale that gives `rms`.
-            let jitter = 0.75 + (draw(n_blocks * block + b) >> 40) as f32 / 16_777_216.0 * 0.5;
-            set_scale(ty, blk, rms / unit * jitter);
-        }
-        data
+/// The blocks `blocks` of valid blocks of `ty` for a tensor of `dims` whose rows have
+/// `dims[0]` values: every byte is drawn from the seed and the tensor's name, and the
+/// scales of a block are then set so that the decoded values have about the RMS `rms`
+/// ([`set_scale`]). For the quantized types, in which any bytes are a block once the
+/// scales are finite. Any range of blocks is the same bytes as in the whole tensor.
+pub(crate) fn made_up_blocks(
+    seed: u64,
+    name: &str,
+    ty: GgmlType,
+    dims: &[usize],
+    rms: f32,
+    blocks: Range<usize>,
+) -> Vec<u8> {
+    let (values, block) = (ty.block_values() as usize, ty.block_bytes() as usize);
+    assert!(dims[0].is_multiple_of(values), "{ty} cannot hold rows of {} values", dims[0]);
+    let n_blocks = dims.iter().product::<usize>() / values;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in name.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
     }
+    let start = hash ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5eed;
+    // The `k`-th draw (from 0) of the tensor's sequence: byte `k` of the blocks, then the
+    // jitter of each block.
+    let draw = |k: usize| splitmix(start.wrapping_add((k as u64 + 1).wrapping_mul(GOLDEN)));
+    let bytes_of = |range: Range<usize>| -> Vec<u8> {
+        range.flat_map(|b| (b * block..(b + 1) * block).map(|k| (draw(k) >> 32) as u8)).collect()
+    };
+    // What the bytes decode to with a scale of one, over the first blocks.
+    let sample = n_blocks.min(64);
+    let mut first = bytes_of(0..sample);
+    for blk in first.chunks_exact_mut(block) {
+        set_scale(ty, blk, 1.0);
+    }
+    let mut decoded = vec![0.0f32; sample * values];
+    ares_quant::dequantize(ty, &first, &mut decoded)
+        .unwrap_or_else(|e| panic!("tensor '{name}' as {ty}: {e}"));
+    let unit = (decoded.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / decoded.len() as f64)
+        .sqrt() as f32;
+    let mut data = bytes_of(blocks.clone());
+    for (blk, b) in data.chunks_exact_mut(block).zip(blocks) {
+        // Between 0.75 and 1.25 times the scale that gives `rms`.
+        let jitter = 0.75 + (draw(n_blocks * block + b) >> 40) as f32 / 16_777_216.0 * 0.5;
+        set_scale(ty, blk, rms / unit * jitter);
+    }
+    data
+}
 
-    /// `count` values of mean `mean` and standard deviation `scale`, bounded
-    /// by `2 * sqrt(3) * scale` around the mean, that depend only on the seed
-    /// and `name`: each is the sum of four uniform numbers, which needs no
-    /// function of the math library. They are values `first ..` of the
-    /// tensor's sequence.
-    fn normal_at(&self, name: &str, first: usize, count: usize, scale: f32, mean: f32) -> Vec<f32> {
-        let mut hash = 0xcbf2_9ce4_8422_2325u64;
-        for byte in name.bytes() {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        // Four draws a value.
-        let mut state = (hash ^ self.seed.wrapping_mul(GOLDEN))
-            .wrapping_add((4 * first as u64).wrapping_mul(GOLDEN));
-        let mut uniform = move || {
-            state = state.wrapping_add(GOLDEN);
-            // 24 random bits as a number in [-0.5, 0.5).
-            (splitmix(state) >> 40) as f32 / 16_777_216.0 - 0.5
-        };
-        (0..count)
-            .map(|_| {
-                let sum = uniform() + uniform() + uniform() + uniform();
-                mean + sum * 3.0f32.sqrt() * scale
-            })
-            .collect()
+/// `count` values of mean `mean` and standard deviation `scale`, bounded
+/// by `2 * sqrt(3) * scale` around the mean, that depend only on the seed
+/// and `name`: each is the sum of four uniform numbers, which needs no
+/// function of the math library. They are values `first ..` of the
+/// tensor's sequence.
+pub(crate) fn normal_at(
+    seed: u64,
+    name: &str,
+    first: usize,
+    count: usize,
+    scale: f32,
+    mean: f32,
+) -> Vec<f32> {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in name.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
     }
+    // Four draws a value.
+    let mut state =
+        (hash ^ seed.wrapping_mul(GOLDEN)).wrapping_add((4 * first as u64).wrapping_mul(GOLDEN));
+    let mut uniform = move || {
+        state = state.wrapping_add(GOLDEN);
+        // 24 random bits as a number in [-0.5, 0.5).
+        (splitmix(state) >> 40) as f32 / 16_777_216.0 - 0.5
+    };
+    (0..count)
+        .map(|_| {
+            let sum = uniform() + uniform() + uniform() + uniform();
+            mean + sum * 3.0f32.sqrt() * scale
+        })
+        .collect()
 }
 
 /// How a file is laid out ([`Synthetic::write_streamed`]).
@@ -1218,11 +1230,11 @@ fn splitmix(state: u64) -> u64 {
 /// How the values of a tensor are made from the seed and a name.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Values {
-    /// [`Synthetic::normal_at`]'s values, encoded as the tensor's type.
+    /// [`normal_at`]'s values, encoded as the tensor's type.
     Normal { scale: f32, mean: f32 },
     /// `-exp(x)` of those.
     NegExp { scale: f32, mean: f32 },
-    /// [`Synthetic::made_up_blocks`] of about this RMS.
+    /// [`made_up_blocks`] of about this RMS.
     MadeUp { rms: f32 },
 }
 
@@ -1239,7 +1251,7 @@ enum Content {
 }
 
 /// The values `values` as stored rows of `cols` values of `ty`.
-fn encode(name: &str, cols: usize, ty: GgmlType, values: &[f32]) -> Vec<u8> {
+pub(crate) fn encode(name: &str, cols: usize, ty: GgmlType, values: &[f32]) -> Vec<u8> {
     match ty {
         GgmlType::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
         GgmlType::F16 => {
@@ -1315,7 +1327,7 @@ fn write_merged(file: &mut File, tensors: Vec<Kept>) {
 
 /// Whether the writer encodes values as `ty` ([`encode`]); of the other weight types it
 /// makes blocks of made-up content.
-fn has_encoder(ty: GgmlType) -> bool {
+pub(crate) fn has_encoder(ty: GgmlType) -> bool {
     use GgmlType::{BF16, F16, F32, IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0};
     matches!(ty, F32 | F16 | BF16 | IQ4_NL | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0)
 }

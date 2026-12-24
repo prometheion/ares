@@ -247,6 +247,75 @@ pub fn conv_silu(
     mixed
 }
 
+/// Moves the window of [`conv_silu`] on by the first `accepted` rows of `qkv`
+/// (`[n, cd]`): the last `kk` inputs of every channel, the old window's
+/// followed by the rows'.
+pub fn conv_advance(window: &mut [f32], kk: usize, qkv: &[f32], cd: usize, accepted: usize) {
+    debug_assert_eq!(window.len(), kk * cd);
+    for (ch, own) in window.chunks_exact_mut(kk.max(1)).enumerate() {
+        // Input `at` of the new window stands at `at + accepted` of the two together, so
+        // no input is overwritten before it has moved.
+        for i in 0..kk {
+            let at = accepted + i;
+            own[i] = if at < kk { own[at] } else { qkv[(at - kk) * cd + ch] };
+        }
+    }
+}
+
+/// One query head over a list of cells, each its key and its value:
+///
+/// ```text
+/// w[c] = softmax over the cells of (q . key(c)) / sqrt(q.len())
+/// out  = sum_c w[c] * value(c)
+/// ```
+///
+/// Scores are [`dot`]s; the softmax subtracts the largest score, sums the
+/// exponentials in list order and divides once at the end; the weighted sum
+/// of the values runs in list order. The result is not rounded yet: some
+/// models gate it first.
+pub fn attend<'a>(q: &[f32], cells: impl Iterator<Item = (&'a [f32], &'a [f32])>) -> Vec<f64> {
+    let q = widen(q);
+    let scale = 1.0 / (q.len() as f64).sqrt();
+    let (scores, values): (Vec<f64>, Vec<&[f32]>) =
+        cells.map(|(key, value)| (dot(&q, key) * scale, value)).unzip();
+    let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+    let total: f64 = weights.iter().sum();
+    let mut sum = vec![0.0f64; q.len()];
+    for (value, w) in values.iter().zip(&weights) {
+        for (sum, &v) in sum.iter_mut().zip(*value) {
+            *sum += w * f64::from(v);
+        }
+    }
+    for sum in &mut sum {
+        *sum /= total;
+    }
+    sum
+}
+
+/// The logits of `row` among those of the rows `rows`, `n_vocab` values each,
+/// when it has some.
+pub(crate) fn logits_of<'l>(
+    rows: &[usize],
+    logits: &'l [f32],
+    n_vocab: usize,
+    row: usize,
+) -> Option<&'l [f32]> {
+    let i = rows.iter().position(|&r| r == row)?;
+    Some(&logits[i * n_vocab..(i + 1) * n_vocab])
+}
+
+/// The first index of the largest value.
+pub fn argmax(row: &[f32]) -> usize {
+    let mut best = 0;
+    for (i, v) in row.iter().enumerate() {
+        if *v > row[best] {
+            best = i;
+        }
+    }
+    best
+}
+
 /// What a window of a model's reference takes besides its tokens
 /// (`Reference::window_with` of each model).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -301,6 +370,49 @@ mod tests {
         assert!((f64::from(out[0]) - 0.5f64.sqrt()).abs() < 1e-7, "{}", out[0]);
         l2_norm(&[0.0, 0.0], 1e-6, &mut out);
         assert_eq!(out, [0.0, 0.0]);
+    }
+
+    /// The window after any number of rows is the end of all inputs so far, and the
+    /// convolution goes on from it as in one run.
+    #[test]
+    fn the_convolution_goes_on_from_the_window_a_commit_leaves() {
+        let (kk, cd, n) = (3, 2, 6);
+        let taps: Vec<f32> = (0..cd * (kk + 1)).map(|i| i as f32 * 0.25 - 0.5).collect();
+        let qkv: Vec<f32> = (0..n * cd).map(|i| (i * i % 7) as f32 - 3.0).collect();
+        let start: Vec<f32> = (0..kk * cd).map(|i| 0.5 + i as f32).collect();
+        let whole = conv_silu(&taps, kk, &start, &qkv, cd, n);
+        for accepted in 0..=n {
+            let mut window = start.clone();
+            conv_advance(&mut window, kk, &qkv, cd, accepted);
+            for (ch, own) in window.chunks_exact(kk).enumerate() {
+                let rows = qkv.iter().skip(ch).step_by(cd).take(accepted);
+                let all: Vec<f32> = start[ch * kk..][..kk].iter().chain(rows).copied().collect();
+                assert_eq!(own, &all[accepted..], "channel {ch} after {accepted} rows");
+            }
+            let rest = conv_silu(&taps, kk, &window, &qkv[accepted * cd..], cd, n - accepted);
+            assert_eq!(rest, whole[accepted * cd..], "after {accepted} rows");
+        }
+    }
+
+    #[test]
+    fn attention_weighs_the_values_by_the_softmax_of_the_scaled_products() {
+        let q = [2.0f32, 0.0, 0.0, 0.0];
+        // Products of 2 ln 3 and 0, halved by the root of the width: weights 3/4 and 1/4.
+        let near = [3.0f32.ln(), 9.0, 0.0, 0.0];
+        let far = [0.0f32, 1.0, 1.0, 1.0];
+        let (a, b) = ([4.0f32, 0.0, 8.0, -4.0], [0.0f32, 4.0, 8.0, 4.0]);
+        let out = attend(&q, [(&near[..], &a[..]), (&far[..], &b[..])].into_iter());
+        for (out, want) in out.iter().zip([3.0, 1.0, 8.0, -2.0]) {
+            assert!((out - want).abs() < 1e-6, "{out} is not {want}");
+        }
+    }
+
+    #[test]
+    fn the_largest_is_the_first_of_equal_ones() {
+        assert_eq!(argmax(&[-3.0, -1.0, -2.0, -1.0]), 1);
+        let logits = [1.0f32, 2.0, 3.0, 4.0];
+        assert_eq!(logits_of(&[3, 5], &logits, 2, 5), Some(&logits[2..]));
+        assert_eq!(logits_of(&[3, 5], &logits, 2, 4), None);
     }
 
     #[test]

@@ -12,6 +12,8 @@
 //!   template;
 //! - [`qwen4exp`] (`crates/model/src/qwen4exp/synthetic`): mixtures of experts
 //!   and dense Qwen4 models, small and of realistic widths, written streamed;
+//! - [`nemochonk`] (`crates/model/src/nemochonk/synthetic`): the tiny model of Mistral 5
+//!   Nano's architecture, every kind of its layers and its MTP block;
 //! - [`qwen3vl`] (`crates/model/src/qwen3vl/synthetic`): the image tower and
 //!   its merger, `clip` projector files.
 //!
@@ -21,6 +23,7 @@
 
 pub use ares_testing::synthetic::vocab;
 
+pub use crate::nemochonk::synthetic as nemochonk;
 pub use crate::qwen3vl::synthetic as qwen3vl;
 pub use crate::qwen4exp::synthetic as qwen4exp;
 pub use crate::qwen35::synthetic as qwen35;

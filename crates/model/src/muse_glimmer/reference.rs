@@ -4,7 +4,7 @@
 use crate::muse_glimmer::config::Config;
 use crate::muse_glimmer::error::{Error, Result};
 use crate::muse_glimmer::weights::Weights;
-use crate::reference::{dot, matmul, rms_scale, sigmoid, silu, widen};
+use crate::reference::{attend, logits_of, matmul, rms_scale, sigmoid, silu};
 
 /// What a sequence carries from token to token: the keys and values of every layer.
 #[derive(Clone, Debug, PartialEq)]
@@ -95,8 +95,7 @@ impl Window {
 
     /// The logits of `row`, when it has some.
     pub fn logits_of(&self, row: usize) -> Option<&[f32]> {
-        let i = self.logit_rows.iter().position(|&r| r == row)?;
-        Some(&self.logits[i * self.n_vocab..(i + 1) * self.n_vocab])
+        logits_of(&self.logit_rows, &self.logits, self.n_vocab, row)
     }
 }
 
@@ -273,7 +272,6 @@ impl<'a, 'g> Reference<'a, 'g> {
         let (k_cache, v_cache) = state.kv(layer).unwrap_or((&[], &[]));
         let start = state.position;
         let group = a.n_head / a.n_head_kv;
-        let attn_scale = 1.0 / (hd as f64).sqrt();
         let window = c.sliding[layer].then_some(c.sliding_window);
         let mut mixed = vec![0.0f32; n * q_dim];
         for t in 0..n {
@@ -284,7 +282,6 @@ impl<'a, 'g> Reference<'a, 'g> {
             };
             for h in 0..a.n_head {
                 let kv_head = h / group;
-                let qh = widen(&q[t * q_dim + h * hd..][..hd]);
                 let key = |j: usize| -> &[f32] {
                     if j < start {
                         &k_cache[j * kv_dim + kv_head * hd..][..hd]
@@ -299,19 +296,11 @@ impl<'a, 'g> Reference<'a, 'g> {
                         &v[(j - start) * kv_dim + kv_head * hd..][..hd]
                     }
                 };
-                let scores: Vec<f64> = (lo..=pos).map(|j| dot(&qh, key(j)) * attn_scale).collect();
-                let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
-                let total: f64 = weights.iter().sum();
-                let mut acc = vec![0.0f64; hd];
-                for (i, &wj) in weights.iter().enumerate() {
-                    for (a, &vv) in acc.iter_mut().zip(value(lo + i)) {
-                        *a += wj * f64::from(vv);
-                    }
-                }
-                for i in 0..hd {
+                let sum =
+                    attend(&q[t * q_dim + h * hd..][..hd], (lo..=pos).map(|j| (key(j), value(j))));
+                for (i, a) in sum.iter().enumerate() {
                     let gate = sigmoid(f64::from(gate_in[t * q_dim + h * hd + i]));
-                    mixed[t * q_dim + h * hd + i] = (acc[i] / total * gate) as f32;
+                    mixed[t * q_dim + h * hd + i] = (a * gate) as f32;
                 }
             }
         }

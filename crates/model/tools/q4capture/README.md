@@ -1,4 +1,4 @@
-# q4capture: what the llama.cpp fork computes for `qwen4exp`, layer by layer
+# q4capture: what llama.cpp computes for `qwen4exp` and `nemochonk`, layer by layer
 
 `q4capture.cpp` links the shared libraries of a llama.cpp build (read only, nothing
 is written there), runs a token sequence on the CPU and writes named nodes of the
@@ -137,7 +137,91 @@ test's fixed rows were taken with upstream llama.cpp at the merge of #33626, com
 `74e7f44650e2` (https://github.com/ggml-org/llama.cpp, 2026-12-03), CPU build; check that out to
 repeat them.
 
-## 7. What this does not check
+## 7. NemoChonk (Mistral 5 Nano, 2026-12-24)
+
+llama.cpp has the architecture upstream. The numbers here were taken with commit `50283ac0`
+(https://github.com/ggml-org/llama.cpp), CPU build as above. The made-up model is
+`ares_model::nemochonk::synthetic` ("The tiny model" in `docs/dev/studies/mistral-5-nano.md`):
+seven layers of every kind and the MTP block, about 8 million values. The example `nemochonk`
+writes it, compares and prints the fixture of `tests/nemochonk.rs`.
+
+```sh
+cargo run -p ares-model --example nemochonk -- write $W/nemo f32 1 48
+run() {  # run NAME FILE [VAR=value...]
+  name=$1 file=$2; shift 2; mkdir -p $W/$name
+  env CAP_OUT=$W/$name CUDA_VISIBLE_DEVICES="" "$@" nice -n 19 $W/build/q4capture -m $file \
+    -ngl 0 -dev none -t 4 -c 512 -b 256 -ub 256 -fa off -ctk f32 -ctv f32 $EXTRA \
+    > $W/$name.log 2>&1
+}
+run nemo-all $W/nemo/nemochonk-f32.gguf CAP_TOKENS=$W/nemo/prompt.tokens \
+    CAP_DRAFT=3 CAP_NODES=l_out-,new_state-
+cargo run -p ares-model --example nemochonk -- compare $W/nemo/nemochonk-f32.gguf $W/nemo-all
+cargo run -p ares-model --example nemochonk -- fixture $W/nemo-all
+```
+
+The fixture of the published types (`tests/golden/nemochonk-tiny-shipped.txt`) is made the same way
+from `write $W/nemo shipped 1 48`, with `fixture $W/nemo-shipped 2` at the end.
+
+`CAP_CHUNK=1` feeds the tokens one by one, `CAP_DRAFT=3` runs the MTP block over the sequence
+and then a chain of three links. A row is compared by the RMS of the difference over the RMS of
+the reference's row:
+
+| Run | Residual, worst row of any layer | Matrices of the state | Logits, worst row | MTP block, worst row | Experts, cells | Picks |
+| --- | --- | --- | --- | --- | --- | --- |
+| f32, one call | 2.6e-6 | 2.5e-6 | 2.8e-6 | 2.7e-6 | the same | 48 of 48, links 3 of 3 |
+| f32, token by token | 2.4e-6 | 2.1e-6 | 2.5e-6 | 2.9e-6 | the same | 48 of 48, 3 of 3 |
+| f32, calls of five | 2.6e-6 | 2.5e-6 | 2.8e-6 | 2.7e-6 | the same | 48 of 48, 3 of 3 |
+| f32, seed 2, 200 tokens | 2.8e-6 | 2.4e-6 | 2.9e-6 | 4.2e-6 | the same | 200 of 200, 3 of 3 |
+
+The largest difference of a logit is 4e-5, of a score of the indexer 1.4e-5.
+
+**Epsilons.** The tiny model has one faint place for each (`Shape::faint`, and the embeddings, which
+have the published file's scale). A wrong epsilon in the reads of the streams, the queries or the keys
+of the delta product, either norm of the indexer, the norm of the routed experts or the norms of the MTP
+block moves a logit by 0.005 to 5, where llama.cpp and the reference are 4e-5 apart.
+
+**The order of equal scores is open.** A cell that no head of the indexer likes scores exactly 0.
+Where the limit of the budget lies among such cells, llama.cpp keeps others than the reference (the
+lower cells). That was one row of 48 while the tiny model had four indexer heads, and everything
+behind it differed. It has eight now, and a test checks that no row of the fixture has such a limit.
+
+**Quantized types.** llama.cpp rounds the input of every quantized matrix to int8 codes with an
+`f16` scale per 32 values. The reference does not. `compare ... rounded` makes it round the same way,
+and gives every layer llama.cpp's own input ("on their input"), so that nothing adds up over the
+layers. For the tiny model in the published types (`write $W/nemo shipped 1 48`: Q8_0, the experts in
+MXFP4) the median row of every layer is then 1e-7 apart. In the other rows a value lies on the edge
+between two codes and falls on the other side; that costs 1e-4 to 8e-3 in its layer. Rows 0 and 1 have
+no such value in any layer: they are 1.2e-7 apart at the end, and are the fixture of these types.
+
+**The published file** (50 GB) is read with `CAP_TEXT`, a text the model's vocabulary cuts, and
+`CAP_BLOCK`, the file of the MTP block alone, with `EXTRA=--no-repack`. llama.cpp reads a whole file
+ahead when it maps it. On a machine with less memory than that, preload a library whose `mmap` drops
+`MAP_POPULATE` and whose `posix_madvise`, `posix_fadvise` and `madvise` ignore the advice to read
+ahead: then only what the tokens use is read. The dumps of three texts are the fixture of
+`tests/nemochonk_real.rs`; its distances, the reference exact, UD-Q4_K_XL, by the three largest logits
+of each row:
+
+| Text | Tokens | The model: picks, mean, largest | The MTP block: picks, mean, largest |
+| --- | ---: | --- | --- |
+| English | 14 | 14 of 14, 0.070, 0.30 | 16 of 16, 0.134, 0.51 |
+| German | 13 | 12 of 13, 0.062, 0.37 | 14 of 15, 0.131, 0.46 |
+| code | 33 | 33 of 33, 0.060, 0.26 | 35 of 35, 0.209, 1.83 |
+
+Free running, the reference does not come nearer when it rounds as well: one other code in an early
+layer is enough to make later layers pick other experts at near ties. So the layers were compared one
+by one, on llama.cpp's own input, for the 33 tokens of the code text (`CAP_NODES=l_out-`):
+
+- 33 of the 40 layers are 6e-9 to 2e-7 apart in the median row. Every kind of layer is among them.
+- Layer 0 is 2.3e-3 apart. Its input is Q8_0 embeddings times a few factors, so 0.3 % of its values
+  lie on an edge, 150 times what chance gives, and the last bit of a float decides them. Given
+  llama.cpp's own bits as the mixer's input, a separate transcription in numpy is 2e-7 apart.
+- Layers 7, 17, 19, 22, 32 and 36 are 4e-4 to 1.5e-3 apart in the median row. In 7, 22 and 32 a
+  single code of the 101 376 in the mixer's input fell on the other side, in row 0 or 3, and attention
+  hands that row's key and value to every row behind it. Each stage of these layers, given
+  llama.cpp's result of the stage before, is 1e-7 apart: queries, keys and values, softmax, shared
+  expert, router, routed experts and their sum. 17, 19 and 36 were not taken apart.
+
+## 8. What this does not check of `qwen4exp`
 
 - Strata's selection rule (the cell budget), which the fork does not have, and the
   order of equal scores, which the fork leaves open: both are pinned by the unit
@@ -145,7 +229,7 @@ repeat them.
 - Quantized weights: on the CPU the fork rounds activations to 8 bits for them, so
   only the unquantized model is compared. The decoders are checked against ggml in
   `ares-quant`.
-- Images, and the MTP MTP block (the fork cannot read Strata's MTP file).
+- Images, and the MTP block (the fork cannot read Strata's MTP file).
 - The fork's own generator, `test-llama-archs -a qwen4exp -o DIR`: the prebuilt
   binary in `build/bin` is older than the libraries (2026-10-20 against 2026-11-03)
   and fails with "key not found in model: qwen4exp.ssm.group_count". It was not
