@@ -105,8 +105,9 @@ slowly and by heat. Misses are served by the CPU or over the link, whichever end
     expert into VRAM or page-locked host memory).
 - *A miss* otherwise goes to the CPU or over the link, per layer and step, by measured costs
   (`CostModel`: a CPU job by the layer's expert types and pairs, timed at load and by every job;
-  an upload by device, timed by every upload), so that the later of the two ends first. On a
-  slow link the CPU takes more.
+  an upload by device, timed by every upload), so that the later of the two ends first: the
+  split counts uploads already ahead on the link as well as the link's own share, and ties keep
+  the expert on the CPU. On a slow link the CPU takes more.
 - *An upload* becomes a member only if it takes a free slot or beats the coldest member the step
   did not pick by the promotion rule (`SwapRule`: more than 1.25 times its heat and one pick
   more). Otherwise it goes up *on loan* (`SlotSet::lend`): into the slot of a member on loan, or
@@ -196,6 +197,11 @@ V on the SSD (#210) and K and V shared between models of one shape (#43). Tests:
 
 `expert_store/cpu/pool.rs`, `Placement::for_machine`.
 
+- The default placement comes from the topology. `ARES_DS4_CPU_WORKERS=<n>` replaces its worker
+  count with `n` (a positive integer up to the logical CPUs this process may use; fewer keep the
+  performance cores first, more add reserved performance cores before other CPUs, and the log
+  says the workers and CPUs). The pool measures each core itself, so the cost model follows the
+  count.
 - One worker per core: on the first thread of every performance core except those of the threads
   that drive the step (the conductor and one per device, which spin through a step), and on
   every efficiency core.

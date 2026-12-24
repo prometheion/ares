@@ -43,7 +43,9 @@
 
 use ares_cuda::FarExpert;
 
-use super::{ExpertStore, SlotDevice, Source, StoreError, WAITED_ON_ITS_WAY, Wanted, ram_source};
+use super::{
+    ExpertStore, SlotDevice, Source, StoreError, WAITED_ON_ITS_WAY, Wait, Wanted, ram_source,
+};
 
 /// What the store keeps of the experts the devices read where they lie in RAM.
 #[derive(Debug)]
@@ -293,7 +295,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         }
         if missing > 0 {
             let last = self.wants.last().map_or(WAITED_ON_ITS_WAY, |w| w.source.waited());
-            self.waits.push((layer, now, last));
+            self.waits.push(Wait { layer, since: now, last, split: None });
             self.poll()?;
         }
         Ok(missing)

@@ -19,7 +19,7 @@ use ares_cuda::ExpertShape;
 
 use super::super::cpu::{LayerJob, MAX_ROWS, act_bytes};
 use super::super::{
-    ExpertStore, SlotDevice, Source, StoreError, WAITED_ON_ITS_WAY, Wanted, classify_miss,
+    ExpertStore, SlotDevice, Source, StoreError, WAITED_ON_ITS_WAY, Wait, Wanted, classify_miss,
 };
 use super::{CostModel, Miss, Serve};
 
@@ -34,6 +34,8 @@ pub struct RowCpu {
     experts: Vec<u32>,
     held: Vec<u32>,
     since: Instant,
+    /// The split measurement this CPU side completes.
+    watch: Option<usize>,
 }
 
 impl RowCpu {
@@ -92,6 +94,40 @@ fn cpu_split(
     }
 }
 
+/// The split of a decode row's misses and the ends the model predicts for
+/// the CPU job and for the link's uploads (with `queued` uploads ahead).
+struct RowSplit {
+    take: Vec<bool>,
+    cpu_experts: usize,
+    link_experts: usize,
+    predicted_cpu: f64,
+    predicted_link: f64,
+    predicted_max: f64,
+}
+
+fn row_split(
+    serve: Serve,
+    model: &CostModel,
+    types: (GgmlType, GgmlType),
+    device: usize,
+    misses: &[Miss],
+    queued: usize,
+) -> RowSplit {
+    let take = cpu_split(serve, model, types, device, misses, queued);
+    let cpu_experts = take.iter().filter(|on_cpu| **on_cpu).count();
+    let link_experts = take.len() - cpu_experts;
+    let predicted_cpu = model.row_job_time(types, cpu_experts).unwrap_or(0.0);
+    let predicted_link = model.link_time(device, queued + link_experts).unwrap_or(0.0);
+    RowSplit {
+        take,
+        cpu_experts,
+        link_experts,
+        predicted_cpu,
+        predicted_link,
+        predicted_max: predicted_cpu.max(predicted_link),
+    }
+}
+
 impl<D: SlotDevice> ExpertStore<D> {
     /// Routes the distinct `picks` of one row of `layer`: records them for
     /// heat and tier protection, serves what VRAM lacks from the link or the
@@ -140,6 +176,9 @@ impl<D: SlotDevice> ExpertStore<D> {
         let mut residents = Vec::new();
         let mut candidates: Vec<(u32, Miss)> = Vec::new();
         let mut link: Vec<Wanted> = Vec::new();
+        // Link misses that will add an upload of their own to the queue: one
+        // already loading in VRAM is already counted in `queued_uploads`.
+        let mut link_uploads = 0usize;
         for &expert in picks {
             self.stats.picks += 1;
             if self.vram.sets[layer].contains(expert) {
@@ -147,6 +186,7 @@ impl<D: SlotDevice> ExpertStore<D> {
                 residents.push(expert);
                 continue;
             }
+            let uploading = self.vram.sets[layer].is_loading(expert);
             let source = {
                 let (vram, ram) = (&self.vram.sets[layer], &self.ram.sets[layer]);
                 classify_miss(vram, ram, &mut self.stats, expert, false).unwrap_or(Source::OnItsWay)
@@ -155,6 +195,9 @@ impl<D: SlotDevice> ExpertStore<D> {
                 let heat = self.heat.layer(layer)[expert as usize];
                 candidates.push((expert, Miss { pairs: 1, heat, cpu_only: false }));
             } else {
+                if !uploading {
+                    link_uploads += 1;
+                }
                 link.push(Wanted {
                     layer,
                     expert,
@@ -171,19 +214,16 @@ impl<D: SlotDevice> ExpertStore<D> {
             let misses: Vec<Miss> = candidates.iter().map(|(_, miss)| *miss).collect();
             let device = self.layers[layer].device;
             let h = self.hybrid.as_ref().expect("a CPU half");
-            let queued = h.queued_uploads[device] + link.len();
+            let queued = h.queued_uploads[device] + link_uploads;
             let types = (shape.gate_ty, shape.down_ty);
-            take = cpu_split(h.serve, &h.model, types, device, &misses, queued);
-            let cpu_count = take.iter().filter(|on_cpu| **on_cpu).count();
-            let link_count = take.len() - cpu_count;
-            let predicted_cpu = h.model.row_job_time(types, cpu_count).unwrap_or(0.0) * 1e3;
-            let predicted_link =
-                h.model.link_time(device, queued + link_count).unwrap_or(0.0) * 1e3;
+            let split = row_split(h.serve, &h.model, types, device, &misses, queued);
+            take = split.take;
             self.stats.split_layers += 1;
-            self.stats.split_cpu_experts += cpu_count as u64;
-            self.stats.split_link_experts += link_count as u64;
-            self.stats.split_pred_cpu_ms += predicted_cpu;
-            self.stats.split_pred_link_ms += predicted_link;
+            self.stats.split_cpu_experts += split.cpu_experts as u64;
+            self.stats.split_link_experts += split.link_experts as u64;
+            self.stats.split_pred_cpu_ms += split.predicted_cpu * 1e3;
+            self.stats.split_pred_link_ms += split.predicted_link * 1e3;
+            self.stats.split_pred_max_ms += split.predicted_max * 1e3;
         }
         let cpu_experts: Vec<u32> = candidates
             .iter()
@@ -248,6 +288,7 @@ impl<D: SlotDevice> ExpertStore<D> {
                     held: cpu_experts.clone(),
                     experts: cpu_experts,
                     since: now,
+                    watch: None,
                 });
             }
         }
@@ -278,15 +319,26 @@ impl<D: SlotDevice> ExpertStore<D> {
                 }
             }
         }
+        let split_watch = if candidates.is_empty() {
+            None
+        } else {
+            let watch = self.begin_split_watch(cpu.is_some());
+            if let Some(cpu) = cpu.as_mut() {
+                cpu.watch = watch;
+            }
+            watch
+        };
         let missing = link.len();
         if !link.is_empty() {
             let last = link.last().map_or(WAITED_ON_ITS_WAY, |w| w.source.waited());
             self.wants.extend(link);
-            self.waits.push((layer, now, last));
+            self.waits.push(Wait { layer, since: now, last, split: split_watch });
         }
         if let Err(error) = self.poll() {
             if let Some(cpu) = cpu {
                 self.abandon_row_cpu(cpu);
+            } else if let Some(watch) = split_watch {
+                self.discard_split_watch(watch);
             }
             return Err(error);
         }
@@ -301,6 +353,11 @@ impl<D: SlotDevice> ExpertStore<D> {
         let result = self.finish_row_cpu_inner(&cpu, out);
         for expert in cpu.held.drain(..) {
             self.ram.sets[cpu.layer].release(expert);
+        }
+        if result.is_err()
+            && let Some(watch) = cpu.watch.take()
+        {
+            self.discard_split_watch(watch);
         }
         result
     }
@@ -333,6 +390,9 @@ impl<D: SlotDevice> ExpertStore<D> {
             let ms = begun.saturating_duration_since(cpu.since).as_secs_f32() * 1e3;
             self.stats.cpu_start_ms.push(ms);
         }
+        let cpu_side_ms = ended
+            .map(|ended| ended.saturating_duration_since(cpu.since).as_secs_f64() * 1e3)
+            .unwrap_or(0.0);
         if let Some(ended) = ended {
             let ms = ended.saturating_duration_since(cpu.since).as_secs_f32() * 1e3;
             self.stats.cpu_done_ms.push(ms);
@@ -349,6 +409,9 @@ impl<D: SlotDevice> ExpertStore<D> {
             self.stats.cpu_busy_ms += job.busy().as_secs_f64() * 1e3;
         }
         self.stats.split_cpu_ms += measured_ms;
+        if let Some(watch) = cpu.watch {
+            self.split_cpu_done(watch, cpu_side_ms);
+        }
         self.stats.cpu_ms.push(cpu.since.elapsed().as_secs_f32() * 1e3);
         Ok(())
     }
@@ -367,6 +430,9 @@ impl<D: SlotDevice> ExpertStore<D> {
         }
         for expert in cpu.held.drain(..) {
             self.ram.sets[cpu.layer].release(expert);
+        }
+        if let Some(watch) = cpu.watch.take() {
+            self.discard_split_watch(watch);
         }
     }
 }
@@ -411,5 +477,44 @@ mod tests {
         );
         assert_eq!(cpu_split(Serve::Stream, &model, types, 0, &misses, 0), vec![false; 6]);
         assert_eq!(cpu_split(Serve::Cpu, &model, types, 0, &misses, 0), vec![true; 6]);
+    }
+
+    #[test]
+    fn the_row_split_predicts_the_later_half_and_the_link_queue() {
+        let types = (GgmlType::IQ1_S, GgmlType::IQ1_S);
+        let mut model = CostModel::new(1);
+        for pairs in [1, 2, 4, 8] {
+            model.record_job(types, pairs, Duration::from_micros(100 * pairs as u64));
+        }
+        model.record_upload(0, Duration::from_micros(150));
+        let misses = [Miss { pairs: 1, heat: 1.0, cpu_only: false }; 6];
+        let split = row_split(Serve::Measured, &model, types, 0, &misses, 0);
+        assert_eq!((split.cpu_experts, split.link_experts), (4, 2));
+        assert!((split.predicted_cpu - 400e-6).abs() < 1e-9);
+        assert!((split.predicted_link - 300e-6).abs() < 1e-9);
+        assert!((split.predicted_max - 400e-6).abs() < 1e-9);
+        // Four uploads already queued: the CPU takes all six and the model
+        // still counts the 600 us link queue beside its 600 us CPU job.
+        let split = row_split(Serve::Measured, &model, types, 0, &misses, 4);
+        assert_eq!((split.cpu_experts, split.link_experts), (6, 0));
+        assert!((split.predicted_cpu - 600e-6).abs() < 1e-9);
+        assert!((split.predicted_link - 600e-6).abs() < 1e-9);
+        assert!((split.predicted_max - 600e-6).abs() < 1e-9);
+        // One expert with two uploads ahead: the link queue ends at 450 us
+        // if it goes up and 300 us if it stays on the CPU (100 us).
+        let one = [Miss { pairs: 1, heat: 1.0, cpu_only: false }];
+        let split = row_split(Serve::Measured, &model, types, 0, &one, 2);
+        assert_eq!((split.cpu_experts, split.link_experts), (1, 0));
+        assert!((split.predicted_cpu - 100e-6).abs() < 1e-9);
+        assert!((split.predicted_link - 300e-6).abs() < 1e-9);
+        assert!((split.predicted_max - 300e-6).abs() < 1e-9);
+        // The forced modes keep their assignments and predictions.
+        let split = row_split(Serve::Cpu, &model, types, 0, &misses, 0);
+        assert_eq!((split.cpu_experts, split.link_experts), (6, 0));
+        assert!((split.predicted_link - 0.0).abs() < 1e-9);
+        let split = row_split(Serve::Stream, &model, types, 0, &misses, 0);
+        assert_eq!((split.cpu_experts, split.link_experts), (0, 6));
+        assert!((split.predicted_cpu - 0.0).abs() < 1e-9);
+        assert!((split.predicted_link - 900e-6).abs() < 1e-9);
     }
 }

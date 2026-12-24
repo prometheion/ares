@@ -162,6 +162,75 @@ impl Placement {
         free.sort_unstable();
         Self { free, ..Self::pinned(&cpus) }
     }
+
+    /// The placement [`Placement::for_machine`] gives, with exactly `workers`
+    /// workers: fewer keep the performance cores first, more add the
+    /// reserved performance cores, then the other CPUs the default leaves
+    /// free. It fails when `workers` is zero or beyond the logical CPUs this
+    /// process may run on.
+    pub fn for_machine_workers(
+        topology: &Topology,
+        reserved: usize,
+        workers: usize,
+    ) -> Result<Self, CpuError> {
+        if workers == 0 {
+            return Err(CpuError::Job("at least one worker is needed".into()));
+        }
+        let mut available: Vec<usize> = topology
+            .performance
+            .iter()
+            .chain(&topology.siblings)
+            .chain(&topology.efficiency)
+            .copied()
+            .collect();
+        available.sort_unstable();
+        if available.is_empty() {
+            return if workers == 1 {
+                Ok(Self::unpinned(1))
+            } else {
+                Err(CpuError::Job("the machine reported no logical CPUs".into()))
+            };
+        }
+        if workers > available.len() {
+            return Err(CpuError::Job(format!(
+                "{workers} workers for {} logical CPUs",
+                available.len()
+            )));
+        }
+        let base = Self::for_machine(topology, reserved);
+        let mut cpus = base.cpus;
+        if cpus.iter().all(Option::is_none) {
+            // The default leaves none pinned (a machine too small to spare a
+            // core) or none were allowed: let the scheduler place them.
+            return Ok(Self::unpinned(workers));
+        }
+        if cpus.len() > workers {
+            cpus.truncate(workers);
+        } else if cpus.len() < workers {
+            let rank = |cpu: usize| {
+                if topology.performance.contains(&cpu) {
+                    0
+                } else if topology.efficiency.contains(&cpu) {
+                    1
+                } else {
+                    2
+                }
+            };
+            let used: Vec<usize> = cpus.iter().flatten().copied().collect();
+            let mut extra: Vec<usize> =
+                base.free.iter().copied().filter(|cpu| !used.contains(cpu)).collect();
+            extra.sort_by_key(|cpu| (rank(*cpu), *cpu));
+            for cpu in extra {
+                if cpus.len() >= workers {
+                    break;
+                }
+                cpus.push(Some(cpu));
+            }
+        }
+        let used: Vec<usize> = cpus.iter().flatten().copied().collect();
+        let free: Vec<usize> = available.into_iter().filter(|cpu| !used.contains(cpu)).collect();
+        Ok(Self { cpus, free })
+    }
 }
 
 struct Shared {
@@ -428,5 +497,27 @@ mod tests {
         // Two cores and one of them reserved: nothing to bind.
         let small = Topology::from_lists(&[0, 1], &[], one);
         assert_eq!(Placement::for_machine(&small, 1), Placement::unpinned(1));
+    }
+
+    #[test]
+    fn an_explicit_worker_count_replaces_the_placement_count() {
+        let threads = |cpu: usize| vec![cpu % 8, cpu % 8 + 8];
+        let ryzen = Topology::from_lists(&(0..16).collect::<Vec<_>>(), &[], threads);
+        let default = Placement::for_machine(&ryzen, 1);
+        assert_eq!(default.cpus.len(), 7);
+        let seven = Placement::for_machine_workers(&ryzen, 1, 7).expect("seven workers");
+        assert_eq!(seven, default);
+        let six = Placement::for_machine_workers(&ryzen, 1, 6).expect("six workers");
+        let mut workers: Vec<usize> = six.cpus.iter().flatten().copied().collect();
+        workers.sort_unstable();
+        assert_eq!(workers, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(six.free.len(), 10);
+        let eight = Placement::for_machine_workers(&ryzen, 1, 8).expect("eight workers");
+        let mut workers: Vec<usize> = eight.cpus.iter().flatten().copied().collect();
+        workers.sort_unstable();
+        assert_eq!(workers, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(eight.free, vec![8, 9, 10, 11, 12, 13, 14, 15]);
+        assert!(Placement::for_machine_workers(&ryzen, 1, 0).is_err());
+        assert!(Placement::for_machine_workers(&ryzen, 1, 17).is_err());
     }
 }

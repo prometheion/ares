@@ -417,6 +417,15 @@ impl StorePlan {
     }
 }
 
+/// One layer of the running step that waits for misses: since when, what it
+/// waited for last, and its decode split watch when the split chose its misses.
+struct Wait {
+    layer: usize,
+    since: Instant,
+    last: usize,
+    split: Option<usize>,
+}
+
 /// Where a missing expert was when its layer's record arrived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
@@ -540,14 +549,21 @@ pub struct StoreStats {
     pub ram_miss_ms: Vec<f32>,
     /// Decode-row splits of RAM misses between CPU and link: layers with
     /// candidates, experts the model gave to each side, the milliseconds it
-    /// predicted for their CPU job and for the link's uploads (with those
-    /// already queued), and the measured time of the CPU jobs' last task.
+    /// predicted for their CPU job, the link's uploads (with those already
+    /// queued) and the later of the two, the measured time of the CPU jobs'
+    /// last task, and the measured times from the record's arrival to the
+    /// end of the CPU job and to the last link miss being usable in VRAM
+    /// (sums over the split layers, with the later of those two per layer).
     pub split_layers: u64,
     pub split_cpu_experts: u64,
     pub split_link_experts: u64,
     pub split_pred_cpu_ms: f64,
     pub split_pred_link_ms: f64,
+    pub split_pred_max_ms: f64,
     pub split_cpu_ms: f64,
+    pub split_cpu_queue_ms: f64,
+    pub split_link_queue_ms: f64,
+    pub split_max_ms: f64,
     /// Experts the CPU computed, the (expert, row) pairs that was, and the
     /// jobs it was done in.
     pub cpu_experts: u64,
@@ -702,9 +718,9 @@ pub struct ExpertStore<D: SlotDevice> {
     /// each in the order of its stream.
     device_ops: Vec<[VecDeque<(u64, DeviceOp)>; 2]>,
     wants: Vec<Wanted>,
-    /// Layers of the running step that miss something, since when, and what they waited
-    /// for last (an index of [`WAITED_FOR`]).
-    waits: Vec<(usize, Instant, usize)>,
+    /// Layers of the running step that miss something, since when, what they waited
+    /// for last (an index of [`WAITED_FOR`]) and, for a decode row's split, its watch.
+    waits: Vec<Wait>,
     hybrid: Option<hybrid::Hybrid>,
     /// The experts the devices read where they lie in RAM (`far.rs`).
     far: far::Far,
@@ -1428,7 +1444,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         }
         if missing > 0 {
             let last = self.wants.last().map_or(WAITED_ON_ITS_WAY, |w| w.source.waited());
-            self.waits.push((layer, now, last));
+            self.waits.push(Wait { layer, since: now, last, split: None });
             self.poll()?;
         }
         Ok(missing)
@@ -1649,8 +1665,8 @@ impl<D: SlotDevice> ExpertStore<D> {
                     if want.source == Source::Disk {
                         self.stats.disk_miss_ms.push(ms);
                     }
-                    if let Some(wait) = self.waits.iter_mut().find(|w| w.0 == layer) {
-                        wait.2 = want.source.waited();
+                    if let Some(wait) = self.waits.iter_mut().find(|w| w.layer == layer) {
+                        wait.last = want.source.waited();
                     }
                     self.stats.far_reads += 1;
                     self.wants.swap_remove(at);
@@ -1682,8 +1698,8 @@ impl<D: SlotDevice> ExpertStore<D> {
             if self.vram.sets[layer].contains(expert) {
                 let ms = want.since.elapsed().as_secs_f32() * 1e3;
                 self.stats.miss_ms.push(ms);
-                if let Some(wait) = self.waits.iter_mut().find(|w| w.0 == layer) {
-                    wait.2 = want.source.waited();
+                if let Some(wait) = self.waits.iter_mut().find(|w| w.layer == layer) {
+                    wait.last = want.source.waited();
                 }
                 match want.source {
                     Source::Disk => self.stats.disk_miss_ms.push(ms),
@@ -1730,7 +1746,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         // Layers that have everything they missed.
         let mut at = 0;
         while at < self.waits.len() {
-            let (layer, since, last) = self.waits[at];
+            let Wait { layer, since, last, split } = self.waits[at];
             if self.wants.iter().any(|w| w.layer == layer) || self.cpu_is_open(layer) {
                 at += 1;
             } else {
@@ -1739,6 +1755,9 @@ impl<D: SlotDevice> ExpertStore<D> {
                 self.stats.wait_last_ms[last] += ms;
                 self.stats.waits_last[last] += 1;
                 self.waits.swap_remove(at);
+                if let Some(watch) = split {
+                    self.split_link_done(watch, ms);
+                }
             }
         }
         Ok(())

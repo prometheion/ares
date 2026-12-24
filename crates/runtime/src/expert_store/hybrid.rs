@@ -45,7 +45,7 @@ use super::cpu::{CpuExpert, CpuPool, LayerJob, MAX_ROWS, act_bytes};
 use super::mean::Mean;
 use super::{
     DeviceOp, ExpertStore, Phase, READ_MS_GUESS, SlotDevice, Source, StoreError, WAITED_CPU,
-    WAITED_FILE, Wanted, classify_miss,
+    WAITED_FILE, Wait, Wanted, classify_miss,
 };
 
 mod decode;
@@ -297,7 +297,7 @@ impl CostModel {
         }
         let end = |on_cpu: &[bool], uploads: usize| -> f64 {
             let cpu = cpu_time(pairs(on_cpu)).unwrap_or(0.0);
-            let link = if uploads == 0 { 0.0 } else { (queued + uploads) as f64 * upload };
+            let link = (queued + uploads) as f64 * upload;
             cpu.max(link)
         };
         let mut best = (end(&on_cpu, 0), 0);
@@ -385,6 +385,18 @@ pub(super) struct Hybrid {
     demand_uploads: Vec<Mean>,
     /// Sums of the open layer being delivered, kept to reuse the memory.
     sums: Vec<f32>,
+    /// Decode-row splits waiting for their CPU or link side: the watch slots
+    /// and those free to use again.
+    split_watches: Vec<Option<SplitWatch>>,
+    split_free: Vec<usize>,
+}
+
+/// What a decode row's split still waits to measure: its link half's time
+/// from the record's arrival, and whether a CPU job will report its half.
+#[derive(Debug)]
+struct SplitWatch {
+    link_ms: Option<f64>,
+    cpu_expected: bool,
 }
 
 impl<D: SlotDevice> ExpertStore<D> {
@@ -429,6 +441,8 @@ impl<D: SlotDevice> ExpertStore<D> {
             step_uploads: vec![0; self.devices.len()],
             demand_uploads: vec![Mean::default(); self.devices.len()],
             sums: Vec::new(),
+            split_watches: Vec::new(),
+            split_free: Vec::new(),
         });
         Ok(())
     }
@@ -746,7 +760,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         } else {
             self.wants.last().filter(|w| w.layer == layer).map_or(WAITED_CPU, |w| w.source.waited())
         };
-        self.waits.push((layer, now, last));
+        self.waits.push(Wait { layer, since: now, last, split: None });
         if !claimed.is_empty() {
             self.devices[device].claim(layer, token, &claimed)?;
             let mut claims = Claims {
@@ -870,8 +884,8 @@ impl<D: SlotDevice> ExpertStore<D> {
             }
             let device = self.layers[claims.layer].device;
             self.devices[device].deliver(claims.layer, claims.token, &sums)?;
-            if let Some(wait) = self.waits.iter_mut().find(|w| w.0 == claims.layer) {
-                wait.2 = if claims.read { WAITED_FILE } else { WAITED_CPU };
+            if let Some(wait) = self.waits.iter_mut().find(|w| w.layer == claims.layer) {
+                wait.last = if claims.read { WAITED_FILE } else { WAITED_CPU };
             }
             hybrid.sums = sums;
             for expert in claims.held.iter().flatten() {
@@ -1263,6 +1277,61 @@ fn heat_of(order: u32) -> f32 {
     f32::from_bits((bits ^ (((bits >> 31) as u32) >> 1) as i32) as u32)
 }
 
+impl<D: SlotDevice> ExpertStore<D> {
+    /// A decode-row split's watch: `cpu_expected` says a CPU job will report
+    /// its half, otherwise the link half completes the watch.
+    pub(super) fn begin_split_watch(&mut self, cpu_expected: bool) -> Option<usize> {
+        let hybrid = self.hybrid.as_mut()?;
+        let watch = SplitWatch { link_ms: None, cpu_expected };
+        if let Some(at) = hybrid.split_free.pop() {
+            hybrid.split_watches[at] = Some(watch);
+            Some(at)
+        } else {
+            hybrid.split_watches.push(Some(watch));
+            Some(hybrid.split_watches.len() - 1)
+        }
+    }
+
+    /// The link half of a decode-row split, in milliseconds from the record's
+    /// arrival to its last link miss being usable in VRAM.
+    pub(super) fn split_link_done(&mut self, watch: usize, link_ms: f64) {
+        let Some(hybrid) = self.hybrid.as_mut() else { return };
+        let Some(slot) = hybrid.split_watches.get_mut(watch) else { return };
+        let Some(entry) = slot.as_mut() else { return };
+        entry.link_ms = Some(link_ms);
+        if entry.cpu_expected {
+            return;
+        }
+        hybrid.split_watches[watch] = None;
+        hybrid.split_free.push(watch);
+        self.stats.split_link_queue_ms += link_ms;
+        self.stats.split_max_ms += link_ms;
+    }
+
+    /// The CPU half of a decode-row split, in milliseconds from the record's
+    /// arrival to the end of its last CPU job, completes the watch.
+    pub(super) fn split_cpu_done(&mut self, watch: usize, cpu_ms: f64) {
+        let Some(hybrid) = self.hybrid.as_mut() else { return };
+        let Some(slot) = hybrid.split_watches.get_mut(watch) else { return };
+        let Some(entry) = slot.take() else { return };
+        hybrid.split_free.push(watch);
+        let link_ms = entry.link_ms.unwrap_or(0.0);
+        self.stats.split_cpu_queue_ms += cpu_ms;
+        self.stats.split_link_queue_ms += link_ms;
+        self.stats.split_max_ms += cpu_ms.max(link_ms);
+    }
+
+    /// Drops a decode-row split's watch without recording a half (the row
+    /// failed before it finished).
+    pub(super) fn discard_split_watch(&mut self, watch: usize) {
+        let Some(hybrid) = self.hybrid.as_mut() else { return };
+        let Some(slot) = hybrid.split_watches.get_mut(watch) else { return };
+        if slot.take().is_some() {
+            hybrid.split_free.push(watch);
+        }
+    }
+}
+
 impl Hybrid {
     /// The promotions that may be on the link of `device` at once: as many
     /// uploads as the link does in the time of a step beside the uploads a
@@ -1472,6 +1541,50 @@ mod tests {
         // The expert with the most rows goes up first.
         let mixed = [miss(1, 9.0), miss(4, 1.0), miss(1, 1.0)];
         assert_eq!(m.split(FAST, 0, &mixed, 0), vec![true, false, true]);
+    }
+
+    #[test]
+    fn the_split_leaves_on_ties_and_fills_the_later_half() {
+        // Equal times: keeping the expert on the CPU ends at the same time
+        // and leaves the link free.
+        let m = model(100e-6, 100e-6);
+        assert_eq!(m.split(FAST, 0, &[miss(1, 1.0)], 0), vec![true]);
+        assert_eq!(m.split_row(FAST, 0, &[miss(1, 1.0)], 0), vec![true]);
+        // The objective is the worst of the two queues, not one expert's
+        // comparison: with 150 us uploads and 100 us CPU per pair, six
+        // experts all on the CPU end at 600 us, all on the link at 900 us,
+        // and the split of four CPU and two link at 400 us.
+        let m = model(100e-6, 150e-6);
+        let six = [miss(1, 1.0); 6];
+        let take = m.split_row(FAST, 0, &six, 0);
+        assert_eq!(take.iter().filter(|c| **c).count(), 4);
+        assert_eq!(take.iter().filter(|c| !**c).count(), 2);
+    }
+
+    #[test]
+    fn forced_cpu_misses_count_against_the_link_split() {
+        let m = model(100e-6, 150e-6);
+        let forced = [Miss { pairs: 3, heat: 0.0, cpu_only: true }, miss(1, 2.0), miss(1, 1.0)];
+        // The forced three pairs cost 300 us on the CPU whatever the split.
+        // A fourth pair on the CPU is 400 us; sending both normal misses to
+        // the link ends its two uploads at 300 us, so both go up.
+        let take = m.split(FAST, 0, &forced, 0);
+        assert_eq!(take, vec![true, false, false]);
+        // Two uploads ahead delay the link to 450 us with one of the two on
+        // it, against 500 us for all on the CPU and 600 us for both up.
+        let take = m.split(FAST, 0, &forced, 2);
+        assert_eq!(take, vec![true, false, true]);
+    }
+
+    #[test]
+    fn a_split_never_goes_negative_or_panics_on_empty_misses() {
+        let m = model(100e-6, 150e-6);
+        assert!(m.split(FAST, 0, &[], 0).is_empty());
+        assert!(m.split_row(FAST, 0, &[], 4).is_empty());
+        let only_forced = [Miss { pairs: 1, heat: 1.0, cpu_only: true }];
+        assert_eq!(m.split_row(FAST, 0, &only_forced, 3), vec![true]);
+        assert_eq!(m.row_job_time(FAST, 0), Some(0.0));
+        assert_eq!(m.link_time(0, 0), Some(0.0));
     }
 
     #[test]
