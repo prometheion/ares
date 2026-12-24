@@ -120,6 +120,9 @@
 
 #include "common.cuh"
 #include "mmvq.cuh"
+#if ARES_HIP
+#include "hip/mm_wave.cuh"
+#endif
 
 // What an item decodes to.
 struct AresMmDec {
@@ -298,6 +301,9 @@ static __device__ __forceinline__ void ares_flush_f16(float (&c)[4], const uint3
 // 16-byte granule of the data's last byte.
 template <int N, bool PIECES = false>
 static __device__ __forceinline__ void ares_ld_words_a2(const uint8_t* p, uint32_t (&out)[N]) {
+#if ARES_HIP
+    ares_wave_ld_words_a2(p, out);  // a load may start at any byte there
+#else
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
     if constexpr (!PIECES) {
         const uint32_t* base = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
@@ -347,6 +353,7 @@ static __device__ __forceinline__ void ares_ld_words_a2(const uint8_t* p, uint32
             out[i] = __funnelshift_r(v[i], v[i + 1], shift);
         }
     }
+#endif
 }
 
 // Whether a type can read its 2-byte aligned words as 16-byte pieces
@@ -502,7 +509,9 @@ static __device__ __forceinline__ void ares_mm_i8(
 
     const uint32_t tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const uint32_t wm = warp / WN, wn = warp % WN;
+#if !ARES_HIP
     const uint32_t g = lane >> 2, t = lane & 3;
+#endif
     uint32_t wt, bt;
     ares_mm_tile((n_out + I - 1) / I, (n_batch + J - 1) / J, group, wt, bt);
     const uint32_t row0 = wt * I, col0 = bt * J;
@@ -518,6 +527,11 @@ static __device__ __forceinline__ void ares_mm_i8(
         __syncthreads();
     }
 
+#if ARES_HIP
+    // AMD: the sums stay in the order of its products (hip/products.cuh), 16 activation rows each.
+    AresWaveSums acc[MT][NTL / 2];
+    ares_mm_wave_zero(acc);
+#else
     float acc[MT][NTL][4];
 #pragma unroll
     for (int i = 0; i < MT; i++) {
@@ -529,6 +543,7 @@ static __device__ __forceinline__ void ares_mm_i8(
             }
         }
     }
+#endif
 
     typename T::Raw raw[AITEMS];
 
@@ -633,6 +648,43 @@ static __device__ __forceinline__ void ares_mm_i8(
     };
     // The activations of step `step`: KC bytes per row in pieces of 16, and the
     // (d, s) pairs of the row.
+#if ARES_HIP
+    // AMD has no copy that runs beside the products: the pieces are asked for in registers at the
+    // start of a step and stored after its products, when they are there.
+    uint4 b_held[BI];
+    float2 s_held[SI];
+    auto fetch_acts = [&](uint32_t step) {
+#pragma unroll
+        for (int u = 0; u < BI; u++) {
+            const bool on = tid + u * NT < J * PB && (whole || KC * step + b_k[u] < n_in);
+            b_held[u] = on ? *reinterpret_cast<const uint4*>(b_src[u] + KC * step) : make_uint4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int u = 0; u < SI; u++) {
+            const bool on = tid + u * NT < J * SUBS && (whole || KC * step + s_sub[u] < n_in);
+            s_held[u] = on ? s_src[u][SUBS * step] : make_float2(0.0f, 0.0f);
+        }
+    };
+    auto store_acts = [&](int stage) {
+#pragma unroll
+        for (int u = 0; u < BI; u++) {
+            if (tid + u * NT < J * PB) {
+                *reinterpret_cast<uint4*>(b_s(stage) + b_dst[u]) = b_held[u];
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < SI; u++) {
+            if (tid + u * NT < J * SUBS) {
+                b_sc(stage)[s_dst[u]] = s_held[u];
+            }
+        }
+    };
+
+    fetch_acts(0);
+    load_weights(0, raw);
+    store_acts(0);
+    store_weights(0, 0, raw);
+#else
     auto load_acts = [&](uint32_t step, int stage) {
 #pragma unroll
         for (int u = 0; u < BI; u++) {
@@ -654,9 +706,23 @@ static __device__ __forceinline__ void ares_mm_i8(
     ares_cp_commit();
     load_weights(0, raw);
     store_weights(0, 0, raw);
+#endif
 
     for (uint32_t step = 0; step < n_steps; step++) {
         const int stage = step & 1;
+#if ARES_HIP
+        __syncthreads();
+        if (step + 1 < n_steps) {
+            fetch_acts(step + 1);
+            load_weights(step + 1, raw);
+        }
+        ares_mm_wave_step_i8<T, I, J, PITCH, SUBS, MAGIC>(
+            acc, ares_hip_lds(a_s(stage)), ares_hip_lds(b_s(stage)), ares_hip_lds(a_sc(stage)), ares_hip_lds(b_sc(stage)),
+            wm * TM, wn * TN, lane);
+        if (step + 1 < n_steps) {
+            store_acts(stage ^ 1);
+        }
+#else
         ares_cp_wait_all();
         __syncthreads();
         if (step + 1 < n_steps) {
@@ -751,11 +817,15 @@ static __device__ __forceinline__ void ares_mm_i8(
                 }
             }
         }
+#endif
         if (step + 1 < n_steps) {
             store_weights(step + 1, stage ^ 1, raw);
         }
     }
 
+#if ARES_HIP
+    ares_mm_wave_store(acc, y, row0 + wm * TM, col0 + wn * TN, n_out, n_batch, nullptr, lane);
+#else
 #pragma unroll
     for (int mi = 0; mi < MT; mi++) {
 #pragma unroll
@@ -770,6 +840,7 @@ static __device__ __forceinline__ void ares_mm_i8(
             }
         }
     }
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -906,7 +977,9 @@ static __device__ __forceinline__ void ares_mm_f16(
 
     const uint32_t tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const uint32_t wm = warp / WN, wn = warp % WN;
+#if !ARES_HIP
     const uint32_t g = lane >> 2, t = lane & 3;
+#endif
     uint32_t wt, bt;
     ares_mm_tile((n_out + I - 1) / I, (n_batch + J - 1) / J, group, wt, bt);
     const uint32_t row0 = wt * I, col0 = bt * J;
@@ -919,6 +992,11 @@ static __device__ __forceinline__ void ares_mm_f16(
         __syncthreads();
     }
 
+#if ARES_HIP
+    // AMD: the sums stay in the order of its products (hip/products.cuh), 16 activation rows each.
+    AresWaveSums acc[MT][NTL / 2];
+    ares_mm_wave_zero(acc);
+#else
     float acc[MT][NTL][4];
 #pragma unroll
     for (int i = 0; i < MT; i++) {
@@ -930,7 +1008,10 @@ static __device__ __forceinline__ void ares_mm_f16(
             }
         }
     }
+#endif
+#if !ARES_HIP
     uint32_t hacc[MT][NTL][2];
+#endif
 
     typename T::Raw raw[AUNITS];
 
@@ -1010,6 +1091,25 @@ static __device__ __forceinline__ void ares_mm_f16(
         }
     };
     // KC f16 values per row in pieces of 16 bytes.
+#if ARES_HIP
+    // In registers from the start of a step to the middle of it: see ares_mm_i8.
+    uint4 b_held[BI];
+    auto fetch_acts = [&](uint32_t step) {
+#pragma unroll
+        for (int u = 0; u < BI; u++) {
+            const bool on = tid + u * NT < J * PB && (whole || KC * step + b_k[u] < n_in);
+            b_held[u] = on ? *reinterpret_cast<const uint4*>(b_src[u] + KC * step) : make_uint4(0, 0, 0, 0);
+        }
+    };
+    auto store_acts = [&](int stage) {
+#pragma unroll
+        for (int u = 0; u < BI; u++) {
+            if (tid + u * NT < J * PB) {
+                *reinterpret_cast<uint4*>(b_s(stage) + b_dst[u]) = b_held[u];
+            }
+        }
+    };
+#else
     auto load_acts = [&](uint32_t step, int stage) {
 #pragma unroll
         for (int u = 0; u < BI; u++) {
@@ -1019,13 +1119,19 @@ static __device__ __forceinline__ void ares_mm_f16(
             }
         }
     };
+#endif
 
     // The raw bytes of the weights are loaded two steps ahead of their use: those of
     // step + 2 are asked for at the start of step, those of step + 1 (asked for one
     // step ago) are decoded in the middle of it into the tile of the next step.
     typename T::Raw raw_b[AUNITS];
+#if ARES_HIP
+    fetch_acts(0);
+    store_acts(0);
+#else
     load_acts(0, 0);
     ares_cp_commit();
+#endif
     load_weights(0, raw);
     store_weights(0, 0, raw);
     if (n_steps > 1) {
@@ -1036,7 +1142,11 @@ static __device__ __forceinline__ void ares_mm_f16(
         ares_cp_wait_all();
         __syncthreads();
         if (step + 1 < n_steps) {
+#if ARES_HIP
+            fetch_acts(step + 1);
+#else
             load_acts(step + 1, stage ^ 1);
+#endif
         }
         if (step + 2 < n_steps) {
             load_weights(step + 2, ld);
@@ -1047,6 +1157,13 @@ static __device__ __forceinline__ void ares_mm_f16(
         const uint8_t* const b_base = b_s(stage);
 #pragma unroll
         for (int kk = 0; kk < KC / 16; kk++) {
+#if ARES_HIP
+            // f32 sums whatever FLUSH says: AMD's cards run them at the rate of f16 sums.
+            ares_mm_wave_slab_f16<PITCH>(acc, ares_hip_lds(a_base) + kk * 32, ares_hip_lds(b_base) + kk * 32, wm * TM, wn * TN, lane);
+            if (kk == ARES_MM_DECODE_AT && step + 1 < n_steps) {
+                store_acts(stage ^ 1);
+            }
+#else
             uint32_t a[MT][4];
 #pragma unroll
             for (int mi = 0; mi < MT; mi++) {
@@ -1080,6 +1197,7 @@ static __device__ __forceinline__ void ares_mm_f16(
                     }
                 }
             }
+#endif
             if (kk == ARES_MM_DECODE_AT && step + 1 < n_steps) {
                 store_weights(step + 1, stage ^ 1, rd);
             }
@@ -1095,6 +1213,9 @@ static __device__ __forceinline__ void ares_mm_f16(
     // The rows were divided by their scale (ares_convert_f16): put it back.
     const float* const row_scale =
         reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(ax) + ares_act_ds_offset(static_cast<size_t>(n_batch) * ares_act_f16_pitch(n_in) * 2));
+#if ARES_HIP
+    ares_mm_wave_store(acc, y, row0 + wm * TM, col0 + wn * TN, n_out, n_batch, row_scale, lane);
+#else
 #pragma unroll
     for (int ni = 0; ni < NTL; ni++) {
         const uint32_t c0 = col0 + wn * TN + ni * 8 + 2 * t;
@@ -1112,6 +1233,7 @@ static __device__ __forceinline__ void ares_mm_f16(
             }
         }
     }
+#endif
 }
 
 // One kernel of a type and a shape. `THREADS` and `BLOCKS` (blocks per SM) go

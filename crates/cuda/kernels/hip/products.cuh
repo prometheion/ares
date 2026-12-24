@@ -161,12 +161,30 @@ static __device__ __forceinline__ V ares_wave_operand(const F& f) {
     return v;
 }
 #else
+// On RDNA 2 the instruction takes lane E of the group itself; clang folds no dpp8 into another
+// instruction (as of 23), and 64 registers of moved values a tile do not fit beside the sums.
+#if ARES_GFX == 10
+#define ARES_WAVE_DOT_E(E, name, sum, a, b)                                                              \
+    if constexpr (E == 0) asm(name " %0, %1, %2 dpp8:[0,0,0,0,0,0,0,0]" : "+v"(sum) : "v"(a), "v"(b));   \
+    if constexpr (E == 1) asm(name " %0, %1, %2 dpp8:[1,1,1,1,1,1,1,1]" : "+v"(sum) : "v"(a), "v"(b));   \
+    if constexpr (E == 2) asm(name " %0, %1, %2 dpp8:[2,2,2,2,2,2,2,2]" : "+v"(sum) : "v"(a), "v"(b));   \
+    if constexpr (E == 3) asm(name " %0, %1, %2 dpp8:[3,3,3,3,3,3,3,3]" : "+v"(sum) : "v"(a), "v"(b));   \
+    if constexpr (E == 4) asm(name " %0, %1, %2 dpp8:[4,4,4,4,4,4,4,4]" : "+v"(sum) : "v"(a), "v"(b));   \
+    if constexpr (E == 5) asm(name " %0, %1, %2 dpp8:[5,5,5,5,5,5,5,5]" : "+v"(sum) : "v"(a), "v"(b));   \
+    if constexpr (E == 6) asm(name " %0, %1, %2 dpp8:[6,6,6,6,6,6,6,6]" : "+v"(sum) : "v"(a), "v"(b));   \
+    if constexpr (E == 7) asm(name " %0, %1, %2 dpp8:[7,7,7,7,7,7,7,7]" : "+v"(sum) : "v"(a), "v"(b))
+#endif
+
 template <int E>
 static __device__ __forceinline__ float ares_wave_dot_f16(float sum, const AresWaveF16& rows, const AresWaveF16& cols) {
 #pragma unroll
     for (int i = 0; i < 8; i++) {
+#if ARES_GFX == 10
+        ARES_WAVE_DOT_E(E, "v_dot2c_f32_f16_dpp", sum, rows.w[i], cols.w[i]);
+#else
         sum = __builtin_amdgcn_fdot2(__builtin_bit_cast(ares_hip_h2, ares_wave_from8<E>(rows.w[i])),
                                      __builtin_bit_cast(ares_hip_h2, cols.w[i]), sum, false);
+#endif
     }
     return sum;
 }
@@ -174,7 +192,11 @@ template <int E>
 static __device__ __forceinline__ int ares_wave_dot_i8(int sum, const AresWaveI8& rows, const AresWaveI8& cols) {
 #pragma unroll
     for (int i = 0; i < 4; i++) {
+#if ARES_GFX == 10
+        ARES_WAVE_DOT_E(E, "v_dot4c_i32_i8_dpp", sum, rows.w[i], cols.w[i]);
+#else
         sum = ares_hip_dp4a(ares_wave_from8<E>(rows.w[i]), cols.w[i], sum);
+#endif
     }
     return sum;
 }
