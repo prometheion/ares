@@ -31,6 +31,8 @@
 #define ARES_HIP 0
 #define ARES_HIP_INLINE
 #define ARES_WARP_UNIFORM(v) v
+#define ARES_HIP_ORDER(v)
+#define ARES_HIP_THREADS(n)
 #endif
 
 #if ARES_HIP

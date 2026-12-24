@@ -653,9 +653,11 @@ const DELTA_CHUNK_PREPARE_THREADS: u32 = 128;
 pub const DELTA_CHUNK_MIN_ROWS: u32 = 64;
 
 /// Dynamic shared memory of a chunked delta-rule block: the ring of `ARES_DELTA_CHUNK_STAGES`
-/// (2) packets of q and k (8192 bytes each) and two barriers a stage.
-const fn delta_chunk_ring_bytes(_stripe: u32) -> u32 {
-    2 * 8192 + 2 * 2 * 8
+/// (2) packets of q and k (8192 bytes each) and two barriers a stage. On an AMD card (`amd`) two
+/// stages of a packet, k a second time across and the control (`AresDeltaStage` in
+/// `kernels/hip/delta_chunk_tiles.cuh`).
+const fn delta_chunk_ring_bytes(amd: bool) -> u32 {
+    if amd { 2 * (8192 + 4096 + 2176) } else { 2 * 8192 + 2 * 2 * 8 }
 }
 
 /// Threads of a chunked delta-rule block of stripe width `stripe`: a warp per 8 value columns
@@ -780,7 +782,8 @@ impl LayerKernels {
         };
         let mut delta = delta;
         for (i, stripe) in DELTA_CHUNK_STRIPES.into_iter().enumerate() {
-            let (threads, ring) = (delta_chunk_threads(stripe), delta_chunk_ring_bytes(stripe));
+            let threads = delta_chunk_threads(stripe);
+            let ring = delta_chunk_ring_bytes(device.info().gfx.is_some());
             let mut resident = u32::MAX;
             for function in [&delta.chunk_f32[i], &delta.chunk_f16[i]] {
                 function.allow_dynamic_shared(ring)?;
@@ -1377,7 +1380,7 @@ impl LayerKernels {
                             stream,
                             [blocks, dims.n_segs, 1],
                             [delta_chunk_threads(stripe), 1, 1],
-                            delta_chunk_ring_bytes(stripe),
+                            delta_chunk_ring_bytes(self.device.info().gfx.is_some()),
                             args,
                         )?;
                     }

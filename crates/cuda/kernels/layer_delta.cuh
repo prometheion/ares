@@ -183,7 +183,7 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
             }
             __syncthreads();
             for (uint32_t t = 0; t < tc; t++) {
-                const uint32_t restore = tree_restore[t];
+                const uint32_t restore = ARES_WARP_UNIFORM(tree_restore[t]);
                 if (restore > 0) {
                     ST* save = tree_state_at(restore - 1);
 #pragma unroll
@@ -201,6 +201,8 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
                     sk1 = fmaf(s[j].y, k4.y, sk1);
                     sk0 = fmaf(s[j].z, k4.z, sk0);
                     sk1 = fmaf(s[j].w, k4.w, sk1);
+                    ARES_HIP_ORDER(sk0)
+                    ARES_HIP_ORDER(sk1)
                 }
                 float sk = sk0 + sk1;
 #pragma unroll
@@ -222,6 +224,8 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
                     o1 = fmaf(s[j].y, q4.y, o1);
                     o0 = fmaf(s[j].z, q4.z, o0);
                     o1 = fmaf(s[j].w, q4.w, o1);
+                    ARES_HIP_ORDER(o0)
+                    ARES_HIP_ORDER(o1)
                 }
                 float o = o0 + o1;
 #pragma unroll
@@ -235,12 +239,13 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
                 for (int j = 0; j < PER_LANE; j++) {
                     s[j] = ares_delta_held(row_state, s[j]);
                 }
-                const uint32_t save_slot = tree_save[t];
+                const uint32_t save_slot = ARES_WARP_UNIFORM(tree_save[t]);
                 if (save_slot > 0) {
                     ST* save = tree_state_at(save_slot - 1);
 #pragma unroll
                     for (int j = 0; j < PER_LANE; j++) {
                         ares_delta_store4(save + 4 * (sub + LPR * j), s[j]);
+                        ARES_HIP_ORDER(s[j].w)
                     }
                 }
             }
@@ -295,6 +300,8 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
                 sk1 = fmaf(s[j].y, k4.y, sk1);
                 sk0 = fmaf(s[j].z, k4.z, sk0);
                 sk1 = fmaf(s[j].w, k4.w, sk1);
+                ARES_HIP_ORDER(sk0)
+                ARES_HIP_ORDER(sk1)
             }
             float sk = sk0 + sk1;
 #pragma unroll
@@ -317,6 +324,8 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
                     o1 = fmaf(s[j].y, q4.y, o1);
                     o0 = fmaf(s[j].z, q4.z, o0);
                     o1 = fmaf(s[j].w, q4.w, o1);
+                    ARES_HIP_ORDER(o0)
+                    ARES_HIP_ORDER(o1)
                 }
                 float o = o0 + o1;
 #pragma unroll
@@ -364,7 +373,7 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
 // kernel runs the segments that are chains; the tree window kernel runs those and the
 // segments of draft trees, and is launched only for a step that has one.
 #define ARES_DELTA_KERNELS(SUFFIX, DK, LPR, RB, TC)                                                            \
-    ARES_KERNEL ares_delta_window_f32_##SUFFIX(const AresStep* step, const float* q, const float* kv,        \
+    ARES_KERNEL ARES_HIP_THREADS((RB) * (LPR)) ares_delta_window_f32_##SUFFIX(const AresStep* step, const float* q, const float* kv,        \
                                                const float* alpha, const float* beta_in, const float* dt_bias, \
                                                const float* ssm_a, float* state, uint64_t slot_stride,       \
                                                float* out, uint32_t n_k_heads, uint32_t n_v_heads,             \
@@ -373,7 +382,7 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
                                                              state, slot_stride, out, n_k_heads, n_v_heads,  \
                                                              chunk_min, nullptr, 0);                         \
     }                                                                                                        \
-    ARES_KERNEL ares_delta_window_f16_##SUFFIX(const AresStep* step, const float* q, const float* kv,        \
+    ARES_KERNEL ARES_HIP_THREADS((RB) * (LPR)) ares_delta_window_f16_##SUFFIX(const AresStep* step, const float* q, const float* kv,        \
                                                const float* alpha, const float* beta_in, const float* dt_bias, \
                                                const float* ssm_a, __half* state, uint64_t slot_stride,      \
                                                float* out, uint32_t n_k_heads, uint32_t n_v_heads,             \
@@ -382,7 +391,7 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
                                                               state, slot_stride, out, n_k_heads, n_v_heads, \
                                                               chunk_min, nullptr, 0);                        \
     }                                                                                                        \
-    ARES_KERNEL ares_delta_tree_f32_##SUFFIX(const AresStep* step, const float* q, const float* kv,          \
+    ARES_KERNEL ARES_HIP_THREADS((RB) * (LPR)) ares_delta_tree_f32_##SUFFIX(const AresStep* step, const float* q, const float* kv,          \
                                              const float* alpha, const float* beta_in, const float* dt_bias, \
                                              const float* ssm_a, float* state, uint64_t slot_stride,         \
                                              float* out, uint32_t n_k_heads, uint32_t n_v_heads,             \
@@ -392,7 +401,7 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
                                                             state, slot_stride, out, n_k_heads, n_v_heads,   \
                                                             chunk_min, tree_scratch, tree_branch_stride);    \
     }                                                                                                        \
-    ARES_KERNEL ares_delta_tree_f16_##SUFFIX(const AresStep* step, const float* q, const float* kv,          \
+    ARES_KERNEL ARES_HIP_THREADS((RB) * (LPR)) ares_delta_tree_f16_##SUFFIX(const AresStep* step, const float* q, const float* kv,          \
                                              const float* alpha, const float* beta_in, const float* dt_bias, \
                                              const float* ssm_a, __half* state, uint64_t slot_stride,        \
                                              float* out, uint32_t n_k_heads, uint32_t n_v_heads,             \
@@ -402,7 +411,7 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
                                                              state, slot_stride, out, n_k_heads, n_v_heads,  \
                                                              chunk_min, tree_scratch, tree_branch_stride);   \
     }                                                                                                        \
-    ARES_KERNEL ares_delta_commit_f32_##SUFFIX(const AresStep* step, const float* kv, const float* alpha,    \
+    ARES_KERNEL ARES_HIP_THREADS((RB) * (LPR)) ares_delta_commit_f32_##SUFFIX(const AresStep* step, const float* kv, const float* alpha,    \
                                                const float* beta_in, const float* dt_bias,                   \
                                                const float* ssm_a, float* state, uint64_t slot_stride,       \
                                                uint32_t n_k_heads, uint32_t n_v_heads) {                      \
@@ -410,7 +419,7 @@ static __device__ __forceinline__ void ares_delta_body(const AresStep* step, con
                                                               ssm_a, state, slot_stride, nullptr, n_k_heads, \
                                                               n_v_heads, 0xffffffffu, nullptr, 0);           \
     }                                                                                                        \
-    ARES_KERNEL ares_delta_commit_f16_##SUFFIX(const AresStep* step, const float* kv, const float* alpha,    \
+    ARES_KERNEL ARES_HIP_THREADS((RB) * (LPR)) ares_delta_commit_f16_##SUFFIX(const AresStep* step, const float* kv, const float* alpha,    \
                                                const float* beta_in, const float* dt_bias,                   \
                                                const float* ssm_a, __half* state, uint64_t slot_stride,      \
                                                uint32_t n_k_heads, uint32_t n_v_heads) {                      \

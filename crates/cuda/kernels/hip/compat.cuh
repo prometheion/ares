@@ -43,6 +43,10 @@
 #undef __maxnreg__
 #define __maxnreg__(n)
 
+// The most threads a block of the kernel has, for a kernel that names none to nvcc: clang takes
+// 1024 then and leaves each wave the registers with which 32 of them fit (128 on RDNA 2).
+#define ARES_HIP_THREADS(n) __launch_bounds__(n)
+
 // clang leaves a large function or lambda as a call, whose arrays and saved registers go through
 // memory; nvcc inlines them. Stands after `static __device__`, or after a lambda's parameters.
 #define ARES_HIP_INLINE __attribute__((always_inline))
@@ -147,6 +151,11 @@ static __device__ __forceinline__ uint32_t ares_hip_h2_sub(uint32_t a, uint32_t 
 #pragma clang fp contract(off)
     return __builtin_bit_cast(uint32_t, __builtin_bit_cast(ares_hip_h2, a) - __builtin_bit_cast(ares_hip_h2, b));
 }
+
+// `v` is computed, and every load before this is done with, where this stands; nvcc sees nothing.
+// clang unrolls a loop of products, loads all of its operands first and adds them up later, and so
+// runs out of registers.
+#define ARES_HIP_ORDER(v) asm volatile("" : "+v"(v) : : "memory");
 
 // Keeps a value in its register: the compiler may not compute it again.
 #define ares_hip_keep(v) asm volatile("" : "+v"(v))
