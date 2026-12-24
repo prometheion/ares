@@ -53,6 +53,12 @@ instead.
 - It stops at its floor. The floor keeps no far pages (#200): a conversation whose far pages
   went reads its history again, or from the drive with `--cache`. What that costs is in
   [`qwen4-35b.md`](../experiments/qwen4-35b.md).
+- The floor's two places have their room in the limit. The K and V of running sequences may take it;
+  when they gave it back and the tier of experts was left above its allowance, the tier gives the
+  difference before anything asks for a place (`Conductor::keep_the_floor`,
+  `Model::make_room_for_places`). The places a step saves into are locked right after the look for
+  their room (`Cache::hold_saves`): the tier and the machine's watcher change the books meanwhile, and
+  a lock that failed as the step was handed over took the engine down.
 - Of its checkpoints, the one that is likely to spare the next requests the fewest rows goes first
   (`Cache::next_to_go`, [`sequence-state.md`](sequence-state.md#which-go-first)).
 

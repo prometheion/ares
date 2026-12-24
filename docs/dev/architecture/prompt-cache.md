@@ -323,7 +323,11 @@ devices found nothing on the drive.)
    can take them first and the prompt waits for the same run again and again.
 7. **No place.** When the checkpoint finds no place, what RAM holds goes for it, first-to-go
    first and without a write (`Cache::import_place`): the waiting prompt outranks texts that may
-   come again.
+   come again. A checkpoint in RAM whose page is still with the writer goes too, after the others
+   (`Cache::give_up_ram_checkpoint`): behind a slow drive two such held both places of the floor.
+   And the tier of experts gives the room of the floor's places when it holds it
+   (`Conductor::keep_the_floor`, [host-memory.md](host-memory.md)). Until 2026-12-24 a checkpoint
+   that the drive had found no place in either case, and each turn replayed its whole text.
 8. **Cut.** An unreadable record, a failed checksum, or no pool page or place ends the run. The
    next look does not ask the store for that run again (`Ssd::cut`); the prompt computes from
    what the cache has, and a later look tries again. Without this, a run that never found a
