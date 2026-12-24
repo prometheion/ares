@@ -103,6 +103,9 @@ impl Phase {
 #[derive(Default)]
 struct Phases {
     current: Option<(Phase, Instant)>,
+    /// The driver compiles the kernels when they are first used, and keeps them for later starts
+    /// (Vulkan).
+    compiles: bool,
 }
 
 impl Phases {
@@ -112,8 +115,12 @@ impl Phases {
         if let Some(shown) = phase.shown() {
             crate::progress::phase(shown);
         }
-        if let Some(what) = phase.waited_for() {
-            crate::progress::doing(what);
+        match phase.waited_for() {
+            Some(what) if phase == Phase::Start && self.compiles => crate::progress::doing(
+                format!("{what}, and the driver compiles the kernels, which takes long only once"),
+            ),
+            Some(what) => crate::progress::doing(what),
+            None => {}
         }
         tracing::info!(
             event = "load_phase",
@@ -237,9 +244,8 @@ pub(super) fn run<P: Pipeline>(
             serve(pipeline.place(plan, held, devices)?, phases, options, site, begun)
         }
         Devices::Vulkan(devices) => {
-            let built = pipeline.place(plan, held, devices)?;
-            crate::progress::compiles();
-            serve(built, phases, options, site, begun)
+            phases.compiles = true;
+            serve(pipeline.place(plan, held, devices)?, phases, options, site, begun)
         }
     }
 }

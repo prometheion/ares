@@ -114,8 +114,6 @@ struct Open {
     vram: Vec<(u32, u64)>,
     /// What it does now, and the bytes uploaded when that began.
     doing: (String, u64),
-    /// The driver compiles kernels while the weights are read.
-    compiles: bool,
     first: Option<First>,
     /// Its loads try something: their facts wait.
     tries: bool,
@@ -127,13 +125,10 @@ impl Open {
     fn seen(&self) -> Load {
         let uploaded = ares_model::uploaded_bytes();
         let (doing, before) = &self.doing;
-        let mut doing = match uploaded.saturating_sub(*before) {
+        let doing = match uploaded.saturating_sub(*before) {
             0 => doing.clone(),
             bytes => format!("{doing} ({} on the GPU)", Bytes(bytes)),
         };
-        if self.compiles && self.phase == "uploading" {
-            doing.push_str(", and the driver compiles the kernels, which takes long only once");
-        }
         Load {
             phase: self.phase,
             bytes_done: uploaded.saturating_sub(self.uploaded_before),
@@ -172,7 +167,6 @@ pub fn begin(model: &str) {
                 total: 0,
                 vram: Vec::new(),
                 doing: (LOOKS.to_owned(), uploaded),
-                compiles: false,
                 first: None,
                 tries: false,
                 facts: Vec::new(),
@@ -207,12 +201,6 @@ pub fn phase(phase: &'static str) {
 /// What the load of this thread does now, in the words of whoever waits for it.
 pub(crate) fn doing(what: impl Into<String>) {
     with_here(|load| load.doing = (what.into(), ares_model::uploaded_bytes()));
-}
-
-/// The driver of this thread's load compiles the kernels when they are first used, and keeps them
-/// for later starts.
-pub(crate) fn compiles() {
-    with_here(|load| load.compiles = true);
 }
 
 /// The files of the model of this thread's load are `bytes` in all.
