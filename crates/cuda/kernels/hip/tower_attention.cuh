@@ -23,12 +23,6 @@
 // (`attention_shared` in src/tower.rs).
 #define ARES_TOWER_ATT_SMEM(PITCH) (2 * ARES_TOWER_ATT_KEYS * (PITCH) * 2)
 
-// `v` is computed, and every load before this is done with, where this stands: a few products' rows
-// of A are under way at a time, not a whole chunk's, which would take the registers.
-static __device__ __forceinline__ void ares_tower_settle(AresTileC& v) {
-    asm volatile("" : "+v"(v) : : "memory");
-}
-
 template <int D, int PITCH>
 static __device__ __forceinline__ void ares_tower_attention_body(const __half* heads, float* out, uint32_t n_patches,
                                                                  uint32_t n_head, uint32_t first, uint32_t count,
@@ -117,13 +111,13 @@ static __device__ __forceinline__ void ares_tower_attention_body(const __half* h
 #pragma unroll
         for (int j = 0; j < KT; j++) {
             s[j] = ares_tile_zero();
-#pragma unroll
-            for (int k = 0; k < KS; k++) {
-                ares_tile_mma(s[j], [&](int row, int piece) {
-                    return ks + ((16 * j + row) * PITCH + 16 * k + 8 * piece) * 2;
-                }, qf[k]);
-            }
-            ares_tower_settle(s[j]);
+            // The rows of one result's products are under way at a time, not a whole chunk's, which
+            // would take the registers.
+            ares_tile_products<KS>([&](int) ARES_HIP_INLINE -> AresTileC& { return s[j]; },
+                                   [&](int k, int row, int piece) ARES_HIP_INLINE -> uint32_t {
+                                       return ks + ((16 * j + row) * PITCH + 16 * k + 8 * piece) * 2;
+                                   },
+                                   [&](int k) ARES_HIP_INLINE -> AresTileB { return qf[k]; });
         }
 
         // The online softmax of the lane's query.
@@ -151,7 +145,7 @@ static __device__ __forceinline__ void ares_tower_attention_body(const __half* h
                 s[j][i] = __half2float(__float2half_rn(__builtin_amdgcn_exp2f(s[j][i] - next)));
                 sum += s[j][i];
             }
-            ares_tower_settle(s[j]);
+            ares_tile_fence(s[j]);
         }
         l = l * fix + sum;
 #pragma unroll
@@ -161,13 +155,11 @@ static __device__ __forceinline__ void ares_tower_attention_body(const __half* h
 #pragma unroll
         for (int k = 0; k < KT; k++) {
             const AresTileB p = ares_tile_column_of(s[k]);
-#pragma unroll
-            for (int j = 0; j < KS; j++) {
-                ares_tile_mma(o[j], [&](int row, int piece) {
-                    return vs + ((16 * j + row) * KEYS + 16 * k + 8 * piece) * 2;
-                }, p);
-            }
-            ares_tower_settle(o[0]);
+            ares_tile_products<KS>([&](int j) ARES_HIP_INLINE -> AresTileC& { return o[j]; },
+                                   [&](int j, int row, int piece) ARES_HIP_INLINE -> uint32_t {
+                                       return vs + ((16 * j + row) * KEYS + 16 * k + 8 * piece) * 2;
+                                   },
+                                   [&](int) ARES_HIP_INLINE -> AresTileB { return p; });
         }
     }
 
