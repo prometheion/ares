@@ -1840,6 +1840,41 @@ fn the_owner_measures_the_prices_later_on_the_devices_as_they_are_then() {
     assert_eq!(after.usage.output_hash, before.usage.output_hash);
 }
 
+/// A device that is slow in the first runs of each step size (its driver compiles the kernels a
+/// size runs for the first time, then improves their code, as with an empty shader cache: steps
+/// of 4 to 8 rows cost twice their price in two runs in a row, #533) is priced at what the steps
+/// take once they run as they will.
+#[test]
+fn the_prices_are_not_those_of_the_first_runs_of_a_size() {
+    let model = drafting_model(&[0.97], 64);
+    let config = RuntimeConfig { window_rows: 8, warm_up: true, ..config(true, 4096) };
+    let runs: Arc<Mutex<std::collections::HashMap<u32, u32>>> = Arc::default();
+    let rt = runtime_with(&model, config, |e| {
+        let first_runs = move |rows: u32| {
+            let mut runs = runs.lock().unwrap();
+            let run = runs.entry(rows).or_insert(0);
+            *run += 1;
+            // The longest step (64 rows), which runs first, takes seconds then, and so does one
+            // of few rows (3.2 s for 3.24 ms).
+            launches(rows)
+                * match (rows, *run) {
+                    (64, 1) => 200,
+                    (64, _) => 1,
+                    (8, 1) => 1000,
+                    (_, 1) => 4,
+                    (_, 2) => 2,
+                    _ => 1,
+                }
+        };
+        e.with_step_cost(first_runs).with_link_cost(Duration::from_micros(300)).without_sleeping()
+    });
+    let calibration = snapshot(&rt).calibration.expect("the warm-up measured");
+    for (rows, ms) in &calibration.step_ms {
+        assert!((ms - launches_ms(*rows)).abs() < 1e-9, "{rows} rows: {ms} ms");
+    }
+    assert!(calibration.held.is_empty(), "{:?}", calibration.held);
+}
+
 /// A size that measures more than a size of more rows waited for something that was not its
 /// work (on Flash-Next, an expert from the drive that the step of more rows then found in a
 /// tier): its price is held to that of the larger one, so the prices rise with the rows, and

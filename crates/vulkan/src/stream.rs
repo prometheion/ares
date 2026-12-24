@@ -103,7 +103,9 @@
 //! ([`SharedTimeline`](crate::SharedTimeline)), or a flag in memory that both
 //! devices see, which a kernel polls (the [`mesh`](crate::Mesh) uses both).
 //! Recording an event submits the stream's batch, so that whatever waits for
-//! the event can be sure the work it names is on its way.
+//! the event can be sure the work it names is on its way. [`Event::mark`] leaves the batch
+//! open, for the time between two points: with the start marked, a short run of work and both
+//! its timestamps are in one submission, and none of the time is the device's wait for the host.
 //!
 //! # Streams that wait for each other across devices
 //!
@@ -1031,7 +1033,7 @@ impl Stream {
                  Vulkan has no event between two logical devices",
             ));
         }
-        let Some((source, value)) = event.recorded() else { return Ok(()) };
+        let Some((source, value)) = event.recorded()? else { return Ok(()) };
         // Already ordered, or already happened.
         if Arc::ptr_eq(&source, &self.inner)
             || self.inner.device.timeline_value(source.timeline)? >= value
@@ -1386,14 +1388,37 @@ impl Event {
         Ok(Self { device: device.clone(), recorded: Mutex::new(None), query: Some(pool) })
     }
 
-    fn recorded(&self) -> Option<(Arc<StreamInner>, u64)> {
-        lock(&self.recorded).as_ref().map(|r| (r.stream.clone(), r.value))
+    /// The stream and the timeline value of the event, whose batch is submitted if it is still
+    /// open ([`Event::mark`]).
+    fn recorded(&self) -> Result<Option<(Arc<StreamInner>, u64)>> {
+        let recorded = lock(&self.recorded).as_ref().map(|r| (r.stream.clone(), r.value));
+        if let Some((stream, value)) = &recorded {
+            let mut state = lock(&stream.state);
+            if state.submitted < *value {
+                stream.flush_in(&mut state, false)?;
+                state.filled = false;
+            }
+        }
+        Ok(recorded)
     }
 
     /// Marks the current end of `stream`: the event has happened once the
     /// work enqueued before this call has finished. The stream must be on this
     /// event's device. The stream's batch is submitted.
     pub fn record(&self, stream: &Stream) -> Result<()> {
+        self.record_on(stream, true)
+    }
+
+    /// [`Event::record`] that leaves the stream's batch open: the work after the event goes to
+    /// the device in the submission of the work before it, as far as the batch holds both. For
+    /// timing: a start that is submitted on its own is passed while the host still records and
+    /// submits what comes after it, and the device's wait for that counts as the work's time.
+    /// Whoever asks this event for its state or waits for it submits the batch.
+    pub fn mark(&self, stream: &Stream) -> Result<()> {
+        self.record_on(stream, false)
+    }
+
+    fn record_on(&self, stream: &Stream, submit: bool) -> Result<()> {
         let inner = &stream.inner;
         if !self.device.same_device(&inner.device) {
             return Err(Error::invalid("event", "the stream is on another device"));
@@ -1422,10 +1447,13 @@ impl Event {
                 },
             )?;
         }
-        inner.flush_in(&mut state, true)?;
-        // The host asked for this submission, also where the mark filled the batch.
-        state.filled = false;
-        let value = state.submitted;
+        if submit {
+            inner.flush_in(&mut state, true)?;
+            // The host asked for this submission, also where the mark filled the batch.
+            state.filled = false;
+        }
+        // The open batch's value, or the last one's where nothing is recorded behind it.
+        let value = state.submitted + u64::from(state.open.is_some());
         drop(state);
         *lock(&self.recorded) = Some(Recorded { stream: inner.clone(), value });
         Ok(())
@@ -1434,7 +1462,7 @@ impl Event {
     /// Whether the event has happened, without waiting. An event that was
     /// never recorded counts as having happened.
     pub fn is_done(&self) -> Result<bool> {
-        match self.recorded() {
+        match self.recorded()? {
             None => Ok(true),
             Some((stream, value)) => Ok(self.device.timeline_value(stream.timeline)? >= value),
         }
@@ -1442,7 +1470,7 @@ impl Event {
 
     /// Waits until the event has happened.
     pub fn synchronize(&self) -> Result<()> {
-        match self.recorded() {
+        match self.recorded()? {
             None => Ok(()),
             Some((stream, value)) => self.device.wait_timeline(stream.timeline, value),
         }
@@ -1457,7 +1485,7 @@ impl Event {
         if !self.device.same_device(&start.device) {
             return Err(Error::invalid("event", "the events are on different devices"));
         }
-        if self.recorded().is_none() || start.recorded().is_none() {
+        if self.recorded()?.is_none() || start.recorded()?.is_none() {
             return Err(Error::invalid("event", "both events must have been recorded"));
         }
         self.synchronize()?;

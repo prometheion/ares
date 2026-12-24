@@ -85,6 +85,7 @@ the release's notes.
 - The prompt cache on a slow drive drops entries instead of making running requests wait (#512)
 - A log file on a busy drive no longer stops the requests that run (#512)
 - A longer prompt no longer waits without end behind shorter ones that keep coming: after 32 later requests it goes first (#534)
+- On Vulkan the weight layouts of a dense model vary much less from load to load, and drafts are priced right after a cold start (#538)
 
 ### Other
 

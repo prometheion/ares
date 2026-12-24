@@ -62,6 +62,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`vulkan-kernels.md`](experiments/vulkan-kernels.md) | the Vulkan kernels per GPU, the numbers behind `architecture/vulkan.md` |
 | [`vulkan-step.md`](experiments/vulkan-step.md) | where a 27B decode step on Vulkan goes on the RTX 4070, and the step levers against main (#134) |
 | [`vulkan-cards.md`](experiments/vulkan-cards.md) | the 27B and Muse Glimmer split by layers over two Vulkan cards against one card and CUDA, and what `--vram` held by `nvidia-smi` (#42) |
+| [`vulkan-pauses.md`](experiments/vulkan-pauses.md) | why long prompts pause on NVIDIA's Vulkan driver, and why two loads chose other weight layouts and step prices (#533) |
 | [`vulkan-host-after-long.md`](experiments/vulkan-host-after-long.md) | the host's time of a Vulkan step after a long sequence, with and without the fix (#182) |
 | [`vulkan-mixture-kernels.md`](experiments/vulkan-mixture-kernels.md) | the first Vulkan kernels of the mixture models against CUDA's on the RTX 4070 and RTX 3060 (#42) |
 | [`qwen4-35b-vulkan.md`](experiments/qwen4-35b-vulkan.md) | Qwen4-35B-A3B through Vulkan on one card and two split by layers, against CUDA on the same cards |
