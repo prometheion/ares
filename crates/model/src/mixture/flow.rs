@@ -59,9 +59,9 @@ pub(super) const LEAD_LAYERS: usize = 6;
 /// before the device threads leave it.
 const DRAIN: Duration = Duration::from_secs(5);
 
-/// Steps between two weighings of the tier of experts' RAM against the prompt cache's
-/// ([`Flow::weigh_ram`]).
-const WEIGH_EVERY: usize = 64;
+/// Steps between two times the tier of experts says what its slots in RAM spare
+/// ([`PinnedRam::set_experts_worth`]).
+const TELL_WORTH_EVERY: usize = 64;
 
 /// How often a failed step lets the kernels go that wait for the other device
 /// ([`Flow::release_waiters`]).
@@ -136,9 +136,8 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     pub(super) moved_at: Mutex<(u64, Instant, Instant)>,
     /// Reads of the n-gram table's rows done the last time anyone looked.
     pub(super) ngram_seen: AtomicU64,
-    /// The conversation kept above the tier whose giving way was told last
-    /// by the tokens of all of them: the log says
-    /// it once, not at every step that takes some of it.
+    /// The tokens of the conversations kept above the tier when the log last said that they give
+    /// way: it says it once, not at every step that takes some of them.
     pub(super) kept_told: AtomicU64,
     /// What the store counted, summed over the times it was read.
     pub(super) totals: Mutex<ExpertStats>,
@@ -334,7 +333,7 @@ impl<B: MixtureGpu> Flow<B> {
             begun: AtomicU64::new(0),
             finished: AtomicUsize::new(0),
             // The first step tells it, too.
-            worth_steps: AtomicUsize::new(WEIGH_EVERY - 1),
+            worth_steps: AtomicUsize::new(TELL_WORTH_EVERY - 1),
             failed: AtomicBool::new(false),
             uploads_seen: AtomicU64::new(0),
             stall,
@@ -954,10 +953,9 @@ impl<B: MixtureGpu> Flow<B> {
         }
     }
 
-    /// Whether this step is a step on which the tier of experts weighs its RAM slots (#211):
-    /// every [`WEIGH_EVERY`] steps.
-    fn weigh_due(&self) -> bool {
-        if self.worth_steps.fetch_add(1, Ordering::AcqRel) + 1 < WEIGH_EVERY {
+    /// Whether the tier of experts says at this step what its slots in RAM spare: every [`TELL_WORTH_EVERY`] steps.
+    fn worth_due(&self) -> bool {
+        if self.worth_steps.fetch_add(1, Ordering::AcqRel) + 1 < TELL_WORTH_EVERY {
             return false;
         }
         self.worth_steps.store(0, Ordering::Release);
@@ -983,9 +981,9 @@ impl<B: MixtureGpu> Flow<B> {
                     feed.store.set_vram_target(d, allowed.load(Ordering::Acquire));
                 }
                 feed.end_step()?;
-                // Every [`WEIGH_EVERY`] steps the tier of experts says what its RAM slots spare: the
+                // Every [`TELL_WORTH_EVERY`] steps the tier of experts says what its RAM slots spare: the
                 // prompt cache weighs its conversations against them (`cache/weigh.rs`).
-                if self.weigh_due() {
+                if self.worth_due() {
                     self.ram.set_experts_worth(feed.store.ram_worth());
                 }
                 // What the tier gave up at the end of this step is unlocked

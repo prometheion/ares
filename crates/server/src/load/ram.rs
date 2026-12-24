@@ -251,8 +251,8 @@ impl Budget {
         match (self.floor, self.durable, self.rest) {
             (0, _, _) => {}
             (_, true, _) => needs.push((
-                "the checkpoints of recurrent state the prompt cache always keeps (one for each \
-                 request that can run at once and two more) and the pages on their way to the prompt cache on SSD or back \
+                "the checkpoints of recurrent state the prompt cache always keeps (three with \
+                 --cache) and the pages on their way to the prompt cache on SSD or back \
                  (page-locked)",
                 self.floor,
             )),
@@ -264,8 +264,8 @@ impl Budget {
             )),
             (_, false, Rest::Experts) => needs.push((
                 "the checkpoints of recurrent state (one for each request that can run at once \
-                 and two more), which the prompt cache in RAM keeps whatever the tier of experts holds \
-                 (page-locked)",
+                 and two more), which the prompt cache in RAM keeps whatever the tier of experts \
+                 holds (page-locked)",
                 self.floor,
             )),
         }

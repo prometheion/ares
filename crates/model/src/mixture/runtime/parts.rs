@@ -999,9 +999,9 @@ fn shrink_line(shrink: &RamShrink, kept: ares_runtime::Kept) -> String {
     use ares_core::units::Bytes;
     let RamShrink { pieces, bytes, held, target, at_floor } = *shrink;
     let floor = if at_floor { "; it is at its floor and keeps the rest" } else { "" };
-    let conversations = match kept.conversations {
-        0 => String::new(),
-        n => format!(
+    let conversations = match (kept.far + kept.own, kept.conversations) {
+        (0, _) => String::new(),
+        (_, n) => format!(
             "; {n} conversation(s) of the prompt cache, {} tokens with {} in RAM, spare their next \
              turns more than the experts they displace cost, and stay",
             kept.cells,
@@ -1020,4 +1020,31 @@ fn shrink_line(shrink: &RamShrink, kept: ares_runtime::Kept) -> String {
 /// The meeting of the parts of `n` devices while they open.
 pub(super) fn meeting<B: MixtureGpu>(n: usize) -> Meeting<Build<B>> {
     Meeting::new(Build::new(n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tier says for whom it gave way, where that is the prompt cache: a conversation that
+    /// holds nothing the tier could have had is not named.
+    #[test]
+    fn the_line_of_a_shrink_names_the_conversations_that_hold_the_room() {
+        let shrink = RamShrink {
+            pieces: 1,
+            bytes: 1 << 26,
+            held: 1 << 30,
+            target: 1 << 30,
+            at_floor: false,
+        };
+        let kept = |far| ares_runtime::Kept {
+            conversations: 3,
+            cells: 30_000,
+            far,
+            ..ares_runtime::Kept::default()
+        };
+        assert!(!shrink_line(&shrink, kept(0)).contains("conversation"));
+        let line = shrink_line(&shrink, kept(1 << 29));
+        assert!(line.contains("3 conversation(s)") && line.contains("512.0 MiB"), "{line}");
+    }
 }
