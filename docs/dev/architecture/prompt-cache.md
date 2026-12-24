@@ -363,9 +363,12 @@ State of another fingerprint is never read; it counts against the size limit and
 
 ### The size limit
 
-`--cache-size` (32 GiB by default) covers the whole directory. Past it, in this order:
+`--cache-size` (32 GiB by default) covers the stores of all fingerprints in the directory. A folder
+that is no store (not named by a fingerprint, or without a lock file) is the user's: it is neither
+counted nor removed. Past the limit, in this order:
 
-1. stores of other fingerprints that no process has open;
+1. stores of other fingerprints that no process has open, each with its lock file last, so that the
+   next open still counts and removes one whose removal stopped half way;
 2. segments none of whose records a prompt can still reach (a page is reachable while every
    page before it in its chain is stored, a checkpoint while its page is);
 3. the segment used least recently. The order of use survives a restart in the files'
