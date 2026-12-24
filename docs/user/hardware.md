@@ -322,9 +322,14 @@ scope the server runs in (cgroup `memory.max`) where that is lower.
 
 The checkpoint places that are always kept are one for each request that can run at once
 (`--parallel`) and two more, so that every agent's next turn finds where its conversation goes on; with
-`--cache` they are three, since the others come back from the SSD. A place takes 113 MiB for Flash-Next
-and 63 MiB for Qwen4 35B-A3B: at `--parallel 4` that is 675 MiB and 379 MiB, with `--cache` 338 MiB and
-189 MiB. It is taken from the experts in RAM; a lower `--parallel` gives it back.
+`--cache` they are three, since the others come back from the SSD. It is taken from the experts in RAM; a
+lower `--parallel` gives it back.
+
+| Model | A place | At `--parallel 4` | With `--cache` |
+| --- | ---: | ---: | ---: |
+| Flash-Next | 113 MiB | 676 MiB | 338 MiB |
+| Qwen4 35B-A3B | 63 MiB | 379 MiB | 189 MiB |
+| Qwen3.8-27B | 150 MiB | 900 MiB | 450 MiB |
 
 Below the limit, the engine holds what the machine has available less a small headroom. When
 other programs need memory, it gives memory back between steps, the prompt cache first, and takes

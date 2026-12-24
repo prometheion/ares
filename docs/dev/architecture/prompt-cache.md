@@ -229,7 +229,7 @@ drive's rate for up to a minute.
 | What | When |
 | --- | --- |
 | A page | when it leaves RAM, or ahead of that when RAM is full, if its text is worth writing. Then all its pages are, from the first, and a written page makes the one before it worth writing, so a text on the drive is found from its start. |
-| A far page (K and V beyond VRAM of a page only the cache holds) | late, between steps, if its text is worth writing: as many as the trim wants gone, in the order the index gives pages up, through the page floor's buffers, half the floor at a time (`Cache::write_far_ahead`, #331); it leaves the devices once the drive has it. After a running request had to take room (`Cache::give_way`), every one that is due, the kept conversation's last, until a request runs without taking room. One that stays is written when the engine ends. |
+| A far page (K and V beyond VRAM of a page only the cache holds) | late, between steps, if its text is worth writing: as many as the trim wants gone, in the order the index gives pages up, through the page floor's buffers, half the floor at a time (`Cache::write_far_ahead`, #331); it leaves the devices once the drive has it. After a running request had to take room (`Cache::give_way`), every one that is due, until a request runs without taking room. Where the pool has fewer than 16 free pages, those it gives up next, whichever conversation's. One that stays is written when the engine ends. |
 | A checkpoint | when it leaves RAM, if its text is worth writing (deep enough, or a page of such a text: `Cache::text_worth`); and every checkpoint of such a text that the index gives up while the devices keep its pages (`Cache::index_state_out`) |
 | A short text's checkpoint | waits unwritten in a spare buffer (`Ssd::parked`, one at a time, first to go when a buffer is wanted) and goes to the drive once a long enough prompt shares it (`Cache::probe`, `Cache::write_parked`). An agent's first turn is under 2048 cells and the index gives its anchor up between turns; the second turn makes the text long. |
 | A tail with its end state (a prompt's anchor at the end of its last message, a request's end) | like a page: a page record under its tail hash, one deeper than the page it hangs under, and a state record beside it. Not a tail whose state has gone, nor one of a text shorter than the level's least. |
@@ -436,7 +436,8 @@ The SSD level lies below the RAM level, which follows what the machine has
   with recurrent state: one for each request that can run at once and two more, so that agents that
   take turns each find where their conversation goes on (#501). With `--cache` that many bring nothing:
   a checkpoint that went comes back from the drive, and the third place is for the one that does, so
-  that prompts that wait at the same time do not push out each other's.
+  that prompts that wait at the same time do not push out each other's ([the
+  measurement](../experiments/several-agents.md)).
 - **What the floor's places hold.** The checkpoints that are likely to spare the next requests the
   most rows ([sequence-state.md](sequence-state.md#which-go-first)): as a rule the anchor of the
   conversation used last, and the checkpoint its request resumed from (`Cache::restore` notes it with
@@ -548,3 +549,11 @@ computed and read from the drive, to compare two builds of the cache:
 ```sh
 ARES_TEST_HISTORIES=0..4000 cargo test -p ares-runtime --test cache histories -- --nocapture
 ```
+
+Two to six agents side by side beside a tier of experts that wants all the RAM are histories of their
+own (`ARES_TEST_AGENTS=0..400`, test
+`agents_beside_a_tier_of_experts_end_with_the_tokens_of_an_engine_without_a_cache`): most go on, some
+begin anew, ask again or go away. The test keeps account of the rows they replay and compute and of the
+experts they displace, by prices in the proportions of Flash-Next, so a build of the cache has one
+number to compare: the seconds the prompts and the experts read took
+([the measurement](../experiments/several-agents.md)).
