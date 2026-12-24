@@ -317,8 +317,8 @@ chosen, 20.46 ms with every matrix in the file's layout" (`layouts_line`).
 
 Two loads choose nearly the same (`choose.rs`, "When the probe times"): each run of a probe starts
 behind launches that do not count, and the shapes are timed in passes until two times agree. What
-still goes either way are shapes at the 2 %, whose two layouts take about the same time. On Vulkan 113 to 200 matrices of a 27B on one
-card were in the file's layout from load to load before, 104 to 118 since (#533,
+still goes either way are shapes at the 2 %, whose two layouts take about the same time. On Vulkan 53 to 184 matrices of a 27B on one
+card were in the file's layout from load to load before, 116 to 141 since (#533,
 [`vulkan-pauses.md`](../experiments/vulkan-pauses.md#the-choice-of-the-weight-layouts)). A debug line
 of the log (`probes_line`) has the times of every shape. The 2- and 3-bit
 i-quants have no device layout and stay in the file's.

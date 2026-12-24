@@ -109,28 +109,23 @@ between the shapes from 1 to 3 %. With a tensor split on CUDA many shapes lie th
 
 The device layout's time over the file's at one row, on the RTX 4070:
 
-| | before, 8 loads | now, 10 loads (kernel table as said above) |
+| | before, 8 loads, shared | now, 6 loads, exclusive |
 | --- | --- | --- |
-| IQ4_XS 10240 x 5120 | 0.97 to 1.13 | 0.973 to 0.979 |
-| IQ4_XS 12288 x 5120 | 1.01 to 1.13 | 1.120 to 1.123 |
-| IQ4_XS 17408 x 5120 | 0.95 to 1.08 | 0.986 to 0.991 |
-| Q6_K 5120 x 6144 | 0.88 to 1.02 | 0.925 to 0.934 |
+| IQ4_XS 10240 x 5120 | 0.97 to 1.13 | 0.974 to 0.976 |
+| IQ4_XS 12288 x 5120 | 1.01 to 1.13 | 1.122 to 1.125 |
+| IQ4_XS 17408 x 5120 | 0.95 to 1.08 | 0.987 to 0.990 |
+| Q6_K 5120 x 6144 | 0.88 to 1.02 | 0.927 to 0.931 |
 
-(The column "now" is nine of ten loads with the passes; the tenth is the one with 227 matrices, whose table had
-`r16f`. The rule for the table came after it.)
+Main and the branch in turn, six loads each, the MTP block as the drafter, exclusive, load 2 to 3, 19:02 to 19:10
+(the 27B UD-Q4_K_S, split by layers on Vulkan and by tensor on CUDA):
 
-Matrices in the file's layout with the MTP block as the drafter and no cache of the driver's on disk, so that every
-load compiled its kernels, the two binaries in turn, shared (a host check beside, load 2.5 to 8), 7 loads each in three
-starts (a first start loads two or three times to compare the drafter's weights):
+| | Vulkan, main | Vulkan, the branch | CUDA, main | CUDA, the branch |
+| --- | --- | --- | --- | --- |
+| Matrices in the file's layout, RTX 4070 | 53, 54, 116, 154, 164, 184 | 116, 117, 129, 129, 131, 141 | 48 to 79 | 70 to 78 |
+| The same, RTX 3060 | 74 to 80 | 74 to 80 | 29 to 35 | 27 to 48 |
+| Weight products of a decode step as measured, ms, RTX 4070 | 21.8 to 22.9 | 20.4 to 20.9 | 19.0 to 19.1 | 18.9 to 19.0 |
 
-| | main | the branch |
-| --- | --- | --- |
-| RTX 4070 | 113 to 176 | 104 to 118 |
-| RTX 3060, its drafter in 2 or in 4 bits | 75 to 80, 81 to 84 | 74, 81 to 83 |
-| The weight products of a decode step as measured, ms (RTX 4070) | 25.3 to 27.5 | 20.1 to 20.3 |
-
-What still changes, 104 to 118, are shapes of equal speed: the products take the same within 1 %. The two passes
-cost 0.25 to 0.3 s of the load on the RTX 4070 and nothing on the RTX 3060.
+What still changes are matrices at the limit of 2 %, whose layouts are about as fast.
 
 ## The price of a step
 
@@ -145,18 +140,37 @@ The table the drafts are chosen from was wrong in two ways:
   42 to 47 is right. The second run of a size is still slow: the driver seems to improve a kernel's code after it
   has handed it out.
 
-Now the longest step runs first and once more at the end, and the short ones in passes until two times agree. ms by rows:
+Now the longest step runs first (and once more where its rows would cost more than the next size's), and the short
+ones in passes until two times agree. ms by rows, shared:
 
 | | 1 | 4 | 8 | 16 | 64 | 512 |
 | --- | --- | --- | --- | --- | --- | --- |
 | One card, cache filled, main | 20.4 to 20.7 | 23.7 to 24.5 | 31.7 to 32.0 | 81.5 to 82.1 | 95 to 97 | 623 to 633 |
 | One card, cache empty, main | 20.7, 20.8 | 47.1, 49.9 | 53.9, 62.9 | 85.2, 90.2 | 94.8 | 625 |
 | One card, cache filled, the branch | 21.0, 21.1 | 24.3 | 30.8, 30.9 | 81.7, 81.8 | 94.9, 95.1 | 630 |
-| One card, cache empty, the branch | 21.0 | 24.2, 24.3 | 30.6, 30.7 | 81.7, 82.4 | 94.6, 95.1 | (before the second run) |
+| One card, cache empty, the branch | 21.0 | 24.2, 24.3 | 30.6, 30.7 | 81.7, 82.4 | 94.6, 95.1 | 874, 899 |
 | Two cards with drafts, no cache on disk, 7 loads, main | 41.2 to 62.7 | 80 to 100 | 80 to 155 | 80 to 166 | 101 to 191 | 467 to 485 |
 | Two cards with drafts, no cache on disk, 7 loads, the branch | 41.6 to 41.8 | 43.4 to 43.6 | 46.6 to 46.9 | 72.8 to 75.2 | 98 to 99 | 465 to 469 |
 
+(The branch without a cache ran before the rule of the second run on one card, and with a second run in every load on two.)
+The 35B IQ3_XXS on one card with an empty cache: one row 104 ms on main and 16 on the branch, with a filled one 16.5 and 15.1.
 The measurement takes as long as before in the loads without a cache (8.8 to 10.3 s of main's load with drafts, 8.7 to 10.7 of the branch's,
 most of it compiling).
 
-@SPEED@
+## Speed and load times
+
+The same hold, two loads each with the client of [`vulkan-cards.md`](vulkan-cards.md), 24 576 tokens of context, two slots, and
+before it another of three loads each (18:17 to 18:24, an earlier state of the branch, in brackets):
+
+| | Vulkan, main | Vulkan, the branch | CUDA, main | CUDA, the branch |
+| --- | --- | --- | --- | --- |
+| Prompt of 3906 tokens, s | 5.04, 5.71 (4.68 to 4.96) | 4.63, 10.44 (4.60, 4.71, 8.47) | 3.19, 3.22 (3.22 to 3.24) | 3.23, 3.23 (3.21 to 3.22) |
+| Its reply, tok/s | 37.9, 35.5 (38.3 to 41.0) | 38.8, 43.0 (40.0 to 43.5) | 70.0, 72.2 (72.0 to 74.0) | 69.2, 70.0 (70.8 to 72.2) |
+| The reply behind the cache, tok/s | 48.8, 40.9 (57.8 to 62.0) | 58.0, 56.8 (53.8 to 58.9) | 96.0, 93.4 (96.9 to 109.1) | 102.2, 106.6 (96.1 to 101.3) |
+| Two at once, tok/s together | 68.4, 74.4 (71.6 to 75.6) | 81.4, 81.9 (72.5 to 84.5) | 126.2, 125.1 (128.0 to 130.7) | 124.9, 128.4 (119.5 to 129.2) |
+| One alone, tok/s | 101.5, 111.1 (98.6 to 122.2) | 123.5, 123.0 (97.6 to 123.3) | 187.6, 188.1 (186.7 to 187.4) | 186.3, 186.5 (186.7 to 188.2) |
+| Weights and engine ready, s, 6 loads | 8.6 to 8.8 | 8.9 to 9.9 | 9.2 to 9.3 | 9.5 |
+
+The prompts of 8.47 and 10.44 s are the driver's pause. Replies differ by how many drafts are
+right, which the text decides; on CUDA nothing changed beyond that. The load takes 0.3 s longer on CUDA and 0.3 to 1.1 s on Vulkan,
+for the second pass over the shapes and the steps measured again.
