@@ -36,7 +36,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
 
 ## 2. After the first release: 0.2.0
 
-The first release is 0.1.0. Fixes for it land on `main` and come as 0.1.1, 0.1.2 and so on. All that follows here lands on `dev/0.2` and becomes 0.2.0 (`docs/dev/releases.md` on `main`).
+The first release is 0.1.0. Fixes for it land on `main` and come as 0.1.1, 0.1.2 and so on. All that follows here lands on `dev/0.2` and becomes 0.2.0 (`docs/dev/releases.md` on `main`). That branch is open already, so that work which does not hold up the release can begin.
 
 Four pieces, in this order. The profile decides what all speed work after it is about; bugs and features run beside them the whole time.
 
