@@ -5,7 +5,8 @@
 //! `tokenizer.ggml.merges`, in that order and in the encoding of GGUF without
 //! the type tags: a string as its length (u64, little-endian) and its bytes, an
 //! array as its length (u64) and its elements, a token type as an i32; a key
-//! that is missing as a length of 0. Two files with the same fingerprint give
+//! that is missing as a length of 0. A pre-tokenizer that an older converter named otherwise counts
+//! by its name of today. Two files with the same fingerprint give
 //! every text the same tokens.
 //!
 //! The draft vocabularies carry it in their header (`# tokenizer: <kind>, <n>
@@ -24,9 +25,9 @@ pub fn fingerprint(gguf: &Gguf) -> String {
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    for key in ["tokenizer.ggml.model", "tokenizer.ggml.pre"] {
-        put(gguf.str(key).unwrap_or("").as_bytes());
-    }
+    put(gguf.str("tokenizer.ggml.model").unwrap_or("").as_bytes());
+    let pre = gguf.str("tokenizer.ggml.pre").unwrap_or("");
+    put(crate::vocab::current_pre(gguf, pre).as_bytes());
     let array = |key: &str| gguf.get(key).and_then(|value| value.as_array());
     for key in ["tokenizer.ggml.tokens", "tokenizer.ggml.token_type", "tokenizer.ggml.merges"] {
         let Some(values) = array(key) else {

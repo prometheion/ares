@@ -244,6 +244,16 @@ pub(crate) enum Pre {
     Inkling2,
 }
 
+/// The name of the file's pre-tokenizer (`tokenizer.ggml.pre`, here `name`) as converters write it
+/// today. Those older than `inkling2` wrote GPT-4o's `llama4` into Muse Glimmer's files, whose
+/// vocabulary and merges are the same.
+pub(crate) fn current_pre<'a>(gguf: &Gguf, name: &'a str) -> &'a str {
+    match name {
+        "llama4" if gguf.str("general.architecture") == Some("muse-glimmer") => "inkling2",
+        _ => name,
+    }
+}
+
 impl Vocab {
     pub(crate) fn load(gguf: &Gguf) -> Result<(Self, Pre)> {
         let model = string(gguf, "tokenizer.ggml.model")?
@@ -253,13 +263,10 @@ impl Vocab {
         }
         let pre_name = string(gguf, "tokenizer.ggml.pre")?
             .ok_or(Error::MissingKey { key: "tokenizer.ggml.pre" })?;
-        let pre = match pre_name {
+        let pre = match current_pre(gguf, pre_name) {
             "qwen35" => Pre::Qwen35,
             "qwen4" => Pre::Qwen4,
             "inkling2" => Pre::Inkling2,
-            // Converters older than the name wrote GPT-4o's into Muse Glimmer's files, whose
-            // vocabulary and merges are the same.
-            "llama4" if gguf.str("general.architecture") == Some("muse-glimmer") => Pre::Inkling2,
             other => return Err(Error::UnsupportedPre { pre: other.to_owned() }),
         };
         // These change the text before the vocabulary sees it, and only for other
