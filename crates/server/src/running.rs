@@ -322,7 +322,7 @@ mod tests {
     use super::*;
 
     fn progress(total: u32, cached: u32, processed: u32, seconds: u64) -> Progress {
-        Progress { total, cached, processed, elapsed: Duration::from_secs(seconds) }
+        Progress { total, cached, processed, elapsed: Duration::from_secs(seconds), replay: None }
     }
 
     /// The numbers of requests count from 1 here: `number` counts from the process's first id.
