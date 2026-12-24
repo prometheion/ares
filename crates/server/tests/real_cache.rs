@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use ares_testing::picks::{TokenPick, assert_close};
 use common::fresh;
-use common::process::{Client, Server, ares};
+use common::process::{Client, Server, ares, drafters_of};
 use common::{PICK_TOP, compared_model_file, model_file, picks_of, small_model_file, test_device};
 use serde_json::json;
 
@@ -165,6 +165,9 @@ fn question(station: u32) -> String {
 fn args(model: &Path, rest: &[&str]) -> Vec<String> {
     let mut args = vec!["--model".to_owned(), model.display().to_string()];
     args.extend(rest.iter().map(|arg| (*arg).to_owned()));
+    if let Some(drafters) = drafters_of(model).filter(|_| !rest.contains(&"--drafters")) {
+        args.extend(["--drafters".to_owned(), drafters.to_owned()]);
+    }
     args
 }
 

@@ -73,6 +73,9 @@ pub struct Site {
     /// The most RAM the model's engine may use. `None`: the loader's own
     /// default (the model is alone and the server's limit is not named).
     pub ram: Option<u64>,
+    /// The RAM the operator named, for the model or else for the server, whatever other models hold
+    /// of it: what is measured of a model once is kept for this.
+    pub named_ram: Option<u64>,
     /// Whether `ram` is what the server's limit has left next to the loaded
     /// models, and not a number the preset names.
     pub ram_is_rest: bool,
@@ -107,10 +110,10 @@ pub trait Loader: Send + Sync + 'static {
     fn load(&self, preset: &Preset, site: &Site) -> Result<Box<dyn Unit>, LoadFailure>;
 
     /// What [`Loader::fetch`] would fetch for the model of `preset` now, in
-    /// words; `None` when everything a load needs is there. Looks at the disk
-    /// alone; called from a thread that may block.
-    fn fetches(&self, preset: &Preset) -> Option<String> {
-        let _ = preset;
+    /// words, with the same `ram`; `None` when everything a load needs is there. Asks nothing of
+    /// the network; called from a thread that may block.
+    fn fetches(&self, preset: &Preset, ram: Option<u64>) -> Option<String> {
+        let _ = (preset, ram);
         None
     }
 
@@ -644,11 +647,12 @@ impl Shared {
         let booked: u64 = others().map(|loaded| loaded.ram).sum();
         let beside = others().next().is_some();
         let own = state.entries[index].preset.options.load.ram;
+        let named_ram = own.or(self.ram);
         // Without a limit of the server there is nothing to fit into: every
         // engine follows the memory the machine has, and they share it
         // through the one watch over it.
         let Some(limit) = self.ram else {
-            return Ok(Site { beside, ram: own, ram_is_rest: false, shared: None });
+            return Ok(Site { beside, ram: own, named_ram, ram_is_rest: false, shared: None });
         };
         let left = limit.saturating_sub(booked);
         match own {
@@ -656,12 +660,15 @@ impl Shared {
                 "its {own} bytes of RAM do not fit in the {left} bytes that the server's limit \
                  of {limit} bytes has left"
             )),
-            Some(own) => Ok(Site { beside, ram: Some(own), ram_is_rest: false, shared: None }),
+            Some(own) => {
+                Ok(Site { beside, ram: Some(own), named_ram, ram_is_rest: false, shared: None })
+            }
             // Alone, the whole of a limit the operator named is as asked; beside others, the
             // model shares it with those that name no part of their own.
             None => Ok(Site {
                 beside,
                 ram: Some(left),
+                named_ram,
                 ram_is_rest: beside,
                 shared: self.shared_room(state, Some(index)),
             }),
@@ -711,7 +718,9 @@ impl Shared {
         };
         let loader = self.loader.clone();
         let asked = preset.clone();
-        let look = tokio::task::spawn_blocking(move || loader.fetches(&asked));
+        // As the load has it, whose choices are kept for it.
+        let ram = asked.options.load.ram.or(self.ram);
+        let look = tokio::task::spawn_blocking(move || loader.fetches(&asked, ram));
         let Ok(Some(what)) = look.await else { return false };
         {
             let mut state = self.lock();

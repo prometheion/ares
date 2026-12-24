@@ -496,7 +496,9 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
         let attention = part.attention.clone().ok_or_else(|| invalid("attention kernels"))?;
         let geo = layer.at.geo;
         let s = part.s;
-        let (x, xn, p) = (part.at(s.x), part.at(s.xn), part.at(s.p));
+        // The norms are written over what they read: `xn` holds the hidden states of the last
+        // step's rows, which later launches and the carries still read ([`Driver::follow`]).
+        let (x, p) = (part.at(s.x), part.at(s.p));
         let (k_raw, k, v) = (part.at(s.w2), part.at(s.k), part.at(s.v));
         // Only the keys are wanted of what prepares attention's inputs: the
         // queries it computes next to them come from, and go to, memory
@@ -509,22 +511,24 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
             normal_rope: false,
         };
         // SAFETY: at the start of a step the step's scratch is free but for
+        // the last step's hidden states in `xn`, which nothing here writes,
         // the hidden states the driver gathered into `x` and the embeddings
         // in `p`; its buffers hold the step's rows of `d` values and of all
-        // KV heads of the block (`Part::open` sized them for it). Weights,
-        // tables and pool as in `Part::attend`.
+        // KV heads of the block (`Part::open` sized them for it). A norm may
+        // write the rows it reads. Weights, tables and pool as in
+        // `Part::attend`.
         unsafe {
-            part.kernels.rms_norm_f32(stream, p, part.w.at(w.enorm), xn, d, n, eps)?;
-            part.prepare(stream, xn, d, n, &[&w.proj_e], Prepared::default())?;
-            part.product(stream, &w.proj_e, xn, n, p)?;
-            part.kernels.rms_norm_f32(stream, x, part.w.at(w.hnorm), xn, d, n, eps)?;
-            part.prepare(stream, xn, d, n, &[&w.proj_h], Prepared::default())?;
-            part.product(stream, &w.proj_h, xn, n, x)?;
+            part.kernels.rms_norm_f32(stream, p, part.w.at(w.enorm), p, d, n, eps)?;
+            part.prepare(stream, p, d, n, &[&w.proj_e], Prepared::default())?;
+            part.product(stream, &w.proj_e, p, n, p)?;
+            part.kernels.rms_norm_f32(stream, x, part.w.at(w.hnorm), x, d, n, eps)?;
+            part.prepare(stream, x, d, n, &[&w.proj_h], Prepared::default())?;
+            part.product(stream, &w.proj_h, x, n, x)?;
             part.kernels.add_f32(stream, x, p, n * d)?;
-            part.kernels.rms_norm_f32(stream, x, part.w.at(w.block.attn_norm), xn, d, n, eps)?;
-            part.prepare(stream, xn, d, n, &[&a.k, &a.v], Prepared::default())?;
-            part.product(stream, &a.k, xn, n, k_raw)?;
-            part.product(stream, &a.v, xn, n, v)?;
+            part.kernels.rms_norm_f32(stream, x, part.w.at(w.block.attn_norm), x, d, n, eps)?;
+            part.prepare(stream, x, d, n, &[&a.k, &a.v], Prepared::default())?;
+            part.product(stream, &a.k, x, n, k_raw)?;
+            part.product(stream, &a.v, x, n, v)?;
             part.layers.rope_table(stream, rows.step, dims, part.at(s.rope), part.rope)?;
             part.layers.attn_prep(
                 stream,

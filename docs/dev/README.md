@@ -85,6 +85,9 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`qwen4exp-architecture.md`](studies/qwen4exp-architecture.md) | 2026-11-10 | The specification of `qwen4exp` (Qwen3.8 Flash-Next) |
 | [`muse-glimmer-architecture.md`](studies/muse-glimmer-architecture.md) | with the code | The specification of `muse-glimmer` (Muse Glimmer 1.5 30B's text transformer) that the CPU reference implements |
 | [`qwen4-dense.md`](studies/qwen4-dense.md) | 2026-12-07 | The dense Qwen4 before its release: what transformers and llama.cpp say, the shape Ares plans with, the file Ares reads |
+| [`deepseek-v41-flash.md`](studies/deepseek-v41-flash.md) | 2026-12-24 | DeepSeek-V4.1-Flash before it is built (#320): its exact mathematics against the engines that run it, the files, memory and speed on 12 to 32 GB of VRAM, requirements with tests, a build order |
+| [`general-pipelines.md`](studies/general-pipelines.md) | 2026-12-24 | The two pipelines made general: where a name or an assumption decides today, what six models that may come need, the description, the table of architectures, the tests and the steps |
+| [`mistral-5-nano.md`](studies/mistral-5-nano.md) | 2026-12-24 | Mistral 5 Nano (NemoChonk-Nano-95B-A7B) before it is built (#411): its exact mathematics, the files, memory and speed on 12 GB of VRAM, what the mixture pipeline assumes that it breaks, a build order around a tiny made-up model |
 | [`kv-real-data.md`](studies/kv-real-data.md) | 2026-11-09 | The K/V formats measured on attention data captured from real models |
 | [`feature-checklist.md`](studies/feature-checklist.md) | 2026-11-11 | What the other engines have, one row per capability, and where Ares stood |
 | [`engines-survey.md`](studies/engines-survey.md) | 2026-11-09 | Techniques of other engines worth taking, by feature |
@@ -93,6 +96,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`prefetch.md`](studies/prefetch.md) | 2026-11-27 | Prefetching experts from the SSD: other engines' code, a design under the drive's budget, predictors measured offline, a ranked plan |
 | [`basalt.md`](studies/basalt.md) | 2026-12-07 | What Ares can take from Basalt's Blackwell kernels, with ranked levers |
 | [`hyperflare-maya-mflashkv.md`](studies/hyperflare-maya-mflashkv.md) | 2026-12-15 | What Ares can take from Hyperflare, Project Maya and MFlashKV: 34 levers ranked, each checked against Ares and the licences |
+| [`radiance.md`](studies/radiance.md) | 2026-12-24 | Why Radiance reads prompts of Qwen4-35B-A3B at 12 000 tokens a second on an RX 9070 XT, where Ares's prompt time goes beside it, and what Ares can take, ranked |
 | [`llama-cpp-vulkan.md`](studies/llama-cpp-vulkan.md) | 2026-12-19 | What Ares can take from llama.cpp's Vulkan backend: driver workarounds, vendor paths, memory and host imports, submissions, subgroups and cooperative matrices, the per-driver issues filed |
 | [`llama-webui-routes.md`](studies/llama-webui-routes.md) | 2026-11-29 | The routes llama.cpp's web UI calls, and what Ares does with each |
 | [`strata-notes.md`](studies/strata-notes.md) | 2026-11-09 | Notes from reading Strata, the reference engine for Flash-Next |

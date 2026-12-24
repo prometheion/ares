@@ -29,13 +29,17 @@ use ares_hub::{Named, Quant};
 use serde::Serialize;
 
 use crate::load::{DeviceFacts, LoadError, outlook, refuse};
-use crate::plan::{Backend, LoadOptions, SplitKind};
+use crate::plan::{Backend, Drafter, LoadOptions, SplitKind};
 
 /// The rungs of a dense model, from the best: at least so many bits a weight, with room for at least
 /// so much context of all sequences together. 131072 is a long context the models serve (Muse
 /// Glimmer was trained for 1M); a quant that holds less than 65536 is not named (the owner,
 /// 2026-12-06: a realistic K and V, not a context on paper).
-const RUNGS: &[(f64, u32)] = &[(4.0, 131_072), (4.0, 65_536), (0.0, 65_536)];
+const RUNGS: &[(f64, u32)] = &[(4.0, 131_072), (4.0, USEFUL_CONTEXT), (0.0, USEFUL_CONTEXT)];
+
+/// The least context a model is of use with: no quant is named that holds less, and no drafter
+/// drafts by default whose VRAM leaves less where the model alone has it (`load/drafters`).
+pub(crate) const USEFUL_CONTEXT: u32 = 65_536;
 
 /// The quants above the 8-bit ones, which are never named: half or full precision is no better than
 /// 8 bits for these models and twice the bytes (the owner's decision on #187, 2026-12-06: up to the
@@ -241,19 +245,34 @@ fn view_of(
         Gguf::hollow(&header, bytes).map_err(|e| e.to_string())
     };
     let said = |e: LoadError| e.to_string();
-    let drafts = options.drafters.as_ref().map_or(named.mtp_by_default, |list| !list.is_empty());
+    let (block, dflash) = drafters_of(named, options);
     // A dense model goes to the dense pipeline's plan, as the load decides by the file.
     if crate::load::is_dense(&hollow(false)?).map_err(said)? {
         // With the block of a fetched drafter where the file has none.
-        let gguf = hollow(drafts)?;
-        let found = outlook::dense(&gguf, options, &machine.devices).map_err(said)?;
+        let gguf = hollow(block)?;
+        let outlook = |devices: &[DeviceFacts]| outlook::dense(&gguf, options, devices);
+        if dflash > 0 {
+            // The DFlash drafter lies on one device, the first of a split.
+            let mut devices = machine.devices.clone();
+            if let Some(first) = devices.first_mut() {
+                first.room = first.room.saturating_sub(dflash);
+            }
+            let found = outlook(&devices).map_err(said)?;
+            // By default it drafts where it leaves a useful context, as a load decides.
+            if options.drafters.is_some() || found.context >= USEFUL_CONTEXT {
+                let mut view = dense_view(named, quant, &found);
+                view.text += ", with its DFlash drafter";
+                return Ok(view);
+            }
+        }
+        let found = outlook(&machine.devices).map_err(said)?;
         Ok(dense_view(named, quant, &found))
     } else {
         // What the block keeps on the device besides the experts' slots: its tensors but its
         // experts' (which are in the tiers), and its pools and buffers.
         let gguf = hollow(false)?;
         let drafter =
-            if drafts { block_on_device(named, quant) + outlook::drafter_rows(&gguf) } else { 0 };
+            if block { block_on_device(named, quant) + outlook::drafter_rows(&gguf) } else { 0 };
         // The context follows the RAM: the plan is made with the RAM the engine would have.
         let options = LoadOptions { ram: Some(engine_ram(options, machine)), ..options.clone() };
         let found = outlook::experts(
@@ -272,6 +291,21 @@ fn view_of(
                 without(quant, Some(why.clone()), format!("does not load: {why}"))
             }
         })
+    }
+}
+
+/// The drafters a quant of `named` is planned with: whether its MTP block, and the bytes of its
+/// DFlash drafter. Without `--drafters` a model that has both is planned with the block, which
+/// drafts where nothing is measured; its first load measures whether the DFlash drafter joins it
+/// or takes its place, and takes it only where it leaves a useful context.
+fn drafters_of(named: &Named, options: &LoadOptions) -> (bool, u64) {
+    let bytes = named.dflash.as_ref().map_or(0, |dflash| dflash.file.bytes);
+    match &options.drafters {
+        Some(list) => {
+            let dflash = list.contains(&Drafter::Dflash);
+            (list.iter().any(|drafter| *drafter != Drafter::Dflash), if dflash { bytes } else { 0 })
+        }
+        None => (named.mtp_by_default, if named.mtp_by_default { 0 } else { bytes }),
     }
 }
 
@@ -711,6 +745,31 @@ mod tests {
         let without = of_with(MODEL, &machine, &none);
         let context = |found: &Recommendation| view(found, "UD-Q4_K_XL").context.unwrap();
         assert!(context(&without) > context(&of(MODEL, &machine)));
+    }
+
+    /// Muse Glimmer drafts with its DFlash drafter by default, which is counted where it leaves a
+    /// useful context, as a load decides; named, it is counted in every case.
+    #[test]
+    fn a_default_dflash_drafter_is_counted_where_it_leaves_a_useful_context() {
+        const MUSE: &str = "muse-glimmer";
+        let two = machine(vec![rtx_4070(0, 11.3), rtx_3060(1, 11.5)], true, 31);
+        let none = LoadOptions { drafters: Some(Vec::new()), ..options() };
+        let named = LoadOptions { drafters: Some(vec![Drafter::Dflash]), ..options() };
+        let quant = "UD-Q4_K_XL";
+        let with = of(MUSE, &two);
+        assert!(view(&with, quant).text.ends_with(", with its DFlash drafter"), "{with:?}");
+        assert!(!view(&of_with(MUSE, &two, &none), quant).text.contains("drafter"));
+        // One card of 12 GiB holds the smallest quant with a long context, or the drafter.
+        let one = machine(vec![rtx_4070(0, 11.3)], false, 31);
+        let quant = with.quants.iter().map(|view| view.quant).find(|quant| {
+            let alone = of_with(MUSE, &one, &none);
+            let drafts = of_with(MUSE, &one, &named);
+            let context = |found: &Recommendation| view(found, quant).context.unwrap_or(0);
+            context(&alone) >= USEFUL_CONTEXT && context(&drafts) < USEFUL_CONTEXT
+        });
+        let quant = quant.expect("a quant the drafter leaves no useful context");
+        let by_default = of(MUSE, &one);
+        assert_eq!(view(&by_default, quant), view(&of_with(MUSE, &one, &none), quant));
     }
 
     #[test]

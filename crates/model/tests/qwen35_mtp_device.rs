@@ -88,13 +88,15 @@ impl<B: Gpu> Rig<B> {
         w: &Weights<'_>,
         placement: &Placement,
         opts: &Options,
+        slots: u32,
     ) -> Self {
         let cells = 1024u32;
         let table_stride = cells.div_ceil(ENTRY_CELLS);
         let kernels = B::Kernels::load(device).unwrap();
         let mut ledger =
             Ledger::new(format!("{}{}", B::NAME, device.ordinal()), device.mem_info().unwrap().0);
-        let pool = u64::from(table_stride) * page_bytes(&c.shape(), placement, 0, opts);
+        let pages = slots * table_stride;
+        let pool = u64::from(pages) * page_bytes(&c.shape(), placement, 0, opts);
         let ram = PinnedRam::new(0);
         let part = Part::open(
             &c.shape(),
@@ -106,8 +108,8 @@ impl<B: Gpu> Rig<B> {
                 device,
                 kernels: &kernels,
                 ledger: &mut ledger,
-                max_slots: 1,
-                pages: table_stride,
+                max_slots: slots,
+                pages,
                 table_stride,
                 checkpoints: 0,
                 ram: &ram,
@@ -119,14 +121,16 @@ impl<B: Gpu> Rig<B> {
             stream: B::Stream::new(device).unwrap(),
             part,
             record: B::DeviceBuffer::new(device, 64 * 1024).unwrap(),
-            tables: B::DeviceBuffer::new(device, u64::from(table_stride) * 4).unwrap(),
+            tables: B::DeviceBuffer::new(device, u64::from(pages) * 4).unwrap(),
             pages: B::DeviceBuffer::new(device, pool).unwrap(),
             d: c.n_embd,
         };
-        let entries: Vec<u32> = (0..table_stride).map(|p| p | PAGE_ENTRY).collect();
+        let entries: Vec<u32> = (0..pages).map(|p| p | PAGE_ENTRY).collect();
         let bytes: Vec<u8> = entries.iter().flat_map(|e| e.to_le_bytes()).collect();
         rig.tables.write(0, &bytes).unwrap();
-        rig.part.update_table(0, 0, entries.iter().copied()).unwrap();
+        for (slot, entries) in entries.chunks(table_stride as usize).enumerate() {
+            rig.part.update_table(slot as u32, 0, entries.iter().copied()).unwrap();
+        }
         rig
     }
 
@@ -399,7 +403,7 @@ fn mtp_block_on<D: TestDevice>() {
             profile: Some(profile.clone()),
             ..Options::default()
         };
-        let mut rig = Rig::<D::Gpu>::open(device, &config, &weights, &placement, &opts);
+        let mut rig = Rig::<D::Gpu>::open(device, &config, &weights, &placement, &opts, 1);
         let bytes = rig.part.mtp_bytes().unwrap();
         println!(
             "{precision:?}: the part holds {:.1} MiB of weights (kept embedding rows, head, MTP block); the \
@@ -535,4 +539,67 @@ fn mtp_block_on<D: TestDevice>() {
             times.chain_ms / times.links.max(1) as f64
         );
     }
+}
+
+/// In a step of several sequences each keeps the hidden state of its own last row, whatever
+/// rows the block follows for the others: a sequence of one row in front of a window whose
+/// rows were all accepted.
+#[test]
+fn every_sequence_of_a_step_keeps_the_hidden_state_of_its_last_row() {
+    if common::gpu::enabled() {
+        hidden_states_kept_on::<ares_cuda::Device>();
+    }
+    if vulkan_enabled() {
+        hidden_states_kept_on::<ares_vulkan::Device>();
+    }
+}
+
+fn hidden_states_kept_on<D: TestDevice>() {
+    const WINDOW: usize = 5;
+    let file = common::synthetic_qwen35_nextn_path();
+    let gguf = Gguf::open(file.path()).unwrap();
+    let config = Config::from_gguf(&gguf).unwrap();
+    let weights = Weights::load(&gguf, &config).unwrap();
+    let d = config.n_embd;
+    let mut placement = Placement::single(&config.shape());
+    placement.devices[0].blocks = vec![None; config.n_layer];
+    let placement = placement.with_mtp(&config.shape(), None).unwrap();
+    let ordinal = std::env::var("ARES_TEST_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let device = D::open(ordinal);
+    let device = ares_gpu::device_of(&device);
+    let opts = Options { max_rows: 256, logit_rows: 8, window_rows: 8, ..Options::default() };
+    let mut rig = Rig::<D::Gpu>::open(device, &config, &weights, &placement, &opts, 2);
+
+    let segments = [
+        Segment { row0: 0, n_rows: 1, slot: 0, pos0: 0, direct: true },
+        Segment { row0: 1, n_rows: WINDOW as u32, slot: 1, pos0: 0, direct: false },
+    ];
+    let tokens: Vec<u32> = (1..=1 + WINDOW as u32).collect();
+    let hidden: Vec<f32> =
+        (0..(1 + WINDOW) * d).map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0).collect();
+    let record = StepRecord::new(&segments, &tokens, None, &[]).unwrap();
+    rig.record.write(0, record.as_bytes()).unwrap();
+    let env = StepEnv {
+        trees: &[],
+        tree_parents: &[],
+        stream: &rig.stream,
+        step: rig.record.ptr(),
+        dims: record.dims(),
+        tokens: &tokens,
+        segments: &segments,
+        tables: rig.tables.ptr(),
+        pages: rig.pages.ptr(),
+        exchange: None,
+        replay: &[],
+    };
+    rig.part.enqueue_mtp_step(&env, &hidden).unwrap();
+    rig.part.commit_windows([(1, 0, WINDOW as u32)]);
+    rig.part.mtp_follow(&rig.stream, rig.tables.ptr(), rig.pages.ptr()).unwrap();
+    rig.stream.synchronize().unwrap();
+
+    let mut bytes = vec![0u8; 2 * d * 4];
+    rig.part.mtp_carry().unwrap().read(0, &mut bytes).unwrap();
+    let kept = floats(&bytes);
+    assert_eq!(bits(&kept[d..]), bits(&hidden[WINDOW * d..]), "the window's last row");
+    assert_eq!(bits(&kept[..d]), bits(&hidden[..d]), "the row in front of the window");
 }

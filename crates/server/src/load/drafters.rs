@@ -1,41 +1,39 @@
 //! The drafters of a load: which file each of them is, the files that are written of it in four and
-//! in two bits, and which of those is kept.
+//! in two bits, which of those is kept, and which of the drafters draft.
 //!
 //! `--drafters` names a kind (`mtp`, `dflash`) or a file. A kind is the block of the model file, or
-//! the model's official drafter, which [`fetch`] brings. Of every drafter two smaller files are
-//! written into the models directory (`ares_model::drafters`); the first load of a model with it
-//! loads the model with each in turn and counts the drafts that are accepted ([`super::acceptance`]),
-//! and the smallest that surely drafts as well as the drafter as it is is kept ([`decide`],
-//! [`Measured::is_as_good_as`]: by a margin beyond the spread of its chains). Every load after
-//! that takes the kept file without looking further.
+//! the model's official drafter, which [`fetch`] brings. Without the option a model may draft with
+//! every drafter it has ([`wanted`]). Of every drafter two smaller files are written into the models
+//! directory (`ares_model::drafters`).
+//!
+//! What is not decided yet is measured at the first load, all of it as one plan with one limit
+//! ([`survey`]):
+//!
+//! - **the form of a drafter**: the smallest that surely drafts as well as the drafter as it is
+//!   ([`Measured::is_as_good_as`](super::acceptance::Measured::is_as_good_as): by a margin beyond
+//!   the spread of its chains). It is kept for the model file (`<model>-<kind>-<source>.choice`);
+//! - **which of them draft**, where `--drafters` does not say it (#492): the MTP block, the DFlash
+//!   drafter, both or none, by the speed of whole answers; and whether a mixture's DFlash drafter
+//!   runs on a device the model does not use. A drafter takes VRAM that the experts' tiers or the
+//!   context would have, and its windows read experts that may be in no tier, so it depends on the
+//!   setup: the devices, `--vram`, `--ram`, the split, the context, the sequences and the formats
+//!   of K and V. It is kept for that ([`KeptLineup`]: `<model>.<hash of the setup>.lineup`), and a load
+//!   with another setup, or another build of Ares, measures once for it. What was named drafts.
+//!
+//! Every load after that takes what is kept without looking further.
 //!
 //! What a drafter decides is how many drafts are accepted, never what the model says. So a drafter
 //! that cannot be had is no failure of a load: the model is loaded without it, and the log says so.
-//!
-//! **Whether the MTP block of a mixture pays at all** (#184, #192). A mixture's block takes VRAM
-//! that the experts' tiers would have, and its windows read experts that may be in no tier: on
-//! some devices the model is faster without it. So where the block drafts by default (no
-//! `--drafters`; a model the table knows with `Named::mtp_by_default`, or a file of a model the
-//! table does not know that carries the block), the first load with a setup (the devices,
-//! `--vram`, `--ram`, the split, the context, the sequences and the formats of K and V) measures
-//! the model's speed with the block, without it and with it again, as a server drafts
-//! ([`acceptance::speed`]). Each measurement with the block is set against the one without
-//! ([`acceptance::Speed::pays_against`]: answers surely faster, and prompts and short answers not
-//! surely slower, or by at most 5 % where the answers gain at least four times as much). Where
-//! both say it pays it drafts, where neither does it is left out, and where they disagree the
-//! drift of the machine was larger than what the block changes, and the default stands.
-//! The verdict is kept beside the choice of the block's file, a file per setup and build
-//! (`<model>-mtp-<source>.<hash of the setup>.pays`, which names the setup); a load with another
-//! setup, or another build of Ares, measures once for it. Named, the block is used.
+//! One that does not fit is loaded in a smaller form ([`survey::Bench::smaller`]).
 
-use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use ares_api::Engine;
 use ares_core::units::Bytes;
 use ares_gguf::{Gguf, Writer};
 use ares_hub::dir::write_whole;
@@ -43,11 +41,18 @@ use ares_hub::{Dir, FetchError, Hub, Kept, Named, Single};
 use ares_model::drafters::{About, Full, Kind, Level, Work, is_written};
 use ares_model::files::fingerprint;
 
-use super::acceptance::Measured;
-use super::{LoadError, Loaded, VRAM_HEADROOM, acceptance, refuse};
+pub(crate) use self::survey::LIMIT;
+use self::survey::{
+    Asks, Bench, Chosen, Failed, Forms, Found, GaveWay, How, Lineup, Place, Verdict,
+};
+use super::acceptance::{self, Asked, Measured, Time, Within};
+use super::{LoadError, Loaded, VRAM_HEADROOM, refuse};
 use crate::models::{Drafting, LeftOut};
 use crate::names;
 use crate::plan::{DraftDevice, Drafter, LoadOptions, SplitKind};
+
+/// What the name of a file ends in that says which drafters draft with a setup ([`KeptLineup`]).
+const LINEUP: &str = ".lineup";
 
 /// The directory of the drafters in the models directory, and in it the one of their downloads.
 const DRAFTERS: &str = "drafters";
@@ -100,19 +105,69 @@ fn blame_of(before: Option<&Rooms>, after: Option<&Rooms>) -> Blame {
 /// once per server start, since what held a drafter out may have been the machine's at the time.
 static RETRIED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
+/// The lineups that were left out for want of room beside other models ([`Choosing`]): the first load
+/// of the model alone tries them again, once per server start.
+static BESIDE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// The verdicts no file could be written for (a models directory that is read only), by the path of
+/// the file: they hold while this process runs, so that not every load measures again.
+static UNWRITTEN: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+
+/// The verdict kept as `path`, in this process where no file could be written.
+fn read_kept(path: &Path) -> Option<String> {
+    let unwritten = UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    unwritten.get(path).cloned().or_else(|| fs::read_to_string(path).ok())
+}
+
+/// Keeps a verdict as `path`; where it cannot be written, in this process, and the error is said.
+fn write_kept(path: &Path, text: String) -> std::io::Result<()> {
+    let parent = path.parent().map_or(Ok(()), fs::create_dir_all);
+    let written = parent.and_then(|()| write_whole(path, text.as_bytes()));
+    let mut unwritten = UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    match &written {
+        Ok(()) => unwritten.remove(path),
+        Err(_) => unwritten.insert(path.to_owned(), text),
+    };
+    written
+}
+
+/// The downloads of drafters nobody named that failed, and why: each is tried once by a process, so
+/// that a machine without the network does not wait for it at every load.
+static UNFETCHED: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+
+/// Why the download at `path` is not tried again by this process ([`UNFETCHED`]).
+fn unfetched(path: &Path) -> Option<String> {
+    UNFETCHED.lock().unwrap_or_else(|e| e.into_inner()).get(path).cloned()
+}
+
+/// The most the download of a drafter nobody named may hold up a load.
+const FETCH_LIMIT: Duration = Duration::from_secs(300);
+
 /// What was chosen of the drafters of the models directory `dir` since `since`, a line each:
-/// `mtp: q4 kept (Q4: 1.13 drafts of three are right, ...)`.
+/// `mtp: q4 kept (Q4: 1.13 drafts of three are right, ...)`, and which of them draft.
 pub(crate) fn chosen_since(dir: &Dir, since: std::time::SystemTime) -> Vec<String> {
     let Ok(entries) = fs::read_dir(dir.root().join(DRAFTERS)) else { return Vec::new() };
     let mut lines = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.strip_suffix(".choice") else { continue };
+        let stem = name.strip_suffix(".choice");
+        if stem.is_none() && !name.ends_with(LINEUP) {
+            continue;
+        }
         let fresh = entry.metadata().and_then(|found| found.modified()).is_ok_and(|at| at >= since);
         let Ok(text) = fs::read_to_string(entry.path()) else { continue };
         if !fresh {
             continue;
         }
+        let Some(stem) = stem else {
+            if let Some(kept) = KeptLineup::read(&text) {
+                // The speeds, without how they compare.
+                let speed = |part: &&str| part.contains(" tok/s");
+                let speeds = super::join(kept.why.split("; ").filter(speed), "; ");
+                lines.push(format!("{}: what drafts on this machine ({speeds})", kept.lineup));
+            }
+            continue;
+        };
         // `<model>-<kind>-<source>`, and the choice, the encoder and what was measured.
         let kind = stem.split('-').nth(1).unwrap_or("drafter");
         let mut said = text.lines();
@@ -266,15 +321,23 @@ fn older_said(named: &Named, title: &str, by_name: bool, by_default: bool) -> St
 fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafter>), LoadError> {
     // A model the table knows drafts with its MTP block by default where the table says so, by
     // name or by a file of its family; a file the table does not know drafts with the block it
-    // carries. A mixture's block by default is weighed then (`weigh_block`), and an older block
-    // is left out unless `--drafters` names it.
+    // carries. An older block is left out unless `--drafters` names it. The official DFlash
+    // drafter drafts by default too, where the table has one, but under a layer split, for which
+    // it is not built. Which of them do is measured where there is a choice ([`survey`]).
     let block = Full::mtp(gguf).is_some();
     let named = named_of(options, gguf);
     let wants_block = named.map_or(block, |named| named.mtp_by_default);
+    let wants_dflash =
+        named.is_some_and(|n| n.dflash.is_some()) && options.split != Some(SplitKind::Layer);
     let list = match &options.drafters {
         Some(list) => list.clone(),
-        None if wants_block && older_by_default(options, gguf).is_none() => vec![Drafter::Mtp],
-        None => Vec::new(),
+        None => {
+            // A device named for the DFlash drafter is for it alone.
+            let own = matches!(options.draft_device, Some(DraftDevice::Own(..))) && wants_dflash;
+            let mtp = wants_block && !own && older_by_default(options, gguf).is_none();
+            let mtp = mtp.then_some(Drafter::Mtp);
+            mtp.into_iter().chain(wants_dflash.then_some(Drafter::Dflash)).collect()
+        }
     };
     let official = |kind: Kind| {
         let Some(named) = named else {
@@ -414,9 +477,30 @@ struct Files {
     setup: String,
 }
 
+/// A hash of the text of a setup (FNV-1a), which names the files kept for it: loads with other
+/// devices or options keep theirs.
+fn hash_of(setup: &str) -> String {
+    let hash = setup
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    format!("{hash:016x}")
+}
+
+/// How often a decision is tried that the time was not enough for, or that stayed open: at the
+/// first loads of so many starts of the server.
+const TRIES: u32 = 2;
+
+/// What loaded without a decision with a setup ([`Files::held`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Held {
+    choice: Choice,
+    /// The loads whose time was over before it was decided.
+    late: Option<u32>,
+}
+
 /// What was kept of a drafter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Choice {
+pub(super) enum Choice {
     AsItIs,
     Level(Level),
     /// No form of it loaded at the first load with a setup, and the model loaded without it: it is
@@ -430,6 +514,16 @@ impl Choice {
             Choice::AsItIs => "file",
             Choice::Level(level) => level.name(),
             Choice::Without => "none",
+        }
+    }
+
+    /// Its name in the log.
+    fn title(self) -> &'static str {
+        match self {
+            Choice::AsItIs => "the drafter as it is",
+            Choice::Level(Level::Q4) => "Q4",
+            Choice::Level(Level::Q2) => "Q2",
+            Choice::Without => "the model without it",
         }
     }
 
@@ -468,7 +562,7 @@ impl Files {
             stem: format!("{model}-{}-{source}", wanted.kind.name()),
             kind: wanted.kind,
             about: About { model, source },
-            setup: setup(options),
+            setup: setup(options, gguf),
         })
     }
 
@@ -480,30 +574,16 @@ impl Files {
         self.dir.join(format!("{}.choice", self.stem))
     }
 
-    /// Where the verdict on whether the drafter pays at all on `setup` is kept: a file per setup,
-    /// named by a hash of it (FNV-1a), so that loads with other devices or options keep theirs.
-    fn pays_file(&self, setup: &str) -> PathBuf {
-        self.by_setup(setup, "pays")
-    }
-
-    /// A file of `setup`, named by a hash of it (FNV-1a), with the extension `what`.
-    fn by_setup(&self, setup: &str, what: &str) -> PathBuf {
-        let hash = setup.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
-        });
-        self.dir.join(format!("{}.{hash:016x}.{what}", self.stem))
-    }
-
     /// Where what loaded without a decision is kept for the setup of this load: it says nothing of
     /// another context, other devices or other limits, which decide for themselves.
     fn held_file(&self) -> PathBuf {
-        self.by_setup(&self.setup, "held")
+        self.dir.join(format!("{}.{}.held", self.stem, hash_of(&self.setup)))
     }
 
     /// What loaded without a decision with the setup of this load, by the encoders of this build,
     /// where it is there.
-    fn held(&self) -> Option<Choice> {
-        let text = fs::read_to_string(self.held_file()).ok()?;
+    fn held(&self) -> Option<Held> {
+        let text = read_kept(&self.held_file())?;
         let mut lines = text.lines();
         let choice = Choice::of(lines.next()?.trim())?;
         let ours = lines.next()? == format!("setup {}", self.setup)
@@ -512,22 +592,25 @@ impl Files {
             Choice::Level(level) => self.has(level),
             Choice::AsItIs | Choice::Without => true,
         };
-        (ours && there).then_some(choice)
+        let late = lines.next().and_then(|line| line.strip_prefix("late ")?.parse().ok());
+        (ours && there).then_some(Held { choice, late })
     }
 
-    /// Keeps `choice` for the setup of this load alone, with why nothing was decided. Nothing is
-    /// removed: another setup may decide, and a download is not fetched again.
-    /// Kept now, it counts as tried in this process: the next server start tries it again.
-    fn keep_held(&self, choice: Choice, why: &str) -> std::io::Result<()> {
+    /// Keeps `choice` for the setup of this load alone, with why nothing was decided; `late` counts
+    /// the loads whose time was over before it was. Nothing is removed: another setup may decide,
+    /// and a download is not fetched again. Kept now, it counts as tried in this process: the next
+    /// server start tries it again, one that was late only so often ([`TRIES`]).
+    fn keep_held(&self, choice: Choice, late: Option<u32>, why: &str) -> std::io::Result<()> {
+        let late = late.map(|tries| format!("late {tries}\n")).unwrap_or_default();
         let text = format!(
-            "{}\nsetup {}\nencoder {}\n{why}\n",
+            "{}\nsetup {}\nencoder {}\n{late}{why}\n",
             choice.name(),
             self.setup,
             self.kind.encoder()
         );
-        write_whole(&self.held_file(), text.as_bytes())?;
+        let written = write_kept(&self.held_file(), text);
         self.mark_retried();
-        Ok(())
+        written
     }
 
     /// Whether this process has tried the verdict held for this setup again ([`RETRIED`]).
@@ -543,6 +626,7 @@ impl Files {
     /// Removes the verdict held for this setup: the drafter loaded when it was tried again.
     fn drop_held(&self) {
         let path = self.held_file();
+        UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
         match fs::remove_file(&path) {
             Ok(()) => tracing::info!(
                 "the drafter loads with these devices and options now: {} is removed",
@@ -553,23 +637,18 @@ impl Files {
         }
     }
 
-    /// The verdict kept for `setup`: whether the model drafts with it there.
-    fn paid(&self, setup: &str) -> Option<bool> {
-        let text = fs::read_to_string(self.pays_file(setup)).ok()?;
-        let mut lines = text.lines();
-        let verdict = lines.next()?;
-        (lines.next()? == format!("setup {setup}")).then_some(verdict == "drafts")
+    /// The bytes of the file that was written of `form`.
+    fn size(&self, form: Choice) -> Option<u64> {
+        let Choice::Level(level) = form else { return None };
+        fs::metadata(self.level(level)).ok().map(|file| file.len())
     }
 
-    fn keep_paid(&self, pays: bool, setup: &str, why: &str) -> std::io::Result<()> {
-        let verdict = if pays { "drafts" } else { "none" };
-        let text = format!(
-            "{verdict}\nsetup {setup}\n{why}\nmodel {}, measured by ares {}. Without this file Ares \
-             measures again.\n",
-            self.about.model,
-            env!("CARGO_PKG_VERSION")
-        );
-        write_whole(&self.pays_file(setup), text.as_bytes())
+    /// `form` as the log says it, with its size where a file was written of it.
+    fn said(&self, form: Choice) -> String {
+        match self.size(form) {
+            Some(bytes) => format!("{} ({})", form.title(), Bytes(bytes)),
+            None => form.title().to_owned(),
+        }
     }
 
     /// Whether the file of `level` is there, as this build writes it.
@@ -580,7 +659,7 @@ impl Files {
 
     /// What was chosen by the encoders of this build. Its file may be gone: made again it is the same.
     fn chosen(&self) -> Option<Choice> {
-        let text = fs::read_to_string(self.choice()).ok()?;
+        let text = read_kept(&self.choice())?;
         let encoder = format!("encoder {}", self.kind.encoder());
         let choice = Choice::of(text.lines().next()?.trim())?;
         text.lines().any(|line| line == encoder).then_some(choice)
@@ -608,7 +687,7 @@ impl Files {
     /// Keeps `choice` with what it was made by, and removes what it was chosen from.
     fn keep(&self, choice: Choice, why: &str) -> std::io::Result<()> {
         let text = format!("{}\nencoder {}\n{why}\n", choice.name(), self.kind.encoder());
-        write_whole(&self.choice(), text.as_bytes())?;
+        write_kept(&self.choice(), text)?;
         for level in Level::ALL {
             if choice != Choice::Level(level) {
                 match fs::remove_file(self.level(level)) {
@@ -623,32 +702,13 @@ impl Files {
     }
 }
 
-/// A load of a drafter that may be kept.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct Candidate {
-    choice: Choice,
-    drafter: Drafter,
-    bytes: u64,
-}
-
-impl Candidate {
-    fn title(&self) -> &'static str {
-        match self.choice {
-            Choice::AsItIs => "the drafter as it is",
-            Choice::Level(Level::Q4) => "Q4",
-            Choice::Level(Level::Q2) => "Q2",
-            Choice::Without => "the model without it",
-        }
-    }
-}
-
 /// What a load does about one drafter.
 #[derive(Debug, Clone, PartialEq)]
 enum State {
-    /// This is the one, and nothing is to be chosen.
-    Settled(Drafter),
+    /// This form is the one, and nothing is to be chosen.
+    Settled(Choice),
     /// One of these is chosen, of which the first is what the others are held against.
-    Open(Vec<Candidate>),
+    Open(Vec<Choice>),
     /// It is not there, and why.
     Missing(String),
 }
@@ -721,114 +781,124 @@ fn make(
     Ok(())
 }
 
-/// What is done about `wanted` in a load of the model of `gguf`. With [`Mode::Decide`] what is to be
-/// chosen from is written, where it is not there, and a verdict held for this setup is tried again
-/// once per server start: its files go to `retrying`.
+/// What is done about `wanted` in a load of the model of `gguf`, whose files are `files` (or why
+/// there is no directory for them, which refuses only a drafter that was `named`). With [`Mode::Decide`] what is to be chosen from is written, where
+/// it is not there, and a verdict held for this setup is tried again once per server start (`true`
+/// with the state).
 fn state(
-    options: &LoadOptions,
     gguf: &Gguf,
     wanted: &Wanted,
+    files: Result<&Files, &str>,
+    dir: Option<&Dir>,
     mode: Mode,
+    named: bool,
     stop: &AtomicBool,
-    retrying: &mut Vec<Files>,
-) -> Result<State, LoadError> {
-    let as_it_is = wanted.as_it_is().map(State::Settled);
-    let unkept = |why: String, as_it_is: Option<State>| {
-        tracing::warn!("drafter {}: {why}", wanted.kind.name());
-        as_it_is.unwrap_or(State::Missing(why))
+) -> Result<(State, bool), LoadError> {
+    let there = wanted.as_it_is().is_some();
+    let as_it_is = State::Settled(Choice::AsItIs);
+    let (files, dir) = match (files, dir) {
+        (Ok(files), Some(dir)) => (files, dir),
+        (files, _) => {
+            let why = files.err().unwrap_or("there is no models directory");
+            if !there && named {
+                return Err(refuse(why));
+            }
+            if !there {
+                return Ok((State::Missing(why.to_owned()), false));
+            }
+            if mode == Mode::Decide {
+                let kind = wanted.kind.name();
+                tracing::warn!("drafter {kind}: it is used as it is: {why}");
+            }
+            return Ok((as_it_is, false));
+        }
     };
-    let dir = match names::dir(options) {
-        Ok(dir) => dir,
-        Err(LoadError::Options(why)) if as_it_is.is_some() && mode == Mode::Decide => {
-            return Ok(unkept(format!("it is used as it is: {why}"), as_it_is));
-        }
-        Err(_) if as_it_is.is_some() => return Ok(as_it_is.expect("just looked")),
-        Err(error) => return Err(error),
-    };
-    let files = Files::of(&dir, gguf, wanted, options)?;
-    // What was decided, else what loaded without a decision with this setup, which is tried again
-    // at the first load after the server starts: what held it may have been the machine's (#302).
-    let kept = files.kept();
-    let held = match kept.is_none().then(|| files.held()).flatten() {
-        Some(choice) if mode == Mode::Decide && !files.retried() => {
-            tracing::info!(
-                "drafter {}: the verdict \"{}\" held for these devices and options is tried again, \
-                 once per server start ({})",
-                wanted.kind.name(),
-                choice.name(),
-                files.held_file().display()
-            );
-            retrying.push(files.clone());
-            None
-        }
-        held => held,
-    };
-    match kept.or(held) {
-        Some(Choice::Level(level)) => {
-            return Ok(State::Settled(Drafter::File(files.level(level))));
-        }
-        Some(Choice::AsItIs) if as_it_is.is_some() => {
-            return Ok(as_it_is.expect("just looked"));
-        }
+    // What loaded without a decision with this setup, else what was decided. The first is tried
+    // again at the first load after the server starts: what held it may have been the machine's
+    // (#302).
+    let held = files.held();
+    let again = held.is_some_and(|held| held.late.is_none_or(|tries| tries < TRIES))
+        && mode == Mode::Decide
+        && !files.retried();
+    let held = held.map(|held| held.choice);
+    if again {
+        tracing::info!(
+            "drafter {}: the verdict \"{}\" held for these devices and options is tried again, once \
+             per server start ({})",
+            wanted.kind.name(),
+            held.map_or("", Choice::name),
+            files.held_file().display()
+        );
+    }
+    match held.filter(|_| !again).or_else(|| files.kept()) {
         Some(Choice::Without) => {
-            return Ok(State::Missing(format!(
+            let why = format!(
                 "no form of it loaded with these devices and options, and the model did without \
                  it ({}; the first load after the server starts tries it again, and so does a \
                  load after that file is deleted)",
                 files.held_file().display()
-            )));
+            );
+            return Ok((State::Missing(why), again));
+        }
+        Some(choice) if there || choice != Choice::AsItIs => {
+            return Ok((State::Settled(choice), again));
         }
         _ => {}
     }
-    let candidate = |level: Level| Candidate {
-        choice: Choice::Level(level),
-        drafter: Drafter::File(files.level(level)),
-        bytes: fs::metadata(files.level(level)).map_or(0, |file| file.len()),
-    };
     let Origin::Official(single) = &wanted.origin else {
         if mode == Mode::UseKept {
-            return Ok(as_it_is.expect("a drafter that is there"));
+            return Ok((as_it_is, again));
         }
         let source = open_source(wanted, gguf)?;
-        let Some(full) = Full::of(&source) else {
-            return Ok(as_it_is.expect("a drafter that is there"));
-        };
+        let Some(full) = Full::of(&source) else { return Ok((as_it_is, again)) };
         let levels = files.levels(&full, false);
         if levels.is_empty() {
-            return Ok(as_it_is.expect("a drafter that is there"));
+            return Ok((as_it_is, again));
         }
         let missing = levels.iter().filter(|level| !files.has(**level));
         let need = missing.map(|level| full.bytes_at(*level)).sum();
-        let made = ares_hub::fetch::has_room(&dir, need)
+        let made = ares_hub::fetch::has_room(dir, need)
             .map_err(|e| e.to_string())
-            .and_then(|()| make(&full, &files, &levels, &wanted.title(), work(stop, false)));
+            .and_then(|()| make(&full, files, &levels, &wanted.title(), work(stop, false)));
         if let Err(why) = made {
-            return Ok(unkept(
-                format!("it is used as it is, since no smaller file of it is kept: {why}"),
-                as_it_is,
-            ));
+            tracing::warn!(
+                "drafter {}: it is used as it is, since no smaller file of it is kept: {why}",
+                wanted.kind.name()
+            );
+            return Ok((as_it_is, again));
         }
-        if let Some(Choice::Level(level)) = files.kept() {
-            return Ok(State::Settled(Drafter::File(files.level(level))));
+        if let Some(choice) = files.kept() {
+            return Ok((State::Settled(choice), again));
         }
-        let drafter = wanted.as_it_is().expect("a drafter that is there");
-        let baseline = Candidate { choice: Choice::AsItIs, drafter, bytes: full.bytes() };
-        let smaller = levels.iter().rev().map(|level| candidate(*level));
-        return Ok(State::Open(std::iter::once(baseline).chain(smaller).collect()));
+        let smaller = levels.iter().rev().map(|level| Choice::Level(*level));
+        let forms = std::iter::once(Choice::AsItIs).chain(smaller).collect();
+        return Ok((State::Open(forms), again));
     };
     // Q4 is to a download what the drafter as it is is to one that was there.
+    let (q4, q2) = (Choice::Level(Level::Q4), Choice::Level(Level::Q2));
     if files.has(Level::Q4) {
-        return Ok(match mode == Mode::Decide && files.has(Level::Q2) {
-            true => State::Open(vec![candidate(Level::Q4), candidate(Level::Q2)]),
-            false => State::Settled(Drafter::File(files.level(Level::Q4))),
-        });
+        let state = match mode == Mode::Decide && files.has(Level::Q2) {
+            true => State::Open(vec![q4, q2]),
+            false => State::Settled(q4),
+        };
+        return Ok((state, again));
     }
     let place = dir.below(DOWNLOADS).path(&single.source, &single.file);
-    Ok(State::Missing(format!(
+    if let Some(failed) = unfetched(&place).filter(|_| !named) {
+        let why = format!(
+            "{} is not there, and the server tries again to fetch it at its next start, or for a \
+             load with --drafters {}: {failed}",
+            wanted.title(),
+            wanted.kind.name()
+        );
+        return Ok((State::Missing(why), again));
+    }
+    let why = format!(
         "{} is not there. Without the network, place the file by hand as {}",
         wanted.title(),
         place.display()
-    )))
+    );
+    Ok((State::Missing(why), again))
 }
 
 /// The drafters of `options` (a model whose files are there) that are fetched, with their files,
@@ -839,8 +909,17 @@ fn to_fetch(
     gguf: &Gguf,
 ) -> Result<Vec<(Wanted, &'static Single, Files)>, LoadError> {
     let mut missing = Vec::new();
-    for wanted in wanted(options, gguf)?.0 {
+    let found = wanted(options, gguf)?.0;
+    // A drafter that was measured not to draft with this setup is not fetched again for it.
+    let kept = match found.len() {
+        0 => None,
+        _ => Choosing::of(options, gguf, &found, dir)?.kept(Mode::Decide),
+    };
+    for wanted in found {
         let Origin::Official(single) = wanted.origin else { continue };
+        if kept.as_ref().is_some_and(|kept| !kept.takes_part(wanted.kind)) {
+            continue;
+        }
         let files = Files::of(dir, gguf, &wanted, options)?;
         let there = files.has(Level::Q4) && files.has(Level::Q2);
         if files.kept().is_none_or(|choice| choice == Choice::AsItIs) && !there {
@@ -850,12 +929,28 @@ fn to_fetch(
     Ok(missing)
 }
 
+/// [`to_fetch`], without those nobody named whose download has failed in this process.
+fn to_fetch_now(
+    dir: &Dir,
+    options: &LoadOptions,
+    gguf: &Gguf,
+) -> Result<Vec<(Wanted, &'static Single, Files)>, LoadError> {
+    let mut missing = to_fetch(dir, options, gguf)?;
+    if options.drafters.is_none() {
+        let downloads = dir.below(DOWNLOADS);
+        missing.retain(|(_, single, _)| {
+            unfetched(&downloads.path(&single.source, &single.file)).is_none()
+        });
+    }
+    Ok(missing)
+}
+
 /// What of the drafters of `options` is still to be fetched, in words; `None` where nothing is, and
 /// where that cannot be said (which the load then does). Looks at the disk alone.
 pub(super) fn missing(options: &LoadOptions) -> Option<String> {
     let options = names::resolve(options).ok()?;
     let gguf = options.open_model().ok()?;
-    let missing = to_fetch(&names::dir(&options).ok()?, &options, &gguf).ok()?;
+    let missing = to_fetch_now(&names::dir(&options).ok()?, &options, &gguf).ok()?;
     let (wanted, single, _) = missing.first()?;
     Some(format!("the drafter {} ({})", wanted.title(), Bytes(single.file.bytes)))
 }
@@ -874,8 +969,17 @@ pub(crate) fn downloading(options: &LoadOptions) -> Vec<(&'static Single, Dir)> 
 
 /// Fetches the drafters of `options` (a model whose files are there) that are not there, writes them
 /// in four and in two bits and removes what was fetched. One that cannot be had is no failure, and
-/// the log says why; only one that the drive has no room for is.
-pub(super) fn fetch(hub: &Hub, options: &LoadOptions, stop: &AtomicBool) -> Result<(), LoadError> {
+/// the log says why; only one that was named and that the drive has no room for is.
+///
+/// A drafter nobody named does not hold up the model: it is tried once by a process, for some seconds
+/// where there is no network and for [`FETCH_LIMIT`] at the most where it is slow; what came of it
+/// stays. `patient`: whoever asks waits for it as for one that is named (`ares setup`).
+pub(super) fn fetch(
+    hub: &Hub,
+    options: &LoadOptions,
+    patient: bool,
+    stop: &AtomicBool,
+) -> Result<(), LoadError> {
     if options.drafters.as_ref().is_some_and(Vec::is_empty) {
         return Ok(());
     }
@@ -884,7 +988,12 @@ pub(super) fn fetch(hub: &Hub, options: &LoadOptions, stop: &AtomicBool) -> Resu
     if !wanted(options, &gguf)?.0.iter().any(official) {
         return Ok(());
     }
-    fetch_into(hub, &names::dir(options)?, options, &gguf, stop)
+    match names::dir(options) {
+        Ok(dir) => fetch_into(hub, &dir, options, &gguf, patient, stop),
+        // The model loads without it, and says why ([`state`]).
+        Err(_) if options.drafters.is_none() => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn fetch_into(
@@ -892,16 +1001,40 @@ fn fetch_into(
     dir: &Dir,
     options: &LoadOptions,
     gguf: &Gguf,
+    patient: bool,
     stop: &AtomicBool,
 ) -> Result<(), LoadError> {
-    let missing = to_fetch(dir, options, gguf)?;
+    let missing = match patient {
+        true => to_fetch(dir, options, gguf)?,
+        false => to_fetch_now(dir, options, gguf)?,
+    };
     if missing.is_empty() {
         return Ok(());
     }
     check(gguf, options)?;
+    // Optional: without the network the model loads without it, and is not held back by a part
+    // an earlier start left.
+    let unasked = options.drafters.is_none() && !patient;
+    let hub = if unasked { hub.unasked(FETCH_LIMIT) } else { hub.optional() };
+    let block = Full::mtp(gguf).is_some();
     for (wanted, single, files) in missing {
-        match get(hub, dir, &wanted, single, &files, stop) {
+        let skip = match wanted.kind {
+            Kind::Dflash if block => "--drafters mtp or none loads without it",
+            _ => "--drafters none loads without it",
+        };
+        let skip = match unasked {
+            true => format!(
+                "; it is given up where it would take longer than {} minutes, and {skip}",
+                FETCH_LIMIT.as_secs() / 60
+            ),
+            false => String::new(),
+        };
+        match get(&hub, dir, &wanted, single, &files, &skip, stop) {
             Ok(()) => {}
+            // A drafter nobody named is no reason to refuse the model.
+            Err(Unfetched::NoRoom(why)) if options.drafters.is_none() => {
+                tracing::warn!("drafter {}: it is not fetched: {why}", wanted.kind.name());
+            }
             Err(Unfetched::NoRoom(why)) => {
                 return Err(refuse(format!(
                     "--drafters {}: {why}; --drafters none loads the model without one",
@@ -913,7 +1046,17 @@ fn fetch_into(
                 return Err(refuse(format!("drafter {}: {why}", wanted.kind.name())));
             }
             Err(Unfetched::Failed(why)) => {
-                tracing::error!("drafter {}: {why}", wanted.kind.name());
+                let kind = wanted.kind.name();
+                if !unasked {
+                    tracing::error!("drafter {kind}: {why}");
+                    continue;
+                }
+                tracing::warn!(
+                    "drafter {kind}: the model is loaded without it: {why}. The server tries it \
+                     again at its next start; --drafters {kind} fetches it however long that takes"
+                );
+                let path = dir.below(DOWNLOADS).path(&single.source, &single.file);
+                UNFETCHED.lock().unwrap_or_else(|e| e.into_inner()).insert(path, why);
             }
         }
     }
@@ -932,6 +1075,7 @@ fn get(
     wanted: &Wanted,
     single: &'static Single,
     files: &Files,
+    skip: &str,
     stop: &AtomicBool,
 ) -> Result<(), Unfetched> {
     let failed = |why: String| Unfetched::Failed(why);
@@ -944,7 +1088,7 @@ fn get(
     if downloads.kept(source, file) != Kept::Ready {
         tracing::info!(
             "drafter {}: {} ({}) of {} at {}, sha256 checked, into {}; it is written in 4 and in 2 \
-             bits into {}, and the download is removed then",
+             bits into {}, and the download is removed then{skip}",
             wanted.kind.name(),
             file.path,
             Bytes(file.bytes),
@@ -954,10 +1098,7 @@ fn get(
             files.dir.display(),
         );
     }
-    // Optional: without the network the model loads without it, and is not held back by a part
-    // an earlier start left.
-    let hub = hub.optional();
-    super::fetch::get(&hub, &downloads, source, std::slice::from_ref(file), stop).map_err(
+    super::fetch::get(hub, &downloads, source, std::slice::from_ref(file), stop).map_err(
         |error| match error {
             FetchError::Space { .. } => Unfetched::NoRoom(error.to_string()),
             error => failed(error.to_string()),
@@ -990,34 +1131,10 @@ fn get(
     Ok(())
 }
 
-/// What a load does about its drafters.
-#[derive(Debug)]
-struct Plan {
-    /// The options, without those of drafting where nothing drafts.
-    options: LoadOptions,
-    settled: Vec<Drafter>,
-    open: Vec<(Wanted, Files, Vec<Candidate>)>,
-    /// The MTP block of a mixture that drafts by default, whose speed is to be measured against
-    /// the model without it: its files and the setup ([`setup`]).
-    weigh: Option<(Files, String)>,
-    /// The DFlash drafter of a mixture whose load leaves a device unused, whose device is to be
-    /// measured ([`away::weigh`]): its files, the setup and the device.
-    weigh_device: Option<(Files, String, away::Device)>,
-    /// The drafters whose verdict held for this setup is tried again ([`state`]), and whether each
-    /// is settled (loaded as it is, with no choice): its verdict goes once it loads.
-    retried: Vec<(Files, bool)>,
-    /// What is left out of the load before it begins, and why.
-    left_out: Vec<LeftOut>,
-    /// Nothing is chosen: the drafters (`settled`) are left to the load as the options name them
-    /// (the 27B's block under a layer split, a file of no kind known here), which loads once and
-    /// refuses what it refuses.
-    as_is: bool,
-}
-
-/// The way [`weigh_block`] measures and judges ([`acceptance::Speed::pays_against`]): a verdict
-/// measured or judged another way is measured again. 3: a small sure cost of prompts may pay
-/// against a large gain of answers (`acceptance::COST`, 2026-12-09).
-const WEIGH: u32 = 3;
+/// The way which drafters draft is measured and judged ([`survey`]): a verdict measured or judged
+/// another way is measured again. 4: the MTP block, the DFlash drafter, both and none in one
+/// comparison, on English prose, code and tool calls (2026-12-23).
+const WEIGH: u32 = 4;
 
 /// Whether the model of `gguf` is a mixture of experts, by its metadata: its layers route among
 /// experts (`<architecture>.expert_count`).
@@ -1026,20 +1143,24 @@ fn mixture(gguf: &Gguf) -> bool {
     count.is_some_and(|count| count > 0)
 }
 
-/// What a verdict on a drafter's speed holds for: the build of Ares and the way it measures
-/// ([`WEIGH`]), the devices and what of their memory the load may take, the split, the context,
-/// the sequences, the formats of K and V and of the indexer's pooled keys (the one served: a
-/// verdict measured with f32 keys does not stand for f16, which spares VRAM and decode time), and
-/// `--mtp-window` where it is on (named only then, so that the verdicts of before it stand).
-fn setup(options: &LoadOptions) -> String {
+/// What a verdict on the drafters of a load holds for: the build of Ares, the devices and what of
+/// their memory the load may take, the split, the context, the sequences, the formats of K and V
+/// and of the indexer's pooled keys (the one served: a verdict measured with f32 keys does not
+/// stand for f16, which spares VRAM and decode time), and `--mtp-window` where it is on (named only
+/// then, so that the verdicts of before it stand).
+fn setup(options: &LoadOptions, gguf: &Gguf) -> String {
+    // `ram` is what the operator named, for the model or for the server, never what other models
+    // leave of it (`DeviceLoader::load`): that is another number for every set of them. A model that
+    // keeps nothing in RAM that its speed or its context follow is not measured again for it.
+    let in_ram = mixture(gguf) || crate::plan::AttentionKind::of(gguf).kv_in_ram();
     format!(
-        "ares {} weigh {WEIGH} devices {:?} split {:?} shares {:?} ram {:?} vram {} context {:?} \
+        "ares {} devices {} split {:?} shares {:?} ram {:?} vram {} context {:?} \
          parallel {:?} kv {:?} keys {:?} window {:?} vocabulary {:?}{}",
         env!("CARGO_PKG_VERSION"),
-        options.devices,
+        hardware(options),
         options.split,
         options.shares,
-        options.ram,
+        options.ram.filter(|_| in_ram),
         super::vram::cap_said(),
         options.context,
         options.parallel,
@@ -1053,8 +1174,383 @@ fn setup(options: &LoadOptions) -> String {
     )
 }
 
+/// The devices of a load with `options`: the backend, and of each its number, name and memory. A
+/// card that is swapped or added is measured on anew, and so is another machine that shares the
+/// models directory. They stay the same while the process runs, so the driver is asked once.
+fn hardware(options: &LoadOptions) -> String {
+    #[cfg(test)]
+    if let Some(said) = tests::hardware() {
+        return said;
+    }
+    static ASKED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+    let asked = (options.backend, options.device_backend, &options.devices);
+    let asked = format!("{asked:?}");
+    let mut known = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(said) = known.get(&asked) {
+        return said.clone();
+    }
+    match super::devices::hardware(options) {
+        Ok(said) => known.entry(asked).or_insert(said).clone(),
+        // The load says what is wrong with them.
+        Err(_) => format!("{:?}", options.devices),
+    }
+}
+
+/// The lineups of a model with the drafters `kinds` that are compared, in the order they are
+/// measured in, and the one that stands without a measurement. `free` is a device the model does
+/// not use, where its DFlash drafter may run alone (the MTP block is not built for a device of its
+/// own, nor for a drafter on one beside it): it is measured there first, and then beside the head.
+///
+/// Drafters that were `named` draft, and only the DFlash drafter's place is compared. The MTP block
+/// of a dense model alone drafts without a comparison: its weights take little, and it is asked
+/// only where that pays.
+fn lineups(
+    kinds: &[Kind],
+    named: bool,
+    mixture: bool,
+    free: Option<away::Device>,
+) -> (Vec<Lineup>, Lineup) {
+    let own = free.map_or(Place::Head, Place::Own);
+    let all = Lineup::of(kinds, Place::Head);
+    let mtp = Lineup::of(&[Kind::Mtp], Place::Head);
+    let dflash = Lineup::of(&[Kind::Dflash], own);
+    let (mut compared, default) = match (all.mtp, all.dflash.is_some()) {
+        (false, true) if named => (vec![dflash], all),
+        _ if named => (vec![all], all),
+        // Without drafts a dense model is measured as it is loaded with the block.
+        (true, true) if !mixture => (vec![all, mtp, Lineup::NONE, dflash], mtp),
+        (true, true) => (vec![all, mtp, dflash, Lineup::NONE], mtp),
+        (true, false) if mixture => (vec![mtp, Lineup::NONE], mtp),
+        (true, false) => (vec![mtp], mtp),
+        (false, true) => (vec![dflash, Lineup::NONE], dflash.beside()),
+        (false, false) => (vec![Lineup::NONE], Lineup::NONE),
+    };
+    let beside: Vec<_> =
+        compared.iter().filter(|l| l.own().is_some()).map(|l| l.beside()).collect();
+    compared.extend(beside);
+    (compared, default)
+}
+
+/// Which drafters draft with a setup, as its first load measured it.
+#[derive(Debug, Clone, PartialEq)]
+struct KeptLineup {
+    lineup: Lineup,
+    /// The lineups it was not told apart from.
+    open: Vec<Lineup>,
+    /// The first loads that measured it.
+    tries: u32,
+    setup: String,
+    why: String,
+    /// This load measures it again against those left open.
+    again: bool,
+}
+
+impl KeptLineup {
+    fn text(&self) -> String {
+        let open: Vec<_> = self.open.iter().map(Lineup::to_string).collect();
+        format!(
+            "{}\nsetup {}\nopen {}\ntries {}\n{}\nmeasured by ares {}. Without this file Ares \
+             measures again.\n",
+            self.lineup,
+            self.setup,
+            open.join("; "),
+            self.tries,
+            self.why,
+            env!("CARGO_PKG_VERSION")
+        )
+    }
+
+    /// What [`KeptLineup::text`] wrote.
+    fn read(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        let lineup = Lineup::read(lines.next()?)?;
+        let setup = lines.next()?.strip_prefix("setup ")?.to_owned();
+        let open = lines.next()?.strip_prefix("open ")?;
+        let open = open.split("; ").filter(|lineup| !lineup.is_empty()).map(Lineup::read);
+        let open = open.collect::<Option<_>>()?;
+        let tries = lines.next()?.strip_prefix("tries ")?.parse().ok()?;
+        let why = lines.next()?.to_owned();
+        Some(Self { lineup, open, tries, setup, why, again: false })
+    }
+
+    /// Keeps it as `path`, for this process alone where that cannot be written.
+    fn keep(&self, path: &Path) {
+        if let Err(error) = write_kept(path, self.text()) {
+            tracing::warn!("{}: {error}: it is kept only until the server stops", path.display());
+        }
+        mark_tried(path);
+    }
+
+    /// Whether the drafter of `kind` takes part in a load by it.
+    fn takes_part(&self, kind: Kind) -> bool {
+        self.lineup.has(kind) || (self.again && self.open.iter().any(|open| open.has(kind)))
+    }
+}
+
+/// The choice among the lineups of a load, and where it is kept.
+#[derive(Debug, Clone)]
+struct Choosing {
+    lineups: Vec<Lineup>,
+    default: Lineup,
+    path: PathBuf,
+    setup: String,
+}
+
+impl Choosing {
+    /// The choice for a load of the model of `gguf` that may draft with `found`.
+    fn of(
+        options: &LoadOptions,
+        gguf: &Gguf,
+        found: &[Wanted],
+        dir: &Dir,
+    ) -> Result<Self, LoadError> {
+        let kinds: Vec<Kind> = found.iter().map(|wanted| wanted.kind).collect();
+        let mixture = mixture(gguf);
+        // A device the load leaves out is free for the DFlash drafter of a mixture.
+        let free = (mixture && kinds.contains(&Kind::Dflash) && options.draft_device.is_none())
+            .then(|| away::free_device(options))
+            .flatten();
+        let mut sources = Vec::new();
+        for wanted in found {
+            let files = Files::of(dir, gguf, wanted, options)?;
+            sources.push(format!("{} {}", wanted.kind.name(), files.about.source));
+        }
+        let named = options.drafters.is_some();
+        let (lineups, default) = lineups(&kinds, named, mixture, free);
+        let free = free.map(|(backend, ordinal)| backend.device_name(ordinal));
+        let setup = format!(
+            "{} weigh {WEIGH} drafters {} named {named} device {:?} free {free:?} backend {:?}",
+            setup(options, gguf),
+            sources.join(", "),
+            options.draft_device,
+            options.backend.or(options.device_backend),
+        );
+        let name = format!("{}.{}{LINEUP}", fingerprint(gguf), hash_of(&setup));
+        Ok(Self { lineups, default, path: dir.root().join(DRAFTERS).join(name), setup })
+    }
+
+    /// What is kept for it. One that left lineups open is measured again at the first load of a
+    /// server's start, up to [`TRIES`] times in all.
+    fn kept(&self, mode: Mode) -> Option<KeptLineup> {
+        let mut kept = KeptLineup::read(&read_kept(&self.path)?)?;
+        let known = |lineup: &Lineup| self.lineups.contains(lineup);
+        if kept.setup != self.setup || !known(&kept.lineup) || !kept.open.iter().all(known) {
+            return None;
+        }
+        kept.again = mode == Mode::Decide
+            && !kept.open.is_empty()
+            && kept.tries < TRIES
+            && !tried(&self.path);
+        Some(kept)
+    }
+}
+
+/// Whether this process has tried what is kept as `path` again ([`RETRIED`]).
+fn tried(path: &Path) -> bool {
+    RETRIED.lock().unwrap_or_else(|e| e.into_inner()).contains(path)
+}
+
+/// Notes that this process has tried what is kept as `path`.
+fn mark_tried(path: &Path) {
+    RETRIED.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned());
+}
+
+/// A drafter that takes part in a load.
+#[derive(Debug, Clone)]
+struct Part {
+    wanted: Wanted,
+    /// Its files; `None` where there is no directory for them, and it is used as it is.
+    files: Option<Files>,
+    /// The form chosen of it, or the first of those that are compared.
+    form: Choice,
+    /// The forms that are compared; empty where one was chosen.
+    open: Vec<Choice>,
+    /// A verdict held for this setup is tried again.
+    again: bool,
+}
+
+impl Part {
+    /// The drafter in `form`, as the model's loader takes it.
+    fn drafter(&self, form: Choice) -> Drafter {
+        match (form, &self.files) {
+            (Choice::Level(level), Some(files)) => Drafter::File(files.level(level)),
+            _ => self.wanted.as_it_is().unwrap_or(Drafter::Dflash),
+        }
+    }
+
+    /// Where it can be written smaller from: what it was, or of a download, which is not kept, the
+    /// largest file written of it.
+    fn source(&self, gguf: &Gguf) -> Option<Gguf> {
+        match &self.wanted.origin {
+            Origin::Official(_) => {
+                let files = self.files.as_ref()?;
+                let level = Level::ALL.into_iter().find(|level| files.has(*level))?;
+                Gguf::open(files.level(level)).ok()
+            }
+            _ => open_source(&self.wanted, gguf).ok(),
+        }
+    }
+
+    /// The next smaller form than `form`, and the bytes it saves.
+    fn smaller(&self, gguf: &Gguf, form: Choice) -> Option<(Level, u64)> {
+        self.files.as_ref()?;
+        let source = self.source(gguf)?;
+        let full = Full::of(&source)?;
+        let bytes = match form {
+            Choice::AsItIs => full.bytes(),
+            Choice::Level(level) => full.bytes_at(level),
+            Choice::Without => return None,
+        };
+        let below = |level: &Level| match form {
+            Choice::AsItIs => true,
+            Choice::Level(from) => from == Level::Q4 && *level == Level::Q2,
+            Choice::Without => false,
+        };
+        let saved = |level: Level| (level, bytes.saturating_sub(full.bytes_at(level)));
+        // As [`worth`]: a tenth at least.
+        let worth = |(_, saved): &(Level, u64)| saved.saturating_mul(10) >= bytes && *saved > 0;
+        Level::ALL.into_iter().filter(below).map(saved).find(worth)
+    }
+
+    /// Writes the file of `level`, where it is not there.
+    fn write(&self, gguf: &Gguf, level: Level, stop: &AtomicBool) -> Result<(), String> {
+        let files = self.files.as_ref().ok_or("there is no directory for it")?;
+        if files.has(level) {
+            return Ok(());
+        }
+        let source = self.source(gguf).ok_or("what it is made from is not there")?;
+        let full = Full::of(&source).ok_or("what it is made from is no drafter")?;
+        make(&full, files, &[level], &self.wanted.title(), work(stop, false))
+    }
+}
+
+/// What a load does about its drafters.
+#[derive(Debug)]
+struct Plan {
+    /// The options, without those of drafting where nothing drafts.
+    options: LoadOptions,
+    /// Files of no kind known here, which the load refuses.
+    others: Vec<Drafter>,
+    parts: Vec<Part>,
+    /// The drafters of the default lineup that take no part, for where what was chosen does not
+    /// load.
+    stand_by: Vec<Part>,
+    asks: Asks,
+    /// Where the verdict on the lineups is kept, for which setup, and how often it was measured
+    /// with this load.
+    keep: Option<(PathBuf, String, u32)>,
+    /// The choice among the lineups, where there is one.
+    choice: Option<Choosing>,
+    /// The model is a mixture, which has more of its experts in VRAM without a drafter.
+    mixture: bool,
+    /// What is left out of the load before it begins, and why.
+    left_out: Vec<LeftOut>,
+    /// Nothing is chosen: the drafters (`others`) are left to the load as the options name them
+    /// (the 27B's block under a layer split, a file of no kind known here), which loads once and
+    /// refuses what it refuses.
+    as_is: bool,
+}
+
+impl Plan {
+    fn part(&self, kind: Kind) -> Option<&Part> {
+        self.parts.iter().chain(&self.stand_by).find(|part| part.wanted.kind == kind)
+    }
+
+    /// Keeps that `lineup` drafts with the setup of the load, since what was to draft (`gave_way`)
+    /// did not load, where that is the drafters' own; what did not load is tried again at the first
+    /// load after the server starts. A lack of room beside another model or a device that lost
+    /// room keeps nothing: the next load tries it again.
+    fn hold_fallback(&self, lineup: Lineup, gave_way: &[GaveWay]) {
+        let other = |gave: &&GaveWay| gave.blame != Some(Blame::Drafter);
+        if let Some(gave) = gave_way.iter().find(other) {
+            let why = match &gave.blame {
+                Some(Blame::Other(why)) => why.as_str(),
+                _ => "it had no room beside the other models",
+            };
+            tracing::warn!(
+                "drafters {}: did not load, and nothing is kept, since that says nothing of it \
+                 ({why}): the next load tries it again",
+                gave.lineup
+            );
+            return;
+        }
+        let failed: Vec<Lineup> = gave_way.iter().map(|gave| gave.lineup).collect();
+        let knows = |choice: &&Choosing| {
+            choice.lineups.contains(&lineup) && failed.iter().all(|l| choice.lineups.contains(l))
+        };
+        if let Some(choice) = self.choice.as_ref().filter(knows) {
+            let said = |gave: &GaveWay| format!("{} does not load: {}", gave.lineup, gave.why);
+            let kept = KeptLineup {
+                lineup,
+                open: failed,
+                tries: TRIES - 1,
+                setup: choice.setup.clone(),
+                why: super::join(gave_way.iter().map(said), "; ").replace('\n', " "),
+                again: false,
+            };
+            kept.keep(&choice.path);
+            tracing::warn!(
+                "drafters: {}, since what was chosen does not load with these devices and options; \
+                 later loads with them take it, and the first load after the server starts tries \
+                 {} again ({})",
+                drafts_said(lineup),
+                super::join(kept.open.iter(), " and "),
+                choice.path.display()
+            );
+            return;
+        }
+        for gave in gave_way {
+            // Of two that do not fit together each may fit alone, so nothing is kept of either.
+            if let ([kind], Some(blame)) = (&gave.lineup.kinds()[..], &gave.blame)
+                && let Some(files) = self.part(*kind).and_then(|part| part.files.as_ref())
+            {
+                hold_without(files, &format!("no form of it loads: {}", gave.why), blame);
+            }
+        }
+    }
+}
+
+/// `wanted` as it takes part in a load, or why it is not there; `dir` is the models directory, or why
+/// there is none.
+fn part(
+    gguf: &Gguf,
+    options: &LoadOptions,
+    wanted: &Wanted,
+    dir: &Result<Dir, String>,
+    mode: Mode,
+    stop: &AtomicBool,
+) -> Result<Result<Part, String>, LoadError> {
+    let files = match dir {
+        Ok(dir) => Some(Files::of(dir, gguf, wanted, options)?),
+        Err(_) => None,
+    };
+    let of = files.as_ref().ok_or(dir.as_ref().err().map_or("", String::as_str));
+    let named = options.drafters.is_some();
+    let (state, again) = state(gguf, wanted, of, dir.as_ref().ok(), mode, named, stop)?;
+    let (form, open) = match state {
+        State::Settled(form) => (form, Vec::new()),
+        State::Open(forms) => (forms[0], forms),
+        State::Missing(why) => return Ok(Err(why)),
+    };
+    Ok(Ok(Part { wanted: wanted.clone(), files, form, open, again }))
+}
+
 /// The plan of a load with `options`, whose model file is there; `None` where nothing drafts.
 fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<Plan>, LoadError> {
+    let dir = names::dir(options).map_err(|error| match error {
+        LoadError::Options(why) => why,
+        error => error.to_string(),
+    });
+    plan_in(options, dir, mode, stop)
+}
+
+/// [`plan`] with the models directory `dir`, or why there is none.
+fn plan_in(
+    options: &LoadOptions,
+    dir: Result<Dir, String>,
+    mode: Mode,
+    stop: &AtomicBool,
+) -> Result<Option<Plan>, LoadError> {
     let gguf = super::open(options)?;
     let implemented = gguf.architecture().is_some_and(super::is_implemented);
     if !implemented || options.drafters.as_ref().is_some_and(Vec::is_empty) {
@@ -1067,116 +1563,114 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
         let by_name = options.named.is_some();
         tracing::warn!("{}", older_said(named, "the model file's MTP block", by_name, true));
     }
-    let (found, others) = wanted(options, &gguf)?;
+    let (mut found, others) = wanted(options, &gguf)?;
+    let nothing = Forms { mtp: Choice::AsItIs, dflash: Choice::AsItIs };
+    let mut plan = Plan {
+        options: options.clone(),
+        others,
+        parts: Vec::new(),
+        asks: Asks {
+            lineups: vec![Lineup::NONE],
+            default: Lineup::NONE,
+            open: Vec::new(),
+            forms: nothing,
+            fallbacks: Vec::new(),
+            yields: options.drafters.is_none(),
+            beside: false,
+        },
+        stand_by: Vec::new(),
+        keep: None,
+        choice: None,
+        mixture: mixture(&gguf),
+        left_out: Vec::new(),
+        as_is: false,
+    };
     if found.is_empty() && older.is_none() {
         // Nothing to choose: what is left to the load is loaded as it is, and drafts.
-        return Ok((!others.is_empty()).then(|| Plan {
-            options: options.clone(),
-            settled: others,
-            open: Vec::new(),
-            weigh: None,
-            weigh_device: None,
-            retried: Vec::new(),
-            left_out: Vec::new(),
-            as_is: true,
-        }));
+        plan.as_is = true;
+        return Ok((!plan.others.is_empty()).then_some(plan));
     }
     // Nothing drafts where the older block is left out: what the load is asked is checked by
     // the load, without the options of drafting.
     if mode == Mode::Decide && !found.is_empty() {
         check(&gguf, options)?;
     }
-    let mut plan = Plan {
-        options: options.clone(),
-        settled: others,
-        open: Vec::new(),
-        weigh: None,
-        weigh_device: None,
-        retried: Vec::new(),
-        left_out: Vec::new(),
-        as_is: false,
-    };
     let named = options.drafters.is_some();
     if older.is_some() {
         let why = "the model file's MTP block is the older one, which drafts only when named";
         plan.left_out.push(LeftOut { name: "mtp".to_owned(), why: why.to_owned(), named: false });
     }
-    let mut left_out = older.is_some();
-    let mut dflash_left_out = false;
-    let mixture = mixture(&gguf);
-    for wanted in found {
-        // The block of a mixture by default: kept or measured for this setup.
-        if mixture && wanted.kind == Kind::Mtp && options.drafters.is_none() {
-            let setup = setup(options);
-            let files =
-                names::dir(options).and_then(|dir| Files::of(&dir, &gguf, &wanted, options));
-            match files.as_ref().ok().and_then(|files| files.paid(&setup)) {
-                Some(false) => {
-                    let why = format!(
-                        "the first load with these devices and options measured the model slower \
-                         with it ({})",
-                        files
-                            .as_ref()
-                            .map(|f| f.pays_file(&setup).display().to_string())
-                            .unwrap_or_default()
-                    );
-                    tracing::info!("drafter mtp: the model is loaded without its MTP block: {why}");
-                    plan.left_out.push(LeftOut { name: "mtp".to_owned(), why, named: false });
-                    left_out = true;
-                    continue;
-                }
-                Some(true) => {}
-                None if mode == Mode::Decide => plan.weigh = files.ok().map(|files| (files, setup)),
-                None => {}
+    let choosing = |found: &[Wanted]| match &dir {
+        Ok(dir) if !found.is_empty() => Choosing::of(options, &gguf, found, dir).map(Some),
+        _ => Ok(None),
+    };
+    // What the first load with this setup measured not to draft takes no part, and nothing is
+    // written of it. Where a drafter that does is not there, the choice is the one among the others,
+    // which is kept apart from the one among all.
+    let mut dflash_missing = false;
+    let (choice, kept) = loop {
+        let choice = choosing(&found)?;
+        let kept = choice.as_ref().and_then(|choice| choice.kept(mode));
+        let takes = |wanted: &&Wanted| kept.as_ref().is_none_or(|k| k.takes_part(wanted.kind));
+        let mut gone = None;
+        for wanted in found.iter().filter(takes) {
+            if plan.part(wanted.kind).is_some() {
+                continue;
             }
-        }
-        // The DFlash drafter of a mixture where the load leaves a device unused: its device as
-        // kept for this setup, or measured.
-        if mixture
-            && wanted.kind == Kind::Dflash
-            && options.draft_device.is_none()
-            && let Some(device) = away::free_device(options)
-        {
-            device_of_dflash(options, &gguf, &wanted, device, mode, &mut plan);
-        }
-        if let Some(said) = older_block(options, &gguf, &wanted) {
-            tracing::warn!("{said}");
-        }
-        let mut retrying = Vec::new();
-        let state = state(options, &gguf, &wanted, mode, stop, &mut retrying)?;
-        let settled = matches!(state, State::Settled(_));
-        plan.retried.extend(retrying.into_iter().map(|files| (files, settled)));
-        match state {
-            State::Settled(drafter) => plan.settled.push(drafter),
-            State::Open(candidates) => {
-                let files = Files::of(&names::dir(options)?, &gguf, &wanted, options)?;
-                plan.open.push((wanted, files, candidates));
+            if let Some(said) = older_block(options, &gguf, wanted) {
+                tracing::warn!("{said}");
             }
-            State::Missing(why) => {
-                let kind = wanted.kind.name();
-                match named {
-                    true => tracing::warn!(
-                        "--drafters names {kind}, and this load leaves it out: {why}"
-                    ),
-                    false => {
-                        tracing::warn!("the model is loaded without the drafter {kind}: {why}")
+            match part(&gguf, options, wanted, &dir, mode, stop)? {
+                Ok(part) => plan.parts.push(part),
+                Err(why) => {
+                    let kind = wanted.kind.name();
+                    match named {
+                        true => tracing::warn!(
+                            "--drafters names {kind}, and this load leaves it out: {why}"
+                        ),
+                        false => {
+                            tracing::warn!("the model is loaded without the drafter {kind}: {why}")
+                        }
                     }
+                    plan.left_out.push(LeftOut { name: kind.to_owned(), why, named });
+                    dflash_missing |= wanted.kind == Kind::Dflash;
+                    gone = Some(wanted.kind);
+                    break;
                 }
-                plan.left_out.push(LeftOut { name: kind.to_owned(), why, named });
-                left_out = true;
-                dflash_left_out |= wanted.kind == Kind::Dflash;
             }
         }
-    }
-    if mode == Mode::Decide && stop.load(Ordering::Acquire) {
-        return Err(refuse("stopped before the model was loaded"));
+        if mode == Mode::Decide && stop.load(Ordering::Acquire) {
+            return Err(refuse("stopped before the model was loaded"));
+        }
+        let Some(gone) = gone else { break (choice, kept) };
+        found.retain(|wanted| wanted.kind != gone);
+    };
+    plan.parts.sort_by_key(|part| part.wanted.kind as usize);
+    if let (Some(choice), Some(kept)) = (&choice, &kept) {
+        plan.parts.retain(|part| kept.takes_part(part.wanted.kind));
+        for wanted in found.iter().filter(|wanted| !kept.takes_part(wanted.kind)) {
+            let why = format!(
+                "the first load with these devices and options measured {} the better choice ({})",
+                kept.lineup,
+                choice.path.display()
+            );
+            let name = wanted.kind.name().to_owned();
+            plan.left_out.push(LeftOut { name, why, named: false });
+            // It stands by where the default needs it: as it is, and nothing is written for it.
+            if choice.default.has(wanted.kind)
+                && let Ok(part) = part(&gguf, options, wanted, &dir, Mode::UseKept, stop)?
+            {
+                plan.stand_by.push(part);
+            }
+        }
     }
     // The DFlash drafter's device is no mistake of the operator's where the load leaves the
     // drafter out (a verdict kept for this setup, a fetch that failed).
-    if dflash_left_out && plan.options.draft_device.take().is_some() {
+    if dflash_missing && plan.options.draft_device.take().is_some() {
         tracing::warn!("--draft-device is left out of this load, which has no DFlash drafter");
     }
-    if left_out && plan.settled.is_empty() && plan.open.is_empty() {
+    let kinds: Vec<Kind> = plan.parts.iter().map(|part| part.wanted.kind).collect();
+    if kinds.is_empty() && plan.others.is_empty() {
         // Options of drafting are no mistake of the operator's when there is nothing to draft with.
         for (name, named) in [
             ("--window", plan.options.window.take().is_some()),
@@ -1187,113 +1681,221 @@ fn plan(options: &LoadOptions, mode: Mode, stop: &AtomicBool) -> Result<Option<P
             }
         }
     }
+    (plan.asks.lineups, plan.asks.default) = match (&choice, &kept) {
+        (Some(choice), Some(kept)) => {
+            let path = choice.path.display();
+            if choice.lineups.len() > 1 && !kept.again {
+                tracing::info!(
+                    "drafters: {}, as the first load with these devices and options measured \
+                     ({path}; without that file the next load measures again)",
+                    drafts_said(kept.lineup)
+                );
+            }
+            if kept.again {
+                plan.keep = Some((choice.path.clone(), choice.setup.clone(), kept.tries + 1));
+                // First what was left open: where that does not load, nothing is measured.
+                let compared = kept.open.iter().copied().chain([kept.lineup]);
+                (compared.collect(), kept.lineup)
+            } else {
+                (vec![kept.lineup], kept.lineup)
+            }
+        }
+        (Some(choice), None) if mode == Mode::Decide => {
+            plan.keep = Some((choice.path.clone(), choice.setup.clone(), 1));
+            (choice.lineups.clone(), choice.default)
+        }
+        // Nothing is measured, or could be kept.
+        (Some(choice), None) => (vec![choice.default], choice.default),
+        (None, _) => {
+            let (_, default) = lineups(&kinds, named, plan.mixture, None);
+            (vec![default], default)
+        }
+    };
+    // What is loaded where that does not load. A drafter on a device of its own has its own way
+    // (`load`).
+    let own = matches!(plan.options.draft_device, Some(DraftDevice::Own(..)));
+    plan.asks.fallbacks = if named {
+        // Of two that do not fit together the one that fits.
+        let each = [Kind::Mtp, Kind::Dflash].map(|kind| Lineup::of(&[kind], Place::Head));
+        each.into_iter().filter(|_| kinds.len() == 2 && !own).collect()
+    } else if own || !plan.others.is_empty() {
+        Vec::new()
+    } else {
+        let default = choice.as_ref().map_or(plan.asks.default, |choice| choice.default);
+        let there = default.kinds().into_iter().all(|kind| plan.part(kind).is_some());
+        std::iter::once(default).filter(|_| there).chain([Lineup::NONE]).collect()
+    };
+    plan.choice = choice;
+    for part in plan.stand_by.iter().chain(&plan.parts) {
+        plan.asks.forms.set(part.wanted.kind, part.form);
+        if !part.open.is_empty() {
+            plan.asks.open.push((part.wanted.kind, part.open.clone()));
+        }
+    }
     Ok(Some(plan))
 }
 
-/// The device of the DFlash drafter `wanted` of a mixture whose load with `options` leaves the
-/// device `(backend, ordinal)` unused: the verdict kept for this setup goes into the plan's
-/// options, or the plan measures it ([`away::weigh`]).
-fn device_of_dflash(
-    options: &LoadOptions,
-    gguf: &Gguf,
-    wanted: &Wanted,
-    (backend, ordinal): away::Device,
-    mode: Mode,
-    plan: &mut Plan,
-) {
-    let setup = setup(options);
-    let Ok(files) = names::dir(options).and_then(|dir| Files::of(&dir, gguf, wanted, options))
-    else {
-        return;
-    };
-    match away::kept(&files, &setup, backend) {
-        Some(Some(device)) if device == ordinal => {
-            tracing::info!(
-                "drafter dflash: it runs on {}, a device the model does not use, as the first load \
-                 with these devices and options measured ({})",
-                backend.device_name(device),
-                away::verdict_path(&files, &setup, backend).display()
-            );
-            plan.options.draft_device = Some(DraftDevice::Own(device, None));
-        }
-        Some(None) => tracing::info!(
-            "drafter dflash: it stays beside the model's head, as the first load with these devices \
-             and options found ({}); --draft-device {} puts it on the device the model does not use",
-            away::verdict_path(&files, &setup, backend).display(),
-            backend.device_name(ordinal)
-        ),
-        _ if mode == Mode::Decide => plan.weigh_device = Some((files, setup, (backend, ordinal))),
-        _ => {}
+/// What drafts with `lineup`, for the log.
+fn drafts_said(lineup: Lineup) -> String {
+    match lineup.kinds().len() {
+        0 => "the model drafts with none".to_owned(),
+        1 => format!("{lineup} drafts"),
+        _ => format!("{lineup} draft together"),
     }
+}
+
+/// The line of the log that says what a first load measures, how long that may take and how to
+/// skip it.
+fn announced(plan: &Plan) -> String {
+    let asks = &plan.asks;
+    let form_of = |(kind, forms): &(Kind, Vec<Choice>)| {
+        let part = plan.parts.iter().find(|part| part.wanted.kind == *kind);
+        let title = part.map_or_else(String::new, |part| part.wanted.title());
+        let form_said = |form: &Choice| match part.and_then(|part| part.files.as_ref()) {
+            Some(files) => files.said(*form),
+            None => form.title().to_owned(),
+        };
+        let forms = super::join(forms.iter().map(form_said), ", ");
+        format!("the {} drafter ({title}: {forms})", kind.name())
+    };
+    let mut what = Vec::new();
+    if !asks.open.is_empty() {
+        let forms = super::join(asks.open.iter().map(form_of), " and of ");
+        what.push(format!("the form that is kept of {forms}, by the drafts that are right"));
+    }
+    if asks.lineups.len() > 1 {
+        let lineups = super::join(asks.lineups.iter(), "; ");
+        what.push(format!("what drafts, by the speed of the answers ({lineups})"));
+    }
+    let skip = match (plan.options.drafters.is_some(), asks.lineups.len() > 1) {
+        (false, true) => "--drafters with one of these names what drafts and skips the comparison",
+        (true, true) => {
+            "--draft-device says where the DFlash drafter runs and skips the comparison"
+        }
+        (_, false) => "--drafters none loads without a drafter and measures nothing",
+    };
+    format!(
+        "drafters: this first load with these devices and options measures {}. It takes at most {} \
+         minutes beside the load itself, and what it finds is kept for later loads; what it leaves \
+         open is measured again at a later start of the server. {}",
+        super::join(what.iter(), ", and "),
+        survey::LIMIT.as_secs() / 60,
+        skip
+    )
 }
 
 /// Loads a model with each of its drafters as chosen before, or chosen now; `one` loads it as its
 /// options say, and `rooms` reads what its devices hold ([`super::vram::rooms`]), against which a
 /// failed load is blamed ([`Blame`]). The model says what it drafts with and what was left out
 /// ([`Loaded::drafting`]); where `--drafters` names a drafter that is left out, every load warns.
+/// `beside`: other models of the server are loaded.
 pub(super) fn load(
     options: &LoadOptions,
     mode: Mode,
+    beside: bool,
     stop: &AtomicBool,
     rooms: &dyn Fn(&LoadOptions) -> Option<Rooms>,
     one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
 ) -> Result<Loaded, LoadError> {
     let named = options.drafters.as_ref().is_some_and(|list| !list.is_empty());
-    let asked = options;
-    let Some(Plan {
-        options,
-        mut settled,
-        open,
-        weigh,
-        weigh_device,
-        retried,
-        mut left_out,
-        as_is,
-    }) = plan(options, mode, stop)?
-    else {
-        return one(options);
-    };
-    if as_is {
-        let active = settled.iter().map(name_of).collect();
-        return Ok(one(&options)?.with_drafting(Drafting { active, left_out }));
+    if !beside {
+        alone(options);
     }
-    // What the last load took: the measurement of the drafter's device sets as much aside.
-    let last = Cell::new(Duration::ZERO);
-    let one = &mut |options: &LoadOptions| {
-        let begun = Instant::now();
-        let loaded = one(options);
-        last.set(begun.elapsed());
-        loaded
+    let Some(mut plan) = plan(options, mode, stop)? else { return one(options) };
+    plan.asks.beside = beside;
+    if plan.as_is {
+        let active = plan.others.iter().map(name_of).collect();
+        let drafting = Drafting { active, left_out: plan.left_out };
+        return Ok(one(&plan.options)?.with_drafting(drafting));
+    }
+    if plan.asks.measures() {
+        tracing::info!("{}", announced(&plan));
+    }
+    let mut real = Real {
+        plan: &plan,
+        gguf: super::open(options)?,
+        writes: mode == Mode::Decide,
+        stop,
+        rooms,
+        one,
+        loaded: None,
+        texts: [None; 2],
+        last: None,
+        alone_failed: false,
+        verdict: None,
     };
-    let drafts = !settled.is_empty() || !open.is_empty();
-    let mut unloadable = Vec::new();
-    let loaded = load_drafters(&options, &mut settled, open, stop, rooms, &mut unloadable, one)
-        .and_then(|loaded| match weigh {
-            Some((files, setup)) if !settled.is_empty() => {
-                weigh_block(loaded, &options, &settled, &files, &setup, stop, one)
+    let found = survey::survey(&plan.asks, &mut real);
+    let alone_failed = real.alone_failed;
+    let (before, verdict) = (real.loaded.take(), real.verdict.take());
+    let left = |kind: Kind, why: String| LeftOut { name: kind.name().to_owned(), why, named };
+    let mut left_out = plan.left_out.clone();
+    let (loaded, active) = match found {
+        Ok(Found { lineup, forms, shrunk, gave_way, undecided }) => {
+            let loaded = before.expect("the survey left it loaded");
+            if !gave_way.is_empty() {
+                plan.hold_fallback(lineup, &gave_way);
             }
-            _ => Ok((loaded, None)),
-        })
-        .and_then(|(loaded, out)| match weigh_device {
-            Some((files, setup, device))
-                if out.is_none() && settled.iter().any(|d| name_of(d) == Kind::Dflash.name()) =>
-            {
-                let with = with(&options, settled.clone());
-                let place = away::Place { device, files: &files, setup: &setup, load: last.get() };
-                away::weigh(loaded, &with, &place, stop, one).map(|l| (l, out))
+            // What stood by drafts now.
+            let drafts = |name: &str| lineup.kinds().iter().any(|kind| kind.name() == name);
+            left_out.retain(|out| out.named || !drafts(&out.name));
+            for part in plan.parts.iter().chain(&plan.stand_by) {
+                let kind = part.wanted.kind;
+                if !lineup.has(kind) {
+                    if left_out.iter().any(|out| out.name == kind.name()) {
+                        continue;
+                    }
+                    if let Some(gave) = gave_way.iter().rev().find(|gave| gave.lineup.has(kind)) {
+                        let why = match gave.blame {
+                            Some(_) => format!("the load with it failed: {}", gave.why),
+                            None => {
+                                format!("no room for it beside the other models: {}", gave.why)
+                            }
+                        };
+                        left_out.push(left(kind, why));
+                        continue;
+                    }
+                    let why = verdict.clone().or_else(|| undecided.clone()).unwrap_or_else(|| {
+                        format!(
+                            "nothing was measured with these devices and options, and by default {}",
+                            drafts_said(lineup)
+                        )
+                    });
+                    left_out.push(LeftOut { named: false, ..left(kind, why) });
+                    continue;
+                }
+                let Some(files) = &part.files else { continue };
+                match &shrunk {
+                    Some((why, blame)) if forms.get(kind) != part.form => {
+                        hold(files, forms.get(kind), why, blame, part.form);
+                    }
+                    // A verdict tried again whose drafter loaded as it was chosen goes; one that
+                    // was chosen again went with the choice.
+                    _ if part.again && part.open.is_empty() => files.drop_held(),
+                    _ => {}
+                }
             }
-            _ => Ok((loaded, out)),
-        });
-    let (loaded, active) = match loaded {
+            let kinds = lineup.kinds().into_iter().map(|kind| kind.name().to_owned());
+            (loaded, kinds.chain(plan.others.iter().map(name_of)).collect())
+        }
         // Another model of this server makes room, and a stop loads nothing.
-        Err(LoadError::NoRoom(why)) => return Err(LoadError::NoRoom(why)),
-        Err(error) if drafts && !stop.load(Ordering::Acquire) => {
+        Err(Failed::Load(LoadError::NoRoom(why))) => return Err(LoadError::NoRoom(why)),
+        Err(failed) => {
+            let drafts = !plan.parts.is_empty() || !plan.others.is_empty();
+            let (error, no_form) = match failed {
+                Failed::NoForm(lineup, error, blame) => (error, Some((lineup, blame))),
+                Failed::Load(error) => (error, None),
+            };
+            if !drafts || alone_failed || stop.load(Ordering::Acquire) {
+                return Err(error);
+            }
+            if let Some(before) = before {
+                before.unload();
+            }
             // A drafter on a device of its own is loaded beside the head before the model goes
-            // without it: that device may have lost room to another program since its verdict,
-            // and what failed there says nothing of the drafter beside the head.
-            if let Some(DraftDevice::Own(device, named)) = options.draft_device {
+            // without it: what failed there says nothing of the drafter beside the head.
+            if let Some(DraftDevice::Own(device, backend)) = plan.options.draft_device {
                 // The backend where the options name it; the load's default is not probed again.
-                let name = named
+                let name = backend
                     .or(options.device_backend)
                     .or(options.backend)
                     .map_or_else(|| format!("device {device}"), |b| b.device_name(device));
@@ -1301,68 +1903,43 @@ pub(super) fn load(
                     "drafter dflash: the load with it on {name}, a device of its own, failed, so \
                      it is loaded beside the model's head: {error}"
                 );
-                let beside = LoadOptions { draft_device: Some(DraftDevice::Head), ..asked.clone() };
-                return load(&beside, mode, stop, rooms, one);
+                let at_head =
+                    LoadOptions { draft_device: Some(DraftDevice::Head), ..options.clone() };
+                return load(&at_head, mode, beside, stop, rooms, one);
             }
             // A drafter is never the reason a model is not served.
             tracing::warn!(
                 "the model is loaded without its drafters, since the load with them failed: {error}"
             );
-            let plain = one(&plain(&options))?;
+            let plain = one(&plain(&plan.options))?;
             // Only now can it be the drafter's: the model loads without it with this setup. Its
             // verdict is kept where the failure is its own (#302).
-            for Unloadable { files, kind, why, blame } in unloadable {
-                left_out.push(LeftOut { name: kind.name().to_owned(), why: why.clone(), named });
-                if let Blame::Other(not) = blame {
-                    tracing::warn!(
-                        "drafter {}: no form of it loaded, and nothing is kept, since that says \
-                         nothing of the drafter: {not}; the next load tries it again",
-                        kind.name()
-                    );
+            let kinds = no_form.as_ref().map_or_else(Vec::new, |(lineup, _)| lineup.kinds());
+            for part in &plan.parts {
+                let kind = part.wanted.kind;
+                let Some((_, blame)) = no_form.as_ref().filter(|_| kinds.contains(&kind)) else {
+                    left_out.push(left(kind, format!("the load with it failed: {error}")));
                     continue;
-                }
-                match files.keep_held(Choice::Without, &why) {
-                    Ok(()) => tracing::warn!(
-                        "no form of the drafter loads with these devices and options, and later \
-                         loads with them leave it out ({}; the first load after the server starts \
-                         tries it again, and so does a load after that file is deleted)",
-                        files.held_file().display()
-                    ),
-                    Err(e) => tracing::warn!(
-                        "{}: {e}: the next load tries again",
-                        files.held_file().display()
-                    ),
+                };
+                let why = match kinds.len() {
+                    1 => format!("no form of it loads: {error}"),
+                    _ => format!("no form of the drafters loads together: {error}"),
+                };
+                left_out.push(left(kind, why.clone()));
+                // Of two that do not fit together each may fit alone, so nothing is kept of either.
+                if let (Some(files), 1) = (&part.files, kinds.len()) {
+                    hold_without(files, &why, blame);
                 }
             }
-            let why = format!("the load with it failed: {error}");
-            left_out.extend(settled.iter().map(|drafter| LeftOut {
-                name: name_of(drafter),
-                why: why.clone(),
-                named,
-            }));
+            for other in &plan.others {
+                let why = format!("the load with it failed: {error}");
+                left_out.push(LeftOut { name: name_of(other), why, named });
+            }
             (plain, Vec::new())
         }
-        Err(error) => return Err(error),
-        Ok((loaded, weighed_out)) => {
-            // A verdict tried again whose drafter loaded as it is goes; one that was chosen again
-            // went with the choice ([`choose`]).
-            for (files, _) in retried.iter().filter(|(_, settled)| *settled) {
-                files.drop_held();
-            }
-            match weighed_out {
-                Some(why) => {
-                    left_out.extend(settled.iter().map(|drafter| LeftOut {
-                        name: name_of(drafter),
-                        why: why.clone(),
-                        named: false,
-                    }));
-                    (loaded, Vec::new())
-                }
-                None => (loaded, settled.iter().map(name_of).collect()),
-            }
-        }
     };
-    for (files, _) in &retried {
+    for files in plan.parts.iter().filter(|part| part.again).filter_map(|part| part.files.as_ref())
+    {
         files.mark_retried();
     }
     let missed: Vec<_> = left_out.iter().filter(|out| out.named).collect();
@@ -1375,6 +1952,92 @@ pub(super) fn load(
         );
     }
     Ok(loaded.with_drafting(Drafting { active, left_out }))
+}
+
+/// Notes that the model of `options` is loaded with no other beside it: what had no room beside one
+/// ([`BESIDE`]) is tried again.
+fn alone(options: &LoadOptions) {
+    let mut waits = BESIDE.lock().unwrap_or_else(|e| e.into_inner());
+    if waits.is_empty() {
+        return;
+    }
+    let Ok(gguf) = super::open(options) else { return };
+    let model = fingerprint(&gguf);
+    let mut tried = RETRIED.lock().unwrap_or_else(|e| e.into_inner());
+    waits.retain(|path| {
+        let ours = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&model));
+        if ours {
+            tried.remove(path);
+        }
+        !ours
+    });
+}
+
+/// Keeps `form` of a drafter for the setup of the load, which loaded where the one chosen
+/// (`chosen`) did not, `why`, where that is the drafter's own.
+fn hold(files: &Files, form: Choice, why: &str, blame: &Blame, chosen: Choice) {
+    let kind = files.kind.name();
+    let (form_said, chosen) = (form.title(), chosen.title());
+    if let Blame::Other(not) = blame {
+        tracing::warn!(
+            "drafter {kind}: loaded with {form_said}, since {chosen} did not load, and nothing is \
+             kept, since that says nothing of the drafter ({not}): the next load tries {chosen} \
+             again"
+        );
+        return;
+    }
+    let text = format!(
+        "{chosen} does not load: {why}\nby ares {}. Without this file Ares tries it again.",
+        env!("CARGO_PKG_VERSION")
+    );
+    let path = files.held_file();
+    match files.keep_held(form, None, &text) {
+        Ok(()) => tracing::warn!(
+            "drafter {kind}: loaded with {form_said}, since {chosen} does not load with these \
+             devices and options; later loads with them take it ({}; the first load after the \
+             server starts tries {chosen} again): {why}",
+            path.display()
+        ),
+        Err(e) => tracing::warn!(
+            "drafter {kind}: loaded with {form_said}, since {chosen} does not load with these \
+             devices and options; that is kept only until the server stops ({}: {e}): {why}",
+            path.display()
+        ),
+    }
+}
+
+/// Keeps that the model is loaded without a drafter of which no form loads with the setup of the
+/// load, where that is the drafter's own.
+fn hold_without(files: &Files, why: &str, blame: &Blame) {
+    if let Blame::Other(not) = blame {
+        tracing::warn!(
+            "drafter {}: no form of it loaded, and nothing is kept, since that says nothing of the \
+             drafter: {not}; the next load tries it again",
+            files.kind.name()
+        );
+        return;
+    }
+    let why = format!(
+        "{why}\nmodel {} and drafter {}, by ares {}. Without this file Ares tries again.",
+        files.about.model,
+        files.about.source,
+        env!("CARGO_PKG_VERSION")
+    );
+    match files.keep_held(Choice::Without, None, &why) {
+        Ok(()) => tracing::warn!(
+            "no form of the drafter loads with these devices and options, and later loads with \
+             them leave it out ({}; the first load after the server starts tries it again, and so \
+             does a load after that file is deleted)",
+            files.held_file().display()
+        ),
+        Err(e) => {
+            tracing::warn!(
+                "no form of the drafter loads with these devices and options, which is kept only \
+                 until the server stops ({}: {e})",
+                files.held_file().display()
+            );
+        }
+    }
 }
 
 /// A drafter as `/props` names it: its kind, or the file of one whose kind is not known.
@@ -1400,415 +2063,77 @@ fn plain(options: &LoadOptions) -> LoadOptions {
     }
 }
 
-/// Measures the model `loaded` with its drafters `settled` (the MTP block of a mixture, by
-/// default), then without them, then with them again, keeps the verdict for `setup` beside the
-/// block's files, and returns the model as it is faster: without the block only where both
-/// measurements with it say it does not surely pay; where they disagree, the default (the block)
-/// stands. With the model comes why it is without the block, where it is.
-fn weigh_block(
-    loaded: Loaded,
-    options: &LoadOptions,
-    settled: &[Drafter],
-    files: &Files,
-    setup: &str,
-    stop: &AtomicBool,
-    one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
-) -> Result<(Loaded, Option<String>), LoadError> {
-    tracing::info!(
-        "drafter mtp: whether the MTP block pays on these devices is measured, at the first load \
-         with them and these options alone: the model answers and reads with it, without it and \
-         with it again (three loads)"
-    );
-    let begun = Instant::now();
-    let (loaded, first) = speed_of(loaded, stop)?;
-    let Some(first) = first else { return Ok((loaded, None)) };
-    loaded.unload();
-    let plain_options = plain(options);
-    let (plain, without) = speed_of(one(&plain_options)?, stop)?;
-    let stopped = || Some("a stop ended the measurement of whether it pays".to_owned());
-    let Some(without) = without else { return Ok((plain, stopped())) };
-    plain.unload();
-    let (again, second) = speed_of(one(&with(options, settled.to_vec()))?, stop)?;
-    let Some(second) = second else { return Ok((again, None)) };
-    let (pays, said) = weigh_verdict(&first, &without, &second);
-    let said = format!("{said}; measured in {:.0} s", begun.elapsed().as_secs_f64());
-    if pays {
-        tracing::info!("drafter mtp: the MTP block drafts ({said})");
-    } else {
-        tracing::warn!(
-            "drafter mtp: the model is loaded without its MTP block, which does not surely pay on \
-             these devices ({said})"
-        );
-    }
-    if let Err(error) = files.keep_paid(pays, setup, &said) {
-        tracing::warn!(
-            "{}: {error}: the next load measures again",
-            files.pays_file(setup).display()
-        );
-    }
-    if pays {
-        return Ok((again, None));
-    }
-    again.unload();
-    Ok((one(&plain_options)?, Some(format!("it does not surely pay on these devices ({said})"))))
-}
-
-/// The speed of `loaded` ([`acceptance::speed`]). Where that fails the model is unloaded before the
-/// error is returned: the load that follows (the model without its drafters) finds its memory
-/// given back, the expert slots freed on other threads included, which a drop does not wait for.
-fn speed_of(
-    loaded: Loaded,
-    stop: &AtomicBool,
-) -> Result<(Loaded, Option<acceptance::Speed>), LoadError> {
-    match acceptance::speed(&loaded, stop) {
-        Ok(speed) => Ok((loaded, speed)),
-        Err(error) => {
-            loaded.unload();
-            Err(error)
-        }
-    }
-}
-
-/// The verdict of [`weigh_block`] on the block measured as `first`, then `second`, around the
-/// model without it, `without`: whether it drafts, with the numbers in words.
-fn weigh_verdict(
-    first: &acceptance::Speed,
-    without: &acceptance::Speed,
-    second: &acceptance::Speed,
-) -> (bool, String) {
-    let (before, said_before) = first.pays_against(without);
-    let (after, said_after) = second.pays_against(without);
-    let (pays, verdict) = match (before, after) {
-        (true, true) => (true, "it pays in both"),
-        (false, false) => (false, "it does not surely pay in either"),
-        // The machine drifted more between the loads than the block changes: the default stands.
-        _ => (true, "the two disagree, so the default stands"),
-    };
-    (pays, format!("{verdict}: first {said_before}; again {said_after}"))
-}
-
-/// A drafter of which no form loads ([`choose`]): its files, why, and whose failure it is.
-#[derive(Debug)]
-struct Unloadable {
-    files: Files,
-    kind: Kind,
-    why: String,
-    blame: Blame,
-}
-
-/// Loads a model with each of its drafters as chosen before, or chosen now (`open`), which join
-/// `settled`; a drafter of which no form loads goes to `unloadable` with why ([`choose`]).
-fn load_drafters(
-    options: &LoadOptions,
-    settled: &mut Vec<Drafter>,
-    open: Vec<(Wanted, Files, Vec<Candidate>)>,
-    stop: &AtomicBool,
-    rooms: &dyn Fn(&LoadOptions) -> Option<Rooms>,
-    unloadable: &mut Vec<Unloadable>,
-    one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
-) -> Result<Loaded, LoadError> {
-    let options = options.clone();
-    let mut loaded: Option<(Loaded, Drafter)> = None;
-    for (wanted, files, candidates) in open {
-        if let Some((before, _)) = loaded.take() {
-            before.unload();
-        }
-        let kind = wanted.kind;
-        let mut trial =
-            Real { options: &options, kind, stop, one: &mut *one, texts: None, rooms, last: None };
-        let found = choose(&wanted, &files, &candidates, &mut trial, unloadable)?;
-        settled.push(found.1.clone());
-        loaded = Some(found);
-    }
-    match loaded {
-        // It is loaded with all of its drafters.
-        Some((loaded, drafter)) if *settled == [drafter.clone()] => Ok(loaded),
-        before => {
-            if let Some((before, _)) = before {
-                before.unload();
-            }
-            one(&with(&options, settled.clone()))
-        }
-    }
-}
-
-/// Chooses one of `candidates` by `trial`, keeps it, and says so; returns what is loaded and the
-/// drafter it is loaded with. What loaded without a decision is kept for this setup alone
-/// ([`Files::keep_held`]) where why is the drafter's own ([`Blame`]); else the verdict held for the
-/// setup goes, since the drafter loaded. Where no form of it loads, its files go to `unloadable`
-/// with why, and the error is returned: whether that is the drafter's is known only once the model
-/// loads without it ([`load`]).
-fn choose<T: Trial>(
-    wanted: &Wanted,
-    files: &Files,
-    candidates: &[Candidate],
-    trial: &mut T,
-    unloadable: &mut Vec<Unloadable>,
-) -> Result<(T::Loaded, Drafter), LoadError> {
-    let kind = wanted.kind.name();
-    tracing::info!(
-        "drafter {kind}: {} is loaded and measured with {}, to choose what is kept: {} loads at most, \
-         at this first load alone",
-        wanted.title(),
-        super::join(candidates.iter().map(|c| format!("{} ({})", c.title(), Bytes(c.bytes))), ", "),
-        candidates.len() + 1,
-    );
-    let begun = Instant::now();
-    let outcome = match decide(candidates, trial)? {
-        Decided::Outcome(outcome) => outcome,
-        Decided::NoForm(error, blame) => {
-            if !trial.stopped() {
-                let why = format!(
-                    "no form of it loads: {error}\nmodel {} and drafter {}, by ares {}. Without \
-                     this file Ares tries again.",
-                    files.about.model,
-                    files.about.source,
-                    env!("CARGO_PKG_VERSION")
-                );
-                unloadable.push(Unloadable { files: files.clone(), kind: wanted.kind, why, blame });
-            }
-            return Err(error);
-        }
-    };
-    let chosen = &candidates[outcome.loaded_with];
-    let seconds = begun.elapsed().as_secs_f64();
-    if let Some((why, blame)) = &outcome.undecided {
-        if outcome.stopped {
-            tracing::warn!(
-                "drafter {kind}: nothing is decided, and the next load measures again: {why}; \
-                 loaded with {}",
-                chosen.title()
-            );
-            return Ok((outcome.loaded, chosen.drafter.clone()));
-        }
-        // A reason that says nothing of the drafter keeps nothing: the next load measures again.
-        if let Blame::Other(not) = blame {
-            tracing::warn!(
-                "drafter {kind}: nothing is decided: {why}; loaded with {}, and nothing is kept, \
-                 since that says nothing of the drafter ({not}): the next load measures again",
-                chosen.title()
-            );
-            files.drop_held();
-            return Ok((outcome.loaded, chosen.drafter.clone()));
-        }
-        // What loaded is kept with the reason, for this setup alone: a load with it that measures
-        // again would fail the same way, and it takes minutes. Another setup (a shorter context,
-        // other limits) decides for itself.
-        let text = format!(
-            "nothing was decided: {why}\nmodel {} and drafter {}, by ares {}. Without this file \
-             Ares measures again.",
-            files.about.model,
-            files.about.source,
-            env!("CARGO_PKG_VERSION")
-        );
-        match files.keep_held(chosen.choice, &text) {
-            Ok(()) => tracing::warn!(
-                "drafter {kind}: nothing is decided: {why}; loaded with {}, which later loads with \
-                 these devices and options take without measuring ({}; the first load after the \
-                 server starts measures again, and so does a load after that file is deleted)",
-                chosen.title(),
-                files.held_file().display()
-            ),
-            Err(e) => tracing::warn!(
-                "drafter {kind}: nothing is decided: {why}; loaded with {}, and the next load \
-                 measures again ({}: {e})",
-                chosen.title(),
-                files.held_file().display()
-            ),
-        }
-        return Ok((outcome.loaded, chosen.drafter.clone()));
-    }
-    let measured = super::join(
-        outcome.measured.iter().map(|(at, measured)| {
-            format!("{}: {measured} ({})", candidates[*at].title(), Bytes(candidates[*at].bytes))
-        }),
-        "; ",
-    );
-    tracing::info!(
-        "drafter {kind}: {} is kept ({}), chosen in {seconds:.1} s. {measured}",
-        chosen.title(),
-        Bytes(chosen.bytes),
-    );
-    let why = format!(
-        "{measured}\nmodel {} and drafter {}, measured by ares {}. Without this file Ares measures \
-         again.",
-        files.about.model,
-        files.about.source,
-        env!("CARGO_PKG_VERSION")
-    );
-    if let Err(error) = files.keep(chosen.choice, &why) {
-        tracing::warn!("{}: {error}: the next load measures again", files.choice().display());
-    }
-    files.drop_held();
-    Ok((outcome.loaded, chosen.drafter.clone()))
-}
-
-/// What [`decide`] needs of a model: that it is loaded with a drafter, measured and unloaded.
-pub(super) trait Trial {
-    type Loaded;
-
-    fn load(&mut self, candidate: &Candidate) -> Result<Self::Loaded, LoadError>;
-
-    /// What the drafter it is loaded with gets right; `None` when a stop ended it.
-    fn measure(&mut self, loaded: &Self::Loaded) -> Result<Option<Measured>, LoadError>;
-
-    fn unload(&mut self, loaded: Self::Loaded);
-
-    /// Whose the failure of the load just before is ([`Blame`]). Without what the devices held
-    /// around it, the drafter's.
-    fn blame(&mut self) -> Blame {
-        blame_of(None, None)
-    }
-
-    /// Whether a stop ended it: what it left is no result.
-    fn stopped(&self) -> bool {
-        false
-    }
-}
-
-/// How [`decide`] ended: with a model loaded, or with no form of the drafter that loads (the error
-/// of the baseline's load, and whose it is).
-enum Decided<L> {
-    Outcome(Outcome<L>),
-    NoForm(LoadError, Blame),
-}
-
-/// How a choice ended: what is loaded, with which of the candidates, what was measured of which, and
-/// why nothing was decided where nothing was.
-struct Outcome<L> {
-    loaded: L,
-    loaded_with: usize,
-    measured: Vec<(usize, Measured)>,
-    /// Why nothing was decided, and whose that is.
-    undecided: Option<(String, Blame)>,
-    /// A stop ended it, which says nothing of the drafter.
-    stopped: bool,
-}
-
-/// Chooses among `candidates` the first that drafts as well as the first of all, the baseline: it is
-/// loaded and measured, then each of the others in turn until one is as good. Where none is it is the
-/// baseline, which is loaded again. A baseline that does not load, a candidate that does not load and
-/// a stop leave it undecided. An error is returned only where a load fails after a form of it
-/// loaded (the baseline again), which says nothing of whether it fits.
-fn decide<T: Trial>(
-    candidates: &[Candidate],
-    trial: &mut T,
-) -> Result<Decided<T::Loaded>, LoadError> {
-    let undecided = |loaded, loaded_with, measured, why: String, blame: Blame| Outcome {
-        loaded,
-        loaded_with,
-        measured,
-        undecided: Some((why, blame)),
-        stopped: false,
-    };
-    let stopped = |loaded, loaded_with, measured| Outcome {
-        stopped: true,
-        ..undecided(loaded, loaded_with, measured, "it was stopped".to_owned(), Blame::Drafter)
-    };
-    // A measurement that fails says nothing of the drafter: the chat template, an engine that ended.
-    let measuring =
-        |error: &LoadError| Blame::Other(format!("its measurement failed, not its load: {error}"));
-    let baseline = match trial.load(&candidates[0]) {
-        Ok(loaded) => loaded,
-        // Another model of this server makes room.
-        Err(LoadError::NoRoom(why)) => return Err(LoadError::NoRoom(why)),
-        Err(error) => {
-            let blame = trial.blame();
-            // Smaller, it may fit: the largest that does, without a comparison.
-            for (at, candidate) in candidates.iter().enumerate().skip(1).rev() {
-                if let Ok(loaded) = trial.load(candidate) {
-                    let why = format!("{} does not load: {error}", candidates[0].title());
-                    return Ok(Decided::Outcome(undecided(loaded, at, Vec::new(), why, blame)));
-                }
-            }
-            return Ok(Decided::NoForm(error, blame));
-        }
-    };
-    let mut measured = Vec::new();
-    match trial.measure(&baseline) {
-        Ok(Some(found)) => measured.push((0, found)),
-        Ok(None) => return Ok(Decided::Outcome(stopped(baseline, 0, measured))),
-        Err(error) => {
-            let blame = measuring(&error);
-            let outcome = undecided(baseline, 0, measured, error.to_string(), blame);
-            return Ok(Decided::Outcome(outcome));
-        }
-    }
-    let base = measured[0].1;
-    if base.tested[0] == 0 {
-        // The drafter as the model is loaded with it on these devices: the same at every load.
-        let why = "nothing was drafted with it as the model is loaded".to_owned();
-        return Ok(Decided::Outcome(undecided(baseline, 0, measured, why, Blame::Drafter)));
-    }
-    if !base.counts() || candidates.len() == 1 {
-        let outcome =
-            Outcome { loaded: baseline, loaded_with: 0, measured, undecided: None, stopped: false };
-        return Ok(Decided::Outcome(outcome));
-    }
-    let mut loaded = baseline;
-    for (at, candidate) in candidates.iter().enumerate().skip(1) {
-        trial.unload(loaded);
-        loaded = match trial.load(candidate) {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                let blame = trial.blame();
-                let why = format!("{} does not load: {error}", candidate.title());
-                let loaded = trial.load(&candidates[0])?;
-                return Ok(Decided::Outcome(undecided(loaded, 0, measured, why, blame)));
-            }
-        };
-        match trial.measure(&loaded) {
-            Ok(Some(found)) => {
-                measured.push((at, found));
-                if found.is_as_good_as(&base) {
-                    let outcome = Outcome {
-                        loaded,
-                        loaded_with: at,
-                        measured,
-                        undecided: None,
-                        stopped: false,
-                    };
-                    return Ok(Decided::Outcome(outcome));
-                }
-            }
-            Ok(None) => return Ok(Decided::Outcome(stopped(loaded, at, measured))),
-            Err(error) => {
-                let blame = measuring(&error);
-                let outcome = undecided(loaded, at, measured, error.to_string(), blame);
-                return Ok(Decided::Outcome(outcome));
-            }
-        }
-    }
-    trial.unload(loaded);
-    let loaded = trial.load(&candidates[0])?;
-    let outcome = Outcome { loaded, loaded_with: 0, measured, undecided: None, stopped: false };
-    Ok(Decided::Outcome(outcome))
-}
-
-/// The trial of a real load.
-struct Real<'a> {
-    options: &'a LoadOptions,
-    kind: Kind,
+/// The bench of a real load.
+struct Real<'a, 'o> {
+    plan: &'a Plan,
+    gguf: Gguf,
+    /// Whether files are written ([`Mode::Decide`]).
+    writes: bool,
     stop: &'a AtomicBool,
-    one: &'a mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
-    /// The texts the baseline was measured on, which the others are measured on too.
-    texts: Option<usize>,
     /// What the devices hold ([`super::vram::rooms`]).
     rooms: &'a dyn Fn(&LoadOptions) -> Option<Rooms>,
-    /// What they held when the last load began and when it had failed.
+    one: &'a mut (dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError> + 'o),
+    loaded: Option<Loaded>,
+    /// The texts the first form of each drafter was measured on, which the others are measured on
+    /// too.
+    texts: [Option<usize>; 2],
+    /// What the devices held when the last load began and when it had failed.
     last: Option<(Option<Rooms>, Option<Rooms>)>,
+    /// The last load was of the model without drafters, and failed: they are not at fault.
+    alone_failed: bool,
+    /// Which lineup drafts, in words, once it is decided.
+    verdict: Option<String>,
 }
 
-impl Trial for Real<'_> {
-    type Loaded = Loaded;
+impl Real<'_, '_> {
+    fn part(&self, kind: Kind) -> Option<&Part> {
+        self.plan.part(kind)
+    }
 
-    fn load(&mut self, candidate: &Candidate) -> Result<Loaded, LoadError> {
-        let options = with(self.options, vec![candidate.drafter.clone()]);
+    /// The options of a load with `lineup` in `forms`.
+    fn options(&self, lineup: Lineup, forms: Forms) -> LoadOptions {
+        let of_kind = |kind: Kind| self.part(kind).map(|part| part.drafter(forms.get(kind)));
+        let mut list: Vec<Drafter> = lineup.kinds().into_iter().filter_map(of_kind).collect();
+        list.extend(self.plan.others.iter().cloned());
+        if list.is_empty() {
+            return plain(&self.plan.options);
+        }
+        let draft_device = match lineup.dflash {
+            None => None,
+            Some(Place::Head) => self.plan.options.draft_device,
+            Some(Place::Own((_, ordinal))) => Some(DraftDevice::Own(ordinal, None)),
+        };
+        LoadOptions { drafters: Some(list), draft_device, ..self.plan.options.clone() }
+    }
+}
+
+impl Bench for Real<'_, '_> {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn load(&mut self, lineup: Lineup, forms: Forms) -> Result<u32, LoadError> {
+        if let Some(before) = self.loaded.take() {
+            before.unload();
+        }
+        for kind in lineup.kinds() {
+            if let (Choice::Level(level), Some(part)) = (forms.get(kind), self.part(kind))
+                && self.writes
+                && let Err(why) = part.write(&self.gguf, level, self.stop)
+            {
+                tracing::warn!("drafter {}: {why}", kind.name());
+            }
+        }
+        let options = self.options(lineup, forms);
         let before = (self.rooms)(&options);
         let loaded = (self.one)(&options);
         // Read when the failed load has given its memory back, as the plan read it before.
         self.last = loaded.is_err().then(|| (before, (self.rooms)(&options)));
-        loaded
+        self.alone_failed = loaded.is_err() && options.drafters.as_ref().is_some_and(Vec::is_empty);
+        let loaded = loaded?;
+        let context = loaded.runtime.models().first().map_or(0, |card| card.context_length);
+        self.loaded = Some(loaded);
+        Ok(context)
     }
 
     fn blame(&mut self) -> Blame {
@@ -1816,30 +2141,211 @@ impl Trial for Real<'_> {
         blame_of(before.as_ref(), after.as_ref())
     }
 
-    fn measure(&mut self, loaded: &Loaded) -> Result<Option<Measured>, LoadError> {
-        if self.stop.load(Ordering::Acquire) {
-            return Ok(None);
+    fn smaller(&mut self, lineup: Lineup, forms: Forms) -> Option<Forms> {
+        let next = |kind: Kind| {
+            let (level, saved) = self.part(kind)?.smaller(&self.gguf, forms.get(kind))?;
+            Some((kind, level, saved))
+        };
+        let mut next: Vec<_> = lineup.kinds().into_iter().filter_map(next).collect();
+        next.sort_by_key(|(_, _, saved)| std::cmp::Reverse(*saved));
+        for (kind, level, _) in next {
+            let part = self.part(kind)?;
+            let there = part.files.as_ref().is_some_and(|files| files.has(level));
+            if !there && !self.writes {
+                continue;
+            }
+            match part.write(&self.gguf, level, self.stop) {
+                Ok(()) => {
+                    let mut forms = forms;
+                    forms.set(kind, Choice::Level(level));
+                    return Some(forms);
+                }
+                Err(why) => tracing::warn!("drafter {}: {why}", kind.name()),
+            }
         }
+        None
+    }
+
+    fn right(&mut self, kind: Kind, time: Duration) -> Result<Option<Measured>, LoadError> {
+        let Some(loaded) = self.loaded.as_ref().filter(|_| !self.stopped()) else {
+            return Ok(None);
+        };
         let begun = Instant::now();
         crate::progress::phase("measuring");
-        let found = acceptance::measure(loaded, self.kind, self.options, self.texts, self.stop)?;
+        let texts = self.texts[kind as usize];
+        let options = &self.plan.options;
+        let found = acceptance::measure(loaded, kind, options, texts, time, self.stop)?;
         if let Some(found) = found {
             let seconds = begun.elapsed().as_secs_f64();
-            tracing::info!("drafter {}: {found}, in {seconds:.1} s", self.kind.name());
+            tracing::info!("drafter {}: {found}, in {seconds:.1} s", kind.name());
         }
-        self.texts = self.texts.or(found.map(|found| found.texts));
+        self.texts[kind as usize] = texts.or(found.map(|found| found.texts));
         Ok(found)
     }
 
-    fn unload(&mut self, loaded: Loaded) {
-        loaded.unload();
+    fn speed(
+        &mut self,
+        drafts: bool,
+        asked: &mut Option<Asked>,
+        time: Time,
+    ) -> Result<Within, LoadError> {
+        let Some(loaded) = self.loaded.as_ref().filter(|_| !self.stopped()) else {
+            return Ok(Within::Stopped);
+        };
+        crate::progress::phase("measuring");
+        acceptance::speed_within(loaded, drafts, asked, time, self.stop)
+    }
+
+    fn none_with_any(&self, context: u32) -> bool {
+        let useful = context >= crate::recommend::USEFUL_CONTEXT;
+        !self.plan.mixture && (useful || self.plan.options.context.is_some())
+    }
+
+    fn warms_up(&self) -> bool {
+        self.plan.mixture
     }
 
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
+
+    fn chosen(&mut self, kind: Kind, chosen: &Chosen) {
+        let files = self.part(kind).and_then(|part| part.files.as_ref());
+        let Some(files) = files else { return };
+        keep_chosen(files, chosen);
+    }
+
+    fn decided(&mut self, verdict: &Verdict) {
+        let said = drafts_said(verdict.lineup);
+        self.verdict = Some(format!("the first load measured: {said} ({})", verdict.said));
+        let Some((path, setup, tries)) = &self.plan.keep else { return };
+        // What did not load says that at once and takes no measurement: it is tried again at every
+        // start of the server, and what was measured only so often.
+        let measured = |open: &&Lineup| !verdict.unloaded.contains(open);
+        let measured: Vec<Lineup> = verdict.open.iter().filter(measured).copied().collect();
+        let (open, tries) = match (measured.is_empty(), *tries < TRIES) {
+            (true, _) => (verdict.unloaded.clone(), TRIES - 1),
+            (false, true) => (verdict.open.clone(), *tries),
+            (false, false) if verdict.unloaded.is_empty() => (verdict.open.clone(), *tries),
+            (false, false) => (verdict.unloaded.clone(), TRIES - 1),
+        };
+        let mut more = String::new();
+        if !measured.is_empty() {
+            let next = match tries < TRIES && open.contains(&measured[0]) {
+                true => format!(
+                    "which the first load after the server starts measures again (try {tries} of \
+                     {TRIES})"
+                ),
+                false => format!("and kept after {TRIES} tries"),
+            };
+            more = format!("; left open: {}, {next}", super::join(measured.iter(), " and "));
+        }
+        if !verdict.unloaded.is_empty() {
+            more += &format!(
+                "; the first load after the server starts tries {} again{}",
+                super::join(verdict.unloaded.iter(), " and "),
+                if verdict.no_room {
+                    ", and so does one with no other model beside it"
+                } else {
+                    ""
+                }
+            );
+        }
+        tracing::info!("drafters: {said} ({}){more}", verdict.said);
+        let kept = KeptLineup {
+            lineup: verdict.lineup,
+            open,
+            tries,
+            setup: setup.clone(),
+            why: verdict.said.replace('\n', " "),
+            again: false,
+        };
+        kept.keep(path);
+        if verdict.no_room {
+            BESIDE.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone());
+        }
+    }
+}
+
+/// Keeps the form of a drafter that was `chosen`, and says so. What was decided is kept for the
+/// model file; what was not, for the setup of the load alone ([`Files::keep_held`]) where why is the
+/// drafter's own ([`Blame`]), else not at all.
+fn keep_chosen(files: &Files, chosen: &Chosen) {
+    let kind = files.kind.name();
+    let form = chosen.form;
+    let measured = super::join(
+        chosen.measured.iter().map(|(form, measured)| format!("{}: {measured}", form.title())),
+        "; ",
+    );
+    let about = format!(
+        "model {} and drafter {}, measured by ares {}. Without this file Ares measures again.",
+        files.about.model,
+        files.about.source,
+        env!("CARGO_PKG_VERSION")
+    );
+    let (why, late) = match &chosen.how {
+        How::Decided => {
+            tracing::info!("drafter {kind}: {} is kept. {measured}", files.said(form));
+            if let Err(error) = files.keep(form, &format!("{measured}\n{about}")) {
+                let path = files.choice();
+                tracing::warn!(
+                    "{}: {error}: it is kept only until the server stops",
+                    path.display()
+                );
+            }
+            files.drop_held();
+            return;
+        }
+        How::Stopped => {
+            tracing::warn!(
+                "drafter {kind}: its form is not decided, and the next load measures again: a stop \
+                 ended the load"
+            );
+            return;
+        }
+        // A reason that says nothing of the drafter keeps nothing: the next load measures again.
+        How::Undecided(why, Blame::Other(not)) => {
+            tracing::warn!(
+                "drafter {kind}: its form is not decided: {why}; loaded with {}, and nothing is \
+                 kept, since that says nothing of the drafter ({not}): the next load measures again",
+                form.title()
+            );
+            files.drop_held();
+            return;
+        }
+        // What loaded is kept with the reason, for this setup alone: a load with it that measures
+        // again would fail the same way, and it takes minutes. Another setup (a shorter context,
+        // other limits) decides for itself.
+        How::Undecided(why, Blame::Drafter) => (why, None),
+        How::Late(why) => {
+            let before = files.held().and_then(|held| held.late).unwrap_or(0);
+            (why, Some(before + 1))
+        }
+    };
+    let text = format!("nothing was decided: {why} {measured}\n{about}");
+    let next = match late {
+        Some(tries) if tries >= TRIES => format!("kept after {TRIES} tries"),
+        _ => "the first load after the server starts measures again, and so does a load after \
+              that file is deleted"
+            .to_owned(),
+    };
+    match files.keep_held(form, late, &text) {
+        Ok(()) => tracing::warn!(
+            "drafter {kind}: its form is not decided: {why}; loaded with {}, which later loads with \
+             these devices and options take without measuring ({}; {next})",
+            form.title(),
+            files.held_file().display()
+        ),
+        Err(e) => tracing::warn!(
+            "drafter {kind}: its form is not decided: {why}; loaded with {}, which is kept \
+             only until the server stops ({}: {e})",
+            form.title(),
+            files.held_file().display()
+        ),
+    }
 }
 
 mod away;
+mod survey;
 #[cfg(test)]
 mod tests;
