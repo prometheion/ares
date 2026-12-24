@@ -722,8 +722,8 @@ fn with_amd_cards(
     let Some(runs) = named(tested) else {
         let untried = named(built).map_or(String::new(), |cards| {
             format!(
-                "; --backend hip tries the kernels this build has for {cards}, which no card of \
-                 its kind has shown to be right yet"
+                "; --backend hip tries the kernels this build has for {cards}, which are for \
+                 testers so far"
             )
         });
         return (Backend::Vulkan, why + &untried);
@@ -868,8 +868,8 @@ fn copy_rate<B: ares_gpu::Gpu>(device: &B::Device) -> Result<f64, ares_gpu::Erro
 }
 
 /// [`copy_rate`] of a held device; `None` where the measurement fails (the log says why).
-fn measured_rate(held: &Held) -> Option<f64> {
-    let rate = match &held.device {
+fn measured_rate(device: &Opened) -> Option<f64> {
+    let rate = match device {
         Opened::Cuda(device) => copy_rate::<ares_gpu::Cuda>(device),
         Opened::Vulkan(device, _) => copy_rate::<ares_gpu::Vulkan>(device),
     };
@@ -877,7 +877,7 @@ fn measured_rate(held: &Held) -> Option<f64> {
         Ok(rate) if rate > 0.0 => Some(rate),
         Ok(_) => None,
         Err(error) => {
-            tracing::warn!("{}: its copy rate was not measured: {error}", held.name());
+            tracing::warn!("{}: its copy rate was not measured: {error}", device.name());
             None
         }
     }
@@ -893,7 +893,7 @@ fn order_by_role(fixed: Option<&str>, ordinals: &mut [u32], held: &mut [Held]) {
     if held.len() < 2 {
         return;
     }
-    let rates: Vec<Option<f64>> = held.iter().map(measured_rate).collect();
+    let rates: Vec<Option<f64>> = held.iter().map(|h| measured_rate(&h.device)).collect();
     let order = if fixed.is_some() { (0..held.len()).collect() } else { by_rate(&rates) };
     let why = if let Some(fixed) = fixed {
         fixed.to_owned()
@@ -1323,12 +1323,17 @@ fn hold_native_devices(
     let mut held = Vec::new();
     for ordinal in &ordinals {
         let device = Device::open(*ordinal, Wait::Block)?;
+        // HIP sets some 150 MiB of the card aside with a process's first stream (scratch memory
+        // for the kernels, `GpuAgent::ReserveScratch` of ROCr, and a queue) and keeps them. The
+        // copies are timed before the count, so that a plan does not take them for free.
+        let opened = Opened::Cuda(device.clone());
+        let rate = (backend == Backend::Hip).then(|| measured_rate(&opened)).flatten();
         let limit = super::vram::limit(&device)?;
         let free = device.mem_info()?.free;
         let room = device.room()?;
         let own = ares_cuda::device_use(device.info().pci).ok().map(|u| u.own);
         held.push(Held {
-            device: Opened::Cuda(device),
+            device: opened,
             free,
             room,
             limit,
@@ -1339,17 +1344,17 @@ fn hold_native_devices(
         });
         describe(&held[held.len() - 1]);
         if backend == Backend::Hip {
-            describe_amd(&held[held.len() - 1]);
+            describe_amd(&held[held.len() - 1], rate);
         }
     }
     Ok((ordinals, held))
 }
 
 /// What the log says of an AMD card besides [`describe`]: whether the processor reaches all of its
-/// memory, and the rate of its copies. No card had run this when it was written (#514), and the
-/// rate is the first thing a load measures: it needs memory, a stream and the card's clock, so
-/// that a log with a sensible rate says that these work.
-fn describe_amd(held: &Held) {
+/// memory, and the `rate` of its copies. The rate is the first thing a load measures: it needs
+/// memory, a stream and the card's clock, so that a log with a sensible rate says that these
+/// work.
+fn describe_amd(held: &Held, rate: Option<f64>) {
     let name = held.name();
     let info = held.device.info();
     if let Some((visible, all)) =
@@ -1367,7 +1372,7 @@ fn describe_amd(held: &Held) {
             );
         }
     }
-    match measured_rate(held) {
+    match rate {
         Some(rate) => tracing::info!(
             "{name}: copies inside its memory at {:.0} GB/s, by its own clock",
             rate / 1e9
@@ -1437,7 +1442,7 @@ fn link_rate(info: &DeviceInfo) -> Option<f64> {
 /// on a Turing card (not tuned there) and in a test build of them on any card.
 fn kernel_paths(info: &DeviceInfo) -> &'static str {
     if info.vendor() == Vendor::Amd {
-        return ", kernels no AMD card had run when they were written (#514)";
+        return ", kernels for testers so far (#514)";
     }
     match (info.turing_paths(), ares_cuda::TURING_PATHS) {
         (false, _) => "",

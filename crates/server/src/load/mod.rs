@@ -51,8 +51,8 @@ mod start;
 mod vram;
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ares_api::Engine;
@@ -269,6 +269,29 @@ impl std::fmt::Debug for Loaded {
     }
 }
 
+/// What HIP's runtime may keep of an AMD card beside what it took before the first count, over
+/// all loads of the process: more is a leak. It gives none back before the process ends: up to
+/// four hardware queues with what belongs to them, and freed blocks it hands out again. On an
+/// RX 9070 XT it was 290 MiB with what it takes at its first stream.
+const HIP_KEEPS: u64 = 512 * MIB;
+
+/// Counts `kept` bytes of device `ordinal` that an unload did not bring back, and returns all of
+/// them since the process began. The next load starts from a count that has them.
+fn kept_by_hip(ordinal: u32, kept: u64) -> u64 {
+    static KEPT: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+    let mut all = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    match all.iter_mut().find(|(device, _)| *device == ordinal) {
+        Some((_, sum)) => {
+            *sum += kept;
+            *sum
+        }
+        None => {
+            all.push((ordinal, kept));
+            kept
+        }
+    }
+}
+
 /// The devices of `held` the watch over the devices' memory holds while the model is served, and
 /// releases at its unload: the CUDA and HIP devices, since it reads NVML (or the amdgpu driver's
 /// files) and counts them by their driver's ordinal (a Vulkan device's index would hit another
@@ -429,6 +452,7 @@ impl Loaded {
                     checks.push((
                         info.ordinal,
                         info.pci,
+                        info.gfx.is_some(),
                         held.own,
                         release.taken.saturating_sub(back),
                     ));
@@ -453,11 +477,23 @@ impl Loaded {
         // the model ran), or by what the device has free without it. NVML counts after the
         // handles have gone: the driver keeps the memory of CUDA graph instances in a pool of
         // the context's until the context closes (`docs/dev/architecture/overview.md`).
-        for (ordinal, pci, own, fallback) in checks {
+        for (ordinal, pci, amd, own, fallback) in checks {
             let kept = match (own, ares_cuda::device_use(pci)) {
                 (Some(before), Ok(now)) => now.own.saturating_sub(before),
                 _ => fallback,
             };
+            if kept > 16 * MIB && amd {
+                let all = kept_by_hip(ordinal, kept);
+                if all <= HIP_KEEPS {
+                    tracing::info!(
+                        "device {ordinal}: HIP's runtime keeps {} of it for the next model ({} \
+                         since the process began): queues, and memory it hands out in blocks",
+                        Bytes(kept),
+                        Bytes(all)
+                    );
+                    continue;
+                }
+            }
             if kept > 16 * MIB {
                 tracing::warn!(
                     "device {ordinal}: {} of what the model took did not come back",
