@@ -87,6 +87,28 @@ The 35B as in the second table, with `--cache`: main 197 s, 142 rows replayed, f
 median and 73 s at the longest; the branch 195 s, 14 rows, 21.1 and 88 s; the tier at the end 8.91 and
 8.73 GiB.
 
+### One agent
+
+The other side: one agent alone on the same server, `--parallel 4` as by default, so six places are kept
+where main keeps two. Flash-Next IQ2_XS, both cards, `--ram 12G`, no `--cache`, `--agents 1 --turns 6
+--reply-tokens 160 --tool-chars 8000 --tool-seconds 1`, prompts of 7 300 to 19 800 tokens. One hold of the
+machine (load 0 to 5), in this order:
+
+| | Main | Branch | Branch | Main |
+| --- | ---: | ---: | ---: | ---: |
+| The whole run | 77 s | 69 s | 68 s | 69 s |
+| First token of later turns, median, longest | 7.8, 8.6 s | 6.4, 7.8 s | 6.3, 7.7 s | 6.9, 7.9 s |
+| Rows replayed | 958 | 1 | 1 | 958 |
+| Decode, median over the replies | 20 ms a token | 23 ms | 21 ms | 19 ms |
+| Experts read from the drive | 25 339 | 21 446 | 20 934 | 19 622 |
+| The tier in RAM, at the start and the end | 12.27, 12.20 GB | 11.79, 11.52 GB | 11.79, 11.52 GB | 12.27, 12.07 GB |
+
+- A turn is as fast as on main: its first token comes about 0.5 s sooner, since main replays some 190 rows
+  a turn.
+- Decode is slower by about 2 ms a token, a tenth. Of the 0.55 to 0.68 GB that the tier lacks at
+  the end, 0.48 GB are the four more places, which one agent has no use for. `--parallel 1` gives most of
+  it back.
+
 ### One long conversation, then other prompts (#483, scaled)
 
 Qwen4-35B-A3B Q6_K on the RTX 4070 alone, `--ram 9G --parallel 1`, one server a column: a prompt of
