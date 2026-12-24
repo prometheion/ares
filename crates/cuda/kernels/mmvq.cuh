@@ -114,12 +114,24 @@ static __device__ __forceinline__ uint32_t ares_ld_stream_u16(const void* p) {
 // Q3_K and the i-quants are 110, 210, 82 ... bytes, so half of them (or all,
 // for some types) start 2 bytes off a 4-byte boundary.
 static __device__ __forceinline__ uint32_t ares_ld_stream_u32_a2(const uint8_t* p) {
+#if ARES_HIP
+    // One load: global loads need no alignment on RDNA.
+    using Word = uint32_t __attribute__((aligned(2)));
+    return *reinterpret_cast<const Word*>(p);
+#else
     return ares_ld_stream_u16(p) | (ares_ld_stream_u16(p + 2) << 16);
+#endif
 }
 
 // 64 bits from an address that is only 2-byte aligned.
 static __device__ __forceinline__ uint2 ares_ld_stream_v2_a2(const uint8_t* p) {
+#if ARES_HIP
+    using Words = uint32_t __attribute__((ext_vector_type(2), aligned(2)));
+    const Words v = *reinterpret_cast<const Words*>(p);
+    return make_uint2(v.x, v.y);
+#else
     return make_uint2(ares_ld_stream_u32_a2(p), ares_ld_stream_u32_a2(p + 4));
+#endif
 }
 
 // Activation loads: cached, since the whole grid reads the same few bytes.
@@ -137,7 +149,13 @@ struct AresUnroll {
 };
 template <class T>
 struct AresUnroll<T, std::void_t<decltype(T::UNROLL)>> {
+#if ARES_HIP
+    // AMD: the types with a 16 KB codebook held 230 to 250 registers a lane, at 6 waves of a SIMD
+    // the most it takes; with one step they stay below 128.
+    static constexpr int value = T::SMEM_BYTES >= 16384 ? 1 : T::UNROLL;
+#else
     static constexpr int value = T::UNROLL;
+#endif
 };
 
 // A type whose codebook in shared memory takes at least this many bytes (IQ1_S and IQ1_M:
