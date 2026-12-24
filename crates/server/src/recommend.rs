@@ -262,18 +262,29 @@ fn view_of(
                 for (_, device) in devices.iter_mut().enumerate().filter(|(i, _)| holds(*i)) {
                     device.room = device.room.saturating_sub(dflash);
                 }
-                outlook(&devices).map_err(said)
+                outlook(&devices)
             };
             let by_layers =
                 machine.backend == Backend::Vulkan || options.split == Some(SplitKind::Layer);
-            let last = machine.devices.len().saturating_sub(1);
+            let count = machine.devices.len();
+            // The last by the order of the load, which is the one named or that of the copy
+            // rates it measures. Those are not known here: then it is the device that leaves the
+            // least context, so that no more is said than the load reaches.
+            let lasts = match crate::load::fixed_order(options) {
+                Some(_) => count.saturating_sub(1)..count,
+                None => 0..count,
+            };
             let found = match by_layers {
-                false => beside(&|i| i == 0)?,
-                true => match beside(&|_| true)? {
-                    alone if alone.split == SplitKind::Single => alone,
-                    _ => beside(&|i| i == last)?,
+                false => beside(&|i| i == 0),
+                true => match beside(&|_| true) {
+                    Ok(alone) if alone.split == SplitKind::Single => Ok(alone),
+                    all => lasts
+                        .map(|last| beside(&|i| i == last))
+                        .min_by_key(|found| found.as_ref().map_or(0, |found| found.context))
+                        .unwrap_or(all),
                 },
             };
+            let found = found.map_err(said)?;
             // By default it drafts where it leaves a useful context, as a load decides.
             if options.drafters.is_some() || found.context >= USEFUL_CONTEXT {
                 let mut view = dense_view(named, quant, &found);
@@ -787,6 +798,29 @@ mod tests {
         let quant = quant.expect("a quant the drafter leaves no useful context");
         let by_default = of(MUSE, &one);
         assert_eq!(view(&by_default, quant), view(&of_with(MUSE, &one, &none), quant));
+    }
+
+    /// Under a split by layers the drafter lies on the last device of the load's order. Where
+    /// `--devices` gives the order it is known; where the load measures it, the outlook says the
+    /// context of the worse place, in whichever order the driver lists the cards.
+    #[test]
+    fn a_dflash_drafter_on_a_device_not_known_yet_is_counted_at_the_worst() {
+        const MUSE: &str = "muse-glimmer";
+        let drafts = LoadOptions { drafters: Some(vec![Drafter::Dflash]), ..options() };
+        let named = LoadOptions { devices: Some(vec![0, 1]), ..drafts.clone() };
+        let context = |devices: Vec<DeviceFacts>, options: &LoadOptions| {
+            let vulkan = Machine { backend: Backend::Vulkan, ..machine(devices, false, 31) };
+            view(&of_with(MUSE, &vulkan, options), "UD-Q4_K_XL").context.unwrap()
+        };
+        let small = |ordinal| card(ordinal, 9.0, 36, 192, 7_501, 10);
+        let large = |ordinal| card(ordinal, 15.3, 36, 192, 7_501, 16);
+        let small_first = || vec![small(0), large(1)];
+        let small_last = || vec![large(0), small(1)];
+        let on_large = context(small_first(), &named);
+        let on_small = context(small_last(), &named);
+        assert!(on_small < on_large, "{on_small} {on_large}");
+        assert!(context(small_first(), &drafts) < on_large);
+        assert_eq!(context(small_last(), &drafts), on_small);
     }
 
     #[test]
