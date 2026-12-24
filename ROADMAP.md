@@ -74,7 +74,7 @@ In the same rewrite, so that a new model is a description and a few parts:
 
 ### 4. New models
 
-First #320 DeepSeek-V4.1-Flash, then #411 Mistral 5 Nano.
+First #320 DeepSeek-V4.1-Flash with its drafter DSpark, in work by a contributor; it may land before the pipelines are general. Then #411 Mistral 5 Nano.
 
 ### Beside them: bugs and features
 
