@@ -169,6 +169,14 @@ static __device__ __forceinline__ uint4 __ldcv(const uint4* p) {
     return v;
 }
 
+// What another device or a copy wrote while this kernel runs is read from memory from here on,
+// not from a cache: an acquire of the whole system (LLVM's AMDGPUUsage, "Memory Model GFX12";
+// `global_inv scope:SCOPE_SYS`, on RDNA 2 and 3 `buffer_gl1_inv` and `buffer_gl0_inv`).
+static __device__ __forceinline__ void ares_hip_arrived() { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, ""); }
+
+// A rest between two polls of a word: 64 to 128 clocks, in which the wave issues nothing.
+static __device__ __forceinline__ void ares_hip_poll_pause() { __builtin_amdgcn_s_sleep(2); }
+
 // Shared memory (LDS) has its own addresses of 32 bits. A pointer that went through an integer
 // or through lanes is one of any memory to the compiler (a flat load, which waits for both
 // memories); these two keep it one of LDS.
