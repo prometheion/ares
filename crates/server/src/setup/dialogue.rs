@@ -81,22 +81,24 @@ pub fn run(
         ));
         return Err(Ended::Failed);
     }
-    terminal.write(if named.mtp_by_default {
-        "Loading it once to choose the drafter and to see that it runs (the first load of a \
-         drafter measures it: a few minutes) ...\n"
-    } else {
-        "Loading it once to see that it runs ...\n"
+    terminal.write(&match named.drafts_by_default() {
+        true => format!(
+            "Loading it once to choose what drafts and to see that it runs (this first load \
+             measures its drafters, for at most {} minutes) ...\n",
+            crate::load::DRAFTERS_LIMIT.as_secs() / 60
+        ),
+        false => "Loading it once to see that it runs ...\n".to_owned(),
     });
     match steps.load(&model) {
-        Ok(_) if !named.mtp_by_default => {
+        Ok(_) if !named.drafts_by_default() => {
             terminal.write(if named.mtp.is_some() {
                 "  no drafter (--drafters mtp drafts with the model's MTP block)\n"
             } else {
-                "  no drafter (this model has no MTP block)\n"
+                "  no drafter (Ares knows none of this model)\n"
             });
         }
         Ok(chosen) if chosen.is_empty() => {
-            terminal.write("  the drafter: the one kept before\n");
+            terminal.write("  the drafters: as chosen before\n");
         }
         Ok(chosen) => {
             for line in chosen {

@@ -570,4 +570,10 @@ mod tests {
         assert_eq!(format.call_close, "</fn>\n</call>");
         assert_eq!(format.trigger(), "<call>");
     }
+
+    #[test]
+    fn a_channel_end_longer_than_the_turn_end_is_read_off_a_template() {
+        let long = CHANNELS.replace("<|eom|>", "<|end_of_message|>");
+        assert!(detect(&template(&long)).is_some());
+    }
 }

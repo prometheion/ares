@@ -10,7 +10,7 @@
 //! the escape of kernels that wait for a peer. CUDA has all of them; Vulkan refuses by name
 //! what it lacks (the exchange between devices on every layer, #42).
 
-use ares_gpu::{Cuda, DevicePtr, Gpu, Route, Vulkan};
+use ares_gpu::{Cuda, DevicePtr, ExpertRowKernels, Gpu, Route, Vulkan};
 use ares_runtime::{DeviceContext, DeviceModel, ModelError};
 
 use super::Qwen4Exp;
@@ -44,10 +44,12 @@ pub trait MixtureGpu: SlotMemory {
     /// ([`MixtureGpu::route_between`]).
     const EXCHANGE: bool;
 
-    /// Whether the backend has the many-row expert kernels (`ExpertRowKernels`) a step of more
-    /// than `MAX_BATCH` rows takes; where not, every step takes at most that many rows and a
-    /// prompt goes through the decode kernels a step at a time.
-    const EXPERT_ROWS: bool;
+    /// Why one of `devices` cannot run the many-row expert kernels (`ExpertRowKernels`) a step of
+    /// more than `MAX_BATCH` rows takes, if one cannot: every step then takes at most that many
+    /// rows, and a prompt goes through the decode kernels a step at a time.
+    fn no_expert_rows(devices: &[Self::Device]) -> Option<String> {
+        devices.iter().find_map(<Self::ExpertRowKernels as ExpertRowKernels<Self>>::unsupported)
+    }
 
     /// The kernels of [`Q4`] on `device`.
     #[doc(hidden)]
@@ -137,7 +139,6 @@ impl MixtureGpu for Cuda {
     const READS_IN_RAM: bool = true;
     const PAGEABLE_COPIES: bool = true;
     const EXCHANGE: bool = true;
-    const EXPERT_ROWS: bool = true;
 
     fn open_cuda(
         model: &Qwen4Exp<Self>,
@@ -236,8 +237,6 @@ impl MixtureGpu for Vulkan {
     const PAGEABLE_COPIES: bool = false;
     // The exchange's kernels and a route into a peer's memory are not built on Vulkan (#42).
     const EXCHANGE: bool = false;
-    // `ares_gpu::NoExpertRows`: refused by name at load.
-    const EXPERT_ROWS: bool = false;
 
     fn open_cuda(
         _model: &Qwen4Exp<Self>,

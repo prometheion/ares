@@ -156,3 +156,49 @@ us). The rule is by the device's memory, measured on Intel's integrated and NVID
 only; the server logs the handoff of each Vulkan device at load and says when its class was not
 measured (`Handoff::measured_on`, `Device::handoff_note`): AMD's discrete cards and APUs, every
 other integrated GPU.
+
+## The many-row expert kernels (#486, 2026-12-22)
+
+`crates/gpu/examples/vk_expert_rows_bench.rs`: one layer of the 35B's shape (width 2048, 256 experts
+of 512 with eight picks), every expert in VRAM, generated weights, the picks of a skewed
+distribution; the mean of one launch from the wall clock to the end of the stream, in
+microseconds: the plan, gate and up, down. RTX 4070, driver 620.85, both backends in one process,
+2026-12-22 23:40, other lanes' builds beside it (load 6).
+
+| gate and up / down | rows | Vulkan | CUDA | Vulkan / CUDA |
+| --- | ---: | --- | --- | ---: |
+| Q5_K / Q6_K | 64 | 10 + 1544 + 642 | 13 + 855 + 544 | 1.56 |
+| | 512 | 23 + 2020 + 1088 | 17 + 1104 + 922 | 1.53 |
+| | 2048 | 24 + 2755 + 2496 | 16 + 2303 + 1973 | 1.23 |
+| | 8192 | 50 + 7861 + 10745 | 34 + 6619 + 7129 | 1.35 |
+| IQ3_S / IQ3_S | 64 | 9 + 1154 + 494 | 10 + 563 + 402 | 1.70 |
+| | 512 | 23 + 1669 + 915 | 17 + 1413 + 746 | 1.20 |
+| | 2048 | 24 + 2920 + 2293 | 16 + 2380 + 1725 | 1.27 |
+| | 8192 | 50 + 8673 + 10210 | 34 + 6743 + 6531 | 1.42 |
+
+- **Few rows** are bound by the weights' loads and decoding: a step's words are decoded as they
+  arrive, one step ahead, where CUDA's kernels have two or three stages on their way.
+- **The tile** (`--tile`): items of 32 pairs are as fast as 16 from about 128 rows and faster from
+  512; 64 are fastest for gate and up from 2048 rows, on the RTX 4070 and the RTX 3060 alike. For down
+  32 stay as fast as 64 or up to 11 % faster up to 8192 rows. So the limits are CUDA's.
+- **Without cooperative matrices** (`ARES_TEST_VULKAN_PLAIN=1`, the tiles in shared memory, f32 sums)
+  the same launches take 1.8 to 2.9 times as long: 23 + 3726 + 2368 at 512 rows and 50 + 22216 + 19355
+  at 8192 (Q5_K / Q6_K).
+
+**Accuracy.** Every type in both roles is within the 2e-3 (relative rms) CUDA's tests allow: 4e-4 to
+7e-4 for most. In the made-up model's layers (`every_layer_of_wide_steps_matches_the_reference`) the
+experts are 1.65e-2 from the reference, as on CUDA.
+
+**AMD's compiler.** No AMD card was at hand. Mesa's RADV 26.3.2 over Mesa's own shim of a kernel driver
+(`src/amd/drm-shim`, `AMDGPU_GPU_ID=gfx1201`) compiles all 280 kernels for a pretended RX 9070 XT, with
+no register spilled, and the kernels on tiles for an RX 6800 and a Renoir APU. It runs nothing, so it
+says nothing about results or speed. What it shows: a workgroup of 64 pairs takes 37 to 39 KiB of
+shared memory, so a compute unit (64 KiB) holds one of them, and two of the kernels of 32 or 16 pairs
+(at most 30 KiB). `--tile 32` against `--tile 64` on such a card tells whether the limits should differ.
+
+### The block scores of a prompt
+
+With the experts done, the indexer's block scores were the largest kernel of a 16 864-token prompt of
+the 35B on the RTX 4070 (`--step-profile 1`): 2.67 of 9.50 s of kernels, and they grow with the square
+of the prompt, since every row read the keys of all blocks before it. `q4_scores_rows.comp` reads each
+key once for eight rows. The prompt went from 1466 to 1704 tokens a second (one run each).

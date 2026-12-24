@@ -20,6 +20,8 @@ thiserror.workspace = true
 [dev-dependencies]
 # The layout of quantized activations, for the tests that read the f32 values of one.
 ares-quant = { path = "../quant" }
+# The weight blocks of `examples/vk_expert_rows_bench.rs`.
+ares-testing = { path = "../testing" }
 
 [lints]
 workspace = true

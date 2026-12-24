@@ -494,6 +494,8 @@ fn flash_next_starts_from_the_usage_profile_of_its_experts() {
         ram.as_str(),
         "--cache",
         dir.to_str().expect("a path in UTF-8"),
+        "--drafters",
+        "none",
     ]);
     let mut server = Server::spawn(command, SLOW);
     server.wait_for_log("the price of a step was measured");
@@ -567,7 +569,7 @@ fn flash_next_reads_prompts_layer_by_layer_on_a_split_without_peer_access() {
         .arg(&model)
         .args(["--port", &port(6).to_string(), "--devices", &devices, "--split", "layer"])
         .args(["--kv", "q8", "--ram", &ram, "--chat-var", "enable_thinking=false"])
-        .args(["--cache", cache.to_str().expect("a path in UTF-8")])
+        .args(["--cache", cache.to_str().expect("a path in UTF-8"), "--drafters", "none"])
         // Without the driver library that has peer access, the devices hand their rows over
         // through page-locked host memory.
         .env_remove("ARES_LIBCUDA");

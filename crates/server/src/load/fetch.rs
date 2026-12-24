@@ -21,17 +21,19 @@ use crate::recommend::{self, Machine};
 const EVERY: Duration = Duration::from_secs(10);
 
 /// Fetches what the load of `options` needs and the disk does not have: the files of a model by name,
-/// and the drafters named by their kind. `survey` says what the machine is.
+/// and the drafters it may draft with (`patient` as for `drafters::fetch`). `survey` says what the
+/// machine is.
 pub(super) fn fetch(
     hub: &Hub,
     options: &LoadOptions,
     survey: &dyn Fn(&LoadOptions, &Path) -> Machine,
+    patient: bool,
     stop: &AtomicBool,
 ) -> Result<(), LoadError> {
     if names::missing(options).is_some() {
         model(hub, options, survey, stop)?;
     }
-    drafters::fetch(hub, &names::resolve(options)?, stop)
+    drafters::fetch(hub, &names::resolve(options)?, patient, stop)
 }
 
 /// Fetches the files of the model by name of `options` that are not there. Whatever of the options no
@@ -337,7 +339,7 @@ mod tests {
         }
 
         fn fetch_on(&self, survey: &dyn Fn(&LoadOptions, &Path) -> Machine) -> Result<(), String> {
-            fetch(&self.hub, &self.options, survey, &AtomicBool::new(false))
+            fetch(&self.hub, &self.options, survey, false, &AtomicBool::new(false))
                 .map_err(|e| e.to_string())
         }
 
@@ -446,7 +448,7 @@ mod tests {
         let w = world("stop");
         let stop = AtomicBool::new(false);
         stop.store(true, Ordering::Release);
-        let error = fetch(&w.hub, &w.options, &machine, &stop).unwrap_err().to_string();
+        let error = fetch(&w.hub, &w.options, &machine, false, &stop).unwrap_err().to_string();
         assert!(error.contains("the same command goes on from what came of it"), "{error}");
     }
 
@@ -463,12 +465,17 @@ mod tests {
             load_on_startup: false,
             idle_unload: None,
         };
-        assert!(DeviceLoader::fetching(w.hub.clone()).fetches(&preset).is_some());
+        assert!(DeviceLoader::fetching(w.hub.clone()).fetches(&preset, None).is_some());
         let without = DeviceLoader::default();
-        assert_eq!(without.fetches(&preset), None);
+        assert_eq!(without.fetches(&preset, None), None);
         without.fetch(&preset, None).unwrap();
-        let site =
-            crate::models::Site { beside: false, ram: None, ram_is_rest: false, shared: None };
+        let site = crate::models::Site {
+            beside: false,
+            ram: None,
+            named_ram: None,
+            ram_is_rest: false,
+            shared: None,
+        };
         match without.load(&preset, &site) {
             Err(crate::models::LoadFailure::Failed(why)) => {
                 assert!(why.contains("tiny is not downloaded yet"), "{why}");
@@ -484,7 +491,7 @@ mod tests {
             },
             ..preset
         };
-        assert_eq!(DeviceLoader::fetching(w.hub).fetches(&path), None);
+        assert_eq!(DeviceLoader::fetching(w.hub).fetches(&path, None), None);
     }
 
     #[test]

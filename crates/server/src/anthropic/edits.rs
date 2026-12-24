@@ -291,6 +291,7 @@ fn clear_calls(messages: &mut [Message], calls: &[Call], cleared: &[usize], inpu
     for (&k, result) in cleared.iter().zip(results) {
         if let Some(i) = result {
             CLEARED_RESULT.clone_into(&mut messages[i].content);
+            messages[i].images.clear();
         }
         let call = &calls[k];
         if inputs && let Some(made) = messages[call.message].tool_calls.get_mut(call.place) {
@@ -429,5 +430,23 @@ mod tests {
                 {"type": "clear_tool_uses_20250919", "cleared_tool_uses": 8, "cleared_input_tokens": 5000}
             ]})
         );
+    }
+
+    /// A result that is cleared takes its images with it.
+    #[test]
+    fn a_cleared_result_loses_its_images() {
+        let mut shot = result("a");
+        shot.images = vec![ares_api::Image {
+            at: 5,
+            width: 1,
+            height: 1,
+            pixels: std::sync::Arc::new(vec![0; 3]),
+        }];
+        let mut messages =
+            vec![Message::new(Role::User, "q"), assistant(None, &[("a", "screenshot")]), shot];
+        let found = calls(&messages);
+        clear_calls(&mut messages, &found, &[0], false);
+        assert_eq!(messages[2].content, CLEARED_RESULT);
+        assert!(messages[2].images.is_empty(), "the cleared result keeps {:?}", messages[2].images);
     }
 }

@@ -702,6 +702,41 @@ fn without_the_network_it_names_the_file_and_where_to_place_it() {
     assert_eq!(dir.kept(&SOURCE, &file), Kept::Ready);
 }
 
+/// A file nobody asked for: one try, and no longer than its limit, which the rate says long before
+/// it is over. What came is kept, and whoever asks for the file goes on from it.
+#[test]
+fn a_file_nobody_asked_for_holds_nothing_up() {
+    let server = Server::start();
+    let dir = Dir::new(scratch("unasked"));
+    let (file, data) = file("model.gguf", 5000, 18);
+    server.add(&SOURCE, &file, &data);
+    let limit = Duration::from_secs(20);
+    let unasked = Hub::at(&server.origin, pace()).unasked(limit);
+    let go = |hub: &Hub| {
+        let begun = std::time::Instant::now();
+        let none = AtomicBool::new(false);
+        let found = fetch(hub, &dir, &SOURCE, &[copy(&file)], &none, &mut |_| {});
+        (found, begun.elapsed())
+    };
+    // The host is not there for a moment: it is not asked again.
+    server.then([Act::Status(503, Vec::new()), Act::Serve]);
+    let (found, _) = go(&unasked);
+    assert!(matches!(found, Err(FetchError::NoNetwork { .. })), "{found:?}");
+    assert_eq!(server.requests().len(), 1);
+    // 100 bytes a second: 50 s, which a second of it says.
+    server.always(Act::Slow(10, Duration::from_millis(100)));
+    let (found, took) = go(&unasked);
+    let Err(error @ FetchError::TooSlow { .. }) = found else { panic!("{found:?}") };
+    assert!(took < limit, "{took:?}");
+    assert!(error.to_string().contains("take longer than the 20 s"), "{error}");
+    let have = std::fs::metadata(dir.part(&SOURCE, &file)).unwrap().len();
+    assert!(have > 0 && have < 5000, "{have}");
+    server.requests();
+    server.always(Act::Serve);
+    assert!(go(&unasked).0.is_ok());
+    assert!(server.ranges()[0].starts_with(&format!("bytes={have}-")));
+}
+
 #[test]
 fn a_stop_ends_it_and_keeps_what_came() {
     let server = Server::start();

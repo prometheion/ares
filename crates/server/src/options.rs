@@ -645,14 +645,15 @@ pub const OPTIONS: &[Opt] = &[
         "The model drafters that take part, by their kind: mtp (the model's MTP block, from \
          the model file or fetched), dflash (the model's DFlash2 drafter, fetched) or none; a \
          file name is a drafter from a file of its own, an MTP block or a DFlash2 drafter, by \
-         the architecture the file names. A drafter is written in 4 and in 2 bits at its first \
-         load, the one that is kept is chosen by the acceptance measured, and kept in \
-         --models-dir. The n-gram drafter takes part with them and never alone; with none the \
+         the architecture the file names. What is named drafts. A drafter is written in 4 and in \
+         2 bits at its first load, the one that is kept is chosen by the acceptance measured, and \
+         kept in --models-dir. The n-gram drafter takes part with them and never alone; with none the \
          server does not speculate. The length of a draft and whose it is are chosen for every \
-         step from the price of a step and the acceptance measured [default: mtp where the \
-         table's model drafts with it, or a file the table does not know carries an MTP block; \
-         a mixture's block is weighed at the first load and left out where it does not pay; a \
-         file whose block is older drafts with none; dflash is never a default]",
+         step from the price of a step and the acceptance measured [default: what the \
+         model has. The first load with the devices and options at hand measures the MTP block, \
+         the DFlash2 drafter, both together and none, for at most 8 minutes, and keeps what is \
+         fastest; a model that has one drafter drafts with it where it pays; a file whose MTP \
+         block is older does not draft with it]",
     )
     .heading("Drafts and steps."),
     Opt::model(

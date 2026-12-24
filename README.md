@@ -7,21 +7,60 @@
 </p>
 
 Ares is a local inference server for GGUF models on one to a few consumer GPUs. It is compatible
-with the OpenAI and Anthropic APIs, so agents such as Claude Code work with it.
+with the OpenAI and Anthropic APIs, so agents such as Claude Code work with it. It is made for a
+small team that shares one machine: the cards and the RAM it already has, not a GPU server.
 
-- **Less memory, same speed.** A mixture of experts far larger than the VRAM keeps its
-  experts in VRAM, RAM and on the SSD, each byte where it gains most. The goal is the speed of
-  engines that hold the whole model in RAM, in a fraction of that RAM, under one limit you set.
-- **Many requests at once.** Agents and users run side by side, each with its own context. A
-  long prompt is read beside running answers, not ahead of them, and every conversation's next
-  turn starts from the prompt cache.
-- **Several models at once.** Mixtures loaded side by side share one expert cache, which leans
-  towards the model in use.
+- **Several users at once:** each with its own context, answers that keep their pace beside a
+  long prompt, and every next turn from the prompt cache.
+- **Several models on one machine:** mixtures of experts side by side on the same cards, sharing
+  one expert cache and one RAM limit.
+- **Models far larger than the VRAM:** experts in VRAM, RAM and on the SSD, under one limit you
+  set.
+- **Decisions (Jev mode) from the chat model you already run:** no separate decision model.
+  The same loaded model answers chat requests and `/v1/systemone` decisions at once, by choosing
+  among fixed options without generating ([api.md](docs/user/api.md#decisions)).
+- **The prompt cache on the SSD:** conversations resume after an unload or a restart, with a
+  daily write limit that sets the drive's wear.
 
-> **Ares is experimental.** There is no release yet, and options, the API and the files it keeps
-> change without notice.
+Ares aims at the cost per user: more users and more models on the machine you have.
+
+### Against other local engines
+
+| | Ares | Strata | Basalt | llama.cpp |
+| --- | --- | --- | --- | --- |
+| Several requests at once | on by default (4), with a floor of speed beside long prompts | opt-in, one by default | opt-in, one by default | on by default (slots) |
+| Several models in one server | mixtures share one expert cache and one RAM limit | one model per server | several only on separate cards | a router with a process per model, nothing shared |
+| Prompt cache on the SSD | with `--cache`, all models in one directory, a daily write limit | an SSD tier for parked conversations, kept over restarts opt-in | conversations on disk, kept over restarts (`--conversation-cache-disk-mib`, opt-in) | slots saved and restored by hand (`--slot-save-path`) |
+| Decisions (Jev mode, `/v1/systemone`) | from any loaded chat model, beside its chat requests | no | no | no |
+| A mixture larger than VRAM and RAM | experts in VRAM, RAM and on the SSD, under one limit | full speed wants RAM for all experts plus about 10 GB; from the SSD "much slower" | experts in VRAM, on a peer card, in RAM and on the SSD | experts on the CPU, through the page cache |
+| GPUs | NVIDIA RTX 20 to 50 (CUDA), AMD (Vulkan) | NVIDIA, AMD, Intel Arc, Apple | NVIDIA Blackwell | nearly all |
+| Systems | Linux | Windows, Linux, Mac | Linux, Windows | nearly all |
+
+### Measured
+
+How much faster or slower Ares is than the other engine on the same machine, model and budget:
+prompt and decode for one request, and the turns four coding agents finish while they work at the
+same time. Filled in for the first release; every number is in [Results](docs/user/results.md).
+
+| Setup | Against | Prompt | Decode | Four agents | Memory |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B Q8, one RTX 4070 12 GB, about 22 GB of RAM | Strata | | | | |
+| Qwen3.8-Flash-Next IQ2_XS, one RTX 4070 12 GB, about 22 GB of RAM | Strata | | | | |
+| Qwen3.8-27B Q4_K_S, RTX 4070 + RTX 3060 | llama.cpp | | | | |
+| Qwen3.8-27B Q4_K_S, one RTX 4080 16 GB | llama.cpp | | | | |
+
+vLLM and SGLang are a different kind of engine: they are built for GPU servers and hold the model
+in VRAM by default, with offload to RAM as an option and no SSD tier for experts.
 
 ## Get started
+
+### With Easy-Ares
+
+Ares is the engine. [Easy-Ares](https://github.com/EssEnn/Easy-Ares), a project of its own, is the
+easy way to run it: you pick a model and its settings in a web dashboard or a desktop app, and it
+starts Ares, checks that it came up and serves the models on one address.
+
+### The server alone
 
 **You need**
 
@@ -31,6 +70,12 @@ with the OpenAI and Anthropic APIs, so agents such as Claude Code work with it.
 | [Rust](https://rustup.rs) | `rustup`; the repository picks the version |
 | CUDA toolkit 13 | for NVIDIA RTX 20, 30, 40 and 50 and GTX 16 cards; leave it out for any other GPU |
 | `glslc` 2024 or newer | for the Vulkan shaders, from the Vulkan SDK or LunarG's `shaderc` |
+
+**Linux only, by design.** Ares keeps most of the RAM it is given pinned for the GPU (the experts'
+RAM tier, K and V beyond VRAM, staging). Windows limits pinned memory to about half of the RAM,
+and NVIDIA documents pinned memory as limited under WSL 2
+([CUDA on WSL](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#known-limitations-for-linux-cuda-applications)).
+So Ares supports neither: run it on Linux itself.
 
 **Build, set up and run**
 
@@ -63,17 +108,13 @@ git clone https://github.com/prometheion/ares.git && cd ares \
 The [quickstart](docs/user/quickstart.md) has the rest: the build's settings, a first request,
 models by name and Claude Code.
 
-**Or with a dashboard:** [Easy-Ares](https://github.com/EssEnn/Easy-Ares), a project of its own,
-runs Ares for you. You pick a model and its settings in a web dashboard or a desktop app; it
-starts Ares, checks that it came up and serves the models on one address.
-
 ## Documentation
 
 - [How Ares works](docs/user/how-it-works.md), in plain words.
 - [Models](docs/user/models.md), [hardware](docs/user/hardware.md),
   [options](docs/user/options.md), [the API](docs/user/api.md) and
   [every feature](docs/user/features.md).
-- [Measurements](docs/user/results.md), each with its build and machine.
+- [Results](docs/user/results.md): every measurement, with its build and machine.
 - [Changing Ares](docs/dev/README.md): the architecture, and the rules in [AGENTS.md](AGENTS.md).
 - [What comes next](https://github.com/prometheion/ares/blob/docs/roadmap/ROADMAP.md).
 

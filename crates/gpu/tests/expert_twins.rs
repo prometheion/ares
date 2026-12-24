@@ -46,6 +46,19 @@ fn the_shapes_of_both_backends_agree() {
             assert_eq!(c.hidden_bytes(rows), v.hidden_bytes(rows));
         }
     }
+    for (c, v) in shapes() {
+        assert_eq!(c.check_rows().is_ok(), v.check_rows().is_ok(), "{c:?}");
+        for rows in [1, 100, 129, 4096] {
+            for tile in ares_cuda::ROWS_TILES {
+                assert_eq!(c.rows_plan_bytes(rows, tile), v.rows_plan_bytes(rows, tile));
+            }
+            assert_eq!(c.rows_hidden_bytes(rows), v.rows_hidden_bytes(rows));
+            assert_eq!(c.rows_sum_bytes(rows), v.rows_sum_bytes(rows));
+            // The pipeline sizes the activations with CUDA's shape: Vulkan's dense rows fit.
+            assert!(c.rows_activation_bytes(rows) >= v.rows_activation_bytes(rows));
+        }
+    }
+    assert_eq!(ares_cuda::ROWS_TILES, ares_vulkan::ROWS_TILES);
     assert_eq!(ares_cuda::EXPERT_MAX_EXPERTS, ares_vulkan::EXPERT_MAX_EXPERTS);
     assert_eq!(ares_cuda::EXPERT_MAX_K, ares_vulkan::EXPERT_MAX_K);
 }

@@ -41,6 +41,9 @@ pub struct Pace {
     /// first request on is waited out for `patience` too. A model the user asked for waits so; an
     /// optional file ([`Hub::optional`]) waits so only once a byte of it came in this fetch.
     pub patient_with_a_part: bool,
+    /// The most a download may take, for a file nobody waits for ([`Hub::unasked`]). It ends as soon
+    /// as the rate says that it would take longer, and keeps what came.
+    pub limit: Option<Duration>,
     /// The part is synced when so much came since it was synced last, or so much time went by.
     pub sync_bytes: u64,
     pub sync_time: Duration,
@@ -63,6 +66,7 @@ impl Default for Pace {
             tries: 5,
             patience: Duration::from_secs(30 * 60),
             patient_with_a_part: true,
+            limit: None,
             sync_bytes: 256 << 20,
             sync_time: Duration::from_secs(30),
             first: 64 << 20,
@@ -204,6 +208,23 @@ impl Hub {
     /// as a download that never began, and whoever waits goes on without it.
     pub fn optional(&self) -> Self {
         Self { pace: Pace { patient_with_a_part: false, ..self.pace }, ..self.clone() }
+    }
+
+    /// The same client for a file nobody asked for (a drafter by default), which must not hold up
+    /// what waits behind it: one try to reach the host, some seconds for an answer or for a
+    /// connection that broke, and a download that would take longer than `limit` ends early.
+    pub fn unasked(&self, limit: Duration) -> Self {
+        let pace = Pace {
+            connect: self.pace.connect.min(Duration::from_secs(5)),
+            answer: self.pace.answer.min(Duration::from_secs(10)),
+            tries: 1,
+            patience: self.pace.patience.min(Duration::from_secs(15)),
+            patient_with_a_part: false,
+            limit: Some(limit),
+            ..self.pace
+        };
+        // The agent has the waits of its requests from when it is built.
+        Self::build(self.base.clone(), self.hosts.clone(), pace)
     }
 
     pub(crate) fn pace(&self) -> &Pace {
@@ -450,6 +471,19 @@ mod tests {
         assert!(!optional.pace().patient_with_a_part);
         assert_eq!(optional.pace().patience, hub.pace().patience);
         assert_eq!((optional.base.as_str(), &optional.hosts), (hub.base.as_str(), &hub.hosts));
+    }
+
+    #[test]
+    fn a_file_nobody_asked_for_is_tried_once_and_for_seconds() {
+        let hub = Hub::hugging_face();
+        let unasked = hub.unasked(Duration::from_secs(60));
+        let pace = unasked.pace();
+        assert_eq!((pace.tries, pace.patient_with_a_part), (1, false));
+        assert_eq!(pace.limit, Some(Duration::from_secs(60)));
+        assert!(pace.connect + pace.answer + pace.patience <= Duration::from_secs(30));
+        assert_eq!((unasked.base.as_str(), &unasked.hosts), (hub.base.as_str(), &hub.hosts));
+        assert!(unasked.agent.config().https_only(), "the same rules");
+        assert_eq!(hub.pace().limit, None);
     }
 
     #[test]

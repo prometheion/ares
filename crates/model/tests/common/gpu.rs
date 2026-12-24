@@ -186,16 +186,41 @@ impl TestDevice for Device {
     }
 }
 
+/// Ends the process at once when it exits, with its status: the NVIDIA driver crashes in its exit
+/// handlers after many pipelines ("double free or corruption", after every test had passed; see
+/// `tests/layers_vulkan.rs`).
+extern "C" fn leave(status: i32, _: *mut std::ffi::c_void) {
+    unsafe extern "C" {
+        fn _exit(status: i32) -> !;
+    }
+    // SAFETY: `_exit` takes any status and does not return.
+    unsafe { _exit(status) }
+}
+
+/// Registers [`leave`] for the exit of the process.
+fn leave_at_exit() {
+    unsafe extern "C" {
+        fn on_exit(
+            callback: extern "C" fn(i32, *mut std::ffi::c_void),
+            arg: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    // SAFETY: registering a function that ends the process; it uses no argument.
+    unsafe { on_exit(leave, std::ptr::null_mut()) };
+}
+
 /// The Vulkan devices the switches leave, each opened once for the tests of a file (a Vulkan
 /// device is never closed, see [`vulkan`]).
 fn vulkan_devices() -> &'static [ares_vulkan::Device] {
     static DEVICES: OnceLock<Vec<ares_vulkan::Device>> = OnceLock::new();
     DEVICES.get_or_init(|| {
         let ordinals = ares_vulkan::test_devices().expect("the Vulkan loader");
-        ordinals
+        let opened = ordinals
             .iter()
             .map(|o| ares_vulkan::Device::open(*o).expect("open the Vulkan device"))
-            .collect()
+            .collect();
+        leave_at_exit();
+        opened
     })
 }
 
