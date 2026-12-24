@@ -493,6 +493,14 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         ares_cuda::Kernels::prefill_activation_bytes(path, n_in, n_rows)
     }
 
+    /// Rows at a pitch of an odd number of lines (`ares_act_f16_pitch` in kernels/mm.cuh).
+    fn f16_activation_sections(n_in: u32, n_rows: u32) -> (u64, u64) {
+        let line = ares_cuda::Kernels::ACTIVATION_LINE;
+        let pitch = (((u64::from(n_in) * 2).div_ceil(line) + 1) | 1) * line;
+        let all = ares_cuda::Kernels::prefill_activation_bytes(PrefillPath::F16, n_in, n_rows);
+        (pitch, all - 4 * u64::from(n_rows))
+    }
+
     fn matmul_input_multiple(ty: GgmlType) -> u32 {
         ty.block_values().max(32)
     }
@@ -2569,8 +2577,18 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
 
 #[allow(clippy::too_many_arguments)]
 impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
-    fn load(device: &ares_cuda::Device) -> Result<Self> {
+    fn load(device: &ares_cuda::Device, _: &ares_cuda::Kernels) -> Result<Self> {
         Ok(ares_cuda::ExpertRowKernels::load(device)?)
+    }
+
+    /// Never: every GPU class the build runs has them.
+    fn unsupported(_: &ares_cuda::Device) -> Option<String> {
+        None
+    }
+
+    /// Nothing: a module's kernels are made when it is loaded.
+    fn prepare(&self, _: &[crate::ExpertShape]) -> Result<()> {
+        Ok(())
     }
 
     fn tile_for(shape: &crate::ExpertShape, n_rows: u32) -> u32 {

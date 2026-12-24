@@ -13,7 +13,7 @@ They describe the engine as it is on `main` and change with it.
 | [`user/hardware.md`](user/hardware.md) | GPUs, two cards and peer access, RAM, SSD |
 | [`user/api.md`](user/api.md) | The routes and request fields of each API: priorities, thinking, tools, images |
 | [`user/features.md`](user/features.md) | Everything Ares does, one line each |
-| [`user/results.md`](user/results.md) | Every measured run, with machine, setup and commit, beside other engines |
+| [`user/results.md`](user/results.md) | Ares beside other engines on the same machines, for the release |
 | [`user/self-check.md`](user/self-check.md) | `ares --self-check`: check a machine and write a hardware report |
 | [`user/draft-vocab.md`](user/draft-vocab.md) | Draft vocabularies: the ready lists and how to make your own |
 | [`thanks.md`](thanks.md) | What Ares took from the engines before it |

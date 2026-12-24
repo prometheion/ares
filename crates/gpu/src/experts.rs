@@ -9,7 +9,7 @@
 //! The shapes, choices and records of the calls are `ares-cuda`'s plain data, as everywhere in
 //! this crate; the Vulkan side converts them into its twins (`tests/expert_twins.rs` holds the
 //! twins to each other). What Vulkan does not have it refuses by name: the experts read where
-//! they lie in RAM (`far`, and so the price of one, #214) and the many-row kernels.
+//! they lie in RAM (`far`, and so the price of one, #214).
 
 use crate::{
     DevicePtr, ExpertChoice, ExpertSample, ExpertShape, Gpu, InRamPrice, Prune, PruneLayer, Result,
@@ -165,7 +165,15 @@ pub trait ExpertKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
 /// Every launch is `unsafe` with the contract of the `ares-cuda` method of its name.
 #[allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
-    fn load(device: &B::Device) -> Result<Self>;
+    /// Loads the kernels on the device of `kernels`, whose dense tile kernels say which family
+    /// of the experts' kernels the device runs (Vulkan: on cooperative matrices or on tiles).
+    fn load(device: &B::Device, kernels: &B::Kernels) -> Result<Self>;
+    /// Why `device` cannot run these kernels, if it cannot: its steps then take the rows of the
+    /// decode kernels ([`ExpertKernels`]) at most.
+    fn unsupported(device: &B::Device) -> Option<String>;
+    /// Makes the kernels of the experts of `shapes` now where the backend makes a kernel at its
+    /// first launch, so that no prompt pays for it.
+    fn prepare(&self, shapes: &[ExpertShape]) -> Result<()>;
     /// The tile (pairs of an item, one of `ares_cuda::ROWS_TILES`) the kernels take for
     /// `n_rows` rows of `shape`.
     fn tile_for(shape: &ExpertShape, n_rows: u32) -> u32;

@@ -1,0 +1,136 @@
+#version 450
+// The indexer's block scores for the rows of a prompt: what mode 2 of `q4_indexer.comp` computes
+// a row at a time,
+//
+//   score[row][j] = sum_e max(0, u[row][e] . P[j])
+//
+// for up to ROWS consecutive rows of the launch together, so that each pooled key is read once
+// for all of them, as CUDA's `ares_q4_block_scores` does for its groups of rows (the idea of
+// Strata's block_scores_multi_kernel, https://github.com/Niko1221/Strata,
+// engine/src/kernels/cuda/qsa_select.cu at 117c554a849ee34b46be7055de552d32fb1aa2b1, MIT;
+// THIRD-PARTY-NOTICES). A row at a time, the keys of a 16k prompt were read 512 times a
+// micro-batch and took more of it than any other kernel.
+//
+// A workgroup takes a group of rows and 128 blocks, an invocation a block: the queries of the rows
+// are staged in shared memory, the block's key is read four values at a time and multiplied into a
+// sum for each row and head. The rows of a group that share a table (a sequence) are scored in one
+// walk over the key, those of the next table in another. A dot product adds four products at a time
+// where the row kernel adds one, so a score may differ from its in the last bits.
+//
+// The host launches it for shapes of up to HEADS heads of up to DIM values, DIM a multiple of 4.
+#include "layer_common.glsl"
+
+layout(local_size_x = 128) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t attn_rows;
+    uint64_t u;          // the queries of the step's rows
+    uint64_t key_table;
+    uint64_t key_pool;
+    uint64_t scores;
+    uint64_t cfg;        // as in q4_indexer.comp
+    uint row0;
+    uint n_rows;
+    uint stride;
+    uint dense_limit;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Halves { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Floats { vec4 v[]; };
+
+const uint THREADS = 128;
+const uint ROWS = 8;
+const uint HEADS = 4;
+const uint DIM = 128;
+const uint ENTRY_CELLS = 128;
+
+// 16 KiB, the shared memory every device has.
+shared vec4 uu[ROWS * HEADS * DIM / 4];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint id = uint(pc.cfg & 0xffffu);
+    const uint ih = uint((pc.cfg >> 16) & 0xffu);
+    const uint block = uint((pc.cfg >> 24) & 0xffu);
+    const bool halves = uint((pc.cfg >> 48) & 0xfu) == 1u;
+    const uint bpe = ENTRY_CELLS / block;
+    const uint64_t key_bytes = uint64_t(id) * (halves ? 2 : 4);
+
+    const uint first = gl_WorkGroupID.y * ROWS;
+    const uint count = min(ROWS, pc.n_rows - first);
+    uint table_of[ROWS];
+    uint blocks_of[ROWS];
+    [[unroll]] for (uint r = 0; r < ROWS; r++) {
+        table_of[r] = 0;
+        blocks_of[r] = 0;
+        if (r < count) {
+            const uint64_t row = pc.attn_rows + 16 * uint64_t(pc.row0 + first + r);
+            const uint n = ldu(row + 4) + 1;
+            table_of[r] = ldu(row);
+            blocks_of[r] = n > pc.dense_limit ? n / block : 0;
+        }
+    }
+    const uint per_row = ih * id / 4;
+    const uint64_t queries = pc.u + 4 * uint64_t(pc.row0 + first) * ih * id;
+    for (uint i = t; i < count * per_row; i += THREADS) {
+        // Element q of head e of row r at q * ROWS * HEADS + r * HEADS + e: what a step of the
+        // walk reads lies together.
+        const uint r = i / per_row;
+        const uint e = (i % per_row) / (id / 4);
+        const uint q = i % (id / 4);
+        const uint64_t at = queries + 16 * uint64_t(i);
+        uu[q * ROWS * HEADS + r * HEADS + e] =
+            vec4(ldf(at), ldf(at + 4), ldf(at + 8), ldf(at + 12));
+    }
+    barrier();
+
+    const uint j = gl_WorkGroupID.x * THREADS + t;
+    uint from = 0;
+    while (from < count) {
+        // The rows [from, to) have one table.
+        const uint table = table_of[from];
+        uint to = from + 1;
+        uint most = blocks_of[from];
+        while (to < count && table_of[to] == table) {
+            most = max(most, blocks_of[to]);
+            to++;
+        }
+        if (j < most) {
+            const uint slot = ldu(pc.key_table + 4 * uint64_t(table + j / bpe));
+            const uint64_t key = pc.key_pool + (uint64_t(slot) * bpe + j % bpe) * key_bytes;
+            float dots[ROWS][HEADS];
+            [[unroll]] for (uint r = 0; r < ROWS; r++) {
+                [[unroll]] for (uint e = 0; e < HEADS; e++) {
+                    dots[r][e] = 0.0;
+                }
+            }
+            for (uint q = 0; q < id / 4; q++) {
+                vec4 p;
+                if (halves) {
+                    const uvec2 w = Halves(key + 8 * q).v[0];
+                    p = vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+                } else {
+                    p = Floats(key + 16 * q).v[0];
+                }
+                const uint at = q * ROWS * HEADS;
+                [[unroll]] for (uint r = 0; r < ROWS; r++) {
+                    if (r >= from && r < to) {
+                        [[unroll]] for (uint e = 0; e < HEADS; e++) {
+                            dots[r][e] += dot(uu[at + r * HEADS + e], p);
+                        }
+                    }
+                }
+            }
+            [[unroll]] for (uint r = 0; r < ROWS; r++) {
+                if (r >= from && r < to && j < blocks_of[r]) {
+                    float score = 0.0;
+                    [[unroll]] for (uint e = 0; e < HEADS; e++) {
+                        score += e < ih ? max(dots[r][e], 0.0) : 0.0;
+                    }
+                    FloatRef(pc.scores + 4 * (uint64_t(first + r) * pc.stride + j)).v[0] = score;
+                }
+            }
+        }
+        from = to;
+    }
+}

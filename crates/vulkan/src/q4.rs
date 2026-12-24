@@ -20,7 +20,7 @@ use ares_core::GgmlType;
 
 use crate::device::Device;
 use crate::error::{Error, Result};
-use crate::kernels::grid_1d;
+use crate::kernels::{MAX_BATCH, grid_1d};
 use crate::layers::{CommitSet, StepDims};
 use crate::memory::{DeviceBuffer, DevicePtr};
 use crate::module::{Args, Function, Module};
@@ -40,6 +40,7 @@ static NGRAM_DECODE: &[u8] = spv!("q4_ngram_decode");
 static NGRAM_GATE: &[u8] = spv!("q4_ngram_gate");
 static NGRAM_CONV: &[u8] = spv!("q4_ngram_conv");
 static INDEXER: &[u8] = spv!("q4_indexer");
+static SCORES_ROWS: &[u8] = spv!("q4_scores_rows");
 static SELECT: &[u8] = spv!("q4_select");
 static READ_DOWN: &[u8] = spv!("q4_read_down");
 static READ_UP: &[u8] = spv!("q4_read_up");
@@ -500,6 +501,8 @@ pub struct Q4Kernels {
     ngram_gate: Function,
     ngram_conv: Function,
     indexer: Function,
+    /// The block scores of a prompt's rows, eight together.
+    scores_rows: Function,
     /// The selection and its hand-over, on a device with the shared memory they need.
     select: Option<Function>,
     /// The two launches of the fused read, made at their first use ([`Q4Kernels::reads`]): no
@@ -531,6 +534,7 @@ impl Q4Kernels {
             ngram_gate: main(NGRAM_GATE)?,
             ngram_conv: main(NGRAM_CONV)?,
             indexer: main(INDEXER)?,
+            scores_rows: main(SCORES_ROWS)?,
             select: if device.physical().max_shared_memory >= SELECT_SHARED_BYTES {
                 Some(main(SELECT)?)
             } else {
@@ -1373,6 +1377,30 @@ impl Q4Kernels {
         shape.check()?;
         if n_rows == 0 || max_blocks == 0 {
             return Ok(());
+        }
+        // The rows of a prompt read each key once for eight of them (`q4_scores_rows.comp`, whose
+        // shared memory holds four heads of 128 of each). A decode step keeps the kernel of one
+        // row: its bits do not depend on the rows beside it.
+        if n_rows > MAX_BATCH
+            && shape.n_head <= 4
+            && shape.key_dim <= 128
+            && shape.key_dim.is_multiple_of(4)
+        {
+            let args = Args::new()
+                .ptr(attn_rows)
+                .ptr(u)
+                .ptr(key_table)
+                .ptr(key_pool)
+                .ptr(scores)
+                .u64(shape.config(format))
+                .u32(row0)
+                .u32(n_rows)
+                .u32(max_blocks)
+                .u32(shape.dense_limit());
+            let grid = [max_blocks.div_ceil(128), n_rows.div_ceil(8), 1];
+            self.check_grid("block scores", grid)?;
+            // SAFETY: the argument list matches q4_scores_rows.comp; the ranges are the caller's.
+            return unsafe { self.scores_rows.launch(stream, grid, args) };
         }
         let args = IndexerArgs {
             attn_rows,

@@ -285,6 +285,12 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     /// The bytes of `n_rows` rows of `n_in` activations prepared for `path`.
     fn prefill_activation_bytes(path: PrefillPath, n_in: u32, n_rows: u32) -> u64;
 
+    /// Where the parts of the f16 activations of `n_rows` rows of `n_in` values lie
+    /// ([`Kernels::prefill_activation_bytes`] of [`PrefillPath::F16`]): the bytes from one row
+    /// to the next, and where the factor of each row (an f32) starts behind the rows. For a
+    /// caller that puts the rows of several calls together.
+    fn f16_activation_sections(n_in: u32, n_rows: u32) -> (u64, u64);
+
     /// The step in which [`Kernels::matmul`] takes the inputs of a matrix of `ty` (its `n_in`),
     /// and [`Kernels::prepare_prefill_activations`] the values of a row: a whole number of the
     /// type's blocks and at least 32 on CUDA, 64 on Vulkan (the tile kernels' step of K). A

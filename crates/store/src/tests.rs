@@ -689,3 +689,73 @@ fn segments_on_btrfs_are_made_without_copy_on_write() {
     assert!(has_no_cow(&open(&dir.0.join(fp.hex()))), "the store's directory");
     assert!(has_no_cow(&open(&segments(&dir.0.join(fp.hex()), "pages")[0])), "its segment");
 }
+
+/// The user's own folders beside the store are not the store's to delete.
+#[test]
+fn a_folder_that_is_no_store_is_left_alone() {
+    let dir = TempDir::new("not-a-store");
+    let models = dir.0.join("my-models");
+    std::fs::create_dir_all(models.join("nested")).unwrap();
+    std::fs::write(models.join("model.gguf"), vec![7u8; 64 << 10]).unwrap();
+    std::fs::write(models.join("nested").join("notes.txt"), b"mine").unwrap();
+    // A name like a fingerprint's alone does not make a store either.
+    let hex = dir.0.join(fingerprint("b").hex());
+    std::fs::create_dir(&hex).unwrap();
+    std::fs::write(hex.join("photo.raw"), vec![7u8; 64 << 10]).unwrap();
+    // Nor does a lock file alone.
+    std::fs::write(models.join("LOCK"), b"").unwrap();
+    let config = Config { max_bytes: 32 << 10, segment_bytes: 16 << 10 };
+    let _store = PageStore::open(&dir.0, fingerprint("a"), config).unwrap();
+    assert!(
+        models.join("nested").join("notes.txt").exists(),
+        "opening the store deleted {models:?}"
+    );
+    assert!(hex.join("photo.raw").exists(), "opening the store deleted {hex:?}");
+}
+
+/// A store whose removal stops half way stays a store, so that the next open counts what is
+/// left and removes it. A file system lists the newest file first, or last: what cannot be
+/// removed is made before the lock file and after it.
+#[test]
+fn a_store_that_was_removed_in_part_goes_at_the_next_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let allow = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let config = Config { max_bytes: 3 * RECORD, segment_bytes: 3 * RECORD };
+    let tokens: Vec<u64> = (0..24).collect();
+    for before in [true, false] {
+        let dir = TempDir::new("removed-in-part");
+        let old_dir = dir.0.join(fingerprint("old").hex());
+        let stuck = old_dir.join("stuck");
+        let make_stuck = || {
+            std::fs::create_dir_all(&stuck).unwrap();
+            std::fs::write(stuck.join("file"), b"stays").unwrap();
+            allow(&stuck, 0o555);
+        };
+        if before {
+            make_stuck();
+        }
+        let large = Config { max_bytes: 12 * RECORD, ..config };
+        let mut old = PageStore::open(&dir.0, fingerprint("old"), large).unwrap();
+        put_conversation(&mut old, &tokens);
+        drop(old);
+        if !before {
+            make_stuck();
+        }
+
+        drop(PageStore::open(&dir.0, fingerprint("new"), config).unwrap());
+        if !stuck.exists() {
+            // Root may remove everything, so nothing stopped half way.
+            continue;
+        }
+        let locked = old_dir.join("LOCK").exists();
+        allow(&stuck, 0o755);
+        assert!(locked, "the rest of the store is not known as one (stuck first: {before})");
+        assert!(segments(&old_dir, "pages").is_empty(), "what can go has gone");
+
+        let nothing = Config { max_bytes: 0, ..config };
+        drop(PageStore::open(&dir.0, fingerprint("new"), nothing).unwrap());
+        assert!(!old_dir.exists(), "the next open removes the rest (stuck first: {before})");
+    }
+}

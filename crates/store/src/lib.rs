@@ -34,7 +34,8 @@
 //! The [`Fingerprint`] covers everything besides tokens that changes the bytes
 //! of a record (model, quantization, state formats, page size, how the bytes
 //! are laid out). Stores with another fingerprint in the same root are never
-//! read; they count against the size limit and are the first to go.
+//! read; they count against the size limit and are the first to go. Any other
+//! directory in the root is not the store's: it is not counted and never removed.
 //!
 //! Records are appended to segment files, pages and states to segments of
 //! their own: a conversation's pages sit together in order, and its
@@ -665,6 +666,39 @@ fn segment_id(path: &Path) -> Option<(u32, Kind)> {
     Some((id.parse().ok()?, kind))
 }
 
+/// Whether `path` is the directory of a store: named by a fingerprint, with a
+/// lock file in it. The root is the user's to choose and may hold folders of
+/// theirs, which must not be taken for stores that can go.
+fn is_store(path: &Path) -> bool {
+    let named = path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+        name.len() == 32 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
+    named && path.join("LOCK").is_file()
+}
+
+/// Removes the store at `path`, its lock file last: a removal that stops half
+/// way leaves what [`is_store`] still knows, so the next open counts the rest
+/// and removes it. What cannot be removed keeps nothing else from going.
+fn remove_store(path: &Path) -> io::Result<()> {
+    let lock = path.join("LOCK");
+    let mut whole = Ok(());
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path == lock {
+            continue;
+        }
+        let removed = match entry.file_type()?.is_dir() {
+            true => fs::remove_dir_all(&path),
+            false => fs::remove_file(&path),
+        };
+        whole = whole.and(removed);
+    }
+    whole?;
+    fs::remove_file(&lock)?;
+    fs::remove_dir(path)
+}
+
 /// The place of a record that is being written. Dropping it without
 /// [`PageStore::commit`] leaves nothing behind that a reader could find.
 #[derive(Debug)]
@@ -831,7 +865,7 @@ impl Chores {
                     let in_use = File::open(path.join("LOCK"))
                         .is_ok_and(|lock| matches!(lock.try_lock(), Err(TryLockError::WouldBlock)));
                     if !in_use {
-                        let _ = fs::remove_dir_all(&path);
+                        let _ = remove_store(&path);
                     }
                 }
             }
@@ -945,7 +979,7 @@ impl PageStore {
         // Stores of other fingerprints under the same root.
         for entry in fs::read_dir(root).map_err(io_error(root))? {
             let path = entry.map_err(io_error(root))?.path();
-            if path == dir || !path.is_dir() {
+            if path == dir || !is_store(&path) {
                 continue;
             }
             let (mut bytes, mut modified) = (0, SystemTime::UNIX_EPOCH);
