@@ -35,7 +35,7 @@ pub struct AmdGpu {
     pub pci: PciAddress,
     pub gfx: Gfx,
     /// The compute driver's number of it, which names its files.
-    pub(crate) gpu_id: u32,
+    pub gpu_id: u32,
 }
 
 /// Where the files are read: the system's trees, or a test's.

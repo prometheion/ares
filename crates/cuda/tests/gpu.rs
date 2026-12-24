@@ -23,7 +23,7 @@ fn describes_devices_without_opening_them() {
     if gpus().is_none() {
         return;
     }
-    let (major, _) = driver_version().unwrap();
+    let (major, _) = driver_version(ares_cuda::vendor()).unwrap();
     assert!(major >= 13, "the engine needs a driver for CUDA 13 or newer, found {major}");
     let infos = devices().unwrap();
     assert_eq!(infos.len() as u32, device_count().unwrap());

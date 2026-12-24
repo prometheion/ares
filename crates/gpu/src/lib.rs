@@ -50,7 +50,7 @@ pub use ngram::NgramKernels;
 pub use sampler::{SamplePlan, SamplerKernels};
 pub use tower::TowerKernels;
 
-pub use cuda::Cuda;
+pub use cuda::{Cuda, record_hip_graphs, split_at_experts};
 pub use vulkan::Vulkan;
 
 pub use ares_cuda::{
@@ -221,7 +221,7 @@ pub trait Gpu: Sized + Copy + Send + Sync + std::fmt::Debug + 'static {
     type ExchangeKernels: ExchangeKernels<Self>;
 
     /// What exists on CUDA only and has no twin on this backend yet (CUDA graphs): the CUDA
-    /// stream a stream of this backend is, or `None` on another backend. The code that runs such
+    /// stream a stream of this backend is, or `None` on another backend and on an AMD card. The code that runs such
     /// a part asks here and refuses, or does without, by name.
     fn cuda_stream(stream: &Self::Stream) -> Option<&ares_cuda::Stream>;
 }
@@ -317,6 +317,11 @@ pub trait Device<B: Gpu>: Clone + Send + Sync + std::fmt::Debug {
     fn max_buffer_bytes(&self) -> u64 {
         u64::MAX
     }
+    /// The backend in the device's name, as llama.cpp names devices: `CUDA`, `Vulkan`, and
+    /// `ROCm` for an AMD card, which the CUDA backend drives through HIP.
+    fn backend_name(&self) -> &'static str {
+        B::NAME
+    }
     /// Whether the device's memory is the system's (an integrated GPU): VRAM and RAM are one
     /// pool (#207). False on CUDA's tested classes, which are all discrete.
     fn unified_memory(&self) -> bool {
@@ -337,7 +342,7 @@ pub enum ExpertHandoff {
     /// another stream (CUDA's).
     Device,
     /// The step is split at the layer: the host reads the record, enqueues the uploads, then
-    /// the experts (`ares_vulkan::Handoff::Split`).
+    /// the experts (`ares_vulkan::Handoff::Split`, and AMD's cards through HIP).
     Split,
     /// The step is enqueued ahead; a layer's experts wait behind a gate the host opens once it
     /// has written the misses where the device reads them (`ares_vulkan::Handoff::Gate`,

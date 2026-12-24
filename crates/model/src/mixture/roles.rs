@@ -672,7 +672,7 @@ fn time_choice<B: MixtureGpu>(
     let mut ledgers: Vec<Ledger> = devices
         .iter()
         .zip(memory)
-        .map(|(d, m)| Ledger::new(format!("{}{} trial", B::NAME, d.ordinal()), m.budget))
+        .map(|(d, m)| Ledger::new(format!("{}{} trial", d.backend_name(), d.ordinal()), m.budget))
         .collect();
     let mut parts: Vec<Part<B>> = Vec::with_capacity(n);
     for (index, device) in devices.iter().enumerate() {

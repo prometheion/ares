@@ -105,6 +105,11 @@ impl DeviceInfo {
         self.compute_capability == (7, 5) || TURING_PATHS || self.gfx.is_some()
     }
 
+    /// Whose device it is.
+    pub fn vendor(&self) -> Vendor {
+        if self.gfx.is_some() { Vendor::Amd } else { Vendor::Nvidia }
+    }
+
     /// Whether the device is a GPU in the processor, whose memory is the system's. None of the
     /// NVIDIA classes this crate runs is.
     pub fn is_integrated(&self) -> bool {
