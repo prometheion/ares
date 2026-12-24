@@ -377,3 +377,31 @@ All four changes are opt-in; the default decode path keeps its previous arithmet
    Expectations from code/serial numbers: attention f32 ~10-18 ms, activation reuse +
    matvec_two ~1.5-2.5 ms, grouped output_a ~1.5-2.8 ms, router helper ~0.5-1.5 ms. These
    are estimates, not measurements.
+
+## Prueba de 5 expertos enrutados por token (2026-12-24)
+
+Pregunta del usuario: probar `top_k=5` (como Strata) en lugar de los 6 del
+GGUF. Se probó con un override temporal `ARES_DS4_USED=5` (revertido después;
+el GGUF declara 6 y el fingerprint del perfil incluye `top_k`, por lo que el
+perfil de 6 no se puede reutilizar: el primer arranque con 5 parte sin perfil
+y tarda ~153 s en el prompt de 4K). La comparación válida es con el perfil de 5
+ya aprendido en caliente.
+
+- 6 expertos, perfil sembrado, 4K, 128 tokens: EN 7.92 tok/s (`4abbb104…`),
+  DE 8.10 (`00d9c175…`), código 6.30 (`5a458387…`); prefill 29.0/27.1/116.2 s.
+- 5 expertos, perfil calentado con un prompt, mismas prompts 4K:
+  - EN: la continuación del documento termina en 1 token (EOS; hash vacío
+    `cbf29ce4…`) en dos ejecuciones; no sirve para benchmark de decode.
+  - DE: 8.26 / 8.22 tok/s, hash `00d9c175…` idéntico al de 6.
+  - código: 7.06 / 6.67 tok/s (+6–12 %), pero hash distinto (`2bf3722b…`,
+    `ebcfc413…`, 126 tokens en la segunda) y prefill 38.2 s vs 116.2 s con el
+    perfil de 6 (perfiles no equivalentes).
+- 10 prompts naturales de Gate 1 (64 tokens, perfil de 5): 10/10 coherentes;
+  velocidades 6.3–9.4 tok/s. No equivalen a la comparación A/B de 4K.
+- Conclusión: `top_k=5` cambia la salida esperada del modelo entrenado con 6
+  expertos (DE casualmente coincide; EN/código no) y el ahorro medido es
+  ~+2 % DE y ~+6–12 % código, no un 16.7 % limpio. No se activa por defecto;
+  queda como experimento revertido. Para una comparación definitiva habría que
+  usar los mismos perfiles (reentrenar el de 5) y prompts de chat/gate con
+  medición A B A B; con el perfil de 5 solo se ve una ganancia modesta y una
+  regresión clara en la continuación EN.
