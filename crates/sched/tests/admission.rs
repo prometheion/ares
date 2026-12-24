@@ -18,9 +18,9 @@
 //! - nobody is spilled unless the step's required claims exceed the free and
 //!   evictable pages, the victims are the ones with the fewest generated
 //!   tokens, and none of them could have stayed;
-//! - a waiting request is overtaken by at most `starvation_starts` later
-//!   arrivals of its own or a worse priority, and when arrivals stop, every
-//!   request is admitted and ends;
+//! - a waiting request is overtaken by at most `starvation_starts` others,
+//!   later ones of its own priority or any of a worse one, and when arrivals
+//!   stop, every request is admitted and ends;
 //! - with several priorities: a shortage spills the worst priority first, a
 //!   running request gives way to a newcomer only for a better priority, and
 //!   a spilled request that stays in line holds back its own and every worse
@@ -88,8 +88,8 @@ struct Req {
     generated: u32,
     /// For a spilled request: the prefixes it needs again.
     wanted: Vec<(usize, u32)>,
-    /// Later arrivals of its own or a worse priority that were admitted while
-    /// this one waited.
+    /// Later arrivals of its own priority that were admitted while this one
+    /// waited, and all of a worse one that were or that came back.
     overtaken: u32,
     /// A lower number first.
     priority: i32,
@@ -736,18 +736,24 @@ fn run(
             world.reqs.remove(&seq);
         }
 
-        // Overtaking: a later arrival of the same or a worse priority was
-        // admitted while an earlier one, never spilled, still waits.
+        // Overtaking: a later arrival of the same priority was admitted, or
+        // one of a worse priority was or came back, while one never spilled
+        // still waits.
         let admitted: Vec<(u64, i32)> = out
             .admit
             .iter()
             .filter_map(|s| world.reqs.get(&s.0).map(|r| (r.order, r.priority)))
             .collect();
+        let resumed: Vec<i32> =
+            out.resume.iter().filter_map(|s| world.reqs.get(&s.0).map(|r| r.priority)).collect();
         for r in world.reqs.values_mut().filter(|r| r.phase == Phase::Waiting) {
             r.overtaken += admitted
                 .iter()
-                .filter(|&&(order, priority)| order > r.order && priority >= r.priority)
+                .filter(|&&(order, priority)| {
+                    priority > r.priority || (priority == r.priority && order > r.order)
+                })
                 .count() as u32;
+            r.overtaken += resumed.iter().filter(|&&priority| priority > r.priority).count() as u32;
             totals.overtaken_max = totals.overtaken_max.max(r.overtaken);
             assert!(
                 r.overtaken <= STARVATION,
@@ -816,7 +822,8 @@ struct InLine {
     priority: i32,
     phase: Phase,
     held: bool,
-    /// Later ones of its own or a worse priority that started before it.
+    /// Later ones of its own priority and all of a worse one that started
+    /// before it.
     overtaken: u32,
     /// The pass it was made to give way in.
     spilled_in: u32,
@@ -892,11 +899,15 @@ fn play_the_line(seed: u64, slots: u32, priorities: u64, passes: u32) -> (u32, u
             (r.phase, r.spilled_in) = (Phase::Spilled, pass);
             gave_way += 1;
         }
-        for seq in &out.resume {
-            line.get_mut(&seq.0).expect("known").phase = Phase::Running;
-        }
-        for seq in &out.admit {
-            let priority = line[&seq.0].priority;
+        // Who started ahead of whom in this pass.
+        let mut ahead: Vec<(u32, u32)> = Vec::new();
+        // In the order they were seated: by priority, and in a priority the
+        // resumed ones first.
+        let mut seated: Vec<SeqId> = out.resume.iter().chain(&out.admit).copied().collect();
+        seated.sort_by_key(|seq| line[&seq.0].priority);
+        for seq in &seated {
+            let InLine { priority, phase, .. } = line[&seq.0];
+            let resumed = phase == Phase::Spilled;
             line.get_mut(&seq.0).expect("known").phase = Phase::Running;
             for (other, r) in &mut line {
                 let candidate = match r.phase {
@@ -909,15 +920,17 @@ fn play_the_line(seed: u64, slots: u32, priorities: u64, passes: u32) -> (u32, u
                 if candidate {
                     assert!(r.priority >= priority, "{context}: {seq:?} before {other}");
                     let gave_way = r.phase == Phase::Spilled && r.priority == priority;
-                    assert!(!gave_way, "{context}: {seq:?} before {other}");
+                    assert!(resumed || !gave_way, "{context}: {seq:?} before {other}");
                 }
-                if r.phase == Phase::Waiting && *other < seq.0 && r.priority <= priority {
+                let earlier = !resumed && r.priority == priority && *other < seq.0;
+                if r.phase == Phase::Waiting && (earlier || r.priority < priority) {
                     // The bound, of one that is not held.
                     assert!(
                         r.held || r.overtaken < STARVATION,
                         "{context}: {seq:?} before {other}"
                     );
                     r.overtaken += 1;
+                    ahead.push((seq.0, *other));
                     at_bound += u32::from(!r.held && r.overtaken == STARVATION);
                 }
             }
@@ -940,6 +953,10 @@ fn play_the_line(seed: u64, slots: u32, priorities: u64, passes: u32) -> (u32, u
                 a.put_back(*seq, 0, 0, false);
                 let r = line.get_mut(&seq.0).expect("known");
                 (r.phase, r.held) = (Phase::Waiting, true);
+                // It started ahead of nobody after all.
+                for (_, other) in ahead.iter().filter(|(started, _)| *started == seq.0) {
+                    line.get_mut(other).expect("known").overtaken -= 1;
+                }
             }
         }
         line.retain(|seq, r| {
