@@ -74,21 +74,22 @@ impl Least {
 
 /// The fastest time of each of `items` things, measured in passes over all of them, `passes` at
 /// most: after the first pass, those whose two least times do not agree within `within`
-/// ([`Least::agrees`]) are measured again, as far as `repeats` says of the thing and
-/// its time so far that it is worth it. So nothing is measured twice in a row, where both times would fall into one slow
-/// moment (a driver that is still compiling the kernels a first run asked for).
+/// ([`Least::agrees`]) are measured again, as far as `repeats` says of the thing, its time so far
+/// and the passes done that it is worth it. So nothing is measured twice in a row, where both
+/// times would fall into one slow moment (a driver that is still compiling the kernels a first
+/// run asked for).
 pub fn in_passes<E>(
     items: usize,
     passes: usize,
     within: f64,
-    repeats: impl Fn(usize, f64) -> bool,
+    repeats: impl Fn(usize, f64, usize) -> bool,
     mut time: impl FnMut(usize) -> Result<f64, E>,
 ) -> Result<Vec<f64>, E> {
     let mut least = vec![Least::default(); items];
     for pass in 0..passes {
         let mut again = false;
         for (item, least) in least.iter_mut().enumerate() {
-            if pass == 0 || !least.agrees(within) && repeats(item, least.time()) {
+            if pass == 0 || !least.agrees(within) && repeats(item, least.time(), pass) {
                 least.add(time(item)?);
                 again = true;
             }
@@ -116,7 +117,7 @@ mod tests {
                 3,
                 passes,
                 0.05,
-                |_, ms| ms < 300.0,
+                |_, ms, _| ms < 300.0,
                 |item| {
                     let round = calls.iter().filter(|i| **i == item).count();
                     calls.push(item);

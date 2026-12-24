@@ -1854,11 +1854,13 @@ fn the_prices_are_not_those_of_the_first_runs_of_a_size() {
             let mut runs = runs.lock().unwrap();
             let run = runs.entry(rows).or_insert(0);
             *run += 1;
-            // The longest step (64 rows), which runs first, takes seconds then.
+            // The longest step (64 rows), which runs first, takes seconds then, and so does one
+            // of few rows (3.2 s for 3.24 ms).
             launches(rows)
                 * match (rows, *run) {
                     (64, 1) => 200,
                     (64, _) => 1,
+                    (8, 1) => 1000,
                     (_, 1) => 4,
                     (_, 2) => 2,
                     _ => 1,

@@ -10,11 +10,12 @@ use super::*;
 const AGREE_WITHIN: f64 = 0.05;
 /// The most passes over the short steps; two do where nothing disturbs them.
 const MOST_PASSES: usize = 5;
-/// Whether a step of `rows` rows that took `ms` is short enough to be measured again. The steps
-/// of few rows are what the policy chooses between, and their first run may hold a second of
-/// compilation; one that takes seconds without it is left at that, for the load's sake.
-fn short(rows: u32, ms: f64) -> bool {
-    ms <= 120.0 || rows <= 24 && ms <= 3000.0
+/// Whether a step of `rows` rows that took `ms` at best in `runs` runs is worth another. The steps
+/// of few rows are what the policy chooses between, and their first run may hold seconds of
+/// compilation: they always run twice. One that takes seconds without it is left at that, for the
+/// load's sake.
+fn short(rows: u32, ms: f64, runs: usize) -> bool {
+    ms <= 120.0 || rows <= 24 && (runs < 2 || ms <= 3000.0)
 }
 
 impl Conductor {
@@ -153,7 +154,7 @@ impl Conductor {
             steps.len(),
             MOST_PASSES,
             AGREE_WITHIN,
-            |step, ms| short(steps[step].0, ms),
+            |step, ms, runs| short(steps[step].0, ms, runs),
             |step| {
                 let (rows, shape) = steps[step];
                 self.probe(rows, shape, pages)
