@@ -56,8 +56,16 @@ static __device__ __forceinline__ int ares_er_sum_shift(float factor) {
     return ARES_ER_SUM_BITS - 2 * e;
 }
 
-// `v`, in the units of its row's sum already, rounded to the nearest unit.
+// `v`, in the units of its row's sum already, rounded to the nearest unit. What no sum holds
+// becomes the largest magnitude there is, and a NaN the lowest number, so that an output that
+// overflowed shows in the row.
 static __device__ __forceinline__ unsigned long long ares_er_fixed(float v) {
+#if ARES_HIP
+    // AMD's cards have no such conversion, and clang's own makes 0 of a NaN.
+    if (!(fabsf(v) < 0x1p63f)) {
+        return v > 0.0f ? 0x7FFFFFFFFFFFFFFFull : 0x8000000000000000ull;
+    }
+#endif
     return static_cast<unsigned long long>(__float2ll_rn(v));
 }
 

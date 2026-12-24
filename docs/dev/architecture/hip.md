@@ -40,7 +40,7 @@ call the same functions by other names, and every later change would have to be 
 | A mixture on several cards | a range of layers each: `--split tensor` is refused, since a worker's kernels wait in a step for missing experts |
 | Steps of few rows | launched kernel by kernel, without graphs; `ARES_TEST_HIP_GRAPHS=1` records them for a dense model |
 | Checking the split at the experts without an AMD card | `ARES_TEST_SPLIT_EXPERTS=1` runs it on NVIDIA's |
-| Self-check | runs HIP's devices, tested or not, where there is no NVIDIA card this build runs |
+| Self-check | runs HIP's devices, tested or not, where there is no NVIDIA card this build runs, and counts `--vram` on them |
 
 **What a card holds** (`crates/cuda/src/amdgpu.rs`). NVML's place is taken by files of Linux's
 amdgpu driver: `mem_info_vram_used` of the card, and what each compute process allocated there by
@@ -169,7 +169,11 @@ it otherwise. No attention kernel spills on RDNA 2, 3 or 4.
   the lane beside.
 - **Without matrix cores** the same tile is multiplied in f32: RDNA 2's only form.
 - **Shared memory** is less than on NVIDIA: two stages of 64 values instead of three or two of 128
-  (`rows_gate_up_shared`, `rows_down_shared`).
+  (`rows_gate_up_shared`, `rows_down_shared`). A kernel must stay in what its launch asked for,
+  also where it throws the values away: RDNA 4 ends the process at a read behind it. So the lanes
+  without a column in the tile of 8 pairs read another lane's.
+- **An output that is no number** becomes the lowest one of a row's sum, as on NVIDIA
+  (`ares_er_fixed`); clang's own conversion makes 0 of a NaN, which would hide it.
 - **A missing expert** is not waited for inside a kernel. HIP runs all streams of a process on a
   few hardware queues, and a kernel that spins holds its queue, in which the upload it waits for may
   stand. The step is split at the layer instead, as on Vulkan (`ExpertHandoff::Split`). The kernels
@@ -183,7 +187,9 @@ it otherwise. No attention kernel spills on RDNA 2, 3 or 4.
 ## How it is built
 
 `build.rs` compiles every module with ROCm's clang where it finds one; no other build needs ROCm, and
-one without it says in a warning that AMD's cards run through Vulkan.
+one without it says in a warning that AMD's cards run through Vulkan. So does a build that finds a
+ROCm which cannot compile them (the compiler's package alone, or a version too old), with the
+compiler's first error. It fails only where `ARES_HIP_ARCHS` or `HIPCXX` asked for the kernels.
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
