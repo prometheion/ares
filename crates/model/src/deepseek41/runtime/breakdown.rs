@@ -62,6 +62,19 @@ pub(super) const OTHER: u8 = 4;
 const PHASES: usize = 5;
 const START: u8 = 0xFF;
 
+pub(super) const TRACE_NONE: u8 = 0;
+pub(super) const TRACE_EMBED: u8 = 1;
+pub(super) const TRACE_HC: u8 = 2;
+pub(super) const TRACE_ROUTER: u8 = 3;
+pub(super) const TRACE_SHARED: u8 = 4;
+pub(super) const TRACE_ADD: u8 = 5;
+pub(super) const TRACE_ATTN_QKV: u8 = 6;
+pub(super) const TRACE_ATTN_CORE: u8 = 7;
+pub(super) const TRACE_EXPERTS: u8 = 8;
+pub(super) const TRACE_HEAD_NORM: u8 = 9;
+pub(super) const TRACE_HEAD_OUT: u8 = 10;
+const TRACE_SUBS: usize = 11;
+
 /// Whether the breakdown is enabled for this process.
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -71,6 +84,24 @@ pub(super) fn enabled() -> bool {
             Ok("1") | Ok("true") | Ok("yes") | Ok("on")
         )
     })
+}
+
+/// Whether the per-layer/per-phase trace of decode steps is enabled.
+pub(super) fn trace_enabled() -> bool {
+    matches!(
+        std::env::var("ARES_DS4_TRACE").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes") | Ok("on")
+    )
+}
+
+/// One closed device span of a traced step, in the order the spans closed.
+#[derive(Clone, Copy)]
+struct TraceSpan {
+    layer: u16,
+    sub: u8,
+    phase: u8,
+    start: usize,
+    end: usize,
 }
 
 /// The per-step breakdown of one device part.
@@ -98,6 +129,13 @@ pub(super) struct Breakdown<B: MixtureGpu> {
     engram_bytes: u64,
     engram_cache_hits: u64,
     engram_cache_misses: u64,
+    trace: bool,
+    trace_layer: u16,
+    trace_sub: u8,
+    trace_span_layer: u16,
+    trace_span_sub: u8,
+    trace_span_start: usize,
+    trace_spans: Vec<TraceSpan>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -154,6 +192,13 @@ impl<B: MixtureGpu> Breakdown<B> {
             engram_bytes: 0,
             engram_cache_hits: 0,
             engram_cache_misses: 0,
+            trace: trace_enabled(),
+            trace_layer: 0,
+            trace_sub: TRACE_NONE,
+            trace_span_layer: 0,
+            trace_span_sub: TRACE_NONE,
+            trace_span_start: 0,
+            trace_spans: Vec::new(),
         }
     }
 
@@ -180,6 +225,31 @@ impl<B: MixtureGpu> Breakdown<B> {
         self.engram_bytes = 0;
         self.engram_cache_hits = 0;
         self.engram_cache_misses = 0;
+        self.trace_layer = 0;
+        self.trace_sub = TRACE_NONE;
+        self.trace_span_layer = 0;
+        self.trace_span_sub = TRACE_NONE;
+        self.trace_span_start = 0;
+        self.trace_spans.clear();
+    }
+
+    /// Whether this breakdown is tracing spans by layer.
+    pub(super) fn is_trace(&self) -> bool {
+        self.trace
+    }
+
+    /// Sets the layer the following spans belong to for the trace.
+    pub(super) fn set_trace_layer(&mut self, layer: usize) {
+        if self.trace {
+            self.trace_layer = layer as u16;
+        }
+    }
+
+    /// Sets the subphase the following spans belong to for the trace.
+    pub(super) fn set_trace_sub(&mut self, sub: u8) {
+        if self.trace {
+            self.trace_sub = sub;
+        }
     }
 
     fn mark(&mut self, device: &B::Device, stream: &B::Stream, role: u8) -> Result<(), ModelError> {
@@ -205,6 +275,11 @@ impl<B: MixtureGpu> Breakdown<B> {
             self.end(device, stream, pending)?;
         }
         self.mark(device, stream, START)?;
+        if self.trace {
+            self.trace_span_start = self.used - 1;
+            self.trace_span_layer = self.trace_layer;
+            self.trace_span_sub = self.trace_sub;
+        }
         self.pending = phase;
         self.open = true;
         Ok(())
@@ -220,7 +295,17 @@ impl<B: MixtureGpu> Breakdown<B> {
         if !self.open {
             return Ok(());
         }
+        let end = self.used;
         self.mark(device, stream, phase)?;
+        if self.trace {
+            self.trace_spans.push(TraceSpan {
+                layer: self.trace_span_layer,
+                sub: self.trace_span_sub,
+                phase,
+                start: self.trace_span_start,
+                end,
+            });
+        }
         self.open = false;
         Ok(())
     }
@@ -287,6 +372,140 @@ impl<B: MixtureGpu> Breakdown<B> {
             i += 1;
         }
         ms
+    }
+
+    /// Logs the per-layer/per-phase trace of one decode step.
+    fn log_trace(&self, step: u64, total_ms: f64, gpu_ms: f64) {
+        let mut layers = 0usize;
+        for span in &self.trace_spans {
+            if span.phase != HEAD {
+                layers = layers.max(span.layer as usize + 1);
+            }
+        }
+        let mut dense = vec![0.0f64; layers];
+        let mut attn = vec![0.0f64; layers];
+        let mut experts = vec![0.0f64; layers];
+        let mut dense_hc = vec![0.0f64; layers];
+        let mut dense_router = vec![0.0f64; layers];
+        let mut dense_shared = vec![0.0f64; layers];
+        let mut dense_add = vec![0.0f64; layers];
+        let mut attn_qkv = vec![0.0f64; layers];
+        let mut attn_core = vec![0.0f64; layers];
+        let mut gaps = vec![0.0f64; layers];
+        let mut gap_sub = [0.0f64; TRACE_SUBS];
+        let mut gap_phase = [0.0f64; PHASES];
+        let mut embed_ms = 0.0f64;
+        let mut head_norm_ms = 0.0f64;
+        let mut head_out_ms = 0.0f64;
+        let mut gaps_total = 0.0f64;
+        let mut previous: Option<(usize, u8, u8, u16)> = None;
+        for span in &self.trace_spans {
+            let Ok(ms) = self.events[span.end].elapsed_ms_since(&self.events[span.start]) else {
+                continue;
+            };
+            let ms = f64::from(ms);
+            if let Some((end_index, prev_phase, prev_sub, prev_layer)) = previous
+                && span.start > end_index
+                && let Ok(gap) = self.events[span.start].elapsed_ms_since(&self.events[end_index])
+            {
+                let gap = f64::from(gap);
+                gaps_total += gap;
+                if (prev_phase as usize) < PHASES {
+                    gap_phase[prev_phase as usize] += gap;
+                }
+                if (prev_sub as usize) < TRACE_SUBS {
+                    gap_sub[prev_sub as usize] += gap;
+                }
+                if prev_phase != HEAD && (prev_layer as usize) < layers {
+                    gaps[prev_layer as usize] += gap;
+                }
+            }
+            match span.phase {
+                DENSE => {
+                    if span.sub == TRACE_EMBED {
+                        embed_ms += ms;
+                    } else if (span.layer as usize) < layers {
+                        dense[span.layer as usize] += ms;
+                        match span.sub {
+                            TRACE_HC => dense_hc[span.layer as usize] += ms,
+                            TRACE_ROUTER => dense_router[span.layer as usize] += ms,
+                            TRACE_SHARED => dense_shared[span.layer as usize] += ms,
+                            TRACE_ADD => dense_add[span.layer as usize] += ms,
+                            _ => {}
+                        }
+                    }
+                }
+                ATTENTION => {
+                    if (span.layer as usize) < layers {
+                        attn[span.layer as usize] += ms;
+                        match span.sub {
+                            TRACE_ATTN_QKV => attn_qkv[span.layer as usize] += ms,
+                            TRACE_ATTN_CORE => attn_core[span.layer as usize] += ms,
+                            _ => {}
+                        }
+                    }
+                }
+                EXPERTS => {
+                    if (span.layer as usize) < layers {
+                        experts[span.layer as usize] += ms;
+                    }
+                }
+                HEAD => match span.sub {
+                    TRACE_HEAD_NORM => head_norm_ms += ms,
+                    _ => head_out_ms += ms,
+                },
+                _ => {}
+            }
+            previous = Some((span.end, span.phase, span.sub, span.layer));
+        }
+        fn list(values: &[f64]) -> String {
+            values.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join(",")
+        }
+        tracing::debug!(
+            target: "ares_ds4_trace",
+            "ds4 trace step={} total_ms={:.2} gpu_ms={:.2} layers={} embed_ms={:.3} \
+             head_norm_ms={:.3} head_out_ms={:.3} dense_ms=[{}] attn_ms=[{}] \
+             experts_ms=[{}] dense_hc_ms=[{}] dense_router_ms=[{}] dense_shared_ms=[{}] \
+             dense_add_ms=[{}] attn_qkv_ms=[{}] attn_core_ms=[{}] gap_ms={:.2} \
+             gap_dense_ms={:.2} gap_attn_ms={:.2} gap_experts_ms={:.2} gap_head_ms={:.2} \
+             gap_other_ms={:.2} gap_embed_ms={:.2} gap_hc_ms={:.2} gap_router_ms={:.2} \
+             gap_shared_ms={:.2} gap_add_ms={:.2} gap_qkv_ms={:.2} gap_core_ms={:.2} \
+             gap_experts_sub_ms={:.2} gap_head_norm_ms={:.2} gap_head_out_ms={:.2} \
+             gap_layer_ms=[{}]",
+            step,
+            total_ms,
+            gpu_ms,
+            layers,
+            embed_ms,
+            head_norm_ms,
+            head_out_ms,
+            list(&dense),
+            list(&attn),
+            list(&experts),
+            list(&dense_hc),
+            list(&dense_router),
+            list(&dense_shared),
+            list(&dense_add),
+            list(&attn_qkv),
+            list(&attn_core),
+            gaps_total,
+            gap_phase[DENSE as usize],
+            gap_phase[ATTENTION as usize],
+            gap_phase[EXPERTS as usize],
+            gap_phase[HEAD as usize],
+            gap_phase[OTHER as usize],
+            gap_sub[TRACE_EMBED as usize],
+            gap_sub[TRACE_HC as usize],
+            gap_sub[TRACE_ROUTER as usize],
+            gap_sub[TRACE_SHARED as usize],
+            gap_sub[TRACE_ADD as usize],
+            gap_sub[TRACE_ATTN_QKV as usize],
+            gap_sub[TRACE_ATTN_CORE as usize],
+            gap_sub[TRACE_EXPERTS as usize],
+            gap_sub[TRACE_HEAD_NORM as usize],
+            gap_sub[TRACE_HEAD_OUT as usize],
+            list(&gaps),
+        );
     }
 
     /// Logs the step's line at `debug` and clears its state. `stats` is the
@@ -425,6 +644,9 @@ impl<B: MixtureGpu> Breakdown<B> {
             self.engram_cache_hits,
             self.engram_cache_misses,
         );
+        if self.trace && kind == "decode" && rows == 1 && !batch {
+            self.log_trace(self.step, total_ms, gpu);
+        }
     }
 }
 

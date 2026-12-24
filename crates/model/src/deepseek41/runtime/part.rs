@@ -54,7 +54,9 @@ use crate::blocks::rows::HostTable;
 use crate::blocks::slots::{self, Checkpoint, Copies, Extent, Places};
 use crate::deepseek41::config::Config;
 use crate::deepseek41::runtime::breakdown::{
-    self, ATTENTION, Breakdown, DENSE, EXPERTS, HEAD, OTHER,
+    self, ATTENTION, Breakdown, DENSE, EXPERTS, HEAD, OTHER, TRACE_ADD, TRACE_ATTN_CORE,
+    TRACE_ATTN_QKV, TRACE_EMBED, TRACE_EXPERTS, TRACE_HC, TRACE_HEAD_NORM, TRACE_HEAD_OUT,
+    TRACE_ROUTER, TRACE_SHARED,
 };
 use crate::deepseek41::runtime::dspark::DsparkDevice;
 use crate::deepseek41::runtime::engram::{self, EngramCache, EngramFeed, RowCacheReport};
@@ -280,6 +282,38 @@ fn bd_end<B: MixtureGpu>(
 ) -> Result<(), ModelError> {
     if let Some(b) = breakdown {
         b.end(step.device, step.stream, phase)?;
+    }
+    Ok(())
+}
+
+/// Names the layer the following trace spans belong to.
+fn bd_layer<B: MixtureGpu>(breakdown: &mut Option<Breakdown<B>>, layer: usize) {
+    if let Some(b) = breakdown {
+        b.set_trace_layer(layer);
+    }
+}
+
+/// Names the subphase the following trace spans belong to.
+fn bd_label<B: MixtureGpu>(breakdown: &mut Option<Breakdown<B>>, sub: u8) {
+    if let Some(b) = breakdown {
+        b.set_trace_sub(sub);
+    }
+}
+
+/// Ends the open trace span of `phase` and opens another of the same phase
+/// under `sub`. Does nothing unless the trace is enabled.
+fn bd_split<B: MixtureGpu>(
+    breakdown: &mut Option<Breakdown<B>>,
+    step: &StepContext<'_, B>,
+    phase: u8,
+    sub: u8,
+) -> Result<(), ModelError> {
+    if let Some(b) = breakdown
+        && b.is_trace()
+    {
+        b.end(step.device, step.stream, phase)?;
+        b.set_trace_sub(sub);
+        b.start(step.device, step.stream, phase)?;
     }
     Ok(())
 }
@@ -2562,6 +2596,8 @@ impl<B: MixtureGpu> Part<B> {
             (r >= base && r - base < ds.tap_rows() as usize).then_some((r - base) as u32)
         });
 
+        bd_layer(&mut self.breakdown, 0);
+        bd_label(&mut self.breakdown, TRACE_EMBED);
         bd_start(&mut self.breakdown, step, DENSE)?;
         // Residual streams start as the token embedding rounded to bf16.
         // SAFETY: the staged embedding row and `h` hold one row's values; the
@@ -2577,11 +2613,14 @@ impl<B: MixtureGpu> Part<B> {
             )?;
             self.ds4.init_pre(stream, pre_lag, 1, hc as u32)?;
         }
+        bd_split(&mut self.breakdown, step, DENSE, TRACE_HC)?;
 
         let mut selected = Selected::default();
         let late = self.late;
         let distance = if meta.wanted.is_some() { 0 } else { meta.distance };
         for layer in 0..n_layer {
+            bd_layer(&mut self.breakdown, layer);
+            bd_label(&mut self.breakdown, TRACE_HC);
             if let (Some(ds), Some(tr)) = (self.dspark.as_ref(), tap_row)
                 && let Some(k) = ds.tap_index(layer)
             {
@@ -2662,6 +2701,7 @@ impl<B: MixtureGpu> Part<B> {
                     )?;
                 }
                 bd_end(&mut self.breakdown, step, DENSE)?;
+                bd_label(&mut self.breakdown, TRACE_ATTN_QKV);
                 bd_start(&mut self.breakdown, step, ATTENTION)?;
                 self.attention(
                     step,
@@ -2724,9 +2764,11 @@ impl<B: MixtureGpu> Part<B> {
             }
 
             bd_end(&mut self.breakdown, step, DENSE)?;
+            bd_label(&mut self.breakdown, TRACE_ATTN_QKV);
             bd_start(&mut self.breakdown, step, ATTENTION)?;
             self.attention(step, r, layer, slot, pos, ratio, meta.replay, x, &mut selected, false)?;
             bd_end(&mut self.breakdown, step, ATTENTION)?;
+            bd_label(&mut self.breakdown, TRACE_HC);
             bd_start(&mut self.breakdown, step, DENSE)?;
 
             let attn_out = self.at(self.frame.attn_out);
@@ -2769,7 +2811,9 @@ impl<B: MixtureGpu> Part<B> {
                 )?;
             }
 
+            bd_split(&mut self.breakdown, step, DENSE, TRACE_ROUTER)?;
             self.moe(step, layer, x)?;
+            bd_label(&mut self.breakdown, TRACE_HC);
             bd_start(&mut self.breakdown, step, DENSE)?;
 
             let moe_out = self.at(self.frame.moe_out);
@@ -2781,6 +2825,8 @@ impl<B: MixtureGpu> Part<B> {
         }
 
         if let Some(ordinal) = meta.wanted {
+            bd_layer(&mut self.breakdown, n_layer);
+            bd_label(&mut self.breakdown, TRACE_HEAD_NORM);
             bd_start(&mut self.breakdown, step, HEAD)?;
             // Final hyper-connection mix and output norm.
             let final_x = self.at(self.frame.x);
@@ -2799,6 +2845,7 @@ impl<B: MixtureGpu> Part<B> {
                     final_x,
                 )?;
             }
+            bd_split(&mut self.breakdown, step, HEAD, TRACE_HEAD_OUT)?;
             let logits = self
                 .at(self.frame.logits)
                 .offset(u64::from(ordinal) * u64::from(self.config.n_vocab as u32) * 4);
@@ -3214,6 +3261,7 @@ impl<B: MixtureGpu> Part<B> {
             }
         }
 
+        bd_split(&mut self.breakdown, step, ATTENTION, TRACE_ATTN_CORE)?;
         // Attention over the window and the selected compressed cells of the source.
         let need_comp = ratio > 0 && cells > 0 && top_k > 0;
         let n_cells = if need_comp {
@@ -4488,6 +4536,7 @@ impl<B: MixtureGpu> Part<B> {
             // The shared expert does not depend on the routed picks: enqueue it
             // while the misses of the layer are on their way to VRAM, into a
             // buffer the routed rounds do not use.
+            bd_label(&mut self.breakdown, TRACE_SHARED);
             bd_start(&mut self.breakdown, step, DENSE)?;
             self.product_two_prepared(
                 step,
@@ -4561,6 +4610,7 @@ impl<B: MixtureGpu> Part<B> {
                     !cpu_experts.contains(&expert) && residents.contains(&expert) == (pass == 0)
                 });
                 if pass_has {
+                    bd_label(&mut self.breakdown, TRACE_EXPERTS);
                     bd_start(&mut self.breakdown, step, EXPERTS)?;
                 }
                 for (index, &expert) in ids.iter().enumerate() {
@@ -4673,6 +4723,7 @@ impl<B: MixtureGpu> Part<B> {
 
             // Add the routed contributions in pick order, whatever order the tiers
             // let them be computed in, so a residency change cannot change the sum.
+            bd_label(&mut self.breakdown, TRACE_ADD);
             bd_start(&mut self.breakdown, step, DENSE)?;
             // SAFETY: every contribution was written before this code on the same
             // stream, and out/shared_result are live scratch rows.
