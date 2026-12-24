@@ -594,16 +594,18 @@ impl Pipeline for DeepSeekLoad<'_> {
             tracing::info!(
                 event = "load_plan",
                 dspark_bytes,
+                dspark_host_bytes = file.host_bytes,
                 dspark_blocks = file.config.n_layer,
                 dspark_block = file.config.block,
                 dspark_window = file.config.window,
                 "plan: DSpark drafter {} ({} layers, block of {}, window {}), {} of weights \
-                 and scratch in VRAM",
+                 and scratch in VRAM and {} of Markov embeddings in host RAM",
                 file.gguf.path(0).display(),
                 file.config.n_layer,
                 file.config.block,
                 file.config.window,
                 Bytes(dspark_bytes),
+                Bytes(file.host_bytes),
             );
         }
         tracing::info!(
@@ -613,7 +615,7 @@ impl Pipeline for DeepSeekLoad<'_> {
             Bytes(layout.dense_bytes),
             Bytes(buffers),
             if asked.dspark.is_some() {
-                format!(", and {} for the DSpark drafter", Bytes(dspark_bytes))
+                format!(", and {} for the DSpark drafter in VRAM", Bytes(dspark_bytes))
             } else {
                 String::new()
             },

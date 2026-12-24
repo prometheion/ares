@@ -340,6 +340,24 @@ impl Config {
         self.block as u32
     }
 
+    /// Page-locked staging bytes the DSpark device part allocates for a pass
+    /// of `max_rows` rows.
+    pub fn pinned_staging_bytes(&self, max_rows: u32) -> u64 {
+        let block = self.block as u64;
+        let n = self.n_embd as u64;
+        let hc = self.hc.count as u64;
+        let experts = self.experts.count as u64;
+        let vocab = self.n_vocab as u64;
+        block * n * 4
+            + block * n * 4
+            + block * hc * n * 4
+            + block * 8 * 4
+            + block * experts * 4
+            + block * vocab * 4
+            + vocab * 4
+            + max_rows.max(1) as u64 * 4
+    }
+
     /// Checks that this drafter fits a target model of `n_embd` values, `n_layer`
     /// layers and `n_vocab` tokens.
     pub fn fits(&self, n_embd: usize, n_layer: usize, n_vocab: usize) -> Result<()> {

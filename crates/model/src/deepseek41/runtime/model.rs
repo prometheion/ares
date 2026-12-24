@@ -111,6 +111,11 @@ pub enum OpenError {
     Choice(String),
 }
 
+/// The pinned staging bytes the DSpark drafter needs for `max_rows` rows.
+fn dspark_pinned_bytes(opts: &DeepSeek41Options, max_rows: u32) -> u64 {
+    opts.dspark.as_ref().map_or(0, |file| file.config.pinned_staging_bytes(max_rows))
+}
+
 /// A `deepseek41` model, before its device part is opened.
 pub struct DeepSeek41<B: Gpu = Cuda> {
     gguf: Arc<Gguf>,
@@ -270,6 +275,7 @@ impl<B: Gpu> DeepSeek41<B> {
         } else {
             0
         };
+        let dspark_pinned = dspark_pinned_bytes(&opts, max_rows);
         let staging = max_rows as u64 * config.n_embd as u64 * 4
             + max_rows as u64 * config.n_layer as u64 * LAYER_STAGE_BYTES as u64
             + max_rows as u64 * engram_row_bytes
@@ -277,7 +283,8 @@ impl<B: Gpu> DeepSeek41<B> {
             + max_rows as u64 * 4 * 2
             + selection.pinned_bytes
             + prefill_pinned
-            + verify_pinned_bytes(&config, max_rows);
+            + verify_pinned_bytes(&config, max_rows)
+            + dspark_pinned;
         let engram_base = engram::most_bytes(config.engram.as_ref(), 0, max_rows);
         let store_control =
             placement::store_pinned_control_bytes(config.n_layer, config.experts.count);
@@ -583,5 +590,18 @@ mod tests {
             crate::pipeline::model::durable(std::slice::from_ref(&declared), 64, Vec::new)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn dspark_pinned_staging_is_counted_in_the_models_fixed_pinned_bytes() {
+        let path = crate::dspark::test_support::write("pinned");
+        let file = std::sync::Arc::new(crate::dspark::File::open(&path).unwrap());
+        let config = file.config.clone();
+        let max_rows = 7;
+        let opts = DeepSeek41Options { dspark: Some(file), ..Default::default() };
+        assert_eq!(dspark_pinned_bytes(&opts, max_rows), config.pinned_staging_bytes(max_rows));
+        assert!(dspark_pinned_bytes(&opts, max_rows) > 0);
+        assert_eq!(dspark_pinned_bytes(&DeepSeek41Options::default(), max_rows), 0);
+        let _ = std::fs::remove_file(path);
     }
 }

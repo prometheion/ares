@@ -263,7 +263,6 @@ impl<'g> Weights<'g> {
         take(self.fc.bytes().len() as u64);
         take((self.fc_out_norm.len() * 4) as u64);
         take((self.output_norm.len() * 4) as u64);
-        take(self.markov_w1.bytes().len() as u64);
         take(self.markov_w2.bytes().len() as u64);
         take((self.conf_proj.len() * 4) as u64);
         for l in &self.layers {
@@ -303,7 +302,7 @@ impl<'g> Weights<'g> {
         cursor
     }
 
-    /// Total stored bytes of every tensor.
+    /// Total stored bytes of every tensor the device arena holds.
     pub fn bytes(&self) -> u64 {
         let vectors: u64 = self
             .layers
@@ -348,11 +347,7 @@ impl<'g> Weights<'g> {
                     + l.down_exps.expert_bytes() as u64 * l.down_exps.n_expert() as u64
             })
             .sum::<u64>();
-        matrices
-            + self.fc.bytes().len() as u64
-            + self.markov_w1.bytes().len() as u64
-            + self.markov_w2.bytes().len() as u64
-            + vectors
+        matrices + self.fc.bytes().len() as u64 + self.markov_w2.bytes().len() as u64 + vectors
     }
 }
 
