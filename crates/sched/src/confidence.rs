@@ -65,9 +65,12 @@ impl Confidence {
     }
 
     /// The chance that a draft of probability `p` is accepted, given that
-    /// the drafts before it were.
+    /// the drafts before it were: what was observed in its range, starting
+    /// from the probability itself for what was not.
     pub fn chance(&self, p: f32) -> f64 {
-        self.of(Self::bin(p))
+        let bin = Self::bin(p);
+        let prior = if p.is_nan() { 0.0 } else { f64::from(p.clamp(0.0, 1.0)) };
+        (self.accepted[bin] + BELIEF * prior) / (self.tested[bin] + BELIEF)
     }
 
     /// The chance of every range, for a drafter that cuts its own chain.
@@ -134,9 +137,9 @@ mod tests {
     #[test]
     fn a_chance_starts_at_the_probability_and_follows_what_is_observed() {
         let mut seen = Confidence::new(1.0);
-        // Nothing measured: the middle of the range.
-        assert_eq!(seen.chance(0.97), 15.5 / 16.0);
-        assert_eq!(seen.chance(0.30), 4.5 / 16.0);
+        // Nothing measured: the drafter's own probability.
+        assert_eq!(seen.chance(0.97), f64::from(0.97f32));
+        assert_eq!(seen.chance(0.30), f64::from(0.30f32));
         assert_eq!(seen.mean(0.6), 0.6);
         // Drafts the drafter gave 0.3 are accepted three times in four, and
         // drafts it was sure of nine times in ten.
@@ -146,9 +149,10 @@ mod tests {
         }
         assert!((seen.chance(0.30) - 0.75).abs() < 0.01, "{}", seen.chance(0.30));
         assert!((seen.chance(0.97) - 0.90).abs() < 0.01, "{}", seen.chance(0.97));
-        // A range nothing fell into keeps its start; the table is the same numbers.
-        assert_eq!(seen.chance(0.55), 8.5 / 16.0);
-        assert_eq!(seen.chances()[4], seen.chance(0.30) as f32);
+        // A range nothing fell into keeps its own probability; the table of
+        // ranges keeps the middle of each.
+        assert_eq!(seen.chance(0.55), f64::from(0.55f32));
+        assert_eq!(seen.chances()[4], seen.of(4) as f32);
         assert!((seen.mean(0.6) - 0.825).abs() < 0.01, "{}", seen.mean(0.6));
         // Half of the drafts have a chance of 0.8 and more, and 360 of the
         // 660 that were accepted; all have one of 0.7.

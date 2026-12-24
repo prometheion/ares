@@ -458,6 +458,13 @@ impl Model for DeepSeek41<Cuda> {
     }
 
     fn draft_rows(&self) -> u32 {
+        self.opts
+            .dspark
+            .as_ref()
+            .map_or(0, |file| self.opts.max_slots.max(1).saturating_mul(file.config.drafts() + 1))
+    }
+
+    fn draft_window_rows(&self) -> u32 {
         self.opts.dspark.as_ref().map_or(0, |file| file.config.drafts() + 1)
     }
 

@@ -122,6 +122,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.draft_rows()
     }
 
+    fn draft_window_rows(&self) -> u32 {
+        self.inner.draft_window_rows()
+    }
+
     fn sampling(&self) -> ares_sampler::SampleParams {
         self.inner.sampling()
     }

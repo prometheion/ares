@@ -39,8 +39,13 @@ pub struct Drafting {
     /// Per model drafter: what a chain of so many links takes, from the
     /// milliseconds of the step that only drafts.
     pub chains: Vec<Curve>,
+    /// Per model drafter, whether its chain ends by the bars of its links:
+    /// false for a block drafter that makes all its links in one pass.
+    bars: Vec<bool>,
+    /// The most rows of one sequence's window in a step.
+    window_rows: u32,
     /// Per model drafter, the bar of each link after the first, as the last
-    /// round set them.
+    /// round set them; empty for a drafter whose chain does not end by them.
     pub needs: Vec<Vec<f32>>,
     /// What a token costs in milliseconds at the rate the last round was
     /// chosen for; 0 before any.
@@ -49,12 +54,23 @@ pub struct Drafting {
 
 impl Drafting {
     /// The policy for `drafters` model drafters whose windows have at most
-    /// `window_rows` rows.
+    /// `window_rows` rows, each ending its chain by its bars.
     pub fn new(drafters: usize, window_rows: u32) -> Self {
+        Self::with_bars(&vec![true; drafters], window_rows)
+    }
+
+    /// The policy for model drafters whose windows have at most `window_rows`
+    /// rows, where `chains_by_bars[d]` says whether drafter `d` ends its chain
+    /// at the bars of its links (a block drafter makes all of them in one
+    /// pass, so it does not).
+    pub fn with_bars(chains_by_bars: &[bool], window_rows: u32) -> Self {
+        let drafters = chains_by_bars.len();
         Self {
             engines: (0..drafters).map(|_| Acceptance::new(window_rows as usize, 0.999)).collect(),
             confidences: (0..drafters).map(|_| Confidence::new(0.999)).collect(),
             chains: (0..drafters).map(|_| Curve::new()).collect(),
+            bars: chains_by_bars.to_vec(),
+            window_rows,
             needs: vec![Vec::new(); drafters],
             token_ms: 0.0,
         }
@@ -69,10 +85,17 @@ impl Drafting {
         self.needs
             .iter()
             .zip(&self.confidences)
-            .map(|(needs, confidence)| {
-                std::iter::once((1.0, 1.0))
-                    .chain(needs.iter().map(|need| confidence.share_at_least((*need).into())))
-                    .collect()
+            .zip(&self.bars)
+            .map(|((needs, confidence), &bars)| {
+                if bars {
+                    std::iter::once((1.0, 1.0))
+                        .chain(needs.iter().map(|need| confidence.share_at_least((*need).into())))
+                        .collect()
+                } else {
+                    // A chain that does not end by its bars makes every link
+                    // it is asked for.
+                    vec![(1.0, 1.0); self.window_rows.max(1) as usize]
+                }
             })
             .collect()
     }
@@ -114,10 +137,13 @@ impl Drafting {
         let rate = rate(wishes, &prices, &choices);
         self.token_ms = if rate > 0.0 { 1.0 / rate } else { 0.0 };
         for (d, needs) in self.needs.iter_mut().enumerate() {
+            needs.clear();
+            if !self.bars[d] {
+                continue;
+            }
             let curve = &self.chains[d];
             let mean = self.confidences[d].mean(prior);
             let upto = |links: u32| curve.ms(links).unwrap_or(0.0);
-            needs.clear();
             needs.extend(
                 (1..window_rows).map(|link| need(rate, upto(link + 1) - upto(link), mean) as f32),
             );
@@ -172,4 +198,44 @@ fn expected_chain_ms(chain: &Curve, passes: &[(f64, f64)], links: u32) -> f64 {
         before = upto;
     }
     ms
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Offer, Wish};
+
+    #[test]
+    fn a_block_drafter_keeps_no_bars_and_makes_every_link() {
+        let mut drafting = Drafting::with_bars(&[false, true], 4);
+        drafting.needs[0] = vec![0.99, 0.99, 0.99];
+        drafting.needs[1] = vec![0.99, 0.99, 0.99];
+        let passes = drafting.passes();
+        assert_eq!(passes[0], vec![(1.0, 1.0); 4]);
+        assert_eq!(passes[1][0], (1.0, 1.0));
+        assert!(passes[1][1].0 < 1.0, "a barred chain ends where its confidence misses");
+    }
+
+    #[test]
+    fn only_a_drafter_that_ends_by_bars_is_given_them() {
+        let mut drafting = Drafting::with_bars(&[false, true], 4);
+        for links in 1..=4 {
+            drafting.chains[0].set(links, 2.0 * f64::from(links));
+            drafting.chains[1].set(links, 2.0 * f64::from(links));
+        }
+        let chances = [0.9, 0.8, 0.5];
+        let offers = [Offer::chain(1, &chances), Offer::chain(2, &chances)];
+        let wishes = [Wish { reads: 100, together: true, offers: &offers }];
+        let step = |load: Load| Some(25.0 + 0.2 * f64::from(load.rows));
+        let passes = drafting.passes();
+        let _ = drafting.choose_windows(&wishes, &step, 3, &passes, 0.6, 4);
+        assert!(drafting.needs[0].is_empty(), "a block drafter has no link bars");
+        assert_eq!(
+            drafting.needs[1].len(),
+            3,
+            "a barred drafter has one bar per link after the first"
+        );
+        let passes = drafting.passes();
+        assert_eq!(passes[0], vec![(1.0, 1.0); 4]);
+    }
 }

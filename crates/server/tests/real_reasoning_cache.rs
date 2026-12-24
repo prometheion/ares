@@ -218,6 +218,9 @@ impl Model for Templated {
     fn draft_rows(&self) -> u32 {
         self.inner.draft_rows()
     }
+    fn draft_window_rows(&self) -> u32 {
+        self.inner.draft_window_rows()
+    }
     fn sampling(&self) -> SampleParams {
         self.inner.sampling()
     }

@@ -885,6 +885,15 @@ pub trait Model: Send + Sync + 'static {
     /// ones, so it bounds them.
     fn draft_rows(&self) -> u32;
 
+    /// The most rows one verify window of a sequence can have ([`Model::draft_rows`]
+    /// by default: a step with several sequences has that many rows for each).
+    /// A model whose part holds one window of fewer rows than a whole step of
+    /// windows lends lowers it, so that the warm-up measures its window shape
+    /// within one window.
+    fn draft_window_rows(&self) -> u32 {
+        self.draft_rows()
+    }
+
     /// The branch state slots a draft tree of a window can save: the most
     /// branching nodes a forest of all the step's windows, whose rows are at
     /// most `draft_rows`, can have.

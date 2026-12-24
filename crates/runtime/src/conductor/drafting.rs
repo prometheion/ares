@@ -245,10 +245,15 @@ impl Conductor {
         let mut asked = vec![false; self.drafters.len()];
         // Each window's rows beyond its newest token, and whether its model
         // drafter can verify a tree beyond the links it asked for.
-        let mut extras: Vec<(usize, usize, bool)> = Vec::with_capacity(asking.len());
+        let mut extras: Vec<(usize, usize, bool, usize)> = Vec::with_capacity(asking.len());
         for (slot, choice) in asking.iter().zip(choices) {
-            let a = self.slots[*slot].as_mut().expect("asked");
             let Choice { drafter, drafts } = choice;
+            let source = match drafter {
+                Some(id) if id == NGRAM || id == ngram_chain_id(self.drafters.len()) => 0,
+                Some(id) => self.drafters[id - 1].kind.source(),
+                None => 0,
+            };
+            let a = self.slots[*slot].as_mut().expect("asked");
             let drafts = drafts as usize;
             let mut extra_rows = drafts;
             let mut tree_room = false;
@@ -285,24 +290,38 @@ impl Conductor {
                 }
                 Some(id) => {
                     let d = id - 1;
+                    // A block drafter makes all the links of its block in one
+                    // pass, whatever the round asks of it: ask it for every
+                    // link the window could verify, and let `verify_lengths`
+                    // keep what the drafts' chances say pays.
+                    let links = if self.measured.is_none()
+                        && !self.drafters[d].kind.ends_chains_by_bars()
+                    {
+                        a.offered[d].len()
+                    } else {
+                        drafts
+                    };
+                    extra_rows = links;
                     a.model_drafter = Some(d);
-                    a.draft_links = Some(drafts as u32);
+                    a.draft_links = Some(links as u32);
                     a.tree_nodes.clear();
                     a.tree_layout = None;
                     a.ngram_tree.clear();
                     a.ngram_tree_chances.clear();
                     a.ngram_tree_parents.clear();
                     asked[d] = true;
-                    a.draft.resize(drafts, 0);
+                    a.draft.resize(links, 0);
                     a.model_chances.clear();
                     a.model_chances.extend_from_slice(&a.offered[d]);
-                    // The first link is the window's reason: it has no bar.
                     a.model_needs.clear();
-                    a.model_needs.push(0.0);
-                    let needs = &self.drafting.needs[d];
-                    // A chain that is measured ends at no bar.
-                    let bar = |need: &f32| if self.measured.is_some() { 0.0 } else { *need };
-                    a.model_needs.extend(needs.iter().take(drafts.saturating_sub(1)).map(bar));
+                    if self.drafters[d].kind.ends_chains_by_bars() {
+                        // The first link is the window's reason: it has no bar.
+                        a.model_needs.push(0.0);
+                        let needs = &self.drafting.needs[d];
+                        // A chain that is measured ends at no bar.
+                        let bar = |need: &f32| if self.measured.is_some() { 0.0 } else { *need };
+                        a.model_needs.extend(needs.iter().take(links.saturating_sub(1)).map(bar));
+                    }
                     tree_room = tree_within && self.drafters[d].kind == DrafterKind::Dflash;
                 }
                 None => {
@@ -320,15 +339,15 @@ impl Conductor {
                     a.model_acceptance[d].fade(UNASKED_SEQUENCE);
                 }
             }
-            extras.push((*slot, extra_rows, tree_room));
+            extras.push((*slot, extra_rows, tree_room, source));
         }
         // Room the step's draft rows did not take is lent to the model
         // drafters that can offer a tree: the grades of its branches cost
         // verification rows of their own, and the round after the draft pass
         // decides how many to verify once the tree is known.
-        let used: usize = extras.iter().map(|(_, rows, _)| *rows).sum();
+        let used: usize = extras.iter().map(|(_, rows, _, _)| *rows).sum();
         let mut room = (spare_rows as usize).saturating_sub(used);
-        for (slot, rows, tree_room) in extras.iter_mut() {
+        for (slot, rows, tree_room, _) in extras.iter_mut() {
             let a = self.slots[*slot].as_ref().expect("asked");
             let d = a.model_drafter.filter(|_| *tree_room);
             if let Some(d) = d
@@ -355,7 +374,12 @@ impl Conductor {
                 a.draft.resize(*rows, 0);
             }
         }
-        for (slot, extra_rows, _) in extras {
+        for (slot, extra_rows, _, source) in extras {
+            if extra_rows > 0
+                && let Some(a) = self.slots[slot].as_mut()
+            {
+                a.drafts.count_requested(source, extra_rows);
+            }
             if let Some(request) = self.requests.iter_mut().find(|r| r.seq.0 == slot as u32) {
                 request.want = Want::Window { drafts: extra_rows as u32 };
             }

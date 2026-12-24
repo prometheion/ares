@@ -998,7 +998,9 @@ impl Conductor {
         let drafters = model.drafters();
         // A step that waits for what it fetches is dear because of what it
         // fetched, not because the machine was busy.
-        let drafting = Drafting::new(drafters.len(), config.window_rows);
+        let chains_by_bars: Vec<bool> =
+            drafters.iter().map(|drafter| drafter.kind.ends_chains_by_bars()).collect();
+        let drafting = Drafting::with_bars(&chains_by_bars, config.window_rows);
         let estimate =
             if model.steps_wait_for_fetches() { Estimate::Mean } else { Estimate::WithoutLargest };
         let admission = AdmissionConfig {
