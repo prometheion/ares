@@ -38,10 +38,12 @@ cannot get memory ends with a clear error, and the model keeps serving.
 
 ## Many requests at once
 
-Several requests run side by side, each with its own context, and a request with a better
-priority goes first. A long prompt is read in pieces beside running answers, so it does not hold
-them up. When a conversation comes back, its next turn starts from where it was. The prompt cache
-holds it in VRAM, in RAM, and with `--cache` on the SSD, where it outlives a restart.
+Several requests run side by side, each with its own context, and a request with a better priority
+goes first. When all places are taken, the prompt in line with the least left to compute starts
+next, but a longer one never waits for more than 32 of its priority that came after it. A long
+prompt is read in pieces beside running answers, so it does not hold them up. When a conversation
+comes back, its next turn starts from where it was. The prompt cache holds it in VRAM, in RAM, and
+with `--cache` on the SSD, where it outlives a restart.
 
 ## Several models at once
 

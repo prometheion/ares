@@ -280,8 +280,12 @@ claimed per step.
 - A new request is charged for its prompt's pages after the prefix match plus its clipped
   allowance in full, and waits when that does not fit. Nothing is refused for load; a request
   alone always starts.
-- Waiting requests are tried with the fewest uncached rows first; one passed over too often goes
-  first and holds the others back.
+- Waiting requests are tried with the fewest uncached rows first. Each start of a later one of
+  its own priority, and of any one of a worse priority, passes a waiting request over, whatever it
+  waits for (a place, pages, a page another one computes); after 32 of them
+  (`AdmissionConfig::starvation_starts`) it goes first and holds the others back until it is in.
+  A request put back in line because a neighbour computes its page did not start: it keeps its
+  place and its count, and what it added to the others' counts is taken back.
 - A step's claims are settled against a copy of the counters: cached pages are evicted first,
   draft rows are cut before anyone gives way, then the sequence with the fewest generated
   tokens is spilled; victims that turn out not to be needed stay.

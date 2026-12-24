@@ -56,6 +56,7 @@ the release's notes.
 - `ares setup` says that Muse Glimmer is a dense model, not a mixture of experts (#485)
 - With `--mmproj-weights vram` a dense model that no device holds beside its image tower is split, not refused (#485)
 - `--drafters dflash` finds Muse Glimmer's drafter for a file of any of its quants, not only UD-Q4_K_XL (#495)
+- `post_sampling_probs` of a token no rule allows no longer reads the length of its list from an earlier token (#536)
 - A reply that begins with white space and then `<think>` has its thinking in the reasoning, not in the content (#524)
 - Muse Glimmer files from older converters, which name the pre-tokenizer `llama4`, load (#521)
 - A chat template whose channels end with a longer marker than its turns no longer ends the server at a load (#510)
@@ -82,6 +83,7 @@ the release's notes.
 - The RAM tier of experts gives slots to the prompt cache only as the cache fills; it gave nearly all of them for a few pages, and an agent's turns could run at half speed (#508)
 - The prompt cache on a slow drive drops entries instead of making running requests wait (#512)
 - A log file on a busy drive no longer stops the requests that run (#512)
+- A longer prompt no longer waits without end behind shorter ones that keep coming: after 32 later requests it goes first (#534)
 
 ### Other
 
