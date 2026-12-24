@@ -738,7 +738,8 @@ fn a_float_weight_beyond_f16_makes_its_outputs_infinite_and_no_others_wrong() {
 /// path with f16 accumulation can overflow: a run of 64 weights of 8000 against activations of
 /// one sign gives an infinite output there, and the product on the f16 path, whose sums are
 /// f32. At the limit itself it cannot: 64 weights of 512 against the largest activations a
-/// divided row holds give the product.
+/// divided row holds give the product. On an AMD card both paths are one kernel with f32 sums,
+/// which holds the large weights too.
 #[test]
 fn the_f16_sums_take_weights_up_to_their_limit_and_overflow_above() {
     let Some(gpus) = gpus() else { return };
@@ -759,7 +760,7 @@ fn the_f16_sums_take_weights_up_to_their_limit_and_overflow_above() {
                 let x: Vec<f32> = (0..n_in * n_rows).map(|_| 0.96 + 0.03 * rng.unit()).collect();
                 for path in paths_of(&kernels, ty) {
                     let have = run_matmul(device, &kernels, ty, path, &w, &x, n_in, n_out, n_rows);
-                    let held = range.path(Some(path)) == Some(path);
+                    let held = range.path(Some(path)) == Some(path) || device.info().gfx.is_some();
                     for b in 0..n_rows {
                         for r in 0..n_out {
                             let y = f64::from(have[b * n_out + r]);
