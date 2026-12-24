@@ -264,7 +264,8 @@ are the same operation and on kernels of its own where Glimmer's differ, on CUDA
 
 An image goes from a request to the rows of a step through five places, each with one job.
 
-**1. The routes** (`ares-server`, `images.rs`) decode the image file.
+**1. The routes** (`ares-server`, `images.rs`) decode the image file, in a process of its own
+(`reader.rs`).
 
 | Route | Part |
 | --- | --- |

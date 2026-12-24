@@ -132,6 +132,11 @@ The server picks the devices, the split and the context from what the GPUs repor
 says what it chose. It answers on `127.0.0.1:8000` once the model is loaded. A model that fails to
 load ends the start.
 
+The first start with a model and its settings takes some minutes, up to about ten, because Ares
+measures once which drafter is fastest on your machine; the log says so at its beginning, says how
+far it is, and ends with `READY`, and later starts take the usual time
+([models.md](models.md#what-drafts-by-default)).
+
 Flash-Next from a split file (name any part), with its MTP block (fetched), 40 GiB of RAM for the
 experts and the prompt cache, and the prompt cache on the SSD:
 
@@ -178,16 +183,36 @@ one of the keys.
 
 | What | Where |
 | --- | --- |
-| The log | standard error; `--log-file <FILE>` appends to a file, `--log-format json` writes one JSON object a line |
-| Log level | `RUST_LOG`, default `info` (for example `RUST_LOG=debug`) |
-| At start | the devices, the split, the context and why, the RAM limit, what each device took; per device whether its tensor cores are capped and which kernel path each weight type measured fastest |
-| Per request | lines laid out as llama.cpp's server writes its timings (below) |
+| The log | standard error, in a short form for people: what the start came to in about 15 lines, one line for each request when it is done, warnings and errors |
+| The full log | `--log-file <FILE>` appends every detail to a file beside the short form: attach that file when you report a problem. `RUST_LOG=info` (or `debug`) writes it to standard error instead, `--log-format json` as one JSON object a line |
+| At start | the model, the devices, the context, what each device holds, where the experts are, the speed and the address; in the full log also why, and per device whether its tensor cores are capped and which kernel path each weight type measured fastest |
+| Per request | one line (below); in the full log lines laid out as llama.cpp's server writes its timings |
 | Errors | every refusal and failure a client gets, with its route, status, code and message: a warning, a 500 an error |
 
 <details>
-<summary>The lines of a request</summary>
+<summary>The line of a request</summary>
 
-- **Taken:** the API, the model and the parameters it gives.
+```text
+14:02:11  #7    done      read    1964 +   1669 cached    177 tok/s | wrote    412   47.3 tok/s | first token 11 s | drafts 71 % right | stop
+```
+
+`#7` is the seventh request since the server started. The engine read 1964 tokens of its prompt and
+took 1669 from the prompt cache, then wrote 412. `drafts` is the share of the drafter's guesses that
+were right, and the end says why the reply ended.
+
+- A request that waits for its turn for more than 2 s has a line that says so.
+- A prompt that is read for more than 5 s has a line every 5 s with the time that is left; of several
+  such prompts the one that began first.
+- Where the engine reports nothing for 10 s these lines say `no progress for ...`.
+- While replies are written, one line every 10 s says how many requests write, read and wait, and
+  the tokens a second of all together.
+
+</details>
+
+<details>
+<summary>The lines of a request in the full log</summary>
+
+- **Taken:** the API, the model and the parameters it gives; `number` is the `#7` of the short form.
 - **Started in the engine:** the prompt, what the cache gave, the wait.
 - **A long prompt's progress:** from 3 s on, every tenth or every 10 s.
 - **A long reply's speed:** `n_gen`, `tg` since its first token and `tg_3s` over the last 3 s,

@@ -160,3 +160,129 @@ fn a_schema_that_is_wrong_is_refused_with_the_reason() {
     let e = message(Source::JsonSchema(&unsatisfiable.to_string()));
     assert!(matches!(&e, Error::Compile(_)), "{e:?}");
 }
+
+/// Why the schema is refused, as this crate says it (`Error::Schema`); the
+/// engine's own failures are `Error::Compile`.
+fn refusal(toy: &Toy, schema: &Value) -> String {
+    match toy.compiler.compile(Source::JsonSchema(&schema.to_string())) {
+        Err(Error::Schema(message)) => message,
+        Err(other) => panic!("{schema}: the engine refused it, not the crate: {other:?}"),
+        Ok(_) => panic!("{schema} should not compile"),
+    }
+}
+
+/// The engine negates a bound without a check: at the smallest 64-bit integer
+/// that is a stack overflow, which ends the server.
+#[test]
+fn an_integer_the_engine_would_overflow_on_is_refused_by_name() {
+    let toy = toy();
+    for constant in [i64::MIN, i64::MIN + 1] {
+        for schema in [
+            json!({"const": constant}),
+            json!({"enum": [1, constant]}),
+            json!({"const": {"a": [constant]}}),
+            json!({"type": "object", "properties": {"const": {"const": constant}}}),
+            json!({"$ref": "#/shared/id", "shared": {"id": {"const": constant}}}),
+            json!({"$ref": "#/default", "default": {"const": constant}}),
+        ] {
+            let message = refusal(&toy, &schema);
+            assert!(message.contains(&constant.to_string()), "{message}");
+        }
+    }
+    let message = refusal(&toy, &json!({"type": "integer", "enum": [-1e30]}));
+    assert!(message.contains("-1e+30") || message.contains("-1e30"), "{message}");
+    for (keyword, bound) in [
+        ("maximum", json!(i64::MIN)),
+        ("maximum", json!(-1e30)),
+        ("exclusiveMaximum", json!(i64::MIN + 1)),
+    ] {
+        for schema in [
+            json!({"type": "integer", keyword: bound, "minimum": i64::MIN}),
+            json!({"allOf": [{"type": "integer", "minimum": -1e30}, {keyword: bound}]}),
+        ] {
+            let message = refusal(&toy, &schema);
+            assert!(message.contains(keyword), "{message}");
+        }
+    }
+}
+
+/// The engine holds a number as a double, so it would make the model write
+/// another integer than the one the schema names.
+#[test]
+fn a_constant_is_written_exactly_or_refused() {
+    let toy = toy();
+    for constant in [1_i64 << 53, -(1_i64 << 53), 1_234_567_890_123_456_768, 0, -7] {
+        let schema = json!({"enum": [constant]});
+        assert!(accepts_json(&toy, &schema, &constant.to_string()), "{constant}");
+    }
+    for constant in
+        [json!((1_i64 << 53) + 1), json!(-1_234_567_890_123_456_789_i64), json!(u64::MAX)]
+    {
+        let message = refusal(&toy, &json!({"type": "integer", "enum": [1, constant]}));
+        assert!(message.contains(&constant.to_string()), "{message}");
+    }
+    // What is no constant may be any number.
+    let schema = json!({"type": "integer", "default": u64::MAX, "examples": [i64::MIN]});
+    assert!(accepts_json(&toy, &schema, "5"));
+}
+
+/// Generators write the range of an `int64` beside its type.
+#[test]
+fn the_range_of_a_64_bit_integer_is_a_range() {
+    let toy = toy();
+    for schema in [
+        json!({"type": "integer", "minimum": i64::MIN, "maximum": i64::MAX}),
+        json!({"type": "integer", "minimum": i64::MIN}),
+        json!({"type": "integer", "exclusiveMinimum": -1e30}),
+    ] {
+        for text in ["0", "-1", "9000000000000000000", "-9000000000000000000"] {
+            assert!(accepts_json(&toy, &schema, text), "{schema}: {text}");
+        }
+        assert!(!accepts_json(&toy, &schema, "-9223372036854775809"), "{schema}");
+        assert!(!accepts_json(&toy, &schema, "1.5"), "{schema}");
+    }
+}
+
+/// The engine follows every remainder of a `multipleOf`: a large one takes
+/// minutes and gigabytes, and a larger one wraps around and is wrong.
+#[test]
+fn a_multiple_of_more_than_the_engine_can_follow_is_refused_by_name() {
+    let toy = toy();
+    for schema in [
+        json!({"type": "integer", "multipleOf": 16_777_216}),
+        json!({"type": "integer", "multipleOf": u32::MAX}),
+        json!({"type": "number", "multipleOf": 12_345.678_9}),
+        json!({"type": "number", "multipleOf": 3e-9}),
+        // Each is within the limit, both together are not.
+        json!({"type": "object", "properties": {
+            "a": {"type": "integer", "multipleOf": 700_001},
+            "b": {"type": "integer", "multipleOf": 700_003},
+        }}),
+        // One value that must be a multiple of both.
+        json!({"allOf": [{"type": "integer", "multipleOf": 9_973}, {"multipleOf": 9_967}]}),
+        json!({"$ref": "#/$defs/a", "multipleOf": 9_967,
+            "$defs": {"a": {"type": "integer", "multipleOf": 9_973}}}),
+    ] {
+        let message = refusal(&toy, &schema);
+        assert!(message.contains("multipleOf"), "{message}");
+    }
+}
+
+#[test]
+fn a_multiple_the_engine_can_follow_is_held() {
+    let toy = toy();
+    let cents = json!({"type": "number", "multipleOf": 0.01});
+    assert!(accepts_json(&toy, &cents, "12.34") && !accepts_json(&toy, &cents, "12.345"));
+    let nanoseconds = json!({"type": "number", "multipleOf": 1e-8});
+    assert!(accepts_json(&toy, &nanoseconds, "7.12345678"));
+    let pages = json!({"type": "integer", "multipleOf": 4096, "minimum": 0});
+    assert!(accepts_json(&toy, &pages, "12288") && !accepts_json(&toy, &pages, "12289"));
+    let both = json!({"allOf": [{"type": "integer", "multipleOf": 6}, {"multipleOf": 10}]});
+    assert!(accepts_json(&toy, &both, "-30") && !accepts_json(&toy, &both, "20"));
+    // Properties do not meet: their common multiple does not count.
+    let apart = json!({"type": "object", "properties": {
+        "a": {"type": "integer", "multipleOf": 9_973},
+        "b": {"type": "integer", "multipleOf": 9_967},
+    }});
+    assert!(accepts_json(&toy, &apart, r#"{"a":9973,"b":9967}"#));
+}

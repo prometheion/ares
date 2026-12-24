@@ -262,7 +262,9 @@ them, as a server would, and compares the speed of whole answers, prompts and sh
 
 **How long it takes.** All that a first load measures, the forms of the drafters
 ([below](#the-first-load-with-a-drafter)) included, has one limit: 8 minutes beside the load
-itself. One line of the log says what is measured, the limit and how to skip it. Later loads
+itself. The log says so in a block of its own before it begins, with how to skip it, then each step
+with the time gone, and at the end what was chosen. Until then `/health` and the other routes answer
+503 with how far it is ([api.md](api.md#while-the-model-loads)). Later loads
 take the answer; only what it left open is measured again (below).
 
 **What is kept.** The answer holds for a setup: the cards (backend, name and memory), `--vram`,

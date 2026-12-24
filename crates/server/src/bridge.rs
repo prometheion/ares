@@ -82,6 +82,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::error::ApiError;
 use crate::metrics::latency::{Latency, Took};
+use crate::running;
 
 /// What a request produces, minus the failures.
 #[derive(Debug)]
@@ -445,10 +446,11 @@ impl Drop for Run {
     /// sees a `request_started` end (#310). The engine's own end of it goes to a sink nobody
     /// reads.
     fn drop(&mut self) {
+        let id = self.guard.id;
+        running::ended(id);
         if std::mem::replace(&mut self.told.ended, true) {
             return;
         }
-        let id = self.guard.id;
         let (prompt, cached) = self.told.prompt.map_or((0, 0), |p| (p.total, p.cached));
         let ms = self.marks.started.elapsed().as_secs_f64() * 1e3;
         tracing::info!(
@@ -462,6 +464,13 @@ impl Drop for Run {
             "request {id} finished (cancelled) after {}: prompt of {prompt} tokens read, {} generated",
             duration(self.marks.started.elapsed()),
             self.told.generated
+        );
+        running::cut_off(
+            id,
+            &self.model,
+            self.told.prompt,
+            self.told.generated,
+            self.marks.started.elapsed(),
         );
     }
 }
@@ -521,6 +530,7 @@ impl Run {
         });
 
         engine.submit(request, sink).map_err(|e| ApiError::from_engine(&**engine, e))?;
+        running::began(id, &model);
         Ok(Self {
             rx,
             overflow,
@@ -626,7 +636,9 @@ impl Run {
                     .thinking_tokens
                     .fetch_add(u64::from(usage.reasoning_tokens.unwrap_or(0)), Ordering::Relaxed);
                 self.told.ended = true;
+                running::ended(self.guard.id);
                 tell_end(self.guard.id, finish, &usage, &timings);
+                running::done(self.guard.id, &self.model, finish, &usage, &timings);
                 tracing::debug!(
                     id = %self.guard.id,
                     model = %self.model,
@@ -647,6 +659,7 @@ impl Run {
                 );
                 if let Some(text) = self.text.take() {
                     tracing::info!(id = %self.guard.id, reply = %text, "the reply");
+                    running::text(self.guard.id, "reply", &text);
                 }
                 let stopped_by = match finish {
                     FinishReason::StopString(index) => Some(index as usize),
@@ -746,6 +759,7 @@ impl Run {
     fn tell_progress(&mut self, progress: &Progress) {
         self.told.prompt = Some(*progress);
         let id = self.guard.id;
+        running::reads(id, progress);
         if !std::mem::replace(&mut self.told.started, true) {
             let waited = self.marks.started.elapsed().saturating_sub(progress.elapsed);
             tracing::info!(
@@ -798,6 +812,7 @@ impl Run {
     /// writes it ([`Told::speed`] says when).
     fn tell_speed(&mut self, tokens: u32) {
         self.told.generated = tokens;
+        running::writes(self.guard.id, tokens);
         if let Some((tg, recent)) = self.told.speed(self.marks.started.elapsed(), tokens) {
             tracing::info!(
                 "request {} n_gen = {tokens:6}, tg = {tg:6.2} t/s, tg_3s = {recent:6.2} t/s",
@@ -1037,6 +1052,7 @@ impl DecisionRun {
                     elapsed_ms = self.started.elapsed().as_millis() as u64,
                     "decision finished"
                 );
+                running::decided(self.guard.id, &self.model, &result, self.started.elapsed());
                 Ok(result)
             }
             DecisionOutcome::Cancelled => Err(ApiError::cancelled()),

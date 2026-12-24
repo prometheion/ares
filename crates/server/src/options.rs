@@ -1138,12 +1138,17 @@ pub const OPTIONS: &[Opt] = &[
     Opt::server(
         "--log-format",
         "<text|json>",
-        "text: a line for people\n\
-         json: one JSON object for every line, for collectors\n\
+        "text: lines for people\n\
+         json: the full log, one JSON object a line, for collectors\n\
          [default: text]",
     )
     .heading("The log."),
-    Opt::server("--log-file", "<FILE>", "Append the log to this file [default: standard error]"),
+    Opt::server(
+        "--log-file",
+        "<FILE>",
+        "Append the full log to this file, with every detail, for a report of a problem; standard \
+         error keeps the short form [default: none]",
+    ),
     Opt::server(
         "--log-text",
         "",

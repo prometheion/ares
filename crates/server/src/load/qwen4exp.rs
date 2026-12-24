@@ -2253,6 +2253,7 @@ fn log_estimate(device: u32, plan: &DevicePlan, kv_per_1000: u64, room: u64) {
 
 /// The plan's line of the formats of K and V and of the drafters.
 fn log_drafting(asked: &Asked, draft: Option<&Held>) {
+    super::log_formats(asked.kv);
     let window = asked.window;
     let on = match draft {
         Some(h) => format!("on {}, a device of its own", h.name()),
@@ -2333,6 +2334,16 @@ fn log_steps_taken<B: MixtureGpu>(
 /// `parallel` sequences: `state_bytes` is the state of all of them, as a dense model's line
 /// has it (a mixture's state is all recurrent).
 fn log_device_loaded(device: u32, report: &PartReport, parallel: u32, taken: u64, free: u64) {
+    crate::progress::fact(
+        &format!("Device {device}"),
+        format_args!(
+            "holds weights {}, experts {}; {} taken, {} free",
+            Bytes(report.weights),
+            Bytes(report.slots),
+            Bytes(taken),
+            Bytes(free)
+        ),
+    );
     tracing::info!(
         event = "device_loaded",
         device,
@@ -2431,7 +2442,20 @@ fn log_taken<B: MixtureGpu>(
             Bytes(ram_bytes),
             100.0 * ram_slots as f64 / all as f64,
         );
-        log_on_the_drive(all.saturating_sub(vram + ram_slots), ram_slots, ram_bytes, asked_ram);
+        let outside = all.saturating_sub(vram + ram_slots);
+        crate::progress::fact(
+            "Experts",
+            format_args!(
+                "{all} in the file: {vram} fit in VRAM, {ram_slots} in RAM ({}){}",
+                Bytes(ram_bytes),
+                match outside {
+                    0 if vram + ram_slots > all => ", some of them in both".to_owned(),
+                    0 => String::new(),
+                    more => format!(", {more} are read from the drive when they are needed"),
+                }
+            ),
+        );
+        log_on_the_drive(outside, ram_slots, ram_bytes, asked_ram);
     }
     watch_reads(Arc::downgrade(model));
     if let Some(report) = model.mtp_report() {

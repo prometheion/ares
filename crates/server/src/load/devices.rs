@@ -1283,6 +1283,16 @@ fn multiprocessors_line(device: &Opened, count: u32) -> String {
 
 pub(crate) fn describe(held: &Held) {
     let info = held.device.info();
+    crate::progress::fact(
+        &format!("Device {}", info.ordinal),
+        format_args!(
+            "{} on {}, {} of {} free",
+            info.name,
+            held.device.backend(),
+            Bytes(held.free),
+            Bytes(info.total_memory)
+        ),
+    );
     if held.device.cuda().is_none() {
         tracing::info!(
             "device {}: {} on {}, {} of {} free{}, {}, PCI {}{}; {}: a plan may take {}",

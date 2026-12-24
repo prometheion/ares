@@ -1499,6 +1499,7 @@ fn log_split(held: &[Held], split: SplitKind, why_split: &str, spread: &Spread, 
 
 /// The plan's line of the formats of K and V and the drafters.
 fn log_drafting(options: &LoadOptions, asked: &Asked, held: &[Held], placement: &Placement) {
+    super::log_formats(asked.kv);
     tracing::info!(
         event = "load_formats",
         k_format = plan::format_name(asked.kv.0),
@@ -1577,6 +1578,16 @@ fn log_taken<A: DenseArchitecture>(
             + draft;
         let (taken, free) = h.taken()?;
         crate::progress::took(h.device.ordinal(), taken);
+        crate::progress::fact(
+            &format!("Device {}", h.device.ordinal()),
+            format_args!(
+                "holds weights {}, K and V {}; {} taken, {} free",
+                Bytes(report.weight_bytes),
+                Bytes(kv_bytes),
+                Bytes(taken),
+                Bytes(free)
+            ),
+        );
         tracing::info!(
             event = "device_loaded",
             device = h.device.ordinal(),

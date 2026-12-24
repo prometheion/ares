@@ -363,6 +363,7 @@ impl Budget {
                 },
             ),
         };
+        crate::progress::fact("RAM", format_args!("at most {} for the engine", Bytes(self.ram)));
         tracing::info!(
             event = "load_ram",
             ram_bytes = self.ram,

@@ -77,6 +77,7 @@ pub use vram::set_vram_cap;
 
 use crate::models::{LoadFailure, Loader, Site, Unit};
 use crate::plan::LoadOptions;
+use crate::progress::fact;
 
 /// Memory of every device that the engine leaves unreserved: for what the
 /// driver takes besides the engine's own buffers (its context, the kernels'
@@ -580,7 +581,10 @@ impl Loader for DeviceLoader {
             drafters::load(&options, mode, site.beside, &self.stop, rooms, &mut one)
         });
         match loaded {
-            Ok(loaded) => Ok(Box::new(loaded)),
+            Ok(loaded) => {
+                log_end(&loaded, &self.stop);
+                Ok(Box::new(loaded))
+            }
             // A kernel of the load (a measurement, the experts' upload) left an
             // error the driver keeps for the whole process: no load can
             // succeed here again (#236).
@@ -810,6 +814,7 @@ fn load_until(
         "opened the model file"
     );
     let architecture = architecture.ok_or(LoadError::NoArchitecture)?;
+    log_model(&gguf, options, &architecture);
     check_ngram_table(&gguf, options, &architecture)?;
     // Planned against what the loaded models hold: their tiers of experts make room first.
     let _holds = make_room_beside(options);
@@ -821,6 +826,39 @@ fn load_until(
         .find(|model| model.name == architecture)
         .ok_or(LoadError::Architecture(architecture))?;
     (model.load)(gguf, options, site, stop, begun)
+}
+
+/// The end of the load of `loaded` for people: what drafts, and whether a `stop` came meanwhile.
+fn log_end(loaded: &Loaded, stop: &AtomicBool) {
+    let active = &loaded.drafting.active;
+    let none = "none: every token is computed one by one".to_owned();
+    fact("Drafter", if active.is_empty() { none } else { active.join(" and ") });
+    if stop.load(Ordering::Acquire) {
+        crate::progress::stopped();
+    }
+}
+
+/// The model's line for people: its file, its size and what it is.
+fn log_model(gguf: &Gguf, options: &LoadOptions, architecture: &str) {
+    let number = |key: &str| gguf.u64(&format!("{architecture}.{key}"));
+    let experts = number("expert_count").filter(|count| *count > 0);
+    let kind = experts.map_or("all of it on the GPU".to_owned(), |count| {
+        format!(
+            "mixture of {count} experts a layer, {} used",
+            number("expert_used_count").unwrap_or(0)
+        )
+    });
+    let name = options.model.file_stem().unwrap_or_default().to_string_lossy();
+    let name = crate::say::name(&name);
+    let trained = number("context_length")
+        .map_or(String::new(), |trained| format!(", trained for a context of {trained} tokens"));
+    fact("Model", format_args!("{name}, {}, {kind}{trained}", Bytes(gguf.file_size())));
+}
+
+/// Whether the log's `target` is that of one load, not of the choice among several
+/// ([`drafters`]).
+pub(crate) fn of_one_load(target: &str) -> bool {
+    target.starts_with(module_path!()) && !target.starts_with(concat!(module_path!(), "::drafters"))
 }
 
 /// Loads a `qwen35` model on the dense pipeline.
@@ -994,6 +1032,13 @@ fn log_context(
     parallel: u32,
 ) {
     let longest = options.max_request_context.map_or(longest, |most| longest.min(most));
+    let s = if parallel == 1 { "" } else { "s" };
+    fact(
+        "Context",
+        format_args!(
+            "{context} tokens for {parallel} request{s} at once, at most {longest} for one"
+        ),
+    );
     tracing::info!(
         event = "load_context",
         context_tokens = context,
@@ -1095,6 +1140,15 @@ fn log_rope(
              {trained} tokens the model was trained for (--max-request-context raises that, \
              with YaRN)"
         );
+    }
+}
+
+/// The line for people of the formats of K and V.
+fn log_formats((k, v): (ares_cuda::CacheFormat, ares_cuda::CacheFormat)) {
+    let (k, v) = (crate::plan::format_name(k), crate::plan::format_name(v));
+    match k == v {
+        true => fact("K and V", format_args!("in {k}")),
+        false => fact("K and V", format_args!("K in {k}, V in {v}")),
     }
 }
 

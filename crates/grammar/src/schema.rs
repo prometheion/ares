@@ -2,7 +2,7 @@
 
 use ares_api::Json;
 
-use crate::Error;
+use crate::{Error, numbers};
 
 /// The schema the engine compiles for the schema in `text`.
 ///
@@ -19,10 +19,12 @@ pub(crate) fn prepare(text: &str) -> Result<serde_json::Value, Error> {
     Ok(serde_json::to_value(with_options(schema)?).expect("a JSON value is JSON"))
 }
 
-/// `schema` with the options every schema of a request is compiled with.
+/// `schema` with the options every schema of a request is compiled with, and
+/// with numbers the engine can hold.
 pub(crate) fn with_options(mut schema: Json) -> Result<Json, Error> {
     match &schema {
         Json::Object(_) => {
+            numbers::screen(&mut schema)?;
             if schema.get("x-guidance").is_none() {
                 let options = Json::object([
                     ("lenient", Json::Bool(true)),

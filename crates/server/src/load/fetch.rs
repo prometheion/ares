@@ -15,7 +15,9 @@ use ares_hub::{Dir, FetchError, File, Hub, Named, Progress, Quant, Source, Table
 use super::{LoadError, drafters, refuse};
 use crate::names;
 use crate::plan::LoadOptions;
+use crate::progress::doing;
 use crate::recommend::{self, Machine};
+use crate::say;
 
 /// How often the log says how far a download is.
 const EVERY: Duration = Duration::from_secs(10);
@@ -167,6 +169,28 @@ pub(crate) fn get<F: std::borrow::Borrow<File>>(
 /// A step of a download in the log.
 fn log(progress: Progress<'_>) {
     let name = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    match &progress {
+        Progress::Checking { path, .. } => doing(format!("checking the file {}", name(path))),
+        Progress::Begins { path, bytes, .. } => {
+            doing(format!("downloading {}", name(path)));
+            say!("Download  {}, {}", name(path), Bytes(*bytes));
+        }
+        Progress::Goes { path, bytes, have, fetched, time } => {
+            let rate = *fetched as f64 / time.as_secs_f64().max(1e-3);
+            say!(
+                "Download  {}: {:.0} % of {}, {}/s, {} left",
+                name(path),
+                100.0 * *have as f64 / *bytes as f64,
+                Bytes(*bytes),
+                Bytes(rate as u64),
+                minutes(((bytes - have) as f64 / rate.max(1.0)) as u64)
+            );
+        }
+        Progress::Done { path, time, .. } => {
+            say!("Download  {} is there after {}", name(path), minutes(time.as_secs()));
+        }
+        _ => {}
+    }
     match progress {
         Progress::Checking { path, bytes } => tracing::info!(
             "{} is there without a mark that it was checked: its {} are read once for their sha256",

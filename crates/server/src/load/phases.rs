@@ -85,6 +85,17 @@ impl Phase {
             Phase::Log => "what each device took",
         }
     }
+
+    /// What whoever waits for the load reads of it; `None`: the phase takes no time.
+    fn waited_for(self) -> Option<&'static str> {
+        match self {
+            Phase::Plan | Phase::Devices => Some("looking at the model and the devices"),
+            Phase::Start => Some("reading the weights"),
+            Phase::WarmUp => Some("filling the memory with the experts used most"),
+            Phase::Prices => Some("measuring how long a step takes"),
+            Phase::Budget | Phase::Log => None,
+        }
+    }
 }
 
 /// The phase a load is in, and since when: a line as a phase begins, and one as it ends with
@@ -92,6 +103,9 @@ impl Phase {
 #[derive(Default)]
 struct Phases {
     current: Option<(Phase, Instant)>,
+    /// The driver compiles the kernels when they are first used, and keeps them for later starts
+    /// (Vulkan).
+    compiles: bool,
 }
 
 impl Phases {
@@ -100,6 +114,13 @@ impl Phases {
         self.end();
         if let Some(shown) = phase.shown() {
             crate::progress::phase(shown);
+        }
+        match phase.waited_for() {
+            Some(what) if phase == Phase::Start && self.compiles => crate::progress::doing(
+                format!("{what}, and the driver compiles the kernels, which takes long only once"),
+            ),
+            Some(what) => crate::progress::doing(what),
+            None => {}
         }
         tracing::info!(
             event = "load_phase",
@@ -223,6 +244,7 @@ pub(super) fn run<P: Pipeline>(
             serve(pipeline.place(plan, held, devices)?, phases, options, site, begun)
         }
         Devices::Vulkan(devices) => {
+            phases.compiles = true;
             serve(pipeline.place(plan, held, devices)?, phases, options, site, begun)
         }
     }

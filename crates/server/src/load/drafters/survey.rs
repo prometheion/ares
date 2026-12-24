@@ -30,8 +30,8 @@ use ares_model::drafters::Kind;
 
 use super::away::Device;
 use super::{Blame, Choice};
-use crate::load::LoadError;
 use crate::load::acceptance::{Against, Asked, COUNT_LIMIT, Measured, Speed, Time, Within};
+use crate::load::{LoadError, join};
 use crate::plan::Backend;
 use crate::recommend::USEFUL_CONTEXT;
 
@@ -65,6 +65,13 @@ const CLEARLY: f64 = 0.10;
 
 /// A gain below this is none: two lineups that are closer are as fast, and the cheaper one is kept.
 const WORTH: f64 = 0.03;
+
+/// What another load takes where nothing is known of it yet, for what a first start says of its
+/// time.
+const LOAD_LONG: Duration = Duration::from_secs(30);
+
+/// The decision of what drafts, beside those of the forms, which have the drafters' names.
+pub(super) const WHAT: &str = "what drafts";
 
 /// The measurements of one lineup at the most.
 const ROUNDS: usize = 3;
@@ -128,6 +135,20 @@ impl Lineup {
             (false, Some(Place::Head)) => 2,
             (false, Some(Place::Own(_))) => 3,
             (true, Some(_)) => 4,
+        }
+    }
+
+    /// How the model answers with it, for people.
+    pub fn words(self) -> String {
+        let with = match (self.mtp, self.dflash) {
+            (false, None) => return "without a drafter".to_owned(),
+            (true, None) => "with the MTP drafter",
+            (false, Some(_)) => "with the DFlash drafter",
+            (true, Some(_)) => "with the MTP and the DFlash drafter",
+        };
+        match self.own() {
+            Some((backend, ordinal)) => format!("{with} on {}", backend.device_name(ordinal)),
+            None => with.to_owned(),
         }
     }
 
@@ -221,6 +242,32 @@ impl Asks {
     /// Whether there is anything to measure.
     pub fn measures(&self) -> bool {
         self.lineups.len() > 1 || !self.open.is_empty()
+    }
+
+    /// The forms that are counted at the most, one after the other.
+    fn forms(&self) -> u32 {
+        self.open.iter().map(|(_, forms)| forms.len() as u32).max().unwrap_or(0)
+    }
+
+    /// The steps of the survey at the most, each a load and a measurement.
+    pub fn steps(&self) -> u32 {
+        let compared = if self.lineups.len() > 1 { self.lineups.len() * ROUNDS } else { 0 };
+        self.forms() + compared as u32
+    }
+
+    /// What it is to decide: a form for each drafter that has none, and what drafts ([`WHAT`]).
+    pub fn decisions(&self) -> Vec<&'static str> {
+        let forms = self.open.iter().map(|(kind, _)| kind.name());
+        forms.chain((self.lineups.len() > 1).then_some(WHAT)).collect()
+    }
+
+    /// The time it takes at the most beside the load itself.
+    pub fn most(&self) -> Duration {
+        match self.lineups.len() > 1 {
+            true => LIMIT,
+            // Of the forms alone: the counts, and the loads between them.
+            false => LIMIT.min(self.forms() * (COUNT_LIMIT * self.open.len() as u32 + LOAD_LONG)),
+        }
     }
 }
 
@@ -442,6 +489,9 @@ pub(super) fn survey<B: Bench>(asks: &Asks, bench: &mut B) -> Result<Found, Fail
     }
     // A stop leaves the model as it is loaded: nothing is loaded any more.
     if !(survey.stopped && survey.loaded.is_some()) {
+        if asks.measures() && survey.loaded.is_none_or(|(of, ..)| of != lineup) {
+            crate::progress::last_step();
+        }
         survey.fit_any(lineup)?;
     }
     if let Some(verdict) = verdict.as_ref().filter(|_| !measured) {
@@ -596,6 +646,8 @@ impl<B: Bench> Survey<'_, B> {
 
     /// Chooses the forms of the drafters `kinds` of `lineup`; whether it loads at all.
     fn choose_together(&mut self, lineup: Lineup, kinds: &[Kind]) -> Result<bool, Failed> {
+        let words = lineup.words();
+        crate::progress::step(&format!("writes {words} and counts the guesses that are right"));
         match self.fit(lineup) {
             Ok(()) => {}
             Err(Failed::NoForm(_, error, blame)) if self.asks.lineups.len() > 1 => {
@@ -690,6 +742,8 @@ impl<B: Bench> Survey<'_, B> {
             for drafter in &open {
                 forms.set(drafter.kind, drafter.candidates[drafter.at]);
             }
+            let smaller = join(open.iter().map(|o| o.candidates[o.at].title()), " and ");
+            crate::progress::step(&format!("the same with a smaller copy of it ({smaller})"));
             match self.load(lineup, forms) {
                 Ok(()) => {}
                 Err(LoadError::NoRoom(why)) if !self.asks.yields => {
@@ -796,6 +850,8 @@ impl<B: Bench> Survey<'_, B> {
                 Some(first) => self.later_share(there, first.took),
             };
             let Some(time) = time else { break };
+            let more = if self.runs[at].looks > 0 { " once more" } else { "" };
+            crate::progress::step(&format!("times answers {}{more}", lineup.words()));
             if !there {
                 match self.fit(lineup) {
                     Ok(()) => {}
@@ -832,6 +888,7 @@ impl<B: Bench> Survey<'_, B> {
                         "drafters {lineup}: {speed}, with a context of {context} tokens, measured \
                          in {took:.0} s"
                     );
+                    crate::progress::came_out(&speed.words());
                     // Measured before what it lost to, it was measured on a colder machine.
                     let early = self.best().is_some_and(|best| self.earlier(at, best));
                     let place = 1 + self.runs.iter().flat_map(|r| &r.at).max().map_or(0, |at| *at);

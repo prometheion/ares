@@ -517,6 +517,44 @@ fn host_model(dir: &str) -> PathBuf {
     path
 }
 
+/// The log as people get it: a start of a few short lines that ends with the address, one line for
+/// a request, no fields, no module paths and no ids; and the full log in the file beside it.
+#[test]
+fn the_terminal_has_the_short_log_and_the_file_the_full_one() {
+    let file = scratch("short-log").join("ares.log");
+    let _ = std::fs::remove_file(&file);
+    let model = host_model("short-log-model");
+    let mut command = common::process::ares();
+    command.env_remove("RUST_LOG");
+    command.args(["--port", "0", "--model", model.to_str().unwrap()]);
+    command.args(["--log-file", file.to_str().unwrap()]);
+    let mut server = Server::spawn(command, LIMIT);
+    let ready = server.wait_for_log("listening on http://");
+    let address = ready.split("http://").nth(1).unwrap().trim().to_owned();
+    server.at(address);
+    let body = json!({"model": "host", "prompt": "hello", "max_tokens": 4});
+    assert_eq!(server.post("/v1/completions", &body).status, 200);
+    server.wait_for_log("#1    done      read ");
+    let short = server.stop();
+
+    assert!(short[0].ends_with(ares_server::BUILD_INFO), "{short:#?}");
+    assert!(ready[10..].starts_with("Ready     after "), "{ready}");
+    let start = short.iter().position(|line| *line == ready).unwrap();
+    assert!(start < 20, "{short:#?}");
+    for line in &short {
+        assert_eq!(line.as_bytes()[2], b':', "the local time: {line}");
+        assert!(!line.contains("ares_server") && !line.contains(" INFO "), "{line}");
+        assert!(!line.contains("event=") && !line.contains("request 1"), "{line}");
+    }
+    let done = short.iter().filter(|line| line.contains("#1 ")).count();
+    assert_eq!(done, 1, "one line a request: {short:#?}");
+    let full = std::fs::read_to_string(&file).unwrap();
+    for line in ["ares_server::load: opened the model file", " prompt eval time = ", "listening"] {
+        assert!(full.contains(line), "{line}: {full}");
+    }
+    assert!(!full.contains("Ready     after") && full.trim_end().ends_with("stopped"), "{full}");
+}
+
 #[test]
 fn a_step_that_does_not_come_back_restarts_the_server_in_place_on_its_port() {
     let dir = scratch("restart");
