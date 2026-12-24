@@ -26,7 +26,7 @@ the release's notes.
 - Models and drafters by name, and `ares setup` (#151)
 - One RAM limit for all page-locked memory, and a VRAM cap (#103, #217, #239)
 - A self-check for hardware reports (#118)
-- A log for people: a short start, one line a request, and a first start that says what it does and how far it is; the full log goes to `--log-file` (#0)
+- A log for people: a short start, one line a request, and a first start that says what it does and how far it is; the full log goes to `--log-file` (#531)
 - The JSON log has a request's experts, and `/v1/models` the phase of a load (#470, #473)
 - The JSON log has a load's context, formats, RAM, estimate and a mixture's devices as fields (#466)
 - YaRN for a request longer than the model was trained for, where `--max-request-context` allows one (#475)
