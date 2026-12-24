@@ -80,6 +80,7 @@ use ares_gpu::DeepSeek41Kernels as _;
 use ares_gpu::ExpertKernels as _;
 use ares_gpu::Kernels as _;
 
+mod prefetch;
 mod verify;
 
 /// `ARES_DS4_EXACT=1` makes every dense and expert product use the reference's
@@ -548,6 +549,7 @@ pub struct Part<B: MixtureGpu> {
     draft_probs: Vec<f32>,
     draft_count: u32,
     draft_ms: f64,
+    prefetch: Option<prefetch::Prefetch<B>>,
     breakdown: Option<Breakdown<B>>,
 }
 
@@ -633,6 +635,7 @@ fn runtime_buffers_of(
         + verify_bytes
         + selection.device_bytes
         + 2 * rope_frequency_bytes(config)
+        + prefetch::device_bytes(config)
 }
 
 /// Device bytes the part reserves besides the dense weights, the state pages
@@ -690,6 +693,11 @@ pub fn runtime_buffers_bytes_with_logits(
 /// Pinned host bytes the batched verification path keeps for `max_rows` rows.
 pub(super) fn verify_pinned_bytes(config: &Config, max_rows: u32) -> u64 {
     verify::pinned_bytes(config, max_rows)
+}
+
+/// Pinned host bytes of the opt-in predicted expert read-ahead.
+pub(super) fn prefetch_pinned_bytes(config: &Config) -> u64 {
+    prefetch::pinned_bytes(config)
 }
 
 impl<B: MixtureGpu> std::fmt::Debug for Part<B> {
@@ -1145,6 +1153,7 @@ impl<B: MixtureGpu> Part<B> {
         };
         let batch_events =
             (0..BATCH_TABLES).map(|_| B::Event::new(device)).collect::<Result<Vec<_>, _>>()?;
+        let prefetch = prefetch::Prefetch::<B>::open(device, config)?;
         let cache = EngramCache {
             budget: placement.row_cache,
             limit: placement.row_cache_requested,
@@ -1269,6 +1278,7 @@ impl<B: MixtureGpu> Part<B> {
             draft_probs: Vec::new(),
             draft_count: 0,
             draft_ms: 0.0,
+            prefetch,
             breakdown,
         })
     }
@@ -2248,6 +2258,22 @@ impl<B: MixtureGpu> Part<B> {
             && self.layout.layers.iter().all(|layer| layer.expert_shape.check_rows().is_ok())
             && self.prefill_work_is_suffix(&metas);
         self.begin_expert_batch(step.stream)?;
+        let prefetch_observe = self.prefetch.is_some()
+            && !batch
+            && rows == 1
+            && self.prune.is_none()
+            && self.route_prior == 0.0
+            && metas
+                .first()
+                .is_some_and(|meta| meta.wanted.is_some() && !meta.replay && !meta.skip);
+        if let Some(prefetch) = self.prefetch.as_mut() {
+            prefetch.begin_step(prefetch_observe);
+        }
+        let prefetch_depth =
+            if prefetch_observe { self.store.ahead_depth(1, prefetch::MAX_AHEAD) } else { 0 };
+        if let Some(prefetch) = self.prefetch.as_mut() {
+            prefetch.set_depth(prefetch_depth);
+        }
         let mut result: Result<(), ModelError> = Ok(());
         if batch {
             if let Err(error) = self.enqueue_prefill_chunk(step, &metas) {
@@ -2598,6 +2624,9 @@ impl<B: MixtureGpu> Part<B> {
             };
             if work == LayerWork::Skip {
                 break;
+            }
+            if work == LayerWork::Full {
+                self.take_prefetch(layer)?;
             }
             if layer > 0 {
                 bd_start(&mut self.breakdown, step, DENSE)?;
@@ -4261,6 +4290,87 @@ impl<B: MixtureGpu> Part<B> {
         Ok(())
     }
 
+    /// Hands the pending prediction of the previous layer to the store's
+    /// read-ahead and lets the store start its reads before this layer's
+    /// router runs.
+    fn take_prefetch(&mut self, layer: usize) -> Result<(), ModelError> {
+        let top_k = self.config.experts.used;
+        let observe = self.prefetch.as_ref().is_some_and(prefetch::Prefetch::observe_step);
+        let previous: Vec<u32> = if observe {
+            self.prefetch.as_ref().map(|p| p.previous(layer).to_vec()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let predictions = match self.prefetch.as_mut() {
+            Some(prefetch) => prefetch.take(layer, &self.router_bias_host, top_k),
+            None => return Ok(()),
+        };
+        let mut current = Vec::new();
+        let mut later = Vec::new();
+        for (target, distance, experts) in predictions {
+            if target == layer {
+                current = experts;
+            } else {
+                later.push((target, distance, experts));
+            }
+        }
+        for expert in previous {
+            if !current.contains(&expert) {
+                current.push(expert);
+            }
+        }
+        if current.is_empty() && later.is_empty() {
+            return Ok(());
+        }
+        if !current.is_empty() {
+            self.store.ahead(layer, &current, 1, 1);
+        }
+        for (target, distance, experts) in later {
+            self.store.ahead(target, &experts, distance, 1);
+        }
+        self.store.poll().map_err(store_error)?;
+        Ok(())
+    }
+
+    /// Enqueues the prediction of the next layers' routers after `layer`'s
+    /// router has run, when `ARES_DS4_PREFETCH=1` enabled it for this step.
+    fn enqueue_prefetch(
+        &mut self,
+        step: &StepContext<'_, B>,
+        layer: usize,
+        shape: &ExpertShape,
+        act: DevicePtr,
+    ) {
+        let depth = self.prefetch.as_ref().map_or(0, prefetch::Prefetch::depth);
+        if depth == 0 || self.prune.is_some() || self.route_prior > 0.0 {
+            return;
+        }
+        let targets = prefetch::targets(&self.config, &self.layout, layer, depth, shape);
+        if targets.is_empty() {
+            return;
+        }
+        let routers: Vec<(usize, DevicePtr)> = targets
+            .into_iter()
+            .map(|target| {
+                let router = self.layout.layers[target].router;
+                (target, self.mat(&router))
+            })
+            .collect();
+        let Some(prefetch) = self.prefetch.as_mut() else { return };
+        // SAFETY: `act` is the prepared activation row the router of this
+        // layer read, and every `router` is the F32 dense matrix of its next
+        // layer; both stay unchanged until the prediction's copy has run on
+        // the stream, and `Prefetch` owns the logits buffer it writes.
+        let enqueued =
+            unsafe { prefetch.enqueue(step.stream, &self.experts, shape, layer, &routers, act) };
+        if let Err(error) = enqueued {
+            tracing::debug!(
+                target: "ares_ds4_prefetch",
+                "DeepSeek-V4.1 prefetch skipped: {error}"
+            );
+        }
+    }
+
     fn moe(
         &mut self,
         step: &StepContext<'_, B>,
@@ -4415,6 +4525,10 @@ impl<B: MixtureGpu> Part<B> {
                 .collect();
             (ids, weights, scores, biased)
         };
+        self.enqueue_prefetch(step, layer, &shape, act);
+        if let Some(prefetch) = self.prefetch.as_mut() {
+            prefetch.remember(layer, &ids);
+        }
         let act_host =
             if cpu_serves { self.cpu_act_stage[..cpu_act_len].to_vec() } else { Vec::new() };
         self.usage.record_routes(layer, &ids, &weights);
