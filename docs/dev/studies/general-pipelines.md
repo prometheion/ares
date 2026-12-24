@@ -417,9 +417,13 @@ self-check knows its models by the hub's digests (`Named::is_of`), not by counti
 changes what it finds: a finetune that trained its norms is no longer taken for the model
 (`crates/hub/src/table.rs:246-248`), and a drafter's file still has to be known by its `Block`.
 
-**Names of tensors.** llama.cpp gives one role one name in every architecture (`attn_q`,
+**Names of tensors.** llama.cpp gives most roles one name in every architecture (`attn_q`,
 `ffn_gate_exps`, `attn_sinks`). So one reader can fill `Tensors` from the shape, and an architecture
-lists only its exceptions. Ares has three readers today: `qwen35/weights.rs` (394 lines),
+lists its exceptions. There are some. The experts' latent projection is `ffn_latent_down` in
+NemoChonk and `ffn_routed_down` in Hy4. The vector that is both K and V comes from `attn_kv` in
+DeepSeek and from `attn_kv_a_mqa` in GLM and Hy4. And GPT-OSS's `post_attention_norm` is the norm in
+front of its experts and not one behind its attention (`openai-moe.cpp:113-117`): read by its name
+it would be applied in the wrong place. Ares has three readers today: `qwen35/weights.rs` (394 lines),
 `qwen4exp/weights.rs` (1 085, with its MTP forms) and `muse_glimmer/weights.rs` (149). Whether the
 older two fold into one reader without special cases was not tried.
 
