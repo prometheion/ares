@@ -63,8 +63,8 @@ fn texts() -> Vec<Text> {
 }
 
 /// How far the rows are from llama.cpp's, by its three largest logits of each.
-#[derive(Default)]
 struct Distance {
+    bounds: Bounds,
     rows: usize,
     same: usize,
     sum: f64,
@@ -74,6 +74,10 @@ struct Distance {
 }
 
 impl Distance {
+    fn within(bounds: Bounds) -> Self {
+        Self { bounds, rows: 0, same: 0, sum: 0.0, largest: 0.0, wrong: Vec::new() }
+    }
+
     /// Adds a row. Another pick is only right where llama.cpp's two largest logits are nearer to
     /// each other than the two implementations may be.
     fn add(&mut self, what: &str, logits: &[f32], theirs: &[(u32, f32)]) {
@@ -84,11 +88,11 @@ impl Distance {
         self.largest = self.largest.max(row);
         let own = argmax(logits);
         self.same += usize::from(own == theirs[0].0);
-        let clear = theirs[0].1 - theirs[1].1 > TOLERANCE;
-        if row > TOLERANCE || (own != theirs[0].0 && clear) {
+        let clear = theirs[0].1 - theirs[1].1 > self.bounds.logit;
+        if row > self.bounds.logit || (own != theirs[0].0 && clear) {
             self.wrong.push(format!("{what}: {own}, {row} from {theirs:?}"));
         }
-        if row > 0.5 {
+        if row > self.bounds.logit / 2.0 {
             eprintln!("  {what}: {row:.3} from {theirs:?}");
         }
     }
@@ -101,19 +105,37 @@ impl Distance {
             self.same, self.rows, self.largest
         );
         wrong.append(&mut self.wrong);
-        if mean > MEAN {
+        if mean > self.bounds.mean {
             wrong.push(format!("{what}: {mean} on average"));
+        }
+        if self.same + OTHER_PICKS < self.rows {
+            wrong.push(format!("{what}: {} of {} picks", self.same, self.rows));
         }
     }
 }
 
 /// How far a logit may be from llama.cpp's, and how far the logits of a text may be on average.
 /// llama.cpp rounds the input of every quantized matrix to 8 bits, and the reference does not:
-/// that alone moves a logit by 0.06 to 0.2 on average and one of 380 by 1.8 (measured
-/// 2026-12-24). Layer by layer, on the same input and with the same rounding, the two are 1e-7
-/// apart (`tools/q4capture/README.md`, section 7), which is the check to repeat when this fails.
-const TOLERANCE: f32 = 2.5;
-const MEAN: f64 = 0.3;
+/// that alone moves the logits (measured 2026-12-24). Layer by layer, on the same input and with
+/// the same rounding, the two are 1e-7 apart (`tools/q4capture/README.md`, section 7), which is
+/// the check to repeat when this fails.
+#[derive(Clone, Copy)]
+struct Bounds {
+    logit: f32,
+    mean: f64,
+}
+
+/// The model's own rows: 0.060 to 0.070 on average, 0.37 at most. The reference gives the same
+/// bits in every run, so the bounds can be near: with an epsilon of 1e-6 instead of 1e-5 in the
+/// reads of the streams two of the three texts are 0.094 and 0.106 away on average.
+const MODEL: Bounds = Bounds { logit: 0.6, mean: 0.09 };
+
+/// The rows of the MTP block: 0.13 to 0.21 on average, and one logit of 198 is 1.8 away.
+const BLOCK: Bounds = Bounds { logit: 2.5, mean: 0.3 };
+
+/// How many rows of a text may have another largest logit than llama.cpp's (measured: one row
+/// of the German text and one of its MTP block, none of the others).
+const OTHER_PICKS: usize = 1;
 
 #[test]
 fn the_first_tokens_of_mistral_5_nano_are_llama_cpp_s() {
@@ -154,7 +176,7 @@ fn the_first_tokens_of_mistral_5_nano_are_llama_cpp_s() {
         let (n, wide) = (text.tokens.len(), config.n_embd);
         // The first half in one window, the rest token by token.
         let mut state = SequenceState::new(&config);
-        let mut near = Distance::default();
+        let mut near = Distance::within(MODEL);
         let mut mix = Vec::new();
         let steps = std::iter::once(0..n / 2).chain((n / 2..n).map(|row| row..row + 1));
         for rows in steps {
@@ -169,7 +191,7 @@ fn the_first_tokens_of_mistral_5_nano_are_llama_cpp_s() {
         near.finish(&text.name, &mut wrong);
 
         let Some(head) = &head else { continue };
-        let mut near = Distance::default();
+        let mut near = Distance::within(BLOCK);
         let mut state = MtpState::new();
         let (before, last) = mix.split_at((n - 1) * wide);
         let follow = reference
