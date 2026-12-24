@@ -37,14 +37,25 @@ fn find(bytes: &[u8], what: &[u8]) -> usize {
     bytes.windows(what.len()).position(|w| w == what).expect("the file has it")
 }
 
-/// The file with the value of the key `nemochonk.<key>` overwritten: `value` is as long as
-/// the value was.
-fn with_value(mut bytes: Vec<u8>, key: &str, value: &[u8]) -> Vec<u8> {
+/// The file with the bytes from `skip` on of the value of the key `nemochonk.<key>`
+/// overwritten.
+fn with_bytes(mut bytes: Vec<u8>, key: &str, skip: usize, value: &[u8]) -> Vec<u8> {
     let key = format!("nemochonk.{key}");
     // The name, four bytes of type, the value.
-    let at = find(&bytes, key.as_bytes()) + key.len() + 4;
+    let at = find(&bytes, key.as_bytes()) + key.len() + 4 + skip;
     bytes[at..at + value.len()].copy_from_slice(value);
     bytes
+}
+
+/// The file with the value of a key overwritten: `value` is as long as the value was.
+fn with_value(bytes: Vec<u8>, key: &str, value: &[u8]) -> Vec<u8> {
+    with_bytes(bytes, key, 0, value)
+}
+
+/// The file with entry `block` of an array of `u32` overwritten.
+fn with_entry(bytes: Vec<u8>, key: &str, block: usize, value: u32) -> Vec<u8> {
+    // An array: four bytes of its elements' type, eight of its length, the elements.
+    with_bytes(bytes, key, 12 + 4 * block, &value.to_le_bytes())
 }
 
 #[test]
@@ -150,6 +161,7 @@ fn a_value_the_implementation_does_not_compute_is_refused_by_its_key() {
         ("ssm.time_step_rank", 4u32, "ssm.group_count"),
         ("attention.value_length", 128, "value_length"),
         ("expert_used_count", 17, "expert_count"),
+        ("ssm.inner_size", 129, "not a multiple of 2 heads"),
     ]
     .into_iter()
     .enumerate()
@@ -157,6 +169,38 @@ fn a_value_the_implementation_does_not_compute_is_refused_by_its_key() {
         let e = refused(&format!("sizes-{i}"), &with_value(bytes.clone(), key, &one(value)));
         assert!(matches!(&e, Error::Inconsistent { what } if what.contains(why)), "{key}: {e}");
     }
+
+    // Blocks of no kind the implementation knows.
+    let several = with_entry(bytes.clone(), "attention.head_count_kv", 2, 2);
+    let e = refused("kv-heads", &several);
+    assert!(
+        matches!(&e, Error::File(FileError::BadKey { key, problem })
+            if key.ends_with("head_count_kv") && problem.contains("is 2 in block 2")),
+        "{e}"
+    );
+    let both = with_entry(bytes.clone(), "feed_forward_length", 2, 256);
+    let e = refused("dense-and-experts", &both);
+    assert!(
+        matches!(&e, Error::Inconsistent { what } if what == "block 2 has a dense part and experts"),
+        "{e}"
+    );
+    // An MTP block that is recurrent, one without experts, and two of them.
+    let with_block = Synthetic::tiny(1).bytes(Holds::ModelAndBlock);
+    for (i, key) in
+        ["attention.head_count_kv", "expert_feed_forward_length"].into_iter().enumerate()
+    {
+        let e = refused(&format!("block-{i}"), &with_entry(with_block.clone(), key, 7, 0));
+        assert!(
+            matches!(&e, Error::Inconsistent { what } if what.contains("the MTP block must be")),
+            "{key}: {e}"
+        );
+    }
+    let e = refused("blocks-two", &with_value(with_block, "nextn_predict_layers", &one(2)));
+    assert!(
+        matches!(&e, Error::File(FileError::BadKey { key, problem })
+            if key.ends_with("nextn_predict_layers") && problem.contains("is 2")),
+        "{e}"
+    );
 
     // A key nobody knows, as the sister's floor under the decay.
     let more = Synthetic::tiny(1).file(Holds::Model).f32("nemochonk.ssm.decay_min", -5.0).build();
@@ -263,12 +307,22 @@ fn the_tiny_model_has_the_cases_it_was_made_for() {
         assert!(bent * 10 > y.len(), "{what}: {bent} of {} values", y.len());
     }
 
-    // The bias of 1: every row picks the expert, and nowhere is its weight above the sum's
-    // share a sigmoid can have.
-    for row in 0..tokens.len() {
+    // The bias of 1: every row picks the expert, and its weight is the share its sigmoid has
+    // without the bias. With the bias in the weights it would be another one in every row.
+    let early = seen.tensor_of(Some(2), "moe_in").expect("seen");
+    let logits = matmul(1, &moe.router, early, tokens.len());
+    for (row, logits) in logits.chunks_exact(model.shape.n_expert).enumerate() {
         let (ids, picked) = &seen.routing[&(2, row)];
-        assert!(ids.contains(&(FAVOURED as u32)), "row {row}: {ids:?}");
-        assert!((picked.iter().sum::<f32>() - 3.16).abs() < 1e-5, "row {row}: {picked:?}");
+        let place = ids.iter().position(|&id| id == FAVOURED as u32).expect("the favoured one");
+        let share = |bias: &dyn Fn(usize) -> f64| {
+            let score =
+                |id: u32| 1.0 / (1.0 + (-f64::from(logits[id as usize])).exp()) + bias(id as usize);
+            3.16 * score(ids[place]) / ids.iter().map(|&id| score(id)).sum::<f64>()
+        };
+        let (plain, biased) = (share(&|_| 0.0), share(&|id| f64::from(moe.bias[id])));
+        let own = f64::from(picked[place]);
+        assert!((own - plain).abs() < 1e-6, "row {row}: {own} is not {plain}");
+        assert!((own - biased).abs() > 1e-2, "row {row}: {own} shows no bias");
     }
 
     // Rows past the budget pick cells of negative scores, and no row's limit lies among equal
