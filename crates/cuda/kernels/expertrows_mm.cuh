@@ -119,6 +119,29 @@ struct ErDownOfMm {
     }
 };
 
+#if ARES_HIP
+// AMD's down kernel gives a lane a whole item, both of its runs (hip/expert_rows.cuh).
+template <class M>
+struct ErHalfOf<ErDownOfMm<M>> {
+    using Raw = typename M::Raw;
+    static __device__ __forceinline__ uint32_t run_at(uint32_t h, uint32_t u) {
+        return (h * M::ITEM_STRIDE + u * M::RUN_STRIDE) / 16;
+    }
+    static __device__ __forceinline__ Raw load(const uint8_t* row, uint32_t b, uint32_t h) { return M::load(row, b, h); }
+    static __device__ __forceinline__ void decode(const Raw& r, uint32_t b, uint32_t h, const uint8_t* tab, uint32_t (&w)[2][8]) {
+        uint32_t v[2][8];
+        ares_mm_decode_item<M>(r, b, h, tab, true, v);
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                w[u][j] = __byte_perm(v[u][j >> 1], v[u][4 + (j >> 1)], (j & 1) != 0 ? 0x7632 : 0x5410);
+            }
+        }
+    }
+};
+#endif
+
 // The gate and up kernels and the down kernels of the type `M` of the tile kernels, named
 // by `SUFFIX` (src/experts.rs makes the same names).
 #define ARES_ER_MM_GATE_UP(SUFFIX, M) ARES_ER_GATE_UP_SIZES(ares_er_gate_up_##SUFFIX, ErOfMm<M>)

@@ -93,6 +93,9 @@ struct ErQ20 {
     }
 };
 
+#if ARES_HIP
+#include "hip/expert_rows.cuh"
+#else
 template <class D, int NB, int STAGES>
 static __device__ __forceinline__ void ares_er_down(
     const uint64_t* __restrict__ expert_addr, uint32_t down_offset, uint8_t* plan_bytes, const __half* __restrict__ hidden,
@@ -278,6 +281,7 @@ static __device__ __forceinline__ void ares_er_down(
         ares_er_down<D, NB, STAGES>(expert_addr, down_offset, plan, hidden, hscale, factors, sum, scratch, n_ff, \
                                     n_embd, n_experts, n_pairs, atomic);                                       \
     }
+#endif  // ARES_HIP
 
 // The down kernels of a type by tile, with 4 stages each.
 #define ARES_ER_DOWN_SIZES(PREFIX, D)                             \

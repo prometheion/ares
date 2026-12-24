@@ -50,6 +50,7 @@ use ares_core::GgmlType;
 
 use crate::device::Device;
 use crate::error::{Result, check_align, invalid};
+use crate::hip::Gfx;
 use crate::kernels::types::{self, TYPES, TypeInfo};
 use crate::kernels::{MAX_BATCH, MMVQ_ROWS_PER_BLOCK, MMVQ_THREADS};
 use crate::memory::DevicePtr;
@@ -1738,17 +1739,31 @@ impl ExpertShape {
 }
 
 /// Dynamic shared memory of the gate and up kernel for items of `tile` pairs: the
-/// type's tables, the stages of activations (256 bytes a row each), the rows of the
-/// item and the largest hidden value of each of the four warps for each column.
-fn rows_gate_up_shared(table: u64, tile: u32) -> u64 {
+/// type's tables, the stages of activations (256 bytes a row each; AMD's kernels have two of
+/// 128, `kernels/hip/expert_rows.cuh`), the rows of the item and the largest hidden value of
+/// each of the four warps for each column.
+fn rows_gate_up_shared(table: u64, tile: u32, amd: bool) -> u64 {
     let stages = ROWS_GATE_UP_STAGES[ROWS_TILES.iter().position(|t| *t == tile).unwrap_or(0)];
-    table + u64::from(tile) * (stages * 256 + 4 + 16)
+    let staged = if amd { 2 * 128 } else { stages * 256 };
+    table + u64::from(tile) * (staged + 4 + 16)
 }
 
 /// Dynamic shared memory of the down kernel for items of `tile` pairs: the type's tables,
-/// the stages of hidden values (128 bytes a row each), and the rows and weights of the item.
-fn rows_down_shared(table: u64, tile: u32) -> u64 {
-    table + u64::from(tile) * (ROWS_DOWN_STAGES * 128 + 8)
+/// the stages of hidden values (128 bytes a row each; AMD's kernels have two, with the scale of
+/// each row behind them), and the rows and weights of the item.
+fn rows_down_shared(table: u64, tile: u32, amd: bool) -> u64 {
+    let staged = if amd { 2 * (128 + 4) } else { ROWS_DOWN_STAGES * 128 };
+    table + u64::from(tile) * (staged + 8)
+}
+
+/// What stands behind the names of the many-row kernels on a device: `_plain` for those that
+/// compute without matrix cores on an AMD card that has them (RDNA 3 and later), which
+/// `ARES_HIP_PLAIN=1` asks for: a tester compares the two. RDNA 2's kernels are the plain ones.
+fn rows_kernel_form(gfx: Option<Gfx>, plain: bool) -> &'static str {
+    match gfx {
+        Some(gfx) if plain && gfx.0 >= 0x1100 => "_plain",
+        _ => "",
+    }
 }
 
 /// The index of `tile` in [`ROWS_TILES`].
@@ -1824,6 +1839,8 @@ pub struct ExpertRowKernels {
     /// tile, for gate and up and for down.
     gate_up: Vec<(u64, [Function; 4])>,
     down: Vec<(u64, [Function; 4])>,
+    /// Whether these are the kernels for AMD's cards, which stage less in shared memory.
+    amd: bool,
     sum_add: Function,
     sum_fold: Function,
 }
@@ -1832,11 +1849,14 @@ impl ExpertRowKernels {
     /// Loads the kernels on `device`.
     pub fn load(device: &Device) -> Result<Self> {
         let limit = u64::from(device.info().max_shared_per_block_optin);
+        let amd = device.info().gfx.is_some();
+        let plain = std::env::var_os("ARES_HIP_PLAIN").is_some_and(|v| v == "1");
+        let form = rows_kernel_form(device.info().gfx, plain);
         // The kernels of one type by tile, each allowed the shared memory `shared` gives.
         let tiled = |module: &Module, name: &str, shared: &dyn Fn(u32) -> u64| {
             let mut functions = Vec::with_capacity(ROWS_TILES.len());
             for (tile, suffix) in ROWS_TILES.into_iter().zip(["n1", "n2", "n4", "n8"]) {
-                let function = module.function(&format!("{name}_{suffix}"))?;
+                let function = module.function(&format!("{name}_{suffix}{form}"))?;
                 let bytes = shared(tile);
                 if bytes > limit {
                     return Err(invalid(
@@ -1868,10 +1888,10 @@ impl ExpertRowKernels {
         for t in &TYPES {
             let (gate_up_table, down_table) = rows_table_bytes(t);
             let name = format!("ares_er_gate_up_{}", t.ty);
-            let shared = |tile| rows_gate_up_shared(gate_up_table, tile);
+            let shared = |tile| rows_gate_up_shared(gate_up_table, tile, amd);
             gate_up.push((gate_up_table, tiled(holder(&name)?, &name, &shared)?));
             let name = format!("ares_er_down_{}", t.ty);
-            let shared = |tile| rows_down_shared(down_table, tile);
+            let shared = |tile| rows_down_shared(down_table, tile, amd);
             down.push((down_table, tiled(holder(&name)?, &name, &shared)?));
         }
         let module = &modules[0];
@@ -1883,6 +1903,7 @@ impl ExpertRowKernels {
             plan_scatter: module.function("ares_er_plan_scatter")?,
             gate_up,
             down,
+            amd,
             sum_add: module.function("ares_er_sum_add")?,
             sum_fold: module.function("ares_er_sum_fold")?,
         })
@@ -2033,7 +2054,7 @@ impl ExpertRowKernels {
             .u32(shape.n_experts)
             .u32(pairs);
         let grid = [layout.max_items(), shape.n_ff / ROWS_WEIGHT_ROWS, 1];
-        let shared = rows_gate_up_shared(*table, tile) as u32;
+        let shared = rows_gate_up_shared(*table, tile, self.amd) as u32;
         // SAFETY: the argument list matches the ares_er_gate_up_* kernels; the ranges
         // are the caller's guarantee.
         unsafe { kernels[index].launch(stream, grid, [ROWS_THREADS, 1, 1], shared, args) }
@@ -2095,7 +2116,7 @@ impl ExpertRowKernels {
         let Some((table, kernels)) = types::index(shape.down_ty).map(|i| &self.down[i]) else {
             return Err(invalid("expert shape", "no many-row kernel for the types".into()));
         };
-        let shared = rows_down_shared(*table, tile) as u32;
+        let shared = rows_down_shared(*table, tile, self.amd) as u32;
         // SAFETY: the argument list matches the ares_er_down_* kernels.
         unsafe { kernels[index].launch(stream, grid, [ROWS_THREADS, 1, 1], shared, args) }
     }
@@ -2353,6 +2374,26 @@ mod tests {
     #[test]
     fn the_sizes_of_the_buffers_of_many_rows_follow_the_shape() {
         assert_eq!(flash_next(GgmlType::IQ2_S).rows_hidden_bytes(2), 2 * 640 * 20 + 10 * 4 * 20);
+    }
+
+    #[test]
+    fn amds_many_row_kernels_fit_their_shared_memory_and_have_a_plain_form() {
+        // hip/expert_rows.cuh: 276 and 272 bytes a row of the item behind the tables, in 64 KiB.
+        assert_eq!(rows_gate_up_shared(4096, 64, true), 4096 + 64 * 276);
+        assert_eq!(rows_down_shared(0, 8, true), 8 * 272);
+        for t in &TYPES {
+            let (gate_up, down) = rows_table_bytes(t);
+            for tile in ROWS_TILES {
+                assert!(rows_gate_up_shared(gate_up, tile, true) <= 65536, "{}", t.ty);
+                assert!(rows_down_shared(down, tile, true) <= 65536, "{}", t.ty);
+                let nvidia = rows_gate_up_shared(gate_up, tile, false);
+                assert!(rows_gate_up_shared(gate_up, tile, true) < nvidia, "{}", t.ty);
+            }
+        }
+        assert_eq!(rows_kernel_form(None, true), "");
+        assert_eq!(rows_kernel_form(Some(Gfx(0x1030)), true), "");
+        assert_eq!(rows_kernel_form(Some(Gfx(0x1201)), false), "");
+        assert_eq!(rows_kernel_form(Some(Gfx(0x1100)), true), "_plain");
     }
 
     #[test]
