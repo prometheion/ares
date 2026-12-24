@@ -8,6 +8,7 @@ use std::process::Output;
 use std::time::Duration;
 
 use ares_gguf::GgufBuilder;
+use ares_model::synthetic::nemochonk::{Holds, Synthetic};
 use common::process::Server;
 use serde_json::json;
 
@@ -334,6 +335,19 @@ fn an_architecture_without_an_implementation_is_refused_by_name() {
     );
     assert!(stderr.contains("this build runs qwen35"), "{stderr}");
     assert!(!stderr.contains("listening"), "nothing is served: {stderr}");
+
+    // Mistral 5 Nano's: the model crate has a reference for it and no pipeline runs it. A whole
+    // file of the architecture is refused.
+    let tiny = scratch("nemochonk-model").join("tiny.gguf");
+    Synthetic::tiny(1).write(&tiny, Holds::ModelAndBlock).unwrap();
+    let output = ares(&["--port", "0", "--model", tiny.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    let refused = self::stderr(&output);
+    assert!(
+        refused.contains("the model architecture 'nemochonk' has no implementation on the devices"),
+        "{refused}"
+    );
+    assert!(!refused.contains("listening"), "nothing is served: {refused}");
 
     let nameless = scratch("nameless-model").join("nameless.gguf");
     GgufBuilder::new().tensor_f32("w", &[1], &[1.0]).write(&nameless).unwrap();
