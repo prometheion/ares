@@ -520,7 +520,7 @@ struct AresWeight<42> {
 
 // Value `j` of a row stored in type `ty` (a ggml type id). `row` is the first
 // byte of the row; `j` < the row's number of values.
-static __device__ float ares_embed_value(const uint8_t* row, uint32_t ty, uint32_t j) {
+static __device__ ARES_HIP_INLINE float ares_embed_value(const uint8_t* row, uint32_t ty, uint32_t j) {
     switch (ty) {
     case 0:
         return AresWeight<0>::value(row, j);
