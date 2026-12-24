@@ -99,7 +99,9 @@ only at its floor; an older conversation lost its history while the drive had ro
 - Between steps the pump writes ahead far pages of texts worth writing that the drive lacks
   (`Cache::write_far_ahead`), in the order the far eviction gives them up
   (`PrefixIndex::eviction_order`, the end of a text first), at most half the page floor in
-  flight, through the floor's buffers. A buffer of the floor that RAM holds a page in which the
+  flight, through the floor's buffers. Where the pool has fewer than 16 free pages, the pages it
+  gives up next are written ahead too, whichever conversation's: a prompt that takes them waits for no
+  writer. A buffer of the floor that RAM holds a page in which the
   drive also has is taken for it. Late, and no more than must go: as many as the trim wants gone,
   of conversations that do not rank above the tier. After a running request had to take room
   (`give_way`), every due far page, until a request runs without

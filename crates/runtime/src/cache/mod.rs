@@ -875,9 +875,11 @@ impl Cache {
     ///
     /// Late, and only what must go: as many as the trim wants gone and can take only once they
     /// are written (`far_write_want`), the pages of other conversations than those kept above
-    /// the tier. Once a running request had to take room ([`Cache::give_way`]), every due page, until a whole request ran without taking room: the next
-    /// request takes them, and then nothing may wait for the writer. A far page that stays until
-    /// the engine ends is written then, if the drive lacks it.
+    /// the tier; and where the pool has fewer than [`RESERVE`] free pages, those it gives up next,
+    /// whosever they are: a prompt that takes them waits for no writer. Once a running request had
+    /// to take room ([`Cache::give_way`]), every due page, until a whole request ran without taking
+    /// room: the next request takes them. A far page that stays until the engine ends is written
+    /// then, if the drive lacks it.
     pub(super) fn write_far_ahead(&mut self, pool: &mut PagePool, exec: &mut dyn Executor) {
         let (Some(far), Some(ssd)) = (self.far, &self.ssd) else { return };
         if self.draining.is_some() || self.giving_way || self.far_held == 0 {
@@ -888,18 +890,20 @@ impl Cache {
             true => usize::MAX,
             false => self.far_write_want.div_ceil(far.page_bytes.max(1)) as usize,
         };
-        let room = (RESERVE as usize / 2).saturating_sub(ssd.writing).min(wanted);
-        if room == 0 {
+        let room = (RESERVE as usize / 2).saturating_sub(ssd.writing);
+        let soon = (RESERVE as usize).saturating_sub(pool.free_pages() as usize);
+        if room == 0 || (wanted == 0 && soon == 0) {
             return;
         }
         // The order in which the trim and `give_way` give far pages up: a far page behind a
         // near one or a kept one does not go before it.
-        let order = self.index.eviction_order(
-            pool,
-            |page, _| page.0 >= far.first && (pressed || !self.is_kept(page)),
-            |page| page.page.0 >= far.first && self.far_due(page),
-            room,
-        );
+        let due = |page: &CachedPage| page.page.0 >= far.first && self.far_due(page);
+        let which = |page: PageId, _| page.0 >= far.first && (pressed || !self.is_kept(page));
+        let mut order = self.index.eviction_order(pool, which, due, room.min(wanted));
+        let next = self.index.eviction_order(pool, |_, _| true, |_| true, soon);
+        let next = next.into_iter().filter(|next| order.iter().all(|page| page.hash != next.hash));
+        let next: Vec<CachedPage> = next.filter(due).take(room - order.len()).collect();
+        order.extend(next);
         let (mut batch, mut notes) = (Vec::new(), Vec::new());
         for page in order {
             // A page that RAM holds for nothing gives its buffer up for one that would be lost.

@@ -1451,6 +1451,40 @@ fn a_running_request_takes_as_many_far_pages_as_it_needs_those_the_drive_has_fir
     running.release(&mut f.pool);
 }
 
+#[test]
+fn far_pages_the_pool_gives_up_next_are_written_ahead_whosever_they_are() {
+    // A pool that is nearly full takes its pages from the conversations it holds, those above the
+    // tier of experts too, as a prompt comes; what the drive lacks of them would be lost (found by
+    // `a_conversation_with_far_pages_comes_back_from_ssd_beside_a_hungry_tier` under load: more
+    // than one conversation ranks above the tier since #501).
+    let mut f = Following::with("pool-next", true, 8 * STATE + (RESERVE + 64) * PAGE);
+    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+    let mut devices = Devices::default();
+    let older = f.turn(1, 20);
+    f.turn(2, 20);
+    f.weigh(0.0);
+    assert_eq!(f.ram.kept().conversations, 2);
+    f.trimmed(&mut devices);
+    let out = |f: &mut Following, devices: &mut Devices| -> Vec<PageId> {
+        let asked = f.pumped(devices);
+        f.written();
+        of(&asked, TransferKind::PageOut).into_iter().map(PageId).collect()
+    };
+    // 43 of its 64 pages are taken: room for the next 16 is there.
+    assert!(out(&mut f, &mut devices).is_empty(), "nothing goes soon");
+    f.turn(3, 10);
+    f.weigh(0.0);
+    f.trimmed(&mut devices);
+    // Eleven are left: the next five it gives up are the fixture's three near pages, which wait
+    // for their buffers, and the end of the older text.
+    let mut end = f.pages_of(&older)[18..].to_vec();
+    let mut went = out(&mut f, &mut devices);
+    end.sort_unstable();
+    went.sort_unstable();
+    assert_eq!(went, end);
+    assert!(out(&mut f, &mut devices).is_empty(), "once");
+}
+
 /// What a byte of a far page spares a turn that is certain: its four cells, a millisecond each.
 const SPARED: f64 = 4e-3 / PAGE as f64;
 
