@@ -3824,6 +3824,47 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
         }?)
     }
 
+    unsafe fn attn_f32(
+        &self,
+        stream: &Stream,
+        q: DevicePtr,
+        sinks: DevicePtr,
+        win_pool: DevicePtr,
+        pos: u32,
+        win_cap: u32,
+        win_rows: u32,
+        comp_pool: DevicePtr,
+        page_table: DevicePtr,
+        table_base: u32,
+        entry_bytes: u32,
+        row_bytes: u32,
+        cells: DevicePtr,
+        n_cells: u32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of the CUDA method.
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::attn_f32(
+                self,
+                stream,
+                q,
+                sinks,
+                win_pool,
+                pos,
+                win_cap,
+                win_rows,
+                comp_pool,
+                page_table,
+                table_base,
+                entry_bytes,
+                row_bytes,
+                cells,
+                n_cells,
+                out,
+            )
+        }?)
+    }
+
     unsafe fn weighted_add_f32(
         &self,
         stream: &Stream,

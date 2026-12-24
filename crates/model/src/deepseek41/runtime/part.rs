@@ -93,6 +93,15 @@ fn exact_mode() -> u8 {
     })
 }
 
+/// `ARES_DS4_ATTN_F32=1` runs the decode row attention on
+/// `ares_ds4_attn_f32` (f32 scores, softmax and V accumulation) instead of the
+/// reference f64 `attn_exact`; the same f64 inverse RoPE and fp8 finish
+/// (`finish_exact`) follows. Off by default for the first A/B.
+fn attn_f32_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("ARES_DS4_ATTN_F32").as_deref() == Ok("1"))
+}
+
 /// How long one layer waits for the store to bring a miss into a VRAM slot
 /// before the step fails: a drive that does not answer must not hang the
 /// engine.
@@ -2962,23 +2971,43 @@ impl<B: MixtureGpu> Part<B> {
         // name; q, sinks and o are the row's scratch, and the selected cells lie
         // in the step's page table.
         unsafe {
-            self.ds4.attn_exact(
-                stream,
-                q,
-                self.dense(lw.attn_sinks),
-                win_pool,
-                pos,
-                sliding_window as u32,
-                win_rows,
-                comp_pool,
-                step.tables,
-                slot * self.table_stride,
-                self.layout.kv_entry_bytes as u32,
-                (head_dim as u32) * 2,
-                cells_ptr,
-                n_cells,
-                o,
-            )?;
+            if attn_f32_enabled() {
+                self.ds4.attn_f32(
+                    stream,
+                    q,
+                    self.dense(lw.attn_sinks),
+                    win_pool,
+                    pos,
+                    sliding_window as u32,
+                    win_rows,
+                    comp_pool,
+                    step.tables,
+                    slot * self.table_stride,
+                    self.layout.kv_entry_bytes as u32,
+                    (head_dim as u32) * 2,
+                    cells_ptr,
+                    n_cells,
+                    o,
+                )?;
+            } else {
+                self.ds4.attn_exact(
+                    stream,
+                    q,
+                    self.dense(lw.attn_sinks),
+                    win_pool,
+                    pos,
+                    sliding_window as u32,
+                    win_rows,
+                    comp_pool,
+                    step.tables,
+                    slot * self.table_stride,
+                    self.layout.kv_entry_bytes as u32,
+                    (head_dim as u32) * 2,
+                    cells_ptr,
+                    n_cells,
+                    o,
+                )?;
+            }
         }
         self.rope_table(step, ratio > 0, pos_ptr, false)?;
         // SAFETY: `o` holds n_head heads of head_dim values; finish rotates

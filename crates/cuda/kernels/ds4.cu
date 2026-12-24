@@ -2314,6 +2314,111 @@ ARES_KERNEL ares_ds4_attn_exact(const float* q, const float* sinks, const uint8_
     }
 }
 
+// Release compute: the exact kernel above with f32 scores, softmax and V
+// accumulation instead of f64. It reads the same converted f16 window entry
+// and selected compressed cells with the same indexing and adds the learned
+// sink; the f64 inverse RoPE and fp8 finish stay in `ares_ds4_finish_exact`.
+// Grid 64 blocks (one per head), 256 threads (8 warps); dynamic shared memory
+// is `total` f32 scores.
+ARES_KERNEL ares_ds4_attn_f32(const float* q, const float* sinks, const uint8_t* win_pool,
+                              uint32_t pos, uint32_t win_cap, uint32_t win_rows,
+                              const uint8_t* comp_pool, const uint32_t* page_table,
+                              uint32_t table_base, uint32_t entry_bytes, uint32_t row_bytes,
+                              const uint32_t* cells, uint32_t n_cells, float* out) {
+    extern __shared__ float scores_f32[];
+    __shared__ float warp_max[8];
+    __shared__ float warp_part[8];
+    __shared__ float sh_den;
+    const int head = blockIdx.x;
+    if (head >= 64) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t nwarps = blockDim.x >> 5;
+    const float scale = 1.0f / sqrtf(512.0f);
+    auto cell_row = [&](uint32_t t) -> const __half* {
+        if (t < win_rows) {
+            const uint32_t p = pos + 1u - win_rows + t;
+            const uint32_t ring = p % win_cap;
+            return reinterpret_cast<const __half*>(
+                win_pool + static_cast<size_t>(ring) * row_bytes);
+        }
+        const uint32_t cell = cells[t - win_rows];
+        const uint32_t entry =
+            page_table[static_cast<size_t>(table_base) + static_cast<size_t>(cell / 128u)];
+        const uint32_t slot = entry & 0x7fffffffu;
+        return reinterpret_cast<const __half*>(
+            comp_pool + static_cast<size_t>(slot) * entry_bytes +
+            static_cast<size_t>(cell % 128u) * row_bytes);
+    };
+    const uint32_t total = win_rows + n_cells;
+    float qv[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const uint32_t d = lane + 32u * static_cast<uint32_t>(j);
+        qv[j] = q[static_cast<size_t>(head) * 512 + d];
+    }
+    float max_w = -INFINITY;
+    for (uint32_t t = warp; t < total; t += nwarps) {
+        const __half* row = cell_row(t);
+        float part0 = 0.0f;
+        float part1 = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t d = lane + 32u * static_cast<uint32_t>(j);
+            const float x = __half2float(row[d]);
+            if (j & 1) {
+                part1 = fmaf(qv[j], x, part1);
+            } else {
+                part0 = fmaf(qv[j], x, part0);
+            }
+        }
+        const float part = ares_warp_sum(part0 + part1);
+        if (lane == 0u) {
+            const float s = part * scale;
+            scores_f32[t] = s;
+            if (s > max_w) max_w = s;
+        }
+    }
+    if (lane == 0u) warp_max[warp] = max_w;
+    __syncthreads();
+    float m = -INFINITY;
+    for (uint32_t w = 0; w < nwarps; ++w) m = fmaxf(m, warp_max[w]);
+    const float sink = sinks[head];
+    m = fmaxf(m, fmaxf(sink, -1e30f));
+    float sum_p = 0.0f;
+    for (uint32_t i = tid; i < total; i += blockDim.x) {
+        const float p = expf(scores_f32[i] - m);
+        scores_f32[i] = p;
+        sum_p += p;
+    }
+    sum_p = ares_warp_sum(sum_p);
+    if (lane == 0u) warp_part[warp] = sum_p;
+    __syncthreads();
+    if (tid == 0u) {
+        float den = expf(sink - m);
+        for (uint32_t w = 0; w < nwarps; ++w) den += warp_part[w];
+        sh_den = den;
+    }
+    __syncthreads();
+    const float den = sh_den;
+    float acc[2] = {0.0f, 0.0f};
+    for (uint32_t t = 0; t < total; ++t) {
+        const float p = scores_f32[t];
+        const __half* row = cell_row(t);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint32_t d = tid + 256u * static_cast<uint32_t>(j);
+            acc[j] = fmaf(p, __half2float(row[d]), acc[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const uint32_t d = tid + 256u * static_cast<uint32_t>(j);
+        out[static_cast<size_t>(head) * 512 + d] = acc[j] / den;
+    }
+}
+
 ARES_KERNEL ares_ds4_weighted_add_f32(float* out, const float* x, uint32_t n, float weight) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {

@@ -417,6 +417,26 @@ pub trait DeepSeek41Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Siz
         n_cells: u32,
         out: DevicePtr,
     ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::attn_f32`: the f32 attention of
+    /// [`Self::attn_exact`] before the same f64 finish.
+    unsafe fn attn_f32(
+        &self,
+        stream: &B::Stream,
+        q: DevicePtr,
+        sinks: DevicePtr,
+        win_pool: DevicePtr,
+        pos: u32,
+        win_cap: u32,
+        win_rows: u32,
+        comp_pool: DevicePtr,
+        page_table: DevicePtr,
+        table_base: u32,
+        entry_bytes: u32,
+        row_bytes: u32,
+        cells: DevicePtr,
+        n_cells: u32,
+        out: DevicePtr,
+    ) -> Result<()>;
     /// As `ares_cuda::DeepSeek41Kernels::weighted_add_f32`.
     unsafe fn weighted_add_f32(
         &self,

@@ -63,6 +63,7 @@ pub struct DeepSeek41Kernels {
     rope_table_f64: Function,
     finish_exact: Function,
     attn_exact: Function,
+    attn_f32: Function,
     weighted_add: Function,
     copy_strided: Function,
 }
@@ -119,6 +120,7 @@ impl DeepSeek41Kernels {
             rope_table_f64: module.function("ares_ds4_rope_table_f64")?,
             finish_exact: module.function("ares_ds4_finish_exact")?,
             attn_exact: module.function("ares_ds4_attn_exact")?,
+            attn_f32: module.function("ares_ds4_attn_f32")?,
             weighted_add: module.function("ares_ds4_weighted_add_f32")?,
             copy_strided: module.function("ares_ds4_copy_strided")?,
         })
@@ -2014,6 +2016,70 @@ impl DeepSeek41Kernels {
             .ptr(out);
         // SAFETY: the caller's guarantees and the argument list of the kernel.
         unsafe { self.attn_exact.launch(stream, [64, 1, 1], [128, 1, 1], shared as u32, args) }
+    }
+
+    /// Computes one row's attention in f32 over the sliding window and selected
+    /// compressed cells of the f16 converted cache, adding the learned sink.
+    ///
+    /// Same operands, indexing and sink contract as [`Self::attn_exact`], with
+    /// f32 scores, softmax and value accumulation. The caller keeps the same
+    /// [`Self::finish_exact`] call afterwards for inverse RoPE and `fp8_round`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::attn_exact`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn attn_f32(
+        &self,
+        stream: &Stream,
+        q: DevicePtr,
+        sinks: DevicePtr,
+        win_pool: DevicePtr,
+        pos: u32,
+        win_cap: u32,
+        win_rows: u32,
+        comp_pool: DevicePtr,
+        page_table: DevicePtr,
+        table_base: u32,
+        entry_bytes: u32,
+        row_bytes: u32,
+        cells: DevicePtr,
+        n_cells: u32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        check_align("attn f32", q, 4)?;
+        check_align("attn f32", sinks, 4)?;
+        check_align("attn f32", win_pool, 2)?;
+        check_align("attn f32", comp_pool, 2)?;
+        check_align("attn f32", page_table, 4)?;
+        check_align("attn f32", cells, 4)?;
+        check_align("attn f32", out, 4)?;
+        if win_cap == 0 || row_bytes < 2 * 512 || entry_bytes < row_bytes * 128 {
+            return Err(invalid("attn f32", "bad cache geometry".into()));
+        }
+        let total = win_rows as usize + n_cells as usize;
+        let shared = total
+            .checked_mul(4)
+            .ok_or_else(|| invalid("attn f32", "score size overflows".into()))?;
+        let shared = u32::try_from(shared)
+            .map_err(|_| invalid("attn f32", "score size overflows".into()))?;
+        let args = Args::new()
+            .ptr(q)
+            .ptr(sinks)
+            .ptr(win_pool)
+            .u32(pos)
+            .u32(win_cap)
+            .u32(win_rows)
+            .ptr(comp_pool)
+            .ptr(page_table)
+            .u32(table_base)
+            .u32(entry_bytes)
+            .u32(row_bytes)
+            .ptr(cells)
+            .u32(n_cells)
+            .ptr(out);
+        // SAFETY: the caller's guarantees and the argument list of the kernel.
+        unsafe { self.attn_f32.launch(stream, [64, 1, 1], [256, 1, 1], shared, args) }
     }
 
     /// Copies columns between two row-major f32 arrays:
