@@ -35,9 +35,39 @@ or right forms of some it has. Where a kernel writes PTX, the AMD form stands be
 takes the paths made for Turing (`turing.cuh`): AMD's cards have no `cp.async`, TF32 or `mbarrier`
 either, and the same 64 KB of shared memory a block.
 
-The products of the tensor cores go through `matrix.cuh`, from Caldera: NVIDIA's fragments are put
-into the order of AMD's matrix cores and back around every product. That is right and slow. The
-kernels that matter are to keep their tiles in AMD's order.
+Kernels that are not ported yet put their products through `matrix.cuh`, from Caldera: NVIDIA's
+fragments are put into the order of AMD's matrix cores and back around every product. That is right
+and slow, 40 to 56 moves between lanes a product.
+
+### The weight products
+
+The kernels of [`kernels.md`](kernels.md) that multiply weights are ported: the tile kernels for
+prompts (`mm.cuh`) and those over the device layouts (`mmr.cuh`). What they share is in
+`kernels/hip/products.cuh`: 16 activation rows by 16 weight rows by 16 values of K.
+
+- **Three forms, one interface.** RDNA 4 and RDNA 3 have matrix cores with different orders; RDNA 2
+  has none and takes dot products (`v_dot2c_f32_f16`, `v_dot4c_i32_i8`) that read another lane's
+  operand through `dpp8`. The dot products compile for every card: a build with `ARES_HIP_PLAIN=1`
+  takes them everywhere, to check the matrix cores against. It is slow and no option of the server.
+- **Nothing is reordered.** A lane reads its row of a tile straight from shared memory, or its share
+  of a device layout from VRAM, and keeps the sums in the cards' order until it writes them. The
+  weights are the columns, so 16 lanes write 16 neighbouring outputs.
+- **f32 sums cost nothing** on the matrix cores, so there are no kernels with f16 sums: where the
+  engine names one, it gets the f32 kernel.
+- **Copies.** There is no copy beside the products as `cp.async` is. A step's activations and
+  weights are asked for a step ahead, held in registers and stored after the products.
+- **Shapes.** NVIDIA's, but for the large f16 tile: 64 weight rows by 128 activation rows, since a
+  block has 64 KB of shared memory.
+- **The device layout** has the same sections and bytes, but another lane finds other codes: lane `l`
+  weight row `l % 16`, half `l / 16` of each 16 values (`ares_quant::layout`, `Lanes::Rows`). A
+  rearranged matrix is therefore not one another backend can read. On RDNA 3 the halves of a wave
+  trade the weights they made.
+- **FP8 is not used.** RDNA 4 multiplies FP8 as fast as int8 (Radiance's authors measured it), but
+  no GGUF type is FP8, and the activations would have to be rounded to it. Its int8 cores take the
+  codes as they are.
+
+The decode kernels (`mmvq*.cuh`, `mmv_exact.cuh`) need no matrix cores: they are dot products of four
+bytes on every generation. They read words at any address, which RDNA allows.
 
 `build.rs` compiles the modules with ROCm's clang where it finds one (`ROCM_PATH`, `HIPCXX`), for a
 generic target per generation or for those `ARES_HIP_ARCHS` names. No other build needs ROCm.
@@ -48,8 +78,12 @@ Checked on 2026-12-24 with clang 23.1.7 and the headers of ROCm 10.2, without a 
 
 - all 20 modules compile for gfx1201, gfx1100 and gfx1030;
 - in tinygrad's emulator of RDNA 3 and RDNA 4 machine code the stand-ins for `ldmatrix`, `mma` and
-  the integer functions give what numpy gives, and so do the Q8_0 kernels for decode
-  (`ares_mmvq_q8_0`) and for prompts (`ares_mm_i8s`, `f16s` and `hs`);
+  the integer functions give what numpy gives, and so do the products of `products.cuh` in all
+  three forms and the Q8_0 kernels for decode (`ares_mmvq_q8_0`) and for prompts in the small shape
+  (`ares_mm_i8s_q8_0`, `ares_mm_f16s_q8_0`);
+- the weight kernels of the other types and shapes, and all kernels over the device layouts, are
+  only compiled (gfx1201, gfx1200, gfx1100, gfx1150, gfx1030; none spills a register). The host's
+  reference of the AMD layout is tested, the kernels that read it are not;
 - the source nvcc sees is the same as before for every default class.
 
 An emulator shows arithmetic and layouts. It says nothing of speed, of caches or of what one card
