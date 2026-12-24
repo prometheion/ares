@@ -23,6 +23,10 @@
 // and 4 the form to compare the other with (a build with ARES_HIP_PLAIN=1). The same decoders, stages and epilogue; only the sums are
 // kept another way (one a column, per lane its row and half) and turned at the end.
 //
+// An item of 8 pairs has 8 columns (`C`), while the matrix cores take 16: lanes 8 to 15 read the
+// columns of lanes 0 to 7 again, and nothing of theirs is stored. A stage has no rows for them, and
+// a read behind the shared memory of a launch ends the process on RDNA 4 (MEMVIOL).
+//
 // The matrix instructions' layouts are those of Mesa's radv_nir_lower_cooperative_matrix.c, as
 // matrix.cuh uses them.
 #pragma once
@@ -56,7 +60,7 @@ struct ErMatrix {
 #else
     using H = _Float16 __attribute__((ext_vector_type(16)));
 #endif
-    // Columns `C` of a group of 16 that have activations.
+    // Columns `C` of a group of 16 that have activations: 8 or 16.
     template <int C>
     struct Sum {
         F8 v;
@@ -64,6 +68,13 @@ struct ErMatrix {
     struct A {
         H v;
     };
+
+    // The column of a stage the lane reads.
+    template <int C>
+    static __device__ __forceinline__ uint32_t column() {
+        static_assert(C == 8 || C == 16, "a group has 8 or 16 columns");
+        return threadIdx.x & (C - 1);
+    }
 
     template <int C>
     static __device__ __forceinline__ void zero(Sum<C>& c) {
@@ -89,12 +100,12 @@ struct ErMatrix {
         return a;
     }
 
-    // Adds the products of `N` matrices' weights `a` with the 16 values of the 16 columns that
+    // Adds the products of `N` matrices' weights `a` with the 16 values of the `C` columns that
     // begin at the shared memory address `at` (128 bytes a column), pieces `q0` (the lanes of the
     // first half) and `q1`.
     template <int N, int C>
     static __device__ __forceinline__ void add(Sum<C>* const (&c)[N], const A (&a)[N], uint32_t at, uint32_t q0, uint32_t q1) {
-        const uint32_t n = threadIdx.x & 15;
+        const uint32_t n = column<C>();
         H b;
 #if ARES_GFX == 12
         const uint4 x = ares_ht_lds(at + n * 128 + 16 * ares_ht_place(n, (threadIdx.x & 16) != 0 ? q1 : q0));
@@ -117,7 +128,7 @@ struct ErMatrix {
     // c += t * scale, the scale of each column at the shared memory address `scales`.
     template <int C>
     static __device__ __forceinline__ void add_scaled(Sum<C>& c, const Sum<C>& t, uint32_t scales) {
-        const float s = reinterpret_cast<const ARES_HIP_LDS float*>(scales)[threadIdx.x & 15];
+        const float s = reinterpret_cast<const ARES_HIP_LDS float*>(scales)[column<C>()];
 #pragma unroll
         for (int r = 0; r < 8; r++) {
             c.v[r] = fmaf(t.v[r], s, c.v[r]);
