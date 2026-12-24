@@ -47,8 +47,8 @@ were the driver making the kernels' pipelines.
   loads there (22.5 to 26.5 ms a decode step's products). In the default run 184 matrices went
   there, and a step of 5 to 16 rows cost 71 ms where another load measured 45 to 67: the replies of
   that other load, beside other lanes' builds, were 42.1 to 123.7 tok/s and two at once 81.4; a
-  third load, in the second hold, 36.7 to 93.3 and 59.6. The choice is the same code on one card. It is
-  steady since #533 ([`vulkan-pauses.md`](vulkan-pauses.md#the-choice-of-the-weight-layouts)).
+  third load, in the second hold, 36.7 to 93.3 and 59.6. The choice is the same code on one card. Since
+  #533 six loads on Vulkan chose the same on the RTX 4070 ([`vulkan-pauses.md`](vulkan-pauses.md#one-submission-a-probe)).
 
 **DFlash2** (`--drafters <file>`, Q2 chosen at the first load, a context of 24 576 tokens), with other lanes' builds beside
 (load 22 to 30): Vulkan read 3906 tokens at 695 tok/s, replied at 33.0, 65.2 and, alone, 118.8,

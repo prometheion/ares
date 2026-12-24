@@ -94,14 +94,16 @@ Two loads of the 27B UD-Q4_K_S over both cards left 144 and 196 matrices of the 
 layout. The driver's profile is not the main cause: with shader objects the choice varied as much
 (118 to 124 on the RTX 4070 but 43 to 120 on the RTX 3060, exclusive). Three things were:
 
-- **The time of a probe held the host's.** The start's stamp goes out in a submission of its own on Vulkan,
+- **The time of a probe held the host's.** The start's stamp went out in a submission of its own on Vulkan,
   and the card waited while the host recorded and submitted the 8 launches behind it, about 400 us of work.
   The same shape measured 53 to 61 us from load to load.
-  Now launches that do not count run ahead of the stamp.
+  Two launches ahead of the stamp that do not count hid that for the long products and not for the shortest
+  ([below](#one-submission-a-probe)). Now a run and both its stamps are one submission.
 - **All runs of a shape came at one moment.** Now the shapes are timed in passes until two times agree.
 - **A tie that noise decided.** The table of the device layout's kernels took the fastest at 8 rows,
   where `r8f` and `r16f` are a few percent apart, and `r16f` is 9 to 14 % slower at one row: such a load
-  gave the file's layout to 227 matrices. It now has CUDA's rule (within 5 %, the narrowest).
+  gave the file's layout to 227 matrices. It now has CUDA's rule (of those within 5 % of the fastest, the
+  narrowest with f32 sums, else the narrowest).
 
 Tried and taken back: the limit of 2 %, up to which the device layout counts as not slower, in the widest gap
 between the shapes from 1 to 3 %. With a tensor split on CUDA many shapes lie there, the gap itself moved, and
@@ -109,7 +111,7 @@ between the shapes from 1 to 3 %. With a tensor split on CUDA many shapes lie th
 
 The device layout's time over the file's at one row, on the RTX 4070:
 
-| | before, 8 loads, shared | now, 6 loads, exclusive |
+| | before, 8 loads, shared | with launches ahead, 6 loads, exclusive |
 | --- | --- | --- |
 | IQ4_XS 10240 x 5120 | 0.97 to 1.13 | 0.974 to 0.976 |
 | IQ4_XS 12288 x 5120 | 1.01 to 1.13 | 1.122 to 1.125 |
@@ -119,13 +121,44 @@ The device layout's time over the file's at one row, on the RTX 4070:
 Main and the branch in turn, six loads each, the MTP block as the drafter, exclusive, load 2 to 3, 19:02 to 19:10
 (the 27B UD-Q4_K_S, split by layers on Vulkan and by tensor on CUDA):
 
-| | Vulkan, main | Vulkan, the branch | CUDA, main | CUDA, the branch |
+| | Vulkan, main | Vulkan, with launches ahead | CUDA, main | CUDA, the branch |
 | --- | --- | --- | --- | --- |
 | Matrices in the file's layout, RTX 4070 | 53, 54, 116, 154, 164, 184 | 116, 117, 129, 129, 131, 141 | 48 to 79 | 70 to 78 |
 | The same, RTX 3060 | 74 to 80 | 74 to 80 | 29 to 35 | 27 to 48 |
 | Weight products of a decode step as measured, ms, RTX 4070 | 21.8 to 22.9 | 20.4 to 20.9 | 19.0 to 19.1 | 18.9 to 19.0 |
 
-What still changes are matrices at the limit of 2 %, whose layouts are about as fast.
+### One submission a probe
+
+What still changed there was not a matter of the 2 %. It followed one shape, the smallest: `q8_0` 48 x 5120
+took 6.2 us in the file's layout in the two loads with 116 and 117 matrices there, and 8.7 to 9.3 us in the four with 129 to 141; in
+the device layout 10.9 and 12.8 to 13.0. That is the same 2 to 3 us a launch in both, and it moved the 14 matrices of
+IQ4_XS 6144 x 5120, which read the same input and are decided with it, though they are at 0.984 in every load. Two launches of 6 us end before
+the host has submitted the run behind the stamp, so the card waited again. With the start's stamp, the run and the end's
+in one submission (`Event::mark`), in turn with the state before, shared, load 5.6 falling to 2.4:
+
+| RTX 4070 | two launches ahead, 5 loads | one submission, 6 loads |
+| --- | --- | --- |
+| `q8_0` 48 x 5120, file's layout, us | 5.8, 5.8, 5.9, 6.2, 9.0 | 4.9 to 5.0 |
+| The same, device layout, us | 10.8 to 13.0 | 10.0 to 10.1 |
+| Matrices in the file's layout | 116, 116, 116, 116, 141 | 116 in all, the same of every shape |
+| Weight products of a decode step as measured, ms | 20.13 to 20.88 | 19.62 to 19.64 |
+
+On the RTX 3060 74 or 75 matrices were there in either. Products of 37 us and more measure the same in all loads (within
+about 1 %).
+
+**CUDA is not steadier.** There a launch goes to the card as it is enqueued, and the
+choice still differs from load to load. The same file split by tensor with the MTP block, in turn, shared beside builds, load 7 to 17:
+
+| Matrices in the file's layout, CUDA | main, 6 loads | the branch, 7 loads |
+| --- | --- | --- |
+| RTX 4070 | 38 to 69 | 58 to 75 |
+| RTX 3060 | 24 to 49 | 22 to 38 |
+| Weight products of a decode step as measured, ms, RTX 4070 | 19.03 to 19.23 | 18.93 to 19.05 |
+
+Without a drafter, exclusive, three loads each: RTX 4070 51 to 52 on main and 35 to 54 on the branch, RTX 3060
+29 to 38 and 30 to 43. There many shapes of a tensor split lie within 1 to 3 % of the file's layout, and a few change by
+5 % between two loads (IQ4_XS 10240 x 5120: 60.6 us in the file's layout, 57.2 in one load of four). Why was not
+looked for.
 
 ## The price of a step
 
@@ -171,6 +204,7 @@ before it another of three loads each (18:17 to 18:24, an earlier state of the b
 | One alone, tok/s | 101.5, 111.1 (98.6 to 122.2) | 123.5, 123.0 (97.6 to 123.3) | 187.6, 188.1 (186.7 to 187.4) | 186.3, 186.5 (186.7 to 188.2) |
 | Weights and engine ready, s, 6 loads | 8.6 to 8.8 | 8.9 to 9.9 | 9.2 to 9.3 | 9.5 |
 
-The prompts of 8.47 and 10.44 s are the driver's pause. Replies differ by how many drafts are
+The branch here is the state before [one submission a probe](#one-submission-a-probe); the replies were not measured
+again after it. The prompts of 8.47 and 10.44 s are the driver's pause. Replies differ by how many drafts are
 right, which the text decides; on CUDA nothing changed beyond that. The load takes 0.3 s longer on CUDA and 0.3 to 1.1 s on Vulkan,
 for the second pass over the shapes and the steps measured again.

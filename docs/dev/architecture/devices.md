@@ -315,11 +315,12 @@ device layout (7.93 GiB, 1.1 MiB of it padding), chosen by timing both at 1 row 
 256 rows of a prompt group in 66 shapes; the weight products of a decode step take 20.36 ms as
 chosen, 20.46 ms with every matrix in the file's layout" (`layouts_line`).
 
-Two loads choose nearly the same (`choose.rs`, "When the probe times"): each run of a probe starts
-behind launches that do not count, and the shapes are timed in passes until two times agree. What
-still goes either way are shapes at the 2 %, whose two layouts take about the same time. On Vulkan 53 to 184 matrices of a 27B on one
-card were in the file's layout from load to load before, 116 to 141 since (#533,
-[`vulkan-pauses.md`](../experiments/vulkan-pauses.md#the-choice-of-the-weight-layouts)). A debug line
+How much two loads differ depends on the backend (`choose.rs`, "When the probe times"). The shapes are
+timed in passes until two times agree, and a run goes to the device in one piece with both its stamps
+and a few launches ahead that do not count, so that no time holds a wait for the host. On Vulkan 53 to
+184 matrices of a 27B on an RTX 4070 were in the file's layout from load to load before, and 116 in each of
+six loads since. On CUDA the choice still varies from load to load as before, 58 to 75 on that card (#533,
+[`vulkan-pauses.md`](../experiments/vulkan-pauses.md#one-submission-a-probe)). A debug line
 of the log (`probes_line`) has the times of every shape. The 2- and 3-bit
 i-quants have no device layout and stay in the file's.
 
