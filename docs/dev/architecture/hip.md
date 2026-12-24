@@ -116,6 +116,7 @@ Checked on 2026-12-24 with clang 23.1.7 and the headers of ROCm 10.2, without a 
 
 - all 20 modules compile for gfx1201, gfx1100 and gfx1030;
 - in tinygrad's emulator of RDNA 3 and RDNA 4 machine code the stand-ins for `ldmatrix`, `mma` and
+<<<<<<< HEAD
   the integer functions give what numpy gives, and so do the products of `products.cuh` in all
   three forms and the Q8_0 kernels for decode (`ares_mmvq_q8_0`) and for prompts in the small shape
   (`ares_mm_i8s_q8_0`, `ares_mm_f16s_q8_0`);
@@ -123,6 +124,20 @@ Checked on 2026-12-24 with clang 23.1.7 and the headers of ROCm 10.2, without a 
   only compiled (gfx1201, gfx1200, gfx1100, gfx1150, gfx1030; none spills a register). The host's
   reference of the AMD layout is tested, the kernels that read it are not;
 - the source nvcc sees is the same as before for every default class.
+=======
+  the integer functions give what numpy gives, and so do the Q8_0 kernels for decode
+  (`ares_mmvq_q8_0`) and for prompts (`ares_mm_i8s`, `f16s` and `hs`);
+- the source nvcc sees is the same as before for every default class;
+- the crate's own GPU tests of the sampler, the DFlash drafter, the image tower and LoRA pass on
+  RDNA 4 and RDNA 3 machine code. They ran through the crate's host code on a stand-in for
+  `libamdhip64` that hands every launch to the emulator. The sampler's picks and probabilities are
+  the host's bit for bit, as on CUDA.
+
+The image tower's attention keeps its tiles in the order of AMD's matrix cores
+(`kernels/hip/tower_attention.cuh`), and in dot products on RDNA 2 or in a build with
+`ARES_HIP_PLAIN`. The sampler, the drafter's own kernels, the tower's row kernels and LoRA need no
+matrix cores; they are the same code on both vendors' cards.
+>>>>>>> hip/rest
 
 An emulator shows arithmetic and layouts. It says nothing of speed, of caches or of what one card
 sees of another's writes.

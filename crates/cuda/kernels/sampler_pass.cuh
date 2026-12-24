@@ -491,8 +491,17 @@ ARES_KERNEL ares_sample_miro1_decide(const float* exchange, const AresSamplePara
     uint32_t k = 1;
     if (m >= 2) {
         double x[ARES_SAMPLE_M];
+#if ARES_HIP
+        // Read once: the compiler would choose between an address of the lane's own memory and one
+        // of the device's, and load through an address of any memory.
+        const uint32_t cut100 = s->cut100;
+#endif
         for (uint32_t i = 0; i < m; ++i) {
+#if ARES_HIP
+            const uint32_t key = i < n ? keys[i] : cut100;
+#else
             const uint32_t key = i < n ? keys[i] : s->cut100;
+#endif
             float d, xf;
             ares_sample_x(*s, key, &d, &xf);
             x[i] = (double)xf;

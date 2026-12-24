@@ -109,6 +109,13 @@ ARES_KERNEL ares_lp_finish(const float* exchange, uint32_t devices, const AresSa
         return;
     }
     lp[r].chosen = -__uint_as_float(0x7f800000u);
+#if ARES_HIP
+    // A row with nothing left has no list: the kernels before this one passed it over and left
+    // `n` as it was. (NVIDIA's cards read the old one: to be fixed there too.)
+    if (post_mode && (s->status & ARES_SAMPLE_S_EMPTY)) {
+        lp[r].n = 0;
+    }
+#endif
     if (post_mode) {
         for (uint32_t c = 0; c < lp[r].n; ++c) {
             float d, x;

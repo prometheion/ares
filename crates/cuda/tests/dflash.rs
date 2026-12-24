@@ -13,17 +13,19 @@
 //! block over a ring (`attend`, split over the ring's cells) is the host's in f64 to 1e-5, over
 //! a ring that has wrapped, a window clipped by the sequence's first position and by the
 //! window's, blocks of 8 and 16 rows, 1 and 4 query heads per K/V head, with and without a causal
-//! block; the selector's lattice and walk (`select`, the lattice a block for each position, then
+//! block; the kernels over rows (the tap, the convolution, the norm and turn of the heads, the
+//! ring's cells, the SwiGLU) are the host's in f64 to 1e-5; the draft tree is the host's, node for
+//! node; the selector's lattice and walk (`select`, the lattice a block for each position, then
 //! the walk) are today's single-kernel selector's on the host, bit for bit in the scores, the
 //! tokens and the drafts, with the shares to 1e-5 (the device's `__expf`).
 
 use ares_cuda::{
     DFLASH_ATTEND_QUERIES, DFLASH_HEAD_DIM, DFLASH_MAX_TOP_K, DFLASH_TOP_CHUNK, Device,
-    DeviceBuffer, DflashKernels, DflashSelect, DflashSeq, Ring, Selector, Stream,
+    DeviceBuffer, DflashKernels, DflashSelect, DflashSeq, DflashTreeNode, Ring, Selector, Stream,
     dflash_attend_scratch_bytes, dflash_top_scratch_bytes,
 };
 use ares_quant::{f16_to_f32, f32_to_f16};
-use common::{bytes_f32, download, gpus, rel_max, u32_bytes, upload, upload_f32};
+use common::{bytes_f32, download, gpus, read_f32, rel_max, u32_bytes, upload, upload_f32};
 
 mod common;
 
@@ -687,4 +689,305 @@ fn the_lattice_and_walk_are_the_select() {
         }
     }
     println!("{checked} selector passes checked");
+}
+
+#[test]
+fn the_kernels_over_rows_match_the_host() {
+    let Some(devices) = gpus() else { return };
+    for device in devices {
+        let kernels = DflashKernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        let mut rng = common::Rng(0xf1a5);
+        let close = |what: &str, got: &[f32], want: &[f64]| {
+            let error = rel_max(got, want);
+            assert!(error < 1e-5, "{what} is {error:.1e} from the host");
+        };
+
+        // The tap: the mean of three streams, and one stream copied, rows with gaps.
+        let (d, rows, row_pitch, dst_pitch) = (300usize, 5usize, 320usize, 330usize);
+        let stream_pitch = rows * row_pitch;
+        let src = rng.floats(3 * stream_pitch, 4.0);
+        let src_buf = upload_f32(device, &src);
+        for n in [3usize, 1] {
+            let dst = upload_f32(device, &vec![7.0; rows * dst_pitch]);
+            // SAFETY: the buffers hold the rows with their pitches.
+            unsafe {
+                kernels
+                    .tap(
+                        &stream,
+                        src_buf.ptr(),
+                        n as u32,
+                        stream_pitch as u64,
+                        row_pitch as u32,
+                        dst.ptr(),
+                        dst_pitch as u32,
+                        d as u32,
+                        rows as u32,
+                    )
+                    .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let want: Vec<f64> = (0..rows * dst_pitch)
+                .map(|i| {
+                    let (r, c) = (i / dst_pitch, i % dst_pitch);
+                    let of = |s: usize| f64::from(src[s * stream_pitch + r * row_pitch + c]);
+                    if c < d { (0..n).map(of).sum::<f64>() / n as f64 } else { 7.0 }
+                })
+                .collect();
+            close("the tap", &read_f32(&dst, rows * dst_pitch), &want);
+        }
+
+        // The convolution of either side, over blocks shorter and longer than its kernel.
+        let (d, group, kernel) = (320usize, 16usize, 4usize);
+        for (block, rows, side) in [(8usize, 24usize, 0usize), (3, 9, 1)] {
+            let (groups, taps) = (d / group, kernel * 2);
+            let x = rng.floats(rows * d, 1.0);
+            let dynamic = rng.floats(rows * groups * taps, 1.0);
+            let base = rng.floats(d * taps, 1.0);
+            let (xb, db, bb) =
+                (upload_f32(device, &x), upload_f32(device, &dynamic), upload_f32(device, &base));
+            let y = DeviceBuffer::new(device, (rows * d * 4) as u64).unwrap();
+            // SAFETY: the buffers hold what `conv` documents.
+            unsafe {
+                kernels
+                    .conv(
+                        &stream,
+                        xb.ptr(),
+                        db.ptr(),
+                        bb.ptr(),
+                        y.ptr(),
+                        d as u32,
+                        group as u32,
+                        kernel as u32,
+                        side as u32,
+                        block as u32,
+                        rows as u32,
+                    )
+                    .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let want: Vec<f64> = (0..rows * d)
+                .map(|i| {
+                    let (row, c) = (i / d, i % d);
+                    (0..kernel.min(block).min(row % block + 1))
+                        .map(|j| {
+                            let at = j + kernel * side;
+                            let own = dynamic[row * groups * taps + c / group + groups * at];
+                            (f64::from(own) + f64::from(base[c + d * at]))
+                                * f64::from(x[(row - j) * d + c])
+                        })
+                        .sum()
+                })
+                .collect();
+            close("the convolution", &read_f32(&y, rows * d), &want);
+        }
+
+        // The heads: normed and turned, and turned alone. The angle is formed in f32 from an f32
+        // power, so a value is off by the position's share of a rounding: small positions.
+        let (heads, dim, rows) = (3usize, 128usize, 5usize);
+        let (theta, eps) = (1e6f32, 1e-6f32);
+        let positions: Vec<u32> = (0..rows).map(|_| rng.below(60) as u32).collect();
+        let pos_buf = upload(device, &u32_bytes(&positions));
+        let weight = rng.floats(dim, 1.5);
+        let weight_buf = upload_f32(device, &weight);
+        for norm in [true, false] {
+            let x = rng.floats(rows * heads * dim, 3.0);
+            let xb = upload_f32(device, &x);
+            // SAFETY: the buffers hold the rows, the positions and the weights.
+            unsafe {
+                kernels
+                    .head_norm_rope(
+                        &stream,
+                        xb.ptr(),
+                        norm.then(|| weight_buf.ptr()),
+                        heads as u32,
+                        dim as u32,
+                        pos_buf.ptr(),
+                        theta,
+                        eps,
+                        rows as u32,
+                    )
+                    .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let mut want = Vec::with_capacity(x.len());
+            for (h, head) in x.chunks(dim).enumerate() {
+                let mean = head.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / dim as f64;
+                let scale = 1.0 / (mean + f64::from(eps)).sqrt();
+                let of = |i: usize| {
+                    let v = f64::from(head[i]);
+                    if norm { v * scale * f64::from(weight[i]) } else { v }
+                };
+                let position = f64::from(positions[h / heads]);
+                let half = dim / 2;
+                want.extend((0..dim).map(|i| {
+                    let k = i % half;
+                    let angle = position * f64::from(theta).powf(-2.0 * k as f64 / dim as f64);
+                    let (s, c) = angle.sin_cos();
+                    if i < half {
+                        of(k) * c - of(k + half) * s
+                    } else {
+                        of(k) * s + of(k + half) * c
+                    }
+                }));
+            }
+            close("the heads", &read_f32(&xb, x.len()), &want);
+        }
+
+        // The ring: rows of two slots into the second of two layers, one row that is skipped, one
+        // whose cell wraps; every other cell stays.
+        let (layers, cells, kv, slots) = (2usize, 10usize, 300usize, 2usize);
+        let (row_slots, row_positions) = ([1u32, 0, u32::MAX, 1], [3u32, 27, 5, 9]);
+        let (k, v) = (rng.floats(4 * kv, 5.0), rng.floats(4 * kv, 5.0));
+        let halves = slots * layers * 2 * cells * kv;
+        let ring_buf = upload(device, &vec![0x11u8; halves * 2]);
+        let ring =
+            Ring { ptr: ring_buf.ptr(), layers: layers as u32, cells: cells as u32, kv: kv as u32 };
+        let (kb, vb) = (upload_f32(device, &k), upload_f32(device, &v));
+        let (slot_buf, at_buf) =
+            (upload(device, &u32_bytes(&row_slots)), upload(device, &u32_bytes(&row_positions)));
+        // SAFETY: the buffers hold four rows and the rings of both slots.
+        unsafe {
+            kernels
+                .ring_write(&stream, kb.ptr(), vb.ptr(), &ring, slot_buf.ptr(), at_buf.ptr(), 1, 4)
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+        let mut want = vec![0x1111u16; halves];
+        for r in [0usize, 1, 3] {
+            let cell = row_positions[r] as usize % cells;
+            let at = (row_slots[r] as usize * layers + 1) * 2 * cells * kv + cell * kv;
+            for i in 0..kv {
+                want[at + i] = f32_to_f16(k[r * kv + i]);
+                want[at + cells * kv + i] = f32_to_f16(v[r * kv + i]);
+            }
+        }
+        let want: Vec<u8> = want.iter().flat_map(|h| h.to_le_bytes()).collect();
+        assert!(download(&ring_buf, halves * 2) == want, "the ring's cells");
+
+        let (gate, up) = (rng.floats(700, 20.0), rng.floats(700, 2.0));
+        let (gb, ub) = (upload_f32(device, &gate), upload_f32(device, &up));
+        let out = DeviceBuffer::new(device, 2800).unwrap();
+        // SAFETY: the buffers hold 700 values.
+        unsafe { kernels.swiglu(&stream, gb.ptr(), ub.ptr(), out.ptr(), 700).unwrap() };
+        stream.synchronize().unwrap();
+        let silu = |g: f32| f64::from(g) / (1.0 + (-f64::from(g)).exp());
+        let want: Vec<f64> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * f64::from(*u)).collect();
+        close("the SwiGLU", &read_f32(&out, 700), &want);
+    }
+}
+
+/// The tree of `kernels/dflash.cu` on the host, in f64: the best path first, at most four children
+/// a node, the scores half way from the head's own to the selector's (0.6) at temperature 1.5.
+fn host_tree(
+    vals: &[f32],
+    lattice: &[f32],
+    k: usize,
+    positions: usize,
+    wanted: usize,
+) -> Vec<DflashTreeNode> {
+    struct Open {
+        logp: f64,
+        parent: i32,
+        depth: usize,
+        token: u32,
+        pred: usize,
+    }
+    let children = |open: &mut Vec<Open>, depth: usize, pred: usize, parent: i32, logp: f64| {
+        if depth >= positions {
+            return;
+        }
+        let row = &lattice[depth * (k + k * k)..][..k + k * k];
+        let scores: Vec<f64> = (0..k)
+            .map(|c| {
+                let own = f64::from(vals[depth * k + c]);
+                (own + 0.6 * (f64::from(row[k + pred * k + c]) - own)) / 1.5
+            })
+            .collect();
+        let best = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let sum: f64 = scores.iter().map(|s| (s - best).exp()).sum();
+        let mut order: Vec<usize> = (0..k).collect();
+        order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+        for c in order.into_iter().take(4) {
+            let share = (scores[c] - best).exp() / sum;
+            let logp = logp + share.ln();
+            open.push(Open { logp, parent, depth: depth + 1, token: row[c] as u32, pred: c });
+        }
+    };
+    let (mut open, mut nodes) = (Vec::new(), Vec::new());
+    children(&mut open, 0, 0, -1, 0.0);
+    while nodes.len() < wanted && !open.is_empty() {
+        let best = (0..open.len()).max_by(|a, b| open[*a].logp.total_cmp(&open[*b].logp)).unwrap();
+        let node = open.remove(best);
+        nodes.push(DflashTreeNode {
+            token: node.token,
+            parent: node.parent,
+            depth: node.depth as u32,
+            chance: node.logp.exp() as f32,
+        });
+        children(&mut open, node.depth, node.pred, nodes.len() as i32 - 1, node.logp);
+    }
+    nodes.resize(wanted, DflashTreeNode { parent: -2, ..Default::default() });
+    nodes
+}
+
+#[test]
+fn the_tree_is_the_hosts() {
+    let Some(devices) = gpus() else { return };
+    for device in devices {
+        let kernels = DflashKernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        let mut rng = common::Rng(0x7ee);
+        // The last case runs out of candidates before it has its nodes.
+        for (k, positions, wanted) in [(16usize, 7usize, 7usize), (8, 15, 15), (2, 2, 9)] {
+            let (sequences, cell) = (3usize, k + k * k);
+            let vals: Vec<f32> =
+                (0..sequences * positions * k).map(|_| rng.normal() * 2.0).collect();
+            let lattice: Vec<f32> = (0..sequences * positions * cell)
+                .map(|i| if i % cell < k { rng.below(5000) as f32 } else { rng.normal() * 3.0 })
+                .collect();
+            let seqs: Vec<u8> = (0..sequences)
+                .flat_map(|q| {
+                    let place = (q * wanted) as u32;
+                    DflashSelect { newest: 1, record_row: u32::MAX, wanted: wanted as u32, place }
+                        .to_bytes()
+                })
+                .collect();
+            let (vb, lb, sb) =
+                (upload_f32(device, &vals), upload_f32(device, &lattice), upload(device, &seqs));
+            let bytes = sequences * wanted * DflashTreeNode::BYTES;
+            let tree = DeviceBuffer::new(device, bytes as u64).unwrap();
+            // SAFETY: the buffers hold the pass and a node for every place.
+            unsafe {
+                kernels
+                    .tree(
+                        &stream,
+                        vb.ptr(),
+                        lb.ptr(),
+                        sb.ptr(),
+                        k as u32,
+                        positions as u32,
+                        tree.ptr(),
+                        sequences as u32,
+                    )
+                    .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let got = download(&tree, bytes);
+            for q in 0..sequences {
+                let own = q * positions;
+                let want =
+                    host_tree(&vals[own * k..], &lattice[own * cell..], k, positions, wanted);
+                for (i, want) in want.iter().enumerate() {
+                    let at = (q * wanted + i) * DflashTreeNode::BYTES;
+                    let got = DflashTreeNode::from_bytes(&got[at..at + DflashTreeNode::BYTES]);
+                    assert!(
+                        (got.token, got.parent, got.depth) == (want.token, want.parent, want.depth)
+                            && (got.chance - want.chance).abs() <= 1e-5 * want.chance.abs() + 1e-9,
+                        "k {k}, sequence {q}, node {i}: {got:?}, wanted {want:?}"
+                    );
+                }
+            }
+        }
+    }
 }
