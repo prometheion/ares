@@ -9,8 +9,11 @@ release with the binary, its checksums and its notes. The workflow
 | Branch | What lands there | Releases |
 | --- | --- | --- |
 | `main` | bug fixes for the released version, and documents | patches: 0.1.1, 0.1.2 |
-| `dev/0.2`, opened from the tag `v0.1.0` | everything else: features, speed work, new models, and changes to an option or an API | the next minor version |
+| `dev/0.2` | everything else: features, speed work, new models, and changes to an option or an API | the next minor version |
 
+- **Until 0.1.0 is out**, `main` takes everything that release needs. `dev/0.2` is open since
+  2026-12-24 for work that comes after it, such as new models, a new backend and the studies for
+  them. `main` is merged into it often, so that the two do not grow apart.
 - **A pull request** for a bug users of the release meet goes to `main`; every other one goes to
   `dev/0.2`. A bug that is only in `dev/0.2` is fixed there.
 - **Fixes flow one way:** `main` is merged into `dev/0.2` after each patch, and at least once a

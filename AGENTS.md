@@ -176,8 +176,9 @@ GPU tests:
   in its section (Breaking changes, Features, Performance, Bug fixes, Other), ending with its
   number: `- <what changed> (#N)`. No prose. A release moves the lines under its version, and
   they are its notes.
-- **Pull requests.** Work on a branch and open a pull request against `main`. Once 0.1.0 is out,
-  only fixes for the released version go there, and everything else goes to `dev/0.2`
+- **Pull requests.** Work on a branch and open a pull request against `main`, or against `dev/0.2`
+  for work that comes after 0.1.0 (new models, a new backend). Once 0.1.0 is out, only fixes for
+  the released version go to `main`, and everything else goes to `dev/0.2`
   (`docs/dev/releases.md`, "Branches from 0.1.0 on").
   - Its title follows the commit style.
   - It names the issues it closes (`Fixes #N`).
