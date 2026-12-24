@@ -2269,11 +2269,18 @@ mod tests {
     }
     /// Sliding-window rows of a prompt are read in prompt tiles of rows over an aligned
     /// range, each tile flagged with the window, and only the rows of each row's window reach it.
+    /// With a tile mean the newest tiles are exact: the pieces are of one kind each.
     #[test]
     fn sliding_rows_are_prompt_tiles_with_a_window_flag() {
+        for (format, exact_tiles) in [(CacheFormat::Q8, 0), (CacheFormat::Q6, 2)] {
+            sliding_rows_of(format, exact_tiles);
+        }
+    }
+
+    fn sliding_rows_of(format: CacheFormat, exact_tiles: usize) {
         let geo = CacheGeometry {
-            k: CacheFormat::Q8,
-            v: CacheFormat::Q8,
+            k: format,
+            v: format,
             head_dim: 128,
             kv_heads: 2,
             kv_total: 2,
@@ -2281,8 +2288,9 @@ mod tests {
             q_per_kv: 16,
         };
         let (pos0, rows, window) = (6000usize, 12usize, 2048usize);
-        let entries: Vec<u32> =
-            vec![CONVERTED_BIT | 1; (pos0 + rows).div_ceil(ENTRY_CELLS as usize)];
+        let tiles = (pos0 + rows).div_ceil(ENTRY_CELLS as usize);
+        let mut entries = vec![CONVERTED_BIT | 1; tiles];
+        entries[tiles - exact_tiles..].fill(1);
         let mut planner = Planner::new(geo, PlanConfig::for_multiprocessors(46), rows as u32);
         planner.sliding(0, &entries, 0, rows as u32, pos0 as u32, window as u32);
         let plan = planner.finish();
