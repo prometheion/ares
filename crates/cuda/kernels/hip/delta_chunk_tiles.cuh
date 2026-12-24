@@ -66,7 +66,8 @@ static __device__ __forceinline__ void ares_delta_chunk_tiles(const AresStep* st
     constexpr int NC = DV / 16, NP = DV / 8 + 1 - NC;  // warps that consume and that copy
     constexpr int MT = W / 16;                         // key tiles
     constexpr int PACKET = sizeof(AresDeltaPacket) / 16, WORDS = PACKET + sizeof(AresDeltaControl) / 16;
-    constexpr int PER = (WORDS + NP * 32 - 1) / (NP * 32);  // 16-byte words a copying lane has in flight
+    constexpr int PER = (WORDS + NP * 32 - 1) / (NP * 32);  // 16-byte words of a copying lane,
+    constexpr int BATCH = PER > 8 ? (PER + 1) / 2 : PER;    // and how many it has in flight
     extern __shared__ __align__(16) unsigned char ares_dc_backing[];
     AresDeltaStage* stages = reinterpret_cast<AresDeltaStage*>(ares_dc_backing);
 
@@ -82,27 +83,29 @@ static __device__ __forceinline__ void ares_delta_chunk_tiles(const AresStep* st
     const size_t kv_stride = key_dim + static_cast<size_t>(value_dim);
     const uint32_t control0 = j * static_cast<uint32_t>(sizeof(AresDeltaControl));
 
-    if (warp >= NC) {
-        // The packets, k across beside them, and the controls.
-        const int first = (warp - NC) * 32 + lane;
-        for (int chunk = 0; chunk < chunks; chunk++) {
-            const size_t row0 = static_cast<size_t>(seg.row0) + static_cast<size_t>(chunk) * C;
-            const float* q_room = q + row0 * key_dim + static_cast<size_t>(kh) * W;
-            const float* k_room = kv + row0 * kv_stride + static_cast<size_t>(kh) * W;
-            AresDeltaStage& to = stages[chunk % NS];
-            uint4 word[PER];
+    // A copying warp's part of a chunk: the packet, k across beside it, and the control.
+    const bool consumes = warp < NC;
+    const int first = (warp - NC) * 32 + lane;
+    const auto copy = [&](int chunk) ARES_HIP_INLINE {
+        const size_t row0 = static_cast<size_t>(seg.row0) + static_cast<size_t>(chunk) * C;
+        const float* q_room = q + row0 * key_dim + static_cast<size_t>(kh) * W;
+        const float* k_room = kv + row0 * kv_stride + static_cast<size_t>(kh) * W;
+        AresDeltaStage& to = stages[chunk % NS];
+        for (int i0 = 0; i0 < WORDS; i0 += BATCH * NP * 32) {
+            const int from = i0 + first;
+            uint4 word[BATCH];
 #pragma unroll
-            for (int n = 0; n < PER; n++) {
-                const int i = first + n * NP * 32;
+            for (int n = 0; n < BATCH; n++) {
+                const int i = ares_tile_anew(from) + n * NP * 32;  // one address after the other
+                const char* at = i < PACKET ? ares_dc_room(q_room, key_dim, 16 * i)
+                                            : ares_dc_room(k_room, kv_stride, control0 + 16 * (i - PACKET));
                 if (i < WORDS) {
-                    word[n] = *reinterpret_cast<const uint4*>(
-                        i < PACKET ? ares_dc_room(q_room, key_dim, 16 * i)
-                                   : ares_dc_room(k_room, kv_stride, control0 + 16 * (i - PACKET)));
+                    word[n] = *reinterpret_cast<const uint4*>(at);
                 }
             }
 #pragma unroll
-            for (int n = 0; n < PER; n++) {
-                const int i = first + n * NP * 32;
+            for (int n = 0; n < BATCH; n++) {
+                const int i = from + n * NP * 32;
                 if (i >= WORDS) {
                     continue;
                 }
@@ -123,34 +126,46 @@ static __device__ __forceinline__ void ares_delta_chunk_tiles(const AresStep* st
                     }
                 }
             }
-            __syncthreads();  // this chunk is there, and the consumers are done with the one before
         }
-        return;
-    }
+    };
 
-    // A consumer.
+    // ---- a consumer's state: S[key][value] tiles as accumulators; the state lies as [value][key]
     const int half = lane >> 4, col = warp * 16 + (lane & 15);
     const float scale = rsqrtf(static_cast<float>(W));
     ST* column = state + static_cast<size_t>(seg.slot) * slot_stride +
                  (static_cast<size_t>(h) * W + vstart + col) * W;
-    // S[key][value] tiles as accumulators; the state lies as [value][key].
     AresTileC s[MT];
 #pragma unroll
     for (int m = 0; m < MT; m++) {
+        s[m] = ares_tile_zero();
+    }
+    if (consumes) {
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            s[m][i] = ares_dc_load(column + m * 16 + ares_tile_row(i, half));
+        for (int m = 0; m < MT; m++) {
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                s[m][i] = ares_dc_load(column + m * 16 + ares_tile_row(i, half));
+            }
         }
     }
     for (int chunk = 0; chunk < chunks; chunk++) {
         const size_t row0 = static_cast<size_t>(seg.row0) + static_cast<size_t>(chunk) * C;
         const float* values = kv + row0 * kv_stride + key_dim + static_cast<size_t>(h) * W + vstart + col;
-        AresTileC v;
+        AresTileC v = ares_tile_zero();
+        if (consumes) {
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            v[i] = values[static_cast<size_t>(ares_tile_row(i, half)) * kv_stride];
+            for (int i = 0; i < 8; i++) {
+                v[i] = values[static_cast<size_t>(ares_tile_row(i, half)) * kv_stride];
+            }
+        } else {
+            copy(chunk);
         }
-        __syncthreads();  // the chunk is in its stage; the stage before is the producers' again
+        // The chunk is in its stage, and the consumers are done with the one before: while they
+        // take this one, the copying warps fill the other stage.
+        __syncthreads();
+        if (!consumes) {
+            continue;
+        }
         const AresDeltaStage& from = stages[chunk % NS];
         const uint32_t kat = ares_hip_lds(from.packet.k), qat = ares_hip_lds(from.packet.q);
         const uint32_t tat = ares_hip_lds(from.across);
@@ -207,6 +222,9 @@ static __device__ __forceinline__ void ares_delta_chunk_tiles(const AresStep* st
             }, db);
             ares_tile_fence(s[m]);
         }
+    }
+    if (!consumes) {
+        return;
     }
 #pragma unroll
     for (int m = 0; m < MT; m++) {

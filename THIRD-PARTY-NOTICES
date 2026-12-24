@@ -236,7 +236,9 @@ Used in: crates/cuda/kernels/hip/matrix.cuh (NVIDIA's ldmatrix, mma.sync and
 movmatrix for AMD's waves of 32 lanes, on the matrix cores of RDNA 3 and RDNA 4
 and in dot products on RDNA 2; include/basalt/gpu/hip_mma.cuh) and
 crates/cuda/kernels/hip/tiles.cuh (tiles and accumulators kept in the order of
-the matrix cores; src/kernels/cuda/gdn_prompt.cu). Caldera is Basalt (below) on
+the matrix cores; src/kernels/cuda/gdn_prompt.cu) and
+crates/cuda/kernels/hip/delta_chunk_tiles.cuh (the chunked delta rule; the same
+file). Caldera is Basalt (below) on
 HIP.
 
 MIT License
