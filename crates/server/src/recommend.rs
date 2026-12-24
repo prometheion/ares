@@ -144,25 +144,27 @@ fn cuda(options: &LoadOptions) -> Result<Vec<DeviceFacts>, LoadError> {
     Ok(used.iter().enumerate().map(of).collect())
 }
 
-/// The largest of the Vulkan devices a load would use: the engine runs on one.
+/// The Vulkan devices a load would use, in the loader's order. What each has free and how fast
+/// it is are known only once it is open.
 fn vulkan(options: &LoadOptions) -> Result<Vec<DeviceFacts>, LoadError> {
     let used = crate::load::usable_vulkan(options)?;
-    let largest = used
-        .into_iter()
-        .max_by_key(|info| info.total_memory)
-        .ok_or_else(|| refuse("the Vulkan loader reports no device a load would use"))?;
-    Ok(vec![DeviceFacts {
-        ordinal: largest.ordinal,
-        room: largest.total_memory.saturating_sub(CONTEXT),
+    if used.is_empty() {
+        return Err(refuse("the Vulkan loader reports no device a load would use"));
+    }
+    let of = |info: &ares_vulkan::DeviceInfo| DeviceFacts {
+        ordinal: info.ordinal,
+        room: crate::load::vulkan_room_before(info.ordinal, info.total_memory)
+            .saturating_sub(CONTEXT),
         multiprocessors: UNKNOWN_MULTIPROCESSORS,
         bandwidth: 0.0,
         rate_measured: false,
-        total: largest.total_memory,
+        total: info.total_memory,
         others: None,
         // Not opened, so not known: a recommendation's context may be longer than a load's
         // on a device with a small largest buffer (#257).
         largest_buffer: u64::MAX,
-    }])
+    };
+    Ok(used.iter().map(of).collect())
 }
 
 /// What one quant would mean on the machine.
@@ -250,14 +252,28 @@ fn view_of(
     if crate::load::is_dense(&hollow(false)?).map_err(said)? {
         // With the block of a fetched drafter where the file has none.
         let gguf = hollow(block)?;
-        let outlook = |devices: &[DeviceFacts]| outlook::dense(&gguf, options, devices);
+        let outlook =
+            |devices: &[DeviceFacts]| outlook::dense(&gguf, options, devices, machine.backend);
         if dflash > 0 {
-            // The DFlash drafter lies on one device, the first of a split.
-            let mut devices = machine.devices.clone();
-            if let Some(first) = devices.first_mut() {
-                first.room = first.room.saturating_sub(dflash);
-            }
-            let found = outlook(&devices).map_err(said)?;
+            // The DFlash drafter lies on one device: the first of a tensor split, the last of a
+            // split by layers, the one that holds the model alone.
+            let beside = |holds: &dyn Fn(usize) -> bool| {
+                let mut devices = machine.devices.clone();
+                for (_, device) in devices.iter_mut().enumerate().filter(|(i, _)| holds(*i)) {
+                    device.room = device.room.saturating_sub(dflash);
+                }
+                outlook(&devices).map_err(said)
+            };
+            let by_layers =
+                machine.backend == Backend::Vulkan || options.split == Some(SplitKind::Layer);
+            let last = machine.devices.len().saturating_sub(1);
+            let found = match by_layers {
+                false => beside(&|i| i == 0)?,
+                true => match beside(&|_| true)? {
+                    alone if alone.split == SplitKind::Single => alone,
+                    _ => beside(&|i| i == last)?,
+                },
+            };
             // By default it drafts where it leaves a useful context, as a load decides.
             if options.drafters.is_some() || found.context >= USEFUL_CONTEXT {
                 let mut view = dense_view(named, quant, &found);
@@ -275,14 +291,15 @@ fn view_of(
             if block { block_on_device(named, quant) + outlook::drafter_rows(&gguf) } else { 0 };
         // The context follows the RAM: the plan is made with the RAM the engine would have.
         let options = LoadOptions { ram: Some(engine_ram(options, machine)), ..options.clone() };
-        let found = outlook::experts(
-            &gguf,
-            &options,
-            &machine.devices,
-            machine.peers,
-            drafter,
-            machine.backend,
-        );
+        // Vulkan devices that take no host pages (AMD's drivers) share no RAM tier, which only an
+        // open device says: a mixture is recommended there by the largest alone.
+        let largest = machine.devices.iter().max_by_key(|device| device.total);
+        let devices = match (machine.backend, largest) {
+            (Backend::Vulkan, Some(largest)) => std::slice::from_ref(largest),
+            _ => &machine.devices,
+        };
+        let found =
+            outlook::experts(&gguf, &options, devices, machine.peers, drafter, machine.backend);
         Ok(match found {
             Ok(found) => expert_view(quant, &found, &options, machine),
             Err(LoadError::NoRoom(why)) => without(quant, None, format!("does not fit: {why}")),
