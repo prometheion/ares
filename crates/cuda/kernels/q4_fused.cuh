@@ -87,7 +87,11 @@
 #define ARES_Q4_UP_THREADS 256
 // As ARES_MERGE_PUSH_MAX_POLLS: a peer that never arrives gives NaN instead
 // of a device that hangs for good.
+#if ARES_HIP
+#define ARES_Q4_MAX_POLLS ARES_EXPERT_MAX_POLLS
+#else
 #define ARES_Q4_MAX_POLLS 0xF0000000u
+#endif
 
 static __device__ __forceinline__ uint32_t ares_q4_value_bytes(uint32_t ty) {
     return ty == ARES_Q4_F32 ? 4u : 2u;
@@ -378,7 +382,12 @@ static __device__ __forceinline__ bool ares_q4_wait(const uint32_t* flag, uint32
         if (++polls == ARES_Q4_MAX_POLLS) {
             return false;
         }
+        ARES_POLL_PAUSE
     }
+#if ARES_HIP
+    // What the flag announces came from another device (expert_layout.cuh).
+    ares_hip_arrived();
+#endif
     return true;
 }
 
@@ -796,6 +805,7 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
             const volatile uint32_t* r = ready;
             uint32_t polls = 0;
             while (*r < need && ++polls != ARES_Q4_MAX_POLLS) {
+                ARES_POLL_PAUSE
             }
             __threadfence();
             ready_ok = *r >= need ? 1u : 0u;
@@ -904,7 +914,7 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
     const size_t n_values = static_cast<size_t>(rows) * n;
     const size_t index = static_cast<size_t>(t) * n + group * 32 + lane;
     for (uint32_t target = 0; target <= n_peers; target++) {
-        uint8_t* base = target == 0 ? reinterpret_cast<uint8_t*>(act) : peers[target - 1].data;
+        uint8_t* base = ARES_GLOBAL(target == 0 ? reinterpret_cast<uint8_t*>(act) : peers[target - 1].data);
         if (base != nullptr) {
             if ((lane & 3) == 0) {
                 reinterpret_cast<uint32_t*>(base)[index >> 2] = packed;
@@ -922,7 +932,7 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
             // The data must be on its way before the flags that announce it.
             __threadfence_system();
             for (uint32_t k = 0; k < n_peers; k++) {
-                uint32_t* flags = peers[k].flags;
+                uint32_t* flags = ARES_GLOBAL(peers[k].flags);
                 *reinterpret_cast<volatile uint32_t*>(&flags[static_cast<size_t>(t) * (n >> 5) + group]) = token;
             }
         }
@@ -1059,7 +1069,7 @@ ARES_KERNEL ares_q4_route_split(const uint8_t* record, const uint8_t* owner, uin
         const uint32_t word = src[i];
         reinterpret_cast<uint32_t*>(own + sizeof(AresRouteHeader))[i] = word;
         for (uint32_t k = 0; k < n_peers; k++) {
-            reinterpret_cast<uint32_t*>(peers[k].data + sizeof(AresRouteHeader))[i] = word;
+            reinterpret_cast<uint32_t*>(ARES_GLOBAL(peers[k].data) + sizeof(AresRouteHeader))[i] = word;
         }
     }
     if (threadIdx.x == 0) {
@@ -1068,7 +1078,7 @@ ARES_KERNEL ares_q4_route_split(const uint8_t* record, const uint8_t* owner, uin
         // Each device's groups in the order of the record: this device's (owner 0), then
         // every peer's.
         for (uint32_t d = 0; d <= n_peers; d++) {
-            uint8_t* to = d == 0 ? own : peers[d - 1].data;
+            uint8_t* to = ARES_GLOBAL(d == 0 ? own : peers[d - 1].data);
             AresExpertGroup* mine = const_cast<AresExpertGroup*>(ares_route_groups(to, cap));
             uint32_t n_mine = 0, pairs = 0, missing = 0;
             for (uint32_t g = 0; g < head.n_groups; g++) {
@@ -1095,7 +1105,7 @@ ARES_KERNEL ares_q4_route_split(const uint8_t* record, const uint8_t* owner, uin
     if (threadIdx.x == 0 && n_peers > 0) {
         __threadfence_system();
         for (uint32_t k = 0; k < n_peers; k++) {
-            *reinterpret_cast<volatile uint32_t*>(peers[k].flags) = token;
+            *reinterpret_cast<volatile uint32_t*>(ARES_GLOBAL(peers[k].flags)) = token;
         }
     }
 }

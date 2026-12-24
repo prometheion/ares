@@ -199,8 +199,17 @@ ARES_KERNEL ares_q4_ngram_commit(const AresStep* step, const float* nrm, float* 
     }
     for (uint32_t i = 0; i < back; i++) {
         const uint32_t in = m + i;
+#if ARES_HIP
+        // Both are loaded, whichever is wanted: written as below, clang loads from a choice of two
+        // addresses, one of them in scratch memory.
+        const uint32_t row = in < back ? 0u : ares_commit_row(step, seg, in - back);
+        const float fresh = nrm[static_cast<size_t>(row) * d + ch];
+        const float kept = old[in < back ? in : 0u];
+        hist[static_cast<size_t>(i) * d + ch] = in < back ? kept : fresh;
+#else
         hist[static_cast<size_t>(i) * d + ch] =
             in < back ? old[in]
                       : nrm[static_cast<size_t>(ares_commit_row(step, seg, in - back)) * d + ch];
+#endif
     }
 }

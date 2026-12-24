@@ -2383,7 +2383,11 @@ impl Q4Kernels {
     ///   `down` on fewer blocks than the first launch does;
     /// - the device holds all blocks of the second half at once: they wait for the first's, so
     ///   a second wave of them costs more than the launch it saves (the RTX 3060's 28
-    ///   multiprocessors hold 56 blocks of eight rows, of 64 for streams of 2048).
+    ///   multiprocessors hold 56 blocks of eight rows, of 64 for streams of 2048);
+    /// - the card is NVIDIA's. The second half's blocks spin until the first half's are done,
+    ///   which ends only if a block starts no later than one with a higher number. NVIDIA's
+    ///   cards do that, HIP promises no order between the blocks of a launch, and no AMD card
+    ///   has shown it: a wrong guess hangs the card. `ARES_HIP_READ_ONE=1` tries it there.
     ///
     /// Errors as the two launches do.
     fn one_launch(
@@ -2404,6 +2408,11 @@ impl Q4Kernels {
             matrix_code(inject, hc * n)?;
         }
         matrix_code(up, rank)?;
+        if self.device.info().gfx.is_some()
+            && std::env::var_os("ARES_HIP_READ_ONE").is_none_or(|v| v != "1")
+        {
+            return Ok(None);
+        }
         let mut read = self.reads_of(down)?;
         if threads > read.max_threads {
             read = &self.read_any;

@@ -348,8 +348,16 @@ static __device__ __forceinline__ void ares_expert_gate_up(
                     }
                 }
                 slot = *entry;
+                ARES_POLL_PAUSE
             }
         }
+#if ARES_HIP
+        // The expert came after the router ran: its bytes may have reached the memory behind
+        // a cache. The barrier below empties the first cache of the block's other waves.
+        if (group->slot < 0) {
+            ares_hip_arrived();
+        }
+#endif
         slot_found = slot;
     }
     if (T::SMEM_BYTES > 0) {
@@ -363,8 +371,8 @@ static __device__ __forceinline__ void ares_expert_gate_up(
     }
     // Where the expert's gate and up are: its slot, or RAM; nowhere when it never arrived.
     const bool found = slot >= 0 || slot == ARES_EXPERT_IN_RAM;
-    const uint8_t* gate = slot >= 0 ? pool + static_cast<size_t>(slot) * stride : far_found[0];
-    const uint8_t* up = slot >= 0 ? gate + up_offset : far_found[1];
+    const uint8_t* gate = ARES_GLOBAL(slot >= 0 ? pool + static_cast<size_t>(slot) * stride : far_found[0]);
+    const uint8_t* up = ARES_GLOBAL(slot >= 0 ? gate + up_offset : far_found[1]);
 
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31;
@@ -543,7 +551,7 @@ static __device__ __forceinline__ void ares_expert_down(
             on_host = true;
             continue;
         }
-        const uint8_t* down = ares_expert_down_at(pool, stride, down_offset, slot_of, far, group.expert);
+        const uint8_t* down = ARES_GLOBAL(ares_expert_down_at(pool, stride, down_offset, slot_of, far, group.expert));
         float part[ROWS][ARES_MAX_BATCH];
 #pragma unroll
         for (int r = 0; r < ROWS; r++) {
@@ -579,15 +587,16 @@ static __device__ __forceinline__ void ares_expert_down(
 
     // The host's sums, waited for like a slot: by the one thread of the warp
     // that writes the outputs. Sums that never arrive poison the rows.
-    const float* host_sum = nullptr;
+    const ARES_ARRIVING float* host_sum = nullptr;
     bool host_lost = false;
     if (on_host && lane == 0) {
         const volatile uint32_t* done = reinterpret_cast<const volatile uint32_t*>(&host->done);
         uint32_t polls = 0;
         while (*done != mine && ++polls != ARES_EXPERT_MAX_POLLS) {
+            ARES_POLL_PAUSE
         }
         host_lost = *done != mine;
-        host_sum = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(host) + ARES_HOST_SUM_OFFSET);
+        host_sum = reinterpret_cast<const ARES_ARRIVING float*>(reinterpret_cast<const uint8_t*>(host) + ARES_HOST_SUM_OFFSET);
     }
 
 #pragma unroll
@@ -663,7 +672,7 @@ static __device__ __forceinline__ void ares_expert_down_rows(
             on_host = true;
             continue;
         }
-        const uint8_t* down = ares_expert_down_at(pool, stride, down_offset, slot_of, far, group.expert);
+        const uint8_t* down = ARES_GLOBAL(ares_expert_down_at(pool, stride, down_offset, slot_of, far, group.expert));
         if (down == nullptr) {
             // No slot even now: the gate and up kernel gave up waiting.
 #pragma unroll
@@ -725,15 +734,16 @@ static __device__ __forceinline__ void ares_expert_down_rows(
     }
 
     // The host's sums, waited for like a slot (ares_expert_down).
-    const float* host_sum = nullptr;
+    const ARES_ARRIVING float* host_sum = nullptr;
     bool host_lost = false;
     if (on_host) {
         const volatile uint32_t* done = reinterpret_cast<const volatile uint32_t*>(&host->done);
         uint32_t polls = 0;
         while (*done != mine && ++polls != ARES_EXPERT_MAX_POLLS) {
+            ARES_POLL_PAUSE
         }
         host_lost = *done != mine;
-        host_sum = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(host) + ARES_HOST_SUM_OFFSET);
+        host_sum = reinterpret_cast<const ARES_ARRIVING float*>(reinterpret_cast<const uint8_t*>(host) + ARES_HOST_SUM_OFFSET);
     }
 #pragma unroll
     for (int r = 0; r < R; r++) {

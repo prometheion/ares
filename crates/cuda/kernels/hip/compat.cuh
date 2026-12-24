@@ -119,10 +119,11 @@ static __device__ __forceinline__ uint32_t __vsub4(uint32_t a, uint32_t b) {
     return ((a | 0x80808080u) - (b & 0x7F7F7F7Fu)) ^ ((a ^ ~b) & 0x80808080u);
 }
 
-// 1 in each byte that differs, else 0.
+// 0xFF in each byte that differs, else 0.
 static __device__ __forceinline__ uint32_t __vcmpne4(uint32_t a, uint32_t b) {
     const uint32_t d = a ^ b;
-    return ((((d & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | d) >> 7) & 0x01010101u;
+    const uint32_t differs = ((((d & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | d) >> 7) & 0x01010101u;
+    return (differs << 8) - differs;
 }
 
 // c + a.lo * b.byte0 + a.hi * b.byte1 (dp2a.lo.s32.u32), or bytes 2 and 3 (dp2a.hi): signed
@@ -182,6 +183,25 @@ static __device__ __forceinline__ uint4 __ldcv(const uint4* p) {
     return v;
 }
 
+// What another device or a copy wrote while this kernel runs is read from memory from here on,
+// not from a cache: an acquire of the whole system (LLVM's AMDGPUUsage, "Memory Model GFX12";
+// `global_inv scope:SCOPE_SYS`, on RDNA 2 and 3 `buffer_gl1_inv` and `buffer_gl0_inv`).
+static __device__ __forceinline__ void ares_hip_arrived() { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, ""); }
+
+// __syncthreads() for a step whose waves share nothing but shared memory (LDS). The whole barrier
+// waits for every global load a wave has on its way and empties the first cache, so a loop that
+// loads ahead would wait for its loads at each step and read each line of the weights again.
+// Fences of LDS alone ("local", LLVM's AMDGPUUsage, "Memory Model"): global loads stay on their
+// way across it. Global writes of one wave are NOT seen by another behind it.
+static __device__ __forceinline__ void ares_hip_sync_shared() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+// A rest between two polls of a word: 64 to 128 clocks, in which the wave issues nothing.
+static __device__ __forceinline__ void ares_hip_poll_pause() { __builtin_amdgcn_s_sleep(2); }
+
 // Shared memory (LDS) has its own addresses of 32 bits. A pointer that went through an integer
 // or through lanes is one of any memory to the compiler (a flat load, which waits for both
 // memories); these two keep it one of LDS.
@@ -191,6 +211,15 @@ static __device__ __forceinline__ uint32_t ares_hip_lds(const void* p) {
 }
 #undef __cvta_generic_to_shared
 #define __cvta_generic_to_shared ares_hip_lds
+
+// A pointer into global memory, said to the compiler: one that came out of memory (an address
+// in a table, one a lane left in LDS) could point anywhere to it, and every access through it
+// becomes a flat one, which waits for LDS and global memory both.
+template <class T>
+static __device__ __forceinline__ T* ares_hip_global(T* p) {
+    // Through an integer: a cast there and back is dropped before it is made use of.
+    return (T*)reinterpret_cast<__attribute__((address_space(1))) T*>(reinterpret_cast<uintptr_t>(p));
+}
 
 #undef __trap
 #define __trap() __builtin_trap()

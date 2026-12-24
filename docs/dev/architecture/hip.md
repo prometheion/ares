@@ -116,7 +116,6 @@ Checked on 2026-12-24 with clang 23.1.7 and the headers of ROCm 10.2, without a 
 
 - all 20 modules compile for gfx1201, gfx1100 and gfx1030;
 - in tinygrad's emulator of RDNA 3 and RDNA 4 machine code the stand-ins for `ldmatrix`, `mma` and
-<<<<<<< HEAD
   the integer functions give what numpy gives, and so do the products of `products.cuh` in all
   three forms and the Q8_0 kernels for decode (`ares_mmvq_q8_0`) and for prompts in the small shape
   (`ares_mm_i8s_q8_0`, `ares_mm_f16s_q8_0`);
@@ -124,7 +123,6 @@ Checked on 2026-12-24 with clang 23.1.7 and the headers of ROCm 10.2, without a 
   only compiled (gfx1201, gfx1200, gfx1100, gfx1150, gfx1030; none spills a register). The host's
   reference of the AMD layout is tested, the kernels that read it are not;
 - the source nvcc sees is the same as before for every default class.
-=======
   the integer functions give what numpy gives, and so do the Q8_0 kernels for decode
   (`ares_mmvq_q8_0`) and for prompts (`ares_mm_i8s`, `f16s` and `hs`);
 - the source nvcc sees is the same as before for every default class;
@@ -137,7 +135,36 @@ The image tower's attention keeps its tiles in the order of AMD's matrix cores
 (`kernels/hip/tower_attention.cuh`), and in dot products on RDNA 2 or in a build with
 `ARES_HIP_PLAIN`. The sampler, the drafter's own kernels, the tower's row kernels and LoRA need no
 matrix cores; they are the same code on both vendors' cards.
->>>>>>> hip/rest
 
 An emulator shows arithmetic and layouts. It says nothing of speed, of caches or of what one card
 sees of another's writes.
+
+## The experts on AMD
+
+- **Many rows** (`expertrows*.cu`) have AMD kernels of their own: `kernels/hip/expert_tiles.cuh` (the
+  products) and `kernels/hip/expert_rows.cuh` (gate and up, down). Plan, decoders, launches, buffers
+  and results are those of the NVIDIA kernels. A lane holds one row of the weights and eight values
+  of K, as RDNA 4's matrix cores take them, reads its column of the activations straight from shared
+  memory, and the sums are put in order once at the end. RDNA 3 fetches the other eight values from
+  the lane beside.
+- **Without matrix cores** the same tile is multiplied in f32. That is the only form on RDNA 2; RDNA 3
+  and 4 have it too, with `_plain` behind the kernels' names. `ARES_HIP_PLAIN=1` takes it, so that a
+  tester can tell a fault of the matrix products from one of the rest.
+- **Shared memory** is less than on NVIDIA: two stages of 64 values instead of three or two of 128
+  (`rows_gate_up_shared`, `rows_down_shared`).
+- **A missing expert** should not be waited for inside a kernel. HIP runs all streams of a process on
+  a few hardware queues, and a kernel that spins holds its queue, in which the upload it waits for
+  may stand. The step is to be split at the layer instead, as on Vulkan (`ExpertHandoff::Split`). The
+  kernels can still wait. On RDNA 4 the copy engine writes past the L2 cache, so they empty the
+  caches after a wait and read the host's sums past them.
+- **The mixers' read in one launch** is off on AMD: its second half spins until the first half's
+  blocks are done, and HIP promises no order between the blocks of a launch. `ARES_HIP_READ_ONE=1`
+  tries it.
+
+Checked in the emulator of RDNA 4 with the crate's own tests, through a stand-in for the driver
+that runs one launch after the other: the plan, tiles, sums and missing experts of `expert_rows`,
+the router and decode kernels of `experts`, and the mixers and the selection of `q4` (built without
+calls and long branches, which the emulator does not follow). Every weight type went through every
+tile, on the matrix cores and without them. `expert_rows` and `experts` ran on RDNA 3 as well. The
+tests in which the host acts while a kernel waits cannot run there. That shows arithmetic and layout. What a kernel sees of a copy that runs beside
+it, the queues and the speed only a card can show.

@@ -58,7 +58,30 @@
 // in polls of the table entry: minutes. An expert that never arrives is a bug
 // of the caller; the rows that wanted it then get NaN instead of a device
 // that hangs for good.
+#if ARES_HIP
+// A poll goes to the card's memory and rests a while behind it (ares_hip_poll_pause): a
+// microsecond or less, so about two minutes.
+#define ARES_EXPERT_MAX_POLLS 0x08000000u
+#else
 #define ARES_EXPERT_MAX_POLLS 0xF0000000u
+#endif
+
+// What a copy of the host's writes while a kernel runs, on AMD's cards. The host does not make
+// their kernels wait unless it is asked to (`expert_handoff` in crates/gpu/src/cuda.rs says why:
+// a spinning kernel holds its hardware queue, which the copy may share), and what they read must
+// not come from a cache that was filled before the copy:
+//
+// - `ARES_ARRIVING` makes a load volatile, one that passes every cache a copy passes. For what
+//   lies beside words the kernel has read before (the host's sums behind its claims).
+// - `ares_hip_arrived` empties the caches after a wait, for what is read in bulk (an expert's
+//   weights). On RDNA 4 that is the L2 cache too: its copy engine writes past it.
+#if ARES_HIP
+#define ARES_ARRIVING volatile
+#define ARES_POLL_PAUSE ares_hip_poll_pause();
+#else
+#define ARES_ARRIVING
+#define ARES_POLL_PAUSE
+#endif
 
 // The most groups a record can have: ARES_MAX_BATCH rows of
 // ARES_EXPERT_MAX_K picks.
