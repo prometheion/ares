@@ -247,10 +247,11 @@ of those there are, and the log's line of the device says whose it goes by:
 | Intel on Linux | the kernel (`xe`, `i915`), and the driver's count | the buffers of the process |
 | any other, or a container that hides the process from those | the driver's count (`VK_EXT_memory_budget`) | what the driver says it allocated for the process; its own memory may come on top (170 to 195 MiB on the NVIDIA cards here) |
 
-The plan leaves 256 MiB of the cap for what the driver takes after the plan was made. On the RTX 4070 and the RTX 3060 no model went past its cap by `nvidia-smi`, from the load to the
-last reply ([the measurements](../dev/experiments/vulkan-cards.md)): the 27B held 8983 MiB at most
-under `--vram 9G` (9216), and Qwen4 35B-A3B 7927 under `8G` (8192). AMD and Intel cards have not
-run it.
+The plan leaves 256 MiB of the cap for what the driver takes after the plan was made. On the RTX
+4070 and the RTX 3060 no measured load went past its cap by `nvidia-smi`, from the load to the last
+reply ([the measurements](../dev/experiments/vulkan-cards.md#the-cap---vram)). Among them were the
+27B's first load, which compares its drafters, the 27B with its image tower, two models under one
+cap, and Qwen4 35B-A3B. The closest came within 216 MiB of its cap. AMD and Intel cards have not run it.
 
 <details><summary>Where the memory went on Vulkan</summary>
 

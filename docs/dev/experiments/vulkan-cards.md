@@ -67,6 +67,23 @@ two at once 42.2 tok/s together, ready after 19.8 s, 9154 and 6119 MiB at the pe
 07:28 to 07:35, load 4). With main's rings of every format (#520) merged and builds beside, 827 on Vulkan and 1074 on
 CUDA's split by layers, replies at 22.4 and 22.9, and the replies began with the same text on both.
 
+**CUDA's split by layers against main's.** The hand-over is shared code and changed for CUDA too (parcels
+of 256 rows at most, a sender that may wait on the host, a mesh for each pair). The same 27B on CUDA with
+`--split layer`, no drafter, main (17bba22a) and the branch in turn, two loads each, in an exclusive hold,
+09:42 to 09:47, load 5:
+
+| | main | the branch |
+| --- | --- | --- |
+| Three prompts of 3661 to 3670 tokens, tok/s | 1157 to 1185, mean 1168 | 1165 to 1185, mean 1173 |
+| A prompt of 14 015 tokens, tok/s | 1136, 1133 | 1140, 1137 |
+| 426 rows behind the cache, a step in two parcels where main sends one, tok/s | 688 to 696, mean 692 | 691 to 702, mean 697 |
+| Replies, tok/s | 24.0 | 23.9 |
+| Replies behind 14 015 tokens, tok/s | 23.2 | 23.1 |
+| Until the server takes requests, s | 17.8, 8.7 | 15.8, 7.8 |
+
+Prompts are as fast. Replies are 0.1 tok/s (0.4 %) lower in both loads. The branch also has what main got
+after 17bba22a (#519 to #521); which change it comes from was not looked for.
+
 **An image** in a prompt of the split 27B (`--mmproj`, the tower on one of the cards): a red circle left of a blue
 square, 640 x 400, named right, 1.9 s from the request to the end of the sentence.
 
@@ -113,7 +130,7 @@ the rate, and gives room for a longer context.
 ## The cap (`--vram`)
 
 What `nvidia-smi` showed for the process at its peak, looked at every 0.2 s from the start of the
-load to the stop; the plan had the cap less 256 MiB. Other lanes' builds ran beside these (load 15
+load to the stop; the plan had the cap less 256 MiB. Other lanes' builds ran beside these (load 10
 to 30), so their speeds are left out.
 
 | Model | Cards and cap | Peak, MiB | Cap, MiB |
@@ -122,10 +139,16 @@ to 30), so their speeds are left out.
 | Qwen3.8-27B UD-IQ2_XXS, no drafter, the context by the plan | RTX 4070, `9G` | 8983 | 9216 |
 | Qwen4-35B-A3B IQ3_XXS, `--ram 8G`, no drafter, 65 536 tokens | both, `0:7G,1:6G` | 6881 and 3540 | 7168 and 6144 |
 | Qwen4-35B-A3B IQ3_XXS, `--ram 8G`, its MTP block, 65 536 tokens | RTX 4070, `8G` | 7927 | 8192 |
+| Qwen3.8-27B UD-Q4_K_S, a first load without `--drafters`: the MTP block, DFlash2 in Q4 and Q2 and both together are loaded in turn and compared, then the chosen one serves; the context by the plan (100 352 tokens) | both, `0:11G,1:10G` | 10 965 and 9559 | 11 264 and 10 240 |
+| Qwen3.8-27B UD-Q4_K_S, its MTP block, the image tower (`--mmproj`) and a prompt with an image, the context by the plan (81 920 tokens) | both, `0:11G,1:9G` | 11 048 and 8044 | 11 264 and 9216 |
+| Qwen3.8-27B UD-IQ2_XXS with its MTP block and Qwen3.5-0.8B Q4_K_M, loaded together from a preset file, 8192 tokens each, both answering at once | RTX 4070, `10G` | 9355 | 10 240 |
 | Qwen3.5-0.8B Q4_K_M, no drafter, the context by the plan (`tests/real_vulkan_cards.rs`) | RTX 4070, `1600M` | 1264 | 1600 |
 
 The second card of the split 27B and 35B stays far under its cap, since the split by layers follows
 the cards' speed and the context is the same on both.
+
+The most a process went over its plan was 40 MiB of the 256 (the run with the image tower); without a
+cap, where the plan is the room a card has, 141 and 146 MiB were seen beside a plan of the 27B.
 
 **What NVIDIA's `heapUsage` leaves out** (NVML's count of the process less `VK_EXT_memory_budget`'s):
 4 to 9 MiB when a device has just opened, 169 MiB on the RTX 4070 and 195 MiB on the RTX 3060 after
