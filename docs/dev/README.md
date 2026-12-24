@@ -86,6 +86,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`qwen4-dense.md`](studies/qwen4-dense.md) | 2026-12-07 | The dense Qwen4 before its release: what transformers and llama.cpp say, the shape Ares plans with, the file Ares reads |
 | [`deepseek-v41-flash.md`](studies/deepseek-v41-flash.md) | 2026-12-24 | DeepSeek-V4.1-Flash before it is built (#320): its exact mathematics against the engines that run it, the files, memory and speed on 12 to 32 GB of VRAM, requirements with tests, a build order |
 | [`general-pipelines.md`](studies/general-pipelines.md) | 2026-12-24 | The two pipelines made general: where a name or an assumption decides today, what six models that may come need, the description, the table of architectures, the tests and the steps |
+| [`mistral-5-nano.md`](studies/mistral-5-nano.md) | 2026-12-24 | Mistral 5 Nano (NemoChonk-Nano-95B-A7B) before it is built (#411): its exact mathematics, the files, memory and speed on 12 GB of VRAM, what the mixture pipeline assumes that it breaks, a build order around a tiny made-up model |
 | [`kv-real-data.md`](studies/kv-real-data.md) | 2026-11-09 | The K/V formats measured on attention data captured from real models |
 | [`feature-checklist.md`](studies/feature-checklist.md) | 2026-11-11 | What the other engines have, one row per capability, and where Ares stood |
 | [`engines-survey.md`](studies/engines-survey.md) | 2026-11-09 | Techniques of other engines worth taking, by feature |
