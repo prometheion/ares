@@ -49,6 +49,9 @@ use crate::blocks::PAGE_ENTRY;
 use crate::blocks::rows::HostTable;
 use crate::blocks::slots::{self, Checkpoint, Copies, Extent, Places};
 use crate::deepseek41::config::Config;
+use crate::deepseek41::runtime::breakdown::{
+    self, ATTENTION, Breakdown, DENSE, EXPERTS, HEAD, OTHER,
+};
 use crate::deepseek41::runtime::dspark::DsparkDevice;
 use crate::deepseek41::runtime::engram::{self, EngramCache, EngramFeed, RowCacheReport};
 use crate::deepseek41::runtime::experts::BatchPicks;
@@ -116,6 +119,30 @@ fn sleep_for(wait: Duration) {
     if !wait.is_zero() {
         std::thread::sleep(wait);
     }
+}
+
+/// Opens a device span of the step's breakdown, if it is enabled.
+fn bd_start<B: MixtureGpu>(
+    breakdown: &mut Option<Breakdown<B>>,
+    step: &StepContext<'_, B>,
+    phase: u8,
+) -> Result<(), ModelError> {
+    if let Some(b) = breakdown {
+        b.start(step.device, step.stream, phase)?;
+    }
+    Ok(())
+}
+
+/// Closes the open device span of the step's breakdown, if it is enabled.
+fn bd_end<B: MixtureGpu>(
+    breakdown: &mut Option<Breakdown<B>>,
+    step: &StepContext<'_, B>,
+    phase: u8,
+) -> Result<(), ModelError> {
+    if let Some(b) = breakdown {
+        b.end(step.device, step.stream, phase)?;
+    }
+    Ok(())
 }
 
 /// How long the fill from the starting profile may stand still before the
@@ -380,6 +407,7 @@ pub struct Part<B: MixtureGpu> {
     draft_probs: Vec<f32>,
     draft_count: u32,
     draft_ms: f64,
+    breakdown: Option<Breakdown<B>>,
 }
 
 fn put_u32(buf: &mut [u8], at: usize, value: u32) {
@@ -998,6 +1026,7 @@ impl<B: MixtureGpu> Part<B> {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0.0f32)
             .max(0.0);
+        let breakdown = breakdown::enabled().then(Breakdown::new);
         Ok(Self {
             config: config.clone(),
             late,
@@ -1076,6 +1105,7 @@ impl<B: MixtureGpu> Part<B> {
             draft_probs: Vec::new(),
             draft_count: 0,
             draft_ms: 0.0,
+            breakdown,
         })
     }
 
@@ -1565,6 +1595,10 @@ impl<B: MixtureGpu> Part<B> {
 
     /// Enqueues one step of up to `max_rows` rows on the stream.
     pub fn enqueue(&mut self, step: &StepContext<'_, B>) -> Result<Option<Logits>, ModelError> {
+        let step_started = Instant::now();
+        if let Some(b) = &mut self.breakdown {
+            b.begin();
+        }
         // The warm-up and the steps that measure what a step costs run token 0 at every
         // position: their routes must not teach the store's heat or move the profile's
         // hottest experts out of VRAM.
@@ -1763,11 +1797,18 @@ impl<B: MixtureGpu> Part<B> {
         // and sorted by offset while the attention staging runs.
         let mut engram_cursor = 0usize;
         let mut engram_batch = if self.config.engram.is_some() {
+            let ask_started = Instant::now();
+            if let Some(b) = &mut self.breakdown {
+                b.begin_engram(&self.engram);
+            }
             let batch = self.start_engram_batch(&mut metas, &mut engram_cursor)?;
             if let Some(active) = &batch {
                 self.engram
                     .ask_rows(&active.requests)
                     .map_err(|e| ModelError::Invalid(format!("Engram feed: {e}")))?;
+            }
+            if let Some(b) = &mut self.breakdown {
+                b.engram_ask(ask_started.elapsed());
             }
             batch
         } else {
@@ -1829,13 +1870,24 @@ impl<B: MixtureGpu> Part<B> {
         // Collect each Engram batch and advance the feed's sequence windows.
         if self.config.engram.is_some() {
             while let Some(active) = engram_batch.take() {
+                let wait_started = Instant::now();
                 self.finish_engram_batch(active)?;
+                if let Some(b) = &mut self.breakdown {
+                    b.engram_wait(wait_started.elapsed());
+                }
+                let ask_started = Instant::now();
                 engram_batch = self.start_engram_batch(&mut metas, &mut engram_cursor)?;
                 if let Some(next) = &engram_batch {
                     self.engram
                         .ask_rows(&next.requests)
                         .map_err(|e| ModelError::Invalid(format!("Engram feed: {e}")))?;
                 }
+                if let Some(b) = &mut self.breakdown {
+                    b.engram_ask(ask_started.elapsed());
+                }
+            }
+            if let Some(b) = &mut self.breakdown {
+                b.end_engram(&self.engram);
             }
         }
 
@@ -1920,6 +1972,7 @@ impl<B: MixtureGpu> Part<B> {
         let rows_bytes = (rows * 4) as u64;
         let engram_bytes =
             if self.config.engram.is_some() { (rows as u64) * self.engram_row_bytes } else { 0 };
+        bd_start(&mut self.breakdown, step, OTHER)?;
         // SAFETY: every source is pinned memory filled above and not rewritten
         // until this step has run; every destination has the same size.
         unsafe {
@@ -1951,6 +2004,7 @@ impl<B: MixtureGpu> Part<B> {
                 )?;
             }
         }
+        bd_end(&mut self.breakdown, step, OTHER)?;
 
         let mut any_wanted = false;
         for meta in &metas {
@@ -2063,13 +2117,21 @@ impl<B: MixtureGpu> Part<B> {
             result = Err(error);
         }
         if result.is_ok() {
+            let sync_started = Instant::now();
             if let Err(error) = step.stream.synchronize() {
                 result = Err(error.into());
             } else if batch {
                 self.usage.end_rows(rows as u64);
             }
+            if let Some(b) = &mut self.breakdown {
+                b.final_sync(sync_started.elapsed());
+            }
         } else {
+            let sync_started = Instant::now();
             let _ = step.stream.synchronize();
+            if let Some(b) = &mut self.breakdown {
+                b.final_sync(sync_started.elapsed());
+            }
         }
         let ended = self.end_expert_batch();
         if result.is_ok() {
@@ -2078,6 +2140,29 @@ impl<B: MixtureGpu> Part<B> {
             let _ = ended;
         }
         self.usage.save_if_due();
+        let total_ms = step_started.elapsed().as_secs_f64() * 1e3;
+        if result.is_ok() {
+            let stats = if self.breakdown.is_some() { Some(self.store.take_stats()) } else { None };
+            if let Some(b) = &mut self.breakdown {
+                let kind = if rows == 1 && !batch {
+                    "decode"
+                } else if batch {
+                    "prompt"
+                } else {
+                    "wide"
+                };
+                let detail = if batch {
+                    "batch"
+                } else if rows == 1 {
+                    "row"
+                } else {
+                    "rows"
+                };
+                b.log(kind, detail, rows, batch, total_ms, stats.as_ref());
+            }
+        } else if let Some(b) = &mut self.breakdown {
+            b.begin();
+        }
         result?;
         if !any_wanted {
             return Ok(None);
@@ -2254,6 +2339,7 @@ impl<B: MixtureGpu> Part<B> {
             (r >= base && r - base < ds.tap_rows() as usize).then_some((r - base) as u32)
         });
 
+        bd_start(&mut self.breakdown, step, DENSE)?;
         // Residual streams start as the token embedding rounded to bf16.
         // SAFETY: the staged embedding row and `h` hold one row's values; the
         // row's buffers are sized by `Frame`.
@@ -2289,6 +2375,9 @@ impl<B: MixtureGpu> Part<B> {
             };
             if work == LayerWork::Skip {
                 break;
+            }
+            if layer > 0 {
+                bd_start(&mut self.breakdown, step, DENSE)?;
             }
             let lw = self.layout.layers[layer].clone();
             let ratio = self.config.attention.compress_ratios[layer];
@@ -2349,6 +2438,8 @@ impl<B: MixtureGpu> Part<B> {
                         x,
                     )?;
                 }
+                bd_end(&mut self.breakdown, step, DENSE)?;
+                bd_start(&mut self.breakdown, step, ATTENTION)?;
                 self.attention(
                     step,
                     r,
@@ -2361,6 +2452,7 @@ impl<B: MixtureGpu> Part<B> {
                     &mut selected,
                     true,
                 )?;
+                bd_end(&mut self.breakdown, step, ATTENTION)?;
                 break;
             }
 
@@ -2408,7 +2500,11 @@ impl<B: MixtureGpu> Part<B> {
                 )?;
             }
 
+            bd_end(&mut self.breakdown, step, DENSE)?;
+            bd_start(&mut self.breakdown, step, ATTENTION)?;
             self.attention(step, r, layer, slot, pos, ratio, meta.replay, x, &mut selected, false)?;
+            bd_end(&mut self.breakdown, step, ATTENTION)?;
+            bd_start(&mut self.breakdown, step, DENSE)?;
 
             let attn_out = self.at(self.frame.attn_out);
             // SAFETY: as above: all scratch and weights are alive and sized.
@@ -2451,15 +2547,18 @@ impl<B: MixtureGpu> Part<B> {
             }
 
             self.moe(step, layer, x)?;
+            bd_start(&mut self.breakdown, step, DENSE)?;
 
             let moe_out = self.at(self.frame.moe_out);
             // SAFETY: as above.
             unsafe {
                 self.ds4.hc_post(stream, moe_out, h2, post, comb, n as u32, hc as u32, 1, h)?;
             }
+            bd_end(&mut self.breakdown, step, DENSE)?;
         }
 
         if let Some(ordinal) = meta.wanted {
+            bd_start(&mut self.breakdown, step, HEAD)?;
             // Final hyper-connection mix and output norm.
             let final_x = self.at(self.frame.x);
             // SAFETY: `pre_lag` holds the last layer's ffn pre gates;
@@ -2481,6 +2580,7 @@ impl<B: MixtureGpu> Part<B> {
                 .at(self.frame.logits)
                 .offset(u64::from(ordinal) * u64::from(self.config.n_vocab as u32) * 4);
             self.matvec_exact(step, &self.layout.output, final_x, logits)?;
+            bd_end(&mut self.breakdown, step, HEAD)?;
         }
         Ok(())
     }
@@ -3706,6 +3806,9 @@ impl<B: MixtureGpu> Part<B> {
         if layer == candidate_source {
             selected.candidate = true;
         }
+        if let Some(b) = &mut self.breakdown {
+            b.end(step.device, step.stream, ATTENTION)?;
+        }
         let cell_bytes = cell_stride as usize * 4;
         // SAFETY: the selection kernels have run on this stream before the
         // copies read their outputs; the pinned buffers hold the bytes read.
@@ -3717,7 +3820,11 @@ impl<B: MixtureGpu> Part<B> {
                 cell_bytes,
             )?;
         }
+        let sync_started = Instant::now();
         step.stream.synchronize()?;
+        if let Some(b) = &mut self.breakdown {
+            b.select_sync(sync_started.elapsed());
+        }
         let mut count_bytes = [0u8; 4];
         count_bytes.copy_from_slice(&self.select_counts_stage[..4]);
         let count = u32::from_le_bytes(count_bytes);
@@ -3773,6 +3880,9 @@ impl<B: MixtureGpu> Part<B> {
                 ranges_bytes,
             )?;
         }
+        if let Some(b) = &mut self.breakdown {
+            b.start(step.device, step.stream, ATTENTION)?;
+        }
         selected.ready = true;
         selected.count = total;
         Ok(())
@@ -3825,13 +3935,18 @@ impl<B: MixtureGpu> Part<B> {
                 1,
             )?;
         }
+        bd_end(&mut self.breakdown, step, DENSE)?;
         let logit_bytes = self.config.experts.count * 4;
         // SAFETY: the pinned staging holds one f32 per expert and is not
         // written until this copy has been synchronized.
         unsafe {
             stream.copy_to_host(self.route_logits_stage.as_mut_ptr(), logits, logit_bytes)?;
         }
+        let sync_started = Instant::now();
         stream.synchronize()?;
+        if let Some(b) = &mut self.breakdown {
+            b.router_sync(sync_started.elapsed());
+        }
         let logits_host: Vec<f32> = self.route_logits_stage[..logit_bytes]
             .as_chunks::<4>()
             .0
@@ -3932,6 +4047,7 @@ impl<B: MixtureGpu> Part<B> {
         // The shared expert does not depend on the routed picks: enqueue it
         // while the misses of the layer are on their way to VRAM, into a
         // buffer the routed rounds do not use.
+        bd_start(&mut self.breakdown, step, DENSE)?;
         self.matvec(step, &shared_gate, x, gate)?;
         self.matvec(step, &shared_up, x, up)?;
         // SAFETY: gate/up hold one row of `ff`, shared_act has the prepared
@@ -3948,8 +4064,10 @@ impl<B: MixtureGpu> Part<B> {
                 n as u32,
             )?;
         }
+        bd_end(&mut self.breakdown, step, DENSE)?;
         for pass in 0..2 {
             if pass == 1 && missing > 0 {
+                let wait_started = Instant::now();
                 let deadline = Instant::now() + STORE_WAIT;
                 loop {
                     self.store.poll().map_err(store_error)?;
@@ -3969,6 +4087,17 @@ impl<B: MixtureGpu> Part<B> {
                     }
                     std::hint::spin_loop();
                 }
+                if let Some(b) = &mut self.breakdown {
+                    b.store_spin(wait_started.elapsed());
+                }
+            }
+            let pass_has = if pass == 0 {
+                ids.iter().any(|&expert| resident.contains(&expert))
+            } else {
+                ids.iter().any(|&expert| !resident.contains(&expert))
+            };
+            if pass_has {
+                bd_start(&mut self.breakdown, step, EXPERTS)?;
             }
             for (index, &expert) in ids.iter().enumerate() {
                 let is_resident = resident.contains(&expert);
@@ -4003,12 +4132,16 @@ impl<B: MixtureGpu> Part<B> {
                     )?;
                 }
             }
+            if pass_has {
+                bd_end(&mut self.breakdown, step, EXPERTS)?;
+            }
         }
 
         // Add the routed contributions in pick order, whatever order the tiers
         // let them be computed in, so a residency change cannot change the sum.
         // SAFETY: every contribution was written before this code on the same
         // stream, and out/shared_result are live scratch rows.
+        bd_start(&mut self.breakdown, step, DENSE)?;
         unsafe {
             for (index, &weight) in weights.iter().enumerate() {
                 let contrib = contrib_base.offset(index as u64 * n as u64 * 4);
@@ -4016,6 +4149,7 @@ impl<B: MixtureGpu> Part<B> {
             }
             self.ds4.weighted_add_f32(stream, out, shared_result, n as u32, 1.0)?;
         }
+        bd_end(&mut self.breakdown, step, DENSE)?;
         self.store.finished(layer, &picks);
         Ok(())
     }

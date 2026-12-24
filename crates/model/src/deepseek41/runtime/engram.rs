@@ -1977,6 +1977,14 @@ impl EngramFeed {
         self.store.as_ref().map_or_else(CacheStats::default, Store::cache_stats)
     }
 
+    /// The counters of the Engram table's reader, by read class.
+    pub fn reader_stats(&self) -> ares_io::Stats {
+        match &self.store {
+            Some(Store::Disk(disk)) => disk.reader.stats(),
+            _ => ares_io::Stats::default(),
+        }
+    }
+
     /// The staged rows of the step, in the layout of [`StagedRows`].
     pub fn rows(&self) -> Result<StagedRows> {
         let Some(e) = &self.engram else {

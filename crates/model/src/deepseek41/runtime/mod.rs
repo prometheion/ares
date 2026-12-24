@@ -29,6 +29,7 @@
 //! source of their own; the selected cells become the compressed attention
 //! ranges.
 
+mod breakdown;
 mod device;
 mod dspark;
 pub mod engram;
