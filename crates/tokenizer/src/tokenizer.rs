@@ -9,9 +9,9 @@ use crate::bpe::encode_word;
 use crate::cache::{MAX_WORD, WordCache};
 use crate::chat::{ChatError, ChatOptions, ChatTemplate, Message};
 use crate::error::{Error, Result};
-use crate::pretok;
+use crate::pretok::{self, Rules};
 use crate::unicode::{classes, sanitize};
-use crate::vocab::{Pre, SpecialTokens, Vocab, attr};
+use crate::vocab::{SpecialTokens, Vocab, attr};
 
 /// How [`Tokenizer::encode`] treats the text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,7 +79,7 @@ pub struct Tokenizer {
     /// Tells caches of words apart; one per tokenizer built.
     id: u64,
     vocab: Vocab,
-    pre: Pre,
+    rules: Rules,
     /// The tokens a text can spell out, longest text first, in the order in which
     /// they cut the text. With `parse_special` all of them; without, only the user
     /// defined ones.
@@ -104,11 +104,11 @@ impl Tokenizer {
     /// # Errors
     ///
     /// The file has no vocabulary, or one this engine does not implement: a
-    /// `tokenizer.ggml.model` other than `gpt2`, a `tokenizer.ggml.pre` other
-    /// than `qwen35` and `qwen4`, a vocabulary with byte tokens, or merges that do not
+    /// `tokenizer.ggml.model` other than `gpt2`, a `tokenizer.ggml.pre` that the table
+    /// of `pretok.rs` does not have, a vocabulary with byte tokens, or merges that do not
     /// produce tokens. The error names what it found.
     pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
-        let (vocab, pre) = Vocab::load(gguf)?;
+        let (vocab, rules) = Vocab::load(gguf)?;
         // The order in which llama.cpp cuts: the longest text first. Among texts
         // of equal length it is not defined; the lower id goes first here.
         let mut ids: Vec<u32> = (0..vocab.len() as u32)
@@ -126,7 +126,7 @@ impl Tokenizer {
         let mut tokenizer = Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             vocab,
-            pre,
+            rules,
             markers_all,
             markers_user,
             chat: None,
@@ -247,14 +247,7 @@ impl Tokenizer {
     pub fn pre_tokenize(&self, text: impl AsRef<[u8]>) -> Vec<Vec<u8>> {
         let text = sanitize(text.as_ref());
         let mut words = Vec::new();
-        match self.pre {
-            Pre::Qwen35 | Pre::Qwen4 => {
-                pretok::split(&text, classes(), |w| words.push(w.to_vec()));
-            }
-            Pre::Inkling2 => {
-                pretok::split_inkling2(&text, classes(), |w| words.push(w.to_vec()));
-            }
-        }
+        pretok::split(&text, self.rules, classes(), |w| words.push(w.to_vec()));
         words
     }
 
@@ -263,51 +256,31 @@ impl Tokenizer {
         let text = sanitize(text);
         let (merges, byte_token) = (&self.vocab.merges, &self.vocab.byte_token);
         let whole = &self.vocab.whole_words;
-        // A word of the pre-tokenizer: with `Pre::Qwen4` a word that is a token is that
-        // token, else BPE builds it.
+        // A word of the pre-tokenizer: where the rules say so, one that is a token is
+        // that token, else BPE builds it.
         let word_tokens = |word: &[u8], out: &mut Vec<u32>| match whole.get(word) {
             Some(&id) => out.push(id),
             None => encode_word(merges, byte_token, word, out),
         };
         // Short texts do not repeat enough to pay for filling a cache.
         if text.len() < CACHE_FROM {
-            match self.pre {
-                Pre::Qwen35 | Pre::Qwen4 => {
-                    pretok::split(&text, classes(), |word| word_tokens(word, out));
-                }
-                Pre::Inkling2 => {
-                    pretok::split_inkling2(&text, classes(), |word| word_tokens(word, out));
-                }
-            }
+            pretok::split(&text, self.rules, classes(), |word| word_tokens(word, out));
             return;
         }
         CACHE.with_borrow_mut(|cache| {
             let cache = cache.get_or_insert_with(|| WordCache::new(self.id));
             cache.belong_to(self.id);
-            match self.pre {
-                Pre::Qwen35 | Pre::Qwen4 => pretok::split(&text, classes(), |word| {
-                    if word.len() > MAX_WORD {
-                        return word_tokens(word, out);
-                    }
-                    if let Some(tokens) = cache.get(word) {
-                        return out.extend_from_slice(tokens);
-                    }
-                    let from = out.len();
-                    word_tokens(word, out);
-                    cache.put(word, &out[from..]);
-                }),
-                Pre::Inkling2 => pretok::split_inkling2(&text, classes(), |word| {
-                    if word.len() > MAX_WORD {
-                        return word_tokens(word, out);
-                    }
-                    if let Some(tokens) = cache.get(word) {
-                        return out.extend_from_slice(tokens);
-                    }
-                    let from = out.len();
-                    word_tokens(word, out);
-                    cache.put(word, &out[from..]);
-                }),
-            }
+            pretok::split(&text, self.rules, classes(), |word| {
+                if word.len() > MAX_WORD {
+                    return word_tokens(word, out);
+                }
+                if let Some(tokens) = cache.get(word) {
+                    return out.extend_from_slice(tokens);
+                }
+                let from = out.len();
+                word_tokens(word, out);
+                cache.put(word, &out[from..]);
+            });
         });
     }
 

@@ -22,7 +22,10 @@ them (`o200k_words`), and the classes of a code point as the scanners ask them
 (crates/tokenizer/src/pretok.rs, crates/tokenizer/src/unicode.rs); and the
 table of Unicode classes and case that src/unicode-data.cpp at that commit
 holds, which crates/tokenizer/tools/gen_unicode.py turns into
-crates/tokenizer/src/unicode_table.rs.
+crates/tokenizer/src/unicode_table.rs. From src/llama-vocab.cpp at commit
+50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb: the words of the `tekken-num3`
+pre-tokenizer and the texts of the tokens that end a turn
+(crates/tokenizer/src/pretok.rs).
 From its server (tools/server at commit d92ea9bb126ab957849dd0c0f1f881a64de7dc86):
 the request member `return_progress`, the stream's `prompt_progress` and when
 it is sent (server-task.cpp, server-context.cpp; in

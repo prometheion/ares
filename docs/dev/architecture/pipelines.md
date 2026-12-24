@@ -116,6 +116,27 @@ by layer and lent VRAM are the pipeline's. Flash-Next and Qwen4-35B-A3B are two 
 architecture. A third mixture (another router, no n-gram table, no stream mixer) must need only
 a builder.
 
+### Tokenizer and chat template
+
+Neither belongs to an architecture: both are read off the file, in `ares-tokenizer`.
+
+**A pre-tokenizer is a record of rules** (`Rules` in `crates/tokenizer/src/pretok.rs`), and the
+table `PRE_TOKENIZERS` gives the record for a name (`tokenizer.ggml.pre`). One scanner runs them
+all. A model whose words follow the rules there needs one row. A name the table does not have is
+refused with the names it has.
+
+| Rule | Values |
+| --- | --- |
+| `letters` | letters and marks together (Qwen); split where a capital follows a lowercase letter (Muse Glimmer, Mistral) |
+| `digits` | one by one; three from the left; groups of three from the right (Mistral) |
+| `contractions` | a word of their own; part of the word in front; nothing special |
+| `slashes` | whether punctuation takes the `/` behind it |
+| `whole_words` | whether a word that is a token is that token, whatever the merges would build |
+| `ends_of_turn` | the texts of the tokens that end a turn, also where the file does not name them |
+
+Rows are held to llama.cpp: the golden ids of the corpus, and millions of texts through
+`examples/fuzz.rs`.
+
 ## Qwen4 dense
 
 Qwen4-27B (announced, not released) is a dense model of Qwen4-35B-A3B's architecture: Gated

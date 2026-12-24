@@ -29,8 +29,9 @@ pub enum Error {
     },
     /// `tokenizer.ggml.pre` names a pre-tokenizer this engine does not implement.
     #[error(
-        "pre-tokenizer '{pre}' is not supported (only 'qwen35', 'qwen4' and 'inkling2' are); \
-         the engine implements the pre-tokenizers of the models it runs and nothing older"
+        "pre-tokenizer '{pre}' is not supported (only {} are); \
+         the engine implements the pre-tokenizers of the models it runs and nothing older",
+        known_pre_tokenizers()
     )]
     UnsupportedPre {
         /// The value of `tokenizer.ggml.pre`.
@@ -58,3 +59,11 @@ pub enum Error {
 
 /// A result with the tokenizer's [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The names of the pre-tokenizers there are, for a message: `'a', 'b' and 'c'`.
+fn known_pre_tokenizers() -> String {
+    let names: Vec<String> =
+        crate::pretok::PRE_TOKENIZERS.iter().map(|(name, _)| format!("'{name}'")).collect();
+    let (last, others) = names.split_last().expect("the table has rows");
+    format!("{} and {last}", others.join(", "))
+}

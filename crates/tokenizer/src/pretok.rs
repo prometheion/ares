@@ -1,384 +1,386 @@
-//! The pre-tokenizer `qwen35`: text into the words that BPE merges inside.
+//! Pre-tokenizers: text into the words that BPE merges inside.
 //!
-//! It is this regular expression, from the model's `tokenizer.json`:
+//! A pre-tokenizer is a record of rules ([`Rules`]), and a model file names it
+//! (`tokenizer.ggml.pre`, the table [`PRE_TOKENIZERS`]). One scanner runs every record. The
+//! words come from these alternatives, the first that fits at a place wins:
 //!
 //! ```text
-//! (?i:'s|'t|'re|'ve|'m|'ll|'d)
-//! | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
-//! | \p{N}
-//! | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
-//! | \s*[\r\n]+
-//! | \s+(?!\S)
-//! | \s+
+//! (?i:'s|'t|'re|'ve|'m|'ll|'d)                     where contractions come first
+//! | a word of letters, one other character in front of it (Letters)
+//! | \p{N}, \p{N}{1,3} or groups of three from the right (Digits)
+//! |  ?[^\s\p{L}\p{N}]+[\r\n]*                      punctuation; with `slashes` [\r\n/]*
+//! | \s*[\r\n]+ | \s+(?!\S) | \s+
 //! ```
 //!
-//! llama.cpp does not run the expression; it runs a hand-written scanner
-//! (`unicode_regex_split_custom_qwen35`) that follows it alternative by
-//! alternative, and this is that scanner on UTF-8 bytes. Where the scanner and
-//! the expression could differ, the scanner is what the engine reproduces, and
-//! the tests compare with llama.cpp itself.
+//! llama.cpp writes them as regular expressions (`llama_vocab_get_bpe_pre` in
+//! `src/llama-vocab.cpp`) and runs hand-written scanners for some. This is one scanner over
+//! UTF-8 bytes that follows them alternative by alternative. Where a scanner and the expression
+//! could differ, llama.cpp's scanner is what the engine reproduces, and the tests compare with
+//! llama.cpp itself.
+//!
+//! Ported from llama.cpp (`https://github.com/ggml-org/llama.cpp`), `src/llama-vocab.cpp` and
+//! `src/unicode.cpp`: the words of `qwen35` (`unicode_regex_split_custom_qwen35`) and the
+//! GPT-4o words with Unicode case (`o200k_words`, `inkling2`) at commit
+//! `517de4be6d22b2a9d6612a384d8d4520ba519cd5`, and `tekken-num3` at commit
+//! `50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb`.
 
-use crate::unicode::{Classes, cpt_at};
-use crate::unicode_table::{LETTER, LOWER, MARK, NUMBER, OTHER, SPACE, TITLE, UPPER};
+use crate::unicode::{Class, Classes, cpt_at};
+use crate::unicode_table::{LETTER, LOWER, MARK, NUMBER, SPACE, TITLE, UPPER};
+
+/// How a run of letters becomes words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Letters {
+    /// `[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+`: letters and marks are one word, and a mark is no
+    /// punctuation.
+    Together,
+    /// A capital after a lowercase letter starts a word, in any script:
+    ///
+    /// ```text
+    ///   [^\r\n\p{L}\p{N}]? [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]* [\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+    /// | [^\r\n\p{L}\p{N}]? [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+ [\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+    /// ```
+    ///
+    /// The case of a letter comes from llama.cpp's own table (`unicode_table.rs`), where the
+    /// letters without one (`Lm`, `Lo`) and the marks are in both sets.
+    ByCase,
+}
+
+/// How a run of number characters becomes words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Digits {
+    /// Each alone: `\p{N}`.
+    Single,
+    /// Three at a time from the left: `\p{N}{1,3}`. `1234567` is `123`, `456`, `7`.
+    Threes,
+    /// Three at a time, counted from the right as one writes thousands:
+    /// `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`. `1234567` is `1`, `234`, `567`.
+    ThreesFromRight,
+}
+
+/// Where the English contractions (`'s 't 're 've 'm 'll 'd`, in either case) go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Contractions {
+    /// Each is a word of its own, before everything else.
+    Apart,
+    /// Each belongs to the word of letters in front of it.
+    WithWord,
+    /// They are nothing special.
+    None,
+}
+
+/// The rules of one pre-tokenizer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rules {
+    pub(crate) letters: Letters,
+    pub(crate) digits: Digits,
+    pub(crate) contractions: Contractions,
+    /// Whether punctuation takes the `/` behind it, as it takes line breaks.
+    pub(crate) slashes: bool,
+    /// Whether a word that is a token of the vocabulary is that token, whatever the merges
+    /// would build (llama.cpp's `ignore_merges`, as tiktoken encodes).
+    pub(crate) whole_words: bool,
+    /// The texts of the tokens that end a turn. They end a generation also where the file does
+    /// not name them, and the first the vocabulary has is the end of a turn when the file names
+    /// none (`tokenizer.ggml.eot_token_id`).
+    pub(crate) ends_of_turn: &'static [&'static str],
+}
+
+/// The pre-tokenizers by the name a model file gives (`tokenizer.ggml.pre`). A model whose
+/// words follow these rules needs one more row.
+pub(crate) const PRE_TOKENIZERS: &[(&str, Rules)] = &[
+    // The Qwen3.5 family and everything that builds on it.
+    ("qwen35", QWEN35),
+    // Qwen4: the words of Qwen3.5.
+    ("qwen4", Rules { whole_words: true, ..QWEN35 }),
+    // Muse Glimmer: the words of GPT-4o.
+    (
+        "inkling2",
+        Rules {
+            letters: Letters::ByCase,
+            digits: Digits::Threes,
+            contractions: Contractions::WithWord,
+            slashes: true,
+            whole_words: true,
+            ends_of_turn: &["<|eot|>", "<|end_of_text|>"],
+        },
+    ),
+    // Mistral 5 Nano (NemoChonk).
+    (
+        "tekken-num3",
+        Rules {
+            letters: Letters::ByCase,
+            digits: Digits::ThreesFromRight,
+            contractions: Contractions::None,
+            slashes: true,
+            whole_words: true,
+            ends_of_turn: &["</s>"],
+        },
+    ),
+];
+
+const QWEN35: Rules = Rules {
+    letters: Letters::Together,
+    digits: Digits::Single,
+    contractions: Contractions::Apart,
+    slashes: false,
+    whole_words: false,
+    ends_of_turn: &["<|im_end|>", "<|endoftext|>"],
+};
+
+/// The rules of the pre-tokenizer `name`.
+pub(crate) fn rules(name: &str) -> Option<Rules> {
+    PRE_TOKENIZERS.iter().find(|(known, _)| *known == name).map(|(_, rules)| *rules)
+}
 
 /// Cuts `text` into words and calls `emit` with each, in order. The words
 /// cover the text without gaps. `text` must be valid UTF-8 by llama.cpp's
 /// rules, that is, the result of [`crate::unicode::sanitize`].
-pub(crate) fn split<'a>(text: &'a [u8], classes: &Classes, mut emit: impl FnMut(&'a [u8])) {
-    let mut start = 0;
-    while start < text.len() {
-        let end = word_end(text, start, classes);
-        emit(&text[start..end]);
-        start = end;
-    }
-}
-
-/// Whether `c` is the letter `lower` or its capital, for the ASCII letters the
-/// contractions are made of. llama.cpp lower-cases with its own table, which
-/// maps no other code point to one of these letters.
-#[inline(always)]
-fn is_ci(c: u32, lower: u8) -> bool {
-    c == u32::from(lower) || c == u32::from(lower - 32)
-}
-
-/// Where the word that starts at `p` ends. `p` is the start of a character.
-fn word_end(text: &[u8], p: usize, classes: &Classes) -> usize {
-    let n = text.len();
-    let (c0, l0) = cpt_at(text, p);
-    let k0 = classes.class(c0);
-    let p1 = p + l0;
-
-    // 's 't 're 've 'm 'll 'd, in either case
-    if c0 == u32::from(b'\'') && p1 < n {
-        let (c1, l1) = cpt_at(text, p1);
-        if is_ci(c1, b's') || is_ci(c1, b't') || is_ci(c1, b'm') || is_ci(c1, b'd') {
-            return p1 + l1;
-        }
-        let p2 = p1 + l1;
-        if p2 < n {
-            let (c2, l2) = cpt_at(text, p2);
-            if (is_ci(c1, b'r') && is_ci(c2, b'e'))
-                || (is_ci(c1, b'v') && is_ci(c2, b'e'))
-                || (is_ci(c1, b'l') && is_ci(c2, b'l'))
-            {
-                return p2 + l2;
-            }
-        }
-    }
-
-    // One character that is not a line break or a number, then letters and
-    // marks. The first character may itself be the first letter.
-    if c0 != u32::from(b'\r') && c0 != u32::from(b'\n') && k0 != NUMBER {
-        let starts_run = |k: u8| k == LETTER || k == MARK;
-        let next_starts_run = p1 < n && starts_run(classes.class(cpt_at(text, p1).0));
-        if starts_run(k0) || next_starts_run {
-            let mut q = p1;
-            while q < n {
-                let (c, l) = cpt_at(text, q);
-                if !starts_run(classes.class(c)) {
-                    break;
-                }
-                q += l;
-            }
-            return q;
-        }
-    }
-
-    // A single number character; the model reads digits one at a time.
-    if k0 == NUMBER {
-        return p1;
-    }
-
-    // An optional space, then characters that are none of white space, letter,
-    // mark and number, then any line breaks. After a space the run starts at
-    // the next character, and when that one is a letter, mark, number or white
-    // space the space stands alone (below).
-    let after_space = if c0 == u32::from(b' ') { Some(p1) } else { None };
-    let first_k = match after_space {
-        Some(q) if q < n => classes.class(cpt_at(text, q).0),
-        Some(_) => OTHER,
-        None => k0,
-    };
-    if first_k == OTHER {
-        let mut q = after_space.unwrap_or(p);
-        while q < n {
-            let (c, l) = cpt_at(text, q);
-            if classes.class(c) != OTHER {
-                break;
-            }
-            q += l;
-        }
-        while q < n && (text[q] == b'\r' || text[q] == b'\n') {
-            q += 1;
-        }
-        return q;
-    }
-
-    // What is left starts with white space. Line breaks end a word: the word
-    // reaches the last one of the white space run.
-    let mut q = p;
-    let mut last_start = p;
-    let mut count = 0usize;
-    let mut after_last_break = 0;
-    while q < n {
-        let (c, l) = cpt_at(text, q);
-        if classes.class(c) != SPACE {
-            break;
-        }
-        last_start = q;
-        q += l;
-        count += 1;
-        if c == u32::from(b'\r') || c == u32::from(b'\n') {
-            after_last_break = q;
-        }
-    }
-    if after_last_break > 0 {
-        return after_last_break;
-    }
-    // A run of white space that is followed by something else leaves its last
-    // character to start the next word ("  x" is " " and " x"); at the end of
-    // the text it is taken whole.
-    if count > 1 && q < n {
-        return last_start;
-    }
-    q.max(p1)
-}
-
-/// Cuts `text` into words as the `inkling2` pre-tokenizer of llama.cpp's GPT-4o family does.
-///
-/// Ported from llama.cpp (`https://github.com/ggml-org/llama.cpp`), `src/llama-vocab.cpp`
-/// (`o200k_words` and the `inkling2` pre-tokenizer) at commit
-/// `517de4be6d22b2a9d6612a384d8d4520ba519cd5` (#35163, which gave the words the Unicode case
-/// of the model's own `tokenizer.json` regex; `inkling2` was ASCII-case only before it, as
-/// at `5c008e00085f4d3e394f9a1be649284999de1326` and `075e6c7`, the build that produced
-/// `inkling2_ids.txt`'s first goldens):
-///
-/// ```text
-/// ([^\r\n\p{L}\p{N}]? [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]* [\p{Ll}\p{Lm}\p{Lo}\p{M}]+ (contraction)?)
-/// | ([^\r\n\p{L}\p{N}]? [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+ [\p{Ll}\p{Lm}\p{Lo}\p{M}]* (contraction)?)
-/// | \p{N}{1,3}
-/// |  ?[^\s\p{L}\p{N}]+[\r\n/]*
-/// | \s*[\r\n]+ | \s+(?!\S) | \s+
-/// ```
-///
-/// with the contractions `'s 't 're 've 'm 'll 'd` case-insensitive at the end of a word. The
-/// case of a letter comes from llama.cpp's own table (`unicode_table.rs`, with `Lm` and `Lo`
-/// letters, which have none, and marks in both sets).
-pub(crate) fn split_inkling2<'a>(
+pub(crate) fn split<'a>(
     text: &'a [u8],
+    rules: Rules,
     classes: &Classes,
     mut emit: impl FnMut(&'a [u8]),
 ) {
     let mut start = 0;
     while start < text.len() {
-        let end = word_end_inkling2(text, start, classes);
+        let (c, len) = cpt_at(text, start);
+        let class = classes.class(c);
+        if class == NUMBER {
+            start = numbers(text, start, rules.digits, classes, &mut emit);
+            continue;
+        }
+        let end = word_end(text, start, Char { c, class, end: start + len }, rules, classes);
         emit(&text[start..end]);
         start = end;
     }
 }
 
-fn is_alpha_class(k: u8) -> bool {
-    k == LETTER || k == MARK
+/// A character of the text.
+#[derive(Clone, Copy)]
+struct Char {
+    c: u32,
+    class: Class,
+    /// Where the next one starts.
+    end: usize,
 }
 
-/// Whether a letter or mark is in `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`: anything but a lowercase letter.
-fn is_upper(c: u32, k: u8, classes: &Classes) -> bool {
-    is_alpha_class(k) && classes.case(c) != LOWER
+/// The character at `at`, or `None` at the end of the text.
+#[inline(always)]
+fn char_at(text: &[u8], at: usize, classes: &Classes) -> Option<Char> {
+    (at < text.len()).then(|| {
+        let (c, len) = cpt_at(text, at);
+        Char { c, class: classes.class(c), end: at + len }
+    })
 }
 
-/// Whether a letter or mark is in `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`: anything but an uppercase or
-/// titlecase letter.
-fn is_lower(c: u32, k: u8, classes: &Classes) -> bool {
-    is_alpha_class(k) && !matches!(classes.case(c), UPPER | TITLE)
-}
-
-/// A letter as llama.cpp's simple case folding sees it for the ASCII contractions
-/// (`'ſ` folds to `'s` too).
-fn folded_letter(c: u32) -> Option<u8> {
-    match char::from_u32(c)? {
-        'ſ' => Some(b's'),
-        'a'..='z' => Some(c as u8),
-        'A'..='Z' => Some((c as u8) | 0x20),
-        _ => None,
-    }
-}
-
-/// The length of a case-insensitive contraction at `p` (which starts with `'`), or 0.
-fn contraction_len(text: &[u8], p: usize) -> usize {
-    if text.get(p) != Some(&b'\'') {
-        return 0;
-    }
-    let letter = |at: usize| -> Option<(u8, usize)> {
-        if at >= text.len() {
-            return None;
-        }
-        let (c, l) = cpt_at(text, at);
-        folded_letter(c).map(|letter| (letter, l))
-    };
-    let Some((c1, l1)) = letter(p + 1) else { return 0 };
-    match c1 {
-        b's' | b't' | b'm' | b'd' => 1 + l1,
-        b'r' | b'v' => match letter(p + 1 + l1) {
-            Some((b'e', l2)) => 1 + l1 + l2,
-            _ => 0,
-        },
-        b'l' => match letter(p + 1 + l1) {
-            Some((b'l', l2)) => 1 + l1 + l2,
-            _ => 0,
-        },
-        _ => 0,
-    }
-}
-
-/// The end of a GPT-4o word body at `s` (after an optional prefix), following the two
-/// ordered alternatives and their greedy quantifiers in one forward scan.
-fn body_end_inkling2(text: &[u8], s: usize, classes: &Classes) -> Option<usize> {
-    let n = text.len();
-    if s >= n {
-        return None;
-    }
-    let (c0, _) = cpt_at(text, s);
-    let k0 = classes.class(c0);
-    if !is_alpha_class(k0) {
-        return None;
-    }
-    // Alternative A: upper* lower+. The greedy upper run stops at a lowercase letter
-    // (lower+ takes from there), at the end or at a non-letter. A letter without a case
-    // and a mark are in both sets, so if the run stops at a non-letter or the end, the last
-    // one in it is where backtracking leaves upper* and lower+ begins.
-    let mut q = s;
-    let mut last_both_end = None;
-    while q < n {
-        let (c, l) = cpt_at(text, q);
-        let k = classes.class(c);
-        if !is_upper(c, k, classes) {
+/// The end of the run of characters from `at` on that `takes` accepts.
+#[inline(always)]
+fn run_end(
+    text: &[u8],
+    mut at: usize,
+    classes: &Classes,
+    mut takes: impl FnMut(Char) -> bool,
+) -> usize {
+    while let Some(next) = char_at(text, at, classes) {
+        if !takes(next) {
             break;
         }
-        if is_lower(c, k, classes) {
-            last_both_end = Some(q + l);
-        }
-        q += l;
+        at = next.end;
     }
-    if q < n {
-        let (c, l) = cpt_at(text, q);
-        let k = classes.class(c);
-        if is_lower(c, k, classes) {
-            let mut end = q + l;
-            while end < n {
-                let (c, l) = cpt_at(text, end);
-                let k = classes.class(c);
-                if !is_lower(c, k, classes) {
-                    break;
-                }
-                end += l;
-            }
-            return Some(end);
-        }
-    }
-    if let Some(end) = last_both_end {
-        return Some(end);
-    }
-    // Alternative B: upper+ lower* (with no lowercase left to take, this is the
-    // upper run alone).
-    (q > s).then_some(q)
+    at
 }
 
-fn word_end_inkling2(text: &[u8], p: usize, classes: &Classes) -> usize {
-    let n = text.len();
-    let (c0, l0) = cpt_at(text, p);
-    let k0 = classes.class(c0);
+/// Emits the words of the run of number characters that starts at `start`, and returns its end.
+/// The run is cut at once: groups from the right then cost two looks at each character, however
+/// long the run is.
+#[inline(always)]
+fn numbers<'a>(
+    text: &'a [u8],
+    start: usize,
+    digits: Digits,
+    classes: &Classes,
+    emit: &mut impl FnMut(&'a [u8]),
+) -> usize {
+    // How many characters the word at hand still takes, and how many a later one does.
+    let (mut room, group) = match digits {
+        Digits::Single => (1, 1),
+        Digits::Threes => (3, 3),
+        Digits::ThreesFromRight => {
+            let mut count = 0usize;
+            run_end(text, start, classes, |next| {
+                let number = next.class == NUMBER;
+                count += usize::from(number);
+                number
+            });
+            ((count - 1) % 3 + 1, 3)
+        }
+    };
+    let mut word = start;
+    let end = {
+        let (word, room) = (&mut word, &mut room);
+        let mut at = start;
+        while let Some(next) = char_at(text, at, classes).filter(|next| next.class == NUMBER) {
+            if *room == 0 {
+                emit(&text[*word..at]);
+                (*word, *room) = (at, group);
+            }
+            *room -= 1;
+            at = next.end;
+        }
+        at
+    };
+    emit(&text[word..end]);
+    end
+}
 
-    // Word: an optional prefix (one character that is not a line break, letter or number),
-    // then an alpha body, then an optional contraction.
-    let body = if is_alpha_class(k0) {
-        body_end_inkling2(text, p, classes)
-    } else if c0 != u32::from(b'\r')
-        && c0 != u32::from(b'\n')
-        && k0 != LETTER
-        && k0 != NUMBER
-        && p + l0 < n
+/// Where the word that starts with `first`, at `start`, ends. `first` is no number character.
+#[inline(always)]
+fn word_end(text: &[u8], start: usize, first: Char, rules: Rules, classes: &Classes) -> usize {
+    if rules.contractions == Contractions::Apart
+        && first.c == u32::from(b'\'')
+        && let Some(end) = contraction_end(text, first.end, ascii_letter)
     {
-        body_end_inkling2(text, p + l0, classes)
+        return end;
+    }
+
+    // A word of letters. One character that is not a line break or a number may stand in front
+    // of it, or the first letter itself starts it.
+    let breaks_line = |c: u32| c == u32::from(b'\r') || c == u32::from(b'\n');
+    let body = if is_letter(first.class) {
+        Some(start)
+    } else if !breaks_line(first.c)
+        && char_at(text, first.end, classes).is_some_and(|next| is_letter(next.class))
+    {
+        Some(first.end)
     } else {
         None
     };
-    if let Some(mut end) = body {
-        let c = contraction_len(text, end);
-        if c > 0 {
-            end += c;
+    if let Some(body) = body {
+        let end = match rules.letters {
+            Letters::Together => run_end(text, body, classes, |next| is_letter(next.class)),
+            Letters::ByCase => case_word_end(text, body, classes),
+        };
+        if rules.contractions == Contractions::WithWord && text.get(end) == Some(&b'\'') {
+            return contraction_end(text, end + 1, folded_letter).unwrap_or(end);
         }
         return end;
     }
 
-    // A run of one to three number characters.
-    if k0 == NUMBER {
-        let mut q = p;
-        let mut count = 0;
-        while q < n && count < 3 {
-            let (c, l) = cpt_at(text, q);
-            if classes.class(c) != NUMBER {
-                break;
-            }
-            q += l;
+    // An optional space, then punctuation: characters that are none of white space, letter and
+    // number, then any line breaks. Marks are punctuation there unless the letters take them.
+    let marks = rules.letters != Letters::Together;
+    let punctuation =
+        |class: Class| !matches!(class, SPACE | LETTER | NUMBER) && (marks || class != MARK);
+    let run = if first.c == u32::from(b' ') { first.end } else { start };
+    if char_at(text, run, classes).is_some_and(|next| punctuation(next.class)) {
+        let mut end = run_end(text, run, classes, |next| punctuation(next.class));
+        while text
+            .get(end)
+            .is_some_and(|b| matches!(b, b'\r' | b'\n') || (rules.slashes && *b == b'/'))
+        {
+            end += 1;
+        }
+        return end;
+    }
+
+    // What is left starts with white space. Line breaks end a word: the word reaches the last
+    // one of the run.
+    let (mut last, mut count, mut after_last_break) = (start, 0usize, 0);
+    let end = {
+        let mut at = start;
+        while let Some(next) = char_at(text, at, classes).filter(|next| next.class == SPACE) {
+            last = at;
+            at = next.end;
             count += 1;
-        }
-        return q;
-    }
-
-    // An optional space, then punctuation, then trailing line breaks or slashes.
-    let punct = |k: u8| k != SPACE && k != LETTER && k != NUMBER;
-    let after_space = if c0 == u32::from(b' ') && p + l0 < n {
-        let (c, _) = cpt_at(text, p + l0);
-        Some((p + l0, c, classes.class(c)))
-    } else {
-        None
-    };
-    let starts_punct = match after_space {
-        Some((_, _, k)) => punct(k),
-        None => punct(k0),
-    };
-    if starts_punct {
-        let mut q = match after_space {
-            Some((at, _, _)) => at,
-            None => p,
-        };
-        while q < n {
-            let (c, l) = cpt_at(text, q);
-            if !punct(classes.class(c)) {
-                break;
+            if breaks_line(next.c) {
+                after_last_break = at;
             }
-            q += l;
         }
-        while q < n && matches!(text[q], b'\r' | b'\n' | b'/') {
-            q += 1;
-        }
-        return q;
-    }
-
-    // White space.
-    let mut q = p;
-    let mut last_start = p;
-    let mut count = 0usize;
-    let mut after_last_break = 0;
-    while q < n {
-        let (c, l) = cpt_at(text, q);
-        if classes.class(c) != SPACE {
-            break;
-        }
-        last_start = q;
-        q += l;
-        count += 1;
-        if c == u32::from(b'\r') || c == u32::from(b'\n') {
-            after_last_break = q;
-        }
-    }
+        at
+    };
     if after_last_break > 0 {
         return after_last_break;
     }
-    if count > 1 && q < n {
-        return last_start;
+    // A run of white space that is followed by something else leaves its last character to start
+    // the next word ("  x" is " " and " x"); at the end of the text it is taken whole.
+    if count > 1 && end < text.len() {
+        return last;
     }
-    q.max(p + l0)
+    end.max(first.end)
+}
+
+#[inline(always)]
+fn is_letter(class: Class) -> bool {
+    class == LETTER || class == MARK
+}
+
+/// An ASCII letter in lower case. This is how the scanner for contractions that stand apart
+/// reads one.
+fn ascii_letter(c: u32) -> Option<u8> {
+    u8::try_from(c).ok().filter(u8::is_ascii_alphabetic).map(|c| c.to_ascii_lowercase())
+}
+
+/// A letter as the simple case folding of an expression sees it: `'ſ` folds to `'s` too.
+fn folded_letter(c: u32) -> Option<u8> {
+    if c == u32::from('ſ') { Some(b's') } else { ascii_letter(c) }
+}
+
+/// The end of a contraction whose letters start at `at`, behind the apostrophe. `letter` reads
+/// a character as one of the letters contractions are made of.
+#[inline(always)]
+fn contraction_end(text: &[u8], at: usize, letter: fn(u32) -> Option<u8>) -> Option<usize> {
+    let letter_at = |at: usize| {
+        if at >= text.len() {
+            return None;
+        }
+        let (c, len) = cpt_at(text, at);
+        letter(c).map(|c| (c, at + len))
+    };
+    let (first, end) = letter_at(at)?;
+    let second = match first {
+        b's' | b't' | b'm' | b'd' => return Some(end),
+        b'r' | b'v' => b'e',
+        b'l' => b'l',
+        _ => return None,
+    };
+    letter_at(end).filter(|(c, _)| *c == second).map(|(_, end)| end)
+}
+
+/// Whether a letter or mark is in `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`: anything but a lowercase letter.
+#[inline(always)]
+fn is_upper(next: Char, classes: &Classes) -> bool {
+    is_letter(next.class) && classes.case(next.c) != LOWER
+}
+
+/// Whether a letter or mark is in `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`: anything but an uppercase or
+/// titlecase letter.
+#[inline(always)]
+fn is_lower(next: Char, classes: &Classes) -> bool {
+    is_letter(next.class) && !matches!(classes.case(next.c), UPPER | TITLE)
+}
+
+/// The end of a word split on case ([`Letters::ByCase`]) whose letters start at `start`,
+/// following the two ordered alternatives and their greedy quantifiers in one forward scan.
+fn case_word_end(text: &[u8], start: usize, classes: &Classes) -> usize {
+    // Alternative one: upper* lower+. The greedy run of upper stops at a lowercase letter
+    // (lower+ takes from there), at the end or at something that is no letter. A letter without
+    // a case and a mark are in both sets, so if the run stops at no letter or at the end, the
+    // last of them in it is where backtracking leaves upper* and lower+ begins.
+    let mut last_both_end = None;
+    let end = run_end(text, start, classes, |next| {
+        let upper = is_upper(next, classes);
+        if upper && is_lower(next, classes) {
+            last_both_end = Some(next.end);
+        }
+        upper
+    });
+    let lower_end = run_end(text, end, classes, |next| is_lower(next, classes));
+    if lower_end > end {
+        return lower_end;
+    }
+    // Alternative two: upper+ lower*. With no lowercase letter left to take, this is the run of
+    // upper alone.
+    last_both_end.unwrap_or(end)
 }
 
 #[cfg(test)]
@@ -386,10 +388,15 @@ mod tests {
     use super::*;
     use crate::unicode::classes;
 
-    fn words(text: &str) -> Vec<&str> {
+    fn words_of<'a>(name: &str, text: &'a str) -> Vec<&'a str> {
         let mut out = Vec::new();
-        split(text.as_bytes(), classes(), |w| out.push(std::str::from_utf8(w).unwrap()));
+        let rules = rules(name).expect("a pre-tokenizer of the table");
+        split(text.as_bytes(), rules, classes(), |w| out.push(std::str::from_utf8(w).unwrap()));
         out
+    }
+
+    fn words(text: &str) -> Vec<&str> {
+        words_of("qwen35", text)
     }
 
     #[test]
@@ -482,9 +489,7 @@ mod tests {
     }
 
     fn inkling_words(text: &str) -> Vec<&str> {
-        let mut out = Vec::new();
-        split_inkling2(text.as_bytes(), classes(), |w| out.push(std::str::from_utf8(w).unwrap()));
-        out
+        words_of("inkling2", text)
     }
 
     #[test]
@@ -535,11 +540,45 @@ fooBar",
         assert_eq!(inkling_words("getValueXML"), ["get", "Value", "XML"]);
     }
 
+    /// `tekken-num3` (Mistral 5 Nano) cuts letters on their case as `inkling2` does, knows no
+    /// contractions, and groups digits from the right.
+    #[test]
+    fn splits_tekken_words_with_digits_grouped_from_the_right() {
+        let words = |text| words_of("tekken-num3", text);
+        assert_eq!(words("1234567"), ["1", "234", "567"]);
+        assert_eq!(
+            words("12 123 1234 12345"),
+            ["12", " ", "123", " ", "1", "234", " ", "12", "345"]
+        );
+        assert_eq!(words("x1234,5678.90"), ["x", "1", "234", ",", "5", "678", ".", "90"]);
+        assert_eq!(words("٣٣٣٣"), ["٣", "٣٣٣"]);
+        assert_eq!(words("don't I'LL"), ["don", "'t", " I", "'LL"]);
+        assert_eq!(words("it's'"), ["it", "'s", "'"]);
+        assert_eq!(words("camelCaseWord"), ["camel", "Case", "Word"]);
+        assert_eq!(words("a://b//\nc"), ["a", "://", "b", "//\n", "c"]);
+        // A run of digits is one linear scan, as a run of letters is.
+        let digits = "7".repeat(1_000_001);
+        let groups = words(&digits);
+        assert_eq!((groups.len(), groups[0], groups[1]), (333_334, "77", "777"));
+    }
+
+    #[test]
+    fn names_each_pre_tokenizer_once() {
+        for (i, (name, rules)) in PRE_TOKENIZERS.iter().enumerate() {
+            assert!(PRE_TOKENIZERS[..i].iter().all(|(other, _)| other != name), "{name}");
+            assert!(!rules.ends_of_turn.is_empty(), "{name}");
+        }
+        assert_eq!(rules("llama3"), None);
+    }
+
     #[test]
     fn cuts_the_whole_text_without_gaps() {
-        for text in ["", "x", "  \n\t x'  'y\r\n\r\n  ", "a😀 b\u{0301}\u{0301}'sx 12 \n"] {
-            let joined: String = words(text).concat();
-            assert_eq!(joined, text);
+        for text in
+            ["", "x", "  \n\t x'  'y\r\n\r\n  ", "a😀 b\u{0301}\u{0301}'sx 12 \n", "1", "'", " '"]
+        {
+            for (name, _) in PRE_TOKENIZERS {
+                assert_eq!(words_of(name, text).concat(), text, "{name}");
+            }
         }
     }
 }

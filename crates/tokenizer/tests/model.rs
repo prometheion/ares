@@ -1,9 +1,10 @@
 //! The tokenizer of a real model against llama.cpp's results.
 //!
 //! These tests need a model file, so they run only when `ARES_TEST_QWEN38_27B` (a
-//! Qwen3.8-27B file) or `ARES_TEST_QWEN4_35B` (Qwen4-35B-A3B: the first part of
-//! its file, or any file with its vocabulary) names one, for each model named, and say
-//! so otherwise:
+//! Qwen3.8-27B file), `ARES_TEST_QWEN4_35B` (Qwen4-35B-A3B: the first part of
+//! its file, or any file with its vocabulary), `ARES_TEST_MUSE` (Muse Glimmer) or
+//! `ARES_TEST_MISTRAL5_NANO` (Mistral 5 Nano, its first part) names one, for each model
+//! named, and say so otherwise:
 //!
 //! ```text
 //! ARES_TEST_QWEN38_27B=/path/to/Qwen3.8-27B-UD-Q4_K_S.gguf \
@@ -17,11 +18,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ares_api::{Json, Tool, ToolCall};
+use ares_api::Json;
 use ares_gguf::Gguf;
-use ares_tokenizer::{ChatOptions, EncodeOptions, Message, TokenKind, Tokenizer};
+use ares_tokenizer::{EncodeOptions, TokenKind, Tokenizer};
 
 mod common;
+
+use common::{fnv1a, get, request};
 
 /// A model file the environment names, and the golden token ids of its vocabulary.
 struct Model {
@@ -38,6 +41,7 @@ fn models() -> Vec<Model> {
         ("ARES_TEST_QWEN38_27B", "qwen35", "qwen35_ids.txt"),
         ("ARES_TEST_QWEN4_35B", "qwen4", "qwen4_ids.txt"),
         ("ARES_TEST_MUSE", "inkling2", "inkling2_ids.txt"),
+        ("ARES_TEST_MISTRAL5_NANO", "tekken-num3", "tekken-num3_ids.txt"),
     ];
     let mut found = Vec::new();
     for (variable, pre, ids) in named {
@@ -150,6 +154,20 @@ fn knows_the_vocabulary(model: &Model) {
         assert_eq!(tokenizer.kind(0), Some(TokenKind::Normal));
         return;
     }
+    if model.pre == "tekken-num3" {
+        assert_eq!(tokenizer.n_tokens(), 262_144);
+        assert!(tokenizer.adds_bos() && !tokenizer.adds_eos());
+        let special = tokenizer.special_tokens();
+        assert_eq!((special.bos, special.eos, special.eot), (Some(1), Some(2), Some(2)));
+        assert!((0..100).filter(|id| tokenizer.is_end_of_generation(*id)).eq([2]));
+        // The tags of a call and of thinking are control tokens: text cannot write them.
+        for text in ["[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]"] {
+            let id = tokenizer.special_token_id(text).unwrap();
+            assert_eq!(tokenizer.kind(id), Some(TokenKind::Control), "{text}");
+            assert!(!tokenizer.encode(text, options(false)).contains(&id), "{text}");
+        }
+        return;
+    }
     assert_eq!(tokenizer.n_tokens(), 248_320);
     assert!(!tokenizer.adds_bos() && !tokenizer.adds_eos());
     let id = |text| tokenizer.special_token_id(text).unwrap();
@@ -177,96 +195,6 @@ fn knows_the_vocabulary(model: &Model) {
     assert_eq!(plain.contains(&id("<think>")), tag == TokenKind::UserDefined);
 }
 
-fn get<'a>(json: &'a Json, key: &str) -> Option<&'a Json> {
-    match json {
-        Json::Object(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-        _ => None,
-    }
-}
-
-fn string(json: Option<&Json>) -> Option<String> {
-    match json {
-        Some(Json::String(s)) => Some(s.clone()),
-        _ => None,
-    }
-}
-
-/// What a request asks a template to render.
-type Asked = (Vec<Message>, Vec<Tool>, ChatOptions);
-
-/// The messages, tools and options of a request in the shape of the OpenAI API. `None` for a
-/// request that has no counterpart here (images), `Some(Err)` for one the server refuses before
-/// the template (arguments of a call that are not JSON).
-fn request(body: &Json) -> Option<Result<Asked, String>> {
-    let Some(Json::Array(list)) = get(body, "messages") else { return None };
-    let mut messages = Vec::new();
-    for item in list {
-        let mut message = Message { role: string(get(item, "role"))?, ..Message::default() };
-        match get(item, "content") {
-            Some(Json::String(text)) => message.content = text.clone(),
-            // Text parts are joined as they are, as the server joins the parts of a message
-            // without images (`openai/request.rs`, `content`) and as the template joins them in
-            // llama.cpp; a part of another kind (an image) has no counterpart here.
-            Some(Json::Array(parts)) => {
-                for part in parts {
-                    match (get(part, "type"), get(part, "text")) {
-                        (Some(Json::String(kind)), Some(Json::String(text))) if kind == "text" => {
-                            message.content.push_str(text)
-                        }
-                        _ => return None,
-                    }
-                }
-            }
-            _ => {}
-        }
-        if let Some(Json::Array(calls)) = get(item, "tool_calls") {
-            for call in calls {
-                let function = get(call, "function")?;
-                let arguments = match get(function, "arguments")? {
-                    Json::String(text) => match serde_json::from_str(text) {
-                        Ok(arguments) => arguments,
-                        Err(e) => return Some(Err(format!("arguments that are not JSON: {e}"))),
-                    },
-                    other => other.clone(),
-                };
-                message.tool_calls.push(ToolCall {
-                    id: string(get(call, "id")),
-                    name: string(get(function, "name"))?,
-                    arguments,
-                });
-            }
-        }
-        message.reasoning_content = string(get(item, "reasoning_content")).unwrap_or_default();
-        message.name = string(get(item, "name")).unwrap_or_default();
-        message.tool_call_id = string(get(item, "tool_call_id")).unwrap_or_default();
-        messages.push(message);
-    }
-    let mut tools = Vec::new();
-    if let Some(Json::Array(list)) = get(body, "tools") {
-        for tool in list {
-            let function = get(tool, "function")?;
-            tools.push(Tool {
-                name: string(get(function, "name"))?,
-                description: string(get(function, "description")).unwrap_or_default(),
-                parameters: get(function, "parameters").cloned().unwrap_or(Json::Object(vec![])),
-            });
-        }
-    }
-    let mut options = ChatOptions::default();
-    if let Some(Json::Bool(false)) = get(body, "add_generation_prompt") {
-        options.add_generation_prompt = false;
-    }
-    if let Some(Json::Object(kwargs)) = get(body, "chat_template_kwargs") {
-        for (key, value) in kwargs {
-            if let (true, Json::Bool(on)) = (key == "enable_thinking", value) {
-                options.enable_thinking = *on;
-            }
-            options.variables.push((key.clone(), value.clone()));
-        }
-    }
-    Some(Ok((messages, tools, options)))
-}
-
 fn dump(json: &Json) -> String {
     serde_json::to_string(json).unwrap()
 }
@@ -288,13 +216,6 @@ fn exact_big_integers(want: &str, body: &Json) -> String {
     walk(body, &mut big);
     big.iter()
         .fold(want.to_owned(), |want, &u| want.replace(&(u as i64).to_string(), &u.to_string()))
-}
-
-/// FNV-1a over the bytes, which names the fixture of a template.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01B3))
 }
 
 /// llama.cpp defines `strftime_now` and Ares leaves it undefined (`ChatTemplate`): a template
