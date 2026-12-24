@@ -21,7 +21,7 @@
 
 #include "compat.cuh"
 
-#if ARES_GFX >= 11 && !defined(ARES_HIP_PLAIN)
+#if ARES_GFX >= 11 && !ARES_HIP_PLAIN
 #define ARES_HIP_TILES ARES_GFX
 #else
 #define ARES_HIP_TILES 0

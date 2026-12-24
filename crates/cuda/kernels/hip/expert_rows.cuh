@@ -366,34 +366,23 @@ static __device__ __forceinline__ void ares_er_down_amd(
 }
 
 // The kernels of expertrows_gate_up.cuh and expertrows_down.cuh, named and launched as there:
-// each on the matrix cores, and where the target has those a second one without them, `_plain`
-// behind its name. `STAGES` is NVIDIA's; both kernels here have two of 64 values.
+// on the matrix cores where the target has them (`ErProduct`). `STAGES` is NVIDIA's; both kernels
+// here have two of 64 values.
 //
 // Dynamic shared memory: gate and up T::TABLE_BYTES + 8 NB * 276, down D::TABLE_BYTES +
 // 8 NB * 272 bytes (src/experts.rs).
-#define ARES_ER_GATE_UP_AMD(NAME, T, P, NB)                                                                \
+#define ARES_ER_GATE_UP_KERNEL(NAME, T, NB, STAGES)                                                         \
     extern "C" __global__ void __launch_bounds__(ARES_ER_THREADS) NAME(                                   \
         const uint64_t* expert_addr, uint32_t up_offset, uint8_t* plan, const __half* xh, const float* xscale, \
         __half* hidden, float* hscale, uint32_t n_embd, uint32_t n_ff, uint32_t n_experts, uint32_t n_pairs) { \
-        ares_er_gate_up_amd<T, P, NB>(expert_addr, up_offset, plan, xh, xscale, hidden, hscale, n_embd, n_ff, \
-                                      n_experts, n_pairs);                                                 \
+        ares_er_gate_up_amd<T, ErProduct, NB>(expert_addr, up_offset, plan, xh, xscale, hidden, hscale, n_embd, \
+                                              n_ff, n_experts, n_pairs);                                   \
     }
-#define ARES_ER_DOWN_AMD(NAME, D, P, NB)                                                                   \
+#define ARES_ER_DOWN_KERNEL(NAME, D, NB, STAGES)                                                           \
     extern "C" __global__ void __launch_bounds__(ARES_ER_THREADS) NAME(                                    \
         const uint64_t* expert_addr, uint32_t down_offset, uint8_t* plan, const __half* hidden, const float* hscale, \
         const float* factors, unsigned long long* sum, float* scratch, uint32_t n_ff, uint32_t n_embd,        \
         uint32_t n_experts, uint32_t n_pairs, uint32_t atomic) {                                           \
-        ares_er_down_amd<D, P, NB>(expert_addr, down_offset, plan, hidden, hscale, factors, sum, scratch, n_ff, \
-                                   n_embd, n_experts, n_pairs, atomic);                                    \
+        ares_er_down_amd<D, ErProduct, NB>(expert_addr, down_offset, plan, hidden, hscale, factors, sum, scratch, \
+                                           n_ff, n_embd, n_experts, n_pairs, atomic);                      \
     }
-#if ARES_GFX >= 11
-#define ARES_ER_GATE_UP_KERNEL(NAME, T, NB, STAGES)  \
-    ARES_ER_GATE_UP_AMD(NAME, T, ErMatrix, NB)       \
-    ARES_ER_GATE_UP_AMD(NAME##_plain, T, ErPlain, NB)
-#define ARES_ER_DOWN_KERNEL(NAME, D, NB, STAGES)     \
-    ARES_ER_DOWN_AMD(NAME, D, ErMatrix, NB)          \
-    ARES_ER_DOWN_AMD(NAME##_plain, D, ErPlain, NB)
-#else
-#define ARES_ER_GATE_UP_KERNEL(NAME, T, NB, STAGES) ARES_ER_GATE_UP_AMD(NAME, T, ErPlain, NB)
-#define ARES_ER_DOWN_KERNEL(NAME, D, NB, STAGES) ARES_ER_DOWN_AMD(NAME, D, ErPlain, NB)
-#endif

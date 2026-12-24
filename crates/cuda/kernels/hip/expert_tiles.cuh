@@ -20,8 +20,7 @@
 //
 // `ErPlain` computes the same tile without matrix cores, with the lanes' f16 values multiplied
 // and added in f32 (v_fma_mix): the only form of RDNA 2, which has no matrix cores, and on RDNA 3
-// and 4 the form to compare the other with (the kernels whose names end in `_plain`,
-// ARES_HIP_PLAIN in src/experts.rs). The same decoders, stages and epilogue; only the sums are
+// and 4 the form to compare the other with (a build with ARES_HIP_PLAIN=1). The same decoders, stages and epilogue; only the sums are
 // kept another way (one a column, per lane its row and half) and turned at the end.
 //
 // The matrix instructions' layouts are those of Mesa's radv_nir_lower_cooperative_matrix.c, as
@@ -241,7 +240,7 @@ struct ErPlain {
     }
 };
 
-#if ARES_GFX >= 11
+#if ARES_GFX >= 11 && !ARES_HIP_PLAIN
 using ErProduct = ErMatrix;
 #else
 using ErProduct = ErPlain;

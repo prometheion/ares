@@ -31,10 +31,6 @@
 
 #include "compat.cuh"
 
-#ifndef ARES_HIP_PLAIN
-#define ARES_HIP_PLAIN 0
-#endif
-
 // Whether the products run on the matrix cores.
 #if ARES_GFX == 10 || ARES_HIP_PLAIN
 #define ARES_WAVE_CORES 0

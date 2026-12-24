@@ -37,6 +37,12 @@
 #error "the kernels are not written for this AMD target: RDNA 2, 3 and 4 only"
 #endif
 
+// 1 in a build that computes every product without matrix cores (`ARES_HIP_PLAIN=1`, build.rs), to
+// hold them against each other on a card that has them. RDNA 2 has none and takes that form always.
+#ifndef ARES_HIP_PLAIN
+#define ARES_HIP_PLAIN 0
+#endif
+
 // ---------------------------------------------------------------- attributes
 
 // AMD's compiler sets registers by the kernel; there is no limit to ask for.

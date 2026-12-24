@@ -47,9 +47,9 @@
 //! - `ROCM_PATH`: ROCm's directory, for its headers and device libraries (default `/opt/rocm`).
 //! - `ARES_HIP_ARCHS`: comma-separated targets, for example `gfx1201` (default: `HIP_DEFAULT`);
 //!   `none` builds none although the compiler is there.
-//! - `ARES_HIP_PLAIN`: `1` builds the products of the weight kernels from dot products on every
-//!   AMD card instead of its matrix cores (`kernels/hip/products.cuh`): a test build, slow, to
-//!   hold the two against each other. Unset or `0`: the matrix cores where a card has them.
+//! - `ARES_HIP_PLAIN`: `1` builds every product of the AMD kernels without the matrix cores, as
+//!   RDNA 2 takes it (`kernels/hip/compat.cuh`): a test build, slow, to hold the two against each
+//!   other. Unset or `0`: the matrix cores where a card has them.
 //!
 //! Without the toolkit (no `nvcc` found, and neither `NVCC` nor `ARES_CUDA_ARCHS` set) the
 //! crate builds without kernels, for a machine whose GPUs all run through the Vulkan backend:
@@ -273,7 +273,7 @@ fn compile_hip(compiler: &Path, rocm: &Path, archs: &[&str], out_dir: &Path) {
     let plain = asked("ARES_HIP_PLAIN");
     if plain {
         println!(
-            "cargo:warning=ARES_HIP_PLAIN=1: AMD's weight kernels are built without the matrix \
+            "cargo:warning=ARES_HIP_PLAIN=1: AMD's kernels are built without the matrix \
              cores, a test build"
         );
     }

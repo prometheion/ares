@@ -50,7 +50,6 @@ use ares_core::GgmlType;
 
 use crate::device::Device;
 use crate::error::{Result, check_align, invalid};
-use crate::hip::Gfx;
 use crate::kernels::types::{self, TYPES, TypeInfo};
 use crate::kernels::{MAX_BATCH, MMVQ_ROWS_PER_BLOCK, MMVQ_THREADS};
 use crate::memory::DevicePtr;
@@ -1756,16 +1755,6 @@ fn rows_down_shared(table: u64, tile: u32, amd: bool) -> u64 {
     table + u64::from(tile) * (staged + 8)
 }
 
-/// What stands behind the names of the many-row kernels on a device: `_plain` for those that
-/// compute without matrix cores on an AMD card that has them (RDNA 3 and later), which
-/// `ARES_HIP_PLAIN=1` asks for: a tester compares the two. RDNA 2's kernels are the plain ones.
-fn rows_kernel_form(gfx: Option<Gfx>, plain: bool) -> &'static str {
-    match gfx {
-        Some(gfx) if plain && gfx.0 >= 0x1100 => "_plain",
-        _ => "",
-    }
-}
-
 /// The index of `tile` in [`ROWS_TILES`].
 fn tile_index(tile: u32) -> Result<usize> {
     ROWS_TILES.iter().position(|t| *t == tile).ok_or_else(|| {
@@ -1850,13 +1839,11 @@ impl ExpertRowKernels {
     pub fn load(device: &Device) -> Result<Self> {
         let limit = u64::from(device.info().max_shared_per_block_optin);
         let amd = device.info().gfx.is_some();
-        let plain = std::env::var_os("ARES_HIP_PLAIN").is_some_and(|v| v == "1");
-        let form = rows_kernel_form(device.info().gfx, plain);
         // The kernels of one type by tile, each allowed the shared memory `shared` gives.
         let tiled = |module: &Module, name: &str, shared: &dyn Fn(u32) -> u64| {
             let mut functions = Vec::with_capacity(ROWS_TILES.len());
             for (tile, suffix) in ROWS_TILES.into_iter().zip(["n1", "n2", "n4", "n8"]) {
-                let function = module.function(&format!("{name}_{suffix}{form}"))?;
+                let function = module.function(&format!("{name}_{suffix}"))?;
                 let bytes = shared(tile);
                 if bytes > limit {
                     return Err(invalid(
@@ -2377,7 +2364,7 @@ mod tests {
     }
 
     #[test]
-    fn amds_many_row_kernels_fit_their_shared_memory_and_have_a_plain_form() {
+    fn amds_many_row_kernels_fit_their_shared_memory() {
         // hip/expert_rows.cuh: 276 and 272 bytes a row of the item behind the tables, in 64 KiB.
         assert_eq!(rows_gate_up_shared(4096, 64, true), 4096 + 64 * 276);
         assert_eq!(rows_down_shared(0, 8, true), 8 * 272);
@@ -2390,10 +2377,6 @@ mod tests {
                 assert!(rows_gate_up_shared(gate_up, tile, true) < nvidia, "{}", t.ty);
             }
         }
-        assert_eq!(rows_kernel_form(None, true), "");
-        assert_eq!(rows_kernel_form(Some(Gfx(0x1030)), true), "");
-        assert_eq!(rows_kernel_form(Some(Gfx(0x1201)), false), "");
-        assert_eq!(rows_kernel_form(Some(Gfx(0x1100)), true), "_plain");
     }
 
     #[test]
