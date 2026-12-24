@@ -80,7 +80,8 @@ row is a second launch (25.4 ms of weights for 8 rows of the 27B, 31.0 for 16).
 - and windows whose draft rows the block fills, from 2 rows to the longest window, for the time of
   its chain by length.
 
-The longest step runs first, so that the cards are at their full rate for the short ones. The short
+The longest step runs first, so that the cards are at their full rate for the short ones (and once
+more where its rows then cost more than those of the next size, which would keep prompts from it). The short
 steps (`short` in `conductor/measure.rs`) run in passes over all of them until the two fastest times
 of each agree within 5 %, five passes at most; the long ones run once. Two runs in a row were not
 enough where the driver had to compile the kernels: a driver may first give a kernel slow code and

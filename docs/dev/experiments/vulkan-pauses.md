@@ -99,11 +99,13 @@ layout. The driver's profile is not the main cause: with shader objects the choi
   The same shape measured 53 to 61 us from load to load.
   Now launches that do not count run ahead of the stamp.
 - **All runs of a shape came at one moment.** Now the shapes are timed in passes until two times agree.
-- **Limits at which noise decides.** The table of the device layout's kernels took the fastest at 8 rows,
+- **A tie that noise decided.** The table of the device layout's kernels took the fastest at 8 rows,
   where `r8f` and `r16f` are a few percent apart, and `r16f` is 9 to 14 % slower at one row: such a load
-  gave the file's layout to 227 matrices. It now has CUDA's rule (within 5 %, the narrowest). And a matrix
-  counted as "not slower" up to 2 %, where some shapes lie: the limit now lies where none does,
-  between 1 and 3 %.
+  gave the file's layout to 227 matrices. It now has CUDA's rule (within 5 %, the narrowest).
+
+Tried and taken back: the limit of 2 %, up to which the device layout counts as not slower, in the widest gap
+between the shapes from 1 to 3 %. With a tensor split on CUDA many shapes lie there, the gap itself moved, and
+57 to 129 matrices were in the file's layout for main's 48 to 57.
 
 The device layout's time over the file's at one row, on the RTX 4070:
 

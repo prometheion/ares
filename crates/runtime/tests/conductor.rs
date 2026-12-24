@@ -1854,7 +1854,15 @@ fn the_prices_are_not_those_of_the_first_runs_of_a_size() {
             let mut runs = runs.lock().unwrap();
             let run = runs.entry(rows).or_insert(0);
             *run += 1;
-            launches(rows) * [4, 2, 1][(*run as usize - 1).min(2)]
+            // The longest step (64 rows), which runs first, takes seconds then.
+            launches(rows)
+                * match (rows, *run) {
+                    (64, 1) => 200,
+                    (64, _) => 1,
+                    (_, 1) => 4,
+                    (_, 2) => 2,
+                    _ => 1,
+                }
         };
         e.with_step_cost(first_runs).with_link_cost(Duration::from_micros(300)).without_sleeping()
     });
