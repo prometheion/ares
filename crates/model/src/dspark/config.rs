@@ -334,11 +334,10 @@ impl Config {
         Ok(())
     }
 
-    /// The number of drafts the engine offers per window: at most three, the
-    /// measured optimum for this drafter, although the block pass still runs
-    /// its five trained positions.
+    /// The number of draft tokens one block pass produces
+    /// (`sample_from_anchor=true`: one per block row).
     pub fn drafts(&self) -> u32 {
-        self.block.min(3) as u32
+        self.block as u32
     }
 
     /// Checks that this drafter fits a target model of `n_embd` values, `n_layer`
