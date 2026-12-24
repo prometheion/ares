@@ -40,19 +40,19 @@ pub fn fastest<E>(
 /// agree say that neither was.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Least {
-    first: f32,
-    second: f32,
+    first: f64,
+    second: f64,
 }
 
 impl Default for Least {
     fn default() -> Self {
-        Self { first: f32::INFINITY, second: f32::INFINITY }
+        Self { first: f64::INFINITY, second: f64::INFINITY }
     }
 }
 
 impl Least {
     /// Adds the time of one more measurement.
-    pub fn add(&mut self, time: f32) {
+    pub fn add(&mut self, time: f64) {
         if time < self.first {
             (self.first, self.second) = (time, self.first);
         } else if time < self.second {
@@ -61,13 +61,13 @@ impl Least {
     }
 
     /// The least time, infinite while there is none.
-    pub fn time(self) -> f32 {
+    pub fn time(self) -> f64 {
         self.first
     }
 
     /// Whether the two least times are within the fraction `within` of each other. A thing that
     /// cannot run (every time infinite) agrees too: measuring again changes nothing.
-    pub fn agrees(self, within: f32) -> bool {
+    pub fn agrees(self, within: f64) -> bool {
         self.first == self.second || self.second <= self.first * (1.0 + within)
     }
 }
@@ -80,10 +80,10 @@ impl Least {
 pub fn in_passes<E>(
     items: usize,
     passes: usize,
-    within: f32,
-    repeats: impl Fn(usize, f32) -> bool,
-    mut time: impl FnMut(usize) -> Result<f32, E>,
-) -> Result<Vec<f32>, E> {
+    within: f64,
+    repeats: impl Fn(usize, f64) -> bool,
+    mut time: impl FnMut(usize) -> Result<f64, E>,
+) -> Result<Vec<f64>, E> {
     let mut least = vec![Least::default(); items];
     for pass in 0..passes {
         let mut again = false;
@@ -128,7 +128,7 @@ mod tests {
         assert_eq!(run(6), (vec![500.0, 20.0, 24.0], vec![0, 1, 2, 1, 2, 2, 2]));
         // The most passes hold.
         assert_eq!(run(2), (vec![500.0, 20.0, 47.0], vec![0, 1, 2, 1, 2]));
-        assert_eq!(run(0).0, [f32::INFINITY; 3]);
+        assert_eq!(run(0).0, [f64::INFINITY; 3]);
     }
 
     #[test]

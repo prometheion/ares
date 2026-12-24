@@ -7,13 +7,13 @@ use ares_core::timing::in_passes;
 use super::*;
 
 /// Two times of a step agree when they are this close.
-const AGREE_WITHIN: f32 = 0.05;
+const AGREE_WITHIN: f64 = 0.05;
 /// The most passes over the short steps; two do where nothing disturbs them.
 const MOST_PASSES: usize = 5;
 /// Whether a step of `rows` rows that took `ms` is short enough to be measured again. The steps
 /// of few rows are what the policy chooses between, and their first run may hold a second of
 /// compilation; one that takes seconds without it is left at that, for the load's sake.
-fn short(rows: u32, ms: f32) -> bool {
+fn short(rows: u32, ms: f64) -> bool {
     ms <= 120.0 || rows <= 24 && ms <= 3000.0
 }
 
@@ -156,18 +156,18 @@ impl Conductor {
             |step, ms| short(steps[step].0, ms),
             |step| {
                 let (rows, shape) = steps[step];
-                self.probe(rows, shape, pages).map(|ms| ms as f32)
+                self.probe(rows, shape, pages)
             },
         )?;
         // The longest step was the one that found the clocks down.
         if short(1, times[0]) {
-            times[0] = times[0].min(self.probe(steps[0].0, steps[0].1, pages)? as f32);
+            times[0] = times[0].min(self.probe(steps[0].0, steps[0].1, pages)?);
         }
         let mut measured: Vec<(u32, f64)> = Vec::with_capacity(sizes.len());
         for (&(rows, shape), &ms) in steps.iter().zip(&times) {
             match shape {
-                Probe::Chain(d) => self.drafting.chains[d].set(rows - 1, f64::from(ms)),
-                _ => measured.push((rows, f64::from(ms))),
+                Probe::Chain(d) => self.drafting.chains[d].set(rows - 1, ms),
+                _ => measured.push((rows, ms)),
             }
         }
         measured.reverse();

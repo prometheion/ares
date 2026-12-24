@@ -169,7 +169,7 @@ const BURST_MANY: u32 = 2;
 const LEAD_PART: u32 = 4;
 /// Two times of a product agree when they are this close: the noise of a probe, as in
 /// [`AS_GOOD_WITHIN`] without what else ran.
-const AGREE_WITHIN: f32 = 0.02;
+const AGREE_WITHIN: f64 = 0.02;
 /// The most passes over the shapes; two do where nothing disturbs the device.
 const MOST_PASSES: usize = 6;
 /// How long a device waits for the others' times before it decides alone.
@@ -844,10 +844,10 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             }
         }
         for (probe, least) in self.report.probes.iter_mut().zip(&self.least) {
-            [probe.file_ms, probe.device_ms] = least.map(|rows| rows.map(Least::time));
+            [probe.file_ms, probe.device_ms] = least.map(|rows| rows.map(ms));
         }
         for &(prep, n_in, n) in preps.iter().filter(|(prep, ..)| *prep == Prep::Launch) {
-            let ms = self.preps[&(prep, n_in, n)].map(Least::time);
+            let ms = self.preps[&(prep, n_in, n)].map(ms);
             self.report.preparations.push((n_in, n, ms));
         }
         self.as_good = tie_limit(self.report.probes.iter().map(|p| {
@@ -931,7 +931,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
         let probe = self.report.probes.len();
         self.least.push(Default::default());
         self.time(ty, n_out, n_in, rows, eligible, room, probe)?;
-        let [file_ms, device_ms] = self.least[probe].map(|rows| rows.map(Least::time));
+        let [file_ms, device_ms] = self.least[probe].map(|rows| rows.map(ms));
         let mut file_f16 = [false; 2];
         for (f16, n) in file_f16.iter_mut().zip(rows) {
             let batched = decode_in_batches::<B>(self.precision, std::iter::once(ty), n);
@@ -1000,7 +1000,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
         if !self.preps.contains_key(&(prep, n_in, n)) {
             self.time_prep(prep, n_in, n, room)?;
         }
-        Ok(self.preps[&(prep, n_in, n)].map(Least::time))
+        Ok(self.preps[&(prep, n_in, n)].map(ms))
     }
 
     /// Times a preparation once more ([`Self::prep`]).
@@ -1074,7 +1074,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             probe.run(BURST_FEW, |probe| launch(&probe.stream, i == 1))
         })?;
         for (least, ms) in self.preps.entry((prep, n_in, n)).or_default().iter_mut().zip(best) {
-            least.add(ms);
+            least.add(f64::from(ms));
         }
         self.report.probes_time += begun.elapsed();
         Ok(())
@@ -1247,8 +1247,8 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             } else {
                 best_file
             };
-            self.least[at][0][i].add(best_file);
-            self.least[at][1][i].add(best_device);
+            self.least[at][0][i].add(f64::from(best_file));
+            self.least[at][1][i].add(f64::from(best_device));
         }
         self.report.probes_time += begun.elapsed();
         Ok(())
@@ -1320,6 +1320,11 @@ fn relative_cost(ms: [f64; 2], reference: [f64; 2], prompt_slack: f64, prompt_we
         }
     };
     fraction(0, 0.0) + prompt_weight * fraction(1, prompt_slack)
+}
+
+/// The milliseconds of a thing timed.
+fn ms(least: Least) -> f32 {
+    least.time() as f32
 }
 
 /// The limit up to which an assignment counts as as good as the cheapest, for `above`, what the
