@@ -507,9 +507,13 @@ loaded models together.
 - The room under a cap is the free memory, and no more than the cap less what the process holds
   there now, so a second model sees what the first took.
 - A cap replaces the reserve on its device. Without NVML a cap on a CUDA device is refused.
-- Refused at start: 0; a device the driver does not report or `--devices` leaves out; a device
-  named twice; a size above what NVML says the card has (12 282 MiB for the RTX 4070, the driver's
-  own 326 MiB included).
+- Refused at start: 0; a device no driver reports or no model uses; a device named twice; a size
+  above what NVML says the card has (12 282 MiB for the RTX 4070, the driver's own 326 MiB
+  included).
+- It is held against the devices the models may use (`load/vram.rs`, `VramCap::check`), found as a
+  load finds them: without `--devices` not the integrated GPU beside a card, nor the second driver
+  of a card. With models on both backends a numbered device has to be used on one of them, and its
+  size has to fit it on each that uses it.
 
 ### The cap on Vulkan
 
