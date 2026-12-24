@@ -881,19 +881,27 @@ fn tell_end(id: RequestId, finish: FinishReason, usage: &Usage, timings: &Timing
     );
     if let Some(drafts) = usage.drafts.as_ref().filter(|d| d.proposed > 0) {
         let windows = f64::from(drafts.windows.max(1));
+        let requested: u32 = drafts
+            .by_source
+            .as_ref()
+            .map_or(0, |by_source| by_source.iter().map(|counts| counts.requested).sum());
         tracing::info!(
             event = "request_drafts",
             request = %id,
+            requested = u64::from(requested),
+            taken = u64::from(drafts.proposed),
             accepted = u64::from(drafts.accepted),
             proposed = u64::from(drafts.proposed),
             windows = u64::from(drafts.windows),
-            "request {id} draft acceptance = {:.5} ({:5} accepted / {:5} proposed), mean len = {:5.2}, mean chain = {:5.2}",
+            "request {id} draft acceptance = {:.5} ({:5} accepted / {:5} proposed), mean len = {:5.2}, mean chain = {:5.2}, requested = {requested}, taken = {}",
             f64::from(drafts.accepted) / f64::from(drafts.proposed),
             drafts.accepted,
             drafts.proposed,
             1.0 + f64::from(drafts.accepted) / windows,
             f64::from(drafts.proposed) / windows,
+            drafts.proposed,
         );
+        tell_sources(id, drafts);
         tell_positions(id, drafts);
     } else if usage.drafts.is_none()
         && let Some((proposed, accepted)) = timings.drafts.filter(|d| d.0 > 0)
@@ -905,6 +913,41 @@ fn tell_end(id: RequestId, finish: FinishReason, usage: &Usage, timings: &Timing
             proposed,
             "request {id} draft acceptance = {:.5} ({accepted:5} accepted / {proposed:5} proposed)",
             accepted as f64 / proposed as f64,
+        );
+    }
+}
+
+/// The drafts of each source that made or requested some, one concise info line per source:
+/// requested drafts, windows, tested and accepted at each position.
+fn tell_sources(id: RequestId, drafts: &Drafts) {
+    const NAMES: [&str; DRAFT_SOURCES] = ["ngram", "mtp", "dflash"];
+    let Some(by_source) = &drafts.by_source else { return };
+    let positions = |counts: &[u32]| {
+        let reach = counts.iter().rposition(|n| *n > 0).map_or(0, |at| at + 1);
+        counts[..reach].iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+    };
+    for (name, counts) in NAMES
+        .iter()
+        .zip(by_source.iter())
+        .filter(|(_, counts)| counts.requested > 0 || counts.windows > 0)
+    {
+        let tested: u32 = counts.tested.iter().sum();
+        let accepted: u32 = counts.accepted.iter().sum();
+        tracing::info!(
+            event = "request_drafts_source",
+            request = %id,
+            source = %name,
+            requested = u64::from(counts.requested),
+            windows = u64::from(counts.windows),
+            tested = u64::from(tested),
+            accepted = u64::from(accepted),
+            tested_by_position = %format!("({})", positions(&counts.tested)),
+            accepted_by_position = %format!("({})", positions(&counts.accepted)),
+            "request {id} drafts from {name} requested = {}, windows = {}, tested = {tested}, accepted = {accepted}, tested/pos = ({}), accepted/pos = ({})",
+            counts.requested,
+            counts.windows,
+            positions(&counts.tested),
+            positions(&counts.accepted),
         );
     }
 }

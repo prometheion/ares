@@ -43,6 +43,9 @@ fn drafted() -> Usage {
     }
     drafts.count_window(0, 2, 2);
     drafts.count_window(0, 1, 0);
+    // The requested chains were longer than the prefixes that were tested.
+    drafts.count_requested(1, 21);
+    drafts.count_requested(0, 3);
     Usage { prompt_tokens: 5, completion_tokens: 12, drafts: Some(drafts), ..Usage::default() }
 }
 
@@ -103,10 +106,33 @@ async fn trace_level_has_the_acceptance_by_position_of_every_source_that_drafted
 }
 
 #[tokio::test]
-async fn the_default_level_has_the_totals_but_not_the_positions() {
+async fn the_default_level_has_the_totals_and_each_sources_positions() {
     let (_, lines) = logged(drafted(), Level::INFO).await;
-    assert!(lines.iter().any(|l| l.contains("draft acceptance = ")), "{lines:#?}");
+    let total = lines.iter().find(|l| l.contains("draft acceptance = ")).expect("the totals");
+    assert!(total.contains("requested = 24, taken = 20"), "{total}");
     assert!(lines.iter().all(|l| !l.contains("spec statistics")), "{lines:#?}");
+    let mtp = lines
+        .iter()
+        .find(|l| l.contains("drafts from mtp "))
+        .unwrap_or_else(|| panic!("no mtp summary in {lines:#?}"));
+    assert!(
+        mtp.contains("requested = 21, windows = 7, tested = 15, accepted = 9")
+            && mtp.contains("tested/pos = (7,5,3), accepted/pos = (5,3,1)"),
+        "{mtp}"
+    );
+    let ngram = lines
+        .iter()
+        .find(|l| l.contains("drafts from ngram "))
+        .unwrap_or_else(|| panic!("no ngram summary in {lines:#?}"));
+    assert!(
+        ngram.contains("requested = 3, windows = 2, tested = 3, accepted = 2")
+            && ngram.contains("tested/pos = (2,1), accepted/pos = (1,1)"),
+        "{ngram}"
+    );
+    assert!(
+        lines.iter().all(|l| !l.contains("drafts from dflash ")),
+        "a source that made no drafts has no summary: {lines:#?}"
+    );
 }
 
 #[tokio::test]

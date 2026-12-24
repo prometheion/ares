@@ -95,6 +95,11 @@ pub struct Drafts {
 pub struct SourceDrafts {
     /// The windows that carried drafts of this source.
     pub windows: u32,
+    /// Drafts the round was asked to make or verify at its windows: for a
+    /// model drafter the links the draft-only step asked for, before the
+    /// round took the prefix it verifies.
+    #[serde(default)]
+    pub requested: u32,
     /// Drafts put to the test at each position: a draft is tested when every draft before it in
     /// its window was accepted, so a draft after the first rejected one does not count.
     pub tested: [u32; DRAFT_POSITIONS],
@@ -114,6 +119,13 @@ impl Drafts {
             counts.tested[at] += 1;
             counts.accepted[at] += u32::from(place < accepted);
         }
+    }
+
+    /// Counts `requested` drafts a window of `source` ([`DRAFT_SOURCES`])
+    /// asked for, before the round decides how many of them it verifies.
+    pub fn count_requested(&mut self, source: usize, requested: usize) {
+        let by_source = self.by_source.get_or_insert_with(Default::default);
+        by_source[source.min(DRAFT_SOURCES - 1)].requested += requested as u32;
     }
 }
 
