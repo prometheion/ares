@@ -129,23 +129,26 @@ struct ErMatrix {
     template <int C>
     static __device__ __forceinline__ void rows(const Sum<C>& c, float (&p)[4], float (&q)[4]) {
         const bool second = (threadIdx.x & 16) != 0;
+        // The registers, taken out of the sums whole: of a choice between two of them clang makes
+        // a load at an address that varies, and then the sums live in scratch memory all along.
+        const F8 v = c.v;
 #pragma unroll
         for (int i = 0; i < 4; i++) {
 #if ARES_GFX == 12
             // Register r is row r + 8 (l >> 4): registers 0 to 3 of the second half are the
             // partners of the first half's, and 4 to 7 of the first those of the second's.
-            const float o = ares_ht_other(second ? c.v[i] : c.v[4 + i], 16);
-            p[i] = second ? o : c.v[i];
-            q[i] = second ? c.v[4 + i] : o;
+            const float o = ares_ht_other(second ? v[i] : v[4 + i], 16);
+            p[i] = second ? o : v[i];
+            q[i] = second ? v[4 + i] : o;
 #else
             // Register r is row 2 r + (l >> 4): rows 2 r' + half of the wanted ones lie in
             // registers 2 (l >> 4) + i / 2 of the lane of half i & 1.
             const int r = i >> 1;
             const bool own = second == ((i & 1) != 0);
-            const float op = ares_ht_other(second ? c.v[r] : c.v[2 + r], 16);
-            const float oq = ares_ht_other(second ? c.v[4 + r] : c.v[6 + r], 16);
-            p[i] = own ? (second ? c.v[2 + r] : c.v[r]) : op;
-            q[i] = own ? (second ? c.v[6 + r] : c.v[4 + r]) : oq;
+            const float op = ares_ht_other(second ? v[r] : v[2 + r], 16);
+            const float oq = ares_ht_other(second ? v[4 + r] : v[6 + r], 16);
+            p[i] = own ? (second ? v[2 + r] : v[r]) : op;
+            q[i] = own ? (second ? v[6 + r] : v[4 + r]) : oq;
 #endif
         }
     }

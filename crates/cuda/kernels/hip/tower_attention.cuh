@@ -63,19 +63,21 @@ static __device__ __forceinline__ void ares_tower_attention_body(const __half* h
 #endif
     }
 
-    // Piece i of chunk `from`: 8 values of key i / PIECES; zeros past the window.
-    uint4 kreg[MINE], vreg[MINE];
+    // Piece i of chunk `from`: 8 values of key i / PIECES; zeros past the window. A vector of the
+    // compiler's: HIP's uint4 is a struct, which ROCm's clang keeps in scratch memory here.
+    using Piece = uint32_t __attribute__((ext_vector_type(4)));
+    Piece kreg[MINE], vreg[MINE];
     const auto fetch = [&](uint32_t from) {
 #pragma unroll
         for (int u = 0; u < MINE; u++) {
             const uint32_t i = tid + u * 32 * ARES_TOWER_ATT_WARPS;
             const uint32_t row = from + i / PIECES;
-            kreg[u] = make_uint4(0, 0, 0, 0);
-            vreg[u] = make_uint4(0, 0, 0, 0);
+            kreg[u] = Piece{0, 0, 0, 0};
+            vreg[u] = Piece{0, 0, 0, 0};
             if (i < KEYS * PIECES && row < end) {
                 const size_t at = static_cast<size_t>(row) * PITCH + 8 * (i % PIECES);
-                kreg[u] = *reinterpret_cast<const uint4*>(K + at);
-                vreg[u] = *reinterpret_cast<const uint4*>(V + at);
+                kreg[u] = *reinterpret_cast<const Piece*>(K + at);
+                vreg[u] = *reinterpret_cast<const Piece*>(V + at);
             }
         }
     };
@@ -94,7 +96,7 @@ static __device__ __forceinline__ void ares_tower_attention_body(const __half* h
             const uint32_t i = tid + u * 32 * ARES_TOWER_ATT_WARPS;
             if (i < KEYS * PIECES) {
                 const uint32_t key = i / PIECES, value = 8 * (i % PIECES);
-                *reinterpret_cast<ARES_HIP_LDS uint4*>(ks + (key * PITCH + value) * 2) = kreg[u];
+                *reinterpret_cast<ARES_HIP_LDS Piece*>(ks + (key * PITCH + value) * 2) = kreg[u];
                 const uint32_t w[4] = {vreg[u].x, vreg[u].y, vreg[u].z, vreg[u].w};
 #pragma unroll
                 for (int e = 0; e < 8; e++) {
