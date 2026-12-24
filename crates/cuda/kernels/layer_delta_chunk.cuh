@@ -626,7 +626,12 @@ static __device__ __forceinline__ void ares_delta_chunk_body(const AresStep* ste
 // many of them (65536 registers on every class Ares runs) without spilling:
 // each block walks the whole segment, so a block that finds no place runs it
 // again after the others.
+#if ARES_HIP
+// (to clang the number is waves per SIMD: 5 would leave 192 registers)
+#define ARES_DELTA_CHUNK_BLOCKS_SM(DV) 1
+#else
 #define ARES_DELTA_CHUNK_BLOCKS_SM(DV) ((DV) >= 64 ? 2 : (DV) >= 32 ? 4 : 5)
+#endif
 
 // One extern "C" kernel per (state type, stripe width).
 #define ARES_DELTA_CHUNK_KERNELS(DV)                                                                            \
