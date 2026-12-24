@@ -14,6 +14,13 @@
 //! of the other card wrote into such memory over the patched driver's peer
 //! access once the access was set for both cards.
 //!
+//! **On AMD's cards** every piece is as large as the others, the last one too, and the range is
+//! rounded up to them ([`equal_pieces`]). `hipMemSetAccess` of ROCm 7.0 to 7.2 adds up the mapped
+//! pieces of the range, in the order of its own objects and not from the address it is given, and
+//! refuses the call as an invalid value unless they come to exactly the bytes it is called for.
+//! With a shorter piece among them that fails for the others (hipamd's `hip_vm.cpp` at rocm-7.0.0
+//! and rocm-7.2.4; HIP 7.17 begins at the address).
+//!
 //! A piece is given back where no job runs ([`crate::gate::retire`]), as a
 //! free of device memory is: the caller makes sure nothing reads or writes it
 //! any more.
@@ -22,6 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::device::Device;
+use crate::driver::Vendor;
 use crate::error::{Error, Result, invalid};
 use crate::gate;
 use crate::memory::DevicePtr;
@@ -41,7 +49,7 @@ enum Piece {
 pub struct DeviceRegion {
     device: Device,
     base: CUdeviceptr,
-    /// The bytes of the range: whole pieces, the last one maybe shorter.
+    /// The bytes of the range: whole pieces, the last one maybe shorter on NVIDIA's cards.
     len: usize,
     piece: usize,
     pieces: Vec<Piece>,
@@ -54,6 +62,26 @@ pub struct DeviceRegion {
 unsafe impl Send for DeviceRegion {}
 // SAFETY: as above; `&self` only reads.
 unsafe impl Sync for DeviceRegion {}
+
+/// A large page of AMD's cards: a piece that is not whole pages would have small ones at its ends,
+/// which take more of the card's address cache. HIP's own granularity is 4 KiB.
+const AMD_PAGE: usize = 2 << 20;
+
+/// The bytes of a piece and how many of them hold `len` bytes, all pieces of the same size: whole
+/// steps of `step` bytes, at most `most` (rounded up to one step), and more than half of that, but
+/// for a range that fits one piece. Of these sizes the one that leaves the fewest bytes over at
+/// the end of the range, and of equal ones the largest. With pieces of 64 MiB in steps of 2 that is
+/// one step on average and 11 at most, for ranges up to 32 GB.
+fn equal_pieces(len: usize, most: usize, step: usize) -> (usize, usize) {
+    let steps = len.div_ceil(step);
+    let most = most.div_ceil(step).max(1);
+    if steps <= most {
+        return (steps * step, 1);
+    }
+    let over = |size: &usize| steps.next_multiple_of(*size) - steps;
+    let size = (most / 2 + 1..=most).rev().min_by_key(over).expect("one size at least");
+    (size * step, steps.div_ceil(size))
+}
 
 /// The properties of memory of the device `ordinal`.
 fn properties(ordinal: u32) -> CUmemAllocationProp {
@@ -84,9 +112,10 @@ impl DeviceRegion {
     }
 
     /// A range of `len` bytes on `device` in pieces of about `piece` bytes
-    /// (rounded up to the device's granularity), all of them with memory
-    /// behind them, which `device` and `peers` may read and write. The
-    /// contents are undefined.
+    /// (rounded up to the device's granularity; on AMD's cards all of one size, which may be
+    /// down to half as large, and the range is as long as they are together), all of them with
+    /// memory behind them, which `device` and `peers` may read and write. The contents are
+    /// undefined.
     pub fn new(device: &Device, len: u64, piece: u64, peers: &[Device]) -> Result<Self> {
         let region = Self::within(device, len, piece, peers, u64::MAX)?;
         if let Some(k) = (0..region.pieces.len()).find(|k| !region.is_mapped(*k)) {
@@ -118,8 +147,17 @@ impl DeviceRegion {
             return Err(invalid("device region", "a region of 0 bytes was requested".into()));
         }
         let granularity = Self::granularity(device)?;
-        let piece = piece.max(1).next_multiple_of(granularity) as usize;
-        let len = len.next_multiple_of(granularity) as usize;
+        let (piece, len) = match device.info().vendor() {
+            Vendor::Nvidia => (
+                piece.max(1).next_multiple_of(granularity) as usize,
+                len.next_multiple_of(granularity) as usize,
+            ),
+            Vendor::Amd => {
+                let step = AMD_PAGE.next_multiple_of(granularity as usize);
+                let (piece, n) = equal_pieces(len as usize, piece as usize, step);
+                (piece, n * piece)
+            }
+        };
         let driver = device.bind()?;
         let mut base: CUdeviceptr = 0;
         // SAFETY: a valid pointer for the write; no fixed address is asked.
@@ -178,7 +216,7 @@ impl DeviceRegion {
         self.len == 0
     }
 
-    /// The bytes of a piece (the last one may be shorter).
+    /// The bytes of a piece (the last one may be shorter on NVIDIA's cards).
     pub fn piece_bytes(&self) -> u64 {
         self.piece as u64
     }
@@ -309,6 +347,35 @@ impl Drop for AddressFree {
             // SAFETY: the range was reserved by the region and has no memory
             // behind it any more: its pieces were retired before this.
             unsafe { (driver.api.mem_address_free)(self.ptr, self.len) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1 << 20;
+
+    #[test]
+    fn amds_pieces_have_one_size_and_leave_little_over() {
+        // 250 MiB in pieces of 64 at most: five of 50 fit to the byte.
+        assert_eq!(equal_pieces(250 * MIB, 64 * MIB, 2 * MIB), (50 * MIB, 5));
+        assert_eq!(equal_pieces(256 * MIB, 64 * MIB, 2 * MIB), (64 * MIB, 4));
+        // One piece, no longer than it has to be.
+        assert_eq!(equal_pieces(16, 64 * MIB, 2 * MIB), (2 * MIB, 1));
+        assert_eq!(equal_pieces(64 * MIB, 64 * MIB, 2 * MIB), (64 * MIB, 1));
+        // A piece smaller than a page, and than a step.
+        assert_eq!(equal_pieces(5 * MIB, 4096, 2 * MIB), (2 * MIB, 3));
+        assert_eq!(equal_pieces(5 * MIB, 0, 2 * MIB), (2 * MIB, 3));
+        for steps in 1..16_000 {
+            // An expert's slots end anywhere in a page.
+            let len = steps * 2 * MIB - 12_345;
+            let (piece, n) = equal_pieces(len, 64 * MIB, 2 * MIB);
+            assert!(piece.is_multiple_of(2 * MIB) && piece <= 64 * MIB, "{len}: {piece}");
+            assert!(n == 1 || piece > 32 * MIB, "{len}: {piece}");
+            assert!(n * piece >= len && (n - 1) * piece < len, "{len}: {n} of {piece}");
+            assert!(n * piece - len < 24 * MIB, "{len}: {n} of {piece}");
         }
     }
 }

@@ -557,7 +557,9 @@ floor), the watch says so in the log once until memory is free again, and the en
   pieces of 64 MiB (`ares_cuda::DeviceRegion`: `cuMemAddressReserve` once, `cuMemCreate` and
   `cuMemMap` per piece, `cuMemSetAccess` for the device and the peers that write into lent
   memory). A kernel finds a slot at the pool's address plus its number times its size, so the
-  range stays and only a piece's memory goes.
+  range stays and only a piece's memory goes. On AMD's cards all pieces of a pool have one size,
+  of more than 32 and at most 64 MiB, and the pool is rounded up to them, by 2 MiB on average:
+  `hipMemSetAccess` of ROCm 7.0 to 7.2 refuses pieces of different sizes.
 - **Giving a piece** (`expert_store/vram.rs`), between steps. The pieces at a pool's low end go
   first. Every layer gives slots in proportion to what it has above its floor, each its coldest.
   The experts in the piece that stay move on the device into the given slots, and the memory goes
