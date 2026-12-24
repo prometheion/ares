@@ -1,5 +1,5 @@
 //! The conversation used last keeps a checkpoint within a page of its prompt's
-//! end while the cache has no more than the two places of its floor (#491):
+//! end while the cache has no more than the places of its floor (#491):
 //! the same text with another question at its end, a turn whose last reply comes
 //! back otherwise, requests side by side, at every length of a prompt.
 
@@ -186,7 +186,7 @@ fn a_tier_that_takes_the_places_while_a_prompt_is_read_leaves_its_anchor() {
 }
 
 /// Two conversations that run side by side leave their two anchors in the
-/// floor's two places, whichever ends last: either goes on from its own.
+/// floor's places, whichever ends last: either goes on from its own.
 #[test]
 fn conversations_side_by_side_keep_both_their_anchors() {
     for (inside, next) in [(true, 0), (true, 1), (false, 0), (false, 1)] {
@@ -229,7 +229,7 @@ fn a_replay_of_a_whole_prompt_takes_the_steps_of_reading_it_and_says_why() {
     assert!(more <= anew + 1, "{more} steps, {anew} for the prompt read anew");
     let first = progress.first().expect("a prompt says where it begins");
     let replay = first.replay.expect("rows run again");
-    assert_eq!((replay.rows, replay.from, replay.places), (report.replayed_rows, 0, 2));
+    assert_eq!((replay.rows, replay.from, replay.places), (report.replayed_rows, 0, 3));
     assert_eq!(replay.why, LostState::NewerTaken);
     e.consistent();
 }

@@ -52,12 +52,12 @@ mod common;
 #[path = "common/kv_env.rs"]
 mod kv_env;
 
-/// What the checkpoints' places lock at the prompt cache's floor ([`ares_runtime::FLOOR_PLACES`]:
-/// the newest checkpoint and the one its request resumed from), as the devices lock them: on
+/// What the checkpoints' places lock at most at the floor of a prompt cache with a level on SSD
+/// ([`ares_runtime::floor_places`]), as the devices lock them: on
 /// each part place 0, which lies alone, and the chunks of the other places (chunks of 32 MiB, or
 /// one place where a place is larger). It is what `PrefixCache::floor_bytes` names.
 fn floor_locks(parts: &[u64]) -> u64 {
-    let others = u64::from(ares_runtime::FLOOR_PLACES - 1);
+    let others = u64::from(ares_runtime::floor_places(1, true) - 1);
     parts
         .iter()
         .map(|bytes| {
@@ -1029,7 +1029,7 @@ fn a_prompt_resumes_from_ssd_on_a_machine_without_room_for_checkpoints() {
         // writer holds three at once, and one that cannot leave its place
         // within 250 ms is given up and counted); at least one is written.
         let ssd = written(&short, before + 1);
-        assert!(short.snapshot().checkpoint_ram <= chunk, "two places at most");
+        assert!(short.snapshot().checkpoint_ram <= chunk, "the places of the floor at most");
         // The machine is looked at again: what is not the floor's places goes
         // back, and the machine waits for nothing more.
         let mut owed = u64::MAX;

@@ -5,8 +5,8 @@
 //! The ranking ([`PrefixIndex::checkpoint_ranks`]) gives up the checkpoint
 //! that lies closest after another first. A prompt's anchor is just that one:
 //! a long prompt's last checkpoint at the prompt's spacing may lie a few
-//! hundred cells before it. With the two places of the floor
-//! ([`super::FLOOR_PLACES`]) a request's end state then took the anchor's
+//! hundred cells before it. With the two places the floor had then
+//! ([`super::floor_places`]) a request's end state then took the anchor's
 //! place and an older checkpoint of the same prompt stayed, so that the same
 //! text with another question at its end replayed up to all of it: 73 344 rows
 //! and 170 s on Flash-Next after a prompt of 327 408 tokens, and 99 328 rows
@@ -210,6 +210,11 @@ impl Anchors {
     /// The checkpoint at `hash` has come back from the drive for a request that waits.
     pub(super) fn landed(&mut self, hash: ChainHash) {
         self.landed.push(hash);
+    }
+
+    /// Where the requests that wait go on.
+    pub(super) fn awaited(&self) -> impl Iterator<Item = ChainHash> + '_ {
+        self.wanted.values().chain(&self.landed).copied()
     }
 
     fn wants(&self, hash: ChainHash) -> bool {

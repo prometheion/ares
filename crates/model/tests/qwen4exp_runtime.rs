@@ -6787,13 +6787,12 @@ fn a_dflash_drafter_on_a_vulkan_device_of_its_own_drafts_what_it_drafts_beside_t
     assert_eq!(runs[0], runs[1], "the drafter on its own Vulkan device drafted otherwise");
 }
 
-/// Every 64 steps the tier of experts weighs its RAM slots against what a byte of the prompt
-/// cache spares, and tells the books (the books' set_experts_worth); the books' claim of the
-/// machine follows the tier on the thread that ended the step, whose hook takes the feed lock.
-/// That nested lock of a `std::sync::Mutex` deadlocked the device thread on the first weighing
-/// with a cache worth measured (#361, #374). The prompts fill the pool's pages so that the
-/// prefix cache moves some to RAM and reads them back from there, which is what gives a byte
-/// of the prompt cache its worth, and the steps are enough for two weighings with it.
+/// The tier of experts says every 64 steps what its RAM slots spare, on the thread that ended the
+/// step, and the conductor weighs the prompt cache's conversations against them and tells the books
+/// (`PinnedRam::set_kept`); the books' claim of the machine follows the tier, whose hook takes the
+/// feed lock. When the weighing ran on the device's thread under that lock, the nested lock
+/// deadlocked it (#361, #374). The prompts fill the pool's pages so that the prefix cache moves some
+/// to RAM, whose conversations then count above the tier, and reads them back from there.
 #[test]
 fn the_device_thread_does_not_deadlock_when_the_tier_weighs_its_ram() {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -6839,9 +6838,8 @@ fn the_device_thread_does_not_deadlock_when_the_tier_weighs_its_ram() {
             first = Some(said);
         }
     }
-    // The first prompt's pages went to RAM when later prompts needed the pool's pages:
-    // reading them back counts, and the steps after give the cache its worth, the tier its
-    // weighing with it, and the machine time to follow.
+    // The first prompt's pages went to RAM when later prompts needed the pool's pages, and come
+    // back from there.
     for p in prompts.iter().chain(prompts.iter().take(4)) {
         id += 1;
         ms.fetch_add(50, Ordering::SeqCst);
@@ -6850,12 +6848,12 @@ fn the_device_thread_does_not_deadlock_when_the_tier_weighs_its_ram() {
             assert_eq!(Some(said), first, "the prompt from RAM answers as before");
         }
     }
-    // A weighing with a changed worth told the books what the tier may hold, and they made
-    // the machine follow; without that the deadlock path was not reached at all.
+    // A weighing told the books what the conversations hold, and they made the machine follow;
+    // without that the deadlock path was not reached at all.
     let followed_now = follows.load(Ordering::SeqCst);
     assert!(
         followed_now > followed,
-        "the weighing told the books a changed worth and the machine followed: {followed} -> \
+        "the weighing told the books and the machine followed: {followed} -> \
          {followed_now}"
     );
     let (_, _, ram) = model.expert_slots().expect("the parts are open");

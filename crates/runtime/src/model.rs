@@ -275,17 +275,16 @@ impl PrefixCache {
     }
 
     /// The bytes the devices lock for the checkpoint places the prompt cache
-    /// keeps whatever the machine has ([`crate::FLOOR_PLACES`]: the
-    /// newest checkpoint and the one its request resumed from): those places
-    /// on each device part, which the books lock in a chunk of their own where
+    /// keeps whatever the machine has ([`crate::floor_places`]): those
+    /// places on each device part, which the books lock in a chunk of their own where
     /// places share one (`PlaceChunks`; review 1 of #198: with place 0 alone,
     /// the second place locked a chunk of up to `per_chunk` places). It is what
     /// the cache keeps as its floor; the server plans and names it (#78 review:
     /// the plan named one place, about 19 MiB for a small qwen35 model split over two
     /// cards, while the cache kept a chunk of three places on each, about
     /// 58 MiB).
-    pub fn floor_bytes(&self) -> u64 {
-        self.bytes() * u64::from(crate::FLOOR_PLACES)
+    pub fn floor_bytes(&self, slots: u32, drive: bool) -> u64 {
+        self.bytes() * u64::from(crate::floor_places(slots, drive))
     }
 }
 

@@ -524,7 +524,7 @@ impl Cache {
     /// kept above the tier last; then what RAM holds for nothing. Only when that is not enough
     /// do the pages in RAM and the checkpoints go, at once and without waiting for the drive
     /// (one due there is written only when a buffer is free), down to the places of the floor
-    /// ([`super::FLOOR_PLACES`]) and the pages the level on SSD moves state through (a
+    /// ([`super::floor_places`]) and the pages the level on SSD moves state through (a
     /// running request waits for the memory). The conductor asks the model again after each
     /// call: a piece of a far pool goes back once no page in it is in use. Returns the
     /// checkpoints that went and whether anything went at all. Between steps.
@@ -554,28 +554,31 @@ impl Cache {
         self.count_far(pool);
         let mut freed = 0;
         let page_bytes = self.far.map_or(0, |far| far.page_bytes);
-        let newest = std::mem::take(&mut self.far_newest);
+        let kept = std::mem::take(&mut self.weighed.pages);
         let free = self.far_free(pool);
-        let stages: [&dyn Fn(PageId, ChainHash) -> bool; 4] = [
-            &|page, hash| !newest.contains(&page) && free.contains(&hash),
-            &|_, hash| free.contains(&hash),
-            &|page, _| !newest.contains(&page),
-            &|_, _| true,
-        ];
-        for (stage, which) in stages.into_iter().enumerate() {
+        // A page of the rank `from` or of a later one goes, and with `nothing` only one that goes
+        // for nothing: the conversations kept above the tier go last, the one worth least first.
+        let unkept = u32::MAX;
+        let stages = [(unkept, true), (0, true), (unkept, false)];
+        let ranks = (0..self.weighed.count).rev().map(|rank| (rank, false));
+        for (from, nothing) in stages.into_iter().chain(ranks) {
             // What RAM holds for nothing goes before a far page that is lost.
-            if stage == 2 && freed < short {
+            if (from, nothing) == (unkept, false) && freed < short {
                 let from_ram = self.give_way_free(short - freed, &mut dropped);
                 freed += from_ram;
                 gone |= from_ram > 0;
             }
+            let which = |page: PageId, hash: ChainHash| {
+                kept.get(&page).is_none_or(|rank| *rank >= from)
+                    && (!nothing || free.contains(&hash))
+            };
             while freed < short && self.far_held > 0 && self.evict_far_where(pool, which) {
                 freed += page_bytes;
                 gone = true;
             }
         }
-        // `evict_far_where` kept the books of the kept pages in `far_newest`, which was taken.
-        self.far_newest = newest;
+        // `evict_far_where` kept the books of the kept pages in what was taken.
+        self.weighed.pages = kept;
         self.count_far(pool);
         self.settle_leaving(pool, exec);
         self.giving_way = false;

@@ -826,8 +826,6 @@ pub(crate) struct Conductor {
     pool: PagePool,
     /// The prefix cache, for a model that takes part in it.
     cache: Option<Cache>,
-    /// The prompt cache's reads from RAM since its worth was last told (`worth.rs`).
-    cache_tally: worth::CacheTally,
     /// The model's expert counts before the model's drafters ran for the round, when they
     /// did: the round's count starts there ([`Conductor::count_experts`]).
     experts_before: Option<ares_api::ExpertCounts>,
@@ -864,6 +862,8 @@ pub(crate) struct Conductor {
     /// rows share a pass over their cells, so a cell costs them a fraction of
     /// what it costs a round.
     prompt_prices: PriceTable,
+    /// What a row of the last prompts took, for the weighing of the prompt cache (`worth.rs`).
+    prompt_pace: worth::PromptPace,
     /// The model's drafters, in its order, and what the engine knows of them:
     /// what their drafts are worth and cost, the bars of their links and the
     /// worth of a token.
@@ -1027,7 +1027,6 @@ impl Conductor {
                     .with_ram(exec.ram())
                     .with_far(model.far_pages())
             }),
-            cache_tally: worth::CacheTally::default(),
             experts_before: None,
             admission: Admission::new(admission),
             slots: (0..slots).map(|_| None).collect(),
@@ -1080,6 +1079,7 @@ impl Conductor {
             active: 0,
             prices: PriceTable::with_estimate(estimate),
             prompt_prices: PriceTable::for_prompts(estimate),
+            prompt_pace: worth::PromptPace::default(),
             drafting,
             drafters,
             bars: Vec::with_capacity(max_rows as usize),
@@ -1128,6 +1128,7 @@ impl Conductor {
             if let Err(message) = self.keep_the_floor() {
                 self.fail(message);
             }
+            self.weigh_the_cache();
             let moving = match &mut self.cache {
                 Some(cache) => {
                     cache.hold_writes(prompting);

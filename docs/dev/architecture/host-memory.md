@@ -13,47 +13,81 @@ memory back in time when another program grows, with or without a named limit.
 
 | User | Kind | When memory is short |
 | --- | --- | --- |
-| What the engine needs to run: step buffers, read-back buffers, the token embedding table where it lies on the host; the prompt cache's floor for a model with recurrent state (two checkpoint places, and with `--cache` 16 pages); with `--cache` the buffers checkpoints pass through to and from the drive (ordinary memory) | Required | Never gives way. A limit below it is refused at load. |
+| What the engine needs to run: step buffers, read-back buffers, the token embedding table where it lies on the host; the prompt cache's floor for a model with recurrent state (a checkpoint place for each request that can run at once and two more; with `--cache` three places and 16 pages); with `--cache` the buffers checkpoints pass through to and from the drive (ordinary memory) | Required | Never gives way. A limit below it is refused at load. |
 | K and V of running sequences beyond VRAM (a mixture and a dense Qwen4: every page past the near pages, `blocks/far.rs`) | Required, as used | Never gives way. Grows in pieces of about 64 MiB over all attention layers as sequences reach far pages, shrinks when no page in use lies in a piece. Before a step that needs a piece: the tier gives what its allowance no longer holds, then the prompt cache all it holds above its floor; if that is not enough, one request ends with a 507 and the model serves on ("Room before a step"). |
-| K and V beyond VRAM of the one conversation used last, once its request is over (#246) | Above the tier | The tier gives way for it. Only a running sequence takes it ("Room before a step"). |
-| RAM tier of MoE experts | Elastic, highest | Gets all that is not required, as far as it can use it and as far as its slots spare a step more per byte than the prompt cache's pages (below). Shrinks last: only when the prompt cache has nothing left in RAM. |
+| The conversations of the prompt cache that spare more than the experts they displace (#501): their K and V beyond VRAM, their pages in RAM and their checkpoints | Above the slots that spare less | Those slots give way for them. Then they go, the one worth least first: to running sequences ("Room before a step"), and to other models and programs, in an idle model too. |
+| RAM tier of MoE experts | Elastic, highest | Gets all that is not required and that no conversation above it holds, as far as it can use it. Shrinks when the rest of the prompt cache has nothing left in RAM; the slots that spare more than the conversations above it last. |
 | Staging of experts on their way from the file into transit | Part of the tier | The pieces that hold it are never given up. |
-| Prompt cache in RAM: checkpoints of recurrent state, pages that left the devices, and the far K and V of pages only the prompt cache holds on the devices | Elastic, lowest | Goes first (below). |
+| The rest of the prompt cache in RAM: checkpoints of recurrent state, pages that left the devices, and the far K and V of pages only the prompt cache holds on the devices | Elastic, lowest | Goes first (below). |
 
-**The tier against the prompt cache, by value per byte** (#211). Every 64 steps the conductor
-measures what a byte of the prompt cache spares (`conductor/worth.rs`). The tier holds only the RAM
-slots worth more than that (`ExpertStore::ram_reach`, `PinnedRam::set_experts_worth`), and the room
-beside them that the prompt cache does not take (`Books::cache_takes`: what it holds and its next
-checkpoints, a piece of the tier at least): the slots worth less go piece by piece as the cache
-fills, not all at once with room free. Where the machine's free memory or the shared cap leaves less
-than the limit, the machine divides in the same order ("Dividing" below). A slot's worth comes from
-its rank in the plan of its layer: the layer's share of the heat times the experts the layer picks a
-step, as the steps measured them. So the reach does not move with what the tier gave up. A slot is
-counted by the bytes of the region it takes, its piece's bytes over its slots, as the tier gives
-pieces up rounded to whole pages: the stride alone counted too few where it is no multiple of a page
-(blocks of 512 bytes, or a file read through the page cache). The hot set the tier tells the expert
-pool counts its RAM slots the same way. Until the cache's worth is measured, the tier holds all it
-can use. The weighing runs at the end of a step after the devices have ended it, and the books'
-claim of the machine is made outside the feed lock: the machine follows the tier on the thread that
-ended the step, and the tier's hook takes the feed lock to give pieces up (#374). A thread that
-takes the feed lock of a flow it already holds panics with a clear message instead of waiting for
-itself. In test and development builds the device worker catches the panic and fails the step; the
-release profile uses `panic = "abort"`, so a release build ends the process with that message
-instead.
+**A conversation against the experts it displaces** (`crates/runtime/src/cache/weigh.rs`, #501,
+#483). This is the one place where the prompt cache is weighed against the tier. A conversation is
+the text of a request up to the last checkpoint the cache has of it, where its next turn resumes.
+What it holds in RAM stays or goes together: its K and V beyond VRAM, its pages in RAM and its
+checkpoints beyond the floor's places. It stays where the seconds it spares are more than the seconds
+that the experts in the same bytes would:
+
+- *It spares* the time its next turn takes without it, times how likely that turn is.
+  - The time is that of reading the text again, at the pace of the last prompts
+    (`conductor/worth.rs`). With `--cache`, where the drive has the text or gets it as it goes, it is
+    the time to read it back, at the rate the drive gave the last ones (`Ssd::seconds_a_byte`).
+  - The turn is as likely as one of the requests since: 1 over one more than those that have started
+    since the text was used. A turn that waits already is certain.
+- *The experts it displaces cost* what their slots spare a step, for as many steps as the turn is
+  away. That is taken to be as many again as it has been away already. The prompts that are read now
+  cost besides: a wide step picks nearly every expert, so each byte that is not in RAM is read from
+  the drive once in every step they still take. (Measured: 1.1 reads a byte and step, some of them
+  beside the compute, so the price is rather too high than too low;
+  [`several-agents.md`](../experiments/several-agents.md).)
+
+So an expert's slot stays the tier's where it is worth more a step than
+`(time spared x likely / bytes - prompt steps left x seconds a byte of the drive) / steps away`. A
+conversation is kept where what it holds fits beside those slots, the conversations worth most first.
+Everything else of the prompt cache ranks below the tier. Steps are the clock: while nothing runs,
+nobody misses an expert. The rule asks nobody whether a prompt may use the cache: what a running
+prompt takes of the kept pages is its own while it runs, so the rest is of no use to it, and it pays
+for that as far as the turn it is kept for is spared more.
+
+- *What the slots spare* the tier says itself at its first step and every 64 steps
+  (`ExpertStore::ram_worth`, `PinnedRam::set_experts_worth`): the layer's share of the heat times the
+  experts the layer picks a step, as the steps measured them, times a read from the drive at the rate
+  the reader measured. It goes by the rank of a slot in the plan of its layer, not by what the tier
+  gave up before.
+- *When.* The conductor weighs before a trim: when a request has started or ended, every 64 steps,
+  and when the machine or the running sequences leave less than the kept conversations hold
+  (`PinnedRam::kept_is_short`), which wakes an idle conductor too (`Conductor::weigh_the_cache`). It tells the books (`PinnedRam::set_kept`), which leave the tier the
+  rest, and the tier gives pieces at the end of a step or before the next one.
+- *What counts.* Pages a running sequence holds too are its own: they cost a conversation nothing. A
+  page that two conversations share counts for the one worth more: the other pays for what it adds. The places of the cache's floor
+  are there anyway. With a conversation stay the partly used pages at which its earlier turns ended,
+  while they carry a checkpoint.
+- *What it comes to.* Reading a row of a prompt again takes 50 to 200 times as long as the drive takes
+  for as many bytes as the row's K and V (Flash-Next and the 35B, drives of 0.6 to 3 GB/s). So
+  without `--cache` a conversation of the last minutes outranks all but the hottest experts, and a
+  long prompt displaces it only on a slow drive or where it still takes hundreds of wide steps, each of
+  them up to 32 768 rows: the conversation of 908 544 tokens of #483 would stay beside a cold prompt of
+  a million at more than about 0.5 GB/s, by this price. With `--cache` the two sides are a read from the drive
+  each, and a conversation gives way to the experts as soon as a prompt is read.
+
+Until 2026-12-24 there were two rules. The far K and V of one conversation, the one that held most for
+its age, ranked above the tier at any price (#246, #332): one of 908 544 tokens stood beside a prompt
+of a million that could not use it (#483). All others ranked below, so agents that took turns read
+their texts again (#501). And a byte of the cache was worth what the pages read back from RAM in the
+last 64 steps had spared (#211), which counted neither far pages nor checkpoints: in practice nothing.
 
 **How the prompt cache gives way.**
 
 - Far pages only it holds leave the devices first: into RAM when its allowance has room,
   otherwise nowhere. They never wait for the drive: with `--cache` the pages of a text worth
   writing are written ahead, between steps, and leave once the drive has them (below, #331).
-  The exception is the conversation kept above the tier: its far pages stay (below).
+  The conversations above the tier keep theirs.
 - What the devices or the drive also hold goes at once.
 - What only RAM holds: with `--cache` it is written to the drive first and goes when written;
   without `--cache` it goes at once.
 - It stops at its floor. The floor keeps no far pages (#200): a conversation whose far pages
   went reads its history again, or from the drive with `--cache`. What that costs is in
   [`qwen4-35b.md`](../experiments/qwen4-35b.md).
-- The floor's two places have their room in the limit. The K and V of running sequences may take it;
+- The floor's places have their room in the limit. The K and V of running sequences may take it;
   when they gave it back and the tier of experts was left above its allowance, the tier gives the
   difference before anything asks for a place (`Conductor::keep_the_floor`,
   `Model::make_room_for_places`). The places a step saves into are locked right after the look for
@@ -62,26 +96,9 @@ instead.
 - Of its checkpoints, the one that is likely to spare the next requests the fewest rows goes first
   (`Cache::next_to_go`, [`sequence-state.md`](sequence-state.md#which-go-first)).
 
-**The conversation kept above the tier** (#246, the owner, 2026-12-09; chosen by #332). The far
-K and V of one conversation outrank the tier of experts: its next turn finds its history in the
-cache instead of reading it again (at `--ram 24G` the 35B's tier left the newest 512k
-conversation 298k of 524k tokens, and the next turn took 593 s). Which one (`Cache::kept_chain`):
-the conductor notes the text of every request that ends (`Cache::ended`, the last 64), and of
-those the one whose far pages the index still holds most, divided by one more than the requests
-that ended after it, a tie to the newer. A short side request (a title, a tool's summary) after a
-long conversation does not displace it: 80k tokens held one request ago score 40k against the
-side request's few hundred. A newer conversation takes the rank once it holds more than the older
-one's score. Without a noted end (the warm-up, tests that publish texts) it is the chain that
-ends at the most recently used page or tail with a far page (`PrefixIndex::newest_chain`).
-The partly used pages at which its earlier turns ended stay with it while they carry a checkpoint, one
-page each: a turn asked again with another last message resumes there.
-Older conversations stay prompt cache. The books count its bytes in neither elastic share
-(`PinnedRam::set_context_kept`), like the K/V of running sequences, so the tier's allowance leaves
-them, and the cache's trim does not take them (`Cache::evict_far_unkept`); a running sequence
-that needs the room does (`Cache::give_way`). The books also keep which conversation it is
-(`PinnedRam::kept_conversation`): when the tier gives up pieces, its log line names it, its
-tokens and how many requests ago it ended (`shrink_line`); when a running sequence takes from it,
-the model's log says so once per conversation (`kept_given_line`).
+When the tier gives up pieces, its log line says how many conversations stay, their tokens and what
+they hold (`shrink_line`). When running sequences take from them, the model's log says so
+(`kept_given_line`).
 
 **Far pages and the drive** (#331, with `--cache`). Before, far pages the cache gave up went
 unwritten: `give_way` took all of them at once with no RAM to put them in, and the trim found RAM
@@ -90,10 +107,12 @@ only at its floor; an older conversation lost its history while the drive had ro
 - Between steps the pump writes ahead far pages of texts worth writing that the drive lacks
   (`Cache::write_far_ahead`), in the order the far eviction gives them up
   (`PrefixIndex::eviction_order`, the end of a text first), at most half the page floor in
-  flight, through the floor's buffers. A buffer of the floor that RAM holds a page in which the
+  flight, through the floor's buffers. Where the pool has fewer than 16 free pages, the pages it
+  gives up next are written ahead too, whichever conversation's: a prompt that takes them waits for no
+  writer. A buffer of the floor that RAM holds a page in which the
   drive also has is taken for it. Late, and no more than must go: as many as the trim wants gone,
-  of conversations other than the kept one. After a running request had to take room
-  (`give_way`), every due far page, the kept conversation's last, until a request runs without
+  of conversations that do not rank above the tier. After a running request had to take room
+  (`give_way`), every due far page, until a request runs without
   taking room: the next request takes them then. What stays is written when the engine ends.
 - The trim first evicts far pages that go for nothing (the drive has them, or their text is too
   short to write), then gives up what RAM holds for nothing, then counts the due far pages it
@@ -101,8 +120,8 @@ only at its floor; an older conversation lost its history while the drive had ro
   (`Cache::far_waiting` walks the same order as the write-ahead), so a far page behind a near or
   a kept one does not count. The conductor stays busy while any wait.
 - `give_way` takes only what the running sequence lacks (`short`), least loss first: far pages of
-  other conversations that the drive has, then any that the drive has, then RAM, then the others
-  unwritten, the kept conversation last. Before, it took every far page and everything above the
+  conversations below the tier that the drive has, then any that the drive has, then RAM, then the
+  others unwritten, those of the conversations above the tier last, the one worth least first. Before, it took every far page and everything above the
   floor.
 
 What is still lost: a far page that `give_way` must take before the writer got to it (a request
@@ -167,7 +186,8 @@ way.
    step running. The tier gives what its allowance no longer holds, down to its floor. What the
    limit still lacks comes back as a number.
 3. The prompt cache gives up as much as is short, at once and without a write: far pages the
-   drive has first, then RAM, then far pages unwritten, the kept conversation's last; then its
+   drive has first, then RAM, then far pages unwritten, those of the conversations above the tier
+   last; then its
    pages in RAM and its checkpoints down to the floor (`Cache::give_way`, #331). It unlocks every
    chunk of places that holds no checkpoint any more (`PinnedRam::release_unused_checkpoints`).
 4. The model is asked again. When the prompt cache had nothing more to give, the model is
@@ -221,8 +241,8 @@ Below the limit every elastic user keeps to an **allowance**, the bytes it may h
 rank sets the allowances in one place (`Books::allowances`):
 
 - the tier may hold all the room the required users leave, less the prompt cache's floor;
-- where the tier's slots are weighed against the cache's pages (#211), it may hold the slots worth
-  more and the room the cache does not take;
+- what the conversations above the tier hold beyond that floor is not the tier's either, as far as
+  the slots that spare more than they do leave room for it;
 - the prompt cache holds what the tier does not want, at least its floor;
 - an engine that follows the machine holds each to the share the machine gives it above its
   floor (see "Dividing" below).
@@ -284,7 +304,7 @@ machine has.
 | Headroom | What the engine leaves available: the kernel's high watermarks (`/proc/zoneinfo`) plus the fastest growth of other programs seen (bytes per second over the last four looks, the process's own taken out) times the engine's reaction time (the look period plus the slowest release seen). Until something else is seen it assumes 2 GiB/s and 100 ms. What was seen above the assumptions is halved every ten minutes. At most a sixteenth of the machine's RAM, so one jump of the numbers does not cost the engine its memory for an hour. |
 | Giving back | When less than the headroom is available, the elastic users together may hold that much less, at once: the order of "Dividing" from its end (the checkpoints first, the tier when they have nothing left; of a weighed tier the slots worth less go before what the cache holds), the engines of a process alike. Only what an engine holds less in the end is timed as a release: room that goes from the tier to its cache is none. Required memory is never asked for. |
 | Taking | When more than the headroom plus a band (two pieces, or a quarter of the headroom when that is more) has been available for a while, the users may grow to the middle of the band. The wait starts at 3 s and doubles, up to 5 minutes, each time memory had to be given back within a minute of a take; a give long after the last take resets it. Memory free at a model's load is taken without the wait. |
-| Dividing | By rank (`divide_engines`): the tiers of all loaded mixtures first, then the checkpoints with what is left. A tier weighed against its cache's pages (#211) comes first only with the slots worth more; then what the caches hold and take next, then the tiers' other slots, then the caches with the rest. The tiers are one pool: each model's hot set first, then the rest by the models' heat ("One pool for several models" in [`experts.md`](experts.md)). The watch over the devices' memory divides a device among its tiers the same way. |
+| Dividing | By rank (`divide_engines`): the tiers of all loaded mixtures first, then the checkpoints with what is left. Where conversations rank above a tier, it comes first only with the slots that spare more than they do; then what they hold, then the tiers' other slots, then the caches with the rest. The tiers are one pool: each model's hot set first, then the rest by the models' heat ("One pool for several models" in [`experts.md`](experts.md)). The watch over the devices' memory divides a device among its tiers the same way. |
 
 <details>
 <summary>The headroom on the development machine</summary>
@@ -374,17 +394,17 @@ second. The process's resident memory went from 192 to 1216 MiB and back to 192 
   A chunk in which no place is in use is unlocked and freed (`PinnedRam::sweep_checkpoints`),
   and locked again when a place in it is used again. The conductor sweeps as it gives places
   up, not only at the machine's next look (#101).
-- *The floor.* Two places for a model with recurrent state (`FLOOR_PLACES`), with `--cache` also
-  16 pages. There the conductor gives checkpoints up only after they left for the drive (see
+- *The floor.* For a model with recurrent state a place for each request that can run at once and two
+  more (`floor_places`); with `--cache` three places and 16 pages. There the conductor gives checkpoints up only after they left for the drive (see
   "RAM" under "On SSD").
 - *Counting places as the books do* (`Cache::places_held`, #78): the chunks they lie in, a chunk
   once however many of its places are in use, and the floor as the books lock it: where places
-  share chunks, the first chunk of every device part holds the floor's two places alone, which
+  share chunks, the first chunk of every device part holds the floor's places alone, which
   new checkpoints take when the allowance has room for nothing larger (#237: with place 0 alone,
   the second place of the floor locked a whole chunk of up to `per_chunk` places). A place whose
   chunk is not locked yet counts as locked in the sweep: its save waits for the next record,
-  which locks it. The floor keeps two checkpoints wherever they lie (`give_up_toward_floor`): in
-  other places than the first two they may hold up to a place more (a card that keeps 64 bytes of
+  which locks it. The floor keeps as many checkpoints wherever they lie (`give_up_toward_floor`): in
+  other places than the first ones they may hold up to a place more (a card that keeps 64 bytes of
   a sequence's state has many places in a chunk). A running request whose K and V need memory
   leaves them that only while it is less than one page of its K and V. Until #491 one of them
   went for 9 984 bytes.

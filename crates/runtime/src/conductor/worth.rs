@@ -1,46 +1,57 @@
-//! What the prompt cache's pages in RAM are worth (#211): the pages prompts took back from RAM
-//! per step, times what computing a page again costs by the price of a step for prompts, spread over the
-//! bytes the cache holds there ([`CacheWorth`]). Told to the engine's RAM books every
-//! [`WORTH_EVERY`] steps, where the tier of experts weighs its coldest slots against it
-//! ([`crate::PinnedRam::set_cache_worth`]).
+//! When the prompt cache's conversations are weighed against the tier of experts, and what the
+//! conductor knows for it: the steps that have run, how many the prompts that are read now still
+//! take, and what reading a row of a prompt takes ([`crate::cache::Cache::weigh`]).
 
-use ares_sched::Load;
+use super::{Conductor, PartKind};
+use crate::cache::Steps;
 
-use super::Conductor;
-use crate::worth::CacheWorth;
+/// The rows of prompts after which what was measured before counts half.
+const RECENT_ROWS: f64 = 65_536.0;
 
-/// Steps between two measurements of the prompt cache's worth.
-pub(super) const WORTH_EVERY: u64 = 64;
+/// What the last steps that read prompts took, and their rows.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PromptPace {
+    seconds: f64,
+    rows: f64,
+}
 
-/// The cache's reads from RAM at the last measurement, and the steps since.
-#[derive(Default)]
-pub(super) struct CacheTally {
-    steps: u64,
-    read: u64,
+impl PromptPace {
+    fn add(&mut self, seconds: f64, rows: u32) {
+        self.seconds += seconds;
+        self.rows += f64::from(rows);
+        if self.rows > 2.0 * RECENT_ROWS {
+            (self.seconds, self.rows) = (self.seconds / 2.0, self.rows / 2.0);
+        }
+    }
+
+    /// Seconds a row takes.
+    fn a_row(self) -> f64 {
+        if self.rows > 0.0 { self.seconds / self.rows } else { 0.0 }
+    }
 }
 
 impl Conductor {
-    /// Counts a step that ran, and every [`WORTH_EVERY`] steps tells the RAM books what a byte
-    /// of the prompt cache in RAM spared a step since the last time.
-    pub(super) fn tally_cache_worth(&mut self) {
-        self.cache_tally.steps += 1;
-        if self.cache_tally.steps < WORTH_EVERY {
+    /// Counts the time of a step of `step_ms` that read a prompt. The rows of one that the model
+    /// paused count when it is whole.
+    pub(super) fn tally_prompt_pace(&mut self, step_ms: f64) {
+        let read = self.parts.iter().filter(|p| matches!(p.kind, PartKind::Prefill { .. }));
+        let rows: u32 = read.map(|part| part.rows).sum();
+        if rows > 0 {
+            self.prompt_pace.add(step_ms / 1e3, if self.output.paused { 0 } else { rows });
+        }
+    }
+
+    /// Weighs the prompt cache against the experts, where a request has started or ended or many
+    /// steps have run since the last time. Between steps, before the cache gives anything up.
+    pub(super) fn weigh_the_cache(&mut self) {
+        let Some(cache) = self.cache.as_mut().filter(|cache| cache.weighing_is_due(self.step_no))
+        else {
             return;
-        }
-        let Some(cache) = &self.cache else { return };
-        let counters = cache.ram_counters();
-        let page = self.config.cells_per_page;
-        // A page is computed again by a step for prompts.
-        let recompute = self.prompt_prices.ms(Load::chunk(0, page)).unwrap_or(0.0) / 1e3;
-        let worth = CacheWorth {
-            hits_per_step: counters.pages_read.saturating_sub(self.cache_tally.read) as f64
-                / self.cache_tally.steps as f64,
-            recompute,
-            bytes: counters.bytes,
         };
-        self.cache_tally = CacheTally { steps: 0, read: counters.pages_read };
-        if let Some(books) = cache.books() {
-            books.set_cache_worth(worth.per_byte());
-        }
+        let reads = self.slots.iter().flatten().filter(|a| !a.generating());
+        let rows: u32 = reads.map(|a| a.prefill_left()).sum();
+        let prompts = f64::from(rows) / f64::from(self.max_rows.max(1));
+        let a_row = self.prompt_pace.a_row();
+        cache.weigh(&self.pool, &Steps { ran: self.step_no, prompts, a_row });
     }
 }

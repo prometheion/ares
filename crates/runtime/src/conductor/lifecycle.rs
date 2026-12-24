@@ -306,6 +306,9 @@ impl Conductor {
         };
         let mut a = self.waiting.swap_remove(i);
         a.stop.started();
+        if let Some(cache) = self.cache.as_mut().filter(|_| !a.ran) {
+            cache.request_started();
+        }
         if let (Some(cache), Some(probe)) = (&mut self.cache, probe) {
             cache.wants(a.owner, None);
             cache.turn_starts(a.owner, a.prompt_len, &a.boundaries);
@@ -391,9 +394,9 @@ impl Conductor {
             Some(PrefixIndex::tail_hash(prior, rest))
                 .filter(|hash| cache.index.tail(*hash).is_some())
         };
-        // The text it leaves, for the choice of the conversation kept above the tier (#332).
+        // The text it leaves, to weigh what its next turn is spared against the experts.
         let pages = &a.chain.hashes()[..full.min(a.chain.hashes().len())];
-        cache.ended(pages, target.filter(|_| !rest.is_empty()));
+        cache.ended(pages, target.filter(|_| !rest.is_empty()), self.step_no);
         cache.turn_ended(a.owner, true);
         if let Some(hash) = target
             && !restored

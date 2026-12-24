@@ -517,7 +517,7 @@ impl HostExecutor {
     }
 
     /// The checkpoint places in `ram`, in chunks of [`HOST_PLACES_PER_CHUNK`]
-    /// places (the first holds the floor's two places alone, as a device part's does).
+    /// places (the first holds the floor's places alone, as a device part's does).
     fn place_chunks(&self, ram: &PinnedRam) -> Arc<crate::PlaceChunks> {
         let bytes = self.model.config().prefix_cache.unwrap_or(0);
         let chunk = bytes as usize * HOST_PLACES_PER_CHUNK as usize;

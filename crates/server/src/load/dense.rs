@@ -1142,7 +1142,7 @@ impl<A: DenseArchitecture> Planning<'_, A> {
         let held = self.estimate.pinned_table(placement, self.part) + self.tower_ram;
         let ram = plan::KvRam::new(
             (lockable.saturating_sub(held), from),
-            checkpoint * u64::from(ares_runtime::FLOOR_PLACES),
+            checkpoint * u64::from(ares_runtime::floor_places(parallel, options.cache.is_some())),
             (0, 0),
             far_page,
         )
@@ -2018,7 +2018,8 @@ mod tests {
         let checkpoint = checkpoint_bytes(&config, &placement, 0, &part);
         let table = plan.estimate.pinned_table(&placement, &part);
         assert!(table > f.per_page_kv, "the table lies in page-locked RAM: {table}");
-        let run = plan::RUN_RAM + checkpoint * u64::from(ares_runtime::FLOOR_PLACES) + table;
+        let run =
+            plan::RUN_RAM + checkpoint * u64::from(ares_runtime::floor_places(1, false)) + table;
         let little = ram(run + 10 * f.per_page_kv);
         let held = plan::pool_tokens(13, 1);
         let refused = found(&little, &tight).err().expect("too short a context of its own");

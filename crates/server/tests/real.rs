@@ -758,7 +758,7 @@ fn refused_ram(model: &Path, port: u16, flags: &[&str], ram: &str) -> (ExitStatu
 }
 
 /// A server whose `--ram` is exactly what the engine needs: the step buffers,
-/// the token embedding table and the two checkpoint places the prompt cache
+/// the token embedding table and the checkpoint places the prompt cache
 /// keeps whatever else the limit and the machine leave. A limit below that is
 /// refused with the shares named; at that limit checkpoints are taken in those
 /// places, and a second turn answers as a server with room does. (The two
@@ -784,7 +784,7 @@ fn a_server_with_no_ram_to_spare_keeps_the_checkpoints_and_answers_as_one_with()
         !status.success()
             && refusal.contains("for its step buffers")
             && refusal.contains("for the token embedding table")
-            && refusal.contains("two checkpoints of recurrent state"),
+            && refusal.contains("checkpoints of recurrent state"),
         "{said}"
     );
     let required: u64 = refusal
@@ -798,7 +798,7 @@ fn a_server_with_no_ram_to_spare_keeps_the_checkpoints_and_answers_as_one_with()
     assert!(!status.success() && said.contains("is less than"), "{said}");
 
     // Exactly that much is a server with no RAM to spare: the limit leaves
-    // the prompt cache its two checkpoint places
+    // the prompt cache its checkpoint places
     // and nothing more.
     let required = required.to_string();
     let mut few = Vec::from(flags);
@@ -810,8 +810,7 @@ fn a_server_with_no_ram_to_spare_keeps_the_checkpoints_and_answers_as_one_with()
         without.logged().iter().any(|l| l.contains("plan: RAM")
             && l.contains("of the server's limit")
             && l.contains("for the token embedding table")
-            && l.contains("room for 2")
-            && l.contains("two checkpoint places")),
+            && l.contains("checkpoint places as the devices lock them")),
         "{:#?}",
         without.logged()
     );

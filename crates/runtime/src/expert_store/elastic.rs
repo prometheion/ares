@@ -480,7 +480,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             self.refresh_worth(*layer);
         }
         // By value per byte once every layer has heat (#211): the slots worth least go, the
-        // ones the tier's reach left out ([`ExpertStore::ram_reach`]); else in proportion.
+        // ones worth least ([`ExpertStore::ram_worth`]); else in proportion.
         let worth: Option<Vec<Vec<f64>>> =
             members.iter().map(|layer| self.ram_slot_worth(*layer)).collect();
         let quota = worth.and_then(|worth| {

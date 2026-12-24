@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use ares_api::Engine;
 use ares_runtime::testing::{Gate, HostExecutor};
 use ares_runtime::{
-    FarPages, PinnedRam, RuntimeConfig, Split, StateCopyKind, SyntheticConfig, SyntheticModel,
+    ExpertsWorth, FarPages, PinnedRam, RuntimeConfig, Split, StateCopyKind, SyntheticConfig,
+    SyntheticModel,
 };
 
 use super::*;
@@ -1769,27 +1770,28 @@ fn a_turn_that_restores_an_end_state_still_saved_with_its_record_gets_that_state
 }
 
 /// Pages a model keeps in host memory (from page 4 on, [`FarPages`]: the K and V of a context
-/// beyond VRAM) that only the prompt cache holds once their request ended rank as prompt cache,
-/// the lowest user of the engine's RAM (the owner's rule of 2026-11-22), below the tier of
-/// experts (the owner's order, #200): a tier that wants more than the limit leaves takes their
-/// memory, and the next request with the same prompt finds the pages in VRAM alone, while
-/// beside a tier that wants little they stay and it finds the whole prompt. From 2026-11-25 to
-/// 2026-12-06 the far pages of one request were the prompt cache's floor, which the tier did
-/// not take. The exception is the conversation used last (the owner, 2026-12-09, #246): its far
-/// pages rank above the tier, so its next turn finds all of it. The answers are the same in
-/// every case.
+/// beyond VRAM) that only the prompt cache holds once their request ended are weighed against the
+/// tier of experts (#501). Where the experts spare more, the pages give the tier their memory
+/// (the owner, 2026-11-22 and 2026-12-06, #200), and the next request with the same prompt finds
+/// those in VRAM alone; where a prompt read again would cost more, or the tier wants little, they
+/// stay and it finds the whole prompt. The answers are the same in every case.
 #[test]
-fn far_pages_of_a_finished_request_give_way_to_a_tier_of_experts_that_wants_the_memory() {
+fn far_pages_of_a_finished_request_give_way_to_experts_that_spare_more() {
     let mut rng = Rng(31);
     let prompt = rng.prompt(10 * PAGE as usize + 3);
     let other = rng.prompt(10 * PAGE as usize + 3);
     let mut texts = Vec::new();
-    for hungry in [true, false] {
+    // What a byte of the experts spares a step, in seconds, for a tier that wants all the RAM.
+    for (experts, stays) in [(Some(1.0), false), (Some(1e-30), true), (None, true)] {
         let model = model(Some(CHECKPOINT), |c| {
             c.far_pages = Some(FarPages { first: 4, page_bytes: 1 << 20 });
         });
         let ram = PinnedRam::new(64 << 20);
-        ram.want_experts(if hungry { 1 << 40 } else { 0 }, 0);
+        if let Some(spared) = experts {
+            ram.want_experts(1 << 40, 0);
+            let slots = [(1u64 << 40, spared)].into();
+            ram.set_experts_worth(Some(ExpertsWorth { slots, drive: 0.0 }));
+        }
         let books = ram.clone();
         let e = engine_with(&model, config(64, 4), move |host| host.with_ram(books));
         let first = e.ask(&prompt, 4);
@@ -1797,33 +1799,26 @@ fn far_pages_of_a_finished_request_give_way_to_a_tier_of_experts_that_wants_the_
         // trims between steps.
         let second = e.ask(&other, 4);
         let _ = e.ask(&other, 1);
-        let cached_far = ram.context_cached();
-        if hungry {
-            let kept = ram.context_kept();
-            // Its pages beyond the first four of the pool (the model's far pages are the pool's
-            // pages from number 4 on, whatever their place in a text).
-            assert!((6 << 20..=12 << 20).contains(&kept), "the newest conversation's far: {kept}");
-            assert_eq!(cached_far, kept, "the tier took the memory of the others' far pages");
+        // Pages beyond the first four of the pool (the model's far pages are the pool's pages
+        // from number 4 on, whatever their place in a text).
+        let far = ram.context_cached();
+        let case = format!("experts {experts:?}: {far}");
+        if stays {
+            assert!(far >= 12 << 20, "the far pages stayed, {case}");
+            assert!(ram.context_kept() >= 12 << 20, "they rank above the experts, {case}");
         } else {
-            assert!(cached_far >= 12 << 20, "the far pages stayed: {cached_far}");
+            assert_eq!(far, 0, "the tier took their memory, {case}");
         }
-        // The conversation used last finds all of it again.
-        let newest = e.ask(&other, 4);
-        assert!(newest.run.usage.cached_prompt_tokens >= 10 * PAGE, "hungry {hungry}");
-        assert_eq!(newest.run.text, second.run.text, "hungry {hungry}");
-        // The one before it gave way to the tier: only the pages in VRAM stayed.
-        let again = e.ask(&prompt, 4);
-        let found = again.run.usage.cached_prompt_tokens;
-        if hungry {
-            assert!(found < 10 * PAGE, "only the pages in VRAM stayed cached: {found}");
-        } else {
-            assert!(found >= 10 * PAGE, "the whole prompt stayed cached: {found}");
+        for (prompt, before) in [(&other, &second), (&prompt, &first)] {
+            let again = e.ask(prompt, 4);
+            let found = again.run.usage.cached_prompt_tokens;
+            assert_eq!(found >= 10 * PAGE, stays, "{found} found, {case}");
+            assert_eq!(again.run.text, before.run.text, "{case}");
         }
-        assert_eq!(again.run.text, first.run.text, "hungry {hungry}");
         texts.push(first.run.text);
         e.consistent();
     }
-    assert_eq!(texts[0], texts[1]);
+    assert!(texts.iter().all(|text| *text == texts[0]));
 }
 
 // --- the progress of a prompt ------------------------------------------------
@@ -1924,8 +1919,8 @@ fn the_steps_that_measure_the_prices_leave_what_the_cache_holds() {
 /// Follow-ups of one history, each with a message of its own, while the prompt cache has no
 /// more than its floor (a tier of experts that wants all the RAM there is; #198, the 35B where
 /// its history's far pages stayed and one place was left: every follow-up after the first replayed
-/// all of the history). The floor keeps two places (the owner, 2026-12-06): the newest checkpoint,
-/// and the one its request resumed from, so that a conversation that goes on and one that forks
+/// all of the history). The floor keeps the newest checkpoint and the one its request resumed from
+/// (the owner, 2026-12-06), beside one for each sequence that runs, so that a conversation that goes on and one that forks
 /// from the same history both resume near its end. With one place the first follow-up's own
 /// checkpoints took it from the history's end, and the second and third replayed all 209 rows.
 #[test]
@@ -1934,7 +1929,8 @@ fn follow_ups_of_one_history_resume_near_its_end_at_the_floor_of_places() {
     let ram = PinnedRam::new(1 << 30);
     ram.want_experts(1 << 40, 0);
     let books = ram.clone();
-    let e = engine_with(&model, config(256, 64), move |host| host.with_ram(books));
+    let config = RuntimeConfig { max_slots: 1, ..config(256, 64) };
+    let e = engine_with(&model, config, move |host| host.with_ram(books));
     let history = text_of(36, 200);
     let answer = e.ask(&history, 10);
     let shared = format!("{history}{}", answer.run.text);
@@ -1945,8 +1941,8 @@ fn follow_ups_of_one_history_resume_near_its_end_at_the_floor_of_places() {
         assert_eq!(got.run.text, fresh(&turn, 10), "follow-up {k}");
         found.push((got.report.cached_tokens, got.report.replayed_rows));
     }
-    // The floor's two places, which the books lock in a chunk of their own: no more.
-    assert!(ram.checkpoints() <= 2 * CHECKPOINT, "{} at the floor", ram.checkpoints());
+    // The floor's places, which the books lock in a chunk of their own: no more.
+    assert!(ram.checkpoints() <= 3 * CHECKPOINT, "{} at the floor", ram.checkpoints());
     // Each finds the history and replays at most the rows after its end (the reply's).
     for (k, (cached, replayed)) in found.iter().enumerate() {
         assert!(*cached >= 200, "follow-up {k} found the history: {found:?}");

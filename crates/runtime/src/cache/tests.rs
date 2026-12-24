@@ -400,6 +400,8 @@ struct Following {
     dir: std::path::PathBuf,
     /// The writer stands still at its next record while this is shut.
     gate: Arc<Gate>,
+    /// The steps that have run, for a weighing.
+    steps: u64,
 }
 
 /// A drive that a test makes stand still and go on.
@@ -507,11 +509,13 @@ impl Following {
         };
         let spec =
             PrefixCache { checkpoint_bytes: vec![STATE], tails_per_slot: None, chunk_bytes: 0 };
-        let mut cache = Cache::new("m", &spec, Some(&durable), &config).with_ram(Some(ram.clone()));
+        let mut cache = Cache::new("m", &spec, Some(&durable), &config);
+        cache.floor = 2;
+        let mut cache = cache.with_ram(Some(ram.clone()));
         assert!(cache.ssd_problem.is_none(), "{:?}", cache.ssd_problem);
         let mut pool = PagePool::new(64, PER_PAGE);
         let hashes = three_pages(&mut cache, &mut pool);
-        Self { cache, pool, hashes, ram, machine, dir, gate }
+        Self { cache, pool, hashes, ram, machine, dir, gate, steps: 0 }
     }
 
     /// Text `i` of three pages, which the index holds and nobody else.
@@ -545,8 +549,32 @@ impl Following {
             Priority::NORMAL,
         );
         seq.release(&mut self.pool);
-        self.cache.ended(chain.hashes(), None);
+        self.cache.request_started();
+        self.cache.ended(chain.hashes(), None, self.steps);
         chain.hashes().to_vec()
+    }
+
+    /// [`Following::ended`] with a checkpoint at the text's end, from which its next turn goes on.
+    fn turn(&mut self, i: u32, pages: usize) -> Vec<ChainHash> {
+        let hashes = self.ended(i, pages);
+        let saved = self.cache.save(0, *hashes.last().unwrap(), Owner(u64::from(i)), false);
+        assert!(saved.taken, "a place for text {i}");
+        written(&mut self.cache);
+        hashes
+    }
+
+    /// The cache weighs its conversations: a row takes a millisecond to read, and the prompts
+    /// that are read now still take `prompts` steps.
+    fn weigh(&mut self, prompts: f64) -> crate::ram::Kept {
+        self.cache.weigh(&self.pool, &Steps { ran: self.steps, prompts, a_row: 1e-3 });
+        self.ram.kept()
+    }
+
+    /// A tier of experts that wants all the limit leaves, whose bytes spare a step `slots` (bytes
+    /// and seconds a byte) and take `drive` seconds a byte to read.
+    fn tier(&self, slots: &[(u64, f64)], drive: f64) {
+        self.ram.want_experts(self.ram.limit(), 0);
+        self.ram.set_experts_worth(Some(crate::ExpertsWorth { slots: slots.into(), drive }));
     }
 
     /// The pool pages of the pages of `hashes` the index holds.
@@ -706,7 +734,9 @@ fn the_cache_keeps_its_floor_when_the_machine_has_no_room() {
     let config =
         RuntimeConfig { cells_per_page: PER_PAGE, cache_ram: 400, ..RuntimeConfig::default() };
     let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 0 };
-    let mut plain = Cache::new("m", &spec, None, &config).with_ram(Some(f.ram.clone()));
+    let mut plain = Cache::new("m", &spec, None, &config);
+    plain.floor = 2;
+    let mut plain = plain.with_ram(Some(f.ram.clone()));
     assert_eq!(f.ram.cache_allowance(), 200, "two places");
     let hashes = three_pages(&mut plain, &mut f.pool);
     assert!(plain.save(0, hashes[0], Owner(1), false).taken);
@@ -1389,12 +1419,14 @@ fn far_pages_due_on_the_drive_are_written_ahead_and_go_once_they_are_there() {
 fn a_running_request_takes_as_many_far_pages_as_it_needs_those_the_drive_has_first() {
     // #331: giving way took every far page the cache held, unwritten, for a request that
     // needed one piece of a far pool. It takes what goes for nothing first, then the ends of
-    // older texts, the conversation kept above the tier last, and only as much as is short.
-    let mut f = Following::with("far-short", true, STATE + RESERVE * PAGE + 64 * PAGE);
+    // older texts, the conversations kept above the tier last, and only as much as is short.
+    let mut f = Following::with("far-short", true, 2 * STATE + RESERVE * PAGE + 64 * PAGE);
     f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
     let mut devices = Devices::default();
+    // Without a checkpoint no turn goes on from it: it ranks below the tier.
     let older = f.ended(1, 6);
-    let newer = f.ended(2, 6);
+    let newer = f.turn(2, 6);
+    f.weigh(0.0);
     f.trimmed(&mut devices);
     let kept = f.ram.context_kept();
     assert_eq!(kept, 6 * PAGE, "the newer conversation is kept");
@@ -1420,37 +1452,222 @@ fn a_running_request_takes_as_many_far_pages_as_it_needs_those_the_drive_has_fir
 }
 
 #[test]
-fn a_short_side_request_does_not_displace_the_long_conversation_kept_above_the_tier() {
-    // #332: the conversation kept above the tier was the chain of the far page used last, so an
-    // agent's short side request (a title, a summary) displaced the long history it served. It
-    // is the request that holds the most pages for the requests that ended after it.
-    let mut f = Following::with("side", true, STATE + RESERVE * PAGE + 64 * PAGE);
+fn far_pages_the_pool_gives_up_next_are_written_ahead_whosever_they_are() {
+    // A pool that is nearly full takes its pages from the conversations it holds, those above the
+    // tier of experts too, as a prompt comes; what the drive lacks of them would be lost (found by
+    // `a_conversation_with_far_pages_comes_back_from_ssd_beside_a_hungry_tier` under load: more
+    // than one conversation ranks above the tier since #501).
+    let mut f = Following::with("pool-next", true, 8 * STATE + (RESERVE + 64) * PAGE);
     f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
     let mut devices = Devices::default();
-    let long = f.ended(1, 20);
-    let side = f.ended(2, 2);
-    f.ram.want_experts(f.ram.limit(), 0);
+    let older = f.turn(1, 20);
+    f.turn(2, 20);
+    f.weigh(0.0);
+    assert_eq!(f.ram.kept().conversations, 2);
     f.trimmed(&mut devices);
-    let kept = |f: &Following, hashes: &[ChainHash]| {
-        let pages = f.pages_of(hashes);
-        !pages.is_empty() && pages.iter().all(|page| f.cache.far_newest.contains(page))
+    let out = |f: &mut Following, devices: &mut Devices| -> Vec<PageId> {
+        let asked = f.pumped(devices);
+        f.written();
+        of(&asked, TransferKind::PageOut).into_iter().map(PageId).collect()
     };
-    assert!(kept(&f, &long), "the long one stays");
-    assert!(!kept(&f, &side));
-    let of = f.ram.kept_conversation().expect("the cache names it");
-    assert_eq!((of.cells, of.requests_after, of.among), (20 * u64::from(PER_PAGE), 1, 2));
-    // Two more side requests: 20 pages three requests ago still outweigh 2 pages now.
-    f.ended(3, 2);
-    f.ended(4, 2);
+    // 43 of its 64 pages are taken: room for the next 16 is there.
+    assert!(out(&mut f, &mut devices).is_empty(), "nothing goes soon");
+    f.turn(3, 10);
+    f.weigh(0.0);
     f.trimmed(&mut devices);
-    assert!(kept(&f, &long));
-    // A conversation the client goes on with takes the rank once it outweighs the older one's
-    // age: 8 pages now against 20 pages four requests ago.
-    let other = f.ended(5, 8);
+    // Eleven are left: the next five it gives up are the fixture's three near pages, which wait
+    // for their buffers, and the end of the older text.
+    let mut end = f.pages_of(&older)[18..].to_vec();
+    let mut went = out(&mut f, &mut devices);
+    end.sort_unstable();
+    went.sort_unstable();
+    assert_eq!(went, end);
+    assert!(out(&mut f, &mut devices).is_empty(), "once");
+}
+
+/// What a byte of a far page spares a turn that is certain: its four cells, a millisecond each.
+const SPARED: f64 = 4e-3 / PAGE as f64;
+
+#[test]
+fn every_conversation_that_spares_more_than_the_experts_it_displaces_is_kept() {
+    // #501: only the conversation used last ranked above the tier of experts, so that agents that
+    // took turns read their texts again.
+    let mut f = Following::with("several", false, 8 * STATE);
+    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+    let mut devices = Devices::default();
+    let long = f.turn(1, 20);
+    f.steps = 64;
+    let side = f.turn(2, 2);
+    // Two requests ago and 64 steps away the long one spares a sixty-fourth of half of its rows a
+    // step; the experts spare a little less.
+    f.tier(&[(1 << 30, SPARED / 2.0 / 64.0 * 0.99)], 0.0);
+    let kept = f.weigh(0.0);
+    assert_eq!((kept.conversations, kept.cells, kept.far), (2, 88, 22 * PAGE));
+    assert_eq!(kept.own, 0, "the floor has room for both checkpoints");
     f.trimmed(&mut devices);
-    assert!(kept(&f, &other));
-    assert!(!kept(&f, &long));
-    assert_eq!(f.ram.kept_conversation().map(|of| of.requests_after), Some(0));
+    assert_eq!((f.pages_of(&long).len(), f.pages_of(&side).len()), (20, 2));
+    // The tier may hold all but them.
+    f.ram.set_context_target(f.ram.context_cached());
+    assert_eq!(f.ram.experts_allowance(), f.ram.limit() - 22 * PAGE - 2 * STATE);
+    // They spare a little more: the long one gives way, the side request, used just now, stays.
+    f.tier(&[(1 << 30, SPARED / 2.0 / 64.0 * 1.01)], 0.0);
+    let kept = f.weigh(0.0);
+    assert_eq!((kept.conversations, kept.far), (1, 2 * PAGE));
+    f.trimmed(&mut devices);
+    assert_eq!((f.pages_of(&long).len(), f.pages_of(&side).len()), (0, 2));
+    // As long again, and three requests that had no use of it, and it goes too.
+    f.tier(&[(1 << 30, SPARED / 4.0 / 64.0 * 1.01)], 0.0);
+    f.steps = 128;
+    (0..3).for_each(|_| f.cache.request_started());
+    assert_eq!(f.weigh(0.0).conversations, 0);
+    f.trimmed(&mut devices);
+    assert_eq!(f.ram.context_cached(), 0);
+}
+
+#[test]
+fn a_conversation_gives_way_to_a_long_prompt_that_reads_the_experts_from_the_drive() {
+    // A prompt that cannot use the conversation reads the experts it displaces from the drive at
+    // every step: it stays only while its next turn is spared more than all of that.
+    let mut f = Following::with("long-prompt", false, 8 * STATE);
+    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+    let mut devices = Devices::default();
+    let text = f.turn(1, 20);
+    f.tier(&[(1 << 30, 1e-12)], SPARED / 200.0);
+    assert_eq!(f.weigh(0.0).conversations, 1);
+    // Another prompt starts, which makes the turn half as likely, and takes 90 steps; or 110.
+    f.cache.request_started();
+    assert_eq!(f.weigh(90.0).conversations, 1);
+    f.trimmed(&mut devices);
+    assert_eq!(f.pages_of(&text).len(), 20);
+    assert_eq!(f.weigh(110.0).conversations, 0);
+    f.trimmed(&mut devices);
+    assert!(f.pages_of(&text).is_empty());
+    // Not where the tier has all it wants beside the conversation: nothing is displaced.
+    let text = f.turn(2, 20);
+    f.ram.want_experts(1 << 20, 0);
+    f.cache.request_started();
+    assert_eq!(f.weigh(110.0).conversations, 1);
+    f.trimmed(&mut devices);
+    assert_eq!(f.pages_of(&text).len(), 20);
+}
+
+#[test]
+fn the_conversation_of_483_gives_way_to_a_cold_prompt_on_a_slow_drive_alone() {
+    // 908 544 tokens in 3.83 GiB of RAM, read at 1 872 tokens a second, beside a cold prompt of
+    // 1 046 603 in steps of 32 768: 243 s are spared, at the odds of one request since, against 32
+    // reads of 3.83 GiB. Bytes are a thousandth here, and seconds a byte a thousand times.
+    for (gigabytes_a_second, stays) in [(0.25, 0), (0.45, 0), (0.6, 1), (3.0, 1)] {
+        let mut f = Following::with("issue-483", false, 8 * STATE);
+        f.cache.far = Some(FarPages { first: 3, page_bytes: 4_112_000 / 60 });
+        f.turn(1, 60);
+        let drive = 1e3 / (gigabytes_a_second * 1e9);
+        f.tier(&[(1 << 29, 0.3 * drive), (1 << 29, 0.03 * drive)], drive);
+        f.cache.request_started();
+        let a_row = 908_544.0 / 1_872.0 / f64::from(60 * PER_PAGE);
+        let prompts = 1_046_603.0 / 32_768.0;
+        f.cache.weigh(&f.pool, &Steps { ran: f.steps, prompts, a_row });
+        assert_eq!(f.ram.kept().conversations, stays, "{gigabytes_a_second} GB/s");
+    }
+}
+
+#[test]
+fn a_conversation_pays_for_its_checkpoint_too() {
+    // Six short texts beyond a floor of two places: a page of four rows and a checkpoint of four
+    // pages each. The bytes of the pages alone made each of them look five times its worth.
+    for (slot, kept) in [(0.19, 6), (0.21, 2)] {
+        let mut f = Following::with("own-room", false, 16 * STATE);
+        f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+        (0..6).for_each(|i| drop(f.turn(i, 1)));
+        // Each turn is certain, and the experts spare a little less or more than a text does over
+        // the five pages it holds.
+        let texts: Vec<ChainHash> = f.cache.ended.iter().map(|ended| ended.pages[0]).collect();
+        for (i, text) in texts.into_iter().enumerate() {
+            f.cache.wants(Owner(100 + i as u64), Some(text));
+        }
+        f.tier(&[(1 << 30, SPARED * slot)], 0.0);
+        let now = f.weigh(0.0);
+        assert_eq!(now.conversations, kept, "experts that spare {slot} of a page of rows");
+        assert_eq!((now.far, now.own), (u64::from(kept) * PAGE, u64::from(kept - 2) * STATE));
+    }
+}
+
+#[test]
+fn where_all_k_and_v_lie_in_vram_a_conversation_is_its_checkpoint() {
+    // A mixture with a short context has no far pages. Each conversation then seemed to hold a
+    // byte, and no prompt ever displaced one.
+    let mut f = Following::with("near", false, 40 * STATE);
+    (0..12).for_each(|i| drop(f.turn(i, 1)));
+    f.steps = 1000;
+    f.tier(&[(1 << 30, SPARED * 1e-5)], SPARED * 0.01);
+    let kept = f.weigh(50.0);
+    assert_eq!((kept.conversations, kept.own), (2, 0), "those of the floor cost nothing");
+    // With no prompt to read, all are worth the little that such experts spare.
+    assert_eq!(f.weigh(0.0).conversations, 12);
+}
+
+#[test]
+fn an_idle_model_gives_its_conversations_back_when_the_machine_runs_short() {
+    // The clock of the weighing is the steps, which stand still in an idle model: another program
+    // that needed memory found four conversations locked until the next request.
+    let mut f = Following::with("idle", false, 16 * STATE);
+    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+    let mut devices = Devices::default();
+    f.ram.book_checkpoints(2 * STATE).unwrap();
+    (0..4).for_each(|i| drop(f.turn(i, 15)));
+    f.tier(&[(1 << 30, 1e-12)], 0.0);
+    assert_eq!(f.weigh(0.0).conversations, 4);
+    f.trimmed(&mut devices);
+    assert_eq!((f.ram.context_cached(), f.ram.context_kept()), (60 * PAGE, 60 * PAGE));
+    assert!(!f.cache.weighing_is_due(f.steps));
+    // Two conversations' room is asked for: the ones worth least go, with no step in between. The
+    // first look sees how fast the others grew, which moves the headroom.
+    f.machine.has(f.machine.machine().headroom());
+    f.machine.has(f.machine.machine().headroom() - 30 * PAGE);
+    assert!(f.cache.weighing_is_due(f.steps));
+    assert_eq!(f.weigh(0.0).conversations, 2);
+    f.trimmed(&mut devices);
+    assert_eq!(f.ram.context_cached(), 30 * PAGE);
+    assert!(!f.cache.weighing_is_due(f.steps));
+    // It has nothing left at all: no conversation is precious.
+    f.machine.has(0);
+    assert!(f.cache.weighing_is_due(f.steps));
+    assert_eq!(f.weigh(0.0).conversations, 0);
+    f.trimmed(&mut devices);
+    assert_eq!(f.ram.context_cached(), 0);
+}
+
+#[test]
+fn a_conversation_on_the_drive_is_worth_the_time_to_read_it_back() {
+    // With `--cache` a conversation comes back from the drive: it gives way to experts that a
+    // conversation that is read again would outrank. One too short for the drive is read again.
+    for (least, stays) in [(PER_PAGE, false), (200, true)] {
+        let mut f = Following::with_least("worth-drive", true, 8 * STATE + RESERVE * PAGE, least);
+        f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+        let mut devices = Devices::default();
+        let text = f.turn(1, 20);
+        // It takes a fiftieth of the time to read it back, its checkpoint with it.
+        let drive = 80e-3 / 50.0 / (20 * PAGE + STATE) as f64;
+        f.tier(&[(1 << 30, SPARED / 10.0)], drive);
+        assert_eq!(f.weigh(0.0).conversations, u32::from(stays), "texts of {least} cells");
+        f.settled(&mut devices);
+        // Some of its pages may use what the floor's places leave.
+        assert_eq!(f.pages_of(&text).len() == 20, stays);
+        let written = f.written();
+        assert_eq!(written.pages_written > 0, !stays, "{written:?}");
+    }
+}
+
+#[test]
+fn a_conversation_a_request_waits_for_is_kept_whatever_its_age() {
+    let mut f = Following::with("awaited", false, 8 * STATE);
+    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+    let text = f.turn(1, 20);
+    f.steps = 1000;
+    (0..9).for_each(|_| f.cache.request_started());
+    f.tier(&[(1 << 30, SPARED / 2.0)], 0.0);
+    assert_eq!(f.weigh(0.0).conversations, 0);
+    f.cache.wants(Owner(7), text.last().copied());
+    assert_eq!(f.weigh(0.0).conversations, 1);
 }
 
 #[test]
@@ -1477,51 +1694,6 @@ fn the_far_pages_only_the_cache_holds_give_way_to_the_tier_of_experts() {
     let kept = f.ram.context_cached() - f.ram.context_kept();
     assert!(kept <= 2 * STATE, "the tier takes their room: {kept}");
     assert!(f.cache.held() <= f.cache.allowance());
-}
-
-#[test]
-fn the_far_pages_of_the_conversation_used_last_rank_above_the_tier_of_experts() {
-    // The owner's rule (2026-12-09, #246): at `--ram 24G` the tier of experts took what the
-    // cache's far pages held, and the next turn of the newest conversation found 198k of 786k
-    // tokens and read the rest again, with nothing in the log. The K and V of the one most
-    // recently used conversation rank above the tier: it gives way for them, and the older
-    // conversations stay prompt cache, the lowest rank.
-    let mut f = Following::with("newest", true, STATE + RESERVE * PAGE + 64 * PAGE);
-    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
-    let mut devices = Devices::default();
-    let texts: Vec<Vec<ChainHash>> = (0..12).map(|i| f.text(i)).collect();
-    f.ram.want_experts(f.ram.limit(), 0);
-    f.settled(&mut devices);
-    let kept = f.ram.context_kept();
-    assert!(kept > 0, "the newest conversation's far pages are kept");
-    assert_eq!(kept, f.cache.far_kept);
-    let newest = texts.last().unwrap();
-    assert!(newest.iter().all(|hash| f.cache.index.holds(*hash)), "its pages are cached");
-    let older = &texts[..texts.len() - 1];
-    assert!(
-        older.iter().flatten().filter(|hash| f.cache.index.holds(**hash)).count() < 3 * 11,
-        "the older conversations gave way"
-    );
-    // The tier gives way: what is left of the limit beside the K/V of the newest conversation is
-    // all it may hold.
-    f.ram.set_context_target(f.ram.context_cached());
-    let room = f.ram.limit() - f.ram.context_kept();
-    assert!(f.ram.experts_allowance() <= room, "{}", f.ram.experts_allowance());
-    assert!(f.cache.held() <= f.cache.allowance());
-    // A later conversation takes the rank: the one before it is prompt cache again.
-    let later = f.text(12);
-    f.trimmed(&mut devices);
-    let pages = |f: &Following, hashes: &[ChainHash]| -> Vec<PageId> {
-        hashes.iter().filter_map(|hash| f.cache.index.page(*hash).map(|(page, ..)| page)).collect()
-    };
-    assert!(later.iter().all(|hash| f.cache.index.holds(*hash)));
-    assert!(pages(&f, &later).iter().all(|page| f.cache.far_newest.contains(page)));
-    assert!(pages(&f, newest).iter().all(|page| !f.cache.far_newest.contains(page)));
-    assert_eq!(f.ram.context_kept(), 3 * PAGE);
-    assert_eq!(f.ram.context_kept(), f.cache.far_kept);
-    // A running sequence outranks it (`give_way`): then nothing is kept.
-    f.cache.give_way(&mut f.pool, &mut devices, u64::MAX);
-    assert_eq!(f.ram.context_kept(), 0);
 }
 
 #[test]
@@ -1819,21 +1991,19 @@ fn a_trim_keeps_no_far_page_beyond_the_deepest_checkpoint_it_keeps() {
     assert!(f.cache.save(0, history[4], Owner(1), false).taken);
     assert!(f.cache.save(0, history[9], Owner(1), false).taken);
     written(&mut f.cache);
-    // Another conversation was used since: the history is prompt cache, not the one kept (#246).
-    // A conversation that leads nowhere (no checkpoint) is none to keep: it is the newer one,
-    // with a checkpoint at its end.
-    let newer_text = f.text(50);
-    assert!(f.cache.save(1, newer_text[2], Owner(2), false).taken);
-    written(&mut f.cache);
+    // Another conversation ended since, which ranks above the tier (#246): the history is prompt
+    // cache.
+    f.turn(50, 3);
+    f.weigh(0.0);
     f.trimmed(&mut devices);
     let (newer, kept) = (3 * PAGE, f.ram.context_kept());
     assert_eq!(kept, newer, "the newer conversation's far pages");
     assert_eq!(f.ram.context_cached() - kept, 10 * PAGE, "every page leads to a checkpoint");
     // The tier of experts leaves the cache three places (the two of the history's and the newer
-    // conversation's) and seven pages: the cut takes pages from the end, the end's checkpoint
-    // with them, until the cache is within its allowance.
+    // conversation's) and seven pages beside the newer one's: the cut takes pages from the end, the
+    // end's checkpoint with them, until the cache is within its allowance.
     let room = f.ram.limit() - f.ram.used();
-    f.ram.want_experts(room - (3 * STATE + 7 * PAGE), 0);
+    f.ram.want_experts(room - (3 * STATE + 7 * PAGE + newer), 0);
     f.trimmed(&mut devices);
     assert_eq!(f.cache.index.checkpoint(history[9]), None, "the end went");
     assert!(f.cache.index.checkpoint(history[4]).is_some(), "the fifth page's stayed");
@@ -2046,8 +2216,8 @@ fn the_coldest_of_a_full_ram_is_written_ahead_and_the_rest_waits() {
 #[test]
 fn the_floor_the_server_plans_is_the_floor_the_cache_keeps() {
     // The server refuses a limit below the prompt cache's floor and names the floor at load:
-    // two checkpoint places as the devices lock them (#198). Where places share a chunk, the
-    // two lie in a chunk of their own (review 1 of #198: place 0 lay alone and the second
+    // the places of `floor_places` as the devices lock them (#198). Where places share a chunk,
+    // these lie in a chunk of their own (review 1 of #198: place 0 lay alone and the second
     // place locked a chunk of three; #78 review: the plan named one place of a small model split
     // over two cards, about 19 MiB, while the cache kept a chunk of three places on each card).
     const MIB: u64 = 1 << 20;
@@ -2056,7 +2226,7 @@ fn the_floor_the_server_plans_is_the_floor_the_cache_keeps() {
         tails_per_slot: None,
         chunk_bytes: 32 * MIB,
     };
-    assert_eq!(spec.floor_bytes(), 2 * 10 * MIB + 2 * 9 * MIB);
+    assert_eq!(spec.floor_bytes(2, false), 4 * 10 * MIB + 4 * 9 * MIB, "one for each and two");
     let ram = PinnedRam::new(1 << 30);
     let _parts: Vec<_> = (spec.checkpoint_bytes.iter())
         .map(|&bytes| ram.place_chunks(None, bytes, 64, spec.chunk_bytes as usize))
@@ -2064,16 +2234,17 @@ fn the_floor_the_server_plans_is_the_floor_the_cache_keeps() {
     let config = RuntimeConfig {
         cells_per_page: PER_PAGE,
         cache_ram: 64 * spec.bytes(),
+        max_slots: 2,
         ..RuntimeConfig::default()
     };
     let cache = Cache::new("m", &spec, None, &config).with_ram(Some(ram));
-    assert_eq!(cache.place_floor, spec.floor_bytes());
+    assert_eq!(cache.place_floor, spec.floor_bytes(2, false));
     // A place of more than half a chunk is locked alone, and so is every place without
     // chunks.
     let alone = PrefixCache { checkpoint_bytes: vec![17 * MIB, 0], ..spec.clone() };
-    assert_eq!(alone.floor_bytes(), 2 * 17 * MIB);
+    assert_eq!(alone.floor_bytes(2, false), 4 * 17 * MIB);
     let unchunked = PrefixCache { chunk_bytes: 0, ..spec };
-    assert_eq!(unchunked.floor_bytes(), 2 * 19 * MIB);
+    assert_eq!(unchunked.floor_bytes(2, false), 4 * 19 * MIB);
 }
 
 #[test]
@@ -2087,7 +2258,9 @@ fn the_cache_counts_its_places_as_the_books_do_one_by_one() {
     let config =
         RuntimeConfig { cells_per_page: PER_PAGE, cache_ram: 64 * 100, ..RuntimeConfig::default() };
     let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 400 };
-    let mut cache = Cache::new("m", &spec, None, &config).with_ram(Some(ram.clone()));
+    let mut cache = Cache::new("m", &spec, None, &config);
+    cache.floor = 2;
+    let mut cache = cache.with_ram(Some(ram.clone()));
     // Places 0 to 9 taken, then 2, 5 and 6 given back: the floor's chunk of places 0 and 1,
     // and chunks 2-5 and 6-9, each with places in use.
     for _ in 0..10 {
