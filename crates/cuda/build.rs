@@ -38,10 +38,11 @@
 //!
 //! **AMD.** The same sources are compiled for AMD's cards with ROCm's clang, through
 //! `kernels/hip/compat.cuh`, where that compiler is found: one bundle per module with machine code
-//! for each target (`ares_cuda::BUILT_GFX`). A build for NVIDIA or Vulkan needs none of it; without
-//! the compiler the bundles are empty, AMD cards are refused through HIP by name, and a build
-//! that asked for them by `ARES_HIP_ARCHS` or `HIPCXX` fails. HIP's library is loaded at run time
-//! as CUDA's is.
+//! for each target (`ares_cuda::BUILT_GFX`). A build for NVIDIA or Vulkan needs none of it. Without
+//! the compiler, or where it cannot build them (no HIP headers or device libraries beside it, or a
+//! ROCm too old), the bundles are empty, a warning says why, and AMD cards are refused through
+//! HIP by name. Only a build that asked for them by `ARES_HIP_ARCHS` or `HIPCXX` fails then. HIP's
+//! library is loaded at run time as CUDA's is.
 //! - `HIPCXX`: path of the clang to compile with (default: `$ROCM_PATH/lib/llvm/bin/clang++`,
 //!   `$ROCM_PATH/llvm/bin/clang++`). An upstream clang with the AMDGPU target does too.
 //! - `ROCM_PATH`: ROCm's directory, for its headers and device libraries (default `/opt/rocm`).
@@ -185,7 +186,7 @@ fn main() {
         })
         .collect();
     for (module, child) in children {
-        finish("nvcc", module, child);
+        finish("nvcc", module, child).unwrap_or_else(|error| panic!("{error}"));
     }
 }
 
@@ -202,21 +203,23 @@ fn start(mut cmd: Command) -> Child {
         .unwrap_or_else(|e| panic!("cannot run {}: {e}", cmd.get_program().to_string_lossy()))
 }
 
-/// Waits for the compiler of `module`, and fails the build with its output when it failed.
-fn finish(compiler: &str, module: &str, child: Child) {
+/// Waits for the compiler of `module`: an error with its output when it failed.
+fn finish(compiler: &str, module: &str, child: Child) -> Result<(), String> {
     let output = child.wait_with_output().expect("the compiler");
-    if !output.status.success() {
-        panic!(
-            "{compiler} failed on {module}.cu ({}):\n{}{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if output.status.success() {
+        return Ok(());
     }
+    Err(format!(
+        "{compiler} failed on {module}.cu ({}):\n{}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ))
 }
 
 /// The modules for AMD's cards, and the targets built (`gfx.rs`): empty bundles where there is no
-/// compiler for them or `ARES_HIP_ARCHS` is `none`.
+/// compiler for them, `ARES_HIP_ARCHS` is `none`, or the compiler fails and nobody asked for them:
+/// a build for NVIDIA or Vulkan does not end over a ROCm that happens to be on the machine.
 fn hip_modules(out_dir: &Path) {
     let named = env::var("ARES_HIP_ARCHS").ok();
     let rocm = PathBuf::from(env::var_os("ROCM_PATH").unwrap_or_else(|| "/opt/rocm".into()));
@@ -230,16 +233,42 @@ fn hip_modules(out_dir: &Path) {
             panic!("ARES_HIP_ARCHS: '{arch}' is no AMD target (gfx1201, gfx12-generic) nor 'none'");
         }
     }
+    let asked = named.is_some() || env::var_os("HIPCXX").is_some();
     let compiler = env::var_os("HIPCXX").map(PathBuf::from).or_else(|| {
         let found = ["lib/llvm/bin/clang++", "llvm/bin/clang++"].map(|at| rocm.join(at));
         found.into_iter().find(|path| path.is_file())
     });
     let built = match compiler {
         _ if archs.is_empty() => &[][..],
-        Some(compiler) => {
-            compile_hip(&compiler, &rocm, &archs, out_dir);
-            &archs[..]
-        }
+        Some(compiler) => match compile_hip(&compiler, &rocm, &archs, out_dir) {
+            Ok(()) => {
+                if !asked {
+                    println!(
+                        "cargo:warning=the kernels are built for AMD's cards too ({}), with the \
+                         ROCm in {}; ARES_HIP_ARCHS=none leaves them out and saves minutes",
+                        archs.join(", "),
+                        rocm.display()
+                    );
+                }
+                &archs[..]
+            }
+            Err(error) if asked => {
+                panic!("{error}\n(ARES_HIP_ARCHS=none builds without kernels for AMD's cards)")
+            }
+            Err(error) => {
+                // The compiler's own first words: a warning is one line.
+                let why = error.lines().find(|line| line.contains("error:")).unwrap_or(&error);
+                println!(
+                    "cargo:warning=the ROCm in {} does not build the kernels for AMD's cards ({}): \
+                     ares-cuda is built without them, and those cards run through the Vulkan \
+                     backend. ARES_HIP_ARCHS=none leaves them out without a try, and a target there \
+                     (gfx1201) makes this an error with all the compiler said",
+                    rocm.display(),
+                    why.lines().next().unwrap_or_default().trim()
+                );
+                &[][..]
+            }
+        },
         None if named.is_some() => panic!(
             "ARES_HIP_ARCHS asks for AMD kernels and no HIP compiler was found under {}: set \
              ROCM_PATH to ROCm's directory or HIPCXX to its clang++",
@@ -263,8 +292,9 @@ fn hip_modules(out_dir: &Path) {
 }
 
 /// Compiles every module for `archs` with `compiler`, as many at once as cargo gives jobs: one of
-/// the many-row expert modules takes minutes and more than a gigabyte.
-fn compile_hip(compiler: &Path, rocm: &Path, archs: &[&str], out_dir: &Path) {
+/// the many-row expert modules takes minutes and more than a gigabyte. The first failure ends the
+/// others and is the error.
+fn compile_hip(compiler: &Path, rocm: &Path, archs: &[&str], out_dir: &Path) -> Result<(), String> {
     let jobs = env::var("NUM_JOBS").ok().and_then(|n| n.parse().ok()).unwrap_or(1usize).max(1);
     let libraries = ["lib/llvm/amdgcn/bitcode", "amdgcn/bitcode"]
         .map(|at| rocm.join(at))
@@ -278,10 +308,19 @@ fn compile_hip(compiler: &Path, rocm: &Path, archs: &[&str], out_dir: &Path) {
         );
     }
     let mut running = VecDeque::new();
+    // The oldest compiler's end; a failure takes the others with it.
+    let wait = |running: &mut VecDeque<(&str, Child)>| {
+        let (module, child) = running.pop_front().expect("a running compiler");
+        finish("clang", module, child).inspect_err(|_| {
+            for (_, mut child) in running.drain(..) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        })
+    };
     for module in MODULES {
         if running.len() == jobs {
-            let (module, child) = running.pop_front().expect("a running compiler");
-            finish("clang", module, child);
+            wait(&mut running)?;
         }
         let mut cmd = Command::new(compiler);
         cmd.args(["-x", "hip", "--cuda-device-only", "--gpu-bundle-output", "-c"]);
@@ -305,9 +344,10 @@ fn compile_hip(compiler: &Path, rocm: &Path, archs: &[&str], out_dir: &Path) {
         cmd.arg(out_dir.join(format!("{module}.hipfb"))).arg(source(module));
         running.push_back((*module, start(cmd)));
     }
-    for (module, child) in running {
-        finish("clang", module, child);
+    while !running.is_empty() {
+        wait(&mut running)?;
     }
+    Ok(())
 }
 
 /// Whether `ARES_CUDA_TURING_PATHS` asks for the Turing paths on every class: `1`, or unset
