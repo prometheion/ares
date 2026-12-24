@@ -201,6 +201,31 @@ fn cpu_serve() -> Option<Serve> {
     })
 }
 
+/// `ARES_DS4_CPU_WORKERS=<n>` gives the expert store's CPU pool exactly `n`
+/// workers instead of the count the machine's topology chooses: a positive
+/// integer up to the logical CPUs this process may run on. Invalid values
+/// fail the load.
+fn cpu_workers() -> Result<Option<usize>, String> {
+    static WORKERS: std::sync::OnceLock<Result<Option<usize>, String>> = std::sync::OnceLock::new();
+    WORKERS
+        .get_or_init(|| match std::env::var("ARES_DS4_CPU_WORKERS") {
+            Ok(value) => parse_cpu_workers(&value).map(Some),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        })
+        .clone()
+}
+
+fn parse_cpu_workers(value: &str) -> Result<usize, String> {
+    let value = value.trim();
+    let workers: usize =
+        value.parse().map_err(|_| format!("'{value}' is not a positive integer"))?;
+    if workers == 0 {
+        return Err("at least one worker is needed".into());
+    }
+    Ok(workers)
+}
+
 /// `ARES_DS4_ATTN_F32=1` runs the decode row attention on
 /// `ares_ds4_attn_f32` (f32 scores, softmax and V accumulation) instead of the
 /// reference f64 `attn_exact`; the same f64 inverse RoPE and fp8 finish
@@ -830,9 +855,22 @@ impl<B: MixtureGpu> Part<B> {
             .map_err(|e| bad(format!("opening the expert files: {e}")))?;
         let cpu = match cpu_serve() {
             Some(serve) => {
-                let cpu_placement = CpuPlacement::for_machine(&Topology::read(), 1);
+                let topology = Topology::read();
+                let workers =
+                    cpu_workers().map_err(|e| bad(format!("ARES_DS4_CPU_WORKERS: {e}")))?;
+                let cpu_placement = match workers {
+                    Some(workers) => CpuPlacement::for_machine_workers(&topology, 1, workers)
+                        .map_err(|e| bad(format!("ARES_DS4_CPU_WORKERS: {e}")))?,
+                    None => CpuPlacement::for_machine(&topology, 1),
+                };
                 let pool = CpuPool::new(&cpu_placement, Duration::from_millis(20))
                     .map_err(|e| bad(format!("the CPU workers of the expert store: {e}")))?;
+                tracing::info!(
+                    workers = pool.workers(),
+                    cpus = ?cpu_placement.cpus,
+                    free = ?cpu_placement.free,
+                    "expert store CPU workers"
+                );
                 reader
                     .run_on(pool.free_cpus())
                     .map_err(|e| bad(format!("binding the expert reader: {e}")))?;
@@ -6637,5 +6675,14 @@ mod precision_classes_tests {
         assert_eq!(parse_f32_classes("dense").unwrap(), F32_ALL & !(F32_SHARED | F32_EXPERTS));
         assert_eq!(parse_f32_classes("ALL").unwrap(), F32_ALL);
         assert!(parse_f32_classes("not-a-class").is_err());
+    }
+
+    #[test]
+    fn parses_cpu_worker_counts() {
+        assert_eq!(parse_cpu_workers("6").unwrap(), 6);
+        assert_eq!(parse_cpu_workers(" 8 ").unwrap(), 8);
+        assert!(parse_cpu_workers("0").is_err());
+        assert!(parse_cpu_workers("-1").is_err());
+        assert!(parse_cpu_workers("seven").is_err());
     }
 }

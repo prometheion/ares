@@ -676,3 +676,41 @@ claves en `/tmp/ds4-mapping-report.md`.
 - Test GPU real del draft DSpark contra la referencia CPU: pasa (4.8 s).
 - `cargo test -p ares-model --lib deepseek41::runtime::` 65 OK; `dspark::` 3 OK;
   `cargo fmt --all --check` OK.
+
+## Fase 1: reparto CPU/enlace, colas y workers (2026-12-24)
+
+- Auditoría de `CostModel` en base `05a05a1`: `split_by` ya ejecuta el reparto
+  `max(CPU, enlace)` por capa enumerando prefijos (no compara experto por
+  experto); `split_row` ya precio cada experto de decode a una clase de un par.
+  Lo que faltaba era observación y un recuento exacto de la cola del enlace.
+- Corregido en `route_row_cpu`: un miss forzado al enlace que ya está subiendo
+  en VRAM (`vram.is_loading`) ya estaba en `queued_uploads` y se sumaba otra vez
+  con `link.len()`; ahora sólo suma un upload futuro por miss que no lo estaba.
+  `split_by` cuenta `queued` también cuando la opción es cero uploads propios
+  (no cambia el argmin monótono, sí la crítica predicha).
+- Contadores nuevos de decode (`ARES_DS4_BREAKDOWN=1`): `split_pred_max_ms`
+  (suma de `max(pred_cpu, pred_link)` por capa), `split_cpu_queue_ms` (llegada
+  del record al último fin de job CPU), `split_link_queue_ms` (llegada al
+  último miss de enlace usable en VRAM) y `split_max_ms` (máximo de ambas por
+  capa); junto a `split_pred_cpu_ms/link_ms`, `split_cpu_ms`, `cpu_wait_ms` y
+  `wait_ram_ms`/`ram_miss_sum_ms` permiten comparar modelo y realidad.
+- `ARES_DS4_CPU_WORKERS=<n>` (entero positivo, ≤ CPUs lógicas permitidas)
+  sustituye el número de workers de `Placement::for_machine`: 6/7/8 en el
+  3700X (por defecto 7; 8 añade el núcleo de rendimiento reservado y deja los
+  hermanos SMT para I/O). El load loguea `workers`, `cpus` y `free`.
+- Checks host: `cargo fmt --all -- --check`, `cargo check -p ares-runtime -p
+  ares-model --tests`, `cargo test -p ares-runtime --lib` filtrado (20 tests
+  de `expert_store::cpu::pool` y `expert_store::hybrid`, OK),
+  `cargo test -p ares-model --lib` filtrado (`precision_classes_tests` y
+  `breakdown::tests`, 3 OK), `python3 tools/check-doc-links.py`. Sin GPU,
+  servidor ni tests GPU.
+- Para el padre (GPU, tras Fase 0): comparar `ARES_DS4_CPU=0`, `measured` y
+  `cpu` con breakdown; después `measured` con `ARES_DS4_CPU_WORKERS=6,7,8`
+  (y `cpu` con los mismos para aislar escalado). Mirar por capa/paso:
+  `split_layers`, `split_cpu_experts`, `split_link_experts`,
+  `split_pred_*`, `split_cpu_queue_ms`, `split_link_queue_ms`, `split_max_ms`,
+  `cpu_wait_ms`, `store_spin_ms`, `wait_ram_ms`/`ram_miss_sum_ms`, `uploads`,
+  `upload_bytes`, `cpu_busy_ms`. Criterio: `measured` no peor que `0` ni `cpu`
+  (5 % mediana en dos de tres prompts; calidad 10/10) y workers sólo si la
+  mediana gana sin subir swap ni empeorar la salida; ojo a la competencia de
+  ancho de banda entre CPU y DMA al subir workers.
