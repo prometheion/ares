@@ -231,6 +231,33 @@ pub(crate) fn layouts_line(layouts: &LayoutReport) -> String {
     )
 }
 
+/// The log's line of the probes behind [`layouts_line`], for whoever compares two loads: per
+/// shape the milliseconds of a product in the file's layout and in the device layout, at the
+/// rows of a decode step and at those of a prompt group, and the matrices that took each.
+pub(crate) fn probes_line(layouts: &LayoutReport) -> String {
+    let probes = layouts.probes.iter().map(|p| {
+        format!(
+            "{} {}x{}: {:.4} / {:.4}, {:.3} / {:.3} ({} / {})",
+            p.ty.name(),
+            p.n_out,
+            p.n_in,
+            p.file_ms[0],
+            p.device_ms[0],
+            p.file_ms[1],
+            p.device_ms[1],
+            p.matrices[0],
+            p.matrices[1]
+        )
+    });
+    format!(
+        "weight layouts, probes in {:.0} ms (ms file / device at {} and at {} rows, matrices): {}",
+        layouts.probes_time.as_secs_f64() * 1e3,
+        layouts.decode_rows,
+        layouts.prompt_rows,
+        join(probes, "; ")
+    )
+}
+
 /// The log's line of what the DFlash drafter's load measured for its matrices in the device
 /// layout on one device, without its number: the types whose kernels it measured itself (the
 /// model's own are kept), how many shapes the matrices have, and how long the measuring took
