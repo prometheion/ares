@@ -160,7 +160,7 @@ this part.
 - **New.** The formula, and a write that needs all four old streams at once (it cannot be done stream
   by stream in place).
 - **Shared with.** The buffers, the pending write and the order of the halves: Qwen4. Mistral 5 Nano
-  mixes 3 streams with a full matrix (#411): the same write, another way to its matrix.
+  mixes 3 streams with a matrix that is diagonal in its files ([`mistral-5-nano.md`](mistral-5-nano.md)): the same write, another way to its matrix.
 
 ### 3.2 The attention block
 
@@ -822,7 +822,7 @@ what repeats [estimate]. They compete with the experts for the same drive.
 | Ring of a window | yes, without an indexer | a window of 128 beside a list | |
 | Indexer kernels | yes | weights, tail rotation, two levels, reuse | Mistral 5 Nano |
 | Attention kernels | yes | a new block for one latent, sink, low rank | partly Mistral 5 Nano |
-| Streams and pending write | yes | Sinkhorn mix, full matrix write | Mistral 5 Nano |
+| Streams and pending write | yes | Sinkhorn mix, full matrix write | the write alone: Mistral 5 Nano, with a diagonal matrix |
 | Router | softmax | scoring as a field, bias, image bias | Mistral 5 Nano (sigmoid, bias, scale) |
 | Expert product | SwiGLU | the clamp, in all paths | |
 | CPU experts | some types | IQ1_S, IQ2_XS and Q1_0, and small types as down | all small quants |

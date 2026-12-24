@@ -568,8 +568,9 @@ worth porting first, the second for rows rescaled to one scale for 128 values.
   scaled from Flash-Next. Its `diagnose` mode and `rad-kbench` would tell, on a tester's card.
 - **Why Caldera stays at a third to 0.6 of Radiance's rate** with the same 8-bit units. Its batches of
   16 experts are one difference; no part of it was timed.
-- **Ares on an RX 9070 XT.** No prompt of the 35B has been measured there since Vulkan reads in wide
-  steps (#513).
+- **Ares on an RX 9070 XT.** One measurement so far, by a tester on Vulkan after #513: 1760 to 1845
+  tokens a second on prompts of about 26 100 tokens, with UD-Q4_K_XL, of which about half the experts
+  fit into the card (#486). No profile says where that time goes.
 - **Why the split gave the CPU every miss of the replay step**, and how often agents' turns replay
   today.
 - **Whether the idle blocks of the mixers cost a prompt as much as the kernels' times say**, given the

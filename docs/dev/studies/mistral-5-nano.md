@@ -130,7 +130,7 @@ The converter applies this once and stores `keep` as a diagonal matrix [code: L
 | `hc_head_read.weight` (no block) | `[3]` |
 
 **The matrix is diagonal.** In all 72 of them every value off the diagonal is exactly 0, and the
-diagonal lies between 0.900 and 0.967 [values]. #411 and the DeepSeek study speak of a full matrix.
+diagonal lies between 0.900 and 0.967 [values]. #411 speaks of a full matrix.
 So a stream can be written in place, alone. A loader should read the three diagonal values and refuse a
 file whose others are not 0.
 
