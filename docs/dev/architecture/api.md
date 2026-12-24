@@ -706,7 +706,7 @@ model is known, because a trigger counts prompt tokens.
   `keep.value` turns. A turn begins with a user message that is not only tool results; the turn in
   progress and turns without thinking count. No `keep` keeps one; `"all"` keeps all. It runs first
   among several edits, as at Anthropic.
-- `clear_tool_uses_20250919` replaces the results of the oldest calls with
+- `clear_tool_uses_20250919` replaces the results of the oldest calls, their images too, with
   `[tool result cleared to save context]` once the prompt passes `trigger` (`input_tokens`, 100 000
   by default, or `tool_uses`), except the last `keep.value` calls (3) and the tools in
   `exclude_tools`. `clear_tool_inputs` sets their arguments to `{}`. It does nothing when it would
