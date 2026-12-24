@@ -71,9 +71,10 @@ pub const BUILT_CLASSES: &[(u32, u32)] = include!(concat!(env!("OUT_DIR"), "/cla
 pub const BUILT_GFX: &[&str] = include!(concat!(env!("OUT_DIR"), "/gfx.rs"));
 
 /// The AMD targets, as [`BUILT_GFX`] names them, whose cards have shown that they compute right
-/// through HIP: a passed self-check and a real model on a card of that generation. The server
-/// takes HIP by itself only for these; for the others the operator names it, and Vulkan runs
-/// them otherwise. **None yet** (#514).
+/// through HIP (a passed self-check and a real model on a card of that generation) and no slower
+/// than through Vulkan. The server takes HIP by itself only for these; for the others the
+/// operator names it, and Vulkan runs them otherwise. **None yet**: an RX 9070 XT (RDNA 4)
+/// computes right, its speed beside Vulkan's is not known (#514).
 pub const TESTED_GFX: &[&str] = &[];
 
 /// Whether this is a test build of the Turing paths (`ARES_CUDA_TURING_PATHS=1`, see
@@ -466,9 +467,9 @@ impl Device {
         // HIP does not count what programs that draw hold on the card, and the amdgpu driver not
         // what the compute driver keeps back for page tables: the less of the two is free.
         if self.info().gfx.is_some()
-            && let Some(Ok(seen)) = crate::amdgpu::device_use(self.info().pci)
+            && let Some(seen) = crate::amdgpu::free_once_wiped(self.info().pci)
         {
-            free = free.min(seen.free);
+            free = free.min(seen);
         }
         Ok(MemInfo { free, total: total as u64 })
     }
