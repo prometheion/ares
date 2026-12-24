@@ -30,10 +30,14 @@
 
 // Two 8x8 b16 matrices, transposed; lanes 0 to 15 give the addresses of their rows.
 static __device__ __forceinline__ void ares_tower_ldmatrix_x2_trans(uint32_t (&r)[4], const void* p) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x2_trans(r[0], r[1], smem_addr(p));
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
                  : "=r"(r[0]), "=r"(r[1])
                  : "r"(smem_addr(p))
                  : "memory");
+#endif
 }
 
 // A copy of 16 bytes into shared memory that writes zeros when `valid` is false.

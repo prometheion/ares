@@ -248,17 +248,25 @@ static __device__ __forceinline__ void prompt_decode_codes_any(
 
 // Four 8x8 b16 matrices from a shared-memory address (as ldmatrix_x4).
 static __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], uint32_t addr) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x4(r[0], r[1], r[2], r[3], addr);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(addr)
                  : "memory");
+#endif
 }
 
 static __device__ __forceinline__ void ldsm_x4_trans(uint32_t (&r)[4], uint32_t addr) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x4_trans(r[0], r[1], r[2], r[3], addr);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(addr)
                  : "memory");
+#endif
 }
 
 // Warps of the prompt kernel, 16 vectors each: 8, and 4 on Turing at a head size of 256, whose

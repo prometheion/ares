@@ -276,12 +276,18 @@ static __device__ void attn_body(
             }
             cached_ent = (nent == 1) ? el[0] : 0xffffffffu;
         }
+#if ARES_HIP
+        // One barrier a block and no arrival without a wait: the helpers wait here too.
+        __syncthreads();
+        if (!mma_warp && c + 1 < n_chunks) issue(c + 1, false);
+#else
         if (mma_warp) {
             asm volatile("bar.sync 1, %0;" ::"n"(NT));
         } else {
             asm volatile("bar.arrive 1, %0;" ::"n"(NT));
             if (c + 1 < n_chunks) issue(c + 1, false);
         }
+#endif
 
         // the slices of this chunk that belong to this warp
         if constexpr (SWAP) {

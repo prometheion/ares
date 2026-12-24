@@ -45,24 +45,36 @@ static __device__ __forceinline__ void cp_async_wait() {
 
 // Four 8x8 b16 matrices; lane l gives the address of row (l & 7) of matrix (l >> 3).
 static __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* p) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x4(r[0], r[1], r[2], r[3], smem_addr(p));
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(smem_addr(p))
                  : "memory");
+#endif
 }
 
 static __device__ __forceinline__ void ldmatrix_x2(uint32_t (&r)[4], const void* p) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x2(r[0], r[1], smem_addr(p));
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
                  : "=r"(r[0]), "=r"(r[1])
                  : "r"(smem_addr(p))
                  : "memory");
+#endif
 }
 
 static __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const void* p) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x4_trans(r[0], r[1], r[2], r[3], smem_addr(p));
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(smem_addr(p))
                  : "memory");
+#endif
 }
 
 // c += a * b, a: 16x16 (row), b: 16x8 (col), f16 inputs, f32 accumulators.

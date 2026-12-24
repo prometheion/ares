@@ -133,12 +133,20 @@ static __device__ __forceinline__ unsigned ares_dc_smem(const void* p) {
     return static_cast<unsigned>(__cvta_generic_to_shared(p));
 }
 static __device__ __forceinline__ void ares_dc_ldsm_x2(unsigned (&r)[2], unsigned a) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x2(r[0], r[1], a);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(a));
+#endif
 }
 static __device__ __forceinline__ void ares_dc_ldsm_x4(unsigned (&r)[4], unsigned a) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x4(r[0], r[1], r[2], r[3], a);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(a));
+#endif
 }
 static __device__ __forceinline__ void ares_dc_mma_f16(float (&c)[4], const unsigned (&a)[4], unsigned b0,
                                                        unsigned b1) {
@@ -288,9 +296,13 @@ static __device__ __forceinline__ uint32_t ares_dc_pack(float lo, float hi) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 static __device__ __forceinline__ void ares_dc_ldsm_x4_t(unsigned (&r)[4], unsigned a) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x4_trans(r[0], r[1], r[2], r[3], a);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(a));
+#endif
 }
 #if ARES_TURING
 // Turing has no TF32 products: the same product m16n8k8 in f32 on the cores, each lane taking
@@ -374,9 +386,13 @@ static __device__ __forceinline__ void ares_dc_mbar_arrive_cp_async(uint64_t* b)
 }
 #endif
 static __device__ __forceinline__ unsigned ares_dc_movmatrix_t(unsigned pair) {
+#if ARES_HIP
+    return ares_hip_movmatrix_m8n8_trans_b16(pair);
+#else
     unsigned v;
     asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(v) : "r"(pair));
     return v;
+#endif
 }
 // The 8 x 8 transpose of an accumulator pair, f32 kept: the two 16-bit halves
 // move separately. Lane (g, t) holding X[g][2t], X[g][2t+1] gets X[2t][g] (lo)

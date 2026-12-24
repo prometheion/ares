@@ -65,23 +65,35 @@
 // push the activations out of L1.
 
 static __device__ __forceinline__ uint4 ares_ld_stream_v4(const void* p) {
+#if ARES_HIP
+    return __ldg(static_cast<const uint4*>(p));
+#else
     uint4 v;
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p));
     return v;
+#endif
 }
 
 static __device__ __forceinline__ uint2 ares_ld_stream_v2(const void* p) {
+#if ARES_HIP
+    return __ldg(static_cast<const uint2*>(p));
+#else
     uint2 v;
     asm volatile("ld.global.nc.L1::evict_first.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
     return v;
+#endif
 }
 
 static __device__ __forceinline__ uint32_t ares_ld_stream_u32(const void* p) {
+#if ARES_HIP
+    return __ldg(static_cast<const uint32_t*>(p));
+#else
     uint32_t v;
     asm volatile("ld.global.nc.L1::evict_first.u32 {%0}, [%1];" : "=r"(v) : "l"(p));
     return v;
+#endif
 }
 
 static __device__ __forceinline__ uint32_t ares_ld_stream_u8(const uint8_t* p) {
@@ -89,9 +101,13 @@ static __device__ __forceinline__ uint32_t ares_ld_stream_u8(const uint8_t* p) {
 }
 
 static __device__ __forceinline__ uint32_t ares_ld_stream_u16(const void* p) {
+#if ARES_HIP
+    return __ldg(static_cast<const uint16_t*>(p));
+#else
     uint16_t v;
     asm volatile("ld.global.nc.L1::evict_first.u16 %0, [%1];" : "=h"(v) : "l"(p));
     return v;
+#endif
 }
 
 // 32 bits from an address that is only 2-byte aligned: the blocks of Q6_K,

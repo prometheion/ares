@@ -42,9 +42,13 @@
 
 // A 32-bit word of the weights, kept in L1 for the neighbouring lanes' loads.
 static __device__ __forceinline__ uint32_t ares_fields_load(const uint8_t* p) {
+#if ARES_HIP
+    return *reinterpret_cast<const uint32_t*>(p);
+#else
     uint32_t v;
     asm("ld.global.nc.L1::evict_first.u32 {%0}, [%1];" : "=r"(v) : "l"(p));
     return v;
+#endif
 }
 
 // The sum over the `n` lanes of a segment of the warp (lanes s * n .. s * n + n - 1, `j` the

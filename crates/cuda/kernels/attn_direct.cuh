@@ -188,21 +188,33 @@ static __device__ __forceinline__ int slot_code(bool interleaved, int t) {
 // c + a.lo16 * b.byte0 + a.hi16 * b.byte1 (`lo`) or the same with bytes 2 and 3 of b (`hi`):
 // signed 16-bit values times unsigned bytes.
 static __device__ __forceinline__ int dp2a_lo(int a, uint32_t b, int c) {
+#if ARES_HIP
+    return ares_hip_dp2a_lo(a, b, c);
+#else
     int d;
     asm("dp2a.lo.s32.u32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
     return d;
+#endif
 }
 static __device__ __forceinline__ int dp2a_hi(int a, uint32_t b, int c) {
+#if ARES_HIP
+    return ares_hip_dp2a_hi(a, b, c);
+#else
     int d;
     asm("dp2a.hi.s32.u32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
     return d;
+#endif
 }
 
 // Asks for the 32-byte sectors of the `bytes` bytes at `p` ahead of their use.
 static __device__ __forceinline__ void prefetch_row(const uint8_t* p, int bytes) {
+#if ARES_HIP
+    (void)p, (void)bytes;
+#else
     for (int off = 0; off < bytes + 28; off += 32) {
         asm volatile("prefetch.global.L2 [%0];" ::"l"(p + min(off, bytes - 4)));
     }
+#endif
 }
 
 // S = Q K^T for the cell of the lane: the dot products of the row at `kp` with the NV quantized
@@ -524,7 +536,11 @@ static __device__ void attn_direct_body(
                 // cells: 1531 -> 1395 us on the RTX 4070 (3476 -> 3549 on the RTX 3060, which
                 // is bound by its instructions there); for the smaller formats it only costs.
                 const uint8_t* ahead = reinterpret_cast<const uint8_t*>(vptr[min(i + 3 * CPI, 31)]);
+#if ARES_HIP
+                (void)ahead;
+#else
                 asm volatile("prefetch.global.L1 [%0];" ::"l"(ahead + vg * gbv + 2 + vq * 8));
+#endif
             }
             uint32_t cw[2];
             code_words_any(vf, vp, vg, vq, cw);

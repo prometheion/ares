@@ -193,9 +193,13 @@ static __device__ __forceinline__ void ares_cp_wait_group() {
 // memory into the fragment layout of `mma`: lane l supplies the address of row
 // l % 8 of matrix l / 8.
 static __device__ __forceinline__ void ares_ldmatrix_x4(uint32_t (&r)[4], const void* p) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x4(r[0], r[1], r[2], r[3], ares_smem_addr(p));
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(ares_smem_addr(p)));
+#endif
 }
 
 // The integer products: 16x8 outputs, 32 (or 16) values of K, accumulated from
@@ -404,11 +408,15 @@ extern __shared__ __align__(16) uint8_t ares_dyn_smem[];
 // A launch that asked for less shared memory than the kernel lays out would
 // read and write beyond its block; stop it instead.
 static __device__ __forceinline__ void ares_check_smem(uint32_t needed) {
+#if ARES_HIP
+    (void)needed;  // no kernel can ask how much a launch gave it; the host checks (Function::launch)
+#else
     uint32_t have;
     asm volatile("mov.u32 %0, %%dynamic_smem_size;" : "=r"(have));
     if (have < needed) {
         __trap();
     }
+#endif
 }
 
 // The f16 activations (ares_convert_f16): the f16 values from one row to the next.
@@ -425,7 +433,11 @@ static __host__ __device__ __forceinline__ size_t ares_act_f16_pitch(uint32_t n_
 
 // Asks L2 for the line that holds `p`.
 static __device__ __forceinline__ void ares_prefetch_l2(const void* p) {
+#if ARES_HIP
+    (void)p;
+#else
     asm volatile("prefetch.global.L2 [%0];" ::"l"(p));
+#endif
 }
 
 // 1.5 * 2^23. A 32-bit integer c with |c| < 2^22 placed in the mantissa of this
@@ -778,19 +790,31 @@ static __device__ __forceinline__ void ares_mm_i8(
 // Two f16 values with the bits 0x64XX are 1024 + XX; twice that many bytes to the
 // f16 pair a `prmt` makes of two codes.
 static __device__ __forceinline__ uint32_t ares_h2_sub(uint32_t a, uint32_t b) {
+#if ARES_HIP
+    return ares_hip_h2_sub(a, b);
+#else
     uint32_t d;
     asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
     return d;
+#endif
 }
 static __device__ __forceinline__ uint32_t ares_h2_mul(uint32_t a, uint32_t b) {
+#if ARES_HIP
+    return ares_hip_h2_mul(a, b);
+#else
     uint32_t d;
     asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
     return d;
+#endif
 }
 static __device__ __forceinline__ uint32_t ares_h2_fma(uint32_t a, uint32_t b, uint32_t c) {
+#if ARES_HIP
+    return ares_hip_h2_fma(a, b, c);
+#else
     uint32_t d;
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
     return d;
+#endif
 }
 
 // The 16 values of one run: codes cw[0..3] (four per word, one per byte) as

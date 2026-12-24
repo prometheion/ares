@@ -14,56 +14,56 @@
 
 // ---- Wave32 ldmatrix.sync.aligned.m8n8.x{2,4}[.trans] -------------------------------------------
 
-static __device__ __forceinline__ const void* ares_hip_shfl_ptr_w32(const void* p, int src_lane) {
-    const uintptr_t u = reinterpret_cast<uintptr_t>(p);
-    const uint32_t lo = __shfl(static_cast<uint32_t>(u), src_lane, 32);
-    const uint32_t hi = __shfl(static_cast<uint32_t>(u >> 32), src_lane, 32);
-    return reinterpret_cast<const void*>((static_cast<uintptr_t>(hi) << 32) | static_cast<uintptr_t>(lo));
+// The row a lane named, by its address in LDS (ares_hip_lds): 32 bits to move between lanes,
+// and a load that stays one of LDS.
+template <class T>
+static __device__ __forceinline__ const ARES_HIP_LDS T* ares_hip_row(uint32_t p, int src_lane) {
+    return reinterpret_cast<const ARES_HIP_LDS T*>(__shfl(p, src_lane, 32));
 }
 
-static __device__ __forceinline__ void ares_hip_ldmatrix_x2(uint32_t& r0, uint32_t& r1, const void* p) {
+static __device__ __forceinline__ void ares_hip_ldmatrix_x2(uint32_t& r0, uint32_t& r1, uint32_t p) {
     const int lane = static_cast<int>(__lane_id());
     const int g = lane >> 2;
     const int t = lane & 3;
-    r0 = reinterpret_cast<const uint32_t*>(ares_hip_shfl_ptr_w32(p, g))[t];
-    r1 = reinterpret_cast<const uint32_t*>(ares_hip_shfl_ptr_w32(p, 8 + g))[t];
+    r0 = ares_hip_row<uint32_t>(p, g)[t];
+    r1 = ares_hip_row<uint32_t>(p, 8 + g)[t];
 }
 
-static __device__ __forceinline__ void ares_hip_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
+static __device__ __forceinline__ void ares_hip_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t p) {
     const int lane = static_cast<int>(__lane_id());
     const int g = lane >> 2;
     const int t = lane & 3;
-    r0 = reinterpret_cast<const uint32_t*>(ares_hip_shfl_ptr_w32(p, g))[t];
-    r1 = reinterpret_cast<const uint32_t*>(ares_hip_shfl_ptr_w32(p, 8 + g))[t];
-    r2 = reinterpret_cast<const uint32_t*>(ares_hip_shfl_ptr_w32(p, 16 + g))[t];
-    r3 = reinterpret_cast<const uint32_t*>(ares_hip_shfl_ptr_w32(p, 24 + g))[t];
+    r0 = ares_hip_row<uint32_t>(p, g)[t];
+    r1 = ares_hip_row<uint32_t>(p, 8 + g)[t];
+    r2 = ares_hip_row<uint32_t>(p, 16 + g)[t];
+    r3 = ares_hip_row<uint32_t>(p, 24 + g)[t];
 }
 
-static __device__ __forceinline__ void ares_hip_ldmatrix_x2_trans(uint32_t& r0, uint32_t& r1, const void* p) {
+static __device__ __forceinline__ void ares_hip_ldmatrix_x2_trans(uint32_t& r0, uint32_t& r1, uint32_t p) {
     const int lane = static_cast<int>(__lane_id());
     const int g = lane >> 2;
     const int t = lane & 3;
-    const auto* p0e = reinterpret_cast<const uint16_t*>(ares_hip_shfl_ptr_w32(p, 2 * t));
-    const auto* p0o = reinterpret_cast<const uint16_t*>(ares_hip_shfl_ptr_w32(p, 2 * t + 1));
-    const auto* p1e = reinterpret_cast<const uint16_t*>(ares_hip_shfl_ptr_w32(p, 8 + 2 * t));
-    const auto* p1o = reinterpret_cast<const uint16_t*>(ares_hip_shfl_ptr_w32(p, 8 + 2 * t + 1));
+    const auto* p0e = ares_hip_row<uint16_t>(p, 2 * t);
+    const auto* p0o = ares_hip_row<uint16_t>(p, 2 * t + 1);
+    const auto* p1e = ares_hip_row<uint16_t>(p, 8 + 2 * t);
+    const auto* p1o = ares_hip_row<uint16_t>(p, 8 + 2 * t + 1);
     r0 = uint32_t(p0e[g]) | (uint32_t(p0o[g]) << 16);
     r1 = uint32_t(p1e[g]) | (uint32_t(p1o[g]) << 16);
 }
 
 static __device__ __forceinline__ void ares_hip_ldmatrix_x4_trans(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
-                                                  const void* p) {
+                                                  uint32_t p) {
     const int lane = static_cast<int>(__lane_id());
     const int g = lane >> 2;
     const int t = lane & 3;
-    const auto* p0e = reinterpret_cast<const uint16_t*>(ares_hip_shfl_ptr_w32(p, 2 * t));
-    const auto* p0o = reinterpret_cast<const uint16_t*>(ares_hip_shfl_ptr_w32(p, 2 * t + 1));
-    const auto* p1e = reinterpret_cast<const uint16_t*>(ares_hip_shfl_ptr_w32(p, 8 + 2 * t));
-    const auto* p1o = reinterpret_cast<const uint16_t*>(ares_hip_shfl_ptr_w32(p, 8 + 2 * t + 1));
-    const auto* p2e = reinterpret_cast<const uint16_t*>(ares_hip_shfl_ptr_w32(p, 16 + 2 * t));
-    const auto* p2o = reinterpret_cast<const uint16_t*>(ares_hip_shfl_ptr_w32(p, 16 + 2 * t + 1));
-    const auto* p3e = reinterpret_cast<const uint16_t*>(ares_hip_shfl_ptr_w32(p, 24 + 2 * t));
-    const auto* p3o = reinterpret_cast<const uint16_t*>(ares_hip_shfl_ptr_w32(p, 24 + 2 * t + 1));
+    const auto* p0e = ares_hip_row<uint16_t>(p, 2 * t);
+    const auto* p0o = ares_hip_row<uint16_t>(p, 2 * t + 1);
+    const auto* p1e = ares_hip_row<uint16_t>(p, 8 + 2 * t);
+    const auto* p1o = ares_hip_row<uint16_t>(p, 8 + 2 * t + 1);
+    const auto* p2e = ares_hip_row<uint16_t>(p, 16 + 2 * t);
+    const auto* p2o = ares_hip_row<uint16_t>(p, 16 + 2 * t + 1);
+    const auto* p3e = ares_hip_row<uint16_t>(p, 24 + 2 * t);
+    const auto* p3o = ares_hip_row<uint16_t>(p, 24 + 2 * t + 1);
     r0 = uint32_t(p0e[g]) | (uint32_t(p0o[g]) << 16);
     r1 = uint32_t(p1e[g]) | (uint32_t(p1o[g]) << 16);
     r2 = uint32_t(p2e[g]) | (uint32_t(p2o[g]) << 16);

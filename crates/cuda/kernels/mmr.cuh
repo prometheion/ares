@@ -97,7 +97,11 @@
 #include "mm_types.cuh"
 
 static __device__ __forceinline__ void ares_ldmatrix_x2(uint32_t (&r)[2], const void* p) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x2(r[0], r[1], ares_smem_addr(p));
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"(ares_smem_addr(p)));
+#endif
 }
 
 // The dynamic shared memory of a block: three stages of J activation rows of 64 f16

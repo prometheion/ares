@@ -57,7 +57,11 @@ static __device__ __forceinline__ int ares_dp4a(int a, int b, int c) {
 // and `__dp4a` has no CUDA C++ overload for the mix, so this is the PTX
 // instruction itself.
 static __device__ __forceinline__ int ares_dp4a_us(uint32_t a, int b, int c) {
+#if ARES_HIP
+    return ares_hip_dp4a_us(a, b, c);
+#else
     int d;
     asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
     return d;
+#endif
 }

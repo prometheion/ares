@@ -50,8 +50,13 @@ struct EngQ5K {
         }
 #pragma unroll
         for (int i = 0; i < 4; i++) {
+#if ARES_HIP
+            ares_hip_keep(w.lo[i]);
+            ares_hip_keep(w.hi[i]);
+#else
             asm volatile("" : "+r"(w.lo[i]));
             asm volatile("" : "+r"(w.hi[i]));
+#endif
         }
         // Scales and minimums of the sub-blocks 2j, 2j+1: see EngQ4K::load_w.
         const uint32_t sh = 16 * (j & 1);
