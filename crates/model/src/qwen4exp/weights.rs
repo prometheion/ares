@@ -21,69 +21,13 @@ use std::ops::Range;
 use ares_core::GgmlType;
 use ares_gguf::Gguf;
 
-pub use crate::files::Matrix;
+pub use crate::files::{ExpertStack, Matrix};
 use crate::files::{FileError, Table};
 use crate::qwen4exp::config::{Config, FeedForward, NGRAM_TABLE};
 use crate::qwen4exp::error::{Error, Result};
 
 /// What a tensor of the file that the table does not take is not part of.
 const OF: &str = "the qwen4exp architecture";
-
-/// The matrices of all routed experts of one kind in a layer, as stored:
-/// expert `e` is the `e`-th contiguous slab of `rows` rows. Nothing is read
-/// until an expert is asked for.
-///
-/// A file that stores two kinds in one tensor (the MTP block's gate and up)
-/// gives two stacks over the same bytes: the slabs of a stack are then `stride`
-/// bytes apart and start `skip` bytes into the tensor.
-#[derive(Clone, Copy, Debug)]
-pub struct ExpertStack<'g> {
-    ty: GgmlType,
-    n_expert: usize,
-    rows: usize,
-    cols: usize,
-    data: &'g [u8],
-    /// Bytes from one expert's slab to the next, and where the first starts.
-    stride: usize,
-    skip: usize,
-    /// Bytes of one expert's matrix.
-    size: usize,
-}
-
-impl<'g> ExpertStack<'g> {
-    /// The element type the experts are stored in.
-    pub fn ty(&self) -> GgmlType {
-        self.ty
-    }
-
-    /// The number of experts.
-    pub fn n_expert(&self) -> usize {
-        self.n_expert
-    }
-
-    /// The stored bytes of one expert's matrix.
-    pub fn expert_bytes(&self) -> usize {
-        self.size
-    }
-
-    /// Where the matrix of expert 0 starts in the tensor that holds the stack,
-    /// and the bytes from one expert's matrix to the next: what a reader of the
-    /// file needs to fetch one expert.
-    pub fn span(&self) -> (usize, usize) {
-        (self.skip, self.stride)
-    }
-
-    /// The matrix of expert `expert`: a view of its bytes in the mapped file.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `expert` is out of range.
-    pub fn expert(&self, expert: usize) -> Matrix<'g> {
-        assert!(expert < self.n_expert, "the layer has {} experts", self.n_expert);
-        let at = self.skip + expert * self.stride;
-        Matrix::new(self.ty, self.rows, self.cols, &self.data[at..at + self.size])
-    }
-}
 
 /// The n-gram table (`per_layer_token_embd.weight`), as stored. A row is
 /// fetched from the mapped file when a token hashes to it.
@@ -617,12 +561,12 @@ impl<'g> MtpWeights<'g> {
             FeedForward::Experts => {
                 let e = c.experts();
                 let fused = layer("mlp.experts.gate_up_proj");
-                let [gate, up] = fused_experts(t, &fused, n, e.ff, e.count)?;
+                let [gate, up] = t.fused_experts(&fused, n, e.ff, e.count)?;
                 let moe = Moe {
                     router: t.matrix(&layer("mlp.gate.weight"), n, e.count)?,
                     gate,
                     up,
-                    down: experts(t, &layer("mlp.experts.down_proj"), e.ff, n, e.count)?,
+                    down: t.experts(&layer("mlp.experts.down_proj"), e.ff, n, e.count)?,
                     shared_gate_inp: t
                         .floats(&layer("mlp.shared_expert_gate.weight"), &[n as u64, 1])?,
                     shared_gate: t.matrix(
@@ -757,7 +701,7 @@ impl MtpWeights<'_> {
         let place = |name: &str, stack: &ExpertStack<'_>| {
             let info = gguf.tensor(name)?;
             let (skip, stride) = stack.span();
-            (stack.data.len() as u64 == info.size).then_some(ExpertPlace {
+            (stack.tensor_bytes().len() as u64 == info.size).then_some(ExpertPlace {
                 part: info.part,
                 base: info.offset + skip as u64,
                 stride,
@@ -771,44 +715,6 @@ impl MtpWeights<'_> {
         };
         Some([place(gate, &moe.gate)?, place(up, &moe.up)?, place(down, &moe.down)?])
     }
-}
-
-fn experts<'g>(
-    t: &mut Table<'g>,
-    name: &str,
-    cols: usize,
-    rows: usize,
-    n_expert: usize,
-) -> Result<ExpertStack<'g>> {
-    let info = t.info(name, &[cols as u64, rows as u64, n_expert as u64])?;
-    let data = t.rows(info, cols, (rows * n_expert) as u64)?;
-    let size = data.len() / n_expert;
-    Ok(ExpertStack { ty: info.ty, n_expert, rows, cols, data, stride: size, skip: 0, size })
-}
-
-/// Two stacks stored as one tensor, each expert's `rows` rows of the first
-/// followed by its `rows` rows of the second.
-fn fused_experts<'g>(
-    t: &mut Table<'g>,
-    name: &str,
-    cols: usize,
-    rows: usize,
-    n_expert: usize,
-) -> Result<[ExpertStack<'g>; 2]> {
-    let info = t.info(name, &[cols as u64, 2 * rows as u64, n_expert as u64])?;
-    let data = t.rows(info, cols, (2 * rows * n_expert) as u64)?;
-    let stride = data.len() / n_expert;
-    let size = stride / 2;
-    Ok([0, size].map(|skip| ExpertStack {
-        ty: info.ty,
-        n_expert,
-        rows,
-        cols,
-        data,
-        stride,
-        skip,
-        size,
-    }))
 }
 
 /// A vector whose stored values are `w` of a norm that multiplies by `1 + w`
@@ -898,9 +804,9 @@ fn moe<'g>(t: &mut Table<'g>, c: &Config, layer: usize) -> Result<Moe<'g>> {
     let (n, e) = (c.n_embd, c.experts());
     Ok(Moe {
         router: t.matrix(&name("ffn_gate_inp.weight"), n, e.count)?,
-        gate: experts(t, &name("ffn_gate_exps.weight"), n, e.ff, e.count)?,
-        up: experts(t, &name("ffn_up_exps.weight"), n, e.ff, e.count)?,
-        down: experts(t, &name("ffn_down_exps.weight"), e.ff, n, e.count)?,
+        gate: t.experts(&name("ffn_gate_exps.weight"), n, e.ff, e.count)?,
+        up: t.experts(&name("ffn_up_exps.weight"), n, e.ff, e.count)?,
+        down: t.experts(&name("ffn_down_exps.weight"), e.ff, n, e.count)?,
         shared_gate_inp: t.vector(&name("ffn_gate_inp_shexp.weight"), n)?,
         shared_gate: t.matrix(&name("ffn_gate_shexp.weight"), n, e.shared_ff)?,
         shared_up: t.matrix(&name("ffn_up_shexp.weight"), n, e.shared_ff)?,

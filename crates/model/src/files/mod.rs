@@ -2,7 +2,7 @@
 //! of its architecture (`Keys`, strict: a key that is missing, of the wrong
 //! kind or not known is an error), the tensors of its weight table (`Table`,
 //! exact: a tensor that is missing, of other dimensions, not decodable or not
-//! taken is an error), the stored [`Matrix`], the [`FileError`] that names the
+//! taken is an error), the stored [`Matrix`] and [`ExpertStack`], the [`FileError`] that names the
 //! key or tensor, and what a file is for the fingerprints of what is kept of
 //! it on disk (`identity`: the prompt cache's state, the usage profile of the
 //! experts; [`fingerprint`]: the drafters written for the model). Each model
@@ -18,7 +18,7 @@ use std::path::Path;
 
 pub use error::FileError;
 pub(crate) use keys::Keys;
-pub use table::Matrix;
+pub use table::{ExpertStack, Matrix};
 pub(crate) use table::{Table, vocabulary};
 
 /// The most blocks a model file may declare. Every architecture supported
