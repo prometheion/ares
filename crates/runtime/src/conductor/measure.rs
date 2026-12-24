@@ -128,17 +128,18 @@ impl Conductor {
         // are short and many; the long ones are measured once. What other work
         // on the machine adds is not the price of a step, and the steps that
         // run correct the table anyway.
+        let window_shape = self.model.draft_window_rows().min(window);
         let mut measured = Vec::with_capacity(sizes.len());
         for &rows in sizes {
             let reps = if rows <= 24 { 2 } else { 1 };
-            let shape = if rows <= window { Probe::Window } else { Probe::Prompt };
+            let shape = if rows <= window_shape { Probe::Window } else { Probe::Prompt };
             let mut fastest = f64::INFINITY;
             for _ in 0..reps {
                 fastest = fastest.min(self.probe(rows, shape, pages)?);
             }
             measured.push((rows, fastest));
         }
-        let held = held_to_more_rows(&mut measured);
+        let held = held_by_shape(&mut measured, window_shape);
         for (rows, ms) in measured {
             self.prices.measured(rows, ms);
             self.prompt_prices.measured(rows, ms);
@@ -312,6 +313,19 @@ impl Conductor {
     }
 }
 
+/// Holds the measurements of the two shapes of step apart, each to the price
+/// of a size of more rows of its own shape: windows of at most `window` rows
+/// and prompt steps of more. A prompt step reads all its rows together, where
+/// a window verifies its rows one after the other (DeepSeek-V4.1's DSpark
+/// window of six rows measured 439 ms where a prompt step of sixteen measured
+/// 228 ms at load), so neither is the other with more rows.
+pub(super) fn held_by_shape(measured: &mut [(u32, f64)], window: u32) -> Vec<(u32, f64)> {
+    let split = measured.partition_point(|(rows, _)| *rows <= window);
+    let mut held = held_to_more_rows(&mut measured[..split]);
+    held.extend(held_to_more_rows(&mut measured[split..]));
+    held
+}
+
 /// Holds the price of each size in `measured` (rows and milliseconds, the
 /// rows rising) to the price of any size of more rows that measured less, and
 /// returns the sizes held, with what they measured. A step of more rows does
@@ -335,7 +349,7 @@ pub(super) fn held_to_more_rows(measured: &mut [(u32, f64)]) -> Vec<(u32, f64)> 
 
 #[cfg(test)]
 mod tests {
-    use super::held_to_more_rows;
+    use super::{held_by_shape, held_to_more_rows};
 
     #[test]
     fn a_size_that_measured_more_than_a_larger_one_is_held_to_its_price() {
@@ -348,5 +362,31 @@ mod tests {
         let mut rising = vec![(1, 15.0), (2, 15.5), (8, 16.0), (16, 30.0)];
         assert!(held_to_more_rows(&mut rising).is_empty());
         assert_eq!(rising, [(1, 15.0), (2, 15.5), (8, 16.0), (16, 30.0)]);
+    }
+
+    #[test]
+    fn a_window_step_is_not_held_to_a_cheaper_prompt_step() {
+        // DeepSeek-V4.1 with DSpark on one RTX 2080 Ti at load, 2026-12-23:
+        // windows of four to six rows (serial verification) beside prompt
+        // steps of sixteen rows read together.
+        let mut measured = vec![
+            (1, 73.3),
+            (2, 145.9),
+            (3, 217.9),
+            (4, 291.5),
+            (5, 363.9),
+            (6, 439.4),
+            (16, 228.2),
+            (32, 303.3),
+        ];
+        let held = held_by_shape(&mut measured, 6);
+        assert!(held.is_empty(), "{held:?}");
+        assert_eq!(measured[3..6], [(4, 291.5), (5, 363.9), (6, 439.4)]);
+        // Each shape still holds a size that measured more than a larger one
+        // of its own shape.
+        let mut measured = vec![(4, 300.0), (5, 200.0), (16, 300.0), (32, 180.0)];
+        let held = held_by_shape(&mut measured, 6);
+        assert_eq!(held, [(4, 300.0), (16, 300.0)]);
+        assert_eq!(measured, [(4, 200.0), (5, 200.0), (16, 180.0), (32, 180.0)]);
     }
 }
