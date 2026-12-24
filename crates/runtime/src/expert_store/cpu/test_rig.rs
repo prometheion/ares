@@ -111,6 +111,20 @@ pub(super) fn reference(
     n_ff: usize,
     quantized: bool,
 ) -> Vec<f64> {
+    reference_clamped(gate, up, down, x, n_ff, quantized, f32::INFINITY)
+}
+
+/// [`reference`] with the DeepSeek SwiGLU clamp applied to the gate and up
+/// values (`clamp > 0`), as the kernels do.
+pub(super) fn reference_clamped(
+    gate: &[f64],
+    up: &[f64],
+    down: &[f64],
+    x: &[f64],
+    n_ff: usize,
+    quantized: bool,
+    clamp: f32,
+) -> Vec<f64> {
     let n_in = x.len();
     let dot = |w: &[f64], x: &[f64]| w.iter().zip(x).map(|(w, x)| w * x).sum::<f64>();
     let mut h: Vec<f64> = (0..n_ff)
@@ -118,9 +132,31 @@ pub(super) fn reference(
             let g = dot(&gate[j * n_in..(j + 1) * n_in], x);
             let u = dot(&up[j * n_in..(j + 1) * n_in], x);
             if quantized {
-                let (g, u) = (g as f32, u as f32);
+                let (mut g, mut u) = (g as f32, u as f32);
+                if clamp > 0.0 {
+                    if g > clamp {
+                        g = clamp;
+                    }
+                    if u > clamp {
+                        u = clamp;
+                    } else if u < -clamp {
+                        u = -clamp;
+                    }
+                }
                 f64::from(g / (1.0 + (-g).exp()) * u)
             } else {
+                let (mut g, mut u) = (g, u);
+                if clamp > 0.0 {
+                    let lim = f64::from(clamp);
+                    if g > lim {
+                        g = lim;
+                    }
+                    if u > lim {
+                        u = lim;
+                    } else if u < -lim {
+                        u = -lim;
+                    }
+                }
                 g / (1.0 + (-g).exp()) * u
             }
         })

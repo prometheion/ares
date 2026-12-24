@@ -65,6 +65,8 @@ pub struct Frame {
     pub engram_rows: u64,
     pub engram_kv: u64,
     pub act: u64,
+    pub act_x: u64,
+    pub group_act: u64,
     pub rope: u64,
     pub attn_acc: u64,
     pub attn_lse: u64,
@@ -141,6 +143,9 @@ impl Frame {
         let engram_rows = take(engram_rows_len as u64 * 4);
         let engram_kv = take(engram_kv_len as u64 * 4);
         let act = take(ares_quant::act::Layout::of(max_input as u64).bytes);
+        let act_x = take(ares_quant::act::Layout::of(max_input as u64).bytes);
+        let group_rows = a.output_groups as u64 * group_cols as u64;
+        let group_act = take(ares_quant::act::Layout::of(group_rows.max(1)).bytes);
         let rope = take(a.rope_dim as u64 * 8);
         let attn_acc = take(2 * a.n_head as u64 * a.head_dim as u64 * 4);
         let attn_lse = take(2 * a.n_head as u64 * 4);
@@ -183,6 +188,8 @@ impl Frame {
             engram_rows,
             engram_kv,
             act,
+            act_x,
+            group_act,
             rope,
             attn_acc,
             attn_lse,
@@ -587,6 +594,8 @@ mod tests {
             frame.engram_rows,
             frame.engram_kv,
             frame.act,
+            frame.act_x,
+            frame.group_act,
             frame.rope,
             frame.attn_acc,
             frame.attn_lse,

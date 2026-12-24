@@ -7,6 +7,7 @@ use std::sync::Arc;
 use ares_gguf::Gguf;
 use ares_gpu::{Cuda, Gpu};
 use ares_runtime::expert_store::ExpertProfile;
+use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
 use ares_runtime::{
     DeviceContext, Drafter, DrafterKind, Durable, FLOOR_PLACES, FarPages, LinkSpec, Model,
     ModelError, PrefixCache, Split, SsdConfig, executor_ram,
@@ -284,7 +285,9 @@ impl<B: Gpu> DeepSeek41<B> {
             + selection.pinned_bytes
             + prefill_pinned
             + verify_pinned_bytes(&config, max_rows)
-            + dspark_pinned;
+            + dspark_pinned
+            + cpu_act_bytes(config.n_embd, 1).next_multiple_of(16).max(16) as u64
+            + (config.experts.used as u64 * config.n_embd as u64 * 4).max(16);
         let engram_base = engram::most_bytes(config.engram.as_ref(), 0, max_rows);
         let store_control =
             placement::store_pinned_control_bytes(config.n_layer, config.experts.count);

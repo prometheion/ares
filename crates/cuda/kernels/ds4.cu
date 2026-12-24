@@ -19,6 +19,11 @@
 #include "layer_act_f16_layout.cuh"
 #include "layer_math.cuh"
 #include "quantize_act.cuh"
+#include "mmvq_q4_K.cuh"
+#include "mmvq_kquants.cuh"
+#include "mmvq_iquants.cuh"
+#include "mmvq_more.cuh"
+#include "mmvq_float.cuh"
 #include "weight_value.cuh"
 
 #include <cfloat>
@@ -2311,6 +2316,272 @@ ARES_KERNEL ares_ds4_attn_exact(const float* q, const float* sinks, const uint8_
     for (int j = 0; j < 4; ++j) {
         const uint32_t d = tid + 128u * static_cast<uint32_t>(j);
         out[static_cast<size_t>(head) * 512 + d] = static_cast<float>(acc[j] / den);
+    }
+}
+
+// Release compute: the exact kernel above with f32 scores, softmax and V
+// accumulation instead of f64. It reads the same converted f16 window entry
+// and selected compressed cells with the same indexing and adds the learned
+// sink; the f64 inverse RoPE and fp8 finish stay in `ares_ds4_finish_exact`.
+// Grid 64 blocks (one per head), 256 threads (8 warps); dynamic shared memory
+// is `total` f32 scores.
+ARES_KERNEL ares_ds4_attn_f32(const float* q, const float* sinks, const uint8_t* win_pool,
+                              uint32_t pos, uint32_t win_cap, uint32_t win_rows,
+                              const uint8_t* comp_pool, const uint32_t* page_table,
+                              uint32_t table_base, uint32_t entry_bytes, uint32_t row_bytes,
+                              const uint32_t* cells, uint32_t n_cells, float* out) {
+    extern __shared__ float scores_f32[];
+    __shared__ float warp_max[8];
+    __shared__ float warp_part[8];
+    __shared__ float sh_den;
+    const int head = blockIdx.x;
+    if (head >= 64) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+    const uint32_t nwarps = blockDim.x >> 5;
+    const float scale = 1.0f / sqrtf(512.0f);
+    auto cell_row = [&](uint32_t t) -> const __half* {
+        if (t < win_rows) {
+            const uint32_t p = pos + 1u - win_rows + t;
+            const uint32_t ring = p % win_cap;
+            return reinterpret_cast<const __half*>(
+                win_pool + static_cast<size_t>(ring) * row_bytes);
+        }
+        const uint32_t cell = cells[t - win_rows];
+        const uint32_t entry =
+            page_table[static_cast<size_t>(table_base) + static_cast<size_t>(cell / 128u)];
+        const uint32_t slot = entry & 0x7fffffffu;
+        return reinterpret_cast<const __half*>(
+            comp_pool + static_cast<size_t>(slot) * entry_bytes +
+            static_cast<size_t>(cell % 128u) * row_bytes);
+    };
+    const uint32_t total = win_rows + n_cells;
+    float qv[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const uint32_t d = lane + 32u * static_cast<uint32_t>(j);
+        qv[j] = q[static_cast<size_t>(head) * 512 + d];
+    }
+    float max_w = -INFINITY;
+    for (uint32_t t = warp; t < total; t += nwarps) {
+        const __half* row = cell_row(t);
+        float part0 = 0.0f;
+        float part1 = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint32_t d = lane + 32u * static_cast<uint32_t>(j);
+            const float x = __half2float(row[d]);
+            if (j & 1) {
+                part1 = fmaf(qv[j], x, part1);
+            } else {
+                part0 = fmaf(qv[j], x, part0);
+            }
+        }
+        const float part = ares_warp_sum(part0 + part1);
+        if (lane == 0u) {
+            const float s = part * scale;
+            scores_f32[t] = s;
+            if (s > max_w) max_w = s;
+        }
+    }
+    if (lane == 0u) warp_max[warp] = max_w;
+    __syncthreads();
+    float m = -INFINITY;
+    for (uint32_t w = 0; w < nwarps; ++w) m = fmaxf(m, warp_max[w]);
+    const float sink = sinks[head];
+    m = fmaxf(m, fmaxf(sink, -1e30f));
+    float sum_p = 0.0f;
+    for (uint32_t i = tid; i < total; i += blockDim.x) {
+        const float p = expf(scores_f32[i] - m);
+        scores_f32[i] = p;
+        sum_p += p;
+    }
+    sum_p = ares_warp_sum(sum_p);
+    if (lane == 0u) warp_part[warp] = sum_p;
+    __syncthreads();
+    if (tid == 0u) {
+        float den = expf(sink - m);
+        for (uint32_t w = 0; w < nwarps; ++w) den += warp_part[w];
+        sh_den = den;
+    }
+    __syncthreads();
+    const float den = sh_den;
+    float acc[2] = {0.0f, 0.0f};
+    for (uint32_t t = 0; t < total; ++t) {
+        const float p = scores_f32[t];
+        const __half* row = cell_row(t);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint32_t d = tid + 256u * static_cast<uint32_t>(j);
+            acc[j] = fmaf(p, __half2float(row[d]), acc[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const uint32_t d = tid + 256u * static_cast<uint32_t>(j);
+        out[static_cast<size_t>(head) * 512 + d] = acc[j] / den;
+    }
+}
+
+// Grouped attention output projection of one row: `groups` independent
+// products `y[g * n_out + r] = W_g[r] . x_g` of `n_in` values (`W_g` starts at
+// `g * n_out` rows of the base matrix, `x_g` is activation row `g` of the
+// prepared batch the host quantized in one `quantize_activations` call). Every
+// tile of output rows is computed by `ares_mmvq_tile`/`ares_mmvf_tile` with
+// `n_batch = 1`, so each output has the bits of the separate per-group
+// `Kernels::matvec` launch. Grid: all tiles of all groups (or a walking grid
+// for a type with a large codebook).
+#define ARES_DS4_OUTPUT_A_TILE_ROWS (ARES_MMVQ_WARPS * ARES_MMVQ_ROWS)
+
+template <class T>
+static __device__ __forceinline__ void ares_ds4_output_a_grouped_quant(
+    const uint8_t* __restrict__ w, const int8_t* __restrict__ act, float* __restrict__ y,
+    uint32_t n_in, uint32_t n_out, uint32_t groups) {
+    __shared__ __align__(16) uint8_t smem[T::SMEM_BYTES > 0 ? T::SMEM_BYTES : 1];
+    if (T::SMEM_BYTES > 0) {
+        T::init(smem, threadIdx.x, ARES_MMVQ_WARPS * 32);
+        __syncthreads();
+    }
+    const uint32_t tiles_per_group =
+        (n_out + ARES_DS4_OUTPUT_A_TILE_ROWS - 1) / ARES_DS4_OUTPUT_A_TILE_ROWS;
+    const uint32_t total_tiles = groups * tiles_per_group;
+    const size_t row_bytes = static_cast<size_t>(n_in / T::BLOCK_VALUES) * T::BLOCK_BYTES;
+    const size_t group_weight_bytes = static_cast<size_t>(n_out) * row_bytes;
+    const uint32_t groups_per_row = n_in >> 5;
+    const float2* ad_base = reinterpret_cast<const float2*>(
+        act + ares_act_ds_offset(static_cast<size_t>(groups) * n_in));
+    for (uint32_t tile_all = blockIdx.x; tile_all < total_tiles; tile_all += gridDim.x) {
+        const uint32_t g = tile_all / tiles_per_group;
+        const uint32_t tile = tile_all % tiles_per_group;
+        const uint8_t* wg = w + static_cast<size_t>(g) * group_weight_bytes;
+        const int8_t* aq = act + static_cast<size_t>(g) * n_in;
+        const float2* ad = ad_base + static_cast<size_t>(g) * groups_per_row;
+        float* yg = y + static_cast<size_t>(g) * n_out;
+        ares_mmvq_tile<T, ARES_MMVQ_WARPS, ARES_MMVQ_ROWS>(
+            wg, aq, ad, yg, n_in, n_out, 1, tile, smem, nullptr);
+    }
+}
+
+template <class T>
+static __device__ __forceinline__ void ares_ds4_output_a_grouped_float(
+    const uint8_t* __restrict__ w, const int8_t* __restrict__ act, float* __restrict__ y,
+    uint32_t n_in, uint32_t n_out, uint32_t groups) {
+    const uint32_t tiles_per_group =
+        (n_out + ARES_DS4_OUTPUT_A_TILE_ROWS - 1) / ARES_DS4_OUTPUT_A_TILE_ROWS;
+    const uint32_t total_tiles = groups * tiles_per_group;
+    const size_t row_bytes = static_cast<size_t>(n_in) * T::ELEM_BYTES;
+    const size_t group_weight_bytes = static_cast<size_t>(n_out) * row_bytes;
+    const float* x_base = reinterpret_cast<const float*>(
+        act + ares_act_x_offset(static_cast<size_t>(groups) * n_in));
+    for (uint32_t tile_all = blockIdx.x; tile_all < total_tiles; tile_all += gridDim.x) {
+        const uint32_t g = tile_all / tiles_per_group;
+        const uint32_t tile = tile_all % tiles_per_group;
+        const uint8_t* wg = w + static_cast<size_t>(g) * group_weight_bytes;
+        const float* xg = x_base + static_cast<size_t>(g) * n_in;
+        float* yg = y + static_cast<size_t>(g) * n_out;
+        ares_mmvf_tile<T, ARES_MMVQ_WARPS, ARES_MMVQ_ROWS>(
+            wg, xg, yg, n_in, n_out, 1, tile, nullptr);
+    }
+}
+
+#define ARES_DS4_OUTPUT_A_GROUPED_KERNEL(NAME, T)                                              \
+    extern "C" __global__ void __launch_bounds__(ARES_MMVQ_WARPS * 32) NAME(                  \
+        const uint8_t* w, const int8_t* act, float* y, uint32_t n_in, uint32_t n_out,         \
+        uint32_t groups) {                                                                    \
+        ares_ds4_output_a_grouped_quant<T>(w, act, y, n_in, n_out, groups);                    \
+    }
+#define ARES_DS4_OUTPUT_A_GROUPED_FLOAT(NAME, T)                                               \
+    extern "C" __global__ void __launch_bounds__(ARES_MMVQ_WARPS * 32) NAME(                  \
+        const uint8_t* w, const int8_t* act, float* y, uint32_t n_in, uint32_t n_out,         \
+        uint32_t groups) {                                                                    \
+        ares_ds4_output_a_grouped_float<T>(w, act, y, n_in, n_out, groups);                    \
+    }
+
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q4_K, EngQ4K)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q5_K, EngQ5K)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q6_K, EngQ6K)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q3_K, EngQ3K)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq4_xs, EngIQ4XS)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq4_nl, EngIQ4NL)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq3_s, EngIQ3S)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq3_xxs, EngIQ3XXS)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq2_s, EngIQ2S)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq2_xs, EngIQ2XS)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq2_xxs, EngIQ2XXS)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq1_s, EngIQ1S)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_iq1_m, EngIQ1M)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q8_0, EngQ80)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q4_0, EngQ40)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q4_1, EngQ41)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q5_0, EngQ50)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q5_1, EngQ51)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_tq1_0, EngTQ10)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_tq2_0, EngTQ20)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_mxfp4, EngMXFP4)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_nvfp4, EngNVFP4)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q1_0, EngQ10)
+ARES_DS4_OUTPUT_A_GROUPED_KERNEL(ares_ds4_output_a_grouped_q2_0, EngQ20)
+ARES_DS4_OUTPUT_A_GROUPED_FLOAT(ares_ds4_output_a_grouped_f32, AresF32)
+ARES_DS4_OUTPUT_A_GROUPED_FLOAT(ares_ds4_output_a_grouped_f16, AresF16)
+ARES_DS4_OUTPUT_A_GROUPED_FLOAT(ares_ds4_output_a_grouped_bf16, AresBF16)
+
+// DeepSeek-V4.1 router pick on the device: one block of `n_experts` threads
+// (rounded to whole warps). For every expert the score is
+// `sqrt(softplus(logit))` in f64 then rounded to f32, the ranking value is
+// `score + bias` in f32, and `top_k` experts are picked by descending ranking
+// value with ties to the lower index. The picked weights are
+// `score / (sum of picked scores + 1e-20) * route_scale` in f64 then rounded to
+// f32, the order and arithmetic of the host router in `Part::moe`. The same
+// math functions on another libm can differ by an ulp; the runtime keeps this
+// path opt-in (`ARES_DS4_ROUTER_GPU=1`) until its A/B and picks are checked.
+#define DS4_ROUTER_MAX_EXPERTS 1024u
+#define DS4_ROUTER_MAX_PICKS 64u
+
+static __device__ __forceinline__ int32_t ares_ds4_float_order(float v) {
+    const uint32_t bits = __float_as_uint(v);
+    return static_cast<int32_t>(bits ^ ((bits & 0x80000000u) ? 0x7fffffffu : 0u));
+}
+
+ARES_KERNEL ares_ds4_router_pick(const float* logits, const float* bias, uint32_t* ids,
+                                 float* weights, uint32_t n_experts, uint32_t top_k,
+                                 float route_scale) {
+    __shared__ float sh_score[DS4_ROUTER_MAX_EXPERTS];
+    __shared__ int32_t sh_order[DS4_ROUTER_MAX_EXPERTS];
+    __shared__ float sh_top[DS4_ROUTER_MAX_PICKS];
+    if (n_experts > DS4_ROUTER_MAX_EXPERTS || top_k > DS4_ROUTER_MAX_PICKS || top_k == 0) {
+        return;
+    }
+    const uint32_t e = threadIdx.x;
+    const bool live = e < n_experts;
+    float score = 0.0f;
+    if (live) {
+        const double x = static_cast<double>(logits[e]);
+        const double sp = x > 34.0 ? x : log1p(exp(x));
+        score = static_cast<float>(sqrt(sp));
+        sh_score[e] = score;
+        sh_order[e] = ares_ds4_float_order(score + bias[e]);
+    }
+    __syncthreads();
+    uint32_t rank = top_k;
+    if (live) {
+        const int32_t mine = sh_order[e];
+        rank = 0;
+        for (uint32_t j = 0; j < n_experts; ++j) {
+            const int32_t other = sh_order[j];
+            if (other > mine || (other == mine && j < e)) ++rank;
+        }
+        if (rank < top_k) {
+            sh_top[rank] = score;
+            ids[rank] = e;
+        }
+    }
+    __syncthreads();
+    if (live && rank < top_k) {
+        double sum = 0.0;
+        for (uint32_t j = 0; j < top_k; ++j) sum += static_cast<double>(sh_top[j]);
+        weights[rank] = static_cast<float>((static_cast<double>(score) / (sum + 1e-20)) *
+                                           static_cast<double>(route_scale));
     }
 }
 

@@ -417,6 +417,52 @@ pub trait DeepSeek41Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Siz
         n_cells: u32,
         out: DevicePtr,
     ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::attn_f32`: the f32 attention of
+    /// [`Self::attn_exact`] before the same f64 finish.
+    unsafe fn attn_f32(
+        &self,
+        stream: &B::Stream,
+        q: DevicePtr,
+        sinks: DevicePtr,
+        win_pool: DevicePtr,
+        pos: u32,
+        win_cap: u32,
+        win_rows: u32,
+        comp_pool: DevicePtr,
+        page_table: DevicePtr,
+        table_base: u32,
+        entry_bytes: u32,
+        row_bytes: u32,
+        cells: DevicePtr,
+        n_cells: u32,
+        out: DevicePtr,
+    ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::router_pick`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn router_pick(
+        &self,
+        stream: &B::Stream,
+        logits: DevicePtr,
+        bias: DevicePtr,
+        ids: DevicePtr,
+        weights: DevicePtr,
+        n_experts: u32,
+        top_k: u32,
+        route_scale: f32,
+    ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::output_a_grouped`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn output_a_grouped(
+        &self,
+        stream: &B::Stream,
+        ty: GgmlType,
+        w: DevicePtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        groups: u32,
+    ) -> Result<()>;
     /// As `ares_cuda::DeepSeek41Kernels::weighted_add_f32`.
     unsafe fn weighted_add_f32(
         &self,

@@ -63,6 +63,11 @@ pub struct DeepSeek41Kernels {
     rope_table_f64: Function,
     finish_exact: Function,
     attn_exact: Function,
+    attn_f32: Function,
+    router_pick: Function,
+    output_a_grouped: Vec<Option<Function>>,
+    output_a_grouped_walks: Vec<bool>,
+    multiprocessors: u32,
     weighted_add: Function,
     copy_strided: Function,
 }
@@ -85,6 +90,16 @@ impl DeepSeek41Kernels {
             .iter()
             .map(|t| module.function(&format!("ares_ds4_mv_precise_{}", t.ty.name())).map(Some))
             .collect::<Result<Vec<_>>>()?;
+        let mut output_a_grouped = Vec::with_capacity(types::TYPES.len());
+        let mut output_a_grouped_walks = Vec::with_capacity(types::TYPES.len());
+        for t in types::TYPES.iter() {
+            let function =
+                module.function(&format!("ares_ds4_output_a_grouped_{}", t.ty.name()))?;
+            let (_, shared) = function.resources()?;
+            output_a_grouped_walks.push(shared >= crate::kernels::DECODE_WALK_TABLE_BYTES);
+            output_a_grouped.push(Some(function));
+        }
+        let multiprocessors = device.info().multiprocessors;
         Ok(Self {
             embed_streams: module.function("ares_ds4_embed_streams")?,
             init_pre: module.function("ares_ds4_init_pre")?,
@@ -119,6 +134,11 @@ impl DeepSeek41Kernels {
             rope_table_f64: module.function("ares_ds4_rope_table_f64")?,
             finish_exact: module.function("ares_ds4_finish_exact")?,
             attn_exact: module.function("ares_ds4_attn_exact")?,
+            attn_f32: module.function("ares_ds4_attn_f32")?,
+            router_pick: module.function("ares_ds4_router_pick")?,
+            output_a_grouped,
+            output_a_grouped_walks,
+            multiprocessors,
             weighted_add: module.function("ares_ds4_weighted_add_f32")?,
             copy_strided: module.function("ares_ds4_copy_strided")?,
         })
@@ -2016,6 +2036,70 @@ impl DeepSeek41Kernels {
         unsafe { self.attn_exact.launch(stream, [64, 1, 1], [128, 1, 1], shared as u32, args) }
     }
 
+    /// Computes one row's attention in f32 over the sliding window and selected
+    /// compressed cells of the f16 converted cache, adding the learned sink.
+    ///
+    /// Same operands, indexing and sink contract as [`Self::attn_exact`], with
+    /// f32 scores, softmax and value accumulation. The caller keeps the same
+    /// [`Self::finish_exact`] call afterwards for inverse RoPE and `fp8_round`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::attn_exact`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn attn_f32(
+        &self,
+        stream: &Stream,
+        q: DevicePtr,
+        sinks: DevicePtr,
+        win_pool: DevicePtr,
+        pos: u32,
+        win_cap: u32,
+        win_rows: u32,
+        comp_pool: DevicePtr,
+        page_table: DevicePtr,
+        table_base: u32,
+        entry_bytes: u32,
+        row_bytes: u32,
+        cells: DevicePtr,
+        n_cells: u32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        check_align("attn f32", q, 4)?;
+        check_align("attn f32", sinks, 4)?;
+        check_align("attn f32", win_pool, 2)?;
+        check_align("attn f32", comp_pool, 2)?;
+        check_align("attn f32", page_table, 4)?;
+        check_align("attn f32", cells, 4)?;
+        check_align("attn f32", out, 4)?;
+        if win_cap == 0 || row_bytes < 2 * 512 || entry_bytes < row_bytes * 128 {
+            return Err(invalid("attn f32", "bad cache geometry".into()));
+        }
+        let total = win_rows as usize + n_cells as usize;
+        let shared = total
+            .checked_mul(4)
+            .ok_or_else(|| invalid("attn f32", "score size overflows".into()))?;
+        let shared = u32::try_from(shared)
+            .map_err(|_| invalid("attn f32", "score size overflows".into()))?;
+        let args = Args::new()
+            .ptr(q)
+            .ptr(sinks)
+            .ptr(win_pool)
+            .u32(pos)
+            .u32(win_cap)
+            .u32(win_rows)
+            .ptr(comp_pool)
+            .ptr(page_table)
+            .u32(table_base)
+            .u32(entry_bytes)
+            .u32(row_bytes)
+            .ptr(cells)
+            .u32(n_cells)
+            .ptr(out);
+        // SAFETY: the caller's guarantees and the argument list of the kernel.
+        unsafe { self.attn_f32.launch(stream, [64, 1, 1], [256, 1, 1], shared, args) }
+    }
+
     /// Copies columns between two row-major f32 arrays:
     /// `dst[r * dst_stride + dst_at + c] = src[r * src_stride + src_at + c]`
     /// for `r < rows` and `c < width`.
@@ -2056,6 +2140,123 @@ impl DeepSeek41Kernels {
             .u32(dst_at);
         // SAFETY: the argument list matches ares_ds4_copy_strided.
         unsafe { self.copy_strided.launch(stream, [blocks, 1, 1], [256, 1, 1], 0, args) }
+    }
+
+    /// Picks the DeepSeek-V4.1 router's top-k experts on the device, writing
+    /// the `top_k` ids and weights in rank order (largest biased score first,
+    /// ties to the lower index). The score and weight arithmetic follows the
+    /// host router in `Part::moe`: `sqrt(softplus(logit))` and the weight sum
+    /// in f64, the biased ranking value and the final weights in f32.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `logits` and
+    /// `bias` hold `n_experts` f32 values, `ids` `top_k` u32 values and
+    /// `weights` `top_k` f32 values; `1 <= top_k <= n_experts <= 1024` and
+    /// `top_k <= 64`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn router_pick(
+        &self,
+        stream: &Stream,
+        logits: DevicePtr,
+        bias: DevicePtr,
+        ids: DevicePtr,
+        weights: DevicePtr,
+        n_experts: u32,
+        top_k: u32,
+        route_scale: f32,
+    ) -> Result<()> {
+        check_align("router logits", logits, 4)?;
+        check_align("router bias", bias, 4)?;
+        check_align("router ids", ids, 4)?;
+        check_align("router weights", weights, 4)?;
+        if n_experts == 0 || n_experts > 1024 {
+            return Err(invalid(
+                "router pick",
+                format!("{n_experts} experts; the kernel holds 1 to 1024"),
+            ));
+        }
+        if top_k == 0 || top_k > 64 || top_k > n_experts {
+            return Err(invalid(
+                "router pick",
+                format!("{top_k} picks of {n_experts} experts; the kernel holds 1 to 64"),
+            ));
+        }
+        let threads = n_experts.next_multiple_of(32);
+        let args = Args::new()
+            .ptr(logits)
+            .ptr(bias)
+            .ptr(ids)
+            .ptr(weights)
+            .u32(n_experts)
+            .u32(top_k)
+            .f32(route_scale);
+        // SAFETY: the caller's guarantees and the argument list of the kernel.
+        unsafe { self.router_pick.launch(stream, [1, 1, 1], [threads, 1, 1], 0, args) }
+    }
+
+    /// Grouped attention output projection: `groups` products
+    /// `y[g * n_out + r] = W_g[r] . x_g` of `n_in` values from one prepared
+    /// activation batch (`quantize_activations` with `n_batch = groups` over
+    /// the contiguous group inputs). Each output is bit for bit the separate
+    /// per-group `Kernels::matvec` launch.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `w` holds
+    /// `groups * n_out` rows of `n_in` values of `ty`, `act` the prepared
+    /// batch of `groups` rows of `n_in` values, and `y` `groups * n_out` f32
+    /// values; the ranges do not overlap.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn output_a_grouped(
+        &self,
+        stream: &Stream,
+        ty: ares_core::GgmlType,
+        w: DevicePtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        groups: u32,
+    ) -> Result<()> {
+        let Some(index) = types::index(ty) else {
+            return Err(invalid("output a grouped", format!("{ty} is not a weight type")));
+        };
+        let Some(function) = self.output_a_grouped[index].as_ref() else {
+            return Err(invalid(
+                "output a grouped",
+                format!("{ty} has no grouped projection kernel"),
+            ));
+        };
+        let block_values = ty.block_values();
+        if n_in == 0 || !n_in.is_multiple_of(block_values) {
+            return Err(invalid(
+                "output a grouped",
+                format!(
+                    "{n_in} columns are not a whole number of {ty} blocks of {block_values} values"
+                ),
+            ));
+        }
+        if n_out == 0 || groups == 0 {
+            return Ok(());
+        }
+        check_align("weight matrix", w, types::TYPES[index].decode_align)?;
+        check_align("quantized activations", act, 16)?;
+        check_align("output", y, 4)?;
+        let tiles_per_group = n_out.div_ceil(crate::kernels::MMVQ_ROWS_PER_BLOCK);
+        let tiles = groups
+            .checked_mul(tiles_per_group)
+            .ok_or_else(|| invalid("output a grouped", "tile count overflows".into()))?;
+        let blocks = if self.output_a_grouped_walks[index] {
+            tiles.min(crate::kernels::DECODE_WALK_BLOCKS_PER_SM * self.multiprocessors)
+        } else {
+            tiles
+        };
+        let args = Args::new().ptr(w).ptr(act).ptr(y).u32(n_in).u32(n_out).u32(groups);
+        // SAFETY: the caller's guarantees and the argument list of the kernel.
+        unsafe {
+            function.launch(stream, [blocks, 1, 1], [crate::kernels::MMVQ_THREADS, 1, 1], 0, args)
+        }
     }
 
     /// `out[i] = (float)((double)out[i] + (double)weight * (double)x[i])`.

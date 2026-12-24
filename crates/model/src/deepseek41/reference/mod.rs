@@ -941,6 +941,36 @@ impl<'a, 'g> Reference<'a, 'g> {
 
     fn moe_routed(&self, layer: usize, x: &[f32], routed: &Routed) -> Vec<f32> {
         let c = self.config;
+        let lw = &self.weights.layers[layer];
+        let mut y = self.routed_experts(layer, x, routed);
+
+        let lim_shared = c.swiglu_clamp_shexp[layer];
+        let mut g = matmul(self.threads, &lw.shared_gate, x, 1);
+        for v in &mut g {
+            if *v > lim_shared {
+                *v = lim_shared;
+            }
+        }
+        let mut u = matmul(self.threads, &lw.shared_up, x, 1);
+        for v in &mut u {
+            if *v > lim_shared {
+                *v = lim_shared;
+            } else if *v < -lim_shared {
+                *v = -lim_shared;
+            }
+        }
+        let h: Vec<f32> = g.iter().zip(&u).map(|(&gv, &uv)| silu_f32(gv) * uv).collect();
+        let d = matmul(self.threads, &lw.shared_down, &h, 1);
+        for (out, &v) in y.iter_mut().zip(&d) {
+            *out = (f64::from(*out) + f64::from(v)) as f32;
+        }
+        y
+    }
+
+    /// The routed experts alone of `layer` for the input `x` and the picks
+    /// `routed`, without the shared expert.
+    fn routed_experts(&self, layer: usize, x: &[f32], routed: &Routed) -> Vec<f32> {
+        let c = self.config;
         let n = c.n_embd;
         let lw = &self.weights.layers[layer];
         let lim_routed = c.swiglu_clamp_exp[layer];
@@ -969,27 +999,6 @@ impl<'a, 'g> Reference<'a, 'g> {
             for (out, &v) in y.iter_mut().zip(&d) {
                 *out = (f64::from(*out) + f64::from(weight) * f64::from(v)) as f32;
             }
-        }
-
-        let lim_shared = c.swiglu_clamp_shexp[layer];
-        let mut g = matmul(self.threads, &lw.shared_gate, x, 1);
-        for v in &mut g {
-            if *v > lim_shared {
-                *v = lim_shared;
-            }
-        }
-        let mut u = matmul(self.threads, &lw.shared_up, x, 1);
-        for v in &mut u {
-            if *v > lim_shared {
-                *v = lim_shared;
-            } else if *v < -lim_shared {
-                *v = -lim_shared;
-            }
-        }
-        let h: Vec<f32> = g.iter().zip(&u).map(|(&gv, &uv)| silu_f32(gv) * uv).collect();
-        let d = matmul(self.threads, &lw.shared_down, &h, 1);
-        for (out, &v) in y.iter_mut().zip(&d) {
-            *out = (f64::from(*out) + f64::from(v)) as f32;
         }
         y
     }
@@ -1111,4 +1120,94 @@ fn candidate_blocks(
         }
     }
     keep
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ares_cuda::ExpertShape;
+    use ares_runtime::expert_store::cpu::{
+        CpuExpert, Features, LayerJob, MAX_ROWS, quantize_activations,
+    };
+
+    use crate::deepseek41::config::Config;
+    use crate::deepseek41::runtime::test_support::small_gguf_ff;
+    use crate::deepseek41::weights::Weights;
+
+    fn relative_rms(got: &[f32], want: &[f32]) -> f64 {
+        let (mut err, mut norm) = (0.0f64, 0.0f64);
+        for (got, want) in got.iter().zip(want) {
+            let d = f64::from(*got) - f64::from(*want);
+            err += d * d;
+            norm += f64::from(*want).powi(2);
+        }
+        (err / norm.max(1e-30)).sqrt()
+    }
+
+    /// The CPU expert kernels apply the layer's SwiGLU clamp, and their
+    /// q8 arithmetic stays close to the reference without it.
+    #[test]
+    fn cpu_expert_matches_the_reference_with_the_swiglu_clamp() {
+        let gguf = small_gguf_ff(4, false, 32);
+        let mut config = Config::from_gguf(&gguf).unwrap();
+        config.swiglu_clamp_exp = vec![0.004; config.n_layer];
+        config.swiglu_clamp_shexp = vec![0.004; config.n_layer];
+        let weights = Weights::load(&gguf, &config).unwrap();
+        let reference = Reference::new(&config, &weights).threads(1);
+        let capture = {
+            let mut state = SequenceState::new(&config);
+            reference.capture(&mut state, &[1]).unwrap().remove(0)[0].clone()
+        };
+        let routed =
+            |ids: &[u32], weights: &[f32]| Routed { ids: ids.to_vec(), weights: weights.to_vec() };
+        let clamped =
+            reference.routed_experts(0, &capture.input, &routed(&capture.ids, &capture.weights));
+        let unclamped = {
+            let mut wide = config.clone();
+            wide.swiglu_clamp_exp = vec![10.0; wide.n_layer];
+            wide.swiglu_clamp_shexp = vec![10.0; wide.n_layer];
+            Reference::new(&wide, &weights).threads(1).routed_experts(
+                0,
+                &capture.input,
+                &routed(&capture.ids, &capture.weights),
+            )
+        };
+        assert!(
+            relative_rms(&clamped, &unclamped) > 1e-4,
+            "the clamp did not change the reference output"
+        );
+        let layer = &weights.layers[0];
+        let shape = ExpertShape {
+            n_embd: config.n_embd as u32,
+            n_ff: config.experts.ff as u32,
+            n_experts: config.experts.count as u32,
+            top_k: config.experts.used as u32,
+            gate_ty: layer.gate_exps.ty(),
+            down_ty: layer.down_exps.ty(),
+        };
+        shape.check().unwrap();
+        let features = Features::detect();
+        let act = quantize_activations(&capture.input, config.n_embd);
+        let clamp = config.swiglu_clamp_exp[0];
+        for &id in &capture.ids {
+            let gate = layer.gate_exps.expert(id as usize);
+            let up = layer.up_exps.expert(id as usize);
+            let down = layer.down_exps.expert(id as usize);
+            let expert = CpuExpert {
+                gate: gate.bytes().as_ptr(),
+                up: up.bytes().as_ptr(),
+                down: down.bytes().as_ptr(),
+                rows: 1,
+                weight: [1.0; MAX_ROWS],
+            };
+            // SAFETY: the matrices are whole experts of the layer and outlive the job.
+            let job = unsafe { LayerJob::new_clamped(features, &shape, 1, &act, &[expert], clamp) }
+                .expect("a job");
+            job.work();
+            let got = job.sums().expect("the job has run");
+            let want = reference.routed_experts(0, &capture.input, &routed(&[id], &[1.0]));
+            let error = relative_rms(got, &want);
+            assert!(error.is_finite() && error < 0.1, "expert {id}: {error:e}");
+        }
+    }
 }

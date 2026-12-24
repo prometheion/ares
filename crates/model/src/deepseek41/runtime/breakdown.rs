@@ -30,7 +30,10 @@
 //! `gpu_ms` or `store_spin_ms`. The miss timings in `*_miss_*` come from
 //! [`StoreStats::miss_ms`], [`StoreStats::ram_miss_ms`] and
 //! [`StoreStats::disk_miss_ms`] and include queueing before a read or upload
-//! starts.
+//! starts. `cpu_wait_ms` is the wall time in `moe` waiting for the CPU
+//! workers' jobs of the layer, summed over the layers that used them; the
+//! store's own CPU timings are `cpu_rec_ms_sum` (`cpu_ms`) and
+//! `cpu_done_ms_sum` (`cpu_done_ms`).
 //!
 //! **Engram.** `engram_wait_ms` is the wall time in `finish_engram_batch`
 //! (waiting for the row reads and copying them into staging); `engram_read_*`
@@ -82,6 +85,8 @@ pub(super) struct Breakdown<B: MixtureGpu> {
     final_sync_ms: f64,
     store_spin_layers: u64,
     store_spin_ms: f64,
+    cpu_wait_layers: u64,
+    cpu_wait_ms: f64,
     engram_ask_ms: f64,
     engram_wait_ms: f64,
     engram_stats0: Option<EngramSnapshot>,
@@ -136,6 +141,8 @@ impl<B: MixtureGpu> Breakdown<B> {
             final_sync_ms: 0.0,
             store_spin_layers: 0,
             store_spin_ms: 0.0,
+            cpu_wait_layers: 0,
+            cpu_wait_ms: 0.0,
             engram_ask_ms: 0.0,
             engram_wait_ms: 0.0,
             engram_stats0: None,
@@ -160,6 +167,8 @@ impl<B: MixtureGpu> Breakdown<B> {
         self.final_sync_ms = 0.0;
         self.store_spin_layers = 0;
         self.store_spin_ms = 0.0;
+        self.cpu_wait_layers = 0;
+        self.cpu_wait_ms = 0.0;
         self.engram_ask_ms = 0.0;
         self.engram_wait_ms = 0.0;
         self.engram_stats0 = None;
@@ -232,6 +241,11 @@ impl<B: MixtureGpu> Breakdown<B> {
         self.store_spin_ms += elapsed.as_secs_f64() * 1e3;
     }
 
+    pub(super) fn cpu_wait(&mut self, elapsed: Duration) {
+        self.cpu_wait_layers += 1;
+        self.cpu_wait_ms += elapsed.as_secs_f64() * 1e3;
+    }
+
     pub(super) fn engram_ask(&mut self, elapsed: Duration) {
         self.engram_ask_ms += elapsed.as_secs_f64() * 1e3;
     }
@@ -298,6 +312,8 @@ impl<B: MixtureGpu> Breakdown<B> {
         let miss_ms_sum = sum_f32(&s.miss_ms);
         let ram_miss_sum = sum_f32(&s.ram_miss_ms);
         let disk_miss_sum = sum_f32(&s.disk_miss_ms);
+        let cpu_ms_sum = sum_f32(&s.cpu_ms);
+        let cpu_done_ms_sum = sum_f32(&s.cpu_done_ms);
         tracing::debug!(
             target: "ares_ds4_breakdown",
             "ds4 breakdown step={} kind={} detail={} rows={} batch={} total_ms={:.2} \
@@ -310,7 +326,9 @@ impl<B: MixtureGpu> Breakdown<B> {
              ram_miss_n={} ram_miss_sum_ms={:.2} disk_miss_n={} disk_miss_sum_ms={:.2} \
              miss_n={} miss_sum_ms={:.2} transit_reads={} transit_read_bytes={} \
              transit_ahead_reads={} transit_uploads={} transit_upload_bytes={} \
-             cpu_experts={} cpu_jobs={} cpu_busy_ms={:.2} failed_reads={} promotions={} \
+             cpu_experts={} cpu_jobs={} cpu_busy_ms={:.2} cpu_wait_layers={} \
+             cpu_wait_ms={:.2} cpu_rec_n={} cpu_rec_ms_sum={:.2} cpu_done_n={} \
+             cpu_done_ms_sum={:.2} failed_reads={} promotions={} \
              loans={} evictions={} demotions={} moved_slots={} predicted={} ahead_reads={} \
              ahead_read_bytes={} ahead_used={} wait_ms={:.2} wait_cpu_ms={:.2} \
              wait_ram_ms={:.2} wait_file_ms={:.2} wait_way_ms={:.2} waits_cpu={} \
@@ -363,6 +381,12 @@ impl<B: MixtureGpu> Breakdown<B> {
             s.cpu_experts,
             s.cpu_jobs,
             s.cpu_busy_ms,
+            self.cpu_wait_layers,
+            self.cpu_wait_ms,
+            s.cpu_ms.len(),
+            cpu_ms_sum,
+            s.cpu_done_ms.len(),
+            cpu_done_ms_sum,
             s.failed_reads,
             s.promotions,
             s.loans,
