@@ -30,8 +30,6 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - #423 and #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt).
 - **Vulkan** (#42, with the AMD testers):
   - several cards and `--vram` (in work).
-- **Hardware:**
-  - #439, a transfer queue for uploads: built on a branch, no gain on NVIDIA, waiting for a measurement on an AMD card.
 - **Drafters by default:** #492: without `--drafters` Ares looks for a model's MTP block and DFlash drafter and uses the one that measures faster, or both (in work).
 - **Measurements for the README** (#314): the same setups for every engine, the 27B against llama.cpp and the 35B against Strata, with `tools/agent-load.py` (the 35B at Q8 and Flash-Next on one RTX 4070 with 512K context, 4 at once and about 22 GB of RAM; the 27B on two cards; the 35B and Flash-Next at once; on an RTX 4080 with about 40 GB of RAM the same plus the 27B), prompt and decode of one request, the throughput of four agents at once, and memory.
 - **The release** (#314): the workflow is built and a dry run passed (#478). It is started by hand from main once the points above are done, and brings tags, a version in `ares --version`, a minimal changelog by section (breaking changes, features, performance, bug fixes), and one server binary for Linux x86_64 that runs on CUDA (13 or newer; Turing to Blackwell) where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL.
@@ -68,7 +66,7 @@ One profile of the whole engine, dense models and mixtures, for three goals in t
 - drafting: #458 (draft trees in Muse Glimmer's sliding-window layers: they work, but are not faster yet), #14 (what is left of faster DFlash: verification kernels for 8 to 16 rows), #247, #22, #456, #57, #205, #358, #359;
 - dense Qwen4: #355, #365;
 - CPU and GPU classes: #26, #209, #340, #435, and FP8 on Ada for NVFP4 files (#444, a prototype on an RTX 4070 decides);
-- LoRA: #45; Vulkan: #367, and attention for wide windows (#42);
+- LoRA: #45; Vulkan: #367;
 - prompts on every backend: #515, a study of what makes Radiance's so fast on AMD cards;
 - the experiments #43, #94, #445 where the profile speaks for them.
 
@@ -86,8 +84,8 @@ These do not wait for the profile.
   - server bounds: #402;
   - inputs: #471 (NVFP4 files with a scale for each matrix).
 - **Features:** #360, #27, #282, #328, #310, #312.
-- **Hardware**, with testers who have it: #256 Intel's subgroup width, #207 integrated GPUs with unified memory.
-- **AMD through HIP/ROCm** (#514): Ares's CUDA kernels compiled for AMD cards, with what Caldera (Basalt on ROCm) has worked out for them. First a trial with a few kernels and a comparison with Vulkan on the same card; they decide whether it is built.
+- **AMD through HIP/ROCm** (#514): Ares's CUDA kernels compiled for AMD cards, with what Caldera (Basalt on ROCm) has worked out for them. Once testers have shown that it runs and is faster than Vulkan on the same card, it becomes the way for Radeon cards from RDNA 2 on.
+- **Vulkan** is then for what CUDA and HIP do not reach: Intel's GPUs (#256, the subgroup width), integrated GPUs with unified memory (#207), and older cards without fast 16-bit floats or matrix units. What was planned to tune it for new Radeon cards (#439, a transfer queue for uploads; attention for wide windows in #42) waits for the comparison with HIP.
 - **FP4 on Blackwell** (#444): Basalt's prompt kernels for NVFP4 and MXFP4 files, taken over once such files load right (#471).
 
 ## Tests
