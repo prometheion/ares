@@ -2,7 +2,20 @@
 //! and what a chain of a model's drafter takes, measured before the first
 //! request.
 
+use ares_core::timing::in_passes;
+
 use super::*;
+
+/// Two times of a step agree when they are this close.
+const AGREE_WITHIN: f32 = 0.05;
+/// The most passes over the short steps; two do where nothing disturbs them.
+const MOST_PASSES: usize = 5;
+/// Whether a step of `rows` rows that took `ms` is short enough to be measured again. The steps
+/// of few rows are what the policy chooses between, and their first run may hold a second of
+/// compilation; one that takes seconds without it is left at that, for the load's sake.
+fn short(rows: u32, ms: f32) -> bool {
+    ms <= 120.0 || rows <= 24 && ms <= 3000.0
+}
 
 impl Conductor {
     /// Runs steps before the first request: a few of one row, so lazily
@@ -117,38 +130,51 @@ impl Conductor {
         top: u32,
         pages: &Sequence,
     ) -> Result<Vec<(u32, f64)>, ExecError> {
-        // The fastest of two for the steps the policy chooses between, which
-        // are short and many; the long ones are measured once. What other work
-        // on the machine adds is not the price of a step, and the steps that
-        // run correct the table anyway.
-        let mut measured = Vec::with_capacity(sizes.len());
-        for &rows in sizes {
-            let reps = if rows <= 24 { 2 } else { 1 };
-            let shape = if rows <= window { Probe::Window } else { Probe::Prompt };
-            let mut fastest = f64::INFINITY;
-            for _ in 0..reps {
-                fastest = fastest.min(self.probe(rows, shape, pages)?);
-            }
-            measured.push((rows, fastest));
+        // The steps of the sizes, the longest first: the devices come from a pause (the weights'
+        // way from the drive), in which a card's clocks fall to a tenth, and need a second of
+        // work to come up again. Then the steps that only draft: each drafter of the model, for
+        // windows of 2 rows to the longest one sequence has, whose first row is the newest token
+        // and the others the drafts the drafter makes.
+        let mut steps: Vec<(u32, Probe)> = Vec::with_capacity(sizes.len());
+        for &rows in sizes.iter().rev() {
+            steps.push((rows, if rows <= window { Probe::Window } else { Probe::Prompt }));
         }
+        for d in 0..self.drafters.len() {
+            let longest =
+                self.config.window_rows.min(window).min(top).min(self.drafters[d].drafts + 1);
+            steps.extend((2..=longest).rev().map(|rows| (rows, Probe::Chain(d))));
+        }
+        // The short steps, which the policy chooses between, are measured in passes until two
+        // times agree: a kernel that ran for the first time was compiled in that step, and a
+        // driver may first give it code that it still improves. The long ones are measured
+        // once. What other work on the machine adds is not the price of a step, and the steps
+        // that run correct the table anyway.
+        let mut times = in_passes(
+            steps.len(),
+            MOST_PASSES,
+            AGREE_WITHIN,
+            |step, ms| short(steps[step].0, ms),
+            |step| {
+                let (rows, shape) = steps[step];
+                self.probe(rows, shape, pages).map(|ms| ms as f32)
+            },
+        )?;
+        // The longest step was the one that found the clocks down.
+        if short(1, times[0]) {
+            times[0] = times[0].min(self.probe(steps[0].0, steps[0].1, pages)? as f32);
+        }
+        let mut measured: Vec<(u32, f64)> = Vec::with_capacity(sizes.len());
+        for (&(rows, shape), &ms) in steps.iter().zip(&times) {
+            match shape {
+                Probe::Chain(d) => self.drafting.chains[d].set(rows - 1, f64::from(ms)),
+                _ => measured.push((rows, f64::from(ms))),
+            }
+        }
+        measured.reverse();
         let held = held_to_more_rows(&mut measured);
         for (rows, ms) in measured {
             self.prices.measured(rows, ms);
             self.prompt_prices.measured(rows, ms);
-        }
-        // Each drafter of the model: steps that only draft, for windows of 2
-        // rows to the longest one sequence has, whose first row is the newest
-        // token and the others the drafts the drafter makes.
-        for d in 0..self.drafters.len() {
-            let longest =
-                self.config.window_rows.min(window).min(top).min(self.drafters[d].drafts + 1);
-            for links in 1..longest {
-                let mut fastest = f64::INFINITY;
-                for _ in 0..2 {
-                    fastest = fastest.min(self.probe(links + 1, Probe::Chain(d), pages)?);
-                }
-                self.drafting.chains[d].set(links, fastest);
-            }
         }
         // The last probe left a window that nothing has committed.
         self.probe(1, Probe::Prompt, pages)?;
