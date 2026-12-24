@@ -162,12 +162,13 @@ pub(crate) fn channels_of(text: &str, format: &ChannelFormat) -> Vec<(String, St
         let recipient = rest[..message_at].to_owned();
         let body_start = start + format.recipient.len() + message_at + format.message.len();
         let body_rest = &text[body_start..];
-        let ends = [body_rest.find(&format.channel_end), body_rest.find(&format.turn_end)];
-        let found = ends.into_iter().flatten().enumerate().min_by_key(|(_, at)| *at);
+        let found = [&format.channel_end, &format.turn_end]
+            .into_iter()
+            .filter_map(|marker| body_rest.find(marker.as_str()).map(|at| (marker, at)))
+            .min_by_key(|(_, at)| *at);
         match found {
-            Some((which, end)) => {
+            Some((marker, end)) => {
                 out.push((recipient, body_rest[..end].to_owned()));
-                let marker = if which == 0 { &format.channel_end } else { &format.turn_end };
                 at = body_start + end + marker.len();
             }
             None => {
@@ -211,5 +212,21 @@ mod tests {
             channels,
             [("self".to_owned(), "think".to_owned()), ("user".to_owned(), "answer".to_owned())]
         );
+    }
+
+    /// A turn's end that is shorter than a channel's end is skipped by its own length.
+    #[test]
+    fn a_turn_end_is_skipped_by_its_own_length() {
+        let template =
+            ChatTemplate::new(&TEMPLATE.replace("<|eom|>", "<|end_of_message|>"), "", "").unwrap();
+        let format = detect(&template).unwrap();
+        assert_eq!(format.channel_end, "<|end_of_message|>");
+        let one = "<|start|>assistant to=user<|message|>a<|eot|>";
+        let two = format!("{one}<|start|>assistant to=user<|message|>b<|end_of_message|>");
+        let bodies = |text: &str| {
+            channels_of(text, &format).into_iter().map(|(_, body)| body).collect::<Vec<_>>()
+        };
+        assert_eq!(bodies(one), ["a"]);
+        assert_eq!(bodies(&two), ["a", "b"]);
     }
 }
