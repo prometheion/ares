@@ -63,6 +63,12 @@ is used, and only where their copy rate was not measured.
 BAR) and at what rate the card copies inside it, by its own clock. That rate needs memory, a stream
 and timed events, so a sensible one (some hundred GB/s) says that these work.
 
+**RAM the card reads in place** must lie at the host's address for the card too: the kernels read K and
+V in RAM and the tier of experts as ranges of host addresses. CUDA maps registered memory so. HIP's
+runtime does where Linux's amdgpu driver has the SVM interface, which it uses by itself, and gives
+another address where it has not (`libhsakmt`, `fmm.c`). A load then ends with an error that says so
+(`ContextRegion::lock`, `lock_for_device`); it reads no wrong memory. A card has to show which it is.
+
 ## One source for the kernels
 
 `crates/cuda/kernels` is compiled for both. In a HIP build `<cuda_fp16.h>` is

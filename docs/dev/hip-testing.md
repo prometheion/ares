@@ -137,6 +137,7 @@ one thing; each is set in front of the command of step 4 or 5, and a server with
 | --- | --- |
 | `hipModuleLoadData failed` | the compressed bundles, or a target the runtime does not take |
 | `the HIP driver library could not be loaded` | ROCm's runtime, or the rights on `/dev/kfd` |
+| "at another address than the host's" in an error of step 5 | the kernel's SVM interface: send `zgrep HSA_AMD_SVM /proc/config.gz`, or the same of `/boot/config-$(uname -r)` |
 | A memory fault (`VM_L2_PROTECTION_FAULT` in `dmesg`), or wrong values in some weight types while Q4_K is right | loads at odd addresses, which rely on ROCm's unaligned mode |
 | `layout` fails | the order of the weights in VRAM; every long prompt would be garbage |
 | Failures that are gone with `ARES_HIP_PLAIN=1` | the matrix cores: operand order, rounding, very small numbers |

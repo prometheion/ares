@@ -1388,9 +1388,9 @@ pub(super) fn decide_in_ram<B: MixtureGpu>(
             InRam::Always if !B::READS_IN_RAM => {
                 return Err(Error::invalid(format!(
                     "{}{}: the experts cannot be read where they lie in RAM on {} (#214)",
-                    B::NAME,
+                    device.backend_name(),
                     device.ordinal(),
-                    B::NAME
+                    device.backend_name()
                 )));
             }
             InRam::Always => true,
@@ -1401,7 +1401,7 @@ pub(super) fn decide_in_ram<B: MixtureGpu>(
                 Some(Err(e)) => {
                     lines.push(format!(
                         "experts in RAM on {}{}: not measured ({e}): uploaded or computed",
-                        B::NAME,
+                        device.backend_name(),
                         device.ordinal()
                     ));
                     false
@@ -1418,7 +1418,7 @@ pub(super) fn decide_in_ram<B: MixtureGpu>(
                         "experts in RAM on {}{}: one read where it lies costs a layer of one \
                          row {:.0} us, served over the link {:.0} us (its upload {:.0} us), on \
                          the CPU {:.0} us and the host's reaction ({:.2} MiB an expert): {}",
-                        B::NAME,
+                        device.backend_name(),
                         device.ordinal(),
                         price.in_place * 1e6,
                         price.served * 1e6,
