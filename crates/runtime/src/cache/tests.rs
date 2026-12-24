@@ -1561,6 +1561,24 @@ fn the_saves_of_a_step_whose_room_was_taken_are_given_up_before_it_runs() {
 }
 
 #[test]
+fn the_floor_says_what_its_places_lack_of_room() {
+    // Flash-Next at `--ram 8G`, 2026-12-24: the tier of experts held the room of both places, and
+    // nothing asked it for that.
+    let mut f = Following::with("floor-room", false, 4 * STATE);
+    let _places = f.ram.place_chunks(None, STATE, 64, STATE as usize);
+    let hashes = f.hashes.clone();
+    assert_eq!(f.cache.floor_lacks(), 0, "room enough");
+    f.ram.require(f.ram.unbooked() - STATE).unwrap();
+    assert_eq!(f.cache.floor_lacks(), STATE, "for one place of the two");
+    assert!(f.cache.save(0, hashes[1], Owner(1), false).taken);
+    assert_eq!(f.cache.floor_lacks(), STATE, "the save takes the room there is");
+    f.ram.hold_places(&f.cache.pending_places()).unwrap();
+    written(&mut f.cache);
+    assert_eq!(f.cache.floor_lacks(), STATE);
+    assert!(!f.cache.save(0, hashes[2], Owner(2), false).taken, "no second place");
+}
+
+#[test]
 fn a_place_whose_room_goes_after_the_look_is_not_locked_and_the_next_look_gives_the_save_up() {
     // Flash-Next at `--ram 8G`, 2026-12-24: the tier of experts grew into the room between the
     // look and the step's hand-over, whose lock of the place failed the engine.

@@ -30,6 +30,19 @@ impl Conductor {
         self.make_places_room()
     }
 
+    /// The places of the prompt cache's floor find room in the limit, before what comes back from
+    /// the drive or a step asks for one: the tier of experts gives what it holds of it. The tier
+    /// does not take that room, but it is left above its allowance when the K and V of running
+    /// sequences took the floor's and gave it back. Until 2026-12-24 nobody asked it: at `--ram
+    /// 8G` Flash-Next's cache had no place at all then, a checkpoint that the drive had found none,
+    /// and each turn of a conversation of 96 000 tokens replayed all of it.
+    pub(super) fn keep_the_floor(&mut self) -> Result<(), String> {
+        match self.cache.as_ref().map_or(0, Cache::floor_lacks) {
+            0 => Ok(()),
+            lacks => self.model.make_room_for_places(lacks).map_err(|e| e.to_string()),
+        }
+    }
+
     /// The checkpoints of the step keep to the room the limit leaves for their places
     /// ([`crate::cache::Cache::fit_saves`]). A save that a restore of the step reads stays (a
     /// follow-up turn resumes from the state its conversation's last turn saves with the same

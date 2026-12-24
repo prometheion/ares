@@ -251,6 +251,21 @@ impl Cache {
         dropped
     }
 
+    /// What the limit lacks of room for the places of the floor that hold nothing now, the first
+    /// ones: none of them is taken without it ([`Cache::free_place`]). The tier of experts gives
+    /// it ([`Model::make_room_for_places`]).
+    ///
+    /// [`Model::make_room_for_places`]: crate::Model::make_room_for_places
+    pub(crate) fn floor_lacks(&self) -> u64 {
+        let Some(books) = self.books.as_ref().filter(|_| self.recurrent) else { return 0 };
+        let floor = FLOOR_PLACES.min(self.capacity);
+        let used: Vec<u32> = self.places_in_use().collect();
+        let free = (0..floor).filter(|place| !used.contains(place));
+        let free: Vec<u32> = free.take((floor as usize).saturating_sub(used.len())).collect();
+        let room = books.unbooked().saturating_sub(self.pending_locks());
+        books.places_lock(&free).saturating_sub(room)
+    }
+
     /// Locks the memory of the places the next record saves into, which [`Cache::fit_saves`] found
     /// room for. `false` when the limit has none after all: the tier of experts and the machine's
     /// watcher change the books beside the conductor.
