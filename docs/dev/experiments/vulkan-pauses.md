@@ -117,9 +117,9 @@ The device layout's time over the file's at one row, on the RTX 4070:
 (The column "now" is nine of ten loads with the passes; the tenth is the one with 227 matrices, whose table had
 `r16f`. The rule for the table came after it.)
 
-Matrices in the file's layout with the MTP block as the drafter, the two binaries in turn, shared (a host
-check beside, load 2.5 to 8), 7 loads each in three starts (a start loads two or three times to compare the drafter's
-weights):
+Matrices in the file's layout with the MTP block as the drafter and no cache of the driver's on disk, so that every
+load compiled its kernels, the two binaries in turn, shared (a host check beside, load 2.5 to 8), 7 loads each in three
+starts (a first start loads two or three times to compare the drafter's weights):
 
 | | main | the branch |
 | --- | --- | --- |
@@ -132,15 +132,16 @@ cost 0.25 to 0.3 s of the load on the RTX 4070 and nothing on the RTX 3060.
 
 ## The price of a step
 
-The table the drafts are chosen from was wrong in three ways:
+The table the drafts are chosen from was wrong in two ways:
 
 - **Clocks.** While the weights come from the drive the cards fall to 210 to 300 MHz (memory at 405 or 810 MHz)
   and need about a second of work to come up. The steps of one row, measured first, took 51 to 64 ms in
   7 of 20 loads, for 41 to 42.
 - **A cold shader cache** (the point left from #143, in #42). The 27B with a draft block on the RTX 4070, `__GL_SHADER_DISK_CACHE_PATH`
   an empty folder: 4 to 8 rows were priced at 47 to 63 ms, and at 24 to 32 with the cache filled, though
-  each size ran twice.
-- **Slow stretches**: with the MTP block over two cards, 2 to 8 rows were priced at 70 to 155 ms in all 7 loads of main.
+  each size ran twice. With the MTP block over two cards and no cache on disk it was 70 to 155 ms for 2 to 8 rows, and
+  42 to 47 is right. The second run of a size is still slow: the driver seems to improve a kernel's code after it
+  has handed it out.
 
 Now the longest step runs first and once more at the end, and the short ones in passes until two times agree. ms by rows:
 
@@ -150,9 +151,10 @@ Now the longest step runs first and once more at the end, and the short ones in 
 | One card, cache empty, main | 20.7, 20.8 | 47.1, 49.9 | 53.9, 62.9 | 85.2, 90.2 | 94.8 | 625 |
 | One card, cache filled, the branch | 21.0, 21.1 | 24.3 | 30.8, 30.9 | 81.7, 81.8 | 94.9, 95.1 | 630 |
 | One card, cache empty, the branch | 21.0 | 24.2, 24.3 | 30.6, 30.7 | 81.7, 82.4 | 94.6, 95.1 | (before the second run) |
-| Two cards with drafts, 7 loads, main | 41.2 to 62.7 | 80 to 100 | 80 to 155 | 80 to 166 | 101 to 191 | 467 to 485 |
-| Two cards with drafts, 7 loads, the branch | 41.6 to 41.8 | 43.4 to 43.6 | 46.6 to 46.9 | 72.8 to 75.2 | 98 to 99 | 465 to 469 |
+| Two cards with drafts, no cache on disk, 7 loads, main | 41.2 to 62.7 | 80 to 100 | 80 to 155 | 80 to 166 | 101 to 191 | 467 to 485 |
+| Two cards with drafts, no cache on disk, 7 loads, the branch | 41.6 to 41.8 | 43.4 to 43.6 | 46.6 to 46.9 | 72.8 to 75.2 | 98 to 99 | 465 to 469 |
 
-The measurement takes as long as before (8.8 s of main's load with drafts, 9.0 of the branch's).
+The measurement takes as long as before in the loads without a cache (8.8 to 10.3 s of main's load with drafts, 8.7 to 10.7 of the branch's,
+most of it compiling).
 
 @SPEED@
