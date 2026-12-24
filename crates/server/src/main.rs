@@ -101,11 +101,8 @@ async fn serve() -> ExitCode {
 
     // The VRAM cap is the server's, for the devices of every model: one that
     // cannot be is refused before anything is started.
-    let used: Option<Vec<u32>> = presets.models.iter().try_fold(Vec::new(), |mut all, preset| {
-        all.extend(preset.options.load.devices.as_ref()?);
-        Some(all)
-    });
-    if let Err(error) = ares_server::load::set_vram_cap(vram, used.as_deref()) {
+    let loads: Vec<_> = presets.models.iter().map(|preset| preset.options.load.clone()).collect();
+    if let Err(error) = ares_server::load::set_vram_cap(vram, &loads) {
         eprintln!("error: {error}\nrun 'ares --help' for the options");
         return ExitCode::from(2);
     }
@@ -228,8 +225,11 @@ fn test_switches() -> Result<(), String> {
 /// summary, and exits with 0 when nothing failed, 1 when something did.
 async fn self_check(check: cli::SelfCheck) -> ExitCode {
     let cli::SelfCheck { check, vram, mut log } = check;
-    let used = check.devices.as_deref();
-    if let Err(error) = ares_server::load::set_vram_cap(vram, used) {
+    let load = ares_server::plan::LoadOptions {
+        devices: check.devices.clone(),
+        ..ares_server::plan::LoadOptions::new("")
+    };
+    if let Err(error) = ares_server::load::set_vram_cap(vram, &[load]) {
         eprintln!("error: {error}\nrun 'ares --help' for the options");
         return ExitCode::from(2);
     }
@@ -288,7 +288,7 @@ async fn run_setup(setup: cli::Setup) -> ExitCode {
     for (flag, value) in &options.given {
         let _ = ares_server::options::set(&mut devices, flag, value);
     }
-    if let Err(error) = ares_server::load::set_vram_cap(vram, devices.load.devices.as_deref()) {
+    if let Err(error) = ares_server::load::set_vram_cap(vram, std::slice::from_ref(&devices.load)) {
         eprintln!("error: {error}\nrun 'ares --help' for the options");
         return ExitCode::from(2);
     }

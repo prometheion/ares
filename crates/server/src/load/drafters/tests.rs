@@ -13,7 +13,7 @@ use super::super::fetch::hub_server::{Act, SOURCE, Server, file_of, pace, scratc
 use super::*;
 use crate::load::DeviceLoader;
 use crate::models::Loader;
-use crate::plan::Backend;
+use crate::plan::{Backend, SplitKind};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -1095,12 +1095,11 @@ fn mistakes_of_the_options_are_refused_before_a_request() {
         fetch(&w.hub, &options, false, &STOP).unwrap_err().to_string()
     };
     let dflash = || Some(vec![Drafter::Dflash]);
-    let error = refused(&|o| (o.drafters, o.split) = (dflash(), Some(SplitKind::Layer)));
-    assert!(error.contains("not built for a layer split"), "{error}");
-    // A DFlash drafter passes the check on Vulkan; where a driver fails is the load's to
+    // A DFlash drafter passes the check under a layer split and on Vulkan; where a driver fails is the load's to
     // report.
     let mut vulkan = w.options.clone();
     vulkan.drafters = dflash();
+    vulkan.split = Some(SplitKind::Layer);
     vulkan.backend = Some(Backend::Vulkan);
     let gguf = Gguf::open(&vulkan.model).unwrap();
     check(&gguf, &vulkan).unwrap_or_else(|e| panic!("DFlash on Vulkan: {e}"));
@@ -1282,7 +1281,7 @@ fn dense(block: bool) -> Vec<u8> {
 }
 
 #[test]
-fn nothing_is_fetched_or_chosen_for_a_layer_split_which_has_no_place_for_the_block() {
+fn a_layer_split_drafts_with_what_every_placement_drafts_with() {
     let root = scratch("drafters-layer");
     let of = |block: bool, list: Option<Vec<Drafter>>, split: Option<SplitKind>| {
         let options = LoadOptions { split, ..by_path(&root, &dense(block), list) };
@@ -1290,32 +1289,16 @@ fn nothing_is_fetched_or_chosen_for_a_layer_split_which_has_no_place_for_the_blo
         let (found, others) = wanted(&options, &gguf).map_err(|e| e.to_string())?;
         Ok::<_, String>((found.len(), others))
     };
-    let (layer, mtp) = (Some(SplitKind::Layer), || Some(vec![Drafter::Mtp]));
-    assert_eq!(of(true, None, None), Ok((1, vec![])), "the block of the file, by default");
-    assert_eq!(of(true, None, Some(SplitKind::Tensor)), Ok((1, vec![])));
-    assert_eq!(of(true, None, layer), Ok((0, vec![Drafter::Mtp])), "it is left to the load");
-    assert_eq!(of(true, mtp(), layer), Ok((0, vec![Drafter::Mtp])));
-    assert_eq!(of(false, None, layer), Ok((0, vec![])));
-    let error = of(false, mtp(), layer).unwrap_err();
-    assert!(error.contains("none is fetched for a layer split"), "{error}");
-    // The load takes the block as it is, and says that the model drafts with it (`/props`).
-    let options = LoadOptions { split: layer, ..by_path(&root, &dense(true), None) };
-    let left = plan_of(&options, Mode::Decide);
-    assert_eq!((left.settled(), left.open().len()), (vec![Drafter::Mtp], 0));
-    assert!(left.as_is && !left.compares() && left.left_out.is_empty(), "{left:?}");
-    let asked = std::cell::RefCell::new(Vec::new());
-    let mut one = |options: &LoadOptions| {
-        asked.borrow_mut().push(options.drafters.clone());
-        super::super::host::load(options, Instant::now())
-    };
-    let loaded = load(&options, Mode::Decide, false, &STOP, &|_| None, &mut one).unwrap();
-    let drafting = loaded.drafting().clone();
-    loaded.unload();
-    assert_eq!(*asked.borrow(), [None], "loaded once, as it was asked");
-    assert_eq!(drafting.active, ["mtp"], "{drafting:?}");
-    assert!(drafting.left_out.is_empty(), "{drafting:?}");
-    let without = LoadOptions { split: layer, ..by_path(&root, &dense(false), None) };
-    assert!(plan(&without, Mode::Decide, &STOP).unwrap().is_none(), "nothing drafts");
+    let mtp = || Some(vec![Drafter::Mtp]);
+    for block in [true, false] {
+        for list in [None, mtp()] {
+            let anywhere = of(block, list.clone(), None);
+            for split in [SplitKind::Tensor, SplitKind::Layer] {
+                assert_eq!(of(block, list.clone(), Some(split)), anywhere, "{block} {split:?}");
+            }
+        }
+    }
+    assert_eq!(of(true, None, Some(SplitKind::Layer)), Ok((1, vec![])), "the block of the file");
 }
 
 /// What a form got right: so many of `chains` chains of one draft.

@@ -52,6 +52,7 @@ pub use tower::TowerKernels;
 
 pub use cuda::Cuda;
 pub use vulkan::Vulkan;
+pub use vulkan::vram::{OwnVram, VramCount, own_vram, set_vulkan_vram_limit, vulkan_vram_limit};
 
 pub use ares_cuda::{
     ActivationForm, AttendBuffers, AttentionShape, AttnRow, CacheFormat, CacheGeometry, CommitSet,
@@ -297,7 +298,7 @@ pub trait Device<B: Gpu>: Clone + Send + Sync + std::fmt::Debug {
     fn mem_info(&self) -> Result<(u64, u64)>;
     /// What the engine may take of the device now: its free memory, less a reserve or under a
     /// cap where the server set one (`ares_cuda::Device::room`; on Vulkan the free memory, as
-    /// `VK_EXT_memory_budget` reports it).
+    /// `VK_EXT_memory_budget` reports it, and under a cap what that leaves, `vulkan/vram.rs`).
     fn room(&self) -> Result<u64>;
     /// What [`Device::room`] would be if nothing else held any of the device's memory: the
     /// whole memory, less the reserve or under the cap. It does not move between two loads,

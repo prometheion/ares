@@ -191,6 +191,16 @@ pub struct KernelMemory {
 }
 
 impl KernelMemory {
+    /// What the kernel counts the process to hold in the device's video memory: allocated for
+    /// it or living there, whichever is more, of the regions that are video memory (`vram` on
+    /// amdgpu, `vram0` and on on xe, `local0` and on on i915). `None` where it names none (an
+    /// integrated GPU of Intel's).
+    pub fn video_memory(&self) -> Option<u64> {
+        let of = |r: &Region| r.total.max(r.resident);
+        let video = |r: &&Region| r.name.starts_with("vram") || r.name.starts_with("local");
+        self.regions.iter().filter(video).filter_map(of).reduce(|a, b| a + b)
+    }
+
     /// The bytes that live outside the region they were allocated for: per region, what was
     /// allocated for it less what lives there, where that is more. `None` where no region has
     /// both counts. Intel's regions of system memory (`system0` of i915 and xe) are left out:
@@ -575,6 +585,26 @@ mod tests {
             |d| clock.set(clock.get() + d),
             || clock.get(),
         )
+    }
+
+    #[test]
+    fn the_kernels_count_of_video_memory_is_its_regions_of_video_memory() {
+        let of = |regions: &[(&str, Option<u64>, Option<u64>)]| {
+            let regions = (regions.iter())
+                .map(|&(name, total, resident)| Region { name: name.into(), total, resident })
+                .collect();
+            KernelMemory { driver: "amdgpu".into(), regions }.video_memory()
+        };
+        let gtt = ("gtt", Some(700), Some(900));
+        // amdgpu: what was allocated for it, also where the kernel put some of it elsewhere.
+        assert_eq!(of(&[("vram", Some(1000), Some(800)), gtt]), Some(1000));
+        // An older amdgpu, which counts only what lives there.
+        assert_eq!(of(&[gtt, ("vram", None, Some(800))]), Some(800));
+        // xe and i915 number theirs.
+        assert_eq!(of(&[("vram0", Some(300), Some(300)), ("vram1", Some(50), None)]), Some(350));
+        assert_eq!(of(&[("system0", Some(9), Some(9)), ("local0", Some(40), Some(30))]), Some(40));
+        // An integrated GPU has none.
+        assert_eq!(of(&[("system0", Some(9), Some(9))]), None);
     }
 
     #[test]

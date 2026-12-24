@@ -635,8 +635,9 @@ type Placement = (&'static str, Vec<u32>, SplitKind);
 
 /// The placements of the correctness run on the CUDA devices this build runs
 /// (each alone, then all of them in a tensor split and in a layer split) and
-/// on the Vulkan devices (each alone).
-fn placements(cuda: &[u32], vulkan: &[u32]) -> Vec<Placement> {
+/// on the Vulkan devices (each alone, then `cards`, those of them that are a
+/// GPU of their own, in a layer split).
+fn placements(cuda: &[u32], vulkan: &[u32], cards: &[u32]) -> Vec<Placement> {
     let mut placements: Vec<Placement> =
         cuda.iter().map(|&d| ("cuda", vec![d], SplitKind::Single)).collect();
     if cuda.len() >= 2 {
@@ -644,7 +645,27 @@ fn placements(cuda: &[u32], vulkan: &[u32]) -> Vec<Placement> {
         placements.push(("cuda", cuda.to_vec(), SplitKind::Layer));
     }
     placements.extend(vulkan.iter().map(|&d| ("vulkan", vec![d], SplitKind::Single)));
+    if cards.len() >= 2 {
+        placements.push(("vulkan", cards.to_vec(), SplitKind::Layer));
+    }
     placements
+}
+
+/// Of the Vulkan devices `ordinals`, one for each GPU: a GPU that two drivers list is two devices
+/// (told by its PCI address), which a split would load twice.
+fn cards_of(devices: &[&VulkanDevice], ordinals: &[u32]) -> Vec<u32> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut cards = Vec::new();
+    for device in devices.iter().filter(|d| ordinals.contains(&d.ordinal)) {
+        if let Some(pci) = device.pci.as_deref() {
+            if seen.contains(&pci) {
+                continue;
+            }
+            seen.push(pci);
+        }
+        cards.push(device.ordinal);
+    }
+    cards
 }
 
 /// Sets `model` to load on `backend` (`cuda` or `vulkan`), as `--backend` names it: the
@@ -786,7 +807,7 @@ async fn correctness(options: &Options, progress: &mut Progress<'_>) {
             None => vulkan.push(ordinal),
         }
     }
-    let planned = placements(&runnable, &vulkan);
+    let planned = placements(&runnable, &vulkan, &cards_of(&listed, &vulkan));
     if planned.is_empty() {
         progress.report.correctness = checks;
         return;
@@ -1047,9 +1068,20 @@ mod tests {
 
     #[test]
     fn placements_cover_each_device_and_both_splits() {
-        assert!(placements(&[], &[]).is_empty());
-        assert_eq!(placements(&[1], &[]), vec![("cuda", vec![1], SplitKind::Single)]);
-        let two = placements(&[0, 1], &[0]);
+        assert!(placements(&[], &[], &[]).is_empty());
+        assert_eq!(placements(&[1], &[], &[]), vec![("cuda", vec![1], SplitKind::Single)]);
+        let vulkan = placements(&[], &[0, 1, 2], &[0, 2]);
+        assert_eq!(vulkan.len(), 4);
+        assert_eq!(vulkan[3], ("vulkan", vec![0, 2], SplitKind::Layer));
+        // Devices 0 and 1 are one GPU under two drivers.
+        let at = |ordinal, pci: &str| VulkanDevice {
+            pci: Some(pci.into()),
+            ..vulkan_device(ordinal, "discrete")
+        };
+        let (a, b, c) = (at(0, "0000:01:00.0"), at(1, "0000:01:00.0"), at(2, "0000:06:00.0"));
+        assert_eq!(cards_of(&[&a, &b, &c], &[0, 1, 2]), [0, 2]);
+        assert_eq!(cards_of(&[&a, &b, &c], &[1, 2]), [1, 2]);
+        let two = placements(&[0, 1], &[0], &[0]);
         assert_eq!(two.len(), 5);
         assert_eq!(two[2], ("cuda", vec![0, 1], SplitKind::Tensor));
         assert_eq!(two[3], ("cuda", vec![0, 1], SplitKind::Layer));

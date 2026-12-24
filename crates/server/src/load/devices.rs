@@ -705,7 +705,7 @@ pub(crate) fn hold_devices_on(
 /// and given shares of the attention heads keep the driver's order: each share is the device's
 /// at its place in that order (as llama.cpp's `-ts` takes them, and as the estimate before a
 /// load counts them), so a measured order would move a share to another device.
-fn fixed_order(options: &LoadOptions) -> Option<&'static str> {
+pub(crate) fn fixed_order(options: &LoadOptions) -> Option<&'static str> {
     if options.devices.is_some() {
         Some("as --devices names them")
     } else if options.shares.is_some() {
@@ -977,9 +977,19 @@ pub(crate) fn usable_vulkan(
     if known.is_empty() {
         return Err(refuse("the Vulkan loader reports no device"));
     }
-    let ordinals = vulkan_ordinals(options, &known)?;
-    let used = preferred(&known, &ordinals, options.devices.is_some());
-    Ok(known.into_iter().filter(|info| used.contains(&info.ordinal)).collect())
+    usable_vulkan_of(options, &known)
+}
+
+/// [`usable_vulkan`] of the devices `known`.
+pub(super) fn usable_vulkan_of(
+    options: &LoadOptions,
+    known: &[ares_vulkan::DeviceInfo],
+) -> Result<Vec<ares_vulkan::DeviceInfo>, LoadError> {
+    let ordinals = vulkan_ordinals(options, known)?;
+    let used = preferred(known, &ordinals, options.devices.is_some());
+    // In the order they are named, as a load takes them.
+    let info = |ordinal: &u32| known.iter().find(|info| info.ordinal == *ordinal).cloned();
+    Ok(used.iter().filter_map(info).collect())
 }
 
 /// What of `tried` (a device each, or why it cannot run the model) the load keeps: those that
@@ -1009,12 +1019,6 @@ fn survivors<T>(tried: Vec<Result<T, String>>) -> Result<Vec<T>, LoadError> {
 /// integer dot product, 8- and 16-bit storage, subgroups of 32 or 64) is skipped with the reason
 /// while another remains, as a CUDA device of an untested class is ([`runnable`]).
 fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), LoadError> {
-    if super::vram::capped() {
-        return Err(refuse(
-            "--vram caps what NVML counts for the process on a CUDA device; it is not built for \
-             Vulkan devices yet",
-        ));
-    }
     let known = ares_vulkan::devices().map_err(ares_gpu::Error::from)?;
     if known.is_empty() {
         return Err(refuse("the Vulkan loader reports no device"));
@@ -1087,11 +1091,10 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
             max_shared_per_block_optin: 0,
             l2_cache_bytes: 0,
         };
+        let limit = super::vram::limit_vulkan(&device);
         let device = Opened::Vulkan(device, Box::new(facts));
         let memory = device.mem_info()?;
         let room = device.room()?;
-        let limit =
-            "all it has free by the driver's budget (Vulkan: no reserve and no cap yet)".to_owned();
         let usage = match &device {
             Opened::Vulkan(device, _) => device.own_usage(),
             Opened::Cuda(_) => None,
@@ -1339,13 +1342,37 @@ pub(crate) fn describe(held: &Held) {
     );
 }
 
-/// Says how the devices of a split reach each other. This is the rule of
+/// Says how the devices of a split by layers on Vulkan hand rows to each other: the route the
+/// mesh of each pair takes, which is found by a real exchange over it (`ares_vulkan::Mesh`), as
+/// the engine's own finds it.
+fn describe_vulkan_links(devices: &[ares_vulkan::Device]) -> Result<(), LoadError> {
+    for pair in devices.windows(2) {
+        let mesh = ares_vulkan::Mesh::new(pair, 1).map_err(ares_gpu::Error::from)?;
+        let how = match mesh.route() {
+            ares_vulkan::Route::Peer => "straight into the other's memory",
+            ares_vulkan::Route::Host => "through host memory both devices reach",
+            ares_vulkan::Route::Staged => {
+                "through a buffer of each device, between which the host copies"
+            }
+        };
+        tracing::info!("link {} -> {}: rows go {how}", pair[0].ordinal(), pair[1].ordinal());
+        for (route, why) in mesh.rejected() {
+            tracing::debug!("link {}: not {route:?}: {why}", pair[0].ordinal());
+        }
+    }
+    Ok(())
+}
+
+/// Says how the devices of a split reach each other. On CUDA this is the rule of
 /// `ares_cuda::Mesh::new`: the exchanges among all devices go directly when every pair has
 /// peer access, and what goes from one device to one other (a split by layers) takes its
 /// pair's route.
 pub(crate) fn describe_links(held: &[Held]) -> Result<(), LoadError> {
     if held.len() < 2 {
         return Ok(());
+    }
+    if let Devices::Vulkan(devices) = Devices::of(held) {
+        return describe_vulkan_links(&devices);
     }
     let mut all = true;
     let mut some = false;
@@ -1472,7 +1499,7 @@ fn split_rates(measured: &[Option<f64>], reported: &[f64]) -> (Vec<f64>, bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -1622,7 +1649,10 @@ mod tests {
         assert!(!warns_of_the_driver(Backend::Cuda, false, &[(8, 6)], yes));
     }
 
-    fn vulkan_card(ordinal: u32, device_type: ares_vulkan::DeviceType) -> ares_vulkan::DeviceInfo {
+    pub(in crate::load) fn vulkan_card(
+        ordinal: u32,
+        device_type: ares_vulkan::DeviceType,
+    ) -> ares_vulkan::DeviceInfo {
         ares_vulkan::DeviceInfo {
             ordinal,
             name: format!("GPU {ordinal}"),

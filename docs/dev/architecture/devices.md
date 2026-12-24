@@ -114,8 +114,9 @@ development machine has: NVLink and unpatched peer-to-peer are untested.
 - **One rule** (`ares_cuda::Route::between`): the peer route when every pair has peer access
   both ways, else the host route. The sums and slots of the dense pipeline's tensor split take
   it.
-- **A route per pair** (`Route::pair`): the lanes of a mesh, which a split by layers hands over
-  on, and each worker of the mixture's exchange with its mixer take their own pair's route.
+- **A route per pair** (`Route::pair`): the lanes a split by layers hands over on (on Vulkan too:
+  the runtime makes a mesh for each pair of neighbours), and each worker of the mixture's exchange
+  with its mixer take their own pair's route.
   Three cards of which two reach each other directly use that link.
 - **Every route gives every device the bitwise same f32 sum:** each adds the partials in device
   order, `((p0 + p1) + p2) + ...`, its own in its place.
@@ -501,13 +502,51 @@ loaded models together.
 
 - It counts what the driver counts for the process: NVML's memory of the process
   (`nvmlDeviceGetComputeRunningProcesses_v3`), the number `nvidia-smi` shows, which includes the
-  context and the kernels' code (154 MiB for a bare context on the RTX 4070).
+  context and the kernels' code (154 MiB for a bare context on the RTX 4070). What a Vulkan device
+  is counted by is [below](#the-cap-on-vulkan).
 - The room under a cap is the free memory, and no more than the cap less what the process holds
   there now, so a second model sees what the first took.
-- A cap replaces the reserve on its device. Without NVML a cap is refused.
-- Refused at start: 0; a device the driver does not report or `--devices` leaves out; a device
-  named twice; a size above what NVML says the card has (12 282 MiB for the RTX 4070, the driver's
-  own 326 MiB included).
+- A cap replaces the reserve on its device. Without NVML a cap on a CUDA device is refused.
+- Refused at start: 0; a device no driver reports or no model uses; a device named twice; a size
+  above what NVML says the card has (12 282 MiB for the RTX 4070, the driver's own 326 MiB
+  included).
+- It is held against the devices the models may use (`load/vram.rs`, `VramCap::check`), found as a
+  load finds them: without `--devices` not the integrated GPU beside a card, nor the second driver
+  of a card. With models on both backends a numbered device has to be used on one of them, and its
+  size has to fit it on each that uses it.
+
+### The cap on Vulkan
+
+The planning is the same: `ares_gpu::Device::room` of a Vulkan device is
+`ares_cuda::vram::room_under` too, with the limits of Vulkan devices kept apart by the loader's
+numbers (`ares_gpu::set_vulkan_vram_limit`). What differs is who says what the process holds
+(`ares_gpu::own_vram`, `crates/gpu/src/vulkan/vram.rs`): the largest of the counts there are.
+
+| Count | Where | What it covers |
+| --- | --- | --- |
+| NVML's memory of the process | NVIDIA cards with `libnvidia-ml.so.1` | everything, the number `nvidia-smi` shows: Vulkan devices are in its list of graphics processes |
+| The kernel's count of the process's buffers in video memory (DRM fdinfo, `drm-total-vram`) | amdgpu, xe, i915 on Linux | every buffer object, the driver's own among them; not the kernel's page tables |
+| `VK_EXT_memory_budget`'s `heapUsage` | every desktop driver | "the current process estimated heap usage" by the specification, so what it covers is the driver's |
+| The engine's own allocations | a driver with none of the others | the buffers of the engine |
+
+What the drivers do with `heapUsage` (read in Mesa's source on 2026-12-24, measured on NVIDIA's):
+
+- **RADV** counts every buffer object its winsys makes for the process, its own (shader code,
+  command buffers) included (`radv_get_memory_budget_properties`, `alloc_tracker`).
+- **ANV** counts memory as an application allocates it (`anv_get_memory_budget`,
+  `vk_memory_budget_used`).
+- **NVIDIA's** leaves out the context and the kernels' code: after a load of the 27B
+  NVML counted 169 MiB more on the RTX 4070 and 195 MiB more on the RTX 3060 (4 to 9 MiB more
+  right after a device opened), 2026-12-24, NVIDIA 620.85.02.
+
+The largest count, since a count can miss the process (NVML in a container with process numbers of
+its own reports none of it) and none counts what the process does not hold. The load log says for
+each capped device whose count it goes by. Where only `heapUsage` is there, the cap covers what the
+driver says there and may be passed by the driver's own memory; the 256 MiB every plan leaves
+unreserved cover it on the cards here.
+
+A Vulkan device keeps no reserve for other programs, and no tier of experts there gives memory back
+to them (the watch and its elastic pieces are CUDA's).
 
 ### The reserve
 

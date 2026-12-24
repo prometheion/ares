@@ -219,7 +219,10 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
         }
         let mut part_options = asked.part_options(options)?;
         part_options.lora = lora.clone();
+        // The merges of a tensor split are not built on Vulkan.
+        let tensor_split = held.iter().all(|h| h.device.cuda().is_some());
         let plan = Planning {
+            tensor_split,
             estimate: Estimate::<A>::for_options(&gguf, &part_options).map_err(model_error)?,
             part: &part_options,
             parallel,
@@ -236,17 +239,6 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
 
         // Which devices, and how the model is spread over them.
         let (split, why_split) = plan.split(options, &facts(&held), self.ordinals)?;
-        if held.iter().any(|h| h.device.cuda().is_none()) {
-            // The merges of a tensor split and the hand-over of a layer split are not built on
-            // Vulkan (its mesh has no slots, and the model's parts are tested on one device).
-            if split != SplitKind::Single {
-                return Err(refuse(format!(
-                    "a split over several devices is not built on Vulkan yet; name one device \
-                     with --devices ({})",
-                    super::devices::ordinals(&held)
-                )));
-            }
-        }
         if split == SplitKind::Single {
             if options.shares.is_some() {
                 return Err(refuse(
@@ -268,10 +260,11 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
             }
         }
         if options.attention != AttentionShares::ByContext && split != SplitKind::Tensor {
-            return Err(refuse(
+            return Err(refuse(format!(
                 "shares of the attention heads are for a tensor split, where every device holds \
-                 heads of every attention block",
-            ));
+                 heads of every attention block{}",
+                if tensor_split { "" } else { ", which is not built on Vulkan" }
+            )));
         }
         let known = facts(&held);
         let (spread, why_shares) = plan.spread(options, &config, site, &known, split)?;
@@ -279,8 +272,8 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
         let placement = plan.estimate.place(&spread, &part_options).map_err(model_error)?;
         if asked.vocabulary.is_some() && placement.draft.is_none() {
             return Err(refuse(
-                "a draft vocabulary is for the model's MTP block, which is not built for a layer \
-                 split",
+                "a draft vocabulary is for the model's drafter, and with windows of one row \
+                 (--window) nothing drafts",
             ));
         }
         let footprint = plan.footprint_of(&placement, &known);
@@ -552,19 +545,12 @@ impl Asked {
                 "this model file has no MTP block (multi-token prediction); a file of one is \
                  named by its path",
             )?;
-        // A DFlash drafter from a file: it reads taps of the model's layers on
-        // the device that embeds and holds the first rows of the head, which a
-        // layer split does not give.
+        // A DFlash drafter from a file: it reads taps of the model's layers on the device
+        // that holds the first rows of the head.
         let dflash = files.dflash;
         if let Some(file) = &dflash {
             if let Some(why) = kind.no_dflash {
                 return Err(refuse(format!("--drafters: {why} ({})", kind.name)));
-            }
-            if options.split == Some(SplitKind::Layer) {
-                return Err(refuse(
-                    "--drafters: the DFlash drafter is not built for a layer split; use a single \
-                     device or a tensor split",
-                ));
             }
             file.config
                 .fits(config.n_embd, config.n_layer(), config.n_vocab)
@@ -674,6 +660,9 @@ impl Asked {
 /// device is chosen for (the one asked for, else
 /// [`SINGLE_DEVICE_MIN_CONTEXT`] or the model's own if that is less).
 struct Planning<'a, A: DenseArchitecture> {
+    /// Whether the devices' backend has the merges of a tensor split (CUDA). Without them
+    /// several devices split by layers.
+    tensor_split: bool,
     estimate: Estimate<'a, A>,
     part: &'a Options,
     parallel: u32,
@@ -780,7 +769,8 @@ impl<A: DenseArchitecture> Planning<'_, A> {
     /// The split, as asked, or one device if one holds the model with a
     /// useful context, else a tensor split, or a split by layers for an
     /// architecture that does not take a tensor split by default
-    /// (`DenseArchitecture::TENSOR_SPLIT_BY_DEFAULT`); with why, for the log.
+    /// (`DenseArchitecture::TENSOR_SPLIT_BY_DEFAULT`) and on devices without
+    /// one ([`Planning::tensor_split`]); with why, for the log.
     fn split(
         &self,
         options: &LoadOptions,
@@ -796,6 +786,12 @@ impl<A: DenseArchitecture> Planning<'_, A> {
                      choose tensor or layer",
                 ));
             }
+            Some(SplitKind::Tensor) if !self.tensor_split => {
+                return Err(refuse(
+                    "--split tensor: a dense model's tensor split is not built on Vulkan; \
+                     --split layer gives each device a range of layers",
+                ));
+            }
             Some(kind @ (SplitKind::Tensor | SplitKind::Layer)) if devices.len() < 2 => {
                 return Err(refuse(format!(
                     "--split {} needs at least two devices and there is one",
@@ -804,7 +800,7 @@ impl<A: DenseArchitecture> Planning<'_, A> {
             }
             Some(kind) => kind,
             None if devices.len() == 1 => SplitKind::Single,
-            None => match (self.alone(devices)?, A::TENSOR_SPLIT_BY_DEFAULT) {
+            None => match (self.alone(devices)?, self.tensor_split && A::TENSOR_SPLIT_BY_DEFAULT) {
                 (Some(_), _) => SplitKind::Single,
                 (None, true) => SplitKind::Tensor,
                 (None, false) => SplitKind::Layer,
@@ -1396,6 +1392,7 @@ pub(super) fn outlook<A: DenseArchitecture>(
     gguf: &Gguf,
     options: &LoadOptions,
     devices: &[DeviceFacts],
+    backend: plan::Backend,
     kind: &Kind,
 ) -> Result<Outlook, LoadError> {
     let config = planned::<A>(gguf)?;
@@ -1413,6 +1410,7 @@ pub(super) fn outlook<A: DenseArchitecture>(
     let part = asked.part_options(&options)?;
     let parallel = asked.parallel;
     let plan = Planning {
+        tensor_split: backend == plan::Backend::Cuda,
         estimate: Estimate::<A>::for_options(gguf, &part).map_err(model_error)?,
         part: &part,
         parallel,
@@ -1857,7 +1855,9 @@ mod tests {
         assert!(dense.shape.n_ctx > limit, "the made-up model's context passes the limit");
         assert!(streams_note(&shape).contains(&format!("dense limit of {limit} cells")));
         let options = LoadOptions::new("dense.gguf");
-        let found = super::super::outlook::dense(&gguf, &options, &[device(None)]).unwrap();
+        let found =
+            super::super::outlook::dense(&gguf, &options, &[device(None)], plan::Backend::Cuda)
+                .unwrap();
         assert!(found.context as usize > limit, "{} within {limit}", found.context);
         assert!(found.needs > 0);
         let mixture = Synthetic::small(3);
@@ -1880,7 +1880,7 @@ mod tests {
         let gguf = Gguf::open(&path).unwrap();
         let options = LoadOptions { parallel: Some(64), ..LoadOptions::new("dense.gguf") };
         let outlook = |devices: &[DeviceFacts], options: &LoadOptions| {
-            super::super::outlook::dense(&gguf, options, devices).unwrap()
+            super::super::outlook::dense(&gguf, options, devices, plan::Backend::Cuda).unwrap()
         };
         let big = DeviceFacts { room: 64 << 30, ..device(None) };
         let alone = outlook(std::slice::from_ref(&big), &options);
@@ -1904,6 +1904,40 @@ mod tests {
         // weights' 256, so no context is found for it (the GPU tests cut T1 and T2).
         super::super::outlook::check(&gguf, &tensor, false).unwrap();
         assert_eq!(outlook(&two, &tensor).split, SplitKind::Tensor);
+    }
+
+    /// On Vulkan, whose devices share no layer, a dense model that takes a tensor split by default
+    /// on CUDA is split by layers where no device holds it alone, and a tensor split is refused by
+    /// name. The plan's numbers are the split's: each device takes its layers and no more.
+    #[test]
+    fn on_vulkan_a_dense_model_no_single_device_holds_is_split_by_layers() {
+        use ares_model::qwen35::synthetic::{Shape as Made, Synthetic};
+        let path = std::env::temp_dir()
+            .join(format!("ares-server-dense-vulkan-{}.gguf", std::process::id()));
+        std::fs::write(&path, Synthetic::new(Made::served()).bytes()).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let options = LoadOptions { parallel: Some(64), ..LoadOptions::new("dense.gguf") };
+        let outlook = |devices: &[DeviceFacts], options: &LoadOptions, backend| {
+            super::super::outlook::dense(&gguf, options, devices, backend)
+        };
+        let big = DeviceFacts { room: 64 << 30, ..device(None) };
+        let one = std::slice::from_ref(&big);
+        let alone = outlook(one, &options, plan::Backend::Vulkan).unwrap();
+        assert_eq!(alone.split, SplitKind::Single);
+        let room = VRAM_HEADROOM + alone.needs * 90 / 100;
+        let two = [
+            DeviceFacts { room, ..device(None) },
+            DeviceFacts { ordinal: 1, room, ..device(None) },
+        ];
+        let on = |backend| outlook(&two, &options, backend).unwrap();
+        assert_eq!(on(plan::Backend::Cuda).split, SplitKind::Tensor);
+        let found = on(plan::Backend::Vulkan);
+        assert_eq!((found.split, found.devices.as_slice()), (SplitKind::Layer, &[0, 1][..]));
+        assert!(found.context > 0, "no context split by layers: {found:?}");
+        let tensor = LoadOptions { split: Some(SplitKind::Tensor), ..options.clone() };
+        let refused = outlook(&two, &tensor, plan::Backend::Vulkan).unwrap_err().to_string();
+        assert!(refused.contains("tensor split is not built on Vulkan"), "{refused}");
+        assert!(refused.contains("--split layer"), "{refused}");
     }
 
     /// Q9: a dense Qwen4 (an attention with an indexer) keeps the K and V of all pages but the
@@ -1931,6 +1965,7 @@ mod tests {
         // the device, the host stages the table's rows: the table lies in page-locked RAM.
         let part = Options { mtp: false, ..asked.unwrap().part_options(&options).unwrap() };
         let plan = Planning {
+            tensor_split: true,
             estimate: Estimate::<Architecture>::for_options(&gguf, &part).unwrap(),
             part: &part,
             parallel: 1,
@@ -2059,6 +2094,7 @@ mod tests {
         let asked = Asked::read::<Architecture>(&gguf, &config, &options, false, &MUSEGLIMMER);
         let part = asked.unwrap().part_options(&options).unwrap();
         let planning = |tower| Planning {
+            tensor_split: true,
             estimate: Estimate::<Architecture>::for_options(&gguf, &part).unwrap(),
             part: &part,
             parallel: 1,

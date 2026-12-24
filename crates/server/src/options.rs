@@ -558,7 +558,8 @@ pub const OPTIONS: &[Opt] = &[
         "--vram",
         "<SIZE>",
         "The most VRAM the engine may hold on a device, all loaded models together and \
-         everything the driver counts for it there (its context and the kernels' code too): \
+         everything the driver counts for it there (its context and the kernels' code too; on \
+         Vulkan devices what the kernel and the driver count for the process): \
          one size for every device it uses (10G), or a size for each device by the driver's \
          number (0:10G,1:11G; a device not named has no cap). Every plan keeps under it: \
          weights, K and V, the expert slots of a mixture of experts, step buffers, drafters and \

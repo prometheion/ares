@@ -31,6 +31,9 @@ the release's notes.
 - The JSON log has a load's context, formats, RAM, estimate and a mixture's devices as fields (#466)
 - YaRN for a request longer than the model was trained for, where `--max-request-context` allows one (#475)
 - The DFlash2 drafter on Vulkan, beside the model or on a card of its own (#489)
+- Dense models split by layers over several Vulkan cards, also of two vendors (#532)
+- The DFlash2 drafter and the MTP block of a dense model under `--split layer`, on CUDA and Vulkan (#532)
+- `--vram` caps Vulkan devices too (#532)
 - Without `--drafters` the first load measures the MTP block, DFlash2, both and none and keeps the fastest; Muse Glimmer drafts with DFlash2 by default (#519)
 
 ### Performance
@@ -48,6 +51,7 @@ the release's notes.
 
 ### Bug fixes
 
+- `--split layer` of a small model with a large output head, such as Qwen3.5-0.8B, is no longer refused or failing at the first request: every card holds a layer (#532)
 - `ares setup` says that Muse Glimmer is a dense model, not a mixture of experts (#485)
 - With `--mmproj-weights vram` a dense model that no device holds beside its image tower is split, not refused (#485)
 - `--drafters dflash` finds Muse Glimmer's drafter for a file of any of its quants, not only UD-Q4_K_XL (#495)

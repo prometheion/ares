@@ -63,7 +63,8 @@ use ares_runtime::{DropWatch, Runtime};
 
 pub use devices::list_devices;
 pub(crate) use devices::{
-    DeviceFacts, Held, bandwidth, cuda_rates, default_backend, usable_cuda, usable_vulkan,
+    DeviceFacts, Held, bandwidth, cuda_rates, default_backend, fixed_order, usable_cuda,
+    usable_vulkan,
 };
 pub(crate) use drafters::LIMIT as DRAFTERS_LIMIT;
 pub(crate) use drafters::chosen_since as drafters_chosen;
@@ -72,8 +73,8 @@ pub(crate) use drafters::downloading as drafters_downloading;
 pub(crate) use fetch::hub_server;
 pub(crate) use files::chat_options;
 pub use ram::{follow, machine};
-pub(crate) use vram::room_before;
 pub use vram::set_vram_cap;
+pub(crate) use vram::{room_before, vulkan_room_before};
 
 use crate::models::{LoadFailure, Loader, Site, Unit};
 use crate::plan::LoadOptions;
@@ -638,12 +639,14 @@ pub(crate) mod outlook {
         gguf: &Gguf,
         options: &LoadOptions,
         devices: &[DeviceFacts],
+        backend: crate::plan::Backend,
     ) -> Result<Dense, LoadError> {
         if gguf.architecture() == Some(ares_model::muse_glimmer::config::ARCHITECTURE) {
             return dense::outlook::<ares_model::muse_glimmer::Architecture>(
                 gguf,
                 options,
                 devices,
+                backend,
                 &dense::MUSEGLIMMER,
             );
         }
@@ -652,12 +655,14 @@ pub(crate) mod outlook {
                 gguf,
                 options,
                 devices,
+                backend,
                 &dense::QWEN4_DENSE,
             ),
             false => dense::outlook::<ares_model::qwen35::Architecture>(
                 gguf,
                 options,
                 devices,
+                backend,
                 &dense::QWEN35,
             ),
         }

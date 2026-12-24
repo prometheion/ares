@@ -323,13 +323,14 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
     // A model the table knows drafts with its MTP block by default where the table says so, by
     // name or by a file of its family; a file the table does not know drafts with the block it
     // carries. An older block is left out unless `--drafters` names it. The official DFlash
-    // drafter drafts by default too, where the table has one, but under a layer split, for which
-    // it is not built. Which of them do is measured where there is a choice ([`survey`]).
+    // drafter drafts by default too, where the table has one, but for a mixture under a layer
+    // split, for which it is not built. Which of them do is measured where there is a choice
+    // ([`survey`]).
     let block = Full::mtp(gguf).is_some();
     let named = named_of(options, gguf);
     let wants_block = named.map_or(block, |named| named.mtp_by_default);
-    let wants_dflash =
-        named.is_some_and(|n| n.dflash.is_some()) && options.split != Some(SplitKind::Layer);
+    let wants_dflash = named.is_some_and(|n| n.dflash.is_some())
+        && !(mixture(gguf) && options.split == Some(SplitKind::Layer));
     let list = match &options.drafters {
         Some(list) => list.clone(),
         None => {
@@ -399,29 +400,12 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
     if of(Kind::Mtp) > 1 || of(Kind::Dflash) > 1 {
         return Err(refuse("--drafters: one MTP block and one DFlash drafter at most"));
     }
-    // A layer split has no place for the 27B's block: nothing is fetched or chosen for it, and what is
-    // there is left to the load, which says so.
-    let dense = gguf.architecture() == Some(ares_model::qwen35::config::ARCHITECTURE);
-    let placeless = dense && options.split == Some(SplitKind::Layer);
     let (mut found, mut others) = (Vec::new(), Vec::new());
     for (drafter, kind) in list.into_iter().zip(kinds) {
         let Some(kind) = kind else {
             others.push(drafter);
             continue;
         };
-        if placeless && kind == Kind::Mtp {
-            match drafter {
-                Drafter::Mtp if !block && options.drafters.is_some() => {
-                    return Err(refuse(
-                        "--drafters mtp: this model file carries no MTP block, and none is fetched for \
-                         a layer split, for which it is not built; use a single device or a tensor split",
-                    ));
-                }
-                Drafter::Mtp if !block => {}
-                drafter => others.push(drafter),
-            }
-            continue;
-        }
         let origin = match drafter {
             Drafter::Mtp if block => Origin::InModel,
             Drafter::Mtp | Drafter::Dflash => official(kind)?,
@@ -437,14 +421,6 @@ fn wanted(options: &LoadOptions, gguf: &Gguf) -> Result<(Vec<Wanted>, Vec<Drafte
 pub(super) fn check(gguf: &Gguf, options: &LoadOptions) -> Result<(), LoadError> {
     let (found, others) = wanted(options, gguf)?;
     let official = |wanted: &&Wanted| matches!(wanted.origin, Origin::Official(_));
-    if found.iter().filter(official).any(|wanted| wanted.kind == Kind::Dflash)
-        && options.split == Some(SplitKind::Layer)
-    {
-        return Err(refuse(
-            "--drafters dflash: the DFlash drafter is not built for a layer split; use a single \
-             device or a tensor split",
-        ));
-    }
     let there = found.iter().filter_map(Wanted::as_it_is).chain(others).collect();
     let promised = found.iter().any(|wanted| official(&wanted));
     // The load's check below reads only the drafters that are there, and lets a promised one
@@ -1464,7 +1440,7 @@ struct Plan {
     /// What is left out of the load before it begins, and why.
     left_out: Vec<LeftOut>,
     /// Nothing is chosen: the drafters (`others`) are left to the load as the options name them
-    /// (the 27B's block under a layer split, a file of no kind known here), which loads once and
+    /// (a file of no kind known here), which loads once and
     /// refuses what it refuses.
     as_is: bool,
 }

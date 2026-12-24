@@ -67,7 +67,7 @@ The log says which backend and why.
 
 | Model | On Vulkan |
 | --- | --- |
-| The 27B and the smaller `qwen35` models | one device; images with `--mmproj` (the tower runs on that device) |
+| The 27B, the smaller `qwen35` models and Muse Glimmer | one device, or a range of layers on each of several (below); images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
 | Flash-Next and Qwen4 35B-A3B | one device, or a range of layers on each of several; experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
 
 **Intel and integrated GPUs are not supported yet.** Ares does not refuse them, and a model may
@@ -80,6 +80,16 @@ planned for 0.2.0 ([#256](https://github.com/prometheion/ares/issues/256),
 an integrated GPU next to it (the one in most desktop processors), with a log line. A device that
 cannot run the model is skipped and logged as on CUDA: below Vulkan 1.2, or without what the
 weight kernels need (the integer dot product, 8- and 16-bit storage, subgroups of 32 or 64).
+
+**Several cards** split a model by layers: each card holds a range of them, and the rows of a step
+go from card to card. The cards may be of two vendors. A dense model takes the first card that holds
+it with its context, and all cards where none does; `--split layer` asks for the split,
+`--shares` names each card's share. A tensor split is refused on Vulkan. The log's line
+`link 0 -> 1` says how the rows cross: two NVIDIA cards read the same host memory; for an AMD card
+beside any other, or cards of two vendors, the host copies the rows between them (as fast on the
+two cards here, forced there, within what two loads differ by). Only two NVIDIA cards have run it.
+A mixture's experts in RAM must be memory every card reads, so on AMD's drivers a mixture runs on
+one card ([below](#vram)).
 
 **Prompts** run on the device's cooperative matrices where it has them
 (`VK_KHR_cooperative_matrix`). Elsewhere they run on tiles in shared memory, which needs f16
@@ -214,15 +224,34 @@ engine leaves there. The start log says for every device what a plan may take an
 
 | What is left | When | How much |
 | --- | --- | --- |
-| A cap | `--vram 10G`, or `--vram 0:10G,1:11G` for each device | The engine holds no more than this on the device, everything the driver counts for it there (what `nvidia-smi` shows for the process). |
+| A cap | `--vram 10G`, or `--vram 0:10G,1:11G` for each device | The engine holds no more than this on the device, everything the driver counts for it there (what `nvidia-smi` shows for the process; on Vulkan, [who counts](#a-cap-on-vulkan)). |
 | A reserve for a display | The device drives a display: NVML says a display is active on it, or Linux's DRM lists a connected display of the card | A sixteenth of the device's memory, or 32 frames of its displays (4 bytes a pixel of their preferred modes), whichever is more: about 750 MiB on a 12 GiB card with a 1080p display, about 1 GiB on an 8 GiB card with a 4K display. |
 | A reserve for other programs | Other processes hold memory on the device when a model loads | As much as they hold, at most a sixteenth of the device. |
 
 - Without a cap, on a device that drives no display and that nothing else uses, only 256 MiB for
   the driver is held back, beside the engine's own buffers.
 - A cap replaces the reserve on its device: what is left is the operator's choice.
-- Without NVML (`libnvidia-ml.so.1`, which comes with the driver) a cap is refused, and only DRM
-  tells of a display.
+- Without NVML (`libnvidia-ml.so.1`, which comes with the driver) a cap on a CUDA device is
+  refused, and only DRM tells of a display.
+- A Vulkan device keeps no reserve: use a cap to leave room for other programs.
+
+### A cap on Vulkan
+
+Vulkan has no count of a process that means the same on every driver. The engine takes the largest
+of those there are, and the log's line of the device says whose it goes by:
+
+| Card | Counted by | Covers |
+| --- | --- | --- |
+| NVIDIA, with `libnvidia-ml.so.1` | NVML | everything, as on CUDA: what `nvidia-smi` shows |
+| AMD on Linux | the kernel (`amdgpu`), and the driver's own count | every buffer of the process, the driver's own included; not the kernel's small tables. `amdgpu_top` shows the process's VRAM |
+| Intel on Linux | the kernel (`xe`, `i915`), and the driver's count | the buffers of the process |
+| any other, or a container that hides the process from those | the driver's count (`VK_EXT_memory_budget`) | what the driver says it allocated for the process; its own memory may come on top (170 to 195 MiB on the NVIDIA cards here) |
+
+The plan leaves 256 MiB of the cap for what the driver takes after the plan was made. On the RTX
+4070 and the RTX 3060 no measured load went past its cap by `nvidia-smi`, from the load to the last
+reply ([the measurements](../dev/experiments/vulkan-cards.md#the-cap---vram)). Among them were the
+27B's first load, which compares its drafters, the 27B with its image tower, two models under one
+cap, and Qwen4 35B-A3B. The closest came within 216 MiB of its cap. AMD and Intel cards have not run it.
 
 <details><summary>Where the memory went on Vulkan</summary>
 

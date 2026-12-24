@@ -1054,7 +1054,8 @@ impl Lane {
     ///
     /// `sender` must be a stream of the lane's sending device and `src` must
     /// address `n` f32 values on it, alive until the enqueued work has run.
-    /// All calls on one lane must come from one thread at a time.
+    /// All calls on one lane must come from one thread at a time, but for a [`Lane::receive`],
+    /// which may run beside the sends of later parcels (it touches its own slot alone).
     pub unsafe fn send_f32(&self, sender: &Stream, src: DevicePtr, n: u32) -> Result<Parcel> {
         if n > self.max_values {
             return Err(Error::Invalid {

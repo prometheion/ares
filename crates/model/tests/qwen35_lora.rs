@@ -213,11 +213,13 @@ fn run_on<D: TestDevice>() {
         let tokens: Vec<u32> = (0..9).map(|i| (i * 7 + 3) as u32 % c.n_vocab as u32).collect();
         let reference = naive(&expected_synth, &tokens);
 
-        let two = D::SPLITS && D::count() >= 2;
+        let two = D::count() >= 2;
         let mut placements: Vec<(&str, Spread, Vec<u32>)> =
             vec![("single", Spread::Single, vec![0])];
-        if two {
+        if two && D::TENSOR_SPLIT {
             placements.push(("tensor", Spread::Tensor(vec![0.5, 0.5]), vec![0, 1]));
+        }
+        if two {
             placements.push(("layer", Spread::Layer(vec![0.5, 0.5]), vec![0, 1]));
         }
         for layouts in [Layouts::File, Layouts::Device] {

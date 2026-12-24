@@ -144,25 +144,27 @@ fn cuda(options: &LoadOptions) -> Result<Vec<DeviceFacts>, LoadError> {
     Ok(used.iter().enumerate().map(of).collect())
 }
 
-/// The largest of the Vulkan devices a load would use: the engine runs on one.
+/// The Vulkan devices a load would use, in the loader's order. What each has free and how fast
+/// it is are known only once it is open.
 fn vulkan(options: &LoadOptions) -> Result<Vec<DeviceFacts>, LoadError> {
     let used = crate::load::usable_vulkan(options)?;
-    let largest = used
-        .into_iter()
-        .max_by_key(|info| info.total_memory)
-        .ok_or_else(|| refuse("the Vulkan loader reports no device a load would use"))?;
-    Ok(vec![DeviceFacts {
-        ordinal: largest.ordinal,
-        room: largest.total_memory.saturating_sub(CONTEXT),
+    if used.is_empty() {
+        return Err(refuse("the Vulkan loader reports no device a load would use"));
+    }
+    let of = |info: &ares_vulkan::DeviceInfo| DeviceFacts {
+        ordinal: info.ordinal,
+        room: crate::load::vulkan_room_before(info.ordinal, info.total_memory)
+            .saturating_sub(CONTEXT),
         multiprocessors: UNKNOWN_MULTIPROCESSORS,
         bandwidth: 0.0,
         rate_measured: false,
-        total: largest.total_memory,
+        total: info.total_memory,
         others: None,
         // Not opened, so not known: a recommendation's context may be longer than a load's
         // on a device with a small largest buffer (#257).
         largest_buffer: u64::MAX,
-    }])
+    };
+    Ok(used.iter().map(of).collect())
 }
 
 /// What one quant would mean on the machine.
@@ -250,14 +252,39 @@ fn view_of(
     if crate::load::is_dense(&hollow(false)?).map_err(said)? {
         // With the block of a fetched drafter where the file has none.
         let gguf = hollow(block)?;
-        let outlook = |devices: &[DeviceFacts]| outlook::dense(&gguf, options, devices);
+        let outlook =
+            |devices: &[DeviceFacts]| outlook::dense(&gguf, options, devices, machine.backend);
         if dflash > 0 {
-            // The DFlash drafter lies on one device, the first of a split.
-            let mut devices = machine.devices.clone();
-            if let Some(first) = devices.first_mut() {
-                first.room = first.room.saturating_sub(dflash);
-            }
-            let found = outlook(&devices).map_err(said)?;
+            // The DFlash drafter lies on one device: the first of a tensor split, the last of a
+            // split by layers, the one that holds the model alone.
+            let beside = |holds: &dyn Fn(usize) -> bool| {
+                let mut devices = machine.devices.clone();
+                for (_, device) in devices.iter_mut().enumerate().filter(|(i, _)| holds(*i)) {
+                    device.room = device.room.saturating_sub(dflash);
+                }
+                outlook(&devices)
+            };
+            let by_layers =
+                machine.backend == Backend::Vulkan || options.split == Some(SplitKind::Layer);
+            let count = machine.devices.len();
+            // The last by the order of the load, which is the one named or that of the copy
+            // rates it measures. Those are not known here: then it is the device that leaves the
+            // least context, so that no more is said than the load reaches.
+            let lasts = match crate::load::fixed_order(options) {
+                Some(_) => count.saturating_sub(1)..count,
+                None => 0..count,
+            };
+            let found = match by_layers {
+                false => beside(&|i| i == 0),
+                true => match beside(&|_| true) {
+                    Ok(alone) if alone.split == SplitKind::Single => Ok(alone),
+                    all => lasts
+                        .map(|last| beside(&|i| i == last))
+                        .min_by_key(|found| found.as_ref().map_or(0, |found| found.context))
+                        .unwrap_or(all),
+                },
+            };
+            let found = found.map_err(said)?;
             // By default it drafts where it leaves a useful context, as a load decides.
             if options.drafters.is_some() || found.context >= USEFUL_CONTEXT {
                 let mut view = dense_view(named, quant, &found);
@@ -275,14 +302,15 @@ fn view_of(
             if block { block_on_device(named, quant) + outlook::drafter_rows(&gguf) } else { 0 };
         // The context follows the RAM: the plan is made with the RAM the engine would have.
         let options = LoadOptions { ram: Some(engine_ram(options, machine)), ..options.clone() };
-        let found = outlook::experts(
-            &gguf,
-            &options,
-            &machine.devices,
-            machine.peers,
-            drafter,
-            machine.backend,
-        );
+        // Vulkan devices that take no host pages (AMD's drivers) share no RAM tier, which only an
+        // open device says: a mixture is recommended there by the largest alone.
+        let largest = machine.devices.iter().max_by_key(|device| device.total);
+        let devices = match (machine.backend, largest) {
+            (Backend::Vulkan, Some(largest)) => std::slice::from_ref(largest),
+            _ => &machine.devices,
+        };
+        let found =
+            outlook::experts(&gguf, &options, devices, machine.peers, drafter, machine.backend);
         Ok(match found {
             Ok(found) => expert_view(quant, &found, &options, machine),
             Err(LoadError::NoRoom(why)) => without(quant, None, format!("does not fit: {why}")),
@@ -770,6 +798,29 @@ mod tests {
         let quant = quant.expect("a quant the drafter leaves no useful context");
         let by_default = of(MUSE, &one);
         assert_eq!(view(&by_default, quant), view(&of_with(MUSE, &one, &none), quant));
+    }
+
+    /// Under a split by layers the drafter lies on the last device of the load's order. Where
+    /// `--devices` gives the order it is known; where the load measures it, the outlook says the
+    /// context of the worse place, in whichever order the driver lists the cards.
+    #[test]
+    fn a_dflash_drafter_on_a_device_not_known_yet_is_counted_at_the_worst() {
+        const MUSE: &str = "muse-glimmer";
+        let drafts = LoadOptions { drafters: Some(vec![Drafter::Dflash]), ..options() };
+        let named = LoadOptions { devices: Some(vec![0, 1]), ..drafts.clone() };
+        let context = |devices: Vec<DeviceFacts>, options: &LoadOptions| {
+            let vulkan = Machine { backend: Backend::Vulkan, ..machine(devices, false, 31) };
+            view(&of_with(MUSE, &vulkan, options), "UD-Q4_K_XL").context.unwrap()
+        };
+        let small = |ordinal| card(ordinal, 9.0, 36, 192, 7_501, 10);
+        let large = |ordinal| card(ordinal, 15.3, 36, 192, 7_501, 16);
+        let small_first = || vec![small(0), large(1)];
+        let small_last = || vec![large(0), small(1)];
+        let on_large = context(small_first(), &named);
+        let on_small = context(small_last(), &named);
+        assert!(on_small < on_large, "{on_small} {on_large}");
+        assert!(context(small_first(), &drafts) < on_large);
+        assert_eq!(context(small_last(), &drafts), on_small);
     }
 
     #[test]

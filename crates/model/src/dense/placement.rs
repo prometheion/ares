@@ -105,7 +105,7 @@ pub struct Placement {
 /// The place of the MTP block, with which the model drafts its own next
 /// tokens, and of the head view every drafter reads.
 ///
-/// The whole block is on one device, the one with the first rows of the
+/// The whole block, like a DFlash drafter, is on one device, the one with the first rows of the
 /// output head: the device that embeds alone or under a tensor split, the
 /// last one under a layer split. A chain must not cross to another device
 /// between its links: each reads the row of the embedding table of the token
@@ -167,6 +167,28 @@ fn check_shares(shares: &[f64]) -> Result<Vec<f64>, PlacementError> {
             running
         })
         .collect())
+}
+
+/// The device of each of the blocks of `blocks` bytes, in ranges: as near to the devices'
+/// `cumulative` shares of `total` bytes as whole blocks come, and at least one block a device (at
+/// most as many devices as blocks).
+fn blocks_of(blocks: &[u64], cumulative: &[f64], total: f64) -> Vec<usize> {
+    let n = cumulative.len();
+    let (mut device, mut held, mut used) = (0, 0, 0.0);
+    let mut of = Vec::with_capacity(blocks.len());
+    for (layer, bytes) in blocks.iter().enumerate() {
+        // A block goes to the next device when more than half of it lies past this device's
+        // share, or when the devices after this one need every block that is left.
+        let past = used + *bytes as f64 / 2.0 > cumulative[device] * total;
+        let needed = blocks.len() - layer < n - device;
+        if device + 1 < n && held > 0 && (past || needed) {
+            (device, held) = (device + 1, 0);
+        }
+        of.push(device);
+        held += 1;
+        used += *bytes as f64;
+    }
+    of
 }
 
 pub(super) fn matrix_bytes(m: &Matrix<'_>) -> u64 {
@@ -419,7 +441,9 @@ impl Placement {
 
     /// A layer split: device `i` holds a range of whole blocks with about
     /// `shares[i]` of the weights' bytes, the head counted for the last
-    /// device (the embedding table lies in host memory).
+    /// device (the embedding table lies in host memory). Every device holds a
+    /// block at least, however small its share is or however much of the
+    /// weights the head is (two fifths of Qwen3.5-0.8B's).
     pub fn layer(c: &Shape, w: &Tensors<'_>, shares: &[f64]) -> Result<Self, PlacementError> {
         let cumulative = check_shares(shares)?;
         let n = shares.len();
@@ -438,21 +462,14 @@ impl Placement {
                 head: if i + 1 == n { 0..c.n_vocab as u32 } else { 0..0 },
             })
             .collect();
-        let mut device = 0;
-        let mut used = 0.0;
-        for (layer, bytes) in blocks.iter().enumerate() {
-            // A block goes to the next device when more than half of it lies
-            // past this device's share.
-            while device + 1 < n && used + *bytes as f64 / 2.0 > cumulative[device] * total {
-                device += 1;
-            }
-            devices[device].blocks[layer] = full[layer].clone();
-            used += *bytes as f64;
-        }
-        if devices.iter().any(|d| d.blocks.iter().all(Option::is_none)) {
+        if n > c.n_layer() {
             return Err(PlacementError(format!(
-                "the shares {shares:?} leave a device without a block"
+                "{n} devices for the {} blocks of the model leave a device without a block",
+                c.n_layer()
             )));
+        }
+        for (layer, device) in blocks_of(&blocks, &cumulative, total).into_iter().enumerate() {
+            devices[device].blocks[layer] = full[layer].clone();
         }
         Ok(Self { split: Split::Layer, devices, draft: None })
     }
@@ -486,6 +503,20 @@ impl Placement {
         let (head_order, head_rows) = (view.order, view.rows);
         self.draft = Some(DraftPlan { device, head_order, head_rows, mtp });
         Ok(self)
+    }
+
+    /// Of the taps of a DFlash drafter, which reads the residual before the model's layers
+    /// `layers` (in their order), those each device before the drafter's gives under a layer
+    /// split: the numbers of the taps, per device. Empty where the drafter's device holds every
+    /// layer or a share of each.
+    pub fn taps_before(&self, layers: &[usize]) -> Vec<Vec<usize>> {
+        let Some(draft) = self.draft.as_ref().filter(|_| self.split == Split::Layer) else {
+            return Vec::new();
+        };
+        let holds = |d: &DevicePlan, layer: usize| d.blocks.get(layer).is_some_and(Option::is_some);
+        (self.devices[..draft.device].iter())
+            .map(|d| (0..layers.len()).filter(|tap| holds(d, layers[*tap])).collect())
+            .collect()
     }
 
     /// The draft plan when the next-token-prediction block drafts.
@@ -697,6 +728,53 @@ mod tests {
             held(&c, &placements[0])[0].1,
             held(&config_27b(), &Placement::tensor(&config_27b(), &[0.584, 0.416]).unwrap())[0].1
         );
+    }
+
+    #[test]
+    fn whole_blocks_follow_the_shares_and_every_device_holds_one() {
+        let of = |blocks: &[u64], shares: &[f64], head: u64| {
+            let total = (head + blocks.iter().sum::<u64>()) as f64;
+            blocks_of(blocks, &check_shares(shares).unwrap(), total)
+        };
+        assert_eq!(of(&[10; 6], &[0.5, 0.5], 0), [0, 0, 0, 1, 1, 1]);
+        assert_eq!(of(&[10; 6], &[2.0, 1.0], 0), [0, 0, 0, 0, 1, 1]);
+        // A head as large as two fifths of the weights fills the last device's share: it holds
+        // a block all the same (Qwen3.5-0.8B over two cards).
+        assert_eq!(of(&[10; 6], &[0.6, 0.4], 40), [0, 0, 0, 0, 0, 1]);
+        // So does a device with a small share in the middle or at the front.
+        assert_eq!(of(&[10; 6], &[0.5, 0.01, 0.49], 0), [0, 0, 0, 1, 2, 2]);
+        assert_eq!(of(&[10; 6], &[0.01, 0.99], 0), [0, 1, 1, 1, 1, 1]);
+        assert_eq!(of(&[10; 3], &[0.98, 0.01, 0.01], 0), [0, 1, 2]);
+    }
+
+    #[test]
+    fn under_a_layer_split_the_devices_before_the_drafter_give_the_taps_of_their_layers() {
+        let c = config_27b();
+        // Three devices of 24, 24 and 16 whole blocks, the head on the last.
+        let full = Placement::single(&c).devices.remove(0);
+        let bounds = [0, 24, 48, 64];
+        let devices = (0..3)
+            .map(|i| DevicePlan {
+                blocks: (full.blocks.iter().enumerate())
+                    .map(|(l, b)| b.clone().filter(|_| (bounds[i]..bounds[i + 1]).contains(&l)))
+                    .collect(),
+                embedding: i == 0,
+                head: if i == 2 { 0..c.n_vocab as u32 } else { 0..0 },
+            })
+            .collect();
+        let split = Placement { split: Split::Layer, devices, draft: None };
+        let layers = [2, 23, 24, 50, 61];
+        assert_eq!(split.taps_before(&layers), Vec::<Vec<usize>>::new(), "nothing drafts");
+        // The drafter is with the first rows of the head: on the last device.
+        let split = split.with_head_view(&c, None, false).unwrap();
+        assert_eq!(split.draft.as_ref().map(|d| d.device), Some(2));
+        assert_eq!(split.taps_before(&layers), vec![vec![0, 1], vec![2]]);
+        assert_eq!(split.taps_before(&[50, 61]), vec![Vec::<usize>::new(); 2]);
+        // On one device and under a tensor split the drafter reads its own device's residual.
+        let single = Placement::single(&c).with_head_view(&c, None, false).unwrap();
+        assert!(single.taps_before(&layers).is_empty());
+        let tensor = Placement::tensor(&c, &[0.5, 0.5]).unwrap();
+        assert!(tensor.with_head_view(&c, None, false).unwrap().taps_before(&layers).is_empty());
     }
 
     #[test]
