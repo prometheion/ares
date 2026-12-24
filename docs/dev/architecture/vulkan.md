@@ -387,7 +387,7 @@ buffer is refused by name before the driver is asked (#257).
   whose slots alone pass the limit gets the slots one buffer holds, and the log says so; where
   pools are cut the log names their buffers (`device N: the expert slots lie in K buffers`). The
   transit pool stays under the limit too. The default step's scratch is bound by it
-  (`step_rows`); on Vulkan the parts' own steps are eight rows. On RADV's 4 GiB a 35B with 10 GiB
+  (`step_rows`). On RADV's 4 GiB a 35B with 10 GiB
   of slots on a 16 GB card has several pools: at least one for each size of slot, more where a
   size's layers pass 4 GiB together.
 - A test switch, `ARES_TEST_VULKAN_MAX_BUFFER=<bytes>`, gives every device that largest buffer, so
@@ -719,7 +719,7 @@ over it ([pipelines.md](pipelines.md)); `Model::open_vulkan` builds a part on Vu
 | Two products in one launch (`matvec_two`) | separate launches (they overlap without a barrier) |
 | The tensor split (mesh slots and pushed sums) | the dense model takes one device; a mixture splits by layers; `--split tensor` refused by name |
 | The chunked delta rule of prompts | the row walk |
-| Many-row expert kernels, experts read in RAM | see below |
+| Experts read in RAM | see below |
 
 ### The DFlash drafter
 
@@ -771,7 +771,7 @@ CUDA's arguments and is held to the same references.
 | Experts in RAM | `experts` with `far`, `price_in_ram` | an expert read where it lies in page-locked RAM | missing: refused by name (#214) |
 | Choice of expert kernels | `choice`, `keep_choice`, `measure` | which speed form runs a shape | one form, so `measure` probes nothing |
 | Experts, decode | `ares_expert_gate_up_<type>`, `ares_expert_down_<type>` for 1, 2, 4, 8 rows | up to 8 rows through the slot table | has, the plain form of every type |
-| Experts, many rows (`ExpertRowKernels`) | `plan_rows`, `rows_gate_up`, `rows_down`, `rows_experts` | prompts and windows on tensor cores | missing |
+| Experts, many rows (`ExpertRowKernels`) | `plan_rows`, `rows_gate_up`, `rows_down`, `rows_experts` | prompts on tensor cores | has, every type, with and without cooperative matrices ([below](#the-many-row-expert-kernels)) |
 | Stream mixer (`Q4Kernels`) | `stream_norm`, `stream_write`, `stream_write_norm`, `squash`, `mix_quant`, `read_down`, `read_up` | the hyper-connections of every half block, the head's mixer, the MTP block's input | has; the fused read is not chosen (`reads_fused` false, below) |
 | Shared expert's gate | `gate_scale` | `out = y * sigmoid(s)` per row | has |
 | Indexer | `indexer_window`, `indexer_commit`, `block_scores`, `select`, `hand_over` | QSA's pooled keys, block scores, picks handed to the attention plan | has |
@@ -809,9 +809,15 @@ Numbers: [vulkan-mixture-kernels.md, "How a step hands the experts their misses"
 `mixture/` is generic over `B: MixtureGpu` (`mixture/backend.rs`), so its parts, flow, store and
 session run on Vulkan devices with the kernels above.
 
-- **Steps of up to eight rows** (`MixtureGpu::EXPERT_ROWS` false): a wider step would load
-  `ExpertRowKernels`, which Vulkan refuses. A prompt goes through the decode kernels eight rows at
-  a time; `--ubatch-size` or `--batch-size` above it is refused by name.
+- **Prompts** run as on CUDA: wide steps, steps on lent VRAM and passes layer by layer
+  ([flash-next-prompts.md](flash-next-prompts.md)) on the
+  [many-row expert kernels](#the-many-row-expert-kernels). A device that cannot run those
+  (`MixtureGpu::no_expert_rows`: no `shaderFloat16` or `shaderBufferInt64Atomics`, under 39 424
+  bytes of shared memory, or workgroups of fewer than 1024 invocations) reads a prompt through the
+  decode kernels eight rows a step, and the load's log says why;
+  `--ubatch-size` or `--batch-size` above eight is refused there by name.
+- **One queue** serves a device's streams: the misses a round waits for go up between the
+  kernels, not beside them as over CUDA's copy engine.
 - **Experts beyond VRAM** by a split at each layer's experts: the part enqueues a decode layer up
   to the launch of its routed experts (router, copies of its record and rows to the host, shared
   expert: `Part::enqueue_layer_held`) and submits it. The host serves the store until every miss
@@ -930,6 +936,42 @@ slots and host share. The plain data (`ExpertShape`, `RouteRecord`, `HostShare`,
   1.0e-7, the layer within 4.1 % rms of exact); a row's bits alone and in steps of 2 to 8; a group
   claimed and summed by the host before the launch, and a lost one (NaN in exactly its rows).
 
+### The many-row expert kernels
+
+`src/expert_rows.rs`, `shaders/expert_rows_*`: `ares_cuda::ExpertRowKernels`'s entry points and
+its plan byte for byte (`RowsPlan` reads both backends').
+
+- **The plan** (`expert_rows_plan.comp`): CUDA's stable counting sort. The rank of a pair among the
+  earlier ones of its block of 1024 with the same expert is counted in shared memory, so no subgroup
+  operation is needed and the order of invocations does not matter.
+- **The tile kernels** (`expert_rows_head.glsl`, `expert_rows_core.glsl`) decode with the dense tile
+  kernels' decoders (`mmd_<type>.glsl`), so every weight type has them. A workgroup takes an item of
+  the plan (an expert and up to 16, 32 or 64 of the pairs that picked it) and 64 weight rows: 32 of
+  gate and the same 32 of up, 16 and 16 by turns, so that one subgroup's matrices hold both of a
+  hidden value; or 64 rows of down.
+- **Two families**, as for the dense products, and the device takes the one its dense f16 products
+  take (the load's check of the matrices and its probe): cooperative matrices of 16 x 16 x 16 with
+  f16 inputs and f32 sums, in subgroups of 32; or tiles in shared memory with f32 sums, at any
+  width.
+- **Hidden values** are f16, each block of 16 of a pair divided by a power of two whose exponent (a
+  signed byte) lies behind the values: CUDA keeps an f32 per 64, in as many bytes. The down kernel
+  brings a pair's blocks to its largest exponent as it loads them, since a cooperative matrix takes
+  no factor per column. A block of zeros has the least exponent, so that it never sets the pair's.
+- **The sum into a row** is fixed point in 64-bit integers, in CUDA's units (`expert_rows_sum.glsl`,
+  `expert_rows_sum.comp`; [kernels.md](kernels.md)), added atomically: the same bits in any order.
+  It needs `shaderBufferInt64Atomics`, which NVIDIA's driver, RADV and ANV have on every GPU.
+- **The f16 activations** are this backend's dense rows; `Kernels::f16_activation_sections` tells
+  the pass where the rows of a micro-batch go in its chunk.
+- Not built: f16 sums on the tiles (`mm_th`'s form), an int8 path, a kernel for items of 8 pairs.
+- **Tests** (`tests/expert_rows.rs`, CUDA's twins with the same bounds): the plan, every type in both
+  roles and at real widths against the exact layer, missing experts, a row alone and in a batch, rows
+  of any magnitude, small values beside a block of zeros, a row's sum in any order of its adds;
+  `ARES_TEST_VULKAN_PLAIN=1` runs them on the tiles. Through the traits against CUDA:
+  `crates/gpu/tests/mixture_traits.rs`; in the pipeline: the `_on_vulkan` twins of
+  `qwen4exp_device` and `qwen4exp_runtime`.
+
+Speed: [vulkan-mixture-kernels.md](../experiments/vulkan-mixture-kernels.md).
+
 ### The stream mixer's pointwise kernels and the n-gram rows
 
 `src/q4.rs`, `Q4Kernels`, `shaders/q4_*.comp`: `stream_norm`, `stream_write`,
@@ -956,6 +998,11 @@ for a replay.
   squares are shared-memory trees.
 - The scores take an invocation per block with dot products in value order (CUDA spreads a block
   over a warp).
+- A step of more than eight rows scores them eight at a time (`q4_scores_rows.comp`): the rows of
+  one sequence read each key once, as CUDA's groups of four do. A row at a time, a prompt read its
+  keys once a row, and the scores were the largest kernel of a 16k prompt. A decode step keeps the
+  kernel of one row, so a row's scores do not depend on the rows beside it. Shapes of more than 4
+  heads or 128 values a key keep it too.
 - Any width a configuration gives, as on CUDA (#254: keys up to 256 values, up to 8192 query
   values a row): the scores stage a row's queries in shared memory up to 4 heads of 128 and read
   wider ones from the buffer, same values, same order.
@@ -985,5 +1032,5 @@ the decoded matrix (within 1e-6 for types whose value is a sum) and within 1e-5 
 
 First versions, timed once against CUDA's
 ([vulkan-mixture-kernels.md](../experiments/vulkan-mixture-kernels.md); one run under load, a
-first picture). The block scores (an invocation per block) are the furthest behind and the first to
-rework.
+first picture). The block scores of a decode row (an invocation per block) are
+still the first version.

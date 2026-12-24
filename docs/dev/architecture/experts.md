@@ -44,7 +44,7 @@ tiers start empty and the first texts wait for the drive.
     from the heat the warm-up left (`Qwen4Exp::fill_from_heat`). The warm-up is cut after
     120 s (`WARM_UP_BOUND` in `crates/server/src/load/qwen4exp/tiers.rs`): it is there to learn
     which experts a text uses, and its steps wait for the drive at nearly every layer, which on
-    Vulkan (a prompt 8 rows a step) or a slow drive took minutes (#345). It logs a line when it
+    a slow drive (or where a prompt is read 8 rows a step) took minutes (#345). It logs a line when it
     starts, its progress every 10 s (tokens read, where the misses came from, bytes from the
     drive) and a line when it ends; the measurement of the price of a step after it does the
     same. `listening` is the server's ready line.

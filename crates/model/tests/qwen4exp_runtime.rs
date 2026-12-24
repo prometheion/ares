@@ -1275,8 +1275,8 @@ fn fill_every_slot<B: MixtureGpu>(model: &Qwen4Exp<B>) -> bool {
 
 /// [`k_and_v_beyond_vram_change_no_token`] on one Vulkan device (`ARES_TEST_VULKAN`): each
 /// locked piece of the far pool is an import at an address of its own there, which the shaders
-/// find through a table of the pieces (`ares_vulkan::FarTable`). In steps of the decode kernels
-/// (Vulkan has no many-row expert kernels), with K and V in `q8` (rows written straight into the
+/// find through a table of the pieces (`ares_vulkan::FarTable`). In steps of the decode kernels,
+/// with K and V in `q8` (rows written straight into the
 /// far pool) and `q6` (tiles converted into it), and every expert in a slot, a prompt of three
 /// pages answers token for token as with every page in VRAM, as CUDA's far pool does; and so
 /// does a prompt of twelve pages, whose far pages lie in several pieces of the pool.
@@ -1560,6 +1560,90 @@ fn a_prompt_read_layer_by_layer_gives_the_reference_answer() {
     }
 }
 
+/// Prompts read alone on one Vulkan device (`ARES_TEST_VULKAN`), in every way CUDA's tests above
+/// and below read them: in steps of the own scratch, in steps on VRAM the expert slots lend, and
+/// layer by layer with micro-batches in one chunk and in several, with the misses through transit
+/// and with every one of them in RAM on the CPU. The first tokens are the CPU reference's.
+#[test]
+fn prompts_read_on_the_many_row_kernels_give_the_reference_answer_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    prompts_on_the_many_row_kernels(std::slice::from_ref(device), Placement::One);
+}
+
+/// [`prompts_read_on_the_many_row_kernels_give_the_reference_answer_on_vulkan`] on the Vulkan
+/// devices `ARES_TEST_DEVICES` names, split by layers.
+#[test]
+fn prompts_read_on_the_many_row_kernels_of_devices_split_by_layers_on_vulkan() {
+    let Some(devices) = vulkan_split() else { return };
+    prompts_on_the_many_row_kernels(&devices, Placement::Layers);
+}
+
+fn prompts_on_the_many_row_kernels(devices: &[ares_vulkan::Device], placement: Placement) {
+    let devices = || devices.to_vec();
+    let (warm_up, prompt) = (prompt(400, 9), prompt(400, 5));
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let near = |what: &str, got: &[u32]| {
+        eprintln!("VULKAN {placement:?}, {what}: {got:?}");
+        assert_near_the_reference_after_drift(what, &path, &prompt, got);
+    };
+    let start = |pass_rows, own, serve, slot_bytes| {
+        let config = RuntimeConfig::default();
+        let handing = HANDING.get();
+        start_serving_on(
+            devices(),
+            &path,
+            placement,
+            16,
+            pass_rows,
+            own,
+            serve,
+            slot_bytes,
+            config,
+            None,
+            handing,
+        )
+    };
+    // Steps of 32 rows on the loan, of eight in the part's own memory.
+    let (runtime, model) = start_lending_on(devices(), &path, placement, 16, LENT_ROWS, MAX_ROWS);
+    let lent = ask(&runtime, 1, &prompt, 16);
+    let stats = model.take_store_stats().expect("the parts are open");
+    runtime.shutdown();
+    assert!(stats.scratch_loans >= 1, "no step lent VRAM");
+    near("lent steps", &lent);
+    for own in [32, 16] {
+        let (runtime, model) = start(0, own, Serve::Measured, None);
+        let steps = ask(&runtime, 1, &prompt, 16);
+        let wide = model.wide_stats().expect("the parts are open");
+        runtime.shutdown();
+        assert!(wide.layers > 0 && wide.missing > 0, "steps of {own} rows: {wide:?}");
+        near(&format!("steps of {own} rows"), &steps);
+        let (runtime, model) = start(512, own, Serve::Measured, None);
+        let passed = ask(&runtime, 1, &prompt, 16);
+        // Asked again, the prompt comes from the cache: its last rows run as a step.
+        let again = ask(&runtime, 2, &prompt, 16);
+        let stats = model.take_store_stats().expect("the parts are open");
+        runtime.shutdown();
+        assert!(stats.scratch_loans >= 1, "no pass lent VRAM");
+        near(&format!("a pass in micro-batches of {own} rows"), &passed);
+        near(&format!("after a pass in micro-batches of {own} rows"), &again);
+    }
+    // With every page but the first in RAM the micro-batches read a copy of each layer's far
+    // slots on the loan (`Part::pass_stage`), which on Vulkan come from the pool's pieces.
+    let config = RuntimeConfig::default();
+    let (runtime, _) = start_passing_near_on(devices(), &path, placement, 512, 32, Some(1), config);
+    let far = ask(&runtime, 1, &prompt, 16);
+    runtime.shutdown();
+    near("a pass with K and V beyond VRAM", &far);
+    let (runtime, model) = start(512, 32, Serve::Cpu, Some(16 << 20));
+    // A first prompt brings experts into RAM, whose misses the CPU takes.
+    let _ = ask(&runtime, 1, &warm_up, 4);
+    let passed = ask(&runtime, 2, &prompt, 16);
+    let wide = model.wide_stats().expect("the parts are open");
+    runtime.shutdown();
+    assert!(wide.cpu_experts > 0, "the CPU computed nothing");
+    near("a pass whose misses the CPU computes", &passed[..1]);
+}
+
 /// A prompt read alone in a pass whose micro-batches are wider than the parts' own scratch
 /// (#409): their scratch is VRAM the expert slots lend for the pass, beside the rows it keeps
 /// there, and goes back when the pass has read its rows. The answer starts as the CPU
@@ -1623,24 +1707,42 @@ fn a_pass_in_lent_micro_batches_keeps_the_last_rows_for_the_mtp_block() {
     if !enabled() {
         return;
     }
+    lent_micro_batches_keep_the_last_rows("CUDA", || open_devices(Placement::One));
+}
+
+/// [`a_pass_in_lent_micro_batches_keeps_the_last_rows_for_the_mtp_block`] on one Vulkan device
+/// (`ARES_TEST_VULKAN`).
+#[test]
+fn a_pass_in_lent_micro_batches_keeps_the_last_rows_for_the_mtp_block_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    lent_micro_batches_keep_the_last_rows("Vulkan", || vec![device.clone()]);
+}
+
+/// The body of [`a_pass_in_lent_micro_batches_keeps_the_last_rows_for_the_mtp_block`] on the
+/// device `open` gives.
+fn lent_micro_batches_keep_the_last_rows<D: GpuDevice>(on: &str, open: impl Fn() -> Vec<D>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
     let placement = Placement::One;
     let (own, wide) = (16, 64);
     for rows in [500, 512] {
         let prompt = prompt(rows, 5);
-        let (runtime, model) = start_passing_wide_mtp(&path, placement, 16, 512, own, wide);
-        assert_eq!(runtime_rows(&model), (512, own), "{placement:?}, {rows} rows");
+        let (runtime, model) =
+            start_passing_wide_on(open(), &path, placement, 16, 512, own, wide, true);
+        assert_eq!(runtime_rows(&model), (512, own), "{on}, {rows} rows");
         assert_eq!(
             model.pass_micro(),
             Some(wide),
-            "{placement:?}, {rows} rows: the micro-batches run on VRAM the expert slots lend"
+            "{on}, {rows} rows: the micro-batches run on VRAM the expert slots lend"
         );
         runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
         model.take_mtp_chains();
         let answer = ask(&runtime, 1, &prompt, 40);
         let chains = model.take_mtp_chains();
         let stats = model.take_store_stats().expect("the parts are open");
-        let what = format!("{placement:?}, {rows} rows in lent micro-batches");
+        let what = format!("{on}, {rows} rows in lent micro-batches");
         assert!(stats.scratch_loans >= 1, "{what}: no pass lent VRAM");
         runtime.shutdown();
         let judged =
@@ -2481,43 +2583,101 @@ fn a_request_cuts_in_between_the_lent_micro_batches_of_a_long_prompt() {
     if !enabled() {
         return;
     }
+    for placement in placements() {
+        a_request_cuts_in(&format!("{placement:?}"), placement, 64, || open_devices(placement));
+    }
+}
+
+/// [`a_request_cuts_in_between_the_pieces_of_a_long_prompt`] and
+/// [`a_request_cuts_in_between_the_lent_micro_batches_of_a_long_prompt`] on one Vulkan device
+/// (`ARES_TEST_VULKAN`), whose one queue runs the pass, the experts' uploads and the short
+/// request's steps in the order they are submitted.
+#[test]
+fn a_request_cuts_in_between_the_pieces_of_a_long_prompt_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    for wide in [16, 64] {
+        let what = format!("Vulkan, micro-batches of {wide}");
+        a_request_cuts_in(&what, Placement::One, wide, || vec![device.clone()]);
+    }
+}
+
+/// [`a_request_cuts_in_between_the_pieces_of_a_long_prompt_on_vulkan`] on the Vulkan devices
+/// `ARES_TEST_DEVICES` names, split by layers, the pass handed over in groups and read whole.
+#[test]
+fn a_request_cuts_in_between_the_pieces_of_a_long_prompt_on_vulkan_devices_split_by_layers() {
+    let Some(devices) = vulkan_split() else { return };
+    for handing in [HandOver::Groups, HandOver::Whole] {
+        let _mode = handing_as(handing);
+        for wide in [16, 64] {
+            let what = format!("Vulkan, split by layers, {handing:?}, micro-batches of {wide}");
+            a_request_cuts_in(&what, Placement::Layers, wide, || devices.clone());
+        }
+    }
+}
+
+/// The Vulkan devices `ARES_TEST_DEVICES` names for a split by layers, if they are two or more
+/// that can share a RAM tier.
+fn vulkan_split() -> Option<Vec<ares_vulkan::Device>> {
+    let devices = common::gpu::vulkan_list().filter(|d| d.len() >= 2)?;
+    if devices.iter().any(|d| !d.imports_host_pages()) {
+        eprintln!("skipped: a device takes no host pages, so no RAM tier serves several (#438)");
+        return None;
+    }
+    Some(devices)
+}
+
+/// A long prompt is read in a pass in micro-batches of `wide` rows (on lent scratch when they are
+/// wider than the own 16) by a model on the devices `open` gives, and a short request comes 5 ms
+/// later: the pass pauses for it, both answer as the reference does, and the loan is back at the
+/// end.
+fn a_request_cuts_in<D: GpuDevice>(
+    what: &str,
+    placement: Placement,
+    wide: u32,
+    open: impl Fn() -> Vec<D>,
+) where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let long = prompt(480, 7);
     let short = prompt(12, 8);
     let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
-    let (own, wide) = (16, 64);
-    for placement in placements() {
-        let (runtime, model) = start_passing_wide(&path, placement, 16, 512, own, wide);
-        assert_eq!(model.pass_micro(), Some(wide), "{placement:?}: no lent micro-batches");
-        let long_alone = ask(&runtime, 1, &long, 8);
-        let short_alone = ask(&runtime, 2, &short, 8);
-        runtime.shutdown();
-        let (runtime, model) = start_passing_wide(&path, placement, 16, 512, own, wide);
-        let begun = std::time::Instant::now();
-        let (long_rx, long_first) = submit_timed(&runtime, 3, &long, 8);
-        std::thread::sleep(Duration::from_millis(5));
-        let (short_rx, short_first) = submit_timed(&runtime, 4, &short, 8);
-        let short_got = short_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
-        let long_got = long_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
-        let paused = runtime.snapshot().expect("the runtime is running").counters.steps_paused;
-        // The loan goes back when the engine idles.
-        std::thread::sleep(Duration::from_millis(500));
-        let held = model.holds_loan().expect("the parts are open");
-        runtime.shutdown();
-        let (short_at, long_at) =
-            (short_first.lock().unwrap().unwrap(), long_first.lock().unwrap().unwrap());
-        eprintln!(
-            "CUT LENT {placement:?}: short's first token after {:?}, the long prompt's after \
-             {:?}; {paused} steps paused; short {short_got:?} (alone {short_alone:?}); long \
-             {long_got:?} (alone {long_alone:?})",
-            short_at.duration_since(begun),
-            long_at.duration_since(begun),
-        );
-        assert!(paused >= 1, "{placement:?}: the long prompt's pass never paused");
-        assert!(short_at < long_at, "{placement:?}: the short request waited for the long one");
-        assert!(!held, "{placement:?}: the loan did not go back");
-        assert_near_the_reference(&format!("{placement:?}, short"), &path, &short, &short_got);
-        assert_near_the_reference(&format!("{placement:?}, long"), &path, &long, &long_got);
-    }
+    let own = 16;
+    let start = || {
+        let (runtime, model) =
+            start_passing_wide_on(open(), &path, placement, 16, 512, own, wide, false);
+        assert_eq!(model.pass_micro(), Some(wide), "{what}: the rows of a micro-batch");
+        (runtime, model)
+    };
+    let (runtime, _) = start();
+    let long_alone = ask(&runtime, 1, &long, 8);
+    let short_alone = ask(&runtime, 2, &short, 8);
+    runtime.shutdown();
+    let (runtime, model) = start();
+    let begun = std::time::Instant::now();
+    let (long_rx, long_first) = submit_timed(&runtime, 3, &long, 8);
+    std::thread::sleep(Duration::from_millis(5));
+    let (short_rx, short_first) = submit_timed(&runtime, 4, &short, 8);
+    let short_got = short_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+    let long_got = long_rx.recv_timeout(Duration::from_secs(300)).unwrap().unwrap();
+    let paused = runtime.snapshot().expect("the runtime is running").counters.steps_paused;
+    // The loan goes back when the engine idles.
+    std::thread::sleep(Duration::from_millis(500));
+    let held = model.holds_loan().expect("the parts are open");
+    runtime.shutdown();
+    let (short_at, long_at) =
+        (short_first.lock().unwrap().unwrap(), long_first.lock().unwrap().unwrap());
+    eprintln!(
+        "CUT {what}: short's first token after {:?}, the long prompt's after {:?}; {paused} steps \
+         paused; short {short_got:?} (alone {short_alone:?}); long {long_got:?} (alone \
+         {long_alone:?})",
+        short_at.duration_since(begun),
+        long_at.duration_since(begun),
+    );
+    assert!(paused >= 1, "{what}: the long prompt's pass never paused");
+    assert!(short_at < long_at, "{what}: the short request waited for the long one");
+    assert!(!held, "{what}: the loan did not go back");
+    assert_near_the_reference(&format!("{what}, short"), &path, &short, &short_got);
+    assert_near_the_reference(&format!("{what}, long"), &path, &long, &long_got);
 }
 
 /// Three passes one after the other on a model that lends the scratch of wider micro-batches
@@ -3316,24 +3476,16 @@ fn start_passing_wide(
     own: u32,
     wide: u32,
 ) -> (Runtime, Arc<Qwen4Exp>) {
-    start_passing_wide_with(path, placement, pages, pass_rows, own, wide, false)
+    let devices = open_devices(placement);
+    start_passing_wide_on(devices, path, placement, pages, pass_rows, own, wide, false)
 }
 
-/// [`start_passing_wide`] with the model's MTP block (`with_mtp`).
-fn start_passing_wide_mtp(
-    path: &std::path::Path,
-    placement: Placement,
-    pages: u32,
-    pass_rows: u32,
-    own: u32,
-    wide: u32,
-) -> (Runtime, Arc<Qwen4Exp>) {
-    start_passing_wide_with(path, placement, pages, pass_rows, own, wide, true)
-}
-
-/// [`start_passing_wide`], with the model's MTP block when `mtp`, and every miss uploaded so
-/// that the CPU's rows move no near tie a pass's residual left.
-fn start_passing_wide_with(
+/// [`start_passing_wide`] on `devices` of any backend, the ones `placement` names, with the
+/// model's MTP block when `mtp`, and every miss uploaded then so that the CPU's rows move no near
+/// tie a pass's residual left.
+#[allow(clippy::too_many_arguments)]
+fn start_passing_wide_on<D: GpuDevice>(
+    devices: Vec<D>,
     path: &std::path::Path,
     placement: Placement,
     pages: u32,
@@ -3341,8 +3493,10 @@ fn start_passing_wide_with(
     own: u32,
     wide: u32,
     mtp: bool,
-) -> (Runtime, Arc<Qwen4Exp>) {
-    let devices = open_devices(placement);
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let cells = if mtp { 600 } else { CELLS };
@@ -3440,6 +3594,29 @@ fn start_serving_handing(
     handing: HandOver,
 ) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(placement);
+    start_serving_on(
+        devices, path, placement, pages, pass_rows, own, serve, slot_bytes, config, lag, handing,
+    )
+}
+
+/// [`start_serving_handing`] on `devices` of any backend, the ones `placement` names.
+#[allow(clippy::too_many_arguments)]
+fn start_serving_on<D: GpuDevice>(
+    devices: Vec<D>,
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    pass_rows: u32,
+    own: u32,
+    serve: Serve,
+    slot_bytes: Option<u64>,
+    config: RuntimeConfig,
+    lag: Option<WorkerLag>,
+    handing: HandOver,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, own);
@@ -3465,7 +3642,7 @@ fn start_serving_handing(
 const LENT_ROWS: u32 = 32;
 
 /// The rows of a step the model takes, and those in its parts' own memory.
-fn runtime_rows(model: &Qwen4Exp) -> (u32, u32) {
+fn runtime_rows<B: MixtureGpu>(model: &Qwen4Exp<B>) -> (u32, u32) {
     (model.max_rows(), model.own_rows())
 }
 
@@ -3478,7 +3655,21 @@ fn start_lending(
     rows: u32,
     own: u32,
 ) -> (Runtime, Arc<Qwen4Exp>) {
-    let devices = open_devices(placement);
+    start_lending_on(open_devices(placement), path, placement, pages, rows, own)
+}
+
+/// [`start_lending`] on `devices` of any backend, the ones `placement` names.
+fn start_lending_on<D: GpuDevice>(
+    devices: Vec<D>,
+    path: &std::path::Path,
+    placement: Placement,
+    pages: u32,
+    rows: u32,
+    own: u32,
+) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, rows);
@@ -4000,14 +4191,14 @@ fn the_mtp_blocks_links_over_a_window_draft_what_the_reference_drafts_over_it() 
 
 /// [`the_mtp_blocks_links_over_a_window_draft_what_the_reference_drafts_over_it`] on one Vulkan
 /// device (`ARES_TEST_VULKAN`), which keeps no copies of far blocks: with page 0 alone in VRAM
-/// the window is read where it lies.
+/// the window is read where it lies. The prompt is read in steps, or in a pass the block follows.
 #[test]
 fn the_mtp_blocks_links_over_a_window_draft_what_the_reference_drafts_on_vulkan() {
     let Some(device) = common::gpu::vulkan() else { return };
     let prompt = prompt(300, 3);
     let cells = 64;
+    let window = MtpWindow { cells, copies: 0 };
     for near in [None, Some(1)] {
-        let window = MtpWindow { cells, copies: 0 };
         let (runtime, model) =
             start_window_on(vec![device.clone()], 1, Placement::One, (near, false), window);
         drafts_what_the_reference_drafts_over(
@@ -4016,6 +4207,27 @@ fn the_mtp_blocks_links_over_a_window_draft_what_the_reference_drafts_on_vulkan(
             &model,
             &prompt,
             (Some(cells as usize), true),
+        );
+        // After a pass, whose residual drifts further from the reference's, the share of the
+        // links tells, as in `the_mtp_block_follows_a_prompt_read_layer_by_layer`: one first link
+        // of 37 fell 0.227 of the RMS behind here, past a near tie (0.19) and far from a wrong
+        // token (0.62).
+        let run = |pass_rows| {
+            let devices = vec![device.clone()];
+            chains_at_every_step_on(devices, Placement::One, pass_rows, 16, near, window)
+        };
+        let (stepped, passed) = (run(0), run(512));
+        let (after_steps, after_pass) = (agreeing(&stepped.judged), agreeing(&passed.judged));
+        eprintln!(
+            "RES Vulkan, a window of {cells}, near pages {near:?}: links agreeing {after_pass:.3} \
+             after a pass, {after_steps:.3} after steps"
+        );
+        assert!(passed.loans >= 1, "near pages {near:?}: no pass ran");
+        assert!(passed.judged.compared[0] >= 20, "near pages {near:?}: too few chains");
+        assert!(
+            after_pass + 0.05 >= after_steps,
+            "near pages {near:?}: after the pass {after_pass:.3} of the links agree with the \
+             reference, after steps {after_steps:.3}"
         );
     }
 }
@@ -4296,12 +4508,31 @@ struct EveryStep {
 }
 
 fn chains_at_every_step(placement: Placement, pass_rows: u32) -> EveryStep {
+    let window = MtpWindow::default();
+    chains_at_every_step_on(open_devices(placement), placement, pass_rows, 16, None, window)
+}
+
+/// [`chains_at_every_step`] on `devices` of any backend, the ones `placement` names, with steps
+/// of `own` rows in the parts' own scratch, the K and V of the pages from `near` on in host memory
+/// when given, and the block's links over `window`.
+fn chains_at_every_step_on<D: GpuDevice>(
+    devices: Vec<D>,
+    placement: Placement,
+    pass_rows: u32,
+    own: u32,
+    near: Option<u32>,
+    window: MtpWindow,
+) -> EveryStep
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let prompt = prompt(300, 3);
-    let devices = open_devices(placement);
     let gguf = Gguf::open(gguf_path(1)).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
-    let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
+    let mut opts = options(placement, n_layer, 16, MAX_ROWS, own);
     opts.pass_rows = pass_rows;
+    opts.part.near_pages = near;
+    opts.part.mtp_window = window;
     // Every miss uploaded: which ones the CPU would take depends on the times it measures, and
     // its 8-bit rows move a made-up model's near ties.
     opts.serve = Serve::Stream;
@@ -4320,7 +4551,8 @@ fn chains_at_every_step(placement: Placement, pass_rows: u32) -> EveryStep {
     };
     let wrapped: Arc<dyn Model> = Arc::new(made(&model, Cache::On));
     let mut gpu = GpuConfig::new(&config, &*wrapped);
-    gpu.ram_limit += 256 << 20;
+    // Room for the tier of experts and the K and V beyond VRAM next to what the executor needs.
+    gpu.ram_limit += 512 << 20;
     gpu.vram_headroom = 512 << 20;
     let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("the runtime starts");
     runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
@@ -4330,7 +4562,8 @@ fn chains_at_every_step(placement: Placement, pass_rows: u32) -> EveryStep {
     let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
     let rows = model.max_rows();
     runtime.shutdown();
-    let judged = chains_against_the_reference(1, &chains, &prompt, &answer);
+    let newest = (window.cells > 0).then_some(window.cells as usize);
+    let judged = chains_against_the_reference_over(1, &chains, &prompt, &answer, newest);
     eprintln!(
         "MTP-PASS {placement:?}, {}: {} chains; against the reference per link {:?} of {:?}, {:?} \
          near ties and {:?} farther",
@@ -4391,6 +4624,33 @@ fn the_mtp_block_follows_a_prompt_read_layer_by_layer() {
             "{placement:?}: after the pass {after_pass:.3} of the chains' links agree with the \
              reference, after steps {after_steps:.3}"
         );
+    }
+}
+
+/// [`the_mtp_block_follows_a_prompt_read_layer_by_layer`] on one Vulkan device
+/// (`ARES_TEST_VULKAN`), with micro-batches of 16 rows, which the block follows on the decode
+/// kernels, and of 128, which it follows sixteen rows a launch, the second also with the K and V
+/// of every page but the first in host memory. After steps of as many rows as after a pass: a
+/// chain drafts as well as after steps of 16.
+#[test]
+fn the_mtp_block_follows_a_prompt_read_layer_by_layer_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    const SLACK: f64 = 0.05;
+    let run = |pass_rows, own, near| {
+        let (devices, window) = (vec![device.clone()], MtpWindow::default());
+        chains_at_every_step_on(devices, Placement::One, pass_rows, own, near, window)
+    };
+    let expected = agreeing(&run(0, 16, None).judged);
+    for (pass_rows, own, near) in
+        [(512, 16, None), (0, 128, None), (512, 128, None), (512, 128, Some(1))]
+    {
+        let EveryStep { judged, loans, .. } = run(pass_rows, own, near);
+        let what = format!("Vulkan, a pass of {pass_rows}, own rows {own}, near pages {near:?}");
+        let share = agreeing(&judged);
+        eprintln!("RES {what}: links agreeing {share:.3}, {expected:.3} after steps of 16");
+        assert!(pass_rows == 0 || loans >= 1, "{what}: no pass ran");
+        assert!(judged.compared[0] >= 20, "{what}: too few chains to compare");
+        assert!(share + SLACK >= expected, "{what}: {share:.3} of the links agree");
     }
 }
 
@@ -4566,6 +4826,96 @@ fn a_sequence_beside_a_pass_drafts_with_the_mtp_block_only_while_its_slots_are_n
     }
 }
 
+/// A sequence that writes with the MTP block beside another's prompt, on one Vulkan device
+/// (`ARES_TEST_VULKAN`), in both ways the engine reads that prompt. In a pass (the prompt came
+/// first): the pass pauses for the short request and goes on in pieces of a millisecond with its
+/// steps between them, and nothing drafts while the loan holds the block's slots, as
+/// [`a_sequence_beside_a_pass_drafts_with_the_mtp_block_only_while_its_slots_are_not_lent`] has it
+/// on CUDA. In wide steps (the short request came first): a row that writes shares its step with
+/// rows of the prompt. Both answers are the reference's up to near ties; how many chains draft
+/// within them is not asked (#158).
+#[test]
+fn a_sequence_beside_a_long_prompt_answers_as_the_reference_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let (long, short) = (prompt(300, 3), prompt(12, 8));
+    let path = gguf_path(1);
+    for pass in [true, false] {
+        let gguf = Gguf::open(&path).unwrap();
+        let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+        let own = if pass { 16 } else { WIDE_ROWS };
+        let mut opts = options(Placement::One, n_layer, 16, MAX_ROWS, own);
+        opts.pass_rows = if pass { 512 } else { 0 };
+        // A loan takes the block's slots only in a store with the CPU half.
+        opts.serve = if pass { Serve::Cpu } else { Serve::Stream };
+        let devices = vec![device.clone()];
+        let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+            .unwrap()
+            .with_mtp(Gguf::open(draft_path(1)).unwrap())
+            .expect("the block fits");
+        let model = Arc::new(inner);
+        let config = RuntimeConfig {
+            pages: 16,
+            cells_per_page: 128,
+            max_slots: SLOTS,
+            window_rows: 8,
+            warm_up: false,
+            piece_ms: if pass { 1.0 } else { RuntimeConfig::default().piece_ms },
+            ..RuntimeConfig::default()
+        };
+        let wrapped: Arc<dyn Model> = Arc::new(made(&model, Cache::Off));
+        let mut gpu = GpuConfig::new(&config, &*wrapped);
+        gpu.ram_limit += 256 << 20;
+        gpu.vram_headroom = 512 << 20;
+        let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("it starts");
+        runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
+        let wait = |rx: mpsc::Receiver<Result<Vec<u32>, String>>| {
+            rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time").unwrap()
+        };
+        let (read, written) = if pass {
+            let (read, _) = submit_timed(&runtime, 1, &long, 8);
+            std::thread::sleep(Duration::from_millis(5));
+            let written = submit(&runtime, 2, &short, 120);
+            (wait(read), wait(written))
+        } else {
+            let (written, first) = submit_timed(&runtime, 2, &short, 120);
+            while first.lock().unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let read = submit(&runtime, 1, &long, 8);
+            (wait(read), wait(written))
+        };
+        let chains = model.take_mtp_chains();
+        let stats = model.take_store_stats().expect("the parts are open");
+        let wide = model.wide_stats().expect("the parts are open");
+        let counters = runtime.snapshot().expect("the runtime is running").counters;
+        runtime.shutdown();
+        let what = if pass { "Vulkan, beside a pass" } else { "Vulkan, in wide steps" };
+        eprintln!(
+            "RES {what}: {} loans, {} of the block's slots lent, {} steps paused, {} steps that \
+             only drafted on the loan, {} mixed steps, {} layers in wide steps, {} chains",
+            stats.scratch_loans,
+            stats.drafter_slots_lent,
+            counters.steps_paused,
+            stats.drafting_on_loan,
+            counters.mixed_steps,
+            wide.layers,
+            chains.len(),
+        );
+        assert!(!chains.is_empty(), "{what}: the block drafted nothing");
+        if pass {
+            assert!(stats.scratch_loans >= 1, "{what}: no pass ran");
+            assert!(stats.drafter_slots_lent > 0, "{what}: the loan took none of the block's");
+            assert!(counters.steps_paused >= 1, "{what}: the pass never paused");
+            assert_eq!(stats.drafting_on_loan, 0, "{what}: the block drafted on the loan");
+        } else {
+            assert!(counters.mixed_steps >= 1, "{what}: no step had rows of both");
+            assert!(wide.layers > 0, "{what}: no wide step ran");
+        }
+        assert_near_the_reference_after_drift(&format!("{what}, long"), &path, &long, &read);
+        assert_near_the_reference_after_drift(&format!("{what}, short"), &path, &short, &written);
+    }
+}
+
 /// With a chain made at every step, the made-up block's first links are the reference's drafts
 /// or near ties of them, in every placement, except where the block's row read another block than
 /// the reference's at a near tie of the indexer's scores and drafts what the reference drafts
@@ -4605,37 +4955,69 @@ fn the_mtp_block_follows_wide_steps_that_start_at_any_cell() {
     if !enabled() {
         return;
     }
-    // Slices of 196 rows: the second starts at cell 196, its rows cross the
-    // tiles at 256 and at 384 in the middle of launches.
-    let prompt = prompt(420, 9);
     for placement in placements() {
-        let (runtime, model) = start_drafting_unpriced_rows(1, placement, 16, 196);
-        warm(&model);
-        model.take_mtp_chains();
-        let rx = submit(&runtime, 1, &prompt, 24);
-        let answer = rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time");
-        let chains = model.take_mtp_chains();
-        let times = model.mtp_times();
-        runtime.shutdown();
-        let answer = answer.unwrap_or_else(|e| panic!("{placement:?}: the request failed: {e}"));
-        let Judged { compared, agreed, tied, far, flipped, wrong } =
-            chains_against_the_reference(1, &chains, &prompt, &answer);
-        eprintln!(
-            "RES {placement:?}: {} chains; against the reference per link {agreed:?} of \
-             {compared:?}, {tied:?} near ties and {far:?} farther ({flipped} first links read \
-             another block at a near tie); {} rows only wrote keys, following took {} launches",
-            chains.len(),
-            times.key_rows,
-            times.follow_launches
-        );
-        assert!(times.key_rows as usize >= prompt.len() - 1, "{placement:?}: {times:?}");
-        // Launches of an eighth of the steps' rows (24 here), not of eight rows: the
-        // slices of the prompt take about twenty, a generated step's rows one, and all of
-        // them fewer than launches of eight rows took for the prompt alone.
-        assert!(times.follow_launches < prompt.len() as u64 / 8, "{placement:?}: {times:?}");
-        assert!(compared[0] >= 1, "{placement:?}: no chain to compare");
-        assert!(wrong.is_empty(), "{placement:?}: first links that are no near tie: {wrong:#?}");
+        let (runtime, model) = start_drafting_unpriced_rows(1, placement, 16, SLICE);
+        the_block_follows_slices(&format!("{placement:?}"), runtime, &model);
     }
+}
+
+/// [`the_mtp_block_follows_wide_steps_that_start_at_any_cell`] on one Vulkan device
+/// (`ARES_TEST_VULKAN`): the block has a wide state of its own there too, whose launches of 24
+/// rows write its keys and values in 4 bits and project the residual on the tile kernels.
+#[test]
+fn the_mtp_block_follows_wide_steps_that_start_at_any_cell_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    let config = RuntimeConfig { window_rows: 8, warm_up: false, ..RuntimeConfig::default() };
+    let (runtime, model) = start_on(
+        vec![device.clone()],
+        &gguf_path(1),
+        Some(&draft_path(1)),
+        Placement::One,
+        16,
+        config,
+        SLICE,
+        Cache::On,
+    );
+    the_block_follows_slices("Vulkan", runtime, &model);
+}
+
+/// The rows of a slice of [`the_block_follows_slices`]: the second starts at cell 196, its rows
+/// cross the tiles at 256 and at 384 in the middle of launches.
+const SLICE: u32 = 196;
+
+/// The model of `runtime`, whose steps have [`SLICE`] rows, reads a prompt of 420 tokens and
+/// drafts with its MTP block, which writes every cell of the prompt in launches of an eighth of
+/// those rows; its chains draft what the reference's draft. Shuts the runtime down.
+fn the_block_follows_slices<B: MixtureGpu>(what: &str, runtime: Runtime, model: &Qwen4Exp<B>) {
+    let prompt = prompt(420, 9);
+    warm(model);
+    model.take_mtp_chains();
+    let rx = submit(&runtime, 1, &prompt, 24);
+    let answer = rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time");
+    let chains = model.take_mtp_chains();
+    let times = model.mtp_times();
+    let report = model.mtp_report().expect("the model has an MTP block");
+    runtime.shutdown();
+    let answer = answer.unwrap_or_else(|e| panic!("{what}: the request failed: {e}"));
+    let Judged { compared, agreed, tied, far, flipped, wrong } =
+        chains_against_the_reference(1, &chains, &prompt, &answer);
+    eprintln!(
+        "RES {what}: {} chains; against the reference per link {agreed:?} of {compared:?}, \
+         {tied:?} near ties and {far:?} farther ({flipped} first links read another block at a \
+         near tie); {} rows only wrote keys, following took {} launches of up to {} rows",
+        chains.len(),
+        times.key_rows,
+        times.follow_launches,
+        report.key_rows,
+    );
+    assert_eq!(report.key_rows, SLICE / 8, "{what}");
+    assert!(times.key_rows as usize >= prompt.len() - 1, "{what}: {times:?}");
+    // Launches of an eighth of the steps' rows (24 here), not of eight rows: the
+    // slices of the prompt take about twenty, a generated step's rows one, and all of
+    // them fewer than launches of eight rows took for the prompt alone.
+    assert!(times.follow_launches < prompt.len() as u64 / 8, "{what}: {times:?}");
+    assert!(compared[0] >= 1, "{what}: no chain to compare");
+    assert!(wrong.is_empty(), "{what}: first links that are no near tie: {wrong:#?}");
 }
 
 /// Drafts change no token: with the MTP block a reply is what it is
@@ -5651,7 +6033,8 @@ fn a_dflash_tree_in_a_mixture_verifies_like_a_chain() {
 /// greedy answer), and a tree's accepted path is carried into the next step. On the default
 /// made-up model the made-up drafter's drafts were not taken on Vulkan (2026-12-22: 128 tested,
 /// none accepted), and the test of that model on CUDA asks for none; the tree test's model is
-/// the one whose drafts are taken.
+/// the one whose drafts are taken. The prompts are read eight rows a step, and in wide steps,
+/// whose residuals the drafter reads for its context.
 #[test]
 fn a_dflash_tree_in_a_mixture_verifies_like_a_chain_on_vulkan() {
     let Some(device) = common::gpu::vulkan() else { return };
@@ -5659,10 +6042,12 @@ fn a_dflash_tree_in_a_mixture_verifies_like_a_chain_on_vulkan() {
     let mut synth = model(43);
     synth.shape.top_k = 128;
     std::fs::write(&path, synth.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0)).unwrap();
-    let devices = vec![device.clone()];
-    let (runtime, _) =
-        start_dflash_with(devices, None, &path, small_dflash(), (MAX_ROWS, CELLS), 8);
-    dflash_tree_answers_unchanged(runtime, "on Vulkan");
+    for rows in [MAX_ROWS, WIDE_ROWS] {
+        let devices = vec![device.clone()];
+        let (runtime, _) =
+            start_dflash_with(devices, None, &path, small_dflash(), (rows, CELLS), 8);
+        dflash_tree_answers_unchanged(runtime, &format!("on Vulkan, steps of {rows} rows"));
+    }
 }
 
 /// The same with the real Flash-Next and its DFlash drafter on one Vulkan device: Flash-Next

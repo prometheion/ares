@@ -197,9 +197,9 @@ into the row with `red.add`, "the order in which a row's picks are added depends
 schedule, so the sum can differ in its last bit from run to run"
 ([kernels.md](../architecture/kernels.md), "Invariants and limits"). A prompt step of more than eight
 rows runs them; the 35B's rounding to f16 and to 8-bit activations in the layers after it
-carries a last bit to 0.1 to 0.5 nats in a log-probability. Vulkan takes steps of eight rows at
-most for a mixture (its many-row expert kernels are not built), so with every expert in a slot it
-repeats to the bit, and its other runs differ only where experts without a slot are computed by
+carries a last bit to 0.1 to 0.5 nats in a log-probability. Vulkan took steps of eight rows at
+most for a mixture then (its many-row expert kernels came with #486), so with every expert in a slot
+it repeated to the bit, and its other runs differ only where experts without a slot are computed by
 the CPU. This is the documented behaviour ([overview.md](../architecture/overview.md), "Greedy
 output need not repeat bit for bit from run to run"), and not #457's choice of draft trees. Its
 size on this model is the reason no test of the tower may rest on where two CUDA texts part, or

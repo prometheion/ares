@@ -4,8 +4,6 @@
 mod dflash;
 mod mixture;
 
-pub use mixture::NoExpertRows;
-
 use ares_core::GgmlType;
 use ares_vulkan::Stream;
 
@@ -45,7 +43,7 @@ impl Gpu for Vulkan {
     type NgramKernels = ares_vulkan::Q4Kernels;
     type TowerKernels = ares_vulkan::TowerKernels;
     type ExpertKernels = ares_vulkan::ExpertKernels;
-    type ExpertRowKernels = NoExpertRows;
+    type ExpertRowKernels = ares_vulkan::ExpertRowKernels;
     type MixerKernels = ares_vulkan::Q4Kernels;
     type ExchangeKernels = ares_vulkan::Q4Kernels;
 
@@ -640,6 +638,13 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
 
     fn prefill_activation_bytes(p: PrefillPath, n_in: u32, n_rows: u32) -> u64 {
         ares_vulkan::Kernels::prefill_activation_bytes(path(p), n_in, n_rows)
+    }
+
+    /// Dense rows (`shaders/convert_act_f16.comp`).
+    fn f16_activation_sections(n_in: u32, n_rows: u32) -> (u64, u64) {
+        let f16 = ares_vulkan::PrefillPath::F16;
+        let all = ares_vulkan::Kernels::prefill_activation_bytes(f16, n_in, n_rows);
+        (2 * u64::from(n_in), all - 4 * u64::from(n_rows))
     }
 
     fn matmul_input_multiple(ty: GgmlType) -> u32 {

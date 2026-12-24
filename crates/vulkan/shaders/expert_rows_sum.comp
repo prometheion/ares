@@ -1,0 +1,38 @@
+#version 450
+// The rows' fixed-point sums of the routed experts outside the down kernels (expert_rows_sum.glsl),
+// CUDA's `ares_er_sum_add` and `ares_er_sum_fold`, an invocation a value:
+//
+//   mode 0, add   sum[row][i] += x[row][i] in the units of the row's sum: what the CPU computed
+//   mode 1, fold  x[row][i] += sum[row][i], rounded once to f32: the sums into the layer's output
+//
+// for rows of `n_embd` values whose activations were divided by `factors[row]`.
+#pragma use_vulkan_memory_model
+#include "common.glsl"
+#include "expert_rows_sum.glsl"
+
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t sum;
+    uint64_t x;
+    uint64_t factors;
+    uint n_embd;
+    uint values;
+    uint mode;
+} pc;
+
+void main() {
+    const uint64_t at = ares_group() * 256 + gl_LocalInvocationID.x;
+    if (at >= uint64_t(pc.values)) {
+        return;
+    }
+    const uint i = uint(at);
+    const int shift = sum_shift(FloatRefRO(pc.factors + 4 * uint64_t(i / pc.n_embd)).v[0]);
+    if (pc.mode == 0) {
+        sum_add(pc.sum + 8 * at, ldexp(FloatRef(pc.x + 4 * at).v[0], shift));
+    } else {
+        precise float v = FloatRef(pc.x + 4 * at).v[0] +
+                          ldexp(float(int64_t(Sums(pc.sum + 8 * at).v[0])), -shift);
+        FloatRef(pc.x + 4 * at).v[0] = v;
+    }
+}

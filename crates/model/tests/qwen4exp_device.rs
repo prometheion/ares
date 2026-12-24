@@ -536,6 +536,22 @@ where
 #[test]
 fn every_layer_of_wide_steps_matches_the_reference() {
     let Some(devices) = devices() else { return };
+    every_layer_of_wide_steps_matches(devices);
+}
+
+/// [`every_layer_of_wide_steps_matches_the_reference`] on one Vulkan device
+/// (`ARES_TEST_VULKAN`), in the kernels its prompts take (`ARES_TEST_VULKAN_PLAIN` for those
+/// without cooperative matrices).
+#[test]
+fn every_layer_of_wide_steps_matches_the_reference_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    every_layer_of_wide_steps_matches(vec![device.clone()]);
+}
+
+fn every_layer_of_wide_steps_matches<D: GpuDevice + Clone>(devices: Vec<D>)
+where
+    D::Gpu: MixtureGpu,
+{
     for (types, core_bound) in [(Types::Shipped, 2e-3), (Types::Quantized, 4e-2)] {
         let synthetic = Synthetic { types, ..model(11) };
         let gguf = open(
@@ -1231,6 +1247,21 @@ fn steps_wider_than_eight_rows_match_the_reference() {
     }
 }
 
+/// [`steps_wider_than_eight_rows_match_the_reference`] on one Vulkan device
+/// (`ARES_TEST_VULKAN`).
+#[test]
+fn steps_wider_than_eight_rows_match_the_reference_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    for (precision, slots) in [
+        (Precision::Fast, Slots::Plenty),
+        (Precision::Exact, Slots::Plenty),
+        (Precision::Exact, Slots::Transit),
+        (Precision::Exact, Slots::Few),
+    ] {
+        wide_steps(std::slice::from_ref(device), precision, slots);
+    }
+}
+
 /// The slots a store of the wide steps' test has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slots {
@@ -1242,7 +1273,10 @@ enum Slots {
     Few,
 }
 
-fn wide_steps(devices: &[Device], precision: Precision, slots: Slots) {
+fn wide_steps<D: GpuDevice + Clone>(devices: &[D], precision: Precision, slots: Slots)
+where
+    D::Gpu: MixtureGpu,
+{
     let few_slots = slots != Slots::Plenty;
     let synthetic = Synthetic { types: Types::Quantized, ..model(23) };
     let gguf = open("wide", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
@@ -2045,6 +2079,21 @@ fn experts_computed_on_the_cpu_change_nothing_on_vulkan() {
 #[test]
 fn experts_a_wide_step_misses_computed_on_the_cpu_differ_by_their_rounding() {
     let Some(devices) = devices() else { return };
+    wide_misses_on_the_cpu(devices);
+}
+
+/// [`experts_a_wide_step_misses_computed_on_the_cpu_differ_by_their_rounding`] on one Vulkan
+/// device (`ARES_TEST_VULKAN`).
+#[test]
+fn experts_a_wide_step_misses_computed_on_the_cpu_differ_by_their_rounding_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    wide_misses_on_the_cpu(vec![device.clone()]);
+}
+
+fn wide_misses_on_the_cpu<D: GpuDevice + Clone>(devices: Vec<D>)
+where
+    D::Gpu: MixtureGpu,
+{
     let synthetic = model_of(31, GgmlType::Q2_0);
     let (gate_ty, down_ty) = (GgmlType::IQ2_S, GgmlType::Q2_0);
     let gguf = open("fed-wide", &synthetic.bytes_with_experts(gate_ty, down_ty));

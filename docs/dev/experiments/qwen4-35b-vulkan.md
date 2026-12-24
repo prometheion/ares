@@ -77,3 +77,95 @@ tok/s.
   differ at near ties from request to request (the gaps of two replies without drafts differed
   by up to 1.318 nats in the MTP test above), and 29c602e2 holds the device twins to the bit
   (`experts_uploaded_for_a_step_change_nothing_on_vulkan`, 0.0).
+
+## Prompts on the many-row expert kernels (#486, 2026-12-23)
+
+The same model in Swift's IQ3_XXS (experts in IQ1_M to IQ3_S and Q4_K; UD-Q4_K_XL is not on the
+machine any more), `--ram 12G --context 65536 --parallel 1 --drafters none`, greedy, release builds,
+RTX 4070 alone, driver 620.85. main is 0a586516 (steps of 8 rows), the branch 6ff0a5bb. One hold of
+the quiet lock, 18:00-18:11, main and branch in turn, CUDA last, load 0 to 9 at the starts. Every
+load starts from the same copy of an expert profile and of the engine's cache.
+
+Prompts, then the decode of 128 tokens after each, tokens a second:
+
+| | 4037 tokens, English | 16 864, English | 16 117, code | decode after them |
+| --- | --- | --- | --- | --- |
+| main, Vulkan | 251, 260 | 270, 274 | 271, 278 | 55.3, 53.9, 53.3; 54.7, 57.7, 53.7 |
+| branch, Vulkan | 1385, 1593 | 1797, 1793 | 1850, 1881 | 61.5, 58.0, 58.9; 62.2, 58.2, 58.5 |
+| CUDA (branch) | 1790 | 2064 | 2147 | 110, 99, 103 |
+
+Replies of 384 tokens to a prompt of 670, read anew and then from the cache, three loads each:
+
+| | after the prompt | from the cache | the device idle between batches |
+| --- | --- | --- | --- |
+| main, Vulkan | 59.3, 58.8, 58.0 | 60.0, 60.4, 60.3 | 3.1 to 3.8 ms a step |
+| branch, Vulkan | 64.5, 65.2, 64.1 | 65.3, 65.5, 65.1 | 2.0 to 2.3 ms a step |
+
+- Prompts are read 5.5 to 6.9 times as fast as before, at 77 to 89 % of CUDA's rate.
+- **Decode is 8 to 10 % faster, by a fault that was found on the way.** The first builds of the
+  branch wrote 8 to 12 % slower than main, also with steps of 8 rows, the same slots and the same
+  misses. The cause was not the wide steps: the launch of an exact weight kernel
+  (`matvec_exact`, 240 a decode step) looked its rows up in the list of all shaders and made the
+  kernel's name anew for each entry it passed. main passed about 430 entries, the branch, with the
+  many-row kernels in front, 710: some 170 000 strings a step. The rows are now kept beside the
+  pipelines. Ruled out before by measurement: the feature `shaderBufferInt64Atomics` switched on at
+  the device, and one pipeline more. The device thread's samples (`nsys`) showed it.
+- **What the wide steps cost a reply**: the scratch of 512 rows takes 326 MiB, 360 of 7920 expert
+  slots, as on CUDA. A reply of 384 tokens from the cache missed 511 to 541 experts instead of 396
+  to 406, about one more in three steps.
+- Prompts on both cards, of Q6_K and on the tiles in shared memory were measured on earlier builds
+  (a9535e4c and before):
+  - Both cards split by layers: 4037 tokens at 1389 and 1761 against main's 216 and 233, both with
+    36 and 4 layers. The bounds are now those with the fastest wide step, as on CUDA; main has no
+    wide step on Vulkan and goes by its decode step, and under load it took 32 and 8.
+  - **Q6_K**, whose experts fit a third in VRAM (3560 of 10 240, `--ram 16G`): 972 tokens a second
+    for the 16 864 tokens (load 9).
+  - **Without cooperative matrices** (`ARES_TEST_VULKAN_PLAIN=1`, the experts and the dense products
+    on tiles in shared memory): 710 and 765 tokens a second for 4037 and 16 864 tokens (load 6 to
+    12).
+
+**Loading.** With the driver's cache of compiled kernels the start phase takes 3.8 to 3.9 s against
+main's 3.8 to 4.1; pricing the steps takes 1.2 s instead of 0.3, since it times the wide steps too.
+The first start on a machine compiles 128 kernels instead of 92: 30 s of compiler time over all
+cores instead of 3, and 7.9 to 8.7 s for the phase instead of 5.7 to 6.2. On two cards the first
+start also times the splits by layers, which compiles the kernels for each: 68 s for the devices
+phase instead of 42.
+
+### With the MTP block, on two cards and beside other requests
+
+A second hold the same day, 23:29-23:42, load 3 to 9, main (c90a87be) and the branch (33fc7de0) in
+turn, the same model and options but for what is named.
+
+With the model's MTP block (`--drafters mtp`) on the RTX 4070: the prompt of 16 864 tokens, a reply of
+256, then a follow-up turn of 35 new tokens on top of the cache and its reply, two loads each.
+
+| | prompt | reply | reply of the follow-up | drafts accepted |
+| --- | --- | --- | --- | --- |
+| main, Vulkan | 260, 260 | 74.4, 79.7 | 81.3, 84.8 | 70 to 79 % |
+| branch, Vulkan | 1480, 1543 | 79.3, 79.5 | 80.8, 80.1 | 66 to 74 % |
+
+- The block follows a prompt in launches of 64 rows, on a wide state of its own, where main's took
+  eight. Its replies are 3 % faster and those of the follow-up 3 % slower in the mean, no difference
+  that two loads can show: the texts part, and with them the drafts that are accepted.
+- Left to the default, a first load weighs the block as on CUDA (359 s at a load of 45) and kept it.
+
+Replies of 384 tokens without a drafter, after a prompt of 670 and again from the cache (256 tokens
+on the tiles and for Q6_K):
+
+| | main | branch |
+| --- | --- | --- |
+| both cards, split by layers, two loads | 49.7, 46.0; 46.2, 44.2 | 50.9, 47.8; 53.1, 48.9 |
+| RTX 4070, without cooperative matrices, one load | 56.5, 62.2 | 64.5, 65.0 |
+| RTX 4070, Q6_K, one load | 35.9, 43.2 | 33.6, 46.8 |
+
+Three requests at once (`--parallel 4`, the block on), one load each: a reply of 500 tokens, a prompt
+of 4035 two seconds later, a short question two seconds after that. Then the prompt of 16 861 alone
+and a short question two seconds into it. Seconds until each was done:
+
+| | reply of 500 | prompt of 4035, 128 tokens | short question | prompt of 16 861, 128 tokens | question beside it |
+| --- | --- | --- | --- | --- | --- |
+| main, Vulkan | 16.9 | 22.7 | 7.8 | 66.9 | 5.8 |
+| branch, Vulkan | 10.9 | 9.2 | 7.8 | 13.8 | 8.9 |
+
+The question beside the long prompt ends three seconds later than on main: it writes at 18 tokens a
+second instead of 33 between the pieces of a pass, whose loan has taken expert slots.

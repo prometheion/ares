@@ -350,7 +350,8 @@ impl Device {
             .storage_buffer8_bit_access(quantized)
             // Cooperative matrices are used under the Vulkan memory model, with f16 operands.
             .vulkan_memory_model(quantized || cooperative)
-            .shader_float16(float16_enabled(physical));
+            .shader_float16(float16_enabled(physical))
+            .shader_buffer_int64_atomics(physical.atomic_int64);
         let mut dot_features = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
             .shader_integer_dot_product(true);
         let mut features = vk::PhysicalDeviceFeatures2::default()
