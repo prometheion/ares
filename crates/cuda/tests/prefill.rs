@@ -738,7 +738,8 @@ fn a_float_weight_beyond_f16_makes_its_outputs_infinite_and_no_others_wrong() {
 /// path with f16 accumulation can overflow: a run of 64 weights of 8000 against activations of
 /// one sign gives an infinite output there, and the product on the f16 path, whose sums are
 /// f32. At the limit itself it cannot: 64 weights of 512 against the largest activations a
-/// divided row holds give the product.
+/// divided row holds give the product. On an AMD card both paths are one kernel with f32 sums,
+/// which holds the large weights too.
 #[test]
 fn the_f16_sums_take_weights_up_to_their_limit_and_overflow_above() {
     let Some(gpus) = gpus() else { return };
@@ -759,7 +760,7 @@ fn the_f16_sums_take_weights_up_to_their_limit_and_overflow_above() {
                 let x: Vec<f32> = (0..n_in * n_rows).map(|_| 0.96 + 0.03 * rng.unit()).collect();
                 for path in paths_of(&kernels, ty) {
                     let have = run_matmul(device, &kernels, ty, path, &w, &x, n_in, n_out, n_rows);
-                    let held = range.path(Some(path)) == Some(path);
+                    let held = range.path(Some(path)) == Some(path) || device.info().gfx.is_some();
                     for b in 0..n_rows {
                         for r in 0..n_out {
                             let y = f64::from(have[b * n_out + r]);
@@ -944,13 +945,17 @@ fn tiny_float_weights_are_off_by_at_most_the_spacing_of_f16_subnormals() {
 /// block of an SM, the shared memory fits the opt-in limit, and the rows they take
 /// grow from the small shape to the large, the largest taking all above the next. Only the
 /// large shape may be missing, where the device does not give a block its shared memory
-/// (the f16 paths on Turing, and in a test build of its paths).
+/// (the f16 paths on Turing, and in a test build of its paths; those of IQ1_S and IQ1_M, whose
+/// table does not fit beside the tiles, on AMD's cards).
 #[test]
 fn the_shapes_fit_the_device() {
     let Some(gpus) = gpus() else { return };
     for device in gpus {
         let kernels = Kernels::load(device).unwrap();
         let limit = device.info().max_shared_per_block_optin;
+        // The registers a block shares: of an SM, or of the four SIMDs of an AMD card's pair of
+        // compute units, which hold 1024 (the RX 7600) or 1536 for each of 32 lanes.
+        let registers = if device.info().gfx.is_some() { 4 * 1024 * 32 } else { 65536 };
         for ty in all_types() {
             for path in paths_of(&kernels, ty) {
                 let shapes = kernels.prefill_shapes(ty, path).unwrap();
@@ -961,7 +966,10 @@ fn the_shapes_fit_the_device() {
                 for shape in &shapes {
                     assert!(shape.blocks_per_sm >= 1, "{ty} {path:?} {shape:?}");
                     assert!(shape.shared_bytes <= limit);
-                    assert!(shape.registers * shape.threads <= 65536, "{ty} {path:?} {shape:?}");
+                    assert!(
+                        shape.registers * shape.threads <= registers,
+                        "{ty} {path:?} {shape:?}"
+                    );
                 }
                 assert_eq!(shapes[0].up_to_rows, u32::MAX);
                 assert!(shapes.windows(2).all(|w| w[0].up_to_rows > w[1].up_to_rows));
