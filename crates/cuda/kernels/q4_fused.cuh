@@ -87,7 +87,11 @@
 #define ARES_Q4_UP_THREADS 256
 // As ARES_MERGE_PUSH_MAX_POLLS: a peer that never arrives gives NaN instead
 // of a device that hangs for good.
+#if ARES_HIP
+#define ARES_Q4_MAX_POLLS ARES_EXPERT_MAX_POLLS
+#else
 #define ARES_Q4_MAX_POLLS 0xF0000000u
+#endif
 
 static __device__ __forceinline__ uint32_t ares_q4_value_bytes(uint32_t ty) {
     return ty == ARES_Q4_F32 ? 4u : 2u;
@@ -378,7 +382,12 @@ static __device__ __forceinline__ bool ares_q4_wait(const uint32_t* flag, uint32
         if (++polls == ARES_Q4_MAX_POLLS) {
             return false;
         }
+        ARES_POLL_PAUSE
     }
+#if ARES_HIP
+    // What the flag announces came from another device (expert_layout.cuh).
+    ares_hip_arrived();
+#endif
     return true;
 }
 
@@ -796,6 +805,7 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
             const volatile uint32_t* r = ready;
             uint32_t polls = 0;
             while (*r < need && ++polls != ARES_Q4_MAX_POLLS) {
+                ARES_POLL_PAUSE
             }
             __threadfence();
             ready_ok = *r >= need ? 1u : 0u;
