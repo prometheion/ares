@@ -11,17 +11,11 @@ Ares runs GGUF models of the newest architectures. Today it supports:
 
 Coming:
 - Qwen4-4B, Qwen4-27B (dense) and Qwen4-Flash (a mixture), all `qwen4exp`. The dense ones load and run today.
-- After the first release (step 3), in this order: #320 DeepSeek-V4.1-Flash, a very large mixture on small hardware, then #411 Mistral 5 Nano (NemoChonk-Nano-95B-A7B). DeepSeek's new parts are built as pipeline parts for the models that will share them: compressed K and V shared across layers, a sliding window beside sparse selection, hyper-connections, n-gram tables, a second drafter, FP4 experts.
+- After the first release (step 2), in this order: #320 DeepSeek-V4.1-Flash, a very large mixture on small hardware, then #411 Mistral 5 Nano (NemoChonk-Nano-95B-A7B). DeepSeek's new parts are built as pipeline parts for the models that will share them: compressed K and V shared across layers, a sliding window beside sparse selection, hyper-connections, n-gram tables, a second drafter, FP4 experts.
 
-## 1. Now: DFlash everywhere
+## 1. Before the first release
 
-In work:
-- **Draft trees** in every model: #458 Muse Glimmer's sliding-window layers (they work, but are not faster there yet). Trees are in both pipelines since #437.
-- **Faster DFlash** (#14): the drafter itself is done (replies 9 to 22 % faster on CUDA); left are few-row verification kernels, so a step of 8 to 16 rows costs little more than one.
-
-## 2. Before the first release
-
-The first release brings more testers. Before it come the bugs a user meets, the missing features testers ask for, and the speed work with the largest gains. Everything else waits until after it (step 3).
+The first release brings more testers. Before it come the bugs a user meets, the missing features testers ask for, and the speed work with the largest gains. Everything else waits until after it (step 2).
 
 - **Bugs:**
   - #491: a turn that parts at the end of a long prompt sometimes reads all of it again (in work);
@@ -42,7 +36,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
 - **Measurements for the README** (#314): the same setups for every engine, the 27B against llama.cpp and the 35B against Strata, with `tools/agent-load.py` (the 35B at Q8 and Flash-Next on one RTX 4070 with 512K context, 4 at once and about 22 GB of RAM; the 27B on two cards; the 35B and Flash-Next at once; on an RTX 4080 with about 40 GB of RAM the same plus the 27B), prompt and decode of one request, the throughput of four agents at once, and memory.
 - **The release** (#314): the workflow is built and a dry run passed (#478). It is started by hand from main once the points above are done, and brings tags, a version in `ares --version`, a minimal changelog by section (breaking changes, features, performance, bug fixes), and one server binary for Linux x86_64 that runs on CUDA (13 or newer; Turing to Blackwell) where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL.
 
-## 3. After the first release: 0.2.0
+## 2. After the first release: 0.2.0
 
 The first release is 0.1.0. Fixes for it land on `main` and come as 0.1.1, 0.1.2 and so on. All that follows here lands on `dev/0.2` and becomes 0.2.0 (`docs/dev/releases.md` on `main`).
 
@@ -57,7 +51,7 @@ One profile of the whole engine, dense models and mixtures, for three goals in t
 - the SSD: #210, K and V streamed beyond RAM, and what is left of cutting the drive's writes;
 - the prompt cache: #161, a turn asked again resumes at its prompt's end, and #455;
 - steps: #354, #341;
-- drafting: #247, #22, #456, #57, #205, #358, #359;
+- drafting: #458 (draft trees in Muse Glimmer's sliding-window layers: they work, but are not faster yet), #14 (what is left of faster DFlash: verification kernels for 8 to 16 rows), #247, #22, #456, #57, #205, #358, #359;
 - dense Qwen4: #355, #365;
 - CPU and GPU classes: #26, #209, #340, #435, and FP8 on Ada for NVFP4 files (#444, a prototype on an RTX 4070 decides);
 - LoRA: #45; Vulkan: #367, and attention for wide windows (#42);
