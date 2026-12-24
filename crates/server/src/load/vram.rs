@@ -24,7 +24,7 @@ static CAP: Mutex<Option<VramCap>> = Mutex::new(None);
 /// Sets the server's cap (`None`: none), after checking it against the
 /// devices the driver reports and `used`, the devices the models may use
 /// (`None`: all). `loads` are the models' options, which say whose devices they
-/// are ([`super::devices::vendor_of`]). A cap needs a count of what the process holds
+/// are (`load::devices::vendor_of`). A cap needs a count of what the process holds
 /// on a device: NVML's, or the amdgpu driver's. `Err` says why the cap cannot be.
 pub fn set_vram_cap(
     cap: Option<VramCap>,
