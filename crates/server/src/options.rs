@@ -560,7 +560,8 @@ pub const OPTIONS: &[Opt] = &[
         "--vram",
         "<SIZE>",
         "The most VRAM the engine may hold on a device, all loaded models together and \
-         everything the driver counts for it there (its context and the kernels' code too): \
+         everything the driver counts for it there (its context and the kernels' code too; on \
+         Vulkan devices what the kernel and the driver count for the process): \
          one size for every device it uses (10G), or a size for each device by the driver's \
          number (0:10G,1:11G; a device not named has no cap). Every plan keeps under it: \
          weights, K and V, the expert slots of a mixture of experts, step buffers, drafters and \
@@ -1140,12 +1141,17 @@ pub const OPTIONS: &[Opt] = &[
     Opt::server(
         "--log-format",
         "<text|json>",
-        "text: a line for people\n\
-         json: one JSON object for every line, for collectors\n\
+        "text: lines for people\n\
+         json: the full log, one JSON object a line, for collectors\n\
          [default: text]",
     )
     .heading("The log."),
-    Opt::server("--log-file", "<FILE>", "Append the log to this file [default: standard error]"),
+    Opt::server(
+        "--log-file",
+        "<FILE>",
+        "Append the full log to this file, with every detail, for a report of a problem; standard \
+         error keeps the short form [default: none]",
+    ),
     Opt::server(
         "--log-text",
         "",

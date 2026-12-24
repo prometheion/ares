@@ -22,7 +22,7 @@ use super::choose::{Balance, LayoutReport};
 use super::load::{read_matrix, table_shape};
 use super::part::{
     Exchange, MTP_KV, MtpBytes, MtpStep, Options, Part, PartSetup, StepEnv, declared, page_parts,
-    vram_page_bytes,
+    parcel_rows, taps_crossing, vram_page_bytes,
 };
 use super::placement::{HalfShares, Placement, PlacementError};
 use super::plan::Estimate;
@@ -438,12 +438,11 @@ impl<A: DenseArchitecture> Model for Dense<A> {
     fn links(&self) -> LinkSpec {
         let d = self.shape.n_embd as u32;
         let o = &self.options;
-        // A layer split hands a long step over in groups of `pipeline_rows`
-        // rows (`Part::plan_groups`) and any other step whole: a parcel is a
-        // group, a step shorter than two groups, or a step with drafts.
-        let (parcels, rows) = match o.pipeline_rows {
-            0 => (1, o.max_rows),
-            per => (o.max_rows.div_ceil(per), o.max_rows.min((2 * per - 1).max(o.window_rows))),
+        // A split hands a long step over in groups of `pipeline_rows` rows
+        // (`Part::plan_groups`).
+        let parcels = match o.pipeline_rows {
+            0 => 1,
+            per => o.max_rows.div_ceil(per),
         };
         if self.placement.split == Split::Tensor {
             // A tensor split sums a long step in groups of at most
@@ -462,11 +461,12 @@ impl<A: DenseArchitecture> Model for Dense<A> {
         }
         LinkSpec {
             sum_values: self.rows_per_sum() * d,
-            // A slot more than a step sends, so the sender is never held back
-            // by a receiver that still reads.
-            lane_slots: parcels + 1,
+            // A slot more than the groups of a step, so the sender is not held back by a
+            // receiver that still reads, and one for each tap of a drafter that goes with a
+            // group (`part/handover.rs`).
+            lane_slots: parcels + 1 + taps_crossing(&self.placement, o),
             // A layer split hands the residual over, all its streams.
-            lane_values: rows * self.shape.wide() as u32,
+            lane_values: parcel_rows(o) * self.shape.wide() as u32,
         }
     }
 
@@ -616,7 +616,11 @@ impl<A: DenseArchitecture> Dense<A> {
         // of the tokens its MTP block reads.
         let plan = &self.placement.devices[index];
         let mtp_here = self.placement.mtp().is_some_and(|d| d.device == index);
-        let table = if (plan.embedding || mtp_here) && self.placement.stages_rows(&self.shape) {
+        let stages = self.placement.stages_rows(&self.shape);
+        // A DFlash drafter reads the rows of the tokens its passes begin with there.
+        let dflash_here = self.options.dflash.is_some()
+            && self.placement.draft.as_ref().is_some_and(|d| d.device == index);
+        let table = if (plan.embedding || mtp_here) && stages || dflash_here {
             let mut shared = self.table.lock().unwrap_or_else(|e| e.into_inner());
             if shared.is_none() {
                 let m = &weights.embedding;

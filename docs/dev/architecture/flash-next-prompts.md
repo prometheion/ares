@@ -489,7 +489,12 @@ checkpoints named in the record (saves inside the step: slot, place, position), 
   next turn goes on from) get them. The commit names each in order and makes room for it as a save at
   a step's end does, so a later one pushes an earlier one out as after cuts. (Taken all at once, a
   9821-row first turn kept the checkpoint at 8192 and lost its anchor, and the next turn replayed 1635
-  rows instead of 99; `real_cache`'s Flash-Next test asserts fewer than 256.)
+  rows instead of 99; `real_cache`'s Flash-Next test asserts fewer than 256.) The places a step
+  has been given count while the next is taken, so a step saves no more than the cache has places
+  for (#491).
+- *Replayed rows* save inside a pass as computed ones do. Until #491 they were cut at every
+  checkpoint they passed, 8192 rows a pass: 99 328 of them took 141 s where the prompt read anew,
+  24 858 rows a pass, took 123 s.
 - *Without another place*, with a level on SSD, a save inside takes the place whose checkpoint went
   and that the step's own restore reads (`Cache::reserve`; without a drive the anchor there would keep
   the request's end state out with nowhere to keep it). The record's copies run on the device's stream

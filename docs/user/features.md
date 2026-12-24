@@ -17,11 +17,11 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Context | `--context`, or the model's own (262 144) as far as VRAM holds it | `--context`, or the model's own as far as the indexer's keys fit in VRAM and K and V in RAM ([options.md](options.md#sequence-state)) |
 | Past the trained context | YaRN, from the file's `rope.scaling` keys, or when `--max-request-context` lets one request hold more than the model's own context: the factor rounded up to 2, 4 and so on ([models.md](models.md#past-the-trained-context)) | the same; the indexer's keys and the MTP block too |
 | MTP drafts | the block in the model file or in a file of its own | the same, also Strata's packing ([models.md](models.md#drafters)) |
-| DFlash2 drafts | chains or best-first draft trees, one card or tensor split | chains or best-first draft trees, one card or both cards on every layer |
+| DFlash2 drafts | chains or best-first draft trees, in every placement | chains or best-first draft trees, one card or both cards on every layer |
 | Prompt cache | RAM and SSD levels | RAM and SSD levels; its RAM is what the expert tier leaves |
 | Images | with `--mmproj`; Muse Glimmer through its own projector; video is refused by name | with `--mmproj`; a dense Qwen4 too |
 | N-gram table from another file | `--ngram-table` reads the 35B's table in BF16, Q8_0, Q5_1 or IQ4_NL from a file or, by type, one that is fetched in place of the quant's own; a quant without its second file runs ([models.md](models.md#the-35bs-n-gram-table-from-another-file)) | the same (Qwen4 35B-A3B) |
-| Vulkan (`--backend vulkan`) | one card; images with `--mmproj`, DFlash2 | one card or split by layers, K and V in RAM, the MTP block and DFlash2, images with `--mmproj`; no tensor split ([hardware.md](hardware.md#vulkan)) |
+| Vulkan (`--backend vulkan`) | one card or split by layers; the MTP block and DFlash2, images with `--mmproj`; no tensor split | one card or split by layers, K and V in RAM, the MTP block and DFlash2, images with `--mmproj`; no tensor split ([hardware.md](hardware.md#vulkan)) |
 | AMD cards through HIP (`--backend hip`) | untested on any card, for testers; one card or split ([hardware.md](hardware.md#amd-cards-through-hip)) | untested; one card or split by layers |
 | LoRA adapters | llama.cpp GGUF adapters (`--lora`, `--lora-scaled`), scales per request (`lora`) or by `/lora-adapters`; dense projections, stream mixers, shared experts, the output head and the token embedding ([options.md](options.md#lora-adapters)); routed experts, the router, convolution taps, the n-gram table and the MTP block are refused by name | the same |
 
@@ -56,7 +56,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Prefix cache | automatic, shared by all requests, with checkpoints of the recurrent state; `cache_prompt: false` keeps a request out |
 | Checkpoints | after the system prompt and tools, at every message boundary, every 8192 tokens, and at the end of the last message where that costs no step (otherwise, and on a mixture reading a prompt layer by layer, at the page boundary before it): a repeated prompt computes only the tokens after it, also from the drive ([sequence-state.md](../dev/architecture/sequence-state.md#checkpoints)) |
 | Claude Code's billing stamp | pinned on `/v1/messages` as upstream llama.cpp does, so its turns hit the cache |
-| Prompt cache in RAM | inside `--ram`, the first user to give way; two checkpoint places always kept (the newest and the one its request resumed from), so both a conversation that goes on and one that forks resume near the end ([prompt-cache.md](../dev/architecture/prompt-cache.md#ram-and-the-drive)) |
+| Prompt cache in RAM | inside `--ram`, the first user to give way; two checkpoint places always kept, for those that spare the next requests the most tokens (as a rule the end of the last prompt and where its request resumed), so both a conversation that goes on and one that forks resume near the end ([prompt-cache.md](../dev/architecture/prompt-cache.md#ram-and-the-drive)) |
 | Prompt cache on SSD | `--cache <DIR>`, `--cache-size`, `--cache-write-budget`: a conversation resumes after an unload and a restart, an earlier turn from its own checkpoint ([options.md](options.md#prompt-cache-on-the-ssd)) |
 | One RAM limit | `--ram` covers all page-locked memory; memory goes back when the machine needs it; a container's or systemd scope's limit is kept (cgroup v2 and v1) ([options.md](options.md#host-memory)) |
 | A VRAM cap | `--vram` caps what the engine holds on each device; a card that drives a display or that other programs use keeps a reserve ([hardware.md](hardware.md#vram)) |
@@ -95,7 +95,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | The line | `--queue <N>` bounds it (503 with `Retry-After`); `--timeout` for slow clients ([options.md](options.md#the-line-of-requests)) |
 | Watchdog | a step longer than `--watchdog` (600 s) ends its requests with 503, and the server restarts in place |
 | Step profile | `--step-profile <STEPS>`: a log line of where a device's steps go ([options.md](options.md#the-line-of-requests)) |
-| Logs and metrics | a request's timings as llama.cpp prints them, the progress of long prompts, every refusal with its reason; Prometheus metrics ([quickstart.md](quickstart.md#logs-and-metrics)) |
+| Logs and metrics | a short log for people: a start in about 15 lines, a line for each request, the progress of whatever takes long, every refusal with its reason; the full log in a file or as JSON; Prometheus metrics ([quickstart.md](quickstart.md#logs-and-metrics)) |
 | Checking a preset | `ares --check-preset <FILE>`: the file and each model's metadata checked without loading or touching a device; exit 0, or a line for every problem ([options.md](options.md)) |
 | The options as data | `ares --help-json`: every option with its flag, key, kind, choices, default and scope, and the build's model architectures ([options.md](options.md)) |
 | Version | `ares --version` names the release's tag and commit, or the commit of any other build, and the build day; so do the log's first line and `/props` |

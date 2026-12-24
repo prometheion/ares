@@ -357,8 +357,11 @@ impl World {
             self.forget(dropped.and_then(|d| d.checkpoint));
             let tail = PrefixIndex::tail_hash(prior, rest);
             assert_eq!(live.state_at, len as u64);
-            self.capture(tail, &live.tokens[..len], live.state, live.owner);
-            self.ended.push(live.tokens[..len].to_vec());
+            // It ended inside the tail of another text, which stays the only one on the page.
+            if self.index.tail(tail).is_some() {
+                self.capture(tail, &live.tokens[..len], live.state, live.owner);
+                self.ended.push(live.tokens[..len].to_vec());
+            }
         }
         live.seq.release(&mut self.pool);
     }

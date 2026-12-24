@@ -803,6 +803,23 @@ fn a_json_object_that_is_no_call_stays_text() {
     assert_eq!((got.calls.len(), unread), (2, 0));
 }
 
+/// The brace is held as the possible start of a call without its marker; the
+/// marker that shows it was none must still open its own call.
+#[test]
+fn a_brace_right_before_the_marker_does_not_hide_the_call() {
+    for before in ["Open it with {", "{", "{ ", "{\"", "{}", "if (x) {\n"] {
+        let text = format!(
+            "{before}<tool_call>\n{{\"name\": \"now\", \"arguments\": {{}}}}\n</tool_call>"
+        );
+        for parallel in [true, false] {
+            let (got, unread) = json_drift(&text, parallel);
+            assert_eq!(calls(&got), [call("now", "{}")], "{text:?}");
+            assert_eq!(got.content, before.trim_end(), "{text:?}");
+            assert_eq!(unread, 0, "{text:?}");
+        }
+    }
+}
+
 #[test]
 fn a_reply_that_read_a_json_object_as_text_counts_it_unread() {
     let (_, unread) = json_drift(&format!("Example: {BARE} done."), true);

@@ -59,7 +59,8 @@ body:
       label: The JSON report
       description: >-
         Attach the .json file (drag it into this box; GitHub takes .json files), or paste it.
-        If the check failed or crashed, attach the .log file beside it as well.
+        If the check failed or crashed, attach the .log file beside it as well. It has every detail.
+        Of a server, attach the file of --log-file: what the terminal shows is only the short form.
     validations:
       required: true
   - type: textarea

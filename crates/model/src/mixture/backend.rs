@@ -328,7 +328,8 @@ impl MixtureGpu for Vulkan {
     }
 
     fn memory_limit(device: &ares_vulkan::Device) -> u64 {
-        ares_gpu::Device::<Vulkan>::mem_info(device).map_or(0, |(_, total)| total)
+        let total = ares_gpu::Device::<Vulkan>::mem_info(device).map_or(0, |(_, total)| total);
+        super::memory_of(total, ares_gpu::vulkan_vram_limit(device.ordinal()))
     }
 }
 

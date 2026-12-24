@@ -286,11 +286,14 @@ the same card. No measured run of several models against another engine exists.
   20 (Turing) runs as well: a tester's RTX 2080 Ti served Flash-Next at about 25 tokens a second
   ([#26](https://github.com/prometheion/ares/issues/26)).
   AMD through Vulkan (`--backend vulkan`) for the 27B, Flash-Next and Qwen4-35B, with experts in
-  VRAM, RAM and the SSD and DFlash2, but no tensor split ([hardware.md](hardware.md#vulkan)). This
-  path is partly proven: a tester's RX 9070 XT decodes Qwen4-35B at 47 to 74 tokens a second. It
-  read prompts at only 97 before a mixture's prompts ran in wide steps
-  ([#513](https://github.com/prometheion/ares/pull/513)); no AMD card has been measured
-  since. Intel and integrated GPUs are not supported yet; they are planned for 0.2.0.
+  VRAM, RAM and the SSD and DFlash2, on one card or split by layers over several, but no tensor
+  split ([hardware.md](hardware.md#vulkan)). This
+  path is partly proven: a tester's RX 9070 XT decodes Qwen4-35B at 47 to 74 tokens a second, and
+  reads prompts of 26 100 tokens at 1760 to 1845
+  ([#486](https://github.com/prometheion/ares/issues/486)), where it read them at 97 before a mixture's
+  prompts ran in wide steps ([#513](https://github.com/prometheion/ares/pull/513)). Several AMD
+  cards, and an AMD card beside another, have not run. Intel and integrated GPUs are not
+  supported yet; they are planned for 0.2.0.
 - **Strata**: Windows, Linux and Mac; NVIDIA RTX 20 to 50, AMD RX 7700 to 7900, RX 9060 and 9070,
   AI PRO R9700 (RX 6800 and 6900 experimental), Intel Arc on Linux, Apple Silicon, Strix Halo, DGX
   Spark ([Strata's README](https://github.com/Niko1221/Strata/blob/4f07a6b18/README.md#supported-hardware), its supported hardware).

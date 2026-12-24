@@ -188,6 +188,8 @@ pub struct SsdConfig {
     /// Runs on the writer's thread before each record it writes: the slow drive of the tests.
     /// `None` in an engine.
     pub before_write: Option<SsdGate>,
+    /// As [`SsdConfig::before_write`], on a reader's thread before each record it reads.
+    pub before_read: Option<SsdGate>,
 }
 
 /// What the writer runs before each record ([`SsdConfig::before_write`]).
@@ -259,6 +261,7 @@ impl SsdConfig {
             write_budget: None,
             log: None,
             before_write: None,
+            before_read: None,
         }
     }
 }
@@ -331,6 +334,7 @@ struct Shared {
     /// What waits for the writer.
     queue: WriteQueue,
     before_write: Option<SsdGate>,
+    before_read: Option<SsdGate>,
 }
 
 impl Shared {
@@ -538,10 +542,13 @@ struct ReadDone {
     ns: u64,
 }
 
-fn reader(jobs: Arc<Mutex<Receiver<ReadJob>>>, done: Sender<ReadDone>) {
+fn reader(shared: Arc<Shared>, jobs: Arc<Mutex<Receiver<ReadJob>>>, done: Sender<ReadDone>) {
     loop {
         let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
         let Ok(ReadJob { job, index, located, mut parts }) = job else { break };
+        if let Some(gate) = &shared.before_read {
+            (gate.0)();
+        }
         let begun = Instant::now();
         let stored = located.parts();
         let mut ok = stored.len() == parts.len();
@@ -817,6 +824,7 @@ impl Ssd {
             sync_ns: AtomicU64::new(0),
             queue: WriteQueue::default(),
             before_write: config.before_write.clone(),
+            before_read: config.before_read.clone(),
         });
         let (day_done, from_day) = mpsc::channel();
         let (writer_done, from_writer) = mpsc::channel();
@@ -830,8 +838,9 @@ impl Ssd {
         let reader_jobs = Arc::new(Mutex::new(reader_jobs));
         let mut readers = Vec::new();
         for i in 0..READERS {
-            let (jobs, done) = (reader_jobs.clone(), reader_done.clone());
-            readers.push(spawn(&format!("ares-cache-read-{i}"), move || reader(jobs, done))?);
+            let (shared, jobs, done) = (shared.clone(), reader_jobs.clone(), reader_done.clone());
+            readers
+                .push(spawn(&format!("ares-cache-read-{i}"), move || reader(shared, jobs, done))?);
         }
         Ok(Self {
             shared,
@@ -943,6 +952,11 @@ impl Ssd {
             pending: self.writing as u64,
             ..self.counters
         }
+    }
+
+    /// The runs and checkpoints asked for so far.
+    pub(super) fn imports(&self) -> u64 {
+        self.counters.imports
     }
 
     /// Whether anything is on its way: the conductor does not sleep for long

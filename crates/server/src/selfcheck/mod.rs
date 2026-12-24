@@ -34,7 +34,6 @@ mod text;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-use ares_cuda::Vendor;
 use serde::Serialize;
 
 use self::bench::{Plan, Scenario};
@@ -109,11 +108,16 @@ pub struct Options {
 }
 
 impl Options {
-    /// Whose cards the check drives beside Vulkan's ([`machine::native_of`]), which is what `--vram`
-    /// counts: a check takes an AMD card this build has kernels for, tested or not, where a
-    /// server by itself takes Vulkan ([`crate::load::vendor_of`]).
-    pub fn vendor(&self) -> Vendor {
-        machine::native_of(self.backend).vendor().unwrap_or(Vendor::Nvidia)
+    /// The load whose devices `--vram` is held against: the backend asked for, or the one a server
+    /// takes by itself, but HIP where the check drives it ([`machine::native_of`]): a check takes
+    /// an AMD card this build has kernels for, tested or not, where a server takes Vulkan.
+    pub fn capped(&self) -> LoadOptions {
+        let hip = || Some(machine::native_of(None)).filter(|native| *native == Backend::Hip);
+        LoadOptions {
+            devices: self.devices.clone(),
+            backend: self.backend.or_else(hip),
+            ..LoadOptions::new("")
+        }
     }
 
     /// The facts of the machine as a load takes them.
@@ -710,8 +714,13 @@ type Placement = (&'static str, Vec<u32>, SplitKind);
 
 /// The placements of the correctness run on the devices of `native` (`cuda` or `hip`) this build
 /// runs (each alone, then all of them in a tensor split and in a layer split) and
-/// on the Vulkan devices (each alone).
-fn placements((native, devices): (&'static str, &[u32]), vulkan: &[u32]) -> Vec<Placement> {
+/// on the Vulkan devices (each alone, then `cards`, those of them that are a
+/// GPU of their own, in a layer split).
+fn placements(
+    (native, devices): (&'static str, &[u32]),
+    vulkan: &[u32],
+    cards: &[u32],
+) -> Vec<Placement> {
     let mut placements: Vec<Placement> =
         devices.iter().map(|&d| (native, vec![d], SplitKind::Single)).collect();
     if devices.len() >= 2 {
@@ -719,7 +728,27 @@ fn placements((native, devices): (&'static str, &[u32]), vulkan: &[u32]) -> Vec<
         placements.push((native, devices.to_vec(), SplitKind::Layer));
     }
     placements.extend(vulkan.iter().map(|&d| ("vulkan", vec![d], SplitKind::Single)));
+    if cards.len() >= 2 {
+        placements.push(("vulkan", cards.to_vec(), SplitKind::Layer));
+    }
     placements
+}
+
+/// Of the Vulkan devices `ordinals`, one for each GPU: a GPU that two drivers list is two devices
+/// (told by its PCI address), which a split would load twice.
+fn cards_of(devices: &[&VulkanDevice], ordinals: &[u32]) -> Vec<u32> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut cards = Vec::new();
+    for device in devices.iter().filter(|d| ordinals.contains(&d.ordinal)) {
+        if let Some(pci) = device.pci.as_deref() {
+            if seen.contains(&pci) {
+                continue;
+            }
+            seen.push(pci);
+        }
+        cards.push(device.ordinal);
+    }
+    cards
 }
 
 /// Sets `model` to load on `backend` (`cuda`, `hip` or `vulkan`), as `--backend` names it: the
@@ -860,7 +889,7 @@ async fn correctness(options: &Options, progress: &mut Progress<'_>) {
             None => vulkan.push(ordinal),
         }
     }
-    let planned = placements((native, &runnable), &vulkan);
+    let planned = placements((native, &runnable), &vulkan, &cards_of(&listed, &vulkan));
     if planned.is_empty() {
         progress.report.correctness = checks;
         return;
@@ -1121,10 +1150,24 @@ mod tests {
 
     #[test]
     fn placements_cover_each_device_and_both_splits() {
-        assert!(placements(("cuda", &[]), &[]).is_empty());
-        assert_eq!(placements(("cuda", &[1]), &[]), vec![("cuda", vec![1], SplitKind::Single)]);
-        assert_eq!(placements(("hip", &[1]), &[]), vec![("hip", vec![1], SplitKind::Single)]);
-        let two = placements(("cuda", &[0, 1]), &[0]);
+        assert!(placements(("cuda", &[]), &[], &[]).is_empty());
+        assert_eq!(
+            placements(("cuda", &[1]), &[], &[]),
+            vec![("cuda", vec![1], SplitKind::Single)]
+        );
+        assert_eq!(placements(("hip", &[1]), &[], &[]), vec![("hip", vec![1], SplitKind::Single)]);
+        let vulkan = placements(("cuda", &[]), &[0, 1, 2], &[0, 2]);
+        assert_eq!(vulkan.len(), 4);
+        assert_eq!(vulkan[3], ("vulkan", vec![0, 2], SplitKind::Layer));
+        // Devices 0 and 1 are one GPU under two drivers.
+        let at = |ordinal, pci: &str| VulkanDevice {
+            pci: Some(pci.into()),
+            ..vulkan_device(ordinal, "discrete")
+        };
+        let (a, b, c) = (at(0, "0000:01:00.0"), at(1, "0000:01:00.0"), at(2, "0000:06:00.0"));
+        assert_eq!(cards_of(&[&a, &b, &c], &[0, 1, 2]), [0, 2]);
+        assert_eq!(cards_of(&[&a, &b, &c], &[1, 2]), [1, 2]);
+        let two = placements(("cuda", &[0, 1]), &[0], &[0]);
         assert_eq!(two.len(), 5);
         assert_eq!(two[2], ("cuda", vec![0, 1], SplitKind::Tensor));
         assert_eq!(two[3], ("cuda", vec![0, 1], SplitKind::Layer));
@@ -1196,13 +1239,13 @@ mod tests {
 
     #[test]
     fn a_checks_vram_cap_counts_the_cards_the_check_drives() {
-        let vendor = |backend| Options { backend, ..blank_options() }.vendor();
-        assert_eq!(vendor(Some(Backend::Hip)), Vendor::Amd);
-        assert_eq!(vendor(Some(Backend::Cuda)), Vendor::Nvidia);
-        // By itself, and beside Vulkan, whatever the survey says the check drives.
-        for asked in [None, Some(Backend::Vulkan)] {
-            assert_eq!(Some(vendor(asked)), machine::native_of(asked).vendor());
+        let capped = |backend| Options { backend, ..blank_options() }.capped().backend;
+        for asked in [Backend::Hip, Backend::Cuda, Backend::Vulkan] {
+            assert_eq!(capped(Some(asked)), Some(asked));
         }
+        // By itself HIP where the check drives it, else what a server takes.
+        let drives_hip = machine::native_of(None) == Backend::Hip;
+        assert_eq!(capped(None), drives_hip.then_some(Backend::Hip));
     }
 
     fn blank_options() -> Options {

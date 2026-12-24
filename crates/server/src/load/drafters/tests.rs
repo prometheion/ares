@@ -13,7 +13,7 @@ use super::super::fetch::hub_server::{Act, SOURCE, Server, file_of, pace, scratc
 use super::*;
 use crate::load::DeviceLoader;
 use crate::models::Loader;
-use crate::plan::Backend;
+use crate::plan::{Backend, SplitKind};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -309,6 +309,8 @@ fn a_model_with_both_drafters_compares_them_once() {
     let first = w.plan();
     assert_eq!(first.asks.lineups, [BOTH, MTP, DFLASH, NONE]);
     assert_eq!((first.asks.default, first.asks.open.len()), (MTP, 2));
+    // Two forms of each, counted together, and four lineups of up to three looks.
+    assert_eq!((first.asks.steps(), first.asks.most()), (2 + 4 * 3, LIMIT));
     let said = announced(&first);
     for words in [
         "the form that is kept of the mtp drafter (MTP/mtp.gguf of someone/Model-GGUF: Q4 (",
@@ -397,6 +399,151 @@ fn a_first_load_measures_and_a_second_one_does_not() {
     assert_eq!(again.drafting().active, drafting.active);
     again.unload();
     assert_eq!(*asked.borrow(), [names.len()], "one load");
+}
+
+/// What the log says of a start with the options of `w`, its fetch and its load by `one`, to people
+/// and in full.
+fn started(
+    w: &World,
+    stop: &AtomicBool,
+    one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
+) -> (String, String) {
+    // The accounts of loads are the process's, so each test has a model of its own.
+    let model = &*w.root.file_name().unwrap().to_string_lossy();
+    // Another start is another process.
+    RETRIED.lock().unwrap().retain(|path| !path.starts_with(&w.root));
+    UNFETCHED.lock().unwrap().retain(|path, _| !path.starts_with(&w.root));
+    crate::say::tests::logged(|| {
+        crate::progress::begin(model);
+        w.fetch().unwrap();
+        crate::progress::finish();
+        crate::progress::begin(model);
+        let loaded = load(&w.options, Mode::Decide, false, stop, &|_| None, one).unwrap();
+        super::super::log_end(&loaded, stop);
+        let load = crate::progress::finish();
+        crate::progress::ready_at(model, &load, "http://here", true);
+        loaded.unload();
+    })
+}
+
+fn on_the_host(options: &LoadOptions) -> Result<Loaded, LoadError> {
+    super::super::host::load(options, Instant::now())
+}
+
+/// What the log says to people of a first load that measures: the block before the first of its
+/// loads, a line for each step, and the block at the end with what was chosen, with the warnings of
+/// the load that serves. A second load has none of it.
+#[test]
+fn a_first_load_says_that_it_is_one_and_how_far_it_is() {
+    let mut w = world_with("both-said", true, Some(&dflash_file()));
+    w.options.context = Some(4096);
+    let mut loads = 0;
+    let mut one = |options: &LoadOptions| {
+        loads += 1;
+        tracing::warn!(target: "ares_server::load::ram", "load {loads} shrinks a tier");
+        on_the_host(options)
+    };
+    let (short, full) = started(&w, &STOP, &mut one);
+    let at = |what: &str| short.find(what).unwrap_or_else(|| panic!("no '{what}' in {short}"));
+    let begins = at("FIRST START of ");
+    assert!(short.contains("up to about 10 minutes") || short.contains("up to about 9 minutes"));
+    assert!(short.contains("It is done once") && short.contains("add\n    --drafters none"));
+    assert!(at("Download  mtp.gguf") < begins && begins < at("Step 1 of up to "), "{short}");
+    assert!(short.contains("--drafters none starts without one"), "{short}");
+    assert_eq!(short.matches("FIRST START").count(), 1, "{short}");
+    assert!(at("Step 1 of up to ") < at("Step 2 of up to "), "{short}");
+    assert!(short.contains(": times answers without a drafter"), "{short}");
+    assert!(short.contains(" tok/s written"), "{short}");
+    assert!(full.contains("\"event\":\"first_start\"") && !full.contains("====="), "{full}");
+    assert!(full.contains("\"event\":\"load_step\"") && !full.contains("It is done once"));
+    let last = format!("load {loads} shrinks a tier");
+    assert!(at(&last) < at("  READY after "), "{short}");
+    assert_eq!(short.matches("shrinks a tier").count(), 1, "{short}");
+    assert!(short.contains("  Chosen: answering with"), "{short}");
+    assert!(short.contains("The server answers on http://here"), "{short}");
+
+    // Where that ended in doubt a later start measures again, which is not the first.
+    let again = short.contains("the next start measures once more");
+    let (short, _) = started(&w, &STOP, &mut on_the_host);
+    assert!(!short.contains("FIRST START"), "{short}");
+    assert_eq!(short.contains("Step "), again, "{short}");
+    assert_eq!(short.contains("Ready     after ") && short.contains(", listening on http"), !again);
+}
+
+/// A first start that a stop ends keeps nothing and is ready for nobody, also where the forms were
+/// chosen before; the next one is a first start again.
+#[test]
+fn a_first_load_that_is_stopped_is_not_ready() {
+    let mut w = world_with("stopped-said", true, Some(&dflash_file()));
+    w.options.context = Some(4096);
+    w.fetch().unwrap();
+    for files in w.plan().parts.iter().filter_map(|part| part.files.as_ref()) {
+        files.keep(Q4, "chosen").unwrap();
+    }
+    let stop = AtomicBool::new(false);
+    let mut loads = 0;
+    let mut one = |options: &LoadOptions| {
+        loads += 1;
+        let loaded = on_the_host(options);
+        stop.store(loads == 2, Ordering::Release);
+        loaded
+    };
+    let (short, _) = started(&w, &stop, &mut one);
+    assert!(short.contains("FIRST START") && short.contains("Step 2 of up to "), "{short}");
+    assert!(!short.contains("READY after") && !short.contains("usual time.\n  The"), "{short}");
+    assert!(!short.contains("http://here"), "{short}");
+    let (short, _) = started(&w, &STOP, &mut on_the_host);
+    assert!(short.contains("FIRST START") && short.contains("READY after"), "{short}");
+}
+
+/// Without the network nothing is measured, and nothing says so.
+#[test]
+fn a_first_load_without_its_drafter_is_an_ordinary_one() {
+    let mut w = world_with("offline-said", true, None);
+    w.options.context = Some(4096);
+    w.server.leave();
+    let (short, _) = started(&w, &STOP, &mut on_the_host);
+    assert!(!short.contains("FIRST START") && !short.contains("READY after"), "{short}");
+    assert!(
+        short.contains("Ready     after ") && short.contains("WARNING: drafter mtp"),
+        "{short}"
+    );
+}
+
+/// With a drafter by name only its form is measured. Where that stays open the next start says that
+/// it measures again, not that it is the first, and the option that was given is not to be added.
+#[test]
+fn a_later_load_that_measures_again_is_no_first_one() {
+    let mut w = world_with("named-said", true, None);
+    w.options.context = Some(4096);
+    w.options.drafters = Some(vec![Drafter::Mtp]);
+    let (first, _) = started(&w, &STOP, &mut on_the_host);
+    assert!(first.contains("FIRST START"), "{first}");
+    assert!(first.contains("names now by\n    --drafters none"), "{first}");
+    assert!(first.contains("the next start measures once more"), "{first}");
+    let (second, _) = started(&w, &STOP, &mut on_the_host);
+    assert!(second.contains("MEASURING ONCE MORE") && !second.contains("FIRST START"), "{second}");
+}
+
+/// A decision that was late as often as it is tried is kept, and one before that is left open.
+#[test]
+fn a_late_decision_is_settled_after_its_last_try() {
+    let w = world("late-said");
+    w.fetch().unwrap();
+    let plan = w.plan();
+    for again in [true, false] {
+        let chosen = Chosen { form: Q4, measured: Vec::new(), how: How::Late("late".to_owned()) };
+        let (said, _) = crate::say::tests::logged(|| {
+            crate::progress::begin("a-model-that-is-late");
+            crate::progress::first_start(LIMIT, false, "");
+            crate::progress::begin_tries(1, vec!["mtp"]);
+            keep_chosen(plan.files(0), &chosen);
+            let load = crate::progress::finish();
+            crate::progress::ready_at("a-model-that-is-late", &load, "http://here", true);
+        });
+        assert_eq!(said.contains("the next start measures once more"), again, "{said}");
+        assert_eq!(said.contains("next start with these settings takes the usual"), !again);
+    }
 }
 
 /// Without a drafter that could not be had the others are compared, and that is kept apart: once it
@@ -754,6 +901,11 @@ fn a_verdict_that_cannot_be_written_holds_until_the_server_stops() {
     let dir = w.root.join(DRAFTERS);
     let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
     mode(0o555);
+    // Root writes there all the same (CI's container runs the tests as root).
+    if fs::write(dir.join("probe"), "").is_ok() {
+        mode(0o755);
+        return;
+    }
     let path = w.plan().keep.unwrap().0;
     let (first, _) = loads_unless(&w, false, &|_| None);
     let (second, asked) = loads_unless(&w, false, &|_| None);
@@ -943,12 +1095,11 @@ fn mistakes_of_the_options_are_refused_before_a_request() {
         fetch(&w.hub, &options, false, &STOP).unwrap_err().to_string()
     };
     let dflash = || Some(vec![Drafter::Dflash]);
-    let error = refused(&|o| (o.drafters, o.split) = (dflash(), Some(SplitKind::Layer)));
-    assert!(error.contains("not built for a layer split"), "{error}");
-    // A DFlash drafter passes the check on Vulkan; where a driver fails is the load's to
+    // A DFlash drafter passes the check under a layer split and on Vulkan; where a driver fails is the load's to
     // report.
     let mut vulkan = w.options.clone();
     vulkan.drafters = dflash();
+    vulkan.split = Some(SplitKind::Layer);
     vulkan.backend = Some(Backend::Vulkan);
     let gguf = Gguf::open(&vulkan.model).unwrap();
     check(&gguf, &vulkan).unwrap_or_else(|e| panic!("DFlash on Vulkan: {e}"));
@@ -1130,7 +1281,7 @@ fn dense(block: bool) -> Vec<u8> {
 }
 
 #[test]
-fn nothing_is_fetched_or_chosen_for_a_layer_split_which_has_no_place_for_the_block() {
+fn a_layer_split_drafts_with_what_every_placement_drafts_with() {
     let root = scratch("drafters-layer");
     let of = |block: bool, list: Option<Vec<Drafter>>, split: Option<SplitKind>| {
         let options = LoadOptions { split, ..by_path(&root, &dense(block), list) };
@@ -1138,32 +1289,16 @@ fn nothing_is_fetched_or_chosen_for_a_layer_split_which_has_no_place_for_the_blo
         let (found, others) = wanted(&options, &gguf).map_err(|e| e.to_string())?;
         Ok::<_, String>((found.len(), others))
     };
-    let (layer, mtp) = (Some(SplitKind::Layer), || Some(vec![Drafter::Mtp]));
-    assert_eq!(of(true, None, None), Ok((1, vec![])), "the block of the file, by default");
-    assert_eq!(of(true, None, Some(SplitKind::Tensor)), Ok((1, vec![])));
-    assert_eq!(of(true, None, layer), Ok((0, vec![Drafter::Mtp])), "it is left to the load");
-    assert_eq!(of(true, mtp(), layer), Ok((0, vec![Drafter::Mtp])));
-    assert_eq!(of(false, None, layer), Ok((0, vec![])));
-    let error = of(false, mtp(), layer).unwrap_err();
-    assert!(error.contains("none is fetched for a layer split"), "{error}");
-    // The load takes the block as it is, and says that the model drafts with it (`/props`).
-    let options = LoadOptions { split: layer, ..by_path(&root, &dense(true), None) };
-    let left = plan_of(&options, Mode::Decide);
-    assert_eq!((left.settled(), left.open().len()), (vec![Drafter::Mtp], 0));
-    assert!(left.as_is && !left.compares() && left.left_out.is_empty(), "{left:?}");
-    let asked = std::cell::RefCell::new(Vec::new());
-    let mut one = |options: &LoadOptions| {
-        asked.borrow_mut().push(options.drafters.clone());
-        super::super::host::load(options, Instant::now())
-    };
-    let loaded = load(&options, Mode::Decide, false, &STOP, &|_| None, &mut one).unwrap();
-    let drafting = loaded.drafting().clone();
-    loaded.unload();
-    assert_eq!(*asked.borrow(), [None], "loaded once, as it was asked");
-    assert_eq!(drafting.active, ["mtp"], "{drafting:?}");
-    assert!(drafting.left_out.is_empty(), "{drafting:?}");
-    let without = LoadOptions { split: layer, ..by_path(&root, &dense(false), None) };
-    assert!(plan(&without, Mode::Decide, &STOP).unwrap().is_none(), "nothing drafts");
+    let mtp = || Some(vec![Drafter::Mtp]);
+    for block in [true, false] {
+        for list in [None, mtp()] {
+            let anywhere = of(block, list.clone(), None);
+            for split in [SplitKind::Tensor, SplitKind::Layer] {
+                assert_eq!(of(block, list.clone(), Some(split)), anywhere, "{block} {split:?}");
+            }
+        }
+    }
+    assert_eq!(of(true, None, Some(SplitKind::Layer)), Ok((1, vec![])), "the block of the file");
 }
 
 /// What a form got right: so many of `chains` chains of one draft.

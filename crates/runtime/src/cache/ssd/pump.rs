@@ -779,11 +779,30 @@ impl Cache {
             self.free(place);
             return false;
         }
+        self.anchors.landed(hash);
         // Until a prompt finds it in the index, it is not asked for again:
         // a trim that took it before would make the prompt read it again and
         // again ([`Cache::want_state`]).
         self.ssd.as_mut().expect("checked above").cut(Some(hash));
         true
+    }
+
+    /// The runs that come back from the drive give way: they end where they are, and the pages
+    /// they hold are the index's alone, so that a request that runs gets them. Whether any had
+    /// pages. The requests that wait for them go on with what the cache has. A run is for one
+    /// that waits, and what runs goes before it: until 2026-12-23 a run held its pages, and a
+    /// running request that found no other was ended as one that fills the pool alone, in the
+    /// middle of its reply (#491, `tests/cache/histories.rs`).
+    pub(crate) fn runs_give_way(&mut self, pool: &mut PagePool) -> bool {
+        let Some(ssd) = &mut self.ssd else { return false };
+        let mut gave = false;
+        for job in ssd.jobs.iter_mut().filter(|job| !job.held.pages().is_empty()) {
+            // The next round takes it off the list, once its reads are back.
+            job.failed |= job.done < job.pages.len();
+            std::mem::take(&mut job.held).release(pool);
+            gave = true;
+        }
+        gave
     }
 
     /// Lets go of the pages of the runs that ended in the last pump: the
@@ -855,10 +874,11 @@ impl Cache {
         if let Some(evicted) = gone {
             self.forget(evicted);
         }
-        if let (true, Some((_, place, state_ok))) = (with_state, state)
-            && !(came && state_ok && self.hang(hash, place, owner, false))
-        {
-            self.free(place);
+        if let (true, Some((_, place, state_ok))) = (with_state, state) {
+            match came && state_ok && self.hang(hash, place, owner, false) {
+                true => self.anchors.landed(hash),
+                false => self.free(place),
+            }
         }
         match (came, &mut self.in_ram) {
             (true, Some(ram)) if ram.get(hash).is_none() => {

@@ -53,7 +53,14 @@ instead.
 - It stops at its floor. The floor keeps no far pages (#200): a conversation whose far pages
   went reads its history again, or from the drive with `--cache`. What that costs is in
   [`qwen4-35b.md`](../experiments/qwen4-35b.md).
-- Of its checkpoints, the one used last goes last (`give_up_index_checkpoint`).
+- The floor's two places have their room in the limit. The K and V of running sequences may take it;
+  when they gave it back and the tier of experts was left above its allowance, the tier gives the
+  difference before anything asks for a place (`Conductor::keep_the_floor`,
+  `Model::make_room_for_places`). The places a step saves into are locked right after the look for
+  their room (`Cache::hold_saves`): the tier and the machine's watcher change the books meanwhile, and
+  a lock that failed as the step was handed over took the engine down.
+- Of its checkpoints, the one that is likely to spare the next requests the fewest rows goes first
+  (`Cache::next_to_go`, [`sequence-state.md`](sequence-state.md#which-go-first)).
 
 **The conversation kept above the tier** (#246, the owner, 2026-12-09; chosen by #332). The far
 K and V of one conversation outrank the tier of experts: its next turn finds its history in the
@@ -66,6 +73,8 @@ long conversation does not displace it: 80k tokens held one request ago score 40
 side request's few hundred. A newer conversation takes the rank once it holds more than the older
 one's score. Without a noted end (the warm-up, tests that publish texts) it is the chain that
 ends at the most recently used page or tail with a far page (`PrefixIndex::newest_chain`).
+The partly used pages at which its earlier turns ended stay with it while they carry a checkpoint, one
+page each: a turn asked again with another last message resumes there.
 Older conversations stay prompt cache. The books count its bytes in neither elastic share
 (`PinnedRam::set_context_kept`), like the K/V of running sequences, so the tier's allowance leaves
 them, and the cache's trim does not take them (`Cache::evict_far_unkept`); a running sequence
@@ -374,7 +383,11 @@ second. The process's resident memory went from 192 to 1216 MiB and back to 192 
   new checkpoints take when the allowance has room for nothing larger (#237: with place 0 alone,
   the second place of the floor locked a whole chunk of up to `per_chunk` places). A place whose
   chunk is not locked yet counts as locked in the sweep: its save waits for the next record,
-  which locks it.
+  which locks it. The floor keeps two checkpoints wherever they lie (`give_up_toward_floor`): in
+  other places than the first two they may hold up to a place more (a card that keeps 64 bytes of
+  a sequence's state has many places in a chunk). A running request whose K and V need memory
+  leaves them that only while it is less than one page of its K and V. Until #491 one of them
+  went for 9 984 bytes.
 - The first use of a place waits for its lock before the step, on the conductor's thread (21 to
   22.5 ms for 93.5 MiB, 11.8 ms for 56.1 MiB, measured with the 27B). Locking ahead in the
   background is not built.
