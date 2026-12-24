@@ -487,8 +487,13 @@ and one scratch buffer. The three target-layer taps of a row are captured before
 on the row path and in the layer-major prefill path for the last window rows of a chunk. Committed
 rows seed the rings with `fc`, `enc.output_norm`, each block's `kv` matrix, RoPE and fp8 rounding;
 a step that only drafts runs the three blocks with the existing hyper-connection, finishing,
-`dspark_attn`, SwiGLU and weighted-sum kernels, then applies the target output head on the device
-and the Markov and confidence heads on the host. Base logits are read back once per pass.
+`dspark_attn`, SwiGLU and weighted-sum kernels. Dense and expert products are batched over the
+block's rows in chunks of the weight kernels' batch width, using the exact f32 kernel so the
+drafter's hidden rows follow the CPU reference closely. The target output head runs on the device
+with its exact product, then the Markov bias of each drafted token runs on the device with the
+precise BF16 product, one row at a time; token choice and the confidence head run on the host.
+Base logits are read back once per pass and the bias once per draft. A GPU test holds the draft
+pass against the CPU reference on the real drafter file (`ARES_TEST_DSPARK_FILE`).
 
 A verify window (`!segment.direct`) runs row by row as before, but its host slot state and the
 device slot extent after every row are kept in a rollback buffer. The next record's commit restores

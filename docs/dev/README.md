@@ -180,6 +180,7 @@ variable, the same in every crate:
 | `ARES_TEST_DFLASH_27B` | the 27B's DFlash2 drafter |
 | `ARES_TEST_DFLASH_GLIMMER` | Muse Glimmer 1.5 30B's DFlash2 drafter (`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`) |
 | `ARES_TEST_DSPARK_27B` | the 27B's DSpark drafter, which the DFlash kind refuses |
+| `ARES_TEST_DSPARK_FILE` | a DSpark drafter file for DeepSeek-V4.1: its parser test, and the device pass against the CPU reference |
 | `ARES_TEST_DFLASH_FLASHNEXT` | Flash-Next's DFlash2 drafter |
 | `ARES_TEST_DFLASH_QWEN4_35B` | RadixArk's DFlash2 drafter of Qwen4-35B-A3B, converted by `tools/dflash-gguf.py` (any of its types) |
 | `ARES_TEST_FLASH_NEXT` | Qwen3.8-Flash-Next, the first part of its split file |

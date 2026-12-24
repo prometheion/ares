@@ -1,14 +1,16 @@
 //! The DSpark drafter on one device: its weights in one VRAM arena, the
 //! per-slot window rings, the tap buffer of the current step and the scratch
 //! of one draft pass. The block forward reuses the DeepSeek-V4.1 kernels for
-//! hyper-connections, finishing, block attention, SwiGLU and weighted sums;
-//! the Markov head and the confidence head run on the host over the base
-//! logits of the target model's output head.
+//! hyper-connections, finishing, block attention, SwiGLU and weighted sums,
+//! with dense and expert products batched over the block's rows through the
+//! exact f32 weight kernel. The Markov bias runs on the device over the base
+//! logits of the target model's output head, token by token; the token choice
+//! and the confidence head run on the host.
 
 use ares_core::{GgmlType, Ledger};
 use ares_gpu::{
-    DeepSeek41Kernels as _, DeviceBuffer as _, DevicePtr, Kernels as _, PinnedBuffer as _,
-    Stream as _,
+    DeepSeek41Kernels as _, DeviceBuffer as _, DevicePtr, Kernels as _, MAX_BATCH,
+    PinnedBuffer as _, Stream as _,
 };
 use ares_runtime::ModelError;
 
@@ -104,6 +106,10 @@ struct Scratch {
     contrib: u64,
     shared_row: u64,
     act: u64,
+    act_x: u64,
+    act_down: u64,
+    gather: u64,
+    part: u64,
     tap_in: u64,
     z: u64,
     main_x: u64,
@@ -172,11 +178,21 @@ fn plan_scratch(
     let tap_rows = u64::from(max_rows.min(d.window as u32).max(1));
     let window_rows = t + 1;
     let rope_half = (d.rope_dim / 2) as u64;
+    let o_rank = d.output_lora_rank as u64;
     let o_lora = (d.output_groups * d.output_lora_rank) as u64;
-    let act_bytes = ares_quant::act::Layout::of(3 * n)
-        .bytes
-        .max(ares_quant::act::Layout::of(n).bytes)
-        .max(ares_quant::act::Layout::of(ff).bytes);
+    let group_cols = (d.n_head * d.head_dim / d.output_groups) as u64;
+    let chunk = t.clamp(1, u64::from(MAX_BATCH));
+    let wide_chunk = n.max(q_lora).max(o_lora).max(group_cols) * chunk;
+    let act_bytes = [
+        ares_quant::act::Layout::of(3 * n).bytes,
+        ares_quant::act::Layout::of(wide_chunk).bytes,
+        ares_quant::act::Layout::of(ff).bytes,
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    let act_row_bytes = ares_quant::act::Layout::of(n).bytes;
+    let act_down_bytes = ares_quant::act::Layout::of(ff).bytes;
 
     let mut c = 0u64;
     let rings = align_up(&mut c, u64::from(max_slots) * d.n_layer as u64 * window * hd * 4);
@@ -203,11 +219,15 @@ fn plan_scratch(
     let joined = align_up(&mut c, t * o_lora * 4);
     let moe_out = align_up(&mut c, t * n * 4);
     let router_logits = align_up(&mut c, t * n_experts * 4);
-    let gate = align_up(&mut c, ff * 4);
-    let up = align_up(&mut c, ff * 4);
+    let gate = align_up(&mut c, chunk * ff * 4);
+    let up = align_up(&mut c, chunk * ff * 4);
     let contrib = align_up(&mut c, n * 4);
-    let shared_row = align_up(&mut c, n * 4);
+    let shared_row = align_up(&mut c, chunk * n * 4);
     let act = align_up(&mut c, act_bytes);
+    let act_x = align_up(&mut c, chunk * act_row_bytes);
+    let act_down = align_up(&mut c, act_down_bytes);
+    let gather = align_up(&mut c, chunk * group_cols * 4);
+    let part = align_up(&mut c, chunk * o_rank * 4);
     let tap_in = align_up(&mut c, target_count * n * 4);
     let z = align_up(&mut c, n * 4);
     let main_x = align_up(&mut c, n * 4);
@@ -243,6 +263,10 @@ fn plan_scratch(
         contrib,
         shared_row,
         act,
+        act_x,
+        act_down,
+        gather,
+        part,
         tap_in,
         z,
         main_x,
@@ -301,10 +325,10 @@ pub(crate) struct DsparkDevice<B: MixtureGpu> {
     fc: Mat,
     fc_out_norm: u64,
     layers: Vec<DevLayer>,
+    markov_w2: u64,
     output_norm_host: Vec<f32>,
     conf_proj_host: Vec<f32>,
     markov_w1_raw: Vec<u8>,
-    markov_w2_raw: Vec<u8>,
     router_bias_host: Vec<Vec<f32>>,
     max_rows: u32,
     max_slots: u32,
@@ -316,6 +340,7 @@ pub(crate) struct DsparkDevice<B: MixtureGpu> {
     pre_stage: B::PinnedBuffer,
     router_stage: B::PinnedBuffer,
     logits_stage: B::PinnedBuffer,
+    bias_stage: B::PinnedBuffer,
     token_stage: B::PinnedBuffer,
 }
 
@@ -535,7 +560,6 @@ impl<B: MixtureGpu> DsparkDevice<B> {
         let output_norm_host = weights.output_norm.clone();
         let conf_proj_host = weights.conf_proj.clone();
         let markov_w1_raw = weights.markov_w1_raw().to_vec();
-        let markov_w2_raw = weights.markov_w2_raw().to_vec();
         let router_bias_host =
             weights.layers.iter().map(|l| l.router_bias.clone()).collect::<Vec<_>>();
         drop(weights);
@@ -570,6 +594,7 @@ impl<B: MixtureGpu> DsparkDevice<B> {
         let pre_stage = B::PinnedBuffer::new(device, config.block * 8 * 4)?;
         let router_stage = B::PinnedBuffer::new(device, config.block * config.experts.count * 4)?;
         let logits_stage = B::PinnedBuffer::new(device, config.block * config.n_vocab * 4)?;
+        let bias_stage = B::PinnedBuffer::new(device, config.n_vocab * 4)?;
         let token_stage = B::PinnedBuffer::new(device, max_rows.max(1) as usize * 4)?;
         Ok(Self {
             config,
@@ -581,10 +606,10 @@ impl<B: MixtureGpu> DsparkDevice<B> {
             fc,
             fc_out_norm,
             layers,
+            markov_w2,
             output_norm_host,
             conf_proj_host,
             markov_w1_raw,
-            markov_w2_raw,
             router_bias_host,
             max_rows,
             max_slots,
@@ -596,6 +621,7 @@ impl<B: MixtureGpu> DsparkDevice<B> {
             pre_stage,
             router_stage,
             logits_stage,
+            bias_stage,
             token_stage,
         })
     }
@@ -832,9 +858,12 @@ impl<B: MixtureGpu> DsparkDevice<B> {
         let ff = c.experts.ff as u32;
         let n_experts = c.experts.count as u32;
         let n_mix = hc * (2 + hc);
-        let o_lora_total = (c.output_groups * c.output_lora_rank) as u32;
-        let group_cols = (c.n_head * c.head_dim / c.output_groups) as u32;
+        let q_dim = n_head * hd;
         let o_lora_rank = c.output_lora_rank as u32;
+        let o_lora_total = (c.output_groups * c.output_lora_rank) as u32;
+        let group_cols = q_dim / c.output_groups as u32;
+        let chunk_max = t.min(MAX_BATCH);
+        let act_x_stride = ares_quant::act::Layout::of(u64::from(n)).bytes;
         if trunk_output.n_in != n || trunk_output.n_out as usize != c.n_vocab {
             return Err(invalid(format!(
                 "the trunk output head is {} by {}, the drafter fits {n} by {}",
@@ -864,6 +893,10 @@ impl<B: MixtureGpu> DsparkDevice<B> {
         let contrib = self.s(off.contrib);
         let shared_row = self.s(off.shared_row);
         let act = self.s(off.act);
+        let act_x = self.s(off.act_x);
+        let act_down = self.s(off.act_down);
+        let gather = self.s(off.gather);
+        let part = self.s(off.part);
         let head_in = self.s(off.head_in);
         let logits = self.s(off.logits);
 
@@ -933,30 +966,41 @@ impl<B: MixtureGpu> DsparkDevice<B> {
                 )?;
                 ds4.hc_pre_norm(stream, h, pre_lag, self.w(lw.attn_norm), n, hc, t, eps, x)?;
             }
-            // Queries and shared K/V for every block row.
-            for r in 0..t {
-                let xr = x.offset(r as u64 * n as u64 * 4);
-                let qrr = qr.offset(r as u64 * q_lora as u64 * 4);
-                let qr_norm = qrr;
-                let q_r = q.offset(r as u64 * (n_head * hd) as u64 * 4);
-                let kv_r = kv_block.offset(r as u64 * hd as u64 * 4);
-                // SAFETY: xr holds one row of `n`; outputs are one row each.
+            // Queries and shared K/V, chunked in batches of the weight kernels.
+            let mut at = 0u32;
+            while at < t {
+                let batch = (t - at).min(chunk_max);
+                let x_at = x.offset(u64::from(at * n) * 4);
+                let qr_at = qr.offset(u64::from(at * q_lora) * 4);
+                let q_at = q.offset(u64::from(at * q_dim) * 4);
+                let kv_at = kv_block.offset(u64::from(at * hd) * 4);
+                // SAFETY: the buffers hold `batch` rows of each shape.
                 unsafe {
-                    kernels.quantize_activations(stream, xr, act, n, 1)?;
+                    kernels.quantize_activations(stream, x_at, act, n, batch)?;
                     kernels.matvec_exact(
                         stream,
                         lw.q_a.ty,
                         self.w(lw.q_a.at),
                         act,
-                        qrr,
+                        qr_at,
                         n,
                         q_lora,
-                        1,
+                        batch,
+                    )?;
+                    kernels.matvec_exact(
+                        stream,
+                        lw.kv.ty,
+                        self.w(lw.kv.at),
+                        act,
+                        kv_at,
+                        n,
+                        hd,
+                        batch,
                     )?;
                     ds4.finish_exact(
                         stream,
-                        qrr,
-                        1,
+                        qr_at,
+                        batch,
                         q_lora,
                         u64::from(q_lora),
                         Some(self.w(lw.q_a_norm)),
@@ -969,33 +1013,19 @@ impl<B: MixtureGpu> DsparkDevice<B> {
                         None,
                         0,
                     )?;
-                }
-                // The q_b product reads qr_norm, not the act buffer.
-                // SAFETY: qr_norm holds `q_lora` values and q has `n_head * hd`.
-                unsafe {
-                    kernels.quantize_activations(stream, qr_norm, act, q_lora, 1)?;
+                    kernels.quantize_activations(stream, qr_at, act, q_lora, batch)?;
                     kernels.matvec_exact(
                         stream,
                         lw.q_b.ty,
                         self.w(lw.q_b.at),
                         act,
-                        q_r,
+                        q_at,
                         q_lora,
-                        n_head * hd,
-                        1,
-                    )?;
-                    kernels.quantize_activations(stream, xr, act, n, 1)?;
-                    kernels.matvec_exact(
-                        stream,
-                        lw.kv.ty,
-                        self.w(lw.kv.at),
-                        act,
-                        kv_r,
-                        n,
-                        hd,
-                        1,
+                        q_dim,
+                        batch,
                     )?;
                 }
+                at += batch;
             }
             // SAFETY: q has `t * n_head` vectors of `hd` values and kv_block
             // `t` vectors; the rope table has `t` rows.
@@ -1072,48 +1102,71 @@ impl<B: MixtureGpu> DsparkDevice<B> {
                     0,
                 )?;
             }
-            // Grouped output projection.
-            for r in 0..t {
-                let o_r = o.offset(r as u64 * (n_head * hd) as u64 * 4);
-                let joined_r = joined.offset(r as u64 * o_lora_total as u64 * 4);
-                let out_r = attn_out.offset(r as u64 * n as u64 * 4);
+            // Grouped output projection, chunked over rows.
+            let mut at = 0u32;
+            while at < t {
+                let batch = (t - at).min(chunk_max);
+                let o_at = o.offset(u64::from(at * q_dim) * 4);
+                let joined_at = joined.offset(u64::from(at * o_lora_total) * 4);
+                let out_at = attn_out.offset(u64::from(at * n) * 4);
                 for g in 0..c.output_groups as u32 {
                     let w_ptr = self
                         .w(lw.output_a.at)
                         .offset(u64::from(g * o_lora_rank) * lw.output_a.row_bytes);
-                    let in_ptr = o_r.offset(u64::from(g * group_cols) * 4);
-                    let out_ptr = joined_r.offset(u64::from(g * o_lora_rank) * 4);
-                    // SAFETY: each group has `o_lora_rank` output rows of
-                    // `group_cols` inputs; joined holds all groups.
+                    // SAFETY: gather and part hold `batch` rows of the group
+                    // input and output; act holds their prepared form.
                     unsafe {
-                        kernels.quantize_activations(stream, in_ptr, act, group_cols, 1)?;
+                        ds4.copy_strided(
+                            stream,
+                            o_at,
+                            gather,
+                            batch,
+                            q_dim,
+                            g * group_cols,
+                            group_cols,
+                            group_cols,
+                            0,
+                        )?;
+                        kernels.quantize_activations(stream, gather, act, group_cols, batch)?;
                         kernels.matvec_exact(
                             stream,
                             lw.output_a.ty,
                             w_ptr,
                             act,
-                            out_ptr,
+                            part,
                             group_cols,
                             o_lora_rank,
-                            1,
+                            batch,
+                        )?;
+                        ds4.copy_strided(
+                            stream,
+                            part,
+                            joined_at,
+                            batch,
+                            o_lora_rank,
+                            0,
+                            o_lora_rank,
+                            o_lora_total,
+                            g * o_lora_rank,
                         )?;
                     }
                 }
-                // SAFETY: joined holds `output_groups * output_lora_rank`
-                // values and out_r has `n`.
+                // SAFETY: joined holds the chunk's `batch * o_lora_total`
+                // values and out_at has `batch * n`.
                 unsafe {
-                    kernels.quantize_activations(stream, joined_r, act, o_lora_total, 1)?;
+                    kernels.quantize_activations(stream, joined_at, act, o_lora_total, batch)?;
                     kernels.matvec_exact(
                         stream,
                         lw.output_b.ty,
                         self.w(lw.output_b.at),
                         act,
-                        out_r,
+                        out_at,
                         o_lora_total,
                         n,
-                        1,
+                        batch,
                     )?;
                 }
+                at += batch;
             }
             // SAFETY: residual buffers and attention output are live.
             unsafe {
@@ -1135,23 +1188,26 @@ impl<B: MixtureGpu> DsparkDevice<B> {
                 ds4.hc_pre_norm(stream, h2, pre_a, self.w(lw.ffn_norm), n, hc, t, eps, x)?;
             }
             // Router products, read back for the host's picks.
-            for r in 0..t {
-                let xr = x.offset(r as u64 * n as u64 * 4);
-                let lr = router_logits.offset(r as u64 * n_experts as u64 * 4);
-                // SAFETY: xr has `n`, lr holds `n_experts`.
+            let mut at = 0u32;
+            while at < t {
+                let batch = (t - at).min(chunk_max);
+                let x_at = x.offset(u64::from(at * n) * 4);
+                let lr_at = router_logits.offset(u64::from(at * n_experts) * 4);
+                // SAFETY: x_at has `batch * n`, lr_at `batch * n_experts`.
                 unsafe {
-                    kernels.quantize_activations(stream, xr, act, n, 1)?;
+                    kernels.quantize_activations(stream, x_at, act, n, batch)?;
                     kernels.matvec_exact(
                         stream,
                         lw.router.ty,
                         self.w(lw.router.at),
                         act,
-                        lr,
+                        lr_at,
                         n,
                         n_experts,
-                        1,
+                        batch,
                     )?;
                 }
+                at += batch;
             }
             let router_bytes = t as usize * n_experts as usize * 4;
             // SAFETY: router_logits holds `t * n_experts` f32 and the pinned
@@ -1192,18 +1248,21 @@ impl<B: MixtureGpu> DsparkDevice<B> {
                     .collect();
                 picks_rows.push(picked.iter().zip(weights).map(|(&e, w)| (e as u32, w)).collect());
             }
-            // MoE for every row.
+            // MoE for every row, chunked: the shared expert and the routed
+            // experts share the prepared activations of the chunk's rows.
             // SAFETY: moe_out holds `t * n` values and is zeroed once.
             unsafe {
                 stream.fill(moe_out, 0, t as usize * n as usize * 4)?;
             }
-            for r in 0..t {
-                let xr = x.offset(r as u64 * n as u64 * 4);
-                let moe_r = moe_out.offset(r as u64 * n as u64 * 4);
-                // Shared expert.
-                // SAFETY: gate/up hold `ff`, act holds the prepared form.
+            let mut at = 0u32;
+            while at < t {
+                let batch = (t - at).min(chunk_max);
+                let x_at = x.offset(u64::from(at * n) * 4);
+                // Shared expert gate and up for the chunk, then each row's
+                // down projection into its shared output row.
+                // SAFETY: gate/up hold `batch * ff` values, shared_row `batch * n`.
                 unsafe {
-                    kernels.quantize_activations(stream, xr, act, n, 1)?;
+                    kernels.quantize_activations(stream, x_at, act, n, batch)?;
                     kernels.matvec_exact(
                         stream,
                         lw.shared_gate.ty,
@@ -1212,7 +1271,7 @@ impl<B: MixtureGpu> DsparkDevice<B> {
                         gate,
                         n,
                         ff,
-                        1,
+                        batch,
                     )?;
                     kernels.matvec_exact(
                         stream,
@@ -1222,86 +1281,79 @@ impl<B: MixtureGpu> DsparkDevice<B> {
                         up,
                         n,
                         ff,
-                        1,
-                    )?;
-                    ds4.swiglu_clamp_quant(stream, gate, up, c.clamp_shexp[b], act, ff)?;
-                    kernels.matvec_exact(
-                        stream,
-                        lw.shared_down.ty,
-                        self.w(lw.shared_down.at),
-                        act,
-                        shared_row,
-                        ff,
-                        n,
-                        1,
+                        batch,
                     )?;
                 }
-                for &(expert, weight) in &picks_rows[r as usize] {
-                    let g_ptr =
-                        self.w(lw.gate_exps.at).offset(u64::from(expert) * lw.gate_exps.stride);
-                    let u_ptr = self.w(lw.up_exps.at).offset(u64::from(expert) * lw.up_exps.stride);
-                    let d_ptr =
-                        self.w(lw.down_exps.at).offset(u64::from(expert) * lw.down_exps.stride);
-                    // SAFETY: each expert matrix has its declared shape; gate,
-                    // up, contrib and the prepared act buffers hold their rows.
+                for j in 0..batch {
+                    let r = at + j;
+                    let xr = x.offset(u64::from(r * n) * 4);
+                    let ax = act_x.offset(u64::from(j) * act_x_stride);
+                    let g_r = gate.offset(u64::from(j * ff) * 4);
+                    let u_r = up.offset(u64::from(j * ff) * 4);
+                    let sh_r = shared_row.offset(u64::from(j * n) * 4);
+                    // SAFETY: the row inputs and prepared forms are live.
                     unsafe {
-                        kernels.quantize_activations(stream, xr, act, n, 1)?;
-                        if <B::Kernels as ares_gpu::Kernels<B>>::has_fast_matvec(lw.gate_exps.ty) {
-                            kernels.matvec(stream, lw.gate_exps.ty, g_ptr, act, gate, n, ff, 1)?;
-                            kernels.matvec(stream, lw.up_exps.ty, u_ptr, act, up, n, ff, 1)?;
-                        } else {
+                        kernels.quantize_activations(stream, xr, ax, n, 1)?;
+                        ds4.swiglu_clamp_quant(stream, g_r, u_r, c.clamp_shexp[b], act_down, ff)?;
+                        kernels.matvec_exact(
+                            stream,
+                            lw.shared_down.ty,
+                            self.w(lw.shared_down.at),
+                            act_down,
+                            sh_r,
+                            ff,
+                            n,
+                            1,
+                        )?;
+                    }
+                }
+                for j in 0..batch {
+                    let r = at + j;
+                    let ax = act_x.offset(u64::from(j) * act_x_stride);
+                    let moe_r = moe_out.offset(u64::from(r * n) * 4);
+                    for &(expert, weight) in &picks_rows[r as usize] {
+                        let g_ptr =
+                            self.w(lw.gate_exps.at).offset(u64::from(expert) * lw.gate_exps.stride);
+                        let u_ptr =
+                            self.w(lw.up_exps.at).offset(u64::from(expert) * lw.up_exps.stride);
+                        let d_ptr =
+                            self.w(lw.down_exps.at).offset(u64::from(expert) * lw.down_exps.stride);
+                        // SAFETY: each expert matrix has its declared shape;
+                        // gate and up hold `ff`, contrib `n`, and the prepared
+                        // activation row is live.
+                        unsafe {
                             kernels.matvec_exact(
                                 stream,
                                 lw.gate_exps.ty,
                                 g_ptr,
-                                act,
+                                ax,
                                 gate,
                                 n,
                                 ff,
                                 1,
                             )?;
+                            kernels.matvec_exact(stream, lw.up_exps.ty, u_ptr, ax, up, n, ff, 1)?;
+                            ds4.swiglu_clamp_quant(stream, gate, up, c.clamp_exp[b], act_down, ff)?;
                             kernels.matvec_exact(
-                                stream,
-                                lw.up_exps.ty,
-                                u_ptr,
-                                act,
-                                up,
-                                n,
-                                ff,
-                                1,
-                            )?;
-                        }
-                        ds4.swiglu_clamp_quant(stream, gate, up, c.clamp_exp[b], act, ff)?;
-                        if <B::Kernels as ares_gpu::Kernels<B>>::has_fast_matvec(lw.down_exps.ty) {
-                            kernels.matvec(
                                 stream,
                                 lw.down_exps.ty,
                                 d_ptr,
-                                act,
+                                act_down,
                                 contrib,
                                 ff,
                                 n,
                                 1,
                             )?;
-                        } else {
-                            kernels.matvec_exact(
-                                stream,
-                                lw.down_exps.ty,
-                                d_ptr,
-                                act,
-                                contrib,
-                                ff,
-                                n,
-                                1,
-                            )?;
+                            ds4.weighted_add_f32(stream, moe_r, contrib, n, weight)?;
                         }
-                        ds4.weighted_add_f32(stream, moe_r, contrib, n, weight)?;
+                    }
+                    let sh_r = shared_row.offset(u64::from(j * n) * 4);
+                    // SAFETY: shared_row holds one row of `n` values.
+                    unsafe {
+                        ds4.weighted_add_f32(stream, moe_r, sh_r, n, 1.0)?;
                     }
                 }
-                // SAFETY: shared_row holds one row of `n` values.
-                unsafe {
-                    ds4.weighted_add_f32(stream, moe_r, shared_row, n, 1.0)?;
-                }
+                at += batch;
             }
             // SAFETY: residual buffers and moe output are live.
             unsafe {
@@ -1361,23 +1413,26 @@ impl<B: MixtureGpu> DsparkDevice<B> {
                 t as usize * n as usize * 4,
             )?;
         }
-        for r in 0..t {
-            let xr = head_in.offset(r as u64 * n as u64 * 4);
-            let lr = logits.offset(r as u64 * c.n_vocab as u64 * 4);
-            // SAFETY: xr has `n` values, lr has `n_vocab`.
+        let mut at = 0u32;
+        while at < t {
+            let batch = (t - at).min(chunk_max);
+            let head_at = head_in.offset(u64::from(at * n) * 4);
+            let logits_at = logits.offset(u64::from(at) * c.n_vocab as u64 * 4);
+            // SAFETY: head_at has `batch * n`, logits_at `batch * n_vocab`.
             unsafe {
-                kernels.quantize_activations(stream, xr, act, n, 1)?;
+                kernels.quantize_activations(stream, head_at, act, n, batch)?;
                 kernels.matvec_exact(
                     stream,
                     trunk_output.ty,
                     trunk_output_ptr,
                     act,
-                    lr,
+                    logits_at,
                     n,
                     trunk_output.n_out,
-                    1,
+                    batch,
                 )?;
             }
+            at += batch;
         }
         let logits_bytes = t as usize * c.n_vocab * 4;
         // SAFETY: logits holds `t * n_vocab` f32 and logits_stage the same.
@@ -1386,32 +1441,50 @@ impl<B: MixtureGpu> DsparkDevice<B> {
         }
         stream.synchronize()?;
 
-        // Markov head and confidence head on the host, in order.
+        // Markov head on the device (one prepared row per step, f64 sums),
+        // then the token and confidence chosen on the host.
         let v = c.n_vocab;
         let rank = c.markov_rank;
         let w1_row = rank * 2;
-        let w2_row = rank * 2;
-        if self.markov_w1_raw.len() < v * w1_row || self.markov_w2_raw.len() < v * w2_row {
-            return Err(invalid("the Markov tables are shorter than their shape"));
+        if self.markov_w1_raw.len() < v * w1_row {
+            return Err(invalid("the Markov embedding table is shorter than its shape"));
         }
+        let markov_w2_ptr = self.w(self.markov_w2);
         let mut e = vec![0.0f32; rank];
-        let mut w2 = vec![0.0f32; rank];
         let mut tokens = Vec::with_capacity(want as usize);
         let mut confidence = Vec::with_capacity(want as usize);
         let mut prev = anchor;
         for r in 0..want as usize {
             let at1 = prev as usize * w1_row;
             Self::decode_bf16_row(&self.markov_w1_raw[at1..at1 + w1_row], &mut e)?;
+            for (j, &val) in e.iter().enumerate() {
+                self.embed_stage[4 * j..4 * j + 4].copy_from_slice(&val.to_le_bytes());
+            }
+            let e_ptr = self.s(off.z);
+            let bias_ptr = self.bias_stage.as_mut_ptr();
+            // SAFETY: the staging holds one row of `rank` f32 values; z holds
+            // `n >= rank` values; act holds the prepared row; logits has room
+            // for one row of `n_vocab`; bias_stage the same.
+            unsafe {
+                stream.copy_from_host(e_ptr, self.embed_stage.as_ptr(), rank * 4)?;
+                kernels.quantize_activations(stream, e_ptr, act, rank as u32, 1)?;
+                ds4.matvec_precise(
+                    stream,
+                    GgmlType::BF16,
+                    markov_w2_ptr,
+                    act,
+                    logits,
+                    rank as u32,
+                    v as u32,
+                    1,
+                )?;
+                stream.copy_to_host(bias_ptr, logits, v * 4)?;
+            }
+            stream.synchronize()?;
             let base_at = r * v * 4;
             let mut best = 0usize;
             let mut best_v = f32::NEG_INFINITY;
             for token in 0..v {
-                let at2 = token * w2_row;
-                Self::decode_bf16_row(&self.markov_w2_raw[at2..at2 + w2_row], &mut w2)?;
-                let mut bias = 0.0f64;
-                for d in 0..rank {
-                    bias += f64::from(w2[d]) * f64::from(e[d]);
-                }
                 let q = base_at + token * 4;
                 let base = f32::from_le_bytes([
                     self.logits_stage[q],
@@ -1419,7 +1492,14 @@ impl<B: MixtureGpu> DsparkDevice<B> {
                     self.logits_stage[q + 2],
                     self.logits_stage[q + 3],
                 ]);
-                let value = base + bias as f32;
+                let bq = token * 4;
+                let bias = f32::from_le_bytes([
+                    self.bias_stage[bq],
+                    self.bias_stage[bq + 1],
+                    self.bias_stage[bq + 2],
+                    self.bias_stage[bq + 3],
+                ]);
+                let value = base + bias;
                 if value > best_v {
                     best_v = value;
                     best = token;
@@ -1475,5 +1555,294 @@ impl<B: MixtureGpu> DsparkDevice<B> {
             }
         }
         Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deepseek41::config::{
+        Attention, Config as TrunkConfig, HyperConnection, Indexer, RopeScaling,
+    };
+    use crate::deepseek41::runtime::load::LayoutPlan;
+    use ares_cuda::{
+        Device as CudaDevice, DeviceBuffer as CudaBuffer, Kernels as CudaKernels,
+        Stream as CudaStream, Wait,
+    };
+    use ares_gpu::{Cuda, HostDevice};
+
+    fn fake_q8_row(n_embd: usize, salt: u8) -> Vec<u8> {
+        let blocks = n_embd / 32;
+        let mut row = vec![0u8; blocks * 34];
+        for b in 0..blocks {
+            let at = b * 34;
+            row[at] = 0x8e;
+            row[at + 1] = 0x06;
+            for j in 0..32 {
+                let code = ((j * 3 + b + salt as usize) % 15) as i8 - 7;
+                row[at + 2 + j] = code as u8;
+            }
+        }
+        row
+    }
+
+    fn fake_taps(n: usize, positions: u32, taps: usize) -> Vec<Vec<f32>> {
+        (0..positions as usize)
+            .map(|p| {
+                let mut row = Vec::with_capacity(taps * n);
+                for k in 0..taps {
+                    for d in 0..n {
+                        let x = ((p * 131 + k * 17 + d * 7) % 1009) as f32 - 504.0;
+                        row.push(x * 1.0e-5);
+                    }
+                }
+                row
+            })
+            .collect()
+    }
+
+    fn minimal_trunk(n_embd: usize, n_vocab: usize) -> TrunkConfig {
+        TrunkConfig {
+            n_layer: 40,
+            n_embd,
+            n_vocab,
+            n_ctx: 131072,
+            rms_eps: 1e-6,
+            attention: Attention {
+                n_head: 64,
+                n_head_kv: 1,
+                head_dim: 512,
+                rope_dim: 64,
+                q_lora_rank: 1280,
+                output_groups: 8,
+                output_lora_rank: 1024,
+                sliding_window: 128,
+                rope_freq_base: 10_000.0,
+                compress_rope_freq_base: 160_000.0,
+                rope_scaling: RopeScaling {
+                    factor: 1.0,
+                    original_context: 0,
+                    beta_fast: 32.0,
+                    beta_slow: 1.0,
+                },
+                compress_ratios: vec![0; 40],
+                kv_source_layers: vec![],
+                kv_source_of: vec![None; 40],
+                indexer: Indexer {
+                    n_head: 1,
+                    key_dim: 128,
+                    top_k: 0,
+                    candidate_source_layer: 0,
+                    candidate_top_k_blocks: 0,
+                    candidate_block_size: 1,
+                    source_layers: vec![],
+                },
+            },
+            hyper_connection: HyperConnection { count: 4, sinkhorn_iterations: 20, epsilon: 1e-6 },
+            experts: crate::deepseek41::config::Experts {
+                count: 384,
+                used: 6,
+                ff: 2304,
+                shared: 1,
+                weights_scale: 1.5,
+                weights_norm: true,
+            },
+            swiglu_clamp_exp: vec![10.0; 40],
+            swiglu_clamp_shexp: vec![10.0; 40],
+            engram: None,
+            dspark: None,
+        }
+    }
+
+    #[test]
+    fn the_device_draft_matches_the_reference_on_the_real_file() {
+        let Ok(path) = std::env::var("ARES_TEST_DSPARK_FILE") else {
+            eprintln!("skipped: set ARES_TEST_DSPARK_FILE to run the DSpark GPU test");
+            return;
+        };
+        if std::env::var_os("ARES_TEST_CUDA").is_none() {
+            eprintln!("skipped on CUDA: set ARES_TEST_CUDA=1");
+            return;
+        }
+        let ordinal: usize =
+            std::env::var("ARES_TEST_DEVICE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let device = CudaDevice::open(ordinal as u32, Wait::Block).unwrap();
+        let stream = CudaStream::new(&device, 0).unwrap();
+        let mut ledger = Ledger::new("CUDA0-dspark-test", device.mem_info().unwrap().total);
+        let file = dspark::File::open(std::path::Path::new(&path)).unwrap();
+        let c = file.config.clone();
+        let n = c.n_embd;
+        let v = c.n_vocab;
+        let trunk = minimal_trunk(n, v);
+        let layout = LayoutPlan {
+            dense_bytes: 0,
+            expert_bytes: 0,
+            output_norm: 0,
+            output: MatInfo {
+                ty: GgmlType::Q6_K,
+                n_in: n as u32,
+                n_out: v as u32,
+                at: 0,
+                bytes: 0,
+            },
+            layers: Vec::new(),
+            kv_entry_bytes: 128 * 512 * 2,
+            key_slot_bytes: 0,
+            page_bytes: 0,
+            sources: 0,
+        };
+        let slot_stride =
+            DeviceCheckpointLayout::new(&trunk, layout.kv_entry_bytes).unwrap().extent_bytes;
+        let mut ds = DsparkDevice::<Cuda>::load(
+            &device,
+            &stream,
+            &mut ledger,
+            &file,
+            &trunk,
+            &layout,
+            6,
+            1,
+            slot_stride,
+        )
+        .unwrap();
+        let ds4 = <Cuda as ares_gpu::Gpu>::DeepSeek41Kernels::load(&device).unwrap();
+        let kernels = CudaKernels::load(&device).unwrap();
+
+        // A pinned token embedding table of the target's shape, with the two
+        // tokens the test uses filled.
+        let shape = crate::blocks::rows::TableShape {
+            ty: GgmlType::Q8_0,
+            n_vocab: v as u32,
+            n_embd: n as u32,
+        };
+        let row_bytes = shape.row_bytes() as usize;
+        let anchor = 0u32;
+        let noise = c.noise_token;
+        let anchor_bytes = fake_q8_row(n, 3);
+        let noise_bytes = fake_q8_row(n, 11);
+        let host = HostDevice::from(&device);
+        let table = HostTable::pinned(&host, shape, |buf| {
+            buf.fill(0);
+            buf[anchor as usize * row_bytes..(anchor as usize + 1) * row_bytes]
+                .copy_from_slice(&anchor_bytes);
+            buf[noise as usize * row_bytes..(noise as usize + 1) * row_bytes]
+                .copy_from_slice(&noise_bytes);
+        })
+        .unwrap();
+        let embed_of = |token: u32, out: &mut [f32]| {
+            let row = if token == anchor {
+                &anchor_bytes[..]
+            } else if token == noise {
+                &noise_bytes[..]
+            } else {
+                return out.fill(0.0);
+            };
+            ares_quant::dequantize(GgmlType::Q8_0, row, out).unwrap();
+        };
+
+        // A zero output head: base logits are all zero, so the tokens come
+        // from the Markov chain alone and both sides see the same head.
+        let head_ty = GgmlType::Q6_K;
+        let head_bytes = head_ty.bytes_for(n as u64).unwrap() * v as u64;
+        let head = CudaBuffer::new(&device, head_bytes).unwrap();
+        // SAFETY: the buffer was just allocated with `head_bytes` bytes.
+        unsafe { stream.fill(head.ptr(), 0, head_bytes as usize).unwrap() };
+        let output =
+            MatInfo { ty: head_ty, n_in: n as u32, n_out: v as u32, at: 0, bytes: head_bytes };
+
+        let positions = 4u32;
+        let taps = fake_taps(n, positions, c.target_layers.len());
+        for (p, tap) in taps.iter().enumerate() {
+            for k in 0..c.target_layers.len() {
+                let row = p as u32;
+                let src = &tap[k * n..(k + 1) * n];
+                let mut bytes = Vec::with_capacity(n * 4);
+                for &x in src {
+                    bytes.extend_from_slice(&x.to_le_bytes());
+                }
+                let at =
+                    ds.off.taps + ((k as u64 * ds.tap_rows as u64 + row as u64) * n as u64) * 4;
+                ds.scratch.write(at, &bytes).unwrap();
+            }
+        }
+        ds.seed_rows(
+            &stream,
+            &ds4,
+            &kernels,
+            0,
+            &(0..positions).collect::<Vec<_>>(),
+            &(0..positions).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+
+        let mut weights = file.weights().unwrap();
+        let mut test_proj = vec![0.0f32; n + c.markov_rank];
+        for (d, value) in test_proj[..n].iter_mut().enumerate() {
+            *value = (((d * 37 + 11) % 101) as f32 - 50.0) * 1.0e-6;
+        }
+        ds.conf_proj_host = test_proj.clone();
+        weights.conf_proj = test_proj;
+        let (tokens, confidence) = ds
+            .draft(
+                &stream,
+                &ds4,
+                &kernels,
+                0,
+                positions,
+                anchor,
+                c.block as u32,
+                &table,
+                &output,
+                head.ptr(),
+            )
+            .unwrap();
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            ds.draft(
+                &stream,
+                &ds4,
+                &kernels,
+                0,
+                positions,
+                anchor,
+                c.block as u32,
+                &table,
+                &output,
+                head.ptr(),
+            )
+            .unwrap();
+        }
+        let ms = started.elapsed().as_secs_f64() * 1e3 / 5.0;
+        eprintln!("dspark draft pass {ms:.2} ms");
+
+        let reference = crate::dspark::Reference::new(&c, &weights);
+        let mut state = crate::dspark::State::new(&c);
+        reference.seed(&mut state, 0, &taps);
+        let zero_head = vec![0.0f32; v];
+        let draft = reference.draft(
+            &state,
+            anchor,
+            positions,
+            |token| {
+                let mut row = vec![0.0f32; n];
+                embed_of(token, &mut row);
+                row
+            },
+            |_hidden| zero_head.clone(),
+        );
+        let mut worst = 0.0f32;
+        for (a, b) in confidence.iter().zip(&draft.confidence) {
+            worst = worst.max((a - b).abs());
+        }
+        eprintln!("dspark GPU tokens {:?}", tokens);
+        eprintln!("dspark reference tokens {:?}", draft.tokens);
+        eprintln!("dspark GPU conf {:?}", confidence);
+        eprintln!("dspark reference conf {:?}", draft.confidence);
+        eprintln!(
+            "dspark worst confidence difference {worst:e}, reference first hidden {:?}",
+            &draft.hidden[0][..4]
+        );
+        assert_eq!(tokens, draft.tokens, "the drafted tokens differ from the reference");
+        assert!(worst < 5e-3, "the confidences differ by {worst}");
     }
 }
