@@ -74,6 +74,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`decisions.md`](experiments/decisions.md) | decisions (Jev mode) against the CPU reference and greedy generation; decisions per second on the 27B |
 | [`pipelines.md`](experiments/pipelines.md) | the steps of the two pipelines against main (the 27B's decode and prompt) |
 | [`muse-glimmer.md`](experiments/muse-glimmer.md) | Muse Glimmer's sliding-window prompt tiles, the prompt kernel's spills, VRAM, load and unload |
+| [`dspark.md`](experiments/dspark.md) | DeepSeek-V4.1's DSpark drafter: draft pass, acceptance, serial verify bottleneck, memory, batched verify parity failure |
 
 ## Studies
 
