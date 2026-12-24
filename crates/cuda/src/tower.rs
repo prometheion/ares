@@ -28,11 +28,11 @@
 use crate::device::Device;
 use crate::error::{Result, invalid};
 use crate::memory::DevicePtr;
-use crate::module::{Args, Function, Module};
+use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::Stream;
 
 /// The module `build.rs` compiled from `kernels/tower.cu`.
-static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tower.fatbin"));
+static IMAGE: Image = image!("tower");
 
 /// Threads of the kernels that work on one row per block.
 const ROW_THREADS: u32 = 256;
@@ -130,7 +130,7 @@ fn blocks_of(values: u64, threads: u32, what: &'static str) -> Result<u32> {
 impl TowerKernels {
     /// Loads the module on `device`.
     pub fn load(device: &Device) -> Result<Self> {
-        let module = Module::load(device, IMAGE)?;
+        let module = Module::built(device, &IMAGE)?;
         Ok(Self {
             device: device.clone(),
             norm_f16: module.function("ares_tower_norm_f16")?,

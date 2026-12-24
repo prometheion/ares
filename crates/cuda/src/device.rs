@@ -6,8 +6,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::driver::{Driver, driver};
+use crate::driver::{Driver, Vendor, driver};
 use crate::error::{Error, Result};
+use crate::hip::{self, Gfx};
 use crate::sys::*;
 
 /// Where a device sits on the PCI bus. Two devices behind the same host
@@ -33,8 +34,10 @@ pub struct DeviceInfo {
     pub ordinal: u32,
     pub name: String,
     pub uuid: [u8; 16],
-    /// Compute capability `(major, minor)`: (8, 9) is an RTX 40 card.
+    /// Compute capability `(major, minor)`: (8, 9) is an RTX 40 card. (0, 0) for an AMD card.
     pub compute_capability: (u32, u32),
+    /// The target of an AMD card; `None` for NVIDIA's.
+    pub gfx: Option<Gfx>,
     /// Total device memory in bytes.
     pub total_memory: u64,
     pub pci: PciAddress,
@@ -62,6 +65,11 @@ pub struct DeviceInfo {
 /// ([`DeviceInfo::check_class`]).
 pub const BUILT_CLASSES: &[(u32, u32)] = include!(concat!(env!("OUT_DIR"), "/classes.rs"));
 
+/// The AMD targets this build has machine code for (`build.rs`): exact ones (`gfx1201`) and
+/// generic ones, which every card of a generation runs (`gfx12-generic`). Empty in a build
+/// without ROCm's compiler.
+pub const BUILT_GFX: &[&str] = include!(concat!(env!("OUT_DIR"), "/gfx.rs"));
+
 /// Whether this is a test build of the Turing paths (`ARES_CUDA_TURING_PATHS=1`, see
 /// `build.rs`): every class's machine code takes the paths the kernels have for Turing (7.5),
 /// and the crate makes the choices it makes on a Turing card ([`DeviceInfo::turing_paths`]),
@@ -77,22 +85,40 @@ impl DeviceInfo {
     /// [`Error::UntestedClass`], also where machine code of an older class
     /// would run (8.6 code on an 8.7 Jetson Orin): nobody ran it there.
     pub fn check_class(&self) -> Result<()> {
-        check_class(self, BUILT_CLASSES)
+        match self.gfx {
+            Some(gfx) => check_gfx(self, gfx, BUILT_GFX),
+            None => check_class(self, BUILT_CLASSES),
+        }
     }
 
     /// Whether the kernels take their Turing paths on this device: a Turing card (7.5), or
     /// any card in a test build of those paths ([`TURING_PATHS`]). Where the host chooses for
     /// the kernels (the shapes of the attention, the tiles of the weight kernels), it chooses
-    /// what fits Turing then.
+    /// what fits Turing then. An AMD card takes them too (`kernels/turing.cuh`).
     pub fn turing_paths(&self) -> bool {
-        self.compute_capability == (7, 5) || TURING_PATHS
+        self.compute_capability == (7, 5) || TURING_PATHS || self.gfx.is_some()
     }
 
     /// The device's class in words: its generation, compute capability and cards, "Ada (8.9,
     /// RTX 40)".
     pub fn class_name(&self) -> String {
-        class_name(self.compute_capability)
+        match self.gfx {
+            Some(gfx) => gfx.class_name(),
+            None => class_name(self.compute_capability),
+        }
     }
+}
+
+fn check_gfx(info: &DeviceInfo, gfx: Gfx, built: &[&str]) -> Result<()> {
+    if gfx.runs(built) {
+        return Ok(());
+    }
+    Err(Error::UntestedGfx {
+        ordinal: info.ordinal,
+        name: info.name.clone(),
+        gfx: gfx.class_name(),
+        built: if built.is_empty() { "no AMD target".to_owned() } else { built.join(", ") },
+    })
 }
 
 fn check_class(info: &DeviceInfo, built: &[(u32, u32)]) -> Result<()> {
@@ -193,6 +219,14 @@ fn describe(driver: &Driver, ordinal: u32) -> Result<(CUdevice, DeviceInfo)> {
         Ok(value.max(0) as u32)
     };
 
+    let gfx = match driver.vendor() {
+        Vendor::Nvidia => None,
+        Vendor::Amd => match hip::gfx(handle) {
+            Ok(gfx) => gfx,
+            Err(code) => return Err(driver.check("hipGetDeviceProperties", code).unwrap_err()),
+        },
+    };
+
     let info = DeviceInfo {
         ordinal,
         name: String::from_utf8_lossy(&name).into_owned(),
@@ -201,6 +235,7 @@ fn describe(driver: &Driver, ordinal: u32) -> Result<(CUdevice, DeviceInfo)> {
             attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?,
             attribute(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?,
         ),
+        gfx,
         total_memory: total_memory as u64,
         pci: PciAddress {
             domain: attribute(CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID)?,
@@ -443,6 +478,7 @@ mod tests {
             name: "Test Card".to_owned(),
             uuid: [0; 16],
             compute_capability,
+            gfx: None,
             total_memory: 12 << 30,
             pci: PciAddress { domain: 0, bus: 1, device: 0 },
             multiprocessors: 46,
@@ -502,6 +538,23 @@ mod tests {
                 .contains("machine code for Turing (7.5, RTX 20, GTX 16) and Ada (8.9, RTX 40)."),
             "{message}"
         );
+    }
+
+    #[test]
+    fn an_amd_card_runs_the_targets_built_and_the_turing_paths() {
+        let card = DeviceInfo { gfx: Some(Gfx(0x1201)), ..card((0, 0)) };
+        assert!(check_gfx(&card, Gfx(0x1201), &["gfx12-generic"]).is_ok());
+        let refused = check_gfx(&card, Gfx(0x1201), &["gfx11-generic"]).unwrap_err().to_string();
+        assert!(
+            refused.contains("is RDNA 4 (gfx1201, RX 9070)")
+                && refused.contains("machine code for gfx11-generic."),
+            "{refused}"
+        );
+        let none = check_gfx(&card, Gfx(0x1201), &[]).unwrap_err().to_string();
+        assert!(none.contains("machine code for no AMD target."), "{none}");
+        assert_eq!(card.check_class().is_ok(), Gfx(0x1201).runs(BUILT_GFX));
+        assert!(card.turing_paths());
+        assert_eq!(card.class_name(), "RDNA 4 (gfx1201, RX 9070)");
     }
 
     #[test]

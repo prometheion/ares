@@ -12,7 +12,7 @@ use ares_core::GgmlType;
 use crate::device::Device;
 use crate::error::{Error, Result, check_align};
 use crate::memory::{DeviceBuffer, DevicePtr};
-use crate::module::{Args, Function, Module};
+use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::{Event, Stream};
 use types::TYPES;
 
@@ -28,26 +28,26 @@ pub use layout::{
 pub use paths::PrefillChoice;
 
 /// The kernel module `build.rs` compiled from `kernels/module.cu`.
-static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels.fatbin"));
+static IMAGE: Image = image!("module");
 
 /// The module of the weight kernels that multiply unquantized activations with a quantized
 /// matrix, compiled from `kernels/mmv_exact.cu`.
-static EXACT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mmv_exact.fatbin"));
+static EXACT_IMAGE: Image = image!("mmv_exact");
 
 /// The module of the decode kernels that multiply two matrices of one type with the same
 /// activations in one launch ([`Kernels::matvec_two`]), compiled from `kernels/mmvq_two.cu`.
-static TWO_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mmvq_two.fatbin"));
+static TWO_IMAGE: Image = image!("mmvq_two");
 
 /// The prefill module, compiled from `kernels/prefill.cu`: the tensor-core
 /// weight kernels.
-static PREFILL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prefill.fatbin"));
+static PREFILL_IMAGE: Image = image!("prefill");
 
 /// The second prefill module, from `kernels/prefill_more.cu`: the tensor-core weight
 /// kernels of the types the first has none for, in the two f16 variants.
-static PREFILL_MORE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prefill_more.fatbin"));
+static PREFILL_MORE_IMAGE: Image = image!("prefill_more");
 
 /// The LoRA kernels, from `kernels/lora.cu`.
-static LORA_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/lora.fatbin"));
+static LORA_IMAGE: Image = image!("lora");
 
 /// The most activation rows one launch of a weight kernel handles
 /// (`ARES_MAX_BATCH` in `kernels/common.cuh`).
@@ -380,8 +380,8 @@ pub struct Kernels {
 
 impl Prefill {
     fn load(device: &Device) -> Result<Self> {
-        let module = Module::load(device, PREFILL_IMAGE)?;
-        let more = Module::load(device, PREFILL_MORE_IMAGE)?;
+        let module = Module::built(device, &PREFILL_IMAGE)?;
+        let more = Module::built(device, &PREFILL_MORE_IMAGE)?;
         let limit = device.info().max_shared_per_block_optin;
         let types = TYPES
             .iter()
@@ -476,9 +476,9 @@ impl Kernels {
     /// milliseconds, whether its tensor cores run `mma` with f32 accumulation
     /// at full rate ([`Kernels::tensor_cores_full_rate`]).
     pub fn load(device: &Device) -> Result<Self> {
-        let module = Module::load(device, IMAGE)?;
+        let module = Module::built(device, &IMAGE)?;
         let prefill = Prefill::load(device)?;
-        let two_module = Module::load(device, TWO_IMAGE)?;
+        let two_module = Module::built(device, &TWO_IMAGE)?;
         let decode = TYPES
             .iter()
             .map(|t| {
@@ -488,7 +488,7 @@ impl Kernels {
                 Ok(Decode { function, two, walks: table >= DECODE_WALK_TABLE_BYTES })
             })
             .collect::<Result<Vec<_>>>()?;
-        let exact_module = Module::load(device, EXACT_IMAGE)?;
+        let exact_module = Module::built(device, &EXACT_IMAGE)?;
         let exact = TYPES
             .iter()
             .map(|t| {
@@ -497,7 +497,7 @@ impl Kernels {
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()?;
-        let lora_module = Module::load(device, LORA_IMAGE)?;
+        let lora_module = Module::built(device, &LORA_IMAGE)?;
         Ok(Self {
             device: device.clone(),
             add_f32: module.function("ares_add_f32")?,

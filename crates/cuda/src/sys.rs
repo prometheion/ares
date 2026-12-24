@@ -1,16 +1,25 @@
-//! The part of the CUDA driver API the engine uses, bound at run time.
+//! The part of the CUDA driver API the engine uses, bound at run time: to NVIDIA's driver, or to
+//! AMD's HIP, which has the same calls.
 //!
 //! `libcuda.so.1` ships with the NVIDIA driver, not with the toolkit, so
 //! binding it with `dlopen` lets one binary start on machines without CUDA
 //! (and report that) instead of failing to link. Signatures follow `cuda.h`
 //! of CUDA 13; where the header maps a name to a versioned symbol
 //! (`cuMemAlloc` -> `cuMemAlloc_v2`), the versioned symbol is bound.
+//!
+//! The same table is filled from `libamdhip64` on an AMD card: each function names its HIP
+//! symbol beside CUDA's. Where HIP takes the same arguments with the same numbers (the flags,
+//! the attributes of functions, the error codes, the structs of virtual memory), HIP's function
+//! stands in the table itself; where it does not, an adapter of [`crate::hip`] does, in braces.
+//! The rest of the crate calls through the table and does not know the vendor.
 
 #![allow(non_camel_case_types, non_snake_case)]
 
 use std::ffi::{c_char, c_int, c_uint, c_void};
 
 use libloading::Library;
+
+use crate::hip;
 
 pub(crate) type CUresult = c_int;
 pub(crate) type CUdevice = c_int;
@@ -110,8 +119,22 @@ pub(crate) const CU_STREAM_CAPTURE_MODE_RELAXED: c_int = 2;
 /// the graph runs, for the host and for streams outside the graph.
 pub(crate) const CU_EVENT_RECORD_EXTERNAL: c_uint = 1;
 
+/// The function of the HIP column of the table: a symbol of the library, or an adapter.
+macro_rules! hip_function {
+    ($library:ident, $signature:ty, $symbol:literal) => {
+        // SAFETY: the caller of `bind_hip` guarantees this is libamdhip64, whose symbol of this
+        // name takes these arguments (hip_runtime_api.h).
+        unsafe {
+            *$library.get::<$signature>(concat!($symbol, "\0").as_bytes()).map_err(|_| $symbol)?
+        }
+    };
+    ($library:ident, $signature:ty, {$adapter:path}) => {
+        $adapter as $signature
+    };
+}
+
 macro_rules! driver_api {
-    ($( fn $name:ident = $symbol:literal ( $($arg:ty),* ); )*) => {
+    ($( fn $name:ident = $symbol:literal, $hip:tt ( $($arg:ty),* ); )*) => {
         /// The bound driver functions. The library stays loaded for as long
         /// as this table exists, which keeps the function pointers valid.
         pub(crate) struct Api {
@@ -141,102 +164,162 @@ macro_rules! driver_api {
                 )*
                 Ok(Self { _library: library, $($name),* })
             }
+
+            /// Binds every function to HIP's, or returns the name of the first symbol that is
+            /// missing. The adapters need [`hip::bind`] first.
+            ///
+            /// # Safety
+            ///
+            /// `library` must be AMD's HIP runtime (`libamdhip64`); the symbols are trusted to
+            /// have the signatures declared here.
+            pub(crate) unsafe fn bind_hip(library: Library) -> Result<Self, &'static str> {
+                $(
+                    let $name = hip_function!(
+                        library, unsafe extern "C" fn($($arg),*) -> CUresult, $hip
+                    );
+                )*
+                Ok(Self { _library: library, $($name),* })
+            }
         }
     };
 }
 
 driver_api! {
-    fn init = "cuInit"(c_uint);
-    fn get_error_name = "cuGetErrorName"(CUresult, *mut *const c_char);
-    fn get_error_string = "cuGetErrorString"(CUresult, *mut *const c_char);
+    fn init = "cuInit", "hipInit"(c_uint);
+    fn get_error_name = "cuGetErrorName", "hipDrvGetErrorName"(CUresult, *mut *const c_char);
+    fn get_error_string = "cuGetErrorString", "hipDrvGetErrorString"(CUresult, *mut *const c_char);
 
-    fn device_get_count = "cuDeviceGetCount"(*mut c_int);
-    fn device_get = "cuDeviceGet"(*mut CUdevice, c_int);
-    fn device_get_name = "cuDeviceGetName"(*mut c_char, c_int, CUdevice);
-    fn device_get_uuid = "cuDeviceGetUuid_v2"(*mut [u8; 16], CUdevice);
-    fn device_total_mem = "cuDeviceTotalMem_v2"(*mut usize, CUdevice);
-    fn device_get_attribute = "cuDeviceGetAttribute"(*mut c_int, c_int, CUdevice);
-    fn device_can_access_peer = "cuDeviceCanAccessPeer"(*mut c_int, CUdevice, CUdevice);
-    fn device_get_p2p_attribute = "cuDeviceGetP2PAttribute"(*mut c_int, c_int, CUdevice, CUdevice);
+    fn device_get_count = "cuDeviceGetCount", "hipGetDeviceCount"(*mut c_int);
+    fn device_get = "cuDeviceGet", "hipDeviceGet"(*mut CUdevice, c_int);
+    fn device_get_name = "cuDeviceGetName", "hipDeviceGetName"(*mut c_char, c_int, CUdevice);
+    fn device_get_uuid = "cuDeviceGetUuid_v2", "hipDeviceGetUuid"(*mut [u8; 16], CUdevice);
+    fn device_total_mem = "cuDeviceTotalMem_v2", "hipDeviceTotalMem"(*mut usize, CUdevice);
+    fn device_get_attribute = "cuDeviceGetAttribute", {hip::device_get_attribute}(
+        *mut c_int, c_int, CUdevice
+    );
+    fn device_can_access_peer = "cuDeviceCanAccessPeer", "hipDeviceCanAccessPeer"(
+        *mut c_int, CUdevice, CUdevice
+    );
+    fn device_get_p2p_attribute = "cuDeviceGetP2PAttribute", {hip::device_get_p2p_attribute}(
+        *mut c_int, c_int, CUdevice, CUdevice
+    );
 
-    fn primary_ctx_set_flags = "cuDevicePrimaryCtxSetFlags_v2"(CUdevice, c_uint);
-    fn primary_ctx_retain = "cuDevicePrimaryCtxRetain"(*mut CUcontext, CUdevice);
-    fn primary_ctx_release = "cuDevicePrimaryCtxRelease_v2"(CUdevice);
-    fn ctx_set_current = "cuCtxSetCurrent"(CUcontext);
-    fn ctx_synchronize = "cuCtxSynchronize"();
-    fn ctx_enable_peer_access = "cuCtxEnablePeerAccess"(CUcontext, c_uint);
+    fn primary_ctx_set_flags = "cuDevicePrimaryCtxSetFlags_v2", {hip::primary_ctx_set_flags}(
+        CUdevice, c_uint
+    );
+    fn primary_ctx_retain = "cuDevicePrimaryCtxRetain", {hip::primary_ctx_retain}(
+        *mut CUcontext, CUdevice
+    );
+    fn primary_ctx_release = "cuDevicePrimaryCtxRelease_v2", {hip::primary_ctx_release}(CUdevice);
+    fn ctx_set_current = "cuCtxSetCurrent", {hip::ctx_set_current}(CUcontext);
+    fn ctx_synchronize = "cuCtxSynchronize", "hipDeviceSynchronize"();
+    fn ctx_enable_peer_access = "cuCtxEnablePeerAccess", {hip::ctx_enable_peer_access}(
+        CUcontext, c_uint
+    );
 
-    fn mem_get_info = "cuMemGetInfo_v2"(*mut usize, *mut usize);
-    fn mem_alloc = "cuMemAlloc_v2"(*mut CUdeviceptr, usize);
-    fn mem_free = "cuMemFree_v2"(CUdeviceptr);
-    fn mem_host_alloc = "cuMemHostAlloc"(*mut *mut c_void, usize, c_uint);
-    fn mem_free_host = "cuMemFreeHost"(*mut c_void);
-    fn mem_host_register = "cuMemHostRegister_v2"(*mut c_void, usize, c_uint);
-    fn mem_host_unregister = "cuMemHostUnregister"(*mut c_void);
-    fn mem_host_get_device_pointer = "cuMemHostGetDevicePointer_v2"(
+    fn mem_get_info = "cuMemGetInfo_v2", "hipMemGetInfo"(*mut usize, *mut usize);
+    fn mem_alloc = "cuMemAlloc_v2", "hipMalloc"(*mut CUdeviceptr, usize);
+    fn mem_free = "cuMemFree_v2", "hipFree"(CUdeviceptr);
+    fn mem_host_alloc = "cuMemHostAlloc", "hipHostMalloc"(*mut *mut c_void, usize, c_uint);
+    fn mem_free_host = "cuMemFreeHost", "hipHostFree"(*mut c_void);
+    fn mem_host_register = "cuMemHostRegister_v2", "hipHostRegister"(*mut c_void, usize, c_uint);
+    fn mem_host_unregister = "cuMemHostUnregister", "hipHostUnregister"(*mut c_void);
+    fn mem_host_get_device_pointer = "cuMemHostGetDevicePointer_v2", "hipHostGetDevicePointer"(
         *mut CUdeviceptr, *mut c_void, c_uint
     );
 
-    fn mem_get_allocation_granularity = "cuMemGetAllocationGranularity"(
+    fn mem_get_allocation_granularity =
+        "cuMemGetAllocationGranularity", "hipMemGetAllocationGranularity"(
         *mut usize, *const CUmemAllocationProp, c_int
     );
-    fn mem_address_reserve = "cuMemAddressReserve"(*mut CUdeviceptr, usize, usize, CUdeviceptr, u64);
-    fn mem_address_free = "cuMemAddressFree"(CUdeviceptr, usize);
-    fn mem_create = "cuMemCreate"(
+    fn mem_address_reserve = "cuMemAddressReserve", "hipMemAddressReserve"(
+        *mut CUdeviceptr, usize, usize, CUdeviceptr, u64
+    );
+    fn mem_address_free = "cuMemAddressFree", "hipMemAddressFree"(CUdeviceptr, usize);
+    fn mem_create = "cuMemCreate", "hipMemCreate"(
         *mut CUmemGenericAllocationHandle, usize, *const CUmemAllocationProp, u64
     );
-    fn mem_release = "cuMemRelease"(CUmemGenericAllocationHandle);
-    fn mem_map = "cuMemMap"(CUdeviceptr, usize, usize, CUmemGenericAllocationHandle, u64);
-    fn mem_unmap = "cuMemUnmap"(CUdeviceptr, usize);
-    fn mem_set_access = "cuMemSetAccess"(CUdeviceptr, usize, *const CUmemAccessDesc, usize);
+    fn mem_release = "cuMemRelease", "hipMemRelease"(CUmemGenericAllocationHandle);
+    fn mem_map = "cuMemMap", "hipMemMap"(
+        CUdeviceptr, usize, usize, CUmemGenericAllocationHandle, u64
+    );
+    fn mem_unmap = "cuMemUnmap", "hipMemUnmap"(CUdeviceptr, usize);
+    fn mem_set_access = "cuMemSetAccess", "hipMemSetAccess"(
+        CUdeviceptr, usize, *const CUmemAccessDesc, usize
+    );
 
-    fn memcpy_htod = "cuMemcpyHtoD_v2"(CUdeviceptr, *const c_void, usize);
-    fn memcpy_dtoh = "cuMemcpyDtoH_v2"(*mut c_void, CUdeviceptr, usize);
-    fn memcpy_htod_async = "cuMemcpyHtoDAsync_v2"(CUdeviceptr, *const c_void, usize, CUstream);
-    fn memcpy_dtoh_async = "cuMemcpyDtoHAsync_v2"(*mut c_void, CUdeviceptr, usize, CUstream);
-    fn memcpy_dtod_async = "cuMemcpyDtoDAsync_v2"(CUdeviceptr, CUdeviceptr, usize, CUstream);
-    fn memcpy_async = "cuMemcpyAsync"(CUdeviceptr, CUdeviceptr, usize, CUstream);
-    fn memcpy_peer_async = "cuMemcpyPeerAsync"(
+    fn memcpy_htod = "cuMemcpyHtoD_v2", "hipMemcpyHtoD"(CUdeviceptr, *const c_void, usize);
+    fn memcpy_dtoh = "cuMemcpyDtoH_v2", "hipMemcpyDtoH"(*mut c_void, CUdeviceptr, usize);
+    fn memcpy_htod_async = "cuMemcpyHtoDAsync_v2", "hipMemcpyHtoDAsync"(
+        CUdeviceptr, *const c_void, usize, CUstream
+    );
+    fn memcpy_dtoh_async = "cuMemcpyDtoHAsync_v2", "hipMemcpyDtoHAsync"(
+        *mut c_void, CUdeviceptr, usize, CUstream
+    );
+    fn memcpy_dtod_async = "cuMemcpyDtoDAsync_v2", "hipMemcpyDtoDAsync"(
+        CUdeviceptr, CUdeviceptr, usize, CUstream
+    );
+    fn memcpy_async = "cuMemcpyAsync", {hip::memcpy_async}(
+        CUdeviceptr, CUdeviceptr, usize, CUstream
+    );
+    fn memcpy_peer_async = "cuMemcpyPeerAsync", {hip::memcpy_peer_async}(
         CUdeviceptr, CUcontext, CUdeviceptr, CUcontext, usize, CUstream
     );
-    fn memset_d8_async = "cuMemsetD8Async"(CUdeviceptr, u8, usize, CUstream);
+    fn memset_d8_async = "cuMemsetD8Async", "hipMemsetD8Async"(CUdeviceptr, u8, usize, CUstream);
 
-    fn module_load_data = "cuModuleLoadData"(*mut CUmodule, *const c_void);
-    fn module_unload = "cuModuleUnload"(CUmodule);
-    fn module_get_function = "cuModuleGetFunction"(*mut CUfunction, CUmodule, *const c_char);
-    fn launch_kernel = "cuLaunchKernel"(
+    fn module_load_data = "cuModuleLoadData", "hipModuleLoadData"(*mut CUmodule, *const c_void);
+    fn module_unload = "cuModuleUnload", "hipModuleUnload"(CUmodule);
+    fn module_get_function = "cuModuleGetFunction", "hipModuleGetFunction"(
+        *mut CUfunction, CUmodule, *const c_char
+    );
+    fn launch_kernel = "cuLaunchKernel", "hipModuleLaunchKernel"(
         CUfunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, CUstream,
         *mut *mut c_void, *mut *mut c_void
     );
 
-    fn func_set_attribute = "cuFuncSetAttribute"(CUfunction, c_int, c_int);
-    fn func_get_attribute = "cuFuncGetAttribute"(*mut c_int, c_int, CUfunction);
+    fn func_set_attribute = "cuFuncSetAttribute", "hipFuncSetAttribute"(CUfunction, c_int, c_int);
+    fn func_get_attribute = "cuFuncGetAttribute", "hipFuncGetAttribute"(
+        *mut c_int, c_int, CUfunction
+    );
     fn occupancy_max_active_blocks =
-        "cuOccupancyMaxActiveBlocksPerMultiprocessor"(*mut c_int, CUfunction, c_int, usize);
+        "cuOccupancyMaxActiveBlocksPerMultiprocessor",
+        "hipModuleOccupancyMaxActiveBlocksPerMultiprocessor"(
+        *mut c_int, CUfunction, c_int, usize
+    );
 
-    fn stream_create = "cuStreamCreateWithPriority"(*mut CUstream, c_uint, c_int);
-    fn stream_destroy = "cuStreamDestroy_v2"(CUstream);
-    fn stream_synchronize = "cuStreamSynchronize"(CUstream);
-    fn stream_query = "cuStreamQuery"(CUstream);
-    fn stream_wait_event = "cuStreamWaitEvent"(CUstream, CUevent, c_uint);
+    fn stream_create = "cuStreamCreateWithPriority", "hipStreamCreateWithPriority"(
+        *mut CUstream, c_uint, c_int
+    );
+    fn stream_destroy = "cuStreamDestroy_v2", "hipStreamDestroy"(CUstream);
+    fn stream_synchronize = "cuStreamSynchronize", "hipStreamSynchronize"(CUstream);
+    fn stream_query = "cuStreamQuery", "hipStreamQuery"(CUstream);
+    fn stream_wait_event = "cuStreamWaitEvent", "hipStreamWaitEvent"(CUstream, CUevent, c_uint);
 
-    fn event_create = "cuEventCreate"(*mut CUevent, c_uint);
-    fn event_destroy = "cuEventDestroy_v2"(CUevent);
-    fn event_record = "cuEventRecord"(CUevent, CUstream);
-    fn event_record_with_flags = "cuEventRecordWithFlags"(CUevent, CUstream, c_uint);
-    fn event_query = "cuEventQuery"(CUevent);
-    fn event_synchronize = "cuEventSynchronize"(CUevent);
-    fn event_elapsed_time = "cuEventElapsedTime_v2"(*mut f32, CUevent, CUevent);
+    fn event_create = "cuEventCreate", "hipEventCreateWithFlags"(*mut CUevent, c_uint);
+    fn event_destroy = "cuEventDestroy_v2", "hipEventDestroy"(CUevent);
+    fn event_record = "cuEventRecord", "hipEventRecord"(CUevent, CUstream);
+    fn event_record_with_flags = "cuEventRecordWithFlags", "hipEventRecordWithFlags"(
+        CUevent, CUstream, c_uint
+    );
+    fn event_query = "cuEventQuery", "hipEventQuery"(CUevent);
+    fn event_synchronize = "cuEventSynchronize", "hipEventSynchronize"(CUevent);
+    fn event_elapsed_time = "cuEventElapsedTime_v2", "hipEventElapsedTime"(
+        *mut f32, CUevent, CUevent
+    );
 
-    fn stream_begin_capture = "cuStreamBeginCapture_v2"(CUstream, c_int);
-    fn stream_end_capture = "cuStreamEndCapture"(CUstream, *mut CUgraph);
-    fn graph_get_nodes = "cuGraphGetNodes"(CUgraph, *mut CUgraphNode, *mut usize);
-    fn graph_destroy = "cuGraphDestroy"(CUgraph);
-    fn graph_instantiate = "cuGraphInstantiateWithFlags"(*mut CUgraphExec, CUgraph, u64);
-    fn graph_exec_update = "cuGraphExecUpdate_v2"(
+    fn stream_begin_capture = "cuStreamBeginCapture_v2", "hipStreamBeginCapture"(CUstream, c_int);
+    fn stream_end_capture = "cuStreamEndCapture", "hipStreamEndCapture"(CUstream, *mut CUgraph);
+    fn graph_get_nodes = "cuGraphGetNodes", "hipGraphGetNodes"(
+        CUgraph, *mut CUgraphNode, *mut usize
+    );
+    fn graph_destroy = "cuGraphDestroy", "hipGraphDestroy"(CUgraph);
+    fn graph_instantiate = "cuGraphInstantiateWithFlags", "hipGraphInstantiateWithFlags"(
+        *mut CUgraphExec, CUgraph, u64
+    );
+    fn graph_exec_update = "cuGraphExecUpdate_v2", {hip::graph_exec_update}(
         CUgraphExec, CUgraph, *mut CUgraphExecUpdateResultInfo
     );
-    fn graph_upload = "cuGraphUpload"(CUgraphExec, CUstream);
-    fn graph_launch = "cuGraphLaunch"(CUgraphExec, CUstream);
-    fn graph_exec_destroy = "cuGraphExecDestroy"(CUgraphExec);
+    fn graph_upload = "cuGraphUpload", "hipGraphUpload"(CUgraphExec, CUstream);
+    fn graph_launch = "cuGraphLaunch", "hipGraphLaunch"(CUgraphExec, CUstream);
+    fn graph_exec_destroy = "cuGraphExecDestroy", "hipGraphExecDestroy"(CUgraphExec);
 }

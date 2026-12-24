@@ -57,10 +57,10 @@ use crate::device::Device;
 use crate::error::{Error, Result, check_align, invalid};
 use crate::memory::DevicePtr;
 use crate::mesh::{PUSH_MAX_ROWS, PushSlot};
-use crate::module::{Args, Function, Module};
+use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::Stream;
 
-static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layers.fatbin"));
+static IMAGE: Image = image!("layers");
 
 const SEG_BYTES: usize = 32;
 const HEADER_BYTES: usize = 32;
@@ -755,7 +755,7 @@ pub struct LayerKernels {
 impl LayerKernels {
     /// Loads the layer kernels on `device`.
     pub fn load(device: &Device) -> Result<Self> {
-        let module = Module::load(device, IMAGE)?;
+        let module = Module::built(device, &IMAGE)?;
         let delta = DeltaKernels {
             window_f32: module.function("ares_delta_window_f32_d128")?,
             window_f16: module.function("ares_delta_window_f16_d128")?,

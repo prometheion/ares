@@ -4,10 +4,38 @@ use std::ffi::{CString, c_void};
 use std::sync::Arc;
 
 use crate::device::Device;
+use crate::driver::Vendor;
 use crate::error::{Error, Result};
 use crate::memory::DevicePtr;
 use crate::stream::Stream;
 use crate::sys::*;
+
+/// A module of the engine's kernels as `build.rs` compiled it: a fat binary for NVIDIA's cards
+/// and one for AMD's, empty where the build had no compiler for the vendor. [`image!`] makes
+/// one by the module's name.
+#[derive(Clone, Copy)]
+pub(crate) struct Image {
+    pub(crate) cuda: &'static [u8],
+    pub(crate) hip: &'static [u8],
+}
+
+/// Machine code at an address HIP's loader takes without a copy.
+#[repr(C, align(4096))]
+pub(crate) struct Aligned<T: ?Sized>(pub(crate) T);
+
+/// The [`Image`] of the module `kernels/<name>.cu` (`build.rs`, `MODULES`).
+macro_rules! image {
+    ($name:literal) => {{
+        static HIP: &$crate::module::Aligned<[u8]> = &$crate::module::Aligned(*include_bytes!(
+            concat!(env!("OUT_DIR"), "/", $name, ".hipfb")
+        ));
+        $crate::module::Image {
+            cuda: include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".fatbin")),
+            hip: &HIP.0,
+        }
+    }};
+}
+pub(crate) use image;
 
 struct ModuleInner {
     device: Device,
@@ -39,7 +67,19 @@ impl std::fmt::Debug for Module {
 }
 
 impl Module {
-    /// Loads a module image (a fat binary, a cubin or NUL-terminated PTX).
+    /// Loads a module of the engine's kernels: its machine code for the device's vendor.
+    pub(crate) fn built(device: &Device, image: &Image) -> Result<Self> {
+        Self::load(
+            device,
+            match device.bind()?.vendor() {
+                Vendor::Nvidia => image.cuda,
+                Vendor::Amd => image.hip,
+            },
+        )
+    }
+
+    /// Loads a module image (a fat binary, a cubin or NUL-terminated PTX; on an AMD card a
+    /// bundle of code objects or one of them).
     /// The driver picks the machine code that fits the device, or compiles
     /// the PTX.
     pub fn load(device: &Device, image: &[u8]) -> Result<Self> {

@@ -36,15 +36,28 @@
 //! (`ares_cuda::DRIVER_NEEDED`): machine code of toolkit 13.x runs on every 13.x driver. A driver
 //! that is older is named when the crate loads it (`ares_cuda::Error::DriverTooOld`).
 //!
+//! **AMD.** The same sources are compiled for AMD's cards with ROCm's clang, through
+//! `kernels/hip/compat.cuh`, where that compiler is found: one bundle per module with machine code
+//! for each target (`ares_cuda::BUILT_GFX`). A build for NVIDIA or Vulkan needs none of it; without
+//! the compiler the bundles are empty, AMD cards are refused through HIP by name, and a build
+//! that asked for them by `ARES_HIP_ARCHS` or `HIPCXX` fails. HIP's library is loaded at run time
+//! as CUDA's is.
+//! - `HIPCXX`: path of the clang to compile with (default: `$ROCM_PATH/lib/llvm/bin/clang++`,
+//!   `$ROCM_PATH/llvm/bin/clang++`). An upstream clang with the AMDGPU target does too.
+//! - `ROCM_PATH`: ROCm's directory, for its headers and device libraries (default `/opt/rocm`).
+//! - `ARES_HIP_ARCHS`: comma-separated targets, for example `gfx1201` (default: `HIP_DEFAULT`);
+//!   `none` builds none although the compiler is there.
+//!
 //! Without the toolkit (no `nvcc` found, and neither `NVCC` nor `ARES_CUDA_ARCHS` set) the
 //! crate builds without kernels, for a machine whose GPUs all run through the Vulkan backend:
 //! it is built for no GPU class, so it refuses every CUDA device by name
 //! (`ares_cuda::BUILT_CLASSES` is empty), and the build says so in a warning.
 
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 /// The compute capabilities built without `ARES_CUDA_ARCHS`: the tested ones and
 /// Turing (75: RTX 20 and GTX 16), whose GPU suite no Turing card has run yet (#26).
@@ -68,28 +81,34 @@ const API_MAJOR: u32 = 13;
 /// and no `mma` of f16 with 16 rows.
 const TURING: u32 = 75;
 
-/// The kernels' modules: each source and the fat binary it becomes.
-const MODULES: &[(&str, &str)] = &[
-    ("module.cu", "kernels.fatbin"),
-    ("prefill.cu", "prefill.fatbin"),
-    ("prefill_more.cu", "prefill_more.fatbin"),
-    ("layers.cu", "layers.fatbin"),
-    ("attention.cu", "attention.fatbin"),
-    ("experts.cu", "experts.fatbin"),
-    ("expertrows.cu", "expertrows.fatbin"),
-    ("expertrows_k.cu", "expertrows_k.fatbin"),
-    ("expertrows_i.cu", "expertrows_i.fatbin"),
-    ("expertrows_l.cu", "expertrows_l.fatbin"),
-    ("expertrows_f.cu", "expertrows_f.fatbin"),
-    ("q4.cu", "q4.fatbin"),
-    ("q4_reads.cu", "q4_reads.fatbin"),
-    ("q4_read_one.cu", "q4_read_one.fatbin"),
-    ("mmv_exact.cu", "mmv_exact.fatbin"),
-    ("mmvq_two.cu", "mmvq_two.fatbin"),
-    ("tower.cu", "tower.fatbin"),
-    ("sampler.cu", "sampler.fatbin"),
-    ("dflash.cu", "dflash.fatbin"),
-    ("lora.cu", "lora.fatbin"),
+/// The AMD targets built without `ARES_HIP_ARCHS`: a generic one for each generation the kernels
+/// are written for (`ARES_GFX` in `kernels/hip/compat.cuh`), RDNA 2, RDNA 3 with 3.5, and RDNA 4.
+/// No AMD card has run any of them yet (#514).
+const HIP_DEFAULT: &[&str] = &["gfx10-3-generic", "gfx11-generic", "gfx12-generic"];
+
+/// The kernels' modules: `kernels/<name>.cu`, which becomes `<name>.fatbin` for NVIDIA's cards and
+/// `<name>.hipfb` for AMD's (`image!` in `src/module.rs`).
+const MODULES: &[&str] = &[
+    "module",
+    "prefill",
+    "prefill_more",
+    "layers",
+    "attention",
+    "experts",
+    "expertrows",
+    "expertrows_k",
+    "expertrows_i",
+    "expertrows_l",
+    "expertrows_f",
+    "q4",
+    "q4_reads",
+    "q4_read_one",
+    "mmv_exact",
+    "mmvq_two",
+    "tower",
+    "sampler",
+    "dflash",
+    "lora",
 ];
 
 fn main() {
@@ -99,9 +118,13 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=ARES_CUDA_ARCHS");
     println!("cargo:rerun-if-env-changed=ARES_CUDA_TURING_PATHS");
+    for var in ["HIPCXX", "ROCM_PATH", "ARES_HIP_ARCHS"] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
     println!("cargo:rustc-check-cfg=cfg(ares_turing_paths)");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    hip_modules(&out_dir);
     let turing_paths = turing_paths();
     let Some(nvcc) = find_nvcc() else {
         for (var, named) in [
@@ -144,7 +167,7 @@ fn main() {
     // The modules build side by side: each nvcc run is single-threaded.
     let children: Vec<_> = MODULES
         .iter()
-        .map(|(source, fatbin)| {
+        .map(|module| {
             let mut cmd = Command::new(&nvcc);
             cmd.args(["-fatbin", "-O3", "-std=c++17", "--no-exceptions"]);
             cmd.arg("-I").arg("kernels");
@@ -154,25 +177,120 @@ fn main() {
             if turing_paths {
                 cmd.arg("-DARES_TURING_PATHS");
             }
-            cmd.arg("-o").arg(out_dir.join(fatbin)).arg(Path::new("kernels").join(source));
-            let child = cmd
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap_or_else(|e| panic!("cannot run {}: {e}", nvcc.display()));
-            (*source, child)
+            cmd.arg("-o").arg(out_dir.join(format!("{module}.fatbin"))).arg(source(module));
+            (*module, start(cmd))
         })
         .collect();
-    for (source, child) in children {
-        let output = child.wait_with_output().expect("nvcc");
-        if !output.status.success() {
-            panic!(
-                "nvcc failed on {source} ({}):\n{}{}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+    for (module, child) in children {
+        finish("nvcc", module, child);
+    }
+}
+
+/// The source of a module.
+fn source(module: &str) -> PathBuf {
+    Path::new("kernels").join(format!("{module}.cu"))
+}
+
+/// Starts a compiler, its output kept for [`finish`].
+fn start(mut cmd: Command) -> Child {
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run {}: {e}", cmd.get_program().to_string_lossy()))
+}
+
+/// Waits for the compiler of `module`, and fails the build with its output when it failed.
+fn finish(compiler: &str, module: &str, child: Child) {
+    let output = child.wait_with_output().expect("the compiler");
+    if !output.status.success() {
+        panic!(
+            "{compiler} failed on {module}.cu ({}):\n{}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// The modules for AMD's cards, and the targets built (`gfx.rs`): empty bundles where there is no
+/// compiler for them or `ARES_HIP_ARCHS` is `none`.
+fn hip_modules(out_dir: &Path) {
+    let named = env::var("ARES_HIP_ARCHS").ok();
+    let rocm = PathBuf::from(env::var_os("ROCM_PATH").unwrap_or_else(|| "/opt/rocm".into()));
+    let archs: Vec<&str> = match named.as_deref() {
+        Some("none") => Vec::new(),
+        Some(list) => list.split(',').map(str::trim).collect(),
+        None => HIP_DEFAULT.to_vec(),
+    };
+    for arch in &archs {
+        if !arch.starts_with("gfx") {
+            panic!("ARES_HIP_ARCHS: '{arch}' is no AMD target (gfx1201, gfx12-generic) nor 'none'");
         }
+    }
+    let compiler = env::var_os("HIPCXX").map(PathBuf::from).or_else(|| {
+        let found = ["lib/llvm/bin/clang++", "llvm/bin/clang++"].map(|at| rocm.join(at));
+        found.into_iter().find(|path| path.is_file())
+    });
+    let built = match compiler {
+        _ if archs.is_empty() => &[][..],
+        Some(compiler) => {
+            compile_hip(&compiler, &rocm, &archs, out_dir);
+            &archs[..]
+        }
+        None if named.is_some() => panic!(
+            "ARES_HIP_ARCHS asks for AMD kernels and no HIP compiler was found under {}: set \
+             ROCM_PATH to ROCm's directory or HIPCXX to its clang++",
+            rocm.display()
+        ),
+        None => {
+            println!(
+                "cargo:warning=no ROCm in {}: ares-cuda is built without kernels for AMD's cards, \
+                 which run through the Vulkan backend (ROCM_PATH or HIPCXX names it)",
+                rocm.display()
+            );
+            &[][..]
+        }
+    };
+    fs::write(out_dir.join("gfx.rs"), format!("&{built:?}\n")).expect("write gfx.rs");
+    if built.is_empty() {
+        for module in MODULES {
+            fs::write(out_dir.join(format!("{module}.hipfb")), []).expect("write an empty bundle");
+        }
+    }
+}
+
+/// Compiles every module for `archs` with `compiler`, as many at once as cargo gives jobs: one of
+/// the many-row expert modules takes minutes and more than a gigabyte.
+fn compile_hip(compiler: &Path, rocm: &Path, archs: &[&str], out_dir: &Path) {
+    let jobs = env::var("NUM_JOBS").ok().and_then(|n| n.parse().ok()).unwrap_or(1usize).max(1);
+    let libraries = ["lib/llvm/amdgcn/bitcode", "amdgcn/bitcode"]
+        .map(|at| rocm.join(at))
+        .into_iter()
+        .find(|path| path.is_dir());
+    let mut running = VecDeque::new();
+    for module in MODULES {
+        if running.len() == jobs {
+            let (module, child) = running.pop_front().expect("a running compiler");
+            finish("clang", module, child);
+        }
+        let mut cmd = Command::new(compiler);
+        cmd.args(["-x", "hip", "--cuda-device-only", "--gpu-bundle-output", "-c"]);
+        cmd.args(["-O3", "-std=c++20", "-fno-exceptions", "-mno-wavefrontsize64"]);
+        // The device libraries of a ROCm and a clang of different ages differ in the list of
+        // address spaces; and nvcc's `#pragma unroll` may ask for what clang's cannot do.
+        cmd.args(["-Wno-linker-warnings", "-Wno-pass-failed"]);
+        cmd.arg(format!("--rocm-path={}", rocm.display()));
+        if let Some(libraries) = &libraries {
+            cmd.arg(format!("--rocm-device-lib-path={}", libraries.display()));
+        }
+        cmd.args(archs.iter().map(|arch| format!("--offload-arch={arch}")));
+        // `kernels/hip` first: its cuda_fp16.h brings CUDA's names.
+        cmd.args(["-I", "kernels/hip", "-I", "kernels", "-o"]);
+        cmd.arg(out_dir.join(format!("{module}.hipfb"))).arg(source(module));
+        running.push_back((*module, start(cmd)));
+    }
+    for (module, child) in running {
+        finish("clang", module, child);
     }
 }
 
@@ -250,8 +368,8 @@ fn without_kernels(out_dir: &Path) {
     fs::write(out_dir.join("classes.rs"), "&[]\n").expect("write classes.rs");
     fs::write(out_dir.join("driver_needed.rs"), format!("{API_MAJOR}\n"))
         .expect("write driver_needed.rs");
-    for (_, fatbin) in MODULES {
-        fs::write(out_dir.join(fatbin), []).expect("write an empty module");
+    for module in MODULES {
+        fs::write(out_dir.join(format!("{module}.fatbin")), []).expect("write an empty module");
     }
 }
 

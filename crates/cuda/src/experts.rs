@@ -53,7 +53,7 @@ use crate::error::{Result, check_align, invalid};
 use crate::kernels::types::{self, TYPES, TypeInfo};
 use crate::kernels::{MAX_BATCH, MMVQ_ROWS_PER_BLOCK, MMVQ_THREADS};
 use crate::memory::DevicePtr;
-use crate::module::{Args, Function, Module};
+use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::Stream;
 
 mod measure;
@@ -61,7 +61,7 @@ mod measure;
 pub use measure::{ExpertSample, InRamPrice};
 
 /// The kernels of the mixture of experts as a fat binary (`build.rs`).
-static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/experts.fatbin"));
+static IMAGE: Image = image!("experts");
 
 /// Warps of a block of the down kernel of Q2_0 (`ARES_EXPERT_FIELDS_WARPS` in
 /// `kernels/expert_down_q2.cuh`).
@@ -685,7 +685,7 @@ const EXPERT_ROWS: [u32; 4] = [1, 2, 4, MAX_BATCH];
 impl ExpertKernels {
     /// Loads the kernels on `device`.
     pub fn load(device: &Device) -> Result<Self> {
-        let module = Module::load(device, IMAGE)?;
+        let module = Module::built(device, &IMAGE)?;
         let typed = TYPES
             .iter()
             .map(|t| {
@@ -1465,12 +1465,12 @@ impl ExpertKernels {
 /// for these kernels; the other four have every other type, through the decoders of the
 /// dense tile kernels (`kernels/expertrows_mm.cuh`). Which module holds the kernels of a type
 /// and role is found by asking each for them ([`ExpertRowKernels::load`]).
-static ROWS_IMAGES: [&[u8]; 5] = [
-    include_bytes!(concat!(env!("OUT_DIR"), "/expertrows.fatbin")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/expertrows_k.fatbin")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/expertrows_i.fatbin")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/expertrows_l.fatbin")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/expertrows_f.fatbin")),
+static ROWS_IMAGES: [Image; 5] = [
+    image!("expertrows"),
+    image!("expertrows_k"),
+    image!("expertrows_i"),
+    image!("expertrows_l"),
+    image!("expertrows_f"),
 ];
 
 /// The sizes of an item that the many-row kernels exist for: the plan cuts an
@@ -1855,7 +1855,7 @@ impl ExpertRowKernels {
         };
         let modules = ROWS_IMAGES
             .iter()
-            .map(|image| Module::load(device, image))
+            .map(|image| Module::built(device, image))
             .collect::<Result<Vec<_>>>()?;
         // The module that holds the kernels named `name`.
         let holder = |name: &str| {

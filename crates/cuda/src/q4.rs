@@ -92,15 +92,15 @@ use crate::error::{Result, check_align, invalid};
 use crate::kernels::types;
 use crate::layers::{CommitSet, StepDims};
 use crate::memory::{DeviceBuffer, DevicePtr};
-use crate::module::{Args, Function, Module};
+use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::{Event, Stream};
 
-static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/q4.fatbin"));
+static IMAGE: Image = image!("q4");
 
 /// The fused read of the stream mixer for the quantized types (`kernels/q4_reads.cu`).
-static READS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/q4_reads.fatbin"));
+static READS_IMAGE: Image = image!("q4_reads");
 /// The fused read in one launch for every reader (`kernels/q4_read_one.cu`).
-static READ_ONE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/q4_read_one.fatbin"));
+static READ_ONE_IMAGE: Image = image!("q4_read_one");
 
 // The kernels read these two types of the attention module by offset.
 const _: () = {
@@ -460,8 +460,8 @@ fn check_streams(what: &'static str, hc: u32, n: u32) -> Result<()> {
 impl Q4Kernels {
     /// Loads the kernels on `device`.
     pub fn load(device: &Device) -> Result<Self> {
-        let module = Module::load(device, IMAGE)?;
-        let both = Module::load(device, READ_ONE_IMAGE)?;
+        let module = Module::built(device, &IMAGE)?;
+        let both = Module::built(device, &READ_ONE_IMAGE)?;
         Ok(Self {
             device: device.clone(),
             stream: module.function("ares_q4_stream")?,
@@ -482,7 +482,7 @@ impl Q4Kernels {
             ngram_gate: module.function("ares_q4_ngram_gate")?,
             ngram_window: module.function("ares_q4_ngram_window")?,
             ngram_commit: module.function("ares_q4_ngram_commit")?,
-            reads: Self::load_reads(&module, &Module::load(device, READS_IMAGE)?, &both, device)?,
+            reads: Self::load_reads(&module, &Module::built(device, &READS_IMAGE)?, &both, device)?,
             read_any: Read::load(&module, &both, "_any", device)?,
             rooms: Arc::default(),
             read_choices: Arc::default(),

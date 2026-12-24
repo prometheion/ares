@@ -136,10 +136,10 @@ pub use plan::{
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::memory::{DeviceBuffer, DevicePtr};
-use crate::module::{Args, Function, Module};
+use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::Stream;
 
-static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention.fatbin"));
+static IMAGE: Image = image!("attention");
 
 /// Cells per table entry: one tile.
 pub const ENTRY_CELLS: u32 = 128;
@@ -529,7 +529,7 @@ impl AttentionKernels {
                 })?;
                 Module::load(device, &image)?
             }
-            None => Module::load(device, IMAGE)?,
+            None => Module::built(device, &IMAGE)?,
         };
         let (turing, limit) =
             (device.info().turing_paths(), device.info().max_shared_per_block_optin);
