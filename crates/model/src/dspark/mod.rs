@@ -92,6 +92,8 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use super::ARCHITECTURE;
+
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 

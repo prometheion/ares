@@ -656,3 +656,23 @@ claves en `/tmp/ds4-mapping-report.md`.
   --all-targets -- -D warnings`, `cargo check --workspace` con
   `ARES_CUDA_ARCHS=75`, `cargo test -p ares-model --lib deepseek41::runtime::`
   (63 OK), test GPU DSpark real, `python3 tools/check-doc-links.py`.
+
+## Verificación batch: prueba real y vuelta al modo serial por defecto (2026-12-24)
+
+- Integradas las ramas de verificación batch, memoria DSpark y política/pricing.
+- Prueba GPU real con DSpark: la ruta batch cambió el `token_hash` frente a sin
+  drafter (`ea84d5a3...` vs `0d96f7a8...`, salida "Avav" vs "AI assistant");
+  además 0/3 borradores aceptados y ~5.4 tok/s. Con
+  `ARES_DS4_NO_VERIFY_BATCH=1` la ruta serial volvió al hash exacto
+  (`0d96f7a8...`) a ~5.92 tok/s. La verificación batch queda opt-in con
+  `ARES_DS4_VERIFY_BATCH=1` hasta corregir la diferencia de estado/salida
+  (sospecha en rollback/snapshots por fila o layout de productos batcheados).
+- Política/pricing: `passes=(1,1)` para block drafter, ventana completa ofrecida
+  y recorte por confianza, precios `Estimate::Mean` por forma, `draft_rows` total
+  y logs INFO por fuente/posición; compila y pasa tests unitarios.
+- Memoria: `markov_w1` (63.1 MiB) queda solo en host y staging DSpark pinned
+  (3.55 MiB) contabilizado en `--ram`; VRAM total baja a ~18.03 GiB con
+  DSpark, slots VRAM del trunk ~6.22 GiB.
+- Test GPU real del draft DSpark contra la referencia CPU: pasa (4.8 s).
+- `cargo test -p ares-model --lib deepseek41::runtime::` 65 OK; `dspark::` 3 OK;
+  `cargo fmt --all --check` OK.

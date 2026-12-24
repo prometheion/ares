@@ -257,7 +257,12 @@ impl<B: MixtureGpu> Part<B> {
         r0: usize,
         rows: u32,
     ) -> bool {
-        if self.verify.is_none() || self.dspark.is_none() {
+        // The batched path is opt-in until its per-row output is proven
+        // bit-identical to the serial row path on the real model.
+        if self.verify.is_none()
+            || self.dspark.is_none()
+            || std::env::var_os("ARES_DS4_VERIFY_BATCH").is_none()
+        {
             return false;
         }
         if self.prune.is_some() || self.route_prior != 0.0 {
