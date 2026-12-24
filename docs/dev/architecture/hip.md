@@ -247,12 +247,18 @@ against numpy, most through the crate's own GPU tests, whose host code ran on a 
 kernel over the device layout, whole models, and all of RDNA 2. What the emulator runs are the
 instructions; it has no caches, no waves that race, no clock. Nothing here says anything of speed.
 
+**Shared memory** is checked access by access against the bytes a launch asked for, in the tests of
+the table: all of them on RDNA 4 but for the mixers' read (the emulator does not follow its long
+branches), and on RDNA 3 the many-row experts, layers, far blocks, DFlash, LoRA and the tower. The
+weight kernels were only read for it.
+
 **The host side** ran against a library with HIP's functions that copies in RAM and runs no kernel:
-the choice of the backend, `--list-devices`, `--vram`, the self-check. A second such library knew
-the kernels of the AMD machine code and held every launch to them: that the kernel is there, how many
-arguments it takes, that each pointer lies in memory the engine has, the threads and the shared
-memory. On it the server ran whole requests, a load, a prompt of thousands of tokens, a reply, a second
-turn from the prompt cache, probabilities and the unload:
+the choice of the backend, `--list-devices`, `--vram`, the self-check, and the pools of experts
+under the rule by which `hipMemSetAccess` of ROCm 7.0 to 7.2 refuses pieces of different sizes. A
+second such library knew the kernels of the AMD machine code and held every launch to them: that the
+kernel is there, how many arguments it takes, that each pointer lies in memory the engine has, the
+threads and the shared memory. On it the server ran whole requests, a load, a prompt of thousands of
+tokens, a reply, a second turn from the prompt cache, probabilities and the unload:
 
 | Model | Cards |
 | --- | --- |
