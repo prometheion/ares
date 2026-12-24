@@ -1526,8 +1526,8 @@ fn every_conversation_that_spares_more_than_the_experts_it_displaces_is_kept() {
 
 #[test]
 fn a_conversation_gives_way_to_a_long_prompt_that_reads_the_experts_from_the_drive() {
-    // #483: a conversation of 908 544 tokens held 3.8 GiB while a prompt of as many that could not
-    // use it read the experts from the drive at every step, at half its speed.
+    // A prompt that cannot use the conversation reads the experts it displaces from the drive at
+    // every step: it stays only while its next turn is spared more than all of that.
     let mut f = Following::with("long-prompt", false, 8 * STATE);
     f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
     let mut devices = Devices::default();
@@ -1549,6 +1549,60 @@ fn a_conversation_gives_way_to_a_long_prompt_that_reads_the_experts_from_the_dri
     assert_eq!(f.weigh(110.0).conversations, 1);
     f.trimmed(&mut devices);
     assert_eq!(f.pages_of(&text).len(), 20);
+}
+
+#[test]
+fn the_conversation_of_483_gives_way_to_a_cold_prompt_on_a_slow_drive_alone() {
+    // 908 544 tokens in 3.83 GiB of RAM, read at 1 872 tokens a second, beside a cold prompt of
+    // 1 046 603 in steps of 32 768: 243 s are spared, at the odds of one request since, against 32
+    // reads of 3.83 GiB. Bytes are a thousandth here, and seconds a byte a thousand times.
+    for (gigabytes_a_second, stays) in [(0.25, 0), (0.45, 0), (0.6, 1), (3.0, 1)] {
+        let mut f = Following::with("issue-483", false, 8 * STATE);
+        f.cache.far = Some(FarPages { first: 3, page_bytes: 4_112_000 / 60 });
+        f.turn(1, 60);
+        let drive = 1e3 / (gigabytes_a_second * 1e9);
+        f.tier(&[(1 << 29, 0.3 * drive), (1 << 29, 0.03 * drive)], drive);
+        f.cache.request_started();
+        let a_row = 908_544.0 / 1_872.0 / f64::from(60 * PER_PAGE);
+        let prompts = 1_046_603.0 / 32_768.0;
+        f.cache.weigh(&f.pool, &Steps { ran: f.steps, prompts, a_row });
+        assert_eq!(f.ram.kept().conversations, stays, "{gigabytes_a_second} GB/s");
+    }
+}
+
+#[test]
+fn a_conversation_pays_for_its_checkpoint_too() {
+    // Six short texts beyond a floor of two places: a page of four rows and a checkpoint of four
+    // pages each. The bytes of the pages alone made each of them look five times its worth.
+    for (slot, kept) in [(0.19, 6), (0.21, 2)] {
+        let mut f = Following::with("own-room", false, 16 * STATE);
+        f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+        (0..6).for_each(|i| drop(f.turn(i, 1)));
+        // Each turn is certain, and the experts spare a little less or more than a text does over
+        // the five pages it holds.
+        let texts: Vec<ChainHash> = f.cache.ended.iter().map(|ended| ended.pages[0]).collect();
+        for (i, text) in texts.into_iter().enumerate() {
+            f.cache.wants(Owner(100 + i as u64), Some(text));
+        }
+        f.tier(&[(1 << 30, SPARED * slot)], 0.0);
+        let now = f.weigh(0.0);
+        assert_eq!(now.conversations, kept, "experts that spare {slot} of a page of rows");
+        assert_eq!((now.far, now.own), (u64::from(kept) * PAGE, u64::from(kept - 2) * STATE));
+    }
+}
+
+#[test]
+fn where_all_k_and_v_lie_in_vram_a_conversation_is_its_checkpoint() {
+    // A mixture with a short context has no far pages. Each conversation then seemed to hold a
+    // byte, and no prompt ever displaced one.
+    let mut f = Following::with("near", false, 40 * STATE);
+    (0..12).for_each(|i| drop(f.turn(i, 1)));
+    f.steps = 1000;
+    f.tier(&[(1 << 30, SPARED * 1e-5)], SPARED * 0.01);
+    let kept = f.weigh(50.0);
+    assert_eq!((kept.conversations, kept.own), (2, 0), "those of the floor cost nothing");
+    // With no prompt to read, all are worth the little that such experts spare.
+    assert_eq!(f.weigh(0.0).conversations, 12);
 }
 
 #[test]

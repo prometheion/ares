@@ -4,7 +4,8 @@
 //! This is the one place where the prompt cache is weighed against the tier. A conversation is
 //! the text of a request up to the last checkpoint the cache has of it, where its next turn
 //! resumes; what it holds in RAM (its pages of K and V beyond VRAM, its pages in the level in
-//! RAM, its checkpoints beyond the floor's places) stays or goes together. For each byte
+//! RAM, its checkpoints beyond the floor's places) stays or goes together. It stays where the
+//! seconds it spares are more than those the experts in the same bytes would:
 //!
 //! - **the conversation spares** the time its next turn takes without it, times how likely that
 //!   turn is. The time is that of reading the text again at the pace of the last prompts, or,
@@ -17,13 +18,13 @@
 //!   as such a step picks nearly every expert.
 //!
 //! So a slot stays the tier's where it is worth more a step than
-//! `(spared x likely - steps of prompts x read) / steps away`, and a conversation is kept where
-//! what it holds fits beside those slots, the conversations worth most first. All else of the
-//! prompt cache ranks below the tier. Steps are the clock: while nothing runs, nothing is missed.
+//! `(spared x likely / bytes - steps of prompts x read) / steps away`, and a conversation is kept
+//! where what it adds to those kept before it fits beside those slots, the ones worth most first.
+//! All else of the prompt cache ranks below the tier. Steps are the clock: while nothing runs,
+//! nothing is missed.
 //!
 //! Until 2026-12-24 there were two rules. The conversation that held most for its age ranked above
-//! the tier whatever it cost (#246, #332), so that one of 908 544 tokens stayed beside a prompt of a
-//! million that could not use it (#483); every other one ranked below, so that agents that took
+//! the tier whatever it cost (#246, #332, #483); every other one ranked below, so that agents that took
 //! turns read their texts again (#501). And the pages in RAM were worth what the hits of the last
 //! 64 steps had spared (#211), which no far page and no checkpoint counted in.
 
@@ -34,8 +35,18 @@ struct Text {
     /// The page or tail of the last checkpoint, and the cells up to its end.
     end: ChainHash,
     cells: u64,
-    /// A slot worth more than this a step and byte stays the tier's.
-    worth: f64,
+    /// Seconds its next turn is spared, times how likely that turn is.
+    spared: f64,
+    /// The steps that turn is away.
+    away: f64,
+}
+
+impl Text {
+    /// What a slot of experts may spare a step and byte, at most, to give its room to the text,
+    /// which takes `bytes`. `read`: what the prompts that are read now lose for a byte.
+    fn worth(&self, bytes: u64, read: f64) -> f64 {
+        (self.spared / bytes.max(1) as f64 - read) / self.away
+    }
 }
 
 /// What the conductor knows of the steps, for a weighing ([`Cache::weigh`]).
@@ -93,28 +104,38 @@ impl Cache {
     pub(crate) fn weigh(&mut self, pool: &PagePool, steps: &Steps) {
         let Some(books) = self.books.clone() else { return };
         let behind = self.ssd.as_mut().is_none_or(|ssd| ssd.behind() || ssd.over_budget);
-        let mut texts = self.texts(steps, !behind);
-        texts.sort_by(|a, b| b.worth.total_cmp(&a.worth));
         let mut tails: HashMap<ChainHash, Vec<ChainHash>> = HashMap::new();
         for tail in self.index.cached_tails() {
             tails.entry(tail.prior).or_default().push(tail.hash);
         }
+        let read = steps.prompts * books.drive_seconds().unwrap_or(0.0);
+        // The one worth most for all it holds first.
+        let mut texts: Vec<(f64, Text)> = (self.texts(steps, !behind).into_iter())
+            .map(|text| {
+                let mut held = Holding::default();
+                let pages = self.pages_of(text.end, &tails, &HashSet::new());
+                pages.iter().for_each(|page| held.add(self.holds_of(pool, *page)));
+                (text.worth(self.bytes_of(&held), read), text)
+            })
+            .collect();
+        texts.sort_by(|a, b| b.0.total_cmp(&a.0));
         let room = books.room_to_weigh();
         let mut taken: HashSet<ChainHash> = HashSet::new();
         let mut now = Weighed { at: steps.ran, ..Weighed::default() };
         let (mut held, mut bytes) = (Holding::default(), 0);
-        for text in texts {
+        for (_, text) in texts {
             let pages = self.pages_of(text.end, &tails, &taken);
             let mut with = held;
             pages.iter().for_each(|page| with.add(self.holds_of(pool, *page)));
             let with_bytes = self.kept_bytes(&with);
             // One that holds nothing the tier could have stays.
             if with_bytes > bytes {
-                let before = books.experts_above(text.worth).unwrap_or(0);
+                let worth = text.worth(with_bytes - bytes, read);
+                let before = books.experts_above(worth).unwrap_or(0);
                 if with_bytes + before > room {
                     continue;
                 }
-                now.kept.before = before;
+                now.kept.before = now.kept.before.max(before);
             }
             for hash in &pages {
                 if let Some(page) = self.pool_page(*hash) {
@@ -149,9 +170,6 @@ impl Cache {
             let since = (self.requests_started - ended.started) as f64;
             Some((self.goes_on_at(ended)?, 1.0 / (1.0 + since), steps.ran - ended.steps))
         });
-        let cell_bytes =
-            self.far.map_or(0, |far| far.page_bytes).max(1) as f64 / f64::from(self.cells_per_page);
-        let experts = self.books.as_ref().and_then(PinnedRam::drive_seconds).unwrap_or(0.0);
         let mut seen = HashSet::new();
         waiting
             .chain(ended)
@@ -160,10 +178,8 @@ impl Cache {
                 if cells == 0 || !seen.insert(end) {
                     return None;
                 }
-                let lost = self.time_without(end, cells, cell_bytes, steps, drive_keeps_up);
-                let spared = lost * likely / (cells as f64 * cell_bytes);
-                let worth = (spared - steps.prompts * experts) / away.max(1) as f64;
-                Some(Text { end, cells, worth })
+                let spared = self.time_without(end, cells, steps, drive_keeps_up) * likely;
+                Some(Text { end, cells, spared, away: away.max(1) as f64 })
             })
             .collect()
     }
@@ -190,15 +206,10 @@ impl Cache {
     /// Seconds the next turn of the text up to `end`, of `cells` cells, takes longer when what RAM
     /// has of it is gone: what the drive has or gets as it goes comes back from there, and the rows
     /// after the last checkpoint of that are read again.
-    fn time_without(
-        &self,
-        end: ChainHash,
-        cells: u64,
-        cell_bytes: f64,
-        steps: &Steps,
-        drive_keeps_up: bool,
-    ) -> f64 {
+    fn time_without(&self, end: ChainHash, cells: u64, steps: &Steps, drive_keeps_up: bool) -> f64 {
         let Some(ssd) = &self.ssd else { return cells as f64 * steps.a_row };
+        let page_bytes = self.in_ram.as_ref().map_or(0, RamLevel::page_bytes);
+        let cell_bytes = page_bytes as f64 / f64::from(self.cells_per_page);
         let mut at = Some(end);
         while let Some(hash) = at {
             let Some((parent, depth)) = self.before(hash) else { break };
@@ -277,6 +288,13 @@ impl Cache {
             pages: u64::from(entry.is_some_and(|entry| !entry.on_cards)),
             places: u64::from(self.holds_checkpoint(hash)),
         }
+    }
+
+    /// The bytes of `held`, whoever's they are.
+    fn bytes_of(&self, held: &Holding) -> u64 {
+        held.far * self.far.map_or(0, |far| far.page_bytes)
+            + held.pages * self.in_ram.as_ref().map_or(0, RamLevel::page_bytes)
+            + held.places * self.bytes
     }
 
     /// The bytes of `held` that are not the prompt cache's floor's.
