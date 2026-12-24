@@ -12,13 +12,18 @@
 //   while the wave computes: there is no cp.async, and a load that is stored at once would be
 //   waited for at once.
 // - One barrier a step: it says that the stage written before it may be read, and that nothing
-//   reads the other one any more.
+//   reads the other one any more. It orders shared memory only, so the loads go on across it.
 #pragma once
 
 #include "expert_tiles.cuh"
 
 // 64 values a row of activations or hidden values, in f16: a row of a stage.
 #define ARES_HT_ROW 128
+
+// Stands behind the global loads that a step of a loop starts for the next one: no code, but the
+// compiler may not move a load across it. clang otherwise loads a value that only the next step
+// reads at the top of that step, just before its use, and the head start is gone.
+#define ARES_HT_LOADS_STARTED() asm volatile("" : : : "memory")
 
 // The pieces of 16 bytes of a stage of ROWS rows that a thread carries from global to shared
 // memory. With fewer pieces than threads, several carry the same one.
@@ -123,11 +128,12 @@ static __device__ __forceinline__ void ares_er_gate_up_amd(
     typename T::Raw raw[2] = {T::load(wrow[0], half), T::load(wrow[1], half)};
 
     for (uint32_t c = 0; c < steps; c++) {
-        __syncthreads();
+        ares_hip_sync_shared();
         acts.store(stages + ((c + 1) & 1) * STAGE_BYTES);
         acts.load(min(c + 2, steps - 1));
         const uint32_t ahead = 2 * min(c + 1, steps - 1) + half;
         const typename T::Raw next[2] = {T::load(wrow[0], ahead), T::load(wrow[1], ahead)};
+        ARES_HT_LOADS_STARTED();
         const typename T::Scales sc[2] = {T::scales(raw[0], tab), T::scales(raw[1], tab)};
         const uint32_t stage = stages + (c & 1) * STAGE_BYTES;
 #pragma unroll
@@ -299,10 +305,11 @@ static __device__ __forceinline__ void ares_er_down_amd(
     typename H::Raw raw = H::load(wrow, 0, half);
 
     for (uint32_t b = 0; b < steps; b++) {
-        __syncthreads();
+        ares_hip_sync_shared();
         store(stages + ((b + 1) & 1) * STAGE_BYTES);
         load(min(b + 2, steps - 1));
         const typename H::Raw next = H::load(wrow, min(b + 1, steps - 1), half);
+        ARES_HT_LOADS_STARTED();
         uint32_t w[2][8];
         H::decode(raw, b, half, tab, w);
         typename P::A a[4];

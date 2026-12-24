@@ -175,6 +175,17 @@ static __device__ __forceinline__ uint4 __ldcv(const uint4* p) {
 // `global_inv scope:SCOPE_SYS`, on RDNA 2 and 3 `buffer_gl1_inv` and `buffer_gl0_inv`).
 static __device__ __forceinline__ void ares_hip_arrived() { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, ""); }
 
+// __syncthreads() for a step whose waves share nothing but shared memory (LDS). The whole barrier
+// waits for every global load a wave has on its way and empties the first cache, so a loop that
+// loads ahead would wait for its loads at each step and read each line of the weights again.
+// Fences of LDS alone ("local", LLVM's AMDGPUUsage, "Memory Model"): global loads stay on their
+// way across it. Global writes of one wave are NOT seen by another behind it.
+static __device__ __forceinline__ void ares_hip_sync_shared() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
 // A rest between two polls of a word: 64 to 128 clocks, in which the wave issues nothing.
 static __device__ __forceinline__ void ares_hip_poll_pause() { __builtin_amdgcn_s_sleep(2); }
 
