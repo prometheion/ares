@@ -563,13 +563,6 @@ impl Active {
         (rows, used)
     }
 
-    /// The most tokens the request may still generate in a context of
-    /// `context_length`: its limit, or the room the context leaves.
-    fn max_new_tokens(&self, context_length: u32) -> u32 {
-        let room = context_length.saturating_sub(self.prompt_len);
-        self.max_tokens.map_or(room, |max| max.min(room))
-    }
-
     /// Takes the tokens the model produced for this request, in order, up to
     /// and including the one that ends it.
     fn accept(

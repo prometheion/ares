@@ -21,9 +21,12 @@
 //!   reservation leaves.
 //! - **A request that does not fit waits** (TGI). Nothing is refused for
 //!   load. Waiting requests are tried with the fewest uncached rows first, so
-//!   cache hits go ahead, as [`plan`](crate::plan) orders prompts; a request
-//!   that was passed over [`AdmissionConfig::starvation_passes`] times goes
-//!   first and holds back everything behind it until it is in.
+//!   cache hits go ahead, as [`plan`](crate::plan) orders prompts.
+//! - **A request is passed over a bounded number of times.** Each start of a
+//!   request that came later, of its own or a worse priority, passes it over,
+//!   whatever it waits for (a place, pages, a page another one computes).
+//!   After [`AdmissionConfig::starvation_starts`] of them it goes first and
+//!   holds back everything behind it until it is in.
 //! - **A request alone is always admitted.** With nothing running there is no
 //!   one to protect, so the first request in line starts whatever it may grow
 //!   to.
@@ -81,13 +84,14 @@ pub struct AdmissionConfig {
     /// After a shortage every running request is assumed to produce at least
     /// this many tokens more (SGLang: 20).
     pub shortage_margin: u32,
-    /// A waiting request that was passed over this many times goes first and
-    /// blocks the requests behind it.
-    pub starvation_passes: u32,
+    /// A waiting request that this many later ones of its own or a worse
+    /// priority started ahead of goes first and blocks the requests behind it
+    /// (0: the line is taken in the order of arrival).
+    pub starvation_starts: u32,
     /// The most requests that run at once: what the devices keep per running
     /// sequence (recurrent state, a page table, a row of logits) exists this
     /// many times. A request that finds none of it free waits like one that
-    /// finds no pages, and is not counted as passed over.
+    /// finds no pages.
     pub max_running: u32,
     /// How much better than a running request a waiting one's priority must
     /// be for the running one to give way to it: the difference of the two
@@ -114,7 +118,7 @@ impl AdmissionConfig {
             min_ratio: 0.05,
             ratio_step: 0.1,
             shortage_margin: 20,
-            starvation_passes: 32,
+            starvation_starts: 32,
             max_running: u32::MAX,
             priority_gap: 10,
         }
@@ -216,6 +220,10 @@ struct Running {
     generated: u32,
     max_new_tokens: u32,
     priority: i32,
+    /// Its place in the order of arrival and how often it was passed over
+    /// before it started, for [`Admission::put_back`].
+    order: u64,
+    passed: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -223,7 +231,8 @@ struct Waiting {
     arrival: Arrival,
     /// Arrival order.
     order: u64,
-    /// Passes in which it could have been admitted and was not.
+    /// The later requests of its own or a worse priority that started while
+    /// it waited.
     passed: u32,
     /// Waiting for a page another sequence computes; not a candidate.
     held: bool,
@@ -404,6 +413,39 @@ impl Admission {
         }
     }
 
+    /// Puts a request that was admitted a moment ago and has computed nothing
+    /// back in line and holds it ([`Admission::hold`]): another sequence that
+    /// was admitted with it computes the page its prompt misses first. It
+    /// keeps its place in the order of arrival and what passed it over, so
+    /// that it does not starve however often this happens. The numbers are
+    /// those of [`Admission::refresh`]. Requests that do not run are ignored.
+    pub fn put_back(
+        &mut self,
+        seq: SeqId,
+        cached_cells: u32,
+        idle_cached_pages: u32,
+        idle_cached_tail: bool,
+    ) {
+        let Some(i) = self.running.iter().position(|r| r.seq == seq) else { return };
+        let was = self.running.swap_remove(i);
+        self.waiting.push(Waiting {
+            arrival: Arrival {
+                seq,
+                prompt_cells: was.prompt_cells,
+                cached_cells,
+                idle_cached_pages,
+                idle_cached_tail,
+                max_new_tokens: was.max_new_tokens,
+                priority: was.priority,
+            },
+            order: was.order,
+            passed: was.passed,
+            held: true,
+            spilled: None,
+            spilled_in: 0,
+        });
+    }
+
     /// Says what a spilled sequence needs to come back, when it was spilled
     /// and whenever the prefix cache changed since: the `rows` it computes
     /// again (what the cache does not hold of its text), which are held back
@@ -555,7 +597,6 @@ impl Admission {
             fits = need <= self.room(&w, need, 0, tally, view);
         }
         if !fits {
-            self.waiting[i].passed = w.passed.saturating_add(1);
             return false;
         }
         self.seat(i, charge, tally, out);
@@ -582,8 +623,18 @@ impl Admission {
                     generated: 0,
                     max_new_tokens: a.max_new_tokens,
                     priority: a.priority,
+                    order: w.order,
+                    passed: w.passed,
                 });
                 out.admit.push(a.seq);
+                // It passes over everyone who came before it, but for those of
+                // a worse priority: they wait for it by right. One that comes
+                // back after it gave way was counted when it started.
+                for other in &mut self.waiting {
+                    if other.order < w.order && other.arrival.priority <= a.priority {
+                        other.passed = other.passed.saturating_add(1);
+                    }
+                }
                 tally.held_back = tally.held_back.saturating_add(charge);
             }
         }
@@ -710,11 +761,56 @@ impl Admission {
         self.waiting.retain(|w| w.order != 0);
     }
 
-    /// The admissions of the requests of one priority. Spilled requests come
-    /// back first (first out, first back), then starved ones (the longest
-    /// wait first); the first of these that does not fit ends the pass
-    /// (returns false). Then the others, the fewest uncached rows first, each
-    /// on its own merits.
+    /// Whether the waiting request `w` is in line now at `priority`: not taken
+    /// in this pass, not held, not made to give way in it.
+    fn in_line(&self, w: &Waiting, priority: i32) -> bool {
+        w.order != 0
+            && !w.held
+            && w.arrival.priority == priority
+            && !(w.spilled.is_some() && w.spilled_in == self.passes)
+    }
+
+    /// Admits the requests of one priority that go before the order of the
+    /// line: spilled ones (first out, first back), then starved ones (the
+    /// longest wait first). Returns false at the first that does not fit,
+    /// which holds back everything behind it, and when the last start made one
+    /// of a better priority starve that did not fit in this pass.
+    fn admit_firsts(
+        &mut self,
+        priority: i32,
+        tally: &mut Tally,
+        view: &mut dyn PoolView,
+        out: &mut Outcome,
+    ) -> bool {
+        let starvation = self.config.starvation_starts;
+        loop {
+            let better = |w: &Waiting| {
+                let own = w.arrival.priority;
+                own < priority && w.passed >= starvation && self.in_line(w, own)
+            };
+            if self.waiting.iter().any(better) {
+                return false;
+            }
+            let first = self
+                .waiting
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| self.in_line(w, priority))
+                .filter(|(_, w)| w.spilled.is_some() || w.passed >= starvation)
+                .min_by_key(|(_, w)| (w.spilled.is_none(), w.order))
+                .map(|(i, _)| i);
+            let Some(i) = first else { return true };
+            if !self.admit_or_make_way(i, tally, view, out) {
+                return false;
+            }
+        }
+    }
+
+    /// The admissions of the requests of one priority: the ones that go first
+    /// ([`Admission::admit_firsts`]), then the others, the fewest uncached
+    /// rows first, each on its own merits. Each start may be the last that
+    /// passes a waiting one over, so the ones that go first are looked for
+    /// again after it. Returns false when one of them ends the pass.
     fn admit_priority(
         &mut self,
         priority: i32,
@@ -722,57 +818,27 @@ impl Admission {
         view: &mut dyn PoolView,
         out: &mut Outcome,
     ) -> bool {
-        let starvation = self.config.starvation_passes;
-        let pass = self.passes;
+        if !self.admit_firsts(priority, tally, view, out) {
+            return false;
+        }
         let uncached = |w: &Waiting| w.arrival.prompt_cells.saturating_sub(w.arrival.cached_cells);
-        // In line now: not taken in this pass, not held, not made to give way
-        // in it.
-        let in_line = |w: &Waiting| {
-            w.order != 0
-                && !w.held
-                && w.arrival.priority == priority
-                && !(w.spilled.is_some() && w.spilled_in == pass)
-        };
-        loop {
-            let first = self
-                .waiting
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| in_line(w))
-                .filter(|(_, w)| w.spilled.is_some() || w.passed >= starvation)
-                .min_by_key(|(_, w)| (w.spilled.is_none(), w.order))
-                .map(|(i, _)| i);
-            let Some(i) = first else { break };
-            if !self.admit_or_make_way(i, tally, view, out) {
-                return false;
+        let mut order = std::mem::take(&mut self.order);
+        order.clear();
+        order.extend((0..self.waiting.len()).filter(|&i| self.in_line(&self.waiting[i], priority)));
+        order.sort_by_key(|&i| (uncached(&self.waiting[i]), self.waiting[i].order));
+        let mut open = true;
+        for &i in &order {
+            // An earlier one of this loop may have made it starve and go.
+            if self.in_line(&self.waiting[i], priority)
+                && self.admit_or_make_way(i, tally, view, out)
+                && !self.admit_firsts(priority, tally, view, out)
+            {
+                open = false;
+                break;
             }
         }
-
-        // With nothing running the first in line starts, whatever it needs.
-        if self.running.is_empty() {
-            let first = self
-                .waiting
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| in_line(w))
-                .min_by_key(|(_, w)| (uncached(w), w.order))
-                .map(|(i, _)| i);
-            if let Some(i) = first {
-                self.try_admit(i, tally, view, out);
-            }
-        }
-        self.order.clear();
-        self.order.extend((0..self.waiting.len()).filter(|&i| in_line(&self.waiting[i])));
-        let waiting = &self.waiting;
-        self.order.sort_by_key(|i| (uncached(&waiting[*i]), waiting[*i].order));
-        for k in 0..self.order.len() {
-            let i = self.order[k];
-            if !in_line(&self.waiting[i]) {
-                continue;
-            }
-            self.admit_or_make_way(i, tally, view, out);
-        }
-        true
+        self.order = order;
+        open
     }
 }
 
@@ -1126,7 +1192,7 @@ mod tests {
     #[test]
     fn cache_hits_go_ahead_until_a_request_has_starved() {
         let mut cfg = config(64);
-        cfg.starvation_passes = 3;
+        cfg.starvation_starts = 3;
         let mut a = Admission::new(cfg);
         a.enqueue(arrival(1, 30 * PER_PAGE, 0, 256)).unwrap();
         pass(&mut a, 64, 0);
@@ -1154,7 +1220,7 @@ mod tests {
     #[test]
     fn the_line_is_taken_by_priority_first() {
         let mut cfg = config(64);
-        cfg.starvation_passes = 2;
+        cfg.starvation_starts = 2;
         let mut a = Admission::new(cfg);
         a.enqueue(ranked(-1, arrival(1, 30 * PER_PAGE, 0, 256))).unwrap();
         pass(&mut a, 64, 0);
@@ -1176,8 +1242,14 @@ mod tests {
         a.enqueue(arrival(1, 30 * PER_PAGE, 0, 256)).unwrap();
         pass(&mut a, 64, 0);
         a.enqueue(arrival(2, 40 * PER_PAGE, 0, 256)).unwrap();
-        for _ in 0..2 {
+        // Passes in which nobody goes ahead of it do not count.
+        for _ in 0..100 {
             assert!(pass(&mut a, 64, 0).admit.is_empty());
+        }
+        for seq in 6..8 {
+            a.enqueue(arrival(seq, PER_PAGE, 0, 16)).unwrap();
+            assert_eq!(pass(&mut a, 64, 0).admit, [SeqId(seq)]);
+            a.finished(SeqId(seq));
         }
         a.enqueue(arrival(3, PER_PAGE, 0, 16)).unwrap();
         a.enqueue(ranked(1, arrival(4, PER_PAGE, 0, 16))).unwrap();
@@ -1385,7 +1457,7 @@ mod tests {
     #[test]
     fn a_held_request_is_skipped_and_blocks_nobody() {
         let mut cfg = config(64);
-        cfg.starvation_passes = 0;
+        cfg.starvation_starts = 0;
         let mut a = Admission::new(cfg);
         a.enqueue(arrival(1, PER_PAGE, 0, 16)).unwrap();
         a.enqueue(arrival(2, PER_PAGE, 0, 16)).unwrap();
@@ -1606,8 +1678,8 @@ mod tests {
         }
         assert_eq!(pass(&mut a, 1000, 0).admit, [SeqId(1), SeqId(2)]);
         assert_eq!((a.running(), a.waiting()), (2, 2));
-        // Waiting for a place is not being passed over: after any number of
-        // passes the two that wait are still in arrival order behind a
+        // Only a start of another request passes the two that wait over: after
+        // any number of passes they are still in arrival order behind a
         // shorter request that came later.
         for _ in 0..100 {
             assert!(pass(&mut a, 1000, 0).admit.is_empty());
@@ -1618,6 +1690,143 @@ mod tests {
         a.finished(SeqId(2));
         a.finished(SeqId(5));
         assert_eq!(pass(&mut a, 1000, 0).admit, [SeqId(3), SeqId(4)]);
+    }
+
+    /// Keeps `short` prompts of 30 tokens in line, each of which ends in the
+    /// pass after it started, until every request of `long` has started: how
+    /// many short ones started before each of them.
+    fn stream(a: &mut Admission, slots: u32, long: &[u32]) -> Vec<usize> {
+        let (mut next, mut in_line) = (1000, 0);
+        let mut shorts = 0;
+        let mut before = Vec::new();
+        for _ in 0..10_000 {
+            while in_line < 2 * slots {
+                a.enqueue(arrival(next, 30, 0, 16)).unwrap();
+                next += 1;
+                in_line += 1;
+            }
+            for seq in pass(a, 1000, 0).admit {
+                if long.contains(&seq.0) {
+                    before.push(shorts);
+                } else {
+                    shorts += 1;
+                    in_line -= 1;
+                }
+                a.finished(seq);
+            }
+            if before.len() == long.len() {
+                return before;
+            }
+        }
+        panic!("of {long:?} {} started beside {shorts} short ones", before.len());
+    }
+
+    #[test]
+    fn a_longer_prompt_starts_behind_a_stream_of_shorter_ones() {
+        // The case of #530: 41 uncached tokens against prompts of 30 that keep
+        // coming, for one place and for four.
+        for slots in [1, 4] {
+            let cfg = AdmissionConfig { max_running: slots, ..config(1000) };
+            let bound = cfg.starvation_starts as usize;
+            let mut a = Admission::new(cfg);
+            a.enqueue(arrival(1, 41, 0, 16)).unwrap();
+            assert_eq!(stream(&mut a, slots, &[1]), [bound], "{slots} places");
+
+            // Several long ones of one time go one after the other then, in
+            // the order they came, and the short ones go on after them.
+            for seq in 1..=3 {
+                a.enqueue(arrival(seq, 50 - seq, 0, 16)).unwrap();
+            }
+            // The short ones left in line came before them and do not count.
+            let left = a.waiting() - 3;
+            let before = stream(&mut a, slots, &[1, 2, 3]);
+            assert_eq!(before, [bound + left; 3], "{slots} places");
+            a.enqueue(arrival(4, 41, 0, 16)).unwrap();
+            assert_ne!(pass(&mut a, 1000, 0).admit[0], SeqId(4), "short ones go first again");
+        }
+    }
+
+    #[test]
+    fn a_better_priority_passes_a_worse_one_over_without_a_bound() {
+        let cfg = AdmissionConfig { max_running: 1, starvation_starts: 2, ..config(1000) };
+        let mut a = Admission::new(cfg);
+        a.enqueue(ranked(5, arrival(1, 41, 0, 16))).unwrap();
+        for seq in 10..50 {
+            a.enqueue(arrival(seq, 30, 0, 16)).unwrap();
+            assert_eq!(pass(&mut a, 1000, 0).admit, [SeqId(seq)]);
+            a.finished(SeqId(seq));
+        }
+        // They did not count: among its own the shorter one still goes first,
+        // twice.
+        for seq in 50..52 {
+            a.enqueue(ranked(5, arrival(seq, 30, 0, 16))).unwrap();
+            assert_eq!(pass(&mut a, 1000, 0).admit, [SeqId(seq)]);
+            a.finished(SeqId(seq));
+        }
+        a.enqueue(ranked(5, arrival(52, 30, 0, 16))).unwrap();
+        assert_eq!(pass(&mut a, 1000, 0).admit, [SeqId(1)]);
+    }
+
+    #[test]
+    fn worse_priorities_pass_one_over_that_does_not_fit_and_no_more_than_the_bound() {
+        let mut a = Admission::new(AdmissionConfig { starvation_starts: 2, ..config(64) });
+        a.enqueue(arrival(1, 30 * PER_PAGE, 0, 256)).unwrap();
+        pass(&mut a, 64, 0);
+        // 40 + 2 pages do not fit beside 30 + 2. Of three small ones of a worse
+        // priority, which would all fit, two start in one pass.
+        a.enqueue(arrival(2, 40 * PER_PAGE, 0, 256)).unwrap();
+        for seq in 3..6 {
+            a.enqueue(ranked(1, arrival(seq, PER_PAGE, 0, 16))).unwrap();
+        }
+        assert_eq!(pass(&mut a, 64, 0).admit, [SeqId(3), SeqId(4)]);
+        for seq in [3, 4, 1] {
+            assert!(pass(&mut a, 64, 0).admit.is_empty());
+            a.finished(SeqId(seq));
+        }
+        assert_eq!(pass(&mut a, 64, 0).admit, [SeqId(2), SeqId(5)]);
+    }
+
+    #[test]
+    fn a_held_request_is_passed_over_too_and_goes_first_when_it_is_let_go() {
+        let cfg = AdmissionConfig { max_running: 1, starvation_starts: 3, ..config(1000) };
+        let mut a = Admission::new(cfg);
+        a.enqueue(arrival(1, 41, 0, 16)).unwrap();
+        a.hold(SeqId(1));
+        for seq in 10..20 {
+            a.enqueue(arrival(seq, 30, 0, 16)).unwrap();
+            assert_eq!(pass(&mut a, 1000, 0).admit, [SeqId(seq)], "it blocks nobody");
+            a.finished(SeqId(seq));
+        }
+        a.refresh(SeqId(1), 0, 0, false);
+        a.enqueue(arrival(20, 30, 0, 16)).unwrap();
+        assert_eq!(pass(&mut a, 1000, 0).admit, [SeqId(1)]);
+
+        // It turns out to miss a page that another one computes. It is back
+        // in line, held, and has lost neither its place nor its count.
+        a.put_back(SeqId(1), 0, 0, false);
+        assert_eq!((a.running(), a.waiting()), (0, 2));
+        assert_eq!(pass(&mut a, 1000, 0).admit, [SeqId(20)]);
+        a.finished(SeqId(20));
+        a.refresh(SeqId(1), 0, 0, false);
+        a.enqueue(arrival(21, 30, 0, 16)).unwrap();
+        assert_eq!(pass(&mut a, 1000, 0).admit, [SeqId(1)]);
+    }
+
+    #[test]
+    fn a_request_that_gave_way_comes_back_before_a_starved_one() {
+        let cfg = AdmissionConfig { max_running: 1, starvation_starts: 0, ..config(1000) };
+        let mut a = Admission::new(cfg);
+        a.enqueue(arrival(1, 30, 0, 256)).unwrap();
+        assert_eq!(pass(&mut a, 1000, 0).admit, [SeqId(1)]);
+        a.enqueue(arrival(2, 41, 0, 16)).unwrap();
+        a.enqueue(ranked(-1, arrival(3, 30, 0, 16))).unwrap();
+        let out = pass(&mut a, 1000, 0);
+        assert_eq!((out.spill, out.admit), (vec![SeqId(1)], vec![SeqId(3)]));
+        a.finished(SeqId(3));
+        a.enqueue(arrival(4, 30, 0, 16)).unwrap();
+        assert_eq!(pass(&mut a, 1000, 0).resume, [SeqId(1)]);
+        a.finished(SeqId(1));
+        assert_eq!(pass(&mut a, 1000, 0).admit, [SeqId(2)]);
     }
 
     #[test]

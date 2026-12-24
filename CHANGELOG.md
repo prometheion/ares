@@ -72,6 +72,7 @@ the release's notes.
 - The RAM tier of experts gives slots to the prompt cache only as the cache fills; it gave nearly all of them for a few pages, and an agent's turns could run at half speed (#508)
 - The prompt cache on a slow drive drops entries instead of making running requests wait (#512)
 - A log file on a busy drive no longer stops the requests that run (#512)
+- A longer prompt no longer waits without end behind shorter ones that keep coming: after 32 later requests it goes first (#0)
 
 ### Other
 

@@ -286,19 +286,8 @@ impl Conductor {
                 a.was_held = true;
                 self.stats.counters.requests_held += 1;
             }
-            let arrival = Arrival {
-                seq,
-                prompt_cells: a.prompt_len,
-                cached_cells: probe.resume.cached_cells as u32,
-                idle_cached_pages: probe.idle_full,
-                idle_cached_tail: probe.idle_tail,
-                max_new_tokens: a.max_new_tokens(self.context_length),
-                priority: a.priority,
-            };
-            self.admission.remove(seq);
-            // It passed the one refusal when it arrived.
-            let _ = self.admission.enqueue(arrival);
-            self.admission.hold(seq);
+            let cached = probe.resume.cached_cells as u32;
+            self.admission.put_back(seq, cached, probe.idle_full, probe.idle_tail);
             return;
         }
         let Some(slot) = self.free_slots.pop() else {
