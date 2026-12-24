@@ -40,9 +40,23 @@ The first release brings more testers. Before it come the bugs a user meets, the
 
 The first release is 0.1.0. Fixes for it land on `main` and come as 0.1.1, 0.1.2 and so on. All that follows here lands on `dev/0.2` and becomes 0.2.0 (`docs/dev/releases.md` on `main`).
 
-Four pieces. The first decides what all speed work after it is about; bugs and features run beside them the whole time.
+Four pieces, in this order. The profile decides what all speed work after it is about; bugs and features run beside them the whole time.
 
-### 1. The profile (#451)
+### 1. The pipelines made general
+
+Before the profile, so that it measures the code that stays. A new model becomes a description and a few parts. This step changes the structure and nothing else: every model gives the same tokens at the same speed as in 0.1.0, whose measurements are the yardstick.
+
+- the server asks one table of architectures instead of comparing names;
+- the dense pipeline applies what a model's description says, and the norm of Q and K and the output gate become optional;
+- the mixture pipeline takes other kinds of layers, experts and routers;
+- tokenizer rules from shared pieces, and chat templates tested against a collection of real ones;
+- one set of tests that every model of a pipeline runs.
+
+### 2. New models
+
+#411 Mistral 5 Nano is the first model on the general mixture pipeline, and the one it is tested with. #320 DeepSeek-V4.1-Flash with its drafter DSpark follows on top of it, in work by a contributor; the profile does not wait for it.
+
+### 3. The profile (#451)
 
 One profile of the whole engine, dense models and mixtures, for three goals in this order: many requests at once, several models side by side over the unified expert cache, and little RAM through SSD streaming. It is measured on agent runs: decode at long context, the prompt cache, and the short new part of each turn, not long cold prompts.
 
@@ -58,23 +72,10 @@ One profile of the whole engine, dense models and mixtures, for three goals in t
 - prompts on every backend: #515, a study of what makes Radiance's so fast on AMD cards;
 - the experiments #43, #94, #445 where the profile speaks for them.
 
-### 2. What it finds
+### 4. What it finds
 
 - Cheap changes with a clear gain are built at once.
 - **The mixture pipeline as one design:** how experts move through drive, RAM and VRAM and when they are fetched, how prompts and replies are batched, and how the pages of K and V are laid out. New approaches are welcome even where they rewrite much of it. Ideas are tested against recorded agent runs before they are built.
-
-### 3. The pipelines made general
-
-In the same rewrite, so that a new model is a description and a few parts:
-- the server asks one table of architectures instead of comparing names;
-- the dense pipeline applies what a model's description says, and the norm of Q and K and the output gate become optional;
-- the mixture pipeline takes other kinds of layers, experts and routers;
-- tokenizer rules from shared pieces, and chat templates tested against a collection of real ones;
-- one set of tests that every model of a pipeline runs.
-
-### 4. New models
-
-#411 Mistral 5 Nano is the first model on the general mixture pipeline, and the one it is tested with. #320 DeepSeek-V4.1-Flash with its drafter DSpark follows on top of it, in work by a contributor.
 
 ### Beside them: bugs and features
 
