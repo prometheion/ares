@@ -8,9 +8,9 @@
 //! - the kernels (`kernels.rs`): gate and up of an expert on the same
 //!   input, `silu(gate) * up`, down, for the rows of a step that picked the
 //!   expert, straight on the file's quantized bytes (kernels written for
-//!   IQ2_S, IQ2_XXS, IQ1_M, IQ3_XXS, IQ4_XS, Q4_K, Q5_K and Q2_0 gate and up and for Q2_0,
-//!   Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and IQ4_NL down, and every other weight
-//!   type through the reference decoder). The arithmetic is the device's: the
+//!   IQ2_S, IQ2_XXS, IQ1_M, IQ1_S, IQ3_XXS, IQ4_XS, Q4_K, Q5_K and Q2_0 gate and up and for
+//!   Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, IQ1_S and IQ2_XXS down, and every other
+//!   weight type through the reference decoder). The arithmetic is the device's: the
 //!   same int8 activations, exact integer sums per 32 values, the hidden
 //!   values quantized the same way. A row therefore loses nothing when the
 //!   CPU computes one of its experts.
@@ -547,7 +547,7 @@ impl LayerJob {
         let ds_at = codes.next_multiple_of(16);
         let ds = act[ds_at..ds_at + codes / 32 * 8].to_vec();
         let mut sum8 = Vec::new();
-        if kind == GateKind::Iq1M {
+        if matches!(kind, GateKind::Iq1M | GateKind::Iq1S) {
             sum8 = vec![Lanes16([0; 16]); codes / 32];
             kernels::sum_groups(&q, &mut sum8);
         }
@@ -693,7 +693,9 @@ impl LayerJob {
             Task::GateUp { expert, tile } => {
                 self.gate_up(tables, expert as usize, tile as usize, speed);
             }
-            Task::Down { expert, chunk } => self.down(tables, expert as usize, chunk as usize),
+            Task::Down { expert, chunk } => {
+                self.down(tables, expert as usize, chunk as usize, speed)
+            }
         }
     }
 
@@ -772,7 +774,7 @@ impl LayerJob {
 
     /// Output values `64 chunk ..` of `expert`'s down product, added to the
     /// sums after the parts of the experts before it.
-    fn down(&self, tables: &tables::Tables, e: usize, chunk: usize) {
+    fn down(&self, tables: &tables::Tables, e: usize, chunk: usize, speed: &ThreadSpeed) {
         let expert = &self.experts[e];
         let first = chunk * DOWN_ROWS;
         let count = DOWN_ROWS.min(self.n_out - first);
@@ -781,6 +783,11 @@ impl LayerJob {
             hidden: &self.hiddens[expert.first_pair..expert.first_pair + expert.row.len()],
             row: &expert.place,
             weight: &expert.weight,
+        };
+        let gather = match self.features.decode {
+            Decode::Fastest => self.down.codebook_index().is_none_or(|index| speed.gather[index]),
+            Decode::Gather => true,
+            Decode::Loads => false,
         };
         // The sums are kept by the pairs' places among the expert's pairs.
         let mut sums = [0.0f32; MAX_ROWS * DOWN_ROWS];
@@ -804,6 +811,7 @@ impl LayerJob {
                 kind => kernels::down_rows(
                     tables,
                     self.features.vnni,
+                    gather,
                     kind,
                     std::slice::from_ref(&part),
                     n_ff,
@@ -1064,7 +1072,7 @@ mod tests {
     #[test]
     fn experts_agree_with_the_reference() {
         let features = Features::detect();
-        for ty in [GgmlType::IQ2_S, GgmlType::IQ2_XXS, GgmlType::IQ1_M] {
+        for ty in [GgmlType::IQ2_S, GgmlType::IQ2_XXS, GgmlType::IQ1_M, GgmlType::IQ1_S] {
             for rows in [1, 2, 5, 8] {
                 // 192 is an odd number of Q2_0 blocks.
                 check(ty, 512, 192, rows, features);
@@ -1077,10 +1085,14 @@ mod tests {
     #[test]
     fn the_swiglu_clamp_agrees_with_the_reference() {
         let features = Features::detect();
-        let (n_in, n_ff, clamp) = (512usize, 192usize, 0.005f32);
+        let (n_in, n_ff, clamp) = (512usize, 256usize, 0.005f32);
         for (gate_ty, down_ty) in [
             (GgmlType::IQ2_S, GgmlType::Q2_0),
             (GgmlType::IQ1_M, GgmlType::Q2_0),
+            (GgmlType::IQ1_S, GgmlType::IQ1_S),
+            (GgmlType::IQ1_S, GgmlType::IQ2_XXS),
+            (GgmlType::IQ2_XXS, GgmlType::IQ1_S),
+            (GgmlType::IQ2_XXS, GgmlType::IQ2_XXS),
             (GgmlType::IQ4_XS, GgmlType::Q2_0),
             (GgmlType::Q4_K, GgmlType::Q2_0),
             (GgmlType::F32, GgmlType::F32),
@@ -1257,6 +1269,86 @@ mod tests {
             let want = job.sums().expect("done");
             for (j, (g, w)) in got.iter().zip(want).enumerate() {
                 assert!((g - w).abs() <= 1e-5 * w.abs().max(1.0), "row {row} value {j}: {g} {w}");
+            }
+        }
+    }
+
+    /// Timings of real-size DeepSeek-V4.1 expert jobs of one row each on the
+    /// machine's worker placement: the CPU half's cost against the link.
+    /// Run with `cargo test -p ares-runtime --lib bench_iq1_s -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "benchmark; run explicitly with --ignored --nocapture"]
+    fn bench_iq1_s_decode_expert_jobs() {
+        use std::sync::Arc;
+
+        let (n_in, n_ff) = (5120usize, 2304usize);
+        let features = Features::detect();
+        let placement = Placement::for_machine(&Topology::read(), 1);
+        let pool = CpuPool::new(&placement, Duration::from_millis(20)).expect("a pool");
+        let x: Vec<f32> = (0..n_in).map(|i| ((i * 37 % 255) as f32 - 127.0) / 64.0).collect();
+        let act = quantize_activations(&x, n_in);
+        println!(
+            "workers={} placement={:?} features={:?} speeds={:?}",
+            pool.workers(),
+            placement.cpus,
+            features,
+            pool.speeds()
+        );
+        for (gate_ty, down_ty) in [
+            (GgmlType::IQ1_S, GgmlType::IQ1_S),
+            (GgmlType::IQ1_S, GgmlType::IQ2_XXS),
+            (GgmlType::IQ2_XXS, GgmlType::IQ2_XXS),
+        ] {
+            let shape = ExpertShape {
+                n_embd: n_in as u32,
+                n_ff: n_ff as u32,
+                n_experts: 384,
+                top_k: 6,
+                gate_ty,
+                down_ty,
+            };
+            let mut rng = Rng(0x1234_5678 ^ gate_ty as u64 ^ (down_ty as u64) << 8);
+            let gate = random_matrix(&mut rng, gate_ty, n_ff * n_in);
+            let up = random_matrix(&mut rng, gate_ty, n_ff * n_in);
+            let down = random_matrix(&mut rng, down_ty, n_in * n_ff);
+            for experts in [1usize, 3, 6] {
+                let list: Vec<CpuExpert> = (0..experts)
+                    .map(|_| CpuExpert {
+                        gate: gate.as_ptr(),
+                        up: up.as_ptr(),
+                        down: down.as_ptr(),
+                        rows: 1,
+                        weight: [1.0; MAX_ROWS],
+                    })
+                    .collect();
+                for mode in [Decode::Gather, Decode::Loads] {
+                    let job_features = pool.features().with_decode(mode);
+                    let mut best = f64::INFINITY;
+                    let mut best_gate_up = f64::INFINITY;
+                    for round in 0..7 {
+                        // SAFETY: the matrices are whole and outlive every job.
+                        let job = unsafe { LayerJob::new(job_features, &shape, 1, &act, &list) }
+                            .expect("a job");
+                        let job = Arc::new(job);
+                        pool.submit(Arc::clone(&job));
+                        let start = Instant::now();
+                        while !job.is_done() {
+                            std::hint::spin_loop();
+                        }
+                        let elapsed = job.elapsed().unwrap_or(start.elapsed());
+                        if round >= 2 {
+                            best = best.min(elapsed.as_secs_f64() * 1e3);
+                            best_gate_up =
+                                best_gate_up.min(job.gate_up_elapsed().as_secs_f64() * 1e3);
+                        }
+                    }
+                    println!(
+                        "{gate_ty}/{down_ty} {mode:?} experts={experts}: {best:.3} ms best \
+                         ({:.3} ms per expert), gate_up {best_gate_up:.3} ms",
+                        best / experts as f64
+                    );
+                }
             }
         }
     }

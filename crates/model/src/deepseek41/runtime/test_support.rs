@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ares_core::GgmlType;
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_gpu::ExpertShape;
 
@@ -29,8 +30,13 @@ fn vector(b: GgufBuilder, name: &str, len: usize, value: f32) -> GgufBuilder {
     b.tensor_f32(name, &[len as u64], &vec![value; len])
 }
 
-fn builder(n_layer: usize, with_engram: bool, ff: usize) -> GgufBuilder {
-    let n_embd = 64usize;
+fn builder_with(
+    n_layer: usize,
+    with_engram: bool,
+    n_embd: usize,
+    ff: usize,
+    expert_types: Option<(GgmlType, GgmlType)>,
+) -> GgufBuilder {
     let n_head = 4usize;
     let head_dim = 32usize;
     let rope_dim = 4usize;
@@ -201,21 +207,55 @@ fn builder(n_layer: usize, with_engram: bool, ff: usize) -> GgufBuilder {
         b = matrix(b, &format!("{p}.ffn_gate_shexp.weight"), n_embd, ff, seed + 14);
         b = matrix(b, &format!("{p}.ffn_up_shexp.weight"), n_embd, ff, seed + 15);
         b = matrix(b, &format!("{p}.ffn_down_shexp.weight"), ff, n_embd, seed + 16);
-        b = b.tensor_f32(
-            &format!("{p}.ffn_gate_exps.weight"),
-            &[n_embd as u64, ff as u64, n_expert as u64],
-            &values(n_embd * ff * n_expert, seed + 17),
-        );
-        b = b.tensor_f32(
-            &format!("{p}.ffn_up_exps.weight"),
-            &[n_embd as u64, ff as u64, n_expert as u64],
-            &values(n_embd * ff * n_expert, seed + 18),
-        );
-        b = b.tensor_f32(
-            &format!("{p}.ffn_down_exps.weight"),
-            &[ff as u64, n_embd as u64, n_expert as u64],
-            &values(ff * n_embd * n_expert, seed + 19),
-        );
+        if let Some((gate_ty, down_ty)) = expert_types {
+            let gate_values = n_embd * ff * n_expert;
+            let down_values = ff * n_embd * n_expert;
+            let mut rng = ares_testing::Rng(seed ^ 0x5eed_1234);
+            let mut blocks = |ty: GgmlType, values: usize| {
+                ares_testing::blocks::random_blocks(
+                    &mut rng,
+                    ty,
+                    values / ty.block_values() as usize,
+                )
+            };
+            let gate = blocks(gate_ty, gate_values);
+            let up = blocks(gate_ty, gate_values);
+            let down = blocks(down_ty, down_values);
+            b = b.tensor(
+                &format!("{p}.ffn_gate_exps.weight"),
+                &[n_embd as u64, ff as u64, n_expert as u64],
+                gate_ty,
+                gate,
+            );
+            b = b.tensor(
+                &format!("{p}.ffn_up_exps.weight"),
+                &[n_embd as u64, ff as u64, n_expert as u64],
+                gate_ty,
+                up,
+            );
+            b = b.tensor(
+                &format!("{p}.ffn_down_exps.weight"),
+                &[ff as u64, n_embd as u64, n_expert as u64],
+                down_ty,
+                down,
+            );
+        } else {
+            b = b.tensor_f32(
+                &format!("{p}.ffn_gate_exps.weight"),
+                &[n_embd as u64, ff as u64, n_expert as u64],
+                &values(n_embd * ff * n_expert, seed + 17),
+            );
+            b = b.tensor_f32(
+                &format!("{p}.ffn_up_exps.weight"),
+                &[n_embd as u64, ff as u64, n_expert as u64],
+                &values(n_embd * ff * n_expert, seed + 18),
+            );
+            b = b.tensor_f32(
+                &format!("{p}.ffn_down_exps.weight"),
+                &[ff as u64, n_embd as u64, n_expert as u64],
+                &values(ff * n_embd * n_expert, seed + 19),
+            );
+        }
         if with_engram && layer == engram_layer {
             b = matrix(
                 b,
@@ -232,6 +272,10 @@ fn builder(n_layer: usize, with_engram: bool, ff: usize) -> GgufBuilder {
         }
     }
     b
+}
+
+fn builder(n_layer: usize, with_engram: bool, ff: usize) -> GgufBuilder {
+    builder_with(n_layer, with_engram, 64, ff, None)
 }
 
 pub(crate) fn small_gguf_file(n_layer: usize, with_engram: bool) -> (Gguf, PathBuf) {
@@ -253,6 +297,24 @@ pub(crate) fn small_gguf(n_layer: usize, with_engram: bool) -> Gguf {
 /// [`small_gguf`] with a chosen expert feed-forward width.
 pub(crate) fn small_gguf_ff(n_layer: usize, with_engram: bool, ff: usize) -> Gguf {
     let bytes = builder(n_layer, with_engram, ff).build();
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("ares-ds4-runtime-{}-{n}.gguf", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let gguf = Gguf::open(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    gguf
+}
+
+/// A small model whose routed experts have the types of a quantized file,
+/// with the embedding width a whole block of them needs.
+pub(crate) fn small_gguf_quant(
+    n_layer: usize,
+    ff: usize,
+    gate_ty: GgmlType,
+    down_ty: GgmlType,
+) -> Gguf {
+    let bytes = builder_with(n_layer, false, 256, ff, Some((gate_ty, down_ty))).build();
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let path =
         std::env::temp_dir().join(format!("ares-ds4-runtime-{}-{n}.gguf", std::process::id()));

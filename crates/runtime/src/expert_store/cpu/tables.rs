@@ -32,6 +32,9 @@ pub(super) struct Tables {
     pub iq2xxs_signs: Box<[u64; 128]>,
     /// IQ1_M: the 8 values (-1, 0 or 1 as `i8`) of each of 2048 entries.
     pub iq1_grid: Box<[u64; 2048]>,
+    /// IQ1_S: the same grid with every value raised by one (0, 1 or 2 as
+    /// unsigned bytes), so the product with `maddubs` needs no sign step.
+    pub iq1_grid_plus1: Box<[u64; 2048]>,
     /// IQ3_XXS: the 4 magnitudes of each of the 256 codebook entries, one
     /// per byte, the first value in the low byte. Its signs are IQ2_XXS's
     /// (`iq2xxs_signs`).
@@ -48,6 +51,10 @@ pub(super) struct Tables {
     /// IQ1_M: for the four delta signs of 32 values, 1 or -1 in lanes 0, 4,
     /// 8 and 12 (a set bit is -1) and 0 elsewhere.
     pub iq1_deltas: Box<[Lanes16; 16]>,
+    /// IQ1_S: for the three scale bits (low bits) and the delta sign (bit 3,
+    /// set for -1/8), `(delta - 8) * (2 s + 1)` in every lane: the delta and
+    /// the grid's +1 bias of the `iq1_grid_plus1` product.
+    pub iq1_s_delta_scales: Box<[Lanes16; 16]>,
 }
 
 /// The tables, built at first use.
@@ -195,17 +202,33 @@ fn build() -> Tables {
             lanes.0[4 * group] = if bits >> group & 1 != 0 { -1 } else { 1 };
         }
     }
+    let mut iq1_grid_plus1 = Box::new([0u64; 2048]);
+    for (entry, source) in iq1_grid_plus1.iter_mut().zip(iq1_grid.iter()) {
+        let mut bytes = source.to_le_bytes();
+        for byte in &mut bytes {
+            *byte = byte.wrapping_add(1);
+        }
+        *entry = u64::from_le_bytes(bytes);
+    }
+    let mut iq1_s_delta_scales = Box::new([Lanes16([0; 16]); 16]);
+    for (bits, lanes) in iq1_s_delta_scales.iter_mut().enumerate() {
+        let scale = (bits & 7) as i16;
+        let delta = if bits & 8 != 0 { -1i16 } else { 1 };
+        lanes.0.fill((delta - 8) * (2 * scale + 1));
+    }
 
     Tables {
         iq2s_grid,
         iq2xxs_grid,
         iq2xxs_signs,
         iq1_grid,
+        iq1_grid_plus1,
         iq3xxs_grid,
         iq4nl_levels,
         iq2s_scales,
         iq1_scales,
         iq1_deltas,
+        iq1_s_delta_scales,
     }
 }
 
@@ -229,9 +252,16 @@ mod tests {
         assert_eq!(t.iq2xxs_signs[0], 0);
         assert!(t.iq2xxs_signs.iter().all(|s| (s.count_ones() / 8).is_multiple_of(2)));
         assert!(t.iq1_grid.iter().flat_map(|e| e.to_le_bytes()).all(|b| [0, 1, 0xFF].contains(&b)));
+        assert!(
+            t.iq1_grid_plus1.iter().flat_map(|e| e.to_le_bytes()).all(|b| [0, 1, 2].contains(&b))
+        );
+        assert_eq!(t.iq1_grid_plus1[0], 0);
+        assert_eq!(t.iq1_grid_plus1[1], 2);
         assert_eq!(t.iq2s_scales[0x3A].0[0], 21);
         assert_eq!(t.iq2s_scales[0x3A].0[15], 7);
         assert_eq!(t.iq1_deltas[0b0101].0[..9], [-1, 0, 0, 0, 1, 0, 0, 0, -1]);
+        assert_eq!(t.iq1_s_delta_scales[0].0, [-7; 16]);
+        assert_eq!(t.iq1_s_delta_scales[8].0, [-9; 16]);
         // IQ3_XXS magnitudes are 4, 12, .. 52 and 62; entry 0 is all 4.
         assert_eq!(t.iq3xxs_grid[0], 0x0404_0404);
         assert!(

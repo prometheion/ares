@@ -1131,8 +1131,9 @@ mod tests {
     };
 
     use crate::deepseek41::config::Config;
-    use crate::deepseek41::runtime::test_support::small_gguf_ff;
+    use crate::deepseek41::runtime::test_support::{small_gguf_ff, small_gguf_quant};
     use crate::deepseek41::weights::Weights;
+    use ares_core::GgmlType;
 
     fn relative_rms(got: &[f32], want: &[f32]) -> f64 {
         let (mut err, mut norm) = (0.0f64, 0.0f64);
@@ -1208,6 +1209,69 @@ mod tests {
             let want = reference.routed_experts(0, &capture.input, &routed(&[id], &[1.0]));
             let error = relative_rms(got, &want);
             assert!(error.is_finite() && error < 0.1, "expert {id}: {error:e}");
+        }
+    }
+
+    /// The DeepSeek-V4.1 layouts of IQ1_S and IQ2_XXS experts, with the layer's
+    /// SwiGLU clamp, match the reference through the CPU kernels.
+    #[test]
+    fn cpu_iq1_s_experts_match_the_reference_with_the_swiglu_clamp() {
+        for (gate_ty, down_ty) in [
+            (GgmlType::IQ1_S, GgmlType::IQ1_S),
+            (GgmlType::IQ1_S, GgmlType::IQ2_XXS),
+            (GgmlType::IQ2_XXS, GgmlType::IQ2_XXS),
+        ] {
+            let gguf = small_gguf_quant(4, 256, gate_ty, down_ty);
+            let mut config = Config::from_gguf(&gguf).unwrap();
+            config.swiglu_clamp_exp = vec![0.004; config.n_layer];
+            config.swiglu_clamp_shexp = vec![0.004; config.n_layer];
+            let weights = Weights::load(&gguf, &config).unwrap();
+            let reference = Reference::new(&config, &weights).threads(1);
+            let capture = {
+                let mut state = SequenceState::new(&config);
+                reference.capture(&mut state, &[1]).unwrap().remove(0)[0].clone()
+            };
+            let layer = &weights.layers[0];
+            let shape = ExpertShape {
+                n_embd: config.n_embd as u32,
+                n_ff: config.experts.ff as u32,
+                n_experts: config.experts.count as u32,
+                top_k: config.experts.used as u32,
+                gate_ty: layer.gate_exps.ty(),
+                down_ty: layer.down_exps.ty(),
+            };
+            shape.check().unwrap();
+            let features = Features::detect();
+            let act = quantize_activations(&capture.input, config.n_embd);
+            let clamp = config.swiglu_clamp_exp[0];
+            let reference_expert = |id: u32| {
+                let routed = Routed { ids: vec![id], weights: vec![1.0] };
+                reference.routed_experts(0, &capture.input, &routed)
+            };
+            for &id in &capture.ids {
+                let gate = layer.gate_exps.expert(id as usize);
+                let up = layer.up_exps.expert(id as usize);
+                let down = layer.down_exps.expert(id as usize);
+                let expert = CpuExpert {
+                    gate: gate.bytes().as_ptr(),
+                    up: up.bytes().as_ptr(),
+                    down: down.bytes().as_ptr(),
+                    rows: 1,
+                    weight: [1.0; MAX_ROWS],
+                };
+                // SAFETY: the matrices are whole experts of the layer and outlive the job.
+                let job =
+                    unsafe { LayerJob::new_clamped(features, &shape, 1, &act, &[expert], clamp) }
+                        .expect("a job");
+                job.work();
+                let got = job.sums().expect("the job has run");
+                let want = reference_expert(id);
+                let error = relative_rms(got, &want);
+                assert!(
+                    error.is_finite() && error < 0.1,
+                    "{gate_ty}/{down_ty} expert {id}: {error:e}"
+                );
+            }
         }
     }
 }
