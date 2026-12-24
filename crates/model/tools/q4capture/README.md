@@ -1,4 +1,4 @@
-# q4capture: what the llama.cpp fork computes for `qwen4exp`, layer by layer
+# q4capture: what llama.cpp computes for `qwen4exp` and `nemochonk`, layer by layer
 
 `q4capture.cpp` links the shared libraries of a llama.cpp build (read only, nothing
 is written there), runs a token sequence on the CPU and writes named nodes of the
@@ -137,7 +137,60 @@ test's fixed rows were taken with upstream llama.cpp at the merge of #33626, com
 `74e7f44650e2` (https://github.com/ggml-org/llama.cpp, 2026-12-03), CPU build; check that out to
 repeat them.
 
-## 7. What this does not check
+## 7. NemoChonk (Mistral 5 Nano, 2026-12-24)
+
+llama.cpp has the architecture upstream. The numbers here were taken with commit `50283ac0`
+(https://github.com/ggml-org/llama.cpp), CPU build as above. The made-up model is
+`ares_model::nemochonk::synthetic` ("The tiny model" in `docs/dev/studies/mistral-5-nano.md`):
+seven layers of every kind and the MTP block, about 8 million values. The example `nemochonk`
+writes it, compares and prints the fixture of `tests/nemochonk.rs`.
+
+```sh
+cargo run -p ares-model --example nemochonk -- write $W/nemo f32 1 48
+run() {  # run NAME FILE [VAR=value...]
+  name=$1 file=$2; shift 2; mkdir -p $W/$name
+  env CAP_OUT=$W/$name CUDA_VISIBLE_DEVICES="" "$@" nice -n 19 $W/build/q4capture -m $file \
+    -ngl 0 -dev none -t 4 -c 512 -b 256 -ub 256 -fa off -ctk f32 -ctv f32 $EXTRA \
+    > $W/$name.log 2>&1
+}
+run nemo-all $W/nemo/nemochonk-f32.gguf CAP_TOKENS=$W/nemo/prompt.tokens \
+    CAP_DRAFT=3 CAP_NODES=l_out-,new_state-
+cargo run -p ares-model --example nemochonk -- compare $W/nemo/nemochonk-f32.gguf $W/nemo-all
+cargo run -p ares-model --example nemochonk -- fixture $W/nemo-all
+```
+
+`CAP_CHUNK=1` feeds the tokens one by one, `CAP_DRAFT=3` runs the MTP block over the sequence
+and then a chain of three links. A row is compared by the RMS of the difference over the RMS of
+the reference's row:
+
+| Run | Residual, worst row of any layer | Matrices of the state | Logits, worst row | MTP block, worst row | Experts, cells | Picks |
+| --- | --- | --- | --- | --- | --- | --- |
+| f32, one call | 1.6e-6 | 1.5e-6 | 1.7e-6 | 1.9e-6 | the same | 48 of 48, links 3 of 3 |
+| f32, token by token | 1.5e-6 | 1.5e-6 | 1.5e-6 | 2.1e-6 | the same | 48 of 48, 3 of 3 |
+| f32, calls of five | 1.6e-6 | 1.5e-6 | 1.7e-6 | 1.9e-6 | the same | 48 of 48, 3 of 3 |
+| f32, seed 2, 200 tokens | 1.7e-6 | 1.6e-6 | 1.8e-6 | 2.7e-6 | the same | 200 of 200, 3 of 3 |
+
+The largest difference of a logit is 2e-5.
+
+**The order of equal scores is open.** A cell that no head of the indexer likes scores exactly 0.
+Where the limit of the budget lies among such cells, llama.cpp keeps others than the reference (the
+lower cells). That was one row of 48 while the tiny model had four indexer heads, and everything
+behind it differed. It has eight now, and a test checks that no row of the fixture has such a limit.
+
+**Quantized types** (`write $W/nemo shipped 1 48`: Q8_0, the experts in MXFP4, as the published
+file). llama.cpp rounds the input of every quantized matrix to Q8_0. The reference does not, and the
+two are 1e-2 apart in layer 0 and pick the same token in 37 of 48 rows of this random model. With
+`compare ... rounded` the reference rounds as llama.cpp does: then the median row agrees to 1e-7 up
+to layer 3. In the other rows a value lies on the edge between two codes and falls on the other
+side, and the difference grows from there. So the distance is that rounding.
+
+**The published file** (50 GB) is read with `CAP_TEXT`, a text the model's vocabulary cuts, and
+`CAP_BLOCK`, the file of the MTP block alone, with `EXTRA=--no-repack`. llama.cpp reads
+a whole file ahead when it maps it. On a machine with less memory than that, preload a library
+whose `mmap` drops `MAP_POPULATE` and whose `posix_madvise`, `posix_fadvise` and `madvise` ignore the
+advice to read ahead: then only what the tokens use is read.
+
+## 8. What this does not check of `qwen4exp`
 
 - Strata's selection rule (the cell budget), which the fork does not have, and the
   order of equal scores, which the fork leaves open: both are pinned by the unit
@@ -145,7 +198,7 @@ repeat them.
 - Quantized weights: on the CPU the fork rounds activations to 8 bits for them, so
   only the unquantized model is compared. The decoders are checked against ggml in
   `ares-quant`.
-- Images, and the MTP MTP block (the fork cannot read Strata's MTP file).
+- Images, and the MTP block (the fork cannot read Strata's MTP file).
 - The fork's own generator, `test-llama-archs -a qwen4exp -o DIR`: the prebuilt
   binary in `build/bin` is older than the libraries (2026-10-20 against 2026-11-03)
   and fails with "key not found in model: qwen4exp.ssm.group_count". It was not

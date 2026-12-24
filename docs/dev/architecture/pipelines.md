@@ -43,6 +43,8 @@ ares-model
   qwen35/            config, weights, reference, the dense builder (arch.rs)
   qwen4exp/          config, weights, reference, the made-up models (synthetic.rs), and the one
                      Qwen4 layer graph both pipelines call (arch.rs)
+  nemochonk/         config, weights, reference and the made-up model of Mistral 5 Nano; no pipeline
+                     runs it yet
   qwen3vl/, dflash/  the image tower; the DFlash drafter, generic over the backend
 ares-server
   load/phases.rs     the phases of every load, in their order
