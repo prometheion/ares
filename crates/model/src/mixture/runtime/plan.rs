@@ -86,7 +86,7 @@ pub fn step_rows_for(
 /// pass is built for.
 pub fn reads_layer_by_layer(opts: &Options, dflash: bool) -> bool {
     opts.own_rows() >= 2 * MAX_BATCH
-        && crate::blocks::kv::Group::window_limit(opts.kv.0, opts.kv.1).is_none()
+        && crate::blocks::kv::draft_window_limit(opts.kv.0, opts.kv.1).is_none()
         && !dflash
 }
 

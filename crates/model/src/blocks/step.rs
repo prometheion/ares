@@ -178,7 +178,7 @@ impl StepInputs {
 
 /// An error when a segment of a step lies outside `max_slots` sequence slots
 /// of `cells` cells each, or a draft window has more rows than a K/V group of
-/// the formats `kv` lets a window have ([`kv::Group::window_limit`]).
+/// the formats `kv` lets a window have ([`kv::draft_window_limit`]).
 pub(crate) fn check_segments(
     segments: &[Segment],
     max_slots: u32,
@@ -193,7 +193,7 @@ pub(crate) fn check_segments(
             )));
         }
     }
-    if let Some(limit) = kv::Group::window_limit(kv.0, kv.1)
+    if let Some(limit) = kv::draft_window_limit(kv.0, kv.1)
         && let Some(s) = segments.iter().find(|s| !s.direct && s.n_rows > limit)
     {
         return Err(ModelError::Invalid(format!(

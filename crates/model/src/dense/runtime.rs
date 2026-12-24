@@ -88,10 +88,10 @@ pub struct PartReport {
     /// The part of [`PartReport::state_bytes_per_slot`] in sliding-window rings.
     pub ring_bytes_per_slot: u64,
     /// Attention layers with a sliding window on this device, those of them in a ring, and
-    /// the pages of one sequence's ring.
+    /// the entries of one sequence's ring in a layer ([`Part::ring_entries`]).
     pub sliding_layers: usize,
     pub ringed_layers: usize,
-    pub ring_pages: u32,
+    pub ring_entries: (u32, u32),
     /// One checkpoint of this device's share: the recurrent state of a
     /// sequence and, where the MTP block is, its carry row.
     pub checkpoint_bytes: u64,
@@ -516,6 +516,14 @@ impl<A: DenseArchitecture> Model for Dense<A> {
         Some(model::prefix_cache(&self.declared()))
     }
 
+    fn saves_inside_steps(&self) -> u32 {
+        u32::from(self.saves_inside_every_step())
+    }
+
+    fn saves_inside_every_step(&self) -> bool {
+        super::part::rings_alone(&self.shape, &self.placement, &self.options)
+    }
+
     fn durable(&self, cells_per_page: u32) -> Option<Durable> {
         model::durable(&self.declared(), cells_per_page, || self.state_fingerprint())
     }
@@ -670,7 +678,7 @@ impl<A: DenseArchitecture> Dense<A> {
             ring_bytes_per_slot: part.ring_bytes_per_slot(),
             sliding_layers: part.sliding_layers(),
             ringed_layers: part.ringed_layers(),
-            ring_pages: part.ring_pages(),
+            ring_entries: part.ring_entries(),
             checkpoint_bytes: part.checkpoint_bytes(),
             scratch_bytes: part.scratch_bytes(),
             kept_bytes: part.kept_bytes(),
@@ -857,6 +865,9 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
         // The commit of the step before, the pages, the tables, the MTP block's following
         // and the copies of the prefix cache (`pipeline::step`); then this step.
         pipeline::step::settle(self, record, step)?;
+        let saves: Vec<ares_runtime::InnerSave> =
+            (0..record.inner_saves()).map(|i| record.inner_save(i)).collect();
+        self.part.hold_places(&saves)?;
         // A record without rows carries the commit and the copies alone (the
         // saves that wait for a record when the engine ends): nothing of the
         // model runs.
@@ -922,7 +933,7 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
         // The rows of the step's image cells, which the part that embeds copies
         // over the rows it gathers.
         self.part.splice_rows(rows::image_splices(record, step.image_stage, self.part.width()));
-        self.part.enqueue(&StepEnv {
+        let logits = self.part.enqueue(&StepEnv {
             trees: &self.inputs.trees,
             tree_parents: &self.inputs.tree_parents,
             stream: step.stream,
@@ -934,7 +945,9 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
             pages: step.pages,
             exchange: (step.devices > 1).then_some(&exchange),
             replay: &self.inputs.replay,
-        })
+        })?;
+        self.part.save_inside(step.stream, &saves)?;
+        Ok(logits)
     }
 
     fn tower(&mut self, stream: &B::Stream, job: &mut TowerJob) -> Result<(), ModelError> {

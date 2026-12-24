@@ -103,6 +103,11 @@ ends (`boundary_reach`). A prompt read from its start in whole-page pieces is ne
 message boundary; its checkpoints lie up to a piece before them and at least a piece apart
 (for the 27B's 256-row pieces the 1024 cells decide; Flash-Next's pieces are larger).
 
+Two kinds of model take a checkpoint at a page boundary inside a step and are not cut there
+(`Model::saves_inside_steps`): one that reads a prompt layer by layer, in its wide steps, and one
+whose sequences keep nothing but [sliding-window rings](#sliding-window-rings) (Muse Glimmer), in
+every step (`Model::saves_inside_every_step`).
+
 ### What a prompt replays
 
 K and V come from every cached page and from a tail, however far the last checkpoint is behind
@@ -427,25 +432,60 @@ from the record's segments.
 
 ### Sliding-window rings
 
-A sliding-window layer whose K/V formats have no tile mean (and whose attention has no indexer)
-keeps its newest `window` cells in a per-sequence ring outside the engine's pages. The ring has
-`ceil(window / 128) + ceil(max_rows / 128)` pages: the window's tiles and the tiles a full step
-can span. A step writes the cells of all its rows before any row reads, and its first row reads
-back to `window - 1` cells before itself, so the step's live span is `window + max_rows - 1`
-cells; the cell of position `p` is `p % (128 * pages)`, and that many cells hold the span. A
-step that starts one cell past a tile boundary touches one tile more than it has pages, and
-its first and last tiles share a page but not a cell (a ring layer's formats have no tile
-mean, so a page holds nothing but its cells). Each slot's static page table maps logical tile `t` to
-`slot * ring_pages + t % ring_pages`; the ring group keeps no conductor entries and its table
-is fixed for the life of the part. Ring bytes count as per-sequence state, are written to a
-checkpoint and restored with it (`Part::ring_bytes_per_slot`, `checkpoint_bytes`), and replay
-rows write the ring (their append passes no replay exclusion) so a resumed prefix rebuilds it.
-Draft rows that are rejected need no rollback: the next window overwrites their cells. With
-formats that keep exact entries (`q7` to `q4`) the sliding layers stay in the shared pages and
-the load log says that the rings are off and what they cost; the same happens when the context
-is no larger than the ring. Global layers always use the shared pages and the prompt cache
-stores only those pages ([prompt-cache.md](prompt-cache.md)); a prompt step's sliding rows are
-planned in [kernels.md](kernels.md).
+`ares-model`, `blocks/rings.rs`. A sliding-window layer (whose attention has no indexer) keeps
+its newest `window` cells in a ring of its sequence, outside the engine's pages, with every
+format of K and V. The format decides which entries the ring has, not whether there is one: the
+layers stay in the shared pages only when the context has no more tiles than the window and a
+step. The rule for the form of a tile is that of the pages (above): with `q7` to `q4` the first
+tile and the newest cells are exact, and a row reads a tile converted from the position at which
+it left the newest cells. So a layer reads from its ring the bytes it would read from the pages.
+
+Entries of a sequence in a layer, for Muse Glimmer's window of 2048 cells and steps of 512 rows:
+
+| Entries | Tile `t` lies in number | `f16`, `q8` | `q7`, `q6` | `q5` | `q4` |
+| --- | --- | --- | --- | --- | --- |
+| converted: the tiles of the window, and without exact entries those of a step | `t % n` | 20 | 16 | 16 | 15 |
+| exact: the newest tiles, enough for a draft window | `t % n` | | 2 | 3 | 4 |
+| exact: the first tile, while the window sees it | | | 1 | 1 | 1 |
+| shared by all sequences, exact: what a prompt step appends beyond the newest tiles; for one sequence, and with four `q6` has 5 | by the step | | 4 | 3 | 3 |
+
+- **Without exact entries** a step writes the cells of all its rows before any row reads, and its
+  first row reads back to `window - 1` cells before itself: the live span is
+  `window + max_rows - 1` cells, which `ceil(window / 128) + ceil(max_rows / 128)` entries hold.
+  A step that starts one cell past a tile boundary touches one tile more than that, and its
+  first and last tiles share an entry but not a cell.
+- **With them** a step writes exact entries, so the converted ones hold only the converted tiles
+  of the window.
+- **No allocator.** Where a tile lies follows from the sequence's slot and position, unlike the
+  exact slots of the pages. The group's table on the device names the entries of the tiles a
+  step touches and is brought up to date at the start of every step.
+- **Settling** (`Rings::settle`). What a step left is settled at the start of the next one,
+  whichever sequences that has, and before a checkpoint is saved: tiles that left the newest
+  cells are converted, and tiles still among them move from the shared entries to the
+  sequence's own. The rows of a prompt are certain at once, those of a draft window when its
+  commit says how many count; until then a checkpoint of the sequence is refused
+  (`Rings::settle_for_save`). A sequence that waits therefore never holds shared entries that
+  another one needs.
+- **Checkpoints** hold the sequence's converted and exact entries of every layer
+  (`Part::ring_bytes_per_slot`, `checkpoint_bytes`). They are settled, so the entries are those
+  of the checkpoint's position, and a restore says only that the slot has new ones.
+- **Checkpoints inside a step** (`Rings::settle_inside`, `Part::save_inside`). After a step a ring
+  still holds the window of every position inside the step. So where the rings are all that a
+  model keeps of a sequence, a checkpoint due inside a prompt's step is saved behind the step,
+  from the entries settled to its position, and does not cut the step. Cells behind the position
+  lie in the checkpoint too; a sequence that goes on from it writes them again before it reads
+  them.
+- **A replay** writes the ring (its append passes no replay exclusion), so a resumed prefix
+  rebuilds it.
+- **Draft windows.** Rejected rows need no rollback: the next window overwrites their cells. A
+  tile that leaves the newest cells inside a window has both forms, as in the pages; its exact
+  entry stays until a later tile takes it, so it is converted once.
+- A sequence with exact entries that goes on at a position other than where its ring stands is
+  an error of the step, not a wrong read.
+
+The rings count as per-sequence state. Global layers always use the shared pages, and the prompt
+cache stores only those pages ([prompt-cache.md](prompt-cache.md)); a prompt step's sliding rows
+are planned in [kernels.md](kernels.md).
 
 ### Why these formats
 
