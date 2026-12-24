@@ -372,6 +372,8 @@ struct Active {
     waits_for: Option<ChainHash>,
     /// Whether the request was held back once at least.
     was_held: bool,
+    /// How often it has asked the drive for its text ([`Cache::probe_for`]).
+    asks: u32,
     /// Whether pages of its prompt came back from RAM while it waited. It
     /// brings pages back once: two requests that wait would otherwise take
     /// the pool's pages from each other at every step.
@@ -1130,6 +1132,9 @@ impl Conductor {
             // prompt's reads of experts from the same drive (review 2 of
             // #90). A request that comes in holds them at once.
             let prompting = self.prompting();
+            if let Err(message) = self.keep_the_floor() {
+                self.fail(message);
+            }
             let moving = match &mut self.cache {
                 Some(cache) => {
                     cache.hold_writes(prompting);
@@ -1362,6 +1367,7 @@ impl Conductor {
     /// One pass of the admission accounting: the pages the parts in
     /// `self.parts` claim, then who starts.
     fn settle(&mut self) -> Outcome {
+        self.runs_give_way_to_the_step();
         let mut claims = self.admission.begin(self.pool.free_pages());
         // The sequence of a paused step is in the middle of its rows.
         if let Some(p) = self.paused {
@@ -1383,6 +1389,27 @@ impl Conductor {
         }
         let index = self.cache.as_mut().map(|cache| &mut cache.index);
         claims.settle(&mut View { pool: &self.pool, slots: &self.slots, index })
+    }
+
+    /// When the pages the step must have are more than the pool can give, the runs that come
+    /// back from the drive for waiting requests let go of theirs, before anybody gives way.
+    fn runs_give_way_to_the_step(&mut self) {
+        let Some(cache) = &mut self.cache else { return };
+        let required: u32 = (self.parts.iter())
+            .filter(|part| !part.replay)
+            .filter_map(|part| {
+                let rows = match part.kind {
+                    PartKind::Prefill { .. } => part.rows,
+                    PartKind::Window => 1,
+                };
+                let a = self.slots[part.slot as usize].as_ref()?;
+                Some(a.cells.pages_to_append(&self.pool, u64::from(rows)))
+            })
+            .sum();
+        let free = self.pool.free_pages();
+        if required > free && required > free + cache.index.evictable(&self.pool) {
+            cache.runs_give_way(&mut self.pool);
+        }
     }
 
     /// Gives up `pages` cached pages that no sequence holds, from the ends of
@@ -1412,8 +1439,9 @@ impl Conductor {
             let names = &a.names[..a.known as usize];
             let exec: Option<&mut dyn Executor> =
                 if a.brought_back { None } else { Some(&mut *self.exec) };
-            let probe = cache.probe(&mut self.pool, exec, &a.chain, names);
+            let probe = cache.probe_for(&mut self.pool, exec, &a.chain, names, &mut a.asks);
             a.brought_back |= probe.brought > 0;
+            cache.wants(a.owner, probe.wants);
             if a.ran {
                 // It gave way and comes back: the rows the cache does not hold.
                 let rows = probe.resume.compute.end.saturating_sub(probe.resume.compute.start);
@@ -1431,6 +1459,7 @@ impl Conductor {
                 self.admission.hold(a.seq);
             }
         }
+        cache.all_looked();
     }
 
     /// Carries out who gives way and who starts.
@@ -1453,8 +1482,8 @@ impl Conductor {
     /// Those who wait come in before the plan of a step, so that a request that fits shares
     /// it.
     fn let_waiting_in(&mut self) {
+        self.refresh_waiting();
         if !self.waiting.is_empty() {
-            self.refresh_waiting();
             let outcome = self.settle();
             self.seat(&outcome);
             for a in self.waiting.iter_mut().filter(|a| !a.counted_waiting) {
@@ -1626,12 +1655,14 @@ impl Conductor {
                 let to = step.from + u64::from(step.rows);
                 // A model that saves the state inside a step wider than its own rows (a
                 // prompt read layer by layer), or inside every step, takes the checkpoints due
-                // inside its rows there, and the step goes on.
+                // inside its rows there, and the step goes on. Replayed rows too: cut at every
+                // checkpoint they pass, they ran in passes of 8192 rows where the prompt read
+                // anew took 24 858 a pass, and 99 328 of them took 141 s against 123 s (#491).
                 let margin = self.model.saves_inside_steps();
                 let saving = |rows: u32| {
                     rows > self.model.own_rows() || self.model.saves_inside_every_step()
                 };
-                let inside = !step.replay && margin > 0 && saving(step.rows);
+                let inside = margin > 0 && saving(step.rows);
                 let named = self.inner_due.len();
                 if let Some(cache) = self.cache.as_ref().filter(|_| a.enters_cache()) {
                     let (mut last, mut from) = (a.checkpoint_at, step.from);

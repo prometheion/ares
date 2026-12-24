@@ -56,7 +56,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`against-the-fork.md`](experiments/against-the-fork.md) | the 27B against the owner's llama.cpp fork at production settings, alone and in parallel |
 | [`claude-code.md`](experiments/claude-code.md) | Claude Code against Ares |
 | [`images.md`](experiments/images.md) | the image tower and images in a prompt |
-| [`host-memory.md`](experiments/host-memory.md) | the expert tier's worth, giving memory back |
+| [`host-memory.md`](experiments/host-memory.md) | the expert tier's worth, giving memory back, which checkpoints the prompt cache keeps |
 | [`kernel-profile.md`](experiments/kernel-profile.md) | both models' steps by kernel family on both cards, a step's price by its rows, the kernel levers ranked |
 | [`kernel-measurements.md`](experiments/kernel-measurements.md) | the CUDA kernels per GPU, the numbers behind `architecture/kernels.md` |
 | [`vulkan-kernels.md`](experiments/vulkan-kernels.md) | the Vulkan kernels per GPU, the numbers behind `architecture/vulkan.md` |

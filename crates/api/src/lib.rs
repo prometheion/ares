@@ -50,8 +50,8 @@ pub use decision::{
 pub use engine::{Engine, LoraAdapter, ModelCard};
 pub use error::EngineError;
 pub use event::{
-    Alternative, DRAFT_POSITIONS, DRAFT_SOURCES, Drafts, Event, FinishReason, Progress,
-    SourceDrafts, TokenProbs, Usage,
+    Alternative, DRAFT_POSITIONS, DRAFT_SOURCES, Drafts, Event, FinishReason, LostState, Progress,
+    Replay, SourceDrafts, TokenProbs, Usage,
 };
 pub use json::Json;
 pub use message::{Image, Message, Role};

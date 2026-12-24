@@ -50,10 +50,10 @@ it (`Active::enters_cache`; "Decisions" in [sequence-state.md](sequence-state.md
 A page arrives as the most recently used of what left the devices, and the devices give a text
 up from its end, so a text goes from its end here too. A checkpoint goes alone or with its page.
 
-When the cache gives memory back down to its floor, the index's checkpoint used last (the
-deepest) goes last, whatever the ranking says (`give_up_toward_floor`). The ranking keeps roots
-longest; without this rule it kept a long prompt's root and gave up its anchor, so the same
-prompt sent again replayed every row.
+When the cache gives memory back down to its floor, the checkpoint that spares the next requests the
+fewest rows goes first there too (`give_up_toward_floor`, "Which go first" in
+[sequence-state.md](sequence-state.md#which-go-first)). The ranking keeps roots longest; by it alone a
+long prompt's root stayed and its anchor went, so the same prompt sent again replayed every row.
 
 **Memory.** Pages and checkpoints are the prompt cache's share of the engine's page-locked RAM,
 its lowest user ([host-memory.md](host-memory.md)). The cache takes what the allowance leaves
@@ -258,9 +258,11 @@ drive's rate for up to a minute.
   about fifty of them took the two minutes, and the next start found nothing.
 - **Writes give way to prompts.** The writer holds checkpoints back while a prompt waits or is
   computed (`Cache::hold_writes`, set by the conductor before every pump) and writes pages only;
-  a checkpoint that must leave its place and finds every buffer with the writer releases them.
-  While the cache gives way to running requests (`Cache::give_way`) nothing waits: a checkpoint
-  that finds no buffer is not written. Otherwise an agent's second turn
+  a checkpoint that must leave its place and finds every buffer with the writer releases them, and
+  once checkpoints hold every buffer the writer writes the oldest (`WriteQueue`): a prompt that waits
+  for a checkpoint from the drive needs a buffer to read it into. While the cache gives way to
+  running requests (`Cache::give_way`) nothing waits: a checkpoint that finds no buffer is not
+  written. Otherwise an agent's second turn
   wrote two checkpoints (236 MB) inside its prompt, which took up to a second longer on the RTX
   3060.
 - **The last checkpoint stays at hand.** The buffer of the checkpoint written last keeps it until
@@ -321,11 +323,24 @@ devices found nothing on the drive.)
    can take them first and the prompt waits for the same run again and again.
 7. **No place.** When the checkpoint finds no place, what RAM holds goes for it, first-to-go
    first and without a write (`Cache::import_place`): the waiting prompt outranks texts that may
-   come again.
+   come again. A checkpoint in RAM whose page is still with the writer goes too, after the others
+   (`Cache::give_up_ram_checkpoint`): behind a slow drive two such held both places of the floor.
+   And the tier of experts gives the room of the floor's places when it holds it
+   (`Conductor::keep_the_floor`, [host-memory.md](host-memory.md)). Until 2026-12-24 a checkpoint
+   that the drive had found no place in either case, and each turn replayed its whole text.
 8. **Cut.** An unreadable record, a failed checksum, or no pool page or place ends the run. The
    next look does not ask the store for that run again (`Ssd::cut`); the prompt computes from
    what the cache has, and a later look tries again. Without this, a run that never found a
    place was read about 17 times a second while its prompt waited for ever.
+9. **Asked eight times.** What came back can go again before the prompt starts: what comes for
+   several prompts can be more than the cache holds, and a place may lie in a chunk that the allowance
+   has no room for. The trim after a pump leaves what has just come back (`For::Trim`), and a prompt
+   asks the drive again when it finds its own gone, also as it starts; but no more than eight times
+   in all (`Cache::probe_for`), then it starts with what the devices have. Each look asked again
+   before, for ever (#491).
+10. **Pages for those that run.** A run gives its pages of the pool up when a running request finds
+    no other (`Cache::runs_give_way`), and is cut. Without this the running request was ended with
+    `length` in the middle of its reply, as one that fills the pool alone (#491).
 
 ### Forms
 
@@ -419,12 +434,13 @@ The SSD level lies below the RAM level, which follows what the machine has
   floor place, its pages pass through the floor), and what leaves the devices still reaches the
   drive at the drive's pace. Without `--cache` the floor is the two places alone, for a model
   with recurrent state.
-- **What the two places hold.** The newest checkpoint and the one its request resumed from
-  (`Cache::restore` notes it with its request; a checkpoint of another request ends that). The
-  trim and the room for a save give both up last (`Cache::give_up_ranked`); a budget of one
-  place keeps the newest. At the floor the cache takes no more than these two places, even
-  where the second's chunk has room for more (`Cache::policy_now`). So a conversation resumes
-  from its last checkpoint, and a second follow-up of the same history resumes from where the
+- **What the floor's places hold.** The checkpoints that are likely to spare the next requests the
+  most rows ([sequence-state.md](sequence-state.md#which-go-first)): as a rule the anchor of the
+  conversation used last, and the checkpoint its request resumed from (`Cache::restore` notes it with
+  its request; a checkpoint of another request ends that) or the state at the end of a long reply. At
+  the floor the cache takes no more than its places, even where the second's chunk has room for more
+  (`Cache::policy_now`). So a conversation resumes
+  from its last prompt's end, and a second follow-up of the same history resumes from where the
   first began. With one place, every later follow-up replayed the whole history (71 to 85 s
   after 121 316 tokens on the 35B; host test
   `follow_ups_of_one_history_resume_near_its_end_at_the_floor_of_places`).
@@ -506,3 +522,24 @@ A randomised test drives sequences through appends, rollbacks, forks, cache hits
 against a simulated device. After every operation it checks that each sequence reads exactly
 the state its own tokens produce, that nothing is written into a shared page, and that no page
 leaks.
+
+### Made-up histories
+
+`crates/runtime/tests/cache/histories.rs` plays made-up histories of conversations against the cache
+on the testing executor, each from a seed: 1 to 4 slots, the floor of checkpoint places, more room or
+room that shrinks and grows, no level below the devices, RAM, a fast drive or a slow one, a pool for
+all slots or for little more than one, with K and V in RAM or not. Conversations take turns or run
+side by side, send replies back whole, trimmed or changed, ask with another last message, share a
+system prompt, cancel, and the engine starts anew over its drive. Each history is played on both ways
+of reading a prompt (wide steps that save inside their rows, steps cut at the checkpoints), and every
+request must end, say what an engine without a cache says, and replay no more than it matched.
+
+A fixed set of seeds is in the suite, among them those that found something. What 12 000 seeds
+replayed against main is in
+[`host-memory.md`](../experiments/host-memory.md#which-checkpoints-the-prompt-cache-keeps-made-up-histories-2026-12-23-491).
+More, with a line for each history that says what it replayed,
+computed and read from the drive, to compare two builds of the cache:
+
+```sh
+ARES_TEST_HISTORIES=0..4000 cargo test -p ares-runtime --test cache histories -- --nocapture
+```

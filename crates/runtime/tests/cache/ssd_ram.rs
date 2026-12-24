@@ -122,7 +122,7 @@ fn a_checkpoint_leaves_for_the_drive_before_the_machine_gets_its_place_back() {
     assert!(kept.store_states >= 4, "{kept:?}");
 
     // The same text on a machine that runs out of memory while the step
-    // with the third save is under way: the allowance of the prompt cache
+    // with the second save is under way: the allowance of the prompt cache
     // falls to its floor, one place, and the conductor is told to trim.
     let dir = TempDir::new("short");
     let memory = Arc::new(TestMachine::new(PLENTY));
@@ -132,7 +132,7 @@ fn a_checkpoint_leaves_for_the_drive_before_the_machine_gets_its_place_back() {
         config(Some(store(&dir.0))),
         memory.machine(),
         Some(Box::new(move |record| {
-            if saves(record) && seen.fetch_add(1, Ordering::SeqCst) == 2 {
+            if saves(record) && seen.fetch_add(1, Ordering::SeqCst) == 1 {
                 short.has(0);
             }
         })),
@@ -153,8 +153,8 @@ fn a_checkpoint_leaves_for_the_drive_before_the_machine_gets_its_place_back() {
     assert_eq!(s.counters.ssd.pages_written, 0, "the devices hold the pages: {s}");
     e.consistent();
     drop(e);
-    // 13 full pages, the tail of the prompt's anchor, and the tail whose state went to the drive
-    // as its place was given up.
+    // 13 full pages, the tail of the prompt's anchor and that of the request's end,
+    // which the floor's two places kept (#491).
     assert_eq!(stored(&model, &dir.0).store_pages, 15);
 
     // What was written is the right state: another engine resumes from it.
@@ -202,14 +202,13 @@ fn a_prompt_resumes_from_ssd_while_the_machine_has_no_room_for_checkpoints() {
     assert!(e.peak.load(Ordering::SeqCst) <= PLACE_FLOOR, "{}", e.peak.load(Ordering::SeqCst));
     e.consistent();
     // And they reach the drive when they leave the place, or when the engine
-    // ends (280 cells are 17 full pages, 13 of which the store had, the
-    // tails of both prompts' anchors, and the tail of the second request's
-    // end): a third turn resumes behind them, on the same machine without
-    // room.
+    // ends (280 cells are 17 full pages, 13 of which the store had, and the
+    // tails of both prompts' anchors and of both requests' ends): a third turn
+    // resumes behind them, on the same machine without room.
     let s = e.written();
     assert_eq!(s.counters.ssd.states_skipped, 0, "{s}");
     drop(e);
-    assert_eq!(stored(&model, &dir.0).store_pages, 20);
+    assert_eq!(stored(&model, &dir.0).store_pages, 21);
     let third = format!("{second}{}{}", b.run.text, text_of(13, 40));
     let e = engine(&model, config(Some(store(&dir.0))), memory.machine(), None);
     let c = e.ask(&third, 20);

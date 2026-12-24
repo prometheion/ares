@@ -291,7 +291,8 @@ scope the server runs in (cgroup `memory.max`) where that is lower.
 | The tier of experts | Flash-Next and Qwen4 35B-A3B: the experts that have no slot in VRAM. It takes the rest, and gives memory up for the K and V of a long context beyond VRAM. |
 | The prompt cache in RAM | K and V that left the devices, and checkpoints of recurrent state. It takes what the tier leaves. Where its pages come back often, it also takes the room of the tier's experts that are picked more seldom than they are worth (measured while the engine runs). |
 
-The two checkpoint places are the newest and the one its request resumed from. Where a place is
+The two checkpoint places hold the end of the prompt used last and where its request resumed, as a rule.
+Where a place is
 16 MiB or less, as for a small model split over two cards, they are place 0 and a chunk of 32 MiB per
 card.
 

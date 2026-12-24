@@ -436,6 +436,16 @@ impl PrefixIndex {
         self.replace_checkpoint(hash, Some(id), Some(by)).map_err(|_| id)
     }
 
+    /// Who published the checkpoint at the end of the entry or tail `hash`.
+    pub fn checkpoint_owner(&self, hash: ChainHash) -> Option<Owner> {
+        if let Some(entry) = self.entries.get(&hash) {
+            return entry.checkpoint.and(entry.checkpoint_by);
+        }
+        let prior = self.tail_prior.get(&hash)?;
+        let tail = self.tails.get(prior)?.iter().find(|tail| tail.hash == hash)?;
+        tail.checkpoint.and(tail.checkpoint_by)
+    }
+
     /// The entry or tail with a checkpoint that lies above `child`, a page
     /// under `prior`: a tail of `prior` that `child` continues, or the
     /// nearest entry up the chain.

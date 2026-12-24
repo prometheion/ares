@@ -2,6 +2,7 @@
 //! the paused step that goes on.
 
 use super::*;
+use crate::cache::Incoming;
 
 impl Conductor {
     /// Hands the record of `used` bytes to the devices and waits for them to
@@ -64,17 +65,28 @@ impl Conductor {
     }
 
     /// Takes places for the checkpoints due inside the rows of the planned parts.
-    /// The latest first: when the memory holds fewer places than are due, the
-    /// checkpoints nearest the step's end are the ones a following turn resumes
-    /// from (after steps cut at each, a later save would push an earlier out).
+    /// The anchor first, then the others a conversation goes on from
+    /// ([`Incoming`]), the latest first: when the memory holds fewer places than are
+    /// due, the checkpoints nearest the step's end are the ones a following turn
+    /// resumes from (after steps cut at each, a later save would push an earlier out).
     pub(super) fn reserve_inner(&mut self) {
         self.inner.clear();
         let Some(cache) = &mut self.cache else { return };
-        for &(slot, position) in self.inner_due.iter().rev() {
-            if !self.parts.iter().any(|p| p.slot == slot) {
-                continue;
-            }
-            let (place, dropped) = cache.reserve();
+        // Those a conversation goes on from come before the others.
+        let mut due: Vec<_> = (self.inner_due.iter().rev())
+            .filter(|(slot, _)| self.parts.iter().any(|p| p.slot == *slot))
+            .filter_map(|&(slot, at)| {
+                let a = self.slots[slot as usize].as_ref()?;
+                Some((slot, at, a.owner, cache.incoming(a.owner, a.prompt_len, &a.boundaries, at)))
+            })
+            .collect();
+        due.sort_by_key(|(.., incoming)| match incoming {
+            Incoming::Anchor => 0,
+            Incoming::Before | Incoming::Root => 1,
+            _ => 2,
+        });
+        for (slot, position, owner, incoming) in due {
+            let (place, dropped) = cache.reserve(incoming, owner, position);
             self.stats.counters.checkpoints_dropped += u64::from(dropped);
             if let Some(place) = place {
                 self.inner.push(crate::InnerSave { slot, place, position: position as u32 });

@@ -85,12 +85,15 @@ use crate::record::{PageCopy, RecordFull, RecordWriter, StateCopy, StateCopyKind
 /// replayed all of it (71 to 85 s after a prompt of 121 316 tokens on the 35B).
 pub const FLOOR_PLACES: u32 = 2;
 
+mod anchors;
 mod moves;
 mod places;
 mod ram;
 mod spared;
 mod ssd;
 
+use anchors::For;
+pub(crate) use anchors::Incoming;
 pub use ram::RamCounters;
 
 /// The batches of transfers between the devices and host memory that the
@@ -111,6 +114,9 @@ pub use ssd::{SsdConfig, SsdCounters, SsdGate, SsdLog};
 /// pages: what passes through RAM on its way to the drive and back.
 pub(crate) const RESERVE: u64 = 16;
 
+/// How often a waiting request asks the drive in all.
+const ASKS: u32 = 8;
+
 /// What a look into the index found for a text.
 pub(crate) struct Probe {
     pub found: PrefixMatch,
@@ -123,6 +129,8 @@ pub(crate) struct Probe {
     pub idle_tail: bool,
     /// Pages and tails that came back from RAM for this look.
     pub brought: u32,
+    /// Where the prompt is to resume: the checkpoint it restores, or what it waits for.
+    pub wants: Option<ChainHash>,
 }
 
 /// What an eviction gave up.
@@ -433,6 +441,8 @@ pub(crate) struct Cache {
     /// floor keeps it while the newest checkpoint is that request's
     /// beside the newest.
     resumed: Option<(Owner, ChainHash)>,
+    /// The anchors of the conversations used last, which go last ([`anchors`]).
+    anchors: anchors::Anchors,
     /// The pool pages the model keeps in host memory ([`Model::far_pages`]),
     /// and the bytes of host memory that those only the index holds take:
     /// they rank as prompt cache (the owner's rule of 2026-11-22).
@@ -549,6 +559,7 @@ impl Cache {
             page_floor: 0,
             place_floor: 0,
             resumed: None,
+            anchors: anchors::Anchors::new(config.max_slots),
             capacity,
             policy,
             next_place: 0,
@@ -764,6 +775,11 @@ impl Cache {
     /// (#332: by the page used last it did), and a conversation the client went on with takes
     /// the rank once it has outlived the older one's age. With no such request (a run that
     /// came back from the drive and has not ended yet), the chain used last as before.
+    ///
+    /// With its pages stay the partly used ones of its earlier turns that carry a checkpoint. Until
+    /// 2026-12-24 only the last turn's did: the checkpoint that turn had resumed from went with its
+    /// page, whatever it spared, and the same turn with another last message replayed all of the
+    /// text (27 s after 19 922 tokens on Flash-Next).
     fn kept_chain(
         &self,
         wanted: impl Fn(PageId) -> bool,
@@ -781,6 +797,7 @@ impl Cache {
             let (a, b) = (*a as u128 * u128::from(1 + y), *b as u128 * u128::from(1 + x));
             b.cmp(&a).then(other.request.cmp(&one.request))
         });
+        let tails = self.index.cached_tails();
         for (held, after, ended) in &scored {
             let mut pages: HashSet<PageId> = ended.pages[..*held]
                 .iter()
@@ -791,6 +808,11 @@ impl Cache {
             {
                 pages.insert(page);
             }
+            // Where its turns end inside a page: the tails that carry a checkpoint, no more than
+            // there are places.
+            let names: HashSet<ChainHash> = ended.pages[..*held].iter().copied().collect();
+            let tails = tails.iter().filter(|tail| names.contains(&tail.prior));
+            pages.extend(tails.map(|tail| tail.page));
             if pages.iter().any(|page| wanted(*page)) {
                 let kept = KeptConversation {
                     request: ended.request,
@@ -1186,6 +1208,37 @@ impl Cache {
         chain: &Chain,
         tokens: &[u64],
     ) -> Probe {
+        self.look(pool, exec, chain, tokens, true)
+    }
+
+    /// [`Cache::probe`] for a request that waits, which has asked the drive `asks` times so far.
+    /// After [`ASKS`] times it goes on with what the devices have. What came back can go again
+    /// before the request starts: what comes for several at once can be more than the cache holds,
+    /// and a place may lie in a chunk that the allowance has no room for. Without a bound each
+    /// look asked the drive again then, for ever (#491, found by `tests/cache/histories.rs`).
+    pub(crate) fn probe_for(
+        &mut self,
+        pool: &mut PagePool,
+        exec: Option<&mut dyn Executor>,
+        chain: &Chain,
+        tokens: &[u64],
+        asks: &mut u32,
+    ) -> Probe {
+        let imports = |cache: &Self| cache.ssd.as_ref().map_or(0, |ssd| ssd.imports());
+        let before = imports(self);
+        let probe = self.look(pool, exec, chain, tokens, *asks < ASKS);
+        *asks += u32::from(imports(self) != before);
+        probe
+    }
+
+    fn look(
+        &mut self,
+        pool: &mut PagePool,
+        exec: Option<&mut dyn Executor>,
+        chain: &Chain,
+        tokens: &[u64],
+        ask: bool,
+    ) -> Probe {
         let mut exec = exec;
         let looked = &tokens[..tokens.len() - 1];
         let mut found = self.index.lookup_chain(chain, looked);
@@ -1229,7 +1282,7 @@ impl Cache {
         }
         // What the index does not have may be on SSD: a run of pages that is
         // brought back holds the prompt as a page that is being computed does.
-        if self.ssd.is_some() && found.computing.is_none() {
+        if ask && self.ssd.is_some() && found.computing.is_none() {
             let total = looked.len() / self.cells_per_page as usize;
             let owner = self.import_owner();
             // Where the cache can resume already: what comes back must lie deeper.
@@ -1246,7 +1299,7 @@ impl Cache {
                 ssd.want(&mut self.index, chain, looked, cells, have, total, beyond, owner);
         }
         // A checkpoint the index lost on a page it holds may be on the drive.
-        if self.recurrent && self.ssd.is_some() && found.computing.is_none() {
+        if ask && self.recurrent && self.ssd.is_some() && found.computing.is_none() {
             found.computing = self.want_state(&found, tokens.len() as u64);
         }
         let cached = found.cells(self.cells_per_page).min(tokens.len() as u64);
@@ -1263,7 +1316,9 @@ impl Cache {
         let idle_full =
             found.pages.iter().copied().filter(|page| pool.refcount(*page) == 1).count() as u32;
         let idle_tail = found.tail.is_some_and(|tail| pool.refcount(tail.page) == 1);
-        Probe { found, resume, idle_full, idle_tail, brought }
+        let restored = resume.restore.and_then(|id| self.placed.get(&(id.0 as u32)).copied());
+        let wants = found.computing.map(|(hash, _)| hash).or(restored);
+        Probe { found, resume, idle_full, idle_tail, brought, wants }
     }
 
     /// The first position in `(from, to]` at which a checkpoint is due for a
