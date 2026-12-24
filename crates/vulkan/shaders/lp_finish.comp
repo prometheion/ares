@@ -64,6 +64,11 @@ void main() {
         return;
     }
     lp.chosen = NEG_INF;
+    // A row with nothing left has no list: the kernels before this one passed it over and left
+    // `n` as it was.
+    if (post_mode && (s.status & S_EMPTY) != 0u) {
+        lp.n = 0u;
+    }
     if (post_mode) {
         for (uint c = 0u; c < lp.n; ++c) {
             float d, x;
