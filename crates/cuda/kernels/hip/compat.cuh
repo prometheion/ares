@@ -111,10 +111,11 @@ static __device__ __forceinline__ uint32_t __vsub4(uint32_t a, uint32_t b) {
     return ((a | 0x80808080u) - (b & 0x7F7F7F7Fu)) ^ ((a ^ ~b) & 0x80808080u);
 }
 
-// 1 in each byte that differs, else 0.
+// 0xFF in each byte that differs, else 0.
 static __device__ __forceinline__ uint32_t __vcmpne4(uint32_t a, uint32_t b) {
     const uint32_t d = a ^ b;
-    return ((((d & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | d) >> 7) & 0x01010101u;
+    const uint32_t differs = ((((d & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | d) >> 7) & 0x01010101u;
+    return (differs << 8) - differs;
 }
 
 // c + a.lo * b.byte0 + a.hi * b.byte1 (dp2a.lo.s32.u32), or bytes 2 and 3 (dp2a.hi): signed
