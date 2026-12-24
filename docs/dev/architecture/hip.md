@@ -6,21 +6,24 @@ server does not offer it yet; AMD's cards run through [Vulkan](vulkan.md).
 
 ## One crate, one driver table
 
-HIP is CUDA's driver API under other names. The engine uses about 75 driver functions, and they
+HIP is CUDA's driver API under other names. The engine uses about 70 driver functions, and they
 stand in one table (`crates/cuda/src/sys.rs`), filled from `libcuda` or from `libamdhip64`. All but
-eleven of HIP's take the same arguments with the same flags, structs and error codes and stand in the
-table themselves. For the eleven there are adapters in `crates/cuda/src/hip.rs`, whose head says what
+eleven of HIP's take the same arguments with the same flags, structs and error codes, and stand in
+the table themselves. The eleven have adapters in `crates/cuda/src/hip.rs`, whose head says what
 differs: contexts, attributes, two copies, host registration and the update of a graph.
 
 A second crate behind the `ares-gpu` traits, as Vulkan's is, was the other way. Vulkan needs one: it
 has another memory model, other kernels and other launches. A HIP crate would repeat the planning
-of launches, the choice of kernels and the layout of their arguments, some 900 KB of source, only to
+of launches, the choice of kernels and the layout of their arguments, some 950 KB of Rust, only to
 call the same functions by other names, and every later change would have to be made twice.
 
 - **One vendor a process** (`choose_vendor`). Events, memory and peer access of the two do not mix.
   Nobody chose: NVIDIA, or AMD where the build has kernels for it and there is no CUDA library.
 - **A device's class** is its compute capability on NVIDIA and its target on AMD
   (`DeviceInfo::gfx`, `gfx1201`). A card runs only what the build has machine code for.
+- **Several AMD cards** exchange through host memory (`Route::pair`). The kernels of the direct
+  route wait for a word another card writes into their VRAM, and HIP keeps VRAM coherent only from
+  one launch to the next.
 - **The library** is loaded at run time, `libamdhip64.so.7` or the one `ARES_LIBHIP` names.
 
 ## One source for the kernels
