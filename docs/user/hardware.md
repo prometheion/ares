@@ -316,14 +316,15 @@ scope the server runs in (cgroup `memory.max`) where that is lower.
 
 | Part | What it holds |
 | --- | --- |
-| What the engine needs to run | step buffers, the token embedding table (27B), the image tower's weights, two checkpoint places as the cards lock them, and with `--cache` the pages on their way to the SSD. It is taken first; a limit below it is refused with every share named. |
+| What the engine needs to run | step buffers, the token embedding table (27B), the image tower's weights, the checkpoint places that are always kept, and with `--cache` the pages on their way to the SSD. It is taken first; a limit below it is refused with every share named. |
 | The tier of experts | Flash-Next and Qwen4 35B-A3B: the experts that have no slot in VRAM. It takes the rest, and gives memory up for the K and V of a long context beyond VRAM. |
 | The prompt cache in RAM | K and V that left the devices, and checkpoints of recurrent state. It takes what the tier leaves. Where its pages come back often, it also takes the room of the tier's experts that are picked more seldom than they are worth (measured while the engine runs). |
 
-The two checkpoint places hold the end of the prompt used last and where its request resumed, as a rule.
-Where a place is
-16 MiB or less, as for a small model split over two cards, they are place 0 and a chunk of 32 MiB per
-card.
+The checkpoint places that are always kept are one for each request that can run at once
+(`--parallel`) and two more, so that every agent's next turn finds where its conversation goes on; with
+`--cache` they are three, since the others come back from the SSD. A place takes 113 MiB for Flash-Next
+and 63 MiB for Qwen4 35B-A3B: at `--parallel 4` that is 675 MiB and 379 MiB, with `--cache` 338 MiB and
+189 MiB. It is taken from the experts in RAM; a lower `--parallel` gives it back.
 
 Below the limit, the engine holds what the machine has available less a small headroom. When
 other programs need memory, it gives memory back between steps, the prompt cache first, and takes

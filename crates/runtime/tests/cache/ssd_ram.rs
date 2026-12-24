@@ -35,12 +35,13 @@ fn model() -> Arc<SyntheticModel> {
     Arc::new(SyntheticModel::new(config).unwrap())
 }
 
-/// The checkpoints' part of the floor: two places (#198), which the books lock in a chunk of
-/// their own however many places the host executor locks together after them (#78).
-const PLACE_FLOOR: u64 = 2 * CHECKPOINT;
+/// The checkpoints' part of the floor: three places with a level on SSD, and for one sequence
+/// without one, which the books lock in a chunk of their own however many places the host executor
+/// locks together after them (#78).
+const PLACE_FLOOR: u64 = 3 * CHECKPOINT;
 
 /// Checkpoints at every second page boundary of a prompt and while
-/// generating, a budget of ten of them in RAM (the floor's two places and two
+/// generating, a budget of eleven of them in RAM (the floor's three places and two
 /// chunks of four, as the host executor locks them), and with a level on SSD
 /// the floor of pages.
 fn config(ssd: Option<SsdConfig>) -> RuntimeConfig {
@@ -50,7 +51,7 @@ fn config(ssd: Option<SsdConfig>) -> RuntimeConfig {
         max_slots: 8,
         window_rows: 1,
         warm_up: false,
-        cache_ram: 10 * CHECKPOINT + if ssd.is_some() { FLOOR } else { 0 },
+        cache_ram: 11 * CHECKPOINT + if ssd.is_some() { FLOOR } else { 0 },
         checkpoint_prompt_interval: 2 * PAGE,
         checkpoint_generation_interval: 2 * PAGE,
         ssd,
@@ -137,11 +138,11 @@ fn a_checkpoint_leaves_for_the_drive_before_the_machine_gets_its_place_back() {
             }
         })),
     );
-    assert_eq!(e.ram.cache_allowance(), 10 * CHECKPOINT + FLOOR);
+    assert_eq!(e.ram.cache_allowance(), 11 * CHECKPOINT + FLOOR);
     let b = e.ask(&first, 20);
     assert_eq!(b.run.text, a.run.text);
     assert_eq!(b.run.text, fresh(&first, 20));
-    assert_eq!(e.ram.cache_allowance(), PLACE_FLOOR + FLOOR, "the floor: two places and pages");
+    assert_eq!(e.ram.cache_allowance(), PLACE_FLOOR + FLOOR, "the floor: its places and pages");
     let s = e.written();
     // The checkpoints that were in RAM went, the coldest first, and their
     // places with them; each went to the drive as it left, before its place
@@ -154,7 +155,7 @@ fn a_checkpoint_leaves_for_the_drive_before_the_machine_gets_its_place_back() {
     e.consistent();
     drop(e);
     // 13 full pages, the tail of the prompt's anchor and that of the request's end,
-    // which the floor's two places kept (#491).
+    // which the floor's places kept (#491).
     assert_eq!(stored(&model, &dir.0).store_pages, 15);
 
     // What was written is the right state: another engine resumes from it.
@@ -196,8 +197,8 @@ fn a_prompt_resumes_from_ssd_while_the_machine_has_no_room_for_checkpoints() {
     assert_eq!(read, s.counters.ssd.pages_read, "{s}");
     // The checkpoints of the rest of the text went through places too, one
     // at a time: a place whose restore is under way and the place of the
-    // next save, never more than the floor's two places as the books lock
-    // them (places 0 and 1, in a chunk of their own).
+    // next save, never more than the floor's places as the books lock
+    // them (in a chunk of their own).
     assert!(s.counters.checkpoints_saved > 0, "{s}");
     assert!(e.peak.load(Ordering::SeqCst) <= PLACE_FLOOR, "{}", e.peak.load(Ordering::SeqCst));
     e.consistent();
@@ -221,7 +222,8 @@ fn a_prompt_resumes_from_ssd_while_the_machine_has_no_room_for_checkpoints() {
     // Without a level on SSD the same machine leaves the cache its one
     // checkpoint place (as the books lock it) and no pages: checkpoints are
     // still taken, within that chunk.
-    let e = engine(&model, config(None), memory.machine(), None);
+    let one = RuntimeConfig { max_slots: 1, ..config(None) };
+    let e = engine(&model, one, memory.machine(), None);
     assert_eq!(e.ram.cache_allowance(), PLACE_FLOOR);
     assert_eq!(e.ask(&first, 20).run.text, a.run.text);
     let s = e.snapshot();
@@ -264,7 +266,7 @@ fn memory_that_comes_back_is_taken_again_and_the_level_on_ssd_never_notices() {
     for _ in 0..100 {
         memory.has(PLENTY);
     }
-    assert_eq!(e.ram.cache_allowance(), 10 * CHECKPOINT + FLOOR, "all of the budget again");
+    assert_eq!(e.ram.cache_allowance(), 11 * CHECKPOINT + FLOOR, "all of the budget again");
     let third = format!("{second}{}{}", b.run.text, text_of(23, 40));
     let c = e.ask(&third, 20);
     assert_eq!(c.run.text, fresh(&third, 20));

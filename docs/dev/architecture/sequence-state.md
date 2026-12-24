@@ -183,10 +183,9 @@ What that comes to where the cache is at its floor and without `--cache`:
   requests between the turns made every turn replay the whole conversation. A long conversation that
   never comes back makes way for a short one after a few turns.
 - Of conversations that take turns, as many go on from their anchors as there are places left; the
-  others replay all of their text. For a model that keeps its K and V in RAM the places alone do not
-  help: where the tier of experts takes the rest of `--ram`, the K and V beyond VRAM of one
-  conversation only stay ([host-memory.md](host-memory.md)), and without `--cache` the others read
-  their text anew.
+  others replay all of their text. So the floor has a place for each request that can run at once and
+  two more, or three with `--cache`. Their K and V beyond VRAM stay as long as they spare more than the
+  experts they displace ([host-memory.md](host-memory.md)).
 
 The shares are chosen by hand and checked with made-up histories
 ([prompt-cache.md](prompt-cache.md#made-up-histories)): half or twice of one moves rows between the
@@ -262,7 +261,7 @@ Flash-Next at `--ram 8G` with `--cache` then had one checkpoint place: the root 
 drive, but a prompt asked the drive only for pages the index lacked, so the second conversation
 replayed 18 304 rows (221 s against 166 s cold). Since then, checkpoints the index gives up
 come back from the drive (`Cache::want_state`, [prompt-cache.md](prompt-cache.md#a-hit)) and
-the floor keeps two places (#77). With Claude Code's
+the floor kept two places (#77). With Claude Code's
 rewritten Edit call sent back (Flash-Next without `--cache`, load 16 to 22), keeping the anchor
 over the end state cut the next turns' replay from 8146 and 8255 rows (136 and 64 s) to 82 and
 63 (12.2 and 10.6 s).

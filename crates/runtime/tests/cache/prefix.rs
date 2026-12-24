@@ -1924,8 +1924,8 @@ fn the_steps_that_measure_the_prices_leave_what_the_cache_holds() {
 /// Follow-ups of one history, each with a message of its own, while the prompt cache has no
 /// more than its floor (a tier of experts that wants all the RAM there is; #198, the 35B where
 /// its history's far pages stayed and one place was left: every follow-up after the first replayed
-/// all of the history). The floor keeps two places (the owner, 2026-12-06): the newest checkpoint,
-/// and the one its request resumed from, so that a conversation that goes on and one that forks
+/// all of the history). The floor keeps the newest checkpoint and the one its request resumed from
+/// (the owner, 2026-12-06), beside one for each sequence that runs, so that a conversation that goes on and one that forks
 /// from the same history both resume near its end. With one place the first follow-up's own
 /// checkpoints took it from the history's end, and the second and third replayed all 209 rows.
 #[test]
@@ -1934,7 +1934,8 @@ fn follow_ups_of_one_history_resume_near_its_end_at_the_floor_of_places() {
     let ram = PinnedRam::new(1 << 30);
     ram.want_experts(1 << 40, 0);
     let books = ram.clone();
-    let e = engine_with(&model, config(256, 64), move |host| host.with_ram(books));
+    let config = RuntimeConfig { max_slots: 1, ..config(256, 64) };
+    let e = engine_with(&model, config, move |host| host.with_ram(books));
     let history = text_of(36, 200);
     let answer = e.ask(&history, 10);
     let shared = format!("{history}{}", answer.run.text);
@@ -1945,8 +1946,8 @@ fn follow_ups_of_one_history_resume_near_its_end_at_the_floor_of_places() {
         assert_eq!(got.run.text, fresh(&turn, 10), "follow-up {k}");
         found.push((got.report.cached_tokens, got.report.replayed_rows));
     }
-    // The floor's two places, which the books lock in a chunk of their own: no more.
-    assert!(ram.checkpoints() <= 2 * CHECKPOINT, "{} at the floor", ram.checkpoints());
+    // The floor's places, which the books lock in a chunk of their own: no more.
+    assert!(ram.checkpoints() <= 3 * CHECKPOINT, "{} at the floor", ram.checkpoints());
     // Each finds the history and replays at most the rows after its end (the reply's).
     for (k, (cached, replayed)) in found.iter().enumerate() {
         assert!(*cached >= 200, "follow-up {k} found the history: {found:?}");

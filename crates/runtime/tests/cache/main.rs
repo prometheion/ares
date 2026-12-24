@@ -10,7 +10,7 @@
 //! evicted, kept in RAM, wrote to the drive and read back were the right ones;
 //! and the counters and the per-request reports say how much it computed.
 //!
-//! - [`anchor`]: the checkpoint at a prompt's end on the floor of two places.
+//! - [`anchor`]: the checkpoint at a prompt's end on the floor of places.
 //! - [`histories`]: made-up histories of conversations, by seed.
 //! - [`prefix`]: the index on the devices: pages, tails, checkpoints, replays.
 //! - [`ram`]: the level in RAM, and the books that follow the machine.

@@ -1844,7 +1844,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
 /// The RAM for the K and V of a model whose K and V lie in RAM, for the context's plan
 /// ([`plan::KvRam::new`], the same for every pipeline): what the engine may lock
 /// ([`super::ram::lockable`], under the devices' host heap `heap` on Vulkan) beside the prompt
-/// cache's floor of checkpoints of recurrent state ([`ares_runtime::FLOOR_PLACES`]), and the tier
+/// cache's floor of checkpoints of recurrent state ([`ares_runtime::floor_places`]), and the tier
 /// of experts
 /// as the store books it ([`tier_want`]: its want and its floor) when device `d` has `slots[d]`
 /// for slots and keys, of which the indexer's keys of `context` tokens and the K and V of the
@@ -1876,7 +1876,7 @@ fn kv_ram(
         placement.devices.iter().map(|d| d.state).sum::<u64>() / u64::from(parallel.max(1));
     Ok(plan::KvRam::new(
         super::ram::lockable(options.ram, heap),
-        checkpoint * u64::from(ares_runtime::FLOOR_PLACES),
+        checkpoint * u64::from(ares_runtime::floor_places(parallel, options.cache.is_some())),
         (tier.want, tier.floor),
         per_page,
     )

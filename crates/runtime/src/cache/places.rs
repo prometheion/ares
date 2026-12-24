@@ -11,6 +11,10 @@ use super::*;
 /// what it adds, and how long ago it was freed.
 type Rank = (bool, bool, u64, usize);
 
+/// With this many places the cache keeps the checkpoint the newest request resumed from beside the
+/// newest one.
+const RESUMABLE: usize = 2;
+
 /// A state from the drive for whoever waits for it.
 const NOBODYS: Newcomer = Newcomer { what: Incoming::Awaited, by: Owner(u64::MAX), at: 0 };
 
@@ -258,7 +262,7 @@ impl Cache {
     /// [`Model::make_room_for_places`]: crate::Model::make_room_for_places
     pub(crate) fn floor_lacks(&self) -> u64 {
         let Some(books) = self.books.as_ref().filter(|_| self.recurrent) else { return 0 };
-        let floor = FLOOR_PLACES.min(self.capacity);
+        let floor = self.floor_places();
         let used: Vec<u32> = self.places_in_use().collect();
         let free = (0..floor).filter(|place| !used.contains(place));
         let free: Vec<u32> = free.take((floor as usize).saturating_sub(used.len())).collect();
@@ -417,7 +421,7 @@ impl Cache {
     /// state stayed: 99 328 rows replayed on Flash-Next over two cards.
     pub(super) fn give_up_toward_floor(&mut self, over: u64, why: For) -> bool {
         let in_ram = self.in_ram.as_ref().map_or(0, RamLevel::checkpoints);
-        let few = self.index.checkpoints() as u64 + in_ram <= u64::from(super::FLOOR_PLACES);
+        let few = self.index.checkpoints() as u64 + in_ram <= u64::from(self.floor);
         if few && self.places_held() < self.place_floor + over {
             return false;
         }
@@ -661,7 +665,7 @@ impl Cache {
         }
         let new = Newcomer { what: incoming, by: owner, at };
         let (mut place, dropped) = self.new_place(new);
-        let read = self.ssd.is_some() || self.policy_now().capacity() >= FLOOR_PLACES as usize;
+        let read = self.ssd.is_some() || self.policy_now().capacity() >= RESUMABLE;
         let taken = self.reserved.len();
         if place.is_none() && read && self.make_room_for_one(new, taken).0 {
             place = self.deferred.pop();
@@ -841,7 +845,7 @@ impl Cache {
     /// The one checkpoint of the conversations when the budget holds one
     /// besides the roots and nothing is in RAM: the anchor that
     /// [`Cache::save_end`] keeps. The checkpoint the newest request resumed
-    /// from counts as a root here: it keeps its place ([`super::FLOOR_PLACES`]),
+    /// from counts as a root here: it keeps its place ([`super::floor_places`]),
     /// and an end state that took the anchor's would leave the same prompt
     /// asked again to replay from it.
     pub(super) fn anchor(&self) -> Option<CheckpointRank> {
@@ -896,16 +900,16 @@ impl Cache {
     }
 
     /// The checkpoint the newest request resumed from, which the cache keeps beside the newest
-    /// where its budget holds the places of the floor ([`super::FLOOR_PLACES`]); `None` where it
+    /// where its budget holds two places; `None` where it
     /// holds fewer (a budget of one place), which the newest checkpoint takes.
     pub(super) fn floor_resumed(&self) -> Option<ChainHash> {
         let places = self.policy_now().capacity();
-        self.resumed.filter(|_| places >= super::FLOOR_PLACES as usize).map(|(_, hash)| hash)
+        self.resumed.filter(|_| places >= RESUMABLE).map(|(_, hash)| hash)
     }
 
     /// Queues the restore of `id` into `slot` for the next record. The checkpoint is the one the
     /// newest request resumed from, which the floor keeps beside the newest
-    /// ([`super::FLOOR_PLACES`]).
+    /// ([`super::floor_places`]).
     pub(crate) fn restore(&mut self, slot: u32, id: CheckpointId, owner: Owner) {
         let place = id.0 as u32;
         if let Some(hash) = self.placed.get(&place).copied() {

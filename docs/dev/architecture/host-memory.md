@@ -13,7 +13,7 @@ memory back in time when another program grows, with or without a named limit.
 
 | User | Kind | When memory is short |
 | --- | --- | --- |
-| What the engine needs to run: step buffers, read-back buffers, the token embedding table where it lies on the host; the prompt cache's floor for a model with recurrent state (two checkpoint places, and with `--cache` 16 pages); with `--cache` the buffers checkpoints pass through to and from the drive (ordinary memory) | Required | Never gives way. A limit below it is refused at load. |
+| What the engine needs to run: step buffers, read-back buffers, the token embedding table where it lies on the host; the prompt cache's floor for a model with recurrent state (a checkpoint place for each request that can run at once and two more; with `--cache` three places and 16 pages); with `--cache` the buffers checkpoints pass through to and from the drive (ordinary memory) | Required | Never gives way. A limit below it is refused at load. |
 | K and V of running sequences beyond VRAM (a mixture and a dense Qwen4: every page past the near pages, `blocks/far.rs`) | Required, as used | Never gives way. Grows in pieces of about 64 MiB over all attention layers as sequences reach far pages, shrinks when no page in use lies in a piece. Before a step that needs a piece: the tier gives what its allowance no longer holds, then the prompt cache all it holds above its floor; if that is not enough, one request ends with a 507 and the model serves on ("Room before a step"). |
 | K and V beyond VRAM of the one conversation used last, once its request is over (#246) | Above the tier | The tier gives way for it. Only a running sequence takes it ("Room before a step"). |
 | RAM tier of MoE experts | Elastic, highest | Gets all that is not required, as far as it can use it and as far as its slots spare a step more per byte than the prompt cache's pages (below). Shrinks last: only when the prompt cache has nothing left in RAM. |
@@ -53,7 +53,7 @@ instead.
 - It stops at its floor. The floor keeps no far pages (#200): a conversation whose far pages
   went reads its history again, or from the drive with `--cache`. What that costs is in
   [`qwen4-35b.md`](../experiments/qwen4-35b.md).
-- The floor's two places have their room in the limit. The K and V of running sequences may take it;
+- The floor's places have their room in the limit. The K and V of running sequences may take it;
   when they gave it back and the tier of experts was left above its allowance, the tier gives the
   difference before anything asks for a place (`Conductor::keep_the_floor`,
   `Model::make_room_for_places`). The places a step saves into are locked right after the look for
@@ -374,17 +374,17 @@ second. The process's resident memory went from 192 to 1216 MiB and back to 192 
   A chunk in which no place is in use is unlocked and freed (`PinnedRam::sweep_checkpoints`),
   and locked again when a place in it is used again. The conductor sweeps as it gives places
   up, not only at the machine's next look (#101).
-- *The floor.* Two places for a model with recurrent state (`FLOOR_PLACES`), with `--cache` also
-  16 pages. There the conductor gives checkpoints up only after they left for the drive (see
+- *The floor.* For a model with recurrent state a place for each request that can run at once and two
+  more (`floor_places`); with `--cache` three places and 16 pages. There the conductor gives checkpoints up only after they left for the drive (see
   "RAM" under "On SSD").
 - *Counting places as the books do* (`Cache::places_held`, #78): the chunks they lie in, a chunk
   once however many of its places are in use, and the floor as the books lock it: where places
-  share chunks, the first chunk of every device part holds the floor's two places alone, which
+  share chunks, the first chunk of every device part holds the floor's places alone, which
   new checkpoints take when the allowance has room for nothing larger (#237: with place 0 alone,
   the second place of the floor locked a whole chunk of up to `per_chunk` places). A place whose
   chunk is not locked yet counts as locked in the sweep: its save waits for the next record,
-  which locks it. The floor keeps two checkpoints wherever they lie (`give_up_toward_floor`): in
-  other places than the first two they may hold up to a place more (a card that keeps 64 bytes of
+  which locks it. The floor keeps as many checkpoints wherever they lie (`give_up_toward_floor`): in
+  other places than the first ones they may hold up to a place more (a card that keeps 64 bytes of
   a sequence's state has many places in a chunk). A running request whose K and V need memory
   leaves them that only while it is less than one page of its K and V. Until #491 one of them
   went for 9 984 bytes.

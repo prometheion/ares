@@ -427,26 +427,31 @@ The level is a cache and never reaches a request:
 The SSD level lies below the RAM level, which follows what the machine has
 ([host-memory.md](host-memory.md)).
 
-- **A floor kept whatever the machine has.** With `--cache`: two checkpoint places
-  (`FLOOR_PLACES`) and 16 pages (`PinnedRam::want_cache`), as the staging of the experts is the
+- **A floor kept whatever the machine has.** With `--cache`: three checkpoint places
+  (`floor_places`) and 16 pages (`PinnedRam::want_cache`), as the staging of the experts is the
   floor of their tier. The machine is not given it and an expert tier cannot take it. On a
   machine with no room for the cache, a prompt still resumes from SSD (its checkpoint lands in a
   floor place, its pages pass through the floor), and what leaves the devices still reaches the
-  drive at the drive's pace. Without `--cache` the floor is the two places alone, for a model
-  with recurrent state.
+  drive at the drive's pace. Without `--cache` the floor is places alone, for a model
+  with recurrent state: one for each request that can run at once and two more, so that agents that
+  take turns each find where their conversation goes on (#501). With `--cache` that many bring nothing:
+  a checkpoint that went comes back from the drive, and the third place is for the one that does, so
+  that prompts that wait at the same time do not push out each other's.
 - **What the floor's places hold.** The checkpoints that are likely to spare the next requests the
   most rows ([sequence-state.md](sequence-state.md#which-go-first)): as a rule the anchor of the
   conversation used last, and the checkpoint its request resumed from (`Cache::restore` notes it with
-  its request; a checkpoint of another request ends that) or the state at the end of a long reply. At
-  the floor the cache takes no more than its places, even where the second's chunk has room for more
+  its request; a checkpoint of another request ends that) or the state at the end of a long reply, and
+  the anchors of the other conversations of the last requests. At
+  the floor the cache takes no more than its places, even where another chunk has room for more
   (`Cache::policy_now`). So a conversation resumes
   from its last prompt's end, and a second follow-up of the same history resumes from where the
   first began. With one place, every later follow-up replayed the whole history (71 to 85 s
   after 121 316 tokens on the 35B; host test
-  `follow_ups_of_one_history_resume_near_its_end_at_the_floor_of_places`).
+  `follow_ups_of_one_history_resume_near_its_end_at_the_floor_of_places`). With two, two agents that
+  took turns took each other's.
 - **Places count as the devices lock them.** Where places share a 32 MiB chunk (a place of
-  16 MiB or less on a device part, such as the 0.8B over two cards), places 0 and 1 lie in a
-  chunk of their own, so the floor locks two places and no more (#237: with place 0 alone, the
+  16 MiB or less on a device part, such as the 0.8B over two cards), the floor's places lie in a
+  chunk of their own, so the floor locks them and no more (#237: with place 0 alone, the
   second place locked a chunk of up to three). The far pages of a history leave at the floor
   through the page floor's buffers, written ahead ([host-memory.md](host-memory.md), #331),
   not through the other places of that chunk. The cache's floor (`Cache::with_ram`) and the

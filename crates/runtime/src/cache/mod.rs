@@ -52,9 +52,10 @@
 //!   and the level on SSD counts it when it was due there
 //!   ([`SsdCounters::states_skipped`]): nothing is read from a place that was
 //!   never written.
-//! - **A floor.** The cache keeps two places (for a model with recurrent
-//!   state, [`FLOOR_PLACES`]) whatever the allowance says: the newest
-//!   checkpoint and the one its request resumed from, so that a conversation
+//! - **A floor.** The cache keeps a few places (for a model with recurrent
+//!   state, [`floor_places`]) whatever the allowance says: a checkpoint for
+//!   each conversation that can run at once, the newest one and the one its
+//!   request resumed from, so that a conversation
 //!   that goes on and one that forks from the same history both resume near
 //!   its end, and with the level on SSD in use
 //!   [`RESERVE`] pages as well: state passes through them on the way to the
@@ -78,12 +79,22 @@ use crate::ram::{ChunkUse, KeptConversation, PinnedRam};
 use crate::record::{PageCopy, RecordFull, RecordWriter, StateCopy, StateCopyKind};
 
 /// The checkpoint places the prompt cache keeps whatever the machine and the tier of experts
-/// leave it, for a model with recurrent state: the newest checkpoint, and the one the request
-/// that took it resumed from (the owner, 2026-12-06, #198, a small exception to "the prompt cache
-/// gives way first"). With one place the first follow-up of a history took it with its own
-/// checkpoints, and every other follow-up of the same history, each with a message of its own,
-/// replayed all of it (71 to 85 s after a prompt of 121 316 tokens on the 35B).
-pub const FLOOR_PLACES: u32 = 2;
+/// leave it, for a model with recurrent state that runs `slots` sequences at once: a small
+/// exception to "the prompt cache gives way first" (the owner, 2026-12-06, #198).
+///
+/// Without a level on SSD one for each of the sequences, so that agents that take turns each find
+/// where their conversation goes on, the newest checkpoint, and the one the request that took it
+/// resumed from (the owner, 2026-12-24, #501). With one place the first follow-up of a history took
+/// it with its own checkpoints, and every other follow-up replayed all of the history (71 to 85 s
+/// after a prompt of 121 316 tokens on the 35B); with two, agents took each other's. With a level
+/// on SSD (`drive`) three do: a checkpoint that went comes back from there, and the third place is
+/// for the one that does.
+pub fn floor_places(slots: u32, drive: bool) -> u32 {
+    match drive {
+        true => 3,
+        false => slots.saturating_add(2),
+    }
+}
 
 mod anchors;
 mod moves;
@@ -434,7 +445,7 @@ pub(crate) struct Cache {
     /// The pages the cache keeps in RAM whatever the allowance says, in
     /// bytes: the floor of pages, which checkpoints do not take.
     page_floor: u64,
-    /// The checkpoints' part of the floor: [`FLOOR_PLACES`] places as the books lock them
+    /// The checkpoints' part of the floor: [`floor_places`] places as the books lock them
     /// ([`Cache::with_ram`]).
     place_floor: u64,
     /// The checkpoint the newest request resumed from and that request ([`Cache::restore`]): the
@@ -460,6 +471,8 @@ pub(crate) struct Cache {
     /// have ended in all: the conversation kept above the tier is chosen among them (#332).
     ended: std::collections::VecDeque<Ended>,
     requests: u64,
+    /// The checkpoint places of the floor ([`floor_places`]).
+    floor: u32,
     /// Far pages whose write to the drive failed: they go for nothing from then on, and are not
     /// tried again.
     far_unwritable: HashSet<ChainHash>,
@@ -586,6 +599,7 @@ impl Cache {
             far_kept: 0,
             ended: std::collections::VecDeque::new(),
             requests: 0,
+            floor: floor_places(config.max_slots, config.ssd.is_some() && durable.is_some()),
             far_unwritable: HashSet::new(),
             far_writes_waiting: false,
             far_write_want: 0,
@@ -632,7 +646,7 @@ impl Cache {
     /// The places and the pages in RAM lie in the page-locked memory of
     /// `books`: the cache keeps to its allowance and tells them which places
     /// are in use. Without books of the executor's, pages in RAM are booked
-    /// in books of their own, as large as the budget. [`FLOOR_PLACES`] places,
+    /// in books of their own, as large as the budget. [`floor_places`] places,
     /// for a model with recurrent state, are what the cache keeps whatever the
     /// machine and the tier of experts leave it: without a checkpoint every hit
     /// replays all the rows it found, so a conversation resumes from its last
@@ -642,11 +656,14 @@ impl Cache {
     /// drive and back.
     pub(crate) fn with_ram(mut self, books: Option<PinnedRam>) -> Self {
         let through = self.ssd.is_some();
-        // The places of the floor as the books lock them: places 0 and 1, which lie in a chunk
+        if let Some(books) = &books {
+            books.keep_places(self.floor);
+        }
+        // The places of the floor as the books lock them: the first ones, which lie in a chunk
         // of their own where places share chunks of locked memory (#78: the one place of the
         // floor lay in a chunk of four, which the books held beyond the allowance of one place;
         // review 1 of #198: the second place locked the chunk of four after place 0).
-        let places: Vec<u32> = (0..self.capacity.min(FLOOR_PLACES)).collect();
+        let places: Vec<u32> = (0..self.floor_places()).collect();
         let bare = self.bytes * places.len() as u64;
         let place = match (self.recurrent && self.capacity > 0, &books) {
             (false, _) => 0,
@@ -824,6 +841,11 @@ impl Cache {
             }
         }
         (self.index.newest_chain(wanted).into_iter().collect(), None)
+    }
+
+    /// The checkpoint places of the floor, no more than there are.
+    fn floor_places(&self) -> u32 {
+        self.floor.min(self.capacity)
     }
 
     /// Tells the books how much the cache holds on the far side.
@@ -1093,7 +1115,8 @@ impl Cache {
     /// allowance, so that nothing made them go (#98).
     fn policy_now(&self) -> CheckpointPolicy {
         let allowed = self.allowance().saturating_sub(self.page_floor);
-        let budget = self.policy.budget_bytes.min(allowed);
+        // The floor's places are there whatever the budget: one chunk may hold more of them.
+        let budget = self.policy.budget_bytes.max(self.place_floor).min(allowed);
         // As many places as the budget holds as the books count them: the
         // floor's two in a chunk of their own, then whole chunks where places
         // share one (#78).
@@ -1119,10 +1142,10 @@ impl Cache {
                         fit += 1;
                     }
                 }
-                // At the floor the cache keeps its two places and no more: the rest of it is
+                // At the floor the cache keeps its places and no more: the rest of it is
                 // for the pages that leave the devices.
                 if allowed <= self.place_floor {
-                    fit = fit.min(FLOOR_PLACES);
+                    fit = fit.min(self.floor);
                 }
                 u64::from(fit) * self.bytes
             }

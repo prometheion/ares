@@ -507,7 +507,9 @@ impl Following {
         };
         let spec =
             PrefixCache { checkpoint_bytes: vec![STATE], tails_per_slot: None, chunk_bytes: 0 };
-        let mut cache = Cache::new("m", &spec, Some(&durable), &config).with_ram(Some(ram.clone()));
+        let mut cache = Cache::new("m", &spec, Some(&durable), &config);
+        cache.floor = 2;
+        let mut cache = cache.with_ram(Some(ram.clone()));
         assert!(cache.ssd_problem.is_none(), "{:?}", cache.ssd_problem);
         let mut pool = PagePool::new(64, PER_PAGE);
         let hashes = three_pages(&mut cache, &mut pool);
@@ -706,7 +708,9 @@ fn the_cache_keeps_its_floor_when_the_machine_has_no_room() {
     let config =
         RuntimeConfig { cells_per_page: PER_PAGE, cache_ram: 400, ..RuntimeConfig::default() };
     let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 0 };
-    let mut plain = Cache::new("m", &spec, None, &config).with_ram(Some(f.ram.clone()));
+    let mut plain = Cache::new("m", &spec, None, &config);
+    plain.floor = 2;
+    let mut plain = plain.with_ram(Some(f.ram.clone()));
     assert_eq!(f.ram.cache_allowance(), 200, "two places");
     let hashes = three_pages(&mut plain, &mut f.pool);
     assert!(plain.save(0, hashes[0], Owner(1), false).taken);
@@ -2046,8 +2050,8 @@ fn the_coldest_of_a_full_ram_is_written_ahead_and_the_rest_waits() {
 #[test]
 fn the_floor_the_server_plans_is_the_floor_the_cache_keeps() {
     // The server refuses a limit below the prompt cache's floor and names the floor at load:
-    // two checkpoint places as the devices lock them (#198). Where places share a chunk, the
-    // two lie in a chunk of their own (review 1 of #198: place 0 lay alone and the second
+    // the places of `floor_places` as the devices lock them (#198). Where places share a chunk,
+    // these lie in a chunk of their own (review 1 of #198: place 0 lay alone and the second
     // place locked a chunk of three; #78 review: the plan named one place of a small model split
     // over two cards, about 19 MiB, while the cache kept a chunk of three places on each card).
     const MIB: u64 = 1 << 20;
@@ -2056,7 +2060,7 @@ fn the_floor_the_server_plans_is_the_floor_the_cache_keeps() {
         tails_per_slot: None,
         chunk_bytes: 32 * MIB,
     };
-    assert_eq!(spec.floor_bytes(), 2 * 10 * MIB + 2 * 9 * MIB);
+    assert_eq!(spec.floor_bytes(2, false), 4 * 10 * MIB + 4 * 9 * MIB, "one for each and two");
     let ram = PinnedRam::new(1 << 30);
     let _parts: Vec<_> = (spec.checkpoint_bytes.iter())
         .map(|&bytes| ram.place_chunks(None, bytes, 64, spec.chunk_bytes as usize))
@@ -2064,16 +2068,17 @@ fn the_floor_the_server_plans_is_the_floor_the_cache_keeps() {
     let config = RuntimeConfig {
         cells_per_page: PER_PAGE,
         cache_ram: 64 * spec.bytes(),
+        max_slots: 2,
         ..RuntimeConfig::default()
     };
     let cache = Cache::new("m", &spec, None, &config).with_ram(Some(ram));
-    assert_eq!(cache.place_floor, spec.floor_bytes());
+    assert_eq!(cache.place_floor, spec.floor_bytes(2, false));
     // A place of more than half a chunk is locked alone, and so is every place without
     // chunks.
     let alone = PrefixCache { checkpoint_bytes: vec![17 * MIB, 0], ..spec.clone() };
-    assert_eq!(alone.floor_bytes(), 2 * 17 * MIB);
+    assert_eq!(alone.floor_bytes(2, false), 4 * 17 * MIB);
     let unchunked = PrefixCache { chunk_bytes: 0, ..spec };
-    assert_eq!(unchunked.floor_bytes(), 2 * 19 * MIB);
+    assert_eq!(unchunked.floor_bytes(2, false), 4 * 19 * MIB);
 }
 
 #[test]
@@ -2087,7 +2092,9 @@ fn the_cache_counts_its_places_as_the_books_do_one_by_one() {
     let config =
         RuntimeConfig { cells_per_page: PER_PAGE, cache_ram: 64 * 100, ..RuntimeConfig::default() };
     let spec = PrefixCache { checkpoint_bytes: vec![100], tails_per_slot: None, chunk_bytes: 400 };
-    let mut cache = Cache::new("m", &spec, None, &config).with_ram(Some(ram.clone()));
+    let mut cache = Cache::new("m", &spec, None, &config);
+    cache.floor = 2;
+    let mut cache = cache.with_ram(Some(ram.clone()));
     // Places 0 to 9 taken, then 2, 5 and 6 given back: the floor's chunk of places 0 and 1,
     // and chunks 2-5 and 6-9, each with places in use.
     for _ in 0..10 {

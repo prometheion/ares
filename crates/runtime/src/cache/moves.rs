@@ -524,7 +524,7 @@ impl Cache {
     /// kept above the tier last; then what RAM holds for nothing. Only when that is not enough
     /// do the pages in RAM and the checkpoints go, at once and without waiting for the drive
     /// (one due there is written only when a buffer is free), down to the places of the floor
-    /// ([`super::FLOOR_PLACES`]) and the pages the level on SSD moves state through (a
+    /// ([`super::floor_places`]) and the pages the level on SSD moves state through (a
     /// running request waits for the memory). The conductor asks the model again after each
     /// call: a piece of a far pool goes back once no page in it is in use. Returns the
     /// checkpoints that went and whether anything went at all. Between steps.

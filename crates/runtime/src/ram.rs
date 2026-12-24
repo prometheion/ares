@@ -55,6 +55,7 @@ mod cgroup;
 mod machine;
 
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use ares_core::units::Bytes;
@@ -65,7 +66,6 @@ use ares_store::Aligned;
 pub(crate) use machine::{Follow, share};
 pub use machine::{Look, Machine, Meminfo, MemorySource, Rule, Verdict};
 
-use crate::FLOOR_PLACES;
 use crate::error::RuntimeError;
 use crate::expert_store::{Claim, Locked, Locker, PIECE, Place, PoolSeat, StoreError, worth_past};
 use crate::model::ModelError;
@@ -362,8 +362,10 @@ pub(crate) struct Shared {
     hooks: Mutex<Hooks>,
     /// The checkpoint places the conductor has in use.
     live: Mutex<Vec<bool>>,
-    /// The places of every device part.
+    /// The places of every device part, and how many of the first ones are the prompt cache's
+    /// floor ([`PinnedRam::keep_places`]).
     chunks: Mutex<Vec<Weak<PlaceChunks>>>,
+    floor_places: AtomicU32,
     /// The devices that the pages of the prompt cache are locked for, one
     /// per device part; none for an executor without devices, whose pages
     /// are ordinary memory, booked all the same.
@@ -543,6 +545,7 @@ impl PinnedRam {
                 hooks: Mutex::new(Hooks::default()),
                 live: Mutex::new(Vec::new()),
                 chunks: Mutex::new(Vec::new()),
+                floor_places: AtomicU32::new(2),
                 devices: Mutex::new(Vec::new()),
                 seat: Mutex::new(None),
                 shares: std::sync::atomic::AtomicBool::new(false),
@@ -943,6 +946,16 @@ impl PinnedRam {
         all.retain(|chunks| chunks.strong_count() > 0);
         all.push(Arc::downgrade(&chunks));
         chunks
+    }
+
+    /// The first `places` checkpoint places are the prompt cache's floor, which lie in a chunk of
+    /// their own ([`PlaceChunks`]). Before any place is used.
+    pub(crate) fn keep_places(&self, places: u32) {
+        self.shared.floor_places.store(places.max(1), Ordering::Release);
+    }
+
+    fn floor_places(&self) -> u32 {
+        self.shared.floor_places.load(Ordering::Acquire)
     }
 
     /// The conductor says whether checkpoint place `place` is in use. A
@@ -1772,7 +1785,7 @@ impl ChunkUse {
 
 /// The places of one device part's checkpoints on the host. See
 /// [`PinnedRam::place_chunks`]. The first chunk holds the places of the
-/// prompt cache's floor alone ([`FLOOR_PLACES`], places 0 and 1): the places
+/// prompt cache's floor alone ([`crate::floor_places`], the first ones): the places
 /// it keeps whatever the machine has are then as large as their lock, however
 /// small a place is next to a chunk (review 1 of #198: with place 0 alone, the
 /// second place of the floor locked a chunk of `per_chunk`). The other chunks
@@ -1803,8 +1816,8 @@ impl PlaceChunks {
     fn chunk_of(&self, place: u32) -> usize {
         match (place, self.per_chunk) {
             (_, 1) => place as usize,
-            (place, _) if place < FLOOR_PLACES => 0,
-            (place, per_chunk) => (1 + (place - FLOOR_PLACES) / per_chunk) as usize,
+            (place, _) if place < self.ram.floor_places() => 0,
+            (place, per_chunk) => (1 + (place - self.ram.floor_places()) / per_chunk) as usize,
         }
     }
 
@@ -1812,8 +1825,10 @@ impl PlaceChunks {
     fn chunk_places(&self, index: usize) -> (u32, u32) {
         let (first, places) = match (index, self.per_chunk) {
             (_, 1) => (index as u32, 1),
-            (0, _) => (0, FLOOR_PLACES),
-            (index, per_chunk) => (FLOOR_PLACES + (index as u32 - 1) * per_chunk, per_chunk),
+            (0, _) => (0, self.ram.floor_places()),
+            (index, per_chunk) => {
+                (self.ram.floor_places() + (index as u32 - 1) * per_chunk, per_chunk)
+            }
         };
         (first, places.min(self.capacity.saturating_sub(first)))
     }
