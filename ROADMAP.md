@@ -11,7 +11,7 @@ Ares runs GGUF models of the newest architectures. Today it supports:
 
 Coming:
 - Qwen4-4B, Qwen4-27B (dense) and Qwen4-Flash (a mixture), all `qwen4exp`. The dense ones load and run today.
-- After the first release (step 2), in this order: #320 DeepSeek-V4.1-Flash, a very large mixture on small hardware, then #411 Mistral 5 Nano (NemoChonk-Nano-95B-A7B). DeepSeek's new parts are built as pipeline parts for the models that will share them: compressed K and V shared across layers, a sliding window beside sparse selection, hyper-connections, n-gram tables, a second drafter, FP4 experts.
+- After the first release (step 2), in this order: #411 Mistral 5 Nano (NemoChonk-Nano-95B-A7B), then #320 DeepSeek-V4.1-Flash, a very large mixture on small hardware (in work by a contributor). DeepSeek's new parts are built as pipeline parts for the models that will share them: compressed K and V shared across layers, a sliding window beside sparse selection, hyper-connections, n-gram tables, a second drafter, FP4 experts.
 
 ## 1. Before the first release
 
@@ -74,7 +74,7 @@ In the same rewrite, so that a new model is a description and a few parts:
 
 ### 4. New models
 
-First #320 DeepSeek-V4.1-Flash with its drafter DSpark, in work by a contributor; it may land before the pipelines are general. Then #411 Mistral 5 Nano.
+#411 Mistral 5 Nano is the first model on the general mixture pipeline, and the one it is tested with. #320 DeepSeek-V4.1-Flash with its drafter DSpark follows on top of it, in work by a contributor.
 
 ### Beside them: bugs and features
 
