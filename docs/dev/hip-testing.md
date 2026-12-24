@@ -28,9 +28,9 @@ Ares's kernels compile for AMD's cards and the server drives them through ROCm's
   best run the steps over `ssh` with nothing else on the card.
 - **After a memory fault of the card** (`HSA_STATUS_ERROR_MEMORY_FAULT`, `Memory access fault by GPU
   node`) look at `MemAvailable` in `/proc/meminfo`. On the first card each fault left about 10 GiB of
-  RAM taken that nothing owned, and only a reboot gave it back. The tests of step 2 that ran then lock 16 MiB at once, so
-  that memory is the driver's or ROCm's, not theirs. So do not repeat a step that faults, and do not
-  run it on a machine whose other work must not end.
+  RAM taken that nothing owned, and only a reboot gave it back. The tests that faulted lock no more
+  than 16 MiB, so that memory is the driver's or ROCm's. Do not repeat a step that faults, and do
+  not run the steps on a machine whose other work must not end.
 - Stop at the first step that fails, and send what it printed: it is worth more than the steps
   behind it.
 
