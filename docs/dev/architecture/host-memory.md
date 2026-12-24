@@ -15,15 +15,17 @@ memory back in time when another program grows, with or without a named limit.
 | --- | --- | --- |
 | What the engine needs to run: step buffers, read-back buffers, the token embedding table where it lies on the host; the prompt cache's floor for a model with recurrent state (a checkpoint place for each request that can run at once and two more; with `--cache` three places and 16 pages); with `--cache` the buffers checkpoints pass through to and from the drive (ordinary memory) | Required | Never gives way. A limit below it is refused at load. |
 | K and V of running sequences beyond VRAM (a mixture and a dense Qwen4: every page past the near pages, `blocks/far.rs`) | Required, as used | Never gives way. Grows in pieces of about 64 MiB over all attention layers as sequences reach far pages, shrinks when no page in use lies in a piece. Before a step that needs a piece: the tier gives what its allowance no longer holds, then the prompt cache all it holds above its floor; if that is not enough, one request ends with a 507 and the model serves on ("Room before a step"). |
-| The conversations of the prompt cache that spare more than the experts they displace (#501): their K and V beyond VRAM, their pages in RAM and their checkpoints | Above the tier, as weighed | The tier gives way for them. Running sequences take them last, the one worth least first ("Room before a step"). |
-| RAM tier of MoE experts | Elastic, highest | Gets all that is not required and that no conversation above it holds, as far as it can use it. Shrinks last: only when the rest of the prompt cache has nothing left in RAM. |
+| The conversations of the prompt cache that spare more than the experts they displace (#501): their K and V beyond VRAM, their pages in RAM and their checkpoints | Above the slots that spare less | Those slots give way for them. Then they go, the one worth least first: to running sequences ("Room before a step"), and to other models and programs, in an idle model too. |
+| RAM tier of MoE experts | Elastic, highest | Gets all that is not required and that no conversation above it holds, as far as it can use it. Shrinks when the rest of the prompt cache has nothing left in RAM; the slots that spare more than the conversations above it last. |
 | Staging of experts on their way from the file into transit | Part of the tier | The pieces that hold it are never given up. |
 | The rest of the prompt cache in RAM: checkpoints of recurrent state, pages that left the devices, and the far K and V of pages only the prompt cache holds on the devices | Elastic, lowest | Goes first (below). |
 
 **A conversation against the experts it displaces** (`crates/runtime/src/cache/weigh.rs`, #501,
 #483). This is the one place where the prompt cache is weighed against the tier. A conversation is
 the text of a request up to the last checkpoint the cache has of it, where its next turn resumes.
-What it holds in RAM stays or goes together. For each byte of that:
+What it holds in RAM stays or goes together: its K and V beyond VRAM, its pages in RAM and its
+checkpoints beyond the floor's places. It stays where the seconds it spares are more than the seconds
+that the experts in the same bytes would:
 
 - *It spares* the time its next turn takes without it, times how likely that turn is.
   - The time is that of reading the text again, at the pace of the last prompts
@@ -34,31 +36,37 @@ What it holds in RAM stays or goes together. For each byte of that:
 - *The experts it displaces cost* what their slots spare a step, for as many steps as the turn is
   away. That is taken to be as many again as it has been away already. The prompts that are read now
   cost besides: a wide step picks nearly every expert, so each byte that is not in RAM is read from
-  the drive once in every step they still take.
+  the drive once in every step they still take. (Measured: 1.1 reads a byte and step, some of them
+  beside the compute, so the price is rather too high than too low;
+  [`several-agents.md`](../experiments/several-agents.md).)
 
 So an expert's slot stays the tier's where it is worth more a step than
 `(time spared x likely / bytes - prompt steps left x seconds a byte of the drive) / steps away`. A
 conversation is kept where what it holds fits beside those slots, the conversations worth most first.
 Everything else of the prompt cache ranks below the tier. Steps are the clock: while nothing runs,
-nobody misses an expert.
+nobody misses an expert. The rule asks nobody whether a prompt may use the cache: what a running
+prompt takes of the kept pages is its own while it runs, so the rest is of no use to it, and it pays
+for that as far as the turn it is kept for is spared more.
 
 - *What the slots spare* the tier says itself at its first step and every 64 steps
   (`ExpertStore::ram_worth`, `PinnedRam::set_experts_worth`): the layer's share of the heat times the
   experts the layer picks a step, as the steps measured them, times a read from the drive at the rate
   the reader measured. It goes by the rank of a slot in the plan of its layer, not by what the tier
   gave up before.
-- *When.* The conductor weighs before a trim: when a request has started or ended, and every 64 steps
-  (`Conductor::weigh_the_cache`). It tells the books (`PinnedRam::set_kept`), which leave the tier the
+- *When.* The conductor weighs before a trim: when a request has started or ended, every 64 steps,
+  and when the machine or the running sequences leave less than the kept conversations hold
+  (`PinnedRam::kept_is_short`), which wakes an idle conductor too (`Conductor::weigh_the_cache`). It tells the books (`PinnedRam::set_kept`), which leave the tier the
   rest, and the tier gives pieces at the end of a step or before the next one.
 - *What counts.* Pages a running sequence holds too are its own: they cost a conversation nothing. A
-  page that two conversations share counts for the one worth more. The places of the cache's floor
+  page that two conversations share counts for the one worth more: the other pays for what it adds. The places of the cache's floor
   are there anyway. With a conversation stay the partly used pages at which its earlier turns ended,
   while they carry a checkpoint.
 - *What it comes to.* Reading a row of a prompt again takes 50 to 200 times as long as the drive takes
   for as many bytes as the row's K and V (Flash-Next and the 35B, drives of 0.6 to 3 GB/s). So
   without `--cache` a conversation of the last minutes outranks all but the hottest experts, and a
-  long prompt displaces it only where it still takes tens of wide steps, each of them up to 32 768
-  rows. With `--cache` the two sides are a read from the drive
+  long prompt displaces it only on a slow drive or where it still takes hundreds of wide steps, each of
+  them up to 32 768 rows: the conversation of 908 544 tokens of #483 would stay beside a cold prompt of
+  a million at more than about 0.5 GB/s, by this price. With `--cache` the two sides are a read from the drive
   each, and a conversation gives way to the experts as soon as a prompt is read.
 
 Until 2026-12-24 there were two rules. The far K and V of one conversation, the one that held most for

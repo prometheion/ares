@@ -690,7 +690,10 @@ impl Cache {
 
     /// What the books let the prompt cache hold now, places and pages.
     fn allowance(&self) -> u64 {
-        self.books.as_ref().map_or(u64::MAX, PinnedRam::cache_allowance)
+        let least = self.place_floor + self.page_floor;
+        self.books.as_ref().map_or(u64::MAX, |books| {
+            books.cache_allowance().saturating_sub(self.far_kept).max(least)
+        })
     }
 
     /// The bytes the cache holds in RAM now: the places in use and the
@@ -783,8 +786,8 @@ impl Cache {
     fn tell_far(&self) {
         if let Some(books) = &self.books {
             books.set_context_cached(self.far_held);
+            books.set_kept_far(self.far_kept);
         }
-        self.tell_kept();
     }
 
     /// Whether the model keeps pool page `page` in host memory.

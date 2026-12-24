@@ -7,8 +7,8 @@
 //! machine has available ([`MemorySource`]), decides by a [`Rule`] how much
 //! the elastic users of page-locked memory may hold together, and divides that
 //! among them by rank: the tiers of experts first, the prompt caches with what
-//! is left. Where a tier's slots are weighed against its cache's pages (#211),
-//! the slots worth less come after what the cache holds and takes next.
+//! is left. Where conversations of a prompt cache rank above the tier
+//! ([`super::Kept`]), the slots that spare less than they do come after them.
 //!
 //! The rule is described with its numbers ([`Rule`]).
 //!
@@ -547,6 +547,8 @@ impl Machine {
             let headroom = state.follow.headroom();
             let band = state.follow.band();
             let spare = available.saturating_sub(headroom);
+            // K and V that a sequence left to the prompt cache is held as before.
+            state.target += wants.iter().map(|w| w.kept_grew).sum::<u64>();
             state.target = match verdict {
                 Verdict::Give(missing) => held.saturating_sub(missing),
                 Verdict::Take(more) => held + more,
@@ -589,7 +591,9 @@ impl Machine {
                 // Room that goes from the one to the other is no release: its time would run
                 // until the machine next asks for memory, and the headroom grow to its most.
                 let less = holds.saturating_sub(experts[i] + caches[i]);
-                if let Some(took) = member.allow(experts[i], caches[i], now, holds, less) {
+                if let Some(took) =
+                    member.allow(experts[i], caches[i], wants[i].cached, now, holds, less)
+                {
                     state.follow.released(took);
                 }
                 if let Some(seat) = &wants[i].seat {
@@ -622,17 +626,17 @@ impl Machine {
 /// What one engine's elastic users ask of the machine, for [`divide_engines`].
 #[derive(Clone)]
 struct Ask {
-    /// The tier of experts: all it can use, and of that the bytes that rank above the prompt
-    /// cache.
+    /// The tier of experts: all it can use, and of that the bytes that come before the
+    /// conversations kept above the rest.
     tier: Claim,
     tier_first: u64,
     cache: Want,
 }
 
-/// Divides `target` among the elastic users of the engines, by rank: the tiers of experts up to
-/// what is worth more than the prompt caches' pages, the caches up to what they hold and take
-/// next, the tiers up to all they can use, the caches with the rest. A tier whose slots are not
-/// weighed against its cache comes first with all of it. The tiers are divided as the pool of
+/// Divides `target` among the elastic users of the engines, by rank: the slots of the tiers of
+/// experts that spare more than the conversations kept above the rest, those conversations, the
+/// tiers up to all they can use, the caches with the rest. A tier with no such conversation comes
+/// first with all of it. The tiers are divided as the pool of
 /// expert tiers divides (their hot sets first, the rest by the heat of their models, evenly where
 /// no model has heat). Under a cap (`capped`: the most the engines it marks may hold together,
 /// and the marks), the engines that share it get no more than that together: what they were given

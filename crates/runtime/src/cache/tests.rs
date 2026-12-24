@@ -1606,6 +1606,37 @@ fn where_all_k_and_v_lie_in_vram_a_conversation_is_its_checkpoint() {
 }
 
 #[test]
+fn an_idle_model_gives_its_conversations_back_when_the_machine_runs_short() {
+    // The clock of the weighing is the steps, which stand still in an idle model: another program
+    // that needed memory found four conversations locked until the next request.
+    let mut f = Following::with("idle", false, 16 * STATE);
+    f.cache.far = Some(FarPages { first: 3, page_bytes: PAGE });
+    let mut devices = Devices::default();
+    f.ram.book_checkpoints(2 * STATE).unwrap();
+    (0..4).for_each(|i| drop(f.turn(i, 15)));
+    f.tier(&[(1 << 30, 1e-12)], 0.0);
+    assert_eq!(f.weigh(0.0).conversations, 4);
+    f.trimmed(&mut devices);
+    assert_eq!((f.ram.context_cached(), f.ram.context_kept()), (60 * PAGE, 60 * PAGE));
+    assert!(!f.cache.weighing_is_due(f.steps));
+    // Two conversations' room is asked for: the ones worth least go, with no step in between. The
+    // first look sees how fast the others grew, which moves the headroom.
+    f.machine.has(f.machine.machine().headroom());
+    f.machine.has(f.machine.machine().headroom() - 30 * PAGE);
+    assert!(f.cache.weighing_is_due(f.steps));
+    assert_eq!(f.weigh(0.0).conversations, 2);
+    f.trimmed(&mut devices);
+    assert_eq!(f.ram.context_cached(), 30 * PAGE);
+    assert!(!f.cache.weighing_is_due(f.steps));
+    // It has nothing left at all: no conversation is precious.
+    f.machine.has(0);
+    assert!(f.cache.weighing_is_due(f.steps));
+    assert_eq!(f.weigh(0.0).conversations, 0);
+    f.trimmed(&mut devices);
+    assert_eq!(f.ram.context_cached(), 0);
+}
+
+#[test]
 fn a_conversation_on_the_drive_is_worth_the_time_to_read_it_back() {
     // With `--cache` a conversation comes back from the drive: it gives way to experts that a
     // conversation that is read again would outrank. One too short for the drive is read again.
@@ -1969,10 +2000,10 @@ fn a_trim_keeps_no_far_page_beyond_the_deepest_checkpoint_it_keeps() {
     assert_eq!(kept, newer, "the newer conversation's far pages");
     assert_eq!(f.ram.context_cached() - kept, 10 * PAGE, "every page leads to a checkpoint");
     // The tier of experts leaves the cache three places (the two of the history's and the newer
-    // conversation's) and seven pages: the cut takes pages from the end, the end's checkpoint
-    // with them, until the cache is within its allowance.
+    // conversation's) and seven pages beside the newer one's: the cut takes pages from the end, the
+    // end's checkpoint with them, until the cache is within its allowance.
     let room = f.ram.limit() - f.ram.used();
-    f.ram.want_experts(room - (3 * STATE + 7 * PAGE), 0);
+    f.ram.want_experts(room - (3 * STATE + 7 * PAGE + newer), 0);
     f.trimmed(&mut devices);
     assert_eq!(f.cache.index.checkpoint(history[9]), None, "the end went");
     assert!(f.cache.index.checkpoint(history[4]).is_some(), "the fifth page's stayed");

@@ -23,8 +23,8 @@
 //!   device part locks in chunks when a place is first used, so the memory
 //!   the cache holds is the memory it has used and not the whole budget
 //!   ([`PlaceChunks`]), and the pages that left the devices, a buffer per
-//!   device share of a page ([`PinnedRam::cache_buffer`]). A cache keeps one
-//!   place (for a model with recurrent state) whatever the machine has, and
+//!   device share of a page ([`PinnedRam::cache_buffer`]). A cache keeps a few
+//!   places (for a model with recurrent state) whatever the machine has, and
 //!   with a level on SSD a few pages as well: state passes through them on
 //!   its way to the drive and back. That is the cache's floor
 //!   ([`PinnedRam::want_cache`]), and neither the tier of experts nor the
@@ -119,11 +119,11 @@ struct Books {
     context: u64,
     context_target: u64,
     context_cached: u64,
-    /// Of `context_cached`, the pages of the conversations that spare more than the experts they
-    /// displace ([`PinnedRam::set_kept`]). They count like the K/V of running sequences: in neither
-    /// share of the elastic users.
-    context_kept: u64,
-    /// Those conversations.
+    /// `context_cached` at the machine's last look: what came since was the running sequences'
+    /// until then, and nobody has to give anything for it ([`Books::cache_allow`]).
+    cached_seen: u64,
+    /// The conversations that spare more than the experts they displace ([`PinnedRam::set_kept`]):
+    /// what they hold is the prompt cache's, and comes before the slots that spare less.
     kept: Kept,
     /// The prompt cache in RAM: checkpoints of recurrent state and pages.
     cache: u64,
@@ -143,9 +143,9 @@ struct Books {
     /// again, which forgets it. 0: none.
     experts_stuck: u64,
     /// The most the prompt cache can use: the conductor's budget. And the
-    /// part of it the cache keeps whatever the machine has: one checkpoint
-    /// place for a model with recurrent state, and a few pages when its level
-    /// on SSD moves state through RAM.
+    /// part of it the cache keeps whatever the machine has: a few checkpoint
+    /// places for a model with recurrent state ([`crate::floor_places`]), and
+    /// a few pages when its level on SSD moves state through RAM.
     cache_want: u64,
     place_floor: u64,
     pages_floor: u64,
@@ -218,7 +218,7 @@ impl Books {
             Bytes(self.required),
             Bytes(self.context),
             Bytes(self.context_cached),
-            Bytes(self.context_kept),
+            Bytes(self.kept_far()),
             Bytes(self.experts),
             Bytes(self.experts_floor()),
             Bytes(self.cache),
@@ -230,14 +230,14 @@ impl Books {
     /// cache holds is the prompt cache's.
     fn elastic_room(&self) -> u64 {
         let context = self.context.max(self.context_target);
-        let running = context.saturating_sub(self.context_cached - self.context_kept);
+        let running = context.saturating_sub(self.context_cached);
         self.limit.saturating_sub(self.required + running)
     }
 
     /// What the prompt cache holds: its own bookings and the K/V beyond
     /// VRAM of the pages only it holds.
     fn cache_usage(&self) -> u64 {
-        self.cache + self.context_cached - self.context_kept
+        self.cache + self.context_cached
     }
 
     /// What the tier of experts cannot give up now: the part it cannot work
@@ -246,8 +246,8 @@ impl Books {
         self.experts_floor.max(self.experts_stuck)
     }
 
-    /// The prompt cache's floor, never more than it can use: one checkpoint
-    /// place and the pages its level on SSD moves state through. The tier of
+    /// The prompt cache's floor, never more than it can use: its checkpoint
+    /// places and the pages its level on SSD moves state through. The tier of
     /// experts does not take it; the K and V of running sequences beyond VRAM
     /// do. The far K and V that only the prompt cache holds are no part of it:
     /// they rank below the tier of experts, as all of the prompt cache does (the
@@ -264,11 +264,34 @@ impl Books {
         self.kept.before.min(self.experts_want).max(self.experts_floor())
     }
 
-    /// What the conversations kept above the tier hold of the prompt cache's own bookings above
-    /// its floor, as far as the limit has room beside the slots that spare more.
+    /// The K and V beyond VRAM of the conversations kept above the tier.
+    fn kept_far(&self) -> u64 {
+        self.kept.far.min(self.context_cached)
+    }
+
+    /// What the conversations kept above the tier hold above the prompt cache's floor, as far as
+    /// the limit has room beside the slots that spare more.
     fn cache_kept(&self) -> u64 {
         let before = self.experts_before() + self.cache_floor();
-        self.kept.own.min(self.elastic_room().saturating_sub(before))
+        let kept = self.kept_far() + self.kept.own;
+        kept.min(self.elastic_room().saturating_sub(before))
+    }
+
+    /// What the machine lets the prompt cache hold above its floor: its share of the last look, and
+    /// what sequences left since to the conversations kept above the tier.
+    fn cache_allow(&self) -> u64 {
+        self.cache_allow.saturating_add(self.kept_grew())
+    }
+
+    /// Of what came since the last look, no more than the conversations kept above the tier hold:
+    /// the rest is on its way out.
+    fn kept_grew(&self) -> u64 {
+        self.cached_grew().min(self.kept_far())
+    }
+
+    /// The K and V that sequences left to the prompt cache since the machine's last look.
+    fn cached_grew(&self) -> u64 {
+        self.context_cached.saturating_sub(self.cached_seen)
     }
 
     /// What the tier of experts and the prompt cache may hold now, by rank:
@@ -282,7 +305,7 @@ impl Books {
         let most = room.saturating_sub(self.cache_kept());
         let experts = self.experts_floor().saturating_add(self.experts_allow).min(most);
         let tier = self.experts_want.min(most).max(self.experts);
-        (experts, cache_floor + self.cache_allow.min(room.saturating_sub(tier)))
+        (experts, cache_floor + self.cache_allow().min(room.saturating_sub(tier)))
     }
 
     /// What the tier of experts and the prompt cache can use above their
@@ -293,7 +316,8 @@ impl Books {
         let room = self.elastic_room().saturating_sub(floors);
         let kept = self.cache_kept();
         let experts = self.experts_want.saturating_sub(self.experts_floor()).min(room - kept);
-        let cache = self.cache_want.saturating_sub(self.cache_floor()).min(room - experts);
+        let can = self.cache_want.saturating_sub(self.cache_floor());
+        let cache = can.max(kept).min(room - experts);
         // Without a conversation above the tier all of it comes first.
         let before = match kept {
             0 => experts,
@@ -327,6 +351,10 @@ struct Hooks {
 pub(crate) struct Wants {
     /// Everything the engine has booked.
     pub locked: u64,
+    /// The K and V that only the prompt cache holds, and what of it came since the last look to
+    /// the conversations kept above the tier.
+    pub cached: u64,
+    pub kept_grew: u64,
     /// The tier of experts, above its floor.
     pub experts_held: u64,
     pub experts_want: Want,
@@ -402,6 +430,8 @@ impl Shared {
         Wants {
             shares: self.shares(),
             locked: books.used(),
+            cached: books.context_cached,
+            kept_grew: books.kept_grew(),
             experts_held: books.experts.saturating_sub(books.experts_floor()),
             experts_want,
             cache_held: books.cache_usage().saturating_sub(books.cache_floor()),
@@ -414,11 +444,13 @@ impl Shared {
     /// Sets what the tier of experts and the prompt cache may hold above
     /// their floors. `holds` is what the two hold at `now` and
     /// `over` how much of it is more than they may together: when a release that was
-    /// asked for at an earlier look is done, the time it took comes back.
+    /// asked for at an earlier look is done, the time it took comes back. `cached` is the K and V
+    /// of the prompt cache that the share counted.
     pub(crate) fn allow(
         &self,
         experts: u64,
         cache: u64,
+        cached: u64,
         now: std::time::Duration,
         holds: u64,
         over: u64,
@@ -426,6 +458,7 @@ impl Shared {
         let mut books = self.books();
         books.experts_allow = experts;
         books.cache_allow = cache;
+        books.cached_seen = cached;
         let mut took = None;
         if let Some((asked, level)) = books.asked
             && holds <= level
@@ -506,7 +539,7 @@ impl PinnedRam {
             context: 0,
             context_target: 0,
             context_cached: 0,
-            context_kept: 0,
+            cached_seen: 0,
             kept: Kept::default(),
             cache: 0,
             pages: 0,
@@ -615,21 +648,21 @@ impl PinnedRam {
     /// and give way first when memory is short (the conductor takes them
     /// off the devices, to the level on SSD or nowhere).
     pub fn set_context_cached(&self, bytes: u64) {
-        let mut books = self.books();
-        books.context_cached = bytes;
-        books.context_kept = books.context_kept.min(bytes);
+        self.books().context_cached = bytes;
     }
 
     /// Which conversations of the prompt cache rank above the tier of experts, as the cache weighed
-    /// them: what they hold is not the tier's to take, and what running sequences need they give
-    /// after all else.
+    /// them: the tier takes of what they hold only for the slots that spare more
+    /// ([`Kept::before`]), and what the machine or running sequences lack comes from the slots that
+    /// spare less first.
     pub fn set_kept(&self, kept: Kept) {
         let changed = {
             let mut books = self.books();
-            // The machine shares out what the cache holds of its own above the floor.
-            let shared = |kept: Kept| (kept.own > 0).then_some((kept.own, kept.before));
+            let shared = |kept: Kept| match kept.far + kept.own {
+                0 => None,
+                bytes => Some((bytes, kept.before)),
+            };
             let changed = shared(books.kept) != shared(kept);
-            books.context_kept = kept.far.min(books.context_cached);
             books.kept = kept;
             changed
         };
@@ -638,10 +671,24 @@ impl PinnedRam {
         }
     }
 
+    /// The K and V beyond VRAM of those conversations is `bytes` now: some of it went, or a
+    /// sequence took it back.
+    pub(crate) fn set_kept_far(&self, bytes: u64) {
+        self.books().kept.far = bytes;
+    }
+
+    /// Whether the machine or the running sequences leave less than the conversations kept above
+    /// the tier hold: they are to be weighed again.
+    pub(crate) fn kept_is_short(&self) -> bool {
+        let books = self.books();
+        let kept = books.kept_far() + books.kept.own;
+        kept > books.cache_kept().min(books.cache_allow())
+    }
+
     /// Bytes of the K/V beyond VRAM that only the prompt cache holds and that rank above the
     /// tier of experts ([`PinnedRam::set_kept`]).
     pub fn context_kept(&self) -> u64 {
-        self.books().context_kept
+        self.books().kept_far()
     }
 
     /// [`PinnedRam::set_kept`].
@@ -649,15 +696,16 @@ impl PinnedRam {
         self.books().kept
     }
 
-    /// The room the limit leaves the tier of experts and the prompt cache beside the prompt
-    /// cache's floor, with the conversations kept above the tier counted as theirs.
+    /// The room the limit and the machine leave the tier of experts and the prompt cache beside the
+    /// prompt cache's floor.
     pub(crate) fn room_to_weigh(&self) -> u64 {
         let books = self.books();
         let limit = books.elastic_room().saturating_sub(books.cache_floor());
         let machine = (books.experts_floor())
             .saturating_add(books.experts_allow)
-            .saturating_add(books.cache_allow);
-        limit.min(machine).saturating_add(books.context_kept)
+            .saturating_add(books.cache_allow)
+            .saturating_add(books.cached_grew());
+        limit.min(machine)
     }
 
     /// The bytes of the tier of experts whose slots spare more a step than `per_byte`, with what
@@ -760,8 +808,8 @@ impl PinnedRam {
     }
 
     /// Says what the prompt cache can use at most, the conductor's budget,
-    /// and what it keeps whatever the machine has, all in bytes: one
-    /// checkpoint `place` (for a model with recurrent state) and some `pages`
+    /// and what it keeps whatever the machine has, all in bytes: the first
+    /// checkpoint places (`place`, for a model with recurrent state) and some `pages`
     /// for a cache whose level on SSD moves state through them on its way to
     /// the drive and back. The floor is the cache's whatever the machine has,
     /// as the tier's floor is the tier's.
@@ -2361,6 +2409,67 @@ mod tests {
             assert!(ram.experts().abs_diff(4 * GIB) <= 2 * PIECE, "{}", ram.experts());
             assert!(ram.checkpoints().abs_diff(3 * GIB) <= 2 * PIECE, "{}", ram.checkpoints());
         }
+        assert!(engines.iter().map(PinnedRam::used).sum::<u64>() <= 16 * GIB);
+    }
+
+    /// Where the machine has less than the limit, a sequence that ends leaves its K and V to the
+    /// prompt cache: the tier of experts gives nothing for those that are kept, and takes nothing for
+    /// those that go, before they are gone.
+    #[test]
+    fn k_and_v_that_a_sequence_leaves_to_the_cache_move_no_expert() {
+        for kept in [2 * GIB, 0] {
+            let (sim, machine) = Sim::new(32 * GIB, 16 * GIB);
+            let ram = sim.engine(&machine, 64 * GIB, GIB);
+            tier(&ram, 40 * GIB);
+            ram.want_cache(GIB, 0, 0);
+            ram.set_context_target(2 * GIB);
+            sim.others.fetch_add(2 * GIB, Ordering::SeqCst);
+            sim.run(&machine, 200);
+            sim.others.fetch_sub(2 * GIB, Ordering::SeqCst);
+            ram.book_context(2 * GIB).unwrap();
+            sim.run(&machine, 1000);
+            let experts = ram.experts();
+            assert!(experts > 8 * GIB, "{experts}");
+            ram.set_kept(Kept { conversations: 1, far: kept, ..Kept::default() });
+            ram.set_context_cached(2 * GIB);
+            sim.run(&machine, 1000);
+            assert_eq!(ram.experts(), experts, "{kept} kept");
+            assert!(!ram.kept_is_short());
+        }
+    }
+
+    /// The K and V beyond VRAM that a model's conversations hold are its prompt cache's, kept above
+    /// its experts or not: another model that needs the room gets it, though the first one is idle.
+    /// They counted like those of running requests, and nothing took them.
+    #[test]
+    fn the_conversations_of_an_idle_engine_give_way_to_the_experts_of_another() {
+        let (sim, machine) = Sim::new(64 * GIB, 0);
+        let engines = [(); 2].map(|()| {
+            let ram = sim.engine(&machine, 64 * GIB, GIB);
+            ram.share_the_cap();
+            ram
+        });
+        machine.set_cap(Some(16 * GIB));
+        let [idle, other] = &engines;
+        tier(idle, 8 * GIB);
+        idle.want_cache(GIB, 0, 0);
+        idle.on_cache(|ram| {
+            while ram.context_cached() > ram.cache_allowance() {
+                ram.release_context(PIECE);
+                ram.set_context_cached(ram.context_cached() - PIECE);
+            }
+        });
+        sim.run(&machine, 1000);
+        idle.book_context(4 * GIB).unwrap();
+        idle.set_context_cached(4 * GIB);
+        idle.set_kept(Kept { conversations: 4, far: 4 * GIB, before: 2 * GIB, ..Kept::default() });
+        sim.run(&machine, 1000);
+        assert_eq!((idle.context_kept(), idle.experts()), (4 * GIB, 8 * GIB), "room for both");
+        assert!(!idle.kept_is_short());
+        tier(other, 40 * GIB);
+        sim.run(&machine, 5000);
+        assert_eq!((idle.context_cached(), idle.context_kept()), (0, 0));
+        assert_eq!((idle.experts(), other.experts()), (7 * GIB, 7 * GIB));
         assert!(engines.iter().map(PinnedRam::used).sum::<u64>() <= 16 * GIB);
     }
 

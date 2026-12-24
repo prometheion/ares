@@ -21,7 +21,8 @@
 //! `(spared x likely / bytes - steps of prompts x read) / steps away`, and a conversation is kept
 //! where what it adds to those kept before it fits beside those slots, the ones worth most first.
 //! All else of the prompt cache ranks below the tier. Steps are the clock: while nothing runs,
-//! nothing is missed.
+//! nothing is missed. But when the machine or the running sequences leave less room than the
+//! conversations hold ([`PinnedRam::kept_is_short`]), they are weighed again at once.
 //!
 //! Until 2026-12-24 there were two rules. The conversation that held most for its age ranked above
 //! the tier whatever it cost (#246, #332, #483); every other one ranked below, so that agents that took
@@ -91,7 +92,9 @@ impl Cache {
 
     /// Whether the conversations are to be weighed after `ran` steps.
     pub(crate) fn weighing_is_due(&self, ran: u64) -> bool {
-        self.books.is_some() && (self.weighed.due || ran >= self.weighed.at + EVERY)
+        self.books.as_ref().is_some_and(|books| {
+            self.weighed.due || ran >= self.weighed.at + EVERY || books.kept_is_short()
+        })
     }
 
     /// Whether the conversation that page `page` of the pool belongs to is kept above the tier.
@@ -104,6 +107,7 @@ impl Cache {
     pub(crate) fn weigh(&mut self, pool: &PagePool, steps: &Steps) {
         let Some(books) = self.books.clone() else { return };
         let behind = self.ssd.as_mut().is_none_or(|ssd| ssd.behind() || ssd.over_budget);
+        self.count_far(pool);
         let mut tails: HashMap<ChainHash, Vec<ChainHash>> = HashMap::new();
         for tail in self.index.cached_tails() {
             tails.entry(tail.prior).or_default().push(tail.hash);
@@ -154,13 +158,7 @@ impl Cache {
             ram.used_last(&taken);
         }
         self.count_far(pool);
-    }
-
-    /// What the books are told: the far pages are those of now ([`Cache::count_far`]).
-    pub(super) fn tell_kept(&self) {
-        if let Some(books) = &self.books {
-            books.set_kept(crate::ram::Kept { far: self.far_kept, ..self.weighed.kept });
-        }
+        books.set_kept(crate::ram::Kept { far: self.far_kept, ..self.weighed.kept });
     }
 
     /// Where the requests that wait and those that ended last go on from, and what each is worth.

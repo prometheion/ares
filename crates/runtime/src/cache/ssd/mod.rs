@@ -244,7 +244,7 @@ impl SsdConfig {
     /// The pages of page-locked RAM the prompt cache keeps whatever the
     /// machine has when it has a level on SSD, for a model that is
     /// `durable`: what state passes through on its way to the drive and
-    /// back. Beside them the cache keeps one checkpoint place.
+    /// back. Beside them the cache keeps its checkpoint places ([`crate::floor_places`]).
     pub fn floor_pages(durable: &Durable) -> u64 {
         RESERVE * durable.page_room()
     }
