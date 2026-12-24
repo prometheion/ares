@@ -1,4 +1,8 @@
-//! The CUDA backend: every method forwards to `ares-cuda`'s own of the same name.
+//! The CUDA backend: every method forwards to `ares-cuda`'s own of the same name. It drives
+//! AMD's cards too, through HIP (`docs/dev/architecture/hip.md`); where the choice of a path
+//! differs there, the method says so.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ares_core::GgmlType;
 use ares_cuda::Stream;
@@ -43,9 +47,37 @@ impl Gpu for Cuda {
     type MixerKernels = ares_cuda::Q4Kernels;
     type ExchangeKernels = ares_cuda::Q4Kernels;
 
+    /// On AMD's cards none: their steps are launched kernel by kernel. HIP has graphs too
+    /// ([`record_hip_graphs`]), but no card has shown that ours run right through them, and a
+    /// launch through HIP is a packet the host writes, which a graph saves little of.
     fn cuda_stream(stream: &ares_cuda::Stream) -> Option<&ares_cuda::Stream> {
-        Some(stream)
+        let amd = stream.device().info().gfx.is_some();
+        (!amd || HIP_GRAPHS.load(Ordering::Relaxed)).then_some(stream)
     }
+}
+
+static HIP_GRAPHS: AtomicBool = AtomicBool::new(false);
+static SPLIT_AT_EXPERTS: AtomicBool = AtomicBool::new(false);
+static HIP_WAITS: AtomicBool = AtomicBool::new(false);
+
+/// Has the steps on NVIDIA's cards split at the experts as those on AMD's are
+/// ([`crate::ExpertHandoff::Split`]), so that this path can be checked against the reference
+/// where there is no AMD card (`ARES_TEST_SPLIT_EXPERTS`).
+pub fn split_at_experts() {
+    SPLIT_AT_EXPERTS.store(true, Ordering::Relaxed);
+}
+
+/// Has the expert kernels on AMD's cards wait for a missing expert as those on NVIDIA's do
+/// ([`crate::ExpertHandoff::Device`]), so that a tester can see whether they get it, and what the
+/// split costs (`ARES_TEST_HIP_WAIT`).
+pub fn wait_on_hip() {
+    HIP_WAITS.store(true, Ordering::Relaxed);
+}
+
+/// Has the steps on AMD's cards recorded as HIP graphs where CUDA's are, so that a tester can
+/// compare the two (`ARES_TEST_HIP_GRAPHS`).
+pub fn record_hip_graphs() {
+    HIP_GRAPHS.store(true, Ordering::Relaxed);
 }
 
 impl crate::Device<Cuda> for ares_cuda::Device {
@@ -80,6 +112,26 @@ impl crate::Device<Cuda> for ares_cuda::Device {
 
     fn l2_cache_bytes(&self) -> u32 {
         self.info().l2_cache_bytes
+    }
+
+    fn backend_name(&self) -> &'static str {
+        if self.info().gfx.is_some() { "ROCm" } else { Cuda::NAME }
+    }
+
+    fn unified_memory(&self) -> bool {
+        self.info().is_integrated()
+    }
+
+    /// The step is split at the experts on AMD's cards: a kernel there must not wait for a word
+    /// in its VRAM that a copy of another stream writes while it runs. HIP promises such writes
+    /// to be seen only from the next launch on, and it may put the two streams into one hardware
+    /// queue, where the copy would wait for the kernel.
+    fn expert_handoff(&self) -> crate::ExpertHandoff {
+        match self.info().gfx {
+            Some(_) if !HIP_WAITS.load(Ordering::Relaxed) => crate::ExpertHandoff::Split,
+            None if SPLIT_AT_EXPERTS.load(Ordering::Relaxed) => crate::ExpertHandoff::Split,
+            _ => crate::ExpertHandoff::Device,
+        }
     }
 }
 

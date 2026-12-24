@@ -41,6 +41,11 @@ ares_table16_with(uint32_t q4, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t
 // aligned words and two funnel shifts; the third word is only read when the
 // bytes need it.
 static __device__ __forceinline__ uint2 ares_ld_stream_v2_any(const uint8_t* p) {
+#if ARES_HIP
+    using Words = uint32_t __attribute__((ext_vector_type(2), aligned(1)));
+    const Words v = *reinterpret_cast<const Words*>(p);
+    return make_uint2(v.x, v.y);
+#else
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
     const uint32_t* base = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
     const uint32_t shift = 8 * static_cast<uint32_t>(a & 3);
@@ -48,6 +53,7 @@ static __device__ __forceinline__ uint2 ares_ld_stream_v2_any(const uint8_t* p) 
     const uint32_t w1 = ares_ld_stream_u32(base + 1);
     const uint32_t w2 = shift ? ares_ld_stream_u32(base + 2) : 0;
     return make_uint2(__funnelshift_r(w0, w1, shift), __funnelshift_r(w1, w2, shift));
+#endif
 }
 
 // The four bits of `n` as four bytes of 0 or 1 (bit i in byte i): the sum of

@@ -74,6 +74,14 @@ fn convert(
     download(&out, bytes as usize)
 }
 
+/// The bytes of f16 activations with every zero positive. AMD's cards round a product to f16 in one
+/// instruction that adds a zero (`v_fma_mixlo_f16`), so a value that rounds to a negative zero in
+/// one pass comes out positive when it is encoded again.
+fn plain_zeros(mut bytes: Vec<u8>) -> Vec<u8> {
+    bytes.as_chunks_mut::<2>().0.iter_mut().filter(|b| **b == [0x00, 0x80]).for_each(|b| b[1] = 0);
+    bytes
+}
+
 /// The layer norm and the GELU write the form of `prepare_prefill_activations`:
 /// what they write, decoded and encoded again by it, is the same bytes; the
 /// values are the host's within the f16 rounding of the row; padding is zero.
@@ -122,7 +130,8 @@ fn norm_and_gelu_write_the_f16_form_of_the_tile_kernels() {
             stream.synchronize().unwrap();
             let ours = download(&out, bytes as usize);
             let decoded = decode_act(&ours, width, n_rows);
-            assert_eq!(convert(&kernels, &stream, &decoded, width, n_rows), ours, "group {group}");
+            let again = convert(&kernels, &stream, &decoded, width, n_rows);
+            assert_eq!(plain_zeros(again), plain_zeros(ours), "group {group}");
             // Against the host's norm in f64.
             for (r, (row, out)) in x.chunks(n).zip(decoded.chunks(n)).enumerate() {
                 let mean = row.iter().map(|v| f64::from(*v)).sum::<f64>() / n as f64;
@@ -166,7 +175,8 @@ fn norm_and_gelu_write_the_f16_form_of_the_tile_kernels() {
         stream.synchronize().unwrap();
         let ours = download(&out, bytes as usize);
         let decoded = decode_act(&ours, pad, n_rows);
-        assert_eq!(convert(&kernels, &stream, &decoded, pad, n_rows), ours, "GELU");
+        let again = convert(&kernels, &stream, &decoded, pad, n_rows);
+        assert_eq!(plain_zeros(again), plain_zeros(ours), "GELU");
         for (row, out) in y.chunks(n).zip(decoded.chunks(pad)) {
             assert!(out[n..].iter().all(|v| *v == 0.0), "padding");
             let gelu = |x: f64| {
@@ -667,7 +677,8 @@ fn glimmer_row_kernels_match_the_host() {
             stream.synchronize().unwrap();
             let ours = download(&out, bytes as usize);
             let decoded = decode_act(&ours, pad, n_rows);
-            assert_eq!(convert(&kernels, &stream, &decoded, pad, n_rows), ours, "GELU form");
+            let again = convert(&kernels, &stream, &decoded, pad, n_rows);
+            assert_eq!(plain_zeros(again), plain_zeros(ours), "GELU form");
             for (row, out) in y.chunks(n).zip(decoded.chunks(pad)) {
                 assert!(out[n..].iter().all(|v| *v == 0.0), "padding");
                 let expect: Vec<f64> = (0..n)

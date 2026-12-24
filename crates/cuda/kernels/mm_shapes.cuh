@@ -16,7 +16,13 @@
 #define ARES_MM_I8_LARGE(NAME, T) ARES_MM_KERNEL(NAME, 512, 1, ares_mm_i8, T, 128, 128, 4, 4, 64, int8_t)
 #define ARES_MM_I8_MEDIUM(NAME, T) ARES_MM_KERNEL(NAME, 128, 3, ares_mm_i8, T, 64, 64, 2, 2, 64, int8_t)
 #define ARES_MM_I8_SMALL(NAME, T) ARES_MM_KERNEL(NAME, 128, 3, ares_mm_i8, T, 64, 32, 2, 2, 64, int8_t)
+#if ARES_HIP
+// AMD: a block has 64 KB of shared memory, NVIDIA's large f16 tiles take 72 (AMD_F16_LARGE in
+// src/kernels.rs).
+#define ARES_MM_F16_LARGE(NAME, T) ARES_MM_KERNEL(NAME, 256, 1, ares_mm_f16, T, 64, 128, 2, 4, 64, __half)
+#else
 #define ARES_MM_F16_LARGE(NAME, T) ARES_MM_KERNEL(NAME, 512, 1, ares_mm_f16, T, 128, 128, 4, 4, 64, __half)
+#endif
 #define ARES_MM_F16_MEDIUM(NAME, T) ARES_MM_KERNEL(NAME, 128, 2, ares_mm_f16, T, 64, 64, 2, 2, 64, __half)
 #define ARES_MM_F16_SMALL(NAME, T) ARES_MM_KERNEL(NAME, 128, 3, ares_mm_f16, T, 64, 32, 2, 2, 64, __half)
 
@@ -24,6 +30,14 @@
 // values of K (see mm.cuh): ares_mm_h<|m|s>_<type>. The GeForce cards run it at twice
 // the rate of the f32 accumulation.
 #define ARES_MM_FLUSH 4
+#if ARES_HIP
+// AMD's matrix cores sum f16 products in f32 at full rate: the f16 kernels are these too
+// (Prefill::load_type), and none is built.
+#define ARES_MM_H_LARGE(NAME, T)
+#define ARES_MM_H_MEDIUM(NAME, T)
+#define ARES_MM_H_SMALL(NAME, T)
+#else
 #define ARES_MM_H_LARGE(NAME, T) ARES_MM_KERNEL(NAME, 512, 1, ares_mm_f16, T, 128, 128, 4, 4, 64, __half, ARES_MM_FLUSH)
 #define ARES_MM_H_MEDIUM(NAME, T) ARES_MM_KERNEL(NAME, 128, 2, ares_mm_f16, T, 64, 64, 2, 2, 64, __half, ARES_MM_FLUSH)
 #define ARES_MM_H_SMALL(NAME, T) ARES_MM_KERNEL(NAME, 128, 3, ares_mm_f16, T, 64, 32, 2, 2, 64, __half, ARES_MM_FLUSH)
+#endif

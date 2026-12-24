@@ -188,22 +188,38 @@ static __device__ __forceinline__ int slot_code(bool interleaved, int t) {
 // c + a.lo16 * b.byte0 + a.hi16 * b.byte1 (`lo`) or the same with bytes 2 and 3 of b (`hi`):
 // signed 16-bit values times unsigned bytes.
 static __device__ __forceinline__ int dp2a_lo(int a, uint32_t b, int c) {
+#if ARES_HIP
+    return ares_hip_dp2a_lo(a, b, c);
+#else
     int d;
     asm("dp2a.lo.s32.u32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
     return d;
+#endif
 }
 static __device__ __forceinline__ int dp2a_hi(int a, uint32_t b, int c) {
+#if ARES_HIP
+    return ares_hip_dp2a_hi(a, b, c);
+#else
     int d;
     asm("dp2a.hi.s32.u32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
     return d;
+#endif
 }
 
 // Asks for the 32-byte sectors of the `bytes` bytes at `p` ahead of their use.
 static __device__ __forceinline__ void prefetch_row(const uint8_t* p, int bytes) {
+#if ARES_HIP
+    (void)p, (void)bytes;
+#else
     for (int off = 0; off < bytes + 28; off += 32) {
         asm volatile("prefetch.global.L2 [%0];" ::"l"(p + min(off, bytes - 4)));
     }
+#endif
 }
+
+#if ARES_HIP
+#include "hip/attn_direct_reads.cuh"
+#endif
 
 // S = Q K^T for the cell of the lane: the dot products of the row at `kp` with the NV quantized
 // queries, per group one integer sum per vector (starting at the offset term), scaled by the
@@ -266,7 +282,7 @@ static __device__ __forceinline__ void direct_scores(
 
 // D: head size. NV: vectors the registers hold (the item has up to NV). W: warps of the block.
 template <int D, int NV, int W>
-static __device__ void attn_direct_body(
+static __device__ ARES_HIP_INLINE void attn_direct_body(
     const AttnItem* items, const uint32_t* ranges, const AttnRow* rows, const uint32_t* row_ids,
     const uint32_t* tables, const uint8_t* conv_pool, const uint8_t* far_pool, const int* far_map,
     const uint8_t* far_blocks, const float* q, const float* gate, float* out, float* st_acc,
@@ -280,7 +296,7 @@ static __device__ void attn_direct_body(
 
     const AttnItem it = items[blockIdx.x];
     const AttnGeo g = attn_geo(cfg);
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int tid = threadIdx.x, warp = ARES_WARP_UNIFORM(tid >> 5), lane = tid & 31;
     const int kf = g.kf, vf = g.vf;  // every item of this kernel is in converted entries
     const int G = g.G;
     const int nvec = (int)it.n_rows * G;
@@ -302,6 +318,41 @@ static __device__ void attn_direct_body(
     const size_t head_c = (size_t)it.kv_head * g.head_c;
 
     // ---- the queries: scaled, rotated, and quantized to 15 bits per group and vector
+#if ARES_HIP
+    // The same with both bytes of a code signed (hip/attn_direct_reads.cuh), and with the groups
+    // of a query in flight together.
+    uint32_t* Qw = reinterpret_cast<uint32_t*>(Qh);  // [GROUPS * 4][high, low][2 code words][8]
+    for (int v = warp; v < 8; v += W) {
+        float x[GROUPS];
+#pragma unroll
+        for (int gi = 0; gi < GROUPS; ++gi) x[gi] = 0.0f;
+        if (v < nvec) {
+            const size_t row = row_ids[it.row0 + v / G];
+            const size_t head = (size_t)(g.head0 + it.kv_head) * G + v % G;
+            const float* src = q + (row * g.kv_total * G + head) * D + lane;
+#pragma unroll
+            for (int gi = 0; gi < GROUPS; ++gi) x[gi] = src[gi * 32];
+        }
+#pragma unroll
+        for (int gi = 0; gi < GROUPS; ++gi) {
+            const float y = rotate32(x[gi], lane) * scale_log2;
+            Qf[(gi * 32 + lane) * 8 + v] = y;
+            const float amax = warp_max32(fabsf(y));
+            const float to_int = amax > 0.0f ? ATTN_Q_MAX / amax : 0.0f;
+            const float qi = fminf(fmaxf(rintf(y * to_int), -ATTN_Q_MAX), ATTN_Q_MAX);
+            const int code = (int)qi, high = (code + 128) >> 8, slot = code_slot(k_inter, lane & 7);
+            const int quarter = gi * 4 + (lane >> 3);
+            reinterpret_cast<int8_t*>(Qw + attn_query_word(quarter, 0, slot >> 2) + v)[slot & 3] = (int8_t)high;
+            reinterpret_cast<int8_t*>(Qw + attn_query_word(quarter, 1, slot >> 2) + v)[slot & 3] = (int8_t)(code - high * 256);
+            const float sum = ares_warp_sum(qi);  // exact: at most 32 * 32639
+            if (lane == 0) {
+                qscale[gi * 8 + v] = amax * (1.0f / ATTN_Q_MAX);
+                // the codes are in offset binary, except those of q8
+                qoff[gi * 8 + v] = kf == FMT_Q8 ? 0 : -(int)sum * (1 << (fmt_bits(kf) - 1));
+            }
+        }
+    }
+#else
     for (int v = warp; v < 8; v += W) {
         for (int gi = 0; gi < GROUPS; ++gi) {
             float x = 0.0f;
@@ -324,6 +375,7 @@ static __device__ void attn_direct_body(
             }
         }
     }
+#endif
     uint32_t lim[NV];
 #pragma unroll
     for (int v = 0; v < NV; ++v) {
@@ -345,7 +397,12 @@ static __device__ void attn_direct_body(
 
     // ---- state of the warp: running max (base 2, the same in every lane), the lane's part of
     // the sum, the accumulator of the lane's 8 values (by slot), the weights of the open V tile
+#if ARES_HIP
+    float m[NV], l[NV], wsum[NV];
+    AresTileC o[NV];
+#else
     float m[NV], l[NV], o[NV][8], wsum[NV];
+#endif
 #pragma unroll
     for (int v = 0; v < NV; ++v) {
         m[v] = -INFINITY;
@@ -361,7 +418,7 @@ static __device__ void attn_direct_body(
     const float v_offset = 8388608.0f + (float)(1 << (fmt_bits(vf) - 1));
     const int gbv = fmt_group_bytes(vf);
 
-    auto v_mean_flush = [&]() {
+    auto v_mean_flush = [&]() ARES_HIP_INLINE {
         if (v_open == CELL_NONE) return;
         const uint8_t* mp = conv_entry(conv_pool, far_pool, v_open, g.entry_c) + head_c + g.v_mean_off;
         float mean[8];
@@ -460,6 +517,9 @@ static __device__ void attn_direct_body(
 #pragma unroll
         for (int v = 0; v < NV; ++v) s[v] = 0.0f;
         if (valid) {
+#if ARES_HIP
+            attn_direct_scores<D, NV>(kf, kp, Qw, qscale, qoff, s);
+#else
             switch (kf) {
                 case FMT_Q8: direct_scores<FMT_Q8, D, NV>(kp, Qh, qscale, qoff, s); break;
                 case FMT_Q7: direct_scores<FMT_Q7, D, NV>(kp, Qh, qscale, qoff, s); break;
@@ -467,6 +527,7 @@ static __device__ void attn_direct_body(
                 case FMT_Q5: direct_scores<FMT_Q5, D, NV>(kp, Qh, qscale, qoff, s); break;
                 default: direct_scores<FMT_Q4, D, NV>(kp, Qh, qscale, qoff, s); break;
             }
+#endif
         }
 
         // ---- online softmax: the scores of the lane's cell, the maximum of the warp
@@ -488,6 +549,9 @@ static __device__ void attn_direct_body(
             l[v] = l[v] * alpha[v] + p[v];
         }
         // The running maximum rarely moves once it has settled: then nothing is rescaled.
+#if ARES_HIP
+        settled = ares_hip_uniform((int)settled) != 0;  // the maximum is the warp's
+#endif
         if (!settled) {
 #pragma unroll
             for (int v = 0; v < NV; ++v) {
@@ -502,6 +566,23 @@ static __device__ void attn_direct_body(
 
         // ---- O += P V: one cell per step (two for a head of 128), the lane's 8 codes of the
         // row, a contiguous read for the warp
+#if ARES_HIP
+        const int steps = (n_valid + CPI - 1) / CPI;
+        if (v_mean) {
+            // The weights are gathered by entry first: the unit's order does not matter to the sum.
+            for (int step = 0; step < steps; ++step) {
+                const int i = step * CPI + vc;
+                const uint32_t e = ents[i];
+                if (e != v_open) {
+                    v_mean_flush();
+                    v_open = e;
+                }
+#pragma unroll
+                for (int v = 0; v < NV; ++v) wsum[v] += Pt[i * 8 + v];
+            }
+        }
+        attn_direct_values<NV, CPI>(vf, vptr, Pt, steps, vc, vg, vq, o);
+#else
         const int steps = (n_valid + CPI - 1) / CPI;
         for (int step = 0; step < steps; ++step) {
             const int i = step * CPI + vc;
@@ -524,7 +605,11 @@ static __device__ void attn_direct_body(
                 // cells: 1531 -> 1395 us on the RTX 4070 (3476 -> 3549 on the RTX 3060, which
                 // is bound by its instructions there); for the smaller formats it only costs.
                 const uint8_t* ahead = reinterpret_cast<const uint8_t*>(vptr[min(i + 3 * CPI, 31)]);
+#if ARES_HIP
+                (void)ahead;
+#else
                 asm volatile("prefetch.global.L1 [%0];" ::"l"(ahead + vg * gbv + 2 + vq * 8));
+#endif
             }
             uint32_t cw[2];
             code_words_any(vf, vp, vg, vq, cw);
@@ -540,6 +625,7 @@ static __device__ void attn_direct_body(
                 for (int v = 0; v < NV; ++v) o[v][t] = fmaf(w[v], val, o[v][t]);
             }
         }
+#endif
     }
     if (v_mean) v_mean_flush();
 

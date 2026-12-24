@@ -26,7 +26,7 @@ pub use self::dialogue::{Ended, run};
 use crate::load::DeviceLoader;
 use crate::models::{AcquireError, LoadFailure, Loader, Models, SystemClock};
 use crate::options::ModelOptions;
-use crate::plan::{Backend, LoadOptions};
+use crate::plan::LoadOptions;
 use crate::preset::Presets;
 use crate::recommend::{Machine, Recommendation, recommend};
 
@@ -298,9 +298,9 @@ fn offer(named: &'static Named, machine: &Machine, options: &LoadOptions, dir: &
 
 /// The machine in lines: each device a load would use, the RAM, the models directory.
 fn machine_lines(machine: &Machine, dir: &Dir) -> Vec<String> {
-    let names = match machine.backend {
-        Backend::Cuda => ares_cuda::devices().unwrap_or_default(),
-        Backend::Vulkan => Vec::new(),
+    let names = match machine.backend.vendor() {
+        Some(vendor) => ares_cuda::devices_of(vendor).unwrap_or_default(),
+        None => Vec::new(),
     };
     let mut lines = Vec::new();
     for (at, device) in machine.devices.iter().enumerate() {

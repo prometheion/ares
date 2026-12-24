@@ -1,0 +1,269 @@
+# AMD's cards through HIP
+
+`ares-cuda` also drives AMD's cards, through the HIP runtime of ROCm 7 and newer (#514). **No AMD
+card has run it yet**: every kernel compiles for RDNA 2, 3, 3.5 and 4, and many have run in an
+emulator ([What has been checked](#what-has-been-checked)). The server runs it when `--backend hip`
+or `--devices ROCm0` asks for it; by itself it runs AMD's cards through [Vulkan](vulkan.md). Who has
+a card finds the steps in [Testing an AMD card through HIP](../hip-testing.md).
+
+## One crate, one driver table
+
+HIP is CUDA's driver API under other names. The engine uses about 70 driver functions, and they
+stand in one table (`crates/cuda/src/sys.rs`), filled from `libcuda` or from `libamdhip64`. All but
+eleven of HIP's take the same arguments with the same flags, structs and error codes, and stand in
+the table themselves. The eleven have adapters in `crates/cuda/src/hip.rs`, whose head says what
+differs: contexts, attributes, two copies, host registration and the update of a graph.
+
+A second crate behind the `ares-gpu` traits, as Vulkan's is, was the other way. Vulkan needs one: it
+has another memory model, other kernels and other launches. A HIP crate would repeat the planning
+of launches, the choice of kernels and the layout of their arguments, some 950 KB of Rust, only to
+call the same functions by other names, and every later change would have to be made twice.
+
+- **One vendor a process** (`choose_vendor`). Events, memory and peer access of the two do not mix.
+  Nobody chose: NVIDIA, or AMD where the build has kernels for it and there is no CUDA library.
+  Either driver can be asked for its devices without choosing (`devices_of`).
+- **A device's class** is its compute capability on NVIDIA and its target on AMD
+  (`DeviceInfo::gfx`, `gfx1201`). A card runs only what the build has machine code for.
+- **Several AMD cards** exchange through host memory (`peer_access` is false for them, whatever
+  HIP says). The kernels of the direct route wait for a word another card writes into their VRAM,
+  and HIP keeps VRAM coherent only from one launch to the next.
+- **The library** is loaded at run time, `libamdhip64.so.7` or the one `ARES_LIBHIP` names.
+
+## The server
+
+| Matter | On AMD's cards |
+| --- | --- |
+| Choice without `--backend` | `load/devices.rs`, `automatic_backend`: CUDA first, as before; else HIP where Linux knows a card whose target is in `TESTED_GFX`; else Vulkan. **`TESTED_GFX` is empty**: a generation enters it when a self-check passed and a real model ran on a card of it. The reason in the log says what `--backend hip` would try. HIP's library is loaded only for a card of the list, for `--backend hip`, for `--list-devices` and for the self-check, and never on a machine without an AMD GPU |
+| Names | `ROCm0`, as llama.cpp's build for HIP names them; the log's backend is HIP |
+| Integrated GPUs | left out beside a card, as on Vulkan (`Gfx::is_integrated`, by the target) |
+| Missing experts in a step | the step is split at each layer's experts, as on Vulkan (`ExpertHandoff::Split`): a kernel must not wait for a word in its VRAM that a copy of another stream writes, and HIP may put both streams into one hardware queue, where the copy would wait for the kernel |
+| A mixture on several cards | a range of layers each: `--split tensor` is refused, since a worker's kernels wait in a step for missing experts |
+| Steps of few rows | launched kernel by kernel, without graphs; `ARES_TEST_HIP_GRAPHS=1` records them for a dense model |
+| Checking the split at the experts without an AMD card | `ARES_TEST_SPLIT_EXPERTS=1` runs it on NVIDIA's |
+| Self-check | runs HIP's devices, tested or not, where there is no NVIDIA card this build runs, and counts `--vram` on them |
+
+**What a card holds** (`crates/cuda/src/amdgpu.rs`). NVML's place is taken by files of Linux's
+amdgpu driver: `mem_info_vram_used` of the card, and what each compute process allocated there by
+`/sys/class/kfd/kfd/proc/<pid>/vram_<gpu id>` (in a container, whose pids are others, the counters
+of the process's own open files). What no compute process holds is the desktop's and the kernel's,
+and counts as other programs' for the reserve. Free is the less of that and of `hipMemGetInfo`:
+HIP does not count what programs that draw hold, since the kernel would move it out for a compute
+process, and the files do not count what KFD keeps back for page tables.
+
+**The link** is read at the upper port of the card's own PCIe switch: the GPU's link to that switch
+always reports full speed, whatever the slot gives.
+
+**The planners' numbers.** HIP counts a pair of compute units as one multiprocessor (a work group
+processor, in which our blocks run): 32 on an RX 9070 XT, with 4 SIMDs and 128 KB of shared memory
+each, which is about what the plans mean by one. Its memory clock is not NVIDIA's: at one clock
+GDDR6 moves 16 bits a pin there and 2 bits by NVIDIA's count. Only the ratio of a load's devices
+is used, and only where their copy rate was not measured.
+
+**The first lines of a load** say whether the machine reaches all of a card's memory (resizable
+BAR) and at what rate the card copies inside it, by its own clock. That rate needs memory, a stream
+and timed events, so a sensible one (some hundred GB/s) says that these work.
+
+**RAM the card reads in place** must lie at the host's address for the card too: the kernels read K and
+V in RAM and the tier of experts as ranges of host addresses. CUDA maps registered memory so. HIP's
+runtime does where Linux's amdgpu driver has the SVM interface, which it uses by itself, and gives
+another address where it has not (`libhsakmt`, `fmm.c`). A load then ends with an error that says so
+(`ContextRegion::lock`, `lock_for_device`); it reads no wrong memory. A card has to show which it is.
+
+## One source for the kernels
+
+`crates/cuda/kernels` is compiled for both. In a HIP build `<cuda_fp16.h>` is
+`kernels/hip/cuda_fp16.h`, which brings `compat.cuh`: the names of CUDA that HIP lacks, and faster
+or right forms of some it has. Where a kernel writes PTX, the AMD form stands beside it under
+`ARES_HIP`; `ARES_GFX` is the generation (10: RDNA 2, 11: RDNA 3 and 3.5, 12: RDNA 4). A HIP build
+takes the paths made for Turing (`turing.cuh`): AMD's cards have no `cp.async`, TF32 or `mbarrier`
+either, and the same 64 KB of shared memory a block.
+
+| Family | AMD's form | Matrix cores |
+| --- | --- | --- |
+| Prompt weights (`prefill`, `prefill_more`) | `hip/products.cuh`, `mm_wave.cuh`, `mmr_wave.cuh`, `mmr_codes_wave.cuh` | yes |
+| Many-row experts (`expertrows*`) | `hip/expert_tiles.cuh`, `expert_rows.cuh` | yes |
+| Attention: decode, prompt | `hip/tiles.cuh`, `attn_tiles.cuh`, `attn_prompt_tiles.cuh` | yes |
+| Attention: up to 8 vectors | `hip/attn_direct_reads.cuh` | no need |
+| Chunked delta rule | `hip/delta_chunk_tiles.cuh` | yes |
+| Image tower's attention | `hip/tower_attention.cuh` | yes |
+| Decode weights, decode experts, router, mixers, indexer, sampler, DFlash, LoRA, the rest | the shared source | no need |
+
+- **Matrix cores** multiply 16 x 16 outputs by 16 values of K, whatever the type. A ported kernel
+  keeps its tiles and sums in the cores' own order and puts them right once, at the end.
+- **Without them.** Every such kernel also has a form in dot products: RDNA 2's only one. A build
+  with `ARES_HIP_PLAIN=1` takes it on every card and in every kernel, to hold the matrix cores
+  against. It is slow, some of its kernels spill registers, and it is no option of the server.
+- **The stand-ins** of `matrix.cuh`, from Caldera, put NVIDIA's fragments into the cores' order and
+  back around every product: right and slow, 40 to 56 moves between lanes a product. No kernel calls
+  them today. They let a new kernel in NVIDIA's form run on AMD until it is ported.
+
+### The weight products
+
+The kernels of [`kernels.md`](kernels.md) that multiply weights are ported: the tile kernels for
+prompts (`mm.cuh`) and those over the device layouts (`mmr.cuh`). What they share is in
+`kernels/hip/products.cuh`: 16 activation rows by 16 weight rows by 16 values of K.
+
+- **Three forms, one interface.** RDNA 4 and RDNA 3 have matrix cores with different orders; RDNA 2
+  has none and takes dot products (`v_dot2c_f32_f16`, `v_dot4c_i32_i8`) that read another lane's
+  operand through `dpp8`. The dot products compile for every card: a build with `ARES_HIP_PLAIN=1`
+  takes them everywhere, to check the matrix cores against. It is slow and no option of the server.
+- **Nothing is reordered.** A lane reads its row of a tile straight from shared memory, or its share
+  of a device layout from VRAM, and keeps the sums in the cards' order until it writes them. The
+  weights are the columns, so 16 lanes write 16 neighbouring outputs.
+- **f32 sums cost nothing** on the matrix cores, so there are no kernels with f16 sums: where the
+  engine names one, it gets the f32 kernel.
+- **Copies.** There is no copy beside the products as `cp.async` is. A step's activations and
+  weights are asked for a step ahead, held in registers and stored after the products.
+- **Shapes.** NVIDIA's, but for the large f16 tile: 64 weight rows by 128 activation rows, since a
+  block has 64 KB of shared memory.
+- **The device layout** has the same sections and bytes, but another lane finds other codes: lane `l`
+  weight row `l % 16`, half `l / 16` of each 16 values (`ares_quant::layout`, `Lanes::Rows`). A
+  rearranged matrix is therefore not one another backend can read. On RDNA 3 the halves of a wave
+  trade the weights they made.
+- **FP8 is not used.** RDNA 4 multiplies FP8 as fast as int8 (Radiance's authors measured it), but
+  no GGUF type is FP8, and the activations would have to be rounded to it. Its int8 cores take the
+  codes as they are.
+
+The decode kernels (`mmvq*.cuh`, `mmv_exact.cuh`) need no matrix cores: they are dot products of four
+bytes on every generation. They read words at any address, which RDNA allows.
+
+### Attention and the recurrent layers
+
+Attention and the chunked delta rule keep their tiles in the order of AMD's matrix cores
+(`kernels/hip/tiles.cuh`): a lane is one column of a result and holds 8 of its 16 rows, and those
+registers are the next product's operand as they lie.
+
+- **Decode and prompt attention** (`attn_kernel.cuh`, `hip/attn_prompt_tiles.cuh`): the vectors are the
+  lanes. `S^T = K Q^T` leaves a vector's scores in its own two lanes, so the softmax needs one
+  exchange, and its weights are the operand of `O^T = V^T P^T`. A tile of V is stored across when it
+  is decoded: written once, read by every warp of the block.
+- **The prompt kernels with integer scores** are the f16 kernel. AMD's cores take 16 values of K a
+  product whatever their type, so scores of 15-bit queries would be twice the products.
+- **The direct kernels** (`attn_direct.cuh`, up to 8 vectors, the usual decode step) use no matrix
+  cores. A query is `256 hi + lo` with both bytes signed, so four codes meet it in two `dot4`
+  instructions, with the same exact integer sums as NVIDIA's `dp2a`.
+- **Loads.** There is no `cp.async` and no prefetch, and a load in flight holds registers. Rows are
+  read several at a time: four rows of K and V into shared memory, four groups of a key, eight cells
+  of values.
+- **The chunked delta rule** (`hip/delta_chunk_tiles.cuh`, after Caldera): a lane is a value column of
+  the state. The two triangular products run in f32 in the lanes, and one block barrier a chunk
+  stands in place of the `mbarrier` ring. AMD's cards take the row walk by default, until one has
+  timed both (`DELTA_CHUNK_CLASSES`).
+- **Plain products.** A build with `ARES_HIP_PLAIN=1` computes every tile with dot products
+  (`v_dot2_f32_f16`) that read the rows of the operand from shared memory: RDNA 2's only path, and
+  the one to hold the matrix cores against. The direct kernels and the row walk are the same in both.
+
+Registers decide how clang must be written for: it does not promote an array that a loop indexes
+unless the loop is unrolled whole, it loads every operand of an unrolled loop first, and it takes
+`threadIdx.x >> 5` for a value that differs between lanes. `ARES_HIP_ORDER`, `ares_tile_fence`,
+`ARES_WARP_UNIFORM`, `ARES_HIP_INLINE` and `ARES_HIP_THREADS` (`hip/compat.cuh`, empty for nvcc) tell
+it otherwise. No attention kernel spills on RDNA 2, 3 or 4.
+
+### The experts
+
+- **Many rows** (`expertrows*.cu`) have AMD kernels of their own: `kernels/hip/expert_tiles.cuh` (the
+  products) and `kernels/hip/expert_rows.cuh` (gate and up, down). Plan, decoders, launches, buffers
+  and results are those of the NVIDIA kernels. A lane holds one row of the weights and eight values
+  of K, as RDNA 4's matrix cores take them, reads its column of the activations straight from shared
+  memory, and the sums are put in order once at the end. RDNA 3 fetches the other eight values from
+  the lane beside.
+- **Without matrix cores** the same tile is multiplied in f32: RDNA 2's only form.
+- **Shared memory** is less than on NVIDIA: two stages of 64 values instead of three or two of 128
+  (`rows_gate_up_shared`, `rows_down_shared`). A kernel must stay in what its launch asked for,
+  also where it throws the values away: RDNA 4 ends the process at a read behind it. So the lanes
+  without a column in the tile of 8 pairs read another lane's.
+- **An output that is no number** becomes the lowest one of a row's sum, as on NVIDIA
+  (`ares_er_fixed`); clang's own conversion makes 0 of a NaN, which would hide it.
+- **A missing expert** is not waited for inside a kernel. HIP runs all streams of a process on a
+  few hardware queues, and a kernel that spins holds its queue, in which the upload it waits for may
+  stand. The step is split at the layer instead, as on Vulkan (`ExpertHandoff::Split`). The kernels
+  can still wait, and `ARES_TEST_HIP_WAIT=1` has them do it, so that a tester can see whether that
+  works and what the split costs. On RDNA 4 the copy engine writes past the L2 cache, so they empty
+  the caches after a wait and read the host's sums past them.
+- **The mixers' read in one launch** is off on AMD: its second half spins until the first half's
+  blocks are done, and HIP promises no order between the blocks of a launch. `ARES_TEST_HIP_READ_ONE=1`
+  tries it.
+
+## How it is built
+
+`build.rs` compiles every module with ROCm's clang where it finds one; no other build needs ROCm, and
+one without it says in a warning that AMD's cards run through Vulkan. So does a build that finds a
+ROCm which cannot compile them (the compiler's package alone, or a version too old), with the
+compiler's first error. It fails only where `ARES_HIP_ARCHS` or `HIPCXX` asked for the kernels.
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `ROCM_PATH` | ROCm's directory | `/opt/rocm` |
+| `HIPCXX` | the compiler; an upstream clang with the AMDGPU target does too | ROCm's `clang++` |
+| `ARES_HIP_ARCHS` | the targets, or `none` | `gfx10-3-generic,gfx11-generic,gfx12-generic` |
+| `ARES_HIP_PLAIN` | `1`: no kernel uses the matrix cores | off |
+
+- **Size.** The bundles are compressed: 8 MB for the three generic targets, 43 MB without.
+- **A target of its own** (`gfx1201`) has the same kernels. For RDNA 3 it gives more registers a
+  wave: 20 kernels of the mixers spill a few in `gfx11-generic` and none in `gfx1100`.
+- **Two compilers.** ROCm's own clang 24 and an upstream clang 23 both build every module, but they
+  do not keep the same arrays in registers. After a change to a kernel look at the scratch memory of
+  both: `.private_segment_fixed_size` in `llvm-readelf --notes`. A choice between two registers of a
+  vector, and an array of HIP's `uint4`, are what went wrong so far.
+- **Release binaries** have no AMD kernels: the release workflow has no ROCm.
+
+## The host and the kernels agree
+
+The host's launches are tested on NVIDIA's cards, and HIP reads as many bytes of each argument as the
+kernel's machine code declares. So AMD's kernels must have NVIDIA's names and parameters.
+`crates/cuda/tests/hip_kernels.rs` reads both out of a build that has both compilers and compares
+every kernel of every module for every target. It opens no device. The kernels AMD does not have are
+named there: those with f16 sums, which the host replaces by those with f32 sums.
+
+What differs on the host for the same kernel is the size of the dynamic shared memory
+(`rows_gate_up_shared`, `rows_down_shared`, `attention_shared`, `delta_chunk_ring_bytes`) and the
+large f16 tile (`tile_shapes`).
+
+## What has been checked
+
+By 2026-12-24, without a card:
+
+| What | How |
+| --- | --- |
+| All 20 modules compile | clang 23.1.7 with the headers of ROCm 10.2 for gfx1201, 1200, 1100, 1150, 1030 and the three generic targets; a whole cargo build with ROCm's own clang 24 for the generic ones |
+| nvcc gets the source it had | every module, preprocessed for every default class and for the Turing test build, is the same text as on the branch this came from |
+| Kernel names and parameters | equal to NVIDIA's (`tests/hip_kernels.rs`) |
+| HIP's functions and numbers | every function of the table is in the real `libamdhip64.so.7`; every flag, attribute, error code and struct has in its header the value the crate uses |
+
+**In an emulator** (tinygrad's, of RDNA 3 and RDNA 4 machine code; it does not know RDNA 2), some
+against numpy, most through the crate's own GPU tests, whose host code ran on a stand-in for
+`libamdhip64` that hands every launch to the emulator:
+
+| Kernels | State |
+| --- | --- |
+| Attention, far blocks, the encoder | every pair of K and V formats, windows, range lists; matrix cores and dot products |
+| Layers, the delta rule in chunks and row by row | the crate's tests |
+| Many-row experts | every weight type in every tile; matrix cores and, on RDNA 4, without |
+| Router and decode experts, mixers, selection | the crate's tests, but for those in which the host acts while a kernel waits; the mixers on RDNA 4 only |
+| Sampler, DFlash, LoRA, tower | the crate's tests; the sampler bit for bit |
+| Weight products | `products.cuh` in all three forms, and of the kernels only Q8_0's: decode and the small tile |
+
+**Never run, not even there:** the weight kernels of the other types and of the larger tiles, every
+kernel over the device layout, whole models, and all of RDNA 2. What the emulator runs are the
+instructions; it has no caches, no waves that race, no clock. Nothing here says anything of speed.
+
+**Shared memory** is checked access by access against the bytes a launch asked for, in the tests of
+the table: all of them on RDNA 4 but for the mixers' read (the emulator does not follow its long
+branches), and on RDNA 3 the many-row experts, layers, far blocks, DFlash, LoRA and the tower. The
+weight kernels were only read for it.
+
+**The host side** ran against a library with HIP's functions that copies in RAM and runs no kernel:
+the choice of the backend, `--list-devices`, `--vram`, the self-check, and the pools of experts
+under the rule by which `hipMemSetAccess` of ROCm 7.0 to 7.2 refuses pieces of different sizes. A
+second such library knew the kernels of the AMD machine code and held every launch to them: that the
+kernel is there, how many arguments it takes, that each pointer lies in memory the engine has, the
+threads and the shared memory. On it the server ran whole requests, a load, a prompt of thousands of
+tokens, a reply, a second turn from the prompt cache, probabilities and the unload:
+
+| Model | Cards |
+| --- | --- |
+| a made-up dense `qwen35` | one; two, split by tensor and by layers |
+| Qwen4-35B-A3B IQ3_XXS with its MTP block and most experts on the drive | one; two, split by layers |
+
+217 kernels were launched, and every launch fitted. No launched kernel waits for another card. What
+the answers said means nothing, since nothing was computed.

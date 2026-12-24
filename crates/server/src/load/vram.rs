@@ -3,7 +3,8 @@
 //! need, and the line of the log that says what a plan may take there.
 //!
 //! The cap is the server's, for all loaded models together, and it counts
-//! everything the driver counts for the process on the device (NVML). It is
+//! everything the driver counts for the process on the device (NVML, or Linux's
+//! amdgpu driver on an AMD card). It is
 //! checked once when the server starts and set on every device a load opens
 //! (`ares_cuda::vram`), before anything is planned there. A device without a
 //! cap gets the reserve its state asks for at that moment
@@ -12,27 +13,35 @@
 use std::sync::Mutex;
 
 use ares_core::units::Bytes;
-use ares_cuda::Device;
 use ares_cuda::vram::{VramLimit, set_vram_limit};
+use ares_cuda::{Device, Vendor};
 
-use crate::plan::VramCap;
+use crate::plan::{LoadOptions, VramCap};
 
 /// The cap the server was started with.
 static CAP: Mutex<Option<VramCap>> = Mutex::new(None);
 
 /// Sets the server's cap (`None`: none), after checking it against the
 /// devices the driver reports and `used`, the devices the models may use
-/// (`None`: all). A cap needs NVML, which counts what the process holds on a
-/// device. `Err` says why the cap cannot be.
-pub fn set_vram_cap(cap: Option<VramCap>, used: Option<&[u32]>) -> Result<(), String> {
+/// (`None`: all). `vendor` says whose devices they are, and is asked only for a cap: for a server
+/// [`super::vendor_of`] its models' options, for a self-check the vendor it drives
+/// (`selfcheck::Options::vendor`). A cap needs a count of what the process holds
+/// on a device: NVML's, or the amdgpu driver's. `Err` says why the cap cannot be.
+pub fn set_vram_cap(
+    cap: Option<VramCap>,
+    used: Option<&[u32]>,
+    vendor: impl FnOnce() -> Vendor,
+) -> Result<(), String> {
     if let Some(cap) = &cap {
-        ares_cuda::nvml_available().map_err(|e| {
-            format!(
-                "--vram needs NVML (libnvidia-ml.so.1, which comes with the NVIDIA driver) to \
-                 count what the engine holds on a device: {e}"
-            )
+        let vendor = vendor();
+        ares_cuda::use_is_counted(vendor).map_err(|e| {
+            let counter = match vendor {
+                Vendor::Nvidia => "NVML (libnvidia-ml.so.1, which comes with the NVIDIA driver)",
+                Vendor::Amd => "Linux's amdgpu driver",
+            };
+            format!("--vram needs {counter} to count what the engine holds on a device: {e}")
         })?;
-        let devices = ares_cuda::devices().map_err(|e| format!("--vram: {e}"))?;
+        let devices = ares_cuda::devices_of(vendor).map_err(|e| format!("--vram: {e}"))?;
         // What a device has, the driver's own reserve included: the size the
         // card is sold with, which is what an operator names.
         let sizes: Vec<(u32, u64)> = devices
@@ -77,17 +86,14 @@ pub(crate) fn room_before(info: &ares_cuda::DeviceInfo) -> u64 {
     }
 }
 
-/// What a plan may take of each CUDA device a load with `options` would use, read now by NVML
+/// What a plan may take of each CUDA or HIP device a load with `options` would use, read now
 /// without opening a device ([`room_before`]): ordinals and bytes. `None` where it cannot be read:
 /// a load on Vulkan, or no NVML. A failed load with a drafter is set against what its devices held
 /// before it (`drafters::Blame`, #302).
-pub(crate) fn rooms(options: &crate::plan::LoadOptions) -> Option<Vec<(u32, u64)>> {
+pub(crate) fn rooms(options: &LoadOptions) -> Option<Vec<(u32, u64)>> {
     let (backend, _) = super::devices::backend_of(options).ok()?;
-    if backend != crate::plan::Backend::Cuda {
-        return None;
-    }
-    ares_cuda::nvml_available().ok()?;
-    let used = super::devices::usable_cuda(options).ok()?;
+    ares_cuda::use_is_counted(backend.vendor()?).ok()?;
+    let used = super::devices::usable_native(options, backend).ok()?;
     Some(used.iter().map(|info| (info.ordinal, room_before(info))).collect())
 }
 

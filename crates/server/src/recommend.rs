@@ -92,14 +92,13 @@ impl Machine {
     /// This machine, as a load with `options` would find it with nothing else of this server
     /// loaded. `dir` is where the models are.
     pub(crate) fn survey(options: &LoadOptions, dir: Option<&Path>) -> Self {
-        let named = std::env::var_os(ares_cuda::LIBRARY_ENV).is_some();
         let found = match options.backend.or(options.device_backend) {
             Some(backend) => Ok((backend, String::new())),
-            None => crate::load::default_backend(ares_cuda::devices(), named),
+            None => crate::load::automatic_backend(),
         };
         let (backend, devices) = match found {
-            Ok((Backend::Cuda, _)) => (Backend::Cuda, cuda(options)),
             Ok((Backend::Vulkan, _)) => (Backend::Vulkan, vulkan(options)),
+            Ok((backend, _)) => (backend, native(options, backend)),
             Err(why) => (Backend::Cuda, Err(refuse(why))),
         };
         let (devices, refused) = match devices {
@@ -126,11 +125,12 @@ impl Machine {
     }
 }
 
-/// The CUDA devices a load would use, by what the driver and NVML report of them; of several,
-/// the copy rate a load measures, for the shares of a split (`load::cuda_rates`).
-fn cuda(options: &LoadOptions) -> Result<Vec<DeviceFacts>, LoadError> {
-    let used = crate::load::usable_cuda(options)?;
-    let rates = crate::load::cuda_rates(&used);
+/// The devices of `backend` (CUDA or HIP) a load would use, by what the driver and NVML (or the
+/// amdgpu driver) report of them; of several, the copy rate a load measures, for the shares of a
+/// split (`load::native_rates`).
+fn native(options: &LoadOptions, backend: Backend) -> Result<Vec<DeviceFacts>, LoadError> {
+    let used = crate::load::usable_native(options, backend)?;
+    let rates = crate::load::native_rates(&used);
     let of = |(i, info): (usize, &ares_cuda::DeviceInfo)| DeviceFacts {
         ordinal: info.ordinal,
         room: crate::load::room_before(info).saturating_sub(CONTEXT),

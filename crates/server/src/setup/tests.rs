@@ -6,6 +6,7 @@ use ares_hub::table;
 
 use super::*;
 use crate::load::DeviceFacts;
+use crate::plan::Backend;
 use crate::recommend::DriveFacts;
 
 /// A scripted terminal: the lines to type, and all that was written.

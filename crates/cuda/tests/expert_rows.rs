@@ -966,6 +966,37 @@ fn a_rows_sum_is_the_same_bits_whatever_the_order_of_its_adds() {
     }
 }
 
+/// An output that is no number, or past what a row's sum holds, shows in the row: as the
+/// largest magnitude the sum has, which nothing right comes near, and not as a number that looks
+/// like one (the conversion of a NaN to an integer is 0 where the card does not saturate).
+#[test]
+fn an_output_that_is_no_number_shows_in_its_row() {
+    let Some(gpus) = gpus() else { return };
+    let layer = synthetic_layer(GgmlType::IQ2_S, 40, 4, 61);
+    let shape = &layer.shape;
+    let n = shape.n_embd as usize;
+    let mut rng = Rng(0x5eed);
+    let n_rows = 4u32;
+    let x = activations(&mut rng, n_rows, shape.n_embd);
+    let picks = picks(&Pattern::Random, shape, n_rows, &mut rng);
+    let wrong = [(3usize, f32::NAN), (70, f32::INFINITY), (131, f32::NEG_INFINITY), (200, 1e38)];
+    let mut sums = vec![0f32; 2 * n];
+    for (at, value) in wrong {
+        sums[n + at] = value;
+    }
+    for device in gpus {
+        let extra = Extra { before: 1, first: 1, sums: &sums };
+        let run = run_rounds(device, &layer, &x, &picks, n_rows, 16, &[&|_| true], Some(extra));
+        // The sums went to rows 1 and 2, the wrong values to row 2.
+        let row = &run.out[2 * n..3 * n];
+        let right = (0..n).filter(|i| wrong.iter().all(|(at, _)| at != i));
+        let largest = right.map(|i| row[i].abs()).fold(0f32, f32::max);
+        for (at, value) in wrong {
+            assert!(row[at].abs() > 1e6 * largest, "{value} became {}, {largest}", row[at]);
+        }
+    }
+}
+
 #[test]
 fn experts_on_real_tensors() {
     let Some(gpus) = gpus() else { return };

@@ -69,6 +69,7 @@ static __device__ __forceinline__ uint32_t ares_er_phys_of(uint32_t q, uint32_t 
     return ares_er_phys(q >> 2, q & 3u, par);
 }
 
+#if !ARES_HIP  // AMD's: hip/expert_rows.cuh, included by expertrows_down.cuh
 template <class T, int NB, int STAGES>
 static __device__ __forceinline__ void ares_er_gate_up(
     const uint64_t* __restrict__ expert_addr, uint32_t up_offset, uint8_t* plan_bytes, const __half* __restrict__ xh,
@@ -270,6 +271,7 @@ static __device__ __forceinline__ void ares_er_gate_up(
         ares_er_gate_up<T, NB, STAGES>(expert_addr, up_offset, plan, xh, xscale, hidden, hscale, n_embd, n_ff, \
                                        n_experts, n_pairs);                                                \
     }
+#endif  // !ARES_HIP
 
 // The gate and up kernels of a type by tile (8 NB pairs): the stages of activations in
 // shared memory. Three, and two for the largest tile, which would otherwise leave room for

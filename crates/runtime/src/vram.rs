@@ -7,7 +7,8 @@
 //! second engine. Device memory is not taken back from anyone by the driver,
 //! so a program that finds the card full fails to draw or to compute. One
 //! watch per process ([`VramWatch::system`]) looks at every device a loaded
-//! model uses, through NVML, which counts what this process holds and what is
+//! model uses, through NVML (on AMD's cards Linux's amdgpu driver,
+//! `ares_cuda::device_use`), which counts what this process holds and what is
 //! free without a context: every 50 ms, every 5 ms while memory is being given
 //! back.
 //!
@@ -251,11 +252,12 @@ impl VramWatch {
     }
 
     /// A loaded model uses the device of `info`: the watch looks at it until
-    /// [`VramWatch::release`] says no model uses it any more. Without NVML
-    /// the devices are not watched, and the log says so once.
+    /// [`VramWatch::release`] says no model uses it any more. Without a count of
+    /// who holds what there (NVML's, or the amdgpu driver's) the devices are not
+    /// watched, and the log says so once.
     pub fn hold(&self, info: &DeviceInfo) {
         let mut state = self.state();
-        if let Err(error) = ares_cuda::nvml_available() {
+        if let Err(error) = ares_cuda::use_is_counted(info.vendor()) {
             if !std::mem::replace(&mut state.blind, true) {
                 Self::say(
                     &state,

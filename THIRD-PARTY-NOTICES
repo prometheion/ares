@@ -228,6 +228,40 @@ Licensed under the Apache License, Version 2.0 (the same text as Ares's
 LICENSE). Copyright 2023-2024 SGLang Team. SGLang's repository holds no NOTICE
 file.
 
+Caldera
+-------
+https://github.com/yassinsolim/caldera (commit 9d1e9cf21c7b3c716f66caf1b6e82dc00feee79d)
+
+Used in: crates/cuda/kernels/hip/matrix.cuh (NVIDIA's ldmatrix, mma.sync and
+movmatrix for AMD's waves of 32 lanes, on the matrix cores of RDNA 3 and RDNA 4
+and in dot products on RDNA 2; include/basalt/gpu/hip_mma.cuh),
+crates/cuda/kernels/hip/tiles.cuh (tiles and accumulators kept in the order of
+the matrix cores; src/kernels/cuda/gdn_prompt.cu) and
+crates/cuda/kernels/hip/delta_chunk_tiles.cuh (the chunked delta rule; the same
+file). Caldera is Basalt (below) on HIP.
+
+MIT License
+
+Copyright (c) 2026 Jesús Gulfo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 Basalt
 ------
 https://github.com/jesdga95/basalt (commit d2a53006a478aa7a7ba381614dcca81b746db464)

@@ -57,6 +57,15 @@
 #define Q4_SEL_CHUNKED_FROM 32768u
 #define Q4_MAX_PIECES 64u
 
+// How the small functions of a selection hold what they use. clang turns the choice between two
+// captured values into one between their addresses in scratch memory, and loads it from there
+// with an instruction that waits for every memory; held by value they stay in registers.
+#if ARES_HIP
+#define ARES_Q4_BY =
+#else
+#define ARES_Q4_BY &
+#endif
+
 // The exclusive prefix sum of `v` over the threads of the block in thread
 // order; `*total` gets the sum over all threads. `warp_totals` is shared
 // memory with one word per warp.
@@ -364,18 +373,18 @@ static __device__ __forceinline__ void q4_select(const Q4AttnRow* attn_rows, con
     // range starts at a pick whose block does not follow the pick before (or follows the block
     // that gives only part of its cells, or lies in an entry of the other kind), and ends where
     // the next one does not go on from it.
-    auto kind_of = [&](uint32_t j) -> uint32_t {
+    auto kind_of = [ARES_Q4_BY](uint32_t j) -> uint32_t {
         return (tables == nullptr || (tables[r.table + j / g.bpe] >> 31) != 0) ? 0u : 1u;
     };
-    auto cells_of = [&](uint32_t j) -> uint32_t { return j == part ? rem : (j == nb ? tail : B); };
-    auto starts_at = [&](uint32_t i, uint32_t j, uint32_t kind) -> bool {
+    auto cells_of = [ARES_Q4_BY](uint32_t j) -> uint32_t { return j == part ? rem : (j == nb ? tail : B); };
+    auto starts_at = [ARES_Q4_BY](uint32_t i, uint32_t j, uint32_t kind) -> bool {
         if (i == 0) {
             return true;
         }
         const uint32_t before = picks[i - 1];
         return before + 1 != j || before == part || kind_of(before) != kind;
     };
-    auto ends_at = [&](uint32_t i, uint32_t j, uint32_t kind) -> bool {
+    auto ends_at = [ARES_Q4_BY](uint32_t i, uint32_t j, uint32_t kind) -> bool {
         if (i + 1 == m) {
             return true;
         }

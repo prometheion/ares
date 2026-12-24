@@ -140,7 +140,7 @@ impl Lineup {
                     let ordinal = device.strip_prefix(backend.device_prefix())?.parse().ok()?;
                     Some(Place::Own((backend, ordinal)))
                 };
-                (names, read(Backend::Cuda).or_else(|| read(Backend::Vulkan))?)
+                (names, [Backend::Cuda, Backend::Hip, Backend::Vulkan].into_iter().find_map(read)?)
             }
         };
         let kinds: &[Kind] = match names {

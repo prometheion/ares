@@ -61,10 +61,10 @@ use ares_gguf::Gguf;
 use ares_hub::Hub;
 use ares_runtime::{DropWatch, Runtime};
 
-pub use devices::list_devices;
 pub(crate) use devices::{
-    DeviceFacts, Held, bandwidth, cuda_rates, default_backend, usable_cuda, usable_vulkan,
+    DeviceFacts, Held, automatic_backend, bandwidth, native_rates, usable_native, usable_vulkan,
 };
+pub use devices::{list_devices, vendor_of};
 pub(crate) use drafters::LIMIT as DRAFTERS_LIMIT;
 pub(crate) use drafters::chosen_since as drafters_chosen;
 pub(crate) use drafters::downloading as drafters_downloading;
@@ -268,8 +268,9 @@ impl std::fmt::Debug for Loaded {
 }
 
 /// The devices of `held` the watch over the devices' memory holds while the model is served, and
-/// releases at its unload: the CUDA devices, since it reads NVML and counts them by their CUDA
-/// ordinal (a Vulkan device's index would hit a CUDA device's count).
+/// releases at its unload: the CUDA and HIP devices, since it reads NVML (or the amdgpu driver's
+/// files) and counts them by their driver's ordinal (a Vulkan device's index would hit another
+/// device's count).
 fn watched(held: &[Held]) -> impl Iterator<Item = &Held> {
     held.iter().filter(|h| h.device.cuda().is_some())
 }
@@ -877,7 +878,7 @@ fn load_qwen4exp(
 const ROOM_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A load beside loaded models is planned against what they hold (#120's first step): on every
-/// CUDA device the load may use (`--devices`, or all), the tiers of experts of the loaded
+/// CUDA or HIP device the load may use (`--devices`, or all), the tiers of experts of the loaded
 /// mixtures give up what they hold above their hot sets (`ares_runtime::expert_store`'s pool),
 /// between their steps, the coldest experts first, and the load plans against what the device
 /// then has free. The holds keep them from taking it back until they are dropped, at the end
@@ -889,9 +890,10 @@ fn make_room_beside(options: &LoadOptions) -> Vec<ares_runtime::vram::RoomHold> 
     if pool.models() == 0 || options.backend == Some(crate::plan::Backend::Vulkan) {
         return Vec::new();
     }
+    let vendor = ares_cuda::chosen_vendor().unwrap_or(ares_cuda::Vendor::Nvidia);
     let ordinals: Vec<u32> = match &options.devices {
         Some(devices) => devices.clone(),
-        None => ares_cuda::devices()
+        None => ares_cuda::devices_of(vendor)
             .map_or_else(|_| Vec::new(), |d| d.iter().map(|i| i.ordinal).collect()),
     };
     let watch = ares_runtime::vram::VramWatch::system();
@@ -906,10 +908,11 @@ fn make_room_beside(options: &LoadOptions) -> Vec<ares_runtime::vram::RoomHold> 
         let begun = Instant::now();
         let (hold, gave) = watch.make_room(ordinal, keep, ROOM_WAIT);
         tracing::info!(
-            "plan: the tiers of experts of the loaded models gave {} of CUDA{ordinal} for this \
+            "plan: the tiers of experts of the loaded models gave {} of {} for this \
              load in {:.1} s (they keep their hot sets, {}); the load is planned against what is \
              free then",
             Bytes(gave),
+            crate::plan::Backend::of_vendor(vendor).device_name(ordinal),
             begun.elapsed().as_secs_f64(),
             Bytes(keep),
         );

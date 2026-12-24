@@ -688,17 +688,30 @@ static __device__ __forceinline__ void ares_repack_codes(const uint8_t* src, uin
         const int bits = high ? P::HB : P::LB;
         const size_t u = high ? id - low_words : id;
         const int word = static_cast<int>(u % bits);
+#if ARES_HIP
+        const uint32_t lane = (u / bits) % 32;
+#else
         const uint32_t lane = (u / bits) % 32, g = lane / 4, t = lane % 4;
+#endif
         const size_t unit = u / bits / 32;
         const uint32_t step = unit % n_steps, tile = unit / n_steps;
         for (int kk = 0; kk < 4; kk++) {
             for (int i = 0; i < 4; i++) {
+#if ARES_HIP
+                // AMD: pair i of weight row lane % 16, half lane / 16 of the slab (hip/mmr_codes_wave.cuh).
+                const uint32_t row = tile * 16 + lane % 16;
+#else
                 const uint32_t row = tile * 16 + g + 8 * (i & 1);
+#endif
                 if (ares_plane_word(bits, kk, i) != word || row >= n_out) {
                     continue;
                 }
                 for (int e = 0; e < 2; e++) {
+#if ARES_HIP
+                    const uint32_t k = step * 64 + kk * 16 + 8 * (lane / 16) + 2 * i + e;
+#else
                     const uint32_t k = step * 64 + kk * 16 + 2 * t + 8 * (i >> 1) + e;
+#endif
                     const uint32_t code = P::code(at.blk(row, k / P::BLOCK_VALUES), k % P::BLOCK_VALUES);
                     const uint32_t field = high ? code >> P::LB : code & ((1u << P::LB) - 1);
                     out |= field << (ares_plane_shift(bits, kk, i) + 16 * e);
@@ -993,8 +1006,22 @@ struct AresFewCodes {
     }
 };
 
+#if ARES_HIP
+#include "hip/mmr_codes_wave.cuh"
+#endif
+
 // The layout of a type as the kernels of up to 32 rows read it (`Near`) and as the
 // grouped blocks of a wide product do (`Wide`), and its rearrangement kernel.
+#if ARES_HIP
+// One reader for every number of rows.
+#define ARES_MMR_CODES(TYPE, P)                                                                      \
+    using AresMmrWave_##TYPE = AresWaveCodes<P>;                                                     \
+    ARES_KERNEL ares_repack_##TYPE(const uint8_t* src, uint8_t* dst, uint32_t n_out, uint32_t n_in) { \
+        ares_repack_codes<P>(src, dst, n_out, n_in);                                                 \
+    }                                                                                                \
+    ARES_MMR_KERNELS(TYPE, AresMmrWave_##TYPE, AresMmrWave_##TYPE)                                   \
+    ARES_MMF_KERNELS(TYPE, AresMmrWave_##TYPE)
+#else
 #define ARES_MMR_CODES(TYPE, P)                                                                      \
     using AresMmrNear_##TYPE = AresMmrCodes<P, true, 1>;                                             \
     using AresMmrWide_##TYPE = AresMmrCodes<P, false, 2>;                                            \
@@ -1004,3 +1031,4 @@ struct AresFewCodes {
     }                                                                                                \
     ARES_MMR_KERNELS(TYPE, AresMmrNear_##TYPE, AresMmrWide_##TYPE)                                   \
     ARES_MMF_KERNELS(TYPE, AresMmrFew_##TYPE)
+#endif

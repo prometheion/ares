@@ -302,13 +302,15 @@ pub(super) struct Layouts {
 }
 
 impl Layouts {
-    pub(super) fn load(module: &Module, shared_limit: u32) -> Result<Self> {
+    /// The kernels of `module`. On an AMD card (`amd`) the shapes with f16 accumulation are those
+    /// with f32: its matrix cores run both at one rate, and there is one kernel.
+    pub(super) fn load(module: &Module, shared_limit: u32, amd: bool) -> Result<Self> {
         let types = layout_types()
             .map(|ty| {
                 let mut shapes = Vec::with_capacity(SHAPES.len());
                 for shape in SHAPES {
-                    let function =
-                        module.function(&format!("ares_mmr_{}_{ty}", shape.name))?;
+                    let name = if amd { shape.name.replace('h', "f") } else { shape.name.into() };
+                    let function = module.function(&format!("ares_mmr_{name}_{ty}"))?;
                     let bytes = shape.shared_bytes();
                     if bytes > shared_limit {
                         return Err(Error::Invalid {

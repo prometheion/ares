@@ -62,8 +62,13 @@ struct EngQ4K {
         // them for every activation row to save registers.
 #pragma unroll
         for (int i = 0; i < 4; i++) {
+#if ARES_HIP
+            ares_hip_keep(w.lo[i]);
+            ares_hip_keep(w.hi[i]);
+#else
             asm volatile("" : "+r"(w.lo[i]));
             asm volatile("" : "+r"(w.hi[i]));
+#endif
         }
 
         // The scales and minimums of sub-blocks 2j and 2j+1 (two bytes each).

@@ -7,11 +7,11 @@
 use crate::device::Device;
 use crate::error::{Result, invalid};
 use crate::memory::DevicePtr;
-use crate::module::{Args, Function, Module};
+use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::Stream;
 
 /// The module `build.rs` compiled from `kernels/dflash.cu`.
-static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dflash.fatbin"));
+static IMAGE: Image = image!("dflash");
 
 /// Threads of the kernels with one thread per value.
 const THREADS: u32 = 256;
@@ -186,7 +186,7 @@ fn blocks(values: u32) -> u32 {
 
 impl DflashKernels {
     pub fn load(device: &Device) -> Result<Self> {
-        let module = Module::load(device, IMAGE)?;
+        let module = Module::built(device, &IMAGE)?;
         let attend_part = module.function("ares_dflash_attend_part")?;
         // The queries of a block go to shared memory with a tile: past the 48 KiB of a launch.
         attend_part.allow_dynamic_shared(DFLASH_ATTEND_QUERIES * 128 * 4 + ATTEND_TILE_BYTES)?;

@@ -141,9 +141,13 @@ static __device__ __forceinline__ void ares_er_cp_wait() {
 #endif
 
 static __device__ __forceinline__ uint4 ares_er_lds128(const void* p) {
+#if ARES_HIP
+    return *reinterpret_cast<const uint4*>(p);
+#else
     uint4 v;
     asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(ares_er_smem_addr(p)));
     return v;
+#endif
 }
 
 // 16 x 8 outputs, 16 values of K: f16 inputs, f32 accumulation added to c.
@@ -170,21 +174,33 @@ static __device__ __forceinline__ void ares_er_mma0(float (&c)[4], uint32_t a0, 
 }
 
 static __device__ __forceinline__ uint32_t ares_er_h2_fma(uint32_t a, uint32_t b, uint32_t c) {
+#if ARES_HIP
+    return ares_hip_h2_fma(a, b, c);
+#else
     uint32_t d;
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
     return d;
+#endif
 }
 
 static __device__ __forceinline__ uint32_t ares_er_h2_mul(uint32_t a, uint32_t b) {
+#if ARES_HIP
+    return ares_hip_h2_mul(a, b);
+#else
     uint32_t d;
     asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
     return d;
+#endif
 }
 
 static __device__ __forceinline__ uint32_t ares_er_h2_sub(uint32_t a, uint32_t b) {
+#if ARES_HIP
+    return ares_hip_h2_sub(a, b);
+#else
     uint32_t d;
     asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
     return d;
+#endif
 }
 
 // Two f16 with the same value, from an f32.

@@ -26,6 +26,7 @@ use ares_cuda::{
     ActivationForm, Device, DeviceBuffer, DevicePtr, FEW_ROWS, FewPlan, Kernels, Precision, Stream,
     WeightLayout,
 };
+use ares_quant::layout::{Lanes, rearrange_for};
 use ares_quant::{f16_to_f32, f32_to_f16};
 use common::blocks::random_blocks;
 use common::{Rng, f32_bytes, gpus, read_f32};
@@ -258,9 +259,12 @@ fn the_rearrangement_is_the_reference_layout() {
                 Kernels::layout_bytes(ty, WeightLayout::Device, n_out as u32, n_in as u32),
                 Some(bytes as u64)
             );
-            let mut want = vec![0u8; bytes];
-            ares_quant::layout::rearrange(ty, n_out, n_in, &w, &mut want).unwrap();
             for (device, kernels) in loaded() {
+                // An AMD card's lanes find other values of a tile in the same places.
+                let lanes =
+                    if device.info().gfx.is_some() { Lanes::Rows } else { Lanes::Fragments };
+                let mut want = vec![0u8; bytes];
+                rearrange_for(lanes, ty, n_out, n_in, &w, &mut want).unwrap();
                 let stream = Stream::new(device, 0).unwrap();
                 let file = DeviceBuffer::new(device, w.len() as u64).unwrap();
                 file.write(0, &w).unwrap();

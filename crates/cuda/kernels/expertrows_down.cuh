@@ -56,8 +56,16 @@ static __device__ __forceinline__ int ares_er_sum_shift(float factor) {
     return ARES_ER_SUM_BITS - 2 * e;
 }
 
-// `v`, in the units of its row's sum already, rounded to the nearest unit.
+// `v`, in the units of its row's sum already, rounded to the nearest unit. What no sum holds
+// becomes the largest magnitude there is, and a NaN the lowest number, so that an output that
+// overflowed shows in the row.
 static __device__ __forceinline__ unsigned long long ares_er_fixed(float v) {
+#if ARES_HIP
+    // AMD's cards have no such conversion, and clang's own makes 0 of a NaN.
+    if (!(fabsf(v) < 0x1p63f)) {
+        return v > 0.0f ? 0x7FFFFFFFFFFFFFFFull : 0x8000000000000000ull;
+    }
+#endif
     return static_cast<unsigned long long>(__float2ll_rn(v));
 }
 
@@ -93,6 +101,9 @@ struct ErQ20 {
     }
 };
 
+#if ARES_HIP
+#include "hip/expert_rows.cuh"
+#else
 template <class D, int NB, int STAGES>
 static __device__ __forceinline__ void ares_er_down(
     const uint64_t* __restrict__ expert_addr, uint32_t down_offset, uint8_t* plan_bytes, const __half* __restrict__ hidden,
@@ -278,6 +289,7 @@ static __device__ __forceinline__ void ares_er_down(
         ares_er_down<D, NB, STAGES>(expert_addr, down_offset, plan, hidden, hscale, factors, sum, scratch, n_ff, \
                                     n_embd, n_experts, n_pairs, atomic);                                       \
     }
+#endif  // ARES_HIP
 
 // The down kernels of a type by tile, with 4 stages each.
 #define ARES_ER_DOWN_SIZES(PREFIX, D)                             \

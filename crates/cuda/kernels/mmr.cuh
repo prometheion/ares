@@ -95,9 +95,16 @@
 #include <type_traits>
 
 #include "mm_types.cuh"
+#if ARES_HIP
+#include "hip/mmr_wave.cuh"
+#endif
 
 static __device__ __forceinline__ void ares_ldmatrix_x2(uint32_t (&r)[2], const void* p) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x2(r[0], r[1], ares_smem_addr(p));
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"(ares_smem_addr(p)));
+#endif
 }
 
 // The dynamic shared memory of a block: three stages of J activation rows of 64 f16
@@ -149,6 +156,15 @@ static __device__ __forceinline__ void ares_mmr(
     static_assert(NT % 8 == 0, "a thread moves the same part of each of its rows");
     ares_check_smem(AresMmrShared<J>::BYTES);
 
+#if ARES_HIP
+    // AMD sums in f32 whatever FLUSH says: the matrix cores run both at one rate.
+    uint32_t wt, bt;
+    ares_mm_tile((n_out + I - 1) / I, (n_batch + J - 1) / J, group, wt, bt);
+    const size_t pitch = ares_act_f16_pitch(n_in);
+    ares_mmr_wave<T, WM, TA, NB>(
+        w, ax, y, n_in, n_out, n_batch, wt, bt, pitch,
+        reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(ax) + ares_act_ds_offset(static_cast<size_t>(n_batch) * pitch * 2)));
+#else
     const uint32_t tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const uint32_t g = lane >> 2, t = lane & 3;
     uint32_t wt, bt;
@@ -308,6 +324,7 @@ static __device__ __forceinline__ void ares_mmr(
             }
         }
     }
+#endif
 }
 
 // y[b][r] = sum over k of W[r][k] * x[b][k], for up to 8 * NB activation rows: what a
@@ -376,6 +393,13 @@ template <class T, int BW, int NB>
 static __device__ __forceinline__ void ares_mmr_few(
     const uint8_t* __restrict__ w, const __half* __restrict__ ax, float* __restrict__ y,
     uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t log2_warps) {
+#if ARES_HIP
+    const size_t pitch = ares_act_f16_pitch(n_in);
+    ares_mmr_few_wave<T, BW, NB, ARES_MMF_PARTS>(
+        w, ax, y, n_in, n_out, n_batch, log2_warps, pitch,
+        reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(ax) + ares_act_ds_offset(static_cast<size_t>(n_batch) * pitch * 2)),
+        ares_hip_lds(ares_dyn_smem) + ares_mmf_ring_bytes(BW, NB));
+#else
     const uint32_t warps = 1u << log2_warps;
     const uint32_t tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const uint32_t g = lane >> 2, t = lane & 3;
@@ -552,6 +576,7 @@ static __device__ __forceinline__ void ares_mmr_few(
             }
         }
     }
+#endif
 }
 
 // A few-row kernel: the layout `T`, BW warps per block, NB fragments of activations, at
@@ -584,8 +609,15 @@ static __device__ __forceinline__ void ares_mmr_few(
 // accumulation (h). `NEAR` is the layout as the kernels of up to 32 rows read it, `WIDE` as
 // the grouped blocks of a wide product do.
 #define ARES_MMR_FLUSH 4
+#if ARES_HIP
+// AMD: the f32 sums are free, so the two h kernels are the f ones (Layouts::load).
+#define ARES_MMR_KERNELS(TYPE, NEAR, WIDE)                                      \
+    ARES_MMR_KERNEL(ares_mmr_r32f_##TYPE, NEAR, 4, 2, 4, 0, 3)                  \
+    ARES_MMR_KERNEL(ares_mmr_r64f_##TYPE, WIDE, 4, 2, 8, 0, 2)
+#else
 #define ARES_MMR_KERNELS(TYPE, NEAR, WIDE)                                      \
     ARES_MMR_KERNEL(ares_mmr_r32f_##TYPE, NEAR, 4, 2, 4, 0, 3)                  \
     ARES_MMR_KERNEL(ares_mmr_r32h_##TYPE, NEAR, 4, 2, 4, ARES_MMR_FLUSH, 3)     \
     ARES_MMR_KERNEL(ares_mmr_r64f_##TYPE, WIDE, 4, 2, 8, 0, 2)                  \
     ARES_MMR_KERNEL(ares_mmr_r64h_##TYPE, WIDE, 4, 2, 8, ARES_MMR_FLUSH, 2)
+#endif

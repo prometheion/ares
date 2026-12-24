@@ -137,6 +137,7 @@ ARES_MMR_CODES(q8_0, AresCodesQ80)
 ARES_MMR_CODES(iq4_xs, AresCodesIQ4XS)
 ARES_MMR_CODES(iq4_nl, AresCodesIQ4NL)
 
+#if !ARES_HIP
 // The probe of Kernels::load: how fast the tensor cores run `mma` with f16
 // inputs and f32 accumulation against f16 accumulation. GeForce cards run the
 // first at half the rate of the second; cards without that cap (professional
@@ -193,3 +194,4 @@ ARES_KERNEL ares_probe_mma_f32(float* out, uint32_t iters) {
 ARES_KERNEL ares_probe_mma_f16(float* out, uint32_t iters) {
     ares_probe_mma<false>(out, iters);
 }
+#endif

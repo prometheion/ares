@@ -20,6 +20,14 @@
 // The most rows of activations one launch of a weight kernel handles.
 #define ARES_MAX_BATCH 8
 
+// Around a pointer into global memory that a kernel read from memory: AMD's compiler is told
+// what it is (hip/compat.cuh); nvcc's loads do not differ.
+#if ARES_HIP
+#define ARES_GLOBAL(...) ares_hip_global(__VA_ARGS__)
+#else
+#define ARES_GLOBAL(...) __VA_ARGS__
+#endif
+
 // The sum of `v` over the 32 lanes of a warp, returned to every lane.
 static __device__ __forceinline__ float ares_warp_sum(float v) {
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -57,7 +65,11 @@ static __device__ __forceinline__ int ares_dp4a(int a, int b, int c) {
 // and `__dp4a` has no CUDA C++ overload for the mix, so this is the PTX
 // instruction itself.
 static __device__ __forceinline__ int ares_dp4a_us(uint32_t a, int b, int c) {
+#if ARES_HIP
+    return ares_hip_dp4a_us(a, b, c);
+#else
     int d;
     asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
     return d;
+#endif
 }

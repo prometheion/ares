@@ -13,26 +13,27 @@ use crate::plan::{Backend, LoadOptions};
 pub(super) type Device = (Backend, u32);
 
 /// The device the drafter of a load with `options` may run on: a device of the load's backend
-/// that `--devices` leaves out, on a GPU the load does not use ([`free_among`]): on CUDA one of a
-/// class this build runs, on Vulkan a discrete GPU (an integrated one would draft slower than the
+/// that `--devices` leaves out, on a GPU the load does not use ([`free_among`]): on CUDA and
+/// HIP one of a class this build runs, on Vulkan a discrete GPU (an integrated one would draft slower than the
 /// model's card).
 pub(super) fn free_device(options: &LoadOptions) -> Option<Device> {
     options.devices.as_ref()?;
     let (backend, _) = crate::load::devices::backend_of(options).ok()?;
-    let candidates: Vec<Candidate> = match backend {
-        Backend::Cuda => ares_cuda::devices()
+    let candidates: Vec<Candidate> = match backend.vendor() {
+        Some(vendor) => ares_cuda::devices_of(vendor)
             .ok()?
             .iter()
             .map(|info| Candidate {
                 ordinal: info.ordinal,
-                room: info.check_class().is_ok().then(|| crate::load::vram::room_before(info)),
+                room: (info.check_class().is_ok() && !info.is_integrated())
+                    .then(|| crate::load::vram::room_before(info)),
                 uuid: info.uuid,
                 pci: None,
             })
             .collect(),
         // Vulkan says what a device has free only once it is open: its size stands for its room
         // here, and the measurement decides.
-        Backend::Vulkan => ares_vulkan::devices()
+        None => ares_vulkan::devices()
             .ok()?
             .iter()
             .map(|info| Candidate {

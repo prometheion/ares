@@ -16,7 +16,7 @@ use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use ares_server::load::DeviceLoader;
+use ares_server::load::{DeviceLoader, vendor_of};
 use ares_server::models::{AcquireError, Models, SystemClock};
 use ares_server::options;
 use ares_server::preset::Presets;
@@ -99,7 +99,9 @@ async fn serve() -> ExitCode {
         all.extend(preset.options.load.devices.as_ref()?);
         Some(all)
     });
-    if let Err(error) = ares_server::load::set_vram_cap(vram, used.as_deref()) {
+    let loads: Vec<_> = presets.models.iter().map(|preset| &preset.options.load).collect();
+    if let Err(error) = ares_server::load::set_vram_cap(vram, used.as_deref(), || vendor_of(&loads))
+    {
         eprintln!("error: {error}\nrun 'ares --help' for the options");
         return ExitCode::from(2);
     }
@@ -178,11 +180,45 @@ fn check_preset(options: cli::Options) -> ExitCode {
 /// - `ARES_TEST_VULKAN_STEP=<levers>` records the Vulkan steps as main did before #134 in the
 ///   levers named (`barriers`, `batches`, `independent`, `all`; `ares_vulkan::turn_off_step_levers`),
 ///   so that a tester can time each lever against main's behaviour with one build.
+/// - `ARES_TEST_HIP_GRAPHS=1` records the steps on AMD's cards as HIP graphs, as CUDA's are, where
+///   the server launches them kernel by kernel (`ares_gpu::record_hip_graphs`), so that a tester
+///   can compare the two.
+/// - `ARES_TEST_HIP_WAIT=1` has the expert kernels on AMD's cards wait for a missing expert inside
+///   the step, as on NVIDIA's (`ares_gpu::wait_on_hip`), where the server splits the step at the
+///   layer. The step may hang for minutes: HIP promises neither that a kernel sees what a copy
+///   writes while it runs, nor that the copy runs at all behind it.
+/// - `ARES_TEST_SPLIT_EXPERTS=1` splits the steps of a mixture on NVIDIA's cards at the experts, as
+///   those on AMD's are (`ares_gpu::split_at_experts`), so that this path is checked on a card
+///   there is.
 fn test_switches() -> Result<(), String> {
+    const HIP_GRAPHS: &str = "ARES_TEST_HIP_GRAPHS";
+    const HIP_WAIT: &str = "ARES_TEST_HIP_WAIT";
+    const SPLIT: &str = "ARES_TEST_SPLIT_EXPERTS";
     const SUBGROUP: &str = "ARES_TEST_VULKAN_SUBGROUP";
     const STEP: &str = "ARES_TEST_VULKAN_STEP";
     const PLAIN: &str = "ARES_TEST_VULKAN_PLAIN";
     const CHECK: &str = "ARES_TEST_VULKAN_CHECK_MATRICES";
+    if std::env::var_os(HIP_GRAPHS).is_some() {
+        ares_gpu::record_hip_graphs();
+        tracing::warn!(
+            "{HIP_GRAPHS}: the steps on AMD's cards are recorded as HIP graphs (a test switch, \
+             not for serving)"
+        );
+    }
+    if std::env::var_os(HIP_WAIT).is_some() {
+        ares_gpu::wait_on_hip();
+        tracing::warn!(
+            "{HIP_WAIT}: the expert kernels on AMD's cards wait for missing experts inside a step, \
+             which may hang (a test switch, not for serving)"
+        );
+    }
+    if std::env::var_os(SPLIT).is_some() {
+        ares_gpu::split_at_experts();
+        tracing::warn!(
+            "{SPLIT}: the steps of a mixture are split at its experts, as on AMD's cards (a test \
+             switch, not for serving)"
+        );
+    }
     if let Some(text) = std::env::var_os(SUBGROUP) {
         let text = text.to_string_lossy();
         let lanes: u32 =
@@ -223,7 +259,7 @@ fn test_switches() -> Result<(), String> {
 async fn self_check(check: cli::SelfCheck) -> ExitCode {
     let cli::SelfCheck { check, vram, mut log } = check;
     let used = check.devices.as_deref();
-    if let Err(error) = ares_server::load::set_vram_cap(vram, used) {
+    if let Err(error) = ares_server::load::set_vram_cap(vram, used, || check.vendor()) {
         eprintln!("error: {error}\nrun 'ares --help' for the options");
         return ExitCode::from(2);
     }
@@ -282,7 +318,10 @@ async fn run_setup(setup: cli::Setup) -> ExitCode {
     for (flag, value) in &options.given {
         let _ = ares_server::options::set(&mut devices, flag, value);
     }
-    if let Err(error) = ares_server::load::set_vram_cap(vram, devices.load.devices.as_deref()) {
+    let load = &devices.load;
+    if let Err(error) =
+        ares_server::load::set_vram_cap(vram, load.devices.as_deref(), || vendor_of(&[load]))
+    {
         eprintln!("error: {error}\nrun 'ares --help' for the options");
         return ExitCode::from(2);
     }

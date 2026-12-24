@@ -3,7 +3,7 @@
 //! the image tower. Facts the devices and Linux report; nothing is measured.
 
 use ares_core::units::Bytes;
-use ares_cuda::{Device, DeviceInfo, MemInfo, Wait};
+use ares_cuda::{AmdGpu, Device, DeviceInfo, MemInfo, Vendor, Wait};
 use ares_model::qwen3vl;
 
 use super::{LoadError, join, refuse};
@@ -15,6 +15,7 @@ use crate::plan::{AttentionShares, Backend, LoadOptions};
 /// capability, memory interface or caches (unknown there).
 #[derive(Clone, Debug)]
 pub(crate) enum Opened {
+    /// An NVIDIA device through CUDA or an AMD one through HIP ([`DeviceInfo::vendor`]).
     Cuda(Device),
     Vulkan(ares_vulkan::Device, Box<DeviceInfo>),
 }
@@ -34,16 +35,16 @@ impl Opened {
     /// The backend the device runs, for the log.
     pub(crate) fn backend(&self) -> &'static str {
         match self {
-            Opened::Cuda(_) => "CUDA",
-            Opened::Vulkan(..) => "Vulkan",
+            Opened::Cuda(device) => Backend::of_vendor(device.info().vendor()).name(),
+            Opened::Vulkan(..) => Backend::Vulkan.name(),
         }
     }
 
     /// Its name across backends, as `--devices` takes it and llama.cpp names devices: `CUDA0`,
-    /// `Vulkan1` ([`vulkan_name`]).
+    /// `ROCm0`, `Vulkan1` ([`vulkan_name`]).
     pub(crate) fn name(&self) -> String {
         match self {
-            Opened::Cuda(_) => Backend::Cuda.device_name(self.ordinal()),
+            Opened::Cuda(device) => native_name(device.info()),
             Opened::Vulkan(..) => vulkan_name(self.ordinal()),
         }
     }
@@ -85,16 +86,16 @@ impl Opened {
         }
     }
 
-    /// Whether the device is an NVIDIA GPU: every CUDA device, and a Vulkan device of that
-    /// vendor (PCI vendor id 0x10de).
+    /// Whether the device is an NVIDIA GPU: every device through CUDA, and a Vulkan device of
+    /// that vendor (PCI vendor id 0x10de).
     pub(crate) fn nvidia(&self) -> bool {
         match self {
-            Opened::Cuda(_) => true,
+            Opened::Cuda(device) => device.info().vendor() == Vendor::Nvidia,
             Opened::Vulkan(device, _) => device.info().vendor_id == 0x10de,
         }
     }
 
-    /// The CUDA device, for what runs on CUDA only; `None` on Vulkan.
+    /// The device of the CUDA crate, for what runs on CUDA and HIP only; `None` on Vulkan.
     pub(crate) fn cuda(&self) -> Option<&Device> {
         match self {
             Opened::Cuda(device) => Some(device),
@@ -103,9 +104,14 @@ impl Opened {
     }
 }
 
+/// The name of a device of CUDA or HIP across backends: `CUDA0`, `ROCm0`.
+fn native_name(info: &DeviceInfo) -> String {
+    Backend::of_vendor(info.vendor()).device_name(info.ordinal)
+}
+
 /// The devices of this machine as `ares --list-devices` prints them, one line each: the name
 /// `--devices` and `--draft-device` take (`CUDA0`, `Vulkan1`, as llama.cpp names devices), the
-/// backend, the GPU's name, its memory (and what is free where NVML says, on NVIDIA cards),
+/// backend, the GPU's name, its memory (and what is free where NVML or the amdgpu driver says),
 /// whether it has memory of its own or shares the system's (unified), and the displays it
 /// drives. A backend whose driver fails or reports nothing says so in its line.
 pub fn list_devices() -> String {
@@ -130,7 +136,7 @@ pub fn list_devices() -> String {
             join(displays.iter().map(|d| d.connector.as_str()), ", ")
         )
     };
-    match ares_cuda::devices() {
+    match ares_cuda::devices_of(Vendor::Nvidia) {
         Ok(known) if known.is_empty() => out.push_str("CUDA: the driver reports no device\n"),
         Ok(known) => {
             for info in &known {
@@ -153,13 +159,43 @@ pub fn list_devices() -> String {
         }
         Err(error) => out.push_str(&format!("CUDA: {error}\n")),
     }
+    // A machine without an AMD card is not told of HIP, whose library is not looked for there.
+    if !ares_cuda::amd_gpus().is_empty() {
+        match hip_devices() {
+            Ok(known) => {
+                for info in &known {
+                    let pci = Some((info.pci.domain, info.pci.bus, info.pci.device));
+                    let memory = if info.is_integrated() {
+                        "unified (the system's memory)"
+                    } else {
+                        "own memory"
+                    };
+                    let runs = match info.check_class() {
+                        Ok(()) => String::new(),
+                        Err(error) => format!(" (not run by this build: {error})"),
+                    };
+                    out.push_str(&format!(
+                        "{:<9} HIP     {}, {}: {}{}, {memory}{}{runs}\n",
+                        native_name(info),
+                        info.name,
+                        info.class_name(),
+                        Bytes(info.total_memory),
+                        free_of(pci),
+                        displays_of(pci),
+                    ));
+                }
+            }
+            Err(error) => out.push_str(&format!("HIP: {error}\n")),
+        }
+    }
     match ares_vulkan::devices() {
         Ok(known) if known.is_empty() => out.push_str("Vulkan: the loader reports no device\n"),
         Ok(known) => {
             let places = llama_places(&known);
             for (info, place) in known.iter().zip(&places) {
                 let pci = info.pci.map(|p| (p.domain, p.bus, p.device));
-                let nvidia = info.vendor_id == 0x10de;
+                // Whose memory NVML or the amdgpu driver counts.
+                let counted = matches!(info.vendor_id, 0x10de | 0x1002);
                 let memory = match info.device_type {
                     ares_vulkan::DeviceType::Integrated => "unified (the system's memory)",
                     _ => "own memory",
@@ -181,7 +217,7 @@ pub fn list_devices() -> String {
                     info.name,
                     info.device_type,
                     Bytes(info.total_memory),
-                    if nvidia { free_of(pci) } else { String::new() },
+                    if counted { free_of(pci) } else { String::new() },
                     displays_of(pci),
                 ));
             }
@@ -541,14 +577,51 @@ pub(crate) fn backend(options: &LoadOptions) -> Result<Backend, LoadError> {
     // Only a choice of the default asks the driver (which `default_backend` loaded already); a
     // named backend never loads it here.
     let named = options.backend.is_some() || options.device_backend.is_some();
-    let too_old =
-        || matches!(ares_cuda::driver_version(), Err(ares_cuda::Error::DriverTooOld { .. }));
+    let too_old = || {
+        let version = ares_cuda::driver_version(Vendor::Nvidia);
+        matches!(version, Err(ares_cuda::Error::DriverTooOld { .. }))
+    };
     if warns_of_the_driver(backend, named, ares_cuda::BUILT_CLASSES, too_old) {
-        tracing::warn!("backend: {}, {why}", backend_name(backend));
+        tracing::warn!("backend: {}, {why}", backend.name());
     } else {
-        tracing::info!("backend: {}, {why}", backend_name(backend));
+        tracing::info!("backend: {}, {why}", backend.name());
     }
     Ok(backend)
+}
+
+/// Has the process drive the devices of `backend`: one process drives NVIDIA's cards through CUDA
+/// or AMD's through HIP, not both ([`ares_cuda::choose_vendor`]), beside any through Vulkan.
+fn drive(backend: Backend) -> Result<(), LoadError> {
+    let Some(vendor) = backend.vendor() else { return Ok(()) };
+    if ares_cuda::choose_vendor(vendor) {
+        return Ok(());
+    }
+    let other = ares_cuda::chosen_vendor().map_or("the other", |v| Backend::of_vendor(v).name());
+    Err(refuse(format!(
+        "this server already runs devices through {other}, and one process runs either CUDA's or \
+         HIP's: name --backend vulkan for this model, or serve it from a server of its own"
+    )))
+}
+
+/// The devices HIP reports, of a build with kernels for AMD's cards; without them the reason,
+/// and HIP is not loaded.
+fn hip_devices() -> Result<Vec<DeviceInfo>, LoadError> {
+    if ares_cuda::BUILT_GFX.is_empty() {
+        return Err(refuse(NO_HIP_KERNELS));
+    }
+    Ok(ares_cuda::devices_of(Vendor::Amd)?)
+}
+
+/// The devices the driver of `backend` (CUDA or HIP) reports.
+fn native_devices(backend: Backend) -> Result<Vec<DeviceInfo>, LoadError> {
+    let known = match backend {
+        Backend::Hip => hip_devices()?,
+        _ => ares_cuda::devices_of(Vendor::Nvidia)?,
+    };
+    if known.is_empty() {
+        return Err(refuse(format!("the driver reports no {} device", backend.name())));
+    }
+    Ok(known)
 }
 
 /// Whether the choice of `backend` is a warning: a CUDA driver too old for this build runs the
@@ -566,6 +639,10 @@ fn warns_of_the_driver(
 
 /// Why the default choice is Vulkan in a build without CUDA kernels.
 const NO_KERNELS: &str = "this build has no CUDA kernels (built without the CUDA toolkit)";
+
+/// Why a build runs no AMD card through HIP.
+const NO_HIP_KERNELS: &str = "this build has no kernels for AMD's cards (built without ROCm's \
+                              compiler); they run through Vulkan (--backend vulkan)";
 
 /// Why a CUDA driver older than the build needs ([`ares_cuda::Error::DriverTooOld`]) sends the
 /// load to Vulkan, for a build with code for `classes`. The old driver is not asked for its
@@ -591,7 +668,7 @@ pub(crate) fn backend_of(options: &LoadOptions) -> Result<(Backend, String), Loa
                 "--devices names {} devices and --backend {}: a model's devices run on one \
                  backend",
                 named.device_prefix(),
-                backend_name(asked).to_lowercase()
+                asked.option()
             )));
         }
         (Some(backend), _) => return Ok((backend, "as --backend names".to_owned())),
@@ -603,16 +680,77 @@ pub(crate) fn backend_of(options: &LoadOptions) -> Result<(Backend, String), Loa
         }
         (None, None) => {}
     }
-    let library_named = std::env::var_os(ares_cuda::LIBRARY_ENV).is_some();
-    let (backend, why) = default_backend(ares_cuda::devices(), library_named).map_err(refuse)?;
+    let (backend, why) = automatic_backend().map_err(refuse)?;
     Ok((backend, format!("since {why}")))
 }
 
-fn backend_name(backend: Backend) -> &'static str {
-    match backend {
-        Backend::Cuda => "CUDA",
-        Backend::Vulkan => "Vulkan",
+/// The backend of a load the operator named none for, and why: CUDA or Vulkan by the CUDA driver
+/// ([`default_backend`]), and in place of Vulkan HIP where there is an AMD card it was tested on
+/// ([`with_amd_cards`]). HIP is loaded only for such a card.
+pub(crate) fn automatic_backend() -> Result<(Backend, String), String> {
+    let library_named = std::env::var_os(ares_cuda::LIBRARY_ENV).is_some();
+    let (backend, why) = default_backend(ares_cuda::devices_of(Vendor::Nvidia), library_named)?;
+    if backend != Backend::Vulkan || ares_cuda::BUILT_GFX.is_empty() {
+        return Ok((backend, why));
     }
+    let hip = || ares_cuda::devices_of(Vendor::Amd);
+    let kernels = (ares_cuda::BUILT_GFX, ares_cuda::TESTED_GFX);
+    Ok(with_amd_cards(why, &ares_cuda::amd_gpus(), kernels, hip))
+}
+
+/// The backend of a machine whose choice by the CUDA driver is Vulkan, for the reason `why`, with
+/// the AMD GPUs `cards` that Linux knows, in a build with kernels for the targets `built`, of
+/// which `tested` have run on a card ([`ares_cuda::TESTED_GFX`]). HIP where one of the cards (not
+/// an integrated GPU) is of a tested target and `hip` reports it; else Vulkan, and the reason
+/// says what HIP could run when it is named.
+fn with_amd_cards(
+    why: String,
+    cards: &[AmdGpu],
+    (built, tested): (&[&str], &[&str]),
+    hip: impl FnOnce() -> ares_cuda::Result<Vec<DeviceInfo>>,
+) -> (Backend, String) {
+    let named = |targets: &[&str]| -> Option<String> {
+        let mut names: Vec<String> = Vec::new();
+        for card in cards.iter().filter(|c| !c.gfx.is_integrated() && c.gfx.runs(built)) {
+            let name = card.gfx.class_name();
+            if card.gfx.runs(targets) && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        (!names.is_empty()).then(|| join(names, ", "))
+    };
+    let Some(runs) = named(tested) else {
+        let untried = named(built).map_or(String::new(), |cards| {
+            format!(
+                "; --backend hip tries the kernels this build has for {cards}, which no card of \
+                 its kind has shown to be right yet"
+            )
+        });
+        return (Backend::Vulkan, why + &untried);
+    };
+    let of_a_card = |info: &DeviceInfo| {
+        !info.is_integrated() && info.gfx.is_some_and(|g| g.runs(built) && g.runs(tested))
+    };
+    match hip() {
+        Ok(known) if known.iter().any(of_a_card) => {
+            (Backend::Hip, format!("{why}, and there is an AMD card this build runs: {runs}"))
+        }
+        Ok(_) => (Backend::Vulkan, format!("{why}; HIP does not report {runs}")),
+        Err(error) => {
+            (Backend::Vulkan, format!("{why}; {runs} would run through HIP, but {error}"))
+        }
+    }
+}
+
+/// Whose devices the models with the options `loads` use through CUDA or HIP, for what is asked
+/// of a driver before a load (`--vram`): AMD's where one names them or the automatic choice is
+/// HIP, else NVIDIA's.
+pub fn vendor_of(loads: &[&LoadOptions]) -> Vendor {
+    let named = |load: &&LoadOptions| load.backend.or(load.device_backend);
+    let hip = loads.iter().any(|load| named(load) == Some(Backend::Hip))
+        || loads.iter().any(|load| named(load).is_none())
+            && matches!(automatic_backend(), Ok((Backend::Hip, _)));
+    if hip { Vendor::Amd } else { Vendor::Nvidia }
 }
 
 /// The backend of a load the operator named none for, from what the CUDA driver reported, and
@@ -659,7 +797,7 @@ pub(crate) fn default_backend(
             };
             Ok((Backend::Vulkan, why))
         }
-        Err(error @ ares_cuda::Error::LibraryNotFound(_)) if !library_named => {
+        Err(error @ ares_cuda::Error::LibraryNotFound(..)) if !library_named => {
             Ok((Backend::Vulkan, format!("there is no CUDA driver ({error})")))
         }
         Err(error @ ares_cuda::Error::DriverTooOld { .. }) => {
@@ -693,7 +831,7 @@ pub(crate) fn hold_devices_on(
     backend: Backend,
 ) -> Result<(Vec<u32>, Vec<Held>), LoadError> {
     let (mut ordinals, mut held) = match backend {
-        Backend::Cuda => hold_cuda_devices(options)?,
+        Backend::Cuda | Backend::Hip => hold_native_devices(options, backend)?,
         Backend::Vulkan => hold_vulkan_devices(options)?,
     };
     order_by_role(fixed_order(options), &mut ordinals, &mut held);
@@ -782,7 +920,7 @@ fn order_by_role(fixed: Option<&str>, ordinals: &mut [u32], held: &mut [Held]) {
     for (h, rate) in held.iter_mut().zip(&rates) {
         h.rate = *rate;
         if let (Some(rate), Opened::Cuda(device)) = (rate, &h.device) {
-            remember_cuda_rate(device.info().ordinal, *rate);
+            remember_native_rate(device.info().ordinal, *rate);
         }
     }
     tracing::info!(
@@ -799,12 +937,13 @@ fn order_by_role(fixed: Option<&str>, ordinals: &mut [u32], held: &mut [Held]) {
     );
 }
 
-/// The copy rates of CUDA devices measured in this process, by ordinal: a load measures them
-/// ([`order_by_role`]), and the estimate before a load ([`cuda_rates`]) takes them from here.
-static CUDA_RATES: std::sync::Mutex<Vec<(u32, f64)>> = std::sync::Mutex::new(Vec::new());
+/// The copy rates of the CUDA or HIP devices measured in this process, by ordinal (a process has
+/// the devices of one of the two): a load measures them ([`order_by_role`]), and the estimate
+/// before a load ([`native_rates`]) takes them from here.
+static NATIVE_RATES: std::sync::Mutex<Vec<(u32, f64)>> = std::sync::Mutex::new(Vec::new());
 
-fn remember_cuda_rate(ordinal: u32, rate: f64) {
-    let mut rates = CUDA_RATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+fn remember_native_rate(ordinal: u32, rate: f64) {
+    let mut rates = NATIVE_RATES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     rates.retain(|(o, _)| *o != ordinal);
     rates.push((ordinal, rate));
 }
@@ -813,13 +952,13 @@ fn remember_cuda_rate(ordinal: u32, rate: f64) {
 /// several devices measures them ([`copy_rate`]): from an earlier load of this process, or
 /// measured now on a device opened for it; `None` for fewer than two devices or where one is
 /// not measured (the estimate then goes by the bandwidth the devices report, [`bandwidth`]).
-pub(crate) fn cuda_rates(used: &[DeviceInfo]) -> Option<Vec<f64>> {
-    if used.len() < 2 {
+pub(crate) fn native_rates(used: &[DeviceInfo]) -> Option<Vec<f64>> {
+    if used.len() < 2 || !ares_cuda::choose_vendor(used[0].vendor()) {
         return None;
     }
     used.iter()
         .map(|info| {
-            let known = CUDA_RATES
+            let known = NATIVE_RATES
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
@@ -828,7 +967,7 @@ pub(crate) fn cuda_rates(used: &[DeviceInfo]) -> Option<Vec<f64>> {
             known.or_else(|| {
                 let device = Device::open(info.ordinal, Wait::Block).ok()?;
                 let rate = copy_rate::<ares_gpu::Cuda>(&device).ok().filter(|r| *r > 0.0)?;
-                remember_cuda_rate(info.ordinal, rate);
+                remember_native_rate(info.ordinal, rate);
                 Some(rate)
             })
         })
@@ -917,14 +1056,14 @@ fn preferred(known: &[ares_vulkan::DeviceInfo], ordinals: &[u32], named: bool) -
     ordinals.iter().copied().filter(discrete).collect()
 }
 
-/// The CUDA devices a load with `options` would use: those it names, or all, of
-/// the classes this build runs. The same rule as the load's own, without opening
+/// The devices of `backend` (CUDA or HIP) a load with `options` would use: those it names, or
+/// all, of the classes this build runs. The same rule as the load's own, without opening
 /// a device and without a word in the log.
-pub(crate) fn usable_cuda(options: &LoadOptions) -> Result<Vec<DeviceInfo>, LoadError> {
-    let known = ares_cuda::devices()?;
-    if known.is_empty() {
-        return Err(refuse("the driver reports no CUDA device"));
-    }
+pub(crate) fn usable_native(
+    options: &LoadOptions,
+    backend: Backend,
+) -> Result<Vec<DeviceInfo>, LoadError> {
+    let known = native_devices(backend)?;
     let ordinals = named(
         options.devices.as_deref(),
         &known.iter().map(|info| info.ordinal).collect::<Vec<_>>(),
@@ -942,6 +1081,9 @@ pub(crate) fn usable_cuda(options: &LoadOptions) -> Result<Vec<DeviceInfo>, Load
     if used.is_empty() {
         return Err(refuse(refused.join("\n")));
     }
+    if options.devices.is_none() && !used.iter().all(DeviceInfo::is_integrated) {
+        used.retain(|info| !info.is_integrated());
+    }
     Ok(used)
 }
 
@@ -950,8 +1092,8 @@ pub(crate) fn usable_cuda(options: &LoadOptions) -> Result<Vec<DeviceInfo>, Load
 pub(crate) fn hardware(options: &LoadOptions) -> Result<String, LoadError> {
     let (backend, _) = backend_of(options)?;
     let used: Vec<(u32, String, u64)> = match backend {
-        Backend::Cuda => {
-            let used = usable_cuda(options)?.into_iter();
+        Backend::Cuda | Backend::Hip => {
+            let used = usable_native(options, backend)?.into_iter();
             used.map(|info| (info.ordinal, info.name, info.total_memory)).collect()
         }
         Backend::Vulkan => {
@@ -969,7 +1111,7 @@ fn hardware_said(backend: Backend, used: &[(u32, String, u64)]) -> String {
     format!("[{}]", join(each, ", "))
 }
 
-/// The Vulkan devices a load with `options` would use, as [`usable_cuda`].
+/// The Vulkan devices a load with `options` would use, as [`usable_native`].
 pub(crate) fn usable_vulkan(
     options: &LoadOptions,
 ) -> Result<Vec<ares_vulkan::DeviceInfo>, LoadError> {
@@ -1077,6 +1219,7 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
             name: info.name.clone(),
             uuid: info.uuid,
             compute_capability: (0, 0),
+            gfx: None,
             total_memory: info.total_memory,
             pci: info.pci.map_or(ares_cuda::PciAddress { domain: 0, bus: 0, device: 0 }, |p| {
                 ares_cuda::PciAddress { domain: p.domain, bus: p.bus, device: p.device }
@@ -1148,19 +1291,23 @@ fn kernel_widths(report: &ares_vulkan::DeviceReport) -> String {
     )
 }
 
-/// [`hold_devices`] on CUDA.
-fn hold_cuda_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), LoadError> {
-    let known = ares_cuda::devices()?;
-    if known.is_empty() {
-        return Err(refuse("the driver reports no CUDA device"));
-    }
-    if let Ok((major, minor)) = ares_cuda::driver_version() {
+/// [`hold_devices`] on CUDA or HIP. Without `--devices` an integrated GPU of AMD's is left out
+/// where there is a card, as on Vulkan ([`preferred`]).
+fn hold_native_devices(
+    options: &LoadOptions,
+    backend: Backend,
+) -> Result<(Vec<u32>, Vec<Held>), LoadError> {
+    let known = native_devices(backend)?;
+    drive(backend)?;
+    let vendor = ares_cuda::vendor();
+    if let Ok((major, minor)) = ares_cuda::driver_version(vendor) {
         tracing::info!(
-            "CUDA driver {major}.{minor}, {} device(s){}",
+            "{} driver {major}.{minor}, {} device(s){}",
+            backend.name(),
             known.len(),
-            match std::env::var_os(ares_cuda::LIBRARY_ENV) {
+            match std::env::var_os(vendor.library_env()) {
                 Some(path) =>
-                    format!(", library {} ({})", path.to_string_lossy(), ares_cuda::LIBRARY_ENV),
+                    format!(", library {} ({})", path.to_string_lossy(), vendor.library_env()),
                 None => String::new(),
             }
         );
@@ -1169,7 +1316,18 @@ fn hold_cuda_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), Loa
         options.devices.as_deref(),
         &known.iter().map(|info| info.ordinal).collect::<Vec<_>>(),
     )?;
-    let ordinals = runnable(&known, &ordinals)?;
+    let mut ordinals = runnable(&known, &ordinals)?;
+    let integrated =
+        |ordinal: &u32| known.iter().any(|info| info.ordinal == *ordinal && info.is_integrated());
+    if options.devices.is_none() && !ordinals.iter().all(integrated) {
+        for ordinal in ordinals.iter().filter(|ordinal| integrated(ordinal)) {
+            tracing::info!(
+                "skipped: {}, an integrated GPU: a card is there; --devices names it to use it",
+                backend.device_name(*ordinal)
+            );
+        }
+        ordinals.retain(|ordinal| !integrated(ordinal));
+    }
     let mut held = Vec::new();
     for ordinal in &ordinals {
         let device = Device::open(*ordinal, Wait::Block)?;
@@ -1188,8 +1346,45 @@ fn hold_cuda_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), Loa
             rate: None,
         });
         describe(&held[held.len() - 1]);
+        if backend == Backend::Hip {
+            describe_amd(&held[held.len() - 1]);
+        }
     }
     Ok((ordinals, held))
+}
+
+/// What the log says of an AMD card besides [`describe`]: whether the processor reaches all of its
+/// memory, and the rate of its copies. No card had run this when it was written (#514), and the
+/// rate is the first thing a load measures: it needs memory, a stream and the card's clock, so
+/// that a log with a sensible rate says that these work.
+fn describe_amd(held: &Held) {
+    let name = held.name();
+    let info = held.device.info();
+    if let Some((visible, all)) =
+        ares_cuda::visible_memory(info.pci).filter(|_| !info.is_integrated())
+    {
+        if visible >= all {
+            tracing::info!("{name}: the processor reaches all of its memory (resizable BAR)");
+        } else {
+            tracing::warn!(
+                "{name}: the processor reaches {} of its {}: Resizable BAR is off in the \
+                 machine's firmware, and with it the host's writes into the card's memory are \
+                 slower",
+                Bytes(visible),
+                Bytes(all)
+            );
+        }
+    }
+    match measured_rate(held) {
+        Some(rate) => tracing::info!(
+            "{name}: copies inside its memory at {:.0} GB/s, by its own clock",
+            rate / 1e9
+        ),
+        None => tracing::warn!(
+            "{name}: its copies took no time by its own clock: what is measured at load (the \
+             choice of kernels, the shares of a split) goes by a clock that does not run"
+        ),
+    }
 }
 
 /// The devices of `ordinals` (all in `known`) this build runs
@@ -1235,11 +1430,12 @@ pub(crate) fn tower_of(held: &[Held], home: qwen3vl::Home) -> usize {
     tower_device(&held.iter().map(|h| h.device.info()).collect::<Vec<_>>(), home)
 }
 
-/// The rate of a device's link to its slot, as Linux reports it: transfers per
-/// second times lanes (only its ratio between devices is used).
+/// The rate of a device's link to its slot, as Linux reports it
+/// ([`ares_cuda::link_directory`]): transfers per second times lanes (only its ratio between
+/// devices is used).
 fn link_rate(info: &DeviceInfo) -> Option<f64> {
-    let base = format!("/sys/bus/pci/devices/{}", info.pci);
-    let read = |name: &str| std::fs::read_to_string(format!("{base}/{name}")).ok();
+    let base = ares_cuda::link_directory(info.pci);
+    let read = |name: &str| std::fs::read_to_string(base.join(name)).ok();
     let speed: f64 = read("current_link_speed")?.split_whitespace().next()?.parse().ok()?;
     let width: f64 = read("current_link_width")?.trim().parse().ok()?;
     Some(speed * width)
@@ -1248,6 +1444,9 @@ fn link_rate(info: &DeviceInfo) -> Option<f64> {
 /// What the load log says of the kernels a CUDA device runs besides its class: the Turing paths
 /// on a Turing card (not tuned there) and in a test build of them on any card.
 fn kernel_paths(info: &DeviceInfo) -> &'static str {
+    if info.vendor() == Vendor::Amd {
+        return ", kernels no AMD card had run when they were written (#514)";
+    }
     match (info.turing_paths(), ares_cuda::TURING_PATHS) {
         (false, _) => "",
         (true, false) => ", the kernels' Turing paths (not tuned for a Turing card yet)",
@@ -1257,10 +1456,9 @@ fn kernel_paths(info: &DeviceInfo) -> &'static str {
 
 /// The link of a device to its slot, as Linux reports it.
 fn pci_link(info: &DeviceInfo) -> Option<String> {
-    let base = format!("/sys/bus/pci/devices/{}", info.pci);
-    let read = |name: &str| {
-        std::fs::read_to_string(format!("{base}/{name}")).ok().map(|s| s.trim().to_owned())
-    };
+    let base = ares_cuda::link_directory(info.pci);
+    let read =
+        |name: &str| std::fs::read_to_string(base.join(name)).ok().map(|s| s.trim().to_owned());
     Some(format!("{} x{}", read("current_link_speed")?, read("current_link_width")?))
 }
 
@@ -1337,6 +1535,7 @@ pub(crate) fn describe_links(held: &[Held]) -> Result<(), LoadError> {
     if held.len() < 2 {
         return Ok(());
     }
+    let amd = held[0].device.info().vendor() == Vendor::Amd;
     let mut all = true;
     let mut some = false;
     for a in held {
@@ -1350,6 +1549,9 @@ pub(crate) fn describe_links(held: &[Held]) -> Result<(), LoadError> {
                     "link {from} -> {to}: {}",
                     if access {
                         format!("peer access (the driver's rank of the link: {rank})")
+                    } else if ares_cuda::driver_peer_access(from, to).is_ok_and(|(says, _)| says) {
+                        "HIP reports peer access, which the engine does not use yet (#514)"
+                            .to_owned()
                     } else {
                         "no peer access".to_owned()
                     }
@@ -1365,6 +1567,8 @@ pub(crate) fn describe_links(held: &[Held]) -> Result<(), LoadError> {
              directly between those, and every exchange among all devices (a tensor split) goes \
              through page-locked host memory, which is slower"
         );
+    } else if amd {
+        tracing::info!("the devices exchange through page-locked host memory");
     } else {
         tracing::warn!(
             "the devices exchange through page-locked host memory, which is slower for a tensor \
@@ -1521,6 +1725,7 @@ mod tests {
             name: format!("Card {ordinal}"),
             uuid: [0; 16],
             compute_capability,
+            gfx: None,
             total_memory: 12 << 30,
             pci: ares_cuda::PciAddress { domain: 0, bus: ordinal + 1, device: 0 },
             multiprocessors: 28,
@@ -1543,7 +1748,9 @@ mod tests {
             description: "a description".to_owned(),
         };
         // No library and none named: a machine without the NVIDIA driver.
-        let missing = || ares_cuda::Error::LibraryNotFound("libcuda.so.1: not found".to_owned());
+        let missing = || {
+            ares_cuda::Error::LibraryNotFound(Vendor::Nvidia, "libcuda.so.1: not found".to_owned())
+        };
         let (backend, why) = default_backend(Err(missing()), false).unwrap();
         assert_eq!(backend, Backend::Vulkan);
         assert!(why.starts_with("there is no CUDA driver"), "{why}");
@@ -1561,12 +1768,16 @@ mod tests {
         let refused = default_backend(Err(mismatch), false).unwrap_err();
         assert!(refused.contains("CUDA_ERROR_SYSTEM_DRIVER_MISMATCH"), "{refused}");
         assert!(refused.contains("does not fall back to Vulkan"), "{refused}");
-        let old = ares_cuda::Error::MissingSymbol("cuMemMap");
+        let old = ares_cuda::Error::MissingSymbol(Vendor::Nvidia, "cuMemMap");
         let refused = default_backend(Err(old), false).unwrap_err();
         assert!(refused.contains("cuMemMap"), "{refused}");
         // A driver older than the build needs runs the GPUs through Vulkan and says so, also
         // where ARES_LIBCUDA names it.
-        let too_old = || ares_cuda::Error::DriverTooOld { found: (12, 8), needed: (13, 0) };
+        let too_old = || ares_cuda::Error::DriverTooOld {
+            vendor: Vendor::Nvidia,
+            found: (12, 8),
+            needed: (13, 0),
+        };
         for named in [false, true] {
             let (backend, why) = default_backend(Err(too_old()), named).unwrap();
             assert_eq!(backend, Backend::Vulkan);
@@ -1593,7 +1804,11 @@ mod tests {
     /// CUDA to it.
     #[test]
     fn a_driver_too_old_names_what_a_newer_one_runs() {
-        let old = ares_cuda::Error::DriverTooOld { found: (12, 8), needed: (13, 0) };
+        let old = ares_cuda::Error::DriverTooOld {
+            vendor: Vendor::Nvidia,
+            found: (12, 8),
+            needed: (13, 0),
+        };
         let why = old_driver(&old, &[(7, 5), (8, 0), (12, 0)]);
         let driver = "the CUDA driver implements CUDA 12.8, and this build needs 13.0 or newer";
         assert!(why.starts_with(driver), "{why}");
@@ -1610,6 +1825,41 @@ mod tests {
         assert!(!warns_of_the_driver(Backend::Vulkan, true, &[(8, 6)], yes), "named");
         assert!(!warns_of_the_driver(Backend::Vulkan, false, &[(8, 6)], || false), "new driver");
         assert!(!warns_of_the_driver(Backend::Cuda, false, &[(8, 6)], yes));
+    }
+
+    /// An AMD card takes the place of Vulkan only where one of its generation has shown that HIP
+    /// runs right on it; until then the log says how to try it, and HIP is not asked.
+    #[test]
+    fn an_amd_card_runs_through_hip_by_itself_once_its_generation_is_tested() {
+        let gpu = |gfx| AmdGpu {
+            pci: ares_cuda::PciAddress { domain: 0, bus: 3, device: 0 },
+            gfx: ares_cuda::Gfx(gfx),
+            gpu_id: 1,
+        };
+        let reported =
+            |gfx: u32| DeviceInfo { gfx: Some(ares_cuda::Gfx(gfx)), ..cuda_card(0, (0, 0)) };
+        let why = || "there is no CUDA driver".to_owned();
+        let not_asked = || -> ares_cuda::Result<Vec<DeviceInfo>> { panic!("HIP was asked") };
+        let built = ["gfx11-generic", "gfx12-generic"];
+        // No AMD GPU, one this build has no code for, or only an integrated one: as before.
+        for cards in [vec![], vec![gpu(0x1030)], vec![gpu(0x1103)]] {
+            let choice = with_amd_cards(why(), &cards, (&built, &built), not_asked);
+            assert_eq!(choice, (Backend::Vulkan, why()));
+        }
+        // A card of a generation nobody has tested.
+        let cards = [gpu(0x1036), gpu(0x1201)];
+        let (backend, said) = with_amd_cards(why(), &cards, (&built, &[]), not_asked);
+        assert_eq!(backend, Backend::Vulkan);
+        assert!(said.contains("--backend hip") && said.contains("RX 9070"), "{said}");
+        // A tested one, as HIP reports it, fails to, or does not know it.
+        let tested = (&built[..], &built[1..]);
+        let take = |hip| with_amd_cards(why(), &cards, tested, move || hip);
+        assert_eq!(take(Ok(vec![reported(0x1036), reported(0x1201)])).0, Backend::Hip);
+        assert_eq!(take(Ok(vec![reported(0x1036)])).0, Backend::Vulkan);
+        let missing = ares_cuda::Error::LibraryNotFound(Vendor::Amd, "libamdhip64".to_owned());
+        let (backend, said) = take(Err(missing));
+        assert_eq!(backend, Backend::Vulkan);
+        assert!(said.contains("HIP driver library could not be loaded"), "{said}");
     }
 
     fn vulkan_card(ordinal: u32, device_type: ares_vulkan::DeviceType) -> ares_vulkan::DeviceInfo {
@@ -1896,8 +2146,9 @@ mod tests {
     /// remains and refused when none does, for every device and for `--devices`.
     #[test]
     fn devices_of_a_class_this_build_does_not_run_are_skipped() {
-        // No build has code for 7.0 or 6.1: `build.rs` builds nothing below 7.5.
-        let runs = ares_cuda::BUILT_CLASSES[0];
+        // No build has code for 7.0 or 6.1: `build.rs` builds nothing below 7.5. One without the
+        // CUDA toolkit runs no class at all.
+        let Some(&runs) = ares_cuda::BUILT_CLASSES.first() else { return };
         let known =
             [cuda_card(0, (7, 0)), cuda_card(1, runs), cuda_card(2, (6, 1)), cuda_card(3, runs)];
         assert_eq!(runnable(&known, &[0, 1, 2, 3]).unwrap(), [1, 3]);

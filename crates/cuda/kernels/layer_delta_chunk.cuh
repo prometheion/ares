@@ -61,6 +61,9 @@
 #include "common.cuh"
 #include "layer_math.cuh"
 #include "layer_step.cuh"
+#if ARES_HIP
+#include "hip/tiles.cuh"
+#endif
 
 #define ARES_DELTA_CHUNK_ROWS 16
 #define ARES_DELTA_CHUNK_WIDTH 128
@@ -98,6 +101,9 @@ static __host__ __device__ constexpr int ares_dc_vector_index(int row, int col) 
 // holds, per 8 columns, (row, even col), (row + 8, even col), (row, odd col),
 // (row + 8, odd col) as one 16-byte word (ninfer's control_fragment_index).
 static __host__ __device__ constexpr int ares_dc_fragment_index(int row, int col) {
+#if ARES_HIP
+    return row * ARES_DELTA_CHUNK_ROWS + col;  // AMD's lanes read the matrices by rows
+#endif
     return (col / 8 * 32 + (row % 8) * 4 + (col % 8) / 2) * 4 + (col % 2) * 2 + row / 8;
 }
 
@@ -133,12 +139,20 @@ static __device__ __forceinline__ unsigned ares_dc_smem(const void* p) {
     return static_cast<unsigned>(__cvta_generic_to_shared(p));
 }
 static __device__ __forceinline__ void ares_dc_ldsm_x2(unsigned (&r)[2], unsigned a) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x2(r[0], r[1], a);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(a));
+#endif
 }
 static __device__ __forceinline__ void ares_dc_ldsm_x4(unsigned (&r)[4], unsigned a) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x4(r[0], r[1], r[2], r[3], a);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(a));
+#endif
 }
 static __device__ __forceinline__ void ares_dc_mma_f16(float (&c)[4], const unsigned (&a)[4], unsigned b0,
                                                        unsigned b1) {
@@ -180,7 +194,7 @@ ARES_KERNEL __launch_bounds__(ARES_DELTA_CHUNK_PREPARE_THREADS) ares_delta_chunk
     const size_t row0 = static_cast<size_t>(seg.row0) + static_cast<size_t>(chunk) * C;
     float* q_room = q + row0 * key_dim + static_cast<size_t>(kh) * W;
     float* k_room = kv + row0 * kv_stride + static_cast<size_t>(kh) * W;
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int tid = threadIdx.x, lane = tid & 31, warp = ARES_WARP_UNIFORM(tid >> 5);
 
     // q and k as f16, the form the recurrence's products and the Gram products take.
     for (int idx = tid; idx < 2 * C * (W / 4); idx += NTH) {
@@ -204,6 +218,31 @@ ARES_KERNEL __launch_bounds__(ARES_DELTA_CHUNK_PREPARE_THREADS) ares_delta_chunk
     }
     __syncthreads();
     // K K^T (warp 0) and Q K^T (warp 1) on the tensor cores; the sums of the logs (warps 2, 3).
+#if ARES_HIP
+    if (warp < 2) {
+        // A lane is a row of k, K^T's column, and holds 8 of the products with it.
+        const uint32_t aat = ares_hip_lds(warp == 0 ? packet.k : packet.q), kat = ares_hip_lds(packet.k);
+        const int col = lane & 15, half = lane >> 4;
+        AresTileC acc = ares_tile_zero();
+#pragma unroll
+        for (int tile = 0; tile < W / 16; tile += 4) {
+            ares_tile_products<4>(
+                [&](int) ARES_HIP_INLINE -> AresTileC& { return acc; },
+                [&](int n, int row, int piece) ARES_HIP_INLINE -> uint32_t {
+                    return aat + 2 * ares_dc_vector_index(row, 16 * (tile + n) + 8 * piece);
+                },
+                [&](int n) ARES_HIP_INLINE {
+                    return ares_tile_column_at([&](int piece) ARES_HIP_INLINE -> uint32_t {
+                        return kat + 2 * ares_dc_vector_index(col, 16 * (tile + n) + 8 * piece);
+                    });
+                });
+        }
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            gram[warp][ares_tile_row(i, half)][col] = acc[i];
+        }
+    } else if (tid - 64 < group) {
+#else
     if (warp < 2) {
         const __half* a = warp == 0 ? packet.k : packet.q;
         float acc[2][4] = {};
@@ -227,6 +266,7 @@ ARES_KERNEL __launch_bounds__(ARES_DELTA_CHUNK_PREPARE_THREADS) ares_delta_chunk
             }
         }
     } else if (tid - 64 < group) {
+#endif
         const int j = tid - 64;
         float sum = 0.0f;
         for (int i = 0; i < C; i++) {
@@ -288,9 +328,13 @@ static __device__ __forceinline__ uint32_t ares_dc_pack(float lo, float hi) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 static __device__ __forceinline__ void ares_dc_ldsm_x4_t(unsigned (&r)[4], unsigned a) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x4_trans(r[0], r[1], r[2], r[3], a);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(a));
+#endif
 }
 #if ARES_TURING
 // Turing has no TF32 products: the same product m16n8k8 in f32 on the cores, each lane taking
@@ -374,9 +418,13 @@ static __device__ __forceinline__ void ares_dc_mbar_arrive_cp_async(uint64_t* b)
 }
 #endif
 static __device__ __forceinline__ unsigned ares_dc_movmatrix_t(unsigned pair) {
+#if ARES_HIP
+    return ares_hip_movmatrix_m8n8_trans_b16(pair);
+#else
     unsigned v;
     asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(v) : "r"(pair));
     return v;
+#endif
 }
 // The 8 x 8 transpose of an accumulator pair, f32 kept: the two 16-bit halves
 // move separately. Lane (g, t) holding X[g][2t], X[g][2t+1] gets X[2t][g] (lo)
@@ -567,22 +615,34 @@ static __device__ __forceinline__ void ares_delta_chunk_body(const AresStep* ste
     }
 }
 
+#if ARES_HIP
+#include "hip/delta_chunk_tiles.cuh"
+#define ARES_DELTA_CHUNK_BODY ares_delta_chunk_tiles
+#else
+#define ARES_DELTA_CHUNK_BODY ares_delta_chunk_body
+#endif
+
 // The registers of a block are held to what lets a multiprocessor keep this
 // many of them (65536 registers on every class Ares runs) without spilling:
 // each block walks the whole segment, so a block that finds no place runs it
 // again after the others.
+#if ARES_HIP
+// (to clang the number is waves per SIMD: 5 would leave 192 registers)
+#define ARES_DELTA_CHUNK_BLOCKS_SM(DV) 1
+#else
 #define ARES_DELTA_CHUNK_BLOCKS_SM(DV) ((DV) >= 64 ? 2 : (DV) >= 32 ? 4 : 5)
+#endif
 
 // One extern "C" kernel per (state type, stripe width).
 #define ARES_DELTA_CHUNK_KERNELS(DV)                                                                            \
     ARES_KERNEL __launch_bounds__((DV / 8 + 1) * 32, ARES_DELTA_CHUNK_BLOCKS_SM(DV)) ares_delta_chunk_f32_d128_v##DV(                           \
         const AresStep* step, const float* q, const float* kv, float* state, uint64_t slot_stride, float* out,   \
         uint32_t n_k_heads, uint32_t n_v_heads, uint32_t chunk_min) {                                            \
-        ares_delta_chunk_body<DV, float>(step, q, kv, state, slot_stride, out, n_k_heads, n_v_heads, chunk_min); \
+        ARES_DELTA_CHUNK_BODY<DV, float>(step, q, kv, state, slot_stride, out, n_k_heads, n_v_heads, chunk_min); \
     }                                                                                                            \
     ARES_KERNEL __launch_bounds__((DV / 8 + 1) * 32, ARES_DELTA_CHUNK_BLOCKS_SM(DV)) ares_delta_chunk_f16_d128_v##DV(                           \
         const AresStep* step, const float* q, const float* kv, __half* state, uint64_t slot_stride, float* out,  \
         uint32_t n_k_heads, uint32_t n_v_heads, uint32_t chunk_min) {                                            \
-        ares_delta_chunk_body<DV, __half>(step, q, kv, state, slot_stride, out, n_k_heads, n_v_heads,            \
+        ARES_DELTA_CHUNK_BODY<DV, __half>(step, q, kv, state, slot_stride, out, n_k_heads, n_v_heads,            \
                                           chunk_min);                                                            \
     }

@@ -28,22 +28,29 @@
 use crate::device::Device;
 use crate::error::{Result, invalid};
 use crate::memory::DevicePtr;
-use crate::module::{Args, Function, Module};
+use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::Stream;
 
 /// The module `build.rs` compiled from `kernels/tower.cu`.
-static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tower.fatbin"));
+static IMAGE: Image = image!("tower");
 
 /// Threads of the kernels that work on one row per block.
 const ROW_THREADS: u32 = 256;
 /// Threads per block of the kernels with one thread per value.
 const VALUE_THREADS: u32 = 256;
 /// The launch of the attention (`ARES_TOWER_ATT_*` in `kernels/tower_attention.cuh`):
-/// 8 warps, 128 queries per block, two stages of 64 keys and values in shared
-/// memory.
+/// 8 warps, 128 queries per block, 64 keys and values at a time
+/// ([`attention_shared`]).
 const ATTENTION_THREADS: u32 = 256;
 const ATTENTION_QUERIES: u32 = 128;
 const ATTENTION_KEYS: u32 = 64;
+/// The shared memory of a block of the attention, for rows of `pitch` values
+/// (`ARES_TOWER_ATT_SMEM` in the kernels): two stages of keys and values for NVIDIA's cards, one
+/// without gaps between the rows for AMD's, whose kernel holds the next one in registers.
+fn attention_shared(pitch: u32, amd: bool) -> u32 {
+    if amd { 2 * ATTENTION_KEYS * pitch * 2 } else { 2 * 2 * ATTENTION_KEYS * (pitch + 8) * 2 }
+}
+
 /// The most input rows one output row of [`TowerKernels::norm_f16`] holds.
 const NORM_MAX_GROUP: u32 = 8;
 /// The most pairs of a head [`TowerKernels::rotate_heads`] keeps angles for.
@@ -130,7 +137,7 @@ fn blocks_of(values: u64, threads: u32, what: &'static str) -> Result<u32> {
 impl TowerKernels {
     /// Loads the module on `device`.
     pub fn load(device: &Device) -> Result<Self> {
-        let module = Module::load(device, IMAGE)?;
+        let module = Module::built(device, &IMAGE)?;
         Ok(Self {
             device: device.clone(),
             norm_f16: module.function("ares_tower_norm_f16")?,
@@ -708,7 +715,7 @@ impl TowerKernels {
         if count == 0 || shape.n_head == 0 {
             return Ok(());
         }
-        let shared = 2 * 2 * ATTENTION_KEYS * (shape.pitch() + 8) * 2;
+        let shared = attention_shared(shape.pitch(), self.device.info().gfx.is_some());
         if shared > self.device.info().max_shared_per_block_optin {
             return Err(invalid(
                 "tower attention",

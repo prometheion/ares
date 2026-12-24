@@ -15,6 +15,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`history.md`](history.md) | What was done, by date | appended |
 | [`releases.md`](releases.md) | How a release is made: the workflow, the binary, what to do when it fails | yes |
 | [`turing-profiling.md`](turing-profiling.md) | For someone with a Turing card: the build, the tests to run first, profiling, what to send back | yes |
+| [`hip-testing.md`](hip-testing.md) | For someone with an AMD card: the build with ROCm, the steps in order, what a failure tells, what to send back | yes |
 
 ## Architecture
 
@@ -34,6 +35,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`experts.md`](architecture/experts.md) | The experts' usage profile, members and loans, reading ahead, pruning |
 | [`flash-next-prompts.md`](architecture/flash-next-prompts.md) | Wide steps, large steps on lent VRAM, long prompts layer by layer |
 | [`vulkan.md`](architecture/vulkan.md) | The Vulkan backend |
+| [`hip.md`](architecture/hip.md) | AMD's cards through HIP: one crate and one kernel source for both vendors, what has been checked |
 | [`images.md`](architecture/images.md) | The image tower and images in a prompt |
 | [`host-memory.md`](architecture/host-memory.md) | The one RAM limit and its users; loading and unloading |
 | [`server.md`](architecture/server.md) | The server's code, access, options, properties, stop strings, the line, priorities, the watchdog, logs, router mode |
@@ -231,6 +233,10 @@ variable, the same in every crate:
 | --- | --- | --- |
 | `ARES_TEST_DEVICE` | the device of a one-device test (CUDA ordinal, or the place among the Vulkan devices the switches leave) | `0` |
 | `ARES_TEST_DEVICES` | the devices of a test of several, as a list | `0` in `ares-model`; `0,1` in the server's suites |
+| `ARES_TEST_HIP_GRAPHS` | read by `ares` itself: the steps of a dense model on AMD's cards are recorded as HIP graphs, as CUDA's are, to compare with the launches | off |
+| `ARES_TEST_HIP_WAIT` | read by `ares` itself: the expert kernels on AMD's cards wait for a missing expert inside a step, as on NVIDIA's, instead of the split at the layer; the step may hang | off |
+| `ARES_TEST_HIP_READ_ONE` | read by `ares-cuda` itself: `1` launches a mixer's read as one kernel on AMD's cards too, whose second half waits for the blocks of its first; the step may hang | off |
+| `ARES_TEST_SPLIT_EXPERTS` | read by `ares` itself: the steps of a mixture on NVIDIA's cards are split at the experts, as on AMD's cards ([hip.md](architecture/hip.md)), so that this path is checked without one; `--split layer` or one card, since it has no exchange on every layer | off |
 | `ARES_TEST_VULKAN_DEVICE` | only the Vulkan devices whose name holds this text (any case); lists processor devices too, such as `llvmpipe` | all |
 | `ARES_TEST_VULKAN_SUBGROUP` | every Vulkan pipeline requires subgroups of this width; a device that cannot is skipped by name | the device's own |
 | `ARES_TEST_VULKAN_PLAIN` | `1` hides cooperative matrices, so the tiled prompt kernels run on a card that has them | off |

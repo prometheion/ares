@@ -63,6 +63,28 @@ Without `--backend` ([options.md](options.md)) the server picks:
 
 The log says which backend and why.
 
+### AMD cards through HIP
+
+**Not tested on any card yet** ([#514](https://github.com/prometheion/ares/issues/514)). AMD's
+cards run through Vulkan. A build with ROCm's compiler also has Ares's CUDA kernels for them, and
+`--backend hip` (or `--devices ROCm0`) runs them through ROCm's HIP. The server does not choose it
+by itself until a card of that generation has shown that it runs right; the log then says how to
+try it.
+
+| What | For HIP |
+| --- | --- |
+| Cards | RDNA 4 (RX 9000), RDNA 3 (RX 7000), RDNA 2 (RX 6000). An integrated GPU beside a card is left out unless `--devices` names it |
+| Needs | ROCm 7 or newer (`libamdhip64.so.7`; `ARES_LIBHIP` names another), Linux's amdgpu driver, and a user who may open `/dev/kfd` |
+| Several cards | exchange through the RAM; a mixture is split by layers, not by `--split tensor` |
+| `--vram`, the reserve | as on CUDA, by what the amdgpu driver counts |
+| With NVIDIA cards beside | one server runs CUDA or HIP, not both |
+
+**If you have such a card, a report helps most**: `ares --self-check quick --devices ROCm0`
+([self-check.md](self-check.md)) checks the kernels and a small model against the CPU, through HIP
+and through Vulkan. A result that says `running` stopped at the `step` it names, which tells as
+much as one that finished. The whole list of what to run, and what to send back, is in
+[Testing an AMD card through HIP](../dev/hip-testing.md).
+
 ### Vulkan
 
 | Model | On Vulkan |
@@ -222,7 +244,7 @@ engine leaves there. The start log says for every device what a plan may take an
   the driver is held back, beside the engine's own buffers.
 - A cap replaces the reserve on its device: what is left is the operator's choice.
 - Without NVML (`libnvidia-ml.so.1`, which comes with the driver) a cap is refused, and only DRM
-  tells of a display.
+  tells of a display. On AMD cards through HIP the amdgpu driver's files take its place.
 
 <details><summary>Where the memory went on Vulkan</summary>
 

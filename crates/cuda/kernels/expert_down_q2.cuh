@@ -42,9 +42,13 @@
 
 // A 32-bit word of the weights, kept in L1 for the neighbouring lanes' loads.
 static __device__ __forceinline__ uint32_t ares_fields_load(const uint8_t* p) {
+#if ARES_HIP
+    return *reinterpret_cast<const uint32_t*>(p);
+#else
     uint32_t v;
     asm("ld.global.nc.L1::evict_first.u32 {%0}, [%1];" : "=r"(v) : "l"(p));
     return v;
+#endif
 }
 
 // The sum over the `n` lanes of a segment of the warp (lanes s * n .. s * n + n - 1, `j` the
@@ -111,7 +115,7 @@ static __device__ __forceinline__ void ares_expert_down_fields_q20(
             const uint32_t g = min(g0 + x, n_groups - 1);
             masks[x] = g0 + x < n_groups ? groups[g].rows : 0u;
             const uint8_t* down =
-                ares_expert_down_at(pool, stride, down_offset, slot_of, far, groups[g].expert);
+                ARES_GLOBAL(ares_expert_down_at(pool, stride, down_offset, slot_of, far, groups[g].expert));
             found[x] = down != nullptr;
 #pragma unroll
             for (int r = 0; r < RPL; r++) {
@@ -194,15 +198,16 @@ static __device__ __forceinline__ void ares_expert_down_fields_q20(
     }
 
     // The host's sums, waited for like a slot (expert_ffn.cuh).
-    const float* host_sum = nullptr;
+    const ARES_ARRIVING float* host_sum = nullptr;
     bool host_lost = false;
     if (on_host) {
         const volatile uint32_t* done = reinterpret_cast<const volatile uint32_t*>(&host->done);
         uint32_t polls = 0;
         while (*done != mine && ++polls != ARES_EXPERT_MAX_POLLS) {
+            ARES_POLL_PAUSE
         }
         host_lost = *done != mine;
-        host_sum = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(host) + ARES_HOST_SUM_OFFSET);
+        host_sum = reinterpret_cast<const ARES_ARRIVING float*>(reinterpret_cast<const uint8_t*>(host) + ARES_HOST_SUM_OFFSET);
     }
 #pragma unroll
     for (int r = 0; r < RPL; r++) {

@@ -1760,7 +1760,7 @@ fn a_drafter_device_is_taken_for_an_official_dflash_drafter_before_it_is_fetched
         ..w.options.clone()
     };
     match super::super::devices::backend_of(&default) {
-        Ok((Backend::Cuda, _)) => {
+        Ok((Backend::Cuda | Backend::Hip, _)) => {
             check(&gguf, &default).unwrap_or_else(|e| panic!("default backend: {e}"));
         }
         Ok((Backend::Vulkan, _)) => {

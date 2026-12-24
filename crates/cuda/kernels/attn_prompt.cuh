@@ -248,17 +248,25 @@ static __device__ __forceinline__ void prompt_decode_codes_any(
 
 // Four 8x8 b16 matrices from a shared-memory address (as ldmatrix_x4).
 static __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], uint32_t addr) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x4(r[0], r[1], r[2], r[3], addr);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(addr)
                  : "memory");
+#endif
 }
 
 static __device__ __forceinline__ void ldsm_x4_trans(uint32_t (&r)[4], uint32_t addr) {
+#if ARES_HIP
+    ares_hip_ldmatrix_x4_trans(r[0], r[1], r[2], r[3], addr);
+#else
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(addr)
                  : "memory");
+#endif
 }
 
 // Warps of the prompt kernel, 16 vectors each: 8, and 4 on Turing at a head size of 256, whose
@@ -925,6 +933,14 @@ static __device__ void attn_prompt_body(
     }
 }
 
+#if ARES_HIP
+#include "hip/attn_prompt_tiles.cuh"
+// AMD's matrix cores take the scores in f16 whatever K is (I8 says nothing there).
+#define ATTN_PROMPT_BODY(D, I8, SLIDING) attn_prompt_tiles<D, SLIDING>
+#else
+#define ATTN_PROMPT_BODY(D, I8, SLIDING) attn_prompt_body<D, I8, SLIDING>
+#endif
+
 #define ARES_ATTN_PROMPT(NAME, D, I8, SLIDING)                                                       \
     extern "C" __global__ void __launch_bounds__(32 * prompt_warps<D>(), 1) NAME(                          \
         const AttnItem* items, const uint32_t* ranges, const AttnRow* rows, const uint32_t* row_ids, \
@@ -937,7 +953,7 @@ static __device__ void attn_prompt_body(
         (void)rawcap;                                                                                 \
         (void)far_map;                                                                                \
         (void)far_blocks;                                                                             \
-        attn_prompt_body<D, I8, SLIDING>(                                                              \
+        ATTN_PROMPT_BODY(D, I8, SLIDING)(                                                              \
             items, ranges, rows, row_ids, tables, exact_pool, conv_pool, far_pool, q, gate, out,      \
             st_acc, st_lse, cfg, scale_log2);                                                         \
     }

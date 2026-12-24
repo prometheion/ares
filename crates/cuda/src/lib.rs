@@ -2,7 +2,9 @@
 //!
 //! This crate is the only place that talks to the NVIDIA driver. It binds the
 //! driver API at run time (so the toolkit is a build dependency, not a run
-//! time one), and wraps the handles the rest of the engine builds on:
+//! time one), and wraps the handles the rest of the engine builds on. AMD's HIP
+//! runtime has the same API under other names, so the same code drives AMD's cards
+//! ([`Vendor`]; what differs is in `hip.rs`):
 //!
 //! - [`devices`] and [`peer_access`] describe the hardware without touching
 //!   device memory.
@@ -25,6 +27,7 @@
 //! ordinary code that enqueues kernels on streams; shapes are arguments, so a
 //! batch of any shape runs without rebuilding anything.
 
+mod amdgpu;
 mod attention;
 mod device;
 mod dflash;
@@ -34,6 +37,7 @@ mod escape;
 mod experts;
 pub mod gate;
 mod graph;
+mod hip;
 mod kernels;
 mod layers;
 mod memory;
@@ -48,6 +52,7 @@ mod sys;
 mod tower;
 pub mod vram;
 
+pub use amdgpu::{AmdGpu, amd_gpus, link_directory, visible_memory};
 pub use attention::{
     ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttendBuffers,
     AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat, CacheGeometry, ENTRY_CELLS,
@@ -56,15 +61,19 @@ pub use attention::{
     Planner,
 };
 pub use device::{
-    BUILT_CLASSES, Device, DeviceInfo, MemInfo, PciAddress, TURING_PATHS, TURING_SHARED_PER_BLOCK,
-    Wait, device_count, devices, peer_access,
+    BUILT_CLASSES, BUILT_GFX, Device, DeviceInfo, MemInfo, PciAddress, TESTED_GFX, TURING_PATHS,
+    TURING_SHARED_PER_BLOCK, Wait, device_count, devices, devices_of, driver_peer_access,
+    peer_access,
 };
 pub use dflash::{
     DFLASH_ATTEND_CHUNK, DFLASH_ATTEND_QUERIES, DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK, DFLASH_MAX_RANK,
     DFLASH_MAX_TOP_K, DFLASH_TOP_CHUNK, DflashKernels, DflashSelect, DflashSeq, DflashTreeNode,
     Ring, Selector, dflash_attend_scratch_bytes, dflash_top_scratch_bytes,
 };
-pub use driver::{DRIVER_NEEDED, LIBRARY_ENV, devices_lost, driver_version};
+pub use driver::{
+    DRIVER_NEEDED, LIBRARY_ENV, Vendor, choose_vendor, chosen_vendor, devices_lost, driver_needed,
+    driver_version, vendor,
+};
 pub use error::{Error, Result};
 pub use escape::Escape;
 pub use experts::{
@@ -74,6 +83,7 @@ pub use experts::{
     RowsPlanLayout, hidden_position,
 };
 pub use graph::{Graph, GraphExec};
+pub use hip::Gfx;
 pub use kernels::{
     ActivationForm, FEW_ROWS, FewPlan, FewPlans, Kernels, LayoutKernel, LayoutRows, LayoutTable,
     MAX_BATCH, MatvecPart, MatvecTwo, Precision, PrefillChoice, PrefillPath, PrefillShape,
@@ -91,7 +101,7 @@ pub use layers::{MERGE_MAX_WIDTH, MergeNorm, Wire, partial_wire_bytes};
 pub use memory::{DeviceBuffer, DevicePtr, HostRegistration, PinnedBuffer};
 pub use mesh::{Lane, Mesh, PUSH_MAX_ROWS, PUSH_MAX_VALUES, Parcel, PushSlot, Route};
 pub use module::{Args, Function, MAX_ARGS, Module};
-pub use nvml::{DeviceUse, Process, device_use, nvml_available};
+pub use nvml::{DeviceUse, Process, device_use, use_is_counted};
 pub use q4::{
     Arrival, Arrivals, Departure, Departures, HAND_OVER_MAX_PIECES, INDEXER_MAX_KEY_DIM,
     INDEXER_MAX_QUERY_VALUES, IndexerShape, KeyFormat, ListHandOver, MixerMatrix, MixerReadShape,

@@ -120,6 +120,7 @@ impl Route {
     /// memory, otherwise through page-locked host memory. A device is its own peer. What
     /// goes from one device to one other (a [`Lane`] of a split by layers) takes the route of
     /// its pair, so that three cards of which two reach each other directly use that link.
+    /// Two AMD cards go through the host ([`peer_access`]).
     pub fn pair(a: &Device, b: &Device) -> Result<Self> {
         let (a, b) = (a.ordinal(), b.ordinal());
         Ok(if a == b || (peer_access(a, b)?.0 && peer_access(b, a)?.0) {

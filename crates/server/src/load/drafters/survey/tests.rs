@@ -276,8 +276,10 @@ fn a_lineup_is_read_as_it_is_said() {
         assert_eq!(lineup.to_string(), said);
         assert_eq!(Lineup::read(said), Some(lineup));
     }
-    let vulkan = Lineup::of(&[Kind::Dflash], Place::Own((Backend::Vulkan, 12)));
-    assert_eq!(Lineup::read(&vulkan.to_string()), Some(vulkan));
+    for backend in [Backend::Hip, Backend::Vulkan] {
+        let own = Lineup::of(&[Kind::Dflash], Place::Own((backend, 12)));
+        assert_eq!(Lineup::read(&own.to_string()), Some(own));
+    }
     for wrong in ["", "ngram", "dflash on", "dflash on CUDAx", "mtp, dflash"] {
         assert_eq!(Lineup::read(wrong), None, "{wrong}");
     }

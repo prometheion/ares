@@ -392,7 +392,7 @@ pub const OPTIONS: &[Opt] = &[
         "--list-devices",
         "",
         "Print the devices of this machine and exit: the name --devices takes (CUDA0, \
-         Vulkan0), the backend, the GPU, its memory, whether it is its own or the system's \
+         ROCm0, Vulkan0), the backend, the GPU, its memory, whether it is its own or the system's \
          (unified) and the displays it drives",
     )
     .switch(None),
@@ -489,8 +489,8 @@ pub const OPTIONS: &[Opt] = &[
     Opt::model(
         "--devices",
         "<LIST>",
-        "Devices to use, by the driver's index: 0,1 (CUDA's, or the Vulkan loader's on \
-         Vulkan); a CUDA device of a class this build does not run is skipped [default: all]",
+        "Devices to use, by the driver's index: 0,1 (CUDA's, HIP's, or the Vulkan loader's on \
+         Vulkan); a device of a class this build does not run is skipped [default: all]",
     )
     .heading(
         "Where the model goes. What is left out is decided from the devices and the model, \
@@ -500,12 +500,14 @@ pub const OPTIONS: &[Opt] = &[
         "--backend",
         "<NAME>",
         "cuda: the devices run through CUDA (the GPU classes it was tested on)\n\
+         hip: AMD's cards run through ROCm (in a build with kernels for them; no card has \
+         shown yet that they run right)\n\
          vulkan: the devices run through the Vulkan backend (every GPU with a Vulkan driver; \
          one device, the 27B and smaller qwen35 models so far)\n\
          [default: cuda where the CUDA driver reports a device of a class this build runs, \
          else vulkan]",
     )
-    .choices(&["cuda", "vulkan"]),
+    .choices(&["cuda", "hip", "vulkan"]),
     Opt::model(
         "--split",
         "<KIND>",
@@ -1454,8 +1456,8 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
                 invalid(
                     "--devices",
                     value,
-                    "a list of devices by the driver's numbers (0,1) or by name (CUDA0,CUDA1 or \
-                     Vulkan0,Vulkan1: devices of one backend, either names or numbers; `ares \
+                    "a list of devices by the driver's numbers (0,1) or by name (CUDA0,CUDA1, \
+                     ROCm0 or Vulkan0: devices of one backend, either names or numbers; `ares \
                      --list-devices` names them)",
                 )
             })?;
@@ -1463,11 +1465,9 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
             load.device_backend = backend;
         }
         "--backend" => {
-            load.backend = Some(match value {
-                "cuda" => Backend::Cuda,
-                "vulkan" => Backend::Vulkan,
-                _ => return Err(invalid("--backend", value, "cuda or vulkan")),
-            });
+            let named = Backend::of_option(value);
+            load.backend =
+                Some(named.ok_or_else(|| invalid("--backend", value, "cuda, hip or vulkan"))?);
         }
         "--split" => {
             load.split = Some(match value {
@@ -1591,7 +1591,7 @@ pub fn set(options: &mut ModelOptions, flag: &'static str, value: &str) -> Resul
         "--draft-vocab" => load.draft_vocabulary = Some(PathBuf::from(value)),
         "--draft-device" => {
             let expected =
-                "head, or one device by the driver's number (1) or by name (CUDA1, Vulkan1)";
+                "head, or one device by the driver's number (1) or by name (CUDA1, ROCm1, Vulkan1)";
             if value.trim().eq_ignore_ascii_case("head") {
                 load.draft_device = Some(crate::plan::DraftDevice::Head);
             } else {

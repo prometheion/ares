@@ -29,10 +29,10 @@ use ares_sampler::{
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::memory::DevicePtr;
-use crate::module::{Args, Function, Module};
+use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::Stream;
 
-static IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sampler.fatbin"));
+static IMAGE: Image = image!("sampler");
 
 /// The most logits one device holds per row: the histograms' limbs are sized
 /// for it.
@@ -385,7 +385,7 @@ pub struct SamplerKernels {
 impl SamplerKernels {
     /// Loads the kernels on `device`.
     pub fn load(device: &Device) -> Result<Self> {
-        let module = Module::load(device, IMAGE)?;
+        let module = Module::built(device, &IMAGE)?;
         Ok(Self {
             device: device.clone(),
             top: module.function("ares_sample_top")?,

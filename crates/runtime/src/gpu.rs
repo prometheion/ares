@@ -896,7 +896,7 @@ struct Worker<B: Backend> {
 
 /// A device in an error message: its name and the driver's number for it.
 fn device_text<B: Gpu>(device: &B::Device) -> String {
-    format!("{} ({} {})", device.name(), B::NAME, device.ordinal())
+    format!("{} ({} {})", device.name(), device.backend_name(), device.ordinal())
 }
 
 /// What a panic carried, as text.
@@ -1087,7 +1087,7 @@ impl<B: Backend> Worker<B> {
         // reserve or under a cap (`ares_cuda::vram`).
         let free = device.room()?;
         let mut ledger = Ledger::new(
-            format!("{}{}", B::NAME, device.ordinal()),
+            format!("{}{}", device.backend_name(), device.ordinal()),
             free.saturating_sub(config.vram_headroom),
         );
         let vocab = model.vocab();

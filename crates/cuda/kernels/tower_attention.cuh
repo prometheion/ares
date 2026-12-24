@@ -19,14 +19,20 @@
 // then zeros up to a multiple of 16), `heads[part][head][patch]` as
 // ares_tower_rotate_heads writes them. Keys past the window's last patch are
 // masked; queries past it are computed and not written.
+//
+// On AMD's cards the body is that of hip/tower_attention.cuh.
 #pragma once
 
 #include "common.cuh"
-#include "attn_ptx.cuh"
 
 #define ARES_TOWER_ATT_WARPS 8
 #define ARES_TOWER_ATT_QUERIES (16 * ARES_TOWER_ATT_WARPS)
 #define ARES_TOWER_ATT_KEYS 64
+
+#if ARES_HIP
+#include "hip/tower_attention.cuh"
+#else
+#include "attn_ptx.cuh"
 
 // Two 8x8 b16 matrices, transposed; lanes 0 to 15 give the addresses of their rows.
 static __device__ __forceinline__ void ares_tower_ldmatrix_x2_trans(uint32_t (&r)[4], const void* p) {
@@ -230,6 +236,7 @@ static __device__ void ares_tower_attention_body(const __half* heads, float* out
 
 // The shared memory of a launch: two stages of 64 keys and 64 values.
 #define ARES_TOWER_ATT_SMEM(PITCH) (2 * 2 * ARES_TOWER_ATT_KEYS * ((PITCH) + 8) * 2)
+#endif  // ARES_HIP
 
 // BLOCKS: the blocks an SM is to hold, which bounds the registers. Heads of 72 take 44 KiB of
 // shared memory, and two blocks fit; heads of 96 take 52 KiB, so one block is what an SM of

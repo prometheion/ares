@@ -11,8 +11,8 @@
 
 use ares_cuda::vram::{VramLimit, set_vram_limit};
 use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, DeviceRegion, Event, Kernels, PinnedBuffer, Stream, Wait,
-    device_count, device_use, devices, driver_version, peer_access,
+    Device, DeviceBuffer, DevicePtr, DeviceRegion, Event, Kernels, PinnedBuffer, Stream, Vendor,
+    Wait, device_count, device_use, devices, driver_needed, driver_version, peer_access,
 };
 use common::{Rng, f32_bytes, gpus, read_f32, upload_f32};
 
@@ -23,8 +23,9 @@ fn describes_devices_without_opening_them() {
     if gpus().is_none() {
         return;
     }
-    let (major, _) = driver_version().unwrap();
-    assert!(major >= 13, "the engine needs a driver for CUDA 13 or newer, found {major}");
+    let vendor = ares_cuda::vendor();
+    let (found, needed) = (driver_version(vendor).unwrap(), driver_needed(vendor));
+    assert!(found >= needed, "the engine needs {needed:?} or newer, found {found:?}");
     let infos = devices().unwrap();
     assert_eq!(infos.len() as u32, device_count().unwrap());
     for info in &infos {
@@ -96,12 +97,21 @@ fn a_region_gives_pieces_back_and_nvml_sees_it() {
     let before = own();
     assert!(before > 0, "the context counts for the process");
     let mut region = DeviceRegion::new(device, 250 * mib, 64 * mib, &peers).unwrap();
-    assert_eq!((region.n_pieces(), region.piece_bytes()), (4, 64 * mib));
-    assert_eq!(region.span(3), (192 * mib, 58 * mib), "the last piece is what is left");
+    let last = region.n_pieces() - 1;
+    match ares_cuda::vendor() {
+        Vendor::Nvidia => {
+            assert_eq!((region.n_pieces(), region.piece_bytes()), (4, 64 * mib));
+            assert_eq!(region.span(3), (192 * mib, 58 * mib), "the last piece is what is left");
+        }
+        Vendor::Amd => {
+            assert_eq!((region.n_pieces(), region.piece_bytes()), (5, 50 * mib));
+            assert_eq!(region.span(4), (200 * mib, 50 * mib), "all pieces have one size");
+        }
+    }
     assert_eq!(region.mapped_bytes(), 250 * mib);
     assert!(own() >= before + 250 * mib, "{} after {}", own(), before);
     let stream = Stream::new(device, 0).unwrap();
-    for k in 0..4 {
+    for k in 0..=last {
         let (start, len) = region.span(k);
         // SAFETY: the piece is mapped and of `len` bytes.
         unsafe { stream.fill(region.ptr().offset(start), k as u8 + 1, len as usize).unwrap() };
@@ -110,13 +120,14 @@ fn a_region_gives_pieces_back_and_nvml_sees_it() {
     // Piece 1 goes back to the driver: no job runs, so at once.
     region.unmap(1);
     assert!(!region.is_mapped(1));
-    assert_eq!(region.mapped_bytes(), 186 * mib);
-    assert!(own() < before + 200 * mib, "{} after {}", own(), before);
+    let left = 250 * mib - region.span(1).1;
+    assert_eq!(region.mapped_bytes(), left);
+    assert!(own() < before + left + 14 * mib, "{} after {}", own(), before);
     assert!(region.map(1).unwrap());
     assert!(own() >= before + 250 * mib);
     // The other pieces kept their bytes.
     let mut back = vec![0u8; 4096];
-    for k in [0usize, 2, 3] {
+    for k in (0..=last).filter(|k| *k != 1) {
         let at = region.ptr().offset(region.span(k).0 + 4096);
         let mut pinned = PinnedBuffer::new(device, 4096).unwrap();
         // SAFETY: a mapped range of the region and a pinned buffer of its size.
@@ -151,26 +162,29 @@ fn a_region_within_some_bytes_maps_its_high_pieces_and_grows_into_the_rest() {
     let device = &gpus[0];
     let own = || device_use(device.info().pci).unwrap().own;
     let before = own();
-    // 130 MiB hold pieces 3 (58 MiB) and 2 (64 MiB); piece 1 would pass them.
+    // 130 MiB hold the two pieces at the high end (58 and 64 MiB on NVIDIA's cards, 50 each on
+    // AMD's); a third would pass them.
     let mut region = DeviceRegion::within(device, 250 * mib, 64 * mib, &[], 130 * mib).unwrap();
-    assert_eq!(region.n_pieces(), 4);
-    let mapped: Vec<bool> = (0..4).map(|k| region.is_mapped(k)).collect();
-    assert_eq!(mapped, [false, false, true, true]);
-    assert_eq!(region.mapped_bytes(), 122 * mib);
-    assert!(own() >= before + 122 * mib && own() < before + 186 * mib, "{} after {before}", own());
+    let n = region.n_pieces();
+    let high = [n - 2, n - 1];
+    let mapped: Vec<usize> = (0..n).filter(|k| region.is_mapped(*k)).collect();
+    assert_eq!(mapped, high);
+    let held = high.iter().map(|k| region.span(*k).1).sum::<u64>();
+    assert_eq!(region.mapped_bytes(), held);
+    assert!(own() >= before + held && own() < before + held + 40 * mib, "{} after {before}", own());
     let stream = Stream::new(device, 0).unwrap();
-    for k in [2usize, 3] {
+    for k in high {
         let (start, len) = region.span(k);
         // SAFETY: the piece is mapped and of `len` bytes.
         unsafe { stream.fill(region.ptr().offset(start), k as u8 + 1, len as usize).unwrap() };
     }
     stream.synchronize().unwrap();
-    for k in [1usize, 0] {
+    for k in (0..n - 2).rev() {
         assert!(region.map(k).unwrap(), "piece {k}");
     }
     assert_eq!(region.mapped_bytes(), 250 * mib);
     assert!(own() >= before + 250 * mib);
-    for k in [2usize, 3] {
+    for k in high {
         let at = region.ptr().offset(region.span(k).0 + 4096);
         let mut pinned = PinnedBuffer::new(device, 4096).unwrap();
         // SAFETY: a mapped range of the region and a pinned buffer of its size.
