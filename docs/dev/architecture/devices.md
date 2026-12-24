@@ -315,7 +315,13 @@ device layout (7.93 GiB, 1.1 MiB of it padding), chosen by timing both at 1 row 
 256 rows of a prompt group in 66 shapes; the weight products of a decode step take 20.36 ms as
 chosen, 20.46 ms with every matrix in the file's layout" (`layouts_line`).
 
-The choice varies a little between loads (probes within 2 % go either way). The 2- and 3-bit
+Two loads choose nearly the same (`choose.rs`, "When the probe times"): each run of a probe starts
+behind launches that do not count, the shapes are timed in passes until two times agree, and the
+limit of 2 % moves, between 1 and 3 %, to where no shape of the model lies (`tie_limit`). What still
+goes either way takes the same time in both layouts. On Vulkan 113 to 200 matrices of a 27B on one
+card were in the file's layout from load to load before, 104 to 118 since (#533,
+[`vulkan-pauses.md`](../experiments/vulkan-pauses.md#the-choice-of-the-weight-layouts)). A debug line
+of the log (`probes_line`) has the times of every shape. The 2- and 3-bit
 i-quants have no device layout and stay in the file's.
 
 <details>

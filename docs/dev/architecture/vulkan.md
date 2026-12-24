@@ -99,8 +99,8 @@ Results are the same either way.
 ### NVIDIA's driver profiles running pipelines
 
 NVIDIA's own driver (seen with 620.85.02) takes a profile of each busy compute pipeline once a
-process: for 1.2 to 1.5 s it runs the pipeline 4 to 4.5 times slower, then puts a rebuilt one in
-its place that is 1 to 2.5 % faster (#533;
+process: for 1.2 to 1.5 s it runs the pipeline 3.5 to 4.5 times slower, then puts a rebuilt one in
+its place that is up to 2.5 % faster (#533;
 [`experiments/vulkan-pauses.md`](../experiments/vulkan-pauses.md)). A prompt that meets it takes
 0.1 to 4.7 s longer. The engine does nothing about it:
 
