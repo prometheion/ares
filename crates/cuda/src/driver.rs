@@ -253,14 +253,20 @@ fn major_minor(version: i32) -> (u32, u32) {
 /// [`Error::DriverTooOld`] for a driver older than [`DRIVER_NEEDED`], or a HIP runtime older than
 /// the one the crate binds.
 fn check_version(vendor: Vendor, found: (u32, u32)) -> Result<()> {
-    let needed = match vendor {
-        Vendor::Nvidia => DRIVER_NEEDED,
-        Vendor::Amd => (hip::API_MAJOR, 0),
-    };
+    let needed = driver_needed(vendor);
     if found < needed {
         return Err(Error::DriverTooOld { vendor, found, needed });
     }
     Ok(())
+}
+
+/// The oldest version of CUDA (of HIP) a driver of `vendor` may implement, as `(major, minor)`:
+/// [`DRIVER_NEEDED`], or HIP 7.
+pub fn driver_needed(vendor: Vendor) -> (u32, u32) {
+    match vendor {
+        Vendor::Nvidia => DRIVER_NEEDED,
+        Vendor::Amd => (hip::API_MAJOR, 0),
+    }
 }
 
 /// The first error of the process that a kernel left in its context for good.

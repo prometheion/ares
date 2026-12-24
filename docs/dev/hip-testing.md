@@ -21,7 +21,7 @@ step that fails, and send what it printed: it is worth more than the steps behin
 You need what every build needs ([quickstart.md](../user/quickstart.md#build-from-the-source)) and
 ROCm 7 or newer: the HIP runtime with its headers, the device libraries and ROCm's `clang++`. On Arch
 Linux these are the packages `hip-runtime-amd` and `rocm-device-libs`, with which the build was
-tried. Your user must be allowed to open `/dev/kfd` and `/dev/dri/renderD*` (the groups `render` and
+tried. The code was written against ROCm 10.2 (HIP 7.17): take that where you can choose. Your user must be allowed to open `/dev/kfd` and `/dev/dri/renderD*` (the groups `render` and
 `video` on most systems).
 
 ```sh

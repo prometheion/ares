@@ -71,8 +71,8 @@ pub use dflash::{
     Ring, Selector, dflash_attend_scratch_bytes, dflash_top_scratch_bytes,
 };
 pub use driver::{
-    DRIVER_NEEDED, LIBRARY_ENV, Vendor, choose_vendor, chosen_vendor, devices_lost, driver_version,
-    vendor,
+    DRIVER_NEEDED, LIBRARY_ENV, Vendor, choose_vendor, chosen_vendor, devices_lost, driver_needed,
+    driver_version, vendor,
 };
 pub use error::{Error, Result};
 pub use escape::Escape;

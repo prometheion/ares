@@ -11,8 +11,8 @@
 
 use ares_cuda::vram::{VramLimit, set_vram_limit};
 use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, DeviceRegion, Event, Kernels, PinnedBuffer, Stream, Wait,
-    device_count, device_use, devices, driver_version, peer_access,
+    Device, DeviceBuffer, DevicePtr, DeviceRegion, Event, Kernels, PinnedBuffer, Stream, Vendor,
+    Wait, device_count, device_use, devices, driver_needed, driver_version, peer_access,
 };
 use common::{Rng, f32_bytes, gpus, read_f32, upload_f32};
 
@@ -23,8 +23,9 @@ fn describes_devices_without_opening_them() {
     if gpus().is_none() {
         return;
     }
-    let (major, _) = driver_version(ares_cuda::vendor()).unwrap();
-    assert!(major >= 13, "the engine needs a driver for CUDA 13 or newer, found {major}");
+    let vendor = ares_cuda::vendor();
+    let (found, needed) = (driver_version(vendor).unwrap(), driver_needed(vendor));
+    assert!(found >= needed, "the engine needs {needed:?} or newer, found {found:?}");
     let infos = devices().unwrap();
     assert_eq!(infos.len() as u32, device_count().unwrap());
     for info in &infos {
