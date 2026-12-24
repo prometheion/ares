@@ -24,7 +24,11 @@ use crate::deepseek41::runtime::load::{EngramLayout, IndexerLayout, LayerLayout,
 use crate::deepseek41::runtime::select;
 use crate::mixture::MixtureGpu;
 
-use super::{Part, RowMeta, STORE_WAIT, Selected, exact_mode, put_u32, store_error};
+use super::{
+    F32_COMPRESSOR, F32_ENGRAM, F32_EXPERTS, F32_INDEXER, F32_KV, F32_OUTPUT_A, F32_OUTPUT_B,
+    F32_Q_A, F32_Q_B, F32_SHARED, Part, RowMeta, STORE_WAIT, Selected, exact_mode, f32_selected,
+    put_u32, store_error,
+};
 
 const ALIGN: u64 = 256;
 
@@ -486,9 +490,11 @@ impl<B: MixtureGpu> Part<B> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn verify_product_of_prepared(
         &self,
         step: &StepContext<'_, B>,
+        class: u32,
         ty: GgmlType,
         w: DevicePtr,
         act: DevicePtr,
@@ -503,6 +509,7 @@ impl<B: MixtureGpu> Part<B> {
             if exact_mode() == 1 {
                 self.ds4.matvec_precise(step.stream, ty, w, act, y, n_in, n_out, n_batch)?;
             } else if exact_mode() == 2
+                || f32_selected(class)
                 || !<B::Kernels as ares_gpu::Kernels<B>>::has_fast_matvec(ty)
             {
                 step.kernels.matvec_exact(step.stream, ty, w, act, y, n_in, n_out, n_batch)?;
@@ -549,7 +556,7 @@ impl<B: MixtureGpu> Part<B> {
                 row_dim,
                 GgmlType::IQ4_NL,
             )?;
-            self.matvec(step, &ef.kv, rows_out, kv_out)?;
+            self.matvec(step, F32_ENGRAM, &ef.kv, rows_out, kv_out)?;
             self.ds4.engram_gate(step.stream, h_row, kv_out, self.dense(ef.gate), hc, n, 1, eps)?;
         }
         Ok(())
@@ -611,7 +618,7 @@ impl<B: MixtureGpu> Part<B> {
                 16,
             )?;
         }
-        self.matvec(step, &ix.proj, x, iw)?;
+        self.matvec(step, F32_INDEXER, &ix.proj, x, iw)?;
         let wscale = (f64::from(key_dim).powf(-0.5) * f64::from(n_head).powf(-0.5)) as f32;
         let mask_arg = if layer > candidate_source {
             if !selected.candidate {
@@ -792,7 +799,7 @@ impl<B: MixtureGpu> Part<B> {
             let latent = self.at(self.frame.latent);
             let mut new_cell: Option<u32> = None;
             if ratio == 1 {
-                self.matvec(step, &comp.kv, x, ck)?;
+                self.matvec(step, F32_COMPRESSOR, &comp.kv, x, ck)?;
                 // SAFETY: ck holds one row of head_dim values, latent receives
                 // the normalized latent row; compressor weights are in the arena.
                 unsafe {
@@ -824,13 +831,13 @@ impl<B: MixtureGpu> Part<B> {
                 let pending = self.pending_ptr(slot, layer).ok_or_else(|| {
                     ModelError::Invalid(format!("layer {layer}: no pending buffer"))
                 })?;
-                self.matvec(step, &comp.kv, pending, ck)?;
-                self.matvec(step, &comp.kv, x, ck.offset(head_dim as u64 * 4))?;
+                self.matvec(step, F32_COMPRESSOR, &comp.kv, pending, ck)?;
+                self.matvec(step, F32_COMPRESSOR, &comp.kv, x, ck.offset(head_dim as u64 * 4))?;
                 let gate = comp.gate.ok_or_else(|| {
                     ModelError::Invalid(format!("layer {layer}: ratio 2 compressor has no gate"))
                 })?;
-                self.matvec(step, &gate, pending, cg)?;
-                self.matvec(step, &gate, x, cg.offset(head_dim as u64 * 4))?;
+                self.matvec(step, F32_COMPRESSOR, &gate, pending, cg)?;
+                self.matvec(step, F32_COMPRESSOR, &gate, x, cg.offset(head_dim as u64 * 4))?;
                 let kv_state = self.at(self.frame.compress_kv_state);
                 let gate_state = self.at(self.frame.compress_gate_state);
                 // SAFETY: the two projected rows and state buffers hold ratio
@@ -861,7 +868,7 @@ impl<B: MixtureGpu> Part<B> {
                     && let (Some(k_mat), Some(k_norm)) = (ix.k, ix.k_norm)
                 {
                     let k_idx = self.at(self.frame.k_idx);
-                    self.matvec(step, &k_mat, latent, k_idx)?;
+                    self.matvec(step, F32_INDEXER, &k_mat, latent, k_idx)?;
                     self.rope_table(step, true, rot_ptr, true)?;
                     let key_pool = self.key_pool(step.pages, source_layer).ok_or_else(|| {
                         ModelError::Invalid(format!("layer {source_layer}: no key pool"))
@@ -1097,8 +1104,26 @@ impl<B: MixtureGpu> Part<B> {
                 let up_ptr = base.offset(up_offset);
                 let down_ptr = base.offset(down_offset);
                 let contrib = contrib_base.offset(index as u64 * n as u64 * 4);
-                self.matvec_raw(step, shape.gate_ty, gate_ptr, n as u32, ff as u32, x, gate)?;
-                self.matvec_raw(step, shape.gate_ty, up_ptr, n as u32, ff as u32, x, up)?;
+                self.matvec_raw(
+                    step,
+                    F32_EXPERTS,
+                    shape.gate_ty,
+                    gate_ptr,
+                    n as u32,
+                    ff as u32,
+                    x,
+                    gate,
+                )?;
+                self.matvec_raw(
+                    step,
+                    F32_EXPERTS,
+                    shape.gate_ty,
+                    up_ptr,
+                    n as u32,
+                    ff as u32,
+                    x,
+                    up,
+                )?;
                 // SAFETY: gate and up hold `ff` f32 values and shared_act is
                 // the activation layout of `ff` values; the kernel writes its
                 // f32 copy.
@@ -1107,6 +1132,7 @@ impl<B: MixtureGpu> Part<B> {
                         .swiglu_clamp_quant(stream, gate, up, clamp_exp, shared_act, ff as u32)?;
                     self.product_of_prepared(
                         step,
+                        F32_EXPERTS,
                         shape.down_ty,
                         down_ptr,
                         shared_act,
@@ -1358,6 +1384,7 @@ impl<B: MixtureGpu> Part<B> {
             }
             self.verify_product_of_prepared(
                 step,
+                F32_Q_A,
                 lw.q_a.ty,
                 self.mat(&lw.q_a),
                 act,
@@ -1368,6 +1395,7 @@ impl<B: MixtureGpu> Part<B> {
             )?;
             self.verify_product_of_prepared(
                 step,
+                F32_KV,
                 lw.kv.ty,
                 self.mat(&lw.kv),
                 act,
@@ -1398,6 +1426,7 @@ impl<B: MixtureGpu> Part<B> {
             }
             self.verify_product_of_prepared(
                 step,
+                F32_Q_B,
                 lw.q_b.ty,
                 self.mat(&lw.q_b),
                 act,
@@ -1451,6 +1480,7 @@ impl<B: MixtureGpu> Part<B> {
                 })?;
                 self.verify_product_of_prepared(
                     step,
+                    F32_INDEXER,
                     ix.q_b.ty,
                     self.mat(&ix.q_b),
                     act,
@@ -1591,6 +1621,7 @@ impl<B: MixtureGpu> Part<B> {
                 }
                 self.verify_product_of_prepared(
                     step,
+                    F32_OUTPUT_A,
                     lw.output_a.ty,
                     weight,
                     act,
@@ -1622,6 +1653,7 @@ impl<B: MixtureGpu> Part<B> {
             }
             self.verify_product_of_prepared(
                 step,
+                F32_OUTPUT_B,
                 lw.output_b.ty,
                 self.mat(&lw.output_b),
                 act,
@@ -1737,6 +1769,7 @@ impl<B: MixtureGpu> Part<B> {
             // Shared expert over all rows.
             self.verify_product_of_prepared(
                 step,
+                F32_SHARED,
                 lw.shared_gate.ty,
                 self.mat(&lw.shared_gate),
                 act,
@@ -1747,6 +1780,7 @@ impl<B: MixtureGpu> Part<B> {
             )?;
             self.verify_product_of_prepared(
                 step,
+                F32_SHARED,
                 lw.shared_up.ty,
                 self.mat(&lw.shared_up),
                 act,
@@ -1769,6 +1803,7 @@ impl<B: MixtureGpu> Part<B> {
             }
             self.verify_product_of_prepared(
                 step,
+                F32_SHARED,
                 lw.shared_down.ty,
                 self.mat(&lw.shared_down),
                 shared_act,

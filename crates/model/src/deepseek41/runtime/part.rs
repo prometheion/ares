@@ -99,6 +99,92 @@ fn exact_mode() -> u8 {
     })
 }
 
+/// Product classes whose decode products can be promoted from the q8 decode
+/// kernel to the f32 exact kernel with `ARES_DS4_F32_CLASSES`. This is a
+/// bisect hook for Phase 1 precision work: with the variable unset every
+/// product keeps its previous arithmetic. The router (`matvec_precise` f64)
+/// and output head (`matvec_exact` f32) are always exact and have no q8 path;
+/// the hyper-connection and Engram gate kernels read f32 weights directly.
+/// `router`, `head` and `hc` are accepted names with no effect.
+const F32_Q_A: u32 = 1 << 0;
+const F32_Q_B: u32 = 1 << 1;
+const F32_KV: u32 = 1 << 2;
+const F32_OUTPUT_A: u32 = 1 << 3;
+const F32_OUTPUT_B: u32 = 1 << 4;
+const F32_COMPRESSOR: u32 = 1 << 5;
+const F32_INDEXER: u32 = 1 << 6;
+const F32_ENGRAM: u32 = 1 << 7;
+const F32_SHARED: u32 = 1 << 8;
+const F32_EXPERTS: u32 = 1 << 9;
+const F32_ALL: u32 = F32_Q_A
+    | F32_Q_B
+    | F32_KV
+    | F32_OUTPUT_A
+    | F32_OUTPUT_B
+    | F32_COMPRESSOR
+    | F32_INDEXER
+    | F32_ENGRAM
+    | F32_SHARED
+    | F32_EXPERTS;
+
+fn parse_f32_classes(value: &str) -> Result<u32, String> {
+    let mut classes = 0;
+    for token in value.split([',', ' ', '\t', '\n']).filter(|token| !token.is_empty()) {
+        let name = token.to_ascii_lowercase();
+        let bits = match name.as_str() {
+            "q_a" => F32_Q_A,
+            "q_b" => F32_Q_B,
+            "kv" => F32_KV,
+            "output_a" => F32_OUTPUT_A,
+            "output_b" => F32_OUTPUT_B,
+            "compressor" => F32_COMPRESSOR,
+            "indexer" => F32_INDEXER,
+            "engram" => F32_ENGRAM,
+            "shared" => F32_SHARED,
+            "experts" => F32_EXPERTS,
+            "attn_qkv" => F32_Q_A | F32_Q_B | F32_KV,
+            "attn" => {
+                F32_Q_A
+                    | F32_Q_B
+                    | F32_KV
+                    | F32_OUTPUT_A
+                    | F32_OUTPUT_B
+                    | F32_COMPRESSOR
+                    | F32_INDEXER
+            }
+            "attn_out" => F32_OUTPUT_A | F32_OUTPUT_B,
+            "moe" => F32_SHARED | F32_EXPERTS,
+            "dense" => F32_ALL & !(F32_SHARED | F32_EXPERTS),
+            "all" => F32_ALL,
+            "none" => 0,
+            "router" | "head" | "hc" => 0,
+            _ => {
+                return Err(format!(
+                    "unknown product class '{token}'; use q_a, q_b, kv, output_a, output_b, \
+                     compressor, indexer, engram, shared, experts, attn_qkv, attn_out, attn, \
+                     moe, dense, all, none, router, head or hc"
+                ));
+            }
+        };
+        classes |= bits;
+    }
+    Ok(classes)
+}
+
+fn f32_classes() -> u32 {
+    static CLASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CLASSES.get_or_init(|| {
+        let Ok(value) = std::env::var("ARES_DS4_F32_CLASSES") else {
+            return 0;
+        };
+        parse_f32_classes(&value).unwrap_or_else(|error| panic!("ARES_DS4_F32_CLASSES: {error}"))
+    })
+}
+
+fn f32_selected(class: u32) -> bool {
+    class != 0 && f32_classes() & class != 0
+}
+
 /// How decode expert misses in the RAM tier are served: `ARES_DS4_CPU=0`
 /// (or `off`, `false`, `no`, `stream`) leaves them to uploads, `ARES_DS4_CPU=cpu`
 /// (or `always`) forces the CPU, and the default (`measured`) lets the store's
@@ -1255,11 +1341,12 @@ impl<B: MixtureGpu> Part<B> {
     fn matvec(
         &self,
         step: &StepContext<'_, B>,
+        class: u32,
         mat: &MatInfo,
         x: DevicePtr,
         y: DevicePtr,
     ) -> Result<(), ModelError> {
-        self.matvec_raw(step, mat.ty, self.mat(mat), mat.n_in, mat.n_out, x, y)
+        self.matvec_raw(step, class, mat.ty, self.mat(mat), mat.n_in, mat.n_out, x, y)
     }
 
     fn matvec_exact(
@@ -1299,6 +1386,7 @@ impl<B: MixtureGpu> Part<B> {
     unsafe fn product_of_prepared(
         &self,
         step: &StepContext<'_, B>,
+        class: u32,
         ty: GgmlType,
         w: DevicePtr,
         act: DevicePtr,
@@ -1312,6 +1400,7 @@ impl<B: MixtureGpu> Part<B> {
             if exact_mode() == 1 {
                 self.ds4.matvec_precise(step.stream, ty, w, act, y, n_in, n_out, 1)?;
             } else if exact_mode() == 2
+                || f32_selected(class)
                 || !<B::Kernels as ares_gpu::Kernels<B>>::has_fast_matvec(ty)
             {
                 step.kernels.matvec_exact(step.stream, ty, w, act, y, n_in, n_out, 1)?;
@@ -1330,12 +1419,14 @@ impl<B: MixtureGpu> Part<B> {
     fn product_two_prepared(
         &self,
         step: &StepContext<'_, B>,
+        class_a: u32,
         ty_a: GgmlType,
         w_a: DevicePtr,
         y_a: DevicePtr,
         n_out_a: u32,
         n_in_a: u32,
         act_a: DevicePtr,
+        class_b: u32,
         ty_b: GgmlType,
         w_b: DevicePtr,
         y_b: DevicePtr,
@@ -1344,6 +1435,8 @@ impl<B: MixtureGpu> Part<B> {
         act_b: DevicePtr,
     ) -> Result<(), ModelError> {
         let one_launch = exact_mode() == 0
+            && !f32_selected(class_a)
+            && !f32_selected(class_b)
             && step.kernels.has_matvec_two()
             && ty_a == ty_b
             && n_in_a == n_in_b
@@ -1366,8 +1459,8 @@ impl<B: MixtureGpu> Part<B> {
         } else {
             // SAFETY: as for `product_of_prepared` on each matrix.
             unsafe {
-                self.product_of_prepared(step, ty_a, w_a, act_a, y_a, n_in_a, n_out_a)?;
-                self.product_of_prepared(step, ty_b, w_b, act_b, y_b, n_in_b, n_out_b)?;
+                self.product_of_prepared(step, class_a, ty_a, w_a, act_a, y_a, n_in_a, n_out_a)?;
+                self.product_of_prepared(step, class_b, ty_b, w_b, act_b, y_b, n_in_b, n_out_b)?;
             }
             Ok(())
         }
@@ -1377,6 +1470,7 @@ impl<B: MixtureGpu> Part<B> {
     fn matvec_raw(
         &self,
         step: &StepContext<'_, B>,
+        class: u32,
         ty: GgmlType,
         w: DevicePtr,
         n_in: u32,
@@ -1390,7 +1484,7 @@ impl<B: MixtureGpu> Part<B> {
         // before the product reads it on the same stream.
         unsafe {
             step.kernels.quantize_activations(step.stream, x, act, n_in, 1)?;
-            self.product_of_prepared(step, ty, w, act, y, n_in, n_out)?;
+            self.product_of_prepared(step, class, ty, w, act, y, n_in, n_out)?;
         }
         Ok(())
     }
@@ -2536,7 +2630,7 @@ impl<B: MixtureGpu> Part<B> {
                         e.row_dim as u32,
                         GgmlType::IQ4_NL,
                     )?;
-                    self.matvec(step, &ef.kv, rows_out, kv_out)?;
+                    self.matvec(step, F32_ENGRAM, &ef.kv, rows_out, kv_out)?;
                     self.ds4.engram_gate(
                         stream,
                         h,
@@ -2775,12 +2869,14 @@ impl<B: MixtureGpu> Part<B> {
             // the backend has `matvec_two` for them.
             self.product_two_prepared(
                 step,
+                F32_Q_A,
                 lw.q_a.ty,
                 self.mat(&lw.q_a),
                 qr,
                 lw.q_a.n_out,
                 lw.q_a.n_in,
                 act_x,
+                F32_KV,
                 lw.kv.ty,
                 self.mat(&lw.kv),
                 kv,
@@ -2808,7 +2904,7 @@ impl<B: MixtureGpu> Part<B> {
                     q_lora_rank as u64,
                 )?;
             }
-            self.matvec(step, &lw.q_b, qr_norm, q)?;
+            self.matvec(step, F32_Q_B, &lw.q_b, qr_norm, q)?;
             self.rope_table(step, ratio > 0, pos_ptr, false)?;
             // SAFETY: q has n_head heads of head_dim values; the rope table has
             // one row.
@@ -2890,6 +2986,7 @@ impl<B: MixtureGpu> Part<B> {
                 unsafe {
                     self.product_of_prepared(
                         step,
+                        F32_COMPRESSOR,
                         comp.kv.ty,
                         self.mat(&comp.kv),
                         act_x,
@@ -2940,12 +3037,14 @@ impl<B: MixtureGpu> Part<B> {
                 }
                 self.product_two_prepared(
                     step,
+                    F32_COMPRESSOR,
                     comp.kv.ty,
                     self.mat(&comp.kv),
                     ck,
                     comp.kv.n_out,
                     comp.kv.n_in,
                     act,
+                    F32_COMPRESSOR,
                     gate.ty,
                     self.mat(&gate),
                     cg,
@@ -2955,12 +3054,14 @@ impl<B: MixtureGpu> Part<B> {
                 )?;
                 self.product_two_prepared(
                     step,
+                    F32_COMPRESSOR,
                     comp.kv.ty,
                     self.mat(&comp.kv),
                     ck.offset(head_dim as u64 * 4),
                     comp.kv.n_out,
                     comp.kv.n_in,
                     act_x,
+                    F32_COMPRESSOR,
                     gate.ty,
                     self.mat(&gate),
                     cg.offset(head_dim as u64 * 4),
@@ -2998,7 +3099,7 @@ impl<B: MixtureGpu> Part<B> {
                     && let (Some(k_mat), Some(k_norm)) = (ix.k, ix.k_norm)
                 {
                     let k_idx = self.at(self.frame.k_idx);
-                    self.matvec(step, &k_mat, latent, k_idx)?;
+                    self.matvec(step, F32_INDEXER, &k_mat, latent, k_idx)?;
                     self.rope_table(step, true, rot_ptr, true)?;
                     let key_pool = self.key_pool(step.pages, source_layer).ok_or_else(|| {
                         ModelError::Invalid(format!("layer {source_layer}: no key pool"))
@@ -3081,7 +3182,7 @@ impl<B: MixtureGpu> Part<B> {
                 ModelError::Invalid(format!("layer {layer}: indexer source has no indexer weights"))
             })?;
             let iq = self.at(self.frame.iq);
-            self.matvec(step, &ix.q_b, qr_norm, iq)?;
+            self.matvec(step, F32_INDEXER, &ix.q_b, qr_norm, iq)?;
             self.rope_table(step, true, pos_ptr, true)?;
             // SAFETY: qi is one row of indexer heads, the rope table one row.
             unsafe {
@@ -3203,6 +3304,7 @@ impl<B: MixtureGpu> Part<B> {
         let group_cols = q_dim / output_groups;
         let grouped = output_a_grouped_enabled()
             && exact_mode() == 0
+            && !f32_selected(F32_OUTPUT_A)
             && output_groups > 0
             && output_groups <= ares_gpu::MAX_BATCH as usize
             && <B::Kernels as ares_gpu::Kernels<B>>::has_fast_matvec(lw.output_a.ty);
@@ -3239,6 +3341,7 @@ impl<B: MixtureGpu> Part<B> {
                     self.mat(&lw.output_a).offset(g as u64 * output_lora_rank as u64 * row_bytes);
                 self.matvec_raw(
                     step,
+                    F32_OUTPUT_A,
                     lw.output_a.ty,
                     weight,
                     group_cols as u32,
@@ -3248,7 +3351,7 @@ impl<B: MixtureGpu> Part<B> {
                 )?;
             }
         }
-        self.matvec(step, &lw.output_b, joined, attn_out)?;
+        self.matvec(step, F32_OUTPUT_B, &lw.output_b, joined, attn_out)?;
         Ok(())
     }
 
@@ -3996,6 +4099,7 @@ impl<B: MixtureGpu> Part<B> {
         unsafe {
             self.product_of_prepared(
                 step,
+                F32_INDEXER,
                 ix.proj.ty,
                 self.mat(&ix.proj),
                 x_act,
@@ -4387,12 +4491,14 @@ impl<B: MixtureGpu> Part<B> {
             bd_start(&mut self.breakdown, step, DENSE)?;
             self.product_two_prepared(
                 step,
+                F32_SHARED,
                 shared_gate.ty,
                 self.mat(&shared_gate),
                 gate,
                 shared_gate.n_out,
                 shared_gate.n_in,
                 act,
+                F32_SHARED,
                 shared_up.ty,
                 self.mat(&shared_up),
                 up,
@@ -4413,6 +4519,7 @@ impl<B: MixtureGpu> Part<B> {
                 )?;
                 self.product_of_prepared(
                     step,
+                    F32_SHARED,
                     shared_down.ty,
                     self.mat(&shared_down),
                     shared_act,
@@ -4476,12 +4583,14 @@ impl<B: MixtureGpu> Part<B> {
                     let contrib = contrib_base.offset(index as u64 * n as u64 * 4);
                     self.product_two_prepared(
                         step,
+                        F32_EXPERTS,
                         shape.gate_ty,
                         gate_ptr,
                         gate,
                         ff as u32,
                         n as u32,
                         act,
+                        F32_EXPERTS,
                         shape.gate_ty,
                         up_ptr,
                         up,
@@ -4497,6 +4606,7 @@ impl<B: MixtureGpu> Part<B> {
                         )?;
                         self.product_of_prepared(
                             step,
+                            F32_EXPERTS,
                             shape.down_ty,
                             down_ptr,
                             shared_act,
@@ -4822,7 +4932,7 @@ impl<B: MixtureGpu> Part<B> {
         for r in 0..rows {
             let x = src.offset(u64::from(r) * row_bytes);
             let y = dst.offset(u64::from(r) * out_bytes);
-            self.matvec_raw(step, ty, w, n_in, n_out, x, y)?;
+            self.matvec_raw(step, 0, ty, w, n_in, n_out, x, y)?;
         }
         Ok(())
     }
@@ -5149,6 +5259,7 @@ impl<B: MixtureGpu> Part<B> {
             } else {
                 self.matvec_raw(
                     step,
+                    F32_COMPRESSOR,
                     comp.kv.ty,
                     self.mat(&comp.kv),
                     n,
@@ -5156,7 +5267,16 @@ impl<B: MixtureGpu> Part<B> {
                     pending,
                     pair_kv,
                 )?;
-                self.matvec_raw(step, gate.ty, self.mat(&gate), n, head_dim, pending, pair_gate)?;
+                self.matvec_raw(
+                    step,
+                    F32_COMPRESSOR,
+                    gate.ty,
+                    self.mat(&gate),
+                    n,
+                    head_dim,
+                    pending,
+                    pair_gate,
+                )?;
             }
             // SAFETY: the pair buffer's second rows are disjoint from the first.
             unsafe {
@@ -5190,6 +5310,7 @@ impl<B: MixtureGpu> Part<B> {
                     let k_idx = self.prefill_at(pf.k_idx);
                     self.matvec_raw(
                         step,
+                        F32_INDEXER,
                         k_mat.ty,
                         self.mat(&k_mat),
                         head_dim,
@@ -6493,5 +6614,28 @@ impl<B: MixtureGpu> Copies<B> for Part<B> {
         to: u32,
     ) -> Result<(), ModelError> {
         self.copy_page(stream, pages, from, to)
+    }
+}
+
+#[cfg(test)]
+mod precision_classes_tests {
+    use super::*;
+
+    #[test]
+    fn parses_named_classes_and_groups() {
+        assert_eq!(parse_f32_classes("").unwrap(), 0);
+        assert_eq!(parse_f32_classes("none").unwrap(), 0);
+        assert_eq!(parse_f32_classes("router, head, hc").unwrap(), 0);
+        assert_eq!(parse_f32_classes("q_a, kv").unwrap(), F32_Q_A | F32_KV);
+        assert_eq!(parse_f32_classes("attn_qkv").unwrap(), F32_Q_A | F32_Q_B | F32_KV);
+        assert_eq!(parse_f32_classes("attn_out").unwrap(), F32_OUTPUT_A | F32_OUTPUT_B);
+        assert_eq!(
+            parse_f32_classes("attn").unwrap(),
+            F32_Q_A | F32_Q_B | F32_KV | F32_OUTPUT_A | F32_OUTPUT_B | F32_COMPRESSOR | F32_INDEXER
+        );
+        assert_eq!(parse_f32_classes("moe").unwrap(), F32_SHARED | F32_EXPERTS);
+        assert_eq!(parse_f32_classes("dense").unwrap(), F32_ALL & !(F32_SHARED | F32_EXPERTS));
+        assert_eq!(parse_f32_classes("ALL").unwrap(), F32_ALL);
+        assert!(parse_f32_classes("not-a-class").is_err());
     }
 }

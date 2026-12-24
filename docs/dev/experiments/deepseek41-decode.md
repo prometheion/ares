@@ -131,6 +131,185 @@ display; host load 1.9-4.0 was not zero; the EXACT=2 DE prompt stopped after 1 t
 row is a single step; the binary's version string is `c7201a7` because it was built before
 the one-line `881462a` fix was committed, though the measured kernel image includes it.
 
+## Phase 1: precision classes and Gate 1 (2026-12-24)
+
+Status: `ARES_DS4_F32_CLASSES` added as a per-class decode product selector; default q8 is
+unchanged. Bisect on ten fixed prompts is complete: q8 fails one prompt (German `de_himmel`
+loops), full f32 is 10/10, and the cheapest coherent class set found is `q_a,shared` (10/10
+at 128 tokens with `ARES_DS4_CPU=0` and with the default measured CPU path). On the quiet A/B
+pair the decode rate is at parity with q8; the full A B A B A B set was disturbed by host
+load spikes to 18-29 from unrelated CPU builds, so a quiet-host repeat is still owed before
+flipping the default.
+
+### Per-class f32 selector
+
+`ARES_DS4_F32_CLASSES` is a comma- or space-separated list of product classes whose decode
+products use the existing f32 `matvec_exact` kernel instead of the fast q8 decode kernel;
+unset or empty means no class is promoted. The classes are:
+
+- single matrices: `q_a`, `q_b`, `kv`, `output_a`, `output_b`, `compressor`, `indexer`,
+  `engram`, `shared`, `experts`;
+- groups: `attn_qkv` (`q_a,q_b,kv`), `attn_out` (`output_a,output_b`), `attn`
+  (`attn_qkv,attn_out,compressor,indexer`), `moe` (`shared,experts`), `dense` (`all` except
+  `shared` and `experts`), `all`, `none`;
+- always-exact names accepted with no effect: `router` (f64 `matvec_precise`), `head` (f32
+  `matvec_exact`), `hc` (the hyper-connection kernels read f32 weights and accumulate in
+  f64). `compressor` and `indexer` are BF16 in this file and their default float-type decode
+  path already reads f32 activations, so selecting them is bit-identical to q8.
+
+`ARES_DS4_EXACT=1` still overrides every product to `matvec_precise`; `ARES_DS4_EXACT=2` with
+`ARES_DS4_F32_CLASSES=all` produced identical hashes on all 10 prompts at 64 tokens with
+`ARES_DS4_CPU=0` (the selector covers every q8 decode product). The router keeps `matvec_precise` and the
+head keeps `matvec_exact`. Selector parsing has the unit test
+`precision_classes_tests::parses_named_classes_and_groups` in
+`crates/model/src/deepseek41/runtime/part.rs`.
+
+### Machine, build, prompts and logs
+
+- Machine and model: as PHASE 0 (RTX 2080 Ti 22 GiB, Turing sm_75, Ryzen 7 3700X, 62 GiB
+  RAM, UD-IQ1_S 216.98 GiB). Debug server built at base `6a7852b` plus this working tree,
+  `ARES_CUDA_ARCHS=75`. No drafter; standalone port 18083; `--ram 50G --context 131072
+  --parallel 1 --batch-size 1024 --ubatch-size 1024 --devices 0 --backend cuda`; fresh cache
+  per server run.
+- Command (per configuration): `ARES_DS4_F32_CLASSES=<classes> ARES_DS4_CPU=0 <binary>
+  --model <GGUF> --cache <fresh> --ram 50G --context 131072 --parallel 1 --batch-size 1024
+  --ubatch-size 1024 --devices 0 --backend cuda --drafters none --host 127.0.0.1 --port
+  18083`. Speed/ABAB runs omit `ARES_DS4_CPU=0` (default measured path) and logprobs.
+- Fixed Gate 1 prompt set `/tmp/ares-decode-precision-run/gate_prompts.json`: 10 raw
+  `/v1/completions` prompts at `temperature=0`, max 128 tokens: `en_sky` (en), `en_debug`
+  (en), `de_himmel` (de), `de_tests` (de list), `fr_ciel` (fr), `code_python` (code),
+  `code_rust` (code), `list_coffee` (en list), `table_lang` (en table), `mix_http`
+  (en+de). A 64-token pass with `logprobs=5` was used for near-tie inspection; the bisect
+  screening used 64/128 tokens and the final coherence table uses 128.
+- `ARES_DS4_CPU=0` was used for the precision bisect because the default `measured` CPU
+  path rarely changed tokens (`list_coffee` under q8, `code_python` under EXACT=2, and
+  `en_sky`/`code_rust` under `q_a,shared`); Gate 0 measured only ~0.01 CPU experts/token.
+  The final `q_a,shared` 128-token gate was also run with the default measured path and was
+  10/10 coherent.
+- Logs and raw artifacts: `/tmp/ares-decode-precision-run/` (dev machine only, not in the
+  repository): `run_gate.py`, `gate_prompts.json`, per-run `server.log`, `summary.json`,
+  `response_*.json`, `text_*.txt`, and the captured stdout `*.out`.
+- llama.cpp/Maya with the same IQ1_S was not run: a 216.98 GiB model on a 62 GiB CPU host
+  has no practical fast reference path here; this remains a blocker for attributing the
+  loop to the quant itself versus the engine.
+
+### Gate 1 coherence table (128 tokens, `ARES_DS4_CPU=0`)
+
+Deterministic greedy hashes; `LOOP` marks a degenerate repetition. Full f32 is
+`ARES_DS4_EXACT=2` (identical to `ARES_DS4_F32_CLASSES=all`). `q_a,shared` is the best
+coherent minimal set.
+
+| Prompt | Lang | q8 | full f32 | `q_a,shared` |
+| --- | --- | --- | --- | --- |
+| en_sky | en | `dc9b40c15880d02a` OK | `8e213e1175f2d4e1` OK | `01bcc46a2cd8ec5d` OK |
+| en_debug | en | `bd8158c70c679df7` OK | `6efa9d67051dc79d` OK | `6806e6b635e6973b` OK |
+| de_himmel | de | `e9b345ad8487e438` **LOOP** | `af39b53f05300d36` OK | `1bc1ba3d493366cf` OK |
+| de_tests | de | `0d72dcfb75e7004e` OK | `520d03101aedab2d` OK | `1b4cd02820c088b1` OK |
+| fr_ciel | fr | `482f52f0758278af` OK | `0fe6715d260fa2a5` OK | `9c9099fa2646883b` OK |
+| code_python | code | `61b3d805f2044c78` OK | `61b3d805f2044c78` OK | `d57d3f4b9fc49b83` OK |
+| code_rust | code | `e3fd4b50fdfe4372` OK | `e3fd4b50fdfe4372` OK | `0a9818b913e9dc1d` OK |
+| list_coffee | en/list | `5d4b0a95d871deae` OK | `a71949db6de59d42` OK | `58b0a94748ede19b` OK |
+| table_lang | en/format | `70076cac4ff8e251` OK | `05346ff047286228` OK | `70076cac4ff8e251` OK |
+| mix_http | mix | `5f615423b9fa35b3` OK | `a08dfa546d9a98d9` OK | `d7c358dea6e9472d` OK |
+
+q8 `de_himmel` is `## 4.1.2.2.2.2...` (same loop as Gate 0; also at 64 tokens). Full f32 and
+`q_a,shared` had no loop or repetition on any prompt. With the default measured CPU path,
+`q_a,shared` was also 10/10 coherent; `en_sky` (`f0e87d742c49e423`) and `code_rust`
+(`8f114c61645cb39a`) changed hashes from the CPU=0 run via the rare CPU path.
+
+Near-tie check (first 64 generated tokens, `q_a,shared` default measured against
+`EXACT=2` at 64 tokens with `logprobs=5`): first differences are top-2 or within ~0.8 nats
+on `en_debug` (`working` -0.749 vs `failing` -0.779), `de_tests` (`reduz` -1.221 vs
+`erkennen` -1.496), `fr_ciel` (` ?\n\n` -2.010 vs ` :` -2.364), `code_python` (`Return`
+-0.560 vs `Reverse` -0.873), `list_coffee` (`usually` -1.201 vs `using` -1.269),
+`table_lang` (`el` -0.592 vs `mundo` -0.819), `mix_http` (`HTTP` -1.422 vs `-` -1.630),
+and `de_himmel` (` ` -1.552 vs ` Antwort` -2.321); `code_rust` agrees for all 64 tokens.
+`en_sky` has `Earth` -2.856 vs `air` -0.614 in the reference logprobs (both correct
+synonyms for the atmosphere, not a wrong fact). The differing outputs were reviewed and
+none was wrong.
+
+### Bisect results
+
+Selected single classes and combinations, screened at 64 tokens and confirmed at 128 for
+survivors (`ARES_DS4_CPU=0`; `loop` means coherent=no):
+
+| Class set | 64 tokens | 128 tokens | Note |
+| --- | --- | --- | --- |
+| `none` (q8) | 9/10 | 9/10 | `de_himmel` loop |
+| `all` / EXACT=2 | 10/10 | 10/10 | full f32 reference; hashes match |
+| `compressor` | same as q8 | - | BF16 path already f32; no effect |
+| `indexer` | same as q8 | - | BF16 path already f32; no effect |
+| `experts` | 9/10 | - | same `de_himmel` loop as q8; not the cause |
+| `shared` | 9/10 | - | `de_himmel` loop |
+| `output_a` | 9/10 | - | `de_himmel` loop |
+| `output_b` | 8/10 | - | `de_himmel` and `fr_ciel` loops |
+| `engram` | 9/10 | - | fixes DE, `fr_ciel` loops |
+| `q_a` | 10/10 | 9/10 | `fr_ciel` repeats at 128 |
+| `kv` | 10/10 | 9/10 | `fr_ciel` repeats at 128 |
+| `q_b` | 10/10 | 10/10 | coherent; slower |
+| `attn_out` | 10/10 | 10/10 | coherent; slower |
+| `attn` | 9/10 | - | `de_himmel` loop |
+| `q_a,shared` | - | 10/10 | cheapest coherent pair; default measured also 10/10 |
+| `q_a,kv`, `q_a,engram`, `kv,engram`, `q_a,kv,engram` | - | loops | DE/FR loops |
+| `kv,output_a`, `q_a,output_a` | - | loops | DE/FR headings loop |
+| `engram,shared`, `kv,shared` | - | loops | DE loop |
+| `engram,attn_out` | 8/10 | - | DE and FR loops |
+| `attn,shared` | 9/10 | - | FR loop |
+| `attn,engram,shared` (all dense, experts q8) | 9/10 | - | DE loop |
+
+The sensitivity is non-monotonic: adding more f32 classes can turn a coherent output into
+a loop (`attn_out` coherent, `engram,attn_out` loops; `q_a` 10/10 at 64, 9/10 at 128; all
+dense with q8 experts loops DE while full f32 including experts is coherent). The plan's
+"dense exact, experts q8" hypothesis is therefore not sufficient on this gate set; the
+smallest-coverage coherent set is the pair `q_a,shared` (q_a 6.55M weights/layer plus
+shared gate/up/down 35.4M/layer, about the same promoted weight count as `q_b` alone and
+less than `attn_out`). The single-class coherent sets are `q_b` and `attn_out`, useful as
+controls but costlier.
+
+### Throughput (4K, 128 tokens, EN/DE/code, default CPU measured)
+
+All rows are raw completions, greedy, no drafter, fresh cache, `--ram 50G`; load is load1
+before->after from `/proc/loadavg` (the host was shared with unrelated CPU builds, causing
+spikes; quiet adjacent A2/B2 is the cleanest pair). `tok/s` is the server's decode rate.
+
+| Run | Configuration | EN | DE | code | load1 (range) |
+| --- | --- | ---: | ---: | ---: | --- |
+| A1 | q8 default | 7.445 | 7.775 | 5.808 | 6.2-18.8 |
+| B1 | `ARES_DS4_F32_CLASSES=q_a,shared` | 7.091 | 7.197 | 5.712 | 8.0-23.9 |
+| A2 | q8 default | 7.448 | 7.742 | 5.728 | 4.5-19.3 |
+| B2 | `ARES_DS4_F32_CLASSES=q_a,shared` | 7.442 | 7.724 | 5.837 | 3.5-8.1 |
+| A3 | q8 default | 7.626 | 8.015 | 5.987 | 3.5-16.4 |
+| B3 | `ARES_DS4_F32_CLASSES=q_a,shared` | 3.573 | 7.882 | 5.820 | 5.4-18.3 |
+| once | q_b | 4.426 (stop at 13) | 7.161 | 5.504 | 3.9-4.2 |
+| once | attn_out | 6.491 | 6.750 | 5.158 | 3.5-5.7 |
+| once | full f32 (`all`) | 4.621 | stop at 1 token | 3.986 | 4.4-6.3 |
+| once | q_a,shared (earlier) | 7.284 | 7.546 | 5.679 | 8.4-28.2 |
+
+The quiet adjacent A2/B2 pair is parity within noise (EN -0.1 %, DE -0.2 %, code +1.9 %).
+The full set's medians are also close (q8 7.445/7.775/5.808; `q_a,shared`
+7.091/7.724/5.820 for EN/DE/code), with B3's EN outlier and B1/A1/B2 DE spikes driven by
+host load. `q_b` and `attn_out` are measurably slower; full f32 matches Gate 0's ~4.5 EN /
+~3.9 code tok/s. All four 4K-128 runs of q8 and `q_a,shared` produced identical token hashes
+(`4abbb1040580db1e` EN, `00d9c17512c18909` DE, `9628589954d9845c` code). The full f32 DE
+stop at one token reproduces Gate 0's EXACT=2 DE behavior.
+
+### Findings, recommendation and open items
+
+- **Quality:** q8 fails 1/10 (`de_himmel`); full f32 and `q_a,shared` pass 10/10 at 128
+  tokens. `q_a,shared` has the best speed/cost among coherent sets; `q_b` and `attn_out`
+  are single-class coherent controls but slower (q_b ~4-8 % on DE/code, attn_out ~10-13 %).
+- **Default:** the selector defaults to q8 unchanged; no class is promoted without
+  `ARES_DS4_F32_CLASSES`. Proposed candidate for a new default is `q_a,shared` (f32 exact
+  for q_a and the shared expert), pending a quiet-host A B A B at 4K and a 32K run; do not
+  enable `attn,engram,shared` (dense-only) or combinations with `experts` blindly, since
+  the loops are non-monotonic on this quant.
+- **Head/router/HC:** already exact by construction (head `matvec_exact` f32, router
+  `matvec_precise` f64, HC/Engram gate f32/f64); they need no selector promotion.
+- **Open:** repeat A B A B at 4K/32K on a quiet host, check 256-512 token gate prompts with
+  `q_a,shared`, and compare the same IQ1_S on llama.cpp/Maya when a fast reference is
+  available. Host checks and unit tests for the selector were run; no full GPU suite was
+  run (only the real-model server gate and bisect above).
+
 ## Phase 4 flags
 
 Status: code compiling and host checks run; no GPU measurements yet. The worktree is
