@@ -1,5 +1,5 @@
-// Dumps what llama.cpp computes for a qwen4exp model on the CPU, so that the Rust
-// reference (crates/model, qwen4exp) can be compared with it layer by layer.
+// Dumps what llama.cpp computes for a qwen4exp or nemochonk model on the CPU, so that the
+// Rust reference (crates/model, qwen4exp and nemochonk) can be compared with it layer by layer.
 //
 // Built against the headers and shared libraries of a llama.cpp build tree, which is
 // only read. See README.md for the build and the runs.
@@ -7,12 +7,18 @@
 //   q4capture -m model.gguf -ngl 0 -dev none -t 6 -c 1024 -b 512 -ub 512 -fa off -ctk f32 -ctv f32
 //
 // Environment:
-//   CAP_TOKENS  file with the token ids, separated by white space (required)
+//   CAP_TOKENS  file with the token ids, separated by white space (required, or CAP_TEXT)
+//   CAP_TEXT    text instead, which the model's own vocabulary cuts into tokens
 //   CAP_OUT     output directory, created by the caller (required)
 //   CAP_CHUNK   how many tokens go into one decode call (default: all of them at once);
 //               1 feeds the sequence token by token
 //   CAP_NODES   comma separated names or name prefixes of graph nodes to keep besides the
 //               default set; a name is "<what>-<layer>" or "<what>" (default: none)
+//   CAP_DRAFT   how many links the model's MTP block drafts behind the sequence (default: the
+//               block is not run). The block is the one in the model's file, or that of the
+//               file CAP_BLOCK names, a file of the block alone. It first runs
+//               every cell of the sequence whose next token is known, in one call, then the
+//               links one by one, each from its own state and its own largest logit
 //   CAP_LIST    "1" prints name, operator, type and shape of every node of the first call
 //
 // Every kept node is written as one file "<name>.<k>.<type>": k counts the nodes of that
@@ -32,7 +38,9 @@
 //   indexer_score-<layer>   [blocks, rows]  block scores (times 1/sqrt(ID); -inf = not visible)
 //   indexer_top_k-<layer>   [blocks kept, rows] i32
 //   result_norm             [N, rows]       the final read
-// and "logits.f32" [rows][V] through the API, "tokens.txt".
+// and "logits.f32" [rows][V] through the API, "tokens.txt". With CAP_DRAFT the block's cells and
+// links are further calls: "draft-logits.f32" [rows - 1 + links][V], and "draft-tokens.txt", the
+// token each of them is paired with.
 //
 // All rows are flagged as outputs so that the last layer is not narrowed to the rows that
 // need logits (crop_before_nextn in llama-graph.h).
@@ -42,6 +50,7 @@
 #include "log.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <clocale>
 #include <cstdio>
 #include <cstdlib>
@@ -121,7 +130,8 @@ int main(int argc, char ** argv) {
     std::setlocale(LC_NUMERIC, "C");
     const char * out = getenv("CAP_OUT");
     const char * tokens_path = getenv("CAP_TOKENS");
-    if (!out || !tokens_path) { fprintf(stderr, "set CAP_OUT and CAP_TOKENS\n"); return 1; }
+    const char * text = getenv("CAP_TEXT");
+    if (!out || !tokens_path == !text) { fprintf(stderr, "set CAP_OUT and one of CAP_TOKENS and CAP_TEXT\n"); return 1; }
     Cap cap;
     cap.out = out;
     cap.list = getenv("CAP_LIST") && !strcmp(getenv("CAP_LIST"), "1");
@@ -139,6 +149,9 @@ int main(int argc, char ** argv) {
     params.cb_eval = cb_eval;
     params.cb_eval_user_data = &cap;
     params.warmup = false;
+    const int links = getenv("CAP_DRAFT") ? atoi(getenv("CAP_DRAFT")) : 0;
+    const char * block = getenv("CAP_BLOCK");
+    params.load_mtp = links > 0 && !block;
 
     auto llama_init = common_init_from_params(params);
     auto * model = llama_init->model();
@@ -147,7 +160,9 @@ int main(int argc, char ** argv) {
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
 
     std::vector<llama_token> tokens;
-    {
+    if (text) {
+        tokens = common_tokenize(ctx, text, true, true);
+    } else {
         std::ifstream in(tokens_path);
         if (!in) { fprintf(stderr, "cannot read %s\n", tokens_path); return 1; }
         long v;
@@ -157,6 +172,9 @@ int main(int argc, char ** argv) {
     const int chunk = getenv("CAP_CHUNK") ? atoi(getenv("CAP_CHUNK")) : n;
     printf("%d tokens in calls of %d, vocab %d, layers %d\n", n, chunk, n_vocab, (int) llama_model_n_layer(model));
 
+    const int n_state = links > 0 ? (int) llama_model_n_embd_nextn(model) : 0;
+    if (links > 0) llama_set_embeddings_nextn(ctx, true, false);
+    std::vector<float> states;  // what the MTP block starts from, a row per token
     std::vector<float> logits;
     for (int at = 0; at < n; at += chunk) {
         const int m = std::min(chunk, n - at);
@@ -170,8 +188,66 @@ int main(int argc, char ** argv) {
         for (int i = 0; i < m; ++i) {
             const float * l = llama_get_logits_ith(ctx, i);
             logits.insert(logits.end(), l, l + n_vocab);
+            if (links > 0) {
+                const float * h = llama_get_embeddings_nextn_ith(ctx, i);
+                states.insert(states.end(), h, h + n_state);
+            }
         }
         cap.call++;
+    }
+
+    if (links > 0) {
+        auto cparams = common_context_params_to_llama(params);
+        cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        cparams.ctx_other = ctx;
+        llama_model * holder = model;
+        if (block) {
+            auto mparams = common_model_params_to_llama(params);
+            mparams.load_mtp = true;
+            holder = llama_model_load_from_file(block, mparams);
+            if (!holder) { fprintf(stderr, "cannot load %s\n", block); return 1; }
+        }
+        llama_context * mtp = llama_init_from_model(holder, cparams);
+        if (!mtp) { fprintf(stderr, "no MTP context\n"); return 1; }
+        llama_set_embeddings_nextn(mtp, true, false);
+        auto largest = [&](const float * l) { return (llama_token) (std::max_element(l, l + n_vocab) - l); };
+        std::vector<float> draft;
+        std::string paired;
+        std::vector<float> state;
+        // the block's rows [at, at + m) from the states h, paired with the tokens t
+        auto run = [&](int at, int m, const float * h, const llama_token * t) {
+            cap.seen.clear();
+            common_batch batch(mtp);
+            for (int i = 0; i < m; ++i) {
+                batch.add(t[i], at + i, 0, true);
+                batch.set_embd_state(i, {h + (size_t) i * n_state, 1, (size_t) n_state});
+                paired += std::to_string(t[i]) + " ";
+            }
+            if (llama_process(mtp, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                fprintf(stderr, "the MTP block failed at cell %d\n", at);
+                exit(1);
+            }
+            for (int i = 0; i < m; ++i) {
+                const float * l = llama_get_logits_ith(mtp, i);
+                draft.insert(draft.end(), l, l + n_vocab);
+            }
+            const float * s = llama_get_embeddings_nextn_ith(mtp, m - 1);
+            state.assign(s, s + n_state);
+            cap.call++;
+        };
+        if (n > 1) run(0, n - 1, states.data(), tokens.data() + 1);
+        state.assign(states.end() - n_state, states.end());
+        llama_token token = largest(logits.data() + (size_t) (n - 1) * n_vocab);
+        for (int link = 0; link < links; ++link) {
+            const std::vector<float> h = state;
+            run(n - 1 + link, 1, h.data(), &token);
+            token = largest(draft.data() + draft.size() - n_vocab);
+        }
+        write_file(cap.out + "/draft-logits.f32", draft.data(), draft.size() * sizeof(float));
+        paired += "\n";
+        write_file(cap.out + "/draft-tokens.txt", paired.data(), paired.size());
+        llama_free(mtp);
+        if (block) llama_model_free(holder);
     }
 
     for (auto & [key, buf] : cap.data) write_file(cap.out + "/" + key, buf.data(), buf.size());
