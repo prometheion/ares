@@ -1995,8 +1995,37 @@ impl<B: MixtureGpu> Part<B> {
                     }
                 }
             }
-            for (r, meta) in metas.iter().enumerate() {
+            let mut verify_starts = vec![0u32; rows];
+            for i in 0..record.segments() {
+                let segment = record.segment(i);
+                if segment.direct || segment.n_rows == 0 {
+                    continue;
+                }
+                let n = segment.n_rows;
+                let start = segment.row0 as usize;
+                if start + n as usize > rows {
+                    continue;
+                }
+                if self.verify_group_eligible(&metas, &direct_row, start, n) {
+                    verify_starts[start] = n;
+                }
+            }
+            let mut r = 0usize;
+            while r < rows {
+                let meta = &metas[r];
                 if meta.skip {
+                    r += 1;
+                    continue;
+                }
+                let group = verify_starts[r];
+                if group > 0 {
+                    if let Err(error) = self.enqueue_verify_group(step, r, group, &metas) {
+                        let _ = step.stream.synchronize();
+                        result = Err(error);
+                        break;
+                    }
+                    self.usage.end_rows(group as u64);
+                    r += group as usize;
                     continue;
                 }
                 self.store.device_mut(0).fence(step.stream).map_err(store_error)?;
@@ -2018,6 +2047,7 @@ impl<B: MixtureGpu> Part<B> {
                     }
                 }
                 self.usage.end_row();
+                r += 1;
             }
         }
         if result.is_ok()

@@ -495,12 +495,19 @@ precise BF16 product, one row at a time; token choice and the confidence head ru
 Base logits are read back once per pass and the bias once per draft. A GPU test holds the draft
 pass against the CPU reference on the real drafter file (`ARES_TEST_DSPARK_FILE`).
 
-A verify window (`!segment.direct`) runs row by row as before, but its host slot state and the
-device slot extent after every row are kept in a rollback buffer. The next record's commit restores
-the snapshot after the accepted rows, rebuilds the host and Engram state from the tokens of those
-rows and seeds the DSpark rings from their taps; rejected rows leave no trunk state, ring cell or
-page state behind. The ring is not part of a prompt-cache checkpoint yet (a restored sequence may
-propose stale drafts; verification still keeps the output exact). The plan subtracts the DSpark
+An eligible verify window of 2 to 8 non-direct, non-replay rows of one slot runs layer by layer
+through the decode-exact batched path (`runtime/part/verify.rs`): dense projections, router,
+shared expert, hyper-connections and the contiguous output head use the existing decode kernels
+with `n_batch = rows` (bit-identical to one-row launches), while attention, compressor, indexer
+selection, window writes and the routed experts stay row-ordered inside each layer; any window
+that does not qualify falls back to the serial row loop. The host slot state and the device slot
+extent after every row are kept in a rollback buffer: for a batched window the per-row snapshots
+are filled from the window's saved window-cell and pending-input deltas, so the commit semantics
+are unchanged. The next record's commit restores the snapshot after the accepted rows, rebuilds
+the host and Engram state from the tokens of those rows and seeds the DSpark rings from their
+taps; rejected rows leave no trunk state, ring cell or page state behind. The ring is not part of a
+prompt-cache checkpoint yet (a restored sequence may propose stale drafts; verification still keeps
+the output exact). The plan subtracts the DSpark
 weights and scratch from VRAM before sizing the trunk's expert slots and logs `dspark_bytes`.
 
 ## Drafters as kinds

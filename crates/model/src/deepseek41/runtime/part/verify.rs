@@ -11,15 +11,20 @@
 
 use std::time::Instant;
 
+use ares_core::GgmlType;
 use ares_gpu::{
     DeepSeek41Kernels as _, DeviceBuffer as _, DevicePtr, ENTRY_CELLS, Kernels as _,
     PinnedBuffer as _, Stream as _,
 };
-use ares_runtime::ModelError;
+use ares_runtime::{ModelError, StepContext};
 
 use crate::deepseek41::config::Config;
-use crate::deepseek41::runtime::load::cache_geometry;
+use crate::deepseek41::runtime::late::LayerWork;
+use crate::deepseek41::runtime::load::{EngramLayout, IndexerLayout, LayerLayout, cache_geometry};
 use crate::deepseek41::runtime::select;
+use crate::mixture::MixtureGpu;
+
+use super::{Part, RowMeta, STORE_WAIT, Selected, exact_mode, put_u32, store_error};
 
 const ALIGN: u64 = 256;
 
@@ -206,13 +211,13 @@ impl VerifyFrame {
 
 /// The device scratch and pinned router staging of the batched verification
 /// path.
-pub(super) struct VerifyRuntime<B: crate::mixture::MixtureGpu> {
+pub(super) struct VerifyRuntime<B: MixtureGpu> {
     pub(super) frame: VerifyFrame,
     pub(super) scratch: B::DeviceBuffer,
     pub(super) router_stage: B::PinnedBuffer,
 }
 
-impl<B: crate::mixture::MixtureGpu> VerifyRuntime<B> {
+impl<B: MixtureGpu> VerifyRuntime<B> {
     pub(super) fn new(device: &B::Device, frame: VerifyFrame) -> Result<Self, ModelError> {
         let scratch = B::DeviceBuffer::new(device, frame.bytes)?;
         let router_stage = B::PinnedBuffer::new(device, frame.router_stage_bytes as usize)?;
@@ -234,10 +239,1670 @@ pub(super) fn pinned_bytes(config: &Config, max_rows: u32) -> u64 {
     (rows * config.experts.count as u64 * 4).max(16)
 }
 
-// Keep the time import used while the path is built in the next commit.
-#[allow(dead_code)]
-fn _wait_const() -> std::time::Duration {
-    super::STORE_WAIT
+impl<B: MixtureGpu> Part<B> {
+    fn verify_at(&self, offset: u64) -> DevicePtr {
+        self.verify.as_ref().expect("verification scratch").at(offset)
+    }
+
+    /// Whether the rows `r0..r0+rows` of `metas` form one eligible verify
+    /// window: same slot, contiguous positions, 2 to 8 non-direct, non-replay
+    /// rows with wanted logits, no prune or route prior, a sliding window wide
+    /// enough for the group and every layer Full. Such a window takes the
+    /// decode-exact batched dense, router, shared-expert and
+    /// hyper-connection path; anything else keeps the serial row path.
+    pub(super) fn verify_group_eligible(
+        &self,
+        metas: &[RowMeta],
+        direct_row: &[bool],
+        r0: usize,
+        rows: u32,
+    ) -> bool {
+        if self.verify.is_none() || self.dspark.is_none() {
+            return false;
+        }
+        if self.prune.is_some() || self.route_prior != 0.0 {
+            return false;
+        }
+        if !(2..=VERIFY_MAX_ROWS).contains(&rows) {
+            return false;
+        }
+        let Some(slice) = metas.get(r0..r0 + rows as usize) else {
+            return false;
+        };
+        if direct_row.get(r0..r0 + rows as usize).is_none_or(|slice| slice.iter().any(|&d| d)) {
+            return false;
+        }
+        let a = &self.config.attention;
+        if a.sliding_window < rows as usize {
+            return false;
+        }
+        let n = self.config.n_embd;
+        let ff = self.config.experts.ff;
+        let q_dim = a.n_head * a.head_dim;
+        if n == 0
+            || ff == 0
+            || a.head_dim == 0
+            || a.output_groups == 0
+            || q_dim % a.output_groups != 0
+        {
+            return false;
+        }
+        let group_cols = q_dim / a.output_groups;
+        let o_lora = a.output_groups * a.output_lora_rank;
+        let widths = [n, ff, a.q_lora_rank, a.head_dim, group_cols, a.output_lora_rank, o_lora];
+        if widths.iter().any(|&w| w == 0 || !w.is_multiple_of(32)) {
+            return false;
+        }
+        if self.config.experts.shared != 1 {
+            return false;
+        }
+        if self.layout.output.n_in as usize != n
+            || self.layout.output.n_out as usize != self.config.n_vocab
+        {
+            return false;
+        }
+        let indexer_dim = a.indexer.n_head * a.indexer.key_dim;
+        for layer in &self.layout.layers {
+            if layer.q_a.n_in as usize != n
+                || layer.q_a.n_out as usize != a.q_lora_rank
+                || layer.q_b.n_in as usize != a.q_lora_rank
+                || layer.q_b.n_out as usize != q_dim
+                || layer.kv.n_in as usize != n
+                || layer.kv.n_out as usize != a.head_dim
+                || layer.router.n_in as usize != n
+                || layer.router.n_out as usize != self.config.experts.count
+                || layer.shared_gate.n_in as usize != n
+                || layer.shared_gate.n_out as usize != ff
+                || layer.shared_up.n_in as usize != n
+                || layer.shared_up.n_out as usize != ff
+                || layer.shared_down.n_in as usize != ff
+                || layer.shared_down.n_out as usize != n
+                || layer.output_a.n_in as usize != group_cols
+                || layer.output_a.n_out as usize != o_lora
+                || layer.output_b.n_in as usize != o_lora
+                || layer.output_b.n_out as usize != n
+                || layer.expert_shape.top_k as usize != self.config.experts.used
+            {
+                return false;
+            }
+            if let Some(comp) = layer.compressor {
+                if comp.kv.n_in as usize != n || comp.kv.n_out as usize != a.head_dim {
+                    return false;
+                }
+                if let Some(gate) = comp.gate
+                    && (gate.n_in as usize != n || gate.n_out as usize != a.head_dim)
+                {
+                    return false;
+                }
+            }
+            if let Some(ix) = layer.indexer {
+                if ix.q_b.n_in as usize != a.q_lora_rank
+                    || ix.q_b.n_out as usize != indexer_dim
+                    || ix.proj.n_in as usize != n
+                    || ix.proj.n_out as usize != a.indexer.n_head
+                {
+                    return false;
+                }
+                if let Some(k) = ix.k
+                    && (k.n_in as usize != a.head_dim || k.n_out as usize != a.indexer.key_dim)
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(late) = self.late {
+            if (0..self.config.n_layer).any(|layer| late.work(layer, 0, false) != LayerWork::Full) {
+                return false;
+            }
+        }
+        let base = &slice[0];
+        if base.slot >= self.max_slots || base.replay || base.skip || base.wanted.is_none() {
+            return false;
+        }
+        slice.iter().enumerate().all(|(j, meta)| {
+            meta.slot == base.slot
+                && !meta.replay
+                && !meta.skip
+                && meta.wanted.is_some()
+                && base.pos.checked_add(j as u32) == Some(meta.pos)
+        })
+    }
+
+    fn verify_pending_index(&self, layer: usize) -> Option<usize> {
+        self.pending_offsets.get(layer).copied().flatten()?;
+        let a = &self.config.attention;
+        let mut index = 0usize;
+        for &source in &a.kv_source_layers {
+            if a.compress_ratios.get(source).copied().unwrap_or(0) > 1 {
+                if source == layer {
+                    return Some(index);
+                }
+                index += 1;
+            }
+        }
+        None
+    }
+
+    fn verify_window_slices(
+        &self,
+        slot: u32,
+        layer: usize,
+        pos: u32,
+    ) -> (DevicePtr, DevicePtr, usize, usize) {
+        let head_dim = self.config.attention.head_dim as u32;
+        let geo = &self.geo;
+        let rbk = u64::from(geo.k.row_bytes(head_dim));
+        let rbv = u64::from(geo.v.row_bytes(head_dim));
+        let kmean = u64::from(geo.k.mean_bytes(head_dim));
+        let vmean = u64::from(geo.v.mean_bytes(head_dim));
+        let window = self.config.attention.sliding_window as u32;
+        let ring = (pos % window) as u64;
+        let base = self
+            .state
+            .ptr()
+            .offset(u64::from(slot) * self.slot_stride + self.window_offsets[layer]);
+        let k = base.offset(kmean + ring * rbk);
+        let v = base.offset(kmean + ENTRY_CELLS as u64 * rbk + vmean + ring * rbv);
+        (k, v, rbk as usize, rbv as usize)
+    }
+
+    fn verify_copy_window_to_delta(
+        &self,
+        stream: &B::Stream,
+        slot: u32,
+        layer: usize,
+        pos: u32,
+        delta: DevicePtr,
+        offset: u64,
+    ) -> Result<(), ModelError> {
+        let (k, v, kb, vb) = self.verify_window_slices(slot, layer, pos);
+        // SAFETY: both extents lie in the state and delta buffers and are sized
+        // by the layer window layout.
+        unsafe {
+            stream.copy(delta.offset(offset), k, kb)?;
+            stream.copy(delta.offset(offset + kb as u64), v, vb)?;
+        }
+        Ok(())
+    }
+
+    fn verify_copy_window_from_delta(
+        &self,
+        stream: &B::Stream,
+        slot: u32,
+        layer: usize,
+        pos: u32,
+        delta: DevicePtr,
+        offset: u64,
+    ) -> Result<(), ModelError> {
+        let (k, v, kb, vb) = self.verify_window_slices(slot, layer, pos);
+        // SAFETY: both extents lie in the state and delta buffers and are sized
+        // by the layer window layout.
+        unsafe {
+            stream.copy(k, delta.offset(offset), kb)?;
+            stream.copy(v, delta.offset(offset + kb as u64), vb)?;
+        }
+        Ok(())
+    }
+
+    fn verify_pending_ptr(&self, slot: u32, layer: usize) -> DevicePtr {
+        self.state.ptr().offset(
+            u64::from(slot) * self.slot_stride
+                + self.pending_offsets[layer].expect("ratio-2 source pending input"),
+        )
+    }
+
+    fn verify_copy_pending_to_delta(
+        &self,
+        stream: &B::Stream,
+        slot: u32,
+        layer: usize,
+        delta: DevicePtr,
+        offset: u64,
+    ) -> Result<(), ModelError> {
+        let bytes = self.config.n_embd * 4;
+        let pending = self.verify_pending_ptr(slot, layer);
+        // SAFETY: both extents hold one pending row of `n_embd` f32 values.
+        unsafe { stream.copy(delta.offset(offset), pending, bytes)? };
+        Ok(())
+    }
+
+    fn verify_copy_pending_from_delta(
+        &self,
+        stream: &B::Stream,
+        slot: u32,
+        layer: usize,
+        delta: DevicePtr,
+        offset: u64,
+    ) -> Result<(), ModelError> {
+        let bytes = self.config.n_embd * 4;
+        let pending = self.verify_pending_ptr(slot, layer);
+        // SAFETY: both extents hold one pending row of `n_embd` f32 values.
+        unsafe { stream.copy(pending, delta.offset(offset), bytes)? };
+        Ok(())
+    }
+
+    fn verify_product_of_prepared(
+        &self,
+        step: &StepContext<'_, B>,
+        ty: GgmlType,
+        w: DevicePtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_batch: u32,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller sizes `act`, `w` and `y` for `n_batch` rows; the
+        // kernel choice is the one of `product_of_prepared`.
+        unsafe {
+            if exact_mode() == 1 {
+                self.ds4.matvec_precise(step.stream, ty, w, act, y, n_in, n_out, n_batch)?;
+            } else if exact_mode() == 2
+                || !<B::Kernels as ares_gpu::Kernels<B>>::has_fast_matvec(ty)
+            {
+                step.kernels.matvec_exact(step.stream, ty, w, act, y, n_in, n_out, n_batch)?;
+            } else {
+                step.kernels.matvec(step.stream, ty, w, act, y, n_in, n_out, n_batch)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_engram_row(
+        &mut self,
+        step: &StepContext<'_, B>,
+        ef: EngramLayout,
+        r: usize,
+        metas_len: usize,
+        h_row: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let e = self.config.engram.as_ref().expect("Engram layout with configuration");
+        let row_bytes = super::engram::row_bytes(e)
+            .map_err(|x| ModelError::Invalid(format!("Engram row size: {x}")))?;
+        let cols = e.cols();
+        let layers = e.layers.len().max(1);
+        let layer_bytes = self.engram_row_bytes / layers as u64;
+        let layer_at =
+            ef.layer_index as u64 * metas_len as u64 * layer_bytes + r as u64 * layer_bytes;
+        let staged = self.engram_dev.as_ref().expect("Engram staging").ptr().offset(layer_at);
+        let rows_out = self.at(self.frame.engram_rows);
+        let kv_out = self.at(self.frame.engram_kv);
+        let row_dim = e.row_dim as u32;
+        let n = self.config.n_embd as u32;
+        let hc = self.config.hyper_connection.count as u32;
+        let eps = self.config.rms_eps;
+        // SAFETY: staged holds `cols` IQ4_NL rows of the layer, the outputs have
+        // the sizes the Engram kernels read and write, and `h_row` is the row's
+        // `hc` streams.
+        unsafe {
+            self.ds4.engram_dequant(
+                step.stream,
+                staged,
+                rows_out,
+                cols as u32,
+                row_bytes as u32,
+                row_dim,
+                GgmlType::IQ4_NL,
+            )?;
+            self.matvec(step, &ef.kv, rows_out, kv_out)?;
+            self.ds4.engram_gate(step.stream, h_row, kv_out, self.dense(ef.gate), hc, n, 1, eps)?;
+        }
+        Ok(())
+    }
+
+    /// Scores and selects one row's compressed cells with the layout of
+    /// [`Part::select_cells_for_row`], using the row's precomputed indexer
+    /// query and its own cells and candidate-mask buffers so the selections of
+    /// the rows of a layer do not overwrite one another.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_select_cells_row(
+        &mut self,
+        step: &StepContext<'_, B>,
+        layer: usize,
+        ix: IndexerLayout,
+        source_layer: usize,
+        slot: u32,
+        cells: u32,
+        x: DevicePtr,
+        iq: DevicePtr,
+        cells_out: DevicePtr,
+        mask_out: DevicePtr,
+        selected: &mut Selected,
+    ) -> Result<(), ModelError> {
+        let a = self.config.attention.indexer.clone();
+        let key_dim = a.key_dim as u32;
+        let n_head = a.n_head as u32;
+        let top_k = a.top_k as u32;
+        let candidate_source = a.candidate_source_layer;
+        let candidate_top_blocks = a.candidate_top_k_blocks as u32;
+        let candidate_block = a.candidate_block_size as u32;
+        let score_stride = self.selection.score_stride;
+        let max_blocks = self.selection.max_blocks;
+        let mask_words = self.selection.mask_words;
+        let cell_stride = self.selection.cell_stride;
+        let key_pool = self.key_pool(step.pages, source_layer).ok_or_else(|| {
+            ModelError::Invalid(format!("layer {source_layer}: no indexer key pool"))
+        })?;
+        let iw = self.at(self.frame.iw);
+        let scores = self.scores_dev.ptr();
+        let n_cells_ptr = self.select_scalars_dev.ptr();
+        let n_blocks_ptr = self.select_scalars_dev.ptr().offset(4);
+        let counts_ptr = self.select_scalars_dev.ptr().offset(8);
+        let block_scores = self.block_scores_dev.ptr();
+        let n_blocks = cells.div_ceil(candidate_block);
+        {
+            let stage = &mut self.select_scalars_stage[..16];
+            put_u32(stage, 0, cells);
+            put_u32(stage, 4, n_blocks);
+            put_u32(stage, 8, 0);
+            put_u32(stage, 12, 0);
+        }
+        // SAFETY: the pinned scalar stage holds 16 bytes and is not changed
+        // until the selection kernels have been synchronized below.
+        unsafe {
+            step.stream.copy_from_host(
+                self.select_scalars_dev.ptr(),
+                self.select_scalars_stage.as_ptr(),
+                16,
+            )?;
+        }
+        self.matvec(step, &ix.proj, x, iw)?;
+        let wscale = (f64::from(key_dim).powf(-0.5) * f64::from(n_head).powf(-0.5)) as f32;
+        let mask_arg = if layer > candidate_source {
+            if !selected.candidate {
+                return Err(ModelError::Invalid(format!(
+                    "layer {layer}: the candidate mask of layer {candidate_source} is not computed"
+                )));
+            }
+            Some(mask_out)
+        } else {
+            None
+        };
+        // SAFETY: the query, weights, key pool and mirrored key table hold the
+        // visible cells; the row's buffers are sized by `SelectionLayout`.
+        unsafe {
+            self.ds4.indexer_score(
+                step.stream,
+                iq,
+                iw,
+                wscale,
+                key_pool,
+                self.key_tables.ptr(),
+                slot * self.table_stride,
+                key_dim,
+                n_head,
+                n_cells_ptr,
+                mask_arg,
+                candidate_block,
+                mask_words,
+                1,
+                cells,
+                scores,
+                score_stride,
+            )?;
+            if layer == candidate_source {
+                self.ds4.candidate_max(
+                    step.stream,
+                    scores,
+                    n_cells_ptr,
+                    block_scores,
+                    1,
+                    score_stride,
+                    max_blocks,
+                    candidate_block,
+                )?;
+                self.ds4.candidate_blocks(
+                    step.stream,
+                    block_scores,
+                    n_blocks_ptr,
+                    mask_out,
+                    1,
+                    max_blocks,
+                    candidate_top_blocks,
+                    mask_words,
+                )?;
+            }
+            self.ds4.select_cells(
+                step.stream,
+                scores,
+                n_cells_ptr,
+                cells_out,
+                counts_ptr,
+                1,
+                score_stride,
+                top_k,
+                cell_stride,
+            )?;
+        }
+        if layer == candidate_source {
+            selected.candidate = true;
+        }
+        let cell_bytes = cell_stride as usize * 4;
+        // SAFETY: the selection kernels have run on this stream before these
+        // copies read their outputs; the pinned buffers hold the bytes read.
+        unsafe {
+            step.stream.copy_to_host(self.select_counts_stage.as_mut_ptr(), counts_ptr, 4)?;
+            step.stream.copy_to_host(
+                self.select_cells_stage.as_mut_ptr(),
+                cells_out,
+                cell_bytes,
+            )?;
+        }
+        step.stream.synchronize()?;
+        let mut count_bytes = [0u8; 4];
+        count_bytes.copy_from_slice(&self.select_counts_stage[..4]);
+        let count = u32::from_le_bytes(count_bytes);
+        if count > top_k || count > cells {
+            return Err(ModelError::Invalid(format!(
+                "layer {layer}: indexer selected {count} cells of at most {top_k} top-k and {cells} visible"
+            )));
+        }
+        let mut chosen = Vec::with_capacity(count as usize);
+        for chunk in self.select_cells_stage[..count as usize * 4].as_chunks::<4>().0 {
+            let cell = u32::from_le_bytes(*chunk);
+            if cell >= cells {
+                return Err(ModelError::Invalid(format!(
+                    "layer {layer}: selected cell {cell} is beyond the {cells} visible cells"
+                )));
+            }
+            chosen.push(cell);
+        }
+        let (_, total) = select::cell_ranges(&chosen);
+        if total == 0 {
+            return Err(ModelError::Invalid(format!(
+                "layer {layer}: the indexer selected no cells of {cells}"
+            )));
+        }
+        selected.ready = true;
+        selected.count = total;
+        Ok(())
+    }
+
+    /// The stateful attention half of one row of a batched verify layer: the
+    /// window store, compressor, indexer selection and exact attention, in
+    /// the order of [`Part::attention`], with the queries, shared K/V and
+    /// indexer query already computed for all rows of the layer.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_attention_row(
+        &mut self,
+        step: &StepContext<'_, B>,
+        r: usize,
+        layer: usize,
+        lw: &LayerLayout,
+        ratio: usize,
+        slot: u32,
+        pos: u32,
+        replay: bool,
+        x: DevicePtr,
+        q: DevicePtr,
+        kv: DevicePtr,
+        iq: Option<DevicePtr>,
+        o: DevicePtr,
+        cells_out: DevicePtr,
+        mask_out: DevicePtr,
+        selected: &mut Selected,
+    ) -> Result<(), ModelError> {
+        let eps = self.config.rms_eps;
+        let n = self.config.n_embd;
+        let head_dim = self.config.attention.head_dim;
+        let rope_dim = self.config.attention.rope_dim;
+        let sliding_window = self.config.attention.sliding_window;
+        let top_k = self.config.attention.indexer.top_k;
+        let is_kv_source = self.config.attention.is_kv_source(layer);
+        let is_indexer_source = self.config.attention.is_indexer_source(layer);
+        let source_layer = self.config.attention.kv_source_of[layer].unwrap_or(layer);
+        let stream = step.stream;
+        let rope = self.at(self.frame.rope);
+        let pos_ptr = self.positions_dev.ptr().offset(r as u64 * 4);
+        let rot_ptr = if ratio > 1 { self.rot_dev.ptr().offset(r as u64 * 4) } else { pos_ptr };
+
+        let window_cap = sliding_window as u32;
+        let ring = pos % window_cap;
+        // SAFETY: the window pool slot and table entry exist for `slot`; the
+        // geometry is the same converted f16 geometry as the pages.
+        unsafe {
+            self.ds4.store_entry_rows(
+                stream,
+                kv,
+                1,
+                head_dim as u32,
+                head_dim as u64,
+                None,
+                ring,
+                0,
+                self.window_tables.ptr(),
+                slot,
+                None,
+                self.window_pool_base(layer),
+                &self.geo,
+            )?;
+        }
+
+        if ratio > 0 && is_kv_source {
+            let comp = lw.compressor.ok_or_else(|| {
+                ModelError::Invalid(format!("layer {layer}: source layer has no compressor"))
+            })?;
+            let ck = self.at(self.frame.compress_kv);
+            let cg = self.at(self.frame.compress_gate);
+            let latent = self.at(self.frame.latent);
+            let mut new_cell: Option<u32> = None;
+            if ratio == 1 {
+                self.matvec(step, &comp.kv, x, ck)?;
+                // SAFETY: ck holds one row of head_dim values, latent receives
+                // the normalized latent row; compressor weights are in the arena.
+                unsafe {
+                    self.ds4.compress_pool(
+                        stream,
+                        ck,
+                        DevicePtr::NULL,
+                        self.dense(comp.norm),
+                        DevicePtr::NULL,
+                        DevicePtr::NULL,
+                        1,
+                        i64::from(pos),
+                        1,
+                        head_dim as u32,
+                        eps,
+                        latent,
+                    )?;
+                }
+                new_cell = Some(pos);
+            } else if pos.is_multiple_of(2) {
+                let pending = self.pending_ptr(slot, layer).ok_or_else(|| {
+                    ModelError::Invalid(format!("layer {layer}: no pending buffer"))
+                })?;
+                // SAFETY: both buffers hold one row of n_embd f32 values.
+                unsafe {
+                    stream.copy(pending, x, n * 4)?;
+                }
+            } else {
+                let pending = self.pending_ptr(slot, layer).ok_or_else(|| {
+                    ModelError::Invalid(format!("layer {layer}: no pending buffer"))
+                })?;
+                self.matvec(step, &comp.kv, pending, ck)?;
+                self.matvec(step, &comp.kv, x, ck.offset(head_dim as u64 * 4))?;
+                let gate = comp.gate.ok_or_else(|| {
+                    ModelError::Invalid(format!("layer {layer}: ratio 2 compressor has no gate"))
+                })?;
+                self.matvec(step, &gate, pending, cg)?;
+                self.matvec(step, &gate, x, cg.offset(head_dim as u64 * 4))?;
+                let kv_state = self.at(self.frame.compress_kv_state);
+                let gate_state = self.at(self.frame.compress_gate_state);
+                // SAFETY: the two projected rows and state buffers hold ratio
+                // (2) rows of head_dim values; latent receives one row.
+                unsafe {
+                    self.ds4.compress_pool(
+                        stream,
+                        ck,
+                        cg,
+                        self.dense(comp.norm),
+                        kv_state,
+                        gate_state,
+                        2,
+                        i64::from(pos - 1),
+                        2,
+                        head_dim as u32,
+                        eps,
+                        latent,
+                    )?;
+                }
+                new_cell = Some(pos / 2);
+            }
+            // Replay rows read the compressed cells and indexer keys that the
+            // cached pages hold and write neither; the compressor still runs
+            // to advance the pending input and the scratch.
+            if let Some(cell) = new_cell.filter(|_| !replay) {
+                if let Some(ix) = lw.indexer
+                    && let (Some(k_mat), Some(k_norm)) = (ix.k, ix.k_norm)
+                {
+                    let k_idx = self.at(self.frame.k_idx);
+                    self.matvec(step, &k_mat, latent, k_idx)?;
+                    self.rope_table(step, true, rot_ptr, true)?;
+                    let key_pool = self.key_pool(step.pages, source_layer).ok_or_else(|| {
+                        ModelError::Invalid(format!("layer {source_layer}: no key pool"))
+                    })?;
+                    // SAFETY: the key kernel reads one raw key row, the norm
+                    // vector and the rotary table, and writes into the key pool
+                    // slot the mirrored table names.
+                    unsafe {
+                        self.ds4.indexer_key_finish(
+                            stream,
+                            k_idx,
+                            self.dense(k_norm),
+                            rope,
+                            self.key_tables.ptr(),
+                            key_pool,
+                            slot * self.table_stride,
+                            cell,
+                            1,
+                            self.config.attention.indexer.key_dim as u32,
+                            rope_dim as u32,
+                            eps,
+                        )?;
+                    }
+                }
+                self.rope_table(step, true, rot_ptr, false)?;
+                // SAFETY: `latent` holds one normalized cell; the finishing
+                // kernel rotates its last rope_dim values and rounds it to fp4.
+                unsafe {
+                    self.ds4.finish_exact(
+                        stream,
+                        latent,
+                        1,
+                        head_dim as u32,
+                        head_dim as u64,
+                        None,
+                        eps,
+                        rope_dim as u32,
+                        1,
+                        Some(rope),
+                        false,
+                        2,
+                        None,
+                        0,
+                    )?;
+                }
+                let pool = self.source_pool(step.pages, layer).ok_or_else(|| {
+                    ModelError::Invalid(format!("layer {layer}: no compressed K/V pool"))
+                })?;
+                // SAFETY: the source's page table names a slot of the pool;
+                // `cell` is a completed compressed cell of this sequence.
+                unsafe {
+                    self.ds4.store_entry_rows(
+                        stream,
+                        latent,
+                        1,
+                        head_dim as u32,
+                        head_dim as u64,
+                        None,
+                        cell,
+                        0,
+                        step.tables,
+                        slot * self.table_stride,
+                        None,
+                        pool,
+                        &self.geo,
+                    )?;
+                }
+            }
+        }
+
+        let cells = select::visible_cells(pos, ratio);
+        if ratio > 0 && is_indexer_source {
+            let ix = lw.indexer.ok_or_else(|| {
+                ModelError::Invalid(format!("layer {layer}: indexer source has no indexer weights"))
+            })?;
+            if cells > 0 && top_k > 0 {
+                let iq = iq.ok_or_else(|| {
+                    ModelError::Invalid(format!("layer {layer}: indexer query not prepared"))
+                })?;
+                self.verify_select_cells_row(
+                    step,
+                    layer,
+                    ix,
+                    source_layer,
+                    slot,
+                    cells,
+                    x,
+                    iq,
+                    cells_out,
+                    mask_out,
+                    selected,
+                )?;
+            } else {
+                selected.ready = true;
+                selected.count = 0;
+            }
+        }
+
+        let need_comp = ratio > 0 && cells > 0 && top_k > 0;
+        let n_cells = if need_comp {
+            if !selected.ready || selected.count == 0 {
+                return Err(ModelError::Invalid(format!(
+                    "layer {layer}: compressed attention at position {pos} has no indexer selection"
+                )));
+            }
+            selected.count
+        } else {
+            0
+        };
+        let win_rows = (pos as usize + 1).min(sliding_window) as u32;
+        let win_pool = self.window_pool_base(layer).offset(u64::from(slot) * self.slot_stride);
+        let comp_pool = if n_cells > 0 {
+            self.source_pool(step.pages, layer).ok_or_else(|| {
+                ModelError::Invalid(format!("layer {layer}: no compressed K/V pool"))
+            })?
+        } else {
+            DevicePtr::NULL
+        };
+        let cells_ptr = if n_cells > 0 { cells_out } else { DevicePtr::NULL };
+        // SAFETY: the window and compressed pools hold the f16 rows the indices
+        // name; q, sinks and o are the row's scratch, and the selected cells lie
+        // in the step's page table.
+        unsafe {
+            self.ds4.attn_exact(
+                stream,
+                q,
+                self.dense(lw.attn_sinks),
+                win_pool,
+                pos,
+                sliding_window as u32,
+                win_rows,
+                comp_pool,
+                step.tables,
+                slot * self.table_stride,
+                self.layout.kv_entry_bytes as u32,
+                (head_dim as u32) * 2,
+                cells_ptr,
+                n_cells,
+                o,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Computes the routed-expert contribution of one row of a verify layer
+    /// and adds it to `out_row` in pick order, then adds the shared expert.
+    /// Every kernel and wait is the one of [`Part::moe`]; only the shared
+    /// expert and the router logits were prepared across the window's rows.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_moe_routed_row(
+        &mut self,
+        step: &StepContext<'_, B>,
+        layer: usize,
+        x: DevicePtr,
+        out_row: DevicePtr,
+        shared_row: DevicePtr,
+        ids: &[u32],
+        weights: &[f32],
+    ) -> Result<(), ModelError> {
+        let shape = self.layout.layers[layer].expert_shape;
+        let n = self.config.n_embd;
+        let ff = self.config.experts.ff;
+        let clamp_exp = self.config.swiglu_clamp_exp[layer];
+        let stream = step.stream;
+        let gate = self.at(self.frame.shared_gate);
+        let up = self.at(self.frame.shared_up);
+        let shared_act = self.at(self.frame.shared_act);
+        let contrib_base = self.at(self.frame.moe_contrib);
+        let (device, pool_index) = self.store.place(layer);
+        let pool = self.store.device(device).pool(pool_index).0;
+        // SAFETY: `out_row` has room for one row of `n_embd` values.
+        unsafe {
+            stream.fill(out_row, 0, n * 4)?;
+        }
+        let mut picks = ids.to_vec();
+        picks.sort_unstable();
+        picks.dedup();
+        let failed_reads = self.store.stats().failed_reads;
+        let missing = if picks.is_empty() {
+            0
+        } else {
+            let missing = self.store.routed(layer, &picks).map_err(store_error)?;
+            if missing == 0 {
+                self.store.poll().map_err(store_error)?;
+            }
+            missing
+        };
+        let resident: Vec<u32> =
+            ids.iter().copied().filter(|&expert| self.store.in_vram(layer, expert)).collect();
+        let slot_bytes = shape.slot_bytes().ok_or_else(|| {
+            ModelError::Invalid(format!("layer {layer}: expert shape has no slot"))
+        })?;
+        let up_offset = shape.up_offset().ok_or_else(|| {
+            ModelError::Invalid(format!("layer {layer}: expert shape has no up offset"))
+        })?;
+        let down_offset = shape.down_offset().ok_or_else(|| {
+            ModelError::Invalid(format!("layer {layer}: expert shape has no down offset"))
+        })?;
+        for pass in 0..2 {
+            if pass == 1 && missing > 0 {
+                let deadline = Instant::now() + STORE_WAIT;
+                loop {
+                    self.store.poll().map_err(store_error)?;
+                    if picks.iter().all(|&expert| self.store.in_vram(layer, expert)) {
+                        break;
+                    }
+                    if self.store.stats().failed_reads > failed_reads {
+                        return Err(ModelError::Invalid(format!(
+                            "DeepSeek-V4.1 expert store: reading the experts of layer {layer} failed"
+                        )));
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(ModelError::Invalid(format!(
+                            "DeepSeek-V4.1 expert store: timed out waiting for the experts of layer {layer}"
+                        )));
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+            for (index, &expert) in ids.iter().enumerate() {
+                let is_resident = resident.contains(&expert);
+                if is_resident != (pass == 0) {
+                    continue;
+                }
+                let slot = self.store.vram_slot(layer, expert).ok_or_else(|| {
+                    ModelError::Invalid(format!(
+                        "layer {layer}: expert {expert} has no VRAM slot after resolving"
+                    ))
+                })?;
+                let base = pool.offset(u64::from(slot) * slot_bytes);
+                let gate_ptr = base;
+                let up_ptr = base.offset(up_offset);
+                let down_ptr = base.offset(down_offset);
+                let contrib = contrib_base.offset(index as u64 * n as u64 * 4);
+                self.matvec_raw(step, shape.gate_ty, gate_ptr, n as u32, ff as u32, x, gate)?;
+                self.matvec_raw(step, shape.gate_ty, up_ptr, n as u32, ff as u32, x, up)?;
+                // SAFETY: gate and up hold `ff` f32 values and shared_act is
+                // the activation layout of `ff` values; the kernel writes its
+                // f32 copy.
+                unsafe {
+                    self.ds4
+                        .swiglu_clamp_quant(stream, gate, up, clamp_exp, shared_act, ff as u32)?;
+                    self.product_of_prepared(
+                        step,
+                        shape.down_ty,
+                        down_ptr,
+                        shared_act,
+                        contrib,
+                        ff as u32,
+                        n as u32,
+                    )?;
+                }
+            }
+        }
+        // Add the routed contributions in pick order, whatever order the tiers
+        // let them be computed in, so a residency change cannot change the sum,
+        // then add the shared expert with weight 1 as `moe` does.
+        // SAFETY: every contribution was written before this code on the same
+        // stream, and out/shared are live scratch rows.
+        unsafe {
+            for (index, &weight) in weights.iter().enumerate() {
+                let contrib = contrib_base.offset(index as u64 * n as u64 * 4);
+                self.ds4.weighted_add_f32(stream, out_row, contrib, n as u32, weight)?;
+            }
+            self.ds4.weighted_add_f32(stream, out_row, shared_row, n as u32, 1.0)?;
+        }
+        self.store.finished(layer, &picks);
+        Ok(())
+    }
+
+    /// Runs one eligible verify window of `rows` rows starting at step row
+    /// `r0` with the decode-exact batched path. All rows become exact in the
+    /// same order as the serial row loop; fallbacks never enter here.
+    pub(super) fn enqueue_verify_group(
+        &mut self,
+        step: &StepContext<'_, B>,
+        r0: usize,
+        rows: u32,
+        metas: &[RowMeta],
+    ) -> Result<(), ModelError> {
+        let frame = self.verify.as_ref().expect("verify scratch").frame;
+        debug_assert!(rows <= frame.rows);
+        debug_assert!(
+            frame.window_deltas >= rows as u64 * self.config.n_layer as u64 * frame.cell_bytes
+        );
+        debug_assert!(
+            frame.pending_deltas
+                >= rows as u64 * frame.pending_sources as u64 * frame.pending_row_bytes
+        );
+        let stream = step.stream;
+        let n = self.config.n_embd;
+        let hc = self.config.hyper_connection.count;
+        let n_layer = self.config.n_layer;
+        let eps = self.config.rms_eps;
+        let hc_eps = self.config.hyper_connection.epsilon;
+        let wide = self.config.wide();
+        let sinkhorn = self.config.hyper_connection.sinkhorn_iterations as u32;
+        let n_mix = hc * (2 + hc);
+        let n_head = self.config.attention.n_head;
+        let head_dim = self.config.attention.head_dim;
+        let rope_dim = self.config.attention.rope_dim;
+        let q_lora = self.config.attention.q_lora_rank;
+        let output_groups = self.config.attention.output_groups;
+        let output_lora_rank = self.config.attention.output_lora_rank;
+        let o_lora = output_groups * output_lora_rank;
+        let group_cols = n_head * head_dim / output_groups;
+        let q_dim = n_head * head_dim;
+        let indexer_heads = self.config.attention.indexer.n_head as u32;
+        let indexer_key_dim = self.config.attention.indexer.key_dim as u32;
+        let ix_dim = (indexer_heads * indexer_key_dim) as u64;
+        let ff = self.config.experts.ff;
+        let n_experts = self.config.experts.count;
+        let weights_scale = self.config.experts.weights_scale;
+        let output_norm = self.layout.output_norm;
+        let output = self.layout.output;
+        let slot = metas[r0].slot;
+
+        let h = self.verify_at(frame.h);
+        let h2 = self.verify_at(frame.h2);
+        let mixes = self.verify_at(frame.mixes);
+        let pre_lag = self.verify_at(frame.pre_lag);
+        let pre_a = self.verify_at(frame.pre_a);
+        let post = self.verify_at(frame.post);
+        let comb = self.verify_at(frame.comb);
+        let x = self.verify_at(frame.x);
+        let qr = self.verify_at(frame.qr);
+        let qr_norm = self.verify_at(frame.qr_norm);
+        let q = self.verify_at(frame.q);
+        let kv = self.verify_at(frame.kv);
+        let o = self.verify_at(frame.o);
+        let joined = self.verify_at(frame.joined);
+        let attn_out = self.verify_at(frame.attn_out);
+        let moe_out = self.verify_at(frame.moe_out);
+        let shared_out = self.verify_at(frame.shared_out);
+        let router_logits = self.verify_at(frame.router_logits);
+        let gate = self.verify_at(frame.gate);
+        let up = self.verify_at(frame.up);
+        let shared_act = self.verify_at(frame.shared_act);
+        let act = self.verify_at(frame.act);
+        let gather = self.verify_at(frame.gather);
+        let part = self.verify_at(frame.part);
+        let iq_buf = self.verify_at(frame.iq);
+        let rope_win = self.verify_at(frame.rope_win);
+        let rope_comp = self.verify_at(frame.rope_comp);
+        let rope_ix = self.verify_at(frame.rope_ix);
+        let cells_base = self.verify_at(frame.cells);
+        let masks_base = self.verify_at(frame.masks);
+        let delta_old = self.verify_at(frame.delta_old);
+        let delta_new = self.verify_at(frame.delta_new);
+        let pending_old = self.verify_at(frame.pending_old);
+        let pending_new = self.verify_at(frame.pending_new);
+        let cell_bytes = frame.cell_bytes;
+        let pending_row_bytes = frame.pending_row_bytes;
+        let pending_sources = frame.pending_sources as usize;
+        let selection_cells_bytes = self.selection.cells_bytes;
+        let selection_mask_bytes = self.selection.mask_bytes;
+
+        // Embeddings and initial pre gates for every row of the window.
+        let embed_at = r0 as u64 * n as u64 * 4;
+        // SAFETY: the staged embedding rows and `h` hold `rows` rows; `pre_lag`
+        // has `rows * 8` values.
+        unsafe {
+            self.ds4.embed_streams(
+                stream,
+                self.embed_dev.ptr().offset(embed_at),
+                h,
+                rows,
+                n as u32,
+                hc as u32,
+            )?;
+            self.ds4.init_pre(stream, pre_lag, rows, hc as u32)?;
+        }
+
+        // Rotary tables for the window's positions, one row per position.
+        let pos_ptr = self.positions_dev.ptr().offset(r0 as u64 * 4);
+        let scaling = self.config.attention.rope_scaling.clone();
+        let compress_base = self.config.attention.compress_rope_freq_base;
+        let rope = self.config.attention.rope_dim as u32;
+        // SAFETY: the three tables hold `rows` rows of `rope_dim / 2` pairs,
+        // the positions hold `rows` i32 values, and the frequency buffers hold
+        // `rope_dim / 2` doubles.
+        unsafe {
+            self.ds4.rope_table_f64(
+                stream,
+                pos_ptr,
+                rope_win,
+                rope,
+                rows,
+                self.rope_freq_window.ptr(),
+            )?;
+            self.ds4.rope_table_f64(
+                stream,
+                pos_ptr,
+                rope_comp,
+                rope,
+                rows,
+                self.rope_freq_comp.ptr(),
+            )?;
+            self.ds4.indexer_rope_table(
+                stream,
+                pos_ptr,
+                rope_ix,
+                rope,
+                rows,
+                compress_base,
+                scaling.factor,
+                scaling.original_context as u32,
+                scaling.beta_fast,
+                scaling.beta_slow,
+            )?;
+        }
+
+        let mut selected = vec![Selected::default(); rows as usize];
+        let tap_rows: Vec<Option<u32>> =
+            (0..rows as usize).map(|j| self.verify_tap_row(r0 + j, metas.len())).collect();
+
+        for layer in 0..n_layer {
+            let lw = self.layout.layers[layer].clone();
+            let ratio = self.config.attention.compress_ratios[layer];
+            let is_indexer_source = self.config.attention.is_indexer_source(layer);
+            let clamp_shexp = self.config.swiglu_clamp_shexp[layer];
+
+            // DSpark taps capture the mean of the residual streams before the
+            // layer's work, as the serial row path does.
+            if let Some(ds) = self.dspark.as_ref()
+                && let Some(tap) = ds.tap_index(layer)
+            {
+                for (j, tr) in tap_rows.iter().enumerate() {
+                    let Some(tr) = *tr else { continue };
+                    let out = ds.tap_ptr(tap, tr);
+                    let h_row = h.offset(j as u64 * wide as u64 * 4);
+                    // SAFETY: `h_row` holds the row's `hc` streams and `out`
+                    // one row of `n` values.
+                    unsafe {
+                        self.ds4.hc_mean(stream, h_row, out, 1, n as u32, hc as u32)?;
+                    }
+                }
+            }
+
+            // Engram rows update their residual streams in row order.
+            if let Some(ef) = lw.engram {
+                for j in 0..rows as usize {
+                    let h_row = h.offset(j as u64 * wide as u64 * 4);
+                    self.verify_engram_row(step, ef, r0 + j, metas.len(), h_row)?;
+                }
+            }
+
+            // Attention hyper-connection half and input norm for all rows.
+            // SAFETY: the buffers are sized for `rows` rows by `VerifyFrame`.
+            unsafe {
+                self.ds4.hc_mix(
+                    stream,
+                    h,
+                    self.mat(&lw.hc_attn_fn),
+                    wide as u32,
+                    n_mix as u32,
+                    rows,
+                    eps,
+                    mixes,
+                )?;
+                self.ds4.hc_split(
+                    stream,
+                    mixes,
+                    self.dense(lw.hc_attn_scale),
+                    self.dense(lw.hc_attn_base),
+                    hc as u32,
+                    sinkhorn,
+                    hc_eps,
+                    rows,
+                    pre_a,
+                    post,
+                    comb,
+                )?;
+                self.ds4.hc_pre_norm(
+                    stream,
+                    h,
+                    pre_lag,
+                    self.dense(lw.attn_norm),
+                    n as u32,
+                    hc as u32,
+                    rows,
+                    eps,
+                    x,
+                )?;
+            }
+
+            // Dense attention projections over all rows with the decode
+            // kernels (`n_batch = rows`, bit-identical per row).
+            // SAFETY: x, qr, qr_norm, q, kv and act are sized for `rows` rows
+            // and the widths of the matrices.
+            unsafe {
+                step.kernels.quantize_activations(stream, x, act, n as u32, rows)?;
+            }
+            self.verify_product_of_prepared(
+                step,
+                lw.q_a.ty,
+                self.mat(&lw.q_a),
+                act,
+                qr,
+                lw.q_a.n_in,
+                lw.q_a.n_out,
+                rows,
+            )?;
+            self.verify_product_of_prepared(
+                step,
+                lw.kv.ty,
+                self.mat(&lw.kv),
+                act,
+                kv,
+                lw.kv.n_in,
+                lw.kv.n_out,
+                rows,
+            )?;
+            // SAFETY: qr, qr_norm, q and kv hold `rows` rows of their vectors.
+            unsafe {
+                self.ds4.finish_exact(
+                    stream,
+                    qr,
+                    rows,
+                    q_lora as u32,
+                    q_lora as u64,
+                    Some(self.dense(lw.q_a_norm)),
+                    eps,
+                    0,
+                    1,
+                    None,
+                    false,
+                    0,
+                    Some(qr_norm),
+                    q_lora as u64,
+                )?;
+                step.kernels.quantize_activations(stream, qr_norm, act, q_lora as u32, rows)?;
+            }
+            self.verify_product_of_prepared(
+                step,
+                lw.q_b.ty,
+                self.mat(&lw.q_b),
+                act,
+                q,
+                lw.q_b.n_in,
+                lw.q_b.n_out,
+                rows,
+            )?;
+            let rope_q = if ratio > 0 { rope_comp } else { rope_win };
+            // SAFETY: q holds `rows * n_head` vectors of `head_dim` values and
+            // kv `rows` vectors; the rope table has `rows` rows.
+            unsafe {
+                self.ds4.finish_exact(
+                    stream,
+                    q,
+                    rows * n_head as u32,
+                    head_dim as u32,
+                    head_dim as u64,
+                    None,
+                    eps,
+                    rope_dim as u32,
+                    n_head as u32,
+                    Some(rope_q),
+                    false,
+                    0,
+                    None,
+                    0,
+                )?;
+                self.ds4.finish_exact(
+                    stream,
+                    kv,
+                    rows,
+                    head_dim as u32,
+                    head_dim as u64,
+                    Some(self.dense(lw.kv_a_norm)),
+                    eps,
+                    rope_dim as u32,
+                    1,
+                    Some(rope_q),
+                    false,
+                    1,
+                    None,
+                    0,
+                )?;
+            }
+            let iq = if ratio > 0 && is_indexer_source {
+                let ix = lw.indexer.ok_or_else(|| {
+                    ModelError::Invalid(format!(
+                        "layer {layer}: indexer source has no indexer weights"
+                    ))
+                })?;
+                self.verify_product_of_prepared(
+                    step,
+                    ix.q_b.ty,
+                    self.mat(&ix.q_b),
+                    act,
+                    iq_buf,
+                    ix.q_b.n_in,
+                    ix.q_b.n_out,
+                    rows,
+                )?;
+                // SAFETY: iq_buf holds `rows * n_head * key_dim` values and
+                // rope_ix has `rows` rows of rotary pairs.
+                unsafe {
+                    self.ds4.indexer_query_finish(
+                        stream,
+                        iq_buf,
+                        rope_ix,
+                        iq_buf,
+                        rows,
+                        indexer_heads,
+                        indexer_key_dim,
+                        rope_dim as u32,
+                    )?;
+                }
+                Some(iq_buf)
+            } else {
+                None
+            };
+
+            // Stateful attention, compressor, selection and window writes in
+            // row order inside the layer.
+            for j in 0..rows as usize {
+                let r = r0 + j;
+                let meta = &metas[r];
+                let x_row = x.offset(j as u64 * n as u64 * 4);
+                let q_row = q.offset(j as u64 * q_dim as u64 * 4);
+                let kv_row = kv.offset(j as u64 * head_dim as u64 * 4);
+                let o_row = o.offset(j as u64 * q_dim as u64 * 4);
+                let iq_row = iq.map(|base| base.offset(j as u64 * ix_dim * 4));
+                let cells_out = cells_base.offset(j as u64 * selection_cells_bytes);
+                let mask_out = masks_base.offset(j as u64 * selection_mask_bytes);
+                let window_off = ((j * n_layer + layer) as u64) * cell_bytes;
+                self.verify_copy_window_to_delta(
+                    stream, slot, layer, meta.pos, delta_old, window_off,
+                )?;
+                let pending_index = self.verify_pending_index(layer);
+                let save_pending =
+                    pending_index.is_some() && ratio > 1 && meta.pos.is_multiple_of(2);
+                let pending_off = pending_index
+                    .map(|index| ((j * pending_sources + index) as u64) * pending_row_bytes)
+                    .unwrap_or(0);
+                if save_pending {
+                    self.verify_copy_pending_to_delta(
+                        stream,
+                        slot,
+                        layer,
+                        pending_old,
+                        pending_off,
+                    )?;
+                }
+                self.verify_attention_row(
+                    step,
+                    r,
+                    layer,
+                    &lw,
+                    ratio,
+                    slot,
+                    meta.pos,
+                    meta.replay,
+                    x_row,
+                    q_row,
+                    kv_row,
+                    iq_row,
+                    o_row,
+                    cells_out,
+                    mask_out,
+                    &mut selected[j],
+                )?;
+                self.verify_copy_window_to_delta(
+                    stream, slot, layer, meta.pos, delta_new, window_off,
+                )?;
+                if save_pending {
+                    self.verify_copy_pending_to_delta(
+                        stream,
+                        slot,
+                        layer,
+                        pending_new,
+                        pending_off,
+                    )?;
+                }
+            }
+
+            // Exact output finish of every row's attention vector.
+            // SAFETY: o holds `rows * n_head` vectors of `head_dim` values.
+            unsafe {
+                self.ds4.finish_exact(
+                    stream,
+                    o,
+                    rows * n_head as u32,
+                    head_dim as u32,
+                    head_dim as u64,
+                    None,
+                    eps,
+                    rope_dim as u32,
+                    n_head as u32,
+                    Some(rope_q),
+                    true,
+                    1,
+                    None,
+                    0,
+                )?;
+            }
+            // Grouped output projection over all rows.
+            let output_row_bytes = lw.output_a.row_bytes();
+            for g in 0..output_groups {
+                let weight = self
+                    .mat(&lw.output_a)
+                    .offset(g as u64 * output_lora_rank as u64 * output_row_bytes);
+                // SAFETY: gather and part hold `rows` rows of the group's input
+                // and output; act holds their prepared form.
+                unsafe {
+                    self.ds4.copy_strided(
+                        stream,
+                        o,
+                        gather,
+                        rows,
+                        q_dim as u32,
+                        (g * group_cols) as u32,
+                        group_cols as u32,
+                        group_cols as u32,
+                        0,
+                    )?;
+                    step.kernels.quantize_activations(
+                        stream,
+                        gather,
+                        act,
+                        group_cols as u32,
+                        rows,
+                    )?;
+                }
+                self.verify_product_of_prepared(
+                    step,
+                    lw.output_a.ty,
+                    weight,
+                    act,
+                    part,
+                    group_cols as u32,
+                    output_lora_rank as u32,
+                    rows,
+                )?;
+                // SAFETY: part holds `rows` rows of `output_lora_rank` values;
+                // joined has room for `rows * o_lora` values.
+                unsafe {
+                    self.ds4.copy_strided(
+                        stream,
+                        part,
+                        joined,
+                        rows,
+                        output_lora_rank as u32,
+                        0,
+                        output_lora_rank as u32,
+                        o_lora as u32,
+                        (g * output_lora_rank) as u32,
+                    )?;
+                }
+            }
+            // SAFETY: joined holds `rows * o_lora` values and attn_out
+            // `rows * n`; both have `rows` rows.
+            unsafe {
+                step.kernels.quantize_activations(stream, joined, act, o_lora as u32, rows)?;
+            }
+            self.verify_product_of_prepared(
+                step,
+                lw.output_b.ty,
+                self.mat(&lw.output_b),
+                act,
+                attn_out,
+                o_lora as u32,
+                n as u32,
+                rows,
+            )?;
+
+            // Hyper-connection post, FFN mix and FFN input norm for all rows.
+            // SAFETY: all buffers are sized for `rows` rows by `VerifyFrame`.
+            unsafe {
+                self.ds4.hc_post(stream, attn_out, h, post, comb, n as u32, hc as u32, rows, h2)?;
+                self.ds4.hc_mix(
+                    stream,
+                    h2,
+                    self.mat(&lw.hc_ffn_fn),
+                    wide as u32,
+                    n_mix as u32,
+                    rows,
+                    eps,
+                    mixes,
+                )?;
+                self.ds4.hc_split(
+                    stream,
+                    mixes,
+                    self.dense(lw.hc_ffn_scale),
+                    self.dense(lw.hc_ffn_base),
+                    hc as u32,
+                    sinkhorn,
+                    hc_eps,
+                    rows,
+                    pre_lag,
+                    post,
+                    comb,
+                )?;
+                self.ds4.hc_pre_norm(
+                    stream,
+                    h2,
+                    pre_a,
+                    self.dense(lw.ffn_norm),
+                    n as u32,
+                    hc as u32,
+                    rows,
+                    eps,
+                    x,
+                )?;
+            }
+
+            // Router: exact precise batch product, then the host's per-row
+            // reference selection, exact as `moe`.
+            // SAFETY: x, act and router_logits are sized for `rows` rows.
+            unsafe {
+                step.kernels.quantize_activations(stream, x, act, n as u32, rows)?;
+                self.ds4.matvec_precise(
+                    stream,
+                    lw.router.ty,
+                    self.mat(&lw.router),
+                    act,
+                    router_logits,
+                    lw.router.n_in,
+                    lw.router.n_out,
+                    rows,
+                )?;
+            }
+            let router_bytes = rows as usize * n_experts * 4;
+            let stage_ptr = self.verify.as_mut().expect("verify scratch").router_stage.as_mut_ptr();
+            // SAFETY: the pinned router stage holds `router_bytes` and is not
+            // rewritten until the host reads it below.
+            unsafe {
+                stream.copy_to_host(stage_ptr, router_logits, router_bytes)?;
+            }
+            stream.synchronize()?;
+            let shape = lw.expert_shape;
+            let top_k_route = shape.top_k as usize;
+            let mut routes: Vec<(Vec<u32>, Vec<f32>)> = Vec::with_capacity(rows as usize);
+            {
+                let stage = &self.verify.as_ref().expect("verify scratch").router_stage;
+                for r in 0..rows as usize {
+                    let mut logits_host = Vec::with_capacity(n_experts);
+                    let at = r * n_experts * 4;
+                    for i in 0..n_experts {
+                        let q = at + i * 4;
+                        logits_host.push(f32::from_le_bytes([
+                            stage[q],
+                            stage[q + 1],
+                            stage[q + 2],
+                            stage[q + 3],
+                        ]));
+                    }
+                    let bias = &self.router_bias_host[layer];
+                    let softplus = |x: f64| if x > 34.0 { x } else { x.exp().ln_1p() };
+                    let scores: Vec<f32> =
+                        logits_host.iter().map(|&v| softplus(f64::from(v)).sqrt() as f32).collect();
+                    let biased: Vec<f32> =
+                        scores.iter().zip(bias).map(|(&score, &b)| score + b).collect();
+                    let mut order: Vec<usize> = (0..n_experts).collect();
+                    order.sort_by(|&i, &j| biased[j].total_cmp(&biased[i]).then(i.cmp(&j)));
+                    let picked = &order[..top_k_route];
+                    let sum: f64 = picked.iter().map(|&i| f64::from(scores[i])).sum();
+                    let ids: Vec<u32> = picked.iter().map(|&i| i as u32).collect();
+                    let weights: Vec<f32> = picked
+                        .iter()
+                        .map(|&i| {
+                            (f64::from(scores[i]) / (sum + 1e-20) * f64::from(weights_scale)) as f32
+                        })
+                        .collect();
+                    self.usage.record_routes(layer, &ids, &weights);
+                    routes.push((ids, weights));
+                }
+            }
+
+            // Shared expert over all rows.
+            self.verify_product_of_prepared(
+                step,
+                lw.shared_gate.ty,
+                self.mat(&lw.shared_gate),
+                act,
+                gate,
+                lw.shared_gate.n_in,
+                lw.shared_gate.n_out,
+                rows,
+            )?;
+            self.verify_product_of_prepared(
+                step,
+                lw.shared_up.ty,
+                self.mat(&lw.shared_up),
+                act,
+                up,
+                lw.shared_up.n_in,
+                lw.shared_up.n_out,
+                rows,
+            )?;
+            // SAFETY: gate and up hold `rows * ff` values and shared_act the
+            // activation layout of that many values.
+            unsafe {
+                self.ds4.swiglu_clamp_quant(
+                    stream,
+                    gate,
+                    up,
+                    clamp_shexp,
+                    shared_act,
+                    ff as u32 * rows,
+                )?;
+            }
+            self.verify_product_of_prepared(
+                step,
+                lw.shared_down.ty,
+                self.mat(&lw.shared_down),
+                shared_act,
+                shared_out,
+                ff as u32,
+                n as u32,
+                rows,
+            )?;
+
+            // Routed experts stay row-ordered inside the layer so the store's
+            // step, pick order and residency semantics are exactly `moe`'s.
+            for j in 0..rows as usize {
+                let x_row = x.offset(j as u64 * n as u64 * 4);
+                let out_row = moe_out.offset(j as u64 * n as u64 * 4);
+                let shared_row = shared_out.offset(j as u64 * n as u64 * 4);
+                self.store.device_mut(0).fence(stream).map_err(store_error)?;
+                self.prepare_prune();
+                let (ids, weights) = &routes[j];
+                self.verify_moe_routed_row(step, layer, x_row, out_row, shared_row, ids, weights)?;
+            }
+            // SAFETY: moe_out and h2 are both `rows * hc * n` / `rows * n`.
+            unsafe {
+                self.ds4.hc_post(stream, moe_out, h2, post, comb, n as u32, hc as u32, rows, h)?;
+            }
+        }
+
+        // Final norm and output head. The head's exact precise kernel takes
+        // the window's rows in one batch when their logit ordinals are
+        // contiguous; otherwise each row is one exact launch.
+        // SAFETY: h and pre_lag hold `rows` rows; x receives `rows * n` values.
+        unsafe {
+            self.ds4.hc_pre_norm(
+                stream,
+                h,
+                pre_lag,
+                self.dense(output_norm),
+                n as u32,
+                hc as u32,
+                rows,
+                eps,
+                x,
+            )?;
+        }
+        let ordinals: Vec<u32> = metas[r0..r0 + rows as usize]
+            .iter()
+            .map(|meta| meta.wanted.expect("eligible window rows want logits"))
+            .collect();
+        let contiguous = ordinals
+            .iter()
+            .enumerate()
+            .all(|(j, &ordinal)| Some(ordinal) == ordinals[0].checked_add(j as u32));
+        let logits_base = self.at(self.frame.logits);
+        let n_vocab = self.config.n_vocab as u32;
+        if contiguous {
+            // SAFETY: x, act and the logits rows are sized for the window.
+            unsafe {
+                step.kernels.quantize_activations(stream, x, act, output.n_in, rows)?;
+                self.ds4.matvec_precise(
+                    stream,
+                    output.ty,
+                    self.mat(&output),
+                    act,
+                    logits_base.offset(ordinals[0] as u64 * n_vocab as u64 * 4),
+                    output.n_in,
+                    output.n_out,
+                    rows,
+                )?;
+            }
+        } else {
+            for (j, &ordinal) in ordinals.iter().enumerate() {
+                let x_row = x.offset(j as u64 * n as u64 * 4);
+                // SAFETY: one row of x and its logits slot.
+                unsafe {
+                    step.kernels.quantize_activations(stream, x_row, act, output.n_in, 1)?;
+                    self.ds4.matvec_precise(
+                        stream,
+                        output.ty,
+                        self.mat(&output),
+                        act,
+                        logits_base.offset(ordinal as u64 * n_vocab as u64 * 4),
+                        output.n_in,
+                        output.n_out,
+                        1,
+                    )?;
+                }
+            }
+        }
+
+        // Fill DSpark's per-row rollback snapshots from the state deltas. The
+        // canonical state holds every row; walk the rows backwards, snapshot
+        // and undo each row's writes to the window cells and pending inputs,
+        // then reapply the new values so the canonical state stays final.
+        if let Some(ds) = self.dspark.as_ref() {
+            let slot_state = self.state.ptr().offset(u64::from(slot) * self.slot_stride);
+            for j in (0..rows as usize).rev() {
+                ds.snapshot_state(stream, slot_state, slot, j as u32, self.slot_stride)?;
+                let meta = &metas[r0 + j];
+                for layer in 0..n_layer {
+                    let window_off = ((j * n_layer + layer) as u64) * cell_bytes;
+                    self.verify_copy_window_from_delta(
+                        stream, slot, layer, meta.pos, delta_old, window_off,
+                    )?;
+                }
+                for layer in 0..n_layer {
+                    let Some(index) = self.verify_pending_index(layer) else { continue };
+                    let ratio = self.config.attention.compress_ratios[layer];
+                    if ratio > 1 && meta.pos.is_multiple_of(2) {
+                        let off = ((j * pending_sources + index) as u64) * pending_row_bytes;
+                        self.verify_copy_pending_from_delta(stream, slot, layer, pending_old, off)?;
+                    }
+                }
+            }
+            for j in 0..rows as usize {
+                let meta = &metas[r0 + j];
+                for layer in 0..n_layer {
+                    let window_off = ((j * n_layer + layer) as u64) * cell_bytes;
+                    self.verify_copy_window_from_delta(
+                        stream, slot, layer, meta.pos, delta_new, window_off,
+                    )?;
+                }
+                for layer in 0..n_layer {
+                    let Some(index) = self.verify_pending_index(layer) else { continue };
+                    let ratio = self.config.attention.compress_ratios[layer];
+                    if ratio > 1 && meta.pos.is_multiple_of(2) {
+                        let off = ((j * pending_sources + index) as u64) * pending_row_bytes;
+                        self.verify_copy_pending_from_delta(stream, slot, layer, pending_new, off)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_tap_row(&self, r: usize, metas_len: usize) -> Option<u32> {
+        let ds = self.dspark.as_ref()?;
+        let keep = metas_len.min(ds.config().window);
+        let base = metas_len - keep;
+        (r >= base && r - base < ds.tap_rows() as usize).then_some((r - base) as u32)
+    }
 }
 
 #[cfg(test)]
