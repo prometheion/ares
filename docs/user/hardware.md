@@ -82,7 +82,8 @@ try it.
 **If you have such a card, a report helps most**: `ares --self-check quick --devices ROCm0`
 ([self-check.md](self-check.md)) checks the kernels and a small model against the CPU, through HIP
 and through Vulkan. A result that says `running` stopped at the `step` it names, which tells as
-much as one that finished.
+much as one that finished. The whole list of what to run, and what to send back, is in
+[Testing an AMD card through HIP](../dev/hip-testing.md).
 
 ### Vulkan
 

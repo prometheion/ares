@@ -15,6 +15,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`history.md`](history.md) | What was done, by date | appended |
 | [`releases.md`](releases.md) | How a release is made: the workflow, the binary, what to do when it fails | yes |
 | [`turing-profiling.md`](turing-profiling.md) | For someone with a Turing card: the build, the tests to run first, profiling, what to send back | yes |
+| [`hip-testing.md`](hip-testing.md) | For someone with an AMD card: the build with ROCm, the steps in order, what a failure tells, what to send back | yes |
 
 ## Architecture
 
