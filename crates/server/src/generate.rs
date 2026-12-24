@@ -132,6 +132,7 @@ fn log_request(app: &App, parsed: &Parsed, api: &'static str, purpose: Purpose) 
     tracing::info!(
         event = "request_taken",
         request = %request.id,
+        number = crate::say::number(request.id.0),
         model = %request.model,
         api,
         stream = parsed.stream,
