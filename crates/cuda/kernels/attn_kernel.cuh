@@ -346,17 +346,20 @@ static __device__ ARES_HIP_INLINE void attn_body(
         for (int cb = 16 * cg; mma_warp && cb < nc; cb += 16 * CG) {
             const uint32_t kat = smem_addr(Kt + cb * QS), qat = smem_addr(Qs + vec * QS);
             const uint32_t vat = smem_addr(Vt + cb * D);
+            constexpr int N = ATTN_TILES_IN_FLIGHT(D);
             AresTileC s = ares_tile_zero();
 #pragma unroll
-            for (int ks = 0; ks < D / 16; ++ks) {
-                const uint32_t col = (uint32_t)ks * 32;
-                const AresTileB query = ares_tile_column_at([&](int piece) ARES_HIP_INLINE -> uint32_t {
-                    return qat + (uint32_t)piece * 16 + col;
-                });
-                ares_tile_mma(s, [&](int row, int piece) ARES_HIP_INLINE -> uint32_t {
-                    return kat + (uint32_t)row * (QS * 2) + (uint32_t)piece * 16 + col;
-                }, query);
-                ares_tile_fence(s);
+            for (int ks = 0; ks < D / 16; ks += N) {
+                ares_tile_products<N>(
+                    [&](int) ARES_HIP_INLINE -> AresTileC& { return s; },
+                    [&](int n, int row, int piece) ARES_HIP_INLINE -> uint32_t {
+                        return kat + (uint32_t)row * (QS * 2) + (uint32_t)piece * 16 + (uint32_t)(ks + n) * 32;
+                    },
+                    [&](int n) ARES_HIP_INLINE {
+                        return ares_tile_column_at([&](int piece) ARES_HIP_INLINE -> uint32_t {
+                            return qat + (uint32_t)piece * 16 + (uint32_t)(ks + n) * 32;
+                        });
+                    });
             }
             // the mean term, the mask, the online softmax over the 16 cells
             int e_of[8];
@@ -404,11 +407,13 @@ static __device__ ARES_HIP_INLINE void attn_body(
             }
             const AresTileB weights = ares_tile_column_of(s);
 #pragma unroll
-            for (int dt = 0; dt < D / 16; ++dt) {
-                ares_tile_mma(ot[dt], [&](int row, int piece) ARES_HIP_INLINE -> uint32_t {
-                    return vat + (uint32_t)row * 32 + (uint32_t)piece * 16 + (uint32_t)dt * 512;
-                }, weights);
-                ares_tile_fence(ot[dt]);
+            for (int dt = 0; dt < D / 16; dt += N) {
+                ares_tile_products<N>(
+                    [&](int n) ARES_HIP_INLINE -> AresTileC& { return ot[dt + n]; },
+                    [&](int n, int row, int piece) ARES_HIP_INLINE -> uint32_t {
+                        return vat + (uint32_t)row * 32 + (uint32_t)piece * 16 + (uint32_t)(dt + n) * 512;
+                    },
+                    [&](int) ARES_HIP_INLINE { return weights; });
             }
         }
 #else

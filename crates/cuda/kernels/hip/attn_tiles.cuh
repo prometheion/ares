@@ -13,6 +13,9 @@
 // Loads at a multiple of 2 bytes only: HSA runs global memory in its unaligned mode.
 typedef uint32_t attn_u32_any __attribute__((aligned(2), may_alias));
 
+// Tiles whose operands are in flight together: two where the output takes 128 registers.
+#define ATTN_TILES_IN_FLIGHT(D) ((D) == 256 ? 2 : 4)
+
 // Rows a warp has in flight at once, K and V of each.
 #define ATTN_ROWS_IN_FLIGHT 4
 

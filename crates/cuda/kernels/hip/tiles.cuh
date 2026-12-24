@@ -125,31 +125,50 @@ ARES_TILE_FN AresTileB ares_tile_column_of(const AresTileC& c) {
     return b;
 }
 
-// c += A b. `at(row, piece)` is the address in shared memory of K 8 piece .. 8 piece + 7 of row
-// `row` of A, a multiple of 16. Every lane of the wave has to come here.
-template <class At>
-ARES_TILE_FN void ares_tile_mma(AresTileC& c, const At& at, const AresTileB& b) {
+// N products whose operands are in flight together: sum(n) += A_n b(n) for n = 0 .. N - 1, in
+// turn. `at(n, row, piece)` is the address in shared memory of K 8 piece .. 8 piece + 7 of row
+// `row` of A_n, a multiple of 16; `sum(n)` is a reference to an accumulator, which may be the same
+// for several n; `b(n)` the lane's column of B, made or loaded there. Every lane of the wave has
+// to come here. What follows does not begin before the last product.
+template <int N, class Sum, class At, class B>
+ARES_TILE_FN void ares_tile_products(const Sum& sum, const At& at, const B& b) {
+#if ARES_HIP_TILES
+    AresTileB rows[N], columns[N];
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        columns[n] = b(n);
+        rows[n] = ares_tile_column_at([&](int piece) ARES_HIP_INLINE -> uint32_t {
+            return at(n, ares_tile_column(), piece);
+        });
+    }
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
 #if ARES_HIP_TILES == 12
-    const ares_tile_half8 a = ares_tile_load8(at(ares_tile_column(), ares_tile_half()));
-    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
-#elif ARES_HIP_TILES == 11
-    const ares_tile_half16 a = ares_tile_load16(at(ares_tile_column(), 0), at(ares_tile_column(), 1));
-    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+        sum(n) = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(rows[n], columns[n], sum(n));
+#else
+        sum(n) = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(rows[n], columns[n], sum(n));
+#endif
+    }
+#pragma unroll
+    for (int n = 0; n < N; ++n) ares_tile_fence(sum(n));
 #else
     const int half = ares_tile_half();
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int row = ares_tile_row(i, half);
-        const ares_tile_half16 a = ares_tile_load16(at(row, 0), at(row, 1));
-        const auto pa = __builtin_bit_cast(ares_tile_pairs, a), pb = __builtin_bit_cast(ares_tile_pairs, b);
-        float sum = c[i];
+    for (int n = 0; n < N; ++n) {
+        const auto pb = __builtin_bit_cast(ares_tile_pairs, b(n));
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            sum = __builtin_amdgcn_fdot2(__builtin_bit_cast(ares_hip_h2, pa.of[k]),
-                                         __builtin_bit_cast(ares_hip_h2, pb.of[k]), sum, false);
+        for (int i = 0; i < 8; ++i) {
+            const int row = ares_tile_row(i, half);
+            const auto pa = __builtin_bit_cast(ares_tile_pairs, ares_tile_load16(at(n, row, 0), at(n, row, 1)));
+            float dot = sum(n)[i];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                dot = __builtin_amdgcn_fdot2(__builtin_bit_cast(ares_hip_h2, pa.of[k]),
+                                             __builtin_bit_cast(ares_hip_h2, pb.of[k]), dot, false);
+            }
+            ares_tile_fence(dot);
+            sum(n)[i] = dot;
         }
-        ares_tile_fence(sum);
-        c[i] = sum;
     }
 #endif
 }

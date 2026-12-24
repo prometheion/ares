@@ -225,14 +225,17 @@ ARES_KERNEL __launch_bounds__(ARES_DELTA_CHUNK_PREPARE_THREADS) ares_delta_chunk
         const int col = lane & 15, half = lane >> 4;
         AresTileC acc = ares_tile_zero();
 #pragma unroll
-        for (int off = 0; off < W / 8; off += 2) {
-            const AresTileB b = ares_tile_column_at([&](int piece) ARES_HIP_INLINE -> uint32_t {
-                return kat + 2 * ares_dc_vector_index(col, 8 * (off + piece));
-            });
-            ares_tile_mma(acc, [&](int row, int piece) ARES_HIP_INLINE -> uint32_t {
-                return aat + 2 * ares_dc_vector_index(row, 8 * (off + piece));
-            }, b);
-            ares_tile_fence(acc);
+        for (int tile = 0; tile < W / 16; tile += 4) {
+            ares_tile_products<4>(
+                [&](int) ARES_HIP_INLINE -> AresTileC& { return acc; },
+                [&](int n, int row, int piece) ARES_HIP_INLINE -> uint32_t {
+                    return aat + 2 * ares_dc_vector_index(row, 16 * (tile + n) + 8 * piece);
+                },
+                [&](int n) ARES_HIP_INLINE {
+                    return ares_tile_column_at([&](int piece) ARES_HIP_INLINE -> uint32_t {
+                        return kat + 2 * ares_dc_vector_index(col, 16 * (tile + n) + 8 * piece);
+                    });
+                });
         }
 #pragma unroll
         for (int i = 0; i < 8; i++) {

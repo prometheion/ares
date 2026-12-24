@@ -174,16 +174,13 @@ static __device__ __forceinline__ void ares_delta_chunk_tiles(const AresStep* st
 #pragma unroll
         for (int m = 0; m < MT; m++) {
             const AresTileB b = ares_tile_column_of(s[m]);
-            // piece p of row r of the packet is at p ^ r, of 16 pieces
-            const auto at = [&](uint32_t base) ARES_HIP_INLINE {
-                return [=](int row, int piece) ARES_HIP_INLINE -> uint32_t {
-                    return base + static_cast<uint32_t>(row * 2 * W + ((2 * m + piece) ^ row) * 16);
-                };
-            };
-            ares_tile_mma(pred, at(kat), b);
-            ares_tile_fence(pred);
-            ares_tile_mma(hist, at(qat), b);
-            ares_tile_fence(hist);
+            ares_tile_products<2>(
+                [&](int n) ARES_HIP_INLINE -> AresTileC& { return n == 0 ? pred : hist; },
+                [&](int n, int row, int piece) ARES_HIP_INLINE -> uint32_t {
+                    // piece p of row r of the packet is at p ^ r, of 16 pieces
+                    return (n == 0 ? kat : qat) + static_cast<uint32_t>(row * 2 * W + ((2 * m + piece) ^ row) * 16);
+                },
+                [&](int) ARES_HIP_INLINE { return b; });
         }
         // R = V - diag(prefix) K S, then Delta = solve R
         float prefix[8], x[16];
@@ -215,12 +212,15 @@ static __device__ __forceinline__ void ares_delta_chunk_tiles(const AresStep* st
         }
         const AresTileB db = ares_tile_column_of(d);
 #pragma unroll
-        for (int m = 0; m < MT; m++) {
+        for (int m = 0; m < MT; m += 2) {
             s[m] = s[m] * decay;
-            ares_tile_mma(s[m], [&](int row, int piece) ARES_HIP_INLINE -> uint32_t {
-                return tat + static_cast<uint32_t>(row * 2 * C + piece * 16 + m * 32 * C);
-            }, db);
-            ares_tile_fence(s[m]);
+            s[m + 1] = s[m + 1] * decay;
+            ares_tile_products<2>(
+                [&](int n) ARES_HIP_INLINE -> AresTileC& { return s[m + n]; },
+                [&](int n, int row, int piece) ARES_HIP_INLINE -> uint32_t {
+                    return tat + static_cast<uint32_t>(row * 2 * C + piece * 16 + (m + n) * 32 * C);
+                },
+                [&](int) ARES_HIP_INLINE { return db; });
         }
     }
     if (!consumes) {

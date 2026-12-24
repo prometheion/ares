@@ -69,9 +69,9 @@ static __device__ ARES_HIP_INLINE void attn_prompt_tiles(
     const uint8_t* far_pool, const float* q, const float* gate, float* out, float* st_acc,
     float* st_lse, uint64_t cfg, float scale_log2) {
     constexpr int VECS = 16 * prompt_warps<D>(), NT = prompt_warps<D>() * 32;
-    constexpr int C = PROMPT_CHUNK, GROUPS = D / 32, TILES = D / 16;
+    constexpr int C = PROMPT_CHUNK, GROUPS = D / 32, TILES = D / 16, N = ATTN_TILES_IN_FLIGHT(D);
     constexpr int UNITS = 2 * C * GROUPS, PER = UNITS / NT;  // groups to decode a chunk, a thread's
-    static_assert(PER >= 1 && UNITS % NT == 0, "units per thread");
+    static_assert((PER == 1 || PER % 2 == 0) && UNITS % NT == 0, "units per thread");
     extern __shared__ __align__(16) uint8_t smem[];
     __half* Qs = reinterpret_cast<__half*>(smem);
     __half* Kt = Qs + VECS * D;
@@ -138,7 +138,8 @@ static __device__ ARES_HIP_INLINE void attn_prompt_tiles(
     uint32_t raw[PER][PROMPT_RAW_WORDS];
     auto unit_of = [&](int t, int i, int& side, int& row, int& grp) ARES_HIP_INLINE {
         const int u = t + i * NT;
-        side = u / (C * GROUPS);
+        // (the same for a whole warp, and with several units a thread known from `i`)
+        side = PER > 1 ? (i >= PER / 2 ? 1 : 0) : ares_hip_uniform(u / (C * GROUPS));
         row = (u % (C * GROUPS)) / GROUPS;
         grp = u % GROUPS;
     };
@@ -259,13 +260,12 @@ static __device__ ARES_HIP_INLINE void attn_prompt_tiles(
             const AresTileB b = ares_tile_column_at([&](int piece) ARES_HIP_INLINE -> uint32_t {
                 return piece_at(qat, vec, 2 * ks + piece);
             });
-#pragma unroll
-            for (int t = 0; t < 2; ++t) {
-                ares_tile_mma(s[t], [&](int row, int piece) ARES_HIP_INLINE -> uint32_t {
+            ares_tile_products<2>(
+                [&](int t) ARES_HIP_INLINE -> AresTileC& { return s[t]; },
+                [&](int t, int row, int piece) ARES_HIP_INLINE -> uint32_t {
                     return piece_at(kat + (uint32_t)row * (2 * D), row, 2 * ks + piece) + (uint32_t)(t * 32 * D);
-                }, b);
-                ares_tile_fence(s[t]);
-            }
+                },
+                [&](int) ARES_HIP_INLINE { return b; });
         }
         // the mean term, the mask, the online softmax over the 32 cells
         const bool mask = c0 + C - 1 > lim_min || c0 + C > end || (SLIDING && c0 < low_max);
@@ -308,11 +308,13 @@ static __device__ ARES_HIP_INLINE void attn_prompt_tiles(
         for (int t = 0; t < 2; ++t) {
             const AresTileB weights = ares_tile_column_of(s[t]);
 #pragma unroll
-            for (int dt = 0; dt < TILES; ++dt) {
-                ares_tile_mma(o[dt], [&](int row, int piece) ARES_HIP_INLINE -> uint32_t {
-                    return vat + (uint32_t)row * 32 + (uint32_t)((t * D + dt * 16) * 32 + piece * 16);
-                }, weights);
-                ares_tile_fence(o[dt]);
+            for (int dt = 0; dt < TILES; dt += N) {
+                ares_tile_products<N>(
+                    [&](int n) ARES_HIP_INLINE -> AresTileC& { return o[dt + n]; },
+                    [&](int n, int row, int piece) ARES_HIP_INLINE -> uint32_t {
+                        return vat + (uint32_t)row * 32 + (uint32_t)((t * D + (dt + n) * 16) * 32 + piece * 16);
+                    },
+                    [&](int) ARES_HIP_INLINE { return weights; });
             }
         }
     }
