@@ -1014,6 +1014,13 @@ impl PrefixIndex {
     /// was dropped to make room, if any. Publishing a tail that is known
     /// changes nothing but its age.
     ///
+    /// Nor does publishing a page that the index holds already: a sequence that
+    /// shares the first cells of another text's tail and ends before it writes
+    /// has nothing that one does not have. As a tail of its own the page had two
+    /// holders, both of them the index; as only pages with one holder are given
+    /// up, it stayed for good with every page before it, and a later request
+    /// ended for want of pages.
+    ///
     /// # Panics
     ///
     /// Panics when `tokens` is empty.
@@ -1029,6 +1036,9 @@ impl PrefixIndex {
         let hash = prior.extend(tokens);
         if self.tail_prior.contains_key(&hash) {
             self.touch_tail(hash);
+            return None;
+        }
+        if pool.is_cached(page) {
             return None;
         }
         pool.retain(page);
@@ -1841,6 +1851,32 @@ mod tests {
         assert_eq!(index.tails(), 1);
         a.seq.release(&mut pool);
         index.clear(&mut pool);
+        assert_eq!(pool.free_pages(), 16);
+    }
+
+    /// Until #491 the page was the index's twice then, and stayed with the page before it for
+    /// good (found by a made-up history of `ares-runtime`).
+    #[test]
+    fn a_sequence_that_ends_inside_the_tail_it_shares_leaves_no_second_tail_on_its_page() {
+        let mut pool = PagePool::new(16, PER_PAGE);
+        let mut index = PrefixIndex::new();
+        let root = ChainHash::root(b"m");
+        let text: Vec<u64> = (0..7).collect();
+        let mut first = Running::start(&mut pool, &mut index, root, &text);
+        first.step(&mut pool, &mut index, &text);
+        first.publish_tail(&mut pool, &mut index);
+        first.seq.release(&mut pool);
+        // The second prompt shares one cell of the three, and is cancelled before it writes.
+        let second = Running::start(&mut pool, &mut index, root, &[0, 1, 2, 3, 4, 99, 99]);
+        assert_eq!(second.seq.len(), 5);
+        let known = second.publish_tail(&mut pool, &mut index);
+        second.seq.release(&mut pool);
+        assert_eq!((index.tails(), index.tail(known)), (1, None));
+        // The text is still there for a third, and everything goes when the memory is needed.
+        let found = index.lookup(root, &[0, 1, 2, 3, 4, 5, 99], PER_PAGE);
+        assert_eq!(found.tail.map(|tail| tail.cells), Some(2));
+        assert_eq!(index.evictable(&pool), 2);
+        while index.evict(&mut pool).is_some() {}
         assert_eq!(pool.free_pages(), 16);
     }
 

@@ -1178,6 +1178,12 @@ impl PageStore {
         Some((id, self.segments.get(&id)?.len))
     }
 
+    /// The segments that the next records go into, and the bytes of the records in each: those stay
+    /// as long as what comes after them.
+    pub fn open_segments(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
+        self.active.iter().flatten().filter_map(|id| Some((*id, self.segments.get(id)?.len)))
+    }
+
     /// The segments of `records` count as used in this order, the first of them last, and all of
     /// them after every other segment, also over a restart. For a caller that wrote what matters
     /// most first.

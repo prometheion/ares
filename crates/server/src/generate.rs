@@ -132,6 +132,7 @@ fn log_request(app: &App, parsed: &Parsed, api: &'static str, purpose: Purpose) 
     tracing::info!(
         event = "request_taken",
         request = %request.id,
+        number = crate::say::number(request.id.0),
         model = %request.model,
         api,
         stream = parsed.stream,
@@ -162,6 +163,7 @@ fn log_request(app: &App, parsed: &Parsed, api: &'static str, purpose: Purpose) 
     if app.config.log_text {
         let prompt = serde_json::to_string(&request.prompt).unwrap_or_default();
         tracing::info!(id = %request.id, %prompt, "the prompt");
+        crate::running::text(request.id, "prompt", &prompt);
     }
 }
 

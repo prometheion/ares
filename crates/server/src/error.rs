@@ -30,6 +30,8 @@ const INVALID_REQUEST: &str = "invalid_request_error";
 /// The seconds a client is asked to wait before it tries again while the
 /// server restarts in place (`Retry-After`): about what a load takes.
 const RESTART_RETRY_AFTER: u32 = 10;
+/// The same while the server loads its model.
+const LOAD_RETRY_AFTER: u32 = 5;
 const SERVER_ERROR: &str = "server_error";
 
 impl ApiError {
@@ -174,6 +176,24 @@ impl ApiError {
             ),
             code: "restarting",
             retry_after: Some(RESTART_RETRY_AFTER),
+            ..Self::internal("")
+        }
+    }
+
+    /// The server loads its model: in llama-server's words, with where the load is.
+    pub fn loading(load: &crate::progress::Load) -> Self {
+        let first = match load.first {
+            Some(_) => {
+                "this is the first start with these settings, which measures what is fastest: "
+            }
+            None => "",
+        };
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: format!("Loading model: {first}{}", load.said()),
+            kind: "unavailable_error",
+            code: "loading",
+            retry_after: Some(LOAD_RETRY_AFTER),
             ..Self::internal("")
         }
     }

@@ -563,13 +563,26 @@ impl From<Usage> for UsageBody {
     }
 }
 
-/// How far a load has got: `{"phase", "bytes_done", "bytes_total"}`.
+/// How far a load has got: `{"phase", "bytes_done", "bytes_total", "elapsed_seconds", "doing"}`,
+/// and of a first start that measures what is fastest `first_start`: `{"minutes", "step", "steps"}`,
+/// the most minutes it takes and its step.
 pub(crate) fn load_json(load: &crate::progress::Load) -> Json {
-    Json::object([
+    let mut json = Json::object([
         ("phase", load.phase.into()),
         ("bytes_done", load.bytes_done.into()),
         ("bytes_total", load.bytes_total.into()),
-    ])
+        ("elapsed_seconds", load.seconds.into()),
+        ("doing", load.doing.as_str().into()),
+    ]);
+    if let Some(first) = load.first {
+        let first = Json::object([
+            ("minutes", first.minutes.into()),
+            ("step", first.step.into()),
+            ("steps", first.steps.into()),
+        ]);
+        json.insert("first_start", first);
+    }
+    json
 }
 
 /// The model list for `GET /v1/models`.

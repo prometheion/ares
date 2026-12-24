@@ -62,6 +62,7 @@ use crate::bridge::Flight;
 use crate::defaults::Defaults;
 use crate::options::ModelOptions;
 use crate::preset::{Preset, Presets};
+use crate::say;
 
 /// What a load finds next to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,6 +446,12 @@ impl Shared {
             (Some(why), _) => tracing::info!(model = %entry.preset.id, "{status} ({why})"),
             (None, _) => tracing::info!(model = %entry.preset.id, "{status}"),
         }
+        // A load that ends well says so itself, and that of a server's one model is its start.
+        let loads = status == "loading" && say::names_models();
+        if loads || matches!(status, "unloading" | "unloaded") {
+            let why = reason.as_ref().map_or(String::new(), |why| format!(" ({why})"));
+            say!("{:<10}{}{why}", capital(status), say::name(&entry.preset.id));
+        }
         let _ = self.events.send(ModelEvent { model: entry.preset.id.clone(), status, reason });
     }
 
@@ -726,6 +733,7 @@ impl Shared {
             let mut state = self.lock();
             let entry = &mut state.entries[index];
             tracing::info!(model = %entry.preset.id, "{what} is not there yet: fetching it first");
+            say!("Download  {what} is not there yet");
             entry.phase = Phase::Fetching;
             entry.fetching = Some(what);
             self.say(entry, None);
@@ -736,7 +744,13 @@ impl Shared {
             let turn = shared.fetch_turn.lock().await;
             let loader = shared.loader.clone();
             let ram = preset.options.load.ram.or(shared.ram);
-            let fetch = tokio::task::spawn_blocking(move || loader.fetch(&preset, ram));
+            let fetch = tokio::task::spawn_blocking(move || {
+                crate::progress::begin(&preset.id);
+                let result = loader.fetch(&preset, ram);
+                // The load has an account of its own: it may come later, or not at all.
+                crate::progress::finish();
+                result
+            });
             let result = fetch.await.unwrap_or_else(|lost| {
                 Err(LoadFailure::Failed(format!("the fetch ended without a result: {lost}")))
             });
@@ -795,7 +809,7 @@ impl Shared {
                     crate::progress::begin(&preset.id);
                     let unit = loader.load(&preset, &site);
                     let loaded_in = Arc::new(crate::progress::finish());
-                    let unit = unit?;
+                    let unit = unit.inspect_err(|_| loaded_in.say_warnings())?;
                     let engine = unit.engine();
                     // The engine's totals are read where waiting is allowed.
                     let flight = Arc::new(Flight::new(&*engine));
@@ -837,6 +851,7 @@ impl Shared {
                 // knows by the preset's id.
                 let cards = loaded.engine.models();
                 let own = cards.iter().position(|card| card.id == entry.preset.id);
+                crate::progress::ready(&entry.preset.id, &loaded.loaded_in);
                 entry.card = cards.into_iter().nth(own.unwrap_or(0)).or(entry.card.take());
                 entry.last_load_seconds = Some(loaded.loaded_in.seconds);
                 entry.loaded = Some(loaded);
@@ -955,6 +970,11 @@ impl Shared {
             self.say(entry, None);
         }
     }
+}
+
+/// `word` with a capital.
+fn capital(word: &str) -> String {
+    word.get(..1).map_or(String::new(), |first| first.to_uppercase() + &word[1..])
 }
 
 /// One request's wait for a model; gives its place up when dropped, with
@@ -1415,6 +1435,15 @@ impl Models {
             }
         });
         listed.collect()
+    }
+
+    /// How far the first load of the server's one model has got, until it has ended; `None` after
+    /// that, whatever becomes of the model.
+    pub fn first_load(&self) -> Option<crate::progress::Load> {
+        let state = self.shared.lock();
+        let entry = state.entries.first().filter(|entry| entry.attempts == 0)?;
+        // Between two accounts, as before the first, there is nothing to tell but that it loads.
+        Some(crate::progress::of(&entry.preset.id).unwrap_or_default())
     }
 
     /// The changes of state from now on, with the list as it is now.

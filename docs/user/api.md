@@ -10,7 +10,7 @@ never dropped, inside a message, a part, a tool or `stream_options` too.
 
 | Method | Path | What it is |
 | --- | --- | --- |
-| `GET` | `/health` | `{"status": "ok"}`; open without a key |
+| `GET` | `/health` | `{"status": "ok"}`, or 503 [while the model loads](#while-the-model-loads); open without a key |
 | `GET` | `/v1/models` | every model: id, aliases, status, the defaults of its requests |
 | `POST` | `/v1/chat/completions` | OpenAI chat, whole or streamed |
 | `POST` | `/v1/completions` | OpenAI completion of a text prompt, whole or streamed |
@@ -28,7 +28,7 @@ never dropped, inside a message, a part, a tool or `stream_options` too.
 | `POST` | `/tokenize`, `/detokenize` | text to tokens and back (llama.cpp's shapes) |
 | `GET` | `/metrics` | counters and histograms in the Prometheus text format; `?model=<id>` with several models |
 | `POST` | `/models/load`, `/models/unload` | `{"model": "<id>"}`: load or unload a model; answers `{"success": true}` at once |
-| `GET` | `/models/sse` | Server-Sent Events: the state of every model, then every change (`{"model", "event": "model_status", "data": {"status", "reason", "load"}}`; while a model loads its `load` (`phase`, `bytes_done`, `bytes_total`) comes again every two seconds) |
+| `GET` | `/models/sse` | Server-Sent Events: the state of every model, then every change (`{"model", "event": "model_status", "data": {"status", "reason", "load"}}`; while a model loads its `load` (`phase`, `bytes_done`, `bytes_total`, `elapsed_seconds`, `doing`, `first_start`) comes again every two seconds) |
 | `POST` | `/v1/systemone` | decisions (Jev mode): questions about a state answered by choosing among options, see [Decisions](#decisions) |
 
 Every request that needs a model names it in `model`: an id or an alias. One rule
@@ -367,6 +367,11 @@ text, byte for byte, and it counts in `ares_unread_tool_calls_total`.
 `json_object` without a `schema` it holds). The thinking stays free; the rule
 binds the answer after it.
 
+A schema with a number a grammar cannot hold is refused by name: an integer past 2^53
+that is not exact as a double in `const` or `enum` (give such an id as a string), a
+`maximum` below the 64-bit integers, or `multipleOf` of more than 1048576 together. This
+holds for the schemas of tools too.
+
 ## Images
 
 Images need `--mmproj`; without it they are refused.
@@ -525,13 +530,29 @@ llama.cpp (Anthropic's API has no such member; it is refused there).
 
 | Route | Fields and answer |
 | --- | --- |
-| `/v1/models` | `{"object": "list", "data": [...]}`; each model has `id`, `aliases`, `status` (`{"value": ...}`: `unloaded`, `loading`, `loaded`, `unloading` or `failed`, with a `reason` for a failure or a load that waits for room, and for a model that loads `load`: `{"phase": "planning", "uploading", "warming up" or "measuring", "bytes_done", "bytes_total"}`, the weights uploaded to the devices of the files' size, as a model whose experts stay on the SSD uploads less than that; the phase only moves forward: a mixture fills its tiers of experts (`warming up`) and measures the price of a step after its upload, a dense model measures its price while it uploads, and a load that tries drafters measures them), `last_load_seconds` (how long its last load took), `defaults` (what a request gets for the fields it leaves out), `max_tokens_limit` if set, and `created` and `context_length` from its last load |
+| `/v1/models` | `{"object": "list", "data": [...]}`; each model has `id`, `aliases`, `status` (`{"value": ...}`: `unloaded`, `loading`, `loaded`, `unloading` or `failed`, with a `reason` for a failure or a load that waits for room, and for a model that loads `load`: `{"phase": "planning", "uploading", "warming up" or "measuring", "bytes_done", "bytes_total", "elapsed_seconds", "doing"}`, with `first_start` as [below](#while-the-model-loads), the weights uploaded to the devices of the files' size, as a model whose experts stay on the SSD uploads less than that; the phase only moves forward: a mixture fills its tiers of experts (`warming up`) and measures the price of a step after its upload, a dense model measures its price while it uploads, and a load that tries drafters measures them), `last_load_seconds` (how long its last load took), `defaults` (what a request gets for the fields it leaves out), `max_tokens_limit` if set, and `created` and `context_length` from its last load |
 | `/lora-adapters` | `GET` answers `[{"id", "path", "scale"}, ...]` of the loaded model, without loading an unloaded one; `POST` takes an array of `{"id", "scale"}` entries and sets the global scales as llama.cpp does: every adapter not named is set to 0, an empty array turns every adapter off, and an entry without `scale` sets it to 0, answering `{"success": true}`; an unknown id or a malformed entry is a 400 and changes nothing. A request's own `lora` field overrides the global scales for that request. The global scales belong to the load: a reload or `idle-unload` starts them again at the `--lora` / `--lora-scaled` scales (or all 0 with `--lora-init-without-apply`). |
 | `/props` | `model`, `build_info` (what the binary is, as `ares --version` prints it), `loaded`, `context_length`, `default_generation_settings` (`params`, `n_ctx`), `chat_template`, `chat_template_caps` (tools, reasoning, effort, `enable_thinking`, thinks by default), `reasoning` (its tags), `modalities` (`vision` true when the model was loaded with `--mmproj`, or its preset names one; `audio` false), `drafters` (Ares' own: `active`, the drafters the model drafts with, and `left_out`, each with `name`, `why` and `named`, true where `--drafters` named it); a model that is not loaded is described from its file without a load |
 | `/tokenize` | `content` (a text, read as a completion prompt) or a chat request (`messages` and the chat fields); `parse_special: false` and `add_special` are refused; answers `{"tokens": [...]}`, with `with_pieces` `{"tokens": [{"id", "piece"}, ...]}` (the text, or its bytes where a token is not whole characters); at most 1,000,000 tokens and 16 MiB of pieces |
 | `/detokenize` | `tokens`; answers `{"content": "..."}`; control tokens write nothing; at most 1,000,000 tokens and 16 MiB of text |
 | `/metrics` | `ares_model_loaded` (1, or 0 alone for a model that is not loaded); `ares_drafters_active` (the drafters the model drafts with) and `ares_drafters_left_out` (those `--drafters` names that the load left out, with why in `/props`); the histograms `ares_request_queue_seconds`, `ares_request_prompt_seconds`, `ares_time_to_first_token_seconds`, `ares_time_per_output_token_seconds`, `ares_request_seconds`, and counters and gauges of requests, tokens, drafts, the prompt cache in RAM and on the SSD, Flash-Next's experts, and the pieces of steps that ran as CUDA graphs (`ares_graph_pieces_total`, `ares_graph_instances_total`, `ares_graph_failures_total`); the copies in VRAM of the blocks of K and V beyond VRAM, where the load keeps them (CUDA): `ares_far_block_reads_total` (the blocks the rows of steps read, a block counted for every row that reads it) of which `ares_far_block_hits_total` were read from a copy, `ares_far_block_copies_total` copied over the link and `ares_far_block_in_place_total` read over the link for want of a slot, and `ares_far_block_short_total` (the steps of a layer that had more misses than slots); `ares_requests_waiting` (the requests in line for a sequence now); `ares_thinking_tokens_total` (generated tokens that were thinking, over the replies that ended); `ares_unread_tool_calls_total` (the tool calls the model wrote that could not be read as calls and stayed text); `ares_vram_bytes{device="N"}` (what the model took of each device when its load ended), `ares_ram_bytes` (page-locked RAM its engine holds now: the prompt cache's pages, the checkpoints of recurrent state and the tier of experts) and `ares_ram_limit_bytes` (its share of `--ram`), `ares_process_resident_bytes{kind="anonymous"|"file"|"shared"}` and `ares_process_swapped_bytes` (what the whole process holds in RAM by kind, Linux: its own memory, the pages of the model's files it maps, which the kernel drops when it needs the memory and `--ram` does not count, and shared memory; and its own memory in swap), `ares_expert_total_experts` (the experts the model has, beside `ares_expert_vram_experts` and `ares_expert_ram_experts`, and `ares_expert_outside_experts`: those neither holds, whose picks read the drive) and `ares_last_load_seconds`. It is answered while a long step runs, from the statistics the engine kept when the step began and at every second of it (at most a second old, and never behind a figure it gave before), not after the step |
 | `/models/load`, `/models/unload` | an unload takes new requests away and unloads the model when its running requests have ended; the next request loads it again. Also with one `--model` (see [options.md](options.md#the-preset-file) for several) |
+
+## While the model loads
+
+A server of one model (`--model`) answers from its start. Until the model is loaded:
+
+| Request | Answer |
+| --- | --- |
+| `/health`, `/v1/models`, `/props`, `/metrics` and all that is not named below | 503 in llama-server's form, `{"error": {"message": "Loading model: ...", "type": "unavailable_error", "code": 503}, "load": {...}}`, with `Retry-After` |
+| `GET /models/sse` | the events of the load |
+| what runs the model (`POST /v1/...`) | waits for the load and is answered then; at a first start that measures, 503 as above |
+
+`load` has where the load is: `phase`, `doing` (in words), `elapsed_seconds`, `bytes_done`,
+`bytes_total`, and at a first start that measures what is fastest `first_start` with `minutes` (the
+most it takes, about), `step` and `steps`. A monitor or a proxy that waits for the 200 of `/health`
+waits until the model answers. A server of several models answers 200 from its start, and
+`/v1/models` has the same `load` for a model that loads.
 
 ## llama.cpp's web UI
 

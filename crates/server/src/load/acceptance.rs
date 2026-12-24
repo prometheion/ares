@@ -742,6 +742,19 @@ impl Speed {
     }
 }
 
+impl Speed {
+    /// It for people: `62.5 tok/s written, 826 tok/s read`.
+    pub(super) fn words(&self) -> String {
+        match self.prompt.is_empty() {
+            true => format!("{:.1} tok/s written", self.rate()),
+            false => {
+                let mean = self.prompt.iter().sum::<f64>() / self.prompt.len() as f64;
+                format!("{:.1} tok/s written, {mean:.0} tok/s read", self.rate())
+            }
+        }
+    }
+}
+
 impl std::fmt::Display for Speed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:.1} tok/s", self.rate())?;

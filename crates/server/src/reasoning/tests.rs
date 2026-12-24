@@ -192,6 +192,25 @@ fn a_template_that_leaves_the_opening_to_the_model_gives_the_same_split() {
     assert_eq!(given[1].content, "<thello");
 }
 
+/// The runtime counts such a reply as thinking, and so holds its budget.
+#[test]
+fn white_space_a_model_writes_before_the_opening_tag_does_not_hide_it() {
+    let format = qwen();
+    let off = || Splitter::extracting(&format, &format.prompt_off);
+    assert_eq!(whole(off(), "\n<think>\nabc\n</think>\n\ndef"), pair("abc", "def"));
+    assert_eq!(whole(off(), " \n\n<think>abc</think>def"), pair("abc", "def"));
+    let (given, last) = pieces(off(), &["\n", "\n<th", "ink>\nabc", "\n</think>\n\ndef"]);
+    assert_eq!(given[..2], [Split::default(), Split::default()]);
+    assert_eq!((given[2].reasoning.as_str(), given[3].content.as_str()), ("abc", "def"));
+    assert!(last.is_empty());
+    // Without the tag it is the content's.
+    assert_eq!(whole(off(), "\n\n  answer"), pair("", "\n\n  answer"));
+    assert_eq!(whole(off(), " <thello"), pair("", " <thello"));
+    assert_eq!(whole(off(), "\n"), pair("", "\n"));
+    let (given, _) = pieces(off(), &[" ", "x", " y"]);
+    assert_eq!((given[1].content.as_str(), given[2].content.as_str()), (" x", " y"));
+}
+
 #[test]
 fn square_brackets_and_other_layouts_are_read_from_the_declaration() {
     let format = ThinkingFormat {

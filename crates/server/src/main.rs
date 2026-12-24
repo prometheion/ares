@@ -20,16 +20,22 @@ use ares_server::load::DeviceLoader;
 use ares_server::models::{AcquireError, Models, SystemClock};
 use ares_server::options;
 use ares_server::preset::Presets;
-use ares_server::{Config, serve_models};
+use ares_server::{Config, progress, say, serve_models, tell};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 fn main() -> ExitCode {
-    // The server's image started again to read one PDF of a request (`documents`): nothing of
-    // the server runs in it.
+    // The server's image started again to read one PDF or image of a request (`reader`):
+    // nothing of the server runs in it.
     if let Some(budget) = std::env::var_os(ares_server::PDF_READER) {
         return ares_server::serve_pdf_reader(&budget.to_string_lossy());
+    }
+    if let Some(left) = std::env::var_os(ares_server::IMAGE_READER) {
+        return ares_server::serve_image_reader(&left.to_string_lossy());
     }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build();
     match runtime {
@@ -42,9 +48,9 @@ fn main() -> ExitCode {
 }
 
 async fn serve() -> ExitCode {
-    // The PDFs of requests are read by this image started again (`/proc/self/exe`, the file
+    // The PDFs and images of requests are read by this image started again (`/proc/self/exe`, the file
     // this process runs even when a newer binary took its name).
-    ares_server::read_pdfs_with(std::path::PathBuf::from("/proc/self/exe"));
+    ares_server::read_files_with(std::path::PathBuf::from("/proc/self/exe"));
     // Only the variables of Ares' own options are read (`ARES_CONTEXT`), never
     // a name without the prefix, but `HOME` for a `~` in `--self-check-models`.
     let environment = |name: &str| std::env::var_os(name);
@@ -100,12 +106,12 @@ async fn serve() -> ExitCode {
         eprintln!("error: {error}\nrun 'ares --help' for the options");
         return ExitCode::from(2);
     }
-    if let Err(error) = start_log(&log) {
+    if let Err(error) = start_log(&log, true) {
         eprintln!("error: {error}");
         return ExitCode::from(2);
     }
     // The first line of the log names the binary.
-    tracing::info!("{}", ares_server::BUILD_INFO);
+    tell!("{}", ares_server::BUILD_INFO);
     for place in options::take_ignored() {
         tracing::warn!(
             "{place}: the option 'keys' is ignored; the indexer's pooled keys are always f16"
@@ -232,7 +238,7 @@ async fn self_check(check: cli::SelfCheck) -> ExitCode {
     if log.file.is_none() {
         log.file = Some(check.out.with_extension("log"));
     }
-    if let Err(error) = start_log(&log) {
+    if let Err(error) = start_log(&log, false) {
         eprintln!("error: {error}");
         return ExitCode::from(2);
     }
@@ -289,7 +295,7 @@ async fn run_setup(setup: cli::Setup) -> ExitCode {
     // The terminal is the dialogue's; the engine's log goes to a file.
     let file = log.file.get_or_insert_with(|| std::path::PathBuf::from("ares-setup.log"));
     options.log = Some(std::path::absolute(&*file).unwrap_or_else(|_| file.clone()));
-    if let Err(error) = start_log(&log) {
+    if let Err(error) = start_log(&log, false) {
         eprintln!("error: {error}");
         return ExitCode::from(2);
     }
@@ -352,13 +358,16 @@ fn log_panics() {
     }));
 }
 
-/// Where the log goes: standard error (stdout is for output a user asks for,
-/// like --help), or the file of `--log-file`; as text, with colors only on a
-/// terminal so that a log file or journal stays plain, or as JSON. A thread of
-/// its own writes it ([`log_queue`]).
-fn start_log(log: &cli::LogOptions) -> Result<(), String> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+/// Where the log goes, and in which form ([`say`](mod@ares_server::say)). Standard error
+/// (stdout is for output a user asks for, like --help) has the short form for
+/// people. The full log goes to the file of `--log-file`, beside that where
+/// `terminal` is set; without a file it takes the place of the short form when
+/// it is asked for, as JSON or by a level (`RUST_LOG`). Colors only on a
+/// terminal, so that a journal stays plain. A thread of its own writes each
+/// ([`log_queue`]).
+fn start_log(log: &cli::LogOptions, terminal: bool) -> Result<(), String> {
+    use tracing_subscriber::Layer as _;
+    let level = EnvFilter::try_from_default_env();
     let file = match &log.file {
         Some(path) => Some(
             std::fs::OpenOptions::new()
@@ -369,17 +378,36 @@ fn start_log(log: &cli::LogOptions) -> Result<(), String> {
         ),
         None => None,
     };
-    let colors = file.is_none() && std::io::stderr().is_terminal();
-    let queue = match file {
-        Some(file) => log_queue::LogQueue::start(file),
-        None => log_queue::LogQueue::start(std::io::stderr()),
+    let colors = std::io::stderr().is_terminal();
+    let short = match file {
+        Some(_) => terminal,
+        None => !log.json && level.is_err(),
     };
-    let queue = queue.map_err(|e| format!("cannot start the thread of the log: {e}"))?;
-    let builder = builder.with_writer(queue.of_the_process());
-    match log.json {
-        true => builder.json().init(),
-        false => builder.with_ansi(colors).init(),
+    let queue = |queue: std::io::Result<log_queue::LogQueue>| {
+        let queue = queue.map_err(|e| format!("cannot start the thread of the log: {e}"))?;
+        Ok::<_, String>(queue.of_the_process())
+    };
+    let layer = tracing_subscriber::fmt::layer;
+    let mut layers = Vec::new();
+    if short {
+        let to = queue(log_queue::LogQueue::start(std::io::stderr()))?;
+        let short = layer().with_ansi(colors).event_format(say::Short).with_writer(to);
+        layers.push(short.with_filter(filter_fn(say::for_people)).boxed());
     }
+    if !short || file.is_some() {
+        let (to, colors) = match file {
+            Some(file) => (log_queue::LogQueue::start(file), false),
+            None => (log_queue::LogQueue::start(std::io::stderr()), colors),
+        };
+        let to = queue(to)?;
+        let full = match log.json {
+            true => layer().json().with_writer(to).boxed(),
+            false => layer().with_ansi(colors).with_writer(to).boxed(),
+        };
+        let level = level.unwrap_or_else(|_| EnvFilter::new("info"));
+        layers.push(full.with_filter(level).with_filter(filter_fn(say::in_full)).boxed());
+    }
+    tracing_subscriber::registry().with(layers).init();
     Ok(())
 }
 
@@ -395,8 +423,8 @@ async fn run(
     let mut signals = Signals::install();
 
     // The port first: a port that is taken is known at once, before seconds
-    // are spent on the weights. Connections wait in the backlog until the
-    // model is loaded. An image that restarted in place takes the socket of
+    // are spent on the weights. It answers from the start: until the one model
+    // of `--model` is loaded with a 503 that says so. An image that restarted in place takes the socket of
     // the image before over.
     let listener = match restart::inherited() {
         Some(listener) => TcpListener::from_std(listener)
@@ -417,7 +445,9 @@ async fn run(
              port can use it (--api-key, --api-key-file)"
         );
     }
-    let config = Config { access, timeout, log_text, ..Config::default() };
+    let config =
+        Config { access, timeout, log_text, tells_the_load: single.is_some(), ..Config::default() };
+    progress::listens_at(&address, single.is_some());
 
     let offered = presets.models.len();
     // What a request to each model gets for the fields it leaves out, once.
@@ -428,9 +458,25 @@ async fn run(
     let loader = Arc::new(DeviceLoader::fetching(ares_hub::Hub::hugging_face()));
     let models = Arc::new(Models::start(presets, loader, Arc::new(SystemClock::default())));
 
+    // How far the stop has come: 1, no new connections and running requests
+    // finish; 2, they are ended. The signals step it up one at a time, and a
+    // restart in place takes it to 2 at once: every request is answered that
+    // the server restarts.
+    let (stage, staged) = watch::channel(0u8);
+    let at = |stage: u8| {
+        let mut staged = staged.clone();
+        async move {
+            if staged.wait_for(|now| *now >= stage).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    let served = serve_models(listener, models.clone(), config, at(1), at(2));
+    tokio::pin!(served);
+
     match &single {
-        // One model on the command line is loaded before the server listens,
-        // and a server that cannot load it does not start.
+        // One model on the command line is loaded at once, and a server that
+        // cannot load it does not start. It says meanwhile that it loads.
         Some(id) => {
             let mut stop_after_load = false;
             let loading = models.wait_loaded(id);
@@ -442,7 +488,7 @@ async fn run(
                             Ok(()) => break,
                             // A download that the signal ended: what came of it is kept.
                             Err(AcquireError::Failed { reason, .. }) if stop_after_load => {
-                                tracing::info!("stopped before the model was loaded: {reason}");
+                                tell!("stopped before the model was loaded: {reason}");
                                 models.shutdown().await;
                                 return Ok(());
                             }
@@ -474,6 +520,11 @@ async fn run(
                         models.stop_loads();
                         stop_after_load = true;
                     }
+                    failed = &mut served => {
+                        models.stop_loads();
+                        models.shutdown().await;
+                        return failed.map_err(|e| format!("the server failed: {e}"));
+                    }
                 }
             }
             if stop_after_load {
@@ -487,11 +538,6 @@ async fn run(
         None => tracing::info!(%address, models = offered, "listening"),
     }
 
-    // How far the stop has come: 1, no new connections and running requests
-    // finish; 2, they are ended. The signals step it up one at a time, and a
-    // restart in place takes it to 2 at once: every request is answered that
-    // the server restarts.
-    let (stage, staged) = watch::channel(0u8);
     let raise = move |to: u8| stage.send_modify(|now| *now = (*now).max(to));
     let raised = raise.clone();
     tokio::spawn(async move {
@@ -511,15 +557,7 @@ async fn run(
     // The log says when the process's resident memory passes --ram, and of which kind (#343):
     // against the server's whole limit, not the room the models without a part share of it.
     tokio::spawn(ares_server::resident::watch(models.ram()));
-    let at = |stage: u8| {
-        let mut staged = staged.clone();
-        async move {
-            if staged.wait_for(|now| *now >= stage).await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-    let served = serve_models(listener, models.clone(), config, at(1), at(2)).await;
+    let served = served.await;
     if let Some(reason) = models.restarting() {
         // The other models are unloaded in order (their prompt caches are
         // written) while the driver answers, for a while at most; the stuck
@@ -534,7 +572,7 @@ async fn run(
     // of the HTTP side.
     models.shutdown().await;
     served.map_err(|e| format!("the server failed: {e}"))?;
-    tracing::info!("stopped");
+    tell!("stopped");
     Ok(())
 }
 
@@ -586,8 +624,8 @@ impl Signals {
             return std::future::pending().await;
         };
         tokio::select! {
-            _ = terminate.recv() => tracing::info!("SIGTERM received"),
-            _ = interrupt.recv() => tracing::info!("SIGINT received"),
+            _ = terminate.recv() => tell!("SIGTERM received"),
+            _ = interrupt.recv() => tell!("SIGINT received"),
         }
     }
 }

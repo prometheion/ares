@@ -398,8 +398,9 @@ impl CallSplitter {
                 false
             }
             judged @ (Judged::Text | Judged::Several) => {
-                // Not calls: the text is content, read again from the next
-                // brace; for a request that allows one call, not again.
+                // Not calls: the brace is content, and what follows it is read
+                // again, as it may hold the marker of a call or the next
+                // brace; for a request that allows one call, only the marker.
                 // Text that only began like a call (a brace and a key) is no call
                 // the model failed to write.
                 let drift = self.json_drift.as_ref().expect("a drifted call has a form");
@@ -408,9 +409,8 @@ impl CallSplitter {
                 self.unread += usize::from(looked);
                 self.json_off |= matches!(judged, Judged::Several);
                 Self::content(parts, &std::mem::take(&mut self.layout));
-                let next = self.buffer[1..].find('{').map_or(self.buffer.len(), |at| at + 1);
-                Self::content(parts, &self.buffer[..next]);
-                self.buffer.drain(..next);
+                Self::content(parts, "{");
+                self.buffer.drain(..1);
                 self.state = State::Text;
                 true
             }

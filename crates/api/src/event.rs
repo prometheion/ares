@@ -66,6 +66,52 @@ pub struct Progress {
     pub processed: u32,
     /// Since the request started in the engine: its wait in line is not in it.
     pub elapsed: std::time::Duration,
+    /// The rows of the cached tokens that run again to rebuild the recurrent
+    /// state, as the request started; `None` when none do.
+    pub replay: Option<Replay>,
+}
+
+/// The cached tokens of a prompt whose rows run again when it starts: no
+/// checkpoint of the recurrent state lies nearer to their end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Replay {
+    pub rows: u32,
+    /// The tokens before the first of them: where the checkpoint the prompt
+    /// resumes from lies, 0 without one.
+    pub from: u32,
+    /// Why there is none nearer.
+    pub why: LostState,
+    /// The checkpoints the prompt cache has places for now.
+    pub places: u32,
+}
+
+/// What became of a checkpoint that a prompt would have resumed from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LostState {
+    /// None was taken there, or it is long gone.
+    NeverTaken,
+    /// It was due, and every place held one worth more, or the memory of a
+    /// place was not to be had.
+    NoPlace,
+    /// A newer one took its place.
+    NewerTaken,
+    /// The memory went to the tier of experts, to running requests or back to
+    /// the machine.
+    MemoryTaken,
+}
+
+impl std::fmt::Display for LostState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NeverTaken => "none was taken nearer",
+            Self::NoPlace => "there was no place for a nearer one",
+            Self::NewerTaken => "a newer one took the place of the nearer",
+            Self::MemoryTaken => {
+                "the memory of the nearer went to the tier of experts, running requests or the \
+                 machine"
+            }
+        })
+    }
 }
 
 /// The positions of a draft that [`Drafts::by_source`] tells apart; later ones count as the last.
@@ -261,8 +307,13 @@ mod tests {
     fn only_text_and_probabilities_are_non_terminal() {
         assert!(!Event::Text("a".into()).is_terminal());
         assert!(!Event::Logprobs(Vec::new()).is_terminal());
-        let progress =
-            Progress { total: 8, cached: 2, processed: 2, elapsed: std::time::Duration::ZERO };
+        let progress = Progress {
+            total: 8,
+            cached: 2,
+            processed: 2,
+            elapsed: std::time::Duration::ZERO,
+            replay: None,
+        };
         assert!(!Event::Progress(progress).is_terminal());
         assert!(!Event::Generated(3).is_terminal());
         assert!(Event::Done { finish: FinishReason::Stop, usage: Usage::default() }.is_terminal());

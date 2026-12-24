@@ -699,10 +699,10 @@ pub async fn models_of(engine: Arc<dyn Engine>, options: ModelOptions) -> Arc<Mo
     Arc::new(Models::of_engine(engine, options).await)
 }
 
-/// The routes of a server over `engine`, whose models have `options`. The PDFs of requests
-/// are read by the `ares` binary, as the server reads them with its own image.
+/// The routes of a server over `engine`, whose models have `options`. The PDFs and
+/// images of requests are read by the `ares` binary, as the server reads them with its own image.
 pub async fn router_of(engine: Arc<dyn Engine>, options: ModelOptions, config: Config) -> Router {
-    ares_server::read_pdfs_with(env!("CARGO_BIN_EXE_ares").into());
+    ares_server::read_files_with(env!("CARGO_BIN_EXE_ares").into());
     router_over(models_of(engine, options).await, config)
 }
 

@@ -13,8 +13,8 @@
 //! what is still queued when it is killed or aborts is lost.
 
 use std::io::{self, Write};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -107,8 +107,8 @@ fn write_lines(to: &mut impl Write, lines: &[u8]) -> (u64, bool) {
 #[derive(Clone)]
 pub struct LogQueue(Arc<Shared>);
 
-/// The process's queue, for [`flush`].
-static QUEUE: OnceLock<LogQueue> = OnceLock::new();
+/// The process's queues, for [`flush`].
+static QUEUES: Mutex<Vec<LogQueue>> = Mutex::new(Vec::new());
 
 impl LogQueue {
     /// Starts the thread that takes the log to `to`.
@@ -121,9 +121,10 @@ impl LogQueue {
         Ok(Self(shared))
     }
 
-    /// This is the queue the process waits for as it ends.
+    /// This is a queue the process waits for as it ends.
     pub fn of_the_process(self) -> Self {
-        QUEUE.get_or_init(|| self).clone()
+        QUEUES.lock().unwrap_or_else(|e| e.into_inner()).push(self.clone());
+        self
     }
 }
 
@@ -155,15 +156,21 @@ impl<'a> MakeWriter<'a> for LogQueue {
 
 /// Waits a moment for the log to be written: before the process ends.
 pub fn flush() {
-    if let Some(queue) = QUEUE.get() {
-        queue.0.flush(AT_THE_END);
-    }
+    flush_for(AT_THE_END);
 }
 
 /// [`flush`] after an orderly stop, which has the time to wait for a busy drive.
 pub fn flush_after_a_stop() {
-    if let Some(queue) = QUEUE.get() {
-        queue.0.flush(AFTER_A_STOP);
+    flush_for(AFTER_A_STOP);
+}
+
+/// Waits for the queues, for `patience` together at most.
+fn flush_for(patience: Duration) {
+    let until = Instant::now() + patience;
+    // Without the lock: a panic may come here twice.
+    let queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for queue in queues {
+        queue.0.flush(until.saturating_duration_since(Instant::now()));
     }
 }
 
