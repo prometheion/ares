@@ -176,14 +176,29 @@ nothing but light work (load 2.5 to 5).
   is now saved behind the step, which makes the turns 53 % faster with `q8` and 17 % with `q6`.
 - **A cold prompt of 2K with `q6`** is 2 % slower: it saves checkpoints, which full pages did not
   have. `q8` has the same cost on `main`.
-- **DFlash, several requests and an image** (`--drafters` with DFlash, `--window 16`,
-  `--parallel 2`, tensor split, `q8` and `q6`, 2026-12-24): two cold prompts of 6900 tokens at once,
-  so with checkpoints inside shared steps; the second turn of both at once; both prompts cut in the
-  middle and asked again at once, which resumes from a checkpoint inside a step (4608 of 4741 and
-  5376 of 5431 tokens from the cache); an image beside a cold prompt. Each of the 16 replies was
-  compared with the same request alone, undrafted and without the prompt cache. All give the asked
-  code or colour. 6 are alike for all tokens (up to 160), 10 part at a near tie: the two tokens
-  are the two likeliest in both runs, 0.01 to 0.20 apart in log probability in the reference.
+- **An edit inside a message replays with `q6` too.** Full pages resumed at any page; a ring resumes
+  from a checkpoint, and those lie where messages end. Two prompts of one message of 6900 tokens,
+  asked again cut at 4700 and 5400 tokens, replayed 4480 and 5248 rows, up to 12 s to the first
+  token with both at once. An edit after a message boundary replays at most a few pages.
+- **DFlash, two requests at once and an image** (DFlash with `--window 16`, `--parallel 2`, tensor
+  split, 2026-12-24), with 5e45912f as `main`: two cold conversations of 6900 and 7000 tokens in
+  messages of about 1300; a second turn of 200 and 330 new tokens; the same turn with another end;
+  both conversations cut after the fourth message; an image beside a cold prompt. The third and
+  fourth resume from checkpoints saved inside steps (75 to 110 rows computed, at most 384 replayed
+  for both). Each of the 10 replies a format was compared with the same request alone, undrafted and
+  without the prompt cache:
+
+  | | `q6`, `main` (full pages) | `q6`, branch | `q8`, `main` | `q8`, branch |
+  | --- | ---: | ---: | ---: | ---: |
+  | replies with the code or colour asked for | 10 | 10 | 10 | 10 |
+  | replies alike for all tokens (up to 160) | 5 | 3 | 5 | 3 |
+  | tokens both say before they part | 1042 | 837 | 974 | 931 |
+  | their log probabilities apart, mean | 0.0110 | 0.0105 | 0.0106 | 0.0106 |
+  | the same at 99 % and at most | 0.109, 0.387 | 0.105, 0.202 | 0.102, 0.351 | 0.095, 0.224 |
+  | where they part, the reference's gap between the two tokens, at most | 0.353 | 0.260 | 0.380 | 0.254 |
+
+  So the replies part at near ties, on `main` as on the branch, and the rings and the checkpoints
+  inside steps add no error to what batching and drafting have on `main`.
 - **`f16`**, two runs of each build with other builds beside them (load 20 to 23): the 14.6K prompt
   ran at 1041 and 1016 tok/s on `main`, at 1027 and 1013 on the branch; decode at 2K at 43.5 and
   42.9 tok/s on `main`, at 43.1 and 41.2 on the branch. The branch is 1 % slower on the prompt and
