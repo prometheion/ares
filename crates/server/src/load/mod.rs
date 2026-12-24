@@ -1210,6 +1210,12 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn what_hip_keeps_adds_up_over_the_loads_of_a_device() {
+        assert_eq!((kept_by_hip(901, 150), kept_by_hip(901, 40)), (150, 190));
+        assert_eq!(kept_by_hip(902, 7), 7);
+    }
+
     /// YaRN by load (#344): only `--max-request-context` lets one request hold more than the
     /// trained context, up to `--context`, and then the cap rises by the next power of two;
     /// `--context` alone is the pool of all sequences and keeps it, as does a file that scales
