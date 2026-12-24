@@ -22,7 +22,7 @@ use crate::deepseek41::runtime::device::DeepSeek41Device;
 use crate::deepseek41::runtime::engram;
 use crate::deepseek41::runtime::frame::{LAYER_STAGE_BYTES, PrefillFrame};
 use crate::deepseek41::runtime::load::{LayoutPlan, plan_layout};
-use crate::deepseek41::runtime::part::Part;
+use crate::deepseek41::runtime::part::{Part, verify_pinned_bytes};
 use crate::deepseek41::runtime::placement::{self, Placement, RamReservations};
 use crate::deepseek41::runtime::select;
 use crate::deepseek41::runtime::state::{self, DeviceCheckpointLayout};
@@ -276,7 +276,8 @@ impl<B: Gpu> DeepSeek41<B> {
             + key_bytes
             + max_rows as u64 * 4 * 2
             + selection.pinned_bytes
-            + prefill_pinned;
+            + prefill_pinned
+            + verify_pinned_bytes(&config, max_rows);
         let engram_base = engram::most_bytes(config.engram.as_ref(), 0, max_rows);
         let store_control =
             placement::store_pinned_control_bytes(config.n_layer, config.experts.count);

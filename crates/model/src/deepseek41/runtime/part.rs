@@ -73,6 +73,8 @@ use ares_gpu::DeepSeek41Kernels as _;
 use ares_gpu::ExpertKernels as _;
 use ares_gpu::Kernels as _;
 
+mod verify;
+
 /// `ARES_DS4_EXACT=1` makes every dense and expert product use the reference's
 /// double-precision kernel (one value at a time, 1/32 of the card's f32 rate on
 /// Turing and Ampere gaming cards); `ARES_DS4_EXACT=2` uses the f32 exact
@@ -323,6 +325,7 @@ pub struct Part<B: MixtureGpu> {
     usage: Usage,
     prune: Option<PruneRuntime>,
     frame: Frame,
+    verify: Option<verify::VerifyRuntime<B>>,
     ds4: B::DeepSeek41Kernels,
     experts: B::ExpertKernels,
     row_experts: B::ExpertRowKernels,
@@ -435,6 +438,7 @@ fn runtime_buffers_of(
     checkpoint: &DeviceCheckpointLayout,
     frame: &Frame,
     prefill_bytes: u64,
+    verify_bytes: u64,
     selection: &SelectionLayout,
 ) -> u64 {
     let state_bytes = (checkpoint.extent_bytes * max_slots as u64).max(64);
@@ -457,6 +461,7 @@ fn runtime_buffers_of(
         + scalar_bytes * 2
         + frame.bytes
         + prefill_bytes
+        + verify_bytes
         + selection.device_bytes
         + 2 * rope_frequency_bytes(config)
 }
@@ -497,6 +502,8 @@ pub fn runtime_buffers_bytes_with_logits(
     } else {
         0
     };
+    let verify_bytes =
+        if max_rows > 1 { verify::VerifyFrame::new(config, context, max_rows).bytes } else { 0 };
     let selection = select::selection_layout(config, context);
     Ok(runtime_buffers_of(
         config,
@@ -506,8 +513,14 @@ pub fn runtime_buffers_bytes_with_logits(
         &checkpoint,
         &frame,
         prefill_bytes,
+        verify_bytes,
         &selection,
     ))
+}
+
+/// Pinned host bytes the batched verification path keeps for `max_rows` rows.
+pub(super) fn verify_pinned_bytes(config: &Config, max_rows: u32) -> u64 {
+    verify::pinned_bytes(config, max_rows)
 }
 
 impl<B: MixtureGpu> std::fmt::Debug for Part<B> {
@@ -624,6 +637,9 @@ impl<B: MixtureGpu> Part<B> {
             None => None,
         };
         let prefill_bytes = prefill_frame.as_ref().map_or(0, |frame| frame.bytes);
+        let verify_frame =
+            (max_rows > 1).then(|| verify::VerifyFrame::new(config, context, max_rows));
+        let verify_bytes = verify_frame.as_ref().map_or(0, |frame| frame.bytes);
         let selection = select::selection_layout(config, context);
 
         for layer in &layout.layers {
@@ -777,6 +793,7 @@ impl<B: MixtureGpu> Part<B> {
             &checkpoint_layout,
             &frame,
             prefill_bytes,
+            verify_bytes,
             &selection,
         );
         cx.ledger.reserve("DeepSeek-V4.1 runtime buffers", total)?;
@@ -932,6 +949,10 @@ impl<B: MixtureGpu> Part<B> {
             }
             None => None,
         };
+        let verify = match verify_frame {
+            Some(frame) => Some(verify::VerifyRuntime::<B>::new(device, frame)?),
+            None => None,
+        };
         let batch_events =
             (0..BATCH_TABLES).map(|_| B::Event::new(device)).collect::<Result<Vec<_>, _>>()?;
         let cache = EngramCache {
@@ -1000,6 +1021,7 @@ impl<B: MixtureGpu> Part<B> {
             usage: usage.clone(),
             prune,
             frame,
+            verify,
             ds4,
             experts,
             row_experts,
