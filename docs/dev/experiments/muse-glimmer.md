@@ -152,3 +152,29 @@ VRAM the driver counts for the server after the load (`nvidia-smi`, MiB), `UD-IQ
   ring takes 51.8 MiB with both. The attention of a format with a tile mean also reserves 24 MiB
   more scratch on one card and 36 MiB on two. So with four sequences `q7` takes as much as `q8` at
   this context, and less from a longer one on.
+
+Speed, `main` against the branch in the order A B B A, tensor split over both cards,
+`--context 81920 --parallel 1`, no drafter, greedy, Rust source as text. Decode is 128 tokens
+behind the prompt. The first five rows ran alone on the machine (load 2 to 5), the last two beside
+nothing but light work (load 2.5 to 5).
+
+| | `q6`, `main` | `q6`, branch | `q8`, `main` | `q8`, branch |
+| --- | ---: | ---: | ---: | ---: |
+| decode at 2K, tok/s | 43.4 43.9, 43.1 43.6 | 43.2 43.7, 43.0 43.6 | 43.4 43.6, 43.5 43.6 | 43.5 43.6, 43.4 43.5 |
+| decode at 61K, tok/s | 36.3, 36.6 | 36.6, 36.4 | 37.8, 37.7 | 37.9, 37.7 |
+| cold prompt of 2K, tok/s | 1026 1051, 1012 1040 | 999 1027, 989 1019 | 1002 1017, 1001 1016 | 1004 1033, 1000 1029 |
+| cold prompt of 14.6K, tok/s | 818, 811 | 1012, 1004 | 1023, 1023 | 1031, 1024 |
+| cold prompt of 61K, tok/s | 729, 730 | 912, 904 | 936, 933 | 943, 933 |
+| `tools/agent-replay.py`, 15 turns: new prompt tokens, tok/s | 772, 765 | 902, 892 | 604, 599 | 920, 920 |
+| the same, sum of the turns, s | 41.3, 42.7 | 38.4, 38.6 | 49.4, 49.7 | 36.7, 36.7 |
+
+- **Long prompts with `q6`** are 24 % faster: the rows past the window run as sliding prompt tiles
+  with exact tiles too (`Planner::sliding`), where each was a sparse item of its own.
+- **An agent's turns** are a prompt of 1000 to 1500 new tokens each. A ring is state, so a prompt's
+  step ended at every checkpoint due inside it, two or three times a turn. With the rings alone
+  `q6` read these turns at 590 tok/s, slower than full pages, as `q8` did on `main`. A checkpoint inside a step
+  is now saved behind the step, which makes the turns 53 % faster with `q8` and 17 % with `q6`.
+- **A cold prompt of 2K with `q6`** is 2 % slower: it saves checkpoints, which full pages did not
+  have. `q8` has the same cost on `main`.
+- With `--drafters dflash --window 16` two requests' replies equal the undrafted ones up to a near
+  tie with `q8`, `q6` and `q4`, also when both run at once; an image is read alike.
