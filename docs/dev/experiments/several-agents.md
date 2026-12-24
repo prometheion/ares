@@ -154,6 +154,9 @@ experts between prompts; beside other lanes' builds, load 9 falling to 3, main a
   it found. This branch does not change that.
 - **The halved cold prompt** does not show. The last run is 9 % behind the first, in one run each beside
   other work, and reads as many experts from the drive.
+- **On the branch** (load 19 falling to 2, the first two prompts beside another build): 153.0, 139.2, 156.6
+  and 150.4 s, 124 800 rows replayed again, and 14 472 and 15 411 experts from the drive in the two cold
+  runs. The conversation stays, and the running prompt takes its pages as it needs them.
 
 **What a displaced byte costs a prompt read in wide steps.** The same cold prompt of 119 272 tokens
 (four steps) with Q6_K on the RTX 4070 alone, a fresh server each, beside other lanes' builds (load 2 to
