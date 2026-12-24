@@ -31,6 +31,7 @@ use ares_cuda::{Device, Precision, Wait, device_count};
 use ares_gguf::Gguf;
 use ares_model::qwen35::device::{Options, Qwen35, Spread};
 use ares_runtime::{Counters, GpuConfig, Runtime, RuntimeConfig};
+use ares_tokenizer::EncodeOptions;
 use common::helpers::{TokenPick, assert_logprobs_close, env_path, pick_of, pick_request};
 
 mod common;
@@ -349,8 +350,9 @@ fn the_text_with_dflash_drafts_is_the_text_without_on_vulkan() {
         "Write a Python function that returns the n-th Fibonacci number.",
     ];
     let one = (&Spread::Single, vec![device.clone()]);
-    let (plain, _) = answers_dense_on(one.clone(), &model, (false, None), 0, &questions);
-    let (drafted, counters) = answers_dense_on(one, &model, (false, Some(file)), 7, &questions);
+    let (plain, _) = answers_dense_on(one.clone(), &model, (false, None), 0, 256, (&questions, 48));
+    let (drafted, counters) =
+        answers_dense_on(one, &model, (false, Some(file)), 7, 256, (&questions, 48));
     let (tested, accepted) = (counters.drafts_tested_at[2], counters.drafts_accepted_at[2]);
     eprintln!(
         "RES dflash on Vulkan: {} passes, {:.2} ms per drafting step; accepted by position {:?} \
@@ -410,9 +412,10 @@ fn drafters_under_a_layer_split_on<D: common::gpu::TestDevice>() {
         accepted[..7].iter().sum::<u64>() as f64 / tested[..7].iter().sum::<u64>().max(1) as f64
     };
     let dflash = || (false, Some(file.clone()));
-    let (_, alone) = answers_dense_on(one(), &model, dflash(), 7, &questions);
-    let (plain, _) = answers_dense_on(two(), &model, (false, None), 0, &questions);
-    let (drafted, counters) = answers_dense_on(two(), &model, dflash(), 7, &questions);
+    let whole = Options::default().pipeline_rows;
+    let (_, alone) = answers_dense_on(one(), &model, dflash(), 7, whole, (&questions, 48));
+    let (plain, _) = answers_dense_on(two(), &model, (false, None), 0, whole, (&questions, 48));
+    let (drafted, counters) = answers_dense_on(two(), &model, dflash(), 7, whole, (&questions, 48));
     eprintln!(
         "RES {backend}, DFlash on the last of two devices: {:.3} of the drafts accepted, {:.3} on \
          one device; {} tokens in {} steps, {} on one",
@@ -429,7 +432,7 @@ fn drafters_under_a_layer_split_on<D: common::gpu::TestDevice>() {
         for dflash in [None, Some(file.clone())] {
             let both = dflash.is_some();
             let (drafted, counters) =
-                answers_dense_on(two(), &model, (true, dflash), 7, &questions);
+                answers_dense_on(two(), &model, (true, dflash), 7, whole, (&questions, 48));
             let (tested, accepted) = (counters.drafts_tested_at[1], counters.drafts_accepted_at[1]);
             eprintln!(
                 "RES {backend}, the MTP block on the last of two devices (DFlash beside it: \
@@ -445,18 +448,101 @@ fn drafters_under_a_layer_split_on<D: common::gpu::TestDevice>() {
     }
 }
 
+/// The taps of a prompt a layer split hands over in groups: steps of 128 rows go in five groups
+/// of 24 and one of 8, so the taps of a wide group go one by one, those of the last are held and
+/// go in one run, each has to land at its group's rows, and a step has more parcels than the
+/// lane has slots. Taps at the wrong rows change no text, only what is accepted, and where the
+/// next tokens follow from the last few not even that: so the replies repeat words without an
+/// order, which the drafter finds only at their rows of the prompt. With the files and on the
+/// backends of the test above.
+#[test]
+fn the_taps_of_a_prompt_cut_into_groups_lie_at_their_rows() {
+    if common::gpu::enabled() {
+        taps_of_a_prompt_in_groups_on::<Device>();
+    }
+    if common::gpu::vulkan_enabled() {
+        taps_of_a_prompt_in_groups_on::<ares_vulkan::Device>();
+    }
+}
+
+fn taps_of_a_prompt_in_groups_on<D: common::gpu::TestDevice>() {
+    let Some(model) = env_path("ARES_TEST_QWEN38_27B_IQ2") else { return };
+    let Some(file) = env_path("ARES_TEST_DFLASH_27B") else { return };
+    if D::count() < 2 {
+        eprintln!("skipped: a layer split needs two devices");
+        return;
+    }
+    let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
+    let file = Arc::new(ares_model::dflash::File::open(&file).unwrap());
+    let questions = [words(1), words(2), words(3)];
+    let questions: Vec<&str> = questions.iter().map(String::as_str).collect();
+    let (_, tokenizer) = common::opened(&model);
+    for question in &questions {
+        let as_text = EncodeOptions { add_special: false, parse_special: false };
+        let rows = tokenizer.encode(question, as_text).len();
+        assert!((256..1024).contains(&rows), "two steps of 128 rows or more: {rows}");
+    }
+    let layer = Spread::Layer(vec![0.6, 0.4]);
+    let one = (&Spread::Single, vec![D::open(0)]);
+    let two = || (&layer, vec![D::open(0), D::open(1)]);
+    let dflash = || (false, Some(file.clone()));
+    let (_, alone) = answers_dense_on(one, &model, dflash(), 7, 24, (&questions, 192));
+    let (plain, _) = answers_dense_on(two(), &model, (false, None), 0, 24, (&questions, 192));
+    let (drafted, counters) = answers_dense_on(two(), &model, dflash(), 7, 24, (&questions, 192));
+    let rate = |c: &Counters| {
+        let (tested, accepted) = (&c.drafts_tested_at[2], &c.drafts_accepted_at[2]);
+        accepted[..7].iter().sum::<u64>() as f64 / tested[..7].iter().sum::<u64>().max(1) as f64
+    };
+    eprintln!(
+        "RES {backend}, DFlash behind prompts cut into groups: {:.3} of the drafts accepted, \
+         {:.3} on one device; {} tokens in {} steps, {} on one",
+        rate(&counters),
+        rate(&alone),
+        counters.tokens,
+        counters.steps,
+        alone.steps,
+    );
+    same_answers("DFlash behind a prompt cut into groups", &plain, &drafted, true, 5e-2);
+    assert!(counters.drafts_tested_at[2][0] >= 10, "{counters:?}");
+    // Taps that all lie in the first group's rows cost 0.056 with 48 tokens a reply.
+    assert!((rate(&counters) - rate(&alone)).abs() < 0.03, "{} {}", rate(&counters), rate(&alone));
+}
+
+/// A question whose answer repeats a list of words that follow from nothing before them.
+fn words(seed: u64) -> String {
+    const WORDS: [&str; 32] = [
+        "ledger", "parcel", "window", "tariff", "beacon", "cradle", "socket", "marble", "copper",
+        "violin", "harbor", "pepper", "rocket", "saddle", "timber", "velvet", "walnut", "anchor",
+        "basket", "candle", "desert", "engine", "falcon", "garden", "hammer", "island", "jacket",
+        "kettle", "lantern", "magnet", "needle", "oyster",
+    ];
+    let mut state = seed;
+    let mut list = Vec::new();
+    for _ in 0..260 {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963);
+        list.push(WORDS[(state >> 40) as usize % WORDS.len()]);
+    }
+    format!(
+        "Repeat this list of words exactly, in the same order, and write nothing else:\n{}",
+        list.join(" ")
+    )
+}
+
 /// The greedy answers to `questions` of the 27B at `model` placed and on devices as `on` says,
-/// with the MTP block or not and a DFlash drafter or none (`drafters`).
+/// with the MTP block or not and a DFlash drafter or none (`drafters`), and a long step handed
+/// over in groups of `pipeline_rows` rows.
 fn answers_dense_on<D: common::gpu::TestDevice>(
     on: (&Spread, Vec<D>),
     model: &Path,
     drafters: (bool, Option<Arc<ares_model::dflash::File>>),
     drafts: u32,
-    questions: &[&str],
+    pipeline_rows: u32,
+    (questions, tokens): (&[&str], u32),
 ) -> (Vec<Reply>, Counters) {
     let options = kv_env::with_env(Options {
         precision: Precision::Exact,
         max_rows: 128,
+        pipeline_rows,
         logit_rows: 16,
         window_rows: if drafts > 0 { drafts + 1 } else { 0 },
         mtp: drafters.0,
@@ -478,7 +564,7 @@ fn answers_dense_on<D: common::gpu::TestDevice>(
     let greedy = Sampling { temperature: Some(0.0), ..Sampling::default() };
     let mut replies = Vec::new();
     for (i, question) in questions.iter().enumerate() {
-        replies.push(ask(&runtime, 3 * i as u64 + 1, question, greedy.clone(), 48));
+        replies.push(ask(&runtime, 3 * i as u64 + 1, question, greedy.clone(), tokens));
     }
     let counters = runtime.snapshot().expect("the engine runs").counters;
     runtime.shutdown();

@@ -64,6 +64,44 @@ fn held_tap_bytes(taps: usize, d: u32) -> u64 {
     taps as u64 * u64::from(GRAPH_ROWS) * u64::from(d) * 4
 }
 
+/// The parcels of at most `per` rows that `rows` rows go in: the first row and the rows of each.
+fn parcels(rows: u32, per: u32) -> impl Iterator<Item = (u32, u32)> {
+    (0..rows).step_by(per as usize).map(move |first| (first, (rows - first).min(per)))
+}
+
+/// The runs the taps `given` by a device go in, for a step (or group) of `rows` rows: those of
+/// few rows are one run, a wider step's a run each.
+fn runs(given: &[usize], rows: u32) -> std::slice::Chunks<'_, usize> {
+    given.chunks(if rows > GRAPH_ROWS { 1 } else { given.len().max(1) })
+}
+
+/// The part of a parcel that holds rows of one tap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Piece {
+    /// The tap, by its place in the run.
+    tap: usize,
+    /// The row of the parcel the part begins at.
+    at: u32,
+    /// The step's row it begins with, and its rows.
+    first: u32,
+    rows: u32,
+}
+
+/// What the parcel of the `n` rows from row `first` of a run holds, tap by tap, where each tap of
+/// the run has the `rows` rows of a step (or of the group that begins at the step's row `base`).
+fn pieces(rows: u32, first: u32, n: u32, base: u32) -> impl Iterator<Item = Piece> {
+    let mut next = first;
+    std::iter::from_fn(move || {
+        let left = (first + n).checked_sub(next).filter(|left| *left > 0)?;
+        let row = next % rows;
+        let taken = (rows - row).min(left);
+        let tap = (next / rows) as usize;
+        let piece = Piece { tap, at: next - first, first: base + row, rows: taken };
+        next += taken;
+        Some(piece)
+    })
+}
+
 /// The taps of a drafter on the last device of a layer split, as a device sees them.
 #[derive(Debug)]
 pub(super) struct Taps<B: Gpu> {
@@ -132,8 +170,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     ) -> Result<(), ModelError> {
         let exchange = Self::exchange_of(env)?;
         let per = parcel_rows(&self.opts);
-        for first in (0..rows).step_by(per as usize) {
-            let n = (rows - first).min(per);
+        for (first, n) in parcels(rows, per) {
             exchange.send(src.offset(u64::from(first) * u64::from(width) * 4), n * width)?;
         }
         Ok(())
@@ -149,8 +186,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     ) -> Result<(), ModelError> {
         let exchange = Self::exchange_of(env)?;
         let per = parcel_rows(&self.opts);
-        for first in (0..rows).step_by(per as usize) {
-            let n = (rows - first).min(per);
+        for (first, n) in parcels(rows, per) {
             let from = exchange.receive()?;
             take(self, from, first, n)?;
             exchange.release()?;
@@ -224,33 +260,23 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let before: Vec<Vec<usize>> = taps.before[..self.index.min(taps.before.len())].to_vec();
         let (rows, d) = (env.dims.n_rows, self.d);
         for given in before.iter().filter(|given| !given.is_empty()) {
-            // The rows of the taps of a step of few rows are one run, a wider step's a run each.
-            let runs: Vec<&[usize]> = match rows > GRAPH_ROWS {
-                true => given.chunks(1).collect(),
-                false => vec![given],
-            };
-            for run in runs {
+            for run in runs(given, rows) {
                 self.receive_rows(env, run.len() as u32 * rows, |part, from, first, n| {
                     if !part.dflash.is_some() {
                         let exchange = Self::exchange_of(env)?;
                         return exchange.send(from, n * d);
                     }
-                    // The rows of the run that the parcel holds, tap by tap.
-                    let mut at = first;
-                    while at < first + n {
-                        let (tap, row) = (run[(at / rows) as usize], at % rows);
-                        let m = (rows - row).min(first + n - at);
+                    for piece in pieces(rows, first, n, part.row_base) {
                         let tap_at = TapAt {
-                            src: from.offset(u64::from(at - first) * u64::from(d) * 4),
+                            src: from.offset(u64::from(piece.at) * u64::from(d) * 4),
                             streams: 1,
                             stream_pitch: 0,
                             row_pitch: d,
-                            first: part.row_base + row,
-                            rows: m,
+                            first: piece.first,
+                            rows: piece.rows,
                         };
-                        part.dflash
-                            .tap(&part.kernels, env.stream, part.taps_layer(tap), || tap_at)?;
-                        at += m;
+                        let layer = part.taps_layer(run[piece.tap]);
+                        part.dflash.tap(&part.kernels, env.stream, layer, || tap_at)?;
                     }
                     Ok(())
                 })?;
@@ -262,5 +288,50 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// The model's layer the drafter reads as tap `tap`.
     fn taps_layer(&self, tap: usize) -> usize {
         self.taps.as_ref().map_or(0, |taps| taps.layers[tap])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A step of 128 rows in groups of 24 and a last one of 8, a step of few rows and steps of
+    /// one group: every row of every tap reaches the drafter once, at its row of the step,
+    /// whichever way the group's rows go and wherever a parcel ends.
+    #[test]
+    fn every_row_of_a_tap_arrives_at_its_row_of_the_step() {
+        // The drafter's taps the device before gives, by their numbers.
+        let given = [1usize, 2, 4];
+        for (step, group, per) in [(128u32, 24u32, 24u32), (128, 16, 16), (16, 16, 5), (40, 40, 24)]
+        {
+            let mut arrived = Vec::new();
+            for (base, rows) in parcels(step, group) {
+                for run in runs(&given, rows) {
+                    // What the sender puts in the run: the rows of its taps, tap after tap.
+                    let sent: Vec<(usize, u32)> = run
+                        .iter()
+                        .flat_map(|tap| (0..rows).map(move |row| (*tap, base + row)))
+                        .collect();
+                    for (first, n) in parcels(sent.len() as u32, per) {
+                        assert!(n <= per);
+                        let parcel = &sent[first as usize..(first + n) as usize];
+                        for piece in pieces(rows, first, n, base) {
+                            for i in 0..piece.rows {
+                                let taken = (run[piece.tap], piece.first + i);
+                                assert_eq!(parcel[(piece.at + i) as usize], taken);
+                                arrived.push(taken);
+                            }
+                        }
+                    }
+                }
+            }
+            arrived.sort_unstable();
+            let all: Vec<(usize, u32)> =
+                given.iter().flat_map(|tap| (0..step).map(move |row| (*tap, row))).collect();
+            assert_eq!(arrived, all, "a step of {step} rows in groups of {group}");
+        }
+        // The taps of a wide group go one by one, those of a narrow one together.
+        assert_eq!(runs(&given, GRAPH_ROWS + 1).count(), 3);
+        assert_eq!(runs(&given, GRAPH_ROWS).count(), 1);
     }
 }
