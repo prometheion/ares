@@ -50,7 +50,7 @@ Before the profile, so that it measures the code that stays. A new model becomes
 
 ### 2. New models
 
-#411 Mistral 5 Nano is the first model on the general mixture pipeline, and the one it is tested with. #320 DeepSeek-V4.1-Flash with its drafter DSpark follows on top of it, in work by a contributor; the profile does not wait for it.
+#411 Mistral 5 Nano is the first model on the general mixture pipeline, and the one it is tested with. Its configuration, a CPU reference checked against llama.cpp and a tiny test model are on `dev/0.2` (#522). #320 DeepSeek-V4.1-Flash with its drafter DSpark follows on top of it, in work by a contributor; the profile does not wait for it.
 
 ### 3. The profile (#451)
 
