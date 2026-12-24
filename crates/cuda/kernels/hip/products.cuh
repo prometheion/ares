@@ -223,6 +223,27 @@ static __device__ __forceinline__ void ares_wave_mul(AresWaveSums& sums, const A
 #endif
 }
 
+// The same where only the first `n` of the 16 rows count (1 to 16): the sums of the others are
+// anything. The matrix cores do all at once; the dot products leave out what they can.
+static __device__ __forceinline__ void ares_wave_mul_rows(AresWaveSums& sums, const AresWaveF16& rows, const AresWaveF16& cols, uint32_t n) {
+#if ARES_WAVE_CORES
+    (void)n;
+    ares_wave_mul(sums, rows, cols);
+#else
+    if (n >= 8) {
+        ares_wave_mul(sums, rows, cols);
+        return;
+    }
+    sums[0] = ares_wave_dot_f16<0>(sums[0], rows, cols);
+    if (n > 1) sums[1] = ares_wave_dot_f16<1>(sums[1], rows, cols);
+    if (n > 2) sums[2] = ares_wave_dot_f16<2>(sums[2], rows, cols);
+    if (n > 3) sums[3] = ares_wave_dot_f16<3>(sums[3], rows, cols);
+    if (n > 4) sums[4] = ares_wave_dot_f16<4>(sums[4], rows, cols);
+    if (n > 5) sums[5] = ares_wave_dot_f16<5>(sums[5], rows, cols);
+    if (n > 6) sums[6] = ares_wave_dot_f16<6>(sums[6], rows, cols);
+#endif
+}
+
 // The same in integers: signed bytes times signed bytes, exact.
 static __device__ __forceinline__ void ares_wave_mul(AresWaveInts& sums, const AresWaveI8& rows, const AresWaveI8& cols) {
 #if ARES_WAVE_CORES
