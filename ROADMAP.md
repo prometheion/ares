@@ -22,7 +22,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - #501 with #483: the prompt cache keeps every agent's conversation where that spares more than the experts it displaces, not only the last one (#501 done, #537; what is left of #483, a very long prompt resumed from its middle, stays open);
   - #530: a longer prompt no longer waits without end behind a stream of shorter ones (done, #534);
 - **SSD streaming:** the 35B at Q8 and Flash-Next at Q4 on 32 GB of RAM and 12 GB of VRAM, at Strata's speed with much less RAM:
-  - #194 and #93: a turn of an agent reads less from the drive (about 11 GiB a turn on the 35B at Q8 today), and what it still reads comes ahead of its use, within the drive's budget (in work).
+  - #194 and #93: a turn of an agent reads about 15 % less from the drive on the 35B at Q8 (done, #539); a study shows that more takes more memory for experts or a second drive.
 - **Speed:**
   - several agents at once, the first part of #451: the 27B finishes 17 % more turns since prompts are read in whole steps beside replies; the 35B is next, where Strata may be ahead;
   - #245 for agent runs: an idle conversation does not slow every later request;
