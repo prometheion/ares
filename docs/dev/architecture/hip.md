@@ -115,7 +115,8 @@ prompts (`mm.cuh`) and those over the device layouts (`mmr.cuh`). What they shar
 - **Copies.** There is no copy beside the products as `cp.async` is. A step's activations and
   weights are asked for a step ahead, held in registers and stored after the products.
 - **Shapes.** NVIDIA's, but for the large f16 tile: 64 weight rows by 128 activation rows, since a
-  block has 64 KB of shared memory.
+  block has 64 KB of shared memory. Beside the 16 KB table of IQ1_S and IQ1_M not even that fits:
+  their medium tile takes every number of rows above 32.
 - **The device layout** has the same sections and bytes, but another lane finds other codes: lane `l`
   weight row `l % 16`, half `l / 16` of each 16 values (`ares_quant::layout`, `Lanes::Rows`). A
   rearranged matrix is therefore not one another backend can read. On RDNA 3 the halves of a wave
@@ -241,16 +242,48 @@ against numpy, most through the crate's own GPU tests, whose host code ran on a 
 | Many-row experts | every weight type in every tile; matrix cores and, on RDNA 4, without |
 | Router and decode experts, mixers, selection | the crate's tests, but for those in which the host acts while a kernel waits; the mixers on RDNA 4 only |
 | Sampler, DFlash, LoRA, tower | the crate's tests; the sampler bit for bit |
-| Weight products | `products.cuh` in all three forms, and of the kernels only Q8_0's: decode and the small tile |
+| Weight products | every kernel the host launches, for every weight type, against a second decoder and in the crate's tests ([below](#the-weight-kernels-against-a-second-decoder)); matrix cores and dot products |
 
-**Never run, not even there:** the weight kernels of the other types and of the larger tiles, every
-kernel over the device layout, whole models, and all of RDNA 2. What the emulator runs are the
+**Never run, not even there:** whole models, and all of RDNA 2. What the emulator runs are the
 instructions; it has no caches, no waves that race, no clock. Nothing here says anything of speed.
 
 **Shared memory** is checked access by access against the bytes a launch asked for, in the tests of
 the table: all of them on RDNA 4 but for the mixers' read (the emulator does not follow its long
-branches), and on RDNA 3 the many-row experts, layers, far blocks, DFlash, LoRA and the tower. The
-weight kernels were only read for it.
+branches), and on RDNA 3 the weight products, the many-row experts, layers, far blocks, DFlash, LoRA
+and the tower.
+
+### The weight kernels against a second decoder
+
+A wrong decoder gives fluent nonsense, so the weight kernels were held to more than the crate's own
+reference: random blocks of each GGUF type went through the machine code, and the results were
+compared in f64 with the products of the weights that gguf-py, llama.cpp's Python package, decodes
+from the same bytes. Activations were random rows, and rows with a single 1, whose product is one
+weight: so every weight of a matrix was compared alone (not in the kernels for two matrices).
+
+| Kernels | Types | Largest distance |
+| --- | --- | --- |
+| Decode (`ares_mmvq_*`, `ares_mmvq_two_*`), 1 to 8 rows | 28 | 2.4e-7 of the sum of the products' sizes |
+| Decode without rounded activations (`ares_mmv_exact_*`) | 25 | 2.0e-7 |
+| Tiles, int8 (`ares_mm_i8*`), 1 to 640 rows in all three shapes | 11 | 2.5e-7 |
+| Tiles, f16 (`ares_mm_f16*`), the same | 28 | 6.3e-4 (f16 scales and weights) |
+| Rearranging, then the kernels over the device layout (`ares_repack_*`, `ares_mmf_*`, `ares_mmr_*`), 1 to 600 rows | 12 | 8.2e-4 (the same) |
+
+- **Edges.** One row and one column of blocks, tiles that are not full on either side, groups of
+  tiles, matrices with more tiles than blocks, weights at the least alignment the host accepts,
+  codes and activations at their ends, and scales as small as those of real tensors, where f16
+  numbers are subnormal. No kernel touched the page behind a buffer or left its shared memory.
+- **Builds.** gfx1201 and gfx1100 with clang 23, the generic targets with ROCm's own clang 24, and for
+  the tiles and the device layout the dot products of `ARES_HIP_PLAIN=1` on both generations.
+- **The crate's tests** `mmvq`, `mmvq_two`, `layout` and `prefill` pass too, on random blocks and on the
+  tensors of three models. The largest launches, which a load only times, ran once a kernel there.
+- **It can fail.** With one scale of Q3_K off by one, one bit of Q5_1's rearranged codes wrong, or one
+  weight row of the f16 tiles taken twice, the kernels with the fault failed and the ones beside them
+  passed, here and in the crate's tests. A launch with 16 bytes of shared memory too few failed too.
+- **No kernel was wrong.** Two tests were: they asked of an AMD card that the f16 sums overflow, which
+  are f32 sums there, and that its registers are NVIDIA's.
+
+What this cannot show is how a card's matrix cores round inside a product and whether they keep
+subnormal operands.
 
 **The host side** ran against a library with HIP's functions that copies in RAM and runs no kernel:
 the choice of the backend, `--list-devices`, `--vram`, the self-check, and the pools of experts

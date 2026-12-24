@@ -8,7 +8,7 @@ what to send back.
 | | State |
 | --- | --- |
 | Compiles | every kernel, for RDNA 2, 3, 3.5 and 4 |
-| Computes right | shown for a part of the kernels, in an emulator of RDNA 3 and 4; never on a card |
+| Computes right | shown in an emulator of RDNA 3 and 4, every weight type among it ([what was checked](architecture/hip.md#what-has-been-checked)); never on a card |
 | Runs through the real HIP library | never |
 | Fast | unknown |
 
@@ -74,6 +74,10 @@ t dflash
 t lora
 t tower         # images
 ```
+
+`mmvq`, `mmvq_two`, `layout` and `prefill` pass in the emulator, for every weight type. A failure
+there on a card is about what the emulator does not have: loads at odd addresses, the rounding of the
+matrix cores, very small numbers, or the order in which waves see each other's writes.
 
 Three tests of `gpu` (`a_region_...` and `the_room_of_a_device_...`) count the VRAM this process holds,
 by the amdgpu driver's files. A failure there is about `--vram`, not about the kernels.
