@@ -162,6 +162,10 @@ impl Model for Wrapped {
     fn saves_inside_steps(&self) -> u32 {
         self.inner.saves_inside_steps()
     }
+
+    fn saves_inside_every_step(&self) -> bool {
+        self.inner.saves_inside_every_step()
+    }
     fn steps_wait_for_fetches(&self) -> bool {
         self.inner.steps_wait_for_fetches()
     }

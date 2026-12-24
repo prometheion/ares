@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use ares_cuda::CacheFormat;
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_model::muse_glimmer::{Config, LogitRows, Reference, SequenceState, Weights};
 
@@ -293,12 +294,22 @@ struct Run {
 }
 
 const VOCAB: usize = 32;
+
+const FORMATS: [CacheFormat; 6] = [
+    CacheFormat::F16,
+    CacheFormat::Q8,
+    CacheFormat::Q7,
+    CacheFormat::Q6,
+    CacheFormat::Q5,
+    CacheFormat::Q4,
+];
 const PROMPT: usize = 514;
 const DECODE: usize = 6;
 const CELLS: u32 = 1024;
 
-fn pipeline_options() -> ares_model::dense::Options {
+fn pipeline_options(format: CacheFormat) -> ares_model::dense::Options {
     ares_model::dense::Options {
+        kv: (format, format),
         max_rows: 128,
         logit_rows: 16,
         window_rows: 0,
@@ -343,8 +354,8 @@ fn compared_rows(rows: usize) -> Vec<u32> {
 
 /// The pipeline on one device of either backend (the sliding layers' rows are planned as
 /// sliding tiles on CUDA and as sparse rows on Vulkan) gives the reference's logits row by row
-/// through the prompt, the ring's wrap and the decode rows.
-fn pipeline_on_one_device<D: ares_gpu::GpuDevice>(device: &D, run: &Run) {
+/// through the prompt, the ring's wrap and the decode rows, with every format of K and V.
+fn pipeline_on_one_device<D: ares_gpu::GpuDevice>(device: &D, run: &Run, format: CacheFormat) {
     use ares_cuda::Segment;
     use ares_model::dense::{DenseArchitecture, Harness};
     use ares_model::muse_glimmer::Architecture;
@@ -355,13 +366,15 @@ fn pipeline_on_one_device<D: ares_gpu::GpuDevice>(device: &D, run: &Run) {
         device,
         &c.shape(),
         &tensors,
-        &pipeline_options(),
+        &pipeline_options(format),
         1,
         CELLS,
     )
     .unwrap();
     assert!(harness.part().ringed_layers() > 0, "the sliding layers keep a ring");
-    assert_eq!(harness.part().ring_pages(), 3);
+    if matches!(format, CacheFormat::F16 | CacheFormat::Q8) {
+        assert_eq!(harness.part().ring_entries(), (3, 0));
+    }
     let mut worst = 0.0f64;
     for &(first, rows) in &run.steps {
         let seg =
@@ -373,14 +386,14 @@ fn pipeline_on_one_device<D: ares_gpu::GpuDevice>(device: &D, run: &Run) {
             let error = rel_rms(&got[i * VOCAB..(i + 1) * VOCAB], want);
             assert!(
                 error < 5e-2,
-                "{}: row {row} of the step at {first}: {error:.2e}",
+                "{}, {format:?}: row {row} of the step at {first}: {error:.2e}",
                 <D::Gpu as ares_gpu::Gpu>::NAME
             );
             worst = worst.max(error);
         }
     }
     eprintln!(
-        "RES Muse pipeline on one {} device: logits within {worst:.2e} of the reference",
+        "RES Muse pipeline on one {} device, K and V as {format:?}: logits within {worst:.2e} of the reference",
         <D::Gpu as ares_gpu::Gpu>::NAME
     );
 }
@@ -390,37 +403,46 @@ fn the_dense_pipeline_matches_the_reference_on_one_device() {
     let dir = TempDir::new("pipeline");
     let run = pipeline_run(&dir);
     if let Some(device) = common::gpu::gpu() {
-        pipeline_on_one_device(device, &run);
+        FORMATS.into_iter().for_each(|format| pipeline_on_one_device(device, &run, format));
     }
     if let Some(device) = common::gpu::vulkan() {
-        pipeline_on_one_device(device, &run);
+        FORMATS.into_iter().for_each(|format| pipeline_on_one_device(device, &run, format));
     }
 }
 
-/// Under a tensor split of two CUDA devices (which exercises the post-norm merges), in steps
-/// the same, the logits of the whole vocabulary of the rows a step asks for.
+/// Under a tensor split of two CUDA devices (which exercises the post-norm merges) and under a
+/// layer split of them, in steps the same, the logits of the whole vocabulary of the rows a step
+/// asks for.
 #[test]
-fn the_dense_pipeline_matches_the_reference_under_a_tensor_split() {
-    use ares_cuda::{Device, Wait};
-    use ares_model::dense::{Dense, Rows, Scoring, Session, Spread, Wanted};
-    use ares_model::muse_glimmer::Architecture;
-    use std::sync::Arc;
+fn the_dense_pipeline_matches_the_reference_under_both_splits() {
+    use ares_model::dense::Spread;
     if common::gpu::gpu().is_none() {
         return;
     }
     if ares_cuda::device_count().unwrap_or(0) < 2 {
-        eprintln!("one GPU: the tensor split is not tested");
+        eprintln!("one GPU: the splits are not tested");
         return;
     }
     let dir = TempDir::new("pipeline-split");
     let run = pipeline_run(&dir);
+    for format in FORMATS {
+        pipeline_on_two_devices(&run, &Spread::Tensor(vec![0.5, 0.5]), format);
+        pipeline_on_two_devices(&run, &Spread::Layer(vec![0.5, 0.5]), format);
+    }
+}
+
+fn pipeline_on_two_devices(run: &Run, spread: &ares_model::dense::Spread, format: CacheFormat) {
+    use ares_cuda::{Device, Wait};
+    use ares_model::dense::{Dense, Rows, Scoring, Session, Wanted};
+    use ares_model::muse_glimmer::Architecture;
+    use std::sync::Arc;
     let model = Arc::new(
         Dense::<Architecture>::new(
             Gguf::open(&run.path).unwrap(),
             common::model::byte_tokenizer(None),
             "muse",
-            &Spread::Tensor(vec![0.5, 0.5]),
-            pipeline_options(),
+            spread,
+            pipeline_options(format),
             CELLS,
         )
         .unwrap(),
@@ -448,13 +470,16 @@ fn the_dense_pipeline_matches_the_reference_under_a_tensor_split() {
             let error = rel_rms(&scored.scores[row * VOCAB..(row + 1) * VOCAB], want);
             assert!(
                 error < 5e-2,
-                "tensor split, row {} of the step at {first}: {error:.2e}",
+                "{spread:?}, {format:?}, row {} of the step at {first}: {error:.2e}",
                 first_wanted + row
             );
             worst = worst.max(error);
         }
     }
-    eprintln!("RES Muse pipeline under a tensor split: logits within {worst:.2e} of the reference");
+    eprintln!(
+        "RES Muse pipeline, {spread:?}, K and V as {format:?}: logits within {worst:.2e} of the \
+             reference"
+    );
 }
 
 /// A model with sliding-window layers verifies chains only: the rows of a draft tree would read

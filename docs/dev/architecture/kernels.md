@@ -792,7 +792,8 @@ f32 registers, the next chunk's stored rows loaded into registers while the tens
   tiles over an aligned range covering the union of their windows (`ITEM_SLIDING`, the window in
   the item's `window` field); the sliding mask is a template parameter of the prompt kernel, so
   the non-sliding kernels compile without it. On CUDA the tiles take a share of the prompt
-  budget like dense prompt tiles; Vulkan's prompt item holds one row of 16 query heads at most
+  budget like dense prompt tiles, and with a tile mean a tile's pieces are of one kind, converted
+  or exact, each on its kernel; Vulkan's prompt item holds one row of 16 query heads at most
   and keeps per-row sparse plans. The generated rows of a sliding layer use `Planner::sparse_alone`
   over their newest cells (above). The rings that hold those cells are described in
   [sequence-state.md](sequence-state.md#sliding-window-rings); the sliding tiles, spills and
