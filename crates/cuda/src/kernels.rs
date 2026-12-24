@@ -114,6 +114,16 @@ const SHAPES: [Shape; 3] = [
     Shape { weight_rows: 64, batch_rows: 32, threads: 128 },
 ];
 
+/// The large shape of the f16 paths on AMD's cards (`kernels/mm_shapes.cuh`): NVIDIA's does not
+/// fit the 64 KiB of shared memory a block has there. The wider side is that of the activations,
+/// which are cheaper to bring in than the weights are to decode.
+const AMD_F16_LARGE: Shape = Shape { weight_rows: 64, batch_rows: 128, threads: 256 };
+
+/// The shapes of the tile kernels with values of `elem` bytes, on an AMD card or not.
+const fn tile_shapes(amd: bool, elem: u32) -> [Shape; 3] {
+    if amd && elem == 2 { [AMD_F16_LARGE, SHAPES[1], SHAPES[2]] } else { SHAPES }
+}
+
 /// The kernels' name part for each shape.
 const SHAPE_SUFFIX: [&str; 3] = ["", "m", "s"];
 /// What a launch gets without asking for more shared memory.
@@ -383,32 +393,41 @@ impl Prefill {
         let module = Module::built(device, &PREFILL_IMAGE)?;
         let more = Module::built(device, &PREFILL_MORE_IMAGE)?;
         let limit = device.info().max_shared_per_block_optin;
+        let amd = device.info().gfx.is_some();
         let types = TYPES
             .iter()
-            .map(|t| Self::load_type(if t.tile.int8 { &module } else { &more }, t, limit))
+            .map(|t| Self::load_type(if t.tile.int8 { &module } else { &more }, t, limit, amd))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             types,
-            layouts: layout::Layouts::load(&module, limit)?,
+            layouts: layout::Layouts::load(&module, limit, amd)?,
             convert_f16: module.function("ares_convert_f16")?,
-            full_rate: probe_full_rate(device, &module)?,
+            // AMD's matrix cores sum f16 products in f32 at the rate they have.
+            full_rate: amd || probe_full_rate(device, &module)?,
             choices: Arc::default(),
         })
     }
 
     /// The tile kernels of the type `t` in `module`: the int8 variant where it has one, and
-    /// the two f16 ones.
-    fn load_type(module: &Module, t: &types::TypeInfo, limit: u32) -> Result<PrefillKernels> {
+    /// the two f16 ones, which are one kernel on an AMD card: its f32 sums cost nothing.
+    fn load_type(
+        module: &Module,
+        t: &types::TypeInfo,
+        limit: u32,
+        amd: bool,
+    ) -> Result<PrefillKernels> {
         let mut paths = Vec::new();
         for (path, (variant, elem)) in
-            [("i8", 1u32), ("f16", 2u32), ("h", 2u32)].into_iter().enumerate()
+            [("i8", 1u32), ("f16", 2u32), (if amd { "f16" } else { "h" }, 2u32)]
+                .into_iter()
+                .enumerate()
         {
             if path == 0 && !t.tile.int8 {
                 paths.push(None);
                 continue;
             }
             let mut shapes = Vec::new();
-            for (shape, part) in SHAPES.iter().zip(SHAPE_SUFFIX) {
+            for (shape, part) in tile_shapes(amd, elem).iter().zip(SHAPE_SUFFIX) {
                 let function = module.function(&format!("ares_mm_{variant}{part}_{}", t.ty))?;
                 let bytes = shape.shared_bytes(elem, t.tile.table);
                 if bytes > limit {
@@ -1254,11 +1273,12 @@ impl Kernels {
         let kernels = kernels[path_index].as_ref().ok_or_else(|| no_variant(ty, path))?;
         // The largest shape the device holds takes all the rows above the next one's.
         let largest = (0..3).find(|shape| kernels[*shape].is_some()).unwrap_or(2);
+        let shapes = tile_shapes(self.device.info().gfx.is_some(), elem);
         let up_to = [u32::MAX, MM_MEDIUM_ROWS, MM_SMALL_ROWS];
         (largest..3)
             .filter_map(|shape| Some((shape, kernels[shape].as_ref()?)))
             .map(|(shape, function)| {
-                let info = SHAPES[shape];
+                let info = shapes[shape];
                 let shared_bytes = info.shared_bytes(elem, table);
                 let (registers, _) = function.resources()?;
                 Ok(PrefillShape {
@@ -1442,7 +1462,7 @@ impl Kernels {
         let (shape, function) = (shape_index(n_rows)..3)
             .find_map(|shape| Some((shape, kernels[shape].as_ref()?)))
             .expect("the small shape is held");
-        let shape_info = SHAPES[shape];
+        let shape_info = tile_shapes(self.device.info().gfx.is_some(), elem)[shape];
         let Shape { weight_rows, batch_rows, threads } = shape_info;
         let shared = shape_info.shared_bytes(elem, tile.table);
         let n_weight_tiles = n_out.div_ceil(weight_rows);
@@ -1587,6 +1607,22 @@ mod tests {
                 if elem == 2 {
                     assert!(bytes[0] > crate::TURING_SHARED_PER_BLOCK, "{} {elem}", t.ty);
                 }
+            }
+        }
+    }
+
+    /// AMD's cards have the same 64 KiB. Their large f16 shape fits it for every type whose
+    /// tables take at most 8 KiB; IQ1_S's and IQ1_M's 16 KiB leave its rows to the medium one.
+    #[test]
+    fn the_large_shapes_fit_an_amd_card() {
+        use super::{TYPES, tile_shapes};
+        for t in TYPES {
+            for elem in [1, 2] {
+                let [large, medium, small] =
+                    tile_shapes(true, elem).map(|shape| shape.shared_bytes(elem, t.tile.table));
+                let fits = large <= crate::TURING_SHARED_PER_BLOCK;
+                assert_eq!(fits, elem == 1 || t.tile.table <= 8192, "{} {elem}: {large}", t.ty);
+                assert!(small <= medium && medium <= crate::TURING_SHARED_PER_BLOCK, "{}", t.ty);
             }
         }
     }

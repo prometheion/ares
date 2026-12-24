@@ -609,8 +609,15 @@ static __device__ __forceinline__ void ares_mmr_few(
 // accumulation (h). `NEAR` is the layout as the kernels of up to 32 rows read it, `WIDE` as
 // the grouped blocks of a wide product do.
 #define ARES_MMR_FLUSH 4
+#if ARES_HIP
+// AMD: the f32 sums are free, so the two h kernels are the f ones (Layouts::load).
+#define ARES_MMR_KERNELS(TYPE, NEAR, WIDE)                                      \
+    ARES_MMR_KERNEL(ares_mmr_r32f_##TYPE, NEAR, 4, 2, 4, 0, 3)                  \
+    ARES_MMR_KERNEL(ares_mmr_r64f_##TYPE, WIDE, 4, 2, 8, 0, 2)
+#else
 #define ARES_MMR_KERNELS(TYPE, NEAR, WIDE)                                      \
     ARES_MMR_KERNEL(ares_mmr_r32f_##TYPE, NEAR, 4, 2, 4, 0, 3)                  \
     ARES_MMR_KERNEL(ares_mmr_r32h_##TYPE, NEAR, 4, 2, 4, ARES_MMR_FLUSH, 3)     \
     ARES_MMR_KERNEL(ares_mmr_r64f_##TYPE, WIDE, 4, 2, 8, 0, 2)                  \
     ARES_MMR_KERNEL(ares_mmr_r64h_##TYPE, WIDE, 4, 2, 8, ARES_MMR_FLUSH, 2)
+#endif

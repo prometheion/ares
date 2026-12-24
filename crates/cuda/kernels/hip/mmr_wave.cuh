@@ -64,7 +64,7 @@ static __device__ __forceinline__ void ares_mmr_wave(
 #pragma unroll
         for (int u = 0; u < BI; u++) {
             if (tid + u * NT < PIECES) {
-                *reinterpret_cast<ARES_HIP_LDS uint4*>(dst + u * (NT / 8) * PITCH) = held[u];
+                ares_wave_lds16_store(dst + u * (NT / 8) * PITCH, held[u]);
             }
         }
     };

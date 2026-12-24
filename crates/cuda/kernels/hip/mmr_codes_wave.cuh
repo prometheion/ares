@@ -8,7 +8,9 @@
 // headers lie as they do on NVIDIA's cards.
 //
 // Where a lane needs all 16 values of a slab (RDNA 3, and the dot products), the halves of the
-// wave trade the weights they made: each code is read and made into a weight once.
+// wave trade the weights they made: each code is read and made into a weight once. (The trade
+// instead of a second decode is what Radiance measured to be faster on RDNA 3.5, in its MXFP4
+// products; nothing here is its code.)
 #pragma once
 
 #include "mmr_wave.cuh"

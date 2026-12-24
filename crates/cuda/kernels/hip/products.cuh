@@ -101,12 +101,20 @@ static __device__ __forceinline__ uint32_t ares_wave_other_half(uint32_t v) {
 
 // ---------------------------------------------------------------- loads
 
-// 16, 8 and 4 bytes of LDS at an address of ares_hip_lds.
+// 16 and 8 bytes of LDS at an address of ares_hip_lds, a multiple of as many. As vectors: HIP's
+// uint4 is a struct, whose words clang loaded in pairs in some kernels.
+using ares_wave_u4 = uint32_t __attribute__((ext_vector_type(4)));
+using ares_wave_u2 = uint32_t __attribute__((ext_vector_type(2)));
 static __device__ __forceinline__ uint4 ares_wave_lds16(uint32_t p) {
-    return *reinterpret_cast<const ARES_HIP_LDS uint4*>(p);
+    const ares_wave_u4 v = *reinterpret_cast<const ARES_HIP_LDS ares_wave_u4*>(p);
+    return make_uint4(v.x, v.y, v.z, v.w);
 }
 static __device__ __forceinline__ uint2 ares_wave_lds8(uint32_t p) {
-    return *reinterpret_cast<const ARES_HIP_LDS uint2*>(p);
+    const ares_wave_u2 v = *reinterpret_cast<const ARES_HIP_LDS ares_wave_u2*>(p);
+    return make_uint2(v.x, v.y);
+}
+static __device__ __forceinline__ void ares_wave_lds16_store(uint32_t p, const uint4& v) {
+    *reinterpret_cast<ARES_HIP_LDS ares_wave_u4*>(p) = ares_wave_u4{v.x, v.y, v.z, v.w};
 }
 
 // A lane's share of a slab of 16 values that starts at `p` in LDS, f16 or int8; the address must
