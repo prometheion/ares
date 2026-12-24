@@ -2680,3 +2680,149 @@ with empty cache directories, main and the branch in turn, 05:41 to 05:44, load 
 The rate the near pages are priced with spread by 31 % over main's three starts and by 6 % over
 the branch's; the near pages still move by two where the next page's gain and cost lie within
 1 us of each other (33.0 against 33.1 us), as the log says. The copies lost at every start.
+
+## Where an agent turn's reads of the drive go (2026-12-23/24, a study, #194, #93, #423, #424)
+
+A recording of what the expert store does (every pick of every step and layer with its tier, every
+read with its start, end and use) from `tools/agent-replay.py`, replayed offline against other
+policies. Swift's Q8_0 (10 240 experts of 3.2 MiB) and Flash-Next UD-Q4_K_XL (24 576 of 3.05 MiB)
+on the RTX 4070 alone, greedy, thinking off, `--parallel 1`. The picks do not depend on the tiers,
+so one recording serves every `--ram`. The recording code is not in the product.
+
+**A prompt needs nearly every expert.** The new part of a turn, 750 to 2000 tokens, picks 8700 to
+9560 of the 35B's 10 240 experts and 19 200 to 21 000 of Flash-Next's 24 576. The steps' own
+work is 0.4 to 0.6 s a turn; the rest of a prompt waits for the drive. So the least a turn reads is
+what it picks less what the slots hold, whatever the policy:
+
+| reads a turn (prompt and reply) | 35B, 7840 slots (`--ram 19G`) | 35B, 8760 (`22G`) | Flash-Next, 8040 (`22G`) |
+|---|---:|---:|---:|
+| the picks of the turn less the slots | 1330 (4.1 GiB) | 540 (1.7) | 12 010 (36) |
+| the best possible with the future known (Belady) | 1560 (4.9) | 820 (2.6) | 13 340 (40) |
+| the store's heat (0.9 every 32 steps), nothing read in vain | 1970 (6.1) | 1050 (3.3) | 15 650 (47) |
+| the same, replayed rows read with the prompt | 1780 (5.6) | 990 (3.1) | 14 630 (44) |
+| LRU | 2540 (7.9) | | |
+
+- *No other rule of heat helps.* Faster and slower decay, prompts that add no heat, count once or
+  count ten times, and 54 scores that keep prompts' and replies' heat apart were all within 2 % of
+  the store's rule or worse. One pool of slots for all layers was worse (2610 reads against 1870).
+- *A slot is worth a read a turn*: a GiB more or less of `--ram` is about a GiB a turn. After a
+  prompt no expert lies in both tiers, after a reply 150 to 240 do.
+- *Flash-Next at UD-Q4_K_XL* cannot have short turns on this machine: 36 GiB a turn at the least.
+  Measured at `--ram 13G`: 45 to 52 s a prompt.
+
+**What the engine reads in vain.** A prompt of its own is read in one pass, so it reads no expert
+twice. But before a layer's record the pass hands the reader every expert no tier holds, as reads
+of the class a step waits for (`Flow::guess_layer`), and those the record does not name are taken
+back only when the layer has ended (`transit_forget`): they are read in front of the named ones. At
+7840 slots a layer lacks 60 experts and names 39 of them, at 8760 it lacks 37 and names 18. All
+these guesses are one class of `GuessOdds`, so the guessing goes on and off as a whole. Main at
+`--ram 19G`, runs of the section above (alone on the machine), the same prompts:
+
+| new tokens | guess on | guess off |
+|---:|---:|---:|
+| 1686 to 1754 | 7.66, 7.68 s; 7.9, 7.8 GiB | 6.37, 6.59 s; 5.7, 5.9 GiB |
+| 1582 | 7.46, 7.59 s (part of the pass); 7.3, 7.5 GiB | 6.51 s; 5.8 GiB |
+
+It was on in about two of three prompts. With it off the drive has nothing to do up to each
+layer's record (0.90 GiB/s over the prompt, 1.03 with it on).
+
+**Replayed rows.** Where a turn continues from a checkpoint 60 to 170 rows before its cached end,
+those rows are a step of their own in front of the prompt's, and their experts are read for it and
+for the prompt: 4 to 5 GiB and 2.5 to 3.5 s more at `--ram 14G`, in a quarter to a half of the turns.
+
+**The drive** (a QLC drive without DRAM, btrfs). Slices of 1 MiB in the order of the file with gaps,
+direct, four rounds in turn at places not read before, alone on the machine, GiB/s:
+
+| round | 1 MiB, 16 at once | 1 MiB, 32 (the engine) | 1 MiB, 64 | 512 KiB, 64 | sequential |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1.24 | 0.94 | 0.93 | 1.14 | 1.31 |
+| 2 | 1.67 | 1.24 | 1.06 | 1.16 | 1.49 |
+| 3 | 1.66 | 1.33 | 1.56 | 1.20 | 1.78 |
+| 4 | 1.75 | 1.32 | 1.40 | 1.66 | 1.88 |
+
+It gets faster over the first 15 s of reading, whatever is asked, and 16 at once beat 32 in every
+round, at half the latency (9.5 against 22 ms). An hour before, with the drive cold and each depth
+once in rising order, 16 gave 0.87 and 32 gave 0.94. The machine's second drive gave 1.13 for the
+same pattern at 32.
+
+**A prototype, not in the product.** (1) The guesses a record does not name leave at the record;
+(2) guesses go in the order of heat, each eighth of that order with odds of its own; (3) at a
+layer's record the next layer's guesses queue behind its reads. `--ram 14G` (6300 slots; the machine
+had 20 GiB available), ten turns, one build, `gpu.sh exclusive`, in the order of the rows, load 5 to 11:
+
+| run | first token, mean (median) s | read GiB |
+|---|---:|---:|
+| prototype | 10.9 (10.9) | 135 |
+| main | 13.2 (12.8) | 144 |
+| main, 16 reads at once | 13.2 (11.6; one turn of 24 s) | 158 |
+| prototype, 16 reads at once | 10.4 (10.1) | 140 |
+
+In a hold before (12 turns: main, prototype, prototype with 512 KiB at 64, main) the means were
+12.3, 12.7, 11.2 and 11.9 s. There the drive fell to about 0.5 GiB/s for two turns of the first
+prototype run (19.5 and 26.1 s) and one of the second (19.8 s), as it did in runs of main on other
+days. The prompts without such a stall and without replayed rows took 15 to 20 % less with the
+prototype. 512 KiB at 64 gained nothing. A prompt of 75 tokens reads 0.6 GiB more: its guesses must
+be bounded by what the drive reads before the record.
+
+**What is to be had**, by a model of the drive's queue over the recorded picks (the engine's curve of
+rate over depth; it gives main 6.8 to 8.7 s a prompt at 7840 slots, measured 7.1):
+
+| seconds and GiB a turn's prompt | 6280 slots (14G) | 7840 (19G) | 8760 (22G) |
+|---|---:|---:|---:|
+| main, guess on | 14.7, 13.2 | 8.7, 7.7 | 5.6, 4.8 |
+| main, guess off | 12.6, 10.9 | 6.8, 5.5 | 4.0, 2.9 |
+| the prototype | 12.0, 11.0 | 6.4, 5.6 | 4.0, 3.4 |
+| the prototype, replayed rows in the prompt's pass | 9.9, 9.2 | 5.4, 5.0 | 3.4, 3.2 |
+| the same with a copy of the file on the second drive | 4.5, 9.2 | 2.5, 5.0 | 1.7, 3.2 |
+
+What is left is the experts a prompt picks and no tier holds. Only more memory for experts, a second
+drive or other output takes that away. Of those reads 38 % at 7840 slots and 52 % at 8760 are for at
+most three rows of the prompt (0.23 and 0.14 % of its picks). Two prompts read as one pass would pick
+9590 experts where one picks 9230 (measured on two turns of one agent).
+
+## A pass reads nothing on a guess (2026-12-24, #194, #93)
+
+Two changes came out of the study above. The larger one built the prototype in full (guesses in the order
+of the heat with odds of their own, dropped at the record, the next layer's behind a layer's own reads,
+and replayed rows as the first rows of the prompt's pass; about 1300 lines). The smaller one leaves
+the guessed reads of a pass out: `guess_layer` names only what RAM holds, and the drive reads what a
+record names. Each was measured alone on the machine (`gpu.sh exclusive`, load 4 to 8), RTX 4070 alone,
+`tools/agent-load.py`, MTP drafter, `--parallel 1`, `--context 131072`, replies of fixed length, in the
+order of the rows. Main is 4b6e7272.
+
+**Swift's Q8_0, `--ram 19G`**, one agent, eight turns, 13 515 new prompt tokens, 155 rows replayed in every run;
+the drive's sequential rate was read for 10 s before each server:
+
+| run | drive GiB/s | all prompts, s | first token, median s | replies, tokens/s | read GiB |
+|---|---:|---:|---:|---:|---:|
+| main | 1.33 | 58.1 | 7.13 | 32.0 | 68.3 |
+| larger change | 1.55 | 64.3 | 6.78 | 29.7 | 58.6 |
+| larger change | 1.55 | 56.9 | 6.66 | 34.6 | 64.7 |
+| main | 1.57 | 66.4 | 7.54 | 30.1 | 68.2 |
+| main | 1.26 | 90.4 (one prompt of 40 s) | 7.29 | 21.4 | 65.6 |
+| no guessed reads | 1.55 | 56.1 | 6.52 | 32.1 | 57.6 |
+| no guessed reads | 1.59 | 59.0 | 6.53 | 33.6 | 57.4 |
+| main | 1.47 | 58.4 | 7.39 | 32.8 | 70.0 |
+
+The smaller change reads 15 % less than main's two runs beside it, and its median first token is about 11 %
+earlier than main's in all four runs. The larger one gains no more than that, so it stays out (its code is
+not kept in the repository). The sum of the prompts carries stalls of the drive and moves by more than either gains.
+
+**Flash-Next UD-Q4_K_XL, `--ram 19G`**, no drafter, three turns, 7767 new tokens:
+
+| run | all prompts, s | first token, median s | replies, tokens/s | whole run, s | read GiB |
+|---|---:|---:|---:|---:|---:|
+| main | 119.2 | 44.1 | 3.7 | 171 | 182.5 |
+| no guessed reads | 112.4 | 40.9 | 3.3 | 169 | 183.6 |
+| no guessed reads | 111.6 | 39.5 | 3.3 | 169 | 182.6 |
+| main | 115.0 | 42.1 | 3.8 | 165 | 180.7 |
+
+Nothing is saved here. The prompts were 4 % faster and these replies of 60 tokens slower; the run took as
+long. It does not last: one prompt of 5981 tokens and a reply of 500, main, change, change, main, took
+47.6, 42.1, 42.3, 42.9 s for the prompt and gave 4.1, 4.2, 4.2, 4.2 tokens/s.
+
+**Swift's IQ3_XXS, `--ram 12G`** (most of it in VRAM), twelve turns: main 13.8, 23.1, 16.5, 22.1, 15.2 s for
+all prompts, the change 15.2, 16.6, 22.0, 13.7; first token, median, 0.77 to 0.97 s on main, 0.73, 0.74,
+0.87 and 1.52 with the change; replies 132 to 194 tokens/s on main, 135 to 154. The runs differ by more than
+the builds.
+

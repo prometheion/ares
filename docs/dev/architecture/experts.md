@@ -308,8 +308,10 @@ a layer or two before their records (`mixture/part/predict.rs`, `expert_store/ah
   the rule 45.0 s.
 - *A pass* (a prompt read layer by layer) guesses a layer of the part once the layer's first
   micro-batches are enqueued, as many as the ring of inboxes sends ahead (`guess_layer`,
-  `mixture/runtime/pass.rs`): what no tier holds is read into staging, and what RAM holds goes up
-  into free transit slots while the micro-batches run. Every expert counts as named by the rows
+  `mixture/runtime/pass.rs`): what RAM holds goes up into free transit slots while the
+  micro-batches run. What no tier holds is read only once the record names it: guessed, a turn of
+  an agent on the 35B at Q8 read 15 to 18 % more and waited longer ("A pass reads nothing on a guess" in
+  [`qwen4-35b.md`](../experiments/qwen4-35b.md)). Every expert counts as named by the rows
   that pick one of the layer's experts on average (the pass's rows times `top_k` over the
   experts). Guessed before the layer's first micro-batch, the uploads queued at the
   link's copy engine ahead of the micro-batch's inbox, and no kernel ran until they had arrived;
