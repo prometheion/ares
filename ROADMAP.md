@@ -46,7 +46,7 @@ Before the profile, so that it measures the code that stays. A new model becomes
 
 - the server asks one table of architectures instead of comparing names;
 - the dense pipeline applies what a model's description says, and the norm of Q and K and the output gate become optional;
-- the mixture pipeline takes other kinds of layers, experts and routers;
+- the mixture pipeline reads the same description; other kinds of layers, experts and routers are built with the first model that needs each (Mistral 5 Nano, then DeepSeek);
 - tokenizer rules from shared pieces, and chat templates tested against a collection of real ones;
 - one set of tests that every model of a pipeline runs.
 
