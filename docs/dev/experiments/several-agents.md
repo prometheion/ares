@@ -109,6 +109,10 @@ machine (load 0 to 5), in this order:
   the end, 0.48 GB are the four more places, which one agent has no use for. `--parallel 1` gives most of
   it back.
 
+With `--cache` (three places against two; the same runs in the same order, beside other lanes' builds, load
+4 to 12) the two are alike: 96, 93 s on main and 100, 96 s on the branch, first token 9.8, 9.8 s against 9.9,
+9.4 s, decode 31, 26 ms against 32, 30 ms, one row replayed in each, the tier 0.13 GB smaller.
+
 ### One long conversation, then other prompts (#483, scaled)
 
 Qwen4-35B-A3B Q6_K on the RTX 4070 alone, `--ram 9G --parallel 1`, one server a column: a prompt of
