@@ -30,7 +30,7 @@ use crate::say::time;
 
 /// The longest a load goes without a line in the log, but for the second the thread that watches
 /// it sleeps.
-const SILENCE: Duration = Duration::from_secs(10);
+const SILENCE: Duration = Duration::from_secs(12);
 
 /// What a load does first.
 const LOOKS: &str = "looking at the model and the devices";
@@ -101,8 +101,9 @@ pub struct Finished {
     first: bool,
     /// The facts nobody was told yet.
     facts: Vec<String>,
-    /// What a first start chose, in words.
+    /// What a first start chose, in words, and whether the next start measures again.
     chosen: Vec<String>,
+    doubt: bool,
 }
 
 struct Open {
@@ -119,6 +120,7 @@ struct Open {
     tries: bool,
     facts: Vec<String>,
     chosen: Vec<String>,
+    doubt: bool,
 }
 
 impl Open {
@@ -171,6 +173,7 @@ pub fn begin(model: &str) {
                 tries: false,
                 facts: Vec::new(),
                 chosen: Vec::new(),
+                doubt: false,
             });
         }
     }
@@ -252,9 +255,10 @@ pub(crate) fn first_start(measures: Duration, again: bool, skip: &str, fetches: 
         known.is_none().then(|| (load.model.clone(), minutes))
     });
     let Some((model, minutes)) = begun.flatten() else { return };
+    let name = say::name(&model);
     let what = match again {
-        false => format!("FIRST START of {model} with these settings"),
-        true => format!("{model}: the first start left open what is fastest"),
+        false => format!("FIRST START of {name} with these settings"),
+        true => format!("MEASURING ONCE MORE for {name}: the last start ended in doubt"),
     };
     let first = match fetches {
         Some(what) => format!("\nBefore that it downloads {what}, which comes on top."),
@@ -265,9 +269,9 @@ pub(crate) fn first_start(measures: Duration, again: bool, skip: &str, fetches: 
         model,
         minutes,
         again,
-        "{what}\n\nAres now measures what is fastest on this machine. That takes up to about \
-         {minutes} minutes.{first}\nIt is done once: later starts take the usual time.\nThe \
-         server answers when this log says READY.\n{skip}"
+        "{what}\n\nAres now measures what is fastest on this machine.\nThat takes up to about \
+         {minutes} minutes.{first}\nIt is done once, and once more where it ends in doubt: later \
+         starts\ntake the usual time.\nThe server answers when this log says READY.\n\n{skip}"
     );
 }
 
@@ -324,9 +328,19 @@ pub(crate) fn another_load() {
     with_here(|load| load.facts.clear());
 }
 
-/// A first start chose `what`.
+/// A first start chose `what`, beside what it chose before.
 pub(crate) fn chose(what: String) {
     with_here(|load| load.chosen.push(what));
+}
+
+/// A first start chose `what` in the end.
+pub(crate) fn decided(what: String) {
+    with_here(|load| load.chosen = vec![what]);
+}
+
+/// The next start measures again: this one ended in doubt.
+pub(crate) fn left_in_doubt() {
+    with_here(|load| load.doubt = true);
 }
 
 /// The fetch of this thread has ended. One that went well leaves the account open for the load,
@@ -356,6 +370,7 @@ pub fn finish() -> Finished {
         first: load.first.is_some(),
         facts: load.facts,
         chosen: load.chosen,
+        doubt: load.doubt,
     }
 }
 
@@ -390,21 +405,26 @@ pub(crate) fn ready_at(model: &str, load: &Finished, address: &str, alone: bool)
     if !load.first {
         return match alone {
             true => say!("Ready     after {took}, listening on {address}"),
-            false => say!("Ready     {model} after {took}"),
+            false => say!("Ready     {} after {took}", say::name(model)),
         };
     }
     let mut chosen = String::new();
     for what in &load.chosen {
         chosen.push_str(&format!("Chosen: {what}\n"));
     }
+    let next = match load.doubt {
+        false => "The next start with these settings takes the usual time.",
+        true => "It ended in doubt, so the next start measures once more.",
+    };
     say!(
         event = "first_start_done",
         model,
         seconds = load.seconds,
         address,
         chosen = load.chosen.join("; "),
-        "READY after {took}: {model}\n\n{chosen}The next start with these settings takes the usual \
-         time.\nThe server answers on {address}"
+        measures_again = load.doubt,
+        "READY after {took}: {}\n\n{chosen}{next}\nThe server answers on {address}",
+        say::name(model)
     );
 }
 
@@ -447,7 +467,13 @@ fn sign_of_life() {
     let Some((model, load)) = open().first().map(|load| (load.model.clone(), load.seen())) else {
         return;
     };
-    let First { step, steps, .. } = load.first.unwrap_or_default();
+    let First { minutes, step, steps } = load.first.unwrap_or_default();
+    let so_far = time(Duration::from_secs(load.seconds));
+    // Under the line of the step, where there is one.
+    let said = match minutes {
+        0 => format!("Loading   {}, {so_far} so far", load.doing),
+        minutes => format!("{:10}{}, {so_far} of at most {minutes} min", "", load.doing),
+    };
     say!(
         event = "load_progress",
         model,
@@ -456,8 +482,7 @@ fn sign_of_life() {
         steps,
         elapsed_seconds = load.seconds,
         bytes_done = load.bytes_done,
-        "Loading   {}{}",
-        load.said(),
+        "{said}{}",
         say::of_model(&model)
     );
 }
@@ -490,6 +515,7 @@ mod tests {
             fact("Speed", "12 tok/s");
             chose("the faster".to_owned());
             let load = finish();
+            assert!(!load.doubt);
             assert_eq!(
                 (load.first, &load.facts[..]),
                 (true, &["Speed     12 tok/s".to_owned()][..])
@@ -552,7 +578,7 @@ mod tests {
             // Of whichever load has run the longest, as other tests load beside this one.
             sign_of_life();
         });
-        assert!(said.starts_with("Loading   ") && said.contains(" so far"), "{said}");
+        assert!(said.contains(" so far") || said.contains(" of at most "), "{said}");
         assert_eq!(said.lines().count(), 1, "{said}");
         finish();
     }

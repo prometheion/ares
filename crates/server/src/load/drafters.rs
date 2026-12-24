@@ -1756,9 +1756,8 @@ fn drafts_said(lineup: Lineup) -> String {
 }
 
 /// What the opening words of a first start say of how to do without it.
-const SKIP: &str = "What it chooses is a drafter: a small helper that guesses the next words, so that \
-                    replies come faster.\nTo start at once without one: --drafters none (replies are \
-                    then slower).";
+const SKIP: &str = "It chooses a drafter: a small helper that guesses the next words, so\nthat replies \
+                    come faster. To start at once without one, add\n  --drafters none";
 
 /// The line of the log that says what a first load measures, how long that may take and how to
 /// skip it.
@@ -2200,10 +2199,10 @@ impl Bench for Real<'_, '_> {
         if let Some(found) = found {
             let seconds = begun.elapsed().as_secs_f64();
             tracing::info!("drafter {}: {found}, in {seconds:.1} s", kind.name());
-            // The mean, without how it was counted.
-            let said = found.to_string();
-            let mean = said.split(", ").next().unwrap_or_default();
-            crate::progress::came_out(&format!("{}: {mean}", kind.name()));
+            crate::progress::came_out(&match found.counts() {
+                true => format!("{}: {:.2} of 3 guesses are right", kind.name(), found.right()),
+                false => format!("{}: too few guesses to say anything", kind.name()),
+            });
         }
         self.texts[kind as usize] = texts.or(found.map(|found| found.texts));
         Ok(found)
@@ -2256,10 +2255,17 @@ impl Bench for Real<'_, '_> {
             (false, false) if verdict.unloaded.is_empty() => (verdict.open.clone(), *tries),
             (false, false) => (verdict.unloaded.clone(), TRIES - 1),
         };
-        // The speeds, without how they compare.
+        // The speeds, without how they were counted and how they compare.
         let speeds = verdict.said.split("; ").filter(|part| part.contains(" tok/s"));
-        let speeds = super::join(speeds.map(|part| part.split(',').next().unwrap_or(part)), "; ");
-        crate::progress::chose(format!("answering {} ({speeds})", verdict.lineup.words()));
+        let speeds = speeds.map(|part| {
+            let part = part.split(" (").next().unwrap_or(part).split(" in ").next().unwrap_or(part);
+            match part.split_once(", prompts ") {
+                Some((written, read)) => format!("{written} written, {read} read"),
+                None => part.to_owned(),
+            }
+        });
+        let speeds = super::join(speeds, "; ");
+        crate::progress::decided(format!("answering {} ({speeds})", verdict.lineup.words()));
         let mut more = String::new();
         if !measured.is_empty() {
             let next = match tries < TRIES && open.contains(&measured[0]) {
@@ -2283,6 +2289,9 @@ impl Bench for Real<'_, '_> {
             );
         }
         tracing::info!("drafters: {said} ({}){more}", verdict.said);
+        if !open.is_empty() && tries < TRIES {
+            crate::progress::left_in_doubt();
+        }
         let kept = KeptLineup {
             lineup: verdict.lineup,
             open,
@@ -2317,7 +2326,10 @@ fn keep_chosen(files: &Files, chosen: &Chosen) {
     let (why, late) = match &chosen.how {
         How::Decided => {
             tracing::info!("drafter {kind}: {} is kept. {measured}", files.said(form));
-            crate::progress::chose(format!("of the drafter {kind} {}", files.said(form)));
+            crate::progress::chose(match form {
+                Choice::AsItIs => format!("the {kind} drafter as it is"),
+                _ => format!("the {kind} drafter in {}", files.said(form)),
+            });
             if let Err(error) = files.keep(form, &format!("{measured}\n{about}")) {
                 let path = files.choice();
                 tracing::warn!(
@@ -2354,6 +2366,7 @@ fn keep_chosen(files: &Files, chosen: &Chosen) {
             (why, Some(before + 1))
         }
     };
+    crate::progress::left_in_doubt();
     let text = format!("nothing was decided: {why} {measured}\n{about}");
     let next = match late {
         Some(tries) if tries >= TRIES => format!("kept after {TRIES} tries"),

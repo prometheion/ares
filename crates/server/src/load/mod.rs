@@ -841,8 +841,7 @@ fn log_model(gguf: &Gguf, options: &LoadOptions, architecture: &str) {
         )
     });
     let name = options.model.file_stem().unwrap_or_default().to_string_lossy();
-    // Its parts are one model.
-    let name = name.split("-00001-of-").next().unwrap_or_default();
+    let name = crate::say::name(&name);
     let trained = number("context_length")
         .map_or(String::new(), |trained| format!(", trained for a context of {trained} tokens"));
     fact("Model", format_args!("{name}, {}, {kind}{trained}", Bytes(gguf.file_size())));

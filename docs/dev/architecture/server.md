@@ -313,7 +313,7 @@ and reads the lines below by their text, so they stay as they are.
 
 **What takes long** has one mechanism. A load keeps an account (`progress.rs`): what it does now
 (`doing`), its phase, its step. A request has a row (`running.rs`). One thread, `ares-progress`, runs
-while either is there and looks every second: 10 s without a line for people, and it says where the load
+while either is there and looks every second: 12 s without a line for people, and it says where the load
 is; it also says which request waits, how far the longest prompt is (every 5 s) and what all requests
 write together (every 10 s). A loader or a fetch calls `progress::doing` and needs no timer.
 

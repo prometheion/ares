@@ -449,7 +449,7 @@ impl Shared {
         // The start of a server's one model and its end are told as the server's own.
         if status != "failed" && status != "loaded" && crate::say::names_models() {
             let why = reason.as_ref().map_or(String::new(), |why| format!(" ({why})"));
-            say!("{:<10}{}{why}", capital(status), entry.preset.id);
+            say!("{:<10}{}{why}", capital(status), crate::say::name(&entry.preset.id));
         }
         let _ = self.events.send(ModelEvent { model: entry.preset.id.clone(), status, reason });
     }

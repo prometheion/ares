@@ -75,9 +75,14 @@ pub(crate) fn names_models() -> bool {
 /// `model` as the end of a line, where lines name it.
 pub(crate) fn of_model(model: &str) -> String {
     match names_models() {
-        true => format!(" | {model}"),
+        true => format!(" | {}", name(model)),
         false => String::new(),
     }
+}
+
+/// `model` as people call it: the parts of a file are one model.
+pub(crate) fn name(model: &str) -> &str {
+    model.split("-00001-of-").next().unwrap_or(model)
 }
 
 /// The first id of a request this process gave.
@@ -96,8 +101,9 @@ pub(crate) fn number(id: u64) -> u64 {
 /// A time for people: `8.2 s`, `48 s`, `5 min 20 s`, `2 h 5 min`.
 pub(crate) fn time(time: Duration) -> String {
     let seconds = time.as_secs();
+    let whole = time.subsec_millis() == 0;
     match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
-        (0, 0, s) if s < 10 => format!("{:.1} s", time.as_secs_f64()),
+        (0, 0, s) if s < 10 && !whole => format!("{:.1} s", time.as_secs_f64()),
         (0, 0, s) => format!("{s} s"),
         (0, m, s) => format!("{m} min {s} s"),
         (h, m, _) => format!("{h} h {m} min"),
@@ -166,7 +172,8 @@ fn numbered(text: &str) -> String {
 fn line(at: &str, level: Level, said: &str, colors: bool) -> String {
     if level == Level::INFO && said.contains('\n') {
         let rule = "=".repeat(78);
-        let said = said.lines().map(|line| format!("  {line}\n")).collect::<String>();
+        let indented = |line: &str| format!("  {line}").trim_end().to_owned() + "\n";
+        let said = said.lines().map(indented).collect::<String>();
         return format!("\n{rule}\n{said}{rule}\n\n");
     }
     let (word, color) = match level {
@@ -340,6 +347,7 @@ pub(crate) mod tests {
     fn a_time_is_said_as_people_say_it() {
         let said = |seconds: f64| time(Duration::from_secs_f64(seconds));
         assert_eq!(said(0.34), "0.3 s");
+        assert_eq!(said(1.0), "1 s");
         assert_eq!(said(48.6), "48 s");
         assert_eq!(said(320.0), "5 min 20 s");
         assert_eq!(said(7500.0), "2 h 5 min");
