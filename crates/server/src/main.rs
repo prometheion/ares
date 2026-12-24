@@ -184,16 +184,11 @@ fn check_preset(options: cli::Options) -> ExitCode {
 /// - `ARES_TEST_HIP_GRAPHS=1` records the steps on AMD's cards as HIP graphs, as CUDA's are, where
 ///   the server launches them kernel by kernel (`ares_gpu::record_hip_graphs`), so that a tester
 ///   can compare the two.
-/// - `ARES_TEST_HIP_WAIT=1` has the expert kernels on AMD's cards wait for a missing expert inside
-///   the step, as on NVIDIA's (`ares_gpu::wait_on_hip`), where the server splits the step at the
-///   layer. The step may hang for minutes: HIP promises neither that a kernel sees what a copy
-///   writes while it runs, nor that the copy runs at all behind it.
 /// - `ARES_TEST_SPLIT_EXPERTS=1` splits the steps of a mixture on NVIDIA's cards at the experts, as
 ///   those on AMD's are (`ares_gpu::split_at_experts`), so that this path is checked on a card
 ///   there is.
 fn test_switches() -> Result<(), String> {
     const HIP_GRAPHS: &str = "ARES_TEST_HIP_GRAPHS";
-    const HIP_WAIT: &str = "ARES_TEST_HIP_WAIT";
     const SPLIT: &str = "ARES_TEST_SPLIT_EXPERTS";
     const SUBGROUP: &str = "ARES_TEST_VULKAN_SUBGROUP";
     const STEP: &str = "ARES_TEST_VULKAN_STEP";
@@ -204,13 +199,6 @@ fn test_switches() -> Result<(), String> {
         tracing::warn!(
             "{HIP_GRAPHS}: the steps on AMD's cards are recorded as HIP graphs (a test switch, \
              not for serving)"
-        );
-    }
-    if std::env::var_os(HIP_WAIT).is_some() {
-        ares_gpu::wait_on_hip();
-        tracing::warn!(
-            "{HIP_WAIT}: the expert kernels on AMD's cards wait for missing experts inside a step, \
-             which may hang (a test switch, not for serving)"
         );
     }
     if std::env::var_os(SPLIT).is_some() {

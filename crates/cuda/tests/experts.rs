@@ -30,9 +30,9 @@ use std::collections::BTreeMap;
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, ExpertChoice, ExpertKernels, ExpertSample, ExpertShape,
+    Device, DeviceBuffer, DevicePtr, Event, ExpertChoice, ExpertKernels, ExpertSample, ExpertShape,
     FarExpert, HostShare, Kernels, NearEntry, PinnedBuffer, PredictedList, PrefillPath, Prune,
-    PruneLayer, PruneRule, PruneWeights, RouteRecord, Stream, hidden_position,
+    PruneLayer, PruneRule, PruneWeights, RouteRecord, Stream, Vendor, hidden_position,
 };
 use ares_quant::act;
 use common::blocks::{blocks_of, random_blocks_of_one_size, real_blocks};
@@ -1438,6 +1438,29 @@ fn wide_layer(gate_ty: GgmlType, seed: u64) -> Layer<'static> {
     layer_of(name, shape, seed, &mut random_blocks_of_one_size)
 }
 
+/// Whether the expert kernels of `device` wait for what the host sends while they run. AMD's look
+/// once: the host hands everything over before it launches them (`ares_gpu::ExpertHandoff::Split`).
+fn waits(device: &Device) -> bool {
+    device.info().vendor() == Vendor::Nvidia
+}
+
+/// Makes the rig's stream wait for what was enqueued on `other`, as the store does before a step
+/// launches the experts it handed over (`Slots::hand_over`).
+fn hand_over(rig: &Rig, other: &Stream) {
+    let done = Event::new(rig.stream.device()).unwrap();
+    done.record(other).unwrap();
+    rig.stream.wait_event(&done).unwrap();
+}
+
+/// Whether `stream` still works a while from now. HIP answers for a marker it enqueues when it is
+/// asked (`hipStreamQuery`), so the first answer after a kernel is always "not yet".
+fn still_busy(stream: &Stream) -> bool {
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    stream.is_idle().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    !stream.is_idle().unwrap()
+}
+
 /// Steps of 2 rows on a small layer, and of 4 and 8 rows at the widths of the model: the
 /// kernels for up to 2, 4 and 8 rows, the last with 3 rows a lane in the down kernel of Q2_0.
 fn waiting_layers(gate_ty: GgmlType, seed: u64) -> [(Layer<'static>, u32); 3] {
@@ -1463,7 +1486,9 @@ fn a_missing_expert_is_waited_for_on_the_device() {
 
 /// A step of `n_rows` rows on `layer` with the last picked expert missing, on the kernels
 /// `choice` names: the step waits for it, and when it is uploaded the result is the bits of a
-/// step that had it from the start.
+/// step that had it from the start. On AMD's cards the step does not wait: launched without the
+/// expert it ends and gives the rows that picked it no numbers, and launched behind the upload it
+/// gives those bits.
 fn check_missing_expert(device: &Device, layer: &Layer<'_>, n_rows: u32, choice: ExpertChoice) {
     let shape = &layer.shape;
     let n = shape.n_embd as usize;
@@ -1486,12 +1511,26 @@ fn check_missing_expert(device: &Device, layer: &Layer<'_>, n_rows: u32, choice:
         rig.set_entry(*expert, slot as i32);
     }
     rig.enqueue_experts(shape, n_rows, None);
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    assert!(
-        !rig.stream.is_idle().unwrap(),
-        "{}, {n_rows} rows: the step must wait for the missing expert",
-        layer.name
-    );
+    if waits(device) {
+        assert!(
+            still_busy(&rig.stream),
+            "{}, {n_rows} rows: the step must wait for the missing expert",
+            layer.name
+        );
+    } else {
+        rig.stream.synchronize().unwrap();
+        let (_, out) = rig.read_out(shape, n_rows);
+        let record = RouteRecord::parse(&record, shape.top_k, n_rows).unwrap();
+        let wanted = record.groups().last().unwrap().rows;
+        for (b, row) in out.chunks(n).enumerate() {
+            let lost = wanted >> b & 1 == 1;
+            assert!(
+                row.iter().all(|v| v.is_nan() == lost),
+                "{}, row {b} of {n_rows}: an expert that is not there",
+                layer.name
+            );
+        }
+    }
 
     // The repair, as the store does it: the expert's bytes from pinned
     // memory on another stream, then its table entry.
@@ -1520,6 +1559,10 @@ fn check_missing_expert(device: &Device, layer: &Layer<'_>, n_rows: u32, choice:
         std::ptr::copy_nonoverlapping((slot as i32).to_le_bytes().as_ptr(), entry, 4);
         upload.copy_from_host(rig.table.ptr().offset(4 * u64::from(*late)), entry, 4).unwrap();
     }
+    if !waits(device) {
+        hand_over(&rig, &upload);
+        rig.enqueue_experts(shape, n_rows, None);
+    }
     rig.stream.synchronize().unwrap();
     upload.synchronize().unwrap();
     let (_, out) = rig.read_out(shape, n_rows);
@@ -1529,8 +1572,9 @@ fn check_missing_expert(device: &Device, layer: &Layer<'_>, n_rows: u32, choice:
 /// Experts that lie in page-locked RAM mapped for the device, read there by the decode kernels
 /// (#219): half of the picks have no slot and are published in the layer's table of experts in
 /// RAM, each matrix at an offset of its own (as a read from the file leaves them in a RAM slot),
-/// and the last of them only while the step waits for it. The result is the bits of a step that
-/// had every expert in a slot.
+/// and the last of them only while the step waits for it (on AMD's cards the step's launch waits
+/// for that copy, as the server has it). The result is the bits of a step that had every expert
+/// in a slot.
 #[test]
 fn experts_in_ram_are_read_where_they_lie() {
     let Some(gpus) = gpus() else { return };
@@ -1598,13 +1642,14 @@ fn check_experts_in_ram(device: &Device, layer: &Layer<'_>, n_rows: u32) {
     for ((_, expert), record) in early.iter().zip(&records) {
         far.write(FarExpert::BYTES * u64::from(*expert), &record.to_bytes()).unwrap();
     }
-    rig.enqueue_experts(shape, n_rows, None);
-    std::thread::sleep(std::time::Duration::from_millis(30));
-    assert!(
-        !rig.stream.is_idle().unwrap(),
-        "{}, {n_rows} rows: the step must wait for the unpublished expert",
-        layer.name
-    );
+    if waits(device) {
+        rig.enqueue_experts(shape, n_rows, None);
+        assert!(
+            still_busy(&rig.stream),
+            "{}, {n_rows} rows: the step must wait for the unpublished expert",
+            layer.name
+        );
+    }
     // Published as the store does it: up and down, then gate, on a stream of their own.
     let publish = Stream::new(device, 0).unwrap();
     let mut words = PinnedBuffer::new(device, 32).unwrap();
@@ -1618,6 +1663,10 @@ fn check_experts_in_ram(device: &Device, layer: &Layer<'_>, n_rows: u32) {
         publish.copy_from_host(base.offset(rest), words.as_ptr().add(rest as usize), 16).unwrap();
         publish.copy_from_host(base, words.as_ptr(), 8).unwrap();
     }
+    if !waits(device) {
+        hand_over(&rig, &publish);
+        rig.enqueue_experts(shape, n_rows, None);
+    }
     rig.stream.synchronize().unwrap();
     publish.synchronize().unwrap();
     let (_, out) = rig.read_out(shape, n_rows);
@@ -1629,7 +1678,8 @@ fn check_experts_in_ram(device: &Device, layer: &Layer<'_>, n_rows: u32) {
 }
 
 /// The host computes an expert instead of uploading it: the kernels leave
-/// the claimed group out, wait for the host's sums and add them.
+/// the claimed group out, wait for the host's sums and add them. On AMD's cards the claim and
+/// the sums are there before the kernels are launched.
 #[test]
 fn a_claimed_expert_comes_from_the_host() {
     let Some(gpus) = gpus() else { return };
@@ -1673,16 +1723,22 @@ fn check_claimed_expert(device: &Device, layer: &Layer<'_>, n_rows: u32, choice:
                 claimed.push(group as u32);
             }
         }
+        if !waits(device) {
+            rig.claim(token, &claimed, 0);
+            rig.deliver(token, sums);
+            hand_over(&rig, &rig.reply.as_ref().unwrap().0);
+            rig.enqueue_experts(shape, n_rows, None);
+            rig.stream.synchronize().unwrap();
+            let missed = !claimed.is_empty();
+            return (rig.read_out(shape, n_rows).1, missed, missed);
+        }
         rig.enqueue_experts(shape, n_rows, None);
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        let waited_for_claim = !rig.stream.is_idle().unwrap();
+        let waited_for_claim = still_busy(&rig.stream);
         // A claim of an earlier record must not count.
         rig.claim(token.wrapping_sub(1), &claimed, 0);
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        assert_eq!(waited_for_claim, !rig.stream.is_idle().unwrap());
+        assert_eq!(waited_for_claim, still_busy(&rig.stream));
         rig.claim(token, &claimed, 1);
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        let waited_for_sums = !rig.stream.is_idle().unwrap();
+        let waited_for_sums = still_busy(&rig.stream);
         rig.deliver(token, sums);
         rig.stream.synchronize().unwrap();
         let (_, out) = rig.read_out(shape, n_rows);
