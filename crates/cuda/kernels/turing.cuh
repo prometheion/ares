@@ -29,6 +29,7 @@
 
 #ifndef ARES_HIP
 #define ARES_HIP 0
+#define ARES_HIP_INLINE
 #endif
 
 #if ARES_HIP

@@ -43,6 +43,10 @@
 #undef __maxnreg__
 #define __maxnreg__(n)
 
+// clang leaves a large function or lambda as a call, whose arrays and saved registers go through
+// memory; nvcc inlines them. Stands after `static __device__`, or after a lambda's parameters.
+#define ARES_HIP_INLINE __attribute__((always_inline))
+
 // ---------------------------------------------------------------- rounded operators
 //
 // clang fuses a product and a sum where both are written with plain operators, as nvcc does.
