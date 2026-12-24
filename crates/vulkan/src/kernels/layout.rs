@@ -91,11 +91,9 @@ const PROBE_ROWS: [u32; 4] = [8, 16, 32, 128];
 /// 0.14 ms against 0.05 on an RTX 4070 at any number of rows up to 32), and the probe
 /// matrix, which is large, would not show it. They gain at most 5 % on a large one.
 const CANDIDATES: [&[usize]; 4] = [&[0, 1], &[0, 1], &[2, 3, 4, 5], &[4, 5]];
-/// A kernel with f32 accumulation is taken for [`Precision::Fast`] when it is within
-/// this factor of the fastest: exact arithmetic where it costs nothing.
-const EXACT_WITHIN: f32 = 1.03;
-/// Of kernels with the same accumulation, one within this factor of the fastest is as good, and
-/// the narrowest of those is taken, as on CUDA (`ares_cuda`'s table): noise does not decide, and
+/// A kernel within this factor of the fastest is as good. Of those the narrowest with f32
+/// accumulation is taken (exact arithmetic where it costs nothing), else the narrowest, as on CUDA
+/// (`ares_cuda`'s table): noise does not decide, and
 /// the bucket of up to 8 rows is measured with 8, where `r8f` and `r16f` are within a few
 /// percent, while at one row `r16f` is up to 15 % slower. (Before, a load that found `r16f`
 /// ahead by a hair moved every matrix of the type to the file's layout, #533.)
@@ -106,18 +104,21 @@ const AS_GOOD_WITHIN: f32 = 1.05;
 const GROUP_MAX: u32 = 8;
 
 /// The kernels of a bucket, `[fast, exact]`, each with its time, out of the candidates and their
-/// times, the narrowest first ([`AS_GOOD_WITHIN`], [`EXACT_WITHIN`]).
+/// times, the narrowest first ([`AS_GOOD_WITHIN`]).
 fn pick(timed: &[(usize, f32)]) -> [(usize, f32); 2] {
-    let best = |exact: bool| {
-        let of = || timed.iter().copied().filter(move |(shape, _)| SHAPES[*shape].exact == exact);
-        let fastest = of().map(|(_, ms)| ms).fold(f32::INFINITY, f32::min);
-        of().find(|(_, ms)| *ms <= fastest * AS_GOOD_WITHIN)
+    // The narrowest within the factor of the fastest of all, or of those with f32 accumulation.
+    let first = |exact: bool, of_exact: bool| {
+        let least = |only: bool| {
+            let of = timed.iter().filter(|(shape, _)| SHAPES[*shape].exact || !only);
+            of.map(|(_, ms)| *ms).fold(f32::INFINITY, f32::min)
+        };
+        let limit = least(of_exact) * AS_GOOD_WITHIN;
+        let mut of = timed.iter().copied();
+        of.find(|(shape, ms)| (SHAPES[*shape].exact || !exact) && *ms <= limit)
     };
-    let exact = best(true).expect("every bucket has a kernel with f32 accumulation");
-    match best(false) {
-        Some(flushed) if exact.1 > flushed.1 * EXACT_WITHIN => [flushed, exact],
-        _ => [exact, exact],
-    }
+    let exact = first(true, true).expect("every bucket has a kernel with f32 accumulation");
+    let fast = first(true, false).or_else(|| first(false, false));
+    [fast.expect("the fastest is within the factor"), exact]
 }
 
 /// The types with a device layout and their kernels' name part. All of them step
@@ -916,6 +917,8 @@ mod tests {
         );
         assert_eq!(pick(&[(2, 0.130), (3, 0.128), (4, 0.160), (5, 0.150)]), [(2, 0.130); 2]);
         assert_eq!(pick(&[(4, 0.412), (5, 0.267)]), [(5, 0.267), (4, 0.412)]);
+        // The factor holds against the fastest of all, not against one that is itself behind it.
+        assert_eq!(pick(&[(2, 1.07), (3, 1.04), (4, 1.20), (5, 1.00)]), [(3, 1.04), (2, 1.07)]);
     }
 
     #[test]
