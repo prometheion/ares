@@ -292,22 +292,22 @@ the counts do not depend on the load of the machine, but for when a drive has wr
 
 | Kind of history | No drive, floor of two places: main | branch | No drive, more room: main | branch | With a drive: main | branch |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| One conversation, replies sent back whole | 91 201 | 54 787 (-40 %) | 102 917 | 95 662 (-7 %) | 44 984 | 86 (-100 %) |
-| One conversation, replies trimmed or changed | 1 135 507 | 594 307 (-48 %) | 625 803 | 411 246 (-34 %) | 78 343 | 61 850 (-21 %) |
-| Another last message | 726 621 | 520 642 (-28 %) | 417 863 | 324 610 (-22 %) | 83 722 | 91 728 (+10 %) |
-| Conversations that take turns | 2 450 883 | 2 020 094 (-18 %) | 1 270 006 | 950 507 (-25 %) | 85 653 | 58 514 (-32 %) |
-| Conversations side by side | 11 524 569 | 8 063 888 (-30 %) | 5 935 463 | 4 440 197 (-25 %) | 268 642 | 213 931 (-20 %) |
-| One system prompt | 2 738 917 | 2 791 781 (+2 %) | 1 673 962 | 1 476 578 (-12 %) | 119 774 | 129 524 (+8 %) |
-| Cancelled requests | 1 779 552 | 1 566 046 (-12 %) | 1 145 635 | 968 663 (-15 %) | 118 142 | 113 408 (-4 %) |
-| All of it | 3 213 983 | 2 468 717 (-23 %) | 1 664 659 | 1 344 220 (-19 %) | 138 698 | 133 286 (-4 %) |
-| Sum | 23 661 233 | 18 080 262 (-24 %) | 12 836 308 | 10 011 683 (-22 %) | 937 958 | 802 327 (-14 %) |
+| One conversation, replies sent back whole | 91 201 | 51 369 (-44 %) | 102 917 | 93 558 (-9 %) | 44 984 | 0 (-100 %) |
+| One conversation, replies trimmed or changed | 1 135 507 | 555 226 (-51 %) | 625 803 | 404 353 (-35 %) | 78 343 | 59 540 (-24 %) |
+| Another last message | 726 621 | 402 251 (-45 %) | 417 863 | 299 517 (-28 %) | 83 722 | 89 754 (+7 %) |
+| Conversations that take turns | 2 450 883 | 2 020 094 (-18 %) | 1 270 006 | 950 745 (-25 %) | 85 653 | 57 943 (-32 %) |
+| Conversations side by side | 11 524 569 | 8 058 232 (-30 %) | 5 935 463 | 4 439 811 (-25 %) | 268 642 | 224 209 (-17 %) |
+| One system prompt | 2 738 917 | 2 788 564 (+2 %) | 1 673 962 | 1 476 342 (-12 %) | 119 774 | 129 641 (+8 %) |
+| Cancelled requests | 1 779 552 | 1 564 065 (-12 %) | 1 145 635 | 967 944 (-16 %) | 118 142 | 108 220 (-8 %) |
+| All of it | 3 213 983 | 2 460 483 (-23 %) | 1 664 659 | 1 345 038 (-19 %) | 138 698 | 138 080 (-0 %) |
+| Sum | 23 661 233 | 17 900 284 (-24 %) | 12 836 308 | 9 977 308 (-22 %) | 937 958 | 807 195 (-14 %) |
 
-- With a drive the branch read 44 841 runs and checkpoints back where main read 83 076 (-46 %), and
-  wrote 346 236 checkpoints where main wrote 373 765 (-7 %).
+- With a drive the branch read 44 719 runs and checkpoints back where main read 83 076 (-46 %), and
+  wrote 345 156 checkpoints where main wrote 373 765 (-8 %).
 - 340 of main's 24 000 plays did not end within 6 s or ended a reply too soon, all with a drive; none
   of the branch's.
-- The weights were chosen on seeds 0 to 3999. On 4000 to 11 999 alone the sums are -23 %, -22 % and
-  -14 %.
+- The weights were chosen on seeds 0 to 3999. On 4000 to 11 999 alone the sums are -24 %, -22 % and
+  -15 %.
 
 What a checkpoint is worth was tried in other ways on seeds 0 to 1999 (rows replayed against main: no
 drive at the floor / no drive with more room / with a drive):
