@@ -372,6 +372,101 @@ fn expert_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
     }
 }
 
+/// The many-row experts over 200 rows whose f16 activations come from two calls put together as
+/// a pass puts its micro-batches together ([`ares_gpu::Kernels::f16_activation_sections`]), with
+/// a third of the experts without an address: the plan, the output, and nothing for those.
+fn expert_rows_step<B: Gpu>(device: &B::Device) -> Written {
+    let shape = SHAPE;
+    let (n, rows, first) = (shape.n_embd, 200u32, 77u32);
+    let mut rng = Rng(41);
+    let mut s = Step::<B>::new(device);
+    let kernels = B::Kernels::load(device).unwrap();
+    assert_eq!(<B::ExpertRowKernels as ExpertRowKernels<B>>::unsupported(device), None);
+    let experts = <B::ExpertRowKernels as ExpertRowKernels<B>>::load(device, &kernels).unwrap();
+    experts.prepare(&[shape]).unwrap();
+    let act_bytes = |rows| B::Kernels::prefill_activation_bytes(PrefillPath::F16, n, rows);
+    let act = s.zeros(act_bytes(rows));
+    let (_, factors) = B::Kernels::f16_activation_sections(n, rows);
+    for (row0, part) in [(0, first), (first, rows - first)] {
+        let x = s.put(&floats(&rng.floats((part * n) as usize)));
+        let prepared = s.zeros(act_bytes(part));
+        let (pitch, part_factors) = B::Kernels::f16_activation_sections(n, part);
+        let (to, from) = (s.at(act), s.at(prepared));
+        unsafe {
+            kernels
+                .prepare_prefill_activations(&s.stream, PrefillPath::F16, s.at(x), from, n, part)
+                .unwrap();
+            let bytes = (pitch * u64::from(part)) as usize;
+            s.stream.copy(to.offset(pitch * u64::from(row0)), from, bytes).unwrap();
+            let to = to.offset(factors + 4 * u64::from(row0));
+            s.stream.copy(to, from.offset(part_factors), 4 * part as usize).unwrap();
+        }
+    }
+    let stride = shape.slot_bytes().unwrap();
+    let mut pool = Vec::new();
+    for _ in 0..shape.n_experts {
+        pool.extend(rng.q8_0(2 * shape.gate_bytes().unwrap() as usize / 34 * 32));
+        pool.extend(rng.q8_0(shape.down_bytes().unwrap() as usize / 34 * 32));
+        pool.resize(pool.len().next_multiple_of(stride as usize), 0);
+    }
+    let pool = s.put(&pool);
+    let table: Vec<u8> = (0..u64::from(shape.n_experts))
+        .map(|e| if e % 3 == 0 { 0 } else { s.at(pool).as_raw() + e * stride })
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    let table = s.put(&table);
+    let picks: Vec<u32> = (0..rows)
+        .flat_map(|_| {
+            let e = (rng.next() >> 40) as u32;
+            (0..shape.top_k).map(move |j| (e + 29 * j) % shape.n_experts)
+        })
+        .collect();
+    let mut record = vec![0u8; 16];
+    record.extend(words(&picks));
+    record.extend(floats(&vec![0.25; picks.len()]));
+    let record = s.put(&record);
+    // One tile for both backends, so that the plans are the same bytes.
+    let tile = 32;
+    let plan_bytes = shape.rows_plan_bytes(rows, tile);
+    let plan = s.zeros(plan_bytes);
+    let hidden = s.zeros(shape.rows_hidden_bytes(rows));
+    let out = s.zeros(u64::from(rows * n) * 4);
+    let sum = s.zeros(shape.rows_sum_bytes(rows));
+    let cpu = s.put(&floats(&rng.floats((3 * n) as usize)));
+    unsafe {
+        experts.plan_rows(&s.stream, &shape, rows, tile, s.at(record), s.at(plan), 5).unwrap();
+        experts
+            .rows_experts(
+                &s.stream,
+                &shape,
+                rows,
+                tile,
+                s.at(table),
+                s.at(plan),
+                s.at(act),
+                s.at(hidden),
+                s.at(sum),
+            )
+            .unwrap();
+        // Sums of the CPU for rows 5 to 7, then every row's sum into its output.
+        let at = s.at(act).offset(factors);
+        let to = s.at(sum).offset(8 * 5 * u64::from(n));
+        experts.rows_sum_add(&s.stream, &shape, 3, at.offset(4 * 5), to, s.at(cpu)).unwrap();
+        experts.rows_sum_fold(&s.stream, &shape, rows, at, s.at(out), s.at(sum)).unwrap();
+    }
+    let bytes = s.read(plan, plan_bytes as usize);
+    let read = ares_gpu::RowsPlan::parse(&bytes, &shape, rows, tile).unwrap();
+    let missing = picks.iter().filter(|e| **e % 3 == 0).count() as u32;
+    assert_eq!(read.missing_pairs(), missing);
+    let mut sorted: Vec<u32> = vec![read.n_items(), read.n_valid(), read.token()];
+    sorted.extend(read.items().flat_map(|i| [i.expert, i.first, i.count]));
+    sorted.extend((0..read.n_valid()).map(|p| read.pair_row(p)));
+    Written {
+        floats: vec![("many rows", s.read_floats(out, (rows * n) as usize))],
+        words: vec![("plan", sorted)],
+    }
+}
+
 /// The stream mixer's separate kernels over a step of three rows of four streams of 256
 /// values: the norm, the write, the write with the next norm, the squash of a rank of 32, the
 /// shared expert's gate and the gated mean as quantized activations.
@@ -571,12 +666,9 @@ fn agree(what: &str, cuda: &Written, vulkan: &Written) {
     }
 }
 
-/// What Vulkan does not have, it refuses by name: the many-row experts, the experts and their
-/// price in RAM, and the exchange with a peer device (alone or in a fused read).
+/// What Vulkan does not have, it refuses by name: the experts and their price in RAM, and the
+/// exchange with a peer device (alone or in a fused read).
 fn vulkan_refusals(device: &ares_vulkan::Device) {
-    let rows = <<Vulkan as Gpu>::ExpertRowKernels as ExpertRowKernels<Vulkan>>::load(device);
-    let error = rows.unwrap_err().to_string();
-    assert!(error.contains("many-row expert kernels"), "{error}");
     let experts = <<Vulkan as Gpu>::ExpertKernels as ExpertKernels<Vulkan>>::load(device).unwrap();
     let error = experts.price_in_ram(&SHAPE).unwrap_err().to_string();
     assert!(error.contains("in RAM"), "{error}");
@@ -630,6 +722,7 @@ fn the_experts_and_the_mixer_give_the_same_on_both_backends_through_the_traits()
     let cuda = ares_cuda::Device::open(0, ares_cuda::Wait::Block).unwrap();
     let experts_cuda: Vec<Written> = [1, 3, 8].map(|rows| expert_step::<Cuda>(&cuda, rows)).into();
     let mixer_cuda = mixer_step::<Cuda>(&cuda);
+    let rows_cuda = expert_rows_step::<Cuda>(&cuda);
     let ordinals = ares_vulkan::test_devices().expect("the Vulkan loader");
     let Some(&ordinal) = ordinals.first() else {
         eprintln!("skipped on Vulkan: the switches leave no device (the reasons are above)");
@@ -641,6 +734,7 @@ fn the_experts_and_the_mixer_give_the_same_on_both_backends_through_the_traits()
         agree(&format!("experts of {rows} rows"), cuda, &expert_step::<Vulkan>(&vulkan, rows));
     }
     agree("mixer", &mixer_cuda, &mixer_step::<Vulkan>(&vulkan));
+    agree("experts of 200 rows", &rows_cuda, &expert_rows_step::<Vulkan>(&vulkan));
     let (q8, bf16) = (GgmlType::Q8_0, GgmlType::BF16);
     // The small mixer, and the bench's shapes (Flash-Next's 4 x 2560 of rank 320 and the 35B's
     // 4 x 2048 of rank 256): streams wider than one pass of the shaders, and a BF16 `up` of

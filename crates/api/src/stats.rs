@@ -152,6 +152,12 @@ pub struct SsdStats {
     /// and checkpoints it did not write because they were written.
     pub write_budget: u64,
     pub writes_over_budget: u64,
+    /// Nanoseconds the step loop, and with it every running request, waited for the writer.
+    pub waited_ns: u64,
+    /// Pages and checkpoints that were due on the drive and were given up because it does not
+    /// keep up with what leaves RAM. The checkpoints are among `checkpoints_skipped`.
+    pub pages_behind: u64,
+    pub checkpoints_behind: u64,
 }
 
 /// What the level of the prompt cache in RAM has done since the engine

@@ -290,6 +290,10 @@ pub(crate) struct Physical {
     /// Whether the device is opened with `VK_EXT_device_fault` (its feature `deviceFault`), so
     /// that the cause of a lost device can be asked of the driver (`Device::lost_report`).
     pub(crate) device_fault: bool,
+    /// Whether a shader adds to a 64-bit integer of a buffer atomically
+    /// (`shaderBufferInt64Atomics`); it is switched on when the device is opened. The many-row
+    /// expert kernels add the experts of a row with it.
+    pub(crate) atomic_int64: bool,
     /// Why the quantized weight kernels (`mmvq_*`, `quantize_act`) cannot run
     /// here, if they cannot. They need integer dot products, 8- and 16-bit
     /// buffer access and clustered subgroup operations; every desktop GPU of the
@@ -672,6 +676,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
     };
     let mut coop_supported = false;
     let mut device_fault = false;
+    let mut atomic_int64 = false;
     let mut full_subgroups = false;
     let mut storage_16bit = false;
     // The width the kernels see, and the one their pipelines require when it is not the
@@ -798,6 +803,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
             no_quantized(reason.into());
         }
         shader_float16 = v12.shader_float16 == vk::TRUE;
+        atomic_int64 = v12.shader_buffer_int64_atomics == vk::TRUE;
         if v12.vulkan_memory_model != vk::TRUE {
             no_quantized("it lacks vulkanMemoryModel".into());
         }
@@ -974,6 +980,7 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         matrix_gate,
         architecture,
         device_fault,
+        atomic_int64,
         attention_unsupported,
         sampler_unsupported,
         shader_float64,

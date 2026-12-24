@@ -44,7 +44,8 @@ in crates/server/src/webui.rs and crates/server/src/props.rs).
 From its Vulkan backend (ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp at commit
 d92ea9bb126ab957849dd0c0f1f881a64de7dc86): the register tiling of the matrix
 product without cooperative matrices, in the prompt kernels of devices without
-them (crates/vulkan/shaders/mm_tile_core.glsl).
+them (crates/vulkan/shaders/mm_tile_core.glsl and, for a mixture's experts,
+crates/vulkan/shaders/expert_rows_core.glsl).
 From its Vulkan backend (ggml/src/ggml-vulkan/ggml-vulkan.cpp at commit
 075e6c75d97b12089026c8cfa78256ae3ba183da): the classes of a device's architecture from its
 properties (get_device_architecture), the drivers and architectures whose cooperative matrices
@@ -107,7 +108,8 @@ Used in: crates/quant/src/encode.rs (the encoder of Q2_0 with its search for the
 indexer: a block of 1024 threads per row, 8-bit digits, the scores in registers, after
 `block_topk_reg_kernel` and `block_topk_wide_kernel` of engine/src/kernels/cuda/qsa_select.cu, at
 117c554a), crates/cuda/kernels/q4_indexer.cuh (the block scores of several rows from one read
-of each key, after `block_scores_multi_kernel` of the same file) and crates/cuda/kernels/attn_far.cuh
+of each key, after `block_scores_multi_kernel` of the same file; crates/vulkan/shaders/q4_scores_rows.comp
+has the same idea) and crates/cuda/kernels/attn_far.cuh
 with crates/cuda/src/attention/far.rs (the copies in VRAM of the far blocks a step reads: the
 resolve with its clock sweep and the copy of the misses, after `kv_stream_resolve` of
 engine/src/kernels/cuda/kv_stream.cu and engine/include/strata/kernels/kv_stream.hpp, at 117c554a).

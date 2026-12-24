@@ -194,6 +194,7 @@ pub(super) struct RamLevel {
     /// goes.
     writes: bool,
     clock: u64,
+    version: u64,
     checkpoints: u64,
     pub counters: RamCounters,
 }
@@ -226,6 +227,7 @@ impl RamLevel {
             books,
             writes,
             clock: 0,
+            version: 0,
             checkpoints: 0,
             counters: RamCounters { enabled: true, ..RamCounters::default() },
         }
@@ -268,12 +270,31 @@ impl RamLevel {
         self.entries.get(&hash).is_some_and(|entry| entry.parts.is_some())
     }
 
+    /// Every page and tail here with what it follows, in no order.
+    pub fn each_name(&self) -> impl Iterator<Item = (ChainHash, ChainHash)> + '_ {
+        self.entries.iter().map(|(hash, entry)| (*hash, entry.parent))
+    }
+
+    /// Changes whenever a page or tail comes or goes.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
     /// The tails under `prior` whose bytes are here.
     pub fn tails_under(&self, prior: ChainHash) -> impl Iterator<Item = (ChainHash, &Entry)> {
         self.tails.get(&prior).into_iter().flatten().filter_map(|hash| {
             let entry = self.entries.get(hash)?;
             entry.parts.as_ref().map(|_| (*hash, entry))
         })
+    }
+
+    /// The tails under `prior`, also those whose bytes are away, with their tokens.
+    pub fn each_tail_under(&self, prior: ChainHash) -> impl Iterator<Item = (ChainHash, &[u64])> {
+        self.tails
+            .get(&prior)
+            .into_iter()
+            .flatten()
+            .filter_map(|hash| Some((*hash, self.entries.get(hash)?.tail.as_deref()?)))
     }
 
     /// Every entry, the first to go first: for writing everything out.
@@ -302,9 +323,30 @@ impl RamLevel {
             .map(|(.., hash)| *hash)
     }
 
+    /// The page that goes first of those that are written before they go.
+    pub fn first_dirty_page(&self) -> Option<ChainHash> {
+        let from = (Class::Dirty, 0, Item::Page, ChainHash::from_bytes([0; 16]));
+        self.order.range(from..).find(|(_, _, item, _)| *item == Item::Page).map(|(.., hash)| *hash)
+    }
+
     /// The checkpoint that goes first.
     pub fn first_checkpoint(&self) -> Option<ChainHash> {
         self.checkpoint_order.first().map(|key| key.3)
+    }
+
+    /// The checkpoints here, those that go without a write first and then by
+    /// their use, each with whether it goes so: also those whose page is away,
+    /// which the order leaves out. On a drive that stands still every page that
+    /// was given to the writer is.
+    pub fn checkpoints_in_order(&self) -> Vec<(bool, ChainHash)> {
+        let mut held: Vec<(bool, u64, ChainHash)> = (self.entries.iter())
+            .filter_map(|(hash, entry)| {
+                let class = entry.checkpoint?.class(self.writes);
+                Some((class == Class::Dirty, entry.stamp, *hash))
+            })
+            .collect();
+        held.sort_unstable();
+        held.into_iter().map(|(dirty, _, hash)| (!dirty, hash)).collect()
     }
 
     /// What goes next of `class` and above, in the order.
@@ -377,6 +419,7 @@ impl RamLevel {
             self.recycle(parts);
             return;
         }
+        self.version += 1;
         self.clock += 1;
         entry.stamp = self.clock;
         entry.parts = Some(parts);
@@ -438,6 +481,7 @@ impl RamLevel {
     pub fn remove(&mut self, hash: ChainHash) -> Option<Entry> {
         self.unorder(hash);
         let entry = self.entries.remove(&hash)?;
+        self.version += 1;
         self.checkpoints -= u64::from(entry.checkpoint.is_some());
         self.away -= u64::from(entry.parts.is_none());
         self.counters.pages -= 1;

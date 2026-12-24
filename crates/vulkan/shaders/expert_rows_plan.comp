@@ -1,0 +1,164 @@
+#version 450
+// The plan of the many-row expert kernels (expert_rows_plan.glsl), from the picks of any number
+// of rows: a stable counting sort of the pairs by expert, the counterpart of CUDA's
+// `kernels/expertrows_plan.cuh` with the same plan, byte for byte.
+//
+// A workgroup of 1024 invocations takes 1024 pairs. The rank of a pair among the earlier ones
+// of its workgroup with the same expert is counted by a loop over them in shared memory (where
+// CUDA matches within a warp and takes the warps in turn), so that no subgroup operation is
+// needed and nothing depends on the order in which invocations run.
+//
+// `mode`:
+//   0  small    up to 1024 pairs: everything, in one workgroup
+//   1  count    a workgroup per 1024 pairs: the rank in the block, the block's counts
+//   2  offsets  one workgroup: each block's offset inside its expert, the items, the header
+//   3  scatter  a workgroup per 1024 pairs: the pairs to their positions
+// An expert id not below n_experts gives its pair no position.
+
+#include "common.glsl"
+#include "expert_rows_plan.glsl"
+
+layout(local_size_x = 1024) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t record;
+    uint64_t plan;
+    uint n_experts;
+    uint n_pairs;
+    uint k;
+    uint tile;
+    uint token;
+    uint mode;
+} pc;
+
+shared uint ids[PLAN_BLOCK];
+shared uint hist[PLAN_BLOCK];
+shared uint scan_buf[PLAN_BLOCK];
+
+// The exclusive prefix sum of `v` over the invocations in their order; `total` gets the sum.
+uint block_scan(uint v, out uint total) {
+    const uint t = gl_LocalInvocationID.x;
+    barrier();
+    scan_buf[t] = v;
+    barrier();
+    [[unroll]] for (uint offset = 1; offset < PLAN_BLOCK; offset <<= 1) {
+        const uint below = t >= offset ? scan_buf[t - offset] : 0u;
+        barrier();
+        scan_buf[t] += below;
+        barrier();
+    }
+    total = scan_buf[PLAN_BLOCK - 1];
+    const uint mine = scan_buf[t] - v;
+    barrier();
+    return mine;
+}
+
+// The rank of this invocation's pair among the earlier ones of the block with the same expert;
+// leaves the block's count of each expert in `hist`.
+uint block_rank(uint e) {
+    const uint t = gl_LocalInvocationID.x;
+    ids[t] = e;
+    hist[t] = 0;
+    barrier();
+    uint rank = 0;
+    if (e < pc.n_experts) {
+        atomicAdd(hist[e], 1u);
+        for (uint q = 0; q < t; q++) {
+            rank += ids[q] == e ? 1u : 0u;
+        }
+    }
+    barrier();
+    return rank;
+}
+
+// What follows from the experts' counts (`count` is that of expert = this invocation): the first
+// position of each expert, the items, the header. Leaves the first positions in `hist`.
+void write_items(PlanAt l, uint count) {
+    const uint e = gl_LocalInvocationID.x;
+    uint n_valid, n_items;
+    const uint base = block_scan(count, n_valid);
+    const uint n_here = (count + pc.tile - 1) / pc.tile;
+    const uint item_base = block_scan(n_here, n_items);
+    if (e < pc.n_experts) {
+        PlanWords(l.base + 4 * uint64_t(e)).v[0] = base;
+        PlanWords(l.missing + 4 * uint64_t(e)).v[0] = 0;
+        for (uint m = 0; m < n_here; m++) {
+            PlanWords item = PlanWords(l.items + 16 * uint64_t(item_base + m));
+            item.v[0] = e;
+            item.v[1] = base + m * pc.tile;
+            item.v[2] = min(pc.tile, count - m * pc.tile);
+            item.v[3] = 0;
+        }
+    }
+    if (e == 0) {
+        PlanWords(l.base + 4 * uint64_t(pc.n_experts)).v[0] = n_valid;
+        PlanWords header = PlanWords(pc.plan);
+        header.v[0] = n_items;
+        header.v[1] = n_valid;
+        header.v[2] = 0;
+        header.v[3] = pc.token;
+        for (uint i = 4; i < 16; i++) {
+            header.v[i] = 0;
+        }
+    }
+    hist[e] = base;
+    barrier();
+}
+
+void place_pair(PlanAt l, uint p, uint e, uint pos) {
+    if (p >= pc.n_pairs) {
+        return;
+    }
+    if (e < pc.n_experts) {
+        PlanWords(l.row + 4 * uint64_t(pos)).v[0] = p / pc.k;
+        PlanWords(l.weight + 4 * uint64_t(pos)).v[0] =
+            plan_word(pc.record + 16 + 4 * uint64_t(pc.n_pairs), p);
+        PlanWords(l.pos + 4 * uint64_t(p)).v[0] = pos;
+    } else {
+        PlanWords(l.pos + 4 * uint64_t(p)).v[0] = NO_POS;
+    }
+}
+
+void main() {
+    const PlanAt l = plan_at(pc.plan, pc.n_experts, pc.n_pairs, pc.tile);
+    const uint t = gl_LocalInvocationID.x;
+    if (pc.mode == 2) {
+        uint count = 0;
+        if (t < pc.n_experts) {
+            const uint n_blocks = (pc.n_pairs + PLAN_BLOCK - 1) / PLAN_BLOCK;
+            for (uint b = 0; b < n_blocks; b++) {
+                PlanWords cell = PlanWords(l.blocks + 4 * (uint64_t(b) * pc.n_experts + t));
+                const uint c = cell.v[0];
+                cell.v[0] = count;
+                count += c;
+            }
+        }
+        write_items(l, count);
+        return;
+    }
+    const uint block = uint(ares_group());
+    const uint p = block * PLAN_BLOCK + t;
+    const uint e = p < pc.n_pairs ? plan_word(pc.record + 16, p) : NO_POS;
+    if (pc.mode == 3) {
+        uint pos = 0;
+        if (e < pc.n_experts) {
+            pos = plan_word(l.base, e) +
+                  plan_word(l.blocks + 4 * uint64_t(block) * pc.n_experts, e) + plan_word(l.pos, p);
+        }
+        place_pair(l, p, e, pos);
+        return;
+    }
+    const uint rank = block_rank(e);
+    if (pc.mode == 1) {
+        if (t < pc.n_experts) {
+            PlanWords(l.blocks + 4 * (uint64_t(block) * pc.n_experts + t)).v[0] = hist[t];
+        }
+        if (p < pc.n_pairs) {
+            PlanWords(l.pos + 4 * uint64_t(p)).v[0] = rank;
+        }
+        return;
+    }
+    const uint count = t < pc.n_experts ? hist[t] : 0;
+    write_items(l, count);
+    place_pair(l, p, e, e < pc.n_experts ? hist[e] + rank : 0);
+}

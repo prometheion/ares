@@ -127,7 +127,7 @@ fn silu(x: f64) -> f64 {
 
 /// The fused read's two pipelines are made at their first use, not when the kernels load: no
 /// step takes them on Vulkan, and the driver took 35.7 to 165 s to compile `q4_read_down` at a
-/// first start (#345). The kernels that load make seven pipelines, eight with the selection.
+/// first start (#345). The kernels that load make eight pipelines, nine with the selection.
 #[test]
 fn loading_the_kernels_does_not_make_the_fused_reads_pipelines() {
     let Some(gpus) = gpus() else { return };
@@ -136,7 +136,7 @@ fn loading_the_kernels_does_not_make_the_fused_reads_pipelines() {
         let _q4 = Q4Kernels::load(&gpu.device).unwrap();
         let (after, _) = gpu.device.pipelines_made();
         let made = after - before;
-        assert!((7..=8).contains(&made), "{}: {made} pipelines made", gpu.device.info().name);
+        assert!((8..=9).contains(&made), "{}: {made} pipelines made", gpu.device.info().name);
     }
 }
 
@@ -844,6 +844,78 @@ fn indexer_pools_scores_and_carries(gpus: &[Gpu], shape: IndexerShape) {
         want[..3 * id].copy_from_slice(&raw[6 * id..9 * id]);
         want[(b - 1) * id..][..2 * half].copy_from_slice(&rope[6 * 2 * half..7 * 2 * half]);
         assert_eq!(got, want, "the carried state after the commit");
+    }
+}
+
+/// The block scores of a prompt's rows, which the kernel for many rows takes eight at a time,
+/// against the same rows one at a time: rows of two sequences side by side in a group, rows
+/// within the dense limit among them, a group that is not full, both key formats, and up to
+/// several workgroups of blocks.
+#[test]
+fn the_scores_of_many_rows_are_those_of_each_row() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(19);
+    let shape = IndexerShape { n_head: 4, key_dim: 128, block: 4, top_k: 16, rope_dim: 64 };
+    let (rows, entries) = (21usize, 14u32);
+    // Eleven rows of the sequence whose table starts at entry 0, ten of the one at entry 9.
+    let attn: Vec<AttnRow> = (0..rows as u32)
+        .map(|r| {
+            let (table, pos) = if r < 11 { (0, 1100 + 3 * r) } else { (9, 60 + 40 * (r - 11)) };
+            AttnRow { table, pos, slot_base: 0, n_slots: 0 }
+        })
+        .collect();
+    let table: Vec<u32> = (0..entries).map(|e| (e * 5) % entries).collect();
+    let u = rng.floats(rows * 4 * 128, 1.0);
+    let keys = rng.floats(entries as usize * 32 * 128, 1.0);
+    let halves: Vec<u8> =
+        keys.iter().flat_map(|v| ares_quant::f32_to_f16(*v).to_le_bytes()).collect();
+    let max_blocks = 300u32;
+    for gpu in gpus {
+        let d = &gpu.device;
+        let (rows_b, u_b) = (upload(d, &AttnRow::to_bytes(&attn)), upload_f32(d, &u));
+        let table_b = upload(d, &table.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        for (format, pool) in
+            [(KeyFormat::F32, upload_f32(d, &keys)), (KeyFormat::F16, upload(d, &halves))]
+        {
+            let run = |row0: u32, n: u32| -> Vec<f32> {
+                let scores = upload_f32(d, &vec![-1.0; (n * max_blocks) as usize]);
+                // SAFETY: the buffers hold the rows, their queries, the table, the pool and the
+                // scores of `n` rows.
+                unsafe {
+                    gpu.q4
+                        .block_scores(
+                            &gpu.stream,
+                            shape,
+                            format,
+                            rows_b.ptr(),
+                            u_b.ptr(),
+                            table_b.ptr(),
+                            pool.ptr(),
+                            scores.ptr(),
+                            row0,
+                            n,
+                            max_blocks,
+                        )
+                        .unwrap();
+                }
+                gpu.stream.synchronize().unwrap();
+                read_f32(&scores, (n * max_blocks) as usize)
+            };
+            let together = run(0, rows as u32);
+            for (r, row) in attn.iter().enumerate() {
+                let alone: Vec<f64> = run(r as u32, 1).iter().map(|v| f64::from(*v)).collect();
+                let got = &together[r * max_blocks as usize..][..max_blocks as usize];
+                let scored = alone.iter().filter(|v| **v >= 0.0).count();
+                let n = row.pos + 1;
+                let want = if n > shape.dense_limit() { n / 4 } else { 0 };
+                assert_eq!(scored, want as usize, "row {r}");
+                assert_eq!(got.iter().filter(|v| **v >= 0.0).count(), scored, "row {r}");
+                if scored > 0 {
+                    let off = rel_max(&got[..scored], &alone[..scored]);
+                    assert!(off < 1e-6, "{format:?}: row {r} off by {off}");
+                }
+            }
+        }
     }
 }
 

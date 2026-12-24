@@ -8,9 +8,9 @@
 //! was the right state.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
-use ares_runtime::{RuntimeConfig, SsdConfig, SsdLog, SyntheticConfig, SyntheticModel};
+use ares_runtime::{RuntimeConfig, SsdConfig, SsdGate, SsdLog, SyntheticConfig, SyntheticModel};
 
 use super::*;
 
@@ -117,13 +117,14 @@ fn what_the_devices_gave_up_comes_back_from_ssd() {
 
     // The first text again: its pages are gone from the pool and come back,
     // from the drive (and from RAM, as far as its floor still holds them:
-    // that depends on how fast the writer was).
+    // that depends on how fast the writer was). Where RAM has them all, only
+    // the checkpoint comes from the drive.
     let again = e.ask(&one, 10);
     assert_eq!(again.run.text, a.run.text);
     assert_eq!(again.run.text, fresh(&one, 10));
     let s = e.snapshot();
     assert!(again.report.cached_tokens >= 256, "{:?}", again.report);
-    assert!(s.counters.ssd.pages_read > 0, "{s}");
+    assert!(s.counters.ssd.pages_read + s.counters.ssd.states_read > 0, "{s}");
     assert!(s.counters.ssd.pages_read < 18, "what the pool still held was not read: {s}");
     e.consistent();
     // Nothing is written twice: the full pages of both texts, and the tails
@@ -170,6 +171,71 @@ fn a_spent_write_budget_keeps_what_leaves_the_devices_in_ram_alone() {
     // computed, and the answer is the same.
     let again = e.ask(&one, 10);
     assert_eq!(again.run.text, a.run.text);
+    e.consistent();
+}
+
+#[test]
+fn a_drive_that_stands_still_holds_no_request_and_a_restart_finds_the_conversations() {
+    let dir = TempDir::new("still");
+    let model = model(1, |_| {});
+    // The writer stands still at its first record until the test lets it go (#482), and the
+    // engine never waits for it: every answer below comes while nothing reaches the drive.
+    let shut = Arc::new((Mutex::new(true), Condvar::new()));
+    /// Lets the writer go, also when the test fails: the engine's end waits for it.
+    struct Open(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for Open {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap() = false;
+            self.0.1.notify_all();
+        }
+    }
+    let gate = shut.clone();
+    let before_write = SsdGate(Arc::new(move || {
+        let (shut, changed) = &*gate;
+        drop(changed.wait_while(shut.lock().unwrap(), |shut| *shut).unwrap());
+    }));
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = told.clone();
+    let at = SsdConfig {
+        patience: Duration::ZERO,
+        before_write: Some(before_write),
+        log: Some(SsdLog(Arc::new(move |_, line| sink.lock().unwrap().push(line)))),
+        ..store(&dir.0)
+    };
+    // Four conversations of four turns each, in turn, in a pool and a RAM that hold neither all
+    // of their pages nor all of their checkpoints.
+    let e = engine(&model, config(40, 4, Some(at)));
+    let open = Open(shut);
+    let mut texts: Vec<String> = (0..4).map(|i| text_of(200 + i, 120)).collect();
+    for turn in 0..4 {
+        for (i, text) in texts.iter_mut().enumerate() {
+            let said = e.ask(text, 8).run.text;
+            assert_eq!(said, fresh(text, 8), "conversation {i}, turn {turn}");
+            *text += &said;
+            *text += &text_of(300 + 10 * turn + i as u64, 60);
+        }
+    }
+    let s = e.snapshot();
+    let ssd = s.counters.ssd;
+    assert_eq!((ssd.pages_written, ssd.states_written), (0, 0), "{s}");
+    assert_eq!(ssd.waited_ns, 0, "{s}");
+    assert!(ssd.states_behind > 0 && ssd.pages_behind > 0, "{s}");
+    assert!(ssd.pending <= 3 + s.counters.ram.pages, "no more than there are buffers: {s}");
+    let lines = told.lock().unwrap().clone();
+    assert_eq!(lines.iter().filter(|line| line.contains("does not keep up")).count(), 1);
+    e.consistent();
+    // The drive goes on, and the engine ends: what it kept is written then.
+    drop(open);
+    drop(e);
+
+    // Another engine finds the conversation used last whole, and what it finds of the others is
+    // the right state.
+    let e = engine(&model, config(256, 8, Some(store(&dir.0))));
+    let last = e.ask(&texts[3], 8);
+    assert!(last.report.cached_tokens >= 288, "{:?}", last.report);
+    for text in &texts {
+        assert_eq!(e.ask(text, 8).run.text, fresh(text, 8));
+    }
     e.consistent();
 }
 
@@ -378,10 +444,10 @@ fn damaged_and_missing_files_cost_only_time() {
     let model = model(1, |_| {});
     let (one, two) = (text_of(40, 500), text_of(41, 500));
     let e = engine(&model, config(256, 8, Some(store(&dir.0))));
-    let a = e.ask(&one, 10);
     let b = e.ask(&two, 10);
-    // The engine ends: the pages of the devices are written, the least
-    // recently used first, so the first text's come first.
+    let a = e.ask(&one, 10);
+    // The engine ends: the text of the newest request is written first, from
+    // its first page on.
     drop(e);
 
     // The store's directory; the day's bytes written lie beside it in a file.

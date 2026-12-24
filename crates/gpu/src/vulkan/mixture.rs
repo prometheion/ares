@@ -1,9 +1,8 @@
 //! The mixture pipeline's kernels on Vulkan: the experts, the stream mixer and the exchange of
 //! two devices, forwarded to `ares-vulkan`'s twins with the plain data converted. What
 //! `ares-vulkan` does not have is refused by name: the experts read in RAM and their price
-//! (#214), the many-row expert kernels ([`NoExpertRows`]) and the exchange of two devices on
-//! every layer (and a fused read's part of it), which needs a route into the peer's memory that
-//! a kernel writes and polls.
+//! (#214), and the exchange of two devices on every layer (and a fused read's part of it), which
+//! needs a route into the peer's memory that a kernel writes and polls.
 
 use ares_core::GgmlType;
 use ares_vulkan::Stream;
@@ -408,86 +407,156 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
     }
 }
 
-/// The many-row expert kernels on Vulkan: not built. [`crate::ExpertRowKernels::load`] refuses
-/// every device by name, so no value of this type exists; a Vulkan step runs the experts of a
-/// prompt on the decode kernels.
-#[derive(Clone, Debug)]
-pub enum NoExpertRows {}
-
 #[allow(clippy::too_many_arguments)]
-impl crate::ExpertRowKernels<Vulkan> for NoExpertRows {
-    fn load(device: &ares_vulkan::Device) -> Result<Self> {
-        Err(unsupported(device, "the many-row expert kernels are not built on Vulkan"))
+impl crate::ExpertRowKernels<Vulkan> for ares_vulkan::ExpertRowKernels {
+    fn load(_: &ares_vulkan::Device, kernels: &ares_vulkan::Kernels) -> Result<Self> {
+        Ok(ares_vulkan::ExpertRowKernels::load(kernels)?)
+    }
+
+    fn unsupported(device: &ares_vulkan::Device) -> Option<String> {
+        ares_vulkan::ExpertRowKernels::unsupported(device)
+    }
+
+    fn prepare(&self, shapes: &[ExpertShape]) -> Result<()> {
+        let shapes: Vec<_> = shapes.iter().map(vk_expert_shape).collect();
+        Ok(ares_vulkan::ExpertRowKernels::prepare(self, &shapes)?)
     }
 
     fn tile_for(shape: &ExpertShape, n_rows: u32) -> u32 {
-        ares_cuda::ExpertRowKernels::tile_for(shape, n_rows)
+        ares_vulkan::ExpertRowKernels::tile_for(&vk_expert_shape(shape), n_rows)
     }
 
     unsafe fn plan_rows(
         &self,
-        _: &Stream,
-        _: &ExpertShape,
-        _: u32,
-        _: u32,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: u32,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        tile: u32,
+        record: DevicePtr,
+        plan: DevicePtr,
+        token: u32,
     ) -> Result<()> {
-        match *self {}
+        let shape = vk_expert_shape(shape);
+        // SAFETY: the caller keeps the contract of `ares_cuda::ExpertRowKernels::plan_rows`,
+        // which the Vulkan twin shares (so below for each method of its name).
+        Ok(unsafe {
+            ares_vulkan::ExpertRowKernels::plan_rows(
+                self,
+                stream,
+                &shape,
+                n_rows,
+                tile,
+                vk(record),
+                vk(plan),
+                token,
+            )
+        }?)
     }
 
     unsafe fn rows_gate_up(
         &self,
-        _: &Stream,
-        _: &ExpertShape,
-        _: u32,
-        _: u32,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        tile: u32,
+        addresses: DevicePtr,
+        plan: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
     ) -> Result<()> {
-        match *self {}
+        let shape = vk_expert_shape(shape);
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::ExpertRowKernels::rows_gate_up(
+                self,
+                stream,
+                &shape,
+                n_rows,
+                tile,
+                vk(addresses),
+                vk(plan),
+                vk(act),
+                vk(hidden),
+            )
+        }?)
     }
 
     unsafe fn rows_down(
         &self,
-        _: &Stream,
-        _: &ExpertShape,
-        _: u32,
-        _: u32,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        tile: u32,
+        addresses: DevicePtr,
+        plan: DevicePtr,
+        act: DevicePtr,
+        hidden: DevicePtr,
+        sum: DevicePtr,
     ) -> Result<()> {
-        match *self {}
+        let shape = vk_expert_shape(shape);
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::ExpertRowKernels::rows_down(
+                self,
+                stream,
+                &shape,
+                n_rows,
+                tile,
+                vk(addresses),
+                vk(plan),
+                vk(act),
+                vk(hidden),
+                vk(sum),
+            )
+        }?)
     }
 
     unsafe fn rows_sum_add(
         &self,
-        _: &Stream,
-        _: &ExpertShape,
-        _: u32,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        factors: DevicePtr,
+        sum: DevicePtr,
+        x: DevicePtr,
     ) -> Result<()> {
-        match *self {}
+        let shape = vk_expert_shape(shape);
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::ExpertRowKernels::rows_sum_add(
+                self,
+                stream,
+                &shape,
+                n_rows,
+                vk(factors),
+                vk(sum),
+                vk(x),
+            )
+        }?)
     }
 
     unsafe fn rows_sum_fold(
         &self,
-        _: &Stream,
-        _: &ExpertShape,
-        _: u32,
-        _: DevicePtr,
-        _: DevicePtr,
-        _: DevicePtr,
+        stream: &Stream,
+        shape: &ExpertShape,
+        n_rows: u32,
+        factors: DevicePtr,
+        out: DevicePtr,
+        sum: DevicePtr,
     ) -> Result<()> {
-        match *self {}
+        let shape = vk_expert_shape(shape);
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_vulkan::ExpertRowKernels::rows_sum_fold(
+                self,
+                stream,
+                &shape,
+                n_rows,
+                vk(factors),
+                vk(out),
+                vk(sum),
+            )
+        }?)
     }
 }
 

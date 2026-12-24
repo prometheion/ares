@@ -2390,6 +2390,139 @@ Each of 128 dimensions takes the larger of its two products, so a run's bound li
 scores of its blocks, and above T: no run can be skipped, and a pre-pass would only add its reads
 (an eighth of the keys' bytes). Not built.
 
+## Experts streamed ahead of the router, and the RAM tier's collapse in agent turns (2026-12-22 and 23, branch `experts/stream-prompts`, #304, #248, #211)
+
+The branch began as two changes: a pass that reads a prompt layer by layer copied the experts VRAM
+lacks to the card one layer ahead, before their router had run (#304), and the RAM tier kept a copy
+of every expert, those VRAM holds too (#248). Its agent runs showed slower replies than main's, and
+their cause is on main as well: the RAM tier gave nearly all it held for a few MiB of the prompt
+cache's pages (#211). The fix of that stays. The stream is out again.
+
+All runs: release builds, `--context 131072`, `--drafters mtp`, greedy, thinking off, on the RTX
+4070 alone unless a table says otherwise. The host has 31 GiB. IQ3_XXS is Swift's GSQ-RCO file
+(11.28 GiB of experts, all of them in VRAM and RAM); Q8_0 is Swift's file, whose experts do not fit
+into both.
+
+**The cause.** Every 64 steps the tier is held to the RAM slots that spare a step more per byte than
+the prompt cache's pages do. The pages' worth is their hits times the time to compute a page again,
+over the bytes of pages the cache has in RAM. In a replay those are one or two pages of 1.7 MB. When
+a side request found its page there, a byte of the cache looked worth more than any slot of an
+expert, and the tier gave all above its floor at once, for a cache that held 0.1 to 0.3 GiB and
+wanted no more. After 64 steps without a hit it wanted all of it again and locked a piece before
+every step (about 35 ms each).
+
+`tools/agent-replay.py`, 50 turns, IQ3_XXS at `--ram 17G`, one run each under `gpu.sh shared` (load
+12 to 31, so times across the rows say little):
+
+| build (load) | pieces given at once | replies tok/s, by ten turns | experts from the drive | cache written |
+|---|---|---|---:|---:|
+| main | 22, 23, 1, 26 | 138, 130, 134, 103, 172 | 2183 | 0 |
+| main + #248 | 182 (11.0 GiB), 143, 151 | 75, 26, 36, 173, 243 | 9442 | 2.33 GiB |
+| main + the fix | none | 107, 125, 162, 146, 228 | 1173 | 0 |
+
+With #248 the tier was 11.8 GiB instead of 4.3 to 5.2, so there was more to give, and that is the
+branch's regression: 49 to 108 tok/s from the 11th turn on against main's 134 to 136 at
+`--ram 21G` (exclusive holds), with the stream and without it. The cache's writes were the tier
+taking its room back.
+
+**The fix, on a file that fits into VRAM and RAM.** The same replay, IQ3_XXS at `--ram 17G`, main
+against main with the fix in the order A B B A, one job under `gpu.sh shared` (load 17 to 19 at the
+start of every run):
+
+| build | wall s | prompts tok/s | first token s | replies tok/s | experts from the drive | pieces given |
+|---|---:|---:|---:|---:|---:|---:|
+| main | 156.4 | 569 | 2.6 | 74 | 23479 | 4 times |
+| fix | 102.0 | 874 | 1.7 | 146 | 1315 | never |
+| fix | 85.2 | 1018 | 1.5 | 170 | 1165 | never |
+| main | 163.2 | 527 | 2.8 | 88 | 13329 | 3 times |
+
+How far main falls varies from run to run: it gave 62, 62, 49 and 40 pieces in the first run here,
+and 22, 23, 1 and 26 in the run of the table before, which took 90.4 s (load 19, 131 tok/s, 2183
+experts from the drive), inside the fix's range. Other runs of the fix took 116 to 147 s at loads of
+24 to 34. So main loses between nothing and about half, by how far the tier falls; the fix gave no
+piece in 5 of 5 runs.
+
+Later the machine's division got the same order (the slots worth more, what the cache takes, the
+other slots), for a machine or a shared cap that leaves less than the limit. One more replay of that
+build at the same settings (`gpu.sh shared`, load 12): 78.6 s, prompts 1134 tok/s, replies 143
+tok/s, 41 experts from the drive, no piece given. The case it is for, a machine with less free
+memory than the limit, is covered by host tests only and was not measured on a model.
+
+**The owner's case: Q8_0 on the RTX 4070 alone.** `--ram 22G` left 3.16 GiB of the host's RAM
+available at the load, too near the 3 GiB it must keep, so the runs took 19G alone on the machine
+and 17G beside builds. `agent-replay.py` with 18 turns and a side request every 4 (so that the
+second one falls into the run), `agent-load.py` with 2 agents of 4 turns.
+
+Alone on the machine (`gpu.sh exclusive`, two holds, in the order of the rows):
+
+| run | build | turns/min | prompts tok/s | first token s | replies tok/s | read from the drive GiB | tier GiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| replay | main | 6.4 | 185 | 7.8 | 40.0 | 149 | 17.4-17.7 |
+| replay | fix | 7.2 | 202 | 7.2 | 39.0 | 144 | 17.4-17.7 |
+| replay | fix | 5.5 | 149 | 9.7 | 34.8 | 143 | 17.4-17.7 |
+| replay | main | 7.3 | 206 | 7.1 | 39.4 | 144 | 17.4-17.7 |
+| 2 agents | fix | 3.9 | 207 | 14.4 | 16.3 | 101 | 17.5-17.7 |
+| 2 agents | main | 4.5 | 237 | 12.6 | 17.6 | 102 | 17.5-17.7 |
+
+The two are the same here: no side request found its page in RAM (the drive had taken it before), so
+the tier kept its size on main too. The second run of each pair was the faster one, whichever build
+it was; in the fix's slow replay the drive gave a fifth of its rate for a minute.
+
+Beside other lanes' builds (`gpu.sh shared`, load 4 to 46, so the times across the rows say little),
+`--ram 17G`:
+
+| run | build | a page found in RAM after s | the tier after it GiB | experts from the drive | read from the drive GiB | wall s |
+|---|---|---|---|---:|---:|---:|
+| 30 turns, side request every 10 | main | 140, 294 | 15.5, then 1.8 from 424 s | 49896 | 350 | 501 |
+| 22 turns, every 4 | main | 52, 136, 239, 345, 480 | 1.8 from 89 s, 1.8 to 10.0 after | 93524 | 498 | 539 |
+| 18 turns, every 4 | main | 79, 167, 279, 338 | 1.8 from 144 s, 15.4 again at 338 s | 43458 | 304 | 367 |
+| 18 turns, every 4 | fix | 92, 176, 236 | 15.0 to 15.7 throughout | 22717 | 208 | 381 |
+
+Main gave 13.4 to 13.8 GiB at one step in every one of these runs. In two more main runs beside
+builds no page was found in RAM, and the tier kept its size. In the second of them a turn's
+prompt took 8 to 12 s before that and 19 to 33 s after it, and its replies fell from 11 to 43 tok/s
+to 3 to 12. An 18-turn run of the fix before the last row was stopped at turn 9, as the builds left
+less than 3 GiB of RAM; its tier held. With 2 agents the two builds did 3.15 (main, load 23 to 17)
+and 3.43 (fix, load 16 to 10) turns a minute; no page was found in RAM there.
+
+**The stream (#304), taken out.** Its case was agent turns on a file larger than VRAM and RAM. There
+it never ran: over 12 turns of Q8_0 at `--ram 17G` 0 of 21 passes streamed. A turn's new part is a
+few hundred to two thousand rows, too few to measure a layer's compute, and the 200 experts of
+3.2 MiB a layer lacks take the link 28 ms where such a pass computes a layer in 12 to 20. Those
+turns wait for the drive, about 11 GiB each. Cold prompts on IQ3_XXS took the same time with the
+stream and without it (`--ram 21G`, seconds, exclusive holds, loads 1.2 to 4.0):
+
+| card | build | 4K | 16K | 32K | 121K |
+|---|---|---:|---:|---:|---:|
+| RTX 4070 | stream | 2.11 | 7.78-7.87 | 14.38-14.59 | 53.23 |
+| | no stream | 2.16-2.20 | 7.89-8.05 | 14.49-14.68 | 53.25 |
+| | main | 2.02-2.16 | 7.69-7.75 | 14.36-14.42 | 52.43 |
+| RTX 3060 | stream | 4.00 | 14.60-15.31 | 31.03-31.18 | |
+| | no stream | 4.10-4.11 | 14.98-15.40 | 30.99-31.30 | |
+
+A layer of these passes computes for 45 to 443 ms, and what it lacks takes the link 1 to 70 ms. The
+16 tokens after such a prompt were 13 to 23 % slower on the RTX 4070 and ran at half to two thirds of
+their rate on the RTX 3060, because the stream's two halves (660 MiB) sent more experts out of VRAM.
+
+One result spoke for it: in the 50-turn replay on IQ3_XXS at `--ram 21G` the branch read an agent's
+new tokens at 1037 to 1471 a second with the stream (five runs) and at 716 to 1011 without it
+(three), main at 996 and 1022. All of these had the tier's collapse, the branch's larger than
+main's. The stream was not measured on that file with the tier fixed.
+
+**A RAM copy of every expert (#248), taken out.** The replay above at IQ3_XXS, `--ram 17G`, one job
+under `gpu.sh shared` in the order of the rows:
+
+| build (load) | wall s | replies tok/s | experts from the drive | tier GiB | cache written | least MemAvailable |
+|---|---:|---:|---:|---:|---:|---:|
+| fix + #248 (8) | 143.8 | 106 | 1085 | 11.8 | 2.2 GiB | 4.6 GiB |
+| fix (24) | 146.5 | 120 | 1216 | 4.2 | 0 | 9.5 GiB |
+| fix (34) | 138.3 | 106 | 1460 | 5.2 | 0 | 7.9 GiB |
+| fix + #248 (17), stopped at turn 45 | over 180 | 50 | 1139 | 11.8 | | |
+
+Turns gain nothing from the copies, and they take the prompt cache's room. On a file larger than
+RAM they have no room at all. Only cold prompts of 121K tokens read less: none of their experts came
+from the drive, where main read 1634 to 2377, in 52.8 to 53.2 s against 53.1 to 60.1.
+
 ## The routed experts' sums in fixed point, and the plan from start to start (2026-12-22, branch `fix/determinism`, #363)
 
 The 35B's greedy reply to the same prompt changed from request to request within one start

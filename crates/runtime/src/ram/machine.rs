@@ -7,7 +7,8 @@
 //! machine has available ([`MemorySource`]), decides by a [`Rule`] how much
 //! the elastic users of page-locked memory may hold together, and divides that
 //! among them by rank: the tiers of experts first, the prompt caches with what
-//! is left.
+//! is left. Where a tier's slots are weighed against its cache's pages (#211),
+//! the slots worth less come after what the cache holds and takes next.
 //!
 //! The rule is described with its numbers ([`Rule`]).
 //!
@@ -21,9 +22,9 @@ use std::time::{Duration, Instant};
 
 use ares_core::units::{GIB, MIB};
 
-use super::Shared;
 use super::cgroup::Cgroup;
-use crate::expert_store::Claim;
+use super::{Shared, Want};
+use crate::expert_store::{Claim, worth_past};
 
 /// What the machine has available for programs to take without swapping.
 pub trait MemorySource: Send + Sync {
@@ -566,8 +567,13 @@ impl Machine {
             });
             let (experts, caches) = divide_engines(
                 state.target,
-                &wants.iter().map(|w| w.claim.clone()).collect::<Vec<_>>(),
-                &wants.iter().map(|w| w.cache_want).collect::<Vec<_>>(),
+                &(wants.iter())
+                    .map(|w| Ask {
+                        tier: w.claim.clone(),
+                        tier_first: w.experts_want.first,
+                        cache: w.cache_want,
+                    })
+                    .collect::<Vec<_>>(),
                 capped,
             );
             // How long a release takes is what the headroom is sized by:
@@ -580,7 +586,10 @@ impl Machine {
                     + wants[i].cache_held.saturating_sub(caches[i]);
                 owed += over;
                 let holds = wants[i].experts_held + wants[i].cache_held;
-                if let Some(took) = member.allow(experts[i], caches[i], now, holds, over) {
+                // Room that goes from the one to the other is no release: its time would run
+                // until the machine next asks for memory, and the headroom grow to its most.
+                let less = holds.saturating_sub(experts[i] + caches[i]);
+                if let Some(took) = member.allow(experts[i], caches[i], now, holds, less) {
                     state.follow.released(took);
                 }
                 if let Some(seat) = &wants[i].seat {
@@ -588,7 +597,7 @@ impl Machine {
                         seat.clone(),
                         crate::expert_store::Held {
                             held: wants[i].experts_held,
-                            most: wants[i].experts_want,
+                            most: wants[i].experts_want.most,
                             allowed: experts[i],
                             floor: wants[i].claim.floor,
                         },
@@ -610,27 +619,34 @@ impl Machine {
     }
 }
 
-/// Divides `target` among the elastic users of the engines: the tiers of experts first, as the
-/// pool of expert tiers divides (`claims`: their hot sets first, the rest by the heat of their
-/// models, evenly where no model has heat), the prompt caches with the rest (`cache_wants`).
-/// Under a cap (`capped`: the most the engines it marks may hold together, and the marks), the
-/// engines that share it get no more than that together: what they were given is divided among
-/// them again within it, and what they lose goes to the engines with limits of their own.
+/// What one engine's elastic users ask of the machine, for [`divide_engines`].
+#[derive(Clone)]
+struct Ask {
+    /// The tier of experts: all it can use, and of that the bytes that rank above the prompt
+    /// cache.
+    tier: Claim,
+    tier_first: u64,
+    cache: Want,
+}
+
+/// Divides `target` among the elastic users of the engines, by rank: the tiers of experts up to
+/// what is worth more than the prompt caches' pages, the caches up to what they hold and take
+/// next, the tiers up to all they can use, the caches with the rest. A tier whose slots are not
+/// weighed against its cache comes first with all of it. The tiers are divided as the pool of
+/// expert tiers divides (their hot sets first, the rest by the heat of their models, evenly where
+/// no model has heat). Under a cap (`capped`: the most the engines it marks may hold together,
+/// and the marks), the engines that share it get no more than that together: what they were given
+/// is divided among them again within it, and what they lose goes to the engines with limits of
+/// their own.
 fn divide_engines(
     target: u64,
-    claims: &[Claim],
-    cache_wants: &[u64],
+    asks: &[Ask],
     capped: Option<(u64, &[bool])>,
 ) -> (Vec<u64>, Vec<u64>) {
-    let plain = |target: u64, claims: &[Claim], cache_wants: &[u64]| {
-        let experts = crate::expert_store::divide(target, claims);
-        let rest = target.saturating_sub(experts.iter().sum());
-        (experts, share(rest, cache_wants))
-    };
-    let (mut experts, mut caches) = plain(target, claims, cache_wants);
+    let (mut experts, mut caches) = by_rank(target, asks);
     let Some((most, marks)) = capped else { return (experts, caches) };
     let group = |inside: bool| -> Vec<usize> {
-        (0..claims.len()).filter(|i| marks.get(*i).copied().unwrap_or(false) == inside).collect()
+        (0..asks.len()).filter(|i| marks.get(*i).copied().unwrap_or(false) == inside).collect()
     };
     let (inside, outside) = (group(true), group(false));
     let given = |list: &[usize], experts: &[u64], caches: &[u64]| -> u64 {
@@ -642,14 +658,40 @@ fn divide_engines(
     }
     let outside_given = given(&outside, &experts, &caches) + (held - most);
     for (list, budget) in [(&inside, most), (&outside, outside_given)] {
-        let (e, c) = plain(
-            budget,
-            &list.iter().map(|i| claims[*i].clone()).collect::<Vec<_>>(),
-            &list.iter().map(|i| cache_wants[*i]).collect::<Vec<_>>(),
-        );
+        let (e, c) = by_rank(budget, &list.iter().map(|i| asks[*i].clone()).collect::<Vec<_>>());
         for ((i, e), c) in list.iter().zip(e).zip(c) {
             (experts[*i], caches[*i]) = (e, c);
         }
+    }
+    (experts, caches)
+}
+
+/// The division of [`divide_engines`] without a cap.
+fn by_rank(target: u64, asks: &[Ask]) -> (Vec<u64>, Vec<u64>) {
+    let mut left = target;
+    let first: Vec<Claim> =
+        asks.iter().map(|a| Claim { want: a.tier_first, ..a.tier.clone() }).collect();
+    let mut experts = crate::expert_store::divide(left, &first);
+    left = left.saturating_sub(experts.iter().sum());
+    let mut caches = share(left, &asks.iter().map(|a| a.cache.first).collect::<Vec<_>>());
+    left -= caches.iter().sum::<u64>();
+    // What each tier can use past what it was given.
+    let rest: Vec<Claim> = (asks.iter().zip(&experts))
+        .map(|(a, given)| Claim {
+            want: a.tier.want.saturating_sub(*given),
+            floor: a.tier.floor.saturating_sub(*given),
+            heat: a.tier.heat,
+            worth: a.tier.worth.as_ref().map(|worth| worth_past(worth, *given)),
+        })
+        .collect();
+    for (given, more) in experts.iter_mut().zip(crate::expert_store::divide(left, &rest)) {
+        *given += more;
+        left -= more;
+    }
+    let rest: Vec<u64> =
+        asks.iter().zip(&caches).map(|(a, given)| a.cache.most.saturating_sub(*given)).collect();
+    for (given, more) in caches.iter_mut().zip(share(left, &rest)) {
+        *given += more;
     }
     (experts, caches)
 }
@@ -673,6 +715,33 @@ mod tests {
             forget: Duration::from_secs(600),
             most: 64 * GIB,
         }
+    }
+
+    /// The order of the division: the slots worth more, what the caches take, the other slots,
+    /// the rest of the caches. A tier that is not weighed comes before every cache.
+    #[test]
+    fn the_target_goes_to_the_slots_worth_more_then_the_caches_then_the_other_slots() {
+        let ask = |most: u64, tier_first, cache_most, cache_first| Ask {
+            tier: Claim { want: most, ..Claim::default() },
+            tier_first,
+            cache: Want { most: cache_most, first: cache_first },
+        };
+        let alone = |target| {
+            let (experts, caches) = divide_engines(target, &[ask(100, 40, 80, 30)], None);
+            (experts[0], caches[0])
+        };
+        assert_eq!(alone(30), (30, 0));
+        assert_eq!(alone(60), (40, 20));
+        assert_eq!(alone(90), (60, 30));
+        assert_eq!(alone(150), (100, 50));
+        assert_eq!(alone(500), (100, 80));
+        // Beside a tier that is not weighed.
+        let two = [ask(100, 40, 80, 30), ask(50, 50, 20, 20)];
+        assert_eq!(divide_engines(90, &two, None), (vec![40, 50], vec![0, 0]));
+        assert_eq!(divide_engines(150, &two, None), (vec![50, 50], vec![30, 20]));
+        // Under a cap for the first alone: what it loses goes to the other.
+        let capped = Some((60, [true, false].as_slice()));
+        assert_eq!(divide_engines(130, &two, capped), (vec![40, 50], vec![20, 20]));
     }
 
     #[test]

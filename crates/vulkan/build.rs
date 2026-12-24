@@ -117,6 +117,13 @@ const TILE_TYPES: [&str; 28] = [
     "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m",
 ];
 
+/// The many-row expert kernels (`shaders/expert_rows_head.glsl`): per weight type of
+/// [`TILE_TYPES`], the roles with their `ER_DOWN`, and the families with their letter in the
+/// kernels' names, their `ER_COOP` and the pairs a workgroup takes (`ER_NT`). `src/expert_rows.rs`
+/// names them the same way.
+const ROWS_ROLES: [(&str, u32); 2] = [("gate_up", 0), ("down", 1)];
+const ROWS_FAMILIES: [(&str, u32, &[u32]); 2] = [("m", 1, &[16, 32, 64]), ("t", 0, &[32, 64])];
+
 /// The attention kernel over items (`shaders/attn_item.glsl`): a template compiled per head
 /// size and per capacity in vectors (the formats of K and V are specialization constants of
 /// the pipeline). `src/attention.rs` names them the same way.
@@ -418,6 +425,39 @@ fn main() {
                 defines: vec![format!("-DARES_ACC32={acc32}")],
             });
             listing.push((name.clone(), 0, vec![name]));
+        }
+    }
+    // The many-row expert kernels: a source per type of the same decoders, compiled per role,
+    // family and number of pairs.
+    for ty in TILE_TYPES {
+        let source = generated.join(format!("expert_rows_{ty}.comp"));
+        fs::write(
+            &source,
+            format!(
+                "#version 450\n#include \"expert_rows_head.glsl\"\n#include \"mmd_{ty}.glsl\"\n\
+                 #include \"expert_rows_core.glsl\"\n"
+            ),
+        )
+        .expect("write a generated shader");
+        for (role, down) in ROWS_ROLES {
+            for (family, coop, pairs) in ROWS_FAMILIES {
+                for n in pairs {
+                    let name = format!("expert_rows_{role}_{family}{n}_{ty}");
+                    jobs.push(Job {
+                        source: source.clone(),
+                        target: out.join(format!("{name}.spv")),
+                        rows: 0,
+                        batch: 0,
+                        unroll: 0,
+                        defines: vec![
+                            format!("-DER_DOWN={down}"),
+                            format!("-DER_COOP={coop}"),
+                            format!("-DER_NT={n}"),
+                        ],
+                    });
+                    listing.push((name.clone(), 0, vec![name]));
+                }
+            }
         }
     }
     // The exact weight kernels: a source per type, compiled for each number of rows as the

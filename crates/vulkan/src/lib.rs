@@ -104,6 +104,7 @@ mod dflash;
 #[cfg(test)]
 mod division;
 mod error;
+mod expert_rows;
 mod experts;
 mod fault;
 mod gate;
@@ -142,6 +143,7 @@ pub use dflash::{
     DflashSelect, DflashSeq, DflashTreeNode, Ring, Selector,
 };
 pub use error::{Error, HeapState, Result};
+pub use expert_rows::{ExpertRowKernels, ROWS_TILES, RowsItem, RowsPlan, RowsPlanLayout};
 pub use experts::{
     EXPERT_DEFAULT_POLLS, EXPERT_MAX_EXPERTS, EXPERT_MAX_K, EXPERT_MAX_POLLS, ExpertChoice,
     ExpertKernels, ExpertSample, ExpertShape, HostShare, NearEntry, PredictedList, Prune,

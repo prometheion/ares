@@ -48,7 +48,7 @@ static MM_Q4_K: &[u8] = spv!("mm_q4_K");
 /// The types with an f16 prefill kernel for the file's layout (`mm_{f,h}_<name>.comp`), the
 /// shader name, and the alignment in bytes the decoder needs of the matrix (its widest
 /// load). The decoder of a type is `shaders/mmd_<name>.glsl`; adding a type is writing one.
-const GENERIC: [(GgmlType, &str, u64); 28] = [
+pub(crate) const GENERIC: [(GgmlType, &str, u64); 28] = [
     (GgmlType::Q4_K, "q4_K", 16),
     (GgmlType::Q5_K, "q5_K", 16),
     (GgmlType::Q6_K, "q6_K", 2),

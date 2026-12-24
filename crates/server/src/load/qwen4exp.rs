@@ -241,16 +241,20 @@ impl Pipeline for MixtureLoad<'_> {
         // scratch is VRAM the expert slots lend for the pass and give back after it,
         // where a scratch kept for good takes slots from every step that decodes
         // (#409).
-        let wide = <D::Gpu as MixtureGpu>::EXPERT_ROWS;
-        for (rows, option) in [(options.ubatch, "--ubatch-size"), (options.batch, "--batch-size")] {
-            if let Some(rows) = rows.filter(|rows| !wide && *rows > MAX_ROWS) {
-                return Err(refuse(format!(
-                    "{option} {rows}: a mixture's steps on {} take {MAX_ROWS} rows at most (its \
-                     many-row expert kernels are not built there)",
-                    <D::Gpu as ares_gpu::Gpu>::NAME
-                )));
+        let no_wide = <D::Gpu as MixtureGpu>::no_expert_rows(&devices);
+        if let Some(why) = &no_wide {
+            for (rows, option) in
+                [(options.ubatch, "--ubatch-size"), (options.batch, "--batch-size")]
+            {
+                if let Some(rows) = rows.filter(|rows| *rows > MAX_ROWS) {
+                    return Err(refuse(format!(
+                        "{option} {rows}: a mixture's steps take {MAX_ROWS} rows at most here: a \
+                         device cannot run the many-row expert kernels: {why}"
+                    )));
+                }
             }
         }
+        let wide = no_wide.is_none();
         let default_rows = match wide {
             false => MAX_ROWS,
             true => step_rows::<D::Gpu>(
@@ -1007,7 +1011,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
     /// wider than the own rows; 0 otherwise.
     fn planned_pass_rows(&self, probe: &ModelOptions) -> u32 {
         let rows = self.options.batch.unwrap_or(DEFAULT_PASS).max(self.own_rows);
-        if B::EXPERT_ROWS
+        if B::no_expert_rows(self.devices).is_none()
             && rows > self.own_rows
             && reads_layer_by_layer(&probe.part, self.asked.dflash.is_some())
         {
@@ -1686,11 +1690,10 @@ impl<B: MixtureGpu> Planning<'_, B> {
         log_trial(&placement, self.held);
         let spread = pinned(spread, &placement);
         let own = self.session(longest, pages, near, spread.clone(), own_rows, planned_pass_rows);
-        if !B::EXPERT_ROWS {
+        if let Some(why) = B::no_expert_rows(self.devices) {
             tracing::info!(
-                "steps of up to {own_rows} rows: the many-row expert kernels are not built on \
-                 {}, so a prompt goes through the decode kernels {own_rows} rows a step",
-                B::NAME
+                "steps of up to {own_rows} rows: a device cannot run the many-row expert kernels \
+                 ({why}), so a prompt goes through the decode kernels {own_rows} rows a step"
             );
             return Ok((spread, own_rows, 0));
         }
