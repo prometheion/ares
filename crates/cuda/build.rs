@@ -47,6 +47,9 @@
 //! - `ROCM_PATH`: ROCm's directory, for its headers and device libraries (default `/opt/rocm`).
 //! - `ARES_HIP_ARCHS`: comma-separated targets, for example `gfx1201` (default: `HIP_DEFAULT`);
 //!   `none` builds none although the compiler is there.
+//! - `ARES_HIP_PLAIN`: `1` builds the products of the weight kernels from dot products on every
+//!   AMD card instead of its matrix cores (`kernels/hip/products.cuh`): a test build, slow, to
+//!   hold the two against each other. Unset or `0`: the matrix cores where a card has them.
 //!
 //! Without the toolkit (no `nvcc` found, and neither `NVCC` nor `ARES_CUDA_ARCHS` set) the
 //! crate builds without kernels, for a machine whose GPUs all run through the Vulkan backend:
@@ -118,7 +121,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=ARES_CUDA_ARCHS");
     println!("cargo:rerun-if-env-changed=ARES_CUDA_TURING_PATHS");
-    for var in ["HIPCXX", "ROCM_PATH", "ARES_HIP_ARCHS"] {
+    for var in ["HIPCXX", "ROCM_PATH", "ARES_HIP_ARCHS", "ARES_HIP_PLAIN"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
     println!("cargo:rustc-check-cfg=cfg(ares_turing_paths)");
@@ -267,6 +270,13 @@ fn compile_hip(compiler: &Path, rocm: &Path, archs: &[&str], out_dir: &Path) {
         .map(|at| rocm.join(at))
         .into_iter()
         .find(|path| path.is_dir());
+    let plain = asked("ARES_HIP_PLAIN");
+    if plain {
+        println!(
+            "cargo:warning=ARES_HIP_PLAIN=1: AMD's weight kernels are built without the matrix \
+             cores, a test build"
+        );
+    }
     let mut running = VecDeque::new();
     for module in MODULES {
         if running.len() == jobs {
@@ -279,6 +289,9 @@ fn compile_hip(compiler: &Path, rocm: &Path, archs: &[&str], out_dir: &Path) {
         // The device libraries of a ROCm and a clang of different ages differ in the list of
         // address spaces; and nvcc's `#pragma unroll` may ask for what clang's cannot do.
         cmd.args(["-Wno-linker-warnings", "-Wno-pass-failed"]);
+        if plain {
+            cmd.arg("-DARES_HIP_PLAIN=1");
+        }
         cmd.arg(format!("--rocm-path={}", rocm.display()));
         if let Some(libraries) = &libraries {
             cmd.arg(format!("--rocm-device-lib-path={}", libraries.display()));
@@ -297,10 +310,15 @@ fn compile_hip(compiler: &Path, rocm: &Path, archs: &[&str], out_dir: &Path) {
 /// Whether `ARES_CUDA_TURING_PATHS` asks for the Turing paths on every class: `1`, or unset
 /// or `0` for each class's own.
 fn turing_paths() -> bool {
-    match env::var("ARES_CUDA_TURING_PATHS").ok().as_deref() {
+    asked("ARES_CUDA_TURING_PATHS")
+}
+
+/// Whether the switch `var` is `1`; unset and `0` are no.
+fn asked(var: &str) -> bool {
+    match env::var(var).ok().as_deref() {
         None | Some("0") => false,
         Some("1") => true,
-        Some(other) => panic!("ARES_CUDA_TURING_PATHS: '{other}' is not 0 or 1"),
+        Some(other) => panic!("{var}: '{other}' is not 0 or 1"),
     }
 }
 
