@@ -87,7 +87,7 @@ fn cpu_split(
 ) -> Vec<bool> {
     match serve {
         Serve::Cpu => vec![true; misses.len()],
-        Serve::Measured => model.split(types, device, misses, queued),
+        Serve::Measured => model.split_row(types, device, misses, queued),
         Serve::Stream => vec![false; misses.len()],
     }
 }
@@ -172,14 +172,18 @@ impl<D: SlotDevice> ExpertStore<D> {
             let device = self.layers[layer].device;
             let h = self.hybrid.as_ref().expect("a CPU half");
             let queued = h.queued_uploads[device] + link.len();
-            take = cpu_split(
-                h.serve,
-                &h.model,
-                (shape.gate_ty, shape.down_ty),
-                device,
-                &misses,
-                queued,
-            );
+            let types = (shape.gate_ty, shape.down_ty);
+            take = cpu_split(h.serve, &h.model, types, device, &misses, queued);
+            let cpu_count = take.iter().filter(|on_cpu| **on_cpu).count();
+            let link_count = take.len() - cpu_count;
+            let predicted_cpu = h.model.row_job_time(types, cpu_count).unwrap_or(0.0) * 1e3;
+            let predicted_link =
+                h.model.link_time(device, queued + link_count).unwrap_or(0.0) * 1e3;
+            self.stats.split_layers += 1;
+            self.stats.split_cpu_experts += cpu_count as u64;
+            self.stats.split_link_experts += link_count as u64;
+            self.stats.split_pred_cpu_ms += predicted_cpu;
+            self.stats.split_pred_link_ms += predicted_link;
         }
         let cpu_experts: Vec<u32> = candidates
             .iter()
@@ -333,15 +337,18 @@ impl<D: SlotDevice> ExpertStore<D> {
             let ms = ended.saturating_duration_since(cpu.since).as_secs_f32() * 1e3;
             self.stats.cpu_done_ms.push(ms);
         }
+        let mut measured_ms = 0.0f64;
         for (job, _) in &cpu.jobs {
-            if let Some(time) = job.elapsed()
-                && let Some(h) = self.hybrid.as_mut()
-            {
-                h.model.record_job(types, job.pairs(), time);
+            if let Some(time) = job.elapsed() {
+                measured_ms += time.as_secs_f64() * 1e3;
+                if let Some(h) = self.hybrid.as_mut() {
+                    h.model.record_decode_job(types, job.pairs(), time);
+                }
             }
             self.stats.cpu_jobs += 1;
             self.stats.cpu_busy_ms += job.busy().as_secs_f64() * 1e3;
         }
+        self.stats.split_cpu_ms += measured_ms;
         self.stats.cpu_ms.push(cpu.since.elapsed().as_secs_f32() * 1e3);
         Ok(())
     }

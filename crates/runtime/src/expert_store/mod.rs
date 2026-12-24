@@ -538,6 +538,16 @@ pub struct StoreStats {
     pub disk_miss_ms: Vec<f32>,
     /// And for those that were in RAM: the time of an upload.
     pub ram_miss_ms: Vec<f32>,
+    /// Decode-row splits of RAM misses between CPU and link: layers with
+    /// candidates, experts the model gave to each side, the milliseconds it
+    /// predicted for their CPU job and for the link's uploads (with those
+    /// already queued), and the measured time of the CPU jobs' last task.
+    pub split_layers: u64,
+    pub split_cpu_experts: u64,
+    pub split_link_experts: u64,
+    pub split_pred_cpu_ms: f64,
+    pub split_pred_link_ms: f64,
+    pub split_cpu_ms: f64,
     /// Experts the CPU computed, the (expert, row) pairs that was, and the
     /// jobs it was done in.
     pub cpu_experts: u64,
