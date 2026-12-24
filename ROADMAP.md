@@ -19,7 +19,6 @@ The first release brings more testers. Before it come the bugs a user meets, the
 
 - **Bugs:**
   - #491: a turn that parts at the end of a long prompt sometimes reads all of it again (in work);
-  - #500: some loads of the 27B draft poorly for as long as the server runs (in work);
   - #501 with #483: the prompt cache keeps every agent's conversation where that spares more than the experts it displaces, not only the last one;
   - #496: Muse Glimmer keeps the whole context for its sliding-window layers with K and V in q7 to q4; the format must change nothing but the format (in work).
 - **SSD streaming:** the 35B at Q8 and Flash-Next at Q4 on 32 GB of RAM and 12 GB of VRAM, at Strata's speed with much less RAM:
@@ -30,7 +29,6 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - #423 and #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt).
 - **Vulkan** (#42, with the AMD testers):
   - several cards and `--vram` (in work).
-- **Drafters by default:** #492: without `--drafters` Ares looks for a model's MTP block and DFlash drafter and uses the one that measures faster, or both (in work).
 - **Measurements for the README** (#314): the same setups for every engine, the 27B against llama.cpp and the 35B against Strata, with `tools/agent-load.py` (the 35B at Q8 and Flash-Next on one RTX 4070 with 512K context, 4 at once and about 22 GB of RAM; the 27B on two cards; the 35B and Flash-Next at once; on an RTX 4080 with about 40 GB of RAM the same plus the 27B), prompt and decode of one request, the throughput of four agents at once, and memory.
 - **The release** (#314): the workflow is built and a dry run passed (#478). It is started by hand from main once the points above are done, and brings tags, a version in `ares --version`, a minimal changelog by section (breaking changes, features, performance, bug fixes), and one server binary for Linux x86_64 that runs on CUDA (13 or newer; Turing to Blackwell) where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL.
 
