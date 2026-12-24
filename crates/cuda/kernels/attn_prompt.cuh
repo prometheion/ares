@@ -933,6 +933,14 @@ static __device__ void attn_prompt_body(
     }
 }
 
+#if ARES_HIP
+#include "hip/attn_prompt_tiles.cuh"
+// AMD's matrix cores take the scores in f16 whatever K is (I8 says nothing there).
+#define ATTN_PROMPT_BODY(D, I8, SLIDING) attn_prompt_tiles<D, SLIDING>
+#else
+#define ATTN_PROMPT_BODY(D, I8, SLIDING) attn_prompt_body<D, I8, SLIDING>
+#endif
+
 #define ARES_ATTN_PROMPT(NAME, D, I8, SLIDING)                                                       \
     extern "C" __global__ void __launch_bounds__(32 * prompt_warps<D>(), 1) NAME(                          \
         const AttnItem* items, const uint32_t* ranges, const AttnRow* rows, const uint32_t* row_ids, \
@@ -945,7 +953,7 @@ static __device__ void attn_prompt_body(
         (void)rawcap;                                                                                 \
         (void)far_map;                                                                                \
         (void)far_blocks;                                                                             \
-        attn_prompt_body<D, I8, SLIDING>(                                                              \
+        ATTN_PROMPT_BODY(D, I8, SLIDING)(                                                              \
             items, ranges, rows, row_ids, tables, exact_pool, conv_pool, far_pool, q, gate, out,      \
             st_acc, st_lse, cfg, scale_log2);                                                         \
     }

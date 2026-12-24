@@ -31,6 +31,10 @@
 #define ITEM_SLIDING 16u
 #define CELL_NONE 0xffffffffu
 
+#if ARES_HIP
+#include "hip/attn_tiles.cuh"
+#endif
+
 struct AttnItem {
     uint32_t table;       // first entry of the sequence's table
     uint32_t row0;        // index in row_ids of the item's first row
@@ -66,7 +70,7 @@ struct AttnShape {
 // 16-row operand (K, V^T), the vectors the columns, in tiles of 8, NVW per warp. MT is then the
 // number of warps that share the vectors. With NVW = 0 the vectors are the rows, MT tiles of 16.
 template <int D, int MT, int CG, int CHUNK, int XW, int NVW>
-static __device__ void attn_body(
+static __device__ ARES_HIP_INLINE void attn_body(
     const AttnItem* items, const uint32_t* ranges, const AttnRow* rows, const uint32_t* row_ids,
     const uint32_t* tables, const uint8_t* exact_pool, const uint8_t* conv_pool,
     const uint8_t* far_pool, const int* far_map, const uint8_t* far_blocks, const float* q,
@@ -87,7 +91,7 @@ static __device__ void attn_body(
 
     const AttnItem it = items[blockIdx.x];
     const AttnGeo g = attn_geo(cfg);
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int tid = threadIdx.x, warp = ARES_WARP_UNIFORM(tid >> 5), lane = tid & 31;
     const bool mma_warp = warp < W;
     const int mt = warp % MT, cg = warp / MT;
     const int gq = lane >> 2, tq = lane & 3;
@@ -198,10 +202,27 @@ static __device__ void attn_body(
     // The loads are issued by the helper warps: issuing blocks while the memory system is
     // busy, which is the time the mma warps want for the previous chunk. `by_all` is the
     // prologue, before there is a previous chunk.
-    auto issue = [&](int c, bool by_all) {
+    auto issue = [&](int c, bool by_all) ARES_HIP_INLINE {
         const uint32_t* m = meta + (c % 3) * CHUNK * 3;
         const int iw = by_all ? warp : warp - W;
         const int iwn = by_all ? WT : XW;
+#if ARES_HIP
+        // Without cp.async a load holds a register until it is stored: a warp has the rows of 4
+        // cells in flight at once (attn_tiles.cuh).
+        const auto place = [&](const uint32_t* cell, const uint8_t** kp, const uint8_t** vp) ARES_HIP_INLINE {
+            if (conv) {
+                attn_rows_of(g, conv_pool, far_pool, far_map, far_blocks, cell, (int)it.kv_head, kp, vp);
+                return;
+            }
+#pragma unroll
+            for (int u = 0; u < ATTN_ROWS_IN_FLIGHT; ++u) {
+                kp[u] = row_src(cell[2 * u + 1], cell[2 * u], 0);
+                vp[u] = row_src(cell[2 * u + 1], cell[2 * u], 1);
+            }
+        };
+        attn_copy_rows(m, nc, iw, iwn, rbk, rbv, raw + (size_t)((c & 1) * 2) * rawcap,
+                       raw + (size_t)((c & 1) * 2 + 1) * rawcap, place);
+#else
         for (int side = 0; side < 2; ++side) {
             const int rb = side == 0 ? rbk : rbv;
             const int piece = (rb % 16 == 0) ? 16 : 8;
@@ -218,9 +239,32 @@ static __device__ void attn_body(
             }
         }
         cp_async_commit();
+#endif
     };
 
     // ---- state of the warp: running max (base 2), sum, accumulator
+#if ARES_HIP
+    // In the order of AMD's matrix cores (hip/tiles.cuh) a lane is one vector: both products have
+    // the vectors as columns, S^T = K Q^T and O^T = V^T P^T, whatever NVW says. The scores of a
+    // vector are in its two lanes, the weights are the second product's operand as they lie, and
+    // nothing moves between lanes but the maximum.
+    static_assert(QROWS == 16 * MT, "16 vectors per warp");
+    const int half = lane >> 4, vec = mt * 16 + (lane & 15);
+    const uint32_t vec_max = vec_lim[vec];
+    AresTileC ot[D / 16];
+#pragma unroll
+    for (int dt = 0; dt < D / 16; ++dt) ot[dt] = ares_tile_zero();
+    float mv = -INFINITY, lv = 0.0f;
+    // the weights of the lane's cells in the entry `v_open`, whose V mean is still to be added
+    float wv = 0.0f;
+    uint32_t v_open = CELL_NONE;
+    auto v_mean_flush = [&]() ARES_HIP_INLINE {
+        if (v_open == CELL_NONE) return;
+        attn_add_mean<D>(ot, wv + __shfl_xor_sync(0xffffffffu, wv, 16),
+                         conv_entry(conv_pool, far_pool, v_open, g.entry_c) + head_c + g.v_mean_off);
+        wv = 0.0f;
+    };
+#else
     float o[D / 8][4];
 #pragma unroll
     for (int i = 0; i < D / 8; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
@@ -236,6 +280,7 @@ static __device__ void attn_body(
 #pragma unroll
         for (int j = 0; j < NV1; ++j) mc[j][0] = mc[j][1] = -INFINITY, lc[j][0] = lc[j][1] = 0.0f;
     }
+#endif
     uint32_t cached_ent = 0xffffffffu;
 
     issue(0, true);
@@ -246,11 +291,18 @@ static __device__ void attn_body(
 
         const uint32_t* m = meta + (c % 3) * CHUNK * 3;
         const uint32_t* el = elist + (c % 3) * (ME + 1);
-        const int nent = (int)el[ME];
+        const int nent = ARES_WARP_UNIFORM((int)el[ME]);
 
         // decode the chunk to f16 tiles
+#if ARES_HIP
+        attn_decode_any<D, NT, CHUNK, false>(kf, raw + (size_t)((c & 1) * 2) * rawcap, rbk, m, nc, Kt, QS,
+                                             ares_tile_anew(tid));
+        attn_decode_any<D, NT, CHUNK, true>(vf, raw + (size_t)((c & 1) * 2 + 1) * rawcap, rbv, m, nc, Vt, 0,
+                                            ares_tile_anew(tid));
+#else
         decode_side_any<D, NT, CHUNK>(kf, raw + (size_t)((c & 1) * 2) * rawcap, rbk, m, nc, Kt, QS, tid);
         decode_side_any<D, NT, CHUNK>(vf, raw + (size_t)((c & 1) * 2 + 1) * rawcap, rbv, m, nc, Vt, QS, tid);
+#endif
         // the mean of the K tile(s) against every vector
         if (k_mean) {
             const bool same = (nent == 1 && el[0] == cached_ent);
@@ -290,6 +342,81 @@ static __device__ void attn_body(
 #endif
 
         // the slices of this chunk that belong to this warp
+#if ARES_HIP
+        for (int cb = 16 * cg; mma_warp && cb < nc; cb += 16 * CG) {
+            const uint32_t kat = smem_addr(Kt + cb * QS), qat = smem_addr(Qs + vec * QS);
+            const uint32_t vat = smem_addr(Vt + cb * D);
+            constexpr int N = ATTN_TILES_IN_FLIGHT(D);
+            AresTileC s = ares_tile_zero();
+#pragma unroll
+            for (int ks = 0; ks < D / 16; ks += N) {
+                ares_tile_products<N>(
+                    [&](int) ARES_HIP_INLINE -> AresTileC& { return s; },
+                    [&](int n, int row, int piece) ARES_HIP_INLINE -> uint32_t {
+                        return kat + (uint32_t)row * (QS * 2) + (uint32_t)piece * 16 + (uint32_t)(ks + n) * 32;
+                    },
+                    [&](int n) ARES_HIP_INLINE {
+                        return ares_tile_column_at([&](int piece) ARES_HIP_INLINE -> uint32_t {
+                            return qat + (uint32_t)piece * 16 + (uint32_t)(ks + n) * 32;
+                        });
+                    });
+            }
+            // the mean term, the mask, the online softmax over the 16 cells
+            int e_of[8];
+            float cmax = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t* at = m + (cb + ares_tile_row(i, half)) * 3;
+                const uint32_t cell = at[0];
+                e_of[i] = (int)at[2];
+                float a = s[i];
+                if (k_mean) a += mdot[vec * ME + e_of[i]];
+                s[i] = (cell != CELL_NONE && cell <= vec_max && vec < nvec) ? a : -INFINITY;
+                cmax = fmaxf(cmax, s[i]);
+            }
+            const float nm = fmaxf(mv, fmaxf(cmax, __shfl_xor_sync(0xffffffffu, cmax, 16)));
+            const float u = nm == -INFINITY ? 0.0f : nm;
+            const float alpha = exp2f(mv - u);  // exp2(-inf) = 0
+            mv = nm;
+            float sum = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s[i] = exp2f(s[i] - u);
+                sum += s[i];
+            }
+            lv = lv * alpha + sum;
+            // The running maximum rarely moves once it has settled: then nothing is rescaled.
+            if (!__all_sync(0xffffffffu, alpha == 1.0f)) {
+                wv *= alpha;
+#pragma unroll
+                for (int dt = 0; dt < D / 16; ++dt) ot[dt] = ot[dt] * alpha;
+            }
+            // the mean of the V tile(s): the weights of an entry's cells are gathered, and its mean
+            // is added when another entry begins (entries follow each other with the cells)
+            if (v_mean) {
+                const int e_last = ares_hip_uniform((int)m[(cb + 15) * 3 + 2]);
+                for (int e = ares_hip_uniform((int)m[cb * 3 + 2]); e <= e_last; ++e) {
+                    const uint32_t entry = ares_hip_uniform(el[e]);
+                    if (entry != v_open) {
+                        v_mean_flush();
+                        v_open = entry;
+                    }
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) wv += e_of[i] == e ? s[i] : 0.0f;
+                }
+            }
+            const AresTileB weights = ares_tile_column_of(s);
+#pragma unroll
+            for (int dt = 0; dt < D / 16; dt += N) {
+                ares_tile_products<N>(
+                    [&](int n) ARES_HIP_INLINE -> AresTileC& { return ot[dt + n]; },
+                    [&](int n, int row, int piece) ARES_HIP_INLINE -> uint32_t {
+                        return vat + (uint32_t)row * 32 + (uint32_t)piece * 16 + (uint32_t)(dt + n) * 512;
+                    },
+                    [&](int) ARES_HIP_INLINE { return weights; });
+            }
+        }
+#else
         if constexpr (SWAP) {
             const int vec0 = mt * NVW * 8;
             __half* Pw = Pst + (size_t)warp * (NVW * 8 * PSTR);
@@ -543,6 +670,7 @@ static __device__ void attn_body(
             }
         }
         }
+#endif
         if (warp == 0) meta_store(c + 2);
         // the barrier at the top of the next iteration protects the tiles and the metadata
     }
@@ -553,6 +681,46 @@ static __device__ void attn_body(
     constexpr int OS = D + 4;
     float* Of = reinterpret_cast<float*>(smem);  // [QROWS][OS]; the queries and tiles are dead now
     float* ml = Of + QROWS * OS;                 // [QROWS][2]: m and l of the second cell group
+#if ARES_HIP
+    if (mma_warp) {
+        if (v_mean) v_mean_flush();
+        lv += __shfl_xor_sync(0xffffffffu, lv, 16);
+    }
+    if (CG == 2) {
+        if (mma_warp && cg == 1) {
+#pragma unroll
+            for (int dt = 0; dt < D / 16; ++dt)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) Of[vec * OS + dt * 16 + ares_tile_row(i, half)] = ot[dt][i];
+            if (half == 0) {
+                ml[vec * 2] = mv;
+                ml[vec * 2 + 1] = lv;
+            }
+        }
+        __syncthreads();
+    }
+    if (mma_warp && cg == 0) {
+        float fa = 1.0f, fb = 0.0f;
+        if (CG == 2) {
+            const float m2 = ml[vec * 2], l2 = ml[vec * 2 + 1];
+            const float nm = fmaxf(mv, m2), u = nm == -INFINITY ? 0.0f : nm;
+            fa = exp2f(mv - u);
+            fb = exp2f(m2 - u);
+            lv = lv * fa + l2 * fb;
+            mv = nm;
+        }
+        const float inv = lv > 0.0f ? 1.0f / lv : 0.0f;
+#pragma unroll
+        for (int dt = 0; dt < D / 16; ++dt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float* at = &Of[vec * OS + dt * 16 + ares_tile_row(i, half)];
+                const float x = CG == 2 ? *at : 0.0f;
+                *at = (ot[dt][i] * fa + x * fb) * inv;
+            }
+        }
+    }
+#else
     if constexpr (SWAP) {
         const int vec0 = mt * NVW * 8;
 #pragma unroll
@@ -665,10 +833,17 @@ static __device__ void attn_body(
         }
     }
     }
+#endif
     const bool unrotate = conv && fmt_rotated(g.vf);
     const int Hq = g.H * G;
     __syncthreads();
     // lse for the states: m + log2(l), -inf when the row saw nothing
+#if ARES_HIP
+    if (mma_warp && cg == 0 && half == 0 && vec < nvec && !(it.flags & ITEM_FINAL)) {
+        const size_t slot = rows[row_ids[it.row0 + vec / G]].slot_base + it.slot;
+        st_lse[slot * Hq + it.kv_head * G + vec % G] = lv > 0.0f ? mv + log2f(lv) : -INFINITY;
+    }
+#else
     if (SWAP && mma_warp && cg == 0 && gq == 0 && !(it.flags & ITEM_FINAL)) {
         const int vec0 = mt * NVW * 8;
 #pragma unroll
@@ -696,6 +871,7 @@ static __device__ void attn_body(
             }
         }
     }
+#endif
     // rows of the output, one warp per vector
     for (int v = warp; v < nvec; v += WT) {
         const size_t row = row_ids[it.row0 + v / G];

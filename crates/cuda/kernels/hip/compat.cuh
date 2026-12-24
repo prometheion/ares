@@ -43,6 +43,14 @@
 #undef __maxnreg__
 #define __maxnreg__(n)
 
+// The most threads a block of the kernel has, for a kernel that names none to nvcc: clang takes
+// 1024 then and leaves each wave the registers with which 32 of them fit (128 on RDNA 2).
+#define ARES_HIP_THREADS(n) __launch_bounds__(n)
+
+// clang leaves a large function or lambda as a call, whose arrays and saved registers go through
+// memory; nvcc inlines them. Stands after `static __device__`, or after a lambda's parameters.
+#define ARES_HIP_INLINE __attribute__((always_inline))
+
 // ---------------------------------------------------------------- rounded operators
 //
 // clang fuses a product and a sum where both are written with plain operators, as nvcc does.
@@ -144,6 +152,11 @@ static __device__ __forceinline__ uint32_t ares_hip_h2_sub(uint32_t a, uint32_t 
     return __builtin_bit_cast(uint32_t, __builtin_bit_cast(ares_hip_h2, a) - __builtin_bit_cast(ares_hip_h2, b));
 }
 
+// `v` is computed, and every load before this is done with, where this stands; nvcc sees nothing.
+// clang unrolls a loop of products, loads all of its operands first and adds them up later, and so
+// runs out of registers.
+#define ARES_HIP_ORDER(v) asm volatile("" : "+v"(v) : : "memory");
+
 // Keeps a value in its register: the compiler may not compute it again.
 #define ares_hip_keep(v) asm volatile("" : "+v"(v))
 
@@ -224,6 +237,15 @@ static __device__ __forceinline__ int ares_hip_all(uint32_t, bool predicate) { r
 #define __shfl_down_sync ares_hip_shfl_down
 #define __ballot_sync ares_hip_ballot
 #define __all_sync ares_hip_all
+
+// A value that is the same in every lane of the wave, told to the compiler, which knows it of the
+// block's index and of arguments but not of `threadIdx.x >> 5`: it goes to a scalar register, and
+// a branch or a loop on it needs no masks and no second copy of what the loop changes.
+static __device__ __forceinline__ int ares_hip_uniform(int v) { return __builtin_amdgcn_readfirstlane(v); }
+static __device__ __forceinline__ uint32_t ares_hip_uniform(uint32_t v) {
+    return static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(v)));
+}
+#define ARES_WARP_UNIFORM(v) ares_hip_uniform(v)
 
 // The lanes whose value is this lane's: one turn per value the wave holds.
 static __device__ __forceinline__ uint32_t ares_hip_match_any(uint32_t, uint32_t v) {
