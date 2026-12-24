@@ -5605,7 +5605,7 @@ fn precise_matvec_batch_matches_one_row_launches_bit_for_bit() {
 #[test]
 fn output_a_grouped_matches_separate_group_launches_bit_for_bit() {
     let Some(gpus) = gpus() else { return };
-    let mut rng = Rng(0x6f7574_7075_7461);
+    let mut rng = Rng(0x006f_7574_7075_7461);
     for device in gpus {
         let gpu = Gpu::new(device);
         let kernels = Kernels::load(device).unwrap();
@@ -5689,7 +5689,7 @@ fn output_a_grouped_matches_separate_group_launches_bit_for_bit() {
 fn router_pick_matches_host_reference() {
     let Some(gpus) = gpus() else { return };
     let gpu = Gpu::new(&gpus[0]);
-    let mut rng = Rng(0x726f7574_6572_7069);
+    let mut rng = Rng(0x726f_7574_6572_7069);
     let n_experts = 384usize;
     let top_k = 6usize;
     let logits: Vec<f32> = (0..n_experts).map(|_| rng.activation() * 2.0).collect();
