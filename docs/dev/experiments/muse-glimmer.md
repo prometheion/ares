@@ -179,7 +179,8 @@ nothing but light work (load 2.5 to 5).
 - **An edit inside a message replays with `q6` too.** Full pages resumed at any page; a ring resumes
   from a checkpoint, and those lie where messages end. Two prompts of one message of 6900 tokens,
   asked again cut at 4700 and 5400 tokens, replayed 4480 and 5248 rows, up to 12 s to the first
-  token with both at once. An edit after a message boundary replays at most a few pages.
+  token with both at once. `q8` has done so on `main` too. Behind a
+  message's end little is replayed (the next item).
 - **DFlash, two requests at once and an image** (DFlash with `--window 16`, `--parallel 2`, tensor
   split, 2026-12-24), with 5e45912f as `main`: two cold conversations of 6900 and 7000 tokens in
   messages of about 1300; a second turn of 200 and 330 new tokens; the same turn with another end;
