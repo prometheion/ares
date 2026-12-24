@@ -96,9 +96,10 @@ static __device__ __forceinline__ int ares_hip_dp4a_us(uint32_t a, int b, int c)
 #endif
 }
 
-// Bytes of y:x by the low three bits of each nibble of s.
+// Bytes of y:x by the low three bits of each of the four low nibbles of s; the rest of s is
+// ignored (callers pass a word of eight selectors shifted down).
 static __device__ __forceinline__ uint32_t ares_hip_byte_perm(uint32_t x, uint32_t y, uint32_t s) {
-    const uint32_t pairs = (s | (s << 8)) & 0x00FF00FFu;
+    const uint32_t pairs = (s & 0xFFu) | ((s & 0xFF00u) << 8);
     const uint32_t bytes = (pairs | (pairs << 4)) & 0x07070707u;
     return __builtin_amdgcn_perm(y, x, bytes);
 }
