@@ -387,7 +387,7 @@ buffer is refused by name before the driver is asked (#257).
   whose slots alone pass the limit gets the slots one buffer holds, and the log says so; where
   pools are cut the log names their buffers (`device N: the expert slots lie in K buffers`). The
   transit pool stays under the limit too. The default step's scratch is bound by it
-  (`step_rows`); on Vulkan the parts' own steps are eight rows. On RADV's 4 GiB a 35B with 10 GiB
+  (`step_rows`). On RADV's 4 GiB a 35B with 10 GiB
   of slots on a 16 GB card has several pools: at least one for each size of slot, more where a
   size's layers pass 4 GiB together.
 - A test switch, `ARES_TEST_VULKAN_MAX_BUFFER=<bytes>`, gives every device that largest buffer, so
