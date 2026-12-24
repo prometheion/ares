@@ -15,9 +15,8 @@
 //! `main.rs` says which form goes where (`start_log`).
 
 use std::fmt;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Metadata, Subscriber};
@@ -25,8 +24,8 @@ use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::registry::LookupSpan;
 
-/// The target of the lines for people.
-pub const PEOPLE: &str = "ares::people";
+/// The target of the lines for people. A filter that names the server's crate has them too.
+pub const PEOPLE: &str = "ares_server::people";
 
 /// Writes a line for people: as `tracing::info!`, whose fields only the full log shows.
 #[macro_export]
@@ -46,17 +45,9 @@ macro_rules! tell {
     }};
 }
 
-static BEGAN: LazyLock<Instant> = LazyLock::new(Instant::now);
-static SPOKE: AtomicU64 = AtomicU64::new(0);
-
-/// Notes that a line for people is written now.
+/// Notes that a line for people is written now, which is one of the load this thread runs.
 pub fn spoke() {
-    SPOKE.store(BEGAN.elapsed().as_millis() as u64, Ordering::Relaxed);
-}
-
-/// How long no line for people was written.
-pub(crate) fn silent() -> Duration {
-    BEGAN.elapsed().saturating_sub(Duration::from_millis(SPOKE.load(Ordering::Relaxed)))
+    crate::progress::spoke();
 }
 
 /// Whether the server offers several models, so that a line names the one it is about.
@@ -168,14 +159,29 @@ fn numbered(text: &str) -> String {
     said
 }
 
-/// One event in the short form, with its end of line.
+/// `said` without what would steer a terminal, which may come from a client: its control characters
+/// are written out.
+fn plain(said: &str) -> String {
+    let mut plain = String::with_capacity(said.len());
+    for c in said.chars() {
+        match c.is_control() {
+            true => plain.extend(c.escape_default()),
+            false => plain.push(c),
+        }
+    }
+    plain
+}
+
+/// One event in the short form, with its end of line. Only what the server says itself has several
+/// lines: in a warning or an error they are written as one.
 fn line(at: &str, level: Level, said: &str, colors: bool) -> String {
     if level == Level::INFO && said.contains('\n') {
         let rule = "=".repeat(78);
-        let indented = |line: &str| format!("  {line}").trim_end().to_owned() + "\n";
+        let indented = |line: &str| format!("  {}", plain(line)).trim_end().to_owned() + "\n";
         let said = said.lines().map(indented).collect::<String>();
-        return format!("\n{rule}\n{said}{rule}\n\n");
+        return format!("\n{at}  {}\n{said}{rule}\n\n", &rule[at.len() + 2..]);
     }
+    let said = plain(said);
     let (word, color) = match level {
         Level::ERROR => ("ERROR: ", "\x1b[31m"),
         Level::WARN => ("WARNING: ", "\x1b[33m"),
@@ -215,16 +221,16 @@ where
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
-        // The load that serves says again what matters of one that only tries something.
-        if *event.metadata().level() == Level::WARN
-            && crate::progress::tries()
-            && crate::load::of_one_load(event.metadata().target())
-        {
-            return Ok(());
-        }
         let mut said = Said::default();
         event.record(&mut said);
         let text = numbered(&(said.message + &said.more));
+        // Of loads that only try something the last one's are said, when it serves.
+        if *event.metadata().level() == Level::WARN
+            && crate::load::of_one_load(event.metadata().target())
+            && crate::progress::keeps(&text)
+        {
+            return Ok(());
+        }
         let colors = writer.has_ansi_escapes();
         writer.write_str(&line(&clock(), *event.metadata().level(), &text, colors))
     }
@@ -318,7 +324,8 @@ pub(crate) mod tests {
             logged(|| say!(event = "first_start", "FIRST START\nIt takes a while."));
         let lines: Vec<&str> = short.lines().collect();
         assert_eq!(lines[0], "");
-        assert!(lines[1].starts_with("=====") && lines[4] == lines[1], "{short}");
+        assert!(lines[1][8..].starts_with("  =====") && lines[4].starts_with("====="), "{short}");
+        assert_eq!(lines[1].len(), lines[4].len(), "{short}");
         assert_eq!(lines[2..4], ["  FIRST START", "  It takes a while."]);
         assert!(!full.contains("====") && full.lines().count() == 1, "{full}");
     }
@@ -338,6 +345,17 @@ pub(crate) mod tests {
         assert!(short.contains(&format!("400 too_long (request #{n}): too long")), "{short}");
         assert!(short.contains(&format!("the client is too slow (request #{n})")), "{short}");
         assert_eq!(numbered("the request was refused"), "the request was refused");
+    }
+
+    /// What a client sends cannot steer the terminal, nor write a line of its own.
+    #[test]
+    fn the_text_of_a_client_stays_text() {
+        let (short, _) = logged(|| {
+            let model = "x\u{1b}[2J\u{9b}\n06:31:30  Ready     after 1 s";
+            tracing::warn!("POST /v1/chat/completions: 404 model_not_found: no model '{model}'");
+        });
+        assert!(short.contains(r"'x\u{1b}[2J\u{9b}\n06:31:30  Ready     after 1 s'"), "{short}");
+        assert_eq!(short.matches(|c: char| c.is_control()).count(), 1, "{short}");
     }
 
     #[test]

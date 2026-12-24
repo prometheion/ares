@@ -203,6 +203,7 @@ were right, and the end says why the reply ended.
 - A request that waits for its turn for more than 2 s has a line that says so.
 - A prompt that is read for more than 5 s has a line every 5 s with the time that is left; of several
   such prompts the one that began first.
+- Where the engine reports nothing for 10 s these lines say `no progress for ...`.
 - While replies are written, one line every 10 s says how many requests write, read and wait, and
   the tokens a second of all together.
 
@@ -211,7 +212,7 @@ were right, and the end says why the reply ended.
 <details>
 <summary>The lines of a request in the full log</summary>
 
-- **Taken:** the API, the model and the parameters it gives.
+- **Taken:** the API, the model and the parameters it gives; `number` is the `#7` of the short form.
 - **Started in the engine:** the prompt, what the cache gave, the wait.
 - **A long prompt's progress:** from 3 s on, every tenth or every 10 s.
 - **A long reply's speed:** `n_gen`, `tg` since its first token and `tg_3s` over the last 3 s,

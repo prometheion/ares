@@ -70,6 +70,9 @@ const WORTH: f64 = 0.03;
 /// time.
 const LOAD_LONG: Duration = Duration::from_secs(30);
 
+/// The decision of what drafts, beside those of the forms, which have the drafters' names.
+pub(super) const WHAT: &str = "what drafts";
+
 /// The measurements of one lineup at the most.
 const ROUNDS: usize = 3;
 
@@ -250,6 +253,12 @@ impl Asks {
     pub fn steps(&self) -> u32 {
         let compared = if self.lineups.len() > 1 { self.lineups.len() * ROUNDS } else { 0 };
         self.forms() + compared as u32
+    }
+
+    /// What it is to decide: a form for each drafter that has none, and what drafts ([`WHAT`]).
+    pub fn decisions(&self) -> Vec<&'static str> {
+        let forms = self.open.iter().map(|(kind, _)| kind.name());
+        forms.chain((self.lineups.len() > 1).then_some(WHAT)).collect()
     }
 
     /// The time it takes at the most beside the load itself.

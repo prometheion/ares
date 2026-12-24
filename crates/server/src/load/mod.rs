@@ -582,9 +582,7 @@ impl Loader for DeviceLoader {
         });
         match loaded {
             Ok(loaded) => {
-                let active = &loaded.drafting.active;
-                let none = "none: every token is computed one by one".to_owned();
-                fact("Drafter", if active.is_empty() { none } else { active.join(" and ") });
+                log_end(&loaded, &self.stop);
                 Ok(Box::new(loaded))
             }
             // A kernel of the load (a measurement, the experts' upload) left an
@@ -828,6 +826,16 @@ fn load_until(
         .find(|model| model.name == architecture)
         .ok_or(LoadError::Architecture(architecture))?;
     (model.load)(gguf, options, site, stop, begun)
+}
+
+/// The end of the load of `loaded` for people: what drafts, and whether a `stop` came meanwhile.
+fn log_end(loaded: &Loaded, stop: &AtomicBool) {
+    let active = &loaded.drafting.active;
+    let none = "none: every token is computed one by one".to_owned();
+    fact("Drafter", if active.is_empty() { none } else { active.join(" and ") });
+    if stop.load(Ordering::Acquire) {
+        crate::progress::stopped();
+    }
 }
 
 /// The model's line for people: its file, its size and what it is.

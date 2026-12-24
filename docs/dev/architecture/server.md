@@ -298,8 +298,9 @@ restart without a GPU.
 two logs, and one event goes to either or both:
 
 - **The short form**, for people, on standard error: the lines written with `say!` (target
-  `ares::people`), and every warning and error. Local time, the level only where it is not INFO, no
-  module path, no fields; a sentence of several lines is set off by a rule (`say::Short`). A line of
+  `ares_server::people`), and every warning and error. Local time, the level only where it is not INFO, no
+  module path, no fields; a sentence of several lines is set off by a rule, and control characters,
+  which a client may have sent, are written out (`say::Short`). A line of
   the full log never gets there by itself, so a new INFO line costs nobody's terminal anything: what a
   person should see gets a `say!` of its own.
 - **The full log**, every event at `RUST_LOG`'s level (`info`), as text or JSON. Of the lines for
@@ -313,14 +314,19 @@ and reads the lines below by their text, so they stay as they are.
 
 **What takes long** has one mechanism. A load keeps an account (`progress.rs`): what it does now
 (`doing`), its phase, its step. A request has a row (`running.rs`). One thread, `ares-progress`, runs
-while either is there and looks every second: 12 s without a line for people, and it says where the load
-is; it also says which request waits, how far the longest prompt is (every 5 s) and what all requests
-write together (every 10 s). A loader or a fetch calls `progress::doing` and needs no timer.
+while either is there and looks every second: 12 s without a line of a load, and it says where that load
+is, whatever else the log says; it also says which request waits, how far the longest prompt is (every
+5 s) and what all requests write together (every 10 s). It works speeds out at the time of the line and
+says `no progress for ...` where the engine reported nothing for 10 s, so a hang shows. A loader or a
+fetch calls `progress::doing` and needs no timer. A fetch has an account of its own, which ends with it.
 
-**A first start** that measures drafters calls `progress::first_start` before the first download or
-load, which writes the opening block, and `step` at each of the survey's steps. Its loads only try
-something, so their facts (`progress::fact`: the lines of the start) wait for the load that serves, and their
-warnings are in the full log alone. `ready` ends it.
+**A first start** that measures drafters calls `progress::first_start` before the first load, which
+writes the opening block, and `step` at each of the survey's steps. That is after the download of a
+drafter, which has lines of its own: without the network nothing is measured. Its loads only try
+something, so their facts (`progress::fact`: the lines of the start) and the warnings of the thread that
+loads wait, and `ready` writes those of the load that serves. It counts what is decided for good
+(`settled`), and says that the next start takes the usual time only where all of it is; after a stop it
+says nothing. The full log has both blocks as a sentence each.
 
 **The routes while the one model of `--model` loads** (`routes::until_loaded`). The port was always bound
 before the load, and a connection waited in the backlog until it had ended, so a check of `/health`

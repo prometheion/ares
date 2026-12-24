@@ -747,7 +747,8 @@ impl Shared {
             let fetch = tokio::task::spawn_blocking(move || {
                 crate::progress::begin(&preset.id);
                 let result = loader.fetch(&preset, ram);
-                crate::progress::fetched(result.is_ok());
+                // The load has an account of its own: it may come later, or not at all.
+                crate::progress::finish();
                 result
             });
             let result = fetch.await.unwrap_or_else(|lost| {
@@ -808,7 +809,7 @@ impl Shared {
                     crate::progress::begin(&preset.id);
                     let unit = loader.load(&preset, &site);
                     let loaded_in = Arc::new(crate::progress::finish());
-                    let unit = unit?;
+                    let unit = unit.inspect_err(|_| loaded_in.say_warnings())?;
                     let engine = unit.engine();
                     // The engine's totals are read where waiting is allowed.
                     let flight = Arc::new(Flight::new(&*engine));

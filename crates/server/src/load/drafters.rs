@@ -50,6 +50,7 @@ use super::{LoadError, Loaded, VRAM_HEADROOM, refuse};
 use crate::models::{Drafting, LeftOut};
 use crate::names;
 use crate::plan::{DraftDevice, Drafter, LoadOptions, SplitKind};
+use crate::say;
 
 /// What the name of a file ends in that says which drafters draft with a setup ([`KeptLineup`]).
 const LINEUP: &str = ".lineup";
@@ -766,6 +767,7 @@ fn make(
             "writing a smaller copy of the drafter ({})",
             level.name().to_uppercase()
         ));
+        say!("Drafter   writes a smaller copy of it, {}, once", level.name().to_uppercase());
         let path = files.level(*level);
         let written = full
             .write(*level, &files.about, &path, work)
@@ -1021,13 +1023,12 @@ fn fetch_into(
     let unasked = options.drafters.is_none() && !patient;
     let hub = if unasked { hub.unasked(FETCH_LIMIT) } else { hub.optional() };
     let block = Full::mtp(gguf).is_some();
-    // What nothing was chosen of yet is measured once it is there.
-    if missing.iter().any(|(_, _, files)| files.chosen().is_none()) {
-        let bytes = missing.iter().map(|(_, single, _)| single.file.bytes).sum();
-        let what = format!("{} for that", Bytes(bytes));
-        crate::progress::total(gguf.file_size());
-        crate::progress::first_start(LIMIT, false, SKIP, Some(&what));
-    }
+    // What is measured with it is said once it is there: without the network nothing is.
+    say!(
+        "Download  {} once, for a drafter: a small helper that makes replies faster{}",
+        Bytes(missing.iter().map(|(_, single, _)| single.file.bytes).sum()),
+        if unasked { "; --drafters none starts without one" } else { "" }
+    );
     for (wanted, single, files) in missing {
         let skip = match wanted.kind {
             Kind::Dflash if block => "--drafters mtp or none loads without it",
@@ -1284,12 +1285,14 @@ impl KeptLineup {
         Some(Self { lineup, open, tries, setup, why, again: false })
     }
 
-    /// Keeps it as `path`, for this process alone where that cannot be written.
-    fn keep(&self, path: &Path) {
-        if let Err(error) = write_kept(path, self.text()) {
+    /// Keeps it as `path`, for this process alone where that cannot be written (`false`).
+    fn keep(&self, path: &Path) -> bool {
+        let written = write_kept(path, self.text());
+        if let Err(error) = &written {
             tracing::warn!("{}: {error}: it is kept only until the server stops", path.display());
         }
         mark_tried(path);
+        written.is_ok()
     }
 
     /// Whether the drafter of `kind` takes part in a load by it.
@@ -1755,9 +1758,21 @@ fn drafts_said(lineup: Lineup) -> String {
     }
 }
 
-/// What the opening words of a first start say of how to do without it.
-const SKIP: &str = "It chooses a drafter: a small helper that guesses the next words, so\nthat replies \
-                    come faster. To start at once without one, add\n  --drafters none";
+/// What the opening words of a first start say of how to do without it, where the drafters were
+/// `named` or not.
+fn skip(named: bool) -> &'static str {
+    match named {
+        false => {
+            "It chooses a drafter: a small helper that guesses the next words, so\nthat replies \
+             come faster. To start at once without one, add\n  --drafters none"
+        }
+        true => {
+            "It chooses how to use the drafter: a small helper that guesses the next\nwords, so \
+             that replies come faster. To start at once without one, replace\nwhat --drafters \
+             names now by\n  --drafters none"
+        }
+    }
+}
 
 /// The line of the log that says what a first load measures, how long that may take and how to
 /// skip it.
@@ -1826,9 +1841,11 @@ pub(super) fn load(
     if plan.asks.measures() {
         tracing::info!("{}", announced(&plan));
         crate::progress::total(super::open(options)?.file_size());
-        let again = plan.keep.as_ref().is_some_and(|(_, _, tries)| *tries > 1);
-        crate::progress::first_start(plan.asks.most(), again, SKIP, None);
-        crate::progress::begin_tries(plan.asks.steps());
+        // Of what drafts, or of the form of a drafter, which is kept apart.
+        let again = plan.keep.as_ref().is_some_and(|(_, _, tries)| *tries > 1)
+            || plan.parts.iter().any(|part| part.again);
+        crate::progress::first_start(plan.asks.most(), again, skip(named));
+        crate::progress::begin_tries(plan.asks.steps(), plan.asks.decisions());
     }
     let mut real = Real {
         plan: &plan,
@@ -1930,6 +1947,7 @@ pub(super) fn load(
             tracing::warn!(
                 "the model is loaded without its drafters, since the load with them failed: {error}"
             );
+            crate::progress::another_load();
             let plain = one(&plain(&plan.options))?;
             // Only now can it be the drafter's: the model loads without it with this setup. Its
             // verdict is kept where the failure is its own (#302).
@@ -2290,9 +2308,7 @@ impl Bench for Real<'_, '_> {
             );
         }
         tracing::info!("drafters: {said} ({}){more}", verdict.said);
-        if !open.is_empty() && tries < TRIES {
-            crate::progress::left_in_doubt();
-        }
+        let settled = open.is_empty() || tries >= TRIES;
         let kept = KeptLineup {
             lineup: verdict.lineup,
             open,
@@ -2301,7 +2317,15 @@ impl Bench for Real<'_, '_> {
             why: verdict.said.replace('\n', " "),
             again: false,
         };
-        kept.keep(path);
+        if kept.keep(path) && settled {
+            crate::progress::settled(survey::WHAT);
+            // The form of a drafter that drafts no more is not measured either.
+            for kind in [Kind::Mtp, Kind::Dflash] {
+                if !verdict.lineup.has(kind) {
+                    crate::progress::settled(kind.name());
+                }
+            }
+        }
         if verdict.no_room {
             BESIDE.lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone());
         }
@@ -2331,12 +2355,12 @@ fn keep_chosen(files: &Files, chosen: &Chosen) {
                 Choice::AsItIs => format!("the {kind} drafter as it is"),
                 _ => format!("the {kind} drafter in {}", files.said(form)),
             });
-            if let Err(error) = files.keep(form, &format!("{measured}\n{about}")) {
-                let path = files.choice();
-                tracing::warn!(
+            match files.keep(form, &format!("{measured}\n{about}")) {
+                Ok(()) => crate::progress::settled(kind),
+                Err(error) => tracing::warn!(
                     "{}: {error}: it is kept only until the server stops",
-                    path.display()
-                );
+                    files.choice().display()
+                ),
             }
             files.drop_held();
             return;
@@ -2367,15 +2391,19 @@ fn keep_chosen(files: &Files, chosen: &Chosen) {
             (why, Some(before + 1))
         }
     };
-    crate::progress::left_in_doubt();
     let text = format!("nothing was decided: {why} {measured}\n{about}");
-    let next = match late {
-        Some(tries) if tries >= TRIES => format!("kept after {TRIES} tries"),
-        _ => "the first load after the server starts measures again, and so does a load after \
-              that file is deleted"
+    let last = late.is_some_and(|tries| tries >= TRIES);
+    let next = match last {
+        true => format!("kept after {TRIES} tries"),
+        false => "the first load after the server starts measures again, and so does a load after \
+                  that file is deleted"
             .to_owned(),
     };
-    match files.keep_held(form, late, &text) {
+    let written = files.keep_held(form, late, &text);
+    if written.is_ok() && last {
+        crate::progress::settled(kind);
+    }
+    match written {
         Ok(()) => tracing::warn!(
             "drafter {kind}: its form is not decided: {why}; loaded with {}, which later loads with \
              these devices and options take without measuring ({}; {next})",

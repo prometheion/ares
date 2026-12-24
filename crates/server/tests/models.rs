@@ -1113,6 +1113,24 @@ async fn while_a_model_is_fetched_the_others_are_loaded_used_and_unloaded() {
     assert_eq!(w.machine.log()[6..], ["unload a", "load a"]);
 }
 
+/// The account of a fetch ends with it: the load it was for may never come, and one that does has a
+/// time of its own.
+#[tokio::test]
+async fn a_fetch_nobody_waits_for_any_more_leaves_no_load_open() {
+    // The accounts are the process's, so the model has a name of this test alone.
+    let account = || ares_server::progress::of("only-fetched");
+    let w = world("[only-fetched]\nmodel = /a.gguf\ncontext = 4\n", &[10]);
+    let there = w.machine.absent("only-fetched", Ok(()));
+    let gone = w.request("only-fetched");
+    w.until_logged("fetch only-fetched with None").await;
+    assert!(account().is_some());
+    gone.abort();
+    let _ = gone.await;
+    there.open();
+    eventually("the account to be closed", || account().is_none()).await;
+    assert!(!w.machine.log().iter().any(|line| line == "load only-fetched"));
+}
+
 #[tokio::test]
 async fn a_fetch_that_fails_is_the_reason_and_the_next_request_tries_again() {
     let w = world(THREE, &[10, 10]);
