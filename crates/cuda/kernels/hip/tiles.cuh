@@ -11,7 +11,7 @@
 //               and holds the same half of its column of B
 //   RDNA 3      even / odd rows; a lane has all 16 values of both
 //   plain       rows 0-7 / 8-15; a lane has its whole column of B and reads the 8 rows of A it
-//               sums over: ordinary f32 multiply-adds. RDNA 2 has no matrix cores and takes it,
+//               sums over: ordinary dot products (v_dot2_f32_f16). RDNA 2 has no matrix cores and takes it,
 //               and so does every card with ARES_HIP_PLAIN, to hold the matrix cores against.
 //
 // The layouts are those of Mesa's radv_nir_lower_cooperative_matrix.c, as Caldera's gdn_prompt.cu
@@ -30,6 +30,9 @@
 #define ARES_TILE_FN static __device__ __forceinline__
 
 using ares_tile_half8 = _Float16 __attribute__((ext_vector_type(8)));
+struct ares_tile_pairs {
+    uint32_t of[8];
+};
 using ares_tile_half16 = _Float16 __attribute__((ext_vector_type(16)));
 
 // A lane's 8 sums of its column of a result.
@@ -129,9 +132,13 @@ ARES_TILE_FN void ares_tile_mma(AresTileC& c, const At& at, const AresTileB& b) 
     for (int i = 0; i < 8; ++i) {
         const int row = ares_tile_row(i, half);
         const ares_tile_half16 a = ares_tile_load16(at(row, 0), at(row, 1));
+        const auto pa = __builtin_bit_cast(ares_tile_pairs, a), pb = __builtin_bit_cast(ares_tile_pairs, b);
         float sum = c[i];
 #pragma unroll
-        for (int k = 0; k < 16; ++k) sum = __builtin_fmaf(static_cast<float>(a[k]), static_cast<float>(b[k]), sum);
+        for (int k = 0; k < 8; ++k) {
+            sum = __builtin_amdgcn_fdot2(__builtin_bit_cast(ares_hip_h2, pa.of[k]),
+                                         __builtin_bit_cast(ares_hip_h2, pb.of[k]), sum, false);
+        }
         ares_tile_fence(sum);
         c[i] = sum;
     }
