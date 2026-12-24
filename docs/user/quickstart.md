@@ -193,7 +193,7 @@ one of the keys.
 <summary>The line of a request</summary>
 
 ```text
-14:02:11  #7    done      read    1964 +   1669 cached    177 tok/s | wrote    412   47.3 tok/s | first token 11.1 s | drafts 71 % right | stop
+14:02:11  #7    done      read    1964 +   1669 cached    177 tok/s | wrote    412   47.3 tok/s | first token 11 s | drafts 71 % right | stop
 ```
 
 `#7` is the seventh request since the server started. The engine read 1964 tokens of its prompt and

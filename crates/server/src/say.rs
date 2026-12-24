@@ -232,28 +232,26 @@ where
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::cell::RefCell;
     use std::io::Write;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Once;
 
     use tracing_subscriber::filter::filter_fn;
-    use tracing_subscriber::fmt::MakeWriter;
     use tracing_subscriber::prelude::*;
 
     use super::*;
 
-    /// Where the lines of a test's log go.
-    #[derive(Clone, Default)]
-    pub(crate) struct Lines(Arc<Mutex<Vec<u8>>>);
-
-    impl Lines {
-        pub(crate) fn text(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-        }
+    thread_local! {
+        /// What this thread logged: in the short form, and in the full one.
+        static LOGGED: RefCell<[Vec<u8>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
     }
+
+    /// The writer of one of the two forms.
+    struct Lines(usize);
 
     impl Write for Lines {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
+            LOGGED.with_borrow_mut(|logged| logged[self.0].extend_from_slice(bytes));
             Ok(bytes.len())
         }
 
@@ -262,24 +260,23 @@ pub(crate) mod tests {
         }
     }
 
-    impl MakeWriter<'_> for Lines {
-        type Writer = Lines;
-
-        fn make_writer(&self) -> Lines {
-            self.clone()
-        }
-    }
-
-    /// What `run` logs on this thread: in the short form, and in the full one as JSON.
+    /// What `run` logs on this thread: in the short form, and in the full one as JSON. The log is
+    /// the process's, since one of a thread misses lines while other tests run.
     pub(crate) fn logged(run: impl FnOnce()) -> (String, String) {
-        let (short, full) = (Lines::default(), Lines::default());
-        let people = tracing_subscriber::fmt::layer().with_ansi(false).event_format(Short);
-        let details = tracing_subscriber::fmt::layer().json();
-        let log = tracing_subscriber::registry()
-            .with(people.with_writer(short.clone()).with_filter(filter_fn(for_people)))
-            .with(details.with_writer(full.clone()).with_filter(filter_fn(in_full)));
-        tracing::subscriber::with_default(log, run);
-        (short.text(), full.text())
+        static LOG: Once = Once::new();
+        LOG.call_once(|| {
+            let people = tracing_subscriber::fmt::layer().with_ansi(false).event_format(Short);
+            let details = tracing_subscriber::fmt::layer().json();
+            tracing_subscriber::registry()
+                .with(people.with_writer(|| Lines(0)).with_filter(filter_fn(for_people)))
+                .with(details.with_writer(|| Lines(1)).with_filter(filter_fn(in_full)))
+                .with(tracing_subscriber::filter::LevelFilter::INFO)
+                .init();
+        });
+        LOGGED.take();
+        run();
+        let [short, full] = LOGGED.take().map(|lines| String::from_utf8(lines).unwrap());
+        (short, full)
     }
 
     /// The short form of `run` without the time of its lines.
