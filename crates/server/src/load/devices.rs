@@ -1053,6 +1053,7 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
             name: info.name.clone(),
             uuid: info.uuid,
             compute_capability: (0, 0),
+            gfx: None,
             total_memory: info.total_memory,
             pci: info.pci.map_or(ares_cuda::PciAddress { domain: 0, bus: 0, device: 0 }, |p| {
                 ares_cuda::PciAddress { domain: p.domain, bus: p.bus, device: p.device }
@@ -1489,6 +1490,7 @@ mod tests {
             name: format!("Card {ordinal}"),
             uuid: [0; 16],
             compute_capability,
+            gfx: None,
             total_memory: 12 << 30,
             pci: ares_cuda::PciAddress { domain: 0, bus: ordinal + 1, device: 0 },
             multiprocessors: 28,

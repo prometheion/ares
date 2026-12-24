@@ -222,7 +222,7 @@ driver_api! {
     fn mem_free = "cuMemFree_v2", "hipFree"(CUdeviceptr);
     fn mem_host_alloc = "cuMemHostAlloc", "hipHostMalloc"(*mut *mut c_void, usize, c_uint);
     fn mem_free_host = "cuMemFreeHost", "hipHostFree"(*mut c_void);
-    fn mem_host_register = "cuMemHostRegister_v2", "hipHostRegister"(*mut c_void, usize, c_uint);
+    fn mem_host_register = "cuMemHostRegister_v2", {hip::mem_host_register}(*mut c_void, usize, c_uint);
     fn mem_host_unregister = "cuMemHostUnregister", "hipHostUnregister"(*mut c_void);
     fn mem_host_get_device_pointer = "cuMemHostGetDevicePointer_v2", "hipHostGetDevicePointer"(
         *mut CUdeviceptr, *mut c_void, c_uint

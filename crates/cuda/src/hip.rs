@@ -10,6 +10,8 @@
 //!   fails. A context here is the device's number and one, in a pointer; making it current is
 //!   `hipSetDevice`.
 //! - **Attributes** of devices and of pairs of devices have other numbers.
+//! - **`hipHostRegister`** has one number for "read only" and for "coarse-grained", and takes it
+//!   as the second: such memory is coherent only between launches. The flag is left out.
 //! - **`hipMemcpyAsync`** wants the kind of the copy (the runtime finds it out by the addresses,
 //!   as `cuMemcpyAsync` does), and `hipMemcpyPeerAsync` devices for contexts.
 //! - **`hipGraphExecUpdate`** gives its result in two values, not in a struct.
@@ -61,6 +63,7 @@ struct Own {
     get_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> CUresult,
     get_p2p_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int, c_int) -> CUresult,
     enable_peer_access: unsafe extern "C" fn(c_int, c_uint) -> CUresult,
+    host_register: unsafe extern "C" fn(*mut c_void, usize, c_uint) -> CUresult,
     memcpy_async:
         unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, c_int, CUstream) -> CUresult,
     memcpy_peer_async:
@@ -92,6 +95,7 @@ pub(crate) unsafe fn bind(library: &Library) -> Result<(), &'static str> {
         get_attribute: get!("hipDeviceGetAttribute"),
         get_p2p_attribute: get!("hipDeviceGetP2PAttribute"),
         enable_peer_access: get!("hipDeviceEnablePeerAccess"),
+        host_register: get!("hipHostRegister"),
         memcpy_async: get!("hipMemcpyAsync"),
         memcpy_peer_async: get!("hipMemcpyPeerAsync"),
         graph_exec_update: get!("hipGraphExecUpdate"),
@@ -198,6 +202,16 @@ pub(crate) unsafe extern "C" fn ctx_enable_peer_access(peer: CUcontext, flags: c
     let (Some(own), Some(device)) = (OWN.get(), device_of(peer)) else { return INVALID_DEVICE };
     // SAFETY: plain value arguments.
     unsafe { (own.enable_peer_access)(device, flags) }
+}
+
+pub(crate) unsafe extern "C" fn mem_host_register(
+    ptr: *mut c_void,
+    len: usize,
+    flags: c_uint,
+) -> CUresult {
+    let Some(own) = OWN.get() else { return NOT_INITIALIZED };
+    // SAFETY: as the caller of the table's function guarantees.
+    unsafe { (own.host_register)(ptr, len, flags & !CU_MEMHOSTREGISTER_READ_ONLY) }
 }
 
 pub(crate) unsafe extern "C" fn memcpy_async(

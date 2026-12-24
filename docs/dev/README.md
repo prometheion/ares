@@ -34,6 +34,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`experts.md`](architecture/experts.md) | The experts' usage profile, members and loans, reading ahead, pruning |
 | [`flash-next-prompts.md`](architecture/flash-next-prompts.md) | Wide steps, large steps on lent VRAM, long prompts layer by layer |
 | [`vulkan.md`](architecture/vulkan.md) | The Vulkan backend |
+| [`hip.md`](architecture/hip.md) | AMD's cards through HIP: one crate and one kernel source for both vendors, what has been checked |
 | [`images.md`](architecture/images.md) | The image tower and images in a prompt |
 | [`host-memory.md`](architecture/host-memory.md) | The one RAM limit and its users; loading and unloading |
 | [`server.md`](architecture/server.md) | The server's code, access, options, properties, stop strings, the line, priorities, the watchdog, logs, router mode |
