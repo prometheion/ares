@@ -775,6 +775,11 @@ impl Cache {
     /// (#332: by the page used last it did), and a conversation the client went on with takes
     /// the rank once it has outlived the older one's age. With no such request (a run that
     /// came back from the drive and has not ended yet), the chain used last as before.
+    ///
+    /// With its pages stay the partly used ones of its earlier turns that carry a checkpoint. Until
+    /// 2026-12-24 only the last turn's did: the checkpoint that turn had resumed from went with its
+    /// page, whatever it spared, and the same turn with another last message replayed all of the
+    /// text (27 s after 19 922 tokens on Flash-Next).
     fn kept_chain(
         &self,
         wanted: impl Fn(PageId) -> bool,
@@ -792,6 +797,7 @@ impl Cache {
             let (a, b) = (*a as u128 * u128::from(1 + y), *b as u128 * u128::from(1 + x));
             b.cmp(&a).then(other.request.cmp(&one.request))
         });
+        let tails = self.index.cached_tails();
         for (held, after, ended) in &scored {
             let mut pages: HashSet<PageId> = ended.pages[..*held]
                 .iter()
@@ -802,6 +808,11 @@ impl Cache {
             {
                 pages.insert(page);
             }
+            // Where its turns end inside a page: the tails that carry a checkpoint, no more than
+            // there are places.
+            let names: HashSet<ChainHash> = ended.pages[..*held].iter().copied().collect();
+            let tails = tails.iter().filter(|tail| names.contains(&tail.prior));
+            pages.extend(tails.map(|tail| tail.page));
             if pages.iter().any(|page| wanted(*page)) {
                 let kept = KeptConversation {
                     request: ended.request,

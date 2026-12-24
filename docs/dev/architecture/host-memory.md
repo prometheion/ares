@@ -67,6 +67,8 @@ long conversation does not displace it: 80k tokens held one request ago score 40
 side request's few hundred. A newer conversation takes the rank once it holds more than the older
 one's score. Without a noted end (the warm-up, tests that publish texts) it is the chain that
 ends at the most recently used page or tail with a far page (`PrefixIndex::newest_chain`).
+The partly used pages at which its earlier turns ended stay with it while they carry a checkpoint, one
+page each: a turn asked again with another last message resumes there.
 Older conversations stay prompt cache. The books count its bytes in neither elastic share
 (`PinnedRam::set_context_kept`), like the K/V of running sequences, so the tier's allowance leaves
 them, and the cache's trim does not take them (`Cache::evict_far_unkept`); a running sequence

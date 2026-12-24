@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use ares_api::LostState;
-use ares_runtime::PinnedRam;
+use ares_runtime::{FarPages, PinnedRam};
 
 use super::*;
 
@@ -54,10 +54,23 @@ fn floor_over(
     ram: PinnedRam,
     adjust: impl FnOnce(HostExecutor) -> HostExecutor,
 ) -> Rig {
+    floor_of(inside, slots, ssd, None, ram, adjust)
+}
+
+/// [`floor_over`] with a model that keeps the pages `far` names in host memory.
+fn floor_of(
+    inside: bool,
+    slots: u32,
+    ssd: Option<SsdConfig>,
+    far: Option<FarPages>,
+    ram: PinnedRam,
+    adjust: impl FnOnce(HostExecutor) -> HostExecutor,
+) -> Rig {
     let mut config = SyntheticConfig::small(Split::Single, 1);
     config.context_length = 4096;
     config.prefix_cache = Some(CHECKPOINT);
     config.durable = ssd.is_some().then_some(1);
+    config.far_pages = far;
     shape(inside)(&mut config);
     let model = Arc::new(SyntheticModel::new(config).unwrap());
     let config = RuntimeConfig {
@@ -606,5 +619,36 @@ fn a_request_that_waits_under_load_reads_the_drive_a_few_times() {
         // Eight times at most for each (`ASKS` of the cache).
         assert!(imports <= 8 * waiting, "inside {inside}, {waiting} wait: {imports} reads");
         e.consistent();
+    }
+}
+
+/// A model that keeps K and V in host memory, at the floor: a conversation of short turns, whose
+/// ends lie in one page, keeps the checkpoint its last request resumed from, and the last
+/// message changed resumes there. Until 2026-12-24 the trim kept the last turn's partly used
+/// page of the conversation only: that of the turn before went with its checkpoint, and such a
+/// prompt replayed all of its text (19 922 rows, 27 s on Flash-Next).
+#[test]
+fn the_tail_a_short_turn_resumed_from_stays_with_its_conversation_s_far_pages() {
+    for inside in [true, false] {
+        for (more, reply) in [(3, 2), (4, 3), (2, 4)] {
+            let ram = PinnedRam::new(4 << 20);
+            ram.want_experts(1 << 40, 0);
+            let far = Some(FarPages { first: 4, page_bytes: 256 });
+            let e = floor_of(inside, 4, None, far, ram, |host| host);
+            let mut text = text_of(36, 1000);
+            for turn in 0..6 {
+                let got = e.ask(&text, reply);
+                let case = format!("inside {inside}, {more} and {reply}, turn {turn}");
+                assert!(got.report.replayed_rows <= 2 * PAGE, "{case}: {:?}", got.report);
+                if turn > 1 {
+                    let cut = text.chars().count() - more;
+                    let last: String = text.chars().take(cut).collect();
+                    let other = e.ask(&format!("{last}{}", text_of(900 + turn, more)), reply);
+                    assert!(other.report.replayed_rows <= 2 * PAGE, "{case}: {:?}", other.report);
+                }
+                text = format!("{text}{}{}", got.run.text, text_of(80 + turn, more));
+            }
+            e.consistent();
+        }
     }
 }
