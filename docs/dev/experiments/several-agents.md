@@ -217,6 +217,6 @@ What was tried on the seeds 0 to 99 (sum of both ways, seconds, without a drive 
 | As likely as the share of requests that went on so far | 1458 | 610 |
 | The turn away half as long, or twice as long, as it has been | 1454, 1454 | 607, 607 |
 
-So without a drive the number of places decides, and three do with one. How likely the turn is and how
-long it is away move the sum by 2 % at most in these histories; both matter where a conversation does
-not come back.
+So without a drive the number of places decides; with one the third is what counts (places cost next to
+nothing here). How likely the turn is and how long it is away move the sum by 2 % at most in these
+histories; both matter where a conversation does not come back.

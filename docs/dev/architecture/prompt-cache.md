@@ -434,10 +434,11 @@ The SSD level lies below the RAM level, which follows what the machine has
   floor place, its pages pass through the floor), and what leaves the devices still reaches the
   drive at the drive's pace. Without `--cache` the floor is places alone, for a model
   with recurrent state: one for each request that can run at once and two more, so that agents that
-  take turns each find where their conversation goes on (#501). With `--cache` that many bring nothing:
-  a checkpoint that went comes back from the drive, and the third place is for the one that does, so
-  that prompts that wait at the same time do not push out each other's ([the
-  measurement](../experiments/several-agents.md)).
+  take turns each find where their conversation goes on (#501). With `--cache` three are
+  kept: a checkpoint that went comes back from the drive, and the third place is for the one that does,
+  so that prompts that wait at the same time do not push out each other's. More spared next to no rows
+  in [the measurement](../experiments/several-agents.md); their times were not compared on a quiet
+  machine.
 - **What the floor's places hold.** The checkpoints that are likely to spare the next requests the
   most rows ([sequence-state.md](sequence-state.md#which-go-first)): as a rule the anchor of the
   conversation used last, and the checkpoint its request resumed from (`Cache::restore` notes it with
