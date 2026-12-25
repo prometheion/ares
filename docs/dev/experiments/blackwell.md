@@ -167,3 +167,138 @@ The Vulkan device tests of `ares-vulkan`, `ares-gpu`'s `backends` and the `qwen3
 `gpu::copies_and_fills_refuse_what_vulkan_cannot_do`, which expects the address past the end of a
 buffer to be in no buffer: on this driver the test's second buffer starts right there, so the
 fill is (rightly) accepted. A test assumption, not the card.
+
+## Qwen4-35B-A3B against Basalt 0.11.0 (2026-12-25)
+
+Where a decode step and a prompt of the 35B spend their time on this card, beside the fastest engine we
+know for it. What can be taken from it is ranked in [`basalt.md`](../studies/basalt.md), "The levers
+again, on 0.11.0".
+
+| | |
+| --- | --- |
+| Machine | the card above on a new mainboard, driver 620.85.02, no display, PCIe 4.0 x4, 62 GiB of RAM |
+| Ares | 749c735c (`dev/0.2`), `ARES_CUDA_ARCHS=120`, UD-Q4_K_XL (19.9 GiB of experts), `--ram 40G`, K and V in q8; 6 080 expert slots (59 %) |
+| Basalt | v0.11.0 (14a54d72, 2026-12-22), the release archive, its NVFP4 pack of 2026-12-15, `--resident-budget-gib 40 --kv int8` |
+| Runs | one exclusive hold each, the load 2 to 9 from the engines' own work; the same prompts from this repository, greedy, thinking off, 256 tokens a reply, context 140 000 |
+
+The files differ: the routed experts are Q4_K to Q6_K here (about 5.3 bits a weight) and NVFP4 there
+(4.5), and by Basalt's own measure the GGUF is the more exact one (KLD 0.0675 against 0.0721).
+
+### One conversation
+
+A B A B, both runs given; per depth a long prose prompt, then a code and a tool turn on top of it.
+
+| Decode, tokens/s (prose / code / tools) | 2K | 32K | 128K |
+| --- | --- | --- | --- |
+| Ares, no drafts | 61, 77 / 66, 76 / 70, 76 | 69, 71 / 74, 74 / 77, 76 | 63, 66 / 64, 65 / 70, 70 |
+| Basalt, no drafts | 108, 108 / 106, 106 / 108, 107 | 97, 98 / 108, 109 / 109, 108 | 75, 76 / 101, 102 / 103, 102 |
+| Ares, MTP | 113, 103 / 136, 131 / 147, 140 | 98, 87 / 133, 130 / 133, 122 | 79, 75 / 108, 138 / 116, 113 |
+| Basalt, DFlash2 | 198, 209 / 283, 272 / 360, 368 | 156, 179 / 355, 356 / 389, 324 | 97, 95 / 274, 317 / 252, 181 |
+| Basalt, MTP (one run) | 207 / 276 / 360 | 181 / 265 / 264 | 96 / 246 / 155 |
+| Ares, DFlash2 (one run) | 54 / 59 / 73 | 56 / 94 / 90 | 46 / 114 / 69 |
+
+With the MTP block both engines draft and accept about the same (prose at 2K: 155 to 169 of about 230,
+162 of 230), so the difference is the time of a window: about 25 ms here and 13 there.
+
+| Prompt | 2K | 16K | 32K | 128K |
+| --- | --- | --- | --- | --- |
+| Ares, cold, tokens/s | 796 (first of the server), 1 447 | 1 834, 1 847 | 1 925, 1 939 | 1 773, 1 706 |
+| Basalt, cold | 2 700, 2 693 | 7 088, 7 094 | 8 338, 8 323 | 8 579, 8 576 |
+| Ares, first token of a turn with 50 to 74 new tokens, s | 0.19 to 0.22 | 0.14 to 0.25 | 0.16 to 0.86 | 0.26 to 0.42 |
+| Basalt, the same | 0.19 to 0.48 | 0.19 to 0.46 | 0.18 to 0.46 | 0.23 to 0.50 |
+
+### Four agents at once
+
+`tools/agent-load.py`, 4 agents of 10 turns, the same work and tag, each engine with its drafter
+(MTP, DFlash2), order A B B A. The branch with several agents' prompts (`sched/agents-35b`) is not in
+this build. Basalt does not read `ignore_eos`: 1 and 9 of its 40 replies ended short.
+
+| | Ares | Basalt |
+| --- | --- | --- |
+| Turns a minute | 19.3, 19.1 | 37.5, 38.4 |
+| First token, median, s | 4.0, 4.3 | 2.2, 2.0 |
+| A prompt waits beside a reply, s of the run | 98.7 of 124.2, 94.2 of 125.4 | 34.0 of 64.1, 34.3 of 62.5 |
+| A reply alone, tokens/s | 63, 62 | 111, 121 |
+| Peak RAM with mapped files, GiB | 20.3, 20.5 | 16.7, 16.8 |
+
+So with several agents most of the run is prompts of 2K to 3K rows, not decode.
+
+### A decode step by its rows
+
+Ares: `qwen4exp_run --decode-at 2000,32000 --windows 1,4,8`, windows of the text's own next tokens; the
+kinds from `--breakdown` at 32K. Basalt: an nsys trace of 1, 4, 8 and 16 conversations of one row, the
+time by which each group moves the step on (its kernels overlap: at 4 rows 20.0 ms of kernels in 13.5).
+
+| ms | Ares, 1 / 4 / 8 rows | Basalt, 1 / 4 / 8 / 16 rows |
+| --- | --- | --- |
+| Step, median, 2K | 13.0 to 14.2 / 21.6 / 32.5 | 9.3 / 14.3 / 19.6 / 28.7 |
+| Step, median, 32K | 12.6 to 13.0 / 20.9 / 29.5 | |
+| Stream mixers | 1.98 / 3.18 / 4.96 | 0.94 / 1.21 / 1.33 |
+| Attention | 0.95 / 1.48 / 2.01 | 0.23 / 0.33 / 0.56 |
+| Dense, head and recurrent | 6.2 / 6.6 / 7.8 | 5.9 / 6.4 / 8.1 |
+| Routed experts, with router, exchange and the wait for the CPU | 4.8 / 8.1 / 13.0 | 1.9 / 5.4 / 8.2 |
+
+A step of Ares takes 8 rows at most (`MAX_BATCH`). 16 rows run on the kernels of prompts in 54.6 ms
+(experts 24.0, mixers 16.7, dense 11.7), no faster than two steps of 8.
+
+What the kernels say (nsys, `mixer_read_bench`, `few_rows_bench`):
+
+- **Mixers.** A step reads 81 of them, 4.5 MB each in Q8_0: 0.83 ms at the card's 430 GB/s. One row
+  takes 20.2 us a read (221 GB/s), 4 rows 34.9 and 8 rows 56.1, because the sums are f32 on the CUDA
+  cores and more than four rows read `down` twice. (The page of the 35B and #193 give the mixers as
+  644 MiB a step. That is their size in BF16; in Q8_0 the file has 347 MiB, so #193 ended at half the
+  bandwidth, not near it.)
+- **Attention of a sparse row** (`ares_attn_d256_r8`, past 2 048 cells): 99 us a layer at 1 row, 106 at
+  4, 146 at 8. 32 blocks run, and a warp walks 32 cells one after the other, so it waits on memory. The
+  tensor-core kernel on as many dense cells takes 17 us; Basalt's sparse one 14, and 15 for its merge.
+  Tried in a scratch build, A B A B: those rows on today's tensor-core kernel bring attention from 0.95
+  to 0.66 ms at 1 row, 1.48 to 1.25 at 4, 2.01 to 1.92 at 8. For the rows of a prompt that kernel is
+  slower (666 against 475 ms at 8 192 rows).
+- **Dense matrices** are at the bandwidth at 1 row. The mixture keeps the file's layout, whose rate
+  falls with the rows. In the device layout, which only the dense pipeline uses, Q8_0 and Q6_K stay at
+  417 to 437 GB/s from 1 to 16 rows: the head 1.00 ms instead of 1.37 at 8 rows and 1.01 instead of 1.89
+  at 16, a 4096 x 2048 product 21.4 instead of 26.3 and 23.9 instead of 39.1 us.
+- **Programmatic launches** are worth little: in a chain of dependent products (scratch bench) at most
+  0.5 us a launch, and nothing from 1 MB on.
+
+### A prompt
+
+The server reading the 16K prompt under nsys (`--drafters none`): 7.88 s, the device busy for 7.19, the
+link for 1.33 (9.2 GB). It goes through a layer in micro-batches of 512 rows. Kernel time of the prompt:
+
+| s of the 16K prompt | Ares | Basalt (1.58 s in all) |
+| --- | --- | --- |
+| Stream mixers | about 2.2 | 0.35 |
+| Routed experts | 1.36 | 0.48 |
+| Dense int8 products | 1.03 | in the rest |
+| Attention of sparse rows, with the block scores | 1.01 | 0.38 |
+| Record and attention plan copied over the link | 0.75 | |
+| Recurrent layers | 0.36 | 0.12 |
+
+One micro-batch of a layer takes 3.87 ms before its routed experts, and the two mixer reads are 1.76 of
+them. One read, in us: the write and norm 126, its f16 copy 51, `down` 239, the squash and its copy 18,
+`up` 80, a second f16 copy 84, `inject` 217, the gated mean 65. `down` has 256 outputs and `inject` 4, so
+the tile kernel starts 8 blocks and 4 on 36 multiprocessors, each walking 8 192 values. By themselves
+(`prefill_bench`, 512 rows, f16): 256 x 8192 in 238 us, 256 x 1024 in 32. So the sum over K cut into
+eight pieces would take the two from 456 us to about 65.
+
+The copy is 4 MB a micro-batch and layer (0.64 ms on this x4 link) once a row reads past 2 048 cells, for
+the recurrent layers too, which have no attention plan.
+
+A pass of 2 048 rows with the experts in the tiers takes 0.90 s: mixers 0.19, dense 0.13, recurrent
+0.05, attention 0.02, experts 0.51, of which their kernels are 0.19 and the rest the wait for the CPU's
+experts.
+
+### FP4 beside today's products
+
+17408 x 5120 with 512 rows, and the experts of one 35B layer (`prefill_bench`; Basalt's kernels in
+our bench of d2a53006, run again on this driver):
+
+| | ms | TOPS |
+| --- | --- | --- |
+| Ares, NVFP4 weights, f16 with f16 sums (the path the load takes) | 1.59 | 58 |
+| Ares, Q8_0, int8 | 1.58 | 58 |
+| Basalt, Q8_0 W8A8 (TMA) | 0.98 | 94 |
+| Basalt, NVFP4 W4A4, one activation term, with its rounding | 0.31 | 291 |
+| Basalt, 35B experts of a layer, W4A4, 512 / 1024 / 4096 rows | 1.23 / 1.27 / 2.03 | 21 / 41 / 102 |
+| Ares, 35B experts of a layer (UD-Q4_K_XL, in the runs above), 2048 / 8192 rows | 4.7 / 16.7 | |
