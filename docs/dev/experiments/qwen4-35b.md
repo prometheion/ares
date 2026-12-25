@@ -2831,8 +2831,10 @@ the builds.
 
 The question: do several agents finish as many turns a minute on Ares as on Strata, on the same machine.
 Swift's IQ3_XXS, the RTX 4070 alone, a budget of 12 GiB for both engines, `tools/agent-load.py` with
-replies of fixed lengths, MTP on both, K and V in q8. Strata 0.2.38 in its default mode, with a logit bias
-against the end tokens so that its replies are as long. Every run is alone on the machine
+replies of fixed lengths, K and V in q8. Ares drafts with the MTP block. Strata 0.2.38 runs in its default
+mode, with a logit bias against the end tokens so that its replies are as long: with its MTP block it drafts for one
+request alone, not with several at once. Its option for that, `--batch-mtp`, was not in these runs; in noisy shared ones
+of 2026-12-22 it was slower than the default once and faster once. Every run is alone on the machine
 (`gpu.sh exclusive`, load 4 to 8) unless it says shared.
 
 ### Where the time went on main
@@ -2860,6 +2862,10 @@ An upload is timed by the device's clock and priced by the byte, transit's uploa
 a prompt's first pass are read from the moment its request takes a slot. And a prompt lets at most about
 its own length of later prompts go ahead of it (before: the shortest first, and one that had waited
 eight prompt steps before it).
+
+The first build of that order, the one in this table, counted what went ahead anew after each step of a
+prompt, so one of many passes could wait for many times its length; and a short request beside a paused pass
+waited when another long prompt did. Both are mended ("The order mended" below).
 
 | Turns a minute | Main bb8cb149 | The branch | Strata |
 | --- | --- | --- | --- |
