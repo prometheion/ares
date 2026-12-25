@@ -52,6 +52,7 @@ the release's notes.
 - Several agents on Qwen4-35B finish about 17 % more turns a minute, one agent about 28 % more, and a long prompt no longer waits behind any number of shorter ones (#0)
 - On Vulkan a mixture's reply beside idle conversations that fill VRAM is 5 to 8 % faster: their pages change places with its own (#551)
 - Muse Glimmer writes faster with its DFlash2 drafter, 6 to 53 % by text with UD-Q4_K_XL on a tensor split over two cards: the model's logit scale and soft cap no longer change what drafts are picked by (#549)
+- `--generation-floor` is 15 tokens/s by default, not 20: prompts beside replies are read sooner, by 15 to 17 % for a 27K prompt beside a reply (#553)
 
 ### Bug fixes
 

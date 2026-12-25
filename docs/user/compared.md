@@ -159,9 +159,9 @@ Jev mode needs no decision model of its own: the chat model that is loaded answe
 ## Several users at once
 
 Ares serves `--parallel` sequences at once (4 by default), each with its own context; prompts are
-read in pieces between rounds, `--generation-floor` (20 tok/s by default) reserves the
+read in pieces between rounds, `--generation-floor` (15 tok/s by default) reserves the
 generating requests a share of the devices' time (the prompt gets the rest, and at least half;
-it is not a guarantee of 20 tok/s, which a model that decodes slower alone cannot reach: the
+it is not a guarantee of 15 tok/s, which a model that decodes slower alone cannot reach: the
 Flash-Next from the SSD below decodes 8 to 9), and `priority` lets short requests go first
 ([features.md](features.md#speed), [options.md](options.md#the-line-of-requests)).
 
