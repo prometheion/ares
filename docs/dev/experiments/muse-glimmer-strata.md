@@ -261,11 +261,40 @@ best tokens and the rest. The *swing* is how far the distance between two tokens
 the reference gives more than 1 %.
 
 **The reference is right.** Over all 1024 rows of the code at 1K its mean KL against the CPU reference (f64 sums)
-is 4.6e-6, the largest swing 0.22. At 8K the CPU reference was not run.
+is 4.6e-6, the largest swing 0.22. That run ends before the window of 2048 cells does, so the first 6 blocks were
+also compared over 3584 rows of the prose, one row a step from row 1024 on. The residual of the exact path is 0.3e-3
+to 0.8e-3 of its length from the CPU reference's (medians after each block) before row 2048, and the same after it.
+With q8 the device is 1.5e-3 to 4.1e-3 away, and the CPU reference with K and V put through the q8 of `ares-quant`
+1.5e-3 to 4.1e-3, again on both sides. So the window and its ring are read right, in both formats. llama.cpp's
+distance does not grow with the position either.
+
+**But it is not exact at every row.** All blocks were compared with the CPU reference over the first 1616 rows of
+the prose at 8K:
+
+| Against the CPU reference | mean KL, rows 0 to 1456 | rows 1457 to 1615 | swing at row 1457 | at row 1604 |
+| --- | ---: | ---: | ---: | ---: |
+| exact, shares 0.580 (the reference of the tables here) | 2.7e-6 | 9.9e-4 | 1.42 | 1.55 |
+| exact, shares 0.577 | 2.8e-6 | 1.1e-3 | 1.55 | 1.54 |
+| exact, split by layers | 2.7e-6 | 3.9e-4 | 1.03 | 0.14 |
+| fast products, K and V in f16 | 3.5e-6 | 3.9e-4 | 1.04 | 0.18 |
+| the default, shares 0.580 | 1.1e-4 | 1.0e-3 | 1.46 | 0.06 |
+| the default, shares 0.577 | 1.1e-4 | 8.6e-4 | 1.20 | 0.14 |
+| llama.cpp, K and V in f16 | 1.3e-3 | 2.0e-3 | 1.31 | 1.62 |
+
+Row 1457 magnifies like token 61, and the rows after it read its K and V. Read one row a step from row 1424 on, two
+loads with exact products and shares of 0.580 and 0.577 have residuals 0.3e-3 of their length apart after 12
+blocks, 0.8e-3 after 16, 51e-3 after 20, 340e-3 after 24 and more than their length after 28. The case with shares
+of 0.50 then gives the CPU reference's five best tokens at row 1457 to 0.06 nats, and all three give its row 1604
+to 0.1 nats. So no path keeps to one side: which one is near the CPU at such a row changes with the shares and the
+step's width. For the table below that means that differences under about 4e-5 say nothing, and that a row over
+1 nat can be the reference's own: row 1604 counts against every default case, though each of them is 0.1 to
+0.5 nats from the CPU there.
 
 | Against the exact path, 8K | mean KL, prompt (16384 rows) | mean KL, reply (384 rows) | swing, 99 % of the prompt's rows below | rows of all 16768 that swing over 1 nat |
 | --- | ---: | ---: | ---: | ---: |
 | exact, other shares (0.577) | 1.1e-5 | 1.4e-5 | 0.07 | 0 |
+| exact, shares 0.50 | 5.9e-6 | 1.5e-5 | 0.05 | 0 |
+| exact, split by layers | 3.8e-5 | 2.0e-5 | 0.12 | 2 |
 | fast products, K and V in f16 | 4.6e-5 | 4.7e-5 | 0.14 | 2 |
 | the same, V in q8 | 7.8e-5 | 1.8e-4 | 0.18 | 4 |
 | the same, K in q8 | 2.1e-4 | 2.8e-4 | 0.28 | 8 |
@@ -273,13 +302,18 @@ is 4.6e-6, the largest swing 0.22. At 8K the CPU reference was not run.
 | **the default formats**, shares 0.580 | 1.9e-4 | 2.6e-4 | 0.28 | 3 |
 | shares 0.577 | 1.8e-4 | 5.5e-4 | 0.29 | 4 |
 | shares 0.581 | 1.9e-4 | 2.6e-4 | 0.28 | 4 |
+| shares 0.50 | 2.3e-4 | 4.8e-4 | 0.30 | 12 |
+| shares 0.64 | 2.3e-4 | 3.1e-4 | 0.29 | 6 |
+| split by layers | 2.0e-4 | 3.5e-4 | 0.27 | 4 |
 | shares 0.580, the head in the file's layout | 1.9e-4 | 2.6e-4 | 0.28 | 3 |
 | shares 0.580, every matrix in the file's layout | 1.9e-4 | 6.0e-4 | 0.28 | 4 |
 | llama.cpp 50283ac, CPU, K and V in f16 | 1.2e-3 | 2.1e-3 | 0.56 | 11 |
 
-Every default case has its matrices in the device layout unless it says otherwise. The swing of the median row
-is 0.04 nats by default and 0.13 in llama.cpp. Of the 16384 picks of the prompt, 80 to 88 differ from the
-exact path's, at most 4 of them by more than 0.25 nats; in llama.cpp 306 and 16.
+Every default case has its matrices in the device layout unless it says otherwise. The largest single swing on a
+prompt's row is 1.6 to 2.1 nats by default, 1.7 with exact products split by layers, 5.7 with K alone in q8 and
+4.3 in llama.cpp. The swing of the median row is 0.04 nats by default and 0.13 in llama.cpp. Of the 16384 picks of
+the prompt, 80 to 88 differ from the exact path's with the shares of the three loads, at most 4 of them by more
+than 0.25 nats; in llama.cpp 306 and 16.
 
 - **The one matrix in the other layout was the 4070's part of the output head** (419 MiB). It does nothing: with
   the head in either layout the reply's logits are the same to a mean KL of 1.6e-6, and token 61 the same to
@@ -287,6 +321,8 @@ exact path's, at most 4 of them by more than 0.25 nats; in llama.cpp 306 and 16.
 - **The shares do it, but not by an error of theirs.** With exact products and f16 K and V, 0.577 and 0.580
   agree at token 61 to 0.04 nats. With q8 the two loads differ as much from each other (2.1e-4) as each does
   from the reference: their q8 errors have the same size and little in common.
+- **Nor is it an error that grows with the share.** At 0.50 and 0.64, far from what a load measures, q8 loses about
+  as much, and as much split by layers, where nothing is summed between the cards.
 - **How that comes about.** The residuals of the two loads are the same bits after 2 blocks. They differ by 9e-8 of
   their length after 3 blocks, by 2e-3 after 8 and by 4e-3 to 5e-3 after 16, which is q8's own error at that
   depth. A value of K that falls to the next code changes by a whole step, and that moves values of the later
@@ -319,8 +355,8 @@ one row a step, in thousandths of its length):
 
 In every path the row's error grows 10 to 65 times between 16 and 48 blocks; by default a common row's doubles
 there. So the model does it, and it does it to the smallest rounding too. The exact path prefers "0" by 0.40 nats,
-llama.cpp by 0.37, f16 K and V by 0.40, the default with 0.580 by 0.57 and with 0.581 by 0.51; the default with
-0.577 prefers "4" by 0.92. The logit scale is not the cause: it divides an error by five, and the soft cap
+llama.cpp by 0.37, f16 K and V by 0.40, the default with 0.580 by 0.57, with 0.581 by 0.51, with 0.64 by 0.61 and split by
+layers by 0.38; the default with 0.577 prefers "4" by 0.92 and with 0.50 by 0.80. The logit scale is not the cause: it divides an error by five, and the soft cap
 shrinks it further. But the logits are large before it (a row's best is 170 in the median), so an error of 1 %
 in the last residual is still some hundredths of a nat behind both.
 
@@ -380,4 +416,5 @@ Ordered by gain over size and risk. Expected numbers are estimates from the tabl
 
 - Anything on class 12.0 and any IQ3_XXS file, so also what item 1 gives the tester.
 - The KL of an int8 panel and of NVFP4 prompts.
-- Glimmer's exact path against the CPU reference past 1024 tokens, the 27B's at all, and the rounding on Vulkan.
+- All blocks of Glimmer's exact path against the CPU reference past 1616 tokens, the 27B's at all, and the
+  rounding on Vulkan.
