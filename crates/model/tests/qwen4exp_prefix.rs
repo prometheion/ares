@@ -29,7 +29,7 @@ use ares_gguf::Gguf;
 use ares_gpu::{Cuda, GpuDevice};
 use ares_model::qwen4exp::Config;
 use ares_model::qwen4exp::device::{MixtureGpu, ModelOptions, Options, Qwen4Exp, Spread};
-use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
+use ares_model::qwen4exp::synthetic::{Shape, Synthetic};
 use ares_runtime::{FarPrice, GpuConfig, Model, Runtime, RuntimeConfig, Snapshot, SsdConfig};
 use common::gpu::enabled;
 use common::model::{Answer, Wrapped, byte_tokenizer, submit_words};
