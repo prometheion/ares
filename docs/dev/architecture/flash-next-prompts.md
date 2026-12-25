@@ -347,13 +347,14 @@ every other request waiting for seconds.
   its rows again in its turn: alone when nothing else runs (no time bound); else in the share's turns
   for prompts, for about `piece_ms` (650 ms) beside generation, without a bound while nothing
   generates.
-  - *Who goes first in such a turn.* Another prompt goes first only when it is the planner's first
-    (by priority, then the fewest rows left less those that went ahead of it) and a piece of the own rows reads it
-    whole (a short request is answered between the pass's pieces), or when its priority is better
-    (it is then read in pieces). Every other prompt waits for the paused pass and is then read in a
-    pass of its own (`Conductor::step`, `first_prompt`). The paused prompt counts with the rows of
-    its step and after; a pass that holds a prompt's last row leaves its sequence with every cell,
-    and still counts as a prompt.
+  - *Who goes first in such a turn* (`Conductor::beside_the_paused`). Another prompt of the same
+    priority goes first when a piece of the own rows reads it whole: a short request is answered
+    between the pass's pieces, whatever other long prompts wait. That holds until as many prompt
+    rows were read beside the pass as it has, so short requests that never end do not hold it for
+    ever. A prompt of a better priority goes first at any length (a long one in pieces). Every
+    other prompt waits for the paused pass and is then read in a pass of its own. Tests:
+    `tests/cache/prefix.rs` `a_short_request_beside_a_paused_pass_is_read_whatever_else_waits`,
+    `short_requests_beside_a_paused_pass_read_no_more_rows_than_it_has`.
   - *Why the others wait.* No other wide step runs while one is paused (the model keeps one paused
     pass and its loan). A piece of a long prompt brings about as many experts as its pass brings
     for all its rows, on the few slots the loan leaves: two 8000-row prompts read at once in pieces

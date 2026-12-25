@@ -198,7 +198,8 @@ and the host that brings it must still be running.
   has its rows read from the moment the request takes its slot (`Model::prompt_waits`), as
   guesses: behind every read a step waits for, with half of the feed's window of read buffers,
   until the pass asks for them. The feed keeps two reads ahead at once, a generating round's and
-  a prompt's, and those of at most eight prompts that wait (16 384 tokens together); a step that comes out shorter than said takes the start of
+  a prompt's, and those of at most eight prompts that wait (16 384 tokens together; naming their rows takes the conductor's
+  thread 5 ms for 2000 tokens, measured, so about 40 ms at the bound, in which no step starts); a step that comes out shorter than said takes the start of
   them, and one that comes out wider takes them and reads only the rows past them. A pass waits for its rows only at the layer that reads them (`fetch_rows`), or before it
   pauses, since a step between its pieces asks for rows of its own.
 - *Begin and end.* The first part to reach a step begins it for the store, the last ends it. A

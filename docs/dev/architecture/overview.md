@@ -257,9 +257,10 @@ drafts that pay) or a **piece** of a prompt.
 
 - **A round** keeps its rows' inputs for the commit and has room for its windows only, so prompt
   rows never share a step with draft rows.
-- **A piece** takes prompts by better priority, then the shortest, where a prompt's rows count
-  less the rows of others read while it waited: at most about its own length of later prompts
-  goes ahead of it. The newest
+- **A piece** takes prompts by better priority, then by their turns. A prompt's turn is set when
+  it takes its slot, as the prompt rows read until then and its own (`ares_sched::Request::turn`):
+  of two that come together the shorter goes first, and at most about its own length of later
+  prompts goes ahead of one, all the steps it is read in together. The newest
   token of every generating sequence rides along without drafts, at a token a step.
 - **The size of a piece.** A prompt read alone (nobody generates, no other prompt started)
   takes the widest step, `--batch-size` rows, which a mixture may run on VRAM its expert slots
