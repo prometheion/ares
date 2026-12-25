@@ -43,8 +43,8 @@ use crate::blocks::head::runs_of;
 use crate::blocks::rows::TableShape;
 use crate::dense::Shape;
 use crate::dense::tensors::{
-    Columns, DraftBlock, GateTensors, InboundTensors, MixerTensors, MtpTensors, StreamMixerTensors,
-    Tensors,
+    AttentionTensors, Columns, DraftBlock, GateTensors, InboundTensors, MixerTensors, MtpTensors,
+    StreamMixerTensors, Tensors,
 };
 use crate::files::Matrix;
 use crate::lora::LoraSet;
@@ -781,6 +781,20 @@ fn draft_head_of(plan: &DraftPlan, head: &HeadW) -> Result<Mat, ModelError> {
     Ok(draft_head)
 }
 
+/// Refuses, by its name, an attention the MTP layer does not compute: its step reads the gate
+/// from the queries' matrix and rotates halves of a head against each other.
+fn check_mtp(c: &Shape, a: &AttentionTensors<'_>) -> Result<(), ModelError> {
+    let what = match a.gate {
+        GateTensors::Own(_) => "an output gate in a matrix of its own",
+        GateTensors::None => "no output gate",
+        GateTensors::InQuery if c.attention.rope.normal => "rotated values in adjacent pairs",
+        GateTensors::InQuery => return Ok(()),
+    };
+    Err(ModelError::Invalid(format!(
+        "a next-token-prediction block whose attention has {what} is not implemented"
+    )))
+}
+
 /// Lays out the MTP block: the model's next-token-prediction block with all
 /// its heads, and the draft head as the first rows of `head`.
 fn mtp<'g, B: Gpu>(
@@ -798,6 +812,7 @@ fn mtp<'g, B: Gpu>(
                 .into(),
         ));
     }
+    check_mtp(c, &n.attention)?;
     let draft_head = draft_head_of(plan, head)?;
     let (d, ac) = (c.n_embd, &c.attention);
     let a = &n.attention;
@@ -1259,6 +1274,29 @@ mod tests {
         for (i, (a, b)) in one.iter().zip(&cut).enumerate() {
             assert!(a == b, "tensor {i} at {} differs in the cut arena", laid.items[i].at);
         }
+    }
+
+    /// The MTP layer computes one form of attention: another the description can say is refused
+    /// by its name, not computed as that one.
+    #[test]
+    fn an_mtp_block_of_another_attention_is_refused_by_name() {
+        let cases = crate::synthetic::made_up("qwen35");
+        let case = cases.iter().find(|case| case.name == "attention").unwrap();
+        let dir = ares_testing::temp::TempDir::new("dense-load-mtp");
+        let gguf = Gguf::open(dir.file("model.gguf", &case.file)).unwrap();
+        let (mut shape, tensors) = case.describe(&gguf);
+        let MixerTensors::Attention(attention) = &tensors.layers[0].mixer else {
+            panic!("the first layer is an attention layer");
+        };
+        let with = |gate| AttentionTensors { gate, ..attention.clone() };
+        let refused =
+            |c: &Shape, a: &AttentionTensors<'_>| check_mtp(c, a).unwrap_err().to_string();
+        assert!(check_mtp(&shape, attention).is_ok());
+        let own = with(GateTensors::Own(attention.v));
+        assert!(refused(&shape, &own).contains("an output gate in a matrix of its own"));
+        assert!(refused(&shape, &with(GateTensors::None)).contains("no output gate"));
+        shape.attention.rope.normal = true;
+        assert!(refused(&shape, attention).contains("rotated values in adjacent pairs"));
     }
 
     #[test]
