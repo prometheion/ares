@@ -343,7 +343,9 @@ impl Server {
             window_rows: 4,
             checkpoint_prompt_interval: PAGE,
             checkpoint_generation_interval: PAGE,
-            cache_ram: 16 * checkpoint,
+            // Room for the checkpoints of both conversations of a test: with 16 places the
+            // second evicts the first page's, and a prompt that shares it replays it.
+            cache_ram: 32 * checkpoint,
             ..RuntimeConfig::default()
         };
         let trace = Arc::new(Trace::default());
@@ -550,19 +552,17 @@ async fn a_conversation_whose_client_sends_the_reasoning_back_computes_only_the_
     let mut server = Server::start(&model, Some(&template)).await;
     let mut stopped = 0;
     let mut turns = 0;
-    let mut replayed = 0;
     for kind in [Kind::Short, Kind::Long] {
         let first = server.reported;
         let answers = conversation(&mut server, kind, true).await;
         // The template's instructions are the first page of every prompt: the second
-        // conversation reads the K and V of it from the cache. No checkpoint holds the
-        // state there, so those rows are replayed, and no others.
+        // conversation takes that page from the cache and goes on from the checkpoint at
+        // its end.
         let begin = &answers[0];
-        assert!(u64::from(begin.report.replayed_rows) <= begin.cached(), "{:?}", begin.report);
         if !real && kind == Kind::Long {
             assert!(begin.cached() >= u64::from(PAGE), "no page is shared: {:?}", begin.report);
         }
-        replayed += u64::from(begin.report.replayed_rows);
+        assert_eq!(begin.report.replayed_rows, 0, "turn 1: nothing is replayed");
         for answer in &answers {
             assert!(!answer.reasoning.is_empty(), "the model thought: {answer:?}");
             assert!(!answer.content.contains("</think>") && !answer.reasoning.contains("</think>"));
@@ -605,9 +605,9 @@ async fn a_conversation_whose_client_sends_the_reasoning_back_computes_only_the_
     if real {
         assert!(stopped >= 1, "{stopped} of {turns} replies ended with the end token");
     }
-    // The counters say the same: the cache was used four times, and nothing but
-    // the beginning of a conversation was replayed in the whole run.
-    assert_eq!(server.metric("replayed_rows_total").await, replayed);
+    // The counters say the same: the cache was used four times, and nothing was
+    // replayed in the whole run.
+    assert_eq!(server.metric("replayed_rows_total").await, 0);
     assert!(server.metric("prefix_hits_total").await >= 4);
     assert_eq!(server.metric("requests_finished_total").await, 6);
 }
