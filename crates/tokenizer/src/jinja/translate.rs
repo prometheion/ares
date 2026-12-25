@@ -330,10 +330,10 @@ impl<'a> Translator<'a> {
                     Expr::GetAttr(attr) => self.namespace_target(attr),
                     target => self.target(target),
                 };
-                let mut filters = s.filter.as_ref().map(|filter| self.expr(filter));
-                if let (Expr::GetAttr(_), Some(last)) = (&target, filters.take()) {
-                    filters = Some(filter("kept", last, vec![], span));
-                }
+                let filters = s.filter.as_ref().map(|filters| match &target {
+                    Expr::GetAttr(_) => filter("kept", self.expr(filters), vec![], span),
+                    _ => self.expr(filters),
+                });
                 let body = self.collected(&s.body);
                 Stmt::SetBlock(Spanned::new(ast::SetBlock { target, filter: filters, body }, span))
             }

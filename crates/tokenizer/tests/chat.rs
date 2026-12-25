@@ -687,6 +687,11 @@ fn runs_the_wider_dialect_as_llama_cpp_and_python_do() {
             "{% set x %}a{{ 1 }}{% endset %}[{{ x }}]{% set ns = namespace() %}{% set ns.y %}b{% endset %}{{ ns.y }}",
             "[a1]b",
         ),
+        (
+            "{% set x | upper | replace('A', 'c') %}ab{% endset %}{{ x }}\
+             {% set ns = namespace() %}{% set ns.y | upper %}b{% endset %}{{ ns.y }}",
+            "cBB",
+        ),
         ("{% filter upper %}a{{ 'b' }}{% endfilter %}", "AB"),
         (
             "{% for i in range(5) %}{% if i == 1 %}{% continue %}{% endif %}\
