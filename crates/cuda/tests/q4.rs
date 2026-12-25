@@ -2609,6 +2609,7 @@ const NGRAM_REAL: NgramShape = NgramShape {
     heads: 16,
     row_dim: 160,
     ty: GgmlType::IQ4_NL,
+    factor: 1.0,
     conv_kernel: 4,
     dilation: 3,
 };
@@ -2618,6 +2619,7 @@ const NGRAM_SMALL: NgramShape = NgramShape {
     heads: 3,
     row_dim: 32,
     ty: GgmlType::IQ4_NL,
+    factor: 1.0,
     conv_kernel: 3,
     dilation: 2,
 };
@@ -2638,6 +2640,7 @@ fn the_ngram_rows_of_every_weight_type_are_decoded() {
                 heads: 2,
                 row_dim: 256,
                 ty,
+                factor: 1.0,
                 conv_kernel: 4,
                 dilation: 3,
             };

@@ -277,7 +277,7 @@ where
     let (h, rows) = hidden;
     let us_head = time::<B>(device, &stream, &busy, a.iters, || {
         drafter
-            .head_product(&kernels, &stream, head_ty, range, head.ptr(), h, rows)
+            .head_product(&kernels, &stream, head_ty, range, head.ptr().into(), h, rows)
             .map_err(|e| e.to_string())
     });
     let us_select = time::<B>(device, &stream, &busy, a.iters, || {

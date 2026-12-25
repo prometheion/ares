@@ -7,17 +7,39 @@
 //! the values must describe a model that the reference can run.
 
 use ares_core::GgmlType;
-use ares_gguf::Gguf;
+use ares_gguf::{Gguf, TensorInfo};
 
 use crate::files::{FileError, Keys, MAX_BLOCKS, vocabulary};
 use crate::qwen4exp::error::{Error, Result};
 
-/// The tensor of the n-gram table: the one tensor a table file of its own may carry
-/// (`--ngram-table`).
+/// The tensor of the n-gram table: what a table file of its own carries (`--ngram-table`).
 pub const NGRAM_TABLE: &str = "per_layer_token_embd.weight";
+
+/// What the rows of the n-gram table are multiplied by, where a file has it (FP8 tables of
+/// llama.cpp's converter), and so what a file of the table alone may hold beside it.
+pub const NGRAM_TABLE_SCALE: &str = "per_layer_token_embd.scale";
 
 /// The architecture name in `general.architecture` and the prefix of its keys.
 pub const ARCHITECTURE: &str = "qwen4exp";
+
+/// The factor of the n-gram table's rows: 1 where the file has none.
+fn ngram_table_factor(gguf: &Gguf, table: &TensorInfo) -> Result<f32> {
+    let Some(info) = gguf.tensor(NGRAM_TABLE_SCALE) else { return Ok(1.0) };
+    let factor = match gguf.data(info).as_chunks::<4>().0 {
+        [one] if info.ty == GgmlType::F32 => f32::from_le_bytes(*one),
+        _ => f32::NAN,
+    };
+    if !factor.is_finite() {
+        return Err(FileError::MatrixScale {
+            name: info.name.clone(),
+            weight: table.name.clone(),
+            ty: table.ty,
+            dims: info.dims.as_slice().to_vec(),
+        }
+        .into());
+    }
+    Ok(factor)
+}
 
 /// Every key under `qwen4exp.` that the implementation knows.
 const KNOWN_KEYS: &[&str] = &[
@@ -226,6 +248,8 @@ pub struct Ngram {
     pub table_rows: u64,
     /// The type the file stores the table's rows in (IQ4_NL in the real file).
     pub table_type: GgmlType,
+    /// What the decoded values of the table are multiplied by ([`NGRAM_TABLE_SCALE`]).
+    pub table_factor: f32,
 }
 
 impl Ngram {
@@ -684,6 +708,7 @@ impl Config {
             head_offset: keys.required_uints("ple.head_offsets")?,
             table_rows: dims.get(1).copied().unwrap_or(1),
             table_type: table.ty,
+            table_factor: ngram_table_factor(gguf, table)?,
         };
         if dims.len() != 2 || dims[0] != ngram.row_dim as u64 {
             return inconsistent(format!(

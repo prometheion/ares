@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ares_core::Ledger;
+use ares_gpu::WeightPtr;
 use ares_gpu::{Arena as DeviceArena, Device as _, Kernels as _, Stream as _};
 use ares_gpu::{
     Cuda, DevicePtr, EmbedRows, Gpu, KeptRows, Precision, RecurrentShape, WeightLayout,
@@ -323,9 +324,9 @@ impl<B: Gpu> DeviceWeights<B> {
         self.arena.ptr(at)
     }
 
-    /// The address of a matrix.
-    pub fn mat(&self, m: &Mat) -> DevicePtr {
-        self.at(m.at)
+    /// A matrix as the products take it: its address and its factor.
+    pub fn mat(&self, m: &Mat) -> WeightPtr {
+        WeightPtr { at: self.at(m.at), factor: m.factor }
     }
 
     /// The bytes of the arena.
@@ -339,7 +340,7 @@ impl<B: Gpu> DeviceWeights<B> {
     pub fn embed_rows(&self, staged: DevicePtr) -> Option<EmbedRows> {
         let EmbedW { table, kept, .. } = self.embedding?;
         let kept = kept.map_or(KeptRows::NONE, |k| KeptRows {
-            rows: self.mat(&k.rows),
+            rows: self.at(k.rows.at),
             tokens: k.tokens.map_or(DevicePtr::NULL, |at| self.at(at)),
             count: k.rows.n_out,
         });

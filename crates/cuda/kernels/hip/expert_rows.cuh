@@ -65,7 +65,7 @@ template <class T, class P, int NB>
 static __device__ __forceinline__ void ares_er_gate_up_amd(
     const uint64_t* __restrict__ expert_addr, uint32_t up_offset, uint8_t* plan_bytes, const __half* __restrict__ xh,
     const float* __restrict__ xscale, __half* __restrict__ hidden, float* __restrict__ hscale, uint32_t n_embd, uint32_t n_ff,
-    uint32_t n_experts, uint32_t n_pairs) {
+    uint32_t n_experts, uint32_t n_pairs, const float4* __restrict__ expert_factors) {
     constexpr uint32_t NMAX = 8 * NB;
     constexpr int NC = (NB + 1) / 2;       // groups of columns
     constexpr int C = NB == 1 ? 8 : 16;    // columns of a group that exist
@@ -153,20 +153,22 @@ static __device__ __forceinline__ void ares_er_gate_up_amd(
     }
 
     // The hidden values: silu(gate) * up of the rows g and g + 8, g = 4 half + i.
+    const float3 by = ares_expert_factors<T>(expert_factors, item.expert);
     float h0[NC][4], h1[NC][4];
 #pragma unroll
     for (int nc = 0; nc < NC; nc++) {
         if (nc * 16u < count) {
             const uint32_t col = nc * 16 + row;
             const float s = col < count ? xscale[rows_sm[col < NMAX ? col : 0]] : 0.0f;
+            const float sg = s * by.x, su = s * by.y;
             float g0[4], g1[4], u0[4], u1[4];
             P::rows(sum[0][nc], g0, g1);
             P::rows(sum[1][nc], u0, u1);
             float m = 0.0f;
 #pragma unroll
             for (int i = 0; i < 4; i++) {
-                h0[nc][i] = ares_silu(g0[i] * s) * (u0[i] * s);
-                h1[nc][i] = ares_silu(g1[i] * s) * (u1[i] * s);
+                h0[nc][i] = ares_silu(g0[i] * sg) * (u0[i] * su);
+                h1[nc][i] = ares_silu(g1[i] * sg) * (u1[i] * su);
                 m = fmaxf(m, fmaxf(fabsf(h0[nc][i]), fabsf(h1[nc][i])));
             }
             m = fmaxf(m, ares_ht_other(m, 16));
@@ -225,7 +227,8 @@ template <class D, class P, int NB>
 static __device__ __forceinline__ void ares_er_down_amd(
     const uint64_t* __restrict__ expert_addr, uint32_t down_offset, uint8_t* plan_bytes, const __half* __restrict__ hidden,
     const float* __restrict__ hscale, const float* __restrict__ factors, unsigned long long* __restrict__ sum,
-    float* __restrict__ scratch, uint32_t n_ff, uint32_t n_embd, uint32_t n_experts, uint32_t n_pairs, uint32_t atomic) {
+    float* __restrict__ scratch, uint32_t n_ff, uint32_t n_embd, uint32_t n_experts, uint32_t n_pairs, uint32_t atomic,
+    const float4* __restrict__ expert_factors) {
     using H = ErHalfOf<D>;
     constexpr uint32_t NMAX = 8 * NB;
     constexpr int NC = (NB + 1) / 2;
@@ -260,11 +263,13 @@ static __device__ __forceinline__ void ares_er_down_amd(
     const uint32_t row = lane & 15, half = lane >> 4;
     const uint32_t steps = n_ff >> 6;
 
-    // As in ares_er_down: a pair's weight carries the power of two of its row's fixed point.
+    // As in ares_er_down: a pair's weight carries the power of two of its row's fixed point and
+    // the factor of the expert's matrix.
+    const float3 by = ares_expert_factors<D>(expert_factors, item.expert);
     for (uint32_t i = threadIdx.x; i < NMAX; i += ARES_ER_THREADS) {
         const uint32_t r = i < count ? plan.pair_row()[item.first + i] : 0;
         rows_sm[i] = r;
-        weight_sm[i] = i < count ? ldexpf(plan.pair_weight()[item.first + i], ares_er_sum_shift(factors[r])) : 0.0f;
+        weight_sm[i] = i < count ? ldexpf(plan.pair_weight()[item.first + i] * by.z, ares_er_sum_shift(factors[r])) : 0.0f;
     }
     if (D::TABLE_BYTES > 0) {
         D::init(tab);
@@ -374,15 +379,16 @@ static __device__ __forceinline__ void ares_er_down_amd(
 #define ARES_ER_GATE_UP_KERNEL(NAME, T, NB, STAGES)                                                         \
     extern "C" __global__ void __launch_bounds__(ARES_ER_THREADS) NAME(                                   \
         const uint64_t* expert_addr, uint32_t up_offset, uint8_t* plan, const __half* xh, const float* xscale, \
-        __half* hidden, float* hscale, uint32_t n_embd, uint32_t n_ff, uint32_t n_experts, uint32_t n_pairs) { \
+        __half* hidden, float* hscale, uint32_t n_embd, uint32_t n_ff, uint32_t n_experts, uint32_t n_pairs, \
+        const float4* expert_factors) {                                                                    \
         ares_er_gate_up_amd<T, ErProduct, NB>(expert_addr, up_offset, plan, xh, xscale, hidden, hscale, n_embd, \
-                                              n_ff, n_experts, n_pairs);                                   \
+                                              n_ff, n_experts, n_pairs, expert_factors);                   \
     }
 #define ARES_ER_DOWN_KERNEL(NAME, D, NB, STAGES)                                                           \
     extern "C" __global__ void __launch_bounds__(ARES_ER_THREADS) NAME(                                    \
         const uint64_t* expert_addr, uint32_t down_offset, uint8_t* plan, const __half* hidden, const float* hscale, \
         const float* factors, unsigned long long* sum, float* scratch, uint32_t n_ff, uint32_t n_embd,        \
-        uint32_t n_experts, uint32_t n_pairs, uint32_t atomic) {                                           \
+        uint32_t n_experts, uint32_t n_pairs, uint32_t atomic, const float4* expert_factors) {             \
         ares_er_down_amd<D, ErProduct, NB>(expert_addr, down_offset, plan, hidden, hscale, factors, sum, scratch, \
-                                           n_ff, n_embd, n_experts, n_pairs, atomic);                      \
+                                           n_ff, n_embd, n_experts, n_pairs, atomic, expert_factors);      \
     }

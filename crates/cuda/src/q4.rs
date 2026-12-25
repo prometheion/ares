@@ -336,7 +336,7 @@ impl ListHandOver {
 }
 
 /// The shapes of the hashed n-gram block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NgramShape {
     /// Residual streams.
     pub n_stream: u32,
@@ -347,8 +347,10 @@ pub struct NgramShape {
     /// Values of a table row (160).
     pub row_dim: u32,
     /// The type of the table's rows as the file stores them (IQ4_NL in the real file): any
-    /// weight type whose blocks divide `row_dim`.
+    /// type of a table ([`GgmlType::is_table`]) whose blocks divide `row_dim`.
     pub ty: GgmlType,
+    /// What the decoded values are multiplied by (1 for most tables).
+    pub factor: f32,
     /// Taps of the convolution (4).
     pub conv_kernel: u32,
     /// Its dilation: the n-gram size (3).
@@ -387,7 +389,7 @@ impl NgramShape {
         if self.n_stream == 0 || self.n_embd == 0 {
             return bad(format!("{} streams of {}", self.n_stream, self.n_embd));
         }
-        if !self.ty.is_weight()
+        if !self.ty.is_table()
             || self.row_dim == 0
             || !self.row_dim.is_multiple_of(self.ty.block_values())
             || self.heads * self.row_dim != self.n_embd
@@ -1169,7 +1171,8 @@ impl Q4Kernels {
             .u32(shape.ty.id())
             .u32(shape.row_dim)
             .u32(row_bytes as u32)
-            .u32(n_values);
+            .u32(n_values)
+            .f32(shape.factor);
         // SAFETY: the argument list matches ares_q4_ngram_decode.
         unsafe {
             self.ngram_decode.launch(stream, [n_values.div_ceil(256), 1, 1], [256, 1, 1], 0, args)

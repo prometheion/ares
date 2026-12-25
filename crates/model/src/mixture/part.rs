@@ -2775,7 +2775,8 @@ impl<B: MixtureGpu> Part<B> {
         let (n, wide, rank) = (self.n, self.wide, self.rank);
         self.relay_partial(stream, write, relayed, rows)?;
         let xn = self.act_values(s.xn, wide, rows);
-        let matrix = |m: &Mat| MixerMatrix { ptr: self.w.mat(m), ty: m.ty };
+        // A mixer has no factors ([`Table::plain`](crate::files)).
+        let matrix = |m: &Mat| MixerMatrix { ptr: self.w.mat(m).at, ty: m.ty };
         let weights = MixerWeights {
             norm: self.w.at(mixer.norm),
             down: matrix(&mixer.down),
@@ -3202,7 +3203,7 @@ impl<B: MixtureGpu> Part<B> {
             let m = self.acts.ptr().offset(i as u64 * self.f.act_stride);
             m.offset(act::Layout::of(u64::from(rows) * u64::from(self.n)).values_at)
         };
-        let gate = layer.moe.shared.map(|sh| (self.w.mat(&sh.inp), m_values, self.at(s.s)));
+        let gate = layer.moe.shared.map(|sh| (self.w.mat(&sh.inp).at, m_values, self.at(s.s)));
         let wait = (self.exchange_no(env, i, X_MOE_INPUT), Input::Moe(i));
         self.swap(env, Some(wait), gate, Some(self.at(s.out)))?;
         self.prepare_arrival(env.stream, rows)?;
@@ -3440,7 +3441,7 @@ impl<B: MixtureGpu> Part<B> {
                 stream,
                 &w.shape,
                 at.pool,
-                at.table,
+                self.w.experts(w, at.table),
                 at.far,
                 record,
                 m,

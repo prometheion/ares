@@ -41,7 +41,7 @@ use ares_core::GgmlType;
 use ares_cuda::{ExpertShape, RouteGroup};
 use ares_weights::{SPARE_WORTH, Start, Swap, SwapRule, Want};
 
-use super::cpu::{CpuExpert, CpuPool, LayerJob, MAX_ROWS, act_bytes};
+use super::cpu::{CpuExpert, CpuPool, ExpertFactors, LayerJob, MAX_ROWS, act_bytes};
 use super::mean::Mean;
 use super::{
     DeviceOp, ExpertStore, Phase, READ_MS_GUESS, SlotDevice, Source, StoreError, WAITED_CPU,
@@ -319,6 +319,8 @@ struct Claims {
 pub(super) struct Hybrid {
     pool: CpuPool,
     shapes: Vec<ExpertShape>,
+    /// The factors of each layer's experts.
+    factors: Vec<ExpertFactors>,
     serve: Serve,
     rule: SwapRule,
     pub(super) model: CostModel,
@@ -346,7 +348,8 @@ pub(super) struct Hybrid {
 
 impl<D: SlotDevice> ExpertStore<D> {
     /// Gives the store its CPU half: `pool` computes, `shapes[layer]` is the
-    /// shape of each layer's experts, and misses are served as `serve` says.
+    /// shape of each layer's experts, `factors[layer]` the factors of their
+    /// matrices, and misses are served as `serve` says.
     /// The devices must have host shares for the layers they run
     /// ([`super::CudaSlots::add_host_shares`]).
     ///
@@ -357,12 +360,14 @@ impl<D: SlotDevice> ExpertStore<D> {
         &mut self,
         pool: CpuPool,
         shapes: Vec<ExpertShape>,
+        factors: Vec<ExpertFactors>,
         serve: Serve,
     ) -> Result<(), StoreError> {
-        if shapes.len() != self.layers.len() {
+        if shapes.len() != self.layers.len() || factors.len() != shapes.len() {
             return Err(StoreError::Plan(format!(
-                "{} expert shapes for {} layers",
+                "{} expert shapes and {} tables of factors for {} layers",
                 shapes.len(),
+                factors.len(),
                 self.layers.len()
             )));
         }
@@ -378,6 +383,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         self.hybrid = Some(Hybrid {
             pool,
             shapes,
+            factors,
             serve,
             rule: SwapRule::default(),
             model,
@@ -752,7 +758,12 @@ impl<D: SlotDevice> ExpertStore<D> {
         let part = |part: usize| unsafe {
             self.ram_part(layer, slot, part).add(skips[part] as usize).cast_const()
         };
-        Ok(CpuExpert { gate: part(0), up: part(1), down: part(2), rows, weight })
+        let factors = self.hybrid.as_ref().and_then(|h| h.factors[layer].as_ref());
+        let factors = factors.map_or([1.0; 3], |t| {
+            let [gate, up, down, _] = t[expert as usize];
+            [gate, up, down]
+        });
+        Ok(CpuExpert { gate: part(0), up: part(1), down: part(2), rows, weight, factors })
     }
 
     /// A claimed expert whose read has landed: its job starts. Returns
@@ -1321,6 +1332,7 @@ fn calibrate(
                     down: m[2].as_ptr(),
                     rows: (1u32 << rows) - 1,
                     weight: [0.1; MAX_ROWS],
+                    factors: [1.0; 3],
                 };
                 // SAFETY: the matrices have the sizes of the shape and
                 // outlive the job, which is waited for below.

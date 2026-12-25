@@ -714,7 +714,7 @@ pub const OPTIONS: &[Opt] = &[
         "<FILE or TYPE>",
         "For a model with an n-gram table (Qwen4 35B-A3B): the table to read in place of the one \
          in the model's files, a GGUF that holds that one tensor, per_layer_token_embd.weight. \
-         Its own precision is used (BF16, Q8_0, Q5_1, IQ4_NL), and the quant's second file, \
+         Its own precision is used (BF16, FP8, Q8_0, Q5_1, IQ4_NL), and the quant's second file, \
          where it holds only the table, need not be there. For a model by name a type (bf16, \
          q8_0, q5_1, iq4_nl) names the table of that type that unsloth ships, which is fetched \
          in place of the quant's own. RAM and VRAM stay as they are: rows are read from the \

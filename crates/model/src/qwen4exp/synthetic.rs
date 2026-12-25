@@ -30,7 +30,7 @@ use std::path::Path;
 use ares_core::GgmlType;
 use ares_gguf::{Dims, GgufBuilder, Planned, Writer};
 
-use crate::qwen4exp::config::NGRAM_TABLE;
+use crate::qwen4exp::config::{NGRAM_TABLE, NGRAM_TABLE_SCALE};
 
 /// The n-gram embedding of a made-up model.
 #[derive(Clone, Debug, PartialEq)]
@@ -440,6 +440,19 @@ impl Synthetic {
         let mut file = File::new(self);
         self.metadata(&mut file);
         self.tensors(&mut file, Some((gate_ty, down_ty)), None);
+        file.build()
+    }
+
+    /// The bytes of a file whose routed experts and dense matrices are NVFP4 blocks that hold
+    /// their values as they are, or with `factors` blocks 256 times larger and the factor that
+    /// makes up for it beside each matrix, one an expert: two files of the same values, to the bit.
+    pub fn bytes_in_nvfp4(&self, factors: bool) -> Vec<u8> {
+        let ty = GgmlType::NVFP4;
+        let model = Self { types: Types::Weights(ty), ..self.clone() };
+        let mut file = File::new(&model);
+        file.factors = Factors::PowerOfTwo { written: factors };
+        model.metadata(&mut file);
+        model.tensors(&mut file, Some((ty, ty)), None);
         file.build()
     }
 
@@ -968,7 +981,15 @@ impl Synthetic {
         let heads = (g.ngram_size - 1) * g.heads_per_ngram;
         let rows = (g.head_vocab.iter().sum::<u64>() + g.spare_rows) as usize;
         let dim = s.n_embd / heads;
-        file.matrix(NGRAM_TABLE, &[dim, rows], (dim as f32).sqrt(), ty);
+        if ty != GgmlType::F8_E4M3 {
+            return file.matrix(NGRAM_TABLE, &[dim, rows], (dim as f32).sqrt(), ty);
+        }
+        // As the converter writes an FP8 table: values up to 448, and what they are divided by.
+        const FACTOR: f32 = 0.005;
+        let values = Values::Normal { scale: 1.0 / FACTOR, mean: 0.0 };
+        file.made(NGRAM_TABLE, &[dim, rows], ty, values);
+        let factor = encode(NGRAM_TABLE_SCALE, 1, GgmlType::F32, &[FACTOR]);
+        file.raw_tensor(NGRAM_TABLE_SCALE, &[1], GgmlType::F32, factor);
     }
 
     /// The model as a split model of two files, the way unsloth's quants of Qwen4 35B-A3B are:
@@ -1308,6 +1329,7 @@ pub(crate) fn encode(name: &str, cols: usize, ty: GgmlType, values: &[f32]) -> V
             values.iter().flat_map(|&v| ares_quant::f32_to_bf16(v).to_le_bytes()).collect()
         }
         GgmlType::IQ4_NL => iq4_nl_rows(cols, values),
+        GgmlType::F8_E4M3 => values.iter().map(|&v| f8_e4m3(v)).collect(),
         other => {
             // Row by row, so that every row is whole blocks.
             let mut data = Vec::new();
@@ -1323,6 +1345,16 @@ pub(crate) fn encode(name: &str, cols: usize, ty: GgmlType, values: &[f32]) -> V
             data
         }
     }
+}
+
+/// The nearest value of F8_E4M3.
+fn f8_e4m3(v: f32) -> u8 {
+    let codes: Vec<u8> = (0..0x7f).collect();
+    let mut values = vec![0.0f32; codes.len()];
+    ares_quant::dequantize(GgmlType::F8_E4M3, &codes, &mut values).expect("a table's type");
+    let near = |code: &u8| (values[usize::from(*code)] - v.abs()).abs();
+    let code = codes.iter().min_by(|a, b| near(a).total_cmp(&near(b))).copied().unwrap_or(0);
+    if v < 0.0 { code | 0x80 } else { code }
 }
 
 /// One tensor of the rows of `a` followed by those of `b`, which have rows of one width and
@@ -1420,7 +1452,8 @@ fn set_scale(ty: GgmlType, blk: &mut [u8], scale: f32) {
         // The scale is (1 + m / 8) 2^(e - 8), e from 1 to 15 (0 is the subnormals; e 15
         // with m 7 is the code of a NaN).
         NVFP4 => {
-            let exp = scale.log2().floor().clamp(-7.0, 7.0);
+            // The exponent of the number itself: the same for a scale and for 256 times it.
+            let exp = (((scale.to_bits() >> 23) & 0xff) as f32 - 127.0).clamp(-7.0, 7.0);
             let man = ((scale / exp.exp2() - 1.0) * 8.0).round().clamp(0.0, 7.0) as u8;
             let code = (((exp + 8.0) as u8) << 3) | man;
             blk[..4].fill(code.min(0x7e));
@@ -1439,6 +1472,16 @@ struct File<'s> {
     builder: GgufBuilder,
     /// When set, the tensors are kept here, not made, instead of being written.
     kept: Option<Vec<Kept>>,
+    factors: Factors,
+}
+
+/// The factors of the NVFP4 matrices of a file.
+#[derive(Clone, Copy)]
+enum Factors {
+    /// As llama.cpp's converter has them: near 3e-4, and another for every matrix and expert.
+    Converted,
+    /// 2^-8 where `written`, else none, the values the same.
+    PowerOfTwo { written: bool },
 }
 
 /// A tensor kept by a [`File`]: its name, dimensions, type and content.
@@ -1446,7 +1489,7 @@ type Kept = (String, Vec<usize>, GgmlType, Content);
 
 impl<'s> File<'s> {
     fn new(synthetic: &'s Synthetic) -> Self {
-        Self { synthetic, builder: GgufBuilder::default(), kept: None }
+        Self { synthetic, builder: GgufBuilder::default(), kept: None, factors: Factors::Converted }
     }
 
     /// A file that keeps its tensors for [`File::take_kept`].
@@ -1465,8 +1508,30 @@ impl<'s> File<'s> {
     /// Adds a matrix `[cols, rows, ...]` in GGUF dimension order whose outputs have about
     /// `gain` times the RMS of its inputs, as `ty`: the encoding of made-up values where the
     /// writer has an encoder for `ty` ([`has_encoder`]), made-up blocks of that RMS where not.
+    ///
+    /// A matrix of NVFP4 is written as llama.cpp's converter does: blocks without the matrix's
+    /// factor, and the factor beside them, or one for each expert of a stack. Not one whose
+    /// kernels take no factor.
     fn matrix(&mut self, name: &str, dims: &[usize], gain: f32, ty: GgmlType) {
-        let rms = gain / (dims[0] as f32).sqrt();
+        let mut rms = gain / (dims[0] as f32).sqrt();
+        let exact = ["hc_", "hyper_connection", "token_embd"].iter().any(|n| name.contains(n));
+        if ty == GgmlType::NVFP4 && !exact && self.kept.is_none() {
+            let (factor, spread) = match self.factors {
+                Factors::Converted => (3.0e-4, 4.0e-5),
+                Factors::PowerOfTwo { written: true } => (2f32.powi(-8), 0.0),
+                Factors::PowerOfTwo { written: false } => (1.0, 0.0),
+            };
+            let scale = format!("{}.scale", name.strip_suffix(".weight").unwrap_or(name));
+            let n = dims.get(2).copied().unwrap_or(1);
+            let factors = normal_at(self.synthetic.seed, &scale, 0, n, spread, factor);
+            self.raw_tensor(
+                &scale,
+                &[n],
+                GgmlType::F32,
+                encode(&scale, n, GgmlType::F32, &factors),
+            );
+            rms /= factor;
+        }
         let values = match has_encoder(ty) {
             true => Values::Normal { scale: rms, mean: 0.0 },
             false => Values::MadeUp { rms },

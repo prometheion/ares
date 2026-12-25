@@ -526,6 +526,7 @@ impl<B: MixtureGpu> Part<B> {
                 at: router,
                 layout: ares_gpu::WeightLayout::File,
                 range: w.router_range,
+                factor: 1.0,
                 lora: crate::pipeline::weights::NO_LORA,
             };
             self.wide_float(stream, &router, m, self.at(s.logits), rows)?;
@@ -800,12 +801,13 @@ impl<B: MixtureGpu> Part<B> {
                     env.token,
                 )?;
             }
+            let table = self.w.experts(&self.w.layers[i].moe, device_table);
             wide.kernels.rows_gate_up(
                 stream,
                 &shape,
                 rows,
                 tile,
-                device_table,
+                table,
                 self.at(s.plan_rows),
                 self.at(s.experts_f16),
                 self.at(s.hidden_rows),
@@ -815,7 +817,7 @@ impl<B: MixtureGpu> Part<B> {
                 &shape,
                 rows,
                 tile,
-                device_table,
+                table,
                 self.at(s.plan_rows),
                 self.at(s.experts_f16),
                 self.at(s.hidden_rows),

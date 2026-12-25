@@ -44,6 +44,7 @@ layout(push_constant, std430) uniform Push {
     uint n_in;
     uint n_out;
     uint n_batch;
+    float factor;  // of the matrix, for a type whose matrices have one (fp4_scales.glsl)
 } pc;
 
 // The number of activation rows when the kernel is built for one (ARES_NB, 1 to 8), so
@@ -146,7 +147,10 @@ void main() {
             if (SPEC_BATCH == 0 && b >= pc.n_batch) {
                 break;
             }
-            const float total = subgroupClusteredAdd(acc[r][b], 32);
+            float total = subgroupClusteredAdd(acc[r][b], 32);
+#ifdef ARES_UNIT
+            total *= pc.factor * ARES_UNIT;
+#endif
             if (lane == 0 && row0 + r < pc.n_out) {
                 FloatRef(pc.y + 4 * (uint64_t(b) * pc.n_out + row0 + r)).v[0] = total;
             }

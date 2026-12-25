@@ -23,6 +23,9 @@
 //   back. The hidden values of a thread's rows g and g + 8 are stored side by side,
 //   which is the order the down kernel reads (expertrows_types.cuh, Q2_0).
 //
+// `expert_factors` has the factors of the experts' matrices, for a type whose matrices have
+// them, or is null (fp4_scales.cuh).
+//
 // An expert without an address is not read: the item's pairs are added to
 // `missing_pairs` of the plan's header and the expert is flagged.
 //
@@ -74,7 +77,7 @@ template <class T, int NB, int STAGES>
 static __device__ __forceinline__ void ares_er_gate_up(
     const uint64_t* __restrict__ expert_addr, uint32_t up_offset, uint8_t* plan_bytes, const __half* __restrict__ xh,
     const float* __restrict__ xscale, __half* __restrict__ hidden, float* __restrict__ hscale, uint32_t n_embd, uint32_t n_ff,
-    uint32_t n_experts, uint32_t n_pairs) {
+    uint32_t n_experts, uint32_t n_pairs, const float4* __restrict__ expert_factors) {
     constexpr uint32_t NMAX = 8 * NB;
     constexpr uint32_t STAGE_BYTES = NMAX * 256;
     extern __shared__ __align__(16) uint8_t smem[];
@@ -211,6 +214,7 @@ static __device__ __forceinline__ void ares_er_gate_up(
 
     // The hidden values: silu(gate) * up of the rows g and g + 8, for the columns
     // 2 t and 2 t + 1 of each block of 8.
+    const float3 by = ares_expert_factors<T>(expert_factors, item.expert);
 #pragma unroll
     for (int nb = 0; nb < NB; nb++) {
         if (nb < nb_act) {
@@ -218,8 +222,9 @@ static __device__ __forceinline__ void ares_er_gate_up(
             for (int e = 0; e < 2; e++) {
                 const uint32_t col = nb * 8 + 2 * t + e;
                 const float s = col < count ? xscale[rows_sm[col]] : 0.0f;
-                const float h0 = ares_silu(acc_g[nb][e] * s) * (acc_u[nb][e] * s);
-                const float h1 = ares_silu(acc_g[nb][2 + e] * s) * (acc_u[nb][2 + e] * s);
+                const float sg = s * by.x, su = s * by.y;
+                const float h0 = ares_silu(acc_g[nb][e] * sg) * (acc_u[nb][e] * su);
+                const float h1 = ares_silu(acc_g[nb][2 + e] * sg) * (acc_u[nb][2 + e] * su);
                 acc_g[nb][e] = h0;
                 acc_g[nb][2 + e] = h1;
                 float m = fmaxf(fabsf(h0), fabsf(h1));
@@ -267,9 +272,10 @@ static __device__ __forceinline__ void ares_er_gate_up(
 #define ARES_ER_GATE_UP_KERNEL(NAME, T, NB, STAGES)                                                        \
     extern "C" __global__ void __launch_bounds__(ARES_ER_THREADS) NAME(                                   \
         const uint64_t* expert_addr, uint32_t up_offset, uint8_t* plan, const __half* xh, const float* xscale, \
-        __half* hidden, float* hscale, uint32_t n_embd, uint32_t n_ff, uint32_t n_experts, uint32_t n_pairs) { \
+        __half* hidden, float* hscale, uint32_t n_embd, uint32_t n_ff, uint32_t n_experts, uint32_t n_pairs, \
+        const float4* expert_factors) {                                                                    \
         ares_er_gate_up<T, NB, STAGES>(expert_addr, up_offset, plan, xh, xscale, hidden, hscale, n_embd, n_ff, \
-                                       n_experts, n_pairs);                                                \
+                                       n_experts, n_pairs, expert_factors);                                \
     }
 #endif  // !ARES_HIP
 

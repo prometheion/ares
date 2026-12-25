@@ -145,14 +145,14 @@ static __device__ __forceinline__ void ares_mm_wave_step_i8(
 template <int MT, int NW>
 static __device__ __forceinline__ void ares_mm_wave_store(
     const AresWaveSums (&acc)[MT][NW], float* y, uint32_t row0, uint32_t col0, uint32_t n_out, uint32_t n_batch,
-    const float* scale, uint32_t lane) {
+    const float* scale, uint32_t lane, float by = 1.0f) {
 #pragma unroll
     for (int ni = 0; ni < NW; ni++) {
 #pragma unroll
         for (int e = 0; e < 8; e++) {
             const uint32_t c = col0 + ni * 16 + ares_wave_out(e, lane);
             if (c < n_batch) {
-                const float factor = scale == nullptr ? 1.0f : scale[c];
+                const float factor = scale == nullptr ? 1.0f : scale[c] * by;
 #pragma unroll
                 for (int mi = 0; mi < MT; mi++) {
                     const uint32_t r = row0 + mi * 16 + ares_wave_col(lane);
