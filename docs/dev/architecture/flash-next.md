@@ -417,6 +417,35 @@ prompt read more than the rest; a page now counts as read evenly with its sequen
   pool's first sequence has its first `near` pages in VRAM and the rest in RAM. Where only page 0
   is near, every sequence's K and V lie in RAM and its newest cells are written over the link
   (12 x 1088 bytes a decode row).
+- *Sequences that decode come first in VRAM* (#245, `conductor/near.rs`; the idea is Hyperflare's,
+  [`hyperflare-maya-mflashkv.md`](../studies/hyperflare-maya-mflashkv.md), lever 2). Conversations
+  that only the prompt cache holds would keep the near pages for as long as they live. So between
+  steps a far page of a sequence that decodes takes a free near page, or changes places with one
+  that only the prompt cache holds, in the order the cache gives pages up (the ends of the oldest
+  texts first). A conversation that goes on gets its pages back the same way.
+  - *Pace.* Each step adds what its far reads cost it, by the near-page price of the load
+    (`Model::far_price`), and pages move for as much time as has added up, two copies of a page for a
+    change of places, each counted at what the last ones took. So the copies before a step take no
+    longer than the far reads they follow, a short reply moves little or nothing, and nobody guesses
+    how long a reply gets.
+  - *Not where copies of far blocks are kept* (below, CUDA with every expert in VRAM or RAM): they
+    serve 97 % of the reads, and pages in VRAM made no reply faster
+    ([`several-agents.md`](../experiments/several-agents.md)). Nor where the drive holds a part of the
+    experts: VRAM keeps a few tens of pages then, and no gain showed. The load gives no price there.
+  - *How.* A transfer `TransferKind::PageMove` on every device, in order: the first idle page goes
+    to a free far page, the sequence's page to where it was, the next idle one to where that was.
+    An exact entry only changes its number. Then the pool, the prefix index and the page tables
+    take the new numbers at once. The pages the last step's rows reached stay (its commit runs in
+    the old tables), the partly used pages at which turns ended stay too, and nothing moves while a
+    step is paused.
+  - *A full pool* gives up one page for it, the next in the cache's order, which the next growth of
+    a sequence would take anyway.
+  - *RAM.* As many pages are far after a change of places as before it, and the free far page it
+    needs lies beside pages in use (`Model::far_page_beside`), so no piece is locked for it and none
+    of the experts' RAM goes. The step's own pages have found their room before. The idle ones now count as the prompt cache's and are weighed like any other
+    ([`host-memory.md`](host-memory.md)); with `--cache` those the drive has go first.
+  - Running sequences do not take near pages from each other, and a dense Qwen4 measures no price,
+    so nothing moves there.
 - *Memory.* The far pool is address space (`MAP_NORESERVE`). Pieces of about 64 MiB over all
   layers are locked and mapped for the device as sequences reach them (`cuMemHostRegister` with
   the device map; a device must read registered memory at its host address, which
@@ -432,7 +461,8 @@ prompt read more than the rest; a page now counts as read evenly with its sequen
   `far_pages_that_find_no_room_in_ram_are_dropped_without_waiting_for_the_drive`).
 - *Prompts.* Every prompt row reads cells of its own pick, so a wide step reading the far pool in
   place would cross the link once per row. A step on lent VRAM copies a layer's far entries its
-  sequences reach into the loan behind the layer's append (`Scratch::far_stage`, up to the far
+  sequences reach, and no others (between them may lie pieces that are not locked,
+  `Part::far_runs`), into the loan behind the layer's append (`Scratch::far_stage`, up to the far
   pool's size, which the slots lend with the scratch) and reads them there: each byte crosses once
   per layer and step. A pass keeps the copy in its loan, in the largest piece, sized for the far
   slots the pages in use reach (`PassLayout::new`; a pass's most rows are those that fit beside a

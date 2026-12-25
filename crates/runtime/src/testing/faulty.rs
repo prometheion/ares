@@ -9,8 +9,8 @@ use super::FaultWatch;
 use crate::exec::{Pick, SequenceFault};
 use crate::model::{
     ContextSpec, DeviceContext, DeviceModel, DeviceTransfer, Durable, EncodedPrompt, FarPages,
-    GraphCounts, LinkSpec, Logits, Model, ModelDrafts, ModelError, PrefixCache, Split, StepContext,
-    TowerJob, TransferContext, Vision,
+    FarPrice, GraphCounts, LinkSpec, Logits, Model, ModelDrafts, ModelError, PrefixCache, Split,
+    StepContext, TowerJob, TransferContext, Vision,
 };
 use crate::record::RecordView;
 
@@ -190,6 +190,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.far_pages()
     }
 
+    fn far_price(&self) -> Option<FarPrice> {
+        self.inner.far_price()
+    }
+
     fn make_room(&self, live: &[bool]) -> Result<u64, ModelError> {
         if let Failure::FarRoom { short } = self.fault.how
             && !self.given_past()
@@ -206,6 +210,10 @@ impl<M: Model> Model for Faulty<M> {
             self.given_past.store(true, std::sync::atomic::Ordering::Release);
         }
         self.inner.make_room_past_allowances(live)
+    }
+
+    fn far_page_beside(&self, free: &mut dyn Iterator<Item = u32>) -> Option<u32> {
+        self.inner.far_page_beside(free)
     }
 
     fn make_room_for_places(&self, short: u64) -> Result<(), ModelError> {

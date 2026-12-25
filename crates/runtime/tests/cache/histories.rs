@@ -19,8 +19,8 @@
 //!
 //! prints a line for each history (`H`): its case, whether it was read in wide steps, its
 //! requests, the rows it replayed and computed, the runs that came back from the drive, the
-//! checkpoints written to it, and the milliseconds it took. One seed alone also prints its script
-//! and what each request came to.
+//! checkpoints written to it, the milliseconds it took, and the pages that came into VRAM. One
+//! seed alone also prints its script and what each request came to.
 //!
 //! Beside them are agents that work side by side on a machine whose tier of experts wants all the
 //! RAM there is ([`Case::agents`], `ARES_TEST_AGENTS=0..400`): the model keeps their K and V in host
@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use ares_api::{Engine, Event, FinishReason, Role};
-use ares_runtime::{ExpertsWorth, FarPages, PinnedRam, SsdGate};
+use ares_runtime::{ExpertsWorth, FarPages, FarPrice, PinnedRam, SsdGate};
 
 use super::prefix::{chat, rendered};
 use super::*;
@@ -557,6 +557,8 @@ struct Cost {
     /// Runs that came back from the drive, and checkpoints written to it while an engine ran.
     imports: u64,
     written: u64,
+    /// Pages of decoding sequences that came into VRAM.
+    near: u64,
     /// Beside a tier of experts: the byte-steps of it that were displaced, and the milliseconds
     /// its misses took.
     displaced: f64,
@@ -574,6 +576,7 @@ impl Cost {
         let s = e.written();
         self.imports += s.counters.ssd.imports;
         self.written += s.counters.ssd.states_written;
+        self.near += s.counters.pages_brought_near;
     }
 }
 
@@ -596,6 +599,11 @@ fn engine_of(
     shape.pauses_wide_steps = inside;
     let page_bytes = if case.agents.is_some() { FAR_PAGE } else { 256 };
     shape.far_pages = case.far.map(|first| FarPages { first, page_bytes });
+    // Three pages of a short sequence beyond VRAM pay a copy in a step, so that pages move in and
+    // out all the time.
+    let (read_cells, copy) = (8 * PAGE, 1e-4);
+    let cell = copy / f64::from(3 * PAGE);
+    shape.far_price = case.far.map(|_| FarPrice { cell, read_cells, copy });
     let model = Arc::new(SyntheticModel::new(shape).unwrap());
     let gate = |wait: Duration| {
         let slow = slow.clone();
@@ -790,7 +798,9 @@ fn seeds(name: &str, else_these: Vec<u64>) -> (Vec<u64>, bool) {
 #[test]
 fn every_request_of_a_made_up_history_ends_with_the_tokens_of_an_engine_without_a_cache() {
     let (seeds, by_hand) = seeds("ARES_TEST_HISTORIES", SEEDS.chain(FOUND).collect());
-    played(&seeds, by_hand, Case::of);
+    let costs = played(&seeds, by_hand, Case::of);
+    let near: u64 = costs.iter().map(|(_, cost)| cost.near).sum();
+    assert!(by_hand || near > 100, "{near} pages changed places");
 }
 
 /// Agents that work side by side beside a tier of experts that wants all the RAM (#501). By the
@@ -866,7 +876,7 @@ fn played(
                                 c.seconds() * 1e3,
                             ),
                             Ok((c, took)) if by_hand => println!(
-                                "H {seed} {:?} {} {:?} {:?} {} {} {inside} {} {} {} {} {} {}",
+                                "H {seed} {:?} {} {:?} {:?} {} {} {inside} {} {} {} {} {} {} {}",
                                 case.kind,
                                 case.slots,
                                 case.room,
@@ -878,7 +888,8 @@ fn played(
                                 c.computed,
                                 c.imports,
                                 c.written,
-                                took.as_millis()
+                                took.as_millis(),
+                                c.near
                             ),
                             Ok(_) => {}
                             Err(_) => {

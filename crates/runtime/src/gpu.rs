@@ -90,12 +90,28 @@ pub struct GpuConfig {
     pub checkpoints: u32,
 }
 
+/// The entries of a sequence's page table: the model's whole context.
+fn table_stride(model: &dyn Model, cells_per_page: u32) -> u32 {
+    model.card().context_length.div_ceil(cells_per_page)
+}
+
+/// The most bytes a step record of `model` takes with page tables of `table` entries.
+fn record_bytes(model: &dyn Model, max_slots: u32, table: u32) -> usize {
+    let (wanted, vocab) = (model.logit_rows(), model.vocab());
+    record::max_bytes((model.max_rows(), max_slots), table, wanted, vocab, model.lora_count())
+}
+
 /// The page-locked RAM an executor over `model` needs to run at all: the step
-/// record, the image stage and the read-back buffers of every device.
-pub fn required_ram(model: &dyn Model, max_slots: u32) -> u64 {
+/// record, the image stage and the read-back buffers of every device. A page holds
+/// `cells_per_page` cells.
+pub fn required_ram(model: &dyn Model, max_slots: u32, cells_per_page: u32) -> u64 {
+    required_with(model, max_slots, table_stride(model, cells_per_page))
+}
+
+/// [`required_ram`] with page tables of `table` entries.
+fn required_with(model: &dyn Model, max_slots: u32, table: u32) -> u64 {
     let max_rows = model.max_rows();
-    record::max_bytes(max_rows, max_slots, model.logit_rows(), model.vocab(), model.lora_count())
-        as u64
+    record_bytes(model, max_slots, table) as u64
         + image_stage_values(model) as u64 * 4
         + model.devices() as u64 * read_back_bytes(model.logit_rows(), max_rows) as u64
         + model.pinned_ram()
@@ -125,10 +141,10 @@ impl GpuConfig {
         let cache_ram = if cache.is_some() { config.cache_ram } else { 0 };
         Self {
             max_slots: config.max_slots,
-            table_stride: model.card().context_length.div_ceil(config.cells_per_page),
+            table_stride: table_stride(model, config.cells_per_page),
             spin: Duration::from_millis(2),
             vram_headroom: 256 * MIB,
-            ram_limit: required_ram(model, config.max_slots) + cache_ram,
+            ram_limit: required_ram(model, config.max_slots, config.cells_per_page) + cache_ram,
             ram_shared: false,
             checkpoints,
             pages: config.pages,
@@ -351,13 +367,7 @@ impl<B: Backend> GpuExecutor<B> {
             )));
         }
         let max_rows = model.max_rows();
-        let record_bytes = record::max_bytes(
-            max_rows,
-            config.max_slots,
-            model.logit_rows(),
-            model.vocab(),
-            model.lora_count(),
-        );
+        let record_bytes = record_bytes(&*model, config.max_slots, config.table_stride);
 
         // Page-locked memory is the host's scarcest kind; it is reserved
         // before it is taken.
@@ -368,7 +378,7 @@ impl<B: Backend> GpuExecutor<B> {
         if config.ram_shared {
             ram.share_the_cap();
         }
-        ram.require(required_ram(&*model, config.max_slots))?;
+        ram.require(required_with(&*model, config.max_slots, config.table_stride))?;
         // The pages of the prompt cache in RAM are locked for the device that
         // copies each share of them.
         ram.lock_for(devices.iter().map(|device| device.host()).collect());
@@ -711,16 +721,20 @@ impl<B: Backend> Executor for GpuExecutor<B> {
         self.shared.remaining.store(self.handles.len(), Ordering::SeqCst);
         for (device, handle) in self.handles.iter().enumerate() {
             let shares = batch.iter_mut().map(|transfer| {
-                let part = &mut transfer.parts[device];
+                let part = transfer.parts.get_mut(device);
+                let (ptr, room, len, tag) = match part {
+                    Some(part) => (part.mem.as_mut_ptr(), part.mem.len(), part.len, part.tag),
+                    None => (std::ptr::null_mut(), 0, 0, 0),
+                };
                 DeviceTransfer {
                     kind: transfer.kind,
                     object: transfer.object,
                     keep_form: transfer.keep_form,
                     tail: transfer.tail,
-                    ptr: part.mem.as_mut_ptr(),
-                    room: part.mem.len(),
-                    len: part.len,
-                    tag: part.tag,
+                    ptr,
+                    room,
+                    len,
+                    tag,
                 }
             });
             *handle.mailbox.job.lock().expect("job slot") = Some(Job::Transfer(shares.collect()));
@@ -739,7 +753,9 @@ impl<B: Backend> Executor for GpuExecutor<B> {
             for (i, transfer) in batch.iter_mut().enumerate() {
                 match result.transfers.get(i).copied().flatten() {
                     Some((len, tag)) => {
-                        (transfer.parts[device].len, transfer.parts[device].tag) = (len, tag);
+                        if let Some(part) = transfer.parts.get_mut(device) {
+                            (part.len, part.tag) = (len, tag);
+                        }
                     }
                     None => transfer.ok = false,
                 }
@@ -1091,13 +1107,7 @@ impl<B: Backend> Worker<B> {
             free.saturating_sub(config.vram_headroom),
         );
         let vocab = model.vocab();
-        let record_len = record::max_bytes(
-            max_rows,
-            config.max_slots,
-            model.logit_rows(),
-            vocab,
-            model.lora_count(),
-        ) as u64;
+        let record_len = record_bytes(&*model, config.max_slots, config.table_stride) as u64;
         let tables_len = u64::from(config.max_slots) * u64::from(config.table_stride) * 4;
         ledger.reserve("step record (device copy)", record_len)?;
         ledger.reserve("page tables", tables_len)?;
@@ -1555,7 +1565,7 @@ mod tests {
         // Ten whole checkpoints fit the budget; the conductor counts the same.
         assert_eq!(gpu.checkpoints, 10);
         assert_eq!(gpu.checkpoints, Cache::places(&cached.prefix_cache().unwrap(), &config));
-        let needed = required_ram(&cached, config.max_slots);
+        let needed = required_ram(&cached, config.max_slots, config.cells_per_page);
         assert!(needed > 0);
         assert_eq!(gpu.ram_limit, needed + 10_250, "what the executor needs and the cache's");
 

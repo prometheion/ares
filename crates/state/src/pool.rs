@@ -1,7 +1,6 @@
 //! The pool of pages.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::BTreeSet;
 
 /// The number of a page. Devices index their state arrays with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -23,7 +22,7 @@ pub struct PagePool {
     /// empty stays compact at the front. A model may keep its first pages in
     /// faster memory than the rest (the K and V of a context beyond VRAM): a
     /// sequence that starts gets the first free pages whatever was freed last.
-    free: BinaryHeap<Reverse<u32>>,
+    free: BTreeSet<u32>,
     /// Pages that were freed since the devices were last told, each once.
     freed: Vec<u32>,
     /// Whether a page is in `freed`.
@@ -42,7 +41,7 @@ impl PagePool {
             cells_per_page,
             refcount: vec![0; n_pages as usize],
             cached: vec![false; n_pages as usize],
-            free: (0..n_pages).map(Reverse).collect(),
+            free: (0..n_pages).collect(),
             freed: Vec::new(),
             unreported: vec![false; n_pages as usize],
         }
@@ -79,10 +78,48 @@ impl PagePool {
 
     /// Takes a free page with one holder, or `None` when the pool is empty.
     pub(crate) fn alloc(&mut self) -> Option<PageId> {
-        let Reverse(id) = self.free.pop()?;
+        self.alloc_from(0)
+    }
+
+    /// Takes the lowest free page from page `first` on with one holder, or `None` when none
+    /// is free there.
+    pub fn alloc_from(&mut self, first: u32) -> Option<PageId> {
+        let id = *self.free.range(first..).next()?;
+        self.free.remove(&id);
         debug_assert_eq!(self.refcount[id as usize], 0);
         self.refcount[id as usize] = 1;
         Some(PageId(id))
+    }
+
+    /// The free pages from page `first` on, the lowest first.
+    pub fn free_from(&self, first: u32) -> impl Iterator<Item = PageId> + '_ {
+        self.free.range(first..).copied().map(PageId)
+    }
+
+    /// The lowest free page.
+    pub fn lowest_free(&self) -> Option<PageId> {
+        self.free.first().copied().map(PageId)
+    }
+
+    /// Gives back a page taken by [`PagePool::alloc_from`].
+    pub fn give_back(&mut self, id: PageId) {
+        self.release(id);
+    }
+
+    /// Everybody who holds page `from` holds page `to` in its place, which its one holder gives
+    /// up for `from`: the content of a page has moved (the caller copies it, and renames the
+    /// page in the prefix index and in every page table, [`crate::PrefixIndex::rename`] and
+    /// [`crate::Sequence::rename`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `to` has exactly one holder, the caller.
+    pub fn move_holders(&mut self, from: PageId, to: PageId) {
+        let (from, to) = (from.0 as usize, to.0 as usize);
+        assert!(self.refcount[to] == 1 && !self.cached[to], "page {to} is somebody's");
+        assert!(self.refcount[from] > 0, "page {from} is free and cannot move");
+        self.refcount.swap(from, to);
+        self.cached.swap(from, to);
     }
 
     /// Adds a holder to a page that has at least one.
@@ -99,7 +136,7 @@ impl PagePool {
         *count -= 1;
         if *count == 0 {
             debug_assert!(!self.cached[id.0 as usize], "the index let go without saying so");
-            self.free.push(Reverse(id.0));
+            self.free.insert(id.0);
             if !std::mem::replace(&mut self.unreported[id.0 as usize], true) {
                 self.freed.push(id.0);
             }
@@ -137,6 +174,21 @@ mod tests {
         assert_eq!(pool.alloc(), Some(PageId(1)), "page 4 was freed last, page 1 is lower");
         assert_eq!(pool.alloc(), Some(PageId(4)));
         assert_eq!(pool.alloc(), Some(PageId(6)));
+    }
+
+    #[test]
+    fn a_page_that_moves_takes_its_holders_along() {
+        let mut pool = PagePool::new(8, 4);
+        let page = pool.alloc().unwrap();
+        pool.retain(page);
+        pool.set_cached(page, true);
+        let spare = pool.alloc_from(5).unwrap();
+        assert_eq!(spare, PageId(5), "the lowest free page from there on");
+        pool.move_holders(page, spare);
+        assert_eq!((pool.refcount(spare), pool.is_cached(spare)), (2, true));
+        assert_eq!((pool.refcount(page), pool.is_cached(page)), (1, false));
+        pool.give_back(page);
+        assert_eq!(pool.lowest_free(), Some(page));
     }
 
     #[test]

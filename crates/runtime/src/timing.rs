@@ -359,6 +359,9 @@ pub struct Counters {
     pub cache_pages_evicted_late: u64,
     /// Pages copied before a sequence wrote into a page that others read.
     pub page_copies: u64,
+    /// Pages of decoding sequences that came into VRAM from beyond it ([`crate::Model::far_pages`]),
+    /// most of them in place of an idle conversation's, which went there.
+    pub pages_brought_near: u64,
     /// Requests that were held back, once or more, because another sequence
     /// was computing the first page of their prompt that was not cached.
     pub requests_held: u64,
@@ -651,13 +654,14 @@ impl fmt::Display for Snapshot {
         writeln!(
             f,
             "prefix cache: {} starts took {} cells, {} rows replayed, {} requests held back, \
-             {} pages copied, {} pages evicted ({} late); checkpoints: {} saved, {} restored, \
+             {} pages copied, {} pages brought into VRAM, {} pages evicted ({} late); checkpoints: {} saved, {} restored, \
              {} dropped, {} forgotten for a wrong sequence",
             c.prefix_hits,
             c.cached_cells,
             c.replay_rows,
             c.requests_held,
             c.page_copies,
+            c.pages_brought_near,
             c.cache_pages_evicted,
             c.cache_pages_evicted_late,
             c.checkpoints_saved,

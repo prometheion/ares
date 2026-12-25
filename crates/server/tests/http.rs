@@ -891,6 +891,7 @@ async fn metrics_are_the_engines_statistics_as_text() {
         checkpoints_restored: 2,
         checkpoints_dropped: 1,
         page_copies: 4,
+        pages_brought_near: 6,
         sequences: 1,
         waiting: 3,
         pages_free: 30,
@@ -986,6 +987,7 @@ async fn metrics_are_the_engines_statistics_as_text() {
         "ares_checkpoints_restored_total 2",
         "ares_checkpoints_dropped_total 1",
         "ares_page_copies_total 4",
+        "ares_pages_brought_near_total 6",
         "ares_cached_pages 7",
         "ares_checkpoint_ram_bytes 157286400",
         // The gauge of all page-locked RAM holds the checkpoints beside the cache's pages.

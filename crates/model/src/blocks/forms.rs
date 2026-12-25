@@ -191,6 +191,16 @@ impl Forms {
         self.used[p] = 0;
     }
 
+    /// The content of `from` is page `to`'s from now on: `to` takes its exact slot, when it has
+    /// one, and `from` holds nothing.
+    pub(crate) fn move_page(&mut self, from: u32, to: u32) {
+        self.release(to);
+        let (from, to) = (from as usize, to as usize);
+        self.exact_of.swap(from, to);
+        self.full.swap(from, to);
+        self.used.swap(from, to);
+    }
+
     /// Notes that `page` holds all its cells, settled.
     pub(crate) fn settle_page(&mut self, page: u32) {
         self.full[page as usize] = true;
@@ -496,6 +506,22 @@ mod tests {
         assert_eq!(forms.in_use(), 0, "releasing twice changes nothing");
         forms.prepare(&[reach(0, 5)], page, true).unwrap();
         assert_eq!(forms.slot_of(0), Some(0));
+    }
+
+    #[test]
+    fn a_page_that_moves_keeps_its_exact_slot() {
+        let mut forms = Forms::new(2, 8, 128);
+        let slot = forms.ensure(3, None).unwrap();
+        forms.settle_page(3);
+        forms.move_page(3, 6);
+        assert_eq!((forms.slot_of(6), forms.slot_of(3)), (Some(slot), None));
+        assert_eq!(forms.in_use(), 1);
+        // What the number it moved to held before is gone.
+        let other = forms.ensure(3, None).unwrap();
+        forms.move_page(3, 6);
+        assert_eq!((forms.slot_of(6), forms.in_use()), (Some(other), 1));
+        forms.release(6);
+        assert_eq!(forms.in_use(), 0);
     }
 
     #[test]

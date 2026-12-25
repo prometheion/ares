@@ -2143,6 +2143,80 @@ fn a_sequence_that_starts_beyond_vram_answers_as_in_vram_on_vulkan() {
     assert_eq!(answers[1], answers[0]);
 }
 
+/// A turn whose far pages lie behind a gap: a long request that kept nothing had the first pages
+/// of the pool, so the conversation beside it has later ones, and when the long one has ended no
+/// page of the first pieces of the far pool is in use and they are given back. The turn's prompt
+/// step on lent VRAM copies the far slots its sequence names, not those before them. Until
+/// 2026-12-25 it copied all of them, and on Vulkan, where a piece that is given back has no
+/// address, the engine failed ("6684672 bytes at 0x0 are not inside one live buffer").
+fn a_turn_behind_a_gap<D: GpuDevice>(open: impl Fn() -> Vec<D>, placement: Placement)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
+    let (long, first) = (prompt(440, 3), prompt(200, 5));
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let mut answers = Vec::new();
+    for near in [None, Some(1)] {
+        let config = RuntimeConfig::default();
+        let (runtime, model) =
+            start_passing_near_on(open(), &path, placement, 512, 64, near, config);
+        warm(&model);
+        let words: Vec<String> = long.iter().map(|t| format!("t{t}")).collect();
+        let (tx, ended) = mpsc::channel();
+        let (began, begun) = mpsc::channel();
+        let sink = EventSink::new(move |event| {
+            match event {
+                Event::Text(_) => drop(began.send(())),
+                Event::Done { .. } => drop(tx.send(Ok(()))),
+                Event::Error(error) => drop(tx.send(Err(error.to_string()))),
+                _ => {}
+            }
+            true
+        });
+        let request = GenerateRequest {
+            lora: None,
+            model: "made".into(),
+            prompt: Prompt::Text(words.join(" ")),
+            sampling: Sampling { temperature: Some(0.0), ..Sampling::default() },
+            max_tokens: Some(60),
+            stop: Vec::new(),
+            draft: false,
+            cache: false,
+            structure: None,
+            priority: 0,
+            id: RequestId(1),
+        };
+        runtime.submit(request, sink).unwrap();
+        begun.recv_timeout(Duration::from_secs(300)).expect("the long one writes");
+        let mut got = ask(&runtime, 2, &first, 8);
+        ended.recv_timeout(Duration::from_secs(300)).expect("it ends").unwrap();
+        let mut turn = first.clone();
+        turn.extend_from_slice(&got);
+        turn.extend(prompt(40, 17));
+        got.extend(ask(&runtime, 3, &turn, 16));
+        runtime.shutdown();
+        answers.push(got);
+    }
+    assert_eq!(answers[1], answers[0], "{placement:?}");
+}
+
+#[test]
+fn a_turn_behind_a_gap_in_the_far_pool_answers_as_in_vram() {
+    if !enabled() {
+        return;
+    }
+    for placement in placements() {
+        a_turn_behind_a_gap(|| open_devices(placement), placement);
+    }
+}
+
+/// The same on one Vulkan device (`ARES_TEST_VULKAN`).
+#[test]
+fn a_turn_behind_a_gap_in_the_far_pool_answers_as_in_vram_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    a_turn_behind_a_gap(|| vec![device.clone()], Placement::One);
+}
+
 /// [`start_passing`] on 16 pages with the K and V of the pages from `near` on in host memory.
 fn start_passing_near(
     path: &std::path::Path,

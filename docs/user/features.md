@@ -38,7 +38,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Exact drafts | on the 27B the text with drafts is token for token the text without |
 | A drafter on a card of its own | a mixture's DFlash drafter on a card the model does not use, where the first load measures it faster, or as `--draft-device` says; the model's card keeps the room for experts ([hardware.md](hardware.md#a-drafter-on-a-card-of-its-own)) |
 | Draft vocabularies | `--draft-vocab` limits the tokens the model drafters propose; ready English lists for the Qwen and Muse tokenizers, and a tool for your own ([draft-vocab.md](draft-vocab.md)) |
-| Prompts beside generation | prompts are read in pieces between rounds; each generating request keeps `--generation-floor` tokens/s (20) ([options.md](options.md#the-line-of-requests)) |
+| Prompts beside generation | prompts are read in pieces between rounds; each generating request keeps `--generation-floor` tokens/s (15) ([options.md](options.md#the-line-of-requests)) |
 | Long prompts on a mixture | read layer by layer, each expert crosses the link once per prompt; waiting long prompts are read one after the other; a short one (one piece) is answered in between, a longer one waits for the whole reading of the other, without a time bound while nothing generates; one of a better `priority` is read in pieces beside it, at a small part of its rate alone (`--parallel` in [options.md](options.md#sequence-state)) |
 | Prompt kernels | the path of each weight type measured at load on every card; long prompts have an attention kernel of their own |
 | Experts on the CPU | a mixture computes a missed expert from RAM on the CPU (AVX2, AVX-VNNI) or uploads it, whichever costs less |
@@ -60,7 +60,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | One RAM limit | `--ram` covers all page-locked memory; memory goes back when the machine needs it; a container's or systemd scope's limit is kept (cgroup v2 and v1) ([options.md](options.md#host-memory)) |
 | A VRAM cap | `--vram` caps what the engine holds on each device; a card that drives a display or that other programs use keeps a reserve ([hardware.md](hardware.md#vram)) |
 | Usage profile | a mixture fills its expert tiers at the start from a profile of use |
-| K and V in RAM | a mixture's K and V lie in page-locked RAM, on CUDA and Vulkan; the first pages stay in VRAM as far as the load measures that they pay. A dense Qwen4 does the same: its first pages take the VRAM its weights leave, and `--ram` sets how long its context may be |
+| K and V in RAM | a mixture's K and V lie in page-locked RAM, on CUDA and Vulkan; the first pages stay in VRAM as far as the load measures that they pay, and there a mixture's conversations that decode come before idle ones, where VRAM and RAM hold every expert and VRAM no copies of the blocks they read. A dense Qwen4 does the same: its first pages take the VRAM its weights leave, and `--ram` sets how long its context may be |
 | One expert pool | mixtures loaded together divide their expert tiers by recent use, each keeping its hot set ([options.md](options.md#several-models-at-once)) |
 
 ## API

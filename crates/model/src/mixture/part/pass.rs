@@ -709,10 +709,8 @@ impl<B: MixtureGpu> Part<B> {
         };
         let Some((to, room)) = state.at.far_stage else { return Ok(None) };
         let staged = state.staged;
-        let reach = self.far_reach(env);
-        if reach == 0 {
-            return Ok(None);
-        }
+        let runs = self.far_runs(env);
+        let Some(reach) = runs.last().map(|run| run.end) else { return Ok(None) };
         if reach > room {
             return Err(invalid(format!(
                 "a micro-batch of a pass reaches far slot {reach}; its loan copies {room}"
@@ -722,8 +720,8 @@ impl<B: MixtureGpu> Part<B> {
             Some((layer_i, upto)) if layer_i == i => self.far_written(env).min(upto),
             _ => 0,
         };
-        if from < reach {
-            self.group()?.copy_far(env.stream, layer, from..reach, to)?;
+        for run in runs.into_iter().filter(|run| run.end > from) {
+            self.group()?.copy_far(env.stream, layer, run.start.max(from)..run.end, to)?;
         }
         let upto = staged.filter(|(layer_i, _)| *layer_i == i).map_or(0, |(_, upto)| upto);
         if let Some(state) = &mut self.pass {

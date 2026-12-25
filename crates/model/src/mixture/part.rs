@@ -172,6 +172,10 @@ pub struct Options {
     /// 0 for none; otherwise at least [`ares_gpu::FAR_MIN_SLOTS`], and only where some pages
     /// are far and the backend keeps such copies.
     pub far_copies: u32,
+    /// What it costs a step that the other pages lie in host memory, as the load measured it, by
+    /// which the runtime moves pages into VRAM (`ares_runtime::Model::far_price`); `None` where
+    /// nobody did.
+    pub far_price: Option<ares_runtime::FarPrice>,
     /// The precision of the products with the dense weights in wide steps. The
     /// server always runs [`Precision::Fast`]; the exact products are a tool of
     /// the tests.
@@ -270,6 +274,7 @@ impl Default for Options {
             pool_pages: 0,
             near_pages: None,
             far_copies: 0,
+            far_price: None,
             precision: Precision::Fast,
             host_logits: true,
             profile: None,
@@ -624,8 +629,8 @@ pub struct Part<B: MixtureGpu = Cuda> {
     /// Whether the running step runs on lent VRAM.
     on_loan: bool,
     /// The far slots the sequences of the step reach: the K and V of their
-    /// pages in host memory, up to the highest of them.
-    far_reach: u32,
+    /// pages in host memory, as runs of neighbouring slots.
+    far_runs: Vec<Range<u32>>,
     /// The slot arena: per sequence slot the recurrent state, the carried
     /// keys of the indexer and the n-gram history.
     state: Arena<B>,
@@ -1162,7 +1167,7 @@ impl<B: MixtureGpu> Part<B> {
             lent_rows: opts.max_rows,
             lent: None,
             on_loan: false,
-            far_reach: 0,
+            far_runs: Vec::new(),
             state,
             tables,
             tables_host,
@@ -2168,24 +2173,25 @@ impl<B: MixtureGpu> Part<B> {
         StepPlan { plan, hands: None, max_blocks: 1, shadows: Vec::new(), far: false }
     }
 
-    /// The far slots that the sequences of the step reach: one more than the
-    /// highest far slot of a page their tables name up to their last row, 0
-    /// when none is far.
-    fn far_reach(&self, env: &StepEnv<'_, B>) -> u32 {
-        let Some(near) = self.kv.as_ref().and_then(kv::Group::near) else { return 0 };
+    /// The far slots that the sequences of the step reach: those of the pages
+    /// their tables name up to their last row, in runs of neighbouring slots.
+    /// Only the pieces of the far pool with a page in use are locked, so a slot
+    /// between two runs may have no memory.
+    fn far_runs(&self, env: &StepEnv<'_, B>) -> Vec<Range<u32>> {
+        let Some(near) = self.kv.as_ref().and_then(kv::Group::near) else { return Vec::new() };
         let stride = self.opts.table_stride() as usize;
-        let mut reach = 0;
+        let mut slots = Vec::new();
         for s in env.segments {
             let tiles = ((s.pos0 as u32 + s.n_rows).saturating_sub(1) / ENTRY_CELLS + 1) as usize;
             let base = s.slot as usize * stride;
             for entry in self.entries.get(base..base + tiles.min(stride)).into_iter().flatten() {
                 let page = entry & !PAGE_ENTRY;
                 if *entry & PAGE_ENTRY != 0 && page >= near {
-                    reach = reach.max(page - near + 1);
+                    slots.push(page - near);
                 }
             }
         }
-        reach
+        crate::blocks::far::runs_of(slots)
     }
 
     /// The first far slot of a page the rows of the step write (the tiles of their own
@@ -2244,7 +2250,7 @@ impl<B: MixtureGpu> Part<B> {
         let dims = env.record.dims();
         let n = dims.n_rows;
         self.lay_out(stream, n)?;
-        self.far_reach = self.far_reach(env);
+        self.far_runs = self.far_runs(env);
         if let Some(marks) = &mut self.marks {
             marks.begin();
         }

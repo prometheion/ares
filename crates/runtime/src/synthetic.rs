@@ -138,6 +138,8 @@ pub struct SyntheticConfig {
     /// ([`crate::Model::far_pages`]), with the bytes one takes there. `None`:
     /// every page is on the devices (the default).
     pub far_pages: Option<crate::FarPages>,
+    /// What it costs a step that they lie there ([`crate::Model::far_price`]).
+    pub far_price: Option<crate::FarPrice>,
     /// The links of a chain of drafts the model makes itself, like the draft
     /// block of a real one: 0 for none. The context must read one token
     /// (`context.window == 1`) so that a draft's context follows from the
@@ -198,6 +200,7 @@ impl SyntheticConfig {
             prefix_cache: None,
             durable: None,
             far_pages: None,
+            far_price: None,
             settle_cells: 0,
             mtp_links: 0,
             mtp_accuracy: Vec::new(),
@@ -438,6 +441,8 @@ pub struct SyntheticModel {
     /// context: their MTP block drafts from it. The parts share it, so that
     /// all of them draft the same tokens.
     seen: Arc<Mutex<HashMap<(u32, u32), u32>>>,
+    /// How often [`crate::Model::far_page_beside`] was asked.
+    beside_asked: std::sync::atomic::AtomicU32,
     /// How often the runtime said the steps that measure were done.
     measured: std::sync::atomic::AtomicU32,
     /// The LoRA adapters the model claims to have been loaded with: the records carry their
@@ -456,10 +461,16 @@ impl SyntheticModel {
         Ok(Self {
             config: Arc::new(config),
             seen: Arc::default(),
+            beside_asked: Default::default(),
             measured: Default::default(),
             lora: None,
             experts: None,
         })
+    }
+
+    /// How often the runtime looked for a page beyond VRAM for a page in VRAM to go to.
+    pub fn far_pages_asked(&self) -> u32 {
+        self.beside_asked.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The model, playing one that streams its experts: the host executor counts for every
@@ -822,6 +833,15 @@ impl Model for SyntheticModel {
 
     fn far_pages(&self) -> Option<crate::FarPages> {
         self.config.far_pages
+    }
+
+    fn far_price(&self) -> Option<crate::FarPrice> {
+        self.config.far_price
+    }
+
+    fn far_page_beside(&self, free: &mut dyn Iterator<Item = u32>) -> Option<u32> {
+        self.beside_asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        free.next()
     }
 
     fn page_layout(&self, cells_per_page: u32) -> PageLayout {

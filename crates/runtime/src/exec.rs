@@ -160,6 +160,10 @@ pub enum TransferKind {
     StateOut,
     /// The same, into a place.
     StateIn,
+    /// The state per position of a pool page into page `to`, on the devices: no host memory takes
+    /// part, and the transfer has no parts. Transfers of a batch run in their order, so a page
+    /// that one empties the next may fill.
+    PageMove { to: u32 },
 }
 
 /// Host memory that one device's share of a transfer lies in, aligned for
@@ -221,7 +225,7 @@ pub struct Transfer {
     /// for a full page: a tail stays as it is until it is freed, since a
     /// prompt that continues it copies its leading cells.
     pub tail: bool,
-    /// A part per device.
+    /// A part per device; none for a [`TransferKind::PageMove`].
     pub parts: Vec<TransitPart>,
     /// Set by the executor: every device carried it out.
     pub ok: bool,
