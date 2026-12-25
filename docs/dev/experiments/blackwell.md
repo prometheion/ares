@@ -248,12 +248,13 @@ What the kernels say (nsys, `mixer_read_bench`, `few_rows_bench`):
   cores and more than four rows read `down` twice. (The page of the 35B and #193 give the mixers as
   644 MiB a step. That is their size in BF16; in Q8_0 the file has 347 MiB, so #193 ended at half the
   bandwidth, not near it.)
-- **Attention of a sparse row** (`ares_attn_d256_r8`, past 2 048 cells): 99 us a layer at 1 row, 106 at
-  4, 146 at 8. 32 blocks run, and a warp walks 32 cells one after the other, so it waits on memory. The
-  tensor-core kernel on as many dense cells takes 17 us; Basalt's sparse one 14, and 15 for its merge.
-  Tried in a scratch build, A B A B: those rows on today's tensor-core kernel bring attention from 0.95
-  to 0.66 ms at 1 row, 1.48 to 1.25 at 4, 2.01 to 1.92 at 8. For the rows of a prompt that kernel is
-  slower (666 against 475 ms at 8 192 rows).
+- **Attention of a sparse row** (`ares_attn_d256_r8`, past 2 048 cells): 100 us a layer at 1 row, 106 at
+  4 and 146 at 8 just past them, and about 63, 113 and 163 at 32K (the phase less its other kernels). A row
+  has 32 blocks, and a warp walks 32 cells one after the other, so it waits on memory. The tensor-core
+  kernel on as many dense cells takes 17 us; Basalt's sparse one 14, and 15 for its merge. Tried in a scratch
+  build, A B A B at 32K: those rows on today's tensor-core kernel bring attention from 0.95 to 0.66 ms at
+  1 row, 1.48 to 1.25 at 4, 2.01 to 1.92 at 8. For the rows of a prompt that kernel is slower (666 against
+  475 ms at 8 192 rows).
 - **Dense matrices** are at the bandwidth at 1 row. The mixture keeps the file's layout, whose rate
   falls with the rows. In the device layout, which only the dense pipeline uses, Q8_0 and Q6_K stay at
   417 to 437 GB/s from 1 to 16 rows: the head 1.00 ms instead of 1.37 at 8 rows and 1.01 instead of 1.89
@@ -279,8 +280,17 @@ One micro-batch of a layer takes 3.87 ms before its routed experts, and the two 
 them. One read, in us: the write and norm 126, its f16 copy 51, `down` 239, the squash and its copy 18,
 `up` 80, a second f16 copy 84, `inject` 217, the gated mean 65. `down` has 256 outputs and `inject` 4, so
 the tile kernel starts 8 blocks and 4 on 36 multiprocessors, each walking 8 192 values. By themselves
-(`prefill_bench`, 512 rows, f16): 256 x 8192 in 238 us, 256 x 1024 in 32. So the sum over K cut into
-eight pieces would take the two from 456 us to about 65.
+(`prefill_bench`, 512 rows, f16): 256 x 8192 in 238 us, 256 x 1024 in 32. With the sum over K cut into
+eight pieces `down` is 64 blocks, two waves here: about 65 us (estimate). `inject` can be part of the norm's
+kernel, which holds its input, and the second f16 copy makes the values of the first again. So a read
+would take about 415 instead of 880 us. The other cards are the same (2026-12-25, shared lock, load 3 to 6):
+
+| us, 512 rows, Q8_0 in f16 | RTX 5060 Ti | RTX 4070 | RTX 3060 |
+| --- | --- | --- | --- |
+| `down`, 256 x 8192 | 238 | 230 | 336 |
+| `inject`, 4 x 8192 | 215 | 218 | 318 |
+| an eighth of `down`, 256 x 1024 | 32 | 31 | 45 |
+| `up`, 8192 x 256 | 77 | 61 | 158 |
 
 The copy is 4 MB a micro-batch and layer (0.64 ms on this x4 link) once a row reads past 2 048 cells, for
 the recurrent layers too, which have no attention plan.

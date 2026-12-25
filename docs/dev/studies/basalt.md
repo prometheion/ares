@@ -316,9 +316,9 @@ as seconds of a 16K prompt of 7.9 s. All are estimates from the measured kernels
 
 | What | Decode saves, ms | Prompt saves, s | Cards | Size, risk |
 | --- | --- | --- | --- | --- |
-| 1. The mixers of a prompt: K cut into pieces for `down` and `inject`; then one fused read as Basalt's | | 1.0; 1.8 with the fused read | all | small, low; then medium |
+| 1. The mixers of a prompt: K of `down` cut into pieces, `inject` in the norm's kernel, one f16 copy; then one fused read as Basalt's | | 1.2; 1.9 with the fused read | all | small, low; then medium |
 | 2. The mixers from 1 to 8 rows by one kernel on tensor cores (f16, eight columns, Q8_0 as stored) | 0.4 / 1.6 / 3.3 | | all | medium; a row's bits must not change with the window |
-| 3. Sparse attention staged and on tensor cores (a port of `verify_attn`); for prompts the union of eight rows | 0.6 / 0.8 / 1.1 | 0.6 | all | medium; formats q7 to q4 need the rotated path |
+| 3. Sparse attention staged and on tensor cores (a port of `verify_attn`); for prompts the union of eight rows | 0.4 to 0.7 / 0.8 / 1.1 | 0.6 | all | medium; formats q7 to q4 need the rotated path |
 | 4. The record and the plan of a micro-batch sent once, the plan only to attention layers | | 0.7 at PCIe 4.0 x4 | all | small |
 | 5. The device layout for a mixture's dense matrices and head | 0.3 / 0.5 / 1.6 | not measured | all | small: the dense pipeline has it |
 | 6. NVFP4 experts in prompts on FP4 tensor cores | | 0.9 | 12.0 | large; only NVFP4 files, one term loses quality |
