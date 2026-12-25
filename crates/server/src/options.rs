@@ -500,8 +500,8 @@ pub const OPTIONS: &[Opt] = &[
         "--backend",
         "<NAME>",
         "cuda: the devices run through CUDA (the GPU classes it was tested on)\n\
-         vulkan: the devices run through the Vulkan backend (every GPU with a Vulkan driver; \
-         one device, the 27B and smaller qwen35 models so far)\n\
+         vulkan: the devices run through the Vulkan backend (every GPU with a Vulkan driver, \
+         but Intel and integrated GPUs are not supported yet; one device or --split layer)\n\
          [default: cuda where the CUDA driver reports a device of a class this build runs, \
          else vulkan]",
     )
@@ -550,8 +550,8 @@ pub const OPTIONS: &[Opt] = &[
     Opt::model(
         "--kv",
         "<FORMAT>",
-        "Storage format of K and V: f16, q8, q7, q6, q5 or q4, or two names (K,V); both \
-         models take every format. The formats from q7 on store a tile of 128 cells relative \
+        "Storage format of K and V: f16, q8, q7, q6, q5 or q4, or two names (K,V); every \
+         model takes every format. The formats from q7 on store a tile of 128 cells relative \
          to its mean and keep the first tile and the newest cells exact [default: q8]",
     ),
     Opt::server(
@@ -687,9 +687,9 @@ pub const OPTIONS: &[Opt] = &[
         "--window",
         "<ROWS>",
         "Most rows of one sequence's window, its newest token and the drafts verified with \
-         it, at least 2; Qwen3.8-Flash-Next takes at most 8. The room for them is VRAM \
+         it, at least 2; a mixture of experts takes at most 8. The room for them is VRAM \
          (about 5 MiB a row for the 27B, for every sequence) [default: 8 for the 27B, the \
-         rows one launch of the few-row weight kernels takes; 4 for Qwen3.8-Flash-Next, \
+         rows one launch of the few-row weight kernels takes; 4 for a mixture of experts, \
          where a rejected draft costs what a token costs]",
     ),
     Opt::model(
@@ -798,8 +798,8 @@ pub const OPTIONS: &[Opt] = &[
         "--watchdog",
         "<SECONDS>",
         "The longest one step may take, the warm-up's too, before the engine is taken for \
-         stuck: its requests end with the reason and the model is taken down; 0 watches \
-         nothing [default: 600]",
+         stuck: every request gets 503 with the reason and the server restarts in place; 0 \
+         watches nothing [default: 600]",
     ),
     Opt::model(
         "--step-profile",
