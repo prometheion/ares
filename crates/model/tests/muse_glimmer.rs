@@ -520,3 +520,104 @@ fn a_glimmer_plan_keeps_no_tree_memory() {
     };
     assert_eq!(plan(true), plan(false));
 }
+
+/// The drafter's selector gets the draft head's logits as the head gives them, without the
+/// model's logit scale and soft cap: the best logits of every draft position, the selector's
+/// scores of the first and the chain are the CPU reference's of the drafter over the head's plain
+/// product. The made-up model has a scale of 0.196 and a cap of 0.5, with which every logit would
+/// be less than a fifth. That shows in the logits and the scores; this drafter's chain is the
+/// same either way.
+#[test]
+fn the_dflash_drafter_reads_the_heads_logits_without_the_models_scale_and_cap() {
+    if let Some(device) = common::gpu::gpu() {
+        drafter_reads_plain_logits(device);
+    }
+    if let Some(device) = common::gpu::vulkan() {
+        drafter_reads_plain_logits(device);
+    }
+}
+
+fn drafter_reads_plain_logits<D: ares_gpu::GpuDevice>(device: &D) {
+    use ares_cuda::Segment;
+    use ares_gpu::DeviceBuffer as _;
+    use ares_model::dense::{DenseArchitecture, Harness, Options, Placement};
+    use ares_model::dflash;
+    use ares_model::muse_glimmer::Architecture;
+
+    const ROWS: usize = 100;
+    const WIDTH: usize = 256;
+    let name = <D::Gpu as ares_gpu::Gpu>::NAME;
+    let vocab = common::dflash::VOCAB as usize;
+    let dir = TempDir::new("raw-logits");
+    let variation = Variation { context: 256, cap: 0.5, varied_norms: true };
+    let bytes =
+        builder_varied(4, &[true, true, false, true], 64, WIDTH, 256, vocab, 2, 1, &variation)
+            .build();
+    let gguf = Gguf::open(dir.file("model.gguf", &bytes)).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let path = dir.file("drafter.gguf", &common::dflash::on_device(false).build());
+    let drafter = std::sync::Arc::new(dflash::File::open(&path).unwrap());
+    let tokens: Vec<u32> = (0..ROWS).map(|i| ((i * i * 13 + i * 7 + 3) % vocab) as u32).collect();
+    let (newest, position) = (11u32, ROWS as u32);
+
+    // The reference: the taps are the residual before the drafter's target layers.
+    let model = Reference::new(&c, &w).threads(2);
+    let rows = model.forward(&mut SequenceState::new(&c), &tokens, LogitRows::None).unwrap();
+    let mut taps = Vec::new();
+    for row in 0..ROWS {
+        for &layer in &drafter.config.target_layers {
+            taps.extend_from_slice(rows.hidden_row(layer as usize - 1, row));
+        }
+    }
+    let row_of = |token: u32| {
+        let mut row = vec![0f32; WIDTH];
+        w.token_embd.decode_row(token as usize, &mut row);
+        row
+    };
+    let plain_head = |h: &[f32]| dflash::reference::product(w.head(), h);
+    let reference = dflash::Reference::new(drafter.config.clone(), drafter.weights().unwrap());
+    let mut cells = dflash::Cells::default();
+    reference.inject(&mut cells, &taps, &(0..position).collect::<Vec<u32>>());
+    let embeddings = (&*row_of(newest), &*row_of(drafter.config.mask_token));
+    let want = reference.pass(&cells, 0, position, newest, embeddings, &plain_head, None);
+    let chain: Vec<u32> = want.chain().iter().map(|(token, _)| *token).collect();
+
+    let shape = c.shape();
+    let options = Options {
+        window_rows: 8,
+        dflash: Some(drafter.clone()),
+        mtp: false,
+        ..pipeline_options(CacheFormat::F16)
+    };
+    let placement = Placement::single(&shape).with_head_view(&shape, None, false).unwrap();
+    let tensors = Architecture::tensors(&gguf, &c).unwrap();
+    let mut harness = Harness::<D::Gpu, Architecture>::open_placed(
+        device, &shape, &tensors, &placement, &options, 1, 256,
+    )
+    .unwrap();
+    let step = [Segment { row0: 0, n_rows: position, slot: 0, pos0: 0, direct: true }];
+    harness.step(&step, &tokens, &[]).unwrap();
+    let drafts = harness.dflash_draft(position, newest).unwrap();
+
+    let part = harness.part().dflash().unwrap();
+    let (scratch, lattice, ..) = part.lattice();
+    let read = |at: u64, count: usize| -> Vec<f32> {
+        let mut bytes = vec![0u8; count * 4];
+        scratch.read(at, &mut bytes).unwrap();
+        bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+    };
+    let (n, k) = (drafter.config.drafts(), drafter.config.top_k);
+    let best = read(part.selection_vals(), n * k);
+    let scores = read(lattice, n * (k + k * k));
+    let logits_off = rel_rms(&best, &want.unary.concat());
+    // The first position's scores: a row, behind the position's tokens.
+    let scores_off = rel_rms(&scores[k..2 * k], &want.scores[0][0]);
+    eprintln!(
+        "RES Muse drafter on {name}: best logits within {logits_off:.2e} of the head's, scores \
+         within {scores_off:.2e}; drafts {drafts:?}, reference {chain:?}"
+    );
+    assert!(logits_off < 5e-2, "{name}: {best:?} against {:?}", want.unary);
+    assert!(scores_off < 5e-2, "{name}: {scores:?} against {:?}", want.scores[0]);
+    assert_eq!(drafts, chain, "{name}");
+}

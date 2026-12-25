@@ -210,6 +210,41 @@ fn a_conversation_continued_turn_by_turn_resumes_at_the_tail_checkpoint() {
     e.consistent();
 }
 
+/// Two conversations whose prompts begin with the same instructions, a little more than
+/// a page, in the shape of the server's `real_reasoning_cache`: with room for the
+/// checkpoints of both, the second goes on from the one at the end of that page, and no
+/// turn replays a row.
+#[test]
+fn a_conversation_that_shares_only_its_first_page_resumes_at_the_checkpoint_there() {
+    let page = 128;
+    let model = model(Some(CHECKPOINT), |c| c.context_length = 8192);
+    let settings = RuntimeConfig {
+        cells_per_page: page,
+        max_slots: 2,
+        window_rows: 4,
+        checkpoint_prompt_interval: page,
+        checkpoint_generation_interval: page,
+        ..config(64, 32)
+    };
+    let e = engine(&model, settings);
+    let instructions = text_of(1, 180);
+    for (conversation, prompt, reply) in [(0, 243, 772), (1, 1481, 600)] {
+        let mut text = format!("{instructions}{}", text_of(2 + conversation, prompt - 180));
+        for turn in 0..3 {
+            let answer = e.ask(&text, reply);
+            let case = format!("conversation {conversation}, turn {turn}: {:?}", answer.report);
+            if turn == 0 {
+                let shared = if conversation == 0 { 0 } else { page };
+                assert_eq!(answer.report.cached_tokens, shared, "{case}");
+            }
+            assert_eq!(answer.report.replayed_rows, 0, "{case}");
+            text = format!("{text}{}{}", answer.run.text, text_of(10 + turn, 70));
+        }
+    }
+    assert_eq!(e.snapshot().counters.replay_rows, 0);
+    e.consistent();
+}
+
 #[test]
 fn a_prompt_that_diverges_inside_a_page_resumes_at_the_boundary_before_it() {
     let mut rng = Rng(12);

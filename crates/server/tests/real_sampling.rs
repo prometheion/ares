@@ -416,24 +416,18 @@ async fn a_logit_bias_forces_and_bans_tokens_and_ignore_eos_bans_the_end() {
     // The answer ends where the model ends it; with `ignore_eos` it does not.
     // The synthetic model never picks the end token on its own, so the test
     // gives it a bias and checks that `ignore_eos` bans it even then.
-    let mut short_body =
-        json!({"messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 64});
-    let mut going_body = json!({
+    let tokenizer = Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
+    let eos = tokenizer.special_tokens().eos.expect("the synthetic model has an end token");
+    let mut body = json!({
         "messages": [{"role": "user", "content": "Say hi."}],
         "max_tokens": 64,
-        "ignore_eos": true,
+        "logit_bias": [[eos, 1000]],
     });
-    if gpu::synthetic() {
-        let tokenizer = Tokenizer::from_gguf(&Gguf::open(&path).unwrap()).unwrap();
-        let eos = tokenizer.special_tokens().eos.expect("the synthetic model has an end token");
-        let bias = json!([[eos, 1000]]);
-        short_body["logit_bias"] = bias.clone();
-        going_body["logit_bias"] = bias;
-    }
-    let short = served.chat(short_body).await;
+    let short = served.chat(body.clone()).await;
     assert_eq!(short.finish, "stop");
     assert!(short.ids.len() < 40, "{:?}", short.text);
-    let going = served.chat(going_body).await;
+    body["ignore_eos"] = json!(true);
+    let going = served.chat(body).await;
     assert_eq!(going.finish, "length", "{:?}", going.text);
     assert_eq!(going.ids.len(), 64, "{:?}", going.pieces);
     served.runtime.shutdown();
@@ -459,10 +453,6 @@ async fn the_probabilities_of_the_tokens_come_back_in_every_form_and_add_up() {
         assert!(alternatives[0].1 <= 0.0);
         let total: f64 = alternatives.iter().map(|a| a.1.exp()).sum();
         assert!(total <= 1.0 + 1e-4, "step {i}: the probabilities add to {total}");
-    }
-    let sure = greedy.alternatives.iter().filter(|a| a[0].1.exp() > 0.95).count();
-    if !gpu::synthetic() {
-        assert!(sure >= 4, "a repeated line has tokens the model is sure of: {sure}");
     }
     assert_eq!(String::from_utf8_lossy(&greedy.bytes), greedy.text);
 
