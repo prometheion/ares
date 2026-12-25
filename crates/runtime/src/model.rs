@@ -1036,6 +1036,14 @@ pub trait Model: Send + Sync + 'static {
         self.make_room(live)
     }
 
+    /// The first of the free pages `free`, all of them beyond VRAM ([`Model::far_pages`]), that
+    /// can come into use now without the model locking host memory for it: it lies beside pages
+    /// that were in use at the last [`Model::make_room`]. `None` where every one needs a lock. By
+    /// default the first.
+    fn far_page_beside(&self, free: &mut dyn Iterator<Item = u32>) -> Option<u32> {
+        free.next()
+    }
+
     /// The checkpoint places of the next step lack `short` bytes of the RAM limit once the
     /// prompt cache has given up the saves it may: what is left are saves that a restore of
     /// the step reads. The elastic users above the prompt cache give past their allowances

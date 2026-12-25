@@ -686,21 +686,26 @@ impl Cache {
         self.durable.as_ref().map_or(0, |durable| u64::from(durable.settle_cells))
     }
 
-    /// Whether the next record copies page `page`, or into it.
-    pub(crate) fn copies_soon(&self, page: PageId) -> bool {
-        self.page_copies.iter().any(|copy| copy.from == page.0 || copy.to == page.0)
+    /// Whether the next record copies pages, by the numbers they have now: a page it copies from
+    /// may be free already, and nothing may come into it before.
+    pub(crate) fn copies_pages(&self) -> bool {
+        !self.page_copies.is_empty()
     }
 
-    /// Whether only the index holds one of the pages before `first`.
+    /// Whether only the index holds one of the full pages before `first`: asked before every
+    /// step, so it counts and does not walk the index. The partly used pages at which the turns
+    /// of a conversation ended do not count: they do not move ([`Cache::idle_before`]).
     pub(crate) fn has_idle_before(&self, pool: &PagePool, first: u32) -> bool {
-        let mut pages = (0..first.min(pool.capacity())).map(PageId);
-        pages.any(|page| pool.refcount(page) == 1 && pool.is_cached(page))
+        let idle = |page: &PageId| pool.refcount(*page) == 1 && pool.is_cached(*page);
+        let pages = (0..first.min(pool.capacity())).map(PageId).filter(idle).count();
+        let tails = self.index.each_tail().map(|(_, page)| page);
+        pages > tails.filter(|page| page.0 < first && idle(page)).count()
     }
 
-    /// Up to `most` of the pages before `first` that only the index holds, in the order it gives
-    /// them up ([`PrefixIndex::eviction_order`]), without those the next record copies.
+    /// Up to `most` of the full pages before `first` that only the index holds, in the order it gives
+    /// them up ([`PrefixIndex::eviction_order`]).
     pub(crate) fn idle_before(&self, pool: &PagePool, first: u32, most: usize) -> Vec<PageId> {
-        let wanted = |page: &CachedPage| page.page.0 < first && !self.copies_soon(page.page);
+        let wanted = |page: &CachedPage| page.page.0 < first;
         let order = self.index.eviction_order(pool, |_, _| true, wanted, most);
         order.into_iter().map(|page| page.page).collect()
     }

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use ares_core::units::Bytes;
 use ares_runtime::{ModelError, PinnedRam, RecordView};
 
-use super::FarPool;
+use super::{FarPool, slot_beside};
 use crate::blocks::{PAGE_ENTRY, invalid};
 
 /// How long the conductor tries before a step to make room in the RAM limit for the K and V
@@ -171,6 +171,21 @@ impl FarPools {
             pages.get(near as usize..).unwrap_or(&[]).to_vec()
         };
         Ok(self.lock(&far, Duration::ZERO, tier)?.unwrap_or(0))
+    }
+
+    /// The first of the pool pages `free` that lies, in every pool, in a piece that holds a page in
+    /// use as the last lock left them: it comes into use without a lock
+    /// ([`ares_runtime::Model::far_page_beside`]).
+    pub(crate) fn page_beside(&self, free: &mut dyn Iterator<Item = u32>) -> Option<u32> {
+        let near = self.near()?;
+        let pools = self.pools();
+        let live = self.far_live.lock().unwrap_or_else(|e| e.into_inner());
+        let pools: Vec<(u32, usize)> = (pools.iter())
+            .map(|pool| pool.lock().unwrap_or_else(|e| e.into_inner()))
+            .map(|pool| (pool.piece_slots, pool.pieces.len()))
+            .collect();
+        let slots = free.filter_map(|page| page.checked_sub(near));
+        slot_beside(slots, &live, &pools).map(|slot| near + slot)
     }
 
     /// Pool page `page` came in by a transfer: it is in use from now on, before a step's tables

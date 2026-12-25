@@ -8,15 +8,16 @@
 //! VRAM of a sequence that decodes takes a free page in VRAM, or changes places with an idle one:
 //! the idle ones go in the order the prompt cache gives its pages up, the ends of the oldest texts
 //! first. A conversation that goes on gets its pages back the same way. As many pages lie beyond
-//! VRAM after a change of places as before it, so it takes no RAM; the idle ones count as the
+//! VRAM after a change of places as before it, and the one free page there that it needs lies
+//! beside pages in use ([`Model::far_page_beside`]), so it takes no RAM; the idle ones count as the
 //! prompt cache's there and are weighed against the experts like any other
 //! ([`crate::cache::Cache::weigh`]).
 //!
 //! **The copies take no longer than what they mend has cost.** Each step of decode rows adds what
 //! its reads beyond VRAM cost it, by the prices the load measured ([`Model::far_price`]), and pages
-//! move for as much time as has added up, a copy counted at what the last ones took. So a short reply moves nothing for nothing, no step waits
-//! longer for copies than for the reads they spare the next ones, and nobody has to guess how long a
-//! reply gets.
+//! move for as much time as has added up, a copy counted at what the last ones took. So a short
+//! reply moves nothing for nothing, no step waits longer for copies than for the reads they spare
+//! the next ones, and nobody has to guess how long a reply gets.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -32,22 +33,21 @@ pub(super) struct NearPages {
     /// Seconds the reads beyond VRAM have cost since pages moved last.
     lost: f64,
     /// Seconds a copy of a page took when pages moved last: a wait for the devices is in it, which
-    /// the price of the load does not count.
-    copy: Option<f64>,
+    /// the price of the load does not count. 0 before the first.
+    copy: f64,
 }
 
 impl Conductor {
-    /// Whether pages are to move before the planned step (`self.parts`): then the page beyond
-    /// VRAM that the first idle one goes to, which finds its room in the RAM limit with the
-    /// step's ([`Conductor::make_room`]), when the pool has one.
-    pub(super) fn pages_should_move(&mut self) -> Option<Option<PageId>> {
+    /// Counts what the planned step (`self.parts`) loses to its reads beyond VRAM, and returns the
+    /// first page there and the seconds a copy takes once pages are to move before the step.
+    fn pages_should_move(&mut self) -> Option<(u32, f64)> {
         let (far, price) = (self.model.far_pages()?, self.model.far_price()?);
         let cache = self.cache.as_ref().filter(|cache| cache.moves_pages())?;
-        if self.paused.is_some() {
+        if self.paused.is_some() || cache.copies_pages() {
             return None;
         }
         let per_page = self.pool.cells_per_page();
-        let lost: f64 = (self.parts.iter())
+        self.near.lost += (self.parts.iter())
             .filter(|part| matches!(part.kind, PartKind::Window))
             .filter_map(|part| {
                 let a = self.slots[part.slot as usize].as_ref()?;
@@ -56,17 +56,23 @@ impl Conductor {
                 let row = pages as f64 * price.page(a.cells.len(), per_page);
                 Some(f64::from(part.rows) * row)
             })
-            .sum();
-        // Nothing to mend, or no page in VRAM to be had.
-        let free = self.pool.lowest_free().is_some_and(|page| page.0 < far.first);
-        if lost <= 0.0 || !(free || cache.has_idle_before(&self.pool, far.first)) {
+            .sum::<f64>();
+        let copy = self.near.copy.max(price.copy);
+        let free = self.near_page_is_free(far.first);
+        if self.near.lost <= 0.0 || self.near.lost < if free { copy } else { 2.0 * copy } {
+            return None;
+        }
+        // No page in VRAM to be had: nothing is owed for these steps later.
+        if !(free || cache.has_idle_before(&self.pool, far.first)) {
             self.near.lost = 0.0;
             return None;
         }
-        self.near.lost += lost;
-        let copies = if free { 1.0 } else { 2.0 };
-        let pays = self.near.lost >= copies * self.near.copy.unwrap_or(price.copy);
-        pays.then(|| self.pool.alloc_from(far.first))
+        Some((far.first, copy))
+    }
+
+    /// Whether one of the pages before `first` is free.
+    fn near_page_is_free(&self, first: u32) -> bool {
+        self.pool.lowest_free().is_some_and(|page| page.0 < first)
     }
 
     /// The first pages of the sequence of `part` that no step writes or converts any more. The
@@ -81,26 +87,30 @@ impl Conductor {
     }
 
     /// Moves pages beyond VRAM of the sequences that decode in the planned step into VRAM, for as
-    /// much time as such reads have cost (the module's documentation). `spare` is what
-    /// [`Conductor::pages_should_move`] took. Between steps, and before anything of the step's
-    /// record is written. `Err` when a device failed.
-    pub(super) fn pages_into_vram(&mut self, mut spare: Option<PageId>) -> Result<(), String> {
-        let (Some(far), Some(price)) = (self.model.far_pages(), self.model.far_price()) else {
-            return Ok(());
-        };
+    /// much time as such reads have cost (the module's documentation). Between steps, once the
+    /// pages in use have their room in the RAM limit ([`Conductor::make_room`]), and before
+    /// anything of the step's record is written. `Err` when a device failed.
+    pub(super) fn pages_into_vram(&mut self) -> Result<(), String> {
+        let Some((first, copy)) = self.pages_should_move() else { return Ok(()) };
         let mut wanted = pages_to_move(&self.slots, &self.parts, |part| self.pages_at_rest(part));
+        // A change of places needs one free page. A full pool gives up the page that the next
+        // growth of a sequence takes anyway.
+        if self.pool.free_pages() == 0 {
+            self.evict(1);
+        }
         let Some(cache) = &mut self.cache else { return Ok(()) };
+        cache.settle_leaving(&mut self.pool, &mut *self.exec);
         wanted.retain(|(page, holders)| {
-            page.0 >= far.first
+            page.0 >= first
                 && self.pool.refcount(*page) == holders + u32::from(self.pool.is_cached(*page))
-                && !cache.copies_soon(*page)
         });
-        let copy = self.near.copy.unwrap_or(price.copy);
-        let most = (self.near.lost / (2.0 * copy)) as usize;
-        let mut idle = cache.idle_before(&self.pool, far.first, most).into_iter();
+        let beside = self.model.far_page_beside(&mut self.pool.free_from(first).map(|page| page.0));
+        let mut spare = beside.and_then(|page| self.pool.alloc_from(page));
+        let most = spare.map_or(0, |_| (self.near.lost / (2.0 * copy)) as usize);
+        let mut idle = cache.idle_before(&self.pool, first, most).into_iter();
         let (mut batch, mut moved, mut emptied) = (Vec::new(), HashMap::new(), Vec::new());
         for (page, _) in wanted {
-            let free = self.pool.lowest_free().filter(|free| free.0 < far.first);
+            let free = self.pool.lowest_free().filter(|free| free.0 < first);
             let copies = if free.is_some() { 1.0 } else { 2.0 };
             if self.near.lost < copies * copy {
                 break;
@@ -108,7 +118,7 @@ impl Conductor {
             let to = match free {
                 Some(_) => self.pool.alloc_from(0).expect("the page is free"),
                 None => {
-                    let (Some(from), Some(to)) = (idle.next(), spare) else { break };
+                    let (Some(to), Some(from)) = (spare, idle.next()) else { break };
                     batch.push(moves(from, to));
                     moved.insert(from, to);
                     self.pool.move_holders(from, to);
@@ -134,17 +144,16 @@ impl Conductor {
             self.pool.give_back(page);
         }
         // What was not spent is no debt to pay at once later: the pages that are left may be those
-        // that cannot move yet.
-        self.near.lost = self.near.lost.min(2.0 * copy);
+        // that cannot move yet. Nor is a try that found nothing made again at the next step.
+        self.near.lost = if moved.is_empty() { 0.0 } else { self.near.lost.min(2.0 * copy) };
         if !moved.is_empty() {
             let took = begun.elapsed();
-            let each = took.as_secs_f64() / batch.len() as f64;
-            self.near.copy = Some(each.max(price.copy));
+            self.near.copy = took.as_secs_f64() / batch.len() as f64;
             cache.moved(&moved, took);
             for a in self.slots.iter_mut().flatten() {
                 a.cells.rename(&moved);
             }
-            let near = |page: &PageId| page.0 < far.first;
+            let near = |page: &PageId| page.0 < first;
             let came = moved.iter().filter(|(from, to)| near(to) && !near(from)).count();
             self.stats.counters.pages_brought_near += came as u64;
         }

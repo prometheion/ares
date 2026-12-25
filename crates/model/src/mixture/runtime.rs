@@ -1134,6 +1134,10 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         }
     }
 
+    fn far_page_beside(&self, free: &mut dyn Iterator<Item = u32>) -> Option<u32> {
+        self.flow.get()?.far_page_beside(free)
+    }
+
     fn make_room_for_places(&self, short: u64) -> Result<(), ModelError> {
         match self.flow.get() {
             Some(flow) => flow.make_room_for_places(short),

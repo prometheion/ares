@@ -441,6 +441,8 @@ pub struct SyntheticModel {
     /// context: their MTP block drafts from it. The parts share it, so that
     /// all of them draft the same tokens.
     seen: Arc<Mutex<HashMap<(u32, u32), u32>>>,
+    /// How often [`crate::Model::far_page_beside`] was asked.
+    beside_asked: std::sync::atomic::AtomicU32,
     /// How often the runtime said the steps that measure were done.
     measured: std::sync::atomic::AtomicU32,
     /// The LoRA adapters the model claims to have been loaded with: the records carry their
@@ -459,10 +461,16 @@ impl SyntheticModel {
         Ok(Self {
             config: Arc::new(config),
             seen: Arc::default(),
+            beside_asked: Default::default(),
             measured: Default::default(),
             lora: None,
             experts: None,
         })
+    }
+
+    /// How often the runtime looked for a page beyond VRAM for a page in VRAM to go to.
+    pub fn far_pages_asked(&self) -> u32 {
+        self.beside_asked.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The model, playing one that streams its experts: the host executor counts for every
@@ -829,6 +837,11 @@ impl Model for SyntheticModel {
 
     fn far_price(&self) -> Option<crate::FarPrice> {
         self.config.far_price
+    }
+
+    fn far_page_beside(&self, free: &mut dyn Iterator<Item = u32>) -> Option<u32> {
+        self.beside_asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        free.next()
     }
 
     fn page_layout(&self, cells_per_page: u32) -> PageLayout {

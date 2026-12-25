@@ -554,6 +554,10 @@ impl<A: DenseArchitecture> Model for Dense<A> {
         self.far.make_room(live, &mut NoTier)
     }
 
+    fn far_page_beside(&self, free: &mut dyn Iterator<Item = u32>) -> Option<u32> {
+        self.far.page_beside(free)
+    }
+
     fn before_step(&self, record: &RecordView<'_>) -> Result<(), ModelError> {
         self.far.before_step(record, &mut NoTier)
     }

@@ -212,6 +212,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.make_room_past_allowances(live)
     }
 
+    fn far_page_beside(&self, free: &mut dyn Iterator<Item = u32>) -> Option<u32> {
+        self.inner.far_page_beside(free)
+    }
+
     fn make_room_for_places(&self, short: u64) -> Result<(), ModelError> {
         self.inner.make_room_for_places(short)
     }

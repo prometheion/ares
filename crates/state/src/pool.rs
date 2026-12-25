@@ -91,6 +91,11 @@ impl PagePool {
         Some(PageId(id))
     }
 
+    /// The free pages from page `first` on, the lowest first.
+    pub fn free_from(&self, first: u32) -> impl Iterator<Item = PageId> + '_ {
+        self.free.range(first..).copied().map(PageId)
+    }
+
     /// The lowest free page.
     pub fn lowest_free(&self) -> Option<PageId> {
         self.free.first().copied().map(PageId)

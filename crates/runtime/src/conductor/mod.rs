@@ -2015,13 +2015,7 @@ impl Conductor {
         // The K and V beyond VRAM of the pages in use find room in the RAM
         // limit now, or a request ends for it. Then those of the sequences that
         // decode take the place of idle ones in VRAM.
-        let moving = self.pages_should_move();
-        if let Err(message) = self.make_room() {
-            return self.fail(message);
-        }
-        if let Some(spare) = moving
-            && let Err(message) = self.pages_into_vram(spare)
-        {
+        if let Err(message) = self.make_room().and_then(|()| self.pages_into_vram()) {
             return self.fail(message);
         }
         if self.parts.is_empty() || !self.step_is_taken() {

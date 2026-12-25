@@ -229,6 +229,10 @@ impl Model for Wrapped {
     fn far_price(&self) -> Option<FarPrice> {
         self.inner.far_price()
     }
+    fn far_page_beside(&self, free: &mut dyn Iterator<Item = u32>) -> Option<u32> {
+        self.inner.far_page_beside(free)
+    }
+
     fn make_room(&self, live: &[bool]) -> Result<u64, ModelError> {
         self.inner.make_room(live)
     }

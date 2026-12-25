@@ -435,9 +435,13 @@ prompt read more than the rest; a page now counts as read evenly with its sequen
     to a free far page, the sequence's page to where it was, the next idle one to where that was.
     An exact entry only changes its number. Then the pool, the prefix index and the page tables
     take the new numbers at once. The pages the last step's rows reached stay (its commit runs in
-    the old tables), and nothing moves while a step is paused.
-  - *RAM.* As many pages are far after a change of places as before it, so it takes none from the
-    experts. The idle ones now count as the prompt cache's and are weighed like any other
+    the old tables), the partly used pages at which turns ended stay too, and nothing moves while a
+    step is paused.
+  - *A full pool* gives up one page for it, the next in the cache's order, which the next growth of
+    a sequence would take anyway.
+  - *RAM.* As many pages are far after a change of places as before it, and the free far page it
+    needs lies beside pages in use (`Model::far_page_beside`), so no piece is locked for it and none
+    of the experts' RAM goes. The step's own pages have found their room before. The idle ones now count as the prompt cache's and are weighed like any other
     ([`host-memory.md`](host-memory.md)); with `--cache` those the drive has go first.
   - Running sequences do not take near pages from each other, and a dense Qwen4 measures no price,
     so nothing moves there.
