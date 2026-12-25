@@ -2504,12 +2504,12 @@ struct Ran {
 }
 
 /// Reads a prompt of 700 rows whose turn has come, as 800 rows of others were read since it came,
-/// on a model of `shape`. The engine is held in its first step from position `held` on:
+/// on a model of `shape`. The engine is held in its step number `piece` from position `held` on:
 /// `meanwhile` asks for more, and then everything runs to its end. Returns the steps, the index
 /// of the held one and the long prompt's slot.
 fn beside_a_long_prompt_whose_turn_has_come(
     shape: Shape,
-    held: u32,
+    (held, piece): (u32, usize),
     meanwhile: impl FnOnce(&dyn Fn(&str) -> Handle, &mut Rng) -> Vec<(Handle, String)>,
 ) -> (Vec<Ran>, usize, u32) {
     let mut rng = Rng(80);
@@ -2522,8 +2522,11 @@ fn beside_a_long_prompt_whose_turn_has_come(
     let model = model(None, shape);
     // Pieces of a pass, for the shape that pauses.
     let pieces = if model.config().pauses_wide_steps { 40 } else { 1 };
+    let mut to_go = piece;
     let e = engine_with(&model, paused_config(), |host| {
-        host.with_pauses(16, pieces).with_gate(gate.clone()).with_observer(move |view| {
+        // Every step takes 2 ms by the executor's word, however busy the machine is.
+        let host = host.with_pauses(16, pieces).with_delay(Duration::from_millis(2));
+        host.with_gate(gate.clone()).with_observer(move |view| {
             let parts: Vec<(u32, u32, u32)> = (0..view.segments())
                 .map(|i| view.segment(i))
                 .map(|s| (s.slot, s.pos0 as u32, s.n_rows))
@@ -2537,6 +2540,10 @@ fn beside_a_long_prompt_whose_turn_has_come(
             } else if let Some(s) = parts.iter().find(long)
                 && s.1 >= held
                 && at.is_none()
+                && {
+                    to_go -= 1;
+                    to_go == 0
+                }
             {
                 *at = Some((steps.len(), s.0));
                 closer.close();
@@ -2591,7 +2598,7 @@ fn mixture(c: &mut SyntheticConfig) {
 #[test]
 fn a_short_request_is_in_the_next_step_beside_a_long_prompt_whose_turn_has_come() {
     for (name, shape) in [("dense", dense as Shape), ("mixture", mixture)] {
-        let held = if name == "dense" { 200 } else { 0 };
+        let held = if name == "dense" { (200, 1) } else { (0, 1) };
         let (steps, at, slot) =
             beside_a_long_prompt_whose_turn_has_come(shape, held, |ask, rng| {
                 let short = rng.prompt(12);
@@ -2610,10 +2617,11 @@ fn a_short_request_is_in_the_next_step_beside_a_long_prompt_whose_turn_has_come(
 /// one goes on in every step with at least half of its rows, and so do the short ones.
 #[test]
 fn a_long_prompt_and_short_ones_without_end_share_every_step() {
-    let (steps, at, slot) = beside_a_long_prompt_whose_turn_has_come(dense, 200, |ask, rng| {
-        let texts: Vec<String> = (0..60).map(|_| rng.prompt(40)).collect();
-        texts.into_iter().map(|text| (ask(&text), text)).collect()
-    });
+    let (steps, at, slot) =
+        beside_a_long_prompt_whose_turn_has_come(dense, (200, 1), |ask, rng| {
+            let texts: Vec<String> = (0..60).map(|_| rng.prompt(40)).collect();
+            texts.into_iter().map(|text| (ask(&text), text)).collect()
+        });
     // The slot is another's once the long one, whose last part ends at 700, is read.
     let end = |step: &Ran| step.parts.iter().any(|s| s.0 == slot && s.1 + s.2 == 700);
     let last = steps.iter().position(end).unwrap();
@@ -2634,7 +2642,7 @@ fn a_long_prompt_and_short_ones_without_end_share_every_step() {
 /// rows as the pass has were read, and then waited for all that was left of it.
 #[test]
 fn a_long_prompts_passes_and_short_ones_without_end_take_turns() {
-    let (steps, at, _) = beside_a_long_prompt_whose_turn_has_come(mixture, 0, |ask, rng| {
+    let (steps, at, _) = beside_a_long_prompt_whose_turn_has_come(mixture, (0, 1), |ask, rng| {
         let texts: Vec<String> = (0..150).map(|_| rng.prompt(16)).collect();
         texts.into_iter().map(|text| (ask(&text), text)).collect()
     });
@@ -2649,14 +2657,30 @@ fn a_long_prompts_passes_and_short_ones_without_end_take_turns() {
     }
 }
 
+/// Short requests that come once a pass has run for some pieces have as much time as it has run,
+/// before it goes on: here three of them, read in three steps. With one step for each piece of the
+/// pass a request that is read in two steps, as replayed rows make it, waited for a piece between
+/// them: 1.0 s to its first token on the 35B, and 0.2 without (2026-12-25).
+#[test]
+fn short_requests_beside_a_pass_have_the_time_it_has_run() {
+    let (steps, at, _) = beside_a_long_prompt_whose_turn_has_come(mixture, (0, 4), |ask, rng| {
+        let texts: Vec<String> = (0..3).map(|_| rng.prompt(15)).collect();
+        texts.into_iter().map(|text| (ask(&text), text)).collect()
+    });
+    let pass = |step: &Ran| step.parts.iter().any(|s| s.2 > 16);
+    let after: Vec<bool> = steps[at..at + 6].iter().map(pass).collect();
+    assert_eq!(after, [true, false, false, false, true, true]);
+}
+
 /// A prompt that needs a pass of its own comes in the first pass of a long one whose turn had
 /// come: it is read after that pass. Until 2026-12-25 it waited for all passes of the long one.
 #[test]
 fn a_prompt_of_one_pass_goes_between_the_passes_of_a_long_one() {
-    let (steps, at, slot) = beside_a_long_prompt_whose_turn_has_come(mixture, 0, |ask, rng| {
-        let one = rng.prompt(105);
-        vec![(ask(&one), one)]
-    });
+    let (steps, at, slot) =
+        beside_a_long_prompt_whose_turn_has_come(mixture, (0, 1), |ask, rng| {
+            let one = rng.prompt(105);
+            vec![(ask(&one), one)]
+        });
     let parts = steps[at..].iter().flat_map(|step| &step.parts);
     let mut passes: Vec<(u32, u32, u32)> = parts.copied().filter(|s| s.2 > 16).collect();
     passes.dedup();

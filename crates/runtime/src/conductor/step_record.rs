@@ -204,6 +204,11 @@ impl Conductor {
             let crowded = !self.waiting.is_empty();
             let standing = self.standing();
             self.share.prompts_ran(step_ms, riding, generating, crowded, standing);
+            if self.last_pass.is_some() {
+                self.pass_lead_ms += step_ms;
+            } else if self.paused.is_some() {
+                self.pass_lead_ms -= step_ms;
+            }
         }
         let last_done = self.last_done_ns.unwrap_or(0);
         for (device, times) in self.output.devices.iter().enumerate() {

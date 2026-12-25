@@ -905,9 +905,12 @@ pub(crate) struct Conductor {
     paused: Option<StepPart>,
     /// The prompt rows of all steps so far ([`Conductor::count_prompt_rows`]).
     prompts_read: u64,
-    /// The part of the last step that read a prompt, when it was a pass or a piece of one: the
-    /// others go next ([`next_alone`], [`Conductor::beside_the_paused`]).
+    /// The part of the last step that read a prompt, when it was a pass or a piece of one
+    /// ([`next_alone`]).
     last_pass: Option<StepPart>,
+    /// The milliseconds that the pass under way has run, less those of the steps of other prompts
+    /// beside it ([`Conductor::beside_the_paused`]).
+    pass_lead_ms: f64,
     /// The paused step's sequence ended: the next record says so.
     give_up: bool,
     /// The rows of the images among the paused step's rows, held for it so that the
@@ -1094,6 +1097,7 @@ impl Conductor {
             paused: None,
             prompts_read: 0,
             last_pass: None,
+            pass_lead_ms: 0.0,
             paused_images: Vec::new(),
             give_up: false,
             asks,
@@ -1545,16 +1549,21 @@ impl Conductor {
 
     /// A turn for prompts while step `p` is paused: whether it goes on or another prompt
     /// reads beside it. `Err(budget)`: the paused step goes on for about `budget` milliseconds
-    /// (0: without a bound). Prompts that one piece reads whole take turns with it, a step of
-    /// theirs and then the time of a piece for the pass: a short request is answered between the
-    /// pieces of the pass, and short ones that never end do not hold it. A longer one goes first
-    /// when its priority is better, in pieces: `Ok(Some(seq))` names that longer
-    /// one, which does not wait for a pass of its own. Each piece of a long prompt brings about
-    /// as many experts as a pass brings for all its rows, and beside the paused pass it runs on
-    /// the few slots its loan left (#165: two prompts of 8000 rows read at once ran at 37
-    /// tokens a second each on Flash-Next, against 1000 alone). While nobody generates and no
-    /// short one waits the paused step goes on without a bound in time, until a request arrives;
-    /// else for about the time of a piece.
+    /// (0: without a bound).
+    ///
+    /// Prompts that one piece reads whole share the time with it: they go first until their steps
+    /// have taken as long as the pass has run. So a short request is answered between the pieces of
+    /// the pass, also one read in two steps (replayed rows are a step of their own), and short ones
+    /// that never end double the time of the pass at most.
+    ///
+    /// A longer one goes first when its priority is better, in pieces: `Ok(Some(seq))` names it,
+    /// and it does not wait for a pass of its own. Each piece of a long prompt brings about as many
+    /// experts as a pass brings for all its rows, and beside the paused pass it runs on the few
+    /// slots its loan left (#165: two prompts of 8000 rows read at once ran at 37 tokens a second
+    /// each on Flash-Next, against 1000 alone).
+    ///
+    /// While nobody generates and no short one waits the paused step goes on without a bound in
+    /// time, until a request arrives; else for about the time of a piece.
     fn beside_the_paused(
         &self,
         p: StepPart,
@@ -1570,7 +1579,7 @@ impl Conductor {
         }
         match self.beside(p.slot, piece) {
             Some((seq, rows, priority)) if priority < own => Ok((rows > piece).then_some(seq)),
-            Some(_) if self.last_pass.is_some() => Ok(None),
+            Some(_) if self.pass_lead_ms > 0.0 => Ok(None),
             None if generating == 0 => Err(0),
             _ => Err(budget),
         }
@@ -1726,6 +1735,9 @@ impl Conductor {
         self.prompts_read += rows;
         if rows > 0 {
             self.last_pass = prompts.copied().next().filter(|_| pass);
+        }
+        if pass {
+            self.pass_lead_ms = 0.0;
         }
     }
 

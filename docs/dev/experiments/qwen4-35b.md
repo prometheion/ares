@@ -2895,9 +2895,7 @@ waited when another long prompt did. Both are mended ("The order mended" below).
   12.2 / 11.0 and 11.6, and 13.5 / 18.4, at a load of 15 to 26 with other work on the CPU: no gain shown and
   no loss. One agent, eight turns, main, branch, branch, main at a load of 16 to 25: 8.3, 9.8, 9.9, 10.5
   turns, replies of 46, 55, 69, 54 tokens/s at the median turn.
-- **A dense model** (Qwen3.8-27B Q4_K_S on both cards, `--split tensor`, `q5`, its MTP block, four agents, five
-  turns, shared, one run each): 16.7 on main, 16.5 on the branch, level. Only the order of the prompts is
-  new there.
+- **A dense model:** level with main, measured with the order as it is now ("Half of a step for the turn" below).
 - **Another mixture** (Flash-Next IQ2_XS, RTX 4070, `--ram 10G`, most experts on the drive, no drafter, one agent,
   four turns, shared, one run each): 1.8 turns a minute on both.
 - **Answers.** Ten greedy answers of 40 to 160 tokens part from main's as early as main's part from its own
@@ -2928,6 +2926,34 @@ both, 20 in the table above), in the order main, branch, branch, main:
 
 The median first token of eight agents is level with main's again. Strata did not run beside these.
 A reply beside a waiting prompt is about 13 % slower at four agents, one of eight 6 %.
+
+### Half of a step for the turn
+
+With that order a prompt had one turn from the moment it took its slot, and once a long one's turn had come it was
+read to its end before any that came later. A mixture's pass pauses for short prompts. A dense model never pauses:
+in the synthetic engine a short prompt waited for 32 steps behind a long one, not 1. Now half of a step's prompt
+rows go to the prompt whose turn it is and the rest to the fewest rows left (`ares_sched::plan`), and passes, which
+hold one prompt, take turns by the same rule (`next_alone`).
+
+Qwen3.8-27B Q4_K_S on the RTX 4070 and the RTX 3060, `--split tensor`, `q5`, its MTP block, exclusive, load 2 to 5,
+in the order main (57611324), branch, branch, main. Four agents are `tools/agent-load.py` with five turns. The two
+others run beside one long reply, each short question (30 tokens) 3 s after the last one's answer. In the first a cold
+prompt of 29 589 tokens is read. In the second one of 11 448 tokens waits behind five of 4500 to 4700 that came just
+after it, so that its turn has come when it is read. "Before" is the lane before this change (one run, shared, load 2):
+
+| Qwen3.8-27B | Main | Before | The branch |
+| --- | --- | --- | --- |
+| Four agents, turns a minute | 16.12, 16.04 | | 16.16, 16.04 |
+| first token, median s | 4.11, 3.68 | | 4.02, 4.15 |
+| first token, longest s | 12.5, 14.0 | | 12.8, 13.5 |
+| a reply while a prompt waits, tokens/s | 14.2, 14.8 | | 13.3, 14.4 |
+| Beside 30K: a short question's first token, s | 0.5 to 1.6 | 1.0 to 1.8 | 0.4 to 1.7 |
+| the long prompt's first token, s | 35.9, 35.9 | 36.2 | 35.2, 34.9 |
+| Beside 11K whose turn has come: a short question's, s | 0.8 to 1.3 | 22.8 | 0.8 to 1.3 |
+| the long prompt's first token, s | 36.8, 36.8 | 36.8 | 36.5, 36.1 |
+
+The first case does not show the fault: a short prompt that comes while a long one is read before its turn has the
+earlier turn. The second does.
 
 One agent on the RTX 3060 alone (x4 link, eight turns, shared, load 6 to 15; main, branch, branch, main): 7.73, 9.39,
 9.55, 8.54 turns a minute, replies of 59.3, 63.4, 75.4, 69.0 tokens/s. The lower price of an upload does not slow

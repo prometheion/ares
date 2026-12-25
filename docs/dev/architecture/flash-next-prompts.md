@@ -348,14 +348,16 @@ every other request waiting for seconds.
   for prompts, for about `piece_ms` (650 ms) while something generates or a short prompt waits,
   without a bound otherwise.
   - *Who goes first in such a turn* (`Conductor::beside_the_paused`). Another prompt of the same
-    priority that a piece of the own rows reads whole takes turns with the pass: a step of such
-    prompts, then the time of a piece for the pass. So a short request is answered between the
-    pass's pieces, whatever other long prompts wait, and short requests that never end double the
-    pass's time at most. A prompt of a better priority goes first at any length (a long one in
-    pieces). Every other prompt waits for the paused pass and is then read in a pass of its own.
+    priority that a piece of the own rows reads whole shares the time with the pass: such prompts go
+    first until their steps have taken as long as the pass has run (`Conductor::pass_lead_ms`). So a
+    short request is answered between the pass's pieces, whatever other long prompts wait, and short
+    requests that never end double the pass's time at most. A prompt of a better priority goes first
+    at any length (a long one in pieces). Every other prompt waits for the paused pass and is then
+    read in a pass of its own.
     Tests: `tests/cache/prefix.rs`
     `a_short_request_beside_a_paused_pass_is_read_whatever_else_waits`,
-    `a_long_prompts_passes_and_short_ones_without_end_take_turns`.
+    `a_long_prompts_passes_and_short_ones_without_end_take_turns`,
+    `short_requests_beside_a_pass_have_the_time_it_has_run`.
   - *Which prompt gets the next pass* (`ares_sched::next_alone`). The one whose turn it is, and
     after a pass of that one the shortest of the others that need a pass, if it is shorter than what
     is left of the first. So an agent's turn waits for one pass of a very long prompt and not for
