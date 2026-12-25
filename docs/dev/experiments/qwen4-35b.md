@@ -2885,8 +2885,13 @@ eight prompt steps before it).
   to 18 tokens/s on both.
 - **A slow link** (RTX 3060 alone, PCIe 3.0 x4, four agents, five turns, shared, one run each): 10.0 turns a
   minute on main, 12.9 on the branch.
-- **Vulkan** (RTX 4070, four agents, five turns, shared, one run each): 20.3 on main, 19.7 on the branch: no
-  gain.
+- **Vulkan** (RTX 4070, shared). Four agents, five turns, main / branch: 20.3 / 19.7 at a load of 5 to 9;
+  12.2 / 11.0 and 11.6, and 13.5 / 18.4, at a load of 15 to 26 with other work on the CPU: no gain shown and
+  no loss. One agent, eight turns, main, branch, branch, main at a load of 16 to 25: 8.3, 9.8, 9.9, 10.5
+  turns, replies of 46, 55, 69, 54 tokens/s at the median turn.
+- **A dense model** (Qwen3.8-27B Q4_K_S on both cards, `--split tensor`, `q5`, its MTP block, four agents, five
+  turns, shared, one run each): 16.7 on main, 16.5 on the branch, level. Only the order of the prompts is
+  new there.
 - **Answers.** Ten greedy answers of 40 to 160 tokens part from main's as early as main's part from its own
   in a second run: which experts the CPU computes depends on when they arrive, and a near tie turns.
 
