@@ -73,7 +73,7 @@ the release's notes.
 - `n` completions hold one copy of a large prompt and its tools, not `n` (#461)
 - Clearing old tool results from a long conversation (`context_management`) takes one pass; `clear_tool_uses_20250919` may be given once (#464)
 - Clearing old tool results (`clear_tool_uses_20250919`) clears their images too (#511)
-- Through HIP a model loaded right after another left finds all of the VRAM it gave back, and what ROCm keeps for itself is counted before a plan, not warned of as lost (#0)
+- Through HIP a model loaded right after another left finds all of the VRAM it gave back, and what ROCm keeps for itself is counted before a plan, not warned of as lost (#546)
 - An NVFP4 or FP8 file whose matrices have scales other than 1 is refused by the scale's name; scales of 1 load (#468)
 - A turn that parts near the end of a long prompt resumes there again, and does not replay all of it (#529)
 - Agents that take turns on a mixture whose experts do not all fit resume from the prompt cache; a conversation stays while its next turn is spared more than the experts in its room cost, and a checkpoint place is kept for each parallel request (#537)
