@@ -111,7 +111,7 @@ impl Role {
     fn of(architecture: &str, blocks: u64, width: Option<u64>, dense: bool) -> Option<Role> {
         Role::ALL.into_iter().find(|role| {
             role.by_name().is_some_and(|named| named.architecture == architecture)
-                && role.is_dense() | !dense
+                && (role.is_dense() || !dense)
                 && role.sizes().is_some_and(|(layers, wide)| {
                     layers == blocks && width.is_none_or(|width| width == wide)
                 })

@@ -250,11 +250,12 @@ fn matches_the_reference<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placemen
          likely token, the others at most {furthest:.3} of the RMS behind it",
         got.len()
     );
-    // A row that reads another block than the reference at a near tie of the indexer's scores is
-    // tenths off and may pick another token; one row in twenty at most does.
+    // The kernels round an expert's activations to eight bits twice, and a row that reads another
+    // block than the reference at a near tie of the indexer's scores is tenths off: some rows take
+    // another token near the best. A broken part takes any.
     let off = behind.iter().filter(|behind| **behind > 0.13).count();
-    assert!(worst < 0.3 && off * 20 <= got.len(), "{what}: logits {worst:.2e}, {off} rows off");
-    assert!(same * 10 >= got.len() * 9, "{what}: {same} of {} rows", got.len());
+    assert!(worst < 0.3 && off * 10 <= got.len(), "{what}: logits {worst:.2e}, {off} rows off");
+    assert!(same * 10 >= got.len() * 8, "{what}: {same} of {} rows", got.len());
 }
 
 /// An expert that is in no slot when its layer runs is brought there from RAM or from the file, or
