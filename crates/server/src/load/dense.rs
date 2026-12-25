@@ -1210,6 +1210,45 @@ struct Wider {
     context: Option<(u32, String)>,
 }
 
+/// Where the VRAM of wider steps comes from ([`Planning::widen`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WiderRoom {
+    /// Beside the context as planned.
+    Free,
+    /// From a context that nobody named, which is all that fits: this part of its pages.
+    Context(f64),
+    /// Nowhere.
+    None,
+}
+
+impl WiderRoom {
+    /// The room of a device with `usable` bytes for a plan that takes `taken` with wider steps
+    /// and the `pages` of the context as planned, or holds `fit` pages beside them. Only a
+    /// context that `may_give` gives way, down to `least` pages.
+    fn of(
+        (usable, taken): (u64, u64),
+        (pages, fit, least): (u32, u32, u32),
+        may_give: bool,
+    ) -> Self {
+        if taken <= usable {
+            Self::Free
+        } else if may_give && fit >= least {
+            Self::Context(1.0 - f64::from(fit.min(pages)) / f64::from(pages.max(1)))
+        } else {
+            Self::None
+        }
+    }
+
+    /// Whether wider steps that make prompts `gain` faster are worth their room.
+    fn worth(self, gain: f64) -> bool {
+        match self {
+            Self::Free => true,
+            Self::Context(part) => part < gain,
+            Self::None => false,
+        }
+    }
+}
+
 impl Planning<'_> {
     /// The plan of a model on the one device `device` with steps of [`WIDE_ROWS`] rows for
     /// prompts, where the device was measured to read the model's prompts faster with them
@@ -1237,11 +1276,12 @@ impl Planning<'_> {
         let sms = multiprocessors_of(devices);
         let footprint = self.estimate.footprint(placement, &part, self.parallel, &sms);
         let usable = devices[0].room.saturating_sub(VRAM_HEADROOM);
-        let beside = self.vram_of(&footprint[0], pages, near.pages) <= usable;
+        let taken = self.vram_of(&footprint[0], pages, near.pages);
         let fit = self.pages_that_fit(devices, &footprint);
         let least = plan::pool_pages(self.smallest, self.parallel);
-        let may_give = options.context.is_none() && near.pages.is_none() && fit >= least;
-        if !beside && !may_give {
+        let may_give = options.context.is_none() && near.pages.is_none();
+        let room = WiderRoom::of((usable, taken), (pages, fit, least), may_give);
+        if room == WiderRoom::None {
             tracing::debug!(
                 "prompts: steps of {rows} rows; no room for {WIDE_ROWS} beside the context"
             );
@@ -1264,23 +1304,25 @@ impl Planning<'_> {
         let narrow = self.estimate.footprint(placement, self.part, self.parallel, &sms);
         let fixed = |f: &[Footprint]| f[0].fixed(self.parallel);
         let more = Bytes(fixed(&footprint).saturating_sub(fixed(&narrow)));
-        if beside {
-            tracing::info!("prompts: steps of {WIDE_ROWS} rows, {more} more of VRAM: {found}");
-            return Ok(Some(Wider { footprint, context: None }));
-        }
-        let given = 1.0 - f64::from(fit) / f64::from(pages.max(1));
-        let taken = given < steps.gain();
+        let worth = room.worth(steps.gain());
+        let part = match room {
+            WiderRoom::Context(part) => {
+                format!(", {:.0} % of the context that fits", part * 100.0)
+            }
+            WiderRoom::Free | WiderRoom::None => String::new(),
+        };
         tracing::info!(
-            "prompts: steps of {} rows; {WIDE_ROWS} take {more} more of VRAM, {:.0} % of the \
-             context that fits: {found}",
-            if taken { WIDE_ROWS } else { rows },
-            given * 100.0,
+            "prompts: steps of {} rows; {WIDE_ROWS} take {more} more of VRAM{part}: {found}",
+            if worth { WIDE_ROWS } else { rows },
         );
-        if !taken {
-            return Ok(None);
-        }
-        let context = self.context(options, config, site, devices, &footprint, fit)?;
-        Ok(Some(Wider { footprint, context: Some(context) }))
+        let context = match room {
+            _ if !worth => return Ok(None),
+            WiderRoom::Context(_) => {
+                Some(self.context(options, config, site, devices, &footprint, fit)?)
+            }
+            WiderRoom::Free | WiderRoom::None => None,
+        };
+        Ok(Some(Wider { footprint, context }))
     }
 }
 
@@ -1766,6 +1808,23 @@ mod tests {
             kv_bytes: 3 << 30,
             pages: 1000,
         }
+    }
+
+    /// Wider steps come last: beside the context as planned where there is room, else from a
+    /// context nobody named, by a smaller part than prompts gain and not below the least a
+    /// device is chosen for; never from a named one.
+    #[test]
+    fn wider_steps_take_what_the_context_leaves_or_gives() {
+        let (named, free) = (false, true);
+        let pages = (1000, 900, 64);
+        assert_eq!(WiderRoom::of((100, 100), pages, named), WiderRoom::Free);
+        assert_eq!(WiderRoom::of((100, 101), pages, named), WiderRoom::None);
+        let WiderRoom::Context(part) = WiderRoom::of((100, 101), pages, free) else { panic!() };
+        assert!((part - 0.1).abs() < 1e-9, "{part}");
+        assert_eq!(WiderRoom::of((100, 101), (70, 60, 64), free), WiderRoom::None);
+        assert!(WiderRoom::Context(part).worth(0.17));
+        assert!(!WiderRoom::Context(part).worth(0.08));
+        assert!(WiderRoom::Free.worth(0.05) && !WiderRoom::None.worth(1.0));
     }
 
     /// The formats of K and V are fields of a dense model's line too (#310), each its own.

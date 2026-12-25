@@ -315,9 +315,10 @@ multiplies them with its own 128 activation rows.
 - **It costs no VRAM.** The caller lends the memory (`Lent`): the f32 copy at the end of the 8-bit
   activations, which only float matrices read. Where it holds fewer slots than wanted, blocks wait
   for each other; where it holds none, the tile kernel runs.
-- **The choice** (`Kernels::measure_gangs`): per shape, both kernels in turn at 384, 512, 768 and 1024
-  rows as far as the steps go, on random weights that no cache holds. The gang runs from the fewest
-  rows from which on it was 3 % faster at every number. Once per device, shape and process. The load
+- **The choice** (`Kernels::measure_gangs`): per shape, both kernels in turn at 512 and 1024 rows as
+  far as the steps go, then at 384 or at 768, whichever is next to where the gang begins to win; on
+  random weights that no cache holds. The gang runs from the fewest rows from which on it was 3 %
+  faster at every number. Once per device, shape and process. The load
   log names each shape's times.
 - **Not** for Turing's paths and AMD's cards, and not on Vulkan, which promises no progress between
   workgroups that wait for each other.

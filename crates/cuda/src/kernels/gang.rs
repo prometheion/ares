@@ -53,8 +53,10 @@ pub const GANG_STATUS_STUCK: u32 = 0x100;
 /// The fewest rows a gang is measured at. Below three tiles of activations it never paid: its
 /// blocks decode once for so few rows, and store and load the weights besides.
 pub const GANG_MIN_ROWS: u32 = 384;
-/// The numbers of rows a gang is measured at, as far as the steps go.
-const MEASURED_ROWS: [u32; 4] = [GANG_MIN_ROWS, 512, 768, 1024];
+/// The numbers of rows a gang is measured at first, as far as the steps go: those of a step of a
+/// prompt. Then the one below the fewest it wins at, or between the two.
+const STEP_ROWS: [u32; 2] = [512, 1024];
+const BETWEEN_ROWS: u32 = 768;
 /// A gang is taken where its product takes at most this part of the tile kernel's time: what two
 /// measurements of one kernel differ by.
 const FASTER: f32 = 0.97;
@@ -131,7 +133,8 @@ pub struct GangChoice {
     pub n_in: u32,
     /// The path both ran on, the one [`Kernels::prefill_path_for`] names.
     pub path: PrefillPath,
-    /// The activation rows, and the milliseconds of the tile kernel and of the gang with them.
+    /// The activation rows, rising, and the milliseconds of the tile kernel and of the gang with
+    /// them.
     pub measured: Vec<(u32, f32, f32)>,
     /// From how many rows on the gang multiplies the matrix; `None`: never.
     pub from_rows: Option<u32>,
@@ -334,22 +337,20 @@ impl Kernels {
     /// ([`Kernels::measure_prefill_path`], which comes first), and keeps it for
     /// [`Kernels::matmul_lent`]. Returns the choices of the shapes asked about.
     ///
-    /// The two run in turn at 384, 512, 768 and 1024 rows, as far as the steps go, on random
-    /// weights that no cache holds, with the slots the products will have in memory lent as
+    /// The two run in turn at 512 and 1024 rows, as far as the steps go, and then at 384 rows
+    /// where the gang wins from 512 on, or at 768 where it wins at 1024 only; on random weights
+    /// that no cache holds, with the slots the products will have in memory lent as
     /// [`Lent::behind`] says. It takes a few milliseconds a shape and size, and up to a few
     /// hundred MiB of the device, freed on return. Without that memory nothing is chosen and the
     /// tile kernels go on. A shape measured on the device before in this process is not measured
     /// again.
     pub fn measure_gangs(&self, ask: GangAsk<'_>) -> Result<Vec<GangChoice>> {
         let ordinal = self.device.ordinal();
-        let mut sizes: Vec<u32> =
-            MEASURED_ROWS.into_iter().filter(|rows| *rows < ask.max_rows).collect();
-        if ask.max_rows >= GANG_MIN_ROWS {
-            sizes.push(ask.max_rows.min(2 * MEASURED_ROWS[3]));
-        }
-        if sizes.is_empty() {
+        if ask.max_rows < GANG_MIN_ROWS {
             return Ok(Vec::new());
         }
+        let mut sizes: Vec<u32> = STEP_ROWS.into_iter().filter(|n| *n < ask.max_rows).collect();
+        sizes.push(ask.max_rows.min(2 * STEP_ROWS[1]));
         let mut found: Vec<GangChoice> = Vec::new();
         let mut open: Vec<(GgmlType, u32, u32, PrefillPath)> = Vec::new();
         for &(ty, n_out, n_in) in ask.shapes {
@@ -381,13 +382,21 @@ impl Kernels {
                 Err(error) => return Err(error),
             };
             for (ty, n_out, n_in, path) in open {
-                let measured = sizes
-                    .iter()
-                    .map(|rows| {
-                        let [tile, gang] = probe.time(self, ty, path, n_out, n_in, *rows)?;
-                        Ok((*rows, tile, gang))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let time = |rows: u32| -> Result<(u32, f32, f32)> {
+                    let [tile, gang] = probe.time(self, ty, path, n_out, n_in, rows)?;
+                    Ok((rows, tile, gang))
+                };
+                let mut measured =
+                    sizes.iter().map(|rows| time(*rows)).collect::<Result<Vec<_>>>()?;
+                let next = match threshold(&measured) {
+                    Some(rows) if rows <= STEP_ROWS[0] => Some(GANG_MIN_ROWS),
+                    Some(_) => Some(BETWEEN_ROWS),
+                    None => None,
+                };
+                if let Some(rows) = next.filter(|rows| !sizes.contains(rows)) {
+                    measured.push(time(rows)?);
+                    measured.sort_by_key(|(rows, ..)| *rows);
+                }
                 let from_rows = threshold(&measured);
                 let choice = GangChoice { ty, n_out, n_in, path, measured, from_rows };
                 let mut all = MEASURED.lock().unwrap_or_else(|e| e.into_inner());
@@ -523,7 +532,7 @@ impl Probe {
         };
         let lent = Lent::behind(self.act_q.ptr(), self.act_q.len(), n_in, rows, self.status.ptr());
         let (mut at, mut room) = (0, true);
-        let best = time_best(&self.stream, (&self.start, &self.end), 2, 1, 3, |kernel| {
+        let best = time_best(&self.stream, (&self.start, &self.end), 2, 1, 2, |kernel| {
             for _ in 0..burst {
                 // The next place of the weights, so that no cache holds them.
                 at = if at + 2 * bytes <= self.w.len() { at + bytes } else { 0 };
