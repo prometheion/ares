@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use ares_api::Engine;
 use ares_runtime::testing::{Gate, HostExecutor};
 use ares_runtime::{
-    ExpertsWorth, FarPages, PinnedRam, RuntimeConfig, Split, StateCopyKind, SyntheticConfig,
-    SyntheticModel,
+    ExpertsWorth, FarPages, FarPrice, PinnedRam, RuntimeConfig, Split, StateCopyKind,
+    SyntheticConfig, SyntheticModel,
 };
 
 use super::*;
@@ -1854,6 +1854,101 @@ fn far_pages_of_a_finished_request_give_way_to_experts_that_spare_more() {
         e.consistent();
     }
     assert!(texts.iter().all(|text| *text == texts[0]));
+}
+
+/// A model that keeps the pages from `first` on in host memory, and moves pages at a price of
+/// `copy` seconds each, where a cell there costs a decode row a microsecond.
+fn with_far(first: u32, copy: f64) -> Arc<SyntheticModel> {
+    model(Some(CHECKPOINT), |c| {
+        c.far_pages = Some(FarPages { first, page_bytes: 256 });
+        c.far_price = Some(FarPrice { cell: 1e-6, read_cells: 1 << 20, copy });
+        c.durable = Some(1);
+    })
+}
+
+/// The pages in VRAM (the first 16 of the pool) are an idle conversation's, so the next request
+/// starts beyond them. As it decodes, its pages change places with the idle ones, at most as fast
+/// as its reads beyond VRAM pay for the copies; when the idle conversation goes on it gets its
+/// pages back the same way, and finds all of its text. The answers are those without a cache.
+#[test]
+fn pages_of_a_sequence_that_decodes_change_places_with_idle_ones() {
+    let mut rng = Rng(77);
+    let prompts: Vec<String> = (0..2).map(|_| rng.prompt(15 * PAGE as usize + 3)).collect();
+    // A step of the second request loses about 15 pages x 8 cells x 1 us = 0.12 ms.
+    let model = with_far(16, 0.12e-3);
+    let e = engine(&model, config(64, 16));
+    let near = |e: &Rig| e.snapshot().counters.pages_brought_near;
+    let first = e.ask(&prompts[0], 4);
+    assert_eq!(near(&e), 0, "all its pages were in VRAM");
+    let second = e.ask(&prompts[1], 40);
+    let came = near(&e);
+    // Half a pair of copies a step: 13 pages or so in the first 26 steps, then fewer are far. A
+    // copy counts at the time the last took, so a busy machine moves fewer.
+    assert!((1..=20).contains(&came), "{came} pages came into VRAM");
+    assert_eq!(second.run.text, fresh(&prompts[1], 40));
+    let again = e.ask(&(prompts[0].clone() + &first.run.text + "x"), 40);
+    assert!(again.run.usage.cached_prompt_tokens >= 15 * PAGE, "{:?}", again.run.usage);
+    assert!(near(&e) > came, "none of its pages came back");
+    assert_eq!(again.run.text, fresh(&(prompts[0].clone() + &first.run.text + "x"), 40));
+    e.consistent();
+}
+
+/// Idle conversations have filled the pool, and the one in VRAM was used last, so that growth takes
+/// pages beyond it: the page a change of places needs is the one the next growth takes anyway, and
+/// the pages move all the same.
+#[test]
+fn pages_change_places_in_a_pool_without_a_free_page() {
+    let mut rng = Rng(79);
+    let prompts: Vec<String> = (0..9).map(|_| rng.prompt(15 * PAGE as usize + 3)).collect();
+    let e = engine(&with_far(16, 1e-6), config(64, 32));
+    for prompt in prompts[..8].iter().chain(&prompts[..1]) {
+        let _ = e.ask(prompt, 4);
+    }
+    let before = e.snapshot();
+    let last = e.ask(&prompts[8], 100);
+    let after = e.snapshot();
+    let given = after.counters.cache_pages_evicted - before.counters.cache_pages_evicted;
+    assert!(given > 0, "the pool was full");
+    let came = after.counters.pages_brought_near - before.counters.pages_brought_near;
+    assert!(came >= 1, "{came} pages came into VRAM");
+    // What it takes for its own cells (22 pages) and one ahead of them.
+    assert!(given <= 23, "{given} pages given up");
+    assert_eq!(last.run.text, fresh(&prompts[8], 100));
+    e.consistent();
+}
+
+/// One agent whose conversation outgrows VRAM turn by turn: only the partly used pages at which
+/// its earlier turns ended are idle there, and those do not move. No step looks for a page to
+/// change places with.
+#[test]
+fn an_agent_that_outgrows_vram_by_itself_looks_for_no_page_to_move() {
+    let mut rng = Rng(80);
+    let model = with_far(16, 1e-6);
+    let e = engine(&model, config(128, 32));
+    let mut text = rng.prompt(10 * PAGE as usize + 3);
+    for _ in 0..8 {
+        let turn = e.ask(&text, 20);
+        text += &turn.run.text;
+        text += &rng.prompt(9);
+    }
+    assert!(text.len() > 20 * PAGE as usize, "it lies beyond VRAM too");
+    let s = e.snapshot();
+    assert_eq!((s.counters.pages_brought_near, model.far_pages_asked()), (0, 0));
+    e.consistent();
+}
+
+/// A reply too short to pay for a copy moves nothing, and neither does a model that measured no
+/// price.
+#[test]
+fn a_reply_too_short_to_pay_for_the_copies_moves_no_page() {
+    let mut rng = Rng(78);
+    let prompts: Vec<String> = (0..2).map(|_| rng.prompt(15 * PAGE as usize + 3)).collect();
+    let e = engine(&with_far(16, 1e-3), config(64, 16));
+    let _ = e.ask(&prompts[0], 4);
+    let short = e.ask(&prompts[1], 8);
+    assert_eq!(e.snapshot().counters.pages_brought_near, 0);
+    assert_eq!(short.run.text, fresh(&prompts[1], 8));
+    e.consistent();
 }
 
 // --- the progress of a prompt ------------------------------------------------

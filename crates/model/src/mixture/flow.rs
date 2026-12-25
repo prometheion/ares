@@ -570,6 +570,12 @@ impl<B: MixtureGpu> Flow<B> {
         Ok(short)
     }
 
+    /// The first of the free pages `free` that comes into use without a lock
+    /// ([`ares_runtime::Model::far_page_beside`]).
+    pub(super) fn far_page_beside(&self, free: &mut dyn Iterator<Item = u32>) -> Option<u32> {
+        self.far.page_beside(free)
+    }
+
     /// The checkpoint places of the next step lack `short` bytes of the RAM limit, and what is
     /// left of the prompt cache's saves is read by a restore of the step: the tier of experts
     /// gives past its allowance what they lack, down to its floor, trying again what it found

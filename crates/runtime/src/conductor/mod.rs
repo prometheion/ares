@@ -147,6 +147,7 @@ mod faults;
 mod images;
 mod lifecycle;
 mod measure;
+mod near;
 mod progress;
 #[cfg(test)]
 mod regression;
@@ -864,6 +865,8 @@ pub(crate) struct Conductor {
     prompt_prices: PriceTable,
     /// What a row of the last prompts took, for the weighing of the prompt cache (`worth.rs`).
     prompt_pace: worth::PromptPace,
+    /// What the pages beyond VRAM have cost the sequences that decode.
+    near: near::NearPages,
     /// The model's drafters, in its order, and what the engine knows of them:
     /// what their drafts are worth and cost, the bars of their links and the
     /// worth of a token.
@@ -1080,6 +1083,7 @@ impl Conductor {
             prices: PriceTable::with_estimate(estimate),
             prompt_prices: PriceTable::for_prompts(estimate),
             prompt_pace: worth::PromptPace::default(),
+            near: near::NearPages::default(),
             drafting,
             drafters,
             bars: Vec::with_capacity(max_rows as usize),
@@ -2009,8 +2013,9 @@ impl Conductor {
             cache.settle_leaving(&mut self.pool, &mut *self.exec);
         }
         // The K and V beyond VRAM of the pages in use find room in the RAM
-        // limit now, or a request ends for it.
-        if let Err(message) = self.make_room() {
+        // limit now, or a request ends for it. Then those of the sequences that
+        // decode take the place of idle ones in VRAM.
+        if let Err(message) = self.make_room().and_then(|()| self.pages_into_vram()) {
             return self.fail(message);
         }
         if self.parts.is_empty() || !self.step_is_taken() {

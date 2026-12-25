@@ -29,6 +29,7 @@
 pub(crate) mod copies;
 pub(crate) mod pools;
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use ares_cuda::{DevicePtr, FAR_ENTRY};
@@ -199,12 +200,7 @@ impl FarPool {
     /// every piece with a page in use, and the piece after the last of them,
     /// for the pages the next steps take.
     pub fn wanted(&self, live: &[bool]) -> Vec<bool> {
-        let mut wanted = vec![false; self.pieces.len()];
-        for (slot, _) in live.iter().enumerate().filter(|(_, l)| **l) {
-            if let Some(piece) = wanted.get_mut(slot / self.piece_slots as usize) {
-                *piece = true;
-            }
-        }
+        let mut wanted = used_pieces(live, self.piece_slots, self.pieces.len());
         let spare = wanted.iter().rposition(|w| *w).map_or(0, |last| last + 1);
         if let Some(piece) = wanted.get_mut(spare) {
             *piece = true;
@@ -287,6 +283,44 @@ impl FarPool {
     }
 }
 
+/// Which of `pieces` pieces of `piece_slots` slots each hold one of the far slots `live`.
+fn used_pieces(live: &[bool], piece_slots: u32, pieces: usize) -> Vec<bool> {
+    let mut used = vec![false; pieces];
+    for (slot, _) in live.iter().enumerate().filter(|(_, l)| **l) {
+        if let Some(piece) = used.get_mut(slot / piece_slots as usize) {
+            *piece = true;
+        }
+    }
+    used
+}
+
+/// The first of the far slots `free` that lies in a piece with one of `live` in it, in every pool:
+/// `pools` has the slots of a piece and the number of pieces of each.
+fn slot_beside(
+    free: impl IntoIterator<Item = u32>,
+    live: &[bool],
+    pools: &[(u32, usize)],
+) -> Option<u32> {
+    let used: Vec<_> =
+        pools.iter().map(|(slots, n)| (*slots, used_pieces(live, *slots, *n))).collect();
+    free.into_iter().find(|slot| {
+        used.iter().all(|(slots, used)| used.get((slot / slots) as usize) == Some(&true))
+    })
+}
+
+/// `slots` of a far pool, each named any number of times and in any order, as runs of neighbours.
+pub(crate) fn runs_of(mut slots: Vec<u32>) -> Vec<Range<u32>> {
+    slots.sort_unstable();
+    let mut runs: Vec<Range<u32>> = Vec::new();
+    for slot in slots {
+        match runs.last_mut() {
+            Some(run) if slot <= run.end => run.end = run.end.max(slot + 1),
+            _ => runs.push(slot..slot + 1),
+        }
+    }
+    runs
+}
+
 fn gcd(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
         (a, b) = (b, a % b);
@@ -304,6 +338,23 @@ mod tests {
         assert_eq!(converted_entry(Some(8), 7), PAGE_ENTRY | 7);
         assert_eq!(converted_entry(Some(8), 8), PAGE_ENTRY | FAR_ENTRY);
         assert_eq!(converted_entry(Some(8), 13), PAGE_ENTRY | FAR_ENTRY | 5);
+    }
+
+    #[test]
+    fn a_slot_beside_those_in_use_needs_no_other_piece() {
+        // Slots 0 to 3 and 9 are in use, in a pool with pieces of 4 slots and in one of 3.
+        let live: Vec<bool> = (0..12).map(|slot| slot < 4 || slot == 9).collect();
+        let free = || (0..16).filter(|slot| live.get(*slot as usize) != Some(&true));
+        assert_eq!(used_pieces(&live, 4, 4), [true, false, true, false]);
+        assert_eq!(slot_beside(free(), &live, &[(4, 4)]), Some(8), "the piece 4..8 is not locked");
+        assert_eq!(slot_beside(free(), &live, &[(4, 4), (3, 6)]), Some(10), "nor is 6..9 there");
+        assert_eq!(slot_beside(free(), &live[..4], &[(4, 4)]), None, "the pieces in use are full");
+    }
+
+    #[test]
+    fn slots_become_runs_of_neighbours() {
+        assert_eq!(runs_of(vec![7, 3, 4, 4, 9, 8, 0]), [0..1, 3..5, 7..10]);
+        assert!(runs_of(Vec::new()).is_empty());
     }
 
     #[test]

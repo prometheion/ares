@@ -333,13 +333,20 @@ fn align(n: usize) -> usize {
 
 /// The bytes the record can take at most, for buffer sizes: a step of up to
 /// `max_rows` rows of at most `max_slots` sequences, of which `wanted` rows
-/// at most have their logits wanted, with a vocabulary of `vocab` tokens.
-pub fn max_bytes(max_rows: u32, max_slots: u32, wanted: u32, vocab: u32, loras: u32) -> usize {
+/// at most have their logits wanted, with a vocabulary of `vocab` tokens and page tables of
+/// `table` entries a sequence.
+pub fn max_bytes(
+    (max_rows, max_slots): (u32, u32),
+    table: u32,
+    wanted: u32,
+    vocab: u32,
+    loras: u32,
+) -> usize {
     let (rows, slots) = (max_rows as usize, max_slots as usize);
     let wanted = (wanted as usize).min(rows);
     // A segment and a commit per sequence at worst, a run per wanted row; a
-    // step creates at most one page per row and re-dirties at most one entry
-    // per sequence, and a sequence has at most one update. A slot has at most
+    // sequence has at most one update, of its whole table (one that starts from
+    // the prompt cache, or whose first page moved into VRAM). A slot has at most
     // a save at a position it reached, a save of the state it ends with and
     // the restore of the sequence that takes it next, between two records; a
     // sequence copies at most one page. Every wanted row may have the most
@@ -354,7 +361,7 @@ pub fn max_bytes(max_rows: u32, max_slots: u32, wanted: u32, vocab: u32, loras: 
         + KERNEL_HEADER
         + SEG_BYTES * slots
         + slots * 12
-        + (rows + 2 * slots) * 4
+        + slots * table as usize * 4
         + slots * 3 * 12
         + segments * 12
         + 16 * 8
@@ -1740,7 +1747,7 @@ mod tests {
         // planner can build, with LoRA scales whose section adds alignment
         // padding after the sections before it.
         let loras = 2;
-        let bytes = max_bytes(64, 256, 64, 248_320, loras);
+        let bytes = max_bytes((64, 256), 40, 64, 248_320, loras);
         let mut buf = vec![0u8; bytes];
         let mut w = RecordWriter::new(&mut buf, 1, 64, 64).unwrap();
         for i in 0..64 {
@@ -1761,7 +1768,7 @@ mod tests {
             })
             .collect();
         w.commits(&commits).unwrap();
-        w.updates((0..256).map(|slot| TableUpdate { slot, first: 0, count: 1 }), 0..(64 + 2 * 256))
+        w.updates((0..256).map(|slot| TableUpdate { slot, first: 0, count: 40 }), 0..(256 * 40))
             .unwrap();
         // Every slot saves twice and restores once, and every sequence of the
         // step copies a page.
@@ -1943,7 +1950,7 @@ mod tests {
     #[test]
     fn the_lora_scales_of_each_row_read_back_as_written() {
         let scales = [1.0f32, 0.0, 0.25, -0.5, 2.0, 0.75];
-        let bytes = max_bytes(3, 1, 3, 16, 2);
+        let bytes = max_bytes((3, 1), 1, 3, 16, 2);
         let mut buf = vec![0u8; bytes];
         let mut w = RecordWriter::new(&mut buf, 4, 1, 3).unwrap();
         w.segment(0, 0, 3, true).unwrap();
@@ -1980,7 +1987,7 @@ mod tests {
     #[test]
     fn the_active_adapters_are_those_with_a_non_zero_scale_on_a_row() {
         let scales = [0.0f32, -0.0, 0.0, 0.5, 0.0, 0.0];
-        let bytes = max_bytes(3, 1, 3, 16, 2);
+        let bytes = max_bytes((3, 1), 1, 3, 16, 2);
         let mut buf = vec![0u8; bytes];
         let mut w = RecordWriter::new(&mut buf, 4, 1, 3).unwrap();
         w.segment(0, 0, 3, true).unwrap();
@@ -1995,7 +2002,7 @@ mod tests {
 
     #[test]
     fn a_record_has_room_for_the_freed_pages_it_may_name() {
-        let mut buf = vec![0u8; max_bytes(8, 2, 8, 64, 0)];
+        let mut buf = vec![0u8; max_bytes((8, 2), 8, 8, 64, 0)];
         let mut w = RecordWriter::new(&mut buf, 1, 1, 1).unwrap();
         w.segment(0, 0, 1, true).unwrap();
         w.row(Row { slot: 0, position: 0, token: 0, context: 0 }).unwrap();

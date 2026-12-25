@@ -841,6 +841,7 @@ impl Engine for Runtime {
             checkpoints_restored: c.checkpoints_restored,
             checkpoints_dropped: c.checkpoints_dropped,
             page_copies: c.page_copies,
+            pages_brought_near: c.pages_brought_near,
             sequences: snapshot.active,
             waiting: snapshot.waiting,
             pages_free: snapshot.pages_free,

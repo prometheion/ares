@@ -394,10 +394,13 @@ impl<B: MixtureGpu> Ops for Part<B> {
         // A step on lent VRAM reads the layer's K and V beyond VRAM from a copy, made behind
         // the append that wrote this step's cells there; a micro-batch of a pass reads the copy
         // in the pass's loan, which it brings up to date behind its own append (`part/pass.rs`).
-        if self.on_loan && s.far_stage_len > 0 && self.far_reach > 0 {
+        if self.on_loan && s.far_stage_len > 0 && !self.far_runs.is_empty() {
             let to = self.at(s.far_stage);
             let slots = (s.far_stage_len / geo.converted_entry_bytes()) as u32;
-            self.group()?.copy_far(env.stream, &layer, 0..self.far_reach.min(slots), to)?;
+            for run in &self.far_runs {
+                let run = run.start.min(slots)..run.end.min(slots);
+                self.group()?.copy_far(env.stream, &layer, run, to)?;
+            }
             return Ok(Some(to));
         }
         self.pass_stage(env, *i, &layer)

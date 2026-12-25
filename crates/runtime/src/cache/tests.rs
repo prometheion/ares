@@ -353,6 +353,29 @@ fn a_model_that_keeps_state_per_tail_limits_the_tails_per_slot() {
     assert_eq!(cache.index.tails(), 3);
 }
 
+/// The pages before a number that only the index holds are counted as they are listed: full pages,
+/// not the partly used ones at which a turn ended.
+#[test]
+fn only_full_pages_that_nobody_reads_are_idle() {
+    let mut pool = PagePool::new(8, PER_PAGE);
+    let mut cache = cache(1);
+    let mut seq = Sequence::new();
+    seq.append(&mut pool, 2).unwrap();
+    let root = cache.chain(&[]).before(0);
+    cache.index.insert_tail(&mut pool, root, &[1, 2], seq.pages()[0], Priority::NORMAL);
+    seq.release(&mut pool);
+    assert_eq!(cache.index.tails(), 1);
+    assert!(!cache.has_idle_before(&pool, 8) && cache.idle_before(&pool, 8, 8).is_empty());
+    let hashes = three_pages(&mut cache, &mut pool);
+    let first = cache.index.page(hashes[0]).unwrap().0;
+    assert!(cache.has_idle_before(&pool, first.0 + 1));
+    assert_eq!(cache.idle_before(&pool, first.0 + 1, 8), [first]);
+    assert!(!cache.has_idle_before(&pool, first.0));
+    let reader = Sequence::from_shared(&mut pool, &[first], u64::from(PER_PAGE));
+    assert!(!cache.has_idle_before(&pool, first.0 + 1), "a sequence reads it");
+    reader.release(&mut pool);
+}
+
 #[test]
 fn eviction_gives_up_the_checkpoints_of_the_pages_it_takes_and_counts_the_rounds() {
     let mut pool = PagePool::new(8, PER_PAGE);
@@ -683,6 +706,10 @@ impl Executor for Devices {
         }
         for transfer in batch {
             self.asked.push((transfer.kind, transfer.object));
+            if let TransferKind::PageMove { .. } = transfer.kind {
+                transfer.ok = true;
+                continue;
+            }
             let part = &mut transfer.parts[0];
             match transfer.kind {
                 TransferKind::PageOut => {
@@ -694,7 +721,7 @@ impl Executor for Devices {
                     self.came.push((transfer.object, from));
                 }
                 TransferKind::StateOut => (part.len, part.tag) = (STATE as usize, 2),
-                TransferKind::StateIn => {}
+                TransferKind::StateIn | TransferKind::PageMove { .. } => {}
             }
             transfer.ok = true;
         }
