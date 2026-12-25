@@ -49,15 +49,23 @@ const PAGE: u32 = 128;
 /// The structure of the templates of the Qwen3.8 models, shortened: the thinking
 /// of an assistant turn between think tags, trimmed, kept for earlier turns
 /// unless `preserve_thinking` is off, an end of the prompt that opens the block
-/// or closes an empty one.
+/// or closes an empty one. Like theirs it begins every prompt with a system turn
+/// of its own instructions, before what the client's system message says: more
+/// than a page of the byte-level model, which every conversation shares.
 const QWEN_LIKE: &str = r#"
+{%- set instructions = 'Think the task through before the answer: check what you take for granted, look at other answers that are possible, and prefer a correct and clear answer to a quick one.' %}
+{%- if messages[0].role == "system" %}
+    {{- '<|im_start|>system\n' + instructions + '\n\n' + messages[0].content + '<|im_end|>\n' }}
+{%- else %}
+    {{- '<|im_start|>system\n' + instructions + '<|im_end|>\n' }}
+{%- endif %}
 {%- set ns = namespace(last_query_index=0) %}
 {%- for message in messages %}
     {%- if message.role == "user" %}{%- set ns.last_query_index = loop.index0 %}{%- endif %}
 {%- endfor %}
 {%- for message in messages %}
     {%- set content = message.content|trim %}
-    {%- if message.role == "user" or message.role == "system" %}
+    {%- if message.role == "user" %}
         {{- '<|im_start|>' + message.role + '\n' + content + '<|im_end|>\n' }}
     {%- elif message.role == "assistant" %}
         {%- set reasoning = (message.reasoning_content if message.reasoning_content is string else '')|trim %}
@@ -542,9 +550,19 @@ async fn a_conversation_whose_client_sends_the_reasoning_back_computes_only_the_
     let mut server = Server::start(&model, Some(&template)).await;
     let mut stopped = 0;
     let mut turns = 0;
+    let mut replayed = 0;
     for kind in [Kind::Short, Kind::Long] {
         let first = server.reported;
         let answers = conversation(&mut server, kind, true).await;
+        // The template's instructions are the first page of every prompt: the second
+        // conversation reads the K and V of it from the cache. No checkpoint holds the
+        // state there, so those rows are replayed, and no others.
+        let begin = &answers[0];
+        assert!(u64::from(begin.report.replayed_rows) <= begin.cached(), "{:?}", begin.report);
+        if !real && kind == Kind::Long {
+            assert!(begin.cached() >= u64::from(PAGE), "no page is shared: {:?}", begin.report);
+        }
+        replayed += u64::from(begin.report.replayed_rows);
         for answer in &answers {
             assert!(!answer.reasoning.is_empty(), "the model thought: {answer:?}");
             assert!(!answer.content.contains("</think>") && !answer.reasoning.contains("</think>"));
@@ -587,9 +605,9 @@ async fn a_conversation_whose_client_sends_the_reasoning_back_computes_only_the_
     if real {
         assert!(stopped >= 1, "{stopped} of {turns} replies ended with the end token");
     }
-    // The counters say the same: the cache was used four times, and nothing was
-    // replayed in the whole run.
-    assert_eq!(server.metric("replayed_rows_total").await, 0);
+    // The counters say the same: the cache was used four times, and nothing but
+    // the beginning of a conversation was replayed in the whole run.
+    assert_eq!(server.metric("replayed_rows_total").await, replayed);
     assert!(server.metric("prefix_hits_total").await >= 4);
     assert_eq!(server.metric("requests_finished_total").await, 6);
 }
