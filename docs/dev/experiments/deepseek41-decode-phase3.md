@@ -222,5 +222,5 @@ The branch was merged into `ds4/dspark` at `c5ccb79` (cherry-picks `165cf42`, `9
 observe mode `60e033b`), then included in the `7b3f82c` release-local build. No GPU
 measurement of `ARES_DS4_PREFETCH=observe` or `=1` has been run yet; the `/tmp` run harness
 from the original note is gone after a host reboot. The durable runner is
-`/home/iris/Documentos/ares-bench/bench.py`, with recovered prompts under
-`/home/iris/Documentos/ares-bench/prompts/` and `gate_prompts.json`.
+`the benchmark script (`bench.py`)`, with recovered prompts under
+`the benchmark prompts directory` and `gate_prompts.json`.

@@ -491,7 +491,8 @@ a step that only drafts runs the three blocks with the existing hyper-connection
 block's rows in chunks of the weight kernels' batch width, using the exact f32 kernel so the
 drafter's hidden rows follow the CPU reference closely. The target output head runs on the device
 with its exact product, then the Markov bias of each drafted token runs on the device with the
-precise BF16 product, one row at a time; token choice and the confidence head run on the host.
+precise product for its weight type, one row at a time (a hyper-connection mixer of another weight type is decoded to f32 when
+the file opens); token choice and the confidence head run on the host.
 Base logits are read back once per pass and the bias once per draft. A GPU test holds the draft
 pass against the CPU reference on the real drafter file (`ARES_TEST_DSPARK_FILE`).
 

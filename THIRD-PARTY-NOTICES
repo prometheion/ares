@@ -14,6 +14,11 @@ d92ea9bb126ab957849dd0c0f1f881a64de7dc86),
 crates/core/src/ggml_type.rs (the numbering and block geometry of the weight
 types), and the codebook tables generated from ggml-common.h
 (crates/cuda/kernels/gen_iq_tables.py, crates/quant/tools/gen_tables.py).
+From its CPU quant kernels at commit a10292098171621ff1daae85e880f6db0c0aeea4
+(ggml_vec_dot_iq1_s_q8_K and ggml_vec_dot_iq1_s_q8_K_generic in
+ggml/src/ggml-cpu/arch/x86/quants.c and ggml/src/ggml-cpu/quants.c, and the
+IQ1_S block layout of ggml/src/ggml-quants.c): the IQ1_S CPU expert kernels
+(crates/runtime/src/expert_store/cpu/{kernels.rs,tables.rs}).
 From its tokenizer (src/llama-vocab.cpp and src/unicode.cpp at commit
 517de4be6d22b2a9d6612a384d8d4520ba519cd5, ggml-org/llama.cpp#35163): the
 pre-tokenizer scanners, the words of the `qwen35` pre-tokenizer
@@ -114,6 +119,38 @@ of each key, after `block_scores_multi_kernel` of the same file) and crates/cuda
 with crates/cuda/src/attention/far.rs (the copies in VRAM of the far blocks a step reads: the
 resolve with its clock sweep and the copy of the misses, after `kv_stream_resolve` of
 engine/src/kernels/cuda/kv_stream.cu and engine/include/strata/kernels/kv_stream.hpp, at 117c554a).
+
+MIT License
+
+Copyright (c) 2026 Niko1221 and the Strata contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Strata-HotRod
+-------------
+https://github.com/sangharshadhyeta/Strata-HotRod (commit fc1e6d53)
+
+Used in: crates/model/src/deepseek41/prune.rs (the optional
+`ARES_DS4_PRUNE_MAX_LOSS` rule: a pick's weight times the gap to its stand-in
+against a budget, after route_resident_warp in
+src/kernels/cuda/native_router.cu and route_budget_window in
+src/core/verify.cpp; MIT).
 
 MIT License
 
@@ -478,8 +515,13 @@ Also crates/cuda/kernels/ds4.cu and crates/cuda/src/ds4.rs (the DeepSeek-V4.1
 embedding, hyper-connection, compressor, indexer and reference-path kernels,
 after the same Maya files). Also crates/model/src/deepseek41/profile.rs and
 crates/model/examples/ds4_profile.rs (conversion and corpus counting of the
-starting expert profile, after tools/ds4/profile.py), and the counts of
-data/expert-profile-ds4.bin (Maya's data/expert-profile-ds4.bin; MIT).
+starting expert profile, after tools/ds4/profile.py), the counts of
+data/expert-profile-ds4.bin (Maya's data/expert-profile-ds4.bin; MIT), and
+crates/model/src/dspark/ (the DSpark configuration, tensor table and CPU
+reference, after tools/ds4/dspark_ref.py; MIT). Also
+crates/runtime/src/expert_store/cpu/{kernels.rs,tables.rs} (the IQ1_S CPU
+expert kernels, after src/ds4/ds4_iq.cu, src/ds4/ds4_iq1_codes.hpp and
+src/ds4/ds4_iq_cpu.cpp; MIT).
 
 MIT License
 

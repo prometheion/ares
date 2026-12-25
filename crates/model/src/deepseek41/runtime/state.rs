@@ -2,7 +2,7 @@
 //! checkpoint bytes.
 //!
 //! A sequence has two kinds of persistent state (see
-//! `docs/dev/architecture/sequence-state.md` and `NOTES-ds4-memory.md`):
+//! `docs/dev/architecture/sequence-state.md`):
 //!
 //! - **Per slot**: the raw sliding-window K/V of every layer (128 cells of
 //!   `head_dim` values in the model; `attention.sliding_window` here), the

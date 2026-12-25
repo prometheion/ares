@@ -1,5 +1,9 @@
 # DeepSeek-V4.1 decode: Phase 0 breakdown and Phase 4 flags (2026-12-24)
 
+Current defaults (2026-12-25): `ARES_DS4_CPU` is off (uploads); set `cpu` or
+`measured` to opt in. `ARES_DS4_ATTN_F32` is on; set `0` for the reference
+f64 attention. Earlier sections state the defaults at the time of each run.
+
 ## Phase 0: per-step decode breakdown and Gate 0 (2026-12-24)
 
 Status: measured on the merged `ds4/dspark` (CPU RAM-miss path + decode kernel opt-ins) plus
@@ -421,12 +425,12 @@ was stopped by its own PID.
 ### Builds
 
 - Root disk had 7.2 GiB free before building. 24.7 GiB of stale target test binaries older
-  than 18:00 were removed from `/home/iris/Documentos/ares-ds4-target`, leaving 41 GiB.
+  than 18:00 were removed from `the separate build target directory`, leaving 41 GiB.
   The fat-LTO `--release` profile was not built: with the remaining disk and shared load it
   risked exhausting the root fs, so its time and binary size are not measured.
 - `Cargo.toml` adds `[profile.release-local]` (inherits `release`; opt-level 3, thin LTO,
   16 codegen units, debug line-tables-only), committed in `05a0c00`.
-- Debug build (`ARES_CUDA_ARCHS=75 CARGO_TARGET_DIR=/home/iris/Documentos/ares-ds4-target
+- Debug build (`ARES_CUDA_ARCHS=75 CARGO_TARGET_DIR=the separate build target directory
   cargo build -p ares-server`): 191 s (3 min 10 s), binary `target/debug/ares` 628,095,080
   bytes, `ares 05a05a1 (2026-12-24)`, sha256 `99eafcf457d96f235422371de3b0918cbea08ece67d3b7c531981c46b6874ba4`.
 - Release-local build (`cargo build --profile release-local -p ares-server`): 295 s
@@ -704,7 +708,7 @@ server or GPU test was run for this audit.
 ### What was checked
 
 The DeepSeek-V4.1 file's routed experts are mixed by layer (20 layers IQ1_S/IQ1_S/IQ1_S, 14
-IQ1_S/IQ1_S/IQ2_XXS, 6 IQ2_XXS/IQ2_XXS/IQ2_XXS; `NOTES-ds4-memory.md` §4). The written CPU
+IQ1_S/IQ1_S/IQ2_XXS, 6 IQ2_XXS/IQ2_XXS/IQ2_XXS). The written CPU
 kernels in `crates/runtime/src/expert_store/cpu/{kernels.rs,tables.rs,mod.rs}` were compared
 with `ares-quant`'s ggml decoders, the CUDA decode kernels (`EngIQ1S`, `EngIQ2XXS` and
 `ares_ds4_swiglu_clamp_quant`), and the layouts the job builder uses:
@@ -728,15 +732,6 @@ with `ares-quant`'s ggml decoders, the CUDA decode kernels (`EngIQ1S`, `EngIQ2XX
 There was no sign, index, scale, nibble, layout, pick-order or saturation bug in the IQ1_S /
 IQ2_XXS kernels. The written gather and loads forms and the AVX2/VNNI wrappers agree.
 
-### Fix
-
-The CPU SwiGLU computed `silu` with f32 `exp` and division (`x / (1 + exp_f32(-x))`), while
-the DeepSeek device path (`ares_ds4_swiglu_exact` in `kernels/ds4.cu`) and
-`deepseek41::reference::silu_f32` compute it in f64 and cast to f32. The CPU `silu` now uses
-the f64 formula, and the test reference uses the same. A host test
-(`cpu_audit_swiglu_uses_the_exact_silu_of_the_device_and_reference`) fails at `gate = 2` and
-`gate = 3` for the old f32 formula and passes with the fix.
-
 ### Coverage and residual error
 
 New host tests in `crates/runtime/src/expert_store/cpu/kernels.rs`:
@@ -747,7 +742,7 @@ New host tests in `crates/runtime/src/expert_store/cpu/kernels.rs`:
   extreme hidden tiles; gate/up and down, gather and loads, against scalar dequantized dots.
 - `cpu_audit_iq1_s_and_iq2_xxs_error_statistics`: a written job against the same-rounded
   activation reference on one random expert of each real layer type (512 x 256, block scales
-  from 1/1024 to 1/128), after the silu fix:
+  from 1/1024 to 1/128):
 
 | Expert types | max abs | mean abs | max rel | mean rel | rel RMS |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -772,13 +767,13 @@ experts see the CPU rounding changes between runs.
 On a release build with `ARES_DS4_F32_CLASSES=q_a,shared` and a seeded/fresh cache, rerun the
 10 Gate 1 prompts at 128 tokens for `ARES_DS4_CPU=0`, `ARES_DS4_CPU=cpu` and
 `ARES_DS4_CPU=measured` (the first two with a quiet host), checking coherence, hashes and
-`logprobs=5` margins. If `cpu` still loops after the f64-silu fix, it is the remaining f32
+`logprobs=5` margins. If `cpu` still loops, it is the remaining f32
 accumulation-order difference; then either keep `ARES_DS4_CPU=0` as the quality baseline or
 implement a CPU accumulation order that matches the CUDA warp reduction bit for bit before
 using the CPU split by default. No GPU test was run here.
 
 Host run: `cargo test -p ares-runtime --lib cpu_audit -- --nocapture` (test profile,
-`ARES_CUDA_ARCHS=75`, target `/home/iris/Documentos/ares-ds4-target`): 4 passed, 0 failed.
+`ARES_CUDA_ARCHS=75`, target `the separate build target directory`): 4 passed, 0 failed.
 
 ## Plan execution after reboot: merged state, clean Gate 0 and Gate 1 CPU modes (2026-12-25)
 
@@ -789,14 +784,14 @@ Gate 0/1 raw directories and scripts no longer exist. No model files or source c
 lost. The branches merged here are `ds4/plan-gpu` (`05a0c00`, `43f0b0e` release
 profile/trace/docs), `ds4/plan-cost` (`4f4b692`, `73c9da4` split/queue/workers),
 `ds4/plan-phase3` (`165cf42`, `99bffa7`, `60e033b` prefetch observe), `ds4/plan-cpu-audit`
-(`2d65b4d` exact f64 silu in CPU jobs) and `ds4/plan-head` (`162fc30`, `7f33b4e` opt-in fast
+(`ds4/plan-cpu-audit`) and `ds4/plan-head` (`162fc30`, `7f33b4e` opt-in fast
 Q6_K precise head kernel).
 
 ### Durable benchmark harness and recovered prompts
 
-- New persistent harness outside the repository: `/home/iris/Documentos/ares-bench/` with
+- New persistent harness outside the repository: `the benchmark directory` with
   `bench.py`, `gate_prompts.json`, `prep_prompts.py`, `prep_code_orig.py` and `prompts/`.
-  Runs are under `/home/iris/Documentos/ares-bench/runs/<tag>/` (server log, responses,
+  Runs are under `the benchmark runs directory (`<tag>/`)` (server log, responses,
   per-prompt breakdown, summary.json). This survives a reboot; `/tmp` must not hold the
   only copy again.
 - Exact 4K prompts were regenerated against the model tokenizer: `prompt_en.txt` and
@@ -827,7 +822,7 @@ Q6_K precise head kernel).
 This is one clean pass; EN/DE are higher than the earlier noisy 7.59/7.72 release pair but
 still below the plan's 9-9.5 target. Code remains SSD-bound (spin 82.5 ms, wait file
 41.6 ms). Quiet alternating repeats are still owed before claiming a speed delta.
-Raw: `/home/iris/Documentos/ares-bench/runs/baseline_gate0_cpu0_v2/`.
+Raw: `the benchmark runs directory (`baseline_gate0_cpu0_v2/`)`.
 
 ### Gate 1 CPU-mode check (`ARES_DS4_F32_CLASSES=q_a,shared`, 128 greedy tokens)
 
@@ -839,7 +834,7 @@ Raw: `/home/iris/Documentos/ares-bench/runs/baseline_gate0_cpu0_v2/`.
 - `CPU=0`: hashes `01bcc46a...`, `6806e6b6...`, `1bc1ba3d...`, `1b4cd028...`, `9c9099fa...`,
   `d57d3f4b...`, `0a9818b9...`, `58b0a947...`, `70076cac...`, `d7c358de...` (all coherent).
   Raw: `runs/gate1_qas_cpu0_7b3f82c/`.
-- `measured` after the f64-silu and CostModel fixes: `de_himmel` (`79f3e5db76abed9d`) first
+- `measured` after the CPU audit and CostModel fixes: `de_himmel` (`79f3e5db76abed9d`) first
   gives a correct paragraph and then repeats `## Antworten:`/`Der Himmel ist blau, weil die
   Rayleigh`; it is the only failure. `fr_ciel` (`44614383e3ff96da`) is now coherent (it
   looped before the fixes), so the fixes improved 8/10 to 9/10 but do not meet the 10/10
