@@ -3727,6 +3727,23 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
         }?)
     }
 
+    /// Forwards to `ares_cuda::DeepSeek41Kernels::matvec_precise_q6_fast`, with
+    /// the Q6_K single-row contract of its method.
+    unsafe fn matvec_precise_q6_fast(
+        &self,
+        stream: &Stream,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of the CUDA method.
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::matvec_precise_q6_fast(self, stream, w, q, y, n_in, n_out)
+        }?)
+    }
+
     unsafe fn rope_table_f64(
         &self,
         stream: &Stream,

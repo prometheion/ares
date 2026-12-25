@@ -370,6 +370,19 @@ pub trait DeepSeek41Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Siz
         n_out: u32,
         n_batch: u32,
     ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::matvec_precise_q6_fast`: the one-row
+    /// Q6_K product with the same bits as [`Self::matvec_precise`], staging each
+    /// Q6_K block once and decoding eight values per lane. Opt-in through
+    /// `ARES_DS4_HEAD_FAST=1`.
+    unsafe fn matvec_precise_q6_fast(
+        &self,
+        stream: &B::Stream,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<()>;
     /// As `ares_cuda::DeepSeek41Kernels::rope_table_f64`.
     unsafe fn rope_table_f64(
         &self,

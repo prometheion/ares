@@ -114,6 +114,119 @@ ARES_DS4_MV_PRECISE(f32, 0)
 ARES_DS4_MV_PRECISE(f16, 1)
 ARES_DS4_MV_PRECISE(bf16, 30)
 
+// Q6_K block staging for the fast precise head kernel. A block is 210 bytes at a
+// 2-byte-aligned address; the warp stages it in 224 bytes of shared memory per
+// warp with the 16-byte-aligned chunks wholly inside the block and 2-byte loads
+// for the bytes before the first and after the last full chunk. No load reads
+// outside the block, so the last row of a matrix needs no special case.
+static constexpr uint32_t ARES_DS4_Q6K_BLOCK_BYTES = 210;
+static constexpr uint32_t ARES_DS4_Q6K_STAGE_BYTES = 224;
+static constexpr uint32_t ARES_DS4_MV_PRECISE_WARPS = 8;
+
+static __device__ __forceinline__ float ares_ds4_q6k_value(float d, int scale, int code) {
+    return (d * static_cast<float>(scale)) * static_cast<float>(code);
+}
+
+// y = W x for one activation row of a Q6_K matrix, with each output row still
+// one warp, each lane summing the same columns `e = lane, lane + 32, ...` in
+// double in the same order, and the same warp reduction as
+// `ares_ds4_mv_precise_q6_K`. Each Q6_K block is staged once into shared memory
+// and each of its 16-byte chunks loaded once with a 16-byte load; the eight
+// values of a lane in the block are decoded from the bytes it needs instead of
+// running the per-value decoder (and reloading its ql, qh, scale and d bytes)
+// eight times. The result is bit for bit that of `ares_ds4_mv_precise_q6_K`.
+extern "C" __global__ void __launch_bounds__(256)
+ares_ds4_mv_precise_q6_K_fast(const uint8_t* __restrict__ w, const int8_t* __restrict__ aq,
+                              float* __restrict__ y, uint32_t n_in, uint32_t n_out) {
+    __shared__ __align__(16)
+        uint8_t staged[ARES_DS4_MV_PRECISE_WARPS * ARES_DS4_Q6K_STAGE_BYTES];
+    const uint32_t warp = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.x * ARES_DS4_MV_PRECISE_WARPS + warp;
+    if (row >= n_out) return;
+    const float* __restrict__ x = reinterpret_cast<const float*>(
+        aq + ares_act_x_offset(static_cast<size_t>(n_in)));
+    const uint32_t blocks = n_in >> 8;
+    const size_t row_bytes = static_cast<size_t>(blocks) * ARES_DS4_Q6K_BLOCK_BYTES;
+    const uint8_t* wrow = w + static_cast<size_t>(row) * row_bytes;
+    uint8_t* const sh = staged + warp * ARES_DS4_Q6K_STAGE_BYTES;
+    const uint32_t scale_base = lane >> 4;
+    double acc = 0.0;
+    for (uint32_t b = 0; b < blocks; ++b) {
+        const uint8_t* const p = wrow + static_cast<size_t>(b) * ARES_DS4_Q6K_BLOCK_BYTES;
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+        const uint32_t offset = static_cast<uint32_t>(addr & 15u);
+        const uint8_t* const base =
+            reinterpret_cast<const uint8_t*>(addr & ~static_cast<uintptr_t>(15u));
+        const uint32_t first_full = offset == 0u ? 0u : 1u;
+        const uint32_t end_full = (offset + ARES_DS4_Q6K_BLOCK_BYTES) >> 4;
+        const uint32_t full = end_full - first_full;
+        if (lane < full) {
+            const uint32_t chunk = first_full + lane;
+            const uint4 v = ares_ld_stream_v4(base + 16u * chunk);
+            *reinterpret_cast<uint4*>(sh + 16u * chunk) = v;
+        }
+        const uint32_t head_words = offset == 0u ? 0u : (16u - offset) >> 1;
+        const uint32_t tail =
+            (offset + ARES_DS4_Q6K_BLOCK_BYTES) - (end_full << 4);
+        const uint32_t tail_words = tail >> 1;
+        if (lane < head_words + tail_words) {
+            const bool head = lane < head_words;
+            const uint32_t word = head ? lane : lane - head_words;
+            const uint8_t* src = head
+                                     ? (p + 2u * word)
+                                     : (p + ARES_DS4_Q6K_BLOCK_BYTES - tail + 2u * word);
+            uint8_t* dst = head ? (sh + offset + 2u * word)
+                                : (sh + (end_full << 4) + 2u * word);
+            *reinterpret_cast<uint16_t*>(dst) =
+                static_cast<uint16_t>(ares_ld_stream_u16(src));
+        }
+        __syncwarp();
+        const uint8_t* const sb = sh + offset;
+        const float d = ares_f16_at(sb + 208);
+        const float* xb = x + static_cast<size_t>(b) * 256u + lane;
+        float xv[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            xv[j] = __ldg(xb + 32 * j);
+        }
+        const uint32_t ql0 = sb[lane];
+        const uint32_t ql0b = sb[lane + 32];
+        const uint32_t ql1 = sb[lane + 64];
+        const uint32_t ql1b = sb[lane + 96];
+        const uint32_t qh0 = sb[lane + 128];
+        const uint32_t qh1 = sb[lane + 160];
+        const int code[8] = {
+            static_cast<int>((ql0 & 0xFu) | ((qh0 & 3u) << 4)) - 32,
+            static_cast<int>((ql0b & 0xFu) | (((qh0 >> 2) & 3u) << 4)) - 32,
+            static_cast<int>((ql0 >> 4) | (((qh0 >> 4) & 3u) << 4)) - 32,
+            static_cast<int>((ql0b >> 4) | (((qh0 >> 6) & 3u) << 4)) - 32,
+            static_cast<int>((ql1 & 0xFu) | ((qh1 & 3u) << 4)) - 32,
+            static_cast<int>((ql1b & 0xFu) | (((qh1 >> 2) & 3u) << 4)) - 32,
+            static_cast<int>((ql1 >> 4) | (((qh1 >> 4) & 3u) << 4)) - 32,
+            static_cast<int>((ql1b >> 4) | (((qh1 >> 6) & 3u) << 4)) - 32,
+        };
+        const int scale[8] = {
+            static_cast<int8_t>(sb[192 + scale_base]),
+            static_cast<int8_t>(sb[194 + scale_base]),
+            static_cast<int8_t>(sb[196 + scale_base]),
+            static_cast<int8_t>(sb[198 + scale_base]),
+            static_cast<int8_t>(sb[200 + scale_base]),
+            static_cast<int8_t>(sb[202 + scale_base]),
+            static_cast<int8_t>(sb[204 + scale_base]),
+            static_cast<int8_t>(sb[206 + scale_base]),
+        };
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float wv = ares_ds4_q6k_value(d, scale[j], code[j]);
+            acc += static_cast<double>(wv) * static_cast<double>(xv[j]);
+        }
+        __syncwarp();
+    }
+    const double total = ares_ds4_warp_sum_d(acc);
+    if (lane == 0u) y[row] = static_cast<float>(total);
+}
+
 // y[b][row] = W[row] . x[b] for `n_batch` activation rows (1 < n_batch <= 1024)
 // with each output row's weights decoded once into shared memory and reused for
 // every row. Grid n_out, block 256 (8 warps), dynamic shared memory

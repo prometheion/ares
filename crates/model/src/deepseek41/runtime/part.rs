@@ -106,7 +106,8 @@ fn exact_mode() -> u8 {
 /// kernel to the f32 exact kernel with `ARES_DS4_F32_CLASSES`. This is a
 /// bisect hook for Phase 1 precision work: with the variable unset every
 /// product keeps its previous arithmetic. The router (`matvec_precise` f64)
-/// and output head (`matvec_exact` f32) are always exact and have no q8 path;
+/// and output head (`matvec_head`, f64 accumulation) are always exact and have
+/// no q8 path;
 /// the hyper-connection and Engram gate kernels read f32 weights directly.
 /// `router`, `head` and `hc` are accepted names with no effect.
 const F32_Q_A: u32 = 1 << 0;
@@ -257,6 +258,22 @@ fn output_a_grouped_enabled() -> bool {
 fn router_gpu_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("ARES_DS4_ROUTER_GPU").as_deref() == Ok("1"))
+}
+
+/// `ARES_DS4_HEAD_FAST=1` runs the single-row output head's Q6_K product on
+/// `ares_ds4_mv_precise_q6_K_fast`, which stages each Q6_K block once and
+/// decodes eight values per lane. Its arithmetic, lane partition and double
+/// accumulation order are those of `matvec_precise`, so its logits are bit for
+/// bit those of the exact path. Off by default for the first A/B and Gate 1
+/// hash check; other head types and weights keep the generic precise kernel,
+/// and batched verification keeps its batch kernel.
+fn head_fast_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| parse_head_fast(std::env::var("ARES_DS4_HEAD_FAST").ok().as_deref()))
+}
+
+fn parse_head_fast(value: Option<&str>) -> bool {
+    matches!(value, Some("1"))
 }
 
 const DS4_ROUTER_MAX_EXPERTS: usize = 1024;
@@ -1431,7 +1448,7 @@ impl<B: MixtureGpu> Part<B> {
         self.matvec_raw(step, class, mat.ty, self.mat(mat), mat.n_in, mat.n_out, x, y)
     }
 
-    fn matvec_exact(
+    fn matvec_head(
         &self,
         step: &StepContext<'_, B>,
         mat: &MatInfo,
@@ -1443,16 +1460,27 @@ impl<B: MixtureGpu> Part<B> {
         // its prepared form; both kernels run on the step's stream.
         unsafe {
             step.kernels.quantize_activations(step.stream, x, act, mat.n_in, 1)?;
-            self.ds4.matvec_precise(
-                step.stream,
-                mat.ty,
-                self.mat(mat),
-                act,
-                y,
-                mat.n_in,
-                mat.n_out,
-                1,
-            )?;
+            if head_fast_enabled() && mat.ty == GgmlType::Q6_K && mat.n_in.is_multiple_of(256) {
+                self.ds4.matvec_precise_q6_fast(
+                    step.stream,
+                    self.mat(mat),
+                    act,
+                    y,
+                    mat.n_in,
+                    mat.n_out,
+                )?;
+            } else {
+                self.ds4.matvec_precise(
+                    step.stream,
+                    mat.ty,
+                    self.mat(mat),
+                    act,
+                    y,
+                    mat.n_in,
+                    mat.n_out,
+                    1,
+                )?;
+            }
         }
         Ok(())
     }
@@ -2927,7 +2955,7 @@ impl<B: MixtureGpu> Part<B> {
             let logits = self
                 .at(self.frame.logits)
                 .offset(u64::from(ordinal) * u64::from(self.config.n_vocab as u32) * 4);
-            self.matvec_exact(step, &self.layout.output, final_x, logits)?;
+            self.matvec_head(step, &self.layout.output, final_x, logits)?;
             bd_end(&mut self.breakdown, step, HEAD)?;
         }
         Ok(())
@@ -6628,7 +6656,7 @@ impl<B: MixtureGpu> Part<B> {
             let logits = self
                 .at(self.frame.logits)
                 .offset(u64::from(ordinal) * u64::from(c.n_vocab as u32) * 4);
-            self.matvec_exact(step, &self.layout.output, x, logits)?;
+            self.matvec_head(step, &self.layout.output, x, logits)?;
         }
         Ok(())
     }
@@ -6882,5 +6910,13 @@ mod precision_classes_tests {
         assert!(parse_cpu_workers("0").is_err());
         assert!(parse_cpu_workers("-1").is_err());
         assert!(parse_cpu_workers("seven").is_err());
+    }
+
+    #[test]
+    fn parses_head_fast_only_as_one() {
+        assert!(parse_head_fast(Some("1")));
+        for value in [None, Some(""), Some("0"), Some("true"), Some("on"), Some(" 1")] {
+            assert!(!parse_head_fast(value), "{value:?}");
+        }
     }
 }
