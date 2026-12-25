@@ -171,7 +171,7 @@ impl Default for RuntimeConfig {
             window_rows: 8,
             ngram: NgramConfig::default(),
             draft_prior: 0.6,
-            generation_floor: 20.0,
+            generation_floor: 15.0,
             max_request_context: None,
             priority_gap: 10,
             piece_ms: PIECE_MS,

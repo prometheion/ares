@@ -269,7 +269,7 @@ drafts that pay) or a **piece** of a prompt.
   `Model::prompt_rows`, where the model's prompt kernels reach their rate (`qwen35` under a
   split: two groups of `pipeline_rows`, 256 each, since one group runs without the overlap of a
   second).
-- **The floor** (`--generation-floor`, 20 tokens/s by default) is the one setting. While
+- **The floor** (`--generation-floor`, 15 tokens/s by default) is the one setting. While
   prompts wait, every generating sequence keeps that rate and prompts get the rest of the time.
   Generation gets at most half the time, and half whatever the floor while a request waits in
   line for a place (the generating requests give places back; a prompt's request does not).
