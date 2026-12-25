@@ -171,9 +171,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.prepare(stream, h, self.d, rows, &[&head], Prepared::default())?;
                 self.product(stream, &head, h, rows, hooks.logits())?;
             }
-            // The head's logits as they are: the selector adds its own scores to them, which were
-            // learned beside them. The model's logit scale and soft cap are for its own rows; a
-            // drafter that wants either names it in its file (refused, `dflash/config.rs`).
+            // The head's logits as they are, without the model's logit scale and soft cap: whether
+            // the selector's logits have either is for the drafter's file to say, and a file that
+            // names one is refused (`dflash/config.rs`).
             hooks.pass_select(&self.kernels, stream, self.head_tokens(), record_tokens, Some(list))
         })();
         self.lora_step.set(lora);

@@ -23,9 +23,10 @@ RTX 5060 Ti 16 GB (12.0), an IQ3_XXS file, single short runs; the options are no
 ## In short
 
 - **Writing: a fault of ours, and it showed on our cards. It is fixed.** Ares put the model's logit
-  scale and soft cap on the logits that the drafter's selector adds its own scores to. This drafter
-  wants them raw. Without that call the drafts are right more often: +6 to +53 % by text, writing the
-  same texts. In the trial Ares was then ahead of Strata in five of the six.
+  scale and soft cap on the logits that the drafter's selector adds its own scores to. This drafter's
+  file asks for neither, and it drafts better without them. With UD-Q4_K_XL on a tensor split over both
+  cards and named shares: +6 to +53 % by text, writing the same texts; other setups are
+  [below](#built-the-raw-logits). In the trial Ares was then ahead of Strata in five of the six.
 - **Reading: the gap does not show on our cards.** On the 4070 alone the engines are level by
   default, and on both cards Ares is ahead. On Blackwell cards Strata rounds weights and activations
   to NVFP4, which only they multiply (406 TOPS against 203 for int8 and 103 for f16 on the 5060 Ti).
@@ -118,7 +119,7 @@ per 256 values, then a product with exact integer sums between (shared). TOPS:
 
 **Cause.** `dflash_pass` (`crates/model/src/dense/part/dflash.rs`) called `transform_logits` on the draft
 head's logits: times 0.196, then a soft cap at 20. The selector adds its learned scores to them, so the
-head weighed a fifth of what it should. Strata (`glimmer_model.hpp`, `dflash.logit_scale` and
+head weighed about a fifth of what it does in Strata and llama.cpp. Strata (`glimmer_model.hpp`, `dflash.logit_scale` and
 `dflash.final_logit_softcapping`, by default 1 and none) and llama.cpp (50283ac, `src/models/dflash.cpp`,
 `build_logits`) apply a scale or cap only when the drafter's own file names one; this file names none,
 and Ares refuses a drafter that does. Models without a logit scale (Qwen3.8-27B) are not touched, and
@@ -154,6 +155,12 @@ shared, one or two runs):
 | code at 8K | 59.5 | 85.8 | 93.3 | 70.0 |
 | prose at 8K | 89.4 | 108.6 | 120.7 | 145.1 |
 
+**The prose at 1K is slower with raw logits because it is another text.** The two replies part after 343
+characters. From there main's run repeats one list item to the end, which any drafter guesses (121 of 146
+drafts right); the other run writes new prose (103 of 222). The prose at 8K is the only one of the four
+with the same text in both runs: +21 %. On the 4070 alone the same file later gave +41 and +31 % with the
+same texts ([below](#built-the-raw-logits)). An A B B A of this file on both cards was not run.
+
 The price of a step by its rows, as the load measures it, ms (tensor split):
 
 | Rows | 1 | 4 | 8 | 16 |
@@ -169,9 +176,11 @@ kernels for them read the weights once for 16 rows (its round of 16 took 66 ms w
 The branch against its base (bb8cb149), 192 tokens a text, greedy, windows of 8, K and V in q8, shared
 runs with builds beside them (load 6 to 21). A share is the drafts accepted of those offered.
 
-**Both cards, tensor split, UD-Q4_K_XL**, A B B A. With `--shares 0.58,0.42` every load computes nearly
-the same, and all four runs wrote the same tokens (the same hash) in five of the six texts; in the prose
-at 1K one run of the new build parted at a near tie. Tok/s:
+**Both cards, tensor split, UD-Q4_K_XL**, A B B A with `--shares 0.58,0.42`, so that the loads share the
+work alike. All four runs wrote the same tokens (the same hash) in five of the six texts. In the prose at
+1K the second run of the new build parted from the other three. Its load had put 44 matrices of the 3060
+in the file's layout, by its own timing, and the other three none; how close the call was there was not
+measured. Tok/s:
 
 | Text | Before | After | Mean | Drafts right, before | After |
 | --- | --- | --- | ---: | ---: | ---: |
@@ -193,7 +202,8 @@ the texts part there from load to load.
 | CUDA, both cards by layers, Q4_K_XL | 45.6, 85.1 | 77.6, 84.1 | 46.3, 73.1 | 67.6, 87.6 |
 | CUDA, the 4070 alone, UD-IQ2_XXS, context 4K | 70.1, 99.0 | 47.4, 62.2 | | |
 
-On Vulkan and on the one card both builds wrote the same tokens in every text.
+On Vulkan and on the one card both builds wrote the same tokens in every text. On the one card the drafter
+was the Q2 copy that Ares writes itself: the Q4_K_M file does not fit beside the model there.
 
 **Four requests at once** (tensor split, `--parallel 4 --context 65536`, A B B A, all sent together):
 
@@ -202,17 +212,26 @@ On Vulkan and on the one card both builds wrote the same tokens in every text.
 | code and prose at 1K and 8K | 21.2, 21.7 | 20.6, 20.0 | 43 % | 66 % |
 | code and prose at 2K and 1K | 10.3, 10.6 | 9.3, 9.1 | 47 % | 71 % |
 
-Most of that time reads the prompts. The two prompts of 1K were in both rounds, so the n-gram drafter
+That is 5 and 12 % sooner. Most of the time reads the prompts. The two prompts of 1K were in both rounds, so the n-gram drafter
 knew their replies in the second.
 
 **The text stays the model's.** With the change, the drafted reply was the undrafted reply of the same
 load in all six texts. In one text asked with `logprobs`, drafted and undrafted, all 192 were the same to
-the bit, in either build. Between loads with measured shares the texts part at close calls, before the
-change as after it: another split adds in another order. The probability a draft is weighed by is its share of the selector's softmax, now without the
-scale too; the server corrects it by what it accepts, as before.
+the bit, in either build.
 
-VRAM and load times are unchanged (the load of both cards 19 to 27 s in both builds, one of 36 s beside
-builds).
+**Between loads the texts part**, before the change as after it, and not only at near ties. At token 61 of
+the prose at 8K, undrafted, one load of the new build prefers "4" over "0" by 0.65 nats and another "0"
+over "4" by 0.53: a swing of 1.2 nats. The shares measured were 0.577 and 0.581, and the second load had
+one matrix of the 4070 in the file's layout, the first none. Main's load with 0.581 and the same layouts as
+the second prefers "0" by 0.26. So it comes with the load, not with the drafts or this change; which of the
+two differences does it, and why by so much, was not looked into.
+
+The probability a draft is weighed by is its share of the selector's softmax, now without the scale too;
+the server corrects it by what it accepts, as before.
+
+VRAM is unchanged, and so are load times: both cards 19 to 27 s in both builds, but for two loads of the
+new build beside builds, 35.5 s on CUDA and 36.5 s on Vulkan. Main's load on the one card took 153 s,
+because it was the first there and wrote the smaller copies of the drafter.
 
 ## Four chats at once
 
@@ -236,7 +255,7 @@ Ordered by gain over size and risk. Expected numbers are estimates from the tabl
 
 | | Change | Files | Expected | Output |
 | --- | --- | --- | --- | --- |
-| 1 | raw logits for the selector: **built** | `model/src/dense/part/dflash.rs` | Glimmer +6 to +53 % drafted (measured); the 27B none | the model's own, drafts are verified |
+| 1 | raw logits for the selector: **built** | `model/src/dense/part/dflash.rs` | Glimmer +6 to +53 % drafted (measured: Q4_K_XL, both cards, named shares); the 27B none | the model's own, drafts are verified |
 | 2 | a lower `--generation-floor` by default | `runtime/src/config.rs`, `server/src/options.rs` | four long chats 19 % (10) to 25 % (5) sooner, any model | none |
 | 3 | tensor-core kernels for windows on i-quants (Strata's `k_tc16_iq3_wide` and its kin) | `cuda/kernels/`, `cuda/src/kernels/layout.rs`, `types.rs` | about +25 to +35 % drafted on i-quant files, the 27B's too | same int8 activations; ties |
 | 4 | an f16 panel, unpacked once, with steps of 1024 to 2048 rows | `cuda/kernels/mm*.cuh`, `cuda/src/kernels/paths.rs`, `model/src/dense/part.rs` | prompts: 4070 1107 to about 1400, both cards 1150 to about 1340, 5060 Ti 930 to about 1160; the 27B by the same share | f16 types as today, int8 types closer to exact |
@@ -251,4 +270,6 @@ Ordered by gain over size and risk. Expected numbers are estimates from the tabl
 ## Not measured
 
 - Anything on class 12.0 and any IQ3_XXS file, so also what item 1 gives the tester.
+- Item 1 on an i-quant file over both cards in alternating runs.
+- Why one token's logits move by 1.2 nats between two loads of one file.
 - The KL of an int8 panel and of NVFP4 prompts.

@@ -523,9 +523,10 @@ fn a_glimmer_plan_keeps_no_tree_memory() {
 
 /// The drafter's selector gets the draft head's logits as the head gives them, without the
 /// model's logit scale and soft cap: the best logits of every draft position, the selector's
-/// scores and the chain are the CPU reference's of the drafter over the head's plain product.
-/// The made-up model has a scale of 0.196 and a cap of 0.5, with which every logit would be less
-/// than a fifth.
+/// scores of the first and the chain are the CPU reference's of the drafter over the head's plain
+/// product. The made-up model has a scale of 0.196 and a cap of 0.5, with which every logit would
+/// be less than a fifth. That shows in the logits and the scores; this drafter's chain is the
+/// same either way.
 #[test]
 fn the_dflash_drafter_reads_the_heads_logits_without_the_models_scale_and_cap() {
     if let Some(device) = common::gpu::gpu() {
