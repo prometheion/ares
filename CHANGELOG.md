@@ -35,7 +35,7 @@ the release's notes.
 - Dense models split by layers over several Vulkan cards, also of two vendors (#532)
 - The DFlash2 drafter and the MTP block of a dense model under `--split layer`, on CUDA and Vulkan (#532)
 - `--vram` caps Vulkan devices too (#532)
-- Chat templates may use most of what other models' templates do (slices with any bounds, `%`, `range`, `strftime_now`, `break`, `set` blocks, many filters), and one that would run without end or fill the memory is stopped (#0)
+- Chat templates may use most of what other models' templates do (slices with any bounds, `%`, `range`, `strftime_now`, `break`, `set` blocks, many filters), and one that would run without end, fill the memory or crash the server ends with an error (#0)
 - Without `--drafters` the first load measures the MTP block, DFlash2, both and none and keeps the fastest; Muse Glimmer drafts with DFlash2 by default (#519)
 
 ### Performance

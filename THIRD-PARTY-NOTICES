@@ -39,7 +39,11 @@ statistics with the mean length and the rate of acceptance by position
 crates/server/src/bridge.rs).
 From its models/templates at commit 50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb:
 the chat templates of many models, unchanged, as test text
-(crates/tokenizer/tests/templates/, see the README there).
+(crates/tokenizer/tests/templates/, see the README there). Three of them
+(HuggingFaceTB-SmolLM3-3B, unsloth-Apriel-1.5 and
+unsloth-mistral-Devstral-Small-2507) are, by their own text, Copyright
+2025-present the Unsloth team and under the Apache License, Version 2.0 (the same
+text as Ares's own LICENSE).
 From its server at commit f6d944f6d (the web UI's routes): the stream replay
 (server-stream.cpp: the session buffer and its limits, `GET /v1/stream`,
 `POST /v1/streams/lookup` and `DELETE /v1/stream`; in crates/server/src/replay.rs)

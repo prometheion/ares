@@ -140,10 +140,17 @@ Rows are held to llama.cpp: the golden ids of the corpus, and millions of texts 
 **A chat template** is a Jinja program that MiniJinja parses and runs. Between the two,
 `crates/tokenizer/src/jinja/translate.rs` walks the syntax tree once. It refuses what is outside the
 dialect, by name and line. It gives the operators and slices llama.cpp's meaning, by making them
-filters of this crate. And it puts in what a rendering pays: a loop its items times the size of its
-body, a macro its body at each call, every operation the text and the lists it makes
-(`jinja/budget.rs`). A rendering ends with an error past 512 MiB or 500 million steps, so a template
-from a file nobody vouches for cannot hold the server or its memory.
+filters of this crate.
+
+**A template comes with a file nobody vouches for**, so a rendering has a budget
+(`jinja/budget.rs`): 512 MiB of text, lists and mappings, and 500 million steps. A loop pays for its
+items times the size of its body, a macro for its body at each call, and every operation for what it
+makes and reads: also comparisons, keys, places in a text and lists written out, which MiniJinja does
+by itself. What is paid for is not given back. A rendering past the budget ends with an error. In
+the worst of some 80 hostile templates that took 12 seconds, and the process grew by 860 MiB. Values nest at most 200 deep, because a deeper one overflows the stack when it is
+dropped: every list and mapping of a rendering knows its depth (`jinja/list.rs`), so none that is
+deeper is made. The cases are in the test `a_hostile_template_ends_with_an_error`; a new filter needs
+its own there.
 
 How far the dialect reaches is a list, not a claim: `crates/tokenizer/tests/collection.rs` runs
 llama.cpp's collection of templates and names those that do not load and the prompts that differ,

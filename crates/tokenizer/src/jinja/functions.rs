@@ -426,9 +426,9 @@ fn order(a: &Value, b: &Value) -> Option<Ordering> {
 /// such items is not defined).
 fn sorted(keyed: Vec<(Value, Value)>, reverse: bool, what: &str) -> Result<Value, Error> {
     let mut keyed = keyed;
-    let first = keyed.first().map(|(key, _)| key.clone());
+    let first = keyed.first().map_or(ValueKind::Undefined, |(key, _)| key.kind());
     for (key, _) in &keyed {
-        if first.as_ref().is_none_or(|first| order(first, key).is_none()) {
+        if key.kind() != first || !matches!(first, ValueKind::Number | ValueKind::String) {
             return Err(unsupported(format!(
                 "the filter {what} on items whose keys are not all numbers or all strings ({})",
                 key.kind()

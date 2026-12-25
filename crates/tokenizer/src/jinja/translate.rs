@@ -39,8 +39,10 @@ const METHODS_OF_MAPPINGS: &[&str] =
 const CLOCK_VARIABLES: &[&str] = &["datetime", "date_string"];
 /// The steps of the longest branch of an `if` that is paid for with the loop around it.
 const LONG_BRANCH: usize = 24;
-/// The steps of a pass of a loop or the call of a macro, beside the body.
+/// The steps of a pass of a loop, beside the body.
 const PASS: usize = 4;
+/// The steps of the call of a macro, beside the body.
+const CALL: usize = 24;
 /// The definition of a macro takes a place in a table that is copied where a macro defines
 /// another, and what it takes along of the variables around it is kept until the rendering ends.
 const DEFINITION: Cost = Cost { steps: 2000, bytes: 16 << 10 };
@@ -346,7 +348,7 @@ impl<'a> Translator<'a> {
                 let before = self.cost;
                 let args = m.args.iter().map(|arg| self.target(arg)).collect();
                 let defaults = m.defaults.iter().map(|default| self.expr(default)).collect();
-                self.cost.steps += PASS;
+                self.cost.steps += CALL;
                 let mut body = self.repeated(&m.body, false);
                 body.insert(0, pay(self.cost.since(before)));
                 Stmt::Macro(Spanned::new(ast::Macro { name: m.name, args, defaults, body }, span))

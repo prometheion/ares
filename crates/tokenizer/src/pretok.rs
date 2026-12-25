@@ -152,8 +152,9 @@ pub(crate) fn split<'a>(
         } else if rules.digits == Digits::Single {
             first.end
         } else {
+            let from_right = rules.digits == Digits::ThreesFromRight;
             let end;
-            (end, threes) = number_end(text, first, rules.digits, start < threes, threes, classes);
+            (end, threes) = threes_end(text, first, from_right, start < threes, threes, classes);
             end
         };
         emit(&text[start..end]);
@@ -196,32 +197,29 @@ fn run_end(
     at
 }
 
-/// Where the word that starts with the number character `first` ends. `in_threes` says that it
-/// starts a group of three of a run seen before; the first word of a run counted from the right
-/// says in `threes` where the run ends. So a run is counted once, however long it is.
+/// Where the word of up to three number characters that starts with `first` ends. `in_threes`
+/// says that it starts a group of three of a run seen before; the first word of a run counted
+/// from the right says in `threes` where the run ends. So a run is counted once, however long it
+/// is.
 #[inline(never)]
-fn number_end(
+fn threes_end(
     text: &[u8],
     first: Char,
-    digits: Digits,
+    from_right: bool,
     in_threes: bool,
     mut threes: usize,
     classes: &Classes,
 ) -> (usize, usize) {
-    let more = match digits {
-        Digits::Single => 0,
-        Digits::ThreesFromRight if !in_threes => {
-            let mut behind = 0usize;
-            threes = run_end(text, first.end, classes, |next| {
-                let number = next.class == NUMBER;
-                behind += usize::from(number);
-                number
-            });
-            behind % 3
-        }
-        Digits::Threes | Digits::ThreesFromRight => 2,
-    };
-    let mut left = more;
+    let mut left = 2;
+    if from_right && !in_threes {
+        let mut behind = 0usize;
+        threes = run_end(text, first.end, classes, |next| {
+            let number = next.class == NUMBER;
+            behind += usize::from(number);
+            number
+        });
+        left = behind % 3;
+    }
     let end = run_end(text, first.end, classes, |next| {
         let takes = left > 0 && next.class == NUMBER;
         left = left.saturating_sub(1);
