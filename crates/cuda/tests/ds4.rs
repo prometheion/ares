@@ -5599,6 +5599,126 @@ fn precise_matvec_batch_matches_one_row_launches_bit_for_bit() {
     }
 }
 
+/// The fast Q6_K head matvec stages each block in shared memory and decodes
+/// eight values per lane, but keeps the generic precise kernel's lane
+/// partition, double sum order and warp reduction. Every output is bit for
+/// bit `matvec_precise`'s, for widths around the block and a weight pointer
+/// only 2-byte aligned. The shape and alignment checks refuse bad calls.
+#[test]
+fn precise_q6_fast_matches_precise_bit_for_bit() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(0x7171_6661_7374_4831);
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        for &(n_in, n_out) in &[(256usize, 1usize), (512, 5), (768, 8), (1280, 9), (5120, 17)] {
+            let blocks = n_in / 256;
+            let w = random_blocks(&mut rng, GgmlType::Q6_K, n_out * blocks);
+            let x: Vec<f32> = (0..n_in).map(|_| rng.activation()).collect();
+            let q = act::quantize(&x);
+            let dq = ds4_rfs_bytes(&gpu, &q);
+            for w_offset in [0u64, 2] {
+                let mut padded = vec![0u8; w_offset as usize];
+                padded.extend_from_slice(&w);
+                let dw = ds4_rfs_bytes(&gpu, &padded);
+                let wptr = dw.ptr().offset(w_offset);
+                let slow = ds4_rfs_sentinel(&gpu, n_out * 4);
+                let fast = ds4_rfs_sentinel(&gpu, n_out * 4);
+                // SAFETY: the buffers hold one activation row and the matrix
+                // for these shapes; `wptr` is 2-byte aligned.
+                unsafe {
+                    gpu.kernels
+                        .matvec_precise(
+                            &gpu.stream,
+                            GgmlType::Q6_K,
+                            wptr,
+                            dq.ptr(),
+                            slow.ptr(),
+                            n_in as u32,
+                            n_out as u32,
+                            1,
+                        )
+                        .unwrap();
+                    gpu.kernels
+                        .matvec_precise_q6_fast(
+                            &gpu.stream,
+                            wptr,
+                            dq.ptr(),
+                            fast.ptr(),
+                            n_in as u32,
+                            n_out as u32,
+                        )
+                        .unwrap();
+                }
+                let want = gpu.read(&slow, n_out);
+                let got = gpu.read(&fast, n_out);
+                for (r, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "n_in {n_in}, n_out {n_out}, weight offset {w_offset}, row {r}: {g:e} for {w:e}",
+                    );
+                }
+            }
+        }
+        let wb = ds4_rfs_sentinel(&gpu, 512);
+        let qb = ds4_rfs_sentinel(&gpu, 2048);
+        let yb = ds4_rfs_sentinel(&gpu, 64);
+        // SAFETY: the pointers are valid for the calls that fail validation;
+        // no launch runs for those, and the zero-output call launches nothing.
+        unsafe {
+            assert!(
+                gpu.kernels
+                    .matvec_precise_q6_fast(&gpu.stream, wb.ptr(), qb.ptr(), yb.ptr(), 0, 1)
+                    .is_err()
+            );
+            assert!(
+                gpu.kernels
+                    .matvec_precise_q6_fast(&gpu.stream, wb.ptr(), qb.ptr(), yb.ptr(), 255, 1)
+                    .is_err()
+            );
+            assert!(
+                gpu.kernels
+                    .matvec_precise_q6_fast(
+                        &gpu.stream,
+                        wb.ptr().offset(1),
+                        qb.ptr(),
+                        yb.ptr(),
+                        256,
+                        1,
+                    )
+                    .is_err()
+            );
+            assert!(
+                gpu.kernels
+                    .matvec_precise_q6_fast(
+                        &gpu.stream,
+                        wb.ptr(),
+                        qb.ptr().offset(4),
+                        yb.ptr(),
+                        256,
+                        1,
+                    )
+                    .is_err()
+            );
+            assert!(
+                gpu.kernels
+                    .matvec_precise_q6_fast(
+                        &gpu.stream,
+                        wb.ptr(),
+                        qb.ptr(),
+                        yb.ptr().offset(2),
+                        256,
+                        1,
+                    )
+                    .is_err()
+            );
+            gpu.kernels
+                .matvec_precise_q6_fast(&gpu.stream, wb.ptr(), qb.ptr(), yb.ptr(), 256, 0)
+                .unwrap();
+        }
+    }
+}
+
 /// The grouped attention output projection computes every output with the bits
 /// of the separate per-group quantize and `Kernels::matvec` launches, for every
 /// weight type and groups that do not fill a tile.

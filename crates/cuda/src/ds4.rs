@@ -58,6 +58,7 @@ pub struct DeepSeek41Kernels {
     engram_dequant: Function,
     engram_gate: Function,
     mv_precise: Vec<Option<Function>>,
+    mv_precise_q6_fast: Function,
     mv_precise_batch: Vec<Option<Function>>,
     mv_precise_batch_shared: u32,
     rope_table_f64: Function,
@@ -129,6 +130,7 @@ impl DeepSeek41Kernels {
             engram_dequant: module.function("ares_ds4_engram_dequant")?,
             engram_gate: module.function("ares_ds4_engram_gate")?,
             mv_precise,
+            mv_precise_q6_fast: module.function("ares_ds4_mv_precise_q6_K_fast")?,
             mv_precise_batch,
             mv_precise_batch_shared,
             rope_table_f64: module.function("ares_ds4_rope_table_f64")?,
@@ -1834,6 +1836,50 @@ impl DeepSeek41Kernels {
         let grid = [n_out, 1, 1];
         // SAFETY: the caller's guarantees and the argument list of the kernel.
         unsafe { function.launch(stream, grid, [256, 1, 1], shared as u32, args) }
+    }
+
+    /// `y[row] = W[row] . x` for one prepared activation row and a Q6_K
+    /// matrix, with the arithmetic and order of
+    /// [`Self::matvec_precise`] (`n_batch == 1`) and bit-for-bit the same
+    /// output: one warp per output row, each lane summing `e = lane, lane + 32,
+    /// ...` in double and the same warp reduction. The kernel stages each Q6_K
+    /// block once into shared memory with 16-byte weight loads and decodes its
+    /// eight values per lane from the staged bytes, instead of the generic
+    /// per-value decoder. Opt-in for the output head (`ARES_DS4_HEAD_FAST=1`).
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::matvec_precise`] for `ty == Q6_K`, `n_batch == 1` and
+    /// `n_in` a non-zero multiple of 256: on the stream's device and alive
+    /// until the launch has run, `w` addresses `n_out` rows of `n_in` values
+    /// (2-byte aligned), `q` holds the prepared activation row at the layout
+    /// of `quantize_activations` (16-byte aligned), and `y` holds `n_out` f32
+    /// values (4-byte aligned); the ranges do not overlap.
+    pub unsafe fn matvec_precise_q6_fast(
+        &self,
+        stream: &Stream,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+    ) -> Result<()> {
+        if n_in == 0 || !n_in.is_multiple_of(256) {
+            return Err(invalid(
+                "precise Q6_K fast matvec",
+                format!("{n_in} columns are not a non-zero multiple of 256"),
+            ));
+        }
+        check_align("precise Q6_K fast matvec", w, 2)?;
+        check_align("precise Q6_K fast matvec", q, 16)?;
+        check_align("precise Q6_K fast matvec", y, 4)?;
+        if n_out == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(w).ptr(q).ptr(y).u32(n_in).u32(n_out);
+        let grid = [n_out.div_ceil(8), 1, 1];
+        // SAFETY: the caller's guarantees and the argument list of the kernel.
+        unsafe { self.mv_precise_q6_fast.launch(stream, grid, [256, 1, 1], 0, args) }
     }
 
     /// Builds the rotary table of `rows` positions as `double2` pairs from the
