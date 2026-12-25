@@ -147,14 +147,18 @@ ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
   - `muse-glimmer-1.5` (`crates/model/src/muse_glimmer/vision/synthetic.rs`): Muse Glimmer's
     made-up projector, small (`Shape::small`, for the host tests) or with the real one's heads
     of 96, patches of 14 and block types (`Shape::device`, for the device tests).
-  - `muse-glimmer` has no generator in the module: `crates/model/tests/muse_glimmer.rs` writes its
-    own small made-up files (sliding and full layers) for the reference and the pipeline on one
-    device and on a tensor split, and `ARES_TEST_MUSE` names the real file for the tokenizer and
-    draft-vocabulary checks.
+  - `muse-glimmer` (`crates/model/src/muse_glimmer/synthetic.rs`): sliding and global attention
+    layers, a gate of its own and post-norms. `ARES_TEST_MUSE` names the real file for the
+    tokenizer and draft-vocabulary checks.
   `cargo run -p ares-model --example synthetic -- OUT_DIR [kind]` writes the `qwen35` and `qwen3vl`
   files (`f32|q8_0`, `qwen35-bytes`, `qwen35-served`, `qwen35-mtp`, `qwen3vl`); `q4synth` writes
   the `qwen4exp` ones. `ares --self-check` generates the synthetic `qwen35` model for its
   correctness run.
+- **A suite per pipeline.** `crates/model/tests/dense_pipeline.rs` and `mixture_pipeline.rs` run
+  every architecture of the table (`ares_model::architectures`) over its made-up models
+  (`synthetic::made_up`), each held to its CPU reference, on CUDA and on Vulkan and on every
+  placement. A new architecture adds its cases there and no test; one without any fails. Tests
+  under an architecture's own name are for what only it has.
 - **Test threads.** The CUDA tests of `ares-model` take the cards one test at a time
   (`crates/model/tests/common/gpu.rs`), so they run with the default threads. The other crates'
   GPU tests need `--test-threads=1`.
@@ -204,7 +208,7 @@ variable, the same in every crate:
 | `ARES_TEST_MUSE` | Muse Glimmer 1.5 30B (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`) |
 | `ARES_TEST_MUSE_IQ2` | Muse Glimmer 1.5 30B in IQ2_XXS (`Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf`, one card), which `real_images` serves with its projector on CUDA and on Vulkan, and `real_cache` past its attention window |
 | `ARES_TEST_MUSE_MMPROJ` | Muse Glimmer's image projector (`mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`), for the tower's tests and `real_images` |
-| `ARES_TEST_QWEN4_T2` | T2, the made-up dense Qwen4 of the 35B's widths (`q4synth OUT dense-35b q4_k`), for `qwen4_dense` |
+| `ARES_TEST_QWEN4_T2` | T2, the made-up dense Qwen4 of the 35B's widths (`q4synth OUT dense-35b q4_k`), for `qwen4_dense`, `qwen4_dense_mtp` and `dense_pipeline` |
 | `ARES_TEST_QWEN4_T2_BYTES` | T2 with a byte-level vocabulary (`q4synth OUT dense-35b q4_k 1 bytes`), which `real_qwen4_dense` serves |
 | `ARES_TEST_QWEN3VL_27B`, `ARES_TEST_QWEN3VL_FLASH` | the image projectors of the 27B and of Flash-Next (the 27B's also for `real_images`, which reads an image with `ARES_TEST_QWEN38_27B_IQ2` on CUDA and on Vulkan) |
 | `ARES_TEST_GGUF` | any model file whose tensors the kernel tests of `ares-cuda` and `ares-vulkan` check |

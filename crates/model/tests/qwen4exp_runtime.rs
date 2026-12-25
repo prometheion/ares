@@ -31,7 +31,7 @@ use ares_model::qwen4exp::device::{
     SessionOptions, Spread, Wanted, WorkerLag,
 };
 use ares_model::qwen4exp::reference::Observer;
-use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
+use ares_model::qwen4exp::synthetic::{Shape, Synthetic};
 use ares_model::qwen4exp::{
     Config, Inputs, LogitRows, MtpState, MtpWeights, Reference, RoundedPart, SequenceState, Weights,
 };
@@ -55,39 +55,9 @@ const WIDE_ROWS: u32 = 64;
 const CELLS: u32 = 512;
 const SLOTS: u32 = 2;
 
-/// A made-up model with every part of the architecture at sizes the kernels
-/// take.
+/// The made-up mixture of the tests.
 fn model(seed: u64) -> Synthetic {
-    let shape = Shape {
-        n_embd: 256,
-        mixer_rank: 32,
-        n_head: 8,
-        n_head_kv: 2,
-        head_dim: 128,
-        rope_dim: 64,
-        rope_sections: [11, 11, 10, 0],
-        indexer_heads: 3,
-        indexer_dim: 128,
-        n_k_heads: 2,
-        n_v_heads: 4,
-        state_size: 128,
-        n_expert: 48,
-        n_expert_used: 3,
-        expert_ff: 64,
-        shared_ff: 64,
-        ngram: Some(NgramShape {
-            layer: 1,
-            ngram_size: 3,
-            heads_per_ngram: 4,
-            conv_kernel: 4,
-            eos_token: 7,
-            image_token: 9,
-            head_vocab: vec![101, 103, 107, 109, 113, 127, 131, 137],
-            spare_rows: 4,
-        }),
-        ..Shape::small()
-    };
-    Synthetic { shape, seed, types: Types::Shipped, lazy_type: Some(GgmlType::IQ4_NL) }
+    Synthetic::small_kernels(seed)
 }
 
 fn gguf_path(seed: u64) -> PathBuf {

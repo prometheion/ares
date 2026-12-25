@@ -6,14 +6,17 @@
 //! with another estimate).
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 
-use ares_api::{ChatFormat, EngineError, ExpertStats, ModelCard, Prompt};
+use ares_api::{
+    ChatFormat, Engine as _, EngineError, Event, EventSink, ExpertStats, GenerateRequest,
+    ModelCard, Prompt, RequestId, Sampling, Usage,
+};
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_gpu::Vulkan;
 use ares_runtime::{
     ContextSpec, DeviceContext, DeviceModel, Drafter, Durable, EncodedPrompt, FarPages, LinkSpec,
-    LoraModel, Model, ModelError, PrefixCache, RecordView, Split, Vision,
+    LoraModel, Model, ModelError, PrefixCache, RecordView, Runtime, Split, Vision,
 };
 use ares_sampler::SampleParams;
 use ares_state::PageLayout;
@@ -94,6 +97,56 @@ pub fn words(prompt: &Prompt) -> Result<Vec<u32>, EngineError> {
                 .ok_or_else(|| EngineError::InvalidRequest(format!("{word:?} is no token")))
         })
         .collect()
+}
+
+/// What a request said in made-up words ([`Wrapped::words`]), and what it took from the cache.
+#[derive(Clone, Debug)]
+pub struct Answer {
+    pub tokens: Vec<u32>,
+    pub usage: Usage,
+}
+
+/// Asks `runtime`, whose model reads made-up words, for the most likely `max_tokens` after
+/// `prompt`.
+pub fn submit_words(
+    runtime: &Runtime,
+    id: u64,
+    prompt: &[u32],
+    max_tokens: u32,
+) -> mpsc::Receiver<Result<Answer, String>> {
+    let (tx, rx) = mpsc::channel();
+    let text = Arc::new(Mutex::new(String::new()));
+    let sink = EventSink::new(move |event| {
+        match event {
+            Event::Text(piece) => text.lock().unwrap().push_str(&piece),
+            Event::Done { usage, .. } => {
+                let text = text.lock().unwrap();
+                let tokens = text.split_whitespace().map(|w| w[1..].parse().unwrap()).collect();
+                let _ = tx.send(Ok(Answer { tokens, usage }));
+            }
+            Event::Error(error) => {
+                let _ = tx.send(Err(error.to_string()));
+            }
+            Event::Logprobs(_) | Event::Progress(_) | Event::Generated(_) => {}
+        }
+        true
+    });
+    let words: Vec<String> = prompt.iter().map(|t| format!("t{t}")).collect();
+    let request = GenerateRequest {
+        lora: None,
+        model: "made".into(),
+        prompt: Prompt::Text(words.join(" ")),
+        sampling: Sampling { temperature: Some(0.0), ..Sampling::default() },
+        max_tokens: Some(max_tokens),
+        stop: Vec::new(),
+        draft: true,
+        cache: true,
+        structure: None,
+        priority: 0,
+        id: RequestId(id),
+    };
+    runtime.submit(request, sink).unwrap();
+    rx
 }
 
 impl Model for Wrapped {
