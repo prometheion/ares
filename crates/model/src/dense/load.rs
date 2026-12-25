@@ -225,6 +225,8 @@ pub(crate) struct LoadOptions {
     pub decode_rows: u32,
     /// The rows prompts are read in at a time.
     pub prompt_rows: u32,
+    /// The most rows of a step, for which the scratch is laid out.
+    pub step_rows: u32,
     /// Whether the norm in front of each half block is written by the merge
     /// of a tensor split, in the forms the half's products read.
     pub merged: bool,
@@ -500,8 +502,8 @@ fn lay_out<'g, B: Gpu>(
     opts: LoadOptions,
     balance: Option<&Balance>,
 ) -> Result<Laid<'g>, ModelError> {
-    let chooser =
-        Chooser::<B>::new(device, kernels, layers, opts.layouts, opts.precision, opts.prompt_rows);
+    let rows = (opts.prompt_rows, opts.step_rows);
+    let chooser = Chooser::<B>::new(device, kernels, layers, opts.layouts, opts.precision, rows);
     let model = Usage { decode_rows: opts.decode_rows.max(1), prompt: true };
     let normed = if opts.merged { Prep::Merge } else { Prep::Launch };
     // The tensors are laid out twice: once for the chooser to see every
@@ -1183,6 +1185,7 @@ mod tests {
                         precision: Precision::Fast,
                         decode_rows: 1,
                         prompt_rows: 512,
+                        step_rows: 512,
                         merged,
                     };
                     let draft = placement.draft.as_ref();
@@ -1249,6 +1252,7 @@ mod tests {
             precision: Precision::Fast,
             decode_rows: 1,
             prompt_rows: 512,
+            step_rows: 512,
             merged: false,
         };
         let lay = || {

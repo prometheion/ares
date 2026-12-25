@@ -68,6 +68,9 @@ pub(crate) struct Scratch {
     pub(crate) v: u64,
     pub(super) rope: u64,
     pub(super) act_q: u64,
+    /// The bytes of `act_q`, whose rest behind the codes and scales of a step's rows is lent to
+    /// the products (`ares_cuda::Lent`).
+    pub(super) act_q_bytes: u64,
     pub(super) act_h: u64,
     pub(super) picked: u64,
     pub(super) logits: u64,
@@ -323,18 +326,17 @@ impl Scratch {
         // The decode kernels in several launches (`Part::in_batches`) read the rows in batches
         // of `MAX_BATCH`, each batch with its scales behind it: room for the last, partial one
         // as for a whole batch, and for the padding between the batches.
-        s.act_q = take(
-            B::Kernels::quantized_activation_bytes(
-                widest as u32,
-                opts.max_rows.next_multiple_of(MAX_BATCH),
-            )
-            .max(B::Kernels::quantized_activation_bytes(
-                d as u32,
-                opts.logit_rows.next_multiple_of(MAX_BATCH),
-            ))
-            .max(mtp.map_or(0, |sizes| sizes.act_q))
-                + 256,
-        );
+        s.act_q_bytes = B::Kernels::quantized_activation_bytes(
+            widest as u32,
+            opts.max_rows.next_multiple_of(MAX_BATCH),
+        )
+        .max(B::Kernels::quantized_activation_bytes(
+            d as u32,
+            opts.logit_rows.next_multiple_of(MAX_BATCH),
+        ))
+        .max(mtp.map_or(0, |sizes| sizes.act_q))
+            + 256;
+        s.act_q = take(s.act_q_bytes);
         s.act_h = take(
             B::Kernels::prefill_activation_bytes(
                 PrefillPath::F16,

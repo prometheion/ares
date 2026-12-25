@@ -40,7 +40,7 @@ use super::files::{
 use super::host_heap::{Booking, HeapCap};
 use super::phases::{self, Built, Pipeline, Placed};
 use super::products::{
-    dflash_layouts_line, layouts_line, mixer_reads_line, probes_line, products_line,
+    dflash_layouts_line, gangs_line, layouts_line, mixer_reads_line, probes_line, products_line,
 };
 use super::ram::{Budget, Rest};
 use super::start::Engine;
@@ -1572,6 +1572,9 @@ fn log_taken(
             )
         );
         tracing::info!("device {}: {}", h.device.ordinal(), layouts_line(layouts));
+        if let Some(line) = gangs_line(&layouts.gangs) {
+            tracing::info!("device {}: {line}", h.device.ordinal());
+        }
         if !layouts.probes.is_empty() {
             tracing::debug!("device {}: {}", h.device.ordinal(), probes_line(layouts));
         }

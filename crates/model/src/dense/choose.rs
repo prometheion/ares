@@ -16,6 +16,10 @@
 //!   decode step (`Kernels::measure_layout`, about 50 ms),
 //!   and once per type and shape how the kernels for a decode step launch
 //!   (`Kernels::tune_layout`, a few milliseconds);
+//! - once per shape without a device layout, from how many rows on the kernels
+//!   that decode each weight once a launch are the faster ones
+//!   (`Kernels::measure_gangs`, 10 to 60 ms), where a group of prompt rows is
+//!   wide enough for them;
 //! - once per type and shape, the product in both layouts with the rows the
 //!   model will run: those of a decode step and those of a group of prompt
 //!   rows. The probe is a matrix of that shape (cut to [`PROBE_WEIGHT_BYTES`]
@@ -105,8 +109,8 @@ use ares_core::GgmlType;
 use ares_core::timing::Least;
 use ares_cuda::MAX_BATCH;
 use ares_gpu::{
-    ActivationForm, Cuda, DevicePtr, Gpu, LayoutSummary, OutputGate, Precision, PrefillChoice,
-    PrefillPath, WeightLayout,
+    ActivationForm, Cuda, DevicePtr, GangAsk, GangChoice, Gpu, LayoutSummary, OutputGate,
+    Precision, PrefillChoice, PrefillPath, WeightLayout,
 };
 use ares_gpu::{
     Device as _, DeviceBuffer as _, Event as _, Kernels as _, LayerKernels as _, Stream as _,
@@ -194,6 +198,14 @@ pub(crate) fn file_path<B: Gpu>(
             }
         }
     }
+}
+
+/// The bytes of the 8-bit form of `rows` rows of the widest input of `shapes`: the buffer of the
+/// step's scratch whose end is lent to the products (`Part::lent`), as the measurement of the
+/// kernels that take it has to know it.
+pub(super) fn gang_buffer<B: Gpu>(shapes: &[MatrixShape], rows: u32) -> u64 {
+    let widest = shapes.iter().map(|shape| shape.2).max().unwrap_or(0);
+    B::Kernels::quantized_activation_bytes(widest, rows)
 }
 
 /// Whether matrices of `types` in the file's layout take `n` rows through
@@ -292,6 +304,9 @@ pub struct LayoutReport {
     /// The path of the tile kernels each type takes in the file's layout
     /// (`Kernels::measure_prefill_path`).
     pub paths: Vec<PrefillChoice>,
+    /// From how many rows on the kernels that decode a weight once a launch multiply each shape
+    /// that has them (`Kernels::measure_gangs`).
+    pub gangs: Vec<GangChoice>,
     /// Which kernel of the device layout serves which number of rows above
     /// those of a decode step, per type that has matrices in it
     /// (`Kernels::measure_layout`).
@@ -467,8 +482,10 @@ pub(crate) struct Chooser<'a, B: Gpu = Cuda> {
     layers: &'a B::LayerKernels,
     policy: Layouts,
     precision: Precision,
-    /// The rows of a group of prompt rows.
+    /// The rows of a group of prompt rows a layout is timed with.
     prompt_rows: u32,
+    /// The rows of a group of prompt rows, and of the widest step.
+    rows: (u32, u32),
     groups: Vec<Group>,
     decided: Option<Vec<Vec<WeightLayout>>>,
     /// The next group of the second pass.
@@ -492,14 +509,14 @@ pub(crate) struct Chooser<'a, B: Gpu = Cuda> {
 impl<'a, B: Gpu> Chooser<'a, B> {
     /// A chooser for matrices on `device`, whose products run with
     /// `precision`; `prompt_rows` is the number of rows prompts are read in
-    /// at a time.
+    /// at a time, and `step_rows` that of the widest step.
     pub fn new(
         device: &'a B::Device,
         kernels: &'a B::Kernels,
         layers: &'a B::LayerKernels,
         policy: Layouts,
         precision: Precision,
-        prompt_rows: u32,
+        (prompt_rows, step_rows): (u32, u32),
     ) -> Self {
         Self {
             device,
@@ -508,6 +525,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             policy,
             precision,
             prompt_rows: prompt_rows.clamp(1, PROBE_PROMPT_ROWS),
+            rows: (prompt_rows, step_rows),
             groups: Vec::new(),
             decided: None,
             next: 0,
@@ -774,6 +792,17 @@ impl<'a, B: Gpu> Chooser<'a, B> {
                 self.report.paths.push(self.kernels.measure_prefill_path(ty)?);
             }
         }
+        // The kernels that decode a weight once a launch, for the shapes that read prompts in
+        // groups wide enough for them.
+        let shapes: Vec<MatrixShape> = self
+            .groups
+            .iter()
+            .filter(|g| g.usage.prompt)
+            .flat_map(|g| g.shapes.iter().copied())
+            .collect();
+        let buffer = gang_buffer::<B>(&shapes, self.rows.1);
+        let ask = GangAsk { shapes: &shapes, max_rows: self.rows.0, buffer };
+        self.report.gangs = self.kernels.measure_gangs(ask)?;
         self.report.tables += begun.elapsed();
         Ok(())
     }

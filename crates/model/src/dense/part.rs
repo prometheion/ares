@@ -20,9 +20,9 @@ use ares_gpu::{
     Plan as _, PlanBuffers as _, PlanConfig as _, Planner as _, Stream as _,
 };
 use ares_gpu::{
-    CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS, EmbedRows, Gpu, IndexerShape,
-    KeyFormat, ListHandOver, OutputGate, Precision, PushSlot, RopeParams, SelectionRule,
-    StateFormat, StepDims, Wire,
+    CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS, EmbedRows, GANG_MIN_ROWS,
+    GANG_STATUS_STUCK, Gpu, IndexerShape, KeyFormat, ListHandOver, OutputGate, Precision, PushSlot,
+    RopeParams, SelectionRule, StateFormat, StepDims, Wire,
 };
 use ares_runtime::{GraphCounts, Links, Logits, ModelError, PinnedRam, Split};
 
@@ -868,6 +868,7 @@ impl<B: Gpu> Part<B> {
                 precision: opts.precision,
                 decode_rows,
                 prompt_rows,
+                step_rows: opts.max_rows,
                 merged: placement.split == Split::Tensor && placement.n_devices() > 1,
             },
             balance,
@@ -1429,6 +1430,12 @@ impl<B: Gpu> Part<B> {
                 self.status_host[2],
                 self.status_host[3],
             ]);
+            if status & GANG_STATUS_STUCK != 0 {
+                return Err(invalid(
+                    "a product of the last step waited in vain for the blocks that decode its \
+                     weights (ares_cuda::GANG_STATUS_STUCK); its results are wrong",
+                ));
+            }
             if status != 0 {
                 return Err(invalid(format!(
                     "the K/V writer reported status {status:#x} in the last step \
@@ -2032,7 +2039,8 @@ impl<B: Gpu> Part<B> {
     }
 
     fn finish(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
-        if self.attention.is_some() {
+        // The writers of K and V report there, and the products of wide steps.
+        if self.attention.is_some() || env.dims.n_rows >= GANG_MIN_ROWS {
             // SAFETY: the pinned word lives as long as the part and is read
             // only after the step has run.
             unsafe {
