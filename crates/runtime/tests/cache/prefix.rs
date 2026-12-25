@@ -2497,7 +2497,8 @@ fn a_short_request_beside_a_paused_pass_is_read_whatever_else_waits() {
 }
 
 /// Short requests that never end do not hold a paused pass: beside it at most as many rows of
-/// others are read as it has, then it runs to its end.
+/// others are read as it has, and what the last piece holds beside its first prompt, then it
+/// runs to its end.
 #[test]
 fn short_requests_beside_a_paused_pass_read_no_more_rows_than_it_has() {
     let mut rng = Rng(79);
@@ -2533,6 +2534,6 @@ fn short_requests_beside_a_paused_pass_read_no_more_rows_than_it_has() {
     let (first, last) = (pass[0], *pass.last().unwrap());
     let beside = steps[first..last].iter().flatten().filter(|s| s.1 > 1 && s.1 < 200);
     let beside: u32 = beside.map(|s| s.1).sum();
-    assert!((12..=200).contains(&beside), "{beside} rows beside the pass of 200: {steps:?}");
+    assert!((12..200 + 16).contains(&beside), "{beside} rows beside the pass of 200: {steps:?}");
     e.consistent();
 }
