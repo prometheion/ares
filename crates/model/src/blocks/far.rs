@@ -29,6 +29,7 @@
 pub(crate) mod copies;
 pub(crate) mod pools;
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use ares_cuda::{DevicePtr, FAR_ENTRY};
@@ -287,6 +288,19 @@ impl FarPool {
     }
 }
 
+/// `slots` of a far pool, each named any number of times and in any order, as runs of neighbours.
+pub(crate) fn runs_of(mut slots: Vec<u32>) -> Vec<Range<u32>> {
+    slots.sort_unstable();
+    let mut runs: Vec<Range<u32>> = Vec::new();
+    for slot in slots {
+        match runs.last_mut() {
+            Some(run) if slot <= run.end => run.end = run.end.max(slot + 1),
+            _ => runs.push(slot..slot + 1),
+        }
+    }
+    runs
+}
+
 fn gcd(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
         (a, b) = (b, a % b);
@@ -304,6 +318,12 @@ mod tests {
         assert_eq!(converted_entry(Some(8), 7), PAGE_ENTRY | 7);
         assert_eq!(converted_entry(Some(8), 8), PAGE_ENTRY | FAR_ENTRY);
         assert_eq!(converted_entry(Some(8), 13), PAGE_ENTRY | FAR_ENTRY | 5);
+    }
+
+    #[test]
+    fn slots_become_runs_of_neighbours() {
+        assert_eq!(runs_of(vec![7, 3, 4, 4, 9, 8, 0]), [0..1, 3..5, 7..10]);
+        assert!(runs_of(Vec::new()).is_empty());
     }
 
     #[test]
