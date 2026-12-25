@@ -244,17 +244,20 @@ fn matches_the_reference<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placemen
     let (got, _) =
         with_session::<D, _>(model, placement, Experts::Vram, |session| read(session, &tokens));
     let trace = model.case.trace(&Gguf::open(&model.path).unwrap(), &tokens);
-    let (mut worst, mut same) = (0.0f64, 0);
+    let (mut off, mut same) = (Vec::new(), 0);
     let mut behind = Vec::new();
     for (got, want) in got.iter().zip(&trace.logits) {
-        worst = worst.max(rel_l2(got, want));
+        off.push(rel_l2(got, want));
         same += usize::from(argmax(got) == argmax(want));
         behind.push(behind_the_best(want, argmax(got)));
     }
     let what = format!("{}, {} {placement:?}", model.label, D::Gpu::NAME);
+    off.sort_by(f64::total_cmp);
+    let (median, worst) = (off[off.len() / 2], off[off.len() - 1]);
     let furthest = behind.iter().copied().fold(0.0f64, f64::max);
     eprintln!(
-        "RES {what}: logits within {worst:.2e} of the reference, {same} of {} rows with its most \
+        "RES {what}: logits within {worst:.2e} of the reference (half of the rows within \
+         {median:.2e}), {same} of {} rows with its most \
          likely token, the others at most {furthest:.3} of the RMS behind it",
         got.len()
     );
@@ -262,11 +265,17 @@ fn matches_the_reference<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placemen
     // block than the reference at a near tie of the indexer's scores is tenths off: some rows take
     // another token near the best, but none far from it. A broken part takes any. (The pipeline
     // before it read the description gave the same numbers: docs/dev/experiments/pipelines.md.)
-    let off = behind.iter().filter(|behind| **behind > 0.13).count();
+    // Which rows, and how far off, is the seed's: over six seeds the worst row was 0.13 to 0.38 off,
+    // in every type, and at most three were beyond 0.2. Half of the rows meet no such tie: they
+    // stay within 0.03, and an error of the products shows in them (docs/dev/experiments/nvfp4.md).
+    let within = model.case.logits_within;
+    let beyond = off.iter().filter(|off| **off > within).count();
     assert!(
-        worst < model.case.logits_within && off * 10 <= got.len(),
-        "{what}: logits {worst:.2e}, {off} rows off"
+        beyond * 16 <= got.len() && worst < 2.0 * within && median < 4e-2,
+        "{what}: {beyond} rows beyond {within}, the worst {worst:.2e}, the median {median:.2e}"
     );
+    let off = behind.iter().filter(|behind| **behind > 0.13).count();
+    assert!(off * 10 <= got.len(), "{what}: the picks of {off} rows are off");
     assert!(furthest < 0.35, "{what}: a row's token is {furthest:.3} of the RMS behind");
     assert!(same * 10 >= got.len() * 8, "{what}: {same} of {} rows", got.len());
 }

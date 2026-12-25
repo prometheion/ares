@@ -21,9 +21,9 @@ pub struct Case {
     /// How far the pipelines' logits may be from the reference's, relative: what the kernels
     /// round for this model, with room.
     pub logits_within: f64,
-    /// How far behind the best token of the reference, in parts of its logits' RMS, a pick of the
-    /// served products may be, whose activations are rounded to 8 bits.
-    pub picks_within: f64,
+    /// How far behind the best token of the reference, in parts of its logits' RMS, a pick may be
+    /// where a prompt's step is handed over in groups of eight rows, which the decode kernels take.
+    pub grouped_picks_within: f64,
     held_to: HeldTo,
 }
 
@@ -68,8 +68,9 @@ impl Case {
     }
 }
 
-/// [`Case::picks_within`] of most models.
-const PICKS: f64 = 0.13;
+/// How far behind the best token of the reference a pick may be ([`Case::grouped_picks_within`]) in
+/// whole steps, and for most models in groups.
+pub const PICKS_WITHIN: f64 = 0.13;
 
 /// The made-up models of `architecture`, by its name in the table
 /// ([`crate::architectures::ARCHITECTURES`]). An architecture without any fails the suites.
@@ -110,7 +111,8 @@ fn without_norms(w: &mut Tensors<'_>) {
 fn muse_glimmer_cases() -> Vec<Case> {
     let case = |name, held_to| {
         let file = muse::Shape::kernels().bytes();
-        Case { name, file, cells: 560, logits_within: 5e-2, picks_within: PICKS, held_to }
+        let grouped_picks_within = PICKS_WITHIN;
+        Case { name, file, cells: 560, logits_within: 5e-2, grouped_picks_within, held_to }
     };
     let reference = |gguf: &Gguf, tokens: &[u32]| {
         use muse_glimmer::{Config, LogitRows, Reference, SequenceState, Weights};
@@ -163,9 +165,13 @@ fn qwen35_cases() -> Vec<Case> {
             Trace { logits: rows(&window.logits, config.n_vocab), hidden: window.hidden }
         };
         let held_to = held_to.unwrap_or(HeldTo::Architecture(reference));
-        // Four bits make another model of the same numbers, whose picks are closer together.
-        let picks_within = if matrix_type == GgmlType::NVFP4 { 2.0 * PICKS } else { PICKS };
-        Case { name, file, cells: 560, logits_within: 1e-1, picks_within, held_to }
+        // NVFP4's prompts are f16 products, its decode kernels round the activations to 8 bits. That
+        // rounding is as large for the same values in another type: over eight seeds the picks of
+        // groups are up to 0.14 behind in NVFP4, 0.32 in Q8_0 and 0.002 in F32
+        // (docs/dev/experiments/nvfp4.md).
+        let more = if matrix_type == GgmlType::NVFP4 { 2.0 } else { 1.0 };
+        let grouped_picks_within = more * PICKS_WITHIN;
+        Case { name, file, cells: 560, logits_within: 1e-1, grouped_picks_within, held_to }
     };
     let case = |name, interval, ty| made(name, interval, ty, None);
     vec![
@@ -198,7 +204,8 @@ fn qwen4exp_cases() -> Vec<Case> {
             Trace { logits: rows(&window.logits, config.n_vocab), hidden: window.residual }
         };
         let held_to = HeldTo::Architecture(reference);
-        Case { name, file, cells, logits_within, picks_within: PICKS, held_to }
+        let grouped_picks_within = PICKS_WITHIN;
+        Case { name, file, cells, logits_within, grouped_picks_within, held_to }
     };
     let shape = qwen4::Shape::small_dense_kernels();
     let dense = qwen4::Synthetic { shape, ..qwen4::Synthetic::small(7) };
@@ -221,7 +228,7 @@ fn qwen4exp_cases() -> Vec<Case> {
             "the same in NVFP4 with factors",
             nvfp4.bytes_with_experts(GgmlType::NVFP4, GgmlType::NVFP4),
             64,
-            0.35,
+            0.2,
         ),
     ]
 }
