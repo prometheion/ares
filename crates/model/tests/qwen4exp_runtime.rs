@@ -280,11 +280,19 @@ fn start_following(
     (runtime, inner)
 }
 
-/// The resident bytes of this process, as the kernel counts them.
-fn resident() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:")).unwrap_or("0 kB");
-    line.trim().trim_end_matches("kB").trim().parse::<u64>().unwrap_or(0) * 1024
+/// The bytes of memory of its own that this process has, as the kernel counts them, page-locked or
+/// not: in RAM or in swap. A machine short of memory moves pages from the one to the other as it
+/// likes, those of page-locked memory in the books alone, so what is in RAM says nothing alone;
+/// neither do the pages of mapped files, which it drops and reads again.
+fn own_memory() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let field = |name: &str| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name));
+        let kib = line.and_then(|line| line.trim().strip_suffix("kB"));
+        let kib = kib.unwrap_or_else(|| panic!("no {name} in /proc/self/status"));
+        kib.trim().parse::<u64>().unwrap() * 1024
+    };
+    field("RssAnon:") + field("RssShmem:") + field("VmSwap:")
 }
 
 /// [`start_rows`] for the model file at `path`.
@@ -6936,8 +6944,8 @@ fn the_device_thread_does_not_deadlock_when_the_tier_weighs_its_ram() {
 }
 
 /// The tier of experts in RAM under the runtime, on a machine whose memory the test sets:
-/// when the machine runs short the tier gives its pieces back, the process's resident memory
-/// falls by what was given (the kernel's count: page-locked memory really went back), the
+/// when the machine runs short the tier gives its pieces back, the process's own memory falls by
+/// what was given ([`own_memory`], the kernel's count: page-locked memory really went back), the
 /// engine answers as before, and when memory has been free for a while the tier takes its
 /// pieces again. The model's experts are BF16: every expert VRAM holds keeps a slot in the
 /// tier too (a wide step reads one beyond f16 there), so the tier is far above its floor and
@@ -6981,7 +6989,7 @@ fn the_ram_tier_gives_its_memory_back_to_the_system_and_takes_it_again() {
     let want = ask(&runtime, 2, &prompt, 24);
     let (_, slots, whole) = model.expert_slots().expect("the parts are open");
     assert!(whole >= 8 * PIECE as u64, "a tier of several pieces: {whole}");
-    let before = resident();
+    let before = own_memory();
 
     // The machine runs short of memory.
     available.store(0, Ordering::SeqCst);
@@ -6991,10 +6999,10 @@ fn the_ram_tier_gives_its_memory_back_to_the_system_and_takes_it_again() {
         }
     }
     let (_, slots_low, low) = model.expert_slots().expect("the parts are open");
-    let after = resident();
+    let after = own_memory();
     eprintln!(
         "RES the RAM tier went from {whole} bytes ({slots} slots) to {low} ({slots_low}); the \
-         process's resident memory from {before} to {after}"
+         process's own memory from {before} to {after}"
     );
     assert!(low <= whole / 2 && slots_low < slots, "{whole} -> {low}, {slots} -> {slots_low}");
     assert!(
@@ -7016,7 +7024,7 @@ fn the_ram_tier_gives_its_memory_back_to_the_system_and_takes_it_again() {
     }
     let (_, slots_again, again) = model.expert_slots().expect("the parts are open");
     assert_eq!((slots_again, again), (slots, whole), "the tier has its pieces again");
-    assert!(resident() + (2 << 20) >= after + (whole - low), "and they are locked again");
+    assert!(own_memory() + (2 << 20) >= after + (whole - low), "and they are locked again");
     assert_eq!(ask(&runtime, 4, &prompt, 24), want, "the answer with the tier it had");
     runtime.shutdown();
 }
