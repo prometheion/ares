@@ -46,8 +46,8 @@
 //! - A prompt that a piece completes does not wait for the debt of a long
 //!   prompt to be paid, as long as the debt is no more than one whole piece
 //!   leaves. Its own debt is added, so over time the share holds, and a burst
-//!   of short prompts is read in one step (the planner serves the shortest
-//!   first) and then pays once.
+//!   of short prompts is read in one step (half of its rows at least go to the
+//!   shortest, [`plan`](crate::plan())) and then pays once.
 //!
 //! Priorities (see [`Admission`](crate::Admission)), which a [`Standing`]
 //! tells: a prompt that has started and outranks every sequence that
@@ -195,7 +195,7 @@ impl Share {
         }
         if pending.generating == 0 {
             // Alone, the widest step; next to another prompt, a piece, which
-            // the planner gives the shortest prompt first.
+            // the planner shares between them.
             return Turn::Piece { rows: if started == 1 { pending.max_rows } else { piece } };
         }
         if self.owed_ms <= 0.0 || pending.standing == Standing::Ahead {
@@ -559,7 +559,7 @@ mod tests {
                     waited += 35.0;
                 }
                 Turn::Piece { rows } => {
-                    // The shortest prompt goes first within a piece.
+                    // A short prompt has its rows in the next piece, whatever the long one has left.
                     let take = prompts[1].min(rows);
                     prompts[1] -= take;
                     waited += price(take);

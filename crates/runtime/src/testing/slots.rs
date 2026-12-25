@@ -2,6 +2,7 @@
 //! device.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use ares_cuda::FarExpert;
 
@@ -85,6 +86,10 @@ pub struct HostSlots {
     far: Option<Vec<Vec<FarExpert>>>,
     far_mirror: Vec<Vec<FarExpert>>,
     far_dirty: Vec<(usize, u32)>,
+    /// The bytes a second of the link by the device's clock, and the bytes that were uploaded
+    /// since the store last asked.
+    link: f64,
+    uploaded: u64,
 }
 
 impl std::fmt::Debug for HostSlots {
@@ -116,6 +121,8 @@ impl HostSlots {
             far: None,
             far_mirror: Vec::new(),
             far_dirty: Vec::new(),
+            link: 1e9,
+            uploaded: 0,
         }
     }
 
@@ -126,6 +133,12 @@ impl HostSlots {
         self.far = Some(tables.clone());
         self.far_mirror = tables;
         self
+    }
+
+    /// The link brings `per_second` bytes a second by the device's clock
+    /// ([`SlotDevice::uploaded`]), whenever the host runs its copies (1 GB/s at first).
+    pub fn set_link(&mut self, per_second: f64) {
+        self.link = per_second;
     }
 
     /// The record of `expert` of `layer` in the tables of experts in RAM as the device has it
@@ -223,6 +236,7 @@ impl HostSlots {
                     // a later mark is passed, which needs this to have run.
                     let src = unsafe { std::slice::from_raw_parts(src, len) };
                     self.pools[pool].0[at..at + len].copy_from_slice(src);
+                    self.uploaded += len as u64;
                 }
                 HostOp::Download { pool, at, dst, len } => {
                     // SAFETY: as above, for `download`'s destination.
@@ -426,6 +440,11 @@ impl SlotDevice for HostSlots {
             1 => mark / 2 <= self.done_down || self.down.front().is_none_or(|op| op.0 > mark / 2),
             _ => mark / 2 <= self.done || self.queue.front().is_none_or(|op| op.0 > mark / 2),
         })
+    }
+
+    fn uploaded(&mut self) -> Result<Option<(Duration, u64)>, StoreError> {
+        let bytes = std::mem::take(&mut self.uploaded);
+        Ok((bytes > 0).then(|| (Duration::from_secs_f64(bytes as f64 / self.link), bytes)))
     }
 
     fn order(&mut self) -> Result<(), StoreError> {

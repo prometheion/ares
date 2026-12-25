@@ -1535,7 +1535,7 @@ fn main() -> Result<(), AnyError> {
                 us(model.job_time((GgmlType::IQ2_S, GgmlType::Q2_0), 2)),
                 us(model.job_time((GgmlType::IQ2_S, GgmlType::Q2_0), 4)),
                 (0..n_devices)
-                    .map(|d| format!("{:.0}", us(model.upload_time(d))))
+                    .map(|d| format!("{:.0}", us(store.upload_time(d))))
                     .collect::<Vec<_>>()
                     .join(" / "),
                 load_average()

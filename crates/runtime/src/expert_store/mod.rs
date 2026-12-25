@@ -325,6 +325,13 @@ struct Geometry {
     drafter: bool,
 }
 
+impl Geometry {
+    /// The bytes of an expert of the layer: what its upload brings.
+    fn expert_bytes(&self) -> u64 {
+        self.lens.iter().map(|len| *len as u64).sum()
+    }
+}
+
 /// The slots a store will have: what [`StorePlan::new`] works out, for
 /// the caller to allocate the devices' pools and the RAM region from.
 #[derive(Debug)]
@@ -462,10 +469,10 @@ struct ReadOp {
 enum DeviceOp {
     /// RAM to VRAM, the table entry behind the bytes: commit the slot,
     /// release the RAM copy.
-    Upload { layer: usize, swap: Swap, since: Instant },
+    Upload { layer: usize, swap: Swap },
     /// RAM to VRAM, the bytes only: the entry is written when no step is at
     /// the layer (`hybrid.rs`).
-    Promotion { layer: usize, swap: Swap, since: Instant },
+    Promotion { layer: usize, swap: Swap },
     /// VRAM to RAM: commit the RAM slot.
     Demote { layer: usize, swap: Swap },
 }
@@ -1589,6 +1596,16 @@ impl<D: SlotDevice> ExpertStore<D> {
             }
         }
 
+        // What an upload took goes into the cost model, whoever asked for it: a step, a
+        // promotion, or transit.
+        for device in 0..self.devices.len() {
+            if let Some((time, bytes)) = self.devices[device].uploaded()?
+                && let Some(model) = self.cost_model_mut()
+            {
+                model.record_upload(device, bytes, time);
+            }
+        }
+
         // Copies the devices have done.
         for (device, queue) in (0..self.devices.len()).flat_map(|d| [(d, 0), (d, 1)]) {
             while let Some((mark, op)) = self.device_ops[device][queue].front().copied() {
@@ -1597,17 +1614,17 @@ impl<D: SlotDevice> ExpertStore<D> {
                 }
                 self.device_ops[device][queue].pop_front();
                 match op {
-                    DeviceOp::Upload { layer, swap, since } => {
+                    DeviceOp::Upload { layer, swap } => {
                         self.vram.sets[layer].commit(&swap);
                         // The copy in RAM has done its work: it may give
                         // way to the next read.
                         self.ram.sets[layer].release(swap.load);
                         self.ram.sets[layer].unprotect(swap.load);
                         self.worth_stale[layer] = true;
-                        self.upload_done(device, since, None);
+                        self.upload_done(device, None);
                     }
-                    DeviceOp::Promotion { layer, swap, since } => {
-                        self.upload_done(device, since, Some((layer, swap)));
+                    DeviceOp::Promotion { layer, swap } => {
+                        self.upload_done(device, Some((layer, swap)));
                     }
                     DeviceOp::Demote { layer, swap } => self.ram.sets[layer].commit(&swap),
                 }
