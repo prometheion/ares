@@ -25,7 +25,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - #194 and #93: a turn of an agent reads about 15 % less from the drive on the 35B at Q8 (done, #539); a study shows that more takes more memory for experts or a second drive.
 - **Speed:**
   - several agents at once, the first part of #451: the 27B finishes 17 % more turns since prompts are read in whole steps beside replies; the 35B is in work: Strata was ahead by about a third with four agents, and two causes are found;
-  - #245 for agent runs: an idle conversation does not slow every later request;
+  - #245 for agent runs: idle conversations give their place in VRAM to the requests that run (done, #551; the gain is on Vulkan, CUDA loses nothing measurable there); a dense Qwen4 follows after the first release (#552);
   - #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt).
 - **Vulkan** (#42, with the AMD testers):
   - several cards for the dense models, the drafters under a layer split and `--vram` (done, #532);
