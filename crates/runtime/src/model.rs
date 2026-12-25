@@ -1101,8 +1101,8 @@ pub trait Model: Send + Sync + 'static {
     }
 
     /// The steps that measure what a step costs begin (`true`) or have ended
-    /// (`false`): the conductor's warm-up, or [`crate::Runtime::measure_prices`]
-    /// before the first request. They read a made-up text, token 0 at every
+    /// (`false`): the conductor's warm-up, its first steps too, or
+    /// [`crate::Runtime::measure_prices`] before the first request. They read a made-up text, token 0 at every
     /// position, so what a model learns from the text of its steps (which
     /// experts a text picks) does not learn from them, and what it learned
     /// before stays as it was. Called on the conductor's thread while no step

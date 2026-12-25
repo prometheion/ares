@@ -1824,11 +1824,11 @@ fn the_owner_measures_the_prices_later_on_the_devices_as_they_are_then() {
         .without_sleeping()
     });
     assert_eq!(snapshot(&rt).calibration, None, "nothing measured at the start");
-    assert_eq!(model.measured_calls(), 0);
+    assert_eq!(model.measured_calls(), 1, "the warm-up's steps teach the model nothing");
     let before = alone(&rt, "a text read before the measurement", Some(40));
     filled.store(true, Ordering::Relaxed);
     rt.measure_prices().unwrap();
-    assert_eq!(model.measured_calls(), 1);
+    assert_eq!(model.measured_calls(), 2);
     let calibration = snapshot(&rt).calibration.expect("measured");
     assert!(calibration.step_ms.len() >= 24, "{:?}", calibration.step_ms);
     for (rows, ms) in &calibration.step_ms {
