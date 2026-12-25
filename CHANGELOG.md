@@ -51,7 +51,7 @@ the release's notes.
 - A mixture's prompt no longer reads experts from the SSD on a guess: an agent's turn on the 35B at Q8 reads 15 % less from it (#539)
 - On Vulkan a mixture's reply beside idle conversations that fill VRAM is 5 to 8 % faster: their pages change places with its own (#551)
 - Muse Glimmer writes faster with its DFlash2 drafter, 6 to 53 % by text with UD-Q4_K_XL on a tensor split over two cards: the model's logit scale and soft cap no longer change what drafts are picked by (#549)
-- `--generation-floor` is 15 tokens/s by default, not 20: prompts beside replies are read sooner, by 15 to 17 % for a 27K prompt beside a reply (#553)
+- `--generation-floor` is 15 tokens/s by default, not 20: a 27K prompt beside a reply is read 11 to 17 % sooner on two dense models, and the reply writes slower meanwhile (#553)
 
 ### Bug fixes
 

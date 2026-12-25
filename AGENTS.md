@@ -172,9 +172,10 @@ GPU tests:
   - The body says why.
   - Commit as you go.
   - A coding agent ends its commits with a `Co-Authored-By:` line that names its model.
-  - The author is the person who runs the agent, by the name and address in their git
-    configuration. Where none is set, the agent asks them. It never takes an author from the
-    history or from another person's commits.
+  - The author is the person who runs the agent, as `git config user.name` and `user.email` give
+    them. The agent checks both before its first commit. Where one is missing or names someone
+    else, it asks the person who runs it and waits. It never guesses a name or copies one from
+    the history. A cherry-picked commit keeps its author.
 - **Changelog.** Each pull request adds one short line under `## Unreleased` in `CHANGELOG.md`,
   in its section (Breaking changes, Features, Performance, Bug fixes, Other), ending with its
   number: `- <what changed> (#N)`. No prose. A release moves the lines under its version, and
@@ -188,13 +189,12 @@ GPU tests:
   - It says what ran (host checks, GPU tests, the A/B with numbers) and what did not.
 - **Merging.** Pull requests are squash-merged: the title and description become the commit on
   `main`, so write them for the history. `docs/dev/history.md` cites pull requests, not commits.
-- **Independent review.** Every pull request gets one before it is merged, documents and small
-  changes too. Whoever reviews did not write the change: another person, or an agent with a fresh
-  context that gets the diff and the goal and checks the author's claims itself. The review stage
-  of a workflow is such a review, and no second one is needed. An author's own second look, green
-  tests or CI do not count. The pull request says who or what reviewed it, what
-  was found and what was done about it. After fixes that change more than the findings asked for,
-  the new part is reviewed too.
+- **Independent review.** Every pull request gets one before it is merged: documents, small
+  changes and the maintainers' own too. The reviewer did not write the change: another person, or
+  a new agent with a clean context that gets the goal and the diff and checks the claims itself.
+  The review stage of a workflow is that review; no second one is needed. The author's own review,
+  tests and CI do not replace it. The pull request says who or what reviewed it, what was found and
+  what was done about it. A fix that goes beyond the findings is reviewed too.
 - **Before a merge,** a pull request gets that review and its fixes, GPU tests of every crate it
   touches, runs on real models, and for speed an A B A B that shows a gain worth its code. A
   speed change that does not show one is closed, and its issue says what was learned.
