@@ -2865,8 +2865,8 @@ eight prompt steps before it).
 | --- | --- | --- | --- |
 | Four agents, ten turns: main, branch, branch, main, Strata | 28.43, 28.59 | 26.39, 31.73 | 34.56 |
 | Again: branch, main, main, branch, branch | 23.49, 26.91 | 33.00, 32.57, 32.40 | |
-| Four agents, median | 27.7 | 32.4 (+17 %) | 34.5 (four runs, three of the evening before) |
-| One agent, ten turns | 14.92 | 19.09 (+28 %) | 22.69 (the evening before) |
+| Four agents, median | 27.7 | 32.4 (+17 %) | 34.5 (four runs, three of the night before) |
+| One agent, ten turns | 14.92 | 19.09 (+28 %) | 22.69 (the night before) |
 | Eight agents, five turns | 28.14 | 32.29 (+15 %) | out of VRAM for slots 5 to 7 |
 | Peak RAM of the server, four agents | 12.2 GiB | 12.2 GiB | 16.2 GiB |
 | Turns a minute for each GiB of it | 2.3 | 2.7 | 2.1 |
