@@ -1414,7 +1414,8 @@ const PIECE_MARGIN: u64 = 20;
 const FEWER_PIECES_MARGIN: u64 = 10;
 
 /// Blocks of the prompt kernel a multiprocessor holds: its 8 warps of up to 255 registers a
-/// thread take the 64 Ki registers of a multiprocessor of every class built. The count of
+/// thread take the 64 Ki registers of a multiprocessor of every class of NVIDIA's built (HIP's
+/// multiprocessor is a pair of compute units, which holds two). The count of
 /// [`PlanConfig::for_multiprocessors`]; `AttentionKernels::plan_config` has the device's own,
 /// measured at load from its registers and shared memory.
 pub const PROMPT_BLOCKS_PER_MULTIPROCESSOR: u32 = 1;
