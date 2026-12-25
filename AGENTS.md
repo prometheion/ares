@@ -32,8 +32,8 @@ git: where GPU work may run, locks, ports, paths. When it is there, read it too.
 ## Design decisions
 
 - **Two pipelines**, one for mixtures and one for dense models, each for every model of its
-  kind, like llama.cpp's shared graph with a builder per architecture. A model brings only its
-  own parts: the layer graph, tensors, tokenizer and template. K and V placement, tier
+  kind, like llama.cpp's shared graph. A model brings only its own parts: a description read
+  from its file (the shape and the tensors), its tokenizer and template. K and V placement, tier
   priorities, the MTP block in the tiers, SSD streaming and draft pricing belong to the
   pipeline. They are decided by the file's metadata and the devices, never by a model's name.
   Model-specific code that is really pipeline logic is moved into the pipeline.
