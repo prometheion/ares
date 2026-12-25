@@ -361,7 +361,9 @@ every other request waiting for seconds.
   - *Which prompt gets the next pass* (`ares_sched::next_alone`). The one whose turn it is, and
     after a pass of that one the shortest of the others that need a pass, if it is shorter than what
     is left of the first. So an agent's turn waits for one pass of a very long prompt and not for
-    all of them. Every pass is as wide as without the others, and brings its experts once.
+    all of them. Every pass is as wide as without the others, and brings its experts once. A pass
+    that only replays rows does not count as the prompt's
+    (`a_prompt_of_one_pass_goes_between_the_passes_of_a_long_one`).
   - *Why the others wait.* No other wide step runs while one is paused (the model keeps one paused
     pass and its loan). A piece of a long prompt brings about as many experts as its pass brings
     for all its rows, on the few slots the loan leaves: two 8000-row prompts read at once in pieces
