@@ -9,8 +9,8 @@ use super::FaultWatch;
 use crate::exec::{Pick, SequenceFault};
 use crate::model::{
     ContextSpec, DeviceContext, DeviceModel, DeviceTransfer, Durable, EncodedPrompt, FarPages,
-    GraphCounts, LinkSpec, Logits, Model, ModelDrafts, ModelError, PrefixCache, Split, StepContext,
-    TowerJob, TransferContext, Vision,
+    FarPrice, GraphCounts, LinkSpec, Logits, Model, ModelDrafts, ModelError, PrefixCache, Split,
+    StepContext, TowerJob, TransferContext, Vision,
 };
 use crate::record::RecordView;
 
@@ -188,6 +188,10 @@ impl<M: Model> Model for Faulty<M> {
 
     fn far_pages(&self) -> Option<FarPages> {
         self.inner.far_pages()
+    }
+
+    fn far_price(&self) -> Option<FarPrice> {
+        self.inner.far_price()
     }
 
     fn make_room(&self, live: &[bool]) -> Result<u64, ModelError> {

@@ -12,8 +12,8 @@ use ares_api::{ChatFormat, EngineError, ExpertStats, ModelCard, Prompt};
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_gpu::Vulkan;
 use ares_runtime::{
-    ContextSpec, DeviceContext, DeviceModel, Drafter, Durable, EncodedPrompt, FarPages, LinkSpec,
-    LoraModel, Model, ModelError, PrefixCache, RecordView, Split, Vision,
+    ContextSpec, DeviceContext, DeviceModel, Drafter, Durable, EncodedPrompt, FarPages, FarPrice,
+    LinkSpec, LoraModel, Model, ModelError, PrefixCache, RecordView, Split, Vision,
 };
 use ares_sampler::SampleParams;
 use ares_state::PageLayout;
@@ -224,6 +224,10 @@ impl Model for Wrapped {
     }
     fn far_pages(&self) -> Option<FarPages> {
         self.inner.far_pages()
+    }
+
+    fn far_price(&self) -> Option<FarPrice> {
+        self.inner.far_price()
     }
     fn make_room(&self, live: &[bool]) -> Result<u64, ModelError> {
         self.inner.make_room(live)

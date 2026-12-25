@@ -172,6 +172,10 @@ pub struct Options {
     /// 0 for none; otherwise at least [`ares_gpu::FAR_MIN_SLOTS`], and only where some pages
     /// are far and the backend keeps such copies.
     pub far_copies: u32,
+    /// What it costs a step that the other pages lie in host memory, as the load measured it, by
+    /// which the runtime moves pages into VRAM (`ares_runtime::Model::far_price`); `None` where
+    /// nobody did.
+    pub far_price: Option<ares_runtime::FarPrice>,
     /// The precision of the products with the dense weights in wide steps. The
     /// server always runs [`Precision::Fast`]; the exact products are a tool of
     /// the tests.
@@ -270,6 +274,7 @@ impl Default for Options {
             pool_pages: 0,
             near_pages: None,
             far_copies: 0,
+            far_price: None,
             precision: Precision::Fast,
             host_logits: true,
             profile: None,

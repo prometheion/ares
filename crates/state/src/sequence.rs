@@ -1,5 +1,6 @@
 //! A sequence's page table.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::pool::{PageId, PagePool};
@@ -209,6 +210,25 @@ impl Sequence {
         let dirty = self.clean..self.pages.len();
         self.clean = self.pages.len();
         dirty
+    }
+
+    /// The pages whose content has moved have another number now (`moved`, from the old to the
+    /// new, [`PagePool::move_holders`]).
+    pub fn rename(&mut self, moved: &HashMap<PageId, PageId>) {
+        for (i, page) in self.pages.iter_mut().enumerate() {
+            if let Some(to) = moved.get(page) {
+                *page = *to;
+                self.clean = self.clean.min(i);
+            }
+        }
+        for page in &mut self.held {
+            *page = moved.get(page).copied().unwrap_or(*page);
+        }
+    }
+
+    /// Every page the sequence holds, those of its table first.
+    pub fn holds(&self) -> impl Iterator<Item = PageId> + '_ {
+        self.pages.iter().chain(&self.held).copied()
     }
 
     /// Holds `page`, which is not in the page table, until the sequence is

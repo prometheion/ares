@@ -43,7 +43,7 @@ use ares_model::qwen4exp::{Config, MtpWeights};
 use ares_model::vision::Projector;
 use ares_runtime::expert_store::{ExpertNeighbours, ExpertProfile};
 use ares_runtime::worth::{self, ExpertPrices};
-use ares_runtime::{Model, Runtime};
+use ares_runtime::{FarPrice, Model, Runtime};
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{
@@ -317,7 +317,7 @@ impl Pipeline for MixtureLoad<'_> {
         if let Some(bounds) = context.bounds.clone() {
             planning.bounds = Some(bounds);
         }
-        let (pages, near) = (context.pages, (context.near, context.far_copies, context.mtp_window));
+        let (pages, near) = (context.pages, context.in_vram());
         let longest = context.tokens.min(planning.longest_request);
         let (spread, max_rows, pass_rows) =
             planning.steps(longest, pages, near, context.spread.clone())?;
@@ -891,6 +891,8 @@ struct Context {
     near: Option<u32>,
     /// The copies of far blocks each attention layer keeps in VRAM (#318), 0 for none.
     far_copies: u32,
+    /// What the pages beyond VRAM cost a step where they are.
+    far_price: Option<FarPrice>,
     /// The window of the newest cells the MTP block's links attend over (#327).
     mtp_window: MtpWindow,
     /// What the K and V of the pages beyond VRAM take at their most.
@@ -906,12 +908,39 @@ struct Context {
     bounds: Option<Vec<usize>>,
 }
 
+impl Context {
+    /// What of the K and V lies in VRAM, for the model's options.
+    fn in_vram(&self) -> InVram {
+        InVram {
+            near: self.near,
+            far_copies: self.far_copies,
+            far_price: self.far_price,
+            mtp_window: self.mtp_window,
+        }
+    }
+}
+
+/// What of the K and V lies in VRAM ([`Planning::session`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct InVram {
+    /// The first pages, when not all do.
+    near: Option<u32>,
+    /// The copies of far blocks a layer.
+    far_copies: u32,
+    /// What the other pages cost a step where they are.
+    far_price: Option<FarPrice>,
+    /// The window the MTP block's links attend over.
+    mtp_window: MtpWindow,
+}
+
 /// The near pages of K and V and the copies of far blocks a load keeps in VRAM
 /// ([`Planning::near`]).
 struct NearPlan {
     pages: u32,
     /// Copies of far blocks a layer, 0 for none.
     far_copies: u32,
+    /// What the other pages cost a step where they are (`ares_runtime::Model::far_price`).
+    far_price: Option<FarPrice>,
     /// The VRAM the copies take per part (empty for none), the MTP block's window's with the
     /// model's on the device with the head.
     copies_bytes: Vec<u64>,
@@ -967,7 +996,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         &self,
         context: u32,
         pages: u32,
-        (near, far_copies, mtp_window): (Option<u32>, u32, MtpWindow),
+        InVram { near, far_copies, far_price, mtp_window }: InVram,
         spread: Spread,
         max_rows: u32,
         pass_rows: u32,
@@ -987,6 +1016,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 pool_pages: pages,
                 near_pages: near,
                 far_copies,
+                far_price,
                 prune: asked.prune.clone(),
                 drafter_bytes: asked.drafter_bytes,
                 mtp_window,
@@ -1067,19 +1097,13 @@ impl<B: MixtureGpu> Planning<'_, B> {
             ));
         }
         let trial_pages = plan::pool_pages(trial, parallel);
-        let probe = self.session(
-            trial,
-            trial_pages,
-            (None, 0, MtpWindow::default()),
-            spread.clone(),
-            self.own_rows,
-            0,
-        );
+        let probe =
+            self.session(trial, trial_pages, InVram::default(), spread.clone(), self.own_rows, 0);
         let pass_rows = self.planned_pass_rows(&probe);
         let trial_options = self.session(
             trial,
             trial_pages,
-            (None, 0, MtpWindow::default()),
+            InVram::default(),
             spread.clone(),
             self.own_rows,
             pass_rows,
@@ -1135,7 +1159,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         // The first pages of K and V that pay to stay in VRAM, measured on the devices, in room
         // the keys of the context wanted leave above the slots' floors as they are fitted.
         let heat = value::usage_heat(self.options, &gguf, config);
-        let NearPlan { pages: near, far_copies, copies_bytes, mtp_window } = self.near(
+        let NearPlan { pages: near, far_copies, far_price, copies_bytes, mtp_window } = self.near(
             (config, &gguf),
             &placement,
             (&slots, &floors),
@@ -1280,6 +1304,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             pages: all,
             near: near_pages,
             far_copies: if near_pages.is_some() { far_copies } else { 0 },
+            far_price: near_pages.and(far_price),
             mtp_window: MtpWindow {
                 copies: if near_pages.is_some() { mtp_window.copies } else { 0 },
                 ..mtp_window
@@ -1358,6 +1383,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             ),
         };
         let read = config.indexer.dense_limit() as u32;
+        let mut far_price = FarPrice { read_cells: read, ..FarPrice::default() };
         let mut devices = Vec::new();
         let mut copies = Vec::new();
         // The parts' indices of `devices` and `copies`: those with attention layers.
@@ -1376,6 +1402,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                     return NearPlan {
                         pages: 1,
                         far_copies: 0,
+                        far_price: None,
                         copies_bytes: Vec::new(),
                         mtp_window: MtpWindow::default(),
                     };
@@ -1407,6 +1434,8 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 far_cell: price.far_cell,
                 layers,
             };
+            far_price.cell += price.far_cell * f64::from(layers);
+            far_price.copy += price.upload * *kv as f64 / expert.max(1) as f64;
             devices.push(worth::NearDevice {
                 kv: kv_pages,
                 page_bytes: *kv,
@@ -1554,7 +1583,15 @@ impl<B: MixtureGpu> Planning<'_, B> {
             },
             join(splits, "; "),
         );
-        NearPlan { pages: choice.pages, far_copies: far_choice.slots, copies_bytes, mtp_window }
+        NearPlan {
+            pages: choice.pages,
+            far_copies: far_choice.slots,
+            // Where copies of far blocks serve the reads, it costs nothing that a page lies beyond
+            // VRAM (measured 2026-12-25: 97 % of them come from the copies): none moves.
+            far_price: (far_choice.slots == 0).then_some(far_price),
+            copies_bytes,
+            mtp_window,
+        }
     }
 
     /// The window of the newest cells the MTP block's links attend over instead of the
@@ -1676,7 +1713,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         &self,
         longest: u32,
         pages: u32,
-        near: (Option<u32>, u32, MtpWindow),
+        near: InVram,
         spread: Spread,
     ) -> Result<(Spread, u32, u32), LoadError> {
         let (own_rows, batch) = (self.own_rows, self.options.batch);

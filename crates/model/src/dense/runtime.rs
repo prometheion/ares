@@ -968,8 +968,10 @@ impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
     ) -> Result<(), ModelError> {
         // A page that comes in is in use from now on, before a step's tables name it: the piece
         // of the far pool it lies in is not given back.
-        if item.kind == TransferKind::PageIn {
-            self.far.page_came_in(item.object);
+        match item.kind {
+            TransferKind::PageIn => self.far.page_came_in(item.object),
+            TransferKind::PageMove { to } => self.far.page_came_in(to),
+            _ => {}
         }
         self.part.transfer(cx.stream, cx.pages, item)
     }

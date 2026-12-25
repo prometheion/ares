@@ -668,8 +668,10 @@ impl<B: MixtureGpu> DeviceModel<B> for Qwen4ExpDevice<B> {
     ) -> Result<(), ModelError> {
         // A page that comes in is in use from now on, before a step's tables
         // name it: the piece of the far pool it lies in is not given back.
-        if item.kind == ares_runtime::TransferKind::PageIn {
-            self.flow.page_came_in(item.object);
+        match item.kind {
+            ares_runtime::TransferKind::PageIn => self.flow.page_came_in(item.object),
+            ares_runtime::TransferKind::PageMove { to } => self.flow.page_came_in(to),
+            _ => {}
         }
         self.resume.transfer(cx.stream, cx.pages, item, &mut self.part, self.mtp.as_mut())
     }

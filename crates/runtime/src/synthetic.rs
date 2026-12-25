@@ -138,6 +138,8 @@ pub struct SyntheticConfig {
     /// ([`crate::Model::far_pages`]), with the bytes one takes there. `None`:
     /// every page is on the devices (the default).
     pub far_pages: Option<crate::FarPages>,
+    /// What it costs a step that they lie there ([`crate::Model::far_price`]).
+    pub far_price: Option<crate::FarPrice>,
     /// The links of a chain of drafts the model makes itself, like the draft
     /// block of a real one: 0 for none. The context must read one token
     /// (`context.window == 1`) so that a draft's context follows from the
@@ -198,6 +200,7 @@ impl SyntheticConfig {
             prefix_cache: None,
             durable: None,
             far_pages: None,
+            far_price: None,
             settle_cells: 0,
             mtp_links: 0,
             mtp_accuracy: Vec::new(),
@@ -822,6 +825,10 @@ impl Model for SyntheticModel {
 
     fn far_pages(&self) -> Option<crate::FarPages> {
         self.config.far_pages
+    }
+
+    fn far_price(&self) -> Option<crate::FarPrice> {
+        self.config.far_price
     }
 
     fn page_layout(&self, cells_per_page: u32) -> PageLayout {

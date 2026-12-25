@@ -1116,6 +1116,10 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         self.far
     }
 
+    fn far_price(&self) -> Option<ares_runtime::FarPrice> {
+        self.opts.part.far_price
+    }
+
     fn make_room(&self, live: &[bool]) -> Result<u64, ModelError> {
         match self.flow.get() {
             Some(flow) => flow.make_room(live, false),

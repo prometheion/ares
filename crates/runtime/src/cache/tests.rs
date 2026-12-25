@@ -683,6 +683,10 @@ impl Executor for Devices {
         }
         for transfer in batch {
             self.asked.push((transfer.kind, transfer.object));
+            if let TransferKind::PageMove { .. } = transfer.kind {
+                transfer.ok = true;
+                continue;
+            }
             let part = &mut transfer.parts[0];
             match transfer.kind {
                 TransferKind::PageOut => {
@@ -694,7 +698,7 @@ impl Executor for Devices {
                     self.came.push((transfer.object, from));
                 }
                 TransferKind::StateOut => (part.len, part.tag) = (STATE as usize, 2),
-                TransferKind::StateIn => {}
+                TransferKind::StateIn | TransferKind::PageMove { .. } => {}
             }
             transfer.ok = true;
         }

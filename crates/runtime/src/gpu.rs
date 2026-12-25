@@ -711,16 +711,20 @@ impl<B: Backend> Executor for GpuExecutor<B> {
         self.shared.remaining.store(self.handles.len(), Ordering::SeqCst);
         for (device, handle) in self.handles.iter().enumerate() {
             let shares = batch.iter_mut().map(|transfer| {
-                let part = &mut transfer.parts[device];
+                let part = transfer.parts.get_mut(device);
+                let (ptr, room, len, tag) = match part {
+                    Some(part) => (part.mem.as_mut_ptr(), part.mem.len(), part.len, part.tag),
+                    None => (std::ptr::null_mut(), 0, 0, 0),
+                };
                 DeviceTransfer {
                     kind: transfer.kind,
                     object: transfer.object,
                     keep_form: transfer.keep_form,
                     tail: transfer.tail,
-                    ptr: part.mem.as_mut_ptr(),
-                    room: part.mem.len(),
-                    len: part.len,
-                    tag: part.tag,
+                    ptr,
+                    room,
+                    len,
+                    tag,
                 }
             });
             *handle.mailbox.job.lock().expect("job slot") = Some(Job::Transfer(shares.collect()));
@@ -739,7 +743,9 @@ impl<B: Backend> Executor for GpuExecutor<B> {
             for (i, transfer) in batch.iter_mut().enumerate() {
                 match result.transfers.get(i).copied().flatten() {
                     Some((len, tag)) => {
-                        (transfer.parts[device].len, transfer.parts[device].tag) = (len, tag);
+                        if let Some(part) = transfer.parts.get_mut(device) {
+                            (part.len, part.tag) = (len, tag);
+                        }
                     }
                     None => transfer.ok = false,
                 }

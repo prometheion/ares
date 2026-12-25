@@ -1268,7 +1268,7 @@ impl Oracle {
         ram: Option<&PinnedRam>,
         problems: &Problems,
     ) -> bool {
-        use crate::TransferKind::{PageIn, PageOut, StateIn, StateOut};
+        use crate::TransferKind::{PageIn, PageMove, PageOut, StateIn, StateOut};
         match transfer.kind {
             StateOut if ram.is_some_and(|ram| !ram.place_is_live(transfer.object)) => {
                 note(
@@ -1287,9 +1287,19 @@ impl Oracle {
             _ => {}
         }
         let per_page = self.cells_per_page as usize;
+        if let PageMove { to } = transfer.kind {
+            let (from, to) = (transfer.object as usize * per_page, to as usize * per_page);
+            if from.max(to) + per_page > self.cells.len() || from == to {
+                note(problems, format!("a page moves from cell {from} to cell {to} of the pool"));
+                return false;
+            }
+            self.cells.copy_within(from..from + per_page, to);
+            return true;
+        }
         let Some(part) = transfer.parts.first_mut() else { return false };
         let cells = transfer.object as usize * per_page..(transfer.object as usize + 1) * per_page;
         match transfer.kind {
+            PageMove { .. } => unreachable!("moved above"),
             PageOut | PageIn if cells.end > self.cells.len() => false,
             PageOut => {
                 for (cell, out) in self.cells[cells].iter().zip(part.mem.chunks_mut(CELL_BYTES)) {

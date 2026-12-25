@@ -675,6 +675,45 @@ impl Cache {
         before - held(self)
     }
 
+    /// Whether the model moves pages of the pool ([`TransferKind::PageMove`]): its devices carry
+    /// transfers out.
+    pub(crate) fn moves_pages(&self) -> bool {
+        self.durable.is_some()
+    }
+
+    /// The cells behind its newest ones that a device may still hold in the form of new ones.
+    pub(crate) fn settle_cells(&self) -> u64 {
+        self.durable.as_ref().map_or(0, |durable| u64::from(durable.settle_cells))
+    }
+
+    /// Whether the next record copies page `page`, or into it.
+    pub(crate) fn copies_soon(&self, page: PageId) -> bool {
+        self.page_copies.iter().any(|copy| copy.from == page.0 || copy.to == page.0)
+    }
+
+    /// Whether only the index holds one of the pages before `first`.
+    pub(crate) fn has_idle_before(&self, pool: &PagePool, first: u32) -> bool {
+        let mut pages = (0..first.min(pool.capacity())).map(PageId);
+        pages.any(|page| pool.refcount(page) == 1 && pool.is_cached(page))
+    }
+
+    /// Up to `most` of the pages before `first` that only the index holds, in the order it gives
+    /// them up ([`PrefixIndex::eviction_order`]), without those the next record copies.
+    pub(crate) fn idle_before(&self, pool: &PagePool, first: u32, most: usize) -> Vec<PageId> {
+        let wanted = |page: &CachedPage| page.page.0 < first && !self.copies_soon(page.page);
+        let order = self.index.eviction_order(pool, |_, _| true, wanted, most);
+        order.into_iter().map(|page| page.page).collect()
+    }
+
+    /// Pages of the pool have moved (`moved`, from the old number to the new), in `took`.
+    pub(crate) fn moved(&mut self, moved: &HashMap<PageId, PageId>, took: std::time::Duration) {
+        debug_assert!(self.leaving.is_empty(), "what leaves was copied before");
+        self.index.rename(moved);
+        self.weighed.rename(moved);
+        self.transfers.batches += 1;
+        self.transfers.ns += took.as_nanos() as u64;
+    }
+
     /// The owner a run that comes back from RAM or the drive is announced to
     /// the index under: one no sequence has.
     pub(super) fn import_owner(&mut self) -> Owner {

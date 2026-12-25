@@ -297,6 +297,28 @@ pub struct FarPages {
     pub page_bytes: u64,
 }
 
+/// What it costs that such a page lies in host memory, as the load measured it
+/// ([`Model::far_price`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FarPrice {
+    /// Seconds a decode row takes more for a cell it reads there and not in VRAM, over all
+    /// layers that read it.
+    pub cell: f64,
+    /// The most cells a row reads: one of a longer sequence reads this many of all.
+    pub read_cells: u32,
+    /// Seconds a copy of a page between host memory and VRAM takes.
+    pub copy: f64,
+}
+
+impl FarPrice {
+    /// Seconds a decode row of a sequence of `cells` cells takes more for a page of `page_cells`
+    /// cells of it in host memory.
+    pub fn page(&self, cells: u64, page_cells: u32) -> f64 {
+        let read = (f64::from(self.read_cells) / cells.max(1) as f64).min(1.0);
+        f64::from(page_cells) * read * self.cell
+    }
+}
+
 /// What a model offers the level of the prefix cache that is on SSD: its
 /// device side moves pages and checkpoints between the devices and host
 /// memory ([`DeviceModel::transfer`]), in a form that another load of the same
@@ -960,6 +982,12 @@ pub trait Model: Send + Sync + 'static {
     /// prompt cache in the engine's RAM (the owner's rule of 2026-11-22): it
     /// leaves the devices first when the prompt cache must give memory back.
     fn far_pages(&self) -> Option<FarPages> {
+        None
+    }
+
+    /// What it costs a step that the pages of [`Model::far_pages`] lie in host memory. `None`
+    /// (the default) where nobody measured it: the pages stay where they are then.
+    fn far_price(&self) -> Option<FarPrice> {
         None
     }
 
