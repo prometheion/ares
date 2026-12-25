@@ -55,9 +55,16 @@ four agents (`tools/agent-load.py --agents 4 --turns 4 --reply-tokens 200 --tool
   with the change took 25 to 51 ms a token, and the pairs lie between -14.5 and +56 %. Its agents: 85.3 and
   74.0 s without, 69.7 and 74.7 s with. A run before that ended after eight rounds (below); its later
   replies took 19.2 to 20.9 ms without and 17.4 to 18.2 ms with.
-- Four agents on two servers, main against the branch, at a load that rose from 5 to 12, also say
+- Four agents on servers of their own, main against the branch, at a load that rose from 5 to 12, also say
   nothing: main 61 and 86 s, the branch 91 and 99 s, with three to five times the waits for experts
   computed on the CPU.
+- Main, branch, branch, main on servers of their own (the finished branch against bb8cb149, a load that rose
+  from 2 to 13), two rounds each beside idle conversations that hold every near page. The median time a
+  token of the four later replies of each: main 19.3, 18.9, 18.5, 18.6; branch 18.5, 23.5, 16.5, 16.4;
+  branch 19.6, 20.5, 18.8, 18.0; main 19.3, 19.0, 22.7, 22.1 ms. The load moved them more than the change:
+  no proof either way. An earlier try was cut short: another program took the machine's RAM.
+- The same with four agents whose pages all fit VRAM, so that none moves (load 3 to 7): main 80.1 and
+  78.6 s, the branch 75.0 and 76.8 s, as many tokens from the cache. It costs nothing there.
 
 **A page pool without a free page** (Vulkan, `--context 262144`: 1 288 near pages of 2 052, all in use;
 load 2.9 to 8.7). A server gets there once its conversations have used every page. A change of places then
