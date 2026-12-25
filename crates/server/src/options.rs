@@ -593,7 +593,8 @@ pub const OPTIONS: &[Opt] = &[
         "A directory in which the engine keeps the state of what it has computed (K and V, \
          and checkpoints of recurrent state), so that a prompt that starts with it resumes \
          from there after the state has left RAM, after the model was unloaded and after a \
-         restart. Texts of 2048 tokens and more are written when they leave RAM, and what \
+         restart: recommended for agents and long conversations, on a drive with room. \
+         Texts of 2048 tokens and more are written when they leave RAM, and what \
          RAM and the devices hold when the model is unloaded or the server stops; a store \
          fits one model file with its formats and split, and the directory may be shared by \
          all models. A mixture of experts keeps the usage profile of its experts there, \

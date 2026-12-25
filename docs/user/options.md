@@ -144,6 +144,18 @@ What is left out is decided from the devices and the model, and the log says how
 
 ## Prompt cache on the SSD
 
+**Recommended for agents and long conversations:** `--cache <DIR>` on a drive with room. Such a
+conversation is long, and every turn sends all of it again.
+
+- **With it,** a conversation goes on where it was after a restart, after a model was unloaded for
+  another one, and when RAM ran short. Fewer checkpoint places are kept in RAM as well
+  ([hardware.md](hardware.md#ram)).
+- **Without it,** it goes on only while VRAM or RAM holds it. After that, its next turn reads all of
+  it again.
+- **What it costs:** space on the drive (`--cache-size`), writes that wear it
+  (`--cache-write-budget` limits them), and a longer stop or unload, which writes what RAM holds.
+  What is kept is computed from your conversations: use a directory that only you can read.
+
 | Option | Meaning | Default |
 | --- | --- | --- |
 | `--cache <DIR>` | A directory where the engine keeps the state it computed (K and V, checkpoints of recurrent state), so that a prompt that starts with it resumes from there after the state left RAM, after an unload and after a restart. Texts of 2048 tokens and more are written when they leave RAM, and every checkpoint of recurrent state the cache gives up, so that a turn asked again or edited resumes from its own checkpoint; what RAM and the devices hold is written at an unload or a stop. A drive too slow for what is given up never holds requests back: checkpoints that later turns replaced are not written then, and the log says when that begins. One directory may serve all models. Flash-Next keeps the usage profile of its experts there. | none: nothing is written; the usage profiles go to `$XDG_CACHE_HOME/ares`, else `~/.cache/ares` |
@@ -382,6 +394,9 @@ cache or not:
 [*]
 ram = 24G
 idle-unload = 30m
+# For agents and long conversations: they go on after an unload or a restart.
+cache = /home/me/.cache/ares-prompts
+cache-size = 64G
 
 [qwen-27b]
 model = Qwen3.8-27B-UD-Q4_K_S.gguf

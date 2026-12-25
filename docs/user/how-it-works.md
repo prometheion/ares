@@ -43,7 +43,8 @@ goes first. When all places are taken, the prompt in line with the least left to
 next, but a longer one never waits for more than 32 of its priority that came after it. A long
 prompt is read in pieces beside running answers, so it does not hold them up. When a conversation
 comes back, its next turn starts from where it was. The prompt cache holds it in VRAM, in RAM, and
-with `--cache` on the SSD, where it outlives a restart.
+with `--cache` on the SSD, where it outlives a restart. Name `--cache` when agents or long
+conversations use the server ([options.md](options.md#prompt-cache-on-the-ssd)).
 
 ## Several models at once
 

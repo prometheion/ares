@@ -109,6 +109,27 @@ ares --models-preset ares.ini
 | A terminal | needed (`ssh -t`, `docker run -it`); a script writes the preset itself ([options.md](options.md#the-preset-file)) |
 | Ctrl-C during the download | keeps what came; the next `ares setup` offers to go on with it |
 
+## Agents and long conversations: `--cache`
+
+Add `--cache <DIR>` when agents or long conversations use the server:
+
+```sh
+ares --models-preset ares.ini --cache ~/.cache/ares-prompts
+```
+
+Or put it into the preset, as a full path: `cache = /home/me/.cache/ares-prompts` under `[*]`.
+
+| | With `--cache` | Without |
+| --- | --- | --- |
+| After a restart, or when another model took the model's place | a conversation goes on where it was | it is read again from its start |
+| When RAM runs short | what gives way to other work is kept on the drive | what gives way is lost and read again |
+| Space on the drive | at most `--cache-size`, 32 GiB if you name none | none |
+| Wear of the drive | it writes what leaves RAM; `--cache-write-budget` limits a day's writes | none |
+| Stopping or unloading a model | takes longer, since what RAM holds is written | |
+
+While a conversation stays in VRAM or RAM, its next turn starts from there either way.
+[options.md](options.md#prompt-cache-on-the-ssd) has the details.
+
 ## Run a model
 
 By name: Ares recommends a quant for the machine, fetches it from unsloth's repository on
