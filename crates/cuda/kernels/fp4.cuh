@@ -8,13 +8,23 @@
 // f32 outputs and the rounding of the activations. Basalt adapted the structure of the tile from
 // Infernix's nvfp4_a4_tma_kernel (https://github.com/Wallawalla47/Infernix, Apache-2.0, Ian Ranson
 // and contributors). Left out: the SwiGLU, BF16 and adding forms, the calibrated input scale and the
-// norm before the rounding. THIRD-PARTY-NOTICES has both licences.
+// norm before the rounding. THIRD-PARTY-NOTICES has both licences. What is Ares's own:
 //
-// The tile: 128 weight rows x 256 activation rows x 128 values of K a stage, three stages in
-// shared memory. One warp of a warpgroup asks for the stages (tensor copies into a ring of
-// `mbarrier`s, full and empty), eight warps multiply, each 64 rows by 64; `setmaxnreg` moves the
-// registers from the first to the others. Activation tiles walk fastest, so that the blocks that
-// run together share a weight tile and the matrix is read about once.
+// - **The weights are read as the file stores them**, blocks of 36 bytes with their scales in front,
+//   where Basalt has the codes and the scales in planes of their own. The four warps that wait for
+//   the tensor copies take them apart: a thread loads the 72 bytes of a row and a stage and stores
+//   them where the products read them. So decode, the other paths and this one read one copy.
+// - **A row of activations is two terms**, the nearest FP4 numbers and those of what is left: 0.9 %
+//   from the row where one term is 9.5 % away. The terms are rows of the tile, 16 of the first and
+//   the same 16 of the second, with one factor for both, and add up in one accumulator.
+// - The codes keep the order of the file's blocks: value j of 16 in the low half of byte j, value
+//   j + 8 in the high half. The activations are stored in it too, and a sum does not ask.
+//
+// The tile: 128 weight rows x 128 activation rows (256 of terms) x 128 values of K a stage, three
+// stages in shared memory, in a ring of `mbarrier`s, full and empty. Four warps fill the stages and
+// eight multiply, each 64 rows by 64 of terms; `setmaxnreg` moves registers from the first to the
+// others. Activation tiles walk fastest, so that the blocks that run together share a weight tile
+// and the matrix is read about once.
 #pragma once
 
 #include <cuda.h>
@@ -23,17 +33,26 @@
 
 namespace ares_fp4 {
 
-constexpr int BT = 256;              // activation rows per block
+constexpr int TERMS = 2;             // of an activation row
+constexpr int BT = 256;              // rows of terms per block
+constexpr int BATCH = BT / TERMS;    // activation rows per block
 constexpr int BR = 128;              // weight rows per block
 constexpr int STAGES = 3;
-constexpr int CONSUMER_WARPS = 8;    // 4 quarters of the activation rows x 2 halves of the weight rows
-constexpr int PRODUCER_THREADS = 128;  // one warpgroup, so that setmaxnreg can move registers
+constexpr int CONSUMER_WARPS = 8;    // 4 quarters of the rows of terms x 2 halves of the weight rows
+constexpr int PRODUCER_THREADS = BR;  // a weight row each; a warpgroup, so that setmaxnreg can move registers
+constexpr int PRODUCER_REGS = 64, CONSUMER_REGS = 216;  // of 384 threads with 168
 constexpr int THREADS = CONSUMER_WARPS * 32 + PRODUCER_THREADS;
 constexpr int WARP_T = BT / 4, WARP_R = BR / 2;
 constexpr int MMA_T = WARP_T / 16, MMA_R = WARP_R / 8;
 constexpr int K64 = 2;               // `mma` steps of 64 values a stage
 constexpr int SCALE_SLOTS = (STAGES + 2) / 2;  // a tile of activation scales (256 values of K) serves two stages
 constexpr int SCALE_TILE_BYTES = BT * 16;
+constexpr int BLOCK_VALUES = 64, BLOCK_BYTES = 36;  // NVFP4: four scales, then 8 bytes of codes for each
+
+// Where term `term` of activation row `row` lies among the rows of terms.
+static __device__ __forceinline__ uint32_t term_row(uint32_t row, uint32_t term) {
+    return (row / 16) * (16 * TERMS) + 16 * term + row % 16;
+}
 
 static __device__ __forceinline__ uint32_t smem_addr(const void* p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
@@ -98,7 +117,8 @@ static_assert(sizeof(TensorMap) == sizeof(CUtensorMap), "a descriptor argument i
 
 // What the host fills in (`Product` in src/kernels/fp4.rs, field by field).
 struct Params {
-    TensorMap a_codes, a_scales, b_codes, b_scales;
+    TensorMap a_codes, a_scales;
+    const uint8_t* w;
     const float* row_scale;  // the factor of each activation row
     float* y;
     int n_batch, n_in, n_out, batch_tiles;
@@ -109,7 +129,7 @@ struct alignas(128) Shared {
     alignas(128) uint8_t a_codes[STAGES][BT * 64];
     alignas(128) uint8_t b_codes[STAGES][BR * 64];
     alignas(16) uint32_t a_scales[SCALE_SLOTS][BT * 4];
-    alignas(16) uint8_t b_scales[STAGES][BR * K64 * 4];
+    alignas(16) uint32_t b_scales[STAGES][BR * K64];
     alignas(8) uint64_t full[STAGES];
     alignas(8) uint64_t empty[STAGES];
 };
@@ -124,22 +144,93 @@ static __device__ __forceinline__ void with_live(int live, F&& f) {
     }
 }
 
-// Y = X W^T for weights in planes: the codes of every row, `n_in / 2` bytes, then the scales of
-// tiles of 128 rows. Grid: weight tiles times activation tiles; THREADS; sizeof(Shared).
+// The bytes of weight scales with the code of a NaN, 0x7f, as ggml decodes it: zero. The top bit is
+// not read.
+static __device__ __forceinline__ uint32_t scales_of(uint32_t bytes) {
+    const uint32_t x = bytes & 0x7F7F7F7Fu;
+    const uint32_t nan = ((x + 0x01010101u) >> 7) & 0x01010101u;
+    return x & ~(nan * 0x7Fu);
+}
+
+// Where the 16-byte piece at `byte` of a row of a stage lies: the pieces are swizzled by the row, as
+// the tensor copies put those of the activations, so that a load of a warp meets no bank twice.
+static __device__ __forceinline__ int piece(int row, int byte) {
+    return row * 64 + (((byte >> 4) ^ ((row >> 1) & 3)) << 4);
+}
+
+// Fills the stages: every thread a weight row, thread 0 the copies of the activations.
+static __device__ __forceinline__ void produce(const Params& p, Shared& sh, int batch_tile, int row0, int k_stages) {
+    const auto map = [](const TensorMap& m) { return reinterpret_cast<const CUtensorMap*>(&m); };
+    const int lane = threadIdx.x & 31, row = threadIdx.x;
+    const size_t row_bytes = static_cast<size_t>(p.n_in / BLOCK_VALUES) * BLOCK_BYTES;
+    // A row past the end repeats the last one; its outputs are not written.
+    const uint8_t* const from = p.w + static_cast<size_t>(min(row0 + row, p.n_out - 1)) * row_bytes;
+    constexpr int WORDS = K64 * BLOCK_BYTES / 4;
+    // The next stage's bytes are on their way while this one's are stored.
+    uint32_t held[WORDS], ahead[WORDS];
+    const auto load = [&](int kt, uint32_t (&to)[WORDS]) {
+#pragma unroll
+        for (int i = 0; i < WORDS / 2; i++) {
+            const uint2 v = __ldg(reinterpret_cast<const uint2*>(from + static_cast<size_t>(kt) * (K64 * BLOCK_BYTES)) + i);
+            to[2 * i] = v.x;
+            to[2 * i + 1] = v.y;
+        }
+    };
+    load(0, held);
+#pragma unroll 1
+    for (int kt = 0; kt < k_stages; kt++) {
+        const int stage = kt % STAGES;
+        mbar_wait(&sh.empty[stage], 1u ^ ((kt / STAGES) & 1u));
+        if (threadIdx.x == 0) {
+            // A tile of activation scales covers two stages: fetched on the even one.
+            const bool scales = (kt & 1) == 0;
+            mbar_expect_tx(&sh.full[stage], BT * 64 + (scales ? SCALE_TILE_BYTES : 0));
+            tma_load_2d(sh.a_codes[stage], map(p.a_codes), kt * 64, batch_tile * BT, &sh.full[stage]);
+            if (scales) {
+                const int tile = batch_tile * (p.n_in / 256) + kt / 2;
+                tma_load_2d(sh.a_scales[(kt / 2) % SCALE_SLOTS], map(p.a_scales), 0, tile * 16, &sh.full[stage]);
+            }
+        }
+        if (kt + 1 < k_stages) {
+            load(kt + 1, ahead);
+        }
+#pragma unroll
+        for (int k = 0; k < K64; k++) {
+            const uint32_t* const block = held + k * (BLOCK_BYTES / 4);
+            sh.b_scales[stage][row * K64 + k] = scales_of(block[0]);
+#pragma unroll
+            for (int half = 0; half < 2; half++) {
+                const uint32_t* const q = block + 1 + 4 * half;
+                *reinterpret_cast<uint4*>(sh.b_codes[stage] + piece(row, k * 32 + half * 16)) = make_uint4(q[0], q[1], q[2], q[3]);
+            }
+        }
+        __syncwarp();
+        if (lane == 0) {
+            mbar_arrive(&sh.full[stage]);
+        }
+#pragma unroll
+        for (int i = 0; i < WORDS; i++) {
+            held[i] = ahead[i];
+        }
+    }
+}
+
+// Y = X W^T for `n_out` rows of blocks at `w`. Grid: weight tiles times activation tiles; THREADS;
+// sizeof(Shared).
 static __device__ __forceinline__ void product(const Params& p) {
     extern __shared__ __align__(128) unsigned char ares_fp4_smem[];
     Shared& sh = *reinterpret_cast<Shared*>(ares_fp4_smem);
-    const auto map = [](const TensorMap& m) { return reinterpret_cast<const CUtensorMap*>(&m); };
 
     const int batch_tile = static_cast<int>(blockIdx.x) % p.batch_tiles;
     const int row0 = (static_cast<int>(blockIdx.x) / p.batch_tiles) * BR;
-    const int col0 = batch_tile * BT;
+    const int col0 = batch_tile * BATCH;
     const int k_stages = p.n_in / 128;
 
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int s = 0; s < STAGES; s++) {
-            mbar_init(&sh.full[s], 1);
+            // The producers' warps, and the copies thread 0 asks for.
+            mbar_init(&sh.full[s], PRODUCER_THREADS / 32 + 1);
             mbar_init(&sh.empty[s], CONSUMER_WARPS);
         }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -147,31 +238,12 @@ static __device__ __forceinline__ void product(const Params& p) {
     __syncthreads();
 
     if (threadIdx.x < PRODUCER_THREADS) {
-        asm volatile("setmaxnreg.dec.sync.aligned.u32 40;" ::: "memory");
-        if (threadIdx.x != 0) {
-            return;
-        }
-#pragma unroll 1
-        for (int kt = 0; kt < k_stages; kt++) {
-            const int stage = kt % STAGES;
-            mbar_wait(&sh.empty[stage], 1u ^ ((kt / STAGES) & 1u));
-            constexpr uint32_t ALL = BT * 64 + BR * 64 + SCALE_TILE_BYTES + BR * K64 * 4;
-            // A tile of activation scales covers two stages: fetched on the even one.
-            const bool scales = (kt & 1) == 0;
-            mbar_expect_tx(&sh.full[stage], scales ? ALL : ALL - SCALE_TILE_BYTES);
-            tma_load_2d(sh.a_codes[stage], map(p.a_codes), kt * 64, col0, &sh.full[stage]);
-            tma_load_2d(sh.b_codes[stage], map(p.b_codes), kt * 64, row0, &sh.full[stage]);
-            if (scales) {
-                const int tile = batch_tile * (p.n_in / 256) + kt / 2;
-                tma_load_2d(sh.a_scales[(kt / 2) % SCALE_SLOTS], map(p.a_scales), 0, tile * 16, &sh.full[stage]);
-            }
-            const int scale_row = ((row0 / 128) * (p.n_in / 64) + kt * K64) * 32;
-            tma_load_2d(sh.b_scales[stage], map(p.b_scales), 0, scale_row, &sh.full[stage]);
-        }
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(PRODUCER_REGS) : "memory");
+        produce(p, sh, batch_tile, row0, k_stages);
         return;
     }
 
-    asm volatile("setmaxnreg.inc.sync.aligned.u32 232;" ::: "memory");
+    asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(CONSUMER_REGS) : "memory");
     const int ct = static_cast<int>(threadIdx.x) - PRODUCER_THREADS;
     const int lane = ct & 31, warp = ct >> 5;
     const int warp_t = warp >> 1, warp_r = warp & 1;
@@ -184,11 +256,11 @@ static __device__ __forceinline__ void product(const Params& p) {
     const int b_byte = ((lane >> 3) & 1) * 16;
     const int sfa_row = ((lane & 1) << 3) | (lane >> 2);
     const int sfb_row = lane >> 2;
-    // The 16-byte pieces of a row lie swizzled by the row, as the tensor copies put them.
-    const auto piece = [](int row, int byte) { return row * 64 + (((byte >> 4) ^ ((row >> 1) & 3)) << 4); };
 
-    float acc[MMA_T][MMA_R][4] = {};
-    // `live` of the warp's fragments of 16 activation rows hold rows of the call: the others run no
+    // Both terms of 16 activation rows add up in one place.
+    constexpr int GROUPS = MMA_T / TERMS;
+    float acc[GROUPS][MMA_R][4] = {};
+    // `live` of the warp's groups of 16 activation rows hold rows of the call: the others run no
     // `mma`.
     const auto consume = [&](const auto live) {
 #pragma unroll 1
@@ -200,7 +272,7 @@ static __device__ __forceinline__ void product(const Params& p) {
                 uint32_t af[MMA_T][4], bf[MMA_R][2], as[MMA_T], bs[MMA_R];
 #pragma unroll
                 for (int t = 0; t < MMA_T; t++) {
-                    if (t >= decltype(live)::value) {
+                    if (t >= TERMS * decltype(live)::value) {
                         continue;
                     }
                     const int first = warp_t * WARP_T + t * 16;
@@ -216,16 +288,16 @@ static __device__ __forceinline__ void product(const Params& p) {
                                     smem_addr(sh.b_codes[stage] + piece(first + b_row, k * 32 + b_byte)));
                     }
                     const int row = first + sfb_row;
-                    bs[r] = *reinterpret_cast<const uint32_t*>(sh.b_scales[stage] + (k * 32 + (row & 31)) * 16 + (row >> 5) * 4);
+                    bs[r] = sh.b_scales[stage][row * K64 + k];
                 }
 #pragma unroll
                 for (int t = 0; t < MMA_T; t++) {
-                    if (t >= decltype(live)::value) {
+                    if (t >= TERMS * decltype(live)::value) {
                         continue;
                     }
 #pragma unroll
                     for (int r = 0; r < MMA_R; r++) {
-                        mma_fp4(acc[t][r], af[t], bf[r][0], bf[r][1], as[t], bs[r]);
+                        mma_fp4(acc[t / TERMS][r], af[t], bf[r][0], bf[r][1], as[t], bs[r]);
                     }
                 }
             }
@@ -236,9 +308,9 @@ static __device__ __forceinline__ void product(const Params& p) {
             }
         }
     };
-    const int fragments = (p.n_batch - col0 - warp_t * WARP_T + 15) / 16;
-    if (fragments > 0) {
-        with_live<MMA_T>(fragments, consume);
+    const int groups = (p.n_batch - col0 - warp_t * (WARP_T / TERMS) + 15) / 16;
+    if (groups > 0) {
+        with_live<GROUPS>(groups, consume);
     } else {
         // No row of the call: the barriers alone keep the ring turning.
 #pragma unroll 1
@@ -257,10 +329,10 @@ static __device__ __forceinline__ void product(const Params& p) {
     // A lane holds activation rows lane / 4 and lane / 4 + 8 of each fragment, and weight rows
     // 2 (lane & 3) and the next.
 #pragma unroll
-    for (int t = 0; t < MMA_T; t++) {
+    for (int t = 0; t < GROUPS; t++) {
 #pragma unroll
         for (int h = 0; h < 2; h++) {
-            const int c = col0 + warp_t * WARP_T + t * 16 + (lane >> 2) + 8 * h;
+            const int c = col0 + warp_t * (WARP_T / TERMS) + t * 16 + (lane >> 2) + 8 * h;
             if (c >= p.n_batch) {
                 continue;
             }
@@ -292,33 +364,51 @@ static __device__ __forceinline__ uint32_t to_e4m3(float v, float& value) {
     return c & 0x7F;
 }
 
-// The rows of activations as FP4: for every row a factor, its largest value over REACH; for every
-// 16 values a UE4M3 scale; the codes to the nearest level. One warp a row, eight rows a block.
+// The value of an E2M1 code.
+static __device__ __forceinline__ float level(uint32_t code) {
+    const uint32_t exp = (code >> 1) & 3, man = code & 1;
+    const float magnitude = exp == 0 ? 0.5f * static_cast<float>(man) : __uint_as_float(((exp + 126) << 23) | (man << 22));
+    return (code & 8) != 0 ? -magnitude : magnitude;
+}
+
+// The rows of activations as FP4: for every row a factor, its largest value over REACH; for each
+// term and every 16 values a UE4M3 scale and the codes of the nearest levels. The second term is of
+// what the first leaves. One warp a row, eight rows a block.
 //
 //   x       n_batch rows of n_in f32 values
-//   codes   n_in / 2 bytes a row, value 2 j of 16 in the low half of byte j
-//   scales  tiles of 256 rows by 256 values of K, 16 bytes a row, the rows of the last tile past
-//           the call zero
+//   codes   n_in / 2 bytes a row of terms (term_row), value j of 16 in the low half of byte j and
+//           value j + 8 in the high half
+//   scales  tiles of 256 rows of terms by 256 values of K, 16 bytes a row, the rows of the last
+//           tile past the call zero
 static __device__ __forceinline__ void quantize(const float* __restrict__ x, uint8_t* __restrict__ codes,
                                                 uint8_t* __restrict__ scales, float* __restrict__ row_scale, uint32_t n_in,
                                                 uint32_t n_batch) {
     const uint32_t lane = threadIdx.x & 31;
     const uint32_t row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const uint32_t groups = n_in / 16, k_tiles = n_in / 256;
-    uint8_t* const scale_row = scales + static_cast<size_t>(row / BT) * k_tiles * SCALE_TILE_BYTES + (row % BT) * 16;
+    // The scales of a term and of tile `k` of K.
+    const auto scales_at = [&](uint32_t term, uint32_t k) {
+        const uint32_t at = term_row(row, term);
+        return scales + (static_cast<size_t>(at / BT) * k_tiles + k) * SCALE_TILE_BYTES + (at % BT) * 16;
+    };
     if (row >= n_batch) {
         for (uint32_t k = lane; k < k_tiles; k += 32) {
-            *reinterpret_cast<uint4*>(scale_row + static_cast<size_t>(k) * SCALE_TILE_BYTES) = make_uint4(0, 0, 0, 0);
+#pragma unroll
+            for (uint32_t term = 0; term < TERMS; term++) {
+                *reinterpret_cast<uint4*>(scales_at(term, k)) = make_uint4(0, 0, 0, 0);
+            }
         }
         return;
     }
     const float* const xr = x + static_cast<size_t>(row) * n_in;
+    const auto largest_of = [](const float4 v) {
+        return fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    };
     float largest = 0.0f;
     for (uint32_t b = lane; b < groups; b += 32) {
 #pragma unroll
         for (int i = 0; i < 4; i++) {
-            const float4 v = *reinterpret_cast<const float4*>(xr + 16 * b + 4 * i);
-            largest = fmaxf(largest, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+            largest = fmaxf(largest, largest_of(*reinterpret_cast<const float4*>(xr + 16 * b + 4 * i)));
         }
     }
 #pragma unroll
@@ -336,28 +426,37 @@ static __device__ __forceinline__ void quantize(const float* __restrict__ x, uin
     const float inv_g = inverse(g);
     for (uint32_t b = lane; b < groups; b += 32) {
         float v[16];
-        float m = 0.0f;
 #pragma unroll
         for (int i = 0; i < 4; i++) {
             const float4 t = *reinterpret_cast<const float4*>(xr + 16 * b + 4 * i);
             v[4 * i] = t.x, v[4 * i + 1] = t.y, v[4 * i + 2] = t.z, v[4 * i + 3] = t.w;
-            m = fmaxf(m, fmaxf(fmaxf(fabsf(t.x), fabsf(t.y)), fmaxf(fabsf(t.z), fabsf(t.w))));
         }
-        float s;
-        const uint32_t byte = to_e4m3(m * inv_g * (1.0f / 6.0f), s);
-        const float inv = inverse(s * g);
-        uint32_t w[2] = {0, 0};
 #pragma unroll
-        for (int j = 0; j < 8; j++) {
-            unsigned short c;
-            // The first source is the high half of the byte.
-            asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-                : "=h"(c)
-                : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));
-            w[j >> 2] |= static_cast<uint32_t>(c & 0xff) << (8 * (j & 3));
+        for (uint32_t term = 0; term < TERMS; term++) {
+            float m = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 16; i++) {
+                m = fmaxf(m, fabsf(v[i]));
+            }
+            float s;
+            const uint32_t byte = to_e4m3(m * inv_g * (1.0f / 6.0f), s);
+            const float unit = s * g, inv = inverse(unit);
+            uint32_t w[2] = {0, 0};
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                unsigned short c;
+                // The first source is the high half of the byte.
+                asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
+                    : "=h"(c)
+                    : "f"(v[j] * inv), "f"(v[j + 8] * inv));
+                w[j >> 2] |= static_cast<uint32_t>(c & 0xff) << (8 * (j & 3));
+                v[j] = fmaf(-level(c), unit, v[j]);
+                v[j + 8] = fmaf(-level(c >> 4), unit, v[j + 8]);
+            }
+            const size_t at = static_cast<size_t>(term_row(row, term)) * (n_in / 2) + 8 * b;
+            *reinterpret_cast<uint2*>(codes + at) = make_uint2(w[0], w[1]);
+            scales_at(term, b / 16)[b & 15] = static_cast<uint8_t>(byte);
         }
-        *reinterpret_cast<uint2*>(codes + static_cast<size_t>(row) * (n_in / 2) + 8 * b) = make_uint2(w[0], w[1]);
-        scale_row[static_cast<size_t>(b / 16) * SCALE_TILE_BYTES + (b & 15)] = static_cast<uint8_t>(byte);
     }
 }
 

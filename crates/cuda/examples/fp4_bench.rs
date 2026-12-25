@@ -31,7 +31,8 @@ fn main() -> Result<()> {
         return Ok(());
     };
     let (n_out, n_in) = shape;
-    let bytes = GgmlType::NVFP4.bytes_for(u64::from(n_out) * u64::from(n_in)).expect("whole blocks");
+    let bytes =
+        GgmlType::NVFP4.bytes_for(u64::from(n_out) * u64::from(n_in)).expect("whole blocks");
     let copies = (u64::from(device.info().l2_cache_bytes) * 2).div_ceil(bytes).max(2);
     let w = DeviceBuffer::new(&device, bytes * copies)?;
     let stream = Stream::new(&device, 0)?;
@@ -70,7 +71,10 @@ fn main() -> Result<()> {
             }
         }
         let tops = 2.0 * values as f64 * f64::from(n_out) / f64::from(best[1]) / 1e9;
-        println!("{rows:5} rows: rounding {:.4} ms, product {:.4} ms, {tops:.0} TOPS", best[0], best[1]);
+        println!(
+            "{rows:5} rows: rounding {:.4} ms, product {:.4} ms, {tops:.0} TOPS",
+            best[0], best[1]
+        );
     }
     Ok(())
 }

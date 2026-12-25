@@ -110,8 +110,6 @@ pub(crate) struct CUtensorMap(pub [u64; 16]);
 
 pub(crate) const CU_TENSOR_MAP_SWIZZLE_NONE: c_int = 0;
 pub(crate) const CU_TENSOR_MAP_SWIZZLE_64B: c_int = 2;
-pub(crate) const CU_TENSOR_MAP_L2_PROMOTION_NONE: c_int = 0;
-pub(crate) const CU_TENSOR_MAP_L2_PROMOTION_L2_128B: c_int = 2;
 
 pub(crate) const CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK: c_int = 1;
 pub(crate) const CU_DEVICE_P2P_ATTRIBUTE_ACCESS_SUPPORTED: c_int = 2;

@@ -330,6 +330,8 @@ struct Prefill {
     full_rate: bool,
     /// The paths measured per type ([`Kernels::measure_prefill_path`]).
     choices: paths::Choices,
+    /// The FP4 products, on class 12.0.
+    fp4: Option<Fp4>,
 }
 
 /// One matrix of [`Kernels::matvec_two`]: `y = W x` for the `n_out` rows of the matrix at
@@ -407,6 +409,7 @@ impl Prefill {
             // AMD's matrix cores sum f16 products in f32 at the rate they have.
             full_rate: amd || probe_full_rate(device, &module)?,
             choices: Arc::default(),
+            fp4: Fp4::load(device)?,
         })
     }
 

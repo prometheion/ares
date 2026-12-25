@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use ares_core::GgmlType;
 
 use super::timing::time_best;
-use super::{Kernels, PrefillPath};
+use super::{Fp4, Kernels, PrefillPath};
 use crate::error::{Error, Result};
 use crate::memory::DeviceBuffer;
 use crate::stream::{Event, Stream};
@@ -51,6 +51,17 @@ pub struct PrefillChoice {
     /// milliseconds: infinite for a path the type has no kernel of, 0 where nothing was
     /// measured.
     pub probe_ms: [f32; 3],
+    /// The time of the probe product on the FP4 instruction ([`super::Fp4`]); `None` where the
+    /// device or the type has none, or nothing was measured.
+    pub fp4_ms: Option<f32>,
+}
+
+impl PrefillChoice {
+    /// Whether the FP4 product was measured faster than the path of the tile kernels.
+    pub fn fp4(&self) -> bool {
+        let ms = |path: PrefillPath| self.probe_ms[path.index()];
+        self.fp4_ms.is_some_and(|fp4| fp4 * AS_FAST_WITHIN < ms(self.path))
+    }
 }
 
 /// The choices measured so far on one device.
@@ -73,7 +84,13 @@ impl Kernels {
             return Ok(*choice);
         }
         drop(choices);
-        Ok(PrefillChoice { ty, measured: false, path: self.kept_path(ty)?, probe_ms: [0.0; 3] })
+        Ok(PrefillChoice {
+            ty,
+            measured: false,
+            path: self.kept_path(ty)?,
+            probe_ms: [0.0; 3],
+            fp4_ms: None,
+        })
     }
 
     /// Measures which path of the tile kernels is fastest for weights of `ty` on this
@@ -111,7 +128,7 @@ impl Kernels {
             self.keep(choice)?;
             return Ok(choice);
         }
-        let probe_ms = self.probe_paths(ty)?;
+        let (probe_ms, fp4_ms) = self.probe_paths(ty)?;
         let fastest = probe_ms.iter().copied().fold(f32::INFINITY, f32::min);
         let index = |path: PrefillPath| match path {
             PrefillPath::Int8 => 0,
@@ -122,7 +139,7 @@ impl Kernels {
             .into_iter()
             .find(|p| probe_ms[index(*p)] <= fastest * AS_FAST_WITHIN)
             .unwrap_or(known.path);
-        let choice = PrefillChoice { ty, measured: true, path, probe_ms };
+        let choice = PrefillChoice { ty, measured: true, path, probe_ms, fp4_ms };
         MEASURED.lock().unwrap_or_else(|e| e.into_inner()).push((ordinal, choice));
         self.keep(choice)?;
         Ok(choice)
@@ -138,8 +155,9 @@ impl Kernels {
     }
 
     /// The time of a product of the probe matrix of `ty` with each path,
-    /// `[int8, f16, f16 flushed]`: infinite where the type has no kernel.
-    fn probe_paths(&self, ty: GgmlType) -> Result<[f32; 3]> {
+    /// `[int8, f16, f16 flushed]`: infinite where the type has no kernel; and with the FP4
+    /// product, where there is one.
+    fn probe_paths(&self, ty: GgmlType) -> Result<([f32; 3], Option<f32>)> {
         /// The values of a row of the probe matrix: the width of a model's matrices
         /// (2560 to 6144 for most of them). It sets the bytes of an activation tile and so
         /// how many tiles a group of the grid holds; with rows of 14080 values the groups
@@ -227,10 +245,24 @@ impl Kernels {
             unsafe { stream.fill(act.ptr(), 0x3c, bytes as usize)? };
             acts.push(act);
         }
+        let fp4 = self.prefill.fp4.as_ref().filter(|_| Fp4::reads(ty, n_in));
+        if fp4.is_some() {
+            let bytes = Fp4::activation_bytes(n_in, ROWS);
+            let act = DeviceBuffer::new(device, bytes)?;
+            // SAFETY: the whole buffer of this device.
+            unsafe { stream.fill(act.ptr(), 0x3c, bytes as usize)? };
+            acts.push(act);
+        }
         stream.synchronize()?;
         let (start, end) = (Event::timed(device)?, Event::timed(device)?);
-        let times = time_best(&stream, (&start, &end), paths.len(), 1, ROUNDS, |k| {
+        let times = time_best(&stream, (&start, &end), acts.len(), 1, ROUNDS, |k| {
             for _ in 0..BURST {
+                if let (Some(fp4), true) = (fp4, k == paths.len()) {
+                    let (w, act) = (w.ptr().into(), acts[k].ptr());
+                    // SAFETY: as below, with the rows in the form of the FP4 product.
+                    unsafe { fp4.product(&stream, w, act, y.ptr(), n_in, n_out, ROWS)? };
+                    continue;
+                }
                 // SAFETY: `w` holds a matrix of n_out rows of n_in values of `ty`,
                 // `act` ROWS rows in the form of `path` and `y` room for the products.
                 unsafe {
@@ -250,10 +282,10 @@ impl Kernels {
             Ok(())
         })?;
         let mut best = [f32::INFINITY; 3];
-        for (path, ms) in paths.iter().zip(times) {
+        for (path, ms) in paths.iter().zip(&times) {
             best[path.index()] = ms / BURST as f32;
         }
-        Ok(best)
+        Ok((best, fp4.map(|_| times[paths.len()] / BURST as f32)))
     }
 
     /// The path of a type that was not measured, by the rule kept from the cards the kernels

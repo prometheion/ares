@@ -245,6 +245,27 @@ measured per type on every card at load** (`Kernels::measure_prefill_path`, `src
 Measured choices per card:
 [kernel-measurements.md, "The prefill path per type and card"](../experiments/kernel-measurements.md#the-prefill-path-per-type-and-card-2026-11-22).
 
+### FP4 products of NVFP4 matrices on class 12.0
+
+`fp4.cu` (`fp4.cuh`, `src/kernels/fp4.rs`): Blackwell's tensor cores multiply NVFP4 codes as they
+are, four values of E2M1 a cycle where int8 has two and f16 one, with a UE4M3 scale for every 16
+values on both sides. Machine code of `sm_120` cannot hold the instruction, so the module is built
+for `sm_120a` alone and loaded only on class 12.0. The kernel is Basalt's port of Infernix's
+(THIRD-PARTY-NOTICES); three things are Ares's own:
+
+- **The weights stay the file's blocks.** Basalt keeps codes and scales in planes. Here the warpgroup
+  that waits for the tensor copies takes the blocks apart instead, a thread a weight row, so decode
+  and every other path read the same copy, and a load moves nothing.
+- **A row is two terms of FP4**: the nearest FP4 numbers, and those of what is left. One term is 9.5 %
+  rms from the row, two are 0.9 % (int8 1.1 %). It costs half the rate, which is then that of int8.
+- **The matrix's factor** (below) multiplies the outputs, as in every other product.
+
+It is a path of the product, not a format: `measure_prefill_path` times it beside the tile kernels
+(`PrefillChoice::fp4_ms`), and a dense part takes it for a group of matrices that read one input when
+all of them take it, from 64 rows on (`Kernels::takes_fp4`). Fewer rows, `Precision::Exact`, widths
+that are no multiple of 256 and mixtures keep the f16 tiles. The prepared rows lie where the f16 rows
+would, so it takes no VRAM.
+
 ### What bounds the tile kernels
 
 - **int8** issues 416 instructions per warp and step, 192 of them scaling the integer results; it
