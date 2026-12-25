@@ -838,7 +838,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             })
             .collect();
         let devices = self.placement.n_devices();
-        let upload = (0..devices).map(|d| model.upload_time(d)).collect();
+        let upload = (0..devices).map(|d| feed.store.upload_time(d)).collect();
         Some(ExpertCosts { cpu, upload })
     }
 

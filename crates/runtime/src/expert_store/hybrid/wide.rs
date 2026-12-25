@@ -132,8 +132,9 @@ impl<D: SlotDevice> ExpertStore<D> {
         let device = self.layers[layer].device;
         let others = misses.len() - able.len();
         let model = &hybrid.model;
+        let link = (device, self.layers[layer].expert_bytes());
         let split =
-            model.split_by(|pairs| model.wide_time(types, pairs), device, &candidates, others);
+            model.split_by(|pairs| model.wide_time(types, pairs), link, &candidates, others);
         for (i, cpu) in able.iter().zip(split) {
             on_cpu[*i] = cpu;
         }

@@ -116,7 +116,9 @@ pub struct CostModel {
     /// types of the layer's experts: from the creation of its first job to
     /// the end of its last (`hybrid/wide.rs`).
     wide: Vec<(ExpertTypes, Mean)>,
-    /// Seconds one expert takes on a device's upload stream.
+    /// Seconds a byte of an expert takes on a device's upload stream, by the device's clock
+    /// ([`SlotDevice::uploaded`]). By the byte, because the experts of a model's layers differ
+    /// in size (0.7 to 1.8 MB in the 35B's IQ3_XXS).
     upload: Vec<Mean>,
 }
 
@@ -165,9 +167,11 @@ impl CostModel {
         self.cpu[at].1[size_class(pairs)].add(time.as_secs_f64() / pairs as f64);
     }
 
-    /// One expert took `time` on the upload stream of `device`.
-    pub fn record_upload(&mut self, device: usize, time: Duration) {
-        self.upload[device].add(time.as_secs_f64());
+    /// `bytes` bytes of experts took `time` on the upload stream of `device`.
+    pub fn record_upload(&mut self, device: usize, bytes: u64, time: Duration) {
+        if bytes > 0 {
+            self.upload[device].add(time.as_secs_f64() / bytes as f64);
+        }
     }
 
     /// The expected time of a CPU job of `pairs` pairs; `None` before any
@@ -186,9 +190,9 @@ impl CostModel {
         Some(per_pair * pairs as f64)
     }
 
-    /// The expected time of one upload on `device`; `None` before any was timed.
-    pub fn upload_time(&self, device: usize) -> Option<f64> {
-        self.upload[device].get()
+    /// The expected time of an upload of `bytes` bytes on `device`; `None` before any was timed.
+    pub fn upload_time(&self, device: usize, bytes: u64) -> Option<f64> {
+        self.upload[device].get().map(|each| each * bytes as f64)
     }
 
     /// The pairs of types whose jobs were timed, in the order they were first
@@ -199,7 +203,8 @@ impl CostModel {
 
     /// Divides the experts a layer misses between the CPU (`true`) and the
     /// link (`false`): the split for which the later of the CPU's job and
-    /// the last upload ends soonest. `queued` uploads are ahead on the link.
+    /// the last upload ends soonest. `link` is the device and the bytes of
+    /// one of the experts; `queued` uploads are ahead on the link.
     ///
     /// Uploads go to the experts with the most rows first (an upload costs
     /// the same however many rows use the expert, a CPU job costs per row),
@@ -209,11 +214,11 @@ impl CostModel {
     pub fn split(
         &self,
         types: ExpertTypes,
-        device: usize,
+        link: (usize, u64),
         misses: &[Miss],
         queued: usize,
     ) -> Vec<bool> {
-        self.split_by(|pairs| self.job_time(types, pairs), device, misses, queued)
+        self.split_by(|pairs| self.job_time(types, pairs), link, misses, queued)
     }
 
     /// [`CostModel::split`] with the CPU's time for a number of pairs given
@@ -221,7 +226,7 @@ impl CostModel {
     pub fn split_by(
         &self,
         cpu_time: impl Fn(usize) -> Option<f64>,
-        device: usize,
+        (device, bytes): (usize, u64),
         misses: &[Miss],
         queued: usize,
     ) -> Vec<bool> {
@@ -234,7 +239,7 @@ impl CostModel {
         let pairs = |on_cpu: &[bool]| -> usize {
             misses.iter().zip(on_cpu).filter(|(_, c)| **c).map(|(m, _)| m.pairs as usize).sum()
         };
-        let Some(upload) = self.upload_time(device) else {
+        let Some(upload) = self.upload_time(device, bytes) else {
             // Never timed: one upload tells.
             if let Some(first) = order.first() {
                 on_cpu[*first] = false;
@@ -328,10 +333,10 @@ pub(super) struct Hybrid {
     claimed: HashSet<(usize, u32)>,
     /// Per device: promotions on the upload stream.
     in_flight: Vec<usize>,
-    /// Per device: when its upload stream last finished an expert, and how
-    /// many it has not finished.
-    last_upload: Vec<Instant>,
+    /// Per device: how many experts its upload stream has not finished.
     pub(super) queued_uploads: Vec<usize>,
+    /// Per device: the bytes of an expert, the mean of its layers.
+    expert_bytes: Vec<u64>,
     step_time: Mean,
     step_uploads: Vec<u32>,
     demand_uploads: Vec<Mean>,
@@ -361,6 +366,13 @@ impl<D: SlotDevice> ExpertStore<D> {
                 self.layers.len()
             )));
         }
+        let expert_bytes = (0..self.devices.len())
+            .map(|device| {
+                let layers = self.layers.iter().filter(|g| g.device == device);
+                let (sum, n) = layers.fold((0, 0), |(sum, n), g| (sum + g.expert_bytes(), n + 1));
+                sum / n.max(1)
+            })
+            .collect();
         let mut model = CostModel::new(self.devices.len());
         calibrate(&pool, &shapes, &mut model)?;
         self.hybrid = Some(Hybrid {
@@ -374,8 +386,8 @@ impl<D: SlotDevice> ExpertStore<D> {
             landed: Vec::new(),
             claimed: HashSet::new(),
             in_flight: vec![0; self.devices.len()],
-            last_upload: vec![Instant::now(); self.devices.len()],
             queued_uploads: vec![0; self.devices.len()],
+            expert_bytes,
             step_time: Mean::default(),
             step_uploads: vec![0; self.devices.len()],
             demand_uploads: vec![Mean::default(); self.devices.len()],
@@ -408,6 +420,12 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// The measured costs the split is decided from.
     pub fn cost_model(&self) -> Option<&CostModel> {
         self.hybrid.as_ref().map(|h| &h.model)
+    }
+
+    /// The expected time of the upload of an expert to `device` (of the mean size of its
+    /// layers' experts); `None` before one was timed or without a CPU half.
+    pub fn upload_time(&self, device: usize) -> Option<f64> {
+        self.hybrid.as_ref().and_then(|h| h.upload_time(device))
     }
 
     /// The costs the split is decided from, to add measurements to: for tests
@@ -561,7 +579,8 @@ impl<D: SlotDevice> ExpertStore<D> {
         let mut on_cpu = match hybrid.serve {
             Serve::Measured => {
                 let types = (shape.gate_ty, shape.down_ty);
-                hybrid.model.split(types, device, &misses, hybrid.queued_uploads[device])
+                let link = (device, self.layers[layer].expert_bytes());
+                hybrid.model.split(types, link, &misses, hybrid.queued_uploads[device])
             }
             _ => vec![true; misses.len()],
         };
@@ -853,21 +872,10 @@ impl<D: SlotDevice> ExpertStore<D> {
         Ok(())
     }
 
-    /// An upload has left the upload stream of `device`: its time goes into
-    /// the cost model. `promotion` says what to do with a promotion's swap.
-    pub(super) fn upload_done(
-        &mut self,
-        device: usize,
-        enqueued: Instant,
-        promotion: Option<(usize, Swap)>,
-    ) {
+    /// An upload has left the upload stream of `device`. `promotion` says what
+    /// to do with a promotion's swap.
+    pub(super) fn upload_done(&mut self, device: usize, promotion: Option<(usize, Swap)>) {
         let Some(hybrid) = self.hybrid.as_mut() else { return };
-        let now = Instant::now();
-        // The stream was busy with this expert since the later of its
-        // enqueue and the end of the one before it.
-        let start = enqueued.max(hybrid.last_upload[device]);
-        hybrid.model.record_upload(device, now.duration_since(start));
-        hybrid.last_upload[device] = now;
         hybrid.queued_uploads[device] = hybrid.queued_uploads[device].saturating_sub(1);
         if let Some(landed) = promotion {
             hybrid.in_flight[device] = hybrid.in_flight[device].saturating_sub(1);
@@ -1090,9 +1098,9 @@ impl<D: SlotDevice> ExpertStore<D> {
             {
                 hybrid.step_uploads[g.device] += 1;
             }
-            DeviceOp::Upload { layer, swap, since: Instant::now() }
+            DeviceOp::Upload { layer, swap }
         } else {
-            DeviceOp::Promotion { layer, swap, since: Instant::now() }
+            DeviceOp::Promotion { layer, swap }
         };
         self.device_ops[g.device][0].push_back((mark, op));
         self.upload_queued(g.device);
@@ -1204,13 +1212,17 @@ fn heat_of(order: u32) -> f32 {
 }
 
 impl Hybrid {
+    /// [`ExpertStore::upload_time`].
+    fn upload_time(&self, device: usize) -> Option<f64> {
+        self.model.upload_time(device, self.expert_bytes[device])
+    }
+
     /// The promotions that may be on the link of `device` at once: as many
     /// uploads as the link does in the time of a step beside the uploads a
     /// step waits for, by the measured times of a step and of an upload, and
     /// at least one. One while either was never measured.
     fn promotion_room(&self, device: usize) -> usize {
-        let (Some(upload), Some(step)) = (self.model.upload_time(device), self.step_time.get())
-        else {
+        let (Some(upload), Some(step)) = (self.upload_time(device), self.step_time.get()) else {
             return 1;
         };
         let demand = self.demand_uploads[device].get().unwrap_or(0.0);
@@ -1339,13 +1351,15 @@ mod tests {
 
     /// The types of a layer whose jobs the test models are timed for.
     const FAST: ExpertTypes = (GgmlType::IQ2_S, GgmlType::Q2_0);
+    /// Their device and the bytes of an expert.
+    const LINK: (usize, u64) = (0, 1 << 20);
 
     fn model(cpu_per_pair: f64, upload: f64) -> CostModel {
         let mut model = CostModel::new(1);
         for pairs in [1, 2, 4, 8, 16, 32] {
             model.record_job(FAST, pairs, Duration::from_secs_f64(cpu_per_pair * pairs as f64));
         }
-        model.record_upload(0, Duration::from_secs_f64(upload));
+        model.record_upload(0, LINK.1, Duration::from_secs_f64(upload));
         model
     }
 
@@ -1358,19 +1372,36 @@ mod tests {
         // 100 us per pair on the CPU, 150 us per upload.
         let m = model(100e-6, 150e-6);
         // One expert, one row: the CPU is sooner.
-        assert_eq!(m.split(FAST, 0, &[miss(1, 1.0)], 0), vec![true]);
+        assert_eq!(m.split(FAST, LINK, &[miss(1, 1.0)], 0), vec![true]);
         // One expert that eight rows use: one upload beats 800 us of CPU.
-        assert_eq!(m.split(FAST, 0, &[miss(8, 1.0)], 0), vec![false]);
+        assert_eq!(m.split(FAST, LINK, &[miss(8, 1.0)], 0), vec![false]);
         // Six experts of one row: all on the CPU end at 600 us; with the
         // two hottest uploaded the link ends at 300 and the CPU at 400; a
         // third upload would end at 450.
         let six: Vec<Miss> = (0..6).map(|i| miss(1, i as f32)).collect();
-        assert_eq!(m.split(FAST, 0, &six, 0), vec![true, true, true, true, false, false]);
+        assert_eq!(m.split(FAST, LINK, &six, 0), vec![true, true, true, true, false, false]);
         // With four uploads queued on the link, the CPU takes them all.
-        assert_eq!(m.split(FAST, 0, &six, 4), vec![true; 6]);
+        assert_eq!(m.split(FAST, LINK, &six, 4), vec![true; 6]);
         // The expert with the most rows goes up first.
         let mixed = [miss(1, 9.0), miss(4, 1.0), miss(1, 1.0)];
-        assert_eq!(m.split(FAST, 0, &mixed, 0), vec![true, false, true]);
+        assert_eq!(m.split(FAST, LINK, &mixed, 0), vec![true, false, true]);
+    }
+
+    #[test]
+    fn an_upload_is_priced_by_the_bytes_of_its_experts() {
+        // 150 us for an expert of 1 MiB: one of a layer of half that size takes 75.
+        let mut m = model(100e-6, 150e-6);
+        let near = |t: Option<f64>, want: f64| t.is_some_and(|t| (t - want).abs() < 1e-9);
+        assert!(near(m.upload_time(0, 1 << 20), 150e-6));
+        assert!(near(m.upload_time(0, 1 << 19), 75e-6));
+        assert_eq!(m.split(FAST, (0, 1 << 20), &[miss(1, 1.0)], 0), vec![true]);
+        assert_eq!(m.split(FAST, (0, 1 << 19), &[miss(1, 1.0)], 0), vec![false]);
+        // Uploads of either size teach the same price.
+        m.record_upload(0, 1 << 19, Duration::from_micros(75));
+        assert!(near(m.upload_time(0, 1 << 20), 150e-6));
+        // An upload of nothing teaches nothing.
+        m.record_upload(0, 0, Duration::from_secs(1));
+        assert!(near(m.upload_time(0, 1 << 20), 150e-6));
     }
 
     #[test]
@@ -1378,7 +1409,7 @@ mod tests {
         let m = model(100e-6, 10e-6);
         let mut misses = vec![miss(4, 1.0), miss(4, 1.0)];
         misses[0].cpu_only = true;
-        assert_eq!(m.split(FAST, 0, &misses, 0), vec![true, false]);
+        assert_eq!(m.split(FAST, LINK, &misses, 0), vec![true, false]);
     }
 
     #[test]
@@ -1386,11 +1417,11 @@ mod tests {
         let mut m = CostModel::new(1);
         m.record_job(FAST, 1, Duration::from_micros(100));
         // No upload was timed: one expert goes up.
-        assert_eq!(m.split(FAST, 0, &[miss(1, 1.0), miss(1, 2.0)], 0), vec![true, false]);
+        assert_eq!(m.split(FAST, LINK, &[miss(1, 1.0), miss(1, 2.0)], 0), vec![true, false]);
         // No job of this type was timed: the CPU gets one expert.
-        m.record_upload(0, Duration::from_micros(200));
+        m.record_upload(0, LINK.1, Duration::from_micros(200));
         assert_eq!(
-            m.split((GgmlType::IQ1_M, GgmlType::Q2_0), 0, &[miss(2, 1.0), miss(1, 1.0)], 0),
+            m.split((GgmlType::IQ1_M, GgmlType::Q2_0), LINK, &[miss(2, 1.0), miss(1, 1.0)], 0),
             vec![false, true]
         );
     }
@@ -1405,25 +1436,25 @@ mod tests {
         for types in [slow_gate, slow_down] {
             // Never timed: the CPU gets one expert, which times it.
             assert_eq!(m.job_time(types, 1), None);
-            assert_eq!(m.split(types, 0, &[miss(1, 1.0), miss(1, 2.0)], 0), vec![true, false]);
+            assert_eq!(m.split(types, LINK, &[miss(1, 1.0), miss(1, 2.0)], 0), vec![true, false]);
             for pairs in [1, 2, 4, 8] {
                 m.record_job(types, pairs, Duration::from_secs_f64(5e-3 * pairs as f64));
             }
         }
         // What the first layer's jobs take is what it was.
-        assert_eq!(m.split(FAST, 0, &[miss(1, 1.0)], 0), vec![true]);
+        assert_eq!(m.split(FAST, LINK, &[miss(1, 1.0)], 0), vec![true]);
         let near = |t: Option<f64>, want: f64| t.is_some_and(|t| (t - want).abs() < 1e-9);
         assert!(near(m.job_time(FAST, 1), 100e-6));
         for types in [slow_gate, slow_down] {
             assert!(near(m.job_time(types, 2), 10e-3));
             // An upload of 150 us is sooner than 5 ms of CPU, for one expert and for
             // six, also behind 20 uploads that are queued.
-            assert_eq!(m.split(types, 0, &[miss(1, 1.0)], 0), vec![false]);
-            assert_eq!(m.split(types, 0, &[miss(1, 1.0); 6], 20), vec![false; 6]);
+            assert_eq!(m.split(types, LINK, &[miss(1, 1.0)], 0), vec![false]);
+            assert_eq!(m.split(types, LINK, &[miss(1, 1.0); 6], 20), vec![false; 6]);
         }
         // An expert that cannot be uploaded now is the CPU's whatever it costs.
         let held = Miss { pairs: 1, heat: 1.0, cpu_only: true };
-        assert_eq!(m.split(slow_gate, 0, &[held, miss(1, 1.0)], 0), vec![true, false]);
+        assert_eq!(m.split(slow_gate, LINK, &[held, miss(1, 1.0)], 0), vec![true, false]);
     }
 
     #[test]

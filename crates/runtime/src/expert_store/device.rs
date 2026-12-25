@@ -7,6 +7,7 @@
 //! that the device has got that far.
 
 use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 
 use ares_core::Ledger;
 use ares_cuda::DeviceRegion;
@@ -81,6 +82,12 @@ pub trait SlotDevice {
 
     /// Whether the device has done everything enqueued before `mark`.
     fn passed(&mut self, mark: u64) -> Result<bool, StoreError>;
+
+    /// The device's own time for an upload it has finished since the last call, and the
+    /// upload's bytes (what was uploaded up to the next mark): what the link needs for them,
+    /// without the time the upload waited behind others or the host took to notice its end.
+    /// `None` when it timed none: one upload is timed at a time, not every one.
+    fn uploaded(&mut self) -> Result<Option<(Duration, u64)>, StoreError>;
 
     /// Enqueues the host's claim of `groups` of the record `token` of
     /// `layer`: the CPU computes those experts, and the kernels that wait
@@ -306,6 +313,7 @@ pub struct Slots<B: SlotMemory = Cuda> {
     spare: Vec<B::Event>,
     next_mark: u64,
     passed: [u64; 2],
+    timer: UploadTimer<B>,
     fence: B::Event,
     /// Whether `fence` has been recorded at all.
     removed: bool,
@@ -313,6 +321,68 @@ pub struct Slots<B: SlotMemory = Cuda> {
     /// The layers' tables of experts in RAM, which hold records only where the store has the
     /// device read its misses there (`far.rs`).
     far: Option<FarTables<B>>,
+}
+
+/// Times one upload at a time on the upload stream, by the device's clock.
+///
+/// The host's clock cannot: it sees an upload done when a thread next looks, which in a
+/// prompt's pass is up to a layer's time later. The prices the store learned so were 1.4 to
+/// 4.9 ms, once 39 ms, for uploads of 50 to 90 us (35B on an RTX 4070), and the cost model gave
+/// the CPU what the link would have brought sooner.
+#[derive(Debug)]
+struct UploadTimer<B: Gpu> {
+    start: B::Event,
+    end: B::Event,
+    state: Timing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Timing {
+    Idle,
+    /// The start is recorded, and copies of this many bytes behind it.
+    Open(u64),
+    /// The end is recorded too.
+    Closed(u64),
+}
+
+impl<B: Gpu> UploadTimer<B> {
+    fn new(device: &B::Device) -> Result<Self, StoreError> {
+        let (start, end) = (B::Event::timed(device)?, B::Event::timed(device)?);
+        Ok(Self { start, end, state: Timing::Idle })
+    }
+
+    /// A copy of `bytes` bytes goes on `stream` next.
+    fn before_copy(&mut self, stream: &B::Stream, bytes: u64) -> Result<(), StoreError> {
+        self.state = match self.state {
+            Timing::Idle => {
+                self.start.mark(stream)?;
+                Timing::Open(bytes)
+            }
+            Timing::Open(before) => Timing::Open(before + bytes),
+            closed @ Timing::Closed(_) => closed,
+        };
+        Ok(())
+    }
+
+    /// The copies of an upload are on `stream`, all of them.
+    fn after_upload(&mut self, stream: &B::Stream) -> Result<(), StoreError> {
+        if let Timing::Open(bytes) = self.state {
+            self.end.mark(stream)?;
+            self.state = Timing::Closed(bytes);
+        }
+        Ok(())
+    }
+
+    /// The time and the bytes of the upload that was timed, once the device has done it.
+    fn take(&mut self) -> Result<Option<(Duration, u64)>, StoreError> {
+        let Timing::Closed(bytes) = self.state else { return Ok(None) };
+        if !self.end.is_done()? {
+            return Ok(None);
+        }
+        self.state = Timing::Idle;
+        let ms = f64::from(self.end.elapsed_ms_since(&self.start)?);
+        Ok(Some((Duration::from_secs_f64(ms.max(0.0) / 1e3), bytes)))
+    }
 }
 
 /// The tables of experts in RAM of the layers on a device (`ares_cuda::FarExpert`), and their
@@ -440,6 +510,7 @@ impl<B: SlotMemory> Slots<B> {
             spare: Vec::new(),
             next_mark: 0,
             passed: [0, 0],
+            timer: UploadTimer::new(device)?,
             fence: B::Event::new(device)?,
             removed: false,
             shares: None,
@@ -636,6 +707,7 @@ impl<B: SlotMemory> SlotDevice for Slots<B> {
             self.stream.wait_event(&event)?;
             self.spare.push(event);
         }
+        self.timer.before_copy(&self.stream, len as u64)?;
         // SAFETY: the slot is inside the pool (the store's plan sized it) and
         // the source is the caller's guarantee.
         unsafe { self.stream.copy_from_host(self.slot_ptr(pool, slot, offset), src, len)? };
@@ -772,6 +844,9 @@ impl<B: SlotMemory> SlotDevice for Slots<B> {
     }
 
     fn mark(&mut self, down: bool) -> Result<u64, StoreError> {
+        if !down {
+            self.timer.after_upload(&self.stream)?;
+        }
         let event = self.event()?;
         event.record(if down { &self.down } else { &self.stream })?;
         self.next_mark += 1;
@@ -792,6 +867,10 @@ impl<B: SlotMemory> SlotDevice for Slots<B> {
             }
         }
         Ok(mark <= self.passed[queue])
+    }
+
+    fn uploaded(&mut self) -> Result<Option<(Duration, u64)>, StoreError> {
+        self.timer.take()
     }
 
     fn claim(&mut self, layer: usize, token: u32, groups: &[u32]) -> Result<(), StoreError> {
