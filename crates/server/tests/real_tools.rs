@@ -631,26 +631,33 @@ async fn the_27b_calls_the_same_with_drafts_and_without() {
     // others think first, which the rule leaves free (a required call too,
     // #142: its thinking rows carry only the ban of the end tokens): there the
     // request takes the drafts of the model's MTP block, up to the token that
-    // makes the rule bind.
+    // makes the rule bind. Each of these asks something of its own: the n-gram
+    // drafter keeps the text of the replies before, and where a reply repeats one
+    // of them its drafts are taken for all of it and none of the block's.
     let thinking = |extra: Value| {
         let mut body =
             json!({"chat_template_kwargs": {"enable_thinking": true}, "max_tokens": 1500});
         body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         body
     };
-    for (what, extra) in [
-        ("auto", json!({})),
-        ("required", json!({"tool_choice": "required"})),
-        ("auto, thinking", thinking(json!({}))),
-        ("required, thinking", thinking(json!({"tool_choice": "required"}))),
+    for (what, question, extra) in [
+        ("auto", WEATHER, json!({})),
+        ("required", WEATHER, json!({"tool_choice": "required"})),
+        ("auto, thinking", WEATHER, thinking(json!({}))),
+        (
+            "required, thinking",
+            "Do I need an umbrella in Oslo during the coming five days?",
+            thinking(json!({"tool_choice": "required"})),
+        ),
         (
             "named, thinking",
+            "I fly to Madrid tomorrow and stay for two days. Which clothes should I pack?",
             thinking(
                 json!({"tool_choice": {"type": "function", "function": {"name": "get_weather"}}}),
             ),
         ),
     ] {
-        let body = served.request(WEATHER, extra);
+        let body = served.request(question, extra);
         let before = served.drafts();
         let (reply, timings) = served.ask_timed(&body).await;
         let after = served.drafts();
