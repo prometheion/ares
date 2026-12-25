@@ -568,8 +568,8 @@ drafts ([qwen4-35b.md](../experiments/qwen4-35b.md)).
 taps, selector, convolution, rotary base and sections, window, mask token) and refuses by name a
 variant it does not run: DSpark (a Markov head, yarn rotary, drafts from the anchor), DFlash 1 (no
 selector), LiLiCorr, the DeepSeek-V4 and Mistral Large 4 drafters, gated attention, a vocabulary or
-head of its own, a norm per tap. Everything stateful is the drafter's: the fusion, the ring, the
-pass, the selector, the walk, the list. A model gives four things:
+head of its own, a norm per tap, a scale or a soft cap of the logits. Everything stateful is the
+drafter's: the fusion, the ring, the pass, the selector, the walk, the list. A model gives four things:
 
 | | The 27B (`dense/part/dflash.rs`) | The mixtures (`mixture/part/dflash.rs`) |
 | --- | --- | --- |
@@ -577,6 +577,18 @@ pass, the selector, the walk, the list. A model gives four things:
 | Embedding of a token | its row of the table in page-locked host memory, decoded on the host | its row decoded on the host from the mapped file |
 | Draft head | the draft plan's (the first rows of the output head on the drafter's device, the draft vocabulary when there is one), in its own layout and products | the output head in the file's layout, the drafter's products |
 | Device | the draft plan's: one device, the one that embeds under a tensor split, the last one under a layer split | the part that holds the streams and the head: one device, or the mixer of two devices on every layer; or a device of its own that part drives (below) |
+
+**The selector gets the draft head's logits as they are**, on both pipelines, and adds its own scores to
+them. Whether they are scaled or capped first is for the drafter's file to say
+(`dflash.logit_scale`, `dflash.final_logit_softcapping`), as in llama.cpp and Strata. Muse Glimmer's
+drafter names neither, although the model has both (0.196 and 20), and it drafts better on the plain
+logits ([muse-glimmer-strata.md](../experiments/muse-glimmer-strata.md#writing)). No drafter Ares
+fetches names one. A file with either key is refused by name, and `tools/dflash-gguf.py` refuses a
+config that names one, in `dflash_config` or at the top level.
+`the_dflash_drafter_reads_the_heads_logits_without_the_models_scale_and_cap`
+(`crates/model/tests/muse_glimmer.rs`) holds the best logits of every draft position, the selector's
+scores of the first and the drafts to the CPU reference on a made-up model with both. The logits and the
+scores tell the two apart; the drafts of that model are the same either way.
 
 A mixture with a DFlash drafter does not read prompts layer by layer: the drafter reads the residual
 of a step's rows.

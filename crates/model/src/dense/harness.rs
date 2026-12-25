@@ -5,7 +5,7 @@
 
 use ares_core::Ledger;
 use ares_cuda::{Segment, StepRecord};
-use ares_gpu::{Cuda, ENTRY_CELLS, Gpu, GpuDevice, StateFormat, StepDims};
+use ares_gpu::{Cuda, DevicePtr, ENTRY_CELLS, Gpu, GpuDevice, StateFormat, StepDims};
 use ares_gpu::{Device as _, DeviceBuffer as _, Event as _, Kernels as _, Stream as _};
 use ares_runtime::{ModelError, PinnedRam};
 
@@ -438,6 +438,28 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
         let mut head = vec![0u8; self.part.draft_head_rows() as usize * 4];
         scratch.read(logits, &mut head)?;
         Ok((floats(&residual), floats(&head)))
+    }
+
+    /// A pass of the DFlash drafter for slot 0, whose newest token is `token` at cell `pos0`,
+    /// behind the steps whose rows it has: a whole block. Returns the drafts; what the
+    /// selector chose them from is in [`Drafter::lattice`](crate::dflash::Drafter::lattice).
+    pub fn dflash_draft(&mut self, pos0: u32, token: u32) -> Result<Vec<u32>, ModelError> {
+        let none = || ModelError::Invalid("no DFlash drafter".into());
+        let wanted = self.part.dflash().ok_or_else(none)?.config().drafts() as u32;
+        let seq = crate::dflash::PassSeq {
+            slot: 0,
+            position: pos0,
+            newest: token,
+            record_row: u32::MAX,
+            wanted,
+            place: 0,
+        };
+        let list = B::DeviceBuffer::new(&self.device, u64::from(wanted) * 4)?;
+        self.part.dflash_pass(&self.stream, DevicePtr::NULL, &[seq], list.ptr())?;
+        self.stream.synchronize()?;
+        let mut bytes = vec![0u8; wanted as usize * 4];
+        list.read(0, &mut bytes)?;
+        Ok(bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect())
     }
 
     /// How far the last step said it had got as the harness waited for it (the share of it

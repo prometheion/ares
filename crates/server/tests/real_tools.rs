@@ -22,6 +22,7 @@
 
 use std::path::PathBuf;
 
+use ares_api::{Event, FinishReason, Usage};
 use serde_json::{Value, json};
 
 mod common;
@@ -66,6 +67,12 @@ impl Served {
 
     async fn post(&self, body: &Value) -> (u16, String) {
         self.0.ask(CHAT, body).await
+    }
+
+    /// A chat request with the tools of these tests, as the model served here
+    /// needs it.
+    fn request(&self, question: &str, extra: Value) -> Value {
+        request(self.synthetic(), question, extra)
     }
 
     /// The reply to a request that is to succeed.
@@ -166,7 +173,7 @@ struct Reply {
     hash: String,
 }
 
-fn tools() -> Value {
+fn tools(synthetic: bool) -> Value {
     let mut tools = json!([
         {"type": "function", "function": {
             "name": "get_weather",
@@ -187,7 +194,7 @@ fn tools() -> Value {
             "parameters": {"type": "object", "properties": {}},
         }},
     ]);
-    if gpu::synthetic() {
+    if synthetic {
         // A bound on the free string lets the grammar close the argument; the
         // synthetic model writes one letter again and again. `unit` stays
         // optional, so the call grammar's optional arguments are exercised.
@@ -197,20 +204,22 @@ fn tools() -> Value {
     tools
 }
 
-fn request(question: &str, extra: Value) -> Value {
+fn request(synthetic: bool, question: &str, extra: Value) -> Value {
     let mut body = json!({
         "model": "q",
         "messages": [{"role": "user", "content": question}],
-        "tools": tools(),
+        "tools": tools(synthetic),
         "max_tokens": 400,
         "temperature": 0,
         "chat_template_kwargs": {"enable_thinking": false},
     });
-    if gpu::synthetic() {
+    if synthetic {
         // The synthetic model writes printable letters when the grammar leaves
         // a choice: after the required arguments it would repeat the optional
         // `unit` forever instead of closing the call. A bias on `/` makes the
         // closing tag (`</function>`) win over another `parameter=` (`p`).
+        // The number is that of `/` in the synthetic vocabulary alone: in the
+        // 27B's it is `P`, which that model then writes and nothing else.
         body["logit_bias"] = json!([[47, 1000.0]]);
         body["parallel_tool_calls"] = json!(false);
     }
@@ -271,10 +280,10 @@ async fn a_call_that_is_required_or_named_is_a_valid_call() {
         ),
         ("required, sampled", json!({"tool_choice": "required", "temperature": 0.8, "seed": 3})),
     ] {
-        if gpu::synthetic() && what.contains("thinking") {
+        if served.synthetic() && what.contains("thinking") {
             extra["reasoning_budget_tokens"] = json!(16);
         }
-        let reply = served.ask(&request(WEATHER, extra)).await;
+        let reply = served.ask(&served.request(WEATHER, extra)).await;
         println!("RES {what}: {reply:?}");
         assert_eq!(reply.finish, "tool_calls", "{what}: {reply:?}");
         assert!(!reply.calls.is_empty(), "{what}");
@@ -344,13 +353,13 @@ async fn with_auto_the_model_calls_or_answers_and_a_stream_is_the_same_reply() {
         "Say hello in German.",
         "What time is it, and how is the weather in Rome tomorrow?",
     ] {
-        let body = request(question, json!({}));
+        let body = served.request(question, json!({}));
         let reply = served.ask(&body).await;
         println!("RES auto {question:?}: {reply:?}");
         check(&reply);
         let expected = if !reply.calls.is_empty() {
             "tool_calls"
-        } else if gpu::synthetic() {
+        } else if served.synthetic() {
             "length"
         } else {
             "stop"
@@ -362,7 +371,7 @@ async fn with_auto_the_model_calls_or_answers_and_a_stream_is_the_same_reply() {
         served.agree(&streamed, &reply, "the stream is the whole reply");
     }
     println!("RES auto: {called} of 3 questions were answered with calls");
-    if !gpu::synthetic() {
+    if !served.synthetic() {
         assert!(called >= 1, "the model never called a tool it was offered for the weather");
     }
 }
@@ -370,7 +379,7 @@ async fn with_auto_the_model_calls_or_answers_and_a_stream_is_the_same_reply() {
 #[tokio::test(flavor = "multi_thread")]
 async fn with_none_the_reply_is_text() {
     let Some(served) = Served::any().await else { return };
-    let reply = served.ask(&request(WEATHER, json!({"tool_choice": "none"}))).await;
+    let reply = served.ask(&served.request(WEATHER, json!({"tool_choice": "none"}))).await;
     println!("RES none: {reply:?}");
     assert!(reply.calls.is_empty() && reply.finish != "tool_calls", "{reply:?}");
 }
@@ -378,7 +387,7 @@ async fn with_none_the_reply_is_text() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_history_with_calls_and_results_is_answered() {
     let Some(served) = Served::any().await else { return };
-    let first = served.ask(&request(WEATHER, json!({"tool_choice": "required"}))).await;
+    let first = served.ask(&served.request(WEATHER, json!({"tool_choice": "required"}))).await;
     check(&first);
     let calls: Vec<Value> = first
         .calls
@@ -397,7 +406,7 @@ async fn a_history_with_calls_and_results_is_answered() {
         messages.push(json!({"role": "tool", "tool_call_id": format!("call_{i}"),
                              "content": "Sunny, 21 degrees on all three days."}));
     }
-    let reply = served.ask(&request(WEATHER, json!({"messages": messages}))).await;
+    let reply = served.ask(&served.request(WEATHER, json!({"messages": messages}))).await;
     println!("RES after the results: {reply:?}");
     check(&reply);
     assert!(!reply.content.is_empty() || !reply.calls.is_empty(), "{reply:?}");
@@ -407,7 +416,7 @@ async fn a_history_with_calls_and_results_is_answered() {
 async fn a_call_the_limit_cuts_ends_with_length_and_no_markup() {
     let Some(served) = Served::any().await else { return };
     for limit in [3, 8, 14, 20] {
-        let body = request(WEATHER, json!({"tool_choice": "required", "max_tokens": limit}));
+        let body = served.request(WEATHER, json!({"tool_choice": "required", "max_tokens": limit}));
         let reply = served.ask(&body).await;
         println!("RES cut at {limit}: {reply:?}");
         assert!(!reply.content.contains('<'), "{reply:?}");
@@ -480,7 +489,7 @@ async fn a_call_the_model_opens_inside_its_thinking_is_a_call() {
     let opening = tokenizer.encode(&marker, options);
     assert_eq!(opening.len(), 1, "{marker} is {opening:?}");
     let pinned = |extra: Value, bias: Option<f64>| {
-        let mut body = request(WEATHER, extra);
+        let mut body = served.request(WEATHER, extra);
         body["tools"] = tools_without_text();
         body["parallel_tool_calls"] = json!(false);
         body["chat_template_kwargs"] = json!({"enable_thinking": true});
@@ -565,7 +574,7 @@ async fn a_call_the_model_opens_inside_its_thinking_is_a_call() {
         served.agree(&without, &reply, &same);
     }
     println!("RES in the thinking: {thought} of 4 replies thought before the call");
-    if !gpu::synthetic() {
+    if !served.synthetic() {
         assert!(
             thought > 0,
             "no reply thought before its call: the reasoning before one is not shown"
@@ -593,6 +602,26 @@ async fn a_call_the_model_opens_inside_its_thinking_is_a_call() {
     served.agree(&streamed, &reply, "none: the stream is the whole reply");
 }
 
+/// A test that builds a real model itself (the 27B below) sends it requests
+/// with nothing of what the synthetic model needs, whatever the environment
+/// names: a bias on a token's number means another token there.
+#[tokio::test]
+async fn a_request_to_a_model_a_test_built_carries_nothing_for_the_synthetic_one() {
+    let engine = common::MockEngine::script(vec![common::Step::Send(Event::Done {
+        finish: FinishReason::Stop,
+        usage: Usage::default(),
+    })])
+    .qwen();
+    let served = Served(gpu::Served::over_engine(engine.clone(), PathBuf::new()).await);
+    let mut body = served.request(WEATHER, json!({}));
+    body["model"] = json!("mock");
+    served.ask(&body).await;
+    let submitted = engine.submitted();
+    assert!(submitted[0].sampling.logit_bias.is_empty(), "{:?}", submitted[0].sampling);
+    let city = &body["tools"][0]["function"]["parameters"]["properties"]["city"];
+    assert!(city["pattern"].is_null() && city["maxLength"].is_null(), "{city}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_27b_calls_the_same_with_drafts_and_without() {
     let Some(path) = gpu::large() else { return };
@@ -602,26 +631,33 @@ async fn the_27b_calls_the_same_with_drafts_and_without() {
     // others think first, which the rule leaves free (a required call too,
     // #142: its thinking rows carry only the ban of the end tokens): there the
     // request takes the drafts of the model's MTP block, up to the token that
-    // makes the rule bind.
+    // makes the rule bind. Each of these asks something of its own: the n-gram
+    // drafter keeps the text of the replies before, and where a reply repeats one
+    // of them its drafts are taken for all of it and none of the block's.
     let thinking = |extra: Value| {
         let mut body =
             json!({"chat_template_kwargs": {"enable_thinking": true}, "max_tokens": 1500});
         body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         body
     };
-    for (what, extra) in [
-        ("auto", json!({})),
-        ("required", json!({"tool_choice": "required"})),
-        ("auto, thinking", thinking(json!({}))),
-        ("required, thinking", thinking(json!({"tool_choice": "required"}))),
+    for (what, question, extra) in [
+        ("auto", WEATHER, json!({})),
+        ("required", WEATHER, json!({"tool_choice": "required"})),
+        ("auto, thinking", WEATHER, thinking(json!({}))),
+        (
+            "required, thinking",
+            "Do I need an umbrella in Oslo during the coming five days?",
+            thinking(json!({"tool_choice": "required"})),
+        ),
         (
             "named, thinking",
+            "I fly to Madrid tomorrow and stay for two days. Which clothes should I pack?",
             thinking(
                 json!({"tool_choice": {"type": "function", "function": {"name": "get_weather"}}}),
             ),
         ),
     ] {
-        let body = request(WEATHER, extra);
+        let body = served.request(question, extra);
         let before = served.drafts();
         let (reply, timings) = served.ask_timed(&body).await;
         let after = served.drafts();

@@ -75,6 +75,23 @@ fn a_block_count_past_the_architectural_bound_is_refused() {
     );
 }
 
+/// The pass gives the selector the head's logits as they are, so a drafter whose file names a
+/// scale or a soft cap for them (llama.cpp's keys) is refused, and the refusal says which.
+#[test]
+fn a_drafter_with_a_scale_or_cap_of_its_logits_is_refused_by_name() {
+    let dir = common::TempDir::new("dflash-logits");
+    for (key, what) in [
+        ("dflash.logit_scale", "a scale of the logits"),
+        ("dflash.final_logit_softcapping", "a soft cap of the logits"),
+    ] {
+        let bytes = common::dflash::small(false).f32(key, 0.5).build();
+        let gguf = Gguf::open(dir.file("scaled.gguf", &bytes)).unwrap();
+        let e = Config::from_gguf(&gguf).unwrap_err();
+        assert!(matches!(e, Error::Variant { .. }), "{e}");
+        assert!(e.to_string().contains(&format!("{what} ({key})")), "{e}");
+    }
+}
+
 #[test]
 fn the_drafter_files_load_and_other_variants_are_refused_by_name() {
     if let Some(path) = file("ARES_TEST_DFLASH_27B") {

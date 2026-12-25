@@ -50,6 +50,7 @@ the release's notes.
 - The DFlash drafter's pass takes a fifth to a half less time on CUDA, 3 to 30 % less on Vulkan (#506)
 - A mixture's prompt no longer reads experts from the SSD on a guess: an agent's turn on the 35B at Q8 reads 15 % less from it (#539)
 - On Vulkan a mixture's reply beside idle conversations that fill VRAM is 5 to 8 % faster: their pages change places with its own (#0)
+- Muse Glimmer writes faster with its DFlash2 drafter, 6 to 53 % by text with UD-Q4_K_XL on a tensor split over two cards: the model's logit scale and soft cap no longer change what drafts are picked by (#549)
 
 ### Bug fixes
 
@@ -97,3 +98,4 @@ the release's notes.
 - CI builds every kernel and shader on a machine that is not the author's (#3)
 - A test resumes Muse Glimmer from the prompt cache past its attention window (#505)
 - Tests no longer depend on the build folder, on each other or on where a reply ends (#503)
+- The tests that take the 27B ask it without what is meant for the made-up model, and pass again (#550)
