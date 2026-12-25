@@ -2122,7 +2122,20 @@ mod device {
         let found = run(&device, serve, ram_slots, steps);
         eprintln!("  {serve:?}, {ram_slots} RAM slots per layer: {found:?}");
         assert!(found.cpu_experts > 100, "the run was to compute experts on the CPU: {found:?}");
-        assert!(found.promotions > 20, "and to promote some between the steps: {found:?}");
+        match serve {
+            // With every miss on the CPU, only promotions bring an expert to the device.
+            Serve::Cpu => {
+                assert!(found.promotions > 20, "and to promote some between steps: {found:?}");
+            }
+            // The store's own choice uploads what the link serves sooner, and the more it does
+            // the fewer are left to promote: 3 to 75 in 24 runs, by the price of an upload at
+            // that moment (more than 20 were asked for here until 2026-12-25, which failed in 8
+            // of 12 runs on a loaded machine). What this case covers is both ways taken.
+            _ => assert!(
+                found.promotions > 0 && found.uploads > found.promotions + 50,
+                "and to upload some for the steps that miss them: {found:?}"
+            ),
+        }
         // An expert left out, added twice or computed from other bytes is
         // some hundredths of a row at the least. The CPU's rounding against
         // the device's is the order of float additions, seven digits down,
