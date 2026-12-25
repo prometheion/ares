@@ -348,7 +348,7 @@ every other request waiting for seconds.
   for prompts, for about `piece_ms` (650 ms) beside generation, without a bound while nothing
   generates.
   - *Who goes first in such a turn.* Another prompt goes first only when it is the planner's first
-    (by priority, then a starved one, then the fewest rows left) and a piece of the own rows reads it
+    (by priority, then the fewest rows left less those that went ahead of it) and a piece of the own rows reads it
     whole (a short request is answered between the pass's pieces), or when its priority is better
     (it is then read in pieces). Every other prompt waits for the paused pass and is then read in a
     pass of its own (`Conductor::step`, `first_prompt`). The paused prompt counts with the rows of
@@ -362,8 +362,8 @@ every other request waiting for seconds.
     `a_long_prompt_beside_a_paused_pass_waits_for_it_and_is_read_in_a_pass_of_its_own`,
     `a_long_prompt_beside_generation_and_a_paused_pass_waits_for_that_pass`).
   - The same holds with no pass paused: when the planner's first prompt is one a piece reads whole,
-    the prompt step leaves the longer ones out, and they wait (counting their waits, so a starved one
-    comes first) for a pass. Several prompts that wait while nothing generates are read one at a
+    the prompt step leaves the longer ones out, and they wait
+    for a pass. Several prompts that wait while nothing generates are read one at a
     time: the first alone, as wide as a prompt read alone, pausing only when a request arrives; the
     next in a pass beside the first's generation. A pass holds the rows of one sequence; on the
     expert rig (`tests/prompt_reads.rs`) two prompts in turn bring at most twice what one pass of

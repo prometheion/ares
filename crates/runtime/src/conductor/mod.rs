@@ -413,6 +413,9 @@ struct Active {
     max_tokens: Option<u32>,
     completion: u32,
     waited_steps: u32,
+    /// The rows of other prompts read since this one took its slot or last had rows
+    /// ([`Request::passed_rows`]).
+    passed_rows: u32,
     /// Who goes first: a lower number before a higher one.
     priority: i32,
     /// Whether the request was counted as one that had to wait.
@@ -1700,6 +1703,22 @@ impl Conductor {
         }
     }
 
+    /// The prompts without rows in the step let its prompt rows go ahead of them.
+    fn count_passed(&mut self) {
+        let prompts = self.parts.iter().filter(|p| matches!(p.kind, PartKind::Prefill { .. }));
+        let rows: u32 = prompts.map(|p| p.rows).sum();
+        if rows == 0 {
+            return;
+        }
+        for (slot, a) in self.slots.iter_mut().enumerate() {
+            if let Some(a) = a.as_mut().filter(|a| !a.generating())
+                && !self.parts.iter().any(|p| p.slot as usize == slot)
+            {
+                a.passed_rows = a.passed_rows.saturating_add(rows);
+            }
+        }
+    }
+
     /// The cells of the step's parts in the pages `outcome` granted: a part that gave way or
     /// ended goes, one whose drafts did not fit keeps its first row, and a sequence that writes
     /// into a page others read writes into a copy.
@@ -1715,6 +1734,7 @@ impl Conductor {
                 continue;
             };
             a.waited_steps = 0;
+            a.passed_rows = 0;
             if outcome.cut.contains(&part.seq) {
                 self.stats.counters.draft_rows_cut += u64::from(part.rows - 1);
                 part.rows = 1;
@@ -1804,7 +1824,6 @@ impl Conductor {
                 Turn::Piece { rows } => rows,
                 Turn::Round => 0,
             },
-            starvation_steps: self.config.starvation_steps,
         };
         // A piece of prompt while nobody generates (another prompt waits): the
         // planner gives the prompts no more than the piece.
@@ -1830,7 +1849,6 @@ impl Conductor {
             max_rows: wide_rows,
             prefill_rows_with_windows: wide_rows,
             shared_rows: wide_rows,
-            ..limits
         };
         let pass = matches!(turn, Turn::Piece { .. })
             && !paused
@@ -1877,17 +1895,11 @@ impl Conductor {
             // No pass this step (another is paused, or the prompt the planner reads first
             // is one a piece reads whole): a longer prompt waits for a pass of its own
             // instead of going in pieces, each of which brings about as many experts as
-            // its pass would for all its rows. It counts the step as waited, so that one
-            // that starves comes first.
+            // its pass would for all its rows.
             let long = |r: &Request| {
                 matches!(r.want, Want::Prefill { tokens } if tokens > piece)
                     && Some(r.seq) != first_long
             };
-            for r in self.requests.iter().filter(|r| long(r)) {
-                if let Some(a) = self.slots[r.seq.0 as usize].as_mut() {
-                    a.waited_steps = a.waited_steps.saturating_add(1);
-                }
-            }
             self.requests.retain(|r| !long(r));
         }
         (limits, pass)
@@ -1990,6 +2002,7 @@ impl Conductor {
         }
         self.seat(&outcome);
         self.grow_parts(&outcome);
+        self.count_passed();
         if self.parts.is_empty() {
             // Nothing else could run: the paused step goes on.
             if self.paused.is_some() {
@@ -2091,9 +2104,9 @@ impl Conductor {
 
     /// The prompt the planner reads first of those that have rows to read (the
     /// paused step's among them, with all it has left: the step's rows, which
-    /// its cells already count, and those after it): by priority, then one that
-    /// has starved, then the fewest rows left. Returned as the planner's
-    /// request, with the rows it has to read.
+    /// its cells already count, and those after it): by priority, then the fewest
+    /// rows left less those of others that went ahead of it ([`plan`]). Returned as
+    /// the planner's request, with the rows it has to read.
     fn first_prompt(&self) -> Option<FirstPrompt> {
         let paused = self.paused;
         let prompts: Vec<Request> = (self.slots.iter().enumerate())
@@ -2112,6 +2125,7 @@ impl Conductor {
                     seq: SeqId(slot as u32),
                     want: Want::Prefill { tokens: rows },
                     waited_steps: a.waited_steps,
+                    passed_rows: a.passed_rows,
                     priority: a.priority,
                 })
             })
@@ -2120,7 +2134,6 @@ impl Conductor {
             max_rows: u32::MAX,
             shared_rows: u32::MAX,
             prefill_rows_with_windows: u32::MAX,
-            starvation_steps: self.config.starvation_steps,
         };
         let first = plan(&prompts, &limits).parts.first()?.seq;
         let request = prompts.iter().find(|r| r.seq == first)?;

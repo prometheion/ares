@@ -115,8 +115,6 @@ pub struct RuntimeConfig {
     /// alone takes the widest step whatever it costs; a request that comes
     /// then waits for that step, and then for pieces of at most this long.
     pub piece_ms: f64,
-    /// Steps a prompt may wait before it goes ahead of shorter ones.
-    pub starvation_steps: u32,
     /// How long the conductor spins for the devices to finish a step before
     /// it parks. A step takes milliseconds, and a conductor that parks is
     /// woken through the kernel, which takes 20 to 50 microseconds to get it
@@ -175,7 +173,6 @@ impl Default for RuntimeConfig {
             max_request_context: None,
             priority_gap: 10,
             piece_ms: PIECE_MS,
-            starvation_steps: 8,
             conductor_spin: Duration::from_millis(100),
             stats_window: crate::timing::DEFAULT_WINDOW,
             watchdog: Some(Duration::from_secs(600)),
