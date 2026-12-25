@@ -159,7 +159,7 @@ shared, one or two runs):
 characters. From there main's run repeats one list item to the end, which any drafter guesses (121 of 146
 drafts right); the other run writes new prose (103 of 222). The prose at 8K is the only one of the four
 with the same text in both runs: +21 %. On the 4070 alone the same file later gave +41 and +31 % with the
-same texts ([below](#built-the-raw-logits)). An A B B A of this file on both cards was not run.
+same texts, and an A B B A on both cards +21 to +45 % ([below](#built-the-raw-logits)).
 
 The price of a step by its rows, as the load measures it, ms (tensor split):
 
@@ -202,6 +202,19 @@ the texts part there from load to load.
 | CUDA, both cards by layers, Q4_K_XL | 45.6, 85.1 | 77.6, 84.1 | 46.3, 73.1 | 67.6, 87.6 |
 | CUDA, the 4070 alone, UD-IQ2_XXS, context 4K | 70.1, 99.0 | 47.4, 62.2 | | |
 
+**The i-quant file on both cards**, UD-IQ2_XXS, tensor split, `--shares 0.58,0.42`, A B B A (shared, load
+19 to 22), tok/s:
+
+| Text | Before | After | Mean |
+| --- | --- | --- | ---: |
+| code at 1K | 73.6, 72.0 | 85.7, 90.3 | +21 % |
+| prose at 1K | 62.7, 48.4 | 79.6, 76.9 | +41 % |
+| code at 8K | 62.2, 54.7 | 86.9, 82.4 | +45 % |
+| prose at 8K | 98.8, 89.0 | 115.4, 116.7 | +24 % |
+
+All four runs wrote the same tokens in three of the texts. The code at 1K parted in the first run of the new
+build, whose load had put 63 more matrices of the 4070 in the file's layout than the other three.
+
 On Vulkan and on the one card both builds wrote the same tokens in every text. On the one card the drafter
 was the Q2 copy that Ares writes itself: the Q4_K_M file does not fit beside the model there.
 
@@ -219,12 +232,10 @@ knew their replies in the second.
 load in all six texts. In one text asked with `logprobs`, drafted and undrafted, all 192 were the same to
 the bit, in either build.
 
-**Between loads the texts part**, before the change as after it, and not only at near ties. At token 61 of
-the prose at 8K, undrafted, one load of the new build prefers "4" over "0" by 0.65 nats and another "0"
-over "4" by 0.53: a swing of 1.2 nats. The shares measured were 0.577 and 0.581, and the second load had
-one matrix of the 4070 in the file's layout, the first none. Main's load with 0.581 and the same layouts as
-the second prefers "0" by 0.26. So it comes with the load, not with the drafts or this change; which of the
-two differences does it, and why by so much, was not looked into.
+**Between loads the texts part**, before the change as after it. At token 61 of the prose at 8K, undrafted,
+one load prefers "4" over "0" by 0.65 nats and another "0" over "4" by 0.53. That is rounding, most of it
+that of K and V in q8, at a place where the model itself magnifies any difference:
+[below](#why-two-loads-part).
 
 The probability a draft is weighed by is its share of the selector's softmax, now without the scale too;
 the server corrects it by what it accepts, as before.
@@ -232,6 +243,140 @@ the server corrects it by what it accepts, as before.
 VRAM is unchanged, and so are load times: both cards 19 to 27 s in both builds, but for two loads of the
 new build beside builds, 35.5 s on CUDA and 36.5 s on Vulkan. Main's load on the one card took 153 s,
 because it was the first there and wrote the smaller copies of the drafter.
+
+## Why two loads part
+
+Measured on 2026-12-25 on d936a8f0: UD-Q4_K_XL, both cards, tensor split, greedy tokens forced, so that every
+case reads the same rows. A load measures its shares (0.577 to 0.583 here) and the layout of each weight
+matrix, so two loads round differently. The question was whether one of the paths computes something wrong.
+
+**None does. It is rounding, and most of it is K and V in q8.** Over the prompts the default loses
+a sixth of what llama.cpp's CPU build loses on the same file.
+
+**How it was measured.** Each case is one load with its shares, layouts and formats named (a scratch copy named the
+layout of the output head alone). The texts: code and prose at 8K, read in steps of 256 rows with every row's
+logits, then the 192 tokens of the reply the page's first load wrote, one row a step. The reference is the
+exact path: f16 products with f32 sums, f32 between the cards, K and V in f16. KL is over the reference's 20
+best tokens and the rest. The *swing* is how far the distance between two tokens' logits moves, over the tokens
+the reference gives more than 1 %.
+
+**The reference is right.** Over all 1024 rows of the code at 1K its mean KL against the CPU reference (f64 sums)
+is 4.6e-6, the largest swing 0.22. That run ends before the window of 2048 cells does, so the first 6 blocks were
+also compared over 3584 rows of the prose, one row a step from row 1024 on. The residual of the exact path is 0.3e-3
+to 0.8e-3 of its length from the CPU reference's (medians after each block) before row 2048, and the same after it.
+With q8 the device is 1.5e-3 to 4.1e-3 away, and the CPU reference with K and V put through the q8 of `ares-quant`
+1.5e-3 to 4.1e-3, again on both sides. So the window and its ring are read right, in both formats. llama.cpp's
+distance does not grow with the position either.
+
+**But it is not exact at every row.** All blocks were compared with the CPU reference over the first 1616 rows of
+the prose at 8K:
+
+| Against the CPU reference | mean KL, rows 0 to 1456 | rows 1457 to 1615 | swing at row 1457 | at row 1604 |
+| --- | ---: | ---: | ---: | ---: |
+| exact, shares 0.580 (the reference of the tables here) | 2.7e-6 | 9.9e-4 | 1.42 | 1.55 |
+| exact, shares 0.577 | 2.8e-6 | 1.1e-3 | 1.55 | 1.54 |
+| exact, split by layers | 2.7e-6 | 3.9e-4 | 1.03 | 0.14 |
+| fast products, K and V in f16 | 3.5e-6 | 3.9e-4 | 1.04 | 0.18 |
+| the default, shares 0.580 | 1.1e-4 | 1.0e-3 | 1.46 | 0.06 |
+| the default, shares 0.577 | 1.1e-4 | 8.6e-4 | 1.20 | 0.14 |
+| llama.cpp, K and V in f16 | 1.3e-3 | 2.0e-3 | 1.31 | 1.62 |
+
+Row 1457 magnifies like token 61, and the rows after it read its K and V. Read one row a step from row 1424 on, two
+loads with exact products and shares of 0.580 and 0.577 have residuals 0.3e-3 of their length apart after 12
+blocks, 0.8e-3 after 16, 51e-3 after 20, 340e-3 after 24 and more than their length after 28. The case with shares
+of 0.50 then gives the CPU reference's five best tokens at row 1457 to 0.06 nats, and all three give its row 1604
+to 0.1 nats. So no path keeps to one side: which one is near the CPU at such a row changes with the shares and the
+step's width. For the table below that means that differences under about 4e-5 say nothing, and that a row over
+1 nat can be the reference's own: row 1604 counts against every default case, though each of them is 0.1 to
+0.5 nats from the CPU there.
+
+| Against the exact path, 8K | mean KL, prompt (16384 rows) | mean KL, reply (384 rows) | swing, 99 % of the prompt's rows below | rows of all 16768 that swing over 1 nat |
+| --- | ---: | ---: | ---: | ---: |
+| exact, other shares (0.577) | 1.1e-5 | 1.4e-5 | 0.07 | 0 |
+| exact, shares 0.50 | 5.9e-6 | 1.5e-5 | 0.05 | 0 |
+| exact, split by layers | 3.8e-5 | 2.0e-5 | 0.12 | 2 |
+| fast products, K and V in f16 | 4.6e-5 | 4.7e-5 | 0.14 | 2 |
+| the same, V in q8 | 7.8e-5 | 1.8e-4 | 0.18 | 4 |
+| the same, K in q8 | 2.1e-4 | 2.8e-4 | 0.28 | 8 |
+| exact products, K and V in q8 | 2.3e-4 | 2.4e-4 | 0.31 | 11 |
+| **the default formats**, shares 0.580 | 1.9e-4 | 2.6e-4 | 0.28 | 3 |
+| shares 0.577 | 1.8e-4 | 5.5e-4 | 0.29 | 4 |
+| shares 0.581 | 1.9e-4 | 2.6e-4 | 0.28 | 4 |
+| shares 0.50 | 2.3e-4 | 4.8e-4 | 0.30 | 12 |
+| shares 0.64 | 2.3e-4 | 3.1e-4 | 0.29 | 6 |
+| split by layers | 2.0e-4 | 3.5e-4 | 0.27 | 4 |
+| shares 0.580, the head in the file's layout | 1.9e-4 | 2.6e-4 | 0.28 | 3 |
+| shares 0.580, every matrix in the file's layout | 1.9e-4 | 6.0e-4 | 0.28 | 4 |
+| llama.cpp 50283ac, CPU, K and V in f16 | 1.2e-3 | 2.1e-3 | 0.56 | 11 |
+
+Every default case has its matrices in the device layout unless it says otherwise. The largest single swing on a
+prompt's row is 1.6 to 2.1 nats by default, 1.7 with exact products split by layers, 5.7 with K alone in q8 and
+4.3 in llama.cpp. The swing of the median row is 0.04 nats by default and 0.13 in llama.cpp. Of the 16384 picks of
+the prompt, 80 to 88 differ from the exact path's with the shares of the three loads, at most 4 of them by more
+than 0.25 nats; in llama.cpp 306 and 16.
+
+- **The one matrix in the other layout was the 4070's part of the output head** (419 MiB). It does nothing: with
+  the head in either layout the reply's logits are the same to a mean KL of 1.6e-6, and token 61 the same to
+  0.01 nats.
+- **The shares do it, but not by an error of theirs.** With exact products and f16 K and V, 0.577 and 0.580
+  agree at token 61 to 0.04 nats. With q8 the two loads differ as much from each other (2.1e-4) as each does
+  from the reference: their q8 errors have the same size and little in common.
+- **Nor is it an error that grows with the share.** At 0.50 and 0.64, far from what a load measures, q8 loses about
+  as much, and as much split by layers, where nothing is summed between the cards.
+- **How that comes about.** The residuals of the two loads are the same bits after 2 blocks. They differ by 9e-8 of
+  their length after 3 blocks, by 2e-3 after 8 and by 4e-3 to 5e-3 after 16, which is q8's own error at that
+  depth. A value of K that falls to the next code changes by a whole step, and that moves values of the later
+  blocks to other codes.
+- **q8 is computed right.** Over the first 12 blocks the CPU reference with its K and V put through the q8 of
+  `ares-quant` moves the residual by 1.4e-3 to 4.7e-3, the device with q8 by 1.5e-3 to 4.9e-3. After the first
+  block the two are 0.7e-3 apart: they mostly round the same way.
+- **Every matrix in the file's layout** doubles the error of a decode step's residual (2.3e-2 after the last block
+  against 1.1e-2), because steps of up to 8 rows read 8-bit activations there. The prompts' logits are the
+  same bits in both layouts for this file.
+
+**With depth** the residual's error grows slowly and in no single block (medians of 54 rows, 48 of them at 1K,
+one row a step, in thousandths of its length):
+
+| After so many blocks | 1 | 4 | 12 | 24 | 36 | 52 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fast products, K and V in f16 | 0.35 | 0.38 | 0.49 | 0.70 | 1.03 | 1.23 |
+| the default | 1.66 | 3.22 | 5.24 | 6.78 | 9.57 | 11.32 |
+| every matrix in the file's layout | 4.17 | 8.56 | 10.70 | 13.79 | 18.81 | 23.12 |
+
+**Token 61 is one of the rare rows that magnify.** The model picks a digit out of six that it gives 0.29, 0.19,
+0.17, 0.10, 0.08 and 0.05. The error of its row, in the same unit:
+
+| After so many blocks | 8 | 16 | 24 | 36 | 48 | 52 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| exact, shares 0.577 | 0.20 | 0.40 | 1.5 | 12 | 8.8 | 7.2 |
+| fast products, K and V in f16 | 0.47 | 0.57 | 6.4 | 39 | 37 | 17 |
+| the default, shares 0.580 | 3.8 | 6.7 | 36 | 248 | 382 | 183 |
+| the default, shares 0.577 | 3.3 | 8.8 | 21 | 87 | 90 | 89 |
+
+In every path the row's error grows 10 to 65 times between 16 and 48 blocks; by default a common row's doubles
+there. So the model does it, and it does it to the smallest rounding too. The exact path prefers "0" by 0.40 nats,
+llama.cpp by 0.37, f16 K and V by 0.40, the default with 0.580 by 0.57, with 0.581 by 0.51, with 0.64 by 0.61 and split by
+layers by 0.38; the default with 0.577 prefers "4" by 0.92 and with 0.50 by 0.80. The logit scale is not the cause: it divides an error by five, and the soft cap
+shrinks it further. But the logits are large before it (a row's best is 170 in the median), so an error of 1 %
+in the last residual is still some hundredths of a nat behind both.
+
+**The 27B** (Qwen3.8-27B UD-Q4_K_S, the same texts in its own tokens, shares 0.625 and 0.375) rounds a sixth as much
+with q8, because one block in four attends and the others keep no K and V:
+
+| Against its exact path, 8K | mean KL, prompt | mean KL, reply | rows over 1 nat |
+| --- | ---: | ---: | ---: |
+| fast products, K and V in f16 | 1.3e-5 | 1.3e-5 | 0 |
+| the default formats, every matrix that can in the device layout | 3.0e-5 | 3.5e-5 | 0 |
+| shares 0.620 | 3.2e-5 | 3.9e-5 | 0 |
+| the head in the file's layout | 6.4e-5 | 6.2e-5 | 0 |
+| layouts as a load measures them | 4.2e-5 | 5.0e-5 | 1 |
+| every matrix in the file's layout | 3.2e-4 | 3.7e-4 | 3 |
+
+**For a comparison of texts** name the shares: two loads with the same shares and layouts gave the same bits. The
+layouts can still differ by a load's timing ([`merge-bits.md`](merge-bits.md), "From one load to the next").
+
+Kind of run: shared, load 2 to 20, which moves no number here. Tools and raw logits: `/var/tmp/ares-loadnats` (not
+in the repository).
 
 ## Four chats at once
 
@@ -289,6 +434,6 @@ Ordered by gain over size and risk. Expected numbers are estimates from the tabl
 ## Not measured
 
 - Anything on class 12.0 and any IQ3_XXS file, so also what item 1 gives the tester.
-- Item 1 on an i-quant file over both cards in alternating runs.
-- Why one token's logits move by 1.2 nats between two loads of one file.
 - The KL of an int8 panel and of NVFP4 prompts.
+- All blocks of Glimmer's exact path against the CPU reference past 1616 tokens, the 27B's at all, and the
+  rounding on Vulkan.
