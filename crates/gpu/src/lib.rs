@@ -166,6 +166,12 @@ pub enum Error {
 }
 
 impl Error {
+    /// The error of a launch that only some backends have, asked of one that says it does not.
+    pub(crate) fn not_here(what: &'static str) -> Self {
+        let detail = "this backend has no such kernel".into();
+        ares_vulkan::Error::Invalid { what, detail }.into()
+    }
+
     /// Whether the device refused an allocation for lack of memory.
     pub fn is_out_of_memory(&self) -> bool {
         match self {

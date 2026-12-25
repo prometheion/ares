@@ -8,7 +8,8 @@
 //! (`read_down`, `read_up`, where [`MixerKernels::reads_fused`] says the device runs them; `read`
 //! runs both, in one launch where the backend has one and [`MixerKernels::measure_read`] found
 //! it faster), or the chain of separate kernels (`stream_norm`, the products, `squash`,
-//! `mix_quant`). Both
+//! `mix_quant`), whose first and third a backend can have as one launch each with the forms the
+//! products read (`wide_read`, `wide_squash`, where [`MixerKernels::reads_wide`] says so). Both
 //! backends have the pointwise kernels with CUDA's arguments; the exchange needs a route into
 //! the peer's memory that a kernel writes and polls, which Vulkan does not have, so it refuses
 //! by name there.
@@ -16,7 +17,7 @@
 use ares_core::GgmlType;
 
 use crate::{
-    Arrival, Departure, Departures, DevicePtr, Gpu, MixerMatrix, MixerReadShape, ReadChoice,
+    Arrival, Departure, Departures, DevicePtr, Error, Gpu, MixerMatrix, MixerReadShape, ReadChoice,
     ReadWrite, Result,
 };
 
@@ -72,6 +73,44 @@ pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n: u32,
         eps: f32,
     ) -> Result<()>;
+    /// Whether [`MixerKernels::wide_read`] and [`MixerKernels::wide_squash`] run mixers of these
+    /// sizes (`ares_cuda::Q4Kernels::reads_wide`). By default there are none, and the rows of a
+    /// prompt take the pointwise kernels.
+    fn reads_wide(hc: u32, n: u32, rank: u32) -> bool {
+        let _ = (hc, n, rank);
+        false
+    }
+    /// The write, the norm, the f16 form of the normed streams and the product of `inject` of
+    /// a read of any number of rows (`ares_cuda::Q4Kernels::wide_read`).
+    unsafe fn wide_read(
+        &self,
+        stream: &B::Stream,
+        r: DevicePtr,
+        write: Option<(DevicePtr, DevicePtr)>,
+        norm: (DevicePtr, DevicePtr, DevicePtr),
+        inject: Option<(MixerMatrix, DevicePtr)>,
+        rows: u32,
+        sizes: (u32, u32),
+        eps: f32,
+    ) -> Result<()> {
+        let _ = (stream, r, write, norm, inject, rows, sizes, eps);
+        Err(Error::not_here("wide read"))
+    }
+    /// The low-rank values of such a read from the parts of the product of `down`
+    /// (`ares_cuda::Q4Kernels::wide_squash`).
+    unsafe fn wide_squash(
+        &self,
+        stream: &B::Stream,
+        parts: (DevicePtr, u32),
+        lo: DevicePtr,
+        lo16: DevicePtr,
+        rows: u32,
+        rank: u32,
+        hc: u32,
+    ) -> Result<()> {
+        let _ = (stream, parts, lo, lo16, rows, rank, hc);
+        Err(Error::not_here("wide squash"))
+    }
     unsafe fn squash(
         &self,
         stream: &B::Stream,

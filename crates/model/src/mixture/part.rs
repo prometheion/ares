@@ -2820,6 +2820,12 @@ impl<B: MixtureGpu> Part<B> {
             lo_in: self.at(s.lo),
             gate: self.at(s.gate),
         };
+        if wide_step && B::MixerKernels::reads_wide(self.mixer.hc, n, rank) {
+            // SAFETY: as below.
+            unsafe { self.wide_read(stream, mixer, &weights, &read)? };
+            self.push_mixed(stream, push, rows)?;
+            return self.mark(stream, Phase::Mixers);
+        }
         let product = |which: Product, input: DevicePtr, output: DevicePtr| {
             let m = match which {
                 Product::Down => &mixer.down,
@@ -2846,32 +2852,47 @@ impl<B: MixtureGpu> Part<B> {
                 &chain,
                 &product,
             )?;
-            if let Some(push) = push {
-                // Every worker that takes part gets the mixed values and prepares them itself:
-                // those that compute a share of the recurrent half (the first in the
-                // departures' lists), or all for the experts.
-                let values = self.act_values(s.m, n, rows);
-                let core = |k: usize| self.peers[k].core[push.layer];
-                for k in regions::receivers(self.peers.len(), push.list, core) {
-                    let peer = &self.peers[k];
-                    let to = Departure {
-                        data: self.peer_raw(peer)?,
-                        flags: peer.ports.flags,
-                        token: push.token,
-                    };
-                    self.q4.exchange.swap(
-                        stream,
-                        Some((Some(values), None, None, to)),
-                        None,
-                        None,
-                        None,
-                        rows,
-                        n,
-                    )?;
-                }
+        }
+        self.push_mixed(stream, push, rows)?;
+        self.mark(stream, Phase::Mixers)
+    }
+
+    /// Sends the mixed values of a read of separate kernels to every worker that takes part,
+    /// which prepares them itself: those that compute a share of the recurrent half (the first
+    /// in the departures' lists), or all for the experts.
+    fn push_mixed(
+        &self,
+        stream: &B::Stream,
+        push: Option<Push>,
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        let Some(push) = push else {
+            return Ok(());
+        };
+        let values = self.act_values(self.f.s.m, self.n, rows);
+        let core = |k: usize| self.peers[k].core[push.layer];
+        for k in regions::receivers(self.peers.len(), push.list, core) {
+            let peer = &self.peers[k];
+            let to = Departure {
+                data: self.peer_raw(peer)?,
+                flags: peer.ports.flags,
+                token: push.token,
+            };
+            // SAFETY: the mixed values are this part's scratch; a peer's memory as `set_peers`
+            // was told.
+            unsafe {
+                self.q4.exchange.swap(
+                    stream,
+                    Some((Some(values), None, None, to)),
+                    None,
+                    None,
+                    None,
+                    rows,
+                    self.n,
+                )?;
             }
         }
-        self.mark(stream, Phase::Mixers)
+        Ok(())
     }
 
     /// The relays of the partial outputs that `write` waits for from the peers on the host

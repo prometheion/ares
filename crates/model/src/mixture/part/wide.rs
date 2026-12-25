@@ -12,9 +12,11 @@
 //!   whatever form the quantized matrices take) and the sums are f32. A matrix with a weight
 //!   that f16 cannot hold ([`Mat::range`], read when the model was loaded), or a width the
 //!   tile kernels do not take, is multiplied by the decode kernel eight rows at a time, the
-//!   chunks spread over four streams. A wide step reads
-//!   its stream mixers with the separate kernels and not with the fused read (the fused one
-//!   is made for a few rows). A mixer that shares the layer pushes the mixed input to its
+//!   chunks spread over four streams. A product
+//!   with few rows of weights (the router's, the mixers' `down`) is cut along K where the
+//!   backend does that ([`Part::wide_float_in_parts`]): its tiles alone leave a device idle. A
+//!   wide step reads its stream mixers with separate kernels and not with the fused read (the
+//!   fused one is made for a few rows), on CUDA those of [`Part::wide_read`]. A mixer that shares the layer pushes the mixed input to its
 //!   worker as f32 rows with a flag per row, and the worker prepares it
 //!   ([`Part::prepare_arrival`]).
 //! - **The router** is such a float product and picks for every row
@@ -43,8 +45,9 @@ use ares_quant::act;
 
 use super::{
     ActivationForm, DevicePtr, DeviceWeights, Frame, GgmlType, MAX_BATCH, Mat, MixerW, ModelError,
-    MoeW, Options, Part, Phase, Precision, Role, StepEnv, WeightLayout, invalid,
+    MoeW, Options, Part, Phase, Precision, Role, StepEnv, StreamMixerW, WeightLayout, invalid,
 };
+use crate::blocks::mixer::{MixerWeights, Product, Read, Wide};
 use crate::mixture::backend::prelude::*;
 use ares_gpu::Cuda;
 
@@ -90,6 +93,12 @@ pub(super) fn float_f16_bytes(streams: bool, wide: u64, n: u64, max_rows: u32) -
 /// The widest input the scratch of [`float_f16_bytes`] holds.
 fn float_width(streams: bool, wide: u64, n: u64) -> u32 {
     (if streams { wide.max(n) } else { n }) as u32
+}
+
+/// Where the f32 values of `rows` rows of `n_in` activations begin
+/// ([`act::Layout::values_at`]).
+fn f32_section(n_in: u32, rows: u32) -> u64 {
+    act::Layout::of(u64::from(n_in) * u64::from(rows)).values_at
 }
 
 /// A layer of a wide step whose experts the host is bringing.
@@ -344,15 +353,8 @@ impl<B: MixtureGpu> Part<B> {
     /// [`Part::wide_product`] for a float matrix (F32, F16, BF16), and for every matrix the
     /// step multiplies with unquantized values whatever its type ([`Part::exact_product`]):
     /// it reads the f32 section of the rows, on the tile kernel of the matrix's type with the
-    /// rows converted to f16 into a scratch of this product's own. The sums are f32 ([`PrefillPath::F16`]) whatever the
-    /// step's precision is: the path with f16 sums loses a row of small weights among larger
-    /// ones (the recurrent gates have such rows), and with it the made-up model's layers
-    /// were up to four times as far from the reference (`tests/qwen4exp_device.rs`,
-    /// `every_layer_of_wide_steps_matches_the_reference`). A matrix with a weight beyond f16
-    /// ([`Mat::range`]), or of a width the tile kernel or the scratch does not take, is
-    /// multiplied by the decode kernel that reads unquantized rows
-    /// ([`Kernels::matvec_exact`]), which computes with the weights as stored: eight rows at
-    /// a time, the chunks spread over the helper streams.
+    /// rows converted to f16 into a scratch of this product's own ([`Part::float_tiles`]), or
+    /// where that is not possible on the decode kernel ([`Part::float_chunks`]).
     ///
     /// # Safety
     ///
@@ -365,31 +367,125 @@ impl<B: MixtureGpu> Part<B> {
         y: DevicePtr,
         rows: u32,
     ) -> Result<(), ModelError> {
+        let Some(path) = self.float_tiles(m)? else {
+            // SAFETY: the caller's.
+            return unsafe { self.float_chunks(stream, m, act, y, rows) };
+        };
+        // SAFETY: the caller's; the f16 rows are the ones prepared here.
+        unsafe {
+            let f16 = self.prepare_float(stream, m, act, rows)?;
+            let w = self.w.mat(m);
+            self.kernels.matmul(stream, m.ty, path, w, f16, y, m.n_in, m.n_out, rows)?;
+        }
+        Ok(())
+    }
+
+    /// [`Part::wide_float`] for a matrix with few rows, with its sums made in parts
+    /// (`ares_cuda::Kernels::matmul_parts`) at `parts`, scratch of [`Part::parts_fit`]'s size that
+    /// nothing else of the step holds then, and added into `y`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Part::product`].
+    unsafe fn wide_float_in_parts(
+        &self,
+        stream: &B::Stream,
+        m: &Mat,
+        act: DevicePtr,
+        y: DevicePtr,
+        parts: DevicePtr,
+        rows: u32,
+    ) -> Result<(), ModelError> {
+        let path = self
+            .float_tiles(m)?
+            .filter(|_| B::Kernels::product_pieces(m.n_in, m.n_out) > 1 && self.parts_fit(m));
+        let Some(path) = path else {
+            // SAFETY: the caller's.
+            return unsafe { self.wide_float(stream, m, act, y, rows) };
+        };
+        // SAFETY: the caller's; the parts lie in the scratch (`parts_fit`).
+        unsafe {
+            let f16 = self.prepare_float(stream, m, act, rows)?;
+            let (w, k) = (self.w.mat(m), &self.kernels);
+            let pieces =
+                k.matmul_parts(stream, m.ty, path, w, f16, parts, m.n_in, m.n_out, rows)?;
+            k.sum_pieces(stream, parts, y, rows * m.n_out, pieces)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the parts of a product with `m` fit the scratch of the mixers' gate
+    /// (a value of every stream a row).
+    fn parts_fit(&self, m: &Mat) -> bool {
+        let pieces = u64::from(B::Kernels::product_pieces(m.n_in, m.n_out));
+        pieces * u64::from(m.n_out) <= u64::from(self.wide)
+    }
+
+    /// The path of the tile kernels a wide step's product with `m` and unquantized rows takes:
+    /// the sums are f32 ([`PrefillPath::F16`]) whatever the
+    /// step's precision is: the path with f16 sums loses a row of small weights among larger
+    /// ones (the recurrent gates have such rows), and with it the made-up model's layers
+    /// were up to four times as far from the reference (`tests/qwen4exp_device.rs`,
+    /// `every_layer_of_wide_steps_matches_the_reference`). `None` for a matrix with a weight
+    /// beyond f16 ([`Mat::range`]), or of a width the tile kernel or the scratch of the f16 rows
+    /// does not take.
+    fn float_tiles(&self, m: &Mat) -> Result<Option<PrefillPath>, ModelError> {
+        let wide =
+            self.wide_state.as_ref().ok_or_else(|| invalid("a wide step without wide state"))?;
+        let multiple = B::Kernels::matmul_input_multiple(m.ty);
+        let tile = m.n_in.is_multiple_of(multiple) && m.n_in <= wide.float_width;
+        Ok(m.range.path(tile.then_some(PrefillPath::F16)))
+    }
+
+    /// Converts the f32 section of the rows at `act` to the f16 rows a product with `m` on the
+    /// tile kernels reads, in the scratch only the float products use, and gives where.
+    ///
+    /// # Safety
+    ///
+    /// As [`Part::product`]; the rows are no wider than the scratch ([`Part::float_tiles`]).
+    unsafe fn prepare_float(
+        &self,
+        stream: &B::Stream,
+        m: &Mat,
+        act: DevicePtr,
+        rows: u32,
+    ) -> Result<DevicePtr, ModelError> {
+        let f16 = self.at(self.f.s.float_f16);
+        let values = act.offset(f32_section(m.n_in, rows));
+        // SAFETY: the rows are inside the caller's buffer; the scratch holds the f16 form of
+        // `float_width` values a row.
+        unsafe {
+            self.kernels.prepare_prefill_activations(
+                stream,
+                PrefillPath::F16,
+                values,
+                f16,
+                m.n_in,
+                rows,
+            )?;
+        }
+        Ok(f16)
+    }
+
+    /// A float product of a wide step by the decode kernel that reads unquantized rows
+    /// ([`Kernels::matvec_exact`]), which computes with the weights as stored: eight rows at
+    /// a time, the chunks spread over the helper streams.
+    ///
+    /// # Safety
+    ///
+    /// As [`Part::product`].
+    unsafe fn float_chunks(
+        &self,
+        stream: &B::Stream,
+        m: &Mat,
+        act: DevicePtr,
+        y: DevicePtr,
+        rows: u32,
+    ) -> Result<(), ModelError> {
         let w = self.w.mat(m);
         let wide =
             self.wide_state.as_ref().ok_or_else(|| invalid("a wide step without wide state"))?;
         let row_bytes = 4 * u64::from(m.n_in);
-        let f32_at = |k: u32| act::Layout::of(u64::from(m.n_in) * u64::from(k)).values_at;
-        let multiple = B::Kernels::matmul_input_multiple(m.ty);
-        let tile = m.n_in.is_multiple_of(multiple) && m.n_in <= wide.float_width;
-        if let Some(path) = m.range.path(tile.then_some(PrefillPath::F16)) {
-            let f16 = self.at(self.f.s.float_f16);
-            // SAFETY: the rows are inside the caller's buffer; the scratch holds the f16 form
-            // of `float_width` values a row and only this product reads it; the matrix is
-            // 64-byte aligned in the arena.
-            unsafe {
-                self.kernels.prepare_prefill_activations(
-                    stream,
-                    PrefillPath::F16,
-                    act.offset(f32_at(rows)),
-                    f16,
-                    m.n_in,
-                    rows,
-                )?;
-                self.kernels.matmul(stream, m.ty, path, w, f16, y, m.n_in, m.n_out, rows)?;
-            }
-            return Ok(());
-        }
         wide.fork.record(stream)?;
         for helper in &wide.helpers {
             helper.wait_event(&wide.fork)?;
@@ -397,7 +493,9 @@ impl<B: MixtureGpu> Part<B> {
         let (mut first, mut next) = (0, 0);
         while first < rows {
             let k = (rows - first).min(MAX_BATCH);
-            let chunk = act.offset(f32_at(rows) + row_bytes * u64::from(first) - f32_at(k));
+            let chunk = act.offset(
+                f32_section(m.n_in, rows) + row_bytes * u64::from(first) - f32_section(m.n_in, k),
+            );
             let at = y.offset(4 * u64::from(first) * u64::from(m.n_out));
             // SAFETY: the chunk's rows are inside the caller's buffers, which nothing on
             // the step's stream touches until the helpers have been waited for.
@@ -413,6 +511,79 @@ impl<B: MixtureGpu> Part<B> {
             stream.wait_event(join)?;
         }
         Ok(())
+    }
+
+    /// The read of a stream mixer in a wide step on a backend with the kernels for it
+    /// ([`crate::blocks::mixer::Mixer::wide_read`]). The products' f16 rows lie in the scratch of
+    /// the float products, and the parts of `down` in that of the gate, which `up` writes once
+    /// they are read.
+    ///
+    /// # Safety
+    ///
+    /// As [`Part::read`]'s chain of separate kernels.
+    pub(super) unsafe fn wide_read(
+        &self,
+        stream: &B::Stream,
+        mixer: &StreamMixerW,
+        weights: &MixerWeights,
+        read: &Read,
+    ) -> Result<(), ModelError> {
+        let (s, rows) = (self.f.s, read.rows);
+        let f16 = self.at(s.float_f16);
+        let buffers = Wide {
+            xn16: f16,
+            parts: self.at(s.gate),
+            lo: self.act_values(s.lo, self.rank, rows),
+            lo16: f16,
+            gate: self.at(s.gate),
+        };
+        let product = |which: Product, input: DevicePtr, output: DevicePtr| {
+            // The rows' f32 values, as the last section of activations.
+            let (m, act, width) = match which {
+                Product::Down => (&mixer.down, s.xn, self.wide),
+                Product::Up => (&mixer.up, s.lo, self.rank),
+                Product::Inject => {
+                    let m = mixer.inject.as_ref().ok_or_else(|| invalid("no inject"))?;
+                    (m, s.xn, self.wide)
+                }
+            };
+            let values = self.act_values(act, width, rows);
+            let mut pieces = 1;
+            // SAFETY: the read's; the rows at `input` are the f16 form of the f32 values, and
+            // the parts of `down` fit the gate's scratch (checked).
+            unsafe {
+                match (which, self.float_tiles(m)?) {
+                    // The kernel before multiplied its weights.
+                    (Product::Inject, _) => {}
+                    (Product::Down, Some(path)) if self.parts_fit(m) => {
+                        let (w, k) = (self.w.mat(m), &self.kernels);
+                        pieces = k.matmul_parts(
+                            stream, m.ty, path, w, input, output, m.n_in, m.n_out, rows,
+                        )?;
+                    }
+                    (_, Some(path)) => {
+                        let (w, k) = (self.w.mat(m), &self.kernels);
+                        k.matmul(stream, m.ty, path, w, input, output, m.n_in, m.n_out, rows)?;
+                    }
+                    (_, None) => self.float_chunks(stream, m, self.at(act), output, rows)?,
+                }
+                // Into the first part, where there are several.
+                self.lora_add(stream, m, values, output, rows)?;
+            }
+            Ok(pieces)
+        };
+        // SAFETY: the caller's.
+        unsafe {
+            self.mixer.wide_read::<B>(
+                &self.q4.mixer,
+                stream,
+                weights,
+                self.r(),
+                read,
+                &buffers,
+                &product,
+            )
+        }
     }
 
     /// Prepares the mixed input a mixer pushed (f32 rows) in the int8 layout the products
@@ -528,7 +699,9 @@ impl<B: MixtureGpu> Part<B> {
                 range: w.router_range,
                 lora: crate::pipeline::weights::NO_LORA,
             };
-            self.wide_float(stream, &router, m, self.at(s.logits), rows)?;
+            let (logits, parts) = (self.at(s.logits), self.at(s.gate));
+            // The mixers are done with their gate.
+            self.wide_float_in_parts(stream, &router, m, logits, parts, rows)?;
             if let Some((chunk, row0, chunk_rows)) = self.pass_record() {
                 // A micro-batch of a pass: its picks go into its chunk's record, and the
                 // experts' input into the chunk's, for the round that runs every chunk.
