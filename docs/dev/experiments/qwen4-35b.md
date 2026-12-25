@@ -2827,7 +2827,7 @@ all prompts, the change 15.2, 16.6, 22.0, 13.7; first token, median, 0.77 to 0.9
 the builds.
 
 
-## Four agents against Strata, and a pass that waits for nothing it could have known (2026-12-24/25, #0)
+## Four agents against Strata, and a pass that waits for nothing it could have known (2026-12-24/25, #558)
 
 The question: do several agents finish as many turns a minute on Ares as on Strata, on the same machine.
 Swift's IQ3_XXS, the RTX 4070 alone, a budget of 12 GiB for both engines, `tools/agent-load.py` with
