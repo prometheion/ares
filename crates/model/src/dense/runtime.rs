@@ -26,6 +26,7 @@ use super::part::{
 };
 use super::placement::{HalfShares, Placement, PlacementError};
 use super::plan::Estimate;
+use super::steps::{TILE_ROWS, most_groups};
 use crate::architectures::{self, Architecture};
 use crate::blocks::far::{FarPools, NoTier};
 use crate::blocks::mtp::MtpDrafted;
@@ -38,11 +39,6 @@ use crate::dense::Tensors;
 use crate::pipeline::model::{self, text_half};
 use crate::pipeline::{self, step::Settle};
 use crate::vision::{Projector, TowerAt};
-
-/// The rows a piece of prompt beside other requests is a whole number of on one device: the
-/// activation rows a block of the prompt kernels takes, and the cells of a tile of K and V.
-/// From 256 rows on a step of any whole number of them costs about the same a row.
-const PIECE_MULTIPLE: u32 = 128;
 
 /// How to spread the model over the devices.
 #[derive(Clone, Debug, PartialEq)]
@@ -432,21 +428,13 @@ impl Model for Dense {
     fn links(&self) -> LinkSpec {
         let d = self.shape.n_embd as u32;
         let o = &self.options;
-        // A split hands a long step over in groups of `pipeline_rows` rows
-        // (`Part::plan_groups`).
-        let parcels = match o.pipeline_rows {
-            0 => 1,
-            per => o.max_rows.div_ceil(per),
-        };
+        // A split hands a long step over in groups (`Part::plan_groups`).
+        let (parcels, group) = most_groups(self.placement.split, o.pipeline_rows, o.max_rows);
         if self.placement.split == Split::Tensor {
-            // A tensor split sums a long step in groups of at most
-            // `pipeline_rows` rows, each in a slot of its own, and any other
-            // step whole. A parcel is the wire form of a group's partial
-            // result, counted here in words of four bytes.
-            let rows = match o.pipeline_rows {
-                0 => o.max_rows,
-                per => o.max_rows.min(per.max(o.window_rows)),
-            };
+            // A tensor split sums a long step in groups, each in a slot of its
+            // own, and any other step whole. A parcel is the wire form of a
+            // group's partial result, counted here in words of four bytes.
+            let rows = o.max_rows.min(group.max(o.window_rows));
             return LinkSpec {
                 sum_values: self.rows_per_sum() * d,
                 lane_slots: parcels,
@@ -472,23 +460,12 @@ impl Model for Dense {
         self.options.max_rows
     }
 
-    fn prompt_rows(&self) -> u32 {
-        // Where a long step reaches the prompt kernels' rate. Under a split it
-        // is cut into groups (`Options::pipeline_rows`), and a step of one
-        // group runs without the overlap of a second: one device computes a
-        // group while the partial results of the other cross the link. The
+    fn piece_multiple(&self) -> u32 {
+        // Whole tiles; under a split whole groups, of which two overlap: the
         // 27B on an RTX 4070 and an RTX 3060 reads a prompt in steps of 512
         // rows (two groups) 1.5 times as fast as in steps of 256 (one).
         match (self.placement.split, self.options.pipeline_rows) {
-            (Split::Single, _) | (_, 0) => self.options.max_rows,
-            (_, rows) => (2 * rows).min(self.options.max_rows),
-        }
-    }
-
-    fn piece_multiple(&self) -> u32 {
-        // A split works on whole groups.
-        match (self.placement.split, self.options.pipeline_rows) {
-            (Split::Single, _) | (_, 0) => PIECE_MULTIPLE,
+            (Split::Single, _) | (_, 0) => TILE_ROWS,
             (_, rows) => rows,
         }
     }

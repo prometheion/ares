@@ -245,13 +245,9 @@ impl Pipeline for DenseLoad<'_> {
             (context, why, Near::all())
         };
         // Wider steps for a prompt, from what the context leaves.
-        let wider = match split {
-            SplitKind::Single => {
-                let pages = plan::pool_pages(context, parallel);
-                plan.widen(options, &config, site, &devices[0], &known, &placement, (pages, &near))?
-            }
-            SplitKind::Tensor | SplitKind::Layer => None,
-        };
+        let pages = plan::pool_pages(context, parallel);
+        let wider =
+            plan.widen(options, &config, site, &devices, &known, &placement, (pages, &near))?;
         let max_rows = if wider.is_some() { WIDE_ROWS } else { part_options.max_rows };
         let (context, why_context, footprint) = match wider {
             Some(Wider { footprint, context: Some((context, why)) }) => (context, why, footprint),
@@ -1250,20 +1246,23 @@ impl WiderRoom {
 }
 
 impl Planning<'_> {
-    /// The plan of a model on the one device `device` with steps of [`WIDE_ROWS`] rows for
-    /// prompts, where the device was measured to read the model's prompts faster with them
-    /// ([`wide_steps`]) and has room for them. They come last: beside the `pages` of the context
-    /// as planned, the sequences and the drafter. Where nobody named the context and it is all
-    /// that fits, it gives way for them by a smaller part than prompts gain, and never below the
-    /// least a device is chosen for. An operator who names the rows (`--ubatch-size`, or fewer
-    /// with `--batch-size`) has what they name.
+    /// The plan with steps of [`WIDE_ROWS`] rows for prompts, where they pay and `opened` have room
+    /// for them. They come last: beside the `pages` of the context as planned, the sequences and
+    /// the drafter. An operator who names the rows (`--ubatch-size`, or fewer with
+    /// `--batch-size`) has what they name.
+    ///
+    /// Several devices read prompts faster with them whatever the file (`dense/steps.rs` of
+    /// `ares-model`: more or larger groups overlap), and take them where all have the room. One
+    /// device is measured ([`wide_steps`]); there a context that nobody named, which is all that
+    /// fits, gives way for them by a smaller part than prompts gain, and never below the least a
+    /// device is chosen for.
     #[allow(clippy::too_many_arguments)]
     fn widen<D: GpuDevice>(
         &self,
         options: &LoadOptions,
         config: &Shape,
         site: &Site,
-        device: &D,
+        opened: &[D],
         devices: &[DeviceFacts],
         placement: &Placement,
         (pages, near): (u32, &Near),
@@ -1275,6 +1274,30 @@ impl Planning<'_> {
         let part = Options { max_rows: WIDE_ROWS, ..self.part.clone() };
         let sms = multiprocessors_of(devices);
         let footprint = self.estimate.footprint(placement, &part, self.parallel, &sms);
+        let narrow = self.estimate.footprint(placement, self.part, self.parallel, &sms);
+        let more = |device: usize| {
+            let fixed = |f: &[Footprint]| f[device].fixed(self.parallel);
+            Bytes(fixed(&footprint).saturating_sub(fixed(&narrow)))
+        };
+        if opened.len() > 1 {
+            let room = |(h, f): (&DeviceFacts, &Footprint)| {
+                self.vram_of(f, pages, near.pages) <= h.room.saturating_sub(VRAM_HEADROOM)
+            };
+            if !devices.iter().zip(&footprint).all(room) {
+                tracing::info!(
+                    "prompts: steps of {rows} rows; {WIDE_ROWS} would read them faster and have no \
+                     room beside the context on every device"
+                );
+                return Ok(None);
+            }
+            let each = devices.iter().enumerate();
+            tracing::info!(
+                "prompts: steps of {WIDE_ROWS} rows, in groups the devices work on side by side; \
+                 {} more of VRAM than steps of {rows}",
+                join(each.map(|(i, h)| format!("{} on device {}", more(i), h.ordinal)), " and ")
+            );
+            return Ok(Some(Wider { footprint, context: None }));
+        }
         let usable = devices[0].room.saturating_sub(VRAM_HEADROOM);
         let taken = self.vram_of(&footprint[0], pages, near.pages);
         let fit = self.pages_that_fit(devices, &footprint);
@@ -1288,7 +1311,8 @@ impl Planning<'_> {
             return Ok(None);
         }
         let begun = Instant::now();
-        let measured = wide_steps::<D::Gpu>(&self.estimate, device, rows).map_err(model_error)?;
+        let measured =
+            wide_steps::<D::Gpu>(&self.estimate, &opened[0], rows).map_err(model_error)?;
         let Some(steps) = measured else { return Ok(None) };
         let found = format!(
             "the weight products of {rows} rows take {:.1} ms in steps of {rows} rows and {:.1} ms \
@@ -1301,9 +1325,7 @@ impl Planning<'_> {
             tracing::info!("prompts: steps of {rows} rows, wider ones do not pay: {found}");
             return Ok(None);
         }
-        let narrow = self.estimate.footprint(placement, self.part, self.parallel, &sms);
-        let fixed = |f: &[Footprint]| f[0].fixed(self.parallel);
-        let more = Bytes(fixed(&footprint).saturating_sub(fixed(&narrow)));
+        let more = more(0);
         let worth = room.worth(steps.gain());
         let part = match room {
             WiderRoom::Context(part) => {

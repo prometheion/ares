@@ -275,12 +275,15 @@ drafts that pay) or a **piece** of a prompt.
   `Model::prompt_rows`, where the model's prompt kernels reach their rate (`qwen35` under a
   split: two groups of `pipeline_rows`, 256 each, since one group runs without the overlap of a
   second).
-- **The widest step of a dense model** has 512 rows, or 1024 on one device where the load measures
-  that its products are at least 5 % faster a row there
-  (`dense/steps.rs`, `wide_steps`: files whose weights have [gang kernels](kernels.md#gang-kernels))
-  and the VRAM is there. The wider step comes last in the plan: a named context, the sequences and
-  the drafter keep what they have. A context nobody named, which is all that fits, gives way by a
-  smaller part of itself than prompts gain. `--ubatch-size` names the rows instead.
+- **The widest step of a dense model** (`dense/steps.rs`) has 512 rows, or 1024 where they pay and the
+  VRAM is there. They come last in the plan: a named context, the sequences and the drafter keep
+  what they have. `--ubatch-size` names the rows instead.
+  - **One device:** where the load measures that the products are at least 5 % faster a row
+    (`wide_steps`: files whose weights have [gang kernels](kernels.md#gang-kernels)). There a context
+    nobody named, which is all that fits, gives way by a smaller part of itself than prompts gain.
+  - **A split:** for every file, where all devices have room. By layers a step goes in groups of 256
+    rows, and four of them keep the devices busier than two; by tensor it goes in two groups that
+    overlap, and two of 512 rows cost less a row than two of 256 (`group_rows`).
 - **The floor** (`--generation-floor`, 20 tokens/s by default) is the one setting. While
   prompts wait, every generating sequence keeps that rate and prompts get the rest of the time.
   Generation gets at most half the time, and half whatever the floor while a request waits in

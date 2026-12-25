@@ -86,7 +86,7 @@ pub use graph::{Graph, GraphExec};
 pub use hip::Gfx;
 pub use kernels::{
     ActivationForm, FEW_ROWS, FewPlan, FewPlans, GANG_MIN_ROWS, GANG_STATUS_STUCK, GangAsk,
-    GangChoice, Kernels, LayoutKernel, LayoutRows, LayoutTable, Lent, MAX_BATCH, MatvecPart,
+    GangChoice, Gangs, Kernels, LayoutKernel, LayoutRows, LayoutTable, Lent, MAX_BATCH, MatvecPart,
     MatvecTwo, Precision, PrefillChoice, PrefillPath, PrefillShape, WeightLayout, WeightRange,
 };
 pub use layers::{

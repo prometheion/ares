@@ -3,8 +3,9 @@
 Why a tester saw Strata read Muse Glimmer 1.5 30B 2.8 times as fast as Ares and write it faster
 after a long prompt. Measured on 2026-12-25 on the RTX 4070 and the RTX 3060, and read in both
 sources. Ares bb8cb149, Strata v0.2.42 (64056e7d, engine 0.1.94, MIT). Dated; not kept current.
-The first of the changes below, the raw logits for the drafter's selector, is built since
-([measured](#built-the-raw-logits)); everything else here is Ares before it.
+Two of the changes below are built since: the raw logits for the drafter's selector
+([measured](#built-the-raw-logits)) and prompts whose weights are decoded once a step
+([measured](#built-weights-decoded-once-a-step)); everything else here is Ares before them.
 A number marked *estimate* is arithmetic; nothing here ran on a Blackwell card.
 
 ## The report
@@ -32,7 +33,7 @@ RTX 5060 Ti 16 GB (12.0), an IQ3_XXS file, single short runs; the options are no
   to NVFP4, which only they multiply (406 TOPS against 203 for int8 and 103 for f16 on the 5060 Ti).
 - **What Ares can take on every card** is Strata's order of work: unpack a weight matrix once a step
   into a dense panel, multiply it plainly, and do that in steps of 1024 to 2048 rows. Wide steps
-  alone gain nothing (measured).
+  alone gain nothing (measured). It is built, in another form, and pays for i-quant files.
 - **Four long chats:** `--generation-floor` 20 costs 27 % of the time on the 4070.
 
 ## Settings
@@ -104,6 +105,11 @@ per 256 values, then a product with exact integer sums between (shared). TOPS:
 | cuBLASLt, f16 with f16 sums | 95 to 122 | 30 to 50 |
 | cuBLASLt, FP8 e4m3 | 105 to 129 | none |
 | cuBLASLt, int8 with s32 sums | 122 to 243 | 63 to 102 |
+
+**The cuBLASLt rows are too high for real weights.** They were measured on matrices of zeros, where the
+card draws less power and clocks higher. On the values of this model f16 with f16 sums makes 81 to 88
+TOPS on the 4070, at its power limit, and 30 to 41 on the 3060. What follows from them for an f16 panel is
+[corrected below](#built-weights-decoded-once-a-step).
 
 - **An f16 panel is as fast as the int8 panel that could be shown here**, and it keeps today's most
   exact capped path (0.05 % rms). The card allows int8 twice that rate; both scratch kernels missed it
@@ -258,7 +264,7 @@ Ordered by gain over size and risk. Expected numbers are estimates from the tabl
 | 1 | raw logits for the selector: **built** | `model/src/dense/part/dflash.rs` | Glimmer +6 to +53 % drafted (measured: Q4_K_XL, both cards, named shares); the 27B none | the model's own, drafts are verified |
 | 2 | a lower `--generation-floor` by default | `runtime/src/config.rs`, `server/src/options.rs` | four long chats 19 % (10) to 25 % (5) sooner, any model | none |
 | 3 | tensor-core kernels for windows on i-quants (Strata's `k_tc16_iq3_wide` and its kin) | `cuda/kernels/`, `cuda/src/kernels/layout.rs`, `types.rs` | about +25 to +35 % drafted on i-quant files, the 27B's too | same int8 activations; ties |
-| 4 | an f16 panel, unpacked once, with steps of 1024 to 2048 rows | `cuda/kernels/mm*.cuh`, `cuda/src/kernels/paths.rs`, `model/src/dense/part.rs` | prompts: 4070 1107 to about 1400, both cards 1150 to about 1340, 5060 Ti 930 to about 1160; the 27B by the same share | f16 types as today, int8 types closer to exact |
+| 4 | an f16 panel, unpacked once, with steps of 1024 to 2048 rows: **built otherwise** ([here](#built-weights-decoded-once-a-step)) | `cuda/kernels/mm*.cuh`, `cuda/src/kernels/paths.rs`, `model/src/dense/part.rs` | prompts: 4070 1107 to about 1400, both cards 1150 to about 1340, 5060 Ti 930 to about 1160; the 27B by the same share | f16 types as today, int8 types closer to exact |
 | 5 | MXFP8 or NVFP4 panels on 12.0 | the same, and the FP4 kernels | 5060 Ti about 1700 or 2200 | rounds more: a KL check and a decision |
 
 - **Item 4 costs VRAM:** `-ub 1024` took 218 MiB more on the 4070, `-ub 2048` 652 MiB.

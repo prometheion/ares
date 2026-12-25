@@ -73,7 +73,7 @@ pub use ares_cuda::{
     HostShare, InRamPrice, NearEntry, PredictedList, Prune, PruneLayer, PruneRule, PruneWeights,
     ROWS_TILES, RouteGroup, RouteRecord, RowsItem, RowsPlan, RowsPlanLayout, hidden_position,
 };
-pub use ares_cuda::{GANG_MIN_ROWS, GANG_STATUS_STUCK, GangAsk, GangChoice, Lent};
+pub use ares_cuda::{GANG_MIN_ROWS, GANG_STATUS_STUCK, GangAsk, GangChoice, Gangs, Lent};
 pub use ares_cuda::{
     HAND_OVER_MAX_PIECES, IndexerShape, KeyFormat, ListHandOver, NgramShape, SELECT_MAX_BLOCKS,
     SELECT_MAX_PICKS, SelectionRule,

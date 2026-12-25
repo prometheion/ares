@@ -164,7 +164,7 @@ static MEASURED: Mutex<Known> = Mutex::new(Vec::new());
 
 /// The gang kernels of a device and what was measured of them.
 #[derive(Debug, Clone)]
-pub(super) struct Gangs {
+pub(super) struct GangKernels {
     /// The kernels of each type of [`TYPES`] by path (`[int8, f16, f16 flushed]`); empty on a
     /// device they are not built for.
     types: Vec<[Option<Function>; 3]>,
@@ -178,7 +178,7 @@ fn has_kernels(ty: GgmlType) -> bool {
     ty.is_quantized() && types::index(ty).is_some() && !Kernels::has_device_layout(ty, STEP)
 }
 
-impl Gangs {
+impl GangKernels {
     pub(super) fn load(device: &Device) -> Result<Self> {
         let info = device.info();
         let mut gangs =
@@ -222,6 +222,18 @@ const fn shared_bytes(path: PrefillPath) -> u32 {
     STAGES * rows * (64 * path.value_bytes() + scales)
 }
 
+/// Which products the gang kernels take ([`Kernels::measure_gangs`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Gangs {
+    /// Those they were measured to be faster at: what the server runs.
+    #[default]
+    Measured,
+    /// All they have kernels for, from [`GANG_MIN_ROWS`] rows on, and none: tools of the tests,
+    /// which hold the two against each other.
+    Always,
+    Never,
+}
+
 /// The shapes a load asks about, what they are multiplied with, and what it lends.
 #[derive(Clone, Copy, Debug)]
 pub struct GangAsk<'a> {
@@ -231,6 +243,7 @@ pub struct GangAsk<'a> {
     pub max_rows: u32,
     /// The bytes of the buffer of 8-bit activations that lends ([`Lent::behind`]).
     pub buffer: u64,
+    pub take: Gangs,
 }
 
 impl Kernels {
@@ -346,7 +359,7 @@ impl Kernels {
     /// again.
     pub fn measure_gangs(&self, ask: GangAsk<'_>) -> Result<Vec<GangChoice>> {
         let ordinal = self.device.ordinal();
-        if ask.max_rows < GANG_MIN_ROWS {
+        if ask.max_rows < GANG_MIN_ROWS || ask.take == Gangs::Never {
             return Ok(Vec::new());
         }
         let mut sizes: Vec<u32> = STEP_ROWS.into_iter().filter(|n| *n < ask.max_rows).collect();
@@ -363,6 +376,11 @@ impl Kernels {
                 || found.iter().any(same)
                 || open.contains(&(ty, n_out, n_in, path))
             {
+                continue;
+            }
+            if ask.take == Gangs::Always {
+                let from_rows = Some(GANG_MIN_ROWS);
+                found.push(GangChoice { ty, n_out, n_in, path, measured: Vec::new(), from_rows });
                 continue;
             }
             let known = MEASURED.lock().unwrap_or_else(|e| e.into_inner());

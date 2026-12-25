@@ -12,7 +12,9 @@
 //! included. A device without gang kernels (Turing's paths, AMD) has nothing to test.
 
 use ares_core::GgmlType;
-use ares_cuda::{Device, DeviceBuffer, GANG_MIN_ROWS, GangAsk, Kernels, Lent, PrefillPath, Stream};
+use ares_cuda::{
+    Device, DeviceBuffer, GANG_MIN_ROWS, GangAsk, Gangs, Kernels, Lent, PrefillPath, Stream,
+};
 use common::{Rng, f32_bytes, gpus};
 
 mod common;
@@ -237,7 +239,12 @@ fn the_faster_kernel_is_measured_per_shape() {
             (GgmlType::Q4_K, n_out, n_in),
             (GgmlType::MXFP4, n_out, n_in + 32),
         ];
-        let ask = GangAsk { shapes: &shapes, max_rows: rows, buffer: rig.act_q.len() };
+        let ask = GangAsk {
+            shapes: &shapes,
+            max_rows: rows,
+            buffer: rig.act_q.len(),
+            take: Gangs::Measured,
+        };
         for ty in [GgmlType::IQ3_S, GgmlType::IQ2_XXS] {
             rig.kernels.measure_prefill_path(ty).unwrap();
         }
@@ -253,6 +260,10 @@ fn the_faster_kernel_is_measured_per_shape() {
         // Other kernels of the device take the same without measuring.
         let again = Kernels::load(device).unwrap();
         assert_eq!(again.measure_gangs(ask).unwrap(), found);
+        // A test's word goes over the clock's.
+        let always = again.measure_gangs(GangAsk { take: Gangs::Always, ..ask }).unwrap();
+        assert!(always.iter().all(|c| c.from_rows == Some(GANG_MIN_ROWS)) && always.len() == 2);
+        assert!(again.measure_gangs(GangAsk { take: Gangs::Never, ..ask }).unwrap().is_empty());
         // No step is wide enough for a gang: nothing is measured.
         let narrow = GangAsk { max_rows: GANG_MIN_ROWS - 1, ..ask };
         assert!(rig.kernels.measure_gangs(narrow).unwrap().is_empty());

@@ -109,7 +109,7 @@ use ares_core::GgmlType;
 use ares_core::timing::Least;
 use ares_cuda::MAX_BATCH;
 use ares_gpu::{
-    ActivationForm, Cuda, DevicePtr, GangAsk, GangChoice, Gpu, LayoutSummary, OutputGate,
+    ActivationForm, Cuda, DevicePtr, GangAsk, GangChoice, Gangs, Gpu, LayoutSummary, OutputGate,
     Precision, PrefillChoice, PrefillPath, WeightLayout,
 };
 use ares_gpu::{
@@ -486,6 +486,7 @@ pub(crate) struct Chooser<'a, B: Gpu = Cuda> {
     prompt_rows: u32,
     /// The rows of a group of prompt rows, and of the widest step.
     rows: (u32, u32),
+    gangs: Gangs,
     groups: Vec<Group>,
     decided: Option<Vec<Vec<WeightLayout>>>,
     /// The next group of the second pass.
@@ -509,7 +510,8 @@ pub(crate) struct Chooser<'a, B: Gpu = Cuda> {
 impl<'a, B: Gpu> Chooser<'a, B> {
     /// A chooser for matrices on `device`, whose products run with
     /// `precision`; `prompt_rows` is the number of rows prompts are read in
-    /// at a time, and `step_rows` that of the widest step.
+    /// at a time, and `step_rows` that of the widest step; `gangs` says which
+    /// products the kernels take that decode a weight once a launch.
     pub fn new(
         device: &'a B::Device,
         kernels: &'a B::Kernels,
@@ -517,6 +519,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
         policy: Layouts,
         precision: Precision,
         (prompt_rows, step_rows): (u32, u32),
+        gangs: Gangs,
     ) -> Self {
         Self {
             device,
@@ -526,6 +529,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             precision,
             prompt_rows: prompt_rows.clamp(1, PROBE_PROMPT_ROWS),
             rows: (prompt_rows, step_rows),
+            gangs,
             groups: Vec::new(),
             decided: None,
             next: 0,
@@ -801,7 +805,8 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             .flat_map(|g| g.shapes.iter().copied())
             .collect();
         let buffer = gang_buffer::<B>(&shapes, self.rows.1);
-        let ask = GangAsk { shapes: &shapes, max_rows: self.rows.0, buffer };
+        let take = self.gangs;
+        let ask = GangAsk { shapes: &shapes, max_rows: self.rows.0, buffer, take };
         self.report.gangs = self.kernels.measure_gangs(ask)?;
         self.report.tables += begun.elapsed();
         Ok(())
