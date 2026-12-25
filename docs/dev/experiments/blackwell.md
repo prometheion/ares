@@ -255,6 +255,10 @@ What the kernels say (nsys, `mixer_read_bench`, `few_rows_bench`):
   build, A B A B at 32K: those rows on today's tensor-core kernel bring attention from 0.95 to 0.66 ms at
   1 row, 1.48 to 1.25 at 4, 2.01 to 1.92 at 8. For the rows of a prompt that kernel is slower (666 against
   475 ms at 8 192 rows).
+  By itself (`attention_bench` with 512 blocks of 4 cells a row out of 32K, K and V in q8, 1 / 4 / 8 rows): 43 /
+  58 / 100 us on the direct kernel and 26 / 52 / 100 on the tensor cores here. With q4 the tensor cores win
+  only at 1 row (48 against 59 us; 97 against 76 at 4). On the tensor cores the RTX 4070 takes 28 / 55 / 83 us
+  and the RTX 3060 41 / 118 / 196; the direct kernel was not timed there.
 - **Dense matrices** are at the bandwidth at 1 row. The mixture keeps the file's layout, whose rate
   falls with the rows. In the device layout, which only the dense pipeline uses, Q8_0 and Q6_K stay at
   417 to 437 GB/s from 1 to 16 rows: the head 1.00 ms instead of 1.37 at 8 rows and 1.01 instead of 1.89
