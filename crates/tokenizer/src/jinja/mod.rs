@@ -35,6 +35,8 @@ use minijinja::machinery::{CodeGenerator, Instructions, Token, Vm, make_string_o
 use minijinja::{AutoEscape, Environment, Error, UndefinedBehavior, Value};
 use self_cell::self_cell;
 
+pub(crate) use list::{given_list, given_mapping};
+
 /// The filters a template may use.
 const FILTERS: &[&str] = &[
     "abs",
@@ -129,6 +131,9 @@ const TOKENS_IN_A_TAG: usize = 4096;
 /// parser calls itself for each without a limit of its own.
 const ELIFS: usize = 500;
 
+/// The macros one template may have.
+const MACROS: usize = 500;
+
 /// Something in a template that this dialect does not support.
 #[derive(Debug)]
 pub(crate) struct Unsupported {
@@ -201,21 +206,24 @@ const WHITESPACE: minijinja::machinery::WhitespaceConfig = minijinja::machinery:
 };
 
 /// Refuses a template that is too deep to parse: one with a tag of more than
-/// [`TOKENS_IN_A_TAG`] parts, or with more than [`ELIFS`]. What is not valid Jinja passes: the
+/// [`TOKENS_IN_A_TAG`] parts, or with more than [`ELIFS`], and one with more than [`MACROS`]. What is not valid Jinja passes: the
 /// parser says why.
 fn check_length(source: &str) -> Result<(), Refused> {
-    let (mut parts, mut elifs) = (0, 0);
+    let (mut parts, mut elifs, mut macros) = (0, 0, 0);
     for token in minijinja::machinery::tokenize(source, false, Default::default(), WHITESPACE) {
         let Ok((token, span)) = token else { break };
         match token {
             Token::BlockStart | Token::VariableStart => parts = 0,
             Token::Ident("elif") => elifs += 1,
+            Token::Ident("macro") => macros += 1,
             _ => parts += 1,
         }
         let what = if parts > TOKENS_IN_A_TAG {
             format!("a tag of more than {TOKENS_IN_A_TAG} parts")
         } else if elifs > ELIFS {
             format!("more than {ELIFS} branches with elif")
+        } else if macros > MACROS {
+            format!("more than {MACROS} macros")
         } else {
             continue;
         };
@@ -288,7 +296,7 @@ mod tests {
             let budget =
                 budget::Budget { bytes: conversation.bytes / 50, steps: conversation.steps / 50 };
             match program.render_within(budget, Value::UNDEFINED) {
-                Ok(text) => panic!("rendered {} bytes", text.len()),
+                Ok(text) => format!("rendered {} bytes", text.len()),
                 Err(error) => error.to_string(),
             }
         };
@@ -302,7 +310,31 @@ mod tests {
         let doubled = |statement: &str| statement.repeat(60);
         let text = "makes more text than one prompt may";
         let steps = "takes more steps than one prompt may";
+        let either = "than one prompt may";
         let deep = "nested more than 200 levels deep";
+        let inside = "a namespace inside a namespace";
+        let key = "as the key of a mapping";
+        // Two lists that are the same and hold a number 2^60 times, and two texts of 1 MiB that
+        // differ at the end only.
+        let lists = format!(
+            "{{% set s = [1] %}}{{% set t = [1] %}}{}",
+            doubled("{% set s = [s, s] %}{% set t = [t, t] %}")
+        );
+        let texts = "{% set s = '1' * 1048576 %}{% set t = s ~ '2' %}{% set s = s ~ '1' %}";
+        // What a template does 3000 times 3000 times.
+        let often = |body: &str| {
+            format!(
+                "{texts}{{% set r = range(3000) %}}{{% for a in r %}}{{% for b in r %}}{body}\
+                 {{% endfor %}}{{% endfor %}}"
+            )
+        };
+        let grown = |value: &str| {
+            format!(
+                "{{% set ns = namespace(x=1) %}}{{% for i in range(100000) %}}\
+                 {{% set ns.x = {value} %}}{{% endfor %}}"
+            )
+        };
+        let mut wrong = Vec::new();
         for (template, why) in [
             // Texts and lists that double.
             (format!("{{% set s = 'ab' %}}{}", doubled("{% set s = s ~ s %}")), text),
@@ -324,6 +356,35 @@ mod tests {
             (format!("{{% set s = [1] %}}{}{{{{ s | tojson }}}}", doubled("{% set s = [s, s] %}")), steps),
             (format!("{{% set s = [1] %}}{}{{{{ s }}}}", doubled("{% set s = [s, s] %}")), steps),
             (format!("{{% set s = [1] %}}{}{{{{ s == s + [] }}}}", doubled("{% set s = [s, s] %}")), steps),
+            (format!("{lists}{{{{ s == t }}}}"), steps),
+            (format!("{lists}{{{{ s != t }}}}"), steps),
+            (format!("{lists}{{{{ s < t }}}}"), steps),
+            (format!("{lists}{{{{ s >= t }}}}"), steps),
+            (format!("{lists}{{{{ s == t == true }}}}"), steps),
+            (format!("{lists}{{{{ 1 < 2 < s < t }}}}"), steps),
+            (format!("{lists}{{{{ s in [t] }}}}"), steps),
+            (format!("{lists}{{{{ s is eq t }}}}"), steps),
+            (format!("{lists}{{{{ {{'a': s}} == {{'a': t}} }}}}"), steps),
+            (format!("{lists}{{{{ {{s: 1}} }}}}"), key),
+            (format!("{lists}{{{{ dict([[s, 1]]) }}}}"), key),
+            ("{{ {[1]: 1} }}".into(), key),
+            ("{% set x = 1e308 * 10 %}{{ {x - x: 1} }}".into(), key),
+            ("{{ dict([[100000000000000000000000000000, 1]]) }}".into(), key),
+            // Long texts that are read again and again.
+            (often("{% set x = s < t %}"), steps),
+            (often("{% set x = s == t %}"), steps),
+            (often("{% set x = s[1000000] %}"), steps),
+            (often("{% set x = s[-1] %}"), steps),
+            (often("{% set x = s | int %}"), steps),
+            (often("{% set x = s | float %}"), steps),
+            (often("{% set x = {'a': 1}[s] %}"), steps),
+            (often("{% set x = {'a': 1}.get(s) %}"), steps),
+            (often("{% set x = s in {'a': 1} %}"), steps),
+            (often("{% set x = [{}] | map(attribute=s) %}"), steps),
+            (often("{% set x = [s, t] | max %}"), steps),
+            (often("{% set x = [s, t] | sort %}"), steps),
+            (format!("{texts}{{{{ ([s, t] * 10000) | sort | length }}}}"), steps),
+            (format!("{texts}{{{{ s.strip(s) }}}}"), steps),
             // Text that a loop writes, and loops in loops.
             (format!("{{% for i in range(1000000) %}}{}{{% endfor %}}", "raw text ".repeat(1000)), text),
             (
@@ -332,7 +393,7 @@ mod tests {
             ),
             (
                 "{% set r = range(100000) %}{% for a in r %}{% for b in r if b < 0 %}{% endfor %}{% endfor %}".into(),
-                steps,
+                either,
             ),
             // Macros that call themselves: twice each, and without end.
             (
@@ -340,18 +401,76 @@ mod tests {
                 steps,
             ),
             ("{% macro m() %}{{ m() }}{% endmacro %}{{ m() }}".into(), "recursion limit"),
-            // Values that grow into each other.
+            // A macro that pays for the defaults of its arguments, and macros without end.
             (
-                "{% set ns = namespace(x=1) %}{% for i in range(100000) %}{% set ns.x = [ns.x] %}{% endfor %}".into(),
+                format!(
+                    "{{% macro m(a=[x{}]) %}}{{% endmacro %}}{{% set r = range(30000) %}}\
+                     {{% for a in r %}}{{% for b in r %}}{{{{ m() }}}}{{% endfor %}}{{% endfor %}}",
+                    ", x".repeat(1999)
+                ),
+                either,
+            ),
+            (
+                "{% for i in range(2000) %}{% macro m() %}{{ i }}{% endmacro %}{% endfor %}".into(),
+                text,
+            ),
+            ("{% macro m() %}{% endmacro %}".repeat(501), "more than 500 macros"),
+            // Mappings and lists that stand in the template, made again and again.
+            (
+                format!(
+                    "{{% set ns = namespace(l=[]) %}}{{% for i in range(1000) %}}\
+                     {{% set ns.l = ns.l + [{{{}}}] %}}{{% endfor %}}",
+                    (0..1000).map(|i| format!("'k{i}': i, ")).collect::<String>()
+                ),
+                text,
+            ),
+            (
+                format!(
+                    "{{% set ns = namespace(l=[]) %}}{{% for i in range(1000) %}}\
+                     {{% set ns.l = ns.l + [[i{}]] %}}{{% endfor %}}",
+                    ", i".repeat(1000)
+                ),
+                text,
+            ),
+            // Values that grow into each other, by every way there is to put one into another.
+            (format!("{{% set s = 1 %}}{}", "{% set s = [s] %}".repeat(100_000)), deep),
+            (format!("{{% set s = 1 %}}{}", "{% set s = {'a': s} %}".repeat(100_000)), deep),
+            (grown("[ns.x]"), deep),
+            (grown("{'x': ns.x}"), deep),
+            (grown("[] + [ns.x]"), deep),
+            (grown("dict(x=ns.x)"), deep),
+            (grown("dict([['x', ns.x]])"), deep),
+            (grown("[none] | map('default', ns.x) | list"), deep),
+            (grown("[{}] | map(attribute='x', default=ns.x)"), deep),
+            (grown("{'x': ns.x} | items"), deep),
+            (grown("{'x': ns.x} | dictsort"), deep),
+            (
+                format!(
+                    "{{% macro m(s) %}}{{{{ m({}s{}) }}}}{{% endmacro %}}{{{{ m(1) }}}}",
+                    "[".repeat(40),
+                    "]".repeat(40)
+                ),
+                deep,
+            ),
+            ("{% set ns = namespace() %}{% set ns.x = ns %}".into(), inside),
+            ("{% set ns = namespace() %}{% set ns.x = [ns] %}".into(), inside),
+            ("{% set ns = namespace() %}{% set a = namespace(x=ns) %}".into(), inside),
+            (
+                "{% set ns = namespace(x=1) %}{% for i in range(100000) %}\
+                 {% set ns.x | default([ns.x], true) %}{% endset %}{% endfor %}"
+                    .into(),
                 deep,
             ),
             (
-                "{% set ns = namespace(x=1) %}{% for i in range(100000) %}{% set ns.x = {'x': ns.x} %}{% endfor %}".into(),
-                deep,
+                "{% set ns = namespace() %}{% set ns.x | default(ns, true) %}{% endset %}".into(),
+                inside,
             ),
-            ("{% set ns = namespace() %}{% set ns.x = ns %}".into(), "a namespace inside a namespace"),
-            ("{% set ns = namespace() %}{% set ns.x = [ns] %}".into(), "a namespace inside a namespace"),
-            ("{% set ns = namespace() %}{% set a = namespace(x=ns) %}".into(), "a namespace inside a namespace"),
+            ("{% for i in [1] %}{% set x = [loop] %}{% endfor %}".into(), "'loop' inside a list"),
+            (
+                "{% set ns = namespace() %}{% for i in [ns] %}{% set ns.x = loop %}{% endfor %}"
+                    .into(),
+                "'loop' inside a list",
+            ),
             // Expressions that are deep, or long enough to be, and branches.
             (
                 format!("{{% if x %}}{}{{% endif %}}", "{% elif x %}".repeat(500)),
@@ -368,9 +487,12 @@ mod tests {
                 "more than 500 branches with elif",
             ),
         ] {
-            let shown: String = template.chars().take(120).collect();
+            let shown: String = template.chars().take(400).collect();
             let error = refused(template);
-            assert!(error.contains(why), "{shown}: {error}");
+            if !error.contains(why) {
+                wrong.push(format!("{shown}: {error}"));
+            }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 }

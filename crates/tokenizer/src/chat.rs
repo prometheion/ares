@@ -15,7 +15,7 @@ use minijinja::Value;
 
 use ares_api::{Json, Tool, ToolCall};
 
-use crate::jinja::{Program, Refused};
+use crate::jinja::{Program, Refused, given_list, given_mapping};
 
 /// Why a conversation could not be turned into a prompt.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -119,7 +119,7 @@ impl Default for ChatOptions {
 ///   `+ - * / // %`, `~`, comparisons and chains of them, `in`, `and`, `or`, `not`, `is`,
 ///   `x if c else y`, also without the `else`;
 /// - filters `abs`, `capitalize`, `count`, `default` (`d`), `dictsort`, `first`, `float`,
-///   `indent`, `int`, `items`, `join`, `last`, `length`, `list`, `lower`, `map`, `max`, `min`,
+///   `from_json`, `indent`, `int`, `items`, `join`, `last`, `length`, `list`, `lower`, `map`, `max`, `min`,
 ///   `reject`, `rejectattr`, `replace`, `reverse`, `safe`, `select`, `selectattr`, `sort`,
 ///   `string`, `sum`, `title`, `tojson`, `trim`, `unique`, `upper`;
 /// - tests `boolean`, `defined`, `divisibleby`, `eq`, `equalto`, `even`, `false`, `float`, `in`,
@@ -142,8 +142,10 @@ impl Default for ChatOptions {
 ///
 /// # Limits
 ///
-/// A template is not trusted. A rendering that makes more than 512 MiB of text, takes more than
-/// 500 million steps or nests values more than 200 deep ends with [`ChatError::Render`].
+/// A template is not trusted. Everything it does is paid for from a budget, and a rendering that
+/// makes more than 512 MiB of text, lists and mappings, takes more than 500 million steps (some
+/// seconds) or nests values more than 200 deep ends with [`ChatError::Render`]. Lists and
+/// mappings are no keys of a mapping, as in Python, and `loop` cannot be kept in one.
 pub struct ChatTemplate {
     program: Program,
     source: String,
@@ -245,10 +247,10 @@ impl ChatTemplate {
         let developer_is_system = !self.source.contains("<|channel|>");
         let messages: Vec<Value> =
             messages.iter().map(|m| message_value(m, developer_is_system)).collect();
-        set("messages", Value::from(messages));
+        set("messages", given_list(messages));
         set("enable_thinking", Value::from(options.enable_thinking));
         if !tools.is_empty() {
-            set("tools", Value::from(tools.iter().map(tool_value).collect::<Vec<_>>()));
+            set("tools", given_list(tools.iter().map(tool_value).collect()));
         }
 
         // Settings that templates read under several names. llama.cpp sets the
@@ -310,15 +312,15 @@ pub(crate) fn json_value(json: &Json) -> Value {
         Json::Uint(u) => Value::from(*u),
         Json::Float(f) => Value::from(*f),
         Json::String(s) => Value::from(s.as_str()),
-        Json::Array(items) => Value::from(items.iter().map(json_value).collect::<Vec<_>>()),
+        Json::Array(items) => given_list(items.iter().map(json_value).collect()),
         Json::Object(pairs) => {
-            Value::from_iter(pairs.iter().map(|(k, v)| (k.as_str(), json_value(v))))
+            given_mapping(pairs.iter().map(|(k, v)| (Value::from(k.as_str()), json_value(v))))
         }
     }
 }
 
 fn object<'a>(pairs: impl IntoIterator<Item = (&'a str, Value)>) -> Value {
-    Value::from_iter(pairs)
+    given_mapping(pairs.into_iter().map(|(name, value)| (Value::from(name), value)))
 }
 
 /// The shape of a tool in the OpenAI API, which is the shape llama.cpp gives
@@ -373,7 +375,7 @@ fn message_value(message: &Message, developer_is_system: bool) -> Value {
                 object(fields)
             })
             .collect();
-        fields.push(("tool_calls", Value::from(calls)));
+        fields.push(("tool_calls", given_list(calls)));
     }
     object(fields)
 }

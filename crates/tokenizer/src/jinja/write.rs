@@ -13,11 +13,7 @@ use crate::json::{float_json, float_repr, write_string};
 /// How an expression `{{ ... }}` is written into the prompt: strings and
 /// numbers as they are, booleans as Python writes them, a list as its items one
 /// after the other; none, undefined and mappings write nothing.
-pub(super) fn write_value(
-    out: &mut minijinja::Output,
-    value: &Value,
-    depth: usize,
-) -> Result<(), Error> {
+pub(super) fn write_value(out: &mut minijinja::Output, value: &Value) -> Result<(), Error> {
     match value.kind() {
         ValueKind::Undefined | ValueKind::None | ValueKind::Map => budget::steps(1),
         ValueKind::Bool | ValueKind::Number | ValueKind::String => {
@@ -26,10 +22,9 @@ pub(super) fn write_value(
             out.write_str(&text).map_err(|_| Error::from(ErrorKind::WriteFailure))
         }
         ValueKind::Seq | ValueKind::Iterable => {
-            budget::depth(depth)?;
             for item in value.try_iter()? {
                 budget::visit()?;
-                write_value(out, &item, depth + 1)?;
+                write_value(out, &item)?;
             }
             Ok(())
         }
@@ -48,7 +43,7 @@ pub(super) fn text_of(value: &Value) -> Result<Cow<'_, str>, Error> {
         ValueKind::Number => Cow::Owned(number_text(value, float_repr)?),
         _ => {
             let mut text = String::new();
-            write_repr(&mut text, value, 0)?;
+            write_repr(&mut text, value)?;
             Cow::Owned(text)
         }
     })
@@ -63,7 +58,7 @@ fn number_text(value: &Value, float: fn(f64) -> String) -> Result<String, Error>
 }
 
 /// Python's `repr(value)`.
-fn write_repr(out: &mut String, value: &Value, depth: usize) -> Result<(), Error> {
+fn write_repr(out: &mut String, value: &Value) -> Result<(), Error> {
     budget::visit()?;
     let from = out.len();
     match value.kind() {
@@ -91,27 +86,26 @@ fn write_repr(out: &mut String, value: &Value, depth: usize) -> Result<(), Error
             return Ok(());
         }
         ValueKind::Seq | ValueKind::Iterable => {
-            budget::depth(depth)?;
             out.push('[');
             for (i, item) in value.try_iter()?.enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write_repr(out, &item, depth + 1)?;
+                write_repr(out, &item)?;
             }
             out.push(']');
             return budget::bytes(2);
         }
         ValueKind::Map => {
-            budget::depth(depth)?;
             out.push('{');
-            for (i, key) in value.try_iter()?.enumerate() {
+            let pairs = value.as_object().and_then(|object| object.try_iter_pairs());
+            for (i, (key, item)) in pairs.into_iter().flatten().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write_repr(out, &key, depth + 1)?;
+                write_repr(out, &key)?;
                 out.push_str(": ");
-                write_repr(out, &value.get_item(&key)?, depth + 1)?;
+                write_repr(out, &item)?;
             }
             out.push('}');
             return budget::bytes(4);
@@ -181,7 +175,6 @@ impl JsonStyle {
             ValueKind::Number => out.push_str(&number_text(value, float_json)?),
             ValueKind::String => return self.string(out, value.as_str().unwrap_or_default()),
             ValueKind::Seq | ValueKind::Iterable => {
-                budget::depth(depth)?;
                 out.push('[');
                 let mut any = false;
                 for item in value.try_iter()? {
@@ -199,10 +192,9 @@ impl JsonStyle {
                 out.push(']');
             }
             ValueKind::Map => {
-                budget::depth(depth)?;
                 out.push('{');
                 let mut any = false;
-                let mut member = |key: &Value| {
+                let mut member = |(key, item): (Value, Value)| {
                     let name = key.as_str().ok_or_else(|| {
                         unsupported("a mapping with keys that are not strings in tojson")
                     })?;
@@ -215,14 +207,18 @@ impl JsonStyle {
                     self.string(out, name)?;
                     budget::bytes(self.behind_key.len())?;
                     out.push_str(&self.behind_key);
-                    self.write(out, &value.get_item(key)?, depth + 1)
+                    self.write(out, &item, depth + 1)
                 };
+                let pairs = value.as_object().and_then(|object| object.try_iter_pairs());
+                let mut pairs = pairs.into_iter().flatten();
                 if self.sort_keys {
-                    let mut keys: Vec<Value> = value.try_iter()?.collect();
-                    keys.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-                    keys.iter().try_for_each(&mut member)?;
+                    budget::items(value.len().unwrap_or(0).saturating_mul(2))?;
+                    let mut pairs: Vec<(Value, Value)> = pairs.collect();
+                    budget::sort(pairs.iter().map(|(key, _)| key))?;
+                    pairs.sort_by(|(a, _), (b, _)| a.as_str().cmp(&b.as_str()));
+                    pairs.into_iter().try_for_each(&mut member)?;
                 } else {
-                    value.try_iter()?.try_for_each(|key| member(&key))?;
+                    pairs.try_for_each(&mut member)?;
                 }
                 if any {
                     self.line(out, depth)?;

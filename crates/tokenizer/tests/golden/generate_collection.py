@@ -8,7 +8,8 @@ reftpl is tools/reference/reftpl, built from the llama.cpp revision that ../temp
 names. The file has one line per template: its name, and for each conversation, in the order of
 the requests, the FNV-1a hash (64 bits) of the prompt or `-` where the template refuses the
 conversation, separated by tabs. The date of today, which some templates write, counts as
-`<date>` in the forms the templates give it. --show prints one prompt instead.
+`<date>` in the forms the templates give it. A template that asks `strftime_now is defined` is told
+no, as this crate tells it. --show prints one prompt instead.
 """
 
 import argparse
@@ -39,6 +40,7 @@ def main():
     lines = []
     for name in names:
         template = open(os.path.join(folder, name), encoding="utf8", newline="").read()
+        template = template.replace("strftime_now is defined", "false")
         text = "".join(json.dumps({**request, "template": template}) + "\n" for request in requests)
         out = subprocess.run([args.reftpl], input=text, capture_output=True, text=True, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
         results = [json.loads(line) for line in out.stdout.split("\n") if line]

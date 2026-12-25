@@ -296,8 +296,6 @@ fn refuses_templates_that_use_what_is_not_supported_and_says_what_and_where() {
         ("{{ x | map('wordwrap') }}", "the filter 'wordwrap'"),
         ("{{ x | map(f) }}", "a filter it does not spell out"),
         ("{{ x | selectattr('a', 'callable') }}", "the test 'callable'"),
-        ("{{ strftime_now(x) }}", "a format it does not spell out"),
-        ("{{ strftime_now('%Z') }}", "'%Z' in the format of 'strftime_now'"),
     ];
     for (template, what) in cases {
         match ChatTemplate::new(template, "", "") {
@@ -433,6 +431,13 @@ fn a_template_that_asks_for_the_clock_goes_without() {
     )
     .unwrap();
     assert_eq!(output, "no clock|none|26 Jul 2024");
+    // A format that is not known matters only where the call runs.
+    for call in ["strftime_now(date_format)", "strftime_now('%c')"] {
+        let asked = format!("{{% if strftime_now is defined %}}{{{{ {call} }}}}{{% endif %}}ok");
+        assert_eq!(render(&asked, &[user("x")], &no_prompt()).unwrap(), "ok");
+    }
+    let error = render("{{ strftime_now('%c') }}", &[user("x")], &no_prompt()).unwrap_err();
+    assert!(error.to_string().contains("'%c' in the format of 'strftime_now'"), "{error}");
     let date = render("{{ strftime_now('%Y-%m-%d') }}", &[user("x")], &no_prompt()).unwrap();
     let year: u32 = date.split('-').next().unwrap().parse().unwrap();
     assert!(date.len() == 10 && year >= 2026, "{date}");
@@ -660,6 +665,17 @@ fn runs_the_wider_dialect_as_llama_cpp_and_python_do() {
             "3|-4|3.5|2|-2|1.5",
         ),
         ("{{ 1 < 2 < 3 }}{{ 3 > 2 > 5 }}{{ 1 == 1 == 2 }}", "TrueFalseFalse"),
+        (
+            "{% set a, b = 1, 2 %}{{ a < b }}{{ a > b }}{{ a <= a }}{{ b >= a }}{{ a != b }}{{ a == b }}\
+             {{ a < b <= b != a }}{{ [a, 2] < [a, 3] }}{{ 'b' > 'a' ~ a }}",
+            "TrueFalseTrueTrueTrueFalseTrueTrueTrue",
+        ),
+        (
+            "{% set i = 1 %}{% set k = 'b' %}{% set m = {'a': 1, k: [2], 3: 4, 'a': 5} %}\
+             {{ m[k][0] }}{{ m[3] }}{{ m[nope] }}{{ m | length }}{{ 'äöü'[i] }}{{ 'äöü'[-1] }}{{ 'a'[9] }}\
+             {{ [i, 7][-i] }}{{ nope[i] }}{{ m | tojson if false else m | list }}{{ [1] in m }}{{ 3 in m }}",
+            "243öü7ab3FalseTrue",
+        ),
         ("{{ 'ab' * 2 }}|{{ 2 * 'ab' }}|{{ 'ab' * -1 }}|{{ [1] + [2, 3] }}", "abab|abab||123"),
         (
             "{{ 'a' ~ 1 ~ 2.5 ~ true }}|{{ 0.123456789 }}|{{ 'x' ~ [1, 'a'] }}",

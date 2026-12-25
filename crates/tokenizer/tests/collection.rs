@@ -4,7 +4,8 @@
 //! that do not load, each with what it uses, and the prompts that differ from llama.cpp's, each
 //! with why. Every other template loads and gives llama.cpp's prompts for the conversations of
 //! `golden/collection_requests.jsonl`, and refuses those llama.cpp refuses
-//! (`golden/collection.txt`, written by `golden/generate_collection.py`).
+//! (`golden/collection.txt`, written by `golden/generate_collection.py`). A template that asks
+//! `strftime_now is defined` is told no in both.
 
 mod common;
 
@@ -28,26 +29,11 @@ const REFUSED: &[(&str, &str)] = &[
 ];
 
 /// The conversations a template renders otherwise than llama.cpp, by their labels, and why.
-const DIFFERENT: &[(&str, &[&str], &str)] = &[
-    (
-        "meetkai-functionary-medium-v3.2.jinja",
-        &["calls"],
-        "`{'y': 'a\\nb'}|string`: the line break is escaped as in Python, llama.cpp writes it",
-    ),
-    (
-        "meta-llama-Llama-3.2-3B-Instruct.jinja",
-        &["chat", "tools", "thinking", "no thinking", "one side"],
-        CLOCK,
-    ),
-    (
-        "muse-glimmer-1.5.jinja",
-        &["chat", "tools", "calls", "thinking", "no thinking", "one side"],
-        CLOCK,
-    ),
-    ("muse-glimmer.jinja", &["tools", "thinking", "no thinking", "one side"], CLOCK),
-    ("muse-spark.jinja", &["chat", "tools", "calls", "thinking", "no thinking", "one side"], CLOCK),
-];
-const CLOCK: &str = "it asks `strftime_now is defined` and goes without today's date";
+const DIFFERENT: &[(&str, &[&str], &str)] = &[(
+    "meetkai-functionary-medium-v3.2.jinja",
+    &["calls"],
+    "`{'y': 'a\\nb'}|string`: the line break is escaped as in Python, llama.cpp writes it",
+)];
 
 fn tests_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests")

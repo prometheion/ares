@@ -11,25 +11,25 @@ use std::collections::HashSet;
 use minijinja::value::{Kwargs, ValueKind};
 use minijinja::{Environment, Error, ErrorKind, State, Value};
 
-use super::list::Nesting;
+use super::list::{Nesting, joined, list, mapping};
 use super::write::{JsonStyle, text_of, write_value};
-use super::{budget, clock, list};
+use super::{budget, clock};
 
 /// Adds everything to `env`. The names no template can write are the operators' and those that
 /// [`super::translate`](mod@super::translate) puts in.
 pub(super) fn register(env: &mut Environment<'static>) {
-    env.set_formatter(|out, _, value| write_value(out, value, 0));
+    env.set_formatter(|out, _, value| write_value(out, value));
     env.set_unknown_method_callback(|_, value, name, args| call_method(value, name, args));
 
     env.add_function("dict", dict);
     env.add_function("namespace", namespace);
     env.add_function("raise_exception", raise_exception);
     env.add_function("range", range);
-    env.add_function("strftime now", |format: &str| clock::write(format, clock::now()));
+    env.add_function("strftime now", strftime_now);
 
     env.add_filter("each", each);
-    env.add_filter("pay", |_: &Value, steps: usize, text: usize| {
-        budget::steps(steps).and_then(|()| budget::bytes(text))
+    env.add_filter("pay", |_: &Value, steps: usize, bytes: usize| {
+        budget::steps(steps).and_then(|()| budget::bytes(bytes))
     });
     env.add_filter("kept", kept);
     env.add_filter("~", concat);
@@ -40,6 +40,18 @@ pub(super) fn register(env: &mut Environment<'static>) {
     env.add_filter("%", |a: &Value, b: &Value| divide("%", a, b));
     env.add_filter("in", |needle: &Value, hay: &Value| contains(hay, needle));
     env.add_filter("==", equal);
+    env.add_filter("<", |a: &Value, b: &Value| ordered(a, b).map(Ordering::is_lt));
+    env.add_filter("<=", |a: &Value, b: &Value| ordered(a, b).map(Ordering::is_le));
+    env.add_filter(">", |a: &Value, b: &Value| ordered(a, b).map(Ordering::is_gt));
+    env.add_filter(">=", |a: &Value, b: &Value| ordered(a, b).map(Ordering::is_ge));
+    env.add_filter("a<b<c", chained);
+    env.add_filter("[,]", |items: &[Value]| written(items).and_then(list));
+    env.add_filter("{:}", |parts: &[Value]| {
+        mapping(
+            parts.as_chunks().0.iter().map(|[key, value]| (key.clone(), value.clone())).collect(),
+        )
+    });
+    env.add_filter("[.]", item);
     env.add_filter("[:]", slice);
 
     env.add_filter("abs", absolute);
@@ -120,19 +132,22 @@ fn invalid(what: impl Into<Cow<'static, str>>) -> Error {
     Error::new(ErrorKind::InvalidOperation, what)
 }
 
-/// Checks a value that a namespace is to keep. Lists and mappings can then not grow into each
-/// other without end, and a namespace not into itself, whatever loop the assignment is in: such a
-/// value could not be dropped.
+/// Checks a value that a namespace is to keep: none in which a namespace lies, which could be
+/// this one. Such a value would hold itself and never be dropped.
 fn kept(value: Value) -> Result<Value, Error> {
-    let nesting = Nesting::of(&value)?;
-    if nesting.namespace {
+    if Nesting::of(&value)?.namespace {
         return Err(unsupported("a namespace inside a namespace"));
     }
-    budget::depth(nesting.depth)?;
     Ok(value)
 }
 
 // ---- Lists ----
+
+/// The items of a list that the template writes out.
+fn written(items: &[Value]) -> Result<Vec<Value>, Error> {
+    budget::items(items.len())?;
+    Ok(items.to_vec())
+}
 
 /// The items of a list, paid for; none for an undefined value or none. `what` names the
 /// operation in the error for a value that is no list.
@@ -148,29 +163,29 @@ fn items_of(value: &Value, what: &str) -> Result<Vec<Value>, Error> {
 }
 
 /// `for x in value`: the value, after paying for a pass of the loop with each of its items, which
-/// takes `steps` and writes `text` bytes of the template.
-fn each(value: Value, steps: usize, text: usize) -> Result<Value, Error> {
+/// takes `steps` and makes `bytes` that nothing in it pays for.
+fn each(value: Value, steps: usize, bytes: usize) -> Result<Value, Error> {
     // A loop over a string goes by its characters, and knows how many there are.
     let value = match value.as_str() {
-        Some(text) => Value::from(characters(text)?),
+        Some(text) => list(characters(text)?)?,
         None => value,
     };
     let count = value.len().unwrap_or(0);
     budget::steps(count.saturating_mul(steps))?;
-    budget::bytes(count.saturating_mul(text))?;
+    budget::bytes(count.saturating_mul(bytes))?;
     Ok(value)
 }
 
 /// `|list`.
-fn to_list(value: &Value) -> Result<Vec<Value>, Error> {
-    match value.kind() {
-        ValueKind::String => characters(value.as_str().unwrap_or_default()),
+fn to_list(value: &Value) -> Result<Value, Error> {
+    list(match value.kind() {
+        ValueKind::String => characters(value.as_str().unwrap_or_default())?,
         ValueKind::Map => {
             budget::items(value.len().unwrap_or(0))?;
-            Ok(value.try_iter()?.collect())
+            value.try_iter()?.collect()
         }
-        _ => items_of(value, "the filter list"),
-    }
+        _ => items_of(value, "the filter list")?,
+    })
 }
 
 fn characters(text: &str) -> Result<Vec<Value>, Error> {
@@ -198,10 +213,10 @@ fn end_of(value: &Value, first: bool) -> Result<Value, Error> {
     }
 }
 
-fn reverse(value: &Value) -> Result<Vec<Value>, Error> {
+fn reverse(value: &Value) -> Result<Value, Error> {
     let mut items = items_of(value, "the filter reverse")?;
     items.reverse();
-    Ok(items)
+    list(items)
 }
 
 /// `value[start:stop:step]` as Python slices: a list of a list, and of a string its characters.
@@ -236,9 +251,9 @@ fn slice(value: &Value, start: &Value, stop: &Value, step: &Value) -> Result<Val
             Ok(Value::from(sliced(&chars, start, stop, step).into_iter().collect::<String>()))
         }
         ValueKind::Seq | ValueKind::Iterable => {
-            Ok(Value::from(sliced(&items_of(value, "[:]")?, start, stop, step)))
+            list(sliced(&items_of(value, "[:]")?, start, stop, step))
         }
-        ValueKind::Undefined => Ok(Value::from(Vec::<Value>::new())),
+        ValueKind::Undefined => list(Vec::new()),
         kind => Err(unsupported(format!("[:] on a {kind}"))),
     }
 }
@@ -274,7 +289,7 @@ fn sliced<T: Clone>(items: &[T], start: Option<i64>, stop: Option<i64>, step: i6
 }
 
 /// `range(stop)`, `range(start, stop)`, `range(start, stop, step)`: a list.
-fn range(first: i64, second: Option<i64>, step: Option<i64>) -> Result<Vec<Value>, Error> {
+fn range(first: i64, second: Option<i64>, step: Option<i64>) -> Result<Value, Error> {
     let (start, stop) = second.map_or((0, first), |stop| (first, stop));
     let step = step.unwrap_or(1);
     let (low, high) = match step {
@@ -287,13 +302,27 @@ fn range(first: i64, second: Option<i64>, step: Option<i64>) -> Result<Vec<Value
     budget::items(count)?;
     // Each number lies between the bounds, though its distance from the start may not fit.
     let number = |i: usize| start.wrapping_add(step.wrapping_mul(i as i64));
-    Ok((0..count).map(|i| Value::from(number(i))).collect())
+    list((0..count).map(|i| Value::from(number(i))).collect())
+}
+
+/// `value[key]`: an item of a list, a character of a text or the value of a key. What is not
+/// there is undefined, also in something undefined.
+fn item(value: &Value, key: &Value) -> Result<Value, Error> {
+    match value.kind() {
+        ValueKind::Undefined => return Ok(Value::UNDEFINED),
+        // The place of a character is found by counting those before it.
+        ValueKind::String => budget::read(value.as_str().map_or(0, str::len))?,
+        ValueKind::Map if !budget::key(key)? => return Ok(Value::UNDEFINED),
+        _ => {}
+    }
+    value.get_item(key)
 }
 
 /// `item[name]`, where a text can lead through several (`function.name`) and digits count in a
 /// list.
 fn attribute(item: &Value, name: &Value) -> Result<Value, Error> {
-    let Some(path) = name.as_str() else { return item.get_item(name) };
+    let Some(path) = name.as_str() else { return self::item(item, name) };
+    budget::read(path.len())?;
     let mut found = item.clone();
     for part in path.split('.') {
         found = match (found.kind(), part.parse::<usize>()) {
@@ -306,7 +335,7 @@ fn attribute(item: &Value, name: &Value) -> Result<Value, Error> {
 }
 
 /// `|map('filter', ...)` and `|map(attribute='name', default=...)`.
-fn map(state: &State, value: &Value, args: &[Value]) -> Result<Vec<Value>, Error> {
+fn map(state: &State, value: &Value, args: &[Value]) -> Result<Value, Error> {
     let items = items_of(value, "the filter map")?;
     let Some((first, rest)) = args.split_first() else {
         return Err(unsupported("the filter map without arguments"));
@@ -315,43 +344,40 @@ fn map(state: &State, value: &Value, args: &[Value]) -> Result<Vec<Value>, Error
         budget::steps(items.len() * 4)?;
         let mut args = vec![Value::UNDEFINED];
         args.extend_from_slice(rest);
-        return items
+        let made: Result<_, Error> = items
             .into_iter()
             .map(|item| {
                 args[0] = item;
                 state.apply_filter(filter, &args)
             })
             .collect();
+        return list(made?);
     }
     let kwargs = Kwargs::try_from(first.clone())?;
     let name: Value = kwargs.get("attribute")?;
     let default = if kwargs.has("default") { kwargs.get("default")? } else { Value::UNDEFINED };
     kwargs.assert_all_used()?;
-    items
+    let found: Result<_, Error> = items
         .iter()
         .map(|item| {
             let found = attribute(item, &name)?;
             Ok(if found.is_undefined() { default.clone() } else { found })
         })
-        .collect()
+        .collect();
+    list(found?)
 }
 
 /// `|select` and `|reject` (`by_attribute` false: `args` is the list and a test with its
 /// arguments), `|selectattr` and `|rejectattr` (the attribute comes before the test): the items
 /// for which the test, or without one the truth of the value, is `keep`.
-fn select(
-    state: &State,
-    args: &[Value],
-    by_attribute: bool,
-    keep: bool,
-) -> Result<Vec<Value>, Error> {
-    let (list, mut rest) = args.split_first().ok_or(ErrorKind::MissingArgument)?;
+fn select(state: &State, args: &[Value], by_attribute: bool, keep: bool) -> Result<Value, Error> {
+    let (value, mut rest) = args.split_first().ok_or(ErrorKind::MissingArgument)?;
     let mut name = None;
     if by_attribute {
         let (first, others) = rest.split_first().ok_or(ErrorKind::MissingArgument)?;
         (name, rest) = (Some(first), others);
     }
-    let mut kept = items_of(list, "a filter that selects")?;
+    let mut kept = items_of(value, "a filter that selects")?;
     budget::steps(kept.len() * 4)?;
     let mut test_args = vec![Value::UNDEFINED];
     test_args.extend(rest.iter().skip(1).cloned());
@@ -382,7 +408,7 @@ fn select(
             }
         }
     });
-    failed.map_or(Ok(kept), Err)
+    failed.map_or_else(|| list(kept), Err)
 }
 
 /// The order of two keys: numbers by their value and strings by their bytes, as llama.cpp
@@ -398,7 +424,7 @@ fn order(a: &Value, b: &Value) -> Option<Ordering> {
 
 /// Sorts the items by their keys. Items with equal keys keep their order (llama.cpp's order of
 /// such items is not defined).
-fn sorted(keyed: Vec<(Value, Value)>, reverse: bool, what: &str) -> Result<Vec<Value>, Error> {
+fn sorted(keyed: Vec<(Value, Value)>, reverse: bool, what: &str) -> Result<Value, Error> {
     let mut keyed = keyed;
     let first = keyed.first().map(|(key, _)| key.clone());
     for (key, _) in &keyed {
@@ -409,16 +435,16 @@ fn sorted(keyed: Vec<(Value, Value)>, reverse: bool, what: &str) -> Result<Vec<V
             )));
         }
     }
-    budget::steps(keyed.len() * (keyed.len().max(1).ilog2() as usize + 1))?;
+    budget::sort(keyed.iter().map(|(key, _)| key))?;
     keyed.sort_by(|(a, _), (b, _)| {
         let order = order(a, b).unwrap_or(Ordering::Equal);
         if reverse { order.reverse() } else { order }
     });
-    Ok(keyed.into_iter().map(|(_, item)| item).collect())
+    list(keyed.into_iter().map(|(_, item)| item).collect())
 }
 
 /// `|sort`, `|sort(reverse=true)`, `|sort(attribute='name')`.
-fn sort(value: &Value, reverse: Option<&Value>, kwargs: Kwargs) -> Result<Vec<Value>, Error> {
+fn sort(value: &Value, reverse: Option<&Value>, kwargs: Kwargs) -> Result<Value, Error> {
     let reverse = match reverse {
         Some(reverse) => reverse.is_true(),
         None => kwargs.get::<Option<Value>>("reverse")?.is_some_and(|r| r.is_true()),
@@ -440,13 +466,13 @@ fn sort(value: &Value, reverse: Option<&Value>, kwargs: Kwargs) -> Result<Vec<Va
 }
 
 /// `|dictsort`, `|dictsort(by='value')`, `|dictsort(reverse=true)`: pairs of key and value.
-fn dictsort(value: &Value, kwargs: Kwargs) -> Result<Vec<Value>, Error> {
+fn dictsort(value: &Value, kwargs: Kwargs) -> Result<Value, Error> {
     let by: Option<String> = kwargs.get("by")?;
     let reverse: Option<Value> = kwargs.get("reverse")?;
     let _case_sensitive: Option<Value> = kwargs.get("case_sensitive")?;
     kwargs.assert_all_used()?;
     let by_value = by.as_deref() == Some("value");
-    let keyed: Result<Vec<_>, Error> = items(value)?
+    let keyed: Result<Vec<_>, Error> = pairs(value)?
         .into_iter()
         .map(|pair| Ok((pair.get_item_by_index(usize::from(by_value))?, pair)))
         .collect();
@@ -465,6 +491,9 @@ fn extreme(value: &Value, kwargs: Kwargs, wanted: Ordering) -> Result<Value, Err
             Some(name) => attribute(&item, name)?,
             None => item.clone(),
         };
+        if let Some((than, _)) = &best {
+            comparison(&key, than)?;
+        }
         let better = match &best {
             None => true,
             Some((than, _)) => {
@@ -504,7 +533,7 @@ fn sum(value: &Value, kwargs: Kwargs) -> Result<Value, Error> {
 /// `|unique(case_sensitive=false)`: the items of a list without repeats, keeping the first of
 /// each, comparing strings by case when `case_sensitive` is false. Values of different types
 /// stay apart, as Python keeps `1`, `'1'` and `true`.
-fn unique(value: &Value, kwargs: Kwargs) -> Result<Vec<Value>, Error> {
+fn unique(value: &Value, kwargs: Kwargs) -> Result<Value, Error> {
     #[derive(PartialEq, Eq, Hash)]
     enum Key {
         None,
@@ -540,7 +569,7 @@ fn unique(value: &Value, kwargs: Kwargs) -> Result<Vec<Value>, Error> {
             out.push(item);
         }
     }
-    Ok(out)
+    list(out)
 }
 
 /// `|join(separator='', attribute=...)`.
@@ -572,53 +601,71 @@ fn join(value: &Value, separator: Option<&Value>, kwargs: Kwargs) -> Result<Stri
 
 // ---- Mappings ----
 
-fn items(value: &Value) -> Result<Vec<Value>, Error> {
+/// The pairs of key and value of a mapping, each a list; none for an undefined value or none.
+fn pairs(value: &Value) -> Result<Vec<Value>, Error> {
     match value.kind() {
         ValueKind::Undefined | ValueKind::None => Ok(Vec::new()),
         ValueKind::Map => {
-            budget::items(value.len().unwrap_or(0).saturating_mul(4))?;
-            value
-                .try_iter()?
-                .map(|key| {
-                    let item = value.get_item(&key)?;
-                    Ok(Value::from(vec![key, item]))
-                })
-                .collect()
+            let entries = entries(value)?;
+            entries.into_iter().map(|(key, item)| list(vec![key, item])).collect()
         }
         kind => Err(unsupported(format!("the filter items on a {kind}"))),
     }
 }
 
+fn items(value: &Value) -> Result<Value, Error> {
+    list(pairs(value)?)
+}
+
+/// The keys and values of a mapping, paid for.
+fn entries(value: &Value) -> Result<Vec<(Value, Value)>, Error> {
+    budget::items(value.len().unwrap_or(0).saturating_mul(2))?;
+    let entries = value.as_object().and_then(|object| object.try_iter_pairs());
+    Ok(entries.into_iter().flatten().collect())
+}
+
 /// `dict(a=1)`, `dict(pairs)`, `dict(mapping, a=1)`.
 fn dict(first: Option<&Value>, kwargs: Kwargs) -> Result<Value, Error> {
-    let mut pairs = Vec::new();
+    let mut all = Vec::new();
     match first {
         None => {}
-        Some(first) if first.kind() == ValueKind::Map => {
-            budget::items(first.len().unwrap_or(0).saturating_mul(2))?;
-            for key in first.try_iter()? {
-                let item = first.get_item(&key)?;
-                pairs.push((key, item));
-            }
-        }
+        Some(first) if first.kind() == ValueKind::Map => all = entries(first)?,
         Some(first) => {
             for pair in items_of(first, "dict()")? {
                 if pair.len() != Some(2) || pair.kind() != ValueKind::Seq {
                     return Err(unsupported("dict() of a list whose items are not pairs"));
                 }
-                pairs.push((pair.get_item_by_index(0)?, pair.get_item_by_index(1)?));
+                all.push((pair.get_item_by_index(0)?, pair.get_item_by_index(1)?));
             }
         }
     }
     for name in kwargs.args() {
-        pairs.push((Value::from(name), kwargs.peek(name)?));
+        all.push((Value::from(name), kwargs.peek(name)?));
     }
-    Ok(Value::from_iter(pairs))
+    mapping(all)
 }
 
 /// `namespace(...)`, whose values must be such that it can keep them.
 fn namespace(values: Option<Value>) -> Result<Value, Error> {
-    minijinja::functions::namespace(values.map(kept).transpose()?)
+    if let Some(values) = &values
+        && values.kind() == ValueKind::Map
+    {
+        for (_, value) in entries(values)? {
+            kept(value)?;
+        }
+        budget::mapping(values.len().unwrap_or(0))?;
+    }
+    minijinja::functions::namespace(values)
+}
+
+/// `strftime_now(format)`: the date and the time, in UTC.
+fn strftime_now(format: &str) -> Result<String, Error> {
+    if let Some(conversion) = clock::unknown(format) {
+        return Err(unsupported(format!("'{conversion}' in the format of 'strftime_now'")));
+    }
+    // The longest text for a conversion of two bytes is that of `%F`.
+    budget::bytes(format.len().saturating_mul(5))?;
+    Ok(clock::write(format, clock::now()))
 }
 
 fn raise_exception(message: &Value) -> Result<Value, Error> {
@@ -716,7 +763,7 @@ fn add(parts: &[Value]) -> Result<Value, Error> {
             return append(added_text(&sum)?.into_owned(), &others[i..], added_text);
         }
         sum = if is_list(&sum) && is_list(other) {
-            list::joined(&sum, other)?
+            joined(&sum, other)?
         } else {
             match numbers(&sum, other) {
                 Some(Pair::Int(a, b)) => whole(a.checked_add(b))?,
@@ -745,7 +792,7 @@ fn multiply(a: &Value, b: &Value) -> Result<Value, Error> {
         }
         budget::items(long.len().unwrap_or(0).saturating_mul(count))?;
         let items = items_of(long, "*")?;
-        return Ok(Value::from(vec![items; count].concat()));
+        return list(vec![items; count].concat());
     }
     match numbers(a, b) {
         Some(Pair::Int(a, b)) => whole(a.checked_mul(b)),
@@ -786,30 +833,62 @@ fn divide(operator: &str, a: &Value, b: &Value) -> Result<Value, Error> {
     }
 }
 
-/// `a == b`, paid for by what may have to be compared.
-fn equal(a: &Value, b: &Value) -> Result<bool, Error> {
+/// Pays for the comparison of two values: for what the shorter of two texts, or a list or a
+/// mapping, holds.
+fn comparison(a: &Value, b: &Value) -> Result<(), Error> {
     if let (Some(a), Some(b)) = (a.as_str(), b.as_str()) {
-        if a.len() == b.len() {
-            budget::bytes(a.len())?;
-        }
-    } else if a.kind() == b.kind()
-        && let (Some(a), Some(_)) = (a.as_object(), b.as_object())
-    {
-        budget::steps(weight(&Value::from(a.clone()), 0)?)?;
+        budget::read(a.len().min(b.len()))
+    } else if a.kind() == b.kind() && a.as_object().is_some() {
+        budget::steps(weight(a)?)
+    } else {
+        Ok(())
     }
+}
+
+/// `a == b`.
+fn equal(a: &Value, b: &Value) -> Result<bool, Error> {
+    comparison(a, b)?;
     Ok(a == b)
 }
 
+/// The order of any two values, as MiniJinja has it.
+fn ordered(a: &Value, b: &Value) -> Result<Ordering, Error> {
+    comparison(a, b)?;
+    Ok(a.cmp(b))
+}
+
+/// `a < b == c`: the first value, and an operator and a value for each comparison.
+fn chained(values: &[Value]) -> Result<bool, Error> {
+    let (mut left, others) = values.split_first().ok_or(ErrorKind::MissingArgument)?;
+    for [operator, right] in others.as_chunks().0 {
+        let holds = match operator.as_str().unwrap_or_default() {
+            "<" => ordered(left, right)?.is_lt(),
+            "<=" => ordered(left, right)?.is_le(),
+            ">" => ordered(left, right)?.is_gt(),
+            ">=" => ordered(left, right)?.is_ge(),
+            "==" => equal(left, right)?,
+            _ => !equal(left, right)?,
+        };
+        if !holds {
+            return Ok(false);
+        }
+        left = right;
+    }
+    Ok(true)
+}
+
 /// How much there is in a value: its items, and theirs.
-fn weight(value: &Value, depth: usize) -> Result<usize, Error> {
+fn weight(value: &Value) -> Result<usize, Error> {
+    budget::visit()?;
     let mut sum = 1 + value.as_str().map_or(0, str::len) / 16;
-    if value.as_object().is_some() {
-        budget::depth(depth)?;
-        let is_map = value.kind() == ValueKind::Map;
+    if value.kind() == ValueKind::Map {
+        let pairs = value.as_object().and_then(|object| object.try_iter_pairs());
+        for (key, item) in pairs.into_iter().flatten() {
+            sum += weight(&key)? + weight(&item)?;
+        }
+    } else if value.as_object().is_some() {
         for item in value.try_iter()? {
-            budget::visit()?;
-            let item = if is_map { value.get_item(&item)? } else { item };
-            sum += weight(&item, depth + 1)?;
+            sum += weight(&item)?;
         }
     }
     Ok(sum)
@@ -821,14 +900,10 @@ fn contains(hay: &Value, needle: &Value) -> Result<bool, Error> {
         ValueKind::Undefined => Ok(false),
         ValueKind::String => {
             let hay = hay.as_str().unwrap_or_default();
-            // A search reads many bytes at once.
-            budget::steps(1 + hay.len() / 16)?;
+            budget::read(hay.len())?;
             Ok(hay.contains(&*text_of(needle)?))
         }
-        ValueKind::Map => match needle.kind() {
-            ValueKind::Undefined => Ok(false),
-            _ => Ok(!hay.get_item(needle)?.is_undefined()),
-        },
+        ValueKind::Map => Ok(!needle.is_undefined() && !item(hay, needle)?.is_undefined()),
         ValueKind::Seq | ValueKind::Iterable => {
             for item in hay.try_iter()? {
                 budget::visit()?;
@@ -881,7 +956,9 @@ fn int(value: &Value, default: Option<i64>, kwargs: Kwargs) -> Result<i64, Error
         ValueKind::Number if value.is_integer() => value.as_i64(),
         ValueKind::Number => f64::try_from(value.clone()).ok().and_then(cut),
         ValueKind::String => {
-            let text = value.as_str().unwrap_or_default().trim_matches(is_space);
+            let text = value.as_str().unwrap_or_default();
+            budget::read(text.len().saturating_mul(4))?;
+            let text = text.trim_matches(is_space);
             let whole = i64::from_str_radix(text, base).ok();
             whole.or_else(|| decimal(text).filter(|_| base == 10).and_then(cut))
         }
@@ -894,6 +971,7 @@ fn int(value: &Value, default: Option<i64>, kwargs: Kwargs) -> Result<i64, Error
 fn float(value: &Value, default: Option<f64>, kwargs: Kwargs) -> Result<f64, Error> {
     let default = default.or(kwargs.get("default")?).unwrap_or(0.0);
     kwargs.assert_all_used()?;
+    budget::read(value.as_str().map_or(0, str::len).saturating_mul(4))?;
     let found = match numbers(value, &Value::from(0.0)) {
         Some(Pair::Float(a, _)) => Some(a),
         _ => value.as_str().and_then(|text| decimal(text.trim_matches(is_space))),
@@ -936,6 +1014,8 @@ fn strip(text: &str, left: bool, right: bool, chars: Option<&str>) -> Result<Val
         None => is_space(c),
     };
     budget::bytes(text.len())?;
+    // Each character at the ends is looked for in `chars`.
+    budget::read(text.len().saturating_mul(chars.map_or(0, str::len)))?;
     let mut cut = text;
     if left {
         cut = cut.trim_start_matches(matches);
@@ -1150,8 +1230,8 @@ fn tojson(value: &Value, args: &[Value]) -> Result<String, Error> {
 /// `|from_json`: the value a text of JSON stands for.
 fn from_json(value: &Value) -> Result<Value, Error> {
     let text = value.as_str().ok_or_else(|| unsupported("the filter from_json on no string"))?;
-    // A value takes more room than the text `1,` that can stand for it.
-    budget::items(text.len())?;
+    // A value takes more room than the text `1,` or `{},` that can stand for it.
+    budget::items(text.len().saturating_mul(4))?;
     let json = serde_json::from_str(text).map_err(|e| invalid(format!("from_json: {e}")))?;
     Ok(crate::chat::json_value(&json))
 }
@@ -1168,7 +1248,7 @@ fn call_method(value: &Value, name: &str, args: &[Value]) -> Result<Value, Error
         None if value.kind() == ValueKind::Map => mapping_method(value, name, args)?,
         // As in llama.cpp: a tool's schema may have no properties to go through.
         None if (value.is_undefined() || value.is_none()) && name == "items" && args.is_empty() => {
-            Some(Value::from(Vec::<Value>::new()))
+            Some(list(Vec::new())?)
         }
         None => None,
     };
@@ -1185,20 +1265,16 @@ fn mapping_method(value: &Value, name: &str, args: &[Value]) -> Result<Option<Va
             if key.kind() != ValueKind::String {
                 return Err(unsupported(".get() takes a string key"));
             }
-            let found = value.get_item(key)?;
+            let found = item(value, key)?;
             if found.is_undefined() {
                 args.get(1).cloned().unwrap_or(Value::from(()))
             } else {
                 found
             }
         }
-        ("items", []) => Value::from(items(value)?),
-        ("keys", []) => Value::from(to_list(value)?),
-        ("values", []) => {
-            budget::items(value.len().unwrap_or(0))?;
-            let values: Result<Vec<_>, _> = value.try_iter()?.map(|k| value.get_item(&k)).collect();
-            Value::from(values?)
-        }
+        ("items", []) => items(value)?,
+        ("keys", []) => to_list(value)?,
+        ("values", []) => list(entries(value)?.into_iter().map(|(_, value)| value).collect())?,
         _ => return Ok(None),
     }))
 }
@@ -1278,7 +1354,7 @@ fn split(text: &str, from_right: bool, args: &[Value]) -> Result<Value, Error> {
     } else {
         text.splitn(limit, delimiter).try_for_each(&mut push)?;
     }
-    Ok(Value::from(parts))
+    list(parts)
 }
 
 /// `'{} and {}'.format(a, b)`. As in llama.cpp, the places have no names, numbers or formats.

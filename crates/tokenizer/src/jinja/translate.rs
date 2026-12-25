@@ -9,10 +9,13 @@
 //! | --- | --- |
 //! | `a + b + c`, `a ~ b ~ c` | one filter with every operand |
 //! | `* / // %`, `in`, slices | a filter of the same name |
-//! | `a == b`, neither side written out | the filter `==` |
+//! | `a < b` and its like, neither side written out | the filter `<` |
+//! | `a < b < c` | `a\|a<b<c("<", b, "<", c)` |
+//! | `[a, b]`, `{k: v}` | `a\|[,](b)`, `k\|{:}(v)`; one of constants is a constant |
+//! | `a[b]`, `b` no text written out | `a\|[.](b)` |
 //! | `for x in xs` | `for x in xs\|each(cost)`, which pays for the loop ([`super::budget`]) |
 //! | a macro, and a long branch of an `if` inside a loop | with `cost\|pay` in front of its body |
-//! | `set ns.x = v` | `set ns.x = v\|kept`, which bounds how deep values nest |
+//! | `set ns.x = v` | `set ns.x = v\|kept`, which keeps a namespace out of itself |
 //! | `strftime_now(...)` | the function `strftime now` |
 
 use std::collections::HashSet;
@@ -23,7 +26,8 @@ use minijinja::machinery::ast::{
     self, BinOpKind, CallArg, CompareOpKind, Expr, Spanned, Stmt, UnaryOpKind,
 };
 
-use super::{FILTERS, FUNCTIONS, METHODS, TESTS, Unsupported, clock};
+use super::list::{given_list, given_mapping};
+use super::{FILTERS, FUNCTIONS, METHODS, TESTS, Unsupported, budget};
 
 /// The names that llama.cpp resolves to a method of a mapping, so that `schema.items` is the
 /// method and not the key `items`. A template that reads one of them as a plain attribute would
@@ -37,6 +41,9 @@ const CLOCK_VARIABLES: &[&str] = &["datetime", "date_string"];
 const LONG_BRANCH: usize = 24;
 /// The steps of a pass of a loop or the call of a macro, beside the body.
 const PASS: usize = 4;
+/// The definition of a macro takes a place in a table that is copied where a macro defines
+/// another, and what it takes along of the variables around it is kept until the rendering ends.
+const DEFINITION: Cost = Cost { steps: 2000, bytes: 16 << 10 };
 /// How deep expressions and statements may nest.
 const NESTING: usize = 200;
 
@@ -78,6 +85,26 @@ fn filter<'a>(name: &'a str, expr: Expr<'a>, args: Vec<Expr<'a>>, span: Span) ->
     Expr::Filter(Spanned::new(ast::Filter { name, expr: Some(expr), args }, span))
 }
 
+/// A list or a mapping written out: the filter `name` with its `parts`, or what `make` makes of
+/// them where all are constants.
+fn literal<'a>(
+    name: &'a str,
+    parts: Vec<Expr<'a>>,
+    make: impl FnOnce(Vec<Value>) -> Value,
+    span: Span,
+) -> Expr<'a> {
+    let constants = parts.iter().map(|part| match part {
+        Expr::Const(c) => Some(c.value.clone()),
+        _ => None,
+    });
+    if let Some(constants) = constants.collect() {
+        return constant(make(constants), span);
+    }
+    let mut parts = parts.into_iter();
+    let first = parts.next().unwrap_or_else(|| constant((), span));
+    filter(name, first, parts.collect(), span)
+}
+
 /// Whether an expression gives a text, a number, a boolean or none, whatever it is made of.
 fn is_simple(expr: &Expr) -> bool {
     match expr {
@@ -93,17 +120,18 @@ fn is_simple(expr: &Expr) -> bool {
 struct Cost {
     /// Its operations.
     steps: usize,
-    /// The bytes of the text it writes that stands in the template.
-    text: usize,
+    /// The bytes it makes that no filter pays for: the text it writes that stands in the
+    /// template, above all.
+    bytes: usize,
 }
 
 impl Cost {
     fn since(self, before: Self) -> Self {
-        Self { steps: self.steps - before.steps, text: self.text - before.text }
+        Self { steps: self.steps - before.steps, bytes: self.bytes - before.bytes }
     }
 
     fn arguments<'a>(self, span: Span) -> Vec<Expr<'a>> {
-        vec![constant(self.steps, span), constant(self.text, span)]
+        vec![constant(self.steps, span), constant(self.bytes, span)]
     }
 }
 
@@ -214,7 +242,7 @@ impl<'a> Translator<'a> {
         let before = self.cost;
         let mut body = self.body(body);
         let cost = self.cost.since(before);
-        if self.repeats && cost.steps + cost.text / 16 > LONG_BRANCH {
+        if self.repeats && cost.steps + cost.bytes / 16 > LONG_BRANCH {
             body.insert(0, pay(cost));
             self.cost = before;
         }
@@ -243,7 +271,7 @@ impl<'a> Translator<'a> {
                 span,
             )),
             Stmt::EmitRaw(raw) => {
-                self.cost.text += raw.raw.len();
+                self.cost.bytes += raw.raw.len();
                 Stmt::EmitRaw(Spanned::new(ast::EmitRaw { raw: raw.raw }, span))
             }
             Stmt::EmitExpr(e) => {
@@ -257,7 +285,11 @@ impl<'a> Translator<'a> {
                 let iter = self.expr(&f.iter);
                 let before = self.cost;
                 self.cost.steps += PASS;
-                let filter_expr = f.filter_expr.as_ref().map(|filter| self.expr(filter));
+                let filter_expr = f.filter_expr.as_ref().map(|filter| {
+                    // MiniJinja collects the items that pass.
+                    self.cost.bytes += 2 * budget::ITEM;
+                    self.expr(filter)
+                });
                 let body = self.repeated(&f.body, true);
                 let cost = self.cost.since(before).arguments(f.iter.span());
                 Stmt::ForLoop(Spanned::new(
@@ -296,9 +328,12 @@ impl<'a> Translator<'a> {
                     Expr::GetAttr(attr) => self.namespace_target(attr),
                     target => self.target(target),
                 };
-                let filter = s.filter.as_ref().map(|filter| self.expr(filter));
+                let mut filters = s.filter.as_ref().map(|filter| self.expr(filter));
+                if let (Expr::GetAttr(_), Some(last)) = (&target, filters.take()) {
+                    filters = Some(filter("kept", last, vec![], span));
+                }
                 let body = self.collected(&s.body);
-                Stmt::SetBlock(Spanned::new(ast::SetBlock { target, filter, body }, span))
+                Stmt::SetBlock(Spanned::new(ast::SetBlock { target, filter: filters, body }, span))
             }
             Stmt::FilterBlock(f) => {
                 let filter = self.expr(&f.filter);
@@ -306,9 +341,11 @@ impl<'a> Translator<'a> {
                 Stmt::FilterBlock(Spanned::new(ast::FilterBlock { filter, body }, span))
             }
             Stmt::Macro(m) => {
+                self.cost.steps += DEFINITION.steps;
+                self.cost.bytes += DEFINITION.bytes;
+                let before = self.cost;
                 let args = m.args.iter().map(|arg| self.target(arg)).collect();
                 let defaults = m.defaults.iter().map(|default| self.expr(default)).collect();
-                let before = self.cost;
                 self.cost.steps += PASS;
                 let mut body = self.repeated(&m.body, false);
                 body.insert(0, pay(self.cost.since(before)));
@@ -446,22 +483,29 @@ impl<'a> Translator<'a> {
                 let expr = self.expr(&a.expr);
                 Expr::GetAttr(Spanned::new(ast::GetAttr { expr, name: a.name }, span))
             }
-            Expr::GetItem(g) => Expr::GetItem(Spanned::new(
-                ast::GetItem {
-                    expr: self.expr(&g.expr),
-                    subscript_expr: self.expr(&g.subscript_expr),
-                },
-                span,
-            )),
+            Expr::GetItem(g) => {
+                let (expr, subscript_expr) = (self.expr(&g.expr), self.expr(&g.subscript_expr));
+                if matches!(&subscript_expr, Expr::Const(c) if c.value.as_str().is_some()) {
+                    Expr::GetItem(Spanned::new(ast::GetItem { expr, subscript_expr }, span))
+                } else {
+                    filter("[.]", expr, vec![subscript_expr], span)
+                }
+            }
             Expr::Call(c) => self.call(c),
             Expr::List(l) => {
                 let items = l.items.iter().map(|item| self.expr(item)).collect();
-                Expr::List(Spanned::new(ast::List { items }, span))
+                literal("[,]", items, given_list, span)
             }
             Expr::Map(m) => {
-                let keys = m.keys.iter().map(|key| self.expr(key)).collect();
-                let values = m.values.iter().map(|value| self.expr(value)).collect();
-                Expr::Map(Spanned::new(ast::Map { keys, values }, span))
+                let entries = m.keys.iter().zip(&m.values);
+                let parts = entries.flat_map(|(k, v)| [self.expr(k), self.expr(v)]).collect();
+                if m.keys.iter().any(|key| matches!(key, Expr::List(_) | Expr::Map(_))) {
+                    self.flag("a list or a mapping as the key of a mapping", span);
+                }
+                let mapping = |parts: Vec<Value>| {
+                    given_mapping(parts.as_chunks().0.iter().map(|[k, v]| (k.clone(), v.clone())))
+                };
+                literal("{:}", parts, mapping, span)
             }
         }
     }
@@ -484,14 +528,27 @@ impl<'a> Translator<'a> {
         filter(name, first, others, last.span())
     }
 
+    /// The operators of two sides but `+` and `~`. Those that may have to look through long texts
+    /// and lists are filters, which pay for it. A comparison with what the template spells out
+    /// looks at no more than that.
     fn binary(&mut self, op: BinOpKind, left: Expr<'a>, right: Expr<'a>, span: Span) -> Expr<'a> {
+        let short = matches!(left, Expr::Const(_)) || matches!(right, Expr::Const(_));
         let name = match op {
             BinOpKind::Mul => "*",
             BinOpKind::Div => "/",
             BinOpKind::FloorDiv => "//",
             BinOpKind::Rem => "%",
             BinOpKind::In => "in",
-            BinOpKind::Eq => "==",
+            BinOpKind::Eq if !short => "==",
+            BinOpKind::Lt if !short => "<",
+            BinOpKind::Lte if !short => "<=",
+            BinOpKind::Gt if !short => ">",
+            BinOpKind::Gte if !short => ">=",
+            BinOpKind::Ne if !short => {
+                let expr = filter("==", left, vec![right], span);
+                let op = UnaryOpKind::Not;
+                return Expr::UnaryOp(Spanned::new(ast::UnaryOp { op, expr }, span));
+            }
             BinOpKind::Pow => {
                 self.flag("the operator **", span);
                 "*"
@@ -501,6 +558,7 @@ impl<'a> Translator<'a> {
             | BinOpKind::Add
             | BinOpKind::Concat
             | BinOpKind::Sub
+            | BinOpKind::Eq
             | BinOpKind::Ne
             | BinOpKind::Lt
             | BinOpKind::Lte
@@ -512,44 +570,28 @@ impl<'a> Translator<'a> {
         filter(name, left, vec![right], span)
     }
 
+    /// `a < b == c`, more than one comparison. Unlike Python, it takes every value before it
+    /// compares the first two, which shows only where one of them fails.
     fn compare(&mut self, compare: &Spanned<ast::Compare<'a>>) -> Expr<'a> {
         let span = compare.span();
         let first = self.expr(&compare.expr);
-        // One comparison that may have to look through a long text or list pays for it. One with
-        // a text that the template spells out looks at no more than that.
-        if let [only] = &compare.ops[..] {
-            let short = matches!(first, Expr::Const(_)) || matches!(only.expr, Expr::Const(_));
-            let (name, negated) = match only.op {
-                CompareOpKind::In => (Some("in"), false),
-                CompareOpKind::NotIn => (Some("in"), true),
-                CompareOpKind::Eq if !short => (Some("=="), false),
-                CompareOpKind::Ne if !short => (Some("=="), true),
-                _ => (None, false),
-            };
-            if let Some(name) = name {
-                let second = self.expr(&only.expr);
-                let found = filter(name, first, vec![second], span);
-                return if negated {
-                    let op = UnaryOpKind::Not;
-                    Expr::UnaryOp(Spanned::new(ast::UnaryOp { op, expr: found }, span))
-                } else {
-                    found
-                };
-            }
-        }
-        let ops = compare
-            .ops
-            .iter()
-            .map(|op| {
-                if compare.ops.len() > 1
-                    && matches!(op.op, CompareOpKind::In | CompareOpKind::NotIn)
-                {
+        let mut others = Vec::new();
+        for step in &compare.ops {
+            let operator = match step.op {
+                CompareOpKind::Eq => "==",
+                CompareOpKind::Ne => "!=",
+                CompareOpKind::Lt => "<",
+                CompareOpKind::Lte => "<=",
+                CompareOpKind::Gt => ">",
+                CompareOpKind::Gte => ">=",
+                CompareOpKind::In | CompareOpKind::NotIn => {
                     self.flag("'in' in a chain of comparisons (a < b in c)", span);
+                    "in"
                 }
-                ast::CompareOp { op: op.op, expr: self.expr(&op.expr) }
-            })
-            .collect();
-        Expr::Compare(Spanned::new(ast::Compare { expr: first, ops }, span))
+            };
+            others.extend([constant(operator, span), self.expr(&step.expr)]);
+        }
+        filter("a<b<c", first, others, span)
     }
 
     /// The filter that `map` applies and the test that `select` and its like ask, which the
@@ -586,7 +628,6 @@ impl<'a> Translator<'a> {
                 }
                 let mut id = f.id;
                 if id == "strftime_now" && !self.macros.contains(id) {
-                    self.check_format(&call.args, span);
                     id = "strftime now";
                 }
                 called(Expr::Var(Spanned::new(ast::Var { id }, f.span())), args)
@@ -606,21 +647,6 @@ impl<'a> Translator<'a> {
                 self.flag("a call of something other than a function or method", other.span());
                 constant((), span)
             }
-        }
-    }
-
-    /// Whether `strftime_now` gets one format, written out, that [`clock`] can write.
-    fn check_format(&mut self, args: &[CallArg<'a>], span: Span) {
-        let format = match args {
-            [CallArg::Pos(format)] => format.as_const(),
-            _ => None,
-        };
-        match format.as_ref().and_then(Value::as_str).map(clock::unknown) {
-            Some(None) => {}
-            Some(Some(conversion)) => {
-                self.flag(format!("'{conversion}' in the format of 'strftime_now'"), span);
-            }
-            None => self.flag("'strftime_now' with a format it does not spell out", span),
         }
     }
 }
