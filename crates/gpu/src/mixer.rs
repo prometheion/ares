@@ -8,8 +8,8 @@
 //! (`read_down`, `read_up`, where [`MixerKernels::reads_fused`] says the device runs them; `read`
 //! runs both, in one launch where the backend has one and [`MixerKernels::measure_read`] found
 //! it faster), or the chain of separate kernels (`stream_norm`, the products, `squash`,
-//! `mix_quant`), whose first and third a backend can have as one launch each with the forms the
-//! products read (`wide_read`, `wide_squash`, where [`MixerKernels::reads_wide`] says so). Both
+//! `mix_quant`), whose pointwise kernels a backend can have in the forms the products read and
+//! write, each with what comes before it (`wide_read`, `wide_squash`, `wide_mix`, where [`MixerKernels::reads_wide`] says so). Both
 //! backends have the pointwise kernels with CUDA's arguments; the exchange needs a route into
 //! the peer's memory that a kernel writes and polls, which Vulkan does not have, so it refuses
 //! by name there.
@@ -73,8 +73,8 @@ pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n: u32,
         eps: f32,
     ) -> Result<()>;
-    /// Whether [`MixerKernels::wide_read`] and [`MixerKernels::wide_squash`] run mixers of these
-    /// sizes (`ares_cuda::Q4Kernels::reads_wide`). By default there are none, and the rows of a
+    /// Whether [`MixerKernels::wide_read`], [`MixerKernels::wide_squash`] and
+    /// [`MixerKernels::wide_mix`] run mixers of these sizes (`ares_cuda::Q4Kernels::reads_wide`). By default there are none, and the rows of a
     /// prompt take the pointwise kernels.
     fn reads_wide(hc: u32, n: u32, rank: u32) -> bool {
         let _ = (hc, n, rank);
@@ -87,7 +87,7 @@ pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         stream: &B::Stream,
         r: DevicePtr,
         write: Option<(DevicePtr, DevicePtr)>,
-        norm: (DevicePtr, DevicePtr, DevicePtr),
+        norm: (DevicePtr, Option<DevicePtr>, DevicePtr),
         inject: Option<(MixerMatrix, DevicePtr)>,
         rows: u32,
         sizes: (u32, u32),
@@ -110,6 +110,20 @@ pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     ) -> Result<()> {
         let _ = (stream, parts, lo, lo16, rows, rank, hc);
         Err(Error::not_here("wide squash"))
+    }
+    /// The gated mean of such a read, of the f16 streams (`ares_cuda::Q4Kernels::wide_mix`).
+    unsafe fn wide_mix(
+        &self,
+        stream: &B::Stream,
+        x16: DevicePtr,
+        gate: DevicePtr,
+        act: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+    ) -> Result<()> {
+        let _ = (stream, x16, gate, act, rows, hc, n);
+        Err(Error::not_here("wide mix"))
     }
     unsafe fn squash(
         &self,

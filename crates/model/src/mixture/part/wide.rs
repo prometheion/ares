@@ -514,9 +514,11 @@ impl<B: MixtureGpu> Part<B> {
     }
 
     /// The read of a stream mixer in a wide step on a backend with the kernels for it
-    /// ([`crate::blocks::mixer::Mixer::wide_read`]). The products' f16 rows lie in the scratch of
-    /// the float products, and the parts of `down` in that of the gate, which `up` writes once
-    /// they are read.
+    /// ([`crate::blocks::mixer::Mixer::wide_read`]). The normed streams' f16 rows lie in the scratch
+    /// of the float products, the low-rank values' in that of the normed streams' int8 rows,
+    /// which no such step writes, and the parts of `down` in that of the gate, which `up` writes
+    /// once they are read. The normed streams' f32 values are made where `down` or `inject` has
+    /// a LoRA delta, or `down` is no product of the tile kernels.
     ///
     /// # Safety
     ///
@@ -529,12 +531,17 @@ impl<B: MixtureGpu> Part<B> {
         read: &Read,
     ) -> Result<(), ModelError> {
         let (s, rows) = (self.f.s, read.rows);
-        let f16 = self.at(s.float_f16);
+        let xn = self.act_values(s.xn, self.wide, rows);
+        let lora = |m: &Mat| m.lora != crate::pipeline::weights::NO_LORA;
+        let exact = lora(&mixer.down)
+            || mixer.inject.as_ref().is_some_and(lora)
+            || self.float_tiles(&mixer.down)?.is_none();
         let buffers = Wide {
-            xn16: f16,
+            xn16: self.at(s.float_f16),
+            xn: exact.then_some(xn),
             parts: self.at(s.gate),
             lo: self.act_values(s.lo, self.rank, rows),
-            lo16: f16,
+            lo16: self.at(s.xn),
             gate: self.at(s.gate),
         };
         let product = |which: Product, input: DevicePtr, output: DevicePtr| {

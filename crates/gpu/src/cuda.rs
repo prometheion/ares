@@ -2830,7 +2830,7 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         stream: &Stream,
         r: DevicePtr,
         write: Option<(DevicePtr, DevicePtr)>,
-        norm: (DevicePtr, DevicePtr, DevicePtr),
+        norm: (DevicePtr, Option<DevicePtr>, DevicePtr),
         inject: Option<(crate::MixerMatrix, DevicePtr)>,
         rows: u32,
         sizes: (u32, u32),
@@ -2856,6 +2856,20 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         Ok(unsafe {
             ares_cuda::Q4Kernels::wide_squash(self, stream, parts, lo, lo16, rows, rank, hc)
         }?)
+    }
+
+    unsafe fn wide_mix(
+        &self,
+        stream: &Stream,
+        x16: DevicePtr,
+        gate: DevicePtr,
+        act: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::wide_mix`.
+        Ok(unsafe { ares_cuda::Q4Kernels::wide_mix(self, stream, x16, gate, act, rows, hc, n) }?)
     }
 
     unsafe fn stream_write(

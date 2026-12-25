@@ -17,7 +17,7 @@
 //!
 //! `--prompt` times the read of a prompt's rows instead, launch by launch: the kernels made for
 //! it (`Q4Kernels::wide_read`, `Kernels::matmul_parts`, `Q4Kernels::wide_squash`, the product of
-//! `up`, `Q4Kernels::mix_quant`) and the chain of the pointwise kernels with a product and a
+//! `up`, `Q4Kernels::wide_mix`) and the chain of the pointwise kernels with a product and a
 //! conversion of its own per matrix.
 //!
 //! `--shape` is the streams, the values of a stream and the rank (Flash-Next's mixers by
@@ -365,7 +365,7 @@ fn bench_prompt(
                         s,
                         r.ptr(),
                         Some((out.ptr(), inj.ptr())),
-                        (norm.ptr(), xn.ptr(), x16.ptr()),
+                        (norm.ptr(), None, x16.ptr()),
                         Some((MixerMatrix { ptr: inject.ptr(), ty }, inj.ptr())),
                         rows,
                         (hc, n),
@@ -380,7 +380,7 @@ fn bench_prompt(
                         kernels.wide_squash(s, from, lo.ptr(), lo16.ptr(), rows, rank, hc)
                     }
                     3 => product(&ups[at], &lo16, &gate, (rank, wide)),
-                    4 => kernels.mix_quant(s, xn.ptr(), gate.ptr(), act.ptr(), rows, hc, n),
+                    4 => kernels.wide_mix(s, x16.ptr(), gate.ptr(), act.ptr(), rows, hc, n),
                     5 => kernels.stream_write_norm(
                         s,
                         r.ptr(),
@@ -397,7 +397,8 @@ fn bench_prompt(
                     7 => product(&downs[at], &x16, &parts, (wide, rank)),
                     8 => kernels.squash(s, parts.ptr(), lo.ptr(), rows * rank, hc),
                     9 => convert(&lo, &lo16, rank),
-                    _ => product(&inject, &x16, &inj, (wide, hc)),
+                    10 => product(&inject, &x16, &inj, (wide, hc)),
+                    _ => kernels.mix_quant(s, xn.ptr(), gate.ptr(), act.ptr(), rows, hc, n),
                 }
             }
         };
@@ -424,12 +425,12 @@ fn bench_prompt(
             .map(|(k, name)| Ok(format!("{name} {:.1}", time(&[k])?)))
             .collect::<Result<_>>()?;
         println!("  {rows} rows: {} | {:.1} us a read", each.join(", "), time(&[0, 1, 2, 3, 4])?);
-        let names = ["norm", "copy", "down", "squash", "copy", "inject"];
+        let names = ["norm", "copy", "down", "squash", "copy", "inject", "mix"];
         let each = names.iter().enumerate();
         let each: Vec<String> = each
             .map(|(k, name)| Ok(format!("{name} {:.1}", time(&[k + 5])?)))
             .collect::<Result<_>>()?;
-        let whole = time(&[5, 6, 7, 8, 9, 3, 6, 10, 4])?;
+        let whole = time(&[5, 6, 7, 8, 9, 3, 6, 10, 11])?;
         println!("    pointwise: {} | {whole:.1} us a read", each.join(", "));
     }
     Ok(())

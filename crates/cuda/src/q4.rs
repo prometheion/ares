@@ -459,6 +459,7 @@ pub struct Q4Kernels {
     /// kernel per type of `inject`.
     wide_reads: Vec<(GgmlType, Function)>,
     wide_squash: Function,
+    wide_mix: Function,
     swap: Function,
     route_split: Function,
     route_recv: Function,
@@ -514,6 +515,7 @@ impl Q4Kernels {
                 })
                 .collect::<Result<_>>()?,
             wide_squash: wide.function("ares_q4_wide_squash")?,
+            wide_mix: wide.function("ares_q4_wide_mix")?,
             swap: module.function("ares_q4_swap")?,
             route_split: module.function("ares_q4_route_split")?,
             route_recv: module.function("ares_q4_route_recv")?,
@@ -727,9 +729,10 @@ impl Q4Kernels {
 
     /// What a read of any number of rows does before its product of `down`, in one pass over the
     /// residual: [`Q4Kernels::stream_write_norm`] (without `write` [`Q4Kernels::stream_norm`]),
-    /// the normed streams once more at `x16` as `rows` rows of `hc * n` f16 activations (the form
-    /// of `Kernels::prepare_prefill_activations`, byte for byte), and with `inject` (the matrix
-    /// and where its product goes) `inject @ xn`, `rows * hc` f32.
+    /// the normed streams at `x16` as `rows` rows of `hc * n` f16 activations (the form of
+    /// `Kernels::prepare_prefill_activations`, byte for byte) and at `xn` as f32 where that is
+    /// given, and with `inject` (the matrix and where its product goes) `inject @ xn`, `rows * hc`
+    /// f32.
     ///
     /// # Safety
     ///
@@ -741,7 +744,7 @@ impl Q4Kernels {
         stream: &Stream,
         r: DevicePtr,
         write: Option<(DevicePtr, DevicePtr)>,
-        (norm, xn, x16): (DevicePtr, DevicePtr, DevicePtr),
+        (norm, xn, x16): (DevicePtr, Option<DevicePtr>, DevicePtr),
         inject: Option<(MixerMatrix, DevicePtr)>,
         rows: u32,
         (hc, n): (u32, u32),
@@ -754,6 +757,7 @@ impl Q4Kernels {
             return Ok(());
         }
         let null = DevicePtr::NULL;
+        let xn = xn.unwrap_or(null);
         let (block_out, inj) = write.unwrap_or((null, null));
         let ty = inject.map_or(GgmlType::F32, |(m, _)| m.ty);
         let code = matrix_code(ty, hc * n)?;
@@ -816,6 +820,26 @@ impl Q4Kernels {
             Args::new().ptr(parts).ptr(lo).ptr(lo16).u32(pieces).u32(rows).u32(rank).f32(hc as f32);
         // SAFETY: the argument list matches ares_q4_wide_squash; the ranges are the caller's.
         unsafe { self.wide_squash.launch(stream, [rows, 1, 1], [256, 1, 1], 0, args) }
+    }
+
+    /// [`Q4Kernels::mix_quant`] of the normed streams as [`Q4Kernels::wide_read`] left them at `x16`.
+    ///
+    /// # Safety
+    ///
+    /// The contract of [`Q4Kernels::mix_quant`], with the f16 rows in the place of `xn`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn wide_mix(
+        &self,
+        stream: &Stream,
+        x16: DevicePtr,
+        gate: DevicePtr,
+        act: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller's; the two kernels take the same arguments.
+        unsafe { self.launch_mix(&self.wide_mix, stream, x16, gate, act, rows, hc, n) }
     }
 
     /// The low-rank activation of a read: `lo = silu(down / hc)` over
@@ -896,6 +920,27 @@ impl Q4Kernels {
         hc: u32,
         n: u32,
     ) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.launch_mix(&self.mix_quant, stream, xn, gate, act, rows, hc, n) }
+    }
+
+    /// The launch of a gated mean by `function`, whose streams are at `xn` in its form.
+    ///
+    /// # Safety
+    ///
+    /// As [`Q4Kernels::mix_quant`].
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_mix(
+        &self,
+        function: &Function,
+        stream: &Stream,
+        xn: DevicePtr,
+        gate: DevicePtr,
+        act: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+    ) -> Result<()> {
         if hc == 0 || n == 0 || !n.is_multiple_of(32) {
             return Err(invalid("mix", format!("{hc} streams of {n} values (a multiple of 32)")));
         }
@@ -907,8 +952,8 @@ impl Q4Kernels {
             return Ok(());
         }
         let args = Args::new().ptr(xn).ptr(gate).ptr(act).u32(rows).u32(hc).u32(n);
-        // SAFETY: the argument list matches ares_q4_mix_quant.
-        unsafe { self.mix_quant.launch(stream, [blocks, 1, 1], [256, 1, 1], 0, args) }
+        // SAFETY: the argument list matches ares_q4_mix_quant and ares_q4_wide_mix.
+        unsafe { function.launch(stream, [blocks, 1, 1], [256, 1, 1], 0, args) }
     }
 
     /// The indexer of one attention layer for the rows of a step: the queries

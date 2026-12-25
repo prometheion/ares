@@ -85,13 +85,14 @@ pub(crate) struct Chain {
     pub gate: DevicePtr,
 }
 
-/// The buffers of a wide read beside [`Read`]'s: the normed streams and the low-rank values as
-/// f16 activations (they may share a buffer: the second is written behind the product that
-/// reads the first), the parts of the down projection's output, the low-rank values (`rank` f32
-/// a row), and the mixer's gate.
+/// The buffers of a wide read beside [`Read`]'s: the normed streams as f16 activations, and as
+/// f32 where a product of the pipeline's reads them so ([`Read::xn`] is not written), the parts
+/// of the down projection's output, the low-rank values (`rank` f32 a row, and f16 activations),
+/// and the mixer's gate.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Wide {
     pub xn16: DevicePtr,
+    pub xn: Option<DevicePtr>,
     pub parts: DevicePtr,
     pub lo: DevicePtr,
     pub lo16: DevicePtr,
@@ -186,7 +187,7 @@ impl Mixer {
     ///
     /// # Safety
     ///
-    /// The contracts of `ares_cuda::Q4Kernels::{read_down, wide_read, wide_squash, mix_quant}`,
+    /// The contracts of `ares_cuda::Q4Kernels::{read_down, wide_read, wide_squash, wide_mix}`,
     /// and the products'.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn wide_read<B: Gpu>(
@@ -204,7 +205,7 @@ impl Mixer {
         unsafe {
             let write = self.write_of_peers::<B>(kernels, stream, residual, rd)?;
             let inject = w.inject.zip(rd.inj);
-            let norm = (w.norm, rd.xn, c.xn16);
+            let norm = (w.norm, c.xn, c.xn16);
             kernels.wide_read(stream, residual, write, norm, inject, rows, (hc, n), self.eps)?;
             if let Some((_, inj)) = inject {
                 product(Product::Inject, c.xn16, inj)?;
@@ -212,7 +213,7 @@ impl Mixer {
             let pieces = product(Product::Down, c.xn16, c.parts)?;
             kernels.wide_squash(stream, (c.parts, pieces), c.lo, c.lo16, rows, rank, hc)?;
             product(Product::Up, c.lo16, c.gate)?;
-            kernels.mix_quant(stream, rd.xn, c.gate, rd.m, rows, hc, n)?;
+            kernels.wide_mix(stream, c.xn16, c.gate, rd.m, rows, hc, n)?;
         }
         Ok(())
     }

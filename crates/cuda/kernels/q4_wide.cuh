@@ -4,8 +4,12 @@
 // in the form that product reads, so nothing is converted by a launch of its own.
 //
 //   ares_q4_wide_read    the write of the last half block's output, the norm of the streams,
-//                        the normed values as f32 and as f16 activations, and `inject @ xn`
+//                        the normed values as f16 activations, and `inject @ xn`
 //   ares_q4_wide_squash  lo = silu(down / hc) from the pieces of `down @ xn`, as f32 and f16
+//   ares_q4_wide_mix     the gated mean, of the f16 values
+//
+// The normed streams go through memory once, in f16: their f32 values would be as many bytes as
+// the residual, written and read again. A caller that needs them (a LoRA delta) gets them too.
 //
 // `inject` has a row per stream. As a product of its own it was one row of tiles that walked
 // all of K on as many blocks as there were tiles of rows, 217 us for 512 rows on an RTX 5060 Ti;
@@ -16,6 +20,7 @@
 #include "common.cuh"
 #include "layer_math.cuh"
 #include "q4_fused.cuh"
+#include "q4_mixer.cuh"
 
 // The threads of a block of the read, one block per row.
 #define ARES_Q4_WIDE_THREADS 512
@@ -24,6 +29,7 @@
 // The read of row `blockIdx.x` (one block per row, ARES_Q4_WIDE_THREADS threads):
 //   block_out != null:  r[c][i] += block_out[i] * 2 * sigmoid(inj[c] / hc)
 //   xn[c][i] = r[c][i] / sqrt(mean_i(r[c]^2) + eps) * norm[c][i]
+//            where xn is not null
 //   x16      the same values as f16 activations of rows of hc * n (act_f16.cuh)
 //   inject != null:     inj_out[k] = sum_c sum_i inject[k][c * n + i] * xn[c][i]      k < hc
 // n is a multiple of 4, hc at most ARES_Q4_MAX_STREAMS; `inject` is of type `ty` in blocks of
@@ -118,7 +124,9 @@ static __device__ __forceinline__ void ares_q4_wide_read_t(float* r, const float
             const float4 v = r4[at];
             const float4 w = w4[at];
             const float4 y = make_float4(v.x * s * w.x, v.y * s * w.y, v.z * s * w.z, v.w * s * w.w);
-            x4[at] = y;
+            if (xn != nullptr) {
+                x4[at] = y;
+            }
             ares_f16_act_store(h, at, y, down);
             if (inject != nullptr) {
 #pragma unroll
@@ -191,4 +199,19 @@ ARES_KERNEL ares_q4_wide_squash(const float* parts, float* lo, __half* lo16, uin
     for (uint32_t i = threadIdx.x; i < rank; i += blockDim.x) {
         h[i] = __float2half_rn(values[i] * down);
     }
+}
+
+// ares_q4_mix_quant of the normed streams as ares_q4_wide_read left them at `x16`.
+ARES_KERNEL ares_q4_wide_mix(const __half* x16, const float* gate, int8_t* act, uint32_t rows, uint32_t hc,
+                             uint32_t n) {
+    const size_t pitch = ares_f16_act_pitch(hc * n);
+    const float* factors = ares_f16_act_factors(const_cast<__half*>(x16), hc * n, rows);
+    const auto load = [=](size_t row, size_t k) {
+        const float up = factors[row];
+        const uint2 h = reinterpret_cast<const uint2*>(x16 + row * pitch)[k];
+        const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&h.x));
+        const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
+        return make_float4(a.x * up, a.y * up, b.x * up, b.y * up);
+    };
+    ares_q4_mix_quant_of(load, gate, act, rows, hc, n);
 }

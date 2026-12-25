@@ -315,8 +315,9 @@ fn the_stream_mixer_matches_its_formulas() {
 
 /// The read of a prompt's rows (`wide_read`, `wide_squash`): the residual, the normed streams and
 /// the inject values are those of the formulas for every type of `inject`, with and without a
-/// write, the f16 rows the bytes `prepare_prefill_activations` writes for the f32 ones, and the
-/// low-rank values those of the sum of the parts. A row has the same bits alone and among others.
+/// write, the f16 rows the bytes `prepare_prefill_activations` writes for the f32 ones, also where
+/// those are not asked for, the gated mean of the f16 rows (`wide_mix`) that of the f32 ones as
+/// closely as f16 allows, and the low-rank values those of the sum of the parts. A row has the same bits alone and among others.
 #[test]
 fn the_wide_read_matches_its_formulas() {
     let Some(gpus) = gpus() else { return };
@@ -360,6 +361,7 @@ fn the_wide_read_matches_its_formulas() {
             let norm = rng.floats(d, 1.5);
             let out = rng.floats(rows * n, 2.0);
             let inj = rng.floats(rows * hc, 6.0);
+            let gate = rng.floats(rows * d, 5.0);
             let ty = inject_ty.unwrap_or(GgmlType::F32);
             let inject = random_blocks(&mut rng, ty, hc * d / ty.block_values() as usize);
             let mut weights = vec![0f32; hc * d];
@@ -378,7 +380,7 @@ fn the_wide_read_matches_its_formulas() {
                             &gpu.stream,
                             r_b.ptr(),
                             with_write.then_some((out_b.ptr(), inj_b.ptr())),
-                            (norm_b.ptr(), xn.ptr(), x16.ptr()),
+                            (norm_b.ptr(), Some(xn.ptr()), x16.ptr()),
                             inject_ty.map(|_| (matrix, inj_out.ptr())),
                             rows as u32,
                             (hc as u32, n as u32),
@@ -392,6 +394,27 @@ fn the_wide_read_matches_its_formulas() {
                     f16_rows(&x16, d, rows) == converted(&xn, d, rows),
                     "{inject_ty:?}: the f16 rows"
                 );
+                let (again, alone) = (gpu.floats(&written), gpu.empty(f16_bytes(d, rows)));
+                let gate_b = gpu.floats(&gate[..rows * d]);
+                let bytes = act::Layout::of((rows * n) as u64).bytes;
+                let (exact, mixed) = (gpu.empty(bytes), gpu.empty(bytes));
+                let (r32, h32, n32) = (rows as u32, hc as u32, n as u32);
+                unsafe {
+                    let norm = (norm_b.ptr(), None, alone.ptr());
+                    let (q4, s) = (&gpu.q4, &gpu.stream);
+                    q4.wide_read(s, again.ptr(), None, norm, None, r32, (h32, n32), EPS).unwrap();
+                    q4.mix_quant(s, xn.ptr(), gate_b.ptr(), exact.ptr(), r32, h32, n32).unwrap();
+                    q4.wide_mix(s, alone.ptr(), gate_b.ptr(), mixed.ptr(), r32, h32, n32).unwrap();
+                }
+                assert!(
+                    f16_rows(&alone, d, rows) == f16_rows(&x16, d, rows),
+                    "{inject_ty:?}: the f16 rows without the f32 ones"
+                );
+                let values_at = act::Layout::of((rows * n) as u64).values_at;
+                let of = |b: &DeviceBuffer| gpu.read_at(b, values_at, rows * n);
+                let want: Vec<f64> = of(&exact).into_iter().map(f64::from).collect();
+                let worst = rel_max(&of(&mixed), &want);
+                assert!(worst < 5e-4, "{inject_ty:?}: the mean of the f16 rows {worst}");
                 (written, normed, gpu.read(&inj_out, rows * hc))
             };
             let (written, normed, injected) = run(rows);
