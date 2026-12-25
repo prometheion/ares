@@ -1550,6 +1550,18 @@ pub(super) static MODELS: &[Named] = &[
                 table: false,
             },
             Quant {
+                name: "NVFP4",
+                files: &[
+                    File {
+                        path: "Muse-Glimmer-1.5-30B-NVFP4.gguf",
+                        bytes: 16358746144,
+                        sha256: "5d663ba8062efe86452504283ce17ade96e9696582b7a2e82a712dfb21308a24",
+                        older: &[],
+                    },
+                ],
+                table: false,
+            },
+            Quant {
                 name: "UD-Q5_K_M",
                 files: &[
                     File {
@@ -1664,6 +1676,20 @@ pub(super) static MODELS: &[Named] = &[
                 Norm {
                     tensor: "blk.0.ffn_norm.weight",
                     sha256: "39680a7e7bc9efcd5c97a8a03acac38ab4a49bddd416984cde768cb3863b98c3",
+                },
+            ],
+            &[
+                Norm {
+                    tensor: "output_norm.weight",
+                    sha256: "a8d731b2b6ef07c6ae3a57ba6404326f9837159ef90b714ccf9eaa9990e87dba",
+                },
+                Norm {
+                    tensor: "blk.0.attn_norm.weight",
+                    sha256: "d9088035eaf76ef5ca341fca13eac7b2045a2cdfe2c1c5e976409fb4c72a3459",
+                },
+                Norm {
+                    tensor: "blk.0.ffn_norm.weight",
+                    sha256: "5ade2a412182275417ea67345921bd52f28b69d1c0f52da67f89ea35187c7f01",
                 },
             ],
         ],

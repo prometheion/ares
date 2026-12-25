@@ -35,7 +35,7 @@ says from where and how. `--quant` picks any quant unsloth publishes.
 | `qwen3.8-27b` | `unsloth/Qwen3.8-27B-GGUF` | 26, `UD-IQ1_S` (5.8 GiB) to `BF16` (50.9 GiB) | Apache-2.0 |
 | `qwen3.8-flash-next` | `unsloth/Qwen3.8-Flash-Next-GGUF` | 12, `UD-IQ1_M` (63.3 GiB) to `BF16` (329.7 GiB) | [Qwen Community 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) |
 | `qwen4-35b-a3b` | `unsloth/Qwen4-35B-A3B-GGUF` | 23, `UD-IQ1_S` (19.8 GiB) to `BF16` (105.1 GiB) | Apache-2.0 |
-| `muse-glimmer` | `unsloth/Muse-Glimmer-1.5-30B-GGUF` | 15, `UD-IQ2_XXS` (10.0 GiB) to `BF16` (51.9 GiB) | Apache-2.0 |
+| `muse-glimmer` | `unsloth/Muse-Glimmer-1.5-30B-GGUF` | 16, `UD-IQ2_XXS` (10.0 GiB) to `BF16` (51.9 GiB) | Apache-2.0 |
 
 `UD-IQ1_S` of Flash-Next does not load: the gates and ups of its experts are of two types. It is
 refused by name before anything is fetched.
