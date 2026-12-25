@@ -190,8 +190,9 @@ GPU tests:
   `main`, so write them for the history. `docs/dev/history.md` cites pull requests, not commits.
 - **Independent review.** Every pull request gets one before it is merged, documents and small
   changes too. Whoever reviews did not write the change: another person, or an agent with a fresh
-  context that gets the diff and the goal and checks the author's claims itself. An author's own
-  second look, green tests or CI do not count. The pull request says who or what reviewed it, what
+  context that gets the diff and the goal and checks the author's claims itself. The review stage
+  of a workflow is such a review, and no second one is needed. An author's own second look, green
+  tests or CI do not count. The pull request says who or what reviewed it, what
   was found and what was done about it. After fixes that change more than the findings asked for,
   the new part is reviewed too.
 - **Before a merge,** a pull request gets that review and its fixes, GPU tests of every crate it
