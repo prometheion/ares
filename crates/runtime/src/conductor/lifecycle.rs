@@ -227,7 +227,7 @@ impl Conductor {
             max_tokens,
             completion: 0,
             waited_steps: 0,
-            passed_rows: 0,
+            turn: 0,
             priority,
             counted_waiting: false,
             lora,
@@ -350,6 +350,7 @@ impl Conductor {
         // The work of its prompt is counted from here; at the first start the
         // request hears where its prompt begins.
         a.progress_starts();
+        a.turn = self.prompts_read + u64::from(a.prefill_left());
         self.prompt_waits(slot, &a);
         self.by_id.insert(a.id, Place::Slot(slot));
         self.slots[slot as usize] = Some(a);
@@ -433,7 +434,6 @@ impl Conductor {
         a.ngram.clear();
         a.model_drafter = None;
         a.waited_steps = 0;
-        a.passed_rows = 0;
         // What it needs to come back: the rows the cache does not hold, which
         // are claimed again step by step, as a prompt's are.
         let (rows, idle_full, idle_tail) = match self.cache.as_mut().filter(|_| a.cache) {

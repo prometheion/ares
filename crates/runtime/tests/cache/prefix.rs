@@ -2359,3 +2359,180 @@ fn a_tree_commit_accepts_no_child_below_an_inexact_row() {
     e.consistent();
     e.rt.shutdown();
 }
+
+/// A prompt read in many steps beside clients that always have a short one ready: the later
+/// prompts that go ahead of it have about as many rows as it has, all its steps together. Until
+/// 2026-12-25 the count began anew with each step, and the sum grew with the square of the
+/// length: 13 767 rows went ahead of these 2000 between the first step and the last.
+#[test]
+fn what_goes_ahead_of_a_prompt_of_many_steps_is_bounded_by_its_length() {
+    let mut rng = Rng(77);
+    let long = rng.prompt(2000);
+    let texts: Vec<Vec<String>> =
+        (0..3).map(|_| (0..400).map(|_| rng.prompt(40)).collect()).collect();
+    for pauses_wide_steps in [true, false] {
+        let shape = |c: &mut SyntheticConfig| {
+            c.own_rows = 16;
+            c.max_rows = 256;
+            c.pauses_wide_steps = pauses_wide_steps;
+            c.context_length = 4096;
+        };
+        let model = model(Some(CHECKPOINT), shape);
+        // Per segment: its slot, its first position and its rows.
+        let seen: Arc<Mutex<Vec<(u32, u64, u32)>>> = Arc::default();
+        let observed = seen.clone();
+        let e = engine_with(&model, paused_config(), |host| {
+            host.with_delay(Duration::from_millis(1)).with_observer(move |view| {
+                let segments = (0..view.segments()).map(|i| view.segment(i));
+                let mut steps = observed.lock().unwrap();
+                steps.extend(segments.map(|s| (s.slot, s.pos0 as u64, s.n_rows)));
+            })
+        });
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let answer = std::thread::scope(|scope| {
+            for own in &texts {
+                let (rt, done) = (&e.rt, &done);
+                scope.spawn(move || {
+                    let left = own.iter().take_while(|_| !done.load(Ordering::SeqCst));
+                    left.for_each(|text| drop(run_one(rt, request(text, Some(1)))));
+                });
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let answer = start(&e.rt, request(&long, Some(1))).unwrap().finish();
+            done.store(true, Ordering::SeqCst);
+            answer
+        });
+        assert_eq!(answer.text, fresh_run(shape, &long, 1).text);
+        let steps = seen.lock().unwrap().clone();
+        let last = steps.iter().rposition(|s| s.1 > 200).unwrap();
+        let slot = steps[last].0;
+        let first = steps[..last].iter().rposition(|s| s.0 == slot && s.1 == 0).unwrap();
+        let own = steps[first..=last].iter().filter(|s| s.0 == slot).count();
+        assert!(own >= 8, "the long prompt was read in {own} steps");
+        let others = steps[first..=last].iter().filter(|s| s.0 != slot && s.2 > 1);
+        let others: u32 = others.map(|s| s.2).sum();
+        // Its own length, and what was in the slots when it came.
+        assert!(others <= 2000 + 3 * 40, "{others} rows went ahead of its 2000");
+        e.consistent();
+    }
+}
+
+/// An engine whose passes pause after every fortieth of their rows, with the segments (slot and
+/// rows) of its steps, that is held in the first piece of each pass whose rows `held` names,
+/// until the gate opens.
+fn held_passes(shape: Shape, held: &'static [u32], seen: &Arc<Mutex<Steps>>, gate: &Gate) -> Rig {
+    let (observed, closer) = (seen.clone(), gate.clone());
+    engine_with(&model(None, shape), paused_config(), |host| {
+        host.with_pauses(16, 40)
+            .with_delay(Duration::from_millis(2))
+            .with_gate(gate.clone())
+            .with_observer(move |view| {
+                let segments: Vec<(u32, u32)> = (0..view.segments())
+                    .map(|i| view.segment(i))
+                    .map(|s| (s.slot, s.n_rows))
+                    .collect();
+                let mut steps = observed.lock().unwrap();
+                let new = |s: &&(u32, u32)| {
+                    held.contains(&s.1) && !steps.iter().flatten().any(|old| old == *s)
+                };
+                if segments.iter().any(|s| new(&s)) {
+                    closer.close();
+                }
+                steps.push(segments);
+            })
+    })
+}
+
+/// Waits until a step has run a part of `rows` rows.
+fn wait_for_rows(seen: &Arc<Mutex<Steps>>, rows: u32) {
+    let deadline = Instant::now() + LIMIT;
+    while !seen.lock().unwrap().iter().flatten().any(|s| s.1 == rows) {
+        assert!(Instant::now() < deadline, "no step had {rows} rows");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// A short request that comes while a pass is paused is answered between its pieces, also when
+/// another long prompt waits, which has the earlier turn, and when the paused prompt itself
+/// waited behind so many rows that its turn is the earlier one. (Until 2026-12-25 the waiting
+/// prompt's turn was asked: too long to run beside the pass, it held the short one until its
+/// own pass had begun.)
+#[test]
+fn a_short_request_beside_a_paused_pass_is_read_whatever_else_waits() {
+    for waited in [false, true] {
+        let mut rng = Rng(78);
+        let (x, before, paused, waiting, short) =
+            (rng.prompt(120), rng.prompt(100), rng.prompt(105), rng.prompt(108), rng.prompt(12));
+        let shape: Shape = |c| {
+            c.own_rows = 16;
+            c.max_rows = 256;
+            c.pauses_wide_steps = true;
+        };
+        let seen: Arc<Mutex<Steps>> = Arc::default();
+        let gate = Gate::new();
+        let e = held_passes(shape, &[120, 105], &seen, &gate);
+        let ask = |text: &str, tokens| start(&e.rt, request(text, Some(tokens))).unwrap();
+        let mut runs = vec![(ask(&x, 200), &x, 200)];
+        wait_for_rows(&seen, 120);
+        if waited {
+            runs.push((ask(&before, 4), &before, 4));
+        }
+        runs.push((ask(&paused, 4), &paused, 4));
+        runs.push((ask(&waiting, 4), &waiting, 4));
+        gate.open();
+        wait_for_rows(&seen, 105);
+        runs.push((ask(&short, 4), &short, 4));
+        gate.open();
+        for (run, text, tokens) in runs {
+            assert_eq!(run.finish().text, fresh_run(shape, text, tokens).text);
+        }
+        let steps = seen.lock().unwrap().clone();
+        let has = |rows: u32| move |step: &Vec<(u32, u32)>| step.iter().any(|s| s.1 == rows);
+        let read = steps.iter().position(has(12)).expect("the short prompt in one piece");
+        let left = steps[read..].iter().filter(|step| has(105)(step)).count();
+        assert!(left > 20, "waited {waited}: {left} pieces of the pass were left: {steps:?}");
+        assert!(!steps[..read].iter().any(has(108)), "waited {waited}: {steps:?}");
+        e.consistent();
+    }
+}
+
+/// Short requests that never end do not hold a paused pass: beside it at most as many rows of
+/// others are read as it has, then it runs to its end.
+#[test]
+fn short_requests_beside_a_paused_pass_read_no_more_rows_than_it_has() {
+    let mut rng = Rng(79);
+    let long = rng.prompt(200);
+    let texts: Vec<Vec<String>> =
+        (0..3).map(|_| (0..400).map(|_| rng.prompt(12)).collect()).collect();
+    let shape: Shape = |c| {
+        c.own_rows = 16;
+        c.max_rows = 512;
+        c.pauses_wide_steps = true;
+    };
+    let seen: Arc<Mutex<Steps>> = Arc::default();
+    let gate = Gate::new();
+    let e = held_passes(shape, &[], &seen, &gate);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let answer = std::thread::scope(|scope| {
+        for own in &texts {
+            let (rt, done) = (&e.rt, &done);
+            scope.spawn(move || {
+                let left = own.iter().take_while(|_| !done.load(Ordering::SeqCst));
+                left.for_each(|text| drop(run_one(rt, request(text, Some(1)))));
+            });
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        let answer = start(&e.rt, request(&long, Some(1))).unwrap().finish();
+        done.store(true, Ordering::SeqCst);
+        answer
+    });
+    assert_eq!(answer.text, fresh_run(shape, &long, 1).text);
+    let steps = seen.lock().unwrap().clone();
+    let pass: Vec<usize> =
+        (0..steps.len()).filter(|&i| steps[i].iter().any(|s| s.1 == 200)).collect();
+    let (first, last) = (pass[0], *pass.last().unwrap());
+    let beside = steps[first..last].iter().flatten().filter(|s| s.1 > 1 && s.1 < 200);
+    let beside: u32 = beside.map(|s| s.1).sum();
+    assert!((12..=200).contains(&beside), "{beside} rows beside the pass of 200: {steps:?}");
+    e.consistent();
+}

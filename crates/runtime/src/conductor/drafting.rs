@@ -70,7 +70,7 @@ impl Conductor {
                         seq: SeqId(slot as u32),
                         want: Want::Prefill { tokens: ready },
                         waited_steps: a.waited_steps,
-                        passed_rows: a.passed_rows,
+                        turn: a.turn,
                         priority: a.priority,
                     });
                 }
@@ -190,7 +190,7 @@ impl Conductor {
                 seq: SeqId(slot as u32),
                 want: Want::Window { drafts: 0 },
                 waited_steps: a.waited_steps,
-                passed_rows: a.passed_rows,
+                turn: a.turn,
                 priority: a.priority,
             });
         }

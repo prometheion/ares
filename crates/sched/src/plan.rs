@@ -21,9 +21,10 @@ pub struct Request {
     pub want: Want,
     /// How many steps in a row this sequence got nothing, for one that generates.
     pub waited_steps: u32,
-    /// For a prompt: the rows of other prompts that were read since it came, or since it last
-    /// had rows itself.
-    pub passed_rows: u32,
+    /// For a prompt: its turn, a smaller one before a larger. The prompt rows the engine had read
+    /// when the prompt came, and the prompt's own rows: it does not change while the prompt waits
+    /// or is read, so what goes ahead of it in all is bounded by its length ([`plan`]).
+    pub turn: u64,
     /// Who goes first, a lower number before a higher one: every order below
     /// is by priority first.
     pub priority: i32,
@@ -86,12 +87,12 @@ impl Plan {
 /// 1. The newest token of every generating sequence: a person is reading
 ///    their output, and a row of theirs is cheap.
 /// 2. Drafts, to the generating sequences that asked, in the same order as 1.
-/// 3. Prompts, capped while anyone is generating, by the rows they have left
-///    less the rows of others that were read while they waited: a shorter
-///    prompt goes first, so short requests are not stuck behind a long
-///    document, but a prompt of `n` rows lets at most about `n` rows of later
-///    ones go ahead of it, whatever their number. The forks of a decision
-///    are prompts too (short ones, which go early).
+/// 3. Prompts, capped while anyone is generating, by their turns
+///    ([`Request::turn`]): of two that came together the shorter goes first,
+///    so short requests are not stuck behind a long document, but a prompt of
+///    `n` rows lets at most about `n` rows of later ones go ahead of it,
+///    whatever their number and in however many steps it is read. The forks
+///    of a decision are prompts too (short ones, which go early).
 ///
 /// The parts of the plan are in row order, which differs from the order of
 /// the grants because the drafts of a sequence follow its newest token:
@@ -152,7 +153,7 @@ fn plan_within(requests: &[Request], limits: &Limits, max_rows: u32) -> Plan {
             _ => None,
         })
         .collect();
-    prompts.sort_by_key(|(r, tokens)| (r.priority, i64::from(*tokens) - i64::from(r.passed_rows)));
+    prompts.sort_by_key(|(r, _)| (r.priority, r.turn));
     for (request, tokens) in prompts {
         if budget == 0 {
             break;
@@ -176,12 +177,14 @@ mod tests {
 
     fn window(seq: u32, drafts: u32) -> Request {
         let want = Want::Window { drafts };
-        Request { seq: SeqId(seq), want, waited_steps: 0, passed_rows: 0, priority: 0 }
+        Request { seq: SeqId(seq), want, waited_steps: 0, turn: 0, priority: 0 }
     }
 
-    fn prefill(seq: u32, tokens: u32, passed_rows: u32) -> Request {
+    /// A prompt of `tokens` rows that came when `read` prompt rows had been read.
+    fn prefill(seq: u32, tokens: u32, read: u64) -> Request {
         let want = Want::Prefill { tokens };
-        Request { seq: SeqId(seq), want, waited_steps: 0, passed_rows, priority: 0 }
+        let turn = read + u64::from(tokens);
+        Request { seq: SeqId(seq), want, waited_steps: 0, turn, priority: 0 }
     }
 
     fn part(seq: u32, rows: u32, kind: PartKind) -> Part {
@@ -249,34 +252,41 @@ mod tests {
 
         // The long one waited while 480 rows of others were read: a new one of 10 goes first
         // still; ten rows later it does not.
-        let first = |passed: u32| {
-            super::plan(&[prefill(1, 500, passed), prefill(2, 10, 0)], &LIMITS).parts[0].seq.0
+        let first = |read: u64| {
+            super::plan(&[prefill(1, 500, 0), prefill(2, 10, read)], &LIMITS).parts[0].seq.0
         };
         assert_eq!((first(0), first(480), first(491)), (2, 2, 1));
     }
 
     /// Seven agents' turns of 100 rows, one always ready when another was read, and one prompt
     /// of 1000 rows: about as many rows of turns that came later go ahead of it, and then it is
-    /// read, though shorter ones wait.
+    /// read, though shorter ones wait, in one step as in twenty. (Until 2026-12-25 the count of
+    /// what went ahead began anew with each of its steps, and the sum grew with their number.)
     #[test]
     fn a_long_prompt_waits_for_at_most_its_own_length_of_later_ones() {
-        let limits = Limits { max_rows: 4096, shared_rows: 4096, ..LIMITS };
-        let mut waiting: Vec<Request> = vec![prefill(0, 1000, 0)];
-        waiting.extend((1..8).map(|seq| prefill(seq, 100, 0)));
-        let (mut later, mut before_the_long) = (0, 0);
-        for step in 0..100 {
-            // One prompt a step, as a mixture reads them.
-            let first = plan(&waiting, &limits).parts[0];
-            waiting.retain(|r| r.seq != first.seq);
-            if first.seq.0 == 0 {
-                before_the_long = later;
-                break;
+        for widest in [4096, 300, 50] {
+            let limits = Limits { max_rows: widest, shared_rows: widest, ..LIMITS };
+            let mut waiting: Vec<Request> = vec![prefill(0, 1000, 0)];
+            waiting.extend((1..8).map(|seq| prefill(seq, 100, 0)));
+            let (mut later, mut read, mut next) = (0, 0, 8);
+            while waiting.iter().any(|r| r.seq.0 == 0) {
+                // One prompt a step, as a mixture reads them.
+                let first = plan(&waiting, &limits).parts[0];
+                read += u64::from(first.rows);
+                later += if first.seq.0 >= 8 { first.rows } else { 0 };
+                let at = waiting.iter().position(|r| r.seq == first.seq).unwrap();
+                let Want::Prefill { tokens } = waiting[at].want else { unreachable!() };
+                waiting[at].want = Want::Prefill { tokens: tokens - first.rows };
+                if tokens == first.rows {
+                    waiting.remove(at);
+                    waiting.push(prefill(next, 100, read));
+                    next += 1;
+                }
+                assert!(later <= 1000, "{later} rows went ahead, {widest} a step");
             }
-            later += if first.seq.0 >= 8 { first.rows } else { 0 };
-            waiting.iter_mut().for_each(|r| r.passed_rows += first.rows);
-            waiting.push(prefill(8 + step, 100, 0));
+            // The seven that were there at the start are 700 of the rows it waited for.
+            assert!(later >= 200, "{later} rows went ahead, {widest} a step");
         }
-        assert!((800..=1000).contains(&before_the_long), "{before_the_long} rows went ahead");
     }
 
     #[test]
@@ -286,8 +296,8 @@ mod tests {
             r
         };
         // A long prompt of a better priority goes before a short one, and
-        // before one of the default priority that waited longer than its length.
-        let requests = [prefill(1, 10, 0), urgent(prefill(2, 500, 0)), prefill(3, 30, 900)];
+        // before one of the default priority that came long before it.
+        let requests = [prefill(1, 10, 900), urgent(prefill(2, 500, 900)), prefill(3, 30, 0)];
         let plan = plan(&requests, &LIMITS);
         assert_eq!(plan.parts, [part(2, 64, PartKind::Prefill { completes: false })]);
 
