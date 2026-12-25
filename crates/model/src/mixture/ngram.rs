@@ -766,9 +766,13 @@ mod tests {
         assert_eq!(feed.sequences[0].recent, vec![10, 30]);
     }
 
-    /// A feed of the synthetic model's table, and its config.
+    /// A feed of the synthetic model's table, and its config. Each feed has a file of its own:
+    /// tests that run at once and wrote one file cut it under the other's mapping.
     fn feed_with_table(name: &str) -> (NgramFeed, Config) {
-        let path = std::env::temp_dir().join(format!("ngram-{name}-{}.gguf", std::process::id()));
+        static FEEDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let number = FEEDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = format!("ngram-{name}-{}-{number}.gguf", std::process::id());
+        let path = std::env::temp_dir().join(file);
         std::fs::write(&path, crate::qwen4exp::synthetic::Synthetic::small(1).bytes()).unwrap();
         let gguf = Gguf::open(&path).unwrap();
         let config = Config::from_gguf(&gguf).unwrap();
