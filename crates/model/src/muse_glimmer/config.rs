@@ -182,6 +182,7 @@ impl Config {
             n_stream: 1,
             mixer_rank: 0,
             ff: vec![self.n_ff; self.n_layer],
+            lookup: None,
             n_vocab: self.n_vocab,
             n_ctx: self.n_ctx,
             rms_eps: self.rms_eps,

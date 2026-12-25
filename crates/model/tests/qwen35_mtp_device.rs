@@ -31,7 +31,7 @@ use ares_core::Ledger;
 use ares_cuda::{ENTRY_CELLS, Precision, Segment, StepRecord};
 use ares_gguf::Gguf;
 use ares_gpu::{Device as _, DeviceBuffer as _, Gpu, Kernels as _, Stream as _};
-use ares_model::qwen35::device::{
+use ares_model::dense::{
     MtpChain, MtpStep, Options, PAGE_ENTRY, Part, PartSetup, Placement, Profile, StepEnv,
     page_bytes,
 };
@@ -104,6 +104,7 @@ impl<B: Gpu> Rig<B> {
             placement,
             opts,
             PartSetup {
+                name: "qwen35",
                 index: 0,
                 device,
                 kernels: &kernels,

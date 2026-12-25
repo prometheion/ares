@@ -29,7 +29,6 @@ use crate::blocks::recurrent;
 use crate::blocks::slots::{
     self, CopyCounts, Declared, GroupDecl, PageArray, PageGroup, Pages, Places, SlotLayout,
 };
-use crate::dense::DenseArchitecture;
 use crate::dense::Shape;
 use crate::dense::placement::Placement;
 
@@ -130,7 +129,7 @@ pub(crate) fn declared(c: &Shape, placement: &Placement, index: usize, opts: &Op
     Declared { checkpoint: checkpoint_bytes(c, placement, index, opts), groups, arrays }
 }
 
-impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+impl<B: Gpu> Part<B> {
     /// The bytes of one checkpoint of this part.
     pub fn checkpoint_bytes(&self) -> u64 {
         self.places.bytes()
@@ -223,7 +222,10 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 .and_then(|m| m.block())
                 .map_or_else(Vec::new, |b| b.page_arrays(pages)),
         );
-        let kernels = self.attention.as_ref().ok_or_else(|| invalid("attention kernels"))?;
+        // Without an attention layer (a few recurrent layers of a split) a page holds nothing here.
+        let Some(kernels) = self.attention.as_ref() else {
+            return Ok(Pages { groups: Vec::new(), arrays, count: self.n_pages });
+        };
         let status = self.scratch.ptr().offset(self.s.status);
         let mut groups =
             vec![PageGroup { group: &mut self.kv, pages, kernels, status, lags: false }];
@@ -308,7 +310,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     }
 }
 
-impl<B: Gpu, A: DenseArchitecture> slots::Copies<B> for Part<B, A> {
+impl<B: Gpu> slots::Copies<B> for Part<B> {
     fn places(&mut self) -> &mut Places<B> {
         &mut self.places
     }

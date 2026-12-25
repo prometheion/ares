@@ -208,6 +208,7 @@ ARES_KERNEL ares_rope_table(const AresStep* step, float2* table, uint32_t rot, f
 //            projection `qg`, the gate the second `hd`; query = rope(rms(query) * q_norm)
 //   k head:  rope(rms(k) * k_norm)
 //   v is not touched here.
+// Without a weight (null) the heads are not normed.
 // The gate is copied to `gate_out` unless that is null (attention may then read
 // it from `qg` with a stride). hd is a multiple of 32 and at most 256; the first
 // `rot` values of a head are rotated, in pairs (p, p + rot / 2), or adjacent
@@ -244,8 +245,10 @@ ARES_KERNEL ares_attn_prep(const AresStep* step, const float* qg, const float* k
     const float scale = rsqrtf(ssq / static_cast<float>(hd) + eps);
     __syncwarp();
     // Normalise in place in the stage so that the rotation reads normalised pairs.
-    for (uint32_t i = lane; i < hd; i += 32) {
-        stage[warp][i] = stage[warp][i] * scale * weight[i];
+    if (weight != nullptr) {
+        for (uint32_t i = lane; i < hd; i += 32) {
+            stage[warp][i] = stage[warp][i] * scale * weight[i];
+        }
     }
     __syncwarp();
     const uint32_t half = rot >> 1;

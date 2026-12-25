@@ -94,12 +94,12 @@ fn the_next_token_block_is_part_of_the_table_but_not_of_the_model() {
     });
 }
 
-/// The dense pipeline reads the model's tensors by role (`ares_model::qwen35::device::Tensors`): each
+/// The dense pipeline reads the model's tensors by role (`ares_model::dense::Tensors`): each
 /// role is the tensor of the file it names, the same bytes, and the MTP block keeps its own.
 #[test]
 fn the_tensors_by_role_are_the_files_tensors() {
+    use ares_model::dense::{MixerTensors, Tensors};
     use ares_model::files::Matrix;
-    use ares_model::qwen35::device::{MixerTensors, Tensors};
     let same = |a: &Matrix<'_>, b: &Matrix<'_>| {
         std::ptr::eq(a.bytes(), b.bytes()) && (a.rows(), a.cols()) == (b.rows(), b.cols())
     };
@@ -127,7 +127,8 @@ fn the_tensors_by_role_are_the_files_tensors() {
                     (MixerTensors::Attention(a), Mixer::Attention(f)) => {
                         assert!(same(&a.q, &f.q) && same(&a.k, &f.k) && same(&a.v, &f.v));
                         assert!(same(&a.out, &f.out));
-                        assert_eq!((&a.q_norm, &a.k_norm), (&f.q_norm, &f.k_norm));
+                        assert_eq!(a.q_norm.as_ref(), Some(&f.q_norm));
+                        assert_eq!(a.k_norm.as_ref(), Some(&f.k_norm));
                     }
                     _ => panic!("a layer changed its kind"),
                 }

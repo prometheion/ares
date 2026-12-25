@@ -36,7 +36,7 @@ use ares_cuda::{
 use ares_gguf::Gguf;
 use ares_gpu::{Cuda, IndexerKernels, NgramKernels};
 use ares_model::qwen4exp::reference::pieces;
-use ares_model::qwen4exp::synthetic::{NgramShape as SyntheticNgram, Shape, Synthetic, Types};
+use ares_model::qwen4exp::synthetic::{Shape, Synthetic};
 use ares_model::qwen4exp::weights::{AttentionWeights, Matrix, Mixer, NgramWeights, StreamMixer};
 use ares_model::qwen4exp::{
     Config, LogitRows, Recorder, Reference, SelectionRule, SequenceState, Weights,
@@ -46,38 +46,13 @@ use common::helpers::{Rng, rel_max};
 
 mod common;
 
-/// A model with every part of the architecture at sizes the kernels take: three streams of
-/// 256, attention heads and indexer keys of 128, a selection budget of two blocks (so that
-/// rows select from their twelfth cell on), and an n-gram table of IQ4_NL rows of 32 values.
+/// The made-up mixture of the tests, with twelve experts of an inner width of 32.
 fn model() -> Synthetic {
-    let shape = Shape {
-        n_embd: 256,
-        mixer_rank: 32,
-        n_head: 8,
-        n_head_kv: 2,
-        head_dim: 128,
-        rope_dim: 64,
-        rope_sections: [11, 11, 10, 0],
-        indexer_heads: 3,
-        indexer_dim: 128,
-        n_k_heads: 2,
-        n_v_heads: 4,
-        state_size: 128,
-        expert_ff: 32,
-        shared_ff: 32,
-        ngram: Some(SyntheticNgram {
-            layer: 1,
-            ngram_size: 3,
-            heads_per_ngram: 4,
-            conv_kernel: 4,
-            eos_token: 7,
-            image_token: 9,
-            head_vocab: vec![101, 103, 107, 109, 113, 127, 131, 137],
-            spare_rows: 4,
-        }),
-        ..Shape::small()
-    };
-    Synthetic { shape, seed: 11, types: Types::Shipped, lazy_type: Some(GgmlType::IQ4_NL) }
+    let mut synthetic = Synthetic::small_kernels(11);
+    let (n_expert, narrow) = (Shape::small().n_expert, 32);
+    let shape = &mut synthetic.shape;
+    (shape.n_expert, shape.expert_ff, shape.shared_ff) = (n_expert, narrow, narrow);
+    synthetic
 }
 
 fn open(name: &str, bytes: &[u8]) -> Gguf {
@@ -897,8 +872,8 @@ fn run_attention(
                 c.rms_eps,
                 qg.ptr(),
                 k_in.ptr(),
-                layer.norms[0].ptr(),
-                layer.norms[1].ptr(),
+                Some(layer.norms[0].ptr()),
+                Some(layer.norms[1].ptr()),
                 sa.rope.ptr(),
                 q.ptr(),
                 Some(gate.ptr()),

@@ -447,7 +447,7 @@ pub enum AttentionShares {
     /// the context wanted (the one asked for, or the model's own) fits that
     /// way, and move to the devices with room as far as it needs; when it
     /// cannot fit at all, the shares with which the devices hold the most
-    /// (`ares_model::qwen35::device::Estimate::attention_for_context`).
+    /// (`ares_model::dense::Estimate::attention_for_context`).
     ByContext,
 }
 
@@ -1731,7 +1731,7 @@ mod tests {
         // a device less than its share.
         let wanted = [0.6, 0.4];
         let most = [(capped - headroom) as f64 / (16 * gib) as f64, 1.0];
-        let shares = ares_model::qwen35::device::fit_shares(&wanted, &most).unwrap();
+        let shares = ares_model::dense::fit_shares(&wanted, &most).unwrap();
         assert!(shares[0] < 0.6 && (shares[0] - most[0]).abs() < 1e-9, "{shares:?}");
         assert!((shares[0] + shares[1] - 1.0).abs() < 1e-9);
     }

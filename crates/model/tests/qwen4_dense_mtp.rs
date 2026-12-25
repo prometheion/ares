@@ -12,12 +12,11 @@ use std::time::Duration;
 use ares_api::{Engine as _, Event, EventSink, GenerateRequest, Prompt, RequestId, Sampling};
 use ares_cuda::{Device, Wait};
 use ares_gguf::Gguf;
-use ares_model::dense::{
-    Dense, DenseArchitecture, DraftBlock, Harness, Options, Placement, Spread,
-};
+use ares_model::architectures;
+use ares_model::dense::{Dense, DraftBlock, Harness, Options, Placement, Spread};
 use ares_model::qwen4exp::synthetic::{Shape, Synthetic};
 use ares_model::qwen4exp::{
-    Architecture, Config, LogitRows, MtpState, MtpWeights, Reference, SequenceState, Weights,
+    Config, LogitRows, MtpState, MtpWeights, Reference, SequenceState, Weights,
 };
 use ares_runtime::{GpuConfig, Model, Runtime, RuntimeConfig};
 
@@ -47,9 +46,9 @@ fn model(seed: u64) -> Synthetic {
 fn a_dense_file_gives_its_block_to_the_dense_pipeline_as_a_layer_of_its_own_kind() {
     let model = model(3);
     let with = open("with-block", &model.bytes_merged(None, true));
-    let config = Architecture::config(&with).unwrap();
+    let config = Config::from_gguf(&with).unwrap();
     assert_eq!(config.n_nextn, 1);
-    let tensors = Architecture::tensors(&with, &config).unwrap();
+    let tensors = common::tensors(&with);
     let Some(DraftBlock::Streams(block)) = &tensors.mtp else {
         panic!("the model file's block is a layer of the model's kind");
     };
@@ -57,19 +56,19 @@ fn a_dense_file_gives_its_block_to_the_dense_pipeline_as_a_layer_of_its_own_kind
     assert_eq!(block.inbound.norm_hidden.len(), config.wide());
     assert_eq!(block.inbound.norm_embedding.len(), config.n_embd);
     assert!(block.output_mixer.inject.is_none(), "the final mixer writes nothing back");
-    let shape = Architecture::shape(&config);
+    let shape = config.shape();
     let placement = Placement::single(&shape).with_mtp(&shape, None).unwrap();
     assert_eq!(placement.mtp().map(|d| d.device), Some(0));
 
     let without = open("without-block", &model.bytes());
-    let plain = Architecture::config(&without).unwrap();
+    let plain = Config::from_gguf(&without).unwrap();
     assert_eq!(plain.n_nextn, 0);
-    assert!(Architecture::tensors(&without, &plain).unwrap().mtp.is_none());
+    assert!(common::tensors(&without).mtp.is_none());
     for (form, bytes) in
         [("named", model.draft_bytes_named(None, false)), ("packed", model.draft_bytes(None))]
     {
         let file = open(&format!("block-{form}"), &bytes);
-        let block = Architecture::mtp_file(&file, &config).expect(form);
+        let block = architectures::of(&with).unwrap().block_of(&file, &with).expect(form);
         assert!(matches!(block, DraftBlock::Streams(_)), "{form}");
     }
 }
@@ -86,7 +85,7 @@ fn a_dense_file_gives_its_block_to_the_dense_pipeline_as_a_layer_of_its_own_kind
 fn the_dense_pipelines_block_drafts_what_the_reference_drafts() {
     let model = model(5);
     let gguf = open("drafts", &model.bytes_merged(None, true));
-    let limit = Architecture::config(&gguf).unwrap().indexer.dense_limit();
+    let limit = Config::from_gguf(&gguf).unwrap().indexer.dense_limit();
     let tokens = |n, seed| model.shape.tokens(n, seed);
     if let Some(device) = common::gpu::gpu() {
         block_on(device, "T1", &gguf, &tokens, &[1, 2, 9, 40, limit + 60]);
@@ -113,12 +112,12 @@ fn the_dense_pipelines_block_computes_the_references_pieces() {
 
 fn pieces_on<D: ares_gpu::GpuDevice>(device: &D, gguf: &Gguf) {
     let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
-    let config: Config = Architecture::config(gguf).unwrap();
+    let config = Config::from_gguf(gguf).unwrap();
     let weights = Weights::load(gguf, &config).unwrap();
     let head = MtpWeights::load(gguf, &config).unwrap();
     let reference = Reference::new(&config, &weights).keep_residual(true);
-    let tensors = Architecture::tensors(gguf, &config).unwrap();
-    let shape = Architecture::shape(&config);
+    let tensors = common::tensors(gguf);
+    let shape = config.shape();
     let placement = Placement::single(&shape).with_mtp(&shape, None).unwrap();
     let opts = Options { max_rows: 64, logit_rows: 8, window_rows: 8, ..Options::default() };
     let tokens = model_tokens(&config);
@@ -131,10 +130,9 @@ fn pieces_on<D: ares_gpu::GpuDevice>(device: &D, gguf: &Gguf) {
     weights.token_embd.decode_row(token as usize, &mut embedding);
     let want =
         reference.draft_window(&head, &MtpState::new(), rt, &[token], LogitRows::All).unwrap();
-    let mut harness = Harness::<D::Gpu, Architecture>::open_placed(
-        device, &shape, &tensors, &placement, &opts, 1, 512,
-    )
-    .unwrap();
+    let mut harness =
+        Harness::<D::Gpu>::open_placed(device, &shape, &tensors, &placement, &opts, 1, 512)
+            .unwrap();
     let [input, out, mix] = harness.mtp_block_probe(0, rt, &embedding).unwrap();
     let off = |a: &[f32], b: &[f32]| {
         let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
@@ -168,7 +166,7 @@ fn pieces_on<D: ares_gpu::GpuDevice>(device: &D, gguf: &Gguf) {
     // keeps its own), and a page of its own cells, which the model's pages hold behind the
     // model's own cells.
     let bytes = harness.part().mtp_bytes().expect("the part holds the block");
-    let plain = Harness::<D::Gpu, Architecture>::open_placed(
+    let plain = Harness::<D::Gpu>::open_placed(
         device,
         &shape,
         &tensors,
@@ -225,12 +223,12 @@ fn block_on<D: ares_gpu::GpuDevice>(
 ) {
     const LINKS: usize = 4;
     let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
-    let config: Config = Architecture::config(gguf).unwrap();
+    let config = Config::from_gguf(gguf).unwrap();
     let weights = Weights::load(gguf, &config).unwrap();
     let head = MtpWeights::load(gguf, &config).unwrap();
     let reference = Reference::new(&config, &weights).keep_residual(true);
-    let tensors = Architecture::tensors(gguf, &config).unwrap();
-    let shape = Architecture::shape(&config);
+    let tensors = common::tensors(gguf);
+    let shape = config.shape();
     let placement = Placement::single(&shape).with_mtp(&shape, None).unwrap();
     let (wide, limit) = (config.wide(), config.indexer.dense_limit());
     let opts = Options { max_rows: 64, logit_rows: 8, window_rows: 8, ..Options::default() };
@@ -245,10 +243,9 @@ fn block_on<D: ares_gpu::GpuDevice>(
         let last = &rt[(prompt - 1) * wide..prompt * wide];
         let want = reference.draft_chain(&head, &state, last, tokens[prompt], LINKS).unwrap();
 
-        let mut harness = Harness::<D::Gpu, Architecture>::open_placed(
-            device, &shape, &tensors, &placement, &opts, 1, 512,
-        )
-        .unwrap();
+        let mut harness =
+            Harness::<D::Gpu>::open_placed(device, &shape, &tensors, &placement, &opts, 1, 512)
+                .unwrap();
         let bytes = harness.part().mtp_bytes().expect("the part holds the block");
         let mut at = 0;
         while at < prompt {
@@ -376,7 +373,7 @@ fn links_against_the_reference(
 fn the_dense_pipelines_block_drafts_what_the_reference_drafts_after_the_models_steps() {
     let model = model(5);
     let gguf = open("steps", &model.bytes_merged(None, true));
-    let limit = Architecture::config(&gguf).unwrap().indexer.dense_limit();
+    let limit = Config::from_gguf(&gguf).unwrap().indexer.dense_limit();
     let tokens = |n, seed| model.shape.tokens(n, seed);
     if let Some(device) = common::gpu::gpu() {
         steps_on(device, &gguf, &tokens, &[9, limit + 60]);
@@ -399,22 +396,21 @@ fn steps_on<D: ares_gpu::GpuDevice>(
     // The rows of each round's window that count: the newest token and the drafts accepted.
     const COUNTED: [u32; 4] = [3, LINKS as u32 + 1, 1, 2];
     let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
-    let config: Config = Architecture::config(gguf).unwrap();
+    let config = Config::from_gguf(gguf).unwrap();
     let weights = Weights::load(gguf, &config).unwrap();
     let head = MtpWeights::load(gguf, &config).unwrap();
     let reference = Reference::new(&config, &weights).keep_residual(true);
-    let tensors = Architecture::tensors(gguf, &config).unwrap();
-    let shape = Architecture::shape(&config);
+    let tensors = common::tensors(gguf);
+    let shape = config.shape();
     let placement = Placement::single(&shape).with_mtp(&shape, None).unwrap();
     let (wide, n_vocab) = (config.wide(), config.n_vocab);
     let opts = Options { max_rows: 64, logit_rows: 8, window_rows: 8, ..Options::default() };
     let mut wrong = Vec::new();
     for &prompt in prompts {
         let mut text = tokens(prompt + 1, 3 + prompt as u64);
-        let mut harness = Harness::<D::Gpu, Architecture>::open_placed(
-            device, &shape, &tensors, &placement, &opts, 1, 512,
-        )
-        .unwrap();
+        let mut harness =
+            Harness::<D::Gpu>::open_placed(device, &shape, &tensors, &placement, &opts, 1, 512)
+                .unwrap();
         let mut at = 0;
         while at < prompt {
             let n = (prompt - at).min(opts.max_rows as usize);
@@ -564,7 +560,7 @@ fn the_dense_qwen4_writes_with_its_blocks_drafts_what_it_writes_without() {
             mtp: true,
             ..Options::default()
         };
-        let dense = Dense::<Architecture>::new(
+        let dense = Dense::new(
             Gguf::open(&path).unwrap(),
             common::model::byte_tokenizer(None),
             "made",
@@ -678,7 +674,7 @@ fn start_dense(
     path: &std::path::Path,
     (spread, ordinals, pipeline_rows): (&Spread, &[u32], u32),
     near: Option<u32>,
-) -> (Runtime, Arc<Dense<Architecture>>) {
+) -> (Runtime, Arc<Dense>) {
     let pages = 16;
     let options = Options {
         max_rows: 64,
@@ -691,7 +687,7 @@ fn start_dense(
         ..Options::default()
     };
     let dense = Arc::new(
-        Dense::<Architecture>::new(
+        Dense::new(
             Gguf::open(path).unwrap(),
             common::model::byte_tokenizer(None),
             "made",

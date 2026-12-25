@@ -9,7 +9,6 @@
 //! rows) whose two outputs per block are partial sums; under a layer split it
 //! is a range of whole blocks.
 
-use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
@@ -31,9 +30,7 @@ use super::choose::{Balance, LayoutReport, Layouts};
 use super::load::{DeviceWeights, LoadOptions, Mat, MixerW, read_matrix};
 use super::placement::Placement;
 use crate::blocks::rows::{self, EmbeddingReport, HostTable, Stage};
-use crate::dense::DenseArchitecture;
 use crate::dense::Shape;
-use crate::dense::arch::check_split;
 use crate::dense::{DraftBlock, Tensors};
 
 mod block;
@@ -303,6 +300,8 @@ impl<B: Gpu> Exchange<'_, B> {
 /// What a part is built from.
 #[derive(Debug)]
 pub struct PartSetup<'a, B: Gpu = Cuda> {
+    /// Whose memory it is, in front of the ledger's entries: the architecture's name.
+    pub name: &'a str,
     /// Which part of the placement this is.
     pub index: usize,
     pub device: &'a B::Device,
@@ -422,8 +421,8 @@ struct WindowEnd {
     path: Vec<u32>,
 }
 
-/// One device's part of the model, which runs the layer graph of architecture `A`.
-pub struct Part<B: Gpu, A: DenseArchitecture> {
+/// One device's part of the model.
+pub struct Part<B: Gpu = Cuda> {
     index: usize,
     n_devices: usize,
     split: Split,
@@ -526,7 +525,7 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     lora_active: Vec<bool>,
     page_bytes: u64,
     /// The model's MTP block, on the device that holds it.
-    mtp: Option<mtp::Mtp<B, A>>,
+    mtp: Option<mtp::Mtp<B>>,
     /// What a part that is a draft block of the model's own kind keeps besides
     /// (`part/block.rs`); `None` for a part of the model.
     inbound: Option<block::Inbound<B>>,
@@ -553,10 +552,13 @@ pub struct Part<B: Gpu, A: DenseArchitecture> {
     /// The marks behind the blocks of a step of a prompt, which say how far it has got
     /// (`part/progress.rs`), on the part that holds the output head.
     progress: progress::Progress<B>,
-    architecture: PhantomData<A>,
+    /// Whether the embeddings pass through a norm before the first layer.
+    embedding_norm: bool,
+    /// Whether draft trees are verified ([`Shape::draft_trees`]).
+    draft_trees: bool,
 }
 
-impl<B: Gpu, A: DenseArchitecture> std::fmt::Debug for Part<B, A> {
+impl<B: Gpu> std::fmt::Debug for Part<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Part")
             .field("index", &self.index)
@@ -752,7 +754,7 @@ fn geometry(c: &Shape, kv: (CacheFormat, CacheFormat), kv_heads: u32) -> CacheGe
     }
 }
 
-impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+impl<B: Gpu> Part<B> {
     /// Builds part `setup.index` of `placement`: uploads its weights and
     /// reserves and allocates its state and scratch.
     pub fn open(
@@ -793,12 +795,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         balance: Option<&Balance>,
         block: Option<block::BlockSetup>,
     ) -> Result<Self, ModelError> {
-        // A draft block of the model's kind reserves in the same ledger under its own name.
-        let name = match &block {
-            Some(_) => format!("{} MTP block", A::NAME),
-            None => A::NAME.to_owned(),
-        };
         let PartSetup {
+            name: model,
             index,
             device,
             kernels,
@@ -810,6 +808,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             ram,
             table,
         } = setup;
+        // A draft block of the model's kind reserves in the same ledger under its own name.
+        let name = &match &block {
+            Some(_) => format!("{model} MTP block"),
+            None => model.to_owned(),
+        };
         let plan = placement
             .devices
             .get(index)
@@ -817,7 +820,6 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         if opts.max_rows == 0 || opts.logit_rows == 0 || max_slots == 0 {
             return Err(invalid("a part needs at least one row, one logit row and one slot"));
         }
-        check_split::<A>(placement.split).map_err(invalid)?;
         // K and V beyond VRAM are for an attention that reads few cells a row: one with an
         // indexer, past its dense limit.
         if opts.near_of(pages).is_some() && opts.pool_pages != pages {
@@ -854,7 +856,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             kernels,
             &layers,
             ledger,
-            &name,
+            name,
             c,
             weights,
             plan,
@@ -1006,14 +1008,17 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let scratch = B::DeviceBuffer::new(device, s.len)?;
         let state_label = format!("{name} recurrent state");
         let state = Arena::new(device, ledger, &state_label, survey.slot.bytes(), max_slots)?;
-        let rec = Recurrent::new(device, ledger, &name, &survey.rec_layout, opts.trees)?;
+        let rec = Recurrent::new(device, ledger, name, &survey.rec_layout, opts.trees)?;
         scratch.write(s.status, &[0u8; 16])?;
 
         let group_bytes = group_bytes(placement, opts, max_slots);
         ledger.reserve(format!("{name} group records"), group_bytes)?;
         let plan_bytes = plan_bytes::<B>(&survey, placement, opts, plan_config, max_slots);
         ledger.reserve(format!("{name} attention plans"), plan_bytes)?;
-        let has_attention = survey.attention_at.iter().any(Option::is_some) || mtp_sizes.is_some();
+        // A draft block of either form is an attention layer, whatever the part's own layers are.
+        let has_attention = survey.attention_at.iter().any(Option::is_some)
+            || mtp_sizes.is_some()
+            || streams_block.is_some();
         let attention = has_attention.then_some(attention_kernels);
         let marks = opts.profile.as_ref().map(|profile| Marks::new(profile.clone(), BETWEEN));
         // What the step's buffers grew by for the MTP block, at most: K and
@@ -1021,13 +1026,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         let mtp_growth =
             rows * 4 * (2 * (survey.hkv - without_mtp.1) + 5 * (survey.hq - without_mtp.0))
                 + (survey.state_slots - without_mtp.2);
-        let mtp_setup = mtp::Setup {
-            label: A::MTP_LABEL,
-            max_slots,
-            pages,
-            table_stride,
-            main_exact: exact_slots > 0,
-        };
+        let mtp_setup =
+            mtp::Setup { name: model, max_slots, pages, table_stride, main_exact: exact_slots > 0 };
         let mtp = match streams_block {
             Some((tensors, at)) => Some(mtp::Mtp::open_block(
                 c,
@@ -1036,6 +1036,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 &w,
                 opts,
                 PartSetup {
+                    name: model,
                     index: 0,
                     device,
                     kernels,
@@ -1088,7 +1089,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 Some(index::Index::open(
                     device,
                     ledger,
-                    &name,
+                    name,
                     ix,
                     max_slots,
                     table_stride,
@@ -1205,7 +1206,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             dense_limit,
             indexer,
             progress,
-            architecture: PhantomData,
+            embedding_norm: c.embedding_norm,
+            draft_trees: c.draft_trees(),
         })
     }
 
@@ -1453,11 +1455,10 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     /// plans go one behind the other into the room, a ring.
     pub(super) fn plan_step(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         self.plans.clear();
-        if !A::DRAFT_TREES && env.trees.iter().any(|&tree| tree) {
-            return Err(invalid(format!(
-                "a draft tree in a {} model, which verifies chains only",
-                A::NAME
-            )));
+        if !self.draft_trees && env.trees.iter().any(|&tree| tree) {
+            return Err(invalid(
+                "a draft tree in a model with sliding windows, which verifies chains only",
+            ));
         }
         if let Some(index) = &mut self.indexer {
             index.listed.clear();
@@ -2082,11 +2083,6 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.d
     }
 
-    /// Whether the parts of this model share each layer across devices.
-    pub(crate) fn is_tensor_split(&self) -> bool {
-        self.split == Split::Tensor
-    }
-
     /// The rotary positions of the next step's rows, a set of four per row, or
     /// none when every row is at its cell (`(p, p, p, 0)` for cell `p`).
     pub fn set_rotary(&mut self, rotary: Vec<[i32; 4]>) {
@@ -2151,7 +2147,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.lora_embed(stream, env.step, x, dims.n_rows)?;
                 rows::splice(stream, x, self.d, &std::mem::take(&mut self.spliced))?;
             }
-            A::embedding_input(self, env, x)?;
+            self.norm_embedding(env, x)?;
             if self.streams.is_some() {
                 self.embed_into_streams(env)?;
             }
@@ -2190,8 +2186,11 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         }
         let (picked, logits) = (self.at(self.s.picked), self.at(self.s.logits));
         let parts: Vec<&Mat> = head.parts.iter().collect();
-        // The architecture reads the wanted rows into `picked`.
-        A::read_head(self, env)?;
+        // The wanted rows into `picked`.
+        match self.streams.is_some() {
+            true => self.stream_head(env)?,
+            false => self.normed_head(env)?,
+        }
         // SAFETY: `picked` holds `logit_rows` rows of `d` values, `logits`
         // as many rows of this device's slice of the vocabulary and, for a
         // head in parts, `logit_parts` the same; `n_out` is at most
@@ -2230,7 +2229,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             }
         }
         self.mark(stream, Phase::Weights)?;
-        A::transform_logits(self, env, logits, dims.n_out, head.n_out)?;
+        self.transform_logits(stream, logits, dims.n_out, head.n_out)?;
         Ok(Some(Logits { ptr: logits, stride: head.n_out, first_token: head.first_token }))
     }
 

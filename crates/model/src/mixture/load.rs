@@ -73,7 +73,7 @@ impl LayerShare {
 /// A matrix on a device, in the file's layout, and the weights of a layer's halves by role
 /// (`pipeline/weights.rs`).
 pub(crate) use crate::pipeline::weights::{
-    AttentionW, IndexerW, Mat, MixerW, RecurrentW, StreamMixerW,
+    AttentionW, GateW, IndexerW, Mat, MixerW, RecurrentW, StreamMixerW,
 };
 
 /// The device part of the n-gram block.
@@ -310,12 +310,12 @@ impl<'g> Layout<'g> {
                     n_head: ac.n_head as u32,
                     n_kv: ac.n_head_kv as u32,
                     q,
-                    gate: None,
+                    gate: GateW::InQuery,
                     k,
                     v,
                     out,
-                    q_norm,
-                    k_norm,
+                    q_norm: Some(q_norm),
+                    k_norm: Some(k_norm),
                     rope: true,
                     normal_rope: false,
                     indexer: Some(indexer),

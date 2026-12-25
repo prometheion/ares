@@ -1081,7 +1081,8 @@ impl LayerKernels {
     /// `n_head` heads of query then gate, `2 * head_dim` each) and `k` (`n_kv_head`
     /// heads): `q_out` gets the queries with the per-head RMS norm by `q_norm`
     /// and the rotation, `gate_out` the gates (`None` to leave them in `qg`),
-    /// `k_out` the keys with `k_norm` and the rotation. `v` is not touched.
+    /// `k_out` the keys with `k_norm` and the rotation (a norm of `None`: the heads as they
+    /// are, rotated). `v` is not touched.
     ///
     /// # Safety
     ///
@@ -1098,8 +1099,8 @@ impl LayerKernels {
         eps: f32,
         qg: DevicePtr,
         k: DevicePtr,
-        q_norm: DevicePtr,
-        k_norm: DevicePtr,
+        q_norm: Option<DevicePtr>,
+        k_norm: Option<DevicePtr>,
         table: DevicePtr,
         q_out: DevicePtr,
         gate_out: Option<DevicePtr>,
@@ -1134,8 +1135,8 @@ impl LayerKernels {
             .ptr(step)
             .ptr(qg)
             .ptr(k)
-            .ptr(q_norm)
-            .ptr(k_norm)
+            .ptr(q_norm.unwrap_or(DevicePtr::NULL))
+            .ptr(k_norm.unwrap_or(DevicePtr::NULL))
             .ptr(table)
             .ptr(q_out)
             .ptr(gate_out.unwrap_or(DevicePtr::NULL))

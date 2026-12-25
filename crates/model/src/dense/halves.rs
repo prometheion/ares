@@ -1,22 +1,21 @@
 //! The dense pipeline's side of the halves of a layer: what its part does for each operation of
 //! the halves both pipelines share (`pipeline/halves.rs`, [`Ops`]), from the operations of the
-//! part (`part/ops.rs`, `part/products.rs`), and its feed-forward half, SwiGLU. An
-//! architecture's builder calls them from its `enqueue_half` (`qwen35/arch.rs`,
-//! `qwen4exp/arch.rs`), between its own read and write of the half.
+//! part (`part/ops.rs`, `part/products.rs`), and its feed-forward half, SwiGLU. The layer loop
+//! (`part/graph.rs`) calls them between its read and write of the half.
 
 use ares_gpu::{AttentionShape, DevicePtr, Gpu, RecurrentShape, Stream as _};
 use ares_runtime::ModelError;
 
 use crate::blocks::recurrent::Inputs;
-use crate::dense::{
-    AttentionAt, AttentionW, DenseArchitecture, FfnW, Part, Phase, RecurrentAt, RecurrentW, StepEnv,
-};
+use crate::dense::load::{AttentionW, FfnW, RecurrentW};
+use crate::dense::part::{AttentionAt, RecurrentAt};
+use crate::dense::{Part, Phase, StepEnv};
 use crate::pipeline::halves::{Buffer, Input, Mark, Ops};
 use crate::pipeline::weights::{IndexerW, Mat};
 
 pub(crate) use crate::pipeline::halves::{attend, recurrent};
 
-impl<B: Gpu, A: DenseArchitecture> Ops for Part<B, A> {
+impl<B: Gpu> Ops for Part<B> {
     type Env<'e> = StepEnv<'e, B>;
     type RecurrentAt = RecurrentAt;
     type AttentionAt = AttentionAt;
@@ -198,8 +197,8 @@ impl<B: Gpu, A: DenseArchitecture> Ops for Part<B, A> {
     }
 }
 
-pub(crate) fn ffn<B: Gpu, A: DenseArchitecture>(
-    part: &mut Part<B, A>,
+pub(crate) fn ffn<B: Gpu>(
+    part: &mut Part<B>,
     env: &StepEnv<'_, B>,
     f: &FfnW,
 ) -> Result<(), ModelError> {

@@ -30,11 +30,11 @@ use ares_cuda::{
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::qwen4exp::device::{
-    InRam, IndexerOut, LayerOut, MixtureGpu, ModelOptions, Options, PHASES, Phase, Probe, Profile,
+    IndexerOut, LayerOut, MixtureGpu, ModelOptions, Options, PHASES, Phase, Probe, Profile,
     PruneSetup, RoleMemory, Rows, Session, SessionOptions, Spread, Wanted, near_price,
 };
 use ares_model::qwen4exp::reference::pieces;
-use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
+use ares_model::qwen4exp::synthetic::{Shape, Synthetic, Types};
 use ares_model::qwen4exp::{Config, LogitRows, Recorder, Reference, SequenceState, Weights};
 use ares_runtime::expert_store::{ExpertNeighbours, Near, ProfileKey, Serve, StoreStats};
 use common::gpu::devices;
@@ -64,47 +64,16 @@ fn layers_per_device(n_layer: usize, devices: usize) -> usize {
     if tensor().is_some() { n_layer } else { n_layer / devices }
 }
 
-/// Three streams of 256, attention heads and indexer keys of 128, a selection
-/// budget of two blocks (rows select from their twelfth cell on), 48 experts
-/// of which a row uses 3, an n-gram table of IQ4_NL rows of 32 values.
+/// The made-up mixture of the tests ([`Synthetic::small_kernels`]), with twice the experts when two
+/// devices share them: each then owns as many per layer as one device holds of a layer otherwise.
+/// (`ARES_TEST_EXPERTS` gives a split by layers the same model, to compare the two.)
 fn model(seed: u64) -> Synthetic {
-    let shape = Shape {
-        n_embd: 256,
-        mixer_rank: 32,
-        n_head: 8,
-        n_head_kv: 2,
-        head_dim: 128,
-        rope_dim: 64,
-        rope_sections: [11, 11, 10, 0],
-        indexer_heads: 3,
-        indexer_dim: 128,
-        n_k_heads: 2,
-        n_v_heads: 4,
-        state_size: 128,
-        // Twice the experts when two devices share them: each then owns as
-        // many per layer as one device holds of a layer otherwise.
-        // (`ARES_TEST_EXPERTS` gives a split by layers the same model, to
-        // compare the two.)
-        n_expert: std::env::var("ARES_TEST_EXPERTS")
-            .ok()
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(if tensor().is_some() { 96 } else { 48 }),
-        n_expert_used: 3,
-        expert_ff: 64,
-        shared_ff: 64,
-        ngram: Some(NgramShape {
-            layer: 1,
-            ngram_size: 3,
-            heads_per_ngram: 4,
-            conv_kernel: 4,
-            eos_token: 7,
-            image_token: 9,
-            head_vocab: vec![101, 103, 107, 109, 113, 127, 131, 137],
-            spare_rows: 4,
-        }),
-        ..Shape::small()
-    };
-    Synthetic { shape, seed, types: Types::Shipped, lazy_type: Some(GgmlType::IQ4_NL) }
+    let mut synthetic = Synthetic::small_kernels(seed);
+    let named = std::env::var("ARES_TEST_EXPERTS").ok().and_then(|n| n.parse().ok());
+    if let Some(experts) = named.or(tensor().is_some().then_some(96)) {
+        synthetic.shape.n_expert = experts;
+    }
+    synthetic
 }
 
 /// [`model`] with experts whose down matrices `down_ty` can hold: an inner width of 64, or
@@ -619,61 +588,6 @@ where
         assert!(same_picks * 100 >= rows * picks, "{same_picks} of {rows} routings");
         assert!(flipped * 100 <= attention_rows, "{flipped} of {attention_rows} rows flipped");
     }
-}
-
-/// The whole pass: the most likely token of every prompt row, the logits of
-/// the last one, and greedy tokens after it.
-#[test]
-fn the_forward_pass_and_greedy_tokens_match_the_reference() {
-    let Some(devices) = devices() else { return };
-    let synthetic = model(5);
-    let gguf = open("forward", &synthetic.bytes_with_experts(GgmlType::IQ2_XXS, GgmlType::Q2_0));
-    let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
-    let reference = Reference::new(&c, &w);
-    let mut session = session(&gguf, &c, &w, devices.clone(), CacheFormat::Q8);
-    let mut state = SequenceState::new(&c);
-    let prompt = synthetic.shape.tokens(40, 9);
-    let (mut same, mut worst, mut last) = (0, 0.0f64, (0u32, 0u32));
-    for tokens in prompt.chunks(8) {
-        let picks = session
-            .step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::All }])
-            .unwrap()
-            .to_vec();
-        let window = reference.window(&state, tokens, LogitRows::All).unwrap();
-        for (row, pick) in picks.iter().enumerate() {
-            let want = window.logits_of(row).unwrap();
-            let got = session.logits(row).unwrap();
-            worst = worst.max(rel_rms(got, want));
-            same += usize::from(*pick == arg_max(want));
-            last = (*pick, arg_max(want));
-        }
-        reference.commit(&mut state, &window, tokens.len()).unwrap();
-    }
-    // Greedy tokens: each side continues its own text.
-    let n_new = 24;
-    let (mut ours, mut theirs) = (vec![last.0], vec![last.1]);
-    for _ in 1..n_new {
-        let token = [*ours.last().unwrap()];
-        let picks = session
-            .step(&[Rows { slot: 0, tokens: &token, direct: true, wanted: Wanted::Last }])
-            .unwrap();
-        ours.push(picks[0]);
-        let token = [*theirs.last().unwrap()];
-        let window = reference.window(&state, &token, LogitRows::Last).unwrap();
-        theirs.push(arg_max(window.logits_of(0).unwrap()));
-        reference.commit(&mut state, &window, 1).unwrap();
-    }
-    let equal = ours.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
-    eprintln!(
-        "  {} device(s): the most likely token is the reference's in {same} of {} prompt rows, \
-         logits differ by at most {worst:.2e} (relative RMS); {equal} of {n_new} greedy tokens \
-         before the first difference",
-        devices.len(),
-        prompt.len(),
-    );
-    assert!(worst < 0.15, "logits {worst:.2e}");
-    assert!(same * 10 >= prompt.len() * 9, "{same} of {} rows", prompt.len());
 }
 
 /// Two devices that can write each other's memory and share every layer time the second
@@ -1384,81 +1298,10 @@ where
     }
 }
 
-/// A draft window leaves the state untouched and its commit advances it by
-/// the accepted rows: the logits afterwards are those of the same tokens run
-/// as certain rows.
-#[test]
-fn windows_and_commits_give_what_certain_rows_give() {
-    let Some(devices) = devices() else { return };
-    let synthetic = model(23);
-    let gguf = open("windows", &synthetic.bytes_with_experts(GgmlType::IQ1_M, GgmlType::Q2_0));
-    let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
-    let mut session = session(&gguf, &c, &w, devices.clone(), CacheFormat::Q8);
-    let text = synthetic.shape.tokens(40, 17);
-    let wrong = synthetic.shape.tokens(80, 18);
-
-    // The text as certain rows, one step per token after a first step of 8.
-    let mut plain = Vec::new();
-    let rows = |tokens| Rows { slot: 0, tokens, direct: true, wanted: Wanted::Last };
-    session.step(&[rows(&text[..8])]).unwrap();
-    for at in 8..text.len() {
-        session.step(&[rows(&text[at..at + 1])]).unwrap();
-        plain.push(session.logits(0).unwrap().to_vec());
-    }
-
-    // The same text through windows: the newest token and drafts, of which
-    // the first few are the text's and the rest are not.
-    session.restart(0).unwrap();
-    session.step(&[rows(&text[..8])]).unwrap();
-    let mut at = 8;
-    let mut worst = 0.0f64;
-    let mut windows = 0;
-    for (round, right) in [3usize, 0, 5, 1, 7, 2, 4, 0, 6].into_iter().cycle().enumerate() {
-        let drafts = 1 + round % 7;
-        if at + right.min(drafts) + 1 > text.len() {
-            break;
-        }
-        let right = right.min(drafts);
-        // The newest token, `right` drafts that are the text's, the others wrong.
-        let mut tokens = text[at..at + 1 + right].to_vec();
-        tokens.extend(wrong[at..at + drafts - right].iter().map(|t| (t + 1) % c.n_vocab as u32));
-        session
-            .step(&[Rows { slot: 0, tokens: &tokens, direct: false, wanted: Wanted::All }])
-            .unwrap();
-        // Rows 0..=right computed the text's cells from the committed state.
-        for row in 0..=right {
-            let got = session.logits(row).unwrap();
-            worst = worst.max(rel_rms(got, &plain[at + row - 8]));
-        }
-        session.accept(&[1 + right as u32]).unwrap();
-        at += 1 + right;
-        windows += 1;
-    }
-    eprintln!(
-        "  {} device(s): {windows} windows up to cell {at}: logits of the accepted rows differ \
-         from those of certain rows by at most {worst:.2e} (relative RMS)",
-        devices.len()
-    );
-    assert!(windows >= 8 && at >= 30);
-    // The rows of a window share launches with other rows than a single
-    // certain row does, which changes the rounding of the 8-bit activations.
-    assert!(worst < 5e-2, "{worst:.2e}");
-}
-
-/// Runs a text on a session where half of every layer's experts have a slot
-/// (what a step of eight rows can need at most), with misses served as
-/// `serve` says, and returns the largest relative RMS difference of a row's
-/// logits from a run with every expert in its slot.
-fn run_with_misses<D: GpuDevice + Clone>(devices: &[D], serve: Serve) -> f64
-where
-    D::Gpu: MixtureGpu,
-{
-    run_with_misses_tuned(devices, serve, "", |_, _| {}).0
-}
-
-/// [`run_with_misses`] with the options of the run with misses as `tune` makes them (from
-/// the model's configuration), and what its store counted.
+/// Runs a text on a session where half of every layer's experts have a slot (what a step of eight
+/// rows can need at most), with misses served as `serve` says and the options as `tune` makes them
+/// (from the model's configuration), and returns the largest relative RMS difference of a row's
+/// logits from a run with every expert in its slot, and what the store counted.
 fn run_with_misses_tuned<D: GpuDevice + Clone>(
     devices: &[D],
     serve: Serve,
@@ -1535,138 +1378,6 @@ where
         Serve::Measured => {}
     }
     (worst, stats)
-}
-
-/// An expert that is in no slot when its layer runs is uploaded and waited
-/// for on the device: the logits are, to the bit, those of a run with every
-/// expert in its slot.
-#[test]
-fn experts_uploaded_for_a_step_change_nothing() {
-    let Some(devices) = devices() else { return };
-    let worst = run_with_misses(&devices, Serve::Stream);
-    assert_eq!(worst, 0.0);
-}
-
-/// [`experts_uploaded_for_a_step_change_nothing`] on one Vulkan device (`ARES_TEST_VULKAN`),
-/// whose kernels cannot wait for a missing expert: the step is split at each layer's experts
-/// and the host hands them the layer's misses first (#214). The same bits as a run with every
-/// expert in its slot.
-#[test]
-fn experts_uploaded_for_a_step_change_nothing_on_vulkan() {
-    let Some(device) = common::gpu::vulkan() else { return };
-    let worst = run_with_misses(std::slice::from_ref(device), Serve::Stream);
-    assert_eq!(worst, 0.0);
-}
-
-/// An expert that is in no slot but in the RAM tier is read there by the decode kernels, over
-/// the link (#219): no upload, no job of the CPU, and the logits are, to the bit, those of a
-/// run with every expert in its slot (the same products in the same order, from the same
-/// bytes). Steps of eight rows and of one.
-#[test]
-fn experts_read_where_they_lie_in_ram_change_nothing() {
-    let Some(devices) = devices() else { return };
-    let (worst, stats) = run_with_misses_tuned(&devices, Serve::Stream, "-in-ram", |_, o| {
-        o.model.in_ram = InRam::Always;
-    });
-    eprintln!(
-        "  read where they lie: {}, records published: {}",
-        stats.far_reads, stats.far_published
-    );
-    assert!(stats.far_reads > 100, "{stats:?}");
-    assert_eq!(stats.uploads, 0, "{stats:?}");
-    assert_eq!(worst, 0.0);
-}
-
-/// The same with a RAM tier of four slots a layer (review of #219): steps of eight rows pick
-/// more experts of the file than the reserve leaves room for, so records of what a layer did
-/// not pick give way in the step and what its slots cannot hold as records is uploaded. The
-/// steps end, and the logits are still those of a run with every expert in a slot, to the bit.
-#[test]
-fn experts_read_in_ram_with_a_small_tier_change_nothing() {
-    let Some(devices) = devices() else { return };
-    let (worst, stats) = run_with_misses_tuned(&devices, Serve::Stream, "-in-small-ram", |c, o| {
-        let per_layer = if tensor().is_some() { devices.len() } else { 1 };
-        o.ram_tier = Some((4 * c.n_layer * per_layer) as u64 * (64 << 10));
-        o.model.in_ram = InRam::Always;
-    });
-    eprintln!(
-        "  read where they lie: {}, records published: {}, withdrawn in a step: {}, uploads: {}",
-        stats.far_reads, stats.far_published, stats.far_withdrawn_in_step, stats.uploads
-    );
-    assert!(stats.far_reads > 0, "{stats:?}");
-    assert_eq!(worst, 0.0);
-}
-
-/// Decode steps whose layers run as CUDA graphs (#219) compute what the launches compute, to the
-/// bit. Half of every layer's experts have a slot and every miss is uploaded, so the kernels of
-/// a recorded piece wait on the device for experts the host brings while later pieces are
-/// recorded: steps of 8, 4 and 1 rows give the same logits with the graphs as launched kernel by
-/// kernel. On one device or split by layers the pieces ran as graphs, and only the first steps
-/// of each shape made instances.
-#[test]
-fn decode_layers_as_graphs_change_no_bits() {
-    let Some(devices) = devices() else { return };
-    let synthetic = model(31);
-    let gguf = open("graphs", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
-    let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
-    let text = synthetic.shape.tokens(64, 37);
-    let shape = ExpertShape {
-        n_embd: c.n_embd as u32,
-        n_ff: c.experts().ff as u32,
-        n_experts: c.experts().count as u32,
-        top_k: c.experts().used as u32,
-        gate_ty: GgmlType::IQ2_S,
-        down_ty: GgmlType::Q2_0,
-    };
-    let slots = c.experts().count / 2 * layers_per_device(c.n_layer, devices.len());
-    let run = |graphs: bool| {
-        let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
-        opts.model.slot_bytes = Some(slots as u64 * shape.slot_bytes().unwrap());
-        opts.model.serve = Serve::Stream;
-        let mut session = Session::open(&gguf, &c, &w, devices.to_vec(), opts).unwrap();
-        session.set_graphs(graphs);
-        let mut logits: Vec<Vec<u32>> = Vec::new();
-        let mut step = |session: &mut Session<'_, _>, tokens: &[u32]| {
-            session.step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::All }]).unwrap();
-            for row in 0..tokens.len() {
-                logits.push(session.logits(row).unwrap().iter().map(|x| x.to_bits()).collect());
-            }
-        };
-        for tokens in text[..24].chunks(8) {
-            step(&mut session, tokens);
-        }
-        for tokens in text[24..40].chunks(4) {
-            step(&mut session, tokens);
-        }
-        for token in text[40..].chunks(1) {
-            step(&mut session, token);
-        }
-        let stats = session.take_store_stats();
-        (logits, session.graph_counts(), stats)
-    };
-    let (want, launched, _) = run(false);
-    let (got, counts, stats) = run(true);
-    let pieces: u64 = counts.iter().map(|g| g.pieces).sum();
-    let made: u64 = counts.iter().map(|g| g.instantiated).sum();
-    eprintln!(
-        "  {} device(s): {pieces} pieces as graphs, {made} instances made; {} of {} picks \
-         uploaded",
-        devices.len(),
-        stats.uploads,
-        stats.picks
-    );
-    assert_eq!(launched.iter().map(|g| g.pieces).sum::<u64>(), 0);
-    assert!(stats.uploads > 20, "the run was to miss experts: {stats:?}");
-    if tensor().is_none() {
-        assert!(pieces > 0, "{counts:?}");
-        // Each piece's key made one instance for every shape it met, not one a step.
-        assert!(made * 4 < pieces, "{counts:?}");
-    }
-    assert_eq!(got.len(), want.len());
-    for (row, (got, want)) in got.iter().zip(&want).enumerate() {
-        assert!(got == want, "row {row}: the logits differ with the graphs");
-    }
 }
 
 /// What a run of a text computes does not depend on what ran before it in the session (#73): on

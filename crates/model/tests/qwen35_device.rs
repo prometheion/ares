@@ -1,6 +1,7 @@
 //! The device implementation of `qwen35` on one GPU against the CPU reference,
-//! on the synthetic served `qwen35` model: every block, the whole forward
-//! pass, graphs, and a draft window.
+//! on the synthetic served `qwen35` model, whose matrices are quantized: every
+//! block, and the whole forward pass. What every dense model must do (graphs,
+//! draft windows, placements) is in the pipeline's suite (`dense_pipeline.rs`).
 //!
 //! Needs `ARES_TEST_CUDA=1` (on CUDA) or `ARES_TEST_VULKAN=1` (on Vulkan, with the switches
 //! of `ares_vulkan::test_devices`). `ARES_TEST_DEVICE` picks the GPU (default 0).
@@ -11,19 +12,12 @@ use std::path::Path;
 use ares_cuda::{CacheFormat, Precision, Segment, StateFormat};
 use ares_gguf::Gguf;
 use ares_gpu::{Gpu, GpuDevice};
-use ares_model::qwen35::device::{Harness, Layouts, Options};
+use ares_model::dense::{Harness, Options};
 use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use common::gpu::{gpu, vulkan};
 use common::helpers::{argmax, argmax_lead, log_softmax, rel_l2, rel_max};
 
 mod common;
-
-/// The synthetic served model and a prompt of `n` ids from its vocabulary.
-fn model_and_prompt(n: usize) -> (common::ModelFile, Vec<u32>) {
-    let path = common::synthetic_qwen35_path();
-    let n_vocab = Config::from_gguf(&Gguf::open(&path).unwrap()).unwrap().n_vocab;
-    (path, common::synthetic_prompt(n, n_vocab, 1))
-}
 
 fn options(precision: Precision) -> Options {
     Options { precision, max_rows: 256, logit_rows: 16, window_rows: 16, ..Options::default() }
@@ -190,175 +184,6 @@ fn yarn_blocks_on<D: GpuDevice>(device: &D, path: &Path) {
     eprintln!("ERR {} yarn attention {worst:.2e}, unscaled apart {apart:.2e}", D::Gpu::NAME);
     assert!(worst < 2e-2, "attention with yarn {worst}");
     assert!(apart > 10.0 * worst, "the scaling changes the blocks: {apart} against {worst}");
-}
-
-/// Feeds `tokens` from position `pos0` in steps of `chunk` rows and returns
-/// the arg-max of every row's logits and the logits of the last row.
-fn feed<B: Gpu>(
-    harness: &mut Harness<B>,
-    tokens: &[u32],
-    pos0: usize,
-    chunk: usize,
-    all_rows: bool,
-) -> (Vec<u32>, Vec<f32>) {
-    let mut picks = Vec::new();
-    let mut last = Vec::new();
-    let mut at = 0;
-    while at < tokens.len() {
-        let n = chunk.min(tokens.len() - at);
-        let out: Vec<u32> = if all_rows {
-            (0..n as u32).collect()
-        } else if at + n == tokens.len() {
-            vec![n as u32 - 1]
-        } else {
-            Vec::new()
-        };
-        let logits = harness.step(&direct(n, pos0 + at), &tokens[at..at + n], &out).unwrap();
-        if !out.is_empty() {
-            let vocab = logits.len() / out.len();
-            picks.extend(logits.chunks_exact(vocab).map(argmax));
-            last = logits[logits.len() - vocab..].to_vec();
-        }
-        at += n;
-    }
-    (picks, last)
-}
-
-/// Steps of few rows run their blocks as CUDA graphs, recorded again at every step: the
-/// logits are those of the same steps launched kernel by kernel, bit for bit, through decode
-/// steps, draft windows with their commits and a wide step between them.
-#[test]
-fn steps_in_graphs_give_the_bits_of_their_launches() {
-    let Some(device) = gpu() else { return };
-    let (path, ids) = model_and_prompt(200);
-    let gguf = Gguf::open(&path).unwrap();
-    let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
-    let prompt = 60usize;
-    // The layouts fixed: measured at each load, they may differ between the two harnesses.
-    for (precision, layouts) in [
-        (Precision::Fast, Layouts::File),
-        (Precision::Fast, Layouts::Device),
-        (Precision::Exact, Layouts::File),
-    ] {
-        let opts = Options { layouts, ..options(precision) };
-        let run = |graphs: bool| {
-            let mut harness =
-                Harness::open(device, &c.shape(), &w.tensors(), &opts, 1, 512).unwrap();
-            harness.set_graphs(graphs);
-            let bits = |logits: Vec<f32>| logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-            let mut out = Vec::new();
-            // A prompt in steps of 40 and 20 rows: the first launches, the second is few.
-            let (_, last) = feed(&mut harness, &ids[..prompt], 0, 40, false);
-            out.push(bits(last));
-            for i in 0..6 {
-                let logits = harness.step(&direct(1, prompt + i), &[ids[prompt + i]], &[0]);
-                out.push(bits(logits.unwrap()));
-            }
-            let at = prompt + 6;
-            let mut tokens: Vec<u32> = ids[at..at + 3].to_vec();
-            tokens.extend([11u32, 12, 13]);
-            let window = [Segment { row0: 0, n_rows: 6, slot: 0, pos0: at as i32, direct: false }];
-            out.push(bits(harness.step(&window, &tokens, &[0, 1, 2, 3, 4, 5]).unwrap()));
-            harness.commit(&[3]).unwrap();
-            for i in 0..4 {
-                let p = at + 3 + i;
-                out.push(bits(harness.step(&direct(1, p), &[ids[p]], &[0]).unwrap()));
-            }
-            // Sixteen rows, the most a graph takes, and seventeen, which launch.
-            let (_, last) = feed(&mut harness, &ids[at + 7..at + 40], at + 7, 16, false);
-            out.push(bits(last));
-            (out, harness.part().graph_counts())
-        };
-        let (launched, none) = run(false);
-        let (graphed, counts) = run(true);
-        assert_eq!(none.pieces, 0);
-        assert!(counts.pieces > 0 && counts.instantiated < counts.pieces, "{counts:?}");
-        eprintln!("RES graphs {precision:?} {layouts:?}: {counts:?}");
-        assert_eq!(launched.len(), graphed.len());
-        for (i, (a, b)) in launched.iter().zip(&graphed).enumerate() {
-            assert!(
-                a == b,
-                "{precision:?} {layouts:?}: step {i} differs between launches and graphs"
-            );
-        }
-    }
-}
-
-/// A draft window whose rows are partly rejected, then its commit: the
-/// sequence goes on as if only the accepted rows had ever run.
-#[test]
-fn a_draft_window_and_its_commit_equal_the_direct_steps() {
-    let (path, ids) = model_and_prompt(200);
-    if let Some(device) = gpu() {
-        draft_window_on(device, &path, &ids);
-    }
-    if let Some(device) = vulkan() {
-        draft_window_on(device, &path, &ids);
-    }
-}
-
-fn draft_window_on<D: GpuDevice>(device: &D, path: &Path, ids: &[u32]) {
-    let gguf = Gguf::open(path).unwrap();
-    let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
-    let ids = ids.to_vec();
-    let prompt = 60usize;
-    for precision in [Precision::Exact, Precision::Fast] {
-        let opts = options(precision);
-        // The direct run: the prompt, then eight more tokens one at a time.
-        let mut plain = Harness::open(device, &c.shape(), &w.tensors(), &opts, 1, 512).unwrap();
-        feed(&mut plain, &ids[..prompt], 0, 64, false);
-        let mut want = Vec::new();
-        for i in 0..8 {
-            want.push(plain.step(&direct(1, prompt + i), &[ids[prompt + i]], &[0]).unwrap());
-        }
-        // With drafts: a window of six rows of which three are accepted (the
-        // rejected rows carry wrong tokens), then a window of five, all accepted.
-        let mut drafted = Harness::open(device, &c.shape(), &w.tensors(), &opts, 1, 512).unwrap();
-        feed(&mut drafted, &ids[..prompt], 0, 64, false);
-        let mut first: Vec<u32> = ids[prompt..prompt + 3].to_vec();
-        first.extend([11u32, 12, 13]);
-        let window = [Segment { row0: 0, n_rows: 6, slot: 0, pos0: prompt as i32, direct: false }];
-        let rows: Vec<u32> = (0..6).collect();
-        let got = drafted.step(&window, &first, &rows).unwrap();
-        drafted.commit(&[3]).unwrap();
-        let vocab = got.len() / 6;
-        let mut worst = 0.0f64;
-        for i in 0..3 {
-            worst = worst.max(rel_l2(&got[i * vocab..(i + 1) * vocab], &want[i]));
-        }
-        let second =
-            [Segment { row0: 0, n_rows: 5, slot: 0, pos0: prompt as i32 + 3, direct: false }];
-        let rows: Vec<u32> = (0..5).collect();
-        let got = drafted.step(&second, &ids[prompt + 3..prompt + 8], &rows).unwrap();
-        drafted.commit(&[5]).unwrap();
-        for i in 0..5 {
-            worst = worst.max(rel_l2(&got[i * vocab..(i + 1) * vocab], &want[3 + i]));
-        }
-        // And the state after both commits is the state of the direct run.
-        let mut worst_state = 0.0f64;
-        for layer in (0..c.n_layer).filter(|l| !c.is_attention(*l)) {
-            let (conv_a, delta_a) = plain.read_recurrent_state(layer, 0).unwrap();
-            let (conv_b, delta_b) = drafted.read_recurrent_state(layer, 0).unwrap();
-            worst_state =
-                worst_state.max(rel_max(&conv_b, &conv_a)).max(rel_max(&delta_b, &delta_a));
-        }
-        eprintln!(
-            "ERR {} drafts {precision:?}: logits {worst:.2e}, state {worst_state:.2e} from the direct run",
-            D::Gpu::NAME
-        );
-        // Fast products round a row differently in a window of six or five
-        // rows than in a step of one (7.5e-2 of the logits' norm here, where
-        // the served model's logits have a small spread around a mean; a
-        // window bug is a much larger error, and exact products, which agree
-        // up to f16 K and V, are held to 5e-3).
-        let limit = match precision {
-            Precision::Fast => 1e-1,
-            Precision::Exact => 5e-3,
-        };
-        assert!(worst < limit && worst_state < limit, "{precision:?}: {worst} {worst_state}");
-    }
 }
 
 /// The device forward pass on the synthetic served model against its CPU

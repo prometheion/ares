@@ -17,8 +17,8 @@ use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu, Stream as _};
 use ares_runtime::ModelError;
 
 use super::{Exchange, GRAPH_ROWS, Options, Part, StepEnv, invalid};
+use crate::dense::Shape;
 use crate::dense::placement::Placement;
-use crate::dense::{DenseArchitecture, Shape};
 use crate::pipeline::dflash::TapAt;
 
 /// The most rows of a parcel of a layer split with `opts`: a group of a long step.
@@ -154,7 +154,7 @@ impl<B: Gpu> Taps<B> {
     }
 }
 
-impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+impl<B: Gpu> Part<B> {
     /// The paths to the devices before and after this one.
     fn exchange_of<'e>(env: &StepEnv<'e, B>) -> Result<&'e Exchange<'e, B>, ModelError> {
         env.exchange.ok_or_else(|| invalid("a layer split needs the paths between devices"))

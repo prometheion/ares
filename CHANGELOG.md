@@ -89,6 +89,8 @@ the release's notes.
 - The prompt cache on a slow drive drops entries instead of making running requests wait (#512)
 - A log file on a busy drive no longer stops the requests that run (#512)
 - A longer prompt no longer waits without end behind shorter ones that keep coming: after 32 later requests it goes first (#534)
+- The self-check no longer takes a file of the 27B's MTP block alone for the model (#548)
+- A turn that parts from a cached one inside a page no longer ends the engine when `--split layer` left a device recurrent layers alone (#548)
 - On Vulkan the weight layouts of a dense model vary much less from load to load, and drafts are priced right after a cold start (#538)
 
 ### Other

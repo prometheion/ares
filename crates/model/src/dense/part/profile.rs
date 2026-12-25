@@ -6,7 +6,6 @@ use ares_gpu::Gpu;
 use ares_runtime::ModelError;
 
 use super::Part;
-use crate::dense::DenseArchitecture;
 
 /// What a stretch of a step's kernels is, for [`Profile`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +41,7 @@ pub type Profile = crate::pipeline::profile::Profile<6>;
 /// The marks of one step on a part's stream.
 pub(super) type Marks<B> = crate::pipeline::profile::Marks<B, 6>;
 
-impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+impl<B: Gpu> Part<B> {
     // --- profile ---------------------------------------------------------------
 
     pub(crate) fn mark(&mut self, stream: &B::Stream, phase: Phase) -> Result<(), ModelError> {

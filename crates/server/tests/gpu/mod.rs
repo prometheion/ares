@@ -47,7 +47,7 @@ use ares_api::Engine;
 use ares_api::Json;
 use ares_cuda::{Device, Precision, Wait};
 use ares_gguf::Gguf;
-use ares_model::qwen35::device::{Options, Qwen35, Spread};
+use ares_model::dense::{Dense, Options, Spread};
 use ares_runtime::{GpuConfig, Model, Runtime, RuntimeConfig};
 use ares_server::Config;
 use ares_server::load::{self, Loaded};
@@ -85,7 +85,7 @@ pub fn large() -> Option<PathBuf> {
 /// products (see the module), 4096 tokens for 4 sequences, under the id `q`.
 /// `thinking` sets the template's `enable_thinking`; `None` leaves it to the
 /// template.
-pub fn small_model(path: &Path, thinking: Option<bool>) -> (Arc<Runtime>, Arc<Qwen35>) {
+pub fn small_model(path: &Path, thinking: Option<bool>) -> (Arc<Runtime>, Arc<Dense>) {
     let options = Options {
         precision: Precision::Exact,
         max_rows: 128,
@@ -96,7 +96,7 @@ pub fn small_model(path: &Path, thinking: Option<bool>) -> (Arc<Runtime>, Arc<Qw
     };
     let gguf = Gguf::open(path).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
-    let model = Qwen35::new(gguf, tokenizer, "q", &Spread::Single, options, 4096).unwrap();
+    let model = Dense::new(gguf, tokenizer, "q", &Spread::Single, options, 4096).unwrap();
     let config =
         RuntimeConfig { pages: 96, cells_per_page: 128, max_slots: 4, ..RuntimeConfig::default() };
     let devices = vec![Device::open(test_device(), Wait::Block).unwrap()];
@@ -107,7 +107,7 @@ pub fn small_model(path: &Path, thinking: Option<bool>) -> (Arc<Runtime>, Arc<Qw
 /// exact products (see the module) and a context of 1024 tokens, under the id
 /// `q`. `thinking` as for
 /// [`small_model`].
-pub fn large_model(path: &Path, thinking: Option<bool>) -> (Arc<Runtime>, Arc<Qwen35>) {
+pub fn large_model(path: &Path, thinking: Option<bool>) -> (Arc<Runtime>, Arc<Dense>) {
     let options = Options {
         precision: Precision::Exact,
         max_rows: 128,
@@ -118,7 +118,7 @@ pub fn large_model(path: &Path, thinking: Option<bool>) -> (Arc<Runtime>, Arc<Qw
     let spread = Spread::Tensor(vec![0.625, 0.375]);
     let gguf = Gguf::open(path).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
-    let model = Qwen35::new(gguf, tokenizer, "q", &spread, options, 1024).unwrap();
+    let model = Dense::new(gguf, tokenizer, "q", &spread, options, 1024).unwrap();
     let config = RuntimeConfig {
         pages: 24,
         cells_per_page: 128,
@@ -132,11 +132,11 @@ pub fn large_model(path: &Path, thinking: Option<bool>) -> (Arc<Runtime>, Arc<Qw
 }
 
 fn start(
-    model: Qwen35,
+    model: Dense,
     thinking: Option<bool>,
     config: RuntimeConfig,
     devices: Vec<Device>,
-) -> (Arc<Runtime>, Arc<Qwen35>) {
+) -> (Arc<Runtime>, Arc<Dense>) {
     let model = Arc::new(match thinking {
         Some(on) => model.with_chat_options(ChatOptions {
             variables: vec![("enable_thinking".to_owned(), Json::Bool(on))],

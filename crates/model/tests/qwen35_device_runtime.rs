@@ -15,9 +15,7 @@ use ares_api::{
 use ares_cuda::{Device, Precision, Wire};
 use ares_gguf::Gguf;
 use ares_gpu::Gpu;
-use ares_model::qwen35::device::{
-    Layouts, Options, Qwen35, Rows, Scoring, Session, Spread, Wanted,
-};
+use ares_model::dense::{Dense, Layouts, Options, Rows, Scoring, Session, Spread, Wanted};
 use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig, TokenFilter};
 use ares_sampler::TokenMask;
@@ -126,7 +124,7 @@ fn every_placement_agrees_with_the_reference_on<D: TestDevice>() {
             for (name, spread, ordinals) in placements {
                 let (gguf, tokenizer) = common::opened(&path);
                 let model = Arc::new(
-                    Qwen35::new(gguf, tokenizer, "q", &spread, options(precision), 512).unwrap(),
+                    Dense::new(gguf, tokenizer, "q", &spread, options(precision), 512).unwrap(),
                 );
                 let devices: Vec<D> = ordinals.iter().map(|d| D::open(*d)).collect();
                 let mut session =
@@ -185,8 +183,7 @@ fn every_placement_agrees_with_the_reference_on<D: TestDevice>() {
             for (name, spread) in in_groups.into_iter().filter(|(_, spread)| runs(spread)) {
                 let opts = Options { pipeline_rows: 16, ..options(precision) };
                 let (gguf, tokenizer) = common::opened(&path);
-                let model =
-                    Arc::new(Qwen35::new(gguf, tokenizer, "q", &spread, opts, 512).unwrap());
+                let model = Arc::new(Dense::new(gguf, tokenizer, "q", &spread, opts, 512).unwrap());
                 let devices: Vec<D> = (0..2).map(D::open).collect();
                 let mut session = Session::start(model, devices, 1, 512, 256 << 20).unwrap();
                 let mut pick = 0;
@@ -353,8 +350,7 @@ fn graphs_give_the_bits_of_their_launches_on_every_placement_on<D: TestDevice>()
                     ..options(Precision::Fast)
                 };
                 let (gguf, tokenizer) = common::opened(&path);
-                let model =
-                    Arc::new(Qwen35::new(gguf, tokenizer, "q", &spread, opts, 512).unwrap());
+                let model = Arc::new(Dense::new(gguf, tokenizer, "q", &spread, opts, 512).unwrap());
                 let devices: Vec<D> = ordinals.iter().map(|d| D::open(*d)).collect();
                 let mut session = Session::start(model, devices, 2, 512, 256 << 20).unwrap();
                 let picks = two_sequences(&mut session, &a, &b);
@@ -459,8 +455,7 @@ fn the_engine_answers_alone_and_two_at_once_on<D: TestDevice>() {
     ];
     let (gguf, tokenizer) = common::opened(&path);
     let model = Arc::new(
-        Qwen35::new(gguf, tokenizer, "q", &Spread::Single, options(Precision::Exact), 1024)
-            .unwrap(),
+        Dense::new(gguf, tokenizer, "q", &Spread::Single, options(Precision::Exact), 1024).unwrap(),
     );
     let config =
         RuntimeConfig { pages: 32, cells_per_page: 128, max_slots: 2, ..RuntimeConfig::default() };
@@ -539,8 +534,7 @@ fn host_recording_after_a_long_sequence_stays_near_a_fresh_engines_on<D: TestDev
     let path = common::synthetic_qwen35_path();
     let (gguf, tokenizer) = common::opened(&path);
     let model = Arc::new(
-        Qwen35::new(gguf, tokenizer, "q", &Spread::Single, options(Precision::Exact), 8192)
-            .unwrap(),
+        Dense::new(gguf, tokenizer, "q", &Spread::Single, options(Precision::Exact), 8192).unwrap(),
     );
     // Checkpoints every 256 cells of a prompt, in up to 2 GiB of RAM: a prompt of some 6000
     // tokens leaves about twenty of them locked.
@@ -789,8 +783,7 @@ fn every_kind_of_sampler_setting_answers_on<D: TestDevice>() {
     ];
     let (gguf, tokenizer) = common::opened(&path);
     let model = Arc::new(
-        Qwen35::new(gguf, tokenizer, "q", &Spread::Single, options(Precision::Exact), 1024)
-            .unwrap(),
+        Dense::new(gguf, tokenizer, "q", &Spread::Single, options(Precision::Exact), 1024).unwrap(),
     );
     let vocab = ares_runtime::Model::vocab(&*model);
     let config =
@@ -956,7 +949,7 @@ fn a_row_of_a_draft_window_picks_what_it_picks_alone_on<D: TestDevice>() {
             let prompt = if language == "german" { german.clone() } else { english.clone() };
             let opts = Options { kv: (format, format), logit_rows: 16, ..options(Precision::Fast) };
             let (gguf, tokenizer) = common::opened(&path);
-            let model = Arc::new(Qwen35::new(gguf, tokenizer, "q", &spread, opts, 1024).unwrap());
+            let model = Arc::new(Dense::new(gguf, tokenizer, "q", &spread, opts, 1024).unwrap());
             let devices: Vec<D> = ordinals.iter().map(|d| D::open(*d)).collect();
             let mut session = Session::start(model, devices, 2, 1024, 64 << 20).unwrap();
             let what = format!("{name}, K and V as {format:?}");
@@ -1015,7 +1008,7 @@ fn a_scored_step_reports_the_probabilities_of_its_picks_on<D: TestDevice>() {
     for (name, spread, ordinals, wire) in placements {
         let (gguf, tokenizer) = common::opened(&path);
         let opts = Options { wire, ..options(Precision::Fast) };
-        let model = Arc::new(Qwen35::new(gguf, tokenizer, "q", &spread, opts, 512).unwrap());
+        let model = Arc::new(Dense::new(gguf, tokenizer, "q", &spread, opts, 512).unwrap());
         let devices: Vec<D> = ordinals.iter().map(|d| D::open(*d)).collect();
         let mut session = Session::start(model, devices, 3, 512, 256 << 20).unwrap();
         let mut rows: Vec<ScoredRow> = Vec::new();

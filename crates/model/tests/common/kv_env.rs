@@ -10,7 +10,7 @@
 #![allow(dead_code)]
 
 use ares_cuda::CacheFormat;
-use ares_model::qwen35::device::Options;
+use ares_model::dense::Options;
 
 fn pair(var: &str, default: (CacheFormat, CacheFormat)) -> (CacheFormat, CacheFormat) {
     let name = |name: &str| {

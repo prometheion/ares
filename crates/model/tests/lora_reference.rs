@@ -21,7 +21,7 @@ use ares_model::qwen4exp::device::{
     Spread as MixSpread, Wanted as MixWanted,
 };
 use ares_model::qwen4exp::synthetic::{Shape, Synthetic, Types};
-use ares_model::qwen4exp::{Architecture, Config, LogitRows, Reference, SequenceState, Weights};
+use ares_model::qwen4exp::{Config, LogitRows, Reference, SequenceState, Weights};
 use common::gpu::TestDevice;
 use common::helpers::{is_near_best, rel_max};
 use common::model::byte_tokenizer;
@@ -222,7 +222,7 @@ fn dense_qwen4_lora_on<D: TestDevice>() {
             ..DenseOptions::default()
         };
         let model = Arc::new(
-            Dense::<Architecture>::new(
+            Dense::new(
                 Gguf::open(&base_path).unwrap(),
                 byte_tokenizer(None),
                 "q4",

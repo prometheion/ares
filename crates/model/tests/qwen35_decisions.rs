@@ -22,7 +22,7 @@ use ares_api::{
     Sampling, Verdict, question_prompt,
 };
 use ares_cuda::{Device, Precision, Wait, device_count};
-use ares_model::qwen35::device::{Options, Qwen35, Spread};
+use ares_model::dense::{Dense, Options, Spread};
 use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use ares_runtime::{GpuConfig, Model, Runtime, RuntimeConfig};
 use common::gpu::enabled;
@@ -309,8 +309,7 @@ fn the_synthetic_model_decides_as_the_reference_reads_each_question_alone() {
         ..Options::default()
     });
     let (gguf, tokenizer) = common::opened(&path);
-    let model =
-        Arc::new(Qwen35::new(gguf, tokenizer, "q", &Spread::Single, options, 2048).unwrap());
+    let model = Arc::new(Dense::new(gguf, tokenizer, "q", &Spread::Single, options, 2048).unwrap());
     let config = RuntimeConfig {
         pages: 64,
         cells_per_page: 128,
@@ -413,7 +412,7 @@ fn runtime_27b(path: &Path) -> Runtime {
     });
     let (gguf, tokenizer) = common::opened(path);
     let model = Arc::new(
-        Qwen35::new(gguf, tokenizer, "q", &Spread::Tensor(vec![0.625, 0.375]), options, 4096)
+        Dense::new(gguf, tokenizer, "q", &Spread::Tensor(vec![0.625, 0.375]), options, 4096)
             .unwrap(),
     );
     let config = RuntimeConfig {

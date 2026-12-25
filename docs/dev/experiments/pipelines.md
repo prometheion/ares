@@ -165,3 +165,36 @@ of its reads' speed. Why its prompts are slower is not profiled: the partials cr
 device computes every stream mixer and the indexers of its attention layers; and the RTX 3060
 takes 42 % of each matrix by the copy rate, a larger share than its share of the two cards'
 compute.
+
+## 2026-12-25: the pipeline that reads the description (steps 1 to 3 of the general pipelines)
+
+The branch `pipelines/one-description` (421f6813: one table of architectures, the dense pipeline
+without a type parameter and without hooks) against dev/0.2 at fa4cdd51. Release servers on the
+RTX 4070 and the RTX 3060, `--split tensor`, `--kv q8`, `--drafters none`, one sequence, runs
+shared with builds of others (loads 6 to 16), in turn: base, branch, branch, base. Decode is the
+range over three greedy replies of 300 tokens (English, German, code), prompts the range over four
+of about 7 600 tokens.
+
+| Model | Build | Decode, tokens/s (two runs) | Prompts, tokens/s (two runs) |
+| --- | --- | --- | --- |
+| Qwen3.8-27B `UD-Q4_K_S` | base | 41.2 to 41.3, 41.6 to 41.7 | 1320 to 1329, 1339 to 1343 |
+| | branch | 41.5 to 41.6, 41.4 to 41.8 | 1311 to 1334, 1340 to 1345 |
+| Muse Glimmer 1.5 30B `UD-Q4_K_XL` | base | 40.2 to 40.4, 40.7 | 1185 to 1190, 1185 to 1190 |
+| | branch | 39.7 to 40.6, 40.7 | 1187 to 1190, 1193 to 1196 |
+
+The mixture shares the halves and the kernels that changed: Qwen4-35B-A3B at IQ3_XXS, both cards on
+every layer (branch, base, branch, base, loads 4 to 6): decode 105.0 to 109.3 against 106.9 to
+109.3 tokens/s, prompts 1446 to 1817 against 1463 to 1817, every reply the same.
+
+No difference; the VRAM of both cards is the same to 4 MiB. Each build answers one of two texts to
+some prompts, by which weight layouts a load measured as faster. With the layouts fixed
+(`qwen35_run --layouts device` and `file --fingerprint`), all 285 picks of each model and the bits
+of their logits are the same in both builds.
+
+**The mixture's suite on both pipelines.** `mixture_pipeline.rs` in its form of today, with 96
+experts a layer and with experts read where they lie in a small RAM tier, ran on the commit before the
+halves changed (af0ca25c) and on the branch. Every check passes on both, and every number is the
+same: logits within 0.161 of the reference on one CUDA device and by layers, 0.134 with both devices
+on every layer and on Vulkan; 56 of 64 rows (Vulkan 57) with the reference's most likely token, the
+others at most 0.264 of the RMS behind it. So the wider bounds of the suite come from the 96 experts,
+not from the change.

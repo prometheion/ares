@@ -15,7 +15,7 @@ mod common;
 use ares_core::GgmlType;
 use ares_cuda::{Device, Precision, Segment};
 use ares_gguf::Gguf;
-use ares_model::qwen35::device::{Harness, Options};
+use ares_model::dense::{Harness, Options};
 use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use common::gpu::gpu;
 use common::helpers::{Rng, rel_l2};

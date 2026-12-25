@@ -37,7 +37,7 @@ use ares_api::{
     Sampling, Usage,
 };
 use ares_cuda::{CacheFormat, Device, Precision, Wait, device_count};
-use ares_model::qwen35::device::{Options, Qwen35, Rows, Session, Spread, Wanted};
+use ares_model::dense::{Dense, Options, Rows, Session, Spread, Wanted};
 use ares_runtime::{
     Clock, ExecError, Executor, GpuConfig, GpuExecutor, Model, Pick, Runtime, RuntimeConfig,
     Snapshot, StepMeta, StepOutput, WakeCounts, Woke,
@@ -244,7 +244,7 @@ fn rig_built(
     let chat = ChatOptions { enable_thinking: false, ..ChatOptions::default() };
     let (gguf, tokenizer) = common::opened(path);
     let model = Arc::new(
-        Qwen35::new(gguf, tokenizer, "q", &layout.spread(), options, 4096)
+        Dense::new(gguf, tokenizer, "q", &layout.spread(), options, 4096)
             .unwrap()
             .with_chat_options(chat),
     );
@@ -764,8 +764,7 @@ fn a_row_computed_in_a_step_of_another_size_differs_by_rounding_only() {
         ..Options::default()
     };
     let (gguf, tokenizer) = common::opened(&path);
-    let model =
-        Arc::new(Qwen35::new(gguf, tokenizer, "q", &Spread::Single, options, 2048).unwrap());
+    let model = Arc::new(Dense::new(gguf, tokenizer, "q", &Spread::Single, options, 2048).unwrap());
     let text = passage(5, 30);
     let ids = model
         .tokenizer()

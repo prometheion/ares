@@ -8,13 +8,12 @@
 //! were committed, bit for bit. The tests run the same tokens through two
 //! sequences, one a row at a time and one in windows of several lengths, some
 //! with a wrong draft that is rejected, and compare every logit of every
-//! accepted row, the recurrent state and the stored keys and values:
+//! accepted row, the recurrent state and the stored keys and values. Every kind of block with K and
+//! V in every format is the dense pipeline's suite's (`tests/dense_pipeline.rs`); here:
 //!
-//! - for models of recurrent blocks only, of attention blocks only and of
-//!   both, so that a difference names its kind of block;
-//! - for every format of K and V (`f16`, `q8`, and `q7` to `q4`, whose tiles
-//!   are converted while the windows run), with float matrices and with
-//!   `Q8_0` ones (8-bit activations);
+//! - with sliding layers, whose K and V lie in rings, in every format;
+//! - with K and V in different formats, with float matrices and with `Q8_0` ones (8-bit
+//!   activations), and with windows longer than a launch of the weight kernels takes;
 //! - block by block, every block fed the rows the single rows fed it.
 //!
 //! Needs `ARES_TEST_CUDA=1` (the models are made here) and says so when it
@@ -26,8 +25,7 @@ use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Precision, Segment, StateFormat};
 use ares_gguf::Gguf;
 use ares_gpu::{Gpu, GpuDevice};
-use ares_model::qwen35::Architecture;
-use ares_model::qwen35::device::{Harness, Options};
+use ares_model::dense::{Harness, Options};
 use ares_model::qwen35::{Config, Weights};
 use common::gpu::gpu;
 use common::helpers::Rng;
@@ -36,7 +34,6 @@ use common::{Spec, Synth, TempDir};
 /// Which blocks a made-up model has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Blocks {
-    Recurrent,
     Attention,
     Both,
 }
@@ -57,7 +54,6 @@ fn model(blocks: Blocks, matrix_type: GgmlType) -> Vec<u8> {
         v_heads: 6,
         state: 128,
         interval: match blocks {
-            Blocks::Recurrent => 5,
             Blocks::Attention => 1,
             Blocks::Both => 2,
         },
@@ -204,43 +200,6 @@ fn options(kv: (CacheFormat, CacheFormat)) -> Options {
         logit_rows: 16,
         window_rows: 16,
         ..Options::default()
-    }
-}
-
-/// Every kind of block and every format of K and V: the rows of windows of up
-/// to 8 rows against the rows alone, over 560 positions, so that the windows
-/// cross the entries of the K/V tables and, with `q7` to `q4`, the positions
-/// at which a tile is converted (with `q4`, whose 256 newest cells stay
-/// exact, the first at position 512).
-#[test]
-fn a_row_of_a_window_has_the_logits_of_the_row_alone_for_every_block_and_format() {
-    let Some(device) = gpu() else { return };
-    let ids = tokens(560, 0x0051_0E57);
-    let mut rng = Rng(0xD4AF_7001);
-    for blocks in [Blocks::Recurrent, Blocks::Attention, Blocks::Both] {
-        let file = model(blocks, GgmlType::F32);
-        // A model without attention keeps no K and V: one format says it all.
-        let formats: &[CacheFormat] =
-            if blocks == Blocks::Recurrent { &FORMATS[1..2] } else { &FORMATS };
-        for &format in formats {
-            let what = format!("{blocks:?} blocks, K and V as {format:?}");
-            let covered = windows_equal_single_rows(
-                device,
-                &file,
-                &what,
-                &options((format, format)),
-                None,
-                100,
-                &ids,
-                8,
-                &mut rng,
-            );
-            eprintln!(
-                "RES {what}: {} rows in {} windows ({} with a rejected draft) equal the rows alone",
-                covered.rows, covered.windows, covered.rejected
-            );
-            assert!(covered.windows >= 60 && covered.rejected >= 15, "{what}: {covered:?}");
-        }
     }
 }
 
@@ -404,7 +363,7 @@ macro_rules! on_every_backend {
     };
 }
 
-type Rig<D> = ares_model::dense::Harness<<D as GpuDevice>::Gpu, Architecture>;
+type Rig<D> = ares_model::dense::Harness<<D as GpuDevice>::Gpu>;
 
 /// A sliding layer kept in a per-sequence ring gives the logits and the
 /// stored state of the same layer kept in full-context pages: two made-up

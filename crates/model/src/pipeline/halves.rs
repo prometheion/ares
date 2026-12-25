@@ -1,8 +1,8 @@
 //! The halves of a layer that more than one architecture computes the same, in either pipeline
 //! (step 10 and Q7 of `docs/dev/architecture/pipelines.md`): the recurrent block (the gated
-//! delta rule with its gated norm, gated as the shape says) and attention with a gated output,
-//! with the indexer of sparse attention where the layer has one. A builder calls them between
-//! its own read and write of the half (`qwen35/arch.rs`, `qwen4exp/arch.rs`); what a part does
+//! delta rule with its gated norm, gated as the shape says) and attention, its output gated or
+//! not, with the indexer of sparse attention where the layer has one. A part calls them between
+//! its read and write of the half; what it does
 //! for each operation is its pipeline's ([`Ops`]: the dense part's in `dense/halves.rs`, the
 //! mixture's in `mixture/part/halves.rs`), so that one layer graph runs in both.
 //!
@@ -10,10 +10,11 @@
 //!   matrix), the output gate `z`, beta and the decay's input; the convolution and the gated
 //!   delta rule over the block's state; the gated norm with `z`; the output projection.
 //! - An attention layer: the query with its output gate per head (and the indexer's query),
-//!   the keys and the values (and the indexer's keys); the norms of the query and key heads and
-//!   the rotation; the append to the K/V pool (and the indexer's window and commit of its pooled
+//!   the keys and the values (and the indexer's keys); the norms of the query and key heads
+//!   (where the layer has them) and the rotation; the append to the K/V pool (and the indexer's window and commit of its pooled
 //!   keys); where the layer has an indexer, its selection of the cells a row reads; the
-//!   attention gated by the sigmoid of the gate; the output projection.
+//!   attention gated by the sigmoid of the gate, where the layer has one, which is in the
+//!   queries' matrix or in one of its own ([`GateW`]); the output projection.
 //!
 //! The products of one input into separate outputs run side by side where the backend can
 //! ([`Ops::independent`]). The feed-forward half is the pipeline's: SwiGLU in the dense
@@ -23,7 +24,7 @@ use ares_gpu::{AttentionShape, DevicePtr, RecurrentShape};
 use ares_runtime::ModelError;
 
 use crate::blocks::recurrent::Inputs;
-use crate::pipeline::weights::{AttentionW, IndexerW, Mat, RecurrentW};
+use crate::pipeline::weights::{AttentionW, GateW, IndexerW, Mat, RecurrentW};
 
 /// A scratch buffer of the step's rows a half writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,8 +168,8 @@ pub(crate) trait Ops {
         env: &Self::Env<'_>,
         at: &Self::AttentionAt,
     ) -> Result<DevicePtr, ModelError>;
-    /// The norms of the query and key heads and the rotation; with `gate`, the output gate
-    /// apart from the queries.
+    /// The norms of the query and key heads, where the layer has them, and the rotation; with
+    /// `gate`, the output gate apart from the queries.
     #[allow(clippy::too_many_arguments)]
     unsafe fn attention_prep(
         &self,
@@ -268,7 +269,8 @@ pub(crate) fn attend<P: Ops>(
 ) -> Result<(), ModelError> {
     let hd = part.head_dim(at);
     let (hq, hkv) = (a.n_head * hd, a.n_kv * hd);
-    let qg = part.buffer(Buffer::QueryGate, if a.gate.is_some() { hq } else { 2 * hq })?;
+    let in_query = matches!(a.gate, GateW::InQuery);
+    let qg = part.buffer(Buffer::QueryGate, if in_query { 2 * hq } else { hq })?;
     let (k_raw, v) = (part.buffer(Buffer::KeyRaw, hkv)?, part.buffer(Buffer::Value, hkv)?);
     let (q, gate) = (part.buffer(Buffer::Query, hq)?, part.buffer(Buffer::Gate, hq)?);
     let (k, o) = (part.buffer(Buffer::Key, hkv)?, part.buffer(Buffer::Out, hq)?);
@@ -285,7 +287,7 @@ pub(crate) fn attend<P: Ops>(
         n_head,
         n_kv_head: a.n_kv,
         head_dim: hd,
-        separate_gate: a.gate.is_some(),
+        separate_gate: !in_query,
         normal_rope: a.normal_rope,
     };
     // SAFETY: scratch and weights as in `recurrent`; the tables hold the entries the plan names
@@ -296,7 +298,7 @@ pub(crate) fn attend<P: Ops>(
         // and nothing below looks at what comes of them.
         if !keys_only {
             part.product(env, &a.q, Input::Half, qg)?;
-            if let Some(g) = &a.gate {
+            if let GateW::Own(g) = &a.gate {
                 part.independent(env);
                 part.product(env, g, Input::Half, gate)?;
             }
@@ -312,16 +314,7 @@ pub(crate) fn attend<P: Ops>(
             }
         }
         part.mark(env, Mark::Products)?;
-        part.attention_prep(
-            env,
-            shape,
-            qg,
-            k_raw,
-            a,
-            q,
-            if a.gate.is_some() { None } else { Some(gate) },
-            k,
-        )?;
+        part.attention_prep(env, shape, qg, k_raw, a, q, in_query.then_some(gate), k)?;
         // The rows of a replay read cells that are cached already and append none to the
         // shared pages; ring layers still write them, rebuilding their rings.
         part.append(env, at, a.n_kv, k, v)?;
@@ -335,7 +328,8 @@ pub(crate) fn attend<P: Ops>(
         if let Some((_, iq, _)) = index {
             part.select(env, at, iq)?;
         }
-        part.attend(env, at, a.n_kv, q, Some(gate), o, stage)?;
+        let gate = (!matches!(a.gate, GateW::None)).then_some(gate);
+        part.attend(env, at, a.n_kv, q, gate, o, stage)?;
         part.mark(env, Mark::Attention)?;
         part.prepare_for(env, o, a.out.n_in, &[&a.out])?;
         part.product(env, &a.out, Input::Core, part.partial())?;

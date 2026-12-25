@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use ares_model::qwen4exp::MtpWeights;
+use ares_model::architectures;
 use serde::Serialize;
 
 use crate::recommend::Recommendation;
@@ -88,25 +88,34 @@ impl Role {
         }
     }
 
-    /// The role of a model file, from its metadata. The two `qwen4exp` models are told apart by
-    /// their layers, and by their width where the file gives one: the MTP drafters Ares writes
-    /// (`ares_model::drafters`) give none. A dense `qwen4exp` file (a dense feed-forward width
-    /// and no experts, `dense`) is neither of them, whatever its layers and width: a dense
-    /// Qwen4 of the 35B's widths has 40 layers of 2048 too.
-    fn of(
-        architecture: &str,
-        blocks: Option<u64>,
-        width: Option<u64>,
-        dense: bool,
-    ) -> Option<Role> {
-        match (architecture, blocks, width) {
-            ("qwen35", Some(64), Some(5120)) => Some(Role::Dense),
-            ("qwen4exp", ..) if dense => None,
-            ("qwen4exp", Some(48), None | Some(2560)) => Some(Role::FlashNext),
-            ("qwen4exp", Some(40), None | Some(2048)) => Some(Role::Qwen4),
-            ("qwen4exp-mtp", ..) => Some(Role::FlashNextDrafter),
-            _ => None,
+    /// The layers and the width of the model, by which its files are told from those of the other
+    /// models of its architecture (the source table names it, [`Role::by_name`]).
+    fn sizes(self) -> Option<(u64, u64)> {
+        match self {
+            Role::Dense => Some((64, 5120)),
+            Role::FlashNext => Some((48, 2560)),
+            Role::Qwen4 => Some((40, 2048)),
+            Role::FlashNextDrafter => None,
         }
+    }
+
+    /// Whether a model of the role is dense.
+    fn is_dense(self) -> bool {
+        self == Role::Dense
+    }
+
+    /// The role of a file of the model's `architecture`, from its metadata: its layers, and its
+    /// width where the file gives one (the MTP drafters Ares writes, `ares_model::drafters`, give
+    /// none). A `dense` file (a dense feed-forward width and no experts) is no mixture, whatever
+    /// its layers and width: a dense Qwen4 of the 35B's widths has 40 layers of 2048 too.
+    fn of(architecture: &str, blocks: u64, width: Option<u64>, dense: bool) -> Option<Role> {
+        Role::ALL.into_iter().find(|role| {
+            role.by_name().is_some_and(|named| named.architecture == architecture)
+                && (role.is_dense() || !dense)
+                && role.sizes().is_some_and(|(layers, wide)| {
+                    layers == blocks && width.is_none_or(|width| width == wide)
+                })
+        })
     }
 }
 
@@ -289,13 +298,22 @@ fn look(file: &Path) -> Result<Option<Candidate>, String> {
     let key = |what: &str| format!("{architecture}.{what}");
     let has = |what: &str| gguf.raw_metadata().any(|(k, _, _)| k == key(what));
     let dense = has("feed_forward_length") && !has("expert_count");
-    // Flash-Next's MTP block alone under the model's own architecture (unsloth's MTP file, and the
-    // drafters Ares writes of it into `<models-dir>/drafters/`) is the drafter, not the model.
-    let role = match Role::of(&architecture, blocks, width, dense) {
-        Some(Role::FlashNext) if MtpWeights::is_block_file(&gguf) => Role::FlashNextDrafter,
+    // A model's MTP block alone, under an architecture of its own (as Strata packs Flash-Next's)
+    // or under the model's (unsloth's MTP file, and the drafters Ares writes into
+    // `<models-dir>/drafters/`), is the drafter, not the model.
+    let block = architectures::of_block(&gguf).filter(|(_, block)| (block.is_file)(&gguf));
+    let packed = |role: &Role| {
+        block.is_some_and(|(model, block)| {
+            block.name == architecture
+                && role.by_name().is_some_and(|named| named.architecture == model.name)
+        })
+    };
+    let role = match blocks.and_then(|n| Role::of(&architecture, n, width, dense)) {
+        Some(role) if block.is_none() => role,
+        Some(Role::FlashNext) => Role::FlashNextDrafter,
         // Qwen4 35B-A3B's block alone: every quant carries the block it drafts with.
-        Some(Role::Qwen4) if MtpWeights::is_block_file(&gguf) => return Ok(None),
-        Some(role) => role,
+        Some(_) => return Ok(None),
+        None if packed(&Role::FlashNext) => Role::FlashNextDrafter,
         None => return Ok(None),
     };
     let bytes = (0..gguf.n_parts())
@@ -343,6 +361,12 @@ mod tests {
         model("qwen35", 65, 5120)
             .u32("qwen35.nextn_predict_layers", 1)
             .write(dir.join("Qwen3.8-27B-UD-Q4_K_S.gguf"))
+            .unwrap();
+        // Its block alone under the model's architecture, as Hugging Face has it: no model.
+        model("qwen35", 65, 5120)
+            .u32("qwen35.nextn_predict_layers", 1)
+            .tensor_f32("blk.64.nextn.eh_proj.weight", &[4], &[0.0; 4])
+            .write(dir.join("mtp-Qwen3.8-27B.gguf"))
             .unwrap();
         model("llama", 32, 4096).write(dir.join("llama.gguf")).unwrap();
         // Flash-Next, and its MTP block alone under the model's architecture: as unsloth ships it
@@ -434,9 +458,9 @@ mod tests {
             drafters,
             ["0123-mtp-unsloth-q4.gguf", "mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf", "packed.gguf"]
         );
-        // The block of Qwen4 35B-A3B alone (its own file and the one Ares wrote) and the dense
-        // Qwen4 are passed over with the broken files.
-        assert_eq!(found.passed_over.len(), 6, "{:?}", found.passed_over);
+        // The blocks of the 27B and of Qwen4 35B-A3B alone (its own file and the one Ares wrote)
+        // and the dense Qwen4 are passed over with the broken files.
+        assert_eq!(found.passed_over.len(), 7, "{:?}", found.passed_over);
         assert!(found.of(Role::Dense)[0].known && !found.of(Role::Dense)[2].known);
     }
 

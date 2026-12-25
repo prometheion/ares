@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use ares_cuda::Precision;
 use ares_gguf::{Gguf, GgufBuilder};
+use ares_model::dense::{Dense, Layouts, Options, Rows, Session, Spread, Wanted};
 use ares_model::lora::{LoraSet, PairKind};
 use ares_model::qwen35::Config;
-use ares_model::qwen35::device::{Layouts, Options, Qwen35, Rows, Session, Spread, Wanted};
 use common::gpu::TestDevice;
 use common::helpers::{argmax, is_near_best, rel_max};
 use common::{Spec, Synth, TempDir, naive};
@@ -238,7 +238,7 @@ fn run_on<D: TestDevice>() {
                     let gguf = Gguf::open(&files.model).unwrap();
                     let tokenizer = common::model::byte_tokenizer(None);
                     let model =
-                        Arc::new(Qwen35::new(gguf, tokenizer, "q", spread, options, 512).unwrap());
+                        Arc::new(Dense::new(gguf, tokenizer, "q", spread, options, 512).unwrap());
                     let devices: Vec<D> = ordinals.iter().map(|d| D::open(*d)).collect();
                     let mut session = Session::start(model, devices, 2, 512, 256 << 20).unwrap();
                     let label = format!("tied {tied}, {layouts:?}, {precision:?}, {placement}");
@@ -255,7 +255,7 @@ fn run_on<D: TestDevice>() {
                                 direct: true,
                                 wanted: Wanted::All,
                             }],
-                            ares_model::qwen35::device::Scoring { top: 0, scores: &scores },
+                            ares_model::dense::Scoring { top: 0, scores: &scores },
                         )
                         .unwrap();
                     let got: Vec<Vec<f32>> =
@@ -279,7 +279,7 @@ fn run_on<D: TestDevice>() {
                                     direct: true,
                                     wanted: Wanted::Last,
                                 }],
-                                ares_model::qwen35::device::Scoring { top: 0, scores: &scores },
+                                ares_model::dense::Scoring { top: 0, scores: &scores },
                             )
                             .unwrap();
                         let got = vec![out.scores.to_vec()];
@@ -307,7 +307,7 @@ fn run_on<D: TestDevice>() {
                                 direct: true,
                                 wanted: Wanted::All,
                             }],
-                            ares_model::qwen35::device::Scoring { top: 0, scores: &scores },
+                            ares_model::dense::Scoring { top: 0, scores: &scores },
                         )
                         .unwrap();
                     let got: Vec<Vec<f32>> =
@@ -368,15 +368,7 @@ fn per_row_on<D: TestDevice>() {
     };
     let tokenizer = common::model::byte_tokenizer(None);
     let dense = Arc::new(
-        Qwen35::new(
-            gguf,
-            tokenizer,
-            "q",
-            &ares_model::qwen35::device::Spread::Single,
-            options,
-            512,
-        )
-        .unwrap(),
+        Dense::new(gguf, tokenizer, "q", &ares_model::dense::Spread::Single, options, 512).unwrap(),
     );
     let device = D::open(0);
     let mut session = Session::start(dense, vec![device], 2, 512, 256 << 20).unwrap();
@@ -395,7 +387,7 @@ fn per_row_on<D: TestDevice>() {
                 Rows { slot: 0, position: 0, tokens: &tokens0, direct: true, wanted: Wanted::Last },
                 Rows { slot: 1, position: 0, tokens: &tokens1, direct: true, wanted: Wanted::Last },
             ],
-            ares_model::qwen35::device::Scoring { top: 0, scores: &scores },
+            ares_model::dense::Scoring { top: 0, scores: &scores },
         )
         .unwrap();
     let got: Vec<Vec<f32>> = out.scores.chunks_exact(c.n_vocab).map(|row| row.to_vec()).collect();

@@ -747,38 +747,9 @@ fn rounded_activations_move_the_quantized_products_of_their_part_only() {
 /// The made-up model of the runtime's tests (`qwen4exp_runtime.rs`, `gguf_path_of`) with the
 /// experts' gate and up in `gate_ty` and down in `down_ty`.
 fn runtime_model(seed: u64, gate_ty: GgmlType, down_ty: GgmlType) -> Vec<u8> {
-    use ares_model::qwen4exp::synthetic::NgramShape;
-    let shape = Shape {
-        n_embd: 256,
-        mixer_rank: 32,
-        n_head: 8,
-        n_head_kv: 2,
-        head_dim: 128,
-        rope_dim: 64,
-        rope_sections: [11, 11, 10, 0],
-        indexer_heads: 3,
-        indexer_dim: 128,
-        n_k_heads: 2,
-        n_v_heads: 4,
-        state_size: 128,
-        n_expert: 48,
-        n_expert_used: 3,
-        expert_ff: (down_ty.block_values() as usize).max(64),
-        shared_ff: 64,
-        ngram: Some(NgramShape {
-            layer: 1,
-            ngram_size: 3,
-            heads_per_ngram: 4,
-            conv_kernel: 4,
-            eos_token: 7,
-            image_token: 9,
-            head_vocab: vec![101, 103, 107, 109, 113, 127, 131, 137],
-            spare_rows: 4,
-        }),
-        ..Shape::small()
-    };
-    Synthetic { shape, seed, types: Types::Shipped, lazy_type: Some(GgmlType::IQ4_NL) }
-        .bytes_with_experts(gate_ty, down_ty)
+    let mut synthetic = Synthetic::small_kernels(seed);
+    synthetic.shape.expert_ff = (down_ty.block_values() as usize).max(64);
+    synthetic.bytes_with_experts(gate_ty, down_ty)
 }
 
 /// #168: the greedy answer of the reference that rounds the experts' activations as the

@@ -8,10 +8,11 @@
 //! file) and are decoded row by row when they are used; the small vectors
 //! (norms, time-step parameters, the convolution) are decoded to `f32` once.
 
-use ares_gguf::Gguf;
+use ares_gguf::{Gguf, GgufBuilder};
 
+use crate::architectures::BlockForm;
 use crate::dense::tensors::{
-    AttentionTensors, DraftBlock, FfnTensors, LayerTensors, MixerTensors, MtpTensors,
+    AttentionTensors, DraftBlock, FfnTensors, GateTensors, LayerTensors, MixerTensors, MtpTensors,
     RecurrentTensors, Tensors,
 };
 pub use crate::files::Matrix;
@@ -137,7 +138,7 @@ pub const MTP_ARCHITECTURE: &str = "qwen35-mtp";
 
 /// The layer of the MTP block that `gguf` holds, a model file or a file of the block alone, and its
 /// width; `None` when it holds none.
-pub(crate) fn mtp_layer(gguf: &Gguf) -> Option<(u32, u32)> {
+fn mtp_layer(gguf: &Gguf) -> Option<(u32, u32)> {
     let arch = gguf.architecture()?;
     let key = |what: &str| gguf.u64(&format!("{arch}.{what}"));
     let says = match arch {
@@ -149,6 +150,19 @@ pub(crate) fn mtp_layer(gguf: &Gguf) -> Option<(u32, u32)> {
     let width = u32::try_from(key("embedding_length")?).ok()?;
     let there = gguf.tensor(&format!("blk.{layer}.nextn.eh_proj.weight")).is_some();
     (says && there).then_some((layer, width))
+}
+
+/// The MTP block that `gguf` holds, a model file or a file of the block alone.
+pub(crate) fn block_form(gguf: &Gguf) -> Option<BlockForm> {
+    let (layer, width) = mtp_layer(gguf)?;
+    let arch = MTP_ARCHITECTURE;
+    let meta = GgufBuilder::new()
+        .str("general.architecture", arch)
+        .u32(&format!("{arch}.block_count"), layer + 1)
+        .u32(&format!("{arch}.embedding_length"), width);
+    let prefix = format!("blk.{layer}.");
+    let holds = Box::new(move |name: &str| name.starts_with(&prefix));
+    Some(BlockForm { meta, experts: false, holds })
 }
 
 /// Whether `gguf` is a file of an MTP block alone: one of [`MTP_ARCHITECTURE`], or one of the model's
@@ -310,7 +324,16 @@ impl<'g> From<RecurrentWeights<'g>> for RecurrentTensors<'g> {
 impl<'g> From<AttentionWeights<'g>> for AttentionTensors<'g> {
     fn from(a: AttentionWeights<'g>) -> Self {
         let AttentionWeights { q, k, v, out, q_norm, k_norm } = a;
-        AttentionTensors { q, gate: None, k, v, out, q_norm, k_norm, indexer: None }
+        AttentionTensors {
+            q,
+            gate: GateTensors::InQuery,
+            k,
+            v,
+            out,
+            q_norm: Some(q_norm),
+            k_norm: Some(k_norm),
+            indexer: None,
+        }
     }
 }
 

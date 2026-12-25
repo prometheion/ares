@@ -43,14 +43,15 @@ use crate::blocks::head::runs_of;
 use crate::blocks::rows::TableShape;
 use crate::dense::Shape;
 use crate::dense::tensors::{
-    Columns, DraftBlock, InboundTensors, MixerTensors, MtpTensors, StreamMixerTensors, Tensors,
+    AttentionTensors, Columns, DraftBlock, GateTensors, InboundTensors, MixerTensors, MtpTensors,
+    StreamMixerTensors, Tensors,
 };
 use crate::files::Matrix;
 use crate::lora::LoraSet;
 use crate::pipeline::weights::{self, Arena, Item, LoraEmbed, LoraGroup};
 
 pub(crate) use crate::pipeline::weights::{
-    AttentionW, IndexerW, Mat, MixerW, RecurrentW, StreamMixerW,
+    AttentionW, GateW, IndexerW, Mat, MixerW, RecurrentW, StreamMixerW,
 };
 
 #[derive(Clone, Debug)]
@@ -347,8 +348,8 @@ impl<B: Gpu> DeviceWeights<B> {
 
     /// Lays out and uploads what `plan` gives device `index`; `draft` is the
     /// placement's MTP block, whose device holds it and whose order of the
-    /// head's rows every device follows. `name` is the architecture's
-    /// ([`super::DenseArchitecture::NAME`]), which the ledger's entry starts with.
+    /// head's rows every device follows. The ledger's entry starts
+    /// with `name`.
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         device: &B::Device,
@@ -780,6 +781,20 @@ fn draft_head_of(plan: &DraftPlan, head: &HeadW) -> Result<Mat, ModelError> {
     Ok(draft_head)
 }
 
+/// Refuses, by its name, an attention the MTP layer does not compute: its step reads the gate
+/// from the queries' matrix and rotates halves of a head against each other.
+fn check_mtp(c: &Shape, a: &AttentionTensors<'_>) -> Result<(), ModelError> {
+    let what = match a.gate {
+        GateTensors::Own(_) => "an output gate in a matrix of its own",
+        GateTensors::None => "no output gate",
+        GateTensors::InQuery if c.attention.rope.normal => "rotated values in adjacent pairs",
+        GateTensors::InQuery => return Ok(()),
+    };
+    Err(ModelError::Invalid(format!(
+        "a next-token-prediction block whose attention has {what} is not implemented"
+    )))
+}
+
 /// Lays out the MTP block: the model's next-token-prediction block with all
 /// its heads, and the draft head as the first rows of `head`.
 fn mtp<'g, B: Gpu>(
@@ -797,6 +812,7 @@ fn mtp<'g, B: Gpu>(
                 .into(),
         ));
     }
+    check_mtp(c, &n.attention)?;
     let draft_head = draft_head_of(plan, head)?;
     let (d, ac) = (c.n_embd, &c.attention);
     let a = &n.attention;
@@ -825,12 +841,12 @@ fn mtp<'g, B: Gpu>(
         n_head: ac.n_head as u32,
         n_kv: ac.n_head_kv as u32,
         q: layout.rows(&a.q, whole(&a.q), qkv[0]),
-        gate: None,
+        gate: GateW::InQuery,
         k: layout.rows(&a.k, whole(&a.k), qkv[1]),
         v: layout.rows(&a.v, whole(&a.v), qkv[2]),
         out: layout.columns(&a.out, all(&a.out), out[0]),
-        q_norm: layout.floats(&a.q_norm),
-        k_norm: layout.floats(&a.k_norm),
+        q_norm: a.q_norm.as_deref().map(|norm| layout.floats(norm)),
+        k_norm: a.k_norm.as_deref().map(|norm| layout.floats(norm)),
         rope: true,
         normal_rope: false,
         indexer: None,
@@ -946,16 +962,14 @@ fn block<'g, B: Gpu>(
             let ac = &c.attention;
             let (h, per_kv) = (ac.head_dim, ac.n_head / ac.n_head_kv);
             let q_heads = heads.start * per_kv..heads.end * per_kv;
-            let separate = a.gate.is_some();
-            let q_rows = if separate {
-                one(q_heads.start * h..q_heads.end * h)
-            } else {
-                one(q_heads.start * 2 * h..q_heads.end * 2 * h)
+            let q_rows = match a.gate {
+                GateTensors::InQuery => one(q_heads.start * 2 * h..q_heads.end * 2 * h),
+                GateTensors::Own(_) | GateTensors::None => one(q_heads.start * h..q_heads.end * h),
             };
             let gate_rows = one(q_heads.start * h..q_heads.end * h);
             let kv_rows = one(heads.start * h..heads.end * h);
             let out_columns = one(q_heads.start * h..q_heads.end * h);
-            // Queries, keys, values and a separate gate read the norm of the residual
+            // Queries, keys, values and a gate of its own read the norm of the residual
             // stream; the output projection reads what attention computed, prepared by a
             // launch of its own.
             let mut shapes = vec![
@@ -963,11 +977,15 @@ fn block<'g, B: Gpu>(
                 rows_shape(&a.k, &kv_rows),
                 rows_shape(&a.v, &kv_rows),
             ];
-            if let Some(gate) = &a.gate {
+            if let GateTensors::Own(gate) = &a.gate {
                 shapes.push(rows_shape(gate, &gate_rows));
             }
             let read = layout.choose(&shapes, usage, normed, mixer_half)?;
-            let gate = a.gate.as_ref().map(|g| layout.rows(g, gate_rows.clone(), read[3]));
+            let gate = match &a.gate {
+                GateTensors::InQuery => GateW::InQuery,
+                GateTensors::Own(gate) => GateW::Own(layout.rows(gate, gate_rows, read[3])),
+                GateTensors::None => GateW::None,
+            };
             let out_shape = columns_shape(&a.out, &out_columns)?;
             let out = layout.choose(&[out_shape], usage, Prep::Launch, mixer_half)?;
             // The indexer's two projections read the norm of the residual stream too. Every
@@ -999,8 +1017,8 @@ fn block<'g, B: Gpu>(
                 k: layout.rows(&a.k, kv_rows.clone(), read[1]),
                 v: layout.rows(&a.v, kv_rows, read[2]),
                 out: layout.columns(&a.out, out_columns, out[0]),
-                q_norm: layout.floats(&a.q_norm),
-                k_norm: layout.floats(&a.k_norm),
+                q_norm: a.q_norm.as_deref().map(|norm| layout.floats(norm)),
+                k_norm: a.k_norm.as_deref().map(|norm| layout.floats(norm)),
                 rope: c.rotates(layer),
                 normal_rope: ac.rope.normal,
                 indexer,
@@ -1089,22 +1107,30 @@ mod tests {
         }
         // The tables as they printed when the digests were taken: without the fields added since,
         // where they say that a model has none of it (an indexer; an adapter; Muse Glimmer's
-        // second norms and gate, its layers without rotation and its pairing of the rotated
-        // values). One that says otherwise stays, and changes the digest. The digest of the MTP
-        // block's model is older than a hand-over's weights (#297), which the other one names.
+        // second norms, a gate apart from the queries, layers without rotation and its pairing of
+        // the rotated values). One that says otherwise stays, and changes the digest. The digest
+        // of the MTP block's model is older than a hand-over's weights (#297), which the other one
+        // names.
         let mut tables = format!("{:?}", laid.tables);
         let no_adapter = format!(", lora: {}", weights::NO_LORA);
         for absent in [
             ", indexer: None",
             no_adapter.as_str(),
             ", attn_post_norm: None, ffn_post_norm: None",
-            ", gate: None",
+            ", gate: InQuery",
             ", rope: true, normal_rope: false",
         ] {
             tables = tables.replace(absent, "");
         }
         if with_mtp {
             tables = tables.replace(", inbound: None", "");
+        }
+        // An attention's norms, which a layer may lack since, printed as bare offsets.
+        for norm in ["q_norm: Some(", "k_norm: Some("] {
+            let mut pieces = tables.split(norm);
+            let first = pieces.next().unwrap_or_default().to_owned();
+            let bare = norm.trim_end_matches("Some(");
+            tables = pieces.fold(first, |text, rest| text + bare + &rest.replacen(')', "", 1));
         }
         hash.update(format!("{} {tables}", laid.len));
         format!("{:x}", hash.finalize())
@@ -1248,6 +1274,29 @@ mod tests {
         for (i, (a, b)) in one.iter().zip(&cut).enumerate() {
             assert!(a == b, "tensor {i} at {} differs in the cut arena", laid.items[i].at);
         }
+    }
+
+    /// The MTP layer computes one form of attention: another the description can say is refused
+    /// by its name, not computed as that one.
+    #[test]
+    fn an_mtp_block_of_another_attention_is_refused_by_name() {
+        let cases = crate::synthetic::made_up("qwen35");
+        let case = cases.iter().find(|case| case.name == "attention").unwrap();
+        let dir = ares_testing::temp::TempDir::new("dense-load-mtp");
+        let gguf = Gguf::open(dir.file("model.gguf", &case.file)).unwrap();
+        let (mut shape, tensors) = case.describe(&gguf);
+        let MixerTensors::Attention(attention) = &tensors.layers[0].mixer else {
+            panic!("the first layer is an attention layer");
+        };
+        let with = |gate| AttentionTensors { gate, ..attention.clone() };
+        let refused =
+            |c: &Shape, a: &AttentionTensors<'_>| check_mtp(c, a).unwrap_err().to_string();
+        assert!(check_mtp(&shape, attention).is_ok());
+        let own = with(GateTensors::Own(attention.v));
+        assert!(refused(&shape, &own).contains("an output gate in a matrix of its own"));
+        assert!(refused(&shape, &with(GateTensors::None)).contains("no output gate"));
+        shape.attention.rope.normal = true;
+        assert!(refused(&shape, attention).contains("rotated values in adjacent pairs"));
     }
 
     #[test]

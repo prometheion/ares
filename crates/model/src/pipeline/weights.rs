@@ -96,24 +96,33 @@ pub(crate) struct RecurrentW {
     pub ssm_norm: u64,
 }
 
+/// Where the output gate of an attention block is on a device
+/// ([`crate::dense::GateTensors`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum GateW {
+    /// In the queries' matrix: per head the query, then the gate.
+    InQuery,
+    /// In a matrix of its own, `n_head * head_dim` rows.
+    Own(Mat),
+    None,
+}
+
 /// A device's slice of an attention block.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AttentionW {
     /// Query heads and KV heads of the slice.
     pub n_head: u32,
     pub n_kv: u32,
-    /// The queries: per head the query then the gate, or the query alone where `gate` is
-    /// some.
+    /// The queries, with the gate where it is in them.
     pub q: Mat,
-    /// A separate output-gate projection (`muse-glimmer`), `n_head * head_dim` rows.
-    pub gate: Option<Mat>,
+    pub gate: GateW,
     pub k: Mat,
     pub v: Mat,
     pub out: Mat,
-    pub q_norm: u64,
-    pub k_norm: u64,
-    /// Whether the layer rotates its queries and keys (some layers of `muse-glimmer` do
-    /// not).
+    /// The weights of the norms of the query and the key heads, where they are normed.
+    pub q_norm: Option<u64>,
+    pub k_norm: Option<u64>,
+    /// Whether the layer rotates its queries and keys.
     pub rope: bool,
     /// Whether the rotation pairs adjacent values (`(2p, 2p + 1)`) instead of
     /// `(p, p + dim / 2)`.

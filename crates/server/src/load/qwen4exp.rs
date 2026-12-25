@@ -49,9 +49,7 @@ use ares_tokenizer::Tokenizer;
 use super::devices::{
     DeviceFacts, Held, backend, describe_links, hold_devices_on, ordinals, tower_of,
 };
-use super::files::{
-    MtpFiles, chat_options, drafter_files, lora_set, open_projector, read_vocabulary,
-};
+use super::files::{chat_options, drafter_files, lora_set, open_projector, read_vocabulary};
 use super::host_heap::{Booking, HeapCap};
 use super::phases::{self, Built, Pipeline, Placed};
 use super::products::{dflash_layouts_line, experts_line, mixer_reads_line, products_line};
@@ -114,7 +112,7 @@ fn micro_rows(asked: u32, own: u32, batch: Option<u32>) -> u32 {
 
 /// The configuration of a `qwen4exp` file this load runs: one whose layers have experts. A
 /// dense `qwen4exp` file (Qwen4-27B's kind, `docs/dev/studies/qwen4-dense.md`) is the dense
-/// pipeline's (`super::dense_qwen4`), which the dispatch sends there; here it is refused by name.
+/// pipeline's, which the dispatch sends there ([`super::pipeline_of`]); here it is refused by name.
 fn mixture_config(gguf: &Gguf) -> Result<Config, LoadError> {
     let config = Config::from_gguf(gguf).map_err(model_error)?;
     if config.is_dense() {
@@ -572,12 +570,7 @@ impl Asked {
         // nothing.
         let files = drafter_files(
             options,
-            &MtpFiles {
-                is_block: MtpWeights::is_block_file,
-                described: "an MTP block is a file of architecture 'qwen4exp-mtp', or of \
-                            'qwen4exp' that holds the block alone (nextn_predict_layers 1, its \
-                            tensors blk.<n>.*)",
-            },
+            ares_model::architectures::of(gguf).ok_or(LoadError::NoArchitecture)?,
         )?;
         let dflash = files.dflash;
         let in_model = options.drafters.iter().flatten().any(|d| *d == Drafter::Mtp);

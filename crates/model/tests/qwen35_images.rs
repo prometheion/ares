@@ -14,7 +14,7 @@ use ares_tokenizer::Tokenizer;
 
 use ares_cuda::{CacheFormat, Precision, Segment};
 use ares_gguf::Gguf;
-use ares_model::qwen35::device::{Harness, Options};
+use ares_model::dense::{Harness, Options};
 use ares_model::qwen35::synthetic::{Shape, Synthetic};
 use ares_model::qwen35::{Config, Inputs, LogitRows, Reference, SequenceState, Weights};
 use ares_runtime::{ImageInput, ImageSpan, Spans};

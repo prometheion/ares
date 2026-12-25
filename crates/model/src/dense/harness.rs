@@ -11,16 +11,15 @@ use ares_runtime::{ModelError, PinnedRam};
 
 use super::part::{Options, PAGE_ENTRY, Part, PartSetup, StepEnv};
 use super::placement::Placement;
-use crate::dense::DenseArchitecture;
 use crate::dense::Shape;
 use crate::dense::Tensors;
 
 /// A model on one device, driven step by step.
 #[derive(Debug)]
-pub struct Harness<B: Gpu, A: DenseArchitecture> {
+pub struct Harness<B: Gpu = Cuda> {
     device: B::Device,
     stream: B::Stream,
-    part: Part<B, A>,
+    part: Part<B>,
     record: B::DeviceBuffer,
     tables: B::DeviceBuffer,
     pages: B::DeviceBuffer,
@@ -44,7 +43,7 @@ fn bytes_of(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
+impl<B: Gpu> Harness<B> {
     /// Opens the whole model on `device` for `slots` sequences of up to
     /// `cells` positions each. Every sequence owns its pages from the start.
     pub fn open<D: GpuDevice<Gpu = B>>(
@@ -141,6 +140,7 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
             placement,
             opts,
             PartSetup {
+                name: "harness",
                 index: 0,
                 device,
                 kernels: &kernels,
@@ -181,7 +181,7 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
     }
 
     /// The part.
-    pub fn part(&self) -> &Part<B, A> {
+    pub fn part(&self) -> &Part<B> {
         &self.part
     }
 
@@ -750,7 +750,7 @@ impl<B: Gpu, A: DenseArchitecture> Harness<B, A> {
     }
 }
 
-impl<A: DenseArchitecture> Harness<Cuda, A> {
+impl Harness<Cuda> {
     /// The device time of one step of `segments` three ways, `repeats` times each in turn:
     /// launched kernel by kernel on the stream, as the part runs it (its blocks in pieces
     /// recorded as CUDA graphs, [`Part::set_graphs`]), and recorded whole into one graph. A

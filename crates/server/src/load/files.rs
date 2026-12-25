@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use ares_core::units::Bytes;
 use ares_gguf::Gguf;
+use ares_model::architectures::Architecture;
 use ares_model::vision::{self, Projector};
 use ares_tokenizer::ChatOptions;
 
@@ -32,18 +33,9 @@ pub(crate) fn mtp_takes_part(
     Ok(asked)
 }
 
-/// Which files of their own hold a model's MTP block.
-pub(crate) struct MtpFiles {
-    /// Whether a file is one.
-    pub is_block: fn(&Gguf) -> bool,
-    /// What they are, as a clause for the refusal of another file ("an MTP block is a file of
-    /// architecture 'qwen35-mtp'", or "a muse-glimmer model has no MTP block").
-    pub described: &'static str,
-}
-
 /// The drafters from files of their own that `--drafters` names, each
 /// recognised by its file: an MTP block of the model (the block of a model
-/// whose file carries none or another one; [`MtpFiles`] says which files
+/// whose file carries none or another one; its [`Architecture`] says which files
 /// hold one) and a DFlash drafter (architecture `dflash`), one of each at
 /// most. A file that is no drafter of this model is refused by what it is.
 pub(crate) struct DrafterFiles {
@@ -53,7 +45,7 @@ pub(crate) struct DrafterFiles {
 
 pub(crate) fn drafter_files(
     options: &LoadOptions,
-    mtp: &MtpFiles,
+    architecture: &Architecture,
 ) -> Result<DrafterFiles, LoadError> {
     let mut files = DrafterFiles { mtp: None, dflash: None };
     // A kind that is not in the model file is a file by now (`super::drafters`).
@@ -68,7 +60,7 @@ pub(crate) fn drafter_files(
         let named = |e: String| refuse(format!("--drafters {}: {e}", path.display()));
         let gguf = Gguf::open(path).map_err(|e| named(e.to_string()))?;
         let dflash = gguf.architecture() == Some(ares_model::dflash::ARCHITECTURE);
-        let block = (mtp.is_block)(&gguf);
+        let block = architecture.block.as_ref().is_some_and(|block| (block.is_file)(&gguf));
         if dflash && files.dflash.is_none() {
             let file = ares_model::dflash::File::open(path).map_err(|e| named(e.to_string()))?;
             files.dflash = Some(Arc::new(file));
@@ -81,7 +73,7 @@ pub(crate) fn drafter_files(
                 "a file of architecture '{}' is no drafter of this model ({}; a DFlash drafter is a \
                  file of architecture 'dflash')",
                 gguf.architecture().unwrap_or("none"),
-                mtp.described
+                architecture.described_block()
             )));
         }
     }
@@ -329,21 +321,16 @@ mod tests {
             drafters: Some(vec![Drafter::File(path.clone())]),
             ..LoadOptions::new("model.gguf")
         };
-        let with_block = MtpFiles {
-            is_block: |_| false,
-            described: "an MTP block is a file of architecture 'x-mtp'",
-        };
-        let error = drafter_files(&options, &with_block).err().expect("refused").to_string();
+        let of = |name: &str| ares_model::architectures::named(name).unwrap();
+        let error = drafter_files(&options, of("qwen35")).err().expect("refused").to_string();
         assert!(
             error.contains(
                 "a file of architecture 'other' is no drafter of this model (an MTP block is a \
-                 file of architecture 'x-mtp'; a DFlash drafter is a file of architecture 'dflash')"
+                 file of architecture 'qwen35-mtp', or of 'qwen35' that holds the block alone; a DFlash drafter is a file of architecture 'dflash')"
             ),
             "{error}"
         );
-        let without =
-            MtpFiles { is_block: |_| false, described: "a muse-glimmer model has no MTP block" };
-        let error = drafter_files(&options, &without).err().expect("refused").to_string();
+        let error = drafter_files(&options, of("muse-glimmer")).err().expect("refused").to_string();
         assert!(
             error.contains(
                 "(a muse-glimmer model has no MTP block; a DFlash drafter is a file of \

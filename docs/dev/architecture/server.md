@@ -48,7 +48,7 @@ the rows of a step, the plan in the log, the model built), **budget** (the host 
 
 The model decides what a device takes, not the server:
 
-- the 27B: `ares_model::qwen35::device::Estimate` (`plan.rs`, the placement `Qwen35::new` makes,
+- a dense model: `ares_model::dense::Estimate` (`plan.rs`, the placement `Dense::new` makes,
   each device's `Footprint`);
 - the mixtures: `ares_model::qwen4exp::device::runtime::plan` (placement, pages, slot floors,
   lent rows).
@@ -86,9 +86,9 @@ the table.
 `ares --help-json` prints the same table as data (`options::help_json`: flag, short, off
 spelling, key, environment variable, kind, choices, default as the help states it, scope, repeats,
 group, help; an option that `Opt::choices` lists tells its words) beside `architectures`, the
-`general.architecture` names of the models the build loads as a main model, read from the loader's
-dispatch table `load::MODEL_ARCHITECTURES` (drafter files are not among them), and `ares --check-preset
-<FILE>` reads a preset file the way the server does (`preset::Presets::read_all` keeps going past
+`general.architecture` names of the models the build loads as a main model, read from the
+table of architectures (`ares_model::architectures`; drafter files are not among them), and
+`ares --check-preset <FILE>` reads a preset file the way the server does (`preset::Presets::read_all` keeps going past
 a bad section and says one problem for each, with file and line) and checks each model without
 loading it (`load::check_model`: its file opens, the architecture and the tokenizer are known,
 the chat options and the drafters are valid; not the devices' memory, and not a model by name

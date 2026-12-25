@@ -29,7 +29,7 @@ use ares_api::{
 };
 use ares_cuda::{Device, Precision, Wait, device_count};
 use ares_gguf::Gguf;
-use ares_model::qwen35::device::{Options, Qwen35, Spread};
+use ares_model::dense::{Dense, Options, Spread};
 use ares_runtime::{Counters, GpuConfig, Runtime, RuntimeConfig};
 use ares_tokenizer::EncodeOptions;
 use common::helpers::{TokenPick, assert_logprobs_close, env_path, pick_of, pick_request};
@@ -189,7 +189,7 @@ fn answers_with(
     });
     let (gguf, tokenizer) = common::opened(model);
     let model =
-        Arc::new(Qwen35::new(gguf, tokenizer, "q", &drafting.spread, options, 1024).unwrap());
+        Arc::new(Dense::new(gguf, tokenizer, "q", &drafting.spread, options, 1024).unwrap());
     assert_eq!(model.placement().draft.is_some(), drafts > 0);
     let config = RuntimeConfig {
         pages: 20,
@@ -548,7 +548,7 @@ fn answers_dense_on<D: common::gpu::TestDevice>(
         ..Options::default()
     });
     let (gguf, tokenizer) = common::opened(model);
-    let model = Arc::new(Qwen35::new(gguf, tokenizer, "q", on.0, options, 1024).unwrap());
+    let model = Arc::new(Dense::new(gguf, tokenizer, "q", on.0, options, 1024).unwrap());
     assert_eq!(model.placement().draft.is_some(), drafts > 0);
     let config = RuntimeConfig {
         pages: 20,

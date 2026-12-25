@@ -20,19 +20,18 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use ares_api::{Engine, Event, EventSink, GenerateRequest, Prompt, RequestId, Sampling, Usage};
 use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Wait, device_count};
 use ares_gguf::Gguf;
 use ares_model::qwen4exp::Config;
 use ares_model::qwen4exp::device::{ModelOptions, Options, Qwen4Exp, Spread};
-use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
+use ares_model::qwen4exp::synthetic::{Shape, Synthetic};
 use ares_runtime::{GpuConfig, Model, Runtime, RuntimeConfig, Snapshot, SsdConfig};
 use common::gpu::enabled;
-use common::model::{Wrapped, byte_tokenizer};
+use common::model::{Answer, Wrapped, byte_tokenizer, submit_words};
 
 mod common;
 
@@ -44,39 +43,9 @@ const SLOTS: u32 = 2;
 /// a test and for what the cache keeps of them on the cards.
 const PAGES: u32 = 24;
 
-/// A made-up model with every part of the architecture at sizes the kernels
-/// take (the one of `qwen4exp_runtime.rs`).
+/// The made-up mixture of the tests.
 fn model(seed: u64) -> Synthetic {
-    let shape = Shape {
-        n_embd: 256,
-        mixer_rank: 32,
-        n_head: 8,
-        n_head_kv: 2,
-        head_dim: 128,
-        rope_dim: 64,
-        rope_sections: [11, 11, 10, 0],
-        indexer_heads: 3,
-        indexer_dim: 128,
-        n_k_heads: 2,
-        n_v_heads: 4,
-        state_size: 128,
-        n_expert: 48,
-        n_expert_used: 3,
-        expert_ff: 64,
-        shared_ff: 64,
-        ngram: Some(NgramShape {
-            layer: 1,
-            ngram_size: 3,
-            heads_per_ngram: 4,
-            conv_kernel: 4,
-            eos_token: 7,
-            image_token: 9,
-            head_vocab: vec![101, 103, 107, 109, 113, 127, 131, 137],
-            spare_rows: 4,
-        }),
-        ..Shape::small()
-    };
-    Synthetic { shape, seed, types: Types::Shipped, lazy_type: Some(GgmlType::IQ4_NL) }
+    Synthetic::small_kernels(seed)
 }
 
 fn gguf_path(seed: u64) -> PathBuf {
@@ -265,56 +234,9 @@ fn warm(model: &Qwen4Exp) {
     model.take_store_stats();
 }
 
-/// What a request said and what it took from the cache.
-#[derive(Clone, Debug)]
-struct Answer {
-    tokens: Vec<u32>,
-    usage: Usage,
-}
-
 impl Rig {
     fn submit(&self, prompt: &[u32], max_tokens: u32) -> mpsc::Receiver<Result<Answer, String>> {
-        let (tx, rx) = mpsc::channel();
-        let text = Arc::new(Mutex::new(String::new()));
-        let sink = EventSink::new(move |event| {
-            match event {
-                Event::Text(piece) => text.lock().unwrap().push_str(&piece),
-                Event::Done { usage, .. } => {
-                    let tokens = text
-                        .lock()
-                        .unwrap()
-                        .split_whitespace()
-                        .map(|w| w[1..].parse().unwrap())
-                        .collect();
-                    let _ = tx.send(Ok(Answer { tokens, usage }));
-                }
-                Event::Error(error) => {
-                    let _ = tx.send(Err(error.to_string()));
-                }
-                Event::Logprobs(_) | Event::Progress(_) | Event::Generated(_) => {}
-            }
-            true
-        });
-        let words: Vec<String> = prompt.iter().map(|t| format!("t{t}")).collect();
-        self.runtime
-            .submit(
-                GenerateRequest {
-                    lora: None,
-                    model: "made".into(),
-                    prompt: Prompt::Text(words.join(" ")),
-                    sampling: Sampling { temperature: Some(0.0), ..Sampling::default() },
-                    max_tokens: Some(max_tokens),
-                    stop: Vec::new(),
-                    draft: true,
-                    cache: true,
-                    structure: None,
-                    priority: 0,
-                    id: RequestId(self.next.fetch_add(1, Ordering::Relaxed)),
-                },
-                sink,
-            )
-            .unwrap();
-        rx
+        submit_words(&self.runtime, self.next.fetch_add(1, Ordering::Relaxed), prompt, max_tokens)
     }
 
     fn ask(&self, prompt: &[u32], max_tokens: u32) -> Answer {

@@ -27,8 +27,6 @@ use super::scratch::READ_ROWS;
 use super::{Part, Prepared, StepEnv};
 use crate::blocks::invalid;
 use crate::blocks::mixer::{Chain, Mixer, MixerWeights, Product, Read};
-use crate::dense::DenseArchitecture;
-use crate::dense::arch::{HalfKind, LayerHalf};
 
 /// What a part of a residual of several streams keeps between its reads.
 pub(super) struct Streams<B: Gpu> {
@@ -56,7 +54,7 @@ impl<B: Gpu> std::fmt::Debug for Streams<B> {
     }
 }
 
-impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+impl<B: Gpu> Part<B> {
     fn streams(&self) -> Result<&Streams<B>, ModelError> {
         self.streams.as_ref().ok_or_else(|| invalid("a part of one stream read its streams"))
     }
@@ -193,20 +191,14 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         Ok(())
     }
 
-    /// Reads the input of `half` from the streams through the half's mixer, with the pending
-    /// write of the half before, and prepares it for the half's products
-    /// ([`DenseArchitecture::read_half`] of an architecture with several streams).
-    pub(crate) fn stream_read(
+    /// Reads the input of half `which` of `block` from the streams through the half's mixer, with
+    /// the pending write of the half before, and prepares it for the half's products.
+    pub(super) fn stream_read(
         &mut self,
         env: &StepEnv<'_, B>,
-        half: &LayerHalf<'_>,
+        block: &BlockW,
+        which: Half,
     ) -> Result<(), ModelError> {
-        let (block, which) = match &half.kind {
-            HalfKind::Recurrent { block, .. } | HalfKind::Attention { block, .. } => {
-                (*block, Half::Mixer)
-            }
-            HalfKind::Ffn { block, .. } => (*block, Half::Ffn),
-        };
         self.stream_read_alone(env, block, which)?;
         let readers =
             self.readers(block, which).ok_or_else(|| invalid("a half with no readers"))?;
@@ -239,8 +231,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.read_streams(env, &mixer, Some(inj))
     }
 
-    /// The half's output (in the partial rows) and its inject wait for the next read
-    /// ([`DenseArchitecture::write_half`] of an architecture with several streams).
+    /// The half's output (in the partial rows) and its inject wait for the next read.
     pub(crate) fn stream_pend(&mut self) -> Result<(), ModelError> {
         let p = self.s.p;
         let st = self.streams.as_mut().ok_or_else(|| invalid("no streams"))?;
@@ -249,8 +240,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     }
 
     /// The rows whose logits are wanted, read from the streams through the head's mixer with
-    /// the write of the last half, into the head's input
-    /// ([`DenseArchitecture::read_head`] of an architecture with several streams).
+    /// the write of the last half, into the head's input.
     pub(crate) fn stream_head(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let mixers = self.w.streams.as_ref().ok_or_else(|| invalid("no stream mixers"))?;
         let head = mixers.head.ok_or_else(|| invalid("no mixer of the head on this device"))?;

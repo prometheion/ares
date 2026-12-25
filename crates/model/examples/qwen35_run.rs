@@ -122,10 +122,10 @@ use std::time::{Duration, Instant};
 use ares_cuda::Wire;
 use ares_cuda::{CacheFormat, Device, Precision, StateFormat, Wait};
 use ares_gguf::Gguf;
-use ares_model::qwen35::Config;
-use ares_model::qwen35::device::placement::{HalfShares, Placement};
-use ares_model::qwen35::device::{
-    Layouts, Options, PHASES, PartReport, Profile, Qwen35, Rows, Session, Spread, Wanted,
+use ares_model::dense::Shape;
+use ares_model::dense::placement::{HalfShares, Placement};
+use ares_model::dense::{
+    Dense, Layouts, Options, PHASES, PartReport, Profile, Rows, Session, Spread, Wanted,
 };
 use ares_runtime::Pick;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
@@ -579,7 +579,7 @@ fn print_embedding(report: &PartReport) {
 /// shared memory of the process to the kernel (`RssShmem`), with every other
 /// buffer the driver locked for it: the step record, the read-back, the
 /// staging of the uploads. `VmLck` and `VmPin` do not count it.
-fn print_locked(model: &Qwen35) {
+fn print_locked(model: &Dense) {
     use ares_runtime::Model;
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let shared = status
@@ -645,9 +645,9 @@ fn read_balance(path: &Path) -> HalfShares {
 /// each other at the sums of a decode step, and the shares per half block at
 /// which they would not: device 0's share of a half is moved to where both
 /// devices' times for it, taken as proportional to their shares, are equal.
-fn balance(profile: &Profile, placement: &Placement, config: &Config, out: Option<&Path>) {
+fn balance(profile: &Profile, placement: &Placement, shape: &Shape, out: Option<&Path>) {
     let (merges, totals) = (profile.merges(), profile.totals());
-    let halves = 2 * config.n_layer;
+    let halves = 2 * shape.n_layer();
     if merges.len() != 2 || merges.iter().any(|m| m.len() != halves + 1) {
         return;
     }
@@ -657,15 +657,17 @@ fn balance(profile: &Profile, placement: &Placement, config: &Config, out: Optio
     let (mut sum0, mut sum1, mut slower) = (0.0, 0.0, 0.0);
     let mut text =
         String::from("# block, share of device 0 in the mixer, in the feed-forward part\n");
-    for (layer, slice) in placement.devices[0].blocks.iter().enumerate().take(config.n_layer) {
+    for (layer, slice) in placement.devices[0].blocks.iter().enumerate().take(shape.n_layer()) {
         let slice = slice.as_ref().expect("a slice of every block");
-        let heads = if config.is_attention(layer) {
-            config.attention.n_head_kv
+        let heads = if shape.is_attention(layer) {
+            shape.attention.n_head_kv
         } else {
-            config.recurrent.n_k_heads
+            shape.recurrent.n_k_heads
         };
-        let now =
-            [slice.heads.len() as f64 / heads as f64, slice.ffn.len() as f64 / config.n_ff as f64];
+        let now = [
+            slice.heads.len() as f64 / heads as f64,
+            slice.ffn.len() as f64 / shape.n_ff(layer) as f64,
+        ];
         let mut wanted = [0.0; 2];
         for half in 0..2 {
             let j = 2 * layer + half + 1;
@@ -873,7 +875,7 @@ fn main() {
     let tokenizer = Tokenizer::from_gguf(&gguf).expect("the tokenizer");
     let name = args.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let model = Arc::new(
-        Qwen35::new(gguf, tokenizer, name, &spread, options, args.context).expect("the model"),
+        Dense::new(gguf, tokenizer, name, &spread, options, args.context).expect("the model"),
     );
     let mut session =
         Session::start(model.clone(), devices.clone(), 1, args.context, 64 << 20).expect("start");
@@ -1056,7 +1058,7 @@ fn main() {
             1e3 / wall
         );
         print_profile(&profile, &format!("decode at context {context}"));
-        balance(&profile, model.placement(), model.config(), args.balance_out.as_deref());
+        balance(&profile, model.placement(), model.shape(), args.balance_out.as_deref());
         let text = tokenizer.decode(&generated, false).expect("decodable tokens");
         println!("RES text after context {context}: {:?}", String::from_utf8_lossy(&text));
         let next = position + generated.len() - 1;
@@ -1206,7 +1208,7 @@ fn pool_pages(
     context: u32,
     sequences: u32,
 ) -> u32 {
-    use ares_model::qwen35::device::Estimate;
+    use ares_model::dense::Estimate;
     let wanted = sequences * context.div_ceil(128) + 2;
     let estimate = Estimate::for_options(gguf, options).expect("the model's plan");
     let multiprocessors: Vec<u32> = devices.iter().map(|d| d.info().multiprocessors).collect();
@@ -1287,7 +1289,7 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
         ..ChatOptions::default()
     };
     let model = Arc::new(
-        Qwen35::new(gguf, tokenizer, String::new(), spread, options, args.context)
+        Dense::new(gguf, tokenizer, String::new(), spread, options, args.context)
             .expect("model")
             .with_chat_options(chat),
     );
@@ -1722,7 +1724,7 @@ fn conversation(args: &Args, spread: &Spread, history: usize) {
     options.lora = lora_set(args, &gguf);
     let tokenizer = Tokenizer::from_gguf(&gguf).expect("the tokenizer");
     let model = Arc::new(
-        Qwen35::new(gguf, tokenizer, String::new(), spread, options, args.context)
+        Dense::new(gguf, tokenizer, String::new(), spread, options, args.context)
             .expect("model")
             .with_chat_options(chat),
     );

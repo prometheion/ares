@@ -44,8 +44,8 @@ impl Carve {
     }
 }
 
-/// Offsets of the step scratch. The working buffers of a layer (`w1` to `v`) are what an
-/// architecture's layer graph writes its intermediate rows to (`Part::rows`).
+/// Offsets of the step scratch. The working buffers of a layer (`w1` to `v`) are what its
+/// halves write their intermediate rows to (`Part::rows`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Scratch {
     /// The rows of the embedding table that the host staged for the step.

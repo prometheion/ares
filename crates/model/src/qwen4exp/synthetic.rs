@@ -174,6 +174,42 @@ impl Shape {
         }
     }
 
+    /// [`Shape::small`] with every part at sizes the kernels take: three streams of 256, attention
+    /// heads and indexer keys of 128, a selection budget of two blocks (rows select from their
+    /// twelfth cell on), 48 experts of which a row uses 3, and an n-gram table of rows of 32
+    /// values. The mixture the tests of the pipeline run ([`Synthetic::small_kernels`]).
+    pub fn small_kernels() -> Self {
+        Self {
+            n_embd: 256,
+            mixer_rank: 32,
+            n_head: 8,
+            n_head_kv: 2,
+            head_dim: 128,
+            rope_dim: 64,
+            rope_sections: [11, 11, 10, 0],
+            indexer_heads: 3,
+            indexer_dim: 128,
+            n_k_heads: 2,
+            n_v_heads: 4,
+            state_size: 128,
+            n_expert: 48,
+            n_expert_used: 3,
+            expert_ff: 64,
+            shared_ff: 64,
+            ngram: Some(NgramShape {
+                layer: 1,
+                ngram_size: 3,
+                heads_per_ngram: 4,
+                conv_kernel: 4,
+                eos_token: 7,
+                image_token: 9,
+                head_vocab: vec![101, 103, 107, 109, 113, 127, 131, 137],
+                spare_rows: 4,
+            }),
+            ..Self::small()
+        }
+    }
+
     /// The dense model of the tests (T1 of `docs/dev/architecture/pipelines.md`, "Qwen4
     /// dense"): [`Shape::small`] with a dense feed-forward part of 40 in place of the experts,
     /// with its n-gram layer (set [`Shape::ngram`] to `None` for the model without one, which
@@ -346,6 +382,17 @@ impl Synthetic {
     /// The model of [`Shape::small`] with `seed`, all `f32`.
     pub fn small(seed: u64) -> Self {
         Self { shape: Shape::small(), seed, types: Types::F32, lazy_type: None }
+    }
+
+    /// The mixture of [`Shape::small_kernels`] with `seed`, in the types the real files have, its
+    /// n-gram table in IQ4_NL.
+    pub fn small_kernels(seed: u64) -> Self {
+        Self {
+            shape: Shape::small_kernels(),
+            seed,
+            types: Types::Shipped,
+            lazy_type: Some(GgmlType::IQ4_NL),
+        }
     }
 
     /// The same model with other tensor types.
