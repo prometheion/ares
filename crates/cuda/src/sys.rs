@@ -103,6 +103,16 @@ pub(crate) const CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: c_int = 1;
 pub(crate) const CU_FUNC_ATTRIBUTE_NUM_REGS: c_int = 4;
 pub(crate) const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
 
+/// `CUtensorMap`: what a tensor copy knows of the matrix it copies tiles of.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CUtensorMap(pub [u64; 16]);
+
+pub(crate) const CU_TENSOR_MAP_SWIZZLE_NONE: c_int = 0;
+pub(crate) const CU_TENSOR_MAP_SWIZZLE_64B: c_int = 2;
+pub(crate) const CU_TENSOR_MAP_L2_PROMOTION_NONE: c_int = 0;
+pub(crate) const CU_TENSOR_MAP_L2_PROMOTION_L2_128B: c_int = 2;
+
 pub(crate) const CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK: c_int = 1;
 pub(crate) const CU_DEVICE_P2P_ATTRIBUTE_ACCESS_SUPPORTED: c_int = 2;
 
@@ -356,4 +366,9 @@ driver_api! {
     fn graph_upload = "cuGraphUpload", "hipGraphUpload"(CUgraphExec, CUstream);
     fn graph_launch = "cuGraphLaunch", "hipGraphLaunch"(CUgraphExec, CUstream);
     fn graph_exec_destroy = "cuGraphExecDestroy", "hipGraphExecDestroy"(CUgraphExec);
+
+    fn tensor_map_encode_tiled = "cuTensorMapEncodeTiled", {hip::tensor_map_encode_tiled}(
+        *mut CUtensorMap, c_int, c_uint, *mut c_void, *const u64, *const u64, *const c_uint,
+        *const c_uint, c_int, c_int, c_int, c_int
+    );
 }

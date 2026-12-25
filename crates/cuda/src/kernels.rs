@@ -16,11 +16,13 @@ use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::{Event, Stream};
 use types::TYPES;
 
+mod fp4;
 mod layout;
 mod paths;
 mod timing;
 pub(crate) mod types;
 
+pub use fp4::Fp4;
 pub use layout::{
     ActivationForm, FEW_ROWS, FewPlan, FewPlans, LayoutKernel, LayoutRows, LayoutTable,
     WeightLayout,
