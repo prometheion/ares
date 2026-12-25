@@ -57,7 +57,9 @@ for that as far as the turn it is kept for is spared more.
   and when the machine or the running sequences leave less than the kept conversations hold
   (`PinnedRam::kept_is_short`), which wakes an idle conductor too (`Conductor::weigh_the_cache`). It tells the books (`PinnedRam::set_kept`), which leave the tier the
   rest, and the tier gives pieces at the end of a step or before the next one.
-- *What counts.* Pages a running sequence holds too are its own: they cost a conversation nothing. A
+- *What counts.* Pages a running sequence holds too are its own: they cost a conversation nothing. So do
+  its pages in VRAM, until a sequence that decodes takes their place there and they lie in RAM in
+  place of that one's ([`flash-next.md`](flash-next.md#k-and-v-beyond-vram), #245). A
   page that two conversations share counts for the one worth more: the other pays for what it adds. The places of the cache's floor
   are there anyway. With a conversation stay the partly used pages at which its earlier turns ended,
   while they carry a checkpoint.

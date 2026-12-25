@@ -67,7 +67,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`vulkan-mixture-kernels.md`](experiments/vulkan-mixture-kernels.md) | the first Vulkan kernels of the mixture models against CUDA's on the RTX 4070 and RTX 3060 (#42) |
 | [`qwen4-35b-vulkan.md`](experiments/qwen4-35b-vulkan.md) | Qwen4-35B-A3B through Vulkan on one card and two split by layers, against CUDA on the same cards |
 | [`merge-bits.md`](experiments/merge-bits.md) | the tensor split's merges in f32, f16, bf16, fp8 and int8: quality and speed |
-| [`several-agents.md`](experiments/several-agents.md) | several agents on one mixture: which conversations stay in RAM beside the experts, how many checkpoint places are kept |
+| [`several-agents.md`](experiments/several-agents.md) | several agents on one mixture: which conversations stay in RAM beside the experts, how many checkpoint places are kept, idle conversations in VRAM |
 | [`vram.md`](experiments/vram.md) | both models under a VRAM cap, expert slots giving VRAM back, plans and speed without a cap |
 | [`server.md`](experiments/server.md) | priorities of requests |
 | [`load-and-stop.md`](experiments/load-and-stop.md) | a model loaded again in the same process, a stop while Flash-Next's tiers fill, a first start on Vulkan |

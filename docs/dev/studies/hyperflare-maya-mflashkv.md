@@ -154,6 +154,9 @@ Ranked by expected gain for Ares's machines, measured gains first; effort breaks
   `:2010` (`commit_device_demotion_batch`), `:74` (`MIN_PROMOTE_DECODE_TOKENS`);
   `helios/src/execution/ranks.rs:371` (`migrate_kv_pages`); `docs/scheduling-runtime-design.md`,
   lines 510-547.
+- **Built 2026-12-25** (`conductor/near.rs`), by a pace that follows from the measured price in place
+  of the 8 tokens, and as a change of places that needs no more RAM. What follows is as it was
+  before.
 - **Ares today.** Near pages are the first page numbers, and idle conversations in the prompt
   cache keep them. Nothing renumbers a page (`crates/state` has no demotion or remap). #246 keeps
   the far pages of the conversation used last above the expert tier, which is a different

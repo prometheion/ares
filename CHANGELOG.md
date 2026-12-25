@@ -49,9 +49,11 @@ the release's notes.
 - Cold prompts of a mixture on CUDA 3.5 % slower, the price of the repeatable expert sums under Bug fixes (#494)
 - The DFlash drafter's pass takes a fifth to a half less time on CUDA, 3 to 30 % less on Vulkan (#506)
 - A mixture's prompt no longer reads experts from the SSD on a guess: an agent's turn on the 35B at Q8 reads 15 % less from it (#539)
+- On Vulkan a mixture's reply beside idle conversations that fill VRAM is about 8 % faster: their pages change places with its own (#0)
 
 ### Bug fixes
 
+- On Vulkan a mixture's model no longer goes down at a prompt after a long request beside its conversation has ended (#0)
 - `--split layer` of a small model with a large output head, such as Qwen3.5-0.8B, is no longer refused or failing at the first request: every card holds a layer (#532)
 - `ares setup` says that Muse Glimmer is a dense model, not a mixture of experts (#485)
 - With `--mmproj-weights vram` a dense model that no device holds beside its image tower is split, not refused (#485)
