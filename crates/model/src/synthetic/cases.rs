@@ -18,6 +18,9 @@ pub struct Case {
     /// The length of a sequence that shows its layers at work: past a sliding window and round
     /// its ring, past the newest cells a format keeps exact, past an indexer's dense limit.
     pub cells: usize,
+    /// How far the pipelines' logits may be from the reference's, relative: what the kernels
+    /// round for this model, with room.
+    pub logits_within: f64,
     held_to: HeldTo,
 }
 
@@ -101,7 +104,7 @@ fn without_norms(w: &mut Tensors<'_>) {
 fn muse_glimmer_cases() -> Vec<Case> {
     let case = |name, held_to| {
         let file = muse::Shape::kernels().bytes();
-        Case { name, file, cells: 560, held_to }
+        Case { name, file, cells: 560, logits_within: 5e-2, held_to }
     };
     let reference = |gguf: &Gguf, tokens: &[u32]| {
         use muse_glimmer::{Config, LogitRows, Reference, SequenceState, Weights};
@@ -154,7 +157,7 @@ fn qwen35_cases() -> Vec<Case> {
             Trace { logits: rows(&window.logits, config.n_vocab), hidden: window.hidden }
         };
         let held_to = held_to.unwrap_or(HeldTo::Architecture(reference));
-        Case { name, file, cells: 560, held_to }
+        Case { name, file, cells: 560, logits_within: 1e-1, held_to }
     };
     let case = |name, interval, ty| made(name, interval, ty, None);
     vec![
@@ -173,7 +176,7 @@ fn qwen35_cases() -> Vec<Case> {
 
 /// The dense Qwen4 at sizes the kernels take, and the mixture with its n-gram layer.
 fn qwen4exp_cases() -> Vec<Case> {
-    let case = |name, file, cells| {
+    let case = |name, file, cells, logits_within| {
         let reference = |gguf: &Gguf, tokens: &[u32]| {
             use qwen4exp::{Config, LogitRows, Reference, SequenceState, Weights};
             let config = Config::from_gguf(gguf).unwrap();
@@ -184,7 +187,7 @@ fn qwen4exp_cases() -> Vec<Case> {
                 .unwrap();
             Trace { logits: rows(&window.logits, config.n_vocab), hidden: window.residual }
         };
-        Case { name, file, cells, held_to: HeldTo::Architecture(reference) }
+        Case { name, file, cells, logits_within, held_to: HeldTo::Architecture(reference) }
     };
     let shape = qwen4::Shape::small_dense_kernels();
     let dense = qwen4::Synthetic { shape, ..qwen4::Synthetic::small(7) };
@@ -193,11 +196,12 @@ fn qwen4exp_cases() -> Vec<Case> {
     let mut mixture = qwen4::Synthetic::small_kernels(5);
     mixture.shape.n_expert = 96;
     vec![
-        case("streams, a dense part and an indexer", dense.bytes(), 300),
+        case("streams, a dense part and an indexer", dense.bytes(), 300, 5e-2),
         case(
             "streams, experts, an indexer and an n-gram layer",
             mixture.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0),
             64,
+            0.2,
         ),
     ]
 }

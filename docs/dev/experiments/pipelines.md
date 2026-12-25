@@ -190,3 +190,11 @@ No difference; the VRAM of both cards is the same to 4 MiB. Each build answers o
 some prompts, by which weight layouts a load measured as faster. With the layouts fixed
 (`qwen35_run --layouts device` and `file --fingerprint`), all 285 picks of each model and the bits
 of their logits are the same in both builds.
+
+**The mixture's suite on both pipelines.** `mixture_pipeline.rs` in its form of today, with 96
+experts a layer and with experts read where they lie in a small RAM tier, ran on the commit before the
+halves changed (af0ca25c) and on the branch. Every check passes on both, and every number is the
+same: logits within 0.161 of the reference on one CUDA device and by layers, 0.134 with both devices
+on every layer and on Vulkan; 56 of 64 rows (Vulkan 57) with the reference's most likely token, the
+others at most 0.264 of the RMS behind it. So the wider bounds of the suite come from the 96 experts,
+not from the change.

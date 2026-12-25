@@ -7,7 +7,8 @@
 //! - every layer alone and the whole pass against the CPU reference, with K and V in every
 //!   format;
 //! - every placement (one device, by layers, by tensors, whole and in groups of rows) picks the
-//!   reference's tokens;
+//!   reference's tokens, and gives its logits with K and V in every format, past the wrap of a
+//!   sliding layer's ring;
 //! - a row of a draft window computes with the bits it has alone;
 //! - a step recorded as a CUDA graph gives the bits of its launches;
 //! - K and V in RAM give the picks they give in VRAM;
@@ -30,7 +31,9 @@ use ares_gguf::Gguf;
 use ares_gpu::{Gpu, GpuDevice};
 use ares_model::architectures::ARCHITECTURES;
 use ares_model::dense::reference::Trace;
-use ares_model::dense::{Dense, Harness, Layouts, Options, Rows, Session, Shape, Spread, Wanted};
+use ares_model::dense::{
+    Dense, Harness, Layouts, MixerTensors, Options, Rows, Scoring, Session, Shape, Spread, Wanted,
+};
 use ares_model::synthetic::{Case, made_up};
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig};
 use common::gpu::{TestDevice, enabled, gpu, vulkan, vulkan_enabled};
@@ -112,6 +115,26 @@ impl Model {
     fn formats(&self) -> &'static [CacheFormat] {
         if self.shape.n_attention_layers() == 0 { &FORMATS[1..2] } else { &FORMATS }
     }
+
+    /// What the model is held to the reference in: the exact products, and the fast ones with K
+    /// and V in every format.
+    fn settings(&self) -> impl Iterator<Item = (Precision, CacheFormat)> {
+        let fast = self.formats().iter().map(|format| (Precision::Fast, *format));
+        std::iter::once((Precision::Exact, CacheFormat::F16)).chain(fast)
+    }
+
+    /// How much more than usual the logits, layers and picks may be off with K and V in `format`:
+    /// without norms of its heads an attention's scores are larger, and so is what six bits and
+    /// fewer round. With the norms nothing is let off.
+    fn room(&self, format: CacheFormat) -> f64 {
+        let gguf = self.gguf();
+        let bare =
+            self.case.describe(&gguf).1.layers.iter().any(
+                |layer| matches!(&layer.mixer, MixerTensors::Attention(a) if a.q_norm.is_none()),
+            );
+        let coarse = matches!(format, CacheFormat::Q6 | CacheFormat::Q5 | CacheFormat::Q4);
+        if bare && coarse { 3.0 } else { 1.0 }
+    }
 }
 
 fn options(kv: CacheFormat) -> Options {
@@ -180,9 +203,7 @@ fn matches_the_reference<D: GpuDevice>(device: &D, model: &Model) {
     let tokens = model.tokens(model.compared(), 0x0051_0E57);
     let trace = model.trace(&tokens);
     let cells = tokens.len().next_multiple_of(128) as u32;
-    for (precision, format) in std::iter::once((Precision::Exact, CacheFormat::F16))
-        .chain(model.formats().iter().map(|f| (Precision::Fast, *f)))
-    {
+    for (precision, format) in model.settings() {
         let opts = Options { precision, ..options(format) };
         let open = || Harness::<D::Gpu>::open(device, c, &tensors, &opts, 1, cells).unwrap();
         let (mut layers, mut logits, mut behind) = (0.0f64, 0.0f64, 0.0f64);
@@ -232,12 +253,9 @@ fn matches_the_reference<D: GpuDevice>(device: &D, model: &Model) {
              reference, picks {behind:.3} of the RMS behind its best (bits {})",
             digest(all)
         );
-        // What six bits of K and V and fewer round is in the numbers: without norms of its heads
-        // an attention's scores are larger, and so is what the rounding moves.
-        let coarse = matches!(format, CacheFormat::Q6 | CacheFormat::Q5 | CacheFormat::Q4);
-        let room = if coarse { 3.0 } else { 1.0 };
+        let (room, within) = (model.room(format), model.case.logits_within);
         assert!(layers < 5e-2 * room, "{what}: a layer is {layers:.2e} off");
-        assert!(logits < 1e-1 * room, "{what}: logits are {logits:.2e} off");
+        assert!(logits < within * room, "{what}: logits are {logits:.2e} off");
         assert!(behind < 0.13 * room, "{what}: a pick is {behind:.3} behind");
     }
 }
@@ -516,7 +534,92 @@ fn placements_match<D: TestDevice>(model: &Model, prompt: usize, written: usize)
                 picks.len(),
                 digest(picks.iter().copied())
             );
-            assert!(worst < 0.25, "{what}: a pick is {worst:.3} of the RMS behind the best");
+            assert!(worst < 0.13, "{what}: a pick is {worst:.3} of the RMS behind the best");
+        }
+    }
+}
+
+/// The logits of every placement are the reference's, in the exact products and with K and V in
+/// every format, for a sequence long enough to wrap the ring of a sliding layer: each device has a
+/// ring, its exact cells and its step's entries of its own.
+#[test]
+fn every_placement_gives_the_references_logits_in_every_format() {
+    for model in files() {
+        if enabled() {
+            placed_logits_match::<ares_cuda::Device>(&model);
+        }
+        if vulkan_enabled() {
+            placed_logits_match::<ares_vulkan::Device>(&model);
+        }
+    }
+}
+
+fn placed_logits_match<D: TestDevice>(model: &Model) {
+    let tokens = model.tokens(model.compared(), 0x0051_0E57);
+    let trace = model.trace(&tokens);
+    let cells = tokens.len().next_multiple_of(128) as u32;
+    let n_vocab = model.shape.n_vocab;
+    let longest = steps(tokens.len()).iter().map(|step| step.1).max().unwrap();
+    // A ring holds the tiles of the window and of a step.
+    let widest = (0..model.shape.n_layer()).filter_map(|layer| model.shape.window(layer)).max();
+    if let Some(window) = widest {
+        let ring = (window.div_ceil(128) + longest.div_ceil(128)) * 128;
+        assert!(tokens.len() > ring + 128, "{}: a ring of {ring} cells wraps", model.label);
+    }
+    // One device is `every_layer_and_the_whole_pass_match_the_reference`'s.
+    for placed in placements::<D>().into_iter().filter(|placed| placed.ordinals.len() > 1) {
+        for (precision, format) in model.settings() {
+            let options = Options { precision, pipeline_rows: placed.group, ..options(format) };
+            let dense = Dense::new(
+                model.gguf(),
+                common::model::byte_tokenizer(None),
+                "made",
+                &placed.spread,
+                Options { pool_pages: cells / 128, ..options },
+                cells,
+            )
+            .unwrap();
+            let devices: Vec<D> = placed.ordinals.iter().map(|d| D::open(*d)).collect();
+            let mut session =
+                Session::start(Arc::new(dense), devices, 1, cells, 256 << 20).unwrap();
+            let (mut worst, mut behind, mut all) = (0.0f64, 0.0f64, Vec::new());
+            for (at, n) in steps(tokens.len()) {
+                // Every row of a short step, the last of a long one.
+                let (wanted, n_wanted) = if n <= 16 { (Wanted::All, n) } else { (Wanted::Last, 1) };
+                let scores: Vec<(u32, u32)> = (0..n_wanted as u32)
+                    .flat_map(|row| (0..n_vocab as u32).map(move |token| (row, token)))
+                    .collect();
+                let rows = Rows {
+                    slot: 0,
+                    position: at as u32,
+                    tokens: &tokens[at..at + n],
+                    direct: true,
+                    wanted,
+                };
+                let scoring = Scoring { top: 0, scores: &scores };
+                let scored = session.step_scored(&[rows], scoring).unwrap();
+                all.extend(bits(scored.scores));
+                let want = &trace.logits[at + n - n_wanted..at + n];
+                assert_eq!(scored.scores.len(), n_wanted * n_vocab);
+                for (got, want) in scored.scores.chunks_exact(n_vocab).zip(want) {
+                    worst = worst.max(rel_l2(got, want));
+                    behind = behind.max(behind_the_best(want, argmax(got)));
+                }
+            }
+            let what = format!(
+                "{}, {} {}, {precision:?}, K and V as {format:?}",
+                model.label,
+                D::Gpu::NAME,
+                placed.name
+            );
+            eprintln!(
+                "RES {what}: logits within {worst:.2e} of the reference, picks {behind:.3} of the \
+                 RMS behind its best (bits {})",
+                digest(all)
+            );
+            let room = model.room(format);
+            assert!(worst < model.case.logits_within * room, "{what}: logits are {worst:.2e} off");
+            assert!(behind < 0.13 * room, "{what}: a pick is {behind:.3} behind");
         }
     }
 }

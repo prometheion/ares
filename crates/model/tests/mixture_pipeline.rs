@@ -118,8 +118,11 @@ enum Experts {
     Uploaded,
     /// The same, read where they lie in RAM.
     InRam,
-    /// The same, with a tier in RAM of four experts a layer: most come from the file.
+    /// Uploaded, with a tier in RAM of four experts a layer: most come from the file.
     Drive,
+    /// Read where they lie in RAM, with that small tier: what is read there gives way to other
+    /// experts inside a step.
+    InSmallRam,
 }
 
 /// Runs `run` on a session of the model placed as `placement` with its experts where `experts`
@@ -171,11 +174,14 @@ fn with_session<D: TestDevice<Gpu: MixtureGpu>, R>(
             cpu_workers: Some(2),
             slot_bytes: (experts != Experts::Vram).then(|| model.slot_bytes(&gguf, few, layers)),
             serve: Serve::Stream,
-            in_ram: if experts == Experts::InRam { InRam::Always } else { InRam::Never },
+            in_ram: match experts {
+                Experts::InRam | Experts::InSmallRam => InRam::Always,
+                _ => InRam::Never,
+            },
             ..ModelOptions::default()
         },
         ram_tier: Some(match experts {
-            Experts::Drive => (4 * c.n_layer * owners) as u64 * (64 << 10),
+            Experts::Drive | Experts::InSmallRam => (4 * c.n_layer * owners) as u64 * (64 << 10),
             _ => 64 << 20,
         }),
         ..SessionOptions::default()
@@ -252,9 +258,14 @@ fn matches_the_reference<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placemen
     );
     // The kernels round an expert's activations to eight bits twice, and a row that reads another
     // block than the reference at a near tie of the indexer's scores is tenths off: some rows take
-    // another token near the best. A broken part takes any.
+    // another token near the best, but none far from it. A broken part takes any. (The pipeline
+    // before it read the description gave the same numbers: docs/dev/experiments/pipelines.md.)
     let off = behind.iter().filter(|behind| **behind > 0.13).count();
-    assert!(worst < 0.3 && off * 10 <= got.len(), "{what}: logits {worst:.2e}, {off} rows off");
+    assert!(
+        worst < model.case.logits_within && off * 10 <= got.len(),
+        "{what}: logits {worst:.2e}, {off} rows off"
+    );
+    assert!(furthest < 0.35, "{what}: a row's token is {furthest:.3} of the RMS behind");
     assert!(same * 10 >= got.len() * 8, "{what}: {same} of {} rows", got.len());
 }
 
@@ -270,23 +281,28 @@ fn experts_change_nothing<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placeme
     let tokens = model.tokens(56, 29);
     let run = |experts| with_session::<D, _>(model, placement, experts, |s| read(s, &tokens));
     let (want, _) = run(Experts::Vram);
-    for experts in [Experts::Uploaded, Experts::InRam, Experts::Drive] {
+    for experts in [Experts::Uploaded, Experts::InRam, Experts::Drive, Experts::InSmallRam] {
         // Vulkan's kernels read no expert beyond the slots (#214).
-        if experts == Experts::InRam && !D::TENSOR_SPLIT {
+        if matches!(experts, Experts::InRam | Experts::InSmallRam) && !D::TENSOR_SPLIT {
             continue;
         }
         let (got, stats) = run(experts);
         let what = format!("{}, {} {placement:?}, {experts:?}", model.label, D::Gpu::NAME);
         eprintln!(
-            "RES {what}: {} of {} picks had no slot, {} uploads, {} read in RAM",
+            "RES {what}: {} of {} picks had no slot, {} uploads, {} read in RAM, \
+             {} of them given way in a step",
             stats.picks - stats.hits,
             stats.picks,
             stats.uploads,
-            stats.far_reads
+            stats.far_reads,
+            stats.far_withdrawn_in_step
         );
         assert!(stats.picks - stats.hits > 50, "{what}: the run was to miss experts: {stats:?}");
         match experts {
             Experts::InRam => assert!(stats.far_reads > 50 && stats.uploads == 0, "{stats:?}"),
+            Experts::InSmallRam => {
+                assert!(stats.far_reads > 0 && stats.far_withdrawn_in_step > 0, "{stats:?}");
+            }
             _ => assert!(stats.uploads > 50 && stats.cpu_experts == 0, "{stats:?}"),
         }
         assert!(bits(&got) == bits(&want), "{what}: a logit differs from the run in VRAM");
