@@ -906,7 +906,8 @@ pub(crate) struct Conductor {
     /// The prompt rows of all steps so far ([`Conductor::count_prompt_rows`]).
     prompts_read: u64,
     /// The part of the last step that read a prompt, when it was a pass or a piece of one
-    /// ([`next_alone`]).
+    /// ([`next_alone`]). A pass that only replays rows is not counted: the prompt's own rows are
+    /// the next, and it has not had its pass before those.
     last_pass: Option<StepPart>,
     /// The milliseconds that the pass under way has run, less those of the steps of other prompts
     /// beside it ([`Conductor::beside_the_paused`]).
@@ -1733,11 +1734,12 @@ impl Conductor {
         let prompts = self.parts.iter().filter(|p| matches!(p.kind, PartKind::Prefill { .. }));
         let rows: u64 = prompts.clone().map(|p| u64::from(p.rows)).sum();
         self.prompts_read += rows;
-        if rows > 0 {
-            self.last_pass = prompts.copied().next().filter(|_| pass);
-        }
+        let first = prompts.copied().next();
         if pass {
             self.pass_lead_ms = 0.0;
+        }
+        if first.is_some_and(|p| !(pass && p.replay)) {
+            self.last_pass = first.filter(|_| pass);
         }
     }
 

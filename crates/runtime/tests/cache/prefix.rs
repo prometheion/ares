@@ -2505,12 +2505,13 @@ struct Ran {
 
 /// Reads a prompt of 700 rows whose turn has come, as 800 rows of others were read since it came,
 /// on a model of `shape`. The engine is held in its step number `piece` from position `held` on:
-/// `meanwhile` asks for more, and then everything runs to its end. Returns the steps, the index
+/// `meanwhile` asks for more (it gets one of the texts read before, too), and then everything runs
+/// to its end. Returns the steps, the index
 /// of the held one and the long prompt's slot.
 fn beside_a_long_prompt_whose_turn_has_come(
     shape: Shape,
     (held, piece): (u32, usize),
-    meanwhile: impl FnOnce(&dyn Fn(&str) -> Handle, &mut Rng) -> Vec<(Handle, String)>,
+    meanwhile: impl FnOnce(&dyn Fn(&str) -> Handle, &mut Rng, &str) -> Vec<(Handle, String)>,
 ) -> (Vec<Ran>, usize, u32) {
     let mut rng = Rng(80);
     let (blocker, long) = (rng.prompt(61), rng.prompt(700));
@@ -2519,7 +2520,7 @@ fn beside_a_long_prompt_whose_turn_has_come(
     let at: Arc<Mutex<Option<(usize, u32)>>> = Arc::default();
     let gate = Gate::new();
     let (observed, stopped, closer) = (seen.clone(), at.clone(), gate.clone());
-    let model = model(None, shape);
+    let model = model(Some(CHECKPOINT), shape);
     // Pieces of a pass, for the shape that pauses.
     let pieces = if model.config().pauses_wide_steps { 40 } else { 1 };
     let mut to_go = piece;
@@ -2562,10 +2563,11 @@ fn beside_a_long_prompt_whose_turn_has_come(
     let mut runs = vec![(ask(&blocker), blocker.clone())];
     wait("no step began", &|| !seen.lock().unwrap().is_empty());
     runs.push((ask(&long), long));
+    let read = before[0].clone();
     runs.extend(before.into_iter().map(|text| (ask(&text), text)));
     gate.open();
     wait("the long prompt was not read", &|| at.lock().unwrap().is_some());
-    runs.extend(meanwhile(&ask, &mut rng));
+    runs.extend(meanwhile(&ask, &mut rng, &read));
     gate.open();
     for (run, text) in runs {
         assert_eq!(run.finish().text, fresh_run(shape, &text, 1).text);
@@ -2600,7 +2602,7 @@ fn a_short_request_is_in_the_next_step_beside_a_long_prompt_whose_turn_has_come(
     for (name, shape) in [("dense", dense as Shape), ("mixture", mixture)] {
         let held = if name == "dense" { (200, 1) } else { (0, 1) };
         let (steps, at, slot) =
-            beside_a_long_prompt_whose_turn_has_come(shape, held, |ask, rng| {
+            beside_a_long_prompt_whose_turn_has_come(shape, held, |ask, rng, _| {
                 let short = rng.prompt(12);
                 vec![(ask(&short), short)]
             });
@@ -2618,7 +2620,7 @@ fn a_short_request_is_in_the_next_step_beside_a_long_prompt_whose_turn_has_come(
 #[test]
 fn a_long_prompt_and_short_ones_without_end_share_every_step() {
     let (steps, at, slot) =
-        beside_a_long_prompt_whose_turn_has_come(dense, (200, 1), |ask, rng| {
+        beside_a_long_prompt_whose_turn_has_come(dense, (200, 1), |ask, rng, _| {
             let texts: Vec<String> = (0..60).map(|_| rng.prompt(40)).collect();
             texts.into_iter().map(|text| (ask(&text), text)).collect()
         });
@@ -2642,10 +2644,11 @@ fn a_long_prompt_and_short_ones_without_end_share_every_step() {
 /// rows as the pass has were read, and then waited for all that was left of it.
 #[test]
 fn a_long_prompts_passes_and_short_ones_without_end_take_turns() {
-    let (steps, at, _) = beside_a_long_prompt_whose_turn_has_come(mixture, (0, 1), |ask, rng| {
-        let texts: Vec<String> = (0..150).map(|_| rng.prompt(16)).collect();
-        texts.into_iter().map(|text| (ask(&text), text)).collect()
-    });
+    let (steps, at, _) =
+        beside_a_long_prompt_whose_turn_has_come(mixture, (0, 1), |ask, rng, _| {
+            let texts: Vec<String> = (0..260).map(|_| rng.prompt(16)).collect();
+            texts.into_iter().map(|text| (ask(&text), text)).collect()
+        });
     let pass = |step: &Ran| step.parts.iter().any(|s| s.2 > 16);
     let last = steps.iter().rposition(pass).unwrap();
     assert!(last - at >= 200, "{} steps from the first piece of its passes", last - at);
@@ -2663,29 +2666,36 @@ fn a_long_prompts_passes_and_short_ones_without_end_take_turns() {
 /// them: 1.0 s to its first token on the 35B, and 0.2 without (2026-12-25).
 #[test]
 fn short_requests_beside_a_pass_have_the_time_it_has_run() {
-    let (steps, at, _) = beside_a_long_prompt_whose_turn_has_come(mixture, (0, 4), |ask, rng| {
-        let texts: Vec<String> = (0..3).map(|_| rng.prompt(15)).collect();
-        texts.into_iter().map(|text| (ask(&text), text)).collect()
-    });
+    let (steps, at, _) =
+        beside_a_long_prompt_whose_turn_has_come(mixture, (0, 4), |ask, rng, _| {
+            let texts: Vec<String> = (0..3).map(|_| rng.prompt(15)).collect();
+            texts.into_iter().map(|text| (ask(&text), text)).collect()
+        });
     let pass = |step: &Ran| step.parts.iter().any(|s| s.2 > 16);
     let after: Vec<bool> = steps[at..at + 6].iter().map(pass).collect();
     assert_eq!(after, [true, false, false, false, true, true]);
 }
 
 /// A prompt that needs a pass of its own comes in the first pass of a long one whose turn had
-/// come: it is read after that pass. Until 2026-12-25 it waited for all passes of the long one.
+/// come: it is read after that pass, also when it replays rows of the cache first, a pass of their
+/// own. Until 2026-12-25 it waited for all passes of the long one.
 #[test]
 fn a_prompt_of_one_pass_goes_between_the_passes_of_a_long_one() {
-    let (steps, at, slot) =
-        beside_a_long_prompt_whose_turn_has_come(mixture, (0, 1), |ask, rng| {
-            let one = rng.prompt(105);
-            vec![(ask(&one), one)]
-        });
-    let parts = steps[at..].iter().flat_map(|step| &step.parts);
-    let mut passes: Vec<(u32, u32, u32)> = parts.copied().filter(|s| s.2 > 16).collect();
-    passes.dedup();
-    assert!(passes.len() >= 4, "{passes:?}");
-    assert_eq!((passes[0].0, passes[0].1), (slot, 0), "{passes:?}");
-    assert_eq!((passes[1].1, passes[1].2), (0, 105), "{passes:?}");
-    assert!(passes[2..].iter().all(|s| s.0 == slot), "{passes:?}");
+    for replays in [false, true] {
+        let (steps, at, slot) =
+            beside_a_long_prompt_whose_turn_has_come(mixture, (0, 1), |ask, rng, read| {
+                let text = rng.prompt(105);
+                let cached = if replays { read.chars().take(40).collect() } else { String::new() };
+                let own = text.chars().skip(cached.chars().count());
+                let one: String = cached.chars().chain(own).collect();
+                vec![(ask(&one), one)]
+            });
+        let parts = steps[at..].iter().flat_map(|step| &step.parts);
+        let mut passes: Vec<(u32, u32, u32)> = parts.copied().filter(|s| s.2 > 16).collect();
+        passes.dedup();
+        let others: Vec<usize> = (0..passes.len()).filter(|&i| passes[i].0 != slot).collect();
+        let expected: &[usize] = if replays { &[1, 2] } else { &[1] };
+        assert_eq!(others, expected, "{passes:?}");
+        assert!(passes.len() >= others.len() + 3, "{passes:?}");
+    }
 }
