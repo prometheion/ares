@@ -260,15 +260,15 @@ fn a_gather_read_ahead_takes_half_the_window_until_it_is_waited_for() {
 
     let hold = reader.hold();
     rows.start(&reader, &ids, 0, Class::Prefetch, &mut ahead).unwrap();
-    let early = reader.stats().outstanding as usize;
+    let early = reader.stats().outstanding;
     assert!(early > 8 && early <= most / 2, "{early} of {most}");
     // A gather that is waited for finds the other half free.
     rows.start(&reader, &[1, 100, 200, 300], 1 << 20, Class::Demand, &mut now).unwrap();
-    assert_eq!(reader.stats().outstanding as usize, early + 4);
+    assert_eq!(reader.stats().outstanding, early + 4);
     // Waited for: its reads at the reader are promoted, and the rest take the whole window.
     rows.hurry(&reader, &mut ahead).unwrap();
     assert_eq!(reader.stats().promoted as usize, early);
-    let hurried = reader.stats().outstanding as usize;
+    let hurried = reader.stats().outstanding;
     assert!(hurried > early + 4 && hurried <= most, "{hurried} of {most}");
     drop(hold);
     while !(ahead.is_done() && now.is_done()) {
@@ -276,7 +276,7 @@ fn a_gather_read_ahead_takes_half_the_window_until_it_is_waited_for() {
         if let Some(c) = rows.accept(&reader, &mut now, c) {
             assert!(rows.accept(&reader, &mut ahead, c).is_none(), "it is one of the two");
         }
-        assert!(reader.stats().outstanding as usize <= most);
+        assert!(reader.stats().outstanding <= most);
     }
     right(&ahead, &ids);
     right(&now, &[1, 100, 200, 300]);
