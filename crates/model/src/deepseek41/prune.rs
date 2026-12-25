@@ -162,10 +162,14 @@ fn closeness_code(closeness: f32) -> u16 {
 /// Runtime refinements for `--expert-prune` on DeepSeek-V4.1, read from
 /// `ARES_DS4_PRUNE_WEIGHTS` (`keep` or `renorm`), `ARES_DS4_PRUNE_BELOW`
 /// (normalized share of `route_scale` in `0..=1`),
-/// `ARES_DS4_PRUNE_MAX_LOSS` (HotRod-style `share * max(gap, 0) <= max_loss`),
+/// `ARES_DS4_PRUNE_MAX_LOSS` (HotRod-style `share * max(gap, 0) <= max_loss`,
+/// after Strata-HotRod `native_router.cu` and `verify.cpp` at commit
+/// `fc1e6d53`, MIT),
 /// and `ARES_DS4_PRUNE_PREFILL_MAX_ROWS` (optional rare-tail prefill pruning:
 /// try to eliminate SSD-only experts occurring at most this many times in a
-/// prefill chunk of at least 32 rows; `0` or unset keeps strict zero-regret).
+/// prefill chunk of at least 32 rows, only among picks the configured rule
+/// may touch; a pick protected by `from_rank` or `max_loss` stays exact; `0`
+/// or unset keeps strict zero-regret).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PrunePolicy {
     pub weights_override: Option<PruneWeights>,
@@ -709,8 +713,6 @@ pub(crate) fn prune_prefill_picks(
             .collect();
         rare.sort_unstable();
         if !rare.is_empty() {
-            let mut effective_rare = effective;
-            effective_rare.from_rank = 0;
             let mut any_committed = false;
             for (_, target) in rare {
                 keep_mask[target] = 0;
@@ -720,7 +722,7 @@ pub(crate) fn prune_prefill_picks(
                 for &r in &ssd_rows[target] {
                     let (ids, weights, scores, biased) = &raw_rows[r];
                     let new_row = prune_row_with_masks(
-                        &effective_rare,
+                        &effective,
                         &keep_mask,
                         mask,
                         near,
@@ -2195,44 +2197,45 @@ mod tests {
             logits.extend_from_slice(&row_logits);
         };
 
-        // Row 0: rare SSD expert 3 (count=1) at rank 0, small loss -> substituted by 1.
+        // Row 0: rare SSD expert 3 (count=1) at rank 1, small loss -> substituted by 1.
         push_row(
             &mut ids,
             &mut weights,
             &mut logits,
-            [3, 0],
-            [0.2, 0.8],
+            [0, 3],
+            [0.8, 0.2],
             [2.0, 0.8, 0.7, 1.0, -2.0, -2.0],
         );
-        // Rows 1..=3: SSD expert 4 (count=3 > max_forced=2) at rank 0 -> preserved exact.
+        // Rows 1..=3: SSD expert 4 at rank 1 -> eligible for the ordinary rule, so
+        // it is replaced; `max_forced` does not exempt an eligible pick.
         for _ in 0..3 {
             push_row(
                 &mut ids,
                 &mut weights,
                 &mut logits,
-                [4, 0],
-                [0.2, 0.8],
+                [0, 4],
+                [0.8, 0.2],
                 [2.0, 0.8, 0.7, -2.0, 1.0, -2.0],
             );
         }
-        // Row 4: rare SSD expert 5 (count=2) at rank 0, small loss (would pass alone).
+        // Row 4: rare SSD expert 5 (count=2) at rank 1, small loss (would pass alone).
         push_row(
             &mut ids,
             &mut weights,
             &mut logits,
-            [5, 0],
-            [0.2, 0.8],
+            [0, 5],
+            [0.8, 0.2],
             [2.0, 0.8, 0.7, -2.0, -2.0, 1.0],
         );
-        // Row 5: rare SSD expert 5 (count=2) at rank 0, large loss > max_loss -> refuses,
+        // Row 5: rare SSD expert 5 (count=2) at rank 1, large loss > max_loss -> refuses,
         // so expert 5 must stay exact on both row 4 and row 5 (all-or-nothing).
         push_row(
             &mut ids,
             &mut weights,
             &mut logits,
-            [5, 0],
+            [0, 5],
             [0.8, 0.2],
-            [0.0, 0.0, 0.0, -2.0, -2.0, 20.0],
+            [2.0, 0.8, 0.7, -2.0, -2.0, 20.0],
         );
         // Remaining 26 rows: resident picks [0, 1].
         for _ in 6..rows {
@@ -2255,16 +2258,48 @@ mod tests {
                 .unwrap();
 
         assert_eq!(stat_picks, (rows * top_k) as u64);
-        assert_eq!((touched, stood_in), (1, 1));
+        assert_eq!((touched, stood_in), (4, 4));
         assert!(!out.distinct().contains(&3));
-        assert!(out.distinct().contains(&4));
+        assert!(!out.distinct().contains(&4));
         assert!(out.distinct().contains(&5));
-        assert_eq!(&out.ids()[0..2], &[1, 0]);
+        assert_eq!(&out.ids()[0..2], &[0, 1]);
         for r in 1..=3 {
-            assert_eq!(&out.ids()[r * 2..(r + 1) * 2], &[4, 0]);
+            assert_eq!(&out.ids()[r * 2..(r + 1) * 2], &[0, 1]);
         }
-        assert_eq!(&out.ids()[8..10], &[5, 0]);
-        assert_eq!(&out.ids()[10..12], &[5, 0]);
+        assert_eq!(&out.ids()[8..10], &[0, 5]);
+        assert_eq!(&out.ids()[10..12], &[0, 5]);
+    }
+
+    #[test]
+    fn prefill_rare_tail_never_replaces_a_rows_strongest_expert() {
+        use crate::deepseek41::runtime::experts::BatchPicks;
+
+        let rows = 32usize;
+        let top_k = 2usize;
+        let n_experts = 4usize;
+        let mask = vec![1u8, 1, 1, 0];
+        let bias = vec![0.0f32; n_experts];
+        let mut ids = Vec::with_capacity(rows * top_k);
+        let mut weights = Vec::with_capacity(rows * top_k);
+        let mut logits = Vec::with_capacity(rows * n_experts);
+        // Row 0: rare SSD expert 3 at rank 0 (the row's strongest pick).
+        ids.extend([3, 0]);
+        weights.extend([0.2, 0.8]);
+        logits.extend([2.0, 0.8, 0.7, 1.0]);
+        for _ in 1..rows {
+            ids.extend([0, 1]);
+            weights.extend([0.6, 0.4]);
+            logits.extend([2.0, 1.0, 0.0, -2.0]);
+        }
+        let picks = BatchPicks::new(rows as u32, top_k as u32, n_experts, ids, weights).unwrap();
+        let prune = Prune::new(PruneRule::Router, 1);
+        let policy = PrunePolicy::parse_full(None, None, Some("0.10"), Some("2")).unwrap();
+
+        let (out, _, touched, _) =
+            prune_prefill_picks(&prune, &policy, &mask, None, 0, &picks, Some(&logits), &bias, 1.0)
+                .unwrap();
+        assert_eq!(touched, 0);
+        assert_eq!(&out.ids()[0..2], &[3, 0]);
     }
 
     #[test]

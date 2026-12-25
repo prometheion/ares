@@ -822,8 +822,10 @@ impl DeepSeek41Kernels {
     /// rows of exact entries.
     ///
     /// Cell `v` is `cells[v]` when `cells` is present, else
-    /// `cell0 + v * cell_step`. Its entry is
-    /// `attn_table[table_base + cell / 128]`. A converted entry (bit 31 set)
+    /// `cell0 + v * cell_step`. A page holds `cells_per_page` cells (128 for
+    /// ratio 1 and the window, 64 for ratio 2): its entry is
+    /// `attn_table[table_base + cell / cells_per_page]`, at
+    /// `cell % cells_per_page` in that entry. A converted entry (bit 31 set)
     /// is written into `conv_pool`: with q8 geometry the q8 row (`544` bytes
     /// for 512 values, encoded like `ares_quant::encode_row(Q8)`) goes to the
     /// cell's K row and the same bytes to its V row; with f16 geometry each
@@ -855,6 +857,7 @@ impl DeepSeek41Kernels {
         cells: Option<DevicePtr>,
         cell0: u32,
         cell_step: u32,
+        cells_per_page: u32,
         attn_table: DevicePtr,
         table_base: u32,
         exact_pool: Option<DevicePtr>,
@@ -896,6 +899,9 @@ impl DeepSeek41Kernels {
         if src_stride < u64::from(len) {
             return Err(invalid(format!("the row stride {src_stride} is less than {len} values")));
         }
+        if cells_per_page != 64 && cells_per_page != 128 {
+            return Err(invalid(format!("cells per page {cells_per_page} is not 64 or 128")));
+        }
         if n_vec == 0 {
             return Ok(());
         }
@@ -907,6 +913,7 @@ impl DeepSeek41Kernels {
             .ptr(cells.unwrap_or(DevicePtr::NULL))
             .u32(cell0)
             .u32(cell_step)
+            .u32(cells_per_page)
             .ptr(attn_table)
             .u32(table_base)
             .ptr(exact_pool.unwrap_or(DevicePtr::NULL))
@@ -918,9 +925,11 @@ impl DeepSeek41Kernels {
 
     /// Copies `n_vec` f16 indexer keys of `key_dim` values into the indexer key
     /// pool. Cell `v` is `cells[v]` when `cells` is present, else `v`. Its slot
-    /// is `key_table[table_base + cell / 128]`, and the key is copied to
-    /// `key_pool + slot * slot_bytes + (cell % 128) * key_dim * 2`, `key_dim * 2`
-    /// bytes (the layout of a 128-cell slot of the indexer pool).
+    /// is `key_table[table_base + cell / cells_per_page]`, and the key is
+    /// copied to `key_pool + slot * slot_bytes +
+    /// (cell % cells_per_page) * key_dim * 2`, `key_dim * 2` bytes (the layout
+    /// of a 128-cell slot of the indexer pool; cells_per_page 128 for ratio 1
+    /// and 64 for ratio 2).
     ///
     /// `src` rows are `src_stride` halves apart (`>= key_dim`). `slot_bytes` is
     /// the size of one slot in bytes (`>= 128 * key_dim * 2`; `32768` for 128
@@ -939,6 +948,7 @@ impl DeepSeek41Kernels {
         n_vec: u32,
         key_dim: u32,
         src_stride: u64,
+        cells_per_page: u32,
         cells: Option<DevicePtr>,
         key_table: DevicePtr,
         table_base: u32,
@@ -965,6 +975,9 @@ impl DeepSeek41Kernels {
                 "the row stride {src_stride} is less than {key_dim} halves"
             )));
         }
+        if cells_per_page != 64 && cells_per_page != 128 {
+            return Err(invalid(format!("cells per page {cells_per_page} is not 64 or 128")));
+        }
         if n_vec == 0 {
             return Ok(());
         }
@@ -973,6 +986,7 @@ impl DeepSeek41Kernels {
             .u32(n_vec)
             .u32(key_dim)
             .u64(src_stride)
+            .u32(cells_per_page)
             .ptr(cells.unwrap_or(DevicePtr::NULL))
             .ptr(key_table)
             .u32(table_base)
@@ -1189,8 +1203,9 @@ impl DeepSeek41Kernels {
     /// into the QSA key pool: per row, `rms_norm(k, k_norm)`, RoPE on the last
     /// 64 values with `rope` (built for positions `cell * ratio`), then
     /// `fp4_round(block 32, power-of-two scale)`. Cell `cell0 + r` goes to
-    /// slot `key_table[table_base + (cell0 + r) / 128]`, cell offset
-    /// `(cell0 + r) % 128`, 128 f16 values (256 bytes) at that offset.
+    /// slot `key_table[table_base + (cell0 + r) / cells_per_page]`, cell offset
+    /// `(cell0 + r) % cells_per_page`, 128 f16 values (256 bytes) at that
+    /// offset (`cells_per_page` 128 for ratio 1 and 64 for ratio 2).
     ///
     /// # Safety
     ///
@@ -1211,6 +1226,7 @@ impl DeepSeek41Kernels {
         key_pool: DevicePtr,
         table_base: u32,
         cell0: u32,
+        cells_per_page: u32,
         rows: u32,
         key_dim: u32,
         rope_dim: u32,
@@ -1231,6 +1247,12 @@ impl DeepSeek41Kernels {
         cell0.checked_add(rows).ok_or_else(|| {
             crate::error::invalid("indexer keys", "cell0 plus rows overflows u32".into())
         })?;
+        if cells_per_page != 64 && cells_per_page != 128 {
+            return Err(crate::error::invalid(
+                "indexer keys",
+                format!("cells per page {cells_per_page} is not 64 or 128"),
+            ));
+        }
         crate::error::check_align("indexer keys", k, 4)?;
         crate::error::check_align("indexer keys", k_norm, 4)?;
         crate::error::check_align("indexer keys", rope, 8)?;
@@ -1244,6 +1266,7 @@ impl DeepSeek41Kernels {
             .ptr(key_pool)
             .u32(table_base)
             .u32(cell0)
+            .u32(cells_per_page)
             .u32(rows)
             .u32(key_dim)
             .u32(rope_dim)
@@ -1292,6 +1315,7 @@ impl DeepSeek41Kernels {
         key_pool: DevicePtr,
         key_table: DevicePtr,
         table_base: u32,
+        cells_per_page: u32,
         key_dim: u32,
         n_head: u32,
         n_cells: DevicePtr,
@@ -1327,6 +1351,12 @@ impl DeepSeek41Kernels {
                 "a candidate mask needs a positive block size and mask stride".into(),
             ));
         }
+        if cells_per_page != 64 && cells_per_page != 128 {
+            return Err(crate::error::invalid(
+                "indexer scores",
+                format!("cells per page {cells_per_page} is not 64 or 128"),
+            ));
+        }
         crate::error::check_align("indexer scores", q, 4)?;
         crate::error::check_align("indexer scores", w, 4)?;
         crate::error::check_align("indexer scores", key_pool, 2)?;
@@ -1343,6 +1373,7 @@ impl DeepSeek41Kernels {
             .ptr(key_pool)
             .ptr(key_table)
             .u32(table_base)
+            .u32(cells_per_page)
             .u32(key_dim)
             .u32(n_head)
             .ptr(n_cells)
@@ -2051,6 +2082,7 @@ impl DeepSeek41Kernels {
         comp_pool: DevicePtr,
         page_table: DevicePtr,
         table_base: u32,
+        cells_per_page: u32,
         entry_bytes: u32,
         row_bytes: u32,
         cells: DevicePtr,
@@ -2064,7 +2096,11 @@ impl DeepSeek41Kernels {
         check_align("attn exact", page_table, 4)?;
         check_align("attn exact", cells, 4)?;
         check_align("attn exact", out, 4)?;
-        if win_cap == 0 || row_bytes < 2 * 512 || entry_bytes < row_bytes * 128 {
+        if win_cap == 0
+            || row_bytes < 2 * 512
+            || entry_bytes < row_bytes * 128
+            || (cells_per_page != 64 && cells_per_page != 128)
+        {
             return Err(invalid("attn exact", "bad cache geometry".into()));
         }
         let total = win_rows as usize + n_cells as usize;
@@ -2079,6 +2115,7 @@ impl DeepSeek41Kernels {
             .ptr(comp_pool)
             .ptr(page_table)
             .u32(table_base)
+            .u32(cells_per_page)
             .u32(entry_bytes)
             .u32(row_bytes)
             .ptr(cells)
@@ -2111,6 +2148,7 @@ impl DeepSeek41Kernels {
         comp_pool: DevicePtr,
         page_table: DevicePtr,
         table_base: u32,
+        cells_per_page: u32,
         entry_bytes: u32,
         row_bytes: u32,
         cells: DevicePtr,
@@ -2124,7 +2162,11 @@ impl DeepSeek41Kernels {
         check_align("attn f32", page_table, 4)?;
         check_align("attn f32", cells, 4)?;
         check_align("attn f32", out, 4)?;
-        if win_cap == 0 || row_bytes < 2 * 512 || entry_bytes < row_bytes * 128 {
+        if win_cap == 0
+            || row_bytes < 2 * 512
+            || entry_bytes < row_bytes * 128
+            || (cells_per_page != 64 && cells_per_page != 128)
+        {
             return Err(invalid("attn f32", "bad cache geometry".into()));
         }
         let total = win_rows as usize + n_cells as usize;
@@ -2143,6 +2185,7 @@ impl DeepSeek41Kernels {
             .ptr(comp_pool)
             .ptr(page_table)
             .u32(table_base)
+            .u32(cells_per_page)
             .u32(entry_bytes)
             .u32(row_bytes)
             .ptr(cells)

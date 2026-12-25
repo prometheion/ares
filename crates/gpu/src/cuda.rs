@@ -3336,6 +3336,7 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
         cells: Option<DevicePtr>,
         cell0: u32,
         cell_step: u32,
+        cells_per_page: u32,
         attn_table: DevicePtr,
         table_base: u32,
         exact_pool: Option<DevicePtr>,
@@ -3346,8 +3347,21 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
 
         Ok(unsafe {
             ares_cuda::DeepSeek41Kernels::store_entry_rows(
-                self, stream, src, n_vec, len, src_stride, cells, cell0, cell_step, attn_table,
-                table_base, exact_pool, conv_pool, geo,
+                self,
+                stream,
+                src,
+                n_vec,
+                len,
+                src_stride,
+                cells,
+                cell0,
+                cell_step,
+                cells_per_page,
+                attn_table,
+                table_base,
+                exact_pool,
+                conv_pool,
+                geo,
             )
         }?)
     }
@@ -3359,6 +3373,7 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
         n_vec: u32,
         key_dim: u32,
         src_stride: u64,
+        cells_per_page: u32,
         cells: Option<DevicePtr>,
         key_table: DevicePtr,
         table_base: u32,
@@ -3369,8 +3384,18 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
 
         Ok(unsafe {
             ares_cuda::DeepSeek41Kernels::store_index_keys(
-                self, stream, src, n_vec, key_dim, src_stride, cells, key_table, table_base,
-                key_pool, slot_bytes,
+                self,
+                stream,
+                src,
+                n_vec,
+                key_dim,
+                src_stride,
+                cells_per_page,
+                cells,
+                key_table,
+                table_base,
+                key_pool,
+                slot_bytes,
             )
         }?)
     }
@@ -3473,6 +3498,7 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
         key_pool: DevicePtr,
         table_base: u32,
         cell0: u32,
+        cells_per_page: u32,
         rows: u32,
         key_dim: u32,
         rope_dim: u32,
@@ -3482,8 +3508,20 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
 
         Ok(unsafe {
             ares_cuda::DeepSeek41Kernels::indexer_key_finish(
-                self, stream, k, k_norm, rope, key_table, key_pool, table_base, cell0, rows,
-                key_dim, rope_dim, eps,
+                self,
+                stream,
+                k,
+                k_norm,
+                rope,
+                key_table,
+                key_pool,
+                table_base,
+                cell0,
+                cells_per_page,
+                rows,
+                key_dim,
+                rope_dim,
+                eps,
             )
         }?)
     }
@@ -3497,6 +3535,7 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
         key_pool: DevicePtr,
         key_table: DevicePtr,
         table_base: u32,
+        cells_per_page: u32,
         key_dim: u32,
         n_head: u32,
         n_cells: DevicePtr,
@@ -3520,6 +3559,7 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
                 key_pool,
                 key_table,
                 table_base,
+                cells_per_page,
                 key_dim,
                 n_head,
                 n_cells,
@@ -3812,6 +3852,7 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
         comp_pool: DevicePtr,
         page_table: DevicePtr,
         table_base: u32,
+        cells_per_page: u32,
         entry_bytes: u32,
         row_bytes: u32,
         cells: DevicePtr,
@@ -3832,6 +3873,7 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
                 comp_pool,
                 page_table,
                 table_base,
+                cells_per_page,
                 entry_bytes,
                 row_bytes,
                 cells,
@@ -3853,6 +3895,7 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
         comp_pool: DevicePtr,
         page_table: DevicePtr,
         table_base: u32,
+        cells_per_page: u32,
         entry_bytes: u32,
         row_bytes: u32,
         cells: DevicePtr,
@@ -3873,6 +3916,7 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
                 comp_pool,
                 page_table,
                 table_base,
+                cells_per_page,
                 entry_bytes,
                 row_bytes,
                 cells,

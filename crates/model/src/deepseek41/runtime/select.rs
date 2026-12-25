@@ -13,11 +13,22 @@ use crate::deepseek41::config::Config;
 /// `AttnItem` flags of the converted entries the runtime reads.
 pub(crate) const ITEM_CONVERTED: u32 = 1;
 
+/// `AttnItem` flag of a compressed item whose source layer has ratio 2: its
+/// page holds 64 cells rather than 128.
+pub(crate) const ITEM_CELLS_64: u32 = 1 << 5;
+
 /// Bytes of one `AttnItem` in the kernels' ABI.
 pub(crate) const ATTN_ITEM_BYTES: usize = 48;
 
 /// Bytes of one `(start, end, before)` range triple.
 pub(crate) const RANGE_BYTES: usize = 12;
+
+/// Cells one 128-token page holds for a source layer of `ratio`: 128 for
+/// ratio 1 (and the window pool), 64 for ratio 2, whose 128 tokens complete
+/// 64 compressed cells.
+pub(crate) fn page_cells(ratio: usize) -> u32 {
+    if ratio > 1 { 128 / ratio as u32 } else { 128 }
+}
 
 /// The cells of a source layer visible to a row at token position `pos`.
 ///
@@ -221,6 +232,13 @@ pub(crate) fn selection_layout(config: &Config, context: u32) -> SelectionLayout
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_cells_follow_the_compression_ratio() {
+        assert_eq!(page_cells(0), 128);
+        assert_eq!(page_cells(1), 128);
+        assert_eq!(page_cells(2), 64);
+    }
 
     #[test]
     fn visible_cells_follow_token_pairs_and_ratio_one() {

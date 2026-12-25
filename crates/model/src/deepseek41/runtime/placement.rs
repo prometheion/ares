@@ -270,6 +270,18 @@ pub struct Placement {
     pub batch_prefill: bool,
 }
 
+/// The RAM limit the tiers plan against: an explicit `--ram` limit, or what
+/// the machine has available (or its total when no live figure is known)
+/// less the memory the engine leaves free for other programs.
+fn resolve_ram_limit(ram: Option<u64>) -> Option<u64> {
+    if ram.is_some() {
+        return ram;
+    }
+    let machine = ares_runtime::Machine::system();
+    let available = machine.available().or_else(ares_runtime::Meminfo::total);
+    available.map(|available| available.saturating_sub(machine.headroom()))
+}
+
 impl Placement {
     /// Plans the tiers of `layout` with the budgets in `opts`, `fixed_pinned`
     /// bytes of pinned memory outside the tier and row cache, and the model
@@ -483,8 +495,12 @@ impl Placement {
             .checked_add(staging)
             .ok_or_else(|| OpenError::Choice("the RAM tier need overflows 64 bits".into()))?
             .max(min_ram);
+        // Without --ram the engine's limit is what the machine has available
+        // less its headroom: the RAM tier and row cache plan against that, not
+        // against the tier's floor.
+        let resolved_ram = resolve_ram_limit(ram);
         let choice = plan_ram(RamShares {
-            limit: ram,
+            limit: resolved_ram,
             fixed_pinned,
             reserved,
             tier_floor: min_ram,
@@ -889,7 +905,13 @@ mod tests {
     }
 
     #[test]
-    fn the_default_plan_keeps_every_expert_in_vram_and_the_ram_floor_in_ram() {
+    fn a_named_ram_limit_wins_over_the_machines_memory() {
+        assert_eq!(resolve_ram_limit(Some(50 << 30)), Some(50 << 30));
+        assert!(resolve_ram_limit(None).is_some());
+    }
+
+    #[test]
+    fn the_default_plan_keeps_every_expert_in_vram_and_uses_the_machine_ram() {
         let shapes = real_shapes();
         let placement =
             Placement::plan(&shapes, 384, 6, None, None, 16 << 20, 4096, 0, test_key(&shapes))
@@ -898,7 +920,10 @@ mod tests {
         assert_eq!(placement.vram_bytes, all);
         assert_eq!(placement.ram_limit, None);
         assert_eq!(placement.row_cache, 16 << 20);
-        assert_eq!(placement.ram_tier_bytes, Placement::ram_floor_bytes(&shapes, 4096).unwrap());
+        assert!(
+            placement.ram_tier_bytes >= Placement::ram_floor_bytes(&shapes, 4096).unwrap(),
+            "the RAM tier uses the machine's memory, not only the floor"
+        );
     }
 
     #[test]

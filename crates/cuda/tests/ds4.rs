@@ -1354,6 +1354,7 @@ fn q8_store_matches_ares_quant_encode_row_and_kvhead() {
                 Some(cells_buf.ptr()),
                 0,
                 1,
+                128,
                 table_buf.ptr(),
                 table_base,
                 None,
@@ -1410,6 +1411,7 @@ fn q8_store_matches_ares_quant_encode_row_and_kvhead() {
                     cells_none,
                     cell0,
                     cell_step,
+                    128,
                     table_buf.ptr(),
                     table_base,
                     None,
@@ -1435,6 +1437,65 @@ fn q8_store_matches_ares_quant_encode_row_and_kvhead() {
         }
         assert!(got == expected, "cells = null pool differs from the expected bytes");
     }
+}
+
+#[test]
+fn ratio_two_source_pages_hold_cells_at_their_page_offsets() {
+    let Some(gpus) = gpus() else { return };
+    let gpu = Gpu::new(&gpus[0]);
+    const CONVERTED: u32 = 0x8000_0000;
+    let geo = ds4_rfs_q8_geometry();
+    let len = 512usize;
+    let row_bytes = ares_cuda::CacheFormat::Q8.row_bytes(len as u32) as usize;
+    let entry_bytes = geo.converted_entry_bytes() as usize;
+    let v_rows_off = 128 * row_bytes;
+    let cells = [0u32, 63, 64, 127];
+    let table = [CONVERTED | 2, CONVERTED | 5];
+    let n_slots = 8usize;
+    let stride = len;
+    let mut rows = vec![0.0f32; cells.len() * stride];
+    for v in 0..cells.len() {
+        rows[v * stride..(v + 1) * stride].copy_from_slice(&values(len, 70 + v));
+    }
+    let src = gpu.floats(&rows);
+    let cells_buf = ds4_rfs_bytes(&gpu, &ds4_rfs_words(&cells));
+    let table_buf = ds4_rfs_bytes(&gpu, &ds4_rfs_words(&table));
+    let pool = ds4_rfs_sentinel(&gpu, n_slots * entry_bytes);
+    unsafe {
+        gpu.kernels
+            .store_entry_rows(
+                &gpu.stream,
+                src.ptr(),
+                cells.len() as u32,
+                len as u32,
+                stride as u64,
+                Some(cells_buf.ptr()),
+                0,
+                1,
+                64,
+                table_buf.ptr(),
+                0,
+                None,
+                pool.ptr(),
+                &geo,
+            )
+            .unwrap();
+    }
+    let got = ds4_rfs_read_bytes(&gpu, &pool, n_slots * entry_bytes);
+    let mut expected = vec![0xFFu8; n_slots * entry_bytes];
+    for (v, &cell) in cells.iter().enumerate() {
+        let page = (cell / 64) as usize;
+        let offset = (cell % 64) as usize;
+        let slot = (table[page] & !CONVERTED) as usize;
+        let row = &rows[v * stride..(v + 1) * stride];
+        let mut want_row = vec![0u8; row_bytes];
+        ares_quant::encode_row(ares_quant::KvFormat::Q8, row, &mut want_row).unwrap();
+        let k_at = slot * entry_bytes + offset * row_bytes;
+        let v_at = slot * entry_bytes + v_rows_off + offset * row_bytes;
+        expected[k_at..k_at + row_bytes].copy_from_slice(&want_row);
+        expected[v_at..v_at + row_bytes].copy_from_slice(&want_row);
+    }
+    assert_eq!(got, expected, "ratio-2 cells must stay inside their own page");
 }
 
 #[test]
@@ -1476,6 +1537,7 @@ fn store_entry_rows_exact_entry_writes_f16() {
                 Some(cells_buf.ptr()),
                 0,
                 1,
+                128,
                 table_buf.ptr(),
                 0,
                 Some(exact_pool.ptr()),
@@ -1536,6 +1598,7 @@ fn index_key_store_uses_q4_key_table_layout() {
                 n_vec as u32,
                 key_dim as u32,
                 stride as u64,
+                128,
                 Some(cells_buf.ptr()),
                 table_buf.ptr(),
                 table_base,
@@ -1568,6 +1631,7 @@ fn index_key_store_uses_q4_key_table_layout() {
                     n_vec as u32,
                     key_dim as u32,
                     stride as u64,
+                    128,
                     None,
                     table_buf.ptr(),
                     table_base,
@@ -1649,6 +1713,7 @@ fn finish_and_storage_reject_bad_arguments() {
                 None,
                 0,
                 1,
+                128,
                 table.ptr(),
                 0,
                 None,
@@ -1670,6 +1735,7 @@ fn finish_and_storage_reject_bad_arguments() {
                 None,
                 0,
                 1,
+                128,
                 table.ptr(),
                 0,
                 None,
@@ -1685,6 +1751,7 @@ fn finish_and_storage_reject_bad_arguments() {
                 &gpu.stream,
                 src.ptr(),
                 1,
+                128,
                 128,
                 128,
                 None,
@@ -2316,6 +2383,7 @@ fn indexer_key_finish_writes_f16_keys_to_pool() {
                 pool.ptr(),
                 table_base,
                 cell0,
+                128,
                 rows as u32,
                 key_dim as u32,
                 rope_dim as u32,
@@ -2430,6 +2498,7 @@ fn indexer_scores_match_reference() {
                 table_buf.ptr(),
                 2,
                 128,
+                128,
                 32,
                 n_cells_buf.ptr(),
                 None,
@@ -2487,6 +2556,7 @@ fn indexer_scores_candidate_mask() {
                 pool_buf.ptr(),
                 table_buf.ptr(),
                 2,
+                128,
                 128,
                 32,
                 n_cells_buf.ptr(),
@@ -2755,6 +2825,7 @@ fn indexer_candidate_mask_layer_above_candidate_source() {
                 table_buf.ptr(),
                 2,
                 128,
+                128,
                 32,
                 n_cells_buf.ptr(),
                 None,
@@ -2820,6 +2891,7 @@ fn indexer_candidate_mask_layer_above_candidate_source() {
                 pool_buf.ptr(),
                 table_buf.ptr(),
                 2,
+                128,
                 128,
                 32,
                 n_cells_buf.ptr(),
@@ -3751,6 +3823,7 @@ mod ds4_attention_tests {
                         conv_buf.ptr(),
                         tables_buf.ptr(),
                         comp_tables[0] as u32,
+                        128,
                         entry_bytes,
                         row_bytes,
                         cells_buf.ptr(),

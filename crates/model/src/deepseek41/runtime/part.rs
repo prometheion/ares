@@ -72,7 +72,7 @@ use crate::deepseek41::runtime::load::{
 use crate::deepseek41::runtime::model::DeepSeek41Options;
 use crate::deepseek41::runtime::placement::{self, Placement};
 use crate::deepseek41::runtime::select::{
-    self, ATTN_ITEM_BYTES, AttnItemFields, ITEM_CONVERTED, SelectionLayout,
+    self, ATTN_ITEM_BYTES, AttnItemFields, ITEM_CELLS_64, ITEM_CONVERTED, SelectionLayout,
 };
 use crate::deepseek41::runtime::state::{DeviceCheckpointLayout, SlotHostState};
 use crate::deepseek41::runtime::usage::Usage;
@@ -189,18 +189,18 @@ fn f32_selected(class: u32) -> bool {
     class != 0 && f32_classes() & class != 0
 }
 
-/// How decode expert misses in the RAM tier are served: `ARES_DS4_CPU=0`
-/// (or `off`, `false`, `no`, `stream`) leaves them to uploads, `ARES_DS4_CPU=cpu`
-/// (or `always`) forces the CPU, and the default (`measured`) lets the store's
-/// measured cost model choose between the CPU and the link.
+/// How decode expert misses in the RAM tier are served: uploads by default;
+/// `ARES_DS4_CPU=cpu` (or `always`) forces the CPU, and `ARES_DS4_CPU=measured`
+/// lets the store's measured cost model choose between the CPU and the link.
+/// `ARES_DS4_CPU=0` (or `off`, `false`, `no`, `stream`) also selects uploads.
 fn cpu_serve() -> Option<Serve> {
     static MODE: std::sync::OnceLock<Option<Serve>> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         let value = std::env::var("ARES_DS4_CPU").ok().map(|value| value.to_ascii_lowercase());
         match value.as_deref() {
-            Some("0" | "off" | "false" | "no" | "stream") => None,
             Some("cpu" | "always") => Some(Serve::Cpu),
-            _ => Some(Serve::Measured),
+            Some("measured") => Some(Serve::Measured),
+            _ => None,
         }
     })
 }
@@ -230,13 +230,13 @@ fn parse_cpu_workers(value: &str) -> Result<usize, String> {
     Ok(workers)
 }
 
-/// `ARES_DS4_ATTN_F32=1` runs the decode row attention on
-/// `ares_ds4_attn_f32` (f32 scores, softmax and V accumulation) instead of the
-/// reference f64 `attn_exact`; the same f64 inverse RoPE and fp8 finish
-/// (`finish_exact`) follows. Off by default for the first A/B.
+/// The decode row attention runs on `ares_ds4_attn_f32` (f32 scores, softmax
+/// and V accumulation) instead of the reference f64 `attn_exact`; the same f64
+/// inverse RoPE and fp8 finish (`finish_exact`) follows. `ARES_DS4_ATTN_F32=0`
+/// keeps the reference kernel.
 fn attn_f32_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("ARES_DS4_ATTN_F32").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| std::env::var("ARES_DS4_ATTN_F32").as_deref() != Ok("0"))
 }
 
 /// `ARES_DS4_OUTPUT_A_GROUPED=1` runs the decode row's grouped attention
@@ -3184,6 +3184,7 @@ impl<B: MixtureGpu> Part<B> {
                     None,
                     ring,
                     0,
+                    128,
                     self.window_tables.ptr(),
                     slot,
                     None,
@@ -3338,6 +3339,7 @@ impl<B: MixtureGpu> Part<B> {
                             key_pool,
                             slot * self.table_stride,
                             cell,
+                            select::page_cells(ratio),
                             1,
                             indexer_key_dim,
                             rope_dim as u32,
@@ -3381,6 +3383,7 @@ impl<B: MixtureGpu> Part<B> {
                         None,
                         cell,
                         0,
+                        select::page_cells(ratio),
                         step.tables,
                         slot * self.table_stride,
                         None,
@@ -3474,6 +3477,7 @@ impl<B: MixtureGpu> Part<B> {
                     comp_pool,
                     step.tables,
                     slot * self.table_stride,
+                    select::page_cells(ratio),
                     self.layout.kv_entry_bytes as u32,
                     (head_dim as u32) * 2,
                     cells_ptr,
@@ -3492,6 +3496,7 @@ impl<B: MixtureGpu> Part<B> {
                     comp_pool,
                     step.tables,
                     slot * self.table_stride,
+                    select::page_cells(ratio),
                     self.layout.kv_entry_bytes as u32,
                     (head_dim as u32) * 2,
                     cells_ptr,
@@ -4303,6 +4308,7 @@ impl<B: MixtureGpu> Part<B> {
         let key_pool = self.key_pool(step.pages, source_layer).ok_or_else(|| {
             ModelError::Invalid(format!("layer {source_layer}: no indexer key pool"))
         })?;
+        let source_ratio = self.config.attention.compress_ratios[source_layer];
         let iq = self.at(self.frame.iq);
         let iw = self.at(self.frame.iw);
         let scores = self.scores_dev.ptr();
@@ -4366,6 +4372,7 @@ impl<B: MixtureGpu> Part<B> {
                 key_pool,
                 self.key_tables.ptr(),
                 slot * self.table_stride,
+                select::page_cells(source_ratio),
                 key_dim,
                 n_head,
                 n_cells_ptr,
@@ -5515,6 +5522,7 @@ impl<B: MixtureGpu> Part<B> {
                     None,
                     p0,
                     1,
+                    128,
                     step.tables,
                     slot * self.table_stride,
                     None,
@@ -5539,6 +5547,7 @@ impl<B: MixtureGpu> Part<B> {
                     key_pool,
                     slot * self.table_stride,
                     p0,
+                    128,
                     rows,
                     a.indexer.key_dim as u32,
                     rope_dim,
@@ -5735,6 +5744,7 @@ impl<B: MixtureGpu> Part<B> {
                         None,
                         cell,
                         0,
+                        64,
                         step.tables,
                         slot * self.table_stride,
                         None,
@@ -5759,6 +5769,7 @@ impl<B: MixtureGpu> Part<B> {
                         key_pool,
                         slot * self.table_stride,
                         cell,
+                        64,
                         1,
                         a.indexer.key_dim as u32,
                         rope_dim,
@@ -6084,6 +6095,7 @@ impl<B: MixtureGpu> Part<B> {
                 None,
                 local_first,
                 1,
+                128,
                 self.prefill_at(pf.attn_tables),
                 pf.win_store_table_base,
                 None,
@@ -6108,6 +6120,7 @@ impl<B: MixtureGpu> Part<B> {
                         None,
                         p % sliding_window,
                         1,
+                        128,
                         self.window_tables.ptr(),
                         slot,
                         None,
@@ -6276,6 +6289,9 @@ impl<B: MixtureGpu> Part<B> {
                                 key_pool,
                                 self.key_tables.ptr(),
                                 slot * self.table_stride,
+                                select::page_cells(
+                                    self.config.attention.compress_ratios[source_layer],
+                                ),
                                 indexer_key_dim,
                                 indexer_heads,
                                 n_cells_ptr,
@@ -6400,21 +6416,10 @@ impl<B: MixtureGpu> Part<B> {
                                  ranges_off: u32,
                                  n_ranges: u32,
                                  total: u32,
+                                 flags: u32,
                                  slot_piece: u32| {
-                let values = [
-                    table,
-                    row0,
-                    1,
-                    0,
-                    ranges_off,
-                    n_ranges,
-                    total,
-                    ITEM_CONVERTED,
-                    slot_piece,
-                    0,
-                    0,
-                    0,
-                ];
+                let values =
+                    [table, row0, 1, 0, ranges_off, n_ranges, total, flags, slot_piece, 0, 0, 0];
                 for value in values {
                     items.extend_from_slice(&value.to_le_bytes());
                 }
@@ -6430,7 +6435,7 @@ impl<B: MixtureGpu> Part<B> {
                 ranges_words.extend([local_start, local_end, 0]);
                 let item_0 = row_ids.len() as u32;
                 row_ids.push(j as u32);
-                push_item(pf.win_far_table_base, item_0, range_off, 1, win_rows, 0);
+                push_item(pf.win_far_table_base, item_0, range_off, 1, win_rows, ITEM_CONVERTED, 0);
                 let cells = if ratio > 0 { select::visible_cells(pos, ratio) } else { 0 };
                 let need_comp = ratio > 0 && cells > 0 && top_k > 0;
                 let n_slots = if need_comp {
@@ -6447,12 +6452,15 @@ impl<B: MixtureGpu> Part<B> {
                     }
                     let item_1 = row_ids.len() as u32;
                     row_ids.push(j as u32);
+                    let flags =
+                        if ratio > 1 { ITEM_CONVERTED | ITEM_CELLS_64 } else { ITEM_CONVERTED };
                     push_item(
                         slot * self.table_stride,
                         item_1,
                         range_off,
                         cell_ranges.len() as u32,
                         total,
+                        flags,
                         1,
                     );
                     2u32

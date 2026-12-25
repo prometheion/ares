@@ -926,8 +926,10 @@ ARES_KERNEL ares_ds4_finish_f32(float* x, uint32_t n_vec, uint32_t len, uint64_t
 // Stores n_vec rows of len f32 values as q8 rows of Ares in both the K and the
 // V row of the cell of a converted entry, as f16 rows of a converted entry when
 // the geometry is f16/f16, or as f16 rows of an exact entry.
-// Cell v is cells[v], or cell0 + v * cell_step when cells is null. Its entry
-// is attn_table[table_base + cell / 128]. The pools use AttnGeo from cfg; the
+// Cell v is cells[v], or cell0 + v * cell_step when cells is null. A page
+// holds cells_per_page cells (128 for ratio 1 and the window, 64 for ratio 2):
+// its entry is attn_table[table_base + cell / cells_per_page] and its place in
+// the entry is cell % cells_per_page. The pools use AttnGeo from cfg; the
 // geometry is the DeepSeek one with one KV head, whose local head 0 is written.
 // A converted entry is encoded as encode_row(Q8): rotate32 and encode_group
 // with 8 bits (34 bytes per group of 32 values), and the same bytes go to K and
@@ -935,8 +937,9 @@ ARES_KERNEL ares_ds4_finish_f32(float* x, uint32_t n_vec, uint32_t len, uint64_t
 // Grid n_vec, block 256; len is a multiple of 32.
 ARES_KERNEL ares_ds4_store_entry_rows(const float* src, uint32_t n_vec, uint32_t len, uint64_t src_stride,
                                       const uint32_t* cells, uint32_t cell0, uint32_t cell_step,
-                                      const uint32_t* attn_table, uint32_t table_base, uint8_t* exact_pool,
-                                      uint8_t* conv_pool, uint64_t cfg) {
+                                      uint32_t cells_per_page, const uint32_t* attn_table,
+                                      uint32_t table_base, uint8_t* exact_pool, uint8_t* conv_pool,
+                                      uint64_t cfg) {
     __shared__ uint8_t group_bytes[8][34];
     const uint32_t v = blockIdx.x;
     const uint32_t warp = threadIdx.x >> 5;
@@ -948,9 +951,9 @@ ARES_KERNEL ares_ds4_store_entry_rows(const float* src, uint32_t n_vec, uint32_t
     const uint64_t cell =
         cells != nullptr ? static_cast<uint64_t>(cells[v])
                          : static_cast<uint64_t>(cell0) + static_cast<uint64_t>(v) * cell_step;
-    const uint32_t entry =
-        attn_table[static_cast<size_t>(table_base) + static_cast<size_t>(cell / ATTN_TILE_CELLS)];
-    const uint32_t cell_in_tile = static_cast<uint32_t>(cell % ATTN_TILE_CELLS);
+    const uint32_t entry = attn_table[static_cast<size_t>(table_base) +
+                                      static_cast<size_t>(cell / cells_per_page)];
+    const uint32_t cell_in_tile = static_cast<uint32_t>(cell % cells_per_page);
     const uint32_t groups = len >> 5;
     const float* row = src + static_cast<size_t>(v) * src_stride;
     if (entry & ATTN_CONVERTED_BIT) {
@@ -1001,20 +1004,23 @@ ARES_KERNEL ares_ds4_store_entry_rows(const float* src, uint32_t n_vec, uint32_t
 }
 
 // Copies n_vec f16 keys of key_dim values into the indexer key pool. Cell v is
-// cells[v], or v when cells is null. Its slot is key_table[table_base +
-// cell / 128]; the key goes to the cell's place in that slot, key_dim * 2
-// bytes (i.e. (cell % 128) * key_dim * 2 bytes into the slot). src_stride and
-// slot_bytes are in halves and bytes respectively. Grid n_vec, block 128.
+// cells[v], or v when cells is null. A page holds cells_per_page cells (128
+// for ratio 1, 64 for ratio 2): its slot is key_table[table_base +
+// cell / cells_per_page]; the key goes to the cell's place in that slot,
+// key_dim * 2 bytes (i.e. (cell % cells_per_page) * key_dim * 2 bytes into the
+// slot). src_stride and slot_bytes are in halves and bytes respectively. Grid
+// n_vec, block 128.
 ARES_KERNEL ares_ds4_store_index_keys(const __half* src, uint32_t n_vec, uint32_t key_dim, uint64_t src_stride,
-                                      const uint32_t* cells, const uint32_t* key_table, uint32_t table_base,
+                                      uint32_t cells_per_page, const uint32_t* cells,
+                                      const uint32_t* key_table, uint32_t table_base,
                                       uint8_t* key_pool, uint64_t slot_bytes) {
     const uint32_t v = blockIdx.x;
     if (v >= n_vec) return;
     const uint64_t cell = cells != nullptr ? static_cast<uint64_t>(cells[v]) : static_cast<uint64_t>(v);
-    const uint32_t slot =
-        key_table[static_cast<size_t>(table_base) + static_cast<size_t>(cell / ATTN_TILE_CELLS)];
+    const uint32_t slot = key_table[static_cast<size_t>(table_base) +
+                                    static_cast<size_t>(cell / cells_per_page)];
     uint8_t* dst = key_pool + static_cast<size_t>(slot) * slot_bytes +
-                   static_cast<size_t>(cell % ATTN_TILE_CELLS) * static_cast<size_t>(key_dim) * 2;
+                   static_cast<size_t>(cell % cells_per_page) * static_cast<size_t>(key_dim) * 2;
     const uint8_t* row = reinterpret_cast<const uint8_t*>(src + static_cast<size_t>(v) * src_stride);
     const size_t bytes = static_cast<size_t>(key_dim) * 2;
     for (size_t i = threadIdx.x; i < bytes; i += blockDim.x) dst[i] = row[i];
@@ -1244,14 +1250,16 @@ ARES_KERNEL ares_ds4_indexer_query_finish(const float* q, const float2* ropet, f
 //   k = rms_norm(k[row], k_norm)
 //   k = rope(k[64..], table[row], false)
 //   k = fp4_round(k, 32, pow2)
-//   key_pool[key_table[table_base + cell / 128]][cell % 128] = f16(k)
-// where cell = cell0 + row. The key pool slot layout is the QSA key layout
-// (`q4_indexer.cuh`): 128 cells of 128 f16 values, 32768 bytes per slot.
+//   key_pool[key_table[table_base + cell / cells_per_page]][cell % cells_per_page]
+//     = f16(k)
+// where cell = cell0 + row and cells_per_page is 128 for ratio 1 or 64 for
+// ratio 2. The key pool slot layout is the QSA key layout (`q4_indexer.cuh`):
+// 128 cells of 128 f16 values, 32768 bytes per slot.
 // Grid rows, block 128, shared `float partial[32]`.
 ARES_KERNEL ares_ds4_indexer_key_finish(const float* k, const float* k_norm, const float2* ropet,
                                         const uint32_t* key_table, uint8_t* key_pool,
-                                        uint32_t table_base, uint32_t cell0, uint32_t rows,
-                                        uint32_t key_dim, uint32_t rope_dim, float eps) {
+                                        uint32_t table_base, uint32_t cell0, uint32_t cells_per_page,
+                                        uint32_t rows, uint32_t key_dim, uint32_t rope_dim, float eps) {
     __shared__ float partial[32];
     const uint32_t r = blockIdx.x;
     if (r >= rows) return;
@@ -1271,10 +1279,10 @@ ARES_KERNEL ares_ds4_indexer_key_finish(const float* k, const float* k_norm, con
     }
     v = ares_ds4_round_fp4_pow2(v);
     const uint32_t cell = cell0 + r;
-    const uint32_t slot = key_table[table_base + cell / DS4_INDEX_ENTRY_CELLS];
+    const uint32_t slot = key_table[table_base + cell / cells_per_page];
     __half* dst = reinterpret_cast<__half*>(
         key_pool + (size_t)slot * DS4_INDEX_KEY_SLOT_BYTES +
-        (size_t)(cell % DS4_INDEX_ENTRY_CELLS) * key_dim * 2u);
+        (size_t)(cell % cells_per_page) * key_dim * 2u);
     dst[e] = __float2half_rn(v);
 }
 
@@ -1288,20 +1296,22 @@ ARES_KERNEL ares_ds4_indexer_key_finish(const float* k, const float* k_norm, con
 // n_cells[row] are not written.
 //
 // The key pool is the QSA layout: cell j of a sequence at `table_base` is in
-// slot key_table[table_base + j / 128], offset (j % 128) * 128 * 2 bytes. Keys
-// and queries are staged as f16 tiles in shared memory and multiplied as
-// 16 heads x 16 values by 16 values x 8 cells with `mma_f32` (m16n8k16, two
-// m16n8k8 on Turing). Grid (ceil(max_cells / 64), rows), block 256 (8 warps,
-// 8 cells per warp); static shared memory is 24704 bytes: a 16-byte aligned
-// buffer of 32 x 128 f16 queries plus 64 x 128 f16 keys (24576 B) and 32 f32
-// head weights (128 B). The host requires n_head == 32 and key_dim == 128.
+// slot key_table[table_base + j / cells_per_page], offset
+// (j % cells_per_page) * 128 * 2 bytes (cells_per_page 128 for ratio 1, 64 for
+// ratio 2). Keys and queries are staged as f16 tiles in shared memory and
+// multiplied as 16 heads x 16 values by 16 values x 8 cells with `mma_f32`
+// (m16n8k16, two m16n8k8 on Turing). Grid (ceil(max_cells / 64), rows), block
+// 256 (8 warps, 8 cells per warp); static shared memory is 24704 bytes: a
+// 16-byte aligned buffer of 32 x 128 f16 queries plus 64 x 128 f16 keys
+// (24576 B) and 32 f32 head weights (128 B). The host requires n_head == 32
+// and key_dim == 128.
 ARES_KERNEL ares_ds4_indexer_score(const float* q, const float* w, float wscale,
                                    const uint8_t* key_pool, const uint32_t* key_table,
-                                   uint32_t table_base, uint32_t key_dim, uint32_t n_head,
-                                   const uint32_t* n_cells, const uint32_t* cand_mask,
-                                   uint32_t cand_block, uint32_t mask_stride_words,
-                                   uint32_t rows, uint32_t max_cells, float* scores,
-                                   uint32_t score_stride) {
+                                   uint32_t table_base, uint32_t cells_per_page, uint32_t key_dim,
+                                   uint32_t n_head, const uint32_t* n_cells,
+                                   const uint32_t* cand_mask, uint32_t cand_block,
+                                   uint32_t mask_stride_words, uint32_t rows, uint32_t max_cells,
+                                   float* scores, uint32_t score_stride) {
     __shared__ __align__(16) uint8_t ci_smem[DS4_INDEX_HEADS * DS4_INDEX_KEY_DIM * 2u +
                                                DS4_INDEX_TILE_CELLS * DS4_INDEX_KEY_DIM * 2u];
     __shared__ float ws[DS4_INDEX_HEADS];
@@ -1331,11 +1341,10 @@ ARES_KERNEL ares_ds4_indexer_score(const float* q, const float* w, float wscale,
         const uint32_t cell = cell0 + lc;
         float v = 0.0f;
         if (cell < n && e < key_dim) {
-            const uint32_t slot =
-                key_table[table_base + cell / DS4_INDEX_ENTRY_CELLS];
+            const uint32_t slot = key_table[table_base + cell / cells_per_page];
             const uint8_t* src =
                 key_pool + (size_t)slot * DS4_INDEX_KEY_SLOT_BYTES +
-                (size_t)(cell % DS4_INDEX_ENTRY_CELLS) * key_dim * 2u + (size_t)e * 2u;
+                (size_t)(cell % cells_per_page) * key_dim * 2u + (size_t)e * 2u;
             v = __half2float(*reinterpret_cast<const __half*>(src));
         }
         kt[swz<128>((int)lc, (int)e)] = __float2half_rn(v);
@@ -1660,6 +1669,7 @@ ARES_KERNEL __launch_bounds__(512) ares_ds4_select_cells(
 
 #define ARES_DS4_ATTN_D 512
 #define ARES_DS4_ATTN_HEADS 64
+#define ITEM_CELLS_64 32u
 #define ARES_DS4_ATTN_HEADS_PER_BLOCK 8
 #define ARES_DS4_ATTN_THREADS 256
 #define ARES_DS4_ATTN_STAGE 16
@@ -1735,12 +1745,13 @@ static __device__ __forceinline__ void ares_ds4_attn_stage_row(
 //
 // Each item is one row (`item.n_rows == 1`, its 64 heads are `G` query heads
 // of `item.kv_head`), and holds a flat list of `(start, end, before)` ranges of
-// cells. The range's table entry is `attn_entry` (`tables[item.table + cell /
-// 128]`, with the item's `swap_tile` override when present). `ITEM_CONVERTED`
-// items read the converted entries in `conv_pool` (also the far pool and the
-// optional copies in `far_blocks` through `conv_rows`); other items read the
-// exact `f16` rows in `exact_pool`. The kernel reads only the K row; K and V
-// of every cell are the same vector.
+// cells. A page holds 128 cells, or 64 for an item with `ITEM_CELLS_64`
+// (ratio-2 source layers); the range's table entry is `tables[item.table +
+// cell / cells_per_page]`, with the item's `swap_tile` override when present.
+// `ITEM_CONVERTED` items read the converted entries in `conv_pool` (also the
+// far pool and the optional copies in `far_blocks` through `conv_rows`); other
+// items read the exact `f16` rows in `exact_pool`. The kernel reads only the K
+// row; K and V of every cell are the same vector.
 //
 // `ITEM_CAUSAL` masks cells past `rows[row].pos`; `ITEM_SLIDING` with
 // `item.window > 0` masks cells before the newest `window` up to that
@@ -1785,6 +1796,7 @@ extern "C" __global__ void __launch_bounds__(ARES_DS4_ATTN_THREADS, 3) ares_ds4_
     const AttnRow ar = rows[row];
     if (ar.n_slots == 0 || it.slot >= ar.n_slots) return;
     const uint32_t pos = ar.pos;
+    const uint32_t cells_per_page = (it.flags & ITEM_CELLS_64) ? 64u : ATTN_TILE_CELLS;
     const bool conv = (it.flags & ITEM_CONVERTED) != 0;
     const int kf = conv ? g.kf : FMT_F16;
     if (kf != FMT_F16 && kf != FMT_Q8) return;
@@ -1870,13 +1882,17 @@ extern "C" __global__ void __launch_bounds__(ARES_DS4_ATTN_THREADS, 3) ares_ds4_
                 if (j >= before && j < before + (end - start)) {
                     const uint32_t cell = start + (j - before);
                     if (cell >= cell_lo && cell <= cell_hi) {
-                        const uint32_t ent = attn_entry(it, tables, cell);
+                        const uint32_t tile = cell / cells_per_page;
+                        const uint32_t ent = tile + 1 == it.swap_tile
+                                                 ? it.swap_entry
+                                                 : tables[it.table + tile];
+                        const uint32_t cell_in_tile = cell % cells_per_page;
                         if (conv) {
                             const uint8_t* kp;
                             const uint8_t* vp;
                             conv_rows(
                                 g, conv_pool, far_pool, far_map, far_blocks,
-                                ent & ~ATTN_CONVERTED_BIT, cell % ATTN_TILE_CELLS, (int)it.kv_head,
+                                ent & ~ATTN_CONVERTED_BIT, cell_in_tile, (int)it.kv_head,
                                 kp, vp);
                             p = kp;
                         } else {
@@ -1884,7 +1900,7 @@ extern "C" __global__ void __launch_bounds__(ARES_DS4_ATTN_THREADS, 3) ares_ds4_
                                 (size_t)(ent & ~(ATTN_CONVERTED_BIT | ATTN_FAR_BIT));
                             p = exact_pool + slot * g.entry_e +
                                 (size_t)it.kv_head * g.head_e +
-                                (size_t)(cell % ATTN_TILE_CELLS) * 2 * ARES_DS4_ATTN_D;
+                                (size_t)cell_in_tile * 2 * ARES_DS4_ATTN_D;
                         }
                     }
                 }
@@ -2440,8 +2456,9 @@ static __device__ __forceinline__ double ares_ds4_half_to_double(const __half h)
 ARES_KERNEL ares_ds4_attn_exact(const float* q, const float* sinks, const uint8_t* win_pool,
                                 uint32_t pos, uint32_t win_cap, uint32_t win_rows,
                                 const uint8_t* comp_pool, const uint32_t* page_table,
-                                uint32_t table_base, uint32_t entry_bytes, uint32_t row_bytes,
-                                const uint32_t* cells, uint32_t n_cells, float* out) {
+                                uint32_t table_base, uint32_t cells_per_page, uint32_t entry_bytes,
+                                uint32_t row_bytes, const uint32_t* cells, uint32_t n_cells,
+                                float* out) {
     extern __shared__ double scores[];
     __shared__ double warp_max[8];
     __shared__ double warp_part[8];
@@ -2463,12 +2480,12 @@ ARES_KERNEL ares_ds4_attn_exact(const float* q, const float* sinks, const uint8_
                 win_pool + static_cast<size_t>(ring) * row_bytes);
         }
         const uint32_t cell = cells[t - win_rows];
-        const uint32_t entry =
-            page_table[static_cast<size_t>(table_base) + static_cast<size_t>(cell / 128u)];
+        const uint32_t entry = page_table[static_cast<size_t>(table_base) +
+                                          static_cast<size_t>(cell / cells_per_page)];
         const uint32_t slot = entry & 0x7fffffffu;
         return reinterpret_cast<const __half*>(
             comp_pool + static_cast<size_t>(slot) * entry_bytes +
-            static_cast<size_t>(cell % 128u) * row_bytes);
+            static_cast<size_t>(cell % cells_per_page) * row_bytes);
     };
     const uint32_t total = win_rows + n_cells;
     // The query values this lane needs when a warp scores a whole cell.
@@ -2548,8 +2565,9 @@ ARES_KERNEL ares_ds4_attn_exact(const float* q, const float* sinks, const uint8_
 ARES_KERNEL ares_ds4_attn_f32(const float* q, const float* sinks, const uint8_t* win_pool,
                               uint32_t pos, uint32_t win_cap, uint32_t win_rows,
                               const uint8_t* comp_pool, const uint32_t* page_table,
-                              uint32_t table_base, uint32_t entry_bytes, uint32_t row_bytes,
-                              const uint32_t* cells, uint32_t n_cells, float* out) {
+                              uint32_t table_base, uint32_t cells_per_page, uint32_t entry_bytes,
+                              uint32_t row_bytes, const uint32_t* cells, uint32_t n_cells,
+                              float* out) {
     extern __shared__ float scores_f32[];
     __shared__ float warp_max[8];
     __shared__ float warp_part[8];
@@ -2571,12 +2589,12 @@ ARES_KERNEL ares_ds4_attn_f32(const float* q, const float* sinks, const uint8_t*
     };
     auto comp_row = [&](uint32_t ci) -> const __half* {
         const uint32_t cell = cells[ci];
-        const uint32_t entry =
-            page_table[static_cast<size_t>(table_base) + static_cast<size_t>(cell >> 7)];
+        const uint32_t entry = page_table[static_cast<size_t>(table_base) +
+                                          static_cast<size_t>(cell / cells_per_page)];
         const uint32_t slot = entry & 0x7fffffffu;
         return reinterpret_cast<const __half*>(
             comp_pool + static_cast<size_t>(slot) * entry_bytes +
-            static_cast<size_t>(cell & 127u) * row_bytes);
+            static_cast<size_t>(cell % cells_per_page) * row_bytes);
     };
     const uint32_t total = win_rows + n_cells;
     const bool aligned4 = (reinterpret_cast<uintptr_t>(q) & 7u) == 0u &&

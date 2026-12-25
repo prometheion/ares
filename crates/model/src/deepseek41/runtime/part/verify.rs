@@ -747,6 +747,7 @@ impl<B: MixtureGpu> Part<B> {
         let key_pool = self.key_pool(step.pages, source_layer).ok_or_else(|| {
             ModelError::Invalid(format!("layer {source_layer}: no indexer key pool"))
         })?;
+        let source_ratio = self.config.attention.compress_ratios[source_layer];
         let iw = self.at(self.frame.iw);
         let scores = self.scores_dev.ptr();
         let scalars_off = row_in_group * 16;
@@ -797,6 +798,7 @@ impl<B: MixtureGpu> Part<B> {
                 key_pool,
                 self.key_tables.ptr(),
                 slot * self.table_stride,
+                select::page_cells(source_ratio),
                 key_dim,
                 n_head,
                 n_cells_ptr,
@@ -906,6 +908,7 @@ impl<B: MixtureGpu> Part<B> {
                 None,
                 ring,
                 0,
+                128,
                 self.window_tables.ptr(),
                 slot,
                 None,
@@ -1010,6 +1013,7 @@ impl<B: MixtureGpu> Part<B> {
                             key_pool,
                             slot * self.table_stride,
                             cell,
+                            select::page_cells(ratio),
                             1,
                             self.config.attention.indexer.key_dim as u32,
                             rope_dim as u32,
@@ -1053,6 +1057,7 @@ impl<B: MixtureGpu> Part<B> {
                         None,
                         cell,
                         0,
+                        select::page_cells(ratio),
                         step.tables,
                         slot * self.table_stride,
                         None,
@@ -1129,6 +1134,7 @@ impl<B: MixtureGpu> Part<B> {
                     comp_pool,
                     step.tables,
                     slot * self.table_stride,
+                    select::page_cells(ratio),
                     self.layout.kv_entry_bytes as u32,
                     (head_dim as u32) * 2,
                     cells_ptr,
@@ -1147,6 +1153,7 @@ impl<B: MixtureGpu> Part<B> {
                     comp_pool,
                     step.tables,
                     slot * self.table_stride,
+                    select::page_cells(ratio),
                     self.layout.kv_entry_bytes as u32,
                     (head_dim as u32) * 2,
                     cells_ptr,
