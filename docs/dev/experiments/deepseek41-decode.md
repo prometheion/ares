@@ -693,3 +693,89 @@ gate1_qas_cpu0/` (server.log, response/summary/text per prompt, summary.json);
 `prompt_en_32k.txt`; helper scripts `run_phase0.py`, `run_trace.py`, `run_gate1.py`,
 `run_long.py`, `analyze_trace.py`. `cuobjdump` resource usage and head SASS are in
 `/tmp/ares-plan-p0/ds4-resource-usage.txt` and `head_q6k.sass`.
+
+## CPU expert kernel audit (2026-12-25)
+
+Host-only follow-up to the Gate 1 `q_a,shared` regression: the release run with the default
+`ARES_DS4_CPU=measured` gave 8/10 coherent (`de_himmel` loops markdown headings, `fr_ciel`
+repeats the prompt), while `ARES_DS4_CPU=0` gave 10/10 with the earlier hashes. No GPU code,
+server or GPU test was run for this audit.
+
+### What was checked
+
+The DeepSeek-V4.1 file's routed experts are mixed by layer (20 layers IQ1_S/IQ1_S/IQ1_S, 14
+IQ1_S/IQ1_S/IQ2_XXS, 6 IQ2_XXS/IQ2_XXS/IQ2_XXS; `NOTES-ds4-memory.md` §4). The written CPU
+kernels in `crates/runtime/src/expert_store/cpu/{kernels.rs,tables.rs,mod.rs}` were compared
+with `ares-quant`'s ggml decoders, the CUDA decode kernels (`EngIQ1S`, `EngIQ2XXS` and
+`ares_ds4_swiglu_clamp_quant`), and the layouts the job builder uses:
+
+- IQ1_S grid, 11-bit index nibbles, 3-bit scale and bit-15 delta sign; IQ2_XXS 8-bit grid
+  indices, four 7-bit sign indices with parity, and 4-bit scale. All codebook entries are
+  covered by the new tests.
+- Sums of 8 and 16 blocks, the delta term with the biased `grid_plus1` table, the per-block
+  scale multiply (`d/8` for IQ1_S, `d/8` for IQ2_XXS), and the f32 accumulation order.
+- `maddubs`/`madd` saturation bounds: IQ1_S products are at most 2 * 2 * 127 = 508 per pair
+  (i16 limit 32767) and at most 2 * 508 * 120 = 121920 in the i32 pair sum; IQ2_XXS has at
+  most 2 * 43 * 127 = 10922 per pair and at most 677164 per i32 pair sum. No saturation or
+  signedness hazard in either format; the sign steps and IQ1_S delta tables are correct.
+- F16 scale conversion (`F16C`), including zero, subnormal, negative and maximum finite f16;
+  hidden value quantization (`amax / 127`, halves away from zero), hidden sums/scales per
+  16 values, and `Order::Values` for the IQ1_S/IQ2_XXS down kernels.
+- The SwiGLU clamp (gate capped above, up clamped both sides), CPU row masks and pick order,
+  that only RAM misses (not residents, shared expert, or link picks) go to the CPU, and that
+  the CPU result is copied back to the matching pick index before the weighted adds.
+
+There was no sign, index, scale, nibble, layout, pick-order or saturation bug in the IQ1_S /
+IQ2_XXS kernels. The written gather and loads forms and the AVX2/VNNI wrappers agree.
+
+### Fix
+
+The CPU SwiGLU computed `silu` with f32 `exp` and division (`x / (1 + exp_f32(-x))`), while
+the DeepSeek device path (`ares_ds4_swiglu_exact` in `kernels/ds4.cu`) and
+`deepseek41::reference::silu_f32` compute it in f64 and cast to f32. The CPU `silu` now uses
+the f64 formula, and the test reference uses the same. A host test
+(`cpu_audit_swiglu_uses_the_exact_silu_of_the_device_and_reference`) fails at `gate = 2` and
+`gate = 3` for the old f32 formula and passes with the fix.
+
+### Coverage and residual error
+
+New host tests in `crates/runtime/src/expert_store/cpu/kernels.rs`:
+
+- `cpu_audit_iq1_s_written_kernels_cover_codebook_entries_and_extreme_scales` and
+  `cpu_audit_iq2_xxs_written_kernels_cover_codebook_entries_and_extreme_scales`: every
+  codebook entry, every scale/delta/sign pattern, activation codes including +-127, zero and
+  extreme hidden tiles; gate/up and down, gather and loads, against scalar dequantized dots.
+- `cpu_audit_iq1_s_and_iq2_xxs_error_statistics`: a written job against the same-rounded
+  activation reference on one random expert of each real layer type (512 x 256, block scales
+  from 1/1024 to 1/128), after the silu fix:
+
+| Expert types | max abs | mean abs | max rel | mean rel | rel RMS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| IQ1_S / IQ1_S | 1.025e-7 | 1.054e-8 | 9.497e-6 | 5.079e-7 | 1.606e-7 |
+| IQ1_S / IQ2_XXS | 1.126e-6 | 1.739e-7 | 3.073e-5 | 7.860e-7 | 2.143e-7 |
+| IQ2_XXS / IQ2_XXS | 2.027e-5 | 2.921e-6 | 2.147e-5 | 3.172e-7 | 8.982e-8 |
+
+`max rel` and `mean rel` floor the denominator at `1e-3 * max |reference|`; the pure
+relative RMS is below `2.2e-7`. The residual comes from the order of f32 additions (CPU
+vector lanes and `hsum` versus the CUDA warp reduction), not from the block arithmetic. It is
+tiny continuously, but the hidden values are int8-quantized: a `1e-7` relative gate/up
+difference times a code up to 127 is about `1e-5` code units, so roughly 0.05 of the 2304
+hidden codes of an expert can cross a rounding boundary per pick; across 6 experts and 40
+layers that is of order ten code flips per token. That is enough to change hashes and to flip
+near-tie tokens on this knife-edge quant (the class bisect is already non-monotonic and q8
+loops `de_himmel`), which explains the `de_himmel` / `fr_ciel` trajectories without a wrong
+quant decode. Under `ARES_DS4_CPU=measured` the split also varies with host timing, so which
+experts see the CPU rounding changes between runs.
+
+### Follow-up GPU test needed
+
+On a release build with `ARES_DS4_F32_CLASSES=q_a,shared` and a seeded/fresh cache, rerun the
+10 Gate 1 prompts at 128 tokens for `ARES_DS4_CPU=0`, `ARES_DS4_CPU=cpu` and
+`ARES_DS4_CPU=measured` (the first two with a quiet host), checking coherence, hashes and
+`logprobs=5` margins. If `cpu` still loops after the f64-silu fix, it is the remaining f32
+accumulation-order difference; then either keep `ARES_DS4_CPU=0` as the quality baseline or
+implement a CPU accumulation order that matches the CUDA warp reduction bit for bit before
+using the CPU split by default. No GPU test was run here.
+
+Host run: `cargo test -p ares-runtime --lib cpu_audit -- --nocapture` (test profile,
+`ARES_CUDA_ARCHS=75`, target `/home/iris/Documentos/ares-ds4-target`): 4 passed, 0 failed.

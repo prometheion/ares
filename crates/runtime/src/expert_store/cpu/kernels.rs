@@ -1295,10 +1295,12 @@ pub(super) unsafe fn down_rows_decoded(
     }
 }
 
-/// `x / (1 + e^-x)`, as the device computes it.
+/// `x / (1 + e^-x)` in `f64`, cast to `f32`, as the device's
+/// `ares_ds4_swiglu_exact` and the model reference compute it.
 #[inline]
 fn silu(x: f32) -> f32 {
-    x / (1.0 + (-x).exp())
+    let x = f64::from(x);
+    (x / (1.0 + (-x).exp())) as f32
 }
 
 /// `silu(gate) * up` with the DeepSeek-V4.1 SwiGLU clamp: when `clamp > 0`
@@ -2155,7 +2157,9 @@ mod tests {
     use ares_core::GgmlType;
     use ares_cuda::ExpertShape;
 
+    use super::super::tables::Lanes16;
     use super::super::{CpuExpert, Features, LayerJob, MAX_ROWS, quantize_activations};
+    use super::{Hidden, Order, RowIn};
 
     use super::super::test_rig::*;
 
@@ -2495,6 +2499,428 @@ mod tests {
         }
         job.work();
         job.sums().expect("the job has run").to_vec()
+    }
+
+    /// `silu` in `f64` cast to `f32`, as `ares_ds4_swiglu_exact` and the
+    /// model reference compute it. A plain `f32` `exp` differs by one unit in
+    /// the last place at `gate = 2` and `gate = 3`.
+    #[test]
+    fn cpu_audit_swiglu_uses_the_exact_silu_of_the_device_and_reference() {
+        let exact = |g: f32, u: f32, clamp: f32| {
+            let (mut g, mut u) = (g, u);
+            if clamp > 0.0 {
+                if g > clamp {
+                    g = clamp;
+                }
+                if u > clamp {
+                    u = clamp;
+                } else if u < -clamp {
+                    u = -clamp;
+                }
+            }
+            let x = f64::from(g);
+            ((x / (1.0 + (-x).exp())) as f32) * u
+        };
+        for &(g, u, clamp) in &[
+            (0.0f32, 1.0f32, f32::INFINITY),
+            (1.0, -2.0, 0.0),
+            (2.0, 1.0, f32::INFINITY),
+            (3.0, -1.5, f32::INFINITY),
+            (-5.0, 2.0, f32::INFINITY),
+            (12.0, 3.0, 10.0),
+            (2.0, 12.0, 10.0),
+            (2.0, -12.0, 10.0),
+            (-12.0, -12.0, 10.0),
+        ] {
+            assert_eq!(
+                super::swiglu(g, u, clamp).to_bits(),
+                exact(g, u, clamp).to_bits(),
+                "g {g}, u {u}, clamp {clamp}"
+            );
+        }
+        let old = 2.0f32 / (1.0 + (-2.0f32).exp());
+        let exact_two = (2.0f64 / (1.0 + (-2.0f64).exp())) as f32;
+        assert_ne!(old.to_bits(), exact_two.to_bits(), "the test must see the f32 silu gap");
+    }
+
+    fn f16_bytes(bits: u16) -> [u8; 2] {
+        bits.to_le_bytes()
+    }
+
+    fn iq1_s_row(blocks: usize, reverse: bool) -> Vec<u8> {
+        let mut row = vec![0u8; blocks * 50];
+        let scales = [0x0000u16, 0x0001, 0x0400, 0x3C00, 0x7BFF, 0xBC00, 0xFBFF, 0x3C01];
+        for (b, block) in row.as_chunks_mut::<50>().0.iter_mut().enumerate() {
+            let shift = if reverse { 3 } else { 0 };
+            block[..2].copy_from_slice(&f16_bytes(scales[(b + shift) % scales.len()]));
+            let mut qh = [0u16; 8];
+            for group in 0..32usize {
+                let direct = b * 32 + group;
+                let entry = if reverse { 2047 - direct } else { direct };
+                let (ib, l) = (group / 4, group % 4);
+                block[2 + 4 * ib + l] = (entry & 0xff) as u8;
+                qh[ib] |= (((entry >> 8) as u16) & 7) << (3 * l);
+            }
+            for ib in 0..8usize {
+                let sub = b * 8 + ib;
+                let scale = (sub % 8) as u16;
+                let negative = (sub / 8) % 2 == 1;
+                let sign = if reverse { !negative } else { negative };
+                let bits = qh[ib] | (scale << 12) | (if sign { 1 << 15 } else { 0 });
+                block[34 + 2 * ib..36 + 2 * ib].copy_from_slice(&bits.to_le_bytes());
+            }
+        }
+        row
+    }
+
+    fn iq2_xxs_row(blocks: usize, reverse: bool) -> Vec<u8> {
+        let mut row = vec![0u8; blocks * 66];
+        let scales = [
+            0x0000u16, 0x0001, 0x0400, 0x3C00, 0x7BFF, 0xBC00, 0xFBFF, 0x3C01, 0x8001, 0x0401,
+            0x7B00, 0xC000,
+        ];
+        for (b, block) in row.as_chunks_mut::<66>().0.iter_mut().enumerate() {
+            let shift = if reverse { 5 } else { 0 };
+            block[..2].copy_from_slice(&f16_bytes(scales[(b + shift) % scales.len()]));
+            for ib in 0..8usize {
+                let scale = ((b * 8 + ib + if reverse { 3 } else { 0 }) % 16) as u32;
+                let mut aux = scale << 28;
+                for l in 0..4usize {
+                    let direct = b * 32 + ib * 4 + l;
+                    let grid = if reverse { 255 - direct } else { direct };
+                    block[2 + 8 * ib + l] = grid as u8;
+                    let sign = ((direct * 7 + l * 29 + if reverse { 13 } else { 0 }) % 128) as u32;
+                    aux |= sign << (7 * l);
+                }
+                block[6 + 8 * ib..10 + 8 * ib].copy_from_slice(&aux.to_le_bytes());
+            }
+        }
+        row
+    }
+
+    fn activation_row(n_in: usize) -> (Vec<i8>, Vec<u8>, Vec<Lanes16>) {
+        let q: Vec<i8> = (0..n_in)
+            .map(|i| {
+                let value = match (i / 32) % 5 {
+                    0 => {
+                        if i % 2 == 0 {
+                            127
+                        } else {
+                            -127
+                        }
+                    }
+                    1 => 127,
+                    2 => -127,
+                    3 => ((i * 37 + 11) % 255) as i32 - 127,
+                    _ => match i % 4 {
+                        0 => 64,
+                        1 => -64,
+                        2 => 1,
+                        _ => -1,
+                    },
+                };
+                value as i8
+            })
+            .collect();
+        let groups = n_in / 32;
+        let mut ds = vec![0u8; groups * 8];
+        for (g, codes) in q.as_chunks::<32>().0.iter().enumerate() {
+            let d = [0.001f32, 0.01, 0.1, 1.0][g % 4];
+            let sum: i32 = codes.iter().map(|c| i32::from(*c)).sum();
+            ds[8 * g..8 * g + 4].copy_from_slice(&d.to_le_bytes());
+            ds[8 * g + 4..8 * g + 8].copy_from_slice(&(d * sum as f32).to_le_bytes());
+        }
+        let mut sum8 = vec![Lanes16([0; 16]); groups];
+        super::sum_groups(&q, &mut sum8);
+        (q, ds, sum8)
+    }
+
+    fn scalar_dot(ty: GgmlType, row: &[u8], q: &[i8], ds: &[u8], n: usize) -> (f64, f64) {
+        let mut w = vec![0.0f32; n];
+        ares_quant::dequantize(ty, row, &mut w).expect("whole blocks");
+        let mut dot = 0.0f64;
+        let mut norm = 0.0f64;
+        for i in 0..n {
+            let at = 8 * (i / 32);
+            let d = f32::from_le_bytes(ds[at..at + 4].try_into().unwrap());
+            let t = f64::from(w[i]) * f64::from(q[i]) * f64::from(d);
+            dot += t;
+            norm += t.abs();
+        }
+        (dot, norm)
+    }
+
+    fn hidden_bank(n: usize, hidden: Hidden) {
+        let mut rng = Rng(0x51A7_1234);
+        let values: Vec<f32> = (0..n)
+            .map(|i| {
+                let tile = i / 32;
+                if tile % 17 == 0 && i % 32 != 0 {
+                    0.0
+                } else if i % 32 == 0 {
+                    if tile % 2 == 0 { 100.0 } else { -100.0 }
+                } else {
+                    4.0 * (rng.unit() - 0.5)
+                }
+            })
+            .collect();
+        for tile in 0..n / 32 {
+            let chunk: [f32; 32] = std::array::from_fn(|j| values[32 * tile + j]);
+            // SAFETY: the hidden arrays have room for `n` values and belong to
+            // this test.
+            unsafe { super::store_hidden(&chunk, tile, &hidden, Order::Values) };
+        }
+    }
+
+    fn scalar_down(ty: GgmlType, row: &[u8], n: usize, hq: &[i8], hscale: &[f32]) -> (f64, f64) {
+        let mut w = vec![0.0f32; n];
+        ares_quant::dequantize(ty, row, &mut w).expect("whole blocks");
+        let mut dot = 0.0f64;
+        let mut norm = 0.0f64;
+        for i in 0..n {
+            let h = f64::from(hq[i]) * f64::from(hscale[i / 16]);
+            let t = f64::from(w[i]) * h;
+            dot += t;
+            norm += t.abs();
+        }
+        (dot, norm)
+    }
+
+    #[test]
+    fn cpu_audit_iq1_s_written_kernels_cover_codebook_entries_and_extreme_scales() {
+        if !Features::detect().vector {
+            return;
+        }
+        let tables = super::super::tables::tables();
+        let blocks = 64usize;
+        let n = blocks * 256;
+        let gate = iq1_s_row(blocks, false);
+        let up = iq1_s_row(blocks, true);
+        let (q, ds, sum8) = activation_row(n);
+        let row = RowIn {
+            q: q.as_ptr(),
+            ds: ds.as_ptr(),
+            sum8: sum8.as_ptr(),
+            planes: Hidden {
+                q: std::ptr::null_mut(),
+                sum: std::ptr::null_mut(),
+                scale: std::ptr::null_mut(),
+            },
+        };
+        let (mut out, mut out_loads) = ([[0.0f32; 2]; 1], [[0.0f32; 2]; 1]);
+        // SAFETY: both rows are whole blocks of IQ1_S and the activation row is
+        // whole groups of 32 values with its sums of 8.
+        unsafe {
+            super::gate_up_row_iq1_s::<1>(
+                tables,
+                gate.as_ptr(),
+                up.as_ptr(),
+                blocks,
+                &[row],
+                &mut out,
+            );
+            super::gate_up_row_iq1_s_loads::<1>(
+                tables,
+                gate.as_ptr(),
+                up.as_ptr(),
+                blocks,
+                &[row],
+                &mut out_loads,
+            );
+        }
+        assert_eq!(out, out_loads, "IQ1_S gather and loads disagree");
+        for (matrix, label, got) in [(&gate, "gate", out[0][0]), (&up, "up", out[0][1])] {
+            let (want, norm) = scalar_dot(GgmlType::IQ1_S, matrix, &q, &ds, n);
+            let error = (f64::from(got) - want).abs();
+            assert!(
+                error <= 2e-5 * norm.max(1e-30) + 1e-8,
+                "IQ1_S {label}: got {got}, want {want}, norm {norm}, error {error:e}"
+            );
+        }
+
+        let mut hq = vec![0i8; n];
+        let mut hsum = vec![0i32; n / 16];
+        let mut hscale = vec![0.0f32; n / 16];
+        let hidden =
+            Hidden { q: hq.as_mut_ptr(), sum: hsum.as_mut_ptr(), scale: hscale.as_mut_ptr() };
+        hidden_bank(n, hidden);
+        let (want, norm) = scalar_down(GgmlType::IQ1_S, &gate, n, &hq, &hscale);
+        let (mut down, mut down_loads) = ([[0.0f32; 1]; 1], [[0.0f32; 1]; 1]);
+        // SAFETY: the row is whole IQ1_S blocks and the hidden arrays hold `n`
+        // values in value order.
+        unsafe {
+            super::down_row_iq1_s::<1, 1>(tables, [gate.as_ptr()], blocks, &[hidden], &mut down);
+            super::down_row_iq1_s_loads::<1, 1>(
+                tables,
+                [gate.as_ptr()],
+                blocks,
+                &[hidden],
+                &mut down_loads,
+            );
+        }
+        assert_eq!(down, down_loads, "IQ1_S down gather and loads disagree");
+        let error = (f64::from(down[0][0]) - want).abs();
+        assert!(
+            error <= 2e-5 * norm.max(1e-30) + 1e-8,
+            "IQ1_S down: got {}, want {want}, norm {norm}, error {error:e}",
+            down[0][0]
+        );
+    }
+
+    #[test]
+    fn cpu_audit_iq2_xxs_written_kernels_cover_codebook_entries_and_extreme_scales() {
+        if !Features::detect().vector {
+            return;
+        }
+        let tables = super::super::tables::tables();
+        let blocks = 8usize;
+        let n = blocks * 256;
+        let gate = iq2_xxs_row(blocks, false);
+        let up = iq2_xxs_row(blocks, true);
+        let (q, ds, sum8) = activation_row(n);
+        let row = RowIn {
+            q: q.as_ptr(),
+            ds: ds.as_ptr(),
+            sum8: sum8.as_ptr(),
+            planes: Hidden {
+                q: std::ptr::null_mut(),
+                sum: std::ptr::null_mut(),
+                scale: std::ptr::null_mut(),
+            },
+        };
+        let (mut out, mut out_loads) = ([[0.0f32; 2]; 1], [[0.0f32; 2]; 1]);
+        // SAFETY: both rows are whole blocks of IQ2_XXS and the activation row
+        // is whole groups of 32 values.
+        unsafe {
+            super::gate_up_row_iq2_xxs::<1>(
+                tables,
+                gate.as_ptr(),
+                up.as_ptr(),
+                blocks,
+                &[row],
+                &mut out,
+            );
+            super::gate_up_row_iq2_xxs_loads::<1>(
+                tables,
+                gate.as_ptr(),
+                up.as_ptr(),
+                blocks,
+                &[row],
+                &mut out_loads,
+            );
+        }
+        assert_eq!(out, out_loads, "IQ2_XXS gather and loads disagree");
+        for (matrix, label, got) in [(&gate, "gate", out[0][0]), (&up, "up", out[0][1])] {
+            let (want, norm) = scalar_dot(GgmlType::IQ2_XXS, matrix, &q, &ds, n);
+            let error = (f64::from(got) - want).abs();
+            assert!(
+                error <= 2e-5 * norm.max(1e-30) + 1e-8,
+                "IQ2_XXS {label}: got {got}, want {want}, norm {norm}, error {error:e}"
+            );
+        }
+
+        let mut hq = vec![0i8; n];
+        let mut hsum = vec![0i32; n / 16];
+        let mut hscale = vec![0.0f32; n / 16];
+        let hidden =
+            Hidden { q: hq.as_mut_ptr(), sum: hsum.as_mut_ptr(), scale: hscale.as_mut_ptr() };
+        hidden_bank(n, hidden);
+        let (want, norm) = scalar_down(GgmlType::IQ2_XXS, &gate, n, &hq, &hscale);
+        let (mut down, mut down_loads) = ([[0.0f32; 1]; 1], [[0.0f32; 1]; 1]);
+        // SAFETY: the row is whole IQ2_XXS blocks and the hidden arrays hold
+        // `n` values in value order.
+        unsafe {
+            super::down_row_iq2_xxs::<1, 1>(tables, [gate.as_ptr()], blocks, &[hidden], &mut down);
+            super::down_row_iq2_xxs_loads::<1, 1>(
+                tables,
+                [gate.as_ptr()],
+                blocks,
+                &[hidden],
+                &mut down_loads,
+            );
+        }
+        assert_eq!(down, down_loads, "IQ2_XXS down gather and loads disagree");
+        let error = (f64::from(down[0][0]) - want).abs();
+        assert!(
+            error <= 2e-5 * norm.max(1e-30) + 1e-8,
+            "IQ2_XXS down: got {}, want {want}, norm {norm}, error {error:e}",
+            down[0][0]
+        );
+    }
+
+    #[test]
+    fn cpu_audit_iq1_s_and_iq2_xxs_error_statistics() {
+        let features = Features::detect();
+        let (n_in, n_ff) = (512usize, 256usize);
+        for (gate_ty, down_ty) in [
+            (GgmlType::IQ1_S, GgmlType::IQ1_S),
+            (GgmlType::IQ1_S, GgmlType::IQ2_XXS),
+            (GgmlType::IQ2_XXS, GgmlType::IQ2_XXS),
+        ] {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (gate_ty as u64) << 8 ^ down_ty as u64);
+            let gate = random_matrix(&mut rng, gate_ty, n_ff * n_in);
+            let up = random_matrix(&mut rng, gate_ty, n_ff * n_in);
+            let down = random_matrix(&mut rng, down_ty, n_in * n_ff);
+            let x: Vec<f32> = (0..n_in).map(|_| rng.activation()).collect();
+            let act = quantize_activations(&x, n_in);
+            let rounded = dequantized_act(&act, n_in, 1);
+            let shape = ExpertShape {
+                n_embd: n_in as u32,
+                n_ff: n_ff as u32,
+                n_experts: 16,
+                top_k: 2,
+                gate_ty,
+                down_ty,
+            };
+            let expert = CpuExpert {
+                gate: gate.as_ptr(),
+                up: up.as_ptr(),
+                down: down.as_ptr(),
+                rows: 1,
+                weight: [1.0; MAX_ROWS],
+            };
+            let clamp = 10.0f32;
+            // SAFETY: the matrices are whole and outlive the job.
+            let job = unsafe { LayerJob::new_clamped(features, &shape, 1, &act, &[expert], clamp) }
+                .expect("a job");
+            job.work();
+            let got = job.sums().expect("the job has run");
+            let want = reference_clamped(
+                &decoded(gate_ty, &gate),
+                &decoded(gate_ty, &up),
+                &decoded(down_ty, &down),
+                &rounded,
+                n_ff,
+                true,
+                clamp,
+            );
+            let mut max_abs = 0.0f64;
+            let mut sum_abs = 0.0f64;
+            let mut max_rel = 0.0f64;
+            let mut sum_rel = 0.0f64;
+            let (mut err2, mut norm2) = (0.0f64, 0.0f64);
+            let peak = want.iter().map(|v| v.abs()).fold(0.0f64, f64::max).max(1e-30);
+            for (&g, &w) in got.iter().zip(&want) {
+                let g = f64::from(g);
+                let error = (g - w).abs();
+                max_abs = max_abs.max(error);
+                sum_abs += error;
+                let rel = error / w.abs().max(1e-3 * peak);
+                max_rel = max_rel.max(rel);
+                sum_rel += rel;
+                err2 += (g - w) * (g - w);
+                norm2 += w * w;
+            }
+            let n = got.len() as f64;
+            println!(
+                "{gate_ty}/{down_ty}: max_abs={max_abs:.3e} mean_abs={:.3e} \
+                 max_rel={max_rel:.3e} mean_rel={:.3e} rel_rms={:.3e}",
+                sum_abs / n,
+                sum_rel / n,
+                (err2 / norm2.max(1e-30)).sqrt()
+            );
+            assert!(max_abs.is_finite() && (err2 / norm2.max(1e-30)).sqrt() < 2e-3);
+        }
     }
 
     #[test]
