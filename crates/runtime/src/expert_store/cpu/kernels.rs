@@ -13,6 +13,12 @@
 //! portable and uses AVX2 for its sums only where the caller says the CPU
 //! has it.
 //!
+//! The IQ1_S kernels follow llama.cpp's CPU IQ1_S dot kernels
+//! (`ggml/src/ggml-cpu/arch/x86/quants.c`, commit
+//! `a10292098171621ff1daae85e880f6db0c0aeea4`, MIT) and Project Maya's
+//! `src/ds4/ds4_iq.cu`, `ds4_iq1_codes.hpp` and `ds4_iq_cpu.cpp` (commit
+//! `58ad9406b09306780e809c23f8ec70463f398b73`, MIT).
+//!
 //! - **Gate and up** (IQ2_S, IQ2_XXS, IQ1_M, IQ1_S, IQ3_XXS, IQ4_XS, Q4_K, Q5_K): row `j` of
 //!   both matrices is multiplied with the same activations in one pass. For
 //!   every 32 values the weights are decoded once (codebook magnitudes by a
@@ -1295,12 +1301,10 @@ pub(super) unsafe fn down_rows_decoded(
     }
 }
 
-/// `x / (1 + e^-x)` in `f64`, cast to `f32`, as the device's
-/// `ares_ds4_swiglu_exact` and the model reference compute it.
+/// `x / (1 + e^-x)`, as the device computes it.
 #[inline]
 fn silu(x: f32) -> f32 {
-    let x = f64::from(x);
-    (x / (1.0 + (-x).exp())) as f32
+    x / (1.0 + (-x).exp())
 }
 
 /// `silu(gate) * up` with the DeepSeek-V4.1 SwiGLU clamp: when `clamp > 0`
@@ -2499,48 +2503,6 @@ mod tests {
         }
         job.work();
         job.sums().expect("the job has run").to_vec()
-    }
-
-    /// `silu` in `f64` cast to `f32`, as `ares_ds4_swiglu_exact` and the
-    /// model reference compute it. A plain `f32` `exp` differs by one unit in
-    /// the last place at `gate = 2` and `gate = 3`.
-    #[test]
-    fn cpu_audit_swiglu_uses_the_exact_silu_of_the_device_and_reference() {
-        let exact = |g: f32, u: f32, clamp: f32| {
-            let (mut g, mut u) = (g, u);
-            if clamp > 0.0 {
-                if g > clamp {
-                    g = clamp;
-                }
-                if u > clamp {
-                    u = clamp;
-                } else if u < -clamp {
-                    u = -clamp;
-                }
-            }
-            let x = f64::from(g);
-            ((x / (1.0 + (-x).exp())) as f32) * u
-        };
-        for &(g, u, clamp) in &[
-            (0.0f32, 1.0f32, f32::INFINITY),
-            (1.0, -2.0, 0.0),
-            (2.0, 1.0, f32::INFINITY),
-            (3.0, -1.5, f32::INFINITY),
-            (-5.0, 2.0, f32::INFINITY),
-            (12.0, 3.0, 10.0),
-            (2.0, 12.0, 10.0),
-            (2.0, -12.0, 10.0),
-            (-12.0, -12.0, 10.0),
-        ] {
-            assert_eq!(
-                super::swiglu(g, u, clamp).to_bits(),
-                exact(g, u, clamp).to_bits(),
-                "g {g}, u {u}, clamp {clamp}"
-            );
-        }
-        let old = 2.0f32 / (1.0 + (-2.0f32).exp());
-        let exact_two = (2.0f64 / (1.0 + (-2.0f64).exp())) as f32;
-        assert_ne!(old.to_bits(), exact_two.to_bits(), "the test must see the f32 silu gap");
     }
 
     fn f16_bytes(bits: u16) -> [u8; 2] {

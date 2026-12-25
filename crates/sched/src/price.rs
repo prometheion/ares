@@ -112,20 +112,20 @@ impl Point {
         self.len += 1;
     }
 
-    /// The price of the samples as `estimate` says: the plain mean, or for
-    /// `WithoutLargest` the smallest of up to three (an old price and the
-    /// trials beside it) and from four on the mean without the largest.
+    /// The smallest of up to three measurements (an old price and the trials
+    /// beside it), and from four on their mean as `estimate` says.
     fn price(&self, estimate: Estimate) -> f64 {
         let samples = &self.samples[..self.len];
+        let (smallest, largest) = samples
+            .iter()
+            .fold((f64::INFINITY, 0.0f64), |(low, high), ms| (low.min(*ms), high.max(*ms)));
+        if self.len <= 3 {
+            return smallest;
+        }
         let sum = samples.iter().sum::<f64>();
         match estimate {
+            Estimate::WithoutLargest => (sum - largest) / (self.len - 1) as f64,
             Estimate::Mean => sum / self.len as f64,
-            Estimate::WithoutLargest => {
-                let (smallest, largest) = samples
-                    .iter()
-                    .fold((f64::INFINITY, 0.0f64), |(low, high), ms| (low.min(*ms), high.max(*ms)));
-                if self.len <= 3 { smallest } else { (sum - largest) / (self.len - 1) as f64 }
-            }
         }
     }
 }
@@ -202,7 +202,6 @@ impl Curve {
         }
         let seen = self.seen;
         self.seen += 1;
-        let estimate = self.estimate;
         let old = self.points.get(&n).filter(|point| self.is_old(point));
         let old = old.map(|point| self.price_of(n, point));
         match (self.points.get_mut(&n), old) {
@@ -212,17 +211,9 @@ impl Curve {
             // Its old price stands as one measurement beside the new one, and
             // the smaller of the two is the price: a late step cannot raise
             // it, and a machine that got faster lowers it at once.
-            (Some(point), Some(old)) if estimate == Estimate::WithoutLargest => {
+            (Some(point), Some(old)) => {
                 *point = Point { again: true, ..Point::of(old, seen) };
                 point.push(ms);
-            }
-            // A model whose steps wait for what they fetch is priced by the
-            // plain mean of its own measurements: the held price is no
-            // measurement of its own, and the real ones stay until replaced.
-            (Some(point), Some(_)) => {
-                point.push(ms);
-                point.at = seen;
-                point.again = true;
             }
             (Some(point), None) => {
                 point.push(ms);
@@ -808,36 +799,5 @@ mod tests {
         table.observe(Load { rows: 0, cells: 0 }, 5.0);
         assert_eq!(table.points().count(), 0);
         assert_eq!(table.ms(Load::chunk(0, 4)), None);
-    }
-
-    #[test]
-    fn a_plain_mean_is_the_mean_from_the_first_measurement() {
-        let mut curve = Curve::with_estimate(Estimate::Mean);
-        curve.observe(4, 30.0);
-        assert_eq!(curve.ms(4), Some(30.0));
-        // Two measurements are their mean, not the smaller one that resists a
-        // late step in the other estimate.
-        curve.observe(4, 120.0);
-        assert_eq!(curve.ms(4), Some(75.0));
-        curve.observe(4, 90.0);
-        assert_eq!(curve.ms(4), Some(80.0));
-    }
-
-    #[test]
-    fn an_old_plain_mean_keeps_its_real_measurements_and_is_tried_again() {
-        let mut curve = Curve::with_estimate(Estimate::Mean);
-        curve.observe(4, 100.0);
-        curve.observe(4, 300.0);
-        curve.age();
-        assert!(curve.is_due(4));
-        // The old held price is 200; the fresh measurement stands beside the
-        // real 100 and 300, not beside a synthetic 200, and the size is tried
-        // once more.
-        curve.observe(4, 300.0);
-        assert_eq!(curve.ms(4), Some(700.0 / 3.0));
-        assert!(curve.is_due(4));
-        curve.observe(4, 300.0);
-        assert_eq!(curve.ms(4), Some(250.0));
-        assert!(!curve.is_due(4));
     }
 }

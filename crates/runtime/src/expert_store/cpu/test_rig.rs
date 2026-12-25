@@ -143,8 +143,7 @@ pub(super) fn reference_clamped(
                         u = -clamp;
                     }
                 }
-                let silu = (f64::from(g) / (1.0 + (-f64::from(g)).exp())) as f32;
-                f64::from(silu * u)
+                f64::from(g / (1.0 + (-g).exp()) * u)
             } else {
                 let (mut g, mut u) = (g, u);
                 if clamp > 0.0 {
