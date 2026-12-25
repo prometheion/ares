@@ -119,5 +119,6 @@ cache's treatment and the sliding-window prompt tiles are described in
 on one device). The vision tower whose projector type is `muse-glimmer-1.5` is built
 (`muse_glimmer::vision`, [images.md](../architecture/images.md#muse-glimmers-projector)).
 DFlash drafter files use the existing `dflash` architecture with target taps
-`[2, 14, 26, 38, 50]`; the dense pipeline applies the model's logit scale and soft cap to the
-drafter's logits for its selector.
+`[2, 14, 26, 38, 50]`. The drafter's file names no logit scale and no soft cap, so its selector gets
+the head's logits as they are, without the model's
+([speculation.md](../architecture/speculation.md#the-dflash-drafter)).

@@ -3,9 +3,9 @@
 //! model on the test device and the 27B over both cards), the routes of the
 //! server over an engine, and the real model the suites of the routes
 //! (`real_tools`, `real_structured`, `real_messages`, `real_responses`,
-//! `real_systemone`, `real_webui`, `real_sampling`) run on when
-//! `ARES_TEST_API_MODEL` names one: Qwen3.8-Flash-Next, Qwen4-35B-A3B (the
-//! first part of the split file), or the 27B.
+//! `real_systemone`, `real_webui`) run on when `ARES_TEST_API_MODEL` names one:
+//! Qwen3.8-Flash-Next, Qwen4-35B-A3B (the first part of the split file), or
+//! the 27B.
 //!
 //! That model is loaded the way `ares --model <file>` loads it
 //! (`ares_server::load`), on the devices the server would take, under the id
@@ -64,8 +64,9 @@ pub fn small() -> Option<ModelFile> {
     small_model_file()
 }
 
-/// Whether the route suites run on the synthetic small model
-/// (`ARES_TEST_API_MODEL` is not named).
+/// Whether [`Served::any`] serves the synthetic small model
+/// (`ARES_TEST_API_MODEL` is not named). A suite that also builds a model of
+/// its own asks what it serves instead ([`Served::synthetic`]).
 pub fn synthetic() -> bool {
     api_path().is_none()
 }
@@ -176,7 +177,7 @@ pub struct Served {
     /// The model loaded as the server loads it, which this keeps loaded.
     _loaded: Option<ApiModel>,
     /// The synthetic file of `small()`, kept until the server stops.
-    _file: Option<ModelFile>,
+    file: Option<ModelFile>,
 }
 
 impl Served {
@@ -194,30 +195,35 @@ impl Served {
                 path,
                 repeatable: false,
                 _loaded: Some(model),
-                _file: None,
+                file: None,
             });
         }
         let file = small()?;
         let (runtime, _) = small_model(&file, thinking);
         let path = file.path().to_owned();
         let mut served = Self::over(runtime, path).await;
-        served._file = Some(file);
+        served.file = Some(file);
         Some(served)
     }
 
     /// The server over `runtime`, which was built here from `path`.
     pub async fn over(runtime: Arc<Runtime>, path: PathBuf) -> Self {
-        let engine: Arc<dyn Engine> = runtime.clone();
+        let served = Self::over_engine(runtime.clone(), path).await;
+        Self { runtime: Some(runtime), ..served }
+    }
+
+    /// The server over any `engine`, which serves the model file `path`.
+    pub async fn over_engine(engine: Arc<dyn Engine>, path: PathBuf) -> Self {
         let app = router(engine.clone()).await;
-        Self {
-            app,
-            engine,
-            runtime: Some(runtime),
-            path,
-            repeatable: true,
-            _loaded: None,
-            _file: None,
-        }
+        Self { app, engine, runtime: None, path, repeatable: true, _loaded: None, file: None }
+    }
+
+    /// Whether this serves the synthetic small model. What a request carries
+    /// for that model alone (a bias on the number a token has in its
+    /// vocabulary) depends on this and not on the environment: a test that
+    /// builds the 27B itself runs beside tests on the synthetic model.
+    pub fn synthetic(&self) -> bool {
+        self.file.is_some()
     }
 
     /// A request with a JSON body: its status and its body.
