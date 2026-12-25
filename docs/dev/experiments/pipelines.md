@@ -165,3 +165,24 @@ of its reads' speed. Why its prompts are slower is not profiled: the partials cr
 device computes every stream mixer and the indexers of its attention layers; and the RTX 3060
 takes 42 % of each matrix by the copy rate, a larger share than its share of the two cards'
 compute.
+
+## 2026-12-25: the pipeline that reads the description (steps 1 to 3 of the general pipelines)
+
+The branch `pipelines/one-description` (421f6813: one table of architectures, the dense pipeline
+without a type parameter and without hooks) against dev/0.2 at fa4cdd51. Release servers on the
+RTX 4070 and the RTX 3060, `--split tensor`, `--kv q8`, `--drafters none`, one sequence, runs
+shared with builds of others (loads 6 to 16), in turn: base, branch, branch, base. Decode is the
+range over three greedy replies of 300 tokens (English, German, code), prompts the range over four
+of about 7 600 tokens.
+
+| Model | Build | Decode, tokens/s (two runs) | Prompts, tokens/s (two runs) |
+| --- | --- | --- | --- |
+| Qwen3.8-27B `UD-Q4_K_S` | base | 41.2 to 41.3, 41.6 to 41.7 | 1320 to 1329, 1339 to 1343 |
+| | branch | 41.5 to 41.6, 41.4 to 41.8 | 1311 to 1334, 1340 to 1345 |
+| Muse Glimmer 1.5 30B `UD-Q4_K_XL` | base | 40.2 to 40.4, 40.7 | 1185 to 1190, 1185 to 1190 |
+| | branch | 39.7 to 40.6, 40.7 | 1187 to 1190, 1193 to 1196 |
+
+No difference; the VRAM of both cards is the same to 4 MiB. Each build answers one of two texts to
+some prompts, by which weight layouts a load measured as faster. With the layouts fixed
+(`qwen35_run --layouts device` and `file --fingerprint`), all 285 picks of each model and the bits
+of their logits are the same in both builds.
