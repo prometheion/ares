@@ -106,7 +106,7 @@ use ares_core::timing::Least;
 use ares_cuda::MAX_BATCH;
 use ares_gpu::{
     ActivationForm, Cuda, DevicePtr, Gpu, LayoutSummary, OutputGate, Precision, PrefillChoice,
-    PrefillPath, WeightLayout,
+    PrefillPath, WeightLayout, WeightPtr,
 };
 use ares_gpu::{
     Device as _, DeviceBuffer as _, Event as _, Kernels as _, LayerKernels as _, Stream as _,
@@ -1165,7 +1165,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
                 }
                 kernels.prepare_activations(stream, ActivationForm::F16, x, act_h, n_in, n)?;
             }
-            let file = |stream: &B::Stream, w: DevicePtr| -> Result<(), ModelError> {
+            let file = |stream: &B::Stream, w: WeightPtr| -> Result<(), ModelError> {
                 // SAFETY: as above; the activations were prepared for the path.
                 unsafe {
                     match path {
@@ -1187,7 +1187,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
                 }
                 Ok(())
             };
-            let rearranged = |stream: &B::Stream, w: DevicePtr| -> Result<(), ModelError> {
+            let rearranged = |stream: &B::Stream, w: WeightPtr| -> Result<(), ModelError> {
                 // SAFETY: as above.
                 unsafe {
                     kernels.product(
@@ -1215,7 +1215,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             let best_file = if file_runs {
                 ares_core::timing::fastest(1, warm, ROUNDS, |_| {
                     probe.run(burst, |probe| {
-                        let w = probe.place(w_bytes);
+                        let w = probe.place(w_bytes).into();
                         file(&probe.stream, w)
                     })
                 })?[0]
@@ -1225,7 +1225,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
             let best_device = if eligible {
                 ares_core::timing::fastest(1, warm, ROUNDS, |_| {
                     probe.run(burst, |probe| {
-                        let w = probe.place(w_bytes);
+                        let w = probe.place(w_bytes).into();
                         rearranged(&probe.stream, w)
                     })
                 })?[0]
