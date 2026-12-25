@@ -263,6 +263,14 @@ impl Model for Templated {
         self.inner.prompt_ahead(slot, position, tokens)
     }
 
+    fn prompt_waits(&self, slot: u32, position: u64, before: &[u32], tokens: &[u32]) {
+        self.inner.prompt_waits(slot, position, before, tokens)
+    }
+
+    fn prompt_left(&self, slot: u32) {
+        self.inner.prompt_left(slot)
+    }
+
     fn draft_ahead(&self, nodes: &[(u32, u32, f32)]) {
         self.inner.draft_ahead(nodes);
     }

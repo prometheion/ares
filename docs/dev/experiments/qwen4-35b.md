@@ -2826,3 +2826,165 @@ all prompts, the change 15.2, 16.6, 22.0, 13.7; first token, median, 0.77 to 0.9
 0.87 and 1.52 with the change; replies 132 to 194 tokens/s on main, 135 to 154. The runs differ by more than
 the builds.
 
+
+## Four agents against Strata, and a pass that waits for nothing it could have known (2026-12-24/25, #558)
+
+The question: do several agents finish as many turns a minute on Ares as on Strata, on the same machine.
+Swift's IQ3_XXS, the RTX 4070 alone, a budget of 12 GiB for both engines, `tools/agent-load.py` with
+replies of fixed lengths, K and V in q8. Ares drafts with the MTP block. Strata 0.2.38 runs in its default
+mode, with a logit bias against the end tokens so that its replies are as long: with its MTP block it drafts for one
+request alone, not with several at once. Its option for that, `--batch-mtp`, was not in these runs; in noisy shared ones
+of 2026-12-22 it was slower than the default once and faster once. Every run is alone on the machine
+(`gpu.sh exclusive`, load 4 to 8) unless it says shared.
+
+### Where the time went on main
+
+A run of 89 s on 440b3bf1: 58 s in prompt passes, 30 s in rounds with their drafts, under 2 s between
+steps. Strata's 70 s: 40 s in prompts, 6 s in copies between slots, 20 s in replies. Decode of two to
+four sequences is level (172 to 234 tokens/s on Ares), so the gap is in the prompts. Two waits stood out:
+
+1. **A wrong price of an upload.** The cost model took an upload's time from the enqueue to the moment a
+   thread saw it done, of the decode steps' uploads alone. Beside passes that said 1.4 to 4.9 ms, once
+   39, for copies of 50 to 90 us, so passes of up to 2048 rows (an agent's turn) left misses to the CPU
+   and waited for it: 1905 rows took 1.43 to 1.58 s where 2214 rows, which have no CPU part, took 1.2.
+   With one agent 1962 rows took 3.7 s, 2.7 of them waiting for the CPU.
+2. **The n-gram table's rows** (16 a token, from the drive) were asked for when the pass began: 90 to
+   270 ms a pass with the card idle at the second layer, 8.7 s a run.
+
+What did not carry: experts a pass pushes out of VRAM (rounds find 95.3 to 95.9 % of their picks there
+right after a pass and as many before it; the first round after one costs 5 to 7 ms more, 0.25 s a run,
+#424), the replayed rows (about 400 a run), and passes read whole while the replies stand (29.3 turns a
+minute against 29.1 and 30.0).
+
+### What changed, and what it gave
+
+An upload is timed by the device's clock and priced by the byte, transit's uploads included. The rows of
+a prompt's first pass are read from the moment its request takes a slot. And a prompt lets at most about
+its own length of later prompts go ahead of it (before: the shortest first, and one that had waited
+eight prompt steps before it).
+
+The first build of that order, the one in this table, counted what went ahead anew after each step of a
+prompt, so one of many passes could wait for many times its length; and a short request beside a paused pass
+waited when another long prompt did. Both are mended ("The order mended" below).
+
+| Turns a minute | Main bb8cb149 | The branch | Strata |
+| --- | --- | --- | --- |
+| Four agents, ten turns: main, branch, branch, main, Strata | 28.43, 28.59 | 26.39, 31.73 | 34.56 |
+| Again: branch, main, main, branch, branch | 23.49, 26.91 | 33.00, 32.57, 32.40 | |
+| Four agents, median | 27.7 | 32.4 (+17 %) | 34.5 (four runs, three of the night before) |
+| One agent, ten turns | 14.92 | 19.09 (+28 %) | 22.69 (the night before) |
+| Eight agents, five turns | 28.14 | 32.29 (+15 %) | out of VRAM for slots 5 to 7 |
+| Peak RAM of the server, four agents | 12.2 GiB | 12.2 GiB | 16.2 GiB |
+| Turns a minute for each GiB of it | 2.3 | 2.7 | 2.1 |
+
+- **Ares is still about 6 % behind Strata** at four agents, and at 84 % of it with one.
+- **One run on each side was slow** (26.39 and 23.49; main's read its first prompt in 20 s). Six more runs of
+  the branch with step lines, shared, beside builds (load 13 to 17), spread from 19.4 to 29.5. Without the
+  waits for the drive their passes took the same time in all six; those waits were 6 to 25 s for table
+  rows and 2 to 7 s for experts. The table lies on the drive the machine builds on. The slow exclusive runs had
+  no step lines, so that it was the drive there too is a guess.
+- **First tokens.** Four agents, median: 2.3 to 3.1 s on main, 1.7 to 2.0 on the branch (3.0 in the slow
+  run). Eight agents: the longest fell from 50.6 to 11.7 s, and the median rose from 2.9 to 4.1 s, since
+  short prompts now wait for longer ones that came before them. The price and the rows without the new
+  order gave 31.3 turns with 47.2 s for the longest, all three 32.7 with 8.4 s (shared, one run each).
+- **Replies.** One agent 125 tokens/s on main, 150 on the branch. Beside a waiting prompt a reply keeps 15
+  to 18 tokens/s on both.
+- **A slow link** (RTX 3060 alone, PCIe 3.0 x4, four agents, five turns, shared, one run each): 10.0 turns a
+  minute on main, 12.9 on the branch.
+- **Vulkan** (RTX 4070, shared). Four agents, five turns, main / branch: 20.3 / 19.7 at a load of 5 to 9;
+  12.2 / 11.0 and 11.6, and 13.5 / 18.4, at a load of 15 to 26 with other work on the CPU: no gain shown and
+  no loss. One agent, eight turns, main, branch, branch, main at a load of 16 to 25: 8.3, 9.8, 9.9, 10.5
+  turns, replies of 46, 55, 69, 54 tokens/s at the median turn.
+- **A dense model:** level with main, measured with the order as it is now ("Half of a step for the turn" below).
+- **Another mixture** (Flash-Next IQ2_XS, RTX 4070, `--ram 10G`, most experts on the drive, no drafter, one agent,
+  four turns, shared, one run each): 1.8 turns a minute on both.
+- **Answers.** Ten greedy answers of 40 to 160 tokens part from main's as early as main's part from its own
+  in a second run: which experts the CPU computes depends on when they arrive, and a near tie turns.
+
+### The order mended
+
+A prompt's turn is now one number from the moment it takes a slot, the prompt rows read until then and its
+own, and beside a paused pass a prompt that one piece reads whole goes first until as many rows were read
+there as the pass has (in time since the change below). With the synthetic engine, one prompt of 2000 rows in steps of up to 256 beside three
+clients that always have one of 40 ready: 13 767 rows of theirs were read between its first step and its last with
+the first build, 4368 on main, at most 2120 now (`tests/cache/prefix.rs`,
+`what_goes_ahead_of_a_prompt_of_many_steps_is_bounded_by_its_length`).
+
+The same setup, exclusive, load 4 to 9, main 57611324 and the branch with it merged (`--generation-floor` 15 on
+both, 20 in the table above), in the order main, branch, branch, main:
+
+| | Main | The branch |
+| --- | --- | --- |
+| Four agents, ten turns: turns a minute | 26.45, 27.84 | 32.67, 32.57 (+20 %) |
+| first token, median s | 2.55, 2.38 | 1.89, 1.88 |
+| first token, longest s | 9.0, 6.9 | 4.3, 4.3 |
+| a reply while a prompt waits, tokens/s | 13.9, 13.2 | 11.8, 11.7 |
+| Eight agents, five turns: turns a minute | 27.19, 30.38 | 33.03, 32.90 (+15 %) |
+| first token, median s | 3.34, 3.17 | 2.82, 3.30 |
+| first token, longest s | 32.5, 13.0 | 7.7, 8.6 |
+| a reply while a prompt waits, tokens/s | 14.6, 14.0 | 13.7, 13.3 |
+
+The median first token of eight agents is level with main's again. Strata did not run beside these.
+A reply beside a waiting prompt is about 13 % slower at four agents, one of eight 6 %.
+
+### Half of a step for the turn
+
+With that order a prompt had one turn from the moment it took its slot, and once a long one's turn had come it was
+read to its end before any that came later. A mixture's pass pauses for short prompts. A dense model never pauses:
+in the synthetic engine a short prompt waited for 32 steps behind a long one, not 1. Now half of a step's prompt
+rows go to the prompt whose turn it is and the rest to the fewest rows left (`ares_sched::plan`), and passes, which
+hold one prompt, take turns by the same rule (`next_alone`).
+
+Qwen3.8-27B Q4_K_S on the RTX 4070 and the RTX 3060, `--split tensor`, `q5`, its MTP block, exclusive, load 2 to 5,
+in the order main (57611324), branch, branch, main. Four agents are `tools/agent-load.py` with five turns. The two
+others run beside one long reply, each short question (30 tokens) 3 s after the last one's answer. In the first a cold
+prompt of 29 589 tokens is read. In the second one of 11 448 tokens waits behind five of 4500 to 4700 that came just
+after it, so that its turn has come when it is read. "Before" is the lane before this change (one run, shared, load 2):
+
+| Qwen3.8-27B | Main | Before | The branch |
+| --- | --- | --- | --- |
+| Four agents, turns a minute | 16.12, 16.04 | | 16.16, 16.04 |
+| first token, median s | 4.11, 3.68 | | 4.02, 4.15 |
+| first token, longest s | 12.5, 14.0 | | 12.8, 13.5 |
+| a reply while a prompt waits, tokens/s | 14.2, 14.8 | | 13.3, 14.4 |
+| Beside 30K: a short question's first token, s | 0.5 to 1.7 | 1.0 to 1.8 | 0.4 to 1.6 |
+| the long prompt's first token, s | 35.9, 35.2 | 36.2 | 34.9, 35.9 |
+| Beside 11K whose turn has come: a short question's, s | 0.9 to 1.3 | 22.8 | 0.8 to 1.3 |
+| the long prompt's first token, s | 36.8, 36.5 | 36.8 | 36.1, 36.8 |
+
+The first case does not show the fault: a short prompt that comes while a long one is read before its turn has the
+earlier turn. The second does. Main has no fault there; its order, the shortest first, let a long prompt wait instead.
+
+Passes, on the 35B in the setup above but shared, load 3 to 12: a prompt of 40 600 tokens (three passes) waits behind
+four of 11 450 beside a long reply, with short questions as above and one agent's turn of 4000 tokens after another.
+The turns are those that came while the long prompt was read or right before. Three runs before this change, two of the branch:
+
+| Qwen4-35B, IQ3_XXS | Before | The branch |
+| --- | --- | --- |
+| A turn's first token, s | 14.6 to 23.9 (three turns) | 6.6 to 8.5 (five turns) |
+| a short question's first token, median s | 0.22 to 0.27 | 0.26, 0.27 |
+| the long prompt's first token, s | 53.9 to 55.3 | 62.4, 59.1 |
+
+A fourth run before this change, at a load of up to 13, is not in the table, as the final build has none at such a load:
+a turn waited 36.0 s and the long prompt 83.7 s.
+
+The long prompt ends later as three or two turns were read before it, not one. Two steps on the way there were wrong,
+and only this run showed them. A piece of a pass for each step of short prompts put 650 ms into a question that is read
+in two steps (replayed rows are a step of their own): 1.0 s. Short prompts now have the time the pass has run.
+And a pass that only replays rows counted as the prompt's pass, so a turn waited for the long prompt all the same.
+
+Agents, whose turns are one pass each, are level in alternating runs. Shared, load 5 to 8, before and the branch: eight agents 33.7, 33.5
+against 32.8, 33.5 turns a minute (first token, median 2.8, 2.8 against 3.0, 2.6 s, longest 6.6, 5.9 against 6.3, 6.8), four
+agents 27.8, 32.3 against 32.1, 32.0 (median 2.6, 1.9 against 2.1, 2.0 s). An earlier shared job (branch, before, branch)
+gave eight agents 27.2 and 31.6 with the branch against 32.8 before; the 27.2 was the first run after a release build.
+
+One agent on the RTX 3060 alone (x4 link, eight turns, shared, load 6 to 15; main, branch, branch, main): 7.73, 9.39,
+9.55, 8.54 turns a minute, replies of 59.3, 63.4, 75.4, 69.0 tokens/s. The lower price of an upload does not slow
+the replies on a slow link.
+
+### What is left
+
+A pass of 2000 rows now keeps the card about 89 % busy and still takes about 0.45 ms a row, 45 % of it in dense
+products in f16 where Strata multiplies int8. Played through the recorded step prices
+(a simulation that gave 27.0 for main's 26.8 and 34.8 for Strata's 34.4), several waiting prompts in one pass would give
+about 34 turns a minute at four and at eight agents, and prompt kernels a quarter faster about 40 (#540, #541, #545).

@@ -451,6 +451,18 @@ pub struct SyntheticModel {
     /// The expert counts the model claims, for a model that plays one that streams its experts
     /// ([`SyntheticModel::counting_experts`]).
     experts: Option<Mutex<ares_api::ExpertCounts>>,
+    /// What the runtime said of prompts that wait ([`SyntheticModel::waits`]).
+    waits: Mutex<Vec<SyntheticWait>>,
+}
+
+/// What the runtime told a [`SyntheticModel`] of the prompt in a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyntheticWait {
+    /// It waits for a pass that reads `rows` rows from cell `position`
+    /// ([`Model::prompt_waits`]).
+    Waits { slot: u32, position: u64, rows: u32 },
+    /// Its request left the slot ([`Model::prompt_left`]).
+    Left { slot: u32 },
 }
 
 impl SyntheticModel {
@@ -465,7 +477,13 @@ impl SyntheticModel {
             measured: Default::default(),
             lora: None,
             experts: None,
+            waits: Mutex::default(),
         })
+    }
+
+    /// What the runtime said of the prompts that waited, in its order.
+    pub fn waits(&self) -> Vec<SyntheticWait> {
+        self.waits.lock().unwrap().clone()
     }
 
     /// How often the runtime looked for a page beyond VRAM for a page in VRAM to go to.
@@ -761,6 +779,16 @@ impl Model for SyntheticModel {
 
     fn pauses_wide_steps(&self) -> bool {
         self.config.pauses_wide_steps
+    }
+
+    fn prompt_waits(&self, slot: u32, position: u64, before: &[u32], tokens: &[u32]) {
+        assert_eq!(before.len() as u64, position, "the tokens of every cell before");
+        let rows = tokens.len() as u32;
+        self.waits.lock().unwrap().push(SyntheticWait::Waits { slot, position, rows });
+    }
+
+    fn prompt_left(&self, slot: u32) {
+        self.waits.lock().unwrap().push(SyntheticWait::Left { slot });
     }
 
     fn passes_read_the_drive(&self) -> bool {

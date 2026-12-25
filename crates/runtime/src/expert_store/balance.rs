@@ -113,7 +113,7 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// costs more, in seconds, once the device's uploads were timed.
     fn pick_prices(&self, layer: usize) -> Option<(f64, f64)> {
         let device = self.layers[layer].device;
-        let upload = self.cost_model()?.upload_time(device)?;
+        let upload = self.cost_model()?.upload_time(device, self.layers[layer].expert_bytes())?;
         Some((upload, self.read_ms.or(READ_MS_GUESS) / 1e3))
     }
 

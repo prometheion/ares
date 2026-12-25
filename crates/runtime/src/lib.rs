@@ -115,7 +115,7 @@ pub use record::{
 };
 pub use sampling::TokenFilter;
 pub use sync::{WakeCounts, Woke};
-pub use synthetic::{SyntheticConfig, SyntheticModel};
+pub use synthetic::{SyntheticConfig, SyntheticModel, SyntheticWait};
 pub use text::{printable, unprintable};
 pub use timing::{
     Calibration, Counters, DEFAULT_WINDOW, DRAFT_POSITIONS, DRAFT_SOURCES, DevicePhase,

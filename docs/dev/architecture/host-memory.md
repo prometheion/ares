@@ -424,9 +424,10 @@ cannot pin for direct I/O (Vulkan's page-locked memory on amdgpu; see
 **The n-gram table's reads** (the 35B, `mixture/ngram.rs`, ares-io `RowReader`). Ordinary
 memory, counted among the required buffers (`ngram::most_bytes`): the cache of rows (16 MiB),
 the rows of the widest step's gathers (the step's own with the rest of one, and two read ahead,
-each 16 rows of 136 bytes a token), and the buffers of the reads. A gather keeps at most
+each 16 rows of 136 bytes a token), those of the prompts that wait for their turn (at most 16 384
+tokens together, 50 MiB), and the buffers of the reads. A gather keeps at most
 `READ_WINDOW` (16 MiB) of reads at the reader and submits the rest as they come back; a gather
-given up (a read ahead nobody asked for) submits nothing more. About 330 MiB for a pass of 32 768
+given up (a read ahead nobody asked for) submits nothing more. About 380 MiB for a pass of 32 768
 rows. Before #343 every read of a gather went to the reader at once, each with a buffer of 4 KiB
 for a row of 136 bytes, and the pool kept them: 2 GiB a pass of 32 768 rows, up to three gathers
 at once with the reads ahead (#335), none of it in the books.
