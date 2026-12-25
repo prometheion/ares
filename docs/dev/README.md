@@ -102,6 +102,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`basalt.md`](studies/basalt.md) | 2026-12-07 | What Ares can take from Basalt's Blackwell kernels, with ranked levers |
 | [`hyperflare-maya-mflashkv.md`](studies/hyperflare-maya-mflashkv.md) | 2026-12-15 | What Ares can take from Hyperflare, Project Maya and MFlashKV: 34 levers ranked, each checked against Ares and the licences |
 | [`radiance.md`](studies/radiance.md) | 2026-12-24 | Why Radiance reads prompts of Qwen4-35B-A3B at 12 000 tokens a second on an RX 9070 XT, where Ares's prompt time goes beside it, and what Ares can take, ranked |
+| [`tensorrt-llm.md`](studies/tensorrt-llm.md) | 2026-12-25 | What Ares can take from TensorRT-LLM's open kernels for the 27B, Qwen4 and DeepSeek-V4.1 on cards with 12 to 16 GB, ranked, and the references it has for #320 |
 | [`llama-cpp-vulkan.md`](studies/llama-cpp-vulkan.md) | 2026-12-19 | What Ares can take from llama.cpp's Vulkan backend: driver workarounds, vendor paths, memory and host imports, submissions, subgroups and cooperative matrices, the per-driver issues filed |
 | [`llama-webui-routes.md`](studies/llama-webui-routes.md) | 2026-11-29 | The routes llama.cpp's web UI calls, and what Ares does with each |
 | [`strata-notes.md`](studies/strata-notes.md) | 2026-11-09 | Notes from reading Strata, the reference engine for Flash-Next |
