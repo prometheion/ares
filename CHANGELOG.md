@@ -42,6 +42,8 @@ the release's notes.
 - Prompts beside replies in larger steps, sized by a price of their own, and draft trees priced by the cells they read (#499)
 - Cold prompts of a mixture on CUDA 3.5 % slower, the price of the repeatable expert sums under Bug fixes (#494)
 - The DFlash drafter's pass takes a fifth to a half less time on CUDA, 3 to 30 % less on Vulkan (#506)
+- Faster DeepSeek-V4.1 DSpark draft pass and batched verify with fused GPU Markov/confidence heads, fast Q6_K exact kernel, multi-row prefetch and router/shared overlap (#320)
+- Zero-regret prefill expert pruning, router-cosine similarity tables and prefill attention/transit pipelining for DeepSeek-V4.1 (#320)
 
 ### Bug fixes
 
@@ -64,6 +66,8 @@ the release's notes.
 - The RAM tier of experts gives slots to the prompt cache only as the cache fills; it gave nearly all of them for a few pages, and an agent's turns could run at half speed (#508)
 - The prompt cache on a slow drive drops entries instead of making running requests wait (#512)
 - A log file on a busy drive no longer stops the requests that run (#512)
+- DeepSeek-V4.1 batched verify synchronizes before releasing multi-chunk VRAM expert evictions, restoring deterministic output (#320)
+- DFlash2 drafter files containing `fc.weight` are no longer misclassified as DSpark during loading and requantization (#320)
 
 ### Other
 
