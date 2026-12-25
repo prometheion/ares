@@ -2903,6 +2903,31 @@ waited when another long prompt did. Both are mended ("The order mended" below).
 - **Answers.** Ten greedy answers of 40 to 160 tokens part from main's as early as main's part from its own
   in a second run: which experts the CPU computes depends on when they arrive, and a near tie turns.
 
+### The order mended
+
+A prompt's turn is now one number from the moment it takes a slot, the prompt rows read until then and its
+own, and beside a paused pass a prompt that one piece reads whole goes first until as many rows were read
+there as the pass has. With the synthetic engine, one prompt of 2000 rows in steps of up to 256 beside three
+clients that always have one of 40 ready: 13 767 rows of theirs were read between its first step and its last with
+the first build, 4368 on main, at most 2120 now (`tests/cache/prefix.rs`,
+`what_goes_ahead_of_a_prompt_of_many_steps_is_bounded_by_its_length`).
+
+The same setup, exclusive, load 4 to 9, main 57611324 and the branch with it merged (`--generation-floor` 15 on
+both, 20 in the table above), in the order main, branch, branch, main:
+
+| | Main | The branch |
+| --- | --- | --- |
+| Four agents, ten turns: turns a minute | 26.45, 27.84 | 32.67, 32.57 (+20 %) |
+| first token, median s | 2.55, 2.38 | 1.89, 1.88 |
+| first token, longest s | 9.0, 6.9 | 4.3, 4.3 |
+| a reply while a prompt waits, tokens/s | 13.9, 13.2 | 11.8, 11.7 |
+| Eight agents, five turns: turns a minute | 27.19, 30.38 | 33.03, 32.90 (+15 %) |
+| first token, median s | 3.34, 3.17 | 2.82, 3.30 |
+| first token, longest s | 32.5, 13.0 | 7.7, 8.6 |
+| a reply while a prompt waits, tokens/s | 14.6, 14.0 | 13.7, 13.3 |
+
+The median first token of eight agents is level with main's again. Strata did not run beside these.
+
 ### What is left
 
 A pass of 2000 rows now keeps the card about 89 % busy and still takes about 0.45 ms a row, 45 % of it in dense
