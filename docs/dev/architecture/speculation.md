@@ -198,10 +198,10 @@ trial price cannot pay at any price. Trying costs at most two steps per size in 
 still verify drafts. The prompt's share of the time (`Share`) reads the plain prices, so a trial
 price never shortens a prompt's turn.
 
-The size of a prompt's step follows the same rule (`Conductor::piece_rows`): it is halved while its
-price is above `RuntimeConfig::piece_ms`, and once the price of the size above the one that fits is
+The size of a prompt's step follows the same rule (`Conductor::piece_rows`): it is cut, to the next
+whole number of the model's tiles or to half (`Model::piece_multiple`), while its price is above `RuntimeConfig::piece_ms`, and once the price of the size above the one that fits is
 old (256 steps for prompts without it), that size is taken where it fits at the trial price. Only
-the next size, so that a trial takes about twice the time of a step that fits and not many times
+the next size, so that a trial takes at most about twice the time of a step that fits and not many times
 (`a_size_of_a_prompts_steps_that_was_given_up_is_tried_again_and_taken_back`).
 
 **The measurement at load stays.** It gives every size a price before the first request, all taken

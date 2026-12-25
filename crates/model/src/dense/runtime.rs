@@ -39,6 +39,11 @@ use crate::pipeline::model::{self, text_half};
 use crate::pipeline::{self, step::Settle};
 use crate::vision::{Projector, TowerAt};
 
+/// The rows a piece of prompt beside other requests is a whole number of on one device: the
+/// activation rows a block of the prompt kernels takes, and the cells of a tile of K and V.
+/// From 256 rows on a step of any whole number of them costs about the same a row.
+const PIECE_MULTIPLE: u32 = 128;
+
 /// How to spread the model over the devices.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Spread {
@@ -477,6 +482,14 @@ impl Model for Dense {
         match (self.placement.split, self.options.pipeline_rows) {
             (Split::Single, _) | (_, 0) => self.options.max_rows,
             (_, rows) => (2 * rows).min(self.options.max_rows),
+        }
+    }
+
+    fn piece_multiple(&self) -> u32 {
+        // A split works on whole groups.
+        match (self.placement.split, self.options.pipeline_rows) {
+            (Split::Single, _) | (_, 0) => PIECE_MULTIPLE,
+            (_, rows) => rows,
         }
     }
 

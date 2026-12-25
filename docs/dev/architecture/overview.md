@@ -266,13 +266,21 @@ drafts that pay) or a **piece** of a prompt.
 - **The size of a piece.** A prompt read alone (nobody generates, no other prompt started)
   takes the widest step, `--batch-size` rows, which a mixture may run on VRAM its expert slots
   lend ([Flash-Next's prompts](flash-next-prompts.md)). Once another request waits, pieces stay
-  in the model's own memory (`Model::own_rows`, `--ubatch-size`), halved until the measured
+  in the model's own memory (`Model::own_rows`, `--ubatch-size`), cut until the measured
   price of a piece is at most `RuntimeConfig::piece_ms` (`PIECE_MS`, 650 ms), from a table of
-  the prompts' own steps; a size given up is tried again when its price is old
+  the prompts' own steps: to the next whole number of tiles for a model that names them
+  (`Model::piece_multiple`: 128 rows for a dense model on one device, a group of a split), else to
+  half; a size given up is tried again when its price is old
   ([The price of a step](speculation.md#the-price-of-a-step-is-a-table)). Beside rounds a piece is
   `Model::prompt_rows`, where the model's prompt kernels reach their rate (`qwen35` under a
   split: two groups of `pipeline_rows`, 256 each, since one group runs without the overlap of a
   second).
+- **The widest step of a dense model** has 512 rows, or 1024 on one device where the load measures
+  that its products are at least 5 % faster a row there
+  (`dense/steps.rs`, `wide_steps`: files whose weights have [gang kernels](kernels.md#gang-kernels))
+  and the VRAM is there. The wider step comes last in the plan: a named context, the sequences and
+  the drafter keep what they have. A context nobody named, which is all that fits, gives way by a
+  smaller part of itself than prompts gain. `--ubatch-size` names the rows instead.
 - **The floor** (`--generation-floor`, 20 tokens/s by default) is the one setting. While
   prompts wait, every generating sequence keeps that rate and prompts get the rest of the time.
   Generation gets at most half the time, and half whatever the floor while a request waits in

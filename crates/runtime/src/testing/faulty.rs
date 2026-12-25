@@ -220,6 +220,10 @@ impl<M: Model> Model for Faulty<M> {
         self.inner.make_room_for_places(short)
     }
 
+    fn piece_multiple(&self) -> u32 {
+        self.inner.piece_multiple()
+    }
+
     fn own_rows(&self) -> u32 {
         self.inner.own_rows()
     }
