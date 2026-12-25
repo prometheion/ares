@@ -555,6 +555,8 @@ per 32 values, as the device does:
 
 - The written kernels need x86-64-v3 (AVX2, FMA, F16C, BMI2). Without it every type takes the
   decoded path in portable code (`Features::vector`).
+- SwiGLU computes `silu` in f64 and casts it to f32 before multiplying by `up`, as the
+  DeepSeek-V4.1 device path and reference do; the clamp is applied before it.
 - On one core the kernels are bound by decoding, not bytes. A down task takes four rows of the
   matrix at a time for a pair alone in its call (the chain of 20 block sums bounded it). IQ3_XXS's
   signs from the parity of their index were slower on an efficiency core and are not used.
