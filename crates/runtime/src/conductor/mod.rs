@@ -336,6 +336,10 @@ struct Active {
     /// The prompt and the output. An image's cells have the model's pad
     /// token.
     tokens: Vec<u32>,
+    /// Whether the live state is exact at the end of the cells: false when
+    /// the model skipped layers on rows whose state is saved (see
+    /// [`Model::state_exact_at_segment_end`]).
+    state_exact: bool,
     /// The names of the cells of `tokens` for the prefix cache: a text cell's
     /// is its token, an image cell's its own ([`cell_name`]).
     names: Vec<u64>,
@@ -998,9 +1002,7 @@ impl Conductor {
         let drafters = model.drafters();
         // A step that waits for what it fetches is dear because of what it
         // fetched, not because the machine was busy.
-        let chains_by_bars: Vec<bool> =
-            drafters.iter().map(|drafter| drafter.kind.ends_chains_by_bars()).collect();
-        let drafting = Drafting::with_bars(&chains_by_bars, config.window_rows);
+        let drafting = Drafting::new(drafters.len(), config.window_rows);
         let estimate =
             if model.steps_wait_for_fetches() { Estimate::Mean } else { Estimate::WithoutLargest };
         let admission = AdmissionConfig {

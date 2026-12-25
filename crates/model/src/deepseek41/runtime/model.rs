@@ -443,6 +443,11 @@ impl Model for DeepSeek41<Cuda> {
         true
     }
 
+    fn state_exact_at_segment_end(&self, rows_to_anchor: u32) -> bool {
+        super::late::LateSkip::for_config(&self.config)
+            .is_none_or(|late| late.state_exact_at_end(rows_to_anchor))
+    }
+
     fn wide_step_rows(&self, max_rows: u32, _generating: u32) -> u32 {
         // The layer-major scratch is kept in PrefillFrame, not lent from the
         // expert slots, so a prompt chunk keeps its full width beside rounds.
@@ -507,9 +512,7 @@ impl Model for DeepSeek41<Cuda> {
     }
 
     fn prefix_cache(&self) -> Option<PrefixCache> {
-        let mut spec = crate::pipeline::model::prefix_cache(std::slice::from_ref(&self.declared));
-        spec.replay_needs_checkpoint = true;
-        Some(spec)
+        Some(crate::pipeline::model::prefix_cache(std::slice::from_ref(&self.declared)))
     }
 
     fn durable(&self, cells_per_page: u32) -> Option<Durable> {

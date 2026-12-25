@@ -351,7 +351,6 @@ pub(crate) struct Cache {
     cells_per_page: u32,
     /// The model has recurrent state: starts restore it and replay rows.
     recurrent: bool,
-    replay_needs_checkpoint: bool,
     /// The places there are, the next one never used, and the ones given back.
     capacity: u32,
     next_place: u32,
@@ -533,7 +532,6 @@ impl Cache {
             root,
             cells_per_page,
             recurrent,
-            replay_needs_checkpoint: spec.replay_needs_checkpoint,
             durable: durable.cloned(),
             in_ram: None,
             ssd,
@@ -1252,7 +1250,7 @@ impl Cache {
             found.computing = self.want_state(&found, tokens.len() as u64);
         }
         let cached = found.cells(self.cells_per_page).min(tokens.len() as u64);
-        let mut resume = if self.recurrent {
+        let resume = if self.recurrent {
             self.policy.resume(&found, tokens.len() as u64)
         } else {
             Resume {
@@ -1262,19 +1260,6 @@ impl Cache {
                 compute: cached..tokens.len() as u64,
             }
         };
-        if self.replay_needs_checkpoint
-            && self.recurrent
-            && resume.cached_cells > 0
-            && (resume.restore.is_none() || !resume.replay.is_empty())
-        {
-            found = PrefixMatch::default();
-            resume = Resume {
-                cached_cells: 0,
-                restore: None,
-                replay: 0..0,
-                compute: 0..tokens.len() as u64,
-            };
-        }
         let idle_full =
             found.pages.iter().copied().filter(|page| pool.refcount(*page) == 1).count() as u32;
         let idle_tail = found.tail.is_some_and(|tail| pool.refcount(tail.page) == 1);

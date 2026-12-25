@@ -186,6 +186,7 @@ impl Conductor {
             cells: Sequence::new(),
             prompt_len,
             boundaries,
+            state_exact: true,
             known: prompt_len,
             chain,
             owner: Owner(u64::from(seq.0)),
@@ -329,6 +330,7 @@ impl Conductor {
             }
         }
         a.ran = true;
+        a.state_exact = true;
         a.waits_for = None;
         // The work of its prompt is counted from here; at the first start the
         // request hears where its prompt begins.
@@ -381,6 +383,7 @@ impl Conductor {
         cache.ended(pages, target.filter(|_| !rest.is_empty()));
         if let Some(hash) = target
             && !restored
+            && a.state_exact
             && a.state_pos() == cells
         {
             let saved = cache.save_end(slot, hash, a.owner);

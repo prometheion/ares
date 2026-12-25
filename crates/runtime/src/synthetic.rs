@@ -793,7 +793,6 @@ impl Model for SyntheticModel {
             tails_per_slot: None,
             // As the host executor locks its places.
             chunk_bytes: bytes * u64::from(crate::testing::HOST_PLACES_PER_CHUNK),
-            replay_needs_checkpoint: false,
         })
     }
 

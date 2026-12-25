@@ -40,6 +40,7 @@ impl Conductor {
             row0 += part.rows;
             let a = self.slots[part.slot as usize].as_mut().expect("running");
             if faulted.iter().any(|f| f.slot == part.slot) {
+                a.state_exact = false;
                 // Its picks are passed over, and nothing of it goes into the cache. A window
                 // with drafts is committed with its newest token's row alone: the devices
                 // expect an outcome for every such window of the step before.
@@ -80,6 +81,9 @@ impl Conductor {
                 continue;
             }
             let before = a.completion;
+            // The live state is exact at the segment's end only when the segment
+            // reached its anchor, on a model that may skip layers before it.
+            a.state_exact = self.model.state_exact_at_segment_end(part.rows_to_anchor);
             // Where the recurrent state is after the rows.
             let mut reached = part.from + u64::from(part.rows);
             match part.kind {

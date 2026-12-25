@@ -266,11 +266,6 @@ pub struct PrefixCache {
     /// ([`PinnedRam::place_chunks`](crate::PinnedRam::place_chunks)). 0
     /// where every place is locked alone.
     pub chunk_bytes: u64,
-    /// Whether a cached prefix may only be resumed when the checkpoint is at
-    /// the end of the cached cells, with no replayed rows: a model whose row
-    /// and prompt arithmetic can differ too much to rebuild another path's
-    /// pages. Without such a checkpoint the prompt is computed fresh.
-    pub replay_needs_checkpoint: bool,
 }
 
 impl PrefixCache {
@@ -790,6 +785,16 @@ pub trait Model: Send + Sync + 'static {
     /// ([`RecordWriter::inner_saves`](crate::RecordWriter::inner_saves)).
     fn saves_inside_steps(&self) -> u32 {
         0
+    }
+
+    /// Whether the model's live state at the end of a segment is exact when
+    /// `rows_to_anchor` rows remain before the next exact-state anchor (a
+    /// checkpoint or the prompt's end): a model that skips layers on rows
+    /// before the anchor may leave the rows of a segment that ended earlier
+    /// without all their layers run. The conductor then does not save the
+    /// live end state at such a position. Default true.
+    fn state_exact_at_segment_end(&self, _rows_to_anchor: u32) -> bool {
+        true
     }
 
     /// Whether a step of the model can wait for what it fetches while it

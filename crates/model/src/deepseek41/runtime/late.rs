@@ -74,6 +74,15 @@ impl LateSkip {
         Some(Self { yoco, keep, window })
     }
 
+    /// Whether the raw window of every layer is exact when a segment ends
+    /// `rows_to_anchor` rows before its next exact-state anchor. The last
+    /// layer's cone covers the oldest of the window's `window` rows while
+    /// `rows_to_anchor + window - 1 + (layers - 1) * (window - 1) < keep`,
+    /// which reduces to `rows_to_anchor < window`.
+    pub(crate) fn state_exact_at_end(&self, rows_to_anchor: u32) -> bool {
+        u64::from(rows_to_anchor) < self.window
+    }
+
     /// What a row does at `layer`. `distance` is the number of rows after it
     /// up to and including the last row before the next exact-state anchor
     /// (`0` for the anchor's last row or for a row whose logits are wanted).
@@ -176,6 +185,24 @@ mod tests {
         for layer in 0..6 {
             assert_eq!(late.work(layer, 0, false), LayerWork::Full);
         }
+    }
+
+    #[test]
+    fn a_state_is_exact_while_the_whole_last_window_runs_every_layer() {
+        let late = LateSkip::for_config(&shared_config(2)).unwrap();
+        for after in 0..late.window as u32 {
+            assert!(late.state_exact_at_end(after), "after={after}");
+        }
+        assert!(!late.state_exact_at_end(late.window as u32));
+        // The oldest row of the last window at the highest layer is full
+        // exactly when the condition holds.
+        let last = 5usize;
+        for after in 0..late.window as u32 {
+            let distance = distance_to_anchor(after, late.window as u32, 0);
+            assert_eq!(late.work(last, distance, false), LayerWork::Full);
+        }
+        let distance = distance_to_anchor(late.window as u32, late.window as u32, 0);
+        assert_eq!(late.work(last, distance, false), LayerWork::Skip);
     }
 
     #[test]
