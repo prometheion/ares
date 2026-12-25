@@ -48,7 +48,7 @@ the rows of a step, the plan in the log, the model built), **budget** (the host 
 
 The model decides what a device takes, not the server:
 
-- the 27B: `ares_model::qwen35::device::Estimate` (`plan.rs`, the placement `Qwen35::new` makes,
+- a dense model: `ares_model::dense::Estimate` (`plan.rs`, the placement `Dense::new` makes,
   each device's `Footprint`);
 - the mixtures: `ares_model::qwen4exp::device::runtime::plan` (placement, pages, slot floors,
   lent rows).

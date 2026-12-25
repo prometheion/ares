@@ -153,6 +153,12 @@ pub fn of(gguf: &Gguf) -> Option<&'static Architecture> {
     named(gguf.architecture()?)
 }
 
+/// [`of`], or the refusal of a file no pipeline runs.
+pub fn read(gguf: &Gguf) -> Result<&'static Architecture, Error> {
+    let name = gguf.architecture().unwrap_or("none");
+    named(name).ok_or_else(|| Error(format!("no pipeline runs the architecture '{name}'").into()))
+}
+
 /// The architecture whose MTP block `gguf` may hold: that of a model file, or that of a file of
 /// the block alone.
 pub fn of_block(gguf: &Gguf) -> Option<(&'static Architecture, &'static Block)> {

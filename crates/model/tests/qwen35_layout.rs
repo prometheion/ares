@@ -24,7 +24,7 @@ use ares_cuda::{
     Segment, Stream, Wait, Wire, device_count, partial_wire_bytes,
 };
 use ares_gguf::Gguf;
-use ares_model::qwen35::device::{Harness, Layouts, Options, Qwen35, Spread};
+use ares_model::dense::{Dense, Harness, Layouts, Options, Spread};
 use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use ares_quant::act;
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig};
@@ -875,7 +875,7 @@ fn answers(
     };
     let (gguf, tokenizer) = common::opened(model);
     let model = Arc::new(
-        Qwen35::new(gguf, tokenizer, "q", &Spread::Tensor(vec![0.625, 0.375]), options, 1024)
+        Dense::new(gguf, tokenizer, "q", &Spread::Tensor(vec![0.625, 0.375]), options, 1024)
             .unwrap(),
     );
     let config = RuntimeConfig {

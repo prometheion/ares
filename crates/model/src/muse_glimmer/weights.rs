@@ -3,7 +3,9 @@
 
 use ares_gguf::Gguf;
 
-use crate::dense::tensors::{AttentionTensors, FfnTensors, LayerTensors, MixerTensors, Tensors};
+use crate::dense::tensors::{
+    AttentionTensors, FfnTensors, GateTensors, LayerTensors, MixerTensors, Tensors,
+};
 pub use crate::files::Matrix;
 use crate::files::Table;
 use crate::muse_glimmer::config::Config;
@@ -134,12 +136,12 @@ impl<'g> From<Layer<'g>> for LayerTensors<'g> {
             post_ffn_norm: Some(l.post_ffw_norm),
             mixer: MixerTensors::Attention(AttentionTensors {
                 q: a.q,
-                gate: Some(a.gate),
+                gate: GateTensors::Own(a.gate),
                 k: a.k,
                 v: a.v,
                 out: a.out,
-                q_norm: a.q_norm,
-                k_norm: a.k_norm,
+                q_norm: Some(a.q_norm),
+                k_norm: Some(a.k_norm),
                 indexer: None,
             }),
             ffn: FfnTensors { gate: l.ffn_gate, up: l.ffn_up, down: l.ffn_down },

@@ -3141,7 +3141,7 @@ impl<B: MixtureGpu> Part<B> {
     }
 
     /// The recurrent or attention half of layer `i` with where its state lies, for the Qwen4
-    /// builder (`qwen4exp/arch.rs`); `None` where the part holds no head of the layer.
+    /// halves (`qwen4exp/arch.rs`); `None` where the part holds no head of the layer.
     fn core<'w>(&self, i: usize, w: &'w MixerW) -> Result<Option<Core<'w, Part<B>>>, ModelError> {
         Ok(match w {
             MixerW::Recurrent(r) => {

@@ -1,18 +1,18 @@
-//! The layer loop's halves: what the pipeline does around the architecture's layer graph
-//! ([`DenseArchitecture`]). A layer is its mixer and its feed-forward part; for each half that
-//! this device holds something of, the architecture reads the half's input, computes it into
-//! the partial rows, and (without a tensor split) writes it into the residual stream. A half
-//! the device holds nothing of has a partial result of zero. Which half is which comes from
-//! the device's weights, which follow the shape table.
+//! The layer loop. A layer is its mixer and its feed-forward part; for each half that this device
+//! holds something of, the part reads the half's input from the residual, computes it into the
+//! partial rows (`dense/halves.rs`), and (without a tensor split) writes it into the residual. A
+//! half the device holds nothing of has a partial result of zero. Which half is what comes from
+//! the device's weights, which follow the description ([`Shape`](super::super::Shape),
+//! [`Tensors`](super::super::Tensors)): a kind of layer the pipeline does not know is a new kind
+//! there and new operations here, never code of a model.
 
 use ares_gpu::{DevicePtr, Gpu};
 use ares_runtime::{ModelError, Split};
 
-use super::super::load::{BlockW, Mat, MixerW};
+use super::super::load::{BlockW, GateW, Mat, MixerW};
 use super::{Part, StepEnv};
 use crate::blocks::invalid;
-use crate::dense::DenseArchitecture;
-use crate::dense::arch::{HalfKind, LayerHalf};
+use crate::dense::halves;
 
 /// A half of a block: what a device computes between two merges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +38,7 @@ impl<'b> Readers<'b> {
     }
 }
 
-impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+impl<B: Gpu> Part<B> {
     /// Enqueues block `i` of this part for the rows of the step.
     pub fn enqueue_block(&mut self, env: &StepEnv<'_, B>, i: usize) -> Result<(), ModelError> {
         if self.split == Split::Tensor {
@@ -46,10 +46,16 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         }
         self.dflash_tap(env, i)?;
         let block: BlockW = self.w.blocks[i].clone();
-        self.half(env, i, &block, Half::Mixer)?;
-        A::write_half(self, env)?;
-        self.half(env, i, &block, Half::Ffn)?;
-        A::write_half(self, env)
+        for half in [Half::Mixer, Half::Ffn] {
+            self.half(env, i, &block, half)?;
+            // A residual of one stream takes the sum; of several, the output waits with its
+            // inject for the next read.
+            match self.streams.is_some() {
+                true => self.stream_pend()?,
+                false => self.merge(env)?,
+            }
+        }
+        Ok(())
     }
 
     /// Who reads the normalised residual stream in `half` of `block`, or
@@ -61,18 +67,18 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                     let mats = [&r.qkv, &r.z, &r.beta, &r.alpha, &r.alpha, &r.alpha];
                     Some(self.readers_of(block.attn_norm, mats, 4))
                 }
-                // The indexer's two projections and a separate gate read the normed input too.
+                // The indexer's two projections and a gate of its own read the normed input too.
                 MixerW::Attention(a) => Some(match (&a.indexer, &a.gate) {
-                    (Some(ix), Some(gate)) => {
+                    (Some(ix), GateW::Own(gate)) => {
                         self.readers_of(block.attn_norm, [&a.q, &a.k, &a.v, &ix.q, &ix.k, gate], 6)
                     }
-                    (Some(ix), None) => {
+                    (Some(ix), GateW::InQuery | GateW::None) => {
                         self.readers_of(block.attn_norm, [&a.q, &a.k, &a.v, &ix.q, &ix.k, &ix.k], 5)
                     }
-                    (None, Some(gate)) => {
+                    (None, GateW::Own(gate)) => {
                         self.readers_of(block.attn_norm, [&a.q, &a.k, &a.v, gate, &a.q, &a.q], 4)
                     }
-                    (None, None) => {
+                    (None, GateW::InQuery | GateW::None) => {
                         self.readers_of(block.attn_norm, [&a.q, &a.k, &a.v, &a.v, &a.v, &a.v], 3)
                     }
                 }),
@@ -103,9 +109,10 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.zero_partial(env)
     }
 
-    /// This device's partial result of `half` of block `i` for the rows of
-    /// the group, into the partial rows: the architecture reads the half's input and
-    /// computes it, or nothing of the half is here and the result is zero.
+    /// This device's partial result of `half` of block `i` for the rows of the group, into the
+    /// partial rows: the half's input read, what the half computes from it, and its post-norm
+    /// where it has one (under a tensor split the merge applies that to the sum); or nothing of
+    /// the half is here and the result is zero.
     pub(super) fn half(
         &mut self,
         env: &StepEnv<'_, B>,
@@ -113,25 +120,45 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         block: &BlockW,
         half: Half,
     ) -> Result<(), ModelError> {
-        let kind = match half {
-            Half::Mixer => match &block.mixer {
-                MixerW::Recurrent(weights) => {
-                    let state = self.recurrent_at[i].ok_or_else(|| invalid("recurrent state"))?;
-                    HalfKind::Recurrent { block, weights, state }
-                }
-                MixerW::Attention(weights) => {
-                    let state = self.attention_at[i].ok_or_else(|| invalid("attention pool"))?;
-                    HalfKind::Attention { block, weights, state }
-                }
-                MixerW::Empty => return self.no_share(env, block, half),
-            },
-            Half::Ffn => match &block.ffn {
-                Some(weights) => HalfKind::Ffn { block, weights },
-                None => return self.no_share(env, block, half),
-            },
+        if self.readers(block, half).is_none() {
+            return self.no_share(env, block, half);
+        }
+        self.read_half(env, block, half)?;
+        let post_norm = match (half, &block.mixer, &block.ffn) {
+            (Half::Mixer, MixerW::Recurrent(weights), _) => {
+                let state = self.recurrent_at[i].ok_or_else(|| invalid("recurrent state"))?;
+                halves::recurrent(self, env, weights, &state)?;
+                block.attn_post_norm
+            }
+            (Half::Mixer, MixerW::Attention(weights), _) => {
+                let state = self.attention_at[i].ok_or_else(|| invalid("attention pool"))?;
+                halves::attend(self, env, weights, &state, false)?;
+                block.attn_post_norm
+            }
+            (Half::Ffn, _, Some(weights)) => {
+                halves::ffn(self, env, weights)?;
+                block.ffn_post_norm
+            }
+            _ => return Err(invalid("a half with no weights")),
         };
-        let half = LayerHalf { kind };
-        A::read_half(self, env, &half)?;
-        A::enqueue_half(self, env, half)
+        match post_norm.filter(|_| self.split != Split::Tensor) {
+            Some(weight) => self.post_norm_partial(env, self.weight_at(weight)),
+            None => Ok(()),
+        }
+    }
+
+    /// Reads the input of `half` of `block` from the residual and prepares it for the half's
+    /// products: the RMS norm with the half's weight (which the merge in front of a half has made
+    /// under a tensor split), or for a residual of several streams the half's stream mixer.
+    pub(super) fn read_half(
+        &mut self,
+        env: &StepEnv<'_, B>,
+        block: &BlockW,
+        half: Half,
+    ) -> Result<(), ModelError> {
+        match self.streams.is_some() {
+            true => self.stream_read(env, block, half),
+            false => self.normed_half(env, block, half),
+        }
     }
 }

@@ -386,7 +386,7 @@ impl<B: Gpu> Group<B> {
         let rings = Rings::new(shape, max_slots);
         let exact = rings.exact_entries();
         // The rows of a draft tree have no commit into a ring: a model with rings verifies
-        // chains (`DenseArchitecture::DRAFT_TREES`).
+        // chains (`Shape::draft_trees`).
         let tree_rows = 0;
         Self::with_tiles(
             device,
@@ -1244,7 +1244,7 @@ impl<B: Gpu> Group<B> {
             self.plan_rows(planner, segments, trees, tree_parents, conductor, stride);
             return;
         };
-        // A model with sliding windows verifies chains only (`Architecture::DRAFT_TREES`): the
+        // A model with sliding windows verifies chains only (`Shape::draft_trees`): the
         // rows of a tree would read their window over cells of other rows, and a ring has no
         // commit for the cells of an accepted path.
         debug_assert!(!trees.iter().any(|&tree| tree), "a draft tree in a sliding-window layer");

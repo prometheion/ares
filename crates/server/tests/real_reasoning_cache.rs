@@ -30,7 +30,7 @@ use ares_api::{ChatFormat, EngineError, Json, ModelCard, Prompt, Role};
 use ares_cuda::{Device, Wait};
 use ares_gguf::Gguf;
 use ares_model::chat;
-use ares_model::qwen35::device::{Options, Qwen35, Spread};
+use ares_model::dense::{Dense, Options, Spread};
 use ares_runtime::{
     ContextSpec, DeviceContext, DeviceModel, GpuConfig, GpuExecutor, LinkSpec, Model, ModelError,
     PrefixCache, RecordView, RequestReport, Runtime, RuntimeConfig, Split,
@@ -143,7 +143,7 @@ impl Trace {
 /// prompt of a conversation and what the template declares.
 struct Templated {
     trace: Arc<Trace>,
-    inner: Arc<Qwen35>,
+    inner: Arc<Dense>,
     tokenizer: Tokenizer,
     template: ChatTemplate,
     /// What the server was started with: the thinking of earlier turns stays.
@@ -323,7 +323,7 @@ impl Server {
         let gguf = Gguf::open(path).unwrap();
         let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
         let qwen = Arc::new(
-            Qwen35::new(gguf, tokenizer, "q", &Spread::Single, options, 8192)
+            Dense::new(gguf, tokenizer, "q", &Spread::Single, options, 8192)
                 .unwrap()
                 .with_chat_options(chat.clone()),
         );

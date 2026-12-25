@@ -13,6 +13,9 @@
 //! - K and V in RAM give the picks they give in VRAM;
 //! - a prompt that resumes from the prompt cache is answered as a cold one.
 //!
+//! A made-up model may have a description no file of an architecture gives (an attention without a
+//! gate): it runs where the shape and the tensors are given apart, on one device.
+//!
 //! What only one architecture has is tested in the files of its name.
 //!
 //! Needs `ARES_TEST_CUDA=1` or `ARES_TEST_VULKAN=1`; the splits need two devices. Lines that
@@ -26,10 +29,9 @@ use ares_cuda::{CacheFormat, Precision, Segment};
 use ares_gguf::Gguf;
 use ares_gpu::{Gpu, GpuDevice};
 use ares_model::architectures::ARCHITECTURES;
-use ares_model::dense::{
-    Dense, DenseArchitecture, Harness, Layouts, Options, Rows, Session, Shape, Spread, Wanted,
-};
-use ares_model::synthetic::{Case, Trace, made_up};
+use ares_model::dense::reference::Trace;
+use ares_model::dense::{Dense, Harness, Layouts, Options, Rows, Session, Shape, Spread, Wanted};
+use ares_model::synthetic::{Case, made_up};
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig};
 use common::gpu::{TestDevice, enabled, gpu, vulkan, vulkan_enabled};
 use common::helpers::{Rng, argmax, behind_the_best, rel_l2};
@@ -64,33 +66,25 @@ fn models_of(architecture: &str) -> Vec<Model> {
     let write = |case: Case| {
         let dir = common::TempDir::new("dense-suite");
         let path = dir.file("model.gguf", &case.file);
-        let shape = (row.shape)(&Gguf::open(&path).unwrap()).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        if (row.shape)(&gguf).unwrap().has_experts() {
+            return None;
+        }
+        let (shape, _) = case.describe(&gguf);
         let label = format!("{architecture}, {}", case.name);
-        (!shape.has_experts()).then_some(Model { label, path, case, shape, _dir: dir })
+        Some(Model { label, path, case, shape, _dir: dir })
     };
     cases.into_iter().filter_map(write).collect()
 }
 
-/// Runs `$run` for every architecture with `$A` its type.
-macro_rules! every_architecture {
-    ($A:ident, $name:ident => $run:expr) => {{
-        assert_eq!(ARCHITECTURES.len(), 3, "an architecture of the table is not in the suite");
-        {
-            type $A = ares_model::qwen35::Architecture;
-            let $name = $A::NAME;
-            $run
-        }
-        {
-            type $A = ares_model::qwen4exp::Architecture;
-            let $name = $A::NAME;
-            $run
-        }
-        {
-            type $A = ares_model::muse_glimmer::Architecture;
-            let $name = $A::NAME;
-            $run
-        }
-    }};
+/// The made-up models of every architecture.
+fn models() -> Vec<Model> {
+    ARCHITECTURES.iter().flat_map(|architecture| models_of(architecture.name)).collect()
+}
+
+/// Those that are what their file says, which the runtime opens.
+fn files() -> Vec<Model> {
+    models().into_iter().filter(|model| model.case.is_its_file()).collect()
 }
 
 impl Model {
@@ -168,20 +162,20 @@ fn steps(n: usize) -> Vec<(usize, usize)> {
 /// the wrap of a sliding layer's ring and rows alone, with K and V in every format.
 #[test]
 fn every_layer_and_the_whole_pass_match_the_reference() {
-    every_architecture!(A, name => for model in models_of(name) {
+    for model in models() {
         if let Some(device) = gpu() {
-            matches_the_reference::<_, A>(device, &model);
+            matches_the_reference(device, &model);
         }
         if let Some(device) = vulkan() {
-            matches_the_reference::<_, A>(device, &model);
+            matches_the_reference(device, &model);
         }
-    });
+    }
 }
 
-fn matches_the_reference<D: GpuDevice, A: DenseArchitecture>(device: &D, model: &Model) {
+fn matches_the_reference<D: GpuDevice>(device: &D, model: &Model) {
     let backend = D::Gpu::NAME;
     let gguf = model.gguf();
-    let tensors = common::tensors(&gguf);
+    let tensors = model.case.describe(&gguf).1;
     let c = &model.shape;
     let tokens = model.tokens(model.compared(), 0x0051_0E57);
     let trace = model.trace(&tokens);
@@ -190,7 +184,7 @@ fn matches_the_reference<D: GpuDevice, A: DenseArchitecture>(device: &D, model: 
         .chain(model.formats().iter().map(|f| (Precision::Fast, *f)))
     {
         let opts = Options { precision, ..options(format) };
-        let open = || Harness::<D::Gpu, A>::open(device, c, &tensors, &opts, 1, cells).unwrap();
+        let open = || Harness::<D::Gpu>::open(device, c, &tensors, &opts, 1, cells).unwrap();
         let (mut layers, mut logits, mut behind) = (0.0f64, 0.0f64, 0.0f64);
         if c.n_stream == 1 {
             let mut harness = open();
@@ -238,9 +232,13 @@ fn matches_the_reference<D: GpuDevice, A: DenseArchitecture>(device: &D, model: 
              reference, picks {behind:.3} of the RMS behind its best (bits {})",
             digest(all)
         );
-        assert!(layers < 5e-2, "{what}: a layer is {layers:.2e} off");
-        assert!(logits < 1e-1, "{what}: logits are {logits:.2e} off");
-        assert!(behind < 0.13, "{what}: a pick is {behind:.3} behind");
+        // What six bits of K and V and fewer round is in the numbers: without norms of its heads
+        // an attention's scores are larger, and so is what the rounding moves.
+        let coarse = matches!(format, CacheFormat::Q6 | CacheFormat::Q5 | CacheFormat::Q4);
+        let room = if coarse { 3.0 } else { 1.0 };
+        assert!(layers < 5e-2 * room, "{what}: a layer is {layers:.2e} off");
+        assert!(logits < 1e-1 * room, "{what}: logits are {logits:.2e} off");
+        assert!(behind < 0.13 * room, "{what}: a pick is {behind:.3} behind");
     }
 }
 
@@ -251,34 +249,36 @@ fn matches_the_reference<D: GpuDevice, A: DenseArchitecture>(device: &D, model: 
 /// converted while the windows run).
 #[test]
 fn a_row_of_a_draft_window_has_the_bits_it_has_alone() {
-    every_architecture!(A, name => for model in models_of(name) {
+    for model in models() {
         if let Some(device) = gpu() {
             for format in model.formats() {
-                windows_equal_rows::<_, A>(device, &model, *format);
+                windows_equal_rows(device, &model, *format);
             }
         }
         if let Some(device) = vulkan() {
             for format in model.formats() {
-                windows_equal_rows::<_, A>(device, &model, *format);
+                windows_equal_rows(device, &model, *format);
             }
         }
-    });
+    }
 }
 
-fn windows_equal_rows<D: GpuDevice, A: DenseArchitecture>(
-    device: &D,
-    model: &Model,
-    format: CacheFormat,
-) {
+fn windows_equal_rows<D: GpuDevice>(device: &D, model: &Model, format: CacheFormat) {
     let (c, prompt, longest) = (&model.shape, 100usize, 8usize);
     let gguf = model.gguf();
     let tokens = model.tokens(model.case.cells, 0x0051_1DE5);
     let mut rng = Rng(0xD4AF_7001);
     let cells = (tokens.len() + longest).next_multiple_of(128) as u32;
     let what = format!("{}, {}, K and V as {format:?}", model.label, D::Gpu::NAME);
-    let mut h =
-        Harness::<D::Gpu, A>::open(device, c, &common::tensors(&gguf), &options(format), 2, cells)
-            .unwrap();
+    let mut h = Harness::<D::Gpu>::open(
+        device,
+        c,
+        &model.case.describe(&gguf).1,
+        &options(format),
+        2,
+        cells,
+    )
+    .unwrap();
     for slot in 0..2 {
         for (i, chunk) in tokens[..prompt].chunks(64).enumerate() {
             h.step(&rows(slot, i * 64, chunk.len(), true), chunk, &[]).unwrap();
@@ -341,14 +341,14 @@ fn windows_equal_rows<D: GpuDevice, A: DenseArchitecture>(
 #[test]
 fn a_step_in_a_graph_gives_the_bits_of_its_launches() {
     let Some(device) = gpu() else { return };
-    every_architecture!(A, name => for model in models_of(name) {
-        graphs_equal_launches::<A>(device, &model);
-    });
+    for model in models() {
+        graphs_equal_launches(device, &model);
+    }
 }
 
-fn graphs_equal_launches<A: DenseArchitecture>(device: &ares_cuda::Device, model: &Model) {
+fn graphs_equal_launches(device: &ares_cuda::Device, model: &Model) {
     let (c, gguf) = (&model.shape, model.gguf());
-    let tensors = common::tensors(&gguf);
+    let tensors = model.case.describe(&gguf).1;
     let tokens = model.tokens(130, 5);
     // The layouts fixed: measured at each load, they may differ between the two harnesses.
     for (precision, layouts) in [
@@ -359,7 +359,7 @@ fn graphs_equal_launches<A: DenseArchitecture>(device: &ares_cuda::Device, model
         let opts = Options { layouts, precision, ..options(CacheFormat::Q8) };
         let run = |graphs: bool| {
             let mut h =
-                Harness::<ares_gpu::Cuda, A>::open(device, c, &tensors, &opts, 1, 256).unwrap();
+                Harness::<ares_gpu::Cuda>::open(device, c, &tensors, &opts, 1, 256).unwrap();
             h.set_graphs(graphs);
             let (mut at, mut out) = (0, Vec::new());
             for n in [40, 20, 1, 1, 1, 1, 6, 1, 1, 16, 17, 1] {
@@ -425,7 +425,7 @@ fn placements<D: TestDevice>() -> Vec<Placed> {
 /// the pages from `near` on in page-locked RAM (`None`: every page in VRAM), and its matrices in
 /// `layouts`. Returns the picks
 /// and the text.
-fn picks_of<D: TestDevice, A: DenseArchitecture>(
+fn picks_of<D: TestDevice>(
     path: &Path,
     placed: &Placed,
     prompt: &[u32],
@@ -443,7 +443,7 @@ fn picks_of<D: TestDevice, A: DenseArchitecture>(
         layouts,
         ..Options::default()
     };
-    let model = Dense::<A>::new(
+    let model = Dense::new(
         Gguf::open(path).unwrap(),
         common::model::byte_tokenizer(None),
         "made",
@@ -477,14 +477,14 @@ fn picks_of<D: TestDevice, A: DenseArchitecture>(
 /// prompt and of a text written after it; past an indexer's dense limit too.
 #[test]
 fn every_placement_picks_the_references_tokens() {
-    every_architecture!(A, name => for model in models_of(name) {
+    for model in files() {
         if enabled() {
-            placements_match::<ares_cuda::Device, A>(&model, 200, 30);
+            placements_match::<ares_cuda::Device>(&model, 200, 30);
         }
         if vulkan_enabled() {
-            placements_match::<ares_vulkan::Device, A>(&model, 200, 30);
+            placements_match::<ares_vulkan::Device>(&model, 200, 30);
         }
-    });
+    }
 }
 
 /// The same for T2, the made-up dense Qwen4 of Qwen4-35B-A3B's widths, whose file
@@ -494,23 +494,19 @@ fn every_placement_picks_the_references_tokens_at_a_real_models_widths() {
     let Some(path) = common::helpers::env_path("ARES_TEST_QWEN4_T2").filter(|_| enabled()) else {
         return;
     };
-    type Qwen4 = ares_model::qwen4exp::Architecture;
-    let made = models_of(Qwen4::NAME).pop().expect("a dense Qwen4");
-    let shape = (Qwen4::row().shape)(&Gguf::open(&path).unwrap()).unwrap();
+    let architecture = ares_model::architectures::named("qwen4exp").unwrap();
+    let made = models_of(architecture.name).pop().expect("a dense Qwen4");
+    let shape = (architecture.shape)(&Gguf::open(&path).unwrap()).unwrap();
     let model = Model { label: "T2".into(), path, shape, ..made };
-    placements_match::<ares_cuda::Device, Qwen4>(&model, 40, 12);
+    placements_match::<ares_cuda::Device>(&model, 40, 12);
 }
 
-fn placements_match<D: TestDevice, A: DenseArchitecture>(
-    model: &Model,
-    prompt: usize,
-    written: usize,
-) {
+fn placements_match<D: TestDevice>(model: &Model, prompt: usize, written: usize) {
     let prompt = model.tokens(prompt, 13);
     for placed in placements::<D>() {
         for layouts in [Layouts::File, Layouts::Device] {
             let kept = (None, layouts);
-            let (picks, text) = picks_of::<D, A>(&model.path, &placed, &prompt, written, kept);
+            let (picks, text) = picks_of::<D>(&model.path, &placed, &prompt, written, kept);
             let trace = model.trace(&text[..text.len() - 1]);
             let behind = picks.iter().zip(&trace.logits).map(|(p, want)| behind_the_best(want, *p));
             let worst = behind.fold(0.0f64, f64::max);
@@ -529,24 +525,23 @@ fn placements_match<D: TestDevice, A: DenseArchitecture>(
 /// the first pages may lie in RAM: every placement picks the same tokens as with all in VRAM.
 #[test]
 fn k_and_v_in_ram_change_no_pick() {
-    every_architecture!(A, name => for model in models_of(name) {
+    for model in files() {
         if model.shape.attention_indexer().is_none() {
             continue;
         }
         if enabled() {
-            ram_changes_nothing::<ares_cuda::Device, A>(&model);
+            ram_changes_nothing::<ares_cuda::Device>(&model);
         }
         if vulkan_enabled() {
-            ram_changes_nothing::<ares_vulkan::Device, A>(&model);
+            ram_changes_nothing::<ares_vulkan::Device>(&model);
         }
-    });
+    }
 }
 
-fn ram_changes_nothing<D: TestDevice, A: DenseArchitecture>(model: &Model) {
+fn ram_changes_nothing<D: TestDevice>(model: &Model) {
     let prompt = model.tokens(200, 13);
     for placed in placements::<D>() {
-        let run =
-            |near| picks_of::<D, A>(&model.path, &placed, &prompt, 30, (near, Layouts::File)).0;
+        let run = |near| picks_of::<D>(&model.path, &placed, &prompt, 30, (near, Layouts::File)).0;
         let (vram, ram) = (run(None), run(Some(1)));
         let what = format!("{}, {} {}", model.label, D::Gpu::NAME, placed.name);
         assert_eq!(vram, ram, "{what}: K and V in RAM changed a pick");
@@ -560,17 +555,17 @@ fn ram_changes_nothing<D: TestDevice, A: DenseArchitecture>(model: &Model) {
 /// a prompt.
 #[test]
 fn a_prompt_from_the_cache_is_answered_as_a_cold_one() {
-    every_architecture!(A, name => for model in models_of(name) {
+    for model in files() {
         if enabled() {
-            cache_changes_nothing::<ares_cuda::Device, A>(&model);
+            cache_changes_nothing::<ares_cuda::Device>(&model);
         }
         if vulkan_enabled() {
-            cache_changes_nothing::<ares_vulkan::Device, A>(&model);
+            cache_changes_nothing::<ares_vulkan::Device>(&model);
         }
-    });
+    }
 }
 
-fn cache_changes_nothing<D: TestDevice, A: DenseArchitecture>(model: &Model) {
+fn cache_changes_nothing<D: TestDevice>(model: &Model) {
     let cells = 1024u32;
     let ask = |placed: &Placed, cached: bool| -> (Vec<Vec<u32>>, Vec<Answer>) {
         let options = Options {
@@ -579,7 +574,7 @@ fn cache_changes_nothing<D: TestDevice, A: DenseArchitecture>(model: &Model) {
             pipeline_rows: placed.group,
             ..options(CacheFormat::Q8)
         };
-        let dense = Dense::<A>::new(
+        let dense = Dense::new(
             model.gguf(),
             common::model::byte_tokenizer(None),
             "made",

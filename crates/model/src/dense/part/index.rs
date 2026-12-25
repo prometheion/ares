@@ -33,7 +33,6 @@ use ares_runtime::ModelError;
 use super::{AttentionAt, IndexAt, Part, StepEnv};
 use crate::blocks::indexer::{Carry, Indexer, Keys, Selection};
 use crate::blocks::{PAGE_ENTRY, invalid, kv};
-use crate::dense::DenseArchitecture;
 use crate::pipeline::weights::IndexerW;
 
 /// What a group of a step's rows that reads device-made lists has the selection write: the
@@ -197,7 +196,7 @@ fn reach(s: &Segment) -> usize {
     (s.pos0 as u32 + s.n_rows).div_ceil(ENTRY_CELLS) as usize
 }
 
-impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+impl<B: Gpu> Part<B> {
     /// Where block `at`'s indexer keeps its keys, and the part's indexer.
     fn index_of(&self, at: &AttentionAt) -> Result<(IndexAt, &Index<B>), ModelError> {
         match (at.index, &self.indexer) {

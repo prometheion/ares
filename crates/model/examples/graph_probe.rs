@@ -12,7 +12,7 @@
 
 use ares_cuda::{Device, Segment, Wait};
 use ares_gguf::Gguf;
-use ares_model::qwen35::device::{Harness, Options};
+use ares_model::dense::{Harness, Options};
 use ares_model::qwen35::{Config, Weights};
 
 fn median(values: &[f64]) -> f64 {

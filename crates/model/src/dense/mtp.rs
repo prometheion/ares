@@ -54,7 +54,7 @@ use crate::blocks::mtp::{Driver, DriverSetup, LinkLogits, MtpLayer, Rows};
 pub use crate::blocks::mtp::{MtpChain, MtpStep, MtpTimes};
 use crate::blocks::rows::HostTable;
 use crate::blocks::step::{self, Drafters};
-use crate::dense::{DenseArchitecture, Shape, StreamsBlockTensors};
+use crate::dense::{Shape, StreamsBlockTensors};
 use crate::files::Matrix;
 
 /// What the MTP block takes on its device, in bytes.
@@ -78,11 +78,12 @@ pub struct MtpBytes {
     pub step_scratch: u64,
 }
 
+/// The ledger's name of the block.
+const LABEL: &str = "MTP block";
+
 /// What the block needs to know of the part it is in.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Setup {
-    /// The ledger's name of the block ([`DenseArchitecture::MTP_LABEL`]).
-    pub label: &'static str,
     pub max_slots: u32,
     pub pages: u32,
     pub table_stride: u32,
@@ -188,22 +189,22 @@ impl<B: Gpu> Layer<B> {
 
 /// The driver and the layer of a part's MTP block.
 #[derive(Debug)]
-pub(super) struct Mtp<B: Gpu, A: DenseArchitecture> {
+pub(super) struct Mtp<B: Gpu> {
     pub(super) driver: Driver<B>,
-    pub(super) layer: Draft<B, A>,
+    pub(super) layer: Draft<B>,
 }
 
 /// The block itself: a layer of its own kind (the 27B's), or a part of one layer of the
 /// model's own kind (the dense Qwen4's, `part/block.rs`).
 #[derive(Debug)]
-pub(super) enum Draft<B: Gpu, A: DenseArchitecture> {
+pub(super) enum Draft<B: Gpu> {
     Layer(Box<Layer<B>>),
-    Block(Box<Part<B, A>>),
+    Block(Box<Part<B>>),
 }
 
-impl<B: Gpu, A: DenseArchitecture> Mtp<B, A> {
+impl<B: Gpu> Mtp<B> {
     /// The block's part, for a block of the model's own kind.
-    pub(super) fn block(&self) -> Option<&Part<B, A>> {
+    pub(super) fn block(&self) -> Option<&Part<B>> {
         match &self.layer {
             Draft::Block(block) => Some(block),
             Draft::Layer(_) => None,
@@ -211,7 +212,7 @@ impl<B: Gpu, A: DenseArchitecture> Mtp<B, A> {
     }
 
     /// The block's part, for a block of the model's own kind.
-    pub(super) fn block_mut(&mut self) -> Option<&mut Part<B, A>> {
+    pub(super) fn block_mut(&mut self) -> Option<&mut Part<B>> {
         match &mut self.layer {
             Draft::Block(block) => Some(block),
             Draft::Layer(_) => None,
@@ -295,7 +296,7 @@ impl<B: Gpu, A: DenseArchitecture> Mtp<B, A> {
             device,
             ledger,
             DriverSetup {
-                label: mtp.label,
+                label: LABEL,
                 width: c.wide() as u32,
                 max_slots: mtp.max_slots,
                 max_rows: opts.max_rows,
@@ -328,7 +329,7 @@ impl<B: Gpu, A: DenseArchitecture> Mtp<B, A> {
         step_scratch: u64,
         table: Option<Arc<HostTable>>,
     ) -> Result<Option<Self>, ModelError> {
-        let Setup { label, max_slots, pages, table_stride, main_exact } = setup;
+        let Setup { max_slots, pages, table_stride, main_exact } = setup;
         let (Some(sizes), Some(mtp)) = (sizes, w.mtp.as_ref()) else { return Ok(None) };
         let MixerW::Attention(a) = &mtp.block.mixer else {
             return Err(invalid("the MTP block is an attention block"));
@@ -365,7 +366,7 @@ impl<B: Gpu, A: DenseArchitecture> Mtp<B, A> {
         s.g2 = take(rows * inner * 4);
         s.rope = take(rows * (c.attention.rope.dim as u64 / 2) * 8);
         s.len = len;
-        ledger.reserve(format!("{label}: link scratch"), s.len)?;
+        ledger.reserve(format!("{LABEL}: link scratch"), s.len)?;
         let scratch = B::DeviceBuffer::new(device, s.len)?;
         let sizing =
             kv::Sizing { slots: max_slots, rows: opts.max_rows, tails: max_slots * TAILS_PER_SLOT };
@@ -373,7 +374,7 @@ impl<B: Gpu, A: DenseArchitecture> Mtp<B, A> {
         let group = kv::Group::new(
             device,
             ledger,
-            label,
+            LABEL,
             vec![sizes.at.kv],
             MTP_KV,
             exact_slots,
@@ -395,7 +396,7 @@ impl<B: Gpu, A: DenseArchitecture> Mtp<B, A> {
             device,
             ledger,
             DriverSetup {
-                label,
+                label: LABEL,
                 width: c.n_embd as u32,
                 max_slots,
                 max_rows: opts.max_rows,
@@ -426,12 +427,12 @@ impl<B: Gpu, A: DenseArchitecture> Mtp<B, A> {
 }
 
 /// The layer with the part around it, as the driver drives it.
-struct PartLayer<'a, B: Gpu, A: DenseArchitecture> {
-    part: &'a mut Part<B, A>,
+struct PartLayer<'a, B: Gpu> {
+    part: &'a mut Part<B>,
     layer: &'a mut Layer<B>,
 }
 
-impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
+impl<B: Gpu> MtpLayer<B> for PartLayer<'_, B> {
     fn lag(&self) -> u32 {
         0
     }
@@ -539,8 +540,8 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
                 eps,
                 part.at(s.w1),
                 k_raw,
-                part.w.at(a.q_norm),
-                part.w.at(a.k_norm),
+                a.q_norm.map(|norm| part.w.at(norm)),
+                a.k_norm.map(|norm| part.w.at(norm)),
                 part.at(s.rope),
                 part.at(s.q),
                 None,
@@ -621,8 +622,8 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
                 eps,
                 layer.at(s.qg),
                 layer.at(s.k_raw),
-                part.w.at(a.q_norm),
-                part.w.at(a.k_norm),
+                a.q_norm.map(|norm| part.w.at(norm)),
+                a.k_norm.map(|norm| part.w.at(norm)),
                 layer.at(s.rope),
                 layer.at(s.q),
                 Some(layer.at(s.gate)),
@@ -708,12 +709,12 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for PartLayer<'_, B, A> {
 /// A block of the model's own kind (`part/block.rs`) with the part that holds the model's head
 /// beside it, as the driver drives it: the block's part runs the layer and its final mixer, the
 /// head's part the draft head.
-struct BlockLayer<'a, B: Gpu, A: DenseArchitecture> {
-    part: &'a mut Part<B, A>,
-    block: &'a mut Part<B, A>,
+struct BlockLayer<'a, B: Gpu> {
+    part: &'a mut Part<B>,
+    block: &'a mut Part<B>,
 }
 
-impl<B: Gpu, A: DenseArchitecture> BlockLayer<'_, B, A> {
+impl<B: Gpu> BlockLayer<'_, B> {
     /// Begins a launch of the block for `rows` and enqueues their input.
     fn begin<'r>(
         &mut self,
@@ -741,7 +742,7 @@ impl<B: Gpu, A: DenseArchitecture> BlockLayer<'_, B, A> {
     }
 }
 
-impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for BlockLayer<'_, B, A> {
+impl<B: Gpu> MtpLayer<B> for BlockLayer<'_, B> {
     fn lag(&self) -> u32 {
         // Cell `i` pairs the residual of cell `i` with the token of cell `i + 1`.
         1
@@ -813,7 +814,7 @@ impl<B: Gpu, A: DenseArchitecture> MtpLayer<B> for BlockLayer<'_, B, A> {
 /// part around it, and the part's layer kernels.
 type WithMtp<'a, B> = (&'a mut Driver<B>, &'a mut dyn MtpLayer<B>, &'a <B as Gpu>::LayerKernels);
 
-impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+impl<B: Gpu> Part<B> {
     /// Runs `f` with the MTP driver and the layer with the part around it;
     /// `None` without the block.
     fn with_mtp<T>(
@@ -977,7 +978,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         };
         let n = env.dims.n_rows as usize;
         let (wide, d) = (block.residual_width() as usize, block.d as usize);
-        let read = |block: &Part<B, A>, at: DevicePtr, values: usize| {
+        let read = |block: &Part<B>, at: DevicePtr, values: usize| {
             let mut bytes = vec![0u8; values * 4];
             let offset = at.as_raw() - block.scratch.ptr().as_raw();
             block

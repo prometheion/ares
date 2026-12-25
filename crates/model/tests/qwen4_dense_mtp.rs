@@ -16,7 +16,7 @@ use ares_model::architectures;
 use ares_model::dense::{Dense, DraftBlock, Harness, Options, Placement, Spread};
 use ares_model::qwen4exp::synthetic::{Shape, Synthetic};
 use ares_model::qwen4exp::{
-    Architecture, Config, LogitRows, MtpState, MtpWeights, Reference, SequenceState, Weights,
+    Config, LogitRows, MtpState, MtpWeights, Reference, SequenceState, Weights,
 };
 use ares_runtime::{GpuConfig, Model, Runtime, RuntimeConfig};
 
@@ -130,10 +130,9 @@ fn pieces_on<D: ares_gpu::GpuDevice>(device: &D, gguf: &Gguf) {
     weights.token_embd.decode_row(token as usize, &mut embedding);
     let want =
         reference.draft_window(&head, &MtpState::new(), rt, &[token], LogitRows::All).unwrap();
-    let mut harness = Harness::<D::Gpu, Architecture>::open_placed(
-        device, &shape, &tensors, &placement, &opts, 1, 512,
-    )
-    .unwrap();
+    let mut harness =
+        Harness::<D::Gpu>::open_placed(device, &shape, &tensors, &placement, &opts, 1, 512)
+            .unwrap();
     let [input, out, mix] = harness.mtp_block_probe(0, rt, &embedding).unwrap();
     let off = |a: &[f32], b: &[f32]| {
         let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
@@ -167,7 +166,7 @@ fn pieces_on<D: ares_gpu::GpuDevice>(device: &D, gguf: &Gguf) {
     // keeps its own), and a page of its own cells, which the model's pages hold behind the
     // model's own cells.
     let bytes = harness.part().mtp_bytes().expect("the part holds the block");
-    let plain = Harness::<D::Gpu, Architecture>::open_placed(
+    let plain = Harness::<D::Gpu>::open_placed(
         device,
         &shape,
         &tensors,
@@ -244,10 +243,9 @@ fn block_on<D: ares_gpu::GpuDevice>(
         let last = &rt[(prompt - 1) * wide..prompt * wide];
         let want = reference.draft_chain(&head, &state, last, tokens[prompt], LINKS).unwrap();
 
-        let mut harness = Harness::<D::Gpu, Architecture>::open_placed(
-            device, &shape, &tensors, &placement, &opts, 1, 512,
-        )
-        .unwrap();
+        let mut harness =
+            Harness::<D::Gpu>::open_placed(device, &shape, &tensors, &placement, &opts, 1, 512)
+                .unwrap();
         let bytes = harness.part().mtp_bytes().expect("the part holds the block");
         let mut at = 0;
         while at < prompt {
@@ -410,10 +408,9 @@ fn steps_on<D: ares_gpu::GpuDevice>(
     let mut wrong = Vec::new();
     for &prompt in prompts {
         let mut text = tokens(prompt + 1, 3 + prompt as u64);
-        let mut harness = Harness::<D::Gpu, Architecture>::open_placed(
-            device, &shape, &tensors, &placement, &opts, 1, 512,
-        )
-        .unwrap();
+        let mut harness =
+            Harness::<D::Gpu>::open_placed(device, &shape, &tensors, &placement, &opts, 1, 512)
+                .unwrap();
         let mut at = 0;
         while at < prompt {
             let n = (prompt - at).min(opts.max_rows as usize);
@@ -563,7 +560,7 @@ fn the_dense_qwen4_writes_with_its_blocks_drafts_what_it_writes_without() {
             mtp: true,
             ..Options::default()
         };
-        let dense = Dense::<Architecture>::new(
+        let dense = Dense::new(
             Gguf::open(&path).unwrap(),
             common::model::byte_tokenizer(None),
             "made",
@@ -677,7 +674,7 @@ fn start_dense(
     path: &std::path::Path,
     (spread, ordinals, pipeline_rows): (&Spread, &[u32], u32),
     near: Option<u32>,
-) -> (Runtime, Arc<Dense<Architecture>>) {
+) -> (Runtime, Arc<Dense>) {
     let pages = 16;
     let options = Options {
         max_rows: 64,
@@ -690,7 +687,7 @@ fn start_dense(
         ..Options::default()
     };
     let dense = Arc::new(
-        Dense::<Architecture>::new(
+        Dense::new(
             Gguf::open(path).unwrap(),
             common::model::byte_tokenizer(None),
             "made",

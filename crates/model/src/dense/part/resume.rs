@@ -29,7 +29,6 @@ use crate::blocks::recurrent;
 use crate::blocks::slots::{
     self, CopyCounts, Declared, GroupDecl, PageArray, PageGroup, Pages, Places, SlotLayout,
 };
-use crate::dense::DenseArchitecture;
 use crate::dense::Shape;
 use crate::dense::placement::Placement;
 
@@ -130,7 +129,7 @@ pub(crate) fn declared(c: &Shape, placement: &Placement, index: usize, opts: &Op
     Declared { checkpoint: checkpoint_bytes(c, placement, index, opts), groups, arrays }
 }
 
-impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+impl<B: Gpu> Part<B> {
     /// The bytes of one checkpoint of this part.
     pub fn checkpoint_bytes(&self) -> u64 {
         self.places.bytes()
@@ -311,7 +310,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     }
 }
 
-impl<B: Gpu, A: DenseArchitecture> slots::Copies<B> for Part<B, A> {
+impl<B: Gpu> slots::Copies<B> for Part<B> {
     fn places(&mut self) -> &mut Places<B> {
         &mut self.places
     }

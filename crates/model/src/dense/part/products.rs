@@ -14,7 +14,6 @@ use super::super::load::{Mat, RecurrentW};
 use super::profile::Phase;
 use super::{Part, StepEnv};
 use crate::blocks::invalid;
-use crate::dense::DenseArchitecture;
 use crate::pipeline::weights::NO_LORA;
 
 /// The prepared forms of an input that the products of a group of matrices
@@ -52,7 +51,7 @@ pub(super) enum Normed {
     Prepared(Prepared),
 }
 
-impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+impl<B: Gpu> Part<B> {
     // --- products ----------------------------------------------------------------
 
     /// Which kernel family multiplies the matrix `m` in the file's layout
@@ -118,7 +117,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         batched: bool,
         n_in: u32,
         n: u32,
-    ) -> impl Iterator<Item = (u32, u32, DevicePtr)> + use<B, A> {
+    ) -> impl Iterator<Item = (u32, u32, DevicePtr)> + use<B> {
         let act_q = self.at(self.s.act_q);
         let per = if batched { MAX_BATCH } else { n.max(1) };
         let stride = B::Kernels::quantized_activation_bytes(n_in, per).next_multiple_of(64);

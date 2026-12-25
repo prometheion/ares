@@ -1,7 +1,7 @@
 //! Loading a dense model, all of it on the devices, through the dense pipeline: a `qwen35`
 //! model (Qwen3.5, Qwen3.8 27B) and a `qwen4exp` file without experts (a dense Qwen4, Q8 of
-//! `docs/dev/architecture/pipelines.md`), one load for every dense architecture
-//! ([`DenseArchitecture`]); what the pipeline does not run of a shape is refused by its name.
+//! `docs/dev/architecture/pipelines.md`), one load for every dense architecture;
+//! what the pipeline does not run of a shape is refused by its name.
 //!
 //! The phases are the skeleton's ([`super::phases`]): the plan, what can be
 //! refused before a device is touched ([`Asked`]); the devices, then on them
@@ -15,7 +15,6 @@
 //! asked without a device. After the load the log states what each part
 //! really took next to the estimate.
 
-use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -24,8 +23,8 @@ use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::dense::{
-    Dense, DenseArchitecture, EmbeddingReport, Estimate, Footprint, Options, Placement, Shape,
-    Spread, checkpoint_bytes, draft_window_limit, fit_shares,
+    Dense, EmbeddingReport, Estimate, Footprint, Options, Placement, Shape, Spread,
+    checkpoint_bytes, draft_window_limit, fit_shares,
 };
 use ares_model::qwen4exp::device::MixtureGpu;
 use ares_model::vision::{self, Projector};
@@ -53,9 +52,9 @@ use crate::plan::{
     SINGLE_DEVICE_MIN_CONTEXT, SplitKind,
 };
 
-/// How the log and the refusals name a model of architecture `A`.
-fn named<A: DenseArchitecture>() -> String {
-    format!("a dense {} model", A::NAME)
+/// How the log and the refusals name the model of `gguf`.
+fn named(gguf: &Gguf) -> String {
+    format!("a dense {} model", gguf.architecture().unwrap_or_default())
 }
 
 /// Why a model of this shape does not draft with a DFlash drafter, where it does not.
@@ -67,8 +66,8 @@ fn no_dflash(shape: &Shape) -> Option<&'static str> {
 
 /// The shape of the model of `gguf` as the load plans with it: its whole context (an attention
 /// with an indexer reads the cells the indexer selects past its dense limit, Q7).
-fn planned<A: DenseArchitecture>(gguf: &Gguf) -> Result<Shape, LoadError> {
-    Ok(Estimate::<A>::new(gguf).map_err(model_error)?.shape().clone())
+fn planned(gguf: &Gguf) -> Result<Shape, LoadError> {
+    Ok(Estimate::new(gguf).map_err(model_error)?.shape().clone())
 }
 
 /// The dense limit of the model's indexer, where its attention has one.
@@ -91,27 +90,25 @@ fn streams_note(shape: &Shape) -> String {
     note
 }
 
-/// Loads a dense model from `gguf`, which is open, with `options` at `site`, of
-/// architecture `A`; `begun` is when the load began. The phases are the skeleton's
-/// ([`phases::run`]).
-pub(super) fn load<A: DenseArchitecture>(
+/// Loads a dense model from `gguf`, which is open, with `options` at `site`; `begun`
+/// is when the load began. The phases are the skeleton's ([`phases::run`]).
+pub(super) fn load(
     gguf: Gguf,
     options: &LoadOptions,
     site: &Site,
     begun: Instant,
 ) -> Result<Loaded, LoadError> {
-    let load = DenseLoad::<A> { gguf, options, site, ordinals: 0, _architecture: PhantomData };
+    let load = DenseLoad { gguf, options, site, ordinals: 0 };
     phases::run(load, options, site, begun)
 }
 
-/// The dense load of a model of architecture `A`, as the skeleton's phases ([`Pipeline`]).
-struct DenseLoad<'a, A> {
+/// The dense load of a model, as the skeleton's phases ([`Pipeline`]).
+struct DenseLoad<'a> {
     gguf: Gguf,
     options: &'a LoadOptions,
     site: &'a Site,
     /// The devices the operator named, or all, as [`hold_devices`] found them.
     ordinals: usize,
-    _architecture: PhantomData<A>,
 }
 
 /// What the plan of a dense load read.
@@ -124,14 +121,14 @@ struct DensePlan {
     lora: Option<Arc<ares_model::lora::LoraSet>>,
 }
 
-impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
+impl Pipeline for DenseLoad<'_> {
     type Plan = DensePlan;
 
     fn plan(&mut self) -> Result<DensePlan, LoadError> {
-        let config = planned::<A>(&self.gguf)?;
+        let config = planned(&self.gguf)?;
         tracing::info!(
             "model: {}, {} blocks of width {}{}, {} tokens, trained for a context of {}, {}",
-            named::<A>(),
+            named(&self.gguf),
             config.n_layer(),
             config.n_embd,
             streams_note(&config),
@@ -139,7 +136,7 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
             config.n_ctx,
             if config.n_nextn == 1 { "with an MTP block" } else { "no MTP block" },
         );
-        let asked = Asked::read::<A>(&self.gguf, &config, self.options, false)?;
+        let asked = Asked::read(&self.gguf, &config, self.options, false)?;
         // Where K and V lie is the attention's kind (Q9): an attention with an indexer reads a
         // bounded number of cells a row, so the K and V of all but the first pages lie in
         // page-locked RAM.
@@ -179,7 +176,7 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
         let tensor_split = held.iter().all(|h| h.device.cuda().is_some());
         let plan = Planning {
             tensor_split,
-            estimate: Estimate::<A>::for_options(&gguf, &part_options).map_err(model_error)?,
+            estimate: Estimate::for_options(&gguf, &part_options).map_err(model_error)?,
             part: &part_options,
             parallel,
             smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(config.n_ctx as u32)),
@@ -280,7 +277,7 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
         let (window, drafts) = (asked.window, asked.drafts());
         let tokenizer = Tokenizer::from_gguf(&gguf).map_err(model_error)?;
         let (chat, template) = chat_options(options, &tokenizer)?;
-        let model = Dense::<A>::new(gguf, tokenizer, name.clone(), &spread, part_options, longest)
+        let model = Dense::new(gguf, tokenizer, name.clone(), &spread, part_options, longest)
             .map_err(model_error)?
             .with_chat_options(chat);
         let model = match (asked.projector, tower_at) {
@@ -297,7 +294,7 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
         let model = Arc::new(model);
 
         Ok(Built {
-            load: DensePlaced::<A> {
+            load: DensePlaced {
                 options,
                 site,
                 parallel,
@@ -310,7 +307,6 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
                 held,
                 heap,
                 name,
-                _architecture: PhantomData,
             },
             model,
             template,
@@ -320,7 +316,7 @@ impl<A: DenseArchitecture> Pipeline for DenseLoad<'_, A> {
 }
 
 /// A dense load once its model is built: what the phases from the budget on need of the plan.
-struct DensePlaced<'a, A> {
+struct DensePlaced<'a> {
     options: &'a LoadOptions,
     site: &'a Site,
     parallel: u32,
@@ -338,13 +334,12 @@ struct DensePlaced<'a, A> {
     /// The cap of the devices' host heap on page-locked memory (Vulkan; `None` on CUDA).
     heap: Option<HeapCap>,
     name: String,
-    _architecture: PhantomData<A>,
 }
 
-impl<A: DenseArchitecture> Placed for DensePlaced<'_, A> {
-    type Model = Dense<A>;
+impl Placed for DensePlaced<'_> {
+    type Model = Dense;
 
-    fn budget(&mut self, model: &Arc<Dense<A>>) -> Result<(Budget, Engine), LoadError> {
+    fn budget(&mut self, model: &Arc<Dense>) -> Result<(Budget, Engine), LoadError> {
         // Host RAM: the step buffers, and where the token embedding table lies in host memory,
         // the table and the rows of a step. A limit below that is refused: the table does not
         // go back to a device, whose memory is what bounds the context. The rest is the prompt
@@ -367,14 +362,14 @@ impl<A: DenseArchitecture> Placed for DensePlaced<'_, A> {
         Ok((budget, engine))
     }
 
-    fn started(&mut self, _model: &Arc<Dense<A>>) {
+    fn started(&mut self, _model: &Arc<Dense>) {
         super::devices::log_pipelines(&self.held);
     }
 
     fn log(
         self,
         runtime: Runtime,
-        model: &Arc<Dense<A>>,
+        model: &Arc<Dense>,
         budget: &Budget,
     ) -> Result<Loaded, LoadError> {
         let (context, pages) = (self.context, self.pages);
@@ -413,7 +408,7 @@ struct Asked {
 impl Asked {
     /// Reads and checks what `options` ask of the model of `gguf`, where a
     /// drafter takes part that is not there yet (`promised`) with that one.
-    fn read<A: DenseArchitecture>(
+    fn read(
         gguf: &Gguf,
         config: &Shape,
         options: &LoadOptions,
@@ -423,26 +418,6 @@ impl Asked {
             return Err(refuse(
                 "--expert-prune does nothing for this model: it has no mixture of experts",
             ));
-        }
-        // An architecture whose layers read or write the residual stream their own way runs on
-        // one device or split by layers (`DenseArchitecture::TENSOR_SPLIT`); a tensor split
-        // and its shares of the attention heads are refused by its name before a device is
-        // touched, as the plan and the part would refuse them after.
-        if !A::TENSOR_SPLIT {
-            if options.split == Some(SplitKind::Tensor) {
-                return Err(refuse(format!(
-                    "--split tensor: a {} model does not run under a tensor split yet; split it \
-                     by layers (--split layer)",
-                    A::NAME
-                )));
-            }
-            if options.attention != AttentionShares::ByContext {
-                return Err(refuse(format!(
-                    "shares of the attention heads are for a tensor split, which a {} model does \
-                     not run yet",
-                    A::NAME
-                )));
-            }
         }
         // Where K and V lie is the attention kind's, read from the metadata as for every
         // pipeline (`plan::AttentionKind`). An indexed attention keeps the K and V of the pages
@@ -464,12 +439,12 @@ impl Asked {
         // The model drafters that take part: all the model has unless the
         // operator names them, the MTP block of the model file or of a file of
         // its own. Nothing speculates without one, the n-gram drafter included.
-        let files = drafter_files(options, A::row())?;
+        let files = drafter_files(options, super::architecture_of(gguf)?)?;
         let mtp_file = match files.mtp {
             Some((path, file)) => {
                 // Read before a device is touched: a block of another model
                 // is refused by name.
-                Estimate::<A>::new(gguf)
+                Estimate::new(gguf)
                     .and_then(|estimate| estimate.with_mtp_file(&file).map(drop))
                     .map_err(|e| refuse(format!("--drafters {}: {e}", path.display())))?;
                 tracing::info!("drafter: the MTP block of {}", path.display());
@@ -489,7 +464,7 @@ impl Asked {
         let dflash = files.dflash;
         if let Some(file) = &dflash {
             if let Some(why) = no_dflash(config) {
-                return Err(refuse(format!("--drafters: {why} ({})", named::<A>())));
+                return Err(refuse(format!("--drafters: {why} ({})", named(gguf))));
             }
             file.config
                 .fits(config.n_embd, config.n_layer(), config.n_vocab)
@@ -586,11 +561,11 @@ impl Asked {
 /// are opened with, the sequences that run at once, and the least context a
 /// device is chosen for (the one asked for, else
 /// [`SINGLE_DEVICE_MIN_CONTEXT`] or the model's own if that is less).
-struct Planning<'a, A: DenseArchitecture> {
+struct Planning<'a> {
     /// Whether the devices' backend has the merges of a tensor split (CUDA). Without them
     /// several devices split by layers.
     tensor_split: bool,
-    estimate: Estimate<'a, A>,
+    estimate: Estimate<'a>,
     part: &'a Options,
     parallel: u32,
     smallest: u32,
@@ -614,7 +589,7 @@ fn multiprocessors_of(devices: &[DeviceFacts]) -> Vec<u32> {
     devices.iter().map(|device| device.multiprocessors).collect()
 }
 
-impl<A: DenseArchitecture> Planning<'_, A> {
+impl Planning<'_> {
     /// What each of `devices` takes with the model placed as `placement`.
     fn footprint_of(&self, placement: &Placement, devices: &[DeviceFacts]) -> Vec<Footprint> {
         let sms = multiprocessors_of(devices);
@@ -696,7 +671,7 @@ impl<A: DenseArchitecture> Planning<'_, A> {
     /// The split, as asked, or one device if one holds the model with a
     /// useful context, else a tensor split, or a split by layers for an
     /// architecture that does not take a tensor split by default
-    /// (`DenseArchitecture::TENSOR_SPLIT_BY_DEFAULT`) and on devices without
+    /// ([`Shape::splits_by_tensor`]) and on devices without
     /// one ([`Planning::tensor_split`]); with why, for the log.
     fn split(
         &self,
@@ -704,6 +679,7 @@ impl<A: DenseArchitecture> Planning<'_, A> {
         devices: &[DeviceFacts],
         named: usize,
     ) -> Result<(SplitKind, &'static str), LoadError> {
+        let by_tensor = self.tensor_split && self.estimate.shape().splits_by_tensor();
         let split = match options.split {
             Some(SplitKind::Single)
                 if options.devices.as_ref().is_some_and(|list| list.len() > 1) =>
@@ -727,7 +703,7 @@ impl<A: DenseArchitecture> Planning<'_, A> {
             }
             Some(kind) => kind,
             None if devices.len() == 1 => SplitKind::Single,
-            None => match (self.alone(devices)?, self.tensor_split && A::TENSOR_SPLIT_BY_DEFAULT) {
+            None => match (self.alone(devices)?, by_tensor) {
                 (Some(_), _) => SplitKind::Single,
                 (None, true) => SplitKind::Tensor,
                 (None, false) => SplitKind::Layer,
@@ -1315,13 +1291,13 @@ pub(crate) struct Outlook {
 
 /// What a load with `options` would do with the model of `gguf` on `devices`, by the same plan. The
 /// options that name files are left out: they are checked when the model is loaded.
-pub(super) fn outlook<A: DenseArchitecture>(
+pub(super) fn outlook(
     gguf: &Gguf,
     options: &LoadOptions,
     devices: &[DeviceFacts],
     backend: plan::Backend,
 ) -> Result<Outlook, LoadError> {
-    let config = planned::<A>(gguf)?;
+    let config = planned(gguf)?;
     let options = LoadOptions {
         drafters: options.drafters.as_ref().filter(|list| list.is_empty()).cloned(),
         window: None,
@@ -1332,12 +1308,12 @@ pub(super) fn outlook<A: DenseArchitecture>(
         expert_prune: None,
         ..options.clone()
     };
-    let asked = Asked::read::<A>(gguf, &config, &options, false)?;
+    let asked = Asked::read(gguf, &config, &options, false)?;
     let part = asked.part_options(&options)?;
     let parallel = asked.parallel;
     let plan = Planning {
         tensor_split: backend != plan::Backend::Vulkan,
-        estimate: Estimate::<A>::for_options(gguf, &part).map_err(model_error)?,
+        estimate: Estimate::for_options(gguf, &part).map_err(model_error)?,
         part: &part,
         parallel,
         smallest: options.context.unwrap_or(SINGLE_DEVICE_MIN_CONTEXT.min(config.n_ctx as u32)),
@@ -1380,13 +1356,9 @@ pub(super) fn outlook<A: DenseArchitecture>(
 /// Refuses what `options` ask of the model of `gguf` that no load would do, before a device is
 /// touched and before the file is there; with a drafter that is not there either when one is
 /// `promised`.
-pub(super) fn check<A: DenseArchitecture>(
-    gguf: &Gguf,
-    options: &LoadOptions,
-    promised: bool,
-) -> Result<(), LoadError> {
-    let config = planned::<A>(gguf)?;
-    Asked::read::<A>(gguf, &config, options, promised)?.part_options(options).map(drop)
+pub(super) fn check(gguf: &Gguf, options: &LoadOptions, promised: bool) -> Result<(), LoadError> {
+    let config = planned(gguf)?;
+    Asked::read(gguf, &config, options, promised)?.part_options(options).map(drop)
 }
 
 /// The plan's line of the split and its shares.
@@ -1461,8 +1433,8 @@ fn log_drafting(options: &LoadOptions, asked: &Asked, held: &[Held], placement: 
 
 /// What each device took, by the parts' reports and the device's own, next to
 /// the estimate (`footprint`).
-fn log_taken<A: DenseArchitecture>(
-    model: &Dense<A>,
+fn log_taken(
+    model: &Dense,
     held: &[Held],
     footprint: &[Footprint],
     parallel: u32,
@@ -1769,7 +1741,7 @@ mod tests {
         };
         let gguf = open("qwen4", dense.bytes_merged(None, true));
         assert!(super::super::is_dense(&gguf).unwrap());
-        let shape = planned::<ares_model::qwen4exp::Architecture>(&gguf).unwrap();
+        let shape = planned(&gguf).unwrap();
         let limit = dense_limit(&shape).expect("the indexer's dense limit");
         assert_eq!(shape.n_ctx, dense.shape.n_ctx);
         assert!(dense.shape.n_ctx > limit, "the made-up model's context passes the limit");
@@ -1788,7 +1760,7 @@ mod tests {
 
     /// Review B of the mixture pipeline's part 2, finding 1, and Q10: where no single device holds
     /// a dense Qwen4 the load chooses a split by layers (its tensor split decodes faster and reads
-    /// prompts slower: `DenseArchitecture::TENSOR_SPLIT_BY_DEFAULT`); `--split tensor` and shares
+    /// prompts slower: `Shape::splits_by_tensor`); `--split tensor` and shares
     /// of the attention heads put it under a tensor split.
     #[test]
     fn a_dense_qwen4_no_single_device_holds_is_split_by_layers_unless_asked() {
@@ -1870,7 +1842,6 @@ mod tests {
     /// the keys and page 0 beside the weights holds the model alone.
     #[test]
     fn a_dense_qwen4s_context_takes_its_k_and_v_from_ram_and_its_near_pages_from_vram() {
-        use ares_model::qwen4exp::Architecture;
         use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
         let made = Synthetic { shape: Made::small_dense_kernels(), ..Synthetic::small(5) };
         let path = std::env::temp_dir()
@@ -1878,15 +1849,15 @@ mod tests {
         std::fs::write(&path, made.bytes_merged(None, true)).unwrap();
         let gguf = Gguf::open(&path).unwrap();
         assert!(plan::AttentionKind::of(&gguf).kv_in_ram());
-        let config = planned::<Architecture>(&gguf).unwrap();
+        let config = planned(&gguf).unwrap();
         let options = LoadOptions::new("dense.gguf");
-        let asked = Asked::read::<Architecture>(&gguf, &config, &options, false);
+        let asked = Asked::read(&gguf, &config, &options, false);
         // Without the MTP block's drafts, whose head keeps every row of this small vocabulary on
         // the device, the host stages the table's rows: the table lies in page-locked RAM.
         let part = Options { mtp: false, ..asked.unwrap().part_options(&options).unwrap() };
         let plan = Planning {
             tensor_split: true,
-            estimate: Estimate::<Architecture>::for_options(&gguf, &part).unwrap(),
+            estimate: Estimate::for_options(&gguf, &part).unwrap(),
             part: &part,
             parallel: 1,
             smallest: 1024,
@@ -1982,16 +1953,15 @@ mod tests {
     /// not at the first step that drafts so many rows.
     #[test]
     fn a_window_past_the_exact_cells_is_refused_at_the_load() {
-        use ares_model::muse_glimmer::Architecture;
         let named = ares_hub::table::named("muse-glimmer").unwrap();
         let (header, bytes) = named.header(named.quant("UD-IQ2_XXS").unwrap(), false);
         let gguf = Gguf::hollow(&header, bytes).unwrap();
-        let config = planned::<Architecture>(&gguf).unwrap();
+        let config = planned(&gguf).unwrap();
         let read = |kv: CacheFormat, window: u32| {
             let (kv, window) = (Some((kv, kv)), Some(window));
             let options = LoadOptions { kv, window, ..LoadOptions::new("m.gguf") };
             // A drafter is promised: it is fetched later.
-            Asked::read::<Architecture>(&gguf, &config, &options, true).map(drop)
+            Asked::read(&gguf, &config, &options, true).map(drop)
         };
         assert!(read(CacheFormat::Q7, 32).is_ok() && read(CacheFormat::Q8, 200).is_ok());
         assert!(read(CacheFormat::Q4, 128).is_ok());
@@ -2005,18 +1975,17 @@ mod tests {
     /// without a tower in VRAM the first device that holds the model takes it, as ever.
     #[test]
     fn a_model_no_device_holds_beside_its_image_tower_is_split() {
-        use ares_model::muse_glimmer::Architecture;
         let named = ares_hub::table::named("muse-glimmer").unwrap();
         let (header, bytes) = named.header(named.quant("UD-IQ2_XXS").unwrap(), false);
         let gguf = Gguf::hollow(&header, bytes).unwrap();
-        let config = planned::<Architecture>(&gguf).unwrap();
+        let config = planned(&gguf).unwrap();
         let options =
             LoadOptions { context: Some(8192), parallel: Some(1), ..LoadOptions::new("m.gguf") };
-        let asked = Asked::read::<Architecture>(&gguf, &config, &options, false);
+        let asked = Asked::read(&gguf, &config, &options, false);
         let part = asked.unwrap().part_options(&options).unwrap();
         let planning = |tower| Planning {
             tensor_split: true,
-            estimate: Estimate::<Architecture>::for_options(&gguf, &part).unwrap(),
+            estimate: Estimate::for_options(&gguf, &part).unwrap(),
             part: &part,
             parallel: 1,
             smallest: 8192,
@@ -2038,7 +2007,7 @@ mod tests {
                 DeviceFacts { ordinal: 1, room: rooms[1], ..device(None) },
             ]
         };
-        let split = |plan: &Planning<'_, Architecture>, devices: &[DeviceFacts]| {
+        let split = |plan: &Planning<'_>, devices: &[DeviceFacts]| {
             plan.split(&options, devices, 2).unwrap().0
         };
         let just = model + tower / 2;

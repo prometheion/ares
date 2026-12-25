@@ -26,7 +26,7 @@ use ares_cuda::{
     Device, DeviceBuffer, ENTRY_CELLS, Kernels, Precision, Segment, StepRecord, Stream, Wait,
 };
 use ares_gguf::Gguf;
-use ares_model::qwen35::device::{
+use ares_model::dense::{
     MtpChain, MtpStep, Options, PAGE_ENTRY, Part, PartSetup, Placement, StepEnv, page_bytes,
 };
 use ares_model::qwen35::{Config, Weights};

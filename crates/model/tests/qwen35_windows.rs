@@ -25,8 +25,7 @@ use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Precision, Segment, StateFormat};
 use ares_gguf::Gguf;
 use ares_gpu::{Gpu, GpuDevice};
-use ares_model::qwen35::Architecture;
-use ares_model::qwen35::device::{Harness, Options};
+use ares_model::dense::{Harness, Options};
 use ares_model::qwen35::{Config, Weights};
 use common::gpu::gpu;
 use common::helpers::Rng;
@@ -364,7 +363,7 @@ macro_rules! on_every_backend {
     };
 }
 
-type Rig<D> = ares_model::dense::Harness<<D as GpuDevice>::Gpu, Architecture>;
+type Rig<D> = ares_model::dense::Harness<<D as GpuDevice>::Gpu>;
 
 /// A sliding layer kept in a per-sequence ring gives the logits and the
 /// stored state of the same layer kept in full-context pages: two made-up

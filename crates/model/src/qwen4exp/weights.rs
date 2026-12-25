@@ -927,8 +927,8 @@ impl<'g> Weights<'g> {
 /// attention with its indexer, both halves behind their stream mixers.
 fn dense_layer(l: Layer<'_>) -> Result<crate::dense::LayerTensors<'_>> {
     use crate::dense::{
-        AttentionTensors, FfnTensors, IndexerTensors, LayerStreams, LayerTensors, MixerTensors,
-        RecurrentTensors,
+        AttentionTensors, FfnTensors, GateTensors, IndexerTensors, LayerStreams, LayerTensors,
+        MixerTensors, RecurrentTensors,
     };
     let ffn = match l.ffn {
         FeedForwardWeights::Dense(d) => FfnTensors { gate: d.gate, up: d.up, down: d.down },
@@ -953,12 +953,12 @@ fn dense_layer(l: Layer<'_>) -> Result<crate::dense::LayerTensors<'_>> {
         }
         Mixer::Attention(a) => MixerTensors::Attention(AttentionTensors {
             q: a.q,
-            gate: None,
+            gate: GateTensors::InQuery,
             k: a.k,
             v: a.v,
             out: a.out,
-            q_norm: a.q_norm,
-            k_norm: a.k_norm,
+            q_norm: Some(a.q_norm),
+            k_norm: Some(a.k_norm),
             indexer: Some(IndexerTensors {
                 q: a.indexer_q,
                 k: a.indexer_k,

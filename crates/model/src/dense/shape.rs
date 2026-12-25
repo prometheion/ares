@@ -1,15 +1,10 @@
-//! The shape of a dense model: the table an architecture fills from its file's
-//! configuration and that the dense pipeline reads to place the model, estimate
-//! its memory, size its pages, checkpoints and scratch, and build its parts.
-//! Besides Qwen3.5's layers it describes what the dense Qwen4 adds (Q4 of
-//! `docs/dev/architecture/pipelines.md`, "Qwen4 dense"): a residual of several
-//! streams with a stream mixer of a low rank, attention layers whose cells an
-//! indexer picks, and a feed-forward width per layer.
-//! The pipeline's sizes and placements read only this (step 4 of
-//! `docs/dev/architecture/pipelines.md`); an architecture's configuration is
-//! kept only to call the architecture's own code (its tensors, until step 5)
-//! and for the server. `qwen35::Config::shape` fills this one for Qwen3.5 and
-//! Qwen3.8 dense.
+//! The shape of a model: the half of its description that is no tensor
+//! ([`Tensors`](super::Tensors) is the other). An architecture fills it from its file's
+//! metadata ([`crate::architectures`]), and the dense pipeline reads nothing else to place the
+//! model, estimate its memory, size its pages, checkpoints and scratch, and build its parts. It
+//! says what a tensor cannot say: sizes, the kind of every layer, constants. What follows from it
+//! is asked of it ([`Shape::has_experts`], [`Shape::draft_trees`], [`Shape::splits_by_tensor`])
+//! and not declared beside it.
 
 use ares_core::GgmlType;
 use ares_gpu::{CacheFormat, ENTRY_CELLS, OutputGate};
@@ -265,6 +260,22 @@ impl Shape {
         (0..self.n_layer()).find_map(|layer| self.indexer(layer))
     }
 
+    /// Whether draft trees are verified in the shared blocks, or chains alone. With a sliding
+    /// window chains alone: the rows of a tree read their window over the cells of other rows,
+    /// and a ring of a sliding layer has no commit for the cells of an accepted path.
+    pub fn draft_trees(&self) -> bool {
+        (0..self.n_layer()).all(|layer| self.window(layer).is_none())
+    }
+
+    /// Whether a load that has to split the model and is not told how takes a tensor split
+    /// (otherwise a split by layers). A residual of one stream does. With several, whose stream
+    /// mixers and indexers every device computes whole, the tensor split decodes 18 % faster than
+    /// the split by layers and reads prompts 1.4 to 1.5 times slower (measured on T3 on an RTX
+    /// 4070 with an RTX 3060, docs/dev/experiments/pipelines.md, 2026-12-16): only when asked.
+    pub fn splits_by_tensor(&self) -> bool {
+        self.n_stream == 1
+    }
+
     /// The longest sequence (in cells) in which a draft tree is verified: past the dense limit of
     /// an indexer a row reads the cells it selects, and there chains are verified, not trees.
     /// `None`: a tree can be verified anywhere.
@@ -420,6 +431,24 @@ mod tests {
         assert!(shape.ringed(0, 512) && shape.ringed(2, 512));
         assert!(!shape.ringed(3, 512), "a global layer stays in the pages");
         assert!(!small.ringed(0, 512));
+    }
+
+    /// What follows from the shape is asked of it: a window anywhere verifies chains and no
+    /// trees, several streams split by layers unless asked, and experts or an n-gram table are
+    /// refused by their names.
+    #[test]
+    fn the_shape_answers_what_follows_from_it() {
+        let mut shape = sliding_shape(1 << 20);
+        assert!(!shape.draft_trees() && shape.splits_by_tensor());
+        shape.windows = Vec::new();
+        shape.n_stream = 3;
+        assert!(shape.draft_trees() && !shape.splits_by_tensor());
+        assert_eq!(shape.check_dense(), Ok(()));
+        shape.lookup = Some(Lookup { rows: 64, row_dim: 32, ty: GgmlType::F32 });
+        let refused = |shape: &Shape| shape.check_dense().unwrap_err().to_string();
+        assert!(refused(&shape).contains("the n-gram block (ple.*)"));
+        shape.ff[2] = 0;
+        assert!(shape.has_experts() && refused(&shape).ends_with("without experts"));
     }
 
     /// A model whose rotated layers are all windowed (Muse Glimmer's layout: the global

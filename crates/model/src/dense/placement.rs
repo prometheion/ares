@@ -224,7 +224,7 @@ pub(super) fn layer_parts(l: &crate::dense::LayerTensors<'_>) -> (u64, u64) {
             }
             MixerTensors::Attention(a) => {
                 matrix_bytes(&a.q)
-                    + a.gate.as_ref().map_or(0, matrix_bytes)
+                    + a.gate.own().map_or(0, matrix_bytes)
                     + matrix_bytes(&a.k)
                     + matrix_bytes(&a.v)
                     + matrix_bytes(&a.out)

@@ -23,7 +23,7 @@ use ares_api::{
 };
 use ares_cuda::{Device, DeviceBuffer, Precision, Wait, device_count};
 use ares_gguf::Gguf;
-use ares_model::qwen35::device::{Options, Qwen35, Spread};
+use ares_model::dense::{Dense, Options, Spread};
 use ares_runtime::testing::{Failure, Fault, Faulty};
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig, RuntimeError};
 use ares_tokenizer::Tokenizer;
@@ -47,7 +47,7 @@ fn model_path() -> Option<common::ModelFile> {
     Some(common::synthetic_qwen35_path())
 }
 
-fn model(path: &Path, fault: Fault) -> Faulty<Qwen35> {
+fn model(path: &Path, fault: Fault) -> Faulty<Dense> {
     // The server's products: with them the tensor split exchanges its halves
     // through the f16 wire, the path whose merge waits on flags and hangs when
     // a part fails. Two sequences beside each other and alone then give the
@@ -63,7 +63,7 @@ fn model(path: &Path, fault: Fault) -> Faulty<Qwen35> {
     let gguf = Gguf::open(path).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
     let inner =
-        Qwen35::new(gguf, tokenizer, "q", &Spread::Tensor(vec![0.5, 0.5]), options, 1024).unwrap();
+        Dense::new(gguf, tokenizer, "q", &Spread::Tensor(vec![0.5, 0.5]), options, 1024).unwrap();
     Faulty::new(inner, fault)
 }
 

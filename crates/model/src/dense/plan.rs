@@ -15,8 +15,6 @@
 //!
 //! [`Dense::new`]: super::Dense::new
 
-use std::marker::PhantomData;
-
 use ares_core::units::MIB;
 use ares_gguf::Gguf;
 
@@ -29,10 +27,9 @@ use super::placement::{
     stream_mixer_bytes, streams_block_bytes,
 };
 use super::runtime::Spread;
-use crate::architectures::Error;
+use crate::architectures::{self, Architecture, Error};
 use crate::blocks::indexer::SCORE_ROWS;
-use crate::dense::arch::check_split;
-use crate::dense::{DenseArchitecture, DraftBlock, Shape, Tensors};
+use crate::dense::{DraftBlock, Shape, Tensors};
 
 /// What the parts of a model take on one device, by estimate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -111,36 +108,37 @@ pub struct Whole {
     pub per_device: u64,
 }
 
-/// A model file of architecture `A` read for the plan: the shape the pipeline reads and the
+/// A model file read for the plan: the shape the pipeline reads and the
 /// tensors by role (no weight is read).
-pub struct Estimate<'a, A: DenseArchitecture> {
+pub struct Estimate<'a> {
     gguf: &'a Gguf,
     shape: Shape,
     tensors: Tensors<'a>,
-    architecture: PhantomData<A>,
+    architecture: &'static Architecture,
 }
 
-impl<A: DenseArchitecture> std::fmt::Debug for Estimate<'_, A> {
+impl std::fmt::Debug for Estimate<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Estimate").field("shape", &self.shape).finish_non_exhaustive()
     }
 }
 
-impl<'a, A: DenseArchitecture> Estimate<'a, A> {
+impl<'a> Estimate<'a> {
     /// Reads the shape and the tensor table of `gguf`. What the dense pipeline does not run of it
     /// is refused by name.
     pub fn new(gguf: &'a Gguf) -> Result<Self, Error> {
-        let shape = (A::row().shape)(gguf)?;
+        let architecture = architectures::read(gguf)?;
+        let shape = (architecture.shape)(gguf)?;
         shape.check_dense().map_err(Error::of)?;
-        let tensors = (A::row().tensors)(gguf)?;
-        Ok(Self { gguf, shape, tensors, architecture: PhantomData })
+        let tensors = (architecture.tensors)(gguf)?;
+        Ok(Self { gguf, shape, tensors, architecture })
     }
 
     /// The same with the MTP block of `file` (for `qwen35`, architecture
     /// [`crate::qwen35::MTP_ARCHITECTURE`]) in place of the model file's: a
     /// file that is no MTP block of this model is refused by what it is.
     pub fn with_mtp_file(mut self, file: &'a Gguf) -> Result<Self, Error> {
-        self.tensors.mtp = Some(A::row().block_of(file, self.gguf)?);
+        self.tensors.mtp = Some(self.architecture.block_of(file, self.gguf)?);
         Ok(self)
     }
 
@@ -151,6 +149,11 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
             Some(file) => estimate.with_mtp_file(file),
             None => Ok(estimate),
         }
+    }
+
+    /// Its row in the table of architectures.
+    pub fn architecture(&self) -> &'static Architecture {
+        self.architecture
     }
 
     /// The model's shape, as the pipeline reads it.
@@ -188,7 +191,6 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
     ) -> std::result::Result<Placement, PlacementError> {
         let c = &self.shape;
         let placement = spread.place(c, &self.tensors)?;
-        check_split::<A>(placement.split).map_err(PlacementError)?;
         let drafts = options.window_rows > 1;
         let mtp = (c.n_nextn == 1 || options.mtp_file.is_some()) && options.mtp;
         let vocabulary = options.draft_vocabulary.as_deref();
@@ -223,8 +225,7 @@ impl<'a, A: DenseArchitecture> Estimate<'a, A> {
         let (c, w) = (&self.shape, &self.tensors);
         let r = &c.recurrent;
         let a = &c.attention;
-        // The trees the model's drafters offer (`DenseArchitecture::DRAFT_TREES`).
-        let trees = options.trees && A::DRAFT_TREES;
+        let trees = options.trees && c.draft_trees();
         let (d, f) = (c.n_embd as u64, c.widest_ff() as u64);
         let (kd, vd, cd) = (r.key_dim() as u64, r.value_dim() as u64, r.conv_dim() as u64);
         let (hq, hkv) = ((a.n_head * a.head_dim) as u64, (a.n_head_kv * a.head_dim) as u64);
@@ -679,7 +680,7 @@ mod tests {
         let pages = context.div_ceil(ares_cuda::ENTRY_CELLS) + parallel;
         for (kv, fits) in [(CacheFormat::Q5, true), (CacheFormat::F16, false)] {
             let options = options(kv);
-            let estimate = crate::qwen35::device::Estimate::new(&gguf).unwrap();
+            let estimate = crate::dense::Estimate::new(&gguf).unwrap();
             let attention = estimate
                 .attention_for_context(
                     &options,

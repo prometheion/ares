@@ -1,4 +1,4 @@
-//! The operations a dense architecture's layer graph is built from ([`DenseArchitecture`]),
+//! The operations the halves of a layer are built from,
 //! besides the products, the gated norm and SwiGLU of `products.rs`: where a half's input
 //! and result are, the half's normed input and the head's, the recurrent block's inputs and
 //! window, and the attention's preparation, append and attend. Each wraps the pipeline's state
@@ -9,17 +9,15 @@ use ares_gpu::{AttentionShape, DeviceBuffer as _, DevicePtr, Gpu, RecurrentShape
 use ares_gpu::{Kernels as _, LayerKernels as _, PlanBuffers as _};
 use ares_runtime::ModelError;
 
-use super::super::load::{AttentionW, Mat, RecurrentW};
+use super::super::load::{AttentionW, BlockW, Mat, RecurrentW};
 use super::graph::Half;
 use super::profile::Phase;
 use super::scratch::Scratch;
 use super::{AttentionAt, Part, Prepared, RecurrentAt, StepEnv};
 use crate::blocks::invalid;
 use crate::blocks::recurrent::Inputs;
-use crate::dense::DenseArchitecture;
-use crate::dense::arch::{HalfKind, LayerHalf};
 
-impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+impl<B: Gpu> Part<B> {
     /// The offsets of the step's scratch, whose working buffers a layer graph writes its
     /// intermediate rows to ([`Part::rows`]).
     pub(crate) fn buffers(&self) -> Scratch {
@@ -31,28 +29,21 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.rows(self.s.p, self.d)
     }
 
-    /// The RMS norm of the residual stream with the weight of `half`, prepared for the half's
-    /// products ([`DenseArchitecture::read_half`]'s default).
-    pub(crate) fn normed_half(
+    /// The RMS norm of the residual stream with the weight of `half` of `block`, prepared for the
+    /// half's products.
+    pub(super) fn normed_half(
         &mut self,
         env: &StepEnv<'_, B>,
-        half: &LayerHalf<'_>,
+        block: &BlockW,
+        half: Half,
     ) -> Result<(), ModelError> {
-        let (block, which) = match &half.kind {
-            HalfKind::Recurrent { block, .. } | HalfKind::Attention { block, .. } => {
-                (*block, Half::Mixer)
-            }
-            HalfKind::Ffn { block, .. } => (*block, Half::Ffn),
-        };
-        // The half was built from the block's weights of this device, so they read it.
-        let readers =
-            self.readers(block, which).ok_or_else(|| invalid("a half with no readers"))?;
+        let readers = self.readers(block, half).ok_or_else(|| invalid("a half with no readers"))?;
         // SAFETY: the weight is a norm of `d` values in this device's arena.
         unsafe { self.normed_input(env, readers.weight, readers.mats()) }
     }
 
     /// The rows whose logits are wanted, gathered from the residual stream with the output
-    /// norm into the head's input ([`DenseArchitecture::read_head`]'s default).
+    /// norm into the head's input.
     pub(crate) fn normed_head(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         let (stream, dims) = (env.stream, env.dims);
         // SAFETY: `picked` holds `logit_rows` rows of `d` values and `n_out` is at most
@@ -165,8 +156,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.eps,
                 qg,
                 k_raw,
-                self.w.at(a.q_norm),
-                self.w.at(a.k_norm),
+                a.q_norm.map(|norm| self.w.at(norm)),
+                a.k_norm.map(|norm| self.w.at(norm)),
                 rope,
                 q,
                 gate,
@@ -300,11 +291,6 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         self.w.at(offset)
     }
 
-    /// The RMS epsilon of the model's pre-norms.
-    pub(crate) fn rms_eps(&self) -> f32 {
-        self.eps
-    }
-
     /// RMS-normalises `rows` rows of `n` f32 values from `x` to `y` with an optional weight.
     ///
     /// # Safety
@@ -324,6 +310,30 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
     ) -> Result<(), ModelError> {
         // SAFETY: the caller's contract.
         Ok(unsafe { self.kernels.rms_norm_f32(stream, x, weight, y, n, rows, eps) }?)
+    }
+
+    /// Norms the embedding rows of the step at `x` in place, without a weight, for a model whose
+    /// embeddings pass through a norm before the first layer ([`crate::dense::Shape::embedding_norm`]).
+    pub(crate) fn norm_embedding(
+        &self,
+        env: &StepEnv<'_, B>,
+        x: DevicePtr,
+    ) -> Result<(), ModelError> {
+        if !self.embedding_norm {
+            return Ok(());
+        }
+        // SAFETY: `x` holds the step's rows of `d` values on the stream's device.
+        unsafe {
+            self.normalise_rows(
+                env.stream,
+                x,
+                DevicePtr::NULL,
+                x,
+                self.d,
+                env.dims.n_rows,
+                self.eps,
+            )
+        }
     }
 
     /// Applies the post-norm with `weight` in place to the partial rows of the step.

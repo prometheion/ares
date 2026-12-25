@@ -14,7 +14,6 @@ pub mod reference;
 pub mod synthetic;
 pub mod weights;
 
-pub use arch::Architecture;
 pub use config::{Config, FeedForward, NGRAM_TABLE, SelectionRule};
 pub use error::{Error, Result};
 pub use reference::{

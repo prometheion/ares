@@ -1,5 +1,6 @@
-//! The tensors of a dense model by role: what the pipeline reads of a model's weights. The
-//! architecture fills the table from its file (`qwen35::Weights` turns into it); the names in
+//! The tensors of a dense model by role, the other half of its description beside
+//! [`Shape`](super::Shape). A role a model may lack is an `Option`: there is no second flag that
+//! could disagree. An architecture fills the table from its file (`qwen35::Weights` turns into it); the names in
 //! the file and the checks of their shapes are the architecture's. How a role is laid out on a
 //! device and cut under a split (rows by heads, columns, whole) is the pipeline's, from the
 //! role's kind (`load.rs`, `placement.rs`).
@@ -119,25 +120,45 @@ pub struct RecurrentTensors<'g> {
     pub out: Matrix<'g>,
 }
 
-/// The tensors of an attention block with a gated output.
+/// Where the output gate of an attention block is.
+#[derive(Clone, Debug)]
+pub enum GateTensors<'g> {
+    /// In the queries' matrix, `n_embd` to `n_head * head_dim * 2`: per head its query, then its
+    /// gate.
+    InQuery,
+    /// In a matrix of its own, `n_embd` to `n_head * head_dim`, which reads the same normed input.
+    Own(Matrix<'g>),
+    /// Nowhere: the output is not gated.
+    None,
+}
+
+impl<'g> GateTensors<'g> {
+    /// The matrix of its own, where it has one.
+    pub fn own(&self) -> Option<&Matrix<'g>> {
+        match self {
+            Self::Own(gate) => Some(gate),
+            Self::InQuery | Self::None => None,
+        }
+    }
+}
+
+/// The tensors of an attention block.
 #[derive(Clone, Debug)]
 pub struct AttentionTensors<'g> {
-    /// The query and the output gate, `n_embd` to `n_head * head_dim * 2`: per head its query,
-    /// then its gate.
+    /// The queries, `n_embd` to `n_head * head_dim`, or twice as much with the gate in them.
     pub q: Matrix<'g>,
-    /// A separate output gate, `n_embd` to `n_head * head_dim`, for an architecture that
-    /// projects the gate from the same normed input on its own (`None`: the gate is in `q`).
-    pub gate: Option<Matrix<'g>>,
+    /// The output gate.
+    pub gate: GateTensors<'g>,
     /// The keys, `n_embd` to `n_head_kv * head_dim`.
     pub k: Matrix<'g>,
     /// The values, `n_embd` to `n_head_kv * head_dim`.
     pub v: Matrix<'g>,
     /// The output projection, `n_head * head_dim` to `n_embd`.
     pub out: Matrix<'g>,
-    /// The weight of the norm over each query head.
-    pub q_norm: Vec<f32>,
-    /// The weight of the norm over each key head.
-    pub k_norm: Vec<f32>,
+    /// The weight of the norm over each query head (`None`: the queries are not normed).
+    pub q_norm: Option<Vec<f32>>,
+    /// The weight of the norm over each key head (`None`: the keys are not normed).
+    pub k_norm: Option<Vec<f32>>,
     /// The indexer whose selection a row past its dense limit reads, where the attention has
     /// one ([`super::shape::Indexer`]).
     pub indexer: Option<IndexerTensors<'g>>,
@@ -194,7 +215,7 @@ pub struct MtpTensors<'g> {
     pub head: Option<Matrix<'g>>,
 }
 
-/// The MTP block of a model in the form its builder gives it.
+/// The MTP block of a model in one of two forms.
 #[derive(Clone, Debug)]
 pub enum DraftBlock<'g> {
     /// A layer of its own kind, which the dense part's MTP layer computes (`part/mtp.rs`):

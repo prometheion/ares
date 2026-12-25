@@ -110,19 +110,17 @@ fn the_reference_commits_a_prefix_and_continues_the_same_way() {
 
 /// A model with sliding-window layers verifies chains only: the rows of a draft tree would read
 /// their window over the cells of other rows, and a ring has no commit for the cells of an
-/// accepted path (`DenseArchitecture::DRAFT_TREES`). Its plan keeps no memory for trees, whatever
+/// accepted path (`Shape::draft_trees`). Its plan keeps no memory for trees, whatever
 /// the options ask for, where a model that verifies trees keeps the K/V rows of the commit.
 #[test]
 fn a_glimmer_plan_keeps_no_tree_memory() {
-    use ares_model::dense::{DenseArchitecture, Estimate, Options, Spread};
-    use ares_model::muse_glimmer::Architecture;
+    use ares_model::dense::{Estimate, Options, Spread};
 
-    const { assert!(!Architecture::DRAFT_TREES) };
-    const { assert!(ares_model::qwen35::Architecture::DRAFT_TREES) };
     let dir = TempDir::new("trees");
     let bytes = Shape::small(&[true, true, false, true], 4).bytes();
     let gguf = Gguf::open(dir.file("model.gguf", &bytes)).unwrap();
-    let estimate = Estimate::<Architecture>::new(&gguf).unwrap();
+    let estimate = Estimate::new(&gguf).unwrap();
+    assert!(!estimate.shape().draft_trees());
     let plan = |trees: bool| {
         let options = Options { window_rows: 16, logit_rows: 16, trees, ..Options::default() };
         estimate.footprint_of(&Spread::Single, &options, 2, &[46]).unwrap()

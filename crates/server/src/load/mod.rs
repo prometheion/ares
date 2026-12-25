@@ -126,27 +126,6 @@ pub(crate) fn is_dense(gguf: &Gguf) -> Result<bool, LoadError> {
     Ok(pipeline_of(gguf)? == PipelineKind::Dense)
 }
 
-/// Runs `$run` with `$A` the type of the dense architecture of `$gguf`.
-macro_rules! as_architecture {
-    ($gguf:expr, $A:ident => $run:expr) => {
-        match $gguf.architecture() {
-            Some(ares_model::muse_glimmer::config::ARCHITECTURE) => {
-                type $A = ares_model::muse_glimmer::Architecture;
-                $run
-            }
-            Some(ares_model::qwen4exp::config::ARCHITECTURE) => {
-                type $A = ares_model::qwen4exp::Architecture;
-                $run
-            }
-            _ => {
-                type $A = ares_model::qwen35::Architecture;
-                $run
-            }
-        }
-    };
-}
-use as_architecture;
-
 /// Why a model could not be loaded.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -649,7 +628,7 @@ pub(crate) mod outlook {
         devices: &[DeviceFacts],
         backend: crate::plan::Backend,
     ) -> Result<Dense, LoadError> {
-        super::as_architecture!(gguf, A => dense::outlook::<A>(gguf, options, devices, backend))
+        dense::outlook(gguf, options, devices, backend)
     }
 
     /// A mixture of experts.
@@ -681,9 +660,7 @@ pub(crate) mod outlook {
             return Ok(());
         }
         match super::pipeline_of(gguf)? {
-            PipelineKind::Dense => {
-                super::as_architecture!(gguf, A => dense::check::<A>(gguf, options, promised))
-            }
+            PipelineKind::Dense => dense::check(gguf, options, promised),
             PipelineKind::Mixture => qwen4exp::check(gguf, options, promised),
         }
     }
@@ -792,7 +769,7 @@ fn load_until(
     match pipeline_of(&gguf)? {
         PipelineKind::Dense => {
             tracing::info!("load: a {architecture} file without experts, on the dense pipeline");
-            as_architecture!(&gguf, A => dense::load::<A>(gguf, options, site, begun))
+            dense::load(gguf, options, site, begun)
         }
         PipelineKind::Mixture => qwen4exp::load(gguf, options, site, stop, begun),
     }

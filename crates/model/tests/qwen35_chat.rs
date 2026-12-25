@@ -1,7 +1,7 @@
 //! The chat prompt of `qwen35` as the engine builds it for a request: the
 //! reasoning of an assistant message, the variables of a request, and what the
 //! model's template declares. Nothing here touches a device: the model is set
-//! up (`Qwen35::new`) and asked for tokens.
+//! up (`Dense::new`) and asked for tokens.
 //!
 //! The model is the synthetic `qwen35` file with a byte-level vocabulary and
 //! Qwen3.5's chat template (`ares_model::qwen35::synthetic`). Its template
@@ -12,7 +12,7 @@ use std::path::Path;
 
 use ares_api::{ChatFormat, Json, Message, Prompt, Role};
 use ares_gguf::Gguf;
-use ares_model::qwen35::device::{Options, Qwen35, Spread};
+use ares_model::dense::{Dense, Options, Spread};
 use ares_model::qwen35::synthetic::Shape;
 use ares_runtime::Model;
 use ares_testing::synthetic::qwen35_file;
@@ -23,10 +23,10 @@ fn path() -> ModelFile {
     qwen35_file(Shape::byte_vocab())
 }
 
-fn model(path: &Path, chat: ChatOptions) -> Qwen35 {
+fn model(path: &Path, chat: ChatOptions) -> Dense {
     let gguf = Gguf::open(path).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
-    Qwen35::new(gguf, tokenizer, "q", &Spread::Single, Options::default(), 4096)
+    Dense::new(gguf, tokenizer, "q", &Spread::Single, Options::default(), 4096)
         .unwrap()
         .with_chat_options(chat)
 }

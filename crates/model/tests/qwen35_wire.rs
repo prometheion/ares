@@ -19,7 +19,7 @@ use ares_api::{
     Engine, Event, EventSink, GenerateRequest, Message, Prompt, RequestId, Role, Sampling, Usage,
 };
 use ares_cuda::{Device, Precision, Wait, device_count};
-use ares_model::qwen35::device::{Options, Qwen35, Spread};
+use ares_model::dense::{Dense, Options, Spread};
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig};
 use ares_tokenizer::ChatOptions;
 use common::gpu::enabled;
@@ -287,7 +287,7 @@ fn what_each_drafter_is_worth_on_the_27b() {
     let context = 4096;
     let (gguf, tokenizer) = common::opened(&path);
     let model = Arc::new(
-        Qwen35::new(gguf, tokenizer, "q", &Spread::Tensor(vec![0.625, 0.375]), options, context)
+        Dense::new(gguf, tokenizer, "q", &Spread::Tensor(vec![0.625, 0.375]), options, context)
             .unwrap()
             .with_chat_options(ChatOptions { enable_thinking: false, ..ChatOptions::default() }),
     );
@@ -362,8 +362,7 @@ fn more_requests_than_fit_wait_in_line_and_all_answer() {
         ..Options::default()
     };
     let (gguf, tokenizer) = common::opened(&path);
-    let model =
-        Arc::new(Qwen35::new(gguf, tokenizer, "q", &Spread::Single, options, 1024).unwrap());
+    let model = Arc::new(Dense::new(gguf, tokenizer, "q", &Spread::Single, options, 1024).unwrap());
     // Six pages of 128 cells. A request is charged for its prompt (a page)
     // and for the 120 tokens it may write (a page): three fit, six ask.
     let config = RuntimeConfig {

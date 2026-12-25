@@ -37,7 +37,6 @@ use ares_runtime::ModelError;
 use super::graph::{Half, Readers};
 use super::{Exchange, Group, Normed, Options, Part, Phase, Prepared, StepEnv, invalid};
 use crate::blocks::rows;
-use crate::dense::DenseArchitecture;
 use crate::dense::load::BlockW;
 use crate::pipeline::weights::NO_LORA;
 
@@ -59,7 +58,7 @@ fn paths<'a, B: Gpu>(env: &StepEnv<'a, B>) -> Result<&'a Exchange<'a, B>, ModelE
     env.exchange.ok_or_else(|| invalid("a tensor split needs the paths between devices"))
 }
 
-impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+impl<B: Gpu> Part<B> {
     /// Enqueues the blocks of a step under a tensor split, from the
     /// embedding to the residual stream the head reads.
     pub(super) fn enqueue_tensor(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
@@ -125,7 +124,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.layers.embed_gather(stream, env.step, dims, &source, p)?;
                 self.lora_embed(stream, env.step, p, dims.n_rows)?;
                 rows::splice(stream, p, self.d, &std::mem::take(&mut self.spliced))?;
-                A::embedding_input(self, env, p)?;
+                self.norm_embedding(env, p)?;
             } else {
                 stream.fill(p, 0, bytes)?;
             }

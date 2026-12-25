@@ -18,7 +18,7 @@
 //!   `e` goes into every stream with the stream write.
 //! - **Rows that only write.** A cell the model has passed gets its keys and values and the
 //!   indexer's key and reads nothing ([`Part::enqueue_keys`]): the read of the attention half
-//!   and the architecture's [`DenseArchitecture::follow_half`].
+//!   and nothing read.
 //! - **Links.** The whole layer and the block's final mixer ([`Part::block_final`]); the draft
 //!   head is the first rows of the model's head on the part that holds it, which multiplies the
 //!   final mix: no weight is held twice.
@@ -41,11 +41,12 @@ use ares_gpu::{DevicePtr, Gpu, Kernels as _, MixerKernels as _, Stream as _};
 use ares_runtime::ModelError;
 
 use super::super::load::MixerW;
+use super::graph::Half;
 use super::scratch::{PLAN_LINE, Survey};
 use super::{MTP_KV, Options, Part, PartSetup, Prepared, StepEnv, geometry};
 use crate::blocks::invalid;
-use crate::dense::arch::{HalfKind, LayerHalf};
-use crate::dense::{DenseArchitecture, LayerKind, Placement, Shape, StreamsBlockTensors, Tensors};
+use crate::dense::halves;
+use crate::dense::{LayerKind, Placement, Shape, StreamsBlockTensors, Tensors};
 use crate::files::Matrix;
 
 /// The launches that follow a step of the model's rows: the rows of a launch that only writes
@@ -136,7 +137,7 @@ impl<B: Gpu> Inbound<B> {
     }
 }
 
-impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+impl<B: Gpu> Part<B> {
     /// Builds the draft block of a model of shape `c` from `block` on the device of `setup`,
     /// beside the model's part opened with `opts`; `embedding` is the model's table (the block
     /// embeds nothing itself: the driver gathers the rows of its tokens). Its steps have up to
@@ -220,7 +221,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         };
         let (normed, e, zeros) = (take(rows * hc * n * 4), take(rows * n * 4), take(rows * hc * 4));
         let saved = part.state.slot_bytes() * u64::from(max_slots);
-        ledger.reserve(format!("{} MTP block input", A::NAME), len + saved)?;
+        ledger.reserve("MTP block input", len + saved)?;
         let scratch = B::DeviceBuffer::new(device, len)?;
         scratch.write(zeros, &vec![0u8; (rows * hc * 4) as usize])?;
         let ring_bound = part.plan_host.len();
@@ -245,7 +246,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         bytes: usize,
     ) -> Result<(), ModelError> {
         let more = bytes.saturating_sub(self.plan_host.len());
-        ledger.reserve(format!("{} MTP block ring of plans", A::NAME), more as u64)?;
+        ledger.reserve("MTP block ring of plans", more as u64)?;
         self.plan_host = B::PinnedBuffer::new(device, bytes)?;
         self.plan_device = B::DeviceBuffer::new(device, bytes as u64)?;
         Ok(())
@@ -362,9 +363,8 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
             return Err(invalid("only an attention layer writes keys alone"));
         };
         let state = self.attention_at[0].ok_or_else(|| invalid("attention pool"))?;
-        let half = LayerHalf { kind: HalfKind::Attention { block: &block, weights, state } };
-        A::read_half(self, env, &half)?;
-        A::follow_half(self, env, half)
+        self.read_half(env, &block, Half::Mixer)?;
+        halves::attend(self, env, weights, &state, true)
     }
 
     /// Enqueues a copy of the indexer's carry of `slot` to where [`Part::restore_slot`] finds

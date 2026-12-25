@@ -7,6 +7,7 @@
 //            `qg`, the gate the second `hd`; query = rope(rms(query) * q_norm)
 //   k head:  rope(rms(k) * k_norm)
 //   v is not touched here.
+// Without a weight (0) the heads are not normed.
 // The gate is copied to `gate_out` unless that is null. hd is a multiple of 32 and at
 // most 256; the first `rot` values of a head are rotated, in pairs (p, p + rot / 2),
 // or adjacent pairs (2p, 2p + 1) when `normal_rope` is set.
@@ -64,7 +65,7 @@ void main() {
     [[unroll]] for (uint j = 0; j < 8; j++) {
         const uint i = lane + 32 * j;
         if (live && i < hd) {
-            stage[warp][i] = value[j] * scale * ldf(weight + 4 * uint64_t(i));
+            stage[warp][i] = weight != 0ul ? value[j] * scale * ldf(weight + 4 * uint64_t(i)) : value[j];
         }
     }
     barrier();

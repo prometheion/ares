@@ -43,14 +43,15 @@ use crate::blocks::head::runs_of;
 use crate::blocks::rows::TableShape;
 use crate::dense::Shape;
 use crate::dense::tensors::{
-    Columns, DraftBlock, InboundTensors, MixerTensors, MtpTensors, StreamMixerTensors, Tensors,
+    Columns, DraftBlock, GateTensors, InboundTensors, MixerTensors, MtpTensors, StreamMixerTensors,
+    Tensors,
 };
 use crate::files::Matrix;
 use crate::lora::LoraSet;
 use crate::pipeline::weights::{self, Arena, Item, LoraEmbed, LoraGroup};
 
 pub(crate) use crate::pipeline::weights::{
-    AttentionW, IndexerW, Mat, MixerW, RecurrentW, StreamMixerW,
+    AttentionW, GateW, IndexerW, Mat, MixerW, RecurrentW, StreamMixerW,
 };
 
 #[derive(Clone, Debug)]
@@ -347,8 +348,8 @@ impl<B: Gpu> DeviceWeights<B> {
 
     /// Lays out and uploads what `plan` gives device `index`; `draft` is the
     /// placement's MTP block, whose device holds it and whose order of the
-    /// head's rows every device follows. `name` is the architecture's
-    /// ([`super::DenseArchitecture::NAME`]), which the ledger's entry starts with.
+    /// head's rows every device follows. The ledger's entry starts
+    /// with `name`.
     #[allow(clippy::too_many_arguments)]
     pub fn load(
         device: &B::Device,
@@ -825,12 +826,12 @@ fn mtp<'g, B: Gpu>(
         n_head: ac.n_head as u32,
         n_kv: ac.n_head_kv as u32,
         q: layout.rows(&a.q, whole(&a.q), qkv[0]),
-        gate: None,
+        gate: GateW::InQuery,
         k: layout.rows(&a.k, whole(&a.k), qkv[1]),
         v: layout.rows(&a.v, whole(&a.v), qkv[2]),
         out: layout.columns(&a.out, all(&a.out), out[0]),
-        q_norm: layout.floats(&a.q_norm),
-        k_norm: layout.floats(&a.k_norm),
+        q_norm: a.q_norm.as_deref().map(|norm| layout.floats(norm)),
+        k_norm: a.k_norm.as_deref().map(|norm| layout.floats(norm)),
         rope: true,
         normal_rope: false,
         indexer: None,
@@ -946,16 +947,14 @@ fn block<'g, B: Gpu>(
             let ac = &c.attention;
             let (h, per_kv) = (ac.head_dim, ac.n_head / ac.n_head_kv);
             let q_heads = heads.start * per_kv..heads.end * per_kv;
-            let separate = a.gate.is_some();
-            let q_rows = if separate {
-                one(q_heads.start * h..q_heads.end * h)
-            } else {
-                one(q_heads.start * 2 * h..q_heads.end * 2 * h)
+            let q_rows = match a.gate {
+                GateTensors::InQuery => one(q_heads.start * 2 * h..q_heads.end * 2 * h),
+                GateTensors::Own(_) | GateTensors::None => one(q_heads.start * h..q_heads.end * h),
             };
             let gate_rows = one(q_heads.start * h..q_heads.end * h);
             let kv_rows = one(heads.start * h..heads.end * h);
             let out_columns = one(q_heads.start * h..q_heads.end * h);
-            // Queries, keys, values and a separate gate read the norm of the residual
+            // Queries, keys, values and a gate of its own read the norm of the residual
             // stream; the output projection reads what attention computed, prepared by a
             // launch of its own.
             let mut shapes = vec![
@@ -963,11 +962,15 @@ fn block<'g, B: Gpu>(
                 rows_shape(&a.k, &kv_rows),
                 rows_shape(&a.v, &kv_rows),
             ];
-            if let Some(gate) = &a.gate {
+            if let GateTensors::Own(gate) = &a.gate {
                 shapes.push(rows_shape(gate, &gate_rows));
             }
             let read = layout.choose(&shapes, usage, normed, mixer_half)?;
-            let gate = a.gate.as_ref().map(|g| layout.rows(g, gate_rows.clone(), read[3]));
+            let gate = match &a.gate {
+                GateTensors::InQuery => GateW::InQuery,
+                GateTensors::Own(gate) => GateW::Own(layout.rows(gate, gate_rows, read[3])),
+                GateTensors::None => GateW::None,
+            };
             let out_shape = columns_shape(&a.out, &out_columns)?;
             let out = layout.choose(&[out_shape], usage, Prep::Launch, mixer_half)?;
             // The indexer's two projections read the norm of the residual stream too. Every
@@ -999,8 +1002,8 @@ fn block<'g, B: Gpu>(
                 k: layout.rows(&a.k, kv_rows.clone(), read[1]),
                 v: layout.rows(&a.v, kv_rows, read[2]),
                 out: layout.columns(&a.out, out_columns, out[0]),
-                q_norm: layout.floats(&a.q_norm),
-                k_norm: layout.floats(&a.k_norm),
+                q_norm: a.q_norm.as_deref().map(|norm| layout.floats(norm)),
+                k_norm: a.k_norm.as_deref().map(|norm| layout.floats(norm)),
                 rope: c.rotates(layer),
                 normal_rope: ac.rope.normal,
                 indexer,

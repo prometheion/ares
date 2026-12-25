@@ -12,7 +12,7 @@ use std::path::Path;
 use ares_cuda::{CacheFormat, Precision, Segment, StateFormat};
 use ares_gguf::Gguf;
 use ares_gpu::{Gpu, GpuDevice};
-use ares_model::qwen35::device::{Harness, Options};
+use ares_model::dense::{Harness, Options};
 use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use common::gpu::{gpu, vulkan};
 use common::helpers::{argmax, argmax_lead, log_softmax, rel_l2, rel_max};

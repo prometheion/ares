@@ -5,7 +5,9 @@ use ares_core::GgmlType;
 use ares_gguf::Gguf;
 
 use super::{muse_glimmer as muse, qwen4exp as qwen4};
-use crate::{muse_glimmer, qwen4exp, qwen35};
+use crate::dense::reference::{self, Trace};
+use crate::dense::{GateTensors, MixerTensors, Shape, Tensors};
+use crate::{architectures, muse_glimmer, qwen4exp, qwen35};
 
 /// A made-up model of an architecture.
 #[derive(Clone, Debug)]
@@ -16,23 +18,47 @@ pub struct Case {
     /// The length of a sequence that shows its layers at work: past a sliding window and round
     /// its ring, past the newest cells a format keeps exact, past an indexer's dense limit.
     pub cells: usize,
-    reference: fn(&Gguf, &[u32]) -> Trace,
+    held_to: HeldTo,
 }
 
-/// What the CPU reference computes of a sequence from its first token on.
-#[derive(Clone, Debug)]
-pub struct Trace {
-    /// The residual after every layer (every stream of it), row after row.
-    pub hidden: Vec<Vec<f32>>,
-    /// The logits of every row.
-    pub logits: Vec<Vec<f32>>,
+/// What a case is held to.
+#[derive(Clone, Copy, Debug)]
+enum HeldTo {
+    /// The reference of its architecture.
+    Architecture(fn(&Gguf, &[u32]) -> Trace),
+    /// The reference that reads the description ([`reference::run`]), for a model no file of an
+    /// architecture describes: the description of the file with this change.
+    Description(fn(&mut Shape, &mut Tensors<'_>)),
 }
 
 impl Case {
-    /// What the reference of the architecture computes of `tokens` with the model, whose file is
-    /// open as `gguf`.
+    /// Whether the file is the whole model, which the pipeline opens as any other. A case whose
+    /// description is changed runs where the shape and the tensors are given apart
+    /// ([`crate::dense::Harness`]).
+    pub fn is_its_file(&self) -> bool {
+        matches!(self.held_to, HeldTo::Architecture(_))
+    }
+
+    /// The description of the dense model whose file is open as `gguf`.
+    pub fn describe<'g>(&self, gguf: &'g Gguf) -> (Shape, Tensors<'g>) {
+        let architecture = architectures::of(gguf).unwrap();
+        let mut shape = (architecture.shape)(gguf).unwrap();
+        let mut tensors = (architecture.tensors)(gguf).unwrap();
+        if let HeldTo::Description(change) = self.held_to {
+            change(&mut shape, &mut tensors);
+        }
+        (shape, tensors)
+    }
+
+    /// What the CPU reference computes of `tokens` with the model whose file is open as `gguf`.
     pub fn trace(&self, gguf: &Gguf, tokens: &[u32]) -> Trace {
-        (self.reference)(gguf, tokens)
+        match self.held_to {
+            HeldTo::Architecture(run) => run(gguf, tokens),
+            HeldTo::Description(_) => {
+                let (shape, tensors) = self.describe(gguf);
+                reference::run(&shape, &tensors, tokens)
+            }
+        }
     }
 }
 
@@ -42,21 +68,7 @@ pub fn made_up(architecture: &str) -> Vec<Case> {
     match architecture {
         qwen35::config::ARCHITECTURE => qwen35_cases(),
         qwen4exp::config::ARCHITECTURE => qwen4exp_cases(),
-        muse_glimmer::config::ARCHITECTURE => vec![Case {
-            name: "sliding and global attention",
-            file: muse::Shape::kernels().bytes(),
-            cells: 560,
-            reference: |gguf, tokens| {
-                use muse_glimmer::{Config, LogitRows, Reference, SequenceState, Weights};
-                let config = Config::from_gguf(gguf).unwrap();
-                let weights = Weights::load(gguf, &config).unwrap();
-                let mut state = SequenceState::new(&config);
-                let window = Reference::new(&config, &weights)
-                    .forward(&mut state, tokens, LogitRows::All)
-                    .unwrap();
-                Trace { logits: rows(&window.logits, config.n_vocab), hidden: window.hidden }
-            },
-        }],
+        muse_glimmer::config::ARCHITECTURE => muse_glimmer_cases(),
         _ => Vec::new(),
     }
 }
@@ -66,11 +78,54 @@ fn rows(values: &[f32], width: usize) -> Vec<Vec<f32>> {
     values.chunks_exact(width).map(<[f32]>::to_vec).collect()
 }
 
+/// The attention of every layer without a gate and without norms of its heads.
+fn bare_heads(_: &mut Shape, w: &mut Tensors<'_>) {
+    without_norms(w);
+    for layer in &mut w.layers {
+        if let MixerTensors::Attention(attention) = &mut layer.mixer {
+            attention.gate = GateTensors::None;
+        }
+    }
+}
+
+fn without_norms(w: &mut Tensors<'_>) {
+    for layer in &mut w.layers {
+        if let MixerTensors::Attention(attention) = &mut layer.mixer {
+            (attention.q_norm, attention.k_norm) = (None, None);
+        }
+    }
+}
+
+/// Sliding layers and a global one, as an architecture has them, and with an attention none has
+/// yet: without an output gate and without norms of its heads.
+fn muse_glimmer_cases() -> Vec<Case> {
+    let case = |name, held_to| {
+        let file = muse::Shape::kernels().bytes();
+        Case { name, file, cells: 560, held_to }
+    };
+    let reference = |gguf: &Gguf, tokens: &[u32]| {
+        use muse_glimmer::{Config, LogitRows, Reference, SequenceState, Weights};
+        let config = Config::from_gguf(gguf).unwrap();
+        let weights = Weights::load(gguf, &config).unwrap();
+        let mut state = SequenceState::new(&config);
+        let window =
+            Reference::new(&config, &weights).forward(&mut state, tokens, LogitRows::All).unwrap();
+        Trace { logits: rows(&window.logits, config.n_vocab), hidden: window.hidden }
+    };
+    vec![
+        case("sliding and global attention", HeldTo::Architecture(reference)),
+        case(
+            "sliding and global attention without a gate and norms of the heads",
+            HeldTo::Description(bare_heads),
+        ),
+    ]
+}
+
 /// Four blocks at widths the device kernels take (heads of 256 for attention, of 128 for the
 /// delta rule), two query heads per KV head: all recurrent, all attention, or in turn, with float
 /// matrices, and in turn with matrices of `Q8_0`, whose products read 8-bit activations.
 fn qwen35_cases() -> Vec<Case> {
-    let case = |name, interval, matrix_type| {
+    let made = |name, interval, matrix_type, held_to: Option<HeldTo>| {
         let shape = super::qwen35::Shape {
             n_layer: 4,
             n_embd: 256,
@@ -98,10 +153,18 @@ fn qwen35_cases() -> Vec<Case> {
                 .unwrap();
             Trace { logits: rows(&window.logits, config.n_vocab), hidden: window.hidden }
         };
-        Case { name, file, cells: 560, reference }
+        let held_to = held_to.unwrap_or(HeldTo::Architecture(reference));
+        Case { name, file, cells: 560, held_to }
     };
+    let case = |name, interval, ty| made(name, interval, ty, None);
     vec![
         case("recurrent", 5, GgmlType::F32),
+        made(
+            "attention without norms of the heads",
+            1,
+            GgmlType::F32,
+            Some(HeldTo::Description(|_, w| without_norms(w))),
+        ),
         case("attention", 1, GgmlType::F32),
         case("recurrent and attention", 2, GgmlType::F32),
         case("recurrent and attention in Q8_0", 2, GgmlType::Q8_0),
@@ -121,7 +184,7 @@ fn qwen4exp_cases() -> Vec<Case> {
                 .unwrap();
             Trace { logits: rows(&window.logits, config.n_vocab), hidden: window.residual }
         };
-        Case { name, file, cells, reference }
+        Case { name, file, cells, held_to: HeldTo::Architecture(reference) }
     };
     let shape = qwen4::Shape::small_dense_kernels();
     let dense = qwen4::Synthetic { shape, ..qwen4::Synthetic::small(7) };
@@ -137,4 +200,44 @@ fn qwen4exp_cases() -> Vec<Case> {
             64,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reference that reads the description gives what the architectures' own references give
+    /// of the models it can run, up to rounding: past a sliding window, with a gate in the
+    /// queries' matrix and of its own, with either pairing of the rotation, with post-norms and
+    /// without.
+    #[test]
+    fn the_reference_of_the_description_agrees_with_those_of_the_architectures() {
+        let mut compared = 0;
+        for (architecture, name) in
+            [("qwen35", "attention"), ("muse-glimmer", "sliding and global attention")]
+        {
+            let case = made_up(architecture).into_iter().find(|case| case.name == name).unwrap();
+            let path = std::env::temp_dir()
+                .join(format!("ares-reference-{architecture}-{}.gguf", std::process::id()));
+            std::fs::write(&path, &case.file).unwrap();
+            let gguf = Gguf::open(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let (shape, tensors) = case.describe(&gguf);
+            let tokens: Vec<u32> =
+                (0..230u32).map(|i| (i * i * 13 + i * 7 + 3) % shape.n_vocab as u32).collect();
+            let (want, got) =
+                (case.trace(&gguf, &tokens), reference::run(&shape, &tensors, &tokens));
+            let rows = |t: &Trace| t.hidden.concat().into_iter().chain(t.logits.concat()).collect();
+            let (want, got): (Vec<f32>, Vec<f32>) = (rows(&want), rows(&got));
+            assert_eq!(want.len(), got.len());
+            for (want, got) in want.iter().zip(&got) {
+                assert!(
+                    (want - got).abs() <= 1e-5 * want.abs().max(1.0),
+                    "{name}: {got} for {want}"
+                );
+            }
+            compared += 1;
+        }
+        assert_eq!(compared, 2);
+    }
 }

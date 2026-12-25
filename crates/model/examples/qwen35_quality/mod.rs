@@ -16,7 +16,7 @@
 
 use std::path::Path;
 
-use ares_model::qwen35::device::{Rows, Scoring, Session, Wanted};
+use ares_model::dense::{Rows, Scoring, Session, Wanted};
 use ares_tokenizer::EncodeOptions;
 
 use super::Args;

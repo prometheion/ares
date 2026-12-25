@@ -3,7 +3,6 @@
 //! [`DeviceModel`] that turns the runtime's step into the part's.
 
 use std::collections::{HashSet, VecDeque};
-use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,7 +26,7 @@ use super::part::{
 };
 use super::placement::{HalfShares, Placement, PlacementError};
 use super::plan::Estimate;
-use crate::architectures;
+use crate::architectures::{self, Architecture};
 use crate::blocks::far::{FarPools, NoTier};
 use crate::blocks::mtp::MtpDrafted;
 use crate::blocks::rows::{self, EmbeddingReport, HostTable};
@@ -35,7 +34,7 @@ use crate::blocks::slots::Declared;
 use crate::blocks::step::{self, DrafterIds, StepInputs};
 use crate::chat::ModelText;
 use crate::dense::Shape;
-use crate::dense::{DenseArchitecture, Tensors};
+use crate::dense::Tensors;
 use crate::pipeline::model::{self, text_half};
 use crate::pipeline::{self, step::Settle};
 use crate::vision::{Projector, TowerAt};
@@ -138,8 +137,8 @@ pub enum OpenError {
     Projector(String),
 }
 
-/// A model file of a dense architecture `A`, placed.
-pub struct Dense<A: DenseArchitecture> {
+/// A model file of a dense architecture, placed.
+pub struct Dense {
     gguf: Gguf,
     shape: Shape,
     placement: Placement,
@@ -174,13 +173,14 @@ pub struct Dense<A: DenseArchitecture> {
     /// Which pairs the opened parts bound, and how many parts have opened.
     lora_bound: Mutex<HashSet<(u32, String)>>,
     lora_opened: AtomicUsize,
-    architecture: PhantomData<A>,
+    /// Its row in the table of architectures: how its file is read.
+    architecture: &'static Architecture,
 }
 
-impl<A: DenseArchitecture> std::fmt::Debug for Dense<A> {
+impl std::fmt::Debug for Dense {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Dense")
-            .field("architecture", &A::NAME)
+            .field("architecture", &self.architecture.name)
             .field("name", &self.text.name)
             .field("split", &self.placement.split)
             .field("devices", &self.placement.n_devices())
@@ -188,7 +188,7 @@ impl<A: DenseArchitecture> std::fmt::Debug for Dense<A> {
     }
 }
 
-impl<A: DenseArchitecture> Dense<A> {
+impl Dense {
     /// Reads the configuration of `gguf`, whose text `tokenizer` reads and
     /// writes (`Tokenizer::from_gguf` of the same file), and decides the
     /// placement. `context` is the longest sequence the model is served with
@@ -203,17 +203,16 @@ impl<A: DenseArchitecture> Dense<A> {
         mut options: Options,
         context: u32,
     ) -> Result<Self, OpenError> {
-        // The trees the model's drafters offer (`DenseArchitecture::DRAFT_TREES`): a model that
-        // verifies chains only keeps no tree memory.
-        options.trees = options.trees && A::DRAFT_TREES;
         // Where the weights and the drafter go: the placement the server's
         // estimate was made for.
-        let (shape, placement, pinned) = {
-            let estimate = Estimate::<A>::for_options(&gguf, &options)?;
+        let (architecture, shape, placement, pinned) = {
+            let estimate = Estimate::for_options(&gguf, &options)?;
             let placement = estimate.place(spread, &options)?;
             let pinned = estimate.pinned_table(&placement, &options);
-            (estimate.shape().clone(), placement, pinned)
+            (estimate.architecture(), estimate.shape().clone(), placement, pinned)
         };
+        // A model that verifies chains only keeps no tree memory.
+        options.trees = options.trees && shape.draft_trees();
         if let Some(file) = &options.dflash {
             file.config
                 .fits(shape.n_embd, shape.n_layer(), shape.n_vocab)
@@ -272,7 +271,7 @@ impl<A: DenseArchitecture> Dense<A> {
             lora_info,
             lora_bound: Mutex::new(HashSet::new()),
             lora_opened: AtomicUsize::new(0),
-            architecture: PhantomData,
+            architecture,
         })
     }
 
@@ -340,9 +339,9 @@ impl<A: DenseArchitecture> Dense<A> {
     /// The model's tensors by role, with the MTP block of the file the options name in place
     /// of the model file's own.
     fn tensors(&self) -> Result<Tensors<'_>, architectures::Error> {
-        let mut tensors = (A::row().tensors)(&self.gguf)?;
+        let mut tensors = (self.architecture.tensors)(&self.gguf)?;
         if let Some(file) = &self.options.mtp_file {
-            tensors.mtp = Some(A::row().block_of(file, &self.gguf)?);
+            tensors.mtp = Some(self.architecture.block_of(file, &self.gguf)?);
         }
         Ok(tensors)
     }
@@ -353,7 +352,7 @@ impl<A: DenseArchitecture> Dense<A> {
     }
 }
 
-impl<A: DenseArchitecture> Dense<A> {
+impl Dense {
     /// What each device part keeps of a sequence and of a page
     /// (`part/resume.rs`), which the prefix cache is told.
     fn declared(&self) -> Vec<Declared> {
@@ -375,7 +374,7 @@ impl<A: DenseArchitecture> Dense<A> {
     ///   laid out per device.
     fn state_fingerprint(&self) -> Vec<u8> {
         let drafter = self.options.mtp_file.as_deref().filter(|_| self.placement.mtp().is_some());
-        let mut out = model::fingerprint_files(A::NAME, &self.gguf, drafter);
+        let mut out = model::fingerprint_files(self.architecture.name, &self.gguf, drafter);
         let draft = self.placement.mtp().map(|draft| (draft.device, MTP_KV));
         let settings = format!(
             "kv {:?} draft {:?} state {:?} precision {:?} split {:?}",
@@ -402,7 +401,7 @@ impl<A: DenseArchitecture> Dense<A> {
     }
 }
 
-impl<A: DenseArchitecture> Model for Dense<A> {
+impl Model for Dense {
     text_half!();
 
     fn vocab(&self) -> u32 {
@@ -569,10 +568,10 @@ impl<A: DenseArchitecture> Model for Dense<A> {
     }
 }
 
-impl<A: DenseArchitecture> Dense<A> {
+impl Dense {
     /// Records the pairs one part bound, and once every device part has opened checks that
     /// every adapter pair was bound somewhere and drops the host's dequantized copies.
-    fn note_lora_part<B: Gpu>(&self, part: &Part<B, A>) -> Result<(), ModelError> {
+    fn note_lora_part<B: Gpu>(&self, part: &Part<B>) -> Result<(), ModelError> {
         let Some(set) = self.lora_set.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
             return Ok(());
         };
@@ -637,7 +636,7 @@ impl<A: DenseArchitecture> Dense<A> {
         };
         let mut load_options = self.options.clone();
         load_options.lora = self.lora_set.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut part = Part::<B, A>::open_balanced(
+        let mut part = Part::<B>::open_balanced(
             &self.shape,
             &weights,
             &self.placement,
@@ -703,8 +702,8 @@ impl<A: DenseArchitecture> Dense<A> {
 
 /// A part behind the runtime's interface.
 #[derive(Debug)]
-struct DenseDevice<B: Gpu, A: DenseArchitecture> {
-    part: Part<B, A>,
+struct DenseDevice<B: Gpu> {
+    part: Part<B>,
     /// The image tower, on the part that runs it.
     tower: Option<TowerAt<B>>,
     /// The step being enqueued as the record says it, kept to reuse the
@@ -721,7 +720,7 @@ struct DenseDevice<B: Gpu, A: DenseArchitecture> {
     far: Arc<FarPools>,
 }
 
-impl<B: Gpu, A: DenseArchitecture> DenseDevice<B, A> {
+impl<B: Gpu> DenseDevice<B> {
     /// The drafts of the MTP block's chains of the step that has ended, to the model's
     /// watchers: the links a chain did not make are left out.
     fn watch_chains(&mut self) {
@@ -746,7 +745,7 @@ impl<B: Gpu, A: DenseArchitecture> DenseDevice<B, A> {
 /// How many of the MTP block's newest chains a model keeps for its watchers.
 const KEPT_CHAINS: usize = 1024;
 
-impl<B: Gpu, A: DenseArchitecture> Settle<StepContext<'_, B>> for DenseDevice<B, A> {
+impl<B: Gpu> Settle<StepContext<'_, B>> for DenseDevice<B> {
     fn commit(&mut self, step: &StepContext<'_, B>) -> Result<(), ModelError> {
         let record = &step.record;
         // The draft windows of the step before settle the cells they accepted (in the tables
@@ -819,7 +818,7 @@ impl<B: Gpu, A: DenseArchitecture> Settle<StepContext<'_, B>> for DenseDevice<B,
     }
 }
 
-impl<B: Gpu, A: DenseArchitecture> DeviceModel<B> for DenseDevice<B, A> {
+impl<B: Gpu> DeviceModel<B> for DenseDevice<B> {
     fn logits_per_row(&self) -> u32 {
         self.part.logits_per_row()
     }

@@ -28,7 +28,7 @@
 mod cases;
 
 pub use ares_testing::synthetic::vocab;
-pub use cases::{Case, Trace, made_up};
+pub use cases::{Case, made_up};
 
 pub use crate::muse_glimmer::synthetic as muse_glimmer;
 pub use crate::nemochonk::synthetic as nemochonk;

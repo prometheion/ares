@@ -12,7 +12,7 @@ use ares_gguf::{Gguf, GgufBuilder};
 
 use crate::architectures::BlockForm;
 use crate::dense::tensors::{
-    AttentionTensors, DraftBlock, FfnTensors, LayerTensors, MixerTensors, MtpTensors,
+    AttentionTensors, DraftBlock, FfnTensors, GateTensors, LayerTensors, MixerTensors, MtpTensors,
     RecurrentTensors, Tensors,
 };
 pub use crate::files::Matrix;
@@ -324,7 +324,16 @@ impl<'g> From<RecurrentWeights<'g>> for RecurrentTensors<'g> {
 impl<'g> From<AttentionWeights<'g>> for AttentionTensors<'g> {
     fn from(a: AttentionWeights<'g>) -> Self {
         let AttentionWeights { q, k, v, out, q_norm, k_norm } = a;
-        AttentionTensors { q, gate: None, k, v, out, q_norm, k_norm, indexer: None }
+        AttentionTensors {
+            q,
+            gate: GateTensors::InQuery,
+            k,
+            v,
+            out,
+            q_norm: Some(q_norm),
+            k_norm: Some(k_norm),
+            indexer: None,
+        }
     }
 }
 

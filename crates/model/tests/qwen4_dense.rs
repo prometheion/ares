@@ -552,7 +552,7 @@ fn arg_max(logits: &[f32]) -> u32 {
     logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(i, _)| i as u32)
 }
 
-/// The dense pipeline runs a dense Qwen4 (`qwen4exp::Architecture`, Q7): a made-up dense file of
+/// The dense pipeline runs a dense Qwen4 (Q7): a made-up dense file of
 /// three streams (T1 at sizes the kernels take, with a budget of 128 cells, so that the rows stay
 /// within the indexer's dense limit) gives the reference's logits on
 /// one CUDA device, in steps of one to twelve rows and through a draft window and its commit.
@@ -573,7 +573,6 @@ fn the_dense_pipeline_runs_a_dense_qwen4_as_the_reference_within_its_dense_limit
 fn dense_pipeline_on<D: ares_gpu::GpuDevice>(device: &D) {
     use ares_cuda::{CacheFormat, Segment};
     use ares_model::dense::{Harness, Options};
-    use ares_model::qwen4exp::Architecture;
     let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
     let model = dense_at_kernel_sizes(7);
     let gguf = open("dense-pipeline", &model.bytes());
@@ -591,8 +590,7 @@ fn dense_pipeline_on<D: ares_gpu::GpuDevice>(device: &D) {
             window_rows: 8,
             ..Options::default()
         };
-        let mut harness =
-            Harness::<D::Gpu, Architecture>::open(device, &dense, &tensors, &opts, 1, 256).unwrap();
+        let mut harness = Harness::<D::Gpu>::open(device, &dense, &tensors, &opts, 1, 256).unwrap();
         let tokens = model.shape.tokens(80, 9);
         let mut state = SequenceState::new(&config);
         let (mut at, mut worst, mut behind_most) = (0usize, 0.0f64, 0.0f64);
@@ -716,7 +714,6 @@ fn past_the_limit_of<D: ares_gpu::GpuDevice>(
 ) {
     use ares_cuda::Segment;
     use ares_model::dense::{Harness, Options};
-    use ares_model::qwen4exp::Architecture;
     let backend = <D::Gpu as ares_gpu::Gpu>::NAME;
     let gguf = open(&format!("dense-past-limit-{indexer}"), &model.bytes());
     let config = Config::from_gguf(&gguf).expect("a dense qwen4exp file");
@@ -734,8 +731,7 @@ fn past_the_limit_of<D: ares_gpu::GpuDevice>(
             window_rows: 8,
             ..Options::default()
         };
-        let mut harness =
-            Harness::<D::Gpu, Architecture>::open(device, &dense, &tensors, &opts, 1, 640).unwrap();
+        let mut harness = Harness::<D::Gpu>::open(device, &dense, &tensors, &opts, 1, 640).unwrap();
         let tokens = model.shape.tokens(560, 21);
         let mut state = SequenceState::new(&config);
         let (mut at, mut worst, mut behind_most, mut rows) = (0usize, 0.0f64, 0.0f64, 0usize);
@@ -846,10 +842,9 @@ fn past_the_limit_of<D: ares_gpu::GpuDevice>(
 #[test]
 fn the_dense_estimate_counts_the_stream_mixers_and_the_indexer() {
     use ares_model::dense::{Estimate, Options, Spread};
-    use ares_model::qwen4exp::Architecture;
     let model = dense_at_kernel_sizes(5);
     let gguf = open("dense-estimate", &model.bytes_merged(None, true));
-    let estimate = Estimate::<Architecture>::new(&gguf).unwrap();
+    let estimate = Estimate::new(&gguf).unwrap();
     let options = Options::default();
     let footprint = estimate.footprint_of(&Spread::Single, &options, 1, &[46]).unwrap();
     let n_layer = model.shape.n_layer;
@@ -879,7 +874,6 @@ fn t2_runs_on_the_dense_pipeline_as_the_reference() {
     use ares_cuda::{CacheFormat, Segment};
     use ares_gpu::Cuda;
     use ares_model::dense::{Harness, Options};
-    use ares_model::qwen4exp::Architecture;
     let Some(device) = common::gpu::gpu() else { return };
     let Some(path) = std::env::var_os("ARES_TEST_QWEN4_T2").map(PathBuf::from) else {
         eprintln!("skipped: set ARES_TEST_QWEN4_T2 to T2's file (q4synth OUT dense-35b q4_k)");
@@ -897,8 +891,7 @@ fn t2_runs_on_the_dense_pipeline_as_the_reference() {
         logit_rows: 1,
         ..Options::default()
     };
-    let mut harness =
-        Harness::<Cuda, Architecture>::open(device, &dense, &tensors, &opts, 1, 256).unwrap();
+    let mut harness = Harness::<Cuda>::open(device, &dense, &tensors, &opts, 1, 256).unwrap();
     let tokens = Shape::dense_35b().tokens(12, 5);
     let mut state = SequenceState::new(&config);
     let (mut at, mut worst, mut behind_most) = (0usize, 0.0f64, 0.0f64);
@@ -940,7 +933,7 @@ fn dense_at_kernel_sizes(seed: u64) -> Synthetic {
 fn the_dense_qwen4_reads_an_images_rows_at_their_rotary_positions_as_the_reference() {
     use ares_cuda::{CacheFormat, Precision, Segment};
     use ares_model::dense::{Harness, Options};
-    use ares_model::qwen4exp::{Architecture, Inputs};
+    use ares_model::qwen4exp::Inputs;
     use ares_runtime::{ImageInput, ImageSpan, Spans};
     let Some(device) = common::gpu::gpu() else { return };
     let model = dense_at_kernel_sizes(5);
@@ -1021,8 +1014,7 @@ fn the_dense_qwen4_reads_an_images_rows_at_their_rotary_positions_as_the_referen
         ..Options::default()
     };
     let mut harness =
-        Harness::<ares_gpu::Cuda, Architecture>::open(device, &dense, &tensors, &opts, 1, 256)
-            .unwrap();
+        Harness::<ares_gpu::Cuda>::open(device, &dense, &tensors, &opts, 1, 256).unwrap();
     let all: Vec<u32> = (0..n as u32).collect();
     let segment = [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: 0, direct: true }];
     let got = harness.step_with(&segment, &tokens, Some(&rotary4[..n]), &image_rows, &all).unwrap();

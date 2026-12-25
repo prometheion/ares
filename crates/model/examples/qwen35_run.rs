@@ -123,9 +123,9 @@ use ares_cuda::Wire;
 use ares_cuda::{CacheFormat, Device, Precision, StateFormat, Wait};
 use ares_gguf::Gguf;
 use ares_model::dense::Shape;
-use ares_model::qwen35::device::placement::{HalfShares, Placement};
-use ares_model::qwen35::device::{
-    Layouts, Options, PHASES, PartReport, Profile, Qwen35, Rows, Session, Spread, Wanted,
+use ares_model::dense::placement::{HalfShares, Placement};
+use ares_model::dense::{
+    Dense, Layouts, Options, PHASES, PartReport, Profile, Rows, Session, Spread, Wanted,
 };
 use ares_runtime::Pick;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
@@ -579,7 +579,7 @@ fn print_embedding(report: &PartReport) {
 /// shared memory of the process to the kernel (`RssShmem`), with every other
 /// buffer the driver locked for it: the step record, the read-back, the
 /// staging of the uploads. `VmLck` and `VmPin` do not count it.
-fn print_locked(model: &Qwen35) {
+fn print_locked(model: &Dense) {
     use ares_runtime::Model;
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let shared = status
@@ -875,7 +875,7 @@ fn main() {
     let tokenizer = Tokenizer::from_gguf(&gguf).expect("the tokenizer");
     let name = args.model.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let model = Arc::new(
-        Qwen35::new(gguf, tokenizer, name, &spread, options, args.context).expect("the model"),
+        Dense::new(gguf, tokenizer, name, &spread, options, args.context).expect("the model"),
     );
     let mut session =
         Session::start(model.clone(), devices.clone(), 1, args.context, 64 << 20).expect("start");
@@ -1208,7 +1208,7 @@ fn pool_pages(
     context: u32,
     sequences: u32,
 ) -> u32 {
-    use ares_model::qwen35::device::Estimate;
+    use ares_model::dense::Estimate;
     let wanted = sequences * context.div_ceil(128) + 2;
     let estimate = Estimate::for_options(gguf, options).expect("the model's plan");
     let multiprocessors: Vec<u32> = devices.iter().map(|d| d.info().multiprocessors).collect();
@@ -1289,7 +1289,7 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
         ..ChatOptions::default()
     };
     let model = Arc::new(
-        Qwen35::new(gguf, tokenizer, String::new(), spread, options, args.context)
+        Dense::new(gguf, tokenizer, String::new(), spread, options, args.context)
             .expect("model")
             .with_chat_options(chat),
     );
@@ -1724,7 +1724,7 @@ fn conversation(args: &Args, spread: &Spread, history: usize) {
     options.lora = lora_set(args, &gguf);
     let tokenizer = Tokenizer::from_gguf(&gguf).expect("the tokenizer");
     let model = Arc::new(
-        Qwen35::new(gguf, tokenizer, String::new(), spread, options, args.context)
+        Dense::new(gguf, tokenizer, String::new(), spread, options, args.context)
             .expect("model")
             .with_chat_options(chat),
     );

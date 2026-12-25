@@ -30,7 +30,7 @@ use ares_api::{
     GenerateRequest, ModelCard, Prompt, RequestId,
 };
 use ares_gguf::Gguf;
-use ares_model::qwen35::device::Qwen35;
+use ares_model::dense::Dense;
 use ares_runtime::{Model, Runtime, TokenFilter};
 use ares_sampler::TokenMask;
 use ares_tokenizer::Tokenizer;
@@ -104,7 +104,7 @@ impl Engine for Restricted {
 struct Served {
     app: Router,
     runtime: Arc<Runtime>,
-    model: Arc<Qwen35>,
+    model: Arc<Dense>,
 }
 
 impl Served {
@@ -120,7 +120,7 @@ impl Served {
         Self::serve(gpu::large_model(path, Some(false)), rule).await
     }
 
-    async fn serve((runtime, model): (Arc<Runtime>, Arc<Qwen35>), rule: Option<Rule>) -> Self {
+    async fn serve((runtime, model): (Arc<Runtime>, Arc<Dense>), rule: Option<Rule>) -> Self {
         let engine: Arc<dyn Engine> = match rule {
             Some(rule) => Arc::new(Restricted { inner: runtime.clone(), rule }),
             None => runtime.clone(),

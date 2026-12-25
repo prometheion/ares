@@ -19,7 +19,6 @@ use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu};
 use ares_runtime::ModelError;
 
 use super::{Part, Prepared, StepEnv, invalid};
-use crate::dense::DenseArchitecture;
 use crate::dense::Options;
 use crate::dense::Shape;
 use crate::dense::Tensors;
@@ -68,7 +67,7 @@ fn embedding_row(weights: &Tensors<'_>, token: u32) -> Result<Vec<f32>, ModelErr
     Ok(out)
 }
 
-impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
+impl<B: Gpu> Part<B> {
     /// Whether this part holds a DFlash drafter.
     pub fn has_dflash(&self) -> bool {
         self.dflash.is_some()
