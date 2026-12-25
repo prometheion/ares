@@ -24,16 +24,27 @@ pub(super) fn saved_bytes(ngram: Option<&Ngram>) -> u64 {
 /// The most bytes the feed of a model with the n-gram block `ngram` holds with a cache of
 /// `cache` bytes, for steps of at most `tokens` tokens: its reader's buffers and cache
 /// ([`RowReader::most_bytes`]) and the rows of the gathers, each with the table rows it was
-/// asked for: the step's (its gather and the rest of one, at most a step's rows together) and
-/// those read ahead. A gather given up reads nothing more and keeps no rows. Ordinary memory,
+/// asked for: the step's (its gather and the rest of one, at most a step's rows together),
+/// those read ahead, and those of prompts that wait ([`waiting_tokens`] together). A gather
+/// given up reads nothing more and keeps no rows. Ordinary memory,
 /// which the engine's limit counts as memory it needs to run (#343: the gathers of a prompt's
 /// passes held up to 6 GiB beside `--ram`).
 pub(super) fn most_bytes(ngram: Option<&Ngram>, cache: usize, tokens: u32) -> u64 {
     let Some(g) = ngram else { return 0 };
     let row_bytes = g.table_type.bytes_for(g.row_dim as u64).unwrap_or(0) as usize;
-    let rows = tokens as usize * g.n_heads();
-    let gathers = 1 + AHEAD_KEPT;
-    RowReader::most_bytes(row_bytes, cache, gathers, rows) + (gathers * rows * 8) as u64
+    let tokens = (1 + AHEAD_KEPT) * tokens as usize + waiting_tokens(tokens);
+    let rows = tokens * g.n_heads();
+    let gathers = 1 + AHEAD_KEPT + WAITING_KEPT;
+    RowReader::most_bytes(row_bytes, cache, gathers, rows) + rows as u64 * 8
+}
+
+/// The most prompts whose rows are read while they wait for their turn.
+const WAITING_KEPT: usize = 8;
+
+/// The most tokens of the prompts that wait whose rows are read, together, for steps of at most
+/// `step` tokens: the turns of eight agents of 2K tokens each, about 50 MiB of the 35B's rows.
+fn waiting_tokens(step: u32) -> usize {
+    step.min(16_384) as usize
 }
 
 struct Sequence {
@@ -58,10 +69,13 @@ type AskPart<'a> = (u32, &'a [u32], Option<&'a [i32]>);
 struct Ahead {
     rows: Vec<u64>,
     gather: RowGather,
+    /// For the first step of a prompt that waits ([`NgramFeed::prompt_waits`]): its slot, and
+    /// the cell its first token takes.
+    waits: Option<(u32, u32)>,
 }
 
-/// The most reads ahead kept at once: the next round's of generating
-/// sequences, and the next step's of a prompt read in steps.
+/// The most reads ahead kept at once, beside those of prompts that wait: the next round's of
+/// generating sequences, and the next step's of a prompt read in steps.
 const AHEAD_KEPT: usize = 2;
 
 /// The tokens a prompt's next step will most likely read
@@ -70,6 +84,16 @@ struct Hint {
     slot: u32,
     position: u32,
     tokens: Vec<u32>,
+}
+
+/// Adds to `out` the rows of the table that `tokens` need, one after the other, behind the
+/// tokens `before`.
+fn rows_behind(ngram: &Ngram, before: &[u32], tokens: &[u32], out: &mut Vec<u64>) {
+    let mut before = before.to_vec();
+    for &token in tokens {
+        out.extend(pieces::ngram_rows(ngram, token, &before));
+        before.push(token);
+    }
 }
 
 /// The reader of the table and the sequences it reads for.
@@ -83,6 +107,8 @@ pub(super) struct NgramFeed {
     /// gathers that were given up with reads still in flight.
     ahead: Vec<Ahead>,
     stale: Vec<RowGather>,
+    /// The most tokens of prompts that wait whose rows are read ([`waiting_tokens`]).
+    waiting: usize,
     /// The tokens a prompt's next step will read, until its step before asks
     /// for its own rows.
     hint: Option<Hint>,
@@ -101,12 +127,14 @@ pub(super) struct NgramFeed {
 }
 
 impl NgramFeed {
-    /// A feed for `slots` sequences with a cache of `cache` bytes of rows,
-    /// whose I/O thread runs on `io_cpus` (none: where the scheduler puts it).
+    /// A feed for `slots` sequences with a cache of `cache` bytes of rows and
+    /// steps of at most `tokens` tokens, whose I/O thread runs on `io_cpus`
+    /// (none: where the scheduler puts it).
     pub(super) fn open(
         gguf: &Gguf,
         c: &Config,
         cache: usize,
+        tokens: u32,
         slots: u32,
         io_cpus: &[usize],
     ) -> Result<Self, Error> {
@@ -115,7 +143,13 @@ impl NgramFeed {
                 let info = gguf
                     .tensor(NGRAM_TABLE)
                     .ok_or_else(|| Error::invalid("the model has no n-gram table"))?;
-                let reader = Reader::open_gguf(gguf, ares_io::Config::default())?;
+                // The rows of prompts that wait are read as guesses, behind the reads a step
+                // waits for. The default depth of guesses is for chunks of 512 KiB; these are
+                // blocks of 4 KiB, of which the drive takes as many at once as of any others
+                // (at 4 the 32 768 rows of a turn of 2K tokens came later than without, #196).
+                let config = ares_io::Config::default();
+                let config = ares_io::Config { prefetch_depth: config.queue_depth, ..config };
+                let reader = Reader::open_gguf(gguf, config)?;
                 reader.run_on(io_cpus)?;
                 let table = RowTable::for_reader(&reader, info)?;
                 let row_reader = RowReader::new(&reader, table, cache);
@@ -132,6 +166,7 @@ impl NgramFeed {
             asked: 0,
             rest: RowGather::new(),
             stale: Vec::new(),
+            waiting: waiting_tokens(tokens),
             reads: 0,
             completed: 0,
             completions: Vec::new(),
@@ -276,11 +311,7 @@ impl NgramFeed {
             .sequences
             .get(slot as usize)
             .ok_or_else(|| Error::invalid(format!("slot {slot} of the session")))?;
-        let mut before = sequence.recent.clone();
-        for &token in tokens {
-            out.extend(pieces::ngram_rows(ngram, token, &before));
-            before.push(token);
-        }
+        rows_behind(ngram, &sequence.recent, tokens, out);
         Ok(())
     }
 
@@ -357,8 +388,11 @@ impl NgramFeed {
             .map(|(at, _)| at);
         let left = match longer.or(shorter) {
             Some(at) => {
-                let ahead = self.ahead.remove(at);
+                let mut ahead = self.ahead.remove(at);
                 self.asked = self.asked.min(ahead.rows.len());
+                if let Some((reader, row_reader)) = &mut self.rows {
+                    row_reader.hurry(reader, &mut ahead.gather)?;
+                }
                 let last = std::mem::replace(&mut self.gather, ahead.gather);
                 self.retire(last);
                 &table_rows[self.asked..]
@@ -371,6 +405,7 @@ impl NgramFeed {
             }
         };
         if left.is_empty() {
+            self.pass_waiting(parts);
             return Ok(());
         }
         let Some((reader, row_reader)) = &mut self.rows else { return Ok(()) };
@@ -383,7 +418,62 @@ impl NgramFeed {
             _ => &mut self.rest,
         };
         row_reader.start(reader, left, self.reads << 20, Class::Demand, into)?;
+        self.pass_waiting(parts);
         Ok(())
+    }
+
+    /// The rows read for prompts that waited, but which this step of `parts` reads past
+    /// without taking them (it has other rows as well), are given up.
+    fn pass_waiting(&mut self, parts: &[AskPart<'_>]) {
+        for (slot, tokens, _) in parts {
+            let end = self.position(*slot) + tokens.len() as u32;
+            self.drop_waiting(|(of, cell)| of == *slot && cell < end);
+        }
+    }
+
+    /// Gives up the rows read for the prompts that wait of which `which` says so.
+    fn drop_waiting(&mut self, which: impl Fn((u32, u32)) -> bool) {
+        while let Some(at) = self.ahead.iter().position(|ahead| ahead.waits.is_some_and(&which)) {
+            let ahead = self.ahead.remove(at);
+            self.retire(ahead.gather);
+        }
+    }
+
+    /// The request in `slot` waits for its turn to read its prompt: its first step will most
+    /// likely read `tokens` from cell `position`, behind the tokens `before`. Their rows are
+    /// read now, behind every read a step waits for, as far as there is room among the prompts
+    /// that wait ([`waiting_tokens`]); the step finds them there and reads the rest itself.
+    pub(super) fn prompt_waits(
+        &mut self,
+        slot: u32,
+        position: u32,
+        before: &[u32],
+        tokens: &[u32],
+    ) -> Result<(), Error> {
+        self.prompt_left(slot);
+        let (Some(ngram), Some((reader, row_reader))) = (&self.ngram, &mut self.rows) else {
+            return Ok(());
+        };
+        let waiting = self.ahead.iter().filter(|ahead| ahead.waits.is_some());
+        let (kept, held) = waiting.fold((0, 0), |(n, rows), a| (n + 1, rows + a.rows.len()));
+        let room = self.waiting.saturating_sub(held.div_ceil(ngram.n_heads().max(1)));
+        let tokens = &tokens[..tokens.len().min(room)];
+        if tokens.is_empty() || kept == WAITING_KEPT {
+            return Ok(());
+        }
+        let recent = &before[before.len().saturating_sub(ngram.ngram_size.saturating_sub(1))..];
+        let mut rows = Vec::with_capacity(tokens.len() * ngram.n_heads());
+        rows_behind(ngram, recent, tokens, &mut rows);
+        let mut gather = RowGather::new();
+        self.reads += 1;
+        row_reader.start(reader, &rows, self.reads << 20, Class::Prefetch, &mut gather)?;
+        self.ahead.push(Ahead { rows, gather, waits: Some((slot, position)) });
+        Ok(())
+    }
+
+    /// The request in `slot` no longer waits: the rows read for it are given up.
+    pub(super) fn prompt_left(&mut self, slot: u32) {
+        self.drop_waiting(|(of, _)| of == slot);
     }
 
     /// Says what the next step will most likely be: for each sequence its
@@ -433,9 +523,12 @@ impl NgramFeed {
         let mut gather = RowGather::new();
         self.reads += 1;
         row_reader.start(reader, &table_rows, self.reads << 20, Class::Demand, &mut gather)?;
-        self.ahead.push(Ahead { rows: table_rows, gather });
-        if self.ahead.len() > AHEAD_KEPT {
-            let oldest = self.ahead.remove(0);
+        self.ahead.push(Ahead { rows: table_rows, gather, waits: None });
+        let mut next = self.ahead.iter().enumerate().filter(|(_, ahead)| ahead.waits.is_none());
+        if let Some((oldest, _)) = next.next()
+            && next.count() >= AHEAD_KEPT
+        {
+            let oldest = self.ahead.remove(oldest);
             self.retire(oldest.gather);
         }
         Ok(())
@@ -617,6 +710,7 @@ mod tests {
             asked: 0,
             rest: RowGather::new(),
             stale: Vec::new(),
+            waiting: 0,
             reads: 0,
             completed: 0,
             completions: Vec::new(),
@@ -672,14 +766,18 @@ mod tests {
         assert_eq!(feed.sequences[0].recent, vec![10, 30]);
     }
 
-    /// A feed of the synthetic model's table, and its config.
+    /// A feed of the synthetic model's table, and its config. Each feed has a file of its own:
+    /// tests that run at once and wrote one file cut it under the other's mapping.
     fn feed_with_table(name: &str) -> (NgramFeed, Config) {
-        let path = std::env::temp_dir().join(format!("ngram-{name}-{}.gguf", std::process::id()));
+        static FEEDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let number = FEEDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = format!("ngram-{name}-{}-{number}.gguf", std::process::id());
+        let path = std::env::temp_dir().join(file);
         std::fs::write(&path, crate::qwen4exp::synthetic::Synthetic::small(1).bytes()).unwrap();
         let gguf = Gguf::open(&path).unwrap();
         let config = Config::from_gguf(&gguf).unwrap();
         // The reader opens the file again; it reads on from what it opened.
-        let feed = NgramFeed::open(&gguf, &config, 0, 2, &[]).unwrap();
+        let feed = NgramFeed::open(&gguf, &config, 0, 96, 2, &[]).unwrap();
         let _ = std::fs::remove_file(&path);
         (feed, config)
     }
@@ -743,6 +841,84 @@ mod tests {
         }
     }
 
+    /// The rows of a prompt that waits are read when it takes its slot, whatever steps run until
+    /// its turn, and its first pass finds them there: as many as were said, fewer, or more.
+    #[test]
+    fn a_prompt_that_waits_has_its_rows_read_before_its_turn() {
+        let shape = crate::qwen4exp::synthetic::Shape::small();
+        let tokens = shape.tokens(96, 7);
+        let (first, next) = tokens.split_at(32);
+        let other = shape.tokens(3, 11);
+        for (said, asked) in [(next.len(), next.len()), (next.len(), 16), (16, next.len())] {
+            let (mut feed, _) = feed_with_table("waits");
+            feed.prompt_waits(1, 32, first, &next[..said]).unwrap();
+            // Rounds of another sequence, each with the next one's rows read ahead.
+            for (at, token) in other.iter().enumerate() {
+                assert!(feed.begin_sequence(0, at as u32).unwrap().is_none());
+                feed.ask(&[(0, &[*token])]).unwrap();
+                feed.advance(0, &[*token]);
+                for guess in 0..4 {
+                    feed.expect(&[(0, &[guess])]).unwrap();
+                }
+                wait(&mut feed);
+            }
+            assert_eq!(feed.ahead.len(), 1 + AHEAD_KEPT);
+            let reads = feed.reads;
+            // The slot goes on from a checkpoint of the first 32 tokens.
+            let saved = feed.saved_at(32, first);
+            feed.restore(1, &saved).unwrap();
+            feed.ask(&[(1, &next[..asked])]).unwrap();
+            let own = if asked > said { 1 } else { 0 };
+            assert_eq!(feed.reads, reads + own, "the pass read only what was not said");
+            assert!(feed.ahead.iter().all(|ahead| ahead.waits.is_none()));
+            assert_eq!(wait(&mut feed), plain_rows(first, &next[..asked]), "{said} {asked}");
+        }
+    }
+
+    /// What is read for prompts that wait stays within its bound, and goes when the request
+    /// leaves, when its slot has another, and when a step reads past it with other rows beside.
+    #[test]
+    fn rows_of_prompts_that_wait_are_bounded_and_given_up() {
+        let shape = crate::qwen4exp::synthetic::Shape::small();
+        let tokens = shape.tokens(96, 7);
+        let waiting = |feed: &NgramFeed| -> Vec<(u32, usize)> {
+            let heads = feed.ngram.as_ref().unwrap().n_heads();
+            let kept = feed.ahead.iter().filter_map(|a| Some((a.waits?.0, a.rows.len() / heads)));
+            kept.collect()
+        };
+        // Room for 96 tokens together.
+        let (mut feed, _) = feed_with_table("bounded");
+        feed.prompt_waits(0, 0, &[], &tokens[..60]).unwrap();
+        feed.prompt_waits(1, 0, &[], &tokens[..60]).unwrap();
+        assert_eq!(waiting(&feed), [(0, 60), (1, 36)]);
+        feed.prompt_waits(2, 0, &[], &tokens[..60]).unwrap();
+        assert_eq!(waiting(&feed), [(0, 60), (1, 36)]);
+        feed.prompt_left(0);
+        assert_eq!(waiting(&feed), [(1, 36)]);
+        // Another request in the slot.
+        feed.prompt_waits(1, 0, &[], &tokens[..8]).unwrap();
+        assert_eq!(waiting(&feed), [(1, 8)]);
+        // A step with a row of another sequence before the prompt's takes nothing of it.
+        feed.ask(&[(0, &tokens[..1]), (1, &tokens[..8])]).unwrap();
+        assert!(waiting(&feed).is_empty());
+        let mut plain = feed_with_table("plain-beside").0;
+        plain.ask(&[(0, &tokens[..1]), (1, &tokens[..8])]).unwrap();
+        assert_eq!(wait(&mut feed), wait(&mut plain));
+        // A replay in front of it leaves it.
+        let (mut feed, _) = feed_with_table("replay");
+        feed.prompt_waits(1, 32, &tokens[..32], &tokens[32..64]).unwrap();
+        feed.advance(1, &tokens[..16]);
+        feed.ask(&[(1, &tokens[16..32])]).unwrap();
+        assert_eq!(waiting(&feed), [(1, 32)]);
+        wait(&mut feed);
+        // Eight prompts at most.
+        let mut many = feed_with_table("many").0;
+        for slot in 0..12 {
+            many.prompt_waits(slot, 0, &[], &tokens[..2]).unwrap();
+        }
+        assert_eq!(waiting(&many).len(), WAITING_KEPT);
+    }
+
     /// #343: the engine's limit counts what the feed holds for the widest step: for a pass of
     /// 32 768 tokens of the 35B's table (16 rows a token, 136 bytes a row), the rows of the
     /// step's gathers and those read ahead, and a window of read buffers, not one buffer of
@@ -767,10 +943,11 @@ mod tests {
         let rows = 32768 * 16u64;
         let bytes = most_bytes(Some(&ngram), 16 << 20, 32768);
         let gathers = 1 + AHEAD_KEPT as u64;
-        assert!(bytes > (16 << 20) + ares_io::READ_WINDOW as u64 + gathers * rows * 136);
-        assert!(bytes < 400 << 20, "{bytes}");
+        let waiting = 16_384 * 16 * 136;
+        assert!(bytes > (16 << 20) + ares_io::READ_WINDOW as u64 + gathers * rows * 136 + waiting);
+        assert!(bytes < 450 << 20, "{bytes}");
         // A step of one token holds little beside the cache and the window.
         let one = most_bytes(Some(&ngram), 16 << 20, 1);
-        assert!(one < (16 << 20) + ares_io::READ_WINDOW as u64 + (2 << 20), "{one}");
+        assert!(one < (16 << 20) + ares_io::READ_WINDOW as u64 + (4 << 20), "{one}");
     }
 }

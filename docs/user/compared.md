@@ -159,9 +159,9 @@ Jev mode needs no decision model of its own: the chat model that is loaded answe
 ## Several users at once
 
 Ares serves `--parallel` sequences at once (4 by default), each with its own context; prompts are
-read in pieces between rounds, `--generation-floor` (20 tok/s by default) reserves the
+read in pieces between rounds, `--generation-floor` (15 tok/s by default) reserves the
 generating requests a share of the devices' time (the prompt gets the rest, and at least half;
-it is not a guarantee of 20 tok/s, which a model that decodes slower alone cannot reach: the
+it is not a guarantee of 15 tok/s, which a model that decodes slower alone cannot reach: the
 Flash-Next from the SSD below decodes 8 to 9), and `priority` lets short requests go first
 ([features.md](features.md#speed), [options.md](options.md#the-line-of-requests)).
 
@@ -217,10 +217,10 @@ UD-Q4_K_S, 2026-11-23; [against-the-fork.md](../dev/experiments/against-the-fork
 **A long prompt beside running answers, partly.** Generating requests keep a floor and short ones
 can go first, but the long prompt itself waits. On the 27B (RTX 4070 alone, `--parallel 2`,
 2026-12-07): a request generating at a better priority beside an 8.8k-token prompt keeps 0.62-0.65
-of its pace, and the prompt takes 22.0-22.1 s (12.05 s at the plain floor)
+of its pace, and the prompt takes 22.0-22.1 s (12.05 s at equal priority with a floor of 20 tok/s)
 ([server.md](../dev/experiments/server.md#a-prompt-of-a-worse-priority-beside-generation-of-a-better-one-measured-2026-12-07)).
-On a mixture, waiting long prompts are read one after the other: a longer one waits for the whole
-reading of the other ([features.md](features.md#speed), "Long prompts on a mixture").
+On a mixture, waiting long prompts are read one after the other: a longer one waits for the wide
+step of the other that runs ([features.md](features.md#speed), "Long prompts on a mixture").
 
 **The next turn from the prompt cache.** The 27B: 0.17 s against llama.cpp's 0.30 s (machine A,
 0a8ffef5). The 35B on the RTX 5060 Ti (the Basalt run above): 0.14 s at 1k, 0.15 at 32k, 0.43 at

@@ -672,7 +672,9 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         }
         let o = &self.opts.part;
         let io_cpus = feed.store.io_cpus().to_vec();
-        let ngram = NgramFeed::open(&self.gguf, c, self.opts.row_cache, o.max_slots, &io_cpus)?;
+        let widest = self.opts.pass_rows.max(o.max_rows);
+        let ngram =
+            NgramFeed::open(&self.gguf, c, self.opts.row_cache, widest, o.max_slots, &io_cpus)?;
         let used = c.experts().used as u32;
         let mut flow = Flow {
             lent: build.lent_pieces.clone(),

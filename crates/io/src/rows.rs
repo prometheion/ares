@@ -467,7 +467,8 @@ pub const GATHER_ROW_OVERHEAD: usize = 8 + 4 + 8 + 4 + std::mem::size_of::<Plann
 /// the reader hold at most [`RowReader::window`] bytes of buffers (beside one read of each
 /// gather that has none there, so that every gather goes on), and each completion a gather
 /// accepts submits its next reads. So the pool holds at most that, whatever the gathers ask
-/// for ([`RowReader::bytes_held`]).
+/// for ([`RowReader::bytes_held`]). Gathers of [`Class::Prefetch`] go on only while less than
+/// half of the window is out, so that a gather that is waited for always finds room.
 #[derive(Debug)]
 pub struct RowReader {
     table: RowTable,
@@ -516,13 +517,13 @@ impl RowReader {
     }
 
     /// The most bytes a reader of rows of `row_bytes` bytes holds with a cache of
-    /// `cache_budget` bytes and `gathers` gathers of at most `rows` rows each: the cache, the
-    /// read buffers ([`READ_WINDOW`], and a read of the longest for each gather beside it),
-    /// and each gather's rows and its plan of them.
+    /// `cache_budget` bytes and `gathers` gathers of at most `rows` rows together: the cache,
+    /// the read buffers ([`READ_WINDOW`], and a read of the longest for each gather beside it),
+    /// and the gathers' rows and their plans of them.
     pub fn most_bytes(row_bytes: usize, cache_budget: usize, gathers: usize, rows: usize) -> u64 {
         let buffers = READ_WINDOW + gathers * MAX_READ.next_power_of_two();
         let each = rows as u64 * (row_bytes + GATHER_ROW_OVERHEAD) as u64;
-        cache_budget as u64 + buffers as u64 + gathers as u64 * each
+        cache_budget as u64 + buffers as u64 + each
     }
 
     pub fn table(&self) -> &RowTable {
@@ -599,14 +600,40 @@ impl RowReader {
         Ok(())
     }
 
+    /// The rows of a gather started as a guess ([`Class::Prefetch`]) are waited for now: its
+    /// reads at the reader go before the other guesses, and it submits the rest as a gather
+    /// that is waited for. Does nothing for any other gather.
+    ///
+    /// # Errors
+    ///
+    /// A read the reader refused.
+    pub fn hurry(&mut self, reader: &Reader, gather: &mut RowGather) -> Result<(), Error> {
+        if gather.class != Some(Class::Prefetch) || gather.pending == 0 {
+            return Ok(());
+        }
+        gather.class = Some(Class::Demand);
+        for (read, bytes) in gather.read_bytes.iter().enumerate() {
+            // A read that has been handed over reserves nothing any more, and one the reader
+            // has finished needs no hurry.
+            if *bytes > 0 {
+                reader.promote(gather.key_base + read as u64)?;
+            }
+        }
+        self.submit_more(reader, gather)
+    }
+
     /// Submits the gather's next reads, as far as the window has room for their buffers, and
     /// one in any case when none of the gather's is at the reader.
     fn submit_more(&mut self, reader: &Reader, gather: &mut RowGather) -> Result<(), Error> {
         let Some(class) = gather.class else { return Ok(()) };
+        let window = match class {
+            Class::Demand => self.window,
+            Class::Prefetch => self.window / 2,
+        };
         while let Some(read) = gather.plan.reads.get(gather.next).copied() {
             let span = reader.span(read.file, read.offset, read.len)?;
             let bytes = span.len.max(1).next_power_of_two();
-            if gather.in_flight > 0 && self.in_flight + bytes > self.window {
+            if gather.in_flight > 0 && self.in_flight + bytes > window {
                 break;
             }
             let buffer = self.take_buffer(span.len);
@@ -667,7 +694,7 @@ impl RowReader {
             return Some(completion);
         }
         let read = (completion.key - gather.key_base) as usize;
-        let reserved = gather.read_bytes.get(read).copied().unwrap_or(0);
+        let reserved = gather.read_bytes.get_mut(read).map_or(0, std::mem::take);
         gather.pending -= 1;
         gather.in_flight -= 1;
         gather.at_reader = gather.at_reader.saturating_sub(reserved);

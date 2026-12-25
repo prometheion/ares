@@ -261,8 +261,17 @@ drafts that pay) or a **piece** of a prompt.
 
 - **A round** keeps its rows' inputs for the commit and has room for its windows only, so prompt
   rows never share a step with draft rows.
-- **A piece** takes prompts by better priority, then starved ones, then the shortest. The newest
-  token of every generating sequence rides along without drafts, at a token a step.
+- **A piece** takes prompts by better priority. Half of its rows go to the prompt whose turn it is,
+  the rest to those with the fewest rows left, and what one half does not need the other takes
+  (`ares_sched::plan`). A prompt's turn is set when it takes its slot, as the prompt rows read until
+  then and its own (`ares_sched::Request::turn`): of two that come together the shorter goes first,
+  and a long one's turn comes after about its own length of later ones. From there it goes on in
+  every step and takes at most about twice as long as alone, while a short one that comes is in the
+  next step. A step that holds one prompt, a mixture's pass, follows the same rule from step to
+  step (`ares_sched::next_alone`), and short prompts share the time of each pass as well: where
+  agents' turns and short prompts both come without end, a long prompt of a mixture can take about
+  four times as long as without them. The newest token of every generating sequence rides along
+  without drafts, at a token a step.
 - **The size of a piece.** A prompt read alone (nobody generates, no other prompt started)
   takes the widest step, `--batch-size` rows, which a mixture may run on VRAM its expert slots
   lend ([Flash-Next's prompts](flash-next-prompts.md)). Once another request waits, pieces stay
@@ -273,7 +282,7 @@ drafts that pay) or a **piece** of a prompt.
   `Model::prompt_rows`, where the model's prompt kernels reach their rate (`qwen35` under a
   split: two groups of `pipeline_rows`, 256 each, since one group runs without the overlap of a
   second).
-- **The floor** (`--generation-floor`, 20 tokens/s by default) is the one setting. While
+- **The floor** (`--generation-floor`, 15 tokens/s by default) is the one setting. While
   prompts wait, every generating sequence keeps that rate and prompts get the rest of the time.
   Generation gets at most half the time, and half whatever the floor while a request waits in
   line for a place (the generating requests give places back; a prompt's request does not).
@@ -285,8 +294,8 @@ drafts that pay) or a **piece** of a prompt.
   layer by layer) reads a long prompt beside generation in a paused wide step: the prompt's rows
   alone, paused once a piece's time has passed, rounds running between. Every expert is then read
   once for the step, not once per piece. Such a step is at most half of `Model::max_rows`, since
-  the rounds between need slots it does not borrow. A prompt waiting while another's step is
-  paused waits for a pass of its own rather than going in pieces (#165;
+  the rounds between need slots it does not borrow. A prompt of more than a piece that waits while
+  another's step is paused waits for a pass of its own rather than going in pieces (#165;
   [Flash-Next's prompts](flash-next-prompts.md)).
 
 The scheme is TensorFold's lanes ("a long prompt's step owes the decoders").

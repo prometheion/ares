@@ -345,15 +345,26 @@ every other request waiting for seconds.
   or when the record's time for the step has passed (`RecordView::pause_after`). Nothing of a paused
   step is committed. The conductor keeps its part, plans the other sequences without it, and writes
   its rows again in its turn: alone when nothing else runs (no time bound); else in the share's turns
-  for prompts, for about `piece_ms` (650 ms) beside generation, without a bound while nothing
-  generates.
-  - *Who goes first in such a turn.* Another prompt goes first only when it is the planner's first
-    (by priority, then a starved one, then the fewest rows left) and a piece of the own rows reads it
-    whole (a short request is answered between the pass's pieces), or when its priority is better
-    (it is then read in pieces). Every other prompt waits for the paused pass and is then read in a
-    pass of its own (`Conductor::step`, `first_prompt`). The paused prompt counts with the rows of
-    its step and after; a pass that holds a prompt's last row leaves its sequence with every cell,
-    and still counts as a prompt.
+  for prompts, for about `piece_ms` (650 ms) while something generates or a short prompt waits,
+  without a bound otherwise.
+  - *Who goes first in such a turn* (`Conductor::beside_the_paused`). Another prompt of the same
+    priority that a piece of the own rows reads whole shares the time with the pass: such prompts go
+    first until their steps have taken as long as the pass has run (`Conductor::pass_lead_ms`). So a
+    short request is answered between the pass's pieces, whatever other long prompts wait, and short
+    requests that never end double the pass's time at most (a prompt of several passes that also
+    takes turns with others, as below, can so take about four times as long). A prompt of a better
+    priority goes first at any length (a long one in pieces). Every other prompt waits for the
+    paused pass and is then read in a pass of its own.
+    Tests: `tests/cache/prefix.rs`
+    `a_short_request_beside_a_paused_pass_is_read_whatever_else_waits`,
+    `a_long_prompts_passes_and_short_ones_without_end_take_turns`,
+    `short_requests_beside_a_pass_have_the_time_it_has_run`.
+  - *Which prompt gets the next pass* (`ares_sched::next_alone`). The one whose turn it is, and
+    after a pass of that one the shortest of the others that need a pass, if it is shorter than what
+    is left of the first. So an agent's turn waits for one pass of a very long prompt and not for
+    all of them. Every pass is as wide as without the others, and brings its experts once. A pass
+    that only replays rows does not count as the prompt's
+    (`a_prompt_of_one_pass_goes_between_the_passes_of_a_long_one`).
   - *Why the others wait.* No other wide step runs while one is paused (the model keeps one paused
     pass and its loan). A piece of a long prompt brings about as many experts as its pass brings
     for all its rows, on the few slots the loan leaves: two 8000-row prompts read at once in pieces
@@ -361,11 +372,11 @@ every other request waiting for seconds.
     1300 alone (#165; `tests/cache/prefix.rs`
     `a_long_prompt_beside_a_paused_pass_waits_for_it_and_is_read_in_a_pass_of_its_own`,
     `a_long_prompt_beside_generation_and_a_paused_pass_waits_for_that_pass`).
-  - The same holds with no pass paused: when the planner's first prompt is one a piece reads whole,
-    the prompt step leaves the longer ones out, and they wait (counting their waits, so a starved one
-    comes first) for a pass. Several prompts that wait while nothing generates are read one at a
-    time: the first alone, as wide as a prompt read alone, pausing only when a request arrives; the
-    next in a pass beside the first's generation. A pass holds the rows of one sequence; on the
+  - The same holds with no pass paused: when the prompt that goes next is one a piece reads whole,
+    the prompt step leaves the longer ones out, and they wait for a pass. Several prompts that wait
+    while nothing generates are read one at a time: the first alone, as wide as a prompt read alone,
+    pausing for short ones and when a request arrives; the next in a pass beside the first's
+    generation. A pass holds the rows of one sequence; on the
     expert rig (`tests/prompt_reads.rs`) two prompts in turn bring at most twice what one pass of
     both would, and their pieces many times that.
   - The paused sequence never gives way, neither to a page shortage nor to a better priority

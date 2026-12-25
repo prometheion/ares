@@ -105,8 +105,15 @@ slowly and by heat. Misses are served by the CPU or over the link, whichever end
     expert into VRAM or page-locked host memory).
 - *A miss* otherwise goes to the CPU or over the link, per layer and step, by measured costs
   (`CostModel`: a CPU job by the layer's expert types and pairs, timed at load and by every job;
-  an upload by device, timed by every upload), so that the later of the two ends first. On a
-  slow link the CPU takes more.
+  an upload by its bytes and device), so that the later of the two ends first. On a slow link the
+  CPU takes more.
+- *What an upload takes* is the device's own time: timed events around one upload at a time on the
+  upload stream (`SlotDevice::uploaded`), a step's, a promotion's or transit's. The host's clock
+  cannot say it. Until 2026-12-25 the time ran until a thread saw the copy done, of the decode
+  steps' uploads alone: beside passes 1.4 to 39 ms for a copy of 50 to 90 us, so the passes of an
+  agent's turn left to the CPU what the link would have brought sooner, and with every miss on
+  the CPU no later upload corrected the price
+  ([`qwen4-35b.md`](../experiments/qwen4-35b.md), "Four agents against Strata").
 - *An upload* becomes a member only if it takes a free slot or beats the coldest member the step
   did not pick by the promotion rule (`SwapRule`: more than 1.25 times its heat and one pick
   more). Otherwise it goes up *on loan* (`SlotSet::lend`): into the slot of a member on loan, or

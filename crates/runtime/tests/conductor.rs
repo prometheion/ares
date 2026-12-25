@@ -1096,7 +1096,8 @@ fn a_prompt_of_a_worse_priority_takes_less_beside_generation_of_a_better_one() {
     // sequence of priority `generation` and a prompt of priority `prompt`.
     let owed = |generation: i32, prompt: i32| {
         let steps: Steps = Arc::default();
-        let (rt, generating) = generating_at(&steps, 20.0, generation);
+        let (rt, generating) =
+            generating_at(&steps, RuntimeConfig::default().generation_floor, generation);
         let before = steps.lock().unwrap().len();
         let long = GenerateRequest {
             lora: None,
@@ -1111,12 +1112,12 @@ fn a_prompt_of_a_worse_priority_takes_less_beside_generation_of_a_better_one() {
         end(rt, generating);
         rounds / prompt
     };
-    // Of the same priority the floor of 20 tokens a second is kept by the
-    // token that rides along in each piece: the pieces come one after the
-    // other. A prompt that outranks the sequence is read the same way. The
-    // floor is a rate of wall time, so on a loaded machine a round or two come
-    // in (0.15 was seen at a load of 40): the bound is far from the 1.6 that a
-    // worse prompt owes, which is what the test is about.
+    // Of the same priority the default floor is kept by the token that rides
+    // along in each piece: the pieces come one after the other. A prompt that
+    // outranks the sequence is read the same way. The floor is a rate of wall
+    // time, so on a loaded machine a round or two come in (0.15 was seen at a
+    // load of 40): the bound is far from the 1.6 that a worse prompt owes,
+    // which is what the test is about.
     let level = owed(0, 0);
     assert!(level < 0.5, "the sequence had {level:.2} of the prompt's time");
     let ahead = owed(1, 0);

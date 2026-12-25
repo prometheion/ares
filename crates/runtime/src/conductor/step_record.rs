@@ -204,6 +204,8 @@ impl Conductor {
             let crowded = !self.waiting.is_empty();
             let standing = self.standing();
             self.share.prompts_ran(step_ms, riding, generating, crowded, standing);
+            // While a pass is paused the step is another prompt's: one that goes on is taken out.
+            self.pass_lead_ms += if self.paused.is_some() { -step_ms } else { step_ms };
         }
         let last_done = self.last_done_ns.unwrap_or(0);
         for (device, times) in self.output.devices.iter().enumerate() {
@@ -269,6 +271,9 @@ impl Conductor {
     /// stopped.
     pub(super) fn resume(&mut self, began: Instant, budget_ms: u32) {
         let Some(part) = self.paused.take() else { return };
+        if !part.replay {
+            self.last_pass = Some(part);
+        }
         if !self.slots[part.slot as usize].as_ref().is_some_and(|a| a.seq == part.seq) {
             self.paused_images.clear();
             self.give_up = true;

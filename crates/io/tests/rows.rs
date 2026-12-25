@@ -235,6 +235,65 @@ fn write_wide_model(dir: &TestDir, rows: u64) -> (std::path::PathBuf, Vec<u8>) {
     (dir.file("model.gguf", &b.build()), bytes)
 }
 
+/// Rows read ahead for a prompt that waits (a guess's class) leave half of the window to the
+/// gathers that are waited for, and once they are waited for themselves they go as those do.
+#[test]
+fn a_gather_read_ahead_takes_half_the_window_until_it_is_waited_for() {
+    const ROWS_WIDE: u64 = 3000;
+    let window = 256 << 10;
+    // A row lies in two blocks, a read of 8 KiB.
+    let most = window / 8192;
+    let setup = &setups("rows-ahead")[0];
+    let (path, bytes) = write_wide_model(&setup.dir, ROWS_WIDE);
+    let gguf = Gguf::open(path).unwrap();
+    let reader = Reader::open_gguf(&gguf, setup.config()).unwrap();
+    let table = RowTable::for_reader(&reader, gguf.tensor("table.weight").unwrap()).unwrap();
+    let mut rows = RowReader::new(&reader, table, 0).with_window(window);
+    let ids: Vec<u64> = (0..ROWS_WIDE / 3).map(|i| 3 * i).collect();
+    let right = |gather: &RowGather, ids: &[u64]| {
+        gather.result().unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            assert!(gather.row(i) == &bytes[*id as usize * 4096..][..4096], "row {id}");
+        }
+    };
+    let (mut ahead, mut now) = (RowGather::new(), RowGather::new());
+
+    let hold = reader.hold();
+    rows.start(&reader, &ids, 0, Class::Prefetch, &mut ahead).unwrap();
+    let early = reader.stats().outstanding;
+    assert!(early > 8 && early <= most / 2, "{early} of {most}");
+    // A gather that is waited for finds the other half free.
+    rows.start(&reader, &[1, 100, 200, 300], 1 << 20, Class::Demand, &mut now).unwrap();
+    assert_eq!(reader.stats().outstanding, early + 4);
+    // Waited for: its reads at the reader are promoted, and the rest take the whole window.
+    rows.hurry(&reader, &mut ahead).unwrap();
+    assert_eq!(reader.stats().promoted as usize, early);
+    let hurried = reader.stats().outstanding;
+    assert!(hurried > early + 4 && hurried <= most, "{hurried} of {most}");
+    drop(hold);
+    while !(ahead.is_done() && now.is_done()) {
+        let c = reader.wait_any(std::time::Duration::from_secs(20)).unwrap();
+        if let Some(c) = rows.accept(&reader, &mut now, c) {
+            assert!(rows.accept(&reader, &mut ahead, c).is_none(), "it is one of the two");
+        }
+        assert!(reader.stats().outstanding <= most);
+    }
+    right(&ahead, &ids);
+    right(&now, &[1, 100, 200, 300]);
+
+    // Hurried when some of it is there already, and when all of it is.
+    rows.start(&reader, &ids, 2 << 20, Class::Prefetch, &mut ahead).unwrap();
+    for left in (0..ahead.pending()).rev() {
+        if left == ids.len() / 2 {
+            rows.hurry(&reader, &mut ahead).unwrap();
+        }
+        let c = reader.wait_any(std::time::Duration::from_secs(20)).unwrap();
+        assert!(rows.accept(&reader, &mut ahead, c).is_none());
+    }
+    rows.hurry(&reader, &mut ahead).unwrap();
+    right(&ahead, &ids);
+}
+
 /// #343: a gather submitted every read at once, each with a buffer of its own, which the pool
 /// then kept. A prompt pass's gather of 524 288 rows held 2 GiB of them outside `--ram`. A
 /// gather of many more reads than the window holds keeps no more than the window's buffers at

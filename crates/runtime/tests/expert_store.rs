@@ -781,9 +781,14 @@ mod hybrid {
     }
 
     fn rig(vram_slots: u64, ram_slots: u64, serve: Serve) -> Rig {
-        rig_in(vram_slots, ram_slots, serve, |plan| {
+        rig_in(vram_slots, ram_slots, serve, 0, |plan| {
             HostRegion::unpinned(plan.ram_bytes(), plan.block())
         })
+    }
+
+    /// [`rig`] with two transit and two staging slots.
+    fn transit_rig(serve: Serve) -> Rig {
+        rig_in(4, 4, serve, 2, |plan| HostRegion::unpinned(plan.ram_bytes(), plan.block()))
     }
 
     /// [`rig`] with the RAM tier in the region that `region` makes for the plan.
@@ -791,6 +796,7 @@ mod hybrid {
         vram_slots: u64,
         ram_slots: u64,
         serve: Serve,
+        transit: u32,
         region: impl FnOnce(&StorePlan) -> HostRegion,
     ) -> Rig {
         let (dir, map, reader, layers) = model();
@@ -799,9 +805,15 @@ mod hybrid {
             StoreConfig::new(1, 2, vec![vram_slots * slot_bytes * LAYERS as u64], u64::MAX / 4);
         config.vram_reserve = 0;
         config.rebalance_every = 0;
+        if transit > 0 {
+            config.vram_bytes[0] += u64::from(transit) * slot_bytes;
+            config.transit_slots = vec![transit];
+            config.staging_slots = transit;
+        }
         let probe = StorePlan::new(config.clone(), &map, &reader, &layers, None).unwrap();
         let ram_slot = probe.ram_slot_bytes(0) as usize;
         config.ram_bytes = ram_slots * (ram_slot * LAYERS) as u64;
+        config.ram_bytes += u64::from(transit) * ram_slot as u64;
         let plan = StorePlan::new(config, &map, &reader, &layers, None).unwrap();
         assert_eq!(plan.slots(0), (vram_slots as usize, ram_slots as usize));
         let device = HostSlots::new(&plan.device_pools(0), LAYERS, EXPERTS);
@@ -817,10 +829,16 @@ mod hybrid {
     /// for every promotion a test starts between two steps, whatever the machine's timing
     /// (the room is what the link does in the time of a step).
     fn fast_link(rig: &mut Rig) {
+        rig.store.device_mut(0).set_link(expert_bytes() as f64 * 1e6);
         let model = rig.store.cost_model_mut().expect("a CPU half");
         for _ in 0..64 {
-            model.record_upload(0, Duration::from_micros(1));
+            model.record_upload(0, expert_bytes(), Duration::from_micros(1));
         }
+    }
+
+    /// The bytes an upload of an expert brings.
+    fn expert_bytes() -> u64 {
+        2 * SHAPE.gate_bytes().unwrap() + SHAPE.down_bytes().unwrap()
     }
 
     fn group(expert: u32, weight: f32) -> RouteGroup {
@@ -904,9 +922,10 @@ mod hybrid {
     fn the_slots_a_loan_gives_back_fill_at_once() {
         let mut rig = rig(8, 16, Serve::Measured);
         {
+            rig.store.device_mut(0).set_link(expert_bytes() as f64);
             let model = rig.store.cost_model_mut().expect("a CPU half");
             for _ in 0..64 {
-                model.record_upload(0, Duration::from_secs(1));
+                model.record_upload(0, expert_bytes(), Duration::from_secs(1));
             }
         }
         let act = rig.act.clone();
@@ -1035,7 +1054,7 @@ mod hybrid {
     fn the_cpu_computes_what_a_step_misses_from_pieces_with_memory_of_their_own() {
         let locker = DisplacedLocker::new();
         let live = locker.clone();
-        let rig = rig_in(4, 4, Serve::Cpu, |plan| {
+        let rig = rig_in(4, 4, Serve::Cpu, 0, |plan| {
             HostRegion::elastic(plan.ram_bytes(), plan.ram_bytes(), Box::new(locker)).unwrap()
         });
         assert!(live.bytes() > 0, "the pieces were locked when the store was built");
@@ -1503,9 +1522,10 @@ mod hybrid {
         let mut rig = rig(3, 8, Serve::Measured);
         let act = rig.act.clone();
         let types = (SHAPE.gate_ty, SHAPE.down_ty);
+        rig.store.device_mut(0).set_link(expert_bytes() as f64 * 1e6);
         let model = rig.store.cost_model_mut().expect("a CPU half");
         for _ in 0..64 {
-            model.record_upload(0, Duration::from_micros(1));
+            model.record_upload(0, expert_bytes(), Duration::from_micros(1));
             for pairs in [1, 2, 4, 8] {
                 model.record_job(types, pairs, Duration::from_millis(10 * pairs as u64));
             }
@@ -1550,6 +1570,52 @@ mod hybrid {
         step(&mut rig, 16, &[9]);
         assert!(rig.store.in_vram(0, 9) && !rig.store.on_loan(0, 9), "use 5 made no member");
         assert!(entry(&rig, 1) >= 0 && entry(&rig, 2) >= 0);
+    }
+
+    /// What the store learns of an upload is the device's own time for it, whoever asked for
+    /// the upload: a step or transit. A host that looks late does not make it dearer. Until
+    /// 2026-12-25 the price was the time until a thread saw the upload done, of the steps'
+    /// uploads alone: 5 ms here, of which the link took 12 us.
+    #[test]
+    fn an_uploads_price_is_the_devices_time_and_not_the_hosts() {
+        let mut rig = rig(4, 8, Serve::Cpu);
+        let act = rig.act.clone();
+        let priced = |rig: &Rig, per_second: f64| {
+            let price = rig.store.upload_time(0).expect("an upload was timed");
+            let want = expert_bytes() as f64 / per_second;
+            assert!((price - want).abs() < want * 1e-3, "{price} s, the link takes {want}");
+        };
+        rig.store.device_mut(0).set_link(1e9);
+        rig.store.begin_step().unwrap();
+        rig.store.routed_rows(0, 1, 1, &[group(3, 1.0)], &act).unwrap();
+        rig.until("served", |store| {
+            store.device(0).share(0).delivered.is_some() && store.is_settled()
+        });
+        rig.store.end_step().unwrap();
+        // The hottest expert goes up; the device has run the copy long before the host looks.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while rig.store.upload_time(0).is_none() {
+            assert!(Instant::now() < deadline, "nothing was uploaded: {:?}", rig.store.stats());
+            rig.store.device_mut(0).run(usize::MAX);
+            std::thread::sleep(Duration::from_millis(5));
+            rig.store.poll().unwrap();
+        }
+        priced(&rig, 1e9);
+        // Uploads through transit teach it as well.
+        let mut rig = transit_rig(Serve::Measured);
+        rig.store.device_mut(0).set_link(2e9);
+        rig.store.begin_step().unwrap();
+        rig.store.transit_want(0, &[7]).unwrap();
+        let mut arrived = Vec::new();
+        while arrived.is_empty() {
+            assert!(Instant::now() < deadline, "nothing arrived: {:?}", rig.store.stats());
+            rig.store.device_mut(0).run(usize::MAX);
+            std::thread::sleep(Duration::from_millis(5));
+            rig.store.poll().unwrap();
+            rig.store.transit_take(0, &mut arrived);
+        }
+        assert_eq!(rig.store.stats().uploads, 0);
+        priced(&rig, 2e9);
     }
 
     #[test]
@@ -2056,7 +2122,20 @@ mod device {
         let found = run(&device, serve, ram_slots, steps);
         eprintln!("  {serve:?}, {ram_slots} RAM slots per layer: {found:?}");
         assert!(found.cpu_experts > 100, "the run was to compute experts on the CPU: {found:?}");
-        assert!(found.promotions > 20, "and to promote some between the steps: {found:?}");
+        match serve {
+            // With every miss on the CPU, only promotions bring an expert to the device.
+            Serve::Cpu => {
+                assert!(found.promotions > 20, "and to promote some between steps: {found:?}");
+            }
+            // The store's own choice uploads what the link serves sooner, and the more it does
+            // the fewer are left to promote: 3 to 75 in 24 runs, by the price of an upload at
+            // that moment (more than 20 were asked for here until 2026-12-25, which failed in 8
+            // of 12 runs on a loaded machine). What this case covers is both ways taken.
+            _ => assert!(
+                found.promotions > 0 && found.uploads > found.promotions + 50,
+                "and to upload some for the steps that miss them: {found:?}"
+            ),
+        }
         // An expert left out, added twice or computed from other bytes is
         // some hundredths of a row at the least. The CPU's rounding against
         // the device's is the order of float additions, seven digits down,

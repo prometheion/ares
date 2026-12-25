@@ -1076,6 +1076,22 @@ pub trait Model: Send + Sync + 'static {
         let _ = (slot, position, tokens);
     }
 
+    /// The request that has just taken `slot` has a long prompt to read, in a pass of its own:
+    /// its first will most likely read `tokens` from cell `position`, behind the tokens
+    /// `before`. Until then steps of others run, perhaps for seconds. A model that fetches
+    /// something for each token from the drive starts on them now, behind what the running steps
+    /// wait for, so that the pass finds them there. Called on the conductor's thread while no
+    /// step runs; [`Model::prompt_left`] says that the pass will not come.
+    fn prompt_waits(&self, slot: u32, position: u64, before: &[u32], tokens: &[u32]) {
+        let _ = (slot, position, before, tokens);
+    }
+
+    /// The request in `slot` has left it. What [`Model::prompt_waits`] fetched for it and no
+    /// step took is not needed any more. Called on the conductor's thread while no step runs.
+    fn prompt_left(&self, slot: u32) {
+        let _ = slot;
+    }
+
     /// The drafted nodes of a round's draft tree, each as `(token before it
     /// on its path, its token, its path chance)`: told before the step that
     /// verifies them is handed to the devices, so that a model with an expert
