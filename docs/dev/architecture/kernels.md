@@ -776,8 +776,9 @@ built and was slower up to 16k to 64k cells; it is not taken
 ### Rows of a prompt
 
 `AttnShape::Prompt128`. A prompt's rows are cut into tiles of up to 128 vectors (21 rows of the
-27B's 6 query heads), the tiles of a step as equal as they can be, each tile into the same number
-of pieces.
+27B's 6 query heads), the tiles of a step as equal as they can be (`row_tiles`: a short last one
+would go to a decode kernel, whose few blocks read the whole context in a launch of their own), each
+tile into the same number of pieces.
 
 **The cut** (`prompt_pieces`, `PlanConfig::prompt_budget`; #15):
 
