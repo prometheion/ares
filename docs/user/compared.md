@@ -219,8 +219,8 @@ can go first, but the long prompt itself waits. On the 27B (RTX 4070 alone, `--p
 2026-12-07): a request generating at a better priority beside an 8.8k-token prompt keeps 0.62-0.65
 of its pace, and the prompt takes 22.0-22.1 s (12.05 s at equal priority with a floor of 20 tok/s)
 ([server.md](../dev/experiments/server.md#a-prompt-of-a-worse-priority-beside-generation-of-a-better-one-measured-2026-12-07)).
-On a mixture, waiting long prompts are read one after the other: a longer one waits for the whole
-reading of the other ([features.md](features.md#speed), "Long prompts on a mixture").
+On a mixture, waiting long prompts are read one after the other: a longer one waits for the wide
+step of the other that runs ([features.md](features.md#speed), "Long prompts on a mixture").
 
 **The next turn from the prompt cache.** The 27B: 0.17 s against llama.cpp's 0.30 s (machine A,
 0a8ffef5). The 35B on the RTX 5060 Ti (the Basalt run above): 0.14 s at 1k, 0.15 at 32k, 0.43 at

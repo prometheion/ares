@@ -26,8 +26,9 @@
 //! generating sequence and the drafts that pay ([`ares_sched::choose`], from
 //! the price of a step by its rows and the acceptance measured); a piece
 //! carries up to [`Model::prompt_rows`] rows of the prompts that have started,
-//! shortest first, and the newest token of every generating sequence without
-//! drafts. Before the first request [`Conductor::warm_up`] measures the price
+//! half of them for the prompt whose turn it is and the rest for the shortest
+//! ([`ares_sched::plan`]), and the newest token of every generating sequence
+//! without drafts. Before the first request [`Conductor::warm_up`] measures the price
 //! of a step for every row count a window can have, and of a few above.
 //!
 //! # Who runs
@@ -114,7 +115,8 @@ use ares_sampler::{SampleParams, SampleRow, TokenMask};
 use ares_sched::{
     Acceptance, Admission, AdmissionConfig, Arrival, Choice, Drafting, Estimate, Limits, Load,
     NGRAM, NgramCorpus, NgramDrafter, Offer, Outcome, PartKind, Pending, Plan, PoolView,
-    PriceTable, Request, SeqId, Share, Standing, Turn, UNASKED_SEQUENCE, Want, Wish, plan,
+    PriceTable, Request, SeqId, Share, Standing, Turn, UNASKED_SEQUENCE, Want, Wish, next_alone,
+    plan,
 };
 use ares_state::{
     Boundary, Chain, ChainHash, Owner, PagePool, PageState, PrefixIndex, Priority, Resume, Sequence,
@@ -901,10 +903,11 @@ pub(crate) struct Conductor {
     /// layer, [`StepOutput::paused`]): its one part, which runs again, alone, when it is its
     /// turn; its sequence's cells are claimed and its state is the model's until it ends.
     paused: Option<StepPart>,
-    /// The prompt rows of all steps so far ([`Conductor::count_prompt_rows`]), and those of them
-    /// read beside the paused step.
+    /// The prompt rows of all steps so far ([`Conductor::count_prompt_rows`]).
     prompts_read: u64,
-    read_beside: u64,
+    /// The part of the last step that read a prompt, when it was a pass or a piece of one: the
+    /// others go next ([`next_alone`], [`Conductor::beside_the_paused`]).
+    last_pass: Option<StepPart>,
     /// The paused step's sequence ended: the next record says so.
     give_up: bool,
     /// The rows of the images among the paused step's rows, held for it so that the
@@ -1090,7 +1093,7 @@ impl Conductor {
             round_tokens: 0,
             paused: None,
             prompts_read: 0,
-            read_beside: 0,
+            last_pass: None,
             paused_images: Vec::new(),
             give_up: false,
             asks,
@@ -1524,20 +1527,34 @@ impl Conductor {
         }
     }
 
+    /// The prompt that is read first beside the pass of the sequence in `slot` (its slot, its
+    /// rows to read and its priority): one of the same priority that one piece reads whole, or one
+    /// of a better priority at any length.
+    fn beside(&self, slot: u32, piece: u32) -> Option<(SeqId, u32, i32)> {
+        let own = self.slots[slot as usize].as_ref().map_or(i32::MAX, |a| a.priority);
+        let others = self.slots.iter().enumerate().filter(|(other, _)| *other != slot as usize);
+        others
+            .filter_map(|(slot, a)| Some((slot, a.as_ref().filter(|a| !a.generating())?)))
+            .map(|(slot, a)| (slot, a, a.ready_rows(a.state_pos(), a.prefill_left(), &self.images)))
+            .filter(|(_, a, rows)| {
+                *rows > 0 && (a.priority < own || (a.priority == own && *rows <= piece))
+            })
+            .min_by_key(|(_, a, _)| (a.priority, a.turn))
+            .map(|(slot, a, rows)| (SeqId(slot as u32), rows, a.priority))
+    }
+
     /// A turn for prompts while step `p` is paused: whether it goes on or another prompt
     /// reads beside it. `Err(budget)`: the paused step goes on for about `budget` milliseconds
-    /// (0: without a bound), when no other prompt waits for a piece, or when others wait but
-    /// none goes first. A prompt that one piece reads whole goes first (a short request is
-    /// answered between the pieces of the pass), until as many prompt rows were read beside the
-    /// step as it has: short ones that never end do not hold it for ever, and one that comes
-    /// while other long prompts wait does not wait for the pass. A longer one goes first when its
-    /// priority is better, in pieces: `Ok(Some(seq))` names that longer
+    /// (0: without a bound). Prompts that one piece reads whole take turns with it, a step of
+    /// theirs and then the time of a piece for the pass: a short request is answered between the
+    /// pieces of the pass, and short ones that never end do not hold it. A longer one goes first
+    /// when its priority is better, in pieces: `Ok(Some(seq))` names that longer
     /// one, which does not wait for a pass of its own. Each piece of a long prompt brings about
     /// as many experts as a pass brings for all its rows, and beside the paused pass it runs on
     /// the few slots its loan left (#165: two prompts of 8000 rows read at once ran at 37
-    /// tokens a second each on Flash-Next, against 1000 alone). While nobody generates the
-    /// paused step goes on without a bound in time, until a request arrives; beside generation
-    /// for about the time of a piece.
+    /// tokens a second each on Flash-Next, against 1000 alone). While nobody generates and no
+    /// short one waits the paused step goes on without a bound in time, until a request arrives;
+    /// else for about the time of a piece.
     fn beside_the_paused(
         &self,
         p: StepPart,
@@ -1545,30 +1562,17 @@ impl Conductor {
         generating: u32,
     ) -> Result<Option<SeqId>, u32> {
         let own = self.slots[p.slot as usize].as_ref().map_or(i32::MAX, |a| a.priority);
-        let others = || {
-            let slots = self.slots.iter().enumerate().filter(|(slot, _)| *slot != p.slot as usize);
-            slots.filter_map(|(slot, a)| Some((slot, a.as_ref().filter(|a| !a.generating())?)))
-        };
-        if !others().any(|(_, a)| a.prefill_left() > 0) {
-            return Err(self.config.piece_ms.max(1.0) as u32);
+        let budget = self.config.piece_ms.max(1.0) as u32;
+        let others = self.slots.iter().enumerate().filter(|(slot, _)| *slot != p.slot as usize);
+        if !others.filter_map(|(_, a)| a.as_ref()).any(|a| !a.generating() && a.prefill_left() > 0)
+        {
+            return Err(budget);
         }
-        let first = others()
-            .map(|(slot, a)| (slot, a, a.ready_rows(a.state_pos(), a.prefill_left(), &self.images)))
-            .filter(|(_, a, rows)| *rows > 0 && (*rows <= piece || a.priority < own))
-            .min_by_key(|(_, a, _)| (a.priority, a.turn));
-        match first {
-            Some((slot, a, rows)) if a.priority < own => {
-                Ok((rows > piece).then_some(SeqId(slot as u32)))
-            }
-            Some((_, a, rows))
-                if a.priority == own && self.read_beside + u64::from(rows) <= u64::from(p.rows) =>
-            {
-                Ok(None)
-            }
-            _ => {
-                let budget = if generating == 0 { 0.0 } else { self.config.piece_ms.max(1.0) };
-                Err(budget as u32)
-            }
+        match self.beside(p.slot, piece) {
+            Some((seq, rows, priority)) if priority < own => Ok((rows > piece).then_some(seq)),
+            Some(_) if self.last_pass.is_some() => Ok(None),
+            None if generating == 0 => Err(0),
+            _ => Err(budget),
         }
     }
 
@@ -1714,13 +1718,15 @@ impl Conductor {
     }
 
     /// Counts the prompt rows of the step, for the turns of the prompts that come after it, and
-    /// for the paused step what is read beside it. A step that goes on where it was paused does
-    /// not come here: its rows were counted when it began.
-    fn count_prompt_rows(&mut self) {
+    /// notes whether it is a `pass`. A step that goes on where it was paused does not come here:
+    /// its rows were counted when it began ([`Conductor::resume`] notes the rest).
+    fn count_prompt_rows(&mut self, pass: bool) {
         let prompts = self.parts.iter().filter(|p| matches!(p.kind, PartKind::Prefill { .. }));
-        let rows: u64 = prompts.map(|p| u64::from(p.rows)).sum();
+        let rows: u64 = prompts.clone().map(|p| u64::from(p.rows)).sum();
         self.prompts_read += rows;
-        self.read_beside = if self.paused.is_some() { self.read_beside + rows } else { 0 };
+        if rows > 0 {
+            self.last_pass = prompts.copied().next().filter(|_| pass);
+        }
     }
 
     /// The cells of the step's parts in the pages `outcome` granted: a part that gave way or
@@ -1844,9 +1850,9 @@ impl Conductor {
         // between its pieces then do without: it is half as wide as the widest, so
         // that the slots keep at least half of what they could lend (a pass of all the
         // rows they can lend for stalled Flash-Next's rounds on one card).
-        // Next to other prompts while nobody generates, the prompt the planner reads
-        // first is read so, alone and as wide as a prompt read alone; the others wait
-        // for it, and it pauses only when a request arrives.
+        // Next to other prompts while nobody generates, the prompt that goes next
+        // ([`next_alone`]) is read so, alone and as wide as a prompt read alone; the others
+        // wait for it, but those that a piece reads whole, which are read in its pauses.
         let wide_rows = if generating > 0 { self.max_rows / 2 } else { self.max_rows };
         let wide = Limits {
             max_rows: wide_rows,
@@ -1858,17 +1864,15 @@ impl Conductor {
             && wide_rows > piece
             && self.model.pauses_wide_steps()
             && {
-                let prompts: Vec<Request> = self
-                    .requests
-                    .iter()
-                    .filter(|r| matches!(r.want, Want::Prefill { .. }))
-                    .copied()
-                    .collect();
-                // The prompt the planner reads first, when it has more than a
-                // piece left.
-                match plan(&prompts, &wide).parts.first() {
-                    Some(first) if first.rows > piece => {
-                        self.requests.retain(|r| r.seq == first.seq);
+                // The prompt that goes next, when it has more than a piece left.
+                let slots = &self.slots;
+                let last = self
+                    .last_pass
+                    .filter(|p| slots[p.slot as usize].as_ref().is_some_and(|a| a.seq == p.seq))
+                    .map(|p| SeqId(p.slot));
+                match next_alone(&self.requests, piece, last) {
+                    Some((seq, rows)) if rows > piece => {
+                        self.requests.retain(|r| r.seq == seq);
                         true
                     }
                     _ => false,
@@ -1895,8 +1899,8 @@ impl Conductor {
             && wide_rows > piece
             && self.model.pauses_wide_steps()
         {
-            // No pass this step (another is paused, or the prompt the planner reads first
-            // is one a piece reads whole): a longer prompt waits for a pass of its own
+            // No pass this step (another is paused, or the prompt that goes next is one a
+            // piece reads whole): a longer prompt waits for a pass of its own
             // instead of going in pieces, each of which brings about as many experts as
             // its pass would for all its rows.
             let long = |r: &Request| {
@@ -2005,7 +2009,7 @@ impl Conductor {
         }
         self.seat(&outcome);
         self.grow_parts(&outcome);
-        self.count_prompt_rows();
+        self.count_prompt_rows(pass);
         if self.parts.is_empty() {
             // Nothing else could run: the paused step goes on.
             if self.paused.is_some() {
@@ -2053,8 +2057,10 @@ impl Conductor {
         if pass {
             self.prompt_ahead();
         }
-        let pause_ms =
-            if pass && generating > 0 { self.config.piece_ms.max(1.0) as u32 } else { 0 };
+        // A pass goes on until a request arrives when nobody waits for its pauses.
+        let waited_for =
+            || generating > 0 || self.parts.iter().any(|p| self.beside(p.slot, piece).is_some());
+        let pause_ms = if pass && waited_for() { self.config.piece_ms.max(1.0) as u32 } else { 0 };
         let used = match self.write_record(RecordKind::Round { pause_ms }) {
             Ok(used) => used,
             Err(message) => return self.fail(message),

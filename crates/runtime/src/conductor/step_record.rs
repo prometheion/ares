@@ -269,6 +269,7 @@ impl Conductor {
     /// stopped.
     pub(super) fn resume(&mut self, began: Instant, budget_ms: u32) {
         let Some(part) = self.paused.take() else { return };
+        self.last_pass = Some(part);
         if !self.slots[part.slot as usize].as_ref().is_some_and(|a| a.seq == part.seq) {
             self.paused_images.clear();
             self.give_up = true;

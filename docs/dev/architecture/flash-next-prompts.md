@@ -345,16 +345,21 @@ every other request waiting for seconds.
   or when the record's time for the step has passed (`RecordView::pause_after`). Nothing of a paused
   step is committed. The conductor keeps its part, plans the other sequences without it, and writes
   its rows again in its turn: alone when nothing else runs (no time bound); else in the share's turns
-  for prompts, for about `piece_ms` (650 ms) beside generation, without a bound while nothing
-  generates.
+  for prompts, for about `piece_ms` (650 ms) while something generates or a short prompt waits,
+  without a bound otherwise.
   - *Who goes first in such a turn* (`Conductor::beside_the_paused`). Another prompt of the same
-    priority goes first when a piece of the own rows reads it whole: a short request is answered
-    between the pass's pieces, whatever other long prompts wait. That holds until as many prompt
-    rows were read beside the pass as it has, so short requests that never end do not hold it for
-    ever. A prompt of a better priority goes first at any length (a long one in pieces). Every
-    other prompt waits for the paused pass and is then read in a pass of its own. Tests:
-    `tests/cache/prefix.rs` `a_short_request_beside_a_paused_pass_is_read_whatever_else_waits`,
-    `short_requests_beside_a_paused_pass_read_no_more_rows_than_it_has`.
+    priority that a piece of the own rows reads whole takes turns with the pass: a step of such
+    prompts, then the time of a piece for the pass. So a short request is answered between the
+    pass's pieces, whatever other long prompts wait, and short requests that never end double the
+    pass's time at most. A prompt of a better priority goes first at any length (a long one in
+    pieces). Every other prompt waits for the paused pass and is then read in a pass of its own.
+    Tests: `tests/cache/prefix.rs`
+    `a_short_request_beside_a_paused_pass_is_read_whatever_else_waits`,
+    `a_long_prompts_passes_and_short_ones_without_end_take_turns`.
+  - *Which prompt gets the next pass* (`ares_sched::next_alone`). The one whose turn it is, and
+    after a pass of that one the shortest of the others that need a pass, if it is shorter than what
+    is left of the first. So an agent's turn waits for one pass of a very long prompt and not for
+    all of them. Every pass is as wide as without the others, and brings its experts once.
   - *Why the others wait.* No other wide step runs while one is paused (the model keeps one paused
     pass and its loan). A piece of a long prompt brings about as many experts as its pass brings
     for all its rows, on the few slots the loan leaves: two 8000-row prompts read at once in pieces
@@ -362,11 +367,11 @@ every other request waiting for seconds.
     1300 alone (#165; `tests/cache/prefix.rs`
     `a_long_prompt_beside_a_paused_pass_waits_for_it_and_is_read_in_a_pass_of_its_own`,
     `a_long_prompt_beside_generation_and_a_paused_pass_waits_for_that_pass`).
-  - The same holds with no pass paused: when the planner's first prompt is one a piece reads whole,
-    the prompt step leaves the longer ones out, and they wait
-    for a pass. Several prompts that wait while nothing generates are read one at a
-    time: the first alone, as wide as a prompt read alone, pausing only when a request arrives; the
-    next in a pass beside the first's generation. A pass holds the rows of one sequence; on the
+  - The same holds with no pass paused: when the prompt that goes next is one a piece reads whole,
+    the prompt step leaves the longer ones out, and they wait for a pass. Several prompts that wait
+    while nothing generates are read one at a time: the first alone, as wide as a prompt read alone,
+    pausing for short ones and when a request arrives; the next in a pass beside the first's
+    generation. A pass holds the rows of one sequence; on the
     expert rig (`tests/prompt_reads.rs`) two prompts in turn bring at most twice what one pass of
     both would, and their pieces many times that.
   - The paused sequence never gives way, neither to a page shortage nor to a better priority
