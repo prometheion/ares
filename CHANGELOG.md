@@ -49,6 +49,7 @@ the release's notes.
 - Cold prompts of a mixture on CUDA 3.5 % slower, the price of the repeatable expert sums under Bug fixes (#494)
 - The DFlash drafter's pass takes a fifth to a half less time on CUDA, 3 to 30 % less on Vulkan (#506)
 - A mixture's prompt no longer reads experts from the SSD on a guess: an agent's turn on the 35B at Q8 reads 15 % less from it (#539)
+- Several agents on Qwen4-35B finish about 17 % more turns a minute, one agent about 28 % more, and a long prompt no longer waits behind any number of shorter ones (#0)
 
 ### Bug fixes
 

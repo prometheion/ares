@@ -2826,3 +2826,73 @@ all prompts, the change 15.2, 16.6, 22.0, 13.7; first token, median, 0.77 to 0.9
 0.87 and 1.52 with the change; replies 132 to 194 tokens/s on main, 135 to 154. The runs differ by more than
 the builds.
 
+
+## Four agents against Strata, and a pass that waits for nothing it could have known (2026-12-24/25, #0)
+
+The question: do several agents finish as many turns a minute on Ares as on Strata, on the same machine.
+Swift's IQ3_XXS, the RTX 4070 alone, a budget of 12 GiB for both engines, `tools/agent-load.py` with
+replies of fixed lengths, MTP on both, K and V in q8. Strata 0.2.38 in its default mode, with a logit bias
+against the end tokens so that its replies are as long. Every run is alone on the machine
+(`gpu.sh exclusive`, load 4 to 8) unless it says shared.
+
+### Where the time went on main
+
+A run of 89 s on 440b3bf1: 58 s in prompt passes, 30 s in rounds with their drafts, under 2 s between
+steps. Strata's 70 s: 40 s in prompts, 6 s in copies between slots, 20 s in replies. Decode of two to
+four sequences is level (172 to 234 tokens/s on Ares), so the gap is in the prompts. Two waits stood out:
+
+1. **A wrong price of an upload.** The cost model took an upload's time from the enqueue to the moment a
+   thread saw it done, of the decode steps' uploads alone. Beside passes that said 1.4 to 4.9 ms, once
+   39, for copies of 50 to 90 us, so passes of up to 2048 rows (an agent's turn) left misses to the CPU
+   and waited for it: 1905 rows took 1.43 to 1.58 s where 2214 rows, which have no CPU part, took 1.2.
+   With one agent 1962 rows took 3.7 s, 2.7 of them waiting for the CPU.
+2. **The n-gram table's rows** (16 a token, from the drive) were asked for when the pass began: 90 to
+   270 ms a pass with the card idle at the second layer, 8.7 s a run.
+
+What did not carry: experts a pass pushes out of VRAM (rounds find 95.3 to 95.9 % of their picks there
+right after a pass and as many before it; the first round after one costs 5 to 7 ms more, 0.25 s a run,
+#424), the replayed rows (about 400 a run), and passes read whole while the replies stand (29.3 turns a
+minute against 29.1 and 30.0).
+
+### What changed, and what it gave
+
+An upload is timed by the device's clock and priced by the byte, transit's uploads included. The rows of
+a prompt's first pass are read from the moment its request takes a slot. And a prompt lets at most about
+its own length of later prompts go ahead of it (before: the shortest first, and one that had waited
+eight prompt steps before it).
+
+| Turns a minute | Main bb8cb149 | The branch | Strata |
+| --- | --- | --- | --- |
+| Four agents, ten turns: main, branch, branch, main, Strata | 28.43, 28.59 | 26.39, 31.73 | 34.56 |
+| Again: branch, main, main, branch, branch | 23.49, 26.91 | 33.00, 32.57, 32.40 | |
+| Four agents, median | 27.7 | 32.4 (+17 %) | 34.5 (four runs, three of the evening before) |
+| One agent, ten turns | 14.92 | 19.09 (+28 %) | 22.69 (the evening before) |
+| Eight agents, five turns | 28.14 | 32.29 (+15 %) | out of VRAM for slots 5 to 7 |
+| Peak RAM of the server, four agents | 12.2 GiB | 12.2 GiB | 16.2 GiB |
+| Turns a minute for each GiB of it | 2.3 | 2.7 | 2.1 |
+
+- **Ares is still about 6 % behind Strata** at four agents, and at 84 % of it with one.
+- **One run on each side was slow** (26.39 and 23.49; main's read its first prompt in 20 s). Six more runs of
+  the branch with step lines, shared, beside builds (load 13 to 17), spread from 19.4 to 29.5. Without the
+  waits for the drive their passes took the same time in all six; those waits were 6 to 25 s for table
+  rows and 2 to 7 s for experts. The table lies on the drive the machine builds on. The slow exclusive runs had
+  no step lines, so that it was the drive there too is a guess.
+- **First tokens.** Four agents, median: 2.3 to 3.1 s on main, 1.7 to 2.0 on the branch (3.0 in the slow
+  run). Eight agents: the longest fell from 50.6 to 11.7 s, and the median rose from 2.9 to 4.1 s, since
+  short prompts now wait for longer ones that came before them. The price and the rows without the new
+  order gave 31.3 turns with 47.2 s for the longest, all three 32.7 with 8.4 s (shared, one run each).
+- **Replies.** One agent 125 tokens/s on main, 150 on the branch. Beside a waiting prompt a reply keeps 15
+  to 18 tokens/s on both.
+- **A slow link** (RTX 3060 alone, PCIe 3.0 x4, four agents, five turns, shared, one run each): 10.0 turns a
+  minute on main, 12.9 on the branch.
+- **Vulkan** (RTX 4070, four agents, five turns, shared, one run each): 20.3 on main, 19.7 on the branch: no
+  gain.
+- **Answers.** Ten greedy answers of 40 to 160 tokens part from main's as early as main's part from its own
+  in a second run: which experts the CPU computes depends on when they arrive, and a near tie turns.
+
+### What is left
+
+A pass of 2000 rows now keeps the card about 89 % busy and still takes about 0.45 ms a row, 45 % of it in dense
+products in f16 where Strata multiplies int8. Played through the recorded step prices
+(a simulation that gave 27.0 for main's 26.8 and 34.8 for Strata's 34.4), several waiting prompts in one pass would give
+about 34 turns a minute at four and at eight agents, and prompt kernels a quarter faster about 40 (#540, #541, #545).
