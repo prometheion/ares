@@ -2927,6 +2927,11 @@ both, 20 in the table above), in the order main, branch, branch, main:
 | a reply while a prompt waits, tokens/s | 14.6, 14.0 | 13.7, 13.3 |
 
 The median first token of eight agents is level with main's again. Strata did not run beside these.
+A reply beside a waiting prompt is about 13 % slower at four agents, one of eight 6 %.
+
+One agent on the RTX 3060 alone (x4 link, eight turns, shared, load 6 to 15; main, branch, branch, main): 7.73, 9.39,
+9.55, 8.54 turns a minute, replies of 59.3, 63.4, 75.4, 69.0 tokens/s. The lower price of an upload does not slow
+the replies on a slow link.
 
 ### What is left
 
