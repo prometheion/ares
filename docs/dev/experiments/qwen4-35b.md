@@ -2892,6 +2892,8 @@ eight prompt steps before it).
 - **A dense model** (Qwen3.8-27B Q4_K_S on both cards, `--split tensor`, `q5`, its MTP block, four agents, five
   turns, shared, one run each): 16.7 on main, 16.5 on the branch, level. Only the order of the prompts is
   new there.
+- **Another mixture** (Flash-Next IQ2_XS, RTX 4070, `--ram 10G`, most experts on the drive, no drafter, one agent,
+  four turns, shared, one run each): 1.8 turns a minute on both.
 - **Answers.** Ten greedy answers of 40 to 160 tokens part from main's as early as main's part from its own
   in a second run: which experts the CPU computes depends on when they arrive, and a near tie turns.
 
