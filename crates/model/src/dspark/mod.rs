@@ -65,6 +65,23 @@ impl std::fmt::Debug for File {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ares_core::GgmlType;
+
+    #[test]
+    fn a_dspark_file_of_q8_0_weight_types_loads() {
+        let path = test_support::write_q8("q8");
+        let file = File::open(&path).unwrap();
+        let w = file.weights().unwrap();
+        assert_eq!(w.markov_w1.ty(), GgmlType::Q8_0);
+        assert_eq!(w.markov_w2.ty(), GgmlType::Q8_0);
+        assert_eq!(w.fc.ty(), GgmlType::Q8_0);
+        assert_eq!(w.layers[0].q_b.ty(), GgmlType::Q8_0);
+        assert_eq!(w.layers[0].router.ty(), GgmlType::Q8_0);
+        assert_eq!(w.layers[0].gate_exps.ty(), GgmlType::Q8_0);
+        assert_eq!(w.layers[0].hc_attn_fn.ty(), GgmlType::Q8_0);
+        assert_eq!(w.layers[0].hc_ffn_fn.ty(), GgmlType::Q8_0);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn the_real_file_when_named_parses_and_loads_its_tensors() {
@@ -109,6 +126,15 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn bytes() -> Vec<u8> {
+        bytes_typed(None)
+    }
+
+    pub(crate) fn bytes_q8() -> Vec<u8> {
+        bytes_typed(Some(GgmlType::Q8_0))
+    }
+
+    fn bytes_typed(matrix: Option<GgmlType>) -> Vec<u8> {
+        let ma = |fallback: GgmlType| matrix.unwrap_or(fallback);
         let n_layer = 3usize;
         let n_embd = 256usize;
         let n_ff = 256usize;
@@ -168,11 +194,11 @@ pub(crate) mod test_support {
             .bool("dflash.has_confidence_head", true)
             .u32("tokenizer.ggml.mask_token_id", 5)
             .str_array("tokenizer.ggml.tokens", &tokens);
-        b = tensor(b, "fc.weight", &[3 * n_embd as u64, n_embd as u64], GgmlType::Q6_K);
+        b = tensor(b, "fc.weight", &[3 * n_embd as u64, n_embd as u64], ma(GgmlType::Q6_K));
         b = tensor(b, "enc.output_norm.weight", &[n_embd as u64], GgmlType::F32);
         b = tensor(b, "output_norm.weight", &[n_embd as u64], GgmlType::F32);
-        b = tensor(b, "markov_w1.weight", &[256, n_vocab as u64], GgmlType::BF16);
-        b = tensor(b, "markov_w2.weight", &[256, n_vocab as u64], GgmlType::BF16);
+        b = tensor(b, "markov_w1.weight", &[256, n_vocab as u64], ma(GgmlType::BF16));
+        b = tensor(b, "markov_w2.weight", &[256, n_vocab as u64], ma(GgmlType::BF16));
         b = tensor(b, "conf_proj.weight", &[(n_embd + 256) as u64], GgmlType::F32);
         for l in 0..n_layer {
             let p = format!("blk.{l}");
@@ -181,44 +207,49 @@ pub(crate) mod test_support {
                 b,
                 &name("attn_q_a.weight"),
                 &[n_embd as u64, q_lora as u64],
-                GgmlType::Q8_0,
+                ma(GgmlType::Q8_0),
             );
-            b = tensor(b, &name("attn_q_b.weight"), &[q_lora as u64, q_dim as u64], GgmlType::Q6_K);
+            b = tensor(
+                b,
+                &name("attn_q_b.weight"),
+                &[q_lora as u64, q_dim as u64],
+                ma(GgmlType::Q6_K),
+            );
             b = tensor(
                 b,
                 &name("attn_kv.weight"),
                 &[n_embd as u64, head_dim as u64],
-                GgmlType::Q8_0,
+                ma(GgmlType::Q8_0),
             );
             b = tensor(
                 b,
                 &name("attn_output_a.weight"),
                 &[group_cols as u64, o_lora as u64],
-                GgmlType::Q6_K,
+                ma(GgmlType::Q6_K),
             );
             b = tensor(
                 b,
                 &name("attn_output_b.weight"),
                 &[o_lora as u64, n_embd as u64],
-                GgmlType::Q6_K,
+                ma(GgmlType::Q6_K),
             );
             b = tensor(
                 b,
                 &name("ffn_gate_shexp.weight"),
                 &[n_embd as u64, expert_ff as u64],
-                GgmlType::Q6_K,
+                ma(GgmlType::Q6_K),
             );
             b = tensor(
                 b,
                 &name("ffn_up_shexp.weight"),
                 &[n_embd as u64, expert_ff as u64],
-                GgmlType::Q6_K,
+                ma(GgmlType::Q6_K),
             );
             b = tensor(
                 b,
                 &name("ffn_down_shexp.weight"),
                 &[expert_ff as u64, n_embd as u64],
-                GgmlType::Q8_0,
+                ma(GgmlType::Q8_0),
             );
             for e in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
                 let dims = if e == "ffn_down_exps.weight" {
@@ -226,21 +257,21 @@ pub(crate) mod test_support {
                 } else {
                     [n_embd as u64, expert_ff as u64, n_expert as u64]
                 };
-                b = tensor(b, &name(e), &dims, GgmlType::IQ2_XXS);
+                b = tensor(b, &name(e), &dims, ma(GgmlType::IQ2_XXS));
             }
             for (w, dims, ty) in [
                 ("attn_norm.weight", vec![n_embd as u64], GgmlType::F32),
                 ("attn_sinks.weight", vec![n_head as u64], GgmlType::F32),
                 ("attn_q_a_norm.weight", vec![q_lora as u64], GgmlType::F32),
                 ("attn_kv_a_norm.weight", vec![head_dim as u64], GgmlType::F32),
-                ("hc_attn_fn.weight", vec![wide as u64, n_mix as u64], GgmlType::F32),
+                ("hc_attn_fn.weight", vec![wide as u64, n_mix as u64], ma(GgmlType::F32)),
                 ("hc_attn_base.weight", vec![n_mix as u64], GgmlType::F32),
                 ("hc_attn_scale.weight", vec![3], GgmlType::F32),
-                ("hc_ffn_fn.weight", vec![wide as u64, n_mix as u64], GgmlType::F32),
+                ("hc_ffn_fn.weight", vec![wide as u64, n_mix as u64], ma(GgmlType::F32)),
                 ("hc_ffn_base.weight", vec![n_mix as u64], GgmlType::F32),
                 ("hc_ffn_scale.weight", vec![3], GgmlType::F32),
                 ("ffn_norm.weight", vec![n_embd as u64], GgmlType::F32),
-                ("ffn_gate_inp.weight", vec![n_embd as u64, n_expert as u64], GgmlType::F32),
+                ("ffn_gate_inp.weight", vec![n_embd as u64, n_expert as u64], ma(GgmlType::F32)),
                 ("exp_probs_b.bias", vec![n_expert as u64], GgmlType::F32),
             ] {
                 b = tensor(b, &name(w), &dims, ty);
@@ -254,6 +285,14 @@ pub(crate) mod test_support {
         let path =
             std::env::temp_dir().join(format!("ares-dspark-{tag}-{}-{n}.gguf", std::process::id()));
         std::fs::write(&path, bytes()).unwrap();
+        path
+    }
+
+    pub(crate) fn write_q8(tag: &str) -> PathBuf {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("ares-dspark-{tag}-{}-{n}.gguf", std::process::id()));
+        std::fs::write(&path, bytes_q8()).unwrap();
         path
     }
 }

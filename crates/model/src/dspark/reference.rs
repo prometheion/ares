@@ -1,4 +1,5 @@
-//! The CPU reference of a DSpark draft pass.
+//! The CPU reference of a DSpark draft pass. Ported from Project Maya's
+//! `tools/ds4/dspark_ref.py` (commit `58ad9406b09306780e809c23f8ec70463f398b73`, MIT).
 
 use crate::deepseek41::reference::ops::{
     bf16_round, dot_f64, fp8_round, rms_row, rope, rope_frequencies, silu_f32,

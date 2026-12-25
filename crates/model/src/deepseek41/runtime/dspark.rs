@@ -205,6 +205,15 @@ fn mat_from_file(m: &FileMatrix<'_>, at: u64) -> Result<Mat, ModelError> {
     Ok(Mat { ty: m.ty(), n_in, n_out, at, row_bytes })
 }
 
+fn hc_mat_from_file(m: &FileMatrix<'_>, at: u64) -> Result<Mat, ModelError> {
+    if m.ty() == GgmlType::F32 {
+        return mat_from_file(m, at);
+    }
+    let n_in = u32::try_from(m.cols()).map_err(|_| invalid("a DSpark matrix is too wide"))?;
+    let n_out = u32::try_from(m.rows()).map_err(|_| invalid("a DSpark matrix is too tall"))?;
+    Ok(Mat { ty: GgmlType::F32, n_in, n_out, at, row_bytes: u64::from(n_in) * 4 })
+}
+
 fn invalid(what: impl Into<String>) -> ModelError {
     ModelError::Invalid(format!("DSpark: {}", what.into()))
 }
@@ -399,9 +408,12 @@ pub(crate) struct DsparkDevice<B: MixtureGpu> {
     output_norm: u64,
     layers: Vec<DevLayer>,
     markov_w2: u64,
+    markov_w2_ty: GgmlType,
     conf_proj: u64,
     conf_proj_host: Vec<f32>,
     markov_w1_raw: Vec<u8>,
+    markov_w1_ty: GgmlType,
+    markov_w1_row_bytes: usize,
     router_bias_host: Vec<Vec<f32>>,
     max_rows: u32,
     max_slots: u32,
@@ -510,10 +522,10 @@ impl<B: MixtureGpu> DsparkDevice<B> {
             let output_a = mat_from_file(&l.output_a, output_a_at)?;
             let output_b_at = take(l.output_b.bytes().len() as u64);
             let output_b = mat_from_file(&l.output_b, output_b_at)?;
-            let hc_attn_fn_at = take(l.hc_attn_fn.bytes().len() as u64);
-            let hc_attn_fn = mat_from_file(&l.hc_attn_fn, hc_attn_fn_at)?;
-            let hc_ffn_fn_at = take(l.hc_ffn_fn.bytes().len() as u64);
-            let hc_ffn_fn = mat_from_file(&l.hc_ffn_fn, hc_ffn_fn_at)?;
+            let hc_attn_fn_at = take(dspark::weights::hc_device_bytes(&l.hc_attn_fn));
+            let hc_attn_fn = hc_mat_from_file(&l.hc_attn_fn, hc_attn_fn_at)?;
+            let hc_ffn_fn_at = take(dspark::weights::hc_device_bytes(&l.hc_ffn_fn));
+            let hc_ffn_fn = hc_mat_from_file(&l.hc_ffn_fn, hc_ffn_fn_at)?;
             let router_at = take(l.router.bytes().len() as u64);
             let router = mat_from_file(&l.router, router_at)?;
             let shared_gate_at = take(l.shared_gate.bytes().len() as u64);
@@ -599,8 +611,16 @@ impl<B: MixtureGpu> DsparkDevice<B> {
             weights_buf.write(dev.kv.at, lw.kv.bytes())?;
             weights_buf.write(dev.output_a.at, lw.output_a.bytes())?;
             weights_buf.write(dev.output_b.at, lw.output_b.bytes())?;
-            weights_buf.write(dev.hc_attn_fn.at, lw.hc_attn_fn.bytes())?;
-            weights_buf.write(dev.hc_ffn_fn.at, lw.hc_ffn_fn.bytes())?;
+            if lw.hc_attn_fn.ty() == GgmlType::F32 {
+                weights_buf.write(dev.hc_attn_fn.at, lw.hc_attn_fn.bytes())?;
+            } else {
+                weights_buf.write(dev.hc_attn_fn.at, &f32_bytes(&lw.hc_attn_fn.decode()))?;
+            }
+            if lw.hc_ffn_fn.ty() == GgmlType::F32 {
+                weights_buf.write(dev.hc_ffn_fn.at, lw.hc_ffn_fn.bytes())?;
+            } else {
+                weights_buf.write(dev.hc_ffn_fn.at, &f32_bytes(&lw.hc_ffn_fn.decode()))?;
+            }
             weights_buf.write(dev.router.at, lw.router.bytes())?;
             weights_buf.write(dev.shared_gate.at, lw.shared_gate.bytes())?;
             weights_buf.write(dev.shared_up.at, lw.shared_up.bytes())?;
@@ -633,6 +653,12 @@ impl<B: MixtureGpu> DsparkDevice<B> {
         }
         let conf_proj_host = weights.conf_proj.clone();
         let markov_w1_raw = weights.markov_w1_raw().to_vec();
+        let markov_w1_ty = weights.markov_w1.ty();
+        let markov_w1_row_bytes = markov_w1_raw.len().checked_div(config.n_vocab).unwrap_or(0);
+        if markov_w1_row_bytes == 0 {
+            return Err(invalid("the Markov embedding table has no whole rows"));
+        }
+        let markov_w2_ty = weights.markov_w2.ty();
         let router_bias_host =
             weights.layers.iter().map(|l| l.router_bias.clone()).collect::<Vec<_>>();
         drop(weights);
@@ -682,9 +708,12 @@ impl<B: MixtureGpu> DsparkDevice<B> {
             output_norm,
             layers,
             markov_w2,
+            markov_w2_ty,
             conf_proj,
             conf_proj_host,
             markov_w1_raw,
+            markov_w1_ty,
+            markov_w1_row_bytes,
             router_bias_host,
             max_rows,
             max_slots,
@@ -1069,8 +1098,8 @@ impl<B: MixtureGpu> DsparkDevice<B> {
         Ok(())
     }
 
-    fn decode_bf16_row(row: &[u8], out: &mut [f32]) -> Result<(), ModelError> {
-        ares_quant::dequantize(GgmlType::BF16, row, out).map_err(map_err)
+    fn decode_row(ty: GgmlType, row: &[u8], out: &mut [f32]) -> Result<(), ModelError> {
+        ares_quant::dequantize(ty, row, out).map_err(map_err)
     }
 
     /// Runs one draft pass of a token window at `p0` for `slot`. Returns the
@@ -1642,7 +1671,7 @@ impl<B: MixtureGpu> DsparkDevice<B> {
                     }
                 }
                 // Group routed experts across the chunk's rows so each unique
-                // IQ2_XXS expert is read and decoded once instead of per pick.
+                // expert is read and decoded once instead of per pick.
                 let mut groups: std::collections::BTreeMap<u32, Vec<(u32, f32)>> =
                     std::collections::BTreeMap::new();
                 for j in 0..batch {
@@ -1841,13 +1870,14 @@ impl<B: MixtureGpu> DsparkDevice<B> {
         }
         let v = c.n_vocab;
         let rank = c.markov_rank;
-        let w1_row = rank * 2;
+        let w1_row = self.markov_w1_row_bytes;
         if self.markov_w1_raw.len() < v * w1_row {
             return Err(invalid("the Markov embedding table is shorter than its shape"));
         }
         let markov_w2_ptr = self.w(self.markov_w2);
         let q_bytes = u64::from(t) * u64::from(q_dim) * 4;
         let fast_head = !dspark_exact()
+            && self.markov_w2_ty == GgmlType::BF16
             && rank > 0
             && rank <= 1024
             && rank.is_multiple_of(8)
@@ -1884,7 +1914,11 @@ impl<B: MixtureGpu> DsparkDevice<B> {
             }
             for r in 0..out_rows {
                 let at1 = prev as usize * w1_row;
-                Self::decode_bf16_row(&self.markov_w1_raw[at1..at1 + w1_row], &mut e)?;
+                Self::decode_row(
+                    self.markov_w1_ty,
+                    &self.markov_w1_raw[at1..at1 + w1_row],
+                    &mut e,
+                )?;
                 // Row 0 of `embed_stage` is free (rows `1..t` hold cached noise).
                 for (j, &val) in e.iter().enumerate() {
                     self.embed_stage[4 * j..4 * j + 4].copy_from_slice(&val.to_le_bytes());
@@ -1945,7 +1979,11 @@ impl<B: MixtureGpu> DsparkDevice<B> {
             self.pos_cursor = 0;
             for r in 0..out_rows {
                 let at1 = prev as usize * w1_row;
-                Self::decode_bf16_row(&self.markov_w1_raw[at1..at1 + w1_row], &mut e)?;
+                Self::decode_row(
+                    self.markov_w1_ty,
+                    &self.markov_w1_raw[at1..at1 + w1_row],
+                    &mut e,
+                )?;
                 for (j, &val) in e.iter().enumerate() {
                     self.embed_stage[4 * j..4 * j + 4].copy_from_slice(&val.to_le_bytes());
                 }
@@ -1957,30 +1995,16 @@ impl<B: MixtureGpu> DsparkDevice<B> {
                 unsafe {
                     stream.copy_from_host(e_ptr, self.embed_stage.as_ptr(), rank * 4)?;
                     kernels.quantize_activations(stream, e_ptr, act, rank as u32, 1)?;
-                    if dspark_exact() {
-                        ds4.matvec_precise(
-                            stream,
-                            GgmlType::BF16,
-                            markov_w2_ptr,
-                            act,
-                            logits,
-                            rank as u32,
-                            v as u32,
-                            1,
-                        )?;
-                    } else {
-                        dspark_matvec::<B>(
-                            stream,
-                            kernels,
-                            GgmlType::BF16,
-                            markov_w2_ptr,
-                            act,
-                            logits,
-                            rank as u32,
-                            v as u32,
-                            1,
-                        )?;
-                    }
+                    ds4.matvec_precise(
+                        stream,
+                        self.markov_w2_ty,
+                        markov_w2_ptr,
+                        act,
+                        logits,
+                        rank as u32,
+                        v as u32,
+                        1,
+                    )?;
                     stream.copy_to_host(bias_ptr, logits, v * 4)?;
                 }
                 stream.synchronize()?;
@@ -2126,6 +2150,23 @@ mod tests {
             }
         }
         row
+    }
+
+    fn f16_bits(value: f32) -> u16 {
+        let bits = value.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exponent = ((bits >> 23) & 0xff) as i32;
+        if exponent == 0 {
+            return sign;
+        }
+        let e = exponent - 127 + 15;
+        if e <= 0 {
+            return sign;
+        }
+        if e >= 31 {
+            return sign | 0x7c00;
+        }
+        sign | ((e as u16) << 10) | ((bits >> 13) as u16 & 0x03ff)
     }
 
     fn fake_taps(n: usize, positions: u32, taps: usize) -> Vec<Vec<f32>> {
@@ -2282,13 +2323,26 @@ mod tests {
             ares_quant::dequantize(GgmlType::Q8_0, row, out).unwrap();
         };
 
-        // A zero output head: base logits are all zero, so the tokens come
-        // from the Markov chain alone and both sides see the same head.
-        let head_ty = GgmlType::Q6_K;
+        // A deterministic non-zero output head over the first 64 hidden
+        // values, so the tokens depend on the three blocks and not on the
+        // Markov chain alone.
+        let head_ty = GgmlType::F16;
+        let head_cols = 64usize.min(n);
         let head_bytes = head_ty.bytes_for(n as u64).unwrap() * v as u64;
+        let head_row_bytes = head_ty.bytes_for(n as u64).unwrap() as usize;
+        let mut head_weights = Vec::with_capacity(v * head_cols);
+        let mut head_host = vec![0u8; head_bytes as usize];
+        for r in 0..v {
+            for d in 0..head_cols {
+                let value = (((r * 37 + d * 17 + 11) % 33) as f32 - 16.0) * 0.125;
+                head_weights.push(value);
+                let bits = f16_bits(value);
+                let at = r * head_row_bytes + d * 2;
+                head_host[at..at + 2].copy_from_slice(&bits.to_le_bytes());
+            }
+        }
         let head = CudaBuffer::new(&device, head_bytes).unwrap();
-        // SAFETY: the buffer was just allocated with `head_bytes` bytes.
-        unsafe { stream.fill(head.ptr(), 0, head_bytes as usize).unwrap() };
+        head.write(0, &head_host).unwrap();
         let output =
             MatInfo { ty: head_ty, n_in: n as u32, n_out: v as u32, at: 0, bytes: head_bytes };
 
@@ -2362,7 +2416,6 @@ mod tests {
         let reference = crate::dspark::Reference::new(&c, &weights);
         let mut state = crate::dspark::State::new(&c);
         reference.seed(&mut state, 0, &taps);
-        let zero_head = vec![0.0f32; v];
         let draft = reference.draft(
             &state,
             anchor,
@@ -2372,7 +2425,18 @@ mod tests {
                 embed_of(token, &mut row);
                 row
             },
-            |_hidden| zero_head.clone(),
+            |hidden| {
+                let mut logits = Vec::with_capacity(v);
+                for r in 0..v {
+                    let weights = &head_weights[r * head_cols..(r + 1) * head_cols];
+                    let mut sum = 0.0f64;
+                    for (&w, &x) in weights.iter().zip(&hidden[..head_cols]) {
+                        sum += f64::from(w) * f64::from(x);
+                    }
+                    logits.push(sum as f32);
+                }
+                logits
+            },
         );
         let mut worst = 0.0f32;
         for (a, b) in confidence.iter().zip(&draft.confidence) {
