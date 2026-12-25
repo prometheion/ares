@@ -642,6 +642,7 @@ impl Dense {
             &self.placement,
             &load_options,
             PartSetup {
+                name: self.architecture.name,
                 index,
                 device: cx.device,
                 kernels: cx.kernels,

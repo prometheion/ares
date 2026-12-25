@@ -300,6 +300,8 @@ impl<B: Gpu> Exchange<'_, B> {
 /// What a part is built from.
 #[derive(Debug)]
 pub struct PartSetup<'a, B: Gpu = Cuda> {
+    /// Whose memory it is, in front of the ledger's entries: the architecture's name.
+    pub name: &'a str,
     /// Which part of the placement this is.
     pub index: usize,
     pub device: &'a B::Device,
@@ -793,12 +795,8 @@ impl<B: Gpu> Part<B> {
         balance: Option<&Balance>,
         block: Option<block::BlockSetup>,
     ) -> Result<Self, ModelError> {
-        // A draft block of the model's kind reserves in the same ledger under its own name.
-        let name = match &block {
-            Some(_) => "MTP block",
-            None => "model",
-        };
         let PartSetup {
+            name: model,
             index,
             device,
             kernels,
@@ -810,6 +808,11 @@ impl<B: Gpu> Part<B> {
             ram,
             table,
         } = setup;
+        // A draft block of the model's kind reserves in the same ledger under its own name.
+        let name = &match &block {
+            Some(_) => format!("{model} MTP block"),
+            None => model.to_owned(),
+        };
         let plan = placement
             .devices
             .get(index)
@@ -1023,7 +1026,8 @@ impl<B: Gpu> Part<B> {
         let mtp_growth =
             rows * 4 * (2 * (survey.hkv - without_mtp.1) + 5 * (survey.hq - without_mtp.0))
                 + (survey.state_slots - without_mtp.2);
-        let mtp_setup = mtp::Setup { max_slots, pages, table_stride, main_exact: exact_slots > 0 };
+        let mtp_setup =
+            mtp::Setup { name: model, max_slots, pages, table_stride, main_exact: exact_slots > 0 };
         let mtp = match streams_block {
             Some((tensors, at)) => Some(mtp::Mtp::open_block(
                 c,
@@ -1032,6 +1036,7 @@ impl<B: Gpu> Part<B> {
                 &w,
                 opts,
                 PartSetup {
+                    name: model,
                     index: 0,
                     device,
                     kernels,

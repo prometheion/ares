@@ -352,7 +352,7 @@ impl<B: MixtureGpu> MtpBlock<B> {
             device,
             ledger,
             DriverSetup {
-                label: "qwen4exp MTP block",
+                label: "qwen4exp MTP block".into(),
                 width: wide as u32,
                 max_slots: opts.max_slots,
                 max_rows: model_rows,

@@ -236,7 +236,7 @@ pub(crate) trait MtpLayer<B: Gpu = Cuda> {
 #[derive(Clone, Debug)]
 pub(crate) struct DriverSetup {
     /// For the ledger's entries.
-    pub label: &'static str,
+    pub label: String,
     /// Values of the hidden state a pair starts from.
     pub width: u32,
     pub max_slots: u32,
@@ -498,7 +498,7 @@ impl<B: Gpu> Driver<B> {
             + 256;
         let half = follow.next_multiple_of(64);
         let upload = half + step.next_multiple_of(64);
-        let label = setup.label;
+        let label = &setup.label;
         ledger.reserve(format!("{label}: hidden states kept"), carry_bytes)?;
         ledger.reserve(format!("{label}: chain scratch"), s.len)?;
         ledger.reserve(format!("{label}: step records"), upload)?;

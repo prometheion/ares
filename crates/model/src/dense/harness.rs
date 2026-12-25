@@ -140,6 +140,7 @@ impl<B: Gpu> Harness<B> {
             placement,
             opts,
             PartSetup {
+                name: "harness",
                 index: 0,
                 device,
                 kernels: &kernels,

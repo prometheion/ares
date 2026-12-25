@@ -187,6 +187,7 @@ impl<B: Gpu> Part<B> {
             ..opts.clone()
         };
         let PartSetup {
+            name,
             index,
             device,
             kernels,
@@ -199,6 +200,7 @@ impl<B: Gpu> Part<B> {
             table,
         } = setup;
         let inner = PartSetup {
+            name,
             index,
             device,
             kernels,
@@ -221,11 +223,11 @@ impl<B: Gpu> Part<B> {
         };
         let (normed, e, zeros) = (take(rows * hc * n * 4), take(rows * n * 4), take(rows * hc * 4));
         let saved = part.state.slot_bytes() * u64::from(max_slots);
-        ledger.reserve("MTP block input", len + saved)?;
+        ledger.reserve(format!("{name} MTP block input"), len + saved)?;
         let scratch = B::DeviceBuffer::new(device, len)?;
         scratch.write(zeros, &vec![0u8; (rows * hc * 4) as usize])?;
         let ring_bound = part.plan_host.len();
-        part.grow_plan_room(device, ledger, ROUND_LAUNCHES * ring_bound)?;
+        part.grow_plan_room(device, ledger, name, ROUND_LAUNCHES * ring_bound)?;
         part.inbound = Some(Inbound {
             scratch,
             normed,
@@ -243,10 +245,11 @@ impl<B: Gpu> Part<B> {
         &mut self,
         device: &B::Device,
         ledger: &mut ares_core::Ledger,
+        name: &str,
         bytes: usize,
     ) -> Result<(), ModelError> {
         let more = bytes.saturating_sub(self.plan_host.len());
-        ledger.reserve("MTP block ring of plans", more as u64)?;
+        ledger.reserve(format!("{name} MTP block ring of plans"), more as u64)?;
         self.plan_host = B::PinnedBuffer::new(device, bytes)?;
         self.plan_device = B::DeviceBuffer::new(device, bytes as u64)?;
         Ok(())

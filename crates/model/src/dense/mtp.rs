@@ -78,12 +78,11 @@ pub struct MtpBytes {
     pub step_scratch: u64,
 }
 
-/// The ledger's name of the block.
-const LABEL: &str = "MTP block";
-
 /// What the block needs to know of the part it is in.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Setup {
+pub(super) struct Setup<'a> {
+    /// The model's name in the ledger ([`PartSetup::name`]).
+    pub name: &'a str,
     pub max_slots: u32,
     pub pages: u32,
     pub table_stride: u32,
@@ -244,7 +243,7 @@ impl<B: Gpu> Mtp<B> {
         w: &DeviceWeights<B>,
         opts: &Options,
         setup: PartSetup<'_, B>,
-        mtp: Setup,
+        mtp: Setup<'_>,
         at: block::BlockSetup,
         table: Option<Arc<HostTable>>,
     ) -> Result<Self, ModelError> {
@@ -257,6 +256,7 @@ impl<B: Gpu> Mtp<B> {
         let head =
             w.draft_head.ok_or_else(|| invalid("the MTP block's device has no draft head"))?;
         let PartSetup {
+            name,
             index,
             device,
             kernels,
@@ -274,6 +274,7 @@ impl<B: Gpu> Mtp<B> {
             embedding,
             opts,
             PartSetup {
+                name,
                 index,
                 device,
                 kernels,
@@ -296,7 +297,7 @@ impl<B: Gpu> Mtp<B> {
             device,
             ledger,
             DriverSetup {
-                label: LABEL,
+                label: format!("{name} MTP block"),
                 width: c.wide() as u32,
                 max_slots: mtp.max_slots,
                 max_rows: opts.max_rows,
@@ -324,12 +325,13 @@ impl<B: Gpu> Mtp<B> {
         ledger: &mut Ledger,
         w: &DeviceWeights<B>,
         opts: &Options,
-        setup: Setup,
+        setup: Setup<'_>,
         sizes: Option<MtpSizes>,
         step_scratch: u64,
         table: Option<Arc<HostTable>>,
     ) -> Result<Option<Self>, ModelError> {
-        let Setup { max_slots, pages, table_stride, main_exact } = setup;
+        let Setup { name, max_slots, pages, table_stride, main_exact } = setup;
+        let label = format!("{name} MTP block");
         let (Some(sizes), Some(mtp)) = (sizes, w.mtp.as_ref()) else { return Ok(None) };
         let MixerW::Attention(a) = &mtp.block.mixer else {
             return Err(invalid("the MTP block is an attention block"));
@@ -366,7 +368,7 @@ impl<B: Gpu> Mtp<B> {
         s.g2 = take(rows * inner * 4);
         s.rope = take(rows * (c.attention.rope.dim as u64 / 2) * 8);
         s.len = len;
-        ledger.reserve(format!("{LABEL}: link scratch"), s.len)?;
+        ledger.reserve(format!("{label}: link scratch"), s.len)?;
         let scratch = B::DeviceBuffer::new(device, s.len)?;
         let sizing =
             kv::Sizing { slots: max_slots, rows: opts.max_rows, tails: max_slots * TAILS_PER_SLOT };
@@ -374,7 +376,7 @@ impl<B: Gpu> Mtp<B> {
         let group = kv::Group::new(
             device,
             ledger,
-            LABEL,
+            &label,
             vec![sizes.at.kv],
             MTP_KV,
             exact_slots,
@@ -396,7 +398,7 @@ impl<B: Gpu> Mtp<B> {
             device,
             ledger,
             DriverSetup {
-                label: LABEL,
+                label,
                 width: c.n_embd as u32,
                 max_slots,
                 max_rows: opts.max_rows,

@@ -104,6 +104,7 @@ impl<B: Gpu> Rig<B> {
             placement,
             opts,
             PartSetup {
+                name: "qwen35",
                 index: 0,
                 device,
                 kernels: &kernels,
