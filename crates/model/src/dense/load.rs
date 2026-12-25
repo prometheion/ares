@@ -1092,22 +1092,30 @@ mod tests {
         }
         // The tables as they printed when the digests were taken: without the fields added since,
         // where they say that a model has none of it (an indexer; an adapter; Muse Glimmer's
-        // second norms and gate, its layers without rotation and its pairing of the rotated
-        // values). One that says otherwise stays, and changes the digest. The digest of the MTP
-        // block's model is older than a hand-over's weights (#297), which the other one names.
+        // second norms, a gate apart from the queries, layers without rotation and its pairing of
+        // the rotated values). One that says otherwise stays, and changes the digest. The digest
+        // of the MTP block's model is older than a hand-over's weights (#297), which the other one
+        // names.
         let mut tables = format!("{:?}", laid.tables);
         let no_adapter = format!(", lora: {}", weights::NO_LORA);
         for absent in [
             ", indexer: None",
             no_adapter.as_str(),
             ", attn_post_norm: None, ffn_post_norm: None",
-            ", gate: None",
+            ", gate: InQuery",
             ", rope: true, normal_rope: false",
         ] {
             tables = tables.replace(absent, "");
         }
         if with_mtp {
             tables = tables.replace(", inbound: None", "");
+        }
+        // An attention's norms, which a layer may lack since, printed as bare offsets.
+        for norm in ["q_norm: Some(", "k_norm: Some("] {
+            let mut pieces = tables.split(norm);
+            let first = pieces.next().unwrap_or_default().to_owned();
+            let bare = norm.trim_end_matches("Some(");
+            tables = pieces.fold(first, |text, rest| text + bare + &rest.replacen(')', "", 1));
         }
         hash.update(format!("{} {tables}", laid.len));
         format!("{:x}", hash.finalize())
