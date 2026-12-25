@@ -190,8 +190,9 @@ out  = wo_b @ (g[0], .., g[7])                     (N)
   `2^ceil(log2(max|x| / 448))`, with `max|x|` at least 1e-4 (R `kernel.py:41-124`).
 - **Every product with a trained FP8 or FP4 matrix rounds its input with `round8` too** (R
   `model.py:181-212`): `wq_a`, `wq_b`, `wkv`, `wo_b`, Engram's matrix and all three of an expert and of the
-  shared expert. The formulas of this study leave it out. Not rounded are the inputs of the matrices kept
-  in BF16 or F32: compressor, indexer, `wo_a` (its input is rounded in the formula), router, head,
+  shared expert. The formulas of this study leave it out. The indexer's query matrix is FP8 as well (it has a scale in the
+  checkpoint), so its input is rounded too. Not rounded are the inputs of the matrices kept in BF16 or F32:
+  compressor, the indexer's key matrix and `weights_proj`, `wo_a` (its input is rounded in the formula), router, head,
   hyper-connections. In Ares the products with quantized matrices round to 8 bits in their own way.
 
 | Tensor in the GGUF, `blk.N.` in front | Shape | Type in UD-IQ1_S |
