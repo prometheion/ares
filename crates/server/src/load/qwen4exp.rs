@@ -1434,8 +1434,14 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 far_cell: price.far_cell,
                 layers,
             };
-            far_price.cell += price.far_cell * f64::from(layers);
-            far_price.copy += price.upload * *kv as f64 / expert.max(1) as f64;
+            // Devices that share every layer read at the same time, those with layers of their own
+            // one after the other. All copy their shares of a page at the same time.
+            let cell = price.far_cell * f64::from(layers);
+            far_price.cell = match placement.tensor {
+                Some(_) => far_price.cell.max(cell),
+                None => far_price.cell + cell,
+            };
+            far_price.copy = far_price.copy.max(price.upload * *kv as f64 / expert.max(1) as f64);
             devices.push(worth::NearDevice {
                 kv: kv_pages,
                 page_bytes: *kv,
