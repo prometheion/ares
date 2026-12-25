@@ -890,6 +890,15 @@ impl PrefixIndex {
         pool.release(old);
     }
 
+    /// The pages whose content has moved have another number now (`moved`, from the old to the
+    /// new, [`PagePool::move_holders`]).
+    pub fn rename(&mut self, moved: &HashMap<PageId, PageId>) {
+        let tails = self.tails.values_mut().flatten().map(|tail| &mut tail.page);
+        for page in self.entries.values_mut().map(|entry| &mut entry.page).chain(tails) {
+            *page = moved.get(page).copied().unwrap_or(*page);
+        }
+    }
+
     /// Publishes the pages of `seq` that are full and not in the index yet,
     /// up to `settled` cells (the cells that are committed: draft cells of a
     /// step in flight are not). `tokens` is the sequence's text from its
@@ -2137,6 +2146,38 @@ mod tests {
         assert!(index.page(first).is_none());
         pool.release(page);
         assert_eq!(pool.free_pages(), 4, "the pool kept no reference for the refused page");
+    }
+
+    #[test]
+    fn pages_that_change_places_are_found_under_their_new_numbers() {
+        let mut pool = PagePool::new(8, 2);
+        let mut index = PrefixIndex::new();
+        let root = ChainHash::root(b"m");
+        let tokens = [1, 2, 3, 4, 5];
+        let mut seq = Sequence::new();
+        seq.append(&mut pool, 4).unwrap();
+        let mut chain = Chain::new(root, 2);
+        index.publish(&mut pool, &mut seq, &mut chain, &tokens, 4, Priority::NORMAL);
+        seq.take_dirty();
+        let [a, b] = seq.pages().try_into().unwrap();
+        // Page `b` goes to `far`, and `a` to where `b` was.
+        let far = pool.alloc_from(6).unwrap();
+        pool.move_holders(b, far);
+        pool.move_holders(a, b);
+        pool.give_back(a);
+        let moved = HashMap::from([(b, far), (a, b)]);
+        index.rename(&moved);
+        seq.rename(&moved);
+        assert_eq!(seq.pages(), [b, far]);
+        assert_eq!(seq.take_dirty(), 0..2, "the devices are told");
+        assert_eq!(index.lookup(root, &tokens, 2).pages, [b, far]);
+        seq.release(&mut pool);
+        assert_eq!(
+            [b, far].map(|page| (pool.refcount(page), pool.is_cached(page))),
+            [(1, true); 2]
+        );
+        index.clear(&mut pool);
+        assert_eq!(pool.free_pages(), 8);
     }
 
     #[test]

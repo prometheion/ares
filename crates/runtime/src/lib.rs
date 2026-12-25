@@ -100,8 +100,8 @@ pub use image::{ImageInput, ImageName, ImagePositions, ImageSpan, Spans, cell_na
 pub use links::{Links, MAX_DEVICES};
 pub use model::{
     Backend, ContextSpec, DeviceContext, DeviceModel, DeviceTransfer, DraftTreeNode, Drafter,
-    DrafterKind, Durable, EncodedPrompt, FarPages, GraphCounts, LinkSpec, Logits, LoraFile,
-    LoraModel, Model, ModelDrafts, ModelError, PrefixCache, Split, StepContext, TowerJob,
+    DrafterKind, Durable, EncodedPrompt, FarPages, FarPrice, GraphCounts, LinkSpec, Logits,
+    LoraFile, LoraModel, Model, ModelDrafts, ModelError, PrefixCache, Split, StepContext, TowerJob,
     TransferContext, Vision, share_of,
 };
 pub use profile::ProfileLog;

@@ -79,6 +79,13 @@ impl Weighed {
     pub fn left(&mut self, page: PageId) -> bool {
         self.pages.remove(&page).is_some()
     }
+
+    /// Pages of the pool have moved (`moved`, from the old number to the new).
+    pub fn rename(&mut self, moved: &HashMap<PageId, PageId>) {
+        let pages = std::mem::take(&mut self.pages).into_iter();
+        self.pages =
+            pages.map(|(page, rank)| (moved.get(&page).copied().unwrap_or(page), rank)).collect();
+    }
 }
 
 /// Steps between two weighings while no request starts or ends.

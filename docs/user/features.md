@@ -60,7 +60,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | One RAM limit | `--ram` covers all page-locked memory; memory goes back when the machine needs it; a container's or systemd scope's limit is kept (cgroup v2 and v1) ([options.md](options.md#host-memory)) |
 | A VRAM cap | `--vram` caps what the engine holds on each device; a card that drives a display or that other programs use keeps a reserve ([hardware.md](hardware.md#vram)) |
 | Usage profile | a mixture fills its expert tiers at the start from a profile of use |
-| K and V in RAM | a mixture's K and V lie in page-locked RAM, on CUDA and Vulkan; the first pages stay in VRAM as far as the load measures that they pay. A dense Qwen4 does the same: its first pages take the VRAM its weights leave, and `--ram` sets how long its context may be |
+| K and V in RAM | a mixture's K and V lie in page-locked RAM, on CUDA and Vulkan; the first pages stay in VRAM as far as the load measures that they pay, and there a mixture's conversations that decode come before idle ones, where VRAM and RAM hold every expert and VRAM no copies of the blocks they read. A dense Qwen4 does the same: its first pages take the VRAM its weights leave, and `--ram` sets how long its context may be |
 | One expert pool | mixtures loaded together divide their expert tiers by recent use, each keeping its hot set ([options.md](options.md#several-models-at-once)) |
 
 ## API

@@ -220,6 +220,9 @@ pub struct EngineStats {
     pub checkpoints_dropped: u64,
     /// Pages copied before a sequence wrote into a page that others read.
     pub page_copies: u64,
+    /// Pages of decoding sequences that came into VRAM from beyond it, most of them in place of
+    /// an idle conversation's.
+    pub pages_brought_near: u64,
     /// Sequences running when the copy was made.
     pub sequences: u32,
     /// Requests in line for a sequence when the copy was made.

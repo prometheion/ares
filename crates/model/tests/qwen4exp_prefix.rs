@@ -27,10 +27,11 @@ use ares_api::{Engine, Event, EventSink, GenerateRequest, Prompt, RequestId, Sam
 use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Wait, device_count};
 use ares_gguf::Gguf;
+use ares_gpu::{Cuda, GpuDevice};
 use ares_model::qwen4exp::Config;
-use ares_model::qwen4exp::device::{ModelOptions, Options, Qwen4Exp, Spread};
+use ares_model::qwen4exp::device::{MixtureGpu, ModelOptions, Options, Qwen4Exp, Spread};
 use ares_model::qwen4exp::synthetic::{NgramShape, Shape, Synthetic, Types};
-use ares_runtime::{GpuConfig, Model, Runtime, RuntimeConfig, Snapshot, SsdConfig};
+use ares_runtime::{FarPrice, GpuConfig, Model, Runtime, RuntimeConfig, Snapshot, SsdConfig};
 use common::gpu::enabled;
 use common::model::{Wrapped, byte_tokenizer};
 
@@ -180,6 +181,9 @@ struct Setup {
     /// that it takes everything the prompt cache does not keep whatever the
     /// tier holds.
     tier_takes_all: bool,
+    /// The pages whose K and V lie in VRAM, when not all do, and the copies of blocks of the
+    /// others a layer keeps there.
+    near: Option<(u32, u32)>,
 }
 
 impl Setup {
@@ -194,22 +198,35 @@ impl Setup {
             ssd: None,
             pages: PAGES,
             tier_takes_all: false,
+            near: None,
         }
     }
 }
 
 /// An engine on the made-up model.
-struct Rig {
+struct Rig<B: MixtureGpu = Cuda> {
     runtime: Runtime,
-    model: Arc<Qwen4Exp>,
+    model: Arc<Qwen4Exp<B>>,
     next: AtomicU64,
 }
 
 fn rig(setup: &Setup) -> Rig {
-    let devices = open_devices(setup.placement);
+    rig_on(open_devices(setup.placement), setup)
+}
+
+/// [`rig`] on `devices` of any backend, the ones the placement of `setup` names.
+fn rig_on<D: GpuDevice>(devices: Vec<D>, setup: &Setup) -> Rig<D::Gpu>
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
     let gguf = Gguf::open(gguf_path(setup.seed)).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
-    let opts = options(setup.placement, n_layer, setup.kv, setup.pages);
+    let mut opts = options(setup.placement, n_layer, setup.kv, setup.pages);
+    if let Some((near, copies)) = setup.near {
+        (opts.part.near_pages, opts.part.far_copies) = (Some(near), copies);
+        // A page beyond VRAM pays more than one of its copies in a step.
+        opts.part.far_price = Some(FarPrice { cell: 1e-6, read_cells: CELLS, copy: 1e-4 });
+    }
     let mut inner =
         Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
     if setup.draft {
@@ -251,7 +268,7 @@ fn rig(setup: &Setup) -> Rig {
 
 /// Brings every expert into a slot, so that no step leaves one to the CPU
 /// (whose arithmetic is not the device's: a made-up model has near ties).
-fn warm(model: &Qwen4Exp) {
+fn warm<B: MixtureGpu>(model: &Qwen4Exp<B>) {
     let n_experts = model.config().experts().count as u32;
     model
         .fill(&mut |_| (0..n_experts).collect())
@@ -272,7 +289,7 @@ struct Answer {
     usage: Usage,
 }
 
-impl Rig {
+impl<B: MixtureGpu> Rig<B> {
     fn submit(&self, prompt: &[u32], max_tokens: u32) -> mpsc::Receiver<Result<Answer, String>> {
         let (tx, rx) = mpsc::channel();
         let text = Arc::new(Mutex::new(String::new()));
@@ -329,7 +346,7 @@ impl Rig {
     }
 }
 
-impl Drop for Rig {
+impl<B: MixtureGpu> Drop for Rig<B> {
     fn drop(&mut self) {
         self.runtime.shutdown();
     }
@@ -574,6 +591,81 @@ fn pages_that_left_the_cards_come_back_from_ram() {
         assert_same("the second turn, from RAM", &expected, &second);
         assert!(after.pages_read > before.pages_read, "{placement:?}: {before:?} {after:?}");
         assert!(second.usage.cached_prompt_tokens >= 4 * PAGE, "{:?}", second.usage);
+    }
+}
+
+/// Two conversations take turns in a pool whose first six pages lie in VRAM: the first has them,
+/// and as the second decodes its pages change places with them, then the first's again as it goes
+/// on. The answers are those of an engine that keeps every page in VRAM.
+fn turns_with_pages_that_change_places<D: GpuDevice>(open: impl Fn() -> Vec<D>, setup: &Setup)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
+    // The newest cells of formats with a tile mean (the MTP block's too) stay where they are: more
+    // text for as many pages behind them.
+    let newest = setup.draft || setup.kv.0 == CacheFormat::Q4;
+    let (cells, least) = if newest { (800, 2) } else { (560, 6) };
+    let talk = |near| {
+        // A pool large enough that its pieces (an eighth of the pages beyond VRAM) hold several
+        // pages: a page moves only beside others.
+        let rig = rig_on(open(), &Setup { near, pages: 120, ..setup.clone() });
+        let mut texts = [prompt(cells, 41), prompt(cells - 30, 43)];
+        let mut answers = Vec::new();
+        for turn in 0..2 {
+            for (i, text) in texts.iter_mut().enumerate() {
+                let answer = rig.ask(text, 40);
+                text.extend(&answer.tokens);
+                text.extend(prompt(30, 50 + 2 * turn + i as u64));
+                answers.push(answer);
+            }
+        }
+        let counters = rig.snapshot().counters;
+        (answers, counters.pages_brought_near)
+    };
+    let (alike, _) = talk(None);
+    let (answers, came) = talk(setup.near);
+    let what = format!("{:?} on {:?}, drafts {}", setup.kv, setup.placement, setup.draft);
+    println!("RES {what}, copies {:?}: {came} pages came into VRAM", setup.near);
+    assert!(came >= least, "{what}: {came} pages came into VRAM");
+    for (i, (a, b)) in alike.iter().zip(&answers).enumerate() {
+        assert_same(&format!("{what}, request {i}"), a, b);
+    }
+    assert!(answers[2].usage.cached_prompt_tokens >= 512, "{:?}", answers[2].usage);
+}
+
+/// The cases of [`turns_with_pages_that_change_places`] for a placement: K and V of one form, of
+/// two (the newest cells exact) and with the MTP block, whose K and V have their own pages.
+fn cases_that_change_places(placement: Placement, copies: u32) -> Vec<Setup> {
+    let base = Setup { near: Some((6, copies)), ..Setup::new(23, placement, true) };
+    let tiled = (CacheFormat::Q4, CacheFormat::Q4);
+    vec![
+        base.clone(),
+        Setup { kv: tiled, ..base.clone() },
+        Setup { draft: true, ..base.clone() },
+        Setup { draft: true, kv: tiled, ..base },
+    ]
+}
+
+#[test]
+fn pages_that_change_places_with_idle_ones_change_no_token() {
+    if !enabled() {
+        return;
+    }
+    for placement in placements() {
+        for copies in [0, ares_gpu::FAR_MIN_SLOTS] {
+            for setup in cases_that_change_places(placement, copies) {
+                turns_with_pages_that_change_places(|| open_devices(placement), &setup);
+            }
+        }
+    }
+}
+
+/// The same on one Vulkan device (`ARES_TEST_VULKAN`), whose far pool lies in pieces.
+#[test]
+fn pages_that_change_places_with_idle_ones_change_no_token_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    for setup in cases_that_change_places(Placement::One, 0) {
+        turns_with_pages_that_change_places(|| vec![device.clone()], &setup);
     }
 }
 

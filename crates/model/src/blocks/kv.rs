@@ -1108,22 +1108,7 @@ impl<B: Gpu> Group<B> {
         to: u32,
     ) -> Result<(), ModelError> {
         let Some(forms) = &mut self.forms else {
-            for (i, layer) in self.layers.iter().enumerate() {
-                let entry = layer.geo.converted_entry_bytes() as usize;
-                let ((dst, far_dst), (src, far_src)) =
-                    (self.converted_place(i, pages, to), self.converted_place(i, pages, from));
-                // SAFETY: both entries are in the layer's pools (on the device, or
-                // locked in the far pool for a page the step's tables name), and
-                // they are different entries (the caller checks).
-                unsafe {
-                    if far_dst || far_src {
-                        stream.copy_any(dst, src, entry)?;
-                    } else {
-                        stream.copy(dst, src, entry)?;
-                    }
-                }
-            }
-            return self.forget_far(Some(kernels), stream, to);
+            return self.copy_converted(kernels, stream, pages, from, to);
         };
         let source = forms.slot_of(from).ok_or_else(|| {
             invalid(format!(
@@ -1142,6 +1127,56 @@ impl<B: Gpu> Group<B> {
             unsafe { stream.copy(place(target), place(source), entry as usize)? };
         }
         Ok(())
+    }
+
+    /// Copies the converted entry of page `from` into page `to` in every layer of the group.
+    fn copy_converted(
+        &self,
+        kernels: &B::AttentionKernels,
+        stream: &B::Stream,
+        pages: DevicePtr,
+        from: u32,
+        to: u32,
+    ) -> Result<(), ModelError> {
+        for (i, layer) in self.layers.iter().enumerate() {
+            let entry = layer.geo.converted_entry_bytes() as usize;
+            let ((dst, far_dst), (src, far_src)) =
+                (self.converted_place(i, pages, to), self.converted_place(i, pages, from));
+            if i > 0 {
+                // Another layer's entries.
+                stream.next_independent();
+            }
+            // SAFETY: both entries are in the layer's pools (on the device, or
+            // locked in the far pool for a page in use), and they are different
+            // entries (the caller checks).
+            unsafe {
+                if far_dst || far_src {
+                    stream.copy_any(dst, src, entry)?;
+                } else {
+                    stream.copy(dst, src, entry)?;
+                }
+            }
+        }
+        self.forget_far(Some(kernels), stream, to)
+    }
+
+    /// The content of page `from` becomes page `to`'s, between steps, in the form it has: an
+    /// exact entry stays in its slot, a converted one is copied.
+    pub(crate) fn move_page(
+        &mut self,
+        kernels: &B::AttentionKernels,
+        stream: &B::Stream,
+        pages: DevicePtr,
+        from: u32,
+        to: u32,
+    ) -> Result<(), ModelError> {
+        if let Some(forms) = &mut self.forms {
+            forms.move_page(from, to);
+            if forms.slot_of(to).is_some() {
+                return Ok(());
+            }
+        }
+        self.copy_converted(kernels, stream, pages, from, to)
     }
 
     /// Adds the rows of `segments` to `planner`, a planner for the geometry of

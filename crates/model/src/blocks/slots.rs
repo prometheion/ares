@@ -717,10 +717,15 @@ impl<B: Gpu> Pages<'_, B> {
             }
             g.group.copy_page(g.kernels, stream, g.pages, g.status, from, to)?;
         }
+        self.copy_arrays(stream, from, to)
+    }
+
+    /// Copies the bytes of page `from` in every array into page `to`.
+    fn copy_arrays(&self, stream: &B::Stream, from: u32, to: u32) -> Result<(), ModelError> {
         for a in &self.arrays {
             let place = |page: u32| a.base.offset(u64::from(page) * a.bytes);
             // SAFETY: both pages are in the array, which has an entry for
-            // every page, and they are different pages (checked above).
+            // every page, and they are different pages (the callers check).
             unsafe { stream.copy(place(to), place(from), a.bytes as usize)? };
         }
         Ok(())
@@ -728,7 +733,8 @@ impl<B: Gpu> Pages<'_, B> {
 
     /// Carries out a page's share of a transfer of the prefix cache's level
     /// on SSD ([`TransferKind::PageOut`], [`TransferKind::PageIn`]): the
-    /// entries of every K/V group in the form they have, then the arrays. Runs
+    /// entries of every K/V group in the form they have, then the arrays; or
+    /// moves them into another page of the pool ([`TransferKind::PageMove`]). Runs
     /// between steps; the caller waits for the stream.
     pub(crate) fn transfer(
         &mut self,
@@ -816,6 +822,19 @@ impl<B: Gpu> Pages<'_, B> {
                     )));
                 }
                 Ok(())
+            }
+            TransferKind::PageMove { to } => {
+                let from = item.object;
+                if to >= self.count || to == from {
+                    return Err(invalid(format!(
+                        "page {from} moves to {to} among {} pages",
+                        self.count
+                    )));
+                }
+                for g in &mut self.groups {
+                    g.group.move_page(g.kernels, stream, g.pages, from, to)?;
+                }
+                self.copy_arrays(stream, from, to)
             }
             TransferKind::StateOut | TransferKind::StateIn => {
                 Err(invalid("a checkpoint is no page"))

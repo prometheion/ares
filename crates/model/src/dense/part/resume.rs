@@ -262,7 +262,7 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         item: &mut DeviceTransfer,
     ) -> Result<(), ModelError> {
         match item.kind {
-            TransferKind::PageOut | TransferKind::PageIn => {
+            TransferKind::PageOut | TransferKind::PageIn | TransferKind::PageMove { .. } => {
                 if item.object >= self.n_pages {
                     return Err(invalid(format!(
                         "page {} of {} in a transfer",

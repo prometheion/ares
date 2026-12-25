@@ -297,6 +297,28 @@ pub struct FarPages {
     pub page_bytes: u64,
 }
 
+/// What it costs that such a page lies in host memory, as the load measured it
+/// ([`Model::far_price`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FarPrice {
+    /// Seconds a decode row takes more for a cell it reads there and not in VRAM, over all
+    /// layers that read it.
+    pub cell: f64,
+    /// The most cells a row reads: one of a longer sequence reads this many of all.
+    pub read_cells: u32,
+    /// Seconds a copy of a page between host memory and VRAM takes.
+    pub copy: f64,
+}
+
+impl FarPrice {
+    /// Seconds a decode row of a sequence of `cells` cells takes more for a page of `page_cells`
+    /// cells of it in host memory.
+    pub fn page(&self, cells: u64, page_cells: u32) -> f64 {
+        let read = (f64::from(self.read_cells) / cells.max(1) as f64).min(1.0);
+        f64::from(page_cells) * read * self.cell
+    }
+}
+
 /// What a model offers the level of the prefix cache that is on SSD: its
 /// device side moves pages and checkpoints between the devices and host
 /// memory ([`DeviceModel::transfer`]), in a form that another load of the same
@@ -963,6 +985,12 @@ pub trait Model: Send + Sync + 'static {
         None
     }
 
+    /// What it costs a step that the pages of [`Model::far_pages`] lie in host memory. `None`
+    /// (the default) where nobody measured it: the pages stay where they are then.
+    fn far_price(&self) -> Option<FarPrice> {
+        None
+    }
+
     /// The page-table entry of pool page `page`, as the model's kernels read
     /// it (a model may mark which of its pools a page is in).
     fn page_entry(&self, page: u32) -> u32;
@@ -1006,6 +1034,14 @@ pub trait Model: Send + Sync + 'static {
     /// [`Model::make_room`] does.
     fn make_room_past_allowances(&self, live: &[bool]) -> Result<u64, ModelError> {
         self.make_room(live)
+    }
+
+    /// The first of the free pages `free`, all of them beyond VRAM ([`Model::far_pages`]), that
+    /// can come into use now without the model locking host memory for it: it lies beside pages
+    /// that were in use at the last [`Model::make_room`]. `None` where every one needs a lock. By
+    /// default the first.
+    fn far_page_beside(&self, free: &mut dyn Iterator<Item = u32>) -> Option<u32> {
+        free.next()
     }
 
     /// The checkpoint places of the next step lack `short` bytes of the RAM limit once the

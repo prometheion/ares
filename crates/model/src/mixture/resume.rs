@@ -144,7 +144,7 @@ impl<B: MixtureGpu> Resume<B> {
         block: Option<&mut MtpBlock<B>>,
     ) -> Result<(), ModelError> {
         match item.kind {
-            TransferKind::PageOut | TransferKind::PageIn => {
+            TransferKind::PageOut | TransferKind::PageIn | TransferKind::PageMove { .. } => {
                 pages(part, block, pools)?.transfer(stream, item)
             }
             TransferKind::StateOut | TransferKind::StateIn => self.places.transfer(item),

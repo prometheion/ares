@@ -375,6 +375,12 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
             "Pages copied before a sequence wrote into a page that others read",
             stats.page_copies,
         ),
+        (
+            "pages_brought_near_total",
+            "counter",
+            "Pages of decoding sequences that came into VRAM from beyond it",
+            stats.pages_brought_near,
+        ),
         ("sequences", "gauge", "Sequences running", u64::from(stats.sequences)),
         (
             "requests_waiting",
