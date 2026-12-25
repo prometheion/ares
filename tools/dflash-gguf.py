@@ -25,7 +25,7 @@ The tool needs Python 3 with numpy, and gguf-py: installed (`pip install gguf`) 
 checkout's `gguf-py` directory named by `--gguf-py`. It reads only local files and never the
 network. What it refuses, by name: a drafter of another architecture, a variant the DFlash
 drafter of Ares does not run (an embedding or head of its own, Gemma norms, a scale or soft cap
-of the logits, attention sinks, a scale of the values, MLA attention, interleaved rotary, a
+of the logits, a scale of the embedding, attention sinks, a scale of the values, MLA attention, interleaved rotary, a
 projector), a tensor it does not know, and a drafter whose width or vocabulary is not the
 target's.
 
@@ -115,6 +115,15 @@ def drafter_shape(config):
     if config.get("architectures") != ["DFlash2DraftModel"]:
         raise Refused(f"architectures is {config.get('architectures')}, not DFlash2DraftModel")
     dflash = config.get("dflash_config") or {}
+
+    def own(key):
+        # As llama.cpp's converter reads these (`conversion/qwen.py`): `dflash_config` first, then
+        # the top level.
+        return dflash.get(key, config.get(key))
+
+    logit_scale = own("output_multiplier")
+    softcap = own("final_logit_softcapping")
+    embedding_scale = own("input_embedding_scale")
     refused = [
         (config.get("has_embed_tokens", False), "an embedding table of its own"),
         (config.get("use_gemma_norm", False), "Gemma norms (1 + weight)"),
@@ -125,8 +134,10 @@ def drafter_shape(config):
         (dflash.get("attention_value_scale") is not None, "a scale of attention's values"),
         (dflash.get("attention_mode", "gqa") != "gqa", f"attention {dflash.get('attention_mode')}"),
         (dflash.get("projector_type") is not None, f"projector {dflash.get('projector_type')}"),
-        (float(dflash.get("output_multiplier", 1.0)) != 1.0, "a scale of the logits"),
-        (dflash.get("final_logit_softcapping") is not None, "a soft cap of the logits"),
+        (logit_scale is not None and float(logit_scale) != 1.0, "a scale of the logits"),
+        (softcap is not None and float(softcap) > 0, "a soft cap of the logits"),
+        (embedding_scale is not None and float(embedding_scale) != 1.0,
+         "a scale of the embedding"),
         (not config.get("rope_is_neox_style", config.get("is_neox_style", True)),
          "interleaved rotary pairs"),
         (float(config.get("partial_rotary_factor", 1.0)) != 1.0, "a partial rotary embedding"),

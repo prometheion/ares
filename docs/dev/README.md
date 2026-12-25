@@ -320,7 +320,7 @@ watchdog's test).
 | the generators of `crates/quant/src/tables.rs`, `crates/tokenizer/src/unicode_table.rs`, `crates/quant/tests/golden/` | the reference tables those files hold |
 | `tools/agent-load.py` | the throughput of several agents at once against Ares, llama-server or Strata; its tests are `tools/test_agent_load.py` |
 | `tools/agent-replay.py` | one agent's session against Ares, with what the prompt cache wrote in each turn |
-| `tools/dflash-gguf.py` | turns a DFlash2 drafter published for SGLang into a `dflash` file |
+| `tools/dflash-gguf.py` | turns a DFlash2 drafter published for SGLang into a `dflash` file; its tests are `tools/test_dflash_gguf.py` |
 | `tools/dflash-sglang-ref.py` | writes SGLang's computation of that drafter in numpy, for `crates/model/tests/dflash.rs` |
 | `crates/tokenizer/examples/draft_vocab.rs`, `tools/draft-vocab.py` | make and check the draft vocabularies of `--draft-vocab` ([guide](../user/draft-vocab.md)) |
 | `crates/model/examples/dflash_bench.rs` | what the DFlash drafter costs per phase on CUDA or Vulkan, or its products alone (`--products-only`) ([measured](experiments/speculation.md#the-dflash-drafter-on-vulkan-measured-2026-12-22)) |
