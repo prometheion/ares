@@ -3,6 +3,8 @@
 Why a tester saw Strata read Muse Glimmer 1.5 30B 2.8 times as fast as Ares and write it faster
 after a long prompt. Measured on 2026-12-25 on the RTX 4070 and the RTX 3060, and read in both
 sources. Ares bb8cb149, Strata v0.2.42 (64056e7d, engine 0.1.94, MIT). Dated; not kept current.
+The first of the changes below, the raw logits for the drafter's selector, is built since
+([measured](#built-the-raw-logits)); everything else here is Ares before it.
 A number marked *estimate* is arithmetic; nothing here ran on a Blackwell card.
 
 ## The report
@@ -20,10 +22,10 @@ RTX 5060 Ti 16 GB (12.0), an IQ3_XXS file, single short runs; the options are no
 
 ## In short
 
-- **Writing: a fault of ours, and it shows on our cards.** Ares puts the model's logit scale and
-  soft cap on the logits that the drafter's selector adds its own scores to. This drafter wants them
-  raw. Without that call the drafts are right more often: +4 to +53 % by text, about +32 % over six
-  texts on both cards. After it Ares was ahead of Strata in five of the six.
+- **Writing: a fault of ours, and it showed on our cards. It is fixed.** Ares put the model's logit
+  scale and soft cap on the logits that the drafter's selector adds its own scores to. This drafter
+  wants them raw. Without that call the drafts are right more often: +6 to +53 % by text, writing the
+  same texts. In the trial Ares was then ahead of Strata in five of the six.
 - **Reading: the gap does not show on our cards.** On the 4070 alone the engines are level by
   default, and on both cards Ares is ahead. On Blackwell cards Strata rounds weights and activations
   to NVFP4, which only they multiply (406 TOPS against 203 for int8 and 103 for f16 on the 5060 Ti).
@@ -114,11 +116,17 @@ per 256 values, then a product with exact integer sums between (shared). TOPS:
 
 ## Writing
 
-**Cause.** `dflash_pass` (`crates/model/src/dense/part/dflash.rs`) calls `transform_logits` on the draft
+**Cause.** `dflash_pass` (`crates/model/src/dense/part/dflash.rs`) called `transform_logits` on the draft
 head's logits: times 0.196, then a soft cap at 20. The selector adds its learned scores to them, so the
-head weighs a fifth of what it should. Strata and llama.cpp apply a scale or cap only when the
-drafter's own file names one; this file names none, and Ares refuses a drafter that does. Models
-without a logit scale (Qwen3.8-27B) are not touched. The two builds below are one binary with a switch.
+head weighed a fifth of what it should. Strata (`glimmer_model.hpp`, `dflash.logit_scale` and
+`dflash.final_logit_softcapping`, by default 1 and none) and llama.cpp (50283ac, `src/models/dflash.cpp`,
+`build_logits`) apply a scale or cap only when the drafter's own file names one; this file names none,
+and Ares refuses a drafter that does. Models without a logit scale (Qwen3.8-27B) are not touched, and
+the mixtures' DFlash pass and the MTP blocks read plain logits already.
+
+### The trial, against Strata
+
+The two builds of this section are one binary with a switch.
 
 Tok/s, tensor split, UD-Q4_K_XL, windows of 8 rows (Ares shared, A B B A, load 2.3 to 3.2; Strata
 shared, one or two runs):
@@ -156,6 +164,56 @@ The price of a step by its rows, as the load measures it, ms (tensor split):
 On the i-quants a window costs what several steps cost, so Ares drafts 3 to 5 tokens there. Strata's
 kernels for them read the weights once for 16 rows (its round of 16 took 66 ms with both cards in turn).
 
+### Built: the raw logits
+
+The branch against its base (bb8cb149), 192 tokens a text, greedy, windows of 8, K and V in q8, shared
+runs with builds beside them (load 6 to 21). A share is the drafts accepted of those offered.
+
+**Both cards, tensor split, UD-Q4_K_XL**, A B B A. With `--shares 0.58,0.42` every load computes nearly
+the same, and all four runs wrote the same tokens (the same hash) in five of the six texts; in the prose
+at 1K one run of the new build parted at a near tie. Tok/s:
+
+| Text | Before | After | Mean | Drafts right, before | After |
+| --- | --- | --- | ---: | ---: | ---: |
+| code at 1K | 76.8, 77.9 | 108.7, 107.6 | +40 % | 31 % | 58 % |
+| prose at 1K | 126.2, 129.3 | 138.5, 132.1 | +6 % | 58 % | 66 % |
+| code at 8K | 73.6, 70.9 | 107.3, 99.3 | +43 % | 30 % | 60 % |
+| prose at 8K | 105.0, 103.4 | 145.8, 136.3 | +35 % | 50 % | 73 % |
+| code at 27K | 117.7, 122.9 | 138.6, 136.0 | +14 % | 62 % | 71 % |
+| prose at 27K | 61.7, 66.4 | 98.8, 96.9 | +53 % | 32 % | 54 % |
+
+With the shares a load measures (0.577 to 0.583) the same A B B A gave +26, +19, +46, +21, +9 and +17 %;
+the texts part there from load to load.
+
+**Elsewhere**, one run each, tok/s before and after:
+
+| | code at 1K | prose at 1K | code at 8K | prose at 8K |
+| --- | --- | --- | --- | --- |
+| Vulkan, both cards by layers, Q4_K_XL | 39.8, 51.7 | 58.5, 70.1 | 36.0, 59.4 | 40.9, 59.7 |
+| CUDA, both cards by layers, Q4_K_XL | 45.6, 85.1 | 77.6, 84.1 | 46.3, 73.1 | 67.6, 87.6 |
+| CUDA, the 4070 alone, UD-IQ2_XXS, context 4K | 70.1, 99.0 | 47.4, 62.2 | | |
+
+On Vulkan and on the one card both builds wrote the same tokens in every text.
+
+**Four requests at once** (tensor split, `--parallel 4 --context 65536`, A B B A, all sent together):
+
+| Prompts | All done, before, s | After, s | Drafts right, before | After |
+| --- | --- | --- | ---: | ---: |
+| code and prose at 1K and 8K | 21.2, 21.7 | 20.6, 20.0 | 43 % | 66 % |
+| code and prose at 2K and 1K | 10.3, 10.6 | 9.3, 9.1 | 47 % | 71 % |
+
+Most of that time reads the prompts. The two prompts of 1K were in both rounds, so the n-gram drafter
+knew their replies in the second.
+
+**The text stays the model's.** With the change, the drafted reply was the undrafted reply of the same
+load in all six texts. In one text asked with `logprobs`, drafted and undrafted, all 192 were the same to
+the bit, in either build. Between loads with measured shares the texts part at close calls, before the
+change as after it: another split adds in another order. The probability a draft is weighed by is its share of the selector's softmax, now without the
+scale too; the server corrects it by what it accepts, as before.
+
+VRAM and load times are unchanged (the load of both cards 19 to 27 s in both builds, one of 36 s beside
+builds).
+
 ## Four chats at once
 
 RTX 4070 alone, UD-IQ2_XXS, no drafts, four prompts of about 8K and 400 tokens each, `--parallel 4
@@ -178,7 +236,7 @@ Ordered by gain over size and risk. Expected numbers are estimates from the tabl
 
 | | Change | Files | Expected | Output |
 | --- | --- | --- | --- | --- |
-| 1 | raw logits for the selector | `model/src/dense/part/dflash.rs` | Glimmer +4 to +53 % drafted; the 27B none | the model's own, drafts are verified |
+| 1 | raw logits for the selector: **built** | `model/src/dense/part/dflash.rs` | Glimmer +6 to +53 % drafted (measured); the 27B none | the model's own, drafts are verified |
 | 2 | a lower `--generation-floor` by default | `runtime/src/config.rs`, `server/src/options.rs` | four long chats 19 % (10) to 25 % (5) sooner, any model | none |
 | 3 | tensor-core kernels for windows on i-quants (Strata's `k_tc16_iq3_wide` and its kin) | `cuda/kernels/`, `cuda/src/kernels/layout.rs`, `types.rs` | about +25 to +35 % drafted on i-quant files, the 27B's too | same int8 activations; ties |
 | 4 | an f16 panel, unpacked once, with steps of 1024 to 2048 rows | `cuda/kernels/mm*.cuh`, `cuda/src/kernels/paths.rs`, `model/src/dense/part.rs` | prompts: 4070 1107 to about 1400, both cards 1150 to about 1340, 5060 Ti 930 to about 1160; the 27B by the same share | f16 types as today, int8 types closer to exact |
@@ -194,4 +252,3 @@ Ordered by gain over size and risk. Expected numbers are estimates from the tabl
 
 - Anything on class 12.0 and any IQ3_XXS file, so also what item 1 gives the tester.
 - The KL of an int8 panel and of NVFP4 prompts.
-- Item 1 on Vulkan (the same code) and with several requests.
