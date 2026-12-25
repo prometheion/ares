@@ -568,7 +568,7 @@ drafts ([qwen4-35b.md](../experiments/qwen4-35b.md)).
 taps, selector, convolution, rotary base and sections, window, mask token) and refuses by name a
 variant it does not run: DSpark (a Markov head, yarn rotary, drafts from the anchor), DFlash 1 (no
 selector), LiLiCorr, the DeepSeek-V4 and Mistral Large 4 drafters, gated attention, a vocabulary or
-head of its own, a norm per tap. Everything stateful is the drafter's: the fusion, the ring, the
+head of its own, a norm per tap, a scale or a soft cap of the logits. Everything stateful is the drafter's: the fusion, the ring, the
 pass, the selector, the walk, the list. A model gives four things:
 
 | | The 27B (`dense/part/dflash.rs`) | The mixtures (`mixture/part/dflash.rs`) |
@@ -577,6 +577,16 @@ pass, the selector, the walk, the list. A model gives four things:
 | Embedding of a token | its row of the table in page-locked host memory, decoded on the host | its row decoded on the host from the mapped file |
 | Draft head | the draft plan's (the first rows of the output head on the drafter's device, the draft vocabulary when there is one), in its own layout and products | the output head in the file's layout, the drafter's products |
 | Device | the draft plan's: one device, the one that embeds under a tensor split, the last one under a layer split | the part that holds the streams and the head: one device, or the mixer of two devices on every layer; or a device of its own that part drives (below) |
+
+**The selector gets the draft head's logits as they are**, on both pipelines. It adds scores to them
+that were learned beside them, so a model's own logit scale and soft cap (Muse Glimmer's 0.196 and 20)
+do not belong there: with them the head weighed a fifth of what it should
+([muse-glimmer-strata.md](../experiments/muse-glimmer-strata.md#writing)). llama.cpp and Strata scale or
+cap these logits only where the drafter's own file says so (`dflash.logit_scale`,
+`dflash.final_logit_softcapping`); no drafter Ares names does, and a file with either key is refused by
+name. `the_dflash_drafter_reads_the_heads_logits_without_the_models_scale_and_cap`
+(`crates/model/tests/muse_glimmer.rs`) holds the logits, the scores and the drafts to the CPU reference
+on a made-up model with both.
 
 A mixture with a DFlash drafter does not read prompts layer by layer: the drafter reads the residual
 of a step's rows.
