@@ -433,8 +433,9 @@ impl HostExecutor {
     /// `max_slots` sequences.
     pub fn new(model: Arc<SyntheticModel>, max_rows: u32, max_slots: u32) -> Self {
         let record_bytes = crate::record::max_bytes(
-            max_rows,
-            max_slots,
+            (max_rows, max_slots),
+            // A page holds a cell at least.
+            model.card().context_length,
             model.logit_rows(),
             model.vocab(),
             model.lora_count(),

@@ -131,7 +131,7 @@ impl Budget {
         rest: Rest,
         heap: Option<&HeapCap>,
     ) -> Result<Self, LoadError> {
-        let required = required_ram(model, parallel);
+        let required = required_ram(model, parallel, plan::CELLS_PER_PAGE);
         let cache = model.prefix_cache();
         let checkpoint = cache.as_ref().map_or(0, |cache| cache.bytes());
         // The prompt cache on SSD moves state through RAM on its way to the
