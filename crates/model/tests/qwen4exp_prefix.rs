@@ -606,7 +606,9 @@ where
     let newest = setup.draft || setup.kv.0 == CacheFormat::Q4;
     let (cells, least) = if newest { (800, 2) } else { (560, 6) };
     let talk = |near| {
-        let rig = rig_on(open(), &Setup { near, pages: 40, ..setup.clone() });
+        // A pool large enough that its pieces (an eighth of the pages beyond VRAM) hold several
+        // pages: a page moves only beside others.
+        let rig = rig_on(open(), &Setup { near, pages: 120, ..setup.clone() });
         let mut texts = [prompt(cells, 41), prompt(cells - 30, 43)];
         let mut answers = Vec::new();
         for turn in 0..2 {
