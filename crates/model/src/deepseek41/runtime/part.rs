@@ -276,6 +276,17 @@ fn parse_head_fast(value: Option<&str>) -> bool {
     matches!(value, Some("1"))
 }
 
+/// `ARES_DS4_FUSED_EXPERTS=1` runs all picked routed experts of a decode row in
+/// one fused `ExpertKernels::experts_clamped` pair (`gate_up` + `down`) instead
+/// of one `matvec_two` + `swiglu_clamp_quant` + `matvec` + `weighted_add_f32`
+/// per expert. Groups are encoded in ascending expert id order (residency
+/// independent). Falls back to the per-expert loop for exact modes, CPU-served
+/// picks, or shapes without `ExpertShape::check`.
+fn fused_experts_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("ARES_DS4_FUSED_EXPERTS").as_deref() == Ok("1"))
+}
+
 const DS4_ROUTER_MAX_EXPERTS: usize = 1024;
 const DS4_ROUTER_MAX_PICKS: u32 = 64;
 
@@ -503,8 +514,10 @@ struct Selected {
 /// store writes at the start of every step, and the counters.
 struct PruneRuntime {
     setup: PruneSetup,
+    policy: crate::deepseek41::prune::PrunePolicy,
     mask_bytes: Vec<u8>,
     stats: PruneStats,
+    logged_stats: PruneStats,
 }
 
 /// The buffers of the layer-major prefill path: one device arena laid out by
@@ -522,6 +535,7 @@ struct PrefillRuntime<B: MixtureGpu> {
     ranges_stage: B::PinnedBuffer,
     rows_stage: B::PinnedBuffer,
     row_ids_stage: B::PinnedBuffer,
+    attn_copy_event: B::Event,
 }
 
 impl<B: MixtureGpu> std::fmt::Debug for PrefillRuntime<B> {
@@ -574,6 +588,7 @@ pub struct Part<B: MixtureGpu> {
     row_experts: B::ExpertRowKernels,
     prefill: Option<PrefillRuntime<B>>,
     batch_events: Vec<B::Event>,
+    router_event: B::Event,
     batch_step_open: bool,
     rope_freq_window: B::DeviceBuffer,
     rope_freq_comp: B::DeviceBuffer,
@@ -610,12 +625,14 @@ pub struct Part<B: MixtureGpu> {
     selection: SelectionLayout,
     select_scalars_stage: B::PinnedBuffer,
     select_scalars_dev: B::DeviceBuffer,
-    select_counts_stage: B::PinnedBuffer,
-    select_cells_stage: B::PinnedBuffer,
     select_cells_dev: B::DeviceBuffer,
+    #[allow(dead_code)]
     select_item_stage: B::PinnedBuffer,
+    #[allow(dead_code)]
     select_item_dev: B::DeviceBuffer,
+    #[allow(dead_code)]
     select_ranges_stage: B::PinnedBuffer,
+    #[allow(dead_code)]
     select_ranges_dev: B::DeviceBuffer,
     scores_dev: B::DeviceBuffer,
     block_scores_dev: B::DeviceBuffer,
@@ -1018,10 +1035,25 @@ impl<B: MixtureGpu> Part<B> {
             Some(setup) => {
                 crate::deepseek41::prune::validate_setup(config, setup)
                     .map_err(|e| bad(format!("expert pruning: {e}")))?;
+                let policy = crate::deepseek41::prune::PrunePolicy::from_env()
+                    .map_err(|e| bad(format!("expert pruning: {e}")))?;
+                let prefill_enabled = crate::deepseek41::prune::prune_prefill_enabled();
+                tracing::info!(
+                    rule = ?setup.prune.rule,
+                    from_rank = setup.prune.from_rank + 1,
+                    weights_override = ?policy.weights_override,
+                    below_share = ?policy.below_share,
+                    max_loss = ?policy.max_loss,
+                    prefill_enabled,
+                    prefill_max_rows = ?policy.prefill_max_rows,
+                    "expert pruning enabled"
+                );
                 Some(PruneRuntime {
                     setup: setup.clone(),
+                    policy,
                     mask_bytes: vec![0; config.n_layer * config.experts.count],
                     stats: PruneStats::default(),
+                    logged_stats: PruneStats::default(),
                 })
             }
             None => None,
@@ -1118,8 +1150,6 @@ impl<B: MixtureGpu> Part<B> {
         let scratch = B::DeviceBuffer::new(device, frame.bytes)?;
         let select_scalars_stage = B::PinnedBuffer::new(device, 16)?;
         let select_scalars_dev = B::DeviceBuffer::new(device, 16)?;
-        let select_counts_stage = B::PinnedBuffer::new(device, 16)?;
-        let select_cells_stage = B::PinnedBuffer::new(device, selection.cells_bytes as usize)?;
         let select_cells_dev = B::DeviceBuffer::new(device, selection.cells_bytes)?;
         let select_item_stage = B::PinnedBuffer::new(device, ATTN_ITEM_BYTES)?;
         let select_item_dev = B::DeviceBuffer::new(device, ATTN_ITEM_BYTES as u64)?;
@@ -1232,6 +1262,7 @@ impl<B: MixtureGpu> Part<B> {
                     ranges_stage,
                     rows_stage,
                     row_ids_stage,
+                    attn_copy_event: B::Event::new(device)?,
                 })
             }
             None => None,
@@ -1242,6 +1273,7 @@ impl<B: MixtureGpu> Part<B> {
         };
         let batch_events =
             (0..BATCH_TABLES).map(|_| B::Event::new(device)).collect::<Result<Vec<_>, _>>()?;
+        let router_event = B::Event::new(device)?;
         let prefetch = prefetch::Prefetch::<B>::open(device, config)?;
         let cache = EngramCache {
             budget: placement.row_cache,
@@ -1316,6 +1348,7 @@ impl<B: MixtureGpu> Part<B> {
             row_experts,
             prefill,
             batch_events,
+            router_event,
             batch_step_open: false,
             rope_freq_window,
             rope_freq_comp,
@@ -1352,8 +1385,6 @@ impl<B: MixtureGpu> Part<B> {
             selection,
             select_scalars_stage,
             select_scalars_dev,
-            select_counts_stage,
-            select_cells_stage,
             select_cells_dev,
             select_item_stage,
             select_item_dev,
@@ -1469,8 +1500,19 @@ impl<B: MixtureGpu> Part<B> {
                     mat.n_in,
                     mat.n_out,
                 )?;
-            } else {
+            } else if exact_mode() == 1 {
                 self.ds4.matvec_precise(
+                    step.stream,
+                    mat.ty,
+                    self.mat(mat),
+                    act,
+                    y,
+                    mat.n_in,
+                    mat.n_out,
+                    1,
+                )?;
+            } else {
+                step.kernels.matvec_exact(
                     step.stream,
                     mat.ty,
                     self.mat(mat),
@@ -2348,7 +2390,6 @@ impl<B: MixtureGpu> Part<B> {
         let batch = rows > 1
             && self.prefill.is_some()
             && replay_rows.is_empty()
-            && self.prune.is_none()
             && self.route_prior == 0.0
             && direct_row.iter().all(|&direct| direct)
             && metas.iter().all(|meta| !meta.skip)
@@ -2358,14 +2399,35 @@ impl<B: MixtureGpu> Part<B> {
             && self.layout.layers.iter().all(|layer| layer.expert_shape.check_rows().is_ok())
             && self.prefill_work_is_suffix(&metas);
         self.begin_expert_batch(step.stream)?;
-        let prefetch_eligible = self.prefetch.is_some()
-            && !batch
-            && rows == 1
-            && self.prune.is_none()
-            && self.route_prior == 0.0
+        let verify_starts = if !batch {
+            let mut starts = vec![0u32; rows];
+            for i in 0..record.segments() {
+                let segment = record.segment(i);
+                if segment.direct || segment.n_rows == 0 {
+                    continue;
+                }
+                let n = segment.n_rows;
+                let start = segment.row0 as usize;
+                if start + n as usize > rows {
+                    continue;
+                }
+                if self.verify_group_eligible(&metas, &direct_row, start, n) {
+                    starts[start] = n;
+                }
+            }
+            starts
+        } else {
+            Vec::new()
+        };
+        let verify_rows = verify_starts.iter().copied().max().unwrap_or(0);
+        let single_decode_row = rows == 1
             && metas
                 .first()
                 .is_some_and(|meta| meta.wanted.is_some() && !meta.replay && !meta.skip);
+        let prefetch_eligible = self.prefetch.is_some()
+            && !batch
+            && self.route_prior == 0.0
+            && (single_decode_row || verify_rows > 0);
         if let Some(prefetch) = self.prefetch.as_mut() {
             prefetch.begin_step(prefetch_eligible);
         }
@@ -2374,7 +2436,8 @@ impl<B: MixtureGpu> Part<B> {
             if observing {
                 prefetch::MAX_AHEAD
             } else {
-                self.store.ahead_depth(1, prefetch::MAX_AHEAD)
+                let prefetch_rows = if verify_rows > 0 { verify_rows as usize } else { 1 };
+                self.store.ahead_depth(prefetch_rows, prefetch::MAX_AHEAD)
             }
         } else {
             0
@@ -2406,21 +2469,6 @@ impl<B: MixtureGpu> Part<B> {
                     }
                 }
             }
-            let mut verify_starts = vec![0u32; rows];
-            for i in 0..record.segments() {
-                let segment = record.segment(i);
-                if segment.direct || segment.n_rows == 0 {
-                    continue;
-                }
-                let n = segment.n_rows;
-                let start = segment.row0 as usize;
-                if start + n as usize > rows {
-                    continue;
-                }
-                if self.verify_group_eligible(&metas, &direct_row, start, n) {
-                    verify_starts[start] = n;
-                }
-            }
             let mut r = 0usize;
             while r < rows {
                 let meta = &metas[r];
@@ -2440,7 +2488,6 @@ impl<B: MixtureGpu> Part<B> {
                     continue;
                 }
                 self.store.device_mut(0).fence(step.stream).map_err(store_error)?;
-                self.prepare_prune();
                 if let Err(error) = self.enqueue_row(step, r, meta, &metas) {
                     let _ = step.stream.synchronize();
                     result = Err(error);
@@ -2516,6 +2563,24 @@ impl<B: MixtureGpu> Part<B> {
                     "rows"
                 };
                 b.log(kind, detail, rows, batch, total_ms, stats.as_ref());
+                if let Some(prune) = &mut self.prune {
+                    let dp = prune.stats.picks.saturating_sub(prune.logged_stats.picks);
+                    let dt = prune.stats.touched.saturating_sub(prune.logged_stats.touched);
+                    let ds = prune.stats.stood_in.saturating_sub(prune.logged_stats.stood_in);
+                    prune.logged_stats = prune.stats;
+                    if dp > 0 {
+                        tracing::debug!(
+                            target: "ares_ds4_breakdown",
+                            event = "ds4_prune_step",
+                            kind,
+                            rows,
+                            picks = dp,
+                            touched = dt,
+                            stood_in = ds,
+                            "ds4 prune step kind={kind} rows={rows} picks={dp} touched={dt} stood_in={ds}"
+                        );
+                    }
+                }
             }
             if let Some(prefetch) = self.prefetch.as_mut() {
                 prefetch.log_observe_step();
@@ -2530,17 +2595,14 @@ impl<B: MixtureGpu> Part<B> {
         Ok(Some(Logits { ptr: self.at(self.frame.logits), stride: n_vocab, first_token: 0 }))
     }
 
-    /// Builds the pruning mask of the tiers at the start of a row's store
-    /// step and keeps its bytes on the host for the host-side pruning.
-    fn prepare_prune(&mut self) {
+    /// Refreshes the pruning tier mask of one layer right before its router
+    /// decisions run so promotions and arrivals from earlier layers are seen.
+    fn prepare_prune_layer(&mut self, layer: usize) {
         let Self { prune, store, config, .. } = self;
         let Some(prune) = prune else { return };
-        // One byte per expert: 1 for an expert VRAM or the RAM tier holds,
-        // or has on its way; a pick of an expert the file alone holds may be
-        // pruned.
-        for (layer, out) in
-            prune.mask_bytes.chunks_exact_mut(config.experts.count).take(config.n_layer).enumerate()
-        {
+        let count = config.experts.count;
+        let at = layer * count;
+        if let Some(out) = prune.mask_bytes.get_mut(at..at + count) {
             out.fill(0);
             store.mark_present(layer, out);
         }
@@ -2548,7 +2610,13 @@ impl<B: MixtureGpu> Part<B> {
 
     /// What the routers pruned since the last call.
     pub fn take_prune_stats(&mut self) -> PruneStats {
-        self.prune.as_mut().map(|p| std::mem::take(&mut p.stats)).unwrap_or_default()
+        self.prune
+            .as_mut()
+            .map(|p| {
+                p.logged_stats = PruneStats::default();
+                std::mem::take(&mut p.stats)
+            })
+            .unwrap_or_default()
     }
 
     /// Builds the next Engram batch starting at `cursor`: every non-skipped
@@ -3725,8 +3793,8 @@ impl<B: MixtureGpu> Part<B> {
     /// Called outside such a step, this method opens and closes one for this
     /// layer alone.
     ///
-    /// `--expert-prune` stays on the per-row path: the batch path refuses it
-    /// by name.
+    /// Batched prefill stays exact even when `--expert-prune` is set so
+    /// prompt KV cache quality and tensor-core prefill speed are preserved.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_routed_rows(
         &mut self,
@@ -3916,7 +3984,20 @@ impl<B: MixtureGpu> Part<B> {
             )?;
             // The resident round finishes before any transit round can release
             // or adopt a member of this layer's tier.
-            self.batch_events[0].synchronize()?;
+            if transit && !missing.is_empty() {
+                // Keep driving SSD reads and transit uploads while the GPU runs
+                // the resident round.
+                let mut wait = WAIT_FIRST;
+                while !self.batch_events[0].is_done()? {
+                    self.store.poll().map_err(store_error)?;
+                    if !self.batch_events[0].is_done()? {
+                        sleep_for(wait);
+                        wait = next_wait(wait);
+                    }
+                }
+            } else {
+                self.batch_events[0].synchronize()?;
+            }
             self.store.finished(layer, &resident);
         }
         if transit {
@@ -4333,85 +4414,15 @@ impl<B: MixtureGpu> Part<B> {
         if layer == candidate_source {
             selected.candidate = true;
         }
-        if let Some(b) = &mut self.breakdown {
-            b.end(step.device, step.stream, ATTENTION)?;
-        }
-        let cell_bytes = cell_stride as usize * 4;
-        // SAFETY: the selection kernels have run on this stream before the
-        // copies read their outputs; the pinned buffers hold the bytes read.
-        unsafe {
-            step.stream.copy_to_host(self.select_counts_stage.as_mut_ptr(), counts_ptr, 4)?;
-            step.stream.copy_to_host(
-                self.select_cells_stage.as_mut_ptr(),
-                cells_dev,
-                cell_bytes,
-            )?;
-        }
-        let sync_started = Instant::now();
-        step.stream.synchronize()?;
-        if let Some(b) = &mut self.breakdown {
-            b.select_sync(sync_started.elapsed());
-        }
-        let mut count_bytes = [0u8; 4];
-        count_bytes.copy_from_slice(&self.select_counts_stage[..4]);
-        let count = u32::from_le_bytes(count_bytes);
-        if count > top_k || count > cells {
-            return Err(ModelError::Invalid(format!(
-                "layer {layer}: indexer selected {count} cells of at most {top_k} top-k and {cells} visible"
-            )));
-        }
-        let mut chosen = Vec::with_capacity(count as usize);
-        for chunk in self.select_cells_stage[..count as usize * 4].as_chunks::<4>().0 {
-            let cell = u32::from_le_bytes(*chunk);
-            if cell >= cells {
-                return Err(ModelError::Invalid(format!(
-                    "layer {layer}: selected cell {cell} is beyond the {cells} visible cells"
-                )));
-            }
-            chosen.push(cell);
-        }
-        let (ranges, total) = select::cell_ranges(&chosen);
-        if total == 0 {
-            return Err(ModelError::Invalid(format!(
-                "layer {layer}: the indexer selected no cells of {cells}"
-            )));
-        }
-        let item_fields = AttnItemFields {
-            table: slot * self.table_stride,
-            ranges_off: 0,
-            n_ranges: ranges.len() as u32,
-            total,
-            flags: ITEM_CONVERTED,
-            slot: 1,
-        };
-        if !select::write_attn_item(&mut self.select_item_stage[..ATTN_ITEM_BYTES], item_fields) {
-            return Err(ModelError::Invalid("the selection item stage is too small".into()));
-        }
-        let ranges_bytes = {
-            let out = &mut self.select_ranges_stage[..];
-            select::write_ranges(&ranges, out).ok_or_else(|| {
-                ModelError::Invalid(format!("layer {layer}: selection ranges exceed the buffer"))
-            })?
-        };
-        // SAFETY: the pinned item and range stages were just filled and are
-        // not changed until the next selection, after this stream has run them.
-        unsafe {
-            step.stream.copy_from_host(
-                self.select_item_dev.ptr(),
-                self.select_item_stage.as_ptr(),
-                ATTN_ITEM_BYTES,
-            )?;
-            step.stream.copy_from_host(
-                self.select_ranges_dev.ptr(),
-                self.select_ranges_stage.as_ptr(),
-                ranges_bytes,
-            )?;
-        }
-        if let Some(b) = &mut self.breakdown {
-            b.start(step.device, step.stream, ATTENTION)?;
-        }
+        // Decode attention (`attn_exact` / `attn_f32`) reads only `cells_dev`
+        // and the cell count; it never reads `select_item_dev` or
+        // `select_ranges_dev`. `ares_ds4_select_cells` always writes exactly
+        // `min(top_k, cells)` indices (its radix threshold selects over all
+        // `cells` ordinal keys), so the host neither needs to read the cells
+        // back nor drain the stream here. `select_scalars_stage` stays untouched
+        // until this layer's `moe()` synchronizes `router_event` on the stream.
         selected.ready = true;
-        selected.count = total;
+        selected.count = cells.min(top_k);
         Ok(())
     }
 
@@ -4419,11 +4430,13 @@ impl<B: MixtureGpu> Part<B> {
     /// read-ahead and lets the store start its reads before this layer's
     /// router runs. In `observe` mode the prediction is only recorded, with no
     /// read started.
-    fn take_prefetch(&mut self, layer: usize) -> Result<(), ModelError> {
+    pub(super) fn take_prefetch(&mut self, layer: usize) -> Result<(), ModelError> {
         if self.prefetch.is_none() {
             return Ok(());
         }
-        let top_k = self.config.experts.used;
+        let top_k = self.prune.as_ref().map_or(self.config.experts.used, |p| {
+            (p.setup.prune.from_rank as usize).clamp(1, self.config.experts.used)
+        });
         let observing = self.prefetch.as_ref().is_some_and(prefetch::Prefetch::observing);
         let predictions = match self.prefetch.as_mut() {
             Some(prefetch) => prefetch.take(layer, &self.router_bias_host, top_k),
@@ -4431,11 +4444,12 @@ impl<B: MixtureGpu> Part<B> {
         };
         if observing {
             for prediction in predictions {
+                let rows = prediction.rows.max(1);
                 self.store.ahead_observe(
                     prediction.target,
                     &prediction.experts,
                     prediction.distance,
-                    1,
+                    rows,
                 );
                 if let Some(prefetch) = self.prefetch.as_mut() {
                     prefetch.observe_prediction(prediction);
@@ -4450,12 +4464,15 @@ impl<B: MixtureGpu> Part<B> {
             Vec::new()
         };
         let mut current = Vec::new();
+        let mut current_rows = 1usize;
         let mut later = Vec::new();
         for prediction in predictions {
+            let rows = prediction.rows.max(1);
             if prediction.target == layer {
+                current_rows = rows;
                 current = prediction.experts;
             } else {
-                later.push((prediction.target, prediction.distance, prediction.experts));
+                later.push((prediction.target, prediction.distance, prediction.experts, rows));
             }
         }
         for expert in previous {
@@ -4467,10 +4484,10 @@ impl<B: MixtureGpu> Part<B> {
             return Ok(());
         }
         if !current.is_empty() {
-            self.store.ahead(layer, &current, 1, 1);
+            self.store.ahead(layer, &current, 1, current_rows);
         }
-        for (target, distance, experts) in later {
-            self.store.ahead(target, &experts, distance, 1);
+        for (target, distance, experts, rows) in later {
+            self.store.ahead(target, &experts, distance, rows);
         }
         self.store.poll().map_err(store_error)?;
         Ok(())
@@ -4478,15 +4495,16 @@ impl<B: MixtureGpu> Part<B> {
 
     /// Enqueues the prediction of the next layers' routers after `layer`'s
     /// router has run, when `ARES_DS4_PREFETCH` enabled it for this step.
-    fn enqueue_prefetch(
+    pub(super) fn enqueue_prefetch_rows(
         &mut self,
         step: &StepContext<'_, B>,
         layer: usize,
         shape: &ExpertShape,
         act: DevicePtr,
+        n_rows: u32,
     ) {
         let depth = self.prefetch.as_ref().map_or(0, prefetch::Prefetch::depth);
-        if depth == 0 || self.prune.is_some() || self.route_prior > 0.0 {
+        if depth == 0 || self.route_prior > 0.0 {
             return;
         }
         let targets = prefetch::targets(&self.config, &self.layout, layer, depth, shape);
@@ -4501,12 +4519,13 @@ impl<B: MixtureGpu> Part<B> {
             })
             .collect();
         let Some(prefetch) = self.prefetch.as_mut() else { return };
-        // SAFETY: `act` is the prepared activation row the router of this
-        // layer read, and every `router` is the F32 dense matrix of its next
-        // layer; both stay unchanged until the prediction's copy has run on
-        // the stream, and `Prefetch` owns the logits buffer it writes.
-        let enqueued =
-            unsafe { prefetch.enqueue(step.stream, &self.experts, shape, layer, &routers, act) };
+        // SAFETY: `act` holds the `n_rows` prepared activation rows the router
+        // of this layer read, and every `router` is the F32 dense matrix of
+        // its next layer; both stay unchanged until the prediction's copy has
+        // run on the stream, and `Prefetch` owns the logits buffer it writes.
+        let enqueued = unsafe {
+            prefetch.enqueue(step.stream, &self.experts, shape, layer, &routers, act, n_rows)
+        };
         if let Err(error) = enqueued {
             tracing::debug!(
                 target: "ares_ds4_prefetch",
@@ -4538,35 +4557,61 @@ impl<B: MixtureGpu> Part<B> {
         let out = self.at(self.frame.moe_out);
         let shared_act = self.at(self.frame.shared_act);
         let (device, pool_index) = self.store.place(layer);
-        let pool = self.store.device(device).pool(pool_index).0;
-        // Routed experts add into the output, so it starts at zero.
+        let (table, pool) = {
+            let slots = self.store.device(device);
+            (slots.table(layer), slots.pool(pool_index).0)
+        };
+        let cpu_serves = self.store.serve() != Serve::Stream;
+        let fused_ok = fused_experts_enabled()
+            && exact_mode() == 0
+            && !f32_selected(F32_EXPERTS)
+            && shape.check().is_ok()
+            && (shape.record_bytes(1) as usize) <= self.route_logits_stage.len();
+        let fused_direct = fused_ok && !cpu_serves;
+        // Routed experts add into `out`, which starts either at zero or with
+        // the shared expert when `fused_direct` writes it straight there.
         // SAFETY: `out` has room for one row of `n_embd` values; the router
         // weights and bias are in the dense arena and the slot table is the
         // store's for this layer.
         unsafe {
-            stream.fill(out, 0, n * 4)?;
+            if !fused_direct {
+                stream.fill(out, 0, n * 4)?;
+            }
             step.kernels.quantize_activations(stream, x, act, n as u32, 1)?;
         }
-        // The router always runs the exact single-row product: it is cheap
-        // and its order of picks is what the expert tiers follow.
+        // The router uses the exact F32 kernel unless `ARES_DS4_EXACT=1` asks
+        // for double accumulation (avoids Turing's 1/32 FP64 rate on the
+        // 315 MB of F32 router weights).
         // SAFETY: the router matrix, prepared activations and logits buffer
         // are live device memory for this stream.
         unsafe {
-            self.ds4.matvec_precise(
-                stream,
-                router.ty,
-                self.mat(&router),
-                act,
-                logits,
-                n as u32,
-                self.config.experts.count as u32,
-                1,
-            )?;
+            if exact_mode() == 1 {
+                self.ds4.matvec_precise(
+                    stream,
+                    router.ty,
+                    self.mat(&router),
+                    act,
+                    logits,
+                    n as u32,
+                    self.config.experts.count as u32,
+                    1,
+                )?;
+            } else {
+                step.kernels.matvec_exact(
+                    stream,
+                    router.ty,
+                    self.mat(&router),
+                    act,
+                    logits,
+                    n as u32,
+                    self.config.experts.count as u32,
+                    1,
+                )?;
+            }
         }
         bd_end(&mut self.breakdown, step, DENSE)?;
         let logit_bytes = self.config.experts.count * 4;
         let cpu_act_len = cpu_act_bytes(n, 1);
-        let cpu_serves = self.store.serve() != Serve::Stream;
         let use_gpu_router = router_gpu_enabled()
             && self.prune.is_none()
             && self.route_prior <= 0.0
@@ -4575,7 +4620,10 @@ impl<B: MixtureGpu> Part<B> {
             && shape.top_k <= DS4_ROUTER_MAX_PICKS
             && shape.top_k <= self.config.experts.count as u32
             && 2 * shape.top_k as usize <= self.config.experts.count;
-        let (ids, weights, scores, biased) = if use_gpu_router {
+        let gate = self.at(self.frame.shared_gate);
+        let up = self.at(self.frame.shared_up);
+        let shared_result = self.at(self.frame.attn_out);
+        if use_gpu_router {
             let k = shape.top_k;
             let picks_dev = self.at(self.frame.route_record);
             let ids_dev = picks_dev;
@@ -4605,11 +4653,65 @@ impl<B: MixtureGpu> Part<B> {
                     stream.copy_to_host(self.cpu_act_stage.as_mut_ptr(), act, cpu_act_len)?;
                 }
             }
-            let sync_started = Instant::now();
-            stream.synchronize()?;
-            if let Some(b) = &mut self.breakdown {
-                b.router_sync(sync_started.elapsed());
+        } else {
+            // SAFETY: the pinned staging holds one f32 per expert and, with
+            // a CPU half, the quantized activations; neither is written until
+            // `router_event` has been synchronized.
+            unsafe {
+                stream.copy_to_host(self.route_logits_stage.as_mut_ptr(), logits, logit_bytes)?;
+                if cpu_serves {
+                    stream.copy_to_host(self.cpu_act_stage.as_mut_ptr(), act, cpu_act_len)?;
+                }
             }
+        }
+        // Record completion of the router and its host copies before launching
+        // the shared expert, which only reads `act` and does not depend on the
+        // router picks. Synchronizing on the event instead of the stream lets
+        // the GPU run the shared expert while the host scores the router and
+        // starts the tier transfers.
+        self.router_event.record(stream)?;
+        bd_label(&mut self.breakdown, TRACE_SHARED);
+        bd_start(&mut self.breakdown, step, DENSE)?;
+        self.product_two_prepared(
+            step,
+            F32_SHARED,
+            shared_gate.ty,
+            self.mat(&shared_gate),
+            gate,
+            shared_gate.n_out,
+            shared_gate.n_in,
+            act,
+            F32_SHARED,
+            shared_up.ty,
+            self.mat(&shared_up),
+            up,
+            shared_up.n_out,
+            shared_up.n_in,
+            act,
+        )?;
+        // SAFETY: gate/up hold one row of `ff`, shared_act has the prepared
+        // layout for `ff`, and shared_down reads it.
+        unsafe {
+            self.ds4.swiglu_clamp_quant(stream, gate, up, clamp_shexp, shared_act, ff as u32)?;
+            self.product_of_prepared(
+                step,
+                F32_SHARED,
+                shared_down.ty,
+                self.mat(&shared_down),
+                shared_act,
+                if fused_direct { out } else { shared_result },
+                ff as u32,
+                n as u32,
+            )?;
+        }
+        bd_end(&mut self.breakdown, step, DENSE)?;
+        let sync_started = Instant::now();
+        self.router_event.synchronize()?;
+        if let Some(b) = &mut self.breakdown {
+            b.router_sync(sync_started.elapsed());
+        }
+        let (ids, weights, scores, biased) = if use_gpu_router {
+            let bytes = 4 * shape.top_k as usize;
             let stage = &self.route_logits_stage[..2 * bytes];
             let ids: Vec<u32> = stage[..bytes]
                 .as_chunks::<4>()
@@ -4625,20 +4727,6 @@ impl<B: MixtureGpu> Part<B> {
                 .collect();
             (ids, weights, Vec::new(), Vec::new())
         } else {
-            // SAFETY: the pinned staging holds one f32 per expert and, with
-            // a CPU half, the quantized activations; neither is written until
-            // this copy has been synchronized.
-            unsafe {
-                stream.copy_to_host(self.route_logits_stage.as_mut_ptr(), logits, logit_bytes)?;
-                if cpu_serves {
-                    stream.copy_to_host(self.cpu_act_stage.as_mut_ptr(), act, cpu_act_len)?;
-                }
-            }
-            let sync_started = Instant::now();
-            stream.synchronize()?;
-            if let Some(b) = &mut self.breakdown {
-                b.router_sync(sync_started.elapsed());
-            }
             let logits_host: Vec<f32> = self.route_logits_stage[..logit_bytes]
                 .as_chunks::<4>()
                 .0
@@ -4672,7 +4760,7 @@ impl<B: MixtureGpu> Part<B> {
         if let Some(prefetch) = self.prefetch.as_mut() {
             prefetch.observe_actual(layer, &ids);
         }
-        self.enqueue_prefetch(step, layer, &shape, act);
+        self.enqueue_prefetch_rows(step, layer, &shape, act, 1);
         if let Some(prefetch) = self.prefetch.as_mut() {
             prefetch.remember(layer, &ids);
         }
@@ -4680,12 +4768,16 @@ impl<B: MixtureGpu> Part<B> {
             if cpu_serves { self.cpu_act_stage[..cpu_act_len].to_vec() } else { Vec::new() };
         self.usage.record_routes(layer, &ids, &weights);
         let mut prune_stats = None;
-        let (ids, weights) = if let Some(prune) = self.prune.as_ref() {
+        let (ids, weights) = if self.prune.is_some() {
+            self.prepare_prune_layer(layer);
+            let prune = self.prune.as_ref().expect("checked above");
             let n_experts = self.config.experts.count;
             let at = layer * n_experts;
             let mask = &prune.mask_bytes[at..at + n_experts];
-            let row = crate::deepseek41::prune::prune_row(
-                &prune.setup.prune,
+            let effective = prune.policy.apply(&prune.setup.prune, weights_scale);
+            let row = crate::deepseek41::prune::prune_row_with_masks(
+                &effective,
+                mask,
                 mask,
                 prune.setup.near.as_deref(),
                 layer,
@@ -4694,20 +4786,11 @@ impl<B: MixtureGpu> Part<B> {
                 &scores,
                 &biased,
                 weights_scale,
+                prune.policy.max_loss,
             )
             .map_err(ModelError::Invalid)?;
             prune_stats = Some((row.picks, row.touched, row.stood_in));
-            let mut out_ids: Vec<u32> = Vec::with_capacity(ids.len());
-            let mut out_weights: Vec<f32> = Vec::with_capacity(ids.len());
-            for (expert, weight) in row.computed.into_iter().flatten() {
-                if let Some(index) = out_ids.iter().position(|&e| e == expert) {
-                    out_weights[index] += weight;
-                } else {
-                    out_ids.push(expert);
-                    out_weights.push(weight);
-                }
-            }
-            (out_ids, out_weights)
+            crate::deepseek41::prune::compact_pruned_row(&row)
         } else {
             (ids, weights)
         };
@@ -4742,82 +4825,119 @@ impl<B: MixtureGpu> Part<B> {
             let down_offset = shape.down_offset().ok_or_else(|| {
                 ModelError::Invalid(format!("layer {layer}: expert shape has no down offset"))
             })?;
-            let gate = self.at(self.frame.shared_gate);
-            let up = self.at(self.frame.shared_up);
-            let contrib_base = self.at(self.frame.moe_contrib);
-            let shared_result = self.at(self.frame.attn_out);
-            // The shared expert does not depend on the routed picks: enqueue it
-            // while the misses of the layer are on their way to VRAM, into a
-            // buffer the routed rounds do not use.
-            bd_label(&mut self.breakdown, TRACE_SHARED);
-            bd_start(&mut self.breakdown, step, DENSE)?;
-            self.product_two_prepared(
-                step,
-                F32_SHARED,
-                shared_gate.ty,
-                self.mat(&shared_gate),
-                gate,
-                shared_gate.n_out,
-                shared_gate.n_in,
-                act,
-                F32_SHARED,
-                shared_up.ty,
-                self.mat(&shared_up),
-                up,
-                shared_up.n_out,
-                shared_up.n_in,
-                act,
-            )?;
-            // SAFETY: gate/up hold one row of `ff`, shared_act has the prepared
-            // layout for `ff`, and shared_down reads it.
-            unsafe {
-                self.ds4.swiglu_clamp_quant(
-                    stream,
-                    gate,
-                    up,
-                    clamp_shexp,
-                    shared_act,
-                    ff as u32,
-                )?;
-                self.product_of_prepared(
-                    step,
-                    F32_SHARED,
-                    shared_down.ty,
-                    self.mat(&shared_down),
-                    shared_act,
-                    shared_result,
-                    ff as u32,
-                    n as u32,
-                )?;
+            let wait_for_link = |store: &mut ExpertStore<Slots<B>>,
+                                 breakdown: &mut Option<Breakdown<B>>|
+             -> Result<(), ModelError> {
+                let wait_started = Instant::now();
+                let deadline = Instant::now() + STORE_WAIT;
+                loop {
+                    store.poll().map_err(store_error)?;
+                    if link_picks.iter().all(|&expert| store.in_vram(layer, expert)) {
+                        break;
+                    }
+                    if store.stats().failed_reads > failed_reads {
+                        return Err(ModelError::Invalid(format!(
+                            "DeepSeek-V4.1 expert store: reading the experts of layer {layer}                              failed"
+                        )));
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(ModelError::Invalid(format!(
+                            "DeepSeek-V4.1 expert store: timed out waiting for the experts of                              layer {layer}"
+                        )));
+                    }
+                    std::hint::spin_loop();
+                }
+                if let Some(b) = breakdown {
+                    b.store_spin(wait_started.elapsed());
+                }
+                Ok(())
+            };
+            if fused_ok && cpu_experts.is_empty() && ids.len() <= shape.top_k as usize {
+                if missing > 0 {
+                    wait_for_link(&mut self.store, &mut self.breakdown)?;
+                }
+                if !fused_direct {
+                    // SAFETY: `shared_result` holds one row of `n_embd` values
+                    // written before this copy on the same stream.
+                    unsafe {
+                        stream.copy(out, shared_result, n * 4)?;
+                    }
+                }
+                if !ids.is_empty() {
+                    let top_k = shape.top_k as usize;
+                    let mut groups = std::collections::BTreeMap::<u32, f32>::new();
+                    for (&id, &weight) in ids.iter().zip(&weights) {
+                        *groups.entry(id).or_insert(0.0) += weight;
+                    }
+                    let n_groups = groups.len() as u32;
+                    let rec_bytes = shape.record_bytes(1) as usize;
+                    {
+                        let buf = &mut self.route_logits_stage[..rec_bytes];
+                        buf.fill(0);
+                        let put = |buf: &mut [u8], at: usize, v: u32| {
+                            buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                        };
+                        put(buf, 0, 1);
+                        put(buf, 4, n_groups);
+                        put(buf, 8, 0);
+                        put(buf, 12, top_k as u32);
+                        for (j, (&id, &weight)) in ids.iter().zip(&weights).enumerate() {
+                            put(buf, 16 + 4 * j, id);
+                            put(buf, 16 + 4 * top_k + 4 * j, weight.to_bits());
+                        }
+                        for (g, (&expert, &weight)) in groups.iter().enumerate() {
+                            let slot = self.store.vram_slot(layer, expert).ok_or_else(|| {
+                                ModelError::Invalid(format!(
+                                    "layer {layer}: expert {expert} has no VRAM slot after                                      resolving"
+                                ))
+                            })?;
+                            let at = 16 + 8 * top_k + 48 * g;
+                            put(buf, at, expert);
+                            put(buf, at + 4, slot);
+                            put(buf, at + 8, 1);
+                            put(buf, at + 12, g as u32);
+                            put(buf, at + 16, weight.to_bits());
+                        }
+                    }
+                    let record = self.at(self.frame.route_record);
+                    let hidden = self.at(self.frame.expert_hidden);
+                    bd_label(&mut self.breakdown, TRACE_EXPERTS);
+                    bd_start(&mut self.breakdown, step, EXPERTS)?;
+                    // SAFETY: every picked expert is in a VRAM slot of the
+                    // store and its table entry is committed; `route_logits_stage`
+                    // holds the encoded record and stays untouched until the
+                    // next layer's copy on this stream.
+                    unsafe {
+                        stream.copy_from_host(
+                            record,
+                            self.route_logits_stage.as_ptr(),
+                            rec_bytes,
+                        )?;
+                        self.experts.experts_clamped(
+                            stream,
+                            &shape,
+                            pool,
+                            table,
+                            None,
+                            record,
+                            act,
+                            hidden,
+                            out,
+                            None,
+                            1,
+                            Some(n_groups),
+                            clamp_exp,
+                        )?;
+                    }
+                    bd_end(&mut self.breakdown, step, EXPERTS)?;
+                }
+                self.store.finished(layer, &picks);
+                return Ok(());
             }
-            bd_end(&mut self.breakdown, step, DENSE)?;
+            let contrib_base = self.at(self.frame.moe_contrib);
             for pass in 0..2 {
                 if pass == 1 && missing > 0 {
-                    let wait_started = Instant::now();
-                    let deadline = Instant::now() + STORE_WAIT;
-                    loop {
-                        self.store.poll().map_err(store_error)?;
-                        if link_picks.iter().all(|&expert| self.store.in_vram(layer, expert)) {
-                            break;
-                        }
-                        if self.store.stats().failed_reads > failed_reads {
-                            return Err(ModelError::Invalid(format!(
-                                "DeepSeek-V4.1 expert store: reading the experts of layer {layer} \
-                                 failed"
-                            )));
-                        }
-                        let now = Instant::now();
-                        if now >= deadline {
-                            return Err(ModelError::Invalid(format!(
-                                "DeepSeek-V4.1 expert store: timed out waiting for the experts of \
-                                 layer {layer}"
-                            )));
-                        }
-                        std::hint::spin_loop();
-                    }
-                    if let Some(b) = &mut self.breakdown {
-                        b.store_spin(wait_started.elapsed());
-                    }
+                    wait_for_link(&mut self.store, &mut self.breakdown)?;
                 }
                 let pass_has = ids.iter().any(|&expert| {
                     !cpu_experts.contains(&expert) && residents.contains(&expert) == (pass == 0)
@@ -5827,6 +5947,17 @@ impl<B: MixtureGpu> Part<B> {
                 }
             }
         }
+        let transit_prefetch = rows >= 32
+            && self.store.transit_pool(layer).is_some()
+            && self.store.staging_slots() > 0;
+        if transit_prefetch {
+            let guess_cap = self.store.staging_slots().min(64);
+            let guesses =
+                self.usage.hottest_experts(layer, guess_cap, |e| !self.store.in_vram(layer, e));
+            if !guesses.is_empty() {
+                self.store.transit_guess(layer, &guesses, None).map_err(store_error)?;
+            }
+        }
         // SAFETY: all scratch buffers are sized by `PrefillFrame` for `rows`
         // rows; weights and dense pointers are live in the arena.
         unsafe {
@@ -6069,6 +6200,7 @@ impl<B: MixtureGpu> Part<B> {
         };
         let sub_rows = pf.sub_rows as usize;
         let mut offset = 0usize;
+        let mut attn_copy_pending = false;
         while offset < rows as usize {
             let sub = (rows as usize - offset).min(sub_rows);
             let is_sub_indexer = ratio > 0 && is_indexer_source;
@@ -6080,35 +6212,62 @@ impl<B: MixtureGpu> Part<B> {
                         selected_totals[idx] = 0;
                     }
                 } else {
-                    let cells_row = cells_vec[offset..offset + sub].to_vec();
                     let max_cells = cells_max_sub(offset, offset + sub);
-                    let key_pool = self.key_pool(step.pages, source_layer).ok_or_else(|| {
-                        ModelError::Invalid(format!("layer {source_layer}: no indexer key pool"))
-                    })?;
-                    let n_cells_ptr = self.prefill_at(pf.n_cells + offset as u64 * 4);
-                    let n_blocks_ptr = self.prefill_at(pf.n_blocks + offset as u64 * 4);
-                    let scores = self.prefill_at(pf.scores);
-                    let block_scores = self.prefill_at(pf.block_scores);
-                    let cells_dev = self.prefill_at(pf.select_cells);
-                    let counts_dev = self.prefill_at(pf.select_counts);
-                    let iq = self
-                        .prefill_at(pf.iq)
-                        .offset(offset as u64 * u64::from(indexer_heads * indexer_key_dim) * 4);
-                    let iw =
-                        self.prefill_at(pf.iw).offset(offset as u64 * u64::from(indexer_heads) * 4);
                     let mask_base = self.prefill_at(pf.cand_mask);
-                    let mask_arg = (layer > candidate_source).then(|| {
-                        mask_base.offset(
-                            (full_start + offset) as u64 * u64::from(selection.mask_words) * 4,
-                        )
-                    });
-                    let wscale = (f64::from(indexer_key_dim).powf(-0.5)
-                        * f64::from(indexer_heads).powf(-0.5))
-                        as f32;
-                    // SAFETY: the selection scratch is sized for one sub-batch;
-                    // the key pool and key table hold the visible cells.
-                    unsafe {
-                        if max_cells > 0 {
+                    if max_cells == 0 {
+                        for j in 0..sub {
+                            let idx = full_start + offset + j;
+                            selected_cells[idx].clear();
+                            selected_totals[idx] = 0;
+                        }
+                        if layer == candidate_source {
+                            // Candidate mask rows of zero visible cells: zero the
+                            // masks so later layers see an empty mask.
+                            let bytes = sub as u64 * u64::from(selection.mask_words) * 4;
+                            // SAFETY: the mask buffer lies in the scratch.
+                            unsafe {
+                                stream.fill(
+                                    mask_base.offset(
+                                        (full_start + offset) as u64
+                                            * u64::from(selection.mask_words)
+                                            * 4,
+                                    ),
+                                    0,
+                                    bytes as usize,
+                                )?;
+                            }
+                        }
+                    } else {
+                        let cells_row = cells_vec[offset..offset + sub].to_vec();
+                        let key_pool =
+                            self.key_pool(step.pages, source_layer).ok_or_else(|| {
+                                ModelError::Invalid(format!(
+                                    "layer {source_layer}: no indexer key pool"
+                                ))
+                            })?;
+                        let n_cells_ptr = self.prefill_at(pf.n_cells + offset as u64 * 4);
+                        let n_blocks_ptr = self.prefill_at(pf.n_blocks + offset as u64 * 4);
+                        let scores = self.prefill_at(pf.scores);
+                        let block_scores = self.prefill_at(pf.block_scores);
+                        let cells_dev = self.prefill_at(pf.select_cells);
+                        let counts_dev = self.prefill_at(pf.select_counts);
+                        let iq = self
+                            .prefill_at(pf.iq)
+                            .offset(offset as u64 * u64::from(indexer_heads * indexer_key_dim) * 4);
+                        let iw = self
+                            .prefill_at(pf.iw)
+                            .offset(offset as u64 * u64::from(indexer_heads) * 4);
+                        let mask_arg = (layer > candidate_source).then(|| {
+                            mask_base.offset(
+                                (full_start + offset) as u64 * u64::from(selection.mask_words) * 4,
+                            )
+                        });
+                        let wscale = (f64::from(indexer_key_dim).powf(-0.5)
+                            * f64::from(indexer_heads).powf(-0.5))
+                            as f32;
+                        // SAFETY: the selection scratch is sized for one sub-batch;
+                        // the key pool and key table hold the visible cells.
+                        unsafe {
                             self.ds4.indexer_score(
                                 stream,
                                 iq,
@@ -6128,112 +6287,97 @@ impl<B: MixtureGpu> Part<B> {
                                 scores,
                                 selection.score_stride,
                             )?;
-                        }
-                        if layer == candidate_source {
-                            self.ds4.candidate_max(
+                            if layer == candidate_source {
+                                self.ds4.candidate_max(
+                                    stream,
+                                    scores,
+                                    n_cells_ptr,
+                                    block_scores,
+                                    sub as u32,
+                                    selection.score_stride,
+                                    selection.max_blocks,
+                                    candidate_block,
+                                )?;
+                                self.ds4.candidate_blocks(
+                                    stream,
+                                    block_scores,
+                                    n_blocks_ptr,
+                                    mask_base.offset(
+                                        (full_start + offset) as u64
+                                            * u64::from(selection.mask_words)
+                                            * 4,
+                                    ),
+                                    sub as u32,
+                                    selection.max_blocks,
+                                    candidate_top_blocks,
+                                    selection.mask_words,
+                                )?;
+                            }
+                            self.ds4.select_cells(
                                 stream,
                                 scores,
                                 n_cells_ptr,
-                                block_scores,
+                                cells_dev,
+                                counts_dev,
                                 sub as u32,
                                 selection.score_stride,
-                                selection.max_blocks,
-                                candidate_block,
-                            )?;
-                            self.ds4.candidate_blocks(
-                                stream,
-                                block_scores,
-                                n_blocks_ptr,
-                                mask_base.offset(
-                                    (full_start + offset) as u64
-                                        * u64::from(selection.mask_words)
-                                        * 4,
-                                ),
-                                sub as u32,
-                                selection.max_blocks,
-                                candidate_top_blocks,
-                                selection.mask_words,
+                                top_k,
+                                selection.cell_stride,
                             )?;
                         }
-                        self.ds4.select_cells(
-                            stream,
-                            scores,
-                            n_cells_ptr,
-                            cells_dev,
-                            counts_dev,
-                            sub as u32,
-                            selection.score_stride,
-                            top_k,
-                            selection.cell_stride,
-                        )?;
-                    }
-                    let cell_bytes = selection.cell_stride as usize * 4;
-                    let counts_bytes = sub * 4;
-                    let cells_bytes = sub * cell_bytes;
-                    {
-                        let prefill = self.prefill.as_mut().unwrap();
-                        // SAFETY: the pinned stages hold the copied counts and
-                        // cells.
-                        unsafe {
-                            stream.copy_to_host(
-                                prefill.select_counts_stage.as_mut_ptr(),
-                                counts_dev,
-                                counts_bytes,
-                            )?;
-                            stream.copy_to_host(
-                                prefill.select_cells_stage.as_mut_ptr(),
-                                cells_dev,
-                                cells_bytes,
-                            )?;
-                        }
-                    }
-                    stream.synchronize()?;
-                    {
-                        let prefill = self.prefill.as_ref().unwrap();
-                        for j in 0..sub {
-                            let count = u32::from_le_bytes(
-                                prefill.select_counts_stage[j * 4..j * 4 + 4].try_into().unwrap(),
-                            );
-                            let cells_row_j = cells_row[j];
-                            if count > top_k || count > cells_row_j {
-                                return Err(ModelError::Invalid(format!(
-                                    "layer {layer}: indexer selected {count} cells of at most {top_k} top-k and {cells_row_j} visible"
-                                )));
+                        let cell_bytes = selection.cell_stride as usize * 4;
+                        let counts_bytes = sub * 4;
+                        let cells_bytes = sub * cell_bytes;
+                        {
+                            let prefill = self.prefill.as_mut().unwrap();
+                            // SAFETY: the pinned stages hold the copied counts and
+                            // cells.
+                            unsafe {
+                                stream.copy_to_host(
+                                    prefill.select_counts_stage.as_mut_ptr(),
+                                    counts_dev,
+                                    counts_bytes,
+                                )?;
+                                stream.copy_to_host(
+                                    prefill.select_cells_stage.as_mut_ptr(),
+                                    cells_dev,
+                                    cells_bytes,
+                                )?;
                             }
-                            let mut chosen = Vec::with_capacity(count as usize);
-                            for c in 0..count as usize {
-                                let at = j * cell_bytes + c * 4;
-                                let cell = u32::from_le_bytes(
-                                    prefill.select_cells_stage[at..at + 4].try_into().unwrap(),
+                        }
+                        stream.synchronize()?;
+                        {
+                            let prefill = self.prefill.as_ref().unwrap();
+                            for j in 0..sub {
+                                let count = u32::from_le_bytes(
+                                    prefill.select_counts_stage[j * 4..j * 4 + 4]
+                                        .try_into()
+                                        .unwrap(),
                                 );
-                                if cell >= cells_row_j {
+                                let cells_row_j = cells_row[j];
+                                if count > top_k || count > cells_row_j {
                                     return Err(ModelError::Invalid(format!(
-                                        "layer {layer}: selected cell {cell} is beyond the {cells_row_j} visible cells"
+                                        "layer {layer}: indexer selected {count} cells of at most {top_k} top-k and {cells_row_j} visible"
                                     )));
                                 }
-                                chosen.push(cell);
+                                let mut chosen = Vec::with_capacity(count as usize);
+                                for c in 0..count as usize {
+                                    let at = j * cell_bytes + c * 4;
+                                    let cell = u32::from_le_bytes(
+                                        prefill.select_cells_stage[at..at + 4].try_into().unwrap(),
+                                    );
+                                    if cell >= cells_row_j {
+                                        return Err(ModelError::Invalid(format!(
+                                            "layer {layer}: selected cell {cell} is beyond the {cells_row_j} visible cells"
+                                        )));
+                                    }
+                                    chosen.push(cell);
+                                }
+                                let total: u32 = chosen.len() as u32;
+                                let idx = full_start + offset + j;
+                                selected_cells[idx] = chosen;
+                                selected_totals[idx] = total;
                             }
-                            let total: u32 = chosen.len() as u32;
-                            let idx = full_start + offset + j;
-                            selected_cells[idx] = chosen;
-                            selected_totals[idx] = total;
-                        }
-                    }
-                    if cells_row.iter().all(|&n| n == 0) && layer == candidate_source {
-                        // Candidate mask rows of zero visible cells: zero the
-                        // masks so later layers see an empty mask.
-                        let bytes = sub as u64 * u64::from(selection.mask_words) * 4;
-                        // SAFETY: the mask buffer lies in the scratch.
-                        unsafe {
-                            stream.fill(
-                                mask_base.offset(
-                                    (full_start + offset) as u64
-                                        * u64::from(selection.mask_words)
-                                        * 4,
-                                ),
-                                0,
-                                bytes as usize,
-                            )?;
                         }
                     }
                 }
@@ -6325,6 +6469,9 @@ impl<B: MixtureGpu> Part<B> {
                 ranges_words.iter().flat_map(|word| word.to_le_bytes()).collect();
             let row_id_bytes: Vec<u8> =
                 row_ids.iter().flat_map(|word| word.to_le_bytes()).collect();
+            if attn_copy_pending {
+                self.prefill.as_ref().unwrap().attn_copy_event.synchronize()?;
+            }
             {
                 let prefill = self.prefill.as_mut().unwrap();
                 prefill.items_stage[..items.len()].copy_from_slice(&items);
@@ -6355,6 +6502,8 @@ impl<B: MixtureGpu> Part<B> {
                         row_id_bytes.len(),
                     )?;
                 }
+                prefill.attn_copy_event.record(stream)?;
+                attn_copy_pending = true;
             }
             let n_items = (items.len() / 48) as u32;
 
@@ -6405,13 +6554,15 @@ impl<B: MixtureGpu> Part<B> {
                     n_head,
                     head_dim,
                 )?;
-                // The item stages and the attention buffers are reused by the
-                // next sub-batch; the pinned metadata must not be overwritten
-                // before its copy has run.
-                stream.synchronize()?;
             }
 
+            if transit_prefetch {
+                self.store.poll().map_err(store_error)?;
+            }
             offset += sub;
+        }
+        if attn_copy_pending {
+            self.prefill.as_ref().unwrap().attn_copy_event.synchronize()?;
         }
 
         // Grouped output projection.
@@ -6533,8 +6684,65 @@ impl<B: MixtureGpu> Part<B> {
                 weights_scale,
             )?;
         }
-        let picks = self.read_expert_picks(step, &shape, rows, record)?;
-        self.usage.record_routes(layer, picks.ids(), picks.weights());
+        let n_experts = c.experts.count;
+        let rec_bytes = 16 + 8 * rows as usize * shape.top_k as usize;
+        let logits_bytes = rows as usize * n_experts * 4;
+        let (prefill_prune_active, need_logits, copy_all_logits) = {
+            let prune_on = self.prune.is_some()
+                && crate::deepseek41::prune::prune_prefill_enabled()
+                && self.prefill.is_some();
+            if !prune_on {
+                (false, false, false)
+            } else {
+                let prune = self.prune.as_ref().expect("checked above");
+                let effective = prune.policy.apply(&prune.setup.prune, weights_scale);
+                let need_logits = effective.rule == ares_gpu::PruneRule::Router
+                    || prune.policy.max_loss.is_some()
+                    || (effective.rule == ares_gpu::PruneRule::Similar
+                        && effective.weights == ares_gpu::PruneWeights::Renormalise);
+                let stage_len =
+                    self.prefill.as_ref().expect("checked above").select_cells_stage.len();
+                let copy_all_logits = need_logits && logits_bytes <= stage_len;
+                if need_logits && !copy_all_logits && stage_len < n_experts * 4 {
+                    (false, false, false)
+                } else {
+                    (true, need_logits, copy_all_logits)
+                }
+            }
+        };
+        {
+            let prefill = self.prefill.as_mut().ok_or_else(|| {
+                ModelError::Invalid(
+                    "DeepSeek-V4.1 expert batch: no prefill scratch for a route record".into(),
+                )
+            })?;
+            if rec_bytes > prefill.frame.record_bytes as usize
+                || rec_bytes > prefill.record_stage.len()
+            {
+                return Err(ModelError::Invalid(format!(
+                    "a route record of {rec_bytes} bytes for {rows} rows of {} picks; the \
+                     prefill staging holds {}",
+                    shape.top_k,
+                    prefill.record_stage.len()
+                )));
+            }
+            // SAFETY: the pinned staging buffers hold the copied bytes and are
+            // not read or rewritten until `router_event` is synchronized below.
+            unsafe {
+                stream.copy_to_host(prefill.record_stage.as_mut_ptr(), record, rec_bytes)?;
+                if copy_all_logits {
+                    stream.copy_to_host(
+                        prefill.select_cells_stage.as_mut_ptr(),
+                        router_logits,
+                        logits_bytes,
+                    )?;
+                }
+            }
+        }
+        // Record completion of the router and its host copies before launching
+        // the shared expert, which does not depend on the router picks or touch
+        // `record` or `router_logits`.
+        self.router_event.record(stream)?;
         // SAFETY: the routed experts' f16 input is the same prepared form the
         // shared expert reads; the activations and matrices are live.
         unsafe {
@@ -6594,6 +6802,90 @@ impl<B: MixtureGpu> Part<B> {
                 rows,
             )?;
         }
+        self.router_event.synchronize()?;
+        let raw_picks = {
+            let prefill = self.prefill.as_ref().expect("prefill scratch checked above");
+            BatchPicks::from_record(
+                &prefill.record_stage[..rec_bytes],
+                shape.top_k,
+                rows,
+                n_experts,
+            )
+            .map_err(ModelError::Invalid)?
+        };
+        self.usage.record_routes(layer, raw_picks.ids(), raw_picks.weights());
+        let picks = if prefill_prune_active {
+            self.prepare_prune_layer(layer);
+            let logits_host: Option<Vec<f32>> = if need_logits {
+                let mut out = Vec::with_capacity(rows as usize * n_experts);
+                if copy_all_logits {
+                    let stage = &self.prefill.as_ref().expect("prefill scratch").select_cells_stage
+                        [..logits_bytes];
+                    out.extend(
+                        stage.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)),
+                    );
+                } else {
+                    let row_bytes = n_experts * 4;
+                    let stage_len =
+                        self.prefill.as_ref().expect("prefill scratch").select_cells_stage.len();
+                    let strip_rows = (stage_len / row_bytes).max(1);
+                    let mut done = 0usize;
+                    while done < rows as usize {
+                        let take = (rows as usize - done).min(strip_rows);
+                        let strip_bytes = take * row_bytes;
+                        let src = router_logits.offset((done * row_bytes) as u64);
+                        {
+                            let prefill = self.prefill.as_mut().expect("prefill scratch");
+                            // SAFETY: `select_cells_stage` holds at least `strip_bytes`,
+                            // `router_logits` is untouched by the shared expert, and we
+                            // synchronize the stream before reading the staging buffer.
+                            unsafe {
+                                stream.copy_to_host(
+                                    prefill.select_cells_stage.as_mut_ptr(),
+                                    src,
+                                    strip_bytes,
+                                )?;
+                            }
+                        }
+                        stream.synchronize()?;
+                        let stage =
+                            &self.prefill.as_ref().expect("prefill scratch").select_cells_stage
+                                [..strip_bytes];
+                        out.extend(
+                            stage.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)),
+                        );
+                        done += take;
+                    }
+                }
+                Some(out)
+            } else {
+                None
+            };
+            let prune = self.prune.as_ref().expect("checked above");
+            let at = layer * n_experts;
+            let mask = &prune.mask_bytes[at..at + n_experts];
+            let (pruned, stat_picks, touched, stood_in) =
+                crate::deepseek41::prune::prune_prefill_picks(
+                    &prune.setup.prune,
+                    &prune.policy,
+                    mask,
+                    prune.setup.near.as_deref(),
+                    layer,
+                    &raw_picks,
+                    logits_host.as_deref(),
+                    &self.router_bias_host[layer],
+                    weights_scale,
+                )
+                .map_err(ModelError::Invalid)?;
+            if let Some(prune) = &mut self.prune {
+                prune.stats.picks += stat_picks;
+                prune.stats.touched += touched;
+                prune.stats.stood_in += stood_in;
+            }
+            pruned
+        } else {
+            raw_picks
+        };
         let token = step.record.step().wrapping_add(1).max(1);
         self.moe_routed_rows(step, layer, rows, act_prep, moe_out, &picks, token)?;
         // SAFETY: the routed experts' fixed-point sums were added into the

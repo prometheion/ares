@@ -159,6 +159,119 @@ fn closeness_code(closeness: f32) -> u16 {
     (closeness.clamp(0.0, 1.0) * 65535.0).round() as u16
 }
 
+/// Runtime refinements for `--expert-prune` on DeepSeek-V4.1, read from
+/// `ARES_DS4_PRUNE_WEIGHTS` (`keep` or `renorm`), `ARES_DS4_PRUNE_BELOW`
+/// (normalized share of `route_scale` in `0..=1`),
+/// `ARES_DS4_PRUNE_MAX_LOSS` (HotRod-style `share * max(gap, 0) <= max_loss`),
+/// and `ARES_DS4_PRUNE_PREFILL_MAX_ROWS` (optional rare-tail prefill pruning:
+/// try to eliminate SSD-only experts occurring at most this many times in a
+/// prefill chunk of at least 32 rows; `0` or unset keeps strict zero-regret).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PrunePolicy {
+    pub weights_override: Option<PruneWeights>,
+    pub below_share: Option<f32>,
+    pub max_loss: Option<f32>,
+    pub prefill_max_rows: Option<u32>,
+}
+
+impl PrunePolicy {
+    /// Parses the optional `ARES_DS4_PRUNE_*` environment variables.
+    pub(crate) fn from_env() -> Result<Self, String> {
+        let weights = std::env::var("ARES_DS4_PRUNE_WEIGHTS").ok();
+        let below = std::env::var("ARES_DS4_PRUNE_BELOW").ok();
+        let max_loss = std::env::var("ARES_DS4_PRUNE_MAX_LOSS").ok();
+        let prefill_max_rows = std::env::var("ARES_DS4_PRUNE_PREFILL_MAX_ROWS").ok();
+        Self::parse_full(
+            weights.as_deref(),
+            below.as_deref(),
+            max_loss.as_deref(),
+            prefill_max_rows.as_deref(),
+        )
+    }
+
+    /// Parses explicit string values (separated out for unit tests).
+    #[cfg(test)]
+    pub(crate) fn parse(
+        weights: Option<&str>,
+        below: Option<&str>,
+        max_loss: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::parse_full(weights, below, max_loss, None)
+    }
+
+    /// Parses explicit string values including `ARES_DS4_PRUNE_PREFILL_MAX_ROWS`.
+    pub(crate) fn parse_full(
+        weights: Option<&str>,
+        below: Option<&str>,
+        max_loss: Option<&str>,
+        prefill_max_rows: Option<&str>,
+    ) -> Result<Self, String> {
+        let weights_override = match weights.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(v) => match v.to_ascii_lowercase().as_str() {
+                "keep" => Some(PruneWeights::Keep),
+                "renorm" | "renormalise" | "renormalize" => Some(PruneWeights::Renormalise),
+                "scaled" => Some(PruneWeights::Scaled),
+                _ => {
+                    return Err(format!(
+                        "ARES_DS4_PRUNE_WEIGHTS: unknown value '{v}'; use keep, renorm or scaled"
+                    ));
+                }
+            },
+        };
+        let below_share = match below.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(v) => {
+                let value: f32 = v
+                    .parse()
+                    .map_err(|_| format!("ARES_DS4_PRUNE_BELOW: '{v}' is not a number"))?;
+                if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                    return Err(format!("ARES_DS4_PRUNE_BELOW: {value} is not between 0 and 1"));
+                }
+                Some(value)
+            }
+        };
+        let max_loss = match max_loss.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(v) => {
+                let value: f32 = v
+                    .parse()
+                    .map_err(|_| format!("ARES_DS4_PRUNE_MAX_LOSS: '{v}' is not a number"))?;
+                if !value.is_finite() || value < 0.0 {
+                    return Err(format!(
+                        "ARES_DS4_PRUNE_MAX_LOSS: {value} is not a non-negative number"
+                    ));
+                }
+                Some(value)
+            }
+        };
+        let prefill_max_rows = match prefill_max_rows.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(v) => {
+                let value: u32 = v.parse().map_err(|_| {
+                    format!("ARES_DS4_PRUNE_PREFILL_MAX_ROWS: '{v}' is not a non-negative integer")
+                })?;
+                (value > 0).then_some(value)
+            }
+        };
+        Ok(Self { weights_override, below_share, max_loss, prefill_max_rows })
+    }
+
+    /// Returns `base` with this policy's weight mode and share threshold applied.
+    pub(crate) fn apply(&self, base: &Prune, route_scale: f32) -> Prune {
+        let mut out = *base;
+        if let Some(weights) = self.weights_override {
+            out.weights = weights;
+        }
+        if let Some(share) = self.below_share {
+            let scale =
+                if route_scale.is_finite() && route_scale > 0.0 { route_scale } else { 1.0 };
+            out.below_weight = share * scale;
+        }
+        out
+    }
+}
+
 /// Applies the pruning rules of `ares_cuda::Prune` to one routed row with
 /// the DeepSeek-V4.1 router's scores, weights and bias.
 ///
@@ -167,6 +280,7 @@ fn closeness_code(closeness: f32) -> u16 {
 /// `mask` has one byte per expert (1 in a tier). The computation mirrors
 /// `kernels/expert_router.cuh` (`ares_expert_pick_row_pruned`), with the
 /// router's normalized scores in place of softmax probabilities.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prune_row(
     prune: &Prune,
@@ -179,8 +293,48 @@ pub(crate) fn prune_row(
     biased: &[f32],
     route_scale: f32,
 ) -> Result<PrunedRow, String> {
+    prune_row_with_masks(
+        prune,
+        mask,
+        mask,
+        near,
+        layer,
+        ids,
+        weights,
+        scores,
+        biased,
+        route_scale,
+        None,
+    )
+}
+
+/// Applies [`prune_row`] with separate `keep_mask` (experts that must not be
+/// dropped or replaced, e.g. resident experts plus SSD experts already kept by
+/// another row of the same verify chunk) and `candidate_mask` (resident
+/// experts eligible to stand in), plus an optional HotRod-style `max_loss`
+/// ceiling (`share * max(gap, 0) <= max_loss`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prune_row_with_masks(
+    prune: &Prune,
+    keep_mask: &[u8],
+    candidate_mask: &[u8],
+    near: Option<&ExpertNeighbours>,
+    layer: usize,
+    ids: &[u32],
+    weights: &[f32],
+    scores: &[f32],
+    biased: &[f32],
+    route_scale: f32,
+    max_loss: Option<f32>,
+) -> Result<PrunedRow, String> {
     let k = ids.len();
-    let n = mask.len();
+    let n = keep_mask.len();
+    if candidate_mask.len() != n {
+        return Err(format!(
+            "keep mask has {n} experts and candidate mask has {}",
+            candidate_mask.len()
+        ));
+    }
     if k == 0 || weights.len() != k {
         return Err(format!("a row has {} picks and {} weights", k, weights.len()));
     }
@@ -208,7 +362,7 @@ pub(crate) fn prune_row(
     let mut touched: Vec<bool> = (0..k)
         .map(|j| {
             let id = ids[j] as usize;
-            mask[id] == 0 && j >= prune.from_rank as usize && weights[j] < prune.below_weight
+            keep_mask[id] == 0 && j >= prune.from_rank as usize && weights[j] < prune.below_weight
         })
         .collect();
     let picks = k as u64;
@@ -220,25 +374,51 @@ pub(crate) fn prune_row(
             stood_in: 0,
         });
     }
+    let share_of = |w: f32| -> f32 {
+        if route_scale.is_finite() && route_scale > 0.0 { w / route_scale } else { w }
+    };
 
     let mut stand: Vec<Option<(u32, f32)>> = vec![None; k];
     match prune.rule {
-        PruneRule::Skip => {}
+        PruneRule::Skip => {
+            if let Some(limit) = max_loss {
+                for j in 0..k {
+                    if touched[j] && share_of(weights[j]) > limit {
+                        touched[j] = false;
+                    }
+                }
+            }
+        }
         PruneRule::Router => {
             let mut candidates: Vec<u32> = (0..n as u32)
-                .filter(|&expert| mask[expert as usize] != 0 && !ids.contains(&expert))
+                .filter(|&expert| candidate_mask[expert as usize] != 0 && !ids.contains(&expert))
                 .collect();
             candidates.sort_by(|&a, &b| {
                 biased[b as usize].total_cmp(&biased[a as usize]).then(a.cmp(&b))
             });
             let mut rank = 0usize;
             for j in 0..k {
-                if touched[j] {
-                    if let Some(&expert) = candidates.get(rank) {
-                        stand[j] = Some((expert, 1.0));
-                    }
-                    rank += 1;
+                if !touched[j] {
+                    continue;
                 }
+                let Some(&expert) = candidates.get(rank) else {
+                    // No present unpicked stand-in exists; keep the exact pick
+                    // instead of silently dropping it.
+                    touched[j] = false;
+                    continue;
+                };
+                if let Some(limit) = max_loss {
+                    let gap = (biased[ids[j] as usize] - biased[expert as usize]).max(0.0);
+                    let loss = share_of(weights[j]) * gap;
+                    if loss > limit {
+                        // Keep both the exact pick and the candidate free for a
+                        // weaker eligible pick later in the row.
+                        touched[j] = false;
+                        continue;
+                    }
+                }
+                stand[j] = Some((expert, 1.0));
+                rank += 1;
             }
         }
         PruneRule::Similar => {
@@ -260,8 +440,14 @@ pub(crate) fn prune_row(
                     if closeness_code(entry.closeness) < closeness_code(prune.min_closeness) {
                         break;
                     }
+                    if let Some(limit) = max_loss {
+                        let loss = share_of(weights[j]) * (1.0 - entry.closeness).max(0.0);
+                        if loss > limit {
+                            break;
+                        }
+                    }
                     let expert = u32::from(entry.expert);
-                    if expert as usize >= n || mask[expert as usize] == 0 {
+                    if expert as usize >= n || candidate_mask[expert as usize] == 0 {
                         continue;
                     }
                     let taken = (0..k).any(|other| {
@@ -279,6 +465,18 @@ pub(crate) fn prune_row(
                 }
             }
         }
+    }
+
+    let touched_count = touched.iter().filter(|&&t| t).count() as u64;
+    if touched_count == 0 {
+        // Every eligible pick was kept (no stand-in existed or every loss
+        // exceeded `max_loss`): return the row bit-for-bit unchanged.
+        return Ok(PrunedRow {
+            computed: ids.iter().copied().zip(weights.iter().copied()).map(Some).collect(),
+            picks,
+            touched: 0,
+            stood_in: 0,
+        });
     }
 
     let mut computed: Vec<Option<(u32, f32)>> = vec![None; k];
@@ -309,9 +507,281 @@ pub(crate) fn prune_row(
             }
         }
     }
-    let touched_count = touched.iter().filter(|&&t| t).count() as u64;
     let stood_in = (0..k).filter(|&j| touched[j] && stand[j].is_some()).count() as u64;
     Ok(PrunedRow { computed, picks, touched: touched_count, stood_in })
+}
+
+/// Compacts a [`PrunedRow`] into parallel `(ids, weights)` lists, summing any
+/// duplicate computed expert while keeping first-seen order.
+pub(crate) fn compact_pruned_row(row: &PrunedRow) -> (Vec<u32>, Vec<f32>) {
+    let mut out_ids: Vec<u32> = Vec::with_capacity(row.computed.len());
+    let mut out_weights: Vec<f32> = Vec::with_capacity(row.computed.len());
+    for (expert, weight) in row.computed.iter().copied().flatten() {
+        if let Some(index) = out_ids.iter().position(|&e| e == expert) {
+            out_weights[index] += weight;
+        } else {
+            out_ids.push(expert);
+            out_weights.push(weight);
+        }
+    }
+    (out_ids, out_weights)
+}
+
+/// One verify row's raw router selection: `(ids, weights, scores, biased_scores)`.
+pub(crate) type RawVerifyRow = (Vec<u32>, Vec<f32>, Vec<f32>, Vec<f32>);
+
+/// Prunes a verify window's rows together with zero-regret preservation: any
+/// SSD-only expert kept untouched by at least one row in the window (for
+/// example because it ranked above `from_rank` or exceeded the loss/share
+/// limit) is marked kept for every row in the window, avoiding wasted accuracy
+/// on experts the chunk must already fetch from the SSD.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prune_verify_rows(
+    prune: &Prune,
+    policy: &PrunePolicy,
+    mask: &[u8],
+    near: Option<&ExpertNeighbours>,
+    layer: usize,
+    raw_rows: &[RawVerifyRow],
+    route_scale: f32,
+) -> Result<(Vec<PrunedRow>, u64, u64, u64), String> {
+    let effective = policy.apply(prune, route_scale);
+    let mut keep_mask = mask.to_vec();
+    let mut pass1 = Vec::with_capacity(raw_rows.len());
+    let mut any_forced = false;
+    for (ids, weights, scores, biased) in raw_rows {
+        let row = prune_row_with_masks(
+            &effective,
+            mask,
+            mask,
+            near,
+            layer,
+            ids,
+            weights,
+            scores,
+            biased,
+            route_scale,
+            policy.max_loss,
+        )?;
+        for (j, slot) in row.computed.iter().enumerate() {
+            if let Some((expert, _)) = *slot
+                && expert == ids[j]
+                && mask[expert as usize] == 0
+                && keep_mask[expert as usize] == 0
+            {
+                keep_mask[expert as usize] = 1;
+                any_forced = true;
+            }
+        }
+        pass1.push(row);
+    }
+    let rows = if any_forced {
+        let mut pass2 = Vec::with_capacity(raw_rows.len());
+        for (ids, weights, scores, biased) in raw_rows {
+            pass2.push(prune_row_with_masks(
+                &effective,
+                &keep_mask,
+                mask,
+                near,
+                layer,
+                ids,
+                weights,
+                scores,
+                biased,
+                route_scale,
+                policy.max_loss,
+            )?);
+        }
+        pass2
+    } else {
+        pass1
+    };
+    let mut picks = 0u64;
+    let mut touched = 0u64;
+    let mut stood_in = 0u64;
+    for row in &rows {
+        picks += row.picks;
+        touched += row.touched;
+        stood_in += row.stood_in;
+    }
+    Ok((rows, picks, touched, stood_in))
+}
+
+/// Whether batched prefill applies expert pruning when `--expert-prune` is set.
+/// Enabled by default; set `ARES_DS4_PRUNE_PREFILL=0` to keep prefill exact.
+pub(crate) fn prune_prefill_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("ARES_DS4_PRUNE_PREFILL").as_deref() != Ok("0"))
+}
+
+/// Applies zero-regret expert pruning to a batched prefill chunk's [`BatchPicks`]
+/// using the optional layer `router_logits` (`rows * n_experts`), `router_bias`
+/// (`n_experts`), residency `mask`, and optional `near` table.
+///
+/// `router_logits` may be `None` when the effective rule is [`PruneRule::Skip`]
+/// (including with [`PruneWeights::Renormalise`], since the router's weights
+/// are already proportional to `sqrt(softplus(logit))`) or [`PruneRule::Similar`]
+/// without `max_loss` or [`PruneWeights::Renormalise`].
+///
+/// Dropped picks are encoded as [`SKIPPED_EXPERT`] with weight `0.0`, which
+/// `expertrows_plan.cuh` ignores and `BatchPicks::distinct` excludes from SSD
+/// reads.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prune_prefill_picks(
+    prune: &Prune,
+    policy: &PrunePolicy,
+    mask: &[u8],
+    near: Option<&ExpertNeighbours>,
+    layer: usize,
+    picks: &crate::deepseek41::runtime::experts::BatchPicks,
+    router_logits: Option<&[f32]>,
+    router_bias: &[f32],
+    route_scale: f32,
+) -> Result<(crate::deepseek41::runtime::experts::BatchPicks, u64, u64, u64), String> {
+    let rows = picks.rows() as usize;
+    let top_k = picks.top_k() as usize;
+    let n_experts = mask.len();
+    let effective = policy.apply(prune, route_scale);
+    if router_logits.is_none()
+        && (effective.rule == PruneRule::Router
+            || policy.max_loss.is_some()
+            || (effective.rule == PruneRule::Similar
+                && effective.weights == PruneWeights::Renormalise))
+    {
+        return Err(
+            "prefill prune: router logits are required for this pruning rule and policy".into()
+        );
+    }
+    if let Some(logits) = router_logits
+        && logits.len() != rows * n_experts
+    {
+        return Err(format!(
+            "prefill prune: {} router logits for {rows} rows of {n_experts} experts",
+            logits.len()
+        ));
+    }
+    let mut raw_rows = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let ids = picks.ids()[r * top_k..(r + 1) * top_k].to_vec();
+        let weights = picks.weights()[r * top_k..(r + 1) * top_k].to_vec();
+        let (scores, biased) = match router_logits {
+            Some(logits) => {
+                router_scores(&logits[r * n_experts..(r + 1) * n_experts], router_bias)?
+            }
+            None => {
+                let mut scores = vec![0.0f32; n_experts];
+                for (&id, &w) in ids.iter().zip(&weights) {
+                    if (id as usize) < n_experts {
+                        scores[id as usize] = w;
+                    }
+                }
+                let biased = scores.clone();
+                (scores, biased)
+            }
+        };
+        raw_rows.push((ids, weights, scores, biased));
+    }
+    let (mut pruned_rows, mut stat_picks, mut touched, mut stood_in) =
+        prune_verify_rows(prune, policy, mask, near, layer, &raw_rows, route_scale)?;
+    if let Some(max_forced) = policy.prefill_max_rows
+        && max_forced >= 1
+        && rows >= 32
+    {
+        let mut ssd_rows: Vec<Vec<usize>> = vec![Vec::new(); n_experts];
+        let mut keep_mask = mask.to_vec();
+        for (r, row) in pruned_rows.iter().enumerate() {
+            for (expert, _) in row.computed.iter().copied().flatten() {
+                let e = expert as usize;
+                if e < n_experts && mask[e] == 0 {
+                    ssd_rows[e].push(r);
+                    keep_mask[e] = 1;
+                }
+            }
+        }
+        let max_forced = max_forced as usize;
+        let mut rare: Vec<(usize, usize)> = ssd_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(e, list)| {
+                let count = list.len();
+                (mask[e] == 0 && (1..=max_forced).contains(&count)).then_some((count, e))
+            })
+            .collect();
+        rare.sort_unstable();
+        if !rare.is_empty() {
+            let mut effective_rare = effective;
+            effective_rare.from_rank = 0;
+            let mut any_committed = false;
+            for (_, target) in rare {
+                keep_mask[target] = 0;
+                let mut replacements: Vec<(usize, PrunedRow)> =
+                    Vec::with_capacity(ssd_rows[target].len());
+                let mut all_ok = true;
+                for &r in &ssd_rows[target] {
+                    let (ids, weights, scores, biased) = &raw_rows[r];
+                    let new_row = prune_row_with_masks(
+                        &effective_rare,
+                        &keep_mask,
+                        mask,
+                        near,
+                        layer,
+                        ids,
+                        weights,
+                        scores,
+                        biased,
+                        route_scale,
+                        policy.max_loss,
+                    )?;
+                    let ok = new_row
+                        .computed
+                        .iter()
+                        .copied()
+                        .flatten()
+                        .all(|(expert, _)| keep_mask[expert as usize] != 0);
+                    if !ok {
+                        all_ok = false;
+                        break;
+                    }
+                    replacements.push((r, new_row));
+                }
+                if all_ok {
+                    for (r, new_row) in replacements {
+                        pruned_rows[r] = new_row;
+                    }
+                    any_committed = true;
+                } else {
+                    keep_mask[target] = 1;
+                }
+            }
+            if any_committed {
+                stat_picks = 0;
+                touched = 0;
+                stood_in = 0;
+                for row in &pruned_rows {
+                    stat_picks += row.picks;
+                    touched += row.touched;
+                    stood_in += row.stood_in;
+                }
+            }
+        }
+    }
+    let mut out_ids = vec![crate::deepseek41::runtime::experts::SKIPPED_EXPERT; rows * top_k];
+    let mut out_weights = vec![0.0f32; rows * top_k];
+    for (r, row) in pruned_rows.iter().enumerate() {
+        let (ids, weights) = compact_pruned_row(row);
+        for (j, (&id, &w)) in ids.iter().zip(&weights).enumerate().take(top_k) {
+            out_ids[r * top_k + j] = id;
+            out_weights[r * top_k + j] = w;
+        }
+    }
+    let pruned = crate::deepseek41::runtime::experts::BatchPicks::from_pruned(
+        picks.rows(),
+        picks.top_k(),
+        n_experts,
+        out_ids,
+        out_weights,
+    )?;
+    Ok((pruned, stat_picks, touched, stood_in))
 }
 
 #[cfg(test)]
@@ -1022,6 +1492,67 @@ pub fn compute_near(
     Ok(table)
 }
 
+/// Builds a table of similar experts from the cosine similarity of each
+/// layer's router weight rows alone (no calibration file needed; processes one
+/// layer at a time with minimal RAM). Writes the table atomically under `out`
+/// with `key`.
+pub fn compute_near_from_router(
+    config: &Config,
+    weights: &Weights<'_>,
+    key: ProfileKey,
+    out: &Path,
+    count: usize,
+    threads: usize,
+) -> Result<ExpertNeighbours, String> {
+    let n_experts = config.experts.count;
+    let n = config.n_embd;
+    if count == 0 || count >= n_experts {
+        return Err(format!("near count {count} is outside 1..{n_experts}"));
+    }
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let mut table = ExpertNeighbours::new(key, count);
+    let threads = threads.max(1);
+    for (layer, lw) in weights.layers.iter().enumerate().take(config.n_layer) {
+        let mut router_rows = vec![vec![0.0f32; n]; n_experts];
+        let mut norms = vec![0.0f64; n_experts];
+        for (expert, row) in router_rows.iter_mut().enumerate() {
+            lw.router.decode_row(expert, row);
+            norms[expert] = dot(row, row).sqrt();
+        }
+        let lists = parallel(n_experts, threads, |x| {
+            let nx = norms[x];
+            let mut scored: Vec<(usize, f64)> = Vec::with_capacity(n_experts - 1);
+            for y in 0..n_experts {
+                if y == x {
+                    continue;
+                }
+                let ny = norms[y];
+                let c = if nx > 0.0 && ny > 0.0 {
+                    dot(&router_rows[x], &router_rows[y]) / (nx * ny)
+                } else {
+                    0.0
+                };
+                scored.push((y, c));
+            }
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            scored.truncate(count);
+            Ok(scored
+                .into_iter()
+                .map(|(y, c)| Near {
+                    expert: y as u16,
+                    closeness: c.clamp(0.0, 1.0) as f32,
+                    scale: 1.0,
+                })
+                .collect::<Vec<_>>())
+        })?;
+        for (expert, list) in lists.into_iter().enumerate() {
+            table.of_mut(layer, expert).copy_from_slice(&list);
+        }
+    }
+    table.write(out).map_err(|e| format!("writing near table: {e}"))?;
+    Ok(table)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1306,6 +1837,140 @@ mod tests {
     }
 
     #[test]
+    fn router_rule_keeps_pick_when_no_stand_in_exists() {
+        let prune = Prune::new(PruneRule::Router, 0);
+        let mask = [1u8, 1, 0, 0];
+        let ids = [0u32, 1, 2];
+        let weights = [0.5f32, 0.3, 0.2];
+        let scores = [3.0f32, 2.0, 1.0, 0.5];
+        let biased = scores;
+        let row = prune_row(&prune, &mask, None, 0, &ids, &weights, &scores, &biased, 1.0).unwrap();
+        assert_eq!(row.computed, vec![Some((0, 0.5)), Some((1, 0.3)), Some((2, 0.2))]);
+        assert_eq!((row.touched, row.stood_in), (0, 0));
+    }
+
+    #[test]
+    fn prune_policy_parses_gates_and_applies_max_loss() {
+        let policy = PrunePolicy::parse(Some("renorm"), Some("0.25"), Some("0.10")).unwrap();
+        assert_eq!(policy.weights_override, Some(PruneWeights::Renormalise));
+        assert_eq!(policy.below_share, Some(0.25));
+        assert_eq!(policy.max_loss, Some(0.10));
+        assert!(PrunePolicy::parse(Some("bogus"), None, None).is_err());
+        assert!(PrunePolicy::parse(None, Some("1.5"), None).is_err());
+        assert!(PrunePolicy::parse(None, None, Some("-0.1")).is_err());
+
+        // Pick 2 (rank 1) has share 0.2 / 1.0 = 0.2 and gap 0.8 - 0.1 = 0.7 ->
+        // loss 0.14 > 0.10, so it stays exact and candidate 1 remains free for
+        // pick 3 (share 0.1, gap 0.2 -> loss 0.02 <= 0.10).
+        let base = Prune::new(PruneRule::Router, 1);
+        let effective = policy.apply(&base, 2.0);
+        let mask = [1u8, 1, 0, 0];
+        let ids = [0u32, 2, 3];
+        let weights = [1.4f32, 0.4, 0.2];
+        let scores = [1.4f32, 0.1, 0.8, 0.3];
+        let biased = scores;
+        let row = prune_row_with_masks(
+            &effective,
+            &mask,
+            &mask,
+            None,
+            0,
+            &ids,
+            &weights,
+            &scores,
+            &biased,
+            2.0,
+            policy.max_loss,
+        )
+        .unwrap();
+        let kept_ids: Vec<_> = row.computed.iter().map(|p| p.unwrap().0).collect();
+        assert_eq!(kept_ids, vec![0, 2, 1]);
+        assert_eq!((row.touched, row.stood_in), (1, 1));
+    }
+
+    #[test]
+    fn verify_rows_keep_ssd_experts_forced_by_another_row_in_the_window() {
+        let prune = Prune::new(PruneRule::Skip, 1);
+        let policy = PrunePolicy::default();
+        let mask = [1u8, 1, 0, 0];
+        let scores = [3.0f32, 2.0, 1.5, 0.5];
+        let raw_rows = vec![
+            // Row 0 keeps SSD expert 2 at rank 0 (forced into the chunk fetch).
+            (vec![2, 3], vec![0.8, 0.2], scores.to_vec(), scores.to_vec()),
+            // Row 1 picks SSD expert 2 at rank 1 (would normally skip, but must
+            // stay exact because row 0 already fetches expert 2).
+            (vec![0, 2], vec![0.7, 0.3], scores.to_vec(), scores.to_vec()),
+        ];
+        let (rows, picks, touched, stood_in) =
+            prune_verify_rows(&prune, &policy, &mask, None, 0, &raw_rows, 1.0).unwrap();
+        assert_eq!(rows[0].computed, vec![Some((2, 0.8)), None]);
+        assert_eq!(rows[1].computed, vec![Some((0, 0.7)), Some((2, 0.3))]);
+        assert_eq!((picks, touched, stood_in), (4, 1, 0));
+    }
+
+    #[test]
+    fn skip_with_renorm_rescales_kept_picks() {
+        let base = Prune::new(PruneRule::Skip, 1);
+        let policy = PrunePolicy::parse(Some("renorm"), None, None).unwrap();
+        let effective = policy.apply(&base, 2.0);
+        let mask = [1u8, 0, 0, 0];
+        let row = prune_row_with_masks(
+            &effective,
+            &mask,
+            &mask,
+            None,
+            0,
+            &[0, 1],
+            &[1.2, 0.8],
+            &[3.0, 2.0, 0.0, 0.0],
+            &[3.0, 2.0, 0.0, 0.0],
+            2.0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(row.computed, vec![Some((0, 2.0)), None]);
+    }
+
+    #[test]
+    fn verify_prune_env_default_is_inert() {
+        let p = PrunePolicy::parse(None, None, None).unwrap();
+        assert_eq!(p, PrunePolicy::default());
+    }
+
+    #[test]
+    fn compact_pruned_row_skips_none_and_sums_duplicates() {
+        let row = PrunedRow {
+            computed: vec![Some((3, 0.4)), None, Some((1, 0.5)), Some((3, 0.1))],
+            picks: 4,
+            touched: 1,
+            stood_in: 0,
+        };
+        assert_eq!(compact_pruned_row(&row), (vec![3, 1], vec![0.5, 0.5]));
+    }
+
+    #[test]
+    fn prune_verify_rows_does_not_steal_forced_expert_as_standin() {
+        // Row 0 keeps SSD expert 2 at rank 0 (forced fetch). Row 1 has SSD
+        // expert 3 at rank 1 under Router rule with only resident expert 1 as
+        // a stand-in candidate: expert 2 must NOT become a stand-in candidate
+        // for Row 1 (candidate_mask stays the original VRAM/RAM mask).
+        let base = Prune::new(PruneRule::Router, 1);
+        let policy = PrunePolicy::default();
+        let mask = [1u8, 1, 0, 0];
+        let scores = [2.0f32, 0.5, 1.5, 0.2];
+        let biased = [2.0f32, 0.5, 1.5, 0.2];
+        let raw_rows = vec![
+            (vec![2, 0], vec![0.6, 0.4], scores.to_vec(), biased.to_vec()),
+            (vec![0, 3], vec![0.8, 0.2], scores.to_vec(), biased.to_vec()),
+        ];
+        let (rows, _, touched, stood_in) =
+            prune_verify_rows(&base, &policy, &mask, None, 0, &raw_rows, 1.0).unwrap();
+        assert_eq!(rows[0].computed.iter().map(|p| p.unwrap().0).collect::<Vec<_>>(), vec![2, 0]);
+        assert_eq!(rows[1].computed.iter().map(|p| p.unwrap().0).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!((touched, stood_in), (1, 1));
+    }
+
+    #[test]
     fn compute_near_writes_a_resumable_table_for_a_tiny_model() {
         let gguf = crate::deepseek41::runtime::test_support::small_gguf(4, false);
         let config = Config::from_gguf(&gguf).unwrap();
@@ -1353,5 +2018,290 @@ mod tests {
         let again = compute_near(&config, &weights, &cal, key, &dir, &options, |_| {}).unwrap();
         assert_eq!(again, table);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefill_pruning_drops_unforced_ssd_experts_and_preserves_forced_ones() {
+        use crate::deepseek41::runtime::experts::{BatchPicks, SKIPPED_EXPERT};
+
+        let mask = vec![1u8, 1, 1, 0, 0];
+        let bias = vec![0.0f32; 5];
+        // Row 0 picks [3 (SSD, rank 0 -> forced), 4 (SSD, rank 1 -> unforced)]
+        // Row 1 picks [0 (RAM, rank 0), 3 (SSD, rank 1 -> preserved by row 0)]
+        // Row 2 picks [1 (RAM, rank 0), 4 (SSD, rank 1 -> dropped)]
+        let picks =
+            BatchPicks::new(3, 2, 5, vec![3, 4, 0, 3, 1, 4], vec![0.7, 0.3, 0.6, 0.4, 0.8, 0.2])
+                .unwrap();
+        let logits = vec![
+            0.1, 0.2, 0.3, 4.0, 1.0, // row 0
+            3.0, 0.1, 0.2, 1.5, 0.0, // row 1
+            0.2, 3.5, 0.5, 0.1, 1.0, // row 2
+        ];
+        let prune = Prune::new(PruneRule::Skip, 1);
+        let policy = PrunePolicy::default();
+        let (out, stat_picks, touched, stood_in) =
+            prune_prefill_picks(&prune, &policy, &mask, None, 0, &picks, Some(&logits), &bias, 1.0)
+                .unwrap();
+        assert_eq!(stat_picks, 6);
+        assert_eq!(touched, 2);
+        assert_eq!(stood_in, 0);
+        assert!(!out.distinct().contains(&4));
+        assert!(out.distinct().contains(&3));
+        assert_eq!(&out.ids()[0..2], &[3, SKIPPED_EXPERT]);
+        assert_eq!(&out.ids()[2..4], &[0, 3]);
+        assert_eq!(&out.ids()[4..6], &[1, SKIPPED_EXPERT]);
+    }
+
+    #[test]
+    fn prefill_pruning_supports_none_logits_for_skip_and_similar_and_requires_them_otherwise() {
+        use crate::deepseek41::runtime::experts::{BatchPicks, SKIPPED_EXPERT};
+
+        let mask = vec![1u8, 1, 1, 0, 0];
+        let bias = vec![0.0f32; 5];
+        let picks =
+            BatchPicks::new(3, 2, 5, vec![3, 4, 0, 3, 1, 4], vec![0.7, 0.3, 0.6, 0.4, 0.8, 0.2])
+                .unwrap();
+        let logits = vec![
+            0.1, 0.2, 0.3, 4.0, 1.0, // row 0
+            3.0, 0.1, 0.2, 1.5, 0.0, // row 1
+            0.2, 3.5, 0.5, 0.1, 1.0, // row 2
+        ];
+
+        // Skip without logits matches the result with logits.
+        let skip = Prune::new(PruneRule::Skip, 1);
+        let policy = PrunePolicy::default();
+        let (out, stat_picks, touched, stood_in) =
+            prune_prefill_picks(&skip, &policy, &mask, None, 0, &picks, None, &bias, 1.0).unwrap();
+        assert_eq!((stat_picks, touched, stood_in), (6, 2, 0));
+        assert_eq!(&out.ids()[0..2], &[3, SKIPPED_EXPERT]);
+        assert_eq!(&out.ids()[2..4], &[0, 3]);
+        assert_eq!(&out.ids()[4..6], &[1, SKIPPED_EXPERT]);
+
+        // Skip with Renormalise without logits preserves the exact weight ratio.
+        let renorm = PrunePolicy::parse(Some("renorm"), None, None).unwrap();
+        let (out_renorm, _, _, _) =
+            prune_prefill_picks(&skip, &renorm, &mask, None, 0, &picks, None, &bias, 2.0).unwrap();
+        assert!((out_renorm.weights()[0] - 2.0).abs() < 1e-6);
+        assert_eq!(out_renorm.weights()[1], 0.0);
+        assert!((out_renorm.weights()[2] - 0.6).abs() < 1e-6);
+        assert!((out_renorm.weights()[3] - 0.4).abs() < 1e-6);
+        assert!((out_renorm.weights()[4] - 2.0).abs() < 1e-6);
+
+        // Similar without max_loss or Renormalise works with None logits.
+        let mut table = ExpertNeighbours::new(ProfileKey::new(b"test", 1, 5), 1);
+        table.of_mut(0, 4)[0] = Near { expert: 2, closeness: 0.9, scale: 1.0 };
+        let similar = Prune::new(PruneRule::Similar, 1);
+        let (out_sim, _, touched_sim, stood_sim) = prune_prefill_picks(
+            &similar,
+            &policy,
+            &mask,
+            Some(&table),
+            0,
+            &picks,
+            None,
+            &bias,
+            1.0,
+        )
+        .unwrap();
+        assert_eq!((touched_sim, stood_sim), (2, 2));
+        assert_eq!(&out_sim.ids()[0..2], &[3, 2]);
+        assert_eq!(&out_sim.ids()[4..6], &[1, 2]);
+
+        // Similar with Renormalise, Router, and max_loss require logits.
+        assert!(
+            prune_prefill_picks(
+                &similar,
+                &renorm,
+                &mask,
+                Some(&table),
+                0,
+                &picks,
+                None,
+                &bias,
+                1.0
+            )
+            .is_err()
+        );
+        let router = Prune::new(PruneRule::Router, 1);
+        assert!(
+            prune_prefill_picks(&router, &policy, &mask, None, 0, &picks, None, &bias, 1.0)
+                .is_err()
+        );
+        let max_loss = PrunePolicy::parse(None, None, Some("0.5")).unwrap();
+        assert!(
+            prune_prefill_picks(&skip, &max_loss, &mask, None, 0, &picks, None, &bias, 1.0)
+                .is_err()
+        );
+
+        // Router with Some(logits) succeeds and picks present unpicked expert 2.
+        let (out_router, _, touched_r, stood_r) = prune_prefill_picks(
+            &router,
+            &policy,
+            &mask,
+            None,
+            0,
+            &picks,
+            Some(&logits),
+            &bias,
+            1.0,
+        )
+        .unwrap();
+        assert_eq!((touched_r, stood_r), (2, 2));
+        assert_eq!(&out_router.ids()[0..2], &[3, 2]);
+        assert_eq!(&out_router.ids()[4..6], &[1, 2]);
+    }
+
+    #[test]
+    fn prune_policy_parses_prefill_max_rows() {
+        assert_eq!(PrunePolicy::parse_full(None, None, None, None).unwrap().prefill_max_rows, None);
+        assert_eq!(
+            PrunePolicy::parse_full(None, None, None, Some("")).unwrap().prefill_max_rows,
+            None
+        );
+        assert_eq!(
+            PrunePolicy::parse_full(None, None, None, Some("0")).unwrap().prefill_max_rows,
+            None
+        );
+        assert_eq!(
+            PrunePolicy::parse_full(None, None, None, Some(" 2 ")).unwrap().prefill_max_rows,
+            Some(2)
+        );
+        assert!(PrunePolicy::parse_full(None, None, None, Some("-1")).is_err());
+        assert!(PrunePolicy::parse_full(None, None, None, Some("abc")).is_err());
+    }
+
+    #[test]
+    fn prefill_rare_tail_prunes_low_frequency_ssd_experts_all_or_nothing() {
+        use crate::deepseek41::runtime::experts::BatchPicks;
+
+        let rows = 32usize;
+        let top_k = 2usize;
+        let n_experts = 6usize;
+        let mask = vec![1u8, 1, 1, 0, 0, 0];
+        let bias = vec![0.0f32; n_experts];
+
+        let mut ids = Vec::with_capacity(rows * top_k);
+        let mut weights = Vec::with_capacity(rows * top_k);
+        let mut logits = Vec::with_capacity(rows * n_experts);
+
+        let push_row = |ids: &mut Vec<u32>,
+                        weights: &mut Vec<f32>,
+                        logits: &mut Vec<f32>,
+                        row_ids: [u32; 2],
+                        row_w: [f32; 2],
+                        row_logits: [f32; 6]| {
+            ids.extend_from_slice(&row_ids);
+            weights.extend_from_slice(&row_w);
+            logits.extend_from_slice(&row_logits);
+        };
+
+        // Row 0: rare SSD expert 3 (count=1) at rank 0, small loss -> substituted by 1.
+        push_row(
+            &mut ids,
+            &mut weights,
+            &mut logits,
+            [3, 0],
+            [0.2, 0.8],
+            [2.0, 0.8, 0.7, 1.0, -2.0, -2.0],
+        );
+        // Rows 1..=3: SSD expert 4 (count=3 > max_forced=2) at rank 0 -> preserved exact.
+        for _ in 0..3 {
+            push_row(
+                &mut ids,
+                &mut weights,
+                &mut logits,
+                [4, 0],
+                [0.2, 0.8],
+                [2.0, 0.8, 0.7, -2.0, 1.0, -2.0],
+            );
+        }
+        // Row 4: rare SSD expert 5 (count=2) at rank 0, small loss (would pass alone).
+        push_row(
+            &mut ids,
+            &mut weights,
+            &mut logits,
+            [5, 0],
+            [0.2, 0.8],
+            [2.0, 0.8, 0.7, -2.0, -2.0, 1.0],
+        );
+        // Row 5: rare SSD expert 5 (count=2) at rank 0, large loss > max_loss -> refuses,
+        // so expert 5 must stay exact on both row 4 and row 5 (all-or-nothing).
+        push_row(
+            &mut ids,
+            &mut weights,
+            &mut logits,
+            [5, 0],
+            [0.8, 0.2],
+            [0.0, 0.0, 0.0, -2.0, -2.0, 20.0],
+        );
+        // Remaining 26 rows: resident picks [0, 1].
+        for _ in 6..rows {
+            push_row(
+                &mut ids,
+                &mut weights,
+                &mut logits,
+                [0, 1],
+                [0.6, 0.4],
+                [2.0, 1.0, 0.0, -2.0, -2.0, -2.0],
+            );
+        }
+
+        let picks = BatchPicks::new(rows as u32, top_k as u32, n_experts, ids, weights).unwrap();
+        let prune = Prune::new(PruneRule::Router, 1);
+        let policy = PrunePolicy::parse_full(None, None, Some("0.10"), Some("2")).unwrap();
+
+        let (out, stat_picks, touched, stood_in) =
+            prune_prefill_picks(&prune, &policy, &mask, None, 0, &picks, Some(&logits), &bias, 1.0)
+                .unwrap();
+
+        assert_eq!(stat_picks, (rows * top_k) as u64);
+        assert_eq!((touched, stood_in), (1, 1));
+        assert!(!out.distinct().contains(&3));
+        assert!(out.distinct().contains(&4));
+        assert!(out.distinct().contains(&5));
+        assert_eq!(&out.ids()[0..2], &[1, 0]);
+        for r in 1..=3 {
+            assert_eq!(&out.ids()[r * 2..(r + 1) * 2], &[4, 0]);
+        }
+        assert_eq!(&out.ids()[8..10], &[5, 0]);
+        assert_eq!(&out.ids()[10..12], &[5, 0]);
+    }
+
+    #[test]
+    fn build_near_table_from_router_when_env_set() {
+        let (Ok(model_path), Ok(out_dir)) =
+            (std::env::var("ARES_BUILD_NEAR_MODEL"), std::env::var("ARES_BUILD_NEAR_OUT"))
+        else {
+            return;
+        };
+        let gguf =
+            ares_gguf::Gguf::open(std::path::Path::new(&model_path)).expect("open DeepSeek GGUF");
+        let config = Config::from_gguf(&gguf).expect("parse DeepSeek config");
+        let weights = Weights::load(&gguf, &config).expect("load weights");
+        let layout =
+            crate::deepseek41::runtime::plan_layout(&config, &weights).expect("plan layout");
+        let shapes: Vec<_> = layout.layers.iter().map(|l| l.expert_shape).collect();
+        let key = crate::deepseek41::runtime::placement::profile_key(&gguf, &config, &shapes);
+        let table = compute_near_from_router(
+            &config,
+            &weights,
+            key,
+            std::path::Path::new(&out_dir),
+            DEFAULT_COUNT,
+            4,
+        )
+        .expect("compute router near table");
+        let path = ExpertNeighbours::path(&key, std::path::Path::new(&out_dir));
+        let round = ExpertNeighbours::read(std::path::Path::new(&out_dir), &key)
+            .expect("read near table")
+            .expect("near table present");
+        assert_eq!(round, table);
+        eprintln!(
+            "wrote near table: {} ({} layers, {} experts, {} neighbours/expert)",
+            path.display(),
+            config.n_layer,
+            config.experts.count,
+            table.count()
+        );
     }
 }

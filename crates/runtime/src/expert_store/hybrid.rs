@@ -469,7 +469,7 @@ impl<D: SlotDevice> ExpertStore<D> {
     }
 
     /// Whether the CPU half moves hot experts of the RAM tier into VRAM
-    /// between steps ([`ExpertStore::promote_hot`]).
+    /// between steps (`ExpertStore::promote_hot`).
     pub fn set_cpu_promotions(&mut self, on: bool) {
         debug_assert!(!self.in_step, "between steps only");
         if let Some(hybrid) = self.hybrid.as_mut() {

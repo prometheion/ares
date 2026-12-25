@@ -181,6 +181,32 @@ impl Usage {
         }
     }
 
+    /// Returns up to `limit` expert ids of `layer` for which `keep` returns
+    /// true, ordered by descending heat and ascending id on ties.
+    pub fn hottest_experts(
+        &self,
+        layer: usize,
+        limit: usize,
+        mut keep: impl FnMut(u32) -> bool,
+    ) -> Vec<u32> {
+        let layers = self.inner.key.layers as usize;
+        if limit == 0 || layer >= layers {
+            return Vec::new();
+        }
+        let heats = self.lock().profile.layer(layer).to_vec();
+        let mut ranked: Vec<(u32, f32)> = heats
+            .into_iter()
+            .enumerate()
+            .filter_map(|(expert, heat)| {
+                let id = expert as u32;
+                keep(id).then_some((id, heat))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(limit);
+        ranked.into_iter().map(|(id, _)| id).collect()
+    }
+
     /// A clone of the profile as it is now.
     pub fn profile(&self) -> ExpertProfile {
         self.lock().profile.clone()
@@ -332,5 +358,16 @@ mod tests {
         usage.record_routes(0, &[1], &[1.0]);
         usage.end_row();
         assert!(usage.profile().layer(0)[1] > before);
+    }
+
+    #[test]
+    fn hottest_experts_orders_by_heat_breaks_ties_by_id_and_filters() {
+        let usage = Usage::open(None, key(), None, Arc::new(|_| {}));
+        usage.record_routes(0, &[0, 1, 2, 3], &[1.0, 2.5, 2.5, 4.0]);
+        assert_eq!(usage.hottest_experts(0, 0, |_| true), Vec::<u32>::new());
+        assert_eq!(usage.hottest_experts(2, 4, |_| true), Vec::<u32>::new());
+        assert_eq!(usage.hottest_experts(0, 3, |_| true), vec![3, 1, 2]);
+        assert_eq!(usage.hottest_experts(0, 4, |id| id != 3), vec![1, 2, 0]);
+        assert_eq!(usage.hottest_experts(0, 2, |id| id % 2 == 0), vec![2, 0]);
     }
 }

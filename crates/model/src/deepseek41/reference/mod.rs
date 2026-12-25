@@ -1,6 +1,6 @@
 //! A CPU implementation of the forward pass of `deepseek41`, written to be
 //! read next to Project Maya's `tools/ds4/ref.py` and `ref_gguf.py` and to be
-//! right. Ported from Project Maya (https://github.com/mw00/project-maya,
+//! right. Ported from Project Maya (<https://github.com/mw00/project-maya>,
 //! tools/ds4/ref.py and tools/ds4/ref_gguf.py at commit
 //! 58ad9406b09306780e809c23f8ec70463f398b73, MIT); see THIRD-PARTY-NOTICES.
 //!

@@ -1,5 +1,5 @@
 //! The host side of the routed experts' tiers on one device: the shape and
-//! slot layout of every layer of the model, the [`ExpertStore`] budgets of
+//! slot layout of every layer of the model, the `ExpertStore` budgets of
 //! VRAM and host RAM, and the parts of the RAM limit that belong to the
 //! Engram row cache and the step's pinned staging.
 //!
@@ -634,7 +634,7 @@ pub fn store_vram_control_bytes(n_layers: usize, n_experts: usize) -> u64 {
 }
 
 /// The read block size of the model's files: the largest block `Reader` will
-/// use across the GGUF's parts, or [`FALLBACK_BLOCK`] when a part cannot be
+/// use across the GGUF's parts, or `FALLBACK_BLOCK` when a part cannot be
 /// probed (a synthetic test file already unlinked).
 pub fn file_block(gguf: &Gguf) -> usize {
     let config = ares_io::Config::default();

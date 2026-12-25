@@ -11,6 +11,10 @@
 
 use std::collections::BTreeMap;
 
+/// Sentinel expert id written into a rows-form route record to drop a pruned
+/// pick (`expertrows_plan.cuh` drops any pair whose id is `>= n_experts`).
+pub const SKIPPED_EXPERT: u32 = u32::MAX;
+
 /// The picks of all rows of one layer, on the host.
 #[derive(Clone, Debug)]
 pub struct BatchPicks {
@@ -48,6 +52,43 @@ impl BatchPicks {
         }
         let mut counts = vec![0u32; n_experts];
         for (at, &id) in ids.iter().enumerate() {
+            let e = id as usize;
+            if e >= n_experts {
+                return Err(format!("pick {at} names expert {id} of {n_experts}"));
+            }
+            counts[e] += 1;
+        }
+        if let Some((at, weight)) = weights.iter().enumerate().find(|(_, w)| !w.is_finite()) {
+            return Err(format!("pick {at} has a non-finite weight {weight}"));
+        }
+        let distinct: Vec<u32> =
+            counts.iter().enumerate().filter_map(|(e, &n)| (n > 0).then_some(e as u32)).collect();
+        Ok(Self { rows, top_k, ids, weights, counts, distinct })
+    }
+
+    /// Builds picks like [`BatchPicks::new`], additionally permitting
+    /// [`SKIPPED_EXPERT`] sentinel slots (dropped by expert pruning), which are
+    /// excluded from `counts` and `distinct` and skipped by `expertrows_plan`.
+    pub fn from_pruned(
+        rows: u32,
+        top_k: u32,
+        n_experts: usize,
+        ids: Vec<u32>,
+        weights: Vec<f32>,
+    ) -> Result<Self, String> {
+        let cap = (rows as usize).saturating_mul(top_k as usize);
+        if ids.len() != cap || weights.len() != cap {
+            return Err(format!(
+                "{} ids and {} weights for {rows} rows of {top_k} picks ({cap} pairs)",
+                ids.len(),
+                weights.len()
+            ));
+        }
+        let mut counts = vec![0u32; n_experts];
+        for (at, &id) in ids.iter().enumerate() {
+            if id == SKIPPED_EXPERT {
+                continue;
+            }
             let e = id as usize;
             if e >= n_experts {
                 return Err(format!("pick {at} names expert {id} of {n_experts}"));

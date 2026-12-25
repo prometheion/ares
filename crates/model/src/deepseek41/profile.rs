@@ -7,7 +7,7 @@
 //! or more corpora, weighing every input the same and scaling every layer to
 //! `tokens * top_k` picks, as Maya's `tools/ds4/profile.py make` does.
 //!
-//! Ported from Project Maya (https://github.com/mw00/project-maya,
+//! Ported from Project Maya (<https://github.com/mw00/project-maya>,
 //! tools/ds4/profile.py at commit
 //! 58ad9406b09306780e809c23f8ec70463f398b73, MIT); see THIRD-PARTY-NOTICES.
 
