@@ -62,7 +62,7 @@ One profile of the whole engine, dense models and mixtures, for three goals in t
 
 **It sorts every open speed issue.** Each gets a number for what it would bring to a whole agent run, and is then built, joined with others into one design, or closed because it is not worth it. None of these is built before that:
 - mixtures and two cards: #248 and #304 (both built once: no gain for agent turns on the 35B at Q8), #196, #211, #338, #339, #342, #366, #414, #415, #425, #172;
-- the SSD: #210, K and V streamed beyond RAM, and what is left of cutting the drive's writes;
+- the SSD: **#94, stand-in experts** (opt-in, as they change the output): a rare expert that only the drive holds is replaced by one in memory, on prompts and in replies. It is likely the largest gain left there and is weighed first; then #210, K and V streamed beyond RAM, and what is left of cutting the drive's writes;
 - the prompt cache: #161, a turn asked again resumes at its prompt's end, and #455;
 - steps: #354, #341;
 - drafting: #458 (draft trees in Muse Glimmer's sliding-window layers: they work, but are not faster yet), #14 (what is left of faster DFlash: verification kernels for 8 to 16 rows), #247, #22, #456, #57, #205, #358, #359;
@@ -70,7 +70,7 @@ One profile of the whole engine, dense models and mixtures, for three goals in t
 - CPU and GPU classes: #26, #209, #340, #435, and FP8 on Ada for NVFP4 files (#444, a prototype on an RTX 4070 decides);
 - LoRA: #45; Vulkan: #367;
 - prompts on every backend: #515, a study of what makes Radiance's so fast on AMD cards;
-- the experiments #43, #94, #445 where the profile speaks for them.
+- the experiments #43, #445 where the profile speaks for them.
 
 ### 4. What it finds
 
