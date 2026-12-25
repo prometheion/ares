@@ -274,17 +274,23 @@ fn bench(
             if one { "" } else { " (the two launches)" },
         );
     }
-    let choice = kernels.measure_read(&shape)?;
-    if choice.us.iter().any(|us| us[1] > 0.0) {
+    let choice = kernels.measure_read(&shape, true)?;
+    if choice.us.iter().any(|us| us[0] > 0.0) {
         let each = choice.us.iter().zip(choice.one_launch).zip(ares_cuda::READ_ROWS);
         let each: Vec<String> = each
-            .filter(|((us, _), _)| us[1] > 0.0)
+            .filter(|((us, _), _)| us[0] > 0.0)
             .map(|((us, one), rows)| {
-                let way = if one { "one" } else { "two" };
-                format!("{rows} rows {way} ({:.2} / {:.2} us)", us[0], us[1])
+                let way = if choice.tiles {
+                    "tiles"
+                } else if one {
+                    "one"
+                } else {
+                    "two"
+                };
+                format!("{rows} rows {way} ({:.2} / {:.2} / {:.2} us)", us[0], us[1], us[2])
             })
             .collect();
-        println!("  measure_read chooses (two / one): {}", each.join(", "));
+        println!("  measure_read chooses (two / one / tiles): {}", each.join(", "));
     }
     Ok(())
 }

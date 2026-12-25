@@ -2978,8 +2978,8 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         }?)
     }
 
-    fn measure_read(&self, shape: &crate::MixerReadShape) -> Result<crate::ReadChoice> {
-        Ok(ares_cuda::Q4Kernels::measure_read(self, shape)?)
+    fn measure_read(&self, shape: &crate::MixerReadShape, f16: bool) -> Result<crate::ReadChoice> {
+        Ok(ares_cuda::Q4Kernels::measure_read(self, shape, f16)?)
     }
 
     fn read_choices(&self) -> Vec<(crate::MixerReadShape, crate::ReadChoice)> {

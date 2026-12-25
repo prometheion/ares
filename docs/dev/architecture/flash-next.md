@@ -540,14 +540,36 @@ decodes each weight as ggml does and sums in f32 (`kernels/weight_value.cuh`, a 
     (`Q4Kernels::measure_read`, logged). The second launch's blocks follow the first's in one
     grid, start copying their `up` rows at once, and wait for a count the first's blocks raise in
     the stream's counters (`Stream::counters`). The bits are those of two launches.
-  - The sums run in an order that does not depend on the type, with the fused multiplies named
-    (`fmaf`), so a matrix gives the bits of its decoded F32 copy (the inlined decoders round
-    `d * q + m` twice, as ggml does on the CPU), and a row alone gives the bits it gets beside
-    others. The separate kernels and the n-gram block take `Kernels::matvec_exact`, the float decode
-    kernel with a per-weight decoder: the bits of the decoded F32 copy, except the last bit of a
-    weight of a type with an offset (Q4_1, Q5_1, Q2_K, Q4_K, Q5_K), which the device may fuse.
+  - *On the tensor cores* (`kernels/q4_read_tiles.cuh`), for mixers in Q8_0 with streams of 2048 to
+    4096 values. The two launches above sum on the CUDA cores, where every row costs instructions
+    and more than four rows read `down` twice; this read takes f16 products of 16 rows of weights
+    by eight columns, one a row of the step, so one row and eight cost nearly the same (17 and 25 us
+    on an RTX 5060 Ti, against 21 and 58).
+    - One grid has three groups of blocks, each waiting for the count of the one before: the write
+      and norm of a stream of a row; a tile of 16 rows of `down` (or `inject`) against a stream of
+      every row; 32 values of the mixed input of every row. The last two start copying their
+      weights before they wait. With one row each block of the second group norms its stream
+      itself, which is sooner than waiting for it.
+    - The normed streams and the low-rank values are f16, divided by a power of two, as in a
+      prompt's products, and Q8_0 weights are rounded once to f16. The mixed input is within 4e-4
+      of the f64 formulas (6e-6 in f32), against 1/254 of a group's largest value that the int8
+      activations made from it round to.
+    - A row has the same bits alone and beside any others, so a step's rows must all be read one
+      way: the load takes it where its probe finds it no slower than the best of the others at 1, 2,
+      4 and 8 rows (`Q4Kernels::measure_read`, 3 % for the probe's own noise), and only where f16
+      holds every weight of the mixers. Other types keep the launches above: decoded into the same
+      kernel, BF16 and Q6_K gained at eight rows and lost at one.
+    - Not on AMD, for the reason of the one launch.
+  - The sums of the two launches run in an order that does not depend on the type, with the fused
+    multiplies named (`fmaf`), so a matrix gives the bits of its decoded F32 copy (the inlined
+    decoders round `d * q + m` twice, as ggml does on the CPU), and a row alone gives the bits it
+    gets beside others. The separate kernels and the n-gram block take `Kernels::matvec_exact`,
+    the float decode kernel with a per-weight decoder: the bits of the decoded F32 copy, except
+    the last bit of a weight of a type with an offset (Q4_1, Q5_1, Q2_K, Q4_K, Q5_K), which the
+    device may fuse.
 - *Wide steps.* The tile kernel of the matrix's type with the rows converted to f16, as the float
-  matrices of a wide step have it (`Part::wide_float`).
+  matrices of a wide step have it (`Part::wide_float`); on CUDA with kernels of their own around the
+  products ([`flash-next-prompts.md`](flash-next-prompts.md), "Wide steps").
 - *Experts in a float type* (F32, BF16). The decode kernels and the CPU multiply them as stored, in
   f32; the many-row kernels of a wide step hold them as f16, where a weight beyond 65504 would be
   an infinity.

@@ -101,6 +101,10 @@ static IMAGE: Image = image!("q4");
 static READS_IMAGE: Image = image!("q4_reads");
 /// The fused read in one launch for every reader (`kernels/q4_read_one.cu`).
 static READ_ONE_IMAGE: Image = image!("q4_read_one");
+/// The fused read on the tensor cores (`kernels/q4_read_tiles.cu`), and the type of `down` and
+/// `up` it reads.
+static READ_TILES_IMAGE: Image = image!("q4_read_tiles");
+const TILES_TYPE: GgmlType = GgmlType::Q8_0;
 /// The read of the stream mixer for the rows of a prompt (`kernels/q4_wide.cu`).
 static WIDE_IMAGE: Image = image!("q4_wide");
 
@@ -438,6 +442,11 @@ pub struct Q4Kernels {
     /// The pair that decodes every type by its id at run time, and `inject` of any type,
     /// with the same.
     read_any: Read,
+    /// The read on the tensor cores ([`Q4Kernels::can_read_in_tiles`]), for one row and for
+    /// several; none on AMD's cards.
+    tiles: Option<[Function; 2]>,
+    /// What those can have on a multiprocessor, by whether for one row, threads and blocks.
+    tile_rooms: Arc<Mutex<Vec<((bool, u32, u32), Room)>>>,
     /// What the read kernels can have on a multiprocessor, found once per kernel and block
     /// size: (the launch, rows == 1, the kernel's type and whether it decodes by the type at run
     /// time, threads, blocks wanted).
@@ -491,6 +500,8 @@ impl Q4Kernels {
             ngram_commit: module.function("ares_q4_ngram_commit")?,
             reads: Self::load_reads(&module, &Module::built(device, &READS_IMAGE)?, &both, device)?,
             read_any: Read::load(&module, &both, "_any", device)?,
+            tiles: Self::load_tiles(device)?,
+            tile_rooms: Arc::default(),
             rooms: Arc::default(),
             read_choices: Arc::default(),
             read_write: module.function("ares_q4_read_write")?,
@@ -540,6 +551,23 @@ impl Q4Kernels {
                 Ok(Read { ty, ..read })
             })
             .collect()
+    }
+
+    /// The read on the tensor cores of matrices of [`TILES_TYPE`], for one row and for several;
+    /// none on AMD's cards.
+    fn load_tiles(device: &Device) -> Result<Option<[Function; 2]>> {
+        if device.info().gfx.is_some() {
+            return Ok(None);
+        }
+        let module = Module::built(device, &READ_TILES_IMAGE)?;
+        let suffix = read_suffix(TILES_TYPE);
+        let function = |name: &str| -> Result<Function> {
+            let f = module.function(&format!("{name}{suffix}"))?;
+            let limit = device.info().max_shared_per_block_optin;
+            f.allow_dynamic_shared(limit.saturating_sub(f.resources()?.1))?;
+            Ok(f)
+        };
+        Ok(Some([function("ares_q4_read_tiles")?, function("ares_q4_read_rows_tiles")?]))
     }
 
     /// [`Room::of`] for a read kernel, remembered.
@@ -1575,6 +1603,19 @@ struct OneLaunch<'a> {
     down_blocks: u32,
 }
 
+/// How a read runs on the tensor cores ([`Q4Kernels::read`]): the kernel, the threads of a block
+/// and its dynamic shared memory.
+struct Tiles<'a> {
+    function: &'a Function,
+    threads: u32,
+    shared: u32,
+    /// The streams whose rows of `up` a block of the third group stages at once, and above the
+    /// lowest byte the parts of a stream one of the second does.
+    ring: u32,
+    /// The blocks of the second group a stream has: tiles of `down`, and that of `inject`.
+    of_stream: u32,
+}
+
 /// The sizes and the matrices' types of a model's stream mixers: what the choice of a read's
 /// launches is kept for ([`Q4Kernels::measure_read`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1597,24 +1638,39 @@ fn read_rows_index(rows: u32) -> usize {
     READ_ROWS.iter().position(|&r| rows <= r).unwrap_or(READ_ROWS.len() - 1)
 }
 
-/// How [`Q4Kernels::read`] reads mixers of a shape on a device, per entry of [`READ_ROWS`]:
-/// in one launch or in the two ([`Q4Kernels::measure_read`]). Both give the same bits.
+/// How [`Q4Kernels::read`] reads mixers of a shape on a device ([`Q4Kernels::measure_read`]): on
+/// the tensor cores, or on the CUDA cores, there per entry of [`READ_ROWS`] in one launch or in
+/// the two. Those two give the same bits; the tensor cores round weights and values to f16, so
+/// they read every step of a mixer or none (a row alone and among others has the same bits).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReadChoice {
+    /// On the tensor cores, for steps of any rows.
+    pub tiles: bool,
     /// In one launch, for steps of up to that many rows.
     pub one_launch: [bool; 4],
     /// Whether the probe ran for the shape (false: not measured, the two launches).
     pub measured: bool,
-    /// The probe's microseconds of a read, two launches and one, where the one launch can run
-    /// (0 elsewhere).
-    pub us: [[f32; 2]; 4],
+    /// The probe's microseconds of a read: in two launches, in one and on the tensor cores (0
+    /// for a way that cannot run, and for all where only the two launches can).
+    pub us: [[f32; 3]; 4],
 }
 
 impl ReadChoice {
     /// The two launches everywhere, not measured.
-    pub const DEFAULT: Self = Self { one_launch: [false; 4], measured: false, us: [[0.0; 2]; 4] };
+    pub const DEFAULT: Self =
+        Self { tiles: false, one_launch: [false; 4], measured: false, us: [[0.0; 3]; 4] };
     /// The one launch wherever it can run, not measured (tests and benches).
     pub const ONE_LAUNCH: Self = Self { one_launch: [true; 4], ..Self::DEFAULT };
+    /// The tensor cores wherever they can, not measured (tests and benches).
+    pub const TILES: Self = Self { tiles: true, ..Self::DEFAULT };
+}
+
+/// The ways of a fused read, in the order of [`ReadChoice::us`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    Two,
+    One,
+    Tiles,
 }
 
 /// The timed rounds of each way per entry of [`READ_ROWS`] in [`Q4Kernels::measure_read`],
@@ -1695,14 +1751,16 @@ impl ReadProbe {
         })
     }
 
-    /// The fastest round of each way for steps of `rows` rows, in microseconds a read: the
-    /// two launches and the one.
-    fn time(&self, kernels: &Q4Kernels, rows: u32) -> Result<[f32; 2]> {
+    /// The fastest round of each of `ways` for steps of `rows` rows, in microseconds a read.
+    fn time(&self, kernels: &Q4Kernels, ways: &[Way], rows: u32) -> Result<[f32; 3]> {
         let MixerReadShape { hc, n, rank, down, inject, up } = self.shape;
-        let mut best = [f32::INFINITY; 2];
+        let mut best = [0.0; 3];
+        for way in ways {
+            best[*way as usize] = f32::INFINITY;
+        }
         let mut copy = 0;
         for round in 0..=READ_PROBE_ROUNDS {
-            for (k, one) in [false, true].into_iter().enumerate() {
+            for &way in ways {
                 self.start.record(&self.stream)?;
                 for _ in 0..READ_PROBE_BURST {
                     let [a, b, c] = self.sizes;
@@ -1715,7 +1773,7 @@ impl ReadProbe {
                     // the copies hold whole matrices of its types.
                     unsafe {
                         kernels.read_with(
-                            Some(one),
+                            Some(way),
                             &self.stream,
                             (self.r.ptr(), self.r.ptr()),
                             None,
@@ -1739,7 +1797,7 @@ impl ReadProbe {
                 if round > 0 {
                     let us =
                         self.end.elapsed_ms_since(&self.start)? * 1e3 / READ_PROBE_BURST as f32;
-                    best[k] = best[k].min(us);
+                    best[way as usize] = best[way as usize].min(us);
                 }
             }
         }
@@ -1849,6 +1907,13 @@ const READ_MAX_VALUES: u32 = 4096;
 /// rows of `down` in one (`ARES_Q4_STAGE_ROWS`), and the most bytes of a unit of `up`.
 const READ_MAX_RING: u32 = 8;
 const READ_STAGE_ROWS: u32 = 8;
+/// The rows of `down` of a block of the read on the tensor cores (`ARES_Q4_TILE_ROWS`), and the
+/// parts it walks a stream in (`ARES_Q4_TILE_SEGMENTS`).
+const READ_TILE_ROWS: u32 = 16;
+const READ_TILE_PARTS: u32 = 4;
+/// How much slower than the fastest other way the read on the tensor cores may be at a number of
+/// rows and still be taken ([`Q4Kernels::measure_read`]): what two probes of one way differ by.
+const READ_TILES_TIE: f32 = 1.03;
 const READ_STAGE_BYTES: u32 = 12 << 10;
 /// The threads of a block of [`Q4Kernels::relay`], the bytes one block copies before a relay
 /// takes more blocks, and the most blocks of one.
@@ -2280,8 +2345,8 @@ impl Q4Kernels {
         }
     }
 
-    /// [`Q4Kernels::read`] as `launches` says: `None` as chosen, `Some(true)` in one launch
-    /// where one can run it, `Some(false)` in the two.
+    /// [`Q4Kernels::read`] as `way` says where that can run, else in the two launches; `None` as
+    /// chosen.
     ///
     /// # Safety
     ///
@@ -2289,7 +2354,7 @@ impl Q4Kernels {
     #[allow(clippy::too_many_arguments)]
     unsafe fn read_with(
         &self,
-        launches: Option<bool>,
+        way: Option<Way>,
         stream: &Stream,
         (r_src, r_dst): (DevicePtr, DevicePtr),
         write: Option<ReadWrite>,
@@ -2321,27 +2386,27 @@ impl Q4Kernels {
             }
         };
         let types = (down.ty, inject.map(|m| m.ty), up.ty);
-        let one = match launches {
+        let tiles = match way {
+            None => self.chosen_tiles(rows, (hc, n, rank), types)?,
+            Some(Way::Tiles) => self.tiles(rows, (hc, n, rank), types)?,
+            Some(_) => None,
+        };
+        let one = match way {
+            _ if tiles.is_some() => None,
             None => self.chosen_one_launch(rows, (hc, n, rank), types)?,
-            Some(true) => self.one_launch(rows, (hc, n, rank), types)?,
-            Some(false) => None,
+            Some(Way::One) => self.one_launch(rows, (hc, n, rank), types)?,
+            Some(_) => None,
         };
-        let Some(one) = one else {
+        if tiles.is_none() && one.is_none() {
             return two();
-        };
-        let OneLaunch {
-            read,
-            threads,
-            plan,
-            up_plan: (unit_rows, ring, unit_bytes),
-            shared,
-            down_blocks,
-        } = one;
+        }
+        if rows == 0 || rows > READ_MAX_ROWS {
+            return Err(invalid("read", format!("{rows} rows of {hc} streams")));
+        }
         let down_ty = down.code(hc * n)?;
         let inject_ty = inject.map(|m| m.code(hc * n)).transpose()?;
         let up_ty = up.code(rank)?;
         let groups = n / 32;
-        let function = read.function(Launch::Both, rows);
         let counters = stream.counters()?;
         let null = DevicePtr::NULL;
         let (own, write_inj, arrivals) = match write {
@@ -2382,7 +2447,49 @@ impl Q4Kernels {
             .ptr(xn)
             .ptr(down.ptr)
             .ptr(inject)
-            .ptr(partials)
+            .ptr(partials);
+        let up_code = block_code(up.ty) | (up_ty << 16);
+        if let Some(tiles) = tiles {
+            let of_stream = tiles.of_stream;
+            let args = args
+                .u32(types | (hc << 16) | (of_stream << 24))
+                .u32(n)
+                .u32(rank)
+                .f32(eps)
+                .u32(rows)
+                .u32(codes)
+                .ptr(up.ptr)
+                .ptr(act)
+                .ptr(inj.unwrap_or(null))
+                .ptr(list)
+                .u32(n_peers_out)
+                .u32(token_out)
+                .u32(up_code)
+                .ptr(counters)
+                .u32(tiles.ring);
+            // The kernel has no norms for one row.
+            let norms = if rows > 1 { rows } else { 0 };
+            let blocks = hc * (norms + of_stream) + groups;
+            // SAFETY: the argument list matches the ares_q4_read_tiles kernels (one per reader);
+            // the counters are the stream's; the ranges are the caller's guarantee.
+            return unsafe {
+                let (threads, shared) = (tiles.threads, tiles.shared);
+                tiles.function.launch(stream, [blocks, 1, 1], [threads, 1, 1], shared, args)
+            };
+        }
+        let Some(OneLaunch {
+            read,
+            threads,
+            plan,
+            up_plan: (unit_rows, ring, unit_bytes),
+            shared,
+            down_blocks,
+        }) = one
+        else {
+            return two();
+        };
+        let function = read.function(Launch::Both, rows);
+        let args = args
             .u32(types | (hc << 16) | (plan.tiles << 24))
             .u32(n)
             .u32(rank)
@@ -2398,7 +2505,7 @@ impl Q4Kernels {
             .u32(n_peers_out)
             .u32(token_out)
             .u32(unit_rows | (ring << 8) | (unit_bytes << 12))
-            .u32(block_code(up.ty) | (up_ty << 16))
+            .u32(up_code)
             .ptr(counters)
             .u32(down_blocks);
         // SAFETY: the argument list matches the ares_q4_read_one kernels (one per reader); the
@@ -2434,6 +2541,108 @@ impl Q4Kernels {
         Ok(self.one_launch(rows, shape, matrices)?.is_some())
     }
 
+    /// Whether [`Q4Kernels::read`] can read a mixer of these matrices on the tensor cores of this
+    /// device (`Q4Kernels::tiles` has the rules), whether or not it is chosen.
+    pub fn can_read_in_tiles(
+        &self,
+        shape: (u32, u32, u32),
+        matrices: (GgmlType, Option<GgmlType>, GgmlType),
+    ) -> Result<bool> {
+        Ok(self.tiles(READ_MAX_ROWS, shape, matrices)?.is_some())
+    }
+
+    /// The read on the tensor cores where it can run and is chosen.
+    fn chosen_tiles(
+        &self,
+        rows: u32,
+        (hc, n, rank): (u32, u32, u32),
+        (down, inject, up): (GgmlType, Option<GgmlType>, GgmlType),
+    ) -> Result<Option<Tiles<'_>>> {
+        let shape = MixerReadShape { hc, n, rank, down, inject, up };
+        if !self.read_choice(&shape).tiles {
+            return Ok(None);
+        }
+        self.tiles(rows, (hc, n, rank), (down, inject, up))
+    }
+
+    /// How a read runs on the tensor cores (`kernels/q4_read_tiles.cuh`), or `None` where it
+    /// cannot: `down` and `up` are of [`TILES_TYPE`]; the streams are 2048 to 4096 values, a
+    /// multiple of 256, and the rank a multiple of 32; and a part of a block's weights fits the
+    /// shared memory it is to have. Errors for sizes and types no read takes.
+    fn tiles(
+        &self,
+        rows: u32,
+        (hc, n, rank): (u32, u32, u32),
+        (down, inject, up): (GgmlType, Option<GgmlType>, GgmlType),
+    ) -> Result<Option<Tiles<'_>>> {
+        let threads = read_block("read", n)?;
+        matrix_code(down, hc * n)?;
+        if let Some(inject) = inject {
+            matrix_code(inject, hc * n)?;
+        }
+        matrix_code(up, rank)?;
+        let wide = n.is_multiple_of(256) && (2048..=READ_MAX_VALUES).contains(&n);
+        let own = down == TILES_TYPE && up == TILES_TYPE;
+        let Some(functions) = self.tiles.as_ref().filter(|_| own && wide) else {
+            return Ok(None);
+        };
+        let function = &functions[usize::from(rows != 1)];
+        if !Self::reads_wide(hc, n, rank) || threads > function.max_threads()? {
+            return Ok(None);
+        }
+        // A stream in parts of whole blocks.
+        let part = n / READ_TILE_PARTS;
+        let types = [Some(down), inject].into_iter().flatten();
+        if types.clone().any(|ty| !part.is_multiple_of(ty.block_values())) {
+            return Ok(None);
+        }
+        // Two blocks a multiprocessor where so many hold the second group at once, each with more of
+        // its weights on their way, else three (or those its registers hold): on an RTX 3060 with
+        // two, the second group ran in two waves and a read took a fifth longer. What a block has
+        // room for: the parts of a tile of `down`, or low-rank values and the rows of `up` of some
+        // streams, that are on their way while it waits.
+        let of_stream = rank.div_ceil(READ_TILE_ROWS) + u32::from(inject.is_some());
+        let blocks = match 2 * self.device.info().multiprocessors >= hc * of_stream {
+            true => 2,
+            false => 3,
+        };
+        let room = self.tile_room(rows == 1, function, threads, blocks)?;
+        let pitch = |bytes: u64| ((bytes + 30) & !15) as u32;
+        let part_bytes = types
+            .map(|ty| ty.bytes_for(u64::from(part)).map_or(u32::MAX, pitch))
+            .max()
+            .unwrap_or(u32::MAX)
+            .saturating_mul(READ_TILE_ROWS);
+        let stream_bytes = up.bytes_for(32 * u64::from(rank)).map_or(u32::MAX, pitch);
+        let low_rank = rows * 4 * rank;
+        // One row's blocks norm its stream themselves, into shared memory.
+        let normed = if rows == 1 { 2 * n } else { 0 };
+        let ring_down = (room.shared.saturating_sub(normed) / part_bytes).min(READ_TILE_PARTS);
+        let ring_up = (room.shared.saturating_sub(low_rank) / stream_bytes).min(hc);
+        if ring_down == 0 || ring_up == 0 {
+            return Ok(None);
+        }
+        let shared = (ring_down * part_bytes + normed)
+            .max(low_rank + ring_up * stream_bytes)
+            // The sums of the warps, and the gated values.
+            .max(threads / 32 * READ_TILE_ROWS * 8 * 4)
+            .max(rows * hc * 32 * 4);
+        let ring = ring_up | (ring_down << 8);
+        Ok(Some(Tiles { function, threads, shared, ring, of_stream }))
+    }
+
+    /// [`Room::of`] for `blocks` blocks of a read on the tensor cores, remembered.
+    fn tile_room(&self, one: bool, function: &Function, threads: u32, blocks: u32) -> Result<Room> {
+        let key = (one, threads, blocks);
+        let mut rooms = self.tile_rooms.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, room)) = rooms.iter().find(|(k, _)| *k == key) {
+            return Ok(*room);
+        }
+        let room = Room::of(function, &self.device, threads, Some(blocks))?;
+        rooms.push((key, room));
+        Ok(room)
+    }
+
     /// The one launch where it can run and is chosen for steps of `rows` rows.
     fn chosen_one_launch(
         &self,
@@ -2462,9 +2671,13 @@ impl Q4Kernels {
         choices.push((*shape, choice));
     }
 
-    /// Measures, for steps of 1, 2, 4 and 8 rows ([`READ_ROWS`]) where the read can run in one
-    /// launch, whether the one launch or the two are faster on this device, and keeps the
-    /// faster ([`Q4Kernels::read_choice`]). Whether it is depends on the device and the types,
+    /// Measures, for steps of 1, 2, 4 and 8 rows ([`READ_ROWS`]), whether the read is faster in
+    /// one launch or in the two on this device, where it can run in one, and with `f16` (every
+    /// weight of the mixers is one f16 holds, `WeightRange`) whether on the tensor cores, and
+    /// keeps the fastest ([`Q4Kernels::read_choice`]): the tensor cores where they are not slower
+    /// than the best of the others by more than [`READ_TILES_TIE`] at any of the rows, as they
+    /// read all steps or none; else per rows the one launch or the two. Whether the one launch is
+    /// faster depends on the device and the types,
     /// not only on what the rules of the one launch can see: on the RTX 4070 the one launch for
     /// one row is 1.5 us faster for Q8_0 and 1.8 us for BF16 but a tie for Q4_K and Q5_K (and
     /// 1 us slower for them where L2 holds part of the matrices), while the RTX 3060 is 1 to 3
@@ -2479,20 +2692,31 @@ impl Q4Kernels {
     /// milliseconds a shape. A shape that cannot run in one launch at any row count is kept
     /// without a probe. An error of the probe (as one that finds no memory) leaves the choice
     /// as it was.
-    pub fn measure_read(&self, shape: &MixerReadShape) -> Result<ReadChoice> {
+    pub fn measure_read(&self, shape: &MixerReadShape, f16: bool) -> Result<ReadChoice> {
         let MixerReadShape { hc, n, rank, down, inject, up } = *shape;
         let mut possible = [false; 4];
         for (can, rows) in possible.iter_mut().zip(READ_ROWS) {
             *can = self.one_launch(rows, (hc, n, rank), (down, inject, up))?.is_some();
         }
         let mut choice = ReadChoice { measured: true, ..ReadChoice::DEFAULT };
-        if possible.contains(&true) {
+        let tiles = f16 && self.can_read_in_tiles((hc, n, rank), (down, inject, up))?;
+        if tiles || possible.contains(&true) {
             let probe = ReadProbe::new(&self.device, shape)?;
-            for (k, rows) in READ_ROWS.into_iter().enumerate().filter(|&(k, _)| possible[k]) {
-                let us = probe.time(self, rows)?;
+            for (k, rows) in READ_ROWS.into_iter().enumerate() {
+                if !tiles && !possible[k] {
+                    continue;
+                }
+                let mut ways = vec![Way::Two];
+                ways.extend(possible[k].then_some(Way::One));
+                ways.extend(tiles.then_some(Way::Tiles));
+                let us = probe.time(self, &ways, rows)?;
                 choice.us[k] = us;
-                choice.one_launch[k] = us[1] < us[0];
+                choice.one_launch[k] = possible[k] && us[1] < us[0];
             }
+            choice.tiles = tiles
+                && choice.us.iter().zip(choice.one_launch).all(|([two, one, tiles], better)| {
+                    *tiles <= READ_TILES_TIE * if better { *one } else { *two }
+                });
         }
         self.keep_read_choice(shape, choice);
         Ok(choice)

@@ -834,15 +834,19 @@ impl<B: MixtureGpu> Part<B> {
         Ok(part)
     }
 
-    /// Measures for each shape of the part's stream mixers (their types) whether a fused read
-    /// is faster in one launch or in two (`MixerKernels::measure_read`, CUDA's
-    /// `Q4Kernels::measure_read`; a backend without the one launch measures nothing): mixers
-    /// read through the chain have nothing to measure; a probe that fails leaves the shape on
-    /// the two launches.
+    /// Measures for each shape of the part's stream mixers (their types) how a fused read is
+    /// fastest: in one launch, in two, or on the tensor cores where f16 holds the weights of all
+    /// of them (`MixerKernels::measure_read`, CUDA's `Q4Kernels::measure_read`; a backend with
+    /// one way measures nothing): mixers read through the chain have nothing to measure; a probe
+    /// that fails leaves the shape on the two launches.
     pub(super) fn measure_mixers(&self) {
         let mixers = self.w.layers.iter().filter_map(|l| l.mixers).flat_map(|(a, b)| [a, b]);
-        let mut shapes: Vec<ares_gpu::MixerReadShape> = Vec::new();
+        let mut shapes: Vec<(ares_gpu::MixerReadShape, bool)> = Vec::new();
         for m in mixers.chain(self.w.head.map(|h| h.mixer)) {
+            let f16 = [Some(m.down), m.inject, Some(m.up)]
+                .into_iter()
+                .flatten()
+                .all(|m| m.range.path(Some(ares_gpu::PrefillPath::F16)).is_some());
             let shape = ares_gpu::MixerReadShape {
                 hc: self.hc,
                 n: self.n,
@@ -853,14 +857,16 @@ impl<B: MixtureGpu> Part<B> {
             };
             let types = [Some(shape.down), shape.inject, Some(shape.up)];
             let types: Vec<_> = types.into_iter().flatten().collect();
-            if self.q4.mixer.reads_fused(self.hc, self.n, self.rank, &types)
-                && !shapes.contains(&shape)
-            {
-                shapes.push(shape);
+            if !self.q4.mixer.reads_fused(self.hc, self.n, self.rank, &types) {
+                continue;
+            }
+            match shapes.iter_mut().find(|(s, _)| *s == shape) {
+                Some((_, all)) => *all &= f16,
+                None => shapes.push((shape, f16)),
             }
         }
-        for shape in shapes {
-            let _ = self.q4.mixer.measure_read(&shape);
+        for (shape, f16) in shapes {
+            let _ = self.q4.mixer.measure_read(&shape, f16);
         }
     }
 

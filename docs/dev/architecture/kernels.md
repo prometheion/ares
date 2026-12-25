@@ -268,6 +268,23 @@ Measured choices per card:
 Ablation numbers: [kernel-measurements.md](../experiments/kernel-measurements.md), "The prefill
 path per type and card" and "Prefill weight kernels: the first round".
 
+### A matrix with few rows
+
+A tile kernel's block walks all of K, so a matrix with few rows has few blocks: 256 rows of 8192
+values with 512 rows of activations are 8 blocks of the large shape on 28 to 46 multiprocessors, and
+take as long as one of them (238 us on an RTX 5060 Ti for what all its tensor cores do in 45).
+
+- `Kernels::matmul_parts` cuts K of an f16 product into pieces of 1 024 values, each a grid of tiles
+  of its own (`piece` of `ares_mm_f16` in `kernels/mm.cuh`). The f32 sums of the pieces go to a
+  scratch of the caller's, one after the other, and are added in their order: by
+  `Kernels::sum_pieces`, or by the kernel that reads them next.
+- `Kernels::product_pieces` cuts matrices of up to 512 rows, by the shape alone: neither the device
+  nor the rows of activations change the bits of a row.
+- Who takes it: a wide step's product of a stream mixer's `down`, and the router's
+  (`mixture/part/wide.rs`).
+- CUDA only. Vulkan's tile kernels are cut the same way over the rows, so they have the same to
+  gain (not measured, not built).
+
 ### The second module
 
 `prefill_more.cu`, `mm_types_more.cuh`: IQ2_XXS, IQ1_S, IQ1_M, Q2_0, Q2_K, Q4_0, Q4_1, Q5_0,
