@@ -473,19 +473,22 @@ tiles are now as equal as they can be. Prompts of 27 000 tokens, shared (load 6 
 The attention of 512 rows took 91 ms before that and 56 after on the 3060, 89 and 60 on the 4070 alone. The
 exclusive tables above are from before it.
 
-**The output.** At the same rows a step the logits are those of the old build: two texts of 8K each with every
-row's 20 best tokens and their logits, byte for byte the same file, for Glimmer at 512 rows and for the 27B at
-512 and 1024. What a wider step changes was there before, in the attention and the recurrent state, and is
-what other steps have always changed:
+**The output.** The products give the bits they gave: before the tiles of the attention were made equal, the
+logits of both files were those of the old build at the same rows a step, byte for byte (two texts of 8K each,
+every row's 20 best tokens and their logits; Glimmer at 512 rows, the 27B at 512 and 1024). What still changes
+the last bits is how the rows of a step are cut into the attention's tiles, and that differs with the rows of
+the step, as it always did:
 
-| Against steps of 512 rows | KL, mean | other best token |
+| Against the old build in steps of 512 rows | KL, mean | other best token |
 | --- | ---: | ---: |
-| Glimmer UD-IQ2_XXS, 896 rows, new | 3.6e-6 | 4 of 16384 |
-| Glimmer UD-IQ2_XXS, 256 rows, old build | 7.3e-4 | 231 of 16384 |
-| 27B UD-IQ2_XXS, 1024 rows, new | 4.9e-5 | 65 of 17766 |
-| 27B UD-IQ2_XXS, 256 rows, old build | 7.5e-5 | 66 of 17766 |
+| Glimmer UD-IQ2_XXS, 512 and 1024 rows, as built | the same bytes | 0 of 16384 |
+| Glimmer, 896 rows | 3.6e-6 | 4 of 16384 |
+| Glimmer, 256 rows, old build | 7.3e-4 | 231 of 16384 |
+| 27B UD-IQ2_XXS, 512 rows, as built (equal tiles) | 5.1e-5 | 60 of 17766 |
+| 27B, 1024 rows, as built | 4.9e-5 | 65 of 17766 |
+| 27B, 256 rows, old build | 7.5e-5 | 66 of 17766 |
 
-Of the 65, all are near ties.
+The 60 and the 65 are near ties, all of them, and the likelihood of the texts is the same to 1e-4.
 
 **What it costs**
 
