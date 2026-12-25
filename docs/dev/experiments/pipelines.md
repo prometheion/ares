@@ -182,6 +182,10 @@ of about 7 600 tokens.
 | Muse Glimmer 1.5 30B `UD-Q4_K_XL` | base | 40.2 to 40.4, 40.7 | 1185 to 1190, 1185 to 1190 |
 | | branch | 39.7 to 40.6, 40.7 | 1187 to 1190, 1193 to 1196 |
 
+The mixture shares the halves and the kernels that changed: Qwen4-35B-A3B at IQ3_XXS, both cards on
+every layer (branch, base, branch, base, loads 4 to 6): decode 105.0 to 109.3 against 106.9 to
+109.3 tokens/s, prompts 1446 to 1817 against 1463 to 1817, every reply the same.
+
 No difference; the VRAM of both cards is the same to 4 MiB. Each build answers one of two texts to
 some prompts, by which weight layouts a load measured as faster. With the layouts fixed
 (`qwen35_run --layouts device` and `file --fingerprint`), all 285 picks of each model and the bits
