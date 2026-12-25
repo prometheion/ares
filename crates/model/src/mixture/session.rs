@@ -506,7 +506,8 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
             }
         }
         let io_cpus = feed.store.io_cpus().to_vec();
-        let ngram = NgramFeed::open(gguf, c, model.row_cache, model.part.max_slots, &io_cpus)?;
+        let (widest, slots) = (model.part.max_rows, model.part.max_slots);
+        let ngram = NgramFeed::open(gguf, c, model.row_cache, widest, slots, &io_cpus)?;
         let used = c.experts().used as u32;
         let own = model.part.own_rows();
         let flow = Flow::new(feed, ngram, parts.len(), model.stall, own, used, ram);

@@ -1533,6 +1533,64 @@ fn a_long_prompt_beside_generation_and_a_paused_pass_waits_for_that_pass() {
     e.consistent();
 }
 
+/// A long prompt that comes while another's pass runs is said to the model as it takes its
+/// slot, with the rows its own first pass then reads: a model that reads something for each
+/// token from the drive has it there when the pass begins. A prompt that a piece reads whole is
+/// not said (its rows share a step with others'), and a request that leaves its slot is.
+#[test]
+fn the_first_pass_of_a_prompt_that_waits_is_said_when_it_takes_its_slot() {
+    let mut rng = Rng(29);
+    let (long, short, second) = (rng.prompt(240), rng.prompt(12), rng.prompt(150));
+    let shape: Shape = |c| {
+        c.own_rows = 16;
+        c.max_rows = 64;
+        c.pauses_wide_steps = true;
+    };
+    let model = model(Some(CHECKPOINT), shape);
+    let seen: Arc<Mutex<Vec<(u32, u64, u32)>>> = Arc::default();
+    let gate = Gate::new();
+    let (observed, closer) = (seen.clone(), gate.clone());
+    let e = engine_with(&model, paused_config(), |host| {
+        host.with_pauses(16, 40).with_gate(gate.clone()).with_observer(move |view| {
+            let mut steps = observed.lock().unwrap();
+            for s in (0..view.segments()).map(|i| view.segment(i)).filter(|s| s.n_rows > 16) {
+                if steps.is_empty() {
+                    closer.close();
+                }
+                steps.push((s.slot, s.pos0 as u64, s.n_rows));
+            }
+        })
+    });
+    let first = start(&e.rt, request(&long, Some(4))).unwrap();
+    let deadline = Instant::now() + LIMIT;
+    while seen.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the long prompt's pass never began");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let others = [&short, &second].map(|text| start(&e.rt, request(text, Some(4))).unwrap());
+    gate.open();
+    assert_eq!(first.finish().text, fresh_run(shape, &long, 4).text);
+    for (run, text) in others.into_iter().zip([&short, &second]) {
+        assert_eq!(run.finish().text, fresh_run(shape, text, 4).text);
+    }
+    let waits = model.waits();
+    let said: Vec<(u32, u64, u32)> = (waits.iter())
+        .filter_map(|wait| match *wait {
+            SyntheticWait::Waits { slot, position, rows } => Some((slot, position, rows)),
+            SyntheticWait::Left { .. } => None,
+        })
+        .collect();
+    // The two long ones, each with the first pass that its slot ran.
+    assert_eq!(said.len(), 2, "{waits:?}");
+    let steps = seen.lock().unwrap().clone();
+    for wait in &said {
+        let ran = steps.iter().find(|s| s.0 == wait.0);
+        assert_eq!(ran, Some(wait), "{waits:?} {steps:?}");
+        assert!(waits.contains(&SyntheticWait::Left { slot: wait.0 }), "{waits:?}");
+    }
+    e.consistent();
+}
+
 /// Prompts that come together while nothing generates, such as the forks of a decision (one
 /// text and a question each), on a model with few rows of its own that does not pause its
 /// steps: they share steps within the own rows, and each answers as it does alone (the shape

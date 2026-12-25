@@ -1151,6 +1151,20 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         }
     }
 
+    fn prompt_waits(&self, slot: u32, position: u64, before: &[u32], tokens: &[u32]) {
+        if let Some(flow) = self.flow.get() {
+            let position = u32::try_from(position).unwrap_or(u32::MAX);
+            // Rows that cannot be asked for ahead are asked for by the step, which says why.
+            let _ = flow.lock_ngram().prompt_waits(slot, position, before, tokens);
+        }
+    }
+
+    fn prompt_left(&self, slot: u32) {
+        if let Some(flow) = self.flow.get() {
+            flow.lock_ngram().prompt_left(slot);
+        }
+    }
+
     fn draft_ahead(&self, nodes: &[(u32, u32, f32)]) {
         if let Some(flow) = self.flow.get() {
             flow.draft_ahead(nodes);

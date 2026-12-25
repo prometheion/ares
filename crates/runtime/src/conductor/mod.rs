@@ -1862,12 +1862,11 @@ impl Conductor {
             // on an RTX 4070). Not where a pass reads experts from the drive: a short last
             // pass then reads fewer ([`Model::passes_read_the_drive`]).
             let tokens = self.requests.iter().find_map(|r| match r.want {
-                Want::Prefill { tokens } if !self.model.passes_read_the_drive() => Some(tokens),
-                Want::Prefill { .. } | Want::Window { .. } => None,
+                Want::Prefill { tokens } => Some(tokens),
+                Want::Window { .. } => None,
             });
             if let Some(tokens) = tokens {
-                let even = tokens.div_ceil(tokens.div_ceil(wide_rows.max(1)));
-                limits.max_rows = even.min(wide_rows);
+                limits.max_rows = self.pass_rows(tokens, wide_rows);
                 limits.shared_rows = limits.max_rows;
                 limits.prefill_rows_with_windows = limits.max_rows;
             }
@@ -2045,6 +2044,31 @@ impl Conductor {
         };
         self.stats.record(Phase::Write, t_write.elapsed().as_nanos() as u64);
         self.run_record(began, used, turn, generating, chain_ms, true);
+    }
+
+    /// The rows of the next pass of a prompt with `tokens` left, in passes of at most
+    /// `widest` rows ([`Conductor::limits`]).
+    fn pass_rows(&self, tokens: u32, widest: u32) -> u32 {
+        if self.model.passes_read_the_drive() || tokens == 0 {
+            return widest;
+        }
+        tokens.div_ceil(tokens.div_ceil(widest.max(1))).min(widest)
+    }
+
+    /// Tells the model what the first pass of `a`'s prompt will read, once `a` has taken
+    /// `slot`: until then the passes and rounds of others may run.
+    fn prompt_waits(&self, slot: u32, a: &Active) {
+        let start = a.cells.len() as usize;
+        let end = (a.known as usize).min(a.tokens.len());
+        let left = end.saturating_sub(start) as u32;
+        if !self.model.pauses_wide_steps() || left <= self.piece_rows(a.cells.len()) {
+            // Read in pieces, whose rows share a step with others'.
+            return;
+        }
+        // Whoever runs now most likely generates by then, also one whose prompt is still read.
+        let widest = if self.active > 0 { self.max_rows / 2 } else { self.max_rows };
+        let end = start + self.pass_rows(left, widest).min(left) as usize;
+        self.model.prompt_waits(slot, start as u64, &a.tokens[..start], &a.tokens[start..end]);
     }
 
     /// Tells the model what the next step of the prompt this step reads in a
