@@ -532,6 +532,7 @@ mod tests {
         let dflash2 = dir.join(format!("{tag}-dflash2.gguf"));
         GgufBuilder::new()
             .str("general.architecture", dflash::ARCHITECTURE)
+            .tensor("fc.weight", &[4, 4], GgmlType::F32, vec![0u8; 4 * 4 * 4])
             .write(&dflash2)
             .unwrap();
         let file = Gguf::open(&dflash2).unwrap();

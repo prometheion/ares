@@ -20,8 +20,7 @@ pub use weights::{ExpertStack, LayerWeights, Weights};
 pub fn is_dspark(gguf: &ares_gguf::Gguf) -> bool {
     gguf.architecture() == Some(ARCHITECTURE)
         && (gguf.get("dflash.hyper_connection.count").is_some()
-            || gguf.tensor("markov_w1.weight").is_some()
-            || gguf.tensor("fc.weight").is_some())
+            || gguf.tensor("markov_w1.weight").is_some())
 }
 
 /// A DSpark drafter file, opened and its shape read: what a model is given to

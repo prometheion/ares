@@ -208,6 +208,8 @@ mod tests {
     #[test]
     fn a_block_drafter_keeps_no_bars_and_makes_every_link() {
         let mut drafting = Drafting::with_bars(&[false, true], 4);
+        drafting.confidences[0].observe(0.5, false);
+        drafting.confidences[1].observe(0.5, false);
         drafting.needs[0] = vec![0.99, 0.99, 0.99];
         drafting.needs[1] = vec![0.99, 0.99, 0.99];
         let passes = drafting.passes();
