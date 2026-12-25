@@ -23,8 +23,8 @@ use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::dense::{
-    Dense, EmbeddingReport, Estimate, Footprint, Options, Placement, Shape, Spread,
-    checkpoint_bytes, draft_window_limit, fit_shares,
+    Dense, EmbeddingReport, Estimate, Footprint, Options, Placement, Shape, Spread, WIDE_ROWS,
+    checkpoint_bytes, draft_window_limit, fit_shares, wide_steps,
 };
 use ares_model::qwen4exp::device::MixtureGpu;
 use ares_model::vision::{self, Projector};
@@ -244,6 +244,20 @@ impl Pipeline for DenseLoad<'_> {
             let (context, why) = plan.context(options, &config, site, &known, &footprint, fit)?;
             (context, why, Near::all())
         };
+        // Wider steps for a prompt, from what the context leaves.
+        let wider = match split {
+            SplitKind::Single => {
+                let pages = plan::pool_pages(context, parallel);
+                plan.widen(options, &config, site, &devices[0], &known, &placement, (pages, &near))?
+            }
+            SplitKind::Tensor | SplitKind::Layer => None,
+        };
+        let max_rows = if wider.is_some() { WIDE_ROWS } else { part_options.max_rows };
+        let (context, why_context, footprint) = match wider {
+            Some(Wider { footprint, context: Some((context, why)) }) => (context, why, footprint),
+            Some(Wider { footprint, context: None }) => (context, why_context, footprint),
+            None => (context, why_context, footprint),
+        };
         let (trained, file) = (config.n_ctx as u32, config.attention.rope.yarn);
         let scalable = config.rotates_whole_context();
         let served = super::served_context(options, trained, file, scalable);
@@ -270,6 +284,7 @@ impl Pipeline for DenseLoad<'_> {
         }
         let heap = plan.heap;
         drop(plan);
+        part_options.max_rows = max_rows;
         part_options.pool_pages = pages;
         part_options.near_pages = near.pages;
 
@@ -1184,6 +1199,88 @@ impl Planning<'_> {
             ),
         };
         Ok(InRam { context: plan.context(), why, near: Near { pages, said, far_page } })
+    }
+}
+
+/// A plan with steps of [`WIDE_ROWS`] rows ([`Planning::widen`]).
+struct Wider {
+    /// What the device takes with them.
+    footprint: Vec<Footprint>,
+    /// The context that fits beside them and why, where nobody named one and the VRAM decides it.
+    context: Option<(u32, String)>,
+}
+
+impl Planning<'_> {
+    /// The plan of a model on the one device `device` with steps of [`WIDE_ROWS`] rows for
+    /// prompts, where the device was measured to read the model's prompts faster with them
+    /// ([`wide_steps`]) and has room for them. They come last: beside the `pages` of the context
+    /// as planned, the sequences and the drafter. Where nobody named the context and it is all
+    /// that fits, it gives way for them by a smaller part than prompts gain, and never below the
+    /// least a device is chosen for. An operator who names the rows (`--ubatch-size`, or fewer
+    /// with `--batch-size`) has what they name.
+    #[allow(clippy::too_many_arguments)]
+    fn widen<D: GpuDevice>(
+        &self,
+        options: &LoadOptions,
+        config: &Shape,
+        site: &Site,
+        device: &D,
+        devices: &[DeviceFacts],
+        placement: &Placement,
+        (pages, near): (u32, &Near),
+    ) -> Result<Option<Wider>, LoadError> {
+        let rows = self.part.max_rows;
+        if options.ubatch.is_some() || options.batch.is_some_and(|b| b < WIDE_ROWS) {
+            return Ok(None);
+        }
+        let part = Options { max_rows: WIDE_ROWS, ..self.part.clone() };
+        let sms = multiprocessors_of(devices);
+        let footprint = self.estimate.footprint(placement, &part, self.parallel, &sms);
+        let usable = devices[0].room.saturating_sub(VRAM_HEADROOM);
+        let beside = self.vram_of(&footprint[0], pages, near.pages) <= usable;
+        let fit = self.pages_that_fit(devices, &footprint);
+        let least = plan::pool_pages(self.smallest, self.parallel);
+        let may_give = options.context.is_none() && near.pages.is_none() && fit >= least;
+        if !beside && !may_give {
+            tracing::debug!(
+                "prompts: steps of {rows} rows; no room for {WIDE_ROWS} beside the context"
+            );
+            return Ok(None);
+        }
+        let begun = Instant::now();
+        let measured = wide_steps::<D::Gpu>(&self.estimate, device, rows).map_err(model_error)?;
+        let Some(steps) = measured else { return Ok(None) };
+        let found = format!(
+            "the weight products of {rows} rows take {:.1} ms in steps of {rows} rows and {:.1} ms \
+             in steps of {WIDE_ROWS} (measured in {:.0} ms)",
+            steps.products_ms[0],
+            steps.products_ms[1],
+            begun.elapsed().as_secs_f64() * 1e3
+        );
+        if !steps.pay() {
+            tracing::info!("prompts: steps of {rows} rows, wider ones do not pay: {found}");
+            return Ok(None);
+        }
+        let narrow = self.estimate.footprint(placement, self.part, self.parallel, &sms);
+        let fixed = |f: &[Footprint]| f[0].fixed(self.parallel);
+        let more = Bytes(fixed(&footprint).saturating_sub(fixed(&narrow)));
+        if beside {
+            tracing::info!("prompts: steps of {WIDE_ROWS} rows, {more} more of VRAM: {found}");
+            return Ok(Some(Wider { footprint, context: None }));
+        }
+        let given = 1.0 - f64::from(fit) / f64::from(pages.max(1));
+        let taken = given < steps.gain();
+        tracing::info!(
+            "prompts: steps of {} rows; {WIDE_ROWS} take {more} more of VRAM, {:.0} % of the \
+             context that fits: {found}",
+            if taken { WIDE_ROWS } else { rows },
+            given * 100.0,
+        );
+        if !taken {
+            return Ok(None);
+        }
+        let context = self.context(options, config, site, devices, &footprint, fit)?;
+        Ok(Some(Wider { footprint, context: Some(context) }))
     }
 }
 

@@ -19,7 +19,8 @@
 //!   every device's thread and hands each step to it.
 //! - [`Estimate`] (`plan.rs`) is what the server asks before it opens the
 //!   model: the placement of a spread and what each device would take
-//!   ([`Footprint`]), without a device.
+//!   ([`Footprint`]), without a device; and [`wide_steps`], whether prompts are worth
+//!   steps of [`WIDE_ROWS`] rows, which a device measures.
 //! - [`Harness`] drives one part on one device step by step, for tests and
 //!   measurements; [`Session`] drives a whole model, on one device or
 //!   several, through the runtime's executor.
@@ -38,6 +39,7 @@ pub mod reference;
 mod runtime;
 mod session;
 pub mod shape;
+mod steps;
 pub mod tensors;
 
 pub use crate::blocks::kv::draft_window_limit;
@@ -57,6 +59,7 @@ pub use plan::{Estimate, Footprint, Whole, attention_by_room, fit_shares, heads_
 pub use runtime::{Dense, OpenError, PartReport, Spread};
 pub use session::{Rows, Scored, Scoring, Session, StepTime, Wanted};
 pub use shape::{LayerKind, Shape};
+pub use steps::{WIDE_ROWS, WideSteps, wide_steps};
 pub use tensors::{
     AttentionTensors, Columns, DraftBlock, FfnTensors, GateTensors, InboundTensors, IndexerTensors,
     LayerStreams, LayerTensors, MixerTensors, MtpTensors, RecurrentTensors, StreamMixerTensors,
