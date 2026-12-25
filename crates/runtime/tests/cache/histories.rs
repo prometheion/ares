@@ -19,8 +19,8 @@
 //!
 //! prints a line for each history (`H`): its case, whether it was read in wide steps, its
 //! requests, the rows it replayed and computed, the runs that came back from the drive, the
-//! checkpoints written to it, the milliseconds it took, and the pages that came into VRAM. One seed alone also prints its script
-//! and what each request came to.
+//! checkpoints written to it, the milliseconds it took, and the pages that came into VRAM. One
+//! seed alone also prints its script and what each request came to.
 //!
 //! Beside them are agents that work side by side on a machine whose tier of experts wants all the
 //! RAM there is ([`Case::agents`], `ARES_TEST_AGENTS=0..400`): the model keeps their K and V in host
