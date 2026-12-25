@@ -407,11 +407,12 @@ without drafts; Qwen3.8-27B UD-Q4_K_S on both cards with its MTP block:
 | | 10 | 47.6 | 9.8 | 31.7 | 9.9 |
 | 27B | 20 | 39.5 | 16.9 | 36.8 | 19.6 |
 | | 15 | 39.5 | 13.2 | 31.1 | 15.8 |
-| | 10 | 38.0 | 8.0 | (not run to the end) | |
+| | 10 | 38.0 | 8.0 | 29.5 | 9.7 |
 
-The longest pause of a reply is a prompt step, 0.44 to 0.51 s, whatever the floor. Four agents on the
+The longest pause of a reply is a prompt step, 0.44 to 0.51 s, at each of these floors. Four agents on the
 35B took about 5 % less time at 10 than at 20 in shared runs that spread as much; 15 was not run there.
-The owner chose 15: it takes half of the gain, and replies stay readable while prompts are read.
+The owner chose 15: on Glimmer it takes half of what 10 gains, on the 27B most of it for the long
+prompt and nothing for four chats, and replies stay readable while prompts are read.
 
 ## What would close it
 
@@ -420,7 +421,7 @@ Ordered by gain over size and risk. Expected numbers are estimates from the tabl
 | | Change | Files | Expected | Output |
 | --- | --- | --- | --- | --- |
 | 1 | raw logits for the selector: **built** | `model/src/dense/part/dflash.rs` | Glimmer +6 to +53 % drafted (measured: Q4_K_XL, both cards, named shares); the 27B none | the model's own, drafts are verified |
-| 2 | a lower `--generation-floor` by default: **15 since 2026-12-25** | `runtime/src/config.rs`, `server/src/options.rs` | four long chats 19 % (10) to 25 % (5) sooner, any model | none |
+| 2 | a lower `--generation-floor` by default: **15 since 2026-12-25** | `runtime/src/config.rs`, `server/src/options.rs` | four long chats on Glimmer 19 % (10) to 25 % (5) sooner; measured at 15: Glimmer 9 %, the 27B none | none |
 | 3 | tensor-core kernels for windows on i-quants (Strata's `k_tc16_iq3_wide` and its kin) | `cuda/kernels/`, `cuda/src/kernels/layout.rs`, `types.rs` | about +25 to +35 % drafted on i-quant files, the 27B's too | same int8 activations; ties |
 | 4 | an f16 panel, unpacked once, with steps of 1024 to 2048 rows | `cuda/kernels/mm*.cuh`, `cuda/src/kernels/paths.rs`, `model/src/dense/part.rs` | prompts: 4070 1107 to about 1400, both cards 1150 to about 1340, 5060 Ti 930 to about 1160; the 27B by the same share | f16 types as today, int8 types closer to exact |
 | 5 | MXFP8 or NVFP4 panels on 12.0 | the same, and the FP4 kernels | 5060 Ti about 1700 or 2200 | rounds more: a KL check and a decision |

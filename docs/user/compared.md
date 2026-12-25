@@ -217,7 +217,7 @@ UD-Q4_K_S, 2026-11-23; [against-the-fork.md](../dev/experiments/against-the-fork
 **A long prompt beside running answers, partly.** Generating requests keep a floor and short ones
 can go first, but the long prompt itself waits. On the 27B (RTX 4070 alone, `--parallel 2`,
 2026-12-07): a request generating at a better priority beside an 8.8k-token prompt keeps 0.62-0.65
-of its pace, and the prompt takes 22.0-22.1 s (12.05 s at the plain floor)
+of its pace, and the prompt takes 22.0-22.1 s (12.05 s at equal priority with a floor of 20 tok/s)
 ([server.md](../dev/experiments/server.md#a-prompt-of-a-worse-priority-beside-generation-of-a-better-one-measured-2026-12-07)).
 On a mixture, waiting long prompts are read one after the other: a longer one waits for the whole
 reading of the other ([features.md](features.md#speed), "Long prompts on a mixture").
