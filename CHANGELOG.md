@@ -96,3 +96,4 @@ the release's notes.
 - CI builds every kernel and shader on a machine that is not the author's (#3)
 - A test resumes Muse Glimmer from the prompt cache past its attention window (#505)
 - Tests no longer depend on the build folder, on each other or on where a reply ends (#503)
+- The tests that take the 27B ask it without what is meant for the made-up model, and pass again (#550)
