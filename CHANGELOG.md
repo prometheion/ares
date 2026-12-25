@@ -49,7 +49,7 @@ the release's notes.
 - Cold prompts of a mixture on CUDA 3.5 % slower, the price of the repeatable expert sums under Bug fixes (#494)
 - The DFlash drafter's pass takes a fifth to a half less time on CUDA, 3 to 30 % less on Vulkan (#506)
 - A mixture's prompt no longer reads experts from the SSD on a guess: an agent's turn on the 35B at Q8 reads 15 % less from it (#539)
-- On Vulkan a mixture's reply beside idle conversations that fill VRAM is about 8 % faster: their pages change places with its own (#0)
+- On Vulkan a mixture's reply beside idle conversations that fill VRAM is 5 to 8 % faster: their pages change places with its own (#0)
 
 ### Bug fixes
 

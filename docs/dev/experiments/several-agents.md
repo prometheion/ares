@@ -59,6 +59,18 @@ four agents (`tools/agent-load.py --agents 4 --turns 4 --reply-tokens 200 --tool
   nothing: main 61 and 86 s, the branch 91 and 99 s, with three to five times the waits for experts
   computed on the CPU.
 
+**A page pool without a free page** (Vulkan, `--context 262144`: 1 288 near pages of 2 052, all in use;
+load 2.9 to 8.7). A server gets there once its conversations have used every page. A change of places then
+takes the page that the next growth would take. Before that was built, nothing moved there. The same
+rounds and agents:
+
+- Later replies 18.79 ms a token without and 17.86 with (-4.9 %), the six pairs between -10.7 and +3.1 %.
+  With it every round lies between 17.4 and 18.2 ms. Without it two rounds of six do too, those in which
+  the growth itself gave up near pages (the oldest conversation's); the other four take 18.9 to 20.4 ms.
+- 1 to 144 pages came into VRAM in a round.
+- Four agents: 68.2 and 62.9 s without, 63.1 and 62.7 s with; the median time between two parts 27.0 and
+  23.6 ms against 23.0 and 23.2. As many tokens from the cache in all four (135 334 of 178 421).
+
 **Experts partly on the drive** (Q6_K, CUDA, `--ram 12G`, 26 and 30 near pages, no copies; load 5 to 13).
 25 to 30 pages changed places in a round of 35 s, in 6 to 14 ms. More than noise does not show:
 
