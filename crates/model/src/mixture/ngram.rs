@@ -26,7 +26,8 @@ pub(super) fn saved_bytes(ngram: Option<&Ngram>) -> u64 {
 /// ([`RowReader::most_bytes`]) and the rows of the gathers, each with the table rows it was
 /// asked for: the step's (its gather and the rest of one, at most a step's rows together),
 /// those read ahead, and those of prompts that wait ([`waiting_tokens`] together). A gather
-/// given up reads nothing more and keeps no rows. Ordinary memory, which the engine's limit counts as memory it needs to run (#343: the gathers of a prompt's
+/// given up reads nothing more and keeps no rows. Ordinary memory,
+/// which the engine's limit counts as memory it needs to run (#343: the gathers of a prompt's
 /// passes held up to 6 GiB beside `--ram`).
 pub(super) fn most_bytes(ngram: Option<&Ngram>, cache: usize, tokens: u32) -> u64 {
     let Some(g) = ngram else { return 0 };
@@ -404,7 +405,8 @@ impl NgramFeed {
             }
         };
         if left.is_empty() {
-            return self.pass_waiting(parts);
+            self.pass_waiting(parts);
+            return Ok(());
         }
         let Some((reader, row_reader)) = &mut self.rows else { return Ok(()) };
         self.reads += 1;
@@ -416,17 +418,17 @@ impl NgramFeed {
             _ => &mut self.rest,
         };
         row_reader.start(reader, left, self.reads << 20, Class::Demand, into)?;
-        self.pass_waiting(parts)
+        self.pass_waiting(parts);
+        Ok(())
     }
 
     /// The rows read for prompts that waited, but which this step of `parts` reads past
     /// without taking them (it has other rows as well), are given up.
-    fn pass_waiting(&mut self, parts: &[AskPart<'_>]) -> Result<(), Error> {
+    fn pass_waiting(&mut self, parts: &[AskPart<'_>]) {
         for (slot, tokens, _) in parts {
             let end = self.position(*slot) + tokens.len() as u32;
             self.drop_waiting(|(of, cell)| of == *slot && cell < end);
         }
-        Ok(())
     }
 
     /// Gives up the rows read for the prompts that wait of which `which` says so.
