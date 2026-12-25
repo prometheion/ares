@@ -101,6 +101,8 @@ static IMAGE: Image = image!("q4");
 static READS_IMAGE: Image = image!("q4_reads");
 /// The fused read in one launch for every reader (`kernels/q4_read_one.cu`).
 static READ_ONE_IMAGE: Image = image!("q4_read_one");
+/// The read of the stream mixer for the rows of a prompt (`kernels/q4_wide.cu`).
+static WIDE_IMAGE: Image = image!("q4_wide");
 
 // The kernels read these two types of the attention module by offset.
 const _: () = {
@@ -444,6 +446,10 @@ pub struct Q4Kernels {
     read_choices: Arc<Mutex<Vec<(MixerReadShape, ReadChoice)>>>,
     /// The write of a read's first launch alone.
     read_write: Function,
+    /// What goes around the products of a prompt's read ([`Q4Kernels::wide_read`]), its first
+    /// kernel per type of `inject`.
+    wide_reads: Vec<(GgmlType, Function)>,
+    wide_squash: Function,
     swap: Function,
     route_split: Function,
     route_recv: Function,
@@ -462,6 +468,7 @@ impl Q4Kernels {
     pub fn load(device: &Device) -> Result<Self> {
         let module = Module::built(device, &IMAGE)?;
         let both = Module::built(device, &READ_ONE_IMAGE)?;
+        let wide = Module::built(device, &WIDE_IMAGE)?;
         Ok(Self {
             device: device.clone(),
             stream: module.function("ares_q4_stream")?,
@@ -487,6 +494,15 @@ impl Q4Kernels {
             rooms: Arc::default(),
             read_choices: Arc::default(),
             read_write: module.function("ares_q4_read_write")?,
+            wide_reads: ALL_TYPES
+                .into_iter()
+                .filter(|ty| ty.is_weight())
+                .map(|ty| {
+                    let name = format!("ares_q4_wide_read{}", read_suffix(ty));
+                    Ok((ty, wide.function(&name)?))
+                })
+                .collect::<Result<_>>()?,
+            wide_squash: wide.function("ares_q4_wide_squash")?,
             swap: module.function("ares_q4_swap")?,
             route_split: module.function("ares_q4_route_split")?,
             route_recv: module.function("ares_q4_route_recv")?,
@@ -515,12 +531,11 @@ impl Q4Kernels {
             .into_iter()
             .filter(|ty| ty.is_weight())
             .map(|ty| {
-                let read = if is_float(ty) {
-                    float.clone()
-                } else if types::info(ty).is_some_and(|t| t.inlined_read) {
-                    Read::load(typed, both, &format!("_{}", ty.name()), device)?
-                } else {
-                    any.clone()
+                let suffix = read_suffix(ty);
+                let read = match suffix.as_str() {
+                    "" => float.clone(),
+                    "_any" => any.clone(),
+                    _ => Read::load(typed, both, &suffix, device)?,
                 };
                 Ok(Read { ty, ..read })
             })
@@ -670,6 +685,109 @@ impl Q4Kernels {
                 eps,
             )
         }
+    }
+
+    /// Whether [`Q4Kernels::wide_read`] and [`Q4Kernels::wide_squash`] run a mixer of these
+    /// sizes; otherwise a prompt's read takes the separate kernels.
+    pub fn reads_wide(hc: u32, n: u32, rank: u32) -> bool {
+        (1..=READ_MAX_STREAMS).contains(&hc)
+            && n > 0
+            && n.is_multiple_of(32)
+            && (1..=READ_MAX_RANK).contains(&rank)
+            && rank.is_multiple_of(32)
+    }
+
+    /// What a read of any number of rows does before its product of `down`, in one pass over the
+    /// residual: [`Q4Kernels::stream_write_norm`] (without `write` [`Q4Kernels::stream_norm`]),
+    /// the normed streams once more at `x16` as `rows` rows of `hc * n` f16 activations (the form
+    /// of `Kernels::prepare_prefill_activations`, byte for byte), and with `inject` (the matrix
+    /// and where its product goes) `inject @ xn`, `rows * hc` f32.
+    ///
+    /// # Safety
+    ///
+    /// The contract of [`Q4Kernels::stream_write_norm`]; `x16` must address the bytes of the f16
+    /// form, 16-byte aligned; the matrix `hc` rows of `hc * n` values of its type.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn wide_read(
+        &self,
+        stream: &Stream,
+        r: DevicePtr,
+        write: Option<(DevicePtr, DevicePtr)>,
+        (norm, xn, x16): (DevicePtr, DevicePtr, DevicePtr),
+        inject: Option<(MixerMatrix, DevicePtr)>,
+        rows: u32,
+        (hc, n): (u32, u32),
+        eps: f32,
+    ) -> Result<()> {
+        if !Self::reads_wide(hc, n, 32) {
+            return Err(invalid("wide read", format!("{hc} streams of {n} values")));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let null = DevicePtr::NULL;
+        let (block_out, inj) = write.unwrap_or((null, null));
+        let ty = inject.map_or(GgmlType::F32, |(m, _)| m.ty);
+        let code = matrix_code(ty, hc * n)?;
+        let (matrix, inj_out) = inject.map_or((null, null), |(m, out)| (m.ptr, out));
+        check_all_aligned("wide read", &[r, block_out, norm, xn, x16, matrix], 16)?;
+        let function = &self
+            .wide_reads
+            .iter()
+            .find(|(of, _)| *of == ty)
+            .ok_or_else(|| invalid("wide read", format!("a matrix of {ty}")))?
+            .1;
+        let args = Args::new()
+            .ptr(r)
+            .ptr(block_out)
+            .ptr(inj)
+            .ptr(norm)
+            .ptr(xn)
+            .ptr(x16)
+            .ptr(matrix)
+            .ptr(inj_out)
+            .u32(code)
+            .u32(block_code(ty))
+            .u32(rows)
+            .u32(hc)
+            .u32(n)
+            .f32(eps);
+        // SAFETY: the argument list matches the ares_q4_wide_read kernels (one per type of
+        // `inject`); the ranges are the caller's guarantee.
+        unsafe { function.launch(stream, [rows, 1, 1], [WIDE_READ_THREADS, 1, 1], 0, args) }
+    }
+
+    /// [`Q4Kernels::squash`] of a read of any number of rows, of the product of `down` as the
+    /// tile kernels leave it in `pieces` parts (`Kernels::matmul_parts`): `lo` as `rows * rank`
+    /// f32 values, and at `lo16` as `rows` rows of f16 activations for the product of `up`.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `parts` `pieces * rows *
+    /// rank` f32 values, `lo` `rows * rank`, `lo16` the bytes of the f16 form
+    /// (`Kernels::prefill_activation_bytes`), 16-byte aligned.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn wide_squash(
+        &self,
+        stream: &Stream,
+        (parts, pieces): (DevicePtr, u32),
+        lo: DevicePtr,
+        lo16: DevicePtr,
+        rows: u32,
+        rank: u32,
+        hc: u32,
+    ) -> Result<()> {
+        if !Self::reads_wide(hc, 32, rank) || pieces == 0 {
+            return Err(invalid("wide squash", format!("{hc} streams, rank {rank}")));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        check_align("wide squash", lo16, 16)?;
+        let args =
+            Args::new().ptr(parts).ptr(lo).ptr(lo16).u32(pieces).u32(rows).u32(rank).f32(hc as f32);
+        // SAFETY: the argument list matches ares_q4_wide_squash; the ranges are the caller's.
+        unsafe { self.wide_squash.launch(stream, [rows, 1, 1], [256, 1, 1], 0, args) }
     }
 
     /// The low-rank activation of a read: `lo = silu(down / hc)` over
@@ -1354,6 +1472,19 @@ fn is_float(ty: GgmlType) -> bool {
     matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
 }
 
+/// The suffix of the kernels that read a mixer's matrix of `ty`: none for the float types, the
+/// type's name where its decoder is inlined (`TypeInfo::inlined_read`), else that of the
+/// kernels that decode by the type at run time.
+fn read_suffix(ty: GgmlType) -> String {
+    if is_float(ty) {
+        String::new()
+    } else if types::info(ty).is_some_and(|t| t.inlined_read) {
+        format!("_{}", ty.name())
+    } else {
+        "_any".into()
+    }
+}
+
 impl MixerMatrix {
     /// Checks that the matrix's type holds weights and that rows of `values` values are
     /// whole blocks of it, and gives the type's ggml id, which the kernels know it by.
@@ -1726,6 +1857,8 @@ const RELAY_BLOCK_BYTES: u64 = 64 << 10;
 const RELAY_MAX_BLOCKS: u32 = 128;
 /// The threads of a block of the second launch (`ARES_Q4_UP_THREADS`).
 const READ_UP_THREADS: u32 = 256;
+/// The threads of a block of [`Q4Kernels::wide_read`] (`ARES_Q4_WIDE_THREADS`).
+const WIDE_READ_THREADS: u32 = 512;
 /// The most rows a fused read takes (`ARES_MAX_BATCH`).
 const READ_MAX_ROWS: u32 = 8;
 
