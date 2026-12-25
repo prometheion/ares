@@ -59,8 +59,8 @@
 // of the caller; the rows that wanted it then get NaN instead of a device
 // that hangs for good.
 //
-// AMD's kernels do not wait: they look once at what the host hands over, which the host has
-// done before it launches them (`expert_handoff` in crates/gpu/src/cuda.rs). A kernel there
+// AMD's kernels do not wait: they go once through what the host may have handed over (2 polls: a
+// loop ends before the last), which it has done before it launches them (`expert_handoff` in crates/gpu/src/cuda.rs). A kernel there
 // cannot take a word while a copy writes it: HIP copies up to 16 KB with a kernel of its own that
 // stores the last bytes one by one, so that the first AMD card read the lower half of an address
 // (#514), and a spinning kernel holds its hardware queue, which that copy may share.

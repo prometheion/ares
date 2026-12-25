@@ -1452,6 +1452,15 @@ fn hand_over(rig: &Rig, other: &Stream) {
     rig.stream.wait_event(&done).unwrap();
 }
 
+/// Checks that the rows of `out`, of `n` values each, that the mask `lost` names hold no numbers
+/// and the others only numbers.
+fn assert_lost(out: &[f32], n: usize, lost: u32, what: &str) {
+    for (b, row) in out.chunks(n).enumerate() {
+        let lost = lost >> b & 1 == 1;
+        assert!(row.iter().all(|v| v.is_nan() == lost), "{what}: row {b}, lost: {lost}");
+    }
+}
+
 /// Whether `stream` still works a while from now. HIP answers for a marker it enqueues when it is
 /// asked (`hipStreamQuery`), so the first answer after a kernel is always "not yet".
 fn still_busy(stream: &Stream) -> bool {
@@ -1522,14 +1531,7 @@ fn check_missing_expert(device: &Device, layer: &Layer<'_>, n_rows: u32, choice:
         let (_, out) = rig.read_out(shape, n_rows);
         let record = RouteRecord::parse(&record, shape.top_k, n_rows).unwrap();
         let wanted = record.groups().last().unwrap().rows;
-        for (b, row) in out.chunks(n).enumerate() {
-            let lost = wanted >> b & 1 == 1;
-            assert!(
-                row.iter().all(|v| v.is_nan() == lost),
-                "{}, row {b} of {n_rows}: an expert that is not there",
-                layer.name
-            );
-        }
+        assert_lost(&out, n, wanted, &format!("{}: an expert that is not there", layer.name));
     }
 
     // The repair, as the store does it: the expert's bytes from pinned
@@ -1702,27 +1704,30 @@ fn check_claimed_expert(device: &Device, layer: &Layer<'_>, n_rows: u32, choice:
     let x: Vec<f32> = (0..rows * n).map(|_| rng.activation()).collect();
     let reference = run_layer_as(device, layer, &x, n_rows, true, choice);
 
-    // One step with the experts in `resident` in slots and the others
-    // claimed, the host delivering `sums`. Returns the output and
-    // whether the step waited for the host.
-    let run = |token: u32, resident: &dyn Fn(usize, usize) -> bool, sums: &[f32]| {
+    // The router's part of a step with the experts in `resident` in slots: the rig, the other
+    // groups, which the host is to claim, and the rows that picked one of them.
+    let start = |token: u32, resident: &dyn Fn(usize, usize) -> bool| {
         let rig = Rig::with_host(device, layer, n_rows, u64::from(shape.top_k * n_rows) + 2);
         rig.experts.keep_choice(shape, choice);
         let record = rig.route(shape, &x, n_rows, token);
-        let picked: Vec<u32> = RouteRecord::parse(&record, shape.top_k, n_rows)
-            .unwrap()
-            .groups()
-            .map(|g| g.expert)
-            .collect();
-        let mut claimed = Vec::new();
-        for (group, expert) in picked.iter().enumerate() {
+        let record = RouteRecord::parse(&record, shape.top_k, n_rows).unwrap();
+        let picked: Vec<(u32, u32)> = record.groups().map(|g| (g.expert, g.rows)).collect();
+        let (mut claimed, mut wanted) = (Vec::new(), 0u32);
+        for (group, (expert, rows)) in picked.iter().enumerate() {
             if resident(group, picked.len()) {
                 rig.put_expert(shape, group as u32, &(layer.expert)(*expert));
                 rig.set_entry(*expert, group as i32);
             } else {
                 claimed.push(group as u32);
+                wanted |= *rows;
             }
         }
+        (rig, claimed, wanted)
+    };
+    // Such a step with the others claimed, the host delivering `sums`. Returns the output and
+    // whether the step waited for the host.
+    let run = |token: u32, resident: &dyn Fn(usize, usize) -> bool, sums: &[f32]| {
+        let (rig, claimed, _) = start(token, resident);
         if !waits(device) {
             rig.claim(token, &claimed, 0);
             rig.deliver(token, sums);
@@ -1784,6 +1789,22 @@ fn check_claimed_expert(device: &Device, layer: &Layer<'_>, n_rows: u32, choice:
         layer.name
     );
     assert!(only.iter().any(|v| *v != 0.0), "the claimed expert contributes something");
+    if waits(device) {
+        return;
+    }
+    // Kernels that look once take neither a claim nor sums of an earlier record: without the
+    // claim the rows that picked the expert get no numbers, without the sums no row does.
+    for (claim, sums_of, what) in [(9, 10, "an old claim"), (10, 9, "old sums")] {
+        let (rig, claimed, wanted) = start(10, &last);
+        rig.claim(claim, &claimed, 0);
+        rig.deliver(sums_of, &sums);
+        hand_over(&rig, &rig.reply.as_ref().unwrap().0);
+        rig.enqueue_experts(shape, n_rows, None);
+        rig.stream.synchronize().unwrap();
+        let lost = if claim == 10 { u32::MAX } else { wanted };
+        let (_, out) = rig.read_out(shape, n_rows);
+        assert_lost(&out, n, lost, &format!("{}, {n_rows} rows, {what}", layer.name));
+    }
 }
 
 /// The kernels a device may choose instead of the first ones (the second shape of gate and up,
