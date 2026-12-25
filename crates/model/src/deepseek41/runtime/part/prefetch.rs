@@ -1,16 +1,17 @@
-//! Predicted picks of the next layers' routers for the decode row.
+//! Predicted picks of the next layers' routers for decode and multi-row verify
+//! windows.
 //!
 //! Opt-in with `ARES_DS4_PREFETCH=1`; `ARES_DS4_PREFETCH=observe` runs the
 //! same prediction and logs its precision and recall against the actual
 //! router picks without reading anything into a tier. After a layer's router
 //! has run, the routers of the next one or two layers are applied on the
-//! device to the same prepared activation row (`ExpertKernels::logits_rows`,
+//! device to the same prepared activation rows (`ExpertKernels::logits_rows`,
 //! F32 like the routers). Their logits are copied to the host with one event;
-//! the host ranks them with the DeepSeek-V4.1 `sqrt(softplus(logit)) + bias`
-//! rule and hands the picks to `ExpertStore::ahead`, which reads only experts
-//! no tier holds into room nobody uses in the RAM tier. The prediction never
-//! takes a slot from a member the RAM tier needs and never changes what the
-//! model computes.
+//! the host ranks each row with the DeepSeek-V4.1 `sqrt(softplus(logit)) + bias`
+//! rule, merges the deduplicated picks across rows, and hands them to
+//! `ExpertStore::ahead`, which reads only experts no tier holds into room
+//! nobody uses in the RAM tier. The prediction never takes a slot from a member
+//! the RAM tier needs and never changes what the model computes.
 //!
 //! The exact host router is f64 (`matvec_precise`); the prediction uses the
 //! F32 logits kernel, as the mixture pipeline's predictions do, so a near tie
@@ -23,7 +24,8 @@ use std::sync::OnceLock;
 
 use ares_core::GgmlType;
 use ares_gpu::{
-    DeviceBuffer as _, Event as _, ExpertKernels as _, ExpertShape, PinnedBuffer as _, Stream as _,
+    DeviceBuffer as _, DevicePtr, Event as _, ExpertKernels as _, ExpertShape, PinnedBuffer as _,
+    Stream as _,
 };
 use ares_runtime::ModelError;
 
@@ -31,8 +33,11 @@ use crate::deepseek41::config::Config;
 use crate::deepseek41::runtime::load::LayoutPlan;
 use crate::mixture::MixtureGpu;
 
-/// The most layers ahead a decode row predicts.
+/// The most layers ahead a step predicts.
 pub(super) const MAX_AHEAD: usize = 2;
+
+/// The most rows a prediction step covers (decode is 1; verify windows up to 8).
+pub(super) const MAX_PREFETCH_ROWS: u32 = ares_gpu::MAX_BATCH;
 
 /// Router margin buckets for the observation log: below 0.01, below 0.05,
 /// below 0.2 and 0.2 or more (including an exhaustive list).
@@ -80,12 +85,14 @@ fn margin_bucket(margin: f32) -> usize {
     }
 }
 
-/// One prediction of a target layer, with the router margin that produced it.
+/// One prediction of a target layer, with the minimum router margin across
+/// its rows.
 pub(super) struct Prediction {
     pub(super) target: usize,
     pub(super) distance: usize,
     pub(super) experts: Vec<u32>,
     pub(super) margin: f32,
+    pub(super) rows: usize,
 }
 
 /// Counts of one distance and margin bucket of observations.
@@ -147,10 +154,10 @@ impl ObserveStats {
     }
 }
 
-/// The bytes of one layer's router logits on the device and of the staging
-/// copy of up to [`MAX_AHEAD`] layers' logits.
+/// The bytes of one layer's router logits on the device and in the staging
+/// copy, sized for up to [`MAX_PREFETCH_ROWS`] rows.
 fn logits_max(config: &Config) -> u64 {
-    (config.experts.count as u64 * 4).max(16)
+    (MAX_PREFETCH_ROWS as u64 * config.experts.count as u64 * 4).max(16)
 }
 
 /// Device bytes the prediction buffers take when enabled.
@@ -229,10 +236,46 @@ pub(super) fn router_picks_with_margin(
     Ok((experts, margin))
 }
 
+/// Ranks each of `rows` contiguous router-logit rows against `bias`, merges
+/// their `top_k` picks preserving first-seen order (duplicates removed), and
+/// returns the minimum margin across rows.
+fn merge_row_predictions(
+    bytes: &[u8],
+    bias: &[f32],
+    top_k: usize,
+    rows: usize,
+    row_logit_bytes: usize,
+) -> Option<(Vec<u32>, f32)> {
+    let mut experts = Vec::with_capacity(top_k.saturating_mul(rows));
+    let mut min_margin = f32::INFINITY;
+    let mut any = false;
+    for r in 0..rows {
+        let row_start = r * row_logit_bytes;
+        let row_bytes = bytes.get(row_start..row_start + row_logit_bytes)?;
+        let logits: Vec<f32> =
+            row_bytes.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)).collect();
+        let Ok((row_experts, margin)) = router_picks_with_margin(&logits, bias, top_k) else {
+            continue;
+        };
+        if row_experts.is_empty() {
+            continue;
+        }
+        any = true;
+        min_margin = min_margin.min(margin);
+        for expert in row_experts {
+            if !experts.contains(&expert) {
+                experts.push(expert);
+            }
+        }
+    }
+    any.then_some((experts, min_margin))
+}
+
 struct Pending {
     source: usize,
     targets: Vec<usize>,
-    logit_bytes: u64,
+    rows: u32,
+    row_logit_bytes: u64,
 }
 
 /// The buffers and the one pending prediction of a decode part.
@@ -355,26 +398,29 @@ impl<B: MixtureGpu> Prefetch<B> {
     }
 
     /// Enqueues on `stream` the logits of the `routers` (target layer and
-    /// router matrix address) for the prepared row `act`, copies them to the
-    /// pinned stage and records `done`.
+    /// router matrix address) for the `n_rows` prepared rows at `act`, copies
+    /// them to the pinned stage and records `done`.
     ///
     /// # Safety
     ///
-    /// `act` must hold one row prepared for `shape`'s width (`quantize_activations`)
-    /// on the stream's device and stay unchanged until the copy has run; each
-    /// router must address a F32 matrix of `shape`'s width and experts and stay
-    /// alive; `shape` must fit the buffers allocated for `config`.
+    /// `act` must hold `n_rows` rows prepared for `shape`'s width
+    /// (`quantize_activations`) on the stream's device and stay unchanged until
+    /// the copy has run; each router must address a F32 matrix of `shape`'s
+    /// width and experts and stay alive; `shape` and `n_rows` must fit the
+    /// buffers allocated for `config`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn enqueue(
         &mut self,
         stream: &B::Stream,
-        kernels: &B::ExpertKernels,
+        experts: &B::ExpertKernels,
         shape: &ExpertShape,
         source: usize,
-        routers: &[(usize, ares_gpu::DevicePtr)],
-        act: ares_gpu::DevicePtr,
+        routers: &[(usize, DevicePtr)],
+        act: DevicePtr,
+        n_rows: u32,
     ) -> Result<(), ModelError> {
         self.pending = None;
-        if routers.is_empty() || self.depth == 0 {
+        if routers.is_empty() || self.depth == 0 || n_rows == 0 || n_rows > MAX_PREFETCH_ROWS {
             return Ok(());
         }
         if routers.len() > MAX_AHEAD {
@@ -383,44 +429,48 @@ impl<B: MixtureGpu> Prefetch<B> {
                 routers.len()
             )));
         }
-        let logit_bytes = shape.logits_bytes(1);
-        let copy_bytes = routers.len() as u64 * logit_bytes;
-        if logit_bytes == 0
-            || logit_bytes > self.logit_bytes
-            || copy_bytes > self.logits.len()
-            || copy_bytes > self.stage.len() as u64
+        let row_logit_bytes = shape.logits_bytes(1);
+        let copy_bytes = u64::from(n_rows) * row_logit_bytes;
+        let required_end = (routers.len() - 1) as u64 * self.logit_bytes + copy_bytes;
+        if row_logit_bytes == 0
+            || copy_bytes == 0
+            || copy_bytes > self.logit_bytes
+            || required_end > self.logits.len()
+            || required_end > self.stage.len() as u64
         {
             return Err(ModelError::Invalid(format!(
-                "DeepSeek-V4.1 prefetch: {logit_bytes} bytes per router for {} routers, buffers \
-                 hold {} and {}",
+                "DeepSeek-V4.1 prefetch: {copy_bytes} bytes per router ({n_rows} rows) for {} \
+                 routers, buffers hold {} and {}",
                 routers.len(),
                 self.logits.len(),
                 self.stage.len()
             )));
         }
         let mut targets = Vec::with_capacity(routers.len());
-        for (i, &(target, router)) in routers.iter().enumerate() {
-            let out = self.logits.ptr().offset(i as u64 * logit_bytes);
-            // SAFETY: the caller gives the prepared row and F32 router
-            // matrices of this shape; `out` lies inside the prediction buffer.
-            unsafe { kernels.logits_rows(stream, shape, router, act, out, 1)? };
+        for (slot, &(target, router)) in routers.iter().enumerate() {
+            let slot_offset = slot as u64 * self.logit_bytes;
+            let dst = self.logits.ptr().offset(slot_offset);
+            // SAFETY: the caller gives the prepared rows and F32 router
+            // matrices of this shape; `dst` lies inside the prediction buffer.
+            unsafe { experts.logits_rows(stream, shape, router, act, dst, n_rows)? };
+            // SAFETY: `stage` holds `MAX_AHEAD * self.logit_bytes` bytes and
+            // `dst` holds the `n_rows` logit rows written on this stream; the
+            // host reads `stage` only after `done` has synchronized.
+            unsafe {
+                let host_dst = self.stage.as_mut_ptr().add(slot_offset as usize);
+                stream.copy_to_host(host_dst, dst, copy_bytes as usize)?;
+            }
             targets.push(target);
         }
-        // SAFETY: `stage` is `copy_bytes` long and `logits` holds the rows
-        // the kernels above wrote on this stream; the host reads `stage` only
-        // after `done` has synchronized.
-        unsafe {
-            stream.copy_to_host(self.stage.as_mut_ptr(), self.logits.ptr(), copy_bytes as usize)?;
-        }
         self.done.record(stream)?;
-        self.pending = Some(Pending { source, targets, logit_bytes });
+        self.pending = Some(Pending { source, targets, rows: n_rows, row_logit_bytes });
         Ok(())
     }
 
     /// Waits for the pending prediction's copy and returns its picked experts
     /// for layers at or after `current_layer`, each with its distance and
-    /// router margin. The prediction is optional: a failed wait drops it and
-    /// gives no reads.
+    /// minimum router margin across rows. The prediction is optional: a failed
+    /// wait drops it and gives no reads.
     pub(super) fn take(
         &mut self,
         current_layer: usize,
@@ -431,11 +481,14 @@ impl<B: MixtureGpu> Prefetch<B> {
         if self.done.synchronize().is_err() {
             return Vec::new();
         }
-        let logit_bytes = pending.logit_bytes as usize;
-        if logit_bytes == 0 || !logit_bytes.is_multiple_of(4) {
+        let row_logit_bytes = pending.row_logit_bytes as usize;
+        let rows = pending.rows as usize;
+        if row_logit_bytes == 0 || !row_logit_bytes.is_multiple_of(4) || rows == 0 {
             return Vec::new();
         }
-        let n = logit_bytes / 4;
+        let n = row_logit_bytes / 4;
+        let target_logit_bytes = row_logit_bytes.saturating_mul(rows);
+        let slot_stride = self.logit_bytes as usize;
         let mut out = Vec::with_capacity(pending.targets.len());
         for (i, &target) in pending.targets.iter().enumerate() {
             if target < current_layer {
@@ -445,18 +498,16 @@ impl<B: MixtureGpu> Prefetch<B> {
             if bias.len() != n {
                 continue;
             }
-            let start = i * logit_bytes;
-            let Some(bytes) = self.stage.get(start..start + logit_bytes) else { continue };
-            let logits: Vec<f32> =
-                bytes.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)).collect();
-            let Ok((experts, margin)) = router_picks_with_margin(&logits, bias, top_k) else {
+            let start = i * slot_stride;
+            let Some(end) = start.checked_add(target_logit_bytes) else { continue };
+            let Some(bytes) = self.stage.get(start..end) else { continue };
+            let Some((experts, margin)) =
+                merge_row_predictions(bytes, bias, top_k, rows, row_logit_bytes)
+            else {
                 continue;
             };
-            if experts.is_empty() {
-                continue;
-            }
             let distance = target.saturating_sub(pending.source).clamp(1, MAX_AHEAD);
-            out.push(Prediction { target, distance, experts, margin });
+            out.push(Prediction { target, distance, experts, margin, rows });
         }
         out
     }
@@ -645,5 +696,57 @@ mod tests {
         quantized.layers[1].router.ty = GgmlType::Q8_0;
         assert_eq!(targets(&config, &quantized, 0, 2, &shape), vec![2]);
         assert!(targets(&config, &layout, 0, 0, &shape).is_empty());
+    }
+
+    #[test]
+    fn multi_row_sizing_scales_with_max_prefetch_rows() {
+        assert_eq!(MAX_PREFETCH_ROWS, ares_gpu::MAX_BATCH);
+        assert_eq!(MAX_PREFETCH_ROWS, 8);
+        let gguf = small_gguf(4, false);
+        let mut config = Config::from_gguf(&gguf).unwrap();
+        let expected_small = (MAX_PREFETCH_ROWS as u64 * config.experts.count as u64 * 4).max(16);
+        assert_eq!(logits_max(&config), expected_small);
+        let expected_buf = if enabled() { MAX_AHEAD as u64 * expected_small } else { 0 };
+        assert_eq!(device_bytes(&config), expected_buf);
+        assert_eq!(pinned_bytes(&config), expected_buf);
+
+        config.experts.count = 384;
+        assert_eq!(MAX_AHEAD as u64 * logits_max(&config), 24 * 1024);
+        let expected_384 = if enabled() { 24 * 1024 } else { 0 };
+        assert_eq!(device_bytes(&config), expected_384);
+        assert_eq!(pinned_bytes(&config), expected_384);
+    }
+
+    #[test]
+    fn merge_row_predictions_deduplicates_in_first_seen_order_and_tracks_min_margin() {
+        let bias = [0.0f32; 5];
+        // Row 0 picks [3, 1], row 1 picks [1, 4], row 2 picks [2, 3].
+        // Scores are monotonic in logits, so gaps between 2nd and 3rd set margins.
+        let rows_logits: [[f32; 5]; 3] =
+            [[0.0, 4.0, 1.0, 9.0, 0.0], [0.0, 9.0, 0.0, 0.0, 4.0], [0.0, 0.0, 9.0, 4.0, 2.0]];
+        let mut bytes = Vec::with_capacity(3 * 5 * 4);
+        for row in &rows_logits {
+            for &value in row {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let row_bytes = 5 * 4;
+        let (row0, m0) = router_picks_with_margin(&rows_logits[0], &bias, 2).unwrap();
+        let (_, m1) = router_picks_with_margin(&rows_logits[1], &bias, 2).unwrap();
+        let (_, m2) = router_picks_with_margin(&rows_logits[2], &bias, 2).unwrap();
+        let expected_min = m0.min(m1).min(m2);
+
+        let (single, single_margin) =
+            merge_row_predictions(&bytes[..row_bytes], &bias, 2, 1, row_bytes).unwrap();
+        assert_eq!(single, row0);
+        assert_eq!(single_margin, m0);
+
+        let (merged, merged_margin) =
+            merge_row_predictions(&bytes, &bias, 2, 3, row_bytes).unwrap();
+        assert_eq!(merged, vec![3, 1, 4, 2]);
+        assert!((merged_margin - expected_min).abs() < 1e-6);
+
+        assert!(merge_row_predictions(&bytes, &bias, 2, 0, row_bytes).is_none());
+        assert!(merge_row_predictions(&bytes[..row_bytes - 4], &bias, 2, 1, row_bytes).is_none());
     }
 }

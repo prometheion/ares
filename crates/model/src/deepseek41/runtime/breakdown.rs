@@ -319,6 +319,7 @@ impl<B: MixtureGpu> Breakdown<B> {
         self.router_sync_ms += elapsed.as_secs_f64() * 1e3;
     }
 
+    #[cfg(test)]
     pub(super) fn select_sync(&mut self, elapsed: Duration) {
         self.select_syncs += 1;
         self.select_sync_ms += elapsed.as_secs_f64() * 1e3;

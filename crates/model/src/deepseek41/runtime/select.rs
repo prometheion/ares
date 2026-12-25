@@ -71,6 +71,7 @@ pub(crate) fn cell_ranges(cells: &[u32]) -> (Vec<CellRange>, u32) {
 
 /// Writes the ranges as the kernels' `(start, end, before)` u32 triples.
 /// Returns the bytes written, or `None` when `out` is too small.
+#[cfg(test)]
 pub(crate) fn write_ranges(ranges: &[CellRange], out: &mut [u8]) -> Option<usize> {
     let needed = ranges.len().checked_mul(RANGE_BYTES)?;
     if out.len() < needed {
