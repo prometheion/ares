@@ -3561,7 +3561,7 @@ impl crate::DeepSeek41Kernels<Vulkan> for NoDeepSeek41 {
         match *self {}
     }
 
-    /// As [`Self::matvec_precise`]: unreachable on Vulkan, which refuses the
+    /// As `matvec_precise`: unreachable on Vulkan, which refuses the
     /// DeepSeek-V4.1 kernels at load.
     unsafe fn matvec_precise_q6_fast(
         &self,
@@ -3728,6 +3728,34 @@ impl crate::DeepSeek41Kernels<Vulkan> for NoDeepSeek41 {
         _: u32,
         _: u32,
         _: f32,
+        _: DevicePtr,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn dspark_conf_h(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: DevicePtr,
+    ) -> Result<()> {
+        match *self {}
+    }
+
+    unsafe fn markov_argmax_bf16(
+        &self,
+        _: &Stream,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: DevicePtr,
+        _: u32,
+        _: u32,
+        _: DevicePtr,
         _: DevicePtr,
     ) -> Result<()> {
         match *self {}

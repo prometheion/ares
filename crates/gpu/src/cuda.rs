@@ -3998,4 +3998,42 @@ impl crate::DeepSeek41Kernels<Cuda> for ares_cuda::DeepSeek41Kernels {
             )
         }?)
     }
+
+    unsafe fn dspark_conf_h(
+        &self,
+        stream: &Stream,
+        h: DevicePtr,
+        pre: DevicePtr,
+        conf_proj: DevicePtr,
+        dim: u32,
+        hc: u32,
+        rows: u32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of the CUDA method.
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::dspark_conf_h(
+                self, stream, h, pre, conf_proj, dim, hc, rows, out,
+            )
+        }?)
+    }
+
+    unsafe fn markov_argmax_bf16(
+        &self,
+        stream: &Stream,
+        w2: DevicePtr,
+        e: DevicePtr,
+        logits: DevicePtr,
+        n_vocab: u32,
+        rank: u32,
+        scratch: DevicePtr,
+        out_token: DevicePtr,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of the CUDA method.
+        Ok(unsafe {
+            ares_cuda::DeepSeek41Kernels::markov_argmax_bf16(
+                self, stream, w2, e, logits, n_vocab, rank, scratch, out_token,
+            )
+        }?)
+    }
 }

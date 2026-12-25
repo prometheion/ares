@@ -525,4 +525,30 @@ pub trait DeepSeek41Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Siz
         scale: f32,
         out: DevicePtr,
     ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::dspark_conf_h`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dspark_conf_h(
+        &self,
+        stream: &B::Stream,
+        h: DevicePtr,
+        pre: DevicePtr,
+        conf_proj: DevicePtr,
+        dim: u32,
+        hc: u32,
+        rows: u32,
+        out: DevicePtr,
+    ) -> Result<()>;
+    /// As `ares_cuda::DeepSeek41Kernels::markov_argmax_bf16`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn markov_argmax_bf16(
+        &self,
+        stream: &B::Stream,
+        w2: DevicePtr,
+        e: DevicePtr,
+        logits: DevicePtr,
+        n_vocab: u32,
+        rank: u32,
+        scratch: DevicePtr,
+        out_token: DevicePtr,
+    ) -> Result<()>;
 }

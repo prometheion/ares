@@ -15,7 +15,11 @@ ARES_MMV_EXACT_KERNEL(ares_mmv_exact_q2_K, 10)
 ARES_MMV_EXACT_KERNEL(ares_mmv_exact_q3_K, 11)
 ARES_MMV_EXACT_KERNEL(ares_mmv_exact_q4_K, 12)
 ARES_MMV_EXACT_KERNEL(ares_mmv_exact_q5_K, 13)
-ARES_MMV_EXACT_KERNEL(ares_mmv_exact_q6_K, 14)
+extern "C" __global__ void __launch_bounds__(ARES_MMVQ_WARPS * 32) ares_mmv_exact_q6_K(
+    const uint8_t* w, const int8_t* aq, float* y, uint32_t n_in, uint32_t n_out,
+    uint32_t n_batch) {
+    ares_mmv_exact_q6_K_fast<ARES_MMVQ_WARPS, ARES_MMVQ_ROWS>(w, aq, y, n_in, n_out, n_batch);
+}
 ARES_MMV_EXACT_KERNEL(ares_mmv_exact_iq2_xxs, 16)
 ARES_MMV_EXACT_KERNEL(ares_mmv_exact_iq2_xs, 17)
 ARES_MMV_EXACT_KERNEL(ares_mmv_exact_iq3_xxs, 18)

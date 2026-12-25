@@ -100,7 +100,7 @@ fn block_pattern(seed: usize) -> [u8; BLOCK_BYTES] {
     for (i, &scale) in scales.iter().enumerate() {
         block[192 + i] = scale ^ (seed as u8 & 0x0F);
     }
-    let d = [0.01171875f32, -0.0234375, 0.0, -0.0001220703125, 0.5, -2.0, 0.001953125];
+    let d = [0.01171875f32, -0.0234375, 0.0, -1.0 / 8192.0, 0.5, -2.0, 0.001953125];
     let bits = f32_to_f16(d[seed % d.len()]);
     block[208..210].copy_from_slice(&bits.to_le_bytes());
     block

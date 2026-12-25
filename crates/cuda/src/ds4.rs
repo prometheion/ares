@@ -38,6 +38,9 @@ pub struct DeepSeek41Kernels {
     hc_post: Function,
     hc_mean: Function,
     dspark_attn: Function,
+    dspark_conf_h: Function,
+    markov_argmax_bf16: Function,
+    argmax_pairs: Function,
     rope_table: Function,
     finish_f32: Function,
     store_entry_rows: Function,
@@ -110,6 +113,9 @@ impl DeepSeek41Kernels {
             hc_post: module.function("ares_ds4_hc_post")?,
             hc_mean: module.function("ares_ds4_hc_mean")?,
             dspark_attn: module.function("ares_ds4_dspark_attn")?,
+            dspark_conf_h: module.function("ares_ds4_dspark_conf_h")?,
+            markov_argmax_bf16: module.function("ares_ds4_markov_argmax_bf16")?,
+            argmax_pairs: module.function("ares_ds4_argmax_pairs")?,
             rope_table: module.function("ares_ds4_rope_table")?,
             finish_f32: module.function("ares_ds4_finish_f32")?,
             store_entry_rows: module.function("ares_ds4_store_entry_rows")?,
@@ -214,7 +220,7 @@ impl DeepSeek41Kernels {
         let warps = n_block
             .checked_mul(n_head)
             .ok_or_else(|| invalid("dspark attention", "size overflows u32".into()))?;
-        let threads = 32u32;
+        let threads = 128u32;
         // SAFETY: the caller guarantees the buffers hold the rows and values.
         unsafe { self.dspark_attn.launch(stream, [warps, 1, 1], [threads, 1, 1], 0, args) }
     }
@@ -1137,7 +1143,7 @@ impl DeepSeek41Kernels {
     /// # Safety
     ///
     /// On the stream's device and alive until the launch has run: `q` and
-    /// `out` hold `rows * n_head * key_dim` f32 values ([row][head][value]),
+    /// `out` hold `rows * n_head * key_dim` f32 values (`[row][head][value]`),
     /// `rope` `rows * (rope_dim / 2)` `float2` pairs (8-byte aligned), and
     /// `out` may alias `q`. `n_head == 32`, `key_dim == 128`, `rope_dim == 64`.
     #[allow(clippy::too_many_arguments)]
@@ -2325,5 +2331,88 @@ impl DeepSeek41Kernels {
         let args = Args::new().ptr(out).ptr(x).u32(n).f32(weight);
         // SAFETY: the caller's guarantees and the argument list of the kernel.
         unsafe { self.weighted_add.launch(stream, [n.div_ceil(256), 1, 1], [256, 1, 1], 0, args) }
+    }
+
+    /// Computes the hidden-state half of DSpark's confidence logit for `rows`
+    /// rows into `out` (`rows` f64 values).
+    ///
+    /// # Safety
+    ///
+    /// `h` holds `rows * hc * dim` f32 values, `pre` `rows * 8` f32 values,
+    /// `conf_proj` `dim` f32 values, and `out` `rows` f64 values (8-byte
+    /// aligned).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dspark_conf_h(
+        &self,
+        stream: &Stream,
+        h: DevicePtr,
+        pre: DevicePtr,
+        conf_proj: DevicePtr,
+        dim: u32,
+        hc: u32,
+        rows: u32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        if rows == 0 || dim == 0 || hc == 0 {
+            return Ok(());
+        }
+        check_align("dspark conf out", out, 8)?;
+        let args = Args::new().ptr(h).ptr(pre).ptr(conf_proj).u32(dim).u32(hc).u32(rows).ptr(out);
+        // SAFETY: the caller guarantees the buffer extents and lifetimes.
+        unsafe { self.dspark_conf_h.launch(stream, [rows, 1, 1], [THREADS, 1, 1], 0, args) }
+    }
+
+    /// Fused DSpark Markov head (`w2_bf16 * e + logits`) and argmax over
+    /// `n_vocab` entries, writing the winning `u32` token to `out_token`.
+    /// `scratch` must hold at least 2048 bytes (16-byte aligned) for block
+    /// partials.
+    ///
+    /// # Safety
+    ///
+    /// `w2` holds `n_vocab * rank` BF16 values (16-byte aligned), `e` `rank`
+    /// f32 values, `logits` `n_vocab` f32 values, `scratch` at least 2048
+    /// bytes, and `out_token` one `u32` (4-byte aligned). `rank` must be a
+    /// positive multiple of 8 and at most 1024.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn markov_argmax_bf16(
+        &self,
+        stream: &Stream,
+        w2: DevicePtr,
+        e: DevicePtr,
+        logits: DevicePtr,
+        n_vocab: u32,
+        rank: u32,
+        scratch: DevicePtr,
+        out_token: DevicePtr,
+    ) -> Result<()> {
+        if n_vocab == 0 {
+            return Ok(());
+        }
+        if rank == 0 || !rank.is_multiple_of(8) || rank > 1024 {
+            return Err(invalid(
+                "markov argmax",
+                format!("rank {rank} must be a positive multiple of 8 at most 1024"),
+            ));
+        }
+        check_align("markov w2", w2, 16)?;
+        check_align("markov scratch", scratch, 16)?;
+        check_align("markov out token", out_token, 4)?;
+        let blocks = n_vocab.div_ceil(4).clamp(1, 256);
+        let partial_val = scratch;
+        let partial_idx = scratch.offset(256 * 4);
+        let args = Args::new()
+            .ptr(w2)
+            .ptr(e)
+            .ptr(logits)
+            .u32(n_vocab)
+            .u32(rank)
+            .ptr(partial_val)
+            .ptr(partial_idx);
+        let red_args = Args::new().ptr(partial_val).ptr(partial_idx).u32(blocks).ptr(out_token);
+        // SAFETY: the caller guarantees all buffer extents and lifetimes.
+        unsafe {
+            self.markov_argmax_bf16.launch(stream, [blocks, 1, 1], [128, 1, 1], 0, args)?;
+            self.argmax_pairs.launch(stream, [1, 1, 1], [256, 1, 1], 0, red_args)
+        }
     }
 }
