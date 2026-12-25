@@ -289,7 +289,7 @@ fn run<B: Gpu>(device: &B::Device, check: &mut KernelCheck) -> Result<(), String
                 gpu(kernels.matvec(
                     &stream,
                     ty,
-                    dw.ptr(),
+                    dw.ptr().into(),
                     dq.ptr(),
                     dy.ptr(),
                     n_in as u32,

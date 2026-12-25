@@ -116,7 +116,16 @@ impl<B: Gpu> Busy<'_, B> {
             // SAFETY: the buffers were made for one row of the head.
             unsafe {
                 self.kernels
-                    .matvec(stream, self.ty, self.w, self.act, self.out, self.n_in, self.n_out, 1)
+                    .matvec(
+                        stream,
+                        self.ty,
+                        self.w.into(),
+                        self.act,
+                        self.out,
+                        self.n_in,
+                        self.n_out,
+                        1,
+                    )
                     .unwrap();
             }
         }
@@ -390,7 +399,7 @@ fn products<B: Gpu>(
                         .prepare_prefill_activations(stream, path, xp, ap, m.n_in, rows)
                         .map_err(|e| e.to_string())?;
                     kernels
-                        .matmul(stream, m.ty, path, m.buf, ap, yp, m.n_in, m.n_out, rows)
+                        .matmul(stream, m.ty, path, m.buf.into(), ap, yp, m.n_in, m.n_out, rows)
                         .map_err(|e| e.to_string())?;
                 }
                 _ => {
@@ -400,7 +409,7 @@ fn products<B: Gpu>(
                             .quantize_activations(stream, xp, ap, m.n_in, n)
                             .map_err(|e| e.to_string())?;
                         kernels
-                            .matvec(stream, m.ty, m.buf, ap, yp, m.n_in, m.n_out, n)
+                            .matvec(stream, m.ty, m.buf.into(), ap, yp, m.n_in, m.n_out, n)
                             .map_err(|e| e.to_string())?;
                     }
                 }
