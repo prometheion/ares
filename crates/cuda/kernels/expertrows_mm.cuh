@@ -14,10 +14,18 @@
 #include "expertrows_down.cuh"
 #include "mm_types_more.cuh"
 
+// The factor of a type's matrices goes with its decoder (fp4_scales.cuh).
+template <class M, bool = AresFactor<M>::value>
+struct ErUnitOf {};
+template <class M>
+struct ErUnitOf<M, true> {
+    static constexpr float UNIT = M::UNIT;
+};
+
 // Gate and up: thread t of a quad takes item (t & 1) of the step of 64 values (t >> 1) of
 // its chunk of 128, sub-block 4 c + t counted as the tile kernels count items.
 template <class M>
-struct ErOfMm {
+struct ErOfMm : ErUnitOf<M> {
     static constexpr uint32_t BLOCK_VALUES = M::BLOCK_VALUES;
     static constexpr uint32_t BLOCK_BYTES = M::BLOCK_BYTES;
     static constexpr uint32_t TABLE_BYTES = M::SMEM_BYTES;
@@ -69,7 +77,7 @@ struct ErOfMm {
 // Down: thread t of a quad takes values 16 t to 16 t + 15 of a block of 64, which is one
 // run of one item of the step.
 template <class M>
-struct ErDownOfMm {
+struct ErDownOfMm : ErUnitOf<M> {
     static constexpr uint32_t BLOCK_VALUES = M::BLOCK_VALUES;
     static constexpr uint32_t BLOCK_BYTES = M::BLOCK_BYTES;
     static constexpr uint32_t TABLE_BYTES = M::SMEM_BYTES;

@@ -108,7 +108,8 @@ template <class D, int NB, int STAGES>
 static __device__ __forceinline__ void ares_er_down(
     const uint64_t* __restrict__ expert_addr, uint32_t down_offset, uint8_t* plan_bytes, const __half* __restrict__ hidden,
     const float* __restrict__ hscale, const float* __restrict__ factors, unsigned long long* __restrict__ sum,
-    float* __restrict__ scratch, uint32_t n_ff, uint32_t n_embd, uint32_t n_experts, uint32_t n_pairs, uint32_t atomic) {
+    float* __restrict__ scratch, uint32_t n_ff, uint32_t n_embd, uint32_t n_experts, uint32_t n_pairs, uint32_t atomic,
+    const float4* __restrict__ expert_factors) {
     constexpr uint32_t NMAX = 8 * NB;
     constexpr uint32_t STAGE_BYTES = NMAX * 128;
     extern __shared__ __align__(16) uint8_t dyn_smem[];
@@ -141,11 +142,12 @@ static __device__ __forceinline__ void ares_er_down(
     const uint32_t n_blocks = n_ff >> 6;
 
     // A pair's weight carries the power of two of its row's fixed point (ares_er_sum_shift),
-    // so its products come out in the units of the row's sum.
+    // so its products come out in the units of the row's sum, and the factor of the expert's matrix.
+    const float3 by = ares_expert_factors<D>(expert_factors, item.expert);
     for (uint32_t i = threadIdx.x; i < NMAX; i += ARES_ER_THREADS) {
         const uint32_t row = i < count ? plan.pair_row()[item.first + i] : 0;
         rows_sm[i] = row;
-        weight_sm[i] = i < count ? ldexpf(plan.pair_weight()[item.first + i], ares_er_sum_shift(factors[row])) : 0.0f;
+        weight_sm[i] = i < count ? ldexpf(plan.pair_weight()[item.first + i] * by.z, ares_er_sum_shift(factors[row])) : 0.0f;
     }
     if (D::TABLE_BYTES > 0) {
         D::init(tab);
@@ -285,9 +287,9 @@ static __device__ __forceinline__ void ares_er_down(
     extern "C" __global__ void __launch_bounds__(ARES_ER_THREADS) NAME(                                        \
         const uint64_t* expert_addr, uint32_t down_offset, uint8_t* plan, const __half* hidden, const float* hscale, \
         const float* factors, unsigned long long* sum, float* scratch, uint32_t n_ff, uint32_t n_embd,        \
-        uint32_t n_experts, uint32_t n_pairs, uint32_t atomic) {                                               \
+        uint32_t n_experts, uint32_t n_pairs, uint32_t atomic, const float4* expert_factors) {                 \
         ares_er_down<D, NB, STAGES>(expert_addr, down_offset, plan, hidden, hscale, factors, sum, scratch, n_ff, \
-                                    n_embd, n_experts, n_pairs, atomic);                                       \
+                                    n_embd, n_experts, n_pairs, atomic, expert_factors);                       \
     }
 #endif  // ARES_HIP
 

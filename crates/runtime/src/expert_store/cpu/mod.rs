@@ -130,7 +130,14 @@ pub struct CpuExpert {
     pub rows: u32,
     /// Row `b`'s weight for the expert.
     pub weight: [f32; MAX_ROWS],
+    /// What the outputs of gate, up and down are multiplied by ([`ExpertFactors`]).
+    pub factors: [f32; 3],
 }
+
+/// The factors of the matrices of a layer's experts: gate, up, down and one that is not read, an
+/// entry an expert (the table the device's kernels read, `ares_cuda::ExpertTable`). `None` for a
+/// file that has none.
+pub type ExpertFactors = Option<std::sync::Arc<[[f32; 4]]>>;
 
 /// The gate types a thread measures itself in: those with a kernel written
 /// for them (IQ2_S, IQ2_XXS, IQ1_M, IQ3_XXS, IQ4_XS, Q4_K, Q5_K, Q2_0).
@@ -283,7 +290,10 @@ struct JobExpert {
     first_pair: usize,
     row: Vec<u32>,
     place: Vec<u8>,
+    /// The rows' weights, with the factor of down in them.
     weight: Vec<f32>,
+    /// The factors of gate and up.
+    factors: [f32; 2],
 }
 
 /// One expert of a job of any number of rows ([`LayerJob::with_rows`]): where its three
@@ -295,6 +305,8 @@ pub struct RowsExpert {
     pub up: *const u8,
     pub down: *const u8,
     pub rows: Vec<(u32, f32)>,
+    /// As [`CpuExpert::factors`].
+    pub factors: [f32; 3],
 }
 
 /// A task of a job.
@@ -411,13 +423,15 @@ impl LayerJob {
                     expert.rows
                 )));
             }
+            let (factors, factor) = Self::factors(kind, expert.factors)?;
             list.push(JobExpert {
                 gate: expert.gate,
                 up: expert.up,
                 down: expert.down,
                 first_pair: 0,
                 place: (0..rows.len() as u8).collect(),
-                weight: rows.iter().map(|b| expert.weight[*b as usize]).collect(),
+                weight: rows.iter().map(|b| expert.weight[*b as usize] * factor).collect(),
+                factors,
                 row: rows,
             });
         }
@@ -453,18 +467,29 @@ impl LayerJob {
                     expert.rows
                 )));
             }
+            let (factors, factor) = Self::factors(kind, expert.factors)?;
             list.push(JobExpert {
                 gate: expert.gate,
                 up: expert.up,
                 down: expert.down,
                 first_pair: 0,
                 place: (0..expert.rows.len() as u8).collect(),
-                weight: expert.rows.iter().map(|(_, w)| *w).collect(),
+                weight: expert.rows.iter().map(|(_, w)| *w * factor).collect(),
+                factors,
                 row: expert.rows.iter().map(|(row, _)| *row).collect(),
             });
         }
         // SAFETY: the caller's guarantee.
         unsafe { Self::build(kind, down, features, shape, n_rows, q, ds, sum8, planes, list) }
+    }
+
+    /// The factors of gate and up, and down's. The kernels written for a type know none of gate and
+    /// up: the types whose matrices have them (NVFP4) are decoded.
+    fn factors(kind: GateKind, [gate, up, down]: [f32; 3]) -> Result<([f32; 2], f32), CpuError> {
+        if (gate, up) != (1.0, 1.0) && !matches!(kind, GateKind::Other(_)) {
+            return Err(CpuError::Job(format!("factors ({gate}, {up}) of {}", kind.ty())));
+        }
+        Ok(([gate, up], down))
     }
 
     /// What a job reads of `act`, the activations of `n_rows` rows: the kinds of its
@@ -694,6 +719,7 @@ impl LayerJob {
                         ty,
                         expert.gate,
                         expert.up,
+                        expert.factors,
                         self.n_in,
                         tile,
                         &rows[..n],
@@ -965,6 +991,7 @@ mod tests {
                 down: m[2].as_ptr(),
                 rows,
                 weight,
+                factors: [1.0; 3],
             });
         }
         // SAFETY: the matrices are whole and outlive the job.
@@ -1052,6 +1079,7 @@ mod tests {
             down: m[2].as_ptr(),
             rows: 0b11,
             weight: [0.5; MAX_ROWS],
+            factors: [1.0; 3],
         };
         let pool = CpuPool::new(&Placement::unpinned(3), Duration::from_millis(1)).expect("a pool");
         // SAFETY: the matrices are whole and outlive both jobs.
@@ -1114,6 +1142,7 @@ mod tests {
                     up: m[1].as_ptr(),
                     down: m[2].as_ptr(),
                     rows: piece.iter().map(|r| (*r, weight(e, *r))).collect(),
+                    factors: [1.0; 3],
                 });
             }
         }
@@ -1136,6 +1165,7 @@ mod tests {
                     down: m[2].as_ptr(),
                     rows: 1,
                     weight: [weight(e, row); MAX_ROWS],
+                    factors: [1.0; 3],
                 })
                 .collect();
             let got = &wide[row as usize * n_in..(row as usize + 1) * n_in];

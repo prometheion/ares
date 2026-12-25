@@ -41,6 +41,9 @@ pub(crate) struct TypeInfo {
     /// (`kernels/q4_reads.cu`): the quantized types files use for the mixers. The others are
     /// read by the kernels that decode by the type at run time.
     pub inlined_read: bool,
+    /// Whether a file stores matrices of the type without a factor of theirs, which its kernels
+    /// apply ([`WeightPtr`](crate::WeightPtr), `UNIT` in `kernels/fp4_scales.cuh`).
+    pub factor: bool,
 }
 
 /// The tile kernels of a type (`kernels/mm_types*.cuh`).
@@ -66,6 +69,7 @@ const fn row(ty: GgmlType, decode_align: u64, exact_align: u64, tile: Tile) -> T
         flush_as_fast: false,
         rows_gate_up_table: None,
         inlined_read: false,
+        factor: false,
     }
 }
 
@@ -90,6 +94,11 @@ impl TypeInfo {
 
     const fn rows_gate_up_table(mut self, bytes: u32) -> Self {
         self.rows_gate_up_table = Some(bytes);
+        self
+    }
+
+    const fn factor(mut self) -> Self {
+        self.factor = true;
         self
     }
 
@@ -134,7 +143,7 @@ pub(crate) const TYPES: [TypeInfo; 28] = [
     row(TQ1_0,    2, 2, f16(2, 0)),
     row(TQ2_0,    2, 2, f16(2, 0)),
     row(MXFP4,    1, 1, f16(1, 0)),
-    row(NVFP4,    4, 2, f16(4, 0)),
+    row(NVFP4,    4, 2, f16(4, 0)).factor(),
     row(Q1_0,     2, 2, f16(2, 0)),
     row(Q2_0,     2, 2, f16(2, 0)).decode_rows(16),
     row(F32,      4, 0, f16(16, 0)),

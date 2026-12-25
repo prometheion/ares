@@ -7,6 +7,7 @@
 //! - the whole pass against the CPU reference, for a prompt and a text written after it;
 //! - experts uploaded for a step, read where they lie in RAM and read from the file give the bits
 //!   they give in VRAM;
+//! - factors beside NVFP4 matrices give the bits of the same values without any;
 //! - the accepted rows of a draft window give what the rows alone give;
 //! - layers recorded as CUDA graphs give the bits of their launches.
 //!
@@ -18,18 +19,19 @@
 //! Needs `ARES_TEST_CUDA=1` or `ARES_TEST_VULKAN=1`; the splits need two devices. Lines that
 //! start with `RES` are measurements.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, ExpertShape};
-use ares_gguf::Gguf;
+use ares_gguf::{Gguf, TensorInfo};
 use ares_gpu::Gpu;
 use ares_model::architectures::ARCHITECTURES;
 use ares_model::mixture::{
     InRam, MixtureGpu, ModelOptions, Options, Rows, Session, SessionOptions, Spread, Wanted,
 };
 use ares_model::qwen4exp::{Config, Weights};
-use ares_model::synthetic::{Case, made_up};
+use ares_model::synthetic::{Case, made_up, qwen4exp};
 use ares_runtime::expert_store::{Serve, StoreStats};
 use common::gpu::{TestDevice, enabled, vulkan_enabled};
 use common::helpers::{Rng, argmax, behind_the_best, rel_l2};
@@ -306,6 +308,61 @@ fn experts_change_nothing<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placeme
             _ => assert!(stats.uploads > 50 && stats.cpu_experts == 0, "{stats:?}"),
         }
         assert!(bits(&got) == bits(&want), "{what}: a logit differs from the run in VRAM");
+    }
+}
+
+/// An NVFP4 file stores its matrices without a factor each, and the experts without one each
+/// (#471): with blocks 256 times larger and factors of 2^-8, which no kernel rounds, the logits
+/// are, to the bit, those of the same values in blocks alone.
+#[test]
+fn the_factors_of_the_matrices_change_no_bit() {
+    everywhere!(factors_change_nothing);
+}
+
+fn factors_change_nothing<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placement) {
+    // The model's own file has no part in it: one round is enough.
+    if model.label != models()[0].label {
+        return;
+    }
+    let mut made = qwen4exp::Synthetic::small_kernels(11);
+    // No row so wide that its weights are below the smallest scale of a block without a factor.
+    made.shape.n_head = 4;
+    // Every tensor's values, by its name: the same in both files.
+    let decoded = |factors: bool| -> BTreeMap<String, Vec<f32>> {
+        let dir = common::TempDir::new("mixture-factors");
+        let gguf = Gguf::open(dir.file("model.gguf", &made.bytes_in_nvfp4(factors))).unwrap();
+        let values = |t: &TensorInfo| {
+            let mut values = vec![0.0f32; t.dims.as_slice().iter().product::<u64>() as usize];
+            ares_quant::dequantize(t.ty, gguf.data(t), &mut values).unwrap();
+            values
+        };
+        let held = gguf.tensors().iter().filter(|t| !t.name.ends_with(".scale"));
+        held.map(|t| {
+            let scale = gguf.tensor(&format!("{}.scale", t.name.trim_end_matches(".weight")));
+            let factor = scale.map_or(1.0, |scale| values(scale)[0]);
+            (t.name.clone(), values(t).iter().map(|v| v * factor).collect())
+        })
+        .collect()
+    };
+    for ((name, with), (_, without)) in decoded(true).iter().zip(&decoded(false)) {
+        assert!(with == without, "{name} is another matrix");
+    }
+    let run = |factors: bool, experts| {
+        let dir = common::TempDir::new("mixture-factors");
+        let path = dir.file("model.gguf", &made.bytes_in_nvfp4(factors));
+        let gguf = Gguf::open(&path).unwrap();
+        let scales = gguf.tensors().iter().filter(|t| t.name.ends_with(".scale")).count();
+        assert!(scales >= made.shape.n_layer * 3, "{scales} matrices with factors");
+        let config = Config::from_gguf(&gguf).unwrap();
+        let (label, case) = ("NVFP4".into(), model.case.clone());
+        let model = Model { label, path, case, config, _dir: dir };
+        let tokens = model.tokens(56, 31);
+        with_session::<D, _>(&model, placement, experts, |s| read(s, &tokens)).0
+    };
+    for experts in [Experts::Vram, Experts::Uploaded] {
+        let (with, without) = (run(true, experts), run(false, experts));
+        assert!(with.iter().flatten().all(|v| v.is_finite()));
+        assert!(bits(&with) == bits(&without), "{} {placement:?}, {experts:?}", D::Gpu::NAME);
     }
 }
 

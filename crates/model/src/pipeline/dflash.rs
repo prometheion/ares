@@ -286,7 +286,7 @@ impl<B: Gpu> Hooks<B> {
         let (xs, xk) = (&gear.away.stream, &gear.away.kernels);
         let (h, rows) = d.pass_layers(xk, xs, &seqs, embed)?;
         let head = &gear.head;
-        d.head_product(xk, xs, head.ty, head.range, head.ptr(), h, rows)?;
+        d.head_product(xk, xs, head.ty, head.range, head.weights(), h, rows)?;
         let list = d.own_list();
         d.pass_select(xk, xs, head.tokens(), DevicePtr::NULL, list)?;
         let drafted = d.drafted();

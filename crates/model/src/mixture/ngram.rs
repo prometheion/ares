@@ -762,6 +762,7 @@ mod tests {
             head_offset: (0..16).map(|h| h * 10_000_000).collect(),
             table_rows: 160_000_000,
             table_type: ares_core::GgmlType::Q8_0,
+            table_factor: 1.0,
         };
         assert_eq!(most_bytes(None, 16 << 20, 32768), 0);
         let rows = 32768 * 16u64;

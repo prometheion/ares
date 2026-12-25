@@ -7,10 +7,11 @@
 use ares_core::GgmlType;
 use ares_vulkan::Stream;
 
-use super::{Vulkan, vk};
+use super::{Vulkan, vk, vk_table};
 use crate::{
-    Arrival, Departure, Departures, DevicePtr, ExpertChoice, ExpertSample, ExpertShape, InRamPrice,
-    MixerMatrix, Prune, PruneLayer, PruneRule, PruneWeights, ReadWrite, Result,
+    Arrival, Departure, Departures, DevicePtr, ExpertChoice, ExpertSample, ExpertShape,
+    ExpertTable, InRamPrice, MixerMatrix, Prune, PruneLayer, PruneRule, PruneWeights, ReadWrite,
+    Result,
 };
 
 /// What a Vulkan device refuses, by name.
@@ -370,7 +371,7 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         pool: DevicePtr,
-        slot_table: DevicePtr,
+        slot_table: impl Into<ExpertTable>,
         far: Option<DevicePtr>,
         record: DevicePtr,
         act: DevicePtr,
@@ -393,7 +394,7 @@ impl crate::ExpertKernels<Vulkan> for ares_vulkan::ExpertKernels {
                 stream,
                 &vk_expert_shape(shape),
                 vk(pool),
-                vk(slot_table),
+                vk_table(slot_table.into()),
                 None,
                 vk(record),
                 vk(act),
@@ -459,7 +460,7 @@ impl crate::ExpertRowKernels<Vulkan> for ares_vulkan::ExpertRowKernels {
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: impl Into<ExpertTable>,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
@@ -473,7 +474,7 @@ impl crate::ExpertRowKernels<Vulkan> for ares_vulkan::ExpertRowKernels {
                 &shape,
                 n_rows,
                 tile,
-                vk(addresses),
+                vk_table(addresses.into()),
                 vk(plan),
                 vk(act),
                 vk(hidden),
@@ -487,7 +488,7 @@ impl crate::ExpertRowKernels<Vulkan> for ares_vulkan::ExpertRowKernels {
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: impl Into<ExpertTable>,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
@@ -502,7 +503,7 @@ impl crate::ExpertRowKernels<Vulkan> for ares_vulkan::ExpertRowKernels {
                 &shape,
                 n_rows,
                 tile,
-                vk(addresses),
+                vk_table(addresses.into()),
                 vk(plan),
                 vk(act),
                 vk(hidden),

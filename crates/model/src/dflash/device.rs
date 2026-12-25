@@ -41,7 +41,7 @@ use ares_cuda::{MAX_BATCH, WeightRange};
 use ares_gpu::{
     ActivationForm, Cuda, DFLASH_ATTEND_QUERIES, DFLASH_HEAD_DIM, DFLASH_MAX_BLOCK,
     DFLASH_MAX_RANK, DFLASH_MAX_TOP_K, DevicePtr, DflashSelect, DflashSeq, Gpu, GpuDevice,
-    LayoutSummary, Precision, PrefillPath, Ring, Selector, WeightLayout,
+    LayoutSummary, Precision, PrefillPath, Ring, Selector, WeightLayout, WeightPtr,
 };
 use ares_gpu::{
     DeviceBuffer as _, DflashKernels as _, Event as _, Kernels as _, PinnedBuffer as _, Stream as _,
@@ -63,6 +63,8 @@ struct DMat {
     /// What the size of a float matrix's weights leaves of the tile kernels (a matrix in the
     /// file's layout).
     range: WeightRange,
+    /// What the outputs of its products are multiplied by ([`Matrix::factor`]).
+    factor: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -513,6 +515,7 @@ impl<B: Gpu> Drafter<B> {
                     at: put(m.bytes())?,
                     layout: WeightLayout::File,
                     range: WeightRange::of(ty, m.bytes()),
+                    factor: m.factor(),
                 });
             }
             let size = B::Kernels::layout_bytes(ty, WeightLayout::Device, n_out, n_in)
@@ -543,7 +546,8 @@ impl<B: Gpu> Drafter<B> {
             }
             // The place of the file form is written again by the next tensor.
             stream.synchronize()?;
-            Ok(DMat { ty, n_in, n_out, at, layout: WeightLayout::Device, range: WeightRange::Any })
+            let (layout, range) = (WeightLayout::Device, WeightRange::Any);
+            Ok(DMat { ty, n_in, n_out, at, layout, range, factor: m.factor() })
         };
         // The fusion in one matrix per tap: the columns of each tap are whole
         // blocks of every row.
@@ -562,7 +566,8 @@ impl<B: Gpu> Drafter<B> {
                     &fc.bytes()[r * row_bytes + t * seg..r * row_bytes + (t + 1) * seg],
                 );
             }
-            fc_parts.push(mat(&Matrix::new(fc.ty(), fc.rows(), c.n_embd, &bytes))?);
+            let part = Matrix::new(fc.ty(), fc.rows(), c.n_embd, &bytes).with_factor(fc.factor());
+            fc_parts.push(mat(&part)?);
         }
         let selector_hidden = mat(&w.selector_hidden)?;
         let mut layers = Vec::with_capacity(c.n_layer);
@@ -741,7 +746,7 @@ impl<B: Gpu> Drafter<B> {
         rows: u32,
         y: DevicePtr,
     ) -> Result<(), ModelError> {
-        let w = self.weight(m.at);
+        let w = WeightPtr { at: self.weight(m.at), factor: m.factor };
         if m.layout == WeightLayout::File {
             return self.product_at(kernels, stream, m.ty, m.range, w, m.n_in, m.n_out, x, rows, y);
         }
@@ -778,7 +783,7 @@ impl<B: Gpu> Drafter<B> {
         stream: &B::Stream,
         ty: GgmlType,
         range: WeightRange,
-        w: DevicePtr,
+        w: WeightPtr,
         n_in: u32,
         n_out: u32,
         x: DevicePtr,
@@ -827,7 +832,7 @@ impl<B: Gpu> Drafter<B> {
         stream: &B::Stream,
         ty: GgmlType,
         range: WeightRange,
-        w: DevicePtr,
+        w: WeightPtr,
         h: DevicePtr,
         rows: u32,
     ) -> Result<(), ModelError> {

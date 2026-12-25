@@ -378,6 +378,7 @@ mod tests {
             head_offset,
             table_rows: 320001536,
             table_type: ares_core::GgmlType::IQ4_NL,
+            table_factor: 1.0,
         }
     }
 

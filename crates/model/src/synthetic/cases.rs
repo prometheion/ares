@@ -21,6 +21,9 @@ pub struct Case {
     /// How far the pipelines' logits may be from the reference's, relative: what the kernels
     /// round for this model, with room.
     pub logits_within: f64,
+    /// How far behind the best token of the reference, in parts of its logits' RMS, a pick of the
+    /// served products may be, whose activations are rounded to 8 bits.
+    pub picks_within: f64,
     held_to: HeldTo,
 }
 
@@ -65,6 +68,9 @@ impl Case {
     }
 }
 
+/// [`Case::picks_within`] of most models.
+const PICKS: f64 = 0.13;
+
 /// The made-up models of `architecture`, by its name in the table
 /// ([`crate::architectures::ARCHITECTURES`]). An architecture without any fails the suites.
 pub fn made_up(architecture: &str) -> Vec<Case> {
@@ -104,7 +110,7 @@ fn without_norms(w: &mut Tensors<'_>) {
 fn muse_glimmer_cases() -> Vec<Case> {
     let case = |name, held_to| {
         let file = muse::Shape::kernels().bytes();
-        Case { name, file, cells: 560, logits_within: 5e-2, held_to }
+        Case { name, file, cells: 560, logits_within: 5e-2, picks_within: PICKS, held_to }
     };
     let reference = |gguf: &Gguf, tokens: &[u32]| {
         use muse_glimmer::{Config, LogitRows, Reference, SequenceState, Weights};
@@ -157,7 +163,9 @@ fn qwen35_cases() -> Vec<Case> {
             Trace { logits: rows(&window.logits, config.n_vocab), hidden: window.hidden }
         };
         let held_to = held_to.unwrap_or(HeldTo::Architecture(reference));
-        Case { name, file, cells: 560, logits_within: 1e-1, held_to }
+        // Four bits make another model of the same numbers, whose picks are closer together.
+        let picks_within = if matrix_type == GgmlType::NVFP4 { 2.0 * PICKS } else { PICKS };
+        Case { name, file, cells: 560, logits_within: 1e-1, picks_within, held_to }
     };
     let case = |name, interval, ty| made(name, interval, ty, None);
     vec![
@@ -171,6 +179,8 @@ fn qwen35_cases() -> Vec<Case> {
         case("attention", 1, GgmlType::F32),
         case("recurrent and attention", 2, GgmlType::F32),
         case("recurrent and attention in Q8_0", 2, GgmlType::Q8_0),
+        // Every matrix with a factor of its own.
+        case("recurrent and attention in NVFP4", 2, GgmlType::NVFP4),
     ]
 }
 
@@ -187,7 +197,8 @@ fn qwen4exp_cases() -> Vec<Case> {
                 .unwrap();
             Trace { logits: rows(&window.logits, config.n_vocab), hidden: window.residual }
         };
-        Case { name, file, cells, logits_within, held_to: HeldTo::Architecture(reference) }
+        let held_to = HeldTo::Architecture(reference);
+        Case { name, file, cells, logits_within, picks_within: PICKS, held_to }
     };
     let shape = qwen4::Shape::small_dense_kernels();
     let dense = qwen4::Synthetic { shape, ..qwen4::Synthetic::small(7) };
@@ -195,6 +206,9 @@ fn qwen4exp_cases() -> Vec<Case> {
     // rows can pick, so that a tier smaller than that misses some.
     let mut mixture = qwen4::Synthetic::small_kernels(5);
     mixture.shape.n_expert = 96;
+    // A mixture as llama.cpp's converter makes one: the experts of NVFP4 with a factor each, and
+    // the n-gram table in FP8 with its own.
+    let nvfp4 = qwen4::Synthetic { lazy_type: Some(GgmlType::F8_E4M3), ..mixture.clone() };
     vec![
         case("streams, a dense part and an indexer", dense.bytes(), 300, 5e-2),
         case(
@@ -202,6 +216,12 @@ fn qwen4exp_cases() -> Vec<Case> {
             mixture.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0),
             64,
             0.2,
+        ),
+        case(
+            "the same in NVFP4 with factors",
+            nvfp4.bytes_with_experts(GgmlType::NVFP4, GgmlType::NVFP4),
+            64,
+            0.35,
         ),
     ]
 }

@@ -24,8 +24,9 @@ use ares_gguf::{Gguf, GgufBuilder};
 use crate::architectures::BlockForm;
 pub use crate::files::{ExpertStack, Matrix};
 use crate::files::{FileError, Table};
-use crate::qwen4exp::config::{Config, FeedForward, NGRAM_TABLE};
+use crate::qwen4exp::config::{Config, FeedForward, NGRAM_TABLE, NGRAM_TABLE_SCALE, Ngram};
 use crate::qwen4exp::error::{Error, Result};
+use ares_runtime::expert_store::cpu::ExpertFactors;
 
 /// What a tensor of the file that the table does not take is not part of.
 const OF: &str = "the qwen4exp architecture";
@@ -39,6 +40,7 @@ pub struct NgramTable<'g> {
     row_dim: usize,
     row_bytes: usize,
     data: &'g [u8],
+    factor: f32,
 }
 
 impl<'g> NgramTable<'g> {
@@ -77,6 +79,9 @@ impl<'g> NgramTable<'g> {
         assert_eq!(out.len(), self.row_dim, "a row has {} values", self.row_dim);
         ares_quant::dequantize(self.ty, self.row_bytes(row), out)
             .expect("the type and length of the rows were checked when the table was built");
+        if self.factor != 1.0 {
+            out.iter_mut().for_each(|v| *v *= self.factor);
+        }
     }
 }
 
@@ -93,6 +98,18 @@ pub struct StreamMixer<'g> {
     /// Write-back weights, `D` to `hc` (`hc_*_inject.weight`); `None` for the
     /// final mixer in front of the output head.
     pub inject: Option<Matrix<'g>>,
+}
+
+impl Moe<'_> {
+    /// The factors of the routed experts' matrices as the kernels read them
+    /// ([`ExpertFactors`]): `None` where the file has none.
+    pub fn factors(&self) -> ExpertFactors {
+        let stacks = [&self.gate, &self.up, &self.down];
+        stacks.iter().any(|s| s.has_factors()).then(|| {
+            let of = |e: usize| [self.gate.factor(e), self.up.factor(e), self.down.factor(e), 1.0];
+            (0..self.gate.n_expert()).map(of).collect()
+        })
+    }
 }
 
 /// The mixture of experts of one layer.
@@ -283,7 +300,7 @@ impl<'g> Weights<'g> {
             inject: None,
         };
         let ngram_table = match &c.ngram {
-            Some(ngram) => Some(ngram_table(t, ngram.row_dim, ngram.table_rows)?),
+            Some(ngram) => Some(ngram_table(t, ngram)?),
             None => None,
         };
 
@@ -744,11 +761,14 @@ fn norm_plus_one(t: &mut Table<'_>, name: &str, len: usize) -> Result<Vec<f32>> 
     Ok(w)
 }
 
-fn ngram_table<'g>(t: &mut Table<'g>, row_dim: usize, rows: u64) -> Result<NgramTable<'g>> {
+fn ngram_table<'g>(t: &mut Table<'g>, ngram: &Ngram) -> Result<NgramTable<'g>> {
+    let (row_dim, rows, factor) = (ngram.row_dim, ngram.table_rows, ngram.table_factor);
     let info = t.info(NGRAM_TABLE, &[row_dim as u64, rows])?;
+    // The configuration read it.
+    t.find(NGRAM_TABLE_SCALE, &[1])?;
     let data = t.rows(info, row_dim, rows)?;
     let row_bytes = data.len() / rows as usize;
-    Ok(NgramTable { ty: info.ty, rows, row_dim, row_bytes, data })
+    Ok(NgramTable { ty: info.ty, rows, row_dim, row_bytes, data, factor })
 }
 
 fn stream_mixer<'g>(
@@ -766,11 +786,13 @@ fn stream_mixer<'g>(
         wide,
         [c.mixer_rank, c.n_stream],
     )?;
+    let up = t.matrix(&name("up"), c.mixer_rank, wide)?;
     Ok(StreamMixer {
         norm: t.vector(&name("norm"), wide)?,
-        down,
-        up: t.matrix(&name("up"), c.mixer_rank, wide)?,
-        inject: Some(inject),
+        // The fused read of a mixer knows no factors.
+        down: t.plain(down)?,
+        up: t.plain(up)?,
+        inject: Some(t.plain(inject)?),
     })
 }
 

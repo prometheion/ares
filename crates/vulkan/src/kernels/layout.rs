@@ -25,7 +25,7 @@ use ares_core::GgmlType;
 use super::{Kernels, MAX_BATCH};
 use crate::device::{ComponentType, Device};
 use crate::error::{Error, Result};
-use crate::memory::{DeviceBuffer, DevicePtr};
+use crate::memory::{DeviceBuffer, DevicePtr, WeightPtr};
 use crate::module::{Args, Lazy, Module};
 use crate::prefill::{Precision, PrefillPath, has_shape};
 use crate::stream::{Event, Stream};
@@ -600,13 +600,14 @@ impl Kernels {
         ty: GgmlType,
         layout: Layout,
         precision: Precision,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
         n_out: u32,
         n_rows: u32,
     ) -> Result<()> {
+        let w = w.into();
         match layout {
             Layout::File => match self.file_path(ty, precision, n_rows)? {
                 // SAFETY: the caller's guarantee is the one of the function it forwards to.
@@ -617,9 +618,11 @@ impl Kernels {
                 },
             },
             Layout::Device => {
+                // No type whose matrices have a factor has a device layout.
+                crate::weights::check_factor(ty, w.factor)?;
                 let shape = self.layout_table(ty)?.shape(precision, n_rows);
                 // SAFETY: the caller's guarantee.
-                unsafe { self.layout_launch(stream, ty, shape, w, act, y, n_in, n_out, n_rows) }
+                unsafe { self.layout_launch(stream, ty, shape, w.at, act, y, n_in, n_out, n_rows) }
             }
         }
     }

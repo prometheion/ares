@@ -307,6 +307,7 @@ fn ngram_step<B: Gpu>(device: &B::Device) -> Written {
         heads: 2,
         row_dim: 32,
         ty: GgmlType::Q8_0,
+        factor: 1.0,
         conv_kernel: 4,
         dilation: 3,
     };

@@ -12,7 +12,8 @@
 //! they lie in RAM (`far`, and so the price of one, #214).
 
 use crate::{
-    DevicePtr, ExpertChoice, ExpertSample, ExpertShape, Gpu, InRamPrice, Prune, PruneLayer, Result,
+    DevicePtr, ExpertChoice, ExpertSample, ExpertShape, ExpertTable, Gpu, InRamPrice, Prune,
+    PruneLayer, Result,
 };
 
 /// The router and the decode kernels of the experts on a device, with
@@ -142,7 +143,7 @@ pub trait ExpertKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         stream: &B::Stream,
         shape: &ExpertShape,
         pool: DevicePtr,
-        slot_table: DevicePtr,
+        slot_table: impl Into<ExpertTable>,
         far: Option<DevicePtr>,
         record: DevicePtr,
         act: DevicePtr,
@@ -193,7 +194,7 @@ pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: impl Into<ExpertTable>,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
@@ -204,7 +205,7 @@ pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: impl Into<ExpertTable>,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
@@ -234,12 +235,13 @@ pub trait ExpertRowKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Size
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: impl Into<ExpertTable>,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
         sum: DevicePtr,
     ) -> Result<()> {
+        let addresses = addresses.into();
         // SAFETY: the caller's guarantee covers both launches.
         unsafe {
             self.rows_gate_up(stream, shape, n_rows, tile, addresses, plan, act, hidden)?;

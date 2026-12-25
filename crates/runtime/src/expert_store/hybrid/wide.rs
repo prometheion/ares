@@ -188,6 +188,7 @@ impl<D: SlotDevice> ExpertStore<D> {
                     gate: at.gate,
                     up: at.up,
                     down: at.down,
+                    factors: at.factors,
                     rows: piece
                         .iter()
                         .map(|(row, w)| (rows.binary_search(row).expect("a row") as u32, *w))

@@ -42,6 +42,7 @@
 
 #include "common.cuh"
 #include <type_traits>
+#include "fp4_scales.cuh"
 
 #include "layer_math.cuh"
 #include "quantize_act.cuh"
@@ -169,12 +170,13 @@ struct AresUnroll<T, std::void_t<decltype(T::UNROLL)>> {
 // `ad` the (d, s) pairs of the activations. With `scale` (not null) each output of batch
 // row b is multiplied by sigmoid(scale[b]), as ares_q4_gate_scale does (q4_mixer.cuh): the
 // shared expert of qwen4exp, scaled by its scalar gate as its down product is written
-// (mmvq_two.cu). The plain kernels pass a null constant, which the compiler folds away.
+// (mmvq_two.cu). The plain kernels pass a null constant, which the compiler folds away. Every
+// output is multiplied by the matrix's `factor` where the type has one (fp4_scales.cuh).
 template <class T, int WARPS, int ROWS>
 static __device__ __forceinline__ void ares_mmvq_tile(
     const uint8_t* __restrict__ w, const int8_t* __restrict__ aq, const float2* __restrict__ ad,
     float* __restrict__ y, uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t tile,
-    const uint8_t* smem, const float* __restrict__ scale) {
+    const uint8_t* smem, const float* __restrict__ scale, float factor) {
     static_assert(32 % T::LANES == 0, "a block is shared by whole lanes of a warp");
     const uint32_t warp = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31;
@@ -262,7 +264,10 @@ static __device__ __forceinline__ void ares_mmvq_tile(
     #pragma unroll
             for (int b = 0; b < ARES_MAX_BATCH; b++) {
                 if (b < static_cast<int>(n_batch)) {
-                    const float total = ares_warp_sum(acc[r][b]);
+                    float total = ares_warp_sum(acc[r][b]);
+                    if constexpr (AresFactor<T>::value) {
+                        total *= factor * AresFactor<T>::UNIT;
+                    }
                     if (lane == 0 && row0 + r < n_out) {
                         y[static_cast<size_t>(b) * n_out + row0 + r] =
                             scale == nullptr ? total : total * ares_sigmoid(scale[b]);
@@ -278,13 +283,14 @@ static __device__ __forceinline__ void ares_mmvq_tile(
 //   w   n_out rows of n_in / BLOCK_VALUES blocks, 16-byte aligned
 //   aq  the int8 values of the quantized activations (n_batch rows of n_in)
 //   y   n_batch rows of n_out f32 values
+//   factor  what the outputs are multiplied by, for a type whose matrices have one
 //
 // Grid: ceil(n_out / (WARPS * ROWS)) blocks of WARPS * 32 threads; for a type that walks
 // (ARES_MMVQ_WALK_TABLE_BYTES) up to that many, each block taking several tiles of rows.
 template <class T, int WARPS, int ROWS>
 static __device__ __forceinline__ void ares_mmvq(
     const uint8_t* __restrict__ w, const int8_t* __restrict__ aq, float* __restrict__ y,
-    uint32_t n_in, uint32_t n_out, uint32_t n_batch) {
+    uint32_t n_in, uint32_t n_out, uint32_t n_batch, float factor) {
     // A codebook goes to shared memory once per thread block: lookups with a
     // different index in every lane are conflict-limited there and would touch
     // many cache lines in global memory.
@@ -301,7 +307,7 @@ static __device__ __forceinline__ void ares_mmvq(
     // grid, so that a grid smaller than the matrix amortises the codebook copy.
     const uint32_t n_tiles = (n_out + WARPS * ROWS - 1) / (WARPS * ROWS);
     const auto rows_of_tile = [&](const uint32_t tile) {
-        ares_mmvq_tile<T, WARPS, ROWS>(w, aq, ad, y, n_in, n_out, n_batch, tile, smem, nullptr);
+        ares_mmvq_tile<T, WARPS, ROWS>(w, aq, ad, y, n_in, n_out, n_batch, tile, smem, nullptr, factor);
     };
     // Only the types with a large codebook walk several tiles per block (the launch of
     // the others has a block for every tile, and the loop would cost them registers).
@@ -333,6 +339,6 @@ static __device__ __forceinline__ void ares_mmvq(
 #define ARES_MMVQ_KERNEL(NAME, T)                                                              \
     extern "C" __global__ void __launch_bounds__(ARES_MMVQ_WARPS * 32) NAME(                  \
         const uint8_t* w, const int8_t* aq, float* y, uint32_t n_in, uint32_t n_out,         \
-        uint32_t n_batch) {                                                                   \
-        ares_mmvq<T, ARES_MMVQ_WARPS, ARES_MMVQ_ROWS>(w, aq, y, n_in, n_out, n_batch);          \
+        uint32_t n_batch, float factor) {                                                     \
+        ares_mmvq<T, ARES_MMVQ_WARPS, ARES_MMVQ_ROWS>(w, aq, y, n_in, n_out, n_batch, factor);  \
     }

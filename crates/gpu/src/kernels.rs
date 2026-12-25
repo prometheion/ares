@@ -6,7 +6,7 @@ use ares_core::GgmlType;
 use crate::WeightLayout;
 use crate::{
     ActivationForm, DevicePtr, Gpu, MatvecTwo, Precision, PrefillChoice, PrefillFamily,
-    PrefillPath, Result,
+    PrefillPath, Result, WeightPtr,
 };
 
 /// The weight kernels of a device (`ares_cuda::Kernels`, `ares_vulkan::Kernels`). The
@@ -210,7 +210,7 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         &self,
         stream: &B::Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -232,7 +232,7 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         &self,
         stream: &B::Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -322,7 +322,7 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         stream: &B::Stream,
         ty: GgmlType,
         path: PrefillPath,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -401,7 +401,7 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         ty: GgmlType,
         layout: WeightLayout,
         precision: Precision,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,

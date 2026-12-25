@@ -534,7 +534,8 @@ fn placements_match<D: TestDevice>(model: &Model, prompt: usize, written: usize)
                 picks.len(),
                 digest(picks.iter().copied())
             );
-            assert!(worst < 0.13, "{what}: a pick is {worst:.3} of the RMS behind the best");
+            let within = model.case.picks_within;
+            assert!(worst < within, "{what}: a pick is {worst:.3} of the RMS behind the best");
         }
     }
 }

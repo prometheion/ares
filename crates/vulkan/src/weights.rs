@@ -11,7 +11,7 @@ use std::sync::Arc;
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::kernels::MAX_BATCH;
-use crate::memory::{DeviceBuffer, DevicePtr};
+use crate::memory::{DeviceBuffer, DevicePtr, WeightPtr};
 use crate::module::{Args, Function, Lazy, Module};
 use crate::stream::Stream;
 
@@ -177,6 +177,18 @@ pub(crate) fn has_fast_matvec(ty: GgmlType) -> bool {
     FAST_TYPES.iter().any(|(t, ..)| *t == ty)
 }
 
+/// Only the kernels of NVFP4, whose matrices carry a factor in a file, apply one (`ARES_UNIT` in
+/// the shaders).
+pub(crate) fn check_factor(ty: GgmlType, factor: f32) -> Result<()> {
+    if factor == 1.0 || ty == GgmlType::NVFP4 {
+        return Ok(());
+    }
+    Err(Error::invalid(
+        "weight matrix",
+        format!("the kernels of {ty} apply no factor ({factor}) of a matrix"),
+    ))
+}
+
 fn check_batch(n_batch: u32) -> Result<()> {
     if n_batch == 0 || n_batch > MAX_BATCH {
         return Err(Error::invalid(
@@ -305,7 +317,7 @@ impl Quantized {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: WeightPtr,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -340,16 +352,18 @@ impl Quantized {
         if n_out == 0 {
             return Ok(());
         }
-        check_alignment("weight matrix", w, *align)?;
+        check_alignment("weight matrix", w.at, *align)?;
+        check_factor(ty, w.factor)?;
         check_alignment("quantized activations", q, 16)?;
         // The float kernels need no codebook, and read the f32 values behind the codes.
         let args = if *acts == Acts::Float {
             let values = ares_quant::act::Layout::of(u64::from(n_in) * u64::from(n_batch));
-            Args::new().ptr(w).ptr(q.offset(values.values_at)).ptr(y)
+            Args::new().ptr(w.at).ptr(q.offset(values.values_at)).ptr(y)
         } else {
-            Args::new().ptr(w).ptr(q).ptr(y).ptr(self.tables.ptr())
+            Args::new().ptr(w.at).ptr(q).ptr(y).ptr(self.tables.ptr())
         };
         let args = args.u32(n_in).u32(n_out).u32(n_batch);
+        let args = if *acts == Acts::Float { args } else { args.f32(w.factor) };
         let groups = n_out.div_ceil(*rows_per_group);
         // SAFETY: the argument list matches the mmvq_* shaders; the ranges are the
         // caller's guarantee.
@@ -364,7 +378,7 @@ impl Quantized {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: WeightPtr,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -396,16 +410,18 @@ impl Quantized {
         }
         check_alignment("activations", q, 16)?;
         // The decoder reads the f16 scales as 16-bit words (weight_value.glsl).
-        check_alignment("weights", w, 2)?;
+        check_alignment("weights", w.at, 2)?;
+        check_factor(ty, w.factor)?;
         let values = ares_quant::act::Layout::of(u64::from(n_in) * u64::from(n_batch));
         let args = Args::new()
-            .ptr(w)
+            .ptr(w.at)
             .ptr(q.offset(values.values_at))
             .ptr(y)
             .u32(n_in)
             .u32(n_out)
             .u32(n_batch)
-            .ptr(self.tables.ptr());
+            .ptr(self.tables.ptr())
+            .f32(w.factor);
         let groups = n_out.div_ceil(*rows_per_group);
         // SAFETY: the argument list matches mmvx.glsl (mmvf.glsl's with `tables`); the ranges are the
         // caller's guarantee.
