@@ -1516,11 +1516,11 @@ impl Conductor {
     /// The rows of a piece, the step for prompts while another request waits, with the
     /// deepest prompt at `deepest` cells: within the model's own memory, and as large as fits
     /// the time bound by the price of a step (cut until it does, by [`smaller_piece`]; a price
-    /// not yet measured fits). A size that was given up runs no more, so nothing would correct its price: once it
-    /// is old, the size next to the one that fits is tried again where it fits at the price to
-    /// try it at ([`PriceTable::trial_ms`]), and the step that runs measures it. Only the next
-    /// one: a size many times the one that fits would hold the others up for as many times the
-    /// bound.
+    /// not yet measured fits). A size that was given up runs no more, so nothing would correct
+    /// its price: once it is old, the size next to the one that fits is tried again where it
+    /// fits at the price to try it at ([`PriceTable::trial_ms`]), and the step that runs
+    /// measures it. Only the next one: a size many times the one that fits would hold the
+    /// others up for as many times the bound.
     fn piece_rows(&self, deepest: u64) -> u32 {
         let (span, prices) = (self.span, &self.prompt_prices);
         let dear = |ms: Option<f64>| ms.is_some_and(|ms| ms > self.config.piece_ms);
