@@ -6,8 +6,9 @@
 
 #![allow(dead_code)] // every test file uses some of it
 
+use ares_api::{Json, Tool, ToolCall};
 use ares_gguf::{Gguf, GgufBuilder};
-use ares_tokenizer::Tokenizer;
+use ares_tokenizer::{ChatOptions, Message, Tokenizer};
 
 pub const HE: u32 = 256;
 pub const LL: u32 = 257;
@@ -304,4 +305,102 @@ pub fn synthetic_qwen35_parts() -> (ModelFile, Gguf, Tokenizer) {
     let gguf = Gguf::open(&*file).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
     (file, gguf, tokenizer)
+}
+
+/// The member `key` of a JSON object.
+pub fn get<'a>(json: &'a Json, key: &str) -> Option<&'a Json> {
+    match json {
+        Json::Object(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+fn json_string(json: Option<&Json>) -> Option<String> {
+    match json {
+        Some(Json::String(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// What a request asks a template to render.
+pub type Asked = (Vec<Message>, Vec<Tool>, ChatOptions);
+
+/// The messages, tools and options of a request in the shape of the OpenAI API. `None` for a
+/// request that has no counterpart here (images), `Some(Err)` for one the server refuses before
+/// the template (arguments of a call that are not JSON).
+pub fn request(body: &Json) -> Option<Result<Asked, String>> {
+    let Some(Json::Array(list)) = get(body, "messages") else { return None };
+    let mut messages = Vec::new();
+    for item in list {
+        let mut message = Message { role: json_string(get(item, "role"))?, ..Message::default() };
+        match get(item, "content") {
+            Some(Json::String(text)) => message.content = text.clone(),
+            // Text parts are joined as they are, as the server joins the parts of a message
+            // without images (`openai/request.rs`, `content`) and as the template joins them in
+            // llama.cpp; a part of another kind (an image) has no counterpart here.
+            Some(Json::Array(parts)) => {
+                for part in parts {
+                    match (get(part, "type"), get(part, "text")) {
+                        (Some(Json::String(kind)), Some(Json::String(text))) if kind == "text" => {
+                            message.content.push_str(text)
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(Json::Array(calls)) = get(item, "tool_calls") {
+            for call in calls {
+                let function = get(call, "function")?;
+                let arguments = match get(function, "arguments")? {
+                    Json::String(text) => match serde_json::from_str(text) {
+                        Ok(arguments) => arguments,
+                        Err(e) => return Some(Err(format!("arguments that are not JSON: {e}"))),
+                    },
+                    other => other.clone(),
+                };
+                message.tool_calls.push(ToolCall {
+                    id: json_string(get(call, "id")),
+                    name: json_string(get(function, "name"))?,
+                    arguments,
+                });
+            }
+        }
+        message.reasoning_content = json_string(get(item, "reasoning_content")).unwrap_or_default();
+        message.name = json_string(get(item, "name")).unwrap_or_default();
+        message.tool_call_id = json_string(get(item, "tool_call_id")).unwrap_or_default();
+        messages.push(message);
+    }
+    let mut tools = Vec::new();
+    if let Some(Json::Array(list)) = get(body, "tools") {
+        for tool in list {
+            let function = get(tool, "function")?;
+            tools.push(Tool {
+                name: json_string(get(function, "name"))?,
+                description: json_string(get(function, "description")).unwrap_or_default(),
+                parameters: get(function, "parameters").cloned().unwrap_or(Json::Object(vec![])),
+            });
+        }
+    }
+    let mut options = ChatOptions::default();
+    if let Some(Json::Bool(false)) = get(body, "add_generation_prompt") {
+        options.add_generation_prompt = false;
+    }
+    if let Some(Json::Object(kwargs)) = get(body, "chat_template_kwargs") {
+        for (key, value) in kwargs {
+            if let (true, Json::Bool(on)) = (key == "enable_thinking", value) {
+                options.enable_thinking = *on;
+            }
+            options.variables.push((key.clone(), value.clone()));
+        }
+    }
+    Some(Ok((messages, tools, options)))
+}
+
+/// FNV-1a over the bytes, which names a fixture and stands for a prompt in one.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01B3))
 }

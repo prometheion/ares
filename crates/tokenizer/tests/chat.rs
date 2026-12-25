@@ -277,31 +277,25 @@ fn turns_raise_exception_into_an_error_with_its_message() {
 #[test]
 fn refuses_templates_that_use_what_is_not_supported_and_says_what_and_where() {
     let cases = [
-        ("{{ x | upper }}", "the filter 'upper'"),
-        ("{{ x | title }}", "the filter 'title'"),
-        ("{{ x is divisibleby 2 }}", "the test 'divisibleby'"),
-        ("a\n{{ x.upper() }}", "the method '.upper()'"),
-        ("{{ range(3) }}", "the function 'range'"),
+        ("{{ x | wordwrap }}", "the filter 'wordwrap'"),
+        ("{{ x is callable }}", "the test 'callable'"),
+        ("a\n{{ x.append(1) }}", "the method '.append()'"),
+        ("{{ lipsum() }}", "the function 'lipsum'"),
         ("{{ date_string }}", "'date_string'"),
-        ("{{ a // b }}", "an arithmetic operator"),
-        ("{{ a / b }}", "an arithmetic operator"),
-        ("{{ a % b }}", "an arithmetic operator"),
-        ("{{ a ** b }}", "an arithmetic operator"),
-        ("{{ 1 < a < 3 }}", "a chained comparison"),
-        ("{{ a[1:2] }}", "a slice other than"),
-        ("{{ a[::2] }}", "a slice other than"),
+        ("{{ a ** b }}", "the operator **"),
+        ("{{ a < b in c }}", "'in' in a chain of comparisons"),
         ("{{ x.items }}", "'.items' without calling it"),
         ("{{ schema.keys }}", "'.keys' without calling it"),
-        ("{% set x %}y{% endset %}", "a set block"),
         ("{% with a = 1 %}{{ a }}{% endwith %}", "a with block"),
-        ("{% filter upper %}x{% endfilter %}", "a filter block"),
+        ("{% do x.append(1) %}", "a do statement"),
         (
-            "{% macro m(a) %}{{ a }}{% endmacro %}{{ m(a=1) }}",
-            "keyword arguments in a call of the macro 'm'",
+            "{% for i in x %}{% set y %}{% break %}{% endset %}{% endfor %}",
+            "a break or continue that is not directly in a loop",
         ),
-        ("{{ 'a' if x }}", "a conditional expression without else"),
-        ("{{ f(*args) }}", "the function 'f'"),
-        ("{{ strftime_now('%Y') }}", "without an `if strftime_now is defined` guard"),
+        ("{{ f(*args) }}", "an argument list with * or **"),
+        ("{{ x | map('wordwrap') }}", "the filter 'wordwrap'"),
+        ("{{ x | map(f) }}", "a filter it does not spell out"),
+        ("{{ x | selectattr('a', 'callable') }}", "the test 'callable'"),
     ];
     for (template, what) in cases {
         match ChatTemplate::new(template, "", "") {
@@ -317,9 +311,7 @@ fn refuses_templates_that_use_what_is_not_supported_and_says_what_and_where() {
         "{% include 'x' %}",
         "{% extends 'x' %}",
         "{% import 'x' as y %}",
-        "{% for i in x %}{% break %}{% endfor %}",
         "{% call m() %}x{% endcall %}",
-        "{% do x %}",
     ] {
         let error = ChatTemplate::new(template, "", "").unwrap_err();
         assert!(
@@ -362,13 +354,6 @@ fn reads_a_list_backwards_without_failing_on_an_empty_one() {
         .unwrap(),
         "[tool,assistant,user,][][3]"
     );
-    // Only that slice is supported, and only on a list: a string is refused when it is read.
-    let on_string = "{{ x[::-1] }}";
-    let options = ChatOptions {
-        variables: vec![("x".into(), Json::String("abc".into()))],
-        ..ChatOptions::default()
-    };
-    assert!(matches!(render(on_string, &[user("x")], &options), Err(ChatError::Render(_))));
 }
 
 #[test]
@@ -432,27 +417,30 @@ fn unique_keeps_values_of_different_types_apart_and_join_defaults_empty() {
     assert_eq!(r("{{ ['a', 'b', 'c'] | join }}|{{ ['a', 'b'] | join('-') }}"), "abc|a-b");
 }
 
+/// `strftime_now` is not defined, so a template that asks first leaves the clock out, as it did
+/// before the function was there. One that calls it without asking gets the date.
 #[test]
-fn strftime_now_must_be_guarded_by_its_defined_test() {
+fn a_template_that_asks_for_the_clock_goes_without() {
     let output = render(
         "{% if strftime_now is defined %}{{ strftime_now('%Y') }}{% else %}no clock{% endif %}\
-         |{{ strftime_now('%Y') if strftime_now is defined else 'none' }}",
+         |{{ strftime_now('%Y') if strftime_now is defined else 'none' }}\
+         |{% if date_string is not defined %}{% set date_string = '26 Jul 2024' %}{% endif %}\
+         {{ date_string }}",
         &[user("x")],
         &no_prompt(),
     )
     .unwrap();
-    assert_eq!(output, "no clock|none");
-    for template in [
-        "{{ strftime_now('%Y') }}",
-        "{% if true %}{{ strftime_now('%Y') }}{% endif %}",
-        "{{ 'x' if strftime_now is defined else strftime_now('%Y') }}",
-    ] {
-        let error = ChatTemplate::new(template, "", "").unwrap_err();
-        assert!(
-            matches!(&error, ChatError::Unsupported { what, .. } if what.contains("strftime_now")),
-            "{template:?}: {error}"
-        );
+    assert_eq!(output, "no clock|none|26 Jul 2024");
+    // A format that is not known matters only where the call runs.
+    for call in ["strftime_now(date_format)", "strftime_now('%c')"] {
+        let asked = format!("{{% if strftime_now is defined %}}{{{{ {call} }}}}{{% endif %}}ok");
+        assert_eq!(render(&asked, &[user("x")], &no_prompt()).unwrap(), "ok");
     }
+    let error = render("{{ strftime_now('%c') }}", &[user("x")], &no_prompt()).unwrap_err();
+    assert!(error.to_string().contains("'%c' in the format of 'strftime_now'"), "{error}");
+    let date = render("{{ strftime_now('%Y-%m-%d') }}", &[user("x")], &no_prompt()).unwrap();
+    let year: u32 = date.split('-').next().unwrap().parse().unwrap();
+    assert!(date.len() == 10 && year >= 2026, "{date}");
 }
 
 #[test]
@@ -616,11 +604,11 @@ fn uses_the_template_for_tools_when_there_are_tools() {
 
 #[test]
 fn loads_a_model_whose_template_is_not_supported_and_fails_when_it_is_used() {
-    let t = tiny().str("tokenizer.chat_template", "{{ x | upper }}").load("badchat").unwrap();
+    let t = tiny().str("tokenizer.chat_template", "{{ x | wordwrap }}").load("badchat").unwrap();
     assert!(t.has_chat_template());
     let error = t.render_chat(&[user("x")], &[], &ChatOptions::default()).unwrap_err();
     assert!(
-        matches!(&error, ChatError::Unsupported { what, .. } if what.contains("upper")),
+        matches!(&error, ChatError::Unsupported { what, .. } if what.contains("wordwrap")),
         "{error}"
     );
     // Text still works.
@@ -650,4 +638,143 @@ fn gives_the_template_the_tokens_of_the_model_and_removes_them_where_the_tokeniz
     // A model without a bos token gives the template an empty one.
     let t = tiny().str("tokenizer.chat_template", "[{{ bos_token }}]").load("nobos").unwrap();
     assert_eq!(t.render_chat(&[user("x")], &[], &no_prompt()).unwrap(), "[]");
+}
+
+/// What a template may use beyond what the templates of the first models did. The results are
+/// llama.cpp's and Python's, which agree on all of these.
+#[test]
+fn runs_the_wider_dialect_as_llama_cpp_and_python_do() {
+    let r = |t: &str| {
+        render(t, &[user("x")], &no_prompt()).unwrap_or_else(|error| panic!("{t}: {error}"))
+    };
+    for (template, text) in [
+        // Slices with any bounds and steps.
+        (
+            "{% set x = [1, 2, 3, 4, 5] %}{% set n = 1 %}{{ x[n:n + 2] }}|{{ x[::2] }}|{{ x[-2:] }}|\
+             {{ x[3:0:-1] }}|{{ x[10:] }}|{{ x[:-10] }}|{{ x[-1:-3:-1] }}|{{ x[::-2] }}|{{ x[2::-1] }}|\
+             {{ x[:2:-1] }}|{{ x[-9::-1] }}",
+            "23|135|45|432|||54|531|321|54|",
+        ),
+        (
+            "{{ 'abcdef'[1:4] }}|{{ 'abcdef'[::-1] }}|{{ 'äöü'[1:] }}|{{ 'äöü'[:-1] }}",
+            "bcd|fedcba|öü|äö",
+        ),
+        // Operators.
+        (
+            "{{ 7 // 2 }}|{{ -7 // 2 }}|{{ 7 / 2 }}|{{ -7 % 3 }}|{{ 7 % -3 }}|{{ 7.5 % 2 }}",
+            "3|-4|3.5|2|-2|1.5",
+        ),
+        ("{{ 1 < 2 < 3 }}{{ 3 > 2 > 5 }}{{ 1 == 1 == 2 }}", "TrueFalseFalse"),
+        (
+            "{% set a, b = 1, 2 %}{{ a < b }}{{ a > b }}{{ a <= a }}{{ b >= a }}{{ a != b }}{{ a == b }}\
+             {{ a < b <= b != a }}{{ [a, 2] < [a, 3] }}{{ 'b' > 'a' ~ a }}",
+            "TrueFalseTrueTrueTrueFalseTrueTrueTrue",
+        ),
+        (
+            "{% set i = 1 %}{% set k = 'b' %}{% set m = {'a': 1, k: [2], 3: 4, 'a': 5} %}\
+             {{ m[k][0] }}{{ m[3] }}{{ m[nope] }}{{ m | length }}{{ 'äöü'[i] }}{{ 'äöü'[-1] }}{{ 'a'[9] }}\
+             {{ [i, 7][-i] }}{{ nope[i] }}{{ m | tojson if false else m | list }}{{ [1] in m }}{{ 3 in m }}",
+            "243öü7ab3FalseTrue",
+        ),
+        ("{{ 'ab' * 2 }}|{{ 2 * 'ab' }}|{{ 'ab' * -1 }}|{{ [1] + [2, 3] }}", "abab|abab||123"),
+        (
+            "{{ 'a' ~ 1 ~ 2.5 ~ true }}|{{ 0.123456789 }}|{{ 'x' ~ [1, 'a'] }}",
+            "a12.5True|0.123456789|x[1, 'a']",
+        ),
+        ("[{{ 'a' if false }}]", "[]"),
+        // Blocks and loops.
+        (
+            "{% set x %}a{{ 1 }}{% endset %}[{{ x }}]{% set ns = namespace() %}{% set ns.y %}b{% endset %}{{ ns.y }}",
+            "[a1]b",
+        ),
+        (
+            "{% set x | upper | replace('A', 'c') %}ab{% endset %}{{ x }}\
+             {% set ns = namespace() %}{% set ns.y | upper %}b{% endset %}{{ ns.y }}",
+            "cBB",
+        ),
+        ("{% filter upper %}a{{ 'b' }}{% endfilter %}", "AB"),
+        (
+            "{% for i in range(5) %}{% if i == 1 %}{% continue %}{% endif %}\
+             {% if i == 3 %}{% break %}{% endif %}{{ i }}{% endfor %}",
+            "02",
+        ),
+        (
+            "{% macro m(a, b=1) %}{{ a }}-{{ b }};{% endmacro %}{{ m(1, b=7) }}{{ m(a=1) }}{{ m(b=2, a=1) }}",
+            "1-7;1-1;1-2;",
+        ),
+        // Functions.
+        (
+            "{{ range(3) | list }}|{{ range(1, 4) | list }}|{{ range(5, 0, -2) | list }}|{{ range(3, 1) | list }}",
+            "012|123|531|",
+        ),
+        (
+            "{{ range(-9000000000000000000, 9000000000000000000, 8000000000000000000) | join(' ') }}",
+            "-9000000000000000000 -1000000000000000000 7000000000000000000",
+        ),
+        ("{{ dict(a=1, b=2) | tojson }}", r#"{"a": 1, "b": 2}"#),
+        (
+            "{{ ('{\"b\": [1, null], \"a\": 2}' | from_json) | tojson }}",
+            r#"{"b": [1, null], "a": 2}"#,
+        ),
+        (
+            "[{% for k, v in nope.items() %}{{ k }}{% endfor %}]{% for c in 'aäb' %}{{ loop.index }}/{{ loop.length }}{{ c }}{% endfor %}",
+            "[]1/3a2/3ä3/3b",
+        ),
+        // Filters of lists.
+        (
+            "{{ [1, 2, 3] | map('string') | join('+') }}|{{ [{'a': 1}, {}] | map(attribute='a', default=7) | list }}",
+            "1+2+3|17",
+        ),
+        (
+            "{{ [1, 2, 3, 4] | select('odd') | list }}|{{ [1, 2, 3, 4] | reject('in', [1, 2]) | list }}|\
+             {{ [{'r': 'u'}, {'r': 's'}] | selectattr('r', 'equalto', 's') | list | tojson }}|\
+             {{ [{'r': 'u'}, {'r': none}] | rejectattr('r') | list | tojson }}",
+            r#"13|34|[{"r": "s"}]|[{"r": null}]"#,
+        ),
+        (
+            "{{ [3, 1, 2] | min }}{{ [3, 1] | max }}{{ [1, 2] | sum }}{{ [1, 2.5] | sum }}{{ [4, 5] | first }}{{ [4, 5] | last }}[{{ [] | first }}]",
+            "1333.545[]",
+        ),
+        (
+            "{% for k, v in {'b': 1, 'a': 2} | dictsort %}{{ k }}{{ v }}{% endfor %}|{{ [1, 2] | reverse | list }}",
+            "a2b1|21",
+        ),
+        // Filters and methods of texts and numbers.
+        (
+            "{{ '12' | int }}{{ 'x' | int }}{{ 'x' | int(5) }}{{ '1.9' | int }}{{ 2.9 | int }}{{ '1.5' | float }}{{ true | int }}{{ 3 | float }}{{ -3 | abs }}",
+            "1205121.513.03",
+        ),
+        (
+            "{{ 'a b' | upper }}{{ 'ab cd' | title }}{{ 'aB C' | capitalize }}{{ 'ab'.upper() }}{{ 'a-b'.replace('-', '+') }}",
+            "A BAb CdAb cABa+b",
+        ),
+        ("{{ '{} and {}'.format('a', 1.0) }}", "a and 1.0"),
+        (
+            "{{ 'a\nb\n\nc\n' | indent(2) }}|{{ 'a\nb' | indent(2, true) }}",
+            "a\n  b\n\n  c\n|  a\n  b",
+        ),
+        (
+            "{{ [1, 'a', \"b'\", none, true, 1.0, {'x': 1}] | string }}",
+            r#"[1, 'a', "b'", None, True, 1.0, {'x': 1}]"#,
+        ),
+        (
+            "{{ {'a': [1, {'b': 2}], 'c': {}, 'd': []} | tojson(indent=2) }}",
+            "{\n  \"a\": [\n    1,\n    {\n      \"b\": 2\n    }\n  ],\n  \"c\": {},\n  \"d\": []\n}",
+        ),
+        (
+            "{{ {'b': 'ä😀', 'a': 1} | tojson(ensure_ascii=true, sort_keys=true, separators=(',', ':')) }}",
+            r#"{"a":1,"b":"\u00e4\ud83d\ude00"}"#,
+        ),
+        // Keys that are only methods of other values, and tests.
+        (
+            "{{ {'x': {'default': 3}}.x.default }}{{ {'format': 4}.format }}{{ {'first': 5}.first }}",
+            "345",
+        ),
+        (
+            "{{ 1 is integer }}{{ 1.0 is float }}{{ 2 is even }}{{ 9 is divisibleby 3 }}{{ 1 is number }}{{ 'a' is in ['a'] }}{{ 1 is eq 2 }}",
+            "TrueTrueTrueTrueTrueTrueFalse",
+        ),
+    ] {
+        assert_eq!(r(template), text, "{template}");
+    }
 }

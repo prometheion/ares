@@ -11,11 +11,11 @@
 //! template that needs more is refused by [`ChatTemplate::new`] with an error
 //! that says what and where.
 
-use minijinja::{Environment, Value};
+use minijinja::Value;
 
 use ares_api::{Json, Tool, ToolCall};
 
-use crate::jinja;
+use crate::jinja::{Program, Refused, given_list, given_mapping};
 
 /// Why a conversation could not be turned into a prompt.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -108,37 +108,46 @@ impl Default for ChatOptions {
 ///
 /// Templates are written for Python's Jinja and run by llama.cpp's own
 /// interpreter, which differs from Python's in small ways that change the
-/// prompt: `{{ true }}` writes `True`, `{{ none }}` writes nothing, `|trim` strips
-/// what Python's `str.isspace()` calls white space, `|length` of a string counts bytes, `|tojson` writes
-/// `{"a": 1, "b": [1, 2]}` like Python's `json.dumps`. This crate runs templates
-/// the same way, and only those that stay inside what it has verified:
+/// prompt: `{{ none }}` writes nothing, a list writes its items without brackets, `|length` of a
+/// string counts bytes. This crate runs templates the same way, and only those that stay inside
+/// what it has verified:
 ///
-/// - statements: `if`, `elif`, `else`, `for` (with `loop`, `else`, an `if` filter and
-///   unpacking), `set` (also of an attribute of a `namespace`, and unpacking), `macro`;
-/// - expressions: literals, lists, indexing, `list[1:]` and `list[:-1]`, `list[::-1]`,
-///   attributes, `+ - *`, `~`, comparisons, `in`, `and`, `or`, `not`, `is`, `x if c else y`;
-/// - filters `default`, `items`, `join`, `length`, `lower`, `replace`, `safe`, `sort`,
-///   `string`, `tojson` (without arguments), `trim` and `unique(case_sensitive=...)`;
-///   tests `defined`, `false`, `iterable`, `mapping`, `none`, `sameas`, `sequence`, `string`,
-///   `true`, `undefined`;
-/// - functions `namespace`, `raise_exception` and (in a branch a template guards with
-///   `strftime_now is defined`) `strftime_now`, and the macros the template defines (called
-///   with positional arguments);
-/// - methods of strings (`startswith`, `endswith`, `split`, `rsplit`, `strip`, `lstrip`,
-///   `rstrip`) and of mappings (`items`, `keys`, `values`, `get`).
+/// - statements: `if`, `elif`, `else`, `for` (with `loop`, `else`, an `if` filter, unpacking,
+///   `break` and `continue`), `set` (also of an attribute of a `namespace`, unpacking, and as a
+///   block `{% set x %}...{% endset %}`), `macro`, `filter` blocks;
+/// - expressions: literals, lists, dictionaries, indexing, slices, attributes,
+///   `+ - * / // %`, `~`, comparisons and chains of them, `in`, `and`, `or`, `not`, `is`,
+///   `x if c else y`, also without the `else`;
+/// - filters `abs`, `capitalize`, `count`, `default` (`d`), `dictsort`, `first`, `float`,
+///   `from_json`, `indent`, `int`, `items`, `join`, `last`, `length`, `list`, `lower`, `map`, `max`, `min`,
+///   `reject`, `rejectattr`, `replace`, `reverse`, `safe`, `select`, `selectattr`, `sort`,
+///   `string`, `sum`, `title`, `tojson`, `trim`, `unique`, `upper`;
+/// - tests `boolean`, `defined`, `divisibleby`, `eq`, `equalto`, `even`, `false`, `float`, `in`,
+///   `integer`, `iterable`, `mapping`, `ne`, `none`, `number`, `odd`, `sameas`, `sequence`,
+///   `string`, `true`, `undefined`;
+/// - functions `dict`, `namespace`, `raise_exception`, `range` and `strftime_now`, and the macros
+///   the template defines;
+/// - methods of strings (`capitalize`, `endswith`, `format` with plain `{}`, `lower`, `lstrip`,
+///   `replace`, `rsplit`, `rstrip`, `split`, `startswith`, `strip`, `title`, `upper`) and of
+///   mappings (`get`, `items`, `keys`, `values`).
 ///
 /// Anything else makes [`ChatTemplate::new`] fail with [`ChatError::Unsupported`], naming
-/// it and its line, if it is in the template where it can run; the other filters and
-/// tests, other functions and methods, `//`, `/`, `%`, `**`, slices other than one-sided
-/// bounds and `[::-1]`, dictionary literals, `with`, `call` and `filter` blocks,
-/// `{% set x %}` blocks and the clock (`strftime_now`, `date_string`) are refused.
-/// `strftime_now` is allowed only inside an `if strftime_now is defined` branch (or the
-/// true arm of its conditional expression), where it never runs because Ares leaves the
-/// clock undefined; Muse Glimmer's template therefore renders without its `Current date`
-/// line, which llama.cpp and Hugging Face include. The list is short on purpose: each entry
-/// was compared with llama.cpp on values of every type before it was allowed.
+/// it and its line, also in a branch that would never run: `**`, `with`, `call` and `do`, other
+/// names, methods that change a list (`append`), and arguments the list above cannot take.
+///
+/// `strftime_now is defined` is false. A template that asks therefore goes without the date (Muse
+/// Glimmer's renders without its `Current date` line, which llama.cpp and Hugging Face include),
+/// and its prompts stay the same from day to day. One that calls `strftime_now` without asking
+/// gets the date and time, in UTC.
+///
+/// # Limits
+///
+/// A template is not trusted. Everything it does is paid for from a budget, and a rendering that
+/// makes more than 512 MiB of text, lists and mappings, takes more than 500 million steps (some
+/// seconds) or nests values more than 200 deep ends with [`ChatError::Render`]. Lists and
+/// mappings are no keys of a mapping, as in Python, and `loop` cannot be kept in one.
 pub struct ChatTemplate {
-    env: Environment<'static>,
+    program: Program,
     source: String,
     bos_token: String,
     eos_token: String,
@@ -159,8 +168,6 @@ impl std::fmt::Debug for ChatTemplate {
     }
 }
 
-const NAME: &str = "chat";
-
 impl ChatTemplate {
     /// Compiles a template. `bos_token` and `eos_token` are the texts the
     /// template gets as those variables; use the empty string for a model that
@@ -172,16 +179,14 @@ impl ChatTemplate {
     /// [`ChatError::Unsupported`] if it uses something outside the supported
     /// dialect (the first thing it finds is named).
     pub fn new(source: &str, bos_token: &str, eos_token: &str) -> Result<Self, ChatError> {
-        let mut env = jinja::environment();
-        // A template that is not valid Jinja is reported by the parser below, with
-        // its message; `prepare` leaves such a template alone.
-        let compiled = jinja::prepare(source).map_err(|problems| {
-            let first = problems.into_iter().next().expect("at least one problem");
-            ChatError::Unsupported { what: first.what, line: first.line }
+        let program = Program::compile(source).map_err(|refused| match refused {
+            Refused::Syntax(error) => ChatError::Syntax(describe(&error)),
+            Refused::Unsupported(found) => {
+                ChatError::Unsupported { what: found.what, line: found.line }
+            }
         })?;
-        env.add_template_owned(NAME, compiled).map_err(|e| ChatError::Syntax(describe(&e)))?;
         Ok(Self {
-            env,
+            program,
             source: source.to_owned(),
             bos_token: bos_token.to_owned(),
             eos_token: eos_token.to_owned(),
@@ -242,10 +247,10 @@ impl ChatTemplate {
         let developer_is_system = !self.source.contains("<|channel|>");
         let messages: Vec<Value> =
             messages.iter().map(|m| message_value(m, developer_is_system)).collect();
-        set("messages", Value::from(messages));
+        set("messages", given_list(messages));
         set("enable_thinking", Value::from(options.enable_thinking));
         if !tools.is_empty() {
-            set("tools", Value::from(tools.iter().map(tool_value).collect::<Vec<_>>()));
+            set("tools", given_list(tools.iter().map(tool_value).collect()));
         }
 
         // Settings that templates read under several names. llama.cpp sets the
@@ -274,8 +279,9 @@ impl ChatTemplate {
         set("bos_token", Value::from(self.bos_token.as_str()));
         set("eos_token", Value::from(self.eos_token.as_str()));
 
-        let template = self.env.get_template(NAME).map_err(|e| ChatError::Render(describe(&e)))?;
-        template.render(Value::from_iter(variables)).map_err(|e| ChatError::Render(describe(&e)))
+        self.program
+            .render(Value::from_iter(variables))
+            .map_err(|e| ChatError::Render(describe(&e)))
     }
 }
 
@@ -306,15 +312,15 @@ pub(crate) fn json_value(json: &Json) -> Value {
         Json::Uint(u) => Value::from(*u),
         Json::Float(f) => Value::from(*f),
         Json::String(s) => Value::from(s.as_str()),
-        Json::Array(items) => Value::from(items.iter().map(json_value).collect::<Vec<_>>()),
+        Json::Array(items) => given_list(items.iter().map(json_value).collect()),
         Json::Object(pairs) => {
-            Value::from_iter(pairs.iter().map(|(k, v)| (k.as_str(), json_value(v))))
+            given_mapping(pairs.iter().map(|(k, v)| (Value::from(k.as_str()), json_value(v))))
         }
     }
 }
 
 fn object<'a>(pairs: impl IntoIterator<Item = (&'a str, Value)>) -> Value {
-    Value::from_iter(pairs)
+    given_mapping(pairs.into_iter().map(|(name, value)| (Value::from(name), value)))
 }
 
 /// The shape of a tool in the OpenAI API, which is the shape llama.cpp gives
@@ -369,7 +375,7 @@ fn message_value(message: &Message, developer_is_system: bool) -> Value {
                 object(fields)
             })
             .collect();
-        fields.push(("tool_calls", Value::from(calls)));
+        fields.push(("tool_calls", given_list(calls)));
     }
     object(fields)
 }

@@ -35,6 +35,7 @@ the release's notes.
 - Dense models split by layers over several Vulkan cards, also of two vendors (#532)
 - The DFlash2 drafter and the MTP block of a dense model under `--split layer`, on CUDA and Vulkan (#532)
 - `--vram` caps Vulkan devices too (#532)
+- Chat templates may use most of what other models' templates do (slices with any bounds, `%`, `range`, `strftime_now`, `break`, `set` blocks, many filters), and one that would run without end, fill the memory or crash the server ends with an error (#547)
 - Without `--drafters` the first load measures the MTP block, DFlash2, both and none and keeps the fastest; Muse Glimmer drafts with DFlash2 by default (#519)
 
 ### Performance
@@ -59,6 +60,7 @@ the release's notes.
 - `--drafters dflash` finds Muse Glimmer's drafter for a file of any of its quants, not only UD-Q4_K_XL (#495)
 - `post_sampling_probs` of a token no rule allows no longer reads the length of its list from an earlier token (#536)
 - A reply that begins with white space and then `<think>` has its thinking in the reasoning, not in the content (#524)
+- A number that a chat template writes as it is keeps its digits: `1e-07` in an earlier tool call came out as `0.0` (#547)
 - Muse Glimmer files from older converters, which name the pre-tokenizer `llama4`, load (#521)
 - A chat template whose channels end with a longer marker than its turns no longer ends the server at a load (#510)
 - A JSON schema with a number the grammar engine cannot hold is refused by name; it could end or hold the server, or change an id past 2^53 (#523)

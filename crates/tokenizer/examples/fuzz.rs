@@ -17,7 +17,7 @@ use std::io::{BufReader, Read, Write};
 use std::process::{Command, Stdio};
 
 use ares_gguf::Gguf;
-use ares_tokenizer::{EncodeOptions, Tokenizer};
+use ares_tokenizer::{EncodeOptions, TokenKind, Tokenizer};
 
 struct Rng(u64);
 
@@ -50,7 +50,7 @@ const FRAGMENTS: &[&str] = &[
     ">", "</", "/>", "&", "|", "~", "`", "```", "#", "$", "%", "^", "@", "\"", "->", "=>", "::", "...", "€", "£", "¥", "©",
     "®", "™", "°", "±", "×", "÷", "→", "∑", "√", "∞", "«", "»", "„", "—", "…", "·",
     // numbers
-    "0", "1", "12", "123", "1234", "2024", "3.14", "1e-5", "0xFF", "1,000,000", "٣", "١٢٣", "½", "²", "①", "Ⅷ", "५", "０１２",
+    "0", "1", "12", "123", "1234", "2024", "12345", "1234567890", "3.14", "1e-5", "0xFF", "1,000,000", "٣", "١٢٣", "½", "²", "①", "Ⅷ", "५", "０１２",
     // scripts and marks
     "ä", "Ö", "ß", "ü", "Straße", "Größe", "Übergrößenträger", "é", "naïve", "ç", "ñ", "αβγ", "Привет", "мир", "שלום",
     "مرحبا", "हिन्दी", "नमस्ते", "สวัสดี", "你好", "世界", "日本語", "ひらがな", "カタカナ", "한국어", "ﬁ", "\u{301}",
@@ -164,11 +164,13 @@ fn main() {
         }
     }
     let n_tokens = tokenizer.n_tokens();
+    let specials: Vec<u32> =
+        (0..n_tokens as u32).filter(|id| tokenizer.kind(*id) != Some(TokenKind::Normal)).collect();
     for _ in 0..count / 4 + 10 {
         let ids: Vec<u8> = (0..rng.below(20))
             .flat_map(|_| {
                 let id = match rng.below(3) {
-                    0 => 248_044 + rng.below(40),
+                    0 if !specials.is_empty() => specials[rng.below(specials.len())] as usize,
                     1 => rng.below(300),
                     _ => rng.below(n_tokens),
                 };

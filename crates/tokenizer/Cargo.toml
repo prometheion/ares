@@ -12,6 +12,8 @@ repository.workspace = true
 ares-api = { path = "../api" }
 ares-gguf.workspace = true
 minijinja.workspace = true
+# A compiled template and the text it points into (`jinja`).
+self_cell = "1"
 thiserror.workspace = true
 # The fingerprint of a tokenizer (`fingerprint`).
 sha2 = "0.10"
