@@ -1013,7 +1013,10 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
         ledger.reserve(format!("{name} group records"), group_bytes)?;
         let plan_bytes = plan_bytes::<B>(&survey, placement, opts, plan_config, max_slots);
         ledger.reserve(format!("{name} attention plans"), plan_bytes)?;
-        let has_attention = survey.attention_at.iter().any(Option::is_some) || mtp_sizes.is_some();
+        // A draft block of either form is an attention layer, whatever the part's own layers are.
+        let has_attention = survey.attention_at.iter().any(Option::is_some)
+            || mtp_sizes.is_some()
+            || streams_block.is_some();
         let attention = has_attention.then_some(attention_kernels);
         let marks = opts.profile.as_ref().map(|profile| Marks::new(profile.clone(), BETWEEN));
         // What the step's buffers grew by for the MTP block, at most: K and

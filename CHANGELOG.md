@@ -86,6 +86,7 @@ the release's notes.
 - A log file on a busy drive no longer stops the requests that run (#512)
 - A longer prompt no longer waits without end behind shorter ones that keep coming: after 32 later requests it goes first (#534)
 - The self-check no longer takes a file of the 27B's MTP block alone for the model (#0)
+- A turn that parts from a cached one inside a page no longer ends the engine when `--split layer` left a device recurrent layers alone (#0)
 
 ### Other
 

@@ -223,7 +223,10 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 .and_then(|m| m.block())
                 .map_or_else(Vec::new, |b| b.page_arrays(pages)),
         );
-        let kernels = self.attention.as_ref().ok_or_else(|| invalid("attention kernels"))?;
+        // Without an attention layer (a few recurrent layers of a split) a page holds nothing here.
+        let Some(kernels) = self.attention.as_ref() else {
+            return Ok(Pages { groups: Vec::new(), arrays, count: self.n_pages });
+        };
         let status = self.scratch.ptr().offset(self.s.status);
         let mut groups =
             vec![PageGroup { group: &mut self.kv, pages, kernels, status, lags: false }];
