@@ -2947,10 +2947,10 @@ after it, so that its turn has come when it is read. "Before" is the lane before
 | first token, median s | 4.11, 3.68 | | 4.02, 4.15 |
 | first token, longest s | 12.5, 14.0 | | 12.8, 13.5 |
 | a reply while a prompt waits, tokens/s | 14.2, 14.8 | | 13.3, 14.4 |
-| Beside 30K: a short question's first token, s | 0.5 to 1.6 | 1.0 to 1.8 | 0.4 to 1.7 |
-| the long prompt's first token, s | 35.9, 35.9 | 36.2 | 35.2, 34.9 |
-| Beside 11K whose turn has come: a short question's, s | 0.8 to 1.3 | 22.8 | 0.8 to 1.3 |
-| the long prompt's first token, s | 36.8, 36.8 | 36.8 | 36.5, 36.1 |
+| Beside 30K: a short question's first token, s | 0.5 to 1.7 | 1.0 to 1.8 | 0.4 to 1.6 |
+| the long prompt's first token, s | 35.9, 35.2 | 36.2 | 34.9, 35.9 |
+| Beside 11K whose turn has come: a short question's, s | 0.9 to 1.3 | 22.8 | 0.8 to 1.3 |
+| the long prompt's first token, s | 36.8, 36.5 | 36.8 | 36.1, 36.8 |
 
 The first case does not show the fault: a short prompt that comes while a long one is read before its turn has the
 earlier turn. The second does. Main has no fault there; its order, the shortest first, let a long prompt wait instead.
@@ -2965,14 +2965,18 @@ The turns are those that came while the long prompt was read or right before. Th
 | a short question's first token, median s | 0.22 to 0.27 | 0.26, 0.27 |
 | the long prompt's first token, s | 53.9 to 55.3 | 62.4, 59.1 |
 
+A fourth run before this change, at a load of up to 13, is not in the table, as the final build has none at such a load:
+a turn waited 36.0 s and the long prompt 83.7 s.
+
 The long prompt ends later as three or two turns were read before it, not one. Two steps on the way there were wrong,
 and only this run showed them. A piece of a pass for each step of short prompts put 650 ms into a question that is read
 in two steps (replayed rows are a step of their own): 1.0 s. Short prompts now have the time the pass has run.
 And a pass that only replays rows counted as the prompt's pass, so a turn waited for the long prompt all the same.
 
-Agents, whose turns are one pass each, do not change. Shared, load 5 to 8, before and the branch, alternating: eight agents 33.7, 33.5
+Agents, whose turns are one pass each, are level in alternating runs. Shared, load 5 to 8, before and the branch: eight agents 33.7, 33.5
 against 32.8, 33.5 turns a minute (first token, median 2.8, 2.8 against 3.0, 2.6 s, longest 6.6, 5.9 against 6.3, 6.8), four
-agents 27.8, 32.3 against 32.1, 32.0 (median 2.6, 1.9 against 2.1, 2.0 s).
+agents 27.8, 32.3 against 32.1, 32.0 (median 2.6, 1.9 against 2.1, 2.0 s). An earlier shared job (branch, before, branch)
+gave eight agents 27.2 and 31.6 with the branch against 32.8 before; the 27.2 was the first run after a release build.
 
 One agent on the RTX 3060 alone (x4 link, eight turns, shared, load 6 to 15; main, branch, branch, main): 7.73, 9.39,
 9.55, 8.54 turns a minute, replies of 59.3, 63.4, 75.4, 69.0 tokens/s. The lower price of an upload does not slow

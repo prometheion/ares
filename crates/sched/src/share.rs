@@ -559,7 +559,7 @@ mod tests {
                     waited += 35.0;
                 }
                 Turn::Piece { rows } => {
-                    // The shortest prompt goes first within a piece.
+                    // A short prompt has its rows in the next piece, whatever the long one has left.
                     let take = prompts[1].min(rows);
                     prompts[1] -= take;
                     waited += price(take);

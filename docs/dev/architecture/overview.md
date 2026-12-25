@@ -264,8 +264,10 @@ drafts that pay) or a **piece** of a prompt.
   and a long one's turn comes after about its own length of later ones. From there it goes on in
   every step and takes at most about twice as long as alone, while a short one that comes is in the
   next step. A step that holds one prompt, a mixture's pass, follows the same rule from step to
-  step (`ares_sched::next_alone`). The newest
-  token of every generating sequence rides along without drafts, at a token a step.
+  step (`ares_sched::next_alone`), and short prompts share the time of each pass as well: where
+  agents' turns and short prompts both come without end, a long prompt of a mixture can take about
+  four times as long as without them. The newest token of every generating sequence rides along
+  without drafts, at a token a step.
 - **The size of a piece.** A prompt read alone (nobody generates, no other prompt started)
   takes the widest step, `--batch-size` rows, which a mixture may run on VRAM its expert slots
   lend ([Flash-Next's prompts](flash-next-prompts.md)). Once another request waits, pieces stay

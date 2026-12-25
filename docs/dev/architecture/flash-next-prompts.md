@@ -351,9 +351,10 @@ every other request waiting for seconds.
     priority that a piece of the own rows reads whole shares the time with the pass: such prompts go
     first until their steps have taken as long as the pass has run (`Conductor::pass_lead_ms`). So a
     short request is answered between the pass's pieces, whatever other long prompts wait, and short
-    requests that never end double the pass's time at most. A prompt of a better priority goes first
-    at any length (a long one in pieces). Every other prompt waits for the paused pass and is then
-    read in a pass of its own.
+    requests that never end double the pass's time at most (a prompt of several passes that also
+    takes turns with others, as below, can so take about four times as long). A prompt of a better
+    priority goes first at any length (a long one in pieces). Every other prompt waits for the
+    paused pass and is then read in a pass of its own.
     Tests: `tests/cache/prefix.rs`
     `a_short_request_beside_a_paused_pass_is_read_whatever_else_waits`,
     `a_long_prompts_passes_and_short_ones_without_end_take_turns`,
