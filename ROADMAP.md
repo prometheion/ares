@@ -45,10 +45,10 @@ Four pieces, in this order. The profile decides what all speed work after it is 
 Before the profile, so that it measures the code that stays. A new model becomes a description and a few parts. This step changes the structure and nothing else: every model gives the same tokens at the same speed as in 0.1.0, whose measurements are the yardstick.
 
 - the server asks one table of architectures instead of comparing names;
-- the dense pipeline applies what a model's description says, and the norm of Q and K and the output gate become optional;
+- the dense pipeline applies what a model's description says (done on `dev/0.2`, #548);
 - the mixture pipeline reads the same description; other kinds of layers, experts and routers are built with the first model that needs each (Mistral 5 Nano, then DeepSeek);
-- tokenizer rules from shared pieces, and chat templates tested against a collection of real ones;
-- one set of tests that every model of a pipeline runs.
+- tokenizer rules from shared pieces, and chat templates tested against a collection of real ones (done, #547);
+- one set of tests that every model of a pipeline runs (done, #548).
 
 ### 2. New models
 
