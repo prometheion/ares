@@ -142,7 +142,7 @@ impl Drop for DeviceBuffer {
     fn drop(&mut self) {
         // `cuMemFree` may synchronize with the devices as `cuMemFreeHost` does:
         // it goes behind the gate of page-locked memory, where no job runs.
-        gate::retire(DeviceFree { device: self.device.clone(), ptr: self.ptr.0 });
+        gate::retire(DeviceFree { device: self.device.clone(), ptr: self.ptr.0, len: self.len });
     }
 }
 
@@ -150,6 +150,7 @@ impl Drop for DeviceBuffer {
 struct DeviceFree {
     device: Device,
     ptr: CUdeviceptr,
+    len: u64,
 }
 
 impl Drop for DeviceFree {
@@ -157,6 +158,7 @@ impl Drop for DeviceFree {
         if let Ok(driver) = self.device.bind() {
             // SAFETY: the address came from cuMemAlloc and is freed once.
             unsafe { (driver.api.mem_free)(self.ptr) };
+            self.device.gave_back(self.len);
         }
     }
 }

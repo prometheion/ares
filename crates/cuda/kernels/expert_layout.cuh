@@ -58,29 +58,16 @@
 // in polls of the table entry: minutes. An expert that never arrives is a bug
 // of the caller; the rows that wanted it then get NaN instead of a device
 // that hangs for good.
+//
+// AMD's kernels do not wait: they go once through what the host may have handed over (2 polls: a
+// loop ends before the last), which it has done before it launches them (`expert_handoff` in crates/gpu/src/cuda.rs). A kernel there
+// cannot take a word while a copy writes it: HIP copies up to 16 KB with a kernel of its own that
+// stores the last bytes one by one, so that the first AMD card read the lower half of an address
+// (#514), and a spinning kernel holds its hardware queue, which that copy may share.
 #if ARES_HIP
-// A poll goes to the card's memory and rests a while behind it (ares_hip_poll_pause): a
-// microsecond or less, so about two minutes.
-#define ARES_EXPERT_MAX_POLLS 0x08000000u
+#define ARES_EXPERT_MAX_POLLS 2u
 #else
 #define ARES_EXPERT_MAX_POLLS 0xF0000000u
-#endif
-
-// What a copy of the host's writes while a kernel runs, on AMD's cards. The host does not make
-// their kernels wait unless it is asked to (`expert_handoff` in crates/gpu/src/cuda.rs says why:
-// a spinning kernel holds its hardware queue, which the copy may share), and what they read must
-// not come from a cache that was filled before the copy:
-//
-// - `ARES_ARRIVING` makes a load volatile, one that passes every cache a copy passes. For what
-//   lies beside words the kernel has read before (the host's sums behind its claims).
-// - `ares_hip_arrived` empties the caches after a wait, for what is read in bulk (an expert's
-//   weights). On RDNA 4 that is the L2 cache too: its copy engine writes past it.
-#if ARES_HIP
-#define ARES_ARRIVING volatile
-#define ARES_POLL_PAUSE ares_hip_poll_pause();
-#else
-#define ARES_ARRIVING
-#define ARES_POLL_PAUSE
 #endif
 
 // The most groups a record can have: ARES_MAX_BATCH rows of
@@ -104,7 +91,8 @@
 //   bytes are in RAM, and it is withdrawn (`gate` 0), and the RAM slot written again, only while
 //   no kernel of the layer can be reading it: between the steps.
 // - The kernels read an expert from its VRAM slot where it has one, else from RAM where its
-//   record is published, and wait for either otherwise. The two hold the same bytes.
+//   record is published, and wait for either otherwise (AMD's do not wait: every record is
+//   published before their launch). The two hold the same bytes.
 // - An expert the host has claimed (AresHostShare) is not published while the step is at the
 //   layer, as for a slot.
 struct AresFarExpert {

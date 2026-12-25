@@ -210,19 +210,49 @@ fn the_room_of_a_device_follows_its_limit() {
     let device = &gpus[0];
     let ordinal = device.ordinal();
     let free = device.mem_info().unwrap().free;
-    let near = |a: u64, b: u64| a.abs_diff(b) <= 8 * mib;
-    assert!(near(device.room().unwrap(), free));
+    let room_is = |wanted: u64, when: &str| {
+        let room = device.room().unwrap();
+        assert!(
+            room.abs_diff(wanted) <= 8 * mib,
+            "{when}: room for {:.1} MiB, not {:.1} MiB; the driver has {:?}, by its files or NVML \
+             {:?}",
+            room as f64 / mib as f64,
+            wanted as f64 / mib as f64,
+            device.mem_info().unwrap(),
+            device_use(device.info().pci)
+        );
+    };
+    room_is(free, "without a limit");
     set_vram_limit(ordinal, Some(VramLimit::Reserve(1 << 30)));
-    assert!(near(device.room().unwrap(), free - (1 << 30)));
+    room_is(free - (1 << 30), "with a reserve of 1 GiB");
     let own = device_use(device.info().pci).unwrap().own;
     set_vram_limit(ordinal, Some(VramLimit::Cap(own + 512 * mib)));
-    assert!(near(device.room().unwrap(), 512 * mib), "{}", device.room().unwrap());
+    room_is(512 * mib, "under a cap 512 MiB above what the process holds");
     // What the process takes comes off the room under a cap.
     let held = DeviceBuffer::new(device, 256 * mib).unwrap();
-    assert!(near(device.room().unwrap(), 256 * mib), "{}", device.room().unwrap());
+    room_is(256 * mib, "with 256 MiB of it taken");
     drop(held);
     set_vram_limit(ordinal, None);
-    assert!(near(device.room().unwrap(), free));
+    room_is(free, "with the 256 MiB given back");
+}
+
+/// Memory taken and given back before anyone asked what the device has free is free again at the
+/// first question, as in the first load of a server, which times a device's copies first. Run
+/// alone (by its name) it is the first the process does.
+#[test]
+fn what_was_taken_and_given_back_before_the_first_count_is_free() {
+    let Some(gpus) = gpus() else { return };
+    let mib = 1u64 << 20;
+    let device = &gpus[0];
+    let before = device_use(device.info().pci).unwrap();
+    drop(DeviceBuffer::new(device, 256 * mib).unwrap());
+    let free = device.mem_info().unwrap().free;
+    let after = device_use(device.info().pci).unwrap();
+    assert!(
+        after.others_bytes() <= before.others_bytes() + 16 * mib,
+        "{:.1} MiB free; before {before:?}, after {after:?}",
+        free as f64 / mib as f64
+    );
 }
 
 #[test]

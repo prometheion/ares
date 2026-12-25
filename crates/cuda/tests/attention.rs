@@ -1479,7 +1479,16 @@ fn a_prompt_step_cut_for_several_waves_equals_the_reference_for_every_pair() {
         let one_cfg = PlanConfig { prompt_waves: 0, ..cfg };
         let stream = Stream::new(device, 0).unwrap();
         let sm = device.info().multiprocessors;
-        assert_eq!(kernels.plan_config().prompt_blocks, sm * PROMPT_BLOCKS_PER_MULTIPROCESSOR);
+        // On AMD's cards a multiprocessor is a pair of compute units, whose 128 KiB of shared
+        // memory hold two of these blocks where the registers do.
+        let blocks = kernels.plan_config().prompt_blocks;
+        let most =
+            if device.info().gfx.is_some() { 2 } else { 1 } * PROMPT_BLOCKS_PER_MULTIPROCESSOR;
+        let held = blocks / sm;
+        assert!(
+            blocks.is_multiple_of(sm) && (PROMPT_BLOCKS_PER_MULTIPROCESSOR..=most).contains(&held),
+            "{blocks} blocks at once on {sm} multiprocessors"
+        );
         let (mut worst, mut worst_one, mut bad) = (Error::default(), Error::default(), Vec::new());
         let mut diff = 0.0f64;
         for k in KvFormat::ALL {

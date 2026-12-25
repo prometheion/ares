@@ -500,8 +500,8 @@ pub const OPTIONS: &[Opt] = &[
         "--backend",
         "<NAME>",
         "cuda: the devices run through CUDA (the GPU classes it was tested on)\n\
-         hip: AMD's cards run through ROCm (in a build with kernels for them; no card has \
-         shown yet that they run right)\n\
+         hip: AMD's cards run through ROCm (in a build with kernels for them; for \
+         testers: one RX 9070 XT ran it)\n\
          vulkan: the devices run through the Vulkan backend (every GPU with a Vulkan driver; \
          one device, the 27B and smaller qwen35 models so far)\n\
          [default: cuda where the CUDA driver reports a device of a class this build runs, \
