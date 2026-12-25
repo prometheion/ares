@@ -101,3 +101,13 @@ ARES_TEST_CUDA=1 cargo test -p ares-cuda --test ds4 precise_q6_fast_matches_prec
 
 If any hash differs, the claim of bit identity is false: stop and record the first
 divergence instead of promoting the flag.
+
+## Update 2026-12-25
+
+The branch was merged into `ds4/dspark` at `7b3f82c` together with the f64-silu CPU audit,
+Phase 3 observe and the CostModel/workers changes. The `release-local` build at `7b3f82c`
+took 145 s and includes the opt-in kernel. Host tests `cargo test -p ares-quant --test
+q6_k_fast` pass (2 tests); the GPU bit-identity test and the Gate 0/Gate 1 A/B above are
+still pending after a host reboot. The durable benchmark harness is
+`/home/iris/Documentos/ares-bench/` (the `/tmp/ares-plan-p0` paths referenced above no
+longer exist). The flag remains off and unmeasured on the GPU.

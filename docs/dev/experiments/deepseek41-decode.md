@@ -779,3 +779,88 @@ using the CPU split by default. No GPU test was run here.
 
 Host run: `cargo test -p ares-runtime --lib cpu_audit -- --nocapture` (test profile,
 `ARES_CUDA_ARCHS=75`, target `/home/iris/Documentos/ares-ds4-target`): 4 passed, 0 failed.
+
+## Plan execution after reboot: merged state, clean Gate 0 and Gate 1 CPU modes (2026-12-25)
+
+Status: measured on merged `ds4/dspark` at `7b3f82c` with the `release-local` binary
+`39f83ef345ee5ba996e5b7913ad4613064c6cac275fd907d68f581dde0bcde31`. This run recovered
+from a host reboot during a parallel build/load session; `/tmp` was cleared, so the old
+Gate 0/1 raw directories and scripts no longer exist. No model files or source commits were
+lost. The branches merged here are `ds4/plan-gpu` (`05a0c00`, `43f0b0e` release
+profile/trace/docs), `ds4/plan-cost` (`4f4b692`, `73c9da4` split/queue/workers),
+`ds4/plan-phase3` (`165cf42`, `99bffa7`, `60e033b` prefetch observe), `ds4/plan-cpu-audit`
+(`2d65b4d` exact f64 silu in CPU jobs) and `ds4/plan-head` (`162fc30`, `7f33b4e` opt-in fast
+Q6_K precise head kernel).
+
+### Durable benchmark harness and recovered prompts
+
+- New persistent harness outside the repository: `/home/iris/Documentos/ares-bench/` with
+  `bench.py`, `gate_prompts.json`, `prep_prompts.py`, `prep_code_orig.py` and `prompts/`.
+  Runs are under `/home/iris/Documentos/ares-bench/runs/<tag>/` (server log, responses,
+  per-prompt breakdown, summary.json). This survives a reboot; `/tmp` must not hold the
+  only copy again.
+- Exact 4K prompts were regenerated against the model tokenizer: `prompt_en.txt` and
+  `prompt_de.txt` are 4095 tokens; `prompt_code.txt` is the original 14958-byte, 4096-token
+  code prompt built from the four files at commit `08fb693` plus the rolling-checksum tail.
+  The three Gate 0 hashes reproduce the historical values (`0da2d92c5b218f83`,
+  `edd8f9bc7b19ba8e`, `bdb2387003336994`), confirming the texts match.
+- The exact 10 Gate 1 prompts were recovered from the session history into
+  `gate_prompts.json`; with `q_a,shared` and `ARES_DS4_CPU=0` all ten hashes reproduce the
+  earlier Gate 1 table, so comparisons remain valid.
+
+### Build and clean Gate 0 baseline (`ARES_DS4_CPU=0`, 4K, 256 greedy tokens)
+
+- `cargo build --profile release-local -p ares-server` at `7b3f82c`: 145 s, 208 MiB binary
+  (`sha256 39f83ef3...`); root disk 37 GiB free. The fat-LTO `--release` profile was not
+  built. A 59 s load (58.1 s engine start) used 55214.5 MiB RSS; GPU after load
+  20365 MiB used / 1642 MiB free of 22528 MiB. Host load was 2.8-5.5 (1m), no other heavy
+  process. `--ram 50G --row-cache 256M --context 131072 --parallel 1 --batch-size 1024
+  --ubatch-size 1024 --devices 0 --backend cuda --drafters none`, fresh cache seeded with
+  `expert-profile-ds4.bin` under `9f1b8f1e5e3e60c3445e4edd3546b39d.experts`.
+
+| Prompt | Prompt tok/s | Gen tok/s | ms/tok | Hash | GPU ms | Dense | Attn | Experts | Head | Store spin | Wait RAM | Wait file |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| en | 149.10 | 8.072 | 123.89 | `0da2d92c5b218f83` | 84.80 | 29.97 | 32.51 | 13.53 | 8.77 | 43.17 | 36.40 | 9.11 |
+| de | 160.36 | 8.407 | 118.95 | `edd8f9bc7b19ba8e` | 85.29 | 30.16 | 32.71 | 13.57 | 8.84 | 37.41 | 29.78 | 9.78 |
+| code | 107.02 | 5.962 | 167.73 | `bdb2387003336994` | 90.02 | 33.39 | 33.21 | 13.84 | 9.57 | 82.52 | 44.15 | 41.56 |
+
+This is one clean pass; EN/DE are higher than the earlier noisy 7.59/7.72 release pair but
+still below the plan's 9-9.5 target. Code remains SSD-bound (spin 82.5 ms, wait file
+41.6 ms). Quiet alternating repeats are still owed before claiming a speed delta.
+Raw: `/home/iris/Documentos/ares-bench/runs/baseline_gate0_cpu0_v2/`.
+
+### Gate 1 CPU-mode check (`ARES_DS4_F32_CLASSES=q_a,shared`, 128 greedy tokens)
+
+| Mode | Coherent | Median tok/s | Range | Load 1m | Hash evidence |
+| --- | ---: | ---: | ---: | --- | --- |
+| `ARES_DS4_CPU=0` | 10/10 | 7.010 | 5.409-8.192 | 3.4-4.5 | all 10 match the historical CPU=0 table |
+| `ARES_DS4_CPU=measured` | 9/10 | 7.068 | 5.705-8.300 | 4.1-10.2 | 9 of 10 hashes differ from CPU=0; `de_himmel` repeats |
+
+- `CPU=0`: hashes `01bcc46a...`, `6806e6b6...`, `1bc1ba3d...`, `1b4cd028...`, `9c9099fa...`,
+  `d57d3f4b...`, `0a9818b9...`, `58b0a947...`, `70076cac...`, `d7c358de...` (all coherent).
+  Raw: `runs/gate1_qas_cpu0_7b3f82c/`.
+- `measured` after the f64-silu and CostModel fixes: `de_himmel` (`79f3e5db76abed9d`) first
+  gives a correct paragraph and then repeats `## Antworten:`/`Der Himmel ist blau, weil die
+  Rayleigh`; it is the only failure. `fr_ciel` (`44614383e3ff96da`) is now coherent (it
+  looped before the fixes), so the fixes improved 8/10 to 9/10 but do not meet the 10/10
+  rule. Other hashes: `en_sky cbcdd76d...`, `en_debug 973d8115...`, `de_tests db384a4b...`,
+  `code_python 61b3d805...`, `code_rust 8f114c61...`, `list_coffee bcc01919...`,
+  `table_lang 70076cac...`, `mix_http c7659b5b...`. Speed is not an A/B win: host load was
+  higher than the CPU=0 run, and decode tok/s medians are within 1 %.
+- Breakdown shows the CPU split does take work off the device (`experts_ms` ~10-12 vs
+  ~13.8; `wait_ram_ms` ~18-26 vs ~30-40), but the residual f32 accumulation-order
+  difference changes tokens at this knife-edge IQ1_S precision. Raw:
+  `runs/gate1_qas_measured_7b3f82c/`.
+
+Verdict: do not promote `ARES_DS4_CPU=measured` or `cpu` to the quality baseline with
+`q_a,shared`; keep `ARES_DS4_CPU=0` as the Gate 1 baseline until CPU accumulation matches the
+device reduction bit for bit (or an explicit quality gate accepts the difference). The next
+GPU work is the alternating 4K CPU-mode/workers comparison, the Q6_K head-fast GPU test and
+A/B, and Phase 3 observe/prefetch measurement.
+
+### Host checks on merged state
+
+`cargo fmt --all -- --check`, `cargo check -p ares-model -p ares-runtime -p ares-server`
+(`ARES_CUDA_ARCHS=75`), `cargo test -p ares-runtime --lib cpu_audit` (4 passed),
+`cargo test -p ares-quant --test q6_k_fast` (2 passed) and `python3 tools/check-doc-links.py`
+pass. Full workspace tests/clippy and GPU tests have not been rerun on `7b3f82c`.

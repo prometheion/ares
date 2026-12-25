@@ -215,3 +215,12 @@ cargo run --release -p ares-io --example expert_bench -- <DeepSeek-V4.1-UD-IQ1_S
   supported.
 - Verify the NVMe throughput and, only if Engram wait appears, the 2 GiB row cache
   command above.
+
+## Update 2026-12-25
+
+The branch was merged into `ds4/dspark` at `c5ccb79` (cherry-picks `165cf42`, `99bffa7`, plus
+observe mode `60e033b`), then included in the `7b3f82c` release-local build. No GPU
+measurement of `ARES_DS4_PREFETCH=observe` or `=1` has been run yet; the `/tmp` run harness
+from the original note is gone after a host reboot. The durable runner is
+`/home/iris/Documentos/ares-bench/bench.py`, with recovered prompts under
+`/home/iris/Documentos/ares-bench/prompts/` and `gate_prompts.json`.

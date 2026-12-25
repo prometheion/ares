@@ -714,3 +714,45 @@ claves en `/tmp/ds4-mapping-report.md`.
   (5 % mediana en dos de tres prompts; calidad 10/10) y workers sólo si la
   mediana gana sin subir swap ni empeorar la salida; ojo a la competencia de
   ancho de banda entre CPU y DMA al subir workers.
+
+
+## Plan de optimización: integración y estado tras reinicio (2026-12-25)
+
+- HEAD `ds4/dspark` = `7b3f82c`: fusionadas `ds4/plan-gpu` (perfil
+  release-local, `ARES_DS4_TRACE`, docs Fase 0), `ds4/plan-cost` (split/colas
+  CPU+link, `ARES_DS4_CPU_WORKERS`), `ds4/plan-phase3` (prefetch opt-in y
+  `ARES_DS4_PREFETCH=observe`), `ds4/plan-cpu-audit` (silu CPU en f64 exacto) y
+  `ds4/plan-head` (`ARES_DS4_HEAD_FAST` Q6_K preciso, sin medir GPU).
+- Un reinicio del host durante compilación+modelo borró `/tmp`. No se perdió
+  código: los commits estaban en ramas. Se recuperaron desde la BD de sesiones
+  de opencode los prompts exactos y scripts en
+  `/home/iris/Documentos/ares-bench/` (bench.py, gate_prompts.json,
+  prep_prompts.py, prep_code_orig.py, prompts/). Los 4K EN/DE/code tienen
+  4095/4095/4096 tokens y reproducen los hashes históricos de Gate 0
+  (`0da2d92c...`, `edd8f9bc...`, `bdb23870...`). No volver a dejar el único
+  harness en `/tmp`; un solo proceso pesado a la vez (compilar o cargar modelo,
+  nunca ambos) y esperar a que libere RAM.
+- Build `release-local` de `7b3f82c`: 145 s, binario 208 MiB,
+  sha256 `39f83ef345ee5ba996e5b7913ad4613064c6cac275fd907d68f581dde0bcde31`.
+  Gate 0 limpio con `ARES_DS4_CPU=0`: EN 8.072 tok/s (hash `0da2d92c...`),
+  DE 8.407 (`edd8f9bc...`), code 5.962 (`bdb23870...`); load 2.8-5.5, RSS
+  55.2 GiB, GPU 20.365/22.528 GiB. Datos crudos en
+  `/home/iris/Documentos/ares-bench/runs/`.
+- Gate 1 `q_a,shared` 128 tokens en release-local:
+  - `ARES_DS4_CPU=0`: 10/10 coherente, hashes idénticos a la tabla histórica,
+    mediana 7.010 tok/s (5.409-8.192), load 3.4-4.5.
+  - `ARES_DS4_CPU=measured` tras silu f64 + CostModel: 9/10; `de_himmel`
+    (`79f3e5db...`) repite `## Antworten:` tras una primera respuesta correcta;
+    `fr_ciel` ya no hace bucle; hashes distintos de CPU=0. `experts_ms` baja
+    ~13.8->10-12 y `wait_ram_ms` ~30-40->18-26, pero la mediana 7.068 tok/s no
+    es comparable (load 4.1-10.2) y el coste de calidad persiste.
+  - Decisión: mantener `ARES_DS4_CPU=0` como línea base de calidad y no
+    promover `measured`/`cpu` por defecto con `q_a,shared` hasta paridad de
+    acumulación o gate de calidad explícito.
+- Checks host en `7b3f82c`: fmt, cargo check model/runtime/server con
+  `ARES_CUDA_ARCHS=75`, 4 tests `cpu_audit`, 2 tests `q6_k_fast`, doc-links.
+  Pendientes: A/B 4K de CPU=0/measured/cpu y workers 6/7/8, test GPU y A/B de
+  `ARES_DS4_HEAD_FAST`, Gate 3 observe/prefetch, clippy/workspace y tests GPU
+  completos. DSpark sigue fuera hasta paridad de verificación batch.
+- Estado de servicios: router detenido para las mediciones; volver a arrancarlo
+  al cerrar. GPU libre; sin servidores Ares activos.
