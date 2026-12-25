@@ -116,6 +116,48 @@ by layer and lent VRAM are the pipeline's. Flash-Next and Qwen4-35B-A3B are two 
 architecture. A third mixture (another router, no n-gram table, no stream mixer) must need only
 a builder.
 
+### Tokenizer and chat template
+
+Neither belongs to an architecture: both are read off the file, in `ares-tokenizer`.
+
+**A pre-tokenizer is a record of rules** (`Rules` in `crates/tokenizer/src/pretok.rs`), and the
+table `PRE_TOKENIZERS` gives the record for a name (`tokenizer.ggml.pre`). One scanner runs them
+all. A model whose words follow the rules there needs one row. A name the table does not have is
+refused with the names it has.
+
+| Rule | Values |
+| --- | --- |
+| `letters` | letters and marks together (Qwen); split where a capital follows a lowercase letter (Muse Glimmer, Mistral) |
+| `digits` | one by one; three from the left; groups of three from the right (Mistral) |
+| `contractions` | a word of their own; part of the word in front; nothing special |
+| `slashes` | whether punctuation takes the `/` behind it |
+| `whole_words` | whether a word that is a token is that token, whatever the merges would build |
+| `ends_of_turn` | the texts of the tokens that end a turn, also where the file does not name them |
+
+Rows are held to llama.cpp: the golden ids of the corpus, and millions of texts through
+`examples/fuzz.rs`.
+
+**A chat template** is a Jinja program that MiniJinja parses and runs. Between the two,
+`crates/tokenizer/src/jinja/translate.rs` walks the syntax tree once. It refuses what is outside the
+dialect, by name and line. It gives the operators and slices llama.cpp's meaning, by making them
+filters of this crate.
+
+**A template comes with a file nobody vouches for**, so a rendering has a budget
+(`jinja/budget.rs`): 512 MiB of text, lists and mappings, and 500 million steps. A loop pays for its
+items times the size of its body, a macro for its body at each call, and every operation for what it
+makes and reads: also comparisons, keys, places in a text and lists written out, which MiniJinja does
+by itself. What is paid for is not given back. A rendering past the budget ends with an error. In
+the worst of some 80 hostile templates that took 12 seconds, and the process grew by 860 MiB. Values nest at most 200 deep, because a deeper one overflows the stack when it is
+dropped: every list and mapping of a rendering knows its depth (`jinja/list.rs`), so none that is
+deeper is made. The cases are in the test `a_hostile_template_ends_with_an_error`; a new filter needs
+its own there.
+
+How far the dialect reaches is a list, not a claim: `crates/tokenizer/tests/collection.rs` runs
+llama.cpp's collection of templates and names those that do not load and the prompts that differ,
+each with the reason. A template that asks `strftime_now is defined` goes without the date, as
+Muse Glimmer's does: a date in the prompt ends the prompt cache's use of it every midnight. One that
+calls `strftime_now` without asking gets it, in UTC.
+
 ## Qwen4 dense
 
 Qwen4-27B (announced, not released) is a dense model of Qwen4-35B-A3B's architecture: Gated

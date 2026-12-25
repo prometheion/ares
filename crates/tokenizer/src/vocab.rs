@@ -8,6 +8,7 @@ use ares_gguf::{Gguf, Value, ValueType};
 
 use crate::bpe::{Merge, Merges};
 use crate::error::{Error, Result};
+use crate::pretok::{Rules, rules};
 use crate::unicode::decode;
 
 /// What a token is, as llama.cpp keeps it: bit flags, because a token can be
@@ -27,8 +28,9 @@ pub(crate) mod attr {
 /// model has none of that kind.
 ///
 /// The ids come from the file's `tokenizer.ggml.*_token_id` keys. Where a key
-/// is missing, `eot` and the fill-in-the-middle tokens are found by their
-/// names (`<|im_end|>`, `<|fim_prefix|>`, ...), as llama.cpp does. Unlike
+/// is missing, `eot` is found by the texts that the pre-tokenizer's rules name
+/// (`<|im_end|>`, `</s>`, ...) and the fill-in-the-middle tokens by theirs
+/// (`<|fim_prefix|>`, ...), as llama.cpp does. Unlike
 /// llama.cpp, a missing `bos` or `eos` is not replaced by a made-up id.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpecialTokens {
@@ -112,8 +114,8 @@ pub(crate) struct Vocab {
     pub(crate) byte_token: [u32; 256],
     pub(crate) merges: Merges,
     /// The token of each text in the byte alphabet, by the bytes it stands
-    /// for: what [`Pre::Qwen4`] looks a word up in before BPE. Empty for the
-    /// other pre-tokenizers.
+    /// for: what a word is looked up in before BPE ([`Rules::whole_words`]). Empty
+    /// for a pre-tokenizer that does not.
     pub(crate) whole_words: WordMap,
 }
 
@@ -229,21 +231,6 @@ fn token_id(gguf: &Gguf, key: &'static str, n_tokens: usize) -> Result<Option<u3
     }
 }
 
-/// The pre-tokenizer of a vocabulary, from `tokenizer.ggml.pre`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Pre {
-    /// The Qwen3.5 family and everything that builds on it.
-    Qwen35,
-    /// Qwen4 (`qwen4`): the words of Qwen3.5's pre-tokenizer, and a word that
-    /// is a token of the vocabulary is that token, whatever the merges would
-    /// build (llama.cpp's `ignore_merges`, as its tiktoken encoder does).
-    Qwen4,
-    /// Muse Glimmer's `inkling2`: GPT-4o's words with letters split on their Unicode case,
-    /// `\p{N}{1,3}`, and a word that is a token of the vocabulary is that token
-    /// (llama.cpp's `ignore_merges`).
-    Inkling2,
-}
-
 /// The name of the file's pre-tokenizer (`tokenizer.ggml.pre`, here `name`) as converters write it
 /// today. Those older than `inkling2` wrote GPT-4o's `llama4` into Muse Glimmer's files, whose
 /// vocabulary and merges are the same.
@@ -255,7 +242,8 @@ pub(crate) fn current_pre<'a>(gguf: &Gguf, name: &'a str) -> &'a str {
 }
 
 impl Vocab {
-    pub(crate) fn load(gguf: &Gguf) -> Result<(Self, Pre)> {
+    /// Reads the vocabulary of `gguf`, and the rules of the pre-tokenizer it names.
+    pub(crate) fn load(gguf: &Gguf) -> Result<(Self, Rules)> {
         let model = string(gguf, "tokenizer.ggml.model")?
             .ok_or(Error::MissingKey { key: "tokenizer.ggml.model" })?;
         if model != "gpt2" {
@@ -263,12 +251,8 @@ impl Vocab {
         }
         let pre_name = string(gguf, "tokenizer.ggml.pre")?
             .ok_or(Error::MissingKey { key: "tokenizer.ggml.pre" })?;
-        let pre = match current_pre(gguf, pre_name) {
-            "qwen35" => Pre::Qwen35,
-            "qwen4" => Pre::Qwen4,
-            "inkling2" => Pre::Inkling2,
-            other => return Err(Error::UnsupportedPre { pre: other.to_owned() }),
-        };
+        let rules = rules(current_pre(gguf, pre_name))
+            .ok_or_else(|| Error::UnsupportedPre { pre: pre_name.to_owned() })?;
         // These change the text before the vocabulary sees it, and only for other
         // kinds of tokenizer; a file that asks for them is not one of ours.
         for key in [
@@ -378,11 +362,10 @@ impl Vocab {
         }
 
         let merges = load_merges(gguf, &by_bytes)?;
-        let whole_words: WordMap = match pre {
-            Pre::Qwen35 => WordMap::default(),
-            Pre::Qwen4 | Pre::Inkling2 => {
-                by_bytes.iter().map(|(bytes, id)| (Box::from(*bytes), *id)).collect()
-            }
+        let whole_words: WordMap = if rules.whole_words {
+            by_bytes.iter().map(|(bytes, id)| (Box::from(*bytes), *id)).collect()
+        } else {
+            WordMap::default()
         };
 
         let mut special = SpecialTokens {
@@ -413,7 +396,7 @@ impl Vocab {
                 attrs[*id as usize] |= attr::CONTROL;
             }
         };
-        by_name(&mut special.eot, &["<|im_end|>", "<|endoftext|>"]);
+        by_name(&mut special.eot, rules.ends_of_turn);
         by_name(&mut special.fim_prefix, &["<|fim_prefix|>"]);
         by_name(&mut special.fim_suffix, &["<|fim_suffix|>"]);
         by_name(&mut special.fim_middle, &["<|fim_middle|>"]);
@@ -421,9 +404,10 @@ impl Vocab {
         by_name(&mut special.fim_repo, &["<|fim_repo|>", "<|repo_name|>"]);
         by_name(&mut special.fim_file_sep, &["<|file_sep|>"]);
 
-        // The ids that end a generation: the end markers by name, and the ones
+        // The ids that end a generation: the ends of a turn by their texts, and the ones
         // the model names for its end and for the filler of fill-in-the-middle.
-        let mut end_of_generation: Vec<u32> = ["<|im_end|>", "<|endoftext|>"]
+        let mut end_of_generation: Vec<u32> = rules
+            .ends_of_turn
             .iter()
             .filter_map(|name| by_text.get(name.as_bytes()).copied())
             .collect();
@@ -486,7 +470,7 @@ impl Vocab {
             merges,
             whole_words,
         };
-        Ok((vocab, pre))
+        Ok((vocab, rules))
     }
 
     pub(crate) fn len(&self) -> usize {

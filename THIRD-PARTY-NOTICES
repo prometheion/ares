@@ -22,7 +22,10 @@ them (`o200k_words`), and the classes of a code point as the scanners ask them
 (crates/tokenizer/src/pretok.rs, crates/tokenizer/src/unicode.rs); and the
 table of Unicode classes and case that src/unicode-data.cpp at that commit
 holds, which crates/tokenizer/tools/gen_unicode.py turns into
-crates/tokenizer/src/unicode_table.rs.
+crates/tokenizer/src/unicode_table.rs. From src/llama-vocab.cpp at commit
+50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb: the words of the `tekken-num3`
+pre-tokenizer and the texts of the tokens that end a turn
+(crates/tokenizer/src/pretok.rs).
 From its server (tools/server at commit d92ea9bb126ab957849dd0c0f1f881a64de7dc86):
 the request member `return_progress`, the stream's `prompt_progress` and when
 it is sent (server-task.cpp, server-context.cpp; in
@@ -34,8 +37,13 @@ From its speculative decoding at commit f6d944f6d: the trace line of a drafter's
 statistics with the mean length and the rate of acceptance by position
 (common_speculative_print_stats of common/speculative.cpp; in
 crates/server/src/bridge.rs).
-From its models/templates at commit 2ce91a907516 (MIT): four chat templates as test text
-(crates/tokenizer/tests/templates/: Hermes-2-Pro, Hermes-3, Qwen2.5, QwQ-32B).
+From its models/templates at commit 50283ac0e2d0eb3ff3b7b12cbf24cb46ffad9abb:
+the chat templates of many models, unchanged, as test text
+(crates/tokenizer/tests/templates/, see the README there). Three of them
+(HuggingFaceTB-SmolLM3-3B, unsloth-Apriel-1.5 and
+unsloth-mistral-Devstral-Small-2507) are, by their own text, Copyright
+2025-present the Unsloth team and under the Apache License, Version 2.0 (the same
+text as Ares's own LICENSE).
 From its server at commit f6d944f6d (the web UI's routes): the stream replay
 (server-stream.cpp: the session buffer and its limits, `GET /v1/stream`,
 `POST /v1/streams/lookup` and `DELETE /v1/stream`; in crates/server/src/replay.rs)

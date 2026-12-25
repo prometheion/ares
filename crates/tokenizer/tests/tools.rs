@@ -127,9 +127,8 @@ fn tools_a_call_and_its_result_are_rendered_by_the_three_templates() {
     }
 }
 
-/// The chat templates of four models as their makers published them (copied
-/// from llama.cpp's `models/templates`, commit 2ce91a907516, MIT; named in
-/// THIRD-PARTY-NOTICES): the form of their calls is read off the text.
+/// A chat template as its maker published it, from llama.cpp's collection
+/// (`tests/templates/`): the form of its calls is read off the text.
 fn published(name: &str) -> ares_tokenizer::ChatTemplate {
     let path = format!("{}/tests/templates/{name}.jinja", env!("CARGO_MANIFEST_DIR"));
     let source = std::fs::read_to_string(&path).unwrap();
