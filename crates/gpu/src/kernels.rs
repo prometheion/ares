@@ -467,6 +467,12 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     /// properties at load gives that path, not measured.
     fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice>;
 
+    /// The same, and from how many rows on [`Kernels::takes_fp4`] says yes, for a model whose
+    /// prompts can take that product (`ares_cuda::Kernels::measure_fp4`).
+    fn measure_fp4(&self, ty: GgmlType) -> Result<PrefillChoice> {
+        self.measure_prefill_path(ty)
+    }
+
     /// The path of the tile kernels for `ty` as chosen so far, without measuring: what
     /// [`Kernels::measure_prefill_path`] kept, else the kept rule (`measured` false). For the
     /// log of a wide step's paths (`ares_cuda::Kernels::prefill_choice`).

@@ -401,20 +401,26 @@ static __device__ __forceinline__ void quantize(const float* __restrict__ x, uin
         return;
     }
     const float* const xr = x + static_cast<size_t>(row) * n_in;
-    const auto largest_of = [](const float4 v) {
-        return fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    // The largest magnitude by its bits, in which a NaN is above infinity and infinity above every
+    // number: `fmaxf` and the rounding to FP4 lose a NaN, and the row would come out as numbers. With
+    // the factor of the row not finite every product of the row is a NaN.
+    const auto larger = [](uint32_t a, uint32_t b) { return a > b ? a : b; };
+    const auto largest_of = [&](const uint4 v) {
+        constexpr uint32_t M = 0x7FFFFFFFu;
+        return larger(larger(v.x & M, v.y & M), larger(v.z & M, v.w & M));
     };
-    float largest = 0.0f;
+    uint32_t top = 0;
     for (uint32_t b = lane; b < groups; b += 32) {
 #pragma unroll
         for (int i = 0; i < 4; i++) {
-            largest = fmaxf(largest, largest_of(*reinterpret_cast<const float4*>(xr + 16 * b + 4 * i)));
+            top = larger(top, largest_of(*reinterpret_cast<const uint4*>(xr + 16 * b + 4 * i)));
         }
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        largest = fmaxf(largest, __shfl_xor_sync(0xffffffffu, largest, o));
+        top = larger(top, __shfl_xor_sync(0xffffffffu, top, o));
     }
+    const float largest = __uint_as_float(top);
     const float g = largest * (1.0f / REACH);
     if (lane == 0) {
         row_scale[row] = g;

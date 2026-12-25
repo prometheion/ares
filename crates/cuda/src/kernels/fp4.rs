@@ -47,20 +47,15 @@ pub struct Fp4 {
     quantize: Function,
 }
 
-/// The fewest rows a step takes the product with: below, the rows of a block's tile are mostly
-/// empty, and the prepared rows take more room than f16 ones.
-const FEWEST_ROWS: u32 = 64;
-
 impl Kernels {
     /// Whether `n_rows` rows of `n_in` values take the FP4 product with matrices of `ty`
-    /// ([`Kernels::product_fp4`]): where [`Kernels::measure_prefill_path`] found it faster than the
-    /// path of the tile kernels. A caller that prepares one input for several matrices takes it
+    /// ([`Kernels::product_fp4`]): from the rows on from which [`Kernels::measure_fp4`] found it
+    /// faster than the path of the tile kernels, the rounding of its rows counted. A caller that prepares one input for several matrices takes it
     /// where all of them do.
     pub fn takes_fp4(&self, ty: GgmlType, n_in: u32, n_rows: u32) -> bool {
-        n_rows >= FEWEST_ROWS
-            && self.prefill.fp4.is_some()
+        self.prefill.fp4.is_some()
             && Fp4::reads(ty, n_in)
-            && self.prefill_choice(ty).is_ok_and(|choice| choice.fp4())
+            && self.prefill_choice(ty).is_ok_and(|c| c.fp4_from().is_some_and(|at| n_rows >= at))
     }
 
     fn fp4(&self) -> Result<&Fp4> {
@@ -266,13 +261,13 @@ impl Fp4 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::PrefillPath;
+    use super::super::{Fp4Times, PrefillPath};
     use super::*;
 
     #[test]
     fn the_prepared_rows_fit_where_f16_rows_do() {
         for n_in in [256, 1024, 4096, 12288] {
-            for n_rows in FEWEST_ROWS..2100 {
+            for n_rows in Fp4Times::ROWS[0]..2100 {
                 let f16 = Kernels::prefill_activation_bytes(PrefillPath::F16, n_in, n_rows);
                 assert!(Fp4::activation_bytes(n_in, n_rows) <= f16, "{n_rows} rows of {n_in}");
             }

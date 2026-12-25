@@ -8,7 +8,8 @@
 
 use ares_core::units::Bytes;
 use ares_cuda::{
-    ExpertChoice, ExpertShape, MixerReadShape, PrefillChoice, PrefillPath, READ_ROWS, ReadChoice,
+    ExpertChoice, ExpertShape, Fp4Times, MixerReadShape, PrefillChoice, PrefillPath, READ_ROWS,
+    ReadChoice,
 };
 use ares_gpu::{LayoutSummary, MatrixCheck, MatrixOutcome, PrefillFamily, PrefillKernels};
 use ares_model::dense::LayoutReport;
@@ -159,15 +160,21 @@ fn path_name(path: PrefillPath) -> &'static str {
 }
 
 fn path_text(choice: &PrefillChoice) -> String {
-    let path = if choice.fp4() { "FP4 on both sides" } else { path_name(choice.path) };
-    let name = format!("{} {path}", choice.ty.name());
+    let name = format!("{} {}", choice.ty.name(), path_name(choice.path));
     if !choice.measured {
         return format!("{name} (not measured: the kept rule)");
     }
     let ms = |ms: f32| if ms.is_finite() { format!("{ms:.3}") } else { "-".to_owned() };
     let [int8, f16, flushed] = choice.probe_ms;
-    let fp4 = choice.fp4_ms.map(|fp4| format!(", FP4 {}", ms(fp4))).unwrap_or_default();
-    format!("{name} ({} / {} / {}{fp4})", ms(int8), ms(f16), ms(flushed))
+    let text = format!("{name} ({} / {} / {})", ms(int8), ms(f16), ms(flushed));
+    let Some(fp4) = &choice.fp4 else { return text };
+    let from = match choice.fp4_from() {
+        Some(rows) => format!("FP4 on both sides from {rows} rows"),
+        None => "FP4 on both sides no faster".to_owned(),
+    };
+    let at = Fp4Times::ROWS.iter().zip(&fp4.ms);
+    let at = at.map(|(rows, [tiles, fp4])| format!("{fp4:.3} for {tiles:.3} at {rows}"));
+    format!("{text}, {from} ({})", join(at, ", "))
 }
 
 fn table_text(table: &LayoutSummary) -> String {
@@ -365,21 +372,21 @@ mod tests {
             measured: true,
             path: PrefillPath::F16Flush,
             probe_ms: [0.92, 1.8, 0.9],
-            fp4_ms: None,
+            fp4: None,
         };
         let floats = PrefillChoice {
             ty: GgmlType::BF16,
             measured: true,
             path: PrefillPath::F16,
             probe_ms: [f32::INFINITY, 1.1, 1.12],
-            fp4_ms: None,
+            fp4: None,
         };
         let kept = PrefillChoice {
             ty: GgmlType::Q6_K,
             measured: false,
             path: PrefillPath::Int8,
             probe_ms: [0.0; 3],
-            fp4_ms: None,
+            fp4: None,
         };
         let line = products_line(false, true, None, &[measured, floats, kept], &[]);
         assert_eq!(

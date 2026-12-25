@@ -727,6 +727,10 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
     fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice> {
         Ok(ares_cuda::Kernels::measure_prefill_path(self, ty)?)
     }
+
+    fn measure_fp4(&self, ty: GgmlType) -> Result<PrefillChoice> {
+        Ok(ares_cuda::Kernels::measure_fp4(self, ty)?)
+    }
 }
 
 impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {

@@ -27,7 +27,7 @@ pub use layout::{
     ActivationForm, FEW_ROWS, FewPlan, FewPlans, LayoutKernel, LayoutRows, LayoutTable,
     WeightLayout,
 };
-pub use paths::PrefillChoice;
+pub use paths::{Fp4Times, PrefillChoice};
 
 /// The kernel module `build.rs` compiled from `kernels/module.cu`.
 static IMAGE: Image = image!("module");

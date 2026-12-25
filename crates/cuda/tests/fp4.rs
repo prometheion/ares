@@ -156,3 +156,34 @@ fn a_row_of_zeros_gives_zeros_and_a_row_does_not_ask_what_is_beside_it() {
         assert_eq!(got[n_batch * n_out].to_bits(), 0x3f3f_3f3f);
     }
 }
+
+/// FP4 has no NaN and no infinity: a row that holds one must not come out as numbers, so that a
+/// broken request ends with an error as on every other path.
+#[test]
+fn a_row_with_a_value_that_is_no_number_gives_none() {
+    for (device, fp4) in fp4s() {
+        let stream = Stream::new(&device, 0).unwrap();
+        let mut rng = Rng(0x0bad);
+        let (n_in, n_out, n_batch) = (512usize, 130usize, 80usize);
+        let w =
+            holding(&device, &blocks::random_blocks(&mut rng, GgmlType::NVFP4, n_out * n_in / 64));
+        let mut x: Vec<f32> = (0..n_batch * n_in).map(|_| rng.activation()).collect();
+        let broken = [(0, 0, f32::NAN), (17, 511, -f32::NAN), (40, 100, f32::INFINITY)];
+        for (row, at, value) in broken {
+            x[row * n_in + at] = value;
+        }
+        let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x = holding(&device, &bytes);
+        let (k, r, b) = (n_in as u32, n_out as u32, n_batch as u32);
+        let act = DeviceBuffer::new(&device, Fp4::activation_bytes(k, b)).unwrap();
+        let y = holding(&device, &vec![0; 4 * n_batch * n_out]);
+        unsafe {
+            fp4.quantize(&stream, x.ptr(), act.ptr(), k, b).unwrap();
+            fp4.product(&stream, w.ptr().into(), act.ptr(), y.ptr(), k, r, b).unwrap();
+        }
+        for (row, got) in read(&stream, &y, n_batch * n_out).chunks_exact(n_out).enumerate() {
+            let none = broken.iter().any(|(broken, ..)| *broken == row);
+            assert!(got.iter().all(|v| v.is_finite() != none), "row {row}");
+        }
+    }
+}
