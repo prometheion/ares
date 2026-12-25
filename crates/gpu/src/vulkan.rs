@@ -216,6 +216,10 @@ impl crate::Event<Vulkan> for ares_vulkan::Event {
         Ok(ares_vulkan::Event::record(self, stream)?)
     }
 
+    fn mark(&self, stream: &ares_vulkan::Stream) -> Result<()> {
+        Ok(ares_vulkan::Event::mark(self, stream)?)
+    }
+
     fn is_done(&self) -> Result<bool> {
         Ok(ares_vulkan::Event::is_done(self)?)
     }

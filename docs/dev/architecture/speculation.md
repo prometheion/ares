@@ -76,9 +76,18 @@ row is a second launch (25.4 ms of weights for 8 rows of the 27B, 31.0 for 16).
 
 - steps of every row count a window can have, shaped as steps are (windows of several rows that
   keep their inputs, prompt rows that are certain);
-- then the doublings up to a piece of prompt, the faster of two runs (one above 24 rows);
+- then the doublings up to a piece of prompt;
 - and windows whose draft rows the block fills, from 2 rows to the longest window, for the time of
   its chain by length.
+
+The longest step runs first, so that the cards are at their full rate for the short ones (and once
+more where its rows then cost more than those of the next size, which would keep prompts from it). The short
+steps (`short` in `conductor/measure.rs`) run in passes over all of them until the two fastest times
+of each agree within 5 %, five passes at most, and those of up to 24 rows at least twice; the long
+ones run once. Two runs in a row were not
+enough where the driver had to compile the kernels: a driver may first give a kernel slow code and
+improve it, and windows of 4 to 8 rows were then priced twice too high
+([`vulkan-pauses.md`](../experiments/vulkan-pauses.md#the-price-of-a-step)).
 
 The steps that run keep the table true ([below](#prices-that-stay-true)).
 

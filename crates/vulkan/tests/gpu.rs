@@ -1808,6 +1808,33 @@ fn events_order_streams_of_one_device_and_time_work() {
         ready.record(&consumer).unwrap();
         ready.synchronize().unwrap();
         assert!(ready.is_done().unwrap());
+
+        // A marked event leaves its batch open: a short run and both its stamps are one
+        // submission, and none of its time is the device's wait for the host.
+        let batches = producer.submissions();
+        // SAFETY: both buffers hold `n` values on this device.
+        let add = || unsafe { kernels.add_f32(&producer, y.ptr(), x.ptr(), n).unwrap() };
+        add();
+        start.mark(&producer).unwrap();
+        assert_eq!(producer.submissions(), batches);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        add();
+        stop.record(&producer).unwrap();
+        assert_eq!(producer.submissions(), batches + 1);
+        let ms = stop.elapsed_ms_since(&start).unwrap();
+        assert!(ms > 0.0 && ms < 90.0, "{ms}");
+        // Who waits for a marked event, or asks for it, submits the batch it is in.
+        add();
+        ready.mark(&producer).unwrap();
+        ready.synchronize().unwrap();
+        assert!(ready.is_done().unwrap());
+        add();
+        ready.mark(&producer).unwrap();
+        consumer.wait_event(&ready).unwrap();
+        // SAFETY: whole buffers of the same size.
+        unsafe { consumer.copy(z.ptr(), y.ptr(), n as usize * 4).unwrap() };
+        consumer.synchronize().unwrap();
+        assert!(read_f32(&z, n as usize).iter().all(|v| *v == rounds as f32 + 4.0));
     }
 }
 
