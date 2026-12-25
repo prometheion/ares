@@ -1328,8 +1328,11 @@ fn hold_native_devices(
         // copies are timed before the count, so that a plan does not take them for free.
         let opened = Opened::Cuda(device.clone());
         let rate = (backend == Backend::Hip).then(|| measured_rate(&opened)).flatten();
-        let limit = super::vram::limit(&device)?;
+        // Before the limit: on an AMD card this waits until the kernel has wiped what the process
+        // gave back (the last model, the copies' buffers), which the reserve would take for the
+        // memory of other programs.
         let free = device.mem_info()?.free;
+        let limit = super::vram::limit(&device)?;
         let room = device.room()?;
         let own = ares_cuda::device_use(device.info().pci).ok().map(|u| u.own);
         held.push(Held {

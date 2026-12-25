@@ -221,44 +221,95 @@ pub(crate) fn device_use(pci: PciAddress) -> Option<Result<DeviceUse>> {
     Trees::system().device_use(pci, std::process::id())
 }
 
+/// What this process knows of a card's memory from one look at it to the next.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Known {
+    /// What nobody held at the last look ([`NOBODY`]).
+    nobodys: u64,
+    /// What this process has given back since then, and when it did last.
+    given_back: u64,
+    last: Option<Instant>,
+}
+
+/// The cards this process has opened.
+static KNOWN: Mutex<Vec<(PciAddress, Known)>> = Mutex::new(Vec::new());
+
+/// Runs `f` on what is known of the card at `pci`; `None` before [`opened`].
+fn known<T>(pci: PciAddress, f: impl FnOnce(&mut Known) -> T) -> Option<T> {
+    let mut all = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    all.iter_mut().find(|(card, _)| *card == pci).map(|(_, known)| f(known))
+}
+
+/// Takes the first look at the card at `pci`, before the process allocates anything there: what
+/// it gives back later is told from the memory of others by it ([`free_once_wiped`]).
+pub(crate) fn opened(pci: PciAddress) {
+    if known(pci, |_| ()).is_none()
+        && let Some(Ok(seen)) = device_use(pci)
+    {
+        let first = Known { nobodys: nobodys(&seen), ..Known::default() };
+        KNOWN.lock().unwrap_or_else(|e| e.into_inner()).push((pci, first));
+    }
+}
+
+/// Notes that this process freed `bytes` of the card at `pci` just now.
+pub(crate) fn gave_back(pci: PciAddress, bytes: u64) {
+    known(pci, |known| {
+        known.given_back += bytes;
+        known.last = Some(Instant::now());
+    });
+}
+
 /// What is free on the card at `pci` once the kernel has wiped what this process gave back.
 ///
 /// The kernel clears a compute process's memory when it is freed (`amdgpu_bo_release_notify`) and
 /// takes it off `mem_info_vram_used` only after that, some milliseconds behind the free.
-/// Until then nobody holds it by the files, as nobody holds the desktop's memory. So where what
-/// nobody holds has grown since the last look, this waits until it is back, or for
-/// [`WIPED_WITHIN`]: then a desktop has grown. The count of a load that follows an unload would
-/// miss the last model's memory otherwise.
+/// Until then nobody holds it by the files, as nobody holds the desktop's memory. So where this
+/// process gave memory back and what nobody holds has grown since the last look, this waits until
+/// it is back, at most until [`WIPED_WITHIN`] after the free: then others have grown. The count
+/// of a load that follows an unload would miss the last model's memory otherwise.
 pub(crate) fn free_once_wiped(pci: PciAddress) -> Option<u64> {
-    static NOBODYS: Mutex<Vec<(PciAddress, u64)>> = Mutex::new(Vec::new());
-    let mut known = NOBODYS.lock().unwrap_or_else(|e| e.into_inner());
-    let before = known.iter().find(|(card, _)| *card == pci).map(|(_, bytes)| *bytes);
+    let before = known(pci, |known| *known).unwrap_or_default();
+    // Not under the lock: a step of another model may free memory meanwhile.
     let (free, nobodys) = settled(|| device_use(pci)?.ok(), before, WIPED_WITHIN)?;
-    known.retain(|(card, _)| *card != pci);
-    known.push((pci, nobodys));
+    known(pci, |known| {
+        known.nobodys = nobodys;
+        known.given_back = known.given_back.saturating_sub(before.given_back);
+    });
     Some(free)
 }
 
-/// How long [`free_once_wiped`] waits at most: a full card of 32 GiB at 16 GiB/s.
+/// How long the kernel may take to wipe what was freed: a full card of 32 GiB at 16 GiB/s.
 const WIPED_WITHIN: Duration = Duration::from_secs(2);
 
-/// What is free and what nobody holds by `look`, once the second is no more than it was `before`
-/// (to 8 MiB) or `within` has passed.
+/// Growth of what nobody holds that is not waited for.
+const UNNOTICED: u64 = 8 << 20;
+
+/// What is free and what nobody holds by `look`: at once where the process gave nothing back
+/// since the look `before` or did so longer ago than `within`; otherwise when what nobody holds
+/// is no more than it was, or has fallen by all that was given back, or `within` has passed.
 fn settled(
     mut look: impl FnMut() -> Option<DeviceUse>,
-    before: Option<u64>,
+    before: Known,
     within: Duration,
 ) -> Option<(u64, u64)> {
-    let began = Instant::now();
+    let mut wiped = None;
     loop {
         let seen = look()?;
-        let nobodys = seen.others.iter().filter(|other| other.pid == NOBODY);
-        let nobodys = nobodys.filter_map(|other| other.bytes).sum();
-        if before.is_none_or(|before| nobodys <= before + (8 << 20)) || began.elapsed() >= within {
+        let nobodys = nobodys(&seen);
+        let wiped =
+            *wiped.get_or_insert(before.nobodys.max(nobodys.saturating_sub(before.given_back)));
+        let over = before.given_back <= UNNOTICED
+            || before.last.is_none_or(|last| last.elapsed() >= within);
+        if over || nobodys <= wiped + UNNOTICED {
             return Some((seen.free, nobodys));
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// What no compute process holds of a card.
+fn nobodys(seen: &DeviceUse) -> u64 {
+    seen.others.iter().filter(|other| other.pid == NOBODY).filter_map(|other| other.bytes).sum()
 }
 
 /// How much of the memory of the card at `pci` the processor reaches directly, and how much it
@@ -401,27 +452,47 @@ mod tests {
     }
 
     /// The process gave 3000 MiB back, which the kernel still wipes: they are free, and are
-    /// counted so once they are wiped. A desktop that grew is waited for once.
+    /// counted so once they are wiped.
     #[test]
     fn what_a_process_gave_back_is_free_once_it_is_wiped() {
         let machine = Machine::new("wiped");
+        let card = "sys/bus/pci/devices/0000:03:00.0";
+        let used = |mib: u64| {
+            machine.file(&format!("{card}/mem_info_vram_used"), (mib * MIB).to_string());
+        };
         let look = || machine.trees().device_use(CARD, 100)?.ok();
         let long = Duration::from_secs(60);
-        assert_eq!(settled(look, None, long), Some((11_304 * MIB, 500 * MIB)));
-        machine.file("sys/class/kfd/kfd/proc/100/vram_4711", "0");
-        let mut looks = 0;
-        let wiping = || {
-            looks += 1;
-            if looks == 3 {
-                let card = "sys/bus/pci/devices/0000:03:00.0";
-                machine.file(&format!("{card}/mem_info_vram_used"), (2_000 * MIB).to_string());
-            }
-            look()
+        let freed = |nobodys: u64, given_back: u64| Known {
+            nobodys: nobodys * MIB,
+            given_back: given_back * MIB,
+            last: Some(Instant::now()),
         };
-        assert_eq!(settled(wiping, Some(500 * MIB), long), Some((14_304 * MIB, 500 * MIB)));
-        assert_eq!(looks, 3);
-        let grown = settled(look, Some(100 * MIB), Duration::from_millis(5));
-        assert_eq!(grown, Some((14_304 * MIB, 500 * MIB)));
+        // The looks it takes until the card's memory falls to `to` at the third one.
+        let settle = |before: Known, to: u64, within: Duration| {
+            let mut looks = 0;
+            let wiping = || {
+                looks += 1;
+                if looks == 3 {
+                    used(to);
+                }
+                look()
+            };
+            (settled(wiping, before, within), looks)
+        };
+        assert_eq!(settle(freed(500, 0), 0, long), (Some((11_304 * MIB, 500 * MIB)), 1));
+        machine.file("sys/class/kfd/kfd/proc/100/vram_4711", "0");
+        let wiped = Some((14_304 * MIB, 500 * MIB));
+        assert_eq!(settle(freed(500, 3_000), 2_000, long), (wiped, 3));
+        // A desktop took 400 MiB meanwhile: what was given back is all wiped, the rest is its own.
+        used(5_000);
+        assert_eq!(settle(freed(100, 3_000), 2_000, long), (wiped, 3));
+        // Memory allocated and freed between two looks: what the process holds did not fall.
+        used(2_128);
+        assert_eq!(settle(freed(500, 128), 2_000, long), (wiped, 3));
+        // Growth that is not the process's is not waited for: it gave nothing back, or long ago.
+        used(2_000);
+        assert_eq!(settle(freed(100, 0), 0, long), (wiped, 1));
+        assert_eq!(settle(freed(100, 3_000), 0, Duration::ZERO), (wiped, 1));
     }
 
     #[test]

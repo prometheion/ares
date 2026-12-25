@@ -329,6 +329,7 @@ impl Drop for Unmap {
                 (driver.api.mem_unmap)(self.ptr, self.len);
                 (driver.api.mem_release)(self.handle);
             }
+            self.device.gave_back(self.len as u64);
         }
         self.done.store(true, Ordering::Release);
     }

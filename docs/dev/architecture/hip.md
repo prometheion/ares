@@ -53,8 +53,10 @@ process, and the files do not count what KFD keeps back for page tables.
 
 - **Memory given back** is wiped first: the kernel clears it (`amdgpu_bo_release_notify`) and lowers
   `mem_info_vram_used` only then, some milliseconds after HIP's free returned. Until then nobody
-  holds it by the files. `Device::mem_info` waits for that, where what nobody holds has grown since
-  the last look (`free_once_wiped`, at most 2 s).
+  holds it by the files. `Device::mem_info` waits for that (`free_once_wiped`), only where this
+  process freed something since the last look and what nobody holds has grown, and at most until 2 s
+  after the free: others' memory grows too. The first look is taken when the card is opened. A load
+  counts what is free before it asks for the reserve, which reads the same files without a wait.
 - **What HIP keeps.** With a process's first stream ROCr sets 140 MiB of the card aside as scratch
   memory for kernels (`GpuAgent::ReserveScratch`, `HSA_SCRATCH_SINGLE_LIMIT`), and gives it back only
   when the process ends. So do up to four hardware queues with what belongs to them, and the
@@ -246,8 +248,10 @@ large f16 tile (`tile_shapes`).
 
 **On a card** (a tester's RX 9070 XT, gfx1201, ROCm 10.2, Linux 7.3.8, at `43599a4`, 2026-12-24):
 
-- The self-check, and every GPU test of the crate but four. None of the four was a wrong product,
-  and all failed the same without the matrix cores.
+- The self-check, and every test of the list in [hip-testing.md](../hip-testing.md) but five. Four
+  failed, none for a wrong product, and the same without the matrix cores. The fifth,
+  `the_kernels_a_device_chooses_wait_for_missing_and_claimed_experts`, never ran: the memory fault of
+  the one before it ended the process.
 - `experts_in_ram_...` read a half written address (above). `a_prompt_step_cut_...` held the blocks of
   the prompt attention to NVIDIA's count. `the_room_of_a_device_...` counted free VRAM before the
   kernel had wiped what the test gave back.

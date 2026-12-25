@@ -236,6 +236,25 @@ fn the_room_of_a_device_follows_its_limit() {
     room_is(free, "with the 256 MiB given back");
 }
 
+/// Memory taken and given back before anyone asked what the device has free is free again at the
+/// first question, as in the first load of a server, which times a device's copies first. Run
+/// alone (by its name) it is the first the process does.
+#[test]
+fn what_was_taken_and_given_back_before_the_first_count_is_free() {
+    let Some(gpus) = gpus() else { return };
+    let mib = 1u64 << 20;
+    let device = &gpus[0];
+    let before = device_use(device.info().pci).unwrap();
+    drop(DeviceBuffer::new(device, 256 * mib).unwrap());
+    let free = device.mem_info().unwrap().free;
+    let after = device_use(device.info().pci).unwrap();
+    assert!(
+        after.others_bytes() <= before.others_bytes() + 16 * mib,
+        "{:.1} MiB free; before {before:?}, after {after:?}",
+        free as f64 / mib as f64
+    );
+}
+
 #[test]
 fn a_stream_runs_its_work_in_order() {
     let Some(gpus) = gpus() else { return };

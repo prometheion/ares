@@ -418,6 +418,9 @@ impl Device {
         driver.check("cuDevicePrimaryCtxRetain", unsafe {
             (driver.api.primary_ctx_retain)(&mut context, handle)
         })?;
+        if info.gfx.is_some() {
+            crate::amdgpu::opened(info.pci);
+        }
         let generation = GENERATION.fetch_add(1, Ordering::Relaxed);
         Ok(Self(Arc::new(Inner { info, handle, context, generation })))
     }
@@ -472,6 +475,14 @@ impl Device {
             free = free.min(seen);
         }
         Ok(MemInfo { free, total: total as u64 })
+    }
+
+    /// Notes that `bytes` of the device's memory were freed just now: on AMD's cards
+    /// [`Device::mem_info`] waits for them.
+    pub(crate) fn gave_back(&self, bytes: u64) {
+        if self.info().gfx.is_some() {
+            crate::amdgpu::gave_back(self.info().pci, bytes);
+        }
     }
 
     /// What the engine may still take of this device: what the driver reports
