@@ -282,8 +282,8 @@ drafts that pay) or a **piece** of a prompt.
   half; a size given up is tried again when its price is old
   ([The price of a step](speculation.md#the-price-of-a-step-is-a-table)). Beside rounds a piece is
   at most `Model::prompt_rows`, where the model's prompt kernels reach their rate: for a dense
-  model its widest step. (A split never goes below two groups by choice: one runs without the
-  overlap of a second.)
+  model its widest step. Under a split a step of one group (256 rows) runs without the overlap of a
+  second and costs about half as much again a row.
 - **The widest step of a dense model** (`dense/steps.rs`) has 512 rows, or 1024 where they pay and the
   VRAM is there. They come last in the plan: a named context, the sequences and the drafter keep
   what they have. `--ubatch-size` names the rows instead.
