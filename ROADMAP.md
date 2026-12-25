@@ -24,9 +24,9 @@ The first release brings more testers. Before it come the bugs a user meets, the
 - **SSD streaming:** the 35B at Q8 and Flash-Next at Q4 on 32 GB of RAM and 12 GB of VRAM, at Strata's speed with much less RAM:
   - #194 and #93: a turn of an agent reads about 15 % less from the drive on the 35B at Q8 (done, #539); a study shows that more takes more memory for experts or a second drive.
 - **Speed:**
-  - several agents at once, the first part of #451: the 27B finishes 17 % more turns since prompts are read in whole steps beside replies; the 35B is next, where Strata may be ahead;
+  - several agents at once, the first part of #451: the 27B finishes 17 % more turns since prompts are read in whole steps beside replies; the 35B is in work: Strata was ahead by about a third with four agents, and two causes are found;
   - #245 for agent runs: an idle conversation does not slow every later request;
-  - #423 and #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt).
+  - #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt).
 - **Vulkan** (#42, with the AMD testers):
   - several cards for the dense models, the drafters under a layer split and `--vram` (done, #532);
   - what a load measures is steady (done, #538); the pauses of long prompts come from NVIDIA's own Vulkan driver, and a way around them comes after the first release (#533).
@@ -60,17 +60,15 @@ One profile of the whole engine, dense models and mixtures, for three goals in t
 
 **It compares with other engines.** Each stage is set beside Strata, or llama.cpp where it is the faster one (on AMD Radiance and Caldera; Basalt on RTX 50 cards alone, once Ares has kernels made for them), and beside what the card's peak allows, so that it shows where time is lost and not only where it goes. What decides is the throughput of 2, 4 and 8 agents at once, where Ares is to be clearly ahead, then the speed for the RAM held; the speed of one request alone comes third.
 
-**It sorts every open speed issue.** Each gets a number for what it would bring to a whole agent run, and is then built, joined with others into one design, or closed because it is not worth it. None of these is built before that:
-- mixtures and two cards: #248 and #304 (both built once: no gain for agent turns on the 35B at Q8), #196, #211, #338, #339, #342, #366, #414, #415, #425, #172;
-- the SSD: **#94, stand-in experts** (opt-in, as they change the output): a rare expert that only the drive holds is replaced by one in memory, on prompts and in replies. It is likely the largest gain left there and is weighed first; then #210, K and V streamed beyond RAM, and what is left of cutting the drive's writes;
-- the prompt cache: #161, a turn asked again resumes at its prompt's end, and #455;
-- steps: #354, #341;
-- drafting: #458 (draft trees in Muse Glimmer's sliding-window layers: they work, but are not faster yet), #14 (what is left of faster DFlash: verification kernels for 8 to 16 rows), #247, #22, #456, #57, #205, #358, #359;
-- dense Qwen4: #355, #365;
-- CPU and GPU classes: #26, #209, #340, #435, and FP8 on Ada for NVFP4 files (#444, a prototype on an RTX 4070 decides);
-- LoRA: #45; Vulkan: #367;
-- prompts on every backend: #515, a study of what makes Radiance's so fast on AMD cards;
-- the experiments #43, #445 where the profile speaks for them.
+**It goes through six parts, in this order.** Each gathers the levers known so far with what was measured, gives every one a number for a whole agent run, and adds what the profile finds. A lever is then built, joined with others into one design, or struck out because it is not worth it. None is built before that, apart from what the first release takes:
+1. #540, **several requests at once**, steps and the host;
+2. #541, **prompts of mixtures**, the decode right after them, and K and V beyond VRAM;
+3. #542, **SSD streaming and little RAM**. Weighed first there: **#94, stand-in experts** (opt-in, as they change the output): a rare expert that only the drive holds is replaced by one in memory, on prompts and in replies;
+4. #543, **two and more cards**;
+5. #544, **drafting**;
+6. #545, **kernels, card classes and the CPU**.
+
+Beside them: #161 (a turn asked again resumes at its prompt's end), #342 (prompts near a million tokens), #367 (Vulkan's first start), and the experiments #43 and #445 where the profile speaks for them.
 
 ### 4. What it finds
 
@@ -81,12 +79,12 @@ One profile of the whole engine, dense models and mixtures, for three goals in t
 
 These do not wait for the profile.
 - **Bugs:**
-  - the prompt cache: #29, #364;
+  - the prompt cache: #29, #364, #455;
   - drafting and determinism: #356, #82, and what is left of #363;
   - server bounds: #402;
   - inputs: #471 (NVFP4 files with a scale for each matrix).
 - **Features:** #360, #27, #282, #328, #310, #312.
-- **AMD through HIP/ROCm** (#514): Ares's CUDA kernels compiled for AMD cards, with what Caldera (Basalt on ROCm) has worked out for them. The code is on `dev/0.2` (#527), compiled, and its kernels compute the right numbers in an emulator (#535); no card has run it yet ([how to test it](https://github.com/prometheion/ares/blob/dev/0.2/docs/dev/hip-testing.md)). Once testers have shown that it runs and is faster than Vulkan on the same card, it becomes the way for Radeon cards from RDNA 2 on.
+- **AMD through HIP/ROCm** (#514): Ares's CUDA kernels compiled for AMD cards, with what Caldera (Basalt on ROCm) has worked out for them. The code is on `dev/0.2` (#527), compiled, and its kernels compute the right numbers in an emulator (#535) and on the first card, an RX 9070 XT, where the 35B with its MTP drafter answers as on Vulkan. The speed beside Vulkan, RDNA 3 and RDNA 2 are still open ([how to test it](https://github.com/prometheion/ares/blob/dev/0.2/docs/dev/hip-testing.md)). Once testers have shown that it runs and is faster than Vulkan on the same card, it becomes the way for Radeon cards from RDNA 2 on.
 - **Vulkan** is then for what CUDA and HIP do not reach: Intel's GPUs (#256, the subgroup width), integrated GPUs with unified memory (#207), and older cards without fast 16-bit floats or matrix units. What was planned to tune it for new Radeon cards (#439, a transfer queue for uploads; attention for wide windows in #42) waits for the comparison with HIP.
 - **FP4 on Blackwell** (#444): Basalt's prompt kernels for NVFP4 and MXFP4 files, taken over once such files load right (#471).
 
