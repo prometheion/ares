@@ -45,7 +45,7 @@ batches of 256 and answered garbage (a 64-row step takes 18.8 s there).
 - Each batch measures its device time with two timestamps (its start, once earlier work has
   finished, and its end). The cost per command rises at once and falls a quarter of the way per
   batch.
-- The timestamps are optional there: a device whose queue writes none keeps the 16-command cap.
+- The timestamps are optional there: a device whose queue writes none has batches without this bound.
   Timed events need them (`Event::timed`), and with those a mixture (the price of an upload), the
   drafters and the choice of kernels at load: such a device is refused by name.
 - The host records far ahead of the device, so the cost measured last is of earlier work. Hence
