@@ -41,7 +41,7 @@ cannot get memory ends with a clear error, and the model keeps serving.
 Several requests run side by side, each with its own context, and a request with a better priority
 goes first. When all places are taken, the prompt in line with the least left to compute starts
 next, but a longer one never waits for more than 32 of its priority that came after it. A long
-prompt is read in pieces beside running answers, so it does not hold them up. When a conversation
+prompt is read in pieces beside running answers, so they go on, though slower. When a conversation
 comes back, its next turn starts from where it was. The prompt cache holds it in VRAM, in RAM, and
 with `--cache` on the SSD, where it outlives a restart. Name `--cache` when agents or long
 conversations use the server ([options.md](options.md#prompt-cache-on-the-ssd)).
@@ -56,8 +56,8 @@ from their least used experts, and all models stay under the one `--ram` limit.
 
 A model can guess the next few tokens cheaply and check them in one step. These guesses come from
 the model's own MTP block, from a separate DFlash drafter, or from text seen before. Ares uses
-drafts only where they make a step faster. The answer stays what the model would write without
-them.
+drafts only where they make a step faster. Every guess is checked
+against the model's own choice, so the answer changes only where two choices are nearly equal.
 
 ## Only the newest models
 

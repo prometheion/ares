@@ -20,7 +20,7 @@ ares-linux-x86_64/ares --version
 | Item | Needed for |
 | --- | --- |
 | Linux on x86_64 with glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04 and newer) | running |
-| For CUDA: the NVIDIA driver of the 580 series or newer (CUDA 13), and an RTX 30, 40 or 50 card; RTX 20 and GTX 16 (Turing) run too, untested on a real card | NVIDIA cards |
+| For CUDA: the NVIDIA driver of the 580 series or newer (CUDA 13), and an RTX 30, 40 or 50 card; RTX 20 and GTX 16 (Turing) run too, but are [not checked on such a card](hardware.md#gpus) | NVIDIA cards |
 | Otherwise a Vulkan 1.2 driver, such as Mesa's RADV for AMD | every other GPU |
 
 The binary picks the backend when it loads a model: CUDA where the NVIDIA driver is there and new
@@ -37,9 +37,9 @@ The rest of this page writes `ares` for the binary: `ares-linux-x86_64/ares` her
 | Item | Needed for |
 | --- | --- |
 | Linux, with the GPU's driver: NVIDIA's for CUDA, else a Vulkan 1.2 driver such as Mesa's RADV | running |
-| For CUDA, an Ampere (RTX 30), Ada (RTX 40) or Blackwell (RTX 50) card; any other GPU runs through Vulkan ([hardware.md](hardware.md)) | running |
+| For CUDA, an RTX 30, 40 or 50 card (Turing, RTX 20 and GTX 16, is [not checked](hardware.md#gpus)); any other GPU runs through Vulkan ([hardware.md](hardware.md)) | running |
 | Rust through `rustup`; `rust-toolchain.toml` picks the compiler | building |
-| CUDA toolkit 13.0 or newer, for `nvcc` | building for NVIDIA cards of the tested classes only |
+| CUDA toolkit 13.0 or newer, for `nvcc` | building for NVIDIA cards only |
 | `glslc` 2024 or newer, from the Vulkan SDK or LunarG's `shaderc` | building the Vulkan shaders |
 
 <details>
@@ -197,7 +197,9 @@ export API_TIMEOUT_MS=1800000  # a first prompt of 16k tokens can take minutes o
 claude --model Qwen3.8-27B-UD-Q4_K_S
 ```
 
-A preset file gives a model a short id and aliases. With `--api-key`, set `ANTHROPIC_API_KEY` to
+Claude Code's conversations are long: start the server with
+[`--cache`](#agents-and-long-conversations---cache). A preset file gives a model a short id and
+aliases. With `--api-key`, set `ANTHROPIC_API_KEY` to
 one of the keys.
 
 ## Logs and metrics

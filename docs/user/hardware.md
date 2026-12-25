@@ -396,5 +396,5 @@ not be there. The table takes no VRAM and no RAM beyond its row cache of 16 MiB 
 
 ## CPU
 
-The CPU computes the experts of Flash-Next that are missing on the card, from their bytes in RAM.
+The CPU computes experts of a mixture that are missing on the card, from their bytes in RAM.
 It uses AVX2 and AVX-VNNI kernels, picked at run time, and portable code on older CPUs.
