@@ -45,6 +45,8 @@ jobs:
           python3 tools/test_release.py
       - name: Tests of the load tool
         run: python3 tools/test_agent_load.py
+      - name: Tests of the drafter converter
+        run: python3 tools/test_dflash_gguf.py
 
   # The three that build the kernels and shaders run side by side, each with a
   # cache of its own, so the slowest of them sets the time of a run.

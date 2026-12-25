@@ -9,7 +9,8 @@
 //!   drafts, and the mask token once at open.
 //! - **Its draft head** is the draft plan's: the first rows of the output head
 //!   on the drafter's device (the draft vocabulary when there is one), in
-//!   whatever layout they have, multiplied by the part's own products.
+//!   whatever layout they have, multiplied by the part's own products. The selector
+//!   gets these logits without the model's logit scale and soft cap.
 //!
 //! The drafter is on the device of the draft plan. Under a layer split that is the last one,
 //! which gets the taps of the layers before its own with the rows (`part/handover.rs`).
@@ -170,7 +171,9 @@ impl<B: Gpu, A: DenseArchitecture> Part<B, A> {
                 self.prepare(stream, h, self.d, rows, &[&head], Prepared::default())?;
                 self.product(stream, &head, h, rows, hooks.logits())?;
             }
-            self.transform_logits(stream, hooks.logits(), rows, head.n_out)?;
+            // The head's logits as they are, without the model's logit scale and soft cap: whether
+            // the selector's logits have either is for the drafter's file to say, and a file that
+            // names one is refused (`dflash/config.rs`).
             hooks.pass_select(&self.kernels, stream, self.head_tokens(), record_tokens, Some(list))
         })();
         self.lora_step.set(lora);
