@@ -82,6 +82,13 @@ rounds and agents:
 - The agents found as many tokens in the cache (132 900 to 134 500 of 178 400 with, 133 900 to 134 700
   without), so none lost its conversation for having left VRAM.
 
+- Three more legs of the agents after the rule had been corrected, at a load of about 25 that made everything
+  three times slower: 304 s with, then 244 and 272 s without; 97 ms against 76 and 70 between two parts;
+  127 400 tokens from the cache against 133 800 and 132 800.
+
+So no run shows a gain there, and the median time between two parts was longer with it each time. **The load
+gives no price where the tier of experts holds only a part of what it wants**, and no page moves.
+
 **A gap in the far pool.** The first of these runs took the engine down: "6684672 bytes at 0x0 are not
 inside one live buffer". A prompt step on lent VRAM copied every far slot below the highest one it
 read, also those of pieces that were given back because no page in use lay in them. Main does it too,

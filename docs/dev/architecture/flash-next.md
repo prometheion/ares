@@ -430,7 +430,8 @@ prompt read more than the rest; a page now counts as read evenly with its sequen
     how long a reply gets.
   - *Not where copies of far blocks are kept* (below, CUDA with every expert in VRAM or RAM): they
     serve 97 % of the reads, and pages in VRAM made no reply faster
-    ([`several-agents.md`](../experiments/several-agents.md)). The load gives no price there.
+    ([`several-agents.md`](../experiments/several-agents.md)). Nor where the drive holds a part of the
+    experts: VRAM keeps a few tens of pages then, and no gain showed. The load gives no price there.
   - *How.* A transfer `TransferKind::PageMove` on every device, in order: the first idle page goes
     to a free far page, the sequence's page to where it was, the next idle one to where that was.
     An exact entry only changes its number. Then the pool, the prefix index and the page tables

@@ -948,6 +948,16 @@ struct NearPlan {
     mtp_window: MtpWindow,
 }
 
+/// The price pages move into VRAM by (`ares_runtime::Model::far_price`), where a measurement showed
+/// that they gain by it (2026-12-25, `docs/dev/experiments/several-agents.md`). None moves
+/// - beside `copies` of far blocks: 97 % of the reads come from them;
+/// - where the tier of experts holds only a part (`held`) of what it wants: VRAM keeps a few tens
+///   of pages then, no gain showed, and the idle pages that leave them compete with the experts
+///   for RAM.
+fn price_to_move(price: FarPrice, copies: u32, held: f64) -> Option<FarPrice> {
+    (copies == 0 && held >= 1.0).then_some(price)
+}
+
 /// The bytes of a copy's state beside its K and V (`ares_cuda::FarBlocks::state_bytes`).
 const FAR_SLOT_STATE: u64 = 20;
 
@@ -1592,9 +1602,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         NearPlan {
             pages: choice.pages,
             far_copies: far_choice.slots,
-            // Where copies of far blocks serve the reads, it costs nothing that a page lies beyond
-            // VRAM (measured 2026-12-25: 97 % of them come from the copies): none moves.
-            far_price: (far_choice.slots == 0).then_some(far_price),
+            far_price: price_to_move(far_price, far_choice.slots, held),
             copies_bytes,
             mtp_window,
         }
@@ -3014,5 +3022,15 @@ mod tests {
         assert_eq!(micro_rows(8192, 512, Some(512)), 512);
         assert_eq!(micro_rows(8192, 512, Some(64)), 512);
         assert_eq!(micro_rows(512, 512, Some(64)), 512);
+    }
+
+    /// Pages move only where a gain was measured: every expert in VRAM or RAM, and no copies of
+    /// far blocks that serve the reads.
+    #[test]
+    fn pages_move_only_where_that_was_measured_to_gain() {
+        let price = FarPrice { cell: 1e-7, read_cells: 2048, copy: 2e-4 };
+        assert_eq!(price_to_move(price, 0, 1.0), Some(price));
+        assert_eq!(price_to_move(price, 4096, 1.0), None);
+        assert_eq!(price_to_move(price, 0, 0.52), None);
     }
 }
