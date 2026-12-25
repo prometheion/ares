@@ -263,7 +263,7 @@ variable, the same in every crate:
 
 | Variable | What it sets | Default |
 | --- | --- | --- |
-| `ARES_TEST_API_MODEL` | the real model the route suites (`real_tools`, `real_structured`, `real_messages`, `real_responses`, `real_systemone`, `real_webui`, `real_sampling`) run on instead of the synthetic served `qwen35` model: the 27B, Qwen4 35B-A3B or Qwen3.8 Flash-Next | the synthetic served `qwen35` |
+| `ARES_TEST_API_MODEL` | the real model the route suites (`real_tools`, `real_structured`, `real_messages`, `real_responses`, `real_systemone`, `real_webui`) run on instead of the synthetic served `qwen35` model: the 27B, Qwen4 35B-A3B or Qwen3.8 Flash-Next | the synthetic served `qwen35` |
 | `ARES_TEST_API_FLAGS` | the flags of that model, as `ares` reads them | `--ram 8G` |
 | `ARES_TEST_PORT` | the first port on 127.0.0.1 a suite listens on | per suite |
 | `ARES_TEST_CACHE_DIR` | where `real_cache` makes its stores | the build's test directory |

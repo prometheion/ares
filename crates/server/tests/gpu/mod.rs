@@ -3,9 +3,9 @@
 //! model on the test device and the 27B over both cards), the routes of the
 //! server over an engine, and the real model the suites of the routes
 //! (`real_tools`, `real_structured`, `real_messages`, `real_responses`,
-//! `real_systemone`, `real_webui`, `real_sampling`) run on when
-//! `ARES_TEST_API_MODEL` names one: Qwen3.8-Flash-Next, Qwen4-35B-A3B (the
-//! first part of the split file), or the 27B.
+//! `real_systemone`, `real_webui`) run on when `ARES_TEST_API_MODEL` names one:
+//! Qwen3.8-Flash-Next, Qwen4-35B-A3B (the first part of the split file), or
+//! the 27B.
 //!
 //! That model is loaded the way `ares --model <file>` loads it
 //! (`ares_server::load`), on the devices the server would take, under the id
