@@ -13,13 +13,13 @@ Ares's kernels compile for AMD's cards and the server drives them through ROCm's
 
 | What ran on a card | Result |
 | --- | --- |
-| RX 9070 XT (gfx1201), ROCm 10.2, Linux 7.3.8, at `43599a4` (2026-12-24, by a tester) | The self-check passed. All kernel tests passed but four, none for a wrong product: three expected of the card what is not so, and one read an address while the host was writing it, which AMD's kernels no longer do. Qwen3.5-0.8B and Qwen4-35B-A3B with its MTP drafter answered as through Vulkan |
+| RX 9070 XT (gfx1201), ROCm 10.2, Linux 7.3.8, at `43599a4` (2026-12-24, by a tester) | The self-check passed. Of the tests of step 2, four failed, none for a wrong product: three expected of the card what is not so, and one read an address while the host was writing it, which AMD's kernels no longer do. One never ran, since that fault ended the process: `the_kernels_a_device_chooses_wait_for_missing_and_claimed_experts` (in `t experts`). All others passed. Qwen3.5-0.8B and Qwen4-35B-A3B with its MTP drafter answered as through Vulkan |
 
 **What helps most now:**
 
 1. With an RX 9000: [step 6](#6-speed-once-the-answers-are-right), HIP beside Vulkan and
    `ARES_TEST_HIP_GRAPHS=1`; and the tests changed since that run: `t gpu`, `t attention`,
-   `t experts` of step 2.
+   `t experts` of step 2, with the one that never ran.
 2. With an RX 7000 or 6000: the steps from the first on.
 
 **Before you start.**
@@ -31,6 +31,11 @@ Ares's kernels compile for AMD's cards and the server drives them through ROCm's
   RAM taken that nothing owned, and only a reboot gave it back. The tests that faulted lock no more
   than 16 MiB, so that memory is the driver's or ROCm's. Do not repeat a step that faults, and do
   not run the steps on a machine whose other work must not end.
+- ROCm writes a dump of the card's memory at a fault ("GPU coredump" in the output), which nobody
+  needs here: `export HSA_DISABLE_COREDUMP_ON_EXCEPTION=1` in the shell of the steps turns it off.
+  If a fault wrote one all the same, tell us its size (the output names the file, or look for a new
+  large one where the command ran, for a test in `crates/cuda`), delete it, and do not send it: it
+  holds what the card held.
 - Stop at the first step that fails, and send what it printed: it is worth more than the steps
   behind it.
 
@@ -97,10 +102,10 @@ t tower         # images
 there on a card is about what the emulator does not have: loads at odd addresses, the rounding of the
 matrix cores, very small numbers, or the order in which waves see each other's writes.
 
-Three tests of `gpu` (`a_region_...` and `the_room_of_a_device_...`) count the VRAM this process holds,
-by the amdgpu driver's files. A failure there is about `--vram`, not about the kernels. Close what
+Four tests of `gpu` (`a_region_...`, `the_room_of_a_device_...` and `what_was_taken_...`) count VRAM by
+the amdgpu driver's files. A failure there is about `--vram`, not about the kernels. Close what
 draws much meanwhile: a desktop that takes or gives back more than 8 MiB in that half second fails
-the last one, which prints both counts.
+`the_room_of_a_device_...`, which prints both counts.
 
 ### 3. The same without the matrix cores
 
