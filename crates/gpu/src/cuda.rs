@@ -58,20 +58,12 @@ impl Gpu for Cuda {
 
 static HIP_GRAPHS: AtomicBool = AtomicBool::new(false);
 static SPLIT_AT_EXPERTS: AtomicBool = AtomicBool::new(false);
-static HIP_WAITS: AtomicBool = AtomicBool::new(false);
 
 /// Has the steps on NVIDIA's cards split at the experts as those on AMD's are
 /// ([`crate::ExpertHandoff::Split`]), so that this path can be checked against the reference
 /// where there is no AMD card (`ARES_TEST_SPLIT_EXPERTS`).
 pub fn split_at_experts() {
     SPLIT_AT_EXPERTS.store(true, Ordering::Relaxed);
-}
-
-/// Has the expert kernels on AMD's cards wait for a missing expert as those on NVIDIA's do
-/// ([`crate::ExpertHandoff::Device`]), so that a tester can see whether they get it, and what the
-/// split costs (`ARES_TEST_HIP_WAIT`).
-pub fn wait_on_hip() {
-    HIP_WAITS.store(true, Ordering::Relaxed);
 }
 
 /// Has the steps on AMD's cards recorded as HIP graphs where CUDA's are, so that a tester can
@@ -122,15 +114,16 @@ impl crate::Device<Cuda> for ares_cuda::Device {
         self.info().is_integrated()
     }
 
-    /// The step is split at the experts on AMD's cards: a kernel there must not wait for a word
-    /// in its VRAM that a copy of another stream writes while it runs. HIP promises such writes
-    /// to be seen only from the next launch on, and it may put the two streams into one hardware
+    /// The step is split at the experts on AMD's cards, and nothing changes that: their expert
+    /// kernels have no wait (`kernels/expert_layout.cuh`). A word that a copy of another stream
+    /// writes while a kernel runs may be seen half written (the first card read the lower half
+    /// of an address and faulted, #514), and HIP may put the two streams into one hardware
     /// queue, where the copy would wait for the kernel.
     fn expert_handoff(&self) -> crate::ExpertHandoff {
-        match self.info().gfx {
-            Some(_) if !HIP_WAITS.load(Ordering::Relaxed) => crate::ExpertHandoff::Split,
-            None if SPLIT_AT_EXPERTS.load(Ordering::Relaxed) => crate::ExpertHandoff::Split,
-            _ => crate::ExpertHandoff::Device,
+        if self.info().gfx.is_some() || SPLIT_AT_EXPERTS.load(Ordering::Relaxed) {
+            crate::ExpertHandoff::Split
+        } else {
+            crate::ExpertHandoff::Device
         }
     }
 }

@@ -1,20 +1,43 @@
 # Testing an AMD card through HIP
 
 Ares's kernels compile for AMD's cards and the server drives them through ROCm's HIP
-([architecture/hip.md](architecture/hip.md), #514). **No card has run any of it.** This page is for
-someone with an RX 9070 XT (or another RX 9000, 7000 or 6000 card): what to run, in which order, and
-what to send back.
+([architecture/hip.md](architecture/hip.md), #514). This page is for someone with an RX 9000, 7000 or
+6000 card: what to run, in which order, and what to send back.
 
-| | State |
+| | RDNA 4 (RX 9000) | RDNA 3 (RX 7000) | RDNA 2 (RX 6000) |
+| --- | --- | --- | --- |
+| Compiles | yes | yes | yes |
+| Computes right in an emulator ([what was checked](architecture/hip.md#what-has-been-checked)) | yes | yes | no emulator |
+| Ran on a card | yes, below | **wanted** | **wanted** |
+| Speed beside Vulkan | **wanted** | **wanted** | **wanted** |
+
+| What ran on a card | Result |
 | --- | --- |
-| Compiles | every kernel, for RDNA 2, 3, 3.5 and 4 |
-| Computes right | shown in an emulator of RDNA 3 and 4, every weight type among it ([what was checked](architecture/hip.md#what-has-been-checked)); never on a card |
-| Runs through the real HIP library | never |
-| Fast | unknown |
+| RX 9070 XT (gfx1201), ROCm 10.2, Linux 7.3.8, at `43599a4` (2026-12-24, by a tester) | The self-check passed. Of the tests of step 2, four failed, none for a wrong product: three expected of the card what is not so, and one read an address while the host was writing it, which AMD's kernels no longer do. One never ran, since that fault ended the process: `the_kernels_a_device_chooses_wait_for_missing_and_claimed_experts` (in `t experts`). All others passed. Qwen3.5-0.8B and Qwen4-35B-A3B with its MTP drafter answered as through Vulkan |
 
-**Before you start.** A kernel that hangs can take the desktop with it: the driver resets the card.
-Save your work, and best run the steps over `ssh` with nothing else on the card. Stop at the first
-step that fails, and send what it printed: it is worth more than the steps behind it.
+**What helps most now:**
+
+1. With an RX 9000: [step 6](#6-speed-once-the-answers-are-right), HIP beside Vulkan and
+   `ARES_TEST_HIP_GRAPHS=1`; and the tests changed since that run: `t gpu`, `t attention`,
+   `t experts` of step 2, with the one that never ran.
+2. With an RX 7000 or 6000: the steps from the first on.
+
+**Before you start.**
+
+- A kernel that hangs can take the desktop with it: the driver resets the card. Save your work, and
+  best run the steps over `ssh` with nothing else on the card.
+- **After a memory fault of the card** (`HSA_STATUS_ERROR_MEMORY_FAULT`, `Memory access fault by GPU
+  node`) look at `MemAvailable` in `/proc/meminfo`. On the first card each fault left about 10 GiB of
+  RAM taken that nothing owned, and only a reboot gave it back. The tests that faulted lock no more
+  than 16 MiB, so that memory is the driver's or ROCm's. Do not repeat a step that faults, and do
+  not run the steps on a machine whose other work must not end.
+- ROCm writes a dump of the card's memory at a fault ("GPU coredump" in the output), which nobody
+  needs here: `export HSA_DISABLE_COREDUMP_ON_EXCEPTION=1` in the shell of the steps turns it off.
+  If a fault wrote one all the same, tell us its size (the output names the file, or look for a new
+  large one where the command ran, for a test in `crates/cuda`), delete it, and do not send it: it
+  holds what the card held.
+- Stop at the first step that fails, and send what it printed: it is worth more than the steps
+  behind it.
 
 ## Build
 
@@ -67,7 +90,7 @@ t layers        # the recurrent layers
 t attention
 t far_blocks
 t sampler
-t experts --skip waited --skip claimed --skip in_ram   # a mixture's experts, few rows
+t experts       # a mixture's experts, few rows
 t expert_rows   # and many
 t q4            # Qwen4's mixers and its choice of blocks
 t dflash
@@ -79,12 +102,10 @@ t tower         # images
 there on a card is about what the emulator does not have: loads at odd addresses, the rounding of the
 matrix cores, very small numbers, or the order in which waves see each other's writes.
 
-Three tests of `gpu` (`a_region_...` and `the_room_of_a_device_...`) count the VRAM this process holds,
-by the amdgpu driver's files. A failure there is about `--vram`, not about the kernels.
-
-The four tests left out of `experts` have a kernel wait for what the host sends while it runs. The
-server does not do that on AMD's cards, and nobody knows whether it works there. Run them last, and
-alone: `t experts waited claimed in_ram`. They may hang for minutes.
+Four tests of `gpu` (`a_region_...`, `the_room_of_a_device_...` and `what_was_taken_...`) count VRAM by
+the amdgpu driver's files. A failure there is about `--vram`, not about the kernels. Close what
+draws much meanwhile: a desktop that takes or gives back more than 8 MiB in that half second fails
+`the_room_of_a_device_...`, which prints both counts.
 
 ### 3. The same without the matrix cores
 
@@ -129,15 +150,23 @@ Ask as in step 4: a short question, a text of 8000 tokens or more, a second turn
 
 ### 6. Speed, once the answers are right
 
+Nobody knows yet whether HIP is faster than Vulkan on any card; that decides whether the server ever
+takes it by itself. With nothing else on the card, on the 35B (step 5) and on a dense model that fits
+(step 4; a 27B says more than the 0.8B):
+
+- the same three requests through `--devices ROCm0` and `--devices Vulkan0`, a text of 8000 tokens or
+  more among them, each server started afresh and the pair run twice;
+- from each log the lines `prompt eval time` and `eval time` of every request, and the tables of
+  `--step-profile 64`.
+
 `ares --self-check quick --devices ROCm0 --self-check-models <directory>` times the 27B and the 35B it
 finds there, and without `--devices` the same through Vulkan. These switches compare two ways of doing
 one thing; each is set in front of the command of step 4 or 5, and a server with one is not for use:
 
 | Switch | What it changes |
 | --- | --- |
-| `ARES_TEST_HIP_GRAPHS=1` | step 4: a step is one recorded HIP graph and not a launch a kernel |
-| `ARES_TEST_HIP_WAIT=1` | step 5: the expert kernels wait inside the step for an expert that is still on its way. The step may hang for minutes |
-| `ARES_TEST_HIP_READ_ONE=1` | step 5: the mixers read in one launch. The step may hang |
+| `ARES_TEST_HIP_GRAPHS=1` | step 4, a dense model: a step is one recorded HIP graph and not a launch a kernel. Are the answers the same, and is decode (`eval time`) faster? |
+| `ARES_TEST_HIP_READ_ONE=1` | step 5: the mixers read in one launch. The step may hang: last, if at all |
 
 ## What a failure would tell
 
@@ -146,7 +175,7 @@ one thing; each is set in front of the command of step 4 or 5, and a server with
 | `hipModuleLoadData failed` | the compressed bundles, or a target the runtime does not take |
 | `the HIP driver library could not be loaded` | ROCm's runtime, or the rights on `/dev/kfd` |
 | "at another address than the host's" in an error of step 5 | the kernel's SVM interface: send `zgrep HSA_AMD_SVM /proc/config.gz`, or the same of `/boot/config-$(uname -r)` |
-| A memory fault (`VM_L2_PROTECTION_FAULT` in `dmesg`), or wrong values in some weight types while Q4_K is right | loads at odd addresses, which rely on ROCm's unaligned mode |
+| A memory fault (`HSA_STATUS_ERROR_MEMORY_FAULT`, `VM_L2_PROTECTION_FAULT` in `dmesg`), or wrong values in some weight types while Q4_K is right | loads at odd addresses, which rely on ROCm's unaligned mode |
 | `layout` fails | the order of the weights in VRAM; every long prompt would be garbage |
 | Failures that are gone with `ARES_HIP_PLAIN=1` | the matrix cores: operand order, rounding, very small numbers |
 | `sampler` differs in single rows | the card's f64 division and square root |

@@ -87,7 +87,7 @@ const TURING: u32 = 75;
 
 /// The AMD targets built without `ARES_HIP_ARCHS`: a generic one for each generation the kernels
 /// are written for (`ARES_GFX` in `kernels/hip/compat.cuh`), RDNA 2, RDNA 3 with 3.5, and RDNA 4.
-/// No AMD card has run any of them yet (#514).
+/// Only the RDNA 4 one has run on a card (#514).
 const HIP_DEFAULT: &[&str] = &["gfx10-3-generic", "gfx11-generic", "gfx12-generic"];
 
 /// The kernels' modules: `kernels/<name>.cu`, which becomes `<name>.fatbin` for NVIDIA's cards and

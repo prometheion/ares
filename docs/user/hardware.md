@@ -65,11 +65,12 @@ The log says which backend and why.
 
 ### AMD cards through HIP
 
-**Not tested on any card yet** ([#514](https://github.com/prometheion/ares/issues/514)). AMD's
-cards run through Vulkan. A build with ROCm's compiler also has Ares's CUDA kernels for them, and
-`--backend hip` (or `--devices ROCm0`) runs them through ROCm's HIP. The server does not choose it
-by itself until a card of that generation has shown that it runs right; the log then says how to
-try it.
+**For testers** ([#514](https://github.com/prometheion/ares/issues/514)). AMD's cards run through
+Vulkan. A build with ROCm's compiler also has Ares's CUDA kernels for them, and `--backend hip` (or
+`--devices ROCm0`) runs them through ROCm's HIP. One card has run it, an RX 9070 XT: a dense model
+and Qwen4 35B-A3B answered as through Vulkan. RDNA 3 and RDNA 2 have not run it. The server does
+not choose HIP by itself until a card of that generation has shown that it runs right and no slower
+than through Vulkan; the log says how to try it.
 
 | What | For HIP |
 | --- | --- |

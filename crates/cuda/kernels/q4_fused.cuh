@@ -88,9 +88,13 @@
 // As ARES_MERGE_PUSH_MAX_POLLS: a peer that never arrives gives NaN instead
 // of a device that hangs for good.
 #if ARES_HIP
-#define ARES_Q4_MAX_POLLS ARES_EXPERT_MAX_POLLS
+// A poll goes to the card's memory and rests a while behind it: a microsecond or less, so
+// about two minutes.
+#define ARES_Q4_MAX_POLLS 0x08000000u
+#define ARES_POLL_PAUSE ares_hip_poll_pause();
 #else
 #define ARES_Q4_MAX_POLLS 0xF0000000u
+#define ARES_POLL_PAUSE
 #endif
 
 static __device__ __forceinline__ uint32_t ares_q4_value_bytes(uint32_t ty) {
@@ -385,7 +389,7 @@ static __device__ __forceinline__ bool ares_q4_wait(const uint32_t* flag, uint32
         ARES_POLL_PAUSE
     }
 #if ARES_HIP
-    // What the flag announces came from another device (expert_layout.cuh).
+    // What the flag announces came from another device.
     ares_hip_arrived();
 #endif
     return true;

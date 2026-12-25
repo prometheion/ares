@@ -198,16 +198,15 @@ static __device__ __forceinline__ void ares_expert_down_fields_q20(
     }
 
     // The host's sums, waited for like a slot (expert_ffn.cuh).
-    const ARES_ARRIVING float* host_sum = nullptr;
+    const float* host_sum = nullptr;
     bool host_lost = false;
     if (on_host) {
         const volatile uint32_t* done = reinterpret_cast<const volatile uint32_t*>(&host->done);
         uint32_t polls = 0;
         while (*done != mine && ++polls != ARES_EXPERT_MAX_POLLS) {
-            ARES_POLL_PAUSE
         }
         host_lost = *done != mine;
-        host_sum = reinterpret_cast<const ARES_ARRIVING float*>(reinterpret_cast<const uint8_t*>(host) + ARES_HOST_SUM_OFFSET);
+        host_sum = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(host) + ARES_HOST_SUM_OFFSET);
     }
 #pragma unroll
     for (int r = 0; r < RPL; r++) {
