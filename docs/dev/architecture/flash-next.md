@@ -151,6 +151,16 @@ cells.
   block (`Reference::swap_blocks`, #171).
 - Two sequences that share their steps differ from each alone at a near tie, with or without the
   block: a row's sums depend on its step's shape.
+- Beside another prompt that one pass reads whole, pausing and going on, with every miss uploaded,
+  the probabilities of 120 rows written with drafts are those of the same answer alone and
+  without drafts, to the bit, in every placement
+  (`drafts_beside_a_pass_leave_the_bits_of_an_answer_written_alone`): a rejected draft leaves
+  nothing behind. With the CPU computing misses the same scene parts at near ties with drafts and
+  without: a wide step multiplies f16 rows on the device and int8 rows on the CPU, and which
+  experts are where is a matter of time. Every token of both answers is then judged by the
+  reference, exact or rounding as the kernels do. The near tie can be one of the indexer's
+  scores: the made-up model reads two blocks of four cells, and one of them exchanged moves a
+  row's logits by half their RMS (2026-12-26).
 - On the real file the comparison holds with every miss uploaded and none computed by the CPU
   (64 greedy and 48 seeded tokens the same with and without the block on both cards). With the
   CPU serving misses, as the server runs, two runs of one request differ at near ties without any
