@@ -71,8 +71,8 @@ ares-linux-x86_64/ares setup
 ares-linux-x86_64/ares --models-preset ares.ini
 ```
 
-What it needs of the machine, and its checksum, are in the
-[quickstart](docs/user/quickstart.md#the-release-binary).
+Mixtures of experts need Linux 6.0 or newer. What else it needs of the machine, and its checksum,
+are in the [quickstart](docs/user/quickstart.md#the-release-binary).
 
 `ares setup` looks at the machine, asks for a model and a quant, fetches them and writes
 `ares.ini`. The server then answers on `127.0.0.1:8000`, over the OpenAI and Anthropic APIs. The

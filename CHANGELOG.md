@@ -78,7 +78,7 @@ the release's notes.
 - Clearing old tool results (`context_management`, `clear_tool_uses_20250919`) takes one pass and clears their images too; a request may ask for it once (#464, #511)
 - An NVFP4 or FP8 file whose matrices have scales other than 1 is refused by the scale's name; scales of 1 load (#468)
 - A prompt that differs from an earlier one only near its end resumes there, and is not read again as a whole (#529)
-- Agents that take turns on a mixture whose experts do not all fit resume from the prompt cache; the RAM for that grows with `--parallel` (#537)
+- Agents that take turns on a mixture whose experts do not all fit resume from the prompt cache; without `--cache` the RAM for that grows with `--parallel` (#537)
 - With `--cache`, prompts that wait for the drive no longer wait for ever, and no longer end another request's reply early (#529)
 - On Vulkan a dense model no longer writes 4.5 times slower in long contexts after some loads (#498)
 - The first load with `--drafters dflash` and a free card ends its measurement of where the drafter is faster within minutes (#498)
@@ -90,7 +90,7 @@ the release's notes.
 - A log file on a busy drive no longer stops the requests that run (#512)
 - A longer prompt no longer waits without end for a free place while shorter ones keep coming: after 32 later requests it goes first (#534)
 - On Vulkan a dense model's speed varies much less from load to load, and drafts have the right length after a cold start (#538)
-- A tool call whose closing tag has characters of several bytes no longer ends in a panic (#0)
+- A chat template whose tool calls close with characters outside ASCII no longer ends the server at a request with tools (#0)
 - The first steps of a load no longer count as use of a mixture's experts, so those kept in VRAM and RAM follow real texts alone (#0)
 
 ### Other

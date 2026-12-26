@@ -21,9 +21,9 @@ the prompt cache.
 
 ## Long contexts in RAM
 
-The attention of the mixtures (Flash-Next, Qwen4 35B-A3B) reads only the parts of the context
-that matter for each token. So their context can live in RAM, and the VRAM goes to the model's
-weights. Long contexts fit beside a large model on one card.
+The attention of the mixtures (Flash-Next, Qwen4 35B-A3B), and of a dense Qwen4, reads only the
+parts of the context that matter for each token. So their context can live in RAM, and the VRAM goes
+to the model's weights. Long contexts fit beside a large model on one card.
 
 ## One memory limit
 

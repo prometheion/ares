@@ -20,7 +20,8 @@ tiers start empty and the first texts wait for the drive.
 
 - **The warm-up and the price measurement** (`Model::measuring`, from the runtime's first step to
   its last before a request) learn nothing: their steps neither feed nor age the heat
-  (`ExpertStore::learn`), since they route token 0 a thousand times. The server measures after the fill below (#70).
+  (`ExpertStore::learn`), since they route token 0 a thousand times. The server measures after
+  the fill below (#70).
 - **The start** (`Qwen4Exp::serving`, after the runtime's first steps and before it measures a
   step's price): the heat becomes the profile's, and the tiers are filled from it
   (`ExpertStore::plan_fill`, `advance_fill`):

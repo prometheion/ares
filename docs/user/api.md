@@ -325,7 +325,8 @@ The reply is held to the tools by a grammar: the name is one of the request's
 tools, the arguments follow the tool's JSON schema, string values with their
 `pattern`, `minLength`, `maxLength` and `format`. The model's template may write
 a call as tags around the name and each argument (Qwen3.8), as one JSON object
-between tags, or in a channel named after the tool (Muse Glimmer); the server reads the form off the template.
+between tags, or in a channel named after the tool (Muse Glimmer); the server
+reads the form off the template.
 
 | `tool_choice` | The reply |
 | --- | --- |
@@ -518,8 +519,8 @@ one after every step that read rows of the prompt, and the last, with
 every one. That is when llama.cpp's server sends them, per batch of the prompt.
 What Ares adds: the count of what is done follows the work, not the finished
 rows. The rows a prompt that the cache holds runs again to rebuild the model's
-state from a checkpoint are work too, so `processed` moves during them; and
-a mixture, which reads a long prompt layer by layer as one step (a pass), says
+state from a checkpoint are work too, so `processed` moves during them; and a
+mixture, which reads a long prompt layer by layer as one step (a pass), says
 how far the pass has got, by its layers and the pieces of each, about once a
 second while it runs: `processed` is then `cache` plus that share of the
 prompt's tokens, and moves through the pass where a count of finished tokens

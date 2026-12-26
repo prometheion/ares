@@ -21,7 +21,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Prompt cache | RAM and SSD levels | RAM and SSD levels; its RAM is what the expert tier leaves |
 | Images | with `--mmproj`; Muse Glimmer through its own projector; video is refused by name | with `--mmproj`; a dense Qwen4 too |
 | N-gram table from another file | `--ngram-table` reads the 35B's table in BF16, Q8_0, Q5_1 or IQ4_NL from a file or, by type, one that is fetched in place of the quant's own; a quant without its second file runs ([models.md](models.md#the-35bs-n-gram-table-from-another-file)) | the same (Qwen4 35B-A3B) |
-| Vulkan (AMD and every other GPU CUDA does not run; `--backend vulkan`) | one card or split by layers; the MTP block and DFlash2, images with `--mmproj`; no tensor split | one card or split by layers, K and V in RAM, the MTP block and DFlash2, images with `--mmproj`; no tensor split ([hardware.md](hardware.md#vulkan)) |
+| Vulkan (AMD and every other GPU CUDA does not run; `--backend vulkan`) | one card or split by layers; the MTP block and DFlash2, images with `--mmproj`; no tensor split | one card, or split by layers over NVIDIA cards; K and V in RAM, the MTP block and DFlash2, images with `--mmproj`; no tensor split ([hardware.md](hardware.md#vulkan)) |
 | LoRA adapters | llama.cpp GGUF adapters (`--lora`, `--lora-scaled`), scales per request (`lora`) or by `/lora-adapters`; dense projections, stream mixers, shared experts, the output head and the token embedding ([options.md](options.md#lora-adapters)); routed experts, the router, convolution taps, the n-gram table and the MTP block are refused by name | the same |
 
 ## Speed
@@ -89,7 +89,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Access | API keys (`--api-key`, `--api-key-file`), CORS (`--cors-origins`), Host and Origin checks ([api.md](api.md#keys-and-access)) |
 | Configuration | every option also as `ARES_<NAME>` and in `--config <FILE>` ([options.md](options.md)) |
 | Models by name | `--model qwen3.8-27b`, `qwen3.8-flash-next`, `qwen4-35b-a3b` or `muse-glimmer`: the quant recommended for the machine or any of unsloth's, fetched once and checked ([options.md](options.md#a-model-by-name)) |
-| Setup | `ares setup`: two questions, the download, the drafter chosen by one load, and a preset file ([quickstart.md](quickstart.md#set-it-up)) |
+| Setup | `ares setup`: the model and the quant asked for, the download, the drafter chosen by one load, and a preset file ([quickstart.md](quickstart.md#set-it-up)) |
 | Several models | `--models-preset <file.ini>`: loaded on request, aliases, idle unload, load and unload routes ([options.md](options.md#the-preset-file)) |
 | The line | the prompt with the least left to compute starts first, and a longer one after at most 32 later ones; `--queue <N>` bounds it (503 with `Retry-After`); `--timeout` for slow clients ([options.md](options.md#the-line-of-requests)) |
 | Watchdog | a step longer than `--watchdog` (600 s) ends its requests with 503, and the server restarts in place |
@@ -98,6 +98,6 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Checking a preset | `ares --check-preset <FILE>`: the file and each model's metadata checked without loading or touching a device; exit 0, or a line for every problem ([options.md](options.md)) |
 | The options as data | `ares --help-json`: every option with its flag, key, kind, choices, default and scope, and the build's model architectures ([options.md](options.md)) |
 | Version | `ares --version` names the release's tag and commit, or the commit of any other build, and the build day; so do the log's first line and `/props` |
-| Release binary | one binary for Linux x86_64 (glibc 2.28 or newer) with CUDA code for 7.5, 8.0, 8.6, 8.9 and 12.0; CUDA where the NVIDIA driver implements 13.0 or newer, Vulkan otherwise, with a warning for a driver that is too old ([quickstart.md](quickstart.md#the-release-binary)) |
+| Release binary | one binary for Linux x86_64 (glibc 2.28 or newer; mixtures of experts need Linux 6.0 or newer) with CUDA code for 7.5, 8.0, 8.6, 8.9 and 12.0; CUDA where the NVIDIA driver implements 13.0 or newer, Vulkan otherwise, with a warning for a driver that is too old ([quickstart.md](quickstart.md#the-release-binary)) |
 | Turing on CUDA | the default build and the release binary run RTX 20 and GTX 16 cards on CUDA; not yet checked against the reference on such a card, not tuned ([hardware.md](hardware.md#gpus)) |
 | Self-check | `ares --self-check quick\|full`: the machine, the engine against its CPU reference, fixed benchmarks; a report sent nowhere ([self-check.md](self-check.md)) |
