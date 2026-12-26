@@ -314,6 +314,31 @@ fn fill_first(rig: &mut Rig, count: u32) {
     }
 }
 
+#[test]
+fn a_fill_brings_every_expert_through_ram_slots_that_steps_filled_with_records() {
+    // Four RAM slots a layer, and a VRAM slot for every expert. The first steps teach no heat, as
+    // a load's first steps do, so nothing is promoted: their picks stay in RAM, a record names
+    // each, and no slot is left for the reads of the fill that comes before the next step.
+    let mut rig = rig_in_ram(u64::from(EXPERTS), 4, None, |config| config.vram_reserve = 0);
+    rig.store.learn(false);
+    publish_first(&mut rig, 4);
+    rig.store.learn(true);
+    assert!((0..LAYERS).all(|layer| (0..4).all(|e| rig.store.is_published(layer, e))));
+    fill_first(&mut rig, EXPERTS);
+    for layer in 0..LAYERS {
+        assert_eq!(rig.store.held(layer).0, EXPERTS as usize, "layer {layer}: in VRAM");
+    }
+    // The next step finds each in VRAM, and no record stays of one that is there.
+    rig.store.begin_step().unwrap();
+    assert_eq!(route(&mut rig, 9, &[0, 3, EXPERTS - 1]), 0);
+    rig.settle();
+    for layer in 0..LAYERS {
+        assert!((0..EXPERTS).all(|e| !rig.store.is_published(layer, e)), "layer {layer}");
+        rig.assert_usable(layer, EXPERTS - 1);
+    }
+    rig.store.end_step().unwrap();
+}
+
 /// Steps without picks until every layer is complete: that step is running then.
 fn begin_complete(rig: &mut Rig) {
     for _ in 0..20 {
