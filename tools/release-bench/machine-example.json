@@ -1,0 +1,89 @@
+{
+ "name": "A",
+ "one_card": [
+  0
+ ],
+ "dense_cards": [
+  0
+ ],
+ "ram_gib": 37,
+ "dense_ram_gib": 8,
+ "keep_free_mib": 6000,
+ "port": 19905,
+ "work": "~/ares-bench/work",
+ "repo": "~/ares",
+ "precheck": [],
+ "models": {
+  "qwen4-35b": "~/ares-bench/models/Q8_0/Swift-Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+  "flash-next": "~/ares-bench/strata-data/models/swift-IQ2_XS/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf",
+  "qwen3.8-27b": "~/ares-bench/models/Qwen3.8-27B-UD-IQ3_XXS.gguf"
+ },
+ "ares": {
+  "binary": "~/ares/target/release/ares",
+  "env": {}
+ },
+ "llama": {
+  "binary": "~/ares-bench/engines/llama-b13712/llama-server",
+  "env": {
+   "LD_LIBRARY_PATH": "~/ares-bench/engines/llama-b13712"
+  }
+ },
+ "strata": {
+  "release": "0.2.44",
+  "source": "~/ares-bench/engines/Strata-0.2.44",
+  "python": "~/ares-bench/engines/strata-python/bin/python",
+  "experts_ram_gib": {
+   "qwen4-35b": 30,
+   "flash-next": 30
+  },
+  "qwen4-35b": {
+   "engine": "~/ares-bench/engines/strata-q4-lite-0.1.94",
+   "gguf": "~/ares-bench/models/Q8_0/Swift-Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+   "table": "~/ares-bench/models/Q8_0/Swift-Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+   "trunk": "~/ares-bench/engines/packs/q8-trunk40.gguf",
+   "pack": "~/ares-bench/engines/packs/q8-pack",
+   "mtp": "~/ares-bench/engines/packs/q8-mtp-rt"
+  },
+  "flash-next": {
+   "engine": "~/ares-bench/engines/strata-engine-0.1.94",
+   "gguf": "~/ares-bench/strata-data/models/swift-IQ2_XS/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf",
+   "pack": "~/ares-bench/strata-data/packs/swift-iq2_xs",
+   "mtp": "~/ares-bench/strata-data/mtp/rt"
+  }
+ },
+ "setups": {
+  "35b": {
+   "engines": [
+    "ares",
+    "strata@one-auto"
+   ]
+  },
+  "flash": {
+   "engines": [
+    "ares",
+    "strata@one"
+   ]
+  },
+  "27b": {
+   "title": "Qwen3.8-27B IQ3_XXS",
+   "context": 81920,
+   "turns": 5
+  }
+ },
+ "options": {
+  "27b/llama": [
+   "--spec-type",
+   "draft-mtp",
+   "--spec-draft-n-max",
+   "3"
+  ],
+  "35b/strata@one-auto": [
+   "--prefill",
+   "auto"
+  ],
+  "35b/strata@auto": [
+   "--prefill",
+   "auto"
+  ]
+ }
+}
