@@ -438,6 +438,11 @@ pub fn listens_at(address: &std::net::SocketAddr, alone: bool) {
     }
 }
 
+/// Whether the server serves one model alone, without which it does not start.
+pub(crate) fn alone() -> bool {
+    ADDRESS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(_, alone)| *alone)
+}
+
 impl Finished {
     /// Says the warnings the log holds back of a load that serves nobody: they may say why.
     pub(crate) fn say_warnings(&self) {

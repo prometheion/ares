@@ -438,6 +438,12 @@ impl Shared {
         entry.said = status;
         let reason = reason.or(own);
         match (&reason, status) {
+            // The server ends with it, and its last line says why (`say::for_people`).
+            (Some(why), "failed")
+                if entry.last_load_seconds.is_none() && crate::progress::alone() =>
+            {
+                tracing::error!(model = %entry.preset.id, ends = true, "{status}: {why}")
+            }
             (Some(why), "failed") => tracing::error!(model = %entry.preset.id, "{status}: {why}"),
             // An engine that failed is unloaded for it: the failure is an error.
             (Some(why), "unloading") if entry.broken.is_some() => {

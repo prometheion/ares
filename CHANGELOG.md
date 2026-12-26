@@ -92,6 +92,7 @@ the release's notes.
 - On Vulkan a dense model's speed varies much less from load to load, and drafts have the right length after a cold start (#538)
 - A chat template whose tool calls close with characters outside ASCII no longer ends the server at a request with tools (#0)
 - The first steps of a load no longer count as use of a mixture's experts, so those kept in VRAM and RAM follow real texts alone (#0)
+- Without a usable GPU, Ares and `ares setup` say once what CUDA and what Vulkan lack and what to install (#0)
 - `ares setup` names every drafter it will fetch, and always shows how far a drafter's download is (#0)
 
 ### Other
