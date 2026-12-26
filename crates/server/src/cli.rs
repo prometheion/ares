@@ -30,7 +30,8 @@ OPTIONS:
 
 /// What `--help` prints after the options.
 const TAIL: &str = "
-The log level is set with the RUST_LOG environment variable (default: info).
+RUST_LOG=info or debug writes the full log to standard error, or sets its level
+in the file of --log-file. Without it, standard error has the short form.
 ARES_LIBCUDA names the driver library to load instead of the system's
 libcuda.so.1.
 ";

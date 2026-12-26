@@ -501,7 +501,8 @@ pub const OPTIONS: &[Opt] = &[
         "<NAME>",
         "cuda: the devices run through CUDA (the GPU classes it was tested on)\n\
          vulkan: the devices run through the Vulkan backend (every GPU with a Vulkan driver, \
-         but Intel and integrated GPUs are not supported yet; one device or --split layer)\n\
+         but Intel and integrated GPUs are not supported yet; one device or --split layer; a \
+         mixture of experts runs on one AMD card)\n\
          [default: cuda where the CUDA driver reports a device of a class this build runs, \
          else vulkan]",
     )
@@ -667,8 +668,8 @@ pub const OPTIONS: &[Opt] = &[
          step, not once per --ubatch-size rows. With K and V in f16 or q8 and no DFlash drafter \
          such a step is read layer by layer, and a request that arrives waits for a piece of \
          it; otherwise it waits for the step in flight [default: for a mixture of experts 32768 \
-         layer by layer, else 8192, as far as the slots can lend the room; for the 27B \
-         --ubatch-size]",
+         layer by layer, else 8192, as far as the slots can lend the room; for a dense \
+         model --ubatch-size]",
     )
     .short("-b"),
     Opt::model(
@@ -680,7 +681,7 @@ pub const OPTIONS: &[Opt] = &[
          prompt read alone runs in (no wider than --batch-size), whose scratch is VRAM the \
          expert slots lend for the prompt and give back after it, and the model keeps the \
          devices' rows [default: what a thirty-second of the smaller device's \
-         memory holds for a mixture of experts, 512 for the 27B]",
+         memory holds for a mixture of experts, 512 for a dense model]",
     )
     .short("-ub"),
     Opt::model(
@@ -688,8 +689,8 @@ pub const OPTIONS: &[Opt] = &[
         "<ROWS>",
         "Most rows of one sequence's window, its newest token and the drafts verified with \
          it, at least 2; a mixture of experts takes at most 8. The room for them is VRAM \
-         (about 5 MiB a row for the 27B, for every sequence) [default: 8 for the 27B, the \
-         rows one launch of the few-row weight kernels takes; 4 for a mixture of experts, \
+         (about 5 MiB a row for the 27B, for every sequence) [default: 8 for a dense model, \
+         the rows one launch of the few-row weight kernels takes; 4 for a mixture of experts, \
          where a rejected draft costs what a token costs]",
     ),
     Opt::model(
