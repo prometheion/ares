@@ -24,7 +24,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
 - **SSD streaming:** the 35B at Q8 and Flash-Next at Q4 on 32 GB of RAM and 12 GB of VRAM, at Strata's speed with much less RAM:
   - #194 and #93: a turn of an agent reads about 15 % less from the drive on the 35B at Q8 (done, #539); a study shows that more takes more memory for experts or a second drive.
 - **Speed:**
-  - several agents at once, the first part of #451: the 27B finishes 17 % more turns since prompts are read in whole steps beside replies; the 35B is in work: Strata was ahead by about a third with four agents, and two causes are found;
+  - several agents at once, the first part of #451: the 27B finishes 17 % more turns since prompts are read in whole steps beside replies; on the 35B four agents finish about 20 % more and eight 15 % (done, #558);
   - #245 for agent runs: idle conversations give their place in VRAM to the requests that run (done, #551; the gain is on Vulkan, CUDA loses nothing measurable there); a dense Qwen4 follows after the first release (#552);
   - #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt).
 - **Vulkan** (#42, with the AMD testers):
@@ -46,7 +46,7 @@ Before the profile, so that it measures the code that stays. A new model becomes
 
 - the server asks one table of architectures instead of comparing names;
 - the dense pipeline applies what a model's description says (done on `dev/0.2`, #548);
-- the mixture pipeline reads the same description; other kinds of layers, experts and routers are built with the first model that needs each (Mistral 5 Nano, then DeepSeek);
+- the mixture pipeline reads the same description (done on `dev/0.2`, #564); other kinds of layers, experts and routers are built with the first model that needs each (Mistral 5 Nano, then DeepSeek);
 - tokenizer rules from shared pieces, and chat templates tested against a collection of real ones (done, #547);
 - one set of tests that every model of a pipeline runs (done, #548).
 
