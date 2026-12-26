@@ -268,8 +268,14 @@ impl<D: SlotDevice> ExpertStore<D> {
                 .flat_map(|i| std::iter::repeat_n(i, target[i].saturating_sub(current[i])))
                 .collect();
             for (i, layer) in members.iter().enumerate() {
+                // A layer that steps run ahead at keeps what holds all of its experts (`far.rs`);
+                // one that lacks that already may give more.
+                let floor = match self.far_room(*layer) {
+                    Some(room) if room <= current[i] => room.max(self.vram.floor[*layer]),
+                    _ => self.vram.floor[*layer],
+                };
                 for _ in target[i]..current[i] {
-                    if self.vram.slots(*layer) <= self.vram.floor[*layer] {
+                    if self.vram.slots(*layer) <= floor {
                         break;
                     }
                     let Some(to) = takers.pop() else { break };

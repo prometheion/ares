@@ -46,15 +46,15 @@ use ares_core::Ledger;
 use ares_gpu::{DevicePtr, MAX_BATCH};
 use ares_runtime::ModelError;
 
+use super::super::indexer_of;
+use super::core;
 use super::{
     ActivationForm, MTP_KV, Options, Part, PartShape, Role, StepEnv, WeightLayout, invalid, wide,
 };
 use crate::mixture::backend::prelude::*;
 use crate::mixture::load::{DeviceWeights, Mat, MixerW};
 use crate::mixture::prune::PartPrune;
-use crate::qwen4exp::Config;
-use crate::qwen4exp::arch;
-use crate::qwen4exp::weights::MtpWeights;
+use crate::pipeline::{Shape, StreamsBlockTensors};
 use ares_gpu::Cuda;
 
 /// The buffers of the ring a part that runs an MTP block sends the records and
@@ -92,22 +92,24 @@ impl<B: MixtureGpu> State<B> {
 
 impl<B: MixtureGpu> Part<B> {
     /// Builds the part of an MTP block: `c` is the block as a model of one
-    /// layer (`reference::mtp_config`), `w` its weights, and `output` the
+    /// layer ([`Shape::draft_block`]), `w` its weights, and `output` the
     /// model's output head on `device` with its description
     /// ([`Part::output`] of the part that holds it, which must outlive this
     /// one). `opts.max_rows` is the most rows of a step that only writes keys;
     /// a link has at most `opts.logit_rows`, which must be at most
     /// [`MAX_BATCH`]: links run the decode kernels.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_mtp(
-        c: &Config,
-        w: &MtpWeights<'_>,
+        name: &str,
+        c: &Shape,
+        w: &StreamsBlockTensors<'_>,
         opts: &Options,
         index: usize,
         output: (Mat, DevicePtr),
         device: &B::Device,
         ledger: &mut Ledger,
     ) -> Result<Self, ModelError> {
-        if c.n_layer != 1 || !c.is_attention(0) || c.ngram.is_some() {
+        if c.n_layer() != 1 || !c.is_attention(0) || c.lookup.is_some() {
             return Err(invalid("an MTP block is one attention layer without the n-gram block"));
         }
         if opts.logit_rows > MAX_BATCH || opts.max_rows < opts.logit_rows {
@@ -118,11 +120,11 @@ impl<B: MixtureGpu> Part<B> {
             )));
         }
         let window = opts.mtp_window.cells;
-        if window > 0 && window < c.indexer.dense_limit() as u32 {
+        if window > 0 && window < indexer_of(c).dense_limit() as u32 {
             return Err(invalid(format!(
                 "an MTP block's links over a window of {window} cells, fewer than the {} cells \
                  a row reads in whole",
-                c.indexer.dense_limit()
+                indexer_of(c).dense_limit()
             )));
         }
         // The block's K and V are in 4 bits, whatever the model's, and lie where
@@ -131,7 +133,8 @@ impl<B: MixtureGpu> Part<B> {
         let opts = &Options { kv: MTP_KV, prune: None, lora: None, ..opts.clone() };
         let shape = PartShape::whole(c, 0..1, true);
         let f = Self::frame(c, opts, &shape, device)?;
-        let weights = DeviceWeights::load_block(device, ledger, c, w, output, opts.lora.clone())?;
+        let weights =
+            DeviceWeights::load_block(name, device, ledger, c, w, output, opts.lora.clone())?;
         let mut part = Self::assemble(
             c,
             opts,
@@ -143,7 +146,7 @@ impl<B: MixtureGpu> Part<B> {
             device,
             ledger,
             false,
-            "qwen4exp MTP block",
+            &format!("{name} MTP block"),
         )?;
         let rows = u64::from(opts.max_rows);
         let (row, n) = (c.wide() as u64 * 4, c.n_embd as u32);
@@ -163,7 +166,7 @@ impl<B: MixtureGpu> Part<B> {
         let len = act_f16 + f16_bytes;
         let saved = part.f.slot_bytes * u64::from(opts.max_slots);
         let count_bytes = c.experts().count as u64 * 4;
-        ledger.reserve("qwen4exp MTP block input", len + saved + count_bytes)?;
+        ledger.reserve(format!("{name} MTP block input"), len + saved + count_bytes)?;
         let counts = B::DeviceBuffer::new(device, count_bytes)?;
         counts.write(0, &vec![0u8; count_bytes as usize])?;
         part.mtp = Some(State {
@@ -178,10 +181,10 @@ impl<B: MixtureGpu> Part<B> {
             counts,
             counts_host: B::PinnedBuffer::new(device, count_bytes as usize)?,
         });
-        part.prune = Some(PartPrune::drafter(device, ledger, c.experts().count)?);
+        part.prune = Some(PartPrune::drafter(name, device, ledger, c.experts().count)?);
         part.set_inbox_ring(device, INBOX_RING)?;
         part.measure_mixers();
-        part.measure_experts(&[w.layer.moe()]);
+        part.measure_experts(&[w.layer.ffn.experts()]);
         Ok(part)
     }
 
@@ -356,7 +359,7 @@ impl<B: MixtureGpu> Part<B> {
         let write = self.take_write();
         self.read(env.stream, &mixer, write, Some(self.at(s.inj_a)), self.at(s.m), None, rows)?;
         let at = self.f.attention[i].ok_or_else(|| invalid("not an attention layer"))?;
-        arch::follow(self, env, a, (i, at))
+        core::follow(self, env, a, (i, at))
     }
 
     /// Ends a step whose rows only wrote keys ([`Part::enqueue_keys`]): no

@@ -50,7 +50,9 @@ pub use ngram::NgramKernels;
 pub use sampler::{SamplePlan, SamplerKernels};
 pub use tower::TowerKernels;
 
-pub use cuda::{Cuda, record_hip_graphs, split_at_experts};
+pub use cuda::{
+    Cuda, record_hip_graphs, run_split_steps_ahead, split_at_experts, split_steps_run_ahead,
+};
 pub use vulkan::Vulkan;
 pub use vulkan::vram::{OwnVram, VramCount, own_vram, set_vulkan_vram_limit, vulkan_vram_limit};
 

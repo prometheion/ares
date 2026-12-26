@@ -1679,6 +1679,35 @@ fn check_experts_in_ram(device: &Device, layer: &Layer<'_>, n_rows: u32) {
     );
 }
 
+/// The load's price of an expert served over the link. In a step split at its experts they are
+/// launched behind the upload, so it costs no less than the upload alone. The first AMD card was
+/// priced at 5 us against an upload of 79 (#514): its kernels, launched before the upload, did not
+/// wait for it. Kernels that wait may do the rest of the layer meanwhile.
+#[test]
+fn an_expert_served_in_a_split_step_costs_no_less_than_its_upload() {
+    let Some(gpus) = gpus() else { return };
+    let shape = ExpertShape {
+        n_embd: 2048,
+        n_ff: 768,
+        n_experts: 64,
+        top_k: 8,
+        gate_ty: GgmlType::Q4_K,
+        down_ty: GgmlType::Q4_K,
+    };
+    for device in gpus {
+        let kernels = ExpertKernels::load(device).unwrap();
+        for split in [true, false] {
+            if !split && !waits(device) {
+                continue;
+            }
+            let price = kernels.price_in_ram(&shape, split).unwrap();
+            eprintln!("{}, split {split}: {price:?}", device.info().name);
+            assert!(price.upload > 0.0 && price.served > 0.0, "{price:?}");
+            assert!(!split || price.served >= price.upload, "{price:?}");
+        }
+    }
+}
+
 /// The host computes an expert instead of uploading it: the kernels leave
 /// the claimed group out, wait for the host's sums and add them. On AMD's cards the claim and
 /// the sums are there before the kernels are launched.

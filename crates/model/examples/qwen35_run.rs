@@ -125,11 +125,11 @@ use std::time::{Duration, Instant};
 use ares_cuda::Wire;
 use ares_cuda::{CacheFormat, Device, Precision, StateFormat, Wait};
 use ares_gguf::Gguf;
-use ares_model::dense::Shape;
 use ares_model::dense::placement::{HalfShares, Placement};
 use ares_model::dense::{
     Dense, Layouts, Options, PHASES, PartReport, Profile, Rows, Session, Spread, Wanted,
 };
+use ares_model::pipeline::Shape;
 use ares_runtime::Pick;
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
 

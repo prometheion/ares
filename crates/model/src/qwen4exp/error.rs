@@ -24,19 +24,6 @@ pub enum Error {
         /// The architecture of an MTP block's file.
         expected: &'static str,
     },
-    /// A dense model (no experts, a dense feed-forward part in every layer) where the
-    /// mixture pipeline was asked to open it.
-    #[error(
-        "a dense qwen4exp model (a dense feed-forward part, no experts): the mixture pipeline \
-         runs the models with experts"
-    )]
-    Dense,
-    /// What the dense pipeline does not run of a `qwen4exp` file: experts, or the n-gram block.
-    #[error("the dense pipeline runs dense qwen4exp models without {what}")]
-    NotDense {
-        /// What the file has.
-        what: &'static str,
-    },
     /// A token id that is not in the vocabulary.
     #[error("token {token} is outside the vocabulary of {n_vocab}")]
     Token {

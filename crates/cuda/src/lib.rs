@@ -74,7 +74,7 @@ pub use driver::{
     DRIVER_NEEDED, LIBRARY_ENV, Vendor, choose_vendor, chosen_vendor, devices_lost, driver_needed,
     driver_version, vendor,
 };
-pub use error::{Error, Result};
+pub use error::{Error, Result, driver_series_needed};
 pub use escape::Escape;
 pub use experts::{
     EXPERT_MAX_EXPERTS, EXPERT_MAX_K, ExpertChoice, ExpertKernels, ExpertRowKernels, ExpertSample,

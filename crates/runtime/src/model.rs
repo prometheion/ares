@@ -612,6 +612,14 @@ pub trait DeviceModel<B: Gpu = Cuda>: Send {
         self.wait(end)
     }
 
+    /// What the model has to say of the last `steps` steps in the step profile's line
+    /// (`--step-profile`), behind what the runtime measured; it is asked once a line. `None`,
+    /// the default: nothing.
+    fn profile_note(&mut self, steps: u32) -> Option<String> {
+        let _ = steps;
+        None
+    }
+
     /// The tokens picked for the wanted rows of the step that has just ended,
     /// in the order of the record's runs, before the conductor has seen them.
     /// Only the device that holds the output head is told.
@@ -1101,12 +1109,12 @@ pub trait Model: Send + Sync + 'static {
     }
 
     /// The steps that measure what a step costs begin (`true`) or have ended
-    /// (`false`): the conductor's warm-up, or [`crate::Runtime::measure_prices`]
-    /// before the first request. They read a made-up text, token 0 at every
-    /// position, so what a model learns from the text of its steps (which
-    /// experts a text picks) does not learn from them, and what it learned
-    /// before stays as it was. Called on the conductor's thread while no step
-    /// runs, once each way.
+    /// (`false`): the conductor's warm-up, its first steps too, or
+    /// [`crate::Runtime::measure_prices`] before the first request. They read a
+    /// made-up text, token 0 at every position, so what a model learns from the
+    /// text of its steps (which experts a text picks) does not learn from them,
+    /// and what it learned before stays as it was. Called on the conductor's
+    /// thread while no step runs, once each way.
     fn measuring(&self, on: bool) {
         let _ = on;
     }

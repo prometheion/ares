@@ -103,9 +103,11 @@ pub(crate) fn time(time: Duration) -> String {
 
 /// Whether the short form has an event of this kind.
 pub fn for_people(event: &Metadata<'_>) -> bool {
+    let has = |field| event.fields().field(field).is_some();
     event.target() == PEOPLE
-        // A request that failed is told once: by the refusal its client got.
-        || (*event.level() <= Level::WARN && event.fields().field("request").is_none())
+        // Told once: a request that failed by the refusal its client got, and a failure that ends
+        // the server by its last line.
+        || (*event.level() <= Level::WARN && !has("request") && !has("ends"))
 }
 
 /// Whether the full log, as text or as JSON, has an event of this kind.

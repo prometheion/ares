@@ -187,9 +187,17 @@ fn check_preset(options: cli::Options) -> ExitCode {
 /// - `ARES_TEST_SPLIT_EXPERTS=1` splits the steps of a mixture on NVIDIA's cards at the experts, as
 ///   those on AMD's are (`ares_gpu::split_at_experts`), so that this path is checked on a card
 ///   there is.
+/// - `ARES_TEST_HIP_AHEAD=1` enqueues a layer of such a step without waiting for the host where VRAM
+///   or the records of experts read in RAM have every expert of it
+///   (`ares_gpu::run_split_steps_ahead`); with `ARES_TEST_HIP_GRAPHS=1` a step all of whose layers
+///   are so is recorded as graphs.
+/// - `ARES_TEST_READ_IN_RAM=<always|never>` has the cards read the experts of the RAM tier where they
+///   lie, or not, where the load would measure it (`ares_model::mixture::insist_on_in_ram`).
 fn test_switches() -> Result<(), String> {
     const HIP_GRAPHS: &str = "ARES_TEST_HIP_GRAPHS";
     const SPLIT: &str = "ARES_TEST_SPLIT_EXPERTS";
+    const AHEAD: &str = "ARES_TEST_HIP_AHEAD";
+    const IN_RAM: &str = "ARES_TEST_READ_IN_RAM";
     const SUBGROUP: &str = "ARES_TEST_VULKAN_SUBGROUP";
     const STEP: &str = "ARES_TEST_VULKAN_STEP";
     const PLAIN: &str = "ARES_TEST_VULKAN_PLAIN";
@@ -206,6 +214,26 @@ fn test_switches() -> Result<(), String> {
         tracing::warn!(
             "{SPLIT}: the steps of a mixture are split at its experts, as on AMD's cards (a test \
              switch, not for serving)"
+        );
+    }
+    if std::env::var_os(AHEAD).is_some() {
+        ares_gpu::run_split_steps_ahead();
+        tracing::warn!(
+            "{AHEAD}: a step split at the experts runs ahead of the host at the layers that have \
+             every expert in VRAM or in RAM (a test switch, not for serving)"
+        );
+    }
+    if let Some(text) = std::env::var_os(IN_RAM) {
+        use ares_model::mixture::{InRam, insist_on_in_ram};
+        let text = text.to_string_lossy();
+        insist_on_in_ram(match text.as_ref() {
+            "always" => InRam::Always,
+            "never" => InRam::Never,
+            _ => return Err(format!("{IN_RAM}={text}: always or never")),
+        });
+        tracing::warn!(
+            "{IN_RAM}={text}: whether experts are read where they lie in RAM is not measured (a \
+             test switch, not for serving)"
         );
     }
     if let Some(text) = std::env::var_os(SUBGROUP) {

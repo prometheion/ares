@@ -151,15 +151,17 @@ impl ExpertMap {
         Ok(Self { layers })
     }
 
-    /// Puts a layer in front of the others: it becomes layer 0 and every other
-    /// layer's number grows by one. The layer has `n_experts` experts whose
-    /// matrices are `spans`, in the order [`ExpertMap::ranges`] yields them.
-    pub fn insert_first(&mut self, n_experts: usize, spans: &[ExpertSpan]) {
-        let tensors = spans
-            .iter()
-            .map(|s| Stacked { file: s.file, base: s.base, stride: s.stride, len: s.len })
-            .collect();
-        self.layers.insert(0, Some(LayerExperts { n_experts, tensors }));
+    /// The map of layers whose matrices are known by where they are: of each layer its number of
+    /// experts and their matrices, in the order [`ExpertMap::ranges`] yields them.
+    pub fn of_spans(layers: impl IntoIterator<Item = (usize, Vec<ExpertSpan>)>) -> Self {
+        let layers = layers.into_iter().map(|(n_experts, spans)| {
+            let tensors = spans
+                .iter()
+                .map(|s| Stacked { file: s.file, base: s.base, stride: s.stride, len: s.len })
+                .collect();
+            Some(LayerExperts { n_experts, tensors })
+        });
+        Self { layers: layers.collect() }
     }
 
     /// One more than the number of the last layer with experts.
@@ -250,18 +252,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_layer_put_in_front_is_layer_0_and_reads_the_ranges_it_was_given() {
-        let mut map = ExpertMap { layers: vec![None] };
+    fn a_map_of_spans_reads_the_ranges_it_was_given() {
         // Two matrices in one tensor of 100 bytes an expert, and one of 40.
-        map.insert_first(
-            3,
-            &[
-                ExpertSpan { file: FileId(2), base: 1000, stride: 100, len: 60 },
-                ExpertSpan { file: FileId(2), base: 1060, stride: 100, len: 40 },
-                ExpertSpan { file: FileId(2), base: 5000, stride: 40, len: 40 },
-            ],
-        );
-        assert_eq!((map.n_layers(), map.n_experts(0), map.n_experts(1)), (2, Some(3), None));
+        let spans = vec![
+            ExpertSpan { file: FileId(2), base: 1000, stride: 100, len: 60 },
+            ExpertSpan { file: FileId(2), base: 1060, stride: 100, len: 40 },
+            ExpertSpan { file: FileId(2), base: 5000, stride: 40, len: 40 },
+        ];
+        let map = ExpertMap::of_spans([(3, spans)]);
+        assert_eq!((map.n_layers(), map.n_experts(0), map.n_experts(1)), (1, Some(3), None));
         assert_eq!(map.expert_bytes(0), Some(140));
         let ranges: Vec<ExpertRange> = map.ranges(0, 2).expect("an expert").collect();
         assert_eq!(

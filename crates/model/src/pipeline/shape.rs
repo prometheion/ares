@@ -1,10 +1,10 @@
 //! The shape of a model: the half of its description that is no tensor
 //! ([`Tensors`](super::Tensors) is the other). An architecture fills it from its file's
-//! metadata ([`crate::architectures`]), and the dense pipeline reads nothing else to place the
-//! model, estimate its memory, size its pages, checkpoints and scratch, and build its parts. It
-//! says what a tensor cannot say: sizes, the kind of every layer, constants. What follows from it
-//! is asked of it ([`Shape::has_experts`], [`Shape::draft_trees`], [`Shape::splits_by_tensor`])
-//! and not declared beside it.
+//! metadata ([`crate::architectures`]), and a pipeline reads nothing else to place the model,
+//! estimate its memory, size its pages, checkpoints and scratch, and build its parts. It says what
+//! a tensor cannot say: sizes, the kind of every layer, constants. What follows from it is asked
+//! of it ([`Shape::has_experts`], [`Shape::draft_trees`], [`Shape::splits_by_tensor`]) and not
+//! declared beside it.
 
 use ares_core::GgmlType;
 use ares_gpu::{CacheFormat, ENTRY_CELLS, OutputGate};
@@ -130,7 +130,7 @@ impl Indexer {
     }
 }
 
-/// What a layer of a dense model mixes its tokens with.
+/// What a layer of a model mixes its tokens with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerKind {
     /// Attention over the K/V group ([`Shape::attention`]); with an `indexer`, a row past its
@@ -143,6 +143,126 @@ pub enum LayerKind {
     Recurrent,
 }
 
+/// The routed experts of a layer, and the shared expert beside them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Experts {
+    /// Routed experts of the layer (qwen4exp: `expert_count`).
+    pub count: usize,
+    /// Experts a token uses (qwen4exp: `expert_used_count`).
+    pub used: usize,
+    /// The inner width of a routed expert (qwen4exp: `expert_feed_forward_length`).
+    pub ff: usize,
+    /// The inner width of the shared expert (qwen4exp: `expert_shared_feed_forward_length`).
+    pub shared_ff: usize,
+}
+
+/// The feed-forward part of a layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedForward {
+    /// A mixture of experts.
+    Experts(Experts),
+    /// A dense SwiGLU, `down (silu(gate x) * (up x))`.
+    Dense {
+        /// The inner width.
+        ff: usize,
+    },
+}
+
+/// The hashed n-gram table of a model and the block of one layer that reads it: a token's rows are
+/// looked up by the hash of the token and those before it (qwen4exp: `ple.*`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lookup {
+    /// The layer that applies it (`ple.layers`, exactly one).
+    pub layer: usize,
+    /// Tokens hashed together at most (`ple.ngram_size`), which is also the
+    /// dilation of the convolution.
+    pub ngram_size: usize,
+    /// Table rows per n-gram order (`ple.heads_per_ngram`).
+    pub heads_per_ngram: usize,
+    /// Taps of the convolution (`ple.conv_kernel`).
+    pub conv_kernel: usize,
+    /// The token that cuts the hash window (`ple.eos_token_id`).
+    pub eos_token: u32,
+    /// The token an image cell hashes as (`ple.image_token_id`; the cut token
+    /// when the file has no such key).
+    pub image_token: u32,
+    /// Values per table row (`embedding_length_per_layer_input`).
+    pub row_dim: usize,
+    /// The hash multiplier of each window slot (`ple.layer_multipliers`), slot
+    /// 0 being the token itself; `ngram_size` values.
+    pub multipliers: Vec<u64>,
+    /// The number of rows each head addresses (`ple.head_vocab_sizes`).
+    pub head_vocab: Vec<u64>,
+    /// The first table row of each head (`ple.head_offsets`).
+    pub head_offset: Vec<u64>,
+    /// The rows of the table ([`Lookup::TABLE`]).
+    pub table_rows: u64,
+    /// The type the file stores the table's rows in.
+    pub table_type: GgmlType,
+    /// What the decoded values of the table are multiplied by ([`Lookup::SCALE`]).
+    pub table_factor: f32,
+}
+
+impl Lookup {
+    /// The tensor of the table: the one tensor a table file of its own may carry
+    /// (`--ngram-table`). It is read by rows while the model runs, and is none of the
+    /// [`Tensors`](super::Tensors).
+    pub const TABLE: &str = "per_layer_token_embd.weight";
+
+    /// What the rows of the table are multiplied by, where a file has it (FP8 tables of llama.cpp's
+    /// converter), and so what a file of the table alone may hold beside it.
+    pub const SCALE: &str = "per_layer_token_embd.scale";
+
+    /// Table rows gathered per token: `(ngram_size - 1) * heads_per_ngram`,
+    /// or `None` when that count overflows.
+    pub fn checked_n_heads(&self) -> Option<usize> {
+        self.ngram_size.checked_sub(1)?.checked_mul(self.heads_per_ngram)
+    }
+
+    /// Table rows gathered per token: `(ngram_size - 1) * heads_per_ngram`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the head count overflows; an architecture checks what it reads from a file.
+    pub fn n_heads(&self) -> usize {
+        self.checked_n_heads().expect("n-gram head count fits")
+    }
+
+    /// The cells of history the convolution reads besides the cell itself:
+    /// `(conv_kernel - 1) * ngram_size`.
+    pub fn history(&self) -> usize {
+        (self.conv_kernel - 1) * self.ngram_size
+    }
+
+    /// The table rows of the token at a cell: `token` is the cell's own token and
+    /// `before` the tokens of the cells before it in the sequence, oldest first
+    /// (only the last `ngram_size - 1` are read; fewer means the sequence starts
+    /// there). Head `h` of n-gram order `o` (`o = 2 ..= ngram_size`) is at index
+    /// `(o - 2) * heads_per_ngram + h`.
+    ///
+    /// The window slot of the token itself never cuts; a predecessor that is
+    /// missing or is the cut token replaces itself and everything older by the
+    /// cut token. Products and the exclusive or are unsigned 64-bit, wrapping.
+    pub fn rows_of(&self, token: u32, before: &[u32]) -> Vec<u64> {
+        let heads = self.n_heads().min(self.head_vocab.len()).min(self.head_offset.len());
+        let mut rows = Vec::with_capacity(heads);
+        let mut mixed = u64::from(token).wrapping_mul(self.multipliers[0]);
+        let mut cut = false;
+        for slot in 1..self.ngram_size {
+            let found = before.len().checked_sub(slot).map(|i| before[i]);
+            cut = cut || found.is_none_or(|t| t == self.eos_token);
+            let ctx = if cut { self.eos_token } else { found.unwrap_or(self.eos_token) };
+            mixed ^= u64::from(ctx).wrapping_mul(self.multipliers[slot]);
+            let first = (slot - 1) * self.heads_per_ngram;
+            let past = (slot * self.heads_per_ngram).min(heads);
+            for h in first.min(past)..past {
+                rows.push(mixed % self.head_vocab[h] + self.head_offset[h]);
+            }
+        }
+        rows
+    }
+}
+
 /// What the dense pipeline does not run of a model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("the dense pipeline runs models without {what}")]
@@ -150,7 +270,14 @@ pub struct NotDense {
     pub what: &'static str,
 }
 
-/// Everything of a dense model the pipeline needs that is not a weight.
+/// What the mixture pipeline does not run of a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the mixture pipeline does not run {what}")]
+pub struct NotMixture {
+    pub what: &'static str,
+}
+
+/// Everything of a model its pipeline needs that is not a weight.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shape {
     /// The kind of every layer of the model, in order, without the
@@ -165,11 +292,10 @@ pub struct Shape {
     /// The rank of the stream mixer's read (qwen4exp: `hyper_connection.low_rank`); 0 with one
     /// stream.
     pub mixer_rank: usize,
-    /// The width of the feed-forward part of each layer, in order (one entry per layer of
-    /// [`Shape::layers`]); 0 for a layer of experts.
-    pub ff: Vec<usize>,
-    /// The table a token's row is looked up in by the hash of the tokens before it (the n-gram
-    /// block of qwen4exp), where the model has one.
+    /// The feed-forward part of each layer, in order (one entry per layer of
+    /// [`Shape::layers`]).
+    pub ff: Vec<FeedForward>,
+    /// The hashed n-gram table and its block, where the model has one.
     pub lookup: Option<Lookup>,
     /// The number of tokens: the rows of the embedding table.
     pub n_vocab: usize,
@@ -203,21 +329,25 @@ pub struct Shape {
     pub logit_softcap: Option<f32>,
 }
 
-/// The hashed n-gram table of a model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Lookup {
-    pub rows: u64,
-    /// The values of a row.
-    pub row_dim: usize,
-    /// The type the file stores the rows in.
-    pub ty: GgmlType,
-}
-
 impl Shape {
     /// Whether a layer has experts: the model is the mixture pipeline's then, and the dense
     /// pipeline's otherwise.
     pub fn has_experts(&self) -> bool {
-        self.ff.contains(&0)
+        self.ff.iter().any(|ff| matches!(ff, FeedForward::Experts(_)))
+    }
+
+    /// The experts of the model's layers, which are the same in all of them
+    /// ([`Shape::check_mixture`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics for a dense model: the mixture pipeline, which asks, opens none.
+    pub fn experts(&self) -> Experts {
+        let experts = self.ff.iter().find_map(|ff| match ff {
+            FeedForward::Experts(experts) => Some(*experts),
+            FeedForward::Dense { .. } => None,
+        });
+        experts.expect("a dense model has no experts")
     }
 
     /// Refuses, by its name, what the dense pipeline does not run.
@@ -228,6 +358,56 @@ impl Shape {
             _ => return Ok(()),
         };
         Err(NotDense { what })
+    }
+
+    /// Refuses, by its name, what the mixture pipeline does not run: the list of what it still
+    /// takes for granted. A line goes with the step that builds its part.
+    pub fn check_mixture(&self) -> Result<(), NotMixture> {
+        let attention = || (0..self.n_layer()).filter(|&layer| self.is_attention(layer));
+        let indexer = self.attention_indexer();
+        let what = if !self.has_experts() {
+            "a model without experts"
+        } else if self.ff.iter().any(|ff| *ff != FeedForward::Experts(self.experts())) {
+            "layers without experts, or with others than the layers before"
+        } else if self.n_stream < 2 {
+            "a residual of one stream"
+        } else if attention().next().is_none() {
+            "a model without attention layers"
+        } else if indexer.is_none() || attention().any(|layer| self.indexer(layer) != indexer) {
+            "an attention layer without an indexer, or with another than the layers before"
+        } else if attention().any(|layer| self.window(layer).is_some()) {
+            "a sliding window"
+        } else if attention().any(|layer| !self.rotates(layer)) {
+            "an attention layer that does not rotate its queries and keys"
+        } else if self.n_attention_layers() < self.n_layer()
+            && self.recurrent.head_k_dim != self.recurrent.head_v_dim
+        {
+            "a delta rule whose key and value heads have two widths"
+        } else if self.post_norm_eps != 0.0 {
+            "a norm behind the halves of a layer"
+        } else if self.embedding_norm {
+            "a norm of the embeddings"
+        } else if self.logit_scale.is_some() || self.logit_softcap.is_some() {
+            "a scale or a cap of the logits"
+        } else {
+            return Ok(());
+        };
+        Err(NotMixture { what })
+    }
+
+    /// The MTP block of a residual of several streams ([`DraftBlock::Streams`](super::DraftBlock))
+    /// as a model of one layer, whose feed-forward part is `ff`: what a part that runs the block
+    /// alone is built from.
+    pub fn draft_block(&self, ff: FeedForward) -> Shape {
+        Shape {
+            layers: vec![LayerKind::Attention { indexer: self.attention_indexer() }],
+            ff: vec![ff],
+            lookup: None,
+            n_nextn: 0,
+            windows: Vec::new(),
+            rotary: Vec::new(),
+            ..self.clone()
+        }
     }
 
     /// The number of layers of the model, without the next-token-prediction
@@ -283,14 +463,17 @@ impl Shape {
         self.attention_indexer().map(|indexer| indexer.dense_limit() as u32)
     }
 
-    /// The width of the feed-forward part of layer `layer`.
+    /// The width of the dense feed-forward part of layer `layer`; 0 for a layer of experts.
     pub fn n_ff(&self, layer: usize) -> usize {
-        self.ff[layer]
+        match self.ff[layer] {
+            FeedForward::Dense { ff } => ff,
+            FeedForward::Experts(_) => 0,
+        }
     }
 
-    /// The widest feed-forward part of the layers.
+    /// The widest dense feed-forward part of the layers.
     pub fn widest_ff(&self) -> usize {
-        self.ff.iter().copied().max().unwrap_or(0)
+        (0..self.ff.len()).map(|layer| self.n_ff(layer)).max().unwrap_or(0)
     }
 
     /// The width of the residual: all streams together, `n_stream * n_embd`.
@@ -373,7 +556,7 @@ impl Shape {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dense::shape::{Attention, LayerKind, Recurrent, Rope};
+    use crate::pipeline::shape::{Attention, LayerKind, Recurrent, Rope};
 
     fn sliding_shape(n_ctx: usize) -> Shape {
         Shape {
@@ -381,7 +564,7 @@ mod tests {
             n_embd: 128,
             n_stream: 1,
             mixer_rank: 0,
-            ff: vec![128; 4],
+            ff: vec![FeedForward::Dense { ff: 128 }; 4],
             lookup: None,
             n_vocab: 32,
             n_ctx,
@@ -416,6 +599,69 @@ mod tests {
         }
     }
 
+    const EXPERTS: Experts = Experts { count: 64, used: 8, ff: 128, shared_ff: 128 };
+
+    fn lookup() -> Lookup {
+        Lookup {
+            layer: 1,
+            ngram_size: 3,
+            heads_per_ngram: 2,
+            conv_kernel: 4,
+            eos_token: 7,
+            image_token: 9,
+            row_dim: 32,
+            multipliers: vec![3, 5, 7],
+            head_vocab: vec![16; 4],
+            head_offset: vec![0, 16, 32, 48],
+            table_rows: 64,
+            table_type: GgmlType::F32,
+            table_factor: 1.0,
+        }
+    }
+
+    /// The mixture pipeline refuses, by its name, each thing of a shape it takes for granted, and
+    /// takes the shape that has none of them. The block of such a model is a model of one layer.
+    #[test]
+    fn the_mixture_refuses_by_name_what_it_takes_for_granted() {
+        let indexer = Indexer { n_head: 3, key_dim: 128, block: 4, top_k: 8 };
+        let mut taken = sliding_shape(1 << 20);
+        taken.layers = vec![LayerKind::Attention { indexer: Some(indexer) }; 4];
+        taken.layers[0] = LayerKind::Recurrent;
+        taken.ff = vec![FeedForward::Experts(EXPERTS); 4];
+        (taken.n_stream, taken.mixer_rank) = (3, 32);
+        (taken.windows, taken.rotary) = (Vec::new(), Vec::new());
+        (taken.post_norm_eps, taken.embedding_norm) = (0.0, false);
+        (taken.logit_scale, taken.logit_softcap) = (None, None);
+        taken.lookup = Some(lookup());
+        assert_eq!(taken.check_mixture(), Ok(()));
+        assert_eq!(taken.experts(), EXPERTS);
+        let refused = |change: fn(&mut Shape), named: &str| {
+            let mut shape = taken.clone();
+            change(&mut shape);
+            let error = shape.check_mixture().expect_err(named).to_string();
+            assert!(error.contains(named), "{error} does not name {named}");
+        };
+        refused(|s| s.ff = vec![FeedForward::Dense { ff: 128 }; 4], "without experts");
+        refused(|s| s.ff[2] = FeedForward::Dense { ff: 128 }, "layers without experts");
+        refused(
+            |s| s.ff[2] = FeedForward::Experts(Experts { count: 32, ..EXPERTS }),
+            "others than the layers before",
+        );
+        refused(|s| s.n_stream = 1, "one stream");
+        refused(|s| s.layers = vec![LayerKind::Recurrent; 4], "without attention layers");
+        refused(|s| s.layers[2] = LayerKind::Attention { indexer: None }, "without an indexer");
+        refused(|s| s.windows = vec![None, None, None, Some(128)], "a sliding window");
+        refused(|s| s.rotary = vec![true, true, true, false], "does not rotate");
+        refused(|s| s.recurrent.head_v_dim = 64, "two widths");
+        refused(|s| s.post_norm_eps = 1e-5, "behind the halves");
+        refused(|s| s.embedding_norm = true, "norm of the embeddings");
+        refused(|s| s.logit_scale = Some(0.5), "the logits");
+
+        let block = taken.draft_block(taken.ff[0]);
+        assert_eq!((block.n_layer(), block.check_mixture()), (1, Ok(())));
+        assert_eq!((block.indexer(0), block.lookup.is_none()), (Some(indexer), true));
+    }
+
     /// The sliding layers have a ring with every format of K and V, and none in a context no
     /// larger than the window and a step.
     #[test]
@@ -444,10 +690,10 @@ mod tests {
         shape.n_stream = 3;
         assert!(shape.draft_trees() && !shape.splits_by_tensor());
         assert_eq!(shape.check_dense(), Ok(()));
-        shape.lookup = Some(Lookup { rows: 64, row_dim: 32, ty: GgmlType::F32 });
+        shape.lookup = Some(lookup());
         let refused = |shape: &Shape| shape.check_dense().unwrap_err().to_string();
         assert!(refused(&shape).contains("the n-gram block (ple.*)"));
-        shape.ff[2] = 0;
+        shape.ff[2] = FeedForward::Experts(EXPERTS);
         assert!(shape.has_experts() && refused(&shape).ends_with("without experts"));
     }
 

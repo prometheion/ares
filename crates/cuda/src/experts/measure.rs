@@ -368,11 +368,14 @@ impl ExpertKernels {
     /// RAM mapped for the device, a different one each launch (from 32 to 64 MiB of them, beyond
     /// the L2 cache), in turn; and uploads of the same experts. The fastest of three rounds
     /// counts: other work on the machine makes a round slower, never faster. And the layer with
-    /// that expert served as the store serves a miss over the link: the kernels wait for its
-    /// slot, and the host, which polls an event the step records in front of them, uploads it
-    /// and writes its entry. What it takes, for a moment: `top_k + 1` slots and a few KiB of
+    /// that expert served as the store serves a miss over the link: the host, which polls an
+    /// event the step records, uploads it and writes its entry. The kernels are launched before
+    /// that and wait for its slot; with `split` they are launched behind those copies, as in a
+    /// step that is split at its experts. AMD's kernels do not wait (`ARES_EXPERT_MAX_POLLS`):
+    /// they are priced with `split`, or they would end at once without the expert, which is no
+    /// price of anything. What it takes, for a moment: `top_k + 1` slots and a few KiB of
     /// VRAM, [`ExpertKernels::price_in_ram_bytes`] of page-locked RAM. Nothing stays.
-    pub fn price_in_ram(&self, shape: &ExpertShape) -> Result<InRamPrice> {
+    pub fn price_in_ram(&self, shape: &ExpertShape, split: bool) -> Result<InRamPrice> {
         const ROUNDS: usize = 3;
         const BURST: u32 = 16;
         shape.check()?;
@@ -497,6 +500,29 @@ impl ExpertKernels {
         unsafe {
             std::ptr::copy_nonoverlapping((k as i32).to_le_bytes().as_ptr(), entry.as_mut_ptr(), 4)
         };
+        // The layer whose record names expert k, launched before the expert is there or behind
+        // its upload.
+        let missing = || {
+            // SAFETY: as for the launches above; the expert gets its slot before the kernels
+            // read it.
+            unsafe {
+                self.experts(
+                    &stream,
+                    shape,
+                    pool.ptr(),
+                    slot_table.ptr(),
+                    Some(far_table.ptr()),
+                    records.ptr().offset(record_bytes),
+                    act.ptr(),
+                    hidden.ptr(),
+                    out.ptr(),
+                    None,
+                    1,
+                    Some(k),
+                )
+            }
+        };
+        let handed = Event::new(device)?;
         let mut served = f64::INFINITY;
         for _ in 0..ROUNDS {
             let mut total = 0.0;
@@ -504,24 +530,10 @@ impl ExpertKernels {
                 slot_table.write(4 * u64::from(k), &(-1i32).to_le_bytes())?;
                 start.record(&stream)?;
                 routed.record(&stream)?;
-                // SAFETY: as for the launches above; the expert gets its slot below.
-                unsafe {
-                    self.experts(
-                        &stream,
-                        shape,
-                        pool.ptr(),
-                        slot_table.ptr(),
-                        Some(far_table.ptr()),
-                        records.ptr().offset(record_bytes),
-                        act.ptr(),
-                        hidden.ptr(),
-                        out.ptr(),
-                        None,
-                        1,
-                        Some(k),
-                    )?
-                };
-                end.record(&stream)?;
+                if !split {
+                    missing()?;
+                    end.record(&stream)?;
+                }
                 while !routed.is_done()? {
                     std::hint::spin_loop();
                 }
@@ -539,6 +551,12 @@ impl ExpertKernels {
                         entry.as_ptr(),
                         4,
                     )?;
+                }
+                if split {
+                    handed.record(&side)?;
+                    stream.wait_event(&handed)?;
+                    missing()?;
+                    end.record(&stream)?;
                 }
                 end.synchronize()?;
                 side.synchronize()?;

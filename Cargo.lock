@@ -163,6 +163,7 @@ dependencies = [
  "ares-cuda",
  "ares-gguf",
  "ares-gpu",
+ "ares-hub",
  "ares-io",
  "ares-quant",
  "ares-runtime",

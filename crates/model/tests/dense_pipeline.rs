@@ -31,9 +31,8 @@ use ares_gguf::Gguf;
 use ares_gpu::{Gpu, GpuDevice};
 use ares_model::architectures::ARCHITECTURES;
 use ares_model::dense::reference::Trace;
-use ares_model::dense::{
-    Dense, Harness, Layouts, MixerTensors, Options, Rows, Scoring, Session, Shape, Spread, Wanted,
-};
+use ares_model::dense::{Dense, Harness, Layouts, Options, Rows, Scoring, Session, Spread, Wanted};
+use ares_model::pipeline::{MixerTensors, Shape};
 use ares_model::synthetic::{Case, PICKS_WITHIN, made_up};
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig};
 use common::gpu::{TestDevice, enabled, gpu, vulkan, vulkan_enabled};

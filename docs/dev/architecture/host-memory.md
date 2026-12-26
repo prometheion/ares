@@ -163,7 +163,7 @@ with `Retry-After`) and goes on (`docs/dev/architecture/overview.md`, "When a se
 `fit_saves` still keeps the plan from asking for more places than the limit holds; this is the
 way down where it was wrong or the machine's memory moved.
 
-**Experts left on the drive are said at load** (`load/qwen4exp.rs`, `log_on_the_drive`). After
+**Experts left on the drive are said at load** (`load/mixture.rs`, `log_on_the_drive`). After
 the tiers are filled, the load says how many experts have a slot in neither VRAM nor the tier
 (at least: the tier may hold copies of experts VRAM holds) and their bytes. A step reads the
 drive whenever it picks one of them. When `--ram` keeps them there while the machine has more
@@ -552,7 +552,7 @@ What the frees between steps cost is in [`host-memory.md`](../experiments/host-m
 | Event | What the engine says |
 | --- | --- |
 | Load | How many tokens of state fit in VRAM; if the context is larger, that K/V spills to RAM, from which point, and how much RAM that can take at most. A context that fits in VRAM never offloads. Also the RAM limit, what the machine has available and the headroom. |
-| The expert tier in RAM shrinks | Generation gets slower (experts come from the SSD). The tier's bytes are a gauge, pieces given up and taken are counted (`StoreStats::pieces_released`, `pieces_locked`, `piece_evictions`), and every shrink writes a log line: what was given back, what the tier holds and may hold (`ExpertStore::on_shrink`, `Qwen4Exp::with_log`). |
+| The expert tier in RAM shrinks | Generation gets slower (experts come from the SSD). The tier's bytes are a gauge, pieces given up and taken are counted (`StoreStats::pieces_released`, `pieces_locked`, `piece_evictions`), and every shrink writes a log line: what was given back, what the tier holds and may hold (`ExpertStore::on_shrink`, `Mixture::with_log`). |
 | The prompt cache in RAM shrinks | Routine, only counted (`ares_checkpoints_dropped_total`, `ares_cache_ram_pages`, `ares_cache_ram_bytes`). With `--cache`, what only RAM holds goes to the drive first; what was due there and given up unwritten is counted apart (`ares_cache_ssd_checkpoints_skipped_total`, `ares_cache_ram_pages_dropped_total`). |
 
 ## Loading and unloading

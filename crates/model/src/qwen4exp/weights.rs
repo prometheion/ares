@@ -24,9 +24,14 @@ use ares_gguf::{Gguf, GgufBuilder};
 use crate::architectures::BlockForm;
 pub use crate::files::{ExpertStack, Matrix};
 use crate::files::{FileError, Table};
-use crate::qwen4exp::config::{Config, FeedForward, NGRAM_TABLE, NGRAM_TABLE_SCALE, Ngram};
+use crate::pipeline::shape::{Experts, FeedForward, Lookup};
+use crate::pipeline::{
+    AttentionTensors, Columns, ExpertTensors, FeedForwardTensors, FfnTensors, GateTensors,
+    InboundTensors, IndexerTensors, LayerStreams, LayerTensors, LookupTensors, MixerTensors,
+    RecurrentTensors, SharedTensors, StreamMixerTensors, StreamsBlockTensors, Tensors,
+};
+use crate::qwen4exp::config::Config;
 use crate::qwen4exp::error::{Error, Result};
-use ares_runtime::expert_store::cpu::ExpertFactors;
 
 /// What a tensor of the file that the table does not take is not part of.
 const OF: &str = "the qwen4exp architecture";
@@ -98,18 +103,6 @@ pub struct StreamMixer<'g> {
     /// Write-back weights, `D` to `hc` (`hc_*_inject.weight`); `None` for the
     /// final mixer in front of the output head.
     pub inject: Option<Matrix<'g>>,
-}
-
-impl Moe<'_> {
-    /// The factors of the routed experts' matrices as the kernels read them
-    /// ([`ExpertFactors`]): `None` where the file has none.
-    pub fn factors(&self) -> ExpertFactors {
-        let stacks = [&self.gate, &self.up, &self.down];
-        stacks.iter().any(|s| s.has_factors()).then(|| {
-            let of = |e: usize| [self.gate.factor(e), self.up.factor(e), self.down.factor(e), 1.0];
-            (0..self.gate.n_expert()).map(of).collect()
-        })
-    }
 }
 
 /// The mixture of experts of one layer.
@@ -258,8 +251,7 @@ impl<'g> Layer<'g> {
     ///
     /// # Panics
     ///
-    /// Panics for a layer with a dense feed-forward part. The mixture pipeline, which reads
-    /// this, opens only models with experts ([`Config::mixture_only`]).
+    /// Panics for a layer with a dense feed-forward part.
     pub fn moe(&self) -> &Moe<'g> {
         match &self.ffn {
             FeedForwardWeights::Experts(moe) => moe,
@@ -356,10 +348,6 @@ pub struct MtpWeights<'g> {
     /// The block's own final mixer in front of the model's head, without
     /// inject (`hyper_connection_mixer`).
     pub output_mixer: StreamMixer<'g>,
-    /// The tensors that hold gate, up and down of the routed experts (gate and
-    /// up are one tensor in a file of Strata's packing); `None` in a dense
-    /// model's block.
-    expert_tensors: Option<[String; 3]>,
 }
 
 /// One of the MTP block's two input projections, `N` to `N`: columns of every
@@ -485,13 +473,6 @@ pub(crate) fn block_form(gguf: &Gguf) -> Option<BlockForm> {
 }
 
 impl MtpWeights<'_> {
-    /// Whether the model file `gguf` carries the MTP block among its tensors:
-    /// under `mtp.` as Strata packs it, or as the layer after the model's.
-    pub fn in_model_file(gguf: &Gguf) -> bool {
-        gguf.tensor("mtp.fc_embedding.weight").is_some()
-            || matches!(MtpForm::of(gguf), Some(MtpForm::Named { in_model: true, .. }))
-    }
-
     /// Whether `gguf` is a file of an MTP block of this architecture alone:
     /// one of [`MTP_ARCHITECTURE`], or one of the model's architecture that
     /// holds the block under the fork's names (`blk.<n>.nextn.*`, as the
@@ -509,14 +490,6 @@ impl MtpWeights<'_> {
     pub fn file_bytes(gguf: &Gguf) -> u64 {
         let form = MtpForm::of(gguf).unwrap_or(MtpForm::Packed { in_model: false });
         gguf.tensors().iter().filter(|t| form.holds(&t.name)).map(|t| t.size).sum()
-    }
-
-    /// The bytes of the block's tensors in `gguf` but its experts': what lies on the device
-    /// for good, while the experts are in the tiers of the expert store.
-    pub fn dense_file_bytes(gguf: &Gguf) -> u64 {
-        let form = MtpForm::of(gguf).unwrap_or(MtpForm::Packed { in_model: false });
-        let tensors = gguf.tensors().iter().filter(|t| form.holds(&t.name));
-        tensors.filter(|t| !t.name.contains("_exps")).map(|t| t.size).sum()
     }
 }
 
@@ -588,12 +561,9 @@ impl<'g> MtpWeights<'g> {
         // A dense model's block has transformers' names of the dense Qwen4's feed-forward part.
         let names =
             ["gate_proj", "up_proj", "down_proj"].map(|m| layer(&format!("mlp.{m}.weight")));
-        let (ffn, expert_tensors) = match block_feed_forward(gguf, c, &names[0])? {
-            FeedForward::Dense { ff } => {
-                (FeedForwardWeights::Dense(dense_ffn(t, &names, n, ff)?), None)
-            }
-            FeedForward::Experts => {
-                let e = c.experts();
+        let ffn = match block_feed_forward(gguf, c, &names[0])? {
+            FeedForward::Dense { ff } => FeedForwardWeights::Dense(dense_ffn(t, &names, n, ff)?),
+            FeedForward::Experts(e) => {
                 let fused = layer("mlp.experts.gate_up_proj");
                 let [gate, up] = t.fused_experts(&fused, n, e.ff, e.count)?;
                 let moe = Moe {
@@ -619,8 +589,7 @@ impl<'g> MtpWeights<'g> {
                         n,
                     )?,
                 };
-                let tensors = [fused.clone(), fused, layer("mlp.experts.down_proj")];
-                (FeedForwardWeights::Experts(Box::new(moe)), Some(tensors))
+                FeedForwardWeights::Experts(Box::new(moe))
             }
         };
         let whole = |matrix: Matrix<'g>| Projection { columns: 0..matrix.cols(), matrix };
@@ -637,7 +606,6 @@ impl<'g> MtpWeights<'g> {
                 ngram: None,
             },
             output_mixer,
-            expert_tensors,
         };
         table.finish(OF, |name| !in_model || name.starts_with(MTP_PREFIX))?;
         Ok(weights)
@@ -695,8 +663,6 @@ impl<'g> MtpWeights<'g> {
                 up: t.matrix(&name("nextn.hc_head_up.weight"), c.mixer_rank, wide)?,
                 inject: None,
             },
-            expert_tensors: (kind == FeedForward::Experts)
-                .then(|| ["gate", "up", "down"].map(|m| name(&format!("ffn_{m}_exps.weight")))),
         };
         if in_model {
             let block = MtpForm::Named { layer, in_model };
@@ -711,46 +677,6 @@ impl<'g> MtpWeights<'g> {
     }
 }
 
-/// Where one matrix of every routed expert of an MTP block is in the block's
-/// file: the part of the file, the offset of expert 0's matrix, the bytes
-/// from one expert's matrix to the next, and the bytes of a matrix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExpertPlace {
-    /// The part of the file the tensor is in.
-    pub part: u16,
-    /// The file offset of the matrix of expert 0.
-    pub base: u64,
-    /// Bytes from one expert's matrix to the next.
-    pub stride: usize,
-    /// Bytes of one matrix.
-    pub len: usize,
-}
-
-impl MtpWeights<'_> {
-    /// Where gate, up and down of the routed experts are in `gguf`, the file
-    /// the table was built from: what a reader of the file needs to fetch an
-    /// expert. `None` when `gguf` is another file, or the block is a dense
-    /// model's.
-    pub fn expert_places(&self, gguf: &Gguf) -> Option<[ExpertPlace; 3]> {
-        let place = |name: &str, stack: &ExpertStack<'_>| {
-            let info = gguf.tensor(name)?;
-            let (skip, stride) = stack.span();
-            (stack.tensor_bytes().len() as u64 == info.size).then_some(ExpertPlace {
-                part: info.part,
-                base: info.offset + skip as u64,
-                stride,
-                len: stack.expert_bytes(),
-            })
-        };
-        let ([gate, up, down], FeedForwardWeights::Experts(moe)) =
-            (self.expert_tensors.as_ref()?, &self.layer.ffn)
-        else {
-            return None;
-        };
-        Some([place(gate, &moe.gate)?, place(up, &moe.up)?, place(down, &moe.down)?])
-    }
-}
-
 /// A vector whose stored values are `w` of a norm that multiplies by `1 + w`
 /// (the MTP block's file keeps the checkpoint's values).
 fn norm_plus_one(t: &mut Table<'_>, name: &str, len: usize) -> Result<Vec<f32>> {
@@ -761,11 +687,11 @@ fn norm_plus_one(t: &mut Table<'_>, name: &str, len: usize) -> Result<Vec<f32>> 
     Ok(w)
 }
 
-fn ngram_table<'g>(t: &mut Table<'g>, ngram: &Ngram) -> Result<NgramTable<'g>> {
+fn ngram_table<'g>(t: &mut Table<'g>, ngram: &Lookup) -> Result<NgramTable<'g>> {
     let (row_dim, rows, factor) = (ngram.row_dim, ngram.table_rows, ngram.table_factor);
-    let info = t.info(NGRAM_TABLE, &[row_dim as u64, rows])?;
+    let info = t.info(Lookup::TABLE, &[row_dim as u64, rows])?;
     // The configuration read it.
-    t.find(NGRAM_TABLE_SCALE, &[1])?;
+    t.find(Lookup::SCALE, &[1])?;
     let data = t.rows(info, row_dim, rows)?;
     let row_bytes = data.len() / rows as usize;
     Ok(NgramTable { ty: info.ty, rows, row_dim, row_bytes, data, factor })
@@ -804,7 +730,7 @@ fn feed_forward<'g>(
     kind: FeedForward,
 ) -> Result<FeedForwardWeights<'g>> {
     Ok(match kind {
-        FeedForward::Experts => FeedForwardWeights::Experts(Box::new(moe(t, c, layer)?)),
+        FeedForward::Experts(e) => FeedForwardWeights::Experts(Box::new(moe(t, c, layer, e)?)),
         FeedForward::Dense { ff } => {
             let names = ["gate", "up", "down"].map(|m| format!("blk.{layer}.ffn_{m}.weight"));
             FeedForwardWeights::Dense(dense_ffn(t, &names, c.n_embd, ff)?)
@@ -838,9 +764,9 @@ fn block_feed_forward(gguf: &Gguf, c: &Config, gate: &str) -> Result<FeedForward
     Ok(FeedForward::Dense { ff: info.dims.get(1) as usize })
 }
 
-fn moe<'g>(t: &mut Table<'g>, c: &Config, layer: usize) -> Result<Moe<'g>> {
+fn moe<'g>(t: &mut Table<'g>, c: &Config, layer: usize, e: Experts) -> Result<Moe<'g>> {
     let name = |what: &str| format!("blk.{layer}.{what}");
-    let (n, e) = (c.n_embd, c.experts());
+    let n = c.n_embd;
     Ok(Moe {
         router: t.matrix(&name("ffn_gate_inp.weight"), n, e.count)?,
         gate: t.experts(&name("ffn_gate_exps.weight"), n, e.ff, e.count)?,
@@ -916,114 +842,110 @@ fn ngram_weights<'g>(t: &mut Table<'g>, c: &Config, layer: usize) -> Result<Ngra
     })
 }
 
-// What the dense pipeline reads of a dense `qwen4exp` model is its tensors by role
-// (`crate::dense::tensors`, Q7 of `docs/dev/architecture/pipelines.md`): the names of the file
-// stay here.
+// What the pipelines read of a `qwen4exp` model is its tensors by role (`crate::pipeline::tensors`):
+// the names of the file stay here.
 
-impl<'g> Weights<'g> {
-    /// The tensors by role of a dense model, which the dense pipeline reads: every layer's
-    /// stream mixers, its recurrent or attention part with the indexer, and its dense
-    /// feed-forward part, and the mixer in front of the head. A layer with experts, or the
-    /// n-gram block, is refused by name ([`Error::NotDense`]). The MTP block is not among them:
-    /// the table's row ([`crate::architectures`]) adds it (`DraftBlock::Streams`), and the dense pipeline runs it as
-    /// a part of one layer of the model's kind (`dense/part/block.rs`, pipelines.md, Q7).
-    pub fn dense_tensors(self) -> Result<crate::dense::Tensors<'g>> {
-        use crate::dense::Tensors;
-        if self.ngram_table.is_some() || self.layers.iter().any(|l| l.ngram.is_some()) {
-            return Err(Error::NotDense { what: "the n-gram block (ple.*)" });
-        }
-        let layers = self.layers.into_iter().map(dense_layer).collect::<Result<Vec<_>>>()?;
-        Ok(Tensors {
-            embedding: self.token_embd,
+impl<'g> From<Weights<'g>> for Tensors<'g> {
+    /// The tensors by role. The MTP block is not among them: the table's row
+    /// ([`crate::architectures`]) reads it from the file that holds it.
+    fn from(w: Weights<'g>) -> Self {
+        Self {
+            embedding: w.token_embd,
             output_norm: Vec::new(),
-            output: Some(self.output),
-            layers,
+            output: Some(w.output),
+            layers: w.layers.into_iter().map(LayerTensors::from).collect(),
             mtp: None,
-            head_mixer: Some(self.output_mixer.into()),
+            head_mixer: Some(w.output_mixer.into()),
             inbound: None,
-        })
+        }
     }
 }
 
-/// A layer of a dense model as the dense pipeline reads it: its feed-forward part dense, its
-/// attention with its indexer, both halves behind their stream mixers.
-fn dense_layer(l: Layer<'_>) -> Result<crate::dense::LayerTensors<'_>> {
-    use crate::dense::{
-        AttentionTensors, FfnTensors, GateTensors, IndexerTensors, LayerStreams, LayerTensors,
-        MixerTensors, RecurrentTensors,
-    };
-    let ffn = match l.ffn {
-        FeedForwardWeights::Dense(d) => FfnTensors { gate: d.gate, up: d.up, down: d.down },
-        FeedForwardWeights::Experts(_) => {
-            return Err(Error::NotDense { what: "experts" });
-        }
-    };
-    let mixer = match l.mixer {
-        Mixer::Recurrent(r) => {
-            let RecurrentWeights { qkv, gate, conv, dt_bias, a, beta, alpha, norm, out } = r;
-            MixerTensors::Recurrent(RecurrentTensors {
-                qkv,
-                gate,
-                conv,
-                dt_bias,
-                a,
-                beta,
-                alpha,
-                norm,
-                out,
-            })
-        }
-        Mixer::Attention(a) => MixerTensors::Attention(AttentionTensors {
-            q: a.q,
-            gate: GateTensors::InQuery,
-            k: a.k,
-            v: a.v,
-            out: a.out,
-            q_norm: Some(a.q_norm),
-            k_norm: Some(a.k_norm),
-            indexer: Some(IndexerTensors {
-                q: a.indexer_q,
-                k: a.indexer_k,
-                q_norm: a.indexer_q_norm,
-                k_norm: a.indexer_k_norm,
+impl<'g> From<Layer<'g>> for LayerTensors<'g> {
+    fn from(l: Layer<'g>) -> Self {
+        let mixer = match l.mixer {
+            Mixer::Recurrent(r) => {
+                let RecurrentWeights { qkv, gate, conv, dt_bias, a, beta, alpha, norm, out } = r;
+                MixerTensors::Recurrent(RecurrentTensors {
+                    qkv,
+                    gate,
+                    conv,
+                    dt_bias,
+                    a,
+                    beta,
+                    alpha,
+                    norm,
+                    out,
+                })
+            }
+            Mixer::Attention(a) => MixerTensors::Attention(AttentionTensors {
+                q: a.q,
+                gate: GateTensors::InQuery,
+                k: a.k,
+                v: a.v,
+                out: a.out,
+                q_norm: Some(a.q_norm),
+                k_norm: Some(a.k_norm),
+                indexer: Some(IndexerTensors {
+                    q: a.indexer_q,
+                    k: a.indexer_k,
+                    q_norm: a.indexer_q_norm,
+                    k_norm: a.indexer_k_norm,
+                }),
             }),
-        }),
-    };
-    Ok(LayerTensors {
-        mixer_norm: Vec::new(),
-        ffn_norm: Vec::new(),
-        post_mixer_norm: None,
-        post_ffn_norm: None,
-        mixer,
-        ffn,
-        streams: Some(LayerStreams { mixer: l.attn_mixer.into(), ffn: l.ffn_mixer.into() }),
-    })
-}
-
-impl<'g> MtpWeights<'g> {
-    /// The block of a dense model as the dense pipeline opens it: a part of one layer of the
-    /// model's kind behind its input (`dense/part/block.rs`). A block with experts is the
-    /// mixture pipeline's.
-    pub fn dense_block(self) -> Result<crate::dense::StreamsBlockTensors<'g>> {
-        use crate::dense::{Columns, InboundTensors, StreamsBlockTensors};
-        if self.expert_tensors.is_some() {
-            return Err(Error::NotDense { what: "experts in its MTP block" });
+        };
+        let ffn = match l.ffn {
+            FeedForwardWeights::Dense(DenseFfn { gate, up, down }) => {
+                FeedForwardTensors::Dense(FfnTensors { gate, up, down })
+            }
+            FeedForwardWeights::Experts(moe) => {
+                let shared =
+                    FfnTensors { gate: moe.shared_gate, up: moe.shared_up, down: moe.shared_down };
+                FeedForwardTensors::Experts(Box::new(ExpertTensors {
+                    router: moe.router,
+                    gate: moe.gate,
+                    up: moe.up,
+                    down: moe.down,
+                    shared: SharedTensors { scale: moe.shared_gate_inp, ffn: shared },
+                }))
+            }
+        };
+        let lookup = l.ngram.map(|w| {
+            let NgramWeights { key, value, norm_key, norm_query, norm_conv, conv } = w;
+            LookupTensors { key, value, norm_key, norm_query, norm_conv, conv }
+        });
+        Self {
+            mixer_norm: Vec::new(),
+            ffn_norm: Vec::new(),
+            post_mixer_norm: None,
+            post_ffn_norm: None,
+            mixer,
+            ffn,
+            streams: Some(LayerStreams { mixer: l.attn_mixer.into(), ffn: l.ffn_mixer.into() }),
+            lookup,
         }
-        let columns = |p: Projection<'g>| Columns { matrix: p.matrix, columns: p.columns };
-        Ok(StreamsBlockTensors {
-            inbound: InboundTensors {
-                norm_embedding: self.norm_embedding,
-                norm_hidden: self.norm_hidden,
-                fc_embedding: columns(self.fc_embedding),
-                fc_hidden: columns(self.fc_hidden),
-            },
-            layer: dense_layer(self.layer)?,
-            output_mixer: self.output_mixer.into(),
-        })
     }
 }
 
-impl<'g> From<StreamMixer<'g>> for crate::dense::StreamMixerTensors<'g> {
+impl<'g> From<MtpWeights<'g>> for StreamsBlockTensors<'g> {
+    /// The MTP block as a part of one layer of the model's kind behind its input
+    /// (`dense/part/block.rs`, `mixture/part/mtp.rs`).
+    fn from(w: MtpWeights<'g>) -> Self {
+        let columns = |p: Projection<'g>| Columns { matrix: p.matrix, columns: p.columns };
+        Self {
+            inbound: InboundTensors {
+                norm_embedding: w.norm_embedding,
+                norm_hidden: w.norm_hidden,
+                fc_embedding: columns(w.fc_embedding),
+                fc_hidden: columns(w.fc_hidden),
+            },
+            layer: w.layer.into(),
+            output_mixer: w.output_mixer.into(),
+        }
+    }
+}
+
+impl<'g> From<StreamMixer<'g>> for StreamMixerTensors<'g> {
     fn from(m: StreamMixer<'g>) -> Self {
         Self { norm: m.norm, down: m.down, up: m.up, inject: m.inject }
     }

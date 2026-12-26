@@ -68,9 +68,8 @@ use crate::blocks::rows::HostTable;
 use crate::blocks::slots::{Extent, PageArray, PageGroup};
 use crate::mixture::backend::prelude::*;
 use crate::mixture::load::Mat;
-use crate::qwen4exp::Config;
-use crate::qwen4exp::reference::mtp_config;
-use crate::qwen4exp::weights::MtpWeights;
+use crate::pipeline::shape::FeedForward;
+use crate::pipeline::{Shape, StreamsBlockTensors};
 use ares_gpu::Cuda;
 
 /// The launches in which the block follows a step of the parts' own rows (a piece of a
@@ -110,6 +109,12 @@ pub(super) fn block_options(part: &Options) -> Options {
         pass_rows: 0,
         ..part.clone()
     }
+}
+
+/// The block `w` of the model `c` as a model of one layer ([`Shape::draft_block`]), with the
+/// experts its own matrices hold, as the store takes them; a token uses as many as in the model.
+pub(super) fn block_shape(c: &Shape, w: &StreamsBlockTensors<'_>) -> Shape {
+    c.draft_block(FeedForward::Experts(w.layer.ffn.experts().numbers(c.experts().used)))
 }
 
 /// What the block took, for reports.
@@ -292,8 +297,9 @@ impl<B: MixtureGpu> MtpBlock<B> {
     /// [`MAX_BATCH`] rows. `table` is the embedding table on the host.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
-        c: &Config,
-        w: &MtpWeights<'_>,
+        name: &str,
+        c: &Shape,
+        w: &StreamsBlockTensors<'_>,
         opts: &Options,
         index: usize,
         output: (Mat, DevicePtr),
@@ -304,7 +310,7 @@ impl<B: MixtureGpu> MtpBlock<B> {
         device: &B::Device,
         ledger: &mut Ledger,
     ) -> Result<Self, ModelError> {
-        let block = mtp_config(c);
+        let block = block_shape(c, w);
         // The model's steps, which the block follows, have up to this many
         // rows; its links have up to `MAX_BATCH`, its steps that only write
         // keys up to `keys_rows`.
@@ -321,10 +327,10 @@ impl<B: MixtureGpu> MtpBlock<B> {
             )));
         }
         let head = (Mat { n_out: view.rows, ..mat }, at);
-        let part = Part::open_mtp(&block, w, &opts, index, head, device, ledger)?;
+        let part = Part::open_mtp(name, &block, w, &opts, index, head, device, ledger)?;
         let weights = part.weight_bytes();
         let pool_bytes = part.pool_bytes();
-        ledger.reserve("qwen4exp MTP block K, V and keys", pool_bytes)?;
+        ledger.reserve(format!("{name} MTP block K, V and keys"), pool_bytes)?;
         let pools = B::DeviceBuffer::new(device, pool_bytes.max(64))?;
         // The rows of the embedding table of the tokens a link can pick, in
         // page-locked RAM (the model counts them in what it needs of `--ram`):
@@ -352,7 +358,7 @@ impl<B: MixtureGpu> MtpBlock<B> {
             device,
             ledger,
             DriverSetup {
-                label: "qwen4exp MTP block".into(),
+                label: format!("{name} MTP block"),
                 width: wide as u32,
                 max_slots: opts.max_slots,
                 max_rows: model_rows,
@@ -604,5 +610,62 @@ impl<B: MixtureGpu> MtpBlock<B> {
         }
         watch.times = self.driver.times();
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ares_gguf::Gguf;
+
+    use super::*;
+    use crate::mixture::describe;
+    use crate::mixture::load::expert_shape;
+    use crate::mixture::part::{Frame, PartShape};
+    use crate::qwen4exp::synthetic::Synthetic;
+
+    /// The part of a block has room for the experts of the block's own matrices, the numbers its
+    /// layer of the store has, also where they are not the model's. No reader lets such a block
+    /// through yet, so it is read as the block of a model with experts like its own.
+    #[test]
+    fn a_blocks_part_takes_the_experts_of_the_blocks_own_matrices() {
+        let open = |name: &str, bytes: Vec<u8>| {
+            let name = format!("ares-block-experts-{}-{name}.gguf", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let gguf = Gguf::open(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            gguf
+        };
+        let small = Synthetic::small(1);
+        let mut other = small.clone();
+        (other.shape.n_expert, other.shape.expert_ff) = (24, 2 * small.shape.expert_ff);
+        let (model, others) = (open("model", small.bytes()), open("others", other.bytes()));
+        let file = open("block", other.draft_bytes(None));
+        let (architecture, c) = describe(&model).unwrap();
+        let crate::pipeline::DraftBlock::Streams(w) =
+            architecture.block_of(&file, &others).unwrap()
+        else {
+            panic!("the block of a mixture is a layer of the model's kind");
+        };
+        let block = block_shape(&c, &w);
+        let (own, models) = (block.experts(), c.experts());
+        assert_eq!((own.count, own.ff), (24, 2 * models.ff));
+        assert_eq!((own.used, own.shared_ff), (models.used, models.shared_ff));
+        let stored = expert_shape(w.layer.ffn.experts(), models.used);
+        assert_eq!((stored.n_experts as usize, stored.n_ff as usize), (own.count, own.ff));
+        // The step's buffers follow: the scores of the router, the inner rows of an expert.
+        let opts = block_options(&Options { max_slots: 2, cells: 4096, ..Options::default() });
+        let scratch = |c: &Shape| {
+            Frame::new(c, &opts, &PartShape::whole(c, 0..1, true), 1).unwrap().step_bytes(&opts)
+        };
+        assert!(scratch(&block) > scratch(&c.draft_block(FeedForward::Experts(models))));
+
+        // The model's own block has the model's numbers.
+        let file = open("own", small.draft_bytes(None));
+        let crate::pipeline::DraftBlock::Streams(w) = architecture.block_of(&file, &model).unwrap()
+        else {
+            panic!("the block of a mixture is a layer of the model's kind");
+        };
+        assert_eq!(block_shape(&c, &w), c.draft_block(c.ff[0]));
     }
 }

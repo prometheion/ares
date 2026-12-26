@@ -1100,6 +1100,77 @@ mod hybrid {
         rig.store.end_step().unwrap();
     }
 
+    /// A promotion that lands while a step runs shows at a layer the step was enqueued ahead at
+    /// only once the step has passed it, and at once at every other: a wide step that brings its
+    /// misses into slots waits for that entry (it stood still where the store looked for complete
+    /// layers and had no transit).
+    #[test]
+    fn a_promotion_waits_for_the_step_only_at_a_layer_run_ahead_at() {
+        let (dir, map, reader, layers) = model();
+        let mut config =
+            StoreConfig::new(1, 2, vec![4 * layers[0].slot_bytes * LAYERS as u64], u64::MAX / 4);
+        config.vram_reserve = 0;
+        config.rebalance_every = 0;
+        let probe = StorePlan::new(config.clone(), &map, &reader, &layers, None).unwrap();
+        config.ram_bytes = u64::from(EXPERTS) * probe.ram_slot_bytes(0) * LAYERS as u64;
+        let plan = StorePlan::new(config, &map, &reader, &layers, None).unwrap();
+        let device = HostSlots::new(&plan.device_pools(0), LAYERS, EXPERTS).reading_in_ram();
+        let region = HostRegion::unpinned(plan.ram_bytes(), plan.block().max(4096));
+        let mut store = ExpertStore::new(plan, map, reader, vec![device], region).unwrap();
+        let pool = CpuPool::new(&Placement::unpinned(2), Duration::from_millis(1)).unwrap();
+        store.enable_cpu(pool, vec![SHAPE; LAYERS], vec![None; LAYERS], Serve::Measured).unwrap();
+        store.read_in_ram(0, true).unwrap();
+        store.watch_complete_layers(true);
+        let mut rig = Rig { store, act: Vec::new(), _dir: dir };
+        fast_link(&mut rig);
+        let all: Vec<(usize, Vec<u32>)> =
+            (0..LAYERS).map(|layer| (layer, (0..EXPERTS).collect())).collect();
+        let mut fill = rig.store.plan_listed_fill(&all, FillOrder::File);
+        while !fill.is_done() {
+            rig.store.advance_fill(&mut fill, FillPace::START).unwrap();
+            rig.until("filled", |store| store.is_quiet() && store.device(0).waiting() == 0);
+        }
+        // Steps that pick `expert` until the end of one promotes it; its bytes have not landed.
+        let promote = |rig: &mut Rig, expert: u32| {
+            for token in 0..40 {
+                rig.store.begin_step().unwrap();
+                rig.store.routed_rows(1, token, 1, &[group(expert, 1.0)], &[]).unwrap();
+                rig.until("the step", |store| store.waiting() == 0);
+                let before = rig.store.stats().promotions;
+                rig.store.end_step().unwrap();
+                if rig.store.stats().promotions > before && !rig.store.in_vram(1, expert) {
+                    return;
+                }
+                rig.until("settled", |s| s.is_settled() && s.device(0).waiting() == 0);
+            }
+            panic!("expert {expert} was not promoted");
+        };
+        let run = |rig: &mut Rig| {
+            for _ in 0..100 {
+                rig.store.poll().unwrap();
+                rig.store.device_mut(0).run(usize::MAX);
+            }
+        };
+        // A step ahead of the host: the entry follows once the layer has passed.
+        promote(&mut rig, 9);
+        rig.store.begin_step().unwrap();
+        assert!(rig.store.run_ahead(1), "read in RAM while its upload runs");
+        run(&mut rig);
+        rig.store.routed_rows(1, 50, 1, &[group(9, 1.0)], &[]).unwrap();
+        run(&mut rig);
+        assert!(!rig.store.in_vram(1, 9) && rig.store.device(0).entry(1, 9) < 0);
+        rig.store.end_step().unwrap();
+        rig.until("settled", |s| s.is_settled() && s.device(0).waiting() == 0);
+        assert!(rig.store.in_vram(1, 9));
+        // A wide step waits for the slot, so the entry comes in the step.
+        promote(&mut rig, 10);
+        rig.store.begin_step().unwrap();
+        assert!(rig.store.is_complete(1));
+        rig.store.routed(1, &[10]).unwrap();
+        rig.until("the wide step's expert", |store| store.in_vram(1, 10));
+        rig.store.end_step().unwrap();
+    }
+
     #[test]
     fn a_promotion_shows_only_when_no_step_is_at_its_layer() {
         let mut rig = rig(4, 4, Serve::Cpu);

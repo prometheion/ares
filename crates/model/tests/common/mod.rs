@@ -40,8 +40,14 @@ pub fn opened(path: impl AsRef<Path>) -> (Gguf, Tokenizer) {
 
 /// The tensors by role of the model in `gguf`, as the dense pipeline reads them, by its row in
 /// the table of architectures.
-pub fn tensors(gguf: &Gguf) -> ares_model::dense::Tensors<'_> {
+pub fn tensors(gguf: &Gguf) -> ares_model::pipeline::Tensors<'_> {
     (ares_model::architectures::of(gguf).unwrap().tensors)(gguf).unwrap()
+}
+
+/// The description of the mixture in `gguf`, as the mixture pipeline reads it: its shape and its
+/// tensors by role.
+pub fn described(gguf: &Gguf) -> (ares_model::pipeline::Shape, ares_model::pipeline::Tensors<'_>) {
+    (ares_model::mixture::describe(gguf).unwrap().1, tensors(gguf))
 }
 
 /// A freshly written synthetic served `qwen35` file with `q4_K` matrices, the

@@ -1,4 +1,4 @@
-//! The DFlash drafter in a part of `qwen4exp`: what Flash-Next gives the
+//! The DFlash drafter in a part of a mixture: what Flash-Next gives the
 //! shared drafter (`crate::dflash`).
 //!
 //! - **Its taps** are the mean of the four hyper-connection streams before

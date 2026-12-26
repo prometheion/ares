@@ -4,7 +4,8 @@
 //! compared with the output. Sums are in `f64` in the order the comments name;
 //! every result is rounded to `f32` once.
 
-use crate::qwen4exp::config::{Indexer, Ngram, Rope, SelectionRule};
+use crate::pipeline::shape::Indexer;
+use crate::qwen4exp::config::{Rope, SelectionRule};
 use crate::qwen4exp::reference::ops::{dot, rms_norm, rms_scale, sigmoid, silu, softplus, widen};
 
 // ---------------------------------------------------------------------------
@@ -63,34 +64,6 @@ pub fn mixer_write(r: &mut [f32], block_out: &[f32], inj: &[f32]) {
 // ---------------------------------------------------------------------------
 // 3.4 The hashed n-gram embedding
 // ---------------------------------------------------------------------------
-
-/// The table rows of the token at a cell: `token` is the cell's own token and
-/// `before` the tokens of the cells before it in the sequence, oldest first
-/// (only the last `ngram_size - 1` are read; fewer means the sequence starts
-/// there). Head `h` of n-gram order `o` (`o = 2 ..= ngram_size`) is at index
-/// `(o - 2) * heads_per_ngram + h`.
-///
-/// The window slot of the token itself never cuts; a predecessor that is
-/// missing or is the cut token replaces itself and everything older by the
-/// cut token. Products and the exclusive or are unsigned 64-bit, wrapping.
-pub fn ngram_rows(ngram: &Ngram, token: u32, before: &[u32]) -> Vec<u64> {
-    let heads = ngram.n_heads().min(ngram.head_vocab.len()).min(ngram.head_offset.len());
-    let mut rows = Vec::with_capacity(heads);
-    let mut mixed = u64::from(token).wrapping_mul(ngram.multipliers[0]);
-    let mut cut = false;
-    for slot in 1..ngram.ngram_size {
-        let found = before.len().checked_sub(slot).map(|i| before[i]);
-        cut = cut || found.is_none_or(|t| t == ngram.eos_token);
-        let ctx = if cut { ngram.eos_token } else { found.unwrap_or(ngram.eos_token) };
-        mixed ^= u64::from(ctx).wrapping_mul(ngram.multipliers[slot]);
-        let first = (slot - 1) * ngram.heads_per_ngram;
-        let past = (slot * ngram.heads_per_ngram).min(heads);
-        for h in first.min(past)..past {
-            rows.push(mixed % ngram.head_vocab[h] + ngram.head_offset[h]);
-        }
-    }
-    rows
-}
 
 /// The gate of the n-gram block for one row: for every stream `c`
 ///
@@ -353,8 +326,9 @@ pub fn moe_combine(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::shape::Lookup;
 
-    fn real_ngram() -> Ngram {
+    fn real_ngram() -> Lookup {
         let head_vocab: Vec<u64> = vec![
             20000003, 20000023, 20000033, 20000047, 20000059, 20000063, 20000069, 20000077,
             20000081, 20000093, 20000107, 20000147, 20000153, 20000159, 20000161, 20000171,
@@ -365,7 +339,7 @@ mod tests {
             head_offset.push(at);
             at += size;
         }
-        Ngram {
+        Lookup {
             layer: 1,
             ngram_size: 3,
             heads_per_ngram: 8,
@@ -388,7 +362,7 @@ mod tests {
     fn the_hash_gives_stratas_oracle_rows() {
         let ngram = real_ngram();
         assert_eq!(
-            ngram_rows(&ngram, 11, &[]),
+            ngram.rows_of(11, &[]),
             [
                 13555483, 24877159, 54278900, 63631058, 98394898, 117447587, 136774765, 157274238,
                 173487882, 192109366, 213364329, 236577563, 258758149, 262164274, 283572184,
@@ -396,7 +370,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            ngram_rows(&ngram, 44, &[33, 22]),
+            ngram.rows_of(44, &[33, 22]),
             [
                 12721672, 27113445, 44309803, 60385209, 97021817, 115900810, 134219364, 151977589,
                 161183764, 181257609, 201344488, 221596875, 241635416, 261674107, 281687144,
@@ -410,17 +384,17 @@ mod tests {
         let ngram = real_ngram();
         let eos = ngram.eos_token;
         // No predecessors hash as two cut tokens.
-        assert_eq!(ngram_rows(&ngram, 11, &[]), ngram_rows(&ngram, 11, &[eos, eos]));
+        assert_eq!(ngram.rows_of(11, &[]), ngram.rows_of(11, &[eos, eos]));
         // A cut token one back also hides the token two back.
-        assert_eq!(ngram_rows(&ngram, 11, &[77, eos]), ngram_rows(&ngram, 11, &[eos, eos]));
+        assert_eq!(ngram.rows_of(11, &[77, eos]), ngram.rows_of(11, &[eos, eos]));
         // A cut token two back leaves the token one back alone.
-        let two_back = ngram_rows(&ngram, 11, &[eos, 5]);
-        assert_eq!(two_back, ngram_rows(&ngram, 11, &[5]));
-        assert_ne!(two_back[..8], ngram_rows(&ngram, 11, &[])[..8]);
+        let two_back = ngram.rows_of(11, &[eos, 5]);
+        assert_eq!(two_back, ngram.rows_of(11, &[5]));
+        assert_ne!(two_back[..8], ngram.rows_of(11, &[])[..8]);
         // The token itself never cuts.
-        assert_ne!(ngram_rows(&ngram, eos, &[3, 4]), ngram_rows(&ngram, eos, &[eos, eos]));
+        assert_ne!(ngram.rows_of(eos, &[3, 4]), ngram.rows_of(eos, &[eos, eos]));
         // Only the newest two predecessors are read.
-        assert_eq!(ngram_rows(&ngram, 44, &[9, 9, 33, 22]), ngram_rows(&ngram, 44, &[33, 22]));
+        assert_eq!(ngram.rows_of(44, &[9, 9, 33, 22]), ngram.rows_of(44, &[33, 22]));
     }
 
     fn indexer() -> Indexer {

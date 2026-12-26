@@ -13,7 +13,7 @@
 use ares_gpu::{Cuda, DevicePtr, ExpertRowKernels, Gpu, Route, Vulkan};
 use ares_runtime::{DeviceContext, DeviceModel, ModelError};
 
-use super::Qwen4Exp;
+use super::Mixture;
 use ares_runtime::expert_store::SlotMemory;
 
 use crate::blocks::invalid;
@@ -119,14 +119,14 @@ pub trait MixtureGpu: SlotMemory {
     /// [`Model::open`](ares_runtime::Model::open) of `model` on a CUDA device.
     #[doc(hidden)]
     fn open_cuda(
-        model: &Qwen4Exp<Self>,
+        model: &Mixture<Self>,
         cx: DeviceContext<'_, Cuda>,
     ) -> Result<Box<dyn DeviceModel<Cuda>>, ModelError>;
 
     /// [`Model::open_vulkan`](ares_runtime::Model::open_vulkan) of `model` on a Vulkan device.
     #[doc(hidden)]
     fn open_vulkan(
-        model: &Qwen4Exp<Self>,
+        model: &Mixture<Self>,
         cx: DeviceContext<'_, Vulkan>,
     ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError>;
 
@@ -141,14 +141,14 @@ impl MixtureGpu for Cuda {
     const EXCHANGE: bool = true;
 
     fn open_cuda(
-        model: &Qwen4Exp<Self>,
+        model: &Mixture<Self>,
         cx: DeviceContext<'_, Cuda>,
     ) -> Result<Box<dyn DeviceModel<Cuda>>, ModelError> {
         model.open_here(cx)
     }
 
     fn open_vulkan(
-        _model: &Qwen4Exp<Self>,
+        _model: &Mixture<Self>,
         _cx: DeviceContext<'_, Vulkan>,
     ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
         Err(invalid("the model was opened for CUDA devices, not Vulkan ones"))
@@ -239,14 +239,14 @@ impl MixtureGpu for Vulkan {
     const EXCHANGE: bool = false;
 
     fn open_cuda(
-        _model: &Qwen4Exp<Self>,
+        _model: &Mixture<Self>,
         _cx: DeviceContext<'_, Cuda>,
     ) -> Result<Box<dyn DeviceModel<Cuda>>, ModelError> {
         Err(invalid("the model was opened for Vulkan devices, not CUDA ones"))
     }
 
     fn open_vulkan(
-        model: &Qwen4Exp<Self>,
+        model: &Mixture<Self>,
         cx: DeviceContext<'_, Vulkan>,
     ) -> Result<Box<dyn DeviceModel<Vulkan>>, ModelError> {
         model.open_here(cx)

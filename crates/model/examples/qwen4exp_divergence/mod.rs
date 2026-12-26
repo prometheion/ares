@@ -25,7 +25,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use ares_cuda::{IndexerShape, KeyFormat, SelectionRule};
-use ares_model::qwen4exp::device::{IndexerOut, LayerOut, Probe};
+use ares_model::mixture::{IndexerOut, LayerOut, Probe};
 use ares_quant::{f16_to_f32, f32_to_f16};
 
 /// Blocks per run of the coarse index: a run keeps the per-value minimum and maximum of its

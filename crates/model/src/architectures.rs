@@ -8,7 +8,7 @@
 
 use ares_gguf::{Gguf, GgufBuilder};
 
-use crate::dense::{DraftBlock, Shape, Tensors};
+use crate::pipeline::{DraftBlock, Shape, Tensors};
 use crate::qwen4exp::MtpWeights;
 use crate::{muse_glimmer, qwen4exp, qwen35};
 
@@ -34,8 +34,9 @@ pub struct Architecture {
     /// The shape of a model of it. The keys are read strictly: one that is unknown or missing is
     /// refused by its name.
     pub shape: fn(&Gguf) -> Result<Shape, Error>,
-    /// The tensors by role, checked against the shape: of a dense model, for the dense pipeline
-    /// (the mixture reads its weights itself).
+    /// The tensors by role, checked against the shape. The MTP block is among those of a dense
+    /// model whose file carries it; a mixture's is read when it is to draft
+    /// ([`Architecture::block_of`]), and a file whose block is not the model's serves without it.
     pub tensors: for<'g> fn(&'g Gguf) -> Result<Tensors<'g>, Error>,
 }
 
@@ -106,17 +107,17 @@ pub static ARCHITECTURES: &[Architecture] = &[
             form: qwen4exp::weights::block_form,
             tensors: |file, model| {
                 let config = qwen4exp::Config::from_gguf(model).map_err(Error::of)?;
-                dense_qwen4_block(file, &config)
+                streams_block(file, &config)
             },
         }),
         shape: |gguf| Ok(qwen4exp::Config::from_gguf(gguf).map_err(Error::of)?.shape()),
         tensors: |gguf| {
             let config = qwen4exp::Config::from_gguf(gguf).map_err(Error::of)?;
             let weights = qwen4exp::Weights::load(gguf, &config).map_err(Error::of)?;
-            let mut tensors = weights.dense_tensors().map_err(Error::of)?;
-            // A file that carries its block as the layer after its own drafts with it.
-            if config.n_nextn == 1 {
-                tensors.mtp = Some(dense_qwen4_block(gguf, &config)?);
+            let mut tensors = Tensors::from(weights);
+            // A dense file that carries its block as the layer after its own drafts with it.
+            if config.n_nextn == 1 && config.is_dense() {
+                tensors.mtp = Some(streams_block(gguf, &config)?);
             }
             Ok(tensors)
         },
@@ -133,13 +134,10 @@ pub static ARCHITECTURES: &[Architecture] = &[
     },
 ];
 
-/// The MTP block that `file` holds, for a dense Qwen4 of configuration `config`.
-fn dense_qwen4_block<'g>(
-    file: &'g Gguf,
-    config: &qwen4exp::Config,
-) -> Result<DraftBlock<'g>, Error> {
+/// The MTP block that `file` holds, for a Qwen4 of configuration `config`.
+fn streams_block<'g>(file: &'g Gguf, config: &qwen4exp::Config) -> Result<DraftBlock<'g>, Error> {
     let block = MtpWeights::load(file, config).map_err(Error::of)?;
-    Ok(DraftBlock::Streams(Box::new(block.dense_block().map_err(Error::of)?)))
+    Ok(DraftBlock::Streams(Box::new(block.into())))
 }
 
 /// The architecture of `name`, where a pipeline runs it.
@@ -167,6 +165,25 @@ pub fn of_block(gguf: &Gguf) -> Option<(&'static Architecture, &'static Block)> 
         let block = architecture.block.as_ref()?;
         (architecture.name == name || block.name == name).then_some((architecture, block))
     })
+}
+
+/// Whether the model file `gguf` carries its MTP block among its tensors.
+pub fn carries_block(gguf: &Gguf) -> bool {
+    let Some((_, block)) = of_block(gguf).filter(|(_, block)| !(block.is_file)(gguf)) else {
+        return false;
+    };
+    let form = (block.form)(gguf);
+    form.is_some_and(|form| gguf.tensors().iter().any(|tensor| (form.holds)(&tensor.name)))
+}
+
+/// The bytes of the MTP block that `gguf` holds, a file of the block or a model file that carries
+/// it, but its routed experts': what lies on the device for good, while the experts are in the
+/// tiers of the expert store. The experts are those llama.cpp's names say (`*_exps`).
+pub fn block_bytes_but_experts(gguf: &Gguf) -> u64 {
+    let form = of_block(gguf).and_then(|(_, block)| (block.form)(gguf));
+    let held = |name: &str| form.as_ref().is_none_or(|form| (form.holds)(name));
+    let tensors = gguf.tensors().iter().filter(|tensor| held(&tensor.name));
+    tensors.filter(|tensor| !tensor.name.contains("_exps")).map(|tensor| tensor.size).sum()
 }
 
 impl Architecture {
@@ -203,6 +220,50 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), count, "a name stands once in the table");
         assert!(named("qwen35-mtp").is_none() && named("dflash").is_none());
+    }
+
+    /// The code the pipelines share names no architecture: what a model is, they read from its
+    /// description. Comments may, and the tests, which need a model.
+    #[test]
+    fn no_shared_code_names_an_architecture() {
+        let mut names: Vec<String> = ARCHITECTURES
+            .iter()
+            .flat_map(|a| [Some(a.name), a.block.as_ref().map(|block| block.name)])
+            .flatten()
+            .flat_map(|name| [name.to_owned(), name.replace('-', "_")])
+            .collect();
+        names.push("nemochonk".to_owned());
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut folders =
+            ["blocks", "dense", "mixture", "pipeline"].map(|f| source.join(f)).to_vec();
+        let (mut files, mut found) = (0, Vec::new());
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                files += 1;
+                let text = std::fs::read_to_string(&path).unwrap();
+                // A file of tests alone, and the modules of tests in the others: from their
+                // attribute to the brace that closes them.
+                let of_tests = ["tests.rs", "pinned.rs"].map(|name| path.ends_with(name));
+                let mut in_tests = of_tests.contains(&true);
+                let mut lines = text.lines().enumerate().peekable();
+                while let Some((at, line)) = lines.next() {
+                    let next = lines.peek().map_or("", |(_, next)| next);
+                    in_tests |= line == "#[cfg(test)]" && next.ends_with('{');
+                    let code = line.split("//").next().unwrap_or_default();
+                    if !in_tests && names.iter().any(|name| code.contains(name.as_str())) {
+                        found.push(format!("{}:{}: {line}", path.display(), at + 1));
+                    }
+                    in_tests &= line != "}" || of_tests.contains(&true);
+                }
+            }
+        }
+        assert!(files > 50, "{files} files under {}", source.display());
+        assert!(found.is_empty(), "shared code names an architecture:\n{}", found.join("\n"));
     }
 
     #[test]

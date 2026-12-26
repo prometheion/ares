@@ -9,8 +9,10 @@
 //! It computes a sequence from its first token on, in `f64` between the stored values, for
 //! clarity and not for speed.
 
-use super::tensors::{AttentionTensors, GateTensors, LayerTensors, MixerTensors, Tensors};
-use super::{LayerKind, Shape};
+use crate::pipeline::tensors::{
+    AttentionTensors, GateTensors, LayerTensors, MixerTensors, Tensors,
+};
+use crate::pipeline::{LayerKind, Shape};
 use crate::reference::{attend, matmul, rms_scale, sigmoid, silu};
 
 /// What the reference computes of a sequence.
@@ -86,11 +88,12 @@ fn add(x: &mut [f32], half: &[f32], post: Option<&[f32]>, c: &Shape) {
 }
 
 fn ffn_half(layer: &LayerTensors<'_>, x: &[f32], n: usize, threads: usize) -> Vec<f32> {
-    let gate = matmul(threads, &layer.ffn.gate, x, n);
-    let up = matmul(threads, &layer.ffn.up, x, n);
+    let ffn = layer.ffn.dense();
+    let gate = matmul(threads, &ffn.gate, x, n);
+    let up = matmul(threads, &ffn.up, x, n);
     let product = |(g, u): (&f32, &f32)| (silu(f64::from(*g)) * f64::from(*u)) as f32;
     let act: Vec<f32> = gate.iter().zip(&up).map(product).collect();
-    matmul(threads, &layer.ffn.down, &act, n)
+    matmul(threads, &ffn.down, &act, n)
 }
 
 fn attention_half(
