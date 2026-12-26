@@ -454,8 +454,8 @@ drafts, `--parallel 4`, K and V in q8, a named `--context` that leaves the room 
 | 27K | 1157, 1159 | 1136, 1136 | -2 %, mended below |
 | four prompts of 8K at once, all done | 28.3, 28.2 s | 27.6, 27.6 s | -2 % |
 
-Both cards by layers, on 2026-12-26 (shared, load 2 to 8, A B B A, `--context` 32768 with the 27B, 40960 with
-Glimmer):
+Both cards by layers, on 2026-12-26 (shared, load 2 to 9, A B B A, on Vulkan with Glimmer A B B; `--context`
+32768 with the 27B and 40960 with Glimmer):
 
 | By layers | Before | After | |
 | --- | --- | --- | ---: |
@@ -465,7 +465,7 @@ Glimmer):
 | 27K | 1031, 1027 | 1195, 1191 | +16 % |
 | 8K beside three replies, read in | 15.0, 15.2 s | 13.9, 13.9 s | -8 % |
 | CUDA, 27B UD-Q4_K_S, 8K | 1188, 1183 | 1394, 1389 | +17 % |
-| four prompts of 8K at once, all done | 30.7 s | 27.4, 27.7 s | -10 % |
+| four prompts of 8K at once, all done | 30.7, 30.3 s | 27.4, 27.7 s | -10 % |
 | 27K | 1080, 1079 | 1275, 1265 | +18 % |
 | 8K beside three replies, read in | 14.8, 14.8 s | 12.8, 13.0 s | -13 % |
 | Vulkan, Glimmer UD-Q4_K_XL, 2K | 940 | 1075, 1076 | +14 % |
@@ -491,7 +491,7 @@ tiles are now as equal as they can be. Prompts of 27 000 tokens, shared (load 6 
 | UD-Q4_K_S, both cards, tensor | 1176 | 1170 | 1240 |
 | UD-IQ2_XXS, RTX 4070 | 1041 | 1106 | 1185 |
 
-As built, on 2026-12-26 (shared, load 3 to 6, A B B A), the 27B UD-Q4_K_S over both cards by tensor: 8K 1268, 1258
+As built, on 2026-12-26 (shared, load 8 to 14, A B B A), the 27B UD-Q4_K_S over both cards by tensor: 8K 1268, 1258
 to 1347, 1352 tok/s, 27K 1167, 1159 to 1229, 1228, four prompts of 8K 28.1, 28.3 to 27.7, 27.4 s. Glimmer on the
 4070 reads 2K, 8K and 27K at 1413, 1366 and 1291 tok/s as in the exclusive table, and four prompts of 8K in
 25.8 s.
@@ -519,7 +519,7 @@ The 60 and the 65 are near ties, all of them, and the likelihood of the texts is
 ### A start without `--context`
 
 Nobody's context is then all that the VRAM holds, 165888 tokens with Glimmer on the 4070, and steps stay at 512
-rows. What is left is the kernels' gain at 512 rows and the equal tiles. Four sequences, shared (load 1.5 to 9),
+rows. What is left is the kernels' gain at 512 rows and the equal tiles. Four sequences, shared (load 1 to 9),
 A B B A, the same context and VRAM in both builds:
 
 | RTX 4070 alone, UD-IQ2_XXS, no `--context` | Before | After | |
