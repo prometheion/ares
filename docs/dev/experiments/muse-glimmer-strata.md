@@ -491,6 +491,11 @@ tiles are now as equal as they can be. Prompts of 27 000 tokens, shared (load 6 
 | UD-Q4_K_S, both cards, tensor | 1176 | 1170 | 1240 |
 | UD-IQ2_XXS, RTX 4070 | 1041 | 1106 | 1185 |
 
+As built, on 2026-12-26 (shared, load 3 to 6, A B B A), the 27B UD-Q4_K_S over both cards by tensor: 8K 1268, 1258
+to 1347, 1352 tok/s, 27K 1167, 1159 to 1229, 1228, four prompts of 8K 28.1, 28.3 to 27.7, 27.4 s. Glimmer on the
+4070 reads 2K, 8K and 27K at 1413, 1366 and 1291 tok/s as in the exclusive table, and four prompts of 8K in
+25.8 s.
+
 The attention of 512 rows took 91 ms before that and 56 after on the 3060, 89 and 60 on the 4070 alone. The
 exclusive tables above are from before it.
 
