@@ -37,8 +37,9 @@ python3 bench.py run machine.json 35b flash --engines strata@auto,strata@one-aut
 python3 bench.py run machine.json 35b flash 27b both eight --out ~/ares-bench/results                                       # 1.5 to 2 hours
 ```
 
-The first line tells which way Strata is faster on your card: four slots or one. `machine.json` says one (`strata@one`, what its
-documents recommend for cards of 12 and 16 GB); where four finish more turns a minute, write `strata` there before the second line.
+The first line tells which way Strata is faster on your card: four slots (`strata@auto`) or one (`strata@one-auto`, what its
+documents recommend for cards of 12 and 16 GB). `machine.json` says one. Where four finish more turns a minute, take `one-` out of
+the engine's name there (`strata@auto` for `35b`, `strata` for `flash`) before the second line.
 
 It can be stopped with Ctrl-C and goes on with what you name (`run machine.json 27b both eight --out ~/ares-bench/results`).
 `--short` tries a setup in a few minutes; give it another `--out`. A run that says DOES NOT COUNT is left out of the table:
