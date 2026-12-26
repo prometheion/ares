@@ -282,6 +282,9 @@ take as long as one of them (238 us on an RTX 5060 Ti for what all its tensor co
   nor the rows of activations change the bits of a row.
 - Who takes it: a wide step's product of a stream mixer's `down`, and the router's
   (`mixture/part/wide.rs`).
+- Open: a dense Qwen4 has none of it. It reads the mixers of a prompt through the fused read, eight
+  rows at a time (`read_streams` in `dense/part/streams.rs`): 64 reads for 512 rows, about 1.5 ms by
+  the times of one read on an RTX 5060 Ti, against 0.3 in a mixture (estimate, not measured).
 - CUDA only. Vulkan's tile kernels are cut the same way over the rows, so they have the same to
   gain (not measured, not built).
 

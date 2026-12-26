@@ -555,14 +555,17 @@ decodes each weight as ggml does and sums in f32 (`kernels/weight_value.cuh`, a 
       weights before they wait. With one row each block of the second group norms its stream
       itself, which is sooner than waiting for it.
     - The normed streams and the low-rank values are f16, divided by a power of two, as in a
-      prompt's products, and Q8_0 weights are rounded once to f16. The mixed input is within 4e-4
-      of the f64 formulas (6e-6 in f32), against 1/254 of a group's largest value that the int8
+      prompt's products, and Q8_0 weights are rounded once to f16. The mixed input is under 1e-3
+      from the f64 formulas (6e-6 in f32), against 1/254 of a group's largest value that the int8
       activations made from it round to.
     - A row has the same bits alone and beside any others, so a step's rows must all be read one
       way, and every load the same way. So this is a rule and no measurement: every Q8_0 mixer
-      whose weights f16 holds takes it. It was the fastest at 1, 2, 4 and 8 rows on Ampere, Ada
-      and Blackwell. Other types keep the launches above: decoded into the same kernel, BF16
-      and Q6_K gained at eight rows and lost at one.
+      whose weights f16 holds takes it, where the device's shared memory has room for one row and
+      for eight (`Q4Kernels::can_read_in_tiles`). One row's blocks hold its normed stream too, so
+      with `inject` in F32 beside wide streams only two and more rows fit; such mixers keep the
+      launches above at every number of rows. It was the fastest at 1, 2, 4 and 8 rows on
+      Ampere, Ada and Blackwell. Other types keep those launches as well: decoded into the same
+      kernel, BF16 and Q6_K gained at eight rows and lost at one.
     - Not on AMD, for the reason of the one launch.
   - The sums of the two launches run in an order that does not depend on the type, with the fused
     multiplies named (`fmaf`), so a matrix gives the bits of its decoded F32 copy (the inlined

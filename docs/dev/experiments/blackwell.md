@@ -344,7 +344,9 @@ With `dev/0.2` at 4c9d7abc merged, which reads several agents' prompts otherwise
 
 **Quality.** The new reads round the normed streams, the low-rank values and the weights to f16, where the
 decode steps had f32. 512 rows of a text, in steps of 8 after a prompt of 2K and of 32K
-(`qwen4exp_run --divergence`, every miss uploaded; two runs of one build give the same bits):
+(`qwen4exp_run --divergence`, every miss uploaded; two runs of one build give the same bits). A is
+749c735c and B da07f1e6, the branch before the read on the tensor cores was a rule (its probe chose
+that read) and before `dev/0.2` was merged:
 
 | B against A | KL, mean (median) | Same top-1 | NLL of the text, B less A |
 | --- | --- | --- | --- |
@@ -353,10 +355,11 @@ decode steps had f32. 512 rows of a text, in steps of 8 after a prompt of 2K and
 | Prose, 2K | 2.1e-2 (1.2e-2) | 94.0 % | -0.0080 +- 0.0108 |
 | Prose, 32K | 1.2e-2 (3.2e-3) | 97.1 % | -0.0060 +- 0.0082 |
 
-That is what any other last bit does to this model: the prompt's kernels alone, which leave the decode steps
-as they were and read a prompt in f16 as A does, are as far from A (KL 1.4e-2, 9.4e-3, 2.2e-2
-and 1.1e-2, top-1 93.0, 96.7, 91.8 and 96.7 %). The text is as likely as before, and 64 greedy tokens were
-the same in both texts.
+There is one control, the prompt's kernels alone, which leave the decode steps as they were and read a
+prompt in f16 as A does. It is as far from A (KL 1.4e-2, 9.4e-3, 2.2e-2 and 1.1e-2, top-1 93.0, 96.7, 91.8
+and 96.7 %). So the distance looks like what this model makes of any change in the last bits, as far as one
+control can show. The text is as likely as before. Of 64 greedy tokens B wrote the same as A after both
+texts; the control wrote the same after the prose and parted from A at token 48 after the code.
 
 **What the read of few rows taught** (time stamps in the blocks of one launch):
 
