@@ -190,8 +190,9 @@ The other engines serve several requests too:
 2026-12-24/25, Strata 0.2.38 in its default mode, which does not draft for several requests at once): Ares
 finishes 32.4 turns a minute and Strata 34.5, medians of runs that did not all alternate. The
 server's RAM peaks at 12.2 GiB on Ares and 16.2 GiB on Strata. With one agent it is 19.1 against 22.7
-([qwen4-35b.md](../dev/experiments/qwen4-35b.md#what-changed-and-what-it-gave)). Ares has not measured
-Basalt or upstream llama.cpp with several requests at once.
+([qwen4-35b.md](../dev/experiments/qwen4-35b.md#what-changed-and-what-it-gave)). Four
+agents against Strata where a part of the experts lies on the SSD, and against llama.cpp, are in
+[results.md](results.md#the-first-release). Basalt was not measured with several requests at once.
 
 **Ares alone, a mixture on two cards** (RTX 4070 + RTX 3060, `--devices 0,1 --parallel 4 --ram 8G
 --context 32768`, 2026-12-16, the source gives no Ares build, tokens per second over all requests, mean of four runs, no drafts;
@@ -245,10 +246,9 @@ fix is [#161](https://github.com/prometheion/ares/issues/161) (open).
 ## Several models at once
 
 **Ares.** Two mixtures of experts (Flash-Next, Qwen4-35B-A3B) load side by side on the same
-devices and answer in turn, with no load between their requests. Whether requests for both
-models run at the same moment is neither tested nor documented: the test asks the two one after
-the other with `parallel = 1`, and #120's close note confirms only that the server serves them
-without a reload. Their tiers of experts are one
+devices and answer in turn, with no load between their requests. Requests for both
+run at the same time too: Qwen4-35B-A3B Q8 and Flash-Next IQ2_XS served two agents each on one
+RTX 4070 under one `--ram 20G` ([results.md](results.md#the-first-release)). Their tiers of experts are one
 pool: each keeps its hot set (the fewest experts per layer that take half the layer's use), the
 rest goes by how many steps each has run lately, so the model in use takes what the idle one does
 not use and gives it back when the other is asked again. A new load is planned against what the
@@ -263,10 +263,8 @@ What is tested and what is not:
   with no load between, and that the process stays under the RAM limit plus 3 GiB. By default both
   models are made up; with `ARES_TEST_QWEN4_35B` the first is a real Qwen4-35B-A3B beside a
   made-up second.
-- Not tested, not documented: requests for the two models running at the same time.
-- Not measured: two real mixtures, such as Qwen4-35B-A3B beside Flash-Next, on real cards under
-  one `--ram`. [#120](https://github.com/prometheion/ares/issues/120) closed with that run "owed as
-  a hardware test". Each model's decode alone and beside the other is not measured either.
+- The automatic test asks the two one after the other; both at the same time was a measured run.
+- Not measured: each model's decode alone and beside the other.
 - K and V are not part of the pool and not shared between models
   ([#328](https://github.com/prometheion/ares/issues/328),
   [#210](https://github.com/prometheion/ares/issues/210)). A dense model beside a mixture keeps
@@ -356,8 +354,5 @@ has not measured either, so this page makes no claim about their speed or overhe
 
 - Ares against Basalt with several requests at once.
 - Strata or Basalt at 16 to 48 GB of RAM, beside Ares's curve above.
-- Ares against upstream llama.cpp with several requests at once.
-- Two real mixtures in one Ares server, and requests for two models at the same moment
-  ([#120](https://github.com/prometheion/ares/issues/120)).
 - Ares on AMD against another engine on the same card.
 - vLLM and SGLang on any of the machines.

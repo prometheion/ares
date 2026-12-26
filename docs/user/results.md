@@ -1,6 +1,7 @@
 # Results
 
-Ares beside the other engines on the same machine, with the same model, context and budget. The
+Ares beside the other engines on the same machine, with the same model and context, and for the
+mixtures about the same RAM. The
 tables are filled for the first release. Older
 measurements, of builds since changed, are in
 [results-2026-11.md](../dev/experiments/results-2026-11.md) and the other files of
@@ -24,27 +25,28 @@ measurements, of builds since changed, are in
 
 ## The first release
 
-Measured on 26 December 2026, on a quiet machine with nothing else running. Ares is the commit 219689f7, the
-last change of its engine before 0.1.0; Strata is 0.2.44 and llama.cpp b13712. Every number is the mean of two
-runs, taken in the order Ares, the other engine, the other engine, Ares. The two runs differ by up to 6 % for
-Ares and llama.cpp, and by up to 20 % for Strata.
+Measured on 26 December 2026, with no builds and no other GPU work beside the runs. Ares is the commit 219689f7;
+after it only small fixes and documents came into 0.1.0. Strata is 0.2.44 and llama.cpp b13712. Every number is
+the mean of two runs, in servers started afresh; between the two runs of an engine lie runs of another one. The
+higher run is up to 6 % above the lower one for Ares and llama.cpp in this table, and up to 35 % for Strata.
 
 | Machine | Setup | Engine | Prompt, 1 | Decode, 1 | 4 agents, turns a minute | 4 agents, tokens a second | VRAM, GiB | RAM, GiB |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | C | Qwen4-35B-A3B Q8, the RTX 4070 alone, 512K context | Ares | 1571 | 40.1 | 7.24 | 15.1 | 11.4 | 20.3 |
-| | | Strata | 419 | 5.6 | 1.06 | 2.2 | 11.2 | 20.6 |
+| | | Strata | 501 | 6.7 | 1.29 | 2.7 | 11.2 | 21.3 |
 | C | Qwen3.8-Flash-Next IQ2_XS, the RTX 4070 alone, 512K context | Ares | 895 | 28.7 | 5.21 | 11.1 | 11.4 | 20.3 |
 | | | Strata | 216 | 17.2 | 1.06 | 2.3 | 11.1 | 19.7 |
-| C | Qwen3.8-27B Q4_K_S, both cards, 128K context | Ares | 1020 | 62.2 | 18.90 | 40.3 | 20.8 | 8.7 |
+| C | Qwen3.8-27B Q4_K_S, both cards, 128K context | Ares | 1073 | 57.3 | 18.99 | 40.5 | 20.1 | 8.6 |
 | | | llama.cpp | 1166 | 38.4 | 14.37 | 30.7 | 21.9 | 15.1 |
 
-Machine A follows.
+Machine A has not been measured yet. Each run by itself is in
+[release-0-1-0.md](../dev/experiments/release-0-1-0.md).
 
 **Ares alone**, on the RTX 4070 of machine C:
 
 | Setup | Prompt, 1 | Decode, 1 | Turns a minute | Tokens a second | RAM, GiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B Q8, eight agents on four slots, without `--cache` | – | – | 7.07 | 15.1 | 20.1 |
+| Qwen4-35B-A3B Q8, eight agents on four slots | – | – | 7.07 | 15.1 | 20.1 |
 | Qwen4-35B-A3B Q8 beside Flash-Next in one server | 595 | 39.0 | 1.39 | 2.6 | 20.4 for both |
 | Flash-Next IQ2_XS beside Qwen4-35B-A3B in one server | 426 | 31.4 | 1.35 | 2.5 | |
 
@@ -53,13 +55,34 @@ same time: they share the RAM and the drive then, and each run differs from the 
 
 ### What the numbers rest on
 
-- **The drive.** At this budget about 18 % of the 35B's experts and a third of Flash-Next's lie on the SSD
-  only (reads of 0.9 to 1.1 and 1.4 to 1.5 GB/s here). A faster drive or more RAM changes these rows for both engines.
-- **Where everything fits** in VRAM and RAM, Strata is ahead: 34.5 against 32.6 turns a minute with four
-  agents on the 35B at IQ3_XXS ([compared.md](compared.md)).
-- **Settings.** Every engine had the settings its documents recommend and its best drafter here: Ares its own
-  choice (DFlash2 for the 27B, none for the mixtures), Strata its MTP block, llama.cpp DFlash2. Strata ran
-  with one slot, so its agents wait in line: its documents recommend that for a card of 12 GB, and with four
-  slots it was slower on the 35B and level on Flash-Next.
-- **The work.** Prompts of 32K tokens of English, code and tool output, 256 tokens written after each. On the
-  mixtures Strata's agents ran fewer turns than Ares's, because the runs were limited in time.
+- **The files.** The 35B and Flash-Next are ukisai's Swift files (Q8_0 and GSQ-RCO IQ2_XS), the 27B is Unsloth's
+  UD-Q4_K_S.
+- **The drive.** Both engines held about 20 GiB of RAM for the mixtures. Ares had about 19 GiB of it for experts,
+  Strata 14 GiB, beside what it needs itself. At the start about 21 % of the 35B's experts and 27 % of Flash-Next's
+  were on the SSD only with Ares, 39 % and 43 % with Strata. The models lie on two drives, which read 0.9 to
+  1.1 GB/s (the 35B) and 1.4 to 1.5 GB/s (Flash-Next). A faster drive or more RAM changes these rows for both
+  engines.
+- **Where nearly everything fits** in VRAM and RAM, Strata is ahead: on the 35B at IQ3_XXS with 12 GiB of RAM, four
+  agents finished 34.5 turns a minute on Strata 0.2.38 and 32.4 on Ares, with one agent 22.7 and 19.1
+  ([the runs](../dev/experiments/qwen4-35b.md), "Four agents against Strata", 24 and 25 December 2026).
+- **Settings.** Every engine had the settings its documents or its log recommend, and its best drafter here: Ares
+  its own choice (DFlash2 for the 27B, none for the mixtures), Strata its MTP block, llama.cpp DFlash2. On the 35B
+  Strata ran with `--prefill auto`, which its log advises in this little RAM; with its default its prompts and
+  agents were 16 and 18 % slower. Strata ran with one slot, so its agents wait in line: its documents
+  recommend that for a card of 12 GB, and in one trial each, four slots were slower on the 35B (stopped after 4 of
+  20 turns) and level on Flash-Next. No run used Ares's `--cache`. Ares's first load of each model, which measures
+  its drafters, was done before and is not counted.
+- **Two cards.** On the 27B Ares split every layer over both cards, with NVIDIA's own driver, so what the cards
+  exchange goes through RAM. With direct copies between the cards, which consumer cards allow only with a patched
+  driver ([hardware.md](hardware.md#peer-access-between-cards)), it was level: 1020, 62.2 and 18.90. llama.cpp
+  split by layers, the faster of its splits in our trials.
+- **RAM** is the peak of the engine's own memory, with what was swapped out and without the pages of mapped files.
+  With those pages Strata reached 24.5 GiB on the 35B and 25.8 on Flash-Next, Ares 20.6 and 21.2. On the 27B the
+  weights are in VRAM and the RAM is mostly prompt cache: `--ram 8G` limits all of Ares's, `--cache-ram` of 8 GiB
+  only a part of llama.cpp's. That row does not say what the model needs.
+- **The work.** One request: prompts of 31K to 32K tokens with 256 tokens written after each; English, code and tool
+  output on the 27B, English and code on the 35B, code alone on Flash-Next and for the two models in one server.
+  Agents: replies of about 128 tokens; ten turns an agent on the 27B, three on the 35B (also with eight agents), two
+  on Flash-Next and for the two models in one server. Both engines of a setup had the same turns. The longest
+  agent prompt was 29K tokens on the 27B, 13K on the 35B (14K with eight agents) and 10K on Flash-Next: the context
+  was set to 512K, but not filled.
