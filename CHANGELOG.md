@@ -57,6 +57,7 @@ the release's notes.
 - On Vulkan a mixture's reply beside idle conversations that fill VRAM is 5 to 8 % faster: their pages change places with its own (#551)
 - Muse Glimmer writes faster with its DFlash2 drafter, 6 to 53 % by text with UD-Q4_K_XL on a tensor split over two cards: the model's logit scale and soft cap no longer change what drafts are picked by (#549)
 - `--generation-floor` is 15 tokens/s by default, not 20: a 27K prompt beside a reply is read 11 to 17 % sooner on two dense models, and the reply writes slower meanwhile (#553)
+- Prompts of dense NVFP4 models on Blackwell (12.0) are multiplied in FP4 on both sides, where a load measures it faster: Muse Glimmer 1.5 30B reads twice as fast on an RTX 5060 Ti, an agent's prompts on a 9B take a third less time (#0)
 
 ### Bug fixes
 
