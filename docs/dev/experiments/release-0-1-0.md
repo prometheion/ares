@@ -8,7 +8,7 @@ them. Means of the runs, each run's own number in brackets.
 `--prefill auto`. In the first table Ares ran the 27B with a patched driver that lets the two cards copy
 directly; in the third with NVIDIA's own.
 
-## The first series, 03:35 to 07:43
+## The first series, 03:34 to 07:43
 
 Means of the runs that count; each run's own number in brackets.
 
@@ -47,7 +47,10 @@ Means of the runs that count; each run's own number in brackets.
 | flash-5-ares | ares 219689f7 (2026-12-25) | 41 | 6.60 4.32 3.44, 5.60 4.70 3.74 | 3656 | none |
 | flash-6-strata@one-agents | 0.2.44 (strata-q4-lite 0.1.94, strata-engine 0.1.94) | 35 | 0.06 0.67 1.96, 7.03 5.83 4.10 | 5316 | none |
 
-## Strata on the 35B with `--prefill auto`, 08:08 to 10:25
+## Strata on the 35B with `--prefill auto`, 08:03 to 10:25
+
+In the first run Strata's log called the drive slow for its table, and the code prompt ran at 282 tok/s against
+588 in the second.
 
 Means of the runs that count; each run's own number in brackets.
 
@@ -62,7 +65,7 @@ Means of the runs that count; each run's own number in brackets.
 | 35b-3-strata@one-auto-single | 0.2.44 (strata-q4-lite 0.1.94, strata-engine 0.1.94) | 63 | 2.78 7.43 9.19, 13.74 12.13 10.72 | 4799 | none |
 | 35b-4-strata@one-auto-agents | 0.2.44 (strata-q4-lite 0.1.94, strata-engine 0.1.94) | 66 | 3.62 4.32 6.97, 10.74 8.94 8.22 | 4459 | none |
 
-## Ares on the 27B with NVIDIA's own driver, 08:28 and 09:24
+## Ares on the 27B with NVIDIA's own driver, 08:24 to 09:24
 
 Means of the runs that count; each run's own number in brackets.
 

@@ -17,9 +17,12 @@ The other engines' features come from their own docs at these versions:
 
 Strata and Basalt change fast. Measurements against older builds say which build they were taken on.
 
-## Speed for one request: Ares is behind
+## Speed for one request: where Ares is behind
 
-Ares is not the fastest engine for one request at a time.
+Where the experts mostly fit in VRAM and RAM, and against Basalt, Ares is not the fastest engine for
+one request at a time. In the runs of 0.1.0 it was ahead of Strata where a part of the experts lies on
+the SSD. On the 27B over two cards it decoded faster than llama.cpp and read prompts 8 % slower
+([results.md](results.md#the-first-release)).
 
 - **Basalt**, on the same RTX 5060 Ti 16 GB (machine E, 2026-12-07, Ares `main` f39331eb,
   Qwen4-35B-A3B UD-Q4_K_XL, `--ram 48G`, context 560,000, against Basalt v0.7.1 with its NVFP4
@@ -88,7 +91,8 @@ program, median of 6 runs; [results-2026-11.md](../dev/experiments/results-2026-
 | 32 GB | 23G | 14.2 / 13.7 | 1,198 / 1,316 | 2.2 / 1.8 s |
 | 16 GB | 9G | 9.4 / 8.2 | 910 / 1,012 | 3.9 / 3.3 s |
 
-Neither Strata nor Basalt was measured at these RAM levels.
+Neither Strata nor Basalt was measured on this machine and file. Strata with about 20 GiB, on another
+machine and smaller files, is in [results.md](results.md#the-first-release).
 
 **Against Strata, the same file and the same budget** (machine D, RTX 4060 Ti 16 GB, 62 GiB,
 2026-11-27, Ares `main` 83408e52 and 29c277e0 `--ram 40G` against Strata 0.2.22
@@ -264,7 +268,9 @@ What is tested and what is not:
   models are made up; with `ARES_TEST_QWEN4_35B` the first is a real Qwen4-35B-A3B beside a
   made-up second.
 - The automatic test asks the two one after the other; both at the same time was a measured run.
-- Not measured: each model's decode alone and beside the other.
+- Each model's decode for one request, with the other loaded but idle, is in results.md: 39.0 tok/s on the
+  35B (40.1 without the other) and 31.4 on Flash-Next (28.7), with 256K of context and two slots a model
+  instead of 512K and four. Not measured: one request's decode while the other model answers.
 - K and V are not part of the pool and not shared between models
   ([#328](https://github.com/prometheion/ares/issues/328),
   [#210](https://github.com/prometheion/ares/issues/210)). A dense model beside a mixture keeps
@@ -353,6 +359,6 @@ has not measured either, so this page makes no claim about their speed or overhe
 ## Not measured yet
 
 - Ares against Basalt with several requests at once.
-- Strata or Basalt at 16 to 48 GB of RAM, beside Ares's curve above.
+- Basalt at 16 to 48 GB of RAM, and Strata at 16 and 48 GB.
 - Ares on AMD against another engine on the same card.
 - vLLM and SGLang on any of the machines.

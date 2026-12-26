@@ -1,16 +1,14 @@
 # Results
 
 Ares beside the other engines on the same machine, with the same model and context, and for the
-mixtures about the same RAM. The
-tables are filled for the first release. Older
-measurements, of builds since changed, are in
-[results-2026-11.md](../dev/experiments/results-2026-11.md) and the other files of
-[`../dev/experiments/`](../dev/experiments/).
+mixtures about the same RAM. The tables are filled for the first release. Older measurements, of
+builds since changed, are in [results-2026-11.md](../dev/experiments/results-2026-11.md) and the
+other files of [`../dev/experiments/`](../dev/experiments/).
 
 | Column | Meaning |
 | --- | --- |
 | Prompt | tokens a second reading a prompt of 32K that is not cached |
-| Decode | tokens a second after the prompt, with each engine's default drafting |
+| Decode | tokens a second after the prompt, with the drafter named under "Settings" |
 | 1 | one request alone |
 | 4 agents | the turns four coding agents finish in a minute, all together, and the tokens a second they write. They start one after another and work at the same time: each reads a tool's output of about 2K tokens, writes a short answer, waits for its next tool and asks again, so prompts are read while other replies are written |
 | VRAM, RAM | what the engine holds at most while the four agents run |
@@ -26,9 +24,15 @@ measurements, of builds since changed, are in
 ## The first release
 
 Measured on 26 December 2026, with no builds and no other GPU work beside the runs. Ares is the commit 219689f7;
-after it only small fixes and documents came into 0.1.0. Strata is 0.2.44 and llama.cpp b13712. Every number is
-the mean of two runs, in servers started afresh; between the two runs of an engine lie runs of another one. The
-higher run is up to 6 % above the lower one for Ares and llama.cpp in this table, and up to 35 % for Strata.
+after it only small fixes and documents came into 0.1.0. One of the fixes changes which experts a mixture's
+first load counts as used; the mixtures were not measured again with it. Strata is 0.2.44 and llama.cpp b13712.
+
+Every number is the mean of two runs, in servers started afresh. The higher run is up to 6 % above the lower one
+for Ares and llama.cpp in this table, and up to 35 % for Strata. Only the two engines on Flash-Next were measured
+in one series. On the 35B Ares ran from 04:31 to 05:25 and Strata from 08:03 to 10:25; on the 27B llama.cpp ran
+from 03:39 to 04:16 and Ares from 08:24 to 09:24. So these two comparisons are not alternating runs. In the first
+series, where the engines did take turns, the picture was the same: Strata with its default setting 419, 5.6 and
+1.06 on the 35B, Ares with direct copies between the cards 1020, 62.2 and 18.90 on the 27B.
 
 | Machine | Setup | Engine | Prompt, 1 | Decode, 1 | 4 agents, turns a minute | 4 agents, tokens a second | VRAM, GiB | RAM, GiB |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -51,7 +55,8 @@ Machine A has not been measured yet. Each run by itself is in
 | Flash-Next IQ2_XS beside Qwen4-35B-A3B in one server | 426 | 31.4 | 1.35 | 2.5 | |
 
 In the last two rows each model was asked alone for prompt and decode. For the turns both had two agents at the
-same time: they share the RAM and the drive then, and each run differs from the mean by about a quarter.
+same time: they share the RAM and the drive then, and each run differs from the mean by about a quarter. The two
+models in one server had 256K of context and two slots each, the eight agents 512K.
 
 ### What the numbers rest on
 
@@ -65,17 +70,22 @@ same time: they share the RAM and the drive then, and each run differs from the 
 - **Where nearly everything fits** in VRAM and RAM, Strata is ahead: on the 35B at IQ3_XXS with 12 GiB of RAM, four
   agents finished 34.5 turns a minute on Strata 0.2.38 and 32.4 on Ares, with one agent 22.7 and 19.1
   ([the runs](../dev/experiments/qwen4-35b.md), "Four agents against Strata", 24 and 25 December 2026).
-- **Settings.** Every engine had the settings its documents or its log recommend, and its best drafter here: Ares
-  its own choice (DFlash2 for the 27B, none for the mixtures), Strata its MTP block, llama.cpp DFlash2. On the 35B
-  Strata ran with `--prefill auto`, which its log advises in this little RAM; with its default its prompts and
-  agents were 16 and 18 % slower. Strata ran with one slot, so its agents wait in line: its documents
-  recommend that for a card of 12 GB, and in one trial each, four slots were slower on the 35B (stopped after 4 of
-  20 turns) and level on Flash-Next. No run used Ares's `--cache`. Ares's first load of each model, which measures
-  its drafters, was done before and is not counted.
+- **Settings.** Every engine had settings chosen from its documents, its log and our trials, and its best drafter
+  here: Ares its own choice (DFlash2 for the 27B, none for the mixtures), Strata its MTP block, llama.cpp
+  DFlash2. No run used Ares's `--cache`. Ares's first load of each model, which measures its drafters, was done
+  before and is not counted.
+- **Strata's settings.** On the 35B it ran with `--prefill auto`, which its log advises in this little RAM; in the
+  first series, with its default, prompts and decode were 16 % and agents 18 % slower, which is within the
+  spread of its runs. It ran with one slot, so its agents wait in line: its documents recommend that for a card of
+  12 GB, and in one trial each, four slots were slower on the 35B (stopped after 4 of 20 turns) and level on
+  Flash-Next. Its agents had a logit bias against the end tokens, so that their replies are as long; one trial
+  without it on the 35B gave 1.20 turns a minute against 1.17. On Flash-Next its log advises YaRN for a context
+  above 256K; it was not set, and no prompt came near that length.
 - **Two cards.** On the 27B Ares split every layer over both cards, with NVIDIA's own driver, so what the cards
   exchange goes through RAM. With direct copies between the cards, which consumer cards allow only with a patched
-  driver ([hardware.md](hardware.md#peer-access-between-cards)), it was level: 1020, 62.2 and 18.90. llama.cpp
-  split by layers, the faster of its splits in our trials.
+  driver ([hardware.md](hardware.md#peer-access-between-cards)), it was level: 1020, 62.2 and 18.90. llama.cpp split
+  by layers, in our trials the faster split for four requests (81 against 66 tok/s) and level for one (40.0
+  against 41.3).
 - **RAM** is the peak of the engine's own memory, with what was swapped out and without the pages of mapped files.
   With those pages Strata reached 24.5 GiB on the 35B and 25.8 on Flash-Next, Ares 20.6 and 21.2. On the 27B the
   weights are in VRAM and the RAM is mostly prompt cache: `--ram 8G` limits all of Ares's, `--cache-ram` of 8 GiB

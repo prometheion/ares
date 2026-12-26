@@ -52,7 +52,8 @@ while they work at the same time (short replies, prompts of up to 10K to 29K tok
 | | llama.cpp | **1166** | 38.4 | 14.4 |
 
 In the first two setups a part of the experts does not fit in VRAM and RAM together and is read from the
-SSD, so its speed counts for both engines. With a smaller quant that fits, Strata is ahead of Ares.
+SSD, so its speed counts for both engines. On the 35B and the 27B the two engines ran some hours apart on the
+same day. With a smaller quant that fits, Strata is ahead of Ares.
 [Results](docs/user/results.md#what-the-numbers-rest-on) has those numbers, the settings of each engine and
 more setups.
 
