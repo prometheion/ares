@@ -62,8 +62,8 @@ Without `--backend` ([options.md](options.md)) the server picks:
 | A build without the CUDA toolkit (no `nvcc`) | Vulkan only; every CUDA device is refused |
 
 The log says which backend and why. Where neither runs a GPU, the load is refused with one message:
-what CUDA lacks, what Vulkan lacks, and what to install (`ares setup` says the same). With
-`--backend` it names that backend alone.
+what CUDA lacks, what Vulkan lacks, and what to install (`ares setup` says the same before it asks
+anything, where no device is found). With `--backend` it names that backend alone.
 
 ### Vulkan
 

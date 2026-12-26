@@ -74,7 +74,11 @@ fn cuda_lacks(found: ares_cuda::Result<Vec<DeviceInfo>>, classes: &[(u32, u32)])
                      needs --gpus all";
     match found {
         Err(Error::LibraryNotFound(why)) if is_absent(&why, "libcuda.so.1") => {
-            format!("no NVIDIA driver found (libcuda.so.1); {}", needs())
+            // NVIDIA's container toolkit is what puts the library into a container.
+            format!(
+                "no NVIDIA driver found (libcuda.so.1); {}, and a container needs --gpus all",
+                needs()
+            )
         }
         Err(error @ Error::LibraryNotFound(_)) => format!("{error}; {}", needs()),
         Err(error @ Error::DriverTooOld { .. }) => old_driver(&error, classes),
@@ -97,7 +101,7 @@ fn vulkan_lacks(error: Option<&ares_vulkan::Error>) -> String {
         }
         Some(error) if error.code() == Some(VULKAN_NO_DRIVER) => {
             "the loader finds no driver that works (ERROR_INCOMPATIBLE_DRIVER); on Ubuntu install \
-             mesa-vulkan-drivers for an AMD card"
+             mesa-vulkan-drivers for an AMD card, or libegl1 beside NVIDIA's driver"
                 .to_owned()
         }
         Some(error) => error.to_string(),
@@ -143,7 +147,7 @@ mod tests {
             (
                 Err(no_library(format!("libcuda.so.1: libcuda.so.1: {NOT_THERE}"))),
                 "no NVIDIA driver found (libcuda.so.1); NVIDIA cards need the driver of the 580 \
-                 series or newer",
+                 series or newer, and a container needs --gpus all",
             ),
             (
                 Err(old()),
@@ -177,7 +181,7 @@ mod tests {
             (
                 Some(no_driver),
                 "the loader finds no driver that works (ERROR_INCOMPATIBLE_DRIVER); on Ubuntu \
-                 install mesa-vulkan-drivers for an AMD card",
+                 install mesa-vulkan-drivers for an AMD card, or libegl1 beside NVIDIA's driver",
             ),
             (
                 None,
