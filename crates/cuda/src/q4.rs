@@ -2584,7 +2584,7 @@ impl Q4Kernels {
 
     /// Whether [`Q4Kernels::read`] can read a mixer of these matrices on the tensor cores of this
     /// device at every number of rows (`Q4Kernels::tiles` has the rules), whether or not it is
-    /// chosen. One row and [`READ_MAX_ROWS`] need the most shared memory, the one for its normed
+    /// chosen. One row and `READ_MAX_ROWS` need the most shared memory, the one for its normed
     /// stream, the others for their low-rank values, and either may be what does not fit.
     pub fn can_read_in_tiles(
         &self,
