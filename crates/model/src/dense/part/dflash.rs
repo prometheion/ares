@@ -21,10 +21,10 @@ use ares_runtime::ModelError;
 
 use super::{Part, Prepared, StepEnv, invalid};
 use crate::dense::Options;
-use crate::dense::Shape;
-use crate::dense::Tensors;
 use crate::dense::placement::Placement;
 use crate::dflash::{Drafter, DrafterSetup, PassSeq};
+use crate::pipeline::Shape;
+use crate::pipeline::Tensors;
 use crate::pipeline::dflash::TapAt;
 
 /// Opens the drafter of `opts` on device `index` when that is the device of

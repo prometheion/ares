@@ -40,11 +40,23 @@ fn hold_the_cards() {
 
 /// Whether the tests that open GPUs run: `ARES_TEST_CUDA` is set. Says so when
 /// they do not. When they do, the test on this thread has the cards until it
-/// ends (see [`CARDS`]).
+/// ends (see [`CARDS`]). Three switches of the server hold for them too: with
+/// `ARES_TEST_SPLIT_EXPERTS` the steps of a mixture are split at the experts, as on AMD's cards,
+/// with `ARES_TEST_HIP_AHEAD` such steps run ahead of the host where they can, and with
+/// `ARES_TEST_READ_IN_RAM=always` the cards read the experts of the RAM tier where they lie.
 pub fn enabled() -> bool {
     if std::env::var_os("ARES_TEST_CUDA").is_none() {
         eprintln!("skipped on CUDA: set ARES_TEST_CUDA=1 to run the tests that open GPUs");
         return false;
+    }
+    if std::env::var_os("ARES_TEST_SPLIT_EXPERTS").is_some() {
+        ares_gpu::split_at_experts();
+    }
+    if std::env::var_os("ARES_TEST_HIP_AHEAD").is_some() {
+        ares_gpu::run_split_steps_ahead();
+    }
+    if std::env::var_os("ARES_TEST_READ_IN_RAM").is_some_and(|way| way == "always") {
+        ares_model::mixture::insist_on_in_ram(ares_model::mixture::InRam::Always);
     }
     hold_the_cards();
     true

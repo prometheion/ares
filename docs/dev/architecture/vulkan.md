@@ -406,7 +406,7 @@ buffer is refused by name before the driver is asked (#257).
 - K and V pages are one buffer per device: the plan holds the pool under the largest buffer
   (`plan::pages_that_fit`), so the iGPU's default context is what 4 GiB of pages hold, and a named
   context past it is refused. The mixture's pool of K/V and the indexer's keys likewise
-  (`plan::buffer_near`, `plan::buffer_key_pages` in `load/qwen4exp.rs`, #322): the near pages
+  (`plan::buffer_near`, `plan::buffer_key_pages` in `load/mixture.rs`, #322): the near pages
   yield to the keys of the context wanted (to half of the buffer where those alone pass it), the
   keys are bound beside them, and a named context past it is refused by name.
 - The expert slot pools (#322): a pool of slots is one buffer, and the expert kernels address a
@@ -892,7 +892,7 @@ session run on Vulkan devices with the kernels above.
   `PinnedBuffer::device_ptr`). A link leaves out a pick without a slot, as on CUDA, so it needs no
   handoff (`the_mtp_block_drafts_what_the_reference_drafts_on_vulkan`).
 
-**The server's load** (`load/qwen4exp.rs`, `MixtureLoad::place` and `MixturePlaced`, generic
+**The server's load** (`load/mixture.rs`, `MixtureLoad::place` and `MixturePlaced`, generic
 over the backend and run by `load/phases.rs`'s `run`):
 
 - **Devices**: one Vulkan device, or several split by layers (the default; `--split tensor`

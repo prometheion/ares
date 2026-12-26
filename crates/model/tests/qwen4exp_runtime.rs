@@ -25,9 +25,9 @@ use ares_cuda::{CacheFormat, Device, Wait, device_count};
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_gpu::GpuDevice;
 use ares_model::lora::LoraSet;
-use ares_model::qwen4exp::device::{HandOver, StageReport};
-use ares_model::qwen4exp::device::{
-    MixtureGpu, ModelOptions, MtpDrafted, MtpWindow, Options, Qwen4Exp, Rows, Session,
+use ares_model::mixture::{HandOver, StageReport};
+use ares_model::mixture::{
+    Mixture, MixtureGpu, ModelOptions, MtpDrafted, MtpWindow, Options, Rows, Session,
     SessionOptions, Spread, Wanted, WorkerLag,
 };
 use ares_model::qwen4exp::reference::Observer;
@@ -94,7 +94,12 @@ enum Placement {
 fn placements() -> Vec<Placement> {
     let mut all = vec![Placement::One];
     if device_count().expect("the CUDA driver") >= 2 {
-        all.extend([Placement::Layers, Placement::Shared]);
+        all.push(Placement::Layers);
+        // The kernels of two devices on every layer wait in a step for the host, which a step
+        // split at the experts must not (`ARES_TEST_SPLIT_EXPERTS`, `common::gpu::enabled`).
+        if std::env::var_os("ARES_TEST_SPLIT_EXPERTS").is_none() {
+            all.push(Placement::Shared);
+        }
     }
     all
 }
@@ -184,7 +189,7 @@ fn options(
 
 /// The model of the runtime with the made-up words (a prompt is `t5 t9 ...`, a token
 /// prints as `t5 `), with its prefix cache or without.
-fn made<B: MixtureGpu>(inner: &Arc<Qwen4Exp<B>>, cache: Cache) -> Wrapped {
+fn made<B: MixtureGpu>(inner: &Arc<Mixture<B>>, cache: Cache) -> Wrapped {
     Wrapped::new(inner.clone()).words().cache(cache == Cache::On)
 }
 
@@ -202,7 +207,7 @@ fn start(
     placement: Placement,
     pages: u32,
     config: RuntimeConfig,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     start_rows(seed, placement, pages, config, MAX_ROWS)
 }
 
@@ -213,7 +218,7 @@ fn start_rows(
     pages: u32,
     config: RuntimeConfig,
     rows: u32,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     start_at(&gguf_path(seed), placement, pages, config, rows)
 }
 
@@ -226,14 +231,14 @@ fn start_following(
     machine: &Arc<Machine>,
     piece: usize,
     cache_ram: u64,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     let devices = open_devices(placement);
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, MAX_ROWS);
     opts.ram_piece = Some(piece);
     let inner =
-        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+        Arc::new(Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
     let config = RuntimeConfig {
         pages,
         cells_per_page: 128,
@@ -272,7 +277,7 @@ fn start_at(
     pages: u32,
     config: RuntimeConfig,
     rows: u32,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     start_with(path, None, placement, pages, config, rows, Cache::On)
 }
 
@@ -287,7 +292,7 @@ fn draft_path(seed: u64) -> PathBuf {
 
 /// [`start`] for a model that drafts with its MTP block: windows of up to
 /// eight rows.
-fn start_drafting(seed: u64, placement: Placement, pages: u32) -> (Runtime, Arc<Qwen4Exp>) {
+fn start_drafting(seed: u64, placement: Placement, pages: u32) -> (Runtime, Arc<Mixture>) {
     let config = RuntimeConfig { window_rows: 8, ..RuntimeConfig::default() };
     start_with(
         &gguf_path(seed),
@@ -304,11 +309,7 @@ fn start_drafting(seed: u64, placement: Placement, pages: u32) -> (Runtime, Arc<
 /// start: windows are then chosen by what they are expected to bring alone,
 /// so that a block whose drafts are never right goes on drafting whatever a
 /// link costs on the day.
-fn start_drafting_unpriced(
-    seed: u64,
-    placement: Placement,
-    pages: u32,
-) -> (Runtime, Arc<Qwen4Exp>) {
+fn start_drafting_unpriced(seed: u64, placement: Placement, pages: u32) -> (Runtime, Arc<Mixture>) {
     start_drafting_unpriced_rows(seed, placement, pages, MAX_ROWS)
 }
 
@@ -318,7 +319,7 @@ fn start_drafting_unpriced_rows(
     placement: Placement,
     pages: u32,
     rows: u32,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     let config = RuntimeConfig { window_rows: 8, warm_up: false, ..RuntimeConfig::default() };
     start_with(&gguf_path(seed), Some(&draft_path(seed)), placement, pages, config, rows, Cache::On)
 }
@@ -332,7 +333,7 @@ fn start_with(
     config: RuntimeConfig,
     rows: u32,
     cache: Cache,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     start_on(open_devices(placement), path, draft, placement, pages, config, rows, cache)
 }
 
@@ -347,7 +348,7 @@ fn start_on<D: GpuDevice>(
     config: RuntimeConfig,
     rows: u32,
     cache: Cache,
-) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
@@ -355,7 +356,7 @@ where
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let opts = options(placement, n_layer, pages, MAX_ROWS, rows);
     let mut inner =
-        Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+        Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
     if let Some(draft) = draft {
         inner = inner.with_mtp(Gguf::open(draft).unwrap()).expect("the MTP block fits");
     }
@@ -372,7 +373,7 @@ where
 /// [`start_drafting`] on two devices that share every layer, the second holding experts
 /// only (`core_share` 1, the shared expert on the mixer): the role the trial at load keeps
 /// on the two development cards.
-fn start_drafting_experts_only(seed: u64) -> (Runtime, Arc<Qwen4Exp>) {
+fn start_drafting_experts_only(seed: u64) -> (Runtime, Arc<Mixture>) {
     let devices = open_devices(Placement::Shared);
     let gguf = Gguf::open(gguf_path(seed)).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
@@ -384,7 +385,7 @@ fn start_drafting_experts_only(seed: u64) -> (Runtime, Arc<Qwen4Exp>) {
         worker_shares: None,
     };
     let mut inner =
-        Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+        Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
     inner = inner.with_mtp(Gguf::open(draft_path(seed)).unwrap()).expect("the MTP block fits");
     let inner = Arc::new(inner);
     let config = RuntimeConfig {
@@ -519,25 +520,25 @@ fn submit_sampled(
 /// device's: a made-up model has near ties that the difference flips. What a
 /// test compares with the session's answer, whose experts all have slots, is
 /// therefore an answer from a store that was filled.
-fn warm<B: MixtureGpu>(model: &Qwen4Exp<B>) {
-    let n_experts = model.config().experts().count as u32;
+fn warm<B: MixtureGpu>(model: &Mixture<B>) {
+    let n_experts = model.shape().experts().count as u32;
     model
         .fill(&mut |_| (0..n_experts).collect())
         .expect("the parts are open")
         .expect("the tiers fill");
     let (vram_slots, _, _) = model.expert_slots().expect("the parts are open");
     assert!(
-        vram_slots >= model.config().n_layer * model.config().experts().count,
+        vram_slots >= model.shape().n_layer() * model.shape().experts().count,
         "every expert has a slot"
     );
     if let Some((vram_slots, _)) = model.mtp_slots() {
-        assert!(vram_slots >= model.config().experts().count, "every expert of the MTP block");
+        assert!(vram_slots >= model.shape().experts().count, "every expert of the MTP block");
     }
     model.take_store_stats();
 }
 
 /// No expert a step picked since `warm` was missing from its slot.
-fn assert_nothing_missed<B: MixtureGpu>(model: &Qwen4Exp<B>, what: &str) {
+fn assert_nothing_missed<B: MixtureGpu>(model: &Mixture<B>, what: &str) {
     let stats = model.take_store_stats().expect("the parts are open");
     assert!(stats.picks > 0 && stats.picks == stats.hits, "{what}: {stats:?}");
 }
@@ -626,12 +627,13 @@ fn session_answer_far(
     let devices = open_devices(placement);
     let gguf = Gguf::open(gguf_path(seed)).unwrap();
     let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
+    let (shape, tensors) = common::described(&gguf);
     let mut model = options(placement, c.n_layer, 0, MAX_ROWS, MAX_ROWS);
     model.part.near_pages = near;
     model.part.far_copies = far_copies;
     let opts = SessionOptions { model, ram_tier: Some(64 << 20), ..SessionOptions::default() };
-    let mut session = Session::open(&gguf, &c, &w, devices, opts).expect("the session opens");
+    let mut session =
+        Session::open(&gguf, &shape, &tensors, devices, opts).expect("the session opens");
     let n_expert = c.experts().count as u32;
     session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
     let chunks = prompt.chunks(MAX_ROWS as usize).count();
@@ -850,84 +852,68 @@ fn the_judge_refuses_the_answer_of_another_model() {
     assert!(behind[1] > 2.0 * drifted, "{behind:.3?}");
 }
 
-/// How many chains of `chains` drafted along the first `judged` tokens of `answer`, written after
-/// `prompt` with the MTP block. A chain's first link guesses the token at the cell `position`, the
-/// answer's token `position - prompt.len()`, and follows the chain's `token`, the token before
-/// it (which tells the chains of another sequence apart).
-fn chains_along(prompt: &[u32], answer: &[u32], judged: usize, chains: &[MtpDrafted]) -> usize {
+/// How many chains of `chains` drafted along `answer`, written after `prompt` with the MTP
+/// block. A chain's first link guesses the token at the cell `position`, the answer's token
+/// `position - prompt.len()`, and follows the chain's `token`, the token before it (which tells
+/// the chains of another sequence apart).
+fn chains_along(prompt: &[u32], answer: &[u32], chains: &[MtpDrafted]) -> usize {
     let along = |chain: &MtpDrafted| {
         let Some(first) = (chain.position as usize).checked_sub(prompt.len()) else {
             return false;
         };
         let before = if first == 0 { prompt.last() } else { answer.get(first - 1) };
-        first < judged && before == Some(&chain.token)
+        first < answer.len() && before == Some(&chain.token)
     };
     chains.iter().filter(|chain| along(chain)).count()
 }
 
-/// Asserts that drafts change no token of `drafted`, an answer to `prompt` written with the MTP
-/// block (whose chains are `chains`), against `plain`, the one without it, whose rows' own
-/// log-probabilities are `probs` (the 8 most likely tokens of each), and gives how many chains
-/// drafted within the tokens it judged. The answers are the same up to where they first part,
-/// wherever that is. There, the token with drafts must be a near tie of the most likely one
-/// after the tokens the answers share: of the reference's ([`is_near_best`] at
-/// [`LOGIT_ERROR`]), or of the device's own in the run without drafts, as far behind relative
-/// to the RMS of the reference's logits. A draft accepted wrongly puts a token that is not the
-/// model's into the sequence, and the answer parts at a token that is neither (2026-12-08: with
-/// every first draft accepted, at the 6th token, 1.40 of the RMS behind the reference's and not
-/// among the device's 8 most likely). Beside or after a prompt read in wide steps (a pass) two
-/// runs flip near ties of the device's logits for reasons that are not the drafts: the pass's
-/// rounds of experts add into the rows in the order they arrive, and the steps beside it run on
-/// the VRAM it lends, where an expert is a miss in one run and in a slot in the other. Those are
-/// not always the reference's near ties (#158; 2026-12-08, both devices on every layer, the 26th
-/// token after a pass of `prompt(300, 3)`: 2 with the block, 52 without, 0.289 of the RMS behind
-/// the reference's 52 and 0.000 behind the device's; the run without the block gives 2 there as
-/// often).
+/// Asserts that `plain` and `drafted`, the answers to `prompt` without the MTP block and with it
+/// (whose chains are `chains`), are both what the model writes, and gives how many chains drafted
+/// along `drafted`. Every token of both is judged, before the one where they part and after it:
+/// it must be a near tie of the reference's most likely one, exact or rounding as the decode
+/// kernels do
+/// ([`assert_near_the_reference_after_drift`]). A draft accepted wrongly puts a token that is not
+/// the model's into the sequence (2026-12-08: with every first draft accepted, at the 6th token,
+/// 1.40 of the RMS behind the reference's).
+///
+/// That the answers part says nothing about the drafts. Beside or after a pass, and in every
+/// step with misses the CPU computes, two runs flip near ties without any draft: which experts
+/// lie in VRAM then is a matter of time, and the CPU rounds a row of a wide step that the device
+/// does not. The near tie need not be one of the logits. It can be one of the indexer's scores,
+/// where the made-up model reads two blocks of four cells: the row then reads other cells, and
+/// its logits move by half their RMS at once. `prompt(12, 8)` has such a row at its answer's 33rd
+/// token: 55 lies 0.432 of the RMS behind 66 by the exact reference, whose row reads block 4 at
+/// a score of 11.73 against 11.65 of block 6, and 66 lies 0.246 behind 55 by the rounding one,
+/// 11.56 against 11.62
+/// ([`the_block_a_row_reads_at_a_near_tie_decides_its_token_without_any_draft`]). Drafts may
+/// shift how often each comes out (55 against 66 on two cards: 21 to 10 runs with drafts, 8 to 21
+/// without), probably because the loan takes the block's slots first and more of the model's
+/// experts stay in VRAM; that was not measured.
+///
+/// This judge alone is not enough: a commit broken in a single step put a token only 0.405 of the
+/// RMS behind, close to its bound of 0.39. The bits of an answer with drafts beside a pass are
+/// held by [`drafts_beside_a_pass_leave_the_bits_of_an_answer_written_alone`].
 fn assert_drafts_change_no_token(
     what: &str,
     path: &std::path::Path,
     prompt: &[u32],
     (plain, drafted): (&[u32], &[u32]),
-    probs: &[TokenProbs],
     chains: &[MtpDrafted],
 ) -> usize {
     assert_eq!(plain.len(), drafted.len(), "{what}: the answers' lengths");
     let parted = plain.iter().zip(drafted).position(|(a, b)| a != b);
-    let judged = parted.map_or(drafted.len(), |at| at + 1);
-    let within = chains_along(prompt, drafted, judged, chains);
-    let Some(parted) = parted else {
-        eprintln!(
-            "TIE {what}: the answers are the same over their {judged} tokens, {within} chains \
-             drafted along them"
-        );
-        return within;
-    };
-    let gguf = Gguf::open(path).unwrap();
-    let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
-    let reference = Reference::new(&c, &w);
-    let shared: Vec<u32> = prompt.iter().chain(&plain[..parted]).copied().collect();
-    let window = reference.window(&SequenceState::new(&c), &shared, LogitRows::Last).unwrap();
-    let logits = window.logits_of(shared.len() - 1).unwrap();
-    let (a, b) = (plain[parted], drafted[parted]);
-    let rms =
-        (logits.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / logits.len() as f64).sqrt();
-    let row = &probs[parted];
-    let best = row.alternatives.iter().map(|t| t.logprob).fold(row.logprob, f32::max);
-    let device = logprob_of(row, b).map(|lp| f64::from(best - lp) / rms.max(1e-30));
-    eprintln!(
-        "TIE {what}: the answers part at token {parted}, {within} chains drafted up to it: {a} \
-         without drafts, {b} with them; {b} is {:.3} of the RMS behind the reference's most \
-         likely token ({a} {:.3}), {device:.3?} behind the device's own without drafts",
-        behind_the_best(logits, b),
-        behind_the_best(logits, a),
-    );
-    let near = 3.0 * LOGIT_ERROR + 1e-2;
-    assert!(
-        is_near_best(b, logits, LOGIT_ERROR) || device.is_some_and(|d| d <= near),
-        "{what}: drafts changed token {parted} from {a} to {b}, which is no near tie of the \
-         reference's or the device's most likely token ({plain:?} against {drafted:?})"
-    );
+    let within = chains_along(prompt, drafted, chains);
+    match parted {
+        None => eprintln!("TIE {what}: the answers are the same, {within} chains drafted"),
+        Some(at) => eprintln!(
+            "TIE {what}: the answers part at token {at}, {} without drafts and {} with them; \
+             {within} chains drafted",
+            plain[at], drafted[at]
+        ),
+    }
+    let without = format!("{what}, without drafts");
+    assert_near_the_reference_after_drift(&without, path, prompt, plain);
+    assert_near_the_reference_after_drift(&format!("{what}, with drafts"), path, prompt, drafted);
     within
 }
 
@@ -965,7 +951,7 @@ fn declared(template: Option<&str>, chat: ChatOptions) -> Option<ChatFormat> {
     let gguf = Gguf::open(gguf_path(1)).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let opts = options(Placement::One, n_layer, 16, MAX_ROWS, MAX_ROWS);
-    Qwen4Exp::new(gguf, byte_tokenizer(template), "made", &devices, opts, CELLS)
+    Mixture::new(gguf, byte_tokenizer(template), "made", &devices, opts, CELLS)
         .unwrap()
         .with_chat_options(chat)
         .chat_format()
@@ -1039,7 +1025,7 @@ fn start_near(
     rows: (u32, u32),
     kv: CacheFormat,
     near: Option<u32>,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     start_near_serving(path, placement, rows, kv, near, Serve::Measured)
 }
 
@@ -1051,7 +1037,7 @@ fn start_near_serving(
     kv: CacheFormat,
     near: Option<u32>,
     serve: Serve,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     start_near_on(open_devices(placement), path, placement, rows, kv, near, serve, CELLS)
 }
 
@@ -1067,7 +1053,7 @@ fn start_near_on<D: GpuDevice>(
     near: Option<u32>,
     serve: Serve,
     cells: u32,
-) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
@@ -1081,7 +1067,7 @@ where
     opts.part.cells = cells;
     opts.serve = serve;
     let inner =
-        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, cells).unwrap());
+        Arc::new(Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, cells).unwrap());
     let config =
         RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
     let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::Off));
@@ -1240,15 +1226,15 @@ fn copies_of_far_blocks_change_no_token() {
 }
 
 /// Fills the tiers as [`warm`] does; whether every expert has a slot in VRAM.
-fn fill_every_slot<B: MixtureGpu>(model: &Qwen4Exp<B>) -> bool {
-    let n_experts = model.config().experts().count as u32;
+fn fill_every_slot<B: MixtureGpu>(model: &Mixture<B>) -> bool {
+    let n_experts = model.shape().experts().count as u32;
     model
         .fill(&mut |_| (0..n_experts).collect())
         .expect("the parts are open")
         .expect("the tiers fill");
     let (vram_slots, _, _) = model.expert_slots().expect("the parts are open");
     model.take_store_stats();
-    vram_slots >= model.config().n_layer * model.config().experts().count
+    vram_slots >= model.shape().n_layer() * model.shape().experts().count
 }
 
 /// [`k_and_v_beyond_vram_change_no_token`] on one Vulkan device (`ARES_TEST_VULKAN`): each
@@ -2202,7 +2188,7 @@ fn start_passing_near(
     pass_rows: u32,
     own: u32,
     near: Option<u32>,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     start_passing_near_with(path, placement, pass_rows, own, near, RuntimeConfig::default())
 }
 
@@ -2215,7 +2201,7 @@ fn start_passing_near_with(
     own: u32,
     near: Option<u32>,
     config: RuntimeConfig,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     let devices = open_devices(placement);
     start_passing_near_on(devices, path, placement, pass_rows, own, near, config)
 }
@@ -2229,7 +2215,7 @@ fn start_passing_near_on<D: GpuDevice>(
     own: u32,
     near: Option<u32>,
     config: RuntimeConfig,
-) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
@@ -2241,7 +2227,7 @@ where
     opts.serve = Serve::Measured;
     opts.part.near_pages = near;
     let inner =
-        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+        Arc::new(Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
     let config = RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..config };
     let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
     let mut gpu = GpuConfig::new(&config, &*model);
@@ -2274,7 +2260,7 @@ fn image() -> Arc<ImageInput> {
 /// The made-up model with images: the word `img` of a prompt is an image of [`IMAGE`]'s
 /// rows, which the tower of its first device part gives from `rows` (made up, as a
 /// projector would compute them).
-fn pictured(inner: &Arc<Qwen4Exp>, width: u32, rows: Arc<Vec<f32>>) -> Wrapped {
+fn pictured(inner: &Arc<Mixture>, width: u32, rows: Arc<Vec<f32>>) -> Wrapped {
     let part = inner.clone();
     made(inner, Cache::On)
         .encode(|prompt| {
@@ -2387,7 +2373,7 @@ fn a_wide_step_that_is_no_pass_says_how_far_it_has_got() {
         opts.pass_rows = 0;
         let gguf = Gguf::open(&path).unwrap();
         let inner = Arc::new(
-            Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap(),
+            Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap(),
         );
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (part, kept) = (inner.clone(), seen.clone());
@@ -2513,7 +2499,7 @@ fn a_prompt_with_an_image_read_layer_by_layer_gives_the_reference_answer() {
         opts.serve = Serve::Measured;
         let gguf = Gguf::open(&path).unwrap();
         let inner = Arc::new(
-            Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap(),
+            Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap(),
         );
         let config = RuntimeConfig {
             pages: 16,
@@ -2808,7 +2794,7 @@ fn a_dflash_drafter_is_refused_by_a_model_placed_for_passes() {
     let mut opts = options(Placement::One, n_layer, 16, MAX_ROWS, 64);
     opts.part.own_rows = 16;
     opts.pass_rows = 512;
-    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+    let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
     let Err(refused) = inner.with_dflash(small_dflash()) else {
         panic!("a model placed for passes took the DFlash drafter");
     };
@@ -3146,7 +3132,7 @@ fn an_engine_whose_device_fails_in_a_pass_leaves_the_devices_to_the_next() {
         let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
         opts.pass_rows = 512;
         let inner = Arc::new(
-            Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap(),
+            Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap(),
         );
         let config = RuntimeConfig {
             pages: 16,
@@ -3205,7 +3191,7 @@ fn start_shared(
     opts.stall = stall;
     opts.worker_lag = lag;
     let inner =
-        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+        Arc::new(Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
     let config = RuntimeConfig {
         pages: 16,
         cells_per_page: 128,
@@ -3406,7 +3392,7 @@ fn start_passing(
     pages: u32,
     pass_rows: u32,
     own: u32,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     start_serving(path, placement, pages, pass_rows, own, Serve::Measured, None)
 }
 
@@ -3527,7 +3513,7 @@ fn start_passing_wide(
     pass_rows: u32,
     own: u32,
     wide: u32,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     let devices = open_devices(placement);
     start_passing_wide_on(devices, path, placement, pages, pass_rows, own, wide, false)
 }
@@ -3545,7 +3531,7 @@ fn start_passing_wide_on<D: GpuDevice>(
     own: u32,
     wide: u32,
     mtp: bool,
-) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
@@ -3560,7 +3546,7 @@ where
         true => Serve::Stream,
         false => Serve::Measured,
     };
-    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, cells).unwrap();
+    let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, cells).unwrap();
     let inner = match mtp {
         true => inner.with_mtp(Gguf::open(draft_path(1)).unwrap()).expect("the MTP block fits"),
         false => inner,
@@ -3590,7 +3576,7 @@ fn start_serving(
     own: u32,
     serve: Serve,
     slot_bytes: Option<u64>,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     let config = RuntimeConfig::default();
     start_serving_with(path, placement, pages, pass_rows, own, serve, slot_bytes, config)
 }
@@ -3607,7 +3593,7 @@ fn start_serving_with(
     serve: Serve,
     slot_bytes: Option<u64>,
     config: RuntimeConfig,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     start_serving_with_lag(path, placement, pages, pass_rows, own, serve, slot_bytes, config, None)
 }
 
@@ -3623,7 +3609,7 @@ fn start_serving_with_lag(
     slot_bytes: Option<u64>,
     config: RuntimeConfig,
     lag: Option<WorkerLag>,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     let handing = HANDING.get();
     start_serving_handing(
         path, placement, pages, pass_rows, own, serve, slot_bytes, config, lag, handing,
@@ -3644,7 +3630,7 @@ fn start_serving_handing(
     config: RuntimeConfig,
     lag: Option<WorkerLag>,
     handing: HandOver,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     let devices = open_devices(placement);
     start_serving_on(
         devices, path, placement, pages, pass_rows, own, serve, slot_bytes, config, lag, handing,
@@ -3665,7 +3651,7 @@ fn start_serving_on<D: GpuDevice>(
     config: RuntimeConfig,
     lag: Option<WorkerLag>,
     handing: HandOver,
-) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
@@ -3681,7 +3667,7 @@ where
         opts.reserve = None;
     }
     let inner =
-        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+        Arc::new(Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
     let config = RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..config };
     let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
     let mut gpu = GpuConfig::new(&config, &*model);
@@ -3694,7 +3680,7 @@ where
 const LENT_ROWS: u32 = 32;
 
 /// The rows of a step the model takes, and those in its parts' own memory.
-fn runtime_rows<B: MixtureGpu>(model: &Qwen4Exp<B>) -> (u32, u32) {
+fn runtime_rows<B: MixtureGpu>(model: &Mixture<B>) -> (u32, u32) {
     (model.max_rows(), model.own_rows())
 }
 
@@ -3706,7 +3692,7 @@ fn start_lending(
     pages: u32,
     rows: u32,
     own: u32,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     start_lending_on(open_devices(placement), path, placement, pages, rows, own)
 }
 
@@ -3718,7 +3704,7 @@ fn start_lending_on<D: GpuDevice>(
     pages: u32,
     rows: u32,
     own: u32,
-) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
@@ -3727,7 +3713,7 @@ where
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, rows);
     opts.part.own_rows = own;
     let inner =
-        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+        Arc::new(Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
     let config =
         RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
     let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
@@ -4020,7 +4006,7 @@ impl Observer for Selection {
 /// drafts tokens the reference ranks far down.
 fn chains_against_the_reference(
     seed: u64,
-    chains: &[ares_model::qwen4exp::device::MtpDrafted],
+    chains: &[ares_model::mixture::MtpDrafted],
     prompt: &[u32],
     answer: &[u32],
 ) -> Judged {
@@ -4031,7 +4017,7 @@ fn chains_against_the_reference(
 /// cells of their sequence, when given (#327), in the reference as on the device.
 fn chains_against_the_reference_over(
     seed: u64,
-    chains: &[ares_model::qwen4exp::device::MtpDrafted],
+    chains: &[ares_model::mixture::MtpDrafted],
     prompt: &[u32],
     answer: &[u32],
     newest: Option<usize>,
@@ -4051,7 +4037,7 @@ fn chains_against_the_reference_over(
 fn chains_against_the_reference_at(
     path: &std::path::Path,
     draft: &std::path::Path,
-    chains: &[ares_model::qwen4exp::device::MtpDrafted],
+    chains: &[ares_model::mixture::MtpDrafted],
     prompt: &[u32],
     answer: &[u32],
     newest: Option<usize>,
@@ -4292,7 +4278,7 @@ fn start_window(
     placement: Placement,
     (near, pass): (Option<u32>, bool),
     window: MtpWindow,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     start_window_on(open_devices(placement), seed, placement, (near, pass), window)
 }
 
@@ -4303,7 +4289,7 @@ fn start_window_on<D: GpuDevice>(
     placement: Placement,
     (near, pass): (Option<u32>, bool),
     window: MtpWindow,
-) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
@@ -4323,7 +4309,7 @@ fn start_window_files_on<D: GpuDevice>(
     placement: Placement,
     (near, pass): (Option<u32>, bool),
     window: MtpWindow,
-) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
@@ -4339,7 +4325,7 @@ fn start_window_files_sized<D: GpuDevice>(
     (near, pass): (Option<u32>, bool),
     window: MtpWindow,
     slot_bytes: Option<u64>,
-) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
@@ -4359,7 +4345,7 @@ where
     }
     opts.part.near_pages = near;
     opts.part.mtp_window = window;
-    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+    let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
     let inner = inner.with_mtp(Gguf::open(files.1).unwrap()).expect("the block fits");
     let inner = Arc::new(inner);
     let config = RuntimeConfig {
@@ -4384,7 +4370,7 @@ where
 fn drafts_what_the_reference_drafts<B: MixtureGpu>(
     what: &str,
     runtime: Runtime,
-    model: &Qwen4Exp<B>,
+    model: &Mixture<B>,
 ) {
     drafts_what_the_reference_drafts_over(what, runtime, model, &prompt(21, 3), (None, true));
 }
@@ -4395,7 +4381,7 @@ fn drafts_what_the_reference_drafts<B: MixtureGpu>(
 fn drafts_what_the_reference_drafts_over<B: MixtureGpu>(
     what: &str,
     runtime: Runtime,
-    model: &Qwen4Exp<B>,
+    model: &Mixture<B>,
     prompt: &[u32],
     (newest, all_hit): (Option<usize>, bool),
 ) {
@@ -4476,12 +4462,12 @@ fn the_mtp_block_of_a_file_of_the_forks_names_drafts_what_the_reference_drafts()
     }
 }
 
-/// What says the model's memory is free ([`Qwen4Exp::gone`]: the model, and its flow with the
+/// What says the model's memory is free ([`Mixture::gone`]: the model, and its flow with the
 /// slots of experts in VRAM and the RAM tier) says so only once the last thread that held it lets
 /// go, on that thread, and the devices' memory is back by then. An unload counts what came back
 /// after these, and the watches of the machine's and the devices' memory hold the flow a moment
 /// after the runtime's last handle and the model have gone (GitHub issue #157): here another
-/// thread holds the flow as such a look does ([`Qwen4Exp::hold_tiers`]).
+/// thread holds the flow as such a look does ([`Mixture::hold_tiers`]).
 #[test]
 fn the_models_memory_is_back_when_its_watches_say_it_is_gone() {
     if !enabled() {
@@ -4588,7 +4574,7 @@ where
     // Every miss uploaded: which ones the CPU would take depends on the times it measures, and
     // its 8-bit rows move a made-up model's near ties.
     opts.serve = Serve::Stream;
-    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+    let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
         .unwrap()
         .with_mtp(Gguf::open(draft_path(1)).unwrap())
         .expect("the MTP block fits");
@@ -4727,7 +4713,7 @@ fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
             // the answers sooner, for reasons that are not the drafts.
             opts.serve = Serve::Cpu;
             let mut inner =
-                Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+                Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
             if draft {
                 inner = inner.with_mtp(Gguf::open(draft_path(1)).unwrap()).expect("the block fits");
             }
@@ -4749,15 +4735,14 @@ fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
                 runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
             }
             model.take_mtp_chains();
-            let sampling = if draft { Sampling::default() } else { probed() };
-            let answer = ask_sampled(&runtime, 1, &prompt, 40, sampling, true);
+            let (answer, _) = ask_sampled(&runtime, 1, &prompt, 40, Sampling::default(), draft);
             let chains = model.take_mtp_chains();
             let stats = model.take_store_stats().expect("the parts are open");
             runtime.shutdown();
             (answer, chains, stats)
         };
-        let ((plain, probs), _, _) = run(false);
-        let ((drafted, _), chains, stats) = run(true);
+        let (plain, _, _) = run(false);
+        let (drafted, chains, stats) = run(true);
         eprintln!(
             "RES {placement:?}: {} loans, {} of the block's slots lent, {} chains",
             stats.scratch_loans,
@@ -4769,16 +4754,107 @@ fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
         assert!(chains.len() >= 20, "{placement:?}: the block drafts after the pass");
         let what = format!("{placement:?}");
         let answers = (&plain[..], &drafted[..]);
-        let judged =
-            assert_drafts_change_no_token(&what, &gguf_path(1), &prompt, answers, &probs, &chains);
-        assert!(judged > 0, "{placement:?}: no chain drafted within the tokens judged");
+        let along = assert_drafts_change_no_token(&what, &gguf_path(1), &prompt, answers, &chains);
+        assert!(along > 0, "{placement:?}: no chain drafted along the answer");
     }
 }
 
+/// What [`beside_a_pass`] saw: the answers to the long prompt (when there was one) and to the
+/// short one, the chains of the MTP block, and what the store and the conductor counted.
+struct Beside {
+    long: Option<Said>,
+    short: Said,
+    chains: Vec<MtpDrafted>,
+    stats: ares_runtime::expert_store::StoreStats,
+    paused: u64,
+    /// The most rows of a prompt that one pass reads: what the devices can lend for.
+    pass_rows: usize,
+}
+
+/// A short request that writes 120 tokens, alone or beside another's prompt: the long prompt
+/// comes first and is read alone in a pass; the short request comes 5 ms later, the pass pauses
+/// for it, and then goes on in pieces of a millisecond (`piece_ms`) with the short one's steps
+/// between them. With the MTP block when `draft`; the misses are served as `serve` says.
+///
+/// On a busy machine the 5 ms may pass before the conductor has begun the pass: it then has both
+/// requests at once and reads them in steps. That is another scene, so it is set up again, twice
+/// at most.
+fn beside_a_pass(
+    placement: Placement,
+    serve: Serve,
+    draft: bool,
+    long: Option<&[u32]>,
+    short: &[u32],
+) -> Beside {
+    let run = || beside_a_pass_once(placement, serve, draft, long, short);
+    let missed = |run: &Beside| long.is_some() && (run.stats.scratch_loans == 0 || run.paused == 0);
+    let mut last = run();
+    for _ in 0..2 {
+        if missed(&last) {
+            eprintln!("RES {placement:?}: the short request met no pass, once more");
+            last = run();
+        }
+    }
+    last
+}
+
+/// One run of [`beside_a_pass`], whatever became of its scene.
+fn beside_a_pass_once(
+    placement: Placement,
+    serve: Serve,
+    draft: bool,
+    long: Option<&[u32]>,
+    short: &[u32],
+) -> Beside {
+    let devices = open_devices(placement);
+    let gguf = Gguf::open(gguf_path(1)).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
+    opts.pass_rows = 512;
+    opts.serve = serve;
+    let mut inner =
+        Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+    if draft {
+        inner = inner.with_mtp(Gguf::open(draft_path(1)).unwrap()).expect("the block fits");
+    }
+    let model = Arc::new(inner);
+    let config = RuntimeConfig {
+        pages: 16,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        window_rows: 8,
+        warm_up: false,
+        piece_ms: 1.0,
+        ..RuntimeConfig::default()
+    };
+    let wrapped: Arc<dyn Model> = Arc::new(made(&model, Cache::Off));
+    let mut gpu = GpuConfig::new(&config, &*wrapped);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("it starts");
+    if draft {
+        runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
+    }
+    let read = long.map(|long| {
+        let read = submit_sampled(&runtime, 1, long, 8, probed(), draft);
+        std::thread::sleep(Duration::from_millis(5));
+        read
+    });
+    let written = submit_sampled(&runtime, 2, short, 120, probed(), draft);
+    let wait = |rx: mpsc::Receiver<Result<Said, String>>| {
+        rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time").unwrap()
+    };
+    let (long, short) = (read.map(wait), wait(written));
+    let chains = model.take_mtp_chains();
+    let stats = model.take_store_stats().expect("the parts are open");
+    let paused = runtime.snapshot().expect("the runtime is running").counters.steps_paused;
+    let pass_rows = model.max_rows() as usize;
+    runtime.shutdown();
+    Beside { long, short, chains, stats, paused, pass_rows }
+}
+
 /// A sequence that generates with the MTP block while another's prompt is read in a pass beside
-/// it: the long prompt comes first and is read alone in a pass, whose loan takes the block's
-/// slots; a short request comes 5 ms later, the pass pauses for it, and then goes on in pieces
-/// of a millisecond (`piece_ms`) with the short one's steps between them. While the loan holds
+/// it ([`beside_a_pass`]), whose loan takes the block's slots. While the loan holds
 /// the block's slots the model says its drafters are paused (`Flow::drafter_lent`,
 /// `Model::drafters_paused`), so no step that only drafts begins (`StoreStats::drafting_on_loan`:
 /// its links would find none of the block's experts and every draft would be rejected); once
@@ -4792,54 +4868,11 @@ fn a_sequence_beside_a_pass_drafts_with_the_mtp_block_only_while_its_slots_are_n
     let long = prompt(300, 3);
     let short = prompt(12, 8);
     for placement in placements() {
-        let run = |draft: bool| {
-            let devices = open_devices(placement);
-            let gguf = Gguf::open(gguf_path(1)).unwrap();
-            let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
-            let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
-            opts.pass_rows = 512;
-            // Every miss on the CPU: the measured choice goes by the times of the day and parts
-            // the answers sooner, for reasons that are not the drafts.
-            opts.serve = Serve::Cpu;
-            let mut inner =
-                Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
-            if draft {
-                inner = inner.with_mtp(Gguf::open(draft_path(1)).unwrap()).expect("the block fits");
-            }
-            let model = Arc::new(inner);
-            let config = RuntimeConfig {
-                pages: 16,
-                cells_per_page: 128,
-                max_slots: SLOTS,
-                window_rows: 8,
-                warm_up: false,
-                piece_ms: 1.0,
-                ..RuntimeConfig::default()
-            };
-            let wrapped: Arc<dyn Model> = Arc::new(made(&model, Cache::Off));
-            let mut gpu = GpuConfig::new(&config, &*wrapped);
-            gpu.ram_limit += 256 << 20;
-            gpu.vram_headroom = 512 << 20;
-            let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("it starts");
-            if draft {
-                runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
-            }
-            let sampling = || if draft { Sampling::default() } else { probed() };
-            let read = submit_sampled(&runtime, 1, &long, 8, sampling(), true);
-            std::thread::sleep(Duration::from_millis(5));
-            let generating = submit_sampled(&runtime, 2, &short, 120, sampling(), true);
-            let wait = |rx: mpsc::Receiver<Result<Said, String>>| {
-                rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time").unwrap()
-            };
-            let answers = (wait(read), wait(generating));
-            let chains = model.take_mtp_chains();
-            let stats = model.take_store_stats().expect("the parts are open");
-            let paused = runtime.snapshot().expect("the runtime is running").counters.steps_paused;
-            runtime.shutdown();
-            (answers, chains, stats, paused)
-        };
-        let (plain, _, _, _) = run(false);
-        let (drafted, chains, stats, paused) = run(true);
+        // Every miss on the CPU: the measured choice goes by the times of the day, and a loan
+        // takes the block's slots only in a store with the CPU half.
+        let plain = beside_a_pass(placement, Serve::Cpu, false, Some(&long), &short);
+        let drafted = beside_a_pass(placement, Serve::Cpu, true, Some(&long), &short);
+        let (chains, stats, paused) = (&drafted.chains, &drafted.stats, drafted.paused);
         // The short request's chains: those of the slot with the most.
         let slot =
             (0..SLOTS).max_by_key(|s| chains.iter().filter(|c| c.slot == *s).count()).unwrap_or(0);
@@ -4862,20 +4895,120 @@ fn a_sequence_beside_a_pass_drafts_with_the_mtp_block_only_while_its_slots_are_n
         );
         assert!(first.is_some(), "{placement:?}: the block drafts nothing after the loan");
         let what = format!("{placement:?}, the long prompt");
-        let answers = (&plain.0.0[..], &drafted.0.0[..]);
-        assert_drafts_change_no_token(&what, &gguf_path(1), &long, answers, &plain.0.1, &chains);
+        let read = |run: &Beside| run.long.as_ref().expect("an answer to it").0.clone();
+        let answers = (&read(&plain)[..], &read(&drafted)[..]);
+        assert_drafts_change_no_token(&what, &gguf_path(1), &long, answers, chains);
         let what = format!("{placement:?}, the short one");
-        let answers = (&plain.1.0[..], &drafted.1.0[..]);
-        let judged = assert_drafts_change_no_token(
-            &what,
-            &gguf_path(1),
-            &short,
-            answers,
-            &plain.1.1,
-            &chains,
-        );
-        assert!(judged > 0, "{placement:?}: no chain drafted within the tokens judged");
+        let answers = (&plain.short.0[..], &drafted.short.0[..]);
+        let along = assert_drafts_change_no_token(&what, &gguf_path(1), &short, answers, chains);
+        assert!(along > 0, "{placement:?}: no chain drafted along the answer");
     }
+}
+
+/// Drafts of the MTP block beside a pass that pauses and goes on ([`beside_a_pass`]) leave an
+/// answer the bits it has alone and without drafts, in every placement: the probabilities of the
+/// 8 most likely tokens of each of its 120 rows are the same to the bit. Every draft that is
+/// rejected (nearly all of a made-up block's) is taken back, then, from the keys and values, the
+/// recurrent state, the indexer's keys and the n-gram history, and no row reads what the pass
+/// left.
+///
+/// What would round otherwise is kept out. Every miss is uploaded, so the device computes every
+/// expert, wherever it lay. One pass reads the long prompt whole: rows that did not fit in it
+/// would be read in steps that the short request's rows ride in, sixteen rows on the many-row
+/// kernels, 3e-3 from what those rows are alone.
+#[test]
+fn drafts_beside_a_pass_leave_the_bits_of_an_answer_written_alone() {
+    if !enabled() {
+        return;
+    }
+    let short = prompt(12, 8);
+    for placement in placements() {
+        let run = |draft, long| beside_a_pass(placement, Serve::Stream, draft, long, &short);
+        let (alone, drafted) = (run(false, None), run(true, None));
+        let mut long = prompt(300, 3);
+        long.truncate(alone.pass_rows.min(drafted.pass_rows));
+        assert!(long.len() > 64, "{placement:?}: a pass of {} rows", long.len());
+        let (beside, both) = (run(false, Some(&long)), run(true, Some(&long)));
+        let bits = |said: &Said| -> Vec<Vec<(u32, u32)>> {
+            let row = |p: &TokenProbs| {
+                p.alternatives.iter().map(|t| (t.token, t.logprob.to_bits())).collect()
+            };
+            said.1.iter().map(row).collect()
+        };
+        let want = bits(&alone.short);
+        assert_eq!(want.len(), 120, "{placement:?}: a row of each token");
+        for (what, run) in [("beside", &beside), ("drafted", &drafted), ("drafted beside", &both)] {
+            let (stats, chains) = (&run.stats, run.chains.len());
+            eprintln!(
+                "RES {placement:?}, {what} a pass of {} rows: {} loans, {} steps paused, \
+                 {chains} chains",
+                long.len(),
+                stats.scratch_loans,
+                run.paused
+            );
+            if run.long.is_some() {
+                assert!(stats.scratch_loans >= 1, "{placement:?}, {what}: no pass ran");
+                assert!(run.paused >= 1, "{placement:?}, {what}: the pass never paused");
+            }
+            assert_eq!(chains >= 20, what != "beside", "{placement:?}, {what}: {chains} chains");
+            let got = bits(&run.short);
+            let parted = want.iter().zip(&got).position(|(a, b)| a != b);
+            assert_eq!(parted, None, "{placement:?}, {what}: the first row with other bits");
+            assert_eq!(run.short.0, alone.short.0, "{placement:?}, {what}: the tokens");
+        }
+    }
+}
+
+/// A row of the made-up model that chooses its cells at a near tie of the indexer's scores
+/// decides between two tokens far apart, with no draft and no device (on the host): the 33rd
+/// token after `prompt(12, 8)` is 66 by the exact reference and 55 by the one rounding as the
+/// kernels do, each far behind the other's, and the exact reference with the two blocks swapped
+/// has 55 too. So two runs of a device may part there, and
+/// [`assert_drafts_change_no_token`] takes either (until 2026-12-26 it took a token with drafts
+/// only at a near tie of the exact reference or of the device's own run without them, and failed
+/// about one run in five).
+#[test]
+fn the_block_a_row_reads_at_a_near_tie_decides_its_token_without_any_draft() {
+    let written = [
+        32, 70, 31, 59, 36, 70, 13, 6, 36, 70, 2, 2, 56, 1, 24, 60, 20, 36, 50, 36, 89, 89, 40, 2,
+        2, 39, 90, 39, 75, 79, 35, 41,
+    ];
+    let (exact_token, rounded_token) = (66, 55);
+    // A file of its own: a run on the GPUs may have [`gguf_path`]'s mapped meanwhile.
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-near-tie.gguf");
+    std::fs::write(&path, model(1).bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0))
+        .expect("the test directory is writable");
+    let short = prompt(12, 8);
+    let gguf = Gguf::open(&path).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let all: Vec<u32> = short.iter().chain(&written).copied().collect();
+    let behind = |reference: Reference<'_, '_>, seen: &mut dyn Observer| {
+        let window = reference
+            .window_observed(&SequenceState::new(&c), &all, LogitRows::Last, seen)
+            .unwrap();
+        let logits = window.logits_of(all.len() - 1).unwrap();
+        [exact_token, rounded_token].map(|token| behind_the_best(logits, token))
+    };
+    let mut seen = ares_model::qwen4exp::reference::Recorder::default();
+    let exact = behind(Reference::new(&c, &w), &mut seen);
+    let rounding = Reference::new(&c, &w).round_activations(&RoundedPart::ALL);
+    let rounded = behind(rounding, &mut ());
+    assert!(exact[0] == 0.0 && exact[1] > 0.4, "exact: {exact:?}");
+    assert!(rounded[1] == 0.0 && rounded[0] > 0.2, "rounding as the kernels do: {rounded:?}");
+    // The last row's choice in the first attention layer is the near tie.
+    let layer = (0..c.n_layer).find(|l| c.is_attention(*l)).expect("an attention layer");
+    let (cells, scores) = &seen.selection[&(layer, all.len() - 1)];
+    let ties = selection_near_ties(c.indexer.block, cells, scores, 1e-2);
+    let &(a, b) = ties.first().expect("a choice between blocks whose scores nearly tie");
+    let swapped = behind(Reference::new(&c, &w).swap_blocks(layer, a, b), &mut ());
+    assert!(swapped[1] == 0.0 && swapped[0] > 0.2, "blocks {a} and {b} swapped: {swapped:?}");
+    // Both answers pass the judge of a parting, and a token that is neither's does not.
+    let answer = |token: u32| -> Vec<u32> { written.iter().copied().chain([token]).collect() };
+    let (plain, drafted) = (answer(exact_token), answer(rounded_token));
+    assert_drafts_change_no_token("the near tie", &path, &short, (&plain, &drafted), &[]);
+    let wrong = judge("a wrong token", &path, &short, &answer(short[0]), true).unwrap_err();
+    assert!(wrong.contains("a wrong token: token 32"), "{wrong}");
 }
 
 /// A sequence that writes with the MTP block beside another's prompt, on one Vulkan device
@@ -4900,7 +5033,7 @@ fn a_sequence_beside_a_long_prompt_answers_as_the_reference_on_vulkan() {
         // A loan takes the block's slots only in a store with the CPU half.
         opts.serve = if pass { Serve::Cpu } else { Serve::Stream };
         let devices = vec![device.clone()];
-        let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+        let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
             .unwrap()
             .with_mtp(Gguf::open(draft_path(1)).unwrap())
             .expect("the block fits");
@@ -5040,7 +5173,7 @@ const SLICE: u32 = 196;
 /// The model of `runtime`, whose steps have [`SLICE`] rows, reads a prompt of 420 tokens and
 /// drafts with its MTP block, which writes every cell of the prompt in launches of an eighth of
 /// those rows; its chains draft what the reference's draft. Shuts the runtime down.
-fn the_block_follows_slices<B: MixtureGpu>(what: &str, runtime: Runtime, model: &Qwen4Exp<B>) {
+fn the_block_follows_slices<B: MixtureGpu>(what: &str, runtime: Runtime, model: &Mixture<B>) {
     let prompt = prompt(420, 9);
     warm(model);
     model.take_mtp_chains();
@@ -5279,7 +5412,7 @@ fn drafts_change_no_token_in_any_placement() {
 /// VRAM: the K and V of every other page, the model's and the block's, lie in page-locked
 /// host memory, as a mixture is served where no page pays to stay in VRAM
 /// (`ares_runtime::worth::near_pages`).
-fn start_far(seed: u64, placement: Placement, draft: bool) -> (Runtime, Arc<Qwen4Exp>) {
+fn start_far(seed: u64, placement: Placement, draft: bool) -> (Runtime, Arc<Mixture>) {
     start_far_on(open_devices(placement), seed, placement, draft)
 }
 
@@ -5289,7 +5422,7 @@ fn start_far_on<D: GpuDevice>(
     seed: u64,
     placement: Placement,
     draft: bool,
-) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
@@ -5299,7 +5432,7 @@ where
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, MAX_ROWS);
     opts.part.near_pages = Some(1);
     let mut inner =
-        Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+        Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
     if draft {
         inner = inner.with_mtp(Gguf::open(draft_path(seed)).unwrap()).expect("the MTP block fits");
     }
@@ -5353,7 +5486,7 @@ fn drafts_with_the_blocks_k_and_v_in_ram_change_no_token_on_vulkan() {
 /// VRAM, without drafts and with: what differs.
 fn far_drafts_change_no_token<B: MixtureGpu>(
     what: &str,
-    start: impl Fn(bool) -> (Runtime, Arc<Qwen4Exp<B>>),
+    start: impl Fn(bool) -> (Runtime, Arc<Mixture<B>>),
 ) -> Vec<String> {
     let first = prompt(300, 7);
     let mut failures = Vec::new();
@@ -5459,7 +5592,7 @@ fn start_flash_with(
     draft: Option<&std::path::Path>,
     dflash: Option<Arc<ares_model::dflash::File>>,
     vocabulary: Option<&[u32]>,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     let placement = if device_count().expect("the CUDA driver") >= 2 {
         Placement::Shared
     } else {
@@ -5477,7 +5610,7 @@ fn start_flash_on<D: GpuDevice>(
     draft: Option<&std::path::Path>,
     dflash: Option<Arc<ares_model::dflash::File>>,
     vocabulary: Option<&[u32]>,
-) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
@@ -5488,7 +5621,7 @@ where
     opts.reserve = None;
     opts.spread = if placement == Placement::Shared { Spread::Auto } else { Spread::Layers };
     let mut inner =
-        Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+        Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
     if let Some(draft) = draft {
         inner = inner.with_mtp(Gguf::open(draft).unwrap()).expect("the MTP block fits");
     }
@@ -5720,7 +5853,7 @@ fn flash_next_writes_with_dflash_drafts_what_it_writes_without() {
 }
 
 /// Flash-Next on the first card with its DFlash drafter on the second
-/// (`Qwen4Exp::with_draft_device`) writes with its drafts, greedy, what it writes
+/// (`Mixture::with_draft_device`) writes with its drafts, greedy, what it writes
 /// without, as it does with the drafter beside the head on the same card, and its drafts
 /// are accepted. The card alone holds a part of the experts, and every step uploads what it
 /// misses in rounds whose sums are added in the order the experts arrive: a window's rows
@@ -5908,7 +6041,7 @@ fn start_flash_one(
     path: &std::path::Path,
     file: Arc<ares_model::dflash::File>,
     away: bool,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     let other = away.then(|| Device::open(1, Wait::Spin).expect("open the second device"));
     start_flash_one_on(open_devices(Placement::One), other, path, file)
 }
@@ -5920,7 +6053,7 @@ fn start_flash_one_on<D: GpuDevice>(
     other: Option<D>,
     path: &std::path::Path,
     file: Arc<ares_model::dflash::File>,
-) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
@@ -5930,7 +6063,7 @@ where
     opts.serve = Serve::Stream;
     opts.reserve = None;
     opts.spread = Spread::Layers;
-    let mut inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+    let mut inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
         .unwrap()
         .with_dflash(file)
         .expect("the DFlash drafter fits");
@@ -5954,14 +6087,14 @@ where
 }
 
 /// The runtime over the made-up model on the first card with the made-up DFlash drafter: beside
-/// the head, or with `away` on the second card (`Qwen4Exp::with_draft_device`). Steps of up to
+/// the head, or with `away` on the second card (`Mixture::with_draft_device`). Steps of up to
 /// `rows` rows, sequences of up to `cells` cells; windows of four rows, the drafter's block.
 fn start_dflash(
     path: &std::path::Path,
     file: Arc<ares_model::dflash::File>,
     away: bool,
     shape: (u32, u32),
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     start_dflash_window(path, file, away, shape, 4)
 }
 
@@ -5971,7 +6104,7 @@ fn start_dflash_window(
     away: bool,
     shape: (u32, u32),
     window_rows: u32,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     let devices = open_devices(Placement::One);
     let other = away.then(|| Device::open(1, Wait::Spin).expect("open the second device"));
     start_dflash_with(devices, other, path, file, shape, window_rows)
@@ -5986,7 +6119,7 @@ fn start_dflash_with<D: GpuDevice>(
     file: Arc<ares_model::dflash::File>,
     (rows, cells): (u32, u32),
     window_rows: u32,
-) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
+) -> (Runtime, Arc<Mixture<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
 {
@@ -5994,7 +6127,7 @@ where
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(Placement::One, n_layer, 16, MAX_ROWS, rows);
     opts.part.cells = cells;
-    let mut inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, cells)
+    let mut inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, cells)
         .unwrap()
         .with_dflash(file)
         .expect("the drafter fits the model");
@@ -6019,7 +6152,7 @@ where
 
 /// The model's reports have what the load of its made-up drafter measured, once: a mixture
 /// measures no table of the device layout itself, so the drafter's Q8_0 is its own.
-fn assert_drafter_layouts_reported<B: MixtureGpu>(model: &Qwen4Exp<B>) {
+fn assert_drafter_layouts_reported<B: MixtureGpu>(model: &Mixture<B>) {
     let loads: Vec<_> = model.reports().into_iter().filter_map(|r| r.dflash).collect();
     let [load] = loads.as_slice() else { panic!("one part drives the drafter: {loads:?}") };
     eprintln!("RES the drafter's layouts: {load:?}");
@@ -6184,7 +6317,7 @@ const TREE_SLOT_BYTES: u64 = 5 << 20;
 /// A mixture's own MTP block drafts best-first trees from the sampler's candidates (no tree of
 /// the test's): they change no token of a greedy answer, a tree segment runs, and its accepted
 /// path is carried into the next step. `runtime` is over [`tree_files`]; shuts it down.
-fn mtp_tree_answers_unchanged<B: MixtureGpu>(runtime: Runtime, model: &Qwen4Exp<B>, what: &str) {
+fn mtp_tree_answers_unchanged<B: MixtureGpu>(runtime: Runtime, model: &Mixture<B>, what: &str) {
     warm(model);
     mtp_tree_answers(runtime, model, what);
 }
@@ -6193,7 +6326,7 @@ fn mtp_tree_answers_unchanged<B: MixtureGpu>(runtime: Runtime, model: &Qwen4Exp<
 /// may lack a slot in VRAM): what the store counted over the answers with trees.
 fn mtp_tree_answers<B: MixtureGpu>(
     runtime: Runtime,
-    model: &Qwen4Exp<B>,
+    model: &Mixture<B>,
     what: &str,
 ) -> ares_runtime::expert_store::StoreStats {
     let prompts: Vec<Vec<u32>> = (0..12).map(|i| prompt(40, 3 + i * 7)).collect();
@@ -6452,7 +6585,7 @@ fn an_mtp_tree_in_a_mixture_accepts_a_branched_path_past_one_draft() {
     let gguf = Gguf::open(&path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let opts = options(Placement::One, n_layer, 16, MAX_ROWS, MAX_ROWS);
-    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+    let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
         .unwrap()
         .with_mtp(Gguf::open(draft_path(48)).unwrap())
         .expect("the block fits");
@@ -6518,7 +6651,7 @@ fn a_dflash_tree_in_a_mixture_commits_a_branched_multi_row_path() {
     let gguf = Gguf::open(&path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let opts = options(Placement::One, n_layer, 16, MAX_ROWS, MAX_ROWS);
-    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+    let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
         .unwrap()
         .with_dflash(small_dflash())
         .expect("the drafter fits the model");
@@ -7002,23 +7135,23 @@ fn the_ram_tier_gives_its_memory_back_to_the_system_and_takes_it_again() {
 /// [`start`] for a model that keeps the usage profile of its experts in
 /// `dir`, whose misses are all uploaded (the CPU's arithmetic is not the
 /// device's, and a run that misses less would compute other experts there).
-fn start_profiled(placement: Placement, dir: &std::path::Path) -> (Runtime, Arc<Qwen4Exp>) {
+fn start_profiled(placement: Placement, dir: &std::path::Path) -> (Runtime, Arc<Mixture>) {
     start_stoppable(placement, dir, Arc::default())
 }
 
 /// [`start_profiled`] for a model whose fills of the tiers end once `stop` is
-/// set ([`Qwen4Exp::with_stop`]).
+/// set ([`Mixture::with_stop`]).
 fn start_stoppable(
     placement: Placement,
     dir: &std::path::Path,
     stop: Arc<AtomicBool>,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     let devices = open_devices(placement);
     let gguf = Gguf::open(gguf_path(1)).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(placement, n_layer, 16, MAX_ROWS, MAX_ROWS);
     opts.serve = Serve::Stream;
-    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+    let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
         .unwrap()
         .with_usage_profile(dir, Arc::new(|line| eprintln!("LOG {line}")))
         .with_stop(stop);
@@ -7043,7 +7176,7 @@ fn start_stoppable(
 /// did. What the store keeps of an idle engine changes no answer.
 #[test]
 fn the_usage_profile_outlives_the_engine_and_fills_the_tiers() {
-    use ares_model::qwen4exp::device::{IDLE_AFTER, ProfileFound};
+    use ares_model::mixture::{IDLE_AFTER, ProfileFound};
     if !enabled() {
         return;
     }
@@ -7099,7 +7232,7 @@ fn the_usage_profile_outlives_the_engine_and_fills_the_tiers() {
 /// not wait for the drive). The answers stay what they were.
 #[test]
 fn a_stop_ends_the_fills_of_the_tiers() {
-    use ares_model::qwen4exp::device::{IDLE_AFTER, ProfileFound};
+    use ares_model::mixture::{IDLE_AFTER, ProfileFound};
     if !enabled() {
         return;
     }
@@ -7177,7 +7310,7 @@ fn the_mtp_block_of_the_model_file_and_a_draft_vocabulary_change_no_token() {
     let gguf = Gguf::open(gguf_path(seed)).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let opts = options(placement, n_layer, 16, MAX_ROWS, MAX_ROWS);
-    let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
+    let inner = Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS)
         .unwrap()
         .with_mtp(Gguf::open(draft_path(seed)).unwrap())
         .expect("the MTP block fits")
@@ -7297,7 +7430,7 @@ fn qwen4_35b_answers_within_the_measured_drift_from_the_reference_in_every_place
             (opts.reserve, opts.serve, opts.cpu_workers) = (None, serve, None);
             let started = std::time::Instant::now();
             let inner = Arc::new(
-                Qwen4Exp::new(
+                Mixture::new(
                     Gguf::open(&path).unwrap(),
                     byte_tokenizer(None),
                     "made",
@@ -7471,7 +7604,7 @@ fn a_sequence_the_model_finds_misplaced_ends_its_request_alone() {
         opts.part.max_slots = 3;
         let gguf = Gguf::open(&path).unwrap();
         let inner = Arc::new(
-            Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap(),
+            Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap(),
         );
         let part = inner.clone();
         let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On).open(move |cx| {
@@ -7566,7 +7699,7 @@ fn a_wide_step_that_picks_an_expert_beyond_f16_ends_only_its_request() {
         opts.serve = Serve::Stream;
         let gguf = Gguf::open(&path).unwrap();
         let inner = Arc::new(
-            Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap(),
+            Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap(),
         );
         let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::Off));
         let config = RuntimeConfig {
@@ -7722,14 +7855,14 @@ fn start_lora(
     placement: Placement,
     pages: u32,
     lora: Arc<LoraSet>,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     let devices = open_devices(placement);
     let gguf = Gguf::open(gguf_path(seed)).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, MAX_ROWS);
     opts.part.lora = Some(lora);
     let inner =
-        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+        Arc::new(Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
     let config =
         RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
     let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
@@ -7746,7 +7879,7 @@ fn start_lending_lora(
     rows: u32,
     own: u32,
     lora: Arc<LoraSet>,
-) -> (Runtime, Arc<Qwen4Exp>) {
+) -> (Runtime, Arc<Mixture>) {
     let devices = open_devices(placement);
     let gguf = Gguf::open(path).unwrap();
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
@@ -7755,7 +7888,7 @@ fn start_lending_lora(
     opts.part.own_rows = own;
     opts.part.lora = Some(lora);
     let inner =
-        Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
+        Arc::new(Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
     let config =
         RuntimeConfig { pages, cells_per_page: 128, max_slots: SLOTS, ..RuntimeConfig::default() };
     let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::Off));
@@ -7832,7 +7965,7 @@ fn two_devices_on_every_layer_refuse_an_adapter_on_a_mixer() {
     let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
     let mut opts = options(Placement::Shared, n_layer, 16, MAX_ROWS, MAX_ROWS);
     opts.part.lora = Some(set);
-    let refused = match Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS) {
+    let refused = match Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS) {
         Ok(_) => panic!("a split of every layer with an adapter on a mixer is refused"),
         Err(refused) => refused,
     };

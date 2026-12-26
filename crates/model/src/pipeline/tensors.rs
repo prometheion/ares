@@ -1,18 +1,20 @@
-//! The tensors of a dense model by role, the other half of its description beside
+//! The tensors of a model by role, the other half of its description beside
 //! [`Shape`](super::Shape). A role a model may lack is an `Option`: there is no second flag that
-//! could disagree. An architecture fills the table from its file (`qwen35::Weights` turns into it); the names in
-//! the file and the checks of their shapes are the architecture's. How a role is laid out on a
-//! device and cut under a split (rows by heads, columns, whole) is the pipeline's, from the
-//! role's kind (`load.rs`, `placement.rs`).
+//! could disagree. An architecture fills the table from its file (`qwen35::Weights` and
+//! `qwen4exp::Weights` turn into it); the names in the file and the checks of their shapes are the
+//! architecture's. How a role is laid out on a device and cut under a split (rows by heads,
+//! columns, whole) is the pipeline's, from the role's kind (`load.rs`, `placement.rs`).
 //!
 //! Matrices stay as the stored blocks, borrowed from the file; the small vectors (norms, the
 //! convolution, the decay's parameters) are `f32`.
 
 use std::ops::Range;
 
-use crate::files::Matrix;
+use super::shape::Experts;
+use crate::files::{ExpertStack, Matrix};
 
-/// Every tensor of a dense model that the pipeline reads.
+/// Every tensor of a model that its pipeline reads. The rows of an n-gram table are none of them
+/// ([`super::shape::Lookup::TABLE`]).
 #[derive(Clone, Debug)]
 pub struct Tensors<'g> {
     /// The token embedding table, `n_vocab` rows of `n_embd`.
@@ -24,7 +26,9 @@ pub struct Tensors<'g> {
     pub output: Option<Matrix<'g>>,
     /// The layers, [`super::Shape::n_layer`] of them.
     pub layers: Vec<LayerTensors<'g>>,
-    /// The MTP layer (the model's next-token-prediction block), when it has one.
+    /// The MTP layer (the model's next-token-prediction block), when a dense model has one. The
+    /// block of a mixture is read when it is to draft
+    /// ([`Architecture::block_of`](crate::architectures::Architecture::block_of)).
     pub mtp: Option<DraftBlock<'g>>,
     /// The stream mixer in front of the head, for a residual of several streams
     /// ([`super::Shape::n_stream`]); its read norms the streams, and `output_norm` is empty.
@@ -55,10 +59,12 @@ pub struct LayerTensors<'g> {
     pub post_ffn_norm: Option<Vec<f32>>,
     /// The mixer: a recurrent block or attention.
     pub mixer: MixerTensors<'g>,
-    /// The feed-forward part.
-    pub ffn: FfnTensors<'g>,
+    /// The feed-forward part: a dense one or a mixture of experts.
+    pub ffn: FeedForwardTensors<'g>,
     /// The stream mixers in front of the two halves, for a residual of several streams.
     pub streams: Option<LayerStreams<'g>>,
+    /// The n-gram block, on the layer that has it ([`super::shape::Lookup::layer`]).
+    pub lookup: Option<LookupTensors<'g>>,
 }
 
 /// The stream mixers of a layer of a residual of several streams: what reads each half's
@@ -177,6 +183,105 @@ pub struct IndexerTensors<'g> {
     pub k_norm: Vec<f32>,
 }
 
+/// The feed-forward part of a layer, by its kind ([`super::shape::FeedForward`]).
+#[derive(Clone, Debug)]
+pub enum FeedForwardTensors<'g> {
+    /// A dense one.
+    Dense(FfnTensors<'g>),
+    /// A mixture of experts (boxed: it is much larger than a dense part).
+    Experts(Box<ExpertTensors<'g>>),
+}
+
+impl<'g> FeedForwardTensors<'g> {
+    /// The dense part.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a layer of experts: the dense pipeline, which asks, opens no model with one
+    /// ([`super::Shape::check_dense`]).
+    pub fn dense(&self) -> &FfnTensors<'g> {
+        match self {
+            Self::Dense(dense) => dense,
+            Self::Experts(_) => panic!("a layer of experts has no dense feed-forward part"),
+        }
+    }
+
+    /// The mixture of experts.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a dense layer: the mixture pipeline, which asks, opens no model with one
+    /// ([`super::Shape::check_mixture`]).
+    pub fn experts(&self) -> &ExpertTensors<'g> {
+        match self {
+            Self::Experts(experts) => experts,
+            Self::Dense(_) => panic!("a dense layer has no experts"),
+        }
+    }
+}
+
+/// The tensors of a mixture of experts: the router, the routed experts, of which every one is a
+/// SwiGLU, and the shared expert beside them.
+#[derive(Clone, Debug)]
+pub struct ExpertTensors<'g> {
+    /// The router, `n_embd` to the experts.
+    pub router: Matrix<'g>,
+    /// The gates of the routed experts, each `n_embd` to `ff`.
+    pub gate: ExpertStack<'g>,
+    /// Their up projections, each `n_embd` to `ff`.
+    pub up: ExpertStack<'g>,
+    /// Their down projections, each `ff` to `n_embd`.
+    pub down: ExpertStack<'g>,
+    /// The shared expert.
+    pub shared: SharedTensors<'g>,
+}
+
+impl ExpertTensors<'_> {
+    /// The stored bytes of one routed expert.
+    pub fn expert_bytes(&self) -> u64 {
+        [&self.gate, &self.up, &self.down].iter().map(|stack| stack.expert_bytes() as u64).sum()
+    }
+
+    /// The numbers of these experts, of which a token uses `used`: a draft block's own, which no
+    /// key of the model's file has to say.
+    pub fn numbers(&self, used: usize) -> Experts {
+        Experts {
+            count: self.gate.n_expert(),
+            used,
+            ff: self.gate.expert(0).rows(),
+            shared_ff: self.shared.ffn.gate.rows(),
+        }
+    }
+}
+
+/// The tensors of the shared expert, which every token takes.
+#[derive(Clone, Debug)]
+pub struct SharedTensors<'g> {
+    /// The weights of its scalar gate, `n_embd` values.
+    pub scale: Vec<f32>,
+    /// The expert, of the inner width `shared_ff`.
+    pub ffn: FfnTensors<'g>,
+}
+
+/// The tensors of the n-gram block of its layer: the gathered rows of the table to a gated value
+/// that goes into every stream, through a convolution over the cells.
+#[derive(Clone, Debug)]
+pub struct LookupTensors<'g> {
+    /// The gathered rows to a key per stream, `n_embd` to the streams.
+    pub key: Matrix<'g>,
+    /// The gathered rows to a value, `n_embd` to `n_embd`.
+    pub value: Matrix<'g>,
+    /// The weights of the key's norm, per stream.
+    pub norm_key: Vec<f32>,
+    /// The weights of the norm of the residual as the query, per stream.
+    pub norm_query: Vec<f32>,
+    /// The weights of the norm in front of the convolution, per stream.
+    pub norm_conv: Vec<f32>,
+    /// The convolution: its taps for each channel of the streams, channel by channel; the last
+    /// tap multiplies the newest input.
+    pub conv: Vec<f32>,
+}
+
 /// The tensors of a feed-forward part (SwiGLU).
 #[derive(Clone, Debug)]
 pub struct FfnTensors<'g> {
@@ -222,7 +327,7 @@ pub enum DraftBlock<'g> {
     /// the 27B's.
     Layer(Box<MtpTensors<'g>>),
     /// A layer of the model's own kind behind an input of its own, which the part opens as a
-    /// part of one layer (`part/block.rs`): the dense Qwen4's, of a residual of several streams.
+    /// part of one layer (`part/block.rs`): Qwen4's, of a residual of several streams.
     Streams(Box<StreamsBlockTensors<'g>>),
 }
 
@@ -236,7 +341,7 @@ impl<'g> DraftBlock<'g> {
     }
 }
 
-/// The MTP block of a residual of several streams (the dense Qwen4's): its input, one attention
+/// The MTP block of a residual of several streams (Qwen4's): its input, one attention
 /// layer of the model's kind with its stream mixers, and its own mixer in front of the model's
 /// output head. A row starts from the trunk's residual after its last layer, or the block's own
 /// of the link before, and the embedding of the token it is paired with:
@@ -250,7 +355,7 @@ impl<'g> DraftBlock<'g> {
 pub struct StreamsBlockTensors<'g> {
     /// What the layer's rows start from.
     pub inbound: InboundTensors<'g>,
-    /// The layer: attention with its indexer and a dense feed-forward part.
+    /// The layer: attention with its indexer and a feed-forward part of the model's kind.
     pub layer: LayerTensors<'g>,
     /// The block's mixer in front of the model's head, without inject.
     pub output_mixer: StreamMixerTensors<'g>,

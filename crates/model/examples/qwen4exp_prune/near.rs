@@ -10,9 +10,8 @@ use std::time::Instant;
 
 use ares_cuda::{ExpertShape, RouteRecord};
 use ares_gguf::Gguf;
-use ares_model::qwen4exp::device::profile_key;
-use ares_model::qwen4exp::weights::Moe;
-use ares_model::qwen4exp::{Config, Weights};
+use ares_model::mixture::{describe, profile_key};
+use ares_model::pipeline::{ExpertTensors, Shape};
 use ares_runtime::expert_store::cpu::{CpuExpert, Features, LayerJob, act_bytes};
 use ares_runtime::expert_store::{ExpertNeighbours, Near};
 
@@ -40,16 +39,16 @@ pub struct CalibrationWriter {
 }
 
 impl CalibrationWriter {
-    pub fn create(path: &Path, c: &Config) -> Result<Self, AnyError> {
+    pub fn create(path: &Path, c: &Shape) -> Result<Self, AnyError> {
         let mut out = BufWriter::new(std::fs::File::create(path)?);
         out.write_all(MAGIC)?;
-        for v in [c.n_layer as u32, c.n_embd as u32, c.experts().used as u32, 0u32] {
+        for v in [c.n_layer() as u32, c.n_embd as u32, c.experts().used as u32, 0u32] {
             out.write_all(&v.to_le_bytes())?;
         }
         Ok(Self {
             out,
             path: path.to_owned(),
-            n_layer: c.n_layer,
+            n_layer: c.n_layer(),
             n_embd: c.n_embd,
             k: c.experts().used,
             rows: 0,
@@ -194,7 +193,7 @@ fn dequant_row(cal: &Calibration, layer: usize, row: usize) -> Vec<f32> {
         .collect()
 }
 
-fn shape_of(c: &Config, moe: &Moe<'_>) -> ExpertShape {
+fn shape_of(c: &Shape, moe: &ExpertTensors<'_>) -> ExpertShape {
     ExpertShape {
         n_embd: c.n_embd as u32,
         n_ff: c.experts().ff as u32,
@@ -210,7 +209,7 @@ fn shape_of(c: &Config, moe: &Moe<'_>) -> ExpertShape {
 fn outputs(
     features: Features,
     shape: &ExpertShape,
-    moe: &Moe<'_>,
+    moe: &ExpertTensors<'_>,
     cal: &Calibration,
     layer: usize,
     e: usize,
@@ -353,7 +352,7 @@ fn top(scores: &[f64], n: usize, skip: usize) -> Vec<usize> {
 
 /// A sketch of an expert's weights that keeps inner products: each
 /// dequantized value goes into one of `dim` buckets with a sign.
-fn weight_sketch(moe: &Moe<'_>, e: usize, dim: usize) -> Vec<f32> {
+fn weight_sketch(moe: &ExpertTensors<'_>, e: usize, dim: usize) -> Vec<f32> {
     let mut sketch = vec![0.0f32; dim];
     let mut index = 0u64;
     for m in [moe.gate.expert(e), moe.up.expert(e), moe.down.expert(e)] {
@@ -374,11 +373,11 @@ fn weight_sketch(moe: &Moe<'_>, e: usize, dim: usize) -> Vec<f32> {
 
 pub fn near(args: &Args) -> Result<(), AnyError> {
     let gguf = Gguf::open(&args.model)?;
-    let c = Config::from_gguf(&gguf)?.mixture_only()?;
-    let w = Weights::load(&gguf, &c)?;
+    let (architecture, c) = describe(&gguf)?;
+    let w = (architecture.tensors)(&gguf)?;
     let path = args.calibration.clone().ok_or("--calibration FILE is needed")?;
     let out = args.out.clone().ok_or("--out DIR is needed")?;
-    let (first, end) = args.layers.unwrap_or((0, c.n_layer));
+    let (first, end) = args.layers.unwrap_or((0, c.n_layer()));
     let mut wanted: Vec<usize> = (first..end).collect();
     for s in &args.study {
         if !wanted.contains(s) {
@@ -408,7 +407,7 @@ pub fn near(args: &Args) -> Result<(), AnyError> {
     );
     for &layer in &wanted {
         let begun = Instant::now();
-        let moe = w.layers[layer].moe();
+        let moe = w.layers[layer].ffn.experts();
         let shape = shape_of(&c, moe);
         // The router's scores of every row, and its rows' cosines.
         let rows_f32: Vec<Vec<f32>> = (0..cal.rows).map(|r| dequant_row(&cal, layer, r)).collect();
@@ -497,7 +496,7 @@ fn study_layer(
     args: &Args,
     features: Features,
     shape: &ExpertShape,
-    moe: &Moe<'_>,
+    moe: &ExpertTensors<'_>,
     cal: &Calibration,
     layer: usize,
     own: &[(Vec<usize>, Vec<f64>)],

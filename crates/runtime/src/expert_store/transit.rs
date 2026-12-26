@@ -210,6 +210,11 @@ struct Adoption {
 }
 
 impl Transit {
+    /// Whether an expert of `layer` is being copied from its transit slot into one of the tier.
+    pub(super) fn adopts_into(&self, layer: usize) -> bool {
+        self.adoptions.iter().flatten().any(|(_, adoption)| adoption.layer == layer)
+    }
+
     pub(super) fn new(plan: TransitPlan) -> Self {
         Self {
             free: plan

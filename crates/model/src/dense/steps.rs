@@ -21,7 +21,7 @@ use ares_runtime::{ModelError, Split};
 
 use super::choose::{MatrixShape, gang_buffer};
 use super::plan::Estimate;
-use super::tensors::MixerTensors;
+use crate::pipeline::tensors::MixerTensors;
 
 /// The rows of a wide step. Twice as many again read Muse Glimmer 2 % faster on an RTX 4070 and
 /// take three times the memory.
@@ -100,7 +100,7 @@ impl WideSteps {
 fn matrices(estimate: &Estimate<'_>) -> Vec<MatrixShape> {
     let mut all = Vec::new();
     for layer in &estimate.tensors().layers {
-        let ffn = &layer.ffn;
+        let ffn = layer.ffn.dense();
         let mut of = vec![&ffn.gate, &ffn.up, &ffn.down];
         match &layer.mixer {
             MixerTensors::Recurrent(r) => of.extend([&r.qkv, &r.gate, &r.beta, &r.alpha, &r.out]),

@@ -29,11 +29,12 @@ use std::time::{Duration, Instant};
 
 use ares_gpu::{AttendBuffers, CacheFormat, DevicePtr, ENTRY_CELLS};
 
+use super::super::indexer_of;
 use super::super::part::geometry;
 use super::OpenError;
 use crate::blocks::far::converted_entry;
 use crate::mixture::backend::prelude::*;
-use crate::qwen4exp::Config;
+use crate::pipeline::Shape;
 
 /// What a device was measured to pay for K and V in RAM and for an expert's upload.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,7 +71,7 @@ const EVICT: u64 = 128 << 20;
 /// and experts of `expert_bytes` bytes. Nothing stays on the device.
 pub fn near_price<B: MixtureGpu>(
     device: &B::Device,
-    config: &Config,
+    config: &Shape,
     kv: (CacheFormat, CacheFormat),
     expert_bytes: u64,
 ) -> Result<NearPrice, OpenError> {
@@ -78,7 +79,7 @@ pub fn near_price<B: MixtureGpu>(
     let cuda = |e: ares_gpu::Error| OpenError::Device(e.into());
     // A context four times what a row reads, so that the picks are spread over it as in a
     // long one, in whole pages.
-    let read = config.indexer.dense_limit() as u32;
+    let read = indexer_of(config).dense_limit() as u32;
     let bench = Bench::<B>::new(device, geometry(config, kv), 4 * read)?;
     let picks = picks(config, bench.len);
     let cells: u32 = picks.iter().map(|r| r.end - r.start).sum();
@@ -162,10 +163,10 @@ impl WindowPrice {
 /// of a row's read and of that context in VRAM. Nothing stays on the device.
 pub fn window_price<B: MixtureGpu>(
     device: &B::Device,
-    config: &Config,
+    config: &Shape,
 ) -> Result<WindowPrice, OpenError> {
     let started = Instant::now();
-    let read = config.indexer.dense_limit() as u32;
+    let read = indexer_of(config).dense_limit() as u32;
     let bench = Bench::<B>::new(device, geometry(config, crate::blocks::mtp::MTP_KV), 16 * read)?;
     let len = bench.len;
     let picks = picks(config, len);
@@ -195,8 +196,8 @@ pub fn window_price<B: MixtureGpu>(
 /// The picks of a row at the last cell of a context of `len` cells: whole blocks of the indexer
 /// spread evenly over it (the indexer's are where the scores are; how they spread does not
 /// change what a cell costs from RAM), and the tail.
-fn picks(config: &Config, len: u32) -> Vec<std::ops::Range<u32>> {
-    let ix = &config.indexer;
+fn picks(config: &Shape, len: u32) -> Vec<std::ops::Range<u32>> {
+    let ix = indexer_of(config);
     let block = ix.block.max(1) as u32;
     let blocks = len / block;
     let picked = (ix.top_k as u32 / block).min(blocks).max(1);

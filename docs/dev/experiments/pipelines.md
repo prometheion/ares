@@ -198,3 +198,37 @@ same: logits within 0.161 of the reference on one CUDA device and by layers, 0.1
 on every layer and on Vulkan; 56 of 64 rows (Vulkan 57) with the reference's most likely token, the
 others at most 0.264 of the RMS behind it. So the wider bounds of the suite come from the 96 experts,
 not from the change.
+
+## 2026-12-25: the mixture that reads the description (step 4 of the general pipelines)
+
+The branch `pipelines/mixture-description` against dev/0.2 at dcea5c64: the same work with other
+types, so nothing may move. RTX 4070 (device 0) and RTX 3060, `--ram 8G`; Qwen4-35B-A3B at IQ3_XXS
+unless another is named.
+
+**Plans.** The bytes of every device, the arenas tensor by tensor, the expert maps, the pages and the
+tier's floor of six made-up mixtures and of three real headers were written down on the old code
+(`tests/golden/mixture-plans.txt`). The new code gives every line. The load logs say the same but
+for what a load measures, which differs between two loads of the old build too.
+
+**Bits** (`qwen4exp_bits --serve stream`, two texts, 112 steps each, the logits hashed at every step):
+all the same in both builds, for the 35B on one card, on both with every layer shared and on both
+split by layers, and for Flash-Next at IQ2_XS with every layer shared. The 35B's greedy replies on
+two cards (English, code, a tool call, two prompts of 7 700 tokens, with the MTP block) are the same
+too. On one card, and on Vulkan, the old build does not repeat itself: the CPU computes the misses,
+and which ones depends on when they arrive.
+
+**Times** (`qwen4exp_run`, `--rows 512`, 128 steps, medians in ms; old, new, new, old; shared with
+other work):
+
+| Cards | What | Old | New | New | Old |
+| --- | --- | --- | --- | --- | --- |
+| both, every layer shared (loads 10 to 18, 9 to 14, 7 to 10, 4 to 7) | a decode step at 1 000 tokens | 9.21 | 9.32 | 9.26 | 9.23 |
+| | a decode step at 8 000 | 10.79 | 9.89 | 9.97 | 9.93 |
+| | a window of 8 rows at 8 400 | 25.97 | 25.91 | 25.82 | 25.75 |
+| | a prompt of 4 096, the third time, tokens/s | 1617 | 1600 | 1613 | 1614 |
+| the RTX 4070 (loads 4 to 5) | a decode step at 1 000 tokens | 8.33 | 8.29 | 8.35 | 8.24 |
+| | a decode step at 8 000 | 8.98 | 8.91 | 8.90 | 8.87 |
+| | a window of 8 rows at 8 400 | 21.38 | 21.29 | 21.24 | 21.23 |
+| | a prompt of 4 096, the third time, tokens/s | 2394 | 2416 | 2477 | 2418 |
+
+No difference.

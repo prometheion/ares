@@ -29,7 +29,7 @@ use super::placement::{
 use super::runtime::Spread;
 use crate::architectures::{self, Architecture, Error};
 use crate::blocks::indexer::SCORE_ROWS;
-use crate::dense::{DraftBlock, Shape, Tensors};
+use crate::pipeline::{DraftBlock, Shape, Tensors};
 
 /// What the parts of a model take on one device, by estimate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -897,7 +897,7 @@ mod tests {
     /// trunk with four streams of rank 320 and an indexer of 16 heads of 256 on its attention
     /// layers) by hand, with the MTP block.
     fn shape_h() -> Shape {
-        use crate::dense::shape::{Indexer, LayerKind};
+        use crate::pipeline::shape::{Indexer, LayerKind};
         let mut c = config_27b().shape();
         let indexer = Indexer { n_head: 16, key_dim: 256, block: 4, top_k: 2048 };
         for kind in &mut c.layers {

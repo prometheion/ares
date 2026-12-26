@@ -41,7 +41,7 @@ use ares_runtime::ModelError;
 
 use super::{Part, Pending, Phase, Role, StepEnv, StepPlan, invalid, wide};
 use crate::mixture::backend::prelude::*;
-use crate::qwen4exp::config::Config;
+use crate::pipeline::Shape;
 use ares_gpu::Cuda;
 
 /// The most rows of a chunk: what the hidden values of the experts of one chunk are sized
@@ -238,7 +238,7 @@ const BUFFERS: usize = 7;
 
 impl PassSizes {
     /// The sizes on a part of `role` of the model `c`.
-    pub(crate) fn of(c: &Config, role: Role) -> Self {
+    pub(crate) fn of(c: &Shape, role: Role) -> Self {
         Self {
             streams: role != Role::Worker,
             wide: c.wide() as u64,

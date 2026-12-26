@@ -13,11 +13,17 @@ use std::path::PathBuf;
 
 use ares_core::GgmlType;
 use ares_gguf::{Gguf, GgufBuilder};
-use ares_model::files::FileError;
+use ares_model::architectures;
+use ares_model::files::{FileError, Matrix};
+use ares_model::pipeline::shape::FeedForward;
+use ares_model::pipeline::{
+    DraftBlock, GateTensors, LayerTensors, MixerTensors, StreamMixerTensors,
+};
 use ares_model::qwen4exp::reference::pieces;
 use ares_model::qwen4exp::synthetic::{Shape, Synthetic, Types};
 use ares_model::qwen4exp::{
-    Config, Error, LogitRows, Recorder, Reference, SelectionRule, SequenceState, Weights,
+    Config, Error, LogitRows, MtpWeights, Recorder, Reference, SelectionRule, SequenceState,
+    Weights, weights,
 };
 
 /// Writes `bytes` as a model file of its own and opens it.
@@ -169,11 +175,135 @@ fn a_file_that_does_not_describe_the_architecture_is_refused() {
     let model = Synthetic::small(1);
     let gguf = open("shape", &model.bytes());
     let mut config = Config::from_gguf(&gguf).expect("config");
-    config.mixture.as_mut().expect("experts").ff += 1;
+    let FeedForward::Experts(experts) = &mut config.feed_forward[0] else { panic!("experts") };
+    experts.ff += 1;
     let err = Weights::load(&gguf, &config).unwrap_err();
     assert!(
         matches!(err, Error::File(FileError::TensorShape { ref name, .. }) if name.contains("ffn_gate_exps"))
     );
+}
+
+/// The mixture pipeline reads the model's tensors by role (`ares_model::pipeline::Tensors`): each
+/// role is the tensor of the file it names, the same bytes, whether a file stores its products
+/// apart or merged, with the n-gram block or without; so are those of the MTP block in each of
+/// its files. A model's own block is none of its tensors until it is asked for.
+#[test]
+fn the_tensors_by_role_are_the_files_tensors() {
+    let matrix = |a: &Matrix<'_>, b: &Matrix<'_>, what: &str| {
+        assert!(std::ptr::eq(a.bytes(), b.bytes()), "{what}: other bytes");
+        assert_eq!((a.ty(), a.rows(), a.cols()), (b.ty(), b.rows(), b.cols()), "{what}");
+    };
+    let mixer = |a: &StreamMixerTensors<'_>, b: &weights::StreamMixer<'_>, what: &str| {
+        assert_eq!(a.norm, b.norm, "{what}");
+        matrix(&a.down, &b.down, what);
+        matrix(&a.up, &b.up, what);
+        assert_eq!(a.inject.is_some(), b.inject.is_some(), "{what}");
+        a.inject.iter().zip(&b.inject).for_each(|(a, b)| matrix(a, b, what));
+    };
+    let layer = |a: &LayerTensors<'_>, b: &weights::Layer<'_>, what: &str| {
+        let streams = a.streams.as_ref().expect("the stream mixers");
+        mixer(&streams.mixer, &b.attn_mixer, what);
+        mixer(&streams.ffn, &b.ffn_mixer, what);
+        assert!(a.mixer_norm.is_empty() && a.ffn_norm.is_empty() && a.post_ffn_norm.is_none());
+        match (&a.mixer, &b.mixer) {
+            (MixerTensors::Recurrent(a), weights::Mixer::Recurrent(b)) => {
+                matrix(&a.qkv, &b.qkv, what);
+                matrix(&a.gate, &b.gate, what);
+                matrix(&a.beta, &b.beta, what);
+                matrix(&a.alpha, &b.alpha, what);
+                matrix(&a.out, &b.out, what);
+                assert_eq!((&a.conv, &a.dt_bias), (&b.conv, &b.dt_bias), "{what}");
+                assert_eq!((&a.a, &a.norm), (&b.a, &b.norm), "{what}");
+            }
+            (MixerTensors::Attention(a), weights::Mixer::Attention(b)) => {
+                assert!(matches!(a.gate, GateTensors::InQuery));
+                matrix(&a.q, &b.q, what);
+                matrix(&a.k, &b.k, what);
+                matrix(&a.v, &b.v, what);
+                matrix(&a.out, &b.out, what);
+                assert_eq!(a.q_norm.as_ref(), Some(&b.q_norm), "{what}");
+                assert_eq!(a.k_norm.as_ref(), Some(&b.k_norm), "{what}");
+                let ix = a.indexer.as_ref().expect("the indexer");
+                matrix(&ix.q, &b.indexer_q, what);
+                matrix(&ix.k, &b.indexer_k, what);
+                assert_eq!((&ix.q_norm, &ix.k_norm), (&b.indexer_q_norm, &b.indexer_k_norm));
+            }
+            _ => panic!("{what}: another kind of mixer"),
+        }
+        let (a_moe, b_moe) = (a.ffn.experts(), b.moe());
+        matrix(&a_moe.router, &b_moe.router, what);
+        let stacks =
+            [(&a_moe.gate, &b_moe.gate), (&a_moe.up, &b_moe.up), (&a_moe.down, &b_moe.down)];
+        for (a, b) in stacks {
+            assert_eq!(a.place(), b.place(), "{what}");
+            for expert in [0, a.n_expert() - 1] {
+                matrix(&a.expert(expert), &b.expert(expert), what);
+            }
+        }
+        let bytes = b_moe.gate.expert_bytes() + b_moe.up.expert_bytes() + b_moe.down.expert_bytes();
+        assert_eq!(a_moe.expert_bytes(), bytes as u64, "{what}");
+        assert_eq!(a_moe.shared.scale, b_moe.shared_gate_inp, "{what}");
+        matrix(&a_moe.shared.ffn.gate, &b_moe.shared_gate, what);
+        matrix(&a_moe.shared.ffn.up, &b_moe.shared_up, what);
+        matrix(&a_moe.shared.ffn.down, &b_moe.shared_down, what);
+        assert_eq!(a.lookup.is_some(), b.ngram.is_some(), "{what}");
+        if let (Some(a), Some(b)) = (&a.lookup, &b.ngram) {
+            matrix(&a.key, &b.key, what);
+            matrix(&a.value, &b.value, what);
+            assert_eq!((&a.norm_key, &a.norm_query), (&b.norm_key, &b.norm_query), "{what}");
+            assert_eq!((&a.norm_conv, &a.conv), (&b.norm_conv, &b.conv), "{what}");
+        }
+    };
+
+    let model = Synthetic::small(22).types(Types::Shipped);
+    let mut plain = model.clone();
+    plain.shape.ngram = None;
+    let experts = (GgmlType::Q8_0, GgmlType::F16);
+    let packed = open("roles-packed", &model.draft_bytes(Some(experts)));
+    let named = open("roles-named", &model.draft_bytes_named(Some(experts), true));
+    let files = [
+        ("roles", model.bytes(), Some(&packed)),
+        ("roles-plain", plain.bytes(), None),
+        ("roles-named-block", model.bytes(), Some(&named)),
+        ("roles-merged", model.bytes_merged(Some(experts), true), None),
+        ("roles-with-block", model.bytes_with_mtp(experts), None),
+    ];
+    for (name, bytes, block) in files {
+        let gguf = open(name, &bytes);
+        let architecture = architectures::of(&gguf).expect("a pipeline runs it");
+        let config = Config::from_gguf(&gguf).expect("config");
+        let weights = Weights::load(&gguf, &config).expect("weights");
+        let shape = (architecture.shape)(&gguf).expect("shape");
+        assert_eq!(shape.check_mixture(), Ok(()), "{name}");
+        assert_eq!((&shape.lookup, shape.experts()), (&config.ngram, *config.experts()), "{name}");
+        let tensors = (architecture.tensors)(&gguf).expect("tensors");
+        matrix(&tensors.embedding, &weights.token_embd, name);
+        matrix(tensors.head(), &weights.output, name);
+        mixer(tensors.head_mixer.as_ref().expect("the head's mixer"), &weights.output_mixer, name);
+        assert!(tensors.mtp.is_none() && tensors.output_norm.is_empty(), "{name}");
+        assert_eq!(tensors.layers.len(), config.n_layer, "{name}");
+        for (at, (a, b)) in tensors.layers.iter().zip(&weights.layers).enumerate() {
+            layer(a, b, &format!("{name}, layer {at}"));
+        }
+
+        // The block of a file of its own, or the model's.
+        let carries = architectures::carries_block(&gguf).then_some(&gguf);
+        let Some(file) = block.or(carries) else { continue };
+        let head = MtpWeights::load(file, &config).expect("the block");
+        let block = architecture.block_of(file, &gguf).expect("the block by role");
+        let DraftBlock::Streams(block) = block else { panic!("a block of several streams") };
+        layer(&block.layer, &head.layer, &format!("{name}, the block"));
+        mixer(&block.output_mixer, &head.output_mixer, name);
+        assert_eq!(block.inbound.norm_embedding, head.norm_embedding, "{name}");
+        assert_eq!(block.inbound.norm_hidden, head.norm_hidden, "{name}");
+        for (a, b) in [
+            (&block.inbound.fc_embedding, &head.fc_embedding),
+            (&block.inbound.fc_hidden, &head.fc_hidden),
+        ] {
+            matrix(&a.matrix, &b.matrix, name);
+            assert_eq!(a.columns, b.columns, "{name}");
+        }
+    }
 }
 
 #[test]
@@ -446,7 +576,7 @@ fn an_expert_or_a_table_row_nobody_asked_for_is_never_read() {
     let ngram = config.ngram.as_ref().expect("n-gram layer");
     let mut used_rows = std::collections::BTreeSet::from([0u64]);
     for (i, &token) in toks.iter().enumerate() {
-        used_rows.extend(pieces::ngram_rows(ngram, token, &toks[..i]));
+        used_rows.extend(ngram.rows_of(token, &toks[..i]));
     }
     let k = config.experts().used;
     let mut poisoned = bytes.clone();
@@ -854,7 +984,7 @@ fn a_table_from_another_file_is_the_model_s_table() {
     let elsewhere = second.with_file_name("table.gguf_file");
     std::fs::rename(&second, &elsewhere).unwrap();
     assert!(Gguf::open(&first).is_err(), "the part is missing");
-    let table = ares_model::qwen4exp::NGRAM_TABLE;
+    let table = ares_model::pipeline::shape::Lookup::TABLE;
     let given = Gguf::open_replacing(&first, &elsewhere, &[table]).expect("the table file");
 
     let run = |gguf: &Gguf| {
@@ -890,7 +1020,7 @@ fn a_table_from_another_file_is_the_model_s_table() {
 #[test]
 fn a_table_that_does_not_fit_is_refused_by_name() {
     let model = blocky();
-    let table = ares_model::qwen4exp::NGRAM_TABLE;
+    let table = ares_model::pipeline::shape::Lookup::TABLE;
     let (first, _) = write_split("fit", &model, None);
     // Rows of another width.
     let mut wide = model.clone();

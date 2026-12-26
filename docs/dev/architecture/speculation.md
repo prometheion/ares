@@ -789,7 +789,7 @@ rounded to f16 on their way into the ring, and the test lets attention be 3 % ap
 
 ### On a device of its own
 
-`--draft-device <DEVICE>` (`Qwen4Exp::with_draft_device`, `pipeline/away.rs`) puts a mixture's
+`--draft-device <DEVICE>` (`Mixture::with_draft_device`, `pipeline/away.rs`) puts a mixture's
 DFlash drafter on a device the model does not use, and the first load puts it there where that is
 measured faster (below): its weights, its ring, its scratch and a copy of
 the draft head (the first rows of the output head in the head view's order, as the file stores them,

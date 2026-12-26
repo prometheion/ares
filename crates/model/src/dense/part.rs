@@ -31,8 +31,8 @@ use super::load::{DeviceWeights, LoadOptions, Mat, MixerW, read_matrix};
 use super::placement::Placement;
 use super::steps::{group_rows, most_groups};
 use crate::blocks::rows::{self, EmbeddingReport, HostTable, Stage};
-use crate::dense::Shape;
-use crate::dense::{DraftBlock, Tensors};
+use crate::pipeline::Shape;
+use crate::pipeline::{DraftBlock, Tensors};
 
 mod block;
 mod dflash;
@@ -592,7 +592,7 @@ pub fn page_bytes(c: &Shape, placement: &Placement, index: usize, opts: &Options
 /// for every page.
 pub fn page_parts(c: &Shape, placement: &Placement, index: usize, opts: &Options) -> (u64, u64) {
     let keys =
-        |indexer: Option<crate::dense::shape::Indexer>| indexer.map_or(0, |ix| ix.page_bytes());
+        |indexer: Option<crate::pipeline::shape::Indexer>| indexer.map_or(0, |ix| ix.page_bytes());
     let blocks = placement.devices[index]
         .blocks
         .iter()
@@ -899,7 +899,7 @@ impl<B: Gpu> Part<B> {
                 top_k: ix.top_k as u32,
                 rope_dim: c.attention.rope.dim as u32,
             },
-            // The pages count f32 keys (`dense::shape::Indexer::page_bytes`); the rule of the
+            // The pages count f32 keys (`pipeline::shape::Indexer::page_bytes`); the rule of the
             // specification, as the mixture's default.
             keys: KeyFormat::F32,
             rule: SelectionRule::CellBudget,
@@ -1078,7 +1078,9 @@ impl<B: Gpu> Part<B> {
         let streams = streams_of(c, &w, dflash.is_some(), device)?;
         let taps = handover::Taps::open(placement, opts, index, c.n_embd as u32, device, ledger)?;
         let dense_limit = c.layers.iter().find_map(|kind| match kind {
-            super::LayerKind::Attention { indexer: Some(ix) } => Some(ix.dense_limit() as u32),
+            crate::pipeline::LayerKind::Attention { indexer: Some(ix) } => {
+                Some(ix.dense_limit() as u32)
+            }
             _ => None,
         });
         // The marks of a step of a prompt, where the part holds the output head: a block's of

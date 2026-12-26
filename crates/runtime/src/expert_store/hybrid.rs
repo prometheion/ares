@@ -845,14 +845,17 @@ impl<D: SlotDevice> ExpertStore<D> {
         // at once, unless the running step has claimed the expert and is
         // still at the layer. A claimed expert must not appear in a slot
         // before the layer's kernels have all run, also after its sums were
-        // delivered: the down kernel looks at the table once more.
+        // delivered: the down kernel looks at the table once more. A layer
+        // enqueued ahead of the host (`far.rs`) keeps the tables it began with
+        // until it has passed: its kernels may be running, and read the expert
+        // in RAM.
         let mut at = 0;
         while at < hybrid.landed.len() {
             let (layer, swap) = hybrid.landed[at];
-            if self.in_step
-                && self.phase[layer] == Phase::Open
-                && hybrid.claimed.contains(&(layer, swap.load))
-            {
+            let claimed =
+                self.phase[layer] == Phase::Open && hybrid.claimed.contains(&(layer, swap.load));
+            let ahead = self.far.is_ahead(layer) && self.phase[layer] != Phase::Passed;
+            if self.in_step && (claimed || ahead) {
                 at += 1;
                 continue;
             }

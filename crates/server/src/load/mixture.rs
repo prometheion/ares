@@ -1,5 +1,5 @@
-//! Loading a `qwen4exp` model (Qwen3.8-Flash-Next, Qwen4-35B-A3B): a mixture
-//! of experts of which only the dense parts fit in VRAM.
+//! Loading a mixture of experts (Qwen3.8-Flash-Next, Qwen4-35B-A3B), of which
+//! only the dense parts fit in VRAM.
 //!
 //! The phases are the skeleton's ([`super::phases`]), as for a dense model:
 //! the plan, what can be refused before a device is touched ([`Asked`]); the
@@ -14,7 +14,7 @@
 //! time. So the plan is where the layers go (a range per device, or both
 //! devices on every layer), how much context costs slots, and how much of the
 //! RAM limit the tier takes. The model places itself on the devices and
-//! measures what it must (`ares_model::qwen4exp::device::place`).
+//! measures what it must (`ares_model::mixture::place`).
 
 mod tiers;
 mod value;
@@ -33,13 +33,14 @@ use ares_gpu::GpuDevice;
 use ares_model::dflash::LayoutLoad;
 use ares_model::mixture::placement::{DevicePlan, READ_ROUNDS, layer_bounds};
 use ares_model::mixture::{AwayReport, PartReport};
-use ares_model::qwen4exp::device::{
-    DeviceMemory, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options, Placement, PruneSetup,
-    Qwen4Exp, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes, memory_of,
-    mtp_page_bytes, near_price, page_parts, page_parts_for, place, place_for, profile_key,
-    reads_layer_by_layer, slot_floors, step_rows, step_rows_for, tier_want, window_price,
+use ares_model::mixture::{
+    DeviceMemory, Mixture, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options, Placement,
+    PruneSetup, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes,
+    indexer_of, memory_of, mtp_page_bytes, near_price, page_parts, page_parts_for, place,
+    place_for, profile_key, reads_layer_by_layer, slot_floors, step_rows, step_rows_for, tier_want,
+    window_price,
 };
-use ares_model::qwen4exp::{Config, MtpWeights};
+use ares_model::pipeline::Shape;
 use ares_model::vision::Projector;
 use ares_runtime::expert_store::{ExpertNeighbours, ExpertProfile};
 use ares_runtime::worth::{self, ExpertPrices};
@@ -110,16 +111,10 @@ fn micro_rows(asked: u32, own: u32, batch: Option<u32>) -> u32 {
     batch.map_or(asked, |batch| asked.min(batch.max(own)))
 }
 
-/// The configuration of a `qwen4exp` file this load runs: one whose layers have experts. A
-/// dense `qwen4exp` file (Qwen4-27B's kind, `docs/dev/studies/qwen4-dense.md`) is the dense
-/// pipeline's, which the dispatch sends there ([`super::pipeline_of`]); here it is refused by name.
-fn mixture_config(gguf: &Gguf) -> Result<Config, LoadError> {
-    let config = Config::from_gguf(gguf).map_err(model_error)?;
-    if config.is_dense() {
-        let why = "a dense qwen4exp model is the dense pipeline's, not the mixture's";
-        return Err(LoadError::Model(why.into()));
-    }
-    Ok(config)
+/// The shape of the mixture in `gguf`, which this load runs. A dense model is the dense
+/// pipeline's, which the dispatch sends there ([`super::pipeline_of`]).
+fn planned(gguf: &Gguf) -> Result<Shape, LoadError> {
+    Ok(ares_model::mixture::describe(gguf).map_err(model_error)?.1)
 }
 
 /// Loads the model of `options`, whose file `gguf` is open, at `site`, and
@@ -153,7 +148,7 @@ struct MixtureLoad<'a> {
 
 /// What the plan of a mixture's load read.
 struct MixturePlan {
-    config: Config,
+    config: Shape,
     asked: Asked,
     /// The LoRA adapters loaded with the model.
     lora: Option<Arc<ares_model::lora::LoraSet>>,
@@ -163,11 +158,11 @@ impl Pipeline for MixtureLoad<'_> {
     type Plan = MixturePlan;
 
     fn plan(&mut self) -> Result<MixturePlan, LoadError> {
-        let config = mixture_config(&self.gguf)?;
+        let config = planned(&self.gguf)?;
         tracing::info!(
             "model: {} layers of width {} in {} streams, {} experts per layer of which {} are \
              used, {} tokens, trained for a context of {}",
-            config.n_layer,
+            config.n_layer(),
             config.n_embd,
             config.n_stream,
             config.experts().count,
@@ -284,14 +279,15 @@ impl Pipeline for MixtureLoad<'_> {
                 options.batch.unwrap_or(0)
             );
         }
-        let bounds = shares_bounds(options, config.n_layer, devices.len())?;
+        let bounds = shares_bounds(options, config.n_layer(), devices.len())?;
         // On Vulkan the page-locked memory stays under the devices' host heap (#346).
         let heap = HeapCap::of_held(&held);
         // The longest sequence, as the load serves it (YaRN past the trained context, #344);
         // the default context stays the file's own, as in the dense pipeline.
         let (trained, file) = (config.n_ctx as u32, config.attention.rope.yarn);
-        let longest_request = super::served_context(options, trained, file, true);
-        super::log_rope(options, trained, file, true, longest_request);
+        let scalable = config.rotates_whole_context();
+        let longest_request = super::served_context(options, trained, file, scalable);
+        super::log_rope(options, trained, file, scalable, longest_request);
         let mut planning = Planning::<D::Gpu> {
             options,
             site,
@@ -342,7 +338,7 @@ impl Pipeline for MixtureLoad<'_> {
             options.name.clone().unwrap_or_else(|| crate::preset::id_of_file(&options.model));
         let tokenizer = Tokenizer::from_gguf(&gguf).map_err(model_error)?;
         let (chat, template) = chat_options(options, &tokenizer)?;
-        let model = Qwen4Exp::new(gguf, tokenizer, name.clone(), &devices, opts, longest)
+        let model = Mixture::new(gguf, tokenizer, name.clone(), &devices, opts, longest)
             .map_err(model_error)?
             .with_chat_options(chat)
             .with_stop(stop.clone());
@@ -380,7 +376,7 @@ struct MixturePlaced<'a, B> {
     options: &'a LoadOptions,
     site: &'a Site,
     stop: &'a Arc<AtomicBool>,
-    config: Config,
+    config: Shape,
     held: Vec<Held>,
     /// The device the drafter runs on, which the model does not use (`--draft-device`).
     draft: Option<Held>,
@@ -401,11 +397,11 @@ struct MixturePlaced<'a, B> {
 }
 
 impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
-    type Model = Qwen4Exp<B>;
+    type Model = Mixture<B>;
 
     const WARMS_UP: bool = true;
 
-    fn budget(&mut self, model: &Arc<Qwen4Exp<B>>) -> Result<(Budget, Engine), LoadError> {
+    fn budget(&mut self, model: &Arc<Mixture<B>>) -> Result<(Budget, Engine), LoadError> {
         // Host RAM: the step buffers of the devices and the parts' first; the tier of experts
         // takes the rest, as far as the experts that VRAM has no slot for can use it, and the
         // prompt cache in RAM what the tier leaves, and the room of the conversations that spare
@@ -440,7 +436,7 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
         Ok((budget, engine))
     }
 
-    fn started(&mut self, model: &Arc<Qwen4Exp<B>>) {
+    fn started(&mut self, model: &Arc<Mixture<B>>) {
         super::devices::log_pipelines(&self.held);
         let (own_rows, max_rows, pass_rows) = self.rows;
         log_steps_taken(model, own_rows, max_rows, pass_rows);
@@ -455,7 +451,7 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
         }
     }
 
-    fn warm_up(&mut self, runtime: &Runtime, model: &Arc<Qwen4Exp<B>>) -> Result<(), LoadError> {
+    fn warm_up(&mut self, runtime: &Runtime, model: &Arc<Mixture<B>>) -> Result<(), LoadError> {
         fill_tiers(runtime, model, &self.name, self.stop)
     }
 
@@ -463,14 +459,14 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
         self.stop.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn prices(&mut self, runtime: &Runtime, model: &Arc<Qwen4Exp<B>>) -> Result<(), LoadError> {
+    fn prices(&mut self, runtime: &Runtime, model: &Arc<Mixture<B>>) -> Result<(), LoadError> {
         tiers::measure_prices(runtime, model)
     }
 
     fn log(
         self,
         runtime: Runtime,
-        model: &Arc<Qwen4Exp<B>>,
+        model: &Arc<Mixture<B>>,
         budget: &Budget,
     ) -> Result<Loaded, LoadError> {
         let (context, longest) = (&self.context, self.longest);
@@ -543,7 +539,7 @@ impl Asked {
     /// drafter takes part that is not there yet (`promised`) with that one.
     fn read(
         gguf: &Gguf,
-        config: &Config,
+        config: &Shape,
         options: &LoadOptions,
         promised: bool,
     ) -> Result<Self, LoadError> {
@@ -569,17 +565,15 @@ impl Asked {
         // model drafter nothing speculates (the n-gram drafter takes part only
         // next to one), no window is reserved, and the options of drafting mean
         // nothing.
-        let files = drafter_files(
-            options,
-            ares_model::architectures::of(gguf).ok_or(LoadError::NoArchitecture)?,
-        )?;
+        let architecture = ares_model::architectures::of(gguf).ok_or(LoadError::NoArchitecture)?;
+        let files = drafter_files(options, architecture)?;
         let dflash = files.dflash;
         let in_model = options.drafters.iter().flatten().any(|d| *d == Drafter::Mtp);
         let mtp = match files.mtp {
             Some(found) => Some(found),
             None if in_model => {
                 let path = gguf.path(0).to_owned();
-                if !MtpWeights::in_model_file(gguf) {
+                if !ares_model::architectures::carries_block(gguf) {
                     return Err(refuse(
                         "--drafters mtp: this model file carries no MTP block; the server \
                          fetches the official one, and a file of one is named by its path",
@@ -599,7 +593,8 @@ impl Asked {
         // The block is read before a device is touched: one that is no MTP
         // block of this model is refused by name.
         if let Some((path, file)) = &mtp {
-            MtpWeights::load(file, config)
+            architecture
+                .block_of(file, gguf)
                 .map_err(|e| refuse(format!("--drafters {}: {e}", path.display())))?;
         }
         let window = options.window.unwrap_or(DRAFT_WINDOW);
@@ -672,12 +667,12 @@ impl Asked {
     /// projector, whose tower runs on device `tower_at` of `held`.
     fn attach<B: MixtureGpu>(
         self,
-        mut model: Qwen4Exp<B>,
+        mut model: Mixture<B>,
         options: &LoadOptions,
         held: &[Held],
         tower_at: Option<usize>,
         draft: Option<&B::Device>,
-    ) -> Result<Qwen4Exp<B>, LoadError> {
+    ) -> Result<Mixture<B>, LoadError> {
         if let Some(dir) = profile_dir(options) {
             model = model.with_usage_profile(&dir, Arc::new(|line| tracing::warn!("{line}")));
         }
@@ -1084,7 +1079,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
     /// room above the floors ([`plan::KEYS_SHARE`]) and its K and V in what the
     /// tier of experts leaves of the free RAM, at least half of it
     /// ([`plan::KvRam::share`]).
-    fn context(&self, config: &Config, spread: Spread) -> Result<Context, LoadError> {
+    fn context(&self, config: &Shape, spread: Spread) -> Result<Context, LoadError> {
         let parallel = self.asked.parallel;
         let model_context = self.model_context;
         let trial = TRIAL_CONTEXT.min(model_context);
@@ -1159,8 +1154,9 @@ impl<B: MixtureGpu> Planning<'_, B> {
         // The first pages of K and V that pay to stay in VRAM, measured on the devices, in room
         // the keys of the context wanted leave above the slots' floors as they are fitted.
         let heat = value::usage_heat(self.options, &gguf, config);
+        let units = value::layer_experts(&gguf)?;
         let NearPlan { pages: near, far_copies, far_price, copies_bytes, mtp_window } = self.near(
-            (config, &gguf),
+            (config, &units),
             &placement,
             (&slots, &floors),
             &parts,
@@ -1171,7 +1167,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         // pages yield to the keys of the context wanted, and the keys are bound beside them.
         let largest: Vec<u64> =
             self.devices.iter().map(ares_gpu::Device::max_buffer_bytes).collect();
-        let slack = plan::pool_slack(config.n_layer);
+        let slack = plan::pool_slack(config.n_layer());
         let near = plan::buffer_near(&largest, &parts, wanted, near, slack);
         let in_buffer = plan::buffer_key_pages(&largest, &parts, near, slack);
         let ram = match near {
@@ -1327,14 +1323,14 @@ impl<B: MixtureGpu> Planning<'_, B> {
     /// ([`plan::near_room`]). A slot spares a pick from the tier in RAM, which holds `held` of
     /// what it wants ([`plan::KvRam::tier_held`]); where it holds less than all, the drive's rate
     /// is measured too and the picks it pushes out to the drive count. A slot of a layer takes
-    /// that layer's expert size in the file ([`value::layer_experts`]), and a layer keeps a
+    /// that layer's expert size in the file (`units`, [`value::layer_experts`]), and a layer keeps a
     /// row's picks. The log says why per device, with what the last slot of a layer spares in
     /// this model of the slots; the store's own split per layer follows the load
     /// (`log_taken`). A device whose measurement fails keeps page 0 alone near, and the log
     /// says why.
     fn near(
         &self,
-        (config, gguf): (&Config, &Gguf),
+        (config, units): (&Shape, &[u64]),
         placement: &Placement,
         (slots, floors): (&[u64], &[u64]),
         parts: &[(u64, u64)],
@@ -1342,8 +1338,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         (held, heat): (f64, Option<&ExpertProfile>),
     ) -> NearPlan {
         let experts: u64 = placement.devices.iter().map(|d| d.experts).sum();
-        let expert = experts / (config.n_layer * config.experts().count).max(1) as u64;
-        let units = value::layer_experts(gguf, config, expert);
+        let expert = experts / (config.n_layer() * config.experts().count).max(1) as u64;
         let most = plan::near_room(slots, floors, parts, wanted, share);
         // The experts no tier holds are read from the drive when a step picks them: what such
         // a read takes, from the model's file as the self-check reads it at random places.
@@ -1382,7 +1377,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 ),
             ),
         };
-        let read = config.indexer.dense_limit() as u32;
+        let read = indexer_of(config).dense_limit() as u32;
         let mut far_price = FarPrice { read_cells: read, ..FarPrice::default() };
         let mut devices = Vec::new();
         let mut copies = Vec::new();
@@ -1423,8 +1418,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 price.upload * 1e6,
                 price.took.as_millis(),
             ));
-            let own =
-                value::slot_asks(config, placement, d, heat, (prices, held), (expert, &units));
+            let own = value::slot_asks(config, placement, d, heat, (prices, held), (expert, units));
             let only: Vec<_> = own.iter().map(|(_, ask)| ask.clone()).collect();
             // The room of the slots beside page 0 and the keys of the context wanted.
             let room = slots[d].saturating_sub(kv + keys * u64::from(wanted));
@@ -1449,7 +1443,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 slots: worth::Curve::of(&only),
             });
             // A copy of a far block (#318): its K and V of every layer, and the state beside.
-            let block = u64::from(config.indexer.block.max(1) as u32);
+            let block = u64::from(indexer_of(config).block.max(1) as u32);
             let slot_bytes = u64::from(layers)
                 * (price.layer_bytes * block / u64::from(plan::CELLS_PER_PAGE) + FAR_SLOT_STATE);
             copies.push(price.far_blocks.then_some(worth::FarCopies {
@@ -1613,7 +1607,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
     /// device, and the log's words; no window where the measurement fails.
     fn mtp_window(
         &self,
-        (config, d): (&Config, usize),
+        (config, d): (&Shape, usize),
         (slots, room): (&worth::Curve, u64),
         (kept, far, far_blocks): (bool, bool, bool),
         (wanted, longest): (u32, u32),
@@ -1632,8 +1626,9 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 );
             }
         };
-        let block = config.indexer.block.max(1) as u32;
-        let least = config.indexer.dense_limit() as u32;
+        let indexer = indexer_of(config);
+        let block = indexer.block.max(1) as u32;
+        let least = indexer.dense_limit() as u32;
         let kept_share = if kept { worth::FAR_KEPT } else { 0.0 };
         let cells = price.widest(kept_share, block, (least, longest.max(least)));
         let measured = format!(
@@ -1966,13 +1961,13 @@ pub(super) fn outlook(
         )));
     }
     let peers = peers && backend == Backend::Cuda;
-    let config = mixture_config(gguf)?;
+    let config = planned(gguf)?;
     let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL).min(MAX_ROWS);
     let model_context = config.n_ctx as u32;
     // The longest sequence, as the load serves it (YaRN past the trained context, #344), without
     // the load's lines: an outlook estimates and says nothing of the rotation.
-    let longest_request =
-        super::served_context(options, model_context, config.attention.rope.yarn, true);
+    let (file, scalable) = (config.attention.rope.yarn, config.rotates_whole_context());
+    let longest_request = super::served_context(options, model_context, file, scalable);
     let memory: Vec<DeviceMemory> = devices
         .iter()
         .map(|device| {
@@ -2020,7 +2015,7 @@ pub(super) fn outlook(
     };
     let base = Options { max_rows: rows, own_rows: rows, ..base };
     // `--split layer --shares` places the layers as a load does.
-    let bounds = shares_bounds(options, config.n_layer, devices.len())?;
+    let bounds = shares_bounds(options, config.n_layer(), devices.len())?;
     let place = |opts: &Options| {
         // Two devices share every layer by default where they reach each other's memory, and
         // through host memory, or more devices, where `--split tensor` asks for it.
@@ -2081,7 +2076,7 @@ pub(super) fn outlook(
     };
     let placement = place(&opts)?;
     let experts: u64 = placement.devices.iter().map(|device| device.experts).sum();
-    let expert = experts / (config.n_layer * config.experts().count).max(1) as u64;
+    let expert = experts / (config.n_layer() * config.experts().count).max(1) as u64;
     // What a step uploads its misses through is taken out of the slots, as the store plans it
     // (`plan_transit` in `ares-model`): half of the experts of a layer that have no slot, at least
     // two rows' picks, at most an eighth of the slots.
@@ -2103,14 +2098,14 @@ pub(super) fn outlook(
 /// and its buffers (its experts are in the tiers, the rows of the embedding table it reads in
 /// page-locked RAM).
 pub(super) fn drafter_rows(gguf: &Gguf) -> u64 {
-    drafter_bytes(Some(gguf), None) - MtpWeights::dense_file_bytes(gguf)
+    drafter_bytes(Some(gguf), None) - ares_model::architectures::block_bytes_but_experts(gguf)
 }
 
 /// Refuses what `options` ask of the model of `gguf` that no load would do, before a device is
 /// touched and before the file is there; with a drafter that is not there either when one is
 /// `promised`.
 pub(super) fn check(gguf: &Gguf, options: &LoadOptions, promised: bool) -> Result<(), LoadError> {
-    let config = mixture_config(gguf)?;
+    let config = planned(gguf)?;
     // A table of the experts is kept for a model file by its own data, which is not there yet.
     let prune = options.expert_prune.filter(|prune| prune.rule != ares_cuda::PruneRule::Similar);
     let options = LoadOptions { expert_prune: prune, ..options.clone() };
@@ -2343,7 +2338,7 @@ fn log_drafting(asked: &Asked, draft: Option<&Held>) {
 /// `pass_rows` of a pass, 0 for none). Nothing when it is what the plan's
 /// line said.
 fn log_steps_taken<B: MixtureGpu>(
-    model: &Qwen4Exp<B>,
+    model: &Mixture<B>,
     own_rows: u32,
     max_rows: u32,
     pass_rows: u32,
@@ -2430,8 +2425,8 @@ fn log_drafter_layouts(beside: u32, away: Option<&AwayReport>, load: &LayoutLoad
 /// slots of experts and the MTP block; starts the threads that log, while
 /// the model is served, what its reads and its MTP block do.
 fn log_taken<B: MixtureGpu>(
-    model: &Arc<Qwen4Exp<B>>,
-    config: &Config,
+    model: &Arc<Mixture<B>>,
+    config: &Shape,
     held: &[Held],
     parallel: u32,
     asked_ram: Option<u64>,
@@ -2480,7 +2475,7 @@ fn log_taken<B: MixtureGpu>(
         );
     }
     if let Some((vram, ram_slots, ram_bytes)) = model.expert_slots() {
-        let all = config.n_layer * config.experts().count;
+        let all = config.n_layer() * config.experts().count;
         tracing::info!(
             "experts: {all} in the file; {vram} slots in VRAM ({:.1} %), {ram_slots} in the RAM \
              tier of {} now ({:.1} %); the slots fill from what the routers pick",
@@ -2559,7 +2554,7 @@ fn log_on_the_drive(outside: usize, ram_slots: usize, ram_bytes: u64, asked_ram:
 fn expert_prune(
     options: &LoadOptions,
     gguf: &Gguf,
-    config: &Config,
+    config: &Shape,
 ) -> Result<Option<PruneSetup>, LoadError> {
     let Some(asked) = options.expert_prune else { return Ok(None) };
     if asked.from_rank > config.experts().used as u32 {

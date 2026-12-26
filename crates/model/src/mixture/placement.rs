@@ -32,6 +32,7 @@
 //! reads, wherever the other layers are. The rule reads only what the devices
 //! report (free memory, multiprocessors) and the model's sizes.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -42,15 +43,16 @@ use ares_gpu::{MixerMatrix, Route};
 use ares_runtime::ModelError;
 
 use super::Error;
-use super::load::{LayerShare, Role, head_bytes, key_head_unit, layer_bytes};
+use super::load::{
+    LayerShare, Role, head_bytes, head_mixer_of, key_head_unit, layer_bytes, streams_of,
+};
 use super::options::{ModelOptions, Spread};
 use super::part::{Frame, Options, PartShape};
 use super::roles::{self, RoleTrial};
 use crate::blocks::invalid;
 use crate::lora::LoraSet;
 use crate::mixture::backend::prelude::*;
-use crate::qwen4exp::Config;
-use crate::qwen4exp::weights::{Mixer, Weights};
+use crate::pipeline::{MixerTensors, Shape, Tensors};
 
 /// What a device offers, with `C` its backend's planner configuration (CUDA's by default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,25 +255,24 @@ pub(super) const PARCELS: usize = 2;
 /// prompt read alone takes when the slots lend for it), each row `n_stream * n_embd` floats.
 /// The runtime takes it on the receiving device before the model opens (`ares_runtime`'s
 /// links), so it is no room for slots there: 640 MiB for Flash-Next's steps of 8192 rows.
-pub(super) fn inbox_bytes(c: &Config, opts: &Options) -> u64 {
+pub(super) fn inbox_bytes(c: &Shape, opts: &Options) -> u64 {
     PARCELS as u64 * u64::from(opts.max_rows) * c.wide() as u64 * 4
 }
 
 /// Bytes of the dense weights of every layer held whole.
 fn whole_layers(
-    c: &Config,
-    w: &Weights<'_>,
+    c: &Shape,
+    w: &Tensors<'_>,
     lora: Option<&Arc<LoraSet>>,
 ) -> Result<Vec<u64>, ModelError> {
-    (0..c.n_layer)
+    (0..c.n_layer())
         .map(|l| layer_bytes(c, w, lora, l, Role::Whole, &LayerShare::whole(c, l)))
         .collect()
 }
 
 /// Bytes of one routed expert of `layer` in the file.
-fn expert_bytes(w: &Weights<'_>, layer: usize) -> u64 {
-    let moe = w.layers[layer].moe();
-    (moe.gate.expert_bytes() + moe.up.expert_bytes() + moe.down.expert_bytes()) as u64
+fn expert_bytes(w: &Tensors<'_>, layer: usize) -> u64 {
+    w.layers[layer].ffn.experts().expert_bytes()
 }
 
 impl Placement {
@@ -283,12 +284,12 @@ impl Placement {
     /// When the dense parts do not fit: the model needs more devices or a
     /// smaller context.
     pub fn plan<C: ares_gpu::PlanConfig>(
-        c: &Config,
-        w: &Weights<'_>,
+        c: &Shape,
+        w: &Tensors<'_>,
         opts: &Options,
         devices: &[DeviceMemory<C>],
     ) -> Result<Self, ModelError> {
-        let (n_layer, n_dev) = (c.n_layer, devices.len());
+        let (n_layer, n_dev) = (c.n_layer(), devices.len());
         if n_dev == 0 || n_dev > n_layer {
             return Err(invalid(format!("{n_dev} devices for {n_layer} layers")));
         }
@@ -350,8 +351,8 @@ impl Placement {
     ///
     /// Bounds that are not such a list, or a device whose share does not fit.
     pub fn at<C: ares_gpu::PlanConfig>(
-        c: &Config,
-        w: &Weights<'_>,
+        c: &Shape,
+        w: &Tensors<'_>,
         opts: &Options,
         devices: &[DeviceMemory<C>],
         bounds: &[usize],
@@ -359,13 +360,13 @@ impl Placement {
         let ordered = bounds.windows(2).all(|p| p[0] < p[1]);
         if bounds.len() != devices.len() + 1
             || bounds.first() != Some(&0)
-            || bounds.last() != Some(&c.n_layer)
+            || bounds.last() != Some(&c.n_layer())
             || !ordered
         {
             return Err(invalid(format!(
                 "layer bounds {bounds:?} for {} devices and {} layers",
                 devices.len(),
-                c.n_layer
+                c.n_layer()
             )));
         }
         let weights = whole_layers(c, w, opts.lora.as_ref())?;
@@ -395,8 +396,8 @@ impl Placement {
     /// Fewer than two devices, a mixer that is none of them, a share outside 0 to 1, workers'
     /// shares that are not one per worker summing to 1, or a device whose share does not fit.
     pub fn tensor<C: ares_gpu::PlanConfig>(
-        c: &Config,
-        w: &Weights<'_>,
+        c: &Shape,
+        w: &Tensors<'_>,
         opts: &Options,
         devices: &[DeviceMemory<C>],
         choice: &TensorChoice,
@@ -422,7 +423,7 @@ impl Placement {
         let shares = core_shares(c, w, choice, n);
         let head = head_bytes(w, opts.lora.as_ref());
         let all_experts: u64 =
-            (0..c.n_layer).map(|l| expert_bytes(w, l) * c.experts().count as u64).sum();
+            (0..c.n_layer()).map(|l| expert_bytes(w, l) * c.experts().count as u64).sum();
         let mut plans = Vec::with_capacity(n);
         // Per device the room its share of the experts is figured from.
         let mut share_room = Vec::with_capacity(n);
@@ -454,7 +455,7 @@ impl Placement {
                 ))
             })?;
             plans.push(DevicePlan {
-                layers: 0..c.n_layer,
+                layers: 0..c.n_layer(),
                 head: shape.head,
                 weights: dense,
                 state,
@@ -514,15 +515,15 @@ impl Placement {
 
     /// The share of one device, or `None` when it does not fit there.
     fn device<C: ares_gpu::PlanConfig>(
-        c: &Config,
-        w: &Weights<'_>,
+        c: &Shape,
+        w: &Tensors<'_>,
         opts: &Options,
         memory: &DeviceMemory<C>,
         weights: &[u64],
         head_bytes: u64,
         layers: Range<usize>,
     ) -> Result<Option<DevicePlan>, ModelError> {
-        let head = layers.end == c.n_layer;
+        let head = layers.end == c.n_layer();
         let shape = PartShape::whole(c, layers.clone(), head);
         let frame = Frame::new_for(c, opts, &shape, memory.multiprocessors, &[], memory.plan)?;
         let dense = weights[layers.clone()].iter().sum::<u64>() + if head { head_bytes } else { 0 };
@@ -610,7 +611,7 @@ impl Placement {
 
     /// What device `index` is built as: its role, the layers it holds or
     /// shares and what it holds of each.
-    pub fn part(&self, c: &Config, index: usize) -> PartPlan {
+    pub fn part(&self, c: &Shape, index: usize) -> PartPlan {
         let plan = &self.devices[index];
         match &self.tensor {
             Some(tensor) => PartPlan {
@@ -670,8 +671,8 @@ impl Placement {
 
     /// The device that owns each expert of each layer,
     /// `owners[layer * n_experts + expert]` ([`Placement::owner`]).
-    pub fn owners(&self, c: &Config) -> Vec<u8> {
-        (0..c.n_layer)
+    pub fn owners(&self, c: &Shape) -> Vec<u8> {
+        (0..c.n_layer())
             .flat_map(|layer| {
                 (0..c.experts().count as u32).map(move |expert| self.owner(layer, expert) as u8)
             })
@@ -688,7 +689,7 @@ impl Placement {
     /// Per layer and expert, which device the mixer leaves the expert to: 0 for its own,
     /// `k + 1` for its worker `k` ([`Placement::workers`]), as the mixer's route split reads
     /// it.
-    pub fn peer_owners(&self, c: &Config) -> Vec<u8> {
+    pub fn peer_owners(&self, c: &Shape) -> Vec<u8> {
         let workers = self.workers();
         self.owners(c)
             .into_iter()
@@ -708,22 +709,22 @@ impl Placement {
 /// attention layer is the mixer's. The shared expert is the mixer's, or else the first
 /// worker's.
 fn core_shares(
-    c: &Config,
-    w: &Weights<'_>,
+    c: &Shape,
+    w: &Tensors<'_>,
     choice: &TensorChoice,
     n: usize,
 ) -> Vec<Vec<LayerShare>> {
     let workers: Vec<usize> = (0..n).filter(|d| *d != choice.mixer).collect();
-    let mut shares = vec![Vec::with_capacity(c.n_layer); n];
+    let mut shares = vec![Vec::with_capacity(c.n_layer()); n];
     let mut carry = 0.0;
     let mut carry_workers = vec![0.0; workers.len()];
     for weights in &w.layers {
         let (all, unit, cut) = match &weights.mixer {
-            Mixer::Attention(_) => {
+            MixerTensors::Attention(_) => {
                 let all = c.attention.n_head_kv as u32;
                 (all, 1, all)
             }
-            Mixer::Recurrent(r) => {
+            MixerTensors::Recurrent(r) => {
                 let unit = key_head_unit(c, r) as u32;
                 let units = c.recurrent.n_k_heads as u32 / unit;
                 let ideal = choice.core_share * f64::from(units);
@@ -782,11 +783,11 @@ fn fastest_round(
 /// of nine rounds (`READ_ROUNDS`).
 pub fn read_time<B: MixtureGpu>(
     device: &B::Device,
-    c: &Config,
-    w: &Weights<'_>,
+    c: &Shape,
+    w: &Tensors<'_>,
 ) -> Result<Duration, Error> {
     let (hc, n, rank) = (c.n_stream as u32, c.n_embd as u32, c.mixer_rank as u32);
-    let mixer = &w.layers[0].attn_mixer;
+    let mixer = &streams_of(&w.layers[0]).mixer;
     let wide = u64::from(hc) * u64::from(n);
     // The bytes of a matrix of `values` values of the type it has in the file (whole blocks).
     let bytes = |ty: GgmlType, values: u64| ty.bytes_for(values).unwrap_or(4 * values);
@@ -853,12 +854,12 @@ pub fn read_time<B: MixtureGpu>(
 
 /// Whether the stream mixers of the model run as fused reads, which two devices that share every
 /// layer need.
-pub(super) fn reads_fused(c: &Config, w: &Weights<'_>, lora: Option<&Arc<LoraSet>>) -> bool {
+pub(super) fn reads_fused(c: &Shape, w: &Tensors<'_>, lora: Option<&Arc<LoraSet>>) -> bool {
     // An adapter on a mixer matrix runs the mixers as separate launches (`Part::open`).
-    if lora.is_some_and(|set| targets_mixer(set)) {
+    if lora.is_some_and(|set| targets_mixer(w, set)) {
         return false;
     }
-    let mixer = &w.layers[0].attn_mixer;
+    let mixer = &streams_of(&w.layers[0]).mixer;
     // The rule of CUDA's kernels, which alone have the exchange between devices.
     ares_cuda::Q4Kernels::reads_fused(
         c.n_stream as u32,
@@ -868,9 +869,17 @@ pub(super) fn reads_fused(c: &Config, w: &Weights<'_>, lora: Option<&Arc<LoraSet
     )
 }
 
-/// Whether an adapter of `set` has a pair on a stream mixer's matrix.
-fn targets_mixer(set: &LoraSet) -> bool {
-    set.pair_bytes().any(|(name, _)| name.contains("hc_"))
+/// Whether an adapter of `set` has a pair on a matrix of a stream mixer of `w`.
+fn targets_mixer(w: &Tensors<'_>, set: &LoraSet) -> bool {
+    let streams = w.layers.iter().map(streams_of).flat_map(|s| [&s.mixer, &s.ffn]);
+    let names: HashSet<&str> = streams
+        .chain([head_mixer_of(w)])
+        .flat_map(|mixer| [Some(&mixer.down), Some(&mixer.up), mixer.inject.as_ref()])
+        .flatten()
+        .filter_map(|matrix| matrix.name())
+        .map(|(name, _)| name)
+        .collect();
+    set.pair_bytes().any(|(name, _)| names.contains(name))
 }
 
 /// What [`choose`] decided and measured.
@@ -891,8 +900,8 @@ pub(super) struct Chosen<C> {
 /// under [`Spread::Trial`] the split by layers beside them.
 pub(super) fn choose<B: MixtureGpu>(
     gguf: &Gguf,
-    c: &Config,
-    w: &Weights<'_>,
+    c: &Shape,
+    w: &Tensors<'_>,
     devices: &[B::Device],
     opts: &ModelOptions,
 ) -> Result<Chosen<B::PlanConfig>, Error> {
@@ -911,7 +920,7 @@ pub(super) fn choose<B: MixtureGpu>(
     // A part that shares layers reads the stream mixers fused, which an adapter on a mixer
     // matrix rules out (`Part::open`): such an adapter keeps the devices on layers of their own
     // and refuses a split every layer by name, before anything is allocated.
-    let lora_mixers = part.lora.as_ref().is_some_and(|set| targets_mixer(set));
+    let lora_mixers = part.lora.as_ref().is_some_and(|set| targets_mixer(w, set));
     if lora_mixers && matches!(opts.spread, Spread::Tensor { .. }) && devices.len() >= 2 {
         return Err(Error::Invalid(
             "--spread tensor shares every layer between devices, which runs the stream mixers              as fused reads, and a LoRA adapter has a pair on a mixer matrix (hc_*): use the              split by layers"
@@ -1218,6 +1227,11 @@ mod bounds_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mixture::describe;
+
+    fn tensors(gguf: &Gguf) -> Tensors<'_> {
+        (describe(gguf).unwrap().0.tensors)(gguf).unwrap()
+    }
 
     /// A read's time is the fastest of its rounds: one slow round, as a launch that waited for
     /// a core makes it, does not make the device the slower one (#363).
@@ -1249,8 +1263,8 @@ mod tests {
         std::fs::write(&path, synthetic.bytes()).unwrap();
         let gguf = Gguf::open(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        let c = Config::from_gguf(&gguf).unwrap();
-        let w = Weights::load(&gguf, &c).unwrap();
+        let (architecture, c) = describe(&gguf).unwrap();
+        let w = (architecture.tensors)(&gguf).unwrap();
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
         let choice = TensorChoice {
             mixer: 0,
@@ -1305,14 +1319,14 @@ mod tests {
         assert_eq!(before, shares([6_000 * mib, 7_000 * mib], basis));
     }
 
-    fn small(name: &str) -> (Gguf, Config) {
+    fn small(name: &str) -> (Gguf, Shape) {
         let path = std::env::temp_dir().join(format!("{name}-{}.gguf", std::process::id()));
         let mut synthetic = crate::qwen4exp::synthetic::Synthetic::small(1);
         (synthetic.shape.expert_ff, synthetic.shape.shared_ff) = (64, 64);
         std::fs::write(&path, synthetic.bytes()).unwrap();
         let gguf = Gguf::open(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        let c = Config::from_gguf(&gguf).unwrap();
+        let (_, c) = describe(&gguf).unwrap();
         (gguf, c)
     }
 
@@ -1326,7 +1340,7 @@ mod tests {
     #[allow(clippy::needless_range_loop)]
     fn three_devices_share_every_layer_one_of_them_the_mixer() {
         let (gguf, c) = small("three-devices");
-        let w = Weights::load(&gguf, &c).unwrap();
+        let w = tensors(&gguf);
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
         let gib = 1u64 << 30;
         let memory = [12 * gib, 10 * gib, 8 * gib].map(|budget| DeviceMemory::cuda(budget, 46));
@@ -1341,7 +1355,7 @@ mod tests {
         let tensor = placement.tensor.as_ref().unwrap();
         assert_eq!(placement.workers(), vec![0, 2]);
         let mut worker_heads = [0u32; 3];
-        for layer in 0..c.n_layer {
+        for layer in 0..c.n_layer() {
             let shares: Vec<&LayerShare> = (0..3).map(|d| &tensor.shares[d][layer]).collect();
             // The mixer's heads first, then the workers' in their order, together all.
             let all = LayerShare::whole(&c, layer).heads.end;
@@ -1403,7 +1417,7 @@ mod tests {
         use super::super::part::regions::{self, LIST_CORE, LIST_MOE, LIST_RECORD};
         use ares_gpu::DevicePtr;
         let (gguf, c) = small("regions");
-        let w = Weights::load(&gguf, &c).unwrap();
+        let w = tensors(&gguf);
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
         let gib = 1u64 << 30;
         let memory = [12 * gib, 10 * gib, 8 * gib].map(|budget| DeviceMemory::cuda(budget, 46));
@@ -1439,14 +1453,14 @@ mod tests {
                     }
                 })
                 .collect();
-            let len = regions::departure_at(c.n_layer, 0, n, 0);
+            let len = regions::departure_at(c.n_layer(), 0, n, 0);
             let PartPlan { role, first, shares, head, peers } = placement.part(&c, mixer);
             let shape = PartShape { role, first, shares, head, peers };
             assert_eq!(Frame::new(&c, &opts, &shape, 46).unwrap().departure_bytes, len);
-            let table = regions::departure_table(&ports, c.n_layer, len as usize, core);
+            let table = regions::departure_table(&ports, c.n_layer(), len as usize, core);
             let written: Vec<(Vec<u32>, u32)> =
-                (0..n).map(|k| regions::worker_regions(n, k, c.n_layer, core)).collect();
-            for i in 0..c.n_layer {
+                (0..n).map(|k| regions::worker_regions(n, k, c.n_layer(), core)).collect();
+            for i in 0..c.n_layer() {
                 let cores: Vec<bool> = (0..n).map(|k| core(k, i)).collect();
                 // A worker that computes a share behind one that computes none: its place in
                 // the first half's list is not its place among all workers.
@@ -1487,7 +1501,7 @@ mod tests {
     #[test]
     fn the_workers_shares_follow_their_read_speeds() {
         let (gguf, c) = small("worker-speeds");
-        let w = Weights::load(&gguf, &c).unwrap();
+        let w = tensors(&gguf);
         assert_eq!(worker_shares(&[1.0, 2.0], 0), vec![1.0]);
         assert_eq!(worker_shares(&[2.0, 1.0], 1), vec![1.0]);
         // Read times 1, 2 and 4: the workers' speeds 1/2 and 1/4, two thirds and one third.
@@ -1501,7 +1515,7 @@ mod tests {
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
         let gib = 1u64 << 30;
         let units = |layer: usize, heads: u32| {
-            let Mixer::Recurrent(r) = &w.layers[layer].mixer else { return 0.0 };
+            let MixerTensors::Recurrent(r) = &w.layers[layer].mixer else { return 0.0 };
             f64::from(heads) / key_head_unit(&c, r) as f64
         };
         for (n, mixer, core_share, workers) in [
@@ -1520,7 +1534,7 @@ mod tests {
             // Per worker its units over all recurrent layers, against its share of what the
             // mixer left of them.
             let (mut got, mut left) = (vec![0.0; order.len()], 0.0);
-            for layer in (0..c.n_layer).filter(|l| !c.is_attention(*l)) {
+            for layer in (0..c.n_layer()).filter(|l| !c.is_attention(*l)) {
                 let all = units(layer, LayerShare::whole(&c, layer).heads.len() as u32);
                 left += all - units(layer, tensor.shares[mixer][layer].heads.len() as u32);
                 for (j, &d) in order.iter().enumerate() {
@@ -1564,7 +1578,7 @@ mod tests {
         let all_peer = vec![vec![peer; 4]; 4];
         assert_eq!(routes_with(&all_peer, 3), vec![peer; 4]);
         let (gguf, c) = small("pair-routes");
-        let w = Weights::load(&gguf, &c).unwrap();
+        let w = tensors(&gguf);
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
         let memory = vec![DeviceMemory::cuda(10 << 30, 46); 4];
         let mut lacking = 0;
@@ -1589,8 +1603,8 @@ mod tests {
             let core = |k: usize, i: usize| !tensor.shares[workers[k]][i].heads.is_empty();
             let on_host = |k: usize| tensor.route_of(workers[k]) == host;
             let written: Vec<(Vec<u32>, u32)> =
-                (0..n).map(|k| regions::worker_regions(n, k, c.n_layer, core)).collect();
-            for i in 0..c.n_layer {
+                (0..n).map(|k| regions::worker_regions(n, k, c.n_layer(), core)).collect();
+            for i in 0..c.n_layer() {
                 let cores: Vec<bool> = (0..n).map(|k| core(k, i)).collect();
                 lacking += usize::from(cores.contains(&false) && (0..n).any(on_host));
                 let bits = regions::relayed(n, LIST_CORE, |k| cores[k], on_host);
@@ -1611,7 +1625,7 @@ mod tests {
     #[test]
     fn two_devices_share_the_heads_as_before() {
         let (gguf, c) = small("two-devices");
-        let w = Weights::load(&gguf, &c).unwrap();
+        let w = tensors(&gguf);
         for (mixer, core_share, shared_on_mixer) in
             [(0, 0.5, false), (1, 0.37, true), (0, 0.0, false), (1, 1.0, true)]
         {
@@ -1621,10 +1635,10 @@ mod tests {
             let mut carry = 0.0;
             for (layer, weights) in w.layers.iter().enumerate() {
                 let (all, cut) = match &weights.mixer {
-                    Mixer::Attention(_) => {
+                    MixerTensors::Attention(_) => {
                         (c.attention.n_head_kv as u32, c.attention.n_head_kv as u32)
                     }
-                    Mixer::Recurrent(r) => {
+                    MixerTensors::Recurrent(r) => {
                         let unit = key_head_unit(&c, r) as u32;
                         let units = c.recurrent.n_k_heads as u32 / unit;
                         let ideal = core_share * f64::from(units);
@@ -1647,11 +1661,11 @@ mod tests {
     #[test]
     fn a_recorded_routing_is_dealt_out_over_any_number_of_devices() {
         let (gguf, c) = small("dealt-out");
-        let w = Weights::load(&gguf, &c).unwrap();
+        let w = tensors(&gguf);
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
         let gib = 1u64 << 30;
         let n_experts = c.experts().count;
-        let counts: Vec<Vec<u32>> = (0..c.n_layer)
+        let counts: Vec<Vec<u32>> = (0..c.n_layer())
             .map(|l| (0..n_experts).map(|e| ((e * 7 + l * 3) % 11) as u32 * 10 + 1).collect())
             .collect();
         // Two devices: the rule as it was.
@@ -1663,7 +1677,7 @@ mod tests {
             worker_shares: Vec::new(),
         };
         let mut two = Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer, &[]).unwrap();
-        let slots: Vec<Vec<usize>> = vec![vec![3; c.n_layer], vec![2; c.n_layer]];
+        let slots: Vec<Vec<usize>> = vec![vec![3; c.n_layer()], vec![2; c.n_layer()]];
         for (picks, tail) in [([0.6, 0.4], 1), ([0.3, 0.7], 0), ([0.5, 0.5], 1)] {
             two.assign(&counts, &slots, &picks, tail);
             let owners = two.tensor.as_ref().unwrap().owners.clone().unwrap();
@@ -1695,7 +1709,7 @@ mod tests {
         let mut three =
             Placement::tensor(&c, &w, &opts, &memory, &choice, Route::Peer, &[]).unwrap();
         let slots: Vec<Vec<usize>> =
-            vec![vec![2; c.n_layer], vec![1; c.n_layer], vec![2; c.n_layer]];
+            vec![vec![2; c.n_layer()], vec![1; c.n_layer()], vec![2; c.n_layer()]];
         three.assign(&counts, &slots, &[0.5, 0.2, 0.3], 2);
         let owners = three.tensor.as_ref().unwrap().owners.clone().unwrap();
         for (layer, counts) in counts.iter().enumerate() {
@@ -1788,13 +1802,13 @@ mod tests {
     #[test]
     fn the_placement_sizes_a_frame_by_the_devices_planner() {
         let (gguf, c) = small("planner");
-        let w = Weights::load(&gguf, &c).unwrap();
+        let w = tensors(&gguf);
         let opts = Options { max_slots: 2, max_rows: 8, cells: 4096, ..Options::default() };
         let budget = 8u64 << 30;
         let vulkan = ares_vulkan::PlanConfig::new(3 * 184, 16);
         let memory = [DeviceMemory { budget, multiprocessors: 0, plan: vulkan, share_basis: None }];
         let placement = Placement::plan(&c, &w, &opts, &memory).unwrap();
-        let shape = PartShape::whole(&c, 0..c.n_layer, true);
+        let shape = PartShape::whole(&c, 0..c.n_layer(), true);
         let part = Frame::new_for(&c, &opts, &shape, 0, &[], vulkan).unwrap();
         assert_eq!(placement.devices[0].step, part.step_bytes(&opts));
         let cuda = Frame::new(&c, &opts, &shape, 0).unwrap();

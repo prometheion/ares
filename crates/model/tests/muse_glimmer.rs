@@ -40,7 +40,7 @@ fn the_configuration_and_shape_carry_the_sliding_pattern_and_rope() {
 trait ShapeExt {
     fn logit_plus(&self) -> (Option<f32>, Option<f32>);
 }
-impl ShapeExt for ares_model::dense::Shape {
+impl ShapeExt for ares_model::pipeline::Shape {
     fn logit_plus(&self) -> (Option<f32>, Option<f32>) {
         (self.logit_scale, self.logit_softcap)
     }
@@ -147,8 +147,9 @@ fn the_dflash_drafter_reads_the_heads_logits_without_the_models_scale_and_cap() 
 fn drafter_reads_plain_logits<D: ares_gpu::GpuDevice>(device: &D) {
     use ares_cuda::{CacheFormat, Segment};
     use ares_gpu::DeviceBuffer as _;
-    use ares_model::dense::{Harness, Options, Placement, Tensors};
+    use ares_model::dense::{Harness, Options, Placement};
     use ares_model::dflash;
+    use ares_model::pipeline::Tensors;
 
     const ROWS: usize = 100;
     const WIDTH: usize = 256;

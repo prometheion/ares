@@ -17,13 +17,14 @@ use ares_quant::act;
 use ares_runtime::ModelError;
 use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
 
+use super::super::indexer_of;
 use super::super::load::{LayerShare, Role};
 use super::{AttentionAt, Options, RecurrentAt, wide};
 use crate::blocks::indexer::{self, Indexer, MAX_PIECES};
 use crate::blocks::slots::{SlotLayout, TAILS_PER_SLOT};
 use crate::blocks::{invalid, kv, recurrent};
 
-use crate::qwen4exp::Config;
+use crate::pipeline::Shape;
 
 /// The lists of a mixer's departures per layer ([`Frame::departure_bytes`]): the input of
 /// the recurrent half, the experts' input, the route record.
@@ -43,7 +44,7 @@ pub(crate) struct PartShape {
 
 impl PartShape {
     /// Whole layers `layers`, as a split by layers gives them to a device.
-    pub(crate) fn whole(c: &Config, layers: Range<usize>, head: bool) -> Self {
+    pub(crate) fn whole(c: &Shape, layers: Range<usize>, head: bool) -> Self {
         Self {
             role: Role::Whole,
             first: layers.start,
@@ -201,7 +202,7 @@ struct Layers {
 impl Layers {
     /// The layers of a part of `shape` (one that holds the streams when
     /// `streams`), with `exact_slots` exact entries of K and V per layer.
-    fn of(c: &Config, opts: &Options, shape: &PartShape, streams: bool, exact_slots: u32) -> Self {
+    fn of(c: &Shape, opts: &Options, shape: &PartShape, streams: bool, exact_slots: u32) -> Self {
         let window = u64::from(opts.window_rows);
         let geo = geometry(c, opts.kv);
         let indexer = Indexer { shape: indexer_shape(c), keys: opts.keys, rule: opts.rule };
@@ -211,7 +212,7 @@ impl Layers {
         // keys of every page.
         let near = u64::from(opts.near_pages());
         let r = &c.recurrent;
-        let id = c.indexer.key_dim as u64;
+        let id = indexer_of(c).key_dim as u64;
         let mut exact_at = 0u64;
         let (mut slot, mut pool_bytes, mut raw_bytes) = (SlotLayout::new(), 0u64, 0u64);
         let mut rec_layout = recurrent::Layout::new(opts.state, opts.window_rows);
@@ -250,12 +251,12 @@ impl Layers {
                 let shape = RecurrentShape {
                     n_k_heads: n_k,
                     n_v_heads: n_k * (r.n_v_heads / r.n_k_heads) as u32,
-                    head_dim: r.head_dim as u32,
+                    head_dim: r.head_v_dim as u32,
                     conv_kernel: r.conv_kernel as u32,
                 };
                 r_at = Some(rec_layout.layer(shape, &mut slot));
             }
-            if streams && c.ngram.as_ref().is_some_and(|g| g.layer == layer) {
+            if streams && c.lookup.as_ref().is_some_and(|g| g.layer == layer) {
                 any_ngram = true;
                 let history = ng.as_ref().map_or(0, NgramShape::history_len);
                 ngram_history = Some(slot.take(history * 4));
@@ -480,7 +481,7 @@ pub(super) fn act_bytes(n_in: u64, rows: u64) -> u64 {
 
 /// The K/V geometry of an attention layer: every KV head on the layer's
 /// device.
-pub(crate) fn geometry(c: &Config, kv: (CacheFormat, CacheFormat)) -> CacheGeometry {
+pub(crate) fn geometry(c: &Shape, kv: (CacheFormat, CacheFormat)) -> CacheGeometry {
     let a = &c.attention;
     CacheGeometry {
         k: kv.0,
@@ -498,18 +499,19 @@ pub(super) fn kv_layer(f: &Frame, at: &AttentionAt) -> kv::Layer {
     kv::Layer { geo: f.geo, pool: at.kv_pool, exact: at.exact, window: None, ring: false }
 }
 
-pub(super) fn indexer_shape(c: &Config) -> IndexerShape {
+pub(super) fn indexer_shape(c: &Shape) -> IndexerShape {
+    let indexer = indexer_of(c);
     IndexerShape {
-        n_head: c.indexer.n_head as u32,
-        key_dim: c.indexer.key_dim as u32,
-        block: c.indexer.block as u32,
-        top_k: c.indexer.top_k as u32,
+        n_head: indexer.n_head as u32,
+        key_dim: indexer.key_dim as u32,
+        block: indexer.block as u32,
+        top_k: indexer.top_k as u32,
         rope_dim: c.attention.rope.dim as u32,
     }
 }
 
-pub(in super::super) fn ngram_shape(c: &Config) -> Option<NgramShape> {
-    c.ngram.as_ref().map(|g| NgramShape {
+pub(in super::super) fn ngram_shape(c: &Shape) -> Option<NgramShape> {
+    c.lookup.as_ref().map(|g| NgramShape {
         n_stream: c.n_stream as u32,
         n_embd: c.n_embd as u32,
         heads: g.n_heads() as u32,
@@ -526,7 +528,7 @@ impl Frame {
     /// [`Options::own_rows`] below `max_rows`, the part's own scratch is laid out
     /// for that many rows and `s` is the layout of a step on lent VRAM.
     pub(crate) fn new(
-        c: &Config,
+        c: &Shape,
         opts: &Options,
         shape: &PartShape,
         multiprocessors: u32,
@@ -540,7 +542,7 @@ impl Frame {
     /// as it needs. [`Frame::lent_pieces`] says what each piece holds, and whether the
     /// scratch fits.
     pub(crate) fn new_in(
-        c: &Config,
+        c: &Shape,
         opts: &Options,
         shape: &PartShape,
         multiprocessors: u32,
@@ -553,7 +555,7 @@ impl Frame {
     /// planner's configuration `config` of the device (CUDA's is the frame's own, without
     /// waves; another backend's planner bounds its states by its own rule).
     pub(crate) fn new_for<C: ares_gpu::PlanConfig>(
-        c: &Config,
+        c: &Shape,
         opts: &Options,
         shape: &PartShape,
         multiprocessors: u32,
@@ -579,7 +581,7 @@ impl Frame {
     ///
     /// The scratch lies in `pieces` as [`Frame::new_in`] says.
     pub(super) fn widest<C: ares_gpu::PlanConfig>(
-        c: &Config,
+        c: &Shape,
         opts: &Options,
         shape: &PartShape,
         multiprocessors: u32,
@@ -630,8 +632,7 @@ impl Frame {
             (r.conv_dim() as u64, r.key_dim() as u64, r.value_dim() as u64, r.n_v_heads as u64);
         let (hq, hkv) = c.attention_dims();
         let (hq, hkv) = (hq as u64, hkv as u64);
-        let iq = (c.indexer.n_head * c.indexer.key_dim) as u64;
-        let id = c.indexer.key_dim as u64;
+        let (iq, id) = (u64::from(ix.n_head * ix.key_dim), u64::from(ix.key_dim));
 
         let Layers {
             slot,
@@ -1116,12 +1117,13 @@ mod tests {
     /// the follow's uploads and key inputs, 18 MiB more: `mtp::KEY_LAUNCHES`).
     #[test]
     fn the_mtp_blocks_steps_that_only_write_keys_keep_buffers_for_keys_alone() {
+        use crate::mixture::describe;
         use crate::mixture::mtp::block_options;
         let path = std::env::temp_dir().join(format!("frame-mtp-{}.gguf", std::process::id()));
         std::fs::write(&path, crate::qwen4exp::synthetic::Synthetic::small(1).bytes()).unwrap();
-        let config = Config::from_gguf(&ares_gguf::Gguf::open(&path).unwrap()).unwrap();
+        let (_, config) = describe(&ares_gguf::Gguf::open(&path).unwrap()).unwrap();
         let _ = std::fs::remove_file(&path);
-        let block = crate::qwen4exp::reference::mtp_config(&config);
+        let block = config.draft_block(config.ff[0]);
         let part = Options { max_rows: 512, max_slots: 2, cells: 4096, ..Options::default() };
         let opts = block_options(&part);
         assert_eq!((opts.max_rows, opts.whole_rows(), opts.logit_rows), (64, 8, 8));
@@ -1149,6 +1151,7 @@ mod tests {
     /// far copy in its own loan and runs no wide step's predictions (#409 review).
     #[test]
     fn pass_frames_drop_the_wide_far_copy_and_prediction_buffers() {
+        use crate::mixture::describe;
         let path = std::env::temp_dir().join(format!("frame-pass-{}.gguf", std::process::id()));
         let mut synthetic = crate::qwen4exp::synthetic::Synthetic::small(1);
         // A head width with converted entries in the K/V pools (a converted entry of a 12-wide
@@ -1156,9 +1159,9 @@ mod tests {
         synthetic.shape.head_dim = 128;
         synthetic.shape.indexer_dim = 128;
         std::fs::write(&path, synthetic.bytes()).unwrap();
-        let config = Config::from_gguf(&ares_gguf::Gguf::open(&path).unwrap()).unwrap();
+        let (_, config) = describe(&ares_gguf::Gguf::open(&path).unwrap()).unwrap();
         let _ = std::fs::remove_file(&path);
-        let shape = PartShape::whole(&config, 0..config.n_layer, true);
+        let shape = PartShape::whole(&config, 0..config.n_layer(), true);
         let opts = Options {
             max_rows: 64,
             own_rows: 16,

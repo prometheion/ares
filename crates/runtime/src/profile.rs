@@ -89,8 +89,14 @@ impl StepProfile {
     }
 
     /// Adds a step: the host's times of it, and what the device measured, if it did. Logs a
-    /// line when the steps of one are together.
-    pub(crate) fn add(&mut self, step: &StepTimes, work: Option<WorkProfile>) {
+    /// line when the steps of one are together, with what the model says of them behind it
+    /// (`note`, asked with their number).
+    pub(crate) fn add(
+        &mut self,
+        step: &StepTimes,
+        work: Option<WorkProfile>,
+        note: impl FnOnce(u32) -> Option<String>,
+    ) {
         let after_idle = step.after_idle;
         if let Some(last) = self.last_start
             && !after_idle
@@ -116,7 +122,12 @@ impl StepProfile {
             self.measured = true;
         }
         if self.steps >= u64::from(self.config.steps.max(1)) {
-            (self.config.log)(self.line());
+            let mut line = self.line();
+            if let Some(note) = note(self.steps as u32) {
+                line.push_str("; ");
+                line.push_str(&note);
+            }
+            (self.config.log)(line);
             *self = Self::new(self.config.clone(), std::mem::take(&mut self.device));
             // The next line's intervals start at this step.
             self.last_start = Some(start);
@@ -191,9 +202,17 @@ mod tests {
                 conductor_ns,
             };
         // The conductor's time before a step after an idle engine is no time between steps.
-        profile.add(&step(0, true, 1, 250_000, 750_000, 3_000_000, 9_000_000), Some(work.clone()));
+        profile.add(
+            &step(0, true, 1, 250_000, 750_000, 3_000_000, 9_000_000),
+            Some(work.clone()),
+            |_| None,
+        );
         assert!(lines.lock().unwrap().is_empty());
-        profile.add(&step(5, false, 3, 250_000, 750_000, 1_000_000, 500_000), Some(work));
+        profile.add(
+            &step(5, false, 3, 250_000, 750_000, 1_000_000, 500_000),
+            Some(work),
+            |steps| Some(format!("the model on {steps} steps")),
+        );
         let logged = lines.lock().unwrap().clone();
         assert_eq!(logged.len(), 1);
         let line = &logged[0];
@@ -208,8 +227,9 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("device 2.00 ms a step: commands 2.00 ms (10.0 a step"), "{line}");
+        assert!(line.ends_with("; the model on 2 steps"), "{line}");
         // The next line starts afresh, its first interval from the step that ended the last.
-        profile.add(&step(9, false, 1, 0, 0, 0, 0), None);
+        profile.add(&step(9, false, 1, 0, 0, 0, 0), None, |_| None);
         assert!(profile.line().contains("1 steps of 1.0 rows, one every 4.00 ms"));
         assert!(!profile.line().contains("commands"), "{}", profile.line());
     }

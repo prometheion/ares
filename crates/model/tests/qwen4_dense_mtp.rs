@@ -13,7 +13,8 @@ use ares_api::{Engine as _, Event, EventSink, GenerateRequest, Prompt, RequestId
 use ares_cuda::{Device, Wait};
 use ares_gguf::Gguf;
 use ares_model::architectures;
-use ares_model::dense::{Dense, DraftBlock, Harness, Options, Placement, Spread};
+use ares_model::dense::{Dense, Harness, Options, Placement, Spread};
+use ares_model::pipeline::DraftBlock;
 use ares_model::qwen4exp::synthetic::{Shape, Synthetic};
 use ares_model::qwen4exp::{
     Config, LogitRows, MtpState, MtpWeights, Reference, SequenceState, Weights,

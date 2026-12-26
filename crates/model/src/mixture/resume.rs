@@ -1,4 +1,4 @@
-//! The prefix cache of `qwen4exp` on its devices, on the shared slot arena
+//! The prefix cache of a mixture on its devices, on the shared slot arena
 //! and its checkpoints (`blocks/slots.rs`).
 //!
 //! **A checkpoint** of a device is what a sequence resumes from there: the

@@ -14,7 +14,7 @@
 //!   context and the model built; the host RAM; the start; a mixture's
 //!   warm-up; the price of a step; what it took), with a line in the log as
 //!   each begins and as it ends.
-//! - `dense.rs` loads a dense model, all of it on the devices; `qwen4exp.rs`
+//! - `dense.rs` loads a dense model, all of it on the devices; `mixture.rs`
 //!   a mixture of experts whose dense parts are on the devices and whose
 //!   experts follow the router through slots in VRAM, a tier in RAM and the
 //!   file. Each fills in the skeleton's phases.
@@ -42,10 +42,11 @@ mod fetch;
 pub(crate) mod files;
 mod host;
 mod host_heap;
+mod mixture;
+mod no_gpu;
 mod phases;
 mod placement;
 mod products;
-mod qwen4exp;
 mod ram;
 mod start;
 mod vram;
@@ -324,7 +325,7 @@ impl Loaded {
 
     /// The unload waits for these, by name, before it counts what came back: parts of the model
     /// that hold memory and that other threads can hold a moment longer than the runtime
-    /// (`Qwen4Exp::gone`).
+    /// (`Mixture::gone`).
     pub(crate) fn waiting_for(mut self, gone: Vec<(&'static str, DropWatch)>) -> Self {
         self.gone = gone;
         self
@@ -650,12 +651,10 @@ impl Loader for DeviceLoader {
 pub(crate) mod outlook {
     use ares_gguf::Gguf;
 
-    use super::{
-        DeviceFacts, LoadError, LoadOptions, PipelineKind, architectures, dense, qwen4exp,
-    };
+    use super::{DeviceFacts, LoadError, LoadOptions, PipelineKind, architectures, dense, mixture};
 
     pub(crate) use super::dense::Outlook as Dense;
-    pub(crate) use super::qwen4exp::Outlook as Experts;
+    pub(crate) use super::mixture::Outlook as Experts;
 
     /// A dense model.
     pub(crate) fn dense(
@@ -676,12 +675,12 @@ pub(crate) mod outlook {
         drafter_bytes: u64,
         backend: crate::plan::Backend,
     ) -> Result<Experts, LoadError> {
-        qwen4exp::outlook(gguf, options, devices, peers, drafter_bytes, backend)
+        mixture::outlook(gguf, options, devices, peers, drafter_bytes, backend)
     }
 
     /// What the MTP block of the mixture of `gguf` keeps on its device besides its own tensors.
     pub(crate) fn drafter_rows(gguf: &Gguf) -> u64 {
-        qwen4exp::drafter_rows(gguf)
+        mixture::drafter_rows(gguf)
     }
 
     /// Refuses what `options` ask of the model of `gguf` that no load would do; `promised`: a
@@ -697,7 +696,7 @@ pub(crate) mod outlook {
         }
         match super::pipeline_of(gguf)? {
             PipelineKind::Dense => dense::check(gguf, options, promised),
-            PipelineKind::Mixture => qwen4exp::check(gguf, options, promised),
+            PipelineKind::Mixture => mixture::check(gguf, options, promised),
         }
     }
 }
@@ -807,7 +806,7 @@ fn load_until(
             tracing::info!("load: a {architecture} file without experts, on the dense pipeline");
             dense::load(gguf, options, site, begun)
         }
-        PipelineKind::Mixture => qwen4exp::load(gguf, options, site, stop, begun),
+        PipelineKind::Mixture => mixture::load(gguf, options, site, stop, begun),
     }
 }
 
@@ -911,9 +910,9 @@ fn check_ngram_table(
             "the n-gram table is read from {}: {} rows of {} values as {}, in place of the \
              model's own",
             file.display(),
-            lookup.rows,
+            lookup.table_rows,
             lookup.row_dim,
-            lookup.ty
+            lookup.table_type
         );
         return Ok(());
     }

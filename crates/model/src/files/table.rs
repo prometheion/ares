@@ -123,6 +123,23 @@ pub struct ExpertStack<'g> {
     skip: usize,
     /// Bytes of one expert's matrix.
     size: usize,
+    /// The part of the model file the tensor is in, and its offset there.
+    part: u16,
+    offset: u64,
+}
+
+/// Where one matrix of every routed expert of a layer is in a model file: what a reader of the
+/// file needs to fetch an expert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertPlace {
+    /// The part of the file the tensor is in.
+    pub part: u16,
+    /// The file offset of the matrix of expert 0.
+    pub base: u64,
+    /// Bytes from one expert's matrix to the next.
+    pub stride: usize,
+    /// Bytes of one matrix.
+    pub len: usize,
 }
 
 impl<'g> ExpertStack<'g> {
@@ -148,9 +165,14 @@ impl<'g> ExpertStack<'g> {
         (self.skip, self.stride)
     }
 
-    /// The stored bytes of the whole tensor that holds the stack.
-    pub(crate) fn tensor_bytes(&self) -> &'g [u8] {
-        self.data
+    /// Where the experts are in the file the stack was read from.
+    pub fn place(&self) -> ExpertPlace {
+        ExpertPlace {
+            part: self.part,
+            base: self.offset + self.skip as u64,
+            stride: self.stride,
+            len: self.size,
+        }
     }
 
     /// The matrix of expert `expert`: a view of its bytes in the mapped file.
@@ -285,7 +307,20 @@ impl<'g> Table<'g> {
         let info = self.info(name, &[cols as u64, rows as u64, n_expert as u64])?;
         let data = self.rows(info, cols, (rows * n_expert) as u64)?;
         let size = data.len() / n_expert;
-        Ok(ExpertStack { ty: info.ty, n_expert, rows, cols, data, stride: size, skip: 0, size })
+        let (part, offset) = (info.part, info.offset);
+        let stack = ExpertStack {
+            ty: info.ty,
+            n_expert,
+            rows,
+            cols,
+            data,
+            stride: size,
+            skip: 0,
+            size,
+            part,
+            offset,
+        };
+        Ok(stack)
     }
 
     /// Two stacks stored as one tensor, each expert's `rows` rows of the first
@@ -310,6 +345,8 @@ impl<'g> Table<'g> {
             stride,
             skip,
             size,
+            part: info.part,
+            offset: info.offset,
         }))
     }
 

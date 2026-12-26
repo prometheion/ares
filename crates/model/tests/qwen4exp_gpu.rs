@@ -405,7 +405,7 @@ fn every_kernel_matches_its_piece_of_the_reference() {
         let tokens = model().shape.tokens(rows, 5);
         let (mut fetched, mut want_emb) = (Vec::new(), vec![0.0f32; rows * n]);
         for (t, &token) in tokens.iter().enumerate() {
-            let ids = pieces::ngram_rows(ngram, token, &tokens[..t]);
+            let ids = ngram.rows_of(token, &tokens[..t]);
             for (h, &id) in ids.iter().enumerate() {
                 fetched.extend_from_slice(table.row_bytes(id));
                 table.decode_row(id, &mut want_emb[t * n + h * ngram.row_dim..][..ngram.row_dim]);
@@ -1124,7 +1124,7 @@ fn chain_of_steps(gpus: &[Device], synthetic: Synthetic, name: &str) {
                     let mut before = state.recent_tokens().to_vec();
                     let mut fetched = Vec::new();
                     for &token in tokens {
-                        for id in pieces::ngram_rows(ngram, token, &before) {
+                        for id in ngram.rows_of(token, &before) {
                             fetched.extend_from_slice(table.row_bytes(id));
                         }
                         before.push(token);

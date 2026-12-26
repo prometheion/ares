@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use ares_gpu::{DevicePtr, MAX_BATCH, StepRecord};
 use ares_runtime::{
@@ -11,13 +12,13 @@ use ares_runtime::{
     TowerJob, TransferContext,
 };
 
-use super::super::flow::{Exit, Flow, Routing, Turn, wide_layer};
+use super::super::flow::{Exit, Flow, Routing, Served, Turn, profile_line, wide_layer};
 use super::super::invalid;
 use super::super::misses::SpanPicks;
 use super::super::mtp::MtpBlock;
 use super::super::part::{Part, StepEnv};
 use super::super::resume::Resume;
-use super::Qwen4Exp;
+use super::Mixture;
 use super::pass::PassRun;
 use crate::blocks::mtp::MtpStep;
 use crate::blocks::rows::{self, HostTable};
@@ -28,7 +29,7 @@ use crate::vision::TowerAt;
 use ares_gpu::Cuda;
 
 /// A part behind the runtime's interface.
-pub(super) struct Qwen4ExpDevice<B: MixtureGpu = Cuda> {
+pub(super) struct MixtureDevice<B: MixtureGpu = Cuda> {
     /// The image tower, on the part that runs it.
     pub(super) tower: Option<TowerAt<B>>,
     pub(super) index: usize,
@@ -86,15 +87,21 @@ pub(super) struct Qwen4ExpDevice<B: MixtureGpu = Cuda> {
     /// The sequences a check of this part found wrong in the step being run
     /// ([`DeviceModel::sequence_faults`]).
     pub(super) faults: Vec<SequenceFault>,
+    /// For the step profile ([`DeviceModel::profile_note`]): when the step being run was
+    /// enqueued, the steps that only drafted since the last line and their time, and how the
+    /// misses had been served at that line (`None` before the first step).
+    began: Instant,
+    drafting: (u32, Duration),
+    noted: Option<Served>,
 }
 
-impl<B: MixtureGpu> Qwen4ExpDevice<B> {
+impl<B: MixtureGpu> MixtureDevice<B> {
     /// The part of device `index` of `model`, opened: its routing, the flow the
     /// device threads share, its checkpoints, and what of the image tower and
     /// the drafters it holds.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        model: &Qwen4Exp<B>,
+        model: &Mixture<B>,
         index: usize,
         part: Part<B>,
         flow: Arc<Flow<B>>,
@@ -104,19 +111,19 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
         mtp: Option<MtpBlock<B>>,
         dflash_embedding: Option<Arc<HostTable>>,
     ) -> Self {
-        let (c, o) = (&model.config, &model.opts.part);
+        let (c, o) = (&model.shape, &model.opts.part);
         Self {
             tower,
             index,
             devices: model.placement.n_devices(),
             by_layers: model.placement.tensor.is_none(),
-            model_layers: c.n_layer,
+            model_layers: c.n_layer(),
             n_vocab: c.n_vocab as u32,
             wide: c.wide() as u32,
             // A pass numbers the exchanges of its pieces from the step's base: a block of
             // eight per layer and micro-batch, and one layer more for its end.
             per_step: 8
-                * (c.n_layer as u32 + 1)
+                * (c.n_layer() as u32 + 1)
                 * (flow.pass_rows.div_ceil(o.own_rows().max(1)) + 2),
             mtp,
             inputs: StepInputs::default(),
@@ -140,6 +147,9 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             shape: Vec::new(),
             resume,
             faults: Vec::new(),
+            began: Instant::now(),
+            drafting: (0, Duration::ZERO),
+            noted: None,
         }
     }
 
@@ -156,20 +166,20 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
     }
 }
 
-impl<B: MixtureGpu> std::fmt::Debug for Qwen4ExpDevice<B> {
+impl<B: MixtureGpu> std::fmt::Debug for MixtureDevice<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Qwen4ExpDevice").field("index", &self.index).finish_non_exhaustive()
+        f.debug_struct("MixtureDevice").field("index", &self.index).finish_non_exhaustive()
     }
 }
 
-impl<B: MixtureGpu> Drop for Qwen4ExpDevice<B> {
+impl<B: MixtureGpu> Drop for MixtureDevice<B> {
     fn drop(&mut self) {
         // The flags go with the part: no thread writes them from here on.
         self.flow.close_exit(self.index);
     }
 }
 
-impl<B: MixtureGpu> Qwen4ExpDevice<B> {
+impl<B: MixtureGpu> MixtureDevice<B> {
     /// The kernels of this part that wait for the other part's can be let go from now on
     /// ([`Flow::drain`]).
     pub(super) fn open_exit(&self, device: &B::Device) -> Result<(), ModelError> {
@@ -246,6 +256,9 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
             pass.as_ref(),
         )? {
             SequenceFault::add_to(&mut self.faults, fault);
+        }
+        if !self.only_drafts {
+            self.flow.look_ahead(&mut self.part, self.index, rows, stream)?;
         }
         // What this part keeps of a pass that has ended, or that another pass of the same
         // rows has taken the loan of, goes; a paused pass goes on.
@@ -524,7 +537,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
     }
 }
 
-impl<B: MixtureGpu> Settle<StepContext<'_, B>> for Qwen4ExpDevice<B> {
+impl<B: MixtureGpu> Settle<StepContext<'_, B>> for MixtureDevice<B> {
     fn commit(&mut self, step: &StepContext<'_, B>) -> Result<(), ModelError> {
         // The draft windows of the step before: how many rows count.
         if !self.part.has_deferred() {
@@ -604,7 +617,7 @@ impl<B: MixtureGpu> Settle<StepContext<'_, B>> for Qwen4ExpDevice<B> {
     }
 }
 
-impl<B: MixtureGpu> DeviceModel<B> for Qwen4ExpDevice<B> {
+impl<B: MixtureGpu> DeviceModel<B> for MixtureDevice<B> {
     fn logit_tokens(&self) -> DevicePtr {
         self.part.head_tokens()
     }
@@ -621,6 +634,13 @@ impl<B: MixtureGpu> DeviceModel<B> for Qwen4ExpDevice<B> {
     }
 
     fn enqueue(&mut self, step: &StepContext<'_, B>) -> Result<Option<Logits>, ModelError> {
+        self.began = Instant::now();
+        if self.index == 0 && self.noted.is_none() {
+            // The first line of the step profile counts from its first step on, not what the
+            // load did.
+            self.flow.host.take();
+            self.noted = Some(self.flow.served());
+        }
         let result = self.enqueue_step(step);
         if result.is_err() {
             self.flow.fail();
@@ -633,7 +653,23 @@ impl<B: MixtureGpu> DeviceModel<B> for Qwen4ExpDevice<B> {
         if result.is_err() {
             self.flow.fail();
         }
+        if self.only_drafts && !self.copies_only {
+            self.drafting.0 += 1;
+            self.drafting.1 += self.began.elapsed();
+        }
         result
+    }
+
+    /// The host's time and the misses are those of all parts together, so the first part says
+    /// them.
+    fn profile_note(&mut self, steps: u32) -> Option<String> {
+        let drafting = std::mem::take(&mut self.drafting);
+        if self.index > 0 {
+            return None;
+        }
+        let served = self.flow.served();
+        let then = self.noted.replace(served).unwrap_or(served);
+        Some(profile_line(steps, self.model_layers, self.flow.host.take(), drafting, then, served))
     }
 
     fn picked(&mut self, picks: &[Pick]) {

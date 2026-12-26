@@ -97,7 +97,7 @@ pub(crate) struct RecurrentW {
 }
 
 /// Where the output gate of an attention block is on a device
-/// ([`crate::dense::GateTensors`]).
+/// ([`crate::pipeline::GateTensors`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum GateW {
     /// In the queries' matrix: per head the query, then the gate.

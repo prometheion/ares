@@ -1461,7 +1461,7 @@ impl<B: Backend> Worker<B> {
                 wait_ns: times.readback_ns,
                 conductor_ns: meta.conductor_ns,
             };
-            profile.add(&step, work);
+            profile.add(&step, work, |steps| self.model.profile_note(steps));
         }
         times.device_ns = (f64::from(end.elapsed_ms_since(&self.start)?) * 1e6) as u64;
         if self.have_previous && !meta.after_idle {

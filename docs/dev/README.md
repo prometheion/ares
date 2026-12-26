@@ -79,7 +79,9 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`blackwell.md`](experiments/blackwell.md) | the RTX 5060 Ti (sm_120): the GPU suite, what it measures at load, the self-check |
 | [`decisions.md`](experiments/decisions.md) | decisions (Jev mode) against the CPU reference and greedy generation; decisions per second on the 27B |
 | [`pipelines.md`](experiments/pipelines.md) | the steps of the two pipelines against main (the 27B's decode and prompt) |
+| [`hip-decode.md`](experiments/hip-decode.md) | why the 35B decoded slower through HIP than through Vulkan on the first AMD card, from its logs, and what was built for it |
 | [`muse-glimmer.md`](experiments/muse-glimmer.md) | Muse Glimmer's sliding-window prompt tiles, the prompt kernel's spills, VRAM, load and unload |
+| [`release-0-1-0.md`](experiments/release-0-1-0.md) | The runs behind the results of 0.1.0: Ares against Strata and llama.cpp, one request and four agents |
 | [`muse-glimmer-strata.md`](experiments/muse-glimmer-strata.md) | Muse Glimmer against Strata: why a tester's Blackwell card reads faster there, what held Ares's drafts back, why the texts of two loads part and what each path rounds, four chats at once, the changes ranked |
 
 ## Studies
@@ -165,6 +167,9 @@ ARES_TEST_VULKAN=1 cargo test -p ares-vulkan --test gpu -- --test-threads=1
 - **Test threads.** The CUDA tests of `ares-model` take the cards one test at a time
   (`crates/model/tests/common/gpu.rs`), so they run with the default threads. The other crates'
   GPU tests need `--test-threads=1`.
+- **One run of a target at a time.** Do not run the host tests and the GPU tests of one target
+  directory beside each other: both write the made-up models there, and a run that has one mapped
+  while the other rewrites it dies of SIGBUS.
 - **`ares-model` on Vulkan.** With `ARES_TEST_VULKAN=1` the `qwen35` device tests
   (`qwen35_device`, `qwen35_device_runtime`) run on one Vulkan device, and the image tower's
   tests (`qwen3vl_device`, with `ARES_TEST_QWEN3VL_27B`, `ARES_TEST_QWEN4_35B_MMPROJ` and
@@ -242,9 +247,11 @@ variable, the same in every crate:
 | --- | --- | --- |
 | `ARES_TEST_DEVICE` | the device of a one-device test (CUDA ordinal, or the place among the Vulkan devices the switches leave) | `0` |
 | `ARES_TEST_DEVICES` | the devices of a test of several, as a list | `0` in `ares-model`; `0,1` in the server's suites |
-| `ARES_TEST_HIP_GRAPHS` | read by `ares` itself: the steps of a dense model on AMD's cards are recorded as HIP graphs, as CUDA's are, to compare with the launches | off |
+| `ARES_TEST_HIP_GRAPHS` | read by `ares` itself: the steps of a dense model on AMD's cards are recorded as HIP graphs, as CUDA's are, to compare with the launches; those of a mixture too, with `ARES_TEST_HIP_AHEAD`, in the pieces whose layers all run ahead | off |
+| `ARES_TEST_HIP_AHEAD` | read by `ares` itself and by the tests of `ares-model`: where a mixture's steps are split at the experts, a layer whose every expert is in VRAM or read in RAM is enqueued without waiting for the host ([experts.md](architecture/experts.md#members-loans-and-promotions)) | off |
+| `ARES_TEST_READ_IN_RAM` | read by `ares` itself, and `always` by the tests of `ares-model`: `always` or `never` has the cards read the experts of the RAM tier where they lie, or not, instead of measuring it at load | measured |
 | `ARES_TEST_HIP_READ_ONE` | read by `ares-cuda` itself: `1` launches a mixer's read as one kernel on AMD's cards too, whose second half waits for the blocks of its first; the step may hang | off |
-| `ARES_TEST_SPLIT_EXPERTS` | read by `ares` itself: the steps of a mixture on NVIDIA's cards are split at the experts, as on AMD's cards ([hip.md](architecture/hip.md)), so that this path is checked without one; `--split layer` or one card, since it has no exchange on every layer | off |
+| `ARES_TEST_SPLIT_EXPERTS` | read by `ares` itself and by the tests of `ares-model`: the steps of a mixture on NVIDIA's cards are split at the experts, as on AMD's cards ([hip.md](architecture/hip.md)), so that this path is checked without one; `--split layer` or one card, since it has no exchange on every layer | off |
 | `ARES_TEST_VULKAN_DEVICE` | only the Vulkan devices whose name holds this text (any case); lists processor devices too, such as `llvmpipe` | all |
 | `ARES_TEST_VULKAN_SUBGROUP` | every Vulkan pipeline requires subgroups of this width; a device that cannot is skipped by name | the device's own |
 | `ARES_TEST_VULKAN_PLAIN` | `1` hides cooperative matrices, so the tiled prompt kernels run on a card that has them | off |

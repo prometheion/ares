@@ -166,7 +166,18 @@ pub fn rig_in_ram(
     pieces: Option<(usize, usize)>,
     tune: impl FnOnce(&mut StoreConfig),
 ) -> Rig {
-    let mut rig = build(vram_slots, ram_slots, pieces, Config::default(), None, None, true, tune);
+    rig_in_ram_reading(vram_slots, ram_slots, pieces, Config::default(), tune)
+}
+
+/// [`rig_in_ram`] with a reader of the file made with `reader`.
+pub fn rig_in_ram_reading(
+    vram_slots: u64,
+    ram_slots: u64,
+    pieces: Option<(usize, usize)>,
+    reader: Config,
+    tune: impl FnOnce(&mut StoreConfig),
+) -> Rig {
+    let mut rig = build(vram_slots, ram_slots, pieces, reader, None, None, true, tune);
     rig.store.read_in_ram(0, true).unwrap();
     rig
 }
@@ -225,7 +236,8 @@ fn build(
     let device = if in_ram { device.reading_in_ram() } else { device };
     let mut region = match locker {
         Some(locker) => HostRegion::elastic(plan.ram_bytes(), plan.ram_bytes(), locker).unwrap(),
-        None => HostRegion::unpinned(plan.ram_bytes(), plan.block()),
+        // Page-locked memory starts on a page, whatever the file is read in.
+        None => HostRegion::unpinned(plan.ram_bytes(), plan.block().max(4096)),
     };
     if let Some((per_piece, start)) = pieces {
         // A piece is whole pages.

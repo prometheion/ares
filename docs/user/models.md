@@ -11,7 +11,7 @@ Ares runs three model architectures from GGUF files. A model's id is one of:
 | --- | --- | --- |
 | `qwen35` | Qwen3.8 27B (the tests use synthetic `qwen35` files) | dense, with its MTP block; all of it on the devices |
 | `qwen4exp` | Qwen3.8 Flash-Next, Qwen4 35B-A3B; a dense Qwen4 (a file without experts) | mixture of experts; the experts live in VRAM slots, in a RAM tier and in the model file on the SSD. A dense Qwen4 runs as a dense model, but for the K and V beyond its first pages, which lie in RAM as a mixture's |
-| `muse-glimmer` | Muse Glimmer 1.5 30B (text, and images with `--mmproj`) | dense: three sliding-window attention layers with RoPE, then a global layer without RoPE; sliding layers keep the newest 2048 cells in a per-sequence ring, whatever `--kv` is, and global layers in the shared pages; a tensor split is supported |
+| `muse-glimmer` | Muse Glimmer 1.5 30B (text, and images with `--mmproj`) | dense: three sliding-window attention layers with RoPE, then a global layer without RoPE; sliding layers keep the newest 2048 cells in a per-sequence ring, whatever `--kv` is, and global layers in the shared pages; on one card, or split by tensor (CUDA) or by layers |
 
 Any other architecture is refused at load ("this build runs qwen35, qwen4exp, muse-glimmer"), and so is a
 file that names none. A split model loads from any of its parts.
@@ -129,7 +129,7 @@ file whose scales are all 1 loads, and a file with any other scale is refused by
 The scales of the inputs (`<matrix>.input_scale`) change nothing in Ares's products and are
 accepted.
 
-On Flash-Next the CPU computes the experts that are missing on the card. Its fast kernels cover
+On a mixture the CPU computes experts that are missing on the card. Its fast kernels cover
 the types of the Flash-Next files Ares was tested with. Experts in other types take a slower path
 on the CPU.
 
@@ -156,7 +156,7 @@ another one are not read.
 
 ## K and V formats
 
-`--kv` sets how K and V are stored, for both architectures.
+`--kv` sets how K and V are stored, for every architecture.
 
 | Format | Storage |
 | --- | --- |
@@ -167,7 +167,7 @@ another one are not read.
 Two names set K and V apart: `--kv q8,f16` stores K in `q8` and V in `f16`. Fewer bits leave
 room for more context.
 
-On Flash-Next, `q7` to `q4` change how a long prompt is read alone: in steps of up to 8192 rows
+On a mixture, `q7` to `q4` change how a long prompt is read alone: in steps of up to 8192 rows
 instead of passes layer by layer (see `--batch-size` in [options.md](options.md)). Each such step
 reads again the experts that VRAM lacks, so a long prompt is slower. The load says which way a
 prompt is read and why.

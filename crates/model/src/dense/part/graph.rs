@@ -2,8 +2,8 @@
 //! holds something of, the part reads the half's input from the residual, computes it into the
 //! partial rows (`dense/halves.rs`), and (without a tensor split) writes it into the residual. A
 //! half the device holds nothing of has a partial result of zero. Which half is what comes from
-//! the device's weights, which follow the description ([`Shape`](super::super::Shape),
-//! [`Tensors`](super::super::Tensors)): a kind of layer the pipeline does not know is a new kind
+//! the device's weights, which follow the description ([`Shape`](crate::pipeline::Shape),
+//! [`Tensors`](crate::pipeline::Tensors)): a kind of layer the pipeline does not know is a new kind
 //! there and new operations here, never code of a model.
 
 use ares_gpu::{DevicePtr, Gpu};

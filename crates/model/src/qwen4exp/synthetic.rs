@@ -30,7 +30,7 @@ use std::path::Path;
 use ares_core::GgmlType;
 use ares_gguf::{Dims, GgufBuilder, Planned, Writer};
 
-use crate::qwen4exp::config::NGRAM_TABLE;
+use crate::pipeline::shape::Lookup;
 
 /// The n-gram embedding of a made-up model.
 #[derive(Clone, Debug, PartialEq)]
@@ -968,7 +968,7 @@ impl Synthetic {
         let heads = (g.ngram_size - 1) * g.heads_per_ngram;
         let rows = (g.head_vocab.iter().sum::<u64>() + g.spare_rows) as usize;
         let dim = s.n_embd / heads;
-        file.matrix(NGRAM_TABLE, &[dim, rows], (dim as f32).sqrt(), ty);
+        file.matrix(Lookup::TABLE, &[dim, rows], (dim as f32).sqrt(), ty);
     }
 
     /// The model as a split model of two files, the way unsloth's quants of Qwen4 35B-A3B are:
@@ -990,7 +990,7 @@ impl Synthetic {
         let mut whole = File::keeping(self);
         self.tensors(&mut whole, None, None);
         for (name, dims, ty, content) in whole.take_kept() {
-            if name != NGRAM_TABLE {
+            if name != Lookup::TABLE {
                 first.content(&name, &dims, ty, content);
             }
         }

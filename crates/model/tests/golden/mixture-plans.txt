@@ -1,0 +1,474 @@
+== small
+drafter 0
+mtp page 37888
+step rows [8, 64, 1024, 4096]
+cuda, one device, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 59694592, slots: 13977600, experts: 13762560 }
+cuda, one device: pages [(139264, 16384)], floors [1146880]
+cuda, one device: experts 13762560 bytes, slots [13977600], tier 2179072 and 2179072 at least, map 4b1daae15cb7fcb6
+cuda, one device, arena 0: 188 tensors, 24993536 bytes, dc756d4e8c437b91
+cuda, two by layers, device 0: DevicePlan { layers: 0..2, head: false, weights: 5699840, state: 1153024, pools: 64, step: 30410112, slots: 3494400, experts: 3440640 }
+cuda, two by layers, device 1: DevicePlan { layers: 2..8, head: true, weights: 19293696, state: 2202624, pools: 2162688, step: 56674368, slots: 10483200, experts: 10321920 }
+cuda, two by layers: pages [(0, 0), (139264, 16384)], floors [286720, 860160]
+cuda, two by layers: experts 13762560 bytes, slots [3494400, 10483200], tier 2179072 and 2179072 at least, map 4b1daae15cb7fcb6
+cuda, two by layers, arena 0: 50 tensors, 5699840 bytes, ec183a64fd6b97c1
+cuda, two by layers, arena 1: 138 tensors, 19293696 bytes, 366e13923e042437
+cuda, two at the half, device 0: DevicePlan { layers: 0..4, head: false, weights: 12669824, state: 1705472, pools: 1081344, step: 59405440, slots: 6988800, experts: 6881280 }
+cuda, two at the half, device 1: DevicePlan { layers: 4..8, head: true, weights: 12323712, state: 1650176, pools: 1081344, step: 56549568, slots: 6988800, experts: 6881280 }
+cuda, two at the half: pages [(69632, 8192), (69632, 8192)], floors [573440, 573440]
+cuda, two at the half: experts 13762560 bytes, slots [6988800, 6988800], tier 2179072 and 2179072 at least, map 4b1daae15cb7fcb6
+cuda, two at the half, arena 0: 95 tensors, 12669824 bytes, a9e8b89b65c02aba
+cuda, two at the half, arena 1: 93 tensors, 12323712 bytes, 37fa1b6122c38112
+cuda, two on every layer, device 0: DevicePlan { layers: 0..8, head: false, weights: 5818880, state: 1097728, pools: 64, step: 22152832, slots: 13977600, experts: 12472320 }
+cuda, two on every layer, device 1: DevicePlan { layers: 0..8, head: true, weights: 19177216, state: 2257920, pools: 2162688, step: 60120896, slots: 8555968, experts: 1290240 }
+cuda, two on every layer: experts [0.90625, 0.09375], owners b6dd27dc751cdfce
+cuda, two on every layer: pages [(0, 0), (139264, 16384)], floors [1146880, 1146880]
+cuda, two on every layer: experts 13762560 bytes, slots [13977600, 8555968], tier 3096576 and 3096576 at least, map f1b90bba9236913a
+cuda, two on every layer, arena 0: 68 tensors, 5818880 bytes, 85204b8fd015444c
+cuda, two on every layer, arena 1: 156 tensors, 19177216 bytes, 8ae315873b13eaae
+cuda, two, one of them experts alone, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 60236096, slots: 13977600, experts: 2580480 }
+cuda, two, one of them experts alone, device 1: DevicePlan { layers: 0..8, head: false, weights: 0, state: 128, pools: 64, step: 13740032, slots: 13977600, experts: 11182080 }
+cuda, two, one of them experts alone: experts [0.1875, 0.8125], owners e9b52b126727b613
+cuda, two, one of them experts alone: pages [(139264, 16384), (0, 0)], floors [1146880, 1146880]
+cuda, two, one of them experts alone: experts 13762560 bytes, slots [13977600, 13977600], tier 3096576 and 3096576 at least, map f1b90bba9236913a
+cuda, two, one of them experts alone, arena 0: 188 tensors, 24993536 bytes, dc756d4e8c437b91
+cuda, two, one of them experts alone, arena 1: 0 tensors, 0 bytes, f82394ddcb06b2f0
+vulkan, one device, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 63426304, slots: 13977600, experts: 13762560 }
+vulkan, one device: pages [(139264, 16384)], floors [1146880]
+vulkan, two by layers, device 0: DevicePlan { layers: 0..3, head: false, weights: 8276864, state: 1701888, pools: 64, step: 30492864, slots: 5241600, experts: 5160960 }
+vulkan, two by layers, device 1: DevicePlan { layers: 3..8, head: true, weights: 16716672, state: 1653760, pools: 2162688, step: 60325120, slots: 8736000, experts: 8601600 }
+vulkan, two by layers: pages [(0, 0), (139264, 16384)], floors [430080, 716800]
+vulkan, two at the half, device 0: DevicePlan { layers: 0..4, head: false, weights: 12669824, state: 1705472, pools: 1081344, step: 63137152, slots: 6988800, experts: 6881280 }
+vulkan, two at the half, device 1: DevicePlan { layers: 4..8, head: true, weights: 12323712, state: 1650176, pools: 1081344, step: 60281280, slots: 6988800, experts: 6881280 }
+vulkan, two at the half: pages [(69632, 8192), (69632, 8192)], floors [573440, 573440]
+vulkan, two on every layer, device 0: DevicePlan { layers: 0..8, head: false, weights: 5818880, state: 1097728, pools: 64, step: 22152832, slots: 13977600, experts: 12902400 }
+vulkan, two on every layer, device 1: DevicePlan { layers: 0..8, head: true, weights: 19177216, state: 2257920, pools: 2162688, step: 63852608, slots: 4824256, experts: 860160 }
+vulkan, two on every layer: experts [0.9375, 0.0625], owners 957f459fe0581630
+vulkan, two on every layer: pages [(0, 0), (139264, 16384)], floors [1146880, 1146880]
+vulkan, two, one of them experts alone, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 63967808, slots: 13977600, experts: 2150400 }
+vulkan, two, one of them experts alone, device 1: DevicePlan { layers: 0..8, head: false, weights: 0, state: 128, pools: 64, step: 13740032, slots: 13977600, experts: 11612160 }
+vulkan, two, one of them experts alone: experts [0.15625, 0.84375], owners 16bfc4387ea81c1f
+vulkan, two, one of them experts alone: pages [(139264, 16384), (0, 0)], floors [1146880, 1146880]
+== small, no n-gram table
+drafter 0
+mtp page 37888
+step rows [8, 64, 1024, 4096]
+cuda, one device, device 0: DevicePlan { layers: 0..8, head: true, weights: 24447744, state: 3300352, pools: 2162688, step: 53690560, slots: 13977600, experts: 13762560 }
+cuda, one device: pages [(139264, 16384)], floors [1146880]
+cuda, one device: experts 13762560 bytes, slots [13977600], tier 2179072 and 2179072 at least, map efcc6329561b72b6
+cuda, one device, arena 0: 182 tensors, 24447744 bytes, 12343e10e2a0b3c1
+cuda, two by layers, device 0: DevicePlan { layers: 0..2, head: false, weights: 5154048, state: 1097728, pools: 64, step: 24406080, slots: 3494400, experts: 3440640 }
+cuda, two by layers, device 1: DevicePlan { layers: 2..8, head: true, weights: 19293696, state: 2202624, pools: 2162688, step: 56674368, slots: 10483200, experts: 10321920 }
+cuda, two by layers: pages [(0, 0), (139264, 16384)], floors [286720, 860160]
+cuda, two by layers: experts 13762560 bytes, slots [3494400, 10483200], tier 2179072 and 2179072 at least, map efcc6329561b72b6
+cuda, two by layers, arena 0: 44 tensors, 5154048 bytes, c989ab596cf58be6
+cuda, two by layers, arena 1: 138 tensors, 19293696 bytes, d5c4f45cfe8cda54
+cuda, two at the half, device 0: DevicePlan { layers: 0..4, head: false, weights: 12124032, state: 1650176, pools: 1081344, step: 53401408, slots: 6988800, experts: 6881280 }
+cuda, two at the half, device 1: DevicePlan { layers: 4..8, head: true, weights: 12323712, state: 1650176, pools: 1081344, step: 56549568, slots: 6988800, experts: 6881280 }
+cuda, two at the half: pages [(69632, 8192), (69632, 8192)], floors [573440, 573440]
+cuda, two at the half: experts 13762560 bytes, slots [6988800, 6988800], tier 2179072 and 2179072 at least, map efcc6329561b72b6
+cuda, two at the half, arena 0: 89 tensors, 12124032 bytes, 38a3b3ee10d346c3
+cuda, two at the half, arena 1: 93 tensors, 12323712 bytes, a7eac7881085c1dc
+cuda, two on every layer, device 0: DevicePlan { layers: 0..8, head: false, weights: 5818880, state: 1097728, pools: 64, step: 22152832, slots: 13977600, experts: 11612160 }
+cuda, two on every layer, device 1: DevicePlan { layers: 0..8, head: true, weights: 18631424, state: 2202624, pools: 2162688, step: 54116864, slots: 13977600, experts: 2150400 }
+cuda, two on every layer: experts [0.84375, 0.15625], owners 58c6544f14aa20da
+cuda, two on every layer: pages [(0, 0), (139264, 16384)], floors [1146880, 1146880]
+cuda, two on every layer: experts 13762560 bytes, slots [13977600, 13977600], tier 3096576 and 3096576 at least, map 850ee05a600ca0cc
+cuda, two on every layer, arena 0: 68 tensors, 5818880 bytes, fe64acef6e0cccd9
+cuda, two on every layer, arena 1: 150 tensors, 18631424 bytes, 95f59299c7c424e9
+cuda, two, one of them experts alone, device 0: DevicePlan { layers: 0..8, head: true, weights: 24447744, state: 3300352, pools: 2162688, step: 54232064, slots: 13977600, experts: 3225600 }
+cuda, two, one of them experts alone, device 1: DevicePlan { layers: 0..8, head: false, weights: 0, state: 128, pools: 64, step: 13740032, slots: 13977600, experts: 10536960 }
+cuda, two, one of them experts alone: experts [0.234375, 0.765625], owners 2c845dfeeaa6d1bd
+cuda, two, one of them experts alone: pages [(139264, 16384), (0, 0)], floors [1146880, 1146880]
+cuda, two, one of them experts alone: experts 13762560 bytes, slots [13977600, 13977600], tier 3096576 and 3096576 at least, map 850ee05a600ca0cc
+cuda, two, one of them experts alone, arena 0: 182 tensors, 24447744 bytes, 12343e10e2a0b3c1
+cuda, two, one of them experts alone, arena 1: 0 tensors, 0 bytes, f82394ddcb06b2f0
+vulkan, one device, device 0: DevicePlan { layers: 0..8, head: true, weights: 24447744, state: 3300352, pools: 2162688, step: 57422272, slots: 13977600, experts: 13762560 }
+vulkan, one device: pages [(139264, 16384)], floors [1146880]
+vulkan, two by layers, device 0: DevicePlan { layers: 0..3, head: false, weights: 7731072, state: 1646592, pools: 64, step: 24488832, slots: 5241600, experts: 5160960 }
+vulkan, two by layers, device 1: DevicePlan { layers: 3..8, head: true, weights: 16716672, state: 1653760, pools: 2162688, step: 60325120, slots: 8736000, experts: 8601600 }
+vulkan, two by layers: pages [(0, 0), (139264, 16384)], floors [430080, 716800]
+vulkan, two at the half, device 0: DevicePlan { layers: 0..4, head: false, weights: 12124032, state: 1650176, pools: 1081344, step: 57133120, slots: 6988800, experts: 6881280 }
+vulkan, two at the half, device 1: DevicePlan { layers: 4..8, head: true, weights: 12323712, state: 1650176, pools: 1081344, step: 60281280, slots: 6988800, experts: 6881280 }
+vulkan, two at the half: pages [(69632, 8192), (69632, 8192)], floors [573440, 573440]
+vulkan, two on every layer, device 0: DevicePlan { layers: 0..8, head: false, weights: 5818880, state: 1097728, pools: 64, step: 22152832, slots: 13977600, experts: 12042240 }
+vulkan, two on every layer, device 1: DevicePlan { layers: 0..8, head: true, weights: 18631424, state: 2202624, pools: 2162688, step: 57848576, slots: 11429376, experts: 1720320 }
+vulkan, two on every layer: experts [0.875, 0.125], owners 3a45837eb7da0f04
+vulkan, two on every layer: pages [(0, 0), (139264, 16384)], floors [1146880, 1146880]
+vulkan, two, one of them experts alone, device 0: DevicePlan { layers: 0..8, head: true, weights: 24447744, state: 3300352, pools: 2162688, step: 57963776, slots: 13977600, experts: 3010560 }
+vulkan, two, one of them experts alone, device 1: DevicePlan { layers: 0..8, head: false, weights: 0, state: 128, pools: 64, step: 13740032, slots: 13977600, experts: 10752000 }
+vulkan, two, one of them experts alone: experts [0.21875, 0.78125], owners f10f680d5fe492e0
+vulkan, two, one of them experts alone: pages [(139264, 16384), (0, 0)], floors [1146880, 1146880]
+== small, its block packed
+drafter 140935680
+mtp page 37888
+step rows [8, 64, 1024, 4096]
+cuda, one device, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 59694592, slots: 13977600, experts: 13762560 }
+cuda, one device: pages [(139264, 16384)], floors [1146880]
+cuda, one device: experts 13762560 bytes, slots [13977600], tier 3956736 and 2293760 at least, map 6475b26d5be79bc6
+cuda, one device, arena 0: 188 tensors, 24993536 bytes, dc756d4e8c437b91
+cuda, two by layers, device 0: DevicePlan { layers: 0..2, head: false, weights: 5699840, state: 1153024, pools: 64, step: 30410112, slots: 3494400, experts: 3440640 }
+cuda, two by layers, device 1: DevicePlan { layers: 2..8, head: true, weights: 19293696, state: 2202624, pools: 2162688, step: 56674368, slots: 10483200, experts: 10321920 }
+cuda, two by layers: pages [(0, 0), (139264, 16384)], floors [286720, 860160]
+cuda, two by layers: experts 13762560 bytes, slots [3494400, 10483200], tier 3956736 and 2293760 at least, map 6475b26d5be79bc6
+cuda, two by layers, arena 0: 50 tensors, 5699840 bytes, ec183a64fd6b97c1
+cuda, two by layers, arena 1: 138 tensors, 19293696 bytes, 366e13923e042437
+cuda, two at the half, device 0: DevicePlan { layers: 0..4, head: false, weights: 12669824, state: 1705472, pools: 1081344, step: 59405440, slots: 6988800, experts: 6881280 }
+cuda, two at the half, device 1: DevicePlan { layers: 4..8, head: true, weights: 12323712, state: 1650176, pools: 1081344, step: 56549568, slots: 6988800, experts: 6881280 }
+cuda, two at the half: pages [(69632, 8192), (69632, 8192)], floors [573440, 573440]
+cuda, two at the half: experts 13762560 bytes, slots [6988800, 6988800], tier 3956736 and 2293760 at least, map 6475b26d5be79bc6
+cuda, two at the half, arena 0: 95 tensors, 12669824 bytes, a9e8b89b65c02aba
+cuda, two at the half, arena 1: 93 tensors, 12323712 bytes, 37fa1b6122c38112
+cuda, two on every layer, device 0: DevicePlan { layers: 0..8, head: false, weights: 5818880, state: 1097728, pools: 64, step: 22152832, slots: 13977600, experts: 12472320 }
+cuda, two on every layer, device 1: DevicePlan { layers: 0..8, head: true, weights: 19177216, state: 2257920, pools: 2162688, step: 60120896, slots: 8555968, experts: 1290240 }
+cuda, two on every layer: experts [0.90625, 0.09375], owners b6dd27dc751cdfce
+cuda, two on every layer: pages [(0, 0), (139264, 16384)], floors [1146880, 1146880]
+cuda, two on every layer: experts 13762560 bytes, slots [13977600, 8555968], tier 3325952 and 3325952 at least, map 2bb33c4c1caebd37
+cuda, two on every layer, arena 0: 68 tensors, 5818880 bytes, 85204b8fd015444c
+cuda, two on every layer, arena 1: 156 tensors, 19177216 bytes, 8ae315873b13eaae
+cuda, two, one of them experts alone, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 60236096, slots: 13977600, experts: 2580480 }
+cuda, two, one of them experts alone, device 1: DevicePlan { layers: 0..8, head: false, weights: 0, state: 128, pools: 64, step: 13740032, slots: 13977600, experts: 11182080 }
+cuda, two, one of them experts alone: experts [0.1875, 0.8125], owners e9b52b126727b613
+cuda, two, one of them experts alone: pages [(139264, 16384), (0, 0)], floors [1146880, 1146880]
+cuda, two, one of them experts alone: experts 13762560 bytes, slots [13977600, 13977600], tier 3325952 and 3325952 at least, map 2bb33c4c1caebd37
+cuda, two, one of them experts alone, arena 0: 188 tensors, 24993536 bytes, dc756d4e8c437b91
+cuda, two, one of them experts alone, arena 1: 0 tensors, 0 bytes, f82394ddcb06b2f0
+vulkan, one device, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 63426304, slots: 13977600, experts: 13762560 }
+vulkan, one device: pages [(139264, 16384)], floors [1146880]
+vulkan, two by layers, device 0: DevicePlan { layers: 0..3, head: false, weights: 8276864, state: 1701888, pools: 64, step: 30492864, slots: 5241600, experts: 5160960 }
+vulkan, two by layers, device 1: DevicePlan { layers: 3..8, head: true, weights: 16716672, state: 1653760, pools: 2162688, step: 60325120, slots: 8736000, experts: 8601600 }
+vulkan, two by layers: pages [(0, 0), (139264, 16384)], floors [430080, 716800]
+vulkan, two at the half, device 0: DevicePlan { layers: 0..4, head: false, weights: 12669824, state: 1705472, pools: 1081344, step: 63137152, slots: 6988800, experts: 6881280 }
+vulkan, two at the half, device 1: DevicePlan { layers: 4..8, head: true, weights: 12323712, state: 1650176, pools: 1081344, step: 60281280, slots: 6988800, experts: 6881280 }
+vulkan, two at the half: pages [(69632, 8192), (69632, 8192)], floors [573440, 573440]
+vulkan, two on every layer, device 0: DevicePlan { layers: 0..8, head: false, weights: 5818880, state: 1097728, pools: 64, step: 22152832, slots: 13977600, experts: 12902400 }
+vulkan, two on every layer, device 1: DevicePlan { layers: 0..8, head: true, weights: 19177216, state: 2257920, pools: 2162688, step: 63852608, slots: 4824256, experts: 860160 }
+vulkan, two on every layer: experts [0.9375, 0.0625], owners 957f459fe0581630
+vulkan, two on every layer: pages [(0, 0), (139264, 16384)], floors [1146880, 1146880]
+vulkan, two, one of them experts alone, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 63967808, slots: 13977600, experts: 2150400 }
+vulkan, two, one of them experts alone, device 1: DevicePlan { layers: 0..8, head: false, weights: 0, state: 128, pools: 64, step: 13740032, slots: 13977600, experts: 11612160 }
+vulkan, two, one of them experts alone: experts [0.15625, 0.84375], owners 16bfc4387ea81c1f
+vulkan, two, one of them experts alone: pages [(139264, 16384), (0, 0)], floors [1146880, 1146880]
+arena of the block: 30 tensors, 5022720 bytes, 01ed96c2fa710958
+== small, its block under the fork's names
+drafter 139215360
+mtp page 37888
+step rows [8, 64, 1024, 4096]
+cuda, one device, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 59694592, slots: 13977600, experts: 13762560 }
+cuda, one device: pages [(139264, 16384)], floors [1146880]
+cuda, one device: experts 13762560 bytes, slots [13977600], tier 3956736 and 2293760 at least, map 8d7e9766f699226d
+cuda, one device, arena 0: 188 tensors, 24993536 bytes, dc756d4e8c437b91
+cuda, two by layers, device 0: DevicePlan { layers: 0..2, head: false, weights: 5699840, state: 1153024, pools: 64, step: 30410112, slots: 3494400, experts: 3440640 }
+cuda, two by layers, device 1: DevicePlan { layers: 2..8, head: true, weights: 19293696, state: 2202624, pools: 2162688, step: 56674368, slots: 10483200, experts: 10321920 }
+cuda, two by layers: pages [(0, 0), (139264, 16384)], floors [286720, 860160]
+cuda, two by layers: experts 13762560 bytes, slots [3494400, 10483200], tier 3956736 and 2293760 at least, map 8d7e9766f699226d
+cuda, two by layers, arena 0: 50 tensors, 5699840 bytes, ec183a64fd6b97c1
+cuda, two by layers, arena 1: 138 tensors, 19293696 bytes, 366e13923e042437
+cuda, two at the half, device 0: DevicePlan { layers: 0..4, head: false, weights: 12669824, state: 1705472, pools: 1081344, step: 59405440, slots: 6988800, experts: 6881280 }
+cuda, two at the half, device 1: DevicePlan { layers: 4..8, head: true, weights: 12323712, state: 1650176, pools: 1081344, step: 56549568, slots: 6988800, experts: 6881280 }
+cuda, two at the half: pages [(69632, 8192), (69632, 8192)], floors [573440, 573440]
+cuda, two at the half: experts 13762560 bytes, slots [6988800, 6988800], tier 3956736 and 2293760 at least, map 8d7e9766f699226d
+cuda, two at the half, arena 0: 95 tensors, 12669824 bytes, a9e8b89b65c02aba
+cuda, two at the half, arena 1: 93 tensors, 12323712 bytes, 37fa1b6122c38112
+cuda, two on every layer, device 0: DevicePlan { layers: 0..8, head: false, weights: 5818880, state: 1097728, pools: 64, step: 22152832, slots: 13977600, experts: 12472320 }
+cuda, two on every layer, device 1: DevicePlan { layers: 0..8, head: true, weights: 19177216, state: 2257920, pools: 2162688, step: 60120896, slots: 8555968, experts: 1290240 }
+cuda, two on every layer: experts [0.90625, 0.09375], owners b6dd27dc751cdfce
+cuda, two on every layer: pages [(0, 0), (139264, 16384)], floors [1146880, 1146880]
+cuda, two on every layer: experts 13762560 bytes, slots [13977600, 8555968], tier 3325952 and 3325952 at least, map 4ba8e0d85c4f6340
+cuda, two on every layer, arena 0: 68 tensors, 5818880 bytes, 85204b8fd015444c
+cuda, two on every layer, arena 1: 156 tensors, 19177216 bytes, 8ae315873b13eaae
+cuda, two, one of them experts alone, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 60236096, slots: 13977600, experts: 2580480 }
+cuda, two, one of them experts alone, device 1: DevicePlan { layers: 0..8, head: false, weights: 0, state: 128, pools: 64, step: 13740032, slots: 13977600, experts: 11182080 }
+cuda, two, one of them experts alone: experts [0.1875, 0.8125], owners e9b52b126727b613
+cuda, two, one of them experts alone: pages [(139264, 16384), (0, 0)], floors [1146880, 1146880]
+cuda, two, one of them experts alone: experts 13762560 bytes, slots [13977600, 13977600], tier 3325952 and 3325952 at least, map 4ba8e0d85c4f6340
+cuda, two, one of them experts alone, arena 0: 188 tensors, 24993536 bytes, dc756d4e8c437b91
+cuda, two, one of them experts alone, arena 1: 0 tensors, 0 bytes, f82394ddcb06b2f0
+vulkan, one device, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 63426304, slots: 13977600, experts: 13762560 }
+vulkan, one device: pages [(139264, 16384)], floors [1146880]
+vulkan, two by layers, device 0: DevicePlan { layers: 0..3, head: false, weights: 8276864, state: 1701888, pools: 64, step: 30492864, slots: 5241600, experts: 5160960 }
+vulkan, two by layers, device 1: DevicePlan { layers: 3..8, head: true, weights: 16716672, state: 1653760, pools: 2162688, step: 60325120, slots: 8736000, experts: 8601600 }
+vulkan, two by layers: pages [(0, 0), (139264, 16384)], floors [430080, 716800]
+vulkan, two at the half, device 0: DevicePlan { layers: 0..4, head: false, weights: 12669824, state: 1705472, pools: 1081344, step: 63137152, slots: 6988800, experts: 6881280 }
+vulkan, two at the half, device 1: DevicePlan { layers: 4..8, head: true, weights: 12323712, state: 1650176, pools: 1081344, step: 60281280, slots: 6988800, experts: 6881280 }
+vulkan, two at the half: pages [(69632, 8192), (69632, 8192)], floors [573440, 573440]
+vulkan, two on every layer, device 0: DevicePlan { layers: 0..8, head: false, weights: 5818880, state: 1097728, pools: 64, step: 22152832, slots: 13977600, experts: 12902400 }
+vulkan, two on every layer, device 1: DevicePlan { layers: 0..8, head: true, weights: 19177216, state: 2257920, pools: 2162688, step: 63852608, slots: 4824256, experts: 860160 }
+vulkan, two on every layer: experts [0.9375, 0.0625], owners 957f459fe0581630
+vulkan, two on every layer: pages [(0, 0), (139264, 16384)], floors [1146880, 1146880]
+vulkan, two, one of them experts alone, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 63967808, slots: 13977600, experts: 2150400 }
+vulkan, two, one of them experts alone, device 1: DevicePlan { layers: 0..8, head: false, weights: 0, state: 128, pools: 64, step: 13740032, slots: 13977600, experts: 11612160 }
+vulkan, two, one of them experts alone: experts [0.15625, 0.84375], owners 16bfc4387ea81c1f
+vulkan, two, one of them experts alone: pages [(139264, 16384), (0, 0)], floors [1146880, 1146880]
+arena of the block: 30 tensors, 5022720 bytes, 19fd0822c801ff7c
+== small, its block packed in the file
+drafter 140935680
+mtp page 37888
+step rows [8, 64, 1024, 4096]
+cuda, one device, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 59694592, slots: 13977600, experts: 13762560 }
+cuda, one device: pages [(139264, 16384)], floors [1146880]
+cuda, one device: experts 13762560 bytes, slots [13977600], tier 3956736 and 2293760 at least, map 3faa4e94f8d6bda3
+cuda, one device, arena 0: 188 tensors, 24993536 bytes, dc756d4e8c437b91
+cuda, two by layers, device 0: DevicePlan { layers: 0..2, head: false, weights: 5699840, state: 1153024, pools: 64, step: 30410112, slots: 3494400, experts: 3440640 }
+cuda, two by layers, device 1: DevicePlan { layers: 2..8, head: true, weights: 19293696, state: 2202624, pools: 2162688, step: 56674368, slots: 10483200, experts: 10321920 }
+cuda, two by layers: pages [(0, 0), (139264, 16384)], floors [286720, 860160]
+cuda, two by layers: experts 13762560 bytes, slots [3494400, 10483200], tier 3956736 and 2293760 at least, map 3faa4e94f8d6bda3
+cuda, two by layers, arena 0: 50 tensors, 5699840 bytes, ec183a64fd6b97c1
+cuda, two by layers, arena 1: 138 tensors, 19293696 bytes, 366e13923e042437
+cuda, two at the half, device 0: DevicePlan { layers: 0..4, head: false, weights: 12669824, state: 1705472, pools: 1081344, step: 59405440, slots: 6988800, experts: 6881280 }
+cuda, two at the half, device 1: DevicePlan { layers: 4..8, head: true, weights: 12323712, state: 1650176, pools: 1081344, step: 56549568, slots: 6988800, experts: 6881280 }
+cuda, two at the half: pages [(69632, 8192), (69632, 8192)], floors [573440, 573440]
+cuda, two at the half: experts 13762560 bytes, slots [6988800, 6988800], tier 3956736 and 2293760 at least, map 3faa4e94f8d6bda3
+cuda, two at the half, arena 0: 95 tensors, 12669824 bytes, a9e8b89b65c02aba
+cuda, two at the half, arena 1: 93 tensors, 12323712 bytes, 37fa1b6122c38112
+cuda, two on every layer, device 0: DevicePlan { layers: 0..8, head: false, weights: 5818880, state: 1097728, pools: 64, step: 22152832, slots: 13977600, experts: 12472320 }
+cuda, two on every layer, device 1: DevicePlan { layers: 0..8, head: true, weights: 19177216, state: 2257920, pools: 2162688, step: 60120896, slots: 8555968, experts: 1290240 }
+cuda, two on every layer: experts [0.90625, 0.09375], owners b6dd27dc751cdfce
+cuda, two on every layer: pages [(0, 0), (139264, 16384)], floors [1146880, 1146880]
+cuda, two on every layer: experts 13762560 bytes, slots [13977600, 8555968], tier 3325952 and 3325952 at least, map 70abcf665bc36359
+cuda, two on every layer, arena 0: 68 tensors, 5818880 bytes, 85204b8fd015444c
+cuda, two on every layer, arena 1: 156 tensors, 19177216 bytes, 8ae315873b13eaae
+cuda, two, one of them experts alone, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 60236096, slots: 13977600, experts: 2580480 }
+cuda, two, one of them experts alone, device 1: DevicePlan { layers: 0..8, head: false, weights: 0, state: 128, pools: 64, step: 13740032, slots: 13977600, experts: 11182080 }
+cuda, two, one of them experts alone: experts [0.1875, 0.8125], owners e9b52b126727b613
+cuda, two, one of them experts alone: pages [(139264, 16384), (0, 0)], floors [1146880, 1146880]
+cuda, two, one of them experts alone: experts 13762560 bytes, slots [13977600, 13977600], tier 3325952 and 3325952 at least, map 70abcf665bc36359
+cuda, two, one of them experts alone, arena 0: 188 tensors, 24993536 bytes, dc756d4e8c437b91
+cuda, two, one of them experts alone, arena 1: 0 tensors, 0 bytes, f82394ddcb06b2f0
+vulkan, one device, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 63426304, slots: 13977600, experts: 13762560 }
+vulkan, one device: pages [(139264, 16384)], floors [1146880]
+vulkan, two by layers, device 0: DevicePlan { layers: 0..3, head: false, weights: 8276864, state: 1701888, pools: 64, step: 30492864, slots: 5241600, experts: 5160960 }
+vulkan, two by layers, device 1: DevicePlan { layers: 3..8, head: true, weights: 16716672, state: 1653760, pools: 2162688, step: 60325120, slots: 8736000, experts: 8601600 }
+vulkan, two by layers: pages [(0, 0), (139264, 16384)], floors [430080, 716800]
+vulkan, two at the half, device 0: DevicePlan { layers: 0..4, head: false, weights: 12669824, state: 1705472, pools: 1081344, step: 63137152, slots: 6988800, experts: 6881280 }
+vulkan, two at the half, device 1: DevicePlan { layers: 4..8, head: true, weights: 12323712, state: 1650176, pools: 1081344, step: 60281280, slots: 6988800, experts: 6881280 }
+vulkan, two at the half: pages [(69632, 8192), (69632, 8192)], floors [573440, 573440]
+vulkan, two on every layer, device 0: DevicePlan { layers: 0..8, head: false, weights: 5818880, state: 1097728, pools: 64, step: 22152832, slots: 13977600, experts: 12902400 }
+vulkan, two on every layer, device 1: DevicePlan { layers: 0..8, head: true, weights: 19177216, state: 2257920, pools: 2162688, step: 63852608, slots: 4824256, experts: 860160 }
+vulkan, two on every layer: experts [0.9375, 0.0625], owners 957f459fe0581630
+vulkan, two on every layer: pages [(0, 0), (139264, 16384)], floors [1146880, 1146880]
+vulkan, two, one of them experts alone, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 63967808, slots: 13977600, experts: 2150400 }
+vulkan, two, one of them experts alone, device 1: DevicePlan { layers: 0..8, head: false, weights: 0, state: 128, pools: 64, step: 13740032, slots: 13977600, experts: 11612160 }
+vulkan, two, one of them experts alone: experts [0.15625, 0.84375], owners 16bfc4387ea81c1f
+vulkan, two, one of them experts alone: pages [(139264, 16384), (0, 0)], floors [1146880, 1146880]
+arena of the block: 30 tensors, 5022720 bytes, 062b22c7a685dae2
+== small, merged, with its block
+drafter 139215360
+mtp page 37888
+step rows [8, 64, 1024, 4096]
+cuda, one device, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 59694592, slots: 13977600, experts: 13762560 }
+cuda, one device: pages [(139264, 16384)], floors [1146880]
+cuda, one device: experts 13762560 bytes, slots [13977600], tier 3956736 and 2293760 at least, map ad18ac01e0a92dcf
+cuda, one device, arena 0: 188 tensors, 24993536 bytes, 36eb26f6d4584c9b
+cuda, two by layers, device 0: DevicePlan { layers: 0..2, head: false, weights: 5699840, state: 1153024, pools: 64, step: 30410112, slots: 3494400, experts: 3440640 }
+cuda, two by layers, device 1: DevicePlan { layers: 2..8, head: true, weights: 19293696, state: 2202624, pools: 2162688, step: 56674368, slots: 10483200, experts: 10321920 }
+cuda, two by layers: pages [(0, 0), (139264, 16384)], floors [286720, 860160]
+cuda, two by layers: experts 13762560 bytes, slots [3494400, 10483200], tier 3956736 and 2293760 at least, map ad18ac01e0a92dcf
+cuda, two by layers, arena 0: 50 tensors, 5699840 bytes, 188c8193300b368f
+cuda, two by layers, arena 1: 138 tensors, 19293696 bytes, 438a83d57b031bfd
+cuda, two at the half, device 0: DevicePlan { layers: 0..4, head: false, weights: 12669824, state: 1705472, pools: 1081344, step: 59405440, slots: 6988800, experts: 6881280 }
+cuda, two at the half, device 1: DevicePlan { layers: 4..8, head: true, weights: 12323712, state: 1650176, pools: 1081344, step: 56549568, slots: 6988800, experts: 6881280 }
+cuda, two at the half: pages [(69632, 8192), (69632, 8192)], floors [573440, 573440]
+cuda, two at the half: experts 13762560 bytes, slots [6988800, 6988800], tier 3956736 and 2293760 at least, map ad18ac01e0a92dcf
+cuda, two at the half, arena 0: 95 tensors, 12669824 bytes, 103630f55435874d
+cuda, two at the half, arena 1: 93 tensors, 12323712 bytes, c9257f383bf1a260
+cuda, two on every layer, device 0: DevicePlan { layers: 0..8, head: false, weights: 5818880, state: 1097728, pools: 64, step: 22152832, slots: 13977600, experts: 12472320 }
+cuda, two on every layer, device 1: DevicePlan { layers: 0..8, head: true, weights: 19177216, state: 2257920, pools: 2162688, step: 60120896, slots: 8555968, experts: 1290240 }
+cuda, two on every layer: experts [0.90625, 0.09375], owners b6dd27dc751cdfce
+cuda, two on every layer: pages [(0, 0), (139264, 16384)], floors [1146880, 1146880]
+cuda, two on every layer: experts 13762560 bytes, slots [13977600, 8555968], tier 3325952 and 3325952 at least, map 707e68829e22786c
+cuda, two on every layer, arena 0: 68 tensors, 5818880 bytes, 65507c24277a3e94
+cuda, two on every layer, arena 1: 156 tensors, 19177216 bytes, 993e58f7165aefb3
+cuda, two, one of them experts alone, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 60236096, slots: 13977600, experts: 2580480 }
+cuda, two, one of them experts alone, device 1: DevicePlan { layers: 0..8, head: false, weights: 0, state: 128, pools: 64, step: 13740032, slots: 13977600, experts: 11182080 }
+cuda, two, one of them experts alone: experts [0.1875, 0.8125], owners e9b52b126727b613
+cuda, two, one of them experts alone: pages [(139264, 16384), (0, 0)], floors [1146880, 1146880]
+cuda, two, one of them experts alone: experts 13762560 bytes, slots [13977600, 13977600], tier 3325952 and 3325952 at least, map 707e68829e22786c
+cuda, two, one of them experts alone, arena 0: 188 tensors, 24993536 bytes, 36eb26f6d4584c9b
+cuda, two, one of them experts alone, arena 1: 0 tensors, 0 bytes, f82394ddcb06b2f0
+vulkan, one device, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 63426304, slots: 13977600, experts: 13762560 }
+vulkan, one device: pages [(139264, 16384)], floors [1146880]
+vulkan, two by layers, device 0: DevicePlan { layers: 0..3, head: false, weights: 8276864, state: 1701888, pools: 64, step: 30492864, slots: 5241600, experts: 5160960 }
+vulkan, two by layers, device 1: DevicePlan { layers: 3..8, head: true, weights: 16716672, state: 1653760, pools: 2162688, step: 60325120, slots: 8736000, experts: 8601600 }
+vulkan, two by layers: pages [(0, 0), (139264, 16384)], floors [430080, 716800]
+vulkan, two at the half, device 0: DevicePlan { layers: 0..4, head: false, weights: 12669824, state: 1705472, pools: 1081344, step: 63137152, slots: 6988800, experts: 6881280 }
+vulkan, two at the half, device 1: DevicePlan { layers: 4..8, head: true, weights: 12323712, state: 1650176, pools: 1081344, step: 60281280, slots: 6988800, experts: 6881280 }
+vulkan, two at the half: pages [(69632, 8192), (69632, 8192)], floors [573440, 573440]
+vulkan, two on every layer, device 0: DevicePlan { layers: 0..8, head: false, weights: 5818880, state: 1097728, pools: 64, step: 22152832, slots: 13977600, experts: 12902400 }
+vulkan, two on every layer, device 1: DevicePlan { layers: 0..8, head: true, weights: 19177216, state: 2257920, pools: 2162688, step: 63852608, slots: 4824256, experts: 860160 }
+vulkan, two on every layer: experts [0.9375, 0.0625], owners 957f459fe0581630
+vulkan, two on every layer: pages [(0, 0), (139264, 16384)], floors [1146880, 1146880]
+vulkan, two, one of them experts alone, device 0: DevicePlan { layers: 0..8, head: true, weights: 24993536, state: 3355648, pools: 2162688, step: 63967808, slots: 13977600, experts: 2150400 }
+vulkan, two, one of them experts alone, device 1: DevicePlan { layers: 0..8, head: false, weights: 0, state: 128, pools: 64, step: 13740032, slots: 13977600, experts: 11612160 }
+vulkan, two, one of them experts alone: experts [0.15625, 0.84375], owners 16bfc4387ea81c1f
+vulkan, two, one of them experts alone: pages [(139264, 16384), (0, 0)], floors [1146880, 1146880]
+arena of the block: 30 tensors, 5022720 bytes, 03c96a80f58b1d56
+== the 35B in IQ3_XXS
+drafter 168025088
+mtp page 75776
+step rows [8, 8, 128, 512]
+profile 365b0e170270595c3ef1f68565831321.experts
+cuda, one device, device 0: DevicePlan { layers: 0..40, head: true, weights: 2254418432, state: 132353024, pools: 262144000, step: 375677056, slots: 8584988032, experts: 14176747520 }
+cuda, one device: pages [(1392640, 81920)], floors [498401280]
+cuda, one device: experts 14176747520 bytes, slots [8584988032], tier 7027329088 and 153059328 at least, map f078c5d9921bf07a
+cuda, one device: TierWant { want: 6960168632, floor: 151801344 }
+cuda, one device, arena 0: 900 tensors, 2254418432 bytes, 99ebebb510d2da73
+cuda, two by layers, device 0: DevicePlan { layers: 0..14, head: false, weights: 667993344, state: 48900608, pools: 78643200, step: 362545280, slots: 4562288640, experts: 4492099584 }
+cuda, two by layers, device 1: DevicePlan { layers: 14..40, head: true, weights: 1586425088, state: 83452416, pools: 183500800, step: 341759168, slots: 9835970560, experts: 9684647936 }
+cuda, two by layers: pages [(417792, 24576), (974848, 57344)], floors [157925376, 340475904]
+cuda, two by layers: experts 14176747520 bytes, slots [4562288640, 9835970560], tier 1157065066 and 153059328 at least, map f078c5d9921bf07a
+cuda, two by layers: TierWant { want: 1146006950, floor: 151801344 }
+cuda, two by layers, arena 0: 317 tensors, 667993344 bytes, c5b5af7b046ff4be
+cuda, two by layers, arena 1: 583 tensors, 1586425088 bytes, 12dbdd57de046517
+cuda, two at the half, device 0: DevicePlan { layers: 0..20, head: false, weights: 937462016, state: 66471424, pools: 131072000, step: 365179136, slots: 6517555200, experts: 6417285120 }
+cuda, two at the half, device 1: DevicePlan { layers: 20..40, head: true, weights: 1316956416, state: 65881600, pools: 131072000, step: 339125312, slots: 7880704000, experts: 7759462400 }
+cuda, two at the half: pages [(696320, 40960), (696320, 40960)], floors [225607680, 272793600]
+cuda, two at the half: experts 14176747520 bytes, slots [6517555200, 7880704000], tier 1157065066 and 153059328 at least, map f078c5d9921bf07a
+cuda, two at the half: TierWant { want: 1146006950, floor: 151801344 }
+cuda, two at the half, arena 0: 451 tensors, 937462016 bytes, fe92f63281804713
+cuda, two at the half, arena 1: 449 tensors, 1316956416 bytes, 29fdf94f001ad979
+cuda, two on every layer, device 0: DevicePlan { layers: 0..40, head: false, weights: 469594880, state: 49397760, pools: 64, step: 198197248, slots: 11060415680, experts: 7531397120 }
+cuda, two on every layer, device 1: DevicePlan { layers: 0..40, head: true, weights: 1784842752, state: 82955264, pools: 262144000, step: 372471360, slots: 9644038080, experts: 6645350400 }
+cuda, two on every layer: experts [0.53125, 0.46875], owners 21da63ccaae66f2c
+cuda, two on every layer: pages [(0, 0), (1392640, 81920)], floors [498401280, 498401280]
+cuda, two on every layer: experts 14176747520 bytes, slots [11060415680, 9644038080], tier 692491927 and 268361728 at least, map 0e94e0a08b5284df
+cuda, two on every layer: TierWant { want: 685873755, floor: 266111872 }
+cuda, two on every layer, arena 0: 430 tensors, 469594880 bytes, be646637e287cdb1
+cuda, two on every layer, arena 1: 740 tensors, 1784842752 bytes, 466dcafcffeafd78
+cuda, two, one of them experts alone, device 0: DevicePlan { layers: 0..40, head: true, weights: 2254418432, state: 132353024, pools: 262144000, step: 380014656, slots: 8580650432, experts: 5759303680 }
+cuda, two, one of them experts alone, device 1: DevicePlan { layers: 0..40, head: false, weights: 0, state: 128, pools: 64, step: 126888320, slots: 12187588032, experts: 8417443840 }
+cuda, two, one of them experts alone: experts [0.40625, 0.59375], owners 72c9ca6771e84706
+cuda, two, one of them experts alone: pages [(1392640, 81920), (0, 0)], floors [498401280, 498401280]
+cuda, two, one of them experts alone: experts 14176747520 bytes, slots [8580650432, 12187588032], tier 692491927 and 268361728 at least, map 0e94e0a08b5284df
+cuda, two, one of them experts alone: TierWant { want: 685873755, floor: 266111872 }
+cuda, two, one of them experts alone, arena 0: 900 tensors, 2254418432 bytes, 99ebebb510d2da73
+cuda, two, one of them experts alone, arena 1: 0 tensors, 0 bytes, 9de49e393fd80401
+vulkan, one device, device 0: DevicePlan { layers: 0..40, head: true, weights: 2254418432, state: 132353024, pools: 262144000, step: 391598720, slots: 8569066368, experts: 14176747520 }
+vulkan, one device: pages [(1392640, 81920)], floors [498401280]
+vulkan, two by layers, device 0: DevicePlan { layers: 0..14, head: false, weights: 667993344, state: 48900608, pools: 78643200, step: 378466944, slots: 4562288640, experts: 4492099584 }
+vulkan, two by layers, device 1: DevicePlan { layers: 14..40, head: true, weights: 1586425088, state: 83452416, pools: 183500800, step: 357680832, slots: 9835970560, experts: 9684647936 }
+vulkan, two by layers: pages [(417792, 24576), (974848, 57344)], floors [157925376, 340475904]
+vulkan, two at the half, device 0: DevicePlan { layers: 0..20, head: false, weights: 937462016, state: 66471424, pools: 131072000, step: 381100800, slots: 6517555200, experts: 6417285120 }
+vulkan, two at the half, device 1: DevicePlan { layers: 20..40, head: true, weights: 1316956416, state: 65881600, pools: 131072000, step: 355046976, slots: 7880704000, experts: 7759462400 }
+vulkan, two at the half: pages [(696320, 40960), (696320, 40960)], floors [225607680, 272793600]
+vulkan, two on every layer, device 0: DevicePlan { layers: 0..40, head: false, weights: 469594880, state: 49397760, pools: 64, step: 198197248, slots: 11060415680, experts: 7531397120 }
+vulkan, two on every layer, device 1: DevicePlan { layers: 0..40, head: true, weights: 1784842752, state: 82955264, pools: 262144000, step: 388393024, slots: 9628116416, experts: 6645350400 }
+vulkan, two on every layer: experts [0.53125, 0.46875], owners 21da63ccaae66f2c
+vulkan, two on every layer: pages [(0, 0), (1392640, 81920)], floors [498401280, 498401280]
+vulkan, two, one of them experts alone, device 0: DevicePlan { layers: 0..40, head: true, weights: 2254418432, state: 132353024, pools: 262144000, step: 395936320, slots: 8564728768, experts: 5759303680 }
+vulkan, two, one of them experts alone, device 1: DevicePlan { layers: 0..40, head: false, weights: 0, state: 128, pools: 64, step: 126888320, slots: 12187588032, experts: 8417443840 }
+vulkan, two, one of them experts alone: experts [0.40625, 0.59375], owners 72c9ca6771e84706
+vulkan, two, one of them experts alone: pages [(1392640, 81920), (0, 0)], floors [498401280, 498401280]
+arena of the block: 30 tensors, 33807360 bytes, bc2c9e2132f5c03c
+== the 35B in Q8_0
+drafter 193747968
+mtp page 75776
+step rows [8, 8, 128, 512]
+profile 365b0e170270595c3ef1f68565831321.experts
+cuda, one device, device 0: DevicePlan { layers: 0..40, head: true, weights: 2540769792, state: 132353024, pools: 262144000, step: 376201344, slots: 8272389504, experts: 34225520640 }
+cuda, one device: pages [(1392640, 81920)], floors [1203240960]
+cuda, one device: experts 34225520640 bytes, slots [8272389504], tier 29107964148 and 348880896 at least, map 97f9dfa10d84b704
+cuda, one device: TierWant { want: 29003007546, floor: 347622912 }
+cuda, one device, arena 0: 900 tensors, 2540769792 bytes, 437d681f7541184f
+cuda, two by layers, device 0: DevicePlan { layers: 0..20, head: false, weights: 1009223936, state: 66471424, pools: 131072000, step: 365703424, slots: 10205134848, experts: 17112760320 }
+cuda, two by layers, device 1: DevicePlan { layers: 20..40, head: true, weights: 1531545856, state: 65881600, pools: 131072000, step: 339125312, slots: 10053103808, experts: 17112760320 }
+cuda, two by layers: pages [(696320, 40960), (696320, 40960)], floors [601620480, 601620480]
+cuda, two by layers: experts 34225520640 bytes, slots [10205134848, 10053103808], tier 17078049374 and 348880896 at least, map 97f9dfa10d84b704
+cuda, two by layers: TierWant { want: 17016469869, floor: 347622912 }
+cuda, two by layers, arena 0: 451 tensors, 1009223936 bytes, 669a5b8692bece75
+cuda, two by layers, arena 1: 449 tensors, 1531545856 bytes, f5f2416f1a568b1b
+cuda, two at the half, device 0: DevicePlan { layers: 0..20, head: false, weights: 1009223936, state: 66471424, pools: 131072000, step: 365703424, slots: 10205134848, experts: 17112760320 }
+cuda, two at the half, device 1: DevicePlan { layers: 20..40, head: true, weights: 1531545856, state: 65881600, pools: 131072000, step: 339125312, slots: 10053103808, experts: 17112760320 }
+cuda, two at the half: pages [(696320, 40960), (696320, 40960)], floors [601620480, 601620480]
+cuda, two at the half: experts 34225520640 bytes, slots [10205134848, 10053103808], tier 17078049374 and 348880896 at least, map 97f9dfa10d84b704
+cuda, two at the half: TierWant { want: 17016469869, floor: 347622912 }
+cuda, two at the half, arena 0: 451 tensors, 1009223936 bytes, 669a5b8692bece75
+cuda, two at the half, arena 1: 449 tensors, 1531545856 bytes, f5f2416f1a568b1b
+cuda, two on every layer, device 0: DevicePlan { layers: 0..40, head: false, weights: 538161920, state: 49397760, pools: 64, step: 198197248, slots: 10991848640, experts: 18182307840 }
+cuda, two on every layer, device 1: DevicePlan { layers: 0..40, head: true, weights: 2002627072, state: 82955264, pools: 262144000, step: 372995648, slots: 9400006592, experts: 16043212800 }
+cuda, two on every layer: experts [0.53125, 0.46875], owners 21da63ccaae66f2c
+cuda, two on every layer: pages [(0, 0), (1392640, 81920)], floors [1203240960, 1203240960]
+cuda, two on every layer: experts 34225520640 bytes, slots [10991848640, 9400006592], tier 16943941560 and 623960064 at least, map 664321d96bdc7511
+cuda, two on every layer: TierWant { want: 16882845617, floor: 621710208 }
+cuda, two on every layer, arena 0: 430 tensors, 538161920 bytes, fa5a969185e3a15b
+cuda, two on every layer, arena 1: 740 tensors, 2002627072 bytes, dfd08a769967e72e
+cuda, two, one of them experts alone, device 0: DevicePlan { layers: 0..40, head: true, weights: 2540769792, state: 132353024, pools: 262144000, step: 380538944, slots: 8268051904, experts: 13904117760 }
+cuda, two, one of them experts alone, device 1: DevicePlan { layers: 0..40, head: false, weights: 0, state: 128, pools: 64, step: 126888320, slots: 12187588032, experts: 20321402880 }
+cuda, two, one of them experts alone: experts [0.40625, 0.59375], owners 72c9ca6771e84706
+cuda, two, one of them experts alone: pages [(1392640, 81920), (0, 0)], floors [1203240960, 1203240960]
+cuda, two, one of them experts alone: experts 34225520640 bytes, slots [8268051904, 12187588032], tier 16879922354 and 623960064 at least, map 664321d96bdc7511
+cuda, two, one of them experts alone: TierWant { want: 16819057249, floor: 621710208 }
+cuda, two, one of them experts alone, arena 0: 900 tensors, 2540769792 bytes, 437d681f7541184f
+cuda, two, one of them experts alone, arena 1: 0 tensors, 0 bytes, 42256468a6accdda
+vulkan, one device, device 0: DevicePlan { layers: 0..40, head: true, weights: 2540769792, state: 132353024, pools: 262144000, step: 392123008, slots: 8256467840, experts: 34225520640 }
+vulkan, one device: pages [(1392640, 81920)], floors [1203240960]
+vulkan, two by layers, device 0: DevicePlan { layers: 0..20, head: false, weights: 1009223936, state: 66471424, pools: 131072000, step: 381625088, slots: 10189213184, experts: 17112760320 }
+vulkan, two by layers, device 1: DevicePlan { layers: 20..40, head: true, weights: 1531545856, state: 65881600, pools: 131072000, step: 355046976, slots: 10037182144, experts: 17112760320 }
+vulkan, two by layers: pages [(696320, 40960), (696320, 40960)], floors [601620480, 601620480]
+vulkan, two at the half, device 0: DevicePlan { layers: 0..20, head: false, weights: 1009223936, state: 66471424, pools: 131072000, step: 381625088, slots: 10189213184, experts: 17112760320 }
+vulkan, two at the half, device 1: DevicePlan { layers: 20..40, head: true, weights: 1531545856, state: 65881600, pools: 131072000, step: 355046976, slots: 10037182144, experts: 17112760320 }
+vulkan, two at the half: pages [(696320, 40960), (696320, 40960)], floors [601620480, 601620480]
+vulkan, two on every layer, device 0: DevicePlan { layers: 0..40, head: false, weights: 538161920, state: 49397760, pools: 64, step: 198197248, slots: 10991848640, experts: 18717081600 }
+vulkan, two on every layer, device 1: DevicePlan { layers: 0..40, head: true, weights: 2002627072, state: 82955264, pools: 262144000, step: 388917312, slots: 9384084928, experts: 15508439040 }
+vulkan, two on every layer: experts [0.546875, 0.453125], owners 82dd10a91d27fbd6
+vulkan, two on every layer: pages [(0, 0), (1392640, 81920)], floors [1203240960, 1203240960]
+vulkan, two, one of them experts alone, device 0: DevicePlan { layers: 0..40, head: true, weights: 2540769792, state: 132353024, pools: 262144000, step: 396460608, slots: 8252130240, experts: 13904117760 }
+vulkan, two, one of them experts alone, device 1: DevicePlan { layers: 0..40, head: false, weights: 0, state: 128, pools: 64, step: 126888320, slots: 12187588032, experts: 20321402880 }
+vulkan, two, one of them experts alone: experts [0.40625, 0.59375], owners 72c9ca6771e84706
+vulkan, two, one of them experts alone: pages [(1392640, 81920), (0, 0)], floors [1203240960, 1203240960]
+arena of the block: 30 tensors, 59530240 bytes, ce2b854394b21a00
+== Flash-Next in IQ2_XS
+drafter 0
+mtp page 75776
+step rows [8, 8, 64, 256]
+profile d57c64443a95ced43bae26b6af0bc4c8.experts
+cuda, one device, device 0: DevicePlan { layers: 0..48, head: true, weights: 4399470080, state: 236120064, pools: 314572800, step: 489914624, slots: 6337528064, experts: 42283827200 }
+cuda, one device: pages [(1671168, 98304)], floors [908441600]
+cuda, one device: experts 42283827200 bytes, slots [6337528064], tier 39224622497 and 215433216 at least, map d47b6c64a369dc05
+cuda, one device: TierWant { want: 38594713195, floor: 213065856 }
+cuda, one device, arena 0: 1078 tensors, 4399470080 bytes, ce84a397bcc0fd10
+cuda, two by layers, device 0: DevicePlan { layers: 0..24, head: false, weights: 1968408320, state: 118428672, pools: 157286400, step: 474421248, slots: 9059060992, experts: 21128806400 }
+cuda, two by layers, device 1: DevicePlan { layers: 24..48, head: true, weights: 2431061760, state: 117691392, pools: 157286400, step: 441605568, slots: 9166831424, experts: 21155020800 }
+cuda, two by layers: pages [(835584, 49152), (835584, 49152)], floors [453939200, 454502400]
+cuda, two by layers: experts 42283827200 bytes, slots [9059060992, 9166831424], tier 27140449791 and 215433216 at least, map d47b6c64a369dc05
+cuda, two by layers: TierWant { want: 26704600554, floor: 213065856 }
+cuda, two by layers, arena 0: 540 tensors, 1968408320 bytes, 4b8118b23e465f86
+cuda, two by layers, arena 1: 538 tensors, 2431061760 bytes, f69a8310e55d27f7
+cuda, two at the half, device 0: DevicePlan { layers: 0..24, head: false, weights: 1968408320, state: 118428672, pools: 157286400, step: 474421248, slots: 9059060992, experts: 21128806400 }
+cuda, two at the half, device 1: DevicePlan { layers: 24..48, head: true, weights: 2431061760, state: 117691392, pools: 157286400, step: 441605568, slots: 9166831424, experts: 21155020800 }
+cuda, two at the half: pages [(835584, 49152), (835584, 49152)], floors [453939200, 454502400]
+cuda, two at the half: experts 42283827200 bytes, slots [9059060992, 9166831424], tier 27140449791 and 215433216 at least, map d47b6c64a369dc05
+cuda, two at the half: TierWant { want: 26704600554, floor: 213065856 }
+cuda, two at the half, arena 0: 540 tensors, 1968408320 bytes, 4b8118b23e465f86
+cuda, two at the half, arena 1: 538 tensors, 2431061760 bytes, f69a8310e55d27f7
+cuda, two on every layer, device 0: DevicePlan { layers: 0..48, head: false, weights: 1035844608, state: 88252416, pools: 64, step: 260750336, slots: 10392758208, experts: 23784652800 }
+cuda, two on every layer, device 1: DevicePlan { layers: 0..48, head: true, weights: 3363648512, state: 147867648, pools: 314572800, step: 483805248, slots: 8004582336, experts: 18499174400 }
+cuda, two on every layer: experts [0.5625, 0.4375], owners 3d821fad032c6e75
+cuda, two on every layer: pages [(0, 0), (1671168, 98304)], floors [908441600, 908441600]
+cuda, two on every layer: experts 42283827200 bytes, slots [10392758208, 8004582336], tier 26966177812 and 382566400 at least, map 09c5285313634bb6
+cuda, two on every layer: TierWant { want: 26533127213, floor: 378255488 }
+cuda, two on every layer, arena 0: 516 tensors, 1035844608 bytes, a2c3e14d29e51862
+cuda, two on every layer, arena 1: 886 tensors, 3363648512 bytes, 7d8c96fd7d3a3cbf
+cuda, two, one of them experts alone, device 0: DevicePlan { layers: 0..48, head: true, weights: 4399470080, state: 236120064, pools: 314572800, step: 495348288, slots: 6332094400, experts: 14535065600 }
+cuda, two, one of them experts alone, device 1: DevicePlan { layers: 0..48, head: false, weights: 0, state: 128, pools: 64, step: 161471872, slots: 12153004480, experts: 27748761600 }
+cuda, two, one of them experts alone: experts [0.34375, 0.65625], owners bf97b620d1a7cfb0
+cuda, two, one of them experts alone: pages [(1671168, 98304), (0, 0)], floors [908441600, 908441600]
+cuda, two, one of them experts alone: experts 42283827200 bytes, slots [6332094400, 12153004480], tier 26876974044 and 382566400 at least, map 09c5285313634bb6
+cuda, two, one of them experts alone: TierWant { want: 26445355972, floor: 378255488 }
+cuda, two, one of them experts alone, arena 0: 1078 tensors, 4399470080 bytes, ce84a397bcc0fd10
+cuda, two, one of them experts alone, arena 1: 0 tensors, 0 bytes, c401107c808e112a
+vulkan, one device, device 0: DevicePlan { layers: 0..48, head: true, weights: 4399470080, state: 236120064, pools: 314572800, step: 510984448, slots: 6316458240, experts: 42283827200 }
+vulkan, one device: pages [(1671168, 98304)], floors [908441600]
+vulkan, two by layers, device 0: DevicePlan { layers: 0..24, head: false, weights: 1968408320, state: 118428672, pools: 157286400, step: 495491072, slots: 9037991168, experts: 21128806400 }
+vulkan, two by layers, device 1: DevicePlan { layers: 24..48, head: true, weights: 2431061760, state: 117691392, pools: 157286400, step: 462675392, slots: 9145761600, experts: 21155020800 }
+vulkan, two by layers: pages [(835584, 49152), (835584, 49152)], floors [453939200, 454502400]
+vulkan, two at the half, device 0: DevicePlan { layers: 0..24, head: false, weights: 1968408320, state: 118428672, pools: 157286400, step: 495491072, slots: 9037991168, experts: 21128806400 }
+vulkan, two at the half, device 1: DevicePlan { layers: 24..48, head: true, weights: 2431061760, state: 117691392, pools: 157286400, step: 462675392, slots: 9145761600, experts: 21155020800 }
+vulkan, two at the half: pages [(835584, 49152), (835584, 49152)], floors [453939200, 454502400]
+vulkan, two on every layer, device 0: DevicePlan { layers: 0..48, head: false, weights: 1035844608, state: 88252416, pools: 64, step: 260750336, slots: 10392758208, experts: 23784652800 }
+vulkan, two on every layer, device 1: DevicePlan { layers: 0..48, head: true, weights: 3363648512, state: 147867648, pools: 314572800, step: 504875072, slots: 7983512512, experts: 18499174400 }
+vulkan, two on every layer: experts [0.5625, 0.4375], owners 3d821fad032c6e75
+vulkan, two on every layer: pages [(0, 0), (1671168, 98304)], floors [908441600, 908441600]
+vulkan, two, one of them experts alone, device 0: DevicePlan { layers: 0..48, head: true, weights: 4399470080, state: 236120064, pools: 314572800, step: 516418112, slots: 6311024576, experts: 14535065600 }
+vulkan, two, one of them experts alone, device 1: DevicePlan { layers: 0..48, head: false, weights: 0, state: 128, pools: 64, step: 161471872, slots: 12153004480, experts: 27748761600 }
+vulkan, two, one of them experts alone: experts [0.34375, 0.65625], owners bf97b620d1a7cfb0
+vulkan, two, one of them experts alone: pages [(1671168, 98304), (0, 0)], floors [908441600, 908441600]

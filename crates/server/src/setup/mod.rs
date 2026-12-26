@@ -191,8 +191,11 @@ impl Steps for DeviceSteps {
             .as_ref()
             .map_or(0, |(dir, named, quant, table)| there(dir, named, quant, *table));
         let (mut said, mut last) = (false, begun);
-        // The drafters that follow the model: looked for once its files are there.
-        let mut drafters: Option<Vec<DrafterDownload>> = None;
+        // The drafters that follow the model: looked for once its files are there, and again while
+        // there are none, since a file with its full size may still be being checked.
+        let mut drafters: Vec<DrafterDownload> = Vec::new();
+        // The one the line is of.
+        let mut shown = 0;
         while !fetching.is_finished() {
             std::thread::sleep(Duration::from_millis(100));
             if last.elapsed() < self.every {
@@ -209,13 +212,22 @@ impl Steps for DeviceSteps {
                 continue;
             }
             // The model is whole: what is fetched now is its drafter, a file of its own.
-            let drafters = drafters.get_or_insert_with(|| {
-                crate::load::drafters_downloading(&model.load)
+            if drafters.is_empty() {
+                drafters = crate::load::drafters_downloading(&model.load)
                     .into_iter()
                     .map(|(single, downloads)| DrafterDownload::new(single, downloads))
-                    .collect()
-            });
-            if let Some(drafter) = drafters.iter_mut().find(|drafter| !drafter.done) {
+                    .collect();
+            }
+            // A download's time runs from its first bytes, not from those of the one before it.
+            for drafter in drafters.iter_mut().filter(|drafter| !drafter.coming()) {
+                drafter.begun = Instant::now();
+            }
+            // They are fetched one after another: once bytes of a later one come, those before
+            // it are over, had or not.
+            if let Some(coming) = drafters.iter().rposition(DrafterDownload::coming) {
+                shown = shown.max(coming);
+            }
+            if let Some(drafter) = drafters.get_mut(shown) {
                 let line = drafter.line();
                 if !line.is_empty() {
                     say(&format!("\r  {line:<72}"));
@@ -224,6 +236,7 @@ impl Steps for DeviceSteps {
                 if drafter.done {
                     say(&format!("\n  {}\n", drafter.written()));
                     said = false;
+                    shown += 1;
                 }
             }
         }
@@ -234,9 +247,9 @@ impl Steps for DeviceSteps {
         self.busy.store(false, Ordering::Release);
         // Each drafter gets its word once the fetch is over, from what is there: a drafter that could
         // not be had is no failure of the fetch, and the model loads without it.
-        if ended.is_ok() && drafters.as_ref().is_some_and(|drafters| !drafters.is_empty()) {
+        if ended.is_ok() && !drafters.is_empty() {
             let still = crate::load::drafters_downloading(&model.load);
-            for drafter in drafters.iter().flatten() {
+            for drafter in &drafters {
                 if let Some(word) = drafter.ended(&still) {
                     say(&format!("  {word}\n"));
                 }
@@ -407,6 +420,7 @@ struct DrafterDownload {
     file: &'static ares_hub::File,
     source: &'static ares_hub::Source,
     downloads: Dir,
+    /// The last look before its bytes came.
     begun: Instant,
     /// The bytes there when the line began.
     first: u64,
@@ -429,6 +443,11 @@ impl DrafterDownload {
 
     fn name(&self) -> &str {
         self.file.path.rsplit('/').next().unwrap_or(self.file.path)
+    }
+
+    /// Whether bytes of it came since the line began.
+    fn coming(&self) -> bool {
+        self.downloads.there(self.source, self.file) > self.first
     }
 
     /// The line of its download now; it is done when its file is whole.
