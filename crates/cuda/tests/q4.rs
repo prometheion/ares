@@ -1251,7 +1251,9 @@ fn the_read_in_one_launch_gives_the_bits_of_the_two() {
 /// formulas as closely as f16 weights and values allow, a row has the same bits alone, at any
 /// place and among any others, and with a write of this device's and a peer's output in front and
 /// the mixed input sent to a peer it writes the residual's bits of the two launches, the peer's
-/// copy and its flags. Other types and narrow streams are left to the other reads.
+/// copy and its flags. Other types and narrow streams are left to the other reads. So are the
+/// shapes of which only some numbers of rows fit the tensor cores' shared memory (the last two on
+/// an RTX 5060 Ti: `inject` in F32 beside one row's own streams); they hold to the same.
 #[test]
 fn the_read_on_tensor_cores_matches_its_formulas() {
     let Some(gpus) = gpus() else { return };
@@ -1263,6 +1265,9 @@ fn the_read_on_tensor_cores_matches_its_formulas() {
         (GgmlType::Q4_K, (3, 2048, 64)),
         (q8, (8, 2048, 32)),
         (q8, (2, 4096, 128)),
+        (GgmlType::F32, (4, 2048, 256)),
+        (GgmlType::F32, (4, 3072, 512)),
+        (GgmlType::F32, (3, 2816, 288)),
     ];
     for device in gpus {
         let gpu = Gpu::new(device);
@@ -1275,21 +1280,19 @@ fn the_read_on_tensor_cores_matches_its_formulas() {
             let ty = q8;
             let sizes = (hc as u32, n as u32, rank as u32);
             let what = format!("{ty}, inject {inject_ty}, {hc}x{n} rank {rank}");
-            if !gpu.q4.can_read_in_tiles(sizes, (ty, Some(inject_ty), ty)).unwrap() {
-                eprintln!("    {what}: not on this device");
-                continue;
+            let of = MixerReadShape {
+                hc: sizes.0,
+                n: sizes.1,
+                rank: sizes.2,
+                down: ty,
+                inject: Some(inject_ty),
+                up: ty,
+            };
+            // As a loader chooses.
+            let chosen = gpu.q4.measure_read(&of, true).unwrap();
+            if !chosen.tiles {
+                eprintln!("    {what}: on the CUDA cores of this device");
             }
-            gpu.q4.keep_read_choice(
-                &MixerReadShape {
-                    hc: sizes.0,
-                    n: sizes.1,
-                    rank: sizes.2,
-                    down: ty,
-                    inject: Some(inject_ty),
-                    up: ty,
-                },
-                ReadChoice::TILES,
-            );
             let d = hc * n;
             let blocks = |ty: GgmlType, values: usize| values / ty.block_values() as usize;
             let decode = |ty: GgmlType, bytes: &[u8], values: usize| -> Vec<f32> {
@@ -1363,7 +1366,7 @@ fn the_read_on_tensor_cores_matches_its_formulas() {
             let (worst, inj_worst) = (rel_max(&m, &want_m), rel_max(&inj, &want_inj));
             report(&format!("tensor cores, {what}: mixed input rel_max"), worst);
             report(&format!("tensor cores, {what}: inject rel_max"), inj_worst);
-            assert!(worst < 5e-3 && inj_worst < 5e-3, "{what}: {worst}, {inj_worst}");
+            assert!(worst < 1e-3 && inj_worst < 1e-3, "{what}: {worst}, {inj_worst}");
 
             // With everything a read can do, against the two launches.
             let shape = (3, hc, n, rank);
@@ -1380,15 +1383,7 @@ fn the_read_on_tensor_cores_matches_its_formulas() {
                 let to = Departure { data: c.peer_act.ptr(), flags: c.flags_out.ptr(), token: 0 };
                 let list = gpu.bytes(&Departures::entry(&to));
                 let push = Some(Departures { list: list.ptr(), count: 1, token: TOKEN_OUT });
-                let choice = if tiles { ReadChoice::TILES } else { ReadChoice::DEFAULT };
-                let of = MixerReadShape {
-                    hc: sizes.0,
-                    n: sizes.1,
-                    rank: sizes.2,
-                    down: ty,
-                    inject: Some(inject_ty),
-                    up: ty,
-                };
+                let choice = if tiles { chosen } else { ReadChoice::DEFAULT };
                 gpu.q4.keep_read_choice(&of, choice);
                 unsafe {
                     gpu.q4
@@ -1422,7 +1417,7 @@ fn the_read_on_tensor_cores_matches_its_formulas() {
             let at = act::Layout::of((3 * n) as u64).values_at as usize;
             let two: Vec<f64> = values(&results[0][2][at..]).into_iter().map(f64::from).collect();
             let worst = rel_max(&values(&results[1][2][at..]), &two);
-            assert!(worst < 5e-3, "{what}: against the two launches {worst}");
+            assert!(worst < 1e-3, "{what}: against the two launches {worst}");
         }
     }
 }

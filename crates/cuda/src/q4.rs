@@ -1686,10 +1686,11 @@ fn read_rows_index(rows: u32) -> usize {
 /// How [`Q4Kernels::read`] reads mixers of a shape on a device ([`Q4Kernels::measure_read`]): on
 /// the tensor cores, or on the CUDA cores, there per entry of [`READ_ROWS`] in one launch or in
 /// the two. Those two give the same bits; the tensor cores round weights and values to f16, so
-/// they read every step of a mixer or none (a row alone and among others has the same bits).
+/// they read every step of a mixer or none, also where only some numbers of rows would fit them (a
+/// row alone and among others has the same bits).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReadChoice {
-    /// On the tensor cores, for steps of any rows.
+    /// On the tensor cores, for steps of any rows ([`Q4Kernels::can_read_in_tiles`]).
     pub tiles: bool,
     /// In one launch, for steps of up to that many rows.
     pub one_launch: [bool; 4],
@@ -2586,13 +2587,16 @@ impl Q4Kernels {
     }
 
     /// Whether [`Q4Kernels::read`] can read a mixer of these matrices on the tensor cores of this
-    /// device (`Q4Kernels::tiles` has the rules), whether or not it is chosen.
+    /// device at every number of rows (`Q4Kernels::tiles` has the rules), whether or not it is
+    /// chosen. One row and [`READ_MAX_ROWS`] need the most shared memory, the one for its normed
+    /// stream, the others for their low-rank values, and either may be what does not fit.
     pub fn can_read_in_tiles(
         &self,
         shape: (u32, u32, u32),
         matrices: (GgmlType, Option<GgmlType>, GgmlType),
     ) -> Result<bool> {
-        Ok(self.tiles(READ_MAX_ROWS, shape, matrices)?.is_some())
+        Ok(self.tiles(1, shape, matrices)?.is_some()
+            && self.tiles(READ_MAX_ROWS, shape, matrices)?.is_some())
     }
 
     /// The read on the tensor cores where it can run and is chosen.
@@ -2610,9 +2614,9 @@ impl Q4Kernels {
     }
 
     /// How a read runs on the tensor cores (`kernels/q4_read_tiles.cuh`), or `None` where it
-    /// cannot: `down` and `up` are of [`TILES_TYPE`]; the streams are 2048 to 4096 values, a
-    /// multiple of 256, and the rank a multiple of 32; and a part of a block's weights fits the
-    /// shared memory it is to have. Errors for sizes and types no read takes.
+    /// cannot for this many rows: `down` and `up` are of [`TILES_TYPE`]; the streams are 2048 to
+    /// 4096 values, a multiple of 256, and the rank a multiple of 32; and a part of a block's
+    /// weights fits the shared memory it is to have. Errors for sizes and types no read takes.
     fn tiles(
         &self,
         rows: u32,
