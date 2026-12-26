@@ -361,6 +361,11 @@ and 96.7 %). So the distance looks like what this model makes of any change in t
 control can show. The text is as likely as before. Of 64 greedy tokens B wrote the same as A after both
 texts; the control wrote the same after the prose and parted from A at token 48 after the code.
 
+On the made-up model (streams of 256 values, so the prompt's kernels only) on the RTX 4070, alone and with
+the RTX 3060, over twelve prompts of 300 tokens with every miss uploaded: 0.848 of the MTP block's links are
+the CPU reference's with the new kernels and 0.847 without them, and 3 of 906 first links against 12 of 905
+are no near tie of it (`dev/0.2` with 24ffe22d, 2026-12-26).
+
 **What the read of few rows taught** (time stamps in the blocks of one launch):
 
 - *Shared memory is the scarce thing.* A multiprocessor gives its blocks about 97 KiB, 3.5 MB over
