@@ -21,6 +21,7 @@ use ares_cuda::{
     Stream,
 };
 use ares_quant::act;
+use ares_testing::indexer::{best, signed_rows};
 use common::blocks::{TYPES, random_blocks};
 use common::{Rng, gpus, rel_max};
 
@@ -1434,7 +1435,8 @@ fn select_cells(rule: SelectionRule, shape: &IndexerShape, n: usize, scores: &[f
     }
     let (blocks, tail) = (n / block, n % block);
     let mut order: Vec<u32> = (0..blocks as u32).collect();
-    order.sort_by(|&a, &b| scores[b as usize].total_cmp(&scores[a as usize]));
+    // A stable sort by value: equal scores, `0.0` and `-0.0` among them, keep the lower block first.
+    order.sort_by(|&a, &b| scores[b as usize].partial_cmp(&scores[a as usize]).unwrap());
     let budget = match rule {
         SelectionRule::CellBudget => limit - tail,
         SelectionRule::WholeBlocks => shape.top_k as usize,
@@ -2217,6 +2219,71 @@ fn the_selection_holds_where_its_paths_change() {
             }
         }
         eprintln!("  {}: the selection holds at the edges of its paths", gpu.name());
+    }
+}
+
+/// Scores of both signs, as an indexer with a weight for each head gives them, in rows of blocks
+/// of one cell and of four: 512 picks of 1K cells and 2048 of 20K and 200K, a few rows and more
+/// than the device has multiprocessors. The picks are the best by value, `0.0` and `-0.0` one
+/// value, and of equal scores the lower cell.
+#[test]
+fn the_selection_orders_scores_of_both_signs() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x0a5a_5e1e_c7ed_1000);
+        let sms = device.info().multiprocessors as usize;
+        for (cells, top_k, block) in [
+            (1024usize, 512u32, 1u32),
+            (20_000, 2048, 1),
+            (200_000, 2048, 1),
+            (20_000, 2048, 4),
+            (200_000, 2048, 4),
+        ] {
+            let shape = IndexerShape { block, ..indexer_shape(top_k) };
+            let stride = cells / block as usize;
+            let picks = (top_k / block) as usize;
+            let kinds = signed_rows(&mut rng, stride, picks);
+            for n_rows in [kinds.len(), sms + kinds.len()] {
+                let attn_rows: Vec<AttnRow> = (0..n_rows)
+                    .map(|i| AttnRow {
+                        table: 0,
+                        pos: (cells - 1 - i % 7) as u32,
+                        slot_base: 0,
+                        n_slots: 0,
+                    })
+                    .collect();
+                let scores: Vec<f32> =
+                    (0..n_rows).flat_map(|i| kinds[i % kinds.len()].1.iter().copied()).collect();
+                let scores_b = gpu.floats(&scores);
+                for rule in [SelectionRule::CellBudget, SelectionRule::WholeBlocks] {
+                    let selected = run_select(
+                        &gpu,
+                        shape,
+                        rule,
+                        &attn_rows,
+                        &scores_b,
+                        stride as u32,
+                        None,
+                        shape.max_ranges(0),
+                    );
+                    for (i, row) in attn_rows.iter().enumerate() {
+                        let (what, scores) = &kinds[i % kinds.len()];
+                        let n = row.pos as usize + 1;
+                        let seen = &scores[..n / block as usize];
+                        let want = select_cells(rule, &shape, n, seen);
+                        assert_eq!(
+                            selected.cells[i][0], want,
+                            "{what}: {n} cells in blocks of {block}, row {i} of {n_rows}, {rule:?}"
+                        );
+                        if block == 1 {
+                            assert_eq!(want, best(seen, picks), "one rule for single cells");
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("  {}: scores of both signs are in order", gpu.name());
     }
 }
 

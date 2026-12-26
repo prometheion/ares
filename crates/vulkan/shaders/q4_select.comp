@@ -77,10 +77,15 @@ uint block_scan(uint v, out uint total) {
     return scan_buf[t] - v;
 }
 
-// The order of scores as unsigned integers; anything with the sign bit ranks lowest.
+// The order of scores as unsigned integers, CUDA's `q4_score_key`: a score that is not negative
+// gets its bits with the highest one set, a negative one its bits inverted, and both zeros are the
+// value 0.0.
 uint score_key(float score) {
     const uint bits = floatBitsToUint(score);
-    return (bits >> 31) != 0u ? 0u : bits;
+    if ((bits << 1) == 0u) {
+        return 0x80000000u;
+    }
+    return (bits >> 31) != 0u ? ~bits : (bits | 0x80000000u);
 }
 
 uint g_block, g_bpe;

@@ -19,6 +19,7 @@ use ares_vulkan::{
 
 use ares_testing::Rng;
 use ares_testing::blocks;
+use ares_testing::indexer::signed_rows;
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -940,7 +941,8 @@ fn select_cells(rule: SelectionRule, shape: &IndexerShape, n: usize, scores: &[f
     }
     let (blocks, tail) = (n / block, n % block);
     let mut order: Vec<u32> = (0..blocks as u32).collect();
-    order.sort_by(|&a, &b| scores[b as usize].total_cmp(&scores[a as usize]));
+    // A stable sort by value: equal scores, `0.0` and `-0.0` among them, keep the lower block first.
+    order.sort_by(|&a, &b| scores[b as usize].partial_cmp(&scores[a as usize]).unwrap());
     let budget = match rule {
         SelectionRule::CellBudget => limit - tail,
         SelectionRule::WholeBlocks => shape.top_k as usize,
@@ -1130,6 +1132,73 @@ fn the_selection_follows_the_rule_and_hands_its_lists_over() {
                             "row {r}, list {kind}"
                         );
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Scores of both signs, as an indexer with a weight for each head gives them, in rows of blocks
+/// of one cell and of four (the CUDA tests' cases): the picks are the best by value, `0.0` and
+/// `-0.0` one value, and of equal scores the lower cell.
+#[test]
+fn the_selection_orders_scores_of_both_signs() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(0x1001);
+    for (cells, top_k, block) in [
+        (1024usize, 512u32, 1u32),
+        (20_000, 2048, 1),
+        (200_000, 2048, 1),
+        (20_000, 2048, 4),
+        (200_000, 2048, 4),
+    ] {
+        let shape = IndexerShape { n_head: 4, key_dim: 128, block, top_k, rope_dim: 0 };
+        let stride = cells / block as usize;
+        let kinds = signed_rows(&mut rng, stride, (top_k / block) as usize);
+        let n = kinds.len();
+        let rows: Vec<AttnRow> = (0..n)
+            .map(|i| AttnRow { table: 0, pos: (cells - 1 - i) as u32, slot_base: 0, n_slots: 0 })
+            .collect();
+        let scores: Vec<f32> = kinds.iter().flat_map(|(_, row)| row.iter().copied()).collect();
+        let cap = shape.max_ranges(0);
+        for gpu in gpus {
+            let d = &gpu.device;
+            let (rows_b, scores_b) = (upload(d, &AttnRow::to_bytes(&rows)), upload_f32(d, &scores));
+            for rule in [SelectionRule::CellBudget, SelectionRule::WholeBlocks] {
+                let lists = DeviceBuffer::new(d, (n * cap as usize * 12) as u64).unwrap();
+                let counts = DeviceBuffer::new(d, (n * 16) as u64).unwrap();
+                // SAFETY: the buffers have the sizes the launch reads and writes.
+                unsafe {
+                    gpu.q4
+                        .select(
+                            &gpu.stream,
+                            shape,
+                            rule,
+                            rows_b.ptr(),
+                            scores_b.ptr(),
+                            None,
+                            lists.ptr(),
+                            counts.ptr(),
+                            0,
+                            n as u32,
+                            stride as u32,
+                            cap,
+                        )
+                        .unwrap();
+                }
+                gpu.stream.synchronize().unwrap();
+                let lists = read_words(&lists, n * cap as usize * 3);
+                let counts = read_words(&counts, n * 4);
+                for (r, (what, scores)) in kinds.iter().enumerate() {
+                    let c = &counts[r * 4..r * 4 + 4];
+                    let list = &lists[r * cap as usize * 3..][..c[0] as usize * 3];
+                    let len = rows[r].pos as usize + 1;
+                    let want = select_cells(rule, &shape, len, &scores[..len / block as usize]);
+                    assert_eq!(
+                        cells_of(list, c[1]),
+                        want,
+                        "{what}: {len} cells in blocks of {block}, {rule:?}"
+                    );
                 }
             }
         }

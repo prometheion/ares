@@ -95,12 +95,17 @@ static __device__ __forceinline__ uint32_t q4_block_scan(uint32_t v, uint32_t* w
     return before + inclusive - v;
 }
 
-// The order of scores as unsigned integers from 1 up. Scores are sums of rectified values, so
-// they are not negative; anything with the sign bit ranks lowest. 0 is no score: a place past the
-// end of the row.
+// The order of scores as unsigned integers from 1 up; 0 is no score, a place past the end of the
+// row. Scores have a sign: an indexer that weighs its heads gives negative ones, and most of a
+// row's can be. A score that is not negative gets its bits with the highest one set, a negative
+// one its bits inverted, so that they lie below in the order of their values. Both zeros are the
+// value 0.0 (a weight below 0 times a product cut to 0 is -0.0), so they tie.
 static __device__ __forceinline__ uint32_t q4_score_key(float score) {
     const uint32_t bits = __float_as_uint(score);
-    return (bits >> 31) != 0 ? 1u : bits + 1u;
+    if ((bits << 1) == 0) {
+        return 0x80000000u;
+    }
+    return (bits >> 31) != 0 ? ~bits : (bits | 0x80000000u);
 }
 
 // Where the picks choose from. `Q4Scores`: the blocks of a row, the place of a block its number.
