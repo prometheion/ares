@@ -1,6 +1,6 @@
 // The third prefill module: the gang kernels (mmg.cuh), which decode every weight once a launch,
 // for the types that have no device layout (mmr_codes.cuh). The Rust side makes the same names
-// from the types of src/kernels/types.rs (`Tile::gang`).
+// from the types of src/kernels/types.rs that `has_kernels` (src/kernels/gang.rs) picks.
 
 #include "common.cuh"
 
