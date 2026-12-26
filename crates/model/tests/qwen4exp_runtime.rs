@@ -7739,7 +7739,8 @@ fn start_lora(
     (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
 }
 
-/// [`start_lending`] with LoRA adapters loaded.
+/// [`start_lending`] with LoRA adapters loaded and every miss uploaded: which misses the CPU
+/// computes, and rounds otherwise, would depend on the timing of the run.
 fn start_lending_lora(
     path: &std::path::Path,
     placement: Placement,
@@ -7754,6 +7755,7 @@ fn start_lending_lora(
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, rows);
     opts.part.own_rows = own;
     opts.part.lora = Some(lora);
+    opts.serve = Serve::Stream;
     let inner =
         Arc::new(Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
     let config =
@@ -7768,10 +7770,12 @@ fn start_lending_lora(
 /// A prompt read in steps wider than the parts' own scratch, which run on VRAM the expert
 /// slots lend, answers as it does with every step on the own scratch, with an adapter active:
 /// the LoRA temporary of a lent step is its own and not the residual stream's (finding 2 of
-/// the review of #443). The request scales the adapter by 32, as the scale test does: at scale 1
-/// the deltas of this made-up adapter are so small that the reply follows near ties which any
-/// rounding of a product flips. A temporary written over the residual changes the reply within
-/// its first tokens (3 of 16 agree on the head the fix was made against, 16 with it).
+/// the review of #443). The request scales the adapter by 32, as the scale test does, so that the
+/// deltas count: a temporary written over the residual changes the reply within its first tokens
+/// (3 of 16 agreed on the head the fix was made against). Every miss is uploaded, so the two
+/// replies are of the same bits and all their tokens the same. (Until 2026-12-26 the CPU
+/// computed the misses it had time for, and a token with 0.001 nats to the next went by that: 3
+/// of 40 runs failed, and 20 of 40 once the mixers' kernels took another time.)
 ///
 /// Only the placement on one device is held to that: with the layers on two devices the made-up
 /// model's replies are not stable beyond their first tokens even between two runs of the same
@@ -7807,10 +7811,7 @@ fn a_lora_adapter_gives_the_same_reply_in_steps_on_lent_vram() {
         let same = leading(&lent, &own);
         eprintln!("LENT LORA {placement:?}: {same} of {} tokens as the own scratch's", own.len());
         if placement == Placement::One {
-            assert!(
-                same >= 12,
-                "{placement:?}: lent VRAM changed the reply: {lent:?} against {own:?}"
-            );
+            assert_eq!(lent, own, "{placement:?}: lent VRAM changed the reply");
         }
     }
 }
