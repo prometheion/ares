@@ -546,11 +546,9 @@ fn drive_line(stats: &StoreStats, session: &Session<'_>) -> String {
 fn churn_line(stats: &StoreStats, session: &Session<'_>) -> String {
     let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let link: Vec<String> = (0..session.devices().len())
-        .map(|device| {
-            match session.store().cost_model().and_then(|model| model.upload_time(device)) {
-                Some(seconds) => format!("{:.2}", seconds * 1e3),
-                None => "?".to_owned(),
-            }
+        .map(|device| match session.store().upload_time(device) {
+            Some(seconds) => format!("{:.2}", seconds * 1e3),
+            None => "?".to_owned(),
         })
         .collect();
     format!(

@@ -227,6 +227,7 @@ impl Conductor {
             max_tokens,
             completion: 0,
             waited_steps: 0,
+            turn: 0,
             priority,
             counted_waiting: false,
             lora,
@@ -349,6 +350,8 @@ impl Conductor {
         // The work of its prompt is counted from here; at the first start the
         // request hears where its prompt begins.
         a.progress_starts();
+        a.turn = self.prompts_read + u64::from(a.prefill_left());
+        self.prompt_waits(slot, &a);
         self.by_id.insert(a.id, Place::Slot(slot));
         self.slots[slot as usize] = Some(a);
         self.active += 1;
@@ -419,6 +422,7 @@ impl Conductor {
             return;
         };
         let Some(mut a) = self.slots[slot].take() else { return };
+        self.model.prompt_left(slot as u32);
         self.keep(&mut a, slot as u32);
         std::mem::take(&mut a.cells).release(&mut self.pool);
         a.known = a.tokens.len() as u32;
@@ -480,6 +484,7 @@ impl Conductor {
             _ => keep,
         };
         let Some(mut a) = self.slots[slot as usize].take() else { return };
+        self.model.prompt_left(slot);
         let limit = self.request_limit();
         self.by_id.remove(&a.id);
         if !a.sink.is_closed() {

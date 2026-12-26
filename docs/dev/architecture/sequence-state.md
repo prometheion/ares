@@ -453,7 +453,10 @@ K and V are stored in one ladder of formats, chosen separately for K and for V (
   outliers over the group. Reading pays nothing for it: a dot product is unchanged, so attention
   rotates the query once and never un-rotates K, and V is accumulated rotated and un-rotated
   once at the end.
-- `q8` loses hardly anything against `f16` and is the fast choice.
+- `q8` loses hardly anything against `f16` and is the fast choice. It is still the largest rounding of
+  a model whose blocks all attend (with its weights in the device's layout), and why the texts of two
+  loads part (Muse Glimmer: a mean KL of 1.9e-4 against 4.6e-5 with `f16`;
+  [muse-glimmer-strata.md](../experiments/muse-glimmer-strata.md#why-two-loads-part)).
 - Below `q8`, rows are stored a **tile** of 128 cells at a time relative to the tile's mean (one
   f16 vector per tile). This is the one technique that costs something when reading: one extra
   term per tile and query (for K the query's dot product with the mean, for V the mean times the

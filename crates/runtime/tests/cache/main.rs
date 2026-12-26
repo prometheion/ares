@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use ares_runtime::testing::{HostExecutor, Problems};
 use ares_runtime::{
     RequestReport, Runtime, RuntimeConfig, Snapshot, Split, SsdConfig, SsdCounters,
-    SyntheticConfig, SyntheticModel,
+    SyntheticConfig, SyntheticModel, SyntheticWait,
 };
 use common::*;
 
