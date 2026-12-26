@@ -18,7 +18,7 @@ use std::path::Path;
 
 pub use error::FileError;
 pub(crate) use keys::Keys;
-pub use table::{ExpertStack, Matrix};
+pub use table::{ExpertPlace, ExpertStack, Matrix};
 pub(crate) use table::{Table, vocabulary};
 
 /// The most blocks a model file may declare. Every architecture supported

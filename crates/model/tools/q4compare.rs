@@ -129,8 +129,8 @@ fn main() -> Result<(), AnyError> {
         println!("{line}");
 
         // Routing, in a mixture: the fork's ids are in no particular order.
-        if let Some(experts) = &config.mixture {
-            let k = experts.used;
+        if !config.is_dense() {
+            let k = config.experts().used;
             let theirs = i32s(&dir.join(format!("ffn_moe_topk-{layer}.0.i32"))).ok_or("topk")?;
             let their_weights =
                 f32s(&dir.join(format!("ffn_moe_weights_norm-{layer}.0.f32"))).ok_or("weights")?;

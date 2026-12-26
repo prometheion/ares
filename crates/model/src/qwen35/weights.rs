@@ -11,12 +11,12 @@
 use ares_gguf::{Gguf, GgufBuilder};
 
 use crate::architectures::BlockForm;
-use crate::dense::tensors::{
-    AttentionTensors, DraftBlock, FfnTensors, GateTensors, LayerTensors, MixerTensors, MtpTensors,
-    RecurrentTensors, Tensors,
-};
 pub use crate::files::Matrix;
 use crate::files::Table;
+use crate::pipeline::tensors::{
+    AttentionTensors, DraftBlock, FeedForwardTensors, FfnTensors, GateTensors, LayerTensors,
+    MixerTensors, MtpTensors, RecurrentTensors, Tensors,
+};
 use crate::qwen35::config::Config;
 use crate::qwen35::error::{Error, Result};
 
@@ -273,7 +273,7 @@ pub(crate) fn mtp_of_file<'g>(file: &'g Gguf, c: &Config) -> Result<NextnWeights
 }
 
 // What the dense pipeline reads of a `qwen35` model is its tensors by role
-// (`crate::dense::tensors`): the names of the file stay here.
+// (`crate::pipeline::tensors`): the names of the file stay here.
 
 impl<'g> From<Weights<'g>> for Tensors<'g> {
     fn from(w: Weights<'g>) -> Self {
@@ -302,8 +302,9 @@ impl<'g> From<Layer<'g>> for LayerTensors<'g> {
             post_mixer_norm: None,
             post_ffn_norm: None,
             mixer,
-            ffn,
+            ffn: FeedForwardTensors::Dense(ffn),
             streams: None,
+            lookup: None,
         }
     }
 }

@@ -11,8 +11,8 @@ use ares_runtime::{ModelError, PinnedRam};
 
 use super::part::{Options, PAGE_ENTRY, Part, PartSetup, StepEnv};
 use super::placement::Placement;
-use crate::dense::Shape;
-use crate::dense::Tensors;
+use crate::pipeline::Shape;
+use crate::pipeline::Tensors;
 
 /// A model on one device, driven step by step.
 #[derive(Debug)]

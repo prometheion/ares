@@ -80,6 +80,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`nvfp4.md`](experiments/nvfp4.md) | NVFP4 files with scales against llama.cpp beside ordinary quants, speed on files without scales, what the made-up models' limits rest on |
 | [`decisions.md`](experiments/decisions.md) | decisions (Jev mode) against the CPU reference and greedy generation; decisions per second on the 27B |
 | [`pipelines.md`](experiments/pipelines.md) | the steps of the two pipelines against main (the 27B's decode and prompt) |
+| [`hip-decode.md`](experiments/hip-decode.md) | why the 35B decoded slower through HIP than through Vulkan on the first AMD card, from its logs, and what was built for it |
 | [`muse-glimmer.md`](experiments/muse-glimmer.md) | Muse Glimmer's sliding-window prompt tiles, the prompt kernel's spills, VRAM, load and unload |
 | [`muse-glimmer-strata.md`](experiments/muse-glimmer-strata.md) | Muse Glimmer against Strata: why a tester's Blackwell card reads faster there, what held Ares's drafts back, why the texts of two loads part and what each path rounds, four chats at once, the changes ranked |
 
@@ -243,9 +244,11 @@ variable, the same in every crate:
 | --- | --- | --- |
 | `ARES_TEST_DEVICE` | the device of a one-device test (CUDA ordinal, or the place among the Vulkan devices the switches leave) | `0` |
 | `ARES_TEST_DEVICES` | the devices of a test of several, as a list | `0` in `ares-model`; `0,1` in the server's suites |
-| `ARES_TEST_HIP_GRAPHS` | read by `ares` itself: the steps of a dense model on AMD's cards are recorded as HIP graphs, as CUDA's are, to compare with the launches | off |
+| `ARES_TEST_HIP_GRAPHS` | read by `ares` itself: the steps of a dense model on AMD's cards are recorded as HIP graphs, as CUDA's are, to compare with the launches; those of a mixture too, with `ARES_TEST_HIP_AHEAD`, in the pieces whose layers all run ahead | off |
+| `ARES_TEST_HIP_AHEAD` | read by `ares` itself and by the tests of `ares-model`: where a mixture's steps are split at the experts, a layer whose every expert is in VRAM or read in RAM is enqueued without waiting for the host ([experts.md](architecture/experts.md#members-loans-and-promotions)) | off |
+| `ARES_TEST_READ_IN_RAM` | read by `ares` itself, and `always` by the tests of `ares-model`: `always` or `never` has the cards read the experts of the RAM tier where they lie, or not, instead of measuring it at load | measured |
 | `ARES_TEST_HIP_READ_ONE` | read by `ares-cuda` itself: `1` launches a mixer's read as one kernel on AMD's cards too, whose second half waits for the blocks of its first; the step may hang | off |
-| `ARES_TEST_SPLIT_EXPERTS` | read by `ares` itself: the steps of a mixture on NVIDIA's cards are split at the experts, as on AMD's cards ([hip.md](architecture/hip.md)), so that this path is checked without one; `--split layer` or one card, since it has no exchange on every layer | off |
+| `ARES_TEST_SPLIT_EXPERTS` | read by `ares` itself and by the tests of `ares-model`: the steps of a mixture on NVIDIA's cards are split at the experts, as on AMD's cards ([hip.md](architecture/hip.md)), so that this path is checked without one; `--split layer` or one card, since it has no exchange on every layer | off |
 | `ARES_TEST_VULKAN_DEVICE` | only the Vulkan devices whose name holds this text (any case); lists processor devices too, such as `llvmpipe` | all |
 | `ARES_TEST_VULKAN_SUBGROUP` | every Vulkan pipeline requires subgroups of this width; a device that cannot is skipped by name | the device's own |
 | `ARES_TEST_VULKAN_PLAIN` | `1` hides cooperative matrices, so the tiled prompt kernels run on a card that has them | off |

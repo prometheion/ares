@@ -11,10 +11,8 @@
 //! - the accepted rows of a draft window give what the rows alone give;
 //! - layers recorded as CUDA graphs give the bits of their launches.
 //!
-//! The pipeline reads `qwen4exp`'s configuration and weights so far (step 4 of
-//! `docs/dev/studies/general-pipelines.md`), so what goes through the runtime (passes layer by
-//! layer, the prompt cache, the MTP block, K and V beyond VRAM) is tested in the files of that
-//! name.
+//! What goes through the runtime (passes layer by layer, the prompt cache, the MTP block, K and V
+//! beyond VRAM) is tested in the files of the first mixture's name, `qwen4exp_*`.
 //!
 //! Needs `ARES_TEST_CUDA=1` or `ARES_TEST_VULKAN=1`; the splits need two devices. Lines that
 //! start with `RES` are measurements.
@@ -30,7 +28,7 @@ use ares_model::architectures::ARCHITECTURES;
 use ares_model::mixture::{
     InRam, MixtureGpu, ModelOptions, Options, Rows, Session, SessionOptions, Spread, Wanted,
 };
-use ares_model::qwen4exp::{Config, Weights};
+use ares_model::pipeline::Shape;
 use ares_model::synthetic::{Case, made_up, qwen4exp};
 use ares_runtime::expert_store::{Serve, StoreStats};
 use common::gpu::{TestDevice, enabled, vulkan_enabled};
@@ -43,7 +41,7 @@ struct Model {
     label: String,
     path: PathBuf,
     case: Case,
-    config: Config,
+    shape: Shape,
     _dir: common::TempDir,
 }
 
@@ -55,12 +53,12 @@ fn models() -> Vec<Model> {
             let dir = common::TempDir::new("mixture-suite");
             let path = dir.file("model.gguf", &case.file);
             let gguf = Gguf::open(&path).unwrap();
-            if !(architecture.shape)(&gguf).unwrap().has_experts() {
+            let (shape, _) = case.describe(&gguf);
+            if !shape.has_experts() {
                 continue;
             }
-            let config = Config::from_gguf(&gguf).unwrap();
             let label = format!("{}, {}", architecture.name, case.name);
-            models.push(Model { label, path, case, config, _dir: dir });
+            models.push(Model { label, path, case, shape, _dir: dir });
         }
     }
     assert!(!models.is_empty(), "no architecture has a made-up mixture");
@@ -70,7 +68,7 @@ fn models() -> Vec<Model> {
 impl Model {
     fn tokens(&self, n: usize, seed: u64) -> Vec<u32> {
         let mut rng = Rng(seed);
-        (0..n).map(|_| rng.below(self.config.n_vocab as u64) as u32).collect()
+        (0..n).map(|_| rng.below(self.shape.n_vocab as u64) as u32).collect()
     }
 
     /// The bytes of the slots of `experts` experts in each of `layers` layers.
@@ -78,9 +76,9 @@ impl Model {
         let ty = |what: &str| -> GgmlType {
             gguf.tensor(&format!("blk.0.ffn_{what}_exps.weight")).unwrap().ty
         };
-        let e = self.config.experts();
+        let e = self.shape.experts();
         let shape = ExpertShape {
-            n_embd: self.config.n_embd as u32,
+            n_embd: self.shape.n_embd as u32,
             n_ff: e.ff as u32,
             n_experts: e.count as u32,
             top_k: e.used as u32,
@@ -105,9 +103,15 @@ fn placements<D: TestDevice>() -> Vec<Placement> {
         return vec![Placement::One];
     }
     let mut all = vec![Placement::One, Placement::Layers];
-    // What two devices share a layer by is built on CUDA, as the tensor split of a dense model.
-    all.extend(D::TENSOR_SPLIT.then_some(Placement::Shared));
+    // What two devices share a layer by is built on CUDA, as the tensor split of a dense model. Its
+    // kernels wait in a step for the host, which a step split at the experts must not.
+    all.extend((D::TENSOR_SPLIT && !split_at_experts()).then_some(Placement::Shared));
     all
+}
+
+/// Whether the steps on CUDA are split at the experts (`common::gpu::enabled`).
+fn split_at_experts() -> bool {
+    std::env::var_os("ARES_TEST_SPLIT_EXPERTS").is_some()
 }
 
 /// Where the experts lie in a run.
@@ -136,17 +140,17 @@ fn with_session<D: TestDevice<Gpu: MixtureGpu>, R>(
     run: impl FnOnce(&mut Session<'_, D::Gpu>) -> R,
 ) -> (R, StoreStats) {
     let gguf = Gguf::open(&model.path).unwrap();
-    let c = &model.config;
-    let weights = Weights::load(&gguf, c).unwrap();
+    let (shape, tensors) = model.case.describe(&gguf);
+    let c = &shape;
     let devices: Vec<D> = match placement {
         Placement::One => vec![D::open(0)],
         _ => vec![D::open(0), D::open(1)],
     };
     // The layers a device has experts of, and the devices a layer's experts lie on.
     let (layers, owners) = match placement {
-        Placement::Layers => (c.n_layer / 2, 1),
-        Placement::One => (c.n_layer, 1),
-        Placement::Shared => (c.n_layer, 2),
+        Placement::Layers => (c.n_layer() / 2, 1),
+        Placement::One => (c.n_layer(), 1),
+        Placement::Shared => (c.n_layer(), 2),
     };
     // Every row of a step of eight may pick others.
     let few = c.experts().used * 8;
@@ -170,7 +174,7 @@ fn with_session<D: TestDevice<Gpu: MixtureGpu>, R>(
                 },
                 _ => Spread::Layers,
             },
-            bounds: (placement == Placement::Layers).then(|| vec![0, c.n_layer / 2, c.n_layer]),
+            bounds: (placement == Placement::Layers).then(|| vec![0, c.n_layer() / 2, c.n_layer()]),
             // None is to be evicted between steps.
             reserve: Some(0),
             cpu_workers: Some(2),
@@ -183,12 +187,12 @@ fn with_session<D: TestDevice<Gpu: MixtureGpu>, R>(
             ..ModelOptions::default()
         },
         ram_tier: Some(match experts {
-            Experts::Drive | Experts::InSmallRam => (4 * c.n_layer * owners) as u64 * (64 << 10),
+            Experts::Drive | Experts::InSmallRam => (4 * c.n_layer() * owners) as u64 * (64 << 10),
             _ => 64 << 20,
         }),
         ..SessionOptions::default()
     };
-    let mut session = Session::open(&gguf, c, &weights, devices, options).expect("the model opens");
+    let mut session = Session::open(&gguf, c, &tensors, devices, options).expect("the model opens");
     let count = c.experts().count as u32;
     session.fill(&mut |_| (0..count).collect()).expect("the tiers fill");
     session.take_store_stats();
@@ -290,18 +294,20 @@ fn where_an_expert_lies_changes_no_bit() {
 
 fn experts_change_nothing<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placement) {
     let tokens = model.tokens(56, 29);
-    let run = |experts| with_session::<D, _>(model, placement, experts, |s| read(s, &tokens));
-    let (want, _) = run(Experts::Vram);
+    let run = |experts| {
+        with_session::<D, _>(model, placement, experts, |s| (read(s, &tokens), s.layers_ahead()))
+    };
+    let ((want, _), _) = run(Experts::Vram);
     for experts in [Experts::Uploaded, Experts::InRam, Experts::Drive, Experts::InSmallRam] {
         // Vulkan's kernels read no expert beyond the slots (#214).
         if matches!(experts, Experts::InRam | Experts::InSmallRam) && !D::TENSOR_SPLIT {
             continue;
         }
-        let (got, stats) = run(experts);
+        let ((got, ahead), stats) = run(experts);
         let what = format!("{}, {} {placement:?}, {experts:?}", model.label, D::Gpu::NAME);
         eprintln!(
             "RES {what}: {} of {} picks had no slot, {} uploads, {} read in RAM, \
-             {} of them given way in a step",
+             {} of them given way in a step, {ahead} layers ahead of the host",
             stats.picks - stats.hits,
             stats.picks,
             stats.uploads,
@@ -310,7 +316,12 @@ fn experts_change_nothing<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placeme
         );
         assert!(stats.picks - stats.hits > 50, "{what}: the run was to miss experts: {stats:?}");
         match experts {
-            Experts::InRam => assert!(stats.far_reads > 50 && stats.uploads == 0, "{stats:?}"),
+            Experts::InRam => {
+                assert!(stats.far_reads > 50 && stats.uploads == 0, "{stats:?}");
+                // A device whose steps are split, asked to run ahead (`common::enabled`).
+                let asked = split_at_experts() && ares_gpu::split_steps_run_ahead();
+                assert_eq!(asked, ahead > 0, "{what}");
+            }
             Experts::InSmallRam => {
                 assert!(stats.far_reads > 0 && stats.far_withdrawn_in_step > 0, "{stats:?}");
             }
@@ -362,9 +373,9 @@ fn factors_change_nothing<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placeme
         let gguf = Gguf::open(&path).unwrap();
         let scales = gguf.tensors().iter().filter(|t| t.name.ends_with(".scale")).count();
         assert!(scales >= made.shape.n_layer * 3, "{scales} matrices with factors");
-        let config = Config::from_gguf(&gguf).unwrap();
+        let shape = (ARCHITECTURES.iter().find(|a| a.name == "qwen4exp").unwrap().shape)(&gguf);
         let (label, case) = ("NVFP4".into(), model.case.clone());
-        let model = Model { label, path, case, config, _dir: dir };
+        let model = Model { label, path, case, shape: shape.unwrap(), _dir: dir };
         let tokens = model.tokens(56, 31);
         with_session::<D, _>(&model, placement, experts, |s| read(s, &tokens)).0
     };
@@ -385,7 +396,7 @@ fn the_accepted_rows_of_a_draft_window_give_what_they_give_alone() {
 
 fn windows_equal_rows<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placement) {
     let (text, wrong) = (model.tokens(40, 17), model.tokens(80, 18));
-    let n_vocab = model.config.n_vocab as u32;
+    let n_vocab = model.shape.n_vocab as u32;
     let run = |session: &mut Session<'_, D::Gpu>| {
         let rows = |tokens| [Rows { slot: 0, tokens, direct: true, wanted: Wanted::Last }];
         let mut alone = Vec::new();
@@ -430,12 +441,19 @@ fn windows_equal_rows<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: 
 /// Layers of decode steps that run as CUDA graphs compute what their launches compute, to the bit,
 /// while the kernels of a recorded piece wait on the device for experts the host brings. On one
 /// device and by layers the pieces run as graphs, and only the first steps of each shape make
-/// instances.
+/// instances. Where the steps are split at the experts (`common::gpu::enabled`) no graph may hold a
+/// layer that misses one, so the experts are read where they lie in RAM and the steps run ahead of
+/// the host.
 #[test]
 fn a_layer_in_a_graph_gives_the_bits_of_its_launches() {
     if !enabled() {
         return;
     }
+    if split_at_experts() && !ares_gpu::split_steps_run_ahead() {
+        eprintln!("skipped: steps that miss experts are split at them, and no graph holds them");
+        return;
+    }
+    let experts = if split_at_experts() { Experts::InRam } else { Experts::Uploaded };
     for model in &models() {
         for placement in placements::<ares_cuda::Device>() {
             let tokens = model.tokens(64, 37);
@@ -449,18 +467,22 @@ fn a_layer_in_a_graph_gives_the_bits_of_its_launches() {
                     let (pieces, made): (u64, u64) = (sum(|c| c.pieces), sum(|c| c.instantiated));
                     (logits, pieces, made)
                 };
-                with_session::<ares_cuda::Device, _>(model, placement, Experts::Uploaded, run)
+                with_session::<ares_cuda::Device, _>(model, placement, experts, run)
             };
             let (((launched, none, _), _), ((graphed, pieces, made), stats)) =
                 (run(false), run(true));
             let what = format!("{}, {placement:?}", model.label);
             eprintln!(
                 "RES graphs, {what}: {pieces} pieces, {made} instances made, {} of {} picks \
-                 uploaded",
-                stats.uploads, stats.picks
+                 had no slot, {} uploads, {} read in RAM",
+                stats.picks - stats.hits,
+                stats.picks,
+                stats.uploads,
+                stats.far_reads
             );
             assert_eq!(none, 0);
-            assert!(stats.uploads > 20, "{what}: the run was to miss experts: {stats:?}");
+            let missed = stats.uploads + stats.far_reads;
+            assert!(missed > 20, "{what}: the run was to miss experts: {stats:?}");
             if placement != Placement::Shared {
                 assert!(pieces > 0 && made * 4 < pieces, "{what}: {pieces} pieces, {made} made");
             }

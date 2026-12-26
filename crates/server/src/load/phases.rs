@@ -1,6 +1,6 @@
 //! One skeleton of phases for both loads: what every load does, in this order, with a line in
 //! the log as each phase begins and one as it ends with its time. A pipeline's load fills the
-//! phases in ([`Pipeline`] and [`Placed`]): `dense.rs` and `qwen4exp.rs`.
+//! phases in ([`Pipeline`] and [`Placed`]): `dense.rs` and `mixture.rs`.
 //!
 //! 1. **plan**: the model's line, and what was asked, read and checked before a device is
 //!    touched;
@@ -9,7 +9,7 @@
 //! 3. **budget**: the host RAM the engine may use, and what the runtime starts with;
 //! 4. **start**: the weights to the devices and the engine started (`start.rs`), with the
 //!    runtime's own warm-up: its first steps, and for a dense model the price of a step;
-//! 5. **warm-up**: a mixture's tiers of experts filled before the first request (`qwen4exp/
+//! 5. **warm-up**: a mixture's tiers of experts filled before the first request (`mixture/
 //!    tiers.rs`); a dense model has no such phase;
 //! 6. **prices**: the price of a step, measured once the model serves as it will (a mixture's,
 //!    after its warm-up); a dense model's was measured in its start, and its line follows there;
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ares_gpu::GpuDevice;
-use ares_model::qwen4exp::device::MixtureGpu;
+use ares_model::mixture::MixtureGpu;
 use ares_runtime::{Backend, Model, Runtime};
 
 use super::devices::{Devices, Held};

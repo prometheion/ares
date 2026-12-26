@@ -16,7 +16,7 @@ use crate::blocks::kv;
 use crate::blocks::recurrent::{self};
 use crate::blocks::rings::RingShape;
 use crate::blocks::slots::SlotLayout;
-use crate::dense::Shape;
+use crate::pipeline::Shape;
 
 /// The line of the devices' caches buffers of activations start on (CUDA's
 /// `Kernels::ACTIVATION_LINE`, which holds on the other backends' devices too).

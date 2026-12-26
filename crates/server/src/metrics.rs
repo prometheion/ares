@@ -440,6 +440,12 @@ fn stats_text(stats: &ares_api::EngineStats) -> String {
             stats.experts.uploads,
         ),
         (
+            "expert_read_in_place_total",
+            "counter",
+            "Experts the devices read where they lie in the RAM tier",
+            stats.experts.read_in_place,
+        ),
+        (
             "expert_read_bytes_total",
             "counter",
             "Bytes of experts read from the model file",

@@ -14,11 +14,12 @@ use super::super::part::{Frame, Options, PartShape};
 use super::super::placement::{
     Chosen, DeviceMemory, PartPlan, Placement, TensorChoice, choose, reads_fused,
 };
-use super::OpenError;
+use super::{OpenError, block_of};
+use crate::architectures;
 use crate::mixture::backend::prelude::*;
-use crate::qwen4exp::Config;
-use crate::qwen4exp::reference::mtp_config;
-use crate::qwen4exp::weights::{MtpWeights, Weights};
+use crate::mixture::describe;
+use crate::pipeline::shape::FeedForward;
+use crate::pipeline::{Shape, Tensors};
 
 /// The rows of a step to open the model with on `devices`: as many as the scratch of a step
 /// may take of the smaller device's memory (a thirty-second; the rest is slots for experts and
@@ -42,7 +43,7 @@ pub fn step_rows<B: MixtureGpu>(
         .iter()
         .map(|d| (B::memory_limit(d), ares_gpu::Device::max_buffer_bytes(d)))
         .collect();
-    step_rows_for(&Config::from_gguf(gguf)?.mixture_only()?, &total, opts)
+    step_rows_for(&describe(gguf)?.1, &total, opts)
 }
 
 /// The memory a device of `total` bytes counts with for the rows of a step under `limit`: the
@@ -59,7 +60,7 @@ pub fn memory_of(total: u64, limit: Option<ares_cuda::vram::VramLimit>) -> u64 {
 /// of one buffer it makes. The step's scratch is one buffer, so it stays under the largest
 /// (#322).
 pub fn step_rows_for(
-    config: &Config,
+    config: &Shape,
     total: &[(u64, u64)],
     opts: &Options,
 ) -> Result<u32, OpenError> {
@@ -68,7 +69,7 @@ pub fn step_rows_for(
     while rows > MAX_BATCH {
         let opts = Options { max_rows: rows, ..opts.clone() };
         // The scratch of the part with everything: the widest a part is.
-        let shape = PartShape::whole(config, 0..config.n_layer, true);
+        let shape = PartShape::whole(config, 0..config.n_layer(), true);
         let frame = Frame::new(config, &opts, &shape, 1)?;
         if frame.step_bytes(&opts) <= room {
             break;
@@ -111,7 +112,7 @@ pub(crate) fn pass_rows_in_effect(pass_rows: u32, opts: &Options, dflash: bool) 
 /// for Flash-Next, fewer with a draft vocabulary).
 pub fn drafter_bytes(mtp: Option<&Gguf>, dflash: Option<&crate::dflash::File>) -> u64 {
     const MARGIN: u64 = 128 << 20;
-    mtp.map_or(0, |file| MtpWeights::dense_file_bytes(file) + MARGIN)
+    mtp.map_or(0, |file| architectures::block_bytes_but_experts(file) + MARGIN)
         + dflash.map_or(0, |file| file.bytes() + MARGIN)
 }
 
@@ -152,15 +153,11 @@ pub fn tier_want(
     placement: &Placement,
     room: &[u64],
 ) -> Result<TierWant, OpenError> {
-    let config = Config::from_gguf(gguf)?.mixture_only()?;
-    let weights = Weights::load(gguf, &config)?;
-    let head = mtp.map(|file| MtpWeights::load(file, &config)).transpose()?;
+    let (architecture, config) = describe(gguf)?;
+    let weights = (architecture.tensors)(gguf)?;
+    let head = mtp.map(|file| block_of(architecture, file, gguf)).transpose()?;
     let device = (0..placement.n_devices()).find(|d| placement.part(&config, *d).head).unwrap_or(0);
-    let experts = mtp.zip(head.as_ref()).map(|(gguf, weights)| super::super::feed::MtpExperts {
-        gguf,
-        weights,
-        device,
-    });
+    let experts = head.as_deref().map(|block| super::super::feed::MtpExperts { block, device });
     let (layout, _) = Layout::new(gguf, &config, &weights, placement, experts.as_ref())?;
     // The store lays its RAM slots out in the blocks its reader reads the files in.
     let block = read_block(gguf, mtp)?;
@@ -174,7 +171,7 @@ pub fn tier_want(
 /// a tenth more for the rounding of slots. The drafters' bytes on the device
 /// with the head ([`drafter_bytes`]) are no slots: the placement took them out
 /// of that device's room already ([`Options::drafter_bytes`]).
-pub fn slot_floors(config: &Config, placement: &Placement) -> Vec<u64> {
+pub fn slot_floors(config: &Shape, placement: &Placement) -> Vec<u64> {
     let all: u64 = placement.devices.iter().map(|d| d.experts).sum();
     let mut store = StoreConfig::new(1, config.experts().used as u32, Vec::new(), 0);
     store.cpu_serves = true;
@@ -252,8 +249,8 @@ pub fn batch_rows<B: MixtureGpu>(
     page_bytes: &[u64],
     asked: u32,
 ) -> Result<u32, OpenError> {
-    let config = Config::from_gguf(gguf)?.mixture_only()?;
-    let weights = Weights::load(gguf, &config)?;
+    let (architecture, config) = describe(gguf)?;
+    let weights = (architecture.tensors)(gguf)?;
     let (layout, _) = Layout::new(gguf, &config, &weights, placement, None)?;
     let own = opts.part.own_rows();
     // A layer keeps a row's picks while a loan runs (`ExpertStore::scratch_floor`); a store
@@ -342,8 +339,8 @@ pub fn place<B: MixtureGpu>(
     devices: &[B::Device],
     opts: &ModelOptions,
 ) -> Result<(Placement, Vec<u64>), OpenError> {
-    let config = Config::from_gguf(gguf)?.mixture_only()?;
-    let weights = Weights::load(gguf, &config)?;
+    let (architecture, config) = describe(gguf)?;
+    let weights = (architecture.tensors)(gguf)?;
     place_in::<B>(gguf, &config, &weights, devices, opts)
 }
 
@@ -358,12 +355,7 @@ pub fn page_parts<B: MixtureGpu>(
     placement: &Placement,
 ) -> Result<Vec<(u64, u64)>, OpenError> {
     let multiprocessors: Vec<u32> = devices.iter().map(|d| B::multiprocessors(d)).collect();
-    page_parts_for(
-        &Config::from_gguf(gguf)?.mixture_only()?,
-        &multiprocessors,
-        &opts.part,
-        placement,
-    )
+    page_parts_for(&describe(gguf)?.1, &multiprocessors, &opts.part, placement)
 }
 
 /// The options of the MTP block's part beside a head's part opened with `part`
@@ -374,9 +366,9 @@ pub(super) fn mtp_block_options(part: &Options) -> Options {
 
 /// The bytes of K and V the MTP block adds to a page beyond VRAM, in host
 /// memory beside the model's ([`page_parts`]), when the model's parts are
-/// opened with `opts`.
-pub fn mtp_page_bytes(config: &Config, opts: &Options) -> Result<u64, OpenError> {
-    let block = mtp_config(config);
+/// opened with `opts`. They do not depend on its experts, so the model's stand in for them.
+pub fn mtp_page_bytes(config: &Shape, opts: &Options) -> Result<u64, OpenError> {
+    let block = config.draft_block(FeedForward::Experts(config.experts()));
     let frame =
         Frame::new(&block, &mtp_block_options(opts), &PartShape::whole(&block, 0..1, true), 1)?;
     Ok(frame.page_parts().0)
@@ -385,7 +377,7 @@ pub fn mtp_page_bytes(config: &Config, opts: &Options) -> Result<u64, OpenError>
 /// [`page_parts`] on devices that are not open, of which the multiprocessors
 /// are known.
 pub fn page_parts_for(
-    config: &Config,
+    config: &Shape,
     multiprocessors: &[u32],
     opts: &Options,
     placement: &Placement,
@@ -409,14 +401,14 @@ pub fn page_parts_for(
 /// split by layers without bounds follows the devices' memory, where a load measures them.
 pub fn place_for<C: ares_gpu::PlanConfig>(
     gguf: &Gguf,
-    config: &Config,
+    config: &Shape,
     opts: &Options,
     memory: &[DeviceMemory<C>],
     shared: Option<ares_gpu::Route>,
     bounds: Option<&[usize]>,
     faster: usize,
 ) -> Result<Placement, OpenError> {
-    let weights = Weights::load(gguf, config)?;
+    let weights = (architectures::read(gguf)?.tensors)(gguf)?;
     if let Some(bounds) = bounds {
         return Ok(Placement::at(config, &weights, opts, memory, bounds)?);
     }
@@ -439,8 +431,8 @@ pub fn place_for<C: ares_gpu::PlanConfig>(
 
 pub(super) fn place_in<B: MixtureGpu>(
     gguf: &Gguf,
-    config: &Config,
-    weights: &Weights<'_>,
+    config: &Shape,
+    weights: &Tensors<'_>,
     devices: &[B::Device],
     opts: &ModelOptions,
 ) -> Result<(Placement, Vec<u64>), OpenError> {

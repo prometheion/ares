@@ -20,6 +20,8 @@ pub struct ExpertStats {
     /// to a VRAM slot.
     pub cpu_experts: u64,
     pub uploads: u64,
+    /// Misses the devices read where they lie in the RAM tier.
+    pub read_in_place: u64,
     /// Bytes read from the model file for experts.
     pub read_bytes: u64,
     /// Experts read from the model file (each its matrices, one read of the drive each),

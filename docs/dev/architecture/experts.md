@@ -18,10 +18,11 @@ tiers start empty and the first texts wait for the drive.
 | Where | `<fingerprint>.experts`, 96 KiB for Flash-Next, in the `--cache` directory when named, else the user's cache directory (`$XDG_CACHE_HOME/ares`, `~/.cache/ares`). No option of its own. The fingerprint covers the model's files (size, header, samples, as the prompt cache's store has it) and the shape of its experts. The file repeats what it was made for and ends in a checksum: a profile of another file, a damaged one or another format is ignored, and the log says which (`Ignored`). Written through a temporary file in the same directory, made durable and renamed: a reader finds the old or the new profile, whole. |
 | When written | Right after the warm-up of a start that had none; once a minute while steps run (thread `ares-expert-usage`, which compares the store's step count with the last write's); when the model is dropped (unload, clean stop). |
 
-- **The price measurement** (`Model::measuring`, while the runtime measures the price of a step)
-  learns nothing: its steps neither feed nor age the heat (`ExpertStore::learn`), since they
-  route token 0 a thousand times. The server measures after the fill below (#70).
-- **The start** (`Qwen4Exp::serving`, after the runtime's first steps and before it measures a
+- **The warm-up and the price measurement** (`Model::measuring`, from the runtime's first step to
+  its last before a request) learn nothing: their steps neither feed nor age the heat
+  (`ExpertStore::learn`), since they route token 0 a thousand times. The server measures after
+  the fill below (#70).
+- **The start** (`Mixture::serving`, after the runtime's first steps and before it measures a
   step's price): the heat becomes the profile's, and the tiers are filled from it
   (`ExpertStore::plan_fill`, `advance_fill`):
   - VRAM is made to hold every layer's hottest experts: every free slot is filled, and a member
@@ -41,8 +42,8 @@ tiers start empty and the first texts wait for the drive.
   - A filled expert is a member worth its heat, not an unused guess.
   - The store's lock is let go between turns, so the machine's watch can shrink the tier.
   - Without a profile, the start reads the warm-up text, writes the profile at once and fills
-    from the heat the warm-up left (`Qwen4Exp::fill_from_heat`). The warm-up is cut after
-    120 s (`WARM_UP_BOUND` in `crates/server/src/load/qwen4exp/tiers.rs`): it is there to learn
+    from the heat the warm-up left (`Mixture::fill_from_heat`). The warm-up is cut after
+    120 s (`WARM_UP_BOUND` in `crates/server/src/load/mixture/tiers.rs`): it is there to learn
     which experts a text uses, and its steps wait for the drive at nearly every layer, which on
     a slow drive (or where a prompt is read 8 rows a step) took minutes (#345). It logs a line when it
     starts, its progress every 10 s (tokens read, where the misses came from, bytes from the
@@ -74,8 +75,8 @@ slowly and by heat. Misses are served by the CPU or over the link, whichever end
   Flash-Next's 48, the same in page-locked RAM).
   - The decode kernels read an expert from its VRAM slot, else where its record is published,
     else wait on the device for either (`kernels/expert_layout.cuh`). Both hold the same bytes,
-    so the logits equal a run with every expert in a slot, bit for bit (`qwen4exp_device`,
-    `experts_read_where_they_lie_in_ram_change_nothing`).
+    so the logits equal a run with every expert in a slot, bit for bit (`mixture_pipeline`,
+    `where_an_expert_lies_changes_no_bit`).
   - Such a miss needs no upload and no CPU job; if its record was published before the step,
     the kernels wait for nothing the host does. The host is still in the step: every route
     record goes to it, and the flow's lead (`LEAD_LAYERS`) still bounds it, so this alone does
@@ -100,9 +101,28 @@ slowly and by heat. Misses are served by the CPU or over the link, whichever end
     `ExpertKernels::price_in_ram`): what one expert read in place adds to a one-row layer,
     against the same expert uploaded after the host sees an event the step records, and against
     the CPU's job of it. The load logs the numbers (`experts in RAM on CUDA0: ...`). On the
-    RTX 4070 (35B): 108 us in place against an upload of 81 us alone. Only a device that reads
-    so gets the tables in its kernels. Strata serves misses the same way (q4_lite: a pointer per
+    RTX 4070 (35B): 108 us in place against an upload of 81 us alone. The kernels are launched
+    before that upload and wait for it; on a device whose steps are split at the experts they are
+    launched behind it, as in its steps.
+    Only a device that reads so gets the tables in its kernels. Strata serves misses the same way (q4_lite: a pointer per
     expert into VRAM or page-locked host memory).
+  - *What the price leaves out*: it compares an expert that RAM holds. On a device that reads so,
+    the decode steps leave the CPU's path altogether: an expert that only the file holds is read
+    and then used in RAM, never computed by the CPU, and the draft rows of a window wait for such a
+    read also where it costs more than they are worth (`windows.rs` leaves none out). Where most
+    experts lie on the drive that may cost more than reading in place gains. It has not been
+    measured on a small machine; `ARES_TEST_READ_IN_RAM=never` compares.
+  - *Complete layers* (`ExpertStore::is_complete`, only with `ARES_TEST_HIP_AHEAD=1`). Where a
+    step is split at the experts, a layer of which every expert is in a slot or published when the
+    step begins needs no split: it is enqueued without a wait for the host, once the step's stream
+    waits for what the store enqueued before the step (`Flow::look_ahead`,
+    `ExpertStore::run_ahead`). Until the step has passed such a layer, its tables stay as they were:
+    a promotion that lands meanwhile gets its entry afterwards. Experts without heat are in no tier
+    after a fill, so the store reads them into layers whose tiers have the room for all of theirs
+    and for the reserve, and the balance between the layers leaves them that room. With
+    `ARES_TEST_HIP_GRAPHS=1` a piece of such layers is recorded as a graph; a piece with another
+    layer in it is launched. A record that names a pick outside both
+    tiers there ends the step with an error, since the kernels may have run without it.
 - *A miss* otherwise goes to the CPU or over the link, per layer and step, by measured costs
   (`CostModel`: a CPU job by the layer's expert types and pairs, timed at load and by every job;
   an upload by its bytes and device), so that the later of the two ends first. On a slow link the

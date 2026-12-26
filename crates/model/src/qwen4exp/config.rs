@@ -10,21 +10,15 @@ use ares_core::GgmlType;
 use ares_gguf::{Gguf, TensorInfo};
 
 use crate::files::{FileError, Keys, MAX_BLOCKS, vocabulary};
+use crate::pipeline::shape::{Experts, FeedForward, Indexer, Lookup};
 use crate::qwen4exp::error::{Error, Result};
-
-/// The tensor of the n-gram table: what a table file of its own carries (`--ngram-table`).
-pub const NGRAM_TABLE: &str = "per_layer_token_embd.weight";
-
-/// What the rows of the n-gram table are multiplied by, where a file has it (FP8 tables of
-/// llama.cpp's converter), and so what a file of the table alone may hold beside it.
-pub const NGRAM_TABLE_SCALE: &str = "per_layer_token_embd.scale";
 
 /// The architecture name in `general.architecture` and the prefix of its keys.
 pub const ARCHITECTURE: &str = "qwen4exp";
 
 /// The factor of the n-gram table's rows: 1 where the file has none.
 fn ngram_table_factor(gguf: &Gguf, table: &TensorInfo) -> Result<f32> {
-    let Some(info) = gguf.tensor(NGRAM_TABLE_SCALE) else { return Ok(1.0) };
+    let Some(info) = gguf.tensor(Lookup::SCALE) else { return Ok(1.0) };
     let factor = match gguf.data(info).as_chunks::<4>().0 {
         [one] if info.ty == GgmlType::F32 => f32::from_le_bytes(*one),
         _ => f32::NAN,
@@ -119,31 +113,6 @@ pub struct Attention {
     pub rope: Rope,
 }
 
-/// The indexer that picks the cells an attention layer reads.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Indexer {
-    /// Indexer query heads, `IH` (`attention.indexer.head_count`). The key has
-    /// one head.
-    pub n_head: usize,
-    /// The width of an indexer query head and of the key, `ID`
-    /// (`attention.indexer.key_length`).
-    pub key_dim: usize,
-    /// Cells per block, `B`: the one non-zero value of
-    /// `attention.compress_ratios`.
-    pub block: usize,
-    /// The selection budget in cells, `TOPK` (`attention.indexer.top_k`), a
-    /// multiple of `block`.
-    pub top_k: usize,
-}
-
-impl Indexer {
-    /// The largest number of cells a row attends to without selection, and the
-    /// cell budget of [`SelectionRule::CellBudget`]: `top_k + block - 1`.
-    pub fn dense_limit(&self) -> usize {
-        self.top_k + self.block - 1
-    }
-}
-
 /// How an attention row past [`Indexer::dense_limit`] cells picks what it
 /// reads (difference 1 of the specification).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -190,92 +159,6 @@ impl Recurrent {
     }
 }
 
-/// The mixture of experts every layer has.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Experts {
-    /// Routed experts per layer, `E` (`expert_count`).
-    pub count: usize,
-    /// Experts a token uses, `K` (`expert_used_count`).
-    pub used: usize,
-    /// The inner width of a routed expert, `FF` (`expert_feed_forward_length`).
-    pub ff: usize,
-    /// The inner width of the shared expert
-    /// (`expert_shared_feed_forward_length`).
-    pub shared_ff: usize,
-}
-
-/// The feed-forward part of a layer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FeedForward {
-    /// The mixture of experts ([`Config::experts`]).
-    Experts,
-    /// A dense SwiGLU, `down (silu(gate x) * (up x))`, of inner width `ff`
-    /// (`feed_forward_length`): the dense Qwen4 (Qwen4-27B,
-    /// `docs/dev/studies/qwen4-dense.md`).
-    Dense {
-        /// The inner width.
-        ff: usize,
-    },
-}
-
-/// The hashed n-gram embedding ("PLE") of one layer.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Ngram {
-    /// The layer that applies it, 0-based (`ple.layers`, exactly one).
-    pub layer: usize,
-    /// Tokens hashed together at most (`ple.ngram_size`), which is also the
-    /// dilation of the convolution.
-    pub ngram_size: usize,
-    /// Table rows per n-gram order (`ple.heads_per_ngram`).
-    pub heads_per_ngram: usize,
-    /// Taps of the convolution (`ple.conv_kernel`).
-    pub conv_kernel: usize,
-    /// The token that cuts the hash window (`ple.eos_token_id`).
-    pub eos_token: u32,
-    /// The token an image cell hashes as (`ple.image_token_id`; the cut token
-    /// when the file has no such key).
-    pub image_token: u32,
-    /// Values per table row (`embedding_length_per_layer_input`).
-    pub row_dim: usize,
-    /// The hash multiplier of each window slot (`ple.layer_multipliers`), slot
-    /// 0 being the token itself; `ngram_size` values.
-    pub multipliers: Vec<u64>,
-    /// The number of rows each head addresses (`ple.head_vocab_sizes`).
-    pub head_vocab: Vec<u64>,
-    /// The first table row of each head (`ple.head_offsets`).
-    pub head_offset: Vec<u64>,
-    /// The rows of `per_layer_token_embd.weight`.
-    pub table_rows: u64,
-    /// The type the file stores the table's rows in (IQ4_NL in the real file).
-    pub table_type: GgmlType,
-    /// What the decoded values of the table are multiplied by ([`NGRAM_TABLE_SCALE`]).
-    pub table_factor: f32,
-}
-
-impl Ngram {
-    /// Table rows gathered per token: `(ngram_size - 1) * heads_per_ngram`,
-    /// or `None` when that count overflows.
-    pub fn checked_n_heads(&self) -> Option<usize> {
-        self.ngram_size.checked_sub(1)?.checked_mul(self.heads_per_ngram)
-    }
-
-    /// Table rows gathered per token: `(ngram_size - 1) * heads_per_ngram`.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the head count overflows; configurations read from a file
-    /// are checked in [`Config::from_gguf`].
-    pub fn n_heads(&self) -> usize {
-        self.checked_n_heads().expect("n-gram head count fits")
-    }
-
-    /// The cells of history the convolution reads besides the cell itself:
-    /// `(conv_kernel - 1) * ngram_size`.
-    pub fn history(&self) -> usize {
-        (self.conv_kernel - 1) * self.ngram_size
-    }
-}
-
 /// Everything a `qwen4exp` model is made of that is not a weight.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -311,11 +194,8 @@ pub struct Config {
     pub indexer: Indexer,
     /// The recurrent layers.
     pub recurrent: Recurrent,
-    /// The mixture of experts of a model whose layers have experts; `None` for a dense model.
-    /// [`Config::experts`] reads it where only a mixture can be.
-    pub mixture: Option<Experts>,
-    /// The feed-forward part of every layer, `n_layer` entries: the experts in every layer of
-    /// a mixture (the file has `expert_count`), a dense part of the width
+    /// The feed-forward part of every layer, `n_layer` entries: the same experts in every layer
+    /// of a mixture (the file has `expert_count`), a dense part of the width
     /// `feed_forward_length` gives in every layer of a dense model (the file has that key,
     /// one value for every block or one per block, and no expert key).
     pub feed_forward: Vec<FeedForward>,
@@ -325,7 +205,7 @@ pub struct Config {
     /// file without its block: the block's own tensors give the width then.
     pub block_feed_forward: Option<FeedForward>,
     /// The hashed n-gram embedding, when the model has one.
-    pub ngram: Option<Ngram>,
+    pub ngram: Option<Lookup>,
 }
 
 impl Config {
@@ -518,7 +398,6 @@ impl Config {
                 n_v_heads,
                 head_dim: state_size,
             },
-            mixture: None,
             feed_forward: Vec::new(),
             block_feed_forward: None,
             ngram: None,
@@ -560,7 +439,7 @@ impl Config {
                 "ssm.time_step_rank {n_v_heads} is not a multiple of ssm.group_count {n_k_heads}"
             ));
         }
-        if let Some(experts) = &config.mixture
+        if let Some(FeedForward::Experts(experts)) = config.feed_forward.first()
             && experts.used > experts.count
         {
             return inconsistent(format!(
@@ -598,14 +477,14 @@ impl Config {
                     keys.name("feed_forward_length")
                 ));
             }
-            config.mixture = Some(Experts {
+            let experts = FeedForward::Experts(Experts {
                 count: keys.uint("expert_count")?,
                 used: keys.uint("expert_used_count")?,
                 ff: keys.uint("expert_feed_forward_length")?,
                 shared_ff: keys.uint("expert_shared_feed_forward_length")?,
             });
-            config.feed_forward = vec![FeedForward::Experts; n_layer];
-            config.block_feed_forward = Some(FeedForward::Experts);
+            config.feed_forward = vec![experts; n_layer];
+            config.block_feed_forward = Some(experts);
             return Ok(());
         };
         if let Some(key) = EXPERT_KEYS.iter().find(|key| keys.get(key).is_some()) {
@@ -641,7 +520,7 @@ impl Config {
         Ok(())
     }
 
-    fn ngram(gguf: &Gguf, keys: &Keys<'_>, config: &Config) -> Result<Option<Ngram>> {
+    fn ngram(gguf: &Gguf, keys: &Keys<'_>, config: &Config) -> Result<Option<Lookup>> {
         let inconsistent = |what: String| Err(Error::Inconsistent { what });
         let layers = keys.uints("ple.layers")?.unwrap_or_default();
         let layer = match layers.as_slice() {
@@ -689,13 +568,13 @@ impl Config {
                      overflow the head count"
                 ),
             })?;
-        let name = NGRAM_TABLE;
+        let name = Lookup::TABLE;
         let table =
             gguf.tensor(name).ok_or_else(|| FileError::MissingTensor { name: name.into() })?;
         let dims = ares_gguf::trimmed_dims_keeping(table.dims.as_slice(), 2);
         // Where the table lies, for the messages: it may be a file of its own (`--ngram-table`).
         let file = gguf.path(table.part).display();
-        let mut ngram = Ngram {
+        let mut ngram = Lookup {
             layer,
             ngram_size,
             heads_per_ngram,
@@ -754,28 +633,22 @@ impl Config {
         Ok(Some(ngram))
     }
 
-    /// The mixture of experts.
+    /// The experts of the layers.
     ///
     /// # Panics
     ///
-    /// Panics for a dense model. The mixture pipeline, which reads this, opens only models
-    /// with experts ([`Config::mixture_only`]).
+    /// Panics for a dense model.
     pub fn experts(&self) -> &Experts {
-        self.mixture.as_ref().expect("a dense qwen4exp model has no experts")
+        let experts = self.feed_forward.iter().find_map(|part| match part {
+            FeedForward::Experts(experts) => Some(experts),
+            FeedForward::Dense { .. } => None,
+        });
+        experts.expect("a dense qwen4exp model has no experts")
     }
 
     /// Whether the layers have a dense feed-forward part in place of experts.
     pub fn is_dense(&self) -> bool {
-        self.mixture.is_none()
-    }
-
-    /// This configuration, when its layers have experts: what the mixture pipeline opens. A
-    /// dense model is refused by name ([`Error::Dense`]).
-    pub fn mixture_only(self) -> Result<Self> {
-        match self.mixture {
-            Some(_) => Ok(self),
-            None => Err(Error::Dense),
-        }
+        self.feed_forward.iter().all(|part| matches!(part, FeedForward::Dense { .. }))
     }
 
     /// Whether layer `layer` is an attention layer (otherwise it is recurrent).
@@ -800,22 +673,15 @@ impl Config {
         (a.n_head * a.head_dim, a.n_head_kv * a.head_dim)
     }
 
-    /// The shape of the model ([`crate::architectures`]), all of which the dense pipeline reads
-    /// of a dense one (Q7 of `docs/dev/architecture/pipelines.md`): its streams and their mixer's rank, an indexer
-    /// on every attention layer, the recurrent output gated by the sigmoid (llama.cpp's, which
-    /// the reference takes; the GGUF has no key for it), and each layer's dense width, 0 for a
-    /// layer of experts.
-    pub fn shape(&self) -> crate::dense::Shape {
-        use crate::dense::shape::{self, LayerKind};
-        let ix = &self.indexer;
-        let indexer = shape::Indexer {
-            n_head: ix.n_head,
-            key_dim: ix.key_dim,
-            block: ix.block,
-            top_k: ix.top_k,
-        };
+    /// The shape of the model ([`crate::architectures`]), which is all a pipeline reads of it but
+    /// the tensors: its streams and their mixer's rank, an indexer on every attention layer, the
+    /// recurrent output gated by the sigmoid (llama.cpp's, which the reference takes; the GGUF
+    /// has no key for it), each layer's feed-forward part, and the n-gram table.
+    pub fn shape(&self) -> crate::pipeline::Shape {
+        use crate::pipeline::shape::{self, LayerKind};
+        let indexer = self.indexer;
         let (a, r) = (&self.attention, &self.recurrent);
-        crate::dense::Shape {
+        crate::pipeline::Shape {
             layers: self
                 .attention_layers
                 .iter()
@@ -827,19 +693,8 @@ impl Config {
             n_embd: self.n_embd,
             n_stream: self.n_stream,
             mixer_rank: self.mixer_rank,
-            ff: self
-                .feed_forward
-                .iter()
-                .map(|f| match f {
-                    FeedForward::Dense { ff } => *ff,
-                    FeedForward::Experts => 0,
-                })
-                .collect(),
-            lookup: self.ngram.as_ref().map(|ngram| shape::Lookup {
-                rows: ngram.table_rows,
-                row_dim: ngram.row_dim,
-                ty: ngram.table_type,
-            }),
+            ff: self.feed_forward.clone(),
+            lookup: self.ngram.clone(),
             n_vocab: self.n_vocab,
             n_ctx: self.n_ctx,
             rms_eps: self.rms_eps,

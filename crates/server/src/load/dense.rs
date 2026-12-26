@@ -23,10 +23,11 @@ use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::dense::{
-    Dense, EmbeddingReport, Estimate, Footprint, Options, Placement, Shape, Spread,
-    checkpoint_bytes, draft_window_limit, fit_shares,
+    Dense, EmbeddingReport, Estimate, Footprint, Options, Placement, Spread, checkpoint_bytes,
+    draft_window_limit, fit_shares,
 };
-use ares_model::qwen4exp::device::MixtureGpu;
+use ares_model::mixture::MixtureGpu;
+use ares_model::pipeline::Shape;
 use ares_model::vision::{self, Projector};
 use ares_runtime::{Backend, Runtime, worth};
 use ares_tokenizer::Tokenizer;
@@ -1018,7 +1019,7 @@ impl Planning<'_> {
                 worth::NearDevice {
                     // A far cell's price is not measured: nothing bids for the VRAM a near page
                     // takes, so it decides nothing (the mixture measures it,
-                    // `ares_model::qwen4exp::device::near_price`).
+                    // `ares_model::mixture::near_price`).
                     kv: worth::KvPages {
                         page_cells: CELLS_PER_PAGE,
                         read_cells,

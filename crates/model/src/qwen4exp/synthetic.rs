@@ -30,7 +30,7 @@ use std::path::Path;
 use ares_core::GgmlType;
 use ares_gguf::{Dims, GgufBuilder, Planned, Writer};
 
-use crate::qwen4exp::config::{NGRAM_TABLE, NGRAM_TABLE_SCALE};
+use crate::pipeline::shape::Lookup;
 
 /// The n-gram embedding of a made-up model.
 #[derive(Clone, Debug, PartialEq)]
@@ -982,14 +982,14 @@ impl Synthetic {
         let rows = (g.head_vocab.iter().sum::<u64>() + g.spare_rows) as usize;
         let dim = s.n_embd / heads;
         if ty != GgmlType::F8_E4M3 {
-            return file.matrix(NGRAM_TABLE, &[dim, rows], (dim as f32).sqrt(), ty);
+            return file.matrix(Lookup::TABLE, &[dim, rows], (dim as f32).sqrt(), ty);
         }
         // As the converter writes an FP8 table: values up to 448, and what they are divided by.
         const FACTOR: f32 = 0.005;
         let values = Values::Normal { scale: 1.0 / FACTOR, mean: 0.0 };
-        file.made(NGRAM_TABLE, &[dim, rows], ty, values);
-        let factor = encode(NGRAM_TABLE_SCALE, 1, GgmlType::F32, &[FACTOR]);
-        file.raw_tensor(NGRAM_TABLE_SCALE, &[1], GgmlType::F32, factor);
+        file.made(Lookup::TABLE, &[dim, rows], ty, values);
+        let factor = encode(Lookup::SCALE, 1, GgmlType::F32, &[FACTOR]);
+        file.raw_tensor(Lookup::SCALE, &[1], GgmlType::F32, factor);
     }
 
     /// The model as a split model of two files, the way unsloth's quants of Qwen4 35B-A3B are:
@@ -1011,7 +1011,7 @@ impl Synthetic {
         let mut whole = File::keeping(self);
         self.tensors(&mut whole, None, None);
         for (name, dims, ty, content) in whole.take_kept() {
-            if name != NGRAM_TABLE {
+            if name != Lookup::TABLE {
                 first.content(&name, &dims, ty, content);
             }
         }

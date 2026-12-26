@@ -27,8 +27,8 @@ use ares_core::GgmlType;
 use ares_cuda::{CacheFormat, Device, Wait, device_count};
 use ares_gguf::Gguf;
 use ares_gpu::{Cuda, GpuDevice};
+use ares_model::mixture::{Mixture, MixtureGpu, ModelOptions, Options, Spread};
 use ares_model::qwen4exp::Config;
-use ares_model::qwen4exp::device::{MixtureGpu, ModelOptions, Options, Qwen4Exp, Spread};
 use ares_model::qwen4exp::synthetic::{Shape, Synthetic};
 use ares_runtime::{FarPrice, GpuConfig, Model, Runtime, RuntimeConfig, Snapshot, SsdConfig};
 use common::gpu::enabled;
@@ -175,7 +175,7 @@ impl Setup {
 /// An engine on the made-up model.
 struct Rig<B: MixtureGpu = Cuda> {
     runtime: Runtime,
-    model: Arc<Qwen4Exp<B>>,
+    model: Arc<Mixture<B>>,
     next: AtomicU64,
 }
 
@@ -197,7 +197,7 @@ where
         opts.part.far_price = Some(FarPrice { cell: 1e-6, read_cells: CELLS, copy: 1e-4 });
     }
     let mut inner =
-        Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+        Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
     if setup.draft {
         inner = inner
             .with_mtp(Gguf::open(draft_path(setup.seed)).unwrap())
@@ -237,15 +237,15 @@ where
 
 /// Brings every expert into a slot, so that no step leaves one to the CPU
 /// (whose arithmetic is not the device's: a made-up model has near ties).
-fn warm<B: MixtureGpu>(model: &Qwen4Exp<B>) {
-    let n_experts = model.config().experts().count as u32;
+fn warm<B: MixtureGpu>(model: &Mixture<B>) {
+    let n_experts = model.shape().experts().count as u32;
     model
         .fill(&mut |_| (0..n_experts).collect())
         .expect("the parts are open")
         .expect("the tiers fill");
     let (vram_slots, _, _) = model.expert_slots().expect("the parts are open");
     assert!(
-        vram_slots >= model.config().n_layer * model.config().experts().count,
+        vram_slots >= model.shape().n_layer() * model.shape().experts().count,
         "every expert has a slot"
     );
     model.take_store_stats();

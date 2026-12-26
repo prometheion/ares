@@ -12,7 +12,7 @@ use ares_api::{
     Engine, Event, EventSink, ExpertStats, GenerateRequest, Prompt, RequestId, Sampling,
 };
 use ares_core::units::{Bytes, MIB};
-use ares_model::qwen4exp::device::{MixtureGpu, ProfileFound, ProfileReport, Qwen4Exp};
+use ares_model::mixture::{Mixture, MixtureGpu, ProfileFound, ProfileReport};
 use ares_runtime::{Model, Runtime};
 
 use crate::load::LoadError;
@@ -60,15 +60,15 @@ pub(super) fn profile_dir(options: &LoadOptions) -> Option<PathBuf> {
 }
 
 /// Fills the tiers of experts before the first request: from the usage profile
-/// when there is one for this model file ([`Qwen4Exp::serving`]); otherwise
+/// when there is one for this model file ([`Mixture::serving`]); otherwise
 /// the model reads [`WARM_UP`], and the profile is written at once from what
 /// that used. One line in the log says which. Once `stop` is set (the server
-/// stops; the model was given it, [`Qwen4Exp::with_stop`]) the fill ends at
+/// stops; the model was given it, [`Mixture::with_stop`]) the fill ends at
 /// its next turn and the warm-up is cancelled: the model is loaded with what
 /// its tiers hold, for the stop to unload it.
 pub(super) fn fill_tiers<B: MixtureGpu>(
     runtime: &Runtime,
-    model: &Qwen4Exp<B>,
+    model: &Mixture<B>,
     name: &str,
     stop: &AtomicBool,
 ) -> Result<(), LoadError> {
@@ -163,7 +163,7 @@ fn after() -> String {
 /// prices when it ends ([`super::log_prices`] gives the time).
 pub(super) fn measure_prices<B: MixtureGpu>(
     runtime: &Runtime,
-    model: &Qwen4Exp<B>,
+    model: &Mixture<B>,
 ) -> Result<(), LoadError> {
     tracing::info!(
         "measuring the price of a step: steps of one row to a piece of prompt, on the tiers as \
@@ -227,7 +227,7 @@ fn experts_line(now: &ExpertStats, then: &ExpertStats, seconds: f64) -> String {
 
 /// Logs what serving a miss costs on this machine, as the expert store
 /// measured it: a CPU job by the types of the experts, an upload by device.
-pub(super) fn log_expert_costs<B: MixtureGpu>(model: &Qwen4Exp<B>) {
+pub(super) fn log_expert_costs<B: MixtureGpu>(model: &Mixture<B>) {
     let Some(costs) = model.expert_costs() else { return };
     let us = |t: Option<f64>| t.map_or("-".to_owned(), |t| format!("{:.0}", t * 1e6));
     let cpu = costs
@@ -291,7 +291,7 @@ impl WarmUp {
 /// `stop` is set (the request is cancelled, and what its steps used stays).
 fn warm_up<B: MixtureGpu>(
     runtime: &Runtime,
-    model: &Qwen4Exp<B>,
+    model: &Mixture<B>,
     name: &str,
     stop: &AtomicBool,
 ) -> Result<WarmUp, LoadError> {

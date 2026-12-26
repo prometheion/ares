@@ -577,9 +577,11 @@ pub(crate) fn backend(options: &LoadOptions) -> Result<Backend, LoadError> {
     // Only a choice of the default asks the driver (which `default_backend` loaded already); a
     // named backend never loads it here.
     let named = options.backend.is_some() || options.device_backend.is_some();
+    // Without a Vulkan device the load is refused, and the refusal names the driver.
     let too_old = || {
         let version = ares_cuda::driver_version(Vendor::Nvidia);
         matches!(version, Err(ares_cuda::Error::DriverTooOld { .. }))
+            && ares_vulkan::devices().is_ok_and(|known| !known.is_empty())
     };
     if warns_of_the_driver(backend, named, ares_cuda::BUILT_CLASSES, too_old) {
         tracing::warn!("backend: {}, {why}", backend.name());
@@ -603,25 +605,13 @@ fn drive(backend: Backend) -> Result<(), LoadError> {
     )))
 }
 
-/// The devices HIP reports, of a build with kernels for AMD's cards; without them the reason,
-/// and HIP is not loaded.
+/// The devices HIP reports, for the list of the machine's: a build without kernels for AMD's cards
+/// has the reason instead, and does not load HIP. A load asks [`super::no_gpu::native_devices`].
 fn hip_devices() -> Result<Vec<DeviceInfo>, LoadError> {
     if ares_cuda::BUILT_GFX.is_empty() {
         return Err(refuse(NO_HIP_KERNELS));
     }
     Ok(ares_cuda::devices_of(Vendor::Amd)?)
-}
-
-/// The devices the driver of `backend` (CUDA or HIP) reports.
-pub(super) fn native_devices(backend: Backend) -> Result<Vec<DeviceInfo>, LoadError> {
-    let known = match backend {
-        Backend::Hip => hip_devices()?,
-        _ => ares_cuda::devices_of(Vendor::Nvidia)?,
-    };
-    if known.is_empty() {
-        return Err(refuse(format!("the driver reports no {} device", backend.name())));
-    }
-    Ok(known)
 }
 
 /// Whether the choice of `backend` is a warning: a CUDA driver too old for this build runs the
@@ -638,17 +628,18 @@ fn warns_of_the_driver(
 }
 
 /// Why the default choice is Vulkan in a build without CUDA kernels.
-const NO_KERNELS: &str = "this build has no CUDA kernels (built without the CUDA toolkit)";
+pub(super) const NO_KERNELS: &str =
+    "this build has no CUDA kernels (built without the CUDA toolkit)";
 
 /// Why a build runs no AMD card through HIP.
-const NO_HIP_KERNELS: &str = "this build has no kernels for AMD's cards (built without ROCm's \
-                              compiler); they run through Vulkan (--backend vulkan)";
+pub(super) const NO_HIP_KERNELS: &str = "this build has no kernels for AMD's cards (built without ROCm's compiler); they run through \
+     Vulkan (--backend vulkan)";
 
 /// Why a CUDA driver older than the build needs ([`ares_cuda::Error::DriverTooOld`]) sends the
 /// load to Vulkan, for a build with code for `classes`. The old driver is not asked for its
 /// devices, so this names the classes a newer driver runs through CUDA without promising that
 /// this machine's GPUs are among them; a build without kernels runs none.
-fn old_driver(error: &ares_cuda::Error, classes: &[(u32, u32)]) -> String {
+pub(super) fn old_driver(error: &ares_cuda::Error, classes: &[(u32, u32)]) -> String {
     let Some((last, first)) = classes.split_last() else {
         return NO_KERNELS.to_owned();
     };
@@ -754,8 +745,6 @@ pub(crate) fn default_backend(
     cuda: ares_cuda::Result<Vec<DeviceInfo>>,
     library_named: bool,
 ) -> Result<(Backend, String), String> {
-    /// The driver's code for "no CUDA-capable device is detected".
-    const NO_DEVICE: i32 = 100;
     match cuda {
         Ok(known) if known.is_empty() => {
             Ok((Backend::Vulkan, "the CUDA driver reports no device".to_owned()))
@@ -792,7 +781,7 @@ pub(crate) fn default_backend(
         Err(error @ ares_cuda::Error::DriverTooOld { .. }) => {
             Ok((Backend::Vulkan, old_driver(&error, ares_cuda::BUILT_CLASSES)))
         }
-        Err(error) if error.code() == Some(NO_DEVICE) => {
+        Err(error) if error.code() == Some(super::no_gpu::CUDA_NO_DEVICE) => {
             Ok((Backend::Vulkan, format!("the CUDA driver reports no device ({error})")))
         }
         Err(error) => Err(format!(
@@ -1052,7 +1041,7 @@ pub(crate) fn usable_native(
     options: &LoadOptions,
     backend: Backend,
 ) -> Result<Vec<DeviceInfo>, LoadError> {
-    let known = native_devices(backend)?;
+    let known = super::no_gpu::native_devices(backend)?;
     let ordinals = named(
         options.devices.as_deref(),
         &known.iter().map(|info| info.ordinal).collect::<Vec<_>>(),
@@ -1104,10 +1093,7 @@ fn hardware_said(backend: Backend, used: &[(u32, String, u64)]) -> String {
 pub(crate) fn usable_vulkan(
     options: &LoadOptions,
 ) -> Result<Vec<ares_vulkan::DeviceInfo>, LoadError> {
-    let known = ares_vulkan::devices().map_err(ares_gpu::Error::from)?;
-    if known.is_empty() {
-        return Err(refuse("the Vulkan loader reports no device"));
-    }
+    let known = super::no_gpu::vulkan_devices(options)?;
     usable_vulkan_of(options, &known)
 }
 
@@ -1150,10 +1136,7 @@ fn survivors<T>(tried: Vec<Result<T, String>>) -> Result<Vec<T>, LoadError> {
 /// integer dot product, 8- and 16-bit storage, subgroups of 32 or 64) is skipped with the reason
 /// while another remains, as a CUDA device of an untested class is ([`runnable`]).
 fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), LoadError> {
-    let known = ares_vulkan::devices().map_err(ares_gpu::Error::from)?;
-    if known.is_empty() {
-        return Err(refuse("the Vulkan loader reports no device"));
-    }
+    let known = super::no_gpu::vulkan_devices(options)?;
     tracing::info!("Vulkan: {} device(s); the devices run through the Vulkan backend", known.len());
     super::placement::watch_allocations();
     let ordinals = vulkan_ordinals(options, &known)?;
@@ -1193,7 +1176,12 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
                 open(ordinal).map_err(|error| format!("Vulkan device {ordinal}: {error}"))
             })
             .collect(),
-    )?;
+    )
+    .map_err(|refused| match options.devices {
+        // Others than those named may run.
+        Some(_) => refused,
+        None => super::no_gpu::no_vulkan(options, &refused.to_string().replace('\n', "; ")),
+    })?;
     let ordinals = opened.iter().map(|(device, _)| device.info().ordinal).collect();
     let reports = ares_vulkan::device_reports().unwrap_or_default();
     let mut held = Vec::new();
@@ -1289,7 +1277,7 @@ fn hold_native_devices(
     options: &LoadOptions,
     backend: Backend,
 ) -> Result<(Vec<u32>, Vec<Held>), LoadError> {
-    let known = native_devices(backend)?;
+    let known = super::no_gpu::native_devices(backend)?;
     drive(backend)?;
     let vendor = ares_cuda::vendor();
     if let Ok((major, minor)) = ares_cuda::driver_version(vendor) {
@@ -1753,7 +1741,7 @@ pub(super) mod tests {
         assert_eq!(taken(free_then, free_now, None, None), model);
     }
 
-    fn cuda_card(ordinal: u32, compute_capability: (u32, u32)) -> DeviceInfo {
+    pub(in crate::load) fn cuda_card(ordinal: u32, compute_capability: (u32, u32)) -> DeviceInfo {
         DeviceInfo {
             ordinal,
             name: format!("Card {ordinal}"),

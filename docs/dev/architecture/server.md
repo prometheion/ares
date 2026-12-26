@@ -50,7 +50,7 @@ The model decides what a device takes, not the server:
 
 - a dense model: `ares_model::dense::Estimate` (`plan.rs`, the placement `Dense::new` makes,
   each device's `Footprint`);
-- the mixtures: `ares_model::qwen4exp::device::runtime::plan` (placement, pages, slot floors,
+- the mixtures: `ares_model::mixture::runtime::plan` (placement, pages, slot floors,
   lent rows).
 
 ## The plan of a load
@@ -301,10 +301,11 @@ restart without a GPU.
 two logs, and one event goes to either or both:
 
 - **The short form**, for people, on standard error: the lines written with `say!` (target
-  `ares_server::people`), and every warning and error. Local time, the level only where it is not INFO, no
-  module path, no fields; a sentence of several lines is set off by a rule, and control characters,
-  which a client may have sent, are written out (`say::Short`). A line of
-  the full log never gets there by itself, so a new INFO line costs nobody's terminal anything: what a
+  `ares_server::people`), and every warning and error but a request's failure, which its refusal tells,
+  and the failure that ends a server of one model, which its last line tells (the field `ends`). Local
+  time, the level only where it is not INFO, no module path, no fields; a sentence of several lines is set
+  off by a rule, and control characters, which a client may have sent, are written out (`say::Short`). A
+  line of the full log never gets there by itself, so a new INFO line costs nobody's terminal anything: what a
   person should see gets a `say!` of its own.
 - **The full log**, every event at `RUST_LOG`'s level (`info`), as text or JSON. Of the lines for
   people it has those with a field `event`, which it does not say otherwise (`say::in_full`).
@@ -744,7 +745,7 @@ running requests; a forced unload is not built.
   ([above](#the-restart-in-place)).
 - On the first signal the server stops, then unloads every model before exiting. A running load
   finishes only its weights: the loader is told (`Loader::stop`, `Models::stop_loads`) and the
-  fill of the expert tiers that follows ends at its next turn (`Qwen4Exp::with_stop`). Nothing more
+  fill of the expert tiers that follows ends at its next turn (`Mixture::with_stop`). Nothing more
   is loaded, and a request waiting for an unloaded model is told the server stops
   (`Models::drain`). Loaded models serve running requests until the shutdown.
 

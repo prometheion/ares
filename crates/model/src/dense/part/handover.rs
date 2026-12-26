@@ -17,8 +17,8 @@ use ares_gpu::{DeviceBuffer as _, DevicePtr, Gpu, Stream as _};
 use ares_runtime::ModelError;
 
 use super::{Exchange, GRAPH_ROWS, Options, Part, StepEnv, invalid};
-use crate::dense::Shape;
 use crate::dense::placement::Placement;
+use crate::pipeline::Shape;
 use crate::pipeline::dflash::TapAt;
 
 /// The most rows of a parcel of a layer split with `opts`: a group of a long step.

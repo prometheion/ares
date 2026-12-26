@@ -12,7 +12,7 @@ lent VRAM, passes) in [`flash-next-prompts.md`](flash-next-prompts.md), the orde
 
 | Piece | Where | What it does |
 | --- | --- | --- |
-| The model | `ares_model::mixture::Qwen4Exp` (`mixture/runtime.rs`), generic over the backend (`MixtureGpu`: CUDA, Vulkan) | What the runtime drives; its parts are `Qwen4ExpDevice` (`mixture/runtime/device.rs`). |
+| The model | `ares_model::mixture::Mixture` (`mixture/runtime.rs`), generic over the backend (`MixtureGpu`: CUDA, Vulkan) | What the runtime drives; its parts are `MixtureDevice` (`mixture/runtime/device.rs`). |
 | Opening | `mixture/open.rs`, `mixture/runtime/parts.rs` | One opening path in stages: a part with its token rows, each device's room for expert slots, the store's plan with transit, the feed with the pruning mask and the experts' owners, the peers and the owner mask. Each device thread runs the stages for its part; the threads meet twice (the plan needs every device's room, the store every device's slots). The roles' trial runs take the first and last stages on parts without a store. |
 | A step | `Flow` (`mixture/flow.rs`) | The store behind a lock, the n-gram rows, the lead of at most six layers over the route records, the rounds of a wide step's misses, the waits. A thread that only serves the store leaves the lock to a thread whose work needs it (`mixture/yielding.rs`, #122). |
 | Tests and tools | `Session` (`mixture/session.rs`) | Steps the model by hand through the same stages and flow, from one host thread for every part. It stays separate from the executor: its probe stops both devices at every layer and reads both parts (the runtime's threads would need a barrier inside the production step), and tests read logits, which the runtime samples on the device. Only it locks the RAM tier whole, divides experts by a recorded routing (`SessionOptions::routing`) and gives sequences their own pages. |
@@ -68,7 +68,7 @@ tokens first, the model's logits in that order.
   copies where the model keeps them) and over windows in VRAM (`window_price`), and takes the
   widest window that costs a link no more (`WindowPrice::widest`); the copies stay while what they
   spare the chain's links in reads from RAM beats what their VRAM spares as expert slots
-  (`Planning::mtp_window` in `server/src/load/qwen4exp.rs`), else the window is the dense limit's
+  (`Planning::mtp_window` in `server/src/load/mixture.rs`), else the window is the dense limit's
   cells, read where they lie. The log's plan line says what was measured and chosen. Off unless
   `--mtp-window on` asks for it: on the 35B on one RTX 4070 the window drafted no faster than the
   indexer's picks from 128K to 508K tokens (a link 1.42 against 1.49 ms, and fewer drafts right
@@ -348,7 +348,7 @@ decided at load:
    and the price of 1024 far copies as slots followed it from 864 to 1300 us, #363). A 2 MiB read
    at 3 GB/s is about 0.7 ms against an upload's 85 us, so on a machine short of RAM (#194) a slot
    spares several times more and fewer pages stay near.
-4. *By value per byte* (`crates/runtime/src/worth.rs`, `server/src/load/qwen4exp/value.rs`). The
+4. *By value per byte* (`crates/runtime/src/worth.rs`, `server/src/load/mixture/value.rs`). The
    load reads the usage profile before it plans (`value::usage_heat`) and prices each device's
    slots layer by layer: a slot holding the `n`th hottest expert the device owns of a layer spares
    its expected picks a decode step (the layer's heat share times the experts a row picks) times
