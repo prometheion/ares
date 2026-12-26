@@ -419,6 +419,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         fill.ready = waiting;
 
         // Reads, as far as the pace and the room allow.
+        let mut settled = false;
         while fill.reading.len() < pace.reads {
             let Some(item) = fill.todo.front().copied() else { break };
             let (layer, expert) = (item.layer, item.expert);
@@ -455,8 +456,11 @@ impl<D: SlotDevice> ExpertStore<D> {
                 }
                 // Records hold the slots of experts that steps read where they lie (`far.rs`),
                 // also of those that are in VRAM by now. The next step would let go of them as
-                // it begins, and may do so now: no kernel runs.
-                self.far_settle()?;
+                // it begins, and may do so now: no kernel runs. Once a call, for every layer:
+                // nothing arrives before the next one.
+                if !std::mem::replace(&mut settled, true) {
+                    self.far_settle()?;
+                }
                 if !self.fill_has_room(fill, layer) {
                     // Nothing of the fill will make room in this layer.
                     fill.todo.pop_front();
