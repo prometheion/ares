@@ -23,6 +23,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | --- | --- |
 | [`overview.md`](architecture/overview.md) | Principles, crates, the shared model layer, a step, threads, what is taken from where, open questions, scope |
 | [`pipelines.md`](architecture/pipelines.md) | The dense and the mixture pipeline: where their code lives, what is written twice, the steps to one target |
+| [`indexer.md`](architecture/indexer.md) | The indexer's kinds: weighted scores, single cells, what Mistral 5 Nano and DeepSeek-V4.1-Flash ask of it. A design, not built |
 | [`sequence-state.md`](architecture/sequence-state.md) | Pages, K/V formats, the reference for attention |
 | [`prompt-cache.md`](architecture/prompt-cache.md) | The prompt cache's levels in RAM and on SSD |
 | [`speculation.md`](architecture/speculation.md) | The draft policy, prices, the chain, the n-gram drafter, the MTP driver, drafter kinds, DFlash |

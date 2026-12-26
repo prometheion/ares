@@ -187,7 +187,7 @@ of the two mixtures that come next go (their own parts are in
 | Sliding windows beside an indexer | DeepSeek | `Shape::windows`, `Indexer`: there | The mixture's K/V group keeps no rings, and a ring refuses an indexer |
 | One stored vector for K and V, layers that read another layer's, a low-rank query, sinks, a grouped output | DeepSeek | The store of an attention layer, new in `LayerKind::Attention`: its source and ratio; a second form of `AttentionTensors` | Each attention layer owns its K, V and keys (`Layers::of` in `part/frame.rs`) |
 | Several n-gram layers with a token map, without a convolution | DeepSeek | `Lookup::layer` becomes a list, the map an `Option`; a second form of `LookupTensors` | One gather a step (`mixture/ngram.rs`), one layer's history in the frame |
-| Scores of single cells | Mistral | `Indexer` with a block of one and its score; in `IndexerTensors` new roles for the weight of each query head (`indexer.proj`) and for the biases of both norms | `blocks/indexer.rs` and its kernels, which take the heads alike and norms of a weight alone |
+| Scores of single cells | Mistral | `Indexer` with a block of one and its score; in `IndexerTensors` new roles for the weight of each query head (`indexer.proj`) and for the biases of both norms. The design: [indexer.md](indexer.md) | `blocks/indexer.rs` and its kernels, which take the heads alike and norms of a weight alone |
 | Delta product | Mistral | New fields of `Recurrent`, roles for q, k and v apart | `RecurrentW`, `blocks/recurrent.rs` |
 | DSpark | DeepSeek | A drafter of its own kind, its layers in the description's terms | The store's layers have one number of experts, the block's too; the picks a token takes are the model's (`mtp::block_shape`) |
 
