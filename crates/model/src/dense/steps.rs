@@ -9,7 +9,8 @@
 //! planned, and the plan takes the memory where it pays and is there.
 //!
 //! **Several devices** work on different groups of a step's rows at once ([`group_rows`]), and
-//! there a wide step pays for every file. Under a layer split a device waits for the first group
+//! there a wide step pays for every file on CUDA (on Vulkan not at every depth: the server takes none
+//! there). Under a layer split a device waits for the first group
 //! of a step and is idle after its last, so four groups of 256 rows keep two devices busier than
 //! two do. Under a tensor split one group's partial results travel while the next one computes,
 //! which takes two groups; two of 512 rows cost less a row than two of 256, because small

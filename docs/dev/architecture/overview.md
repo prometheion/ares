@@ -296,8 +296,8 @@ drafts that pay) or a **piece** of a prompt.
   - **A prompt read alone** takes these rows only while the step's price is at most
     `RuntimeConfig::lone_ms` (1 s), else as many tiles as fit and 512 at least (`lone_rows`): a
     request that comes meanwhile waits for the step. Rows the operator names have no such bound.
-  - **A split:** for every file, where all devices have room; not on HIP, where no split was measured
-    with them. By layers a step goes in groups of 256 rows, and four of them keep the devices
+  - **A split:** for every file on CUDA, where all devices have room. Not on Vulkan, where the 27B
+    read 8K tokens 35 % slower with them, nor on HIP, where nobody measured. By layers a step goes in groups of 256 rows, and four of them keep the devices
     busier than two; by tensor it goes in two groups that overlap, and two of 512 rows cost less a
     row than two of 256 (`group_rows`).
 - **The floor** (`--generation-floor`, 15 tokens/s by default) is the one setting. While

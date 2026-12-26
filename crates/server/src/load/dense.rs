@@ -246,8 +246,8 @@ impl Pipeline for DenseLoad<'_> {
         };
         // Wider steps for a prompt, from what the context leaves.
         let pages = plan::pool_pages(context, parallel);
-        let of_hip = |h: &Held| h.device.backend() == plan::Backend::Hip.name();
-        let split_pays = !held.iter().any(of_hip);
+        let on_cuda = |h: &Held| h.device.backend() == plan::Backend::Cuda.name();
+        let split_pays = held.iter().all(on_cuda);
         let wide = plan.wide_steps(options, &known, &placement, (pages, near.pages), split_pays);
         let wide = match wide {
             Some(wide) if plan.widens(&devices, &known, &wide)? => Some(wide),
@@ -1223,7 +1223,8 @@ impl Planning<'_> {
     /// An operator who names the rows (`--ubatch-size`, or `--batch-size`) has what they name.
     ///
     /// `split_pays`: whether a split over several devices of this backend was measured to read
-    /// prompts faster with them. HIP's was not.
+    /// prompts faster with them: CUDA's. On Vulkan the 27B read 8K tokens 35 % slower with them
+    /// (and Muse Glimmer 9 % faster), and no split was measured on HIP.
     fn wide_steps(
         &self,
         options: &LoadOptions,
