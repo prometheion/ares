@@ -100,14 +100,20 @@ fn the_drafter_has_a_line_of_its_own() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A model by name that is there, a drafter that is not, and a server that has it and gives it as
-/// `act` says. Returns what the fetch said, its result, the server and the options of the model.
+/// A model by name that is there, its drafters that are not, and a server that has them and gives
+/// them as `acts` says for the size of one: the MTP block, and where there are two acts a file in
+/// the place of the DFlash drafter, which is fetched after it. `beside` runs while the fetch does,
+/// with the directory, the model and the server. Returns what the fetch said, its
+/// result, the server and the options of the model.
 fn fetch_the_drafter(
     scratch_name: &str,
-    act: impl FnOnce(usize) -> Act,
+    acts: impl FnOnce(usize) -> Vec<Act>,
+    beside: impl FnOnce(Dir, &'static Named, Server) + Send,
 ) -> (String, Result<(), String>, Server, ModelOptions, PathBuf) {
     let server = Server::start();
-    let pace = Pace { first: 1 << 20, least: 1 << 20, most: 1 << 20, ..pace() };
+    // Each file in one request, and what came of it on the drive, and so in the line, soon.
+    let (whole, sync_bytes) = (1 << 20, 1 << 16);
+    let pace = Pace { first: whole, least: whole, most: whole, sync_bytes, ..pace() };
     let hub = Hub::at(&server.origin, pace);
     let mut model = Synthetic::small(31);
     (model.shape.n_embd, model.shape.expert_ff, model.shape.n_expert) = (64, 64, 48);
@@ -116,6 +122,7 @@ fn fetch_the_drafter(
     let block = model.draft_bytes_named(experts, true);
     let single =
         |path: &str, data: &[u8]| ares_hub::Single { source: SOURCE, file: file_of(path, data) };
+    let mut acts = acts(block.len());
     let files: &'static [File] = Box::leak(Box::new([file_of("model.gguf", &trunk)]));
     let named: &'static Named = Box::leak(Box::new(Named {
         name: "tiny",
@@ -127,21 +134,25 @@ fn fetch_the_drafter(
         mtp: Some(single("MTP/mtp.gguf", &block)),
         mtp_by_default: true,
         older_mtp: &[],
-        dflash: None,
+        dflash: (acts.len() == 2).then(|| single("dflash.gguf", &block)),
         tables: &[],
         family: &[],
         shape: "",
         types: "",
     }));
     server.add(&SOURCE, &files[0], &trunk);
-    server.add(&SOURCE, &named.mtp.as_ref().unwrap().file, &block);
+    for drafter in named.mtp.iter().chain(&named.dflash) {
+        server.add(&SOURCE, &drafter.file, &block);
+    }
     let root = scratch(scratch_name);
     let dir = Dir::new(&root);
     let stop = AtomicBool::new(false);
     ares_hub::fetch(&hub, &dir, &SOURCE, files, &stop, &mut |_| {}).unwrap();
 
-    // The model is whole; what the drafter's file gets from the server is `act`.
-    server.always(act(block.len()));
+    // The model is whole; what the drafters' files get from the server is `acts`.
+    server.requests(); // those of the model's file
+    server.always(acts.pop().unwrap());
+    server.then(acts);
     let mut options = LoadOptions::new("tiny");
     (options.named, options.models_dir) = (Some(named), Some(root.clone()));
     options.quant = Some("Q".to_owned());
@@ -151,15 +162,20 @@ fn fetch_the_drafter(
         DeviceSteps::new(loader, runtime.handle().clone()).every(Duration::from_millis(50));
     let model = ModelOptions { load: options, ..Default::default() };
     let mut said = String::new();
-    let ended = steps.fetch(&model, &mut |text| said.push_str(text));
+    let ended = std::thread::scope(|scope| {
+        let server = server.clone();
+        scope.spawn(move || beside(dir, named, server));
+        steps.fetch(&model, &mut |text| said.push_str(text))
+    });
     (said, ended, server, model, root)
 }
 
 /// The drafter comes at about a tenth of its size in 100 ms.
 #[test]
 fn a_fetch_of_the_drafter_shows_its_progress_and_says_it_is_written() {
-    let slow = |size| Act::Slow(size / 10, Duration::from_millis(100));
-    let (said, ended, server, model, root) = fetch_the_drafter("setup-progress-fetch", slow);
+    let slow = |size| vec![Act::Slow(size / 10, Duration::from_millis(100))];
+    let (said, ended, server, model, root) =
+        fetch_the_drafter("setup-progress-fetch", slow, |_, _, _| {});
     ended.unwrap();
     assert!(said.contains("the drafter mtp.gguf   "), "{said:?}");
     assert!(said.contains(" % "), "{said:?}");
@@ -177,11 +193,39 @@ fn a_fetch_of_the_drafter_shows_its_progress_and_says_it_is_written() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A model file placed by hand has its full size before it is checked, and until then nobody can say
+/// which drafters it needs. The first look finds none, and a later one must still find them. Here
+/// the mark of the check is away for the first looks.
+#[test]
+fn a_drafter_is_shown_where_the_model_file_was_still_being_checked_at_first() {
+    let slow = |size| vec![Act::Slow(size / 20, Duration::from_millis(100))];
+    let unchecked = |dir: Dir, named: &'static Named, server: Server| {
+        let begun = Instant::now();
+        while server.requests().is_empty() {
+            assert!(begun.elapsed() < Duration::from_secs(10), "the drafter was never asked for");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut mark = dir.path(&named.source, &named.quants[0].files[0]).into_os_string();
+        mark.push(".sha256");
+        let away = dir.root().join("mark");
+        std::fs::rename(&mark, &away).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        std::fs::rename(&away, &mark).unwrap();
+    };
+    let (said, ended, _server, model, root) =
+        fetch_the_drafter("setup-progress-unchecked", slow, unchecked);
+    ended.unwrap();
+    assert!(said.contains("the drafter mtp.gguf   "), "{said:?}");
+    assert_eq!(crate::load::drafters_downloading(&model.load).len(), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A drafter that cannot be had is no failure of the fetch, and the line must not say it was fetched.
 #[test]
 fn a_drafter_that_could_not_be_fetched_is_not_said_to_be_written() {
-    let gone = |_| Act::Status(404, Vec::new());
-    let (said, ended, _server, model, root) = fetch_the_drafter("setup-progress-gone", gone);
+    let gone = |_| vec![Act::Status(404, Vec::new())];
+    let (said, ended, _server, model, root) =
+        fetch_the_drafter("setup-progress-gone", gone, |_, _, _| {});
     ended.unwrap();
     assert!(
         said.contains(
@@ -191,5 +235,21 @@ fn a_drafter_that_could_not_be_fetched_is_not_said_to_be_written() {
     );
     assert!(!said.contains("written in four and two bits"), "{said:?}");
     assert_eq!(crate::load::drafters_downloading(&model.load).len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Where the first drafter cannot be had, the line goes over to the second once that one comes.
+#[test]
+fn the_second_drafter_is_shown_where_the_first_could_not_be_fetched() {
+    let second =
+        |size| vec![Act::Status(404, Vec::new()), Act::Slow(size / 10, Duration::from_millis(100))];
+    let (said, ended, _server, _model, root) =
+        fetch_the_drafter("setup-progress-second", second, |_, _, _| {});
+    ended.unwrap();
+    let (_, after) = said.split_once("the drafter dflash.gguf   ").unwrap_or_else(|| {
+        panic!("no line of the second drafter: {said:?}");
+    });
+    assert!(!after.contains("the drafter mtp.gguf   "), "{said:?}");
+    assert!(said.contains("the drafter mtp.gguf: not fetched, see the log"), "{said:?}");
     let _ = std::fs::remove_dir_all(&root);
 }

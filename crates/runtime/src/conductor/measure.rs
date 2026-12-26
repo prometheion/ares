@@ -25,12 +25,18 @@ impl Conductor {
     /// measure what a step costs ([`Conductor::measure`]).
     pub(crate) fn warm_up(&mut self) -> Result<(), ExecError> {
         let Some(pages) = self.probe_pages(1) else { return Ok(()) };
+        // These read token 0 at every position too, so the model learns from none of them: it
+        // hears once that the made-up text begins and once that it is over.
+        self.model.measuring(true);
         let first = (0..3).try_for_each(|_| self.probe(1, Probe::Prompt, &pages).map(|_| ()));
         pages.release(&mut self.pool);
-        first?;
-        if self.config.warm_up_prices {
-            self.measure()?;
-        } else {
+        let warmed = match first {
+            Ok(()) if self.config.warm_up_prices => self.measure_steps(),
+            first => first,
+        };
+        self.model.measuring(false);
+        warmed?;
+        if !self.config.warm_up_prices {
             self.stats.reset();
         }
         Ok(())

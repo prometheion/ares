@@ -301,10 +301,11 @@ restart without a GPU.
 two logs, and one event goes to either or both:
 
 - **The short form**, for people, on standard error: the lines written with `say!` (target
-  `ares_server::people`), and every warning and error. Local time, the level only where it is not INFO, no
-  module path, no fields; a sentence of several lines is set off by a rule, and control characters,
-  which a client may have sent, are written out (`say::Short`). A line of
-  the full log never gets there by itself, so a new INFO line costs nobody's terminal anything: what a
+  `ares_server::people`), and every warning and error but a request's failure, which its refusal tells,
+  and the failure that ends a server of one model, which its last line tells (the field `ends`). Local
+  time, the level only where it is not INFO, no module path, no fields; a sentence of several lines is set
+  off by a rule, and control characters, which a client may have sent, are written out (`say::Short`). A
+  line of the full log never gets there by itself, so a new INFO line costs nobody's terminal anything: what a
   person should see gets a `say!` of its own.
 - **The full log**, every event at `RUST_LOG`'s level (`info`), as text or JSON. Of the lines for
   people it has those with a field `event`, which it does not say otherwise (`say::in_full`).

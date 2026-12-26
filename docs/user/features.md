@@ -1,27 +1,27 @@
 # Features
 
-What Ares does on `main`, one line each; the link in a line leads to the detail. Everything here
+What Ares does, one line each; the link in a line leads to the detail. Everything here
 runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 5060 Ti
-([hardware.md](hardware.md)). What is missing is in the
+([hardware.md](hardware.md)). What Vulkan has of it is in the table's Vulkan row. What is missing is in the
 [GitHub issues](https://github.com/prometheion/ares/issues).
 
 ## Models
 
-| | Qwen3.8 27B (`qwen35`, dense) | Flash-Next and Qwen4 35B-A3B (`qwen4exp`, mixtures of experts) |
+| | Qwen3.8 27B (`qwen35`) and Muse Glimmer 1.5 30B (`muse-glimmer`), dense | Flash-Next and Qwen4 35B-A3B (`qwen4exp`, mixtures of experts) |
 | --- | --- | --- |
 | Placements | one card, tensor split, layer split | one card, split by layers, both cards on every layer; the second card's role (experts only, or also a share of the dense parts) measured at the first load and kept per model, cards, driver and binary ([hardware.md](hardware.md#the-roles-of-the-cards)) |
 | Weight types | all 28 GGUF types; the per-matrix scales of NVFP4 and FP8 files must be 1 ([models.md](models.md#weight-types)) | all 28, in every tensor; the same for those scales |
 | K and V | `f16`, `q8` to `q4`, K and V apart (`--kv`) | the same; the MTP block's in `q4` |
 | The indexer's pooled keys | none (full attention) | `f16` |
 | Larger than VRAM | no | experts in VRAM slots, a RAM tier and on the SSD |
-| Context | `--context`, or the model's own (262 144) as far as VRAM holds it | `--context`, or the model's own as far as the indexer's keys fit in VRAM and K and V in RAM ([options.md](options.md#sequence-state)) |
+| Context | `--context`, or the model's own (262 144 for the 27B) as far as VRAM holds it | `--context`, or the model's own as far as the indexer's keys fit in VRAM and K and V in RAM ([options.md](options.md#sequence-state)) |
 | Past the trained context | YaRN, from the file's `rope.scaling` keys, or when `--max-request-context` lets one request hold more than the model's own context: the factor rounded up to 2, 4 and so on ([models.md](models.md#past-the-trained-context)) | the same; the indexer's keys and the MTP block too |
-| MTP drafts | the block in the model file or in a file of its own | the same, also Strata's packing ([models.md](models.md#drafters)) |
+| MTP drafts | the block in the model file or in a file of its own; Muse Glimmer has none | the same, also Strata's packing ([models.md](models.md#drafters)) |
 | DFlash2 drafts | chains or best-first draft trees, in every placement | chains or best-first draft trees, one card or both cards on every layer |
 | Prompt cache | RAM and SSD levels | RAM and SSD levels; its RAM is what the expert tier leaves |
 | Images | with `--mmproj`; Muse Glimmer through its own projector; video is refused by name | with `--mmproj`; a dense Qwen4 too |
 | N-gram table from another file | `--ngram-table` reads the 35B's table in BF16, Q8_0, Q5_1 or IQ4_NL from a file or, by type, one that is fetched in place of the quant's own; a quant without its second file runs ([models.md](models.md#the-35bs-n-gram-table-from-another-file)) | the same (Qwen4 35B-A3B) |
-| Vulkan (`--backend vulkan`) | one card or split by layers; the MTP block and DFlash2, images with `--mmproj`; no tensor split | one card or split by layers, K and V in RAM, the MTP block and DFlash2, images with `--mmproj`; no tensor split ([hardware.md](hardware.md#vulkan)) |
+| Vulkan (AMD and every other GPU CUDA does not run; `--backend vulkan`) | one card or split by layers; the MTP block and DFlash2, images with `--mmproj`; no tensor split | one card, or split by layers over NVIDIA cards; K and V in RAM, the MTP block and DFlash2, images with `--mmproj`; no tensor split ([hardware.md](hardware.md#vulkan)) |
 | LoRA adapters | llama.cpp GGUF adapters (`--lora`, `--lora-scaled`), scales per request (`lora`) or by `/lora-adapters`; dense projections, stream mixers, shared experts, the output head and the token embedding ([options.md](options.md#lora-adapters)); routed experts, the router, convolution taps, the n-gram table and the MTP block are refused by name | the same |
 
 ## Speed
@@ -35,7 +35,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | An older MTP block is named | a 35B file whose block its makers replaced drafts with none by default and says so at load, with the remedies ([models.md](models.md#an-older-mtp-block-of-qwen4-35b-a3b)) |
 | DFlash2 drafters made for SGLang | `tools/dflash-gguf.py` writes one as a `dflash` file in BF16, Q8_0 or Q4_K_M; causal drafters run beside Inco AI's ([models.md](models.md#a-dflash2-drafter-made-for-sglang)) |
 | Draft trees | DFlash2, MTP and n-gram windows verify a best-first tree one row per node, or the greedy chain, whichever the step's rate chooses; DFlash2, MTP and n-gram run on CUDA and Vulkan; always on, with no option: on the 27B and the 35B they measure within noise or faster than chains on every prompt; on a mixture whose experts are in RAM and on the SSD (Flash-Next) they verify and answer as chains do, and their speed there is not measured; Muse Glimmer verifies chains only |
-| Exact drafts | on the 27B the text with drafts is token for token the text without |
+| Checked drafts | a draft stays only where the model itself picks that token, so the text changes only where two choices are nearly equal ([models.md](models.md#drafters)) |
 | A drafter on a card of its own | a mixture's DFlash drafter on a card the model does not use, where the first load measures it faster, or as `--draft-device` says; the model's card keeps the room for experts ([hardware.md](hardware.md#a-drafter-on-a-card-of-its-own)) |
 | Draft vocabularies | `--draft-vocab` limits the tokens the model drafters propose; ready English lists for the Qwen and Muse tokenizers, and a tool for your own ([draft-vocab.md](draft-vocab.md)) |
 | Prompts beside generation | prompts are read in pieces between rounds; each generating request keeps `--generation-floor` tokens/s (15) ([options.md](options.md#the-line-of-requests)) |
@@ -56,7 +56,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Checkpoints | after the system prompt and tools, at every message boundary, every 8192 tokens, and at the end of the last message where that costs no step (otherwise, and on a mixture reading a prompt layer by layer, at the page boundary before it): a repeated prompt computes only the tokens after it, also from the drive ([sequence-state.md](../dev/architecture/sequence-state.md#checkpoints)) |
 | Claude Code's billing stamp | pinned on `/v1/messages` as upstream llama.cpp does, so its turns hit the cache |
 | Prompt cache in RAM | inside `--ram`; a checkpoint place for each request that can run at once and two more always kept (three with `--cache`), so agents that take turns and conversations that fork resume near their end; beside a mixture's experts a conversation stays while its next turn is spared more time than the experts it displaces cost, and the rest gives way first ([prompt-cache.md](../dev/architecture/prompt-cache.md#ram-and-the-drive)) |
-| Prompt cache on SSD | `--cache <DIR>`, `--cache-size`, `--cache-write-budget`: a conversation resumes after an unload and a restart, an earlier turn from its own checkpoint ([options.md](options.md#prompt-cache-on-the-ssd)) |
+| Prompt cache on SSD | recommended for agents and long conversations: `--cache <DIR>`, `--cache-size`, `--cache-write-budget`: a conversation resumes after an unload and a restart, an earlier turn from its own checkpoint ([options.md](options.md#prompt-cache-on-the-ssd)) |
 | One RAM limit | `--ram` covers all page-locked memory; memory goes back when the machine needs it; a container's or systemd scope's limit is kept (cgroup v2 and v1) ([options.md](options.md#host-memory)) |
 | A VRAM cap | `--vram` caps what the engine holds on each device; a card that drives a display or that other programs use keeps a reserve ([hardware.md](hardware.md#vram)) |
 | Usage profile | a mixture fills its expert tiers at the start from a profile of use |
@@ -89,7 +89,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Access | API keys (`--api-key`, `--api-key-file`), CORS (`--cors-origins`), Host and Origin checks ([api.md](api.md#keys-and-access)) |
 | Configuration | every option also as `ARES_<NAME>` and in `--config <FILE>` ([options.md](options.md)) |
 | Models by name | `--model qwen3.8-27b`, `qwen3.8-flash-next`, `qwen4-35b-a3b` or `muse-glimmer`: the quant recommended for the machine or any of unsloth's, fetched once and checked ([options.md](options.md#a-model-by-name)) |
-| Setup | `ares setup`: two questions, the download, the drafter chosen by one load, and a preset file ([quickstart.md](quickstart.md#set-it-up)) |
+| Setup | `ares setup`: the model and the quant asked for, the download, the drafter chosen by one load, and a preset file ([quickstart.md](quickstart.md#set-it-up)) |
 | Several models | `--models-preset <file.ini>`: loaded on request, aliases, idle unload, load and unload routes ([options.md](options.md#the-preset-file)) |
 | The line | the prompt with the least left to compute starts first, and a longer one after at most 32 later ones; `--queue <N>` bounds it (503 with `Retry-After`); `--timeout` for slow clients ([options.md](options.md#the-line-of-requests)) |
 | Watchdog | a step longer than `--watchdog` (600 s) ends its requests with 503, and the server restarts in place |
@@ -98,6 +98,6 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Checking a preset | `ares --check-preset <FILE>`: the file and each model's metadata checked without loading or touching a device; exit 0, or a line for every problem ([options.md](options.md)) |
 | The options as data | `ares --help-json`: every option with its flag, key, kind, choices, default and scope, and the build's model architectures ([options.md](options.md)) |
 | Version | `ares --version` names the release's tag and commit, or the commit of any other build, and the build day; so do the log's first line and `/props` |
-| Release binary | one binary for Linux x86_64 (glibc 2.28 or newer) with CUDA code for 7.5, 8.0, 8.6, 8.9 and 12.0; CUDA where the NVIDIA driver implements 13.0 or newer, Vulkan otherwise, with a warning for a driver that is too old ([quickstart.md](quickstart.md#the-release-binary)) |
+| Release binary | one binary for Linux x86_64 (glibc 2.28 or newer; mixtures of experts need Linux 6.0 or newer) with CUDA code for 7.5, 8.0, 8.6, 8.9 and 12.0; CUDA where the NVIDIA driver implements 13.0 or newer, Vulkan otherwise, with a warning for a driver that is too old ([quickstart.md](quickstart.md#the-release-binary)) |
 | Turing on CUDA | the default build and the release binary run RTX 20 and GTX 16 cards on CUDA; not yet checked against the reference on such a card, not tuned ([hardware.md](hardware.md#gpus)) |
 | Self-check | `ares --self-check quick\|full`: the machine, the engine against its CPU reference, fixed benchmarks; a report sent nowhere ([self-check.md](self-check.md)) |

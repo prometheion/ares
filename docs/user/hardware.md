@@ -61,14 +61,16 @@ Without `--backend` ([options.md](options.md)) the server picks:
 | A CUDA driver that is there but fails (cuInit, a library that does not match the kernel module, a library `ARES_LIBCUDA` names that does not load) | the load is refused with its error; `--backend vulkan` takes Vulkan on purpose |
 | A build without the CUDA toolkit (no `nvcc`) | Vulkan only; every CUDA device is refused |
 
-The log says which backend and why.
+The log says which backend and why. Where neither runs a GPU, the load is refused with one message:
+what CUDA lacks, what Vulkan lacks, and what to install (`ares setup` says the same before it asks
+anything, where no device is found). With `--backend` it names that backend alone.
 
 ### Vulkan
 
 | Model | On Vulkan |
 | --- | --- |
 | The 27B, the smaller `qwen35` models and Muse Glimmer | one device, or a range of layers on each of several (below); images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
-| Flash-Next and Qwen4 35B-A3B | one device, or a range of layers on each of several; experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
+| Flash-Next and Qwen4 35B-A3B | one device, or a range of layers on each of several NVIDIA devices (on AMD's drivers one card, [below](#vram)); experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
 
 **Intel and integrated GPUs are not supported yet.** Ares does not refuse them, and a model may
 load and run there, but the engine is not tuned for them and hardly tested on them: expect slow
@@ -396,5 +398,5 @@ not be there. The table takes no VRAM and no RAM beyond its row cache of 16 MiB 
 
 ## CPU
 
-The CPU computes the experts of Flash-Next that are missing on the card, from their bytes in RAM.
+The CPU computes experts of a mixture that are missing on the card, from their bytes in RAM.
 It uses AVX2 and AVX-VNNI kernels, picked at run time, and portable code on older CPUs.

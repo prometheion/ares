@@ -65,7 +65,7 @@ pub use dflash::{
     Ring, Selector, dflash_attend_scratch_bytes, dflash_top_scratch_bytes,
 };
 pub use driver::{DRIVER_NEEDED, LIBRARY_ENV, devices_lost, driver_version};
-pub use error::{Error, Result};
+pub use error::{Error, Result, driver_series_needed};
 pub use escape::Escape;
 pub use experts::{
     EXPERT_MAX_EXPERTS, EXPERT_MAX_K, ExpertChoice, ExpertKernels, ExpertRowKernels, ExpertSample,

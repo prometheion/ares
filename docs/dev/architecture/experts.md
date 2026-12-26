@@ -18,9 +18,10 @@ tiers start empty and the first texts wait for the drive.
 | Where | `<fingerprint>.experts`, 96 KiB for Flash-Next, in the `--cache` directory when named, else the user's cache directory (`$XDG_CACHE_HOME/ares`, `~/.cache/ares`). No option of its own. The fingerprint covers the model's files (size, header, samples, as the prompt cache's store has it) and the shape of its experts. The file repeats what it was made for and ends in a checksum: a profile of another file, a damaged one or another format is ignored, and the log says which (`Ignored`). Written through a temporary file in the same directory, made durable and renamed: a reader finds the old or the new profile, whole. |
 | When written | Right after the warm-up of a start that had none; once a minute while steps run (thread `ares-expert-usage`, which compares the store's step count with the last write's); when the model is dropped (unload, clean stop). |
 
-- **The price measurement** (`Model::measuring`, while the runtime measures the price of a step)
-  learns nothing: its steps neither feed nor age the heat (`ExpertStore::learn`), since they
-  route token 0 a thousand times. The server measures after the fill below (#70).
+- **The warm-up and the price measurement** (`Model::measuring`, from the runtime's first step to
+  its last before a request) learn nothing: their steps neither feed nor age the heat
+  (`ExpertStore::learn`), since they route token 0 a thousand times. The server measures after
+  the fill below (#70).
 - **The start** (`Qwen4Exp::serving`, after the runtime's first steps and before it measures a
   step's price): the heat becomes the profile's, and the tiers are filled from it
   (`ExpertStore::plan_fill`, `advance_fill`):

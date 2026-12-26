@@ -500,8 +500,9 @@ pub const OPTIONS: &[Opt] = &[
         "--backend",
         "<NAME>",
         "cuda: the devices run through CUDA (the GPU classes it was tested on)\n\
-         vulkan: the devices run through the Vulkan backend (every GPU with a Vulkan driver; \
-         one device, the 27B and smaller qwen35 models so far)\n\
+         vulkan: the devices run through the Vulkan backend (every GPU with a Vulkan driver, \
+         but Intel and integrated GPUs are not supported yet; one device or --split layer; a \
+         mixture of experts runs on one AMD card)\n\
          [default: cuda where the CUDA driver reports a device of a class this build runs, \
          else vulkan]",
     )
@@ -550,8 +551,8 @@ pub const OPTIONS: &[Opt] = &[
     Opt::model(
         "--kv",
         "<FORMAT>",
-        "Storage format of K and V: f16, q8, q7, q6, q5 or q4, or two names (K,V); both \
-         models take every format. The formats from q7 on store a tile of 128 cells relative \
+        "Storage format of K and V: f16, q8, q7, q6, q5 or q4, or two names (K,V); every \
+         model takes every format. The formats from q7 on store a tile of 128 cells relative \
          to its mean and keep the first tile and the newest cells exact [default: q8]",
     ),
     Opt::server(
@@ -593,7 +594,8 @@ pub const OPTIONS: &[Opt] = &[
         "A directory in which the engine keeps the state of what it has computed (K and V, \
          and checkpoints of recurrent state), so that a prompt that starts with it resumes \
          from there after the state has left RAM, after the model was unloaded and after a \
-         restart. Texts of 2048 tokens and more are written when they leave RAM, and what \
+         restart: recommended for agents and long conversations, on a drive with room. \
+         Texts of 2048 tokens and more are written when they leave RAM, and what \
          RAM and the devices hold when the model is unloaded or the server stops; a store \
          fits one model file with its formats and split, and the directory may be shared by \
          all models. A mixture of experts keeps the usage profile of its experts there, \
@@ -666,8 +668,8 @@ pub const OPTIONS: &[Opt] = &[
          step, not once per --ubatch-size rows. With K and V in f16 or q8 and no DFlash drafter \
          such a step is read layer by layer, and a request that arrives waits for a piece of \
          it; otherwise it waits for the step in flight [default: for a mixture of experts 32768 \
-         layer by layer, else 8192, as far as the slots can lend the room; for the 27B \
-         --ubatch-size]",
+         layer by layer, else 8192, as far as the slots can lend the room; for a dense \
+         model --ubatch-size]",
     )
     .short("-b"),
     Opt::model(
@@ -679,16 +681,16 @@ pub const OPTIONS: &[Opt] = &[
          prompt read alone runs in (no wider than --batch-size), whose scratch is VRAM the \
          expert slots lend for the prompt and give back after it, and the model keeps the \
          devices' rows [default: what a thirty-second of the smaller device's \
-         memory holds for a mixture of experts, 512 for the 27B]",
+         memory holds for a mixture of experts, 512 for a dense model]",
     )
     .short("-ub"),
     Opt::model(
         "--window",
         "<ROWS>",
         "Most rows of one sequence's window, its newest token and the drafts verified with \
-         it, at least 2; Qwen3.8-Flash-Next takes at most 8. The room for them is VRAM \
-         (about 5 MiB a row for the 27B, for every sequence) [default: 8 for the 27B, the \
-         rows one launch of the few-row weight kernels takes; 4 for Qwen3.8-Flash-Next, \
+         it, at least 2; a mixture of experts takes at most 8. The room for them is VRAM \
+         (about 5 MiB a row for the 27B, for every sequence) [default: 8 for a dense model, \
+         the rows one launch of the few-row weight kernels takes; 4 for a mixture of experts, \
          where a rejected draft costs what a token costs]",
     ),
     Opt::model(
@@ -797,8 +799,8 @@ pub const OPTIONS: &[Opt] = &[
         "--watchdog",
         "<SECONDS>",
         "The longest one step may take, the warm-up's too, before the engine is taken for \
-         stuck: its requests end with the reason and the model is taken down; 0 watches \
-         nothing [default: 600]",
+         stuck: every request gets 503 with the reason and the server restarts in place; 0 \
+         watches nothing [default: 600]",
     ),
     Opt::model(
         "--step-profile",

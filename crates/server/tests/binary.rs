@@ -315,6 +315,20 @@ fn a_model_that_cannot_be_opened_stops_the_start_with_the_reason() {
     let output = ares(&["--port", "0", "--model", garbage.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(1));
     assert!(self::stderr(&output).contains("not a GGUF file"));
+
+    // The log for people says it once, as its last line; the full one also says that the model
+    // failed.
+    let file = dir.join("ares.log");
+    let _ = std::fs::remove_file(&file);
+    let mut command = common::process::ares();
+    command.env_remove("RUST_LOG").args(["--port", "0", "--model", garbage.to_str().unwrap()]);
+    let output = command.args(["--log-file", file.to_str().unwrap()]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let short = self::stderr(&output);
+    assert_eq!(short.matches("not a GGUF file").count(), 1, "{short}");
+    assert!(short.lines().last().unwrap()[8..].starts_with("  ERROR: cannot open"), "{short}");
+    let full = std::fs::read_to_string(&file).unwrap();
+    assert!(full.contains("failed: cannot open") && full.contains("event=\"exit\""), "{full}");
 }
 
 #[test]

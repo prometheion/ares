@@ -20,8 +20,9 @@ ares-linux-x86_64/ares --version
 | Item | Needed for |
 | --- | --- |
 | Linux on x86_64 with glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04 and newer) | running |
-| For CUDA: the NVIDIA driver of the 580 series or newer (CUDA 13), and an RTX 30, 40 or 50 card; RTX 20 and GTX 16 (Turing) run too, untested on a real card | NVIDIA cards |
-| Otherwise a Vulkan 1.2 driver, such as Mesa's RADV for AMD | every other GPU |
+| Linux 6.0 or newer with io_uring on (`uname -r`; `sysctl kernel.io_uring_disabled` says 0, or that there is no such key), such as Ubuntu 24.04 or Debian 12 | mixtures of experts: Flash-Next, Qwen4 35B-A3B |
+| For CUDA: the NVIDIA driver of the 580 series or newer (CUDA 13), and an RTX 30, 40 or 50 card; RTX 20 and GTX 16 (Turing) run too, but are [not checked on such a card](hardware.md#gpus) | NVIDIA cards |
+| Otherwise a Vulkan 1.2 driver and the Vulkan loader (Ubuntu: `sudo apt install libvulkan1 mesa-vulkan-drivers`) | AMD cards; Intel and integrated GPUs are [not supported yet](hardware.md#vulkan) |
 
 The binary picks the backend when it loads a model: CUDA where the NVIDIA driver is there and new
 enough, Vulkan otherwise, and the log says which and why. An NVIDIA driver older than CUDA 13
@@ -36,10 +37,10 @@ The rest of this page writes `ares` for the binary: `ares-linux-x86_64/ares` her
 
 | Item | Needed for |
 | --- | --- |
-| Linux, with the GPU's driver: NVIDIA's for CUDA, else a Vulkan 1.2 driver such as Mesa's RADV | running |
-| For CUDA, an Ampere (RTX 30), Ada (RTX 40) or Blackwell (RTX 50) card; any other GPU runs through Vulkan ([hardware.md](hardware.md)) | running |
+| Linux, with the GPU's driver: NVIDIA's for CUDA, else a Vulkan 1.2 driver such as Mesa's RADV; for mixtures of experts, Linux 6.0 or newer with io_uring on ([above](#the-release-binary)) | running |
+| For CUDA, an RTX 30, 40 or 50 card (Turing, RTX 20 and GTX 16, is [not checked](hardware.md#gpus)); any other GPU runs through Vulkan ([hardware.md](hardware.md)) | running |
 | Rust through `rustup`; `rust-toolchain.toml` picks the compiler | building |
-| CUDA toolkit 13.0 or newer, for `nvcc` | building for NVIDIA cards of the tested classes only |
+| CUDA toolkit 13.0 or newer, for `nvcc` | building for NVIDIA cards only |
 | `glslc` 2024 or newer, from the Vulkan SDK or LunarG's `shaderc` | building the Vulkan shaders |
 
 <details>
@@ -88,12 +89,13 @@ ares setup
 ares --models-preset ares.ini
 ```
 
-`ares setup` asks two questions and writes a preset file that serves the answer:
+`ares setup` asks for the model and the quant, whether to go on, and where to write the preset; Enter
+takes the default each time. What it does:
 
 1. It says what the machine has and asks for the model ([models.md](models.md#models-by-name)).
 2. It asks for the quant. Each choice shows its download and what it would be here: the devices
    and the context, or the share of the experts in VRAM and RAM. The recommended quant is the
-   default, so Enter at every question gives a served model.
+   default.
 3. It fetches the files from Hugging Face, checked by sha256, into `~/.local/share/ares/models`
    or `--models-dir`. A line shows the quant and the part being fetched
    (`UD-IQ3_XXS, file 3 of 4`), and the drafter has a line of its own.
@@ -106,8 +108,29 @@ ares --models-preset ares.ini
 | --- | --- |
 | Options it takes | only `--models-dir`, `--devices`, `--ram`, `--vram`, `--log-format` and `--log-file` |
 | The engine's log | `ares-setup.log` |
-| A terminal | needed (`ssh -t`, `docker run -it`); a script writes the preset itself ([options.md](options.md#the-preset-file)) |
+| A terminal | needed (`ssh -t`, `docker run -it`; in Docker add `--gpus all` for NVIDIA cards, and `--security-opt seccomp=unconfined` for mixtures of experts, since Docker's default blocks io_uring); a script writes the preset itself ([options.md](options.md#the-preset-file)) |
 | Ctrl-C during the download | keeps what came; the next `ares setup` offers to go on with it |
+
+## Agents and long conversations: `--cache`
+
+Add `--cache <DIR>` when agents or long conversations use the server:
+
+```sh
+ares --models-preset ares.ini --cache ~/.cache/ares-prompts
+```
+
+Or put it into the preset, as a full path: `cache = /home/me/.cache/ares-prompts` under `[*]`.
+
+| | With `--cache` | Without |
+| --- | --- | --- |
+| After a clean stop and a new start, or when another model took the model's place | a conversation goes on where it was | it is read again from its start |
+| When RAM runs short | what gives way to other work is kept on the drive | what gives way is lost and read again |
+| Space on the drive | at most `--cache-size`, 32 GiB if you name none | none |
+| Wear of the drive | it writes what leaves RAM; `--cache-write-budget` limits a day's writes | none |
+| Stopping or unloading a model | takes longer, since what RAM holds is written | |
+
+While a conversation stays in VRAM or RAM, its next turn starts from there either way.
+[options.md](options.md#prompt-cache-on-the-ssd) has the details.
 
 ## Run a model
 
@@ -150,8 +173,9 @@ ares --model ~/models/Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00004.gguf \
 ## A first request
 
 A model's id is its file name without `.gguf`: `Qwen3.8-27B-UD-Q4_K_S` above, and
-`Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00004` for the split file. Every request names its model;
-`GET /v1/models` lists the ids.
+`Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00004` for the split file. With the preset of `ares setup`
+the id is the section's name, such as `qwen3.8-27b`. Every request names its model; `GET /v1/models`
+lists the ids.
 
 ```sh
 curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -176,8 +200,9 @@ export API_TIMEOUT_MS=1800000  # a first prompt of 16k tokens can take minutes o
 claude --model Qwen3.8-27B-UD-Q4_K_S
 ```
 
-A preset file gives a model a short id and aliases. With `--api-key`, set `ANTHROPIC_API_KEY` to
-one of the keys.
+Claude Code's conversations are long: start the server with
+[`--cache`](#agents-and-long-conversations---cache). A preset file gives a model a short id and
+aliases. With `--api-key`, set `ANTHROPIC_API_KEY` to one of the keys.
 
 ## Logs and metrics
 
