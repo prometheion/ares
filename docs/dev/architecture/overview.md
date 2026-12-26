@@ -285,14 +285,21 @@ drafts that pay) or a **piece** of a prompt.
   model its widest step. Under a split a step of one group (256 rows) runs without the overlap of a
   second and costs about half as much again a row.
 - **The widest step of a dense model** (`dense/steps.rs`) has 512 rows, or 1024 where they pay and the
-  VRAM is there. They come last in the plan: a named context, the sequences and the drafter keep
-  what they have. `--ubatch-size` names the rows instead.
-  - **One device:** where the load measures that the products are at least 5 % faster a row
-    (`wide_steps`: files whose weights have [gang kernels](kernels.md#gang-kernels)). There a context
-    nobody named, which is all that fits, gives way by a smaller part of itself than prompts gain.
-  - **A split:** for every file, where all devices have room. By layers a step goes in groups of 256
-    rows, and four of them keep the devices busier than two; by tensor it goes in two groups that
-    overlap, and two of 512 rows cost less a row than two of 256 (`group_rows`).
+  context leaves the VRAM. `--ubatch-size` names the rows instead.
+  - **They come last in the plan** (`Planning::wide_steps`): the context, named or not, the sequences
+    and the drafter keep what they have. So a timing never changes how much context a server holds. A
+    context nobody names is all that fits, so on a card it fills the step stays at 512 rows; the log
+    then says how much context would leave the room. An attention with an indexer gives the free VRAM
+    to its near pages, so it has wide steps only where its whole context lies in VRAM.
+  - **One device:** where the load measures that the weight products are at least 5 % faster a row
+    (`wide_steps`: files whose weights have [gang kernels](kernels.md#gang-kernels)).
+  - **A prompt read alone** takes these rows only while the step's price is at most
+    `RuntimeConfig::lone_ms` (1 s), else as many tiles as fit and 512 at least (`lone_rows`): a
+    request that comes meanwhile waits for the step. Rows the operator names have no such bound.
+  - **A split:** for every file, where all devices have room; not on HIP, where no split was measured
+    with them. By layers a step goes in groups of 256 rows, and four of them keep the devices
+    busier than two; by tensor it goes in two groups that overlap, and two of 512 rows cost less a
+    row than two of 256 (`group_rows`).
 - **The floor** (`--generation-floor`, 15 tokens/s by default) is the one setting. While
   prompts wait, every generating sequence keeps that rate and prompts get the rest of the time.
   Generation gets at most half the time, and half whatever the floor while a request waits in

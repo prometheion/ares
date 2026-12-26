@@ -24,7 +24,7 @@ use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::dense::{
     Dense, EmbeddingReport, Estimate, Footprint, Options, Placement, Shape, Spread, WIDE_ROWS,
-    checkpoint_bytes, draft_window_limit, fit_shares, wide_steps,
+    checkpoint_bytes, draft_window_limit, fit_shares, may_gain, wide_steps,
 };
 use ares_model::qwen4exp::device::MixtureGpu;
 use ares_model::vision::{self, Projector};
@@ -246,14 +246,16 @@ impl Pipeline for DenseLoad<'_> {
         };
         // Wider steps for a prompt, from what the context leaves.
         let pages = plan::pool_pages(context, parallel);
-        let wider =
-            plan.widen(options, &config, site, &devices, &known, &placement, (pages, &near))?;
-        let max_rows = if wider.is_some() { WIDE_ROWS } else { part_options.max_rows };
-        let (context, why_context, footprint) = match wider {
-            Some(Wider { footprint, context: Some((context, why)) }) => (context, why, footprint),
-            Some(Wider { footprint, context: None }) => (context, why_context, footprint),
-            None => (context, why_context, footprint),
+        let of_hip = |h: &Held| h.device.backend() == plan::Backend::Hip.name();
+        let split_pays = !held.iter().any(of_hip);
+        let wide = plan.wide_steps(options, &known, &placement, (pages, near.pages), split_pays);
+        let wide = match wide {
+            Some(wide) if plan.widens(&devices, &known, &wide)? => Some(wide),
+            _ => None,
         };
+        let narrow_rows = part_options.max_rows;
+        let max_rows = if wide.is_some() { WIDE_ROWS } else { narrow_rows };
+        let footprint = wide.map_or(footprint, |wide| wide.footprint);
         let (trained, file) = (config.n_ctx as u32, config.attention.rope.yarn);
         let scalable = config.rotates_whole_context();
         let served = super::served_context(options, trained, file, scalable);
@@ -1198,154 +1200,114 @@ impl Planning<'_> {
     }
 }
 
-/// A plan with steps of [`WIDE_ROWS`] rows ([`Planning::widen`]).
-struct Wider {
-    /// What the device takes with them.
+/// Steps of [`WIDE_ROWS`] rows as the plan's last word ([`Planning::wide_steps`]).
+struct Wide {
+    /// Whether every device has the room for them beside the context.
+    fits: bool,
+    /// What the devices take with them.
     footprint: Vec<Footprint>,
-    /// The context that fits beside them and why, where nobody named one and the VRAM decides it.
-    context: Option<(u32, String)>,
-}
-
-/// Where the VRAM of wider steps comes from ([`Planning::widen`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum WiderRoom {
-    /// Beside the context as planned.
-    Free,
-    /// From a context that nobody named, which is all that fits: this part of its pages.
-    Context(f64),
-    /// Nowhere.
-    None,
-}
-
-impl WiderRoom {
-    /// The room of a device with `usable` bytes for a plan that takes `taken` with wider steps
-    /// and the `pages` of the context as planned, or holds `fit` pages beside them. Only a
-    /// context that `may_give` gives way, down to `least` pages.
-    fn of(
-        (usable, taken): (u64, u64),
-        (pages, fit, least): (u32, u32, u32),
-        may_give: bool,
-    ) -> Self {
-        if taken <= usable {
-            Self::Free
-        } else if may_give && fit >= least {
-            Self::Context(1.0 - f64::from(fit.min(pages)) / f64::from(pages.max(1)))
-        } else {
-            Self::None
-        }
-    }
-
-    /// Whether wider steps that make prompts `gain` faster are worth their room.
-    fn worth(self, gain: f64) -> bool {
-        match self {
-            Self::Free => true,
-            Self::Context(part) => part < gain,
-            Self::None => false,
-        }
-    }
+    /// What each takes more than with the steps planned before.
+    more: Vec<Bytes>,
 }
 
 impl Planning<'_> {
-    /// The plan with steps of [`WIDE_ROWS`] rows for prompts, where they pay and `opened` have room
-    /// for them. They come last: beside the `pages` of the context as planned, the sequences and
-    /// the drafter. An operator who names the rows (`--ubatch-size`, or fewer with
-    /// `--batch-size`) has what they name.
+    /// What the devices take with steps of [`WIDE_ROWS`] rows for prompts, and whether that fits
+    /// beside `pages` pages of context (the K and V of the first `near` in VRAM, `None`: of
+    /// all), the sequences and the drafter. These steps come last: no context gives way for them,
+    /// named or not, so what a measurement finds never changes how much a server holds.
+    /// An operator who names the rows (`--ubatch-size`, or `--batch-size`) has what they name.
     ///
-    /// Several devices read prompts faster with them whatever the file (`dense/steps.rs` of
-    /// `ares-model`: more or larger groups overlap), and take them where all have the room. One
-    /// device is measured ([`wide_steps`]); there a context that nobody named, which is all that
-    /// fits, gives way for them by a smaller part than prompts gain, and never below the least a
-    /// device is chosen for.
-    #[allow(clippy::too_many_arguments)]
-    fn widen<D: GpuDevice>(
+    /// `split_pays`: whether a split over several devices of this backend was measured to read
+    /// prompts faster with them. HIP's was not.
+    fn wide_steps(
         &self,
         options: &LoadOptions,
-        config: &Shape,
-        site: &Site,
-        opened: &[D],
         devices: &[DeviceFacts],
         placement: &Placement,
-        (pages, near): (u32, &Near),
-    ) -> Result<Option<Wider>, LoadError> {
+        (pages, near): (u32, Option<u32>),
+        split_pays: bool,
+    ) -> Option<Wide> {
         let rows = self.part.max_rows;
-        if options.ubatch.is_some() || options.batch.is_some_and(|b| b < WIDE_ROWS) {
-            return Ok(None);
+        let named = options.ubatch.is_some() || options.batch.is_some();
+        if named || rows >= WIDE_ROWS || (devices.len() > 1 && !split_pays) {
+            return None;
         }
         let part = Options { max_rows: WIDE_ROWS, ..self.part.clone() };
         let sms = multiprocessors_of(devices);
         let footprint = self.estimate.footprint(placement, &part, self.parallel, &sms);
-        let narrow = self.estimate.footprint(placement, self.part, self.parallel, &sms);
-        let more = |device: usize| {
-            let fixed = |f: &[Footprint]| f[device].fixed(self.parallel);
-            Bytes(fixed(&footprint).saturating_sub(fixed(&narrow)))
+        let narrow = self.footprint_of(placement, devices);
+        let fixed = |f: &Footprint| f.fixed(self.parallel);
+        let more: Vec<Bytes> = footprint
+            .iter()
+            .zip(&narrow)
+            .map(|(wide, narrow)| Bytes(fixed(wide).saturating_sub(fixed(narrow))))
+            .collect();
+        let has_room = |(d, f): (&DeviceFacts, &Footprint)| {
+            self.vram_of(f, pages, near) <= d.room.saturating_sub(VRAM_HEADROOM)
         };
-        if opened.len() > 1 {
-            let room = |(h, f): (&DeviceFacts, &Footprint)| {
-                self.vram_of(f, pages, near.pages) <= h.room.saturating_sub(VRAM_HEADROOM)
-            };
-            if !devices.iter().zip(&footprint).all(room) {
+        let fits = devices.iter().zip(&footprint).all(has_room);
+        Some(Wide { fits, footprint, more })
+    }
+
+    /// Whether prompts are read in the steps `wide` on `opened`: where these have the room.
+    /// Several devices read them faster so whatever the file (`dense/steps.rs` of `ares-model`:
+    /// more or larger groups overlap). One device is measured ([`wide_steps`]). Without the room
+    /// the log says what a smaller context would give, where the file may gain at all.
+    fn widens<D: GpuDevice>(
+        &self,
+        opened: &[D],
+        devices: &[DeviceFacts],
+        wide: &Wide,
+    ) -> Result<bool, LoadError> {
+        let rows = self.part.max_rows;
+        let more = on_devices(&wide.more, devices);
+        if !wide.fits {
+            if opened.len() > 1 || may_gain::<D::Gpu>(&self.estimate, &opened[0]) {
                 tracing::info!(
-                    "prompts: steps of {rows} rows; {WIDE_ROWS} would read them faster and have no \
-                     room beside the context on every device"
+                    "prompts: steps of {rows} rows; steps of {WIDE_ROWS} may read them faster and \
+                     take {more} more of VRAM, which the context does not leave: a smaller \
+                     --context does{}",
+                    self.context_beside(devices, wide)
+                        .map_or(String::new(), |tokens| format!(" (by estimate {tokens})"))
                 );
-                return Ok(None);
             }
-            let each = devices.iter().enumerate();
+            return Ok(false);
+        }
+        if opened.len() > 1 {
             tracing::info!(
                 "prompts: steps of {WIDE_ROWS} rows, in groups the devices work on side by side; \
-                 {} more of VRAM than steps of {rows}",
-                join(each.map(|(i, h)| format!("{} on device {}", more(i), h.ordinal)), " and ")
+                 {more} more of VRAM than steps of {rows}"
             );
-            return Ok(Some(Wider { footprint, context: None }));
-        }
-        let usable = devices[0].room.saturating_sub(VRAM_HEADROOM);
-        let taken = self.vram_of(&footprint[0], pages, near.pages);
-        let fit = self.pages_that_fit(devices, &footprint);
-        let least = plan::pool_pages(self.smallest, self.parallel);
-        let may_give = options.context.is_none() && near.pages.is_none();
-        let room = WiderRoom::of((usable, taken), (pages, fit, least), may_give);
-        if room == WiderRoom::None {
-            tracing::debug!(
-                "prompts: steps of {rows} rows; no room for {WIDE_ROWS} beside the context"
-            );
-            return Ok(None);
+            return Ok(true);
         }
         let begun = Instant::now();
         let measured =
             wide_steps::<D::Gpu>(&self.estimate, &opened[0], rows).map_err(model_error)?;
-        let Some(steps) = measured else { return Ok(None) };
-        let found = format!(
-            "the weight products of {rows} rows take {:.1} ms in steps of {rows} rows and {:.1} ms \
-             in steps of {WIDE_ROWS} (measured in {:.0} ms)",
+        let Some(steps) = measured else { return Ok(false) };
+        tracing::info!(
+            "prompts: steps of {} rows; the weight products of {rows} rows take {:.1} ms in steps \
+             of {rows} rows and {:.1} ms in steps of {WIDE_ROWS}, which take {more} more of VRAM \
+             (measured in {:.0} ms)",
+            if steps.pay() { WIDE_ROWS } else { rows },
             steps.products_ms[0],
             steps.products_ms[1],
             begun.elapsed().as_secs_f64() * 1e3
         );
-        if !steps.pay() {
-            tracing::info!("prompts: steps of {rows} rows, wider ones do not pay: {found}");
-            return Ok(None);
-        }
-        let more = more(0);
-        let worth = room.worth(steps.gain());
-        let part = match room {
-            WiderRoom::Context(part) => {
-                format!(", {:.0} % of the context that fits", part * 100.0)
-            }
-            WiderRoom::Free | WiderRoom::None => String::new(),
-        };
-        tracing::info!(
-            "prompts: steps of {} rows; {WIDE_ROWS} take {more} more of VRAM{part}: {found}",
-            if worth { WIDE_ROWS } else { rows },
-        );
-        let context = match room {
-            _ if !worth => return Ok(None),
-            WiderRoom::Context(_) => {
-                Some(self.context(options, config, site, devices, &footprint, fit)?)
-            }
-            WiderRoom::Free | WiderRoom::None => None,
-        };
-        Ok(Some(Wider { footprint, context }))
+        Ok(steps.pay())
     }
+
+    /// The most tokens of context that leave the room for `wide`, where all K and V lie in VRAM.
+    fn context_beside(&self, devices: &[DeviceFacts], wide: &Wide) -> Option<u32> {
+        let tokens =
+            plan::pool_tokens(self.pages_that_fit(devices, &wide.footprint), self.parallel);
+        (!self.kv_in_ram && tokens >= 1024).then_some(tokens / 1024 * 1024)
+    }
+}
+
+/// `bytes` of each of `devices`, for the log.
+fn on_devices(bytes: &[Bytes], devices: &[DeviceFacts]) -> String {
+    let each = bytes.iter().zip(devices);
+    join(each.map(|(bytes, d)| format!("{bytes} on device {}", d.ordinal)), " and ")
 }
 
 /// The attention blocks device `index` of `placement` holds heads of.
@@ -1832,23 +1794,6 @@ mod tests {
         }
     }
 
-    /// Wider steps come last: beside the context as planned where there is room, else from a
-    /// context nobody named, by a smaller part than prompts gain and not below the least a
-    /// device is chosen for; never from a named one.
-    #[test]
-    fn wider_steps_take_what_the_context_leaves_or_gives() {
-        let (named, free) = (false, true);
-        let pages = (1000, 900, 64);
-        assert_eq!(WiderRoom::of((100, 100), pages, named), WiderRoom::Free);
-        assert_eq!(WiderRoom::of((100, 101), pages, named), WiderRoom::None);
-        let WiderRoom::Context(part) = WiderRoom::of((100, 101), pages, free) else { panic!() };
-        assert!((part - 0.1).abs() < 1e-9, "{part}");
-        assert_eq!(WiderRoom::of((100, 101), (70, 60, 64), free), WiderRoom::None);
-        assert!(WiderRoom::Context(part).worth(0.17));
-        assert!(!WiderRoom::Context(part).worth(0.08));
-        assert!(WiderRoom::Free.worth(0.05) && !WiderRoom::None.worth(1.0));
-    }
-
     /// The formats of K and V are fields of a dense model's line too (#310), each its own.
     #[test]
     fn the_line_of_the_formats_has_them_as_fields() {
@@ -2016,6 +1961,76 @@ mod tests {
         let refused = outlook(&two, &tensor, plan::Backend::Vulkan).unwrap_err().to_string();
         assert!(refused.contains("tensor split is not built on Vulkan"), "{refused}");
         assert!(refused.contains("--split layer"), "{refused}");
+    }
+
+    /// Steps of 1024 rows take what the context leaves and nothing of it: a context that fills a
+    /// device, named or not, keeps every page and the steps their rows; so do rows the operator
+    /// names, and a split of a backend whose splits were not measured.
+    #[test]
+    fn wide_steps_take_only_what_the_context_leaves() {
+        use ares_model::qwen35::synthetic::{Shape as Made, Synthetic};
+        let path = std::env::temp_dir()
+            .join(format!("ares-server-dense-wide-{}.gguf", std::process::id()));
+        std::fs::write(&path, Synthetic::new(Made::served()).bytes()).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let config = planned(&gguf).unwrap();
+        let options = LoadOptions::new("dense.gguf");
+        let asked = Asked::read(&gguf, &config, &options, false).unwrap();
+        let part = asked.part_options(&options).unwrap();
+        let plan = Planning {
+            tensor_split: true,
+            estimate: Estimate::for_options(&gguf, &part).unwrap(),
+            part: &part,
+            parallel: asked.parallel,
+            smallest: 1024,
+            kv_in_ram: false,
+            tower_ram: 0,
+            tower: None,
+            heap: None,
+        };
+        let one = plan.estimate.place(&Spread::Single, &part).unwrap();
+        let on = |room: u64| [DeviceFacts { room, ..device(None) }];
+        let room =
+            |options: &LoadOptions, devices: &[DeviceFacts], placement: &Placement, pages| {
+                plan.wide_steps(options, devices, placement, (pages, None), true)
+                    .filter(|wide| wide.fits)
+            };
+        let pages = plan::pool_pages(1024, asked.parallel);
+        let big = on(64 << 30);
+        let narrow = plan.footprint_of(&one, &big)[0];
+        let wide = room(&options, &big, &one, pages).expect("room on 64 GiB");
+        let (taken, more) = (plan.vram_of(&wide.footprint[0], pages, None), wide.more[0].0);
+        assert_eq!(taken, plan.vram_of(&narrow, pages, None) + more);
+        assert!(more > 0);
+
+        // Exactly the room, and a byte less.
+        assert!(room(&options, &on(taken + VRAM_HEADROOM), &one, pages).is_some());
+        assert!(room(&options, &on(taken + VRAM_HEADROOM - 1), &one, pages).is_none());
+        // All the pages that fit with steps of 512 rows: nobody named them and they stay.
+        let full = on(taken + VRAM_HEADROOM + 40 * narrow.per_page);
+        let fit = plan.pages_that_fit(&full, &plan.footprint_of(&one, &full));
+        assert!(fit > pages);
+        assert!(room(&options, &full, &one, fit).is_none());
+        // The context the log names leaves the room.
+        let wide = plan.wide_steps(&options, &full, &one, (fit, None), true).unwrap();
+        let less = plan.context_beside(&full, &wide).expect("a context of 1024 tokens or more");
+        let less = plan::pool_pages(less, asked.parallel);
+        assert!(less < fit && room(&options, &full, &one, less).is_some());
+
+        for named in [
+            LoadOptions { ubatch: Some(512), ..options.clone() },
+            LoadOptions { batch: Some(256), ..options.clone() },
+        ] {
+            assert!(room(&named, &big, &one, pages).is_none());
+        }
+
+        let spread = Spread::Layer(vec![0.5, 0.5]);
+        let split = plan.estimate.place(&spread, &part).unwrap();
+        let two = [big[0].clone(), DeviceFacts { ordinal: 1, ..big[0].clone() }];
+        assert_eq!(room(&options, &two, &split, pages).unwrap().more.len(), 2);
+        assert!(plan.wide_steps(&options, &two, &split, (pages, None), false).is_none());
+        let tight = [big[0].clone(), DeviceFacts { ordinal: 1, ..on(VRAM_HEADROOM)[0].clone() }];
+        assert!(room(&options, &tight, &split, pages).is_none(), "every device needs the room");
     }
 
     /// Q9: a dense Qwen4 (an attention with an indexer) keeps the K and V of all pages but the

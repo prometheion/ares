@@ -103,6 +103,25 @@ fn matrices(estimate: &Estimate<'_>) -> Vec<MatrixShape> {
     all
 }
 
+/// The matrices of `all` whose weight types have kernels on `device` that gain by a wide step,
+/// where they are enough of the weights to be worth a measurement; else `None`.
+fn served<'m, B: Gpu>(all: &'m [MatrixShape], device: &B::Device) -> Option<Vec<&'m MatrixShape>> {
+    let of = |shapes: &mut dyn Iterator<Item = &MatrixShape>| shapes.map(weights).sum::<f64>();
+    let served: Vec<_> = all.iter().filter(|s| B::Kernels::has_gang(device, s.0)).collect();
+    let (part, total) = (of(&mut served.iter().copied()), of(&mut all.iter()));
+    (total > 0.0 && part >= LEAST_PART * total).then_some(served)
+}
+
+fn weights(shape: &MatrixShape) -> f64 {
+    f64::from(shape.1) * f64::from(shape.2)
+}
+
+/// Whether steps of [`WIDE_ROWS`] rows may give the products of the model of `estimate` anything
+/// on `device`, by its weight types alone: what [`wide_steps`] would measure.
+pub fn may_gain<B: Gpu>(estimate: &Estimate<'_>, device: &B::Device) -> bool {
+    served::<B>(&matrices(estimate), device).is_some()
+}
+
 /// Measures on `device`, which holds nothing of the model yet, what steps of [`WIDE_ROWS`] rows
 /// give the products of the model of `estimate` over steps of `rows` rows; `None` where too few
 /// of its weights have kernels that gain by it, which costs nothing.
@@ -116,15 +135,11 @@ pub fn wide_steps<B: Gpu>(
     rows: u32,
 ) -> Result<Option<WideSteps>, ModelError> {
     let all = matrices(estimate);
-    let weights = |shape: &MatrixShape| f64::from(shape.1) * f64::from(shape.2);
-    let gang = |shape: &&MatrixShape| B::Kernels::has_gang(device, shape.0);
     let total: f64 = all.iter().map(weights).sum();
-    let served: f64 = all.iter().filter(gang).map(weights).sum();
-    if rows >= WIDE_ROWS || served < LEAST_PART * total || total == 0.0 {
-        return Ok(None);
-    }
+    let served = served::<B>(&all, device).filter(|_| rows < WIDE_ROWS);
+    let Some(served) = served else { return Ok(None) };
     let kernels = B::Kernels::load(device)?;
-    let mut types: Vec<_> = all.iter().filter(gang).map(|shape| shape.0).collect();
+    let mut types: Vec<_> = served.iter().map(|shape| shape.0).collect();
     types.sort_by_key(|ty| ty.name());
     types.dedup();
     for ty in types {

@@ -529,8 +529,10 @@ Entries of a sequence in a layer, for Muse Glimmer's window of 2048 cells and st
   first and last tiles share an entry but not a cell.
 - **With them** a step writes exact entries, so the converted ones hold only the converted tiles
   of the window.
-- **Steps of 1024 rows** (one device, where they pay) take 4 more entries a layer: 24 in `f16` and
-  `q8`. A checkpoint of the sequence holds its rings, so it grows as much.
+- **Steps of 1024 rows** (one device where they pay, and splits:
+  [the widest step](overview.md)) take 4 more entries a layer: 24 in `f16` and `q8`. A checkpoint
+  of the sequence holds its rings, so it grows as much, and its size is part of the drive's
+  [fingerprint](prompt-cache.md#the-fingerprint).
 - **No allocator.** Where a tile lies follows from the sequence's slot and position, unlike the
   exact slots of the pages. The group's table on the device names the entries of the tiles a
   step touches and is brought up to date at the start of every step.

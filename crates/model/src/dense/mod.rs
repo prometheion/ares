@@ -59,7 +59,7 @@ pub use plan::{Estimate, Footprint, Whole, attention_by_room, fit_shares, heads_
 pub use runtime::{Dense, OpenError, PartReport, Spread};
 pub use session::{Rows, Scored, Scoring, Session, StepTime, Wanted};
 pub use shape::{LayerKind, Shape};
-pub use steps::{WIDE_ROWS, WideSteps, wide_steps};
+pub use steps::{WIDE_ROWS, WideSteps, may_gain, wide_steps};
 pub use tensors::{
     AttentionTensors, Columns, DraftBlock, FfnTensors, GateTensors, InboundTensors, IndexerTensors,
     LayerStreams, LayerTensors, MixerTensors, MtpTensors, RecurrentTensors, StreamMixerTensors,
