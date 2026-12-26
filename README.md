@@ -38,16 +38,22 @@ Ares aims at the cost per user: more users and more models on the machine you ha
 
 ### Measured
 
-How much faster or slower Ares is than the other engine on the same machine, model and budget:
-prompt and decode for one request, and the turns four coding agents finish while they work at the
-same time. Filled in for the first release; every number is in [Results](docs/user/results.md).
+Ares beside the other engine on the same machine, model and budget: prompt and decode in tokens a second
+for one request, and the turns a minute that four coding agents finish while they work at the same time.
+How it was measured, and more numbers, are in [Results](docs/user/results.md).
 
-| Setup | Against | Prompt | Decode | Four agents | Memory |
+| Setup | Engine | Prompt | Decode | Four agents | RAM held |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B Q8, one RTX 4070 12 GB, about 22 GB of RAM | Strata | | | | |
-| Qwen3.8-Flash-Next IQ2_XS, one RTX 4070 12 GB, about 22 GB of RAM | Strata | | | | |
-| Qwen3.8-27B Q4_K_S, RTX 4070 + RTX 3060 | llama.cpp | | | | |
-| Qwen3.8-27B Q4_K_S, one RTX 4080 16 GB | llama.cpp | | | | |
+| Qwen4-35B-A3B Q8, one RTX 4070 12 GB | **Ares** | **1571** | **40.1** | **7.2** | 20.3 GiB |
+| | Strata | 419 | 5.6 | 1.1 | 20.6 GiB |
+| Qwen3.8-Flash-Next IQ2_XS, one RTX 4070 12 GB | **Ares** | **895** | **28.7** | **5.2** | 20.3 GiB |
+| | Strata | 216 | 17.2 | 1.1 | 19.7 GiB |
+| Qwen3.8-27B Q4_K_S, RTX 4070 + RTX 3060 | **Ares** | 1020 | **62.2** | **18.9** | 8.7 GiB |
+| | llama.cpp | **1166** | 38.4 | 14.4 | 15.1 GiB |
+
+In the first two setups a part of the experts does not fit in VRAM and RAM together and is read from the
+SSD, so its speed counts for both engines. With a smaller quant that fits, Strata is ahead of Ares:
+[how they compare](docs/user/compared.md).
 
 vLLM and SGLang are a different kind of engine: they are built for GPU servers and hold the model
 in VRAM by default, with offload to RAM as an option and no SSD tier for experts.
