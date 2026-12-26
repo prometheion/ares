@@ -105,4 +105,4 @@ the release's notes.
 - Tests no longer depend on the build folder, on each other or on where a reply ends (#503)
 - The tests that take the 27B ask it without what is meant for the made-up model, and pass again (#550)
 - The user documents recommend `--cache` for agents and long conversations, and say what it costs (#559)
-- The results of 0.1.0 against Strata and llama.cpp, for one request and four agents (#0)
+- The results of 0.1.0 against Strata and llama.cpp, for one request and four agents (#560)
