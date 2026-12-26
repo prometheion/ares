@@ -543,7 +543,7 @@ decodes each weight as ggml does and sums in f32 (`kernels/weight_value.cuh`, a 
   - *On the tensor cores* (`kernels/q4_read_tiles.cuh`), for mixers in Q8_0 with streams of 2048 to
     4096 values. The two launches above sum on the CUDA cores, where every row costs instructions
     and more than four rows read `down` twice; this read takes f16 products of 16 rows of weights
-    by eight columns, one a row of the step, so one row and eight cost nearly the same (17 and 25 us
+    by eight columns, one a row of the step, so one row and eight cost nearly the same (17 and 24 us
     on an RTX 5060 Ti, against 21 and 58).
     - One grid has three groups of blocks, each waiting for the count of the one before: the write
       and norm of a stream of a row; a tile of 16 rows of `down` (or `inject`) against a stream of
@@ -555,10 +555,10 @@ decodes each weight as ggml does and sums in f32 (`kernels/weight_value.cuh`, a 
       of the f64 formulas (6e-6 in f32), against 1/254 of a group's largest value that the int8
       activations made from it round to.
     - A row has the same bits alone and beside any others, so a step's rows must all be read one
-      way: the load takes it where its probe finds it no slower than the best of the others at 1, 2,
-      4 and 8 rows (`Q4Kernels::measure_read`, 3 % for the probe's own noise), and only where f16
-      holds every weight of the mixers. Other types keep the launches above: decoded into the same
-      kernel, BF16 and Q6_K gained at eight rows and lost at one.
+      way, and every load the same way. So this is a rule and no measurement: every Q8_0 mixer
+      whose weights f16 holds takes it. It was the fastest at 1, 2, 4 and 8 rows on Ampere, Ada
+      and Blackwell. Other types keep the launches above: decoded into the same kernel, BF16
+      and Q6_K gained at eight rows and lost at one.
     - Not on AMD, for the reason of the one launch.
   - The sums of the two launches run in an order that does not depend on the type, with the fused
     multiplies named (`fmaf`), so a matrix gives the bits of its decoded F32 copy (the inlined

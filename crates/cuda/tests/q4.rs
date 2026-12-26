@@ -1459,16 +1459,13 @@ fn the_read_takes_the_launches_its_probe_measured_faster() {
         let mixed = MixerReadShape { up: GgmlType::Q4_K, ..shape };
         let choice = gpu.q4.measure_read(&mixed, true).unwrap();
         assert!(choice.measured && choice.one_launch == [false; 4] && choice.us == [[0.0; 3]; 4]);
-        // With them: timed at every step's rows where the device can, and taken only where they
-        // are not slower than the others at any.
+        // With them: taken wherever the device can, by rule, so that every load reads alike.
         let can = gpu.q4.can_read_in_tiles(sizes, (q8, Some(q8), q8)).unwrap();
         let choice = gpu.q4.measure_read(&shape, true).unwrap();
-        eprintln!("  {}: {:?}", gpu.name(), choice);
-        for (k, [two, one, tiles]) in choice.us.into_iter().enumerate() {
-            assert_eq!(tiles > 0.0, can, "entry {k}");
-            let best = if choice.one_launch[k] { one } else { two };
-            assert!(!choice.tiles || tiles < 1.05 * best, "entry {k}: {tiles} against {best}");
-        }
+        assert_eq!((choice.tiles, choice.us == [[0.0; 3]; 4]), (can, can));
+        let us = gpu.q4.time_read(&shape, true).unwrap();
+        eprintln!("  {}: two launches / one / tensor cores {us:?}", gpu.name());
+        assert!(us.iter().all(|[two, _, tiles]| *two > 0.0 && (*tiles > 0.0) == can));
     }
 }
 

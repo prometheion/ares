@@ -180,9 +180,9 @@ pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n: u32,
         rank: u32,
     ) -> Result<()>;
-    /// Measures whether [`MixerKernels::read`] reads mixers of `shape` faster in one launch or
-    /// in two, or, where f16 holds their weights (`f16`), on the tensor cores, for steps of 1, 2,
-    /// 4 and 8 rows, and keeps the fastest
+    /// Decides how [`MixerKernels::read`] reads mixers of `shape`: on the tensor cores where
+    /// they can and f16 holds the weights (`f16`), else in one launch or in two, as measured for
+    /// steps of 1, 2, 4 and 8 rows
     /// (`ares_cuda::Q4Kernels::measure_read`; a loader calls it once per shape). By default
     /// there is one way and nothing to measure.
     fn measure_read(&self, shape: &MixerReadShape, f16: bool) -> Result<ReadChoice> {

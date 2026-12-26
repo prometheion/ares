@@ -103,7 +103,7 @@ static __device__ __forceinline__ void ares_q4_count_up(uint32_t* counter) {
     }
 }
 
-// The sums the blocks of a group share before they count or wait.
+// The arguments of a read that its blocks share.
 struct AresQ4TileRead {
     const float* r_src;
     float* r_dst;
@@ -475,41 +475,41 @@ static __device__ __forceinline__ void ares_q4_tile_up(const AresQ4TileRead& a, 
         __syncthreads();
         const uint32_t end = min(first + ring, a.hc);
         for (; q < 2 * end; q += n_warps) {
-        const uint32_t c = q >> 1, i0 = (q & 1) * ARES_Q4_TILE_ROWS;
-        const uint8_t* w0 = stages + (c - first) * stage_bytes +
-                            (reinterpret_cast<uintptr_t>(rows0 + c * stream_bytes) & 15) +
-                            (i0 + gq) * row_bytes;
-        const uint8_t* w1 = w0 + 8 * row_bytes;
-        const float* x = lo + gq * a.rank + 2 * tq;
-        const float divide = gq < a.rows ? factors[gq].x : 0.0f;
-        float s[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-        for (uint32_t j = 0; j < a.rank; j += 32) {
+            const uint32_t c = q >> 1, i0 = (q & 1) * ARES_Q4_TILE_ROWS;
+            const uint8_t* w0 = stages + (c - first) * stage_bytes +
+                                (reinterpret_cast<uintptr_t>(rows0 + c * stream_bytes) & 15) +
+                                (i0 + gq) * row_bytes;
+            const uint8_t* w1 = w0 + 8 * row_bytes;
+            const float* x = lo + gq * a.rank + 2 * tq;
+            const float divide = gq < a.rows ? factors[gq].x : 0.0f;
+            float s[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            for (uint32_t j = 0; j < a.rank; j += 32) {
 #pragma unroll
-            for (int f = 0; f < 2; f++) {
-                uint32_t m[4];
-                AresQ4Tile<W>::run16(w0, j + 16 * f, tq, up_ty, m[0], m[2]);
-                AresQ4Tile<W>::run16(w1, j + 16 * f, tq, up_ty, m[1], m[3]);
-                float2 b0 = make_float2(0.0f, 0.0f), b1 = b0;
-                if (gq < a.rows) {
-                    b0 = *reinterpret_cast<const float2*>(x + j + 16 * f);
-                    b1 = *reinterpret_cast<const float2*>(x + j + 16 * f + 8);
-                }
-                mma_f16_f32(s[f], m, pack_half2(b0.x * divide, b0.y * divide),
-                            pack_half2(b1.x * divide, b1.y * divide));
-            }
-        }
-#pragma unroll
-        for (int e = 0; e < 4; e++) {
-            const uint32_t t = 2 * tq + (e & 1);
-            if (t < a.rows) {
-                const float gate = ares_sigmoid((s[0][e] + s[1][e]) * factors[t].y);
-                if (q < n_warps) {
-                    gates[0][e] = gate;
-                } else {
-                    gates[1][e] = gate;
+                for (int f = 0; f < 2; f++) {
+                    uint32_t m[4];
+                    AresQ4Tile<W>::run16(w0, j + 16 * f, tq, up_ty, m[0], m[2]);
+                    AresQ4Tile<W>::run16(w1, j + 16 * f, tq, up_ty, m[1], m[3]);
+                    float2 b0 = make_float2(0.0f, 0.0f), b1 = b0;
+                    if (gq < a.rows) {
+                        b0 = *reinterpret_cast<const float2*>(x + j + 16 * f);
+                        b1 = *reinterpret_cast<const float2*>(x + j + 16 * f + 8);
+                    }
+                    mma_f16_f32(s[f], m, pack_half2(b0.x * divide, b0.y * divide),
+                                pack_half2(b1.x * divide, b1.y * divide));
                 }
             }
-        }
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const uint32_t t = 2 * tq + (e & 1);
+                if (t < a.rows) {
+                    const float gate = ares_sigmoid((s[0][e] + s[1][e]) * factors[t].y);
+                    if (q < n_warps) {
+                        gates[0][e] = gate;
+                    } else {
+                        gates[1][e] = gate;
+                    }
+                }
+            }
         }
         if (end < a.hc) {
             __syncthreads();

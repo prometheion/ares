@@ -20,13 +20,16 @@ type Parameters = Vec<(usize, usize)>;
 
 /// The kernels of NVIDIA's modules that AMD's do not have and the host does not ask an AMD card
 /// for: the prompt kernels with f16 sums (it takes those with f32 sums, which cost AMD's matrix
-/// cores nothing: `Prefill::load_type`, `Layouts::load`) and the two that measure what f32 sums
-/// cost.
+/// cores nothing: `Prefill::load_type`, `Layouts::load`), the two that measure what f32 sums
+/// cost, and the mixers' read on the tensor cores, whose blocks wait for each other
+/// (`Q4Kernels::load_tiles`).
 fn left_out(name: &str) -> bool {
     let shape = name.strip_prefix("ares_mmr_r").and_then(|rest| rest.split('_').next());
     name.starts_with("ares_mm_h")
         || shape.is_some_and(|shape| shape.ends_with('h'))
         || name.starts_with("ares_probe_mma_")
+        || name.starts_with("ares_q4_read_tiles")
+        || name.starts_with("ares_q4_read_rows_tiles")
 }
 
 /// The first of `places` that is a file, or `name` where the shell finds it.
