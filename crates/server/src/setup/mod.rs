@@ -218,6 +218,10 @@ impl Steps for DeviceSteps {
                     .map(|(single, downloads)| DrafterDownload::new(single, downloads))
                     .collect();
             }
+            // A download's time runs from its first bytes, not from those of the one before it.
+            for drafter in drafters.iter_mut().filter(|drafter| !drafter.coming()) {
+                drafter.begun = Instant::now();
+            }
             // They are fetched one after another: once bytes of a later one come, those before
             // it are over, had or not.
             if let Some(coming) = drafters.iter().rposition(DrafterDownload::coming) {
@@ -416,6 +420,7 @@ struct DrafterDownload {
     file: &'static ares_hub::File,
     source: &'static ares_hub::Source,
     downloads: Dir,
+    /// The last look before its bytes came.
     begun: Instant,
     /// The bytes there when the line began.
     first: u64,

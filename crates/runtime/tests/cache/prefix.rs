@@ -1619,11 +1619,11 @@ fn the_first_pass_of_a_prompt_that_waits_is_said_when_it_takes_its_slot() {
     assert_eq!(said.len(), 2, "{waits:?}");
     let steps = seen.lock().unwrap().clone();
     for wait in &said {
-        // Its slot and its first cell. How many rows the pass has is said as far as it is known
-        // then: another request may end before the pass begins and leave it room for more.
-        let ran = steps.iter().find(|s| s.0 == wait.0).map(|s| (s.0, s.1));
-        assert_eq!(ran, Some((wait.0, wait.1)), "{waits:?} {steps:?}");
-        assert!(wait.2 > 16, "a pass is wider than a piece: {waits:?}");
+        // Its slot and its first cell. The rows are said as far as they are known then: another
+        // request may end before the pass begins and leave it room for more, never for less.
+        let ran = steps.iter().find(|s| s.0 == wait.0).expect("its pass ran");
+        assert_eq!((ran.0, ran.1), (wait.0, wait.1), "{waits:?} {steps:?}");
+        assert!(wait.2 > 16 && wait.2 <= ran.2, "{waits:?} {steps:?}");
         assert!(waits.contains(&SyntheticWait::Left { slot: wait.0 }), "{waits:?}");
     }
     e.consistent();
