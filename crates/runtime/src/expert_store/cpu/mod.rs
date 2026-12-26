@@ -917,6 +917,8 @@ pub fn quantize_activations(x: &[f32], n_in: usize) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use ares_cuda::ExpertForm;
+
     use super::*;
 
     use super::test_rig::*;
@@ -933,6 +935,7 @@ mod tests {
             top_k: 2,
             gate_ty,
             down_ty: GgmlType::Q2_0,
+            form: ExpertForm::PLAIN,
         };
         let matrices: Vec<[Vec<u8>; 3]> = (0..n_experts)
             .map(|_| {
@@ -1038,6 +1041,7 @@ mod tests {
             top_k: 2,
             gate_ty: GgmlType::IQ2_S,
             down_ty: GgmlType::Q2_0,
+            form: ExpertForm::PLAIN,
         };
         let m = [
             random_matrix(&mut rng, GgmlType::IQ2_S, n_ff * n_in),
@@ -1090,6 +1094,7 @@ mod tests {
             top_k: 2,
             gate_ty: GgmlType::IQ2_S,
             down_ty: GgmlType::Q2_0,
+            form: ExpertForm::PLAIN,
         };
         let experts: Vec<[Vec<u8>; 3]> = (0..3)
             .map(|_| {

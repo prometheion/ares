@@ -53,6 +53,7 @@ mod tower;
 pub mod vram;
 
 pub use amdgpu::{AmdGpu, amd_gpus, link_directory, visible_memory};
+pub use ares_core::{Activation, BiasOn, ExpertForm, RouterForm, Score};
 pub use attention::{
     ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttendBuffers,
     AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat, CacheGeometry, ENTRY_CELLS,

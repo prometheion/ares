@@ -1865,7 +1865,7 @@ mod tests {
     //! written kernels (whose own tests are in the parent module).
 
     use ares_core::GgmlType;
-    use ares_cuda::ExpertShape;
+    use ares_cuda::{ExpertForm, ExpertShape};
 
     use super::super::{CpuExpert, Features, LayerJob, MAX_ROWS, quantize_activations};
 
@@ -1896,6 +1896,7 @@ mod tests {
             top_k: 2,
             gate_ty,
             down_ty,
+            form: ExpertForm::PLAIN,
         };
         let matrices: Vec<[Vec<u8>; 3]> = (0..3)
             .map(|_| {
@@ -2156,6 +2157,7 @@ mod tests {
             top_k: 2,
             gate_ty,
             down_ty,
+            form: ExpertForm::PLAIN,
         };
         // SAFETY: the matrices are whole and outlive the job.
         let mut job =

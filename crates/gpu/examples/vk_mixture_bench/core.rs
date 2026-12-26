@@ -1,7 +1,7 @@
 // What the two backends run, written once (`include!` in a module per backend, which names the
 // backend's types).
 
-use ares_core::GgmlType;
+use ares_core::{ExpertForm, GgmlType};
 use std::time::Instant;
 
 const WARM: usize = 20;
@@ -65,6 +65,7 @@ pub fn times(ordinal: u32) -> Result<Vec<(String, f64)>> {
         top_k: 10,
         gate_ty: GgmlType::IQ2_XXS,
         down_ty: GgmlType::Q2_0,
+        form: ExpertForm::PLAIN,
     };
     let router = buffer(&device, &floats(&mut seed, 512 * 2560, 0.05))?;
     let slots = 80u32;

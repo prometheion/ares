@@ -1,7 +1,6 @@
 # Routers and experts as the description says
 
-**State (2026-12-26): the design. No line of it is built.** Each step below takes its place in this
-page as it is merged.
+**State (2026-12-26): being built, in the order of [the steps](#the-steps).** Done: 1.
 
 The mixture pipeline runs one kind of feed-forward half today, Qwen4's: a softmax router, SwiGLU
 experts that read the model's width, a shared expert behind a scalar gate, and experts in every

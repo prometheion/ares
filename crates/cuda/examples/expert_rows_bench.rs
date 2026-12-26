@@ -18,8 +18,8 @@
 //! ```
 
 use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, Event, ExpertKernels, ExpertRowKernels, ExpertShape, Kernels,
-    PrefillPath, ROWS_TILES, Result, Stream, Wait, devices,
+    Device, DeviceBuffer, DevicePtr, Event, ExpertForm, ExpertKernels, ExpertRowKernels,
+    ExpertShape, Kernels, PrefillPath, ROWS_TILES, Result, Stream, Wait, devices,
 };
 use ares_gguf::Gguf;
 
@@ -176,6 +176,7 @@ fn main() -> Result<()> {
                 top_k: 10,
                 gate_ty: gate.ty,
                 down_ty: down.ty,
+                form: ExpertForm::PLAIN,
             };
             shape.check()?;
             let routes = read_routes(trace, *index, shape.top_k as usize);
@@ -210,7 +211,7 @@ fn main() -> Result<()> {
                 let slot_tables =
                     DeviceBuffer::new(&device, u64::from(copies) * 4 * u64::from(shape.n_experts))?;
                 let (gate_bytes, down_bytes) =
-                    (shape.gate_bytes().unwrap() as usize, shape.down_bytes().unwrap() as usize);
+                    (shape.pair_bytes().unwrap() as usize, shape.down_bytes().unwrap() as usize);
                 let mut slot_of: Vec<Vec<i32>> = Vec::new();
                 for copy in 0..copies {
                     let mut table = vec![0u64; shape.n_experts as usize];

@@ -30,9 +30,10 @@ use std::collections::BTreeMap;
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, Event, ExpertChoice, ExpertKernels, ExpertSample, ExpertShape,
-    FarExpert, HostShare, Kernels, NearEntry, PinnedBuffer, PredictedList, PrefillPath, Prune,
-    PruneLayer, PruneRule, PruneWeights, RouteRecord, Stream, Vendor, hidden_position,
+    Device, DeviceBuffer, DevicePtr, Event, ExpertChoice, ExpertForm, ExpertKernels, ExpertSample,
+    ExpertShape, FarExpert, HostShare, Kernels, NearEntry, PinnedBuffer, PredictedList,
+    PrefillPath, Prune, PruneLayer, PruneRule, PruneWeights, RouteRecord, Stream, Vendor,
+    hidden_position,
 };
 use ares_quant::act;
 use common::blocks::{blocks_of, random_blocks_of_one_size, real_blocks};
@@ -64,6 +65,7 @@ fn synthetic_layer_of(gate_ty: GgmlType, down_ty: GgmlType, seed: u64) -> Layer<
         top_k: 4,
         gate_ty,
         down_ty,
+        form: ExpertForm::PLAIN,
     };
     layer_of(
         format!("synthetic {gate_ty} and {down_ty}"),
@@ -576,6 +578,7 @@ fn the_router_picks_among_many_experts_by_the_rule() {
         top_k: 10,
         gate_ty: GgmlType::IQ2_S,
         down_ty: GgmlType::Q2_0,
+        form: ExpertForm::PLAIN,
     };
     let mut layer = layer_of("many experts".into(), shape, 41, &mut random_blocks_of_one_size);
     let n = shape.n_embd as usize;
@@ -1204,7 +1207,15 @@ fn check_layer_of_types(gpus: &[Device], layer: &Layer<'_>, seed: u64, rows: &[u
 /// values do not divide 640.
 fn wide_shape(gate_ty: GgmlType, down_ty: GgmlType) -> ExpertShape {
     let n_ff = if 640 % down_ty.block_values() == 0 { 640 } else { 768 };
-    ExpertShape { n_embd: 2560, n_ff, n_experts: 12, top_k: 2, gate_ty, down_ty }
+    ExpertShape {
+        n_embd: 2560,
+        n_ff,
+        n_experts: 12,
+        top_k: 2,
+        gate_ty,
+        down_ty,
+        form: ExpertForm::PLAIN,
+    }
 }
 
 /// Every weight type at the widths of a real expert, as the type of gate and up and as the
@@ -1264,6 +1275,7 @@ fn a_row_gets_the_same_bits_alone_and_in_a_batch() {
             top_k: 3,
             gate_ty,
             down_ty: GgmlType::Q2_0,
+            form: ExpertForm::PLAIN,
         };
         let made_up = layer_of(
             format!("{gate_ty} and Q2_0, 256 x 64"),
@@ -1408,7 +1420,7 @@ fn assert_down_timed(choice: &ExpertChoice) {
 fn the_probe_times_samples_of_the_shape() {
     let Some(gpus) = gpus() else { return };
     let shape = wide_shape(GgmlType::Q5_K, GgmlType::Q8_0);
-    let gate = vec![0u8; shape.gate_bytes().unwrap() as usize];
+    let gate = vec![0u8; shape.pair_bytes().unwrap() as usize];
     let down = vec![0u8; shape.down_bytes().unwrap() as usize];
     for device in gpus {
         let kernels = ExpertKernels::load(device).unwrap();
@@ -1693,6 +1705,7 @@ fn an_expert_served_in_a_split_step_costs_no_less_than_its_upload() {
         top_k: 8,
         gate_ty: GgmlType::Q4_K,
         down_ty: GgmlType::Q4_K,
+        form: ExpertForm::PLAIN,
     };
     for device in gpus {
         let kernels = ExpertKernels::load(device).unwrap();
@@ -1910,6 +1923,7 @@ fn experts_on_real_tensors() {
             top_k,
             gate_ty: gate.ty,
             down_ty: down.ty,
+            form: ExpertForm::PLAIN,
         };
         assert_eq!(gate.ty, up.ty);
         if shape.check().is_err() {
@@ -1917,7 +1931,7 @@ fn experts_on_real_tensors() {
             continue;
         }
         let (gate_bytes, down_bytes) =
-            (shape.gate_bytes().unwrap() as usize, shape.down_bytes().unwrap() as usize);
+            (shape.pair_bytes().unwrap() as usize, shape.down_bytes().unwrap() as usize);
         let gguf = &gguf;
         let layer = Layer {
             name: format!("blk.{index} ({} / {})", gate.ty, down.ty),

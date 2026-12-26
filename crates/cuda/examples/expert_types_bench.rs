@@ -18,8 +18,8 @@
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    Device, DeviceBuffer, Event, ExpertKernels, ExpertRowKernels, ExpertShape, Kernels, MAX_BATCH,
-    Result, Stream, Wait,
+    Device, DeviceBuffer, Event, ExpertForm, ExpertKernels, ExpertRowKernels, ExpertShape, Kernels,
+    MAX_BATCH, Result, Stream, Wait,
 };
 
 #[path = "../tests/common/mod.rs"]
@@ -177,6 +177,7 @@ fn main() -> Result<()> {
                     top_k: TOP_K,
                     gate_ty: ty,
                     down_ty: GgmlType::Q2_0,
+                    form: ExpertForm::PLAIN,
                 },
             ),
             (
@@ -188,6 +189,7 @@ fn main() -> Result<()> {
                     top_k: TOP_K,
                     gate_ty: GgmlType::IQ2_S,
                     down_ty: ty,
+                    form: ExpertForm::PLAIN,
                 },
             ),
         ];

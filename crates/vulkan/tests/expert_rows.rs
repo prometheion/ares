@@ -27,8 +27,8 @@ use std::sync::OnceLock;
 use ares_testing::Rng;
 use ares_testing::blocks::{blocks_of, random_blocks_of_one_size, real_blocks};
 use ares_vulkan::{
-    Device, DeviceBuffer, ExpertRowKernels, ExpertShape, Kernels, PrefillPath, ROWS_TILES,
-    RowsPlan, Stream, test_devices,
+    Device, DeviceBuffer, ExpertForm, ExpertRowKernels, ExpertShape, Kernels, PrefillPath,
+    ROWS_TILES, RowsPlan, Stream, test_devices,
 };
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
@@ -124,7 +124,15 @@ fn synthetic_layer_of(
     seed: u64,
 ) -> Layer<'static> {
     let n_ff = down_ty.block_values().max(128);
-    let shape = ExpertShape { n_embd: 512, n_ff, n_experts, top_k, gate_ty, down_ty };
+    let shape = ExpertShape {
+        n_embd: 512,
+        n_ff,
+        n_experts,
+        top_k,
+        gate_ty,
+        down_ty,
+        form: ExpertForm::PLAIN,
+    };
     layer_of(
         format!("synthetic {gate_ty} and {down_ty}"),
         shape,
@@ -312,6 +320,7 @@ fn the_plan_sorts_pairs_by_expert_and_cuts_items() {
                 top_k: *top_k,
                 gate_ty: GgmlType::IQ2_S,
                 down_ty: GgmlType::Q2_0,
+                form: ExpertForm::PLAIN,
             };
             let picks = picks(pattern, &shape, *n_rows, &mut rng);
             for tile in ROWS_TILES {
@@ -341,6 +350,7 @@ fn the_plan_drops_ids_out_of_range() {
                 top_k: 3,
                 gate_ty: GgmlType::IQ2_XXS,
                 down_ty: GgmlType::Q2_0,
+                form: ExpertForm::PLAIN,
             };
             let mut picks = picks(&Pattern::Random, &shape, n_rows, &mut rng);
             for (i, id) in picks.ids.iter_mut().enumerate() {
@@ -766,7 +776,15 @@ fn check_layer_of_types(gpus: &[Gpu], layer: &Layer<'_>, seed: u64, steps: &[(u3
 /// values do not divide 640.
 fn wide_shape(gate_ty: GgmlType, down_ty: GgmlType) -> ExpertShape {
     let n_ff = if 640 % down_ty.block_values() == 0 { 640 } else { 768 };
-    ExpertShape { n_embd: 2560, n_ff, n_experts: 8, top_k: 2, gate_ty, down_ty }
+    ExpertShape {
+        n_embd: 2560,
+        n_ff,
+        n_experts: 8,
+        top_k: 2,
+        gate_ty,
+        down_ty,
+        form: ExpertForm::PLAIN,
+    }
 }
 
 /// The steps of the tests at real widths: every tile, an expert with more pairs than the
@@ -954,6 +972,7 @@ fn a_block_of_zeros_takes_no_precision_from_small_values() {
         top_k: 2,
         gate_ty: GgmlType::BF16,
         down_ty: GgmlType::BF16,
+        form: ExpertForm::PLAIN,
     };
     let zeros = 32..48;
     let mut nth = 0;
@@ -1102,13 +1121,14 @@ fn experts_on_real_tensors() {
             top_k,
             gate_ty: gate.ty,
             down_ty: down.ty,
+            form: ExpertForm::PLAIN,
         };
         if shape.check().is_err() {
             eprintln!("blk.{index}: no many-row kernel for {} / {}", gate.ty, down.ty);
             continue;
         }
         let (gate_bytes, down_bytes) =
-            (shape.gate_bytes().unwrap() as usize, shape.down_bytes().unwrap() as usize);
+            (shape.pair_bytes().unwrap() as usize, shape.down_bytes().unwrap() as usize);
         let gguf = &gguf;
         let layer = Layer {
             name: format!("blk.{index} ({} / {})", gate.ty, down.ty),

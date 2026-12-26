@@ -36,7 +36,7 @@
 
 use std::ops::Range;
 
-use ares_gpu::{DevicePtr, ExpertShape};
+use ares_gpu::{DevicePtr, ExpertForm, ExpertShape};
 use ares_runtime::ModelError;
 
 use super::{Part, Pending, Phase, Role, StepEnv, StepPlan, invalid, wide};
@@ -251,6 +251,7 @@ impl PassSizes {
                 top_k: c.experts().used as u32,
                 gate_ty: ares_core::GgmlType::IQ2_S,
                 down_ty: ares_core::GgmlType::Q2_0,
+                form: ExpertForm::PLAIN,
             },
             far_entry: 0,
         }
@@ -1328,6 +1329,7 @@ mod tests {
                 top_k: 8,
                 gate_ty: ares_core::GgmlType::IQ2_S,
                 down_ty: ares_core::GgmlType::Q2_0,
+                form: ExpertForm::PLAIN,
             },
             far_entry: 0,
         };

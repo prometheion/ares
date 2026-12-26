@@ -27,6 +27,7 @@ pub(super) fn vk_expert_shape(s: &ExpertShape) -> ares_vulkan::ExpertShape {
         top_k: s.top_k,
         gate_ty: s.gate_ty,
         down_ty: s.down_ty,
+        form: s.form,
     }
 }
 

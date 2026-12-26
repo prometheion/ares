@@ -24,8 +24,8 @@ use std::time::Instant;
 
 use ares_core::GgmlType;
 use ares_gpu::{
-    Cuda, DeviceBuffer as _, ExpertRowKernels as _, ExpertShape, Gpu, Kernels as _, PrefillPath,
-    Stream as _, Vulkan,
+    Cuda, DeviceBuffer as _, ExpertForm, ExpertRowKernels as _, ExpertShape, Gpu, Kernels as _,
+    PrefillPath, Stream as _, Vulkan,
 };
 use ares_testing::Rng;
 use ares_testing::blocks::random_blocks_of_one_size;
@@ -39,7 +39,15 @@ struct Layer {
 }
 
 fn layer(gate_ty: GgmlType, down_ty: GgmlType) -> Layer {
-    let shape = ExpertShape { n_embd: 2048, n_ff: 512, n_experts: 256, top_k: 8, gate_ty, down_ty };
+    let shape = ExpertShape {
+        n_embd: 2048,
+        n_ff: 512,
+        n_experts: 256,
+        top_k: 8,
+        gate_ty,
+        down_ty,
+        form: ExpertForm::PLAIN,
+    };
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let slot = shape.slot_bytes().unwrap() as usize;
     let mut pool = vec![0u8; slot * shape.n_experts as usize];

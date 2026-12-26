@@ -3,17 +3,53 @@
 //! the host: the sizes and offsets of a shape, the host share, the entries of the pruning table
 //! and the reading of a route record and of a list of predicted experts.
 
-use ares_core::GgmlType;
+use ares_core::{Activation, BiasOn, ExpertForm, GgmlType, RouterForm, Score};
+
+/// Qwen4's form, Mistral 5 Nano's and DeepSeek-V4.1's.
+fn forms() -> [ExpertForm; 3] {
+    let router = |score, scale, floor| RouterForm { score, bias_on: BiasOn::Score, scale, floor };
+    [
+        ExpertForm::PLAIN,
+        ExpertForm {
+            router: router(Score::Sigmoid, 3.16, 1e-20),
+            activation: Activation::SquaredRelu { bound: 16.0 },
+            router_width: Some(3072),
+        },
+        ExpertForm {
+            router: router(Score::SqrtSoftplus, 1.5, 1e-20),
+            activation: Activation::SwiGlu { clamp: Some(10.0) },
+            router_width: None,
+        },
+    ]
+}
 
 fn shapes() -> Vec<(ares_cuda::ExpertShape, ares_vulkan::ExpertShape)> {
     let mut out = Vec::new();
     let widths = [(2560, 640, 512, 10), (2048, 512, 256, 8), (512, 128, 96, 4), (256, 64, 48, 3)];
     for gate_ty in ares_cuda::ExpertShape::types() {
         for down_ty in [GgmlType::Q2_0, GgmlType::Q6_K, GgmlType::Q8_0, GgmlType::BF16, gate_ty] {
-            for (n_embd, n_ff, n_experts, top_k) in widths {
+            for ((n_embd, n_ff, n_experts, top_k), form) in
+                widths.into_iter().flat_map(|w| forms().map(|f| (w, f)))
+            {
                 out.push((
-                    ares_cuda::ExpertShape { n_embd, n_ff, n_experts, top_k, gate_ty, down_ty },
-                    ares_vulkan::ExpertShape { n_embd, n_ff, n_experts, top_k, gate_ty, down_ty },
+                    ares_cuda::ExpertShape {
+                        n_embd,
+                        n_ff,
+                        n_experts,
+                        top_k,
+                        gate_ty,
+                        down_ty,
+                        form,
+                    },
+                    ares_vulkan::ExpertShape {
+                        n_embd,
+                        n_ff,
+                        n_experts,
+                        top_k,
+                        gate_ty,
+                        down_ty,
+                        form,
+                    },
                 ));
             }
         }
@@ -31,7 +67,8 @@ fn the_shapes_of_both_backends_agree() {
     assert_eq!(a, b, "the same weight types");
     for (c, v) in shapes() {
         assert_eq!(c.check().is_ok(), v.check().is_ok(), "{c:?}");
-        assert_eq!(c.gate_bytes(), v.gate_bytes());
+        assert_eq!(c.pair_rows(), v.pair_rows());
+        assert_eq!(c.pair_bytes(), v.pair_bytes());
         assert_eq!(c.down_bytes(), v.down_bytes());
         assert_eq!(c.expert_bytes(), v.expert_bytes());
         assert_eq!(c.up_offset(), v.up_offset());
@@ -93,6 +130,7 @@ fn a_record_and_a_list_read_the_same_on_both_backends() {
         top_k,
         gate_ty: GgmlType::IQ2_S,
         down_ty: GgmlType::Q2_0,
+        form: ares_cuda::ExpertForm::PLAIN,
     };
     let mut bytes: Vec<u8> =
         (0..shape.record_bytes(rows) as usize).map(|i| (i * 37 % 251) as u8).collect();

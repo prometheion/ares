@@ -713,7 +713,7 @@ impl Rig {
 mod hybrid {
     use std::sync::Arc;
 
-    use ares_cuda::{ExpertShape, RouteGroup};
+    use ares_cuda::{ExpertForm, ExpertShape, RouteGroup};
     use ares_runtime::expert_store::Serve;
     use ares_runtime::expert_store::cpu::{
         CpuExpert, CpuPool, Features, LayerJob, Placement, quantize_activations,
@@ -730,12 +730,13 @@ mod hybrid {
         top_k: 2,
         gate_ty: GgmlType::IQ2_S,
         down_ty: GgmlType::Q2_0,
+        form: ExpertForm::PLAIN,
     };
 
     /// Matrix `part` of an expert: bytes that differ everywhere and keep
     /// every scale small (all below 0x40).
     fn matrix(layer: usize, part: usize, expert: u32) -> Vec<u8> {
-        let len = if part < 2 { SHAPE.gate_bytes() } else { SHAPE.down_bytes() }.unwrap() as usize;
+        let len = if part < 2 { SHAPE.pair_bytes() } else { SHAPE.down_bytes() }.unwrap() as usize;
         let seed = layer * 131 + part * 71 + expert as usize * 29;
         (0..len).map(|i| ((i * 31 + seed * 17) ^ (i >> 5)) as u8 & 0x3f).collect()
     }
@@ -838,7 +839,7 @@ mod hybrid {
 
     /// The bytes an upload of an expert brings.
     fn expert_bytes() -> u64 {
-        2 * SHAPE.gate_bytes().unwrap() + SHAPE.down_bytes().unwrap()
+        2 * SHAPE.pair_bytes().unwrap() + SHAPE.down_bytes().unwrap()
     }
 
     fn group(expert: u32, weight: f32) -> RouteGroup {
@@ -1736,8 +1737,8 @@ mod hybrid {
 mod device {
     use ares_core::Ledger;
     use ares_cuda::{
-        Device, DeviceBuffer, Event, ExpertKernels, ExpertShape, Kernels, PinnedBuffer, RouteGroup,
-        RouteRecord, Stream, Wait,
+        Device, DeviceBuffer, Event, ExpertForm, ExpertKernels, ExpertShape, Kernels, PinnedBuffer,
+        RouteGroup, RouteRecord, Stream, Wait,
     };
     use ares_runtime::expert_store::cpu::{CpuPool, Placement, act_bytes};
     use ares_runtime::expert_store::{CudaSlots, Serve};
@@ -1755,6 +1756,7 @@ mod device {
         top_k: 3,
         gate_ty: GgmlType::IQ2_S,
         down_ty: GgmlType::Q2_0,
+        form: ExpertForm::PLAIN,
     };
 
     /// A small generator with a fixed sequence (xorshift64*).
@@ -1783,7 +1785,7 @@ mod device {
     /// and 1/8 (both types keep an f16 scale at the start of a block).
     fn matrix(layer: usize, part: usize, expert: u32) -> Vec<u8> {
         let (len, block) = if part < 2 {
-            (SHAPE.gate_bytes().unwrap() as usize, 82)
+            (SHAPE.pair_bytes().unwrap() as usize, 82)
         } else {
             (SHAPE.down_bytes().unwrap() as usize, 18)
         };

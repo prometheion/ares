@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use ares_cuda::{ExpertShape, RouteRecord};
+use ares_cuda::{ExpertForm, ExpertShape, RouteRecord};
 use ares_gguf::Gguf;
 use ares_model::mixture::{describe, profile_key};
 use ares_model::pipeline::{ExpertTensors, Shape};
@@ -201,6 +201,7 @@ fn shape_of(c: &Shape, moe: &ExpertTensors<'_>) -> ExpertShape {
         top_k: c.experts().used as u32,
         gate_ty: moe.gate.ty(),
         down_ty: moe.down.ty(),
+        form: ExpertForm::PLAIN,
     }
 }
 

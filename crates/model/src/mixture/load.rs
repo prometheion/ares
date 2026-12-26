@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use ares_core::{GgmlType, Ledger};
 use ares_gpu::{Arena as DeviceArena, Cuda};
-use ares_gpu::{DevicePtr, ExpertShape, RecurrentShape, WeightLayout, WeightRange};
+use ares_gpu::{DevicePtr, ExpertForm, ExpertShape, RecurrentShape, WeightLayout, WeightRange};
 use ares_runtime::ModelError;
 
 use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gather};
@@ -178,6 +178,7 @@ pub(super) fn expert_shape(moe: &ExpertTensors<'_>, used: usize) -> ExpertShape 
         top_k: used as u32,
         gate_ty: moe.gate.ty(),
         down_ty: moe.down.ty(),
+        form: ExpertForm::PLAIN,
     }
 }
 

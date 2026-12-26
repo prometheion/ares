@@ -701,6 +701,7 @@ mod tests {
             top_k: 10,
             gate_ty,
             down_ty,
+            form: ares_cuda::ExpertForm::PLAIN,
         };
         let us = [[40.0, 38.0], [80.0, 79.5], [150.0, 160.0], [300.0, 310.0]];
         let both = ExpertChoice {

@@ -19,9 +19,9 @@
 
 use ares_core::GgmlType;
 use ares_gpu::{
-    Cuda, DeviceBuffer as _, ExchangeKernels, ExpertKernels, ExpertRowKernels, ExpertShape, Gpu,
-    Kernels as _, MixerKernels, MixerMatrix, PrefillPath, Prune, PruneLayer, PruneRule,
-    Stream as _, Vulkan,
+    Cuda, DeviceBuffer as _, ExchangeKernels, ExpertForm, ExpertKernels, ExpertRowKernels,
+    ExpertShape, Gpu, Kernels as _, MixerKernels, MixerMatrix, PrefillPath, Prune, PruneLayer,
+    PruneRule, Stream as _, Vulkan,
 };
 
 /// Ends the process at once when it exits (see `tests/backends.rs`).
@@ -148,6 +148,7 @@ const SHAPE: ExpertShape = ExpertShape {
     top_k: 4,
     gate_ty: GgmlType::Q8_0,
     down_ty: GgmlType::Q8_0,
+    form: ExpertForm::PLAIN,
 };
 
 /// One layer's experts for a step of `rows` rows: the router and the route record, the
@@ -182,7 +183,7 @@ fn expert_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
     }
     let routers: Vec<usize> = (0..3).map(|_| s.put(&floats(&rng.floats(e * n)))).collect();
     let stride = shape.slot_bytes().unwrap() as usize;
-    let gate = shape.gate_bytes().unwrap() as usize;
+    let gate = shape.pair_bytes().unwrap() as usize;
     let mut pool = Vec::with_capacity(e * stride);
     for _ in 0..e {
         pool.extend(rng.q8_0(2 * gate / 34 * 32));
@@ -405,7 +406,7 @@ fn expert_rows_step<B: Gpu>(device: &B::Device) -> Written {
     let stride = shape.slot_bytes().unwrap();
     let mut pool = Vec::new();
     for _ in 0..shape.n_experts {
-        pool.extend(rng.q8_0(2 * shape.gate_bytes().unwrap() as usize / 34 * 32));
+        pool.extend(rng.q8_0(2 * shape.pair_bytes().unwrap() as usize / 34 * 32));
         pool.extend(rng.q8_0(shape.down_bytes().unwrap() as usize / 34 * 32));
         pool.resize(pool.len().next_multiple_of(stride as usize), 0);
     }

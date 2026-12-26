@@ -1297,7 +1297,7 @@ fn calibrate(
         }
         seen.push(types);
         let plan = |what: &str| StoreError::Plan(format!("calibration: {what}"));
-        let gate_bytes = shape.gate_bytes().ok_or_else(|| plan("gate size"))? as usize;
+        let gate_bytes = shape.pair_bytes().ok_or_else(|| plan("gate size"))? as usize;
         let down_bytes = shape.down_bytes().ok_or_else(|| plan("down size"))? as usize;
         // Several experts, so that a job reads memory the last one did not
         // leave in the cache: 8 experts are 9 to 12 MB in the types of the

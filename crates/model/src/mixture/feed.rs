@@ -353,7 +353,7 @@ fn checked_float(ty: GgmlType) -> bool {
 /// blocks of `block` bytes ([`ram_matrix_bytes`]).
 fn ram_slot(shape: &ExpertShape, block: u64) -> u64 {
     let block = block.max(1) as usize;
-    let gate = shape.gate_bytes().unwrap_or(0) as usize;
+    let gate = shape.pair_bytes().unwrap_or(0) as usize;
     let down = shape.down_bytes().unwrap_or(0) as usize;
     (2 * ram_matrix_bytes(gate, block) + ram_matrix_bytes(down, block)) as u64
 }
@@ -1566,6 +1566,7 @@ mod tests {
             top_k: 8,
             gate_ty: ty,
             down_ty: ty,
+            form: ares_cuda::ExpertForm::PLAIN,
         };
         let spec = |device, shape: &ExpertShape, drafter| LayerSpec {
             device,

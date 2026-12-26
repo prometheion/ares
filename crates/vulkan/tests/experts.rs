@@ -32,9 +32,9 @@ use std::sync::OnceLock;
 use ares_core::GgmlType;
 use ares_quant::act;
 use ares_vulkan::{
-    Device, DeviceBuffer, EXPERT_DEFAULT_POLLS, ExpertChoice, ExpertKernels, ExpertShape,
-    HostShare, Kernels, NearEntry, PredictedList, Prune, PruneLayer, PruneRule, PruneWeights,
-    RouteRecord, Stream, test_devices,
+    Device, DeviceBuffer, EXPERT_DEFAULT_POLLS, ExpertChoice, ExpertForm, ExpertKernels,
+    ExpertShape, HostShare, Kernels, NearEntry, PredictedList, Prune, PruneLayer, PruneRule,
+    PruneWeights, RouteRecord, Stream, test_devices,
 };
 
 use ares_testing::Rng;
@@ -140,6 +140,7 @@ fn synthetic_layer_of(gate_ty: GgmlType, down_ty: GgmlType, seed: u64) -> Layer<
         top_k: 4,
         gate_ty,
         down_ty,
+        form: ExpertForm::PLAIN,
     };
     layer_of(
         format!("synthetic {gate_ty} and {down_ty}"),
@@ -544,6 +545,7 @@ fn the_choice_of_kernels_is_kept_per_shape() {
         top_k: 4,
         gate_ty,
         down_ty: GgmlType::Q2_0,
+        form: ExpertForm::PLAIN,
     };
     for gpu in gpus {
         let experts = &gpu.experts;
@@ -602,6 +604,7 @@ fn the_router_picks_among_many_experts_by_the_rule() {
         top_k: 10,
         gate_ty: GgmlType::IQ2_S,
         down_ty: GgmlType::Q2_0,
+        form: ExpertForm::PLAIN,
     };
     let mut layer = layer_of("many experts".into(), shape, 41, &mut random_blocks_of_one_size);
     let n = shape.n_embd as usize;
@@ -1077,7 +1080,7 @@ fn wide_shape(gate_ty: GgmlType, down_ty: GgmlType, n_embd: u32) -> ExpertShape 
         2560 => 768,
         _ => 512,
     };
-    ExpertShape { n_embd, n_ff, n_experts: 12, top_k: 2, gate_ty, down_ty }
+    ExpertShape { n_embd, n_ff, n_experts: 12, top_k: 2, gate_ty, down_ty, form: ExpertForm::PLAIN }
 }
 
 /// Every weight type at the widths of both models' experts, as the type of gate and up and as
@@ -1194,8 +1197,8 @@ fn a_claimed_expert_comes_from_the_host_and_a_lost_one_poisons_its_rows() {
             }
             // A zero matrix in the taken expert's slot: it contributes nothing.
             let zero = [
-                vec![0u8; shape.gate_bytes().unwrap() as usize],
-                vec![0u8; shape.gate_bytes().unwrap() as usize],
+                vec![0u8; shape.pair_bytes().unwrap() as usize],
+                vec![0u8; shape.pair_bytes().unwrap() as usize],
                 vec![0u8; shape.down_bytes().unwrap() as usize],
             ];
             let slot = groups.len() as u32;

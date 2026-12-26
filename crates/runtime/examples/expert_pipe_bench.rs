@@ -44,8 +44,8 @@ use std::time::{Duration, Instant};
 
 use ares_core::{GgmlType, Ledger};
 use ares_cuda::{
-    Device, DeviceBuffer, DevicePtr, Event, ExpertKernels, ExpertShape, Kernels, PinnedBuffer,
-    RouteGroup, RouteRecord, Stream, Wait,
+    Device, DeviceBuffer, DevicePtr, Event, ExpertForm, ExpertKernels, ExpertShape, Kernels,
+    PinnedBuffer, RouteGroup, RouteRecord, Stream, Wait,
 };
 use ares_gguf::Gguf;
 use ares_io::{Config, ExpertMap, Reader};
@@ -1017,6 +1017,7 @@ fn main() -> Result<(), AnyError> {
             top_k: K as u32,
             gate_ty: gate.ty,
             down_ty: down.ty,
+            form: ExpertForm::PLAIN,
         };
         shape.check()?;
         shapes.push(shape);

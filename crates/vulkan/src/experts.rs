@@ -38,7 +38,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use ares_core::GgmlType;
+use ares_core::{ExpertForm, GgmlType};
 
 use crate::device::Device;
 use crate::error::{Error, Result};
@@ -112,9 +112,10 @@ impl HostShare {
 
 /// The routed experts of one layer: sizes, types, and how an expert lies in its slot.
 /// `ares_cuda::ExpertShape`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExpertShape {
-    /// Width of the model: the columns of gate and up, the rows of down.
+    /// What an expert reads and writes (the width of the model, or a narrower one): the columns
+    /// of gate and up, the rows of down.
     pub n_embd: u32,
     /// Inner width of an expert.
     pub n_ff: u32,
@@ -126,12 +127,27 @@ pub struct ExpertShape {
     pub gate_ty: GgmlType,
     /// The type of down.
     pub down_ty: GgmlType,
+    /// What the router and the experts compute with these.
+    pub form: ExpertForm,
 }
 
 impl ExpertShape {
-    /// Bytes of one expert's gate matrix, and of its up matrix: `n_ff` rows of `n_embd` values.
-    pub fn gate_bytes(&self) -> Option<u64> {
-        Some(self.gate_ty.bytes_for(u64::from(self.n_embd))? * u64::from(self.n_ff))
+    /// Rows of each of the two matrices the kernels read side by side, the **pair**: gate and up.
+    /// An expert without a gate is stored as the two halves of up's rows, one behind the other,
+    /// so its pair has half as many rows.
+    pub fn pair_rows(&self) -> u32 {
+        if self.form.activation.has_gate() { self.n_ff } else { self.n_ff / 2 }
+    }
+
+    /// Bytes of one matrix of the pair: [`ExpertShape::pair_rows`] rows of `n_embd` values.
+    /// `None` when `n_embd` is not whole blocks of the type.
+    pub fn pair_bytes(&self) -> Option<u64> {
+        Some(self.gate_ty.bytes_for(u64::from(self.n_embd))? * u64::from(self.pair_rows()))
+    }
+
+    /// The width of the rows the router reads.
+    pub fn router_width(&self) -> u32 {
+        self.form.router_width.unwrap_or(self.n_embd)
     }
 
     /// Bytes of one expert's down matrix: `n_embd` rows of `n_ff` values.
@@ -139,19 +155,20 @@ impl ExpertShape {
         Some(self.down_ty.bytes_for(u64::from(self.n_ff))? * u64::from(self.n_embd))
     }
 
-    /// Bytes of one expert in the file: gate, up and down.
+    /// Bytes of one expert in the file: the pair and down.
     pub fn expert_bytes(&self) -> Option<u64> {
-        Some(2 * self.gate_bytes()? + self.down_bytes()?)
+        Some(2 * self.pair_bytes()? + self.down_bytes()?)
     }
 
-    /// Where the up matrix starts in a slot; each matrix starts on a multiple of 16 bytes.
+    /// Where the second matrix of the pair (up, or the second half of an up without a gate)
+    /// starts in a slot; each matrix starts on a multiple of 16 bytes.
     pub fn up_offset(&self) -> Option<u64> {
-        Some(self.gate_bytes()?.next_multiple_of(16))
+        Some(self.pair_bytes()?.next_multiple_of(16))
     }
 
     /// Where the down matrix starts in a slot.
     pub fn down_offset(&self) -> Option<u64> {
-        Some((self.up_offset()? + self.gate_bytes()?).next_multiple_of(16))
+        Some((self.up_offset()? + self.pair_bytes()?).next_multiple_of(16))
     }
 
     /// Bytes of a slot: the distance from one slot of a pool to the next.
@@ -159,9 +176,10 @@ impl ExpertShape {
         Some((self.down_offset()? + self.down_bytes()?).next_multiple_of(16))
     }
 
-    /// Bytes of the layer's router matrix (F32, `n_experts` rows of `n_embd`).
+    /// Bytes of the layer's router matrix (F32, `n_experts` rows of
+    /// [`ExpertShape::router_width`]).
     pub fn router_bytes(&self) -> u64 {
-        4 * u64::from(self.n_experts) * u64::from(self.n_embd)
+        4 * u64::from(self.n_experts) * u64::from(self.router_width())
     }
 
     /// Bytes of a route record for a step of `n_rows` rows.
@@ -257,6 +275,24 @@ impl ExpertShape {
                     self.top_k, self.n_experts
                 ),
             ));
+        }
+        // Each matrix of a pair of halves is whole groups of 32 hidden values.
+        if !self.form.activation.has_gate() && !self.n_ff.is_multiple_of(2 * GATE_UP_VALUES) {
+            return Err(Error::invalid(
+                what,
+                format!(
+                    "inner width {} without a gate is not whole groups of {}",
+                    self.n_ff,
+                    2 * GATE_UP_VALUES
+                ),
+            ));
+        }
+        if let Some(problem) = self.form.problem() {
+            return Err(Error::invalid(what, problem));
+        }
+        // The kernels take one form so far.
+        if self.form != ExpertForm::PLAIN {
+            return Err(Error::invalid(what, format!("no kernel computes {:?}", self.form)));
         }
         Ok(())
     }
@@ -1306,13 +1342,21 @@ mod tests {
     use super::*;
 
     fn shape(gate_ty: GgmlType, down_ty: GgmlType) -> ExpertShape {
-        ExpertShape { n_embd: 2560, n_ff: 640, n_experts: 512, top_k: 10, gate_ty, down_ty }
+        ExpertShape {
+            n_embd: 2560,
+            n_ff: 640,
+            n_experts: 512,
+            top_k: 10,
+            gate_ty,
+            down_ty,
+            form: ExpertForm::PLAIN,
+        }
     }
 
     #[test]
     fn a_slot_holds_the_three_matrices_on_16_bytes() {
         let s = shape(GgmlType::IQ2_XXS, GgmlType::Q2_0);
-        let gate = s.gate_bytes().unwrap();
+        let gate = s.pair_bytes().unwrap();
         assert_eq!(gate, 640 * 2560 / 256 * 66);
         assert_eq!(s.up_offset().unwrap(), gate.next_multiple_of(16));
         assert!(s.down_offset().unwrap() >= s.up_offset().unwrap() + gate);

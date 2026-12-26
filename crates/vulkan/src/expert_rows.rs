@@ -241,12 +241,12 @@ impl ExpertShape {
     /// what [`ExpertShape::check`] asks, and widths in whole steps of those kernels.
     pub fn check_rows(&self) -> Result<()> {
         self.check()?;
-        if !self.n_embd.is_multiple_of(STEP) || !self.n_ff.is_multiple_of(STEP) {
+        if !self.n_embd.is_multiple_of(STEP) || !self.pair_rows().is_multiple_of(STEP) {
             return Err(Error::invalid(
                 "expert shape",
                 format!(
-                    "the many-row kernels take widths and inner widths in steps of {STEP}, not \
-                     {} and {}",
+                    "the many-row kernels take widths and inner widths in steps of {STEP} (twice \
+                     that for an inner width without a gate), not {} and {}",
                     self.n_embd, self.n_ff
                 ),
             ));

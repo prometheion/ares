@@ -19,7 +19,7 @@
 use std::path::PathBuf;
 
 use ares_core::GgmlType;
-use ares_cuda::{CacheFormat, ExpertShape};
+use ares_cuda::{CacheFormat, ExpertForm, ExpertShape};
 use ares_gguf::Gguf;
 use ares_gpu::Gpu;
 use ares_model::architectures::ARCHITECTURES;
@@ -82,6 +82,7 @@ impl Model {
             top_k: e.used as u32,
             gate_ty: ty("gate"),
             down_ty: ty("down"),
+            form: ExpertForm::PLAIN,
         };
         (experts * layers) as u64 * shape.slot_bytes().unwrap()
     }

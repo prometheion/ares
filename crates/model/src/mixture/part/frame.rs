@@ -752,6 +752,7 @@ impl Frame {
             top_k: c.experts().used as u32,
             gate_ty: GgmlType::IQ2_S,
             down_ty: GgmlType::Q2_0,
+            form: ares_gpu::ExpertForm::PLAIN,
         };
         // The records of the decode kernels have 8 rows; a wide step's record is the ids and
         // the weights of the router's picks.

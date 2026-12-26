@@ -24,8 +24,8 @@ use std::sync::Arc;
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    CacheFormat, Device, ExpertChoice, ExpertKernels, ExpertShape, KeyFormat, Precision, Prune,
-    PruneRule, PruneWeights, Route,
+    CacheFormat, Device, ExpertChoice, ExpertForm, ExpertKernels, ExpertShape, KeyFormat,
+    Precision, Prune, PruneRule, PruneWeights, Route,
 };
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
@@ -1222,6 +1222,7 @@ where
             top_k: c.experts().used as u32,
             gate_ty: GgmlType::IQ2_S,
             down_ty: GgmlType::Q2_0,
+            form: ExpertForm::PLAIN,
         };
         let layers = layers_per_device(c.n_layer, devices.len()) as u64;
         let transit = if slots == Slots::Transit { 4 } else { 0 };
@@ -1355,6 +1356,7 @@ where
         top_k: c.experts().used as u32,
         gate_ty: GgmlType::IQ2_S,
         down_ty: GgmlType::Q2_0,
+        form: ExpertForm::PLAIN,
     };
     let layers_per_device = layers_per_device(c.n_layer, devices.len());
     let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
@@ -1414,6 +1416,7 @@ fn a_text_after_another_in_the_same_slot_gives_the_same_bits() {
         top_k: c.experts().used as u32,
         gate_ty: GgmlType::IQ2_S,
         down_ty: GgmlType::Q2_0,
+        form: ExpertForm::PLAIN,
     };
     let slots = c.experts().used * 8 * layers_per_device(c.n_layer, devices.len());
     let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
@@ -1690,6 +1693,7 @@ where
         top_k: c.experts().used as u32,
         gate_ty,
         down_ty,
+        form: ExpertForm::PLAIN,
     };
     let layers_per_device = layers_per_device(c.n_layer, devices.len());
     let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
@@ -1841,6 +1845,7 @@ where
         top_k: c.experts().used as u32,
         gate_ty,
         down_ty,
+        form: ExpertForm::PLAIN,
     };
     let slots = c.experts().used * 8;
     let layers_per_device = layers_per_device(c.n_layer, devices.len());
@@ -2018,6 +2023,7 @@ fn check_expert_types(
             top_k: c.experts().used as u32,
             gate_ty,
             down_ty,
+            form: ExpertForm::PLAIN,
         };
         for device in devices {
             ExpertKernels::assume(device.ordinal(), &shape, choice);
@@ -2436,6 +2442,7 @@ fn the_profile_times_steps_by_kind() {
         top_k: c.experts().used as u32,
         gate_ty: GgmlType::IQ2_S,
         down_ty: GgmlType::Q2_0,
+        form: ExpertForm::PLAIN,
     };
     let slots = (c.experts().used * 8 * layers_per_device(c.n_layer, devices.len())) as u64;
     opts.model.slot_bytes = Some(slots * shape.slot_bytes().unwrap());
@@ -2485,6 +2492,7 @@ fn a_long_step_that_misses_experts_ends() {
         top_k: c.experts().used as u32,
         gate_ty: GgmlType::IQ2_S,
         down_ty: GgmlType::Q2_0,
+        form: ExpertForm::PLAIN,
     };
     let slots = (c.experts().used * 8 * layers_per_device(c.n_layer, devices.len())) as u64;
     let text = synthetic.shape.tokens(96, 3);
@@ -2583,6 +2591,7 @@ fn pruning_touches_only_what_the_file_alone_holds() {
         top_k: c.experts().used as u32,
         gate_ty: GgmlType::IQ2_S,
         down_ty: GgmlType::Q2_0,
+        form: ExpertForm::PLAIN,
     };
     let per_layer = c.experts().used * 8;
     let slots = (per_layer * layers_per_device(c.n_layer, devices.len())) as u64;
