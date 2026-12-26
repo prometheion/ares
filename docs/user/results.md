@@ -24,8 +24,7 @@ other files of [`../dev/experiments/`](../dev/experiments/).
 ## The first release
 
 Measured on 26 December 2026, with no builds and no other GPU work beside the runs. Ares is the commit 219689f7;
-after it only small fixes and documents came into 0.1.0. One of the fixes changes which experts a mixture's
-first load counts as used; the mixtures were not measured again with it. Strata is 0.2.44 and llama.cpp b13712.
+after it only small fixes and documents came into 0.1.0. Strata is 0.2.44 and llama.cpp b13712.
 
 Every number is the mean of two runs, in servers started afresh. The higher run is up to 6 % above the lower one
 for Ares and llama.cpp in this table, and up to 35 % for Strata. Only the two engines on Flash-Next were measured

@@ -120,7 +120,8 @@ GPU tests:
   [`docs/dev/README.md`](docs/dev/README.md), "Tests".
 - Run GPU tests with `--test-threads=1`, and only one run on the cards at a time.
 - Set the GPU variables only for that run: a host run with them set opens the GPUs too.
-- Run the GPU tests of every crate a change touches.
+- Run the GPU tests of every crate a change touches. A change to `ares-runtime`, `ares-sched` or a
+  hook of `Model` needs those of `ares-model` too: the runtime's own do not load a real pipeline.
 
 ## Measuring
 
