@@ -89,7 +89,7 @@ impl WideSteps {
     }
 
     /// Whether that is worth a wide step's memory where there is room for it: a prompt read alone
-    /// takes no more rows than fit `bound_ms`, so on a card where [`LEAST_FIT`] of a wide step do
+    /// takes no more rows than fit `bound_ms`, so on a card where three quarters of a wide step do
     /// not, the memory would lie idle.
     pub fn pay(&self, bound_ms: f64) -> bool {
         self.gain() >= WORTH && self.wide_ms() * LEAST_FIT <= bound_ms
