@@ -1696,27 +1696,27 @@ pub struct ReadChoice {
     pub one_launch: [bool; 4],
     /// Whether it was decided for the shape (false: the two launches).
     pub measured: bool,
-    /// The probe's microseconds of a read ([`Q4Kernels::time_read`]); all 0 where nothing was
-    /// timed (on the tensor cores, and where only the two launches can run).
-    pub us: [[f32; 3]; 4],
+    /// The probe's microseconds of a read in two launches and in one ([`Q4Kernels::time_read`]);
+    /// 0 where nothing was timed (on the tensor cores, and where only the two launches can run).
+    pub us: [[f32; 2]; 4],
 }
 
 impl ReadChoice {
     /// The two launches everywhere, not measured.
     pub const DEFAULT: Self =
-        Self { tiles: false, one_launch: [false; 4], measured: false, us: [[0.0; 3]; 4] };
+        Self { tiles: false, one_launch: [false; 4], measured: false, us: [[0.0; 2]; 4] };
     /// The one launch wherever it can run, not measured (tests and benches).
     pub const ONE_LAUNCH: Self = Self { one_launch: [true; 4], ..Self::DEFAULT };
-    /// The tensor cores wherever they can, not measured (tests and benches).
+    /// The tensor cores, for shapes they can read ([`Q4Kernels::can_read_in_tiles`]), not
+    /// measured (benches).
     pub const TILES: Self = Self { tiles: true, ..Self::DEFAULT };
 }
 
-/// The ways of a fused read, in the order of [`Q4Kernels::time_read`]'s times.
+/// The ways of a fused read on the CUDA cores, in the order of [`Q4Kernels::time_read`]'s times.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Way {
     Two,
     One,
-    Tiles,
 }
 
 /// The timed rounds of each way per entry of [`READ_ROWS`] in [`Q4Kernels::time_read`],
@@ -1797,16 +1797,13 @@ impl ReadProbe {
         })
     }
 
-    /// The fastest round of each of `ways` for steps of `rows` rows, in microseconds a read.
-    fn time(&self, kernels: &Q4Kernels, ways: &[Way], rows: u32) -> Result<[f32; 3]> {
+    /// The fastest round of each [`Way`] for steps of `rows` rows, in microseconds a read.
+    fn time(&self, kernels: &Q4Kernels, rows: u32) -> Result<[f32; 2]> {
         let MixerReadShape { hc, n, rank, down, inject, up } = self.shape;
-        let mut best = [0.0; 3];
-        for way in ways {
-            best[*way as usize] = f32::INFINITY;
-        }
+        let mut best = [f32::INFINITY; 2];
         let mut copy = 0;
         for round in 0..=READ_PROBE_ROUNDS {
-            for &way in ways {
+            for way in [Way::Two, Way::One] {
                 self.start.record(&self.stream)?;
                 for _ in 0..READ_PROBE_BURST {
                     let [a, b, c] = self.sizes;
@@ -2433,14 +2430,13 @@ impl Q4Kernels {
         let types = (down.ty, inject.map(|m| m.ty), up.ty);
         let tiles = match way {
             None => self.chosen_tiles(rows, (hc, n, rank), types)?,
-            Some(Way::Tiles) => self.tiles(rows, (hc, n, rank), types)?,
             Some(_) => None,
         };
         let one = match way {
             _ if tiles.is_some() => None,
             None => self.chosen_one_launch(rows, (hc, n, rank), types)?,
             Some(Way::One) => self.one_launch(rows, (hc, n, rank), types)?,
-            Some(_) => None,
+            Some(Way::Two) => None,
         };
         if tiles.is_none() && one.is_none() {
             return two();
@@ -2742,16 +2738,15 @@ impl Q4Kernels {
         let tiles = f16 && self.can_read_in_tiles((hc, n, rank), (down, inject, up))?;
         let mut choice = ReadChoice { tiles, measured: true, ..ReadChoice::DEFAULT };
         if !tiles {
-            choice.us = self.time_read(shape, false)?;
-            choice.one_launch = choice.us.map(|[two, one, _]| one > 0.0 && one < two);
+            choice.us = self.time_read(shape)?;
+            choice.one_launch = choice.us.map(|[two, one]| one > 0.0 && one < two);
         }
         self.keep_read_choice(shape, choice);
         Ok(choice)
     }
 
-    /// Microseconds of a read of `shape` in two launches, in one and, with `tiles`, on the tensor
-    /// cores (0 for a way that cannot run), for steps of 1, 2, 4 and 8 rows ([`READ_ROWS`]; all
-    /// 0 where the two launches are the only way).
+    /// Microseconds of a read of `shape` in two launches and in one, for steps of 1, 2, 4 and 8
+    /// rows ([`READ_ROWS`]; both 0 where the two launches are the only way).
     ///
     /// The probe reads copies of a mixer of random bytes of the shape's types, together twice
     /// the device's L2 cache (72 MB on the RTX 4070), one after another, so that each read
@@ -2759,24 +2754,20 @@ impl Q4Kernels {
     /// back-to-back reads, [`READ_PROBE_ROUNDS`] times after one that is not timed, the
     /// fastest burst counting. It frees its memory when it ends and takes some tens of
     /// milliseconds.
-    pub fn time_read(&self, shape: &MixerReadShape, tiles: bool) -> Result<[[f32; 3]; 4]> {
+    pub fn time_read(&self, shape: &MixerReadShape) -> Result<[[f32; 2]; 4]> {
         let MixerReadShape { hc, n, rank, down, inject, up } = *shape;
-        let tiles = tiles && self.can_read_in_tiles((hc, n, rank), (down, inject, up))?;
         let mut one = [false; 4];
         for (can, rows) in one.iter_mut().zip(READ_ROWS) {
             *can = self.one_launch(rows, (hc, n, rank), (down, inject, up))?.is_some();
         }
-        let mut us = [[0.0; 3]; 4];
-        if !tiles && !one.contains(&true) {
+        let mut us = [[0.0; 2]; 4];
+        if !one.contains(&true) {
             return Ok(us);
         }
         let probe = ReadProbe::new(&self.device, shape)?;
         for ((us, one), rows) in us.iter_mut().zip(one).zip(READ_ROWS) {
-            if tiles || one {
-                let mut ways = vec![Way::Two];
-                ways.extend(one.then_some(Way::One));
-                ways.extend(tiles.then_some(Way::Tiles));
-                *us = probe.time(self, &ways, rows)?;
+            if one {
+                *us = probe.time(self, rows)?;
             }
         }
         Ok(us)

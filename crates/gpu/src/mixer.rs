@@ -6,13 +6,13 @@
 //!
 //! A read is either fused, two launches that stage the mixer's matrices in shared memory
 //! (`read_down`, `read_up`, where [`MixerKernels::reads_fused`] says the device runs them; `read`
-//! runs both, in one launch where the backend has one and [`MixerKernels::measure_read`] found
-//! it faster), or the chain of separate kernels (`stream_norm`, the products, `squash`,
-//! `mix_quant`), whose pointwise kernels a backend can have in the forms the products read and
-//! write, each with what comes before it (`wide_read`, `wide_squash`, `wide_mix`, where [`MixerKernels::reads_wide`] says so). Both
-//! backends have the pointwise kernels with CUDA's arguments; the exchange needs a route into
-//! the peer's memory that a kernel writes and polls, which Vulkan does not have, so it refuses
-//! by name there.
+//! runs both, on the tensor cores or in one launch where [`MixerKernels::measure_read`] chose
+//! that), or the chain of separate kernels (`stream_norm`, the products, `squash`, `mix_quant`).
+//! A backend can have that chain's pointwise kernels in the forms the products read and write,
+//! each with what comes before it (`wide_read`, `wide_squash`, `wide_mix`, where
+//! [`MixerKernels::reads_wide`] says so). Both backends have the pointwise kernels with CUDA's
+//! arguments; the exchange needs a route into the peer's memory that a kernel writes and polls,
+//! which Vulkan does not have, so it refuses by name there.
 
 use ares_core::GgmlType;
 
@@ -74,8 +74,9 @@ pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         eps: f32,
     ) -> Result<()>;
     /// Whether [`MixerKernels::wide_read`], [`MixerKernels::wide_squash`] and
-    /// [`MixerKernels::wide_mix`] run mixers of these sizes (`ares_cuda::Q4Kernels::reads_wide`). By default there are none, and the rows of a
-    /// prompt take the pointwise kernels.
+    /// [`MixerKernels::wide_mix`] run mixers of these sizes
+    /// (`ares_cuda::Q4Kernels::reads_wide`). By default there are none, and the rows of a prompt
+    /// take the pointwise kernels.
     fn reads_wide(hc: u32, n: u32, rank: u32) -> bool {
         let _ = (hc, n, rank);
         false
@@ -182,9 +183,8 @@ pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     ) -> Result<()>;
     /// Decides how [`MixerKernels::read`] reads mixers of `shape`: on the tensor cores where
     /// they can and f16 holds the weights (`f16`), else in one launch or in two, as measured for
-    /// steps of 1, 2, 4 and 8 rows
-    /// (`ares_cuda::Q4Kernels::measure_read`; a loader calls it once per shape). By default
-    /// there is one way and nothing to measure.
+    /// steps of 1, 2, 4 and 8 rows (`ares_cuda::Q4Kernels::measure_read`; a loader calls it once
+    /// per shape). By default there is one way and nothing to measure.
     fn measure_read(&self, shape: &MixerReadShape, f16: bool) -> Result<ReadChoice> {
         let _ = (shape, f16);
         Ok(ReadChoice::DEFAULT)

@@ -1,8 +1,9 @@
 //! Times the fused read of a stream mixer (`Q4Kernels::read_down`, `Q4Kernels::read_up`)
 //! for the weight types its matrices come in, at a few activation rows: each launch alone,
-//! the pair, and the read in one launch (`Q4Kernels::read`), in microseconds and in GB/s of
-//! the bytes of its matrices. Where the read cannot run in one launch on the device, the line
-//! says so; after the rows, what `Q4Kernels::time_read` (a loader's probe) says.
+//! the pair, the read in one launch and the read on the tensor cores (`Q4Kernels::read`), in
+//! microseconds and in GB/s of the bytes of its matrices. Where the device cannot read a mixer in
+//! one launch or on the tensor cores, the line says so or leaves it out; after the rows, what
+//! `Q4Kernels::time_read` (a loader's probe) says.
 //!
 //! The mixers of a model are read one after another and never twice in a step, so the
 //! matrices are walked from a pool larger than any L2 cache and every launch reads its
@@ -175,10 +176,10 @@ fn bench(
         matrix_bytes as f64 / 1e6
     );
     let (start, end) = (Event::timed(device)?, Event::timed(device)?);
-    // The "one launch" column takes it wherever it can run; what a loader would choose is
-    // printed after the rows.
+    // The "one launch" and "tensor cores" columns take them wherever they can run; what the
+    // loader's probe says is printed after the rows.
     let shape = MixerReadShape { hc, n, rank, down: ty, inject: Some(inject_ty), up: ty };
-    kernels.keep_read_choice(&shape, ReadChoice::ONE_LAUNCH);
+    let on_tiles = kernels.can_read_in_tiles((hc, n, rank), (ty, Some(inject_ty), ty))?;
     for &rows in rows {
         let launch = |which: u32, at: usize| -> Result<()> {
             // SAFETY: every buffer is of this device and sized for `max_rows` rows of these
@@ -241,16 +242,19 @@ fn bench(
             }
             Ok(())
         };
-        let mut best = [f32::INFINITY; 4];
+        let mut best = [f32::INFINITY; 5];
+        let ways = if on_tiles { 5 } else { 4 };
         for round in 0..=ROUNDS {
-            for (k, best) in best.iter_mut().enumerate() {
+            for (k, best) in best.iter_mut().enumerate().take(ways) {
+                let choice = if k == 4 { ReadChoice::TILES } else { ReadChoice::ONE_LAUNCH };
+                kernels.keep_read_choice(&shape, choice);
                 start.record(&stream)?;
                 for i in 0..BURST as usize {
-                    let which = if k == 3 { 4 } else { k as u32 + 1 };
+                    let which = if k >= 3 { 4 } else { k as u32 + 1 };
                     // Each burst on copies no burst before it read lately: the pair and the
                     // one launch on the copies the launches alone just read would find them
                     // in L2.
-                    launch(which, ((round * 4 + k) * BURST as usize + i) % copies)?;
+                    launch(which, ((round * ways + k) * BURST as usize + i) % copies)?;
                 }
                 end.record(&stream)?;
                 end.synchronize()?;
@@ -261,8 +265,16 @@ fn bench(
         }
         let gb = |bytes: u64, ms: f32| bytes as f64 / (f64::from(ms) * 1e-3) / 1e9;
         let one = kernels.can_read_in_one_launch(rows, (hc, n, rank), (ty, Some(inject_ty), ty))?;
+        let tensor = match on_tiles {
+            true => format!(
+                " | tensor cores {:>7.2} us {:>5.0} GB/s",
+                best[4] * 1e3,
+                gb(2 * matrix_bytes, best[4])
+            ),
+            false => String::new(),
+        };
         println!(
-            "  {rows} rows: down {:>7.2} us {:>5.0} GB/s | up {:>7.2} us {:>5.0} GB/s | both {:>7.2} us {:>5.0} GB/s | one launch {:>7.2} us {:>5.0} GB/s{}",
+            "  {rows} rows: down {:>7.2} us {:>5.0} GB/s | up {:>7.2} us {:>5.0} GB/s | both {:>7.2} us {:>5.0} GB/s | one launch {:>7.2} us {:>5.0} GB/s{}{}",
             best[0] * 1e3,
             gb(matrix_bytes, best[0]),
             best[1] * 1e3,
@@ -272,15 +284,15 @@ fn bench(
             best[3] * 1e3,
             gb(2 * matrix_bytes, best[3]),
             if one { "" } else { " (the two launches)" },
+            tensor,
         );
     }
-    let us = kernels.time_read(&shape, true)?;
+    let us = kernels.time_read(&shape)?;
     let each = us.iter().zip(ares_cuda::READ_ROWS).filter(|(us, _)| us[0] > 0.0);
-    let each: Vec<String> = each
-        .map(|(us, rows)| format!("{rows} rows {:.2} / {:.2} / {:.2} us", us[0], us[1], us[2]))
-        .collect();
+    let each: Vec<String> =
+        each.map(|(us, rows)| format!("{rows} rows {:.2} / {:.2} us", us[0], us[1])).collect();
     if !each.is_empty() {
-        println!("  time_read (two launches / one / tensor cores): {}", each.join(", "));
+        println!("  time_read (two launches / one): {}", each.join(", "));
     }
     Ok(())
 }

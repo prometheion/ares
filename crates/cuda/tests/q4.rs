@@ -317,7 +317,8 @@ fn the_stream_mixer_matches_its_formulas() {
 /// the inject values are those of the formulas for every type of `inject`, with and without a
 /// write, the f16 rows the bytes `prepare_prefill_activations` writes for the f32 ones, also where
 /// those are not asked for, the gated mean of the f16 rows (`wide_mix`) that of the f32 ones as
-/// closely as f16 allows, and the low-rank values those of the sum of the parts. A row has the same bits alone and among others.
+/// closely as f16 allows, and the low-rank values those of the sum of the parts. A row has the
+/// same bits alone and among others.
 #[test]
 fn the_wide_read_matches_its_formulas() {
     let Some(gpus) = gpus() else { return };
@@ -1440,7 +1441,7 @@ fn the_read_takes_the_launches_its_probe_measured_faster() {
         assert_eq!(gpu.q4.read_choice(&shape), choice);
         for (k, rows) in READ_ROWS.into_iter().enumerate() {
             let can = gpu.q4.can_read_in_one_launch(rows, sizes, (q8, Some(q8), q8)).unwrap();
-            let [two, one, _] = choice.us[k];
+            let [two, one] = choice.us[k];
             if can {
                 assert!(two > 0.0 && one > 0.0, "{rows} rows: not timed");
                 assert_eq!(choice.one_launch[k], one < two, "{rows} rows");
@@ -1453,14 +1454,11 @@ fn the_read_takes_the_launches_its_probe_measured_faster() {
         eprintln!("  {}: {:?}", gpu.name(), choice);
         let mixed = MixerReadShape { up: GgmlType::Q4_K, ..shape };
         let choice = gpu.q4.measure_read(&mixed, true).unwrap();
-        assert!(choice.measured && choice.one_launch == [false; 4] && choice.us == [[0.0; 3]; 4]);
+        assert!(choice.measured && choice.one_launch == [false; 4] && choice.us == [[0.0; 2]; 4]);
         // With them: taken wherever the device can, by rule, so that every load reads alike.
         let can = gpu.q4.can_read_in_tiles(sizes, (q8, Some(q8), q8)).unwrap();
         let choice = gpu.q4.measure_read(&shape, true).unwrap();
-        assert_eq!((choice.tiles, choice.us == [[0.0; 3]; 4]), (can, can));
-        let us = gpu.q4.time_read(&shape, true).unwrap();
-        eprintln!("  {}: two launches / one / tensor cores {us:?}", gpu.name());
-        assert!(us.iter().all(|[two, _, tiles]| *two > 0.0 && (*tiles > 0.0) == can));
+        assert_eq!((choice.tiles, choice.us == [[0.0; 2]; 4]), (can, can));
     }
 }
 

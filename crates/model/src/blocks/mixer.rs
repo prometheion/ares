@@ -22,9 +22,9 @@
 //! ([`Mixer::chain_read`]), whose three products are the pipeline's (the exact products of its
 //! matrices, a wide step's tile kernels). For the rows of a prompt a backend can have a shorter
 //! chain ([`Mixer::wide_read`], [`ares_gpu::MixerKernels::reads_wide`]), whose kernels compute
-//! `inject xn` themselves and leave each product its input as f16 activations. The residual's buffers, the scratch, which way a step
-//! reads and the exchange with a peer are the pipeline's; the order of the launches and their
-//! arguments are the block's.
+//! `inject xn` themselves and leave each product its input as f16 activations. The residual's
+//! buffers, the scratch, which way a step reads and the exchange with a peer are the pipeline's;
+//! the order of the launches and their arguments are the block's.
 
 use ares_gpu::{Departures, DevicePtr, Gpu, MixerKernels, MixerMatrix, ReadWrite};
 use ares_runtime::ModelError;

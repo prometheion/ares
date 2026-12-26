@@ -12,12 +12,12 @@
 //!   whatever form the quantized matrices take) and the sums are f32. A matrix with a weight
 //!   that f16 cannot hold ([`Mat::range`], read when the model was loaded), or a width the
 //!   tile kernels do not take, is multiplied by the decode kernel eight rows at a time, the
-//!   chunks spread over four streams. A product
-//!   with few rows of weights (the router's, the mixers' `down`) is cut along K where the
-//!   backend does that ([`Part::wide_float_in_parts`]): its tiles alone leave a device idle. A
-//!   wide step reads its stream mixers with separate kernels and not with the fused read (the
-//!   fused one is made for a few rows), on CUDA those of [`Part::wide_read`]. A mixer that shares the layer pushes the mixed input to its
-//!   worker as f32 rows with a flag per row, and the worker prepares it
+//!   chunks spread over four streams. A product with few rows of weights (the router's, the
+//!   mixers' `down`) is cut along K where the backend does that
+//!   ([`Part::wide_float_in_parts`]): its tiles alone leave a device idle. A wide step reads its
+//!   stream mixers with separate kernels and not with the fused read (the fused one is made for
+//!   a few rows), on CUDA those of [`Part::wide_read`]. A mixer that shares the layer pushes the
+//!   mixed input to its worker as f32 rows with a flag per row, and the worker prepares it
 //!   ([`Part::prepare_arrival`]).
 //! - **The router** is such a float product and picks for every row
 //!   ([`ExpertKernels::pick_rows`]): it leaves the ids and weights of the picks, not the

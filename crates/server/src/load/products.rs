@@ -325,11 +325,11 @@ pub(crate) fn experts_line(choices: &[(ExpertShape, ExpertChoice)]) -> Option<St
 /// The log's line of the stream mixers' fused reads of one device, without its number: per
 /// shape whose read can run otherwise than in two launches, that it takes the tensor cores, or
 /// the step sizes that take one launch and the probe's times (microseconds a read, two
-/// launches / one, `-` where one cannot run, at 1, 2, 4 and 8 rows); `None` when no shape can.
+/// launches / one, at 1, 2, 4 and 8 rows); `None` when no shape can.
 pub(crate) fn mixer_reads_line(choices: &[(MixerReadShape, ReadChoice)]) -> Option<String> {
     let probed: Vec<String> = choices
         .iter()
-        .filter(|(_, c)| c.tiles || c.us.iter().any(|us| us[0] > 0.0))
+        .filter(|(_, c)| c.tiles || c.us.iter().any(|us| us[1] > 0.0))
         .map(|(shape, c)| {
             let inject = shape.inject.map_or(String::new(), |ty| format!(" / {}", ty.name()));
             let name = format!("{}{inject} / {}", shape.down.name(), shape.up.name());
@@ -337,13 +337,10 @@ pub(crate) fn mixer_reads_line(choices: &[(MixerReadShape, ReadChoice)]) -> Opti
                 return format!("{name}: tensor cores");
             }
             let times = join(
-                c.us.iter().zip(READ_ROWS).filter(|(us, _)| us[0] > 0.0).map(|(us, rows)| {
-                    let time = |us: f32| match us > 0.0 {
-                        true => format!("{us:.1}"),
-                        false => "-".to_owned(),
-                    };
-                    format!("{rows}: {} / {}", time(us[0]), time(us[1]))
-                }),
+                c.us.iter()
+                    .zip(READ_ROWS)
+                    .filter(|(us, _)| us[1] > 0.0)
+                    .map(|([a, b], rows)| format!("{rows}: {a:.1} / {b:.1}")),
                 ", ",
             );
             format!("{name}: one launch at rows {} ({times})", rows_taking(c.one_launch))
@@ -674,7 +671,7 @@ mod tests {
             MixerReadShape { hc: 4, n: 2048, rank: 256, down: q8, inject: Some(q8), up: q8 };
         let measured = ReadChoice {
             one_launch: [true, true, true, false],
-            us: [[20.2, 19.0, 0.0], [27.6, 26.1, 0.0], [34.8, 32.5, 0.0], [0.0; 3]],
+            us: [[20.2, 19.0], [27.6, 26.1], [34.8, 32.5], [0.0; 2]],
             measured: true,
             tiles: false,
         };
@@ -682,12 +679,12 @@ mod tests {
         let slower = ReadChoice {
             one_launch: [false; 4],
             measured: true,
-            us: [[19.1, 20.3, 0.0], [0.0; 3], [0.0; 3], [0.0; 3]],
+            us: [[19.1, 20.3], [0.0; 2], [0.0; 2], [0.0; 2]],
             tiles: false,
         };
         let k6 = GgmlType::Q6_K;
         let on_tiles =
-            ReadChoice { one_launch: [false; 4], measured: true, us: [[0.0; 3]; 4], tiles: true };
+            ReadChoice { one_launch: [false; 4], measured: true, us: [[0.0; 2]; 4], tiles: true };
         let head = MixerReadShape { inject: None, ..shape };
         let line = mixer_reads_line(&[
             (shape, measured),
