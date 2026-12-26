@@ -41,13 +41,13 @@ pub(crate) use crate::blocks::arena::read_matrix;
 use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gather};
 use crate::blocks::head::runs_of;
 use crate::blocks::rows::TableShape;
-use crate::dense::Shape;
-use crate::dense::tensors::{
-    AttentionTensors, Columns, DraftBlock, GateTensors, InboundTensors, MixerTensors, MtpTensors,
-    StreamMixerTensors, Tensors,
-};
 use crate::files::Matrix;
 use crate::lora::LoraSet;
+use crate::pipeline::Shape;
+use crate::pipeline::tensors::{
+    AttentionTensors, Columns, DraftBlock, FfnTensors, GateTensors, InboundTensors, MixerTensors,
+    MtpTensors, StreamMixerTensors, Tensors,
+};
 use crate::pipeline::weights::{self, Arena, Item, LoraEmbed, LoraGroup};
 
 pub(crate) use crate::pipeline::weights::{
@@ -1029,7 +1029,7 @@ fn block<'g, B: Gpu>(
     let ffn = if rows.is_empty() {
         None
     } else {
-        let (gate, up, down) = (&l.ffn.gate, &l.ffn.up, &l.ffn.down);
+        let FfnTensors { gate, up, down } = l.ffn.dense();
         let rows = one(rows);
         // Gate and up read the norm of the residual stream; down reads what
         // SwiGLU writes for it.
@@ -1059,6 +1059,7 @@ mod tests {
     use sha2::{Digest as _, Sha256};
 
     use super::*;
+    use crate::blocks::arena::hash_source;
     use crate::dense::Placement;
     use crate::qwen35::{Config, Weights};
 
@@ -1069,33 +1070,6 @@ mod tests {
     /// MTP block hash to; the old small model's hash was dropped with it.
     const SYNTHETIC_BEFORE: &str =
         "7ffd9e30a6631336f61fdb99411913c47110797aa0b90a6b93a0cea655b9bc86";
-
-    /// Feeds what `source` puts into the arena to `hash`: the bytes of the model file by where
-    /// they are in it (`base` is the start of its mapping) and which of them are taken, the
-    /// values the host made by their values.
-    fn hash_source(hash: &mut Sha256, source: &Source<'_>, base: usize) {
-        let at = |m: &Matrix<'_>| m.bytes().as_ptr() as usize - base;
-        let line = match source {
-            Source::Bytes(bytes) => {
-                format!("bytes {} {}", bytes.as_ptr() as usize - base, bytes.len())
-            }
-            Source::Rows(m, ranges) => {
-                format!("rows {} {} {ranges:?}", at(m), crate::blocks::arena::row_bytes(m))
-            }
-            Source::Columns(m, ranges) => {
-                format!("columns {} {} {} {:?} {ranges:?}", at(m), m.rows(), m.cols(), m.ty())
-            }
-            Source::Floats(values) => {
-                values.iter().for_each(|v| hash.update(v.to_le_bytes()));
-                format!("floats {}", values.len())
-            }
-            Source::Words(words) => {
-                words.iter().for_each(|w| hash.update(w.to_le_bytes()));
-                format!("words {}", words.len())
-            }
-        };
-        hash.update(line);
-    }
 
     /// Every byte the arena gets and from where, and the tables that name them: the offset,
     /// length, rearrangement and source of each tensor, in order.

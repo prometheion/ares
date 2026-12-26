@@ -1,12 +1,11 @@
 //! The mixture's side of the halves of a layer both pipelines share (`pipeline/halves.rs`): what
 //! a part does for each operation, with the mixture's kernels. The products of a decode step
 //! read int8 rows (the mixed input the read left at `m`, the core's output quantized into
-//! `act`); a wide step's read the forms its types ask for (`part/wide.rs`). The recurrent
-//! block's output gate is the sigmoid (`qwen4exp`'s); an attention layer reads its indexer's
-//! window, commit and selection (`blocks/indexer.rs`) and, on lent VRAM or in a pass, the K and
+//! `act`); a wide step's read the forms its types ask for (`part/wide.rs`). An
+//! attention layer reads its indexer's window, commit and selection (`blocks/indexer.rs`) and, on lent VRAM or in a pass, the K and
 //! V beyond VRAM from a stage.
 
-use ares_gpu::{ActivationForm, AttentionShape, CommitSet, DevicePtr, OutputGate, RecurrentShape};
+use ares_gpu::{ActivationForm, AttentionShape, CommitSet, DevicePtr, RecurrentShape};
 use ares_runtime::ModelError;
 
 use super::{AttentionAt, Part, Phase, RecurrentAt, StepEnv, kv_layer};
@@ -224,7 +223,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
             if self.wide_f16(rows) {
                 self.layers.gated_norm_f16(
                     stream,
-                    OutputGate::Sigmoid,
+                    self.gate,
                     o,
                     z,
                     norm,
@@ -239,7 +238,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
             if self.wide_int8(rows) {
                 self.layers.gated_norm_quant(
                     stream,
-                    OutputGate::Sigmoid,
+                    self.gate,
                     o,
                     z,
                     norm,
@@ -255,7 +254,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
     }
 
     fn head_dim(&self, _at: &(usize, AttentionAt)) -> u32 {
-        self.attn_shape.head_dim
+        self.attn_head_dim
     }
 
     fn index_keys(

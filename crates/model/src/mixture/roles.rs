@@ -48,14 +48,14 @@ use ares_gguf::Gguf;
 use ares_gpu::{MAX_BATCH, Route, Segment, StepRecord};
 
 use super::Error;
+use super::architecture_of;
 use super::feed::Layout;
 use super::open;
 use super::part::{ExpertAt, Options, Part, StepEnv, ngram_shape};
 use super::placement::{DeviceMemory, PARCELS, Placement, SHARE_ONE_CARD, TensorChoice};
 use crate::blocks::rows::{HostTable, TOKEN_EMBD};
 use crate::mixture::backend::prelude::*;
-use crate::qwen4exp::Config;
-use crate::qwen4exp::weights::Weights;
+use crate::pipeline::{Shape, Tensors};
 use ares_gpu::Cuda;
 
 /// Decode steps of a trial that are not timed (the first ones after the parts
@@ -184,8 +184,8 @@ fn layer_candidates(layers: usize, devices: usize) -> Vec<Vec<usize>> {
 /// the split whose wide step is fastest (its decode step where the model runs no wide step).
 pub(super) fn layer_trial<B: MixtureGpu>(
     gguf: &Gguf,
-    c: &Config,
-    w: &Weights<'_>,
+    c: &Shape,
+    w: &Tensors<'_>,
     devices: &[B::Device],
     part: &Options,
     memory: &[DeviceMemory<B::PlanConfig>],
@@ -240,14 +240,14 @@ pub(super) fn layer_trial<B: MixtureGpu>(
 /// now is written there. `None` when no split was timed.
 pub(super) fn remembered_layer_bounds<B: MixtureGpu>(
     gguf: &Gguf,
-    c: &Config,
-    w: &Weights<'_>,
+    c: &Shape,
+    w: &Tensors<'_>,
     devices: &[B::Device],
     part: &Options,
     memory: &[DeviceMemory<B::PlanConfig>],
     dir: Option<&Path>,
 ) -> Result<Option<LayerTrial>, Error> {
-    let candidates = layer_candidates(c.n_layer, devices.len());
+    let candidates = layer_candidates(c.n_layer(), devices.len());
     if candidates.is_empty() {
         return Ok(None);
     }
@@ -329,8 +329,8 @@ pub(super) type Routes<'a> = (Route, &'a [Route]);
 #[allow(clippy::too_many_arguments)]
 pub(super) fn remembered_or_trial<B: MixtureGpu>(
     gguf: &Gguf,
-    c: &Config,
-    w: &Weights<'_>,
+    c: &Shape,
+    w: &Tensors<'_>,
     devices: &[B::Device],
     part: &Options,
     memory: &[DeviceMemory<B::PlanConfig>],
@@ -554,8 +554,8 @@ fn parse(text: &str) -> Option<RoleTrial> {
 /// Where `choice` places the model with the options `part` on devices of `memory`: every
 /// device on every layer as it says, or (`None`) a range of layers each.
 fn place<C: ares_gpu::PlanConfig>(
-    c: &Config,
-    w: &Weights<'_>,
+    c: &Shape,
+    w: &Tensors<'_>,
     part: &Options,
     memory: &[DeviceMemory<C>],
     choice: Option<&TensorChoice>,
@@ -575,8 +575,8 @@ fn place<C: ares_gpu::PlanConfig>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn trial<B: MixtureGpu>(
     gguf: &Gguf,
-    c: &Config,
-    w: &Weights<'_>,
+    c: &Shape,
+    w: &Tensors<'_>,
     devices: &[B::Device],
     part: &Options,
     memory: &[DeviceMemory<B::PlanConfig>],
@@ -655,8 +655,8 @@ fn is_out_of_memory(e: &Error) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn time_choice<B: MixtureGpu>(
     gguf: &Gguf,
-    c: &Config,
-    w: &Weights<'_>,
+    c: &Shape,
+    w: &Tensors<'_>,
     devices: &[B::Device],
     opts: &Options,
     memory: &[DeviceMemory<B::PlanConfig>],
@@ -674,10 +674,12 @@ fn time_choice<B: MixtureGpu>(
         .zip(memory)
         .map(|(d, m)| Ledger::new(format!("{}{} trial", d.backend_name(), d.ordinal()), m.budget))
         .collect();
+    let name = architecture_of(gguf)?.name;
     let mut parts: Vec<Part<B>> = Vec::with_capacity(n);
     for (index, device) in devices.iter().enumerate() {
         let ledger = &mut ledgers[index];
-        parts.push(open::open_part::<B>(c, w, opts, placement, index, device, ledger, table)?);
+        parts
+            .push(open::open_part::<B>(name, c, w, opts, placement, index, device, ledger, table)?);
     }
     open::connect_all(&mut parts, placement, c)?;
 
@@ -803,7 +805,7 @@ fn time_choice<B: MixtureGpu>(
 
 /// The steps of a trial on the parts of one choice.
 struct Runner<'a, B: MixtureGpu = Cuda> {
-    c: &'a Config,
+    c: &'a Shape,
     parts: &'a mut [Part<B>],
     streams: &'a [B::Stream],
     pools: &'a [B::DeviceBuffer],
@@ -839,7 +841,7 @@ impl<B: MixtureGpu> Runner<'_, B> {
         self.position += rows;
         // The rows of the n-gram table: zeros, whose decoded values are zero.
         let rows_of_table = vec![0u8; (u64::from(rows) * self.ngram) as usize];
-        let per_step = 8 * (c.n_layer as u32 + 1);
+        let per_step = 8 * (c.n_layer() as u32 + 1);
         let xbase = self.step.wrapping_mul(per_step).wrapping_add(1);
         let ngram_layers: Vec<Option<usize>> = self.parts.iter().map(|p| p.ngram_layer()).collect();
         let env = |device: usize, layer: usize, inbound: Option<ares_gpu::DevicePtr>| StepEnv {
@@ -862,7 +864,7 @@ impl<B: MixtureGpu> Runner<'_, B> {
             for &device in &self.order {
                 self.parts[device].begin(&env(device, 0, None))?;
             }
-            for i in 0..c.n_layer {
+            for i in 0..c.n_layer() {
                 for &device in &self.order {
                     self.parts[device].enqueue_layer(&env(device, i, None), i)?;
                 }
@@ -881,7 +883,7 @@ impl<B: MixtureGpu> Runner<'_, B> {
                     }
                 }
             }
-            let last = c.n_layer - 1;
+            let last = c.n_layer() - 1;
             for &device in workers.iter().chain([&mixer]) {
                 self.parts[device].end(&env(device, last, None))?;
             }
@@ -909,7 +911,7 @@ impl<B: MixtureGpu> Runner<'_, B> {
                         self.parts[device].fold_experts(&env)?;
                     }
                 }
-                let last = c.n_layer - 1;
+                let last = c.n_layer() - 1;
                 self.parts[device].end(&env(device, last, None))?;
                 if at + 1 < self.order.len() {
                     let values = rows * c.wide() as u32;
@@ -944,6 +946,7 @@ impl<B: MixtureGpu> Runner<'_, B> {
 #[cfg(test)]
 mod layer_tests {
     use super::*;
+    use crate::mixture::describe;
 
     /// Two devices time an even split and the first with 65, 80 and 90 % of the layers; more
     /// devices time an even split and splits that give each device less than the one before
@@ -1033,10 +1036,10 @@ mod layer_tests {
         std::fs::write(&path, synthetic.bytes()).unwrap();
         let gguf = Gguf::open(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        let c = Config::from_gguf(&gguf).unwrap();
-        let w = Weights::load(&gguf, &c).unwrap();
+        let (architecture, c) = describe(&gguf).unwrap();
+        let w = (architecture.tensors)(&gguf).unwrap();
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
-        let candidates = layer_candidates(c.n_layer, 2);
+        let candidates = layer_candidates(c.n_layer(), 2);
         let (even, most) = (candidates[0].clone(), candidates.last().unwrap().clone());
         assert_ne!(even, most, "{candidates:?}");
         let fits = |first: u64, bounds: &[usize]| {

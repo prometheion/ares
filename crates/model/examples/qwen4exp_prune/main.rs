@@ -44,11 +44,11 @@ use std::time::{Duration, Instant};
 
 use ares_cuda::{Device, Prune, PruneRule, PruneWeights, RouteRecord, Wait};
 use ares_gguf::Gguf;
-use ares_model::qwen4exp::device::{
+use ares_model::mixture::{
     ModelOptions, Options, PruneSetup, Role, Rows, Session, SessionOptions, Spread, Wanted,
-    profile_key, step_rows,
+    describe, profile_key, step_rows,
 };
-use ares_model::qwen4exp::{Config, Weights};
+use ares_model::pipeline::{Shape, Tensors};
 use ares_runtime::expert_store::{ExpertNeighbours, ExpertProfile, Serve, StoreStats};
 use ares_tokenizer::{EncodeOptions, Tokenizer};
 
@@ -244,7 +244,7 @@ fn prune_of(args: &Args) -> Result<Option<Prune>, AnyError> {
     Ok(Some(prune))
 }
 
-fn session_options(args: &Args, c: &Config, rows: u32) -> SessionOptions {
+fn session_options(args: &Args, c: &Shape, rows: u32) -> SessionOptions {
     let spread = if args.layers_split {
         Spread::Layers
     } else if args.mixer.is_some() || args.core_share.is_some() || args.shared.is_some() {
@@ -372,8 +372,8 @@ fn read_reference(path: &Path) -> Result<Vec<Vec<(u32, f32)>>, AnyError> {
 fn open<'g>(
     args: &Args,
     gguf: &'g Gguf,
-    c: &Config,
-    w: &'g Weights<'g>,
+    c: &Shape,
+    w: &'g Tensors<'g>,
     prune: Option<PruneSetup>,
     rows: Option<u32>,
 ) -> Result<Session<'g>, AnyError> {
@@ -435,8 +435,8 @@ struct Totals {
 
 fn measure(args: &Args) -> Result<(), AnyError> {
     let gguf = Gguf::open(&args.model)?;
-    let c = Config::from_gguf(&gguf)?.mixture_only()?;
-    let w = Weights::load(&gguf, &c)?;
+    let (architecture, c) = describe(&gguf)?;
+    let w = (architecture.tensors)(&gguf)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     let prune = prune_of(args)?;
     let near = match (&prune, &args.near) {
@@ -582,8 +582,8 @@ fn line(args: &Args, text: &str, t: &Totals) -> String {
 /// router's picks: `near` computes the table of similar experts from it.
 fn calibrate(args: &Args) -> Result<(), AnyError> {
     let gguf = Gguf::open(&args.model)?;
-    let c = Config::from_gguf(&gguf)?.mixture_only()?;
-    let w = Weights::load(&gguf, &c)?;
+    let (architecture, c) = describe(&gguf)?;
+    let w = (architecture.tensors)(&gguf)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     let texts = tokens_of_texts(&tokenizer, &args.texts)?;
     let out = args.out.clone().ok_or("--out FILE is needed")?;
@@ -597,7 +597,7 @@ fn calibrate(args: &Args) -> Result<(), AnyError> {
             session.step(&[Rows { slot: 0, tokens: chunk, direct: true, wanted: Wanted::None }])?;
             // Every layer's record and rows are on the host once the step
             // has ended; the part that routes a layer has its whole record.
-            for layer in 0..c.n_layer {
+            for layer in 0..c.n_layer() {
                 let part = session
                     .parts()
                     .iter()

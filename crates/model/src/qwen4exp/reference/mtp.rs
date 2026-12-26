@@ -22,7 +22,6 @@
 //! the fork does and as the trunk's attention layers do. Up to the dense
 //! limit that is every cell, which is what Strata reads at any length.
 
-use crate::qwen4exp::config::Config;
 use crate::qwen4exp::error::{Error, Result};
 use crate::qwen4exp::weights::{Mixer, MtpWeights, Projection};
 
@@ -312,14 +311,6 @@ impl Reference<'_, '_> {
         }
         Ok(drafts)
     }
-}
-
-/// The configuration of the MTP block of a model as a model of one layer:
-/// what a device part that runs the block alone is built from (the mixture's,
-/// whose block has experts).
-pub(crate) fn mtp_config(c: &Config) -> Config {
-    let feed_forward = vec![c.block_feed_forward.unwrap_or(crate::qwen4exp::FeedForward::Experts)];
-    Config { n_layer: 1, attention_layers: vec![true], ngram: None, feed_forward, ..c.clone() }
 }
 
 /// One of the block's input projections times `n` rows.

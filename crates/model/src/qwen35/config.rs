@@ -10,8 +10,8 @@
 
 use ares_gguf::Gguf;
 
-use crate::dense::shape::{LayerKind, Shape};
 use crate::files::{FileError, Keys, MAX_BLOCKS, vocabulary};
+use crate::pipeline::shape::{FeedForward, LayerKind, Shape};
 use crate::qwen35::error::{Error, Result};
 
 /// The architecture name in `general.architecture` and the prefix of its keys.
@@ -41,9 +41,9 @@ const KNOWN_KEYS: &[&str] = &[
     "nextn_predict_layers",
 ];
 
-/// The parts of the shape a `qwen35` model shares with every dense model: the
-/// dense pipeline's (`crate::dense::shape`), which [`Config::shape`] fills.
-pub use crate::dense::shape::{Attention, Recurrent, Rope};
+/// The parts of the shape a `qwen35` model shares with every other: the
+/// description's (`crate::pipeline::shape`), which [`Config::shape`] fills.
+pub use crate::pipeline::shape::{Attention, Recurrent, Rope};
 
 /// Everything a `qwen35` model is made of that is not a weight.
 #[derive(Clone, Debug, PartialEq)]
@@ -273,7 +273,7 @@ impl Config {
             n_embd: self.n_embd,
             n_stream: 1,
             mixer_rank: 0,
-            ff: vec![self.n_ff; self.n_layer],
+            ff: vec![FeedForward::Dense { ff: self.n_ff }; self.n_layer],
             lookup: None,
             n_vocab: self.n_vocab,
             n_ctx: self.n_ctx,
@@ -311,7 +311,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dense::shape::LayerKind;
+    use crate::pipeline::shape::LayerKind;
 
     /// Qwen3.8-27B's configuration: 64 blocks, every fourth with attention.
     fn config_27b() -> Config {

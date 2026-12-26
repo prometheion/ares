@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use ares_core::GgmlType;
 use ares_gguf::Gguf;
+use ares_model::architectures;
 use ares_model::files::FileError;
 use ares_model::qwen4exp::synthetic::{Synthetic, Types};
 use ares_model::qwen4exp::{
@@ -111,10 +112,10 @@ fn a_model_file_that_carries_its_block_as_the_layer_after_its_own_gives_that_blo
     let experts = Some((GgmlType::Q8_0, GgmlType::F16));
     let gguf = open("carried-model", &model.bytes_merged(experts, true));
     let config = Config::from_gguf(&gguf).expect("config");
-    assert!(MtpWeights::in_model_file(&gguf) && !MtpWeights::is_block_file(&gguf));
+    assert!(architectures::carries_block(&gguf) && !MtpWeights::is_block_file(&gguf));
     let carried = MtpWeights::load(&gguf, &config).expect("the block of the model file");
     let own = open("carried-own", &model.draft_bytes_named(experts, false));
-    assert!(MtpWeights::is_block_file(&own) && !MtpWeights::in_model_file(&own));
+    assert!(MtpWeights::is_block_file(&own) && !architectures::carries_block(&own));
     let alone = MtpWeights::load(&own, &config).expect("the block of a file of its own");
     assert_eq!(carried.fc_hidden.matrix.bytes(), alone.fc_hidden.matrix.bytes());
     assert_eq!(
@@ -124,10 +125,7 @@ fn a_model_file_that_carries_its_block_as_the_layer_after_its_own_gives_that_blo
     let (a, b) = (&carried.layer.ffn_mixer, &alone.layer.ffn_mixer);
     assert_eq!(a.down.bytes(), b.down.bytes());
     assert_eq!(a.inject.map(|m| m.bytes()), b.inject.map(|m| m.bytes()));
-    assert_eq!(
-        carried.expert_places(&gguf).map(|p| p[2].len),
-        alone.expert_places(&own).map(|p| p[2].len)
-    );
+    assert_eq!(carried.layer.moe().down.place().len, alone.layer.moe().down.place().len);
     // Only the block's tensors are the block's.
     assert_eq!(
         MtpWeights::file_bytes(&gguf),
@@ -343,10 +341,9 @@ fn a_block_under_the_forks_names_is_the_packed_block() {
             assert_eq!(ma.up.expert(e).bytes(), mb.up.expert(e).bytes());
             assert_eq!(ma.down.expert(e).bytes(), mb.down.expert(e).bytes());
         }
-        let places = b.expert_places(&named).expect("the experts are in the file");
         let gate = named.tensor(&format!("blk.{}.ffn_gate_exps.weight", config.n_layer));
-        assert_eq!(places[0].base, gate.expect("gate").offset);
-        assert_eq!(places[1].stride, mb.up.expert_bytes());
+        assert_eq!(mb.gate.place().base, gate.expect("gate").offset);
+        assert_eq!(mb.up.place().stride, mb.up.expert_bytes());
 
         // The copies of the embedding and head are not the block's.
         let block = MtpWeights::file_bytes(&named);
@@ -406,7 +403,7 @@ fn a_file_of_the_forks_names_is_a_block_only_as_the_layer_after_the_models() {
 /// layers to the drafters.
 #[test]
 fn a_split_by_layers_counts_the_drafters_on_the_device_with_the_head() {
-    use ares_model::qwen4exp::device::{DeviceMemory, Options, Placement};
+    use ares_model::mixture::{DeviceMemory, Options, Placement};
     use ares_model::qwen4exp::synthetic::Shape;
     // A shape whose experts the device's kernels take (as the runtime's tests make it).
     let shape = Shape {
@@ -433,15 +430,15 @@ fn a_split_by_layers_counts_the_drafters_on_the_device_with_the_head() {
     };
     let model = Synthetic { shape, ..Synthetic::small(19) }.types(Types::Shipped);
     let gguf = open("split-model", &model.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
-    let config = Config::from_gguf(&gguf).expect("config");
-    let weights = Weights::load(&gguf, &config).expect("weights");
-    let n = config.n_layer;
+    let (architecture, shape) = ares_model::mixture::describe(&gguf).expect("a mixture");
+    let tensors = (architecture.tensors)(&gguf).expect("tensors");
+    let n = shape.n_layer();
     let memory = |budget: u64| DeviceMemory::cuda(budget, 46);
     let (plain, drafters) = (Options::default(), 4096u64);
     let with = Options { drafter_bytes: drafters, ..Options::default() };
     // The least budget on which all layers and the head fit one device, by halving.
     let fits =
-        |budget: u64| Placement::at(&config, &weights, &plain, &[memory(budget)], &[0, n]).is_ok();
+        |budget: u64| Placement::at(&shape, &tensors, &plain, &[memory(budget)], &[0, n]).is_ok();
     let (mut lo, mut hi) = (0u64, 16u64 << 30);
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
@@ -449,11 +446,11 @@ fn a_split_by_layers_counts_the_drafters_on_the_device_with_the_head() {
     }
     // A budget with a few slots' room beside that: less than the experts take.
     let alone =
-        Placement::at(&config, &weights, &plain, &[memory(hi + (1 << 20))], &[0, n]).unwrap();
+        Placement::at(&shape, &tensors, &plain, &[memory(hi + (1 << 20))], &[0, n]).unwrap();
     let room = alone.devices[0].slots.min(alone.devices[0].experts / 2);
     let budget = hi + room;
     let one = |opts: &Options| {
-        Placement::at(&config, &weights, opts, &[memory(budget)], &[0, n]).unwrap().devices[0].slots
+        Placement::at(&shape, &tensors, opts, &[memory(budget)], &[0, n]).unwrap().devices[0].slots
     };
     assert_eq!(one(&plain), room);
     assert_eq!(one(&with), room - drafters, "the head's device has the drafters' bytes less room");
@@ -464,7 +461,7 @@ fn a_split_by_layers_counts_the_drafters_on_the_device_with_the_head() {
     let all_experts = alone.devices[0].experts;
     // The least budget on which two devices hold half of their layers' experts each.
     let worst = |opts: &Options, budget: u64| {
-        Placement::plan(&config, &weights, opts, &[memory(budget); 2])
+        Placement::plan(&shape, &tensors, opts, &[memory(budget); 2])
             .map_or(0.0, |p| p.devices.iter().map(|d| d.slot_share()).fold(f64::INFINITY, f64::min))
     };
     let (mut lo, mut hi) = (0u64, budget);
@@ -475,7 +472,7 @@ fn a_split_by_layers_counts_the_drafters_on_the_device_with_the_head() {
     let budget = hi;
     let with = Options { drafter_bytes: all_experts / 8, ..Options::default() };
     let two =
-        |opts: &Options| Placement::plan(&config, &weights, opts, &[memory(budget); 2]).unwrap();
+        |opts: &Options| Placement::plan(&shape, &tensors, opts, &[memory(budget); 2]).unwrap();
     let (a, b) = (two(&plain), two(&with));
     assert!(a.devices[1].head && b.devices[1].head, "the last device takes the head");
     assert!(
@@ -488,17 +485,17 @@ fn a_split_by_layers_counts_the_drafters_on_the_device_with_the_head() {
     // the runtime takes there before the model opens: what it has for slots is that less.
     let (rows, k) = (4096u32, n / 2);
     let at = |opts: &Options| {
-        Placement::at(&config, &weights, opts, &[memory(1 << 30); 2], &[0, k, n]).unwrap()
+        Placement::at(&shape, &tensors, opts, &[memory(1 << 30); 2], &[0, k, n]).unwrap()
     };
     let (narrow, wide) = (at(&plain), at(&Options { max_rows: rows, ..Options::default() }));
-    let inbox = 2 * u64::from(rows - plain.max_rows) * (config.n_stream * config.n_embd) as u64 * 4;
+    let inbox = 2 * u64::from(rows - plain.max_rows) * shape.wide() as u64 * 4;
     let grew = |d: usize| wide.devices[d].step - narrow.devices[d].step;
     // The scratch of both parts grows alike with the rows (no head's logits per row here).
     assert!(grew(1) >= grew(0) + inbox, "{} against {} and the inbox's {inbox}", grew(1), grew(0));
     let gap = |p: &Placement| (p.devices[0].slot_share() - p.devices[1].slot_share()).abs();
     let kept = Placement::at(
-        &config,
-        &weights,
+        &shape,
+        &tensors,
         &with,
         &[memory(budget); 2],
         &[0, a.devices[0].layers.end, n],

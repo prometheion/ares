@@ -104,7 +104,7 @@ fn sizes_of(backend: Backend) -> Result<Vec<(u32, u64)>, LoadError> {
         seen.map_or(reported, |seen| seen.total.max(reported))
     };
     Ok(match backend {
-        Backend::Cuda | Backend::Hip => super::devices::native_devices(backend)?
+        Backend::Cuda | Backend::Hip => super::no_gpu::native_devices(backend)?
             .iter()
             .map(|info| (info.ordinal, whole(Some(info.pci), info.total_memory)))
             .collect(),

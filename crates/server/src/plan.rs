@@ -424,9 +424,11 @@ impl LoadOptions {
     pub fn open_model(&self) -> Result<Gguf, ares_gguf::Error> {
         match &self.ngram_table {
             None => Gguf::open(&self.model),
-            Some(NgramTable::File(file)) => {
-                Gguf::open_replacing(&self.model, file, &[ares_model::qwen4exp::NGRAM_TABLE])
-            }
+            Some(NgramTable::File(file)) => Gguf::open_replacing(
+                &self.model,
+                file,
+                &[ares_model::pipeline::shape::Lookup::TABLE],
+            ),
             Some(NgramTable::Type(ty)) => Err(ares_gguf::Error::Invalid {
                 path: self.model.clone(),
                 what: format!(

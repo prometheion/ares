@@ -32,15 +32,15 @@ use super::placement::{MARGIN, PartPlan, Placement};
 use super::prune::{self, PruneMask};
 use crate::blocks::rows::HostTable;
 use crate::mixture::backend::prelude::*;
-use crate::qwen4exp::Config;
-use crate::qwen4exp::weights::Weights;
+use crate::pipeline::{Shape, Tensors};
 
 /// Opens the part of device `index` (`device`, booked in `ledger`) as
 /// `placement` places it, with the token rows it stages a step's rows from.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open_part<B: MixtureGpu>(
-    c: &Config,
-    w: &Weights<'_>,
+    name: &'static str,
+    c: &Shape,
+    w: &Tensors<'_>,
     opts: &Options,
     placement: &Placement,
     index: usize,
@@ -49,7 +49,7 @@ pub(super) fn open_part<B: MixtureGpu>(
     rows: &Arc<HostTable>,
 ) -> Result<Part<B>, ModelError> {
     let PartPlan { role, first, shares, head, peers } = placement.part(c, index);
-    let setup = PartSetup { index, role, first, shares, head, peers, device, ledger };
+    let setup = PartSetup { name, index, role, first, shares, head, peers, device, ledger };
     let mut part = Part::open(c, w, opts, setup)?;
     part.set_token_rows(rows.clone());
     Ok(part)
@@ -59,7 +59,7 @@ pub(super) fn open_part<B: MixtureGpu>(
 /// less what the store keeps besides its slots (its tables and the host
 /// shares the CPU computes through) and the margin the placement counts, and
 /// at most `opts.slot_bytes`.
-pub(super) fn slot_room(free: u64, layout: &Layout, c: &Config, opts: &ModelOptions) -> u64 {
+pub(super) fn slot_room(free: u64, layout: &Layout, c: &Shape, opts: &ModelOptions) -> u64 {
     let layers = layout.specs.len() as u64;
     let tables = 4 * layers * c.experts().count as u64;
     let shares = match opts.serve {
@@ -81,7 +81,7 @@ pub(super) fn slot_room(free: u64, layout: &Layout, c: &Config, opts: &ModelOpti
 /// passes (#322).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn store_config(
-    c: &Config,
+    c: &Shape,
     opts: &ModelOptions,
     layout: &Layout,
     placement: &Placement,
@@ -120,7 +120,7 @@ pub(super) fn open_feed<B: MixtureGpu>(
     boards: Vec<Arc<Board<B>>>,
     placement: &Placement,
     layout: &Layout,
-    c: &Config,
+    c: &Shape,
     opts: &ModelOptions,
     device: &B::Device,
 ) -> Result<FeedAndMask<B>, ModelError> {
@@ -130,7 +130,7 @@ pub(super) fn open_feed<B: MixtureGpu>(
     feed.set_read_ahead(opts.read_ahead);
     let mask = match opts.part.prune {
         Some(_) => {
-            let mask = Arc::new(PruneMask::new(device, c.n_layer, c.experts().count)?);
+            let mask = Arc::new(PruneMask::new(device, c.n_layer(), c.experts().count)?);
             feed.set_prune(mask.clone(), prune::owners(placement, c), c.experts().count);
             Some(mask)
         }
@@ -176,7 +176,7 @@ impl Peer {
 pub(super) fn connect<B: MixtureGpu>(
     part: &mut Part<B>,
     placement: &Placement,
-    c: &Config,
+    c: &Shape,
     index: usize,
     peers: &[Peer],
 ) -> Result<(), ModelError> {
@@ -216,7 +216,7 @@ pub(super) fn connect<B: MixtureGpu>(
 pub(super) fn connect_all<B: MixtureGpu>(
     parts: &mut [Part<B>],
     placement: &Placement,
-    c: &Config,
+    c: &Shape,
 ) -> Result<(), ModelError> {
     let Some(tensor) = &placement.tensor else { return Ok(()) };
     for (index, part) in parts.iter_mut().enumerate() {

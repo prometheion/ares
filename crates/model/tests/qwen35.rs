@@ -94,12 +94,12 @@ fn the_next_token_block_is_part_of_the_table_but_not_of_the_model() {
     });
 }
 
-/// The dense pipeline reads the model's tensors by role (`ares_model::dense::Tensors`): each
+/// The dense pipeline reads the model's tensors by role (`ares_model::pipeline::Tensors`): each
 /// role is the tensor of the file it names, the same bytes, and the MTP block keeps its own.
 #[test]
 fn the_tensors_by_role_are_the_files_tensors() {
-    use ares_model::dense::{MixerTensors, Tensors};
     use ares_model::files::Matrix;
+    use ares_model::pipeline::{MixerTensors, Tensors};
     let same = |a: &Matrix<'_>, b: &Matrix<'_>| {
         std::ptr::eq(a.bytes(), b.bytes()) && (a.rows(), a.cols()) == (b.rows(), b.cols())
     };
@@ -113,9 +113,10 @@ fn the_tensors_by_role_are_the_files_tensors() {
             for (role, file) in t.layers.iter().zip(&w.layers) {
                 assert_eq!(role.mixer_norm, file.block.attn_norm);
                 assert_eq!(role.ffn_norm, file.block.post_attention_norm);
-                assert!(same(&role.ffn.gate, &file.block.ffn_gate));
-                assert!(same(&role.ffn.up, &file.block.ffn_up));
-                assert!(same(&role.ffn.down, &file.block.ffn_down));
+                let ffn = role.ffn.dense();
+                assert!(same(&ffn.gate, &file.block.ffn_gate));
+                assert!(same(&ffn.up, &file.block.ffn_up));
+                assert!(same(&ffn.down, &file.block.ffn_down));
                 match (&role.mixer, &file.mixer) {
                     (MixerTensors::Recurrent(r), Mixer::Recurrent(f)) => {
                         assert!(same(&r.qkv, &f.qkv) && same(&r.gate, &f.gate));

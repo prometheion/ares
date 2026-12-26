@@ -21,11 +21,11 @@ use std::path::PathBuf;
 
 use ares_cuda::{Device, Wait};
 use ares_gguf::Gguf;
-use ares_model::qwen4exp::device::{
+use ares_model::mixture::{
     LayerOut, ModelOptions, Options, Probe, Rows, Session, SessionOptions, Spread, Wanted,
-    profile_key,
+    describe, profile_key,
 };
-use ares_model::qwen4exp::{Config, Weights};
+use ares_model::pipeline::{Shape, Tensors};
 use ares_runtime::expert_store::{ExpertProfile, Serve};
 use ares_tokenizer::{EncodeOptions, Tokenizer};
 
@@ -146,8 +146,8 @@ struct Run {
 fn open<'g>(
     args: &Args,
     gguf: &'g Gguf,
-    c: &Config,
-    w: &'g Weights<'g>,
+    c: &Shape,
+    w: &'g Tensors<'g>,
 ) -> Result<Session<'g>, AnyError> {
     let devices: Vec<Device> =
         args.devices.iter().map(|d| Device::open(*d, Wait::Spin)).collect::<Result<_, _>>()?;
@@ -270,8 +270,8 @@ fn compare(first: &Run, again: &Run, label: &str) {
 fn main() -> Result<(), AnyError> {
     let args = parse()?;
     let gguf = Gguf::open(&args.model)?;
-    let c = Config::from_gguf(&gguf)?;
-    let w = Weights::load(&gguf, &c)?;
+    let (architecture, c) = describe(&gguf)?;
+    let w = (architecture.tensors)(&gguf)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     let texts: Vec<Vec<u32>> = args
         .texts

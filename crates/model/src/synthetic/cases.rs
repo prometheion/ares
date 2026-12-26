@@ -6,7 +6,7 @@ use ares_gguf::Gguf;
 
 use super::{muse_glimmer as muse, qwen4exp as qwen4};
 use crate::dense::reference::{self, Trace};
-use crate::dense::{GateTensors, MixerTensors, Shape, Tensors};
+use crate::pipeline::{GateTensors, MixerTensors, Shape, Tensors};
 use crate::{architectures, muse_glimmer, qwen4exp, qwen35};
 
 /// A made-up model of an architecture.
@@ -42,7 +42,7 @@ impl Case {
         matches!(self.held_to, HeldTo::Architecture(_))
     }
 
-    /// The description of the dense model whose file is open as `gguf`.
+    /// The description of the model whose file is open as `gguf`.
     pub fn describe<'g>(&self, gguf: &'g Gguf) -> (Shape, Tensors<'g>) {
         let architecture = architectures::of(gguf).unwrap();
         let mut shape = (architecture.shape)(gguf).unwrap();

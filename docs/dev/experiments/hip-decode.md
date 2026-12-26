@@ -1,0 +1,79 @@
+# Decode of the 35B through HIP on an RX 9070 XT
+
+A tester's RX 9070 XT (#514) at `f2184fe`, 2026-12-25: Qwen4-35B-A3B UD-Q4_K_XL, `--drafters mtp
+--context 32768 --ram 20G`, three requests of 800 tokens at most, each server twice. Nothing here was
+run on an AMD card by us: what is not in the tester's logs is computed from them, and says so.
+
+| | HIP | Vulkan |
+| --- | ---: | ---: |
+| Prompt of 7 499 tokens, tokens/s | 2 159, 2 171 | 1 654, 1 671 |
+| Decode, tokens/s | 52 to 59 | 60 to 70 |
+| Load, s | 14, 14 | 22, 21 |
+| Experts in VRAM | 5 200 | 5 840 |
+| VRAM taken, GiB | 14.0 | 15.1 |
+
+## Where a round went (HIP)
+
+A round is a step that drafts and a step that verifies. Of its 42.5 ms, 4.7 drafted. The load had
+priced the verifying step at 20.8 ms without misses, and it took 37.8: **17 ms a round belong to its
+40 misses**, 0.4 ms each. The layers waited 4 to 6 ms of them for the CPU's sums; the log names no
+owner for the other 11 to 13. Launching the kernels is about 0.8 ms (computed: 1 300 launches at the
+0.6 us a launch that graphs saved the 0.8B). Vulkan's round was 5 to 7 ms shorter (computed).
+
+## Causes
+
+1. **The load priced experts in RAM wrongly.** The log: "one read where it lies costs a layer of one
+   row 50 us, served over the link 5 us (its upload 79 us), on the CPU 77 us". Nothing is served in
+   less than its upload. The probe launched the experts' kernels before the upload and took for the
+   price how long they waited. AMD's kernels do not wait (#546), so it timed kernels that had ended
+   without the expert. Reading in place lost to that number, though it was the cheapest way.
+2. **An upload was priced at 2.0 to 4.7 ms** while decoding, against 79 to 142 us at the load: the host
+   timed it when it next looked. So every miss went to the CPU.
+3. **640 experts fewer in VRAM.** HIP keeps CUDA's reserve for the desktop of a card with a display, a
+   16th of the memory (1 019 MiB here); Vulkan keeps none. HIP's own scratch memory and queues are
+   0.2 GiB more. By the plan's prices that is 1.7 ms a round, by what a miss really cost up to 7.5
+   (computed).
+4. **The split at the experts**: 40 times a step the host waits for a route record and hands over.
+   What that costs on the card is not known: HIP's profile has no times of the device.
+
+## What was built
+
+- The probe launches the kernels behind the upload where a step is split at the experts, as the step
+  does. With the tester's other numbers the load then decides for reading in place.
+- `--step-profile` says what the host of a mixture did, how the misses were served, and how many steps
+  only drafted.
+- `ARES_TEST_HIP_AHEAD=1`: layers that need nothing of the host are not split, and with
+  `ARES_TEST_HIP_GRAPHS=1` the pieces of a step that hold only such layers are recorded as graphs.
+  Switches, since only a card can say whether they gain anything.
+
+**On CUDA with the same split** (RTX 4070, IQ3_XXS, `ARES_TEST_SPLIT_EXPERTS=1`, the experts beyond
+VRAM read in RAM; run in the order split, ahead, ahead, split, with two runs with graphs in the middle,
+builds beside it, load 8 falling to 4), median ms:
+
+| | a row | a window of 4 |
+| --- | ---: | ---: |
+| split at every layer | 10.5, 9.0 | 21.2, 17.1 |
+| layers that need nothing of the host enqueued whole | 8.9, 8.9 | 15.5, 15.3 |
+
+- In the second line about 34 of the 40 layers of a window ran ahead. A part of the gain is not the
+  split's: the store then reads the experts of no tier into RAM, so no step waits for the drive. The
+  server's replies were no faster beyond the noise.
+- The logits of split and ahead are the same to the bit (49 rows). They are so too on kernels built to
+  look once for an expert, as AMD's do, which give NaN for one that was not handed over before their
+  launch.
+- **Graphs are not measured.** A third run had them switched on, but a step was recorded only where all
+  40 layers ran ahead, and few did: its log counts some 90 recorded steps of more than 500, most of
+  them before the timed ones, and does not say whether a compared row came from one.
+
+**Why so few steps were graphs, and what changed.** A layer runs ahead only while its tiers have a place
+for each of its 256 experts and for the 8 that the reserve keeps free. The tester's layers have 130 in
+VRAM and 139 in RAM, 5 more than that. The balance between the layers moves slots by their worth, and
+his log shows 8 given up by one layer within seconds: such a layer is never complete again. So
+
+- with `ARES_TEST_HIP_AHEAD=1` the balance leaves a layer that room;
+- the pieces of a step (1 to 8 layers) are recorded one by one, and one layer that needs the host keeps
+  only its own piece from being a graph;
+- the step profile says how many layers a step enqueued ahead and how many as graphs.
+
+What these give on an AMD card is not measured yet: [step 7](../hip-testing.md#7-the-decode-of-the-mixture)
+of the tests asks for it.

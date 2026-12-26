@@ -90,7 +90,7 @@ pub(crate) fn table_type(options: &LoadOptions) -> Option<ares_core::GgmlType> {
         NgramTable::Type(ty) => Some(*ty),
         NgramTable::File(path) => {
             let file = ares_gguf::Gguf::open_alone(path).ok()?;
-            Some(file.tensor(ares_model::qwen4exp::NGRAM_TABLE)?.ty)
+            Some(file.tensor(ares_model::pipeline::shape::Lookup::TABLE)?.ty)
         }
     }
 }

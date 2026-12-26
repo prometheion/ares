@@ -313,7 +313,7 @@ impl<B: Gpu> Part<B> {
     }
 
     /// Norms the embedding rows of the step at `x` in place, without a weight, for a model whose
-    /// embeddings pass through a norm before the first layer ([`crate::dense::Shape::embedding_norm`]).
+    /// embeddings pass through a norm before the first layer ([`crate::pipeline::Shape::embedding_norm`]).
     pub(crate) fn norm_embedding(
         &self,
         env: &StepEnv<'_, B>,

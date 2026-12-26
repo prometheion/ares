@@ -16,7 +16,7 @@ use ares_model::dense::{
     Wanted as DenseWanted,
 };
 use ares_model::lora::{LoraSet, PairKind};
-use ares_model::qwen4exp::device::{
+use ares_model::mixture::{
     InRam, ModelOptions, Options as MixOptions, Rows as MixRows, Session as MixSession,
     SessionOptions, Spread as MixSpread, Wanted as MixWanted,
 };
@@ -389,7 +389,7 @@ fn mixture_lora(merged_tensors: bool, precision: Precision) {
     let prompt: Vec<u32> = (0..8).map(|i| (i * 5 + 1) as u32 % 128).collect();
     let run = |gguf: &Gguf, lora: Option<Arc<LoraSet>>| -> Vec<Vec<f32>> {
         let config = Config::from_gguf(gguf).unwrap();
-        let weights = Weights::load(gguf, &config).unwrap();
+        let (shape, tensors) = common::described(gguf);
         let opts = ModelOptions {
             part: MixOptions {
                 precision,
@@ -411,7 +411,7 @@ fn mixture_lora(merged_tensors: bool, precision: Precision) {
             SessionOptions { model: opts, ram_tier: Some(64 << 20), ..SessionOptions::default() };
         let device = ares_cuda::Device::open(0, ares_cuda::Wait::Block).unwrap();
         let mut session =
-            MixSession::open(gguf, &config, &weights, vec![device], session_opts).unwrap();
+            MixSession::open(gguf, &shape, &tensors, vec![device], session_opts).unwrap();
         let n_expert = config.experts().count as u32;
         session.fill(&mut |_| (0..n_expert).collect()).unwrap();
         let _ = session
@@ -508,7 +508,7 @@ fn mixture_lora_on_stream_mixers_matches_its_merged_weights_in_wide_steps() {
             (0..steps.iter().sum::<usize>() as u32).map(|i| (i * 5 + 1) % vocab).collect();
         let run = |gguf: &Gguf, lora: Option<Arc<LoraSet>>| -> Vec<Vec<f32>> {
             let config = Config::from_gguf(gguf).unwrap();
-            let weights = Weights::load(gguf, &config).unwrap();
+            let (shape, tensors) = common::described(gguf);
             let opts = ModelOptions {
                 part: MixOptions {
                     precision: Precision::Exact,
@@ -535,7 +535,7 @@ fn mixture_lora_on_stream_mixers_matches_its_merged_weights_in_wide_steps() {
             };
             let device = ares_cuda::Device::open(0, ares_cuda::Wait::Block).unwrap();
             let mut session =
-                MixSession::open(gguf, &config, &weights, vec![device], session_opts).unwrap();
+                MixSession::open(gguf, &shape, &tensors, vec![device], session_opts).unwrap();
             let n_expert = config.experts().count as u32;
             session.fill(&mut |_| (0..n_expert).collect()).unwrap();
             let mut logits = Vec::new();

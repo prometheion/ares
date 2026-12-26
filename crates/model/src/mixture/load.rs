@@ -27,13 +27,18 @@ use ares_runtime::ModelError;
 use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gather};
 use crate::blocks::head::runs_of;
 use crate::blocks::invalid;
+use crate::files::Matrix;
 use crate::lora::LoraSet;
 use crate::mixture::backend::prelude::*;
-use crate::pipeline::weights::{Arena, LoraEmbed, LoraGroup, NO_LORA};
-use crate::qwen4exp::Config;
-use crate::qwen4exp::weights::{
-    Layer, Matrix, Mixer, MtpWeights, Projection, RecurrentWeights, StreamMixer, Weights,
+use crate::pipeline::Shape;
+use crate::pipeline::tensors::{
+    Columns, ExpertTensors, FfnTensors, GateTensors, InboundTensors, LayerStreams, LayerTensors,
+    MixerTensors, RecurrentTensors, StreamMixerTensors, StreamsBlockTensors, Tensors,
 };
+use crate::pipeline::weights::{Arena, LoraEmbed, LoraGroup, NO_LORA};
+
+#[cfg(test)]
+mod pinned;
 
 /// What a part is to the residual streams of the model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +68,7 @@ pub struct LayerShare {
 
 impl LayerShare {
     /// The whole of layer `layer`.
-    pub fn whole(c: &Config, layer: usize) -> Self {
+    pub fn whole(c: &Shape, layer: usize) -> Self {
         let heads =
             if c.is_attention(layer) { c.attention.n_head_kv } else { c.recurrent.n_k_heads };
         Self { heads: 0..heads as u32, shared: true }
@@ -147,19 +152,44 @@ const BORROWED: u64 = u64::MAX;
 
 /// The ranges of the value heads that read the key heads `keys`, each head
 /// `per_head` items wide.
-fn value_ranges(c: &Config, keys: &Range<usize>, per_head: usize) -> Vec<Range<usize>> {
+fn value_ranges(c: &Shape, keys: &Range<usize>, per_head: usize) -> Vec<Range<usize>> {
     arena::value_ranges(c.recurrent.n_k_heads, c.recurrent.n_v_heads, keys, per_head)
 }
 
 /// The key heads a recurrent layer can be cut at: the fewest whose value
 /// columns are whole blocks of the output projection's type.
-pub(crate) fn key_head_unit(c: &Config, r: &RecurrentWeights<'_>) -> usize {
-    let (block, head) = (r.out.ty().block_values() as usize, c.recurrent.head_dim);
+pub(crate) fn key_head_unit(c: &Shape, r: &RecurrentTensors<'_>) -> usize {
+    let (block, head) = (r.out.ty().block_values() as usize, c.recurrent.head_v_dim);
     let mut unit = 1;
     while !(unit * head).is_multiple_of(block) && unit < c.recurrent.n_k_heads {
         unit += 1;
     }
     unit
+}
+
+/// The shape of the routed experts `moe`, of which a token uses `used`: the number and the sizes are
+/// those of the matrices, as `mtp::block_shape` says them of a draft block.
+pub(super) fn expert_shape(moe: &ExpertTensors<'_>, used: usize) -> ExpertShape {
+    let gate = moe.gate.expert(0);
+    ExpertShape {
+        n_embd: gate.cols() as u32,
+        n_ff: gate.rows() as u32,
+        n_experts: moe.gate.n_expert() as u32,
+        top_k: used as u32,
+        gate_ty: moe.gate.ty(),
+        down_ty: moe.down.ty(),
+    }
+}
+
+/// The stream mixers of a layer of a mixture, whose residual has several streams
+/// ([`Shape::check_mixture`](crate::pipeline::Shape::check_mixture)).
+pub(super) fn streams_of<'a, 'g>(w: &'a LayerTensors<'g>) -> &'a LayerStreams<'g> {
+    w.streams.as_ref().expect("a residual of several streams has mixers in every layer")
+}
+
+/// The stream mixer in front of the head of a mixture.
+pub(super) fn head_mixer_of<'a, 'g>(w: &'a Tensors<'g>) -> &'a StreamMixerTensors<'g> {
+    w.head_mixer.as_ref().expect("a residual of several streams has a mixer in front of the head")
 }
 
 /// An arena being laid out: what goes where (`pipeline/weights.rs`), every matrix in the
@@ -197,13 +227,13 @@ impl<'g> Layout<'g> {
     /// narrower layer of the same kind.
     fn recurrent(
         &mut self,
-        c: &Config,
-        r: &RecurrentWeights<'g>,
+        c: &Shape,
+        r: &RecurrentTensors<'g>,
         heads: Range<usize>,
     ) -> Result<RecurrentW, ModelError> {
         let rc = &c.recurrent;
         let whole = heads == (0..rc.n_k_heads);
-        let (s, kd) = (rc.head_dim, rc.key_dim());
+        let (s, kd) = (rc.head_v_dim, rc.key_dim());
         let values = value_ranges(c, &heads, s);
         let per_head = value_ranges(c, &heads, 1);
         // q of the key heads, k of the key heads, v of their value heads.
@@ -244,7 +274,7 @@ impl<'g> Layout<'g> {
         self.matrix(m)
     }
 
-    fn mixer(&mut self, m: &StreamMixer<'g>) -> StreamMixerW {
+    fn mixer(&mut self, m: &StreamMixerTensors<'g>) -> StreamMixerW {
         StreamMixerW {
             norm: self.floats(&m.norm),
             down: self.exact_matrix(&m.down),
@@ -255,23 +285,24 @@ impl<'g> Layout<'g> {
 
     fn layer(
         &mut self,
-        c: &Config,
+        c: &Shape,
         layer: usize,
-        w: &Layer<'g>,
+        w: &LayerTensors<'g>,
         role: Role,
         share: &LayerShare,
     ) -> Result<LayerW, ModelError> {
         let name = |what: &str| format!("blk.{layer}.{what}");
         let streams = role != Role::Worker;
         let mixers = if streams {
-            Some((self.mixer(&w.attn_mixer), self.mixer(&w.ffn_mixer)))
+            let LayerStreams { mixer, ffn } = streams_of(w);
+            Some((self.mixer(mixer), self.mixer(ffn)))
         } else {
             None
         };
         let heads = share.heads.start as usize..share.heads.end as usize;
         let core = match &w.mixer {
             _ if heads.is_empty() => MixerW::Empty,
-            Mixer::Recurrent(r) => {
+            MixerTensors::Recurrent(r) => {
                 let unit = key_head_unit(c, r);
                 if heads.end > c.recurrent.n_k_heads
                     || !heads.start.is_multiple_of(unit)
@@ -285,7 +316,7 @@ impl<'g> Layout<'g> {
                 }
                 MixerW::Recurrent(self.recurrent(c, r, heads)?)
             }
-            Mixer::Attention(_) if heads != (0..c.attention.n_head_kv) => {
+            MixerTensors::Attention(_) if heads != (0..c.attention.n_head_kv) => {
                 return Err(invalid(format!(
                     "{}: the KV heads {heads:?} of {}; an attention layer is not cut between \
                      devices yet",
@@ -293,36 +324,43 @@ impl<'g> Layout<'g> {
                     c.attention.n_head_kv
                 )));
             }
-            Mixer::Attention(a) => {
+            MixerTensors::Attention(a) => {
                 // In this order: the arena lays the norms out as they come.
                 let (q, k, v, out) =
                     (self.matrix(&a.q), self.matrix(&a.k), self.matrix(&a.v), self.matrix(&a.out));
-                let (iq, ik) = (self.matrix(&a.indexer_q), self.matrix(&a.indexer_k));
-                let (q_norm, k_norm) = (self.floats(&a.q_norm), self.floats(&a.k_norm));
-                let indexer = IndexerW {
-                    q: iq,
-                    k: ik,
-                    q_norm: self.floats(&a.indexer_q_norm),
-                    k_norm: self.floats(&a.indexer_k_norm),
+                let gate = match &a.gate {
+                    GateTensors::InQuery => GateW::InQuery,
+                    GateTensors::Own(gate) => GateW::Own(self.matrix(gate)),
+                    GateTensors::None => GateW::None,
                 };
+                let ix = a.indexer.as_ref();
+                let ix = ix.map(|ix| (self.matrix(&ix.q), self.matrix(&ix.k), ix));
+                let q_norm = a.q_norm.as_ref().map(|norm| self.floats(norm));
+                let k_norm = a.k_norm.as_ref().map(|norm| self.floats(norm));
+                let indexer = ix.map(|(q, k, ix)| IndexerW {
+                    q,
+                    k,
+                    q_norm: self.floats(&ix.q_norm),
+                    k_norm: self.floats(&ix.k_norm),
+                });
                 let ac = &c.attention;
                 MixerW::Attention(AttentionW {
                     n_head: ac.n_head as u32,
                     n_kv: ac.n_head_kv as u32,
                     q,
-                    gate: GateW::InQuery,
+                    gate,
                     k,
                     v,
                     out,
-                    q_norm: Some(q_norm),
-                    k_norm: Some(k_norm),
-                    rope: true,
-                    normal_rope: false,
-                    indexer: Some(indexer),
+                    q_norm,
+                    k_norm,
+                    rope: c.rotates(layer),
+                    normal_rope: ac.rope.normal,
+                    indexer,
                 })
             }
         };
-        let moe = w.moe();
+        let moe = w.ffn.experts();
         if moe.gate.ty() != moe.up.ty() {
             return Err(invalid(format!(
                 "{}: gate is {} and up is {}; the expert kernels take one type for both",
@@ -331,14 +369,7 @@ impl<'g> Layout<'g> {
                 moe.up.ty()
             )));
         }
-        let shape = ExpertShape {
-            n_embd: c.n_embd as u32,
-            n_ff: c.experts().ff as u32,
-            n_experts: c.experts().count as u32,
-            top_k: c.experts().used as u32,
-            gate_ty: moe.gate.ty(),
-            down_ty: moe.down.ty(),
-        };
+        let shape = expert_shape(moe, c.experts().used);
         shape.check()?;
         let mut router_range =
             if streams { self.arena.range(&moe.router) } else { WeightRange::Any };
@@ -363,26 +394,27 @@ impl<'g> Layout<'g> {
                 Some(self.floats(&values))
             }
         };
-        let largest = moe.shared_gate_inp.iter().fold(0.0f32, |m, v| {
+        let largest = moe.shared.scale.iter().fold(0.0f32, |m, v| {
             // A value that is not a number counts as beyond every range.
             if v.is_nan() { f32::INFINITY } else { m.max(v.abs()) }
         });
+        let FfnTensors { gate, up, down } = &moe.shared.ffn;
         let shared = share.shared.then(|| SharedW {
             inp: Mat {
                 ty: GgmlType::F32,
                 n_in: c.n_embd as u32,
                 n_out: 1,
-                at: self.floats(&moe.shared_gate_inp),
+                at: self.floats(&moe.shared.scale),
                 layout: WeightLayout::File,
                 range: WeightRange::of_largest(largest),
                 lora: NO_LORA,
             },
-            gate: self.matrix(&moe.shared_gate),
-            up: self.matrix(&moe.shared_up),
-            down: self.matrix(&moe.shared_down),
+            gate: self.matrix(gate),
+            up: self.matrix(up),
+            down: self.matrix(down),
         });
         let moe = MoeW { shape, router, router_range, shared };
-        let ngram = w.ngram.as_ref().filter(|_| streams).map(|g| NgramW {
+        let ngram = w.lookup.as_ref().filter(|_| streams).map(|g| NgramW {
             key: self.exact_matrix(&g.key),
             value: self.exact_matrix(&g.value),
             norm_key: self.floats(&g.norm_key),
@@ -395,17 +427,17 @@ impl<'g> Layout<'g> {
 
     /// The final mixer and the head, its rows in the order of a head view
     /// when one orders them (`blocks/head.rs`).
-    fn head(&mut self, w: &Weights<'g>, order: Option<&[u32]>) -> HeadW {
+    fn head(&mut self, w: &Tensors<'g>, order: Option<&[u32]>) -> HeadW {
         HeadW {
-            mixer: self.mixer(&w.output_mixer),
+            mixer: self.mixer(head_mixer_of(w)),
             output: match order {
-                Some(order) => self.rows(&w.output, runs_of(order)),
-                None => self.matrix(&w.output),
+                Some(order) => self.rows(w.head(), runs_of(order)),
+                None => self.matrix(w.head()),
             },
         }
     }
 
-    fn mtp_in(&mut self, w: &MtpWeights<'g>) -> Result<MtpInW, ModelError> {
+    fn mtp_in(&mut self, w: &InboundTensors<'g>) -> Result<MtpInW, ModelError> {
         Ok(MtpInW {
             norm_embedding: self.floats(&w.norm_embedding),
             norm_hidden: self.floats(&w.norm_hidden),
@@ -416,7 +448,7 @@ impl<'g> Layout<'g> {
 
     /// One of an MTP block's input projections: the matrix, or its columns
     /// when it shares its rows with the other one.
-    fn projection(&mut self, p: &Projection<'g>) -> Result<Mat, ModelError> {
+    fn projection(&mut self, p: &Columns<'g>) -> Result<Mat, ModelError> {
         if p.columns.len() == p.matrix.cols() {
             return Ok(self.matrix(&p.matrix));
         }
@@ -427,8 +459,8 @@ impl<'g> Layout<'g> {
 /// Bytes of what a part of `role` holds of layer `layer` in an arena, with the `lora` adapters'
 /// pairs of its matrices (and, in layer 0 of a part that is not a worker, the embedding's).
 pub(crate) fn layer_bytes(
-    c: &Config,
-    w: &Weights<'_>,
+    c: &Shape,
+    w: &Tensors<'_>,
     lora: Option<&Arc<LoraSet>>,
     layer: usize,
     role: Role,
@@ -444,7 +476,7 @@ pub(crate) fn layer_bytes(
 
 /// Bytes of the final mixer and the output head in an arena, with the `lora` adapters' pairs of
 /// the head.
-pub(crate) fn head_bytes(w: &Weights<'_>, lora: Option<&Arc<LoraSet>>) -> u64 {
+pub(crate) fn head_bytes(w: &Tensors<'_>, lora: Option<&Arc<LoraSet>>) -> u64 {
     let mut layout = Layout { arena: Arena::sizing(lora.cloned()) };
     layout.head(w, None);
     layout.arena.len.next_multiple_of(ALIGN)
@@ -516,13 +548,14 @@ impl<B: MixtureGpu> DeviceWeights<B> {
     /// Lays out and uploads what a part of `role` holds of the layers from
     /// `first` on (`shares` says what of each), and the final mixer and the
     /// output head when `head` is set (its rows in `order` when a head view
-    /// orders them), after reserving them in the ledger.
+    /// orders them), after reserving them in the ledger under the architecture's `name`.
     #[allow(clippy::too_many_arguments)]
     pub fn load(
+        name: &str,
         device: &B::Device,
         ledger: &mut Ledger,
-        c: &Config,
-        w: &Weights<'_>,
+        c: &Shape,
+        w: &Tensors<'_>,
         role: Role,
         first: usize,
         shares: &[LayerShare],
@@ -547,7 +580,7 @@ impl<B: MixtureGpu> DeviceWeights<B> {
         let lora_bound: Vec<(u32, String)> =
             layout.arena.lora_bound.drain().map(|(adapter, name)| (adapter as u32, name)).collect();
         let len = layout.arena.bytes();
-        ledger.reserve("qwen4exp dense weights", len)?;
+        ledger.reserve(format!("{name} dense weights"), len)?;
         let arena = layout.allocate::<B>(device, len)?;
         let started = Instant::now();
         let mut reader = Reader::new();
@@ -573,23 +606,24 @@ impl<B: MixtureGpu> DeviceWeights<B> {
     /// and its own final mixer. Its output head is `output`, the model's, which
     /// is on `device` already.
     pub fn load_block(
+        name: &str,
         device: &B::Device,
         ledger: &mut Ledger,
-        c: &Config,
-        w: &MtpWeights<'_>,
+        c: &Shape,
+        w: &StreamsBlockTensors<'_>,
         output: (Mat, DevicePtr),
         lora: Option<Arc<LoraSet>>,
     ) -> Result<Self, ModelError> {
         let mut layout = Layout { arena: Arena::with_ranges(Ranges::default(), lora.clone()) };
         let layer = layout.layer(c, 0, &w.layer, Role::Whole, &LayerShare::whole(c, 0))?;
         let mixer = layout.mixer(&w.output_mixer);
-        let mtp_in = layout.mtp_in(w)?;
+        let mtp_in = layout.mtp_in(&w.inbound)?;
         let lora_embed = layout.arena.lora_embedding();
         let lora_groups = std::mem::take(&mut layout.arena.lora_groups);
         let lora_bound: Vec<(u32, String)> =
             layout.arena.lora_bound.drain().map(|(adapter, name)| (adapter as u32, name)).collect();
         let len = layout.arena.bytes();
-        ledger.reserve("qwen4exp MTP block weights", len)?;
+        ledger.reserve(format!("{name} MTP block weights"), len)?;
         let arena = layout.allocate::<B>(device, len)?;
         let started = Instant::now();
         let mut reader = Reader::new();

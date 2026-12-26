@@ -38,7 +38,7 @@ use super::super::part::{
     MicroPlan, PASS_RING, Part, PassAt, PassLayout, PassSizes, StepEnv, chunk_rows, chunks_of,
     micro_batches_at,
 };
-use super::device::Qwen4ExpDevice;
+use super::device::MixtureDevice;
 use super::hand_over::{Choice, PartLoad, choose, counts_for};
 use crate::blocks::rows;
 use crate::mixture::backend::prelude::*;
@@ -925,10 +925,10 @@ impl<B: MixtureGpu> PassRun<B> {
     }
 }
 
-impl<B: MixtureGpu> Qwen4ExpDevice<B> {
+impl<B: MixtureGpu> MixtureDevice<B> {
     /// The pass the step is, if it is one: a step of one prompt wider than the parts' own
     /// scratch, on a model that reads such prompts layer by layer; and a step of one prompt of
-    /// the own rows that reads K and V in host memory ([`Qwen4ExpDevice::stages_far`]).
+    /// the own rows that reads K and V in host memory ([`MixtureDevice::stages_far`]).
     pub(super) fn pass_of(&self, step: &StepContext<'_, B>) -> Result<Option<PassKey>, ModelError> {
         let record = &step.record;
         let rows = record.rows();
@@ -990,7 +990,7 @@ impl<B: MixtureGpu> Qwen4ExpDevice<B> {
     /// pass: that pass keeps its loan, which this step's would take (2026-12-09: the paused
     /// pass then began again, and the engine failed with the n-gram feed past its rows); and a
     /// paused pass of the own rows goes on as a pass without asking this again
-    /// ([`Qwen4ExpDevice::pass_of`]).
+    /// ([`MixtureDevice::pass_of`]).
     fn stages_far(&self, step: &StepContext<'_, B>) -> bool {
         let record = &step.record;
         if record.rows() < 2 * ares_gpu::MAX_BATCH

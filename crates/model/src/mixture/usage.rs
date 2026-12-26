@@ -25,7 +25,7 @@
 //!   and what is on its way then (two experts from the file, an upload per
 //!   device) takes its slot on its own.
 //! - **When the owner stops wanting the model** (the flag of
-//!   `Qwen4Exp::with_stop`, which a server sets when it stops): the fill at
+//!   `Mixture::with_stop`, which a server sets when it stops): the fill at
 //!   the start ends at its next turn and nothing is filled while nothing
 //!   runs; the profile is still written when the model goes.
 //!
@@ -50,7 +50,7 @@ use super::feed::Layout;
 use super::flow::Flow;
 use super::placement::Placement;
 use crate::mixture::backend::prelude::*;
-use crate::qwen4exp::Config;
+use crate::pipeline::Shape;
 use ares_gpu::Cuda;
 
 /// How long no step must have run before the empty slots are filled.
@@ -290,7 +290,7 @@ impl<B: MixtureGpu> Usage<B> {
     /// The profile of the model in `gguf` kept in `dir`: read now, so that
     /// the start can fill the tiers from it. `log` gets the lines the owner
     /// should know of (a profile that cannot be written).
-    pub(super) fn open(dir: &Path, gguf: &Gguf, c: &Config, log: Log) -> Self {
+    pub(super) fn open(dir: &Path, gguf: &Gguf, c: &Shape, log: Log) -> Self {
         let key = profile_key(gguf, c);
         let (found, profile) = match ExpertProfile::read(dir, &key) {
             Ok(Some(profile)) => (ProfileFound::Found { known: profile.known() }, Some(profile)),
@@ -392,12 +392,13 @@ impl<B: MixtureGpu> Usage<B> {
 /// The key of the usage profile of the model in `gguf`: the fingerprint of
 /// its files and the shape of its experts. The table of similar experts
 /// (`ExpertNeighbours`) is kept under the same key.
-pub fn profile_key(gguf: &Gguf, c: &Config) -> ProfileKey {
-    let mut identity = b"qwen4exp\0".to_vec();
+pub fn profile_key(gguf: &Gguf, c: &Shape) -> ProfileKey {
+    let name = gguf.architecture().unwrap_or_default();
+    let mut identity = format!("{name}\0").into_bytes();
     for part in 0..gguf.n_parts() {
         crate::files::identity(gguf.path(part as u16), &mut identity);
     }
-    ProfileKey::new(&identity, c.n_layer as u32, c.experts().count as u32)
+    ProfileKey::new(&identity, c.n_layer() as u32, c.experts().count as u32)
 }
 
 /// Seeds the heat of `store` with `profile` and fills the tiers from it in one

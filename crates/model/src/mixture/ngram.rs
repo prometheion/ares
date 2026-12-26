@@ -11,13 +11,12 @@ use ares_io::{Class, Completion, Reader, RowGather, RowReader, RowTable};
 use ares_runtime::SequenceFault;
 
 use super::Error;
-use crate::qwen4exp::Config;
-use crate::qwen4exp::config::{NGRAM_TABLE, Ngram};
-use crate::qwen4exp::reference::pieces;
+use crate::pipeline::Shape;
+use crate::pipeline::shape::Lookup;
 
 /// The bytes a checkpoint keeps of what the feed knows of a sequence, for a
 /// model with the n-gram block `ngram` ([`NgramFeed::save`]).
-pub(super) fn saved_bytes(ngram: Option<&Ngram>) -> u64 {
+pub(super) fn saved_bytes(ngram: Option<&Lookup>) -> u64 {
     ngram.map_or(0, |g| 8 + 4 * g.ngram_size.saturating_sub(1) as u64)
 }
 
@@ -29,7 +28,7 @@ pub(super) fn saved_bytes(ngram: Option<&Ngram>) -> u64 {
 /// given up reads nothing more and keeps no rows. Ordinary memory,
 /// which the engine's limit counts as memory it needs to run (#343: the gathers of a prompt's
 /// passes held up to 6 GiB beside `--ram`).
-pub(super) fn most_bytes(ngram: Option<&Ngram>, cache: usize, tokens: u32) -> u64 {
+pub(super) fn most_bytes(ngram: Option<&Lookup>, cache: usize, tokens: u32) -> u64 {
     let Some(g) = ngram else { return 0 };
     let row_bytes = g.table_type.bytes_for(g.row_dim as u64).unwrap_or(0) as usize;
     let tokens = (1 + AHEAD_KEPT) * tokens as usize + waiting_tokens(tokens);
@@ -88,17 +87,17 @@ struct Hint {
 
 /// Adds to `out` the rows of the table that `tokens` need, one after the other, behind the
 /// tokens `before`.
-fn rows_behind(ngram: &Ngram, before: &[u32], tokens: &[u32], out: &mut Vec<u64>) {
+fn rows_behind(ngram: &Lookup, before: &[u32], tokens: &[u32], out: &mut Vec<u64>) {
     let mut before = before.to_vec();
     for &token in tokens {
-        out.extend(pieces::ngram_rows(ngram, token, &before));
+        out.extend(ngram.rows_of(token, &before));
         before.push(token);
     }
 }
 
 /// The reader of the table and the sequences it reads for.
 pub(super) struct NgramFeed {
-    ngram: Option<Ngram>,
+    ngram: Option<Lookup>,
     /// The table is read through a reader of its own: the expert store takes
     /// every completion of its reader for itself.
     rows: Option<(Reader, RowReader)>,
@@ -132,16 +131,16 @@ impl NgramFeed {
     /// (none: where the scheduler puts it).
     pub(super) fn open(
         gguf: &Gguf,
-        c: &Config,
+        c: &Shape,
         cache: usize,
         tokens: u32,
         slots: u32,
         io_cpus: &[usize],
     ) -> Result<Self, Error> {
-        let rows = match &c.ngram {
+        let rows = match &c.lookup {
             Some(_) => {
                 let info = gguf
-                    .tensor(NGRAM_TABLE)
+                    .tensor(Lookup::TABLE)
                     .ok_or_else(|| Error::invalid("the model has no n-gram table"))?;
                 // The rows of prompts that wait are read as guesses, behind the reads a step
                 // waits for. The default depth of guesses is for chunks of 512 KiB; these are
@@ -158,7 +157,7 @@ impl NgramFeed {
             None => None,
         };
         Ok(Self {
-            ngram: c.ngram.clone(),
+            ngram: c.lookup.clone(),
             rows,
             gather: RowGather::new(),
             ahead: Vec::new(),
@@ -345,7 +344,7 @@ impl NgramFeed {
             } else {
                 sequence.recent.clone()
             };
-            out.extend(pieces::ngram_rows(ngram, token, &context));
+            out.extend(ngram.rows_of(token, &context));
             before.push(context);
         }
         Ok(())
@@ -750,10 +749,10 @@ mod tests {
         let expected = {
             let ngram = feed.ngram.as_ref().unwrap();
             let mut rows = Vec::new();
-            rows.extend(pieces::ngram_rows(ngram, 10, &[]));
-            rows.extend(pieces::ngram_rows(ngram, 20, &[10]));
-            rows.extend(pieces::ngram_rows(ngram, 30, &[10]));
-            rows.extend(pieces::ngram_rows(ngram, 40, &[10, 20]));
+            rows.extend(ngram.rows_of(10, &[]));
+            rows.extend(ngram.rows_of(20, &[10]));
+            rows.extend(ngram.rows_of(30, &[10]));
+            rows.extend(ngram.rows_of(40, &[10, 20]));
             rows
         };
         let mut got = Vec::new();
@@ -766,20 +765,20 @@ mod tests {
         assert_eq!(feed.sequences[0].recent, vec![10, 30]);
     }
 
-    /// A feed of the synthetic model's table, and its config. Each feed has a file of its own:
+    /// A feed of the synthetic model's table, and its shape. Each feed has a file of its own:
     /// tests that run at once and wrote one file cut it under the other's mapping.
-    fn feed_with_table(name: &str) -> (NgramFeed, Config) {
+    fn feed_with_table(name: &str) -> (NgramFeed, Shape) {
         static FEEDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let number = FEEDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let file = format!("ngram-{name}-{}-{number}.gguf", std::process::id());
         let path = std::env::temp_dir().join(file);
         std::fs::write(&path, crate::qwen4exp::synthetic::Synthetic::small(1).bytes()).unwrap();
         let gguf = Gguf::open(&path).unwrap();
-        let config = Config::from_gguf(&gguf).unwrap();
+        let (_, shape) = super::super::describe(&gguf).unwrap();
         // The reader opens the file again; it reads on from what it opened.
-        let feed = NgramFeed::open(&gguf, &config, 0, 96, 2, &[]).unwrap();
+        let feed = NgramFeed::open(&gguf, &shape, 0, 96, 2, &[]).unwrap();
         let _ = std::fs::remove_file(&path);
-        (feed, config)
+        (feed, shape)
     }
 
     fn wait(feed: &mut NgramFeed) -> Vec<u8> {
@@ -925,7 +924,7 @@ mod tests {
     /// 4 KiB for each of its 524 288 rows (2 GiB a gather before).
     #[test]
     fn the_limit_counts_the_rows_of_the_widest_steps_gathers_and_a_window_of_reads() {
-        let ngram = Ngram {
+        let ngram = Lookup {
             layer: 1,
             ngram_size: 3,
             heads_per_ngram: 8,

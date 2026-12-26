@@ -329,7 +329,7 @@ every other request waiting for seconds.
   - A pass that has not read its rows keeps its loan against everything: a pass of other rows is
     refused (`Flow::lend_pass`), and a step of the own rows that would run as a one-micro-batch
     pass (for the copy of the far slots) runs on the own scratch while one is paused
-    (`Qwen4ExpDevice::pass_of`, `Flow::pass_waiting`). Taking the paused pass's loan restarted it
+    (`MixtureDevice::pass_of`, `Flow::pass_waiting`). Taking the paused pass's loan restarted it
     from its first layer with its sequence's state past its rows ("the rows of slot 1 start at cell
     8851 and its sequence is at cell 10572", #285). A paused pass of one micro-batch goes on as a
     pass by its loan alone, not by its pages beyond VRAM, which can all be freed between pieces.

@@ -54,8 +54,8 @@ use crate::blocks::mtp::{Driver, DriverSetup, LinkLogits, MtpLayer, Rows};
 pub use crate::blocks::mtp::{MtpChain, MtpStep, MtpTimes};
 use crate::blocks::rows::HostTable;
 use crate::blocks::step::{self, Drafters};
-use crate::dense::{Shape, StreamsBlockTensors};
 use crate::files::Matrix;
+use crate::pipeline::{Shape, StreamsBlockTensors};
 
 /// What the MTP block takes on its device, in bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

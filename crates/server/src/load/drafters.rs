@@ -429,10 +429,10 @@ pub(super) fn check(gguf: &Gguf, options: &LoadOptions) -> Result<(), LoadError>
     if mixture(gguf) && promised && options.draft_device.is_some() {
         let promised_mtp = found.iter().filter(official).any(|wanted| wanted.kind == Kind::Mtp);
         if matches!(options.draft_device, Some(DraftDevice::Own(..))) && promised_mtp {
-            return Err(refuse(super::qwen4exp::MTP_AWAY));
+            return Err(refuse(super::mixture::MTP_AWAY));
         }
         if !found.iter().any(|wanted| wanted.kind == Kind::Dflash) {
-            return Err(refuse(super::qwen4exp::NO_DFLASH));
+            return Err(refuse(super::mixture::NO_DFLASH));
         }
     }
     super::outlook::check(gguf, &with(options, there), promised)

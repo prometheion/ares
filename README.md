@@ -10,8 +10,8 @@ Ares is a local inference server for GGUF models on one to a few consumer GPUs. 
 with the OpenAI and Anthropic APIs, so agents such as Claude Code work with it. It is made for a
 small team that shares one machine: the cards and the RAM it already has, not a GPU server.
 
-- **Several users at once:** each with its own context, answers that keep their pace beside a
-  long prompt, and every next turn from the prompt cache.
+- **Several users at once:** each with its own context, answers that go on while a long prompt is
+  read, and a next turn that starts from the prompt cache.
 - **Several models on one machine:** mixtures of experts side by side on the same cards, sharing
   one expert cache and one RAM limit.
 - **Models far larger than the VRAM:** experts in VRAM, RAM and on the SSD, under one limit you
@@ -19,8 +19,8 @@ small team that shares one machine: the cards and the RAM it already has, not a 
 - **Decisions (Jev mode) from the chat model you already run:** no separate decision model.
   The same loaded model answers chat requests and `/v1/systemone` decisions at once, by choosing
   among fixed options without generating ([api.md](docs/user/api.md#decisions)).
-- **The prompt cache on the SSD:** conversations resume after an unload or a restart, with a
-  daily write limit that sets the drive's wear.
+- **The prompt cache on the SSD** (`--cache`): conversations resume after an unload or a restart,
+  and a daily write limit can bound the drive's wear.
 
 Ares aims at the cost per user: more users and more models on the machine you have.
 
@@ -33,21 +33,29 @@ Ares aims at the cost per user: more users and more models on the machine you ha
 | Prompt cache on the SSD | with `--cache`, all models in one directory, a daily write limit | an SSD tier for parked conversations, kept over restarts opt-in | conversations on disk, kept over restarts (`--conversation-cache-disk-mib`, opt-in) | slots saved and restored by hand (`--slot-save-path`) |
 | Decisions (Jev mode, `/v1/systemone`) | from any loaded chat model, beside its chat requests | no | no | no |
 | A mixture larger than VRAM and RAM | experts in VRAM, RAM and on the SSD, under one limit | full speed wants RAM for all experts plus about 10 GB; from the SSD "much slower" | experts in VRAM, on a peer card, in RAM and on the SSD | experts on the CPU, through the page cache |
-| GPUs | NVIDIA RTX 20 to 50 (CUDA), AMD (Vulkan) | NVIDIA, AMD, Intel Arc, Apple | NVIDIA Blackwell | nearly all |
+| GPUs | NVIDIA RTX 30 to 50 (CUDA; RTX 20 runs too, not checked on such a card), AMD (Vulkan) | NVIDIA, AMD, Intel Arc, Apple | NVIDIA Blackwell | nearly all |
 | Systems | Linux | Windows, Linux, Mac | Linux, Windows | nearly all |
 
 ### Measured
 
-How much faster or slower Ares is than the other engine on the same machine, model and budget:
-prompt and decode for one request, and the turns four coding agents finish while they work at the
-same time. Filled in for the first release; every number is in [Results](docs/user/results.md).
+Ares beside the other engine on the same machine and model, and for the mixtures with about the same RAM:
+prompt and decode in tokens a second for one request, and the turns a minute that four coding agents finish
+while they work at the same time (short replies, prompts of up to 10K to 29K tokens).
 
-| Setup | Against | Prompt | Decode | Four agents | Memory |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B Q8, one RTX 4070 12 GB, about 22 GB of RAM | Strata | | | | |
-| Qwen3.8-Flash-Next IQ2_XS, one RTX 4070 12 GB, about 22 GB of RAM | Strata | | | | |
-| Qwen3.8-27B Q4_K_S, RTX 4070 + RTX 3060 | llama.cpp | | | | |
-| Qwen3.8-27B Q4_K_S, one RTX 4080 16 GB | llama.cpp | | | | |
+| Setup | Engine | Prompt | Decode | Four agents |
+| --- | --- | ---: | ---: | ---: |
+| Qwen4-35B-A3B Q8, one RTX 4070 12 GB, about 22 GB of RAM | **Ares** | **1571** | **40.1** | **7.2** |
+| | Strata | 501 | 6.7 | 1.3 |
+| Qwen3.8-Flash-Next IQ2_XS, one RTX 4070 12 GB, about 22 GB of RAM | **Ares** | **895** | **28.7** | **5.2** |
+| | Strata | 216 | 17.2 | 1.1 |
+| Qwen3.8-27B Q4_K_S, RTX 4070 + RTX 3060 | **Ares** | 1073 | **57.3** | **19.0** |
+| | llama.cpp | **1166** | 38.4 | 14.4 |
+
+In the first two setups a part of the experts does not fit in VRAM and RAM together and is read from the
+SSD, so its speed counts for both engines. On the 35B and the 27B the two engines ran some hours apart on the
+same day. With a smaller quant that fits, Strata is ahead of Ares.
+[Results](docs/user/results.md#what-the-numbers-rest-on) has those numbers, the settings of each engine and
+more setups.
 
 vLLM and SGLang are a different kind of engine: they are built for GPU servers and hold the model
 in VRAM by default, with offload to RAM as an option and no SSD tier for experts.
@@ -62,7 +70,36 @@ starts Ares, checks that it came up and serves the models on one address.
 
 ### The server alone
 
-**You need**
+**The release binary** for Linux x86_64 holds CUDA and Vulkan and picks one when it loads a model:
+
+```sh
+curl -LO https://github.com/prometheion/ares/releases/latest/download/ares-linux-x86_64.tar.gz
+tar -xzf ares-linux-x86_64.tar.gz
+ares-linux-x86_64/ares setup
+ares-linux-x86_64/ares --models-preset ares.ini
+```
+
+Mixtures of experts need Linux 6.0 or newer. What else it needs of the machine, and its checksum,
+are in the [quickstart](docs/user/quickstart.md#the-release-binary).
+
+`ares setup` looks at the machine, asks for a model and a quant, fetches them and writes
+`ares.ini`. The server then answers on `127.0.0.1:8000`, over the OpenAI and Anthropic APIs. The
+first start with a model takes some minutes longer, because Ares measures once what is fastest on
+your machine; the log says how far it is.
+
+**For agents and long conversations, add `--cache <DIR>`:**
+
+```sh
+ares-linux-x86_64/ares --models-preset ares.ini --cache ~/.cache/ares-prompts
+```
+
+A conversation then goes on where it was after a restart, after another model took its place, or
+when RAM ran short. Without it, Ares has to read the whole conversation again. The cost is space on
+the drive (up to 32 GiB, or what `--cache-size` says) and writes that wear it
+(`--cache-write-budget` limits those of a day).
+[More on it](docs/user/options.md#prompt-cache-on-the-ssd).
+
+**To build it yourself you need**
 
 | | |
 |---|---|
@@ -77,7 +114,7 @@ and NVIDIA documents pinned memory as limited under WSL 2
 ([CUDA on WSL](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#known-limitations-for-linux-cuda-applications)).
 So Ares supports neither: run it on Linux itself.
 
-**Build, set up and run**
+**Build, then set up and run as above**
 
 ```sh
 git clone https://github.com/prometheion/ares.git && cd ares \
@@ -85,11 +122,6 @@ git clone https://github.com/prometheion/ares.git && cd ares \
   && target/release/ares setup \
   && target/release/ares --models-preset ares.ini
 ```
-
-`ares setup` looks at the machine, asks for a model and a quant, fetches them and writes
-`ares.ini`. The server then answers on `127.0.0.1:8000`, over the OpenAI and Anthropic APIs. The
-first start with a model takes some minutes longer, because Ares measures once what is fastest on
-your machine; the log says how far it is.
 
 <details>
 <summary>No NVIDIA card, or an old <code>glslc</code></summary>

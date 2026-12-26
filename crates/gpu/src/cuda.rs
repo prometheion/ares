@@ -58,12 +58,25 @@ impl Gpu for Cuda {
 
 static HIP_GRAPHS: AtomicBool = AtomicBool::new(false);
 static SPLIT_AT_EXPERTS: AtomicBool = AtomicBool::new(false);
+static SPLIT_STEPS_AHEAD: AtomicBool = AtomicBool::new(false);
 
 /// Has the steps on NVIDIA's cards split at the experts as those on AMD's are
 /// ([`crate::ExpertHandoff::Split`]), so that this path can be checked against the reference
 /// where there is no AMD card (`ARES_TEST_SPLIT_EXPERTS`).
 pub fn split_at_experts() {
     SPLIT_AT_EXPERTS.store(true, Ordering::Relaxed);
+}
+
+/// Has the steps that are split at the experts enqueue a layer without waiting for the host where
+/// every expert of it is in VRAM or read where it lies in RAM (`ARES_TEST_HIP_AHEAD`): what a
+/// tester compares with the split, until a card has shown that it is faster and right.
+pub fn run_split_steps_ahead() {
+    SPLIT_STEPS_AHEAD.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`run_split_steps_ahead`] was called.
+pub fn split_steps_run_ahead() -> bool {
+    SPLIT_STEPS_AHEAD.load(Ordering::Relaxed)
 }
 
 /// Has the steps on AMD's cards recorded as HIP graphs where CUDA's are, so that a tester can
@@ -2451,7 +2464,8 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
     }
 
     fn price_in_ram(&self, shape: &crate::ExpertShape) -> Result<crate::InRamPrice> {
-        Ok(ares_cuda::ExpertKernels::price_in_ram(self, shape)?)
+        let split = crate::Device::expert_handoff(self.device()) != crate::ExpertHandoff::Device;
+        Ok(ares_cuda::ExpertKernels::price_in_ram(self, shape, split)?)
     }
 
     unsafe fn route(

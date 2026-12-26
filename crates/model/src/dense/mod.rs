@@ -3,7 +3,8 @@
 //! CUDA or Vulkan. Every dense model runs through it: Qwen3.5 and Qwen3.8 dense
 //! (`qwen35`), Muse Glimmer (`muse-glimmer`) and the dense Qwen4 (`qwen4exp`
 //! without experts). It reads a model's description and nothing else of it: its
-//! [`Shape`] and its tensors by role ([`Tensors`]), which the model's row in the
+//! [`Shape`](crate::pipeline::Shape) and its tensors by role
+//! ([`Tensors`](crate::pipeline::Tensors)), which the model's row in the
 //! table of architectures ([`crate::architectures`]) reads from the file. What a
 //! layer computes follows from them (`part/graph.rs`, `halves.rs`,
 //! `docs/dev/architecture/pipelines.md`).
@@ -37,8 +38,6 @@ mod plan;
 pub mod reference;
 mod runtime;
 mod session;
-pub mod shape;
-pub mod tensors;
 
 pub use crate::blocks::kv::draft_window_limit;
 pub use crate::blocks::mtp::MtpDrafted;
@@ -56,9 +55,3 @@ pub use placement::{BlockSlice, DevicePlan, DraftPlan, Placement, PlacementError
 pub use plan::{Estimate, Footprint, Whole, attention_by_room, fit_shares, heads_for_context};
 pub use runtime::{Dense, OpenError, PartReport, Spread};
 pub use session::{Rows, Scored, Scoring, Session, StepTime, Wanted};
-pub use shape::{LayerKind, Shape};
-pub use tensors::{
-    AttentionTensors, Columns, DraftBlock, FfnTensors, GateTensors, InboundTensors, IndexerTensors,
-    LayerStreams, LayerTensors, MixerTensors, MtpTensors, RecurrentTensors, StreamMixerTensors,
-    StreamsBlockTensors, Tensors,
-};

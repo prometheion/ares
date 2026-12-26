@@ -29,10 +29,11 @@ use ares_cuda::{
 };
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
-use ares_model::qwen4exp::device::{
+use ares_model::mixture::{
     IndexerOut, LayerOut, MixtureGpu, ModelOptions, Options, PHASES, Phase, Probe, Profile,
     PruneSetup, RoleMemory, Rows, Session, SessionOptions, Spread, Wanted, near_price,
 };
+use ares_model::pipeline::{Shape as ModelShape, Tensors};
 use ares_model::qwen4exp::reference::pieces;
 use ares_model::qwen4exp::synthetic::{Shape, Synthetic, Types};
 use ares_model::qwen4exp::{Config, LogitRows, Recorder, Reference, SequenceState, Weights};
@@ -121,15 +122,14 @@ fn options(devices: usize, n_layer: usize, kv: CacheFormat) -> SessionOptions {
 
 fn session<'g, D: GpuDevice>(
     gguf: &'g Gguf,
-    c: &Config,
-    w: &'g Weights<'g>,
+    (c, w): (&ModelShape, &'g Tensors<'g>),
     devices: Vec<D>,
     kv: CacheFormat,
 ) -> Session<'g, D::Gpu>
 where
     D::Gpu: MixtureGpu,
 {
-    let opts = options(devices.len(), c.n_layer, kv);
+    let opts = options(devices.len(), c.n_layer(), kv);
     let mut session = Session::open(gguf, c, w, devices, opts).expect("the model opens");
     let n_expert = c.experts().count as u32;
     let fill = session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
@@ -140,7 +140,7 @@ where
     };
     assert_eq!(
         fill.uploads as usize,
-        c.n_layer * c.experts().count,
+        c.n_layer() * c.experts().count,
         "every expert has a slot: {slots} slots in VRAM, {fill:?}"
     );
     session
@@ -360,9 +360,9 @@ fn a_ram_tier_over_several_vulkan_devices_is_refused_where_one_takes_no_host_pag
     let synthetic = model(11);
     let gguf = open("refused", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
-    let error = match Session::open(&gguf, &c, &w, devices, opts) {
+    let error = match Session::open(&gguf, &model_shape, &tensors, devices, opts) {
         Ok(_) => panic!("the model opened over devices that cannot share a RAM tier"),
         Err(error) => error.to_string(),
     };
@@ -380,22 +380,22 @@ fn a_ram_tier_over_several_vulkan_devices_is_refused_where_one_takes_no_host_pag
 fn the_price_of_k_and_v_in_ram_is_measured_on_cuda_and_on_vulkan() {
     let synthetic = model(11);
     let gguf = open("near", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
-    let c = Config::from_gguf(&gguf).unwrap();
+    let (shape, _) = common::described(&gguf);
     if let Some(devices) = devices() {
-        near_price_on(&devices[0], &c, "CUDA");
+        near_price_on(&devices[0], &shape, "CUDA");
     }
     if let Some(device) = common::gpu::vulkan() {
-        near_price_on(device, &c, "Vulkan");
+        near_price_on(device, &shape, "Vulkan");
     }
 }
 
-/// Measures the price of K and V in RAM on `device` for `config` and checks what it gave.
-fn near_price_on<D: GpuDevice>(device: &D, config: &Config, backend: &str)
+/// Measures the price of K and V in RAM on `device` for a model of `shape` and checks what it gave.
+fn near_price_on<D: GpuDevice>(device: &D, shape: &ModelShape, backend: &str)
 where
     D::Gpu: MixtureGpu<Device = D>,
 {
     for kv in [CacheFormat::Q8, CacheFormat::Q6] {
-        let price = near_price::<D::Gpu>(device, config, (kv, kv), 1 << 20).unwrap();
+        let price = near_price::<D::Gpu>(device, shape, (kv, kv), 1 << 20).unwrap();
         eprintln!(
             "{backend}, K and V {kv:?}: a cell from RAM {:.2} ns more over {} cells, an upload of \
              1 MiB {:.1} us, measured in {} ms",
@@ -419,6 +419,7 @@ where
     let gguf = open("layers", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let reference = Reference::new(&c, &w);
     // Steps of every size up to eight rows, 56 cells: past the dense limit
     // of 11 cells from the second step on.
@@ -428,7 +429,7 @@ where
     // and the newest cells stay f16): the exact pool, its table and the exact
     // lists of the rows past the dense limit.
     for kv in [CacheFormat::F16, CacheFormat::Q8, CacheFormat::Q5, CacheFormat::Q4] {
-        let mut session = session(&gguf, &c, &w, devices.clone(), kv);
+        let mut session = session(&gguf, (&model_shape, &tensors), devices.clone(), kv);
         if let Some(tensor) = &session.placement().tensor {
             // Into each other's memory with peer access, through host memory without.
             assert_eq!(Some(tensor.route), route);
@@ -529,11 +530,12 @@ where
         );
         let c = Config::from_gguf(&gguf).unwrap();
         let w = Weights::load(&gguf, &c).unwrap();
+        let (model_shape, tensors) = common::described(&gguf);
         let reference = Reference::new(&c, &w);
         let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
         opts.model.part.max_rows = 256;
-        let mut session =
-            Session::open(&gguf, &c, &w, devices.clone(), opts).expect("the model opens");
+        let mut session = Session::open(&gguf, &model_shape, &tensors, devices.clone(), opts)
+            .expect("the model opens");
         let present = c.experts().count as u32 / 2;
         session.fill(&mut |_| (0..present).collect()).expect("the tiers fill");
         let steps = [9usize, 64, 5, 256, 1, 17];
@@ -610,6 +612,7 @@ fn the_second_devices_role_is_timed_at_load() {
     let gguf = open("roles", &synthetic.bytes_with_experts(GgmlType::IQ2_XXS, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let reference = Reference::new(&c, &w);
     let mut opts = options(2, c.n_layer, CacheFormat::Q8);
     opts.model.spread = Spread::Tensor {
@@ -620,11 +623,12 @@ fn the_second_devices_role_is_timed_at_load() {
     };
     opts.model.bounds = None;
     opts.model.part.max_rows = 64;
-    let mut session = Session::open(&gguf, &c, &w, devices, opts).expect("the model opens");
+    let mut session =
+        Session::open(&gguf, &model_shape, &tensors, devices, opts).expect("the model opens");
     let tensor = session.placement().tensor.clone().expect("both devices on every layer");
     assert_eq!(tensor.route, route);
     let trial = session.placement().trial.clone().expect("the roles were timed");
-    let choice = |t: &ares_model::qwen4exp::device::RoleTime| t.choice.clone().unwrap();
+    let choice = |t: &ares_model::mixture::RoleTime| t.choice.clone().unwrap();
     for time in &trial.times {
         eprintln!(
             "  core share {:.3}, the shared expert on the {}: decode {:.3} ms, a step of {} rows \
@@ -731,6 +735,7 @@ fn three_devices_are_placed_by_a_trial_and_every_split_gives_the_same_tokens() {
     let gguf = open("three", &synthetic.bytes_with_experts(GgmlType::IQ2_XXS, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let reference = Reference::new(&c, &w);
     let mut opts = options(3, c.n_layer, CacheFormat::Q8);
     opts.model.bounds = None;
@@ -738,7 +743,8 @@ fn three_devices_are_placed_by_a_trial_and_every_split_gives_the_same_tokens() {
     // Unasked, three devices take the split by layers without a trial of the roles; the
     // bounds of the split are timed, and the fastest of the splits timed is kept.
     opts.model.spread = Spread::Auto;
-    let unasked = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).expect("it opens");
+    let unasked = Session::open(&gguf, &model_shape, &tensors, devices.clone(), opts.clone())
+        .expect("it opens");
     let (tensor, trial) = (&unasked.placement().tensor, &unasked.placement().trial);
     assert!(tensor.is_none() && trial.is_none(), "three devices by default: {tensor:?}, {trial:?}");
     let layers = unasked.placement().layers.clone().expect("the bounds of three devices are timed");
@@ -757,11 +763,12 @@ fn three_devices_are_placed_by_a_trial_and_every_split_gives_the_same_tokens() {
     assert_eq!(kept, layers.bounds[..3], "the placement is at the bounds kept");
     drop(unasked);
     opts.model.spread = Spread::Trial;
-    let placed = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).expect("it opens");
+    let placed = Session::open(&gguf, &model_shape, &tensors, devices.clone(), opts.clone())
+        .expect("it opens");
     let placement = placed.placement().clone();
     drop(placed);
     let trial = placement.trial.clone().expect("three devices are timed");
-    let label = |choice: &Option<ares_model::qwen4exp::device::TensorChoice>| match choice {
+    let label = |choice: &Option<ares_model::mixture::TensorChoice>| match choice {
         None => "by layers".to_owned(),
         Some(c) => format!(
             "mixer {}, core share {:.3}, workers {:?}, shared expert on the {}",
@@ -803,7 +810,8 @@ fn three_devices_are_placed_by_a_trial_and_every_split_gives_the_same_tokens() {
             shared_on_mixer: Some(false),
             worker_shares: None,
         };
-        let Err(refused) = Session::open(&gguf, &c, &w, devices.clone(), asked) else {
+        let Err(refused) = Session::open(&gguf, &model_shape, &tensors, devices.clone(), asked)
+        else {
             panic!("a load asked to share every layer opens with one card named twice");
         };
         assert!(refused.to_string().contains("twice"), "{refused}");
@@ -849,7 +857,7 @@ fn three_devices_are_placed_by_a_trial_and_every_split_gives_the_same_tokens() {
     for (what, on, spread) in placements {
         let mut opts = options(on.len(), c.n_layer, CacheFormat::Q8);
         (opts.model.spread, opts.model.bounds) = (spread, None);
-        let mut session = Session::open(&gguf, &c, &w, on, opts).expect("it opens");
+        let mut session = Session::open(&gguf, &model_shape, &tensors, on, opts).expect("it opens");
         if let Some(tensor) = &session.placement().tensor {
             for worker in session.placement().workers() {
                 let pair = Route::pair(&devices[tensor.mixer], &devices[worker]).unwrap();
@@ -892,7 +900,7 @@ fn the_second_devices_role_is_remembered_between_loads() {
     let synthetic = model(5);
     let gguf = open("roles-kept", &synthetic.bytes_with_experts(GgmlType::IQ2_XXS, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let dir = common::TempDir::new("roles");
     let mut opts = options(2, c.n_layer, CacheFormat::Q8);
     opts.model.spread = Spread::Tensor {
@@ -905,7 +913,8 @@ fn the_second_devices_role_is_remembered_between_loads() {
     opts.model.part.max_rows = 64;
     opts.model.roles_dir = Some(dir.path().to_owned());
     let trial_of = |opts: &SessionOptions| {
-        let session = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).unwrap();
+        let session =
+            Session::open(&gguf, &model_shape, &tensors, devices.clone(), opts.clone()).unwrap();
         let placement = session.placement().clone();
         let tensor = placement.tensor.expect("both devices on every layer");
         assert_eq!(Some(Some(tensor.choice)), placement.trial.as_ref().map(|t| t.kept.clone()));
@@ -939,7 +948,7 @@ fn the_experts_owners_do_not_follow_the_free_vram() {
     let synthetic = model(5);
     let gguf = open("owners-kept", &synthetic.bytes());
     let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let mut opts = options(2, c.n_layer, CacheFormat::Q8);
     opts.model.spread = Spread::Tensor {
         mixer: Some(0),
@@ -949,11 +958,12 @@ fn the_experts_owners_do_not_follow_the_free_vram() {
     };
     opts.model.bounds = None;
     let owners = || {
-        let session = Session::open(&gguf, &c, &w, devices.clone(), opts.clone()).unwrap();
+        let session =
+            Session::open(&gguf, &model_shape, &tensors, devices.clone(), opts.clone()).unwrap();
         let placement = session.placement();
         let share =
             placement.tensor.as_ref().expect("both devices on every layer").expert_share.clone();
-        (share, placement.owners(&c))
+        (share, placement.owners(&model_shape))
     };
     let first = owners();
     let held = ares_cuda::DeviceBuffer::new(&devices[1], 1 << 30).unwrap();
@@ -1022,6 +1032,7 @@ fn picks_that_are_not_the_references_are_near_ties() {
         );
         let c = Config::from_gguf(&gguf).unwrap();
         let w = Weights::load(&gguf, &c).unwrap();
+        let (model_shape, tensors) = common::described(&gguf);
         let reference = Reference::new(&c, &w);
         let mut recorder = Recorder::default();
         let window = reference
@@ -1044,7 +1055,8 @@ fn picks_that_are_not_the_references_are_near_ties() {
             opts.model.serve = Serve::Stream;
             opts.model.part.max_rows = 64;
             opts.model.part.cells = 512;
-            let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
+            let mut session =
+                Session::open(&gguf, &model_shape, &tensors, devices.clone(), opts).unwrap();
             session.fill(&mut |_| Vec::new()).unwrap();
             // Per layer the device's residual, core output and picks of every row.
             let mut chain = vec![(Vec::new(), Vec::new(), Vec::<Vec<u32>>::new()); c.n_layer];
@@ -1198,6 +1210,7 @@ where
     let gguf = open("wide", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let reference = Reference::new(&c, &w);
     let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
     opts.model.part.max_rows = 256;
@@ -1219,8 +1232,8 @@ where
         opts.model.transit = Some(transit as u32);
     }
     opts.model.part.cells = 512;
-    let mut session =
-        Session::open(&gguf, &c, &w, devices.to_vec(), opts).expect("the model opens");
+    let mut session = Session::open(&gguf, &model_shape, &tensors, devices.to_vec(), opts)
+        .expect("the model opens");
     let present = if few_slots { 6 } else { c.experts().count as u32 / 2 };
     session.fill(&mut |_| (0..present).collect()).expect("the tiers fill");
     let mut state = SequenceState::new(&c);
@@ -1317,7 +1330,7 @@ where
     let name = format!("misses-{serve:?}{tag}");
     let gguf = open(&name, &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let text = synthetic.shape.tokens(56, 29);
     let run = |session: &mut Session<'_, D::Gpu>| -> Vec<Vec<f32>> {
         let mut logits = Vec::new();
@@ -1333,7 +1346,8 @@ where
         }
         logits
     };
-    let want = run(&mut session(&gguf, &c, &w, devices.to_vec(), CacheFormat::Q8));
+    let want =
+        run(&mut session(&gguf, (&model_shape, &tensors), devices.to_vec(), CacheFormat::Q8));
 
     let slots = c.experts().used * 8;
     let shape = ExpertShape {
@@ -1349,7 +1363,7 @@ where
     opts.model.slot_bytes = Some((slots * layers_per_device) as u64 * shape.slot_bytes().unwrap());
     opts.model.serve = serve;
     tune(&c, &mut opts);
-    let mut session = Session::open(&gguf, &c, &w, devices.to_vec(), opts).unwrap();
+    let mut session = Session::open(&gguf, &model_shape, &tensors, devices.to_vec(), opts).unwrap();
     let n_expert = c.experts().count as u32;
     session.fill(&mut |_| (0..n_expert).collect()).unwrap();
     session.take_store_stats();
@@ -1394,7 +1408,7 @@ fn a_text_after_another_in_the_same_slot_gives_the_same_bits() {
     let gguf =
         open("after-another", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let shape = ExpertShape {
         n_embd: c.n_embd as u32,
         n_ff: c.experts().ff as u32,
@@ -1407,7 +1421,7 @@ fn a_text_after_another_in_the_same_slot_gives_the_same_bits() {
     let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
     opts.model.slot_bytes = Some(slots as u64 * shape.slot_bytes().unwrap());
     opts.model.serve = Serve::Stream;
-    let mut session = Session::open(&gguf, &c, &w, devices.to_vec(), opts).unwrap();
+    let mut session = Session::open(&gguf, &model_shape, &tensors, devices.to_vec(), opts).unwrap();
     let n_expert = c.experts().count as u32;
     session.fill(&mut |_| (0..n_expert).collect()).unwrap();
     let texts = [synthetic.shape.tokens(56, 29), synthetic.shape.tokens(56, 30)];
@@ -1516,6 +1530,7 @@ fn the_probe_shows_the_indexers_queries_and_pooled_keys() {
     let gguf = open("indexer", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let reference = Reference::new(&c, &w);
     let steps = [8usize, 8, 1, 8, 8, 1];
     let all = synthetic.shape.tokens(steps.iter().sum(), 5);
@@ -1524,7 +1539,8 @@ fn the_probe_shows_the_indexers_queries_and_pooled_keys() {
     for keys in [KeyFormat::F32, KeyFormat::F16] {
         let mut opts = options(devices.len(), c.n_layer, CacheFormat::F16);
         opts.model.part.keys = keys;
-        let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
+        let mut session =
+            Session::open(&gguf, &model_shape, &tensors, devices.clone(), opts).unwrap();
         let n_expert = c.experts().count as u32;
         session.fill(&mut |_| (0..n_expert).collect()).unwrap();
         let mut state = SequenceState::new(&c);
@@ -1664,8 +1680,9 @@ where
     let gguf = open(&name, &synthetic.bytes_with_experts(gate_ty, down_ty));
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let text = synthetic.shape.tokens(56, 29);
-    let mut whole = session(&gguf, &c, &w, devices.to_vec(), CacheFormat::Q8);
+    let mut whole = session(&gguf, (&model_shape, &tensors), devices.to_vec(), CacheFormat::Q8);
 
     let slots = c.experts().used * 8;
     let shape = ExpertShape {
@@ -1688,7 +1705,7 @@ where
     let store_layers = c.n_layer * if tensor().is_some() { devices.len() } else { 1 };
     let ram = (store_layers * slots) as u64 * shape.slot_bytes().unwrap();
     opts.ram_tier = opts.ram_tier.map(|tier| tier.max(ram));
-    let mut missing = Session::open(&gguf, &c, &w, devices.to_vec(), opts).unwrap();
+    let mut missing = Session::open(&gguf, &model_shape, &tensors, devices.to_vec(), opts).unwrap();
     let n_expert = c.experts().count as u32;
     missing.fill(&mut |_| (0..n_expert).collect()).unwrap();
     missing.take_store_stats();
@@ -1812,6 +1829,7 @@ where
     let gguf = open("fed-wide", &synthetic.bytes_with_experts(gate_ty, down_ty));
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let text = synthetic.shape.tokens(56, 29);
     let wide_rows = |mut opts: SessionOptions| {
         opts.model.part.max_rows = 64;
@@ -1832,8 +1850,8 @@ where
         // A run with every expert in its slot, in wide steps too, from the start of the text.
         let mut whole = Session::open(
             &gguf,
-            &c,
-            &w,
+            &model_shape,
+            &tensors,
             devices.clone(),
             wide_rows(options(devices.len(), c.n_layer, CacheFormat::Q8)),
         )
@@ -1843,7 +1861,8 @@ where
         opts.model.slot_bytes =
             Some((slots * layers_per_device) as u64 * shape.slot_bytes().unwrap());
         opts.model.serve = serve;
-        let mut missing = Session::open(&gguf, &c, &w, devices.to_vec(), opts).unwrap();
+        let mut missing =
+            Session::open(&gguf, &model_shape, &tensors, devices.to_vec(), opts).unwrap();
         missing.fill(&mut |_| (0..n_expert).collect()).unwrap();
         missing.take_store_stats();
         let (n, wide) = (c.n_embd, c.wide());
@@ -1992,6 +2011,7 @@ fn check_expert_types(
     let gguf = open(&name, &synthetic.bytes_with_experts(gate_ty, down_ty));
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     if let Some(choice) = choice {
         let shape = ExpertShape {
             n_embd: c.n_embd as u32,
@@ -2011,8 +2031,8 @@ fn check_expert_types(
     let open_session = || {
         let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
         opts.model.part.max_rows = 64;
-        let mut session =
-            Session::open(&gguf, &c, &w, devices.to_vec(), opts).expect("the model opens");
+        let mut session = Session::open(&gguf, &model_shape, &tensors, devices.to_vec(), opts)
+            .expect("the model opens");
         if let Some(choice) = choice {
             for part in session.report() {
                 assert!(
@@ -2131,6 +2151,7 @@ fn a_float_expert_beyond_f16_is_computed_as_stored_or_refused_by_name() {
     let gguf = open("beyond", &bytes);
     let c = Config::from_gguf(&gguf).unwrap();
     let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let reference = Reference::new(&c, &w);
     let n_expert = c.experts().count as u32;
     let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
@@ -2140,7 +2161,8 @@ fn a_float_expert_beyond_f16_is_computed_as_stored_or_refused_by_name() {
     // 64 MiB of the other tests hold a copy of only some of the experts VRAM holds under a
     // tensor split.
     opts.ram_tier = None;
-    let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).expect("it opens");
+    let mut session =
+        Session::open(&gguf, &model_shape, &tensors, devices.clone(), opts).expect("it opens");
     session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
     {
         let held = session.store();
@@ -2190,7 +2212,8 @@ fn a_float_expert_beyond_f16_is_computed_as_stored_or_refused_by_name() {
     let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
     opts.model.part.max_rows = 64;
     opts.model.serve = Serve::Stream;
-    let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).expect("it opens");
+    let mut session =
+        Session::open(&gguf, &model_shape, &tensors, devices.clone(), opts).expect("it opens");
     session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
     let refused =
         session.step(&[Rows { slot: 0, tokens: wide, direct: true, wanted: Wanted::Last }]);
@@ -2250,12 +2273,13 @@ fn float_path_types_match_the_reference(types: &[GgmlType], n_embd: usize) {
         );
         let c = Config::from_gguf(&gguf).unwrap();
         let w = Weights::load(&gguf, &c).unwrap();
+        let (model_shape, tensors) = common::described(&gguf);
         assert_eq!(w.layers[0].attn_mixer.down.ty(), ty);
         let reference = Reference::new(&c, &w);
         let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
         opts.model.part.max_rows = 64;
-        let mut session =
-            Session::open(&gguf, &c, &w, devices.clone(), opts).expect("the model opens");
+        let mut session = Session::open(&gguf, &model_shape, &tensors, devices.clone(), opts)
+            .expect("the model opens");
         let n_expert = c.experts().count as u32;
         session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
         for (part, device) in session.report().iter().zip(&devices) {
@@ -2426,7 +2450,7 @@ fn the_profile_times_steps_by_kind() {
     let synthetic = model(41);
     let gguf = open("profile", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let profile = Arc::new(Profile::new());
     let mut opts = options(devices.len(), c.n_layer, CacheFormat::Q8);
     opts.model.part.profile = Some(profile.clone());
@@ -2442,7 +2466,7 @@ fn the_profile_times_steps_by_kind() {
     };
     let slots = (c.experts().used * 8 * layers_per_device(c.n_layer, devices.len())) as u64;
     opts.model.slot_bytes = Some(slots * shape.slot_bytes().unwrap());
-    let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
+    let mut session = Session::open(&gguf, &model_shape, &tensors, devices.clone(), opts).unwrap();
     let n_expert = c.experts().count as u32;
     session.fill(&mut |_| (0..n_expert).collect()).unwrap();
     let text = synthetic.shape.tokens(32, 2);
@@ -2480,7 +2504,7 @@ fn a_long_step_that_misses_experts_ends() {
     synthetic.shape.n_layer = 48;
     let gguf = open("long", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let shape = ExpertShape {
         n_embd: c.n_embd as u32,
         n_ff: c.experts().ff as u32,
@@ -2496,7 +2520,8 @@ fn a_long_step_that_misses_experts_ends() {
         opts.model.slot_bytes = Some(slots * shape.slot_bytes().unwrap());
         opts.model.serve = serve;
         opts.model.stall = std::time::Duration::from_secs(20);
-        let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
+        let mut session =
+            Session::open(&gguf, &model_shape, &tensors, devices.clone(), opts).unwrap();
         let n_expert = c.experts().count as u32;
         session.fill(&mut |_| (0..n_expert).collect()).unwrap();
         session.take_store_stats();
@@ -2527,7 +2552,7 @@ fn pruning_touches_only_what_the_file_alone_holds() {
     synthetic.shape.n_expert = if tensor().is_some() { 384 } else { 192 };
     let gguf = open("prune", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let text = synthetic.shape.tokens(48, 17);
     let run = |session: &mut Session<'_>| -> Vec<Vec<f32>> {
         let mut logits = Vec::new();
@@ -2563,10 +2588,10 @@ fn pruning_touches_only_what_the_file_alone_holds() {
     let base = options(devices.len(), c.n_layer, CacheFormat::Q8);
 
     // Every expert in VRAM: nothing to prune.
-    let want = run(&mut session(&gguf, &c, &w, devices.clone(), CacheFormat::Q8));
+    let want = run(&mut session(&gguf, (&model_shape, &tensors), devices.clone(), CacheFormat::Q8));
     let mut opts = base.clone();
     opts.model.part.prune = Some(setup(PruneRule::Skip, PruneWeights::Keep));
-    let mut pruned = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
+    let mut pruned = Session::open(&gguf, &model_shape, &tensors, devices.clone(), opts).unwrap();
     pruned.fill(&mut |_| (0..n_expert as u32).collect()).unwrap();
     pruned.take_prune_stats();
     let got = run(&mut pruned);
@@ -2600,7 +2625,8 @@ fn pruning_touches_only_what_the_file_alone_holds() {
         opts.model.slot_bytes = Some(slots * shape.slot_bytes().unwrap());
         opts.model.serve = Serve::Stream;
         opts.ram_tier = Some(slots * shape.slot_bytes().unwrap() * 2);
-        let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
+        let mut session =
+            Session::open(&gguf, &model_shape, &tensors, devices.clone(), opts).unwrap();
         session.fill(&mut |_| (0..n_expert as u32).collect()).unwrap();
         session.take_store_stats();
         session.take_prune_stats();
@@ -2666,6 +2692,7 @@ fn every_layer_of_a_real_model_against_the_reference() {
         let gguf = Gguf::open(&path).unwrap();
         let c = Config::from_gguf(&gguf).unwrap();
         let w = Weights::load(&gguf, &c).unwrap();
+        let (model_shape, tensors) = common::described(&gguf);
         // `ARES_TEST_REFERENCE_ROUNDED=1` holds the device to a reference that rounds the
         // activations of every quantized product as the integer weight kernels do (#183): what
         // is left in steps of eight rows is the device's error beyond that rounding.
@@ -2707,7 +2734,8 @@ fn every_layer_of_a_real_model_against_the_reference() {
             }
             let mut opts = options_of_real(devices.len(), c.n_layer);
             opts.model.serve = Serve::Stream;
-            let mut session = Session::open(&gguf, &c, &w, devices.clone(), opts).unwrap();
+            let mut session =
+                Session::open(&gguf, &model_shape, &tensors, devices.clone(), opts).unwrap();
             session.fill(&mut |_| Vec::new()).unwrap();
             let mut state = SequenceState::new(&c);
             let mut worst = [[0.0f64; 3]; 2];
@@ -2885,7 +2913,7 @@ fn a_window_reads_a_tile_that_leaves_inside_it_as_its_rows_alone_do() {
     let synthetic = model(19);
     let gguf = open("leaving", &synthetic.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0));
     let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
+    let (model_shape, tensors) = common::described(&gguf);
     let text = synthetic.shape.tokens(388, 21);
     let prompt = |session: &mut Session<'_>| {
         for at in (0..380).step_by(8) {
@@ -2895,7 +2923,7 @@ fn a_window_reads_a_tile_that_leaves_inside_it_as_its_rows_alone_do() {
     };
     let n = c.n_layer;
     // One row a step: each layer's input (the residual of the layer before) and core output.
-    let mut alone = session(&gguf, &c, &w, devices.clone(), CacheFormat::Q5);
+    let mut alone = session(&gguf, (&model_shape, &tensors), devices.clone(), CacheFormat::Q5);
     prompt(&mut alone);
     let (mut inputs, mut cores) = (vec![Vec::new(); n], vec![Vec::new(); n]);
     for at in 380..388 {
@@ -2914,7 +2942,7 @@ fn a_window_reads_a_tile_that_leaves_inside_it_as_its_rows_alone_do() {
     }
     drop(alone);
     // The same rows as a window, each layer fed the inputs of the rows alone.
-    let mut windowed = session(&gguf, &c, &w, devices.clone(), CacheFormat::Q5);
+    let mut windowed = session(&gguf, (&model_shape, &tensors), devices.clone(), CacheFormat::Q5);
     prompt(&mut windowed);
     let mut probe = Rows75 { inputs: Some(inputs), ..Rows75::default() };
     let tokens = &text[380..388];

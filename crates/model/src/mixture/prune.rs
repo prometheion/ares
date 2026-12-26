@@ -33,7 +33,7 @@ use ares_runtime::expert_store::{ExpertNeighbours, ExpertStore, Slots};
 use super::feed::Layout;
 use super::placement::Placement;
 use crate::mixture::backend::prelude::*;
-use crate::qwen4exp::Config;
+use crate::pipeline::Shape;
 use ares_gpu::Cuda;
 
 /// The pruning a model is opened with: the dial, and for
@@ -152,8 +152,9 @@ pub(super) struct PartPrune<B: MixtureGpu = Cuda> {
 
 impl<B: MixtureGpu> PartPrune<B> {
     /// The tables of the part that routes `layers` of a model with
-    /// `n_experts` experts per layer, reserved in `ledger`.
+    /// `n_experts` experts per layer, reserved in `ledger` under the architecture's `name`.
     pub(super) fn new(
+        name: &str,
         device: &B::Device,
         ledger: &mut Ledger,
         setup: &PruneSetup,
@@ -161,7 +162,7 @@ impl<B: MixtureGpu> PartPrune<B> {
         n_experts: usize,
     ) -> Result<Self, ModelError> {
         let cached_bytes = (layers.len() * n_experts).max(1) as u64;
-        ledger.reserve("qwen4exp pruning: experts in a tier", cached_bytes)?;
+        ledger.reserve(format!("{name} pruning: experts in a tier"), cached_bytes)?;
         let cached = B::DeviceBuffer::new(device, cached_bytes)?;
         // Every expert held until a mask is attached: nothing is pruned.
         cached.write(0, &vec![1u8; cached_bytes as usize])?;
@@ -189,7 +190,7 @@ impl<B: MixtureGpu> PartPrune<B> {
                     }
                 }
                 let len = (bytes.len() as u64).max(8);
-                ledger.reserve("qwen4exp pruning: similar experts", len)?;
+                ledger.reserve(format!("{name} pruning: similar experts"), len)?;
                 let buffer = B::DeviceBuffer::new(device, len)?;
                 buffer.write(0, &bytes)?;
                 Some((buffer, count as u32))
@@ -210,14 +211,16 @@ impl<B: MixtureGpu> PartPrune<B> {
     /// The pruning of a drafter's layer of experts (the MTP block's): its links run on the
     /// device alone, so a pick that has no slot in VRAM is left out and the others' weights
     /// renormalised, by the bytes of the layer's slot table at the start of every link
-    /// (`ExpertKernels::present`). One layer of `n_experts` experts, reserved in `ledger`.
+    /// (`ExpertKernels::present`). One layer of `n_experts` experts, reserved in `ledger` under
+    /// the architecture's `name`.
     pub(super) fn drafter(
+        name: &str,
         device: &B::Device,
         ledger: &mut Ledger,
         n_experts: usize,
     ) -> Result<Self, ModelError> {
         let bytes = n_experts.max(1) as u64;
-        ledger.reserve("qwen4exp drafter: experts in VRAM", bytes)?;
+        ledger.reserve(format!("{name} drafter: experts in VRAM"), bytes)?;
         let cached = B::DeviceBuffer::new(device, bytes)?;
         let prune = Prune {
             weights: ares_gpu::PruneWeights::Renormalise,
@@ -293,7 +296,7 @@ impl PruneStats {
 
 /// With every device on every layer: the mixer's index and, per layer and
 /// expert, the device that owns the expert; `None` for whole layers per device.
-pub(super) fn owners(placement: &Placement, c: &Config) -> Option<(usize, Vec<u8>)> {
+pub(super) fn owners(placement: &Placement, c: &Shape) -> Option<(usize, Vec<u8>)> {
     let mixer = placement.tensor.as_ref()?.mixer;
     Some((mixer, placement.owners(c)))
 }

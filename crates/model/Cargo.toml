@@ -31,6 +31,10 @@ libc.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
 
+[dev-dependencies]
+# The headers of the real files, whose plans a test pins.
+ares-hub.workspace = true
+
 [[example]]
 name = "q4synth"
 path = "tools/q4synth.rs"

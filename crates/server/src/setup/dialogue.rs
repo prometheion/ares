@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use ares_core::units::Bytes;
-use ares_hub::{Named, Quant};
+use ares_hub::{Named, Quant, Single};
 
 use super::{Offer, Options, Steps, Survey, Terminal, preset};
 use crate::options::{self, ModelOptions};
@@ -279,7 +279,7 @@ fn runs(view: &View) -> Result<(), String> {
     }
 }
 
-/// What will be fetched, from where and to where, and the drafter.
+/// What will be fetched, from where and to where, and the drafters.
 fn plan(survey: &Survey, offer: &Offer, quant: &Quant) -> String {
     let named = offer.named;
     let mut text = String::from("\n");
@@ -315,14 +315,17 @@ fn plan(survey: &Survey, offer: &Offer, quant: &Quant) -> String {
             Bytes(mtp.file.bytes)
         ),
         (false, None, Some(dflash)) => format!(
-            "  no drafter by default; --drafters dflash fetches {} of {} ({}), where it is not \
-             there, written in Q4 and in Q2\n",
-            dflash.file.path,
-            dflash.source.repository,
-            Bytes(dflash.file.bytes)
+            "  the drafter: {}. The first load measures whether it pays\n",
+            dflash_file(dflash)
         ),
         (false, None, None) => "  no drafter: this model has no MTP block\n".to_owned(),
     };
+    if let (true, Some(dflash)) = (carried || named.mtp.is_some(), &named.dflash) {
+        text += &format!(
+            "  a second drafter: {}. The first load measures which drafts fastest\n",
+            dflash_file(dflash)
+        );
+    }
     let free = survey.free.map(|free| format!(" ({} free)", Bytes(free)));
     text += &format!(
         "into {}{}. The model's licence is {} ({}). Nothing else is sent or fetched.\n",
@@ -332,6 +335,16 @@ fn plan(survey: &Survey, offer: &Offer, quant: &Quant) -> String {
         named.licence.link
     );
     text
+}
+
+/// The DFlash2 drafter's file in the plan, from where and how large.
+fn dflash_file(dflash: &Single) -> String {
+    format!(
+        "{} of {} ({}), where it is not there",
+        dflash.file.path,
+        dflash.source.repository,
+        Bytes(dflash.file.bytes)
+    )
 }
 
 /// A line, or the end of setup when the input ended.
@@ -426,39 +439,50 @@ mod tests {
         assert!(of("qwen4-35b-a3b").starts_with("a mixture"));
     }
 
+    /// The plan names every file that a load without `--drafters` fetches, since it ends with the
+    /// word that nothing else is.
     #[test]
-    fn the_plan_of_a_model_with_a_dflash_drafter_and_no_mtp_block_names_it() {
-        let named = ares_hub::table::named("muse-glimmer").unwrap();
-        assert!(named.mtp.is_none());
-        let quant = named.quant("UD-Q4_K_XL").unwrap();
-        let dflash = named.dflash.as_ref().unwrap();
-        let survey = Survey {
-            machine: Vec::new(),
-            refused: None,
-            dir: PathBuf::from("/models"),
-            free: None,
-            models: Vec::new(),
+    fn the_plan_names_every_drafter_that_is_fetched() {
+        let plan_of = |name: &str| {
+            let named = ares_hub::table::named(name).unwrap();
+            let quant = named.quant("UD-Q4_K_XL").unwrap();
+            let survey = Survey {
+                machine: Vec::new(),
+                refused: None,
+                dir: PathBuf::from("/models"),
+                free: None,
+                models: Vec::new(),
+            };
+            let offer = Offer {
+                named,
+                recommendation: Recommendation {
+                    model: named.name,
+                    title: named.title,
+                    quant: Some(quant.name),
+                    why: "the test".into(),
+                    quants: Vec::new(),
+                },
+                here: vec![quant.name],
+                begun: Vec::new(),
+            };
+            plan(&survey, &offer, quant)
         };
-        let offer = Offer {
-            named,
-            recommendation: Recommendation {
-                model: named.name,
-                title: named.title,
-                quant: Some(quant.name),
-                why: "the test".into(),
-                quants: Vec::new(),
-            },
-            here: vec![quant.name],
-            begun: Vec::new(),
-        };
-        let text = plan(&survey, &offer, quant);
-        let line = format!(
-            "  no drafter by default; --drafters dflash fetches {} of {} ({}), where it is not \
-             there, written in Q4 and in Q2\n",
-            dflash.file.path,
-            dflash.source.repository,
-            Bytes(dflash.file.bytes)
-        );
-        assert!(text.contains(&line), "{text}");
+        for named in ares_hub::table::models() {
+            let text = plan_of(named.name);
+            assert!(text.contains("Nothing else is sent or fetched"), "{text}");
+            assert!(!text.contains("no drafter"), "{text}");
+            if let Some(dflash) = &named.dflash {
+                let size = Bytes(dflash.file.bytes);
+                let file = format!("{} of {} ({size})", dflash.file.path, dflash.source.repository);
+                assert!(text.contains(&file), "{text}");
+            }
+        }
+        // Beside an MTP block it is the second drafter, and without one the only.
+        assert!(plan_of("qwen3.8-27b").contains("  a second drafter: Qwen3.8-27B-DFlash2-Q8_0"));
+        let text = plan_of("muse-glimmer");
+        assert!(text.contains("  the drafter: "), "{text}");
+        assert!(!text.contains("second drafter"), "{text}");
+        // The 35B has no DFlash2 drafter that Ares fetches.
+        assert!(!plan_of("qwen4-35b-a3b").contains("second drafter"));
     }
 }

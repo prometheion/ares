@@ -13,12 +13,13 @@ use std::sync::Arc;
 
 use ares_core::GgmlType;
 use ares_gguf::{Gguf, GgufBuilder};
-use ares_model::qwen4exp::device::{Session, SessionOptions};
+use ares_model::mixture::{Session, SessionOptions};
+use ares_model::pipeline::shape::FeedForward;
 use ares_model::qwen4exp::synthetic::{Layout, Shape, Synthetic, Types};
 use ares_model::qwen4exp::weights::FeedForwardWeights;
 use ares_model::qwen4exp::{
-    Config, Error, FeedForward, LogitRows, MtpState, MtpWeights, Reference, SelectionRule,
-    SequenceState, Weights,
+    Config, Error, LogitRows, MtpState, MtpWeights, Reference, SelectionRule, SequenceState,
+    Weights,
 };
 
 mod common;
@@ -231,7 +232,7 @@ fn a_dense_file_loads_with_a_dense_feed_forward_part_in_every_layer_and_its_bloc
     // Widths per block in a file without the block's say nothing of the block: its tensors
     // give its width then.
     let dense_of = |config: &Config, block: Option<FeedForward>| {
-        assert!(config.is_dense() && config.mixture.is_none());
+        assert!(config.is_dense());
         assert_eq!(config.feed_forward, vec![FeedForward::Dense { ff }; config.n_layer]);
         assert_eq!(config.block_feed_forward, block);
     };
@@ -256,13 +257,11 @@ fn a_dense_file_loads_with_a_dense_feed_forward_part_in_every_layer_and_its_bloc
         for (layer, w) in weights.layers.iter().enumerate() {
             check_ffn(&w.ffn, &format!("{name}, layer {layer}"));
         }
-        let err = config.clone().mixture_only().unwrap_err();
-        assert!(matches!(err, Error::Dense), "{err}");
-        assert!(err.to_string().contains("dense"), "{err}");
+        let err = config.shape().check_mixture().unwrap_err().to_string();
+        assert!(err.contains("without experts"), "{err}");
         if name == "loads-block" {
             let head = MtpWeights::load(&gguf, &config).expect("the block after the layers");
             check_ffn(&head.layer.ffn, "the block after the layers");
-            assert!(head.expert_places(&gguf).is_none());
             for (form, file) in [
                 ("named", open("loads-named", &model.draft_bytes_named(None, false))),
                 ("packed", open("loads-packed", &model.draft_bytes(None))),
@@ -280,7 +279,7 @@ fn a_dense_file_loads_with_a_dense_feed_forward_part_in_every_layer_and_its_bloc
 /// what Qwen4 adds (a row of the streams, the indexer's pooled keys of a page and its carry).
 #[test]
 fn the_dense_shape_of_a_dense_qwen4_is_its_configuration() {
-    use ares_model::dense::LayerKind;
+    use ares_model::pipeline::LayerKind;
     let model = dense(3, false);
     let gguf = open("shape", &model.bytes());
     let config = Config::from_gguf(&gguf).expect("config");
@@ -291,7 +290,8 @@ fn the_dense_shape_of_a_dense_qwen4_is_its_configuration() {
         (shape.n_embd, shape.n_stream, shape.mixer_rank),
         (s.n_embd, s.n_stream, s.mixer_rank)
     );
-    assert_eq!(shape.ff, vec![model.shape.dense_ff.unwrap(); config.n_layer]);
+    let ff = model.shape.dense_ff.unwrap();
+    assert_eq!(shape.ff, vec![FeedForward::Dense { ff }; config.n_layer]);
     assert_eq!(shape.recurrent.gate, ares_gpu::OutputGate::Sigmoid);
     assert_eq!(shape.recurrent.head_k_dim, config.recurrent.head_dim);
     assert_eq!(shape.recurrent.value_dim(), config.recurrent.value_dim());
@@ -318,7 +318,8 @@ fn the_dense_shape_of_a_dense_qwen4_is_its_configuration() {
 /// feed-forward parts; a file with the n-gram block or with experts is refused by name.
 #[test]
 fn the_dense_tensors_of_a_dense_qwen4_are_the_files_tensors() {
-    use ares_model::dense::MixerTensors;
+    use ares_model::dense::Estimate;
+    use ares_model::pipeline::{MixerTensors, Tensors};
     use ares_model::qwen4exp::weights::Mixer;
     let model = dense(4, false);
     let gguf = open("tensors", &model.bytes());
@@ -327,7 +328,7 @@ fn the_dense_tensors_of_a_dense_qwen4_are_the_files_tensors() {
     let same = |a: &ares_model::files::Matrix<'_>, b: &ares_model::files::Matrix<'_>| {
         a.bytes().as_ptr() == b.bytes().as_ptr() && a.bytes().len() == b.bytes().len()
     };
-    let tensors = weights.clone().dense_tensors().expect("a dense model");
+    let tensors = Tensors::from(weights.clone());
     assert!(tensors.output_norm.is_empty() && tensors.mtp.is_none());
     assert!(same(tensors.output.as_ref().unwrap(), &weights.output));
     let head = tensors.head_mixer.as_ref().expect("the head's mixer");
@@ -353,14 +354,12 @@ fn the_dense_tensors_of_a_dense_qwen4_are_the_files_tensors() {
     }
     let with_ngram = dense(4, true);
     let gguf = open("tensors-ngram", &with_ngram.bytes());
-    let config = Config::from_gguf(&gguf).expect("config");
-    let err = Weights::load(&gguf, &config).unwrap().dense_tensors().unwrap_err();
+    let err = Estimate::new(&gguf).unwrap_err();
     assert!(err.to_string().contains("n-gram"), "{err}");
     let mixture = Synthetic::small(4);
     let gguf = open("tensors-experts", &mixture.bytes());
-    let config = Config::from_gguf(&gguf).expect("config");
-    let err = Weights::load(&gguf, &config).unwrap().dense_tensors().unwrap_err();
-    assert!(err.to_string().contains("experts") || err.to_string().contains("n-gram"), "{err}");
+    let err = Estimate::new(&gguf).unwrap_err();
+    assert!(err.to_string().contains("experts"), "{err}");
 }
 
 /// `gguf`'s file again, without the keys in `drop` and with what `add` adds: a file the made-up
@@ -416,17 +415,19 @@ fn a_file_with_both_kinds_of_feed_forward_keys_or_with_neither_is_refused_by_nam
 #[test]
 fn the_mixtures_session_refuses_a_dense_model_by_name() {
     let gguf = open("session", &dense(6, false).bytes());
-    let config = Config::from_gguf(&gguf).expect("config");
-    let weights = Weights::load(&gguf, &config).expect("weights");
+    let architecture = ares_model::architectures::of(&gguf).expect("a pipeline runs it");
+    let shape = (architecture.shape)(&gguf).expect("shape");
+    let tensors = (architecture.tensors)(&gguf).expect("tensors");
     let opened = Session::open(
         &gguf,
-        &config,
-        &weights,
+        &shape,
+        &tensors,
         Vec::<ares_cuda::Device>::new(),
         SessionOptions::default(),
     );
     let err = opened.expect_err("a dense model on the mixture's session");
-    assert_eq!(err.to_string(), Error::Dense.to_string());
+    assert_eq!(err.to_string(), shape.check_mixture().unwrap_err().to_string());
+    assert!(err.to_string().contains("without experts"), "{err}");
 }
 
 /// A dense layer routes nothing and its rows have the same bits alone, in a window and after

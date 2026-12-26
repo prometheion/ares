@@ -32,8 +32,8 @@ use std::time::Instant;
 
 use ares_cuda::{Device, Wait};
 use ares_gguf::Gguf;
-use ares_model::qwen4exp::device::{
-    LayerOut, ModelOptions, Options, Probe, Rows, Session, SessionOptions, Wanted,
+use ares_model::mixture::{
+    LayerOut, ModelOptions, Options, Probe, Rows, Session, SessionOptions, Wanted, describe,
 };
 use ares_model::qwen4exp::{Config, Reference, Weights};
 use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
@@ -134,8 +134,8 @@ fn record(args: &HashMap<String, String>) -> Result<(), AnyError> {
         return Err("the recording runs on one device: the store's layers are the model's".into());
     }
     let gguf = Gguf::open(model)?;
-    let c = Config::from_gguf(&gguf)?.mixture_only()?;
-    let w = Weights::load(&gguf, &c)?;
+    let (architecture, c) = describe(&gguf)?;
+    let w = (architecture.tensors)(&gguf)?;
     let opts = SessionOptions {
         model: ModelOptions {
             part: Options { cells: 2048, ..Options::default() },
@@ -152,7 +152,7 @@ fn record(args: &HashMap<String, String>) -> Result<(), AnyError> {
     let mut session = Session::open(&gguf, &c, &w, devices, opts)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     let dims = Dims {
-        n_layer: c.n_layer,
+        n_layer: c.n_layer(),
         wide: c.wide(),
         n_embd: c.n_embd,
         used: c.experts().used,
@@ -458,7 +458,8 @@ fn analyze(args: &HashMap<String, String>) -> Result<(), AnyError> {
     let limit: usize = args.get("--rows").map_or(Ok(usize::MAX), |v| v.parse())?;
     let only_generated = args.get("--only").is_some_and(|v| v == "generated");
     let gguf = Gguf::open(model)?;
-    let c = Config::from_gguf(&gguf)?.mixture_only()?;
+    let c = Config::from_gguf(&gguf)?;
+    c.shape().check_mixture()?;
     let w = Weights::load(&gguf, &c)?;
     println!(
         "{} layers, {} experts of which {} are picked, mixer rank {}, {} streams of {}",

@@ -4,7 +4,7 @@
 //!
 //! The store is owned by one thread at a time. [`Session`](super::Session)
 //! drives it from its own thread; the runtime's device threads of
-//! [`Qwen4Exp`](super::Qwen4Exp) share it behind a lock that none of them
+//! [`Mixture`](super::Mixture) share it behind a lock that none of them
 //! waits for in a step.
 
 use std::collections::{HashMap, VecDeque};
@@ -26,6 +26,7 @@ use ares_weights::{Lookahead, LookaheadRule};
 
 use super::Error;
 use super::board::Board;
+use super::load::expert_shape;
 use super::misses::WideStats;
 use super::options::InRam;
 use super::part::ExpertAt;
@@ -33,45 +34,30 @@ use super::placement::Placement;
 use super::prune::{PruneMask, PruneStats};
 use super::usage::START_STALL;
 use crate::mixture::backend::prelude::*;
-use crate::qwen4exp::Config;
-use crate::qwen4exp::weights::{Moe, MtpWeights, Weights};
+use crate::pipeline::{ExpertTensors, Shape, StreamsBlockTensors, Tensors};
 use ares_gpu::Cuda;
 
-/// Where the experts' tensors are in the file, for a store with `per_layer`
-/// entries for each layer of the model. With `draft`, the experts of the
-/// model's MTP block are the store's layer 0, in a file of their own that
-/// the reader opens behind the model's parts ([`reader`]).
+/// Where the experts of the model of `w` are in its files, for a store with `per_layer` entries for
+/// each layer. With `mtp`, the experts of the model's MTP block are the store's layer 0, in a file
+/// of their own that the reader opens behind the model's parts ([`reader`]).
 pub(super) fn expert_map(
     gguf: &Gguf,
-    c: &Config,
+    w: &Tensors<'_>,
     per_layer: usize,
     mtp: Option<&MtpExperts<'_>>,
-) -> Result<ExpertMap, Error> {
-    let patterns = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];
-    let mut map = if per_layer > 1 {
-        let names: Vec<Vec<String>> = (0..c.n_layer * per_layer)
-            .map(|at| {
-                patterns.iter().map(|p| format!("blk.{}.{p}.weight", at / per_layer)).collect()
-            })
-            .collect();
-        ExpertMap::new(gguf, &names)?
-    } else {
-        ExpertMap::discover(gguf, &patterns)?
-    };
-    if let Some(mtp) = mtp {
-        let places = mtp
-            .weights
-            .expert_places(mtp.gguf)
-            .ok_or_else(|| Error::invalid("the mtp block's experts are not in its file"))?;
-        let spans = places.map(|p| ExpertSpan {
-            file: FileId(gguf.n_parts() as u16 + p.part),
-            base: p.base,
-            stride: p.stride,
-            len: p.len,
+) -> ExpertMap {
+    let spans = |experts: &ExpertTensors<'_>, parts_before: usize| {
+        let stacks = [&experts.gate, &experts.up, &experts.down].map(|stack| {
+            let place = stack.place();
+            let file = FileId(parts_before as u16 + place.part);
+            ExpertSpan { file, base: place.base, stride: place.stride, len: place.len }
         });
-        map.insert_first(c.experts().count, &spans);
-    }
-    Ok(map)
+        (experts.gate.n_expert(), stacks.to_vec())
+    };
+    let block = mtp.map(|mtp| spans(mtp.block.layer.ffn.experts(), gguf.n_parts()));
+    let layers = w.layers.iter().map(|layer| spans(layer.ffn.experts(), 0));
+    let layers = layers.flat_map(|layer| std::iter::repeat_n(layer, per_layer));
+    ExpertMap::of_spans(block.into_iter().chain(layers))
 }
 
 /// One tier of experts in RAM serves every device of a model, and the pieces of it that a device
@@ -131,8 +117,7 @@ pub(super) fn reader_block(reader: &Reader) -> u64 {
 /// The MTP block of a model as the store sees it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MtpExperts<'a> {
-    pub gguf: &'a Gguf,
-    pub weights: &'a MtpWeights<'a>,
+    pub block: &'a StreamsBlockTensors<'a>,
     /// The device that runs the block: the one with the output head.
     pub device: usize,
 }
@@ -164,26 +149,19 @@ impl Layout {
     /// in the file.
     pub(super) fn new(
         gguf: &Gguf,
-        c: &Config,
-        w: &Weights<'_>,
+        c: &Shape,
+        w: &Tensors<'_>,
         placement: &Placement,
         mtp: Option<&MtpExperts<'_>>,
     ) -> Result<(Self, ExpertMap), Error> {
         let per_layer = if placement.tensor.is_some() { placement.devices.len() } else { 1 };
-        let store_layers = c.n_layer * per_layer;
-        let map = expert_map(gguf, c, per_layer, mtp)?;
+        let store_layers = c.n_layer() * per_layer;
+        let map = expert_map(gguf, w, per_layer, mtp);
         let base = usize::from(mtp.is_some());
         let mut specs = Vec::with_capacity(base + store_layers);
         let mut shapes = Vec::with_capacity(base + store_layers);
         let mut expert_bytes = 0u64;
-        let shape_of = |moe: &Moe<'_>| ExpertShape {
-            n_embd: c.n_embd as u32,
-            n_ff: c.experts().ff as u32,
-            n_experts: c.experts().count as u32,
-            top_k: c.experts().used as u32,
-            gate_ty: moe.gate.ty(),
-            down_ty: moe.down.ty(),
-        };
+        let used = c.experts().used;
         let spec_of = |shape: &ExpertShape, device: usize, what: &str, drafter: bool| {
             let geometry = || Error::invalid(format!("{what}: the experts do not fit a slot"));
             Ok::<_, Error>(LayerSpec {
@@ -202,15 +180,15 @@ impl Layout {
             // The MTP block's experts are a layer of the tiers like the model's, by their
             // heat; a link leaves out what VRAM does not hold (a link that waited for an
             // expert would cost what a token costs).
-            let shape = shape_of(mtp.weights.layer.moe());
+            let shape = expert_shape(mtp.block.layer.ffn.experts(), used);
             let spec = spec_of(&shape, mtp.device, "the mtp block", true)?;
-            mtp_bytes = Some((mtp.device, spec.slot_bytes * c.experts().count as u64));
+            mtp_bytes = Some((mtp.device, spec.slot_bytes * u64::from(shape.n_experts)));
             specs.push(spec);
             shapes.push(shape);
         }
         for at in 0..store_layers {
             let layer = at / per_layer;
-            let shape = shape_of(w.layers[layer].moe());
+            let shape = expert_shape(w.layers[layer].ffn.experts(), used);
             let device = if per_layer > 1 {
                 at % per_layer
             } else {
@@ -219,7 +197,7 @@ impl Layout {
                     .ok_or_else(|| Error::invalid(format!("layer {layer} is on no device")))?
             };
             let spec = spec_of(&shape, device, &format!("layer {layer}"), false)?;
-            expert_bytes += spec.slot_bytes * c.experts().count as u64 / per_layer as u64;
+            expert_bytes += spec.slot_bytes * u64::from(shape.n_experts) / per_layer as u64;
             specs.push(spec);
             shapes.push(shape);
         }
@@ -920,10 +898,11 @@ impl<B: MixtureGpu> Feed<B> {
     /// slots go, before the first step: the block's router runs for every
     /// link of a chain, and the first chains of a server decide what the
     /// conductor takes a link to cost. No step may run meanwhile.
-    pub(super) fn fill_mtp(&mut self, n_experts: usize) -> Result<(), Error> {
+    pub(super) fn fill_mtp(&mut self) -> Result<(), Error> {
         if !self.mtp {
             return Ok(());
         }
+        let n_experts = self.layout.shapes[0].n_experts as usize;
         let (vram, ram) = self.store.slots(0);
         let order: Vec<u32> = (0..(vram + ram).min(n_experts) as u32).collect();
         self.fill_lists(&[(0, order)])?;
@@ -1218,6 +1197,26 @@ impl<B: MixtureGpu> Feed<B> {
         Ok(true)
     }
 
+    /// Which of the `layers` layers of part `index` need nothing of the host in the step just
+    /// begun and are enqueued ahead of it ([`ExpertStore::run_ahead`]); where any is, work enqueued on `stream` from now
+    /// on waits for what the store has enqueued so far, which such a layer rests on.
+    pub(super) fn layers_ahead(
+        &mut self,
+        index: usize,
+        layers: usize,
+        stream: &B::Stream,
+    ) -> Result<Vec<bool>, Error> {
+        let first = self.firsts[index];
+        let at: Vec<usize> =
+            (0..layers).map(|i| self.layout.store_layer(index, first + i)).collect();
+        let ahead: Vec<bool> = at.iter().map(|layer| self.store.run_ahead(*layer)).collect();
+        if let Some(i) = ahead.iter().position(|ahead| *ahead) {
+            let (device, _) = self.store.place(at[i]);
+            self.store.device_mut(device).hand_over(stream)?;
+        }
+        Ok(ahead)
+    }
+
     /// Layers of part `index` up to `followed` have been handled by [`Misses`], which found
     /// `stats`.
     pub(super) fn layer_done(
@@ -1336,6 +1335,7 @@ pub(super) fn price_in_ram<B: MixtureGpu>(
     serve: Serve,
     ram: Option<&ares_runtime::PinnedRam>,
 ) -> Result<Vec<Option<Result<InRamPrice, String>>>, Error> {
+    let in_ram = in_ram.insisted(B::READS_IN_RAM);
     let mut prices = Vec::new();
     for (d, device) in devices.iter().enumerate() {
         let shape = first_shape(layout, d);
@@ -1366,6 +1366,14 @@ pub(super) fn price_in_ram<B: MixtureGpu>(
     Ok(prices)
 }
 
+/// Whether an expert read where it lies in RAM costs a layer no more than serving it over the
+/// link or on the CPU (`cpu` seconds) would ([`decide_in_ram`]). The CPU's job comes after the
+/// same reaction of the host as an upload.
+fn in_place_pays(price: &InRamPrice, cpu: f64) -> bool {
+    let react = (price.served - price.upload).max(0.0);
+    price.in_place <= price.served.min(react + cpu)
+}
+
 /// Decides for every device of `store` (`devices[d]` its device) whether its decode kernels read
 /// the misses the RAM tier holds where they lie, over the link (#219, `expert_store/far.rs`),
 /// and has the store do so where they do. With [`InRam::Measured`] (the engine's way) a device
@@ -1373,7 +1381,8 @@ pub(super) fn price_in_ram<B: MixtureGpu>(
 /// the link would (its upload once the host has seen the step get there, `prices[d]` of
 /// [`price_in_ram`]), nor the CPU's job of it (the store's cost model) after the same reaction
 /// of the host. Only where the store serves its misses by the measured costs
-/// ([`Serve::Measured`]). Returns a line for the log per device that measured.
+/// ([`Serve::Measured`]). Returns a line for the log per device that measured, or that a test
+/// switch decided for ([`InRam::insisted`]).
 pub(super) fn decide_in_ram<B: MixtureGpu>(
     store: &mut ExpertStore<Slots<B>>,
     devices: &[B::Device],
@@ -1381,6 +1390,8 @@ pub(super) fn decide_in_ram<B: MixtureGpu>(
     in_ram: InRam,
     prices: &[Option<Result<InRamPrice, String>>],
 ) -> Result<Vec<String>, Error> {
+    let asked = in_ram;
+    let in_ram = asked.insisted(B::READS_IN_RAM);
     let mut lines = Vec::new();
     for (d, device) in devices.iter().enumerate() {
         let Some(shape) = first_shape(layout, d) else { continue };
@@ -1411,9 +1422,7 @@ pub(super) fn decide_in_ram<B: MixtureGpu>(
                         .cost_model()
                         .and_then(|m| m.job_time((shape.gate_ty, shape.down_ty), 1))
                         .unwrap_or(f64::INFINITY);
-                    // The CPU's job comes after the same reaction of the host as an upload.
-                    let react = (price.served - price.upload).max(0.0);
-                    let on = price.in_place <= price.served.min(react + cpu);
+                    let on = in_place_pays(&price, cpu);
                     lines.push(format!(
                         "experts in RAM on {}{}: one read where it lies costs a layer of one \
                          row {:.0} us, served over the link {:.0} us (its upload {:.0} us), on \
@@ -1431,8 +1440,19 @@ pub(super) fn decide_in_ram<B: MixtureGpu>(
                 }
             },
         };
+        if in_ram != asked {
+            lines.push(format!(
+                "experts in RAM on {}{}: not measured, a test switch says: {}",
+                device.backend_name(),
+                device.ordinal(),
+                if on { "read where they lie" } else { "uploaded or computed" }
+            ));
+        }
         if on {
             store.read_in_ram(d, true)?;
+            if device.expert_handoff() != ares_gpu::ExpertHandoff::Device {
+                store.watch_complete_layers(ares_gpu::split_steps_run_ahead());
+            }
         }
     }
     Ok(lines)
@@ -1495,8 +1515,7 @@ mod tests {
     use super::super::part::Options;
     use super::super::placement::{DeviceMemory, DevicePlan, TensorChoice, TensorPlan};
     use super::*;
-    use crate::qwen4exp::Config;
-    use crate::qwen4exp::weights::Weights;
+    use crate::mixture::describe;
 
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
@@ -1633,8 +1652,8 @@ mod tests {
         let reader = Reader::open_gguf(&gguf, ares_io::Config::default()).unwrap();
         let block = read_block(&gguf, None).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        let c = Config::from_gguf(&gguf).unwrap();
-        let w = Weights::load(&gguf, &c).unwrap();
+        let (architecture, c) = describe(&gguf).unwrap();
+        let w = (architecture.tensors)(&gguf).unwrap();
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
         let choice = TensorChoice {
             mixer: 0,
@@ -1649,7 +1668,7 @@ mod tests {
         let vram = layout.slot_vram(&placement, &[GIB, GIB]);
         assert!(layout.vram_held(&placement, &vram) >= layout.expert_bytes, "VRAM holds all");
         let slot = layout.ram_slots(block)[layout.base];
-        let experts = (c.n_layer * c.experts().count) as u64;
+        let experts = (c.n_layer() * c.experts().count) as u64;
         let want = layout.ram_wanted(&placement, &vram, block);
         let staging = layout.ram_staging(block);
         assert!(want >= experts * slot + staging, "{want} for {experts} slots of {slot}");
@@ -1662,7 +1681,7 @@ mod tests {
         let plan = StorePlan::new(config, &map, &reader, &layout.specs, None).unwrap();
         // Under the tensor split each device's share of a layer has its own CPU share, which
         // reads its own slots: each has a slot for every expert.
-        for layer in 0..c.n_layer {
+        for layer in 0..c.n_layer() {
             for d in 0..layout.per_layer {
                 let ram = plan.slots(layout.store_layer(d, layer)).1;
                 assert!(ram >= c.experts().count, "layer {layer} device {d}: {ram} slots in RAM");
@@ -1689,8 +1708,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(block, reader_block(&reader));
 
-        let c = Config::from_gguf(&gguf).unwrap();
-        let w = Weights::load(&gguf, &c).unwrap();
+        let (architecture, c) = describe(&gguf).unwrap();
+        let w = (architecture.tensors)(&gguf).unwrap();
         let opts = Options { max_slots: 2, cells: 4096, ..Options::default() };
         let choice = TensorChoice {
             mixer: 0,
@@ -1746,6 +1765,31 @@ mod tests {
                 "{ram} bytes, {drives} drives, {staging} slots: {refused:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod in_ram_tests {
+    use super::*;
+
+    /// An expert in place against one served, of the measured prices in microseconds.
+    fn pays(in_place: f64, upload: f64, served: f64, cpu: f64) -> bool {
+        let price = InRamPrice {
+            in_place: in_place * 1e-6,
+            upload: upload * 1e-6,
+            served: served * 1e-6,
+            expert_bytes: 2 << 20,
+        };
+        in_place_pays(&price, cpu * 1e-6)
+    }
+
+    #[test]
+    fn an_expert_is_read_in_place_where_serving_it_costs_more() {
+        assert!(pays(50.0, 79.0, 95.0, 77.0));
+        assert!(!pays(108.0, 81.0, 100.0, 150.0), "the upload costs less");
+        assert!(!pays(108.0, 81.0, 120.0, 60.0), "the CPU costs less");
+        // Kernels that wait overlap the upload with the experts that are there.
+        assert!(!pays(50.0, 79.0, 45.0, 77.0));
     }
 }
 

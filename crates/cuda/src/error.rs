@@ -24,7 +24,8 @@ pub enum Error {
         .found.1,
         .needed.0,
         .needed.1,
-        driver_series(*.vendor, .needed.0),
+        driver_series(*.vendor, .needed.0)
+            .map_or(String::new(), |s| format!(" (an NVIDIA driver of the {s} series or newer)"))
     )]
     DriverTooOld { vendor: Vendor, found: (u32, u32), needed: (u32, u32) },
     /// A driver call returned an error code.
@@ -86,11 +87,20 @@ impl Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// The NVIDIA driver series that first implements CUDA `major`, where it is known, for the
-/// message of [`Error::DriverTooOld`].
-fn driver_series(vendor: Vendor, major: u32) -> &'static str {
+/// messages.
+fn driver_series(vendor: Vendor, major: u32) -> Option<&'static str> {
     match (vendor, major) {
-        (Vendor::Nvidia, 13) => " (an NVIDIA driver of the 580 series or newer)",
-        _ => "",
+        (Vendor::Nvidia, 13) => Some("580"),
+        _ => None,
+    }
+}
+
+/// The driver of NVIDIA that this build needs, in words ([`crate::DRIVER_NEEDED`]).
+pub fn driver_series_needed() -> String {
+    let (major, minor) = crate::DRIVER_NEEDED;
+    match driver_series(Vendor::Nvidia, major) {
+        Some(series) => format!("the driver of the {series} series or newer"),
+        None => format!("a driver that implements CUDA {major}.{minor} or newer"),
     }
 }
 

@@ -17,17 +17,19 @@ The other engines' features come from their own docs at these versions:
 
 Strata and Basalt change fast. Measurements against older builds say which build they were taken on.
 
-## Speed for one request: Ares is behind
+## Speed for one request: where Ares is behind
 
-Ares is not the fastest engine for one request at a time.
+Where the experts mostly fit in VRAM and RAM, and against Basalt, Ares is not the fastest engine for
+one request at a time. In the runs of 0.1.0 it was ahead of Strata where a part of the experts lies on
+the SSD. On the 27B over two cards it decoded faster than llama.cpp and read prompts 8 % slower
+([results.md](results.md#the-first-release)).
 
 - **Basalt**, on the same RTX 5060 Ti 16 GB (machine E, 2026-12-07, Ares `main` f39331eb,
   Qwen4-35B-A3B UD-Q4_K_XL, `--ram 48G`, context 560,000, against Basalt v0.7.1 with its NVFP4
   pack and `--resident-budget-gib 48`, drafters off, the same prompts). The comment of
   2026-12-07 on [#10](https://github.com/prometheion/ares/issues/10) has the summary ratios; the
   per-prompt figures below, and the memory and next-turn figures further down, are from the
-  run's report (the `tm35` lane, `/var/tmp/ares-tm35/report.md`), which is not in the
-  repository, so a reader cannot check them there. A Basalt pack download to the same drive
+  run's report, which is not in the repository, so a reader cannot check them there. A Basalt pack download to the same drive
   ran during Ares's 1k, 32k and 128k requests. In this run Basalt held 69 % of its experts in
   VRAM and Ares 46 %:
 
@@ -66,6 +68,11 @@ Ares is not the fastest engine for one request at a time.
   reads a 16k prompt at 1,889 against 1,650 (1,829 with a micro-batch of 2,048)
   ([results-2026-11.md](../dev/experiments/results-2026-11.md#the-27b-qwen38-27b)).
 
+- **Strata v0.2.42 on Muse Glimmer** (UD-IQ2_XXS, the RTX 4070 alone, 2026-12-25, Ares bb8cb149): the two
+  read an 8K prompt level, Ares at 1,162-1,163 tok/s and Strata at 1,196. With steps of 2,048 rows
+  (`--ubatch-size`) Strata reads it at 1,716 and Ares at 1,170
+  ([muse-glimmer-strata.md](../dev/experiments/muse-glimmer-strata.md#reading)).
+
 Work on Ares's prompt speed: after the first release, from a profile of the whole engine
 ([#451](https://github.com/prometheion/ares/issues/451)).
 
@@ -84,7 +91,8 @@ program, median of 6 runs; [results-2026-11.md](../dev/experiments/results-2026-
 | 32 GB | 23G | 14.2 / 13.7 | 1,198 / 1,316 | 2.2 / 1.8 s |
 | 16 GB | 9G | 9.4 / 8.2 | 910 / 1,012 | 3.9 / 3.3 s |
 
-Neither Strata nor Basalt was measured at these RAM levels.
+Neither Strata nor Basalt was measured on this machine and file. Strata with about 20 GiB, on another
+machine and smaller files, is in [results.md](results.md#the-first-release).
 
 **Against Strata, the same file and the same budget** (machine D, RTX 4060 Ti 16 GB, 62 GiB,
 2026-11-27, Ares `main` 83408e52 and 29c277e0 `--ram 40G` against Strata 0.2.22
@@ -142,7 +150,7 @@ closer.
 
 An SSD costs a fraction of RAM or VRAM per gigabyte, and a conversation's computed state is worth keeping: reading a long prompt again costs seconds to minutes.
 
-- **Ares:** `--cache <DIR>` keeps K and V and the checkpoints of each turn on the SSD. Texts of 2048 tokens and more are written when they leave RAM, and what RAM and the devices hold is written at an unload or a stop. A conversation then resumes after an unload and after a restart, an earlier turn from its own checkpoint. One directory serves all models. `--cache-write-budget` caps what all models write in any 24 hours; once it is spent, the cache keeps only what RAM holds and still reads what the drive has. `/metrics` reports the day's writes, and `ares --self-check` reads an NVMe drive's wear ([options.md](options.md), [self-check.md](self-check.md)). K and V of running conversations beyond RAM come with [#210](https://github.com/prometheion/ares/issues/210).
+- **Ares:** `--cache <DIR>` keeps K and V and the checkpoints of each turn on the SSD. Texts of 2048 tokens and more are written when they leave RAM, and what RAM and the devices hold is written at an unload or a stop. A conversation then resumes after an unload and after a restart, an earlier turn from its own checkpoint. One directory serves all models. `--cache-write-budget` caps what all models write in any 24 hours; once it is spent, the cache keeps only what RAM holds and still reads what the drive has. `/metrics` reports the day's writes, and `ares --self-check` reads an NVMe drive's wear ([options.md](options.md), [self-check.md](self-check.md)). Running conversations are not moved to the SSD: their K and V must fit in VRAM and `--ram`.
 - **What the limit means for the drive:** a drive's rating in terabytes written divided by the daily limit is its life from the cache alone. A 1 TB drive rated for 600 TB written lasts 16 years at 100 GB a day and 8 years at 200 GB. A QLC drive rated for 220 TB written lasts 6 years at 100 GB a day.
 - **Strata:** an SSD tier of its conversation cache for parked conversations, kept over restarts only with `--conversation-spill-persist` (opt-in; [its DETAILS.md](https://github.com/Niko1221/Strata/blob/4f07a6b18/docs/DETAILS.md) at 4f07a6b1). No daily write limit is described.
 - **Basalt:** with `--conversation-cache-disk-mib` (off by default), conversations of 8,192 tokens and more are written to disk when they leave RAM or at exit and read back after a restart; the folder has a size cap and a write leaves 4 GiB of the volume free. No daily write limit is described ([its running.md](https://github.com/jesdga95/basalt/blob/36a6c34/docs/running.md#conversations-on-disk---conversation-cache-disk-mib) at 36a6c34).
@@ -182,7 +190,13 @@ The other engines serve several requests too:
   enabled, and with auto slots one KV buffer is shared by all sequences
   ([server README](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)).
 
-Ares has not measured Strata, Basalt or upstream llama.cpp with several requests at once.
+**Four agents against Strata** (Qwen4-35B IQ3_XXS, the RTX 4070 alone, a budget of 12 GiB for both,
+2026-12-24/25, Strata 0.2.38 in its default mode, which does not draft for several requests at once): Ares
+finishes 32.4 turns a minute and Strata 34.5, medians of runs that did not all alternate. The
+server's RAM peaks at 12.2 GiB on Ares and 16.2 GiB on Strata. With one agent it is 19.1 against 22.7
+([qwen4-35b.md](../dev/experiments/qwen4-35b.md#what-changed-and-what-it-gave)). Four
+agents against Strata where a part of the experts lies on the SSD, and against llama.cpp, are in
+[results.md](results.md#the-first-release). Basalt was not measured with several requests at once.
 
 **Ares alone, a mixture on two cards** (RTX 4070 + RTX 3060, `--devices 0,1 --parallel 4 --ram 8G
 --context 32768`, 2026-12-16, the source gives no Ares build, tokens per second over all requests, mean of four runs, no drafts;
@@ -198,7 +212,7 @@ The 35B serves more users on the same machine. Flash-Next does not: the cards ho
 experts, each step with more requests reads more distinct experts, and the total stays flat. On a
 mixture mostly in RAM and on the SSD, parallel requests buy shorter waits, not more tokens.
 
-**Against the owner's patched llama.cpp fork, the dense 27B** (machine C, RTX 4070 + RTX 3060,
+**Against a patched fork of llama.cpp, the dense 27B** (machine C, RTX 4070 + RTX 3060,
 UD-Q4_K_S, 2026-11-23; [against-the-fork.md](../dev/experiments/against-the-fork.md#parallel-requests-against-the-owners-production-2026-11-23-benchparallel)):
 
 - 8 requests at once, total: the fork 95-97 tok/s with its production preset of 2 slots; Ares
@@ -219,8 +233,10 @@ can go first, but the long prompt itself waits. On the 27B (RTX 4070 alone, `--p
 2026-12-07): a request generating at a better priority beside an 8.8k-token prompt keeps 0.62-0.65
 of its pace, and the prompt takes 22.0-22.1 s (12.05 s at equal priority with a floor of 20 tok/s)
 ([server.md](../dev/experiments/server.md#a-prompt-of-a-worse-priority-beside-generation-of-a-better-one-measured-2026-12-07)).
-On a mixture, waiting long prompts are read one after the other: a longer one waits for the wide
-step of the other that runs ([features.md](features.md#speed), "Long prompts on a mixture").
+A long prompt lets later ones go ahead of it for at most about its own length, then it is read beside
+them in half of each step. On a mixture, waiting long prompts are read one after the other: a longer
+one waits for the wide step of the other that runs
+([features.md](features.md#speed), "Long prompts on a mixture").
 
 **The next turn from the prompt cache.** The 27B: 0.17 s against llama.cpp's 0.30 s (machine A,
 0a8ffef5). The 35B on the RTX 5060 Ti (the Basalt run above): 0.14 s at 1k, 0.15 at 32k, 0.43 at
@@ -234,10 +250,9 @@ fix is [#161](https://github.com/prometheion/ares/issues/161) (open).
 ## Several models at once
 
 **Ares.** Two mixtures of experts (Flash-Next, Qwen4-35B-A3B) load side by side on the same
-devices and answer in turn, with no load between their requests. Whether requests for both
-models run at the same moment is neither tested nor documented: the test asks the two one after
-the other with `parallel = 1`, and #120's close note confirms only that the server serves them
-without a reload. Their tiers of experts are one
+devices and answer in turn, with no load between their requests. Requests for both
+run at the same time too: Qwen4-35B-A3B Q8 and Flash-Next IQ2_XS served two agents each on one
+RTX 4070 under one `--ram 20G` ([results.md](results.md#the-first-release)). Their tiers of experts are one
 pool: each keeps its hot set (the fewest experts per layer that take half the layer's use), the
 rest goes by how many steps each has run lately, so the model in use takes what the idle one does
 not use and gives it back when the other is asked again. A new load is planned against what the
@@ -252,10 +267,10 @@ What is tested and what is not:
   with no load between, and that the process stays under the RAM limit plus 3 GiB. By default both
   models are made up; with `ARES_TEST_QWEN4_35B` the first is a real Qwen4-35B-A3B beside a
   made-up second.
-- Not tested, not documented: requests for the two models running at the same time.
-- Not measured: two real mixtures, such as Qwen4-35B-A3B beside Flash-Next, on real cards under
-  one `--ram`. [#120](https://github.com/prometheion/ares/issues/120) closed with that run "owed as
-  a hardware test". Each model's decode alone and beside the other is not measured either.
+- The automatic test asks the two one after the other; both at the same time was a measured run.
+- Each model's decode for one request, with the other loaded but idle, is in results.md: 39.0 tok/s on the
+  35B (40.1 without the other) and 31.4 on Flash-Next (28.7), with 256K of context and two slots a model
+  instead of 512K and four. Not measured: one request's decode while the other model answers.
 - K and V are not part of the pool and not shared between models
   ([#328](https://github.com/prometheion/ares/issues/328),
   [#210](https://github.com/prometheion/ares/issues/210)). A dense model beside a mixture keeps
@@ -283,11 +298,12 @@ the same card. No measured run of several models against another engine exists.
 
 - **Ares**: Linux only. CUDA 13 for NVIDIA RTX 30, 40 and 50, tested on an RTX 4070, 3060, 4060
   Ti, 5060 Ti and 4080 ([features.md](features.md), [results-2026-11.md](../dev/experiments/results-2026-11.md#the-machines)). RTX
-  20 (Turing) runs as well: a tester's RTX 2080 Ti served Flash-Next at about 25 tokens a second
+  20 (Turing) is built in but not checked against the reference on such a card. A tester's RTX 2080 Ti
+  served Flash-Next at about 25 tokens a second; the report does not say through which backend
   ([#26](https://github.com/prometheion/ares/issues/26)).
-  AMD through Vulkan (`--backend vulkan`) for the 27B, Flash-Next and Qwen4-35B, with experts in
-  VRAM, RAM and the SSD and DFlash2, on one card or split by layers over several, but no tensor
-  split ([hardware.md](hardware.md#vulkan)). This
+  AMD through Vulkan for the 27B, Muse Glimmer, Flash-Next and Qwen4-35B, with experts in VRAM, RAM
+  and on the SSD and DFlash2. A dense model runs on one card or split by layers over several; a
+  mixture runs on one AMD card ([hardware.md](hardware.md#vulkan)). This
   path is partly proven: a tester's RX 9070 XT decodes Qwen4-35B at 47 to 74 tokens a second, and
   reads prompts of 26 100 tokens at 1760 to 1845
   ([#486](https://github.com/prometheion/ares/issues/486)), where it read them at 97 before a mixture's
@@ -322,7 +338,7 @@ the Anthropic API spec are made, in our experience it suffices to support many a
 They are a different kind of engine, built for GPU servers.
 
 - **vLLM** holds the whole model in VRAM by default and preallocates a share of the card
-  (`--gpu-memory-utilization`). its default offload, `--cpu-offload-gb`, puts weights in RAM but loads them on the fly
+  (`--gpu-memory-utilization`). Its default offload, `--cpu-offload-gb`, puts weights in RAM but loads them on the fly
   in each forward pass and "requires fast CPU-GPU interconnect"; `--offload-backend prefetch`
   hides that transfer by prefetching layers ahead, and `--cpu-offload-params` and
   `--offload-params` choose which parameters are offloaded, so a user can aim them at expert
@@ -342,10 +358,7 @@ has not measured either, so this page makes no claim about their speed or overhe
 
 ## Not measured yet
 
-- Ares against Strata or Basalt with several requests at once.
-- Strata or Basalt at 16 to 48 GB of RAM, beside Ares's curve above.
-- Ares against upstream llama.cpp with several requests at once.
-- Two real mixtures in one Ares server, and requests for two models at the same moment
-  ([#120](https://github.com/prometheion/ares/issues/120)).
+- Ares against Basalt with several requests at once.
+- Basalt at 16 to 48 GB of RAM, and Strata at 16 and 48 GB.
 - Ares on AMD against another engine on the same card.
 - vLLM and SGLang on any of the machines.

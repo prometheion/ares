@@ -29,8 +29,8 @@ use crate::blocks::recurrent;
 use crate::blocks::slots::{
     self, CopyCounts, Declared, GroupDecl, PageArray, PageGroup, Pages, Places, SlotLayout,
 };
-use crate::dense::Shape;
 use crate::dense::placement::Placement;
+use crate::pipeline::Shape;
 
 /// The bytes of one sequence's state on device `index` of `placement`: the
 /// recurrent state of its recurrent blocks, and the carry of the indexer of its

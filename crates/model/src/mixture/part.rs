@@ -53,15 +53,16 @@ use std::sync::Arc;
 
 use ares_core::{GgmlType, Ledger};
 use ares_gpu::{
-    ActivationForm, Arrival, Arrivals, AttentionShape, CacheFormat, CommitSet, Departure,
-    Departures, DevicePtr, ENTRY_CELLS, ExpertChoice, ExpertSample, ExpertShape, KeptRows,
-    KeyFormat, ListHandOver, ListedRow, MAX_BATCH, MixerMatrix, Precision, ReadWrite, RopeParams,
-    Route, Segment, SelectionRule, StateFormat, StepDims, StepRecord, WeightLayout,
+    ActivationForm, Arrival, Arrivals, CacheFormat, CommitSet, Departure, Departures, DevicePtr,
+    ENTRY_CELLS, ExpertChoice, ExpertSample, ExpertShape, KeptRows, KeyFormat, ListHandOver,
+    ListedRow, MAX_BATCH, MixerMatrix, OutputGate, Precision, ReadWrite, RopeParams, Route,
+    Segment, SelectionRule, StateFormat, StepDims, StepRecord, WeightLayout,
 };
 use ares_quant::act;
 use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
 use ares_runtime::{ModelError, PinnedRam};
 
+mod core;
 mod dflash;
 mod frame;
 mod graphs;
@@ -100,6 +101,7 @@ use crate::blocks::indexer::{self, Carry, Indexer, Keys};
 use crate::blocks::mixer::{Chain, Mixer, MixerWeights, Product, Read};
 use ares_gpu::Cuda;
 
+use self::core::Core;
 use crate::blocks::invalid;
 use crate::blocks::kv;
 use crate::blocks::recurrent::{self, Recurrent};
@@ -107,9 +109,7 @@ use crate::blocks::rows::{self, HostTable};
 use crate::blocks::slots::Arena;
 use crate::blocks::step;
 use crate::mixture::backend::prelude::*;
-use crate::qwen4exp::Config;
-use crate::qwen4exp::arch::{self, Core};
-use crate::qwen4exp::weights::{Moe, Weights};
+use crate::pipeline::{ExpertTensors, Shape, Tensors};
 
 pub use crate::blocks::PAGE_ENTRY;
 
@@ -229,7 +229,7 @@ pub struct Options {
 /// with it (after Strata's drafter, which attends densely over its newest 32 768 cells in a
 /// ring in VRAM). The ring is the block's copies of far blocks (`blocks/far/copies.rs`), sized
 /// to hold the windows of the sequences a step drafts for; a cell of a near page is read where
-/// it lies. The load chooses both by a measurement (`server/src/load/qwen4exp.rs`).
+/// it lies. The load chooses both by a measurement (`server/src/load/mixture.rs`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MtpWindow {
     /// Cells of the window; 0: the links attend over the indexer's picks, as the model's
@@ -613,7 +613,10 @@ pub struct Part<B: MixtureGpu = Cuda> {
     mixer: Mixer,
     n_vocab: u32,
     rope: RopeParams,
-    attn_shape: AttentionShape,
+    /// The width of an attention head.
+    attn_head_dim: u32,
+    /// How the gated norm of a recurrent block gates its output ([`crate::pipeline::shape::Recurrent::gate`]).
+    gate: OutputGate,
     /// The scratch the part keeps for good, laid out as `f.own`.
     scratch: B::DeviceBuffer,
     /// Where the scratch of the running step starts: `scratch`, or the VRAM
@@ -671,6 +674,9 @@ pub struct Part<B: MixtureGpu = Cuda> {
     /// The routed experts of a decode layer, enqueued up to their launch and held there
     /// ([`Part::enqueue_layer_held`]): the layer's index and its weights.
     held: Option<(usize, MoeW)>,
+    /// The layers of the running step that are not split at their experts
+    /// ([`Part::run_ahead`]).
+    ahead: Vec<bool>,
     /// The instances of the decode layers' pieces recorded as CUDA graphs (`part/graphs.rs`).
     graphs: StepGraphs<usize>,
     /// Whether decode steps record their layers ([`Part::set_graphs`]).
@@ -754,6 +760,8 @@ impl<B: MixtureGpu> std::fmt::Debug for Part<B> {
 /// What a part is built from.
 #[derive(Debug)]
 pub struct PartSetup<'a, B: MixtureGpu = Cuda> {
+    /// The architecture of the model, which the memory accounts name the part's memory by.
+    pub name: &'static str,
     /// Which part of the placement this is.
     pub index: usize,
     /// What the part is to the residual streams.
@@ -775,13 +783,13 @@ impl<B: MixtureGpu> Part<B> {
     /// Builds a part: uploads its dense weights and reserves and allocates
     /// its state, pools and scratch.
     pub fn open(
-        c: &Config,
-        weights: &Weights<'_>,
+        c: &Shape,
+        weights: &Tensors<'_>,
         opts: &Options,
         setup: PartSetup<'_, B>,
     ) -> Result<Self, ModelError> {
-        let PartSetup { index, role, first, shares, head, peers, device, ledger } = setup;
-        if shares.is_empty() || first + shares.len() > c.n_layer {
+        let PartSetup { name, index, role, first, shares, head, peers, device, ledger } = setup;
+        if shares.is_empty() || first + shares.len() > c.n_layer() {
             return Err(invalid(format!(
                 "part {index} holds {} layers from layer {first} on",
                 shares.len()
@@ -792,6 +800,7 @@ impl<B: MixtureGpu> Part<B> {
         // The head's rows in the view's order, and the token of each.
         let order = opts.head_order.as_deref().filter(|_| head && role != Role::Worker);
         let w = DeviceWeights::load(
+            name,
             device,
             ledger,
             c,
@@ -805,7 +814,8 @@ impl<B: MixtureGpu> Part<B> {
         )?;
         let starts = first == 0 && role != Role::Worker;
         let layers = first..first + shape.shares.len();
-        let moes: Vec<&Moe<'_>> = layers.clone().map(|l| weights.layers[l].moe()).collect();
+        let moes: Vec<&ExpertTensors<'_>> =
+            layers.clone().map(|l| weights.layers[l].ffn.experts()).collect();
         let mut part = Self::assemble(
             c,
             opts,
@@ -817,17 +827,18 @@ impl<B: MixtureGpu> Part<B> {
             device,
             ledger,
             starts,
-            "qwen4exp",
+            name,
         )?;
         if let Some(order) = order {
             let bytes: Vec<u8> = order.iter().flat_map(|t| t.to_le_bytes()).collect();
-            ledger.reserve("qwen4exp head view tokens", bytes.len() as u64)?;
+            ledger.reserve(format!("{name} head view tokens"), bytes.len() as u64)?;
             let tokens = B::DeviceBuffer::new(device, bytes.len() as u64)?;
             tokens.write(0, &bytes)?;
             part.head_tokens = Some(tokens);
         }
         if let Some(setup) = opts.prune.as_ref().filter(|_| role != Role::Worker) {
-            part.prune = Some(PartPrune::new(device, ledger, setup, layers, c.experts().count)?);
+            part.prune =
+                Some(PartPrune::new(name, device, ledger, setup, layers, c.experts().count)?);
         }
         part.measure_mixers();
         part.measure_experts(&moes);
@@ -892,7 +903,7 @@ impl<B: MixtureGpu> Part<B> {
     /// its layers in the file; `moes` are the layers' experts in the file, in the part's order.
     /// A probe that fails, as one that finds no memory, leaves the kernels that run
     /// unmeasured, and the report says so.
-    pub(super) fn measure_experts(&self, moes: &[&Moe<'_>]) {
+    pub(super) fn measure_experts(&self, moes: &[&ExpertTensors<'_>]) {
         for shape in self.expert_shapes() {
             let samples: Vec<ExpertSample<'_>> = self
                 .w
@@ -925,7 +936,7 @@ impl<B: MixtureGpu> Part<B> {
     /// attention layers: the partial states of the plans sized as the device's planner
     /// bounds them (on CUDA the frame's own configuration, so the same frame).
     fn frame(
-        c: &Config,
+        c: &Shape,
         opts: &Options,
         shape: &PartShape,
         device: &B::Device,
@@ -949,7 +960,7 @@ impl<B: MixtureGpu> Part<B> {
     /// embeddings.
     #[allow(clippy::too_many_arguments)]
     fn assemble(
-        c: &Config,
+        c: &Shape,
         opts: &Options,
         index: usize,
         role: Role,
@@ -1157,16 +1168,11 @@ impl<B: MixtureGpu> Part<B> {
                 dim: a.rope.dim as u32,
                 freq_base: a.rope.freq_base,
                 sections: a.rope.sections.map(|s| s as u32),
-                normal: false,
+                normal: a.rope.normal,
                 yarn: a.rope.yarn.map(|y| y.device(a.rope.dim, a.rope.freq_base)),
             },
-            attn_shape: AttentionShape {
-                n_head: a.n_head as u32,
-                n_kv_head: a.n_head_kv as u32,
-                head_dim: a.head_dim as u32,
-                separate_gate: false,
-                normal_rope: false,
-            },
+            attn_head_dim: a.head_dim as u32,
+            gate: c.recurrent.gate,
             base: scratch.ptr(),
             scratch,
             lent_s,
@@ -1208,6 +1214,7 @@ impl<B: MixtureGpu> Part<B> {
             plan: None,
             pending: None,
             held: None,
+            ahead: Vec::new(),
             graphs: StepGraphs::default(),
             use_graphs: true,
             lora_step: std::cell::Cell::new(None),
@@ -1603,7 +1610,7 @@ impl<B: MixtureGpu> Part<B> {
     /// slots lend for it, 0 when `rows` is no more than the own scratch holds.
     pub(crate) fn lend_rows(
         &mut self,
-        c: &Config,
+        c: &Shape,
         shape: &PartShape,
         rows: u32,
         pieces: &[u64],
@@ -3084,8 +3091,26 @@ impl<B: MixtureGpu> Part<B> {
     /// wait for a missing expert inside a step (`ares_gpu::Device::expert_handoff` other than
     /// `Device`, #214). A device whose handoff is `Gate` (unified memory) splits too until the
     /// gate is built.
-    pub(super) fn splits_at_experts(&self) -> bool {
+    pub(super) fn splits_steps(&self) -> bool {
         self.device.expert_handoff() != ares_gpu::ExpertHandoff::Device
+    }
+
+    /// Whether the running step is split at the experts of layer `i`: where the part splits its
+    /// steps ([`Part::splits_steps`]) and the layer may need the host ([`Part::run_ahead`]).
+    pub(super) fn splits_at_experts(&self, i: usize) -> bool {
+        self.splits_steps() && !self.ahead.get(i).copied().unwrap_or(false)
+    }
+
+    /// Whether the part's steps are split at the experts and each layer's are all its own: the
+    /// steps that may run ahead ([`Part::run_ahead`]).
+    pub(super) fn may_run_ahead(&self) -> bool {
+        self.splits_steps() && self.role == Role::Whole && self.peers.is_empty()
+    }
+
+    /// The layers of the step just begun that find every expert without the host, a flag each:
+    /// they are enqueued whole ([`Flow::look_ahead`](super::flow::Flow::look_ahead)). Empty: none.
+    pub(super) fn run_ahead(&mut self, layers: Vec<bool>) {
+        self.ahead = layers;
     }
 
     /// The routed experts [`Part::enqueue_layer_held`] held, now.
@@ -3135,7 +3160,7 @@ impl<B: MixtureGpu> Part<B> {
         self.dflash_tap(env, layer.layer)?;
         let own = match self.core(i, &layer.core)? {
             Some(core) => {
-                arch::core(self, env, core)?;
+                core::core(self, env, core)?;
                 true
             }
             None => false,
@@ -3174,7 +3199,7 @@ impl<B: MixtureGpu> Part<B> {
     }
 
     /// The recurrent or attention half of layer `i` with where its state lies, for the Qwen4
-    /// halves (`qwen4exp/arch.rs`); `None` where the part holds no head of the layer.
+    /// halves (`part/core.rs`); `None` where the part holds no head of the layer.
     fn core<'w>(&self, i: usize, w: &'w MixerW) -> Result<Option<Core<'w, Part<B>>>, ModelError> {
         Ok(match w {
             MixerW::Recurrent(r) => {
@@ -3205,7 +3230,7 @@ impl<B: MixtureGpu> Part<B> {
                 self.swap(env, Some(wait), None, None)?;
                 self.prepare_arrival(env.stream, rows)?;
                 let at = self.f.recurrent[i].ok_or_else(|| invalid("not a recurrent layer"))?;
-                arch::core(self, env, Core::Recurrent(r, at))?;
+                core::core(self, env, Core::Recurrent(r, at))?;
                 let regions = self.regions.as_ref().map_or(0, |r| r.0[i]);
                 self.pending = Some(Pending::Core {
                     own: true,

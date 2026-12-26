@@ -1,6 +1,7 @@
 //! The choices a model is opened with: what the server sets for the model it
 //! serves, and what the tests and tools set for the models they open.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use ares_runtime::expert_store::Serve;
@@ -76,6 +77,25 @@ pub enum InRam {
     /// Always, or never: for the tests and measurements of either way.
     Always,
     Never,
+}
+
+static INSISTED: OnceLock<InRam> = OnceLock::new();
+
+/// Takes `way` wherever a model of this process would measure ([`InRam::Measured`]) on a device
+/// that can read experts in RAM: a test switch of the server (`ARES_TEST_READ_IN_RAM`), so that a
+/// tester can compare the two ways on one build.
+pub fn insist_on_in_ram(way: InRam) {
+    let _ = INSISTED.set(way);
+}
+
+impl InRam {
+    /// What is done where this was asked for, on a backend that `reads` experts in RAM or not.
+    pub(super) fn insisted(self, reads: bool) -> InRam {
+        match INSISTED.get() {
+            Some(way) if reads && self == InRam::Measured => *way,
+            _ => self,
+        }
+    }
 }
 
 /// How a prompt read layer by layer on a split by layers goes from one device to the next
