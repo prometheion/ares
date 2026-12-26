@@ -1569,7 +1569,7 @@ fn a_long_prompt_beside_generation_and_a_paused_pass_waits_for_that_pass() {
 }
 
 /// A long prompt that comes while another's pass runs is said to the model as it takes its
-/// slot, with the rows its own first pass then reads: a model that reads something for each
+/// slot, with the place where its own first pass begins: a model that reads something for each
 /// token from the drive has it there when the pass begins. A prompt that a piece reads whole is
 /// not said (its rows share a step with others'), and a request that leaves its slot is.
 #[test]
@@ -1619,8 +1619,11 @@ fn the_first_pass_of_a_prompt_that_waits_is_said_when_it_takes_its_slot() {
     assert_eq!(said.len(), 2, "{waits:?}");
     let steps = seen.lock().unwrap().clone();
     for wait in &said {
-        let ran = steps.iter().find(|s| s.0 == wait.0);
-        assert_eq!(ran, Some(wait), "{waits:?} {steps:?}");
+        // Its slot and its first cell. How many rows the pass has is said as far as it is known
+        // then: another request may end before the pass begins and leave it room for more.
+        let ran = steps.iter().find(|s| s.0 == wait.0).map(|s| (s.0, s.1));
+        assert_eq!(ran, Some((wait.0, wait.1)), "{waits:?} {steps:?}");
+        assert!(wait.2 > 16, "a pass is wider than a piece: {waits:?}");
         assert!(waits.contains(&SyntheticWait::Left { slot: wait.0 }), "{waits:?}");
     }
     e.consistent();
