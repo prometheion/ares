@@ -191,6 +191,8 @@ of the two mixtures that come next go (their own parts are in
 | Delta product | Mistral | New fields of `Recurrent`, roles for q, k and v apart | `RecurrentW`, `blocks/recurrent.rs` |
 | DSpark | DeepSeek | A drafter of its own kind, its layers in the description's terms | The store's layers have one number of experts, the block's too; the picks a token takes are the model's (`mtp::block_shape`) |
 
+The first four rows are designed in [`expert-kinds.md`](expert-kinds.md).
+
 A split of the devices over every layer needs the fused read of the low-rank stream mixer
 (`placement::reads_fused`). A mixture with another mixer splits by layers until its exchange is
 written.
