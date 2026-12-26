@@ -390,7 +390,13 @@ fn qwen4_35b_drafts_with_radixarks_dflash_drafter() {
 }
 
 /// A server with `--drafters drafters`, whose plan says `plan`: drafts are verified and some
-/// accepted, and the greedy reply with drafts is the one without up to a near tie.
+/// accepted, and the greedy reply with drafts is the one without up to a near tie. The replies
+/// compared read their prompt the same way: none from the prompt cache, whose last rows run in
+/// steps of another width, and none is the first of its server, which runs while its experts are
+/// still brought and the CPU computes those that are not there; no other text comes between them,
+/// whose experts would take the place of theirs. Any of it rounds otherwise and parts two
+/// replies without any draft (until 2026-12-26 the reply with drafts was the first and the
+/// others came from the cache: they parted at token 31 of the IQ3_XXS quant).
 fn drafts_change_no_token(model: &std::path::Path, drafters: &str, plan: &str) {
     let devices = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned());
     drafts_change_no_token_on(model, drafters, plan, &["--devices", &devices], port(3));
@@ -415,23 +421,19 @@ fn drafts_change_no_token_on(
         let body = client.chat(
             question,
             json!({"max_tokens": 80, "temperature": 0, "draft": draft, "logprobs": true,
-                   "top_logprobs": 8}),
+                   "top_logprobs": 8, "cache_prompt": false}),
         );
         client.post("/v1/chat/completions", &body)
     };
+    ask(HASH_TABLE, false);
     let reply = ask(HASH_TABLE, true);
     let drafted = answer(&reply);
     let drafted_tokens = tokens(&reply);
     eprintln!("RES drafts: {drafted:?}");
     // A reply that reports its probabilities is drafted for all the same.
-    assert!(client.metric("drafts_proposed_total") > 0, "the reply with drafts had none");
+    let proposed = client.metric("drafts_proposed_total");
+    assert!(proposed > 0, "the reply with drafts had none");
     assert!(drafted.starts_with(HASH_TABLE_START), "{drafted:?}");
-    let text = answer(&ask(GERMAN, true));
-    assert!(mentions(&text, GERMAN_WORDS), "{text:?}");
-    let (proposed, accepted) =
-        (client.metric("drafts_proposed_total"), client.metric("drafts_accepted_total"));
-    eprintln!("RES drafts: {proposed} verified, {accepted} accepted");
-    assert!(proposed > 0 && accepted > 0 && accepted <= proposed, "{proposed}, {accepted}");
     let reply = ask(HASH_TABLE, false);
     let plain = answer(&reply);
     let plain_tokens = tokens(&reply);
@@ -450,6 +452,12 @@ fn drafts_change_no_token_on(
             assert!(near, "drafts changed the reply at {said} ({drafted:?} against {plain:?})");
         }
     }
+    let text = answer(&ask(GERMAN, true));
+    assert!(mentions(&text, GERMAN_WORDS), "{text:?}");
+    let (proposed, accepted) =
+        (client.metric("drafts_proposed_total"), client.metric("drafts_accepted_total"));
+    eprintln!("RES drafts: {proposed} verified, {accepted} accepted");
+    assert!(proposed > 0 && accepted > 0 && accepted <= proposed, "{proposed}, {accepted}");
     server.stop();
 }
 
