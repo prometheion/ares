@@ -533,8 +533,9 @@ impl<B: MixtureGpu> Part<B> {
                 // A micro-batch of a pass: its picks go into its chunk's record, and the
                 // experts' input into the chunk's, for the round that runs every chunk.
                 let logits = self.at(s.logits);
-                self.experts
-                    .pick_rows_into(stream, &w.shape, logits, chunk, rows, row0, chunk_rows)?;
+                self.experts.pick_rows_into(
+                    stream, &w.shape, logits, None, chunk, rows, row0, chunk_rows,
+                )?;
                 self.routed[i].record(stream)?;
                 self.kernels.prepare_prefill_activations(
                     stream,
@@ -546,7 +547,7 @@ impl<B: MixtureGpu> Part<B> {
                 )?;
                 self.pass_keep_input(stream, self.at(s.experts_f16), rows)?;
             } else {
-                self.experts.pick_rows(stream, &w.shape, self.at(s.logits), record, rows)?;
+                self.experts.pick_rows(stream, &w.shape, self.at(s.logits), None, record, rows)?;
                 self.routed[i].record(stream)?;
                 self.side.wait_event(&self.routed[i])?;
                 self.side.copy_to_host(self.board.record_dst(i), record, bytes as usize)?;

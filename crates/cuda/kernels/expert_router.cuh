@@ -2,9 +2,14 @@
 // of each row to the K experts it uses, their weights, and the list of
 // distinct experts of the step with the rows that picked each.
 //
-//   prob  = softmax(logit)                      over all E
-//   ids   = the K experts with the largest prob; equal values: lower index first
-//   wt[j] = prob[ids[j]] / max(sum_j prob[ids[j]], 2^-14)
+//   prob   = softmax(logit) over all E, or the logit's sigmoid, or the root of its softplus
+//   choice = prob, or prob + bias, or logit + bias
+//   ids    = the K experts with the largest choice; equal values: lower index first
+//   wt[j]  = prob[ids[j]] / max(sum_j prob[ids[j]], floor) * scale
+//
+// Which of them a router computes are arguments (AresRouterForm; RouterForm in ares-core). The
+// bias only chooses: a weight comes from prob alone. For a softmax without a bias, a scale of 1
+// and a floor of 2^-14 the kernels compute what they did before they had these arguments.
 //
 // The logits are the product of the router matrix (F32, E x N) with the rows,
 // which is the float weight kernel (experts.cu instantiates it). This kernel
@@ -30,6 +35,21 @@
 
 #include "common.cuh"
 #include "expert_layout.cuh"
+
+// The form of a router. The kernels take its fields as arguments of their own.
+#define ARES_SCORE_SOFTMAX 0u
+#define ARES_SCORE_SIGMOID 1u
+#define ARES_SCORE_SQRT_SOFTPLUS 2u
+
+struct AresRouterForm {
+    // n_experts f32, or null for none.
+    const float* bias;
+    uint32_t score;
+    // The bias goes to the logit (1) or to the score (0).
+    uint32_t bias_on_logit;
+    float scale;
+    float floor;
+};
 
 // The maximum of `v` over all threads of the block, returned to every thread.
 // `partial` as in ares_block_sum.
@@ -125,23 +145,51 @@ static __device__ __forceinline__ uint32_t ares_rank_top(float v, bool live, uin
     return rank;
 }
 
+// What this thread's expert is weighed with: the score of its logit. A thread past the experts
+// (`live` false) has the logit -INFINITY and gets 0. Ends without a barrier.
+static __device__ __forceinline__ float ares_router_score(
+    float logit, bool live, const AresRouterForm& form, float* partial) {
+    if (form.score == ARES_SCORE_SOFTMAX) {
+        const float largest = ares_block_max(logit, partial);
+        __syncthreads();
+        const float scaled = live ? expf(logit - largest) : 0.0f;
+        const float total = ares_block_sum(scaled, partial);
+        return scaled / total;
+    }
+    if (!live) {
+        return 0.0f;
+    }
+    if (form.score == ARES_SCORE_SIGMOID) {
+        return 1.0f / (1.0f + expf(-logit));
+    }
+    // ln(1 + e^x) without an e^x that overflows.
+    const float softplus = logit > 0.0f ? logit + log1pf(expf(-logit)) : log1pf(expf(logit));
+    return sqrtf(softplus);
+}
+
+// What this thread's expert ranks by.
+static __device__ __forceinline__ float ares_router_choice(
+    float logit, float prob, bool live, const AresRouterForm& form) {
+    if (form.bias == nullptr || !live) {
+        return prob;
+    }
+    return (form.bias_on_logit != 0 ? logit : prob) + form.bias[threadIdx.x];
+}
+
 // Picks the experts of one row, in a block with a thread per expert: writes
 // the row's `k` ids and weights (largest first) and returns this thread's
 // expert's weight, or -1 when the row did not pick it.
 static __device__ __forceinline__ float ares_expert_pick_row(
     const float* logits, uint32_t* ids, float* weights, uint32_t n_experts, uint32_t k,
-    AresPickShared& sh) {
+    const AresRouterForm form, AresPickShared& sh) {
     const uint32_t e = threadIdx.x;
     const bool live = e < n_experts;
     const float logit = live ? logits[e] : -INFINITY;
-    const float largest = ares_block_max(logit, sh.partial);
-    __syncthreads();
-    const float scaled = live ? expf(logit - largest) : 0.0f;
-    const float total = ares_block_sum(scaled, sh.partial);
-    const float prob = scaled / total;
-    // How many experts come before this one: a larger probability, or the
-    // same and a lower index.
-    const uint32_t rank = ares_rank_top(prob, live, k, sh.rank);
+    const float prob = ares_router_score(logit, live, form, sh.partial);
+    const float choice = ares_router_choice(logit, prob, live, form);
+    // How many experts come before this one: a larger choice, or the same and
+    // a lower index.
+    const uint32_t rank = ares_rank_top(choice, live, k, sh.rank);
     const bool picked = live && rank < k;
     if (picked) {
         sh.top[rank] = prob;
@@ -154,7 +202,7 @@ static __device__ __forceinline__ float ares_expert_pick_row(
         for (uint32_t j = 0; j < k; j++) {
             sum += sh.top[j];
         }
-        w = prob / fmaxf(sum, 6.103515625e-5f);
+        w = prob / fmaxf(sum, form.floor) * form.scale;
         ids[rank] = e;
         weights[rank] = w;
     }
@@ -260,9 +308,11 @@ static __device__ __forceinline__ void ares_expert_write_groups(
 //   slot_of  the layer's slot table: n_experts entries
 //   record   the route record (expert_layout.cuh), written whole
 //   token    goes into the record's header
+//   bias, score, bias_on_logit, scale, floor   the router's form (AresRouterForm)
 ARES_KERNEL ares_expert_select(
     const float* logits, const int32_t* slot_of, uint8_t* record, uint32_t n_experts, uint32_t k,
-    uint32_t token) {
+    uint32_t token, const float* bias, uint32_t score, uint32_t bias_on_logit, float scale, float floor) {
+    const AresRouterForm form = {bias, score, bias_on_logit, scale, floor};
     __shared__ AresPickShared sh;
     __shared__ uint32_t rows_of[ARES_EXPERT_MAX_EXPERTS];
     uint32_t* ids = reinterpret_cast<uint32_t*>(record + sizeof(AresRouteHeader));
@@ -272,7 +322,7 @@ ARES_KERNEL ares_expert_select(
     for (int b = 0; b < ARES_MAX_BATCH; b++) {
         weight[b] = 0.0f;
     }
-    const float w = ares_expert_pick_row(logits, ids, weights, n_experts, k, sh);
+    const float w = ares_expert_pick_row(logits, ids, weights, n_experts, k, form, sh);
     weight[0] = w;
     ares_expert_write_groups(w >= 0.0f ? 1u : 0u, weight, slot_of, record, n_experts, k, token, rows_of);
 }
@@ -286,7 +336,9 @@ ARES_KERNEL ares_expert_select(
 // `n_rows`.
 ARES_KERNEL ares_expert_pick(
     float* logits, uint8_t* record, uint32_t n_experts, uint32_t k, uint32_t n_rows, uint32_t row0,
-    uint32_t record_rows) {
+    uint32_t record_rows, const float* bias, uint32_t score, uint32_t bias_on_logit, float scale,
+    float floor) {
+    const AresRouterForm form = {bias, score, bias_on_logit, scale, floor};
     __shared__ AresPickShared sh;
     const uint32_t b = blockIdx.x;
     const uint32_t cap = record_rows * k;
@@ -295,7 +347,7 @@ ARES_KERNEL ares_expert_pick(
     float* weights =
         reinterpret_cast<float*>(record + sizeof(AresRouteHeader) + 4 * static_cast<size_t>(cap)) + at;
     float* row = logits + static_cast<size_t>(b) * n_experts;
-    const float w = ares_expert_pick_row(row, ids, weights, n_experts, k, sh);
+    const float w = ares_expert_pick_row(row, ids, weights, n_experts, k, form, sh);
     if (threadIdx.x < n_experts) {
         row[threadIdx.x] = w;
     }
@@ -332,7 +384,8 @@ ARES_KERNEL ares_expert_group(
 // the host reads), and then change what is *computed*, which is what the
 // groups say: a pick that `cached` says is in no tier (no VRAM slot on any
 // device, not in the RAM tier, not on its way), at a rank of `from_rank` or
-// more and with a weight below `below_weight`, is touched by `rule`:
+// more and with a share of the row (its weight without the router's scale) below
+// `below_weight`, is touched by `rule`:
 //
 //   1 skip     it is left out and contributes nothing
 //   2 router   the router's best expert that is in a tier and that the row
@@ -347,8 +400,8 @@ ARES_KERNEL ares_expert_group(
 //
 //   0 keep         every untouched pick keeps its weight, a stand-in takes the
 //                  weight of the pick it stands in for
-//   1 renormalise  every computed expert gets its probability over the sum of
-//                  the probabilities of the computed experts
+//   1 renormalise  every computed expert gets its score over the sum of the
+//                  scores of the computed experts, times the router's scale
 //   2 scaled       as keep, with a stand-in's weight times its entry's scale
 //                  (the least-squares factor of the similarity table)
 //
@@ -394,18 +447,15 @@ struct AresPruneShared {
 // weight in what is computed, or -1 when the row does not compute it.
 static __device__ __forceinline__ float ares_expert_pick_row_pruned(
     const float* logits, uint32_t* ids, float* weights, uint32_t n_experts, uint32_t k,
-    const uint8_t* cached, const AresNear* near, const AresPrune prune, AresPickShared& sh,
-    AresPruneShared& ps) {
+    const uint8_t* cached, const AresNear* near, const AresPrune prune, const AresRouterForm form,
+    AresPickShared& sh, AresPruneShared& ps) {
     const uint32_t e = threadIdx.x;
     const bool live = e < n_experts;
     const float logit = live ? logits[e] : -INFINITY;
-    const float largest = ares_block_max(logit, sh.partial);
-    __syncthreads();
-    const float scaled = live ? expf(logit - largest) : 0.0f;
-    const float total = ares_block_sum(scaled, sh.partial);
-    const float prob = scaled / total;
+    const float prob = ares_router_score(logit, live, form, sh.partial);
+    const float choice = ares_router_choice(logit, prob, live, form);
     sh.prob_of[e] = live ? prob : -1.0f;
-    const uint32_t rank = ares_rank_top(prob, live, k, sh.rank);
+    const uint32_t rank = ares_rank_top(choice, live, k, sh.rank);
     const bool picked = live && rank < k;
     if (picked) {
         sh.top[rank] = prob;
@@ -418,10 +468,12 @@ static __device__ __forceinline__ float ares_expert_pick_row_pruned(
         for (uint32_t j = 0; j < k; j++) {
             sum += sh.top[j];
         }
-        w = prob / fmaxf(sum, 6.103515625e-5f);
+        // The dial speaks of the pick's share of the row, whatever the router's scale.
+        const float share = prob / fmaxf(sum, form.floor);
+        w = share * form.scale;
         ids[rank] = e;
         weights[rank] = w;
-        touched = cached[e] == 0 && rank >= prune.from_rank && w < prune.below_weight;
+        touched = cached[e] == 0 && rank >= prune.from_rank && share < prune.below_weight;
         ps.pick_id[rank] = e;
         ps.pick_w[rank] = w;
         ps.touched[rank] = touched ? 1 : 0;
@@ -434,15 +486,16 @@ static __device__ __forceinline__ float ares_expert_pick_row_pruned(
 
     if (prune.rule == 2) {
         // The candidates: in a tier and not picked. Their rank among
-        // themselves, by probability as the pick ranks.
+        // themselves, by the choice as the pick ranks. The values of the pick's
+        // ranking are read no more.
         const bool candidate = live && !picked && cached[e] != 0;
-        sh.prob_of[e] = candidate ? prob : -1.0f;
+        sh.rank.value[e] = candidate ? choice : -INFINITY;
         __syncthreads();
         if (candidate) {
             uint32_t cand_rank = 0;
             for (uint32_t o = 0; o < n_experts; o++) {
-                const float other = sh.prob_of[o];
-                cand_rank += (other > prob || (other == prob && o < e)) ? 1u : 0u;
+                const float other = sh.rank.value[o];
+                cand_rank += (other > choice || (other == choice && o < e)) ? 1u : 0u;
             }
             // The cand_rank-th touched pick in rank order takes this expert.
             uint32_t seen = 0;
@@ -497,9 +550,7 @@ static __device__ __forceinline__ float ares_expert_pick_row_pruned(
             if (ps.touched[j] != 0) {
                 if (ps.stand[j] >= 0) {
                     id = static_cast<uint32_t>(ps.stand[j]);
-                    // The stand-in's own probability. With the router's
-                    // rule prob_of now holds the candidates' only, which the
-                    // stand-ins are.
+                    // The stand-in's own score.
                     p = sh.prob_of[id];
                     kept = prune.mode == 2 ? kept * ps.scale[j] : kept;
                 } else {
@@ -512,7 +563,7 @@ static __device__ __forceinline__ float ares_expert_pick_row_pruned(
         }
         if (prune.mode == 1) {
             for (uint32_t j = 0; j < k; j++) {
-                ps.comp_w[j] = ps.comp_w[j] / fmaxf(sum, 6.103515625e-5f);
+                ps.comp_w[j] = ps.comp_w[j] / fmaxf(sum, form.floor) * form.scale;
             }
         }
     }
@@ -533,8 +584,10 @@ static __device__ __forceinline__ float ares_expert_pick_row_pruned(
 ARES_KERNEL ares_expert_select_pruned(
     const float* logits, const int32_t* slot_of, uint8_t* record, uint32_t n_experts, uint32_t k,
     uint32_t token, const uint8_t* cached, const AresNear* near, uint32_t rule, uint32_t mode,
-    uint32_t from_rank, float below_weight, uint32_t min_closeness, uint32_t near_count) {
+    uint32_t from_rank, float below_weight, uint32_t min_closeness, uint32_t near_count,
+    const float* bias, uint32_t score, uint32_t bias_on_logit, float scale, float floor) {
     const AresPrune prune = {rule, mode, from_rank, below_weight, min_closeness, near_count};
+    const AresRouterForm form = {bias, score, bias_on_logit, scale, floor};
     __shared__ AresPickShared sh;
     __shared__ AresPruneShared ps;
     __shared__ uint32_t rows_of[ARES_EXPERT_MAX_EXPERTS];
@@ -545,7 +598,7 @@ ARES_KERNEL ares_expert_select_pruned(
     for (int b = 0; b < ARES_MAX_BATCH; b++) {
         weight[b] = 0.0f;
     }
-    const float w = ares_expert_pick_row_pruned(logits, ids, weights, n_experts, k, cached, near, prune, sh, ps);
+    const float w = ares_expert_pick_row_pruned(logits, ids, weights, n_experts, k, cached, near, prune, form, sh, ps);
     weight[0] = w;
     ares_expert_write_groups(w >= 0.0f ? 1u : 0u, weight, slot_of, record, n_experts, k, token, rows_of);
 }
@@ -555,8 +608,10 @@ ARES_KERNEL ares_expert_select_pruned(
 ARES_KERNEL ares_expert_pick_pruned(
     float* logits, uint8_t* record, uint32_t n_experts, uint32_t k, uint32_t n_rows,
     const uint8_t* cached, const AresNear* near, uint32_t rule, uint32_t mode, uint32_t from_rank,
-    float below_weight, uint32_t min_closeness, uint32_t near_count) {
+    float below_weight, uint32_t min_closeness, uint32_t near_count, const float* bias,
+    uint32_t score, uint32_t bias_on_logit, float scale, float floor) {
     const AresPrune prune = {rule, mode, from_rank, below_weight, min_closeness, near_count};
+    const AresRouterForm form = {bias, score, bias_on_logit, scale, floor};
     __shared__ AresPickShared sh;
     __shared__ AresPruneShared ps;
     const uint32_t b = blockIdx.x;
@@ -565,7 +620,7 @@ ARES_KERNEL ares_expert_pick_pruned(
     float* weights =
         reinterpret_cast<float*>(record + sizeof(AresRouteHeader) + 4 * static_cast<size_t>(cap)) + b * k;
     float* row = logits + static_cast<size_t>(b) * n_experts;
-    const float w = ares_expert_pick_row_pruned(row, ids, weights, n_experts, k, cached, near, prune, sh, ps);
+    const float w = ares_expert_pick_row_pruned(row, ids, weights, n_experts, k, cached, near, prune, form, sh, ps);
     if (threadIdx.x < n_experts) {
         row[threadIdx.x] = w;
     }

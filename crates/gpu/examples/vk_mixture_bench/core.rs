@@ -92,7 +92,7 @@ pub fn times(ordinal: u32) -> Result<Vec<(String, f64)>> {
         unsafe {
             kernels.quantize_activations(&stream, x.ptr(), act.ptr(), 2560, rows)?;
             let route = || {
-                experts.route(&stream, &shape, router.ptr(), act.ptr(), logits.ptr(), table.ptr(), record.ptr(), rows, 1)
+                experts.route(&stream, &shape, router.ptr(), None, act.ptr(), logits.ptr(), table.ptr(), record.ptr(), rows, 1)
             };
             out.push((format!("router and top-10 of 512, {rows} rows"), time(&stream, route)?));
             route()?;

@@ -77,6 +77,49 @@ impl RouterForm {
     }
 }
 
+/// The reference: what a row's logits come to by the rule above, computed in f64 and rounded.
+impl RouterForm {
+    /// What each expert is weighed with.
+    pub fn scores(&self, logits: &[f32]) -> Vec<f32> {
+        let largest = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let scaled = |l: f32| (f64::from(l) - f64::from(largest)).exp();
+        let total: f64 = match self.score {
+            Score::Softmax => logits.iter().map(|l| scaled(*l)).sum(),
+            Score::Sigmoid | Score::SqrtSoftplus => 1.0,
+        };
+        let score = |l: f32| match self.score {
+            Score::Softmax => scaled(l) / total,
+            Score::Sigmoid => 1.0 / (1.0 + (-f64::from(l)).exp()),
+            Score::SqrtSoftplus => {
+                let x = f64::from(l);
+                (x.max(0.0) + (-x.abs()).exp().ln_1p()).sqrt()
+            }
+        };
+        logits.iter().map(|l| score(*l) as f32).collect()
+    }
+
+    /// What each expert ranks by.
+    pub fn choices(&self, logits: &[f32], scores: &[f32], bias: Option<&[f32]>) -> Vec<f32> {
+        let Some(bias) = bias else { return scores.to_vec() };
+        let of = match self.bias_on {
+            BiasOn::Score => scores,
+            BiasOn::Logit => logits,
+        };
+        of.iter().zip(bias).map(|(v, b)| v + b).collect()
+    }
+
+    /// The `k` experts a row picks and their weights, the first choice first.
+    pub fn picks(&self, scores: &[f32], choices: &[f32], k: usize) -> Vec<(u32, f32)> {
+        let mut order: Vec<u32> = (0..choices.len() as u32).collect();
+        let choice = |e: &u32| choices[*e as usize];
+        order.sort_by(|a, b| choice(b).total_cmp(&choice(a)).then(a.cmp(b)));
+        order.truncate(k);
+        let sum: f64 = order.iter().map(|e| f64::from(scores[*e as usize])).sum();
+        let weight = f64::from(self.scale) / sum.max(f64::from(self.floor));
+        order.iter().map(|e| (*e, (f64::from(scores[*e as usize]) * weight) as f32)).collect()
+    }
+}
+
 impl Default for RouterForm {
     fn default() -> Self {
         Self::PLAIN
@@ -202,6 +245,29 @@ mod tests {
         assert!((half - (16.0 * 0.5f32.tanh()).powi(2)).abs() < 1e-4 && half < 64.0);
         assert!(Activation::squared_relu(1e9, 16.0) <= 256.0);
         assert!(Activation::squared_relu(f32::NAN, 16.0).is_nan());
+    }
+
+    #[test]
+    fn a_bias_chooses_and_does_not_weigh() {
+        let logits = [1.0f32, 0.5, 0.0, -0.5];
+        let bias = [0.0f32, 0.0, 0.0, 9.0];
+        for score in [Score::Softmax, Score::Sigmoid, Score::SqrtSoftplus] {
+            for bias_on in [BiasOn::Score, BiasOn::Logit] {
+                let form = RouterForm { score, bias_on, scale: 3.0, floor: 1e-20 };
+                let scores = form.scores(&logits);
+                let picks = form.picks(&scores, &form.choices(&logits, &scores, Some(&bias)), 2);
+                assert_eq!(picks.iter().map(|p| p.0).collect::<Vec<_>>(), [3, 0]);
+                let sum = scores[3] + scores[0];
+                assert!((picks[0].1 - 3.0 * scores[3] / sum).abs() < 1e-6);
+                let plain = form.picks(&scores, &form.choices(&logits, &scores, None), 2);
+                assert_eq!(plain.iter().map(|p| p.0).collect::<Vec<_>>(), [0, 1]);
+            }
+        }
+        // Below the floor the weights no longer come to the scale.
+        let form = RouterForm { score: Score::Sigmoid, ..RouterForm::PLAIN };
+        let scores = form.scores(&[-20.0, -21.0]);
+        let sum: f32 = form.picks(&scores, &scores, 2).iter().map(|p| p.1).sum();
+        assert!(sum < 1e-3);
     }
 
     #[test]

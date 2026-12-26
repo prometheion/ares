@@ -46,7 +46,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use ares_core::{ExpertForm, GgmlType};
+use ares_core::{Activation, ExpertForm, GgmlType};
 
 use crate::device::Device;
 use crate::error::{Result, check_align, invalid};
@@ -421,9 +421,15 @@ impl ExpertShape {
         if let Some(problem) = self.form.problem() {
             return Err(invalid(what, problem));
         }
-        // The kernels take one form so far.
-        if self.form != ExpertForm::PLAIN {
-            return Err(invalid(what, format!("no kernel computes {:?}", self.form)));
+        if self.router_width() == 0 || !self.router_width().is_multiple_of(ACT_GROUP) {
+            return Err(invalid(
+                what,
+                format!("a router's width of {} is not groups of {ACT_GROUP}", self.router_width()),
+            ));
+        }
+        // The kernels take one activation so far.
+        if self.form.activation != Activation::PLAIN {
+            return Err(invalid(what, format!("no kernel computes {:?}", self.form.activation)));
         }
         Ok(())
     }
@@ -825,6 +831,7 @@ impl ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         router: DevicePtr,
+        bias: Option<DevicePtr>,
         act: DevicePtr,
         logits: DevicePtr,
         slot_table: DevicePtr,
@@ -835,7 +842,7 @@ impl ExpertKernels {
         // SAFETY: the caller's guarantees are those of the two functions.
         unsafe {
             self.logits(stream, shape, router, act, logits, n_rows)?;
-            self.select(stream, shape, logits, slot_table, record, n_rows, token)
+            self.select(stream, shape, logits, bias, slot_table, record, n_rows, token)
         }
     }
 
@@ -857,6 +864,7 @@ impl ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         router: DevicePtr,
+        bias: Option<DevicePtr>,
         act: DevicePtr,
         logits: DevicePtr,
         slot_table: DevicePtr,
@@ -890,6 +898,8 @@ impl ExpertKernels {
             PruneWeights::Renormalise => 1,
             PruneWeights::Scaled => 2,
         };
+        let (bias, router_form) = (bias.unwrap_or(DevicePtr::NULL), &shape.form.router);
+        check_align("router bias", bias, 4)?;
         let below = if prune.below_weight.is_finite() { prune.below_weight } else { f32::MAX };
         let tail = |args: Args| {
             args.ptr(layer.cached)
@@ -900,6 +910,11 @@ impl ExpertKernels {
                 .f32(below)
                 .u32(u32::from(closeness_code(prune.min_closeness)))
                 .u32(layer.near_count)
+                .ptr(bias)
+                .u32(router_form.score_code())
+                .u32(router_form.bias_on_logit())
+                .f32(router_form.scale)
+                .f32(router_form.floor)
         };
         // SAFETY: the caller's guarantees.
         unsafe { self.logits(stream, shape, router, act, logits, n_rows)? };
@@ -943,9 +958,10 @@ impl ExpertKernels {
     /// # Safety
     ///
     /// On the stream's device and alive until the launch has run: `router`
-    /// must address the router matrix (F32, `n_experts` rows of `n_embd`,
+    /// must address the router matrix (F32, `n_experts` rows of
+    /// [`ExpertShape::router_width`],
     /// 4-byte aligned); `act` the rows' activations as
-    /// `Kernels::quantize_activations` writes them for `n_embd` and `n_rows`
+    /// `Kernels::quantize_activations` writes them for that width and `n_rows`
     /// (16-byte aligned); `logits` [`ExpertShape::logits_bytes`] bytes that
     /// overlap neither.
     pub unsafe fn logits(
@@ -966,7 +982,7 @@ impl ExpertKernels {
             .ptr(router)
             .ptr(act)
             .ptr(logits)
-            .u32(shape.n_embd)
+            .u32(shape.router_width())
             .u32(shape.n_experts)
             .u32(n_rows);
         let blocks = shape.n_experts.div_ceil(ROUTER_WARPS);
@@ -976,15 +992,15 @@ impl ExpertKernels {
     }
 
     /// Picks the experts of `n_rows` rows from their logits: each row's
-    /// `top_k` experts with the largest probability (equal values: the lower
-    /// index first), their renormalised weights, and the distinct experts
+    /// `top_k` experts with the largest choice (`RouterForm`; equal values: the
+    /// lower index first), their weights, and the distinct experts
     /// with the rows that picked each and the slot the table has for them.
     /// A step of several rows overwrites `logits`.
     ///
     /// # Safety
     ///
     /// On the stream's device and alive until the launches have run:
-    /// `logits` must address `n_rows` rows of `n_experts` f32; `slot_table`
+    /// `logits` must address `n_rows` rows of `n_experts` f32; `bias`, if given, `n_experts` f32; `slot_table`
     /// `n_experts` i32; `record` [`ExpertShape::record_bytes`] bytes, 4-byte
     /// aligned, overlapping neither.
     #[allow(clippy::too_many_arguments)]
@@ -993,6 +1009,7 @@ impl ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         logits: DevicePtr,
+        bias: Option<DevicePtr>,
         slot_table: DevicePtr,
         record: DevicePtr,
         n_rows: u32,
@@ -1003,6 +1020,8 @@ impl ExpertKernels {
         check_align("router logits", logits, 4)?;
         check_align("slot table", slot_table, 4)?;
         check_align("route record", record, 4)?;
+        let (bias, router) = (bias.unwrap_or(DevicePtr::NULL), &shape.form.router);
+        check_align("router bias", bias, 4)?;
         let threads = shape.n_experts.next_multiple_of(32);
         if n_rows == 1 {
             let args = Args::new()
@@ -1011,7 +1030,12 @@ impl ExpertKernels {
                 .ptr(record)
                 .u32(shape.n_experts)
                 .u32(shape.top_k)
-                .u32(token);
+                .u32(token)
+                .ptr(bias)
+                .u32(router.score_code())
+                .u32(router.bias_on_logit())
+                .f32(router.scale)
+                .f32(router.floor);
             // SAFETY: the argument list matches ares_expert_select.
             return unsafe { self.select.launch(stream, [1, 1, 1], [threads, 1, 1], 0, args) };
         }
@@ -1023,7 +1047,12 @@ impl ExpertKernels {
             .u32(shape.top_k)
             .u32(n_rows)
             .u32(0)
-            .u32(n_rows);
+            .u32(n_rows)
+            .ptr(bias)
+            .u32(router.score_code())
+            .u32(router.bias_on_logit())
+            .f32(router.scale)
+            .f32(router.floor);
         // SAFETY: the argument list matches ares_expert_pick.
         unsafe { self.pick.launch(stream, [n_rows, 1, 1], [threads, 1, 1], 0, args)? };
         let args = Args::new()
@@ -1041,7 +1070,7 @@ impl ExpertKernels {
     /// Predicts what the routers `routers` of later layers (one or two, F32 like a layer's
     /// own, of the layers of `shape`) will pick for the `n_rows` rows of `act`, the rows a
     /// router of this step read (Pre-gated MoE, FATE): per router the experts that some row
-    /// would pick among its `top_k` (ranked by logit, which is the router's own order),
+    /// would pick among its `top_k` (ranked by logit, or by the choice with a bias),
     /// by their best rank over the rows, then by number. A list per router is written at
     /// `lists`, `list_bytes` apart ([`ExpertShape::predict_list_bytes`], read with
     /// [`PredictedList`]), headed by `token`. Two launches whatever the number of routers.
@@ -1049,7 +1078,7 @@ impl ExpertKernels {
     /// # Safety
     ///
     /// On the stream's device and alive until the launches have run: `routers` as the router
-    /// of [`ExpertKernels::logits`]; `act` the activations of `n_rows` rows as
+    /// of [`ExpertKernels::logits`], each with its bias (`n_experts` f32) where it has one; `act` the activations of `n_rows` rows as
     /// `Kernels::quantize_activations` writes them; `logits` `routers.len()` times
     /// [`ExpertShape::logits_bytes`] bytes; `lists` `routers.len() * list_bytes` bytes, 4-byte
     /// aligned. The outputs overlap neither each other nor the inputs.
@@ -1058,7 +1087,7 @@ impl ExpertKernels {
         &self,
         stream: &Stream,
         shape: &ExpertShape,
-        routers: &[DevicePtr],
+        routers: &[(DevicePtr, Option<DevicePtr>)],
         act: DevicePtr,
         logits: DevicePtr,
         lists: DevicePtr,
@@ -1069,8 +1098,8 @@ impl ExpertKernels {
         shape.check()?;
         check_rows(n_rows)?;
         let (first, second) = match routers {
-            [one] => (*one, *one),
-            [one, two] => (*one, *two),
+            [one] => (one, one),
+            [one, two] => (one, two),
             _ => {
                 return Err(invalid(
                     "expert prediction",
@@ -1084,19 +1113,20 @@ impl ExpertKernels {
                 format!("lists of {list_bytes} bytes for {n_rows} rows"),
             ));
         }
-        for router in routers {
+        for (router, bias) in routers {
             check_align("router matrix", *router, 4)?;
+            check_align("router bias", bias.unwrap_or(DevicePtr::NULL), 4)?;
         }
         check_align("activations", act, 16)?;
         check_align("router logits", logits, 4)?;
         check_align("predicted experts", lists, 4)?;
         let n = routers.len() as u32;
         let args = Args::new()
-            .ptr(first)
-            .ptr(second)
+            .ptr(first.0)
+            .ptr(second.0)
             .ptr(act)
             .ptr(logits)
-            .u32(shape.n_embd)
+            .u32(shape.router_width())
             .u32(shape.n_experts)
             .u32(n_rows);
         let blocks = shape.n_experts.div_ceil(ROUTER_WARPS);
@@ -1119,7 +1149,11 @@ impl ExpertKernels {
             .u32(shape.n_experts)
             .u32(shape.top_k)
             .u32(n_rows)
-            .u32(token);
+            .u32(token)
+            .ptr(first.1.unwrap_or(DevicePtr::NULL))
+            .ptr(second.1.unwrap_or(DevicePtr::NULL))
+            .u32(shape.form.router.score_code())
+            .u32(shape.form.router.bias_on_logit());
         // SAFETY: the argument list matches ares_expert_predict_pick.
         unsafe { self.predict_pick.launch(stream, [n, 1, 1], [threads, 1, 1], 0, args) }
     }
@@ -1194,15 +1228,15 @@ impl ExpertKernels {
         n_rows: u32,
     ) -> Result<()> {
         shape.check()?;
-        let row_bytes = 4 * u64::from(shape.n_embd);
-        if n_rows == 0 || u64::from(n_rows) * u64::from(shape.n_embd) >= 1 << 32 {
+        let row_bytes = 4 * u64::from(shape.router_width());
+        if n_rows == 0 || u64::from(n_rows) * u64::from(shape.router_width()) >= 1 << 32 {
             return Err(invalid(
                 "expert kernels",
-                format!("{n_rows} rows of {} values", shape.n_embd),
+                format!("{n_rows} rows of {} values", shape.router_width()),
             ));
         }
         let f32_at = |rows: u32| {
-            crate::Kernels::quantized_activation_bytes(shape.n_embd, rows)
+            crate::Kernels::quantized_activation_bytes(shape.router_width(), rows)
                 - row_bytes * u64::from(rows)
         };
         let mut first = 0;
@@ -1229,7 +1263,7 @@ impl ExpertKernels {
     ///
     /// # Safety
     ///
-    /// `logits` must address `n_rows` rows of `n_experts` f32 and `record`
+    /// `logits` must address `n_rows` rows of `n_experts` f32, `bias`, if given, `n_experts` f32 and `record`
     /// `16 + 8 * n_rows * top_k` bytes, 4-byte aligned, on the stream's device, overlapping
     /// neither, alive until the launch has run.
     pub unsafe fn pick_rows(
@@ -1237,11 +1271,12 @@ impl ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         logits: DevicePtr,
+        bias: Option<DevicePtr>,
         record: DevicePtr,
         n_rows: u32,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee, for a record of the step's rows.
-        unsafe { self.pick_rows_into(stream, shape, logits, record, n_rows, 0, n_rows) }
+        unsafe { self.pick_rows_into(stream, shape, logits, bias, record, n_rows, 0, n_rows) }
     }
 
     /// [`ExpertKernels::pick_rows`] into a record of `record_rows` rows, of which the
@@ -1251,7 +1286,7 @@ impl ExpertKernels {
     ///
     /// # Safety
     ///
-    /// `logits` must address `n_rows` rows of `n_experts` f32 and `record`
+    /// `logits` must address `n_rows` rows of `n_experts` f32, `bias`, if given, `n_experts` f32 and `record`
     /// `16 + 8 * record_rows * top_k` bytes, 4-byte aligned, on the stream's device,
     /// overlapping neither, alive until the launch has run.
     #[allow(clippy::too_many_arguments)]
@@ -1260,6 +1295,7 @@ impl ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         logits: DevicePtr,
+        bias: Option<DevicePtr>,
         record: DevicePtr,
         n_rows: u32,
         row0: u32,
@@ -1277,6 +1313,8 @@ impl ExpertKernels {
         }
         check_align("router logits", logits, 4)?;
         check_align("route record", record, 4)?;
+        let (bias, router) = (bias.unwrap_or(DevicePtr::NULL), &shape.form.router);
+        check_align("router bias", bias, 4)?;
         let args = Args::new()
             .ptr(logits)
             .ptr(record)
@@ -1284,7 +1322,12 @@ impl ExpertKernels {
             .u32(shape.top_k)
             .u32(n_rows)
             .u32(row0)
-            .u32(record_rows);
+            .u32(record_rows)
+            .ptr(bias)
+            .u32(router.score_code())
+            .u32(router.bias_on_logit())
+            .f32(router.scale)
+            .f32(router.floor);
         let threads = shape.n_experts.next_multiple_of(32);
         // SAFETY: the argument list matches ares_expert_pick.
         unsafe { self.pick.launch(stream, [n_rows, 1, 1], [threads, 1, 1], 0, args) }

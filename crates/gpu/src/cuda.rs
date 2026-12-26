@@ -2437,6 +2437,7 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
         stream: &Stream,
         shape: &crate::ExpertShape,
         router: DevicePtr,
+        bias: Option<DevicePtr>,
         act: DevicePtr,
         logits: DevicePtr,
         slot_table: DevicePtr,
@@ -2447,7 +2448,7 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
         // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::route`.
         Ok(unsafe {
             ares_cuda::ExpertKernels::route(
-                self, stream, shape, router, act, logits, slot_table, record, n_rows, token,
+                self, stream, shape, router, bias, act, logits, slot_table, record, n_rows, token,
             )
         }?)
     }
@@ -2457,6 +2458,7 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
         stream: &Stream,
         shape: &crate::ExpertShape,
         router: DevicePtr,
+        bias: Option<DevicePtr>,
         act: DevicePtr,
         logits: DevicePtr,
         slot_table: DevicePtr,
@@ -2469,8 +2471,8 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
         // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::route_pruned`.
         Ok(unsafe {
             ares_cuda::ExpertKernels::route_pruned(
-                self, stream, shape, router, act, logits, slot_table, record, n_rows, token, prune,
-                layer,
+                self, stream, shape, router, bias, act, logits, slot_table, record, n_rows, token,
+                prune, layer,
             )
         }?)
     }
@@ -2495,6 +2497,7 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
         stream: &Stream,
         shape: &crate::ExpertShape,
         logits: DevicePtr,
+        bias: Option<DevicePtr>,
         slot_table: DevicePtr,
         record: DevicePtr,
         n_rows: u32,
@@ -2503,7 +2506,7 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
         // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::select`.
         Ok(unsafe {
             ares_cuda::ExpertKernels::select(
-                self, stream, shape, logits, slot_table, record, n_rows, token,
+                self, stream, shape, logits, bias, slot_table, record, n_rows, token,
             )
         }?)
     }
@@ -2512,7 +2515,7 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
         &self,
         stream: &Stream,
         shape: &crate::ExpertShape,
-        routers: &[DevicePtr],
+        routers: &[(DevicePtr, Option<DevicePtr>)],
         act: DevicePtr,
         logits: DevicePtr,
         lists: DevicePtr,
@@ -2575,12 +2578,13 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
         stream: &Stream,
         shape: &crate::ExpertShape,
         logits: DevicePtr,
+        bias: Option<DevicePtr>,
         record: DevicePtr,
         n_rows: u32,
     ) -> Result<()> {
         // SAFETY: the caller keeps the contract of `ares_cuda::ExpertKernels::pick_rows`.
         Ok(unsafe {
-            ares_cuda::ExpertKernels::pick_rows(self, stream, shape, logits, record, n_rows)
+            ares_cuda::ExpertKernels::pick_rows(self, stream, shape, logits, bias, record, n_rows)
         }?)
     }
 
@@ -2589,6 +2593,7 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
         stream: &Stream,
         shape: &crate::ExpertShape,
         logits: DevicePtr,
+        bias: Option<DevicePtr>,
         record: DevicePtr,
         n_rows: u32,
         row0: u32,
@@ -2601,6 +2606,7 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
                 stream,
                 shape,
                 logits,
+                bias,
                 record,
                 n_rows,
                 row0,

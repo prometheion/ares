@@ -222,6 +222,7 @@ fn expert_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
                 &s.stream,
                 &shape,
                 s.at(routers[0]),
+                None,
                 s.at(act),
                 s.at(logits),
                 s.at(slot_table),
@@ -254,6 +255,7 @@ fn expert_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
                 &s.stream,
                 &shape,
                 s.at(routers[0]),
+                None,
                 s.at(act),
                 s.at(logits),
                 s.at(sparse_table),
@@ -269,7 +271,7 @@ fn expert_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
             .predict(
                 &s.stream,
                 &shape,
-                &[s.at(routers[1]), s.at(routers[2])],
+                &[(s.at(routers[1]), None), (s.at(routers[2]), None)],
                 s.at(act),
                 s.at(logits),
                 s.at(lists),
@@ -281,7 +283,7 @@ fn expert_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
         experts
             .logits_rows(&s.stream, &shape, s.at(routers[0]), s.at(act_wide), s.at(logits), wide)
             .unwrap();
-        experts.pick_rows(&s.stream, &shape, s.at(logits), s.at(picks), wide).unwrap();
+        experts.pick_rows(&s.stream, &shape, s.at(logits), None, s.at(picks), wide).unwrap();
         experts
             .logits(&s.stream, &shape, s.at(routers[0]), s.at(act), s.at(split_logits), rows)
             .unwrap();
@@ -290,6 +292,7 @@ fn expert_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
                 &s.stream,
                 &shape,
                 s.at(split_logits),
+                None,
                 s.at(slot_table),
                 s.at(split_record),
                 rows,
@@ -308,7 +311,7 @@ fn expert_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
             .unwrap();
         let from = s.at(wide_logits).offset(u64::from(row0) * 4 * u64::from(shape.n_experts));
         experts
-            .pick_rows_into(&s.stream, &shape, from, s.at(picks_into), part, row0, wide)
+            .pick_rows_into(&s.stream, &shape, from, None, s.at(picks_into), part, row0, wide)
             .unwrap();
     }
     let cap = (rows * shape.top_k) as usize;

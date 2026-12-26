@@ -6,7 +6,8 @@
 // grid: blockIdx.y names the router, and its logits follow those of the router before. The
 // picks are a block per router with a thread per expert: a thread counts, row by row, the
 // experts with a larger logit (equal: a lower index), which is the rank the router's own
-// selection gives (the softmax keeps the order), and keeps its best rank over the rows; only
+// selection gives (every score keeps the order of the logits; a router with a bias ranks by what
+// its own selection ranks by), and keeps its best rank over the rows; only
 // the experts that can be among the first `k` of a row count (ares_rank_top). An expert is
 // predicted when some row ranks it among the first `k`; the list holds the predicted experts
 // by their best rank, then by number.
@@ -34,12 +35,15 @@ extern "C" __global__ void __launch_bounds__(ARES_ROUTER_WARPS * 32) ares_expert
 }
 
 // The predicted experts of each router: one block per router of n_experts threads (rounded up
-// to whole warps). `logits` as ares_expert_predict_logits writes them; `lists` a list of
+// to whole warps). `bias0` and `bias1` are the routers' biases, or null. `logits` as ares_expert_predict_logits writes them; `lists` a list of
 // `stride` words per router.
 ARES_KERNEL ares_expert_predict_pick(
     const float* logits, uint32_t* lists, uint32_t stride, uint32_t n_experts, uint32_t k,
-    uint32_t n_rows, uint32_t token) {
+    uint32_t n_rows, uint32_t token, const float* bias0, const float* bias1, uint32_t score,
+    uint32_t bias_on_logit) {
+    const AresRouterForm form = {blockIdx.x == 0 ? bias0 : bias1, score, bias_on_logit, 1.0f, 0.0f};
     __shared__ AresRankShared sh;
+    __shared__ float partial[32];
     __shared__ uint32_t count;
     const uint32_t e = threadIdx.x;
     const bool live = e < n_experts;
@@ -50,7 +54,10 @@ ARES_KERNEL ares_expert_predict_pick(
     // The rank of every row (exact for the first k: ares_rank_top), and the best of them.
     uint32_t best = 0xffffffffu;
     for (uint32_t b = 0; b < n_rows; b++) {
-        const float v = live ? mine[static_cast<size_t>(b) * n_experts + e] : -INFINITY;
+        float v = live ? mine[static_cast<size_t>(b) * n_experts + e] : -INFINITY;
+        if (form.bias != nullptr) {
+            v = ares_router_choice(v, ares_router_score(v, live, form, partial), live, form);
+        }
         best = min(best, ares_rank_top(v, live, k, sh));
         __syncthreads();
     }

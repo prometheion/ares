@@ -88,6 +88,7 @@ impl Bench<'_> {
                 self.stream,
                 &self.shape,
                 self.router.ptr(),
+                None,
                 self.act.ptr(),
                 self.logits.ptr(),
                 self.table(layer),

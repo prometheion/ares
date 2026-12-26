@@ -98,10 +98,12 @@ impl<B: MixtureGpu> Part<B> {
         let depth = self.board.ahead_depth().min(ahead);
         let Some(state) = self.predict.as_mut() else { return Ok(()) };
         let layers = self.w.layers.len();
-        let routers: Vec<DevicePtr> = (i + 1..layers.min(i + 1 + depth))
+        let routers: Vec<(DevicePtr, Option<DevicePtr>)> = (i + 1..layers.min(i + 1 + depth))
             .map(|at| {
                 let router = self.w.layers[at].moe.router;
-                router.map(|r| self.w.at(r)).ok_or_else(|| invalid("a layer without its router"))
+                router
+                    .map(|r| (self.w.at(r), None))
+                    .ok_or_else(|| invalid("a layer without its router"))
             })
             .collect::<Result<_, _>>()?;
         if routers.is_empty() || Self::is_wide(rows) {
@@ -198,7 +200,7 @@ impl<B: MixtureGpu> Part<B> {
                 n_out,
                 rows,
             )?;
-            self.experts.pick_rows(&state.stream, &moe.shape, logits, record, rows)?;
+            self.experts.pick_rows(&state.stream, &moe.shape, logits, None, record, rows)?;
             state.stream.copy_to_host(self.board.wide_dst(i), record.offset(16), ids as usize)?;
         }
         self.board.wide_enqueued(i, rows, &state.stream)?;

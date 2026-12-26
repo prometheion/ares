@@ -3385,6 +3385,7 @@ impl<B: MixtureGpu> Part<B> {
                         stream,
                         &w.shape,
                         router,
+                        None,
                         m,
                         logits,
                         at.table,
@@ -3395,7 +3396,7 @@ impl<B: MixtureGpu> Part<B> {
                         &prune.layer(i),
                     )?,
                     None => self.experts.route(
-                        stream, &w.shape, router, m, logits, at.table, full, rows, env.token,
+                        stream, &w.shape, router, None, m, logits, at.table, full, rows, env.token,
                     )?,
                 }
                 if let (true, Some(owner)) = (n_peers > 0, &self.owner) {

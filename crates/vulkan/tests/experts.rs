@@ -32,9 +32,9 @@ use std::sync::OnceLock;
 use ares_core::GgmlType;
 use ares_quant::act;
 use ares_vulkan::{
-    Device, DeviceBuffer, EXPERT_DEFAULT_POLLS, ExpertChoice, ExpertForm, ExpertKernels,
+    BiasOn, Device, DeviceBuffer, EXPERT_DEFAULT_POLLS, ExpertChoice, ExpertForm, ExpertKernels,
     ExpertShape, HostShare, Kernels, NearEntry, PredictedList, Prune, PruneLayer, PruneRule,
-    PruneWeights, RouteRecord, Stream, test_devices,
+    PruneWeights, RouteRecord, RouterForm, Score, Stream, test_devices,
 };
 
 use ares_testing::Rng;
@@ -122,6 +122,8 @@ struct Layer<'a> {
     shape: ExpertShape,
     /// `n_experts` rows of `n_embd`.
     router: Vec<f32>,
+    /// What the router adds for the choice, a value an expert.
+    bias: Option<Vec<f32>>,
     /// Expert -> (gate, up, down) in the file's bytes.
     expert: Box<dyn Fn(u32) -> [Vec<u8>; 3] + 'a>,
 }
@@ -160,7 +162,7 @@ fn layer_of(
 ) -> Layer<'static> {
     let (gate_ty, down_ty) = (shape.gate_ty, shape.down_ty);
     let mut rng = Rng(seed);
-    let router = (0..shape.n_experts * shape.n_embd).map(|_| rng.unit() * 0.1).collect();
+    let router = (0..shape.n_experts * shape.router_width()).map(|_| rng.unit() * 0.1).collect();
     let gate_blocks = (shape.n_ff * shape.n_embd / gate_ty.block_values()) as usize;
     let down_blocks = (shape.n_embd * shape.n_ff / down_ty.block_values()) as usize;
     let experts: Vec<[Vec<u8>; 3]> = (0..shape.n_experts)
@@ -172,13 +174,21 @@ fn layer_of(
             ]
         })
         .collect();
-    Layer { name, shape, router, expert: Box::new(move |e| experts[e as usize].clone()) }
+    Layer {
+        name,
+        shape,
+        router,
+        bias: None,
+        expert: Box::new(move |e| experts[e as usize].clone()),
+    }
 }
 
-/// The picks of one row by the exact rule: (expert, weight), largest first.
-fn reference_route(layer: &Layer<'_>, x: &[f32]) -> (Vec<f32>, Vec<(u32, f32)>) {
-    let (n, e, k) =
-        (layer.shape.n_embd as usize, layer.shape.n_experts as usize, layer.shape.top_k as usize);
+/// One row by the exact rule: every expert's score and what it ranks by, and the picks as
+/// (expert, weight), the first choice first.
+type Routed = (Vec<f32>, Vec<f32>, Vec<(u32, f32)>);
+
+fn reference_route(layer: &Layer<'_>, x: &[f32]) -> Routed {
+    let (n, e) = (layer.shape.router_width() as usize, layer.shape.n_experts as usize);
     let logits: Vec<f32> = (0..e)
         .map(|i| {
             layer.router[i * n..(i + 1) * n]
@@ -188,16 +198,38 @@ fn reference_route(layer: &Layer<'_>, x: &[f32]) -> (Vec<f32>, Vec<(u32, f32)>) 
                 .sum::<f64>() as f32
         })
         .collect();
-    let largest = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let scaled: Vec<f32> = logits.iter().map(|l| (l - largest).exp()).collect();
-    let total: f32 = scaled.iter().sum();
-    let prob: Vec<f32> = scaled.iter().map(|s| s / total).collect();
-    let mut order: Vec<u32> = (0..e as u32).collect();
-    order.sort_by(|a, b| prob[*b as usize].total_cmp(&prob[*a as usize]).then(a.cmp(b)));
-    let sum: f32 = order[..k].iter().map(|i| prob[*i as usize]).sum();
-    let picks =
-        order[..k].iter().map(|i| (*i, prob[*i as usize] / sum.max(1.0 / 16384.0))).collect();
-    (prob, picks)
+    reference_picks(&layer.shape, &logits, layer.bias.as_deref())
+}
+
+fn reference_picks(shape: &ExpertShape, logits: &[f32], bias: Option<&[f32]>) -> Routed {
+    let router = &shape.form.router;
+    let score = router.scores(logits);
+    let choice = router.choices(logits, &score, bias);
+    let picks = router.picks(&score, &choice, shape.top_k as usize);
+    (score, choice, picks)
+}
+
+/// The forms of a router, each with a bias but the plain one.
+fn router_forms() -> [RouterForm; 5] {
+    let form = |score, bias_on, scale, floor| RouterForm { score, bias_on, scale, floor };
+    [
+        RouterForm::PLAIN,
+        form(Score::Sigmoid, BiasOn::Score, 3.16, 1e-20),
+        form(Score::SqrtSoftplus, BiasOn::Score, 1.5, 1e-20),
+        form(Score::Sigmoid, BiasOn::Logit, 1.0, 1.0 / 16384.0),
+        form(Score::Softmax, BiasOn::Logit, 0.5, 1.0 / 16384.0),
+    ]
+}
+
+/// `layer` with a router of `form` and, unless it is the plain one, a bias that changes picks.
+fn with_router(mut layer: Layer<'static>, form: RouterForm) -> Layer<'static> {
+    layer.shape.form.router = form;
+    if form != RouterForm::PLAIN {
+        let mut rng = Rng(0xB1A5);
+        layer.bias = Some((0..layer.shape.n_experts).map(|_| rng.unit() * 0.3).collect());
+        layer.name = format!("{}, {form:?}", layer.name);
+    }
+    layer
 }
 
 fn silu(x: f64) -> f64 {
@@ -231,6 +263,7 @@ struct Rig<'a> {
     experts: ExpertKernels,
     stream: Stream,
     router: DeviceBuffer,
+    bias: Option<DeviceBuffer>,
     x: DeviceBuffer,
     act: DeviceBuffer,
     logits: DeviceBuffer,
@@ -248,7 +281,13 @@ impl<'a> Rig<'a> {
         let shape = &layer.shape;
         let router = DeviceBuffer::new(device, shape.router_bytes()).unwrap();
         router.write(0, &f32_bytes(&layer.router)).unwrap();
+        let bias = layer.bias.as_ref().map(|bias| {
+            let buffer = DeviceBuffer::new(device, 4 * bias.len() as u64).unwrap();
+            buffer.write(0, &f32_bytes(bias)).unwrap();
+            buffer
+        });
         let values = u64::from(n_rows) * u64::from(shape.n_embd);
+        let read = shape.router_width().max(shape.n_embd);
         let table = DeviceBuffer::new(device, 4 * u64::from(shape.n_experts)).unwrap();
         table.write(0, &vec![0xFF; 4 * shape.n_experts as usize]).unwrap();
         Self {
@@ -256,12 +295,10 @@ impl<'a> Rig<'a> {
             experts: gpu.experts.clone(),
             stream: Stream::new(device).unwrap(),
             router,
-            x: DeviceBuffer::new(device, values * 4).unwrap(),
-            act: DeviceBuffer::new(
-                device,
-                Kernels::quantized_activation_bytes(shape.n_embd, n_rows),
-            )
-            .unwrap(),
+            bias,
+            x: DeviceBuffer::new(device, 4 * u64::from(n_rows) * u64::from(read)).unwrap(),
+            act: DeviceBuffer::new(device, Kernels::quantized_activation_bytes(read, n_rows))
+                .unwrap(),
             logits: DeviceBuffer::new(device, shape.logits_bytes(n_rows)).unwrap(),
             table,
             record: DeviceBuffer::new(device, shape.record_bytes(n_rows)).unwrap(),
@@ -282,6 +319,11 @@ impl<'a> Rig<'a> {
         rig
     }
 
+    /// Where the router's bias is, if it has one.
+    fn bias_at(&self) -> Option<ares_vulkan::DevicePtr> {
+        self.bias.as_ref().map(DeviceBuffer::ptr)
+    }
+
     /// Quantizes the rows and routes them; returns the record.
     fn route(&self, shape: &ExpertShape, x: &[f32], n_rows: u32, token: u32) -> Vec<u8> {
         self.x.write(0, &f32_bytes(x)).unwrap();
@@ -293,7 +335,7 @@ impl<'a> Rig<'a> {
                     &self.stream,
                     self.x.ptr(),
                     self.act.ptr(),
-                    shape.n_embd,
+                    shape.router_width(),
                     n_rows,
                 )
                 .unwrap();
@@ -302,6 +344,7 @@ impl<'a> Rig<'a> {
                     &self.stream,
                     shape,
                     self.router.ptr(),
+                    self.bias_at(),
                     self.act.ptr(),
                     self.logits.ptr(),
                     self.table.ptr(),
@@ -404,23 +447,27 @@ fn check_run(layer: &Layer<'_>, x: &[f32], n_rows: u32, run: &Run) -> Deviation 
 
     // The router: picks and weights of every row.
     for row in 0..n_rows as usize {
-        let (prob, reference) = reference_route(layer, &x[row * n..(row + 1) * n]);
+        let (_, choice, reference) = reference_route(layer, &x[row * n..(row + 1) * n]);
         let ids: Vec<u32> = record.ids(row).collect();
         let weights: Vec<f32> = record.weights(row).collect();
-        let floor = prob[reference[k - 1].0 as usize];
+        let last = choice[reference[k - 1].0 as usize];
         let mut seen = Vec::new();
         for (j, (id, weight)) in ids.iter().zip(&weights).enumerate() {
             assert!(!seen.contains(id), "{}: row {row} picked {id} twice", layer.name);
             seen.push(*id);
-            let p = prob[*id as usize];
+            let c = choice[*id as usize];
             assert!(
-                p >= floor * (1.0 - 1e-4),
-                "{}: row {row} picked {id} (prob {p}) below the reference's last ({floor})",
+                c >= last - 1e-4 * last.abs(),
+                "{}: row {row} picked {id} (choice {c}) below the reference's last ({last})",
                 layer.name
             );
             if j > 0 {
-                let before = prob[ids[j - 1] as usize];
-                assert!(p <= before * (1.0 + 1e-4), "{}: row {row} picks out of order", layer.name);
+                let before = choice[ids[j - 1] as usize];
+                assert!(
+                    c <= before + 1e-4 * before.abs(),
+                    "{}: row {row} picks out of order",
+                    layer.name
+                );
             }
             if let Some((_, w)) = reference.iter().find(|(e, _)| e == id) {
                 assert!(
@@ -430,7 +477,8 @@ fn check_run(layer: &Layer<'_>, x: &[f32], n_rows: u32, run: &Run) -> Deviation 
                 );
             }
         }
-        assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        let scale = shape.form.router.scale;
+        assert!((weights.iter().sum::<f32>() - scale).abs() < 1e-5 * scale);
     }
 
     // The groups: every picked expert once, ascending, with its rows.
@@ -618,6 +666,7 @@ fn the_router_picks_among_many_experts_by_the_rule() {
         name: "a router of zeros".into(),
         shape,
         router: vec![0.0; layer.router.len()],
+        bias: None,
         expert: Box::new(|_| unreachable!("no expert is computed")),
     };
     let mut rng = Rng(43);
@@ -629,7 +678,7 @@ fn the_router_picks_among_many_experts_by_the_rule() {
                 let record = rig.route(&shape, &x, n_rows, 1);
                 let record = RouteRecord::parse(&record, shape.top_k, n_rows).unwrap();
                 for row in 0..n_rows as usize {
-                    let (_, expected) = reference_route(layer, &x[row * n..(row + 1) * n]);
+                    let (_, _, expected) = reference_route(layer, &x[row * n..(row + 1) * n]);
                     let ids: Vec<u32> = record.ids(row).collect();
                     let weights: Vec<f32> = record.weights(row).collect();
                     let want: Vec<u32> = expected.iter().map(|(e, _)| *e).collect();
@@ -648,6 +697,138 @@ fn the_router_picks_among_many_experts_by_the_rule() {
     }
 }
 
+/// The selection alone, on logits a real router may give: from far below zero, where a score
+/// is a small number, to above it. Every form, few rows and many, 16 to 1024 experts, and with
+/// one expert that the bias lifts into every row's picks while its weight stays its score's.
+#[test]
+fn a_router_ranks_and_weighs_as_its_form_says() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(0x0F0A);
+    for form in router_forms() {
+        for (n_experts, top_k) in [(16u32, 16u32), (96, 4), (384, 6), (512, 10), (1024, 16)] {
+            let shape = ExpertShape {
+                n_embd: 512,
+                n_ff: 128,
+                n_experts,
+                top_k,
+                gate_ty: GgmlType::Q8_0,
+                down_ty: GgmlType::Q8_0,
+                form: ExpertForm { router: form, ..ExpertForm::PLAIN },
+            };
+            let e = n_experts as usize;
+            let mut bias: Vec<f32> = (0..e).map(|_| rng.unit() * 0.2).collect();
+            let lifted = e / 3;
+            bias[lifted] = 100.0;
+            let bias = (form != RouterForm::PLAIN).then_some(bias);
+            let layer = Layer {
+                name: format!("{n_experts} experts, {form:?}"),
+                shape,
+                router: vec![0.0; shape.router_bytes() as usize / 4],
+                bias,
+                expert: Box::new(|_| unreachable!("no expert is computed")),
+            };
+            for n_rows in [1u32, 3, 8, 70] {
+                // Rows from -60 to 10, and rows of small scores alone, under the floor of 2^-14
+                // for a sigmoid.
+                let logits: Vec<f32> = (0..n_rows as usize * e)
+                    .map(|i| {
+                        let row = i / e;
+                        let v = rng.unit();
+                        if row % 3 == 2 { v * 5.0 - 25.0 } else { v * 35.0 - 25.0 }
+                    })
+                    .collect();
+                for gpu in gpus {
+                    let rig = Rig::new(gpu, &layer, n_rows, 1);
+                    rig.logits.write(0, &f32_bytes(&logits)).unwrap();
+                    // SAFETY: the buffers were sized for this shape and number of rows.
+                    unsafe {
+                        if n_rows <= 8 {
+                            rig.experts
+                                .select(
+                                    &rig.stream,
+                                    &shape,
+                                    rig.logits.ptr(),
+                                    rig.bias_at(),
+                                    rig.table.ptr(),
+                                    rig.record.ptr(),
+                                    n_rows,
+                                    7,
+                                )
+                                .unwrap();
+                        } else {
+                            rig.experts
+                                .pick_rows(
+                                    &rig.stream,
+                                    &shape,
+                                    rig.logits.ptr(),
+                                    rig.bias_at(),
+                                    rig.record.ptr(),
+                                    n_rows,
+                                )
+                                .unwrap();
+                        }
+                    }
+                    rig.stream.synchronize().unwrap();
+                    let cap = (n_rows * top_k) as usize;
+                    let mut record = vec![0u8; 16 + 8 * cap];
+                    rig.record.read(0, &mut record).unwrap();
+                    let weights = bytes_f32(&record[16 + 4 * cap..]);
+                    for row in 0..n_rows as usize {
+                        let what = format!("{}, row {row} of {n_rows}", layer.name);
+                        let (score, _, want) = reference_picks(
+                            &shape,
+                            &logits[row * e..(row + 1) * e],
+                            layer.bias.as_deref(),
+                        );
+                        for (j, (expert, weight)) in want.iter().enumerate() {
+                            let at = row * top_k as usize + j;
+                            let id = u32::from_le_bytes(
+                                record[16 + 4 * at..20 + 4 * at].try_into().unwrap(),
+                            );
+                            assert_eq!(id, *expert, "{what}, pick {j}");
+                            assert!(
+                                (weights[at] - weight).abs() <= 2e-5 * weight + 1e-30,
+                                "{what}, pick {j}: weight {} against {weight}",
+                                weights[at]
+                            );
+                        }
+                        if layer.bias.is_some() {
+                            assert_eq!(want[0].0 as usize, lifted, "{what}");
+                            assert!(score[lifted] <= 4.0, "{what}: the bias is not in the score");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A router that reads wider rows than the experts do.
+#[test]
+fn a_router_reads_rows_of_its_own_width() {
+    let Some(gpus) = gpus() else { return };
+    let plain = synthetic_layer(GgmlType::IQ2_S, 51);
+    let form = ExpertForm { router_width: Some(1536), ..plain.shape.form };
+    let shape = ExpertShape { form, ..plain.shape };
+    let layer = layer_of("a wide router".into(), shape, 52, &mut random_blocks_of_one_size);
+    assert_eq!(layer.router.len(), 96 * 1536);
+    route_many_rows(gpus, &layer);
+    let mut rng = Rng(53);
+    for n_rows in [1u32, 3, 8] {
+        let x: Vec<f32> = (0..n_rows as usize * 1536).map(|_| rng.activation()).collect();
+        for gpu in gpus {
+            let rig = Rig::new(gpu, &layer, n_rows, 1);
+            let record = rig.route(&shape, &x, n_rows, 1);
+            let record = RouteRecord::parse(&record, shape.top_k, n_rows).unwrap();
+            for row in 0..n_rows as usize {
+                let (_, _, want) = reference_route(&layer, &x[row * 1536..(row + 1) * 1536]);
+                let want: Vec<u32> = want.iter().map(|w| w.0).collect();
+                assert_eq!(record.ids(row).collect::<Vec<_>>(), want, "row {row} of {n_rows}");
+            }
+        }
+    }
+}
+
 #[test]
 fn the_routers_of_later_layers_predict_what_they_would_pick() {
     let Some(gpus) = gpus() else { return };
@@ -658,6 +839,10 @@ fn the_routers_of_later_layers_predict_what_they_would_pick() {
     let next = layer_of("many experts".into(), shape, 33, &mut random_blocks_of_one_size);
     let after = layer_of("many experts".into(), shape, 34, &mut random_blocks_of_one_size);
     predict_on(gpus, &next, &after);
+    for form in router_forms().into_iter().skip(1) {
+        let layer = |seed| with_router(synthetic_layer(GgmlType::IQ2_S, seed), form);
+        predict_on(gpus, &layer(35), &layer(36));
+    }
 }
 
 fn predict_on(gpus: &[Gpu], next: &Layer<'_>, after: &Layer<'_>) {
@@ -675,36 +860,39 @@ fn predict_on(gpus: &[Gpu], next: &Layer<'_>, after: &Layer<'_>) {
             let logits = DeviceBuffer::new(&gpu.device, 2 * shape.logits_bytes(n_rows)).unwrap();
             let record = rig.route(&shape, &x, n_rows, 5);
             let record = RouteRecord::parse(&record, shape.top_k, n_rows).unwrap();
-            let predict = |routers: &[ares_vulkan::DevicePtr], token: u32| {
-                // SAFETY: the buffers were sized for this shape and number of rows.
-                unsafe {
-                    rig.experts
-                        .predict(
-                            &rig.stream,
-                            &shape,
-                            routers,
-                            rig.act.ptr(),
-                            logits.ptr(),
-                            lists.ptr(),
-                            list_bytes,
-                            n_rows,
-                            token,
-                        )
-                        .unwrap();
-                }
-                rig.stream.synchronize().unwrap();
-                let mut host = vec![0u8; 2 * list_bytes as usize];
-                lists.read(0, &mut host).unwrap();
-                host
-            };
-            let host = predict(&[rig.router.ptr(), second.ptr()], 99);
+            let predict =
+                |routers: &[(ares_vulkan::DevicePtr, Option<ares_vulkan::DevicePtr>)],
+                 token: u32| {
+                    // SAFETY: the buffers were sized for this shape and number of rows.
+                    unsafe {
+                        rig.experts
+                            .predict(
+                                &rig.stream,
+                                &shape,
+                                routers,
+                                rig.act.ptr(),
+                                logits.ptr(),
+                                lists.ptr(),
+                                list_bytes,
+                                n_rows,
+                                token,
+                            )
+                            .unwrap();
+                    }
+                    rig.stream.synchronize().unwrap();
+                    let mut host = vec![0u8; 2 * list_bytes as usize];
+                    lists.read(0, &mut host).unwrap();
+                    host
+                };
+            let host =
+                predict(&[(rig.router.ptr(), rig.bias_at()), (second.ptr(), rig.bias_at())], 99);
             for (d, layer) in [next, after].into_iter().enumerate() {
                 let bytes = &host[d * list_bytes as usize..(d + 1) * list_bytes as usize];
                 assert!(PredictedList::parse(bytes, 98).is_none(), "a list of another step");
                 let list = PredictedList::parse(bytes, 99).expect("a list of this step");
                 let mut best = BTreeMap::new();
                 for row in 0..n_rows as usize {
-                    let (_, picks) = reference_route(layer, &x[row * n..(row + 1) * n]);
+                    let (_, _, picks) = reference_route(layer, &x[row * n..(row + 1) * n]);
                     for (rank, (expert, _)) in picks.iter().enumerate() {
                         let at = best.entry(*expert).or_insert(rank);
                         *at = (*at).min(rank);
@@ -726,7 +914,7 @@ fn predict_on(gpus: &[Gpu], next: &Layer<'_>, after: &Layer<'_>) {
                 }
             }
             // One router alone leaves the second list as it was.
-            let host = predict(&[second.ptr()], 100);
+            let host = predict(&[(second.ptr(), rig.bias_at())], 100);
             let one = PredictedList::parse(&host[..list_bytes as usize], 100).unwrap();
             let two = PredictedList::parse(&host[list_bytes as usize..], 99).unwrap();
             assert!(one.experts().eq(two.experts()), "the second list of before is untouched");
@@ -737,14 +925,19 @@ fn predict_on(gpus: &[Gpu], next: &Layer<'_>, after: &Layer<'_>) {
 #[test]
 fn the_router_routes_more_rows_than_a_decode_step_takes() {
     let Some(gpus) = gpus() else { return };
-    let layer = synthetic_layer(GgmlType::IQ2_S, 21);
+    for form in router_forms() {
+        route_many_rows(gpus, &with_router(synthetic_layer(GgmlType::IQ2_S, 21), form));
+    }
+}
+
+fn route_many_rows(gpus: &[Gpu], layer: &Layer<'_>) {
     let shape = &layer.shape;
-    let (n, k) = (shape.n_embd as usize, shape.top_k as usize);
+    let (n, k) = (shape.router_width() as usize, shape.top_k as usize);
     let mut rng = Rng(9);
     for n_rows in [9u32, 17, 70] {
         let x: Vec<f32> = (0..n_rows as usize * n).map(|_| rng.activation()).collect();
         for gpu in gpus {
-            let rig = Rig::new(gpu, &layer, n_rows, 1);
+            let rig = Rig::new(gpu, layer, n_rows, 1);
             rig.x.write(0, &f32_bytes(&x)).unwrap();
             // SAFETY: the buffers were sized for this shape and number of rows.
             unsafe {
@@ -753,7 +946,7 @@ fn the_router_routes_more_rows_than_a_decode_step_takes() {
                         &rig.stream,
                         rig.x.ptr(),
                         rig.act.ptr(),
-                        shape.n_embd,
+                        shape.router_width(),
                         n_rows,
                     )
                     .unwrap();
@@ -768,7 +961,14 @@ fn the_router_routes_more_rows_than_a_decode_step_takes() {
                     )
                     .unwrap();
                 rig.experts
-                    .pick_rows(&rig.stream, shape, rig.logits.ptr(), rig.record.ptr(), n_rows)
+                    .pick_rows(
+                        &rig.stream,
+                        shape,
+                        rig.logits.ptr(),
+                        rig.bias_at(),
+                        rig.record.ptr(),
+                        n_rows,
+                    )
                     .unwrap();
             }
             rig.stream.synchronize().unwrap();
@@ -778,7 +978,7 @@ fn the_router_routes_more_rows_than_a_decode_step_takes() {
             let ids = &record[16..16 + 4 * cap];
             let weights = bytes_f32(&record[16 + 4 * cap..16 + 8 * cap]);
             for row in 0..n_rows as usize {
-                let (_, expected) = reference_route(&layer, &x[row * n..(row + 1) * n]);
+                let (_, _, expected) = reference_route(layer, &x[row * n..(row + 1) * n]);
                 for (j, (expert, weight)) in expected.iter().enumerate() {
                     let at = row * k + j;
                     let id = u32::from_le_bytes(ids[4 * at..4 * at + 4].try_into().unwrap());
@@ -796,31 +996,35 @@ fn the_router_routes_more_rows_than_a_decode_step_takes() {
 
 /// What a pruned row computes by the rules of `kernels/expert_router.cuh`: (expert, weight) in
 /// rank order. The CUDA tests' reference.
+#[allow(clippy::too_many_arguments)]
 fn reference_prune(
+    shape: &ExpertShape,
     prune: &Prune,
     ids: &[u32],
     weights: &[f32],
-    prob: &[f32],
+    score: &[f32],
+    choice: &[f32],
     cached: &[bool],
     near: &[Vec<NearEntry>],
 ) -> Vec<(u32, f32)> {
     let k = ids.len();
+    let router = &shape.form.router;
     let mut touched: Vec<bool> = (0..k)
         .map(|j| {
             !cached[ids[j] as usize]
                 && j as u32 >= prune.from_rank
-                && weights[j] < prune.below_weight
+                && weights[j] / router.scale < prune.below_weight
         })
         .collect();
     let mut stand: Vec<Option<(u32, f32)>> = vec![None; k];
     match prune.rule {
         PruneRule::Skip => {}
         PruneRule::Router => {
-            let mut candidates: Vec<u32> = (0..prob.len() as u32)
+            let mut candidates: Vec<u32> = (0..choice.len() as u32)
                 .filter(|e| cached[*e as usize] && !ids.contains(e))
                 .collect();
             candidates
-                .sort_by(|a, b| prob[*b as usize].total_cmp(&prob[*a as usize]).then(a.cmp(b)));
+                .sort_by(|a, b| choice[*b as usize].total_cmp(&choice[*a as usize]).then(a.cmp(b)));
             let mut next = candidates.into_iter();
             for j in 0..k {
                 if touched[j] {
@@ -853,11 +1057,11 @@ fn reference_prune(
     let mut computed: Vec<(u32, f32, f32)> = Vec::new();
     for j in 0..k {
         if !touched[j] {
-            computed.push((ids[j], prob[ids[j] as usize], weights[j]));
+            computed.push((ids[j], score[ids[j] as usize], weights[j]));
         } else if let Some((y, scale)) = stand[j] {
             let kept =
                 if prune.weights == PruneWeights::Scaled { weights[j] * scale } else { weights[j] };
-            computed.push((y, prob[y as usize], kept));
+            computed.push((y, score[y as usize], kept));
         }
     }
     let sum: f32 = computed.iter().map(|c| c.1).sum();
@@ -867,7 +1071,7 @@ fn reference_prune(
             (
                 e,
                 if prune.weights == PruneWeights::Renormalise {
-                    p / sum.max(1.0 / 16384.0)
+                    p / sum.max(router.floor) * router.scale
                 } else {
                     kept
                 },
@@ -879,7 +1083,12 @@ fn reference_prune(
 #[test]
 fn a_pruned_router_computes_what_its_rule_says() {
     let Some(gpus) = gpus() else { return };
-    let layer = synthetic_layer(GgmlType::IQ2_S, 31);
+    for form in router_forms() {
+        prune_by_every_rule(gpus, &with_router(synthetic_layer(GgmlType::IQ2_S, 31), form));
+    }
+}
+
+fn prune_by_every_rule(gpus: &[Gpu], layer: &Layer<'_>) {
     let shape = &layer.shape;
     let (n, k, e) = (shape.n_embd as usize, shape.top_k as usize, shape.n_experts as usize);
     let mut rng = Rng(77);
@@ -911,7 +1120,7 @@ fn a_pruned_router_computes_what_its_rule_says() {
     for n_rows in [1u32, 3, 8] {
         let x: Vec<f32> = (0..n_rows as usize * n).map(|_| rng.activation()).collect();
         for gpu in gpus {
-            let rig = Rig::new(gpu, &layer, n_rows, 1);
+            let rig = Rig::new(gpu, layer, n_rows, 1);
             let plain = rig.route(shape, &x, n_rows, 5);
             let tables = DeviceBuffer::new(&gpu.device, (2 * e + near_bytes.len()) as u64).unwrap();
             tables.write(0, &cached_bytes).unwrap();
@@ -939,6 +1148,7 @@ fn a_pruned_router_computes_what_its_rule_says() {
                             &rig.stream,
                             shape,
                             rig.router.ptr(),
+                            rig.bias_at(),
                             rig.act.ptr(),
                             rig.logits.ptr(),
                             rig.table.ptr(),
@@ -971,8 +1181,10 @@ fn a_pruned_router_computes_what_its_rule_says() {
                     let weights: Vec<f32> = parsed.weights(row).collect();
                     assert_eq!(ids, plain.ids(row).collect::<Vec<_>>());
                     assert_eq!(weights, plain.weights(row).collect::<Vec<_>>());
-                    let (prob, _) = reference_route(&layer, &x[row * n..(row + 1) * n]);
-                    let mut want = reference_prune(prune, &ids, &weights, &prob, &cached, &near);
+                    let (score, choice, _) = reference_route(layer, &x[row * n..(row + 1) * n]);
+                    let mut want = reference_prune(
+                        shape, prune, &ids, &weights, &score, &choice, &cached, &near,
+                    );
                     want.sort_by_key(|w| w.0);
                     let got: Vec<(u32, f32)> = groups
                         .iter()
@@ -999,6 +1211,16 @@ fn a_pruned_router_computes_what_its_rule_says() {
             }
             assert!(touched_rows > 0, "the rules touched nothing in {n_rows} rows");
         }
+    }
+}
+
+/// The experts add up with the weights a router of any form gives.
+#[test]
+fn experts_are_weighed_by_a_router_of_any_form() {
+    let Some(gpus) = gpus() else { return };
+    for (i, form) in router_forms().into_iter().enumerate().skip(1) {
+        let layer = with_router(synthetic_layer(GgmlType::IQ2_S, 60 + i as u64), form);
+        check_layer_of_types(gpus, &layer, 70 + i as u64, &[1, 3, 8]);
     }
 }
 

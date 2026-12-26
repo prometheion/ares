@@ -2020,6 +2020,7 @@ mod device {
                             &stream,
                             &SHAPE,
                             router.ptr(),
+                            None,
                             act[layer].ptr(),
                             logits.ptr(),
                             slots.table(layer),
