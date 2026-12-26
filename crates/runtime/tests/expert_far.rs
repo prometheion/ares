@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use ares_cuda::{MAX_BATCH, RouteGroup};
 use ares_io::Config;
-use expert_rig::{LAYERS, LENS, Rig, byte, recent_first, rig_in_ram, rig_in_ram_reading};
+use ares_runtime::expert_store::{FillOrder, FillPace};
+use expert_rig::{EXPERTS, LAYERS, LENS, Rig, byte, recent_first, rig_in_ram, rig_in_ram_reading};
 
 /// The groups of a decode step of one row that picks `experts`.
 fn groups(experts: &[u32]) -> Vec<RouteGroup> {
@@ -292,4 +293,40 @@ fn a_layer_of_few_ram_slots_uploads_what_its_records_cannot_hold() {
     assert_step_ends(&mut rig, 2, &[0, 1, 2, 3, 8, 9]);
     let stats = rig.store.take_stats();
     assert!(stats.uploads > 0, "{stats:?}");
+}
+
+/// Fills the first `count` experts of every layer into VRAM.
+fn fill_first(rig: &mut Rig, count: u32) {
+    let first: Vec<(usize, Vec<u32>)> =
+        (0..LAYERS).map(|layer| (layer, (0..count).collect())).collect();
+    let mut fill = rig.store.plan_listed_fill(&first, FillOrder::File);
+    while !fill.is_done() {
+        rig.store.advance_fill(&mut fill, FillPace::START).unwrap();
+        rig.quiet();
+    }
+}
+
+#[test]
+fn a_fill_brings_every_expert_through_ram_slots_that_steps_filled_with_records() {
+    // Four RAM slots a layer, and a VRAM slot for every expert. The first steps teach no heat, as
+    // a load's first steps do, so nothing is promoted: their picks stay in RAM, a record names
+    // each, and no slot is left for the reads of the fill that comes before the next step.
+    let mut rig = rig_in_ram(u64::from(EXPERTS), 4, None, |config| config.vram_reserve = 0);
+    rig.store.learn(false);
+    publish_first(&mut rig, 4);
+    rig.store.learn(true);
+    assert!((0..LAYERS).all(|layer| (0..4).all(|e| rig.store.is_published(layer, e))));
+    fill_first(&mut rig, EXPERTS);
+    for layer in 0..LAYERS {
+        assert_eq!(rig.store.held(layer).0, EXPERTS as usize, "layer {layer}: in VRAM");
+    }
+    // The next step finds each in VRAM, and no record stays of one that is there.
+    rig.store.begin_step().unwrap();
+    assert_eq!(route(&mut rig, 9, &[0, 3, EXPERTS - 1]), 0);
+    rig.settle();
+    for layer in 0..LAYERS {
+        assert!((0..EXPERTS).all(|e| !rig.store.is_published(layer, e)), "layer {layer}");
+        rig.assert_usable(layer, EXPERTS - 1);
+    }
+    rig.store.end_step().unwrap();
 }
