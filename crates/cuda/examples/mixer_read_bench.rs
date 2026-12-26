@@ -2,7 +2,7 @@
 //! for the weight types its matrices come in, at a few activation rows: each launch alone,
 //! the pair, and the read in one launch (`Q4Kernels::read`), in microseconds and in GB/s of
 //! the bytes of its matrices. Where the read cannot run in one launch on the device, the line
-//! says so; after the rows, what `Q4Kernels::measure_read` (a loader's probe) chooses.
+//! says so; after the rows, what `Q4Kernels::time_read` (a loader's probe) says.
 //!
 //! The mixers of a model are read one after another and never twice in a step, so the
 //! matrices are walked from a pool larger than any L2 cache and every launch reads its

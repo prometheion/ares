@@ -53,6 +53,8 @@ the release's notes.
 - A mixture's prompt no longer reads experts from the SSD on a guess: an agent's turn on the 35B at Q8 reads 15 % less from it (#539)
 - On Vulkan a mixture's reply beside idle conversations that fill VRAM is 5 to 8 % faster: their pages change places with its own (#551)
 - Muse Glimmer writes faster with its DFlash2 drafter, 6 to 53 % by text with UD-Q4_K_XL on a tensor split over two cards: the model's logit scale and soft cap no longer change what drafts are picked by (#549)
+- A mixture with hyper-connections reads prompts about 20 % faster on CUDA: the 35B with UD-Q4_K_XL on an RTX 5060 Ti reads 16K tokens at 2,200 instead of 1,810 tokens/s, and four agents take 13 % more turns a minute (#0)
+- Its decode steps of 4 to 8 rows, as drafts and several requests make them, are 5 to 15 % shorter on CUDA where the file has the stream mixers in Q8_0 (#0)
 
 ### Bug fixes
 

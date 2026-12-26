@@ -1047,7 +1047,8 @@ them over all 46 of the RTX 4070 (at most two each; the RTX 3060's 28 take three
 way). So a read takes the one launch only where a probe at load found it faster for the shape
 and the number of rows (`Q4Kernels::measure_read`: copies of the mixer of random bytes, twice
 the L2 cache together, each way in bursts of 16, the fastest of five; logged at load as "stream
-mixers' fused reads measured"); unmeasured, the two launches. On the RTX 4070 the probe takes
+mixers' fused reads measured"; since 2026-12-26 "stream mixers' fused reads", and mixers in Q8_0 take
+neither, `blackwell.md`, "The mixers after it"); unmeasured, the two launches. On the RTX 4070 the probe takes
 the two launches for one row of Q5_K (20.9 / 20.9 to 22.7 / 23.0 us in five probes) and either
 for Q4_K (a tie), the one launch everywhere else; on the RTX 3060 the one launch for one row of
 every type. Beside the probe, a rule from the registers: the one launch only where its registers
