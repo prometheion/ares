@@ -28,7 +28,7 @@ use ares_model::dense::{
 };
 use ares_model::qwen4exp::device::MixtureGpu;
 use ares_model::vision::{self, Projector};
-use ares_runtime::{Backend, Runtime, worth};
+use ares_runtime::{Backend, Runtime, RuntimeConfig, worth};
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{
@@ -343,7 +343,7 @@ struct DensePlaced<'a> {
     window: u32,
     drafts: bool,
     /// The rows a prompt read alone takes a step whatever it costs, where the plan chose wider
-    /// ones ([`RuntimeConfig::lone_rows`](ares_runtime::RuntimeConfig::lone_rows)); 0: all.
+    /// ones ([`RuntimeConfig::lone_rows`]); 0: all.
     lone_rows: u32,
     /// The first pages whose K and V stay in VRAM.
     near: Near,
@@ -1289,16 +1289,17 @@ impl Planning<'_> {
         let measured =
             wide_steps::<D::Gpu>(&self.estimate, &opened[0], rows).map_err(model_error)?;
         let Some(steps) = measured else { return Ok(false) };
+        let pays = steps.pay(RuntimeConfig::default().lone_ms);
         tracing::info!(
             "prompts: steps of {} rows; the weight products of {rows} rows take {:.1} ms in steps \
              of {rows} rows and {:.1} ms in steps of {WIDE_ROWS}, which take {more} more of VRAM \
              (measured in {:.0} ms)",
-            if steps.pay() { WIDE_ROWS } else { rows },
+            if pays { WIDE_ROWS } else { rows },
             steps.products_ms[0],
             steps.products_ms[1],
             begun.elapsed().as_secs_f64() * 1e3
         );
-        Ok(steps.pay())
+        Ok(pays)
     }
 
     /// The most tokens of context that leave the room for `wide`, where all K and V lie in VRAM.

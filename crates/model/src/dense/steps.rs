@@ -33,6 +33,9 @@ pub(super) const TILE_ROWS: u32 = 128;
 const LEAST_PART: f64 = 0.125;
 /// The least gain in the time of the products a row that is worth the memory of a wide step.
 const WORTH: f64 = 0.05;
+/// The part of a wide step that has to fit the time a step may take: 768 rows, where the kernels
+/// still give most of what they give at 1024.
+const LEAST_FIT: f64 = 0.75;
 
 /// The rows of the groups that a step of `rows` certain rows is cut into under `split`, with
 /// [`super::Options::pipeline_rows`] as `per`; `None`: the step goes whole.
@@ -79,9 +82,16 @@ impl WideSteps {
         self.products_ms[0] / self.products_ms[1].max(1e-9) - 1.0
     }
 
-    /// Whether that is worth a wide step's memory where there is room for it.
-    pub fn pay(&self) -> bool {
-        self.gain() >= WORTH
+    /// The milliseconds of the products of a whole wide step.
+    pub fn wide_ms(&self) -> f64 {
+        self.products_ms[1] * f64::from(WIDE_ROWS) / f64::from(self.rows)
+    }
+
+    /// Whether that is worth a wide step's memory where there is room for it: a prompt read alone
+    /// takes no more rows than fit `bound_ms`, so on a card where [`LEAST_FIT`] of a wide step do
+    /// not, the memory would lie idle.
+    pub fn pay(&self, bound_ms: f64) -> bool {
+        self.gain() >= WORTH && self.wide_ms() * LEAST_FIT <= bound_ms
     }
 }
 
@@ -193,8 +203,12 @@ mod tests {
     fn a_wide_step_pays_from_a_twentieth_on() {
         let steps = |ms| WideSteps { rows: 512, products_ms: ms };
         assert!((steps([380.0, 330.0]).gain() - 0.1515).abs() < 1e-3);
-        assert!(steps([380.0, 330.0]).pay());
-        assert!(!steps([380.0, 370.0]).pay());
-        assert!(!steps([380.0, 380.0]).pay());
+        assert!(steps([380.0, 330.0]).pay(1000.0));
+        assert!(!steps([380.0, 370.0]).pay(1000.0));
+        assert!(!steps([380.0, 380.0]).pay(1000.0));
+        // An RTX 3060 with a 30B: 1024 rows take 1475 ms, 768 more than a second.
+        assert!((steps([787.0, 737.7]).wide_ms() - 1475.4).abs() < 1e-6);
+        assert!(!steps([787.0, 737.7]).pay(1000.0));
+        assert!(steps([787.0, 737.7]).pay(1200.0));
     }
 }
