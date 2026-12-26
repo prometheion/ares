@@ -101,10 +101,12 @@ fn the_drafter_has_a_line_of_its_own() {
 }
 
 /// A model by name that is there, a drafter that is not, and a server that has it and gives it as
-/// `act` says. Returns what the fetch said, its result, the server and the options of the model.
+/// `act` says. `beside` runs while the fetch does, with the directory, the model and the server.
+/// Returns what the fetch said, its result, the server and the options of the model.
 fn fetch_the_drafter(
     scratch_name: &str,
     act: impl FnOnce(usize) -> Act,
+    beside: impl FnOnce(Dir, &'static Named, Server) + Send,
 ) -> (String, Result<(), String>, Server, ModelOptions, PathBuf) {
     let server = Server::start();
     let pace = Pace { first: 1 << 20, least: 1 << 20, most: 1 << 20, ..pace() };
@@ -151,7 +153,11 @@ fn fetch_the_drafter(
         DeviceSteps::new(loader, runtime.handle().clone()).every(Duration::from_millis(50));
     let model = ModelOptions { load: options, ..Default::default() };
     let mut said = String::new();
-    let ended = steps.fetch(&model, &mut |text| said.push_str(text));
+    let ended = std::thread::scope(|scope| {
+        let server = server.clone();
+        scope.spawn(move || beside(dir, named, server));
+        steps.fetch(&model, &mut |text| said.push_str(text))
+    });
     (said, ended, server, model, root)
 }
 
@@ -159,7 +165,8 @@ fn fetch_the_drafter(
 #[test]
 fn a_fetch_of_the_drafter_shows_its_progress_and_says_it_is_written() {
     let slow = |size| Act::Slow(size / 10, Duration::from_millis(100));
-    let (said, ended, server, model, root) = fetch_the_drafter("setup-progress-fetch", slow);
+    let (said, ended, server, model, root) =
+        fetch_the_drafter("setup-progress-fetch", slow, |_, _, _| {});
     ended.unwrap();
     assert!(said.contains("the drafter mtp.gguf   "), "{said:?}");
     assert!(said.contains(" % "), "{said:?}");
@@ -177,11 +184,37 @@ fn a_fetch_of_the_drafter_shows_its_progress_and_says_it_is_written() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A model file placed by hand has its full size before it is checked, and until then nobody can say
+/// which drafters it needs. The first look finds none, and a later one must still find them. Here
+/// the mark of the check is away for the first looks.
+#[test]
+fn a_drafter_is_shown_where_the_model_file_was_still_being_checked_at_first() {
+    let slow = |size| Act::Slow(size / 20, Duration::from_millis(100));
+    let unchecked = |dir: Dir, named: &'static Named, server: Server| {
+        while server.requests().is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut mark = dir.path(&named.source, &named.quants[0].files[0]).into_os_string();
+        mark.push(".sha256");
+        let away = dir.root().join("mark");
+        std::fs::rename(&mark, &away).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        std::fs::rename(&away, &mark).unwrap();
+    };
+    let (said, ended, _server, model, root) =
+        fetch_the_drafter("setup-progress-unchecked", slow, unchecked);
+    ended.unwrap();
+    assert!(said.contains("the drafter mtp.gguf   "), "{said:?}");
+    assert_eq!(crate::load::drafters_downloading(&model.load).len(), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A drafter that cannot be had is no failure of the fetch, and the line must not say it was fetched.
 #[test]
 fn a_drafter_that_could_not_be_fetched_is_not_said_to_be_written() {
     let gone = |_| Act::Status(404, Vec::new());
-    let (said, ended, _server, model, root) = fetch_the_drafter("setup-progress-gone", gone);
+    let (said, ended, _server, model, root) =
+        fetch_the_drafter("setup-progress-gone", gone, |_, _, _| {});
     ended.unwrap();
     assert!(
         said.contains(
