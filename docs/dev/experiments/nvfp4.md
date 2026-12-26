@@ -20,6 +20,8 @@ engines are apart. What "apart" is worth is read from ordinary quants of the sam
 | File | KL mean: English / code / German | KL max | Same first token |
 | --- | --- | --- | --- |
 | **9B NVFP4, llama.cpp on the CPU** (8-bit activations) | 0.0010 / 0.0014 / 0.0015 | 0.015 | 71 of 72 |
+| The same, Ares on an RTX 4070 on CUDA | 0.0010 / 0.0019 / 0.0015 | 0.024 | 70 of 72 |
+| The same, Ares on an RTX 4070 on Vulkan | 0.0009 / 0.0025 / 0.0016 | 0.044 | 71 of 72 |
 | 9B NVFP4, llama.cpp on the card (FP4 activations) | 0.0081 / 0.0099 / 0.0086 | 0.045 | 65 of 72 |
 | Control: 0.8B Q4_K_M, llama.cpp on the card | 0.0028 / 0.0015 / 0.0020 | 0.031 | 69 of 72 |
 | Control: 0.8B Q8_0, llama.cpp on the card | 0.0034 / 0.0019 / 0.0024 | 0.051 | 69 of 72 |
@@ -32,6 +34,8 @@ engines are apart. What "apart" is worth is read from ordinary quants of the sam
 - **The 9B is as near to llama.cpp as an ordinary quant is**, when llama.cpp rounds its activations to
   8 bits. On class 12.0 its CUDA backend multiplies NVFP4 with activations of FP4 in one term (9.5 %
   rms from a row), and is 0.007 to 0.011 from its own CPU.
+- Muse Glimmer 1.5 30B (Unsloth's NVFP4, 13.9 GiB on the card, a context of 4096) loads and is 0.007 /
+  0.014 / 0.002 from llama.cpp on the card, the same first token after 70 of 72 prefixes.
 - Ares's fast products against its exact ones on the 9B, over every row of 4672 (`qwen35_run
   --quality`): KL 5.2e-6 in the mean and 3.7e-4 at most, the same first token in 99.83 %, every other
   one a near tie.
