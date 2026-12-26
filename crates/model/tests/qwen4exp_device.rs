@@ -1039,6 +1039,8 @@ fn picks_that_are_not_the_references_are_near_ties() {
         }
         for (name, step) in [("steps of 64 rows", 64), ("steps of eight rows", 8)] {
             let mut opts = options(1, c.n_layer, CacheFormat::Q8);
+            // One device, whatever the run splits.
+            opts.model.spread = Spread::Layers;
             opts.model.serve = Serve::Stream;
             opts.model.part.max_rows = 64;
             opts.model.part.cells = 512;
