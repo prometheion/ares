@@ -103,5 +103,6 @@ the release's notes.
 - A test resumes Muse Glimmer from the prompt cache past its attention window (#505)
 - Tests no longer depend on the build folder, on each other or on where a reply ends (#503)
 - The tests that take the 27B ask it without what is meant for the made-up model, and pass again (#550)
+- The test of drafts beside a paused prompt pass no longer fails at a near tie, and a second one compares the bits (#563)
 - The user documents recommend `--cache` for agents and long conversations, and say what it costs (#559)
 - The results of 0.1.0 against Strata and llama.cpp, for one request and four agents (#560)
