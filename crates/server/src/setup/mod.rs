@@ -194,6 +194,8 @@ impl Steps for DeviceSteps {
         // The drafters that follow the model: looked for once its files are there, and again while
         // there are none, since a file with its full size may still be being checked.
         let mut drafters: Vec<DrafterDownload> = Vec::new();
+        // The one the line is of.
+        let mut shown = 0;
         while !fetching.is_finished() {
             std::thread::sleep(Duration::from_millis(100));
             if last.elapsed() < self.every {
@@ -216,7 +218,12 @@ impl Steps for DeviceSteps {
                     .map(|(single, downloads)| DrafterDownload::new(single, downloads))
                     .collect();
             }
-            if let Some(drafter) = drafters.iter_mut().find(|drafter| !drafter.done) {
+            // They are fetched one after another: once bytes of a later one come, those before
+            // it are over, had or not.
+            if let Some(coming) = drafters.iter().rposition(DrafterDownload::coming) {
+                shown = shown.max(coming);
+            }
+            if let Some(drafter) = drafters.get_mut(shown) {
                 let line = drafter.line();
                 if !line.is_empty() {
                     say(&format!("\r  {line:<72}"));
@@ -225,6 +232,7 @@ impl Steps for DeviceSteps {
                 if drafter.done {
                     say(&format!("\n  {}\n", drafter.written()));
                     said = false;
+                    shown += 1;
                 }
             }
         }
@@ -430,6 +438,11 @@ impl DrafterDownload {
 
     fn name(&self) -> &str {
         self.file.path.rsplit('/').next().unwrap_or(self.file.path)
+    }
+
+    /// Whether bytes of it came since the line began.
+    fn coming(&self) -> bool {
+        self.downloads.there(self.source, self.file) > self.first
     }
 
     /// The line of its download now; it is done when its file is whole.
