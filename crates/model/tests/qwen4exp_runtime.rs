@@ -880,84 +880,63 @@ fn the_judge_refuses_the_answer_of_another_model() {
     assert!(behind[1] > 2.0 * drifted, "{behind:.3?}");
 }
 
-/// How many chains of `chains` drafted along the first `judged` tokens of `answer`, written after
-/// `prompt` with the MTP block. A chain's first link guesses the token at the cell `position`, the
-/// answer's token `position - prompt.len()`, and follows the chain's `token`, the token before
-/// it (which tells the chains of another sequence apart).
-fn chains_along(prompt: &[u32], answer: &[u32], judged: usize, chains: &[MtpDrafted]) -> usize {
+/// How many chains of `chains` drafted along `answer`, written after `prompt` with the MTP
+/// block. A chain's first link guesses the token at the cell `position`, the answer's token
+/// `position - prompt.len()`, and follows the chain's `token`, the token before it (which tells
+/// the chains of another sequence apart).
+fn chains_along(prompt: &[u32], answer: &[u32], chains: &[MtpDrafted]) -> usize {
     let along = |chain: &MtpDrafted| {
         let Some(first) = (chain.position as usize).checked_sub(prompt.len()) else {
             return false;
         };
         let before = if first == 0 { prompt.last() } else { answer.get(first - 1) };
-        first < judged && before == Some(&chain.token)
+        first < answer.len() && before == Some(&chain.token)
     };
     chains.iter().filter(|chain| along(chain)).count()
 }
 
-/// Asserts that drafts change no token of `drafted`, an answer to `prompt` written with the MTP
-/// block (whose chains are `chains`), against `plain`, the one without it, whose rows' own
-/// log-probabilities are `probs` (the 8 most likely tokens of each), and gives how many chains
-/// drafted within the tokens it judged. The answers are the same up to where they first part,
-/// wherever that is. There, the token with drafts must be a near tie of the most likely one
-/// after the tokens the answers share: of the reference's ([`is_near_best`] at
-/// [`LOGIT_ERROR`]), or of the device's own in the run without drafts, as far behind relative
-/// to the RMS of the reference's logits. A draft accepted wrongly puts a token that is not the
-/// model's into the sequence, and the answer parts at a token that is neither (2026-12-08: with
-/// every first draft accepted, at the 6th token, 1.40 of the RMS behind the reference's and not
-/// among the device's 8 most likely). Beside or after a prompt read in wide steps (a pass) two
-/// runs flip near ties of the device's logits for reasons that are not the drafts: the pass's
-/// rounds of experts add into the rows in the order they arrive, and the steps beside it run on
-/// the VRAM it lends, where an expert is a miss in one run and in a slot in the other. Those are
-/// not always the reference's near ties (#158; 2026-12-08, both devices on every layer, the 26th
-/// token after a pass of `prompt(300, 3)`: 2 with the block, 52 without, 0.289 of the RMS behind
-/// the reference's 52 and 0.000 behind the device's; the run without the block gives 2 there as
-/// often).
+/// Asserts that `plain` and `drafted`, the answers to `prompt` without the MTP block and with it
+/// (whose chains are `chains`), are both what the model writes, and gives how many chains drafted
+/// along `drafted`. Every token of both is judged, before the one where they part and after it:
+/// it must be a near tie of the reference's most likely one, exact or rounding as the decode
+/// kernels do
+/// ([`assert_near_the_reference_after_drift`]). A draft accepted wrongly puts a token that is not
+/// the model's into the sequence (2026-12-08: with every first draft accepted, at the 6th token,
+/// 1.40 of the RMS behind the reference's).
+///
+/// Where the answers part says nothing about the drafts. Beside or after a pass, and in every
+/// step with misses the CPU computes, two runs flip near ties without any draft: which experts
+/// lie in VRAM then is a matter of time, and the CPU rounds a row of a wide step that the device
+/// does not. The near tie need not be one of the logits. It can be one of the indexer's scores,
+/// where the made-up model reads two blocks of four cells: the row then reads other cells, and
+/// its logits move by half their RMS at once. `prompt(12, 8)` has such a row at its answer's 33rd
+/// token: 55 lies 0.432 of the RMS behind 66 by the exact reference, whose row reads block 4 at
+/// a score of 11.73 against 11.65 of block 6, and 66 lies 0.246 behind 55 by the rounding one,
+/// 11.56 against 11.62
+/// ([`the_block_a_row_reads_at_a_near_tie_decides_its_token_without_any_draft`]). The bits of an
+/// answer with drafts beside a pass are held by
+/// [`drafts_beside_a_pass_leave_the_bits_of_an_answer_written_alone`].
 fn assert_drafts_change_no_token(
     what: &str,
     path: &std::path::Path,
     prompt: &[u32],
     (plain, drafted): (&[u32], &[u32]),
-    probs: &[TokenProbs],
     chains: &[MtpDrafted],
 ) -> usize {
     assert_eq!(plain.len(), drafted.len(), "{what}: the answers' lengths");
     let parted = plain.iter().zip(drafted).position(|(a, b)| a != b);
-    let judged = parted.map_or(drafted.len(), |at| at + 1);
-    let within = chains_along(prompt, drafted, judged, chains);
-    let Some(parted) = parted else {
-        eprintln!(
-            "TIE {what}: the answers are the same over their {judged} tokens, {within} chains \
-             drafted along them"
-        );
-        return within;
-    };
-    let gguf = Gguf::open(path).unwrap();
-    let c = Config::from_gguf(&gguf).unwrap();
-    let w = Weights::load(&gguf, &c).unwrap();
-    let reference = Reference::new(&c, &w);
-    let shared: Vec<u32> = prompt.iter().chain(&plain[..parted]).copied().collect();
-    let window = reference.window(&SequenceState::new(&c), &shared, LogitRows::Last).unwrap();
-    let logits = window.logits_of(shared.len() - 1).unwrap();
-    let (a, b) = (plain[parted], drafted[parted]);
-    let rms =
-        (logits.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / logits.len() as f64).sqrt();
-    let row = &probs[parted];
-    let best = row.alternatives.iter().map(|t| t.logprob).fold(row.logprob, f32::max);
-    let device = logprob_of(row, b).map(|lp| f64::from(best - lp) / rms.max(1e-30));
-    eprintln!(
-        "TIE {what}: the answers part at token {parted}, {within} chains drafted up to it: {a} \
-         without drafts, {b} with them; {b} is {:.3} of the RMS behind the reference's most \
-         likely token ({a} {:.3}), {device:.3?} behind the device's own without drafts",
-        behind_the_best(logits, b),
-        behind_the_best(logits, a),
-    );
-    let near = 3.0 * LOGIT_ERROR + 1e-2;
-    assert!(
-        is_near_best(b, logits, LOGIT_ERROR) || device.is_some_and(|d| d <= near),
-        "{what}: drafts changed token {parted} from {a} to {b}, which is no near tie of the \
-         reference's or the device's most likely token ({plain:?} against {drafted:?})"
-    );
+    let within = chains_along(prompt, drafted, chains);
+    match parted {
+        None => eprintln!("TIE {what}: the answers are the same, {within} chains drafted"),
+        Some(at) => eprintln!(
+            "TIE {what}: the answers part at token {at}, {} without drafts and {} with them; \
+             {within} chains drafted",
+            plain[at], drafted[at]
+        ),
+    }
+    let without = format!("{what}, without drafts");
+    assert_near_the_reference_after_drift(&without, path, prompt, plain);
+    assert_near_the_reference_after_drift(&format!("{what}, with drafts"), path, prompt, drafted);
     within
 }
 
@@ -4779,15 +4758,14 @@ fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
                 runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
             }
             model.take_mtp_chains();
-            let sampling = if draft { Sampling::default() } else { probed() };
-            let answer = ask_sampled(&runtime, 1, &prompt, 40, sampling, true);
+            let (answer, _) = ask_sampled(&runtime, 1, &prompt, 40, Sampling::default(), draft);
             let chains = model.take_mtp_chains();
             let stats = model.take_store_stats().expect("the parts are open");
             runtime.shutdown();
             (answer, chains, stats)
         };
-        let ((plain, probs), _, _) = run(false);
-        let ((drafted, _), chains, stats) = run(true);
+        let (plain, _, _) = run(false);
+        let (drafted, chains, stats) = run(true);
         eprintln!(
             "RES {placement:?}: {} loans, {} of the block's slots lent, {} chains",
             stats.scratch_loans,
@@ -4799,16 +4777,107 @@ fn a_pass_takes_the_mtp_blocks_slots_first_and_drafts_change_no_token() {
         assert!(chains.len() >= 20, "{placement:?}: the block drafts after the pass");
         let what = format!("{placement:?}");
         let answers = (&plain[..], &drafted[..]);
-        let judged =
-            assert_drafts_change_no_token(&what, &gguf_path(1), &prompt, answers, &probs, &chains);
-        assert!(judged > 0, "{placement:?}: no chain drafted within the tokens judged");
+        let along = assert_drafts_change_no_token(&what, &gguf_path(1), &prompt, answers, &chains);
+        assert!(along > 0, "{placement:?}: no chain drafted along the answer");
     }
 }
 
+/// What [`beside_a_pass`] saw: the answers to the long prompt (when there was one) and to the
+/// short one, the chains of the MTP block, and what the store and the conductor counted.
+struct Beside {
+    long: Option<Said>,
+    short: Said,
+    chains: Vec<MtpDrafted>,
+    stats: ares_runtime::expert_store::StoreStats,
+    paused: u64,
+    /// The most rows of a prompt that one pass reads: what the devices can lend for.
+    pass_rows: usize,
+}
+
+/// A short request that writes 120 tokens, alone or beside another's prompt: the long prompt
+/// comes first and is read alone in a pass; the short request comes 5 ms later, the pass pauses
+/// for it, and then goes on in pieces of a millisecond (`piece_ms`) with the short one's steps
+/// between them. With the MTP block when `draft`; the misses are served as `serve` says.
+///
+/// On a busy machine the 5 ms may pass before the conductor has begun the pass: it then has both
+/// requests at once and reads them in steps. That is another scene, so it is set up again, twice
+/// at most.
+fn beside_a_pass(
+    placement: Placement,
+    serve: Serve,
+    draft: bool,
+    long: Option<&[u32]>,
+    short: &[u32],
+) -> Beside {
+    let run = || beside_a_pass_once(placement, serve, draft, long, short);
+    let missed = |run: &Beside| long.is_some() && (run.stats.scratch_loans == 0 || run.paused == 0);
+    let mut last = run();
+    for _ in 0..2 {
+        if missed(&last) {
+            eprintln!("RES {placement:?}: the short request met no pass, once more");
+            last = run();
+        }
+    }
+    last
+}
+
+/// One run of [`beside_a_pass`], whatever became of its scene.
+fn beside_a_pass_once(
+    placement: Placement,
+    serve: Serve,
+    draft: bool,
+    long: Option<&[u32]>,
+    short: &[u32],
+) -> Beside {
+    let devices = open_devices(placement);
+    let gguf = Gguf::open(gguf_path(1)).unwrap();
+    let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+    let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
+    opts.pass_rows = 512;
+    opts.serve = serve;
+    let mut inner =
+        Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
+    if draft {
+        inner = inner.with_mtp(Gguf::open(draft_path(1)).unwrap()).expect("the block fits");
+    }
+    let model = Arc::new(inner);
+    let config = RuntimeConfig {
+        pages: 16,
+        cells_per_page: 128,
+        max_slots: SLOTS,
+        window_rows: 8,
+        warm_up: false,
+        piece_ms: 1.0,
+        ..RuntimeConfig::default()
+    };
+    let wrapped: Arc<dyn Model> = Arc::new(made(&model, Cache::Off));
+    let mut gpu = GpuConfig::new(&config, &*wrapped);
+    gpu.ram_limit += 256 << 20;
+    gpu.vram_headroom = 512 << 20;
+    let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("it starts");
+    if draft {
+        runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
+    }
+    let read = long.map(|long| {
+        let read = submit_sampled(&runtime, 1, long, 8, probed(), draft);
+        std::thread::sleep(Duration::from_millis(5));
+        read
+    });
+    let written = submit_sampled(&runtime, 2, short, 120, probed(), draft);
+    let wait = |rx: mpsc::Receiver<Result<Said, String>>| {
+        rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time").unwrap()
+    };
+    let (long, short) = (read.map(wait), wait(written));
+    let chains = model.take_mtp_chains();
+    let stats = model.take_store_stats().expect("the parts are open");
+    let paused = runtime.snapshot().expect("the runtime is running").counters.steps_paused;
+    let pass_rows = model.max_rows() as usize;
+    runtime.shutdown();
+    Beside { long, short, chains, stats, paused, pass_rows }
+}
+
 /// A sequence that generates with the MTP block while another's prompt is read in a pass beside
-/// it: the long prompt comes first and is read alone in a pass, whose loan takes the block's
-/// slots; a short request comes 5 ms later, the pass pauses for it, and then goes on in pieces
-/// of a millisecond (`piece_ms`) with the short one's steps between them. While the loan holds
+/// it ([`beside_a_pass`]), whose loan takes the block's slots. While the loan holds
 /// the block's slots the model says its drafters are paused (`Flow::drafter_lent`,
 /// `Model::drafters_paused`), so no step that only drafts begins (`StoreStats::drafting_on_loan`:
 /// its links would find none of the block's experts and every draft would be rejected); once
@@ -4822,54 +4891,11 @@ fn a_sequence_beside_a_pass_drafts_with_the_mtp_block_only_while_its_slots_are_n
     let long = prompt(300, 3);
     let short = prompt(12, 8);
     for placement in placements() {
-        let run = |draft: bool| {
-            let devices = open_devices(placement);
-            let gguf = Gguf::open(gguf_path(1)).unwrap();
-            let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
-            let mut opts = options(placement, n_layer, 16, MAX_ROWS, 16);
-            opts.pass_rows = 512;
-            // Every miss on the CPU: the measured choice goes by the times of the day and parts
-            // the answers sooner, for reasons that are not the drafts.
-            opts.serve = Serve::Cpu;
-            let mut inner =
-                Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap();
-            if draft {
-                inner = inner.with_mtp(Gguf::open(draft_path(1)).unwrap()).expect("the block fits");
-            }
-            let model = Arc::new(inner);
-            let config = RuntimeConfig {
-                pages: 16,
-                cells_per_page: 128,
-                max_slots: SLOTS,
-                window_rows: 8,
-                warm_up: false,
-                piece_ms: 1.0,
-                ..RuntimeConfig::default()
-            };
-            let wrapped: Arc<dyn Model> = Arc::new(made(&model, Cache::Off));
-            let mut gpu = GpuConfig::new(&config, &*wrapped);
-            gpu.ram_limit += 256 << 20;
-            gpu.vram_headroom = 512 << 20;
-            let runtime = Runtime::start_gpu(wrapped, devices, config, gpu).expect("it starts");
-            if draft {
-                runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
-            }
-            let sampling = || if draft { Sampling::default() } else { probed() };
-            let read = submit_sampled(&runtime, 1, &long, 8, sampling(), true);
-            std::thread::sleep(Duration::from_millis(5));
-            let generating = submit_sampled(&runtime, 2, &short, 120, sampling(), true);
-            let wait = |rx: mpsc::Receiver<Result<Said, String>>| {
-                rx.recv_timeout(Duration::from_secs(300)).expect("an answer in time").unwrap()
-            };
-            let answers = (wait(read), wait(generating));
-            let chains = model.take_mtp_chains();
-            let stats = model.take_store_stats().expect("the parts are open");
-            let paused = runtime.snapshot().expect("the runtime is running").counters.steps_paused;
-            runtime.shutdown();
-            (answers, chains, stats, paused)
-        };
-        let (plain, _, _, _) = run(false);
-        let (drafted, chains, stats, paused) = run(true);
+        // Every miss on the CPU: the measured choice goes by the times of the day, and a loan
+        // takes the block's slots only in a store with the CPU half.
+        let plain = beside_a_pass(placement, Serve::Cpu, false, Some(&long), &short);
+        let drafted = beside_a_pass(placement, Serve::Cpu, true, Some(&long), &short);
+        let (chains, stats, paused) = (&drafted.chains, &drafted.stats, drafted.paused);
         // The short request's chains: those of the slot with the most.
         let slot =
             (0..SLOTS).max_by_key(|s| chains.iter().filter(|c| c.slot == *s).count()).unwrap_or(0);
@@ -4892,20 +4918,119 @@ fn a_sequence_beside_a_pass_drafts_with_the_mtp_block_only_while_its_slots_are_n
         );
         assert!(first.is_some(), "{placement:?}: the block drafts nothing after the loan");
         let what = format!("{placement:?}, the long prompt");
-        let answers = (&plain.0.0[..], &drafted.0.0[..]);
-        assert_drafts_change_no_token(&what, &gguf_path(1), &long, answers, &plain.0.1, &chains);
+        let read = |run: &Beside| run.long.as_ref().expect("an answer to it").0.clone();
+        let answers = (&read(&plain)[..], &read(&drafted)[..]);
+        assert_drafts_change_no_token(&what, &gguf_path(1), &long, answers, chains);
         let what = format!("{placement:?}, the short one");
-        let answers = (&plain.1.0[..], &drafted.1.0[..]);
-        let judged = assert_drafts_change_no_token(
-            &what,
-            &gguf_path(1),
-            &short,
-            answers,
-            &plain.1.1,
-            &chains,
-        );
-        assert!(judged > 0, "{placement:?}: no chain drafted within the tokens judged");
+        let answers = (&plain.short.0[..], &drafted.short.0[..]);
+        let along = assert_drafts_change_no_token(&what, &gguf_path(1), &short, answers, chains);
+        assert!(along > 0, "{placement:?}: no chain drafted along the answer");
     }
+}
+
+/// Drafts of the MTP block beside a pass that pauses and goes on ([`beside_a_pass`]) leave an
+/// answer the bits it has alone and without drafts, in every placement: the probabilities of the
+/// 8 most likely tokens of each of its 120 rows are the same to the bit. Every draft that is
+/// rejected (nearly all of a made-up block's) is taken back, then, from the keys and values, the
+/// recurrent state, the indexer's keys and the n-gram history, and no row reads what the pass
+/// left.
+///
+/// What would round otherwise is kept out. Every miss is uploaded, so the device computes every
+/// expert, wherever it lay. One pass reads the long prompt whole: rows that did not fit in it
+/// would be read in steps that the short request's rows ride in, sixteen rows on the many-row
+/// kernels, 3e-3 from what those rows are alone.
+#[test]
+fn drafts_beside_a_pass_leave_the_bits_of_an_answer_written_alone() {
+    if !enabled() {
+        return;
+    }
+    let short = prompt(12, 8);
+    for placement in placements() {
+        let run = |draft, long| beside_a_pass(placement, Serve::Stream, draft, long, &short);
+        let (alone, drafted) = (run(false, None), run(true, None));
+        let mut long = prompt(300, 3);
+        long.truncate(alone.pass_rows.min(drafted.pass_rows));
+        assert!(long.len() > 64, "{placement:?}: a pass of {} rows", long.len());
+        let (beside, both) = (run(false, Some(&long)), run(true, Some(&long)));
+        let bits = |said: &Said| -> Vec<Vec<(u32, u32)>> {
+            let row = |p: &TokenProbs| {
+                p.alternatives.iter().map(|t| (t.token, t.logprob.to_bits())).collect()
+            };
+            said.1.iter().map(row).collect()
+        };
+        let want = bits(&alone.short);
+        assert_eq!(want.len(), 120, "{placement:?}: a row of each token");
+        for (what, run) in [("beside", &beside), ("drafted", &drafted), ("drafted beside", &both)] {
+            let (stats, chains) = (&run.stats, run.chains.len());
+            eprintln!(
+                "RES {placement:?}, {what} a pass of {} rows: {} loans, {} steps paused, \
+                 {chains} chains",
+                long.len(),
+                stats.scratch_loans,
+                run.paused
+            );
+            if run.long.is_some() {
+                assert!(stats.scratch_loans >= 1, "{placement:?}, {what}: no pass ran");
+                assert!(run.paused >= 1, "{placement:?}, {what}: the pass never paused");
+            }
+            assert_eq!(chains >= 20, what != "beside", "{placement:?}, {what}: {chains} chains");
+            let got = bits(&run.short);
+            let parted = want.iter().zip(&got).position(|(a, b)| a != b);
+            assert_eq!(parted, None, "{placement:?}, {what}: the first row with other bits");
+            assert_eq!(run.short.0, alone.short.0, "{placement:?}, {what}: the tokens");
+        }
+    }
+}
+
+/// A row of the made-up model that chooses its cells at a near tie of the indexer's scores
+/// decides between two tokens far apart, with no draft and no device (on the host): the 33rd
+/// token after `prompt(12, 8)` is 66 by the exact reference and 55 by the one rounding as the
+/// kernels do, each far behind the other's, and the exact reference with the two blocks swapped
+/// has 55 too. So two runs of a device may part there, and
+/// [`assert_drafts_change_no_token`] takes either (until 2026-12-26 it judged by the exact
+/// reference alone and failed about one run in five).
+#[test]
+fn the_block_a_row_reads_at_a_near_tie_decides_its_token_without_any_draft() {
+    let written = [
+        32, 70, 31, 59, 36, 70, 13, 6, 36, 70, 2, 2, 56, 1, 24, 60, 20, 36, 50, 36, 89, 89, 40, 2,
+        2, 39, 90, 39, 75, 79, 35, 41,
+    ];
+    let (exact_token, rounded_token) = (66, 55);
+    // A file of its own: a run on the GPUs may have [`gguf_path`]'s mapped meanwhile.
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("q4rt-near-tie.gguf");
+    std::fs::write(&path, model(1).bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0))
+        .expect("the test directory is writable");
+    let short = prompt(12, 8);
+    let gguf = Gguf::open(&path).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let all: Vec<u32> = short.iter().chain(&written).copied().collect();
+    let behind = |reference: Reference<'_, '_>, seen: &mut dyn Observer| {
+        let window = reference
+            .window_observed(&SequenceState::new(&c), &all, LogitRows::Last, seen)
+            .unwrap();
+        let logits = window.logits_of(all.len() - 1).unwrap();
+        [exact_token, rounded_token].map(|token| behind_the_best(logits, token))
+    };
+    let mut seen = ares_model::qwen4exp::reference::Recorder::default();
+    let exact = behind(Reference::new(&c, &w), &mut seen);
+    let rounding = Reference::new(&c, &w).round_activations(&RoundedPart::ALL);
+    let rounded = behind(rounding, &mut ());
+    assert!(exact[0] == 0.0 && exact[1] > 0.4, "exact: {exact:?}");
+    assert!(rounded[1] == 0.0 && rounded[0] > 0.2, "rounding as the kernels do: {rounded:?}");
+    // The last row's choice in the first attention layer is the near tie.
+    let layer = (0..c.n_layer).find(|l| c.is_attention(*l)).expect("an attention layer");
+    let (cells, scores) = &seen.selection[&(layer, all.len() - 1)];
+    let ties = selection_near_ties(c.indexer.block, cells, scores, 1e-2);
+    let &(a, b) = ties.first().expect("a choice between blocks whose scores nearly tie");
+    let swapped = behind(Reference::new(&c, &w).swap_blocks(layer, a, b), &mut ());
+    assert!(swapped[1] == 0.0 && swapped[0] > 0.2, "blocks {a} and {b} swapped: {swapped:?}");
+    // Both answers pass the judge of a parting, and a token that is neither's does not.
+    let answer = |token: u32| -> Vec<u32> { written.iter().copied().chain([token]).collect() };
+    let (plain, drafted) = (answer(exact_token), answer(rounded_token));
+    assert_drafts_change_no_token("the near tie", &path, &short, (&plain, &drafted), &[]);
+    let wrong = judge("a wrong token", &path, &short, &answer(short[0]), true).unwrap_err();
+    assert!(wrong.contains("a wrong token: token 32"), "{wrong}");
 }
 
 /// A sequence that writes with the MTP block beside another's prompt, on one Vulkan device
