@@ -1,5 +1,6 @@
 #version 450
 #include "sample_common.glsl"
+#include "sample_double.glsl"
 
 // The arithmetic of the sampler one function at a time, so that a test can hold each to the
 // host's (`ares_sampler::arith`) over many inputs: item `i` has the inputs `a[i]` and `b[i]` (64
@@ -43,10 +44,10 @@ void main() {
     case 5u: r = bits_of(sample_pow_d(double_of(a), double_of(b))); break;
     case 6u: r = bits_of(sample_ln_fixed(a)); break;
     case 7u: r = bits_of(ddiv(double_of(a), double_of(b))); break;
-    case 8u: r = bits_of(sqrt(double_of(a))); break;
+    case 8u: r = bits_of(dsqrt(double_of(a))); break;
     case 9u: r = uint64_t(floatBitsToUint(float(a))); break;
-    case 10u: r = bits_of(double(a)); break;
-    case 11u: r = uint64_t(floatBitsToUint(float(double_of(a)))); break;
+    case 10u: r = bits_of(d_from_u64(a)); break;
+    case 11u: r = uint64_t(floatBitsToUint(d_to_f32(double_of(a)))); break;
     case 12u:
         r = uint64_t(floatBitsToUint(fdiv(uintBitsToFloat(uint(a)), uintBitsToFloat(uint(b)))));
         break;

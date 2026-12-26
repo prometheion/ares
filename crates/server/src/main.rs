@@ -178,6 +178,8 @@ fn check_preset(options: cli::Options) -> ExitCode {
 /// - `ARES_TEST_VULKAN_CHECK_MATRICES=1` checks the cooperative matrices of every Vulkan device
 ///   against the host at load (`ares_vulkan::check_cooperative_matrices`), also on a driver and
 ///   an architecture the gate trusts, so that the check runs on the cards there are.
+/// - `ARES_TEST_VULKAN_NO_DOUBLES=1` hides `shaderFloat64` (`ares_vulkan::without_doubles`), so that
+///   the sampler of devices without it (Intel's integrated GPUs) runs on a card that has it.
 /// - `ARES_TEST_VULKAN_STEP=<levers>` records the Vulkan steps as main did before #134 in the
 ///   levers named (`barriers`, `batches`, `independent`, `all`; `ares_vulkan::turn_off_step_levers`),
 ///   so that a tester can time each lever against main's behaviour with one build.
@@ -200,6 +202,7 @@ fn test_switches() -> Result<(), String> {
     const IN_RAM: &str = "ARES_TEST_READ_IN_RAM";
     const SUBGROUP: &str = "ARES_TEST_VULKAN_SUBGROUP";
     const STEP: &str = "ARES_TEST_VULKAN_STEP";
+    const NO_DOUBLES: &str = "ARES_TEST_VULKAN_NO_DOUBLES";
     const PLAIN: &str = "ARES_TEST_VULKAN_PLAIN";
     const CHECK: &str = "ARES_TEST_VULKAN_CHECK_MATRICES";
     if std::env::var_os(HIP_GRAPHS).is_some() {
@@ -258,6 +261,13 @@ fn test_switches() -> Result<(), String> {
         tracing::warn!(
             "{CHECK}: the Vulkan devices' cooperative matrices are checked against the host at \
              load, also where the driver is trusted (a test switch, not for serving)"
+        );
+    }
+    if std::env::var_os(NO_DOUBLES).is_some() {
+        ares_vulkan::without_doubles().map_err(|e| format!("{NO_DOUBLES}: {e}"))?;
+        tracing::warn!(
+            "{NO_DOUBLES}: the Vulkan devices' double precision is hidden, the sampler computes it \
+             in integers (a test switch, not for serving)"
         );
     }
     if let Some(text) = std::env::var_os(STEP) {

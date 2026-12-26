@@ -24,10 +24,9 @@
 //! the logarithm are polynomials of those operations, not the library's.
 //!
 //! The kernels that finish a stage work out the entropy, the deviation, a dynamic temperature
-//! and mirostat in IEEE double precision, as the reference does. That needs `shaderFloat64`: a
-//! device without it is refused at [`SamplerKernels::load`] with that reason. (The alternative,
-//! double arithmetic written in 64-bit integers, would give the same bits on every device at
-//! the price of a soft-float library in the shaders; it is not built.)
+//! and mirostat in IEEE double precision, as the reference does: in the device's doubles, or, on
+//! a device without `shaderFloat64`, in 64-bit integers that repeat their bits
+//! (`shaders/soft_double.glsl`, held to the processor's doubles by `src/soft_double.rs`).
 //!
 //! # Against `ares_cuda`
 //!
@@ -454,9 +453,9 @@ impl SamplerKernels {
     /// Prepares the kernels on `device`; a pipeline is made when its kernel is first launched, or
     /// by [`prepare`](Self::prepare).
     ///
-    /// Refused on a device that cannot run them, with the reason: one without `shaderFloat64`,
-    /// with less than 32 KiB of shared memory for the histograms, or whose workgroups have fewer
-    /// than 256 invocations.
+    /// Refused on a device that cannot run them, with the reason: one with less than 32 KiB of
+    /// shared memory for the histograms, or whose workgroups have fewer than 256 invocations. A
+    /// device without `shaderFloat64` takes the kernels that keep its bits in 64-bit integers.
     pub fn load(device: &Device) -> Result<Self> {
         if let Some(reason) = &device.physical().sampler_unsupported {
             return Err(Error::Unsupported {
@@ -465,6 +464,9 @@ impl SamplerKernels {
             });
         }
         let lazy = |name: &str| -> Result<Arc<Lazy>> { Ok(Lazy::new(device, image(name)?)) };
+        // The kernels with values in double precision, in the device's doubles or in integers.
+        let doubles = device.physical().shader_float64;
+        let exact = |name: &str| if doubles { lazy(name) } else { lazy(&format!("{name}_soft")) };
         Ok(Self(Arc::new(Set {
             device: device.clone(),
             top: lazy("sample_top")?,
@@ -483,14 +485,14 @@ impl SamplerKernels {
             decide: lazy("sample_decide")?,
             pass: lazy("sample_pass")?,
             pass_export: lazy("sample_pass_export")?,
-            stage_decide: lazy("sample_stage_decide")?,
+            stage_decide: exact("sample_stage_decide")?,
             gather_export: lazy("sample_gather_export")?,
-            miro1_decide: lazy("sample_miro1_decide")?,
+            miro1_decide: exact("sample_miro1_decide")?,
             pick: lazy("sample_pick")?,
             pick_export: lazy("sample_pick_export")?,
             finish: lazy("sample_finish")?,
             pick_logit: lazy("lp_pick_logit")?,
-            report: lazy("lp_finish")?,
+            report: exact("lp_finish")?,
             draft_put: lazy("draft_put")?,
             draft_rows: lazy("draft_rows")?,
         })))

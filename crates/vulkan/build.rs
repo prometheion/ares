@@ -134,6 +134,12 @@ const ATTENTION_ITEMS: [(&str, &[&str]); 4] = [
     ("attn_item_d256_v16", &["-DATTN_D=256", "-DATTN_NV=16"]),
 ];
 
+/// The sampler's kernels that compute in double precision (`shaders/sample_double.glsl`): each is
+/// built a second time as `<name>_soft`, with that arithmetic in 64-bit integers, for devices
+/// without `shaderFloat64`. `src/sampler.rs` picks by the device.
+const SOFT_DOUBLE: [&str; 4] =
+    ["sample_stage_decide", "sample_miro1_decide", "lp_finish", "sample_probe"];
+
 /// The attention of the image tower (`shaders/tower_attention_tile.glsl`): a template compiled
 /// per head size (`TOWER_D`), the name, the template and its definitions. `src/tower.rs` names
 /// them the same way. The head size is a build variant of the kernel: 72 is the Qwen3.8
@@ -342,6 +348,19 @@ fn main() {
             });
             listing.push((name.clone(), 0, vec![name]));
         }
+    }
+    // The sampler's kernels with doubles, once more in 64-bit integers.
+    for name in SOFT_DOUBLE {
+        let variant = format!("{name}_soft");
+        jobs.push(Job {
+            source: Path::new("shaders").join(format!("{name}.comp")),
+            target: out.join(format!("{variant}.spv")),
+            rows: 0,
+            batch: 0,
+            unroll: 0,
+            defines: vec!["-DARES_SOFT_DOUBLE=1".to_owned()],
+        });
+        listing.push((variant.clone(), 0, vec![variant]));
     }
     for (name, defines) in ATTENTION_ITEMS {
         jobs.push(Job {

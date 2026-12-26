@@ -1300,20 +1300,20 @@ mod tests {
         old.quantized_unsupported = Some("it lacks the integer dot product".into());
         let mut closed = vulkan_device(3, "discrete");
         closed.unusable = Some("it implements Vulkan 1.1".into());
-        let mut no_f64 = vulkan_device(4, "discrete");
-        no_f64.sampler_unsupported = Some("it lacks shaderFloat64".into());
-        let all = [&amd, &igpu, &old, &closed, &no_f64];
+        let mut small = vulkan_device(4, "discrete");
+        small.sampler_unsupported = Some("its workgroups have 16384 bytes".into());
+        let all = [&amd, &igpu, &old, &closed, &small];
         let placed = vulkan_placements(&all);
         assert_eq!(placed[0], (0, None));
         assert!(placed[1].1.as_deref().unwrap().contains("discrete GPU beside it"));
         assert!(placed[2].1.as_deref().unwrap().contains("integer dot product"));
         assert!(placed[3].1.as_deref().unwrap().contains("Vulkan 1.1"));
         assert!(placed[4].1.as_deref().unwrap().contains("sampler does not run here"));
-        // An integrated GPU alone is taken, unless its sampler cannot run (an Intel Xe iGPU).
+        // An integrated GPU alone is taken, unless its sampler cannot run (too little shared memory).
         igpu.ordinal = 0;
         assert_eq!(vulkan_placements(&[&igpu]), vec![(0, None)]);
-        igpu.sampler_unsupported = Some("it lacks shaderFloat64".into());
-        assert!(vulkan_placements(&[&igpu])[0].1.as_deref().unwrap().contains("shaderFloat64"));
+        igpu.sampler_unsupported = Some("its workgroups have 16384 bytes".into());
+        assert!(vulkan_placements(&[&igpu])[0].1.as_deref().unwrap().contains("16384 bytes"));
     }
 
     fn recommended(model: &'static str, quant: Option<&'static str>) -> Recommendation {

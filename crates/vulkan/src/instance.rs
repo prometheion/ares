@@ -68,6 +68,24 @@ pub fn check_cooperative_matrices() -> Result<()> {
     Ok(())
 }
 
+/// Whether [`without_doubles`] was asked for.
+static NO_DOUBLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A switch for tests: the devices this process describes report no `shaderFloat64`, so that the
+/// sampler does its double precision in 64-bit integers, as on Intel's integrated GPUs, on a
+/// device that has doubles. It must be called before the first device is described or opened, and
+/// is refused after.
+pub fn without_doubles() -> Result<()> {
+    if INSTANCE.get().is_some() {
+        return Err(Error::invalid(
+            "without_doubles",
+            "the devices were described already; call it before anything else of the crate",
+        ));
+    }
+    NO_DOUBLES.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
 /// The subgroup width [`require_subgroup_size`] asked for (0: none).
 static FORCED_SUBGROUP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -221,21 +239,12 @@ pub(crate) const SAMPLER_SHARED_BYTES: u32 = 2048 * 4 * 4 + 256;
 /// The workgroup the sampler's kernels are written for.
 pub(crate) const SAMPLER_WORKGROUP: u32 = 256;
 
-/// Why the sampler cannot run on a device that reports these, if it cannot: `shader_float64`
-/// (`shaderFloat64`), the bytes of shared memory of a workgroup and the invocations of the
-/// largest workgroup.
-pub(crate) fn sampler_requirements(
-    shader_float64: bool,
-    shared_memory: u32,
-    workgroup: u32,
-) -> Option<String> {
-    if !shader_float64 {
-        Some(
-            "it lacks shaderFloat64: the sampler's entropy, deviation, dynamic temperature and \
-             mirostat are IEEE double-precision arithmetic that the host repeats bit for bit"
-                .to_owned(),
-        )
-    } else if shared_memory < SAMPLER_SHARED_BYTES {
+/// Why the sampler cannot run on a device that reports these, if it cannot: the bytes of shared
+/// memory of a workgroup and the invocations of the largest workgroup. Its few values in double
+/// precision ask for nothing: a device without `shaderFloat64` computes them in 64-bit integers
+/// (`shaders/soft_double.glsl`).
+pub(crate) fn sampler_requirements(shared_memory: u32, workgroup: u32) -> Option<String> {
+    if shared_memory < SAMPLER_SHARED_BYTES {
         Some(format!(
             "its workgroups have {shared_memory} bytes of shared memory, the histograms need \
              {SAMPLER_SHARED_BYTES}"
@@ -303,12 +312,12 @@ pub(crate) struct Physical {
     /// kernels need, plus shuffles within a subgroup (the codec's butterflies) and
     /// `max_shared_memory` for the smallest kernel.
     pub(crate) attention_unsupported: Option<String>,
-    /// Why the sampler cannot run here, if it cannot: it does double-precision arithmetic
-    /// (`shaderFloat64`) in the kernels that finish a stage, builds histograms of the tokens in
+    /// Why the sampler cannot run here, if it cannot: it builds histograms of the tokens in
     /// [`SAMPLER_SHARED_BYTES`] of shared memory and reduces in workgroups of 256 invocations.
     pub(crate) sampler_unsupported: Option<String>,
     /// Whether the device runs double-precision arithmetic in shaders (`shaderFloat64`); it is
-    /// switched on when the device is opened.
+    /// switched on when the device is opened. The sampler and the DFlash drafter compute a few
+    /// values in it; the sampler does without where it is missing.
     pub(crate) shader_float64: bool,
     /// Whether the device runs f16 arithmetic in shaders (`shaderFloat16`); it is switched on
     /// when the device is opened. The f16 prefill kernels and the layer kernels that write f16
@@ -746,7 +755,8 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
         // (the others only when their extensions are listed).
         unsafe { instance.get_physical_device_features2(raw, &mut features) };
         let int64 = features.features.shader_int64 == vk::TRUE;
-        shader_float64 = features.features.shader_float64 == vk::TRUE;
+        shader_float64 = features.features.shader_float64 == vk::TRUE
+            && !NO_DOUBLES.load(std::sync::atomic::Ordering::Relaxed);
         let int16 = features.features.shader_int16 == vk::TRUE;
         storage_16bit = v11.storage_buffer16_bit_access == vk::TRUE;
         coop_supported = has_coop && coop_features.cooperative_matrix == vk::TRUE;
@@ -917,7 +927,6 @@ fn describe(entry: &Entry, instance: &ash::Instance, raw: vk::PhysicalDevice) ->
             .then(|| "the attention kernels need shuffles within a subgroup".to_owned())
     });
     let sampler_unsupported = sampler_requirements(
-        shader_float64,
         props.limits.max_compute_shared_memory_size,
         props
             .limits
@@ -1274,22 +1283,16 @@ mod tests {
     }
 
     #[test]
-    fn a_device_without_double_precision_is_refused_with_the_reason() {
-        let reason = sampler_requirements(false, 49152, 1024).expect("refused");
-        assert!(reason.contains("shaderFloat64"), "{reason}");
-    }
-
-    #[test]
     fn a_device_with_too_little_shared_memory_or_too_small_workgroups_is_refused() {
-        let reason = sampler_requirements(true, 16384, 1024).expect("refused");
+        let reason = sampler_requirements(16384, 1024).expect("refused");
         assert!(reason.contains("16384") && reason.contains("shared memory"), "{reason}");
-        let reason = sampler_requirements(true, 49152, 128).expect("refused");
+        let reason = sampler_requirements(49152, 128).expect("refused");
         assert!(reason.contains("128 invocations"), "{reason}");
     }
 
     #[test]
     fn a_device_that_has_what_the_sampler_needs_is_accepted() {
-        assert_eq!(sampler_requirements(true, SAMPLER_SHARED_BYTES, SAMPLER_WORKGROUP), None);
-        assert_eq!(sampler_requirements(true, 65536, 1024), None);
+        assert_eq!(sampler_requirements(SAMPLER_SHARED_BYTES, SAMPLER_WORKGROUP), None);
+        assert_eq!(sampler_requirements(65536, 1024), None);
     }
 }
