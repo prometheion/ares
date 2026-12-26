@@ -904,7 +904,7 @@ fn chains_along(prompt: &[u32], answer: &[u32], chains: &[MtpDrafted]) -> usize 
 /// the model's into the sequence (2026-12-08: with every first draft accepted, at the 6th token,
 /// 1.40 of the RMS behind the reference's).
 ///
-/// Where the answers part says nothing about the drafts. Beside or after a pass, and in every
+/// That the answers part says nothing about the drafts. Beside or after a pass, and in every
 /// step with misses the CPU computes, two runs flip near ties without any draft: which experts
 /// lie in VRAM then is a matter of time, and the CPU rounds a row of a wide step that the device
 /// does not. The near tie need not be one of the logits. It can be one of the indexer's scores,
@@ -913,9 +913,14 @@ fn chains_along(prompt: &[u32], answer: &[u32], chains: &[MtpDrafted]) -> usize 
 /// token: 55 lies 0.432 of the RMS behind 66 by the exact reference, whose row reads block 4 at
 /// a score of 11.73 against 11.65 of block 6, and 66 lies 0.246 behind 55 by the rounding one,
 /// 11.56 against 11.62
-/// ([`the_block_a_row_reads_at_a_near_tie_decides_its_token_without_any_draft`]). The bits of an
-/// answer with drafts beside a pass are held by
-/// [`drafts_beside_a_pass_leave_the_bits_of_an_answer_written_alone`].
+/// ([`the_block_a_row_reads_at_a_near_tie_decides_its_token_without_any_draft`]). Drafts may
+/// shift how often each comes out (55 against 66 on two cards: 21 to 10 runs with drafts, 8 to 21
+/// without), probably because the loan takes the block's slots first and more of the model's
+/// experts stay in VRAM; that was not measured.
+///
+/// This judge alone is not enough: a commit broken in a single step put a token only 0.405 of the
+/// RMS behind, close to its bound of 0.39. The bits of an answer with drafts beside a pass are
+/// held by [`drafts_beside_a_pass_leave_the_bits_of_an_answer_written_alone`].
 fn assert_drafts_change_no_token(
     what: &str,
     path: &std::path::Path,
@@ -4987,8 +4992,9 @@ fn drafts_beside_a_pass_leave_the_bits_of_an_answer_written_alone() {
 /// token after `prompt(12, 8)` is 66 by the exact reference and 55 by the one rounding as the
 /// kernels do, each far behind the other's, and the exact reference with the two blocks swapped
 /// has 55 too. So two runs of a device may part there, and
-/// [`assert_drafts_change_no_token`] takes either (until 2026-12-26 it judged by the exact
-/// reference alone and failed about one run in five).
+/// [`assert_drafts_change_no_token`] takes either (until 2026-12-26 it took a token with drafts
+/// only at a near tie of the exact reference or of the device's own run without them, and failed
+/// about one run in five).
 #[test]
 fn the_block_a_row_reads_at_a_near_tie_decides_its_token_without_any_draft() {
     let written = [

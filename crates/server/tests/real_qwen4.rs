@@ -392,11 +392,12 @@ fn qwen4_35b_drafts_with_radixarks_dflash_drafter() {
 /// A server with `--drafters drafters`, whose plan says `plan`: drafts are verified and some
 /// accepted, and the greedy reply with drafts is the one without up to a near tie. The replies
 /// compared read their prompt the same way: none from the prompt cache, whose last rows run in
-/// steps of another width, and none is the first of its server, which runs while its experts are
-/// still brought and the CPU computes those that are not there; no other text comes between them,
-/// whose experts would take the place of theirs. Any of it rounds otherwise and parts two
-/// replies without any draft (until 2026-12-26 the reply with drafts was the first and the
-/// others came from the cache: they parted at token 31 of the IQ3_XXS quant).
+/// steps of another width, none is the first of its server, and no other text comes between them,
+/// whose experts would take the place of theirs. Either of the first two parts two replies without
+/// any draft (until 2026-12-26 the reply with drafts was the first and the others came from the
+/// cache: they parted at token 31 of the IQ3_XXS quant). Why the first reply differs was not
+/// traced: probably it runs while its experts are still brought, and the CPU computes those that
+/// are not there. So no reply with drafts that runs in that time is compared here.
 fn drafts_change_no_token(model: &std::path::Path, drafters: &str, plan: &str) {
     let devices = std::env::var("ARES_TEST_DEVICES").unwrap_or_else(|_| "0,1".to_owned());
     drafts_change_no_token_on(model, drafters, plan, &["--devices", &devices], port(3));
