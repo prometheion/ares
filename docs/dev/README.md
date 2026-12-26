@@ -77,6 +77,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`qwen4-35b.md`](experiments/qwen4-35b.md) | Qwen4-35B-A3B against the reference, its MTP block, speed and memory by placement, images |
 | [`draft-vocab.md`](experiments/draft-vocab.md) | the ready draft vocabularies against the fork's list and none |
 | [`blackwell.md`](experiments/blackwell.md) | the RTX 5060 Ti (sm_120): the GPU suite, what it measures at load, the self-check |
+| [`nvfp4.md`](experiments/nvfp4.md) | NVFP4 files with scales against llama.cpp beside ordinary quants, speed on files without scales, what the made-up models' limits rest on |
 | [`decisions.md`](experiments/decisions.md) | decisions (Jev mode) against the CPU reference and greedy generation; decisions per second on the 27B |
 | [`pipelines.md`](experiments/pipelines.md) | the steps of the two pipelines against main (the 27B's decode and prompt) |
 | [`muse-glimmer.md`](experiments/muse-glimmer.md) | Muse Glimmer's sliding-window prompt tiles, the prompt kernel's spills, VRAM, load and unload |

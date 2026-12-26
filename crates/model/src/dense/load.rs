@@ -1107,8 +1107,8 @@ mod tests {
             hash_source(&mut hash, &item.source, base);
         }
         // The tables as they printed when the digests were taken: without the fields added since,
-        // where they say that a model has none of it (an indexer; an adapter; Muse Glimmer's
-        // second norms, a gate apart from the queries, layers without rotation and its pairing of
+        // where they say that a model has none of it (an indexer; an adapter; a matrix's factor; Muse
+        // Glimmer's second norms, a gate apart from the queries, layers without rotation and its pairing of
         // the rotated values). One that says otherwise stays, and changes the digest. The digest
         // of the MTP block's model is older than a hand-over's weights (#297), which the other one
         // names.
@@ -1117,6 +1117,7 @@ mod tests {
         for absent in [
             ", indexer: None",
             no_adapter.as_str(),
+            ", factor: 1.0",
             ", attn_post_norm: None, ffn_post_norm: None",
             ", gate: InQuery",
             ", rope: true, normal_rope: false",

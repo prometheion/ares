@@ -314,8 +314,9 @@ each expert (`<matrix>.scale`, #471). It is near 1e-4, which no block scale (UE4
 holds exactly, so the blocks stay as they are and the kernels multiply their **outputs** by it.
 
 - **On the host** it is `Matrix::factor`. The decoded values have it; the bytes do not. A product
-  takes a matrix as a `WeightPtr`, the address and the factor (`From` an address: 1), so that code
-  that has a matrix cannot pass its bytes alone by accident. The experts' kernels take an
+  takes a matrix as a `WeightPtr`, the address and the factor. The traits of `ares-gpu` take that type
+  and no address: who has bytes without a factor (a probe, an image tower) says `.into()`, and a
+  forgotten factor does not compile. The experts' kernels take an
   `ExpertTable`: the slot or address table and, beside it, four `f32` an expert (gate, up, down, one
   unread), a constant of the layer in the weight arena. The CPU's experts read the same table.
 - **In a kernel** a type whose decoder has `UNIT` (`fp4_scales.cuh`; `ARES_UNIT` in the shaders)
@@ -328,7 +329,8 @@ holds exactly, so the blocks stay as they are and the kernels multiply their **o
   kernel reads (the token embedding, the stream mixers, a DFlash selector's tables, a projector).
 
 `crates/gpu/tests/factors.rs` holds every product to the one without a factor, on both backends;
-`tests/mixture_pipeline.rs` a whole model with factors of 2^-8 to the bits of one without.
+`tests/mixture_pipeline.rs` a whole model with factors of 2^-8 to the bits of one without. Real files
+against llama.cpp: [nvfp4.md](../experiments/nvfp4.md).
 
 ### Float matrices
 
