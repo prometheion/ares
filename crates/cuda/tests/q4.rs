@@ -1291,9 +1291,7 @@ fn the_read_on_tensor_cores_matches_its_formulas() {
             };
             // As a loader chooses.
             let chosen = gpu.q4.measure_read(&of, true).unwrap();
-            if !chosen.tiles {
-                eprintln!("    {what}: on the CUDA cores of this device");
-            }
+            let what = format!("{} cores, {what}", if chosen.tiles { "tensor" } else { "CUDA" });
             let d = hc * n;
             let blocks = |ty: GgmlType, values: usize| values / ty.block_values() as usize;
             let decode = |ty: GgmlType, bytes: &[u8], values: usize| -> Vec<f32> {
@@ -1365,8 +1363,8 @@ fn the_read_on_tensor_cores_matches_its_formulas() {
             let shape = (rows, hc, n, rank);
             let (want_m, want_inj) = read_reference(&r, &norm, &down_w, &inject_w, &up_w, shape);
             let (worst, inj_worst) = (rel_max(&m, &want_m), rel_max(&inj, &want_inj));
-            report(&format!("tensor cores, {what}: mixed input rel_max"), worst);
-            report(&format!("tensor cores, {what}: inject rel_max"), inj_worst);
+            report(&format!("{what}: mixed input rel_max"), worst);
+            report(&format!("{what}: inject rel_max"), inj_worst);
             assert!(worst < 1e-3 && inj_worst < 1e-3, "{what}: {worst}, {inj_worst}");
 
             // With everything a read can do, against the two launches.
