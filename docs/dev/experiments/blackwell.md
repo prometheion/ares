@@ -341,6 +341,9 @@ One row gains 0.4 ms of 13, which the steps' own spread hides. The gain is in pr
 With `dev/0.2` at 4c9d7abc merged, which reads several agents' prompts otherwise, against that commit
 (A B A B, another tag): four agents 21.1, 21.6 to 23.5, 24.3 turns a minute, their first token 3.2 to 2.6 s;
 16K cold 1 803, 1 817 to 2 192, 2 200 tokens/s.
+Again with `dev/0.2` at 39ecbeae merged (the general mixture pipeline), against that commit: four agents 21.2,
+21.6 to 24.5, 24.2, their first token 3.5, 3.3 to 2.5, 2.5 s; 16K cold 1 810, 1 820 to 2 187, 2 201 and 32K 1 883, 1 900
+to 2 298, 2 330 tokens/s; peak VRAM 15 734, 15 736 to 15 716, 15 738 MiB.
 
 **Quality.** The new reads round the normed streams, the low-rank values and the weights to f16, where the
 decode steps had f32. 512 rows of a text, in steps of 8 after a prompt of 2K and of 32K
