@@ -456,8 +456,9 @@ engine's Lark syntax, after llama-server's grammar for this format
 - The name is one of the request's tools.
 - The arguments are the schema's properties, each once: the required ones first in any order (in
   schema order above six, llama.cpp's limit), then the others in any order.
-- A value whose schema allows no string is JSON the schema accepts (the engine's JSON compiler,
-  with the tool schema's definitions for references).
+- A value whose schema allows no string is JSON the schema accepts (the engine's JSON compiler). A
+  `$ref` names a place in the tool's whole schema (`#/properties/from`, `#`), so what the
+  argument's references reach goes with it (`crates/grammar/src/references.rs`).
 - A value that can only be a string is text up to the closing tag, or one of its `enum` or
   `const` strings. Its schema's rules still apply (`crates/grammar/src/strings.rs`): `pattern` as
   JSON Schema reads one (unanchored unless `^` or `$`, also inside a group or alternation at the

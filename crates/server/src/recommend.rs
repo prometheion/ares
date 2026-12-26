@@ -374,9 +374,9 @@ fn without(quant: &'static Quant, refused: Option<String>, text: String) -> View
     }
 }
 
-/// `161792` as `161 792`.
+/// `161792` as `161 792`, and `1048576` as `1 048 576`.
 fn thousands(n: u32) -> String {
-    if n < 1000 { n.to_string() } else { format!("{} {:03}", n / 1000, n % 1000) }
+    if n < 1000 { n.to_string() } else { format!("{} {:03}", thousands(n / 1000), n % 1000) }
 }
 
 /// The bits a weight of `quant` takes on the devices: without the embedding table, which a dense
@@ -922,6 +922,7 @@ mod tests {
         assert!((15.9..16.1).contains(&bits("BF16")), "{}", bits("BF16"));
         assert_eq!(thousands(161_792), "161 792");
         assert_eq!(thousands(512), "512");
+        assert_eq!(thousands(1_048_576), "1 048 576");
     }
 
     /// A `--ubatch-size` above what the devices would give asks for the width of the

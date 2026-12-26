@@ -873,3 +873,117 @@ fn a_counted_string_has_the_masks_of_its_bounds_far_from_them_and_near_them() {
         }
     }
 }
+
+/// The grammar of calls of one tool `t` whose arguments have the schema `parameters`.
+fn lark_of(parameters: &Json) -> String {
+    let format = format();
+    let tools = [Callable { name: "t", parameters: Some(parameters) }];
+    CallRule { format: &format, tools: &tools, parallel: true, triggered: false }
+        .lark()
+        .expect("a grammar")
+}
+
+/// A reference names a place in the whole schema of the tool, wherever that is: a schema
+/// that generators write once and name where it comes again (`#/properties/from`), the
+/// tool's own (`#`), and definitions under any name, also beside definitions of the
+/// argument's own. Until 2026-12-26 only `$defs` and `definitions` were found: the other
+/// references refused the request, and `#` was the argument in place of the tool.
+#[test]
+fn a_reference_names_a_place_in_the_schema_of_the_tool() {
+    let toy = toy();
+    let point = json!({
+        "type": "object",
+        "properties": {"x": {"type": "number"}},
+        "required": ["x"],
+        "additionalProperties": false,
+    });
+    let holds = |of: Value| {
+        json!({
+            "type": "object",
+            "properties": {"p": of},
+            "required": ["p"],
+            "additionalProperties": false,
+        })
+    };
+    // The schema, the argument, and values of it that are and are not sentences.
+    let cases = [
+        (
+            json!({"properties": {"from": point, "to": {"$ref": "#/properties/from"}}}),
+            "to",
+            vec![r#"{"x": 1}"#],
+            vec![r#"{"y": 1}"#, "3"],
+        ),
+        (
+            json!({"properties": {
+                "from": point,
+                "path": {"type": "array", "items": {"$ref": "#/properties/from"}},
+            }}),
+            "path",
+            vec![r#"[{"x": 1}, {"x": 2}]"#, "[]"],
+            vec!["[1]"],
+        ),
+        (
+            json!({
+                "$id": "https://example.org/tool",
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {"n": {"type": "integer"}, "child": {"$ref": "#"}},
+                "required": ["n"],
+                "additionalProperties": false,
+            }),
+            "child",
+            vec![r#"{"n": 1}"#, r#"{"n": 1, "child": {"n": 2}}"#],
+            vec![r#"{"child": {"n": 2}}"#, r#"{"m": 1}"#],
+        ),
+        (
+            json!({
+                "properties": {"a": {"$ref": "#/components/schemas/a~1b%20c"}},
+                "components": {"schemas": {"a/b c": point}},
+            }),
+            "a",
+            vec![r#"{"x": 1}"#],
+            vec![r#"{"y": 1}"#],
+        ),
+        (
+            json!({
+                "properties": {"a": {
+                    "type": "object",
+                    "properties": {"q": {"$ref": "#/$defs/holds"}},
+                    "additionalProperties": false,
+                    "$defs": {"other": {"type": "string"}},
+                }},
+                "$defs": {"holds": holds(json!({"$ref": "#/$defs/point"})), "point": point},
+            }),
+            "a",
+            vec![r#"{"q": {"p": {"x": 1}}}"#],
+            vec![r#"{"q": {"p": {"y": 1}}}"#],
+        ),
+        // A name that looks like a reference is a name, and a constant is a value.
+        (
+            json!({"properties": {"a": {
+                "type": "object",
+                "properties": {
+                    "$ref": {"type": "integer"},
+                    "k": {"const": {"$ref": "#/properties/a"}},
+                },
+                "additionalProperties": false,
+            }}}),
+            "a",
+            vec![r##"{"$ref": 1, "k": {"$ref": "#/properties/a"}}"##],
+            vec![r#"{"$ref": "x"}"#],
+        ),
+    ];
+    for (parameters, key, are, are_not) in cases {
+        let lark = lark_of(&schema(parameters));
+        // The one argument any of the tools requires.
+        let before = if lark.contains("<parameter=n>") { &[("n", "1")][..] } else { &[] };
+        let sentence =
+            |value| is_sentence(&toy, &lark, &call("t", &[before, &[(key, value)]].concat()));
+        for value in are {
+            assert!(sentence(value), "{value}\n{lark}");
+        }
+        for value in are_not {
+            assert!(!sentence(value), "{value}\n{lark}");
+        }
+    }
+}

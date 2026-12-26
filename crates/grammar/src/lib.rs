@@ -8,6 +8,7 @@ mod formats;
 mod gbnf;
 mod guide;
 mod numbers;
+mod references;
 mod schema;
 mod strings;
 mod vocab;

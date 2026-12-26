@@ -26,7 +26,7 @@
 use ares_api::{Json, ToolFormat};
 
 use crate::schema::with_options;
-use crate::{Error, strings};
+use crate::{Error, references, strings};
 
 /// Up to this many required arguments are accepted in any order; more are
 /// accepted in the order of the schema (llama.cpp's limit).
@@ -181,10 +181,7 @@ fn property<'a>(root: &'a Json, key: &str) -> Option<&'a Json> {
 fn resolve<'a>(schema: &'a Json, root: &'a Json, depth: u8) -> Option<&'a Json> {
     match schema.get("$ref").and_then(Json::as_str) {
         Some(_) if depth > 16 => None,
-        Some(reference) => {
-            let target = root.pointer(reference.strip_prefix('#')?)?;
-            resolve(target, root, depth + 1)
-        }
+        Some(reference) => resolve(references::target(reference, root)?, root, depth + 1),
         None => Some(schema),
     }
 }
@@ -223,10 +220,8 @@ fn types(schema: &Json, root: &Json, depth: u8) -> u8 {
         None => {}
     }
     if let Some(reference) = members.get("$ref").and_then(Json::as_str) {
-        allowed &= reference
-            .strip_prefix('#')
-            .and_then(|pointer| root.pointer(pointer))
-            .map_or(0, |target| types(target, root, depth + 1));
+        allowed &=
+            references::target(reference, root).map_or(0, |target| types(target, root, depth + 1));
     }
     for union in ["anyOf", "oneOf"] {
         if let Some(Json::Array(children)) = members.get(union) {
@@ -434,21 +429,13 @@ fn arguments_schema(tool: &Callable<'_>) -> Result<String, Error> {
 }
 
 /// The schema of one argument as the engine reads it inside a grammar: with
-/// the definitions of the tool's schema, which its references point into, and
-/// with the options every schema of a request is read with.
+/// what its references name in the tool's schema, and with the options every
+/// schema of a request is read with.
 fn embedded(schema: &Json, root: &Json) -> Result<String, Error> {
-    let mut schema = schema.clone();
-    if matches!(schema, Json::Object(_)) {
-        for definitions in ["$defs", "definitions"] {
-            if let Some(shared) = root.get(definitions)
-                && schema.get(definitions).is_none()
-            {
-                schema.insert(definitions, shared.clone());
-            }
-        }
-    } else if schema == Json::Bool(true) {
-        schema = Json::Object(Vec::new());
-    }
+    let schema = match schema {
+        Json::Bool(true) => Json::Object(Vec::new()),
+        schema => references::taken_out(schema, root),
+    };
     Ok(serde_json::to_string(&with_options(schema)?).expect("a JSON value is JSON"))
 }
 
