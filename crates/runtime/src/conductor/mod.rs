@@ -1522,24 +1522,39 @@ impl Conductor {
 
     /// The rows of a piece, the step for prompts while another request waits, with the
     /// deepest prompt at `deepest` cells: within the model's own memory, and as large as fits
-    /// the time bound by the price of a step (cut until it does, by [`smaller_piece`]; a price
-    /// not yet measured fits). A size that was given up runs no more, so nothing would correct
-    /// its price: once it is old, the size next to the one that fits is tried again where it
-    /// fits at the price to try it at ([`PriceTable::trial_ms`]), and the step that runs
-    /// measures it. Only the next one: a size many times the one that fits would hold the
-    /// others up for as many times the bound.
+    /// the time bound ([`Conductor::rows_within`]).
     fn piece_rows(&self, deepest: u64) -> u32 {
+        let widest = self.model.prompt_rows().min(self.model.own_rows()).min(self.max_rows);
+        self.rows_within(deepest, (widest, MIN_PIECE), self.config.piece_ms)
+    }
+
+    /// The rows of a step for a prompt read alone: the widest, but where the loader named
+    /// [`RuntimeConfig::lone_rows`] no more than those or than fit [`RuntimeConfig::lone_ms`].
+    fn lone_rows(&self, deepest: u64) -> u32 {
+        match self.config.lone_rows {
+            0 => self.max_rows,
+            least => self.rows_within(deepest, (self.max_rows, least), self.config.lone_ms),
+        }
+    }
+
+    /// The most rows, from `widest` down to `least`, whose step takes at most `bound` ms by the
+    /// price of a step (cut until it does, by [`smaller_piece`]; a price not yet measured fits).
+    /// A size that was given up runs no more, so nothing would correct its price: once it is old,
+    /// the size next to the one that fits is tried again where it fits at the price to try it at
+    /// ([`PriceTable::trial_ms`]), and the step that runs measures it. Only the next one: a size
+    /// many times the one that fits would hold the others up for as many times the bound.
+    fn rows_within(&self, deepest: u64, (widest, least): (u32, u32), bound: f64) -> u32 {
         let (span, prices) = (self.span, &self.prompt_prices);
-        let dear = |ms: Option<f64>| ms.is_some_and(|ms| ms > self.config.piece_ms);
-        let mut piece = self.model.prompt_rows().min(self.model.own_rows()).min(self.max_rows);
+        let dear = |ms: Option<f64>| ms.is_some_and(|ms| ms > bound);
+        let mut rows = widest;
         let mut given_up = None;
-        while piece > MIN_PIECE && dear(prices.ms(load_of(span, deepest, piece))) {
-            given_up = Some(piece);
-            piece = smaller_piece(piece, self.model.piece_multiple());
+        while rows > least && dear(prices.ms(load_of(span, deepest, rows))) {
+            given_up = Some(rows);
+            rows = smaller_piece(rows, self.model.piece_multiple()).max(least);
         }
         match given_up {
             Some(next) if !dear(prices.trial_ms(load_of(span, deepest, next))) => next,
-            _ => piece,
+            _ => rows,
         }
     }
 
@@ -1974,7 +1989,7 @@ impl Conductor {
             generating,
             prompts: &self.prompt_rows,
             piece_rows: piece,
-            max_rows: self.max_rows,
+            max_rows: self.lone_rows(deepest),
             standing,
         };
         let turn = self

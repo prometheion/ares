@@ -433,6 +433,7 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
             parallel,
             window: if self.drafts { self.window } else { 1 },
             max_rows: 0,
+            lone_rows: 0,
             context: context.tokens,
             prices_later: true,
         };

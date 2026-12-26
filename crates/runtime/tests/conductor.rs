@@ -1244,6 +1244,37 @@ fn a_piece_beside_a_reply_is_as_many_tiles_as_fit_its_time() {
     }
 }
 
+/// A prompt read alone takes the widest step, or where the loader chose that width itself as many
+/// tiles as fit its bound, and never fewer rows than it named: with 20 us a row 1024 rows take
+/// 20 ms and 768 take 15, over a bound of 14, and 640 fit it with 13; with 60 us 512 take 31 ms
+/// and go all the same. A request that comes meanwhile waits for the step.
+#[test]
+fn a_prompt_alone_takes_a_wider_step_only_within_its_time() {
+    for (us, lone_rows, widest) in [(20, 0, 1024), (20, 512, 640), (60, 512, 512)] {
+        let steps: Steps = Arc::default();
+        let model = model(|c| {
+            roomy(c);
+            c.max_rows = 1024;
+            c.piece_multiple = 128;
+        });
+        let config =
+            RuntimeConfig { lone_rows, lone_ms: 14.0, warm_up: true, ..config(false, 8192) };
+        let observer = watch(&steps);
+        let rt = runtime_with(&model, config, |e| {
+            e.with_pool(8192, 16)
+                .with_record_cost(move |record| {
+                    Duration::from_micros(us * u64::from(record.rows()))
+                })
+                .with_observer(observer)
+        });
+        let rows = pieces_of(&rt, &steps, &Rng(23).prompt(12_000));
+        // The next size up is tried once, where it was never measured.
+        let usual = rows.iter().filter(|r| **r == widest).count();
+        assert!(usual > 1 && usual + 1 >= rows.len(), "{us} us a row, {lone_rows}: {rows:?}");
+        assert!(rows.iter().all(|r| *r <= widest + 128), "{us} us a row, {lone_rows}: {rows:?}");
+    }
+}
+
 #[test]
 fn what_a_cell_costs_the_rounds_does_not_halve_the_steps_of_a_prompt() {
     // The turns of agents: 800 rows each on top of 2000 cells the cache has. 128

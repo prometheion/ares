@@ -16,6 +16,11 @@ use ares_state::CheckpointPolicy;
 /// on, where the prompts of agents stand, and 650 ms keeps it to about 50K.
 pub const PIECE_MS: f64 = 650.0;
 
+/// The longest a step of more than [`RuntimeConfig::lone_rows`] rows takes for a prompt read
+/// alone, in milliseconds ([`RuntimeConfig::lone_ms`]): a request that comes meanwhile waits for its end. An RTX 4070 reads 1024
+/// rows of a 30B in 0.7 s; a card of half its rate takes as many as fit, which is most of the gain.
+pub const LONE_MS: f64 = 1000.0;
+
 /// The settings of the conductor and its bookkeeping.
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
@@ -72,6 +77,13 @@ pub struct RuntimeConfig {
     pub ssd: Option<crate::SsdConfig>,
     /// The most rows of a step; 0 for the model's own maximum.
     pub max_rows: u32,
+    /// The rows a prompt read alone takes a step whatever it costs; a wider step, up to
+    /// `max_rows`, only while its measured price is at most `lone_ms`. 0, the default: a prompt
+    /// read alone takes the widest step at any price. For steps a loader chose wider than anybody
+    /// asked for.
+    pub lone_rows: u32,
+    /// The bound of a step wider than `lone_rows`, in milliseconds (1000, `LONE_MS`).
+    pub lone_ms: f64,
     /// The most rows of one sequence's window in a step: its newest token and
     /// up to `window_rows - 1` drafts. How many of them a step really has
     /// is chosen per step from the price of the step and the acceptance
@@ -111,8 +123,8 @@ pub struct RuntimeConfig {
     pub priority_gap: u32,
     /// The longest a step for prompts takes, in milliseconds, while another
     /// request waits (a prompt next to it, a sequence that generates): the
-    /// piece of prompt is halved until its measured price fits (650 ms, `PIECE_MS`). A prompt read
-    /// alone takes the widest step whatever it costs; a request that comes
+    /// piece of prompt is cut until its measured price fits (650 ms, `PIECE_MS`). A prompt read
+    /// alone takes the widest step whatever it costs (but see `lone_rows`); a request that comes
     /// then waits for that step, and then for pieces of at most this long.
     pub piece_ms: f64,
     /// How long the conductor spins for the devices to finish a step before
@@ -166,6 +178,8 @@ impl Default for RuntimeConfig {
             checkpoint_boundary_interval: CheckpointPolicy::BOUNDARY_INTERVAL,
             ssd: None,
             max_rows: 0,
+            lone_rows: 0,
+            lone_ms: LONE_MS,
             window_rows: 8,
             ngram: NgramConfig::default(),
             draft_prior: 0.6,

@@ -317,6 +317,7 @@ impl Pipeline for DenseLoad<'_> {
                 context,
                 window,
                 drafts,
+                lone_rows: if max_rows > narrow_rows { narrow_rows } else { 0 },
                 near,
                 footprint,
                 held,
@@ -341,6 +342,9 @@ struct DensePlaced<'a> {
     /// The rows of a sequence's window, and whether the model drafts.
     window: u32,
     drafts: bool,
+    /// The rows a prompt read alone takes a step whatever it costs, where the plan chose wider
+    /// ones ([`RuntimeConfig::lone_rows`](ares_runtime::RuntimeConfig::lone_rows)); 0: all.
+    lone_rows: u32,
     /// The first pages whose K and V stay in VRAM.
     near: Near,
     /// What each device was estimated to take.
@@ -371,6 +375,7 @@ impl Placed for DensePlaced<'_> {
             parallel,
             window: if self.drafts { self.window } else { 1 },
             max_rows: options.batch.unwrap_or(0),
+            lone_rows: self.lone_rows,
             context: self.context,
             prices_later: false,
         };
