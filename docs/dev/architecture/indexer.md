@@ -3,11 +3,12 @@
 An attention layer with an indexer reads a bounded number of cells a row, and the indexer picks
 them. Ares runs one kind of it today, Qwen4's. This page is the design of the others: what Mistral 5
 Nano needs, which comes first and proves the parts, and what of DeepSeek-V4.1-Flash is the same
-kernel with another argument. **Designed on 2026-12-26, not built.** A step that is built moves its
-paragraph into the present and its row in [the commits](#the-commits) to "done".
+kernel with another argument. **Designed on 2026-12-26, not built** (a prototype was timed: [the
+probe](#the-probe)). A step that is built moves its paragraph into the present and its row in [the
+commits](#the-commits) to "done".
 
 The rules it follows are those of [pipelines.md](pipelines.md): a new kind in the description and a
-part in the pipeline, never a hook or a model's name. One kernel with arguments, no second pair
+part in the pipeline, never a hook or a model's name. One source with arguments, no second pair
 beside it. Qwen4's bits, plans and speed do not change.
 
 Sources, all read for this page and not taken from the studies:
@@ -42,8 +43,9 @@ and C do. It matters here: a cell that no head likes scores exactly 0, and many 
 **Zero has one sign.** A negative weight times a product cut to 0 is `-0.0`, which N never gives and
 which a key made of a float's bits ranks below `0.0`. So the key treats both as one value.
 
-**The scale is left out.** `1 / sqrt(heads * width)` is one positive factor of all of a row's scores.
-It changes no order, so no kernel gets it. Tests that compare scores with the reference multiply by it.
+**The scale is left out.** `1 / sqrt(heads * width)` is one positive factor of all of a row's
+scores. It changes no order, so no kernel gets it. Tests that compare scores with the reference
+multiply by it.
 
 ## The description
 
@@ -85,8 +87,8 @@ What follows from the shape and is not declared:
   cache and what a draft chain saves and puts back hold nothing of the indexer.
 - The longest draft tree and the dense limit are `top_k + block - 1`, as today.
 - Rows scored at a time are `64 * block`. That is today's 256 for Qwen4, so its plans keep their
-  numbers. For single cells it is 64, and the buffer costs the same 256 bytes a cell of context:
-  32 MiB at 128K, 256 MiB at a million, in place of 128 MiB and 1 GiB.
+  numbers. For single cells it is 64, and the buffer costs the same 256 bytes a cell of context: 32
+  MiB at 128K, 256 MiB at a million, in place of 128 MiB and 1 GiB.
 
 `Shape::check_mixture` keeps its line about the rotation until the attention without one is in the
 mixture: that is not the indexer's.
@@ -96,18 +98,19 @@ mixture: that is not the indexer's.
 ### Selection
 
 **One order for all scores** (`q4_score_key`, `score_key` in `q4_select.comp`). A score that is not
-negative gets its bits with the highest one set, a negative one its bits inverted, and both zeros the
-key of `0.0`. Key 0 stays free for "no score". Qwen4's scores keep their order and their ties, and
-fall into the same bins as before, shifted by 128 in the first digit. So its picks are the same, bit
-for bit, and no kind is needed.
+negative gets its bits with the highest one set, a negative one its bits inverted, and both zeros
+the key of `0.0`. Key 0 stays free for "no score". Qwen4's scores keep their order and their ties,
+and fall into the same bins as before, shifted by 128 in the first digit. So its picks are the same,
+bit for bit, and no kind is needed.
 
 **2048 picks from long rows.** A row past 32 768 blocks is picked in chunks of at most 8192 blocks,
 each leaving its best `k`, and then among those (`ares_q4_select_chunks`, `_merge`). The chunks take
-at most 1025 picks today. Raised to 2048 alone, the merge would get more candidates than its registers
-hold from 131 073 cells on. So the chunk kernel runs in **rounds**: its `round` argument says
-whether it reads scores or what the round before left, and a later round takes the best `k` of
-`8192 / k` neighbouring chunks. `q4_select_picks` reads either through its `Src` parameter, as the merge does
-today. The host launches rounds until the merge can hold the rest.
+at most 1025 picks today. Raised to 2048 alone, the merge would get more candidates than its
+registers hold from 131 073 cells on. So there are **rounds** between the two: a round takes the
+best `k` of the candidates of `8192 / k` neighbouring chunks and leaves them where the first of
+those chunks began. It is the body of the chunk kernel, which reads candidates in place of scores
+through the `Src` parameter of `q4_select_picks`, as the merge does today, compiled as
+`ares_q4_select_round`. The host launches rounds until the merge can hold the rest.
 
 | Cells of a row | Chunks | Rounds behind the first | Candidates of the merge |
 | ---: | ---: | ---: | ---: |
@@ -116,40 +119,51 @@ today. The host launches rounds until the merge can hold the rest.
 | 262 144 | 32 | 1 | 16 384 |
 | 1 048 576 | 128 | 2 | 16 384 |
 
-A round reads a quarter of what the one before read, so the whole costs little more than one reading of
-the scores. The best `k` of a row are among the best `k` of every union of chunks that holds them,
-so the picks are those of one kernel. A chunk holds at least 6553 scores, so 2048 keys and
+A round reads a quarter of what the one before read, so the whole costs little more than one reading
+of the scores. The best `k` of a row are among the best `k` of every union of chunks that holds
+them, so the picks are those of one kernel. A chunk holds at least 6553 scores, so 2048 keys and
 2048 numbers fit over its start. Qwen4 takes 513 blocks and stays at two launches up to 2 million
 cells.
 
-Many rows at once (a prompt) take one block of 256 threads a row today, which reads long scores
-again on every pass. Whether chunks pay there too is in [the probe](#the-probe).
+**Many rows at once** (a prompt) take one block of 256 threads a row today, which reads long scores
+again on every pass. The chunks halve that time for Qwen4 as well (the probe), so they become the
+way of every long row, not only of a few. That changes Qwen4's launches, not its picks, so it is a
+commit of its own with its own A B A B.
 
 ### Scores
 
-`ares_q4_block_scores`, `_row` and `_wide` get one argument, `weights` (`[row][head]`, f32, null for
-none), and `Q4Kernels::block_scores` an `Option`:
+The body of `ares_q4_block_scores`, `_row` and `_wide` gets one argument, `weights` (`[row][head]`,
+f32), and a template parameter that says whether there are any. `Q4Kernels::block_scores` takes an
+`Option` and launches the form for it.
 
 ```
-score += max(dot, 0) * weight[e]              weight is 1.0 for every head where there are none
+where the queries are loaded:   u[e] = u[e] * |w[e]|,   and a bit for each negative w[e]
+for each key and head:          part = max(dot, 0);     score += the bit is set ? -part : part
 ```
 
-A product with `1.0` is exact, also fused into the sum, so Qwen4's scores keep their bits without a
-second form of the kernel. A lane holds the four weights of its row in registers. The wide kernel
-(more than 4 heads or 128 values) stages them behind the queries in shared memory, `4 * heads`
-bytes a row more. It is the one that runs DeepSeek's 32 x 128 and the made-up Mistral's 8 x 128.
+`w * max(0, u . g)` is `sign(w) * max(0, (|w| u) . g)`, so the size of a weight goes into the
+queries once, in registers, and the loop over the keys flips a sign. Only the launch's queries
+change, not the buffer.
 
-*Not taken:* folding `|w|` into the queries, which the study of the model proposes. It saves four
-registers, needs a pass over the queries, changes the rounding, and cannot be done to queries that
-are stored in 4 bits.
+**Why a compiled form and not a plain argument.** The first prototype multiplied by a weight that
+was 1.0 for Qwen4. The bits were the same, but four rows of Qwen4 took 1.7 times as long and one row
+8 to 14 % longer: the queries of four rows fill a thread's registers, and four more leave room for
+fewer threads. With the compiled form Qwen4's kernels are the instructions of today, and the
+weighted ones take the time of the plain ones for the same number of keys. It is one source and two
+names in the module, which costs the load some kilobytes.
+
+The wide kernel (more than 4 heads or 128 values) does the same where it stages the queries in
+shared memory. It is the one that runs DeepSeek's 32 x 128 and the made-up Mistral's 8 x 128. It is
+right but slow for DeepSeek: 0.41 ms a row for 65 536 keys, where the keys alone could be read in
+0.04. That lane needs scores on the tensor cores ([below](#what-is-left-to-others)).
 
 ### Queries and keys
 
 `ares_q4_indexer_window` keeps its arguments:
 
-- Bit 52 of the configuration word says that the key's norm is a layer norm: mean, variance about it,
-  `* weight + bias`, with the bias behind the weight. The sums are of the values less the first one, as
-  the image tower's norm has it.
+- Bit 52 of the configuration word says that the key's norm is a layer norm: mean, variance about
+  it, `* weight + bias`, with the bias behind the weight. The sums are of the values less the first
+  one, as the image tower's norm has it.
 - A null `iq` says that the queries are finished: no items for them. That is `QueryNorm::Input`. The
   commit of a draft tree passes null too, where it runs one row of queries today that nobody reads.
 - `block` 1 and no rotation (`rope_dim` 0) work as they are: the mean of one key is that key.
@@ -157,16 +171,16 @@ are stored in 4 bits.
 
 **The norm in front of the queries' product** is `(x - mean) / sqrt(var + eps) * w + b` over the
 model's width. That kernel exists for the image tower on CUDA and Vulkan (`ares_tower_norm_f32`,
-`tower_norm_f32.comp`). It moves to the shared `Kernels` as `layer_norm_f32` with a place to write to,
-and the tower calls it there. In `pipeline/halves.rs`:
+`tower_norm_f32.comp`). It moves to the shared `Kernels` as `layer_norm_f32` with a place to write
+to, and the tower calls it there. In `pipeline/halves.rs`:
 
 ```
 QueryNorm::Input:     Out = layer_norm(half's input);  prepare_for(Out);  iq = q @ Core
 CellScore::Weighted:  IndexWeight = weights @ half's input
 ```
 
-- `Buffer::Out` is free until the attention writes it and wide enough here (4096 values for 3072). Its
-  size becomes the larger of the two, which adds nothing for a model we know.
+- `Buffer::Out` is free until the attention writes it and wide enough here (4096 values for 3072).
+  Its size becomes the larger of the two, which adds nothing for a model we know.
 - The half's input is there as f32 in both pipelines (`half_input`, `act_values`). **The lane that
   writes Mistral's stream read must keep it so for attention layers.**
 - `Buffer::IndexWeight` is new: 16 bytes a row.
@@ -185,51 +199,55 @@ Two limits shape the Vulkan twins:
 
 - `q4_indexer.comp` has 124 bytes of push constants of the 128 every device has. So the scores take
   the weights' address in the field of the raw keys, which that mode does not read.
-- `q4_scores_rows.comp` uses all of the 16 KiB of shared memory every device has. So an invocation reads
-  its 32 weights from the buffer. That is 32 cached reads beside 4096 multiply-adds.
+- `q4_scores_rows.comp` uses all of the 16 KiB of shared memory every device has. So an invocation
+  reads its 32 weights from the buffer and multiplies the parts with them. That is 32 cached reads
+  beside 4096 multiply-adds. Both score shaders get the weights as a specialization constant
+  decides, so Qwen4's pipelines stay as they are.
 
 Vulkan reads long scores again on each of nine passes, for Qwen4 too. A row of 131 072 single cells
-costs it what a Qwen4 row of 524 288 cells costs. The chunks in rounds are a commit of their own there,
-at the end, if a measurement says they pay. No shader here depends on the subgroup's width.
+costs it what a Qwen4 row of 524 288 cells costs. The chunks in rounds are a commit of their own
+there, at the end, if a measurement says they pay. No shader here depends on the subgroup's width.
 
 ## The pipeline around it
 
-**Prompts.** `Indexer::select` walks the rows in pieces of `64 * block`. Everything else is as today.
+**Prompts.** `Indexer::select` walks the rows in pieces of `64 * block`. Everything else is as
+today.
 
 **Few rows and drafted windows.** A window writes the key of every row it has, also of drafts that
 may be rejected. The next step writes those cells again before any row sees them. A row's scores do
-not depend on the rows beside it: one, two or four rows of a group compile from one body.
+not depend on the rows beside it: the kernels for one row and for groups of four compile from one
+body.
 
 **The ranges leave the copy to the device.** A step past the dense limit sends the whole plan with
-`max_ranges` triples a row, as zeros that the selection then writes. That is 6.2 KB a row for Qwen4 and
-**24.6 KB for Mistral**: 12 MiB for 512 rows, about 4 ms on PCIe 3.0 x4, in every round
-of decode, because the hand-overs lie behind the plan's room. So:
+`max_ranges` triples a row, as zeros that the selection then writes. That is 6.2 KB a row for Qwen4
+and **24.6 KB for Mistral**: 12 MiB for 512 rows, about 4 ms on PCIe 3.0 x4, in every round of
+decode, because the hand-overs lie behind the plan's room. So:
 
 - a listed plan puts its ranges last and says how many bytes the host writes;
 - the hand-overs go in front of the plan;
 - the copy ends where the host's bytes end.
 
-Both pipelines and both backends share the code. For Qwen4 it is the same work with a smaller copy, 3 MiB less
-a round (the first point of [the TensorRT study](../studies/tensorrt-llm.md#1-the-inbox)). It gets
-an A B A B of its own.
+Both pipelines and both backends share the code. For Qwen4 it is the same work with a smaller copy,
+3 MiB less a round (the first point of [the TensorRT
+study](../studies/tensorrt-llm.md#1-the-inbox)). It gets an A B A B of its own.
 
 **K and V beyond VRAM.** The picks decide which far cells a row reads, as today: the lists are the
 same. Two units come apart:
 
 - The copies of far cells in VRAM hold blocks of 4 cells (`FAR_BLOCK_CELLS`), whatever the indexer
-  picks. The load prices a copy at the indexer's block (`load/mixture.rs`), so for
-  single cells it would count a quarter of the bytes. `worth::FarCopies` gets both units: `pick_cells` for the
+  picks. The load prices a copy at the indexer's block (`load/mixture.rs`), so for single cells it
+  would count a quarter of the bytes. `worth::FarCopies` gets both units: `pick_cells` for the
   number of slots, `copy_cells` for their bytes.
-- A miss brings four cells for one that is read. The gain is less by
-  `(1 - kept) * reads * (copy_cells / pick_cells - 1)` times what a cell takes over the link, which the
-  load has measured. For Qwen4 the factor is 0, and the choice stays the same number.
+- A miss brings four cells for one that is read. The gain is less by `(1 - kept) * reads *
+  (copy_cells / pick_cells - 1)` times what a cell takes over the link, which the load has measured.
+  For Qwen4 the factor is 0, and the choice stays the same number.
 - `near_price` measures a far cell with picks of the shape's block, so its price is right already.
-  `FAR_KEPT` was measured on the 35B. How long the picks of single cells stay is for the lane with the
-  real file; the counters are there.
+  `FAR_KEPT` was measured on the 35B. How long the picks of single cells stay is for the lane with
+  the real file; the counters are there.
 
 **Prompt cache and checkpoints.** Keys lie in the pages, one a cell, and go where the page goes. A
-page of 128 cells has 32 KiB of them in f16 a layer, against 8 for Qwen4. A checkpoint holds
-nothing of the indexer. A sequence may be cut at any cell, not only where a block ends.
+page of 128 cells has 32 KiB of them in f16 a layer, against 8 for Qwen4. A checkpoint holds nothing
+of the indexer. A sequence may be cut at any cell, not only where a block ends.
 
 **The draft block** (MTP) is a layer of the same kind with its own keys. Nothing here is new for it.
 
@@ -245,11 +263,12 @@ nothing of the indexer. A sequence may be cut at any cell, not only where a bloc
 
 | Change | Bits | Plans | Speed, and how it is kept |
 | --- | --- | --- | --- |
-| The key of a score | same picks | none | three instructions a score, once where scores are in registers |
-| Weights | same scores (times 1.0) | none | one multiplication a head and key, four registers a thread |
-| Rounds | same launches: 513 picks need none | none | the chunk kernel holds eight picks a thread in place of five |
-| The window's flag | same | none | one branch an item |
+| The key of a score | same picks | none | within the noise of the probe |
+| Weights | its kernels are not touched | none | a compiled form, since a plain argument cost up to 80 % |
+| Rounds | same launches: 513 picks need none | none | within the noise; the round is a kernel of its own |
+| The window's flag | same | none | one branch an item; to be measured |
 | Rows of scores | 256 as before | the golden plans hold it | none |
+| Chunks for many long rows | same picks | none | faster past 131 072 cells |
 | Ranges out of the copy | same | the inbox keeps its size on the device | faster |
 
 What holds it:
@@ -257,14 +276,27 @@ What holds it:
 - `tests/golden/mixture-plans.txt` and the pinned plans of the dense pipeline, unchanged;
 - the tests that hold the scores' bits to `kernel_score` and the picks to `select_cells`
   (`crates/cuda/tests/q4.rs`), unchanged;
-- `qsa_select_bench` old against new, and A B A B of the 35B under the exclusive lock: decode at 128K
-  and 512K, and a cold prompt. **A commit that loses more than the noise there becomes a compiled form of its
-  own** (a template argument, one source) before anything else is built on it.
+- `qsa_select_bench` old against new, and A B A B of the 35B under the exclusive lock: decode at
+  128K and 512K, and a cold prompt. A commit that loses more than the noise there gets a compiled
+  form before anything else is built on it.
 
 ## The probe
 
-Queued when this was written: `qsa_select_bench` with a prototype of the key, the weights and the
-rounds against the kernels of today, on the RTX 4070 and the RTX 3060.
+A prototype of the key, the rounds and the weights, timed with `qsa_select_bench` against the
+kernels of today (2026-12-26, one shared GPU job each, so a guide and not the A B A B;
+[experiments/indexer-kinds.md](../experiments/indexer-kinds.md)):
+
+- **Right.** Every pick was the sort's: 1 to 64 rows, 5000 to 1 000 000 single cells, 60 to 88 % of
+  the scores negative, and 32 heads with 512 picks.
+- **Free for Qwen4** as far as a shared job shows: scores and selections within 2 % from 131 072 to
+  524 288 cells, on both cards, and the runs of one build lie further apart than that.
+- **What single cells cost a decode row on 8 layers**, scores and selection: on the RTX 4070 1.0 ms
+  at 128K and 5.2 ms at a million, on the RTX 3060 1.7 and 9.0. The scores are nine tenths of it at
+  a million: they read every key, 256 bytes a cell.
+- **Chunks for 64 rows** take 145 us in place of 285 for Qwen4 at 524 288 cells on the RTX 4070, 304
+  in place of 637 on the RTX 3060.
+
+The prototype is a patch in the lane's notes and is not committed.
 
 ## Tests
 
@@ -276,7 +308,7 @@ rounds against the kernels of today, on the RTX 4070 and the RTX 3060.
 | Zero | Cells that no head likes under negative weights: `0.0` and `-0.0` mixed, the K-th score on that plateau. The lower cells win |
 | Rounds | 2048 picks at 32 768, 32 769, 131 072, 131 073, 262 145 and 1 048 576 cells, scores of few levels, a short row beside a long one in one launch |
 | Weights | 4 x 128, 8 x 128, 32 x 128; groups of 1, 3, 4 and 64 rows; the scores within 1e-5 of the reference, and a row alone and in company bit for bit |
-| No weights | The bits of `kernel_score` |
+| No weights | The bits of `kernel_score`; the launch is the plain form's |
 | Keys | Layer norm with a bias and an epsilon of its own; a constant key, which is its bias; blocks of one through windows, rejections, a replay and a tree's commit |
 | Backends | `q4_traits` runs the same step through both, `q4_twins` holds the shapes equal |
 
@@ -286,16 +318,17 @@ dropped, all negative scores alike, `-0.0` below `0.0`, the mean left in the key
 **In the pipelines, on small made-up models:**
 
 - **A whole file with single cells.** The reader of `qwen4exp` takes a compress ratio of 1 already,
-  and so does its reference. One case more in `synthetic/cases.rs`, dense and as a mixture, takes blocks of one
-  through every suite there is: placements, K and V in RAM, the prompt cache, windows, graphs.
+  and so does its reference. One case more in `synthetic/cases.rs`, dense and as a mixture, takes
+  blocks of one through every suite there is: placements, K and V in RAM, the prompt cache, windows,
+  graphs.
 - **The weighted kind through a changed description** (`HeldTo::Description`), on a model of one
-  residual stream, held to the reference that reads the description. That reference learns an indexer:
-  both scores, both norms, both places of the query's norm.
-- **The made-up Mistral 5 Nano** runs when its other parts do. Its suite then covers this lane without
-  a line, with eight heads. The real file has four, so the case above has four.
+  residual stream, held to the reference that reads the description. That reference learns an
+  indexer: both scores, both norms, both places of the query's norm.
+- **The made-up Mistral 5 Nano** runs when its other parts do. Its suite then covers this lane
+  without a line, with eight heads. The real file has four, so the case above has four.
 
-A pick may differ from the reference's only near the edge: within 0.02 of the scores' RMS from the K-th, as
-Qwen4's tests have it.
+A pick may differ from the reference's only near the edge: within 0.02 of the scores' RMS from the
+K-th, as Qwen4's tests have it.
 
 ## The commits
 
@@ -304,30 +337,32 @@ Lines are estimates, code and tests apart. Each is measured or tested alone.
 | # | Commit | Code | Tests | State |
 | --- | --- | ---: | ---: | --- |
 | 1 | `ares-cuda, ares-vulkan`: the selection orders negative scores | 30 | 150 | |
-| 2 | `ares-cuda`: 2048 picks from long rows in rounds of chunks | 110 | 120 | |
-| 3 | `ares-cuda, ares-gpu, ares-vulkan`: a weight for each head in the block scores | 130 | 200 | |
+| 2 | `ares-cuda`: 2048 picks from long rows in rounds of chunks | 120 | 120 | |
+| 3 | `ares-cuda, ares-gpu, ares-vulkan`: a weight for each head in the block scores | 160 | 200 | |
 | 4 | The same crates: keys with a layer norm, a window without queries, no carry for blocks of one | 100 | 160 | |
 | 5 | The same crates: the layer norm of f32 rows belongs to the shared kernels | 90, moved | 40 | |
 | 6 | `ares-model`: blocks of one cell, their rows of scores, a made-up file with them | 60 | 80 | |
 | 7 | `ares-model`: the indexer's score and norms are kinds of the description | 260 | 220 | |
 | 8 | `ares-gpu, ares-model`: a step does not send the ranges the device writes | 90 | 60 | |
 | 9 | `ares-runtime, ares-server`: copies of far cells and picks have units of their own | 50 | 60 | |
-| 10 | `ares-vulkan`: long rows in chunks, if measured faster | 150 | 40 | |
-| 11 | This page, `pipelines.md`, `kernels.md`, `vulkan.md`, `CHANGELOG.md` | | | |
+| 10 | `ares-cuda`: the long rows of a prompt in chunks | 20 | 30 | |
+| 11 | `ares-vulkan`: long rows in chunks, if measured faster | 150 | 40 | |
+| 12 | This page, `kernels.md`, `vulkan.md`, `CHANGELOG.md`, with the commits they belong to | | | |
 
-After 1 to 3 comes the A B A B of the 35B. 8 and 10 have their own. 8 and 9 do not depend on the
-others. About 1000 lines of code, and as many of tests.
+After 1 to 4 comes the A B A B of the 35B. 8, 10 and 11 change what Qwen4 runs and have their own.
+8, 9 and 10 do not depend on the kinds. About 1100 lines of code, and as many of tests.
 
-**Beside the other lanes.** `experts/router-kinds` changes `mixture/part*` and `pipeline/shape.rs` for the
-experts and has a `Score` of its own for the router there: the two meet in the description, not in a kernel. `cuda/fused-kernels` adds to
-`crates/cuda/src/q4.rs` around the mixers and leaves the indexer's kernels alone.
+**Beside the other lanes.** `experts/router-kinds` changes `mixture/part*` and `pipeline/shape.rs`
+for the experts and has a `Score` of its own for the router there: the two meet in the description,
+not in a kernel. `cuda/fused-kernels` adds to `crates/cuda/src/q4.rs` around the mixers and leaves
+the indexer's kernels alone.
 
 ## What is left to others
 
-**The lane that brings Mistral 5 Nano:** its row in the table and the filling of the fields above from
-`nemochonk::Config` and `Weights`; attention without gate, norms and rotation in the mixture; the f32
-form of the half's input from its stream read; how its picks spread on real text, how many of its
-scores are negative, whether copies of far cells pay; its speed.
+**The lane that brings Mistral 5 Nano:** its row in the table and the filling of the fields above
+from `nemochonk::Config` and `Weights`; attention without gate, norms and rotation in the mixture;
+the f32 form of the half's input from its stream read; how its picks spread on real text, how many
+of its scores are negative, whether copies of far cells pay; its speed.
 
 **The lane that brings DeepSeek.** Done here for it: the weighted score at 32 x 128, 512 picks of
 single cells, the order of negative scores. The rest goes here:
@@ -342,7 +377,11 @@ single cells, the order of negative scores. The rest goes here:
 | Queries from the low-rank query, keys from the compressor's latent | `QueryNorm::None`; its own part, not the window's |
 | The window of 128 cells beside the list | The attention's plan: dense items beside listed ones |
 
-**Later, for speed, each with its own A B A B:** scores on the tensor cores for prompts (llama.cpp's
-`lightning_indexer_kernel_mma` and Strata's `k_dsa_indexer_scores_tc`, both MIT, have the shape);
-a threshold from a sample that picks a row in one reading (Basalt's `sdsa_sampled.cuh`, MIT), in place of the
-chunks and not beside them; index keys in the 8 bits the model was trained with.
+**Scores on the tensor cores** belong to DeepSeek's lane, which cannot do without them, and then
+serve the prompts of the others. llama.cpp's `lightning_indexer_kernel_mma` and Strata's
+`k_dsa_indexer_scores_tc` (both MIT) have the shape, and #555 has one for exactly 32 x 128
+(`ares_ds4_indexer_score`; ghasty3's, to be credited if it is taken).
+
+**Later, for speed, each with its own A B A B:** a threshold from a sample that picks a row in one
+reading (Basalt's `sdsa_sampled.cuh`, MIT), in place of the chunks and not beside them; index keys
+in the 8 bits the model was trained with.

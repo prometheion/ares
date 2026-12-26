@@ -76,6 +76,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`load-and-stop.md`](experiments/load-and-stop.md) | a model loaded again in the same process, a stop while Flash-Next's tiers fill, a first start on Vulkan |
 | [`lora.md`](experiments/lora.md) | LoRA adapters on the 27B: load, unload, VRAM and the cost of unused and active rank-16 and rank-64 adapters |
 | [`qwen4-35b.md`](experiments/qwen4-35b.md) | Qwen4-35B-A3B against the reference, its MTP block, speed and memory by placement, images |
+| [`indexer-kinds.md`](experiments/indexer-kinds.md) | a prototype of weighted scores, signed order and rounds of chunks in the indexer's kernels, against Qwen4's |
 | [`draft-vocab.md`](experiments/draft-vocab.md) | the ready draft vocabularies against the fork's list and none |
 | [`blackwell.md`](experiments/blackwell.md) | the RTX 5060 Ti (sm_120): the GPU suite, what it measures at load, the self-check |
 | [`decisions.md`](experiments/decisions.md) | decisions (Jev mode) against the CPU reference and greedy generation; decisions per second on the 27B |
