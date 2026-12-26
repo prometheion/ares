@@ -38,16 +38,24 @@ Ares aims at the cost per user: more users and more models on the machine you ha
 
 ### Measured
 
-How much faster or slower Ares is than the other engine on the same machine, model and budget:
-prompt and decode for one request, and the turns four coding agents finish while they work at the
-same time. Filled in for the first release; every number is in [Results](docs/user/results.md).
+Ares beside the other engine on the same machine and model, and for the mixtures with about the same RAM:
+prompt and decode in tokens a second for one request, and the turns a minute that four coding agents finish
+while they work at the same time (short replies, prompts of up to 10K to 29K tokens).
 
-| Setup | Against | Prompt | Decode | Four agents | Memory |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B Q8, one RTX 4070 12 GB, about 22 GB of RAM | Strata | | | | |
-| Qwen3.8-Flash-Next IQ2_XS, one RTX 4070 12 GB, about 22 GB of RAM | Strata | | | | |
-| Qwen3.8-27B Q4_K_S, RTX 4070 + RTX 3060 | llama.cpp | | | | |
-| Qwen3.8-27B Q4_K_S, one RTX 4080 16 GB | llama.cpp | | | | |
+| Setup | Engine | Prompt | Decode | Four agents |
+| --- | --- | ---: | ---: | ---: |
+| Qwen4-35B-A3B Q8, one RTX 4070 12 GB, about 22 GB of RAM | **Ares** | **1571** | **40.1** | **7.2** |
+| | Strata | 501 | 6.7 | 1.3 |
+| Qwen3.8-Flash-Next IQ2_XS, one RTX 4070 12 GB, about 22 GB of RAM | **Ares** | **895** | **28.7** | **5.2** |
+| | Strata | 216 | 17.2 | 1.1 |
+| Qwen3.8-27B Q4_K_S, RTX 4070 + RTX 3060 | **Ares** | 1073 | **57.3** | **19.0** |
+| | llama.cpp | **1166** | 38.4 | 14.4 |
+
+In the first two setups a part of the experts does not fit in VRAM and RAM together and is read from the
+SSD, so its speed counts for both engines. On the 35B and the 27B the two engines ran some hours apart on the
+same day. With a smaller quant that fits, Strata is ahead of Ares.
+[Results](docs/user/results.md#what-the-numbers-rest-on) has those numbers, the settings of each engine and
+more setups.
 
 vLLM and SGLang are a different kind of engine: they are built for GPU servers and hold the model
 in VRAM by default, with offload to RAM as an option and no SSD tier for experts.
