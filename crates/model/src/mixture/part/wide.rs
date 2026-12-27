@@ -300,6 +300,13 @@ impl<B: MixtureGpu> Part<B> {
         !Self::is_wide(rows) || self.wide_state.as_ref().is_none_or(|w| w.int8 || !w.f16)
     }
 
+    /// Whether a product of a step of `rows` rows with `m` reads its rows in the int8 layout: for
+    /// the codes ([`Part::wide_int8`]), or with a float matrix for the f32 values behind them,
+    /// which nothing else writes where every quantized matrix of the part reads f16 rows.
+    pub(super) fn reads_int8(&self, rows: u32, m: &Mat) -> bool {
+        self.wide_int8(rows) || is_float(m.ty)
+    }
+
     /// `y = m x` for the `rows` rows of a wide step. `act` is the rows in the int8 layout
     /// (the layout of `Kernels::quantize_activations`, with the f32 values as its last
     /// section) that a fused kernel wrote: the buffer of the mixed input or the one of the

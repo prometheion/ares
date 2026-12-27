@@ -114,7 +114,7 @@ impl<B: MixtureGpu> Part<B> {
                 let out = self.at(s.out_f16);
                 self.layers.hidden_f16(stream, activation, sg, su, out, rows, shared.up.n_out)?;
             }
-            if self.wide_int8(rows) {
+            if self.reads_int8(rows, &shared.down) {
                 let n = rows * shared.up.n_out;
                 self.layers.hidden_quant(stream, activation, sg, su, self.at(s.act), n)?;
             }
