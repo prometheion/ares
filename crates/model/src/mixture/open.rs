@@ -73,7 +73,8 @@ pub(super) fn slot_room(free: u64, layout: &Layout, c: &Config, opts: &ModelOpti
 }
 
 /// The plan of the store of `layout`, placed as `placement`, for `vram` bytes
-/// of slots on each device and `ram` bytes of the tier in host memory: the rows of a decode step, the experts a
+/// of slots on each device and `ram` bytes of the tier in host memory (and the most of them the
+/// devices reach): the rows of a decode step, the experts a
 /// row picks, the free slots kept per layer, whether the CPU computes what no
 /// slot holds, and, for parts that run wide steps, the transit slots and the
 /// staging that `room` (each device's [`slot_room`]) has space for; `largest` is the most bytes
@@ -87,13 +88,14 @@ pub(super) fn store_config(
     placement: &Placement,
     reader: &Reader,
     vram: Vec<u64>,
-    ram: u64,
+    (ram, ram_visible): (u64, u64),
     room: &[u64],
     largest: Vec<u64>,
 ) -> StoreConfig {
     let rows = opts.part.max_rows.min(MAX_BATCH);
     let mut config = StoreConfig::new(rows, c.experts().used as u32, vram, ram);
     config.largest_buffer = largest;
+    config.ram_visible = ram_visible;
     if let Some(reserve) = opts.reserve {
         config.vram_reserve = reserve;
     }

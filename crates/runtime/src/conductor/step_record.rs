@@ -318,11 +318,24 @@ impl Conductor {
     /// a level on SSD: without one the drain writes nothing and the places go
     /// with the engine, so every unload would pay for a copy thrown away.
     pub(super) fn copies_alone(&mut self) {
-        if !self.cache.as_ref().is_some_and(Cache::has_saves_for_the_drive) {
-            return;
+        if self.cache.as_ref().is_some_and(Cache::has_saves_for_the_drive) {
+            self.record_alone();
         }
+    }
+
+    /// Runs a record without rows: the start of a step alone, with the commit of the step
+    /// before, what the model's drafter follows of it, and the copies that wait for a record.
+    /// As before any record, what leaves the devices has left, and a save whose place finds no
+    /// room in the RAM limit is given up.
+    pub(super) fn record_alone(&mut self) {
         self.parts.clear();
         self.inner.clear();
+        if let Some(cache) = &mut self.cache {
+            cache.settle_leaving(&mut self.pool, &mut *self.exec);
+        }
+        if let Err(message) = self.make_room() {
+            return self.fail(message);
+        }
         let used = match self.write_record(RecordKind::Round { pause_ms: 0 }) {
             Ok(used) => used,
             Err(message) => return self.fail(message),

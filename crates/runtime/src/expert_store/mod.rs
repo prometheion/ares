@@ -87,6 +87,7 @@ mod pool;
 mod profile;
 mod region;
 mod scratch;
+mod staged;
 mod tier;
 mod transit;
 mod vram;
@@ -198,8 +199,10 @@ pub struct StoreConfig {
     pub top_k: u32,
     /// Bytes of VRAM for expert slots, per device.
     pub vram_bytes: Vec<u64>,
-    /// Bytes of page-locked RAM for the tier in host memory.
+    /// Bytes of RAM for the tier in host memory, and the most of them that are memory the devices
+    /// reach, which staging takes its slots from.
     pub ram_bytes: u64,
+    pub ram_visible: u64,
     /// Free slots kept per layer in VRAM for experts that arrive before
     /// their layer runs.
     pub vram_reserve: usize,
@@ -266,6 +269,7 @@ impl StoreConfig {
             top_k,
             vram_bytes,
             ram_bytes,
+            ram_visible: u64::MAX,
             vram_reserve: Self::VRAM_RESERVE,
             read_lanes: 8,
             heat_decay: Self::HEAT_DECAY,
@@ -526,6 +530,9 @@ pub struct StoreStats {
     /// Experts copied into VRAM slots.
     pub uploads: u64,
     pub upload_bytes: u64,
+    /// Uploads, into those slots or into transit, of experts in ordinary memory, which went
+    /// through staging (`staged.rs`).
+    pub staged_uploads: u64,
     /// Misses the devices read where they lie in RAM (`far.rs`), and records published for
     /// them.
     pub far_reads: u64,
@@ -706,6 +713,8 @@ pub struct ExpertStore<D: SlotDevice> {
     /// The experts the devices read where they lie in RAM (`far.rs`).
     far: far::Far,
     transit: Transit,
+    /// The copies of the tier's ordinary memory that go through staging (`staged.rs`).
+    staged: staged::Staged,
     pieces: Pieces,
     /// The running step's windows that verify drafts, and the rows left.
     windows: windows::Windows,
@@ -1042,6 +1051,12 @@ impl StorePlan {
             .map(|((_, bytes), _)| *bytes as usize)
             .max()
             .unwrap_or(0);
+        if config.ram_visible < config.ram_bytes {
+            // The tier goes on past what the devices reach: its copies need staging, also on a
+            // device without wide steps, which has no transit.
+            let largest = ram_layers.iter().map(|(_, bytes)| *bytes as usize).max().unwrap_or(0);
+            transit.stage_slots = staged::staging(&transit, largest, config.ram_visible);
+        }
         let ram_budget =
             config.ram_bytes.checked_sub(transit.stage_len() as u64).ok_or_else(|| {
                 plan_error(format!(
@@ -1161,6 +1176,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             hybrid: None,
             far: far::Far::new(devices.len(), layers.len(), n_experts, config.top_k as usize),
             transit: Transit::new(transit),
+            staged: staged::Staged::new(devices.len()),
             pieces,
             windows: windows::Windows::default(),
             read_ms: mean::Mean::default(),
@@ -1185,6 +1201,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             ram,
             heat,
         };
+        store.pieces.ordinary = store.can_stage();
         store.settle_pieces()?;
         store.settle_vram_pieces()?;
         Ok(store)
@@ -1607,12 +1624,12 @@ impl<D: SlotDevice> ExpertStore<D> {
         }
 
         // Copies the devices have done.
-        for (device, queue) in (0..self.devices.len()).flat_map(|d| [(d, 0), (d, 1)]) {
-            while let Some((mark, op)) = self.device_ops[device][queue].front().copied() {
+        for device in 0..self.devices.len() {
+            while let Some((mark, op)) = self.device_ops[device][0].front().copied() {
                 if !self.devices[device].passed(mark)? {
                     break;
                 }
-                self.device_ops[device][queue].pop_front();
+                self.device_ops[device][0].pop_front();
                 match op {
                     DeviceOp::Upload { layer, swap } => {
                         self.vram.sets[layer].commit(&swap);
@@ -1626,9 +1643,10 @@ impl<D: SlotDevice> ExpertStore<D> {
                     DeviceOp::Promotion { layer, swap } => {
                         self.upload_done(device, Some((layer, swap)));
                     }
-                    DeviceOp::Demote { layer, swap } => self.ram.sets[layer].commit(&swap),
+                    DeviceOp::Demote { .. } => unreachable!("a copy down is in the other queue"),
                 }
             }
+            self.settle_down(device)?;
         }
 
         // What is wanted: done, or one stage further.
@@ -1782,10 +1800,8 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// The address of matrix `part` of the expert in RAM slot `local` of
     /// `layer`: the start of its read buffer.
     fn ram_part(&self, layer: usize, local: u32, part: usize) -> *mut u8 {
-        let g = &self.layers[layer];
-        let pool = self.ram.pool_of[layer];
-        let at = self.pieces.layout.slot_at(pool, self.ram.slot(layer, local)) + g.ram_bases[part];
-        let len = ram_matrix_bytes(g.lens[part], self.block);
+        let at = self.ram_offset(layer, local, part);
+        let len = ram_matrix_bytes(self.layers[layer].lens[part], self.block);
         // The offset is inside the region: the plan sized the pools and `new` checked the
         // region against it.
         self.region.at(at, len)
@@ -1980,6 +1996,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         if ram.contains(expert)
             || ram.is_loading(expert)
             || self.heat.layer(layer)[expert as usize] <= 0.0
+            || !self.wait_for_stages(layer)?
         {
             return Ok(());
         }
@@ -2002,23 +2019,27 @@ impl<D: SlotDevice> ExpertStore<D> {
             // The bytes go where a read of the expert would put them.
             let span = self.reader.span(range.file, range.offset, range.len)?;
             self.ram_skip[pool][ram_slot as usize][part] = span.skip as u32;
-            // SAFETY: the destination is this RAM slot's part, loading until
-            // the mark below is passed, so nobody else touches it.
-            unsafe {
-                let dst = self.ram_part(layer, swap.slot, part).add(span.skip);
-                self.devices[g.device].download(
-                    g.device_pool,
-                    slot,
-                    g.offsets[part],
-                    dst,
-                    g.lens[part],
-                )?;
-            }
-            self.stats.demote_bytes += g.lens[part] as u64;
         }
+        self.fetch(layer, swap, slot)?;
+        self.stats.demote_bytes += g.expert_bytes();
         let mark = self.devices[g.device].mark(true)?;
         self.device_ops[g.device][1].push_back((mark, DeviceOp::Demote { layer, swap }));
         self.stats.demotions += 1;
+        Ok(())
+    }
+
+    /// Takes the copies down that `device` has done: their experts are in their RAM slots.
+    fn settle_down(&mut self, device: usize) -> Result<(), StoreError> {
+        while let Some((mark, op)) = self.device_ops[device][1].front().copied() {
+            if !self.devices[device].passed(mark)? {
+                break;
+            }
+            self.device_ops[device][1].pop_front();
+            if let DeviceOp::Demote { layer, swap } = op {
+                self.fetched(layer, swap)?;
+                self.ram.sets[layer].commit(&swap);
+            }
+        }
         Ok(())
     }
 

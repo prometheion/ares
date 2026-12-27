@@ -497,7 +497,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             &self.placement,
             &reader,
             vram,
-            ram_start,
+            (ram_start, ram.experts_visible_most().unwrap_or(u64::MAX)),
             &build.room,
             build
                 .devices
@@ -572,6 +572,12 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             for line in &lines {
                 log(line);
             }
+        }
+        if let Some(log) = &self.log
+            && let Some(most) = ram.experts_visible_most().filter(|most| *most < reach)
+            && !store.can_stage()
+        {
+            log(&ends_at_the_cap_line(most, reach));
         }
         let ram_fixed = store.ram_fixed_bytes();
         self.lend(build, &store)?;
@@ -999,7 +1005,7 @@ fn balance_line(moved: &Balanced, ordinal: Option<u32>) -> String {
 /// (#246, #501).
 fn shrink_line(shrink: &RamShrink, kept: ares_runtime::Kept) -> String {
     use ares_core::units::Bytes;
-    let RamShrink { pieces, bytes, held, target, at_floor } = *shrink;
+    let RamShrink { pieces, bytes, held, target, at_floor, visible } = *shrink;
     let floor = if at_floor { "; it is at its floor and keeps the rest" } else { "" };
     let conversations = match (kept.far + kept.own, kept.conversations) {
         (0, _) => String::new(),
@@ -1010,12 +1016,33 @@ fn shrink_line(shrink: &RamShrink, kept: ares_runtime::Kept) -> String {
             Bytes(kept.far + kept.own),
         ),
     };
+    let to = match visible {
+        true => {
+            "to what else the engine keeps in the memory the devices reach, whose cap is full \
+             (its place in ordinary RAM is taken next)"
+        }
+        false => "back to the machine",
+    };
     format!(
-        "the tier of experts in RAM gave {pieces} piece(s), {}, back to the machine: it holds {} \
-         and may hold {}{floor}{conversations}",
+        "the tier of experts in RAM gave {pieces} piece(s), {}, {to}: it holds {} and may hold \
+         {}{floor}{conversations}",
         Bytes(bytes),
         Bytes(held),
         Bytes(target),
+    )
+}
+
+/// The log line of a tier of experts that takes no ordinary RAM past the `most` bytes the devices
+/// reach, though it can use `want`: staging would take too much of them ([`ExpertStore::can_stage`]).
+/// The plan of the load, which does not know the staging, said it would.
+fn ends_at_the_cap_line(most: u64, want: u64) -> String {
+    use ares_core::units::Bytes;
+    format!(
+        "the tier of experts ends at the {} of RAM the devices reach, of the {} it can use, and \
+         takes no ordinary RAM as the plan has it: the page-locked buffers its copies from there \
+         need would take more than an eighth of it. The other experts are read from the drive",
+        Bytes(most),
+        Bytes(want),
     )
 }
 
@@ -1028,6 +1055,13 @@ pub(super) fn meeting<B: MixtureGpu>(n: usize) -> Meeting<Build<B>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_line_of_a_tier_without_staging_says_where_it_ends() {
+        let line = ends_at_the_cap_line(1 << 30, 5 << 30);
+        assert!(line.contains("1.00 GiB") && line.contains("5.00 GiB"), "{line}");
+        assert!(line.contains("no ordinary RAM"), "{line}");
+    }
+
     /// The tier says for whom it gave way, where that is the prompt cache: a conversation that
     /// holds nothing the tier could have had is not named.
     #[test]
@@ -1038,6 +1072,7 @@ mod tests {
             held: 1 << 30,
             target: 1 << 30,
             at_floor: false,
+            visible: false,
         };
         let kept = |far| ares_runtime::Kept {
             conversations: 3,

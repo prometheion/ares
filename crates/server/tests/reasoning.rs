@@ -334,27 +334,6 @@ async fn an_effort_the_template_refuses_is_its_default_for_high_and_refused_else
     assert!(variables.contains(&("reasoning_effort".to_owned(), Json::String("high".into()))));
 }
 
-/// Muse Glimmer's channel framing, as its template declares it.
-fn channel_thinking() -> ThinkingFormat {
-    ThinkingFormat {
-        start: " to=self<|message|>".into(),
-        end: "<|eom|>".into(),
-        prompt_on: "<|start|>assistant".into(),
-        prompt_off: "<|start|>assistant".into(),
-        on_by_default: true,
-        effort: false,
-        refused_efforts: Vec::new(),
-        channels: Some(ares_api::ChannelFormat {
-            prompt: "<|start|>assistant".into(),
-            recipient: " to=".into(),
-            message: "<|message|>".into(),
-            channel_end: "<|eom|>".into(),
-            turn_end: "<|eot|>".into(),
-            reasoning: "self".into(),
-        }),
-    }
-}
-
 /// A channeled template cannot bind structured output with a grammar: the channel
 /// headers and separators are control tokens, and the self channel is optional.
 #[tokio::test]

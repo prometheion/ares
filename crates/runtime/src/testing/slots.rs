@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use ares_cuda::FarExpert;
 
+use super::CappedLocker;
 use crate::expert_store::{SlotDevice, StoreError};
 
 enum HostOp {
@@ -90,6 +91,8 @@ pub struct HostSlots {
     /// since the store last asked.
     link: f64,
     uploaded: u64,
+    /// Whose pieces of ordinary memory the device does not reach.
+    reach: Option<CappedLocker>,
 }
 
 impl std::fmt::Debug for HostSlots {
@@ -123,6 +126,7 @@ impl HostSlots {
             far_dirty: Vec::new(),
             link: 1e9,
             uploaded: 0,
+            reach: None,
         }
     }
 
@@ -133,6 +137,17 @@ impl HostSlots {
         self.far = Some(tables.clone());
         self.far_mirror = tables;
         self
+    }
+
+    /// The device reaches no ordinary memory of `locker`: a copy from or to it fails the test.
+    pub fn reaches(&mut self, locker: &CappedLocker) {
+        self.reach = Some(locker.clone());
+    }
+
+    fn assert_reaches(&self, at: *const u8, len: usize) {
+        if let Some(locker) = &self.reach {
+            assert!(!locker.is_ordinary(at, len), "the device was given ordinary memory");
+        }
     }
 
     /// The link brings `per_second` bytes a second by the device's clock
@@ -335,6 +350,7 @@ impl SlotDevice for HostSlots {
         src: *const u8,
         len: usize,
     ) -> Result<(), StoreError> {
+        self.assert_reaches(src, len);
         let at = (u64::from(slot) * self.pools[pool].1 + offset) as usize;
         // An upload into a slot whose old bytes are still on their way out
         // waits for that copy, as on a device.
@@ -353,6 +369,7 @@ impl SlotDevice for HostSlots {
         dst: *mut u8,
         len: usize,
     ) -> Result<(), StoreError> {
+        self.assert_reaches(dst, len);
         let at = (u64::from(slot) * self.pools[pool].1 + offset) as usize;
         self.push_down(HostOp::Download { pool, at, dst, len });
         Ok(())

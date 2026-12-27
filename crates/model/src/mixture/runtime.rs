@@ -820,6 +820,11 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         Some((vram, ram, ram_bytes))
     }
 
+    /// Of the RAM tier, the slots in ordinary memory, which no device reaches, and their bytes.
+    pub fn ordinary_slots(&self) -> Option<(usize, u64)> {
+        Some(self.flow.get()?.lock_feed().store.ordinary_slots())
+    }
+
     /// What the expert store measured of serving a miss on this machine: per
     /// pair of types of the experts (gate and up, down), the seconds a CPU job
     /// takes per (expert, row) pair for one row and for eight, and per device
@@ -1183,6 +1188,15 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         if let Some(flow) = self.flow.get() {
             flow.idle();
         }
+    }
+
+    /// The MTP block follows the rows of a step at the start of the next record, from the
+    /// residual the step left: in a step wider than the parts' own scratch that lies in the
+    /// VRAM the expert slots lent, which goes back when the engine idles. (A pass copies the
+    /// rows its block has not followed to the own scratch.)
+    fn follow_is_due(&self) -> bool {
+        self.mtp.is_some()
+            && self.flow.get().is_some_and(|f| f.on_loan.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn measuring(&self, on: bool) {

@@ -20,6 +20,13 @@
 //! step that gave up pieces of two pools may find room for one of them right
 //! away.
 //!
+//! **Ordinary memory.** Where the memory the devices reach has a limit of its own (the host heap
+//! on Vulkan, #568), a piece it has no room for lies in ordinary memory: locked last, given up
+//! first. The tier then has a second bound ([`ExpertStore::set_visible_target`]) on the pieces the
+//! devices reach: when K and V need their memory, one of those goes, and comes back as an
+//! ordinary one. The CPU computes from either kind; a copy between a device and an
+//! ordinary piece goes through staging (`staged.rs`).
+//!
 //! **Which experts go.** The slots of a piece belong to a few layers and hold
 //! whatever was read into them. Giving the piece up as it lies would take
 //! everything from those layers and nothing from the others, and it would
@@ -162,6 +169,9 @@ pub struct RamShrink {
     pub target: u64,
     /// It holds more than it may and has nothing left to give.
     pub at_floor: bool,
+    /// The memory the devices reach was what it held too much of
+    /// ([`ExpertStore::set_visible_target`]).
+    pub visible: bool,
 }
 
 #[derive(Debug)]
@@ -169,8 +179,11 @@ pub(super) struct Pieces {
     pub layout: Layout,
     /// Per RAM pool and slot: its memory is locked and a layer has it.
     live: Vec<Vec<bool>>,
-    /// The bytes the tier may hold.
+    /// The bytes the tier may hold, and of those the bytes the devices reach.
     target: u64,
+    visible_target: u64,
+    /// Whether a piece may lie in ordinary memory: the store has the staging for its copies.
+    pub ordinary: bool,
     /// Given up and not yet returned to the system.
     released: Vec<Released>,
     /// Bytes wait to be given up: no read is started for a guess.
@@ -185,6 +198,8 @@ impl Pieces {
             layout,
             live: ram.pools.iter().map(|pool| vec![true; pool.slots as usize]).collect(),
             target: u64::MAX,
+            visible_target: u64::MAX,
+            ordinary: false,
             released: Vec::new(),
             shrinking: false,
             at_floor: false,
@@ -197,14 +212,15 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// others from their layers: the end of [`ExpertStore::new`].
     pub(super) fn settle_pieces(&mut self) -> Result<(), StoreError> {
         if let Some(stage) = self.pieces.layout.stage {
-            self.region.lock(stage)?;
+            // The devices copy from staging: never ordinary memory.
+            self.region.lock(stage, false)?;
         }
         for piece in self.pieces.layout.order() {
             let len = self.region.span(piece).1;
             // A piece the books have no room for is left out like one the
             // start does not reach.
             if self.region.locked_bytes() + len > self.region.start()
-                || self.region.lock(piece).is_err()
+                || self.region.lock(piece, self.pieces.ordinary).is_err()
             {
                 break;
             }
@@ -213,7 +229,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         // without is locked whatever the start says.
         for piece in (0..self.region.n_pieces()).rev() {
             if !self.region.is_locked(piece) && !self.vacate(piece) {
-                self.region.lock(piece)?;
+                self.region.lock(piece, self.pieces.ordinary)?;
             }
         }
         self.pieces.target = self.region.locked_bytes() as u64;
@@ -254,6 +270,14 @@ impl<D: SlotDevice> ExpertStore<D> {
         self.pieces.at_floor
     }
 
+    /// What the tier holds, where that is more than it may and it has nothing left to give: its
+    /// floor for now ([`crate::PinnedRam::experts_floor`]). `None` where it lacks only what it
+    /// should give of the devices' memory: that part can give no more, the rest still can.
+    pub fn ram_floor(&self) -> Option<u64> {
+        let held = self.region.locked_bytes() as u64;
+        (self.pieces.at_floor && held > self.pieces.target).then_some(held)
+    }
+
     /// Forgets that the tier found nothing more to give: it tries again at
     /// the next [`ExpertStore::shrink_ram`]. A slot that was busy (on its way
     /// somewhere, or set aside) may be free since, so the floor the tier found
@@ -277,6 +301,38 @@ impl<D: SlotDevice> ExpertStore<D> {
         }
         self.pieces.target = bytes;
         self.pieces.shrinking = !self.pieces.at_floor && self.region.locked_bytes() as u64 > bytes;
+    }
+
+    /// Says how many bytes of the tier may lie in memory the devices reach (`None`: all of it),
+    /// followed as [`ExpertStore::set_ram_target`] is.
+    pub fn set_visible_target(&mut self, bytes: Option<u64>) {
+        let bytes = bytes.unwrap_or(u64::MAX);
+        if bytes < self.pieces.visible_target {
+            self.pieces.at_floor = false;
+        }
+        self.pieces.visible_target = bytes;
+        self.pieces.shrinking |= !self.pieces.at_floor && self.visible_bytes() > bytes;
+    }
+
+    /// The bytes of the tier in memory the devices reach.
+    pub fn visible_bytes(&self) -> u64 {
+        (self.region.locked_bytes() - self.region.ordinary_bytes()) as u64
+    }
+
+    /// The slots of the tier that lie in ordinary memory, and the bytes of their pieces.
+    pub fn ordinary_slots(&self) -> (usize, u64) {
+        let slots = (0..self.region.n_pieces())
+            .filter(|piece| self.region.is_ordinary(*piece))
+            .filter_map(|piece| self.pieces.layout.slots_of(piece))
+            .map(|(_, slots)| slots.len())
+            .sum();
+        (slots, self.region.ordinary_bytes() as u64)
+    }
+
+    /// Whether the tier holds more than it may, of its whole or of the devices' memory.
+    pub fn ram_is_over(&self) -> bool {
+        self.region.locked_bytes() as u64 > self.pieces.target
+            || self.visible_bytes() > self.pieces.visible_target
     }
 
     /// Whether nothing reads or writes the memory of the RAM tier: no read
@@ -320,8 +376,7 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// for what is on its way. Returns the pieces given up; they wait in
     /// [`ExpertStore::take_released`] to be returned to the system.
     pub fn shrink_ram(&mut self, wait: Duration) -> Result<usize, StoreError> {
-        let over = (self.region.locked_bytes() as u64).saturating_sub(self.pieces.target);
-        if over == 0 || self.pieces.at_floor {
+        if !self.ram_is_over() || self.pieces.at_floor {
             self.pieces.shrinking = false;
             return Ok(0);
         }
@@ -346,8 +401,19 @@ impl<D: SlotDevice> ExpertStore<D> {
         let mut given = 0;
         let mut kept = HashSet::new();
         let before = self.region.locked_bytes() as u64;
-        while self.region.locked_bytes() as u64 > self.pieces.target {
-            let Some(piece) = self.piece_to_release(&kept) else {
+        let reached = self.visible_bytes();
+        let over = reached > self.pieces.visible_target;
+        while self.ram_is_over() {
+            // A piece the devices reach where they lack one, else an ordinary one first: also when
+            // none of theirs can go and the whole tier holds more than it may.
+            let mut piece = None;
+            if self.visible_bytes() > self.pieces.visible_target {
+                piece = self.piece_to_release(&kept, true);
+            }
+            if piece.is_none() && self.region.locked_bytes() as u64 > self.pieces.target {
+                piece = self.piece_to_release(&kept, false);
+            }
+            let Some(piece) = piece else {
                 self.pieces.at_floor = true;
                 break;
             };
@@ -362,6 +428,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             }
         }
         self.pieces.shrinking = false;
+        let visible = over && self.visible_bytes() < reached;
         if given > 0
             && let Some(f) = &mut self.on_shrink
         {
@@ -372,6 +439,7 @@ impl<D: SlotDevice> ExpertStore<D> {
                 held,
                 target: self.pieces.target,
                 at_floor: self.pieces.at_floor,
+                visible,
             });
         }
         Ok(given)
@@ -413,7 +481,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         let mut locked = 0;
         while locked < most {
             let Some(piece) = self.ram_piece_to_lock() else { break };
-            match self.region.lock(piece) {
+            match self.region.lock(piece, self.pieces.ordinary) {
                 Ok(()) => {}
                 Err(StoreError::NoRoom(_)) => break,
                 Err(error) => return Err(error),
@@ -435,13 +503,18 @@ impl<D: SlotDevice> ExpertStore<D> {
     }
 
     /// The piece to give up next: of the pool that has the largest share of
-    /// its slots, the one at the highest address.
-    fn piece_to_release(&self, kept: &HashSet<usize>) -> Option<usize> {
+    /// its slots, the one at the highest address. A piece of ordinary memory goes before the
+    /// others, or with `visible` none does.
+    fn piece_to_release(&self, kept: &HashSet<usize>, visible: bool) -> Option<usize> {
+        let ordinary = |piece: usize| self.region.is_ordinary(piece);
         let shares = self.live_shares();
         (0..self.region.n_pieces())
             .filter(|piece| self.region.is_locked(*piece) && !kept.contains(piece))
+            .filter(|piece| !(visible && ordinary(*piece)))
             .filter_map(|piece| Some((shares[self.pieces.layout.slots_of(piece)?.0], piece)))
-            .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .max_by(|(a, at), (b, bt)| {
+                ordinary(*at).cmp(&ordinary(*bt)).then(a.total_cmp(b)).then(at.cmp(bt))
+            })
             .map(|(_, piece)| piece)
     }
 

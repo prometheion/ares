@@ -421,7 +421,7 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
         let budget =
             Budget::of(&**model, options, self.site, parallel, (0, tower_ram), rest, heap)?;
         let beside = budget.required + budget.floor;
-        if context.near.is_some() && beside + context.far_most > budget.lockable() {
+        if context.near.is_some() && beside + context.far_most > budget.page_locked() {
             tracing::warn!(
                 "--ram {}: the K and V of the whole context beyond VRAM take up to {}, more than \
                  the limit leaves beside what the engine needs to run; a sequence that grows \
@@ -509,7 +509,7 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
             None => log_all_in_vram(context.tokens),
         }
         let gone = model.gone();
-        let booking = Booking::of(&self.held, budget.lockable());
+        let booking = Booking::of(&self.held, budget.page_locked());
         let loaded = Loaded::new(runtime, self.name, self.held, budget.takes(self.site));
         Ok(loaded.waiting_for(gone).booking(booking))
     }
@@ -1925,13 +1925,17 @@ fn kv_ram(
     let tier = tier_want(gguf, mtp, placement, &room).map_err(model_error)?;
     let checkpoint =
         placement.devices.iter().map(|d| d.state).sum::<u64>() / u64::from(parallel.max(1));
+    // K and V stay in memory the devices reach; the tier of experts goes on past its cap.
+    let (whole, _) = super::ram::lockable(options.ram, None);
+    let (lockable, from) = super::ram::lockable(options.ram, heap);
     Ok(plan::KvRam::new(
-        super::ram::lockable(options.ram, heap),
+        (lockable, from),
         checkpoint * u64::from(ares_runtime::floor_places(parallel, options.cache.is_some())),
         (tier.want, tier.floor),
         per_page,
     )
-    .with_near(near_pages))
+    .with_near(near_pages)
+    .with_ordinary(whole.saturating_sub(lockable)))
 }
 
 /// What a load of a model would come to on devices that are not open.
@@ -2488,18 +2492,25 @@ fn log_taken<B: MixtureGpu>(
     }
     if let Some((vram, ram_slots, ram_bytes)) = model.expert_slots() {
         let all = config.n_layer * config.experts().count;
+        let ordinary = model.ordinary_slots().filter(|(slots, _)| *slots > 0);
+        let beyond = ordinary.map_or(String::new(), |(slots, bytes)| {
+            format!(", {slots} of them in {} the devices do not reach", Bytes(bytes))
+        });
         tracing::info!(
             "experts: {all} in the file; {vram} slots in VRAM ({:.1} %), {ram_slots} in the RAM \
-             tier of {} now ({:.1} %); the slots fill from what the routers pick",
+             tier of {} now ({:.1} %){beyond}; the slots fill from what the routers pick",
             100.0 * vram as f64 / all as f64,
             Bytes(ram_bytes),
             100.0 * ram_slots as f64 / all as f64,
         );
+        if let Some((_, bytes)) = ordinary {
+            log_unlocked(bytes);
+        }
         let outside = all.saturating_sub(vram + ram_slots);
         crate::progress::fact(
             "Experts",
             format_args!(
-                "{all} in the file: {vram} fit in VRAM, {ram_slots} in RAM ({}){}",
+                "{all} in the file: {vram} fit in VRAM, {ram_slots} in RAM ({}{beyond}){}",
                 Bytes(ram_bytes),
                 match outside {
                     0 if vram + ram_slots > all => ", some of them in both".to_owned(),
@@ -2527,6 +2538,29 @@ fn log_taken<B: MixtureGpu>(
         );
     }
     Ok(())
+}
+
+/// Says whether the kernel may write to swap what of the tier lies in ordinary RAM (`bytes`): the
+/// server may not lock it, and the machine has swap.
+fn log_unlocked(bytes: u64) {
+    match ares_runtime::unlocked_bytes() {
+        0 => tracing::info!(
+            "experts: the {} of the tier that the devices do not reach are locked in RAM (mlock)",
+            Bytes(bytes)
+        ),
+        open if ares_runtime::Meminfo::has_swap() => tracing::warn!(
+            "experts: the system may write {} of the tier to swap, where a step would wait for \
+             them: the server may not lock that much RAM. Raise its limit (LimitMEMLOCK=infinity \
+             in the systemd unit, ulimit -l unlimited, --ulimit memlock=-1 for a container) or \
+             turn swap off",
+            Bytes(open)
+        ),
+        open => tracing::info!(
+            "experts: {} of the tier are ordinary RAM the server may not lock; the machine has no \
+             swap to write them to",
+            Bytes(open)
+        ),
+    }
 }
 
 /// Says what of the experts no tier holds, so that a step reads it from the
