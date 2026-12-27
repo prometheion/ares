@@ -923,7 +923,7 @@ class Cleaner:
 
 # Minutes of each stage, whole and short. Measured with 16 threads and an RTX 4070; a 2080 Ti's benches take little longer,
 # since most of them run for a fixed time or a fixed number of launches.
-TAKES = {"facts": (0, 0), "build": (15, 15), "correct": (20, 5), "benches": (8, 2), "model": (5, 1), "strata": (20, 8), "pack": (0, 0)}
+TAKES = {"facts": (0, 0), "build": (15, 15), "correct": (12, 5), "benches": (8, 2), "model": (5, 1), "strata": (20, 8), "pack": (0, 0)}
 DOES = {
     "facts": "the card, the driver, the toolkit, the CPU, the RAM and the commit",
     "build": "the server, the benches and the tests for class 7.5 (only the first time)",
