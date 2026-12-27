@@ -864,7 +864,7 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
     /// Vulkan chooses its path from the device's properties at load: never measured.
     fn prefill_choice(&self, ty: GgmlType) -> Result<PrefillChoice> {
         let path = crate::Kernels::prefill_path_for(self, ty, Precision::Fast)?;
-        Ok(PrefillChoice { ty, measured: false, path, probe_ms: [0.0; 3] })
+        Ok(PrefillChoice { ty, measured: false, path, probe_ms: [0.0; 3], fp4: None })
     }
 }
 

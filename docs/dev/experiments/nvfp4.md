@@ -95,3 +95,68 @@ matrix in NVFP4, 0.19 in Q4_0 and 0.21 (one seed of six) with NVFP4 experts; 0 o
 windows give the bits of the rows. The suite's own mixture has NVFP4 in its experts, as the converter
 writes one, and a seed without such a tie (0.005, the limit is 0.05);
 `the_factors_of_the_matrices_change_no_bit` runs a mixture with every matrix in NVFP4.
+
+## FP4 products on class 12.0 (2026-12-26)
+
+The products of a prompt's rows on the FP4 instruction
+(["FP4 products of NVFP4 matrices"](../architecture/kernels.md#fp4-products-of-nvfp4-matrices-on-class-120),
+#444), on the RTX 5060 Ti, against the f16 tiles they replace.
+
+**The kernel** (`fp4_bench`, 17408 x 5120, two terms a row, twice within 0.3 %, load 6) beside Basalt's
+own bench of the product it is ported from, which has one term. A product of two terms is two of its
+products:
+
+| Rows | Ares, ms | TOPS, both terms counted | Basalt, TOPS | Rounding the rows, ms |
+| --- | --- | --- | --- | --- |
+| 256 | 0.336 | 272 | 275 | 0.012 |
+| 512 | 0.625 | 292 | 308 | 0.016 |
+| 1024 | 1.221 | 298 | 317 | 0.029 |
+
+**What the load measures** (4096 x 4096, ms, the FP4 product with its rounding against the f16 tiles
+without theirs): 0.049 for 0.061 at 64 rows, 0.051 for 0.089 at 128, 0.078 for 0.169 at 256, 0.149 for
+0.327 at 512. So it takes FP4 from 64 rows on.
+
+**Prompts of the 9B** (NVFP4, `qwen35_run`, the same build with `--fp4 off` and `--fp4 64` in turn,
+three times for the first two lines and twice for the others, within 0.7 %, load 8 falling to 3):
+
+| Prompt | f16 tiles, tok/s | FP4, tok/s | |
+| --- | --- | --- | --- |
+| 2048 tokens, steps of 512 | 3170 | 5206 | +64 % |
+| 16 384 tokens, steps of 512 | 2968 | 4663 | +57 % |
+| 4096 in steps of 64 | 1952 | 2270 | +16 % |
+| 4096 in steps of 128 | 2566 | 3660 | +43 % |
+| 4096 in steps of 256 | 2897 | 4688 | +62 % |
+
+A step of 512 rows spends 73 ms in products instead of 140, and 21.6 ms in the kernels of the layers
+instead of 17.2: the rows of a gated product are rounded by a launch of their own, where f16 has fused
+kernels.
+
+**Prompts of Muse Glimmer 1.5 30B** (Unsloth's NVFP4, 13.9 GiB on the card; the server, the builds
+without and with FP4 in turn, twice): 1777, 7479 and 14 303 tokens at 949, 960 and 952 tok/s with f16
+tiles, 1876, 1931 and 1867 with FP4. About 200 tokens more on top of the prompt cache: 321, 443 and
+367 ms, against 181, 301 and 196. Replies are as fast (5.27 and 5.25 s for 128 tokens).
+
+**An agent's session** (`tools/agent-replay.py`, 30 turns to 43 000 tokens on the 9B, context 65 536,
+the same builds in turn, twice): the prompts of turns 2 to 30 take 22.2 s with f16 tiles and 14.8 s with
+FP4, the replies 19.6 and 19.7 s, the whole session 45.0 and 37.5 s.
+
+**Quality** (the 9B, every row of three texts, 4672 rows, steps of 128, `qwen35_run --quality`),
+against Ares's exact products:
+
+| | KL mean | KL max | Same first token | Perplexity (exact 4.1752) |
+| --- | --- | --- | --- | --- |
+| f16 tiles | 5.2e-6 | 3.7e-4 | 99.83 % | 4.1752 |
+| FP4, two terms | 1.7e-4 | 1.5e-2 | 99.42 % | 4.1767 |
+
+Every row with another first token is a near tie (the widest margin 0.14 of a logit). For scale:
+llama.cpp's product of the same file on this card, with one term, is 0.007 to 0.011 from its own CPU
+(above).
+
+How far a rounded row is from its values, in rms, by a simulation of the roundings over 64 rows of
+4096 values:
+
+| Row | FP4, one term | FP4, two terms | 8 bits | f16 |
+| --- | --- | --- | --- | --- |
+| Gaussian | 9.5 % | 0.87 % | 0.54 % | 0.02 % |
+| Gated (SiLU times a Gaussian) | 9.0 % | 0.84 % | 0.89 % | 0.02 % |
+| Gaussian, one value in 400 thirty times larger | 8.3 % | 0.78 % | 1.09 % | 0.02 % |

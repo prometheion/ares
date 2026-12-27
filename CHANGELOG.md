@@ -58,6 +58,7 @@ the release's notes.
 - `--generation-floor` is 15 tokens/s by default, not 20: a 27K prompt beside a reply is read 11 to 17 % sooner on two dense models, and the reply writes slower meanwhile (#553)
 - A mixture with hyper-connections reads prompts about 20 % faster on CUDA: the 35B with UD-Q4_K_XL on an RTX 5060 Ti reads 16K tokens at 2200 instead of 1810 tokens/s, and four agents take 12 % more turns a minute (#0)
 - Its decode steps of 4 to 8 rows, as drafts and several requests make them, are about 4 to 16 % shorter on CUDA where the file has the stream mixers in Q8_0 (#0)
+- Prompts of dense NVFP4 models on Blackwell (12.0) are multiplied in FP4 on both sides, where a load measures it faster: Muse Glimmer 1.5 30B reads twice as fast on an RTX 5060 Ti, an agent's prompts on a 9B take a third less time (#0)
 
 ### Bug fixes
 

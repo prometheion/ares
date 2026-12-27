@@ -518,6 +518,8 @@ pub struct Part<B: Gpu = Cuda> {
     /// Whether the last [`Part::prepare`] or fused kernel prepared for the
     /// decode kernels in several launches ([`Part::in_batches`]).
     batched: std::cell::Cell<bool>,
+    /// Whether it prepared for the FP4 products ([`Forms::fp4`](products::Forms)).
+    fp4: std::cell::Cell<bool>,
     /// The per-row LoRA scales of the step being enqueued (its device pointer and adapter
     /// count), or `None` for a step without adapters.
     lora_step: std::cell::Cell<Option<(DevicePtr, u32)>>,
@@ -1192,6 +1194,7 @@ impl<B: Gpu> Part<B> {
             parcels: Vec::new(),
             normed: Normed::No,
             batched: std::cell::Cell::new(false),
+            fp4: std::cell::Cell::new(false),
             lora_step: std::cell::Cell::new(None),
             lora_active: Vec::new(),
             page_bytes,

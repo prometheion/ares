@@ -10,7 +10,7 @@
 //!     [--step-rows N] [--layouts measured|file|device] [--prompt-weight 1]
 //!     [--show-layouts] [--kv q8,q8] [--fingerprint FILE] [--windows 1,8,16]
 //!     [--wire f16|f32] [--quality DIR --quality-out DIR [--against DIR]] [--launches]
-//!     [--lora FILE]... [--lora-scaled FILE:SCALE]...
+//!     [--lora FILE]... [--lora-scaled FILE:SCALE]... [--fp4 ROWS|off]
 //! ```
 //!
 //! - `--attention-shares A,B`: with a tensor split, the devices' shares of
@@ -112,6 +112,9 @@
 //!   other run's 20 tokens and the rest, a lower bound of the full KL), top-1
 //!   agreement, the other run's margin where the picks differ, the mean
 //!   log-likelihood of the text, and where the greedy texts part.
+//!
+//! - `--fp4 ROWS|off`: on class 12.0, the rows of a step from which on NVFP4 matrices take the FP4
+//!   product, or never, in place of what the load measures.
 //!
 //! Lines that start with `RES` are results.
 
@@ -224,6 +227,7 @@ struct Args {
     fingerprint: Option<PathBuf>,
     windows: Vec<u32>,
     wire: Wire,
+    fp4: Option<Option<u32>>,
     quality: Option<PathBuf>,
     quality_out: Option<PathBuf>,
     against: Option<PathBuf>,
@@ -285,6 +289,7 @@ fn parse() -> Args {
         fingerprint: None,
         windows: Vec::new(),
         wire: Wire::F16,
+        fp4: None,
         quality: None,
         quality_out: None,
         against: None,
@@ -376,6 +381,10 @@ fn parse() -> Args {
                     "f32" => Wire::F32,
                     _ => panic!("--wire {name}"),
                 };
+            }
+            "--fp4" => {
+                let rows = value();
+                args.fp4 = Some((rows != "off").then(|| rows.parse().expect("--fp4 ROWS or off")));
             }
             "--quality" => args.quality = Some(value().into()),
             "--quality-out" => args.quality_out = Some(value().into()),
@@ -869,6 +878,12 @@ fn main() {
     let free_before: Vec<u64> =
         devices.iter().map(|d| d.mem_info().expect("memory").free).collect();
 
+    if let Some(rows) = args.fp4 {
+        for device in &devices {
+            let kernels = ares_cuda::Kernels::load(device).expect("kernels");
+            kernels.set_fp4(ares_core::GgmlType::NVFP4, rows).expect("the FP4 product");
+        }
+    }
     let begun = Instant::now();
     let gguf = Gguf::open(&args.model).expect("the model file");
     options.lora = lora_set(&args, &gguf);

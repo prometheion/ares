@@ -245,6 +245,34 @@ measured per type on every card at load** (`Kernels::measure_prefill_path`, `src
 Measured choices per card:
 [kernel-measurements.md, "The prefill path per type and card"](../experiments/kernel-measurements.md#the-prefill-path-per-type-and-card-2026-11-22).
 
+### FP4 products of NVFP4 matrices on class 12.0
+
+`fp4.cu` (`fp4.cuh`, `src/kernels/fp4.rs`): Blackwell's tensor cores multiply NVFP4 codes as they
+are, four values of E2M1 a cycle where int8 has two and f16 one, with a UE4M3 scale for every 16
+values on both sides. Machine code of `sm_120` cannot hold the instruction, so the module is built
+for `sm_120a` alone and loaded only on class 12.0. The kernel is Basalt's port of Infernix's
+(THIRD-PARTY-NOTICES); what is Ares's own:
+
+- **The weights stay the file's blocks.** Basalt keeps codes and scales in planes. Here the warpgroup
+  that waits for the tensor copies takes the blocks apart instead, a thread a weight row, so decode
+  and every other path read the same copy, and a load moves nothing.
+- **A row is two terms of FP4**: the nearest FP4 numbers, and those of what is left. One term is 8 to
+  9.5 % rms from the row, two are 0.8 to 0.9 %, as the 8-bit activations of the other types are (0.5 to
+  1.1 %). The path it replaces is f16 (0.02 %): that is what the speed is paid with, a KL of 1.7e-4 from
+  the exact products on a 9B, with every other first token a near tie. A second term halves the rate.
+- **The matrix's factor** (below) multiplies the outputs, as in every other product.
+- **A row with a NaN or an infinity gives NaN.** FP4 has neither and its rounding drops a NaN, so the
+  row's factor says it, and the request ends with an error as on every other path.
+
+It is a path of the product, not a format, and takes no VRAM: the prepared rows lie where the f16 rows
+would. The dense chooser asks `Kernels::measure_fp4`, which times it at 64, 128, 256 and 512 rows, with
+the rounding of the rows, beside the tile kernels' product without its preparation (their rows are
+written by fused kernels that run anyway); a group of matrices that read one input takes it from the
+fewest rows on from which it was at least 5 % faster, when all of them do (`Kernels::takes_fp4`). The
+log's line of the tile kernels says from where and the times. Fewer rows, `Precision::Exact`, widths
+that are no multiple of 256 and mixtures keep the f16 tiles, and a mixture's load does not measure it.
+Measured: [nvfp4.md](../experiments/nvfp4.md#fp4-products-on-class-120-2026-12-26).
+
 ### What bounds the tile kernels
 
 - **int8** issues 416 instructions per warp and step, 192 of them scaling the integer results; it

@@ -771,7 +771,7 @@ impl<'a, B: Gpu> Chooser<'a, B> {
         types.dedup();
         for ty in types {
             if self.kernels.has_prefill_path(ty, PrefillPath::F16) {
-                self.report.paths.push(self.kernels.measure_prefill_path(ty)?);
+                self.report.paths.push(self.kernels.measure_fp4(ty)?);
             }
         }
         self.report.tables += begun.elapsed();

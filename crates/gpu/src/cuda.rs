@@ -580,6 +580,38 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         }?)
     }
 
+    fn takes_fp4(&self, ty: GgmlType, n_in: u32, n_rows: u32) -> bool {
+        ares_cuda::Kernels::takes_fp4(self, ty, n_in, n_rows)
+    }
+
+    unsafe fn prepare_fp4(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        out: DevicePtr,
+        n_in: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::prepare_fp4(self, stream, x, out, n_in, n_rows) }?)
+    }
+
+    unsafe fn product_fp4(
+        &self,
+        stream: &Stream,
+        w: WeightPtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::Kernels::product_fp4(self, stream, w, act, y, n_in, n_out, n_rows)
+        }?)
+    }
+
     unsafe fn matmul(
         &self,
         stream: &Stream,
@@ -743,6 +775,10 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
 
     fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice> {
         Ok(ares_cuda::Kernels::measure_prefill_path(self, ty)?)
+    }
+
+    fn measure_fp4(&self, ty: GgmlType) -> Result<PrefillChoice> {
+        Ok(ares_cuda::Kernels::measure_fp4(self, ty)?)
     }
 }
 

@@ -312,6 +312,46 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n_rows: u32,
     ) -> Result<()>;
 
+    /// Whether `n_rows` rows of `n_in` values take the FP4 product of class 12.0 with matrices of
+    /// `ty` (`ares_cuda::Kernels::takes_fp4`): never on Vulkan, which has no such instruction.
+    fn takes_fp4(&self, _ty: GgmlType, _n_in: u32, _n_rows: u32) -> bool {
+        false
+    }
+
+    /// Prepares rows for [`Kernels::product_fp4`], where [`Kernels::takes_fp4`] says so.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::prepare_fp4`.
+    unsafe fn prepare_fp4(
+        &self,
+        _stream: &B::Stream,
+        _x: DevicePtr,
+        _out: DevicePtr,
+        _n_in: u32,
+        _n_rows: u32,
+    ) -> Result<()> {
+        unreachable!("only a backend that takes FP4 products prepares rows for them")
+    }
+
+    /// The FP4 product of an NVFP4 matrix, where [`Kernels::takes_fp4`] says so.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::product_fp4`.
+    unsafe fn product_fp4(
+        &self,
+        _stream: &B::Stream,
+        _w: WeightPtr,
+        _act: DevicePtr,
+        _y: DevicePtr,
+        _n_in: u32,
+        _n_out: u32,
+        _n_rows: u32,
+    ) -> Result<()> {
+        unreachable!("only a backend that takes FP4 products multiplies with them")
+    }
+
     /// The tile kernels in the file's layout.
     ///
     /// # Safety
@@ -472,6 +512,12 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
     /// the backend measures it (CUDA); a backend that chooses its path from the device's
     /// properties at load gives that path, not measured.
     fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice>;
+
+    /// The same, and from how many rows on [`Kernels::takes_fp4`] says yes, for a model whose
+    /// prompts can take that product (`ares_cuda::Kernels::measure_fp4`).
+    fn measure_fp4(&self, ty: GgmlType) -> Result<PrefillChoice> {
+        self.measure_prefill_path(ty)
+    }
 
     /// The path of the tile kernels for `ty` as chosen so far, without measuring: what
     /// [`Kernels::measure_prefill_path`] kept, else the kept rule (`measured` false). For the
