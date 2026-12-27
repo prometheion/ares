@@ -317,6 +317,7 @@ impl Pipeline for MixtureLoad<'_> {
             planning.steps(longest, pages, near, context.spread.clone())?;
         let opts = planning.session(longest, pages, near, spread, max_rows, pass_rows);
         let (placement, page_bytes) = planning.place(&opts)?;
+        let heap = heap.map(|h| h.planned(pool_takes(&h, &placement, placement.devices[0].slots)));
         // What a load measured: every device on every layer, or by layers where a trial chose it.
         let measured = match &placement.tensor {
             Some(tensor) => Some(Some(&tensor.choice)),
@@ -411,8 +412,6 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
         let (options, parallel, context) = (self.options, self.parallel, &self.context);
         let tower_ram = model.projector().map_or(0, |p| p.pinned_bytes());
         let rest = Rest::Experts;
-        let pinned = ares_runtime::Model::pinned_ram(&**model);
-        self.heap = HeapCap::once_built(self.heap, &self.held, pinned);
         let heap = self.heap.as_ref();
         let budget =
             Budget::of(&**model, options, self.site, parallel, (0, tower_ram), rest, heap)?;
@@ -1891,6 +1890,14 @@ fn pooled_device(device_part: u64, room: u64, experts: u64, devices: usize) -> u
     device_part.saturating_sub(spare)
 }
 
+/// What the plan gives the device that shares the host's pool: its part less what the slots
+/// cannot fill, or 0 without a pool. `room` is what the keys and near pages leave for slots.
+fn pool_takes(heap: &HeapCap, placement: &Placement, room: u64) -> u64 {
+    let Some(pool) = heap.pool else { return 0 };
+    let experts: u64 = placement.devices.iter().map(|d| d.experts).sum();
+    pooled_device(pool.device(), room, experts, placement.devices.len())
+}
+
 /// The RAM for the K and V of a model whose K and V lie in RAM, for the context's plan
 /// ([`plan::KvRam::new`], the same for every pipeline): what the engine may lock
 /// ([`super::ram::lockable`], under the devices' host heap `heap` on Vulkan) beside the prompt
@@ -1924,14 +1931,8 @@ fn kv_ram(
     let tier = tier_want(gguf, mtp, placement, &room).map_err(model_error)?;
     let checkpoint =
         placement.devices.iter().map(|d| d.state).sum::<u64>() / u64::from(parallel.max(1));
-    let experts: u64 = placement.devices.iter().map(|d| d.experts).sum();
-    let planned = heap.map(|h| {
-        let given = h.pool.map_or(0, |pool| {
-            let room = room.first().copied().unwrap_or(0);
-            pooled_device(pool.device(), room, experts, placement.devices.len())
-        });
-        h.planned(given)
-    });
+    let room_for_slots = room.first().copied().unwrap_or(0);
+    let planned = heap.map(|h| h.planned(pool_takes(h, placement, room_for_slots)));
     Ok(plan::KvRam::new(
         super::ram::lockable(options.ram, planned.as_ref()),
         checkpoint * u64::from(ares_runtime::floor_places(parallel, options.cache.is_some())),

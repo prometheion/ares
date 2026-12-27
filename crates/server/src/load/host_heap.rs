@@ -99,34 +99,6 @@ impl HeapCap {
         })
     }
 
-    /// The cap once the model is on the devices of `held`: of a pool the device shares with the
-    /// host what the model left, less `pinned`, the page-locked memory the model holds itself
-    /// where the pool is its own heap; else `cap`, the plan's. A failed reading leaves the plan's
-    /// cap, as it did.
-    pub(crate) fn once_built(cap: Option<Self>, held: &[Held], pinned: u64) -> Option<Self> {
-        let mut sides = Vec::new();
-        let mut taken = Vec::new();
-        for h in held {
-            let Some(side) = side_of(h) else { continue };
-            if side.pool.is_some() {
-                let Ok((bytes, _)) = h.taken() else { return cap };
-                taken.push((side.ordinal, taken_of(&side.heap, bytes, pinned)));
-            }
-            sides.push(side);
-        }
-        let built = Self::among(&sides, |side, _| {
-            taken
-                .iter()
-                .find(|(ordinal, _)| *ordinal == side.ordinal)
-                .map_or(0, |(_, bytes)| *bytes)
-        });
-        // Without a pool the plan's cap stands, as it did: only a pool is worked out again here.
-        match built {
-            Some(built) if built.pool.is_some() => Some(built),
-            _ => cap,
-        }
-    }
-
     /// The cap of the devices `sides`, where `taken` says what a model has of a device's pool.
     /// The devices whose host heap is their own (those without a pool, and those whose pool is
     /// not their heap) set `plain`; the pools set `pooled`. The smaller of the two holds, and
@@ -236,16 +208,6 @@ fn side_of(h: &Held) -> Option<Side> {
 /// The sides of the Vulkan devices of `held` whose host heap is known.
 fn sides(held: &[Held]) -> Vec<Side> {
     held.iter().filter_map(side_of).collect()
-}
-
-/// What a model took of a device's pool against its page-locked bytes: where the device's own
-/// heap is the pool (`device_local`), the driver counts the model's page-locked memory there too
-/// and the budget counts it again; elsewhere it is another heap.
-fn taken_of(heap: &HeapState, taken: u64, pinned: u64) -> u64 {
-    match heap.device_local {
-        true => taken.saturating_sub(pinned),
-        false => taken,
-    }
 }
 
 /// The Vulkan devices of `held`, by ordinal.
@@ -426,29 +388,6 @@ mod tests {
         assert_eq!(twenty.cap, 20 * GIB);
         assert_eq!(twenty.ordinal, pooled.ordinal);
         assert_eq!(twenty.planned(30 * GIB).cap, 22 * GIB);
-    }
-
-    /// The page-locked memory the model holds itself is in the same heap where that heap is the
-    /// device's own, and the budget counts it again: it is taken from the pool once.
-    #[test]
-    fn what_the_model_locks_itself_is_not_taken_from_the_pool_twice() {
-        let pool = Pool { bytes: 20 * GIB, host: 0 };
-        let heap = |device_local| HeapState {
-            index: 0,
-            size: 100 * GIB,
-            budget: None,
-            usage: None,
-            device_local,
-        };
-        let cap = |device_local| {
-            let side = Side { ordinal: 0, heap: heap(device_local), others: 0, pool: Some(pool) };
-            let (taken, pinned) = (16 * GIB, GIB);
-            HeapCap::among(&[side], |s, _| taken_of(&s.heap, taken, pinned)).expect("one side").cap
-        };
-        assert_eq!(taken_of(&heap(true), 16 * GIB, GIB), 15 * GIB);
-        assert_eq!(cap(true), 5 * GIB);
-        assert_eq!(taken_of(&heap(false), 16 * GIB, GIB), 16 * GIB);
-        assert_eq!(cap(false), 4 * GIB);
     }
 
     /// Without a pool among the devices the cap is the smallest of their heaps, as `least` gives.
