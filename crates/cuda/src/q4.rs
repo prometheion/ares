@@ -139,9 +139,10 @@ const SELECT_REG_PER: u32 = 32;
 /// The blocks of a chunk of a long row at most (`Q4_SEL_CHUNK`): what a block of
 /// [`SELECT_MANY_THREADS`] holds in registers (#300).
 const SELECT_CHUNK: u32 = SELECT_MANY_THREADS * SELECT_REG_PER;
-/// The most blocks a row takes for which long rows are picked by chunks: a chunk's candidates,
-/// twice that many words with their numbers, are written over the start of its scores.
-const SELECT_CHUNK_PICKS: u32 = 1024;
+/// The most blocks a row takes for which long rows are picked by chunks (`Q4_SEL_CHUNK_PICKS`): a
+/// chunk's candidates, twice that many words with their numbers, are written over the start of
+/// its scores.
+const SELECT_CHUNK_PICKS: u32 = 2048;
 /// The widest key of the indexer ([`IndexerShape::key_dim`]): a head is staged in shared memory
 /// by the window.
 pub const INDEXER_MAX_KEY_DIM: u32 = 256;
@@ -235,6 +236,12 @@ impl IndexerShape {
     /// times: the capacity [`Q4Kernels::select`] needs per row.
     pub const fn max_ranges(&self, kind_changes: u32) -> u32 {
         self.top_k / self.block + 2 + kind_changes
+    }
+
+    /// The most blocks a row past the dense limit takes, one that gives only part of its cells
+    /// among them.
+    const fn most_picks(&self) -> u32 {
+        self.dense_limit().div_ceil(self.block)
     }
 
     fn config(&self, format: KeyFormat) -> u64 {
@@ -423,6 +430,7 @@ pub struct Q4Kernels {
     select: Function,
     select_many: Function,
     select_chunks: Function,
+    select_round: Function,
     select_merge: Function,
     hand_over: Function,
     ngram_decode: Function,
@@ -476,6 +484,7 @@ impl Q4Kernels {
             select: module.function("ares_q4_select")?,
             select_many: module.function("ares_q4_select_many")?,
             select_chunks: module.function("ares_q4_select_chunks")?,
+            select_round: module.function("ares_q4_select_round")?,
             select_merge: module.function("ares_q4_select_merge")?,
             hand_over: module.function("ares_q4_hand_over")?,
             ngram_decode: module.function("ares_q4_ngram_decode")?,
@@ -1057,28 +1066,40 @@ impl Q4Kernels {
         // for a row of 786 432 cells on an RTX 4070 (#300). Such rows are picked in chunks of
         // 8192 blocks first, a block of 256 threads each, and then among the chunks' picks by a
         // block of 1024 threads, which picks a shorter row of the launch as before.
-        let picks = shape.top_k / shape.block + 1;
-        if few && score_stride > SELECT_THREADS * SELECT_REG_PER && picks <= SELECT_CHUNK_PICKS {
-            let chunks = score_stride.div_ceil(SELECT_CHUNK);
-            let chunk_args = Args::new()
-                .ptr(attn_rows)
-                .ptr(scores)
-                .u64(shape.config(KeyFormat::F32))
-                .u32(row0)
-                .u32(score_stride)
-                .u32(shape.top_k)
-                .u32(rule as u32);
+        let picks = shape.most_picks();
+        let held = SELECT_THREADS * SELECT_REG_PER;
+        if few && score_stride > held && picks <= SELECT_CHUNK_PICKS {
             let threads = SELECT_MANY_THREADS;
-            // SAFETY: the argument list matches ares_q4_select_chunks; every row's chunks are
-            // within its stride of the scores.
-            unsafe {
-                self.select_chunks.launch(
-                    stream,
-                    [chunks, n_rows, 1],
-                    [threads, 1, 1],
-                    shared(threads),
-                    chunk_args,
-                )?;
+            let mut chunks = score_stride.div_ceil(SELECT_CHUNK);
+            let mut round = 0;
+            loop {
+                let mut chunk_args = Args::new()
+                    .ptr(attn_rows)
+                    .ptr(scores)
+                    .u64(shape.config(KeyFormat::F32))
+                    .u32(row0)
+                    .u32(score_stride)
+                    .u32(shape.top_k)
+                    .u32(rule as u32);
+                let function = if round == 0 {
+                    &self.select_chunks
+                } else {
+                    chunk_args = chunk_args.u32(round);
+                    &self.select_round
+                };
+                let grid = [chunks, n_rows, 1];
+                // SAFETY: the argument lists match ares_q4_select_chunks and _round; every row's
+                // chunks are within its stride of the scores.
+                unsafe {
+                    function.launch(stream, grid, [threads, 1, 1], shared(threads), chunk_args)?;
+                }
+                // The merge holds what the chunks left in registers, or a round picks among the
+                // candidates of neighbouring chunks first (2048 picks past 131 072 blocks).
+                if chunks * picks <= held {
+                    break;
+                }
+                chunks = chunks.div_ceil(SELECT_CHUNK / picks);
+                round += 1;
             }
             let threads = SELECT_THREADS;
             // SAFETY: the argument list matches ares_q4_select_merge.

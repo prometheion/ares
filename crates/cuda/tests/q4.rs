@@ -2222,6 +2222,57 @@ fn the_selection_holds_where_its_paths_change() {
     }
 }
 
+/// 2048 picks from long rows of single cells: the chunks leave more candidates than the last
+/// kernel holds from 131 073 cells on, and rounds pick among them first. The longest row at each
+/// edge, shorter rows beside it that need fewer rounds or none, scores of few levels (most ties
+/// lie across the chunks) and spread ones: the picks are the reference's.
+#[test]
+fn the_selection_picks_long_rows_in_rounds() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x0a5a_5e1e_c7ed_2048);
+        let shape = IndexerShape { block: 1, ..indexer_shape(2048) };
+        for longest in [32_768usize, 32_769, 131_072, 131_073, 262_145, 1_048_576] {
+            let lengths = [longest, longest / 2 + 1, 2049, longest - 1, 131_073, 32_769, 2048]
+                .map(|cells| cells.min(longest));
+            let attn_rows: Vec<AttnRow> = lengths
+                .iter()
+                .map(|&n| AttnRow { table: 0, pos: n as u32 - 1, slot_base: 0, n_slots: 0 })
+                .collect();
+            let mut scores = Vec::with_capacity(lengths.len() * longest);
+            for row in 0..lengths.len() {
+                let levels = [700u64, 0, 3, 2][row % 4];
+                scores.extend((0..longest).map(|_| match levels {
+                    0 => rng.unit(),
+                    _ => (rng.below(levels) as f32 - 1.0) * 0.25,
+                }));
+            }
+            let scores_b = gpu.floats(&scores);
+            for rule in [SelectionRule::CellBudget, SelectionRule::WholeBlocks] {
+                let selected = run_select(
+                    &gpu,
+                    shape,
+                    rule,
+                    &attn_rows,
+                    &scores_b,
+                    longest as u32,
+                    None,
+                    shape.max_ranges(0),
+                );
+                for (row, &n) in lengths.iter().enumerate() {
+                    let want = best(&scores[row * longest..][..n], 2048);
+                    assert_eq!(
+                        selected.cells[row][0], want,
+                        "longest {longest} cells, row {row} of {n}, {rule:?}"
+                    );
+                }
+            }
+        }
+        eprintln!("  {}: the picks of long rows are the best of all rounds", gpu.name());
+    }
+}
+
 /// Scores of both signs, as an indexer with a weight for each head gives them, in rows of blocks
 /// of one cell and of four: 512 picks of 1K cells and 2048 of 20K and 200K, a few rows and more
 /// than the device has multiprocessors. The picks are the best by value, `0.0` and `-0.0` one

@@ -337,7 +337,7 @@ Lines are estimates, code and tests apart. Each is measured or tested alone.
 | # | Commit | Code | Tests | State |
 | --- | --- | ---: | ---: | --- |
 | 1 | `ares-cuda, ares-vulkan`: the selection orders negative scores | 30 | 150 | done |
-| 2 | `ares-cuda`: 2048 picks from long rows in rounds of chunks | 120 | 120 | |
+| 2 | `ares-cuda`: 2048 picks from long rows in rounds of chunks | 120 | 120 | done |
 | 3 | `ares-cuda, ares-gpu, ares-vulkan`: a weight for each head in the block scores | 160 | 200 | |
 | 4 | The same crates: keys with a layer norm, a window without queries, no carry for blocks of one | 100 | 160 | |
 | 5 | The same crates: the layer norm of f32 rows belongs to the shared kernels | 90, moved | 40 | |
