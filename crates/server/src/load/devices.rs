@@ -1218,7 +1218,7 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
             max_shared_per_block_optin: 0,
             l2_cache_bytes: 0,
         };
-        let pool = Pool::of(&device, options.ram);
+        let pool = Pool::of(&device, options.ram, super::vram::cap_of(info.ordinal));
         let limit = super::vram::limit_vulkan(&device, pool.as_ref());
         let device = Opened::Vulkan(device, Box::new(facts));
         let memory = device.mem_info()?;

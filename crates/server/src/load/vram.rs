@@ -131,7 +131,7 @@ pub(crate) fn cap_said() -> String {
 }
 
 /// The cap of device `ordinal`.
-fn cap_of(ordinal: u32) -> Option<u64> {
+pub(super) fn cap_of(ordinal: u32) -> Option<u64> {
     CAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|cap| cap.of(ordinal))
 }
 
@@ -188,8 +188,15 @@ pub(crate) fn limit_vulkan(device: &ares_vulkan::Device, pool: Option<&Pool>) ->
     match cap {
         Some(cap) => {
             let own = ares_gpu::own_vram(device);
+            let tighter = pool.filter(|pool| pool.bytes < cap).map_or(String::new(), |pool| {
+                format!(
+                    "; the pool of memory it shares with the host is smaller, {} for the device \
+                     and what the engine page-locks",
+                    Bytes(pool.bytes)
+                )
+            });
             format!(
-                "a cap of {} (--vram), of which the engine holds {} there already ({})",
+                "a cap of {} (--vram), of which the engine holds {} there already ({}){tighter}",
                 Bytes(cap),
                 Bytes(own.bytes),
                 own.count.covers()
