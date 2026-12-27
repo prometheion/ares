@@ -567,12 +567,17 @@ fn matmul_on_the_int8_path_computes_the_dequantized_product() {
             eprintln!("skipped on {}: no int8 path", device.info().name);
             continue;
         }
+        // Where the path is measured, the rows of a launch are too: the products below run as a
+        // model's do.
+        for ty in &types {
+            kernels.measure_prefill_path(*ty).unwrap();
+        }
         let stream = Stream::new(device).unwrap();
         let shapes = [
             (256usize, 1usize, 1usize),
             (256, 64, 64),
             (512, 70, 65),
-            (1280, 130, 3),
+            (1280, 130, 51),
             (5120, 129, 200),
             (2560, 64, 1000),
             (17408, 77, 70),

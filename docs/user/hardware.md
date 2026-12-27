@@ -137,11 +137,16 @@ overlap with the pass as CUDA does (36 ms on a card with a fast link, 270 ms on 
 driver reports of the fault where it can (`VK_EXT_device_fault`): the address, what kind of access
 it was, and the vendor's code.
 
-**Integrated GPUs.** A step of many rows of a large model can take longer than the driver lets
-one piece of work run (Intel's i915: 20 s). The driver then ends it, its results are lost, and
-the replies come out garbled. The load measures the price of a step and warns when one takes 5 s
-or more. Name a smaller `--ubatch-size` there (default 512). With the 27B on an Arrow Lake iGPU,
-64 rows took 18.8 s a step and 8 rows 3 s.
+### Integrated GPUs
+
+The memory of an integrated GPU is the machine's RAM. The plan counts it once: the GPU may take what
+the machine has available but for a quarter, or but for `--ram` where that is named, and what the
+model leaves is for K and V in RAM and the prompt cache. `--vram` caps the GPU's part. A mixture
+whose experts fit has all of them there and keeps no copy in RAM.
+
+A driver ends work that runs too long (Intel's i915 after 20 s) and loses its results without an
+error. So the load measures what a step of a dense model takes and reads prompts in steps of at most
+5 s; the log names their rows. (A mixture's step goes to the GPU in short pieces.) A smaller `--ubatch-size` makes them shorter still, for other requests' sake.
 
 ## One card or two
 

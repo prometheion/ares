@@ -105,6 +105,11 @@ const NARROW: [&str; 9] = [
 /// Output rows a narrow warp of a weight kernel computes.
 const NARROW_ROWS: u32 = 4;
 
+/// The decode kernels in narrow warps for many rows, `mmvq_<type>_run<n>`: the activation rows of a
+/// launch, and the output rows of a warp, fewer the more of the others there are, since a lane keeps
+/// a sum of each pair. A weight is decoded once for all rows of a launch.
+const RUNS: [(u32, u32); 2] = [(16, 2), (32, 1)];
+
 /// The output rows a narrow warp of the weight kernel `name` computes; `ARES_NARROW_ROWS=n` gives
 /// every weight kernel `n`, for measuring.
 fn narrow_rows(_name: &str) -> u32 {
@@ -313,7 +318,10 @@ fn main() {
          pub variants: &'static [&'static [u8]],\n    \
          /// The variants in narrow warps (`shaders/warp.glsl`), and the output rows of such a \
          warp.\n    \
-         pub narrow: &'static [&'static [u8]],\n    pub narrow_rows: u32,\n}\n\n\
+         pub narrow: &'static [&'static [u8]],\n    pub narrow_rows: u32,\n    \
+         /// The kernels in narrow warps for many rows: the activation rows of a launch, the output \
+         rows of a warp, and the SPIR-V.\n    \
+         pub runs: &'static [(u32, u32, &'static [u8])],\n}\n\n\
          pub(crate) static IMAGES: &[Image] = &[\n",
     );
     // The compilations are independent: collect them, run them on all cores.
@@ -351,6 +359,17 @@ fn main() {
                 narrow: false,
             });
             variants.push(file);
+        }
+        for (n, rows) in RUNS.into_iter().filter(|_| name.starts_with("mmvq_")) {
+            jobs.push(Job {
+                source: source.clone(),
+                target: out.join(format!("{name}_run{n}.spv")),
+                rows,
+                batch: n,
+                unroll: 1,
+                defines: Vec::new(),
+                narrow: true,
+            });
         }
         listing.push((name, shape.rows, variants));
     }
@@ -556,6 +575,7 @@ fn main() {
     let is_narrow = |name: &str| NARROW.iter().any(|family| name.starts_with(family));
     let narrow: Vec<Job> = jobs
         .iter()
+        .filter(|job| !job.narrow)
         .filter_map(|job| {
             let name = job.target.file_stem().expect("a file name").to_string_lossy();
             is_narrow(&name).then(|| {
@@ -639,10 +659,21 @@ fn main() {
         };
         let narrow = if is_narrow(&name) { listed("_narrow") } else { String::new() };
         let narrow_rows = if name.starts_with("mm") { narrow_rows(&name) } else { rows };
+        let runs: Vec<String> = RUNS
+            .into_iter()
+            .filter(|_| name.starts_with("mmvq_"))
+            .map(|(n, rows)| {
+                format!(
+                    "({n}, {rows}, include_bytes!(concat!(env!(\"OUT_DIR\"), \
+                     \"/{name}_run{n}.spv\")) as &[u8])"
+                )
+            })
+            .collect();
         images.push_str(&format!(
             "    Image {{ name: \"{name}\", rows: {rows}, variants: &[{}], narrow: &[{narrow}], \
-             narrow_rows: {narrow_rows} }},\n",
-            listed("")
+             narrow_rows: {narrow_rows}, runs: &[{}] }},\n",
+            listed(""),
+            runs.join(", ")
         ));
     }
     images.push_str("];\n");

@@ -714,6 +714,21 @@ impl Lazy {
         made
     }
 
+    /// A kernel that has the narrow form alone, in warps as wide as those of `first`, which must
+    /// have turned out narrow when this one is launched.
+    pub(crate) fn narrow_like(
+        first: &std::sync::Arc<Self>,
+        image: &'static [u8],
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            device: first.device.clone(),
+            forms: Forms { wide: image, narrow: Some(image) },
+            lanes: Lanes::Device,
+            like: Some(first.clone()),
+            cell: std::sync::OnceLock::new(),
+        })
+    }
+
     /// A kernel in the form that suits the device ([`warped`]), whose launches are the same in both.
     pub(crate) fn new_warped(device: &Device, forms: Forms) -> std::sync::Arc<Self> {
         Self::with(device, forms, Lanes::Device)

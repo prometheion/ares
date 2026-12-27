@@ -53,9 +53,10 @@ batches of 256 and answered garbage (a 64-row step takes 18.8 s there).
   steps would otherwise go out in batches of 256 at the decode's cost.
 - **A step of a prompt takes at most 5 s on unified memory** (`RuntimeConfig::longest_step`,
   `rows_in_reach` in `crates/runtime/src/conductor/measure.rs`, #255): the measurement at load climbs
-  from 16 rows and stops at the size whose double would pass the bound, so it runs no longer step
-  itself, and prompts are read in steps of as many rows. The log names them. Cards have no bound:
-  what takes a mixture's step seconds there is the drive.
+  from 16 rows by doublings to the first size that passes the bound, so none of its steps takes more
+  than twice as long, and prompts are read in steps of the size before. The log names them. A
+  mixture has no bound: its step reaches the device layer by layer, and it is cheaper a row the more
+  rows share an expert. Nor do cards.
 - Not covered: one command that alone outlasts the timeout. The load warns when a measured step
   takes 5 s or more all the same (`long_step_warning` in `crates/server/src/load/start.rs`).
 

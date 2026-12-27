@@ -618,6 +618,13 @@ impl Device {
         self.physical().max_allocations
     }
 
+    /// Whether kernels may run in subgroups narrower than 32 here (`shaders/warp.glsl`), each
+    /// weight type's in the width its compiler spills no registers at: the order of a sum then is
+    /// the type's own, and two types that hold the same values may differ in the last bits.
+    pub fn runs_narrow_warps(&self) -> bool {
+        !self.physical().narrow_widths.is_empty()
+    }
+
     /// Whether the device's memory is the system's (an integrated GPU): one pool of memory for
     /// the device and the host, so the plan counts it once and nothing is copied from RAM to
     /// "VRAM" (#207).

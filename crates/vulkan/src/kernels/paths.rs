@@ -35,16 +35,23 @@ pub struct PrefillChoice {
     pub probe_ms: [f32; 3],
 }
 
-/// Every choice measured in this process, with the ordinal of its device: a model loaded again
-/// takes the first measurement, and so the same path.
-static MEASURED: Mutex<Vec<(u32, PrefillChoice)>> = Mutex::new(Vec::new());
+/// A choice measured in this process: a model loaded again takes the first measurement, and so
+/// the same path.
+struct Measured {
+    ordinal: u32,
+    choice: PrefillChoice,
+    /// The rows of a launch on the int8 path (`Quantized::set_run`).
+    run: u32,
+}
+
+static MEASURED: Mutex<Vec<Measured>> = Mutex::new(Vec::new());
 
 impl Kernels {
     /// The path [`Precision::Fast`] takes for matrices of `ty` in the file's layout: the one
     /// [`Kernels::measure_prefill_path`] measured, or the device's, and the f16 one where the
     /// type has no kernel of that (the int8 kernel on cooperative matrices is Q4_K's only).
     pub fn prefill_choice(&self, ty: GgmlType) -> Result<PrefillChoice> {
-        if let Some(choice) = self.measured(ty) {
+        if let Some((choice, _)) = self.measured(ty) {
             return Ok(choice);
         }
         let path = self.prefill_path(Precision::Fast)?;
@@ -52,10 +59,12 @@ impl Kernels {
         Ok(PrefillChoice { ty, measured: false, path, probe_ms: [0.0; 3] })
     }
 
-    fn measured(&self, ty: GgmlType) -> Option<PrefillChoice> {
+    /// The choice measured for `ty` on this device, and the rows of a launch of its int8 path.
+    fn measured(&self, ty: GgmlType) -> Option<(PrefillChoice, u32)> {
         let ordinal = self.device().ordinal();
         let measured = MEASURED.lock().unwrap_or_else(|e| e.into_inner());
-        measured.iter().find(|(d, choice)| *d == ordinal && choice.ty == ty).map(|(_, c)| *c)
+        let known = measured.iter().find(|m| m.ordinal == ordinal && m.choice.ty == ty)?;
+        Some((known.choice, known.run))
     }
 
     /// Measures which path is fastest for many rows of weights of `ty`, where the device has the
@@ -63,11 +72,16 @@ impl Kernels {
     /// returns that. It takes up to 60 MiB of the device's memory, freed on return, and some
     /// tenths of a second on an integrated GPU. The device should be idle.
     pub fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice> {
-        let known = self.prefill_choice(ty)?;
-        if known.measured || !self.decodes_runs(ty)? {
-            return Ok(known);
+        if !self.decodes_runs(ty)? {
+            return self.prefill_choice(ty);
         }
-        let probe_ms = self.probe_paths(ty)?;
+        if let Some((choice, run)) = self.measured(ty) {
+            self.quantized()?.set_run(ty, run);
+            return Ok(choice);
+        }
+        let known = self.prefill_choice(ty)?;
+        let (probe_ms, run) = self.probe_paths(ty)?;
+        self.quantized()?.set_run(ty, run);
         let fastest = probe_ms.iter().copied().fold(f32::INFINITY, f32::min);
         // In the order of their precision.
         let path = [(PrefillPath::F16, 1), (PrefillPath::F16Flush, 2), (PrefillPath::Int8, 0)]
@@ -76,7 +90,7 @@ impl Kernels {
             .map_or(known.path, |(path, _)| path);
         let choice = PrefillChoice { ty, measured: true, path, probe_ms };
         let mut measured = MEASURED.lock().unwrap_or_else(|e| e.into_inner());
-        measured.push((self.device().ordinal(), choice));
+        measured.push(Measured { ordinal: self.device().ordinal(), choice, run });
         Ok(choice)
     }
 
@@ -92,10 +106,11 @@ impl Kernels {
     }
 
     /// The time of a product of a probe matrix of `ty` with each path, `[int8, f16, f16
-    /// flushed]`: infinite where the type has no kernel. The matrix is larger than the caches of
+    /// flushed]`: infinite where the type has no kernel; and the rows of a launch with which the
+    /// int8 path took that time, its fastest. The matrix is larger than the caches of
     /// an integrated GPU, so that the kernels read their weights from memory as they do from a
     /// model's.
-    fn probe_paths(&self, ty: GgmlType) -> Result<[f32; 3]> {
+    fn probe_paths(&self, ty: GgmlType) -> Result<([f32; 3], u32)> {
         const COLUMNS: u32 = 4096;
         const BYTES: u64 = 24 << 20;
         const MOST_ROWS_OUT: u64 = 8192;
@@ -121,18 +136,9 @@ impl Kernels {
         let y = DeviceBuffer::new(device, u64::from(ROWS) * u64::from(n_out) * 4)?;
         let stream = Stream::new(device)?;
         let (start, end) = (Event::timed(device)?, Event::timed(device)?);
-        let mut best = [f32::INFINITY; 3];
-        for (at, path) in
-            [PrefillPath::Int8, PrefillPath::F16, PrefillPath::F16Flush].into_iter().enumerate()
-        {
-            if !self.has_matmul(ty, path) {
-                continue;
-            }
-            let bytes = Self::prefill_activation_bytes(path, COLUMNS, ROWS);
-            let act = DeviceBuffer::new(device, bytes)?;
-            // Numbers in either form: f16 values of 1.06, int8 codes of 60, factors of 0.0115.
-            act.write(0, &vec![0x3c; bytes as usize])?;
-            // The first run makes the pipelines and does not count.
+        let run = |path: PrefillPath, act: &DeviceBuffer| -> Result<f32> {
+            let mut best = f32::INFINITY;
+            // The first round makes the pipelines and does not count.
             for round in 0..=ROUNDS {
                 start.record(&stream)?;
                 // SAFETY: `w` holds a matrix of n_out rows of COLUMNS values of `ty`, `act` ROWS
@@ -154,10 +160,38 @@ impl Kernels {
                 end.record(&stream)?;
                 stream.synchronize()?;
                 if round > 0 {
-                    best[at] = best[at].min(end.elapsed_ms_since(&start)?);
+                    best = best.min(end.elapsed_ms_since(&start)?);
+                }
+            }
+            Ok(best)
+        };
+        let quantized = self.quantized()?;
+        let (mut best, mut fastest_run) = ([f32::INFINITY; 3], crate::MAX_BATCH);
+        for (at, path) in
+            [PrefillPath::Int8, PrefillPath::F16, PrefillPath::F16Flush].into_iter().enumerate()
+        {
+            if !self.has_matmul(ty, path) {
+                continue;
+            }
+            let bytes = Self::prefill_activation_bytes(path, COLUMNS, ROWS);
+            let act = DeviceBuffer::new(device, bytes)?;
+            // Numbers in either form: f16 values of 1.06, int8 codes of 60, factors of 0.0115.
+            act.write(0, &vec![0x3c; bytes as usize])?;
+            if path != PrefillPath::Int8 {
+                best[at] = run(path, &act)?;
+                continue;
+            }
+            for rows in quantized.run_sizes(ty) {
+                quantized.set_run(ty, rows);
+                let ms = run(path, &act)?;
+                if std::env::var_os("ARES_VK_PIPELINE_STATS").is_some() {
+                    eprintln!("{ty}: {ROWS} rows in launches of {rows}: {ms:.3} ms");
+                }
+                if ms < best[at] {
+                    (best[at], fastest_run) = (ms, rows);
                 }
             }
         }
-        Ok(best)
+        Ok((best, fastest_run))
     }
 }

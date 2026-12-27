@@ -1138,7 +1138,8 @@ fn the_selection_follows_the_rule_and_hands_its_lists_over() {
 
 /// The exact weight kernel (`Kernels::matvec_exact`, the stream mixers' and the n-gram block's
 /// products) of every weight type gives the bits the F32 kernel gives for the decoded matrix
-/// (within 1e-6 for the types whose value is a sum), and the definition within f32 rounding; a
+/// (within 1e-6 for the types whose value is a sum, and on a device that gives each type's kernel
+/// a width of its own), and the definition within f32 rounding; a
 /// type that holds no weights is refused by name.
 #[test]
 fn the_exact_products_are_those_of_the_decoded_matrix() {
@@ -1198,7 +1199,7 @@ fn the_exact_products_are_those_of_the_decoded_matrix() {
                     read_f32(&y, (n_out * n_batch) as usize),
                     read_f32(&y_f32, (n_out * n_batch) as usize),
                 );
-                if has_offset(ty) {
+                if has_offset(ty) || d.runs_narrow_warps() {
                     let want64: Vec<f64> = want.iter().map(|v| f64::from(*v)).collect();
                     assert!(rel_max(&got, &want64) < 1e-6, "{ty} {n_in}x{n_out}x{n_batch}");
                 } else {
