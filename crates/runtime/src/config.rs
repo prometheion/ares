@@ -17,8 +17,9 @@ use ares_state::CheckpointPolicy;
 pub const PIECE_MS: f64 = 650.0;
 
 /// The longest a step of more than [`RuntimeConfig::lone_rows`] rows takes for a prompt read
-/// alone, in milliseconds ([`RuntimeConfig::lone_ms`]): a request that comes meanwhile waits for its end. An RTX 4070 reads 1024
-/// rows of a 30B in 0.7 s; a card of half its rate takes as many as fit, which is most of the gain.
+/// alone, in milliseconds ([`RuntimeConfig::lone_ms`]): a request that comes meanwhile waits for
+/// its end. An RTX 4070 reads 1024 rows of a 30B in 0.7 s; a card of half its rate takes as many
+/// as fit, which is most of the gain.
 pub const LONE_MS: f64 = 1000.0;
 
 /// The settings of the conductor and its bookkeeping.

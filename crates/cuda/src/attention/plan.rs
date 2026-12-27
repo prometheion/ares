@@ -2054,9 +2054,10 @@ mod tests {
     }
 
     /// The planner gives `prompt_pieces` the longest of a step's tiles: on 46 multiprocessors
-    /// with one KV head, the 25 tiles of 512 rows after a short history read 149 to 640 cells at 128, the longest more than 1.5 times the mean, so they keep the budget's
-    /// 3 pieces (a tile as many as its entries allow), where the cost alone takes 1 (measured 6 to
-    /// 10 % slower on the RTX 4070).
+    /// with one KV head, the 25 tiles of 512 rows after a short history read 149 to 640 cells at
+    /// 128, the longest more than 1.5 times the mean, so they keep the budget's 3 pieces (a tile
+    /// as many as its entries allow), where the cost alone takes 1 (measured 6 to 10 % slower on
+    /// the RTX 4070).
     #[test]
     fn a_wide_step_after_a_short_history_keeps_the_pieces_of_the_budget() {
         for format in [CacheFormat::Q5, CacheFormat::Q8] {
