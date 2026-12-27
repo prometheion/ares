@@ -675,6 +675,56 @@ fn activations(rng: &mut Rng, n_rows: u32, n: u32) -> Vec<f32> {
     (0..n_rows * n).map(|_| rng.activation()).collect()
 }
 
+/// On a device whose decode kernels run in narrow warps the experts of quantized types take their
+/// integer products once [`ExpertRowKernels::prepare`] has measured them: against the exact result,
+/// within the error of 8-bit activations, on every tile, with experts missing in a first round.
+#[test]
+fn experts_on_integer_products_match_the_reference() {
+    let Some(gpus) = gpus() else { return };
+    for gpu in gpus.iter().filter(|gpu| gpu.device.runs_narrow_warps()) {
+        // Kernels of its own: the measurement is theirs, and the other tests keep the tiles.
+        let own = Gpu {
+            device: gpu.device.clone(),
+            kernels: gpu.kernels.clone(),
+            rows: ExpertRowKernels::load(&gpu.kernels).unwrap(),
+        };
+        let quantized: Vec<GgmlType> = ExpertShape::types().filter(|t| t.is_quantized()).collect();
+        let mut ran = 0;
+        for (i, ty) in quantized.iter().enumerate() {
+            let down_ty = quantized[(i + 5) % quantized.len()];
+            let layer = synthetic_layer_of(*ty, down_ty, 24, 8, 900 + i as u64);
+            own.rows.prepare(&[layer.shape]).unwrap();
+            let mut rng = Rng(0x51de_cafe_f00d_0100 + i as u64);
+            for (n_rows, tile, pattern) in [
+                (1u32, 8u32, Pattern::Random),
+                (9, 16, Pattern::OneExpertTakesEveryRow),
+                (30, 32, Pattern::EveryRowDifferent),
+                (70, 64, Pattern::Skewed),
+            ] {
+                if !own.rows.runs_int8(&layer.shape, n_rows) {
+                    eprintln!("{}: on the tiles", layer.name);
+                    continue;
+                }
+                ran += 1;
+                let x = activations(&mut rng, n_rows, layer.shape.n_embd);
+                let picks = picks(&pattern, &layer.shape, n_rows, &mut rng);
+                let exact = exact(&layer, &x, &picks, n_rows, &|_| true);
+                let odd = |e: u32| e % 2 == 1;
+                let even = |e: u32| e % 2 == 0;
+                for rounds in [&[&(|_| true) as &dyn Fn(u32) -> bool][..], &[&odd, &even]] {
+                    let run = run_rounds(&own, &layer, &x, &picks, n_rows, tile, rounds, None);
+                    let off = relative_rms(
+                        run.out.iter().zip(&exact.out).map(|(g, e)| (f64::from(*g), *e)),
+                    );
+                    eprintln!("{}: {n_rows} rows, tile {tile}: output {off:.2e} rms", layer.name);
+                    assert!(off <= 3e-2, "{}: {n_rows} rows, tile {tile}: {off}", layer.name);
+                }
+            }
+        }
+        assert!(ran > 0, "{}: no type took the integer products", own.device.info().name);
+    }
+}
+
 #[test]
 fn experts_match_the_reference_on_generated_blocks() {
     let Some(gpus) = gpus() else { return };

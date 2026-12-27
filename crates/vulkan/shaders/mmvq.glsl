@@ -64,6 +64,12 @@ layout(push_constant, std430) uniform Push {
 // loop of 8.
 const uint SPEC_BATCH = ARES_NB;
 const uint NB = SPEC_BATCH == 0 ? ARES_MAX_BATCH : SPEC_BATCH;
+// The sums a lane keeps per output row: the narrow kernels for many rows have more than eight.
+#if ARES_NARROW
+#define MOST_ROWS NB
+#else
+#define MOST_ROWS ARES_MAX_BATCH
+#endif
 
 // Blocks of a row a lane loads before it uses any (ARES_UNROLL).
 const uint UNROLL = ARES_UNROLL;
@@ -104,9 +110,9 @@ void main() {
         wrow[r] = pc.w + uint64_t(min(row0 + r, pc.n_out - 1)) * row_bytes;
     }
 
-    float acc[ROWS][ARES_MAX_BATCH];
+    float acc[ROWS][MOST_ROWS];
     [[unroll]] for (uint r = 0; r < ROWS; r++) {
-        [[unroll]] for (uint b = 0; b < ARES_MAX_BATCH; b++) {
+        [[unroll]] for (uint b = 0; b < MOST_ROWS; b++) {
             acc[r][b] = 0.0;
         }
     }

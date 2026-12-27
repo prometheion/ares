@@ -27,6 +27,9 @@ pub(crate) enum Lanes {
     /// depends on the registers a lane has (Intel's compiler gives a lane of 8 four times the
     /// registers of a lane of 32), [`Lazy::new_any`].
     Any,
+    /// The widest narrower than 32 at which the compiler spills nothing, for a kernel that has
+    /// the narrow form alone (`shaders/warp.glsl`), [`Lazy::new_narrow`].
+    Narrow,
 }
 
 struct ModuleInner {
@@ -275,6 +278,32 @@ pub(crate) fn warped(
         }
     }
     Ok(best)
+}
+
+/// The kernel of a shader that has the narrow form alone, in warps of the widest of the device's
+/// narrow widths at which it spills no register, or the fewest.
+fn narrowed(device: &Device, image: &[u8]) -> Result<Function> {
+    let physical = device.physical();
+    let module = Module::load(device, image)?;
+    let widths = match physical.forced_warp {
+        Some(lanes) => vec![lanes],
+        None => physical.narrow_widths.clone(),
+    };
+    let mut best: Option<(Function, u64)> = None;
+    for lanes in widths {
+        let (function, spills) = module.pipeline("main", &[], Warp::Narrow(lanes))?;
+        let spills = spills.unwrap_or(0);
+        if best.as_ref().is_none_or(|(_, least)| spills < *least) {
+            best = Some((function, spills));
+        }
+        if spills == 0 {
+            break;
+        }
+    }
+    best.map(|(function, _)| function).ok_or_else(|| Error::Unsupported {
+        device: physical.info.name.clone(),
+        reason: "it runs no subgroups narrower than 32".into(),
+    })
 }
 
 /// The warps a pipeline is made for.
@@ -729,6 +758,11 @@ impl Lazy {
         })
     }
 
+    /// A kernel that has the narrow form alone ([`narrowed`]).
+    pub(crate) fn new_narrow(device: &Device, image: &'static [u8]) -> std::sync::Arc<Self> {
+        Self::with(device, Forms { wide: image, narrow: None }, Lanes::Narrow)
+    }
+
     /// A kernel in the form that suits the device ([`warped`]), whose launches are the same in both.
     pub(crate) fn new_warped(device: &Device, forms: Forms) -> std::sync::Arc<Self> {
         Self::with(device, forms, Lanes::Device)
@@ -772,6 +806,7 @@ impl Lazy {
                 let like = self.like.as_ref().map(|first| first.get()).transpose()?;
                 warped(&self.device, self.forms, &[], like)?
             }
+            Lanes::Narrow => narrowed(&self.device, self.forms.wide)?,
             lanes => Module::load_with(&self.device, self.forms.wide, lanes)?.function("main")?,
         };
         Ok(self.cell.get_or_init(|| made))

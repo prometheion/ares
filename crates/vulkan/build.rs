@@ -108,7 +108,7 @@ const NARROW_ROWS: u32 = 4;
 /// The decode kernels in narrow warps for many rows, `mmvq_<type>_run<n>`: the activation rows of a
 /// launch, and the output rows of a warp, fewer the more of the others there are, since a lane keeps
 /// a sum of each pair. A weight is decoded once for all rows of a launch.
-const RUNS: [(u32, u32); 2] = [(16, 2), (32, 1)];
+const RUNS: [(u32, u32); 3] = [(16, 2), (32, 1), (64, 1)];
 
 /// The output rows a narrow warp of the weight kernel `name` computes; `ARES_NARROW_ROWS=n` gives
 /// every weight kernel `n`, for measuring.
@@ -180,6 +180,10 @@ const TOWER_ATTENTION: [(&str, &str, &[&str]); 4] = [
     ("tower_attention_tile_d96", "tower_attention_tile.glsl", &["-DTOWER_D=96"]),
     ("tower_attention_cm_d96", "tower_attention_cm.glsl", &["-DTOWER_D=96"]),
 ];
+
+/// The pairs a workgroup of the many-row expert kernels in narrow warps takes (`ER_RUN`;
+/// `RUN_PAIRS` in `src/expert_rows.rs`).
+const EXPERT_RUN: u32 = 16;
 
 /// The weight types of the experts' decode kernels (`shaders/expert_ffn.glsl`, a template over
 /// the type): the name in the kernels' names and the file that defines the type. Every weight
@@ -475,6 +479,38 @@ fn main() {
                 variants.push(variant);
             }
             listing.push((name, rows, variants));
+        }
+    }
+    // The many-row expert kernels in narrow warps, for the quantized types (`shaders/expert_runs.glsl`).
+    for (ty, file) in EXPERT_TYPES {
+        if ["f32", "f16", "bf16"].contains(&ty) {
+            continue;
+        }
+        let source = generated.join(format!("expert_runs_{ty}.comp"));
+        fs::write(
+            &source,
+            format!(
+                "#version 450\n#include \"mmvq_common.glsl\"\n#include \"{file}\"\n\
+                 #include \"expert_runs.glsl\"\n"
+            ),
+        )
+        .expect("write a generated shader");
+        for (role, down) in [("gate_up", 0), ("down", 1)] {
+            let name = format!("expert_runs_{role}_{ty}");
+            jobs.push(Job {
+                source: source.clone(),
+                target: out.join(format!("{name}.spv")),
+                rows: 0,
+                batch: 0,
+                unroll: 0,
+                defines: vec![
+                    "-DARES_MMVQ_WARPS=4".to_owned(),
+                    format!("-DER_RUN={EXPERT_RUN}"),
+                    format!("-DER_DOWN={down}"),
+                ],
+                narrow: true,
+            });
+            listing.push((name.clone(), 0, vec![name]));
         }
     }
     // The f16 prefill kernels without cooperative matrices: a source of four includes per type
