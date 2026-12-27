@@ -577,7 +577,13 @@ impl Run {
             text: log_text.then(String::new),
             told: Told::default(),
         };
-        match hand_over(lease, id, move |engine| engine.submit(request, sink)).await {
+        let submitted = tokio::select! {
+            biased;
+            submitted = hand_over(lease, id, move |engine| engine.submit(request, sink)) => submitted,
+            // The task cancels what the engine still accepts.
+            error = run.stop.raised() => return Err(error),
+        };
+        match submitted {
             Ok(guard) => run.guard = guard,
             Err(error) => {
                 // The engine never had it: there is no end to tell.
@@ -1040,7 +1046,7 @@ impl DecisionRun {
     pub async fn start(
         lease: &Lease,
         request: DecisionRequest,
-        stop: Stop,
+        mut stop: Stop,
     ) -> Result<Self, ApiError> {
         let id = request.id;
         let model = request.model.clone();
@@ -1052,7 +1058,12 @@ impl DecisionRun {
             let _ = tx.send(outcome);
         });
 
-        let guard = hand_over(lease, id, move |engine| engine.decide(request, sink)).await?;
+        let guard = tokio::select! {
+            biased;
+            guard = hand_over(lease, id, move |engine| engine.decide(request, sink)) => guard?,
+            // The task cancels what the engine still accepts.
+            error = stop.raised() => return Err(error),
+        };
         Ok(Self { rx, guard, engine: lease.engine().clone(), started, stop, model })
     }
 
