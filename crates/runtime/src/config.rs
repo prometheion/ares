@@ -151,8 +151,7 @@ pub struct RuntimeConfig {
     /// The longest a step may take by the price measured at the start: where one of the usual
     /// rows would take longer, prompts are read in steps of fewer. For devices whose kernel driver
     /// ends work that takes too long and loses it without an error, as Linux's i915 does after
-    /// 20 s with an integrated GPU's (#255), and models whose step is one piece of such work.
-    /// `None`: no bound.
+    /// 20 s with an integrated GPU's (#255). `None`: no bound.
     pub longest_step: Option<Duration>,
 }
 

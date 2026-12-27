@@ -55,8 +55,9 @@ batches of 256 and answered garbage (a 64-row step takes 18.8 s there).
   `rows_in_reach` in `crates/runtime/src/conductor/measure.rs`, #255): the measurement at load climbs
   from 16 rows by doublings to the first size that passes the bound, so none of its steps takes more
   than twice as long, and prompts are read in steps of the size before. The log names them. A
-  mixture has no bound: its step reaches the device layer by layer, and it is cheaper a row the more
-  rows share an expert. Nor do cards.
+  mixture is bound too: its step goes out layer by layer, so no driver ends it, but it holds the
+  other requests as long, and a row of the 35B costs 21 ms in a step of 128 and 19 in one of 1024.
+  Cards have no bound: what takes a mixture's step seconds there is the drive.
 - Not covered: one command that alone outlasts the timeout. The load warns when a measured step
   takes 5 s or more all the same (`long_step_warning` in `crates/server/src/load/start.rs`).
 

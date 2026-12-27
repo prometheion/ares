@@ -146,8 +146,8 @@ model leaves is for K and V in RAM and the prompt cache. `--vram` caps the GPU's
 whose experts fit has all of them there and keeps no copy in RAM.
 
 A driver ends work that runs too long (Intel's i915 after 20 s) and loses its results without an
-error. So the load measures what a step of a dense model takes and reads prompts in steps of at most
-5 s; the log names their rows. (A mixture's step goes to the GPU in short pieces.) A smaller `--ubatch-size` makes them shorter still, for other requests' sake.
+error. So the load measures what a step takes and reads prompts in steps of at most 5 s; the log
+names their rows. A smaller `--ubatch-size` makes them shorter still, for other requests' sake.
 
 ## One card or two
 

@@ -69,12 +69,9 @@ where
         ssd: budget.ssd.clone(),
         max_rows: engine.max_rows,
         warm_up_prices: !engine.prices_later,
-        // A mixture's step goes to the device layer by layer, as the host serves its experts: no
-        // piece of it comes near the limit, and it is the cheaper a row the more rows share an
-        // expert.
         longest_step: devices
             .iter()
-            .any(|device| shares_the_ram::<D::Gpu>(device) && budget.rest() == Rest::Cache)
+            .any(|device| shares_the_ram::<D::Gpu>(device))
             .then_some(LONGEST_STEP),
         max_request_context: options.max_request_context,
         generation_floor: options
