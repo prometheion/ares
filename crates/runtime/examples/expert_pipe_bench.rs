@@ -648,6 +648,7 @@ fn bench_experts(experts: &[&[Vec<u8>; 3]], rows: usize) -> Vec<CpuExpert> {
             down: m[2].as_ptr(),
             rows: (1u32 << rows) - 1,
             weight: [0.1; 8],
+            factors: [1.0; 3],
         })
         .collect()
 }
@@ -1143,7 +1144,7 @@ fn main() -> Result<(), AnyError> {
         workers = cpus.len();
         let pool = CpuPool::new(&placement, Duration::from_millis(options.spin_ms))?;
         let calibrating = Instant::now();
-        store.enable_cpu(pool, shapes.clone(), options.serve)?;
+        store.enable_cpu(pool, shapes.clone(), vec![None; shapes.len()], options.serve)?;
         let model = store.cost_model().ok_or("no cost model")?;
         // The bench's file has down as Q2_0 in every layer.
         let us = |ty: GgmlType, pairs: usize| {

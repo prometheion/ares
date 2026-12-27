@@ -247,6 +247,35 @@ measured per type on every card at load** (`Kernels::measure_prefill_path`, `src
 Measured choices per card:
 [kernel-measurements.md, "The prefill path per type and card"](../experiments/kernel-measurements.md#the-prefill-path-per-type-and-card-2026-11-22).
 
+### FP4 products of NVFP4 matrices on class 12.0
+
+`fp4.cu` (`fp4.cuh`, `src/kernels/fp4.rs`): Blackwell's tensor cores multiply NVFP4 codes as they
+are, four values of E2M1 a cycle where int8 has two and f16 one, with a UE4M3 scale for every 16
+values on both sides. Machine code of `sm_120` cannot hold the instruction, so the module is built
+for `sm_120a` alone and loaded only on class 12.0. The kernel is Basalt's port of Infernix's
+(THIRD-PARTY-NOTICES); what is Ares's own:
+
+- **The weights stay the file's blocks.** Basalt keeps codes and scales in planes. Here the warpgroup
+  that waits for the tensor copies takes the blocks apart instead, a thread a weight row, so decode
+  and every other path read the same copy, and a load moves nothing.
+- **A row is two terms of FP4**: the nearest FP4 numbers, and those of what is left. One term is 8 to
+  9.5 % rms from the row, two are 0.8 to 0.9 %, as the 8-bit activations of the other types are (0.5 to
+  1.1 %). The path it replaces is f16 (0.02 %): that is what the speed is paid with, a KL of 1.7e-4 from
+  the exact products on a 9B, the one model it was measured on; in 0.6 % of the rows another token
+  comes first, all of them near ties. A second term halves the rate.
+- **The matrix's factor** (below) multiplies the outputs, as in every other product.
+- **A row with a NaN or an infinity gives NaN.** FP4 has neither and its rounding drops a NaN, so the
+  row's factor says it, and the request ends with an error as on every other path.
+
+It is a path of the product, not a format, and takes no VRAM: the prepared rows lie where the f16 rows
+would. The dense chooser asks `Kernels::measure_fp4`, which times it at 64, 128, 256 and 512 rows, with
+the rounding of the rows, beside the tile kernels' product without its preparation (their rows are
+written by fused kernels that run anyway); a group of matrices that read one input takes it from the
+fewest rows on from which it was at least 5 % faster, when all of them do (`Kernels::takes_fp4`). The
+log's line of the tile kernels says from where and the times. Fewer rows, `Precision::Exact`, widths
+that are no multiple of 256 and mixtures keep the f16 tiles, and a mixture's load does not measure it.
+Measured: [nvfp4.md](../experiments/nvfp4.md#fp4-products-on-class-120-2026-12-26).
+
 ### What bounds the tile kernels
 
 - **int8** issues 416 instructions per warp and step, 192 of them scaling the integer results; it
@@ -270,6 +299,26 @@ Measured choices per card:
 Ablation numbers: [kernel-measurements.md](../experiments/kernel-measurements.md), "The prefill
 path per type and card" and "Prefill weight kernels: the first round".
 
+### A matrix with few rows
+
+A tile kernel's block walks all of K, so a matrix with few rows has few blocks: 256 rows of 8192
+values with 512 rows of activations are 8 blocks of the large shape on 28 to 46 multiprocessors, and
+take as long as one of them (238 us on an RTX 5060 Ti for what all its tensor cores do in 45).
+
+- `Kernels::matmul_parts` cuts K of an f16 product into pieces of 1 024 values, each a grid of tiles
+  of its own (`piece` of `ares_mm_f16` in `kernels/mm.cuh`). The f32 sums of the pieces go to a
+  scratch of the caller's, one after the other, and are added in their order: by
+  `Kernels::sum_pieces`, or by the kernel that reads them next.
+- `Kernels::product_pieces` cuts matrices of up to 512 rows, by the shape alone: neither the device
+  nor the rows of activations change the bits of a row.
+- Who takes it: a wide step's product of a stream mixer's `down`, and the router's
+  (`mixture/part/wide.rs`).
+- Open: a dense Qwen4 has none of it. It reads the mixers of a prompt through the fused read, eight
+  rows at a time (`read_streams` in `dense/part/streams.rs`): 64 reads for 512 rows, about 1.5 ms by
+  the times of one read on an RTX 5060 Ti, against 0.3 in a mixture (estimate, not measured).
+- CUDA only. Vulkan's tile kernels are cut the same way over the rows, so they have the same to
+  gain (not measured, not built).
+
 ### The second module
 
 `prefill_more.cu`, `mm_types_more.cuh`: IQ2_XXS, IQ1_S, IQ1_M, Q2_0, Q2_K, Q4_0, Q4_1, Q5_0,
@@ -288,6 +337,31 @@ only.
 - Decode rows for these types come from `prefill_bench` at 8 to 32 rows. Q2_K and Q5_1 have none
   (their decode kernels win only up to about 10 rows), nor do unmeasured types.
 
+### The factor of an NVFP4 matrix
+
+A converted NVFP4 file stores a matrix without a factor of its values, one for the matrix or one for
+each expert (`<matrix>.scale`, #471). It is near 1e-4, which no block scale (UE4M3, 2^-9 to 448)
+holds exactly, so the blocks stay as they are and the kernels multiply their **outputs** by it.
+
+- **On the host** it is `Matrix::factor`. The decoded values have it; the bytes do not. A product
+  takes a matrix as a `WeightPtr`, the address and the factor. The traits of `ares-gpu` take that type
+  and no address: who has bytes without a factor (a probe, an image tower) says `.into()`, and a
+  forgotten factor does not compile. The experts' kernels take an
+  `ExpertTable`: the slot or address table and, beside it, four `f32` an expert (gate, up, down, one
+  unread), a constant of the layer in the weight arena. The CPU's experts read the same table.
+- **In a kernel** a type whose decoder has `UNIT` (`fp4_scales.cuh`; `ARES_UNIT` in the shaders)
+  applies it, once an output. For every other type the argument is not read and the code is what it
+  was; the host refuses a factor for them.
+- **The f16 tiles decode a quarter of the block's value** (`UNIT` 4). Without its factor a weight is
+  as large as 2688, and 64 products of it with activations of 1 overflow an f16 sum. A quarter does
+  not, and its smallest weight is still a normal f16.
+- **Refused by name** at load: a scale of another shape or type, and one of a tensor that no such
+  kernel reads (the token embedding, the stream mixers, a DFlash selector's tables, a projector).
+
+`crates/gpu/tests/factors.rs` holds every product to the one without a factor, on both backends;
+`tests/mixture_pipeline.rs` a whole model with factors of 2^-8 to the bits of one without. Real files
+against llama.cpp: [nvfp4.md](../experiments/nvfp4.md).
+
 ### Gang kernels
 
 `prefill_gang.cu`, `mmg.cuh`, `src/kernels/gang.rs`. The tile kernels decode a matrix once for every
@@ -299,7 +373,7 @@ multiplies them with its own 128 activation rows.
 - **Types:** those without a device layout: int8 and f16 paths for IQ3_S, IQ3_XXS, IQ2_S and IQ2_XS, f16
   paths for IQ2_XXS, IQ1_S, IQ1_M, Q2_0, TQ1_0, TQ2_0, MXFP4, NVFP4 and Q1_0. The kernels of the device layouts
   decode in registers and stay ahead at every width.
-- **The bits are the tile kernels'** on the same path, so the choice between the two is one of time
+- **The bits are the tile kernels'** on the same path, the factor of an NVFP4 matrix included, so the choice between the two is one of time
   alone, and a disturbed measurement changes no reply.
 - **A launch.** A block takes a ticket, which names its weight tile and its activation tile. The
   blocks of a weight tile claim pieces of it, decode them and store them in a slot of a ring, wait
@@ -317,7 +391,8 @@ multiplies them with its own 128 activation rows.
   for each other; where it holds none, the tile kernel runs.
 - **The choice** (`Kernels::measure_gangs`): per shape, both kernels in turn at 512 and 1024 rows as
   far as the steps go, then at 384 or at 768, whichever is next to where the gang begins to win; on
-  random weights that no cache holds. The gang runs from the fewest rows from which on it was 3 %
+  random weights that no cache holds. A shape whose prompts take the FP4 products is not asked about,
+  and no wide step is taken for it: they decode nothing and are as fast a row at 512 rows. The gang runs from the fewest rows from which on it was 3 %
   faster at every number. Once per device, shape and process. The load
   log names each shape's times.
 - **Not** for Turing's paths and AMD's cards, and not on Vulkan, which promises no progress between

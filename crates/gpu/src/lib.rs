@@ -59,10 +59,10 @@ pub use vulkan::vram::{OwnVram, VramCount, own_vram, set_vulkan_vram_limit, vulk
 
 pub use ares_cuda::{
     ActivationForm, AttendBuffers, AttentionShape, AttnRow, CacheFormat, CacheGeometry, CommitSet,
-    DevicePtr, ENTRY_CELLS, EmbedRows, FAR_BLOCK_CELLS, FAR_BLOCKS_PER_ENTRY, FAR_MIN_SLOTS,
-    FarBlocks, FarCounters, KeptRows, MatvecPart, MatvecTwo, MergeNorm, NormKind, OutputGate,
-    Precision, PrefillChoice, PrefillPath, PushSlot, RecurrentShape, RopeParams, RopeYarn,
-    SampleBatch, StateFormat, StepDims, WeightLayout, Wire,
+    DevicePtr, ENTRY_CELLS, EmbedRows, ExpertTable, FAR_BLOCK_CELLS, FAR_BLOCKS_PER_ENTRY,
+    FAR_MIN_SLOTS, FarBlocks, FarCounters, Fp4Times, KeptRows, MatvecPart, MatvecTwo, MergeNorm,
+    NormKind, OutputGate, Precision, PrefillChoice, PrefillPath, PushSlot, RecurrentShape,
+    RopeParams, RopeYarn, SampleBatch, StateFormat, StepDims, WeightLayout, WeightPtr, Wire,
 };
 pub use ares_cuda::{
     Arrival, Arrivals, Departure, Departures, MixerMatrix, MixerReadShape, ReadChoice, ReadWrite,
@@ -170,6 +170,12 @@ pub enum Error {
 }
 
 impl Error {
+    /// The error of a launch that only some backends have, asked of one that says it does not.
+    pub(crate) fn not_here(what: &'static str) -> Self {
+        let detail = "this backend has no such kernel".into();
+        ares_vulkan::Error::Invalid { what, detail }.into()
+    }
+
     /// Whether the device refused an allocation for lack of memory.
     pub fn is_out_of_memory(&self) -> bool {
         match self {

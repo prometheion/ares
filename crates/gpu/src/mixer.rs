@@ -6,17 +6,18 @@
 //!
 //! A read is either fused, two launches that stage the mixer's matrices in shared memory
 //! (`read_down`, `read_up`, where [`MixerKernels::reads_fused`] says the device runs them; `read`
-//! runs both, in one launch where the backend has one and [`MixerKernels::measure_read`] found
-//! it faster), or the chain of separate kernels (`stream_norm`, the products, `squash`,
-//! `mix_quant`). Both
-//! backends have the pointwise kernels with CUDA's arguments; the exchange needs a route into
-//! the peer's memory that a kernel writes and polls, which Vulkan does not have, so it refuses
-//! by name there.
+//! runs both, on the tensor cores or in one launch where [`MixerKernels::measure_read`] chose
+//! that), or the chain of separate kernels (`stream_norm`, the products, `squash`, `mix_quant`).
+//! A backend can have that chain's pointwise kernels in the forms the products read and write,
+//! each with what comes before it (`wide_read`, `wide_squash`, `wide_mix`, where
+//! [`MixerKernels::reads_wide`] says so). Both backends have the pointwise kernels with CUDA's
+//! arguments; the exchange needs a route into the peer's memory that a kernel writes and polls,
+//! which Vulkan does not have, so it refuses by name there.
 
 use ares_core::GgmlType;
 
 use crate::{
-    Arrival, Departure, Departures, DevicePtr, Gpu, MixerMatrix, MixerReadShape, ReadChoice,
+    Arrival, Departure, Departures, DevicePtr, Error, Gpu, MixerMatrix, MixerReadShape, ReadChoice,
     ReadWrite, Result,
 };
 
@@ -72,6 +73,59 @@ pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n: u32,
         eps: f32,
     ) -> Result<()>;
+    /// Whether [`MixerKernels::wide_read`], [`MixerKernels::wide_squash`] and
+    /// [`MixerKernels::wide_mix`] run mixers of these sizes
+    /// (`ares_cuda::Q4Kernels::reads_wide`). By default there are none, and the rows of a prompt
+    /// take the pointwise kernels.
+    fn reads_wide(hc: u32, n: u32, rank: u32) -> bool {
+        let _ = (hc, n, rank);
+        false
+    }
+    /// The write, the norm, the f16 form of the normed streams and the product of `inject` of
+    /// a read of any number of rows (`ares_cuda::Q4Kernels::wide_read`).
+    unsafe fn wide_read(
+        &self,
+        stream: &B::Stream,
+        r: DevicePtr,
+        write: Option<(DevicePtr, DevicePtr)>,
+        norm: (DevicePtr, Option<DevicePtr>, DevicePtr),
+        inject: Option<(MixerMatrix, DevicePtr)>,
+        rows: u32,
+        sizes: (u32, u32),
+        eps: f32,
+    ) -> Result<()> {
+        let _ = (stream, r, write, norm, inject, rows, sizes, eps);
+        Err(Error::not_here("wide read"))
+    }
+    /// The low-rank values of such a read from the parts of the product of `down`
+    /// (`ares_cuda::Q4Kernels::wide_squash`).
+    unsafe fn wide_squash(
+        &self,
+        stream: &B::Stream,
+        parts: (DevicePtr, u32),
+        lo: DevicePtr,
+        lo16: DevicePtr,
+        rows: u32,
+        rank: u32,
+        hc: u32,
+    ) -> Result<()> {
+        let _ = (stream, parts, lo, lo16, rows, rank, hc);
+        Err(Error::not_here("wide squash"))
+    }
+    /// The gated mean of such a read, of the f16 streams (`ares_cuda::Q4Kernels::wide_mix`).
+    unsafe fn wide_mix(
+        &self,
+        stream: &B::Stream,
+        x16: DevicePtr,
+        gate: DevicePtr,
+        act: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+    ) -> Result<()> {
+        let _ = (stream, x16, gate, act, rows, hc, n);
+        Err(Error::not_here("wide mix"))
+    }
     unsafe fn squash(
         &self,
         stream: &B::Stream,
@@ -127,12 +181,12 @@ pub trait MixerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n: u32,
         rank: u32,
     ) -> Result<()>;
-    /// Measures whether [`MixerKernels::read`] reads mixers of `shape` faster in one launch or
-    /// in two, for steps of 1, 2, 4 and 8 rows, and keeps the faster
-    /// (`ares_cuda::Q4Kernels::measure_read`; a loader calls it once per shape). By default
-    /// there is no one launch and nothing to measure.
-    fn measure_read(&self, shape: &MixerReadShape) -> Result<ReadChoice> {
-        let _ = shape;
+    /// Decides how [`MixerKernels::read`] reads mixers of `shape`: on the tensor cores where
+    /// they can and f16 holds the weights (`f16`), else in one launch or in two, as measured for
+    /// steps of 1, 2, 4 and 8 rows (`ares_cuda::Q4Kernels::measure_read`; a loader calls it once
+    /// per shape). By default there is one way and nothing to measure.
+    fn measure_read(&self, shape: &MixerReadShape, f16: bool) -> Result<ReadChoice> {
+        let _ = (shape, f16);
         Ok(ReadChoice::DEFAULT)
     }
     /// What [`MixerKernels::measure_read`] chose, per shape.

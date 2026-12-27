@@ -19,5 +19,7 @@ void exact_load8(uint64_t row, uint c, uint64_t tables, out float v[8]) {
 
 #define MMVF_ROW_BYTES(n_in) weight_row_bytes(EXACT_TY, n_in)
 #define MMVF_LOAD8(row, c, v) exact_load8(row, c, pc.tables, v)
+// A matrix of NVFP4 has a factor of its own (fp4_scales.glsl).
+#define MMVF_FACTOR (EXACT_TY == 40u ? pc.factor : 1.0)
 
 #include "mmvf.glsl"

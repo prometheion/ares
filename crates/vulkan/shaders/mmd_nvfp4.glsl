@@ -6,6 +6,10 @@
 #include "mmd_common.glsl"
 #include "fp4_scales.glsl"
 
+// A matrix has a factor of its own. Without it a weight is as large as 2688, and 64 products of it
+// with activations of 1 are more than an f16 sum holds: the scales are taken at a quarter.
+#define ARES_UNIT 4.0
+
 const uint BLOCK_VALUES = 64;
 const uint BLOCK_BYTES = 36;
 
@@ -14,7 +18,7 @@ void md_unit(uint64_t row, uint u, out uint o[16]) {
     const uint half_ = u & 1u;
     [[unroll]] for (uint sub = 0; sub < 2; sub++) {
         const uint s = 2 * half_ + sub;
-        const f16vec2 d = h2(ue4m3_half(ld1(blk + s)));
+        const f16vec2 d = h2(ue4m3_half(ld1(blk + s)) * (1.0 / ARES_UNIT));
         [[unroll]] for (uint i = 0; i < 2; i++) {
             const uint q = ld4(blk + 4 + 8 * s + 4 * i);
             [[unroll]] for (uint k = 0; k < 4; k += 2) {

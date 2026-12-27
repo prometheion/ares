@@ -231,6 +231,7 @@ struct EngMXFP4 {
 // four sub-blocks of 16 values in 8 bytes each (low nibbles the first 8 values,
 // high nibbles the next 8), through the same 16 levels. A lane takes a sub-block.
 struct EngNVFP4 {
+    static constexpr float UNIT = 1.0f;
     static constexpr int BLOCK_VALUES = 64;
     static constexpr int BLOCK_BYTES = 36;
     static constexpr int LANES = 4;

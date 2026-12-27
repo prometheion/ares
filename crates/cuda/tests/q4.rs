@@ -17,8 +17,8 @@ use ares_cuda::{
     Arrival, Arrivals, AttendBuffers, AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat,
     CacheGeometry, CommitSet, Departure, Departures, Device, DeviceBuffer, IndexerShape, Kernels,
     KeyFormat, LayerKernels, ListHandOver, MixerMatrix, MixerReadShape, NgramShape, Plan,
-    Q4Kernels, READ_ROWS, ReadChoice, ReadWrite, RopeParams, Segment, SelectionRule, StepRecord,
-    Stream,
+    PrefillPath, Q4Kernels, READ_ROWS, ReadChoice, ReadWrite, RopeParams, Segment, SelectionRule,
+    StepRecord, Stream,
 };
 use ares_quant::act;
 use common::blocks::{TYPES, random_blocks};
@@ -309,6 +309,179 @@ fn the_stream_mixer_matches_its_formulas() {
         for (name, value) in ["norm", "write", "write+norm", "squash", "mix"].iter().zip(worst) {
             report(&format!("stream mixer {name} rel_max"), value);
             assert!(value < 2e-6, "{name}: {value}");
+        }
+    }
+}
+
+/// The read of a prompt's rows (`wide_read`, `wide_squash`): the residual, the normed streams and
+/// the inject values are those of the formulas for every type of `inject`, with and without a
+/// write, the f16 rows the bytes `prepare_prefill_activations` writes for the f32 ones, also where
+/// those are not asked for, the gated mean of the f16 rows (`wide_mix`) that of the f32 ones as
+/// closely as f16 allows, and the low-rank values those of the sum of the parts. A row has the
+/// same bits alone and among others.
+#[test]
+fn the_wide_read_matches_its_formulas() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x0b7e_1516_28ae_d2a6);
+        eprintln!("  {}", gpu.name());
+        let f16_bytes = |n_in: usize, rows: usize| {
+            Kernels::prefill_activation_bytes(PrefillPath::F16, n_in as u32, rows as u32)
+        };
+        // The f16 rows and their factors at `b`, without the bytes between the rows.
+        let f16_rows = |b: &DeviceBuffer, n_in: usize, rows: usize| -> (Vec<u8>, Vec<u8>) {
+            let bytes = gpu.read_bytes(b, 0, f16_bytes(n_in, rows) as usize);
+            let factors_at = bytes.len() - 4 * rows;
+            let pitch = factors_at / rows;
+            let values = (0..rows).flat_map(|t| bytes[t * pitch..][..2 * n_in].to_vec()).collect();
+            (values, bytes[factors_at..].to_vec())
+        };
+        let converted = |x: &DeviceBuffer, n_in: usize, rows: usize| {
+            let out = gpu.empty(f16_bytes(n_in, rows));
+            unsafe {
+                gpu.kernels
+                    .prepare_prefill_activations(
+                        &gpu.stream,
+                        PrefillPath::F16,
+                        x.ptr(),
+                        out.ptr(),
+                        n_in as u32,
+                        rows as u32,
+                    )
+                    .unwrap();
+            }
+            f16_rows(&out, n_in, rows)
+        };
+        let types = TYPES.into_iter().map(Some).chain([None]);
+        for (k, inject_ty) in types.enumerate() {
+            // The streams of the 35B, of Flash-Next where a row is whole blocks, and small ones.
+            let (hc, n) = [(4usize, 2048usize), (4, 2560), (3, 256)][k % 3];
+            let (d, rows, with_write) = (hc * n, 11usize, k % 2 == 0);
+            let r = rng.floats(rows * d, 3.0);
+            let norm = rng.floats(d, 1.5);
+            let out = rng.floats(rows * n, 2.0);
+            let inj = rng.floats(rows * hc, 6.0);
+            let gate = rng.floats(rows * d, 5.0);
+            let ty = inject_ty.unwrap_or(GgmlType::F32);
+            let inject = random_blocks(&mut rng, ty, hc * d / ty.block_values() as usize);
+            let mut weights = vec![0f32; hc * d];
+            ares_quant::dequantize(ty, &inject, &mut weights).unwrap();
+            let (norm_b, out_b, inj_b) = (gpu.floats(&norm), gpu.floats(&out), gpu.floats(&inj));
+            let inject_b = gpu.bytes(&inject);
+            let run = |rows: usize| {
+                let r_b = gpu.floats(&r[..rows * d]);
+                let xn = gpu.empty((rows * d * 4) as u64);
+                let x16 = gpu.empty(f16_bytes(d, rows));
+                let inj_out = gpu.empty((rows * hc * 4) as u64);
+                let matrix = MixerMatrix { ptr: inject_b.ptr(), ty };
+                unsafe {
+                    gpu.q4
+                        .wide_read(
+                            &gpu.stream,
+                            r_b.ptr(),
+                            with_write.then_some((out_b.ptr(), inj_b.ptr())),
+                            (norm_b.ptr(), Some(xn.ptr()), x16.ptr()),
+                            inject_ty.map(|_| (matrix, inj_out.ptr())),
+                            rows as u32,
+                            (hc as u32, n as u32),
+                            EPS,
+                        )
+                        .unwrap();
+                }
+                let written = gpu.read(&r_b, rows * d);
+                let normed = gpu.read(&xn, rows * d);
+                assert!(
+                    f16_rows(&x16, d, rows) == converted(&xn, d, rows),
+                    "{inject_ty:?}: the f16 rows"
+                );
+                let (again, alone) = (gpu.floats(&written), gpu.empty(f16_bytes(d, rows)));
+                let gate_b = gpu.floats(&gate[..rows * d]);
+                let bytes = act::Layout::of((rows * n) as u64).bytes;
+                let (exact, mixed) = (gpu.empty(bytes), gpu.empty(bytes));
+                let (r32, h32, n32) = (rows as u32, hc as u32, n as u32);
+                unsafe {
+                    let norm = (norm_b.ptr(), None, alone.ptr());
+                    let (q4, s) = (&gpu.q4, &gpu.stream);
+                    q4.wide_read(s, again.ptr(), None, norm, None, r32, (h32, n32), EPS).unwrap();
+                    q4.mix_quant(s, xn.ptr(), gate_b.ptr(), exact.ptr(), r32, h32, n32).unwrap();
+                    q4.wide_mix(s, alone.ptr(), gate_b.ptr(), mixed.ptr(), r32, h32, n32).unwrap();
+                }
+                assert!(
+                    f16_rows(&alone, d, rows) == f16_rows(&x16, d, rows),
+                    "{inject_ty:?}: the f16 rows without the f32 ones"
+                );
+                let values_at = act::Layout::of((rows * n) as u64).values_at;
+                let of = |b: &DeviceBuffer| gpu.read_at(b, values_at, rows * n);
+                let want: Vec<f64> = of(&exact).into_iter().map(f64::from).collect();
+                let worst = rel_max(&of(&mixed), &want);
+                assert!(worst < 5e-4, "{inject_ty:?}: the mean of the f16 rows {worst}");
+                (written, normed, gpu.read(&inj_out, rows * hc))
+            };
+            let (written, normed, injected) = run(rows);
+            let mut want_r: Vec<f64> = r.iter().map(|v| f64::from(*v)).collect();
+            if with_write {
+                for (at, v) in want_r.iter_mut().enumerate() {
+                    let (t, c, i) = (at / d, at % d / n, at % n);
+                    let factor = 2.0 * sigmoid(f64::from(inj[t * hc + c]) / hc as f64);
+                    *v += f64::from(out[t * n + i]) * factor;
+                }
+            }
+            let want_r32 = to_f32(&want_r);
+            let want_xn: Vec<f64> = (0..rows * hc)
+                .flat_map(|j| rms_norm(&want_r32[j * n..][..n], &norm[j % hc * n..][..n], EPS))
+                .collect();
+            let worst = rel_max(&written, &want_r).max(rel_max(&normed, &want_xn));
+            assert!(worst < 2e-6, "{inject_ty:?}: write and norm {worst}");
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            let (r1, x1, i1) = run(1);
+            assert_eq!(bits(&r1), bits(&written[..d]), "{inject_ty:?}: row 0 alone");
+            assert_eq!(bits(&x1), bits(&normed[..d]), "{inject_ty:?}: row 0 alone");
+            if inject_ty.is_none() {
+                continue;
+            }
+            assert_eq!(bits(&i1), bits(&injected[..hc]), "{inject_ty:?}: row 0 alone");
+            let want: Vec<f64> = (0..rows * hc)
+                .map(|j| {
+                    let (x, w) = (&want_xn[j / hc * d..][..d], &weights[j % hc * d..][..d]);
+                    x.iter().zip(w).map(|(x, w)| x * f64::from(*w)).sum()
+                })
+                .collect();
+            let worst = rel_max(&injected, &want);
+            report(&format!("wide read, inject {ty} rel_max"), worst);
+            // As the fused read's sums over as many values.
+            assert!(worst < 2e-4, "{ty}: {worst}");
+        }
+        for (rows, rank, pieces, hc) in [(9usize, 256usize, 8usize, 4usize), (3, 320, 1, 3)] {
+            let parts = rng.floats(pieces * rows * rank, 3.0);
+            let parts_b = gpu.floats(&parts);
+            let lo = gpu.empty((rows * rank * 4) as u64);
+            let lo16 = gpu.empty(f16_bytes(rank, rows));
+            unsafe {
+                gpu.q4
+                    .wide_squash(
+                        &gpu.stream,
+                        (parts_b.ptr(), pieces as u32),
+                        lo.ptr(),
+                        lo16.ptr(),
+                        rows as u32,
+                        rank as u32,
+                        hc as u32,
+                    )
+                    .unwrap();
+            }
+            let want: Vec<f64> = (0..rows * rank)
+                .map(|i| {
+                    let part = |p: usize| f64::from(parts[p * rows * rank + i]);
+                    silu((0..pieces).map(part).sum::<f64>() / hc as f64)
+                })
+                .collect();
+            let worst = rel_max(&gpu.read(&lo, rows * rank), &want);
+            assert!(worst < 2e-6, "wide squash: {worst}");
+            assert!(
+                f16_rows(&lo16, rank, rows) == converted(&lo, rank, rows),
+                "wide squash: the f16 rows"
+            );
         }
     }
 }
@@ -1074,6 +1247,180 @@ fn the_read_in_one_launch_gives_the_bits_of_the_two() {
     }
 }
 
+/// The read on the tensor cores (`ReadChoice::tiles`) of mixers in Q8_0, with `inject` in its type
+/// and in others: the mixed input and the inject values are those of the f64
+/// formulas as closely as f16 weights and values allow, a row has the same bits alone, at any
+/// place and among any others, and with a write of this device's and a peer's output in front and
+/// the mixed input sent to a peer it writes the residual's bits of the two launches, the peer's
+/// copy and its flags. Other types and narrow streams are left to the other reads. So are the
+/// shapes of which only some numbers of rows fit the tensor cores' shared memory (the last two on
+/// an RTX 5060 Ti: `inject` in F32 beside one row's own streams); they hold to the same.
+#[test]
+fn the_read_on_tensor_cores_matches_its_formulas() {
+    let Some(gpus) = gpus() else { return };
+    let q8 = GgmlType::Q8_0;
+    let cases = [
+        (q8, (4usize, 2048usize, 256usize)),
+        (q8, (4, 2560, 320)),
+        (GgmlType::BF16, (4, 2048, 256)),
+        (GgmlType::Q4_K, (3, 2048, 64)),
+        (q8, (8, 2048, 32)),
+        (q8, (2, 4096, 128)),
+        (GgmlType::F32, (4, 2048, 256)),
+        (GgmlType::F32, (4, 3072, 512)),
+        (GgmlType::F32, (3, 2816, 288)),
+    ];
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x2f1c_63d8_94ab_7e05);
+        eprintln!("  {}", gpu.name());
+        let bf16 = GgmlType::BF16;
+        assert!(!gpu.q4.can_read_in_tiles((4, 2048, 256), (bf16, Some(bf16), bf16)).unwrap());
+        assert!(!gpu.q4.can_read_in_tiles((4, 512, 256), (q8, Some(q8), q8)).unwrap());
+        for (inject_ty, (hc, n, rank)) in cases {
+            let ty = q8;
+            let sizes = (hc as u32, n as u32, rank as u32);
+            let what = format!("{ty}, inject {inject_ty}, {hc}x{n} rank {rank}");
+            let of = MixerReadShape {
+                hc: sizes.0,
+                n: sizes.1,
+                rank: sizes.2,
+                down: ty,
+                inject: Some(inject_ty),
+                up: ty,
+            };
+            // As a loader chooses.
+            let chosen = gpu.q4.measure_read(&of, true).unwrap();
+            let what = format!("{} cores, {what}", if chosen.tiles { "tensor" } else { "CUDA" });
+            let d = hc * n;
+            let blocks = |ty: GgmlType, values: usize| values / ty.block_values() as usize;
+            let decode = |ty: GgmlType, bytes: &[u8], values: usize| -> Vec<f32> {
+                let mut out = vec![0f32; values];
+                ares_quant::dequantize(ty, bytes, &mut out).unwrap();
+                out
+            };
+            let down = random_blocks(&mut rng, ty, blocks(ty, rank * d));
+            let inject = random_blocks(&mut rng, inject_ty, blocks(inject_ty, hc * d));
+            let up = random_blocks(&mut rng, ty, blocks(ty, d * rank));
+            let (down_b, inject_b, up_b) = (gpu.bytes(&down), gpu.bytes(&inject), gpu.bytes(&up));
+            let rows = 8;
+            // The rows of different sizes, so that each has a power of two of its own.
+            let mut r = rng.floats(rows * d, 3.0);
+            for (t, row) in r.chunks_exact_mut(d).enumerate() {
+                row.iter_mut().for_each(|v| *v *= [1.0, 40.0, 0.01][t % 3]);
+            }
+            // Small enough that the gates are of the size a sigmoid is not flat at, whatever the
+            // scale of the random weights.
+            let norm: Vec<f32> = rng.floats(d, 1.5).iter().map(|v| v * 0.01).collect();
+            let norm_b = gpu.floats(&norm);
+            let matrix = |b: &DeviceBuffer, ty: GgmlType| MixerMatrix { ptr: b.ptr(), ty };
+            // A read of the rows `of` of `r`, in that order.
+            let read = |of: &[usize]| -> (Vec<f32>, Vec<f32>) {
+                let some: Vec<f32> = of.iter().flat_map(|t| r[t * d..][..d].to_vec()).collect();
+                let c = ReadCase::new(&gpu, &mut Rng(1), (of.len(), hc, n, rank));
+                let r_b = gpu.floats(&some);
+                unsafe {
+                    gpu.q4
+                        .read(
+                            &gpu.stream,
+                            (r_b.ptr(), r_b.ptr()),
+                            None,
+                            (
+                                norm_b.ptr(),
+                                c.xn.ptr(),
+                                matrix(&down_b, ty),
+                                Some(matrix(&inject_b, inject_ty)),
+                            ),
+                            c.partials.ptr(),
+                            (matrix(&up_b, ty), c.act.ptr(), Some(c.inj.ptr())),
+                            None,
+                            of.len() as u32,
+                            sizes,
+                            EPS,
+                        )
+                        .unwrap();
+                }
+                let values_at = act::Layout::of((of.len() * n) as u64).values_at;
+                (gpu.read_at(&c.act, values_at, of.len() * n), gpu.read(&c.inj, of.len() * hc))
+            };
+            let all: Vec<usize> = (0..rows).collect();
+            let (m, inj) = read(&all);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+            for of in [vec![0], vec![5], vec![7, 2, 6], vec![4, 3, 2, 1, 0]] {
+                let (some, some_inj) = read(&of);
+                for (k, t) in of.iter().enumerate() {
+                    let (a, b) = (&some[k * n..][..n], &m[t * n..][..n]);
+                    assert_eq!(bits(a), bits(b), "{what}: row {t} among {of:?}");
+                    let (a, b) = (&some_inj[k * hc..][..hc], &inj[t * hc..][..hc]);
+                    assert_eq!(bits(a), bits(b), "{what}: row {t} among {of:?}");
+                }
+            }
+            let (down_w, inject_w, up_w) = (
+                decode(ty, &down, rank * d),
+                decode(inject_ty, &inject, hc * d),
+                decode(ty, &up, d * rank),
+            );
+            let shape = (rows, hc, n, rank);
+            let (want_m, want_inj) = read_reference(&r, &norm, &down_w, &inject_w, &up_w, shape);
+            let (worst, inj_worst) = (rel_max(&m, &want_m), rel_max(&inj, &want_inj));
+            report(&format!("{what}: mixed input rel_max"), worst);
+            report(&format!("{what}: inject rel_max"), inj_worst);
+            assert!(worst < 1e-3 && inj_worst < 1e-3, "{what}: {worst}, {inj_worst}");
+
+            // With everything a read can do, against the two launches.
+            let shape = (3, hc, n, rank);
+            let mut results = Vec::new();
+            for tiles in [false, true] {
+                let c = ReadCase::new(&gpu, &mut Rng(7), shape);
+                let first =
+                    Arrival { data: c.peer_out.ptr(), flags: c.peer_flags.ptr(), token: TOKEN_IN };
+                let write = ReadWrite {
+                    own: Some(c.out.ptr()),
+                    inj: c.inj_in.ptr(),
+                    peers: Some(Arrivals { first, count: 1, stride: 0 }),
+                };
+                let to = Departure { data: c.peer_act.ptr(), flags: c.flags_out.ptr(), token: 0 };
+                let list = gpu.bytes(&Departures::entry(&to));
+                let push = Some(Departures { list: list.ptr(), count: 1, token: TOKEN_OUT });
+                let choice = if tiles { chosen } else { ReadChoice::DEFAULT };
+                gpu.q4.keep_read_choice(&of, choice);
+                unsafe {
+                    gpu.q4
+                        .read(
+                            &gpu.stream,
+                            (c.r_src.ptr(), c.r_dst.ptr()),
+                            Some(write),
+                            (
+                                norm_b.ptr(),
+                                c.xn.ptr(),
+                                matrix(&down_b, ty),
+                                Some(matrix(&inject_b, inject_ty)),
+                            ),
+                            c.partials.ptr(),
+                            (matrix(&up_b, ty), c.act.ptr(), Some(c.inj.ptr())),
+                            push,
+                            3,
+                            sizes,
+                            EPS,
+                        )
+                        .unwrap();
+                }
+                results.push(c.results(&gpu, shape));
+            }
+            assert!(results[0][0] == results[1][0], "{what}: the residual");
+            assert!(results[1][2] == results[1][4], "{what}: the peer's copy");
+            assert!(results[0][5] == results[1][5], "{what}: the peer's flags");
+            let values = |bytes: &[u8]| -> Vec<f32> {
+                bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+            };
+            let at = act::Layout::of((3 * n) as u64).values_at as usize;
+            let two: Vec<f64> = values(&results[0][2][at..]).into_iter().map(f64::from).collect();
+            let worst = rel_max(&values(&results[1][2][at..]), &two);
+            assert!(worst < 1e-3, "{what}: against the two launches {worst}");
+        }
+    }
+}
+
 /// `Q4Kernels::measure_read` times the two ways of a read of the 35B's mixers (Q8_0) where the
 /// one launch can run, keeps the faster, and the read then takes it; a pair of types no one
 /// reader takes is kept as two launches without a probe.
@@ -1086,8 +1433,9 @@ fn the_read_takes_the_launches_its_probe_measured_faster() {
         let shape =
             MixerReadShape { hc: 4, n: 2048, rank: 256, down: q8, inject: Some(q8), up: q8 };
         let sizes = (shape.hc, shape.n, shape.rank);
-        let choice = gpu.q4.measure_read(&shape).unwrap();
-        assert!(choice.measured);
+        // Without the tensor cores first: weights that f16 does not hold.
+        let choice = gpu.q4.measure_read(&shape, false).unwrap();
+        assert!(choice.measured && !choice.tiles);
         assert_eq!(gpu.q4.read_choice(&shape), choice);
         for (k, rows) in READ_ROWS.into_iter().enumerate() {
             let can = gpu.q4.can_read_in_one_launch(rows, sizes, (q8, Some(q8), q8)).unwrap();
@@ -1103,8 +1451,12 @@ fn the_read_takes_the_launches_its_probe_measured_faster() {
         }
         eprintln!("  {}: {:?}", gpu.name(), choice);
         let mixed = MixerReadShape { up: GgmlType::Q4_K, ..shape };
-        let choice = gpu.q4.measure_read(&mixed).unwrap();
+        let choice = gpu.q4.measure_read(&mixed, true).unwrap();
         assert!(choice.measured && choice.one_launch == [false; 4] && choice.us == [[0.0; 2]; 4]);
+        // With them: taken wherever the device can, by rule, so that every load reads alike.
+        let can = gpu.q4.can_read_in_tiles(sizes, (q8, Some(q8), q8)).unwrap();
+        let choice = gpu.q4.measure_read(&shape, true).unwrap();
+        assert_eq!((choice.tiles, choice.us == [[0.0; 2]; 4]), (can, can));
     }
 }
 
@@ -2609,6 +2961,7 @@ const NGRAM_REAL: NgramShape = NgramShape {
     heads: 16,
     row_dim: 160,
     ty: GgmlType::IQ4_NL,
+    factor: 1.0,
     conv_kernel: 4,
     dilation: 3,
 };
@@ -2618,6 +2971,7 @@ const NGRAM_SMALL: NgramShape = NgramShape {
     heads: 3,
     row_dim: 32,
     ty: GgmlType::IQ4_NL,
+    factor: 1.0,
     conv_kernel: 3,
     dilation: 2,
 };
@@ -2638,6 +2992,7 @@ fn the_ngram_rows_of_every_weight_type_are_decoded() {
                 heads: 2,
                 row_dim: 256,
                 ty,
+                factor: 1.0,
                 conv_kernel: 4,
                 dilation: 3,
             };

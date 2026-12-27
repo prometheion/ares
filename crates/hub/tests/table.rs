@@ -44,8 +44,9 @@ fn every_entry_is_a_pinned_file() {
         }
         assert_eq!(model.source.repository.split('/').next(), Some("unsloth"), "the issue's rule");
         assert!(model.licence.link.starts_with("https://huggingface.co/"), "{}", model.name);
-        // Muse Glimmer's UD-Q4_K_XL is made of other weights than its other quants.
-        let sets = if model.name == "muse-glimmer" { 2 } else { 1 };
+        // Muse Glimmer's UD-Q4_K_XL and its NVFP4 file are each made of other weights than its other
+        // quants.
+        let sets = if model.name == "muse-glimmer" { 3 } else { 1 };
         assert_eq!(model.family.len(), sets, "{}", model.name);
         for set in model.family {
             assert_eq!(set.len(), 3);
@@ -181,7 +182,7 @@ fn every_quant_is_whole() {
     assert_eq!(table::models()[0].quants.len(), 26);
     assert_eq!(table::models()[1].quants.len(), 13);
     assert_eq!(table::models()[2].quants.len(), 23);
-    assert_eq!(table::models()[3].quants.len(), 15);
+    assert_eq!(table::models()[3].quants.len(), 16);
 }
 
 #[test]

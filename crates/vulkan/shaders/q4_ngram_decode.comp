@@ -2,7 +2,8 @@
 // The fetched table rows of the hashed n-gram embedding decoded to f32, CUDA's
 // `ares_q4_ngram_decode` (kernels/q4_ngram.cuh): per row of the step the table rows of all heads
 // one after the other, each `row_dim` values of type `ty` (a ggml type id) in `row_bytes`
-// bytes, so table row t of the buffer is values t * row_dim .. (t + 1) * row_dim - 1 of `emb`.
+// bytes, so table row t of the buffer is values t * row_dim .. (t + 1) * row_dim - 1 of `emb`,
+// times `factor`.
 // One invocation per value, decoded as ggml decodes it (weight_value.glsl): every weight type, the
 // i-quants with the codebooks at `tables`. A row starts on an even byte.
 #include "mmvq_common.glsl"
@@ -18,6 +19,7 @@ layout(push_constant, std430) uniform Push {
     uint row_dim;
     uint row_bytes;
     uint n_values;
+    float factor;
 } pc;
 
 void main() {
@@ -27,5 +29,6 @@ void main() {
     }
     const uint table_row = uint(v / pc.row_dim);
     const uint i = uint(v - uint64_t(table_row) * pc.row_dim);
-    FloatRef(pc.emb + 4 * v).v[0] = weight_value(pc.fetched + uint64_t(table_row) * pc.row_bytes, pc.ty, i, pc.tables);
+    FloatRef(pc.emb + 4 * v).v[0] =
+        weight_value(pc.fetched + uint64_t(table_row) * pc.row_bytes, pc.ty, i, pc.tables) * pc.factor;
 }

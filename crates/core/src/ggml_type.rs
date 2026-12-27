@@ -48,10 +48,11 @@ pub enum GgmlType {
     NVFP4 = 40,
     Q1_0 = 41,
     Q2_0 = 42,
+    F8_E4M3 = 43,
 }
 
 /// Every type the engine knows, in file-id order.
-pub const ALL_TYPES: [GgmlType; 35] = [
+pub const ALL_TYPES: [GgmlType; 36] = [
     GgmlType::F32,
     GgmlType::F16,
     GgmlType::Q4_0,
@@ -87,6 +88,7 @@ pub const ALL_TYPES: [GgmlType; 35] = [
     GgmlType::NVFP4,
     GgmlType::Q1_0,
     GgmlType::Q2_0,
+    GgmlType::F8_E4M3,
 ];
 
 impl GgmlType {
@@ -140,6 +142,7 @@ impl GgmlType {
             NVFP4 => (64, 36),
             Q1_0 => (128, 18),
             Q2_0 => (64, 18),
+            F8_E4M3 => (1, 1),
         }
     }
 
@@ -156,15 +159,22 @@ impl GgmlType {
     /// Whether a model file can hold weights in this type: the float types (F32, F16, BF16),
     /// the legacy and K quantizations, the i-quants, the ternary and 1-bit types and the 4-bit
     /// floats. Not the integer types and F64 (not weights), nor Q8_1 and Q8_K (formats of
-    /// activations).
+    /// activations), nor F8_E4M3, which only a table of rows is read in
+    /// ([`GgmlType::is_table`]).
     pub const fn is_weight(self) -> bool {
         use GgmlType::*;
         match self {
             F32 | F16 | BF16 | Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q2_K | Q3_K | Q4_K | Q5_K
             | Q6_K | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS | IQ3_S | IQ1_S | IQ1_M | IQ4_NL
             | IQ4_XS | TQ1_0 | TQ2_0 | MXFP4 | NVFP4 | Q1_0 | Q2_0 => true,
-            Q8_1 | Q8_K | I8 | I16 | I32 | I64 | F64 => false,
+            Q8_1 | Q8_K | I8 | I16 | I32 | I64 | F64 | F8_E4M3 => false,
         }
+    }
+
+    /// Whether a table whose rows are looked up and not multiplied (the n-gram table) can be
+    /// stored in this type: every weight type, and the 8-bit float.
+    pub const fn is_table(self) -> bool {
+        self.is_weight() || matches!(self, GgmlType::F8_E4M3)
     }
 
     /// Whether values are stored in quantized blocks.
@@ -227,6 +237,7 @@ impl GgmlType {
             NVFP4 => "nvfp4",
             Q1_0 => "q1_0",
             Q2_0 => "q2_0",
+            F8_E4M3 => "f8_e4m3",
         }
     }
 }
@@ -247,7 +258,7 @@ mod tests {
         10:256/84 11:256/110 12:256/144 13:256/176 14:256/210 15:256/292 16:256/66 \
         17:256/74 18:256/98 19:256/50 20:32/18 21:256/110 22:256/82 23:256/136 24:1/1 \
         25:1/2 26:1/4 27:1/8 28:1/8 29:256/56 30:1/2 34:256/54 35:256/66 39:32/17 \
-        40:64/36 41:128/18 42:64/18";
+        40:64/36 41:128/18 42:64/18 43:1/1";
 
     #[test]
     fn block_geometry_matches_gguf_py() {
@@ -272,8 +283,9 @@ mod tests {
             assert!(!ty.is_weight(), "{ty}");
         }
         for ty in [GgmlType::F32, GgmlType::BF16, GgmlType::Q1_0, GgmlType::NVFP4] {
-            assert!(ty.is_weight(), "{ty}");
+            assert!(ty.is_weight() && ty.is_table(), "{ty}");
         }
+        assert!(GgmlType::F8_E4M3.is_table() && !GgmlType::F8_E4M3.is_weight());
     }
 
     #[test]
@@ -281,7 +293,7 @@ mod tests {
         for ty in ALL_TYPES {
             assert_eq!(GgmlType::from_id(ty.id()), Some(ty));
         }
-        for retired in [4, 5, 31, 32, 33, 36, 37, 38, 43, u32::MAX] {
+        for retired in [4, 5, 31, 32, 33, 36, 37, 38, 44, u32::MAX] {
             assert_eq!(GgmlType::from_id(retired), None);
         }
     }

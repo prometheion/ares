@@ -20,9 +20,11 @@
 //! shared memory, for steps of a few rows where the device runs them
 //! ([`ares_gpu::MixerKernels::reads_fused`]); or as the **chain** of separate kernels
 //! ([`Mixer::chain_read`]), whose three products are the pipeline's (the exact products of its
-//! matrices, a wide step's tile kernels). The residual's buffers, the scratch, which way a step
-//! reads and the exchange with a peer are the pipeline's; the order of the launches and their
-//! arguments are the block's.
+//! matrices, a wide step's tile kernels). For the rows of a prompt a backend can have a shorter
+//! chain ([`Mixer::wide_read`], [`ares_gpu::MixerKernels::reads_wide`]), whose kernels compute
+//! `inject xn` themselves and leave each product its input as f16 activations. The residual's
+//! buffers, the scratch, which way a step reads and the exchange with a peer are the pipeline's;
+//! the order of the launches and their arguments are the block's.
 
 use ares_gpu::{Departures, DevicePtr, Gpu, MixerKernels, MixerMatrix, ReadWrite};
 use ares_runtime::ModelError;
@@ -80,6 +82,20 @@ pub(crate) struct Chain {
     pub down: DevicePtr,
     pub lo: DevicePtr,
     pub lo_in: DevicePtr,
+    pub gate: DevicePtr,
+}
+
+/// The buffers of a wide read beside [`Read`]'s: the normed streams as f16 activations, and as
+/// f32 where a product of the pipeline's reads them so ([`Read::xn`] is not written), the parts
+/// of the down projection's output, the low-rank values (`rank` f32 a row, and f16 activations),
+/// and the mixer's gate.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Wide {
+    pub xn16: DevicePtr,
+    pub xn: Option<DevicePtr>,
+    pub parts: DevicePtr,
+    pub lo: DevicePtr,
+    pub lo16: DevicePtr,
     pub gate: DevicePtr,
 }
 
@@ -146,26 +162,7 @@ impl Mixer {
         let (hc, n, rank, rows) = (self.hc, self.n, self.rank, rd.rows);
         // SAFETY: the caller's.
         unsafe {
-            let write = match rd.write {
-                Some(write) if write.peers.is_some() => {
-                    kernels.read_down(
-                        stream,
-                        residual,
-                        residual,
-                        Some(write),
-                        None,
-                        rd.partials,
-                        rows,
-                        hc,
-                        n,
-                        rank,
-                        self.eps,
-                    )?;
-                    None
-                }
-                other => other,
-            };
-            match write.and_then(|write| write.own.map(|out| (out, write.inj))) {
+            match self.write_of_peers::<B>(kernels, stream, residual, rd)? {
                 Some((out, inj)) => kernels.stream_write_norm(
                     stream, residual, out, inj, w.norm, rd.xn, rows, hc, n, self.eps,
                 ),
@@ -180,5 +177,82 @@ impl Mixer {
             kernels.mix_quant(stream, rd.xn, c.gate, rd.m, rows, hc, n)?;
         }
         Ok(())
+    }
+
+    /// The read of any number of rows on the residual `r` in place where the backend has the
+    /// kernels for it ([`ares_gpu::MixerKernels::reads_wide`]), with `product`, the pipeline's
+    /// product of f16 activations from one buffer into another. That of `down` leaves its sums
+    /// in parts and says how many. That of `inject`, whose weights the kernel has multiplied, is
+    /// only what the pipeline adds to a product (a LoRA delta).
+    ///
+    /// # Safety
+    ///
+    /// The contracts of `ares_cuda::Q4Kernels::{read_down, wide_read, wide_squash, wide_mix}`,
+    /// and the products'.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn wide_read<B: Gpu>(
+        &self,
+        kernels: &B::MixerKernels,
+        stream: &B::Stream,
+        w: &MixerWeights,
+        residual: DevicePtr,
+        rd: &Read,
+        c: &Wide,
+        product: &dyn Fn(Product, DevicePtr, DevicePtr) -> Result<u32, ModelError>,
+    ) -> Result<(), ModelError> {
+        let (hc, n, rank, rows) = (self.hc, self.n, self.rank, rd.rows);
+        // SAFETY: the caller's.
+        unsafe {
+            let write = self.write_of_peers::<B>(kernels, stream, residual, rd)?;
+            let inject = w.inject.zip(rd.inj);
+            let norm = (w.norm, c.xn, c.xn16);
+            kernels.wide_read(stream, residual, write, norm, inject, rows, (hc, n), self.eps)?;
+            if let Some((_, inj)) = inject {
+                product(Product::Inject, c.xn16, inj)?;
+            }
+            let pieces = product(Product::Down, c.xn16, c.parts)?;
+            kernels.wide_squash(stream, (c.parts, pieces), c.lo, c.lo16, rows, rank, hc)?;
+            product(Product::Up, c.lo16, c.gate)?;
+            kernels.wide_mix(stream, c.xn16, c.gate, rd.m, rows, hc, n)?;
+        }
+        Ok(())
+    }
+
+    /// The write of a peer's share of the half before, in a launch of its own that waits for it.
+    /// Returns what is left to write: this device's output and its inject values.
+    ///
+    /// # Safety
+    ///
+    /// The contract of `ares_cuda::Q4Kernels::read_down`.
+    unsafe fn write_of_peers<B: Gpu>(
+        &self,
+        kernels: &B::MixerKernels,
+        stream: &B::Stream,
+        residual: DevicePtr,
+        rd: &Read,
+    ) -> Result<Option<(DevicePtr, DevicePtr)>, ModelError> {
+        let Some(write) = rd.write else {
+            return Ok(None);
+        };
+        if write.peers.is_none() {
+            return Ok(write.own.map(|out| (out, write.inj)));
+        }
+        // SAFETY: the caller's.
+        unsafe {
+            kernels.read_down(
+                stream,
+                residual,
+                residual,
+                Some(write),
+                None,
+                rd.partials,
+                rd.rows,
+                self.hc,
+                self.n,
+                self.rank,
+                self.eps,
+            )?;
+        }
+        Ok(None)
     }
 }

@@ -15,8 +15,8 @@ mod common;
 use ares_core::GgmlType;
 use ares_cuda::{Device, Precision, Segment};
 use ares_gguf::Gguf;
-use ares_gpu::Gangs;
-use ares_model::dense::{Harness, Options};
+use ares_gpu::{Cuda, Gangs};
+use ares_model::dense::{Estimate, Harness, Options, may_gain, wide_steps};
 use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use common::gpu::gpu;
 use common::helpers::{Rng, rel_l2};
@@ -28,6 +28,8 @@ fn random_blocks(ty: GgmlType, n_blocks: usize, rng: &mut Rng) -> Vec<u8> {
     let scales: &[usize] = match ty {
         GgmlType::IQ3_S | GgmlType::IQ2_XXS | GgmlType::IQ1_S => &[0],
         GgmlType::Q2_K => &[80, 82],
+        // Its scales are bytes, of which any will do where nothing is multiplied.
+        GgmlType::NVFP4 => &[],
         _ => panic!("the test makes no blocks of {ty}"),
     };
     let block = ty.block_bytes() as usize;
@@ -219,6 +221,36 @@ fn a_wide_step_that_decodes_weights_once_says_the_same_to_the_bit() {
         let (once, by_tile) = (said(Gangs::Always), said(Gangs::Never));
         assert!(once == by_tile, "{ty}: the logits differ");
     }
+}
+
+/// NVFP4 matrices whose prompts take the FP4 products gain nothing by the kernels that decode a
+/// weight once a launch: a load measures none of them for these, wants no wide steps and does not
+/// say that they may help. Where FP4 is not taken it does all three. On class 12.0 alone.
+#[test]
+fn matrices_that_take_the_fp4_products_want_no_wide_steps() {
+    let Some(device) = gpu() else { return };
+    if device.info().compute_capability != (12, 0) {
+        eprintln!("skipped: the device has no FP4 instruction");
+        return;
+    }
+    let ty = GgmlType::NVFP4;
+    let dir = TempDir::new("fp4-steps");
+    let gguf = Gguf::open(dir.file("model.gguf", &model(ty, ty, false))).unwrap();
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let estimate = Estimate::new(&gguf).unwrap();
+    let kernels = ares_cuda::Kernels::load(device).unwrap();
+    for (from, decodes) in [(None, true), (Some(64), false)] {
+        kernels.set_fp4(ty, from).unwrap();
+        let may = may_gain::<Cuda>(&estimate, device, 512).unwrap();
+        let steps = wide_steps::<Cuda>(&estimate, device, 512).unwrap();
+        let opts = Options { max_rows: 1024, ..Options::default() };
+        let harness = Harness::open(device, &c.shape(), &w.tensors(), &opts, 1, 1280).unwrap();
+        let gangs = harness.part().layouts().gangs.len();
+        let found = (may, steps.is_some(), gangs > 0);
+        assert_eq!(found, (decodes, decodes, decodes), "FP4 from {from:?} rows, {gangs} shapes");
+    }
+    kernels.set_fp4(ty, None).unwrap();
 }
 
 /// Weights beyond what an f16 tile multiplies do not make the result worse: the matrix whose

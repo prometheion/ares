@@ -57,6 +57,7 @@ layout(push_constant, std430) uniform Push {
     uint n_experts;
     uint n_pairs;
     uint tile;           // the pairs of an item of the plan, at most NT
+    uint64_t factors;    // of the experts' matrices (gate, up, down, unread); 0 for none
 } pc;
 
 const uint MT = 64;     // weight rows per workgroup

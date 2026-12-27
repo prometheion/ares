@@ -1050,6 +1050,8 @@ fn picks_that_are_not_the_references_are_near_ties() {
         }
         for (name, step) in [("steps of 64 rows", 64), ("steps of eight rows", 8)] {
             let mut opts = options(1, c.n_layer, CacheFormat::Q8);
+            // One device, whatever the run splits.
+            opts.model.spread = Spread::Layers;
             opts.model.serve = Serve::Stream;
             opts.model.part.max_rows = 64;
             opts.model.part.cells = 512;
@@ -2243,9 +2245,12 @@ fn a_float_expert_beyond_f16_is_computed_as_stored_or_refused_by_name() {
 /// block than the reference at a near tie of the indexer's scores (f16 keys on the device),
 /// with its residual within the bound. The experts are held to the bound of a wide step of
 /// quantized dense matrices (0.3). All types are run and printed before a bound is checked.
-fn float_path_types_match_the_reference(part: usize) {
+///
+/// `n_embd` is the width of a stream. At 256 the mixers take none of the kernels made for the
+/// widths of the real models: `down` is cut along K in a wide step above 1024 values a row, and
+/// Q8_0 mixers are read on the tensor cores from streams of 2048.
+fn float_path_types_match_the_reference(types: &[GgmlType], n_embd: usize) {
     let Some(devices) = devices() else { return };
-    let types: Vec<GgmlType> = ExpertShape::types().collect();
     let table_types = [
         GgmlType::F32,
         GgmlType::F16,
@@ -2257,12 +2262,13 @@ fn float_path_types_match_the_reference(part: usize) {
         GgmlType::Q8_0,
     ];
     let mut failed = Vec::new();
-    for ty in types.into_iter().skip(7 * part).take(7) {
+    for &ty in types {
         let mut synthetic = model(23);
+        synthetic.shape.n_embd = n_embd;
         synthetic.shape.mixer_rank = 256;
         synthetic.lazy_type = Some(if table_types.contains(&ty) { ty } else { GgmlType::IQ4_NL });
         let gguf = open(
-            &format!("float-path-{}", ty.name()),
+            &format!("float-path-{n_embd}-{}", ty.name()),
             &synthetic.bytes_with_types(Some((GgmlType::IQ2_S, GgmlType::Q2_0)), ty),
         );
         let c = Config::from_gguf(&gguf).unwrap();
@@ -2276,6 +2282,13 @@ fn float_path_types_match_the_reference(part: usize) {
             .expect("the model opens");
         let n_expert = c.experts().count as u32;
         session.fill(&mut |_| (0..n_expert).collect()).expect("the tiers fill");
+        for (part, device) in session.report().iter().zip(&devices) {
+            let nvidia = device.info().gfx.is_none();
+            for (shape, choice) in &part.mixer_reads {
+                let tiles = nvidia && ty == GgmlType::Q8_0 && n_embd >= 2048;
+                assert_eq!(choice.tiles, tiles, "{shape:?} on {}", device.info().name);
+            }
+        }
         let steps = [8usize, 5, 1, 17, 3];
         let all = synthetic.shape.tokens(steps.iter().sum(), 3);
         let mut state = SequenceState::new(&c);
@@ -2301,7 +2314,7 @@ fn float_path_types_match_the_reference(part: usize) {
             at += count;
         }
         for (wide, worst) in worst.iter().enumerate() {
-            let what = format!("{ty}, {}", ["up to eight rows", "wide"][wide]);
+            let what = format!("{ty}, {n_embd} values, {}", ["up to eight rows", "wide"][wide]);
             eprintln!(
                 "  ERR {what}, {} device(s): recurrent layers: core {:.2e}, experts {:.2e}, \
                  residual {:.2e}; attention layers: core {:.2e}, experts {:.2e}, residual {:.2e}",
@@ -2332,24 +2345,38 @@ fn float_path_types_match_the_reference(part: usize) {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// A quarter of the weight types.
+fn float_path_types(part: usize) -> Vec<GgmlType> {
+    ExpertShape::types().skip(7 * part).take(7).collect()
+}
+
+/// The stream mixers at the 35B's width: Q8_0, whose steps of up to eight rows are read on the
+/// tensor cores, and BF16, which stays on the CUDA cores there; both read a wide step with `down`
+/// cut along K. On 2026-12-26 the residuals differed by at most 3.0e-3 and 3.3e-3 in steps of up
+/// to eight rows and by 1.6e-3 and 1.5e-3 in the wide one (RTX 5060 Ti).
+#[test]
+fn stream_mixers_of_a_real_width_match_the_reference() {
+    float_path_types_match_the_reference(&[GgmlType::Q8_0, GgmlType::BF16], 2048);
+}
+
 #[test]
 fn float_path_matrices_of_every_weight_type_match_the_reference_1() {
-    float_path_types_match_the_reference(0);
+    float_path_types_match_the_reference(&float_path_types(0), 256);
 }
 
 #[test]
 fn float_path_matrices_of_every_weight_type_match_the_reference_2() {
-    float_path_types_match_the_reference(1);
+    float_path_types_match_the_reference(&float_path_types(1), 256);
 }
 
 #[test]
 fn float_path_matrices_of_every_weight_type_match_the_reference_3() {
-    float_path_types_match_the_reference(2);
+    float_path_types_match_the_reference(&float_path_types(2), 256);
 }
 
 #[test]
 fn float_path_matrices_of_every_weight_type_match_the_reference_4() {
-    float_path_types_match_the_reference(3);
+    float_path_types_match_the_reference(&float_path_types(3), 256);
 }
 
 /// The bounds of one row's expert output and of its residual against the reference's

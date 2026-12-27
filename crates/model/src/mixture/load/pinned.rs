@@ -140,13 +140,15 @@ fn describe_map(map: &ExpertMap, layers: usize) -> String {
 }
 
 /// The tensors of an arena, their offsets and where their bytes come from, with the tables that
-/// name them.
+/// name them, but for the factors of matrices that have none, which the tables name since the
+/// digests were taken.
 fn describe_arena(arena: &Arena<'_>, tables: &str, base: usize) -> String {
     let mut hash = Sha256::new();
     for item in &arena.items {
         hash.update(format!("\n{} {} ", item.at, item.source.len()));
         hash_source(&mut hash, &item.source, base);
     }
+    let tables = tables.replace(", factor: 1.0", "").replace(", factors: None", "");
     hash.update(tables);
     format!("{} tensors, {} bytes, {}", arena.items.len(), arena.len, hex(hash))
 }

@@ -526,6 +526,8 @@ pub struct Part<B: Gpu = Cuda> {
     /// Whether the last [`Part::prepare`] or fused kernel prepared for the
     /// decode kernels in several launches ([`Part::in_batches`]).
     batched: std::cell::Cell<bool>,
+    /// Whether it prepared for the FP4 products ([`Forms::fp4`](products::Forms)).
+    fp4: std::cell::Cell<bool>,
     /// The per-row LoRA scales of the step being enqueued (its device pointer and adapter
     /// count), or `None` for a step without adapters.
     lora_step: std::cell::Cell<Option<(DevicePtr, u32)>>,
@@ -1196,6 +1198,7 @@ impl<B: Gpu> Part<B> {
             parcels: Vec::new(),
             normed: Normed::No,
             batched: std::cell::Cell::new(false),
+            fp4: std::cell::Cell::new(false),
             lora_step: std::cell::Cell::new(None),
             lora_active: Vec::new(),
             page_bytes,
@@ -2458,10 +2461,15 @@ fn streams_of<B: Gpu>(
     });
     let fused = !lora_mixers && kernels.reads_fused(mixer.hc, mixer.n, mixer.rank, &types);
     if fused {
-        // Whether each shape's fused read is faster in one launch or in two, on this device; a
-        // probe that fails leaves the shape on the two launches.
-        let mut shapes: Vec<ares_gpu::MixerReadShape> = Vec::new();
+        // How each shape's fused read is fastest on this device: in one launch, in two, or on
+        // the tensor cores where f16 holds the weights of all its mixers; a probe that fails
+        // leaves the shape on the two launches.
+        let mut shapes: Vec<(ares_gpu::MixerReadShape, bool)> = Vec::new();
         for m in streams.blocks.iter().flatten().chain(&streams.head) {
+            let f16 = [Some(&m.down), m.inject.as_ref(), Some(&m.up)]
+                .into_iter()
+                .flatten()
+                .all(|m| m.range.path(Some(ares_gpu::PrefillPath::F16)).is_some());
             let shape = ares_gpu::MixerReadShape {
                 hc: mixer.hc,
                 n: mixer.n,
@@ -2470,12 +2478,13 @@ fn streams_of<B: Gpu>(
                 inject: m.inject.map(|i| i.ty),
                 up: m.up.ty,
             };
-            if !shapes.contains(&shape) {
-                shapes.push(shape);
+            match shapes.iter_mut().find(|(s, _)| *s == shape) {
+                Some((_, all)) => *all &= f16,
+                None => shapes.push((shape, f16)),
             }
         }
-        for shape in &shapes {
-            let _ = kernels.measure_read(shape);
+        for (shape, f16) in &shapes {
+            let _ = kernels.measure_read(shape, *f16);
         }
     }
     Ok(Some(streams::Streams::new(mixer, kernels, fused)))

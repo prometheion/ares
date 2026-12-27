@@ -346,6 +346,17 @@ float weight_value(uint64_t row, uint ty, uint j, uint64_t tables) {
         const uint code = (ld1(b + 2 + (jj >> 2)) >> (2 * (jj & 3u))) & 3u;
         return float(int(code) - 1) * f16_at(b);
     }
+    case 43u: {  // F8_E4M3: a sign, 4 exponent bits with bias 7, 3 mantissa bits; the largest is NaN
+        const uint x = ld1(row + j);
+        const uint exp_ = (x >> 3) & 0xFu;
+        const uint man = x & 7u;
+        if ((x & 0x7Fu) == 0x7Fu) {
+            return uintBitsToFloat(0x7fc00000u);
+        }
+        const float magnitude =
+            exp_ == 0u ? float(man) * (1.0 / 512.0) : uintBitsToFloat(((exp_ + 120u) << 23) | (man << 20));
+        return (x & 0x80u) != 0u ? -magnitude : magnitude;
+    }
     default:
         return uintBitsToFloat(0x7fc00000u);  // NaN: the host refuses unsupported types
     }

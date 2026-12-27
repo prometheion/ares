@@ -225,6 +225,7 @@ fn outputs(
             down: moe.down.expert(e).bytes().as_ptr(),
             rows: (1u32 << chunk.len()) - 1,
             weight: [1.0; 8],
+            factors: [moe.gate.factor(e), moe.up.factor(e), moe.down.factor(e)],
         };
         // SAFETY: the matrices are whole experts of the mapped file, which
         // lives as long as the weights.

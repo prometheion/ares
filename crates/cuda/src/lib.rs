@@ -87,9 +87,10 @@ pub use experts::{
 pub use graph::{Graph, GraphExec};
 pub use hip::Gfx;
 pub use kernels::{
-    ActivationForm, FEW_ROWS, FewPlan, FewPlans, GANG_MIN_ROWS, GANG_STATUS_STUCK, GangAsk,
-    GangChoice, Gangs, Kernels, LayoutKernel, LayoutRows, LayoutTable, Lent, MAX_BATCH, MatvecPart,
-    MatvecTwo, Precision, PrefillChoice, PrefillPath, PrefillShape, WeightLayout, WeightRange,
+    ActivationForm, FEW_ROWS, FewPlan, FewPlans, Fp4, Fp4Times, GANG_MIN_ROWS, GANG_STATUS_STUCK,
+    GangAsk, GangChoice, Gangs, Kernels, LayoutKernel, LayoutRows, LayoutTable, Lent, MAX_BATCH,
+    MatvecPart, MatvecTwo, Precision, PrefillChoice, PrefillPath, PrefillShape, WeightLayout,
+    WeightRange,
 };
 pub use layers::{
     AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, NormKind, OutputGate,
@@ -100,7 +101,7 @@ pub use layers::{
     chunks_by_default,
 };
 pub use layers::{MERGE_MAX_WIDTH, MergeNorm, Wire, partial_wire_bytes};
-pub use memory::{DeviceBuffer, DevicePtr, HostRegistration, PinnedBuffer};
+pub use memory::{DeviceBuffer, DevicePtr, ExpertTable, HostRegistration, PinnedBuffer, WeightPtr};
 pub use mesh::{Lane, Mesh, PUSH_MAX_ROWS, PUSH_MAX_VALUES, Parcel, PushSlot, Route};
 pub use module::{Args, Function, MAX_ARGS, Module};
 pub use nvml::{DeviceUse, Process, device_use, use_is_counted};

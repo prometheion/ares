@@ -16,16 +16,17 @@
 // is 27 MiB in Q8_0), so the decode costs time only where it is many rows.
 #pragma once
 
+#include "fp4_scales.cuh"
 #include "mmvq.cuh"
 #include "weight_value.cuh"
 
 // y[b][r] = sum over c of W[r][c] * x[b][c] for a matrix of type `TY` (rows of whole
 // blocks); the arguments are those of ares_mmvq, `aq` the prepared activations (the f32
-// copy is what is read).
+// copy is what is read), and `factor` that of a type whose matrices have one.
 template <uint32_t TY, int WARPS, int ROWS>
 static __device__ __forceinline__ void ares_mmv_exact(const uint8_t* __restrict__ w, const int8_t* __restrict__ aq,
                                                       float* __restrict__ y, uint32_t n_in, uint32_t n_out,
-                                                      uint32_t n_batch) {
+                                                      uint32_t n_batch, float factor) {
     using T = AresWeight<TY>;
     const float* __restrict__ x =
         reinterpret_cast<const float*>(aq + ares_act_x_offset(static_cast<size_t>(n_batch) * n_in));
@@ -97,7 +98,10 @@ static __device__ __forceinline__ void ares_mmv_exact(const uint8_t* __restrict_
 #pragma unroll
             for (int b = 0; b < ARES_MAX_BATCH; b++) {
                 if (b < static_cast<int>(n_batch)) {
-                    const float total = ares_warp_sum(acc[r][b]);
+                    float total = ares_warp_sum(acc[r][b]);
+                    if constexpr (AresFactor<T>::value) {
+                        total *= factor * AresFactor<T>::UNIT;
+                    }
                     if (lane == 0 && row0 + r < n_out) {
                         y[static_cast<size_t>(b) * n_out + row0 + r] = total;
                     }
@@ -110,6 +114,6 @@ static __device__ __forceinline__ void ares_mmv_exact(const uint8_t* __restrict_
 #define ARES_MMV_EXACT_KERNEL(NAME, TY)                                                        \
     extern "C" __global__ void __launch_bounds__(ARES_MMVQ_WARPS * 32) NAME(                  \
         const uint8_t* w, const int8_t* aq, float* y, uint32_t n_in, uint32_t n_out,          \
-        uint32_t n_batch) {                                                                    \
-        ares_mmv_exact<TY, ARES_MMVQ_WARPS, ARES_MMVQ_ROWS>(w, aq, y, n_in, n_out, n_batch);  \
+        uint32_t n_batch, float factor) {                                                      \
+        ares_mmv_exact<TY, ARES_MMVQ_WARPS, ARES_MMVQ_ROWS>(w, aq, y, n_in, n_out, n_batch, factor); \
     }

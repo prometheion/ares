@@ -6,7 +6,8 @@
 //! could change the computation and would be ignored silently otherwise), and
 //! the values must describe a model that the reference can run.
 
-use ares_gguf::Gguf;
+use ares_core::GgmlType;
+use ares_gguf::{Gguf, TensorInfo};
 
 use crate::files::{FileError, Keys, MAX_BLOCKS, vocabulary};
 use crate::pipeline::shape::{Experts, FeedForward, Indexer, Lookup};
@@ -14,6 +15,25 @@ use crate::qwen4exp::error::{Error, Result};
 
 /// The architecture name in `general.architecture` and the prefix of its keys.
 pub const ARCHITECTURE: &str = "qwen4exp";
+
+/// The factor of the n-gram table's rows: 1 where the file has none.
+fn ngram_table_factor(gguf: &Gguf, table: &TensorInfo) -> Result<f32> {
+    let Some(info) = gguf.tensor(Lookup::SCALE) else { return Ok(1.0) };
+    let factor = match gguf.data(info).as_chunks::<4>().0 {
+        [one] if info.ty == GgmlType::F32 => f32::from_le_bytes(*one),
+        _ => f32::NAN,
+    };
+    if !factor.is_finite() {
+        return Err(FileError::MatrixScale {
+            name: info.name.clone(),
+            weight: table.name.clone(),
+            ty: table.ty,
+            dims: info.dims.as_slice().to_vec(),
+        }
+        .into());
+    }
+    Ok(factor)
+}
 
 /// Every key under `qwen4exp.` that the implementation knows.
 const KNOWN_KEYS: &[&str] = &[
@@ -567,6 +587,7 @@ impl Config {
             head_offset: keys.required_uints("ple.head_offsets")?,
             table_rows: dims.get(1).copied().unwrap_or(1),
             table_type: table.ty,
+            table_factor: ngram_table_factor(gguf, table)?,
         };
         if dims.len() != 2 || dims[0] != ngram.row_dim as u64 {
             return inconsistent(format!(

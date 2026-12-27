@@ -145,6 +145,7 @@ fn decoder(ty: GgmlType) -> Result<Decoder, Error> {
         TQ2_0 => ternary::tq2_0,
         MXFP4 => fp4::mxfp4,
         NVFP4 => fp4::nvfp4,
+        F8_E4M3 => float::f8_e4m3,
         Q8_1 => {
             return Err(unsupported(
                 ty,
@@ -178,7 +179,7 @@ fn encoder(ty: GgmlType) -> Result<Encoder, Error> {
         Q2_0 => encode::q2_0,
         F32 | F64 | I8 | I16 | I32 | I64 | Q8_1 | Q3_K | Q5_K | Q6_K | Q8_K | IQ1_S | IQ1_M
         | IQ2_XXS | IQ2_XS | IQ2_S | IQ3_XXS | IQ3_S | IQ4_NL | IQ4_XS | TQ1_0 | TQ2_0 | MXFP4
-        | NVFP4 | Q1_0 => {
+        | NVFP4 | Q1_0 | F8_E4M3 => {
             return Err(unsupported(
                 ty,
                 Operation::Quantize,

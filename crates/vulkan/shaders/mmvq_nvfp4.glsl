@@ -10,6 +10,8 @@
 #include "mmvq_iq_common.glsl"
 #include "fp4_scales.glsl"
 
+#define ARES_UNIT 1.0  // a matrix has a factor of its own
+
 const uint BLOCK_VALUES = 64;
 const uint BLOCK_BYTES = 36;
 const uint LANES = 4;

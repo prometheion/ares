@@ -242,6 +242,24 @@ pub(crate) unsafe extern "C" fn memcpy_peer_async(
     unsafe { (own.memcpy_peer_async)(dst, to, src, from, len, stream) }
 }
 
+/// AMD's cards have no tensor copies: no kernel of theirs asks for a map.
+pub(crate) unsafe extern "C" fn tensor_map_encode_tiled(
+    _: *mut CUtensorMap,
+    _: c_int,
+    _: c_uint,
+    _: *mut c_void,
+    _: *const u64,
+    _: *const u64,
+    _: *const c_uint,
+    _: *const c_uint,
+    _: c_int,
+    _: c_int,
+    _: c_int,
+    _: c_int,
+) -> CUresult {
+    NOT_INITIALIZED
+}
+
 pub(crate) unsafe extern "C" fn graph_exec_update(
     exec: CUgraphExec,
     graph: CUgraph,
