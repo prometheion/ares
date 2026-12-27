@@ -92,7 +92,7 @@ impl<D: SlotDevice> ExpertStore<D> {
 
     /// Whether staging holds two experts of every layer: what the tier needs to lie in ordinary
     /// memory (an upload may send another expert down first).
-    pub(super) fn can_stage(&self) -> bool {
+    pub fn can_stage(&self) -> bool {
         let slots = self.staging_slots();
         (0..self.layers.len()).all(|layer| 2 * self.stages_of(layer) <= slots)
             && self.transit.stage_bytes() > 0

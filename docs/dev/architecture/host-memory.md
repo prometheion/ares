@@ -303,7 +303,7 @@ cap (`PinnedRam::cap_visible`) for what the devices reach.
   (`expert_store/staged.rs`), up and down. A copy that finds no free one waits as one that finds
   no slot does. A device without wide steps has no transit: its store gets staging for these copies
   alone, 16 slots. Where even that is more than an eighth of what the devices reach, the tier ends
-  at the cap.
+  at the cap, and the load says so.
 - *What an upload costs.* The host's copy into staging is timed by the byte, and the split between
   the CPU and the link counts it for the misses that lie in ordinary memory
   (`CostModel::record_copy`).

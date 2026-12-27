@@ -573,6 +573,12 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
                 log(line);
             }
         }
+        if let Some(log) = &self.log
+            && let Some(most) = ram.experts_visible_most().filter(|most| *most < reach)
+            && !store.can_stage()
+        {
+            log(&ends_at_the_cap_line(most, reach));
+        }
         let ram_fixed = store.ram_fixed_bytes();
         self.lend(build, &store)?;
         // The slots that the steps on lent VRAM take stay when the tier gives
@@ -1026,6 +1032,20 @@ fn shrink_line(shrink: &RamShrink, kept: ares_runtime::Kept) -> String {
     )
 }
 
+/// The log line of a tier of experts that takes no ordinary RAM past the `most` bytes the devices
+/// reach, though it can use `want`: staging would take too much of them ([`ExpertStore::can_stage`]).
+/// The plan of the load, which does not know the staging, said it would.
+fn ends_at_the_cap_line(most: u64, want: u64) -> String {
+    use ares_core::units::Bytes;
+    format!(
+        "the tier of experts ends at the {} of RAM the devices reach, of the {} it can use, and \
+         takes no ordinary RAM as the plan has it: the page-locked buffers its copies from there \
+         need would take more than an eighth of it. The other experts are read from the drive",
+        Bytes(most),
+        Bytes(want),
+    )
+}
+
 /// The meeting of the parts of `n` devices while they open.
 pub(super) fn meeting<B: MixtureGpu>(n: usize) -> Meeting<Build<B>> {
     Meeting::new(Build::new(n))
@@ -1034,6 +1054,13 @@ pub(super) fn meeting<B: MixtureGpu>(n: usize) -> Meeting<Build<B>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_line_of_a_tier_without_staging_says_where_it_ends() {
+        let line = ends_at_the_cap_line(1 << 30, 5 << 30);
+        assert!(line.contains("1.00 GiB") && line.contains("5.00 GiB"), "{line}");
+        assert!(line.contains("no ordinary RAM"), "{line}");
+    }
 
     /// The tier says for whom it gave way, where that is the prompt cache: a conversation that
     /// holds nothing the tier could have had is not named.
