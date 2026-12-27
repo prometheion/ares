@@ -100,6 +100,33 @@ pub(super) type Choices = Arc<Mutex<Vec<PrefillChoice>>>;
 /// same path.
 static MEASURED: Mutex<Vec<(u32, PrefillChoice)>> = Mutex::new(Vec::new());
 
+/// Fills the weights of a probe with random bytes, a pattern of 1 MiB repeated: the codebook
+/// types look their values up in shared memory, where equal indices would meet no bank
+/// conflicts, and data that is all alike draws less power than weights do (the clocks of a card
+/// at its power limit follow). Scales may be infinite or not numbers; no kernel takes longer for
+/// that.
+pub(super) fn fill_random(stream: &Stream, w: &DeviceBuffer) -> Result<()> {
+    const PATTERN: u64 = 1 << 20;
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let pattern: Vec<u8> = (0..PATTERN.min(w.len()))
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect();
+    w.write(0, &pattern)?;
+    let mut filled = pattern.len() as u64;
+    while filled < w.len() {
+        let len = filled.min(w.len() - filled);
+        // SAFETY: both ranges are inside `w` and do not overlap.
+        unsafe { stream.copy(w.ptr().offset(filled), w.ptr(), len as usize)? };
+        filled += len;
+    }
+    Ok(())
+}
+
 impl Kernels {
     /// The path [`Precision::Fast`](super::Precision::Fast) takes for matrices of `ty` in the
     /// file's layout: the one [`Kernels::measure_prefill_path`] measured, or the kept rule of
@@ -342,8 +369,6 @@ impl Kernels {
         /// products: for the types of the fewest bits it stays below L2 then (4 x 34 x 128
         /// rows on an RTX 4060 Ti, as many as Qwen3.8-27B's largest matrix).
         const MAX_UNITS: u64 = 4;
-        /// The bytes of random data the weights are made of, repeated.
-        const PATTERN: usize = 1 << 20;
 
         let device = &self.device;
         let info = device.info();
@@ -366,27 +391,7 @@ impl Kernels {
         let w_bytes = u64::from(n_out) * row_bytes(n_in);
         let w = DeviceBuffer::new(device, w_bytes)?;
         let stream = Stream::new(device, 0)?;
-        // Random bytes: the codebook types look their values up in shared memory, where
-        // equal indices would meet no bank conflicts, and data that is all alike draws
-        // less power than weights do (the clocks of a card at its power limit follow).
-        // Scales may be infinite or not numbers; no kernel takes longer for that.
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let pattern: Vec<u8> = (0..PATTERN.min(w_bytes as usize))
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (state >> 32) as u8
-            })
-            .collect();
-        w.write(0, &pattern)?;
-        let mut filled = pattern.len() as u64;
-        while filled < w_bytes {
-            let len = filled.min(w_bytes - filled);
-            // SAFETY: both ranges are inside `w` and do not overlap.
-            unsafe { stream.copy(w.ptr().offset(filled), w.ptr(), len as usize)? };
-            filled += len;
-        }
+        fill_random(&stream, &w)?;
         Ok((stream, w, n_out))
     }
 

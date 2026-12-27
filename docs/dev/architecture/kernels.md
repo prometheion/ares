@@ -74,6 +74,7 @@ A model calls one entry point, `Kernels::product` (`src/kernels/layout.rs`), wit
 | --- | --- | --- | --- |
 | `File` | up to 8 (`MAX_BATCH`, and the type's decode rows) | decode kernels (`matvec`, int8 activations) | fixed |
 | `File` | more | tile kernels (`matmul`) on the path of `prefill_path_for` | probe per type and device at load |
+| `File` | from 384, 512, 768 or 1024 on | [gang kernels](#gang-kernels) (`matmul_lent`) on the same path, for the types without a device layout | probe per shape and device at load |
 | `Device` | up to 16 (`FEW_ROWS`) | few-row kernels, launch from `FewPlans` | `tune_layout` per shape at load |
 | `Device` | 17 to 32, and more | `ares_mmr_r32{f,h}` / `r64{f,h}` | `LayoutTable` measured at load |
 
@@ -198,7 +199,8 @@ The tile kernels of the file's layout group their activation tiles by the same r
 ## Prefill weight kernels
 
 Tile kernels over the file's layout: a quantized matrix times many rows on the tensor cores
-(`kernels/mm.cuh`, `mm_types.cuh`, `mmr.cuh`). Two modules:
+(`kernels/mm.cuh`, `mm_types.cuh`, `mmr.cuh`). Two modules, and a third with the
+[gang kernels](#gang-kernels):
 
 | Module | Types | Paths |
 | --- | --- | --- |
@@ -358,6 +360,47 @@ holds exactly, so the blocks stay as they are and the kernels multiply their **o
 `crates/gpu/tests/factors.rs` holds every product to the one without a factor, on both backends;
 `tests/mixture_pipeline.rs` a whole model with factors of 2^-8 to the bits of one without. Real files
 against llama.cpp: [nvfp4.md](../experiments/nvfp4.md).
+
+### Gang kernels
+
+`prefill_gang.cu`, `mmg.cuh`, `src/kernels/gang.rs`. The tile kernels decode a matrix once for every
+128 activation rows, so a step of 1024 rows decodes it eight times and is no faster a row than one of
+512. For the types with a codebook the decoding is a third to a half of the time. In a gang the
+thread blocks that need the same 128 weight rows decode them together, once a launch, and each then
+multiplies them with its own 128 activation rows.
+
+- **Types:** those without a device layout: int8 and f16 paths for IQ3_S, IQ3_XXS, IQ2_S and IQ2_XS, f16
+  paths for IQ2_XXS, IQ1_S, IQ1_M, Q2_0, TQ1_0, TQ2_0, MXFP4, NVFP4 and Q1_0. The kernels of the device layouts
+  decode in registers and stay ahead at every width.
+- **The bits are the tile kernels'** on the same path, the factor of an NVFP4 matrix included, so the choice between the two is one of time
+  alone, and a disturbed measurement changes no reply.
+- **A launch.** A block takes a ticket, which names its weight tile and its activation tile. The
+  blocks of a weight tile claim pieces of it, decode them and store them in a slot of a ring, wait
+  until all pieces are there, and multiply. The slot is free for a later tile when its last block is
+  done with it.
+- **No order of blocks can hold them up:** a block waits only for blocks of lower tickets, or for pieces
+  others have claimed, and those run already. A wait of seconds ends all the same, with
+  `GANG_STATUS_STUCK` in the step's status word, which the next step reports as an error.
+- **The ring** has a slot for every weight tile in work and one more, 1.25 bytes a weight for int8 and
+  2 for f16: 7 to 42 MB for the matrices of Muse Glimmer on an RTX 4070, inside its L2 or near it. The
+  codes lie in the order in which the lanes of the product read them: L2 of that card takes such
+  stores three times as fast as stores 64 bytes apart.
+- **It costs no VRAM.** The caller lends the memory (`Lent`): the f32 copy at the end of the 8-bit
+  activations, which only float matrices read. Where it holds fewer slots than wanted, blocks wait
+  for each other; where it holds none, the tile kernel runs.
+- **The choice** (`Kernels::measure_gangs`): per shape, both kernels in turn at 512 and 1024 rows as
+  far as the steps go, then at 384 or at 768, whichever is next to where the gang begins to win; on
+  random weights that no cache holds. A shape whose prompts take the FP4 products is not asked about,
+  and no wide step is taken for it: they decode nothing and are as fast a row at 512 rows. The gang runs from the fewest rows from which on it was 3 %
+  faster at every number. Once per device, shape and process. The load
+  log names each shape's times.
+- **Not** for Turing's paths and AMD's cards, and not on Vulkan, which promises no progress between
+  workgroups that wait for each other.
+- **Another format** of the tensor cores (FP8, FP4) would be another kind of slot: its bytes, how a
+  piece is stored and how a step is multiplied. Ring, tickets and choice stay.
+
+What it gives, and the ways that did not pay (an f16 panel of the whole matrix, wider tiles):
+[muse-glimmer-strata.md](../experiments/muse-glimmer-strata.md#built-weights-decoded-once-a-step).
 
 ### Float matrices
 
@@ -807,8 +850,9 @@ built and was slower up to 16k to 64k cells; it is not taken
 ### Rows of a prompt
 
 `AttnShape::Prompt128`. A prompt's rows are cut into tiles of up to 128 vectors (21 rows of the
-27B's 6 query heads), the tiles of a step as equal as they can be, each tile into the same number
-of pieces.
+27B's 6 query heads), the tiles of a step as equal as they can be (`row_tiles`: a short last one
+would go to a decode kernel, whose few blocks read the whole context in a launch of their own), each
+tile into the same number of pieces.
 
 **The cut** (`prompt_pieces`, `PlanConfig::prompt_budget`; #15):
 

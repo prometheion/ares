@@ -10,8 +10,8 @@
 //!
 //! The kernels are in several modules, each a fat binary of its own so that
 //! they compile side by side: `kernels/module.cu` (the small kernels and the
-//! decode weight kernels), `kernels/prefill.cu` and `prefill_more.cu` (the
-//! tensor-core weight kernels), the many-row expert kernels
+//! decode weight kernels), `kernels/prefill.cu`, `prefill_more.cu` and `prefill_gang.cu`
+//! (the tensor-core weight kernels), the many-row expert kernels
 //! (`kernels/expertrows.cu` and `expertrows_{k,i,l,f}.cu`), the image tower's
 //! module (`kernels/tower.cu`) and the others below. Every module is built for
 //! the same classes.
@@ -96,6 +96,7 @@ const MODULES: &[&str] = &[
     "module",
     "prefill",
     "prefill_more",
+    "prefill_gang",
     "layers",
     "attention",
     "experts",

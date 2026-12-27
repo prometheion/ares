@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ares_core::GgmlType;
 use ares_cuda::Stream;
 
-use crate::{ActivationForm, DevicePtr, Gpu, Precision, PrefillChoice, PrefillPath, Result};
+use crate::{
+    ActivationForm, DevicePtr, GangAsk, GangChoice, Gpu, Lent, Precision, PrefillChoice,
+    PrefillPath, Result,
+};
 use crate::{
     AttendBuffers, AttentionShape, CacheFormat, CacheGeometry, CommitSet, EmbedRows, ExpertTable,
     MergeNorm, NormKind, OutputGate, PushSlot, RecurrentShape, RopeParams, SampleBatch,
@@ -664,6 +667,35 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
     ) -> Result<()> {
         // SAFETY: as above.
         Ok(unsafe { ares_cuda::Kernels::sum_pieces(self, stream, parts, y, values, pieces) }?)
+    }
+
+    unsafe fn matmul_lent(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        path: PrefillPath,
+        w: WeightPtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+        lent: Lent,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::Kernels::matmul_lent(
+                self, stream, ty, path, w, act, y, n_in, n_out, n_rows, lent,
+            )
+        }?)
+    }
+
+    fn has_gang(device: &ares_cuda::Device, ty: GgmlType) -> bool {
+        ares_cuda::Kernels::has_gang(device, ty)
+    }
+
+    fn measure_gangs(&self, ask: GangAsk<'_>) -> Result<Vec<GangChoice>> {
+        Ok(ares_cuda::Kernels::measure_gangs(self, ask)?)
     }
 
     fn has_device_layout(ty: GgmlType, n_in: u32) -> bool {

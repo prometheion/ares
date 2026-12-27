@@ -4,7 +4,7 @@
 //! the residual stream.
 
 use ares_cuda::{MAX_BATCH, WeightRange};
-use ares_gpu::{ActivationForm, DevicePtr, Gpu, Precision, PrefillPath, WeightLayout};
+use ares_gpu::{ActivationForm, DevicePtr, Gpu, Lent, Precision, PrefillPath, WeightLayout};
 use ares_gpu::{Kernels as _, LayerKernels as _, Stream as _};
 use ares_quant::act;
 use ares_runtime::ModelError;
@@ -461,7 +461,8 @@ impl<B: Gpu> Part<B> {
             }
         } else {
             // SAFETY: the matrix is in the arena as the file stores it and the
-            // activations were prepared for this path by `prepare`.
+            // activations were prepared for this path by `prepare`; what is lent is the
+            // scratch's, and nothing reads it once they are.
             unsafe {
                 match self.path(m, n)? {
                     None => self.kernels.matvec(
@@ -479,7 +480,7 @@ impl<B: Gpu> Part<B> {
                             PrefillPath::Int8 => self.s.act_q,
                             PrefillPath::F16 | PrefillPath::F16Flush => self.s.act_h,
                         };
-                        self.kernels.matmul(
+                        self.kernels.matmul_lent(
                             stream,
                             m.ty,
                             path,
@@ -489,12 +490,22 @@ impl<B: Gpu> Part<B> {
                             m.n_in,
                             m.n_out,
                             n,
+                            self.lent(m.n_in, n),
                         )?
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// What the scratch lends a product of `n` rows of `n_in` values: the end of the 8-bit
+    /// form of the activations, behind their codes and scales. It holds their f32 copy, which
+    /// only [`Part::prepare`] reads, before the products, and the decode kernel of a float
+    /// matrix, whose group takes its rows in launches of their own and is lent nothing.
+    fn lent(&self, n_in: u32, n: u32) -> Lent {
+        let (act_q, status) = (self.at(self.s.act_q), self.at(self.s.status));
+        Lent::behind(act_q, self.s.act_q_bytes, n_in, n, status)
     }
 
     /// Adds the LoRA delta of `m` to the product `y` from the plain f32 rows `x` (`n` rows).

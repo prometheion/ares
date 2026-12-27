@@ -92,6 +92,8 @@ pub struct SyntheticConfig {
     /// ([`Model::own_rows`]); 0: `max_rows`. A prompt read alone takes up to
     /// `max_rows`, a piece of prompt while others run up to this.
     pub own_rows: u32,
+    /// The rows a piece of prompt is a whole number of ([`Model::piece_multiple`]).
+    pub piece_multiple: u32,
     /// Whether the model saves states inside a prompt step wider than its own
     /// rows ([`Model::saves_inside_steps`]), and without `own_rows` inside every
     /// step ([`Model::saves_inside_every_step`]).
@@ -191,6 +193,7 @@ impl SyntheticConfig {
             context_length: 4096,
             max_rows: 64,
             own_rows: 0,
+            piece_multiple: 0,
             inner_saves: false,
             pauses_wide_steps: false,
             passes_read_the_drive: false,
@@ -800,6 +803,10 @@ impl Model for SyntheticModel {
             0 => self.config.max_rows,
             own => own.min(self.config.max_rows),
         }
+    }
+
+    fn piece_multiple(&self) -> u32 {
+        self.config.piece_multiple
     }
 
     fn prompt_rows(&self) -> u32 {
