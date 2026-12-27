@@ -58,6 +58,7 @@ the release's notes.
 - On one NVIDIA card dense models in small i-quants (`IQ2_XXS`, `IQ3_XXS`) read prompts faster: with a `--context` that leaves about 250 MiB free Muse Glimmer 17 to 19 % and the 27B 8 to 14 % on an RTX 4070, without one 5 % and 3 to 7 % (#0)
 - On several NVIDIA cards dense models read prompts 5 to 18 % faster alone, and four at once 2 to 10 % sooner, where the context leaves 120 to 240 MiB free on each card (#0)
 - Prompts of 27K tokens of the 27B on one NVIDIA card about 6 % faster at the same step, part of the gain above: no rest of a step reads the context alone (#0)
+- A request of a few dozen tokens beside a long prompt is answered sooner on dense models when nobody generates (numbers in docs/dev/experiments/muse-glimmer-strata.md) (#0)
 
 ### Bug fixes
 
