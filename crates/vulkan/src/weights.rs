@@ -7,7 +7,7 @@
 use ares_core::GgmlType;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::device::Device;
 use crate::error::{Error, Result};
@@ -78,7 +78,7 @@ pub(crate) fn image_name(spirv: &[u8]) -> Option<String> {
                 .position(|v| equal(v, spirv))
                 .map(|at| named(image, at))
                 .or_else(|| narrow().map(|at| format!("{} narrow", named(image, at))))
-                .or_else(|| run().map(|(n, ..)| format!("{} narrow, {n} rows", image.name)))
+                .or_else(|| run().map(|(n, m, _)| format!("{} narrow {n}x{m}", image.name)))
         })
     };
     find(&same).or_else(|| find(&|a: &[u8], b: &[u8]| a == b))
@@ -166,12 +166,12 @@ struct Weight {
     rows: (u32, u32),
     /// One pipeline, or one for each number of activation rows (1 to 8).
     functions: Vec<Arc<Lazy>>,
-    /// The kernels in narrow warps for many rows, the fewest first: the activation rows of a
-    /// launch, the output rows of a warp ([`Quantized::matmul`]).
+    /// The kernels in narrow warps for many rows: the activation rows of a launch, the output
+    /// rows of a warp ([`Quantized::matmul`]).
     runs: Vec<(u32, u32, Arc<Lazy>)>,
-    /// The most rows of a launch of [`Quantized::matmul`]: [`MAX_BATCH`] or those of a kernel of
-    /// `runs`, as measured ([`Quantized::set_run`]).
-    run: Arc<AtomicU32>,
+    /// Which of `runs` the launches of [`Quantized::matmul`] take first, as measured
+    /// ([`Quantized::set_run`]); past the last one: none, and each takes up to [`MAX_BATCH`] rows.
+    run: Arc<AtomicUsize>,
 }
 
 /// The exact kernel of one quantized type on one device.
@@ -255,7 +255,7 @@ impl Quantized {
                     rows: (image.rows, image.narrow_rows),
                     functions,
                     runs,
-                    run: Arc::new(AtomicU32::new(MAX_BATCH)),
+                    run: Arc::new(AtomicUsize::new(usize::MAX)),
                 }
             })
             .collect();
@@ -413,17 +413,18 @@ impl Quantized {
         Ok(weight.functions[0].get()?.warps_in_32() > 1)
     }
 
-    /// The numbers of rows a launch of [`Quantized::matmul`] of `ty` can take at most.
-    pub(crate) fn run_sizes(&self, ty: GgmlType) -> Vec<u32> {
-        let runs = self.types.iter().find(|w| w.ty == ty).map_or(&[][..], |w| &w.runs[..]);
-        std::iter::once(MAX_BATCH).chain(runs.iter().map(|(n, ..)| *n)).collect()
+    /// The kernels [`Quantized::matmul`] of `ty` can take for many rows: the activation rows of a
+    /// launch and the output rows of a warp.
+    pub(crate) fn run_shapes(&self, ty: GgmlType) -> Vec<(u32, u32)> {
+        let weight = self.types.iter().find(|w| w.ty == ty);
+        weight.map_or(Vec::new(), |w| w.runs.iter().map(|(n, rows, _)| (*n, *rows)).collect())
     }
 
-    /// Has launches of [`Quantized::matmul`] of `ty` take at most `rows` rows, one of
-    /// [`Quantized::run_sizes`].
-    pub(crate) fn set_run(&self, ty: GgmlType, rows: u32) {
+    /// Has [`Quantized::matmul`] of `ty` take the kernel at `run` of [`Quantized::run_shapes`]
+    /// where the rows fill it, and past the last one those of a decode step alone.
+    pub(crate) fn set_run(&self, ty: GgmlType, run: usize) {
         if let Some(weight) = self.types.iter().find(|w| w.ty == ty) {
-            weight.run.store(rows, Ordering::Relaxed);
+            weight.run.store(run, Ordering::Relaxed);
         }
     }
 
@@ -472,13 +473,12 @@ impl Quantized {
         check_alignment("weight matrix", w, *align)?;
         check_alignment("quantized activations", q, 16)?;
         let scales = q.offset(scales_at(n_in, n_rows));
-        let most = run.load(Ordering::Relaxed);
+        let chosen = runs.get(run.load(Ordering::Relaxed));
         let mut done = 0;
         while done < n_rows {
             let left = n_rows - done;
-            // The largest kernel the rows left fill, else the one of exactly so many.
-            let long = runs.iter().rev().find(|(rows, ..)| *rows <= most.min(left));
-            let (n, warp_rows, function) = match long {
+            // The chosen kernel where the rows left fill it, else the one of exactly so many.
+            let (n, warp_rows, function) = match chosen.filter(|(rows, ..)| *rows <= left) {
                 Some((n, warp_rows, lazy)) => (*n, *warp_rows, lazy.get()?),
                 None => {
                     let n = MAX_BATCH.min(left);

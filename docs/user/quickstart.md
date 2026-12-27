@@ -22,7 +22,7 @@ ares-linux-x86_64/ares --version
 | Linux on x86_64 with glibc 2.28 or newer (RHEL 8, Debian 10, Ubuntu 20.04 and newer) | running |
 | Linux 6.0 or newer with io_uring on (`uname -r`; `sysctl kernel.io_uring_disabled` says 0, or that there is no such key), such as Ubuntu 24.04 or Debian 12 | mixtures of experts: Flash-Next, Qwen4 35B-A3B |
 | For CUDA: the NVIDIA driver of the 580 series or newer (CUDA 13), and an RTX 30, 40 or 50 card; RTX 20 and GTX 16 (Turing) run too, but are [not checked on such a card](hardware.md#gpus) | NVIDIA cards |
-| Otherwise a Vulkan 1.2 driver and the Vulkan loader (Ubuntu: `sudo apt install libvulkan1 mesa-vulkan-drivers`) | AMD cards; Intel and integrated GPUs are [not supported yet](hardware.md#vulkan) |
+| Otherwise a Vulkan 1.2 driver and the Vulkan loader (Ubuntu: `sudo apt install libvulkan1 mesa-vulkan-drivers`) | AMD cards; Intel and integrated GPUs are [tried on one device](hardware.md#vulkan) |
 
 The binary picks the backend when it loads a model: CUDA where the NVIDIA driver is there and new
 enough, Vulkan otherwise, and the log says which and why. An NVIDIA driver older than CUDA 13
@@ -47,7 +47,7 @@ The rest of this page writes `ares` for the binary: `ares-linux-x86_64/ares` her
 <summary>No NVIDIA card of the tested classes, or an old <code>glslc</code></summary>
 
 **Without such a card** (an AMD GPU; Intel and integrated GPUs are
-[not supported yet](hardware.md#vulkan)) build with no CUDA toolkit: no `nvcc` on `PATH`,
+[tried on one device](hardware.md#vulkan)) build with no CUDA toolkit: no `nvcc` on `PATH`,
 and none of `NVCC`, `CUDA_PATH`, `CUDA_HOME` or `ARES_CUDA_ARCHS` set. The build then warns that
 `ares-cuda` has no kernels, and the server runs every GPU through Vulkan. Do not install a
 distribution's `nvidia-cuda-toolkit`: the build would find its `nvcc` (often CUDA 12) and try to

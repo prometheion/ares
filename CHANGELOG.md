@@ -36,6 +36,7 @@ the release's notes.
 - `--vram` caps Vulkan devices too (#532)
 - Chat templates may use most of what other models' templates do (slices with any bounds, `%`, `range`, `strftime_now`, `break`, `set` blocks, many filters), and one that would run without end, fill the memory or crash the server ends with an error (#547)
 - Without `--drafters` the first load measures the MTP block, DFlash2, both and none and keeps the fastest; Muse Glimmer drafts with DFlash2 by default (#519)
+- Models run on an integrated GPU alone through Vulkan, tried on an Intel Arrow Lake: its RAM is counted once, and prompts are read in steps no driver ends (#0)
 
 ### Performance
 
@@ -55,6 +56,7 @@ the release's notes.
 - On Vulkan a mixture's reply beside idle conversations that fill VRAM is 5 to 8 % faster: the idle ones make room for it (#551)
 - Muse Glimmer writes faster with its DFlash2 drafter, 6 to 53 % by text with UD-Q4_K_XL on a tensor split over two cards (#549)
 - `--generation-floor` is 15 tokens/s by default, not 20: a 27K prompt beside a reply is read 11 to 17 % sooner on two dense models, and the reply writes slower meanwhile (#553)
+- On Intel's GPUs the weight kernels run in the subgroups that spare their registers: replies 2 to 5 times faster on the one tried, and dense models that did not load do (#0)
 
 ### Bug fixes
 

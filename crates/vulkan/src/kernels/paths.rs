@@ -40,8 +40,8 @@ pub struct PrefillChoice {
 struct Measured {
     ordinal: u32,
     choice: PrefillChoice,
-    /// The rows of a launch on the int8 path (`Quantized::set_run`).
-    run: u32,
+    /// The kernel of the int8 path (`Quantized::set_run`).
+    run: usize,
 }
 
 static MEASURED: Mutex<Vec<Measured>> = Mutex::new(Vec::new());
@@ -59,8 +59,8 @@ impl Kernels {
         Ok(PrefillChoice { ty, measured: false, path, probe_ms: [0.0; 3] })
     }
 
-    /// The choice measured for `ty` on this device, and the rows of a launch of its int8 path.
-    fn measured(&self, ty: GgmlType) -> Option<(PrefillChoice, u32)> {
+    /// The choice measured for `ty` on this device, and the kernel of its int8 path.
+    fn measured(&self, ty: GgmlType) -> Option<(PrefillChoice, usize)> {
         let ordinal = self.device().ordinal();
         let measured = MEASURED.lock().unwrap_or_else(|e| e.into_inner());
         let known = measured.iter().find(|m| m.ordinal == ordinal && m.choice.ty == ty)?;
@@ -106,15 +106,15 @@ impl Kernels {
     }
 
     /// The time of a product of a probe matrix of `ty` with each path, `[int8, f16, f16
-    /// flushed]`: infinite where the type has no kernel; and the rows of a launch with which the
-    /// int8 path took that time, its fastest. The matrix is larger than the caches of
+    /// flushed]`: infinite where the type has no kernel; and the kernel with which the int8 path
+    /// took that time, its fastest. The matrix is larger than the caches of
     /// an integrated GPU, so that the kernels read their weights from memory as they do from a
     /// model's.
-    fn probe_paths(&self, ty: GgmlType) -> Result<([f32; 3], u32)> {
+    fn probe_paths(&self, ty: GgmlType) -> Result<([f32; 3], usize)> {
         const COLUMNS: u32 = 4096;
         const BYTES: u64 = 24 << 20;
         const MOST_ROWS_OUT: u64 = 8192;
-        const ROWS: u32 = 64;
+        const ROWS: u32 = 48;
         const ROUNDS: usize = 3;
 
         let device = self.device();
@@ -166,7 +166,7 @@ impl Kernels {
             Ok(best)
         };
         let quantized = self.quantized()?;
-        let (mut best, mut fastest_run) = ([f32::INFINITY; 3], crate::MAX_BATCH);
+        let (mut best, mut fastest_run) = ([f32::INFINITY; 3], usize::MAX);
         for (at, path) in
             [PrefillPath::Int8, PrefillPath::F16, PrefillPath::F16Flush].into_iter().enumerate()
         {
@@ -181,14 +181,17 @@ impl Kernels {
                 best[at] = run(path, &act)?;
                 continue;
             }
-            for rows in quantized.run_sizes(ty) {
-                quantized.set_run(ty, rows);
+            let shapes = quantized.run_shapes(ty);
+            for (kernel, shape) in
+                shapes.iter().enumerate().chain([(usize::MAX, &(crate::MAX_BATCH, 0))])
+            {
+                quantized.set_run(ty, kernel);
                 let ms = run(path, &act)?;
                 if std::env::var_os("ARES_VK_PIPELINE_STATS").is_some() {
-                    eprintln!("{ty}: {ROWS} rows in launches of {rows}: {ms:.3} ms");
+                    eprintln!("{ty}: {ROWS} rows in launches of {shape:?}: {ms:.3} ms");
                 }
                 if ms < best[at] {
-                    (best[at], fastest_run) = (ms, rows);
+                    (best[at], fastest_run) = (ms, kernel);
                 }
             }
         }

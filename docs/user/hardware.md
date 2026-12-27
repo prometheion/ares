@@ -96,11 +96,12 @@ much as one that finished. The whole list of what to run, and what to send back,
 | The 27B, the smaller `qwen35` models and Muse Glimmer | one device, or a range of layers on each of several (below); images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
 | Flash-Next and Qwen4 35B-A3B | one device, or a range of layers on each of several NVIDIA devices (on AMD's drivers one card, [below](#vram)); experts in VRAM, RAM and the SSD, and K and V beyond VRAM in RAM, as on CUDA; images with `--mmproj` (the tower runs on one device, chosen as on CUDA) |
 
-**Intel and integrated GPUs are not supported yet.** Ares does not refuse them, and a model may
-load and run there, but the engine is not tuned for them and hardly tested on them: expect slow
-prompts, and on integrated GPUs garbled replies where a step takes too long (below). Support is
-planned for 0.2.0 ([#256](https://github.com/prometheion/ares/issues/256),
-[#207](https://github.com/prometheion/ares/issues/207)).
+**Intel and integrated GPUs are tried on one device only**, the integrated GPU of a Core Ultra 5
+235HX (Arrow Lake) with Mesa's driver: Qwen3.5-0.8B, the 27B in 2 bits and Qwen4 35B-A3B at IQ3_XXS
+load there without another GPU and answer right, at the speed of their memory
+([the measurements](../dev/experiments/vulkan-integrated.md)). Intel's cards and AMD's integrated
+GPUs take the same paths and have run nothing yet; reports are welcome
+([self-check.md](self-check.md)).
 
 **Devices.** A load without `--devices` takes the discrete GPUs when there is one, and leaves out
 an integrated GPU next to it (the one in most desktop processors), with a log line. A device that

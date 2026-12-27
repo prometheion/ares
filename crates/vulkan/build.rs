@@ -105,10 +105,10 @@ const NARROW: [&str; 9] = [
 /// Output rows a narrow warp of a weight kernel computes.
 const NARROW_ROWS: u32 = 4;
 
-/// The decode kernels in narrow warps for many rows, `mmvq_<type>_run<n>`: the activation rows of a
+/// The decode kernels in narrow warps for many rows, `mmvq_<type>_run<n>x<rows>`: the activation rows of a
 /// launch, and the output rows of a warp, fewer the more of the others there are, since a lane keeps
 /// a sum of each pair. A weight is decoded once for all rows of a launch.
-const RUNS: [(u32, u32); 3] = [(16, 2), (32, 1), (64, 1)];
+const RUNS: [(u32, u32); 4] = [(16, 2), (16, 4), (24, 2), (12, 4)];
 
 /// The output rows a narrow warp of the weight kernel `name` computes; `ARES_NARROW_ROWS=n` gives
 /// every weight kernel `n`, for measuring.
@@ -367,7 +367,7 @@ fn main() {
         for (n, rows) in RUNS.into_iter().filter(|_| name.starts_with("mmvq_")) {
             jobs.push(Job {
                 source: source.clone(),
-                target: out.join(format!("{name}_run{n}.spv")),
+                target: out.join(format!("{name}_run{n}x{rows}.spv")),
                 rows,
                 batch: n,
                 unroll: 1,
@@ -701,7 +701,7 @@ fn main() {
             .map(|(n, rows)| {
                 format!(
                     "({n}, {rows}, include_bytes!(concat!(env!(\"OUT_DIR\"), \
-                     \"/{name}_run{n}.spv\")) as &[u8])"
+                     \"/{name}_run{n}x{rows}.spv\")) as &[u8])"
                 )
             })
             .collect();
