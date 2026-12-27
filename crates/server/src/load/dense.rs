@@ -1295,7 +1295,8 @@ impl Planning<'_> {
         // As the budget has it (`Budget::cut_to`): the cap of the devices' host heap on Vulkan
         // holds for what is page-locked, and what is in transit comes on top of it.
         let (ram, _) = super::ram::lockable(options.ram, None);
-        let limit = self.heap.map_or(ram, |heap| ram.min(heap.cap + transit));
+        let heap = self.heap.map(|h| h.planned(self.pool_takes(devices, &footprint, pages, near)));
+        let limit = heap.map_or(ram, |heap| ram.min(heap.cap + transit));
         let short_of_ram = (needs > limit).then(|| ShortOfRam {
             needs: Bytes(needs),
             more: Bytes(needs.saturating_sub(now)),
@@ -2221,6 +2222,36 @@ mod tests {
         // `--ram` holds for both.
         assert_eq!(wide_under(1 << 40, locked + transit), None);
         assert!(wide_under(1 << 40, locked + transit - 1).is_some(), "a byte too little RAM");
+        // On a pool the plan leaves it what the pool's bytes do less the wide footprint; the
+        // cap from the file alone is ample.
+        let wide_footprint =
+            plan.estimate.footprint(&one, &wide, plan.parallel, &[device[0].multiprocessors]);
+        let takes = plan.vram_of(&wide_footprint[0], 8, None);
+        let mut wide_pool = |pool_bytes: u64| {
+            let pool = crate::load::pool::Pool { bytes: pool_bytes, host: 0 };
+            let heap = ares_vulkan::HeapState {
+                index: 0,
+                size: pool.bytes,
+                budget: None,
+                usage: None,
+                device_local: true,
+            };
+            plan.heap = Some(HeapCap {
+                ordinal: 0,
+                heap,
+                others: 0,
+                // A cap from the file, ample beside the wide footprint.
+                cap: locked + (1 << 20),
+                pool: Some((0, pool)),
+                beside: u64::MAX,
+            });
+            let cache = Some(std::path::PathBuf::from("/cache"));
+            let options =
+                LoadOptions { ram: Some(1 << 40), cache, ..LoadOptions::new("dense.gguf") };
+            plan.wide_steps(&options, &device, &one, (8, None), true).unwrap().short_of_ram
+        };
+        assert!(wide_pool(takes + locked - 1).is_some(), "a byte too little of the pool");
+        assert_eq!(wide_pool(takes + locked), None, "the wide footprint and the lockable RAM fit");
         std::fs::remove_file(&path).unwrap();
     }
 
