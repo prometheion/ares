@@ -163,6 +163,10 @@ pub struct SyntheticConfig {
     /// left in borrowed memory ([`Model::follow_is_due`]); [`Model::idle`] gives that memory
     /// back and clears it.
     pub follow_due: Arc<std::sync::atomic::AtomicBool>,
+    /// The books of the RAM limit from which somebody else takes all the room that is left, at
+    /// the moment the conductor hears that a follow is due, as a tier of experts may. The room
+    /// comes back when the engine idles.
+    pub room_taken_from: Option<crate::PinnedRam>,
     /// The branch state slots the model says its steps hold for draft trees
     /// ([`Model::tree_branch_slots`]). `None`: what the rows of a step allow.
     pub tree_slots: Option<u32>,
@@ -211,6 +215,7 @@ impl SyntheticConfig {
             mtp_probability: None,
             mtp_paused: Arc::default(),
             follow_due: Arc::default(),
+            room_taken_from: None,
             tree_slots: None,
             attention_span: 0,
             seed: 0x5eed,
@@ -458,6 +463,8 @@ pub struct SyntheticModel {
     experts: Option<Mutex<ares_api::ExpertCounts>>,
     /// What the runtime said of prompts that wait ([`SyntheticModel::waits`]).
     waits: Mutex<Vec<SyntheticWait>>,
+    /// The room taken from [`SyntheticConfig::room_taken_from`].
+    taken: Mutex<Option<crate::ram::MomentBooking>>,
 }
 
 /// What the runtime told a [`SyntheticModel`] of the prompt in a slot.
@@ -483,6 +490,7 @@ impl SyntheticModel {
             lora: None,
             experts: None,
             waits: Mutex::default(),
+            taken: Mutex::default(),
         })
     }
 
@@ -837,11 +845,18 @@ impl Model for SyntheticModel {
     }
 
     fn follow_is_due(&self) -> bool {
-        self.config.follow_due.load(std::sync::atomic::Ordering::Acquire)
+        let due = self.config.follow_due.load(std::sync::atomic::Ordering::Acquire);
+        if let (true, Some(ram)) = (due, &self.config.room_taken_from) {
+            let room = ram.limit() - ram.used();
+            *self.taken.lock().unwrap() =
+                Some(ram.book_for_a_moment(room, "somebody else").expect("the room is free"));
+        }
+        due
     }
 
     fn idle(&self) {
         self.config.follow_due.store(false, std::sync::atomic::Ordering::Release);
+        self.taken.lock().unwrap().take();
     }
 
     fn prefix_cache(&self) -> Option<PrefixCache> {
