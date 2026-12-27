@@ -863,22 +863,16 @@ fn called(name: &str, tools: &[&str]) -> (String, String, String) {
         "<atem:function_calls>\n<atem:invoke name=\"{name}\">\n<atem:parameter \
          name=\"text\">5</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
     );
-    let whole = {
-        let mut splitter =
-            CallSplitter::new(channel_format(), tools.clone(), true, "call_".into());
+    let sorted = |pieces: &[&str]| {
+        let mut splitter = CallSplitter::new(channel_format(), tools.clone(), true, "call_".into());
         let mut sorted = Sorted::default();
-        sorted.take(splitter.push(&text));
+        pieces.iter().for_each(|piece| sorted.take(splitter.push(piece)));
         sorted.take(splitter.finish());
         sorted
     };
+    let whole = sorted(&[&text]);
     for cut in every_cut(&text) {
-        let mut splitter =
-            CallSplitter::new(channel_format(), tools.clone(), true, "call_".into());
-        let mut sorted = Sorted::default();
-        sorted.take(splitter.push(&text[..cut]));
-        sorted.take(splitter.push(&text[cut..]));
-        sorted.take(splitter.finish());
-        assert_eq!(sorted, whole, "cut at {cut}");
+        assert_eq!(sorted(&[&text[..cut], &text[cut..]]), whole, "cut at {cut}");
     }
     assert_eq!((whole.content.as_str(), whole.calls.len()), ("", 1));
     calls(&whole).remove(0)

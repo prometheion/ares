@@ -14,9 +14,9 @@ use std::thread;
 use std::time::Duration;
 
 use ares_api::{
-    ChannelFormat, ChatFormat, DecisionOutcome, DecisionRequest, DecisionSink, Engine, EngineError, EngineStats,
-    Event, EventSink, FinishReason, GenerateRequest, LoraAdapter, ModelCard, Prompt, RequestId,
-    ThinkingFormat, ToolFormat, Usage,
+    ChannelFormat, ChatFormat, DecisionOutcome, DecisionRequest, DecisionSink, Engine, EngineError,
+    EngineStats, Event, EventSink, FinishReason, GenerateRequest, LoraAdapter, ModelCard, Prompt,
+    RequestId, ThinkingFormat, ToolFormat, Usage,
 };
 use ares_server::models::Models;
 use ares_server::options::ModelOptions;
