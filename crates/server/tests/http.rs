@@ -1069,6 +1069,7 @@ async fn a_client_that_leaves_while_its_prompt_is_tokenized_cancels_it_in_the_en
     eventually("the request to reach the engine", || engine.submitted().len() == 1).await;
     // What hyper does when the connection closes: it drops the handler's future.
     call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
     assert!(engine.cancelled().is_empty(), "the engine has not accepted it yet");
     gate.open();
     eventually("the cancel", || !engine.cancelled().is_empty()).await;

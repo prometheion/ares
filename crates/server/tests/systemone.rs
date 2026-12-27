@@ -1150,3 +1150,25 @@ async fn a_decision_that_is_tokenized_for_long_holds_up_no_other_request() {
     let (status, body) = call.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+/// A client that leaves while its decision is still tokenized cancels the
+/// decision in the engine as soon as the engine has accepted it (#402).
+#[tokio::test]
+async fn a_client_that_leaves_while_its_decision_is_tokenized_cancels_it_in_the_engine() {
+    let gate = Gate::default();
+    let engine = deciding();
+    engine.hold_submissions(&gate);
+    let app = app(&engine).await;
+    let call = tokio::spawn({
+        let app = app.clone();
+        async move { json(post(&app, SYSTEMONE, &decision_body(json!({}))).await).await }
+    });
+    eventually("the decision to reach the engine", || engine.decided().len() == 1).await;
+    // What hyper does when the connection closes: it drops the handler's future.
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    assert!(engine.cancelled().is_empty(), "the engine has not accepted it yet");
+    gate.open();
+    eventually("the cancel", || engine.cancelled().len() == 1).await;
+    assert_eq!(engine.cancelled(), [engine.decided()[0].id]);
+}
