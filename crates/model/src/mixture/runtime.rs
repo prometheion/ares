@@ -820,6 +820,11 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
         Some((vram, ram, ram_bytes))
     }
 
+    /// Of the RAM tier, the slots in ordinary memory, which no device reaches, and their bytes.
+    pub fn ordinary_slots(&self) -> Option<(usize, u64)> {
+        Some(self.flow.get()?.lock_feed().store.ordinary_slots())
+    }
+
     /// What the expert store measured of serving a miss on this machine: per
     /// pair of types of the experts (gate and up, down), the seconds a CPU job
     /// takes per (expert, row) pair for one row and for eight, and per device

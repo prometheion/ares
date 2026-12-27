@@ -54,15 +54,31 @@ pub(super) fn watch_drafts<B: MixtureGpu>(model: Weak<Qwen4Exp<B>>) {
     let _ = std::thread::Builder::new().name("ares-draft-watch".into()).spawn(watch);
 }
 
+/// The bytes of the server in swap from which the log says so: less is what any process has there.
+const SWAPPED: u64 = 256 << 20;
+
 /// Logs, whenever it has changed, what the reads of experts from the model file took since
 /// the engine started (the reader's counters, the latencies of the newest reads) and what the
 /// layers of wide steps waited for. Ends with the model.
 pub(super) fn watch_reads<B: MixtureGpu>(model: Weak<Qwen4Exp<B>>) {
     let watch = move || {
         let (mut requests, mut layers, mut bounced) = (0, 0, false);
+        let mut swapped = SWAPPED;
         loop {
             std::thread::sleep(DRAFT_WATCH);
             let Some(model) = model.upgrade() else { return };
+            // What the tier holds in ordinary RAM it may not lock is the kernel's to swap (#568):
+            // said when it happens, and again each time it has doubled.
+            if ares_runtime::unlocked_bytes() > 0
+                && let Some(bytes) = ares_runtime::Meminfo::swapped().filter(|b| *b >= swapped)
+            {
+                swapped = 2 * bytes;
+                tracing::warn!(
+                    "the system has written {} of the server's memory to swap, experts among it: \
+                     steps that need them wait for the drive",
+                    Bytes(bytes)
+                );
+            }
             let mut read = false;
             if let Some(stats) = model.read_stats() {
                 if stats.bounced > 0 && !bounced {

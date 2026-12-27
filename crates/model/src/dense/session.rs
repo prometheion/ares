@@ -124,6 +124,7 @@ impl<A: DenseArchitecture> Session<A> {
             vram_headroom: headroom,
             ram_limit: 1 << 30,
             ram_shared: false,
+            ram_visible: None,
             pages,
             page_bytes: (0..model.devices())
                 .map(|d| layout.bytes_per_page(d) * u64::from(pages))

@@ -74,6 +74,9 @@ pub struct GpuConfig {
     /// ([`crate::Machine::set_cap`], [`PinnedRam::share_the_cap`]): a server's model that names
     /// no `ram` of its own.
     pub ram_shared: bool,
+    /// The most of `ram_limit` that may be memory the devices reach, where that has a cap below
+    /// it (the host heap on Vulkan, [`PinnedRam::cap_visible`]).
+    pub ram_visible: Option<u64>,
     /// The pool's pages, and the bytes of state they take on each device
     /// (the pages times the model's bytes per page there): reserved in the
     /// device's ledger and allocated before the model is built.
@@ -146,6 +149,7 @@ impl GpuConfig {
             vram_headroom: 256 * MIB,
             ram_limit: required_ram(model, config.max_slots, config.cells_per_page) + cache_ram,
             ram_shared: false,
+            ram_visible: None,
             checkpoints,
             pages: config.pages,
             page_bytes: {
@@ -375,6 +379,9 @@ impl<B: Backend> GpuExecutor<B> {
             Some(machine) => PinnedRam::following(config.ram_limit, machine),
             None => PinnedRam::new(config.ram_limit),
         };
+        if let Some(visible) = config.ram_visible {
+            ram.cap_visible(visible);
+        }
         if config.ram_shared {
             ram.share_the_cap();
         }

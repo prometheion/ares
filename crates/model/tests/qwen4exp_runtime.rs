@@ -7160,6 +7160,66 @@ fn the_ram_tier_gives_its_memory_back_to_the_system_and_takes_it_again() {
     runtime.shutdown();
 }
 
+/// The tier of experts past the memory the device reaches (#568), on one Vulkan device
+/// (`ARES_TEST_VULKAN`): VRAM holds a part of the made-up model's experts and every miss is
+/// uploaded, so what the tier holds decides the answers. A cap on the memory the device reaches
+/// leaves the tier a few of its pieces there; the others are ordinary memory. Short prompts and
+/// one read layer by layer, whose experts go through transit, get the tokens they get without the
+/// cap.
+#[test]
+fn a_tier_past_the_devices_memory_changes_no_token_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    const PIECE: usize = 256 << 10;
+    let prompts = [prompt(21, 3), prompt(300, 7), prompt(40, 9)];
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::BF16);
+    let mut answers = Vec::new();
+    for capped in [false, true] {
+        let devices = vec![device.clone()];
+        let gguf = Gguf::open(&path).unwrap();
+        let n_layer = Config::from_gguf(&gguf).unwrap().n_layer;
+        let mut opts = options(Placement::One, n_layer, 16, MAX_ROWS, 32);
+        (opts.pass_rows, opts.serve, opts.reserve) = (256, Serve::Stream, None);
+        // 24 MiB are what a step of 8 rows can pick, of 36 MiB.
+        (opts.slot_bytes, opts.ram_piece) = (Some(28 << 20), Some(PIECE));
+        let tokenizer = byte_tokenizer(None);
+        let inner =
+            Arc::new(Qwen4Exp::new(gguf, tokenizer, "made", &devices, opts, CELLS).unwrap());
+        let config = RuntimeConfig {
+            pages: 16,
+            cells_per_page: 128,
+            max_slots: SLOTS,
+            ..RuntimeConfig::default()
+        };
+        let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
+        let mut gpu = GpuConfig::new(&config, &*model);
+        // Past what the engine needs to run the cap leaves staging and a few pieces.
+        gpu.ram_visible = capped.then_some(gpu.ram_limit + (12 << 20));
+        gpu.ram_limit += 256 << 20;
+        gpu.vram_headroom = 512 << 20;
+        let runtime = Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts");
+        let (vram, ram, bytes) = inner.expert_slots().expect("the parts are open");
+        assert!(vram < inner.config().n_layer * inner.config().experts().count, "{vram} slots");
+        let (ordinary, past) = inner.ordinary_slots().expect("the parts are open");
+        inner.take_store_stats();
+        let said: Vec<_> = (1..)
+            .zip(prompts.iter().chain(&prompts))
+            .map(|(id, p)| ask(&runtime, id, p, 24))
+            .collect();
+        let stats = inner.take_store_stats().expect("the parts are open");
+        runtime.shutdown();
+        eprintln!(
+            "RES capped {capped}: {vram} slots in VRAM, {ram} in RAM ({bytes} bytes), {ordinary} of \
+             them in {past} bytes the device does not reach; {} uploads, {} into transit, {} \
+             through staging, {} loans of VRAM",
+            stats.uploads, stats.transit_uploads, stats.staged_uploads, stats.scratch_loans
+        );
+        assert_eq!((ordinary > 0, stats.staged_uploads > 0), (capped, capped));
+        assert!(stats.transit_uploads > 0, "a prompt was read layer by layer");
+        answers.push((ram, said));
+    }
+    assert_eq!(answers[0], answers[1], "as many slots, and the same tokens");
+}
+
 /// [`start`] for a model that keeps the usage profile of its experts in
 /// `dir`, whose misses are all uploaded (the CPU's arithmetic is not the
 /// device's, and a run that misses less would compute other experts there).

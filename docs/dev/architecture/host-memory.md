@@ -274,11 +274,47 @@ after its load: so every loaded engine books its page-locked limit on the heaps 
 devices (`host_heap::Booking`, held by `Loaded` until the unload), and a load counts what the
 others booked where that is more than what the process holds now. A load the cap leaves too
 little beside other models is no room, so the router can unload them. One plan line says whether
-`--ram` was cut and to what, and the context's line names the heap where it cut the limit
-(`plan::RamFrom::Heap`). A submission that still fails for want of memory while the process holds
+`--ram` was cut (a mixture's is not, below) and to what, and the context's line names the heap
+where it cut the limit (`plan::RamFrom::Heap`). A submission that still fails for want of memory while the process holds
 more of a host heap than its budget fails as `ares_vulkan::Error::HeapFull`, which names the heap,
 not as a lost device; a device-local heap past its budget (VRAM another program took) keeps the
 plain code. CUDA has no such heap and no cap.
+
+**Past that cap the tier of experts goes on in ordinary RAM** (#568), and nothing else does. Where
+an engine's limit is above the cap, the books hold two bounds: the limit for everything, and the
+cap (`PinnedRam::cap_visible`) for what the devices reach.
+
+- *What goes where.* The tier's pieces, their size and their places in the region are the same. A
+  piece is first locked for the devices (`Locker::lock`); when the cap, the prompt cache's part of
+  it or the driver has no room, it takes ordinary memory (`Locker::lock_ordinary`,
+  `ram/ordinary.rs`). With room under the cap there is none, and on CUDA, which has no cap, never.
+- *The others.* K and V, the prompt cache and the step buffers are booked under the cap. Their
+  allowances are computed from it as if the tier ended there, so the tier's ordinary memory takes
+  nothing from them. When K and V need a piece under the cap, the tier gives one the devices reach
+  (`PinnedRam::experts_visible_most`, `ExpertStore::set_visible_target`) with its coldest experts,
+  as ever, and takes an ordinary one for it before the next steps.
+- *Under pressure.* The machine's watch counts both kinds. Ordinary pieces are given back first
+  and taken last. A piece stays what it is while it is held: when the cap has room again, ordinary
+  pieces are not exchanged for others, which would read their experts from the drive again.
+- *The CPU and the reader* use an ordinary piece as any other.
+- *The devices never get an address in one.* Every address in the tier that a device gets comes
+  from `HostRegion::for_device`, which refuses an ordinary piece (and `ares_vulkan` refuses memory
+  that is not locked for it). A copy goes through the staging slots of transit
+  (`expert_store/staged.rs`), up and down. A copy that finds no free one waits as one that finds
+  no slot does. A device without wide steps has no transit: its store gets staging for these copies
+  alone, 16 slots. Where even that is more than an eighth of what the devices reach, the tier ends
+  at the cap.
+- *What an upload costs.* The host's copy into staging is timed by the byte, and the split between
+  the CPU and the link counts it for the misses that lie in ordinary memory
+  (`CostModel::record_copy`).
+- *Swap.* The kernel may write ordinary memory to swap, and would take a resting model's experts
+  first. An expert in swap comes back a few pages at a time, inside a CPU job, slower than a read
+  from the file. So a piece is locked with `mlock`, for the process alone. The kernel holds that
+  against `RLIMIT_MEMLOCK` (8 MiB by default; the drivers' own locks are not held to it), which
+  the server raises as far as it may. Where that is too little the pieces are brought into memory
+  and not locked: to refuse them would leave the experts on the drive on most machines, which is
+  worse than what swap may do. The load then warns when the machine has swap, and the log warns
+  when the process has 256 MiB there and at each doubling (`Meminfo::swapped`).
 
 **Where a device takes no host pages** (AMD's Vulkan drivers, #438) the tier's pieces and the far
 pool's pieces are memory the driver allocates, one allocation each, not pages of the engine's

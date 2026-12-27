@@ -401,7 +401,10 @@ impl<D: SlotDevice> ExpertStore<D> {
                 fill.stats.ram += 1;
                 continue;
             }
-            if self.device_ops[device][0].len() >= pace.uploads {
+            let evicts = self.vram.sets[layer].n_free() == 0;
+            if self.device_ops[device][0].len() >= pace.uploads
+                || !self.stages_free(layer, Some(expert), evicts)
+            {
                 waiting.push_back(item);
                 continue;
             }
@@ -442,7 +445,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             }
             // Nothing is read into the tier while it gives memory back, or
             // holds more than it may and has something left to give.
-            let over = self.region.locked_bytes() as u64 > self.ram_target();
+            let over = self.ram_is_over();
             if self.pieces.shrinking || (over && !self.ram_at_floor()) {
                 break;
             }

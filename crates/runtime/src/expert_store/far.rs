@@ -124,7 +124,7 @@ impl<D: SlotDevice> ExpertStore<D> {
         }
         // The kernels of CUDA read the experts at their host addresses, which a piece with
         // memory of its own (the driver's, on a device that takes no host pages, #438) does
-        // not have in the region.
+        // not have in the region. (CUDA has no pieces of ordinary memory either.)
         if !self.region.in_place() {
             return Err(StoreError::Plan(
                 "experts read where they lie in RAM need the tier in place".into(),
@@ -134,10 +134,8 @@ impl<D: SlotDevice> ExpertStore<D> {
         if self.in_step && self.claimed_in_step(layer, expert) {
             return Ok(false);
         }
-        let (pool, slot) = (self.ram.pool_of[layer], self.ram.slot(layer, local));
-        let skips = self.ram_skip[pool][slot as usize];
-        let at = |part: usize| self.ram_part(layer, local, part) as u64 + u64::from(skips[part]);
-        let record = FarExpert { gate: at(0), up: at(1), down: at(2) };
+        let at = |part: usize| self.device_part(layer, local, part).map(|at| at as u64);
+        let record = FarExpert { gate: at(0)?, up: at(1)?, down: at(2)? };
         self.devices[self.layers[layer].device].publish(layer, expert, record, now)?;
         self.ram.sets[layer].hold(expert);
         self.far.published[layer][expert as usize] = true;

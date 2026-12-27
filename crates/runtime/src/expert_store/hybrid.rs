@@ -103,6 +103,9 @@ pub struct Miss {
     /// The expert cannot be uploaded now: its bytes are already on their way
     /// into a slot whose entry will not be written during this step.
     pub cpu_only: bool,
+    /// The expert lies in RAM the device does not reach (#568): its upload costs the host's copy
+    /// into staging too.
+    pub staged: bool,
 }
 
 /// What the split between CPU and link is decided from: measured times only.
@@ -120,11 +123,18 @@ pub struct CostModel {
     /// ([`SlotDevice::uploaded`]). By the byte, because the experts of a model's layers differ
     /// in size (0.7 to 1.8 MB in the 35B's IQ3_XXS).
     upload: Vec<Mean>,
+    /// Seconds a byte of an expert takes from ordinary memory into staging, by the host.
+    copy: Mean,
 }
 
 impl CostModel {
     pub(super) fn new(devices: usize) -> Self {
-        Self { cpu: Vec::new(), wide: Vec::new(), upload: vec![Mean::default(); devices] }
+        Self {
+            cpu: Vec::new(),
+            wide: Vec::new(),
+            upload: vec![Mean::default(); devices],
+            copy: Mean::default(),
+        }
     }
 
     /// The CPU's part of a layer of a wide step, `pairs` pairs of a layer
@@ -171,6 +181,13 @@ impl CostModel {
     pub fn record_upload(&mut self, device: usize, bytes: u64, time: Duration) {
         if bytes > 0 {
             self.upload[device].add(time.as_secs_f64() / bytes as f64);
+        }
+    }
+
+    /// The host copied `bytes` bytes of an expert from ordinary memory into staging in `time`.
+    pub fn record_copy(&mut self, bytes: u64, time: Duration) {
+        if bytes > 0 {
+            self.copy.add(time.as_secs_f64() / bytes as f64);
         }
     }
 
@@ -255,10 +272,13 @@ impl CostModel {
             }
             return on_cpu;
         }
+        // The host's copies into staging come before their uploads (nothing before one was timed).
+        let copy = self.copy.or(0.0) * bytes as f64;
         let end = |on_cpu: &[bool], uploads: usize| -> f64 {
             let cpu = cpu_time(pairs(on_cpu)).unwrap_or(0.0);
+            let copies = misses.iter().zip(on_cpu).filter(|(m, cpu)| m.staged && !**cpu).count();
             let link = if uploads == 0 { 0.0 } else { (queued + uploads) as f64 * upload };
-            cpu.max(link)
+            cpu.max(link + copies as f64 * copy)
         };
         let mut best = (end(&on_cpu, 0), 0);
         let mut trial = on_cpu.clone();
@@ -551,6 +571,7 @@ impl<D: SlotDevice> ExpertStore<D> {
                 pairs: group.rows.count_ones(),
                 heat: self.heat.layer(layer)[expert as usize],
                 cpu_only: promoting,
+                staged: self.is_staged(layer, expert),
             };
             routed.candidates.push((g, miss, source));
         }
@@ -960,6 +981,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             // the link and gives the CPU what would wait behind it.
             if (leaves.is_some() && in_flight >= room[device])
                 || !self.ram.sets[layer].contains(expert)
+                || !self.stages_free(layer, Some(expert), leaves.is_some())
             {
                 continue;
             }
@@ -1054,7 +1076,8 @@ impl<D: SlotDevice> ExpertStore<D> {
         if !self.ram.sets[layer].contains(expert) {
             return Ok(false);
         }
-        if self.vram.sets[layer].n_free() == 0 && !self.can_evict(layer) {
+        let evicts = self.vram.sets[layer].n_free() == 0;
+        if evicts && !self.can_evict(layer) || !self.stages_free(layer, Some(expert), evicts) {
             return Ok(false);
         }
         let Start::Slot(swap) =
@@ -1072,22 +1095,8 @@ impl<D: SlotDevice> ExpertStore<D> {
         let Some(ram_slot) = self.ram.sets[layer].slot(expert) else {
             return Err(StoreError::Plan("a held expert left the RAM tier".into()));
         };
-        let skips = self.ram_skip[self.ram.pool_of[layer]][self.ram.slot(layer, ram_slot) as usize];
-        for (part, skip) in skips.iter().enumerate() {
-            // SAFETY: the source is the expert's bytes in its RAM slot,
-            // which the hold keeps in place until the mark below is passed.
-            unsafe {
-                let src = self.ram_part(layer, ram_slot, part).add(*skip as usize);
-                self.devices[g.device].upload(
-                    g.device_pool,
-                    slot,
-                    g.offsets[part],
-                    src,
-                    g.lens[part],
-                )?;
-            }
-            self.stats.upload_bytes += g.lens[part] as u64;
-        }
+        self.send(layer, ram_slot, (g.device_pool, slot))?;
+        self.stats.upload_bytes += g.expert_bytes();
         if entry {
             self.devices[g.device].set_entry(layer, expert, slot as i32)?;
         }
@@ -1364,7 +1373,7 @@ mod tests {
     }
 
     fn miss(pairs: u32, heat: f32) -> Miss {
-        Miss { pairs, heat, cpu_only: false }
+        Miss { pairs, heat, cpu_only: false, staged: false }
     }
 
     #[test]
@@ -1402,6 +1411,20 @@ mod tests {
         // An upload of nothing teaches nothing.
         m.record_upload(0, 0, Duration::from_secs(1));
         assert!(near(m.upload_time(0, 1 << 20), 150e-6));
+    }
+
+    /// #568: an expert in ordinary memory costs the host's copy into staging before its upload.
+    #[test]
+    fn an_upload_from_ordinary_memory_costs_the_copy_into_staging_too() {
+        // 100 us per pair on the CPU, 150 us per upload: two rows are sooner uploaded.
+        let mut m = model(100e-6, 150e-6);
+        let staged = Miss { staged: true, ..miss(2, 1.0) };
+        assert_eq!(m.split(FAST, LINK, &[staged], 0), vec![false], "no copy was timed");
+        m.record_copy(LINK.1, Duration::from_micros(100));
+        assert_eq!(m.split(FAST, LINK, &[staged], 0), vec![true]);
+        // Four rows are worth both, and one the device reaches is as before.
+        assert_eq!(m.split(FAST, LINK, &[Miss { pairs: 4, ..staged }], 0), vec![false]);
+        assert_eq!(m.split(FAST, LINK, &[miss(2, 1.0)], 0), vec![false]);
     }
 
     #[test]
@@ -1453,7 +1476,7 @@ mod tests {
             assert_eq!(m.split(types, LINK, &[miss(1, 1.0); 6], 20), vec![false; 6]);
         }
         // An expert that cannot be uploaded now is the CPU's whatever it costs.
-        let held = Miss { pairs: 1, heat: 1.0, cpu_only: true };
+        let held = Miss { pairs: 1, heat: 1.0, cpu_only: true, staged: false };
         assert_eq!(m.split(slow_gate, LINK, &[held, miss(1, 1.0)], 0), vec![true, false]);
     }
 

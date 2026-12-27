@@ -247,6 +247,32 @@ impl Transit {
             || self.adoptions.iter().any(|queue| !queue.is_empty())
     }
 
+    /// The bytes of a staging slot, and where slot `stage` starts in the region.
+    pub(super) fn stage_bytes(&self) -> usize {
+        self.plan.stage_bytes
+    }
+
+    pub(super) fn stage_at(&self, stage: u32) -> usize {
+        self.plan.stage_base + stage as usize * self.plan.stage_bytes
+    }
+
+    /// The staging slots that are free.
+    pub(super) fn stages_left(&self) -> usize {
+        self.stage_free.len()
+    }
+
+    /// Takes `n` free staging slots, for a copy of the tier's ordinary memory (`staged.rs`).
+    pub(super) fn take_stages(&mut self, n: usize) -> Result<Vec<u32>, StoreError> {
+        let left = self.stage_free.len().checked_sub(n).ok_or_else(|| {
+            StoreError::Plan(format!("a copy of an expert needs {n} staging slots that are free"))
+        })?;
+        Ok(self.stage_free.split_off(left))
+    }
+
+    pub(super) fn give_stages(&mut self, stages: Vec<u32>) {
+        self.stage_free.extend(stages);
+    }
+
     fn free_stage(&mut self, stage: u32, guessed: bool) {
         self.stage_free.push(stage);
         if guessed {
@@ -545,6 +571,9 @@ impl<D: SlotDevice> ExpertStore<D> {
             let Some((member, worth, false)) = vram.victim(self.step, heat) else {
                 return Ok(false);
             };
+            if !self.stages_free(layer, None, true) {
+                return Ok(false);
+            }
             // A member on loan leaves first, but the newcomer becomes a member:
             // it has to beat the coldest member, which goes on loan instead.
             let (member, worth, lent) = match vram.coldest_member(self.step, heat) {
@@ -713,11 +742,11 @@ impl<D: SlotDevice> ExpertStore<D> {
     }
 
     /// The address of matrix `part` of staging slot `stage` for an expert of
-    /// `layer`: the start of its read buffer.
+    /// `layer`: the start of its read buffer. Staging is always memory the devices reach
+    /// (`ExpertStore::settle_pieces`).
     fn stage_part(&self, layer: usize, stage: u32, part: usize) -> *mut u8 {
-        let plan = &self.transit.plan;
         let g = &self.layers[layer];
-        let at = plan.stage_base + stage as usize * plan.stage_bytes + g.ram_bases[part];
+        let at = self.transit.stage_at(stage) + g.ram_bases[part];
         // The offset is inside the region: the plan put staging behind the RAM tier and `new`
         // checked the region against both.
         self.region.at(at, super::ram_matrix_bytes(g.lens[part], self.block))
@@ -843,6 +872,9 @@ impl<D: SlotDevice> ExpertStore<D> {
         let (layer, expert) = key;
         let g = self.layers[layer];
         let Some((pool, _, _)) = self.transit.plan.pools[g.device] else { return Ok(false) };
+        if stage.is_none() && !self.stages_free(layer, Some(expert), false) {
+            return Ok(false);
+        }
         let Some(slot) = self.transit.free[g.device].pop() else { return Ok(false) };
         let ram_slot = match stage {
             Some(_) => None,
@@ -856,26 +888,21 @@ impl<D: SlotDevice> ExpertStore<D> {
                 Some(ram_slot)
             }
         };
+        if let Some(ram_slot) = ram_slot {
+            self.send(layer, ram_slot, (pool, slot))?;
+        }
         for part in 0..3 {
-            let src = match (stage, ram_slot) {
-                (Some(stage), _) => {
-                    let skip = self.transit.stage_skip[stage as usize][part] as usize;
-                    // SAFETY: inside the staging slot's read buffer of the part.
-                    unsafe { self.stage_part(layer, stage, part).add(skip) }
+            if let Some(stage) = stage {
+                let skip = self.transit.stage_skip[stage as usize][part] as usize;
+                let at = self.transit.stage_at(stage) + g.ram_bases[part];
+                let len = super::ram_matrix_bytes(g.lens[part], self.block);
+                let start = self.region.for_device(at, len)?;
+                // SAFETY: inside the staging slot's read buffer of the part, which stays taken
+                // until the mark below has been passed; the transit slot was free.
+                unsafe {
+                    let (offset, len) = (g.offsets[part], g.lens[part]);
+                    self.devices[g.device].upload(pool, slot, offset, start.add(skip), len)?;
                 }
-                (None, Some(ram_slot)) => {
-                    let pool = self.ram.pool_of[layer];
-                    let skip = self.ram_skip[pool][self.ram.slot(layer, ram_slot) as usize][part];
-                    // SAFETY: inside the RAM slot's read buffer of the part.
-                    unsafe { self.ram_part(layer, ram_slot, part).add(skip as usize) }
-                }
-                (None, None) => unreachable!("an upload has a source"),
-            };
-            // SAFETY: the source is the expert's bytes in a staging slot that
-            // stays taken, or in its RAM slot that stays held, until the mark
-            // below has been passed; the transit slot was free.
-            unsafe {
-                self.devices[g.device].upload(pool, slot, g.offsets[part], src, g.lens[part])?;
             }
             self.stats.transit_upload_bytes += g.lens[part] as u64;
         }
@@ -913,6 +940,7 @@ impl<D: SlotDevice> ExpertStore<D> {
     /// Moves transit on: takes the uploads the devices have done, starts the
     /// next uploads and reads. Never waits.
     pub(super) fn poll_transit(&mut self) -> Result<(), StoreError> {
+        self.settle_staged()?;
         if self.transit.entries.is_empty() && !self.transit.is_busy() {
             return Ok(());
         }
@@ -1077,9 +1105,10 @@ impl StoreConfig {
     ///   ([`StoreConfig::largest_buffer`]): the pool is one buffer.
     /// - Staging holds twice the experts of a layer that are in no tier (the reads of a layer,
     ///   and those read ahead for the next), at least twice what the drives take at once, at
-    ///   most an eighth of the bytes of the RAM tier, and never so much that the tier keeps less
-    ///   than the two rounds of slots [`StorePlan::new`](super::StorePlan::new) plans it with
-    ///   (a drafter's layer [`StoreConfig::drafter_rounds`] times in each).
+    ///   most an eighth of the bytes of the RAM tier that the devices reach, and never so much
+    ///   that the tier keeps less than the two rounds of slots
+    ///   [`StorePlan::new`](super::StorePlan::new) plans it with (a drafter's layer
+    ///   [`StoreConfig::drafter_rounds`] times in each).
     pub fn plan_transit(&mut self, plan: &TransitSizing<'_>) {
         debug_assert_eq!(plan.ram_slots.len(), plan.layers.len());
         let all = plan.expert_bytes.max(1) as f64;
@@ -1132,7 +1161,8 @@ impl StoreConfig {
         let stage = stage.unwrap_or(0).max(1);
         let round: u64 = ram_layers().map(|(spec, bytes)| self.weight(spec) as u64 * bytes).sum();
         let kept = 2 * round;
-        let most = (self.ram_bytes / 8).min(self.ram_bytes.saturating_sub(kept)) / stage;
+        let visible = self.ram_bytes.min(self.ram_visible);
+        let most = (visible / 8).min(self.ram_bytes.saturating_sub(kept)) / stage;
         let most = most.min(u64::from(u32::MAX)) as u32;
         let at_once =
             (ares_io::Config::default().queue_depth * plan.drives.max(1)).div_ceil(3) as u32;
@@ -1246,6 +1276,10 @@ mod tests {
         let in_no_tier: f64 = 1.25 / 11.25;
         assert_eq!(held.staging_slots, (2.0 * 256.0 * in_no_tier).ceil() as u32);
         assert!(held.staging_slots > 2 * at_once);
+        // Of a tier whose devices reach a quarter of it (#568) staging takes an eighth of that.
+        let mut past = StoreConfig { ram_visible: 256 << 20, ..config() };
+        past.plan_transit(&sizing(9 << 30, 1));
+        assert_eq!(past.staging_slots, (32 * mib / (mib + (12 << 10))) as u32);
 
         // A tier of two rounds and the staging of one drive, read from two: staging takes what
         // is left beside the two rounds, not the two drives' 4 x at_once.

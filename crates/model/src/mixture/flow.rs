@@ -444,6 +444,7 @@ impl<B: MixtureGpu> Flow<B> {
     pub(super) fn follow_ram(&self, ram: &PinnedRam, allowance: u64) {
         let mut feed = self.lock_feed();
         feed.store.set_ram_target(allowance);
+        feed.store.set_visible_target(ram.experts_visible_most());
         if feed.store.waiting() > 0 {
             return;
         }
@@ -582,13 +583,12 @@ impl<B: MixtureGpu> Flow<B> {
     /// busy for at most [`PLACES_WAIT`] ([`ares_runtime::Model::make_room_for_places`]).
     pub(super) fn make_room_for_places(&self, short: u64) -> Result<(), ModelError> {
         let ram = &self.ram;
-        let unbooked = || ram.limit().saturating_sub(ram.used());
-        let wanted = unbooked().saturating_add(short);
+        let wanted = ram.unbooked().saturating_add(short);
         let mut feed = self.lock_feed();
         let mut tier = TierYield::new(&mut feed, true);
         let started = Instant::now();
         loop {
-            let lacks = wanted.saturating_sub(unbooked());
+            let lacks = wanted.saturating_sub(ram.unbooked());
             if lacks == 0 || tier.give(ram, lacks, false)? || started.elapsed() > PLACES_WAIT {
                 return Ok(());
             }
@@ -1269,6 +1269,11 @@ impl<B: MixtureGpu> Yield for TierYield<'_, B> {
         let store = &mut self.feed.store;
         let allowance = tier_target(ram.experts_allowance(), store.ram_bytes().0, short, self.past);
         store.set_ram_target(allowance);
+        // Of the memory the devices reach likewise: K and V need that, and no other helps them.
+        let visible = ram
+            .experts_visible_most()
+            .map(|most| tier_target(most, store.visible_bytes(), short, self.past));
+        store.set_visible_target(visible);
         store.retry_floor();
         let given = store.shrink_ram(FAR_SHRINK_WAIT).map_err(|e| invalid(e.to_string()))?;
         self.gave += given;
@@ -1279,7 +1284,7 @@ impl<B: MixtureGpu> Yield for TierYield<'_, B> {
         // Nothing more comes from the tier: it holds no more than its allowance, or has
         // nothing left it can give.
         let held = store.ram_bytes().0;
-        let settled = given == 0 && (held <= allowance || store.ram_at_floor());
+        let settled = given == 0 && (!store.ram_is_over() || store.ram_at_floor());
         self.last = Some((short, held, allowance, settled));
         Ok(settled)
     }
@@ -1290,9 +1295,10 @@ impl<B: MixtureGpu> Yield for TierYield<'_, B> {
         // locks as it is handed over: the tier gives the difference now, before that lock (it
         // waits for none).
         let store = &mut self.feed.store;
-        let allowance = ram.experts_allowance();
-        if store.ram_bytes().0 > allowance {
+        let (allowance, visible) = (ram.experts_allowance(), ram.experts_visible_most());
+        if store.ram_bytes().0 > allowance || visible.is_some_and(|v| store.visible_bytes() > v) {
             store.set_ram_target(allowance);
+            store.set_visible_target(visible);
             store.retry_floor();
             store.shrink_ram(FAR_SHRINK_WAIT).map_err(|e| invalid(e.to_string()))?;
             drop(store.take_released());

@@ -497,7 +497,7 @@ impl<B: MixtureGpu> Qwen4Exp<B> {
             &self.placement,
             &reader,
             vram,
-            ram_start,
+            (ram_start, ram.experts_visible_most().unwrap_or(u64::MAX)),
             &build.room,
             build
                 .devices
@@ -999,7 +999,7 @@ fn balance_line(moved: &Balanced, ordinal: Option<u32>) -> String {
 /// (#246, #501).
 fn shrink_line(shrink: &RamShrink, kept: ares_runtime::Kept) -> String {
     use ares_core::units::Bytes;
-    let RamShrink { pieces, bytes, held, target, at_floor } = *shrink;
+    let RamShrink { pieces, bytes, held, target, at_floor, visible } = *shrink;
     let floor = if at_floor { "; it is at its floor and keeps the rest" } else { "" };
     let conversations = match (kept.far + kept.own, kept.conversations) {
         (0, _) => String::new(),
@@ -1010,9 +1010,16 @@ fn shrink_line(shrink: &RamShrink, kept: ares_runtime::Kept) -> String {
             Bytes(kept.far + kept.own),
         ),
     };
+    let to = match visible {
+        true => {
+            "to what else the engine keeps in the memory the devices reach, whose cap is full \
+             (its place in ordinary RAM is taken next)"
+        }
+        false => "back to the machine",
+    };
     format!(
-        "the tier of experts in RAM gave {pieces} piece(s), {}, back to the machine: it holds {} \
-         and may hold {}{floor}{conversations}",
+        "the tier of experts in RAM gave {pieces} piece(s), {}, {to}: it holds {} and may hold \
+         {}{floor}{conversations}",
         Bytes(bytes),
         Bytes(held),
         Bytes(target),
@@ -1038,6 +1045,7 @@ mod tests {
             held: 1 << 30,
             target: 1 << 30,
             at_floor: false,
+            visible: false,
         };
         let kept = |far| ares_runtime::Kept {
             conversations: 3,
