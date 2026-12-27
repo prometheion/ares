@@ -38,6 +38,16 @@ pub(super) struct Behind {
     pub(super) token: u32,
 }
 
+/// The most bytes of a copy in a step's own stream: what HIP copies with a kernel. A longer one goes
+/// through the copy engine, and the step would wait for that (`docs/dev/architecture/hip.md`, "What a
+/// call puts into the card's queue"). The rows of a step of eight are longer.
+const COPIED_IN_THE_STEP: usize = 16 << 10;
+
+/// Where each piece of a copy of `bytes` bytes begins, and its length, at most `most`.
+fn pieces_of(bytes: usize, most: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..bytes).step_by(most).map(move |at| (at, most.min(bytes - at)))
+}
+
 impl<B: MixtureGpu> Part<B> {
     /// Whether the layers of a step of `rows` rows run as recorded pieces: on CUDA, for a step
     /// that is not wide and not a pass, on a part that holds whole layers (one device, or a
@@ -115,18 +125,19 @@ impl<B: MixtureGpu> Part<B> {
     ) -> Result<(), ModelError> {
         if let Some(stream) = on {
             // The record goes to the host first: it may be waited for.
-            self.copy_record(&b, stream)?;
+            self.copy_record(&b, stream, COPIED_IN_THE_STEP)?;
             return self.enqueue_prediction(b.layer, b.rows_at, b.rows, b.token, on);
         }
         if self.role != Role::Worker {
             self.enqueue_prediction(b.layer, b.rows_at, b.rows, b.token, None)?;
         }
         self.side.wait_event(&self.routed[b.layer])?;
-        self.copy_record(&b, &self.side)
+        self.copy_record(&b, &self.side, usize::MAX)
     }
 
-    /// The copies of a layer's route record and rows to the host on `stream`, and their event.
-    fn copy_record(&self, b: &Behind, stream: &B::Stream) -> Result<(), ModelError> {
+    /// The copies of a layer's route record and rows to the host on `stream`, in pieces of at most
+    /// `most` bytes, and their event.
+    fn copy_record(&self, b: &Behind, stream: &B::Stream, most: usize) -> Result<(), ModelError> {
         // SAFETY: the record and the rows are this part's buffers of layer `b.layer`, written
         // by its router before the event and not again before the next step; the board's
         // places hold a record and the rows of a decode step.
@@ -134,7 +145,10 @@ impl<B: MixtureGpu> Part<B> {
             stream.copy_to_host(self.board.record_dst(b.layer), b.record, b.record_bytes)?;
             // The rows as the kernels read them, behind the record: what the CPU needs if it
             // computes an expert the layer misses.
-            stream.copy_to_host(self.board.rows_dst(b.layer), b.rows_at, rows_bytes(self, b))?;
+            let to = self.board.rows_dst(b.layer);
+            for (at, len) in pieces_of(rows_bytes(self, b), most) {
+                stream.copy_to_host(to.add(at), b.rows_at.offset(at as u64), len)?;
+            }
         }
         self.board.copies_enqueued(b.layer, stream)
     }
@@ -153,4 +167,18 @@ impl<B: MixtureGpu> Part<B> {
 
 fn rows_bytes<B: MixtureGpu>(part: &Part<B>, b: &Behind) -> usize {
     super::cpu_act_bytes(part.n as usize, b.rows as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_in_the_step_goes_in_pieces_and_one_beside_it_whole() {
+        let pieces = |bytes, most| pieces_of(bytes, most).collect::<Vec<_>>();
+        assert_eq!(pieces(16_384, COPIED_IN_THE_STEP), [(0, 16_384)]);
+        assert_eq!(pieces(16_640, COPIED_IN_THE_STEP), [(0, 16_384), (16_384, 256)]);
+        assert_eq!(pieces(16_640, usize::MAX), [(0, 16_640)]);
+        assert_eq!(pieces(0, COPIED_IN_THE_STEP), []);
+    }
 }

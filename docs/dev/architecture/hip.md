@@ -149,7 +149,9 @@ Questions to HIP were not the cause: the step asks events only, and that enqueue
 record and the rows and predicts the next layers' experts itself, records no event for the router, and
 waits for the expert store's streams only where they got work since the last time (`Slots::hand_over`). A
 layer then has one event and no wait. The price is two small copies a layer in the step's own time, some
-9 us (computed from the trace's 2 us a copy and 2.5 us between two launches). **No card has run it yet.**
+9 us (computed from the trace's 2 us a copy and 2.5 us between two launches). The rows of a step of eight
+go in two copies, since one of more than 16 KB would have the step wait for the copy engine. **No card has
+run it yet.**
 
 What can still wait beside a step: a stream of the expert store behind a copy of the copy engine (an
 upload of an expert, for as long as it takes), a drafter on a stream of its own (DFlash2), and the copies
