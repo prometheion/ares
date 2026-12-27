@@ -593,16 +593,28 @@ impl CallSplitter {
     }
 
     /// The tool of the request a call of `name` is for. Where no rule binds the reply a model may
-    /// put a namespace it made up before the name: Muse Glimmer, whose template shows it calls of
-    /// `example_tool_name_1.example_function_name_1`, now and then writes `bash.bash` for `bash`.
-    /// So a name that no tool has is read as what stands behind its last dot, when that is a tool.
+    /// make a namespace up: Muse Glimmer, whose template shows it calls of
+    /// `example_tool_name_1.example_function_name_1`, often writes `bash.bash` for `bash` at the
+    /// start of a conversation, and `functions.bash` or `bash.exec` now and then. So a name that
+    /// no tool has is the tool behind its last dot, or else the tool before its first dot, when
+    /// the request has none in a namespace of that name (vLLM's rule, `vllm/parser/muse.py`).
     /// Any other name stays as it is, a tool's name with a dot in it first of all.
     fn offered<'a>(&self, name: &'a str) -> &'a str {
-        match name.rsplit_once('.') {
-            Some((_, bare)) if !self.tools.contains_key(name) && self.tools.contains_key(bare) => {
-                bare
-            }
-            _ => name,
+        let known = |name: &str| self.tools.contains_key(name);
+        if known(name) {
+            return name;
+        }
+        let (Some((_, last)), Some((first, _))) = (name.rsplit_once('.'), name.split_once('.'))
+        else {
+            return name;
+        };
+        let space = &name[..=first.len()];
+        if known(last) {
+            last
+        } else if known(first) && !self.tools.keys().any(|tool| tool.starts_with(space)) {
+            first
+        } else {
+            name
         }
     }
 

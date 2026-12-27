@@ -878,11 +878,13 @@ fn called(name: &str, tools: &[&str]) -> (String, String, String) {
     calls(&whole).remove(0)
 }
 
-/// A namespace the model made up goes: the call is one of the tool behind the last dot, with the
-/// arguments of its schema.
+/// A namespace the model made up goes: the call is one of the tool behind the last dot, or else
+/// before the first one, with the arguments of its schema.
 #[test]
 fn a_made_up_namespace_is_taken_off_the_name_of_a_tool() {
-    for name in ["bash", "bash.bash", "functions.bash", "tool.bash", "default.tools.bash"] {
+    let made_up =
+        ["bash.bash", "functions.bash", "default.tools.bash", "bash.exec", "bash.", "bash.run.it"];
+    for name in ["bash"].into_iter().chain(made_up) {
         assert_eq!(called(name, &["bash", "read"]), call("bash", "{\"text\":\"5\"}"), "{name}");
     }
 }
@@ -896,8 +898,12 @@ fn a_namespace_the_client_offers_stays_and_so_does_an_unknown_name() {
         assert_eq!(called(name, &offered), call(name, "{\"text\":\"5\"}"));
     }
     // Without a schema the value is the JSON it reads as.
-    for name in ["read", "files.write", "bash.", ".", "bash.run", "Bash"] {
+    for name in ["read", "files.write", "files.", ".", "", "Bash", "shell.run"] {
         assert_eq!(called(name, &offered), call(name, "{\"text\":5}"), "{name}");
     }
     assert_eq!(called("other.bash", &offered), call("bash", "{\"text\":\"5\"}"));
+    // A tool that is a namespace too: its unknown member is not the tool.
+    let offered = ["web", "web.search"];
+    assert_eq!(called("web.fetch", &offered), call("web.fetch", "{\"text\":5}"));
+    assert_eq!(called("web.web", &offered), call("web", "{\"text\":\"5\"}"));
 }

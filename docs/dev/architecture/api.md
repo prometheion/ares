@@ -556,14 +556,17 @@ layout and belongs to neither.
 
 **A namespace the model made up.** Where no rule binds the name (a channeled template), it is what the
 model wrote. Muse Glimmer's template shows it calls of
-`example_tool_name_1.example_function_name_1`, and it now and then puts a namespace before the
-name of a tool that has none (`bash.bash`). `CallSplitter::offered` settles the name, for every
-API, before the call goes out:
+`example_tool_name_1.example_function_name_1`, and it makes a namespace up for tools that have
+none: in about one of six first calls of a conversation (`bash.bash`, sometimes `bash.exec`),
+and in most calls after a client has refused one and sent the name back in the history.
+`CallSplitter::offered` settles the name, for every API, before the call goes out:
 
 1. a name of a tool of the request stays, with or without a dot, also where the part behind its
    dot is another tool;
 2. else, when what stands behind the last dot is the name of a tool, the call is that tool's;
-3. any other name goes on as it is.
+3. else, when what stands before the first dot is the name of a tool, and no tool of the request is
+   in a namespace of that name, the call is that tool's (as in vLLM's `vllm/parser/muse.py`);
+4. any other name goes on as it is.
 
 The tool found gives the schema the arguments are typed by. The rule is no option and asks for no
 template: where the grammar binds the name, it is always a tool's.
