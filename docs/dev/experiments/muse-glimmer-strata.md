@@ -545,9 +545,15 @@ Flash-Next (IQ2_XS, both cards, the same RAM): 2K 368, 414 to 385, 400, 8K 560, 
 
 ### What it costs
 
-- **VRAM:** the kernels nothing; a step of 1024 rows 217 MiB on the one card with Glimmer (scratch 229 to 435
-  MiB, the rings of its sliding layers 52 to 62 MiB a sequence), and 118 to 214 MiB on each card of a split. A
-  checkpoint of the sequence grows with the rings.
+- **VRAM:** the kernels nothing; a step of 1024 rows 248 MiB on the one card with Glimmer and four sequences
+  (`nvidia-smi`: 10600 to 10848 MiB; the rings of its sliding layers grow from 52 to 62 MiB a sequence, the rest
+  is scratch), and on each card of a split 142 to 236 MiB with Glimmer and 122 to 206 with the 27B, most by
+  layers. The plan counts 229 MiB on the one card,
+  and the headroom covers the rest. A split reserves it on every card, also on cards so slow that a prompt
+  read alone never takes the wide step: only one card checks the time in the plan, and by the weight products alone.
+- **RAM:** a checkpoint of the sequence grows with the rings, 52 to 62 MiB with Glimmer, and the engine keeps
+  six with four sequences; the staged rows take 1.4 MiB more. Where `--ram` does not leave that, the step stays
+  at 512 rows: with `--context 40960 --ram 900M` a first build was refused, by 27 MiB, where the old one ran and this one runs.
 - **No context.** A context keeps what it has, named or not, and the step stays at 512 rows where that leaves
   no room. So a start without `--context` gains only what steps of 512 rows give
   ([above](#a-start-without---context)).
@@ -556,12 +562,24 @@ Flash-Next (IQ2_XS, both cards, the same RAM): 2K 368, 414 to 385, 400, 8K 560, 
   the 27B, from the page cache.
 - **Replies beside a prompt** stand still for up to 650 ms, the bound there was, where they stood for 440 to
   500: steps of 512 rows were the next below it. The longest gap between two tokens, a step and a round, was
-  613 to 662 ms. They write 3 to 6 % fewer tokens a second while the prompt is read, and it is read in 7 to
+  613 to 662 ms. They write 2 to 7 % fewer tokens a second while the prompt is read, and it is read in 7 to
   15 % less time.
 - **A request that comes while one prompt is read alone** waits for the end of a step, now 0.7 s instead of
-  0.4 on the 4070, and then shares a piece of up to 650 ms with it. Six short requests, one after the other, beside
-  a prompt of 27K had their token after 0.53 to 0.69 s before and mostly 1.23 to 1.41 s now (Glimmer, shared, one
-  run each). A step whose price passes a second is cut to as many tiles as fit.
+  0.4 on the 4070, and then shares a step with it. That one was a piece of up to 650 ms, which the long prompt
+  filled; it now has only twice the rows the short one needs, in whole tiles. Requests at random times beside a
+  prompt of 27K (Glimmer, RTX 4070, `--context 40960`, 2026-12-27, shared, load 7 to 20, two runs of two long
+  prompts each, new builds in turn A B A B, the old one after them; milliseconds to the first token):
+
+  | Build | about 34 tokens, mean | range | 27K read in | about 320 tokens, mean (one run) |
+  | --- | ---: | ---: | ---: | ---: |
+  | before, 512 rows | 757, 715 | 498 to 960 | 24.9 s | 637 |
+  | 1024 rows, a full piece | 1051, 1103 | 629 to 1395 | 21.2 s | 1050 |
+  | 1024 rows, a piece as small as it needs (as built) | 580, 646 | 174 to 985 | 21.8 s | 1029 |
+
+  So a very short request waits less than before, and the long prompt keeps five sixths of its gain. One of a few
+  hundred tokens needs most of a piece and waits about 0.4 s longer than before. An earlier test sent each
+  request a fixed time after the last one and gave a doubling: it had locked itself to the rhythm of the steps.
+  A step whose price passes a second is cut to as many tiles as fit.
 - **An edited earlier turn** computes a little more: a checkpoint at a message boundary may lie up to a step
   before it, so 1024 cells instead of 512.
 - **The prompt cache on the drive** has a store for each width with Glimmer, whose checkpoints hold the

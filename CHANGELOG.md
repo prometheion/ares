@@ -55,9 +55,9 @@ the release's notes.
 - On Vulkan a mixture's reply beside idle conversations that fill VRAM is 5 to 8 % faster: the idle ones make room for it (#551)
 - Muse Glimmer writes faster with its DFlash2 drafter, 6 to 53 % by text with UD-Q4_K_XL on a tensor split over two cards (#549)
 - `--generation-floor` is 15 tokens/s by default, not 20: a 27K prompt beside a reply is read 11 to 17 % sooner on two dense models, and the reply writes slower meanwhile (#553)
-- On one NVIDIA card dense models in small i-quants (`IQ2_XXS`, `IQ3_XXS`) read prompts faster: with a `--context` that leaves about 230 MiB free Muse Glimmer 17 to 19 % and the 27B 8 to 14 % on an RTX 4070, without one 5 % and 3 to 7 % (#0)
-- On several NVIDIA cards dense models read prompts 5 to 18 % faster alone, and four at once 2 to 10 % sooner, where the context leaves about 220 MiB free on each card (#0)
-- Long prompts of the 27B on one NVIDIA card about 6 % faster behind 20K tokens and more: no rest of a step reads the context alone (#0)
+- On one NVIDIA card dense models in small i-quants (`IQ2_XXS`, `IQ3_XXS`) read prompts faster: with a `--context` that leaves about 250 MiB free Muse Glimmer 17 to 19 % and the 27B 8 to 14 % on an RTX 4070, without one 5 % and 3 to 7 % (#0)
+- On several NVIDIA cards dense models read prompts 5 to 18 % faster alone, and four at once 2 to 10 % sooner, where the context leaves 120 to 240 MiB free on each card (#0)
+- Prompts of 27K tokens of the 27B on one NVIDIA card about 6 % faster at the same step, part of the gain above: no rest of a step reads the context alone (#0)
 
 ### Bug fixes
 

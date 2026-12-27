@@ -290,10 +290,13 @@ drafts that pay) or a **piece** of a prompt.
   for the rows of a long prompt that would fill the piece.
 - **The widest step of a dense model** (`dense/steps.rs`) has 512 rows, or 1024 where they pay and the
   context leaves the VRAM. `--ubatch-size` names the rows instead.
+  - **They need RAM too:** more staged rows, and larger checkpoints where a model has sliding windows. The
+    plan takes them only where the engine can lock what it then needs to run (`Planning::ram_to_run`), so
+    they never make a load fail that has the RAM for 512 rows.
   - **They come last in the plan** (`Planning::wide_steps`): the context, named or not, the sequences
     and the drafter keep what they have. So a timing never changes how much context a server holds. A
     context nobody names is all that fits, so on a card it fills the step stays at 512 rows; the log
-    then says how much context would leave the room. An attention with an indexer gives the free VRAM
+    then says how much context would leave the room. But a second model on the card finds less VRAM. An attention with an indexer gives the free VRAM
     to its near pages, so it has wide steps only where its whole context lies in VRAM.
   - **One device:** where the load measures that the weight products are at least 5 % faster a row
     (`wide_steps`: files whose weights have [gang kernels](kernels.md#gang-kernels)).
@@ -301,9 +304,10 @@ drafts that pay) or a **piece** of a prompt.
     `RuntimeConfig::lone_ms` (1 s), else as many tiles as fit and 512 at least (`lone_rows`): a
     request that comes meanwhile waits for the step. Rows the operator names have no such bound.
   - **A split:** for every file on CUDA, where all devices have room. Not on Vulkan, where the 27B
-    read 8K tokens 35 % slower with them, nor on HIP, where nobody measured. By layers a step goes in groups of 256 rows, and four of them keep the devices
-    busier than two; by tensor it goes in two groups that overlap, and two of 512 rows cost less a
-    row than two of 256 (`group_rows`).
+    read 8K tokens 35 % slower with them, nor on HIP, where nobody measured. The plan does not ask how
+    long a step takes there, so slow cards hold the VRAM and may not use it for a prompt alone. By layers
+    a step goes in groups of 256 rows, and four of them keep the devices busier than two; by tensor it
+    goes in two groups that overlap, and two of 512 rows cost less a row than two of 256 (`group_rows`).
 - **The floor** (`--generation-floor`, 15 tokens/s by default) is the one setting. While
   prompts wait, every generating sequence keeps that rate and prompts get the rest of the time.
   Generation gets at most half the time, and half whatever the floor while a request waits in
