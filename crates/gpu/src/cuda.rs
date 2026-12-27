@@ -54,6 +54,14 @@ impl Gpu for Cuda {
         let amd = stream.device().info().gfx.is_some();
         (!amd || HIP_GRAPHS.load(Ordering::Relaxed)).then_some(stream)
     }
+
+    fn count_driver_calls() {
+        ares_cuda::count_hip_calls();
+    }
+
+    fn driver_calls(steps: u32) -> Option<String> {
+        ares_cuda::take_hip_calls().map(|calls| calls.line(steps))
+    }
 }
 
 static HIP_GRAPHS: AtomicBool = AtomicBool::new(false);

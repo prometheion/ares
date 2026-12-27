@@ -227,6 +227,16 @@ pub trait Gpu: Sized + Copy + Send + Sync + std::fmt::Debug + 'static {
     /// stream a stream of this backend is, or `None` on another backend and on an AMD card. The code that runs such
     /// a part asks here and refuses, or does without, by name.
     fn cuda_stream(stream: &Self::Stream) -> Option<&ares_cuda::Stream>;
+
+    /// Has the backend count what the process asks of its driver, for [`Gpu::driver_calls`],
+    /// where such calls have a price that nothing else shows (AMD's cards through HIP).
+    fn count_driver_calls() {}
+
+    /// What was counted since the last call, for a line of the step profile over `steps` steps:
+    /// of the whole process, not of one device. `None` where nothing is counted.
+    fn driver_calls(_steps: u32) -> Option<String> {
+        None
+    }
 }
 
 /// The backend a device is a device of. A function that takes a device, a stream or a buffer

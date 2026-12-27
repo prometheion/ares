@@ -3,6 +3,7 @@
 use std::ffi::{CString, c_void};
 use std::sync::Arc;
 
+use crate::calls::Call;
 use crate::device::Device;
 use crate::driver::Vendor;
 use crate::error::{Error, Result};
@@ -255,6 +256,7 @@ impl Function {
         args: Args,
     ) -> Result<()> {
         let driver = stream.device().bind()?;
+        driver.count(|| Call::Launch);
         let mut slots = args.slots;
         let mut pointers = [std::ptr::null_mut::<c_void>(); MAX_ARGS];
         for (pointer, slot) in pointers.iter_mut().zip(slots.iter_mut()).take(args.len) {

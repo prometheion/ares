@@ -29,6 +29,7 @@
 
 mod amdgpu;
 mod attention;
+mod calls;
 mod device;
 mod dflash;
 mod driver;
@@ -60,6 +61,7 @@ pub use attention::{
     PROMPT_BLOCKS_PER_MULTIPROCESSOR, PROMPT_WAVES, Plan, PlanBuffers, PlanConfig, PlanLayout,
     Planner,
 };
+pub use calls::{HipCalls, count_hip_calls, take_hip_calls};
 pub use device::{
     BUILT_CLASSES, BUILT_GFX, Device, DeviceInfo, MemInfo, PciAddress, TESTED_GFX, TURING_PATHS,
     TURING_SHARED_PER_BLOCK, Wait, device_count, devices, devices_of, driver_peer_access,
