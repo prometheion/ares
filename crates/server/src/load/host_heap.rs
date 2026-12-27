@@ -91,7 +91,8 @@ impl HeapCap {
     /// model, whose files have `model` bytes, does not take of their pool. Another device with a
     /// host heap of its own keeps the cap of that heap: the smaller of the two holds.
     pub(crate) fn of_held(held: &[Held], model: u64) -> Option<Self> {
-        let cap = Self::among(&sides(held), |_, _| 0)?;
+        let cap = Self::among(&sides(held), |_, pool| model.min(pool.device()))?;
+        // The same estimate as device bytes: `planned` gives the cap `among` already gave.
         Some(match cap.pool {
             Some(pool) => cap.planned(model.min(pool.device())),
             None => cap,
