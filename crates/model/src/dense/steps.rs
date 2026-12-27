@@ -127,10 +127,40 @@ fn weights(shape: &MatrixShape) -> f64 {
     f64::from(shape.1) * f64::from(shape.2)
 }
 
+/// The matrices of `all` whose products a wide step makes faster on `device`, where they are
+/// enough of the weights: those that [`served`] finds, without the ones that take the FP4 products
+/// in a step of `rows` rows (measured here, once a process). FP4 decodes nothing, so it is as fast
+/// a row in either step.
+fn gaining<B: Gpu>(
+    all: &[MatrixShape],
+    device: &B::Device,
+    rows: u32,
+) -> Result<Option<(B::Kernels, Vec<MatrixShape>)>, ModelError> {
+    let Some(served) = served::<B>(all, device).filter(|_| rows < WIDE_ROWS) else {
+        return Ok(None);
+    };
+    let kernels = B::Kernels::load(device)?;
+    let mut types: Vec<_> = served.iter().map(|shape| shape.0).collect();
+    types.sort_by_key(|ty| ty.name());
+    types.dedup();
+    for ty in types {
+        kernels.measure_fp4(ty)?;
+    }
+    let decoded: Vec<MatrixShape> =
+        served.into_iter().filter(|s| !kernels.takes_fp4(s.0, s.2, rows)).copied().collect();
+    let of = |shapes: &[MatrixShape]| shapes.iter().map(weights).sum::<f64>();
+    let enough = of(&decoded) >= LEAST_PART * of(all);
+    Ok(enough.then_some((kernels, decoded)))
+}
+
 /// Whether steps of [`WIDE_ROWS`] rows may give the products of the model of `estimate` anything
-/// on `device`, by its weight types alone: what [`wide_steps`] would measure.
-pub fn may_gain<B: Gpu>(estimate: &Estimate<'_>, device: &B::Device) -> bool {
-    served::<B>(&matrices(estimate), device).is_some()
+/// on `device` over steps of `rows` rows: whether [`wide_steps`] would measure it.
+pub fn may_gain<B: Gpu>(
+    estimate: &Estimate<'_>,
+    device: &B::Device,
+    rows: u32,
+) -> Result<bool, ModelError> {
+    Ok(gaining::<B>(&matrices(estimate), device, rows)?.is_some())
 }
 
 /// Measures on `device`, which holds nothing of the model yet, what steps of [`WIDE_ROWS`] rows
@@ -147,18 +177,7 @@ pub fn wide_steps<B: Gpu>(
 ) -> Result<Option<WideSteps>, ModelError> {
     let all = matrices(estimate);
     let total: f64 = all.iter().map(weights).sum();
-    let served = served::<B>(&all, device).filter(|_| rows < WIDE_ROWS);
-    let Some(served) = served else { return Ok(None) };
-    let kernels = B::Kernels::load(device)?;
-    let mut types: Vec<_> = served.iter().map(|shape| shape.0).collect();
-    types.sort_by_key(|ty| ty.name());
-    types.dedup();
-    for ty in types {
-        kernels.measure_fp4(ty)?;
-    }
-    // FP4 products decode nothing: they are as fast a row in either step.
-    let decoded = |s: &&MatrixShape| !kernels.takes_fp4(s.0, s.2, rows);
-    let shapes: Vec<MatrixShape> = all.iter().filter(decoded).copied().collect();
+    let Some((kernels, shapes)) = gaining::<B>(&all, device, rows)? else { return Ok(None) };
     let buffer = gang_buffer::<B>(&all, WIDE_ROWS);
     let found = kernels.measure_gangs(GangAsk {
         shapes: &shapes,
