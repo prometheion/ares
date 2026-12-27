@@ -170,7 +170,7 @@ pub enum FeedForward {
 
 /// The hashed n-gram table of a model and the block of one layer that reads it: a token's rows are
 /// looked up by the hash of the token and those before it (qwen4exp: `ple.*`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Lookup {
     /// The layer that applies it (`ple.layers`, exactly one).
     pub layer: usize,
@@ -199,6 +199,8 @@ pub struct Lookup {
     pub table_rows: u64,
     /// The type the file stores the table's rows in.
     pub table_type: GgmlType,
+    /// What the decoded values of the table are multiplied by ([`Lookup::SCALE`]).
+    pub table_factor: f32,
 }
 
 impl Lookup {
@@ -206,6 +208,10 @@ impl Lookup {
     /// (`--ngram-table`). It is read by rows while the model runs, and is none of the
     /// [`Tensors`](super::Tensors).
     pub const TABLE: &str = "per_layer_token_embd.weight";
+
+    /// What the rows of the table are multiplied by, where a file has it (FP8 tables of llama.cpp's
+    /// converter), and so what a file of the table alone may hold beside it.
+    pub const SCALE: &str = "per_layer_token_embd.scale";
 
     /// Table rows gathered per token: `(ngram_size - 1) * heads_per_ngram`,
     /// or `None` when that count overflows.
@@ -609,6 +615,7 @@ mod tests {
             head_offset: vec![0, 16, 32, 48],
             table_rows: 64,
             table_type: GgmlType::F32,
+            table_factor: 1.0,
         }
     }
 

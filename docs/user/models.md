@@ -35,7 +35,7 @@ says from where and how. `--quant` picks any quant unsloth publishes.
 | `qwen3.8-27b` | `unsloth/Qwen3.8-27B-GGUF` | 26, `UD-IQ1_S` (5.8 GiB) to `BF16` (50.9 GiB) | Apache-2.0 |
 | `qwen3.8-flash-next` | `unsloth/Qwen3.8-Flash-Next-GGUF` | 12, `UD-IQ1_M` (63.3 GiB) to `BF16` (329.7 GiB) | [Qwen Community 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) |
 | `qwen4-35b-a3b` | `unsloth/Qwen4-35B-A3B-GGUF` | 23, `UD-IQ1_S` (19.8 GiB) to `BF16` (105.1 GiB) | Apache-2.0 |
-| `muse-glimmer` | `unsloth/Muse-Glimmer-1.5-30B-GGUF` | 15, `UD-IQ2_XXS` (10.0 GiB) to `BF16` (51.9 GiB) | Apache-2.0 |
+| `muse-glimmer` | `unsloth/Muse-Glimmer-1.5-30B-GGUF` | 16, `UD-IQ2_XXS` (10.0 GiB) to `BF16` (51.9 GiB) | Apache-2.0 |
 
 `UD-IQ1_S` of Flash-Next does not load: the gates and ups of its experts are of two types. It is
 refused by name before anything is fetched.
@@ -123,11 +123,13 @@ All 28 GGUF weight types load, in every tensor:
 | 4-bit floats | `MXFP4`, `NVFP4` |
 | Floats | `F32`, `F16`, `BF16` |
 
-llama.cpp's converter writes a scale beside each matrix of an NVFP4 or FP8 checkpoint
-(`<matrix>.scale`), which multiplies the matrix's products. Ares does not apply these scales: a
-file whose scales are all 1 loads, and a file with any other scale is refused by the scale's name.
-The scales of the inputs (`<matrix>.input_scale`) change nothing in Ares's products and are
-accepted.
+An NVFP4 file from llama.cpp's converter keeps a scale beside each matrix (`<matrix>.scale`), or
+one for each expert, and Ares applies them. A scale it does not apply is refused by its name: beside
+a matrix of another type, one for each output row (FP8 files), of the token embedding, of a stream
+mixer, or in an image projector. The scales of the inputs (`<matrix>.input_scale`) change nothing
+in Ares's products and are accepted.
+
+The one tensor Ares reads in FP8 (`F8_E4M3`) is the 35B's n-gram table, with its scale.
 
 On a mixture the CPU computes experts that are missing on the card. Its fast kernels cover
 the types of the Flash-Next files Ares was tested with. Experts in other types take a slower path

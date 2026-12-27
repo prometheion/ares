@@ -11,7 +11,7 @@ use ares_core::GgmlType;
 
 use crate::device::Device;
 use crate::error::{Error, Result, check_align};
-use crate::memory::{DeviceBuffer, DevicePtr};
+use crate::memory::{DeviceBuffer, DevicePtr, WeightPtr};
 use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::{Event, Stream};
 use types::TYPES;
@@ -332,15 +332,15 @@ struct Prefill {
 
 /// One matrix of [`Kernels::matvec_two`]: `y = W x` for the `n_out` rows of the matrix at
 /// `w`, into `n_batch * n_out` f32 values at `y`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MatvecPart {
-    pub w: DevicePtr,
+    pub w: WeightPtr,
     pub y: DevicePtr,
     pub n_out: u32,
 }
 
 /// What one launch of [`Kernels::matvec_two`] computes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MatvecTwo {
     /// The type of `first` and `second`.
     pub ty: GgmlType,
@@ -987,13 +987,14 @@ impl Kernels {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
         n_out: u32,
         n_batch: u32,
     ) -> Result<()> {
+        let w = w.into();
         let Some(index) = types::index(ty) else {
             return Err(Error::Invalid {
                 what: "weight kernel type",
@@ -1014,10 +1015,11 @@ impl Kernels {
             });
         }
         check_batch(n_batch)?;
+        check_factor(ty, w.factor)?;
         if n_out == 0 {
             return Ok(());
         }
-        check_align("weight matrix", w, align)?;
+        check_align("weight matrix", w.at, align)?;
         check_align("quantized activations", q, 16)?;
         let tiles = n_out.div_ceil(MMVQ_ROWS_PER_BLOCK);
         let blocks = if decode.walks {
@@ -1025,7 +1027,8 @@ impl Kernels {
         } else {
             tiles
         };
-        let args = Args::new().ptr(w).ptr(q).ptr(y).u32(n_in).u32(n_out).u32(n_batch);
+        let args = Args::new().ptr(w.at).ptr(q).ptr(y).u32(n_in).u32(n_out).u32(n_batch);
+        let args = args.f32(w.factor);
         // SAFETY: the argument list matches the ares_mmvq_* kernels; the ranges are the
         // caller's guarantee.
         unsafe { decode.function.launch(stream, [blocks, 1, 1], [MMVQ_THREADS, 1, 1], 0, args) }
@@ -1081,16 +1084,18 @@ impl Kernels {
         }
         check_batch(n_batch)?;
         check_align("quantized activations", q, 16)?;
-        let none = MatvecPart { w: DevicePtr::NULL, y: DevicePtr::NULL, n_out: 0 };
+        let none = MatvecPart { w: DevicePtr::NULL.into(), y: DevicePtr::NULL, n_out: 0 };
         let second = two.second.unwrap_or(none);
         let side = two.side.unwrap_or(none);
         for (part, what) in [(&two.first, "weight matrix"), (&second, "second weight matrix")] {
             if part.n_out > 0 {
-                check_align(what, part.w, align)?;
+                check_align(what, part.w.at, align)?;
+                check_factor(ty, part.w.factor)?;
             }
         }
         if side.n_out > 0 {
-            check_align("f32 matrix", side.w, 4)?;
+            check_align("f32 matrix", side.w.at, 4)?;
+            check_factor(GgmlType::F32, side.w.factor)?;
         }
         let tiles: u32 = [two.first.n_out, second.n_out, side.n_out]
             .iter()
@@ -1105,19 +1110,21 @@ impl Kernels {
             tiles
         };
         let args = Args::new()
-            .ptr(two.first.w)
+            .ptr(two.first.w.at)
             .ptr(two.first.y)
             .u32(two.first.n_out)
-            .ptr(second.w)
+            .ptr(second.w.at)
             .ptr(second.y)
             .u32(second.n_out)
-            .ptr(side.w)
+            .ptr(side.w.at)
             .ptr(side.y)
             .u32(side.n_out)
             .ptr(two.scale.unwrap_or(DevicePtr::NULL))
             .ptr(q)
             .u32(n_in)
-            .u32(n_batch);
+            .u32(n_batch)
+            .f32(two.first.w.factor)
+            .f32(second.w.factor);
         // SAFETY: the argument list matches the ares_mmvq_two_* kernels; the ranges are the
         // caller's guarantee.
         unsafe { decode.two.launch(stream, [blocks, 1, 1], [MMVQ_THREADS, 1, 1], 0, args) }
@@ -1143,13 +1150,14 @@ impl Kernels {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
         n_out: u32,
         n_batch: u32,
     ) -> Result<()> {
+        let w = w.into();
         let exact =
             types::index(ty).and_then(|i| Some((TYPES[i].exact_align?, self.exact[i].as_ref()?)));
         let Some((align, function)) = exact else {
@@ -1167,13 +1175,15 @@ impl Kernels {
             });
         }
         check_batch(n_batch)?;
+        check_factor(ty, w.factor)?;
         if n_out == 0 {
             return Ok(());
         }
-        check_align("weight matrix", w, align)?;
+        check_align("weight matrix", w.at, align)?;
         check_align("activations", q, 16)?;
         let blocks = n_out.div_ceil(MMVQ_ROWS_PER_BLOCK);
-        let args = Args::new().ptr(w).ptr(q).ptr(y).u32(n_in).u32(n_out).u32(n_batch);
+        let args = Args::new().ptr(w.at).ptr(q).ptr(y).u32(n_in).u32(n_out).u32(n_batch);
+        let args = args.f32(w.factor);
         // SAFETY: the argument list matches the ares_mmv_exact_* kernels; the ranges are the
         // caller's guarantee.
         unsafe { function.launch(stream, [blocks, 1, 1], [MMVQ_THREADS, 1, 1], 0, args) }
@@ -1412,13 +1422,14 @@ impl Kernels {
         stream: &Stream,
         ty: GgmlType,
         path: PrefillPath,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
         n_out: u32,
         n_rows: u32,
     ) -> Result<()> {
+        let w = w.into();
         let Some(index) = types::index(ty) else {
             return Err(Error::Invalid {
                 what: "prefill kernel type",
@@ -1448,7 +1459,8 @@ impl Kernels {
         if n_out == 0 {
             return Ok(());
         }
-        check_align("weight matrix", w, tile.align)?;
+        check_align("weight matrix", w.at, tile.align)?;
+        check_factor(ty, w.factor)?;
         check_align("prepared activations", act, 16)?;
         let (path_index, elem) = (path.index(), path.value_bytes());
         // The bytes of a row of activations: the int8 codes with their pairs (8 bytes per
@@ -1482,14 +1494,15 @@ impl Kernels {
         let prefetch =
             u32::from(shape != 0 && self.device.info().l2_cache_bytes >= MM_PREFETCH_L2_BYTES);
         let args = Args::new()
-            .ptr(w)
+            .ptr(w.at)
             .ptr(act)
             .ptr(y)
             .u32(n_in)
             .u32(n_out)
             .u32(n_rows)
             .u32(group)
-            .u32(prefetch);
+            .u32(prefetch)
+            .f32(w.factor);
         // SAFETY: the argument list matches the ares_mm_* kernels; the ranges are the
         // caller's guarantee.
         unsafe { function.launch(stream, [blocks, 1, 1], [threads, 1, 1], shared, args) }
@@ -1514,6 +1527,17 @@ const fn shape_index(n_rows: u32) -> usize {
     } else {
         0
     }
+}
+
+/// Only the kernels of the types whose matrices carry a factor in a file apply it.
+pub(crate) fn check_factor(ty: GgmlType, factor: f32) -> Result<()> {
+    if factor == 1.0 || types::info(ty).is_some_and(|t| t.factor) {
+        return Ok(());
+    }
+    Err(Error::Invalid {
+        what: "weight matrix",
+        detail: format!("the kernels of {ty} apply no factor ({factor}) of a matrix"),
+    })
 }
 
 fn check_batch(n_batch: u32) -> Result<()> {

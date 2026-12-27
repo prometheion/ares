@@ -374,10 +374,11 @@ impl<'g> Weights<'g> {
         let (d, hd) = (c.n_embd, c.head_dim);
         let fc = t.matrix("fc.weight", c.tap_values(), d)?;
         let selector_hidden = t.matrix("selector_hidden.weight", d, c.selector_rank)?;
-        let selector_successor =
-            t.matrix("selector_successor.weight", c.selector_rank, c.n_vocab)?;
-        let selector_predecessor =
-            t.matrix("selector_predecessor.weight", c.selector_rank, c.n_vocab)?;
+        // The rows of the selector's tables are looked up.
+        let successor = t.matrix("selector_successor.weight", c.selector_rank, c.n_vocab)?;
+        let selector_successor = t.plain(successor)?;
+        let predecessor = t.matrix("selector_predecessor.weight", c.selector_rank, c.n_vocab)?;
+        let selector_predecessor = t.plain(predecessor)?;
         let (d64, hd64) = (d as u64, hd as u64);
         let conv = [d64, c.conv_kernel as u64, 2];
         let fc_out_norm = vector(t, "enc.output_norm.weight", &[d64])?;

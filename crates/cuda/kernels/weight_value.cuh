@@ -481,6 +481,7 @@ struct AresWeight<39> {
 // NVFP4: 36 bytes, 4 UE4M3 scales, 4 sub-blocks of 16 values in 8 bytes of nibbles
 template <>
 struct AresWeight<40> {
+    static constexpr float UNIT = 1.0f;  // a matrix has a factor of its own (fp4_scales.cuh)
     static constexpr uint32_t VALUES = 64;
     static constexpr uint32_t BYTES = 36;
     static __device__ __forceinline__ float value(const uint8_t* row, uint32_t j) {
@@ -517,6 +518,18 @@ struct AresWeight<42> {
         return static_cast<float>(static_cast<int>(code) - 1) * ares_f16_at(b);
     }
 };
+
+// F8_E4M3: a sign, 4 exponent bits with bias 7 and 3 mantissa bits; the largest magnitude is NaN.
+// Only the n-gram table is stored in it: no matrix is multiplied.
+static __device__ __forceinline__ float ares_f8_e4m3_value(uint32_t x) {
+    const uint32_t exp = (x >> 3) & 0xF, man = x & 7;
+    const float magnitude =
+        exp == 0 ? static_cast<float>(man) * (1.0f / 512.0f) : __uint_as_float(((exp + 120) << 23) | (man << 20));
+    if ((x & 0x7F) == 0x7F) {
+        return __int_as_float(0x7fc00000);
+    }
+    return (x & 0x80) != 0 ? -magnitude : magnitude;
+}
 
 // Value `j` of a row stored in type `ty` (a ggml type id). `row` is the first
 // byte of the row; `j` < the row's number of values.
@@ -578,6 +591,8 @@ static __device__ ARES_HIP_INLINE float ares_embed_value(const uint8_t* row, uin
         return AresWeight<41>::value(row, j);
     case 42:
         return AresWeight<42>::value(row, j);
+    case 43:
+        return ares_f8_e4m3_value(row[j]);
     default:
         return __int_as_float(0x7fc00000);  // NaN: the host refuses unsupported types
     }

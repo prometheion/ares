@@ -191,7 +191,7 @@ impl<B: MixtureGpu> Part<B> {
                 &state.stream,
                 GgmlType::F32,
                 path,
-                self.w.at(router),
+                self.w.at(router).into(),
                 input,
                 logits,
                 n_in,

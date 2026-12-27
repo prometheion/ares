@@ -320,6 +320,7 @@ fn the_ngram_rows_decode_as_the_cpu_decodes_them() {
         heads: 16,
         row_dim: 160,
         ty: GgmlType::IQ4_NL,
+        factor: 1.0,
         conv_kernel: 4,
         dilation: 3,
     };
@@ -383,6 +384,7 @@ fn the_ngram_gate_convolution_and_history_follow_the_definition() {
         heads: 1,
         row_dim: 160,
         ty: GgmlType::F32,
+        factor: 1.0,
         conv_kernel: 4,
         dilation: 3,
     };

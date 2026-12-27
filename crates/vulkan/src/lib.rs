@@ -165,8 +165,8 @@ pub use layers::{
     StepRecord, Wire, partial_wire_bytes,
 };
 pub use memory::{
-    DeviceBuffer, DevicePtr, HostFill, HostPages, ShareKind, SharedMemory, StagingBuffer,
-    host_bytes_outside_rss,
+    DeviceBuffer, DevicePtr, ExpertTable, HostFill, HostPages, ShareKind, SharedMemory,
+    StagingBuffer, WeightPtr, host_bytes_outside_rss,
 };
 pub use mesh::{Lane, MAX_DEVICES, Mesh, PUSH_MAX_VALUES, Parcel, Route, device_groups};
 pub use module::{Args, Function, MAX_ARGS, Module};

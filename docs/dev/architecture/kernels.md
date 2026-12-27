@@ -286,6 +286,31 @@ only.
 - Decode rows for these types come from `prefill_bench` at 8 to 32 rows. Q2_K and Q5_1 have none
   (their decode kernels win only up to about 10 rows), nor do unmeasured types.
 
+### The factor of an NVFP4 matrix
+
+A converted NVFP4 file stores a matrix without a factor of its values, one for the matrix or one for
+each expert (`<matrix>.scale`, #471). It is near 1e-4, which no block scale (UE4M3, 2^-9 to 448)
+holds exactly, so the blocks stay as they are and the kernels multiply their **outputs** by it.
+
+- **On the host** it is `Matrix::factor`. The decoded values have it; the bytes do not. A product
+  takes a matrix as a `WeightPtr`, the address and the factor. The traits of `ares-gpu` take that type
+  and no address: who has bytes without a factor (a probe, an image tower) says `.into()`, and a
+  forgotten factor does not compile. The experts' kernels take an
+  `ExpertTable`: the slot or address table and, beside it, four `f32` an expert (gate, up, down, one
+  unread), a constant of the layer in the weight arena. The CPU's experts read the same table.
+- **In a kernel** a type whose decoder has `UNIT` (`fp4_scales.cuh`; `ARES_UNIT` in the shaders)
+  applies it, once an output. For every other type the argument is not read and the code is what it
+  was; the host refuses a factor for them.
+- **The f16 tiles decode a quarter of the block's value** (`UNIT` 4). Without its factor a weight is
+  as large as 2688, and 64 products of it with activations of 1 overflow an f16 sum. A quarter does
+  not, and its smallest weight is still a normal f16.
+- **Refused by name** at load: a scale of another shape or type, and one of a tensor that no such
+  kernel reads (the token embedding, the stream mixers, a DFlash selector's tables, a projector).
+
+`crates/gpu/tests/factors.rs` holds every product to the one without a factor, on both backends;
+`tests/mixture_pipeline.rs` a whole model with factors of 2^-8 to the bits of one without. Real files
+against llama.cpp: [nvfp4.md](../experiments/nvfp4.md).
+
 ### Float matrices
 
 F32, F16 and BF16 (`EngMmFloat` in `mm_types_more.cuh`): the two f16 paths, no int8. An item of

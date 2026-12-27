@@ -24,6 +24,7 @@ the release's notes.
 - Images on Muse Glimmer 1.5 through its projector, on CUDA and on Vulkan; video is refused by name (#480)
 - LoRA adapters in llama.cpp's GGUF format (#443)
 - Models and drafters by name, and `ares setup` (#151)
+- NVFP4 files from llama.cpp's converter load with their scales, one a matrix or one an expert, and the 35B's n-gram table in FP8 (#0)
 - One RAM limit for all page-locked memory, and a VRAM cap (#103, #217, #239)
 - A self-check for hardware reports (#118)
 - A log for people: a short start, one line a request, and a first start that says what it does and how far it is; the full log goes to `--log-file` (#531)

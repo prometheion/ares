@@ -23,7 +23,7 @@ use ares_core::{GgmlType, Ledger};
 use ares_cuda::WeightRange;
 use ares_gpu::Stream as _;
 use ares_gpu::{Device as _, DeviceBuffer as _, Event as _, Kernels as _, Lane as _, Mesh as _};
-use ares_gpu::{DevicePtr, Gpu};
+use ares_gpu::{DevicePtr, Gpu, WeightPtr};
 use ares_runtime::ModelError;
 
 use crate::blocks::arena::{ALIGN, Reader, Source, row_bytes};
@@ -152,6 +152,7 @@ pub(crate) struct DraftHead<B: Gpu> {
     arena: ares_gpu::Arena<B>,
     pub ty: GgmlType,
     pub range: WeightRange,
+    factor: f32,
     /// The rows: the columns of the drafter's logits.
     pub rows: u32,
     /// The token of each row, where a draft vocabulary orders them.
@@ -194,14 +195,15 @@ impl<B: Gpu> DraftHead<B> {
             arena,
             ty: output.ty(),
             range: WeightRange::of(output.ty(), output.bytes()),
+            factor: output.factor(),
             rows: view.rows,
             tokens,
         })
     }
 
-    /// Where the head's rows are.
-    pub(crate) fn ptr(&self) -> DevicePtr {
-        self.arena.ptr(0)
+    /// The head's rows as a product takes them.
+    pub(crate) fn weights(&self) -> WeightPtr {
+        WeightPtr { at: self.arena.ptr(0), factor: self.factor }
     }
 
     /// The token of each column of the drafter's logits; null where column `i` is token `i`.

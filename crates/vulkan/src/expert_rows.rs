@@ -35,7 +35,7 @@ use crate::error::{Error, Result};
 use crate::experts::ExpertShape;
 use crate::instance::Physical;
 use crate::kernels::{Kernels, grid_1d};
-use crate::memory::DevicePtr;
+use crate::memory::{DevicePtr, ExpertTable};
 use crate::module::{Args, Function, Lazy, Module};
 use crate::prefill::{GENERIC, Prefill, PrefillKernels, PrefillPath};
 use crate::stream::Stream;
@@ -548,13 +548,14 @@ impl ExpertRowKernels {
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: impl Into<ExpertTable>,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
     ) -> Result<()> {
+        let addresses = addresses.into();
         let pairs = Self::check_call(shape, n_rows, tile)?;
-        check_alignment("expert addresses", addresses, 8)?;
+        check_alignment("expert addresses", addresses.at, 8)?;
         check_alignment("plan", plan, 16)?;
         check_alignment("activations", act, 16)?;
         check_alignment("hidden values", hidden, 16)?;
@@ -562,7 +563,7 @@ impl ExpertRowKernels {
         let up_offset =
             u32::try_from(shape.up_offset().ok_or_else(geometry)?).map_err(|_| geometry())?;
         let args = Args::new()
-            .ptr(addresses)
+            .ptr(addresses.at)
             .ptr(plan)
             .ptr(act)
             .ptr(act.offset(shape.rows_activation_scales_offset(n_rows)))
@@ -574,7 +575,8 @@ impl ExpertRowKernels {
             .u32(shape.n_ff)
             .u32(shape.n_experts)
             .u32(pairs)
-            .u32(tile);
+            .u32(tile)
+            .ptr(addresses.factors);
         let items = RowsPlanLayout::new(shape.n_experts, pairs, tile).max_items();
         let kernel = Self::sized(&self.typed(shape.gate_ty)?.gate_up, tile)?;
         // SAFETY: the argument list matches expert_rows_head.glsl; the ranges are the caller's
@@ -606,14 +608,15 @@ impl ExpertRowKernels {
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: impl Into<ExpertTable>,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
         sum: DevicePtr,
     ) -> Result<()> {
+        let addresses = addresses.into();
         let pairs = Self::check_call(shape, n_rows, tile)?;
-        check_alignment("expert addresses", addresses, 8)?;
+        check_alignment("expert addresses", addresses.at, 8)?;
         check_alignment("plan", plan, 16)?;
         check_alignment("hidden values", hidden, 16)?;
         check_alignment("activations", act, 16)?;
@@ -622,7 +625,7 @@ impl ExpertRowKernels {
         let down_offset =
             u32::try_from(shape.down_offset().ok_or_else(geometry)?).map_err(|_| geometry())?;
         let args = Args::new()
-            .ptr(addresses)
+            .ptr(addresses.at)
             .ptr(plan)
             .ptr(hidden)
             .ptr(hidden.offset(shape.rows_exponents_offset(n_rows)))
@@ -634,7 +637,8 @@ impl ExpertRowKernels {
             .u32(shape.n_embd)
             .u32(shape.n_experts)
             .u32(pairs)
-            .u32(tile);
+            .u32(tile)
+            .ptr(addresses.factors);
         let items = RowsPlanLayout::new(shape.n_experts, pairs, tile).max_items();
         let kernel = Self::sized(&self.typed(shape.down_ty)?.down, tile)?;
         // SAFETY: as above.
@@ -653,12 +657,13 @@ impl ExpertRowKernels {
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: impl Into<ExpertTable>,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
         sum: DevicePtr,
     ) -> Result<()> {
+        let addresses = addresses.into();
         // SAFETY: the caller's guarantees are those of the functions called.
         unsafe {
             self.rows_gate_up(stream, shape, n_rows, tile, addresses, plan, act, hidden)?;

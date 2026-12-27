@@ -33,7 +33,7 @@ use ares_model::architectures::ARCHITECTURES;
 use ares_model::dense::reference::Trace;
 use ares_model::dense::{Dense, Harness, Layouts, Options, Rows, Scoring, Session, Spread, Wanted};
 use ares_model::pipeline::{MixerTensors, Shape};
-use ares_model::synthetic::{Case, made_up};
+use ares_model::synthetic::{Case, PICKS_WITHIN, made_up};
 use ares_runtime::{GpuConfig, Runtime, RuntimeConfig};
 use common::gpu::{TestDevice, enabled, gpu, vulkan, vulkan_enabled};
 use common::helpers::{Rng, argmax, behind_the_best, rel_l2};
@@ -533,7 +533,9 @@ fn placements_match<D: TestDevice>(model: &Model, prompt: usize, written: usize)
                 picks.len(),
                 digest(picks.iter().copied())
             );
-            assert!(worst < 0.13, "{what}: a pick is {worst:.3} of the RMS behind the best");
+            let grouped = placed.group != 0;
+            let within = if grouped { model.case.grouped_picks_within } else { PICKS_WITHIN };
+            assert!(worst < within, "{what}: a pick is {worst:.3} of the RMS behind the best");
         }
     }
 }

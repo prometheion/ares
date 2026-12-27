@@ -66,6 +66,7 @@ fn the_ngram_shapes_of_both_backends_agree() {
             heads: 16,
             row_dim: 128,
             ty,
+            factor: 1.0,
             conv_kernel: 4,
             dilation: 3,
         };
@@ -75,6 +76,7 @@ fn the_ngram_shapes_of_both_backends_agree() {
             heads: 16,
             row_dim: 128,
             ty,
+            factor: 1.0,
             conv_kernel: 4,
             dilation: 3,
         };

@@ -29,6 +29,7 @@ layout(push_constant, std430) uniform Push {
     uint n_batch;
 #ifdef MMVF_ROW_BYTES
     uint64_t tables;
+    float factor;  // of the matrix, for a type whose matrices have one
 #endif
 } pc;
 
@@ -106,7 +107,10 @@ void main() {
             if (SPEC_BATCH == 0 && b >= pc.n_batch) {
                 break;
             }
-            const float total = subgroupClusteredAdd(acc[r][b], 32);
+            float total = subgroupClusteredAdd(acc[r][b], 32);
+#ifdef MMVF_FACTOR
+            total *= MMVF_FACTOR;
+#endif
             if (lane == 0 && row0 + r < pc.n_out) {
                 FloatRef(pc.y + 4 * (uint64_t(b) * pc.n_out + row0 + r)).v[0] = total;
             }

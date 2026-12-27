@@ -42,6 +42,7 @@ layout(push_constant, std430) uniform Push {
     uint n_out;
     uint n_rows;
     uint group;
+    float factor;  // of the matrix, for a type whose matrices have one (fp4_scales.glsl)
 } pc;
 
 const uint MT = 64;  // weight rows per workgroup

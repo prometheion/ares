@@ -54,7 +54,8 @@ pub struct Shape {
     /// names (`t0`, `t1`, ...) and there is no template.
     pub byte_vocab: bool,
     /// How the matrices are stored: `F32` or a type `ares_quant::quantize`
-    /// encodes (`Q8_0` is what the tests use). Vectors and norms stay `F32`.
+    /// encodes (`Q8_0` is what the tests use), or NVFP4, whose matrices have factors as a converted
+    /// file's do. Vectors and norms stay `F32`.
     pub matrix_type: GgmlType,
     /// Biases the output head so that served byte-level models emit printable
     /// ASCII text rather than arbitrary bytes and control tokens: every token's
@@ -186,12 +187,16 @@ pub struct Tensor {
     pub ty: GgmlType,
     /// The tensor as the file stores it, when `ty` is not `F32`.
     pub bytes: Vec<u8>,
+    /// What the decoded `bytes` are multiplied by to give `values`: not 1 for a matrix of NVFP4,
+    /// and then a tensor of the file beside it (`<matrix>.scale`).
+    pub factor: f32,
 }
 
 impl Tensor {
     /// A tensor of `ty` that holds `values` as the type stores them.
     pub fn new(name: String, dims: Vec<u64>, ty: GgmlType, values: Vec<f32>) -> Self {
-        let mut tensor = Tensor { name, dims, values: Vec::new(), ty, bytes: Vec::new() };
+        let mut tensor =
+            Tensor { name, dims, values: Vec::new(), ty, bytes: Vec::new(), factor: 1.0 };
         tensor.set_values(values);
         tensor
     }
@@ -205,11 +210,27 @@ impl Tensor {
             return;
         }
         let mut bytes = vec![0u8; self.ty.bytes_for(values.len() as u64).unwrap() as usize];
-        ares_quant::quantize(self.ty, &values, &mut bytes).unwrap();
-        let mut decoded = vec![0.0f32; values.len()];
-        ares_quant::dequantize(self.ty, &bytes, &mut decoded).unwrap();
-        self.values = decoded;
+        if self.ty == GgmlType::NVFP4 {
+            // The embedding's rows are read, not multiplied: no factor applies to them.
+            if self.name != "token_embd.weight" {
+                let largest = values.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                self.factor = largest / (6.0 * 448.0);
+            }
+            bytes = crate::blocks::nvfp4_blocks(&values, self.factor);
+        } else {
+            ares_quant::quantize(self.ty, &values, &mut bytes).unwrap();
+        }
         self.bytes = bytes;
+        self.values = self.decoded();
+    }
+
+    /// What the stored bytes and the factor make.
+    fn decoded(&self) -> Vec<f32> {
+        let n: u64 = self.dims.iter().product();
+        let mut decoded = vec![0.0f32; n as usize];
+        ares_quant::dequantize(self.ty, &self.bytes, &mut decoded).unwrap();
+        decoded.iter_mut().for_each(|v| *v *= self.factor);
+        decoded
     }
 
     /// Adds the tensor to a file. A test that wrote `values` or `ty` directly
@@ -220,15 +241,16 @@ impl Tensor {
             return b.tensor_f32(&self.name, &self.dims, &self.values);
         }
         debug_assert!(
-            {
-                let mut decoded = vec![0.0f32; self.values.len()];
-                ares_quant::dequantize(self.ty, &self.bytes, &mut decoded).is_ok()
-                    && decoded == self.values
-            },
+            self.decoded() == self.values,
             "tensor {}: `values` changed without `set_values`",
             self.name
         );
-        b.tensor(&self.name, &self.dims, self.ty, self.bytes.clone())
+        let b = b.tensor(&self.name, &self.dims, self.ty, self.bytes.clone());
+        if self.factor == 1.0 {
+            return b;
+        }
+        let scale = self.name.replace(".weight", ".scale");
+        b.tensor_f32(&scale, &[1], &[self.factor])
     }
 }
 

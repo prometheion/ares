@@ -112,8 +112,6 @@ MODELS = [
         ),
         "family": ["output_norm.weight", "blk.0.attn_norm.weight", "blk.0.ffn_norm.weight"],
         "family_quant": "UD-Q4_K_XL",
-        # Unsloth's NVFP4 file carries separate scale tensors that Ares does not load.
-        "skip_quants": ["NVFP4"],
     },
 ]
 
@@ -305,7 +303,7 @@ def model(entry, keep, written):
     for path in sorted(listed):
         base = os.path.basename(path)
         match = re.fullmatch(re.escape(entry["prefix"]) + r"(.+?)(-\d{5}-of-\d{5})?\.gguf", base)
-        if match and not path.startswith("MTP/") and match.group(1) not in entry.get("skip_quants", []):
+        if match and not path.startswith("MTP/"):
             quants.setdefault(match.group(1), []).append(path)
     order = sorted(quants, key=lambda q: sum(listed[p][0] for p in quants[q]))
 
@@ -335,6 +333,9 @@ def model(entry, keep, written):
             found = header(url(path), path, keep)
             parts_of[quant].append((path, found))
             for name, dims, kind, _ in found["tensors"]:
+                # What an NVFP4 file holds beside its matrices: a few bytes no plan counts.
+                if name.endswith((".scale", ".input_scale")):
+                    continue
                 if trimmed(dims_of.get(name)) != trimmed(dims):
                     raise SystemExit(f"{path}: {name} is {dims}, not {dims_of.get(name)}")
                 kinds[name] = kind
