@@ -90,8 +90,17 @@ const SHAPES: [(&str, u32, bool, u32); 14] = [
 /// The families of shaders that are built a second time in narrow warps (`shaders/warp.glsl`,
 /// `-DARES_NARROW=1`) as `<name>_narrow`: for devices whose lanes have too few registers in
 /// subgroups of 32 (Intel's). `module::warped` picks.
-const NARROW: [&str; 6] =
-    ["mmvq_", "mmvf_", "mmvx_", "expert_gate_up_", "expert_down_", "attn_item_"];
+const NARROW: [&str; 9] = [
+    "mmvq_",
+    "mmvf_",
+    "mmvx_",
+    "expert_gate_up_",
+    "expert_down_",
+    "attn_item_",
+    "layer_head_norm",
+    "layer_attn_prep",
+    "layer_conv_window",
+];
 
 /// Output rows a narrow warp of a weight kernel computes.
 const NARROW_ROWS: u32 = 4;
@@ -260,6 +269,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GLSLC");
     println!("cargo:rerun-if-env-changed=ARES_SWEEP");
     println!("cargo:rerun-if-env-changed=ARES_NARROW_ROWS");
+    println!("cargo:rerun-if-env-changed=ARES_NARROW_BY_ROW");
     println!("cargo:rerun-if-env-changed=ARES_LT_STREAM");
     println!("cargo:rerun-if-env-changed=ARES_LT_KS");
     println!("cargo:rerun-if-env-changed=ARES_LT_DEPTH");
@@ -595,6 +605,9 @@ fn main() {
                     }
                     if job.narrow {
                         cmd.arg("-DARES_NARROW=1");
+                        if let Ok(by_row) = env::var("ARES_NARROW_BY_ROW") {
+                            cmd.arg(format!("-DARES_NARROW_BY_ROW={by_row}"));
+                        }
                     }
                     cmd.arg("-o").arg(&job.target).arg(&job.source);
                     let output = cmd

@@ -41,6 +41,10 @@
 
 #include "warp.glsl"
 
+#ifndef ARES_NARROW_BY_ROW
+#define ARES_NARROW_BY_ROW 1
+#endif
+
 layout(local_size_x = ARES_MMVQ_WARPS * 32) in;
 
 layout(push_constant, std430) uniform Push {
@@ -107,7 +111,7 @@ void main() {
     for (uint piece = lane; piece < pieces; piece += WARP) {
         const uint kb = piece / LANES;
         const uint slot = piece % LANES;
-        if (SPEC_BATCH <= ROWS) {
+        if (ARES_NARROW_BY_ROW != 0 && SPEC_BATCH <= ROWS) {
             // The activations of the few rows stay, the weights go row by row.
             A a[NB];
             [[unroll]] for (uint b = 0; b < NB; b++) {

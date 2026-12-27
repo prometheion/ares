@@ -32,7 +32,33 @@ uint warp_index() { return gl_SubgroupID; }
 float warp_add(float v) { return subgroupAdd(v); }
 float warp_max(float v) { return subgroupMax(v); }
 
+#ifdef ARES_ADD_32
+// The sum of a value of 32 consecutive invocations of the workgroup, of ARES_ADD_32 in all, whose
+// warps give their parts to each other through shared memory. All invocations of the workgroup call
+// it together, since they wait for each other; `turn` is odd and even in turns where they call it
+// again and again, so that a part is not written while the ones of the call before are read.
+shared float warp_parts[2 * ARES_ADD_32 / 8];
+float add_32(float v, uint turn) {
+    const uint warps = 32u / WARP;
+    const uint base = (turn & 1u) * (ARES_ADD_32 / 8);
+    const float mine = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) {
+        warp_parts[base + gl_SubgroupID] = mine;
+    }
+    barrier();
+    const uint first = base + (gl_SubgroupID & ~(warps - 1u));
+    // Two warps of 16, or four of 8.
+    float sum = warp_parts[first] + warp_parts[first + 1u];
+    if (warps == 4u) {
+        sum += warp_parts[first + 2u] + warp_parts[first + 3u];
+    }
+    return sum;
+}
+#endif
+
 #else
+
+#define add_32(v, turn) subgroupClusteredAdd(v, 32)
 
 // Macros, so that the SPIR-V of the wide form is what it is with their text in the kernel.
 #define WARP 32u

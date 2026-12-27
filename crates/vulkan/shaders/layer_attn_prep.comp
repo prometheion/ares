@@ -1,5 +1,7 @@
 #version 450
 #include "layer_common.glsl"
+#define ARES_ADD_32 256
+#include "warp.glsl"
 
 // Preparation of the attention input of a step, one cluster of 32 invocations per
 // (row, head), q heads first and then k heads:
@@ -59,7 +61,7 @@ void main() {
         value[j] = (live && i < hd) ? ldf(src + 4 * uint64_t(i)) : 0.0;
         ssq += value[j] * value[j];
     }
-    ssq = subgroupClusteredAdd(ssq, 32);
+    ssq = add_32(ssq, 0u);
     const float scale = inversesqrt(ssq / float(hd) + pc.eps);
     // Normalised values go to the stage so that the rotation reads normalised pairs.
     [[unroll]] for (uint j = 0; j < 8; j++) {

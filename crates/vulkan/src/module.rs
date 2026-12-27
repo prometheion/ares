@@ -714,6 +714,17 @@ impl Lazy {
         made
     }
 
+    /// A kernel in the form that suits the device ([`warped`]), whose launches are the same in both.
+    pub(crate) fn new_warped(device: &Device, forms: Forms) -> std::sync::Arc<Self> {
+        Self::with(device, forms, Lanes::Device)
+    }
+
+    /// A kernel whose clusters are of at most 8 invocations, numbered by the workgroup's: the same
+    /// SPIR-V runs in subgroups of 32, 16 and 8, and takes the widest without spills ([`warped`]).
+    pub(crate) fn new_clusters(device: &Device, image: &'static [u8]) -> std::sync::Arc<Self> {
+        Self::with(device, Forms { wide: image, narrow: Some(image) }, Lanes::Device)
+    }
+
     /// A kernel written for subgroups of exactly 32 ([`Module::load_32`]).
     pub(crate) fn new_32(device: &Device, image: &'static [u8]) -> std::sync::Arc<Self> {
         Self::with(device, Forms { wide: image, narrow: None }, Lanes::Exactly32)

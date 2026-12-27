@@ -70,7 +70,7 @@ use crate::kernels::{Kernels, grid_1d, parallel_map};
 use crate::memory::DevicePtr;
 use crate::module::{Args, Function, Lazy};
 use crate::stream::Stream;
-use crate::weights::image;
+use crate::weights::{forms, image};
 
 const SEG_BYTES: usize = 32;
 const HEADER_BYTES: usize = 32;
@@ -738,6 +738,11 @@ impl LayerKernels {
             });
         }
         let lazy = |name: &str| -> Result<Arc<Lazy>> { Ok(Lazy::new(device, image(name)?)) };
+        let clusters =
+            |name: &str| -> Result<Arc<Lazy>> { Ok(Lazy::new_clusters(device, image(name)?)) };
+        let narrow = |name: &str| -> Result<Arc<Lazy>> {
+            Ok(Lazy::new_warped(device, forms(name)?.next().expect("a shader has a variant")))
+        };
         let delta = DELTA_VARIANTS
             .iter()
             .map(|&(name, suffix, rows_per_group)| {
@@ -745,10 +750,10 @@ impl LayerKernels {
                     name,
                     DeltaKernels {
                         rows_per_group,
-                        window_f32: lazy(&format!("layer_delta_window_f32{suffix}"))?,
-                        window_f16: lazy(&format!("layer_delta_window_f16{suffix}"))?,
-                        commit_f32: lazy(&format!("layer_delta_commit_f32{suffix}"))?,
-                        commit_f16: lazy(&format!("layer_delta_commit_f16{suffix}"))?,
+                        window_f32: clusters(&format!("layer_delta_window_f32{suffix}"))?,
+                        window_f16: clusters(&format!("layer_delta_window_f16{suffix}"))?,
+                        commit_f32: clusters(&format!("layer_delta_commit_f32{suffix}"))?,
+                        commit_f16: clusters(&format!("layer_delta_commit_f16{suffix}"))?,
                     },
                 ))
             })
@@ -757,10 +762,10 @@ impl LayerKernels {
             device: device.clone(),
             kernels: kernels.clone(),
             embed_gather: lazy("layer_embed_gather")?,
-            head_norm: lazy("layer_head_norm")?,
+            head_norm: narrow("layer_head_norm")?,
             gather_rows: lazy("layer_gather_rows")?,
             rope_table: lazy("layer_rope_table")?,
-            attn_prep: lazy("layer_attn_prep")?,
+            attn_prep: narrow("layer_attn_prep")?,
             gated_norm_quant: lazy("layer_gated_norm_quant")?,
             swiglu_quant: lazy("layer_swiglu_quant")?,
             gated_norm_f16: lazy("layer_gated_norm_f16")?,
@@ -768,12 +773,12 @@ impl LayerKernels {
             place_rows: lazy("layer_place_rows")?,
             partial_to_wire: lazy("layer_partial_to_wire")?,
             merge_wire: lazy("layer_merge_wire")?,
-            conv_window: lazy("layer_conv_window")?,
+            conv_window: narrow("layer_conv_window")?,
             conv_commit: lazy("layer_conv_commit")?,
             delta,
             delta_selected: 0,
-            delta_tree_f32: lazy("layer_delta_tree_f32")?,
-            delta_tree_f16: lazy("layer_delta_tree_f16")?,
+            delta_tree_f32: clusters("layer_delta_tree_f32")?,
+            delta_tree_f16: clusters("layer_delta_tree_f16")?,
         })
     }
 
