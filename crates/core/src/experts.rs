@@ -154,6 +154,23 @@ impl Activation {
         }
     }
 
+    /// The reference: the hidden values of the products of a pair of matrices, in f64. Gate and up
+    /// give one value a row; the halves of an up without a gate (`a` the first) two, those of
+    /// the second half behind those of the first.
+    pub fn hidden(&self, a: &[f64], b: &[f64]) -> Vec<f64> {
+        match *self {
+            Self::SwiGlu { clamp } => {
+                let c = f64::from(clamp.unwrap_or(f32::INFINITY));
+                let silu = |x: f64| x / (1.0 + (-x).exp());
+                a.iter().zip(b).map(|(g, u)| silu(g.min(c)) * u.max(-c).min(c)).collect()
+            }
+            Self::SquaredRelu { bound } => {
+                let c = f64::from(bound);
+                a.iter().chain(b).map(|u| (c * (u / c).tanh()).max(0.0).powi(2)).collect()
+            }
+        }
+    }
+
     /// The hidden value of a row of gate and the row of up beside it.
     pub fn of_pair(gate: f32, up: f32, clamp: f32) -> f32 {
         // Comparisons that a value that is no number passes as it is, unlike `min` and `max`.
@@ -245,6 +262,24 @@ mod tests {
         assert!((half - (16.0 * 0.5f32.tanh()).powi(2)).abs() < 1e-4 && half < 64.0);
         assert!(Activation::squared_relu(1e9, 16.0) <= 256.0);
         assert!(Activation::squared_relu(f32::NAN, 16.0).is_nan());
+    }
+
+    #[test]
+    fn the_reference_of_the_hidden_values_agrees_with_the_kernels_functions() {
+        let (a, b) = ([-3.0f64, 0.7, 12.0, 30.0], [2.0f64, -14.0, 0.3, 11.0]);
+        for activation in [Activation::PLAIN, Activation::SwiGlu { clamp: Some(10.0) }] {
+            let clamp = activation.code().1;
+            for ((h, g), u) in activation.hidden(&a, &b).iter().zip(a).zip(b) {
+                let got = f64::from(Activation::of_pair(g as f32, u as f32, clamp));
+                assert!((got - h).abs() <= 1e-5 * h.abs(), "{activation:?}: {got} against {h}");
+            }
+        }
+        let h = Activation::SquaredRelu { bound: 16.0 }.hidden(&a, &b);
+        assert_eq!(h.len(), 8);
+        for (h, u) in h.iter().zip(a.iter().chain(&b)) {
+            let got = f64::from(Activation::squared_relu(*u as f32, 16.0));
+            assert!((got - h).abs() <= 1e-5 * h.abs(), "{got} against {h}");
+        }
     }
 
     #[test]

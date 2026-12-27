@@ -30,10 +30,10 @@ use std::collections::BTreeMap;
 
 use ares_core::GgmlType;
 use ares_cuda::{
-    BiasOn, Device, DeviceBuffer, DevicePtr, Event, ExpertChoice, ExpertForm, ExpertKernels,
-    ExpertSample, ExpertShape, FarExpert, HostShare, Kernels, NearEntry, PinnedBuffer,
-    PredictedList, PrefillPath, Prune, PruneLayer, PruneRule, PruneWeights, RouteRecord,
-    RouterForm, Score, Stream, Vendor, hidden_position,
+    Activation, BiasOn, Device, DeviceBuffer, DevicePtr, Event, ExpertChoice, ExpertForm,
+    ExpertKernels, ExpertSample, ExpertShape, FarExpert, HostShare, Kernels, NearEntry,
+    PinnedBuffer, PredictedList, PrefillPath, Prune, PruneLayer, PruneRule, PruneWeights,
+    RouteRecord, RouterForm, Score, Stream, Vendor, hidden_position,
 };
 use ares_quant::act;
 use common::blocks::{blocks_of, random_blocks_of_one_size, real_blocks};
@@ -60,6 +60,16 @@ fn synthetic_layer(gate_ty: GgmlType, seed: u64) -> Layer<'static> {
 /// A layer with gate and up of `gate_ty` and down of `down_ty`: rows of 512 values for
 /// gate and up, and for down of 128 or of the type's block if that is larger.
 fn synthetic_layer_of(gate_ty: GgmlType, down_ty: GgmlType, seed: u64) -> Layer<'static> {
+    synthetic_layer_in(gate_ty, down_ty, Activation::PLAIN, seed)
+}
+
+/// [`synthetic_layer_of`] with experts of `activation`: of two matrices for one without a gate.
+fn synthetic_layer_in(
+    gate_ty: GgmlType,
+    down_ty: GgmlType,
+    activation: Activation,
+    seed: u64,
+) -> Layer<'static> {
     let shape = ExpertShape {
         n_embd: 512,
         n_ff: down_ty.block_values().max(128),
@@ -67,10 +77,10 @@ fn synthetic_layer_of(gate_ty: GgmlType, down_ty: GgmlType, seed: u64) -> Layer<
         top_k: 4,
         gate_ty,
         down_ty,
-        form: ExpertForm::PLAIN,
+        form: ExpertForm { activation, ..ExpertForm::PLAIN },
     };
     layer_of(
-        format!("synthetic {gate_ty} and {down_ty}"),
+        format!("synthetic {gate_ty} and {down_ty}, {activation:?}"),
         shape,
         seed,
         &mut random_blocks_of_one_size,
@@ -88,7 +98,7 @@ fn layer_of(
     let (gate_ty, down_ty) = (shape.gate_ty, shape.down_ty);
     let mut rng = Rng(seed);
     let router = (0..shape.n_experts * shape.router_width()).map(|_| rng.unit() * 0.1).collect();
-    let gate_blocks = (shape.n_ff * shape.n_embd / gate_ty.block_values()) as usize;
+    let gate_blocks = (shape.pair_rows() * shape.n_embd / gate_ty.block_values()) as usize;
     let down_blocks = (shape.n_embd * shape.n_ff / down_ty.block_values()) as usize;
     let experts: Vec<[Vec<u8>; 3]> = (0..shape.n_experts)
         .map(|_| {
@@ -157,8 +167,15 @@ fn with_router(mut layer: Layer<'static>, form: RouterForm) -> Layer<'static> {
     layer
 }
 
-fn silu(x: f64) -> f64 {
-    x / (1.0 + (-x).exp())
+/// The activations beside SwiGLU: its clamps and the squared ReLU of experts without a gate,
+/// with the bounds of the models that have them and with bounds that nearly every value meets.
+fn activations_of_models() -> [Activation; 4] {
+    [
+        Activation::SwiGlu { clamp: Some(10.0) },
+        Activation::SwiGlu { clamp: Some(0.5) },
+        Activation::SquaredRelu { bound: 16.0 },
+        Activation::SquaredRelu { bound: 1.0 },
+    ]
 }
 
 /// `w` (rows of `n_in` values of `ty`) times `x`, exactly.
@@ -509,7 +526,8 @@ fn check_run(layer: &Layer<'_>, x: &[f32], n_rows: u32, run: &Run) -> Deviation 
             // Exact: unquantized activations, unquantized hidden values.
             let g = product(shape.gate_ty, &gate, n, xr);
             let u = product(shape.gate_ty, &up, n, xr);
-            let h: Vec<f32> = g.iter().zip(&u).map(|(g, u)| (silu(*g) * u) as f32).collect();
+            let h = shape.form.activation.hidden(&g, &u);
+            let h: Vec<f32> = h.iter().map(|h| *h as f32).collect();
             for (o, d) in
                 exact[row * n..(row + 1) * n].iter_mut().zip(product(shape.down_ty, &down, ff, &h))
             {
@@ -521,6 +539,7 @@ fn check_run(layer: &Layer<'_>, x: &[f32], n_rows: u32, run: &Run) -> Deviation 
             let xq = act::dequantized(xr);
             let g = product(shape.gate_ty, &gate, n, &xq);
             let u = product(shape.gate_ty, &up, n, &xq);
+            let wanted = shape.form.activation.hidden(&g, &u);
             let q = &run.hidden[pair * ff..(pair + 1) * ff];
             let scales =
                 bytes_f32(&run.hidden[scales_at + pair * (ff / 32) * 8..][..(ff / 32) * 8]);
@@ -528,7 +547,7 @@ fn check_run(layer: &Layer<'_>, x: &[f32], n_rows: u32, run: &Run) -> Deviation 
             for (j, h) in device_h.iter_mut().enumerate() {
                 let d = scales[2 * (j / 32)];
                 *h = d * f32::from(q[j] as i8);
-                let want = silu(g[j]) * u[j];
+                let want = wanted[j];
                 // The value was rounded to a multiple of d: half a step, and
                 // the f32 rounding of the sums on top.
                 let step = f64::from(d).max(1e-12);
@@ -579,7 +598,10 @@ fn assert_close(layer: &Layer<'_>, device: &Device, n_rows: u32, dev: &Deviation
     );
     assert!(dev.hidden_steps <= 0.51, "hidden values off by {} steps", dev.hidden_steps);
     assert!(dev.tight <= 2e-5, "down product off by {}", dev.tight);
-    assert!(dev.loose <= 0.05, "layer off by {} from the exact arithmetic", dev.loose);
+    // What int8 activations cost, and not a mistake: more where a tight clamp leaves little of
+    // the values, or the hidden values are squares.
+    let bound = if layer.shape.form.activation == Activation::PLAIN { 0.05 } else { 0.25 };
+    assert!(dev.loose <= bound, "layer off by {} from the exact arithmetic", dev.loose);
 }
 
 #[test]
@@ -1397,6 +1419,25 @@ fn experts_of_every_weight_type_match_the_reference() {
     }
 }
 
+/// Every activation with every weight type, as the pair and as down: the same checks as for
+/// SwiGLU. An expert without a gate is two halves of its up matrix, which differ, so hidden
+/// values in the place of the other half's show at once.
+#[test]
+fn experts_of_every_activation_match_the_reference() {
+    let Some(gpus) = gpus() else { return };
+    let mut pairs: Vec<(GgmlType, GgmlType)> = Vec::new();
+    for ty in ExpertShape::types() {
+        pairs.push((ty, GgmlType::Q8_0));
+        pairs.push((GgmlType::Q4_0, ty));
+    }
+    for activation in activations_of_models() {
+        for (i, (pair_ty, down_ty)) in pairs.iter().enumerate() {
+            let layer = synthetic_layer_in(*pair_ty, *down_ty, activation, 700 + i as u64);
+            check_layer_of_types(gpus, &layer, 0x2545f4914f6cdd1d + i as u64, &[1, 2, 4, 8]);
+        }
+    }
+}
+
 /// Runs `layer` with steps of `rows` rows on every device and holds the result to the
 /// bounds of the types the kernels were written for.
 fn check_layer_of_types(gpus: &[Device], layer: &Layer<'_>, seed: u64, rows: &[u32]) {
@@ -1705,8 +1746,11 @@ fn still_busy(stream: &Stream) -> bool {
 
 /// Steps of 2 rows on a small layer, and of 4 and 8 rows at the widths of the model: the
 /// kernels for up to 2, 4 and 8 rows, the last with 3 rows a lane in the down kernel of Q2_0.
-fn waiting_layers(gate_ty: GgmlType, seed: u64) -> [(Layer<'static>, u32); 3] {
+fn waiting_layers(gate_ty: GgmlType, seed: u64) -> [(Layer<'static>, u32); 5] {
+    let of = |activation| synthetic_layer_in(gate_ty, GgmlType::Q8_0, activation, seed + 3);
     [
+        (of(Activation::SquaredRelu { bound: 16.0 }), 3),
+        (of(Activation::SwiGlu { clamp: Some(1.0) }), 1),
         (synthetic_layer(gate_ty, seed), 2),
         (wide_layer(gate_ty, seed + 1), 4),
         (wide_layer(gate_ty, seed + 2), 8),

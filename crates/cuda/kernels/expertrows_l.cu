@@ -5,6 +5,12 @@
 #include "common.cuh"
 #include "expertrows_mm.cuh"
 
+// The blocks a multiprocessor held before the activation was an argument.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmQ40>, 2, 5)
+ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmQ41>, 2, 5)
+#endif
+
 ARES_ER_MM_TYPE(q4_0, EngMmQ40)
 ARES_ER_MM_TYPE(q4_1, EngMmQ41)
 ARES_ER_MM_TYPE(q5_0, EngMmQ50)

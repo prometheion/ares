@@ -1,6 +1,7 @@
 // Gate and up of the items of a plan on the tensor cores:
 //
-//   hidden[pair] = silu(gate_e x) * (up_e x)     for the pairs of every item
+//   hidden[pair] = silu(gate_e x) * (up_e x)     for the pairs of every item, or
+//   hidden[pair] = squared_relu(up_e x)          of experts without a gate (expert_act.cuh)
 //
 // A thread block takes one item (an expert and up to 8 NB of its pairs) and 64 of the
 // expert's hidden values, a warp 16 of them: 16 rows of the gate matrix and the same 16
@@ -16,8 +17,10 @@
 //   into shared memory, a chunk of 128 values per stage, STAGES stages. The 16-byte
 //   pieces are placed so that the 8 lanes of a quarter warp that read at the same
 //   time (two rows, four threads) fall into different banks.
-// - Epilogue: the accumulators times the activations' row scales, silu and the
-//   product in f32, and the hidden values stored as f16. They are divided by a power
+//   An expert without a gate has the two halves of up's rows in the places of gate and up
+//   (ExpertShape::pair_rows): the same loop, and an epilogue that stores 64 values of each half.
+// - Epilogue: the accumulators times the activations' row scales, the activation in
+//   f32, and the hidden values stored as f16. They are divided by a power
 //   of two chosen per pair and per 64 hidden values (the largest of the block), which
 //   goes to `hscale`: nothing can overflow an f16 and the down kernel multiplies it
 //   back. The hidden values of a thread's rows g and g + 8 are stored side by side,
@@ -55,6 +58,7 @@
 
 #include "expertrows_layout.cuh"
 #include "expertrows_types.cuh"
+#include "expert_act.cuh"
 #include "layer_math.cuh"
 
 // The physical position, in a row of 16 pieces of 16 bytes, of the piece 4 t + l that
@@ -69,12 +73,26 @@ static __device__ __forceinline__ uint32_t ares_er_phys_of(uint32_t q, uint32_t 
     return ares_er_phys(q >> 2, q & 3u, par);
 }
 
+// The fewest blocks a multiprocessor is to hold of the gate and up kernel of T for items of 8 NB
+// pairs, a bound on its registers; 0 leaves it to the compiler. As AresGateUpBlocks of the decode
+// kernels (expert_ffn.cuh): for those that took more registers with the activation as an argument.
+template <class T, int NB>
+struct AresErGateUpBlocks {
+    static constexpr int value = 0;
+};
+#define ARES_ER_GATE_UP_BLOCKS(T, NB, BLOCKS) \
+    template <>                               \
+    struct AresErGateUpBlocks<T, NB> {        \
+        static constexpr int value = BLOCKS;  \
+    };
+
 #if !ARES_HIP  // AMD's: hip/expert_rows.cuh, included by expertrows_down.cuh
 template <class T, int NB, int STAGES>
 static __device__ __forceinline__ void ares_er_gate_up(
     const uint64_t* __restrict__ expert_addr, uint32_t up_offset, uint8_t* plan_bytes, const __half* __restrict__ xh,
     const float* __restrict__ xscale, __half* __restrict__ hidden, float* __restrict__ hscale, uint32_t n_embd, uint32_t n_ff,
-    uint32_t n_experts, uint32_t n_pairs) {
+    uint32_t n_experts, uint32_t n_pairs, uint32_t act, float clamp) {
+    const bool gated = act == ARES_ACT_SWIGLU;
     constexpr uint32_t NMAX = 8 * NB;
     constexpr uint32_t STAGE_BYTES = NMAX * 256;
     extern __shared__ __align__(16) uint8_t smem[];
@@ -209,8 +227,8 @@ static __device__ __forceinline__ void ares_er_gate_up(
     }
     ares_er_cp_wait<0>();
 
-    // The hidden values: silu(gate) * up of the rows g and g + 8, for the columns
-    // 2 t and 2 t + 1 of each block of 8.
+    // The hidden values of the rows g and g + 8, for the columns 2 t and 2 t + 1 of each block
+    // of 8.
 #pragma unroll
     for (int nb = 0; nb < NB; nb++) {
         if (nb < nb_act) {
@@ -218,40 +236,63 @@ static __device__ __forceinline__ void ares_er_gate_up(
             for (int e = 0; e < 2; e++) {
                 const uint32_t col = nb * 8 + 2 * t + e;
                 const float s = col < count ? xscale[rows_sm[col]] : 0.0f;
-                const float h0 = ares_silu(acc_g[nb][e] * s) * (acc_u[nb][e] * s);
-                const float h1 = ares_silu(acc_g[nb][2 + e] * s) * (acc_u[nb][2 + e] * s);
-                acc_g[nb][e] = h0;
-                acc_g[nb][2 + e] = h1;
-                float m = fmaxf(fabsf(h0), fabsf(h1));
-                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
-                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 8));
-                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 16));
-                if (g == 0) {
-                    redmax[warp * NMAX + col] = m;
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    const float a = acc_g[nb][2 * h + e] * s, b = acc_u[nb][2 * h + e] * s;
+                    acc_g[nb][2 * h + e] = gated ? ares_act_swiglu(a, b, clamp) : ares_act_squared_relu(a, clamp);
+                    acc_u[nb][2 * h + e] = gated ? 0.0f : ares_act_squared_relu(b, clamp);
                 }
             }
         }
     }
-    __syncthreads();
+    for (uint32_t half = 0; half < (gated ? 1u : 2u); half++) {
+        if (half != 0) {
+            __syncthreads();
 #pragma unroll
-    for (int nb = 0; nb < NB; nb++) {
-        if (nb < nb_act) {
+            for (int nb = 0; nb < NB; nb++) {
 #pragma unroll
-            for (int e = 0; e < 2; e++) {
-                const uint32_t col = nb * 8 + 2 * t + e;
-                if (col < count) {
-                    float m = fmaxf(fmaxf(redmax[col], redmax[NMAX + col]), fmaxf(redmax[2 * NMAX + col], redmax[3 * NMAX + col]));
-                    int ex = 0;
-                    if (m > 0.0f && isfinite(m)) {
-                        frexpf(m, &ex);
-                        ex = max(-100, min(100, ex));
+                for (int i = 0; i < 4; i++) {
+                    acc_g[nb][i] = acc_u[nb][i];
+                }
+            }
+        }
+#pragma unroll
+        for (int nb = 0; nb < NB; nb++) {
+            if (nb < nb_act) {
+#pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    const uint32_t col = nb * 8 + 2 * t + e;
+                    float m = fmaxf(fabsf(acc_g[nb][e]), fabsf(acc_g[nb][2 + e]));
+                    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+                    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 8));
+                    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 16));
+                    if (g == 0) {
+                        redmax[warp * NMAX + col] = m;
                     }
-                    const float inv = ldexpf(1.0f, -ex);
-                    const uint32_t pos = item.first + col;
-                    const __half2 pair = __floats2half2_rn(acc_g[nb][e] * inv, acc_g[nb][2 + e] * inv);
-                    *reinterpret_cast<__half2*>(hidden + static_cast<size_t>(pos) * n_ff + row0 + 2 * g) = pair;
-                    if (warp == 0 && g == 0) {
-                        hscale[static_cast<size_t>(tile) * n_pairs + pos] = ldexpf(1.0f, ex);
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int nb = 0; nb < NB; nb++) {
+            if (nb < nb_act) {
+#pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    const uint32_t col = nb * 8 + 2 * t + e;
+                    if (col < count) {
+                        float m = fmaxf(fmaxf(redmax[col], redmax[NMAX + col]), fmaxf(redmax[2 * NMAX + col], redmax[3 * NMAX + col]));
+                        int ex = 0;
+                        if (m > 0.0f && isfinite(m)) {
+                            frexpf(m, &ex);
+                            ex = max(-100, min(100, ex));
+                        }
+                        const float inv = ldexpf(1.0f, -ex);
+                        const uint32_t pos = item.first + col;
+                        const __half2 pair = __floats2half2_rn(acc_g[nb][e] * inv, acc_g[nb][2 + e] * inv);
+                        *reinterpret_cast<__half2*>(hidden + static_cast<size_t>(pos) * n_ff + row0 + half * (n_ff >> 1) + 2 * g) = pair;
+                        if (warp == 0 && g == 0) {
+                            hscale[static_cast<size_t>(tile + half * (n_ff >> 7)) * n_pairs + pos] = ldexpf(1.0f, ex);
+                        }
                     }
                 }
             }
@@ -262,14 +303,12 @@ static __device__ __forceinline__ void ares_er_gate_up(
 // Defines the gate and up kernel `NAME` for the type `T`, `NB` blocks of 8 pairs and
 // `STAGES` stages of activations.
 //
-// Grid: (items of the plan or more, n_ff / 64); block: ARES_ER_THREADS; dynamic shared
+// Grid: (items of the plan or more, rows of the pair / 64); block: ARES_ER_THREADS; dynamic shared
 // memory: ares_er_gate_up_shared<T, NB, STAGES>().
-#define ARES_ER_GATE_UP_KERNEL(NAME, T, NB, STAGES)                                                        \
-    extern "C" __global__ void __launch_bounds__(ARES_ER_THREADS) NAME(                                   \
-        const uint64_t* expert_addr, uint32_t up_offset, uint8_t* plan, const __half* xh, const float* xscale, \
-        __half* hidden, float* hscale, uint32_t n_embd, uint32_t n_ff, uint32_t n_experts, uint32_t n_pairs) { \
-        ares_er_gate_up<T, NB, STAGES>(expert_addr, up_offset, plan, xh, xscale, hidden, hscale, n_embd, n_ff, \
-                                       n_experts, n_pairs);                                                \
+#define ARES_ER_GATE_UP_KERNEL(NAME, T, NB, STAGES)                                              \
+    extern "C" __global__ void __launch_bounds__(ARES_ER_THREADS, AresErGateUpBlocks<T, NB>::value) \
+        NAME(ARES_ER_GATE_UP_PARAMS) {                                                           \
+        ares_er_gate_up<T, NB, STAGES>(ARES_ER_GATE_UP_ARGS);                                    \
     }
 #endif  // !ARES_HIP
 

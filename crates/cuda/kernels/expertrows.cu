@@ -15,6 +15,10 @@
 // of Q2_0: the types of the model the kernels were made for. Every other type, and these in
 // the other role, come through the decoders of the dense tile kernels
 // (expertrows_k.cu, expertrows_i.cu, expertrows_l.cu, expertrows_f.cu).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+// The blocks a multiprocessor held before the activation was an argument.
+ARES_ER_GATE_UP_BLOCKS(ErIQ2XXS, 8, 3)
+#endif
 ARES_ER_GATE_UP_SIZES(ares_er_gate_up_iq2_s, ErIQ2S)
 ARES_ER_GATE_UP_SIZES(ares_er_gate_up_iq2_xxs, ErIQ2XXS)
 ARES_ER_GATE_UP_SIZES(ares_er_gate_up_iq1_m, ErIQ1M)

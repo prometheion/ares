@@ -269,3 +269,14 @@ static __device__ __forceinline__ uint32_t ares_er_block_rank(uint32_t e, uint32
     __syncthreads();
     return rank;
 }
+
+// The arguments of a gate and up kernel, for NVIDIA's (expertrows_gate_up.cuh) and AMD's
+// (hip/expert_rows.cuh): a launch passes them by place, so a kernel with a list of its own would
+// drop a new one without a word.
+#define ARES_ER_GATE_UP_PARAMS                                                                      \
+    const uint64_t *expert_addr, uint32_t up_offset, uint8_t *plan, const __half *xh,               \
+        const float *xscale, __half *hidden, float *hscale, uint32_t n_embd, uint32_t n_ff,         \
+        uint32_t n_experts, uint32_t n_pairs, uint32_t act, float clamp
+#define ARES_ER_GATE_UP_ARGS                                                                        \
+    expert_addr, up_offset, plan, xh, xscale, hidden, hscale, n_embd, n_ff, n_experts, n_pairs, act, \
+        clamp

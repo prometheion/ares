@@ -46,7 +46,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use ares_core::{Activation, ExpertForm, GgmlType};
+use ares_core::{ExpertForm, GgmlType};
 
 use crate::device::Device;
 use crate::error::{Result, check_align, invalid};
@@ -426,10 +426,6 @@ impl ExpertShape {
                 what,
                 format!("a router's width of {} is not groups of {ACT_GROUP}", self.router_width()),
             ));
-        }
-        // The kernels take one activation so far.
-        if self.form.activation != Activation::PLAIN {
-            return Err(invalid(what, format!("no kernel computes {:?}", self.form.activation)));
         }
         Ok(())
     }
@@ -1463,6 +1459,7 @@ impl ExpertKernels {
         }
         let hidden_scales = hidden.offset(shape.hidden_scales_offset(n_rows));
         let order = self.hidden_order(shape);
+        let (act_form, clamp) = shape.form.activation.code();
 
         let args = Args::new()
             .ptr(pool)
@@ -1479,8 +1476,10 @@ impl ExpertKernels {
             .u32(shape.n_ff)
             .u32(n_rows)
             .u32(shape.top_k)
-            .u32(order);
-        let tiles = shape.n_ff / GATE_UP_VALUES;
+            .u32(order)
+            .u32(act_form)
+            .f32(clamp);
+        let tiles = shape.pair_rows() / GATE_UP_VALUES;
         let (gate_up, threads) = match gate_up_w4 {
             Some(w4) => (w4, GATE_UP_W4_THREADS),
             None => (gate_up, GATE_UP_THREADS),
@@ -2063,8 +2062,9 @@ impl ExpertRowKernels {
         unsafe { self.plan_scatter.launch(stream, [blocks, 1, 1], block, 0, args) }
     }
 
-    /// Computes the hidden values `silu(gate x) * (up x)` of every pair of the plan
-    /// whose expert has an address, for the activations `act` of `n_rows` rows.
+    /// Computes the hidden values (`silu(gate x) * (up x)`, or what the shape's activation makes)
+    /// of every pair of the plan whose expert has an address, for the activations `act` of
+    /// `n_rows` rows.
     ///
     /// `act` is the f16 form of [`Kernels::prepare_prefill_activations`](
     /// crate::Kernels::prepare_prefill_activations) for `n_embd` values per row
@@ -2107,6 +2107,7 @@ impl ExpertRowKernels {
         let up_offset =
             u32::try_from(shape.up_offset().ok_or_else(geometry)?).map_err(|_| geometry())?;
         let layout = RowsPlanLayout::new(shape.n_experts, pairs, tile);
+        let (act_form, clamp) = shape.form.activation.code();
         let args = Args::new()
             .ptr(addresses)
             .u32(up_offset)
@@ -2118,8 +2119,10 @@ impl ExpertRowKernels {
             .u32(shape.n_embd)
             .u32(shape.n_ff)
             .u32(shape.n_experts)
-            .u32(pairs);
-        let grid = [layout.max_items(), shape.n_ff / ROWS_WEIGHT_ROWS, 1];
+            .u32(pairs)
+            .u32(act_form)
+            .f32(clamp);
+        let grid = [layout.max_items(), shape.pair_rows() / ROWS_WEIGHT_ROWS, 1];
         let shared = rows_gate_up_shared(*table, tile, self.amd) as u32;
         // SAFETY: the argument list matches the ares_er_gate_up_* kernels; the ranges
         // are the caller's guarantee.
