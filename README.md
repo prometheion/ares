@@ -57,6 +57,17 @@ same day. With a smaller quant that fits, Strata is ahead of Ares.
 [Results](docs/user/results.md#what-the-numbers-rest-on) has those numbers, the settings of each engine and
 more setups.
 
+How much RAM that takes, on one RTX 5060 Ti 16 GB: the turns a minute of the same four agents, and in brackets
+the RAM the engine holds for them. For the 20 GiB budgets the machine had 24 GiB of RAM free.
+
+| | Ares, 20 GiB budget | Strata, 20 GiB budget | Strata, its own choice |
+| --- | ---: | ---: | ---: |
+| Qwen4-35B-A3B Q8 | **12.5** (20 GiB) | 2.0 (22 GiB) | 11.3 (44 GiB) |
+| Qwen3.8-Flash-Next IQ2_XS | 8.8 (20 GiB) | 1.0 (20 GiB) | **11.8** (42 GiB) |
+
+With that much RAM Strata also decodes one request faster. Ares has no kernels made for the RTX 50 yet.
+[The budgets between](docs/user/results.md#one-rtx-5060-ti-against-the-ram) and the settings are in the results.
+
 vLLM and SGLang are a different kind of engine: they are built for GPU servers and hold the model
 in VRAM by default, with offload to RAM as an option and no SSD tier for experts.
 

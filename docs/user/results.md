@@ -1,7 +1,8 @@
 # Results
 
 Ares beside the other engines on the same machine, with the same model and context, and for the
-mixtures about the same RAM. The tables are filled for the first release. Older measurements, of
+mixtures about the same RAM. The tables are filled for the first release: two cards of 12 GB in a PC
+with 32 GB, then [one card of 16 GB with little RAM and with much](#one-rtx-5060-ti-against-the-ram). Older measurements, of
 builds since changed, are in [results-2026-11.md](../dev/experiments/results-2026-11.md) and the
 other files of [`../dev/experiments/`](../dev/experiments/).
 
@@ -20,6 +21,7 @@ other files of [`../dev/experiments/`](../dev/experiments/).
 | --- | --- | --- |
 | A | RTX 4080 16 GB (PCIe 4.0 x16) | 64 GB, about 40 GB for the engine |
 | C | RTX 4070 12 GB + RTX 3060 12 GB (the 3060 on PCIe 3.0 x4) | 32 GB, about 22 GB for the engine |
+| E | RTX 5060 Ti 16 GB (PCIe 4.0 x4) | 64 GB, of which each row says how much the engine may use |
 
 ## The first release
 
@@ -95,3 +97,100 @@ models in one server had 256K of context and two slots each, the eight agents 51
   on Flash-Next and for the two models in one server. Both engines of a setup had the same turns. The longest
   agent prompt was 29K tokens on the 27B, 13K on the 35B (14K with eight agents) and 10K on Flash-Next: the context
   was set to 512K, but not filled.
+
+## One RTX 5060 Ti against the RAM
+
+Four agents on one card of 16 GB (machine E), and how much RAM each engine needs for them. Measured on
+27 December 2026 between 15:01 and 18:29, with no builds and no other GPU work beside the runs. Ares is the
+commit e5c733a5, Strata 0.2.44 and llama.cpp b13712. **Ares has no kernels made for the RTX 50 yet**: it runs
+the same ones as on older cards.
+
+Every number is the mean of two runs in servers started afresh, in the order Ares, Strata, and later Strata,
+Ares. The higher run of turns a minute is up to 6 % above the lower one for Ares and up to 12 % for Strata; for
+prompt and decode of one request it is up to 22 % for Ares and up to 36 % for Strata.
+
+| Model, 512K context | RAM budget | Engine | 4 agents, turns a minute | RAM held, GiB | 4 agents, tokens a second | Prompt, 1 | Decode, 1 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B Q8 | 20 GiB | Ares | **12.46** | 20.4 | 26.0 | 1619 | 47.2 |
+| | | Strata | 2.03 | 21.8 | 4.2 | 484 | 10.9 |
+| | 28 GiB | Ares | **13.12** | 28.2 | 27.4 | 1673 | 59.9 |
+| | | Strata | 8.53 | 29.2 | 17.8 | 1103 | 43.6 |
+| | 40 GiB | Ares | **13.41** | 28.2 | 28.0 | 1681 | 59.7 |
+| | | Strata | 10.51 | 33.2 | 22.0 | 1257 | 55.6 |
+| | its own choice | Ares | **13.51** | 28.1 | 28.2 | 1696 | 61.2 |
+| | | Strata | 11.25 | 43.9 | 23.5 | 1233 | 75.7 |
+| Qwen3.8-Flash-Next IQ2_XS | 20 GiB | Ares | **8.81** | 20.3 | 18.8 | 1043 | 37.8 |
+| | | Strata | 0.99 | 20.3 | 2.1 | 179 | 22.2 |
+| | 28 GiB | Ares | **10.04** | 28.3 | 21.4 | 1014 | 46.6 |
+| | | Strata | 4.16 | 28.5 | 8.9 | 577 | 34.6 |
+| | 40 GiB | Ares | 9.21 | 34.3 | 19.7 | 1029 | 47.9 |
+| | | Strata | **10.82** | 36.3 | 23.1 | 1379 | 60.5 |
+| | its own choice | Ares | 9.15 | 32.0 | 19.5 | 1040 | 40.5 |
+| | | Strata | **11.79** | 41.5 | 25.2 | 1353 | 75.3 |
+
+- **On the 35B** Ares finishes more turns with 20 GiB of RAM than Strata with the 44 GiB it takes by its own rule.
+  At 20 GiB for both it is six times as many.
+- **On Flash-Next** Ares finishes nine times as many turns at 20 GiB and 2.4 times as many at 28 GiB. With
+  36 GiB and more Strata is ahead: by 17 % at 40 GiB and by 29 % where each takes what it wants.
+- **One request alone** decodes faster on Strata where each takes what it wants: by 24 % on the 35B and by 86 % on
+  Flash-Next, whose prompt Strata also reads 30 % faster. On the 35B Ares reads the prompt faster at every budget.
+- **More RAM than 28 GiB** gives Ares next to nothing on the 35B, whose experts all have a place by then, and costs
+  it 8 to 9 % of the turns on Flash-Next. It then gives more of the VRAM to K and V and less to the experts, which
+  is the likely reason; we have not tested it.
+
+**Two and eight agents** on the 35B with 28 GiB:
+
+| Agents | Ares, turns a minute | Strata, turns a minute | Ares, RAM held, GiB | Strata, RAM held, GiB |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | **10.96** | 8.34 | 26.2 | 28.5 |
+| 4 | **13.12** | 8.53 | 28.2 | 29.2 |
+| 8 | **11.96** | 7.94 | 28.2 | 29.2 |
+
+**A dense model that fits the card**, the Qwen3.8-27B IQ3_XXS with 72K of context against llama.cpp:
+
+| Engine | 4 agents, turns a minute | RAM held, GiB | 4 agents, tokens a second | Prompt, 1 | Decode, 1 | VRAM, GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ares, DFlash2 | **14.18** | 8.4 | 30.3 | 837 | **50.5** | 14.5 |
+| llama.cpp, DFlash2 | 12.22 | 13.6 | 26.1 | 949 | 41.0 | 15.0 |
+| llama.cpp, no drafter | 13.30 | 13.1 | 28.4 | **965** | 27.1 | 13.3 |
+
+llama.cpp is faster with four agents without a drafter and with one request with it, so both are here. It reads
+prompts 13 to 15 % faster than Ares, and without a drafter its agents wait 3.7 s for a first token (the median)
+against 6.0 s on Ares.
+
+### What these numbers rest on
+
+The files, the work and the way the RAM is counted are those of
+[the first tables](#what-the-numbers-rest-on). What differs:
+
+- **The RAM budget.** Ares had it as `--ram`. Strata had 14, 21 and 33 GiB of it for experts
+  (`--resident-budget-gib`), which leaves room for what else it holds. "Its own choice" is Ares without `--ram`,
+  and Strata as its setup configures it for this machine: every expert in RAM, and the K and V of the whole context
+  pinned at the start (5.2 GiB on the 35B). With a shorter context it would hold less.
+- **A machine with less RAM.** In the rows with a budget a small program had locked 35, 26 or 14 GiB of the RAM, so that
+  24, 34 or 46 GiB were available, as on a smaller PC. Strata reads the experts its budget leaves out through the
+  file cache. With all of the machine's RAM free, a budget of 20 GiB gave it 6 turns a minute on the 35B in one trial,
+  and its memory with the cached files came to 61.5 GiB. Ares reads the drive directly and gains nothing there.
+- **RAM with the pages of mapped files.** Strata reached 26 GiB in the rows of 20 GiB, 35 at 28 GiB, 43 (the 35B) and 36
+  at 40 GiB, 47 and 42 by its own choice; Ares at most 24, 28, 36 and 34. On the 27B Ares reached 19.5 GiB with
+  them, llama.cpp 14.5.
+- **The drive** is one Samsung 990. At the start of the runs at 20 GiB about 6 % of the 35B's experts and 16 % of
+  Flash-Next's were on it only with Ares, 27 % and 32 % with Strata. At 28 GiB every expert had a place in VRAM or
+  RAM with Ares, all but 5 % and 10 % with Strata, and above that with both.
+- **VRAM.** Ares held 15.2 to 15.3 GiB on the mixtures, Strata 14.8 to 15.0.
+- **Ares's drafters** were its own choice at the first load: none for the 35B at 20 GiB, MTP above; MTP for
+  Flash-Next at 28 GiB, none without `--ram`. Two were named by us. On Flash-Next at 20 GiB a fault
+  ([#570](https://github.com/prometheion/ares/issues/570)) ends that measurement, so it ran with `--drafters none`
+  (in one trial each 9.14 turns, 8.49 with MTP). At 40 GiB it chose MTP but would have measured again at every start,
+  so it ran with `--drafters mtp`.
+- **Strata's settings.** MTP and one slot everywhere, as its documents say for a card of 16 GB. We tried four slots at
+  every budget: slower at 28 GiB and above (7.30, 7.91 and 7.14 turns on the 35B, 2.75, 7.73 and 8.01 on
+  Flash-Next), level at 20 GiB (2.12 and 1.03). `--prefill auto` on the 35B at 20 GiB, as on machine C; its own
+  rule's 4096 above. Flash-Next had the file of experts that its setup writes for a PC with little RAM, but for the
+  last rows.
+- **The context of the 27B** is what Ares's DFlash2 drafter leaves room for on this card; llama.cpp had the same. Both had
+  8 GiB as their limit (`--ram 8G`, `--cache-ram`).
+- **The work.** Two agents had four turns each, four and eight agents three, on Flash-Next two, on the 27B five. The
+  longest agent prompt was 15K tokens on the 35B, 10K on Flash-Next and 18K on the 27B.
+
+Each run by itself is in [release-0-1-0.md](../dev/experiments/release-0-1-0.md#the-rtx-5060-ti-27-december).
