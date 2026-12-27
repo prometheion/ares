@@ -1057,6 +1057,8 @@ for a replay.
   keys once a row, and the scores were the largest kernel of a 16k prompt. A decode step keeps the
   kernel of one row, so a row's scores do not depend on the rows beside it. Shapes of more than 4
   heads or 128 values a key keep it too.
+- Rows with a weight for each head take the same two shaders with a specialization constant set, and
+  read the weights from the buffer ([indexer.md](indexer.md#scores)).
 - Any width a configuration gives, as on CUDA (#254: keys up to 256 values, up to 8192 query
   values a row): the scores stage a row's queries in shared memory up to 4 heads of 128 and read
   wider ones from the buffer, same values, same order.
@@ -1069,6 +1071,8 @@ and the cut of each list into the pieces the attention plan reserved.
 
 - Histograms with shared-memory atomics, prefix sums as trees, no subgroup operation; the picks
   are a list of block numbers in shared memory, so nothing grows with the row.
+- A row past 32 768 blocks is picked in chunks of 8192 first and in rounds among their candidates,
+  as on CUDA ([indexer.md](indexer.md#selection)): one workgroup reads its scores nine times.
 - Needs about 18 KiB of shared memory (above Vulkan's minimum of 16; refused by name below).
 - Tests: rows up to 1 048 576 cells (#236), runs of tied scores, both rules, tables of one and
   mixed kinds; cells equal to CUDA's reference selection. The plain data are twins of

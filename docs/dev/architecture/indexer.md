@@ -124,10 +124,8 @@ them, so the picks are those of one kernel. A chunk holds at least 6553 scores, 
 2048 numbers fit over its start. Qwen4 takes 513 blocks and stays at two launches up to 2 million
 cells.
 
-**Many rows at once** (a prompt) take one block of 256 threads a row today, which reads long scores
-again on every pass. The chunks halve that time for Qwen4 as well (the probe), so they become the
-way of every long row, not only of a few. That changes Qwen4's launches, not its picks, so it is a
-commit of its own with its own A B A B.
+**Many rows at once** (a prompt's) go through the chunks as well. Until 2026-12-27 each took one block
+of 256 threads, which read long scores again on every pass.
 
 ### Scores
 
@@ -202,9 +200,9 @@ Two limits shape the Vulkan twins:
   beside 4096 multiply-adds. Both score shaders get the weights as a specialization constant
   decides, so Qwen4's pipelines stay as they are.
 
-Vulkan reads long scores again on each of nine passes, for Qwen4 too. A row of 131 072 single cells
-costs it what a Qwen4 row of 524 288 cells costs. The chunks in rounds are a commit of their own
-there, at the end, if a measurement says they pay. No shader here depends on the subgroup's width.
+Vulkan holds no scores in registers: a workgroup reads those of its row on each of nine passes. So
+rows past 32 768 blocks are picked in chunks and rounds there too (modes 2 and 3 of
+`q4_select.comp`). No shader here depends on the subgroup's width.
 
 ## The pipeline around it
 
@@ -221,7 +219,7 @@ for 512 rows. Until 2026-12-27 they were sent as zeros, in every round of decode
 [the TensorRT study](../studies/tensorrt-llm.md#1-the-inbox)). Now:
 
 - a listed plan puts its ranges last and says how many bytes the host writes (`Plan::written`);
-- the hand-overs lie in front of the plan;
+- the hand-overs lie in front of it (the mixture's in front of the record, against its start);
 - the copy ends where the host's bytes end.
 
 Both pipelines and both backends share the code. Groups of rows of a step of the dense pipeline
@@ -258,40 +256,32 @@ of the indexer. A sequence may be cut at any cell, not only where a block ends.
 
 | Change | Bits | Plans | Speed, and how it is kept |
 | --- | --- | --- | --- |
-| The key of a score | same picks | none | within the noise of the probe |
+| The key of a score | same picks | none | none to see |
 | Weights | its kernels are not touched | none | a compiled form, since a plain argument cost up to 80 % |
-| Rounds | same launches: 513 picks need none | none | within the noise; the round is a kernel of its own |
-| The window's flag | same | none | one branch an item; to be measured |
+| Rounds | same launches: 513 picks need none | none | none to see; the round is a kernel of its own |
+| The window's flag | same | none | one branch an item, none to see |
 | Rows of scores | 256 as before | the golden plans hold it | none |
-| Chunks for many long rows | same picks | none | faster past 131 072 cells |
-| Ranges out of the copy | same | the inbox keeps its size on the device | faster |
+| Chunks for a prompt's long rows | same picks | none | their selection 1.5 to 2 times faster past 131 072 cells |
+| Chunks on Vulkan | same picks | none | the selection 3.4 times faster at 262 144 cells, 7 at a million |
+| Ranges out of the copy | same | the inbox keeps its size on the device | a decode step 3 to 6 % shorter where a part has room for 2048 rows |
 
 What holds it:
 
 - `tests/golden/mixture-plans.txt` and the pinned plans of the dense pipeline, unchanged;
 - the tests that hold the scores' bits to `kernel_score` and the picks to `select_cells`
   (`crates/cuda/tests/q4.rs`), unchanged;
-- `qsa_select_bench` old against new, and A B A B of the 35B under the exclusive lock: decode at
-  128K and 512K, and a cold prompt. A commit that loses more than the noise there gets a compiled
-  form before anything else is built on it.
+- the 35B (IQ3_XXS on two cards) at 6000 and 33 000 cells: 64 rows of logits and 32 greedy tokens
+  are those of `39ecbeae` bit for bit;
+- A B A B under the exclusive lock ([experiments/indexer-kinds.md](../experiments/indexer-kinds.md)):
+  the kernels of a few rows level, a decode step of the 35B 3 to 6 % shorter at 8000 and 140 000
+  cells, prompts level.
 
-## The probe
+## What single cells cost
 
-A prototype of the key, the rounds and the weights, timed with `qsa_select_bench` against the
-kernels of today (2026-12-26, one shared GPU job each, so a guide and not the A B A B;
-[experiments/indexer-kinds.md](../experiments/indexer-kinds.md)):
-
-- **Right.** Every pick was the sort's: 1 to 64 rows, 5000 to 1 000 000 single cells, 60 to 88 % of
-  the scores negative, and 32 heads with 512 picks.
-- **Free for Qwen4** as far as a shared job shows: scores and selections within 2 % from 131 072 to
-  524 288 cells, on both cards, and the runs of one build lie further apart than that.
-- **What single cells cost a decode row on 8 layers**, scores and selection: on the RTX 4070 1.0 ms
-  at 128K and 5.2 ms at a million, on the RTX 3060 1.7 and 9.0. The scores are nine tenths of it at
-  a million: they read every key, 256 bytes a cell.
-- **Chunks for 64 rows** take 145 us in place of 285 for Qwen4 at 524 288 cells on the RTX 4070, 304
-  in place of 637 on the RTX 3060.
-
-The prototype is a patch in the lane's notes and is not committed.
+Of a decode row of Mistral 5 Nano's 8 attention layers, scores and selection
+([experiments/indexer-kinds.md](../experiments/indexer-kinds.md)): on the RTX 4070 1.0 ms at 128K
+and 5.3 ms at a million, on the RTX 3060 1.7 and 9.4. The scores are nine tenths of it at a
+million: they read every key, 256 bytes a cell.
 
 ## Tests
 
@@ -307,8 +297,9 @@ The prototype is a patch in the lane's notes and is not committed.
 | Keys | Layer norm with a bias and an epsilon of its own; a constant key, which is its bias; blocks of one through windows, rejections, a replay and a tree's commit |
 | Backends | `q4_traits` runs the same step through both, `q4_twins` holds the shapes equal |
 
-Each of these mistakes must fail a test when it is made on purpose: weights ignored, the sign
-dropped, all negative scores alike, `-0.0` below `0.0`, the mean left in the key, the bias left out.
+Each of these mistakes was made on purpose and failed a test: weights ignored, the weights of other
+rows, the sign dropped, all negative scores alike, `-0.0` below `0.0`, a round that sees one chunk,
+the mean left in the key, the bias left out.
 
 **In the pipelines, on small made-up models:**
 
@@ -317,40 +308,20 @@ dropped, all negative scores alike, `-0.0` below `0.0`, the mean left in the key
   takes blocks of one through every suite there is: placements, K and V in RAM, the prompt cache,
   windows, graphs.
 - **The weighted kind through a changed description** (`HeldTo::Description`), on a model of one
-  residual stream, held to the reference that reads the description. That reference learns an
-  indexer: both scores, both norms, both places of the query's norm.
+  residual stream in the dense pipeline, held to the reference that reads the description, which
+  has an indexer with both scores, both norms and both places of the query's norm. Every layer is
+  compared past the dense limit as well.
 - **The made-up Mistral 5 Nano** runs when its other parts do. Its suite then covers this lane
-  without a line, with eight heads. The real file has four, so the case above has four.
+  without a line, with eight heads. The real file has four, so the case above has four. Until then
+  **no test runs the mixture's side of the weighted kind**: `index_input`, the weights' buffer and
+  the selection's argument in `mixture/part/halves.rs` are the dense side's twins and the halves
+  they are called from are shared, but no made-up mixture can have the kind.
 
-A pick may differ from the reference's only near the edge: within 0.02 of the scores' RMS from the
-K-th, as Qwen4's tests have it.
-
-## The commits
-
-Lines are estimates, code and tests apart. Each is measured or tested alone.
-
-| # | Commit | Code | Tests | State |
-| --- | --- | ---: | ---: | --- |
-| 1 | `ares-cuda, ares-vulkan`: the selection orders negative scores | 30 | 150 | done |
-| 2 | `ares-cuda`: 2048 picks from long rows in rounds of chunks | 120 | 120 | done |
-| 3 | `ares-cuda, ares-gpu, ares-vulkan`: a weight for each head in the block scores | 160 | 200 | done |
-| 4 | The same crates: keys with a layer norm, a window without queries, no carry for blocks of one | 100 | 160 | done |
-| 5 | The same crates: the layer norm of f32 rows belongs to the shared kernels | 90, moved | 40 | done |
-| 6 | `ares-model`: blocks of one cell, their rows of scores, a made-up file with them | 60 | 80 | done |
-| 7 | `ares-model`: the indexer's score and norms are kinds of the description | 260 | 220 | done |
-| 8 | `ares-gpu, ares-model`: a step does not send the ranges the device writes | 90 | 60 | done |
-| 9 | `ares-runtime, ares-server`: copies of far cells and picks have units of their own | 50 | 60 | done |
-| 10 | `ares-cuda`: the long rows of a prompt in chunks | 20 | 30 | |
-| 11 | `ares-vulkan`: long rows in chunks, if measured faster | 150 | 40 | |
-| 12 | This page, `kernels.md`, `vulkan.md`, `CHANGELOG.md`, with the commits they belong to | | | |
-
-After 1 to 4 comes the A B A B of the 35B. 8, 10 and 11 change what Qwen4 runs and have their own.
-8, 9 and 10 do not depend on the kinds. About 1100 lines of code, and as many of tests.
-
-**Beside the other lanes.** `experts/router-kinds` changes `mixture/part*` and `pipeline/shape.rs`
-for the experts and has a `Score` of its own for the router there: the two meet in the description,
-not in a kernel. `cuda/fused-kernels` adds to `crates/cuda/src/q4.rs` around the mixers and leaves
-the indexer's kernels alone.
+A step that crosses the dense limit reads device-made lists for all of its rows. A row within the
+limit then takes another attention kernel than it takes alone (with K and V quantized, the direct
+one in place of the tensor cores'), so its last bits depend on the window it is in. The made-up
+Qwen4 with single cells shows it as well: it comes from the lists and not from the kind, and once in
+a conversation. The windows of the bit test end at the limit.
 
 ## What is left to others
 
