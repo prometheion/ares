@@ -174,7 +174,8 @@ fn qwen35_cases() -> Vec<Case> {
     ]
 }
 
-/// The dense Qwen4 at sizes the kernels take, and the mixture with its n-gram layer.
+/// The dense Qwen4 at sizes the kernels take, and the mixture with its n-gram layer; each with
+/// the indexer's blocks of four cells and with blocks of one, which carry nothing.
 fn qwen4exp_cases() -> Vec<Case> {
     let case = |name, file, cells, logits_within| {
         let reference = |gguf: &Gguf, tokens: &[u32]| {
@@ -190,16 +191,27 @@ fn qwen4exp_cases() -> Vec<Case> {
         Case { name, file, cells, logits_within, held_to: HeldTo::Architecture(reference) }
     };
     let shape = qwen4::Shape::small_dense_kernels();
+    let single = qwen4::Shape { block: 1, ..shape.clone() };
+    let single = qwen4::Synthetic { shape: single, ..qwen4::Synthetic::small(8) };
     let dense = qwen4::Synthetic { shape, ..qwen4::Synthetic::small(7) };
     // Two devices that share the layers own half of each layer's experts: more than a step of eight
     // rows can pick, so that a tier smaller than that misses some.
     let mut mixture = qwen4::Synthetic::small_kernels(5);
     mixture.shape.n_expert = 96;
+    let mut single_mixture = mixture.clone();
+    single_mixture.shape.block = 1;
     vec![
         case("streams, a dense part and an indexer", dense.bytes(), 300, 5e-2),
+        case("streams, a dense part and an indexer of single cells", single.bytes(), 300, 5e-2),
         case(
             "streams, experts, an indexer and an n-gram layer",
             mixture.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0),
+            64,
+            0.2,
+        ),
+        case(
+            "streams, experts and an indexer of single cells",
+            single_mixture.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0),
             64,
             0.2,
         ),

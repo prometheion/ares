@@ -320,9 +320,9 @@ impl Config {
             ));
         }
         let top_k = keys.uint("attention.indexer.top_k")?;
-        if block == 1 || (block > 0 && !top_k.is_multiple_of(block)) {
+        if block > 0 && !top_k.is_multiple_of(block) {
             return inconsistent(format!(
-                "the compress ratio must be above 1 and divide attention.indexer.top_k, found \
+                "the compress ratio must divide attention.indexer.top_k, found \
                  {block} and {top_k}"
             ));
         }

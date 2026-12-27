@@ -28,7 +28,7 @@ use super::placement::{
 };
 use super::runtime::Spread;
 use crate::architectures::{self, Architecture, Error};
-use crate::blocks::indexer::SCORE_ROWS;
+use crate::blocks::indexer::score_rows;
 use crate::pipeline::{DraftBlock, Shape, Tensors};
 
 /// What the parts of a model take on one device, by estimate.
@@ -84,7 +84,7 @@ fn block_of(name: &str) -> Option<usize> {
 }
 
 /// The bytes of the indexer's scores a page of context adds on device `index` (Q7): a part
-/// whose attention has an indexer scores up to [`SCORE_ROWS`] rows at a time over every block
+/// whose attention has an indexer scores up to [`score_rows`] rows at a time over every block
 /// of the longest sequence, 4 bytes each, and a sequence may take every page.
 fn scores_per_page(c: &Shape, placement: &Placement, index: usize, options: &Options) -> u64 {
     let has_indexer = placement.devices[index].blocks.iter().enumerate().any(|(layer, slice)| {
@@ -92,7 +92,7 @@ fn scores_per_page(c: &Shape, placement: &Placement, index: usize, options: &Opt
     });
     match (has_indexer, c.attention_indexer()) {
         (true, Some(ix)) => {
-            let rows = u64::from(options.max_rows.min(SCORE_ROWS));
+            let rows = u64::from(options.max_rows.min(score_rows(ix.block as u32)));
             rows * (u64::from(ares_gpu::ENTRY_CELLS) / ix.block as u64) * 4
         }
         _ => 0,

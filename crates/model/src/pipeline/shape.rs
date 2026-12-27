@@ -118,8 +118,11 @@ impl Indexer {
 
     /// The bytes a sequence carries in its slot for one layer: the raw keys of the cells of
     /// its unfinished block (`block - 1` at most) and the rotation of the block's first cell
-    /// (`rope_dim` values), f32.
+    /// (`rope_dim` values), f32. Nothing with blocks of one cell, which are never unfinished.
     pub fn carry_bytes(&self, rope_dim: usize) -> u64 {
+        if self.block == 1 {
+            return 0;
+        }
         ((self.block as u64 - 1) * self.key_dim as u64 + rope_dim as u64) * 4
     }
 
