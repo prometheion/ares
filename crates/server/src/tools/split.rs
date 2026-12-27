@@ -595,24 +595,27 @@ impl CallSplitter {
     /// The tool of the request a call of `name` is for. Where no rule binds the reply a model may
     /// make a namespace up: Muse Glimmer, whose template shows it calls of
     /// `example_tool_name_1.example_function_name_1`, often writes `bash.bash` for `bash` at the
-    /// start of a conversation, and `functions.bash` or `bash.exec` now and then. So a name that
-    /// no tool has is the tool behind its last dot, or else the tool before its first dot, when
-    /// the request has none in a namespace of that name (vLLM's rule, `vllm/parser/muse.py`).
-    /// Any other name stays as it is, a tool's name with a dot in it first of all.
+    /// start of a conversation, and `bash.exec` or `functions.bash` now and then. So a name that
+    /// no tool has is the tool before its first dot, or else the tool behind its last dot. When
+    /// the request has tools in a namespace of the part before the first dot, only `NAME.NAME` is
+    /// resolved: anything else there may be a member the request does not have, and never another
+    /// tool. The part before the dot is vLLM's rule (`vllm/tool_parsers/muse_tool_parser.py`); the
+    /// part behind it is not. Any other name stays as it is, a tool's name with a dot first of all.
     fn offered<'a>(&self, name: &'a str) -> &'a str {
         let known = |name: &str| self.tools.contains_key(name);
         if known(name) {
             return name;
         }
-        let (Some((_, last)), Some((first, _))) = (name.rsplit_once('.'), name.split_once('.'))
+        let (Some((first, rest)), Some((_, last))) = (name.split_once('.'), name.rsplit_once('.'))
         else {
             return name;
         };
         let space = &name[..=first.len()];
-        if known(last) {
-            last
-        } else if known(first) && !self.tools.keys().any(|tool| tool.starts_with(space)) {
+        let has_members = self.tools.keys().any(|tool| tool.starts_with(space));
+        if known(first) && (rest == first || !has_members) {
             first
+        } else if known(last) && !has_members {
+            last
         } else {
             name
         }

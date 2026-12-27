@@ -878,8 +878,8 @@ fn called(name: &str, tools: &[&str]) -> (String, String, String) {
     calls(&whole).remove(0)
 }
 
-/// A namespace the model made up goes: the call is one of the tool behind the last dot, or else
-/// before the first one, with the arguments of its schema.
+/// A namespace the model made up goes: the call is one of the tool before the first dot, or else
+/// behind the last one, with the arguments of its schema.
 #[test]
 fn a_made_up_namespace_is_taken_off_the_name_of_a_tool() {
     let made_up =
@@ -906,4 +906,21 @@ fn a_namespace_the_client_offers_stays_and_so_does_an_unknown_name() {
     let offered = ["web", "web.search"];
     assert_eq!(called("web.fetch", &offered), call("web.fetch", "{\"text\":5}"));
     assert_eq!(called("web.web", &offered), call("web", "{\"text\":\"5\"}"));
+}
+
+/// The part behind the dot never takes a call from the tool before it, nor from a namespace the
+/// client offers, where the model may mean a member that is missing.
+#[test]
+fn a_call_does_not_go_to_another_tool_behind_the_dot() {
+    for (name, offered) in
+        [("bash.exec", &["bash", "exec"][..]), ("bash.ls", &["bash", "ls", "read"])]
+    {
+        assert_eq!(called(name, offered), call("bash", "{\"text\":\"5\"}"), "{name}");
+    }
+    for (name, offered) in [
+        ("github.delete", &["github.create_issue", "delete"][..]),
+        ("web.fetch", &["web", "web.search", "fetch"]),
+    ] {
+        assert_eq!(called(name, offered), call(name, "{\"text\":5}"), "{name}");
+    }
 }

@@ -703,8 +703,7 @@ async fn tool_count_and_total_schema_size_are_bounded() {
 /// Muse Glimmer's template shows the model calls with a namespace, and the model now and then
 /// makes one up (`get_weather.get_weather`): the call reaches the client under the tool's name
 /// with the arguments typed by its schema (a city of digits stays a string), on every API, whole
-/// and streamed. No rule binds such a
-/// reply, so the name is as the model wrote it.
+/// and streamed. No rule binds such a reply, so the name is as the model wrote it.
 #[tokio::test]
 async fn a_namespace_the_model_made_up_does_not_reach_the_client() {
     let said = " to=self<|message|>I look.<|eom|><|start|>assistant to=get_weather.get_weather\

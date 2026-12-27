@@ -563,13 +563,19 @@ and in most calls after a client has refused one and sent the name back in the h
 
 1. a name of a tool of the request stays, with or without a dot, also where the part behind its
    dot is another tool;
-2. else, when what stands behind the last dot is the name of a tool, the call is that tool's;
-3. else, when what stands before the first dot is the name of a tool, and no tool of the request is
-   in a namespace of that name, the call is that tool's (as in vLLM's `vllm/parser/muse.py`);
+2. else, when what stands before the first dot is the name of a tool, the call is that tool's, if
+   the name is `NAME.NAME` or no tool of the request begins with `NAME.` (as in vLLM's
+   `vllm/tool_parsers/muse_tool_parser.py`);
+3. else, when what stands behind the last dot is the name of a tool (`functions.bash`), the call is
+   that tool's, if no tool of the request begins with what stands before the first dot and the dot.
+   With `github.create_issue` and `delete`, `github.delete` is a missing member, not `delete`. This
+   step is Ares's own;
 4. any other name goes on as it is.
 
 The tool found gives the schema the arguments are typed by. The rule is no option and asks for no
-template: where the grammar binds the name, it is always a tool's.
+template: where the grammar binds the name, it is always a tool's. The next turn is rendered with
+the name found, so the prompt cache matches only up to the name the model wrote, and the rest of
+that call is read again, once.
 
 **A call that drifted from the format** (row T05 of the
 [feature checklist](../studies/feature-checklist.md); `tools/recover.rs`). Where no rule binds (with
