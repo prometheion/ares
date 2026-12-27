@@ -86,9 +86,10 @@ const FAR_SHRINK_WAIT: Duration = Duration::from_millis(200);
 const PLACES_WAIT: Duration = Duration::from_secs(10);
 
 /// Where the host's time of the steps went, in nanoseconds summed over the threads that
-/// drive them: enqueuing layers, the store's work, waiting for the device at the lead
-/// ([`LEAD_LAYERS`]) or at a layer the step is split at, and waiting for rows of the n-gram
-/// table. A thread that waits looks at the store again and again: a look that found something to
+/// drive them: enqueuing layers, the store's work, waiting at the lead ([`LEAD_LAYERS`]) or at a
+/// layer the step is split at, and waiting for rows of the n-gram table. The wait at a layer is for
+/// the device until its route record is here, and then for the experts it misses: for the CPU's
+/// jobs, uploads and reads of the drive. A thread that waits looks at the store again and again: a look that found something to
 /// do (a route record handed over, a read or a copy that had ended) is the store's work, one that
 /// found nothing is part of the wait. Counted as the store's, it would make a slow device look
 /// like a slow store (#514).
@@ -165,9 +166,9 @@ pub(super) fn profile_line(
         line.push_str(&format!("{recorded:.1} of {layers} layers a step as recorded graphs, "));
     }
     line.push_str(&format!(
-        "{launch:.2} ms a step launching, {lead:.2} ms waiting for the device, {store:.2} ms the \
-         expert store's work, {rows:.2} ms for rows of the n-gram table, {finish:.2} ms ending \
-         the step; {misses:.1} picks a step without a slot: {in_place:.1} read in RAM, {:.1} \
+        "{launch:.2} ms a step launching, {lead:.2} ms waiting for the device and for missing \
+         experts, {store:.2} ms the expert store's work, {rows:.2} ms for rows of the n-gram table, \
+         {finish:.2} ms ending the step; {misses:.1} picks a step without a slot: {in_place:.1} read in RAM, {:.1} \
          uploaded, {cpu:.1} computed by the CPU",
         (misses - in_place - cpu).max(0.0)
     ));
@@ -1630,9 +1631,9 @@ mod tests {
         assert_eq!(
             profile_line(4, 40, host, (2, ms(9)), then, now),
             "the mixture: 39.0 of 40 layers a step ahead of the host, 30.0 of 40 layers a step as \
-             recorded graphs, 2.00 ms a step launching, 10.00 ms waiting for the device, 1.00 ms \
-             the expert store's work, 1.50 ms for rows of the n-gram table, 0.50 ms ending the \
-             step; 40.0 picks a step without a slot: 30.0 read in RAM, 5.0 uploaded, 5.0 computed \
+             recorded graphs, 2.00 ms a step launching, 10.00 ms waiting for the device \
+             and for missing experts, 1.00 ms the expert store's work, 1.50 ms for rows of the \
+             n-gram table, 0.50 ms ending the step; 40.0 picks a step without a slot: 30.0 read in RAM, 5.0 uploaded, 5.0 computed \
              by the CPU; 2 of the steps only drafted, 4.50 ms each"
         );
         let quiet = profile_line(4, 40, host, (0, ms(0)), now, now);
