@@ -39,7 +39,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
 
 The first release is 0.1.0. Fixes for it land on `main` and come as 0.1.1, 0.1.2 and so on. All that follows here lands on `dev/0.2` and becomes 0.2.0 (`docs/dev/releases.md` on `main`). That branch is open already, so that work which does not hold up the release can begin.
 
-Four pieces, in this order. The profile decides what all speed work after it is about; bugs and features run beside them the whole time.
+Four pieces, in this order, with one exception: the kernels' part of the profile (#545) starts right after the first release, beside the new models, since most kernels do not depend on them and every new model gains from it. The rest of the profile decides what all other speed work is about; bugs and features run beside them the whole time.
 
 ### 1. The pipelines made general
 
@@ -53,21 +53,23 @@ Before the profile, so that it measures the code that stays. A new model becomes
 
 ### 2. New models
 
-#411 Mistral 5 Nano is the first model on the general mixture pipeline, and the one it is tested with. Its configuration, a CPU reference checked against llama.cpp and a tiny test model are on `dev/0.2` (#522). #320 DeepSeek-V4.1-Flash with its drafter DSpark follows on top of it: a contributor's implementation (#555) is the reference for it, and it goes into the general pipeline step by step. Expert pruning comes with it, since most of that model's experts lie on the drive: opt-in, because it changes the answers, and with its loss measured. The profile does not wait for it. #566 Hy4.1-flash can come after them: it shares nearly all of its parts with these two.
+#411 Mistral 5 Nano is the first model on the general mixture pipeline, and the one it is tested with. Its configuration, a CPU reference checked against llama.cpp and a tiny test model are on `dev/0.2` (#522). #320 DeepSeek-V4.1-Flash with its drafter DSpark follows on top of it: a contributor's implementation (#555) is the reference for it, and it goes into the general pipeline step by step. Expert pruning comes with it, since most of that model's experts lie on the drive: opt-in, because it changes the answers, and with its loss measured. #566 Hy4.1-flash can come after them: it shares nearly all of its parts with these two.
 
 ### 3. The profile (#451)
 
-One profile of the whole engine, dense models and mixtures, for three goals in this order: many requests at once, several models side by side over the unified expert cache, and little RAM through SSD streaming. It is measured on agent runs: decode at long context, the prompt cache, and the short new part of each turn, not long cold prompts.
+**Kernels first, beside the new models (#545).** Each kernel is set beside its card's peak and beside the engine that does the same work fastest, on RTX 30, 40 and 50 cards first; Turing and AMD through HIP follow with testers who have such cards. Where another engine is clearly faster and its licence allows it (Strata, Basalt, Radiance, Caldera), its kernel is taken over first and improved after. It stays if the results are right and a whole step gets faster. In this order: prompts of dense models, the stream mixers of prompts, the experts' rows, attention in long prompts, steps of several rows.
+
+**Then the whole engine, once the large new models run.** One profile of the whole engine, dense models and mixtures, for three goals in this order: many requests at once, several models side by side over the unified expert cache, and little RAM through SSD streaming. It is measured on agent runs: decode at long context, the prompt cache, and the short new part of each turn, not long cold prompts.
 
 **It compares with other engines.** Each stage is set beside Strata, or llama.cpp where it is the faster one (on AMD Radiance and Caldera; Basalt on RTX 50 cards alone, once Ares has kernels made for them), and beside what the card's peak allows, so that it shows where time is lost and not only where it goes. What decides is the throughput of 2, 4 and 8 agents at once, where Ares is to be clearly ahead, then the speed for the RAM held; the speed of one request alone comes third.
 
-**It goes through six parts, in this order.** Each gathers the levers known so far with what was measured, gives every one a number for a whole agent run, and adds what the profile finds. A lever is then built, joined with others into one design, or struck out because it is not worth it. None is built before that, apart from what the first release takes:
+**It goes through six parts, in this order.** Each gathers the levers known so far with what was measured, gives every one a number for a whole agent run, and adds what the profile finds. A lever is then built, joined with others into one design, or struck out because it is not worth it. None is built before that, apart from the kernels and what the first release takes:
 1. #540, **several requests at once**, steps and the host;
 2. #541, **prompts of mixtures**, the decode right after them, and K and V beyond VRAM;
 3. #542, **SSD streaming and little RAM**. Weighed first there: **#94, stand-in experts** (opt-in, as they change the output): a rare expert that only the drive holds is replaced by one in memory, on prompts and in replies;
 4. #543, **two and more cards**;
 5. #544, **drafting**;
-6. #545, **kernels, card classes and the CPU**.
+6. #545, **kernels, card classes and the CPU**: what the early round left, and the CPU's part.
 
 Beside them: #161 (a turn asked again resumes at its prompt's end), #342 (prompts near a million tokens), #367 (Vulkan's first start), and the experiments #43 and #445 where the profile speaks for them.
 
