@@ -60,6 +60,16 @@ pub fn take_hip_calls() -> Option<HipCalls> {
 }
 
 impl HipCalls {
+    /// The waits for another stream's event, whether it had happened or not.
+    pub fn waits(&self) -> u64 {
+        self.0[Call::WaitOpen as usize] + self.0[Call::WaitPast as usize]
+    }
+
+    /// The events recorded.
+    pub fn events(&self) -> u64 {
+        self.0[Call::Record as usize]
+    }
+
     /// The part of a line of the step profile over `steps` steps.
     pub fn line(&self, steps: u32) -> String {
         let per = |call: Call| self.0[call as usize] as f64 / f64::from(steps.max(1));
@@ -94,7 +104,9 @@ mod tests {
         for call in [Call::Record, Call::Record, Call::WaitOpen, Call::WaitPast, Call::EventQuery] {
             add(call);
         }
-        let line = take_hip_calls().unwrap().line(2);
+        let calls = take_hip_calls().unwrap();
+        assert_eq!((calls.waits(), calls.events()), (2, 2));
+        let line = calls.line(2);
         assert_eq!(
             line,
             "HIP was asked for 3.0 launches a step, 0.5 copies by a kernel and 0.5 by the copy \

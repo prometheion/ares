@@ -67,6 +67,7 @@ impl Gpu for Cuda {
 static HIP_GRAPHS: AtomicBool = AtomicBool::new(false);
 static SPLIT_AT_EXPERTS: AtomicBool = AtomicBool::new(false);
 static SPLIT_STEPS_AHEAD: AtomicBool = AtomicBool::new(false);
+static COPIES_BESIDE_SPLIT_STEPS: AtomicBool = AtomicBool::new(false);
 
 /// Has the steps on NVIDIA's cards split at the experts as those on AMD's are
 /// ([`crate::ExpertHandoff::Split`]), so that this path can be checked against the reference
@@ -85,6 +86,14 @@ pub fn run_split_steps_ahead() {
 /// Whether [`run_split_steps_ahead`] was called.
 pub fn split_steps_run_ahead() -> bool {
     SPLIT_STEPS_AHEAD.load(Ordering::Relaxed)
+}
+
+/// Has the decode steps that are split at the experts copy what the host reads behind each router,
+/// and predict the next layers' experts, on streams of their own beside the step's
+/// (`ARES_TEST_HIP_SIDE_STREAMS`), as CUDA's whole steps do: what a tester compares with
+/// [`crate::Device::splits_on_one_stream`].
+pub fn copy_beside_split_steps() {
+    COPIES_BESIDE_SPLIT_STEPS.store(true, Ordering::Relaxed);
 }
 
 /// Has the steps on AMD's cards recorded as HIP graphs where CUDA's are, so that a tester can
@@ -146,6 +155,15 @@ impl crate::Device<Cuda> for ares_cuda::Device {
         } else {
             crate::ExpertHandoff::Device
         }
+    }
+
+    /// The decode steps that are split here keep to one stream. Another stream that waits for the
+    /// router of a layer is a barrier in another hardware queue of an AMD card, and while one waits
+    /// in the queue that shares a pipe with the step's, every launch of the step costs some 18 us
+    /// more (#514, `docs/dev/architecture/hip.md`, "Two speeds of a step").
+    fn splits_on_one_stream(&self) -> bool {
+        crate::Device::expert_handoff(self) == crate::ExpertHandoff::Split
+            && !COPIES_BESIDE_SPLIT_STEPS.load(Ordering::Relaxed)
     }
 }
 

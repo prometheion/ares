@@ -3068,6 +3068,12 @@ impl<B: MixtureGpu> Part<B> {
         self.device.expert_handoff() != ares_gpu::ExpertHandoff::Device
     }
 
+    /// Whether the part's decode steps copy what the host reads behind their routers on their own
+    /// stream (`ares_gpu::Device::splits_on_one_stream`).
+    fn keeps_one_stream(&self) -> bool {
+        self.device.splits_on_one_stream() && self.role != Role::Worker
+    }
+
     /// Whether the running step is split at the experts of layer `i`: where the part splits its
     /// steps ([`Part::splits_steps`]) and the layer may need the host ([`Part::run_ahead`]).
     pub(super) fn splits_at_experts(&self, i: usize) -> bool {
@@ -3419,17 +3425,23 @@ impl<B: MixtureGpu> Part<B> {
             }
             if self.recording {
                 self.routed[i].record_in_graph(stream)?;
-            } else {
+            } else if !self.keeps_one_stream() {
                 self.routed[i].record(stream)?;
             }
-            self.after_router(graphs::Behind {
+            let behind = graphs::Behind {
                 layer: i,
                 record,
                 record_bytes: w.shape.record_bytes(rows) as usize,
                 rows_at: m,
                 rows,
                 token: env.token,
-            })?;
+            };
+            if self.recording {
+                // It waits for the launch of the piece ([`Part::enqueue_piece`]).
+                self.behind.push(behind);
+            } else {
+                self.after_router(behind, self.keeps_one_stream().then_some(stream))?;
+            }
             self.mark(stream, Phase::Experts)?;
             if self.role != Role::Worker
                 && let Some(shared) = &w.shared

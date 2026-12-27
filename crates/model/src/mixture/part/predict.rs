@@ -86,13 +86,16 @@ impl<B: MixtureGpu> Part<B> {
     /// `rows` rows of a decode step: `act` holds the rows the router of layer `i` read, and
     /// the router's event has been recorded on the step's stream. Nothing for a part without
     /// predictions, a layer without a layer behind it, a step of the many-row kernels, or a
-    /// step the board says to predict nothing in.
+    /// step the board says to predict nothing in. `on`: the step's stream, where the router has
+    /// just been enqueued, if the prediction is to go there; else it goes on the stream of the
+    /// predictions behind the router's event.
     pub(super) fn enqueue_prediction(
         &mut self,
         i: usize,
         act: DevicePtr,
         rows: u32,
         token: u32,
+        on: Option<&B::Stream>,
     ) -> Result<(), ModelError> {
         let ahead = self.f.ahead_layers as usize;
         let depth = self.board.ahead_depth().min(ahead);
@@ -110,7 +113,13 @@ impl<B: MixtureGpu> Part<B> {
         let shape = self.w.layers[i].moe.shape;
         let list_bytes = self.f.ahead_list_bytes;
         let lists = state.buffer.ptr().offset(state.lists + (i * ahead) as u64 * list_bytes);
-        state.stream.wait_event(&self.routed[i])?;
+        let stream = match on {
+            Some(stream) => stream,
+            None => {
+                state.stream.wait_event(&self.routed[i])?;
+                &state.stream
+            }
+        };
         // SAFETY: the routers are F32 matrices of the part's weights of this shape, `act`
         // holds the activations of `rows` rows until the next step writes them (which waits
         // for `done`), and the logits and the lists are this state's own buffer, sized for
@@ -118,7 +127,7 @@ impl<B: MixtureGpu> Part<B> {
         // pinned memory that the host reads only after the event behind this copy.
         unsafe {
             self.experts.predict(
-                &state.stream,
+                stream,
                 &shape,
                 &routers,
                 act,
@@ -128,15 +137,17 @@ impl<B: MixtureGpu> Part<B> {
                 rows,
                 token,
             )?;
-            state.stream.copy_to_host(
+            stream.copy_to_host(
                 self.board.ahead_dst(i),
                 lists,
                 (routers.len() as u64 * list_bytes) as usize,
             )?;
         }
-        self.board.ahead_enqueued(i, &state.stream)?;
-        state.done.record(&state.stream)?;
-        state.pending = true;
+        self.board.ahead_enqueued(i, stream)?;
+        if on.is_none() {
+            state.done.record(&state.stream)?;
+            state.pending = true;
+        }
         Ok(())
     }
 

@@ -99,33 +99,44 @@ impl<B: MixtureGpu> Part<B> {
         self.graphs = graphs;
         result?;
         for behind in std::mem::take(&mut self.behind) {
-            self.after_router(behind)?;
+            self.after_router(behind, None)?;
         }
         Ok(())
     }
 
-    /// What follows the router of a decode layer outside the step's stream: the predictions
-    /// of the next layers' experts, and the copies of its route record and rows to the host,
-    /// behind the router's event. Inside a recording it waits for the piece's launch.
-    pub(super) fn after_router(&mut self, b: Behind) -> Result<(), ModelError> {
-        if self.recording {
-            self.behind.push(b);
-            return Ok(());
+    /// What follows the router of a decode layer outside the layer's own work: the predictions of
+    /// the next layers' experts, and the copies of its route record and rows to the host. They go
+    /// on streams of their own behind the router's event, or on the step's stream `on`, where the
+    /// router has just been enqueued ([`Part::keeps_one_stream`]).
+    pub(super) fn after_router(
+        &mut self,
+        b: Behind,
+        on: Option<&B::Stream>,
+    ) -> Result<(), ModelError> {
+        if let Some(stream) = on {
+            // The record goes to the host first: it may be waited for.
+            self.copy_record(&b, stream)?;
+            return self.enqueue_prediction(b.layer, b.rows_at, b.rows, b.token, on);
         }
         if self.role != Role::Worker {
-            self.enqueue_prediction(b.layer, b.rows_at, b.rows, b.token)?;
+            self.enqueue_prediction(b.layer, b.rows_at, b.rows, b.token, None)?;
         }
         self.side.wait_event(&self.routed[b.layer])?;
+        self.copy_record(&b, &self.side)
+    }
+
+    /// The copies of a layer's route record and rows to the host on `stream`, and their event.
+    fn copy_record(&self, b: &Behind, stream: &B::Stream) -> Result<(), ModelError> {
         // SAFETY: the record and the rows are this part's buffers of layer `b.layer`, written
         // by its router before the event and not again before the next step; the board's
         // places hold a record and the rows of a decode step.
         unsafe {
-            self.side.copy_to_host(self.board.record_dst(b.layer), b.record, b.record_bytes)?;
+            stream.copy_to_host(self.board.record_dst(b.layer), b.record, b.record_bytes)?;
             // The rows as the kernels read them, behind the record: what the CPU needs if it
             // computes an expert the layer misses.
-            self.side.copy_to_host(self.board.rows_dst(b.layer), b.rows_at, rows_bytes(self, b))?;
+            stream.copy_to_host(self.board.rows_dst(b.layer), b.rows_at, rows_bytes(self, b))?;
         }
-        self.board.copies_enqueued(b.layer, &self.side)
+        self.board.copies_enqueued(b.layer, stream)
     }
 
     /// How the part ran pieces of its steps as CUDA graphs so far.
@@ -140,6 +151,6 @@ impl<B: MixtureGpu> Part<B> {
     }
 }
 
-fn rows_bytes<B: MixtureGpu>(part: &Part<B>, b: Behind) -> usize {
+fn rows_bytes<B: MixtureGpu>(part: &Part<B>, b: &Behind) -> usize {
     super::cpu_act_bytes(part.n as usize, b.rows as usize)
 }

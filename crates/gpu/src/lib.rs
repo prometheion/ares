@@ -51,7 +51,8 @@ pub use sampler::{SamplePlan, SamplerKernels};
 pub use tower::TowerKernels;
 
 pub use cuda::{
-    Cuda, record_hip_graphs, run_split_steps_ahead, split_at_experts, split_steps_run_ahead,
+    Cuda, copy_beside_split_steps, record_hip_graphs, run_split_steps_ahead, split_at_experts,
+    split_steps_run_ahead,
 };
 pub use vulkan::Vulkan;
 pub use vulkan::vram::{OwnVram, VramCount, own_vram, set_vulkan_vram_limit, vulkan_vram_limit};
@@ -344,6 +345,13 @@ pub trait Device<B: Gpu>: Clone + Send + Sync + std::fmt::Debug {
     /// (#214, [`ExpertHandoff`]).
     fn expert_handoff(&self) -> ExpertHandoff {
         ExpertHandoff::Device
+    }
+    /// Whether a decode step that is split at the experts copies its route records to the host, and
+    /// predicts the next layers' experts, on its own stream, and waits for the expert store's
+    /// streams only where they got work: on a card where a stream that waits slows the others down
+    /// (AMD's through HIP). Elsewhere streams beside the step do it while the step goes on.
+    fn splits_on_one_stream(&self) -> bool {
+        false
     }
 }
 

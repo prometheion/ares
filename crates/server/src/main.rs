@@ -191,12 +191,16 @@ fn check_preset(options: cli::Options) -> ExitCode {
 ///   or the records of experts read in RAM have every expert of it
 ///   (`ares_gpu::run_split_steps_ahead`); with `ARES_TEST_HIP_GRAPHS=1` a step all of whose layers
 ///   are so is recorded as graphs.
+/// - `ARES_TEST_HIP_SIDE_STREAMS=1` has such a step copy the route records to the host, and predict
+///   the next layers' experts, on streams that wait for it and not on its own
+///   (`ares_gpu::copy_beside_split_steps`), so that a tester can compare the two.
 /// - `ARES_TEST_READ_IN_RAM=<always|never>` has the cards read the experts of the RAM tier where they
 ///   lie, or not, where the load would measure it (`ares_model::mixture::insist_on_in_ram`).
 fn test_switches() -> Result<(), String> {
     const HIP_GRAPHS: &str = "ARES_TEST_HIP_GRAPHS";
     const SPLIT: &str = "ARES_TEST_SPLIT_EXPERTS";
     const AHEAD: &str = "ARES_TEST_HIP_AHEAD";
+    const SIDE_STREAMS: &str = "ARES_TEST_HIP_SIDE_STREAMS";
     const IN_RAM: &str = "ARES_TEST_READ_IN_RAM";
     const SUBGROUP: &str = "ARES_TEST_VULKAN_SUBGROUP";
     const STEP: &str = "ARES_TEST_VULKAN_STEP";
@@ -221,6 +225,13 @@ fn test_switches() -> Result<(), String> {
         tracing::warn!(
             "{AHEAD}: a step split at the experts runs ahead of the host at the layers that have \
              every expert in VRAM or in RAM (a test switch, not for serving)"
+        );
+    }
+    if std::env::var_os(SIDE_STREAMS).is_some() {
+        ares_gpu::copy_beside_split_steps();
+        tracing::warn!(
+            "{SIDE_STREAMS}: a step split at the experts copies its route records to the host on a \
+             stream beside it (a test switch, not for serving)"
         );
     }
     if let Some(text) = std::env::var_os(IN_RAM) {
