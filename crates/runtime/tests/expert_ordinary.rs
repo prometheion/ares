@@ -33,6 +33,17 @@ fn rig_capped(reached: usize, staging: u32, displaced: bool) -> (Rig, CappedLock
     (rig, locker)
 }
 
+/// The tier takes pieces until it holds `whole` bytes again. What it gave up can wait for a test
+/// beside this one before it is back: the gate of page-locked memory is the process's.
+fn grow_to(rig: &mut Rig, whole: u64) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while rig.store.ram_bytes().0 < whole {
+        rig.store.grow_ram(usize::MAX).unwrap();
+        assert!(Instant::now() < deadline, "{} of {whole}", rig.store.ram_bytes().0);
+        std::thread::sleep(Duration::from_micros(300));
+    }
+}
+
 /// Steps through more experts than VRAM holds, so that they go up from RAM and down to it; every
 /// step checks the bytes in the device's slots.
 fn steps(rig: &mut Rig) {
@@ -87,7 +98,7 @@ fn ordinary_pieces_go_first_and_come_last() {
     // Free again, and the devices reach more by now: the piece is one of theirs.
     locker.set_cap(usize::MAX);
     rig.store.set_ram_target(whole);
-    assert_eq!(rig.store.grow_ram(usize::MAX).unwrap(), 1);
+    grow_to(&mut rig, whole);
     let more = rig.store.visible_bytes();
     assert!(more > visible);
     steps(&mut rig);
@@ -116,7 +127,7 @@ fn the_tier_gives_the_devices_memory_back_and_goes_on_in_ordinary_memory() {
     assert!(less <= visible / 2);
     assert_eq!(rig.store.ram_bytes().0 - less, whole - visible, "no ordinary piece went");
     locker.set_cap(less as usize);
-    rig.store.grow_ram(usize::MAX).unwrap();
+    grow_to(&mut rig, whole);
     assert_eq!((rig.store.ram_bytes().0, rig.store.visible_bytes()), (whole, less));
     assert!(!rig.store.ram_is_over());
     steps(&mut rig);
@@ -158,11 +169,14 @@ fn ordinary_memory_goes_to_the_machine_when_no_piece_the_devices_reach_can() {
 /// all it meant for VRAM gets there.
 #[test]
 fn a_fill_waits_for_staging_and_leaves_nothing_it_meant_for_vram() {
-    let locker = CappedLocker::new(100 << 10);
-    let mut rig = rig_locked(8, 8, (3, 9), Box::new(locker.clone()), |config| {
+    let locker = CappedLocker::new(usize::MAX);
+    let tune = |config: &mut _| {
         recent_first(config);
         config.staging_slots = 2;
-    });
+    };
+    let whole = rig_locked(8, 8, (3, 9), Box::new(locker.clone()), tune).store.ram_bytes().0;
+    locker.set_cap(whole as usize / 5);
+    let mut rig = rig_locked(8, 8, (3, 9), Box::new(locker.clone()), tune);
     rig.store.device_mut(0).reaches(&locker);
     assert!(rig.store.ordinary_slots().0 > 2 * LAYERS);
     let all: Vec<(usize, Vec<u32>)> = (0..LAYERS).map(|layer| (layer, (0..7).collect())).collect();
@@ -184,11 +198,14 @@ fn a_fill_waits_for_staging_and_leaves_nothing_it_meant_for_vram() {
 #[test]
 fn a_store_without_staging_takes_no_ordinary_memory() {
     for staging in [0, 1] {
-        let locker = CappedLocker::new(400 << 10);
-        let mut rig = rig_locked(3, 8, (3, 9), Box::new(locker.clone()), |config| {
+        let locker = CappedLocker::new(usize::MAX);
+        let tune = |config: &mut _| {
             recent_first(config);
             config.staging_slots = staging;
-        });
+        };
+        let whole = rig_locked(3, 8, (3, 9), Box::new(locker.clone()), tune).store.ram_bytes().0;
+        locker.set_cap(whole as usize * 2 / 3);
+        let mut rig = rig_locked(3, 8, (3, 9), Box::new(locker.clone()), tune);
         assert_eq!(locker.ordinary(), 0, "{staging} staging slots");
         assert!(rig.store.ram_slots() < 8 * LAYERS);
         steps(&mut rig);
