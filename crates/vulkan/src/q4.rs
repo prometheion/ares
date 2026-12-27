@@ -141,6 +141,14 @@ pub const SELECT_MAX_PICKS: u32 = 4096;
 /// The most pieces a list is cut into by [`Q4Kernels::hand_over`].
 pub const HAND_OVER_MAX_PIECES: u32 = 64;
 
+/// A row of more blocks than this is picked in chunks of at most [`SELECT_CHUNK`] blocks first
+/// (`CHUNKED_FROM` and `CHUNK` of `q4_select.comp`).
+const SELECT_CHUNKED_FROM: u32 = 32_768;
+const SELECT_CHUNK: u32 = 8192;
+/// The most blocks a row takes for which that is done: a chunk's picks, two words each, are
+/// written over the start of its scores.
+const SELECT_CHUNK_PICKS: u32 = 2048;
+
 /// The shared memory of the selection: the list of a row's picks, the prefix sums of 256
 /// invocations and a few words (`shaders/q4_select.comp`).
 const SELECT_SHARED_BYTES: u32 = 4 * (SELECT_MAX_PICKS + 2 + 256 + 16 + 4 + 2 * 65);
@@ -311,6 +319,12 @@ impl IndexerShape {
             return 0;
         }
         (self.block as u64 - 1) * self.key_dim as u64 + self.rope_dim as u64
+    }
+
+    /// The most blocks a row past the dense limit takes, one that gives only part of its cells
+    /// among them.
+    const fn most_picks(&self) -> u32 {
+        self.dense_limit().div_ceil(self.block)
     }
 
     /// The most ranges the two lists of a row have together when the row's table changes
@@ -1508,7 +1522,9 @@ impl Q4Kernels {
     /// # Safety
     ///
     /// The buffers must be live on the stream's device and of these sizes; no row of the launch
-    /// may see more than [`SELECT_MAX_BLOCKS`] blocks.
+    /// may see more than [`SELECT_MAX_BLOCKS`] blocks. The scores of a row of more than 32 768
+    /// blocks are used up, as `ares_cuda::Q4Kernels::select` says: score the rows again before
+    /// another selection.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn select(
         &self,
@@ -1533,22 +1549,46 @@ impl Q4Kernels {
         if cap == 0 {
             return Err(Error::invalid("selection", "no room for ranges"));
         }
-        let args = Args::new()
-            .ptr(attn_rows)
-            .ptr(scores)
-            .ptr(tables.unwrap_or(DevicePtr::NULL))
-            .ptr(lists)
-            .ptr(counts)
-            .u64(shape.config(KeyFormat::F32))
-            .u32(0)
-            .u32(row0)
-            .u32(score_stride)
-            .u32(shape.top_k)
-            .u32(rule as u32)
-            .u32(cap);
+        // `last`: the capacity of the lists, or the round of the chunks.
+        let args = |mode: u32, last: u32| {
+            Args::new()
+                .ptr(attn_rows)
+                .ptr(scores)
+                .ptr(tables.unwrap_or(DevicePtr::NULL))
+                .ptr(lists)
+                .ptr(counts)
+                .u64(shape.config(KeyFormat::F32))
+                .u32(mode)
+                .u32(row0)
+                .u32(score_stride)
+                .u32(shape.top_k)
+                .u32(rule as u32)
+                .u32(last)
+        };
+        // One workgroup reads the scores of its row nine times, so the long rows are picked in
+        // chunks of 8192 blocks first, a workgroup each, as CUDA's are: the chunks leave their
+        // best blocks, and rounds pick among those until at most 32 768 are left.
+        let picks = shape.most_picks();
+        let chunked = score_stride > SELECT_CHUNKED_FROM && picks <= SELECT_CHUNK_PICKS;
+        if chunked {
+            let mut chunks = score_stride.div_ceil(SELECT_CHUNK);
+            let mut round = 0;
+            loop {
+                let grid = [chunks, n_rows, 1];
+                self.check_grid("selection in chunks", grid)?;
+                // SAFETY: the argument list matches q4_select.comp; every row's chunks are within
+                // its stride of the scores.
+                unsafe { function.launch(stream, grid, args(2, round))? };
+                if chunks * picks <= SELECT_CHUNKED_FROM {
+                    break;
+                }
+                chunks = chunks.div_ceil(SELECT_CHUNK / picks);
+                round += 1;
+            }
+        }
         self.check_grid("selection", [n_rows, 1, 1])?;
         // SAFETY: the argument list matches q4_select.comp.
-        unsafe { function.launch(stream, [n_rows, 1, 1], args) }
+        unsafe { function.launch(stream, [n_rows, 1, 1], args(if chunked { 3 } else { 0 }, cap)) }
     }
 
     /// Hands the lists of [`Q4Kernels::select`] to the attention kernels: each list is cut

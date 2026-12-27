@@ -21,7 +21,7 @@ use ares_cuda::{
     Stream,
 };
 use ares_quant::act;
-use ares_testing::indexer::{best, cell_score, head_weights, signed_rows};
+use ares_testing::indexer::{ROUND_EDGES, best, cell_score, head_weights, long_rows, signed_rows};
 use common::blocks::{TYPES, random_blocks};
 use common::{Rng, gpus, rel_max};
 
@@ -2390,21 +2390,12 @@ fn the_selection_picks_long_rows_in_rounds() {
         let gpu = Gpu::new(device);
         let mut rng = Rng(0x0a5a_5e1e_c7ed_2048);
         let shape = IndexerShape { block: 1, ..indexer_shape(2048) };
-        for longest in [32_768usize, 32_769, 131_072, 131_073, 262_145, 1_048_576] {
-            let lengths = [longest, longest / 2 + 1, 2049, longest - 1, 131_073, 32_769, 2048]
-                .map(|cells| cells.min(longest));
+        for longest in ROUND_EDGES {
+            let (lengths, scores) = long_rows(&mut rng, longest);
             let attn_rows: Vec<AttnRow> = lengths
                 .iter()
                 .map(|&n| AttnRow { table: 0, pos: n as u32 - 1, slot_base: 0, n_slots: 0 })
                 .collect();
-            let mut scores = Vec::with_capacity(lengths.len() * longest);
-            for row in 0..lengths.len() {
-                let levels = [700u64, 0, 3, 2][row % 4];
-                scores.extend((0..longest).map(|_| match levels {
-                    0 => rng.unit(),
-                    _ => (rng.below(levels) as f32 - 1.0) * 0.25,
-                }));
-            }
             let scores_b = gpu.floats(&scores);
             for rule in [SelectionRule::CellBudget, SelectionRule::WholeBlocks] {
                 let selected = run_select(

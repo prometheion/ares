@@ -12,6 +12,13 @@
 //   mode 1, hand-over: a workgroup per row; each list is cut into its reserved pieces of about
 //     equal numbers of cells at range boundaries, and the items of a piece get their
 //     `ranges_off`, `n_ranges` and `total`.
+//   mode 2, chunks: a workgroup per chunk of a row of more than CHUNKED_FROM blocks, in front of
+//     mode 0 (CUDA's `ares_q4_select_chunks` and `_round`). The first round picks the best k
+//     blocks of at most CHUNK, and leaves their keys and numbers over the start of the chunk's
+//     scores; a later one picks among the candidates of neighbouring chunks, as often as it takes
+//     until at most CHUNKED_FROM are left.
+//   mode 3, select behind chunks: mode 0 with such a row picked among its candidates, where one
+//     workgroup would read all of its scores nine times.
 //
 // What differs from CUDA, none of it in the results: the histogram of a round is counted with
 // atomics in shared memory, a word of the masks of the blocks above and equal to the K-th is
@@ -33,7 +40,7 @@ layout(push_constant, std430) uniform Push {
     uint score_stride;
     uint top_k;
     uint rule;
-    uint cap;
+    uint cap;            // chunks: the round, from 0 up
 } pc;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint v[]; };
@@ -46,6 +53,8 @@ const uint MAX_PICKS = 4096 + 2;
 const uint WORDS_PER_INVOCATION = 4;
 const uint WINDOW = WORDS_PER_INVOCATION * THREADS;
 const uint NONE = 0xffffffffu;
+const uint CHUNK = 8192;
+const uint CHUNKED_FROM = 32768;  // SELECT_CHUNKED_FROM of q4.rs
 const uint MAX_PIECES = 64;
 const uint ITEM_WORDS = 12;
 const uint ITEM_RANGES_OFF = 4;
@@ -86,6 +95,43 @@ uint score_key(float score) {
         return 0x80000000u;
     }
     return (bits >> 31) != 0u ? ~bits : (bits | 0x80000000u);
+}
+
+// Where a pick chooses from: the scores of a row or a chunk at `src`, the place of a block its
+// number; or (`src_held`) candidates of chunks, at every `src_step` words from `src` the keys of
+// `src_k` blocks and behind them their numbers.
+uint64_t src;
+bool src_held = false;
+uint src_k, src_step;
+
+uint key_at(uint p) {
+    if (src_held) {
+        return ld(src + 4 * uint64_t(p / src_k * src_step + p % src_k));
+    }
+    return score_key(FloatRef(src + 4 * uint64_t(p)).v[0]);
+}
+
+uint number_at(uint p) {
+    return src_held ? ld(src + 4 * uint64_t(p / src_k * src_step + src_k + p % src_k)) : p;
+}
+
+// How a long row lies in chunks behind `round` rounds: their number, the words from one to the
+// next. False when the row needs no such round.
+uint cut_chunks, cut_step;
+
+bool next_round(uint k) {
+    if (cut_chunks * k <= CHUNKED_FROM) {
+        return false;
+    }
+    const uint joined = CHUNK / k;
+    cut_chunks = (cut_chunks + joined - 1) / joined;
+    cut_step *= joined;
+    return true;
+}
+
+void first_cut(uint nb) {
+    cut_chunks = (nb + CHUNK - 1) / CHUNK;
+    cut_step = (nb + cut_chunks - 1) / cut_chunks;
 }
 
 uint g_block, g_bpe;
@@ -137,6 +183,99 @@ uint lowest_bits(uint x, uint want) {
     return take;
 }
 
+// The places of the k_rem largest keys of `nb`, equal ones by the lower place first, into `picks`
+// in ascending order, at most `max_picks`; how many there are. With `want_part` the place of the
+// last one in rank order goes to shared_words[2].
+uint pick(uint nb, uint k_rem, bool want_part, uint max_picks) {
+    const uint tid = gl_LocalInvocationID.x;
+    uint taken = 0;
+    uint prefix = 0, mask = 0;
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        if (tid < 16) {
+            hist[tid] = 0;
+        }
+        barrier();
+        for (uint j = tid; j < nb; j += THREADS) {
+            const uint key = key_at(j);
+            if ((key & mask) == prefix) {
+                atomicAdd(hist[(key >> shift) & 15u], 1u);
+            }
+        }
+        barrier();
+        if (tid == 0) {
+            uint above = 0;
+            int bin = 15;
+            for (; bin > 0; bin--) {
+                if (above + hist[bin] >= k_rem) {
+                    break;
+                }
+                above += hist[bin];
+            }
+            shared_words[0] = prefix | (uint(bin) << shift);
+            shared_words[1] = k_rem - above;
+        }
+        barrier();
+        prefix = shared_words[0];
+        k_rem = shared_words[1];
+        mask |= 15u << shift;
+        barrier();
+    }
+    // Blocks above `prefix` are taken, and the k_rem lowest of the blocks equal to it, in
+    // windows of 1024 words of 32 blocks: an invocation builds the masks of the blocks above
+    // and equal of four consecutive words, and one prefix sum over the invocations says the
+    // rank of its first tie and where its picks go.
+    const uint words = (nb + 31) / 32;
+    uint ties_seen = 0;  // ties in the windows before
+    for (uint w0 = 0; w0 < words; w0 += WINDOW) {
+        const uint w_lo = min(w0 + tid * WORDS_PER_INVOCATION, words);
+        const uint w_hi = min(w_lo + WORDS_PER_INVOCATION, words);
+        uint above[WORDS_PER_INVOCATION], equal[WORDS_PER_INVOCATION];
+        uint mine = 0;
+        for (uint w = w_lo; w < w_hi; w++) {
+            uint a = 0, e = 0;
+            for (uint b = 0; b < 32; b++) {
+                const uint j = 32 * w + b;
+                if (j < nb) {
+                    const uint key = key_at(j);
+                    a |= key > prefix ? 1u << b : 0u;
+                    e |= key == prefix ? 1u << b : 0u;
+                }
+            }
+            above[w - w_lo] = a;
+            equal[w - w_lo] = e;
+            mine += uint(bitCount(a)) | (uint(bitCount(e)) << 16);
+        }
+        // Both counts of the words before in one sum, 16 bits each (at most 32 768).
+        uint total;
+        const uint before = block_scan(mine, total);
+        const uint left = k_rem > ties_seen ? k_rem - ties_seen : 0u;  // ties still to take
+        uint rank = ties_seen + (before >> 16);
+        uint at = taken + (before & 0xffffu) + min(before >> 16, left);
+        for (uint w = w_lo; w < w_hi; w++) {
+            const uint ties = equal[w - w_lo];
+            uint take = 0;
+            if (rank < k_rem && ties != 0u) {
+                const uint want = min(k_rem - rank, uint(bitCount(ties)));
+                take = lowest_bits(ties, want);
+                if (want_part && rank + want == k_rem) {
+                    // The last block in rank order gives `rem` cells.
+                    shared_words[2] = 32 * w + uint(findMSB(take));
+                }
+            }
+            rank += uint(bitCount(ties));
+            for (uint chosen = above[w - w_lo] | take; chosen != 0u; chosen &= chosen - 1u) {
+                if (at < max_picks) {
+                    picks[at] = 32 * w + uint(findLSB(chosen));
+                }
+                at++;
+            }
+        }
+        taken += (total & 0xffffu) + min(total >> 16, left);
+        ties_seen += total >> 16;
+    }
+    return taken;
+}
+
 void select_row() {
     const uint tid = gl_LocalInvocationID.x;
     g_block = uint((pc.cfg >> 24) & 0xffu);
@@ -148,7 +287,7 @@ void select_row() {
     nb_row = n / B;
     const uint nb = nb_row;
     tail_cells = n % B;
-    const uint64_t s = pc.scores + 4 * uint64_t(gl_WorkGroupID.x) * pc.score_stride;
+    src = pc.scores + 4 * uint64_t(gl_WorkGroupID.x) * pc.score_stride;
     const uint dense_limit = pc.top_k + B - 1;
     const bool dense = n <= dense_limit;
     const uint max_picks = pc.top_k / B + 2;
@@ -167,90 +306,25 @@ void select_row() {
     } else {
         const uint budget = pc.rule == 0 ? dense_limit - tail_cells : pc.top_k;
         rem_cells = budget % B;
-        uint k_rem = budget / B + (rem_cells != 0 ? 1 : 0);
-        uint prefix = 0, mask = 0;
-        for (int shift = 28; shift >= 0; shift -= 4) {
-            if (tid < 16) {
-                hist[tid] = 0;
+        const uint k_rem = budget / B + (rem_cells != 0 ? 1 : 0);
+        if (pc.mode == 3 && nb > CHUNKED_FROM) {
+            first_cut(nb);
+            while (next_round(k_rem)) {
             }
+            src_held = true;
+            src_k = k_rem;
+            src_step = cut_step;
+            taken = pick(cut_chunks * k_rem, k_rem, rem_cells != 0, max_picks);
+            // The places of candidates become the numbers of their blocks.
             barrier();
-            for (uint j = tid; j < nb; j += THREADS) {
-                const uint key = score_key(FloatRef(s + 4 * j).v[0]);
-                if ((key & mask) == prefix) {
-                    atomicAdd(hist[(key >> shift) & 15u], 1u);
-                }
+            for (uint i = tid; i < min(taken, max_picks); i += THREADS) {
+                picks[i] = number_at(picks[i]);
             }
-            barrier();
-            if (tid == 0) {
-                uint above = 0;
-                int bin = 15;
-                for (; bin > 0; bin--) {
-                    if (above + hist[bin] >= k_rem) {
-                        break;
-                    }
-                    above += hist[bin];
-                }
-                shared_words[0] = prefix | (uint(bin) << shift);
-                shared_words[1] = k_rem - above;
+            if (tid == 0 && shared_words[2] != NONE) {
+                shared_words[2] = number_at(shared_words[2]);
             }
-            barrier();
-            prefix = shared_words[0];
-            k_rem = shared_words[1];
-            mask |= 15u << shift;
-            barrier();
-        }
-        // Blocks above `prefix` are taken, and the k_rem lowest of the blocks equal to it, in
-        // windows of 1024 words of 32 blocks: an invocation builds the masks of the blocks above
-        // and equal of four consecutive words, and one prefix sum over the invocations says the
-        // rank of its first tie and where its picks go.
-        const uint words = (nb + 31) / 32;
-        uint ties_seen = 0;  // ties in the windows before
-        for (uint w0 = 0; w0 < words; w0 += WINDOW) {
-            const uint w_lo = min(w0 + tid * WORDS_PER_INVOCATION, words);
-            const uint w_hi = min(w_lo + WORDS_PER_INVOCATION, words);
-            uint above[WORDS_PER_INVOCATION], equal[WORDS_PER_INVOCATION];
-            uint mine = 0;
-            for (uint w = w_lo; w < w_hi; w++) {
-                uint a = 0, e = 0;
-                for (uint b = 0; b < 32; b++) {
-                    const uint j = 32 * w + b;
-                    if (j < nb) {
-                        const uint key = score_key(FloatRef(s + 4 * j).v[0]);
-                        a |= key > prefix ? 1u << b : 0u;
-                        e |= key == prefix ? 1u << b : 0u;
-                    }
-                }
-                above[w - w_lo] = a;
-                equal[w - w_lo] = e;
-                mine += uint(bitCount(a)) | (uint(bitCount(e)) << 16);
-            }
-            // Both counts of the words before in one sum, 16 bits each (at most 32 768).
-            uint total;
-            const uint before = block_scan(mine, total);
-            const uint left = k_rem > ties_seen ? k_rem - ties_seen : 0u;  // ties still to take
-            uint rank = ties_seen + (before >> 16);
-            uint at = taken + (before & 0xffffu) + min(before >> 16, left);
-            for (uint w = w_lo; w < w_hi; w++) {
-                const uint ties = equal[w - w_lo];
-                uint take = 0;
-                if (rank < k_rem && ties != 0u) {
-                    const uint want = min(k_rem - rank, uint(bitCount(ties)));
-                    take = lowest_bits(ties, want);
-                    if (rem_cells != 0 && rank + want == k_rem) {
-                        // The last block in rank order gives `rem` cells.
-                        shared_words[2] = 32 * w + uint(findMSB(take));
-                    }
-                }
-                rank += uint(bitCount(ties));
-                for (uint chosen = above[w - w_lo] | take; chosen != 0u; chosen &= chosen - 1u) {
-                    if (at < max_picks) {
-                        picks[at] = 32 * w + uint(findLSB(chosen));
-                    }
-                    at++;
-                }
-            }
-            taken += (total & 0xffffu) + min(total >> 16, left);
-            ties_seen += total >> 16;
+        } else {
+            taken = pick(nb, k_rem, rem_cells != 0, max_picks);
         }
     }
     n_picks = min(taken + (tail_cells != 0 ? 1u : 0u), max_picks);
@@ -306,6 +380,56 @@ void select_row() {
         Words(count + 4).v[0] = all_cells & 0xffffu;
         Words(count + 8).v[0] = all_starts >> 16;
         Words(count + 12).v[0] = all_cells >> 16;
+    }
+}
+
+void select_chunk() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint B = uint((pc.cfg >> 24) & 0xffu);
+    const uint n = ld(pc.attn_rows + 16 * uint64_t(pc.row0 + gl_WorkGroupID.y) + 4) + 1;
+    const uint nb = n / B;
+    const uint dense_limit = pc.top_k + B - 1;
+    if (n <= dense_limit || nb <= CHUNKED_FROM) {
+        return;
+    }
+    const uint budget = pc.rule == 0 ? dense_limit - n % B : pc.top_k;
+    const uint k = (budget + B - 1) / B;
+    first_cut(nb);
+    uint before = cut_chunks, step = cut_step;  // what this round reads
+    for (uint i = 0; i < pc.cap; i++) {
+        before = cut_chunks;
+        step = cut_step;
+        if (!next_round(k)) {
+            return;
+        }
+    }
+    const uint chunk = gl_WorkGroupID.x;
+    if (chunk >= cut_chunks) {
+        return;
+    }
+    const uint lo = chunk * cut_step;
+    src = pc.scores + 4 * (uint64_t(gl_WorkGroupID.y) * pc.score_stride + lo);
+    uint seen = min(cut_step, nb - lo);
+    if (pc.cap != 0) {
+        src_held = true;
+        src_k = k;
+        src_step = step;
+        seen = min(CHUNK / k, before - chunk * (CHUNK / k)) * k;
+    }
+    // A chunk has at least k blocks (SELECT_CHUNK_PICKS of q4.rs), so k are taken.
+    pick(seen, k, false, k);
+    barrier();
+    // All keys and numbers are read before any score is written over (at most eight a thread).
+    uint keys[8], numbers[8];
+    for (uint i = tid, own = 0; i < k; i += THREADS, own++) {
+        keys[own] = key_at(picks[i]);
+        numbers[own] = src_held ? number_at(picks[i]) : lo + picks[i];
+    }
+    memoryBarrierBuffer();
+    barrier();
+    for (uint i = tid, own = 0; i < k; i += THREADS, own++) {
+        Words(src + 4 * uint64_t(i)).v[0] = keys[own];
+        Words(src + 4 * uint64_t(k + i)).v[0] = numbers[own];
     }
 }
 
@@ -373,8 +497,10 @@ void hand_over() {
 }
 
 void main() {
-    if (pc.mode == 0) {
+    if (pc.mode == 0 || pc.mode == 3) {
         select_row();
+    } else if (pc.mode == 2) {
+        select_chunk();
     } else {
         hand_over();
     }

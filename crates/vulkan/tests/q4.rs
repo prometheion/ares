@@ -19,7 +19,7 @@ use ares_vulkan::{
 
 use ares_testing::Rng;
 use ares_testing::blocks;
-use ares_testing::indexer::{cell_score, head_weights, signed_rows};
+use ares_testing::indexer::{ROUND_EDGES, best, cell_score, head_weights, long_rows, signed_rows};
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -1104,11 +1104,12 @@ fn the_selection_follows_the_rule_and_hands_its_lists_over() {
     for gpu in gpus {
         let d = &gpu.device;
         let rows_b = upload(d, &AttnRow::to_bytes(&rows));
-        let scores_b = upload_f32(d, &scores);
         let tables_b = upload(d, &mixed.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
         for rule in [SelectionRule::CellBudget, SelectionRule::WholeBlocks] {
             for tables in [None, Some(&tables_b)] {
                 let n = rows.len();
+                // The selection uses the scores of long rows up.
+                let scores_b = upload_f32(d, &scores);
                 let lists = DeviceBuffer::new(d, (n * cap as usize * 12) as u64).unwrap();
                 let counts = DeviceBuffer::new(d, (n * 16) as u64).unwrap();
                 // SAFETY: the buffers have the sizes the launch reads and writes.
@@ -1257,8 +1258,10 @@ fn the_selection_orders_scores_of_both_signs() {
         let cap = shape.max_ranges(0);
         for gpu in gpus {
             let d = &gpu.device;
-            let (rows_b, scores_b) = (upload(d, &AttnRow::to_bytes(&rows)), upload_f32(d, &scores));
+            let rows_b = upload(d, &AttnRow::to_bytes(&rows));
             for rule in [SelectionRule::CellBudget, SelectionRule::WholeBlocks] {
+                // The selection uses the scores of long rows up.
+                let scores_b = upload_f32(d, &scores);
                 let lists = DeviceBuffer::new(d, (n * cap as usize * 12) as u64).unwrap();
                 let counts = DeviceBuffer::new(d, (n * 16) as u64).unwrap();
                 // SAFETY: the buffers have the sizes the launch reads and writes.
@@ -1294,6 +1297,58 @@ fn the_selection_orders_scores_of_both_signs() {
                         "{what}: {len} cells in blocks of {block}, {rule:?}"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// 2048 picks from long rows of single cells, in chunks and in rounds behind them (the CUDA tests'
+/// cases): the picks are the reference's.
+#[test]
+fn the_selection_picks_long_rows_in_rounds() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(0x2048);
+    let shape = IndexerShape { n_head: 4, key_dim: 128, block: 1, top_k: 2048, rope_dim: 0 };
+    let cap = shape.max_ranges(0);
+    for longest in ROUND_EDGES {
+        let (lengths, scores) = long_rows(&mut rng, longest);
+        let rows: Vec<AttnRow> = lengths
+            .iter()
+            .map(|&n| AttnRow { table: 0, pos: n as u32 - 1, slot_base: 0, n_slots: 0 })
+            .collect();
+        let n = rows.len();
+        for gpu in gpus {
+            let d = &gpu.device;
+            let (rows_b, scores_b) = (upload(d, &AttnRow::to_bytes(&rows)), upload_f32(d, &scores));
+            let lists = DeviceBuffer::new(d, (n * cap as usize * 12) as u64).unwrap();
+            let counts = DeviceBuffer::new(d, (n * 16) as u64).unwrap();
+            // SAFETY: the buffers have the sizes the launch reads and writes.
+            unsafe {
+                gpu.q4
+                    .select(
+                        &gpu.stream,
+                        shape,
+                        SelectionRule::CellBudget,
+                        rows_b.ptr(),
+                        scores_b.ptr(),
+                        None,
+                        lists.ptr(),
+                        counts.ptr(),
+                        0,
+                        n as u32,
+                        longest as u32,
+                        cap,
+                    )
+                    .unwrap();
+            }
+            gpu.stream.synchronize().unwrap();
+            let lists = read_words(&lists, n * cap as usize * 3);
+            let counts = read_words(&counts, n * 4);
+            for (row, &cells) in lengths.iter().enumerate() {
+                let list = &lists[row * cap as usize * 3..][..counts[row * 4] as usize * 3];
+                let got = cells_of(list, counts[row * 4 + 1]);
+                let want = best(&scores[row * longest..][..cells], 2048);
+                assert_eq!(got, want, "longest {longest} cells, row {row} of {cells}");
             }
         }
     }

@@ -32,6 +32,26 @@ pub fn signed_rows(rng: &mut Rng, n: usize, k: usize) -> Vec<(&'static str, Vec<
     rows
 }
 
+/// Rows of single cells for a selection that picks long rows in rounds of chunks: the longest at
+/// one of the edges ([`ROUND_EDGES`]), shorter ones beside it that need fewer rounds or none, and
+/// scores of few levels (most ties lie across the chunks) and spread ones. The lengths, and the
+/// scores `longest` apart.
+pub fn long_rows(rng: &mut Rng, longest: usize) -> (Vec<usize>, Vec<f32>) {
+    let lengths = [longest, longest / 2 + 1, 2049, longest - 1, 131_073, 32_769, 2048];
+    let mut scores = Vec::with_capacity(lengths.len() * longest);
+    for row in 0..lengths.len() {
+        let levels = [700u64, 0, 3, 2][row % 4];
+        scores.extend((0..longest).map(|_| match levels {
+            0 => rng.unit(),
+            _ => (rng.below(levels) as f32 - 1.0) * 0.25,
+        }));
+    }
+    (lengths.map(|cells| cells.min(longest)).to_vec(), scores)
+}
+
+/// The lengths at which 2048 picks need the chunks, a round behind them, and one more.
+pub const ROUND_EDGES: [usize; 6] = [32_768, 32_769, 131_072, 131_073, 262_145, 1_048_576];
+
 /// Weights of `rows` rows for `heads` heads each: all negative, nine in ten negative, all positive
 /// and of both signs in turn. `u . P` of random values is below 0 for half of the heads, so a row
 /// with negative weights has some cells that no head likes, which score 0, above all others.
