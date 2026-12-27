@@ -125,6 +125,19 @@ last 200 experts can bring: a drive with 12 MiB/s, texts that part, and drafts t
 not. What is sure is that no expert is read twice for want of a slot. The host wrote 200 MiB to
 swap in each of the runs, with ordinary RAM and without.
 
+The later start was repeated in the evening of the same day, when the machine was slower (the
+measurement of a step's price took twice the time): the same build again, and the one with the fixes of
+the review, which change nothing in such a run.
+
+| | same build | with the fixes, twice |
+| --- | ---: | ---: |
+| Load | 580 s | 618 s, 608 s |
+| Picks read from the drive | 1264 | 1239, 1353 |
+| Wait for experts | 159 s | 142 s, 113 s |
+| The four answers, prompts included | 357 s | 327 s, 285 s |
+
+So the 211 s above are the best of four. The picks from the drive and the slots hold in all of them.
+
 **What is left once the drive no longer matters.** The four questions asked a second time in the
 same run, when every expert they need has been read: 11.9, 11.6, 7.7 and 16.2 tok/s (in another
 run 6.8, 8.5, 6.5 and 5.3), with 1 to 6 s of waits each. In steps of one row, by `--step-profile`,
