@@ -1,5 +1,5 @@
 //! The tensors of a model by role, the other half of its description beside
-//! [`Shape`](super::Shape). A role a model may lack is an `Option`: there is no second flag that
+//! [`Shape`]. A role a model may lack is an `Option`: there is no second flag that
 //! could disagree. An architecture fills the table from its file (`qwen35::Weights` and
 //! `qwen4exp::Weights` turn into it); the names in the file and the checks of their shapes are the
 //! architecture's. How a role is laid out on a device and cut under a split (rows by heads,

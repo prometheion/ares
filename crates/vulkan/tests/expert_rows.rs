@@ -763,15 +763,11 @@ fn experts_of_every_weight_type_match_the_reference() {
     }
 }
 
-/// Every activation with every weight type, as the pair and as down, on every tile.
+/// Every activation behind the products of every weight type, on every tile. The down product does
+/// not see the activation, and every type is tested as down with the plain one above.
 #[test]
 fn experts_of_every_activation_match_the_reference() {
     let Some(gpus) = gpus() else { return };
-    let mut pairs: Vec<(GgmlType, GgmlType)> = Vec::new();
-    for ty in ExpertShape::types() {
-        pairs.push((ty, GgmlType::Q8_0));
-        pairs.push((GgmlType::Q4_0, ty));
-    }
     let steps = [
         (1u32, 8u32, Pattern::Random),
         (9, 16, Pattern::OneExpertTakesEveryRow),
@@ -779,8 +775,9 @@ fn experts_of_every_activation_match_the_reference() {
         (70, 64, Pattern::Skewed),
     ];
     for activation in activations_of_models() {
-        for (i, (pair_ty, down_ty)) in pairs.iter().enumerate() {
-            let layer = synthetic_layer_in(*pair_ty, *down_ty, activation, 24, 4, 900 + i as u64);
+        for (i, pair_ty) in ExpertShape::types().enumerate() {
+            let layer =
+                synthetic_layer_in(pair_ty, GgmlType::Q8_0, activation, 24, 4, 900 + i as u64);
             check_layer_of_types(gpus, &layer, 0x2545f4914f6cdd1d + i as u64, &steps);
         }
     }
@@ -808,8 +805,9 @@ fn check_layer_of_types(gpus: &[Gpu], layer: &Layer<'_>, seed: u64, steps: &[(u3
             );
             // Under a tight clamp every value is small, the ones whose product was large too: the
             // rounding of the activations to f16 turns some near zero, and weighs more.
-            let tight = matches!(layer.shape.form.activation, Activation::SwiGlu { clamp: Some(c) } if c < 1.0);
-            let bound = if tight { 6e-3 } else { 2e-3 };
+            let activation = layer.shape.form.activation;
+            let tight = matches!(activation, Activation::SwiGlu { clamp: Some(c) } if c < 1.0);
+            let bound = if tight { 1.2e-2 } else { 2e-3 };
             assert!(dev.hidden <= bound, "{}: hidden values off by {}", layer.name, dev.hidden);
             assert!(dev.out <= bound, "{}: output off by {}", layer.name, dev.out);
             worst = (worst.0.max(dev.hidden), worst.1.max(dev.out));

@@ -713,7 +713,8 @@ impl Kernels {
     ///
     /// # Safety
     ///
-    /// `gate` (where the activation has one), `up` and `out` must address `n` f32 values on the stream's device.
+    /// `gate` (where the activation has one), `up` and `out` must address `n` f32 values on the
+    /// stream's device.
     pub unsafe fn hidden_f32(
         &self,
         stream: &Stream,

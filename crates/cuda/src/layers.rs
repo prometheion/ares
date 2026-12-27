@@ -1623,14 +1623,14 @@ impl LayerKernels {
         }
     }
 
-    /// The hidden values of a feed-forward part (what `activation` makes of the products `gate`
-    /// and `up`) quantized for the down projection, over `n_values` values (a multiple of 32): `act` gets the layout of
-    /// `Kernels::quantize_activations`.
+    /// The hidden values of a feed-forward part (what `activation` makes of the products `gate` and
+    /// `up`) quantized for the down projection, over `n_values` values (a multiple of 32): `act`
+    /// gets the layout of `Kernels::quantize_activations`.
     ///
     /// # Safety
     ///
-    /// `gate` (where the activation has one) and `up` must address `n_values` f32 values (16-byte aligned),
-    /// `act` the bytes [`ares_quant::act::Layout`] gives for them.
+    /// `gate` (where the activation has one) and `up` must address `n_values` f32 values (16-byte
+    /// aligned), `act` the bytes [`ares_quant::act::Layout`] gives for them.
     pub unsafe fn hidden_quant(
         &self,
         stream: &Stream,
@@ -1760,9 +1760,9 @@ impl LayerKernels {
     ///
     /// # Safety
     ///
-    /// `gate` (where the activation has one) and `up` must address `n_rows * n_in` f32 values and `act` the
-    /// f16 activations of `n_rows` rows of `n_in` values, all 16-byte aligned,
-    /// on the stream's device.
+    /// `gate` (where the activation has one) and `up` must address `n_rows * n_in` f32 values and
+    /// `act` the f16 activations of `n_rows` rows of `n_in` values, all 16-byte aligned, on the
+    /// stream's device.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn hidden_f16(
         &self,
