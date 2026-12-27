@@ -364,6 +364,10 @@ It covers everything besides the tokens that changes the stored bytes:
 - the formats of K and of V; the draft block and its formats when the model drafts; the
   recurrent state's format;
 - how products round (exact products, a test tool, are another store);
+- the bytes of a page and of a checkpoint on each device. A model with sliding layers whose rings
+  follow the rows of a step (Muse Glimmer: 52 MiB with 512 rows, 62 with 1024) has a store for each
+  width, so a start that finds less free VRAM and takes narrower steps misses what the other kept;
+  `--ubatch-size` fixes the width;
 - the page size, and which heads of every block each device holds (bytes are stored per
   device, so another split or other shares are another store);
 - the LoRA configuration a request applies, when the model was loaded with adapters: each

@@ -115,8 +115,8 @@ use ares_sampler::{SampleParams, SampleRow, TokenMask};
 use ares_sched::{
     Acceptance, Admission, AdmissionConfig, Arrival, Choice, Drafting, Estimate, Limits, Load,
     NGRAM, NgramCorpus, NgramDrafter, Offer, Outcome, PartKind, Pending, Plan, PoolView,
-    PriceTable, Request, SeqId, Share, Standing, Turn, UNASKED_SEQUENCE, Want, Wish, next_alone,
-    plan,
+    PriceTable, Ready, Request, SeqId, Share, Standing, Turn, UNASKED_SEQUENCE, Want, Wish,
+    next_alone, plan,
 };
 use ares_state::{
     Boundary, Chain, ChainHash, Owner, PagePool, PageState, PrefixIndex, Priority, Resume, Sequence,
@@ -751,6 +751,17 @@ impl StepPart {
 /// measures.
 const MIN_PIECE: u32 = 16;
 
+/// The next smaller piece than one of `piece` rows: a whole number of the rows the model names
+/// ([`Model::piece_multiple`]) while that is not less than one of them, else half, down to
+/// [`MIN_PIECE`].
+fn smaller_piece(piece: u32, multiple: u32) -> u32 {
+    if multiple > 0 && piece > multiple {
+        (piece - 1) / multiple * multiple
+    } else {
+        (piece / 2).max(MIN_PIECE)
+    }
+}
+
 /// The load of `rows` consecutive rows of a sequence that start at position
 /// `context`, for a model whose rows read at most `span` cells each.
 fn load_of(span: u32, context: u64, rows: u32) -> Load {
@@ -875,6 +886,8 @@ pub(crate) struct Conductor {
     /// The rows of each prompt that has started and is not read yet, for the
     /// share's decision.
     prompt_rows: Vec<u32>,
+    /// The prompts among them that can run now ([`Conductor::next_turn`]).
+    ready_prompts: Vec<Ready>,
     /// The tokens the windows of the step that committed last produced.
     round_tokens: u32,
     /// The text of all sequences, which drafts are looked up in.
@@ -1094,6 +1107,7 @@ impl Conductor {
             worth: Vec::with_capacity(max_rows as usize),
             share,
             prompt_rows: Vec::with_capacity(slots),
+            ready_prompts: Vec::with_capacity(slots),
             round_tokens: 0,
             paused: None,
             prompts_read: 0,
@@ -1511,24 +1525,39 @@ impl Conductor {
 
     /// The rows of a piece, the step for prompts while another request waits, with the
     /// deepest prompt at `deepest` cells: within the model's own memory, and as large as fits
-    /// the time bound by the price of a step (halved until it does; a price not yet measured
-    /// fits). A size that was given up runs no more, so nothing would correct its price: once it
-    /// is old, the size next to the one that fits is tried again where it fits at the price to
-    /// try it at ([`PriceTable::trial_ms`]), and the step that runs measures it. Only the next
-    /// one: a size many times the one that fits would hold the others up for as many times the
-    /// bound.
+    /// the time bound ([`Conductor::rows_within`]).
     fn piece_rows(&self, deepest: u64) -> u32 {
+        let widest = self.model.prompt_rows().min(self.model.own_rows()).min(self.max_rows);
+        self.rows_within(deepest, (widest, MIN_PIECE), self.config.piece_ms)
+    }
+
+    /// The rows of a step for a prompt read alone: the widest, but where the loader named
+    /// [`RuntimeConfig::lone_rows`] no more than those or than fit [`RuntimeConfig::lone_ms`].
+    fn lone_rows(&self, deepest: u64) -> u32 {
+        match self.config.lone_rows {
+            0 => self.max_rows,
+            least => self.rows_within(deepest, (self.max_rows, least), self.config.lone_ms),
+        }
+    }
+
+    /// The most rows, from `widest` down to `least`, whose step takes at most `bound` ms by the
+    /// price of a step (cut until it does, by [`smaller_piece`]; a price not yet measured fits).
+    /// A size that was given up runs no more, so nothing would correct its price: once it is old,
+    /// the size next to the one that fits is tried again where it fits at the price to try it at
+    /// ([`PriceTable::trial_ms`]), and the step that runs measures it. Only the next one: a size
+    /// many times the one that fits would hold the others up for as many times the bound.
+    fn rows_within(&self, deepest: u64, (widest, least): (u32, u32), bound: f64) -> u32 {
         let (span, prices) = (self.span, &self.prompt_prices);
-        let dear = |ms: Option<f64>| ms.is_some_and(|ms| ms > self.config.piece_ms);
-        let mut piece = self.model.prompt_rows().min(self.model.own_rows()).min(self.max_rows);
+        let dear = |ms: Option<f64>| ms.is_some_and(|ms| ms > bound);
+        let mut rows = widest;
         let mut given_up = None;
-        while piece > MIN_PIECE && dear(prices.ms(load_of(span, deepest, piece))) {
-            given_up = Some(piece);
-            piece = (piece / 2).max(MIN_PIECE);
+        while rows > least && dear(prices.ms(load_of(span, deepest, rows))) {
+            given_up = Some(rows);
+            rows = smaller_piece(rows, self.model.piece_multiple()).max(least);
         }
         match given_up {
             Some(next) if !dear(prices.trial_ms(load_of(span, deepest, next))) => next,
-            _ => piece,
+            _ => rows,
         }
     }
 
@@ -1926,6 +1955,32 @@ impl Conductor {
         (limits, pass)
     }
 
+    /// Whose turn the next step is, with pieces of `piece` rows and the deepest prompt at
+    /// `deepest` cells, by the prompts' rows left ([`Conductor::prompt_rows`]) and those of them
+    /// that can run now.
+    fn next_turn(&mut self, generating: u32, piece: u32, deepest: u64, standing: Standing) -> Turn {
+        // The paused step's sequence runs only that step, alone.
+        let paused = self.paused.map(|p| p.slot as usize);
+        self.ready_prompts.clear();
+        self.ready_prompts.extend(self.slots.iter().enumerate().filter_map(|(slot, a)| {
+            let a = a.as_ref().filter(|a| Some(slot) != paused && !a.generating())?;
+            let left = a.prefill_left();
+            let rows = a.ready_rows(a.state_pos(), left, &self.images);
+            Some(Ready { priority: a.priority, rows, whole: rows == left })
+        }));
+        let pending = Pending {
+            generating,
+            prompts: &self.prompt_rows,
+            ready: &self.ready_prompts,
+            piece_rows: piece,
+            piece_multiple: self.model.piece_multiple(),
+            max_rows: self.lone_rows(deepest),
+            standing,
+        };
+        let (span, prices) = (self.span, &self.prompt_prices);
+        self.share.next(&pending, |rows| prices.ms(load_of(span, deepest, rows)).unwrap_or(0.0))
+    }
+
     fn step(&mut self, began: Instant) {
         let t_plan = Instant::now();
         // Those who wait come in before the plan, so that a request that
@@ -1957,18 +2012,8 @@ impl Conductor {
         let generating = self.generating_besides(paused_slot);
         let deepest = self.deepest_prompt();
         let piece = self.piece_rows(deepest);
-        let (span, prices) = (self.span, &self.prompt_prices);
         let standing = self.standing();
-        let pending = Pending {
-            generating,
-            prompts: &self.prompt_rows,
-            piece_rows: piece,
-            max_rows: self.max_rows,
-            standing,
-        };
-        let turn = self
-            .share
-            .next(&pending, |rows| prices.ms(load_of(span, deepest, rows)).unwrap_or(0.0));
+        let mut turn = self.next_turn(generating, piece, deepest, standing);
         // A piece starts with the image tower's work for the prompts that wait
         // for an image's rows, charged as prompt work.
         if let Turn::Piece { .. } = turn
@@ -1978,6 +2023,10 @@ impl Conductor {
                 Ok(ms) if ms > 0.0 => {
                     let crowded = !self.waiting.is_empty();
                     self.share.prompts_ran(ms, 0.0, generating, crowded, standing);
+                    // The prompt whose image it was can run now, in a step of the rows it needs.
+                    if generating == 0 {
+                        turn = self.next_turn(generating, piece, deepest, standing);
+                    }
                 }
                 Ok(_) => {}
                 Err(message) => return self.fail(message),
@@ -2188,6 +2237,17 @@ mod tests {
         // The stop is reported and the characters before it are consumed.
         let mut pending = b"abc".to_vec();
         assert!(take_characters(&mut pending, |ch| ch == 'b'));
+    }
+
+    #[test]
+    fn a_piece_gets_smaller_by_whole_tiles_and_then_by_halves() {
+        let sizes = |multiple: u32| {
+            let next = |piece: &u32| (*piece > MIN_PIECE).then(|| smaller_piece(*piece, multiple));
+            std::iter::successors(Some(1000), next).collect::<Vec<_>>()
+        };
+        assert_eq!(sizes(0), [1000, 500, 250, 125, 62, 31, 16]);
+        assert_eq!(sizes(128), [1000, 896, 768, 640, 512, 384, 256, 128, 64, 32, 16]);
+        assert_eq!(sizes(256), [1000, 768, 512, 256, 128, 64, 32, 16]);
     }
 
     #[test]

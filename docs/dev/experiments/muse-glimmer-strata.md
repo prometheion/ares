@@ -3,8 +3,9 @@
 Why a tester saw Strata read Muse Glimmer 1.5 30B 2.8 times as fast as Ares and write it faster
 after a long prompt. Measured on 2026-12-25 on the RTX 4070 and the RTX 3060, and read in both
 sources. Ares bb8cb149, Strata v0.2.42 (64056e7d, engine 0.1.94, MIT). Dated; not kept current.
-The first of the changes below, the raw logits for the drafter's selector, is built since
-([measured](#built-the-raw-logits)); everything else here is Ares before it.
+Two of the changes below are built since: the raw logits for the drafter's selector
+([measured](#built-the-raw-logits)) and prompts whose weights are decoded once a step
+([measured](#built-weights-decoded-once-a-step)); everything else here is Ares before them.
 A number marked *estimate* is arithmetic; nothing here ran on a Blackwell card.
 
 ## The report
@@ -32,7 +33,7 @@ RTX 5060 Ti 16 GB (12.0), an IQ3_XXS file, single short runs; the options are no
   to NVFP4, which only they multiply (406 TOPS against 203 for int8 and 103 for f16 on the 5060 Ti).
 - **What Ares can take on every card** is Strata's order of work: unpack a weight matrix once a step
   into a dense panel, multiply it plainly, and do that in steps of 1024 to 2048 rows. Wide steps
-  alone gain nothing (measured).
+  alone gain nothing (measured). It is built, in another form, and pays for i-quant files.
 - **Four long chats:** `--generation-floor` 20 costs 27 % of the time on the 4070.
 
 ## Settings
@@ -104,6 +105,11 @@ per 256 values, then a product with exact integer sums between (shared). TOPS:
 | cuBLASLt, f16 with f16 sums | 95 to 122 | 30 to 50 |
 | cuBLASLt, FP8 e4m3 | 105 to 129 | none |
 | cuBLASLt, int8 with s32 sums | 122 to 243 | 63 to 102 |
+
+**The cuBLASLt rows are too high for real weights.** They were measured on matrices of zeros, where the
+card draws less power and clocks higher. On the values of this model f16 with f16 sums makes 81 to 88
+TOPS on the 4070, at its power limit, and 30 to 41 on the 3060. What follows from them for an f16 panel is
+[corrected below](#built-weights-decoded-once-a-step).
 
 - **An f16 panel is as fast as the int8 panel that could be shown here**, and it keeps today's most
   exact capped path (0.05 % rms). The card allows int8 twice that rate; both scratch kernels missed it
@@ -378,6 +384,215 @@ layouts can still differ by a load's timing ([`merge-bits.md`](merge-bits.md), "
 Kind of run: shared, load 2 to 20, which moves no number here. Tools and raw logits: `/var/tmp/ares-loadnats` (not
 in the repository).
 
+## Built: weights decoded once a step
+
+Item 4, built on 2026-12-25 in another form than an f16 panel, with the wide steps it asks for. How it works:
+[the gang kernels](../architecture/kernels.md#gang-kernels) and [the widest
+step](../architecture/overview.md). Raw data: `/var/tmp/ares-panels` (not in the repository).
+
+**The f16 panel does not pay.** On the weights of this model cuBLASLt with f16 sums makes 81 to 88 TOPS on the
+4070, and today's kernels with their decoding make 70 to 87. A panel unpacked first (460 to 480 G weights a
+second in slices of 16 MB that stay in L2, 120 on the 3060) and then multiplied by cuBLASLt, against today's
+kernels on the 4070:
+
+| | 512 rows | 1024 rows |
+| --- | ---: | ---: |
+| Q4_K (device layout) | -21 % | -13 % |
+| i-quants | -7 to +8 % | 0 to +20 % |
+
+**Decoding once with today's arithmetic does,** for the types with a codebook. Whole passes over the weight
+matrices of a file in scratch code, products alone, against today's kernels at the same rows:
+
+| File, card | 256 rows | 512 | 768 | 1024 | 2048 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Glimmer UD-IQ2_XXS, RTX 4070 | 0 | +7 % | +17 % | +24 % | +23 % |
+| the same shapes with random bytes, RTX 5060 Ti | 0 | +7 % | +17 % | +22 % | +19 % |
+| the same file, 0.42 of the rows, RTX 3060 | 0 | +7 % | +10 % | +11 % | +11 % |
+| 27B UD-IQ2_XXS, RTX 4070 | 0 | +1 % | +5 % | +7 % | +11 % |
+| the same, RTX 5060 Ti | 0 | +1 % | +5 % | +10 % | +13 % |
+| 27B UD-Q4_K_S, RTX 4070 and 3060 | 0 | +1 % | +2 % | +2 % | +2 % |
+
+IQ3_S and IQ3_XXS gain most (74 to 98 TOPS at 1024 rows on the 4070), IQ2_XXS and IQ1_S least, and types with
+a device layout nothing: they decode in registers.
+
+**On two cards a wide step pays for every file,** by the groups it is cut into and not by the kernels. Shared
+runs, prompts of 8192 tokens, tok/s by the rows of a step and of a group:
+
+| Muse Glimmer on both cards | 512, 256 (before) | 1024, 256 | 1024, 512 |
+| --- | ---: | ---: | ---: |
+| UD-Q4_K_XL, tensor | 1285 | 1308 | **1398** |
+| UD-Q4_K_XL, layer | 1135 | **1323** | 1191 |
+| UD-IQ2_XXS, tensor | 1083 | 1098 | **1240** |
+| UD-IQ2_XXS, layer | 1017 | **1208** | 1168 |
+
+**In the server.** Exclusive runs of 2026-12-25 (load 1.0 to 2.3), old and new build in the order A B B A, no
+drafts, `--parallel 4`, K and V in q8, a named `--context` that leaves the room for steps of 1024 rows
+(65536 on the one card, 40960 on both); prompts of Rust source, alone, in tok/s:
+
+| RTX 4070 alone, against 749c735c | Before | After | |
+| --- | --- | --- | ---: |
+| Glimmer UD-IQ2_XXS, 2K | 1188, 1193 | 1415, 1415 | +19 % |
+| 8K | 1158, 1162 | 1370, 1370 | +18 % |
+| 27K | 1105, 1109 | 1293, 1293 | +17 % |
+| four prompts of 8K at once, all done | 29.9, 29.8 s | 26.2, 26.2 s | -12 % |
+| 8K beside three replies, read in | 14.0, 14.0 s | 11.9, 11.9 s | -15 % |
+| 27B UD-IQ2_XXS, 2K | 1138, 1135 | 1229, 1228 | +8 % |
+| 8K | 1161, 1160 | 1281, 1280 | +10 % |
+| 27K | 1029, 1027 | 1168, 1168 | +14 % |
+| four prompts of 8K at once, all done | 30.2, 30.2 s | 28.4, 28.4 s | -6 % |
+| 8K beside three replies, read in | 14.3 s | 13.3, 13.3 s | -7 % |
+
+| Both cards, tensor, shares 0.58 and 0.42, against 4c9d7abc | Before | After | |
+| --- | --- | --- | ---: |
+| Glimmer UD-Q4_K_XL, 2K | 1262, 1245 | 1376, 1374 | +10 % |
+| 8K | 1221, 1206 | 1332, 1330 | +10 % |
+| 27K | 1152, 1142 | 1257, 1256 | +10 % |
+| four prompts of 8K at once, all done | 28.4, 28.6 s | 26.7, 26.8 s | -6 % |
+| 8K beside three replies, read in | 10.5, 10.6 s | 9.7, 9.7 s | -8 % |
+| 27B UD-Q4_K_S, 2K | 1245, 1247 | 1316, 1316 | +6 % |
+| 8K | 1253, 1256 | 1315, 1315 | +5 % |
+| 27K | 1157, 1159 | 1136, 1136 | -2 %, mended below |
+| four prompts of 8K at once, all done | 28.3, 28.2 s | 27.6, 27.6 s | -2 % |
+
+Both cards by layers, on 2026-12-26 (shared, load 2 to 9, A B B A, on Vulkan with Glimmer A B B; `--context`
+32768 with the 27B and 40960 with Glimmer):
+
+| By layers | Before | After | |
+| --- | --- | --- | ---: |
+| CUDA, Glimmer UD-Q4_K_XL, 2K | 1130, 1127 | 1315, 1305 | +16 % |
+| 8K | 1094, 1090 | 1272, 1263 | +16 % |
+| four prompts of 8K at once, all done | 32.4, 32.5 s | 29.7, 30.6 s | -7 % |
+| 27K | 1031, 1027 | 1195, 1191 | +16 % |
+| 8K beside three replies, read in | 15.0, 15.2 s | 13.9, 13.9 s | -8 % |
+| CUDA, 27B UD-Q4_K_S, 8K | 1188, 1183 | 1394, 1389 | +17 % |
+| four prompts of 8K at once, all done | 30.7, 30.3 s | 27.4, 27.7 s | -10 % |
+| 27K | 1080, 1079 | 1275, 1265 | +18 % |
+| 8K beside three replies, read in | 14.8, 14.8 s | 12.8, 13.0 s | -13 % |
+| Vulkan, Glimmer UD-Q4_K_XL, 2K | 940 | 1075, 1076 | +14 % |
+| 8K | 768 | 839, 839 | +9 % |
+| four prompts of 8K at once, all done | 74.7 s | 71.4, 74.4 s | -2 % |
+| Vulkan, 27B UD-Q4_K_S, 2K | 945, 944 | 1098, 1095 | +16 % |
+| 8K | 713, 713 | 494, 426 | **-35 %** |
+
+So splits take wide steps on CUDA alone. Why Vulkan's lose behind the first 2K cells was not looked into; four
+prompts at once take it 75 s in either build where one after the other would take 43.
+
+Decode is not touched: 300 tokens behind 2K and 8K gave 48.5 and 46.3 tok/s with the 27B and 35.3
+with Glimmer in both builds (shared).
+
+**The 27B's long prompt on two cards was slower at first,** and showed a fault that was there before. The rows
+of a prompt go to the attention in tiles, which were full ones and a rest: 512 rows of the 27B's 6 query heads
+were 24 tiles of 21 rows and one of 8, and the 8 rows went to a decode kernel, a launch of a few blocks over
+the whole context. Groups of 256 rows had no such rest, groups of 512 and steps of 512 on one card did. The
+tiles are now as equal as they can be. Prompts of 27 000 tokens, shared (load 6 to 10), tok/s:
+
+| 27B | Before | Tiles equal, 512 rows | and 1024 rows |
+| --- | ---: | ---: | ---: |
+| UD-Q4_K_S, both cards, tensor | 1176 | 1170 | 1240 |
+| UD-IQ2_XXS, RTX 4070 | 1041 | 1106 | 1185 |
+
+As built, on 2026-12-26 (shared, load 8 to 14, A B B A), the 27B UD-Q4_K_S over both cards by tensor: 8K 1268, 1258
+to 1347, 1352 tok/s, 27K 1167, 1159 to 1229, 1228, four prompts of 8K 28.1, 28.3 to 27.7, 27.4 s. Glimmer on the
+4070 reads 2K, 8K and 27K at 1413, 1366 and 1291 tok/s as in the exclusive table, and four prompts of 8K in
+25.8 s.
+
+The attention of 512 rows took 91 ms before that and 56 after on the 3060, 89 and 60 on the 4070 alone. The
+exclusive tables above are from before it.
+
+**The output.** The products give the bits they gave: before the tiles of the attention were made equal, the
+logits of both files were those of the old build at the same rows a step, byte for byte (two texts of 8K each,
+every row's 20 best tokens and their logits; Glimmer at 512 rows, the 27B at 512 and 1024). What still changes
+the last bits is how the rows of a step are cut into the attention's tiles, and that differs with the rows of
+the step, as it always did:
+
+| Against the old build in steps of 512 rows | KL, mean | other best token |
+| --- | ---: | ---: |
+| Glimmer UD-IQ2_XXS, 512 and 1024 rows, as built | the same bytes | 0 of 16384 |
+| Glimmer, 896 rows | 3.6e-6 | 4 of 16384 |
+| Glimmer, 256 rows, old build | 7.3e-4 | 231 of 16384 |
+| 27B UD-IQ2_XXS, 512 rows, as built (equal tiles) | 5.1e-5 | 60 of 17766 |
+| 27B, 1024 rows, as built | 4.9e-5 | 65 of 17766 |
+| 27B, 256 rows, old build | 7.5e-5 | 66 of 17766 |
+
+The 60 and the 65 are near ties, all of them, and the likelihood of the texts is the same to 1e-4.
+
+### A start without `--context`
+
+Nobody's context is then all that the VRAM holds, 165888 tokens with Glimmer on the 4070, and steps stay at 512
+rows. What is left is the kernels' gain at 512 rows and the equal tiles. Four sequences, shared (load 1 to 9),
+A B B A, the same context and VRAM in both builds:
+
+| RTX 4070 alone, UD-IQ2_XXS, no `--context` | Before | After | |
+| --- | --- | --- | ---: |
+| Glimmer, 8K | 1161, 1163 | 1223, 1222 | +5 % |
+| 27K | 1107, 1108 | 1162, 1161 | +5 % |
+| four prompts of 8K at once, all done | 29.8, 29.9 s | 28.4, 28.4 s | -5 % |
+| 27B, 8K | 1161, 1160 | 1191, 1190 | +3 % |
+| 27K | 1028, 1028 | 1096, 1096 | +7 % |
+| four prompts of 8K at once, all done | 30.1, 30.1 s | 29.4, 29.4 s | -2 % |
+
+The log names the context that leaves the room for wide steps: 132096 tokens with Glimmer. At first a context
+nobody named gave way by itself where it lost a smaller share than the products gained. That made its size hang
+on a timing near its threshold (17 against 17 to 18 %), gave four sequences more context than two, and did not
+even apply at four, the default. It is out again.
+
+**An RTX 3060 alone** needs 1.7 s for 1024 rows of Glimmer and gains 7 % of its products by them, so it stays at
+512 rows too (a wide step is planned only where 768 rows fit a second): 8K 521 to 534 tok/s (one shared run each).
+
+**Mixtures** share the equal tiles of the attention. The 35B (IQ3_XXS, RTX 4070, `--ram 8G`), shared, A B B A:
+2K 1886, 1791 to 2055, 1945 tok/s, 8K 2161, 2195 to 2230, 2203, 27K 2233, 2223 to 2241, 2244.
+Flash-Next (IQ2_XS, both cards, the same RAM): 2K 368, 414 to 385, 400, 8K 560, 574 to 570, 572.
+
+### What it costs
+
+- **VRAM:** the kernels nothing; a step of 1024 rows 248 MiB on the one card with Glimmer and four sequences
+  (`nvidia-smi`: 10600 to 10848 MiB; the rings of its sliding layers grow from 52 to 62 MiB a sequence, the rest
+  is scratch), and on each card of a split 142 to 236 MiB with Glimmer and 122 to 206 with the 27B, most by
+  layers. The plan counts 229 MiB on the one card,
+  and the headroom covers the rest. A split reserves it on every card, also on cards so slow that a prompt
+  read alone never takes the wide step: only one card checks the time in the plan, and by the weight products alone.
+- **RAM:** a checkpoint of the sequence grows with the rings, 52 to 62 MiB with Glimmer, and the engine keeps
+  six with four sequences; the staged rows take 1.4 MiB more. Where `--ram` does not leave that, the step stays
+  at 512 rows: with `--context 40960 --ram 900M` a first build was refused, by 27 MiB, where the old one ran and this one runs.
+- **No context.** A context keeps what it has, named or not, and the step stays at 512 rows where that leaves
+  no room. So a start without `--context` gains only what steps of 512 rows give
+  ([above](#a-start-without---context)).
+- **The load:** the first of a file with such weights measures 0.9 s (Glimmer) to 1.6 s (the 27B) more, and
+  any with wide steps the price of a step of 1024 rows, 0.7 s: 4.2 to 5.6 s with Glimmer, 5.7 to 7.5 s with
+  the 27B, from the page cache.
+- **Replies beside a prompt** stand still for up to 650 ms, the bound there was, where they stood for 440 to
+  500: steps of 512 rows were the next below it. The longest gap between two tokens, a step and a round, was
+  613 to 662 ms. They write 2 to 7 % fewer tokens a second while the prompt is read, and it is read in 7 to
+  15 % less time.
+- **A request that comes while one prompt is read alone** waits for the end of a step, now 0.7 s instead of
+  0.4 on the 4070, and then shares a step with it. That one was a piece of up to 650 ms, which the long prompt
+  filled; it now has only twice the rows the short one needs, in whole tiles. Requests at random times beside a
+  prompt of 27K (Glimmer, RTX 4070, `--context 40960`, 2026-12-27, shared, load 7 to 20, two runs of two long
+  prompts each, new builds in turn A B A B, the old one after them; milliseconds to the first token):
+
+  | Build | about 34 tokens, mean | range | 27K read in | about 320 tokens, mean (one run) |
+  | --- | ---: | ---: | ---: | ---: |
+  | before, 512 rows | 757, 715 | 498 to 960 | 24.9 s | 637 |
+  | 1024 rows, a full piece | 1051, 1103 | 629 to 1395 | 21.2 s | 1050 |
+  | 1024 rows, a piece as small as it needs (as built) | 580, 646 | 174 to 985 | 21.8 s | 1029 |
+
+  So a very short request waits less than before, and the long prompt keeps five sixths of its gain. One of a few
+  hundred tokens needs most of a piece and waits about 0.4 s longer than before. An earlier test sent each
+  request a fixed time after the last one and gave a doubling: it had locked itself to the rhythm of the steps.
+  A step whose price passes a second is cut to as many tiles as fit.
+- **An edited earlier turn** computes a little more: a checkpoint at a message boundary may lie up to a step
+  before it, so 1024 cells instead of 512.
+- **The prompt cache on the drive** has a store for each width with Glimmer, whose checkpoints hold the
+  rings: a start that finds less VRAM free and takes 512 rows misses what one with 1024 rows kept.
+  `--ubatch-size` fixes the width.
+
+**Not measured:** the tester's IQ3_XXS file; class 12.0 inside the model; cards with f32 sums at full rate
+(the kernels are tested there for their bits only on capped cards); more than two devices. **Open leads:**
+half of the decoding's time in a gang is unexplained, and halving it would bring 512 rows to about +25 % on
+IQ3_S; on the 5060 Ti cuBLASLt's f16 product with a separate unpacking beats the gang's by 20 to 35 % on
+IQ2_XXS; IQ4_XS would gain 7 to 21 % in a gang with int8 arithmetic, which rounds about 1 % where its kernels
+now round 0.05 %.
+
 ## Four chats at once
 
 RTX 4070 alone, UD-IQ2_XXS, no drafts, four prompts of about 8K and 400 tokens each, `--parallel 4
@@ -423,7 +638,7 @@ Ordered by gain over size and risk. Expected numbers are estimates from the tabl
 | 1 | raw logits for the selector: **built** | `model/src/dense/part/dflash.rs` | Glimmer +6 to +53 % drafted (measured: Q4_K_XL, both cards, named shares); the 27B none | the model's own, drafts are verified |
 | 2 | a lower `--generation-floor` by default: **15 since 2026-12-25** | `runtime/src/config.rs`, `server/src/options.rs` | four long chats on Glimmer 19 % (10) to 25 % (5) sooner; measured at 15: Glimmer 9 %, the 27B none | none |
 | 3 | tensor-core kernels for windows on i-quants (Strata's `k_tc16_iq3_wide` and its kin) | `cuda/kernels/`, `cuda/src/kernels/layout.rs`, `types.rs` | about +25 to +35 % drafted on i-quant files, the 27B's too | same int8 activations; ties |
-| 4 | an f16 panel, unpacked once, with steps of 1024 to 2048 rows | `cuda/kernels/mm*.cuh`, `cuda/src/kernels/paths.rs`, `model/src/dense/part.rs` | prompts: 4070 1107 to about 1400, both cards 1150 to about 1340, 5060 Ti 930 to about 1160; the 27B by the same share | f16 types as today, int8 types closer to exact |
+| 4 | an f16 panel, unpacked once, with steps of 1024 to 2048 rows: **built otherwise** ([here](#built-weights-decoded-once-a-step)) | `cuda/kernels/mm*.cuh`, `cuda/src/kernels/paths.rs`, `model/src/dense/part.rs` | prompts: 4070 1107 to about 1400, both cards 1150 to about 1340, 5060 Ti 930 to about 1160; the 27B by the same share | f16 types as today, int8 types closer to exact |
 | 5 | MXFP8 or NVFP4 panels on 12.0 | the same, and the FP4 kernels | 5060 Ti about 1700 or 2200 | rounds more: a KL check and a decision |
 
 - **Item 4 costs VRAM:** `-ub 1024` took 218 MiB more on the 4070, `-ub 2048` 652 MiB.

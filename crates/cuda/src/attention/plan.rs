@@ -1019,12 +1019,8 @@ impl Planner {
         }
         for (i, d) in self.dense.iter().enumerate().filter(|(_, d)| !d.alone) {
             let from = shares.iter().find(|s| s.members.contains(&i)).map_or(0, |s| s.cells);
-            let per = rows_per_tile(d.n_rows, g);
-            let mut r = 0;
-            while r < d.n_rows {
-                let n = per.min(d.n_rows - r);
+            for (r, n) in row_tiles(d.n_rows, g) {
                 work += u64::from(d.pos0 + r + n - from);
-                r += n;
             }
         }
         for s in &self.sliding {
@@ -1099,17 +1095,13 @@ impl Planner {
         let (mut prompt_tiles, mut prompt_cells, mut longest) = (0u32, 0u64, 0u64);
         for (i, d) in self.dense.iter().enumerate().filter(|(_, d)| !d.alone) {
             let from = shares.iter().find(|s| s.members.contains(&i)).map_or(0, |s| s.cells);
-            let per = rows_per_tile(d.n_rows, g);
-            let mut r = 0;
-            while r < d.n_rows {
-                let n = per.min(d.n_rows - r);
+            for (r, n) in row_tiles(d.n_rows, g) {
                 if n * g > AttnShape::Decode48.max_vecs() {
                     prompt_tiles += 1;
                     let cells = u64::from(d.pos0 + r + n - from);
                     prompt_cells += cells;
                     longest = longest.max(cells);
                 }
-                r += n;
             }
         }
         for s in &self.sliding {
@@ -1151,10 +1143,7 @@ impl Planner {
         );
         for (i, d) in self.dense.iter().enumerate().filter(|(_, d)| !d.alone) {
             let from = shares.iter().find(|s| s.members.contains(&i)).map_or(0, |s| s.cells);
-            let per = rows_per_tile(d.n_rows, g);
-            let mut r = 0;
-            while r < d.n_rows {
-                let n = per.min(d.n_rows - r);
+            for (r, n) in row_tiles(d.n_rows, g) {
                 let last = d.pos0 + r + n - 1;
                 let wanted = if n * g > AttnShape::Decode48.max_vecs() {
                     prompt_pieces
@@ -1173,7 +1162,6 @@ impl Planner {
                     None,
                     None,
                 );
-                r += n;
             }
         }
         // Sliding-window prompt rows: tiles of rows read their windows together through the
@@ -1524,8 +1512,22 @@ fn window_start(pos: u32, window: u32) -> u32 {
     (pos + 1).saturating_sub(window)
 }
 
+/// The tiles of the `n_rows` rows of a prompt of `g` query heads a KV head, as (first row, rows):
+/// as many as [`rows_per_tile`] makes, and as equal as they can be, the longer ones first. (With
+/// full tiles and a rest, 512 rows of 6 heads were 24 tiles of 21 rows and one of 8. Its 48
+/// vectors are a decode shape's, so a few blocks read the whole context for it in a launch of
+/// their own: with 27 000 cells behind them, half as much again as the other tiles took on two
+/// cards.)
+fn row_tiles(n_rows: u32, g: u32) -> impl Iterator<Item = (u32, u32)> {
+    let tiles = n_rows.div_ceil(rows_per_tile(n_rows, g).max(1)).max(1);
+    let (rows, longer) = (n_rows / tiles, n_rows % tiles);
+    (0..tiles)
+        .map(move |t| (t * rows + t.min(longer), rows + u32::from(t < longer)))
+        .filter(|(_, n)| *n > 0)
+}
+
 /// Rows per tile of a window: all of them while the vectors fit a decode shape (up to 48),
-/// otherwise tiles of up to 128 vectors (the prompt kernel), as equal as they can be.
+/// otherwise as many as make the fewest tiles of up to 128 vectors (the prompt kernel).
 fn rows_per_tile(n_rows: u32, g: u32) -> u32 {
     if n_rows * g <= 48 {
         return n_rows;
@@ -1978,8 +1980,7 @@ mod tests {
             let plan = planner.finish();
             let want_rows: Vec<Want> = (0..rows).map(|i| window(0, hist + i)).collect();
             check(&plan, &geo, &entries, &want_rows);
-            // The converted pieces of each tile of the prompt kernel (a last tile of 8 rows,
-            // 48 vectors, of the step of 512 rows is a decode shape's).
+            // The converted pieces of each tile: all are the prompt kernel's.
             let mut tiles = std::collections::BTreeMap::<u32, u32>::new();
             for (shape, range) in &plan.groups {
                 let items = plan.items[range.clone()].iter();
@@ -1989,17 +1990,41 @@ mod tests {
                     }
                 }
             }
-            let per = rows_per_tile(rows, geo.q_per_kv);
-            let prompt_tiles = (0..rows)
-                .step_by(per as usize)
-                .filter(|r| per.min(rows - r) * geo.q_per_kv > AttnShape::Decode48.max_vecs())
-                .count();
-            assert_eq!(tiles.len(), prompt_tiles);
+            assert_eq!(tiles.len(), row_tiles(rows, geo.q_per_kv).count());
             assert!(
                 tiles.values().all(|&n| n == want),
                 "{sms} SMs, {kv_heads} heads, {hist} cells: {tiles:?}"
             );
         }
+    }
+
+    /// The tiles of a prompt's rows cover them once and differ by one row at most, so that no
+    /// short last tile goes to a decode kernel, whose few blocks would read the whole context in
+    /// a launch of their own.
+    #[test]
+    fn the_tiles_of_a_prompts_rows_are_as_equal_as_they_can_be() {
+        for g in [1, 4, 6, 8, 12, 16] {
+            for rows in 1..=1100u32 {
+                let tiles: Vec<(u32, u32)> = row_tiles(rows, g).collect();
+                let mut at = 0;
+                for (first, n) in &tiles {
+                    assert_eq!(*first, at, "{rows} rows of {g}");
+                    at += n;
+                }
+                assert_eq!(at, rows);
+                let (least, most) = (tiles.last().unwrap().1, tiles[0].1);
+                assert!(most - least <= 1 && most * g <= 128, "{rows} rows of {g}: {tiles:?}");
+                if tiles.len() > 1 {
+                    let short = AttnShape::Decode48.max_vecs();
+                    assert!(least * g > short, "{rows} rows of {g}: {tiles:?}");
+                }
+            }
+        }
+        assert_eq!(row_tiles(512, 6).map(|t| t.1).collect::<Vec<_>>(), {
+            let mut want = vec![21; 12];
+            want.extend([20; 13]);
+            want
+        });
     }
 
     /// A cut of fewer pieces than the budget's must be a tenth cheaper: on 46 multiprocessors
@@ -2029,10 +2054,10 @@ mod tests {
     }
 
     /// The planner gives `prompt_pieces` the longest of a step's tiles: on 46 multiprocessors
-    /// with one KV head, the 24 tiles of the prompt kernel of 512 rows after a short history read
-    /// 149 to 632 cells at 128, the longest more than 1.5 times the mean, so they keep the budget's
-    /// 3 pieces (a tile as many as its entries allow), where the cost alone takes 1 (measured 6 to
-    /// 10 % slower on the RTX 4070).
+    /// with one KV head, the 25 tiles of 512 rows after a short history read 149 to 640 cells at
+    /// 128, the longest more than 1.5 times the mean, so they keep the budget's 3 pieces (a tile
+    /// as many as its entries allow), where the cost alone takes 1 (measured 6 to 10 % slower on
+    /// the RTX 4070).
     #[test]
     fn a_wide_step_after_a_short_history_keeps_the_pieces_of_the_budget() {
         for format in [CacheFormat::Q5, CacheFormat::Q8] {
@@ -2064,7 +2089,7 @@ mod tests {
                         }
                     }
                 }
-                assert_eq!(tiles.len(), 24, "{format:?} at {hist} cells");
+                assert_eq!(tiles.len(), 25, "{format:?} at {hist} cells");
                 for (pieces, cells) in tiles.values() {
                     assert_eq!(
                         *pieces,

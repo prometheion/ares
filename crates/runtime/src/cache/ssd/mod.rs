@@ -249,6 +249,13 @@ impl SsdConfig {
         RESERVE * durable.page_room()
     }
 
+    /// What [`SsdConfig::transit_ram`] and [`SsdConfig::floor_pages`] come to for a model whose
+    /// checkpoint takes `state` bytes and whose page `page` over all devices, for a plan made
+    /// before the model is built: without the padding of a block for each device.
+    pub fn planned_ram(state: u64, page: u64) -> u64 {
+        STATE_BUFFERS as u64 * state + RESERVE * page
+    }
+
     /// The engine's own numbers for a store in `dir` of at most `max_bytes`.
     pub fn new(dir: impl Into<PathBuf>, max_bytes: u64) -> Self {
         Self {

@@ -10,6 +10,7 @@ use ares_runtime::Split;
 
 use super::super::load::{DeviceWeights, MixerW};
 use super::super::placement::Placement;
+use super::super::steps::most_groups;
 use super::{AttentionAt, IndexAt, Options, RecurrentAt, geometry, mtp, partial_state_bytes};
 use crate::blocks::indexer::{self, Indexer, MAX_PIECES};
 use crate::blocks::kv;
@@ -68,6 +69,9 @@ pub(crate) struct Scratch {
     pub(crate) v: u64,
     pub(super) rope: u64,
     pub(super) act_q: u64,
+    /// The bytes of `act_q`, whose rest behind the codes and scales of a step's rows is lent to
+    /// the products (`ares_cuda::Lent`).
+    pub(super) act_q_bytes: u64,
     pub(super) act_h: u64,
     pub(super) picked: u64,
     pub(super) logits: u64,
@@ -323,18 +327,17 @@ impl Scratch {
         // The decode kernels in several launches (`Part::in_batches`) read the rows in batches
         // of `MAX_BATCH`, each batch with its scales behind it: room for the last, partial one
         // as for a whole batch, and for the padding between the batches.
-        s.act_q = take(
-            B::Kernels::quantized_activation_bytes(
-                widest as u32,
-                opts.max_rows.next_multiple_of(MAX_BATCH),
-            )
-            .max(B::Kernels::quantized_activation_bytes(
-                d as u32,
-                opts.logit_rows.next_multiple_of(MAX_BATCH),
-            ))
-            .max(mtp.map_or(0, |sizes| sizes.act_q))
-                + 256,
-        );
+        s.act_q_bytes = B::Kernels::quantized_activation_bytes(
+            widest as u32,
+            opts.max_rows.next_multiple_of(MAX_BATCH),
+        )
+        .max(B::Kernels::quantized_activation_bytes(
+            d as u32,
+            opts.logit_rows.next_multiple_of(MAX_BATCH),
+        ))
+        .max(mtp.map_or(0, |sizes| sizes.act_q))
+            + 256;
+        s.act_q = take(s.act_q_bytes);
         s.act_h = take(
             B::Kernels::prefill_activation_bytes(
                 PrefillPath::F16,
@@ -384,7 +387,8 @@ impl Scratch {
 /// segments, and a token and four positions per row.
 pub(super) fn group_bytes(placement: &Placement, opts: &Options, max_slots: u32) -> u64 {
     if placement.split != Split::Single && opts.pipeline_rows > 0 {
-        let groups = u64::from(opts.max_rows.div_ceil(opts.pipeline_rows));
+        let (groups, _) = most_groups(placement.split, opts.pipeline_rows, opts.max_rows);
+        let groups = u64::from(groups);
         let rows = u64::from(opts.max_rows);
         (groups * (96 + 32 * u64::from(max_slots)) + 24 * rows).next_multiple_of(64)
     } else {
@@ -411,10 +415,8 @@ pub(super) fn plan_bytes<B: Gpu>(
         survey.attention_at.iter().flatten().map(|a| (a.geo, a.kv.window, a.kv.ring)).collect();
     geos.sort_unstable_by_key(|(geo, window, ring)| (geo.kv_heads, *window, *ring));
     geos.dedup_by_key(|(geo, window, ring)| (geo.kv_heads, *window, *ring));
-    let groups = match (placement.split, opts.pipeline_rows) {
-        (Split::Single, _) | (_, 0) => 1,
-        (_, per) => u64::from(opts.max_rows.div_ceil(per)),
-    };
+    let (groups, _) = most_groups(placement.split, opts.pipeline_rows, opts.max_rows);
+    let groups = u64::from(groups);
     let alone = opts.window_rows.max(slots);
     let mean = opts.kv.0.has_mean() || opts.kv.1.has_mean();
     let plan = |geo: &CacheGeometry, window: Option<u32>| {
