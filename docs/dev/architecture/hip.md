@@ -153,7 +153,8 @@ layer then has one event and no wait. The price is two small copies a layer in t
 go in two copies, since one of more than 16 KB would have the step wait for the copy engine. **No card has
 run it yet.**
 
-What can still wait beside a step: a stream of the expert store behind a copy of the copy engine (an
+What can still wait beside a step: the copies behind layers recorded as graphs (`ARES_TEST_HIP_GRAPHS=1`),
+since they follow the launch of a piece; a stream of the expert store behind a copy of the copy engine (an
 upload of an expert, for as long as it takes), a drafter on a stream of its own (DFlash2), and the copies
 and predictions of a prompt's wide steps, whose kernels are long. `GPU_MAX_HW_QUEUES=1` in the environment
 puts all streams into one queue, where nothing can take the pipe, but an upload then holds the step.
