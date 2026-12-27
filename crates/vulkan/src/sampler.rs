@@ -58,7 +58,6 @@ use ares_sampler::{
 
 use crate::device::Device;
 use crate::error::{Error, Result};
-use crate::kernels::parallel_map;
 use crate::memory::DevicePtr;
 use crate::module::{Args, Lazy};
 use crate::stream::Stream;
@@ -511,7 +510,7 @@ impl SamplerKernels {
         if set.device.physical().quantized_unsupported.is_none() {
             all.extend(set.drafts());
         }
-        parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
+        crate::module::make_all(&self.0.device, &all)
     }
 
     /// The scratch memory of a batch of up to `rows` rows: the rows' state, the lists of the

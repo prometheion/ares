@@ -275,7 +275,8 @@ impl Layouts {
             .filter(|t| types.contains(&t.ty))
             .flat_map(|t| std::iter::once(&t.repack).chain(self.usable(t)))
             .collect();
-        super::parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
+        let Some(first) = all.first().copied() else { return Ok(()) };
+        crate::module::make_all(first.device(), &all)
     }
 
     /// The product kernels of a type that this device can run.

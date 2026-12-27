@@ -280,7 +280,7 @@ impl Quantized {
         let wanted: Vec<&Weight> = self.types.iter().filter(|w| types.contains(&w.ty)).collect();
         let mut all: Vec<&Arc<Lazy>> = wanted.iter().flat_map(|w| w.functions.iter()).collect();
         all.extend(self.exact.iter().filter(|e| types.contains(&e.ty)).flat_map(|e| &e.functions));
-        crate::kernels::parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
+        crate::module::make_all(self.tables.device(), &all)
     }
 
     /// The device address of the codebooks.
@@ -665,6 +665,44 @@ mod tests {
         // Every weight type of a GGUF file that is not an integer or f64.
         for ty in ares_core::ggml_type::ALL_TYPES {
             assert_eq!(has_fast_matvec(ty), ty.is_weight(), "{ty}");
+        }
+    }
+
+    /// On a device without narrow warps every kernel of a type is made once, even where its
+    /// family is made on all cores.
+    #[test]
+    fn the_kernels_of_a_type_are_each_made_once() {
+        if std::env::var_os("ARES_TEST_VULKAN").is_none() {
+            eprintln!("skipped: set ARES_TEST_VULKAN=1 to run the tests that open GPUs");
+            return;
+        }
+        for ordinal in crate::test_devices().expect("the Vulkan loader") {
+            let device = Device::open(ordinal).expect("open device");
+            if !device.physical().narrow_widths.is_empty() {
+                continue;
+            }
+            let quantized = Quantized::load(&device).expect("load weight kernels");
+            let covered: usize = quantized
+                .types
+                .iter()
+                .filter(|w| w.ty == GgmlType::Q4_K)
+                .map(|w| w.functions.len())
+                .sum::<usize>()
+                + quantized
+                    .exact
+                    .iter()
+                    .filter(|e| e.ty == GgmlType::Q4_K)
+                    .map(|e| e.functions.len())
+                    .sum::<usize>();
+            let (before, _) = device.pipelines_made();
+            quantized.prepare(&[GgmlType::Q4_K]).expect("prepare weight kernels");
+            let (after, _) = device.pipelines_made();
+            assert_eq!(
+                after - before,
+                covered as u64,
+                "{}: pipelines made for Q4_K",
+                device.info().name
+            );
         }
     }
 

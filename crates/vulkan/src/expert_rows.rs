@@ -518,7 +518,7 @@ impl ExpertRowKernels {
                 all.extend(t.down.iter().map(|(_, lazy)| lazy));
             }
         }
-        crate::kernels::parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
+        crate::module::make_all(&self.device, &all)
     }
 
     /// The kernels in narrow warps for experts of `shape` (the activations', gate and up's, and

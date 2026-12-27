@@ -717,6 +717,11 @@ impl std::fmt::Debug for Lazy {
 }
 
 impl Lazy {
+    /// The device this kernel is made on.
+    pub(crate) fn device(&self) -> &Device {
+        &self.device
+    }
+
     pub(crate) fn new(device: &Device, image: &'static [u8]) -> std::sync::Arc<Self> {
         Self::with(device, Forms { wide: image, narrow: None }, Lanes::Device)
     }
@@ -803,7 +808,10 @@ impl Lazy {
         }
         let made = match self.lanes {
             Lanes::Device => {
-                let like = self.like.as_ref().map(|first| first.get()).transpose()?;
+                let like = match self.device.physical().narrow_widths.is_empty() {
+                    true => None,
+                    false => self.like.as_ref().map(|first| first.get()).transpose()?,
+                };
                 warped(&self.device, self.forms, &[], like)?
             }
             Lanes::Narrow => narrowed(&self.device, self.forms.wide)?,
@@ -811,6 +819,24 @@ impl Lazy {
         };
         Ok(self.cell.get_or_init(|| made))
     }
+}
+
+/// Makes the pipelines of `all` on all cores. Where the device has narrow warps, the first of each
+/// family comes before the others, which ask it for their width: made side by side, several
+/// threads would each make it.
+pub(crate) fn make_all(device: &Device, all: &[&std::sync::Arc<Lazy>]) -> Result<()> {
+    if !device.physical().narrow_widths.is_empty() {
+        let mut firsts: Vec<&std::sync::Arc<Lazy>> = Vec::new();
+        for lazy in all {
+            if let Some(like) = &lazy.like
+                && !firsts.iter().any(|first| std::sync::Arc::ptr_eq(first, like))
+            {
+                firsts.push(like);
+            }
+        }
+        crate::kernels::parallel_map(&firsts, |lazy| lazy.get().map(|_| ()))?;
+    }
+    crate::kernels::parallel_map(all, |lazy| lazy.get().map(|_| ())).map(|_| ())
 }
 
 #[cfg(test)]

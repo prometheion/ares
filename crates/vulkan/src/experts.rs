@@ -630,7 +630,7 @@ impl ExpertKernels {
             }
         }
         self.quantized.prepare(&[GgmlType::F32])?;
-        crate::kernels::parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
+        crate::module::make_all(&self.device, &all)
     }
 
     /// The most times a workgroup polls for a missing expert or the host's sums

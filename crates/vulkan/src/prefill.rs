@@ -518,7 +518,8 @@ impl Prefill {
             .filter(|(ty, ..)| types.contains(ty))
             .flat_map(|(_, _, exact, flush)| std::iter::once(exact).chain(flush))
             .collect();
-        crate::kernels::parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
+        let Some(first) = all.first().copied() else { return Ok(()) };
+        crate::module::make_all(first.device(), &all)
     }
 
     /// Whether f16 products run as fast with f32 accumulation as with f16 accumulation.

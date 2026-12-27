@@ -66,7 +66,7 @@ use ares_core::GgmlType;
 
 use crate::device::Device;
 use crate::error::{Error, Result};
-use crate::kernels::{Kernels, grid_1d, parallel_map};
+use crate::kernels::{Kernels, grid_1d};
 use crate::memory::DevicePtr;
 use crate::module::{Args, Function, Lazy};
 use crate::stream::Stream;
@@ -813,7 +813,7 @@ impl LayerKernels {
             &d.commit_f32,
             &d.commit_f16,
         ];
-        parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
+        crate::module::make_all(&self.device, &all)
     }
 
     fn grid(&self, groups: u32) -> [u32; 3] {
