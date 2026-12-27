@@ -111,4 +111,4 @@ the release's notes.
 - The user documents recommend `--cache` for agents and long conversations, and say what it costs (#559)
 - The results of 0.1.0 against Strata and llama.cpp, for one request and four agents (#560)
 - The results of 0.1.0 on an RTX 5060 Ti against Strata and llama.cpp, over the RAM each engine gets (#575)
-- `tools/turing-kit/run.py` checks and times the kernels on an RTX 20 or GTX 16 card and packs the result to send (#0)
+- `tools/turing-kit/run.py` checks and times the kernels on an RTX 20 or GTX 16 card and packs the result to send (#578)
