@@ -153,7 +153,7 @@ That lies within what the two runs above differ by, so one run shows no cost and
 **The same tokens.** `a_tier_past_the_devices_memory_changes_no_token_on_vulkan` runs a made-up
 mixture on an RTX 4070 with every miss uploaded, once with all of the tier in memory the card reaches and once
 with 286 of its 384 slots in ordinary RAM: the same answers to short prompts and to one of 300
-tokens read layer by layer, with 1121 experts uploaded through staging. The same holds where the
+tokens read layer by layer, with about 1120 experts uploaded through staging. The same holds where the
 driver allocates the tier's memory, as on AMD's cards (`ARES_TEST_VULKAN_HOST_PAGES=allocated`).
 
 ## Not measured

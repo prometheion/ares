@@ -294,8 +294,12 @@ cap (`PinnedRam::cap_visible`) for what the devices reach.
   (`PinnedRam::experts_visible_most`, `ExpertStore::set_visible_target`) with its coldest experts,
   as ever, and takes an ordinary one for it before the next steps.
 - *Under pressure.* The machine's watch counts both kinds. Ordinary pieces are given back first
-  and taken last. A piece stays what it is while it is held: when the cap has room again, ordinary
-  pieces are not exchanged for others, which would read their experts from the drive again.
+  and taken last. Where K and V already want more of the devices' memory than the tier can give,
+  ordinary pieces still go to the machine: a tier stuck in the devices' memory alone tells the books
+  no floor (`ExpertStore::ram_floor`). K and V that lack only the devices' memory take no ordinary
+  piece from it (`PinnedRam::short_of_limit`). A piece stays what it is while it is held: when the
+  cap has room again, ordinary pieces are not exchanged for others, which would read their experts
+  from the drive again.
 - *The CPU and the reader* use an ordinary piece as any other.
 - *The devices never get an address in one.* Every address in the tier that a device gets comes
   from `HostRegion::for_device`, which refuses an ordinary piece (and `ares_vulkan` refuses memory

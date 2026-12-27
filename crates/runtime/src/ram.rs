@@ -294,7 +294,8 @@ impl Books {
 
     /// The part of it that lies in memory the devices reach.
     fn experts_floor_visible(&self) -> u64 {
-        self.experts_floor().saturating_sub(self.ordinary)
+        // The part it cannot work without is its staging, which is never ordinary memory.
+        self.experts_floor.max(self.experts_stuck.saturating_sub(self.ordinary))
     }
 
     /// The prompt cache's floor, never more than it can use: its checkpoint
@@ -1192,6 +1193,16 @@ impl PinnedRam {
         let books = self.books();
         let visible = books.visible.saturating_sub(books.used_visible());
         books.limit.saturating_sub(books.used()).min(visible)
+    }
+
+    /// Of the `short` bytes that a booking of memory the devices reach lacks, those that the limit
+    /// of all memory lacks too. The others are the cap's alone ([`PinnedRam::cap_visible`]):
+    /// ordinary memory the tier gives back is no help with them.
+    pub fn short_of_limit(&self, short: u64) -> u64 {
+        let books = self.books();
+        let room = books.limit.saturating_sub(books.used());
+        let visible = books.visible.saturating_sub(books.used_visible());
+        short.saturating_sub(room.saturating_sub(visible))
     }
 
     /// Locks the chunks that checkpoint places `places` lie in on every device
@@ -2175,6 +2186,97 @@ mod tests {
         ram.unbook_experts(User::Ordinary, 30 * MIB);
         assert_eq!(ram.experts(), 0);
         assert_eq!(ram.cache_allowance(), (60 - 10 - 12 - 20) * MIB);
+    }
+
+    /// What the tier cannot give of the devices' memory is its staging and what it found stuck
+    /// there, however much ordinary memory lies beside: the conversations kept above the tier do
+    /// not take that room.
+    #[test]
+    fn ordinary_memory_does_not_hide_the_tiers_floor_in_the_devices_memory() {
+        for ordinary in [0, 600] {
+            let ram = PinnedRam::new(900 * MIB);
+            ram.cap_visible(200 * MIB);
+            ram.want_cache(500 * MIB, 5 * MIB, 0);
+            ram.want_experts(800 * MIB, 20 * MIB);
+            ram.book_experts(50 * MIB).unwrap();
+            if ordinary > 0 {
+                ram.book_ordinary(ordinary * MIB).unwrap();
+            }
+            ram.set_kept(Kept { conversations: 1, own: 400 * MIB, ..Kept::default() });
+            assert_eq!(ram.experts_visible_most(), Some(20 * MIB), "{ordinary}");
+            ram.experts_floor(ram.experts());
+            assert_eq!(ram.experts_visible_most(), Some(50 * MIB), "{ordinary}");
+        }
+    }
+
+    /// K and V that lack only the devices' memory ask the tier for no ordinary memory.
+    #[test]
+    fn what_the_cap_alone_lacks_is_not_asked_of_ordinary_memory() {
+        let ram = PinnedRam::new(100 * MIB);
+        assert_eq!(ram.short_of_limit(7 * MIB), 7 * MIB, "no cap");
+        ram.cap_visible(60 * MIB);
+        ram.want_experts(90 * MIB, MIB);
+        ram.book_experts(60 * MIB).unwrap();
+        ram.book_ordinary(30 * MIB).unwrap();
+        // 10 MiB are free of the limit, none under the cap.
+        for (bytes, lacks) in [(8, 0), (10, 0), (12, 2)] {
+            let short = ram.book_context(bytes * MIB).unwrap_err();
+            assert_eq!((short, ram.short_of_limit(short)), (bytes * MIB, lacks * MIB));
+        }
+        // 20 free under the cap, 10 of the limit.
+        ram.release_experts(20 * MIB);
+        ram.book_ordinary(20 * MIB).unwrap();
+        let short = ram.book_context(12 * MIB).unwrap_err();
+        assert_eq!((short, ram.short_of_limit(short)), (2 * MIB, 2 * MIB));
+    }
+
+    /// K and V hold the devices' memory down to the tier's staging while another program grows:
+    /// the tier gives its ordinary memory back all the same. The hook does what the store and
+    /// `Flow::follow_ram` do (`tests/expert_ordinary.rs` has the store's part).
+    #[test]
+    fn a_tier_starved_of_the_devices_memory_still_gives_the_machine_its_ordinary_memory() {
+        const STAGING: u64 = 256 * MIB;
+        let (sim, machine) = Sim::new(32 * GIB, 2 * GIB);
+        let ram = sim.engine(&machine, 32 * GIB, GIB);
+        ram.cap_visible(12 * GIB);
+        ram.want_cache(2 * GIB, 128 * MIB, 0);
+        ram.on_experts(|ram, allowance| {
+            let reached = || ram.experts() - ram.experts_ordinary();
+            let most = ram.experts_visible_most().unwrap();
+            while ram.experts() > allowance || reached() > most {
+                let over = ram.experts() > allowance;
+                if reached() > STAGING && (reached() > most || ram.experts_ordinary() == 0) {
+                    ram.release_experts(PIECE);
+                } else if over && ram.experts_ordinary() > 0 {
+                    ram.unbook_experts(User::Ordinary, PIECE);
+                } else {
+                    // `ExpertStore::ram_floor`.
+                    if over {
+                        ram.experts_floor(ram.experts());
+                    }
+                    break;
+                }
+            }
+            while ram.experts() + PIECE <= allowance.min(20 * GIB) {
+                let there = reached() + PIECE <= most && ram.book_experts(PIECE).is_ok();
+                if !there && ram.book_ordinary(PIECE).is_err() {
+                    break;
+                }
+            }
+        });
+        ram.want_experts(20 * GIB, STAGING);
+        ram.set_context_target(11 * GIB);
+        sim.run(&machine, 20_000);
+        assert!(ram.experts_visible_most().unwrap() < STAGING, "both bounds, later");
+        let before = ram.experts();
+        assert!(ram.experts_ordinary() > 15 * GIB, "{}", ram.experts_ordinary());
+        for _ in 0..60 {
+            sim.others.fetch_add(18 * GIB / 60, Ordering::SeqCst);
+            sim.run(&machine, 50);
+        }
+        sim.run(&machine, 20_000);
+        assert!(ram.experts() + 6 * GIB < before, "{} of {before}", ram.experts());
+        assert!(sim.available() >= machine.headroom(), "{}", sim.available());
     }
 
     /// An engine that follows the machine asks for the tier's part past the cap too, and for no

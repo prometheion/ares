@@ -122,6 +122,38 @@ fn the_tier_gives_the_devices_memory_back_and_goes_on_in_ordinary_memory() {
     steps(&mut rig);
 }
 
+/// K and V want more of the devices' memory than the tier can give, and the machine wants memory
+/// back beside them: the ordinary pieces go to the machine, and what the tier is stuck with of the
+/// devices' memory alone is not told as its floor.
+#[test]
+fn ordinary_memory_goes_to_the_machine_when_no_piece_the_devices_reach_can() {
+    let (mut rig, _) = rig_capped(4, 4, false);
+    steps(&mut rig);
+    let whole = rig.store.ram_bytes().0;
+    rig.store.set_ram_target(whole);
+    rig.store.set_visible_target(Some(0));
+    rig.store.shrink_ram(Duration::ZERO).unwrap();
+    drop(rig.store.take_released());
+    let ordinary = rig.store.ordinary_slots().1;
+    assert!(rig.store.ram_is_over() && ordinary > 0);
+    assert_eq!((rig.store.ram_at_floor(), rig.store.ram_floor()), (true, None));
+    // One piece, then all of it.
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let told = heard.clone();
+    rig.store.on_shrink(Box::new(move |shrink| told.lock().unwrap().push(shrink.visible)));
+    rig.store.set_ram_target(rig.store.ram_bytes().0 - 1);
+    assert_eq!(rig.store.shrink_ram(Duration::ZERO).unwrap(), 1);
+    assert_eq!((rig.store.ram_at_floor(), rig.store.ram_floor()), (true, None));
+    rig.store.set_ram_target(1);
+    assert!(rig.store.shrink_ram(Duration::ZERO).unwrap() > 0);
+    assert_eq!(*heard.lock().unwrap(), [false, false], "to the machine, not to K and V");
+    drop(rig.store.take_released());
+    let held = rig.store.ram_bytes().0;
+    assert!(rig.store.ordinary_slots().1 < ordinary);
+    assert_eq!(rig.store.ram_floor(), Some(held), "now it has nothing more to give");
+    steps(&mut rig);
+}
+
 /// A fill starts more uploads at once than staging holds: those for which there is no room wait, and
 /// all it meant for VRAM gets there.
 #[test]

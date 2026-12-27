@@ -452,8 +452,8 @@ impl<B: MixtureGpu> Flow<B> {
             self.fail();
         }
         drop(feed.store.take_released());
-        if feed.store.ram_at_floor() {
-            ram.experts_floor(feed.store.ram_bytes().0);
+        if let Some(floor) = feed.store.ram_floor() {
+            ram.experts_floor(floor);
         }
         let begun = Instant::now();
         while begun.elapsed() < GROW_SLICE && !feed.store.in_step() {
@@ -1267,7 +1267,10 @@ impl<B: MixtureGpu> Yield for TierYield<'_, B> {
         // The tier gives up what its allowance no longer has room for. It tries again what it
         // found busy before: what is free now goes.
         let store = &mut self.feed.store;
-        let allowance = tier_target(ram.experts_allowance(), store.ram_bytes().0, short, self.past);
+        // Where only the devices' memory is short, no ordinary piece goes for it.
+        let short_of_all = ram.short_of_limit(short);
+        let held = store.ram_bytes().0;
+        let allowance = tier_target(ram.experts_allowance(), held, short_of_all, self.past);
         store.set_ram_target(allowance);
         // Of the memory the devices reach likewise: K and V need that, and no other helps them.
         let visible = ram
@@ -1278,8 +1281,8 @@ impl<B: MixtureGpu> Yield for TierYield<'_, B> {
         let given = store.shrink_ram(FAR_SHRINK_WAIT).map_err(|e| invalid(e.to_string()))?;
         self.gave += given;
         drop(store.take_released());
-        if store.ram_at_floor() {
-            ram.experts_floor(store.ram_bytes().0);
+        if let Some(floor) = store.ram_floor() {
+            ram.experts_floor(floor);
         }
         // Nothing more comes from the tier: it holds no more than its allowance, or has
         // nothing left it can give.
@@ -1302,8 +1305,8 @@ impl<B: MixtureGpu> Yield for TierYield<'_, B> {
             store.retry_floor();
             store.shrink_ram(FAR_SHRINK_WAIT).map_err(|e| invalid(e.to_string()))?;
             drop(store.take_released());
-            if store.ram_at_floor() {
-                ram.experts_floor(store.ram_bytes().0);
+            if let Some(floor) = store.ram_floor() {
+                ram.experts_floor(floor);
             }
         }
         Ok(())

@@ -270,6 +270,14 @@ impl<D: SlotDevice> ExpertStore<D> {
         self.pieces.at_floor
     }
 
+    /// What the tier holds, where that is more than it may and it has nothing left to give: its
+    /// floor for now ([`crate::PinnedRam::experts_floor`]). `None` where it lacks only what it
+    /// should give of the devices' memory: that part can give no more, the rest still can.
+    pub fn ram_floor(&self) -> Option<u64> {
+        let held = self.region.locked_bytes() as u64;
+        (self.pieces.at_floor && held > self.pieces.target).then_some(held)
+    }
+
     /// Forgets that the tier found nothing more to give: it tries again at
     /// the next [`ExpertStore::shrink_ram`]. A slot that was busy (on its way
     /// somewhere, or set aside) may be free since, so the floor the tier found
@@ -393,11 +401,19 @@ impl<D: SlotDevice> ExpertStore<D> {
         let mut given = 0;
         let mut kept = HashSet::new();
         let before = self.region.locked_bytes() as u64;
-        let visible = self.visible_bytes() > self.pieces.visible_target;
+        let reached = self.visible_bytes();
+        let over = reached > self.pieces.visible_target;
         while self.ram_is_over() {
-            // A piece the devices reach where they lack one, else an ordinary one first.
-            let visible = self.visible_bytes() > self.pieces.visible_target;
-            let Some(piece) = self.piece_to_release(&kept, visible) else {
+            // A piece the devices reach where they lack one, else an ordinary one first: also when
+            // none of theirs can go and the whole tier holds more than it may.
+            let mut piece = None;
+            if self.visible_bytes() > self.pieces.visible_target {
+                piece = self.piece_to_release(&kept, true);
+            }
+            if piece.is_none() && self.region.locked_bytes() as u64 > self.pieces.target {
+                piece = self.piece_to_release(&kept, false);
+            }
+            let Some(piece) = piece else {
                 self.pieces.at_floor = true;
                 break;
             };
@@ -412,6 +428,7 @@ impl<D: SlotDevice> ExpertStore<D> {
             }
         }
         self.pieces.shrinking = false;
+        let visible = over && self.visible_bytes() < reached;
         if given > 0
             && let Some(f) = &mut self.on_shrink
         {
