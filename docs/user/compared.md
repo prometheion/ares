@@ -20,9 +20,9 @@ Strata and Basalt change fast. Measurements against older builds say which build
 ## Speed for one request: where Ares is behind
 
 Where the experts mostly fit in VRAM and RAM, and against Basalt, Ares is not the fastest engine for
-one request at a time. In the runs of 0.1.0 it was ahead of Strata where a part of the experts lies on
-the SSD. On the 27B over two cards it decoded faster than llama.cpp and read prompts 8 % slower
-([results.md](results.md#the-first-release)).
+one request at a time. Ares has no kernels made for the RTX 50 yet. In the runs of 0.1.0 it was
+ahead of Strata where a part of the experts lies on the SSD. On the 27B over two cards it decoded
+faster than llama.cpp and read prompts 8 % slower ([results.md](results.md#the-first-release)).
 
 - **Strata 0.2.44 with all the RAM it wants**, on one RTX 5060 Ti 16 GB (2026-12-27, Ares e5c733a5 without `--ram`,
   prompts of 32K; [results.md](results.md#one-rtx-5060-ti-against-the-ram)): on Qwen4-35B-A3B Q8 Strata decodes at 75.7
@@ -101,13 +101,14 @@ program, median of 6 runs; [results-2026-11.md](../dev/experiments/results-2026-
 Neither Strata nor Basalt was measured on this machine and file.
 
 **Against Strata, four agents over the RAM** (machine E, one RTX 5060 Ti 16 GB, 2026-12-27, Ares e5c733a5, Strata 0.2.44,
-512K of context, turns a minute and in brackets the GiB of RAM held;
+512K of context; in the rows with a budget a program held the rest of the RAM: 24, 34 and 46 GiB were free. Turns a
+minute and in brackets the GiB of RAM held;
 [results.md](results.md#one-rtx-5060-ti-against-the-ram)):
 
 | RAM budget | Qwen4-35B-A3B Q8, Ares / Strata | Flash-Next IQ2_XS, Ares / Strata |
 | --- | ---: | ---: |
 | 20 GiB | 12.5 (20) / 2.0 (22) | 8.8 (20) / 1.0 (20) |
-| 28 GiB | 13.1 (28) / 8.5 (29) | 10.0 (28) / 4.2 (29) |
+| 28 GiB | 13.4 (28) / 8.9 (29) | 10.0 (28) / 4.2 (29) |
 | 40 GiB | 13.4 (28) / 10.5 (33) | 9.2 (34) / 10.8 (36) |
 | its own choice | 13.5 (28) / 11.3 (44) | 9.2 (32) / 11.8 (42) |
 

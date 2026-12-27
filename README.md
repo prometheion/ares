@@ -58,7 +58,8 @@ same day. With a smaller quant that fits, Strata is ahead of Ares.
 more setups.
 
 How much RAM that takes, on one RTX 5060 Ti 16 GB: the turns a minute of the same four agents, and in brackets
-the RAM the engine holds for them. For the 20 GiB budgets the machine had 24 GiB of RAM free.
+the RAM the engine holds for them. For the 20 GiB budgets a program held the rest of the
+machine's 64 GB, so that 24 GiB were free, as on a PC with 32 GB.
 
 | | Ares, 20 GiB budget | Strata, 20 GiB budget | Strata, its own choice |
 | --- | ---: | ---: | ---: |

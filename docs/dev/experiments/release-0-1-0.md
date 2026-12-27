@@ -83,12 +83,13 @@ Means of the runs that count; each run's own number in brackets.
 
 An RTX 5060 Ti 16 GB (PCIe 4.0 x4), a Core Ultra 5 235HX with 14 cores, 62 GiB of RAM, one Samsung 990 1 TB, NVIDIA driver
 620.85.02, Linux 7.4. Ares e5c733a5 built for class 12.0, with no kernels made for it; Strata 0.2.44 (engines 0.1.94);
-llama.cpp b13712. Exclusive runs again, each pair in the order A B and later B A. All 50 runs count.
+llama.cpp b13712. Exclusive runs again, each pair in the order A B and later B A. All 62 runs count.
 
-- A program that page-locks RAM ran beside the rows of 20, 28 and 40 GiB (35, 26 and 14 GiB of it). It takes 77 to 95 MiB of
-  VRAM, the same for both engines and not in the table.
+- A program that page-locks RAM ran beside the rows of 20, 28 and 40 GiB (35, 26 and 14 GiB of it). It takes 52 to 95 MiB of
+  VRAM (52 at 40 GiB, 77 at 28, 95 at 20), the same for both engines and not in the table.
 - `strata@one` is one slot of 512K with the MTP block and 14, 21 or 33 GiB for experts; by its own choice it has no
-  such limit and `--kv-resident 32768`. `-auto` adds `--prefill auto`.
+  such limit and `--kv-resident 32768`. `-auto` adds `--prefill auto` on the 35B,
+  which has 4096 otherwise; Flash-Next always has `auto`.
 - `ares@none` and `ares@mtp` name the drafter; `ares` alone drafts as its first load decided.
 - `llama@dflash2` drafts up to 7 tokens with DFlash2 in Q4_K_M; `llama@none` does not draft. K and V in q8.
 
@@ -105,14 +106,26 @@ llama.cpp b13712. Exclusive runs again, each pair in the order A B and later B A
 
 | Setup | Engine | Prompt, 1 (tok/s) | Decode, 1 (tok/s) | agents, turns a minute | agents, tokens a second | first token, median (s) | VRAM (GiB) | RAM held (GiB) | with mapped files (GiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4-35B-A3B Q8 | ares | 1680 (1674, 1686) | 61.1 (59.7, 62.5) | 13.38 (13.54, 13.22) | 27.9 (28.3, 27.6) | 6.52 (6.53, 6.50) | 15.3 (15.3, 15.3) | 28.1 (28.2, 28.0) | 28.3 (28.4, 28.2) |
+| Qwen4-35B-A3B Q8 | strata@one-auto | 1472 (1529, 1414) | 47.2 (47.1, 47.4) | 8.95 (8.85, 9.04) | 18.7 (18.5, 18.9) | 12.75 (12.86, 12.63) | 15.0 (15.0, 15.0) | 29.3 (29.3, 29.2) | 35.1 (35.1, 35.2) |
+| Qwen4-35B-A3B Q8, two agents | ares | – | – | 10.84 (10.76, 10.91) | 23.1 (22.9, 23.3) | 5.83 (5.66, 5.99) | 15.3 (15.3, 15.3) | 26.2 (26.2, 26.2) | 26.4 (26.4, 26.4) |
+| Qwen4-35B-A3B Q8, two agents | strata@one-auto | – | – | 8.44 (8.26, 8.62) | 18.0 (17.6, 18.4) | 9.36 (9.53, 9.19) | 15.0 (15.0, 15.0) | 28.5 (28.6, 28.5) | 35.4 (35.4, 35.4) |
+| Qwen4-35B-A3B Q8, eight agents on four slots | ares | – | – | 11.72 (11.84, 11.60) | 25.0 (25.3, 24.7) | 19.13 (18.52, 19.74) | 15.3 (15.3, 15.3) | 28.2 (28.2, 28.2) | 28.3 (28.4, 28.3) |
+| Qwen4-35B-A3B Q8, eight agents on four slots | strata@one-auto | – | – | 8.02 (8.09, 7.94) | 17.1 (17.3, 16.9) | 27.48 (29.85, 25.11) | 15.0 (15.0, 15.0) | 29.3 (29.4, 29.1) | 35.1 (35.1, 35.1) |
+| Qwen3.8-Flash-Next IQ2_XS | ares | 1014 (1015, 1013) | 46.6 (42.1, 51.1) | 10.04 (9.98, 10.11) | 21.4 (21.3, 21.6) | 11.51 (11.64, 11.37) | 15.3 (15.3, 15.3) | 28.3 (28.3, 28.3) | 28.4 (28.4, 28.4) |
+| Qwen3.8-Flash-Next IQ2_XS | strata@one | 577 (489, 666) | 34.6 (33.4, 35.8) | 4.16 (4.16, 4.17) | 8.9 (8.9, 8.9) | 30.70 (33.26, 28.15) | 14.8 (14.8, 14.8) | 28.5 (28.3, 28.7) | 35.2 (35.1, 35.3) |
+
+The same rows of the 35B between 15:47 and 17:58, with `--prefill 4096` for Strata (`strata@one`). The later runs above
+replace them in the results, because one trial with `--prefill auto` was faster (9.22 turns a minute against 8.23):
+
+| Setup | Engine | Prompt, 1 (tok/s) | Decode, 1 (tok/s) | agents, turns a minute | agents, tokens a second | first token, median (s) | VRAM (GiB) | RAM held (GiB) | with mapped files (GiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen4-35B-A3B Q8 | ares | 1673 (1670, 1676) | 59.9 (56.6, 63.2) | 13.12 (12.85, 13.40) | 27.4 (26.8, 28.0) | 6.58 (6.81, 6.36) | 15.3 (15.3, 15.3) | 28.2 (28.2, 28.2) | 28.4 (28.4, 28.4) |
 | Qwen4-35B-A3B Q8 | strata@one | 1103 (1067, 1139) | 43.6 (43.7, 43.5) | 8.53 (8.94, 8.12) | 17.8 (18.7, 17.0) | 15.43 (12.92, 17.94) | 15.0 (15.0, 15.0) | 29.2 (29.3, 29.2) | 35.0 (35.0, 35.0) |
 | Qwen4-35B-A3B Q8, two agents | ares | – | – | 10.96 (10.86, 11.06) | 23.4 (23.2, 23.6) | 4.85 (4.68, 5.02) | 15.3 (15.3, 15.3) | 26.2 (26.2, 26.2) | 26.4 (26.4, 26.4) |
 | Qwen4-35B-A3B Q8, two agents | strata@one | – | – | 8.34 (7.85, 8.82) | 17.8 (16.8, 18.8) | 9.24 (10.13, 8.35) | 15.0 (15.0, 15.0) | 28.5 (28.4, 28.7) | 34.3 (34.8, 33.7) |
 | Qwen4-35B-A3B Q8, eight agents on four slots | ares | – | – | 11.96 (12.17, 11.74) | 25.5 (26.0, 25.0) | 17.23 (16.41, 18.04) | 15.3 (15.3, 15.3) | 28.2 (28.2, 28.2) | 28.4 (28.4, 28.3) |
 | Qwen4-35B-A3B Q8, eight agents on four slots | strata@one | – | – | 7.94 (8.00, 7.89) | 16.9 (17.1, 16.8) | 30.39 (37.40, 23.37) | 15.0 (15.0, 15.0) | 29.2 (29.4, 29.0) | 35.1 (35.0, 35.2) |
-| Qwen3.8-Flash-Next IQ2_XS | ares | 1014 (1015, 1013) | 46.6 (42.1, 51.1) | 10.04 (9.98, 10.11) | 21.4 (21.3, 21.6) | 11.51 (11.64, 11.37) | 15.3 (15.3, 15.3) | 28.3 (28.3, 28.3) | 28.4 (28.4, 28.4) |
-| Qwen3.8-Flash-Next IQ2_XS | strata@one | 577 (489, 666) | 34.6 (33.4, 35.8) | 4.16 (4.16, 4.17) | 8.9 (8.9, 8.9) | 30.70 (33.26, 28.15) | 14.8 (14.8, 14.8) | 28.5 (28.3, 28.7) | 35.2 (35.1, 35.3) |
 
 ### 40 GiB, 46 GiB available
 
@@ -194,6 +207,18 @@ llama.cpp b13712. Exclusive runs again, each pair in the order A B and later B A
 | 18:14 | 20 GiB | 35b-4-strata@one-auto-agents | 77 | 5.68 6.05 6.14, 8.45 6.80 6.37 | 4454 |
 | 18:22 | 20 GiB | 35b-5-strata@one-auto-single | 72 | 7.77 6.69 6.33, 7.49 7.88 6.92 | 5015 |
 | 18:26 | 20 GiB | 35b-6-ares | 37 | 7.49 7.88 6.92, 6.53 7.31 6.84 | 4051 |
+| 18:47 | 28 GiB | 35b-1-ares | 39 | 8.28 7.19 6.02, 7.56 7.12 6.15 | 5382 |
+| 18:50 | 28 GiB | 35b-2-strata@one-auto | 78 | 7.56 7.12 6.15, 6.50 6.57 6.11 | 6023 |
+| 18:53 | 28 GiB | two-1-ares | 40 | 5.58 6.37 6.04, 7.04 6.57 6.14 | 7434 |
+| 18:55 | 28 GiB | two-2-strata@one-auto | 81 | 6.48 6.46 6.11, 8.42 6.72 6.21 | 5971 |
+| 18:57 | 28 GiB | eight-1-ares | 38 | 8.42 6.72 6.21, 7.52 7.20 6.48 | 5418 |
+| 19:00 | 28 GiB | eight-2-strata@one-auto | 84 | 7.52 7.20 6.48, 8.20 6.84 6.43 | 5870 |
+| 19:05 | 28 GiB | two-3-strata@one-auto | 79 | 7.32 6.70 6.39, 7.28 6.63 6.38 | 5841 |
+| 19:07 | 28 GiB | two-4-ares | 38 | 6.70 6.52 6.34, 6.85 6.71 6.43 | 7412 |
+| 19:09 | 28 GiB | eight-3-strata@one-auto | 81 | 6.30 6.59 6.40, 5.99 6.24 6.27 | 5857 |
+| 19:13 | 28 GiB | eight-4-ares | 39 | 5.99 6.24 6.27, 6.90 6.93 6.54 | 5454 |
+| 19:16 | 28 GiB | 35b-3-strata@one-auto | 81 | 5.92 6.72 6.48, 7.53 6.81 6.52 | 5821 |
+| 19:20 | 28 GiB | 35b-4-ares | 37 | 7.53 6.81 6.52, 7.27 6.74 6.52 | 5514 |
 
 ### Trials of Strata's slots
 
@@ -203,8 +228,8 @@ drafting (`--batch-mtp`) with four slots, by its own choice of RAM: its engine e
 
 | RAM budget | 35B, one slot | 35B, four slots | Flash-Next, one slot | Flash-Next, four slots |
 | --- | ---: | ---: | ---: | ---: |
-| 20 GiB | 1.89, with `--prefill auto` 2.08 | 2.12 | 1.04 | 1.03 |
-| 28 GiB | 8.23 | 7.30 | 3.60 | 2.75 |
+| 20 GiB | 1.89, with `--prefill auto` 2.08 | 2.12, with `--prefill 4096` | 1.04 | 1.03 |
+| 28 GiB | 8.23, with `--prefill auto` 9.22 | 7.30, with `--prefill 4096` | 3.60 | 2.75 |
 | 40 GiB | 10.50 | 7.91 | 10.69 | 7.73 |
 | its own choice | 10.54 | 7.14 | 12.22 | 8.01 |
 | 20 GiB, all of the machine's RAM free | 5.97 | 6.24 | – | – |
