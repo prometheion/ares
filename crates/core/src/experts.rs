@@ -172,6 +172,7 @@ impl Activation {
     }
 
     /// The hidden value of a row of gate and the row of up beside it.
+    #[inline]
     pub fn of_pair(gate: f32, up: f32, clamp: f32) -> f32 {
         // Comparisons that a value that is no number passes as it is, unlike `min` and `max`.
         let g = if gate > clamp { clamp } else { gate };
@@ -181,10 +182,15 @@ impl Activation {
     }
 
     /// The hidden value of a row of up alone.
+    #[inline]
     pub fn squared_relu(up: f32, bound: f32) -> f32 {
+        // Most values are not above zero (nine of ten in Mistral 5 Nano): they need no tangent. One
+        // that is no number is not below zero either and stays one.
+        if up <= 0.0 {
+            return 0.0;
+        }
         let bent = bound * (up / bound).tanh();
-        // A value that is no number is not below zero and stays one.
-        if bent < 0.0 { 0.0 } else { bent * bent }
+        bent * bent
     }
 
     /// What is wrong with the numbers, if anything.

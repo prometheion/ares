@@ -2,7 +2,7 @@
 //! sequences, random blocks of every weight type, and the expert in exact
 //! arithmetic on the decoded weights to compare a job with.
 
-use ares_core::GgmlType;
+use ares_core::{Activation, GgmlType};
 use ares_quant::act;
 
 /// A small generator with a fixed sequence (xorshift64*).
@@ -102,29 +102,21 @@ pub(super) fn dequantized_act(act: &[u8], n_in: usize, n_rows: usize) -> Vec<f64
 }
 
 /// The expert in exact arithmetic on the decoded weights. `quantized` rounds
-/// the hidden values as the kernels do; without it nothing is rounded.
+/// the hidden values as the kernels do; without it nothing is rounded. Of an expert without a
+/// gate `gate` and `up` are the halves of its up matrix.
 pub(super) fn reference(
     gate: &[f64],
     up: &[f64],
     down: &[f64],
     x: &[f64],
-    n_ff: usize,
+    activation: Activation,
     quantized: bool,
 ) -> Vec<f64> {
     let n_in = x.len();
     let dot = |w: &[f64], x: &[f64]| w.iter().zip(x).map(|(w, x)| w * x).sum::<f64>();
-    let mut h: Vec<f64> = (0..n_ff)
-        .map(|j| {
-            let g = dot(&gate[j * n_in..(j + 1) * n_in], x);
-            let u = dot(&up[j * n_in..(j + 1) * n_in], x);
-            if quantized {
-                let (g, u) = (g as f32, u as f32);
-                f64::from(g / (1.0 + (-g).exp()) * u)
-            } else {
-                g / (1.0 + (-g).exp()) * u
-            }
-        })
-        .collect();
+    let products = |w: &[f64]| w.chunks_exact(n_in).map(|w| dot(w, x)).collect::<Vec<f64>>();
+    let mut h = activation.hidden(&products(gate), &products(up));
+    let n_ff = h.len();
     if quantized {
         for chunk in h.as_chunks_mut::<{ act::GROUP }>().0.iter_mut() {
             let group = act::Group::of(&chunk.map(|v| v as f32));
