@@ -1313,6 +1313,42 @@ fn a_short_prompt_does_not_wait_for_the_rows_of_the_long_one_beside_it() {
     }
 }
 
+/// A long prompt of a better priority than a short one that waits is read in full pieces: the
+/// planner gives it every row, so a step as small as the short one needs would only slow it. The
+/// short one gets its rows once the long one leaves some.
+#[test]
+fn a_short_prompt_of_a_worse_priority_does_not_make_the_steps_of_a_long_one_small() {
+    let steps: Arc<Mutex<Vec<Vec<u32>>>> = Arc::default();
+    let model = model(|c| {
+        roomy(c);
+        c.max_rows = 1024;
+        c.piece_multiple = 128;
+    });
+    let config = RuntimeConfig { piece_ms: 14.0, warm_up: true, ..config(false, 8192) };
+    let seen = steps.clone();
+    let rt = runtime_with(&model, config, |e| {
+        e.with_pool(8192, 16)
+            .with_record_cost(|record| Duration::from_micros(20 * u64::from(record.rows())))
+            .with_observer(move |record: &ares_runtime::RecordView<'_>| {
+                let rows = (0..record.segments()).map(|i| record.segment(i).n_rows);
+                seen.lock().unwrap().push(rows.collect());
+            })
+    });
+    let before = steps.lock().unwrap().len();
+    let ranked = |prompt: &str, priority| GenerateRequest { priority, ..request(prompt, Some(1)) };
+    let long = start(&rt, ranked(&Rng(24).prompt(30_000), -1)).unwrap();
+    while steps.lock().unwrap().len() < before + 3 {
+        std::thread::yield_now();
+    }
+    start(&rt, ranked(&Rng(25).prompt(30), 0)).unwrap().finish();
+    long.finish();
+    let steps = steps.lock().unwrap();
+    let rows: Vec<u32> = steps[before..].iter().map(|rows| rows.iter().sum()).collect();
+    assert!(rows.iter().filter(|rows| (512..1024).contains(*rows)).count() > 10, "{rows:?}");
+    // The end of the long prompt, and the short one if it is not in that step.
+    assert!(rows.iter().filter(|rows| **rows < 512).count() <= 2, "{rows:?}");
+}
+
 #[test]
 fn what_a_cell_costs_the_rounds_does_not_halve_the_steps_of_a_prompt() {
     // The turns of agents: 800 rows each on top of 2000 cells the cache has. 128

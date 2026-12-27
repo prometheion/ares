@@ -115,8 +115,8 @@ use ares_sampler::{SampleParams, SampleRow, TokenMask};
 use ares_sched::{
     Acceptance, Admission, AdmissionConfig, Arrival, Choice, Drafting, Estimate, Limits, Load,
     NGRAM, NgramCorpus, NgramDrafter, Offer, Outcome, PartKind, Pending, Plan, PoolView,
-    PriceTable, Request, SeqId, Share, Standing, Turn, UNASKED_SEQUENCE, Want, Wish, next_alone,
-    plan,
+    PriceTable, Ready, Request, SeqId, Share, Standing, Turn, UNASKED_SEQUENCE, Want, Wish,
+    next_alone, plan,
 };
 use ares_state::{
     Boundary, Chain, ChainHash, Owner, PagePool, PageState, PrefixIndex, Priority, Resume, Sequence,
@@ -886,6 +886,8 @@ pub(crate) struct Conductor {
     /// The rows of each prompt that has started and is not read yet, for the
     /// share's decision.
     prompt_rows: Vec<u32>,
+    /// The prompts among them that can run now ([`Conductor::next_turn`]).
+    ready_prompts: Vec<Ready>,
     /// The tokens the windows of the step that committed last produced.
     round_tokens: u32,
     /// The text of all sequences, which drafts are looked up in.
@@ -1105,6 +1107,7 @@ impl Conductor {
             worth: Vec::with_capacity(max_rows as usize),
             share,
             prompt_rows: Vec::with_capacity(slots),
+            ready_prompts: Vec::with_capacity(slots),
             round_tokens: 0,
             paused: None,
             prompts_read: 0,
@@ -1952,6 +1955,32 @@ impl Conductor {
         (limits, pass)
     }
 
+    /// Whose turn the next step is, with pieces of `piece` rows and the deepest prompt at
+    /// `deepest` cells, by the prompts' rows left ([`Conductor::prompt_rows`]) and those of them
+    /// that can run now.
+    fn next_turn(&mut self, generating: u32, piece: u32, deepest: u64, standing: Standing) -> Turn {
+        // The paused step's sequence runs only that step, alone.
+        let paused = self.paused.map(|p| p.slot as usize);
+        self.ready_prompts.clear();
+        self.ready_prompts.extend(self.slots.iter().enumerate().filter_map(|(slot, a)| {
+            let a = a.as_ref().filter(|a| Some(slot) != paused && !a.generating())?;
+            let left = a.prefill_left();
+            let rows = a.ready_rows(a.state_pos(), left, &self.images);
+            Some(Ready { priority: a.priority, rows, whole: rows == left })
+        }));
+        let pending = Pending {
+            generating,
+            prompts: &self.prompt_rows,
+            ready: &self.ready_prompts,
+            piece_rows: piece,
+            piece_multiple: self.model.piece_multiple(),
+            max_rows: self.lone_rows(deepest),
+            standing,
+        };
+        let (span, prices) = (self.span, &self.prompt_prices);
+        self.share.next(&pending, |rows| prices.ms(load_of(span, deepest, rows)).unwrap_or(0.0))
+    }
+
     fn step(&mut self, began: Instant) {
         let t_plan = Instant::now();
         // Those who wait come in before the plan, so that a request that
@@ -1983,19 +2012,8 @@ impl Conductor {
         let generating = self.generating_besides(paused_slot);
         let deepest = self.deepest_prompt();
         let piece = self.piece_rows(deepest);
-        let (span, prices) = (self.span, &self.prompt_prices);
         let standing = self.standing();
-        let pending = Pending {
-            generating,
-            prompts: &self.prompt_rows,
-            piece_rows: piece,
-            piece_multiple: self.model.piece_multiple(),
-            max_rows: self.lone_rows(deepest),
-            standing,
-        };
-        let turn = self
-            .share
-            .next(&pending, |rows| prices.ms(load_of(span, deepest, rows)).unwrap_or(0.0));
+        let mut turn = self.next_turn(generating, piece, deepest, standing);
         // A piece starts with the image tower's work for the prompts that wait
         // for an image's rows, charged as prompt work.
         if let Turn::Piece { .. } = turn
@@ -2005,6 +2023,10 @@ impl Conductor {
                 Ok(ms) if ms > 0.0 => {
                     let crowded = !self.waiting.is_empty();
                     self.share.prompts_ran(ms, 0.0, generating, crowded, standing);
+                    // The prompt whose image it was can run now, in a step of the rows it needs.
+                    if generating == 0 {
+                        turn = self.next_turn(generating, piece, deepest, standing);
+                    }
                 }
                 Ok(_) => {}
                 Err(message) => return self.fail(message),

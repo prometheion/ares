@@ -287,7 +287,9 @@ drafts that pay) or a **piece** of a prompt.
   While nobody generates, a prompt that a piece holds whole makes it smaller where the model names
   its tiles: twice the rows such prompts have left, in whole tiles (`Share::shared_piece`), since
   half of a step goes to the prompt whose turn it is. So a short request's first token does not wait
-  for the rows of a long prompt that would fill the piece.
+  for the rows of a long prompt that would fill the piece. Only prompts of the best priority among
+  those that can run now count: the planner serves them first, and one of a worse priority would get
+  nothing of the smaller step.
 - **The widest step of a dense model** (`dense/steps.rs`) has 512 rows, or 1024 where they pay and the
   context leaves the VRAM. `--ubatch-size` names the rows instead.
   - **They need RAM too:** more staged rows, and larger checkpoints where a model has sliding windows. The
