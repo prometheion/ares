@@ -1223,7 +1223,8 @@ struct Wide {
 struct ShortOfRam {
     needs: Bytes,
     more: Bytes,
-    lockable: Bytes,
+    /// The most the engine may take, its ordinary memory included.
+    limit: Bytes,
 }
 
 impl Planning<'_> {
@@ -1267,12 +1268,15 @@ impl Planning<'_> {
         let fits = devices.iter().zip(&footprint).all(has_room);
         let page: u64 = footprint.iter().map(|f| f.per_page).sum();
         let ram = |part: &Options| self.ram_to_run(options, placement, part, page);
-        let (needs, now) = (ram(&part), ram(self.part));
-        let (lockable, _) = super::ram::lockable(options.ram, self.heap.as_ref());
-        let short_of_ram = (needs > lockable).then(|| ShortOfRam {
+        let ((needs, transit), (now, _)) = (ram(&part), ram(self.part));
+        // As the budget has it (`Budget::cut_to`): the cap of the devices' host heap on Vulkan
+        // holds for what is page-locked, and what is in transit comes on top of it.
+        let (ram, _) = super::ram::lockable(options.ram, None);
+        let limit = self.heap.map_or(ram, |heap| ram.min(heap.cap + transit));
+        let short_of_ram = (needs > limit).then(|| ShortOfRam {
             needs: Bytes(needs),
             more: Bytes(needs.saturating_sub(now)),
-            lockable: Bytes(lockable),
+            limit: Bytes(limit),
         });
         Some(Wide { fits, short_of_ram, footprint, more })
     }
@@ -1281,23 +1285,26 @@ impl Planning<'_> {
     /// built ([`Budget::of`] counts it exactly after): the token embedding table and the staged
     /// rows, the image tower's weights, the checkpoints the prompt cache always keeps, with
     /// `--cache` what passes through RAM to the drive (`page`: a page over all devices), and
-    /// [`plan::RUN_RAM`] for the step buffers.
+    /// [`plan::RUN_RAM`] for the step buffers. And what of it is ordinary memory, not
+    /// page-locked: the checkpoints in transit to the drive and back ([`SsdConfig::transit_ram`]).
     fn ram_to_run(
         &self,
         options: &LoadOptions,
         placement: &Placement,
         part: &Options,
         page: u64,
-    ) -> u64 {
+    ) -> (u64, u64) {
         let drive = options.cache.is_some();
         let checkpoint: u64 = (0..placement.n_devices())
             .map(|d| checkpoint_bytes(self.estimate.shape(), placement, d, part))
             .sum();
-        self.estimate.pinned_table(placement, part)
+        let through = |page| if drive { SsdConfig::planned_ram(checkpoint, page) } else { 0 };
+        let needs = self.estimate.pinned_table(placement, part)
             + self.tower_ram
             + checkpoint * u64::from(ares_runtime::floor_places(self.parallel, drive))
-            + if drive { SsdConfig::planned_ram(checkpoint, page) } else { 0 }
-            + plan::RUN_RAM
+            + through(page)
+            + plan::RUN_RAM;
+        (needs, through(0))
     }
 
     /// Whether prompts are read in the steps `wide` on `opened`: where these and the RAM have
@@ -1333,7 +1340,7 @@ impl Planning<'_> {
                      take {}",
                     ram.more,
                     ram.needs,
-                    ram.lockable
+                    ram.limit
                 );
             }
             return Ok(false);
@@ -2117,7 +2124,7 @@ mod tests {
         let asked = Asked::read(&gguf, &config, &options, false).unwrap();
         let part = asked.part_options(&options).unwrap();
         let tower = 5 << 20;
-        let plan = Planning {
+        let mut plan = Planning {
             tensor_split: true,
             estimate: Estimate::for_options(&gguf, &part).unwrap(),
             part: &part,
@@ -2163,6 +2170,34 @@ mod tests {
             assert_eq!(ram.more.0, needs(&wide) - needs(&part));
             assert!(wide_on(needs(&part)).short_of_ram.is_some(), "what narrow steps need");
         }
+
+        // On Vulkan the cap of the host heap holds for what is page-locked: the three
+        // checkpoints in transit to the drive are ordinary memory and come on top of it.
+        let locked = plan.estimate.pinned_table(&one, &wide)
+            + tower
+            + 3 * checkpoint(&wide)
+            + 16 * page
+            + plan::RUN_RAM;
+        let transit = 3 * checkpoint(&wide);
+        let mut wide_under = |cap: u64, ram: u64| {
+            let heap = ares_vulkan::HeapState {
+                index: 0,
+                size: 0,
+                budget: None,
+                usage: None,
+                device_local: false,
+            };
+            plan.heap = Some(HeapCap { cap, ..HeapCap::of(0, heap, 0) });
+            let cache = Some(std::path::PathBuf::from("/cache"));
+            let options = LoadOptions { ram: Some(ram), cache, ..options.clone() };
+            plan.wide_steps(&options, &device, &one, (8, None), true).unwrap().short_of_ram
+        };
+        assert_eq!(wide_under(locked, 1 << 40), None, "what is locked fits the heap");
+        let short = wide_under(locked - 1, 1 << 40).expect("a byte too little of the heap");
+        assert_eq!((short.needs.0, short.limit.0), (locked + transit, locked - 1 + transit));
+        // `--ram` holds for both.
+        assert_eq!(wide_under(1 << 40, locked + transit), None);
+        assert!(wide_under(1 << 40, locked + transit - 1).is_some(), "a byte too little RAM");
         std::fs::remove_file(&path).unwrap();
     }
 
