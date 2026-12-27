@@ -130,6 +130,8 @@ fn amds_kernels_take_the_parameters_the_host_sends() {
         .filter_map(|entry| {
             Some(entry.unwrap().file_name().to_str()?.strip_suffix(".hipfb")?.into())
         })
+        // The FP4 products are class 12.0's alone: `build.rs` leaves their module empty for AMD.
+        .filter(|module| module != "fp4")
         .collect();
     modules.sort();
     let (mut compared, mut wrong) = (0, Vec::new());
