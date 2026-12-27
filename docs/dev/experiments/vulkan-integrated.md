@@ -65,7 +65,7 @@ decode at one row a step. llama.cpp is b13729 (its release for Ubuntu with Vulka
 | --- | --- | --- | --- | --- |
 | Qwen3.5-0.8B Q4_K_M | prompt, tok/s | 74 | 492 | 605 |
 | | decode, tok/s | 13.7 | 42.0 | 18.3 |
-| Qwen3.8-27B UD-IQ2_XXS | prompt, tok/s | does not load | 16.9 | 25.6 |
+| Qwen3.8-27B UD-IQ2_XXS | prompt, tok/s | does not load | 16.5 | 25.6 |
 | | decode, tok/s | does not load | 2.7 | 1.25 |
 | Qwen4-35B-A3B UD-IQ3_XXS | prompt, tok/s | not run | 41 | 61 |
 | | decode, tok/s | not run | 6.3 | 4.46 |
