@@ -1721,8 +1721,18 @@ where
     let (own, wide) = (16, 64);
     for rows in [500, 512] {
         let prompt = prompt(rows, 5);
-        let (runtime, model) =
-            start_passing_wide_on(open(), &path, placement, 16, 512, own, wide, true);
+        let (runtime, model) = start_passing_wide_on(
+            open(),
+            &path,
+            placement,
+            16,
+            512,
+            own,
+            wide,
+            true,
+            Serve::Stream,
+            0,
+        );
         assert_eq!(runtime_rows(&model), (512, own), "{on}, {rows} rows");
         assert_eq!(
             model.pass_micro(),
@@ -1758,6 +1768,83 @@ where
         assert!(share >= 0.6, "{what}: only {share:.3} of the chains' links agree");
         assert_near_the_reference(&format!("{what}, after the pass"), &path, &prompt, &answer[..1]);
     }
+}
+
+/// A prompt read in a step on lent VRAM whose request ends with it leaves the engine idle, and
+/// the slots take the VRAM back and fill it with experts: the MTP block has followed the rows
+/// before that (#570), so the drafts of the conversation's next turn, whose links read the
+/// block's keys and values of the prompt, are the reference's.
+#[test]
+fn the_mtp_block_follows_a_lent_step_before_the_engine_idles() {
+    if !enabled() {
+        return;
+    }
+    a_lent_step_is_followed_before_the_loan_goes_back("CUDA", open_devices(Placement::One));
+}
+
+/// [`the_mtp_block_follows_a_lent_step_before_the_engine_idles`] on one Vulkan device
+/// (`ARES_TEST_VULKAN`).
+#[test]
+fn the_mtp_block_follows_a_lent_step_before_the_engine_idles_on_vulkan() {
+    let Some(device) = common::gpu::vulkan() else { return };
+    a_lent_step_is_followed_before_the_loan_goes_back("Vulkan", vec![device.clone()]);
+}
+
+/// The body of [`the_mtp_block_follows_a_lent_step_before_the_engine_idles`] on `devices`.
+fn a_lent_step_is_followed_before_the_loan_goes_back<D: GpuDevice>(on: &str, devices: Vec<D>)
+where
+    D::Gpu: MixtureGpu + ares_runtime::Backend,
+{
+    let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
+    let (own, wide) = (16, 128);
+    let (runtime, model) = start_passing_wide_on(
+        devices,
+        &path,
+        Placement::One,
+        16,
+        0,
+        own,
+        wide,
+        true,
+        Serve::Measured,
+        64 << 20,
+    );
+    assert_eq!(runtime_rows(&model), (wide, own), "{on}: steps on VRAM the expert slots lend");
+    runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
+    let mut turn = prompt(250, 5);
+    let said = ask(&runtime, 1, &turn, 1);
+    let begun = std::time::Instant::now();
+    while model.holds_loan() == Some(true) && begun.elapsed().as_secs() < 5 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(model.holds_loan(), Some(false), "{on}: the loan stayed while idle");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    turn.extend(said);
+    turn.extend(prompt(6, 11));
+    model.take_mtp_chains();
+    let answer = ask(&runtime, 2, &turn, 40);
+    let chains = model.take_mtp_chains();
+    let restored = runtime.snapshot().expect("the runtime runs").counters.checkpoints_restored;
+    let loans = model.take_store_stats().expect("the parts are open").scratch_loans;
+    runtime.shutdown();
+    let judged =
+        chains_against_the_reference_at(&path, &draft_path(1), &chains, &turn, &answer, None);
+    let share = agreeing(&judged);
+    eprintln!(
+        "LENT IDLE {on}: {} chains, first links {} of {} the reference's, {} near ties, {} \
+         farther; {} wrong; {share:.3} of the links agree; {loans} loans, {restored} restored",
+        chains.len(),
+        judged.agreed[0],
+        judged.compared[0],
+        judged.tied[0],
+        judged.far[0],
+        judged.wrong.len(),
+    );
+    assert!(loans >= 1, "{on}: the prompt ran on no loan");
+    assert!(restored >= 1, "{on}: the next turn read its prompt again");
+    assert!(judged.compared[0] >= 10, "{on}: too few chains to compare");
+    assert!(judged.wrong.is_empty(), "{on}: {:#?}", judged.wrong);
+    assert!(share >= 0.6, "{on}: only {share:.3} of the chains' links agree");
 }
 
 /// A prompt read layer by layer on a split by layers is handed from device to device group by
@@ -2709,8 +2796,18 @@ fn a_request_cuts_in<D: GpuDevice>(
     let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
     let own = 16;
     let start = || {
-        let (runtime, model) =
-            start_passing_wide_on(open(), &path, placement, 16, 512, own, wide, false);
+        let (runtime, model) = start_passing_wide_on(
+            open(),
+            &path,
+            placement,
+            16,
+            512,
+            own,
+            wide,
+            false,
+            Serve::Measured,
+            0,
+        );
         assert_eq!(model.pass_micro(), Some(wide), "{what}: the rows of a micro-batch");
         (runtime, model)
     };
@@ -3543,12 +3640,14 @@ fn start_passing_wide(
     wide: u32,
 ) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(placement);
-    start_passing_wide_on(devices, path, placement, pages, pass_rows, own, wide, false)
+    let serve = Serve::Measured;
+    start_passing_wide_on(devices, path, placement, pages, pass_rows, own, wide, false, serve, 0)
 }
 
 /// [`start_passing_wide`] on `devices` of any backend, the ones `placement` names, with the
-/// model's MTP block when `mtp`, and every miss uploaded then so that the CPU's rows move no near
-/// tie a pass's residual left.
+/// model's MTP block when `mtp` and the misses served as `serve` says (every one uploaded where
+/// the CPU's rows are to move no near tie a pass's residual left), with `cache_ram` bytes of RAM
+/// for the prompt cache.
 #[allow(clippy::too_many_arguments)]
 fn start_passing_wide_on<D: GpuDevice>(
     devices: Vec<D>,
@@ -3559,6 +3658,8 @@ fn start_passing_wide_on<D: GpuDevice>(
     own: u32,
     wide: u32,
     mtp: bool,
+    serve: Serve,
+    cache_ram: u64,
 ) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
@@ -3570,10 +3671,7 @@ where
     opts.part.cells = cells;
     opts.part.own_rows = own;
     opts.pass_rows = pass_rows;
-    opts.serve = match mtp {
-        true => Serve::Stream,
-        false => Serve::Measured,
-    };
+    opts.serve = serve;
     let inner = Qwen4Exp::new(gguf, byte_tokenizer(None), "made", &devices, opts, cells).unwrap();
     let inner = match mtp {
         true => inner.with_mtp(Gguf::open(draft_path(1)).unwrap()).expect("the MTP block fits"),
@@ -3585,6 +3683,7 @@ where
         cells_per_page: 128,
         max_slots: SLOTS,
         window_rows: 8,
+        cache_ram,
         ..Default::default()
     };
     let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));

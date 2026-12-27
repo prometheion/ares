@@ -1190,6 +1190,15 @@ impl<B: MixtureGpu> Model for Qwen4Exp<B> {
         }
     }
 
+    /// The MTP block follows the rows of a step at the start of the next record, from the
+    /// residual the step left: in a step wider than the parts' own scratch that lies in the
+    /// VRAM the expert slots lent, which goes back when the engine idles. (A pass copies the
+    /// rows its block has not followed to the own scratch.)
+    fn follow_is_due(&self) -> bool {
+        self.mtp.is_some()
+            && self.flow.get().is_some_and(|f| f.on_loan.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     fn measuring(&self, on: bool) {
         // The measurement's picks are no text's: the heat learns nothing from
         // them, and keeps what the usage profile or the requests gave it.

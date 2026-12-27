@@ -215,7 +215,12 @@ buffers with expert-cache slots it lends for the chunk and refills after (Strata
 - *The way back.* The slots go back, empty, at the end of the first step that does not run on them
   (that step's start still reads what the last wide step left: the MTP block follows the rows of
   the step before from the part's residual). When the engine idles first (`Model::idle`), they go
-  back then, as does the loan of a pass that has read its rows. Empty slots fill as always: the
+  back then, as does the loan of a pass that has read its rows. Where the block has not followed
+  the step yet (its request ended with the prompt), the conductor first runs a record without rows,
+  whose start follows it (`Model::follow_is_due`). Until 2026-12-27 it did not: the block followed
+  the bytes of the experts that had taken the slots, and its next chain ended the engine with
+  "writing K and V reported status 0x1", or drafted worse without a word (#570;
+  `the_mtp_block_follows_a_lent_step_before_the_engine_idles`). Empty slots fill as always: the
   hottest experts of RAM (`promote_hot`, every free slot at once, started as the slots return and at
   every step's end), the idle fill, what steps upload.
 - *Who gets the wide step.* A prompt read alone. A generating sequence never shares a step with a

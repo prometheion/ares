@@ -94,7 +94,9 @@ the release's notes.
 - A chat template whose tool calls close with characters outside ASCII no longer ends the server at a request with tools (#559)
 - Without a usable GPU, Ares and `ares setup` say once what CUDA and what Vulkan lack and what to install (#559)
 - `ares setup` names every drafter it will fetch, and always shows how far a drafter's download is (#559)
+- Muse Glimmer's tool calls reach the client under the tool's name when the model makes up a namespace, as `bash.bash` for `bash`, which it did in one of six first calls (#569)
 - `POST /models/load` for a model that is being unloaded loads it afterwards; the answer was success and nothing followed (#565)
+- A mixture with the MTP block and DFlash2 together, or with the MTP block and `--kv` below `q8`, no longer stops with "writing K and V reported status 0x1" after a long prompt whose answer was one token (#573)
 
 ### Other
 
