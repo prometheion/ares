@@ -239,11 +239,13 @@ fn shares_the_ram<B: Gpu>(device: &B::Device) -> bool {
     ares_gpu::Device::unified_memory(device)
 }
 
-/// The longest a step of a prompt takes on an integrated GPU: a quarter of the 20 s after which
-/// Linux's i915 driver ends a submission, so that two steps on their way at once stay well below
-/// it. Such a GPU reads the prompts of a large model in steps of fewer rows
-/// ([`RuntimeConfig::longest_step`]). Graphics cards are quicker, and what takes a mixture's step
-/// long there is the drive, which no driver ends.
+/// The longest a step of a prompt takes on a load with an integrated device: a quarter of the
+/// 20 s after which Linux's i915 driver ends a submission, so that two steps on their way at once
+/// stay well below it. Such a device reads the prompts of a large model in steps of fewer rows
+/// ([`RuntimeConfig::longest_step`]). The bound holds for integrated devices under CUDA and HIP
+/// too ([`shares_the_ram`]: [`ares_gpu::Device::unified_memory`]), and for a discrete card in the
+/// same load as an integrated one. Graphics cards alone are quicker, and what takes a mixture's
+/// step long there is the drive, which no driver ends.
 const LONGEST_STEP: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The price of a step from which the load warns ([`long_step_warning`]): a quarter of the 20 s

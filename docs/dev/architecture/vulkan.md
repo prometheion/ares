@@ -424,11 +424,23 @@ touched yet).
 
 **One pool in the plan** (`crates/server/src/load/pool.rs`, #207). The driver says of the heap what
 the machine has available (ANV: nine tenths of it), and the machine says the same of its RAM. A load
-counts it once: the pool is the smaller of the two, less the machine's headroom. The device may take
-it but for the host's share, a quarter, or `--ram` where it is named (at most half); once the model
-is on the device, the engine page-locks at most what the model left of the pool. So a mixture whose
-experts fit the device's part has all of them in slots and none in the tier in RAM, which is planned
-with the experts no slot holds. `--vram` names the device's part itself.
+counts it once: the pool is the smaller of the two, less the machine's headroom. The device's part
+of it is what remains after the host's share, a quarter, or `--ram` where it is named (at most
+half); `--vram` names the device's part itself and the host has the rest (a cap larger than the
+pool is the whole pool). The cap on page-locked memory is worked out three times, each with a
+better knowledge of what the device took: before anything is planned, from the model file's size
+(`HeapCap::of_held`); in the context plan, from what the plan gives the device (its weights, step
+and state, the indexer's keys and the near pages of a dense model; a mixture's part less the slots
+its experts cannot fill, a tenth of the experts counted for their rounding); and once the model
+is built, from what it took (`HeapCap::once_built`), less the page-locked memory the model holds
+itself where the pool is its own heap, because the driver counts it there and the RAM budget
+counts it again. So device and page-locked memory together never pass the pool's bytes, and a
+plan that does not fit is refused at the plan. A mixture whose experts fit the device's part has
+all of them in slots and none in the tier in RAM, which is planned with the experts no slot holds.
+Another device of the same load with a host heap of its own (a discrete card, or a host heap that
+is not the device's own) keeps its cap: the smaller of the pool and that heap holds at all three
+times. What other engines of the process booked is not subtracted from the pool: its bytes come
+from what the machine has available now, which their memory has already lowered.
 
 ### The largest buffer
 

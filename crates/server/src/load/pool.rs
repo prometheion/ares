@@ -16,6 +16,10 @@
 //!
 //! So a mixture whose experts fit the device's part has all of them in slots, and its tier in RAM
 //! wants none ([`ares_model::mixture`]: a tier is planned with the experts that no slot holds).
+//!
+//! What other engines of the process booked of the pool is not subtracted from it: `bytes` comes
+//! from what the machine has available now, which their memory has already lowered, so
+//! subtracting what they booked would count their part twice.
 
 use ares_core::units::Bytes;
 
