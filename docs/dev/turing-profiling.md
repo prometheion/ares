@@ -33,15 +33,19 @@ downloads none.
 | --- | --- |
 | `facts` | card, driver, toolkit, PCIe link, CPU, RAM, commit |
 | `build` | server, benches and tests for class 7.5 only (`ARES_CUDA_ARCHS=75`), and whether every module has its machine code |
-| `correct` | the suites of `ares-cuda`, then those of `ares-model` on made-up models, then `ares --self-check quick`. A test that fails runs once more alone, since a kernel that faults takes the tests after it with it |
+| `correct` | every suite of `ares-cuda` for Turing, then those of `ares-model` that run kernels on made-up models (what is left out: below), then `ares --self-check quick`. A test that fails runs once more alone, since a kernel that faults takes the tests after it with it |
 | `benches` | what the card can do at most (`tools/turing-kit/peak.cu`: int8 and f16 products, reading VRAM), then every bench of `crates/cuda/examples` that times a kernel Turing runs |
 | `model` | a long prompt and a long reply, one at a time and without drafts: the step profile, the kernels' shares (`nsys`), the counters of the heaviest ones (`ncu`) |
-| `strata` | the same file and prompts on Ares and Strata in turn (A B B A), with `--strata <its folder>` |
-| `pack` | `table.md` (kernel, time, GB/s or TOPS, share of the peak), `kernels.md` with every case, and the zip |
+| `strata` | the same file and prompts on Ares and Strata in turn (A B B A), without drafts on both sides, with `--strata <its folder>`. The table says so if Strata drafted all the same |
+| `pack` | `table.md` (kernel, time, GB/s or TOPS, share of the peak), `kernels.md` with every case, and the zip. It also runs after a stage that had to stop |
 
 - **Stages alone:** `run.py benches pack`. Everything goes into `turing-kit` in cargo's target folder.
 - **Stopped?** The same command goes on: what is done for the same sources is not run again, `--again
   <name>` runs one anew.
+- **Left out of `correct`:** suites that need a real drafter or projector file (`dflash`,
+  `qwen3vl_device`; `ares-cuda`'s `dflash` and `tower` test those kernels) or two cards
+  (`qwen35_mtp_runtime`), and those that test how requests are served or how the kernels are called
+  (`qwen35_decisions`, `qwen35_wire`, all of `ares-gpu` and `ares-runtime`).
 - **A failure** is kept with its output and the run goes on. It is worth more than a fast kernel.
 - **One failure is known** with the Turing paths, on newer cards too: `qwen35_device`'s
   `a_draft_window_and_its_commit_equal_the_direct_steps` in 8 of 20 runs, with `Fast:` and
@@ -50,7 +54,8 @@ downloads none.
   Turing paths the numbers reach 0.093. Larger numbers, or `Exact:`, would be a fault.
 - **Other branches:** the script takes each bench's options from the checkout, so it runs on
   `dev/0.2` too.
-- **The zip** has no user name, host name, folder or serial number. Look into it before you send it.
+- **The zip** has no user name, host name, serial number, key or token, and of a folder only its last
+  part. Look into it before you send it.
 - **`ncu` needs a right** most systems give to root only. Without it that part is skipped. The driver
   option `NVreg_RestrictProfilingToAdminUsers=0` opens it; the script does not change it.
 - **No Turing card?** `--test-build 89` builds the Turing paths for another class and runs the same
@@ -65,7 +70,7 @@ ARES_CUDA_ARCHS=75 ARES_TEST_CUDA=1 cargo test -p ares-cuda --test layers -- --t
 ```
 
 With `ARES_TEST_QWEN4_35B` or `ARES_TEST_FLASH_NEXT` set to a file, the script's `correct` also runs
-`qwen4exp_gpu` and `qwen4exp_real` on it.
+`qwen4exp_real` on it.
 
 A kernel's source lines, for a bench that shows it slow (one bench loads faster than a server):
 
