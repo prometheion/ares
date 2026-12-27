@@ -254,10 +254,11 @@ a layer or two before their records (`mixture/part/predict.rs`, `expert_store/ah
   (`Options::predict`, 2) to the rows L's router read. The float weight kernel runs a router per
   row of its grid; a block per router ranks every expert by its logit in each row and lists those
   some row ranks among the first ten, by best rank. Two launches and a copy of the lists (a few
-  hundred bytes) to the board in page-locked memory, on a predictions stream that waits for the
-  router's event. The step's stream never waits for it, and the predictions write only their own
-  buffers, so the model computes the same bits. The next step waits for the last prediction
-  before it writes the rows they read. The input is layer L's experts' input, without the shared
+  hundred bytes) to the board in page-locked memory. The predictions write only their own
+  buffers, so the model computes the same bits. On CUDA they run on a stream of their own that
+  waits for the router's event; the step does not wait for them, and the next step waits for the
+  last one before it writes the rows they read. On AMD's cards a decode step runs them on its own
+  stream ([why](hip.md#two-speeds-of-a-step)). The input is layer L's experts' input, without the shared
   expert's output (which is on the other card under `--shared worker`).
 - *On the host.* The feed hands a layer's lists to the store behind its route record
   (`Feed::follow_predictions`; a list of another step is ignored), each expert to its owner's

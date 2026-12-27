@@ -5,9 +5,11 @@
 //! starts to read those that no tier holds while the step is still on its way to their
 //! layers.
 //!
-//! The prediction runs on a stream of its own that waits for the router's event; the step's
-//! stream never waits for it within the step, and it writes only its own buffers (its logits
-//! and lists). What the model computes is the same bit for bit with and without it. Before
+//! The prediction writes only its own buffers (its logits and lists), so what the model computes
+//! is the same bit for bit with and without it. On CUDA it runs on a stream of its own that waits
+//! for the router's event, and the step's stream does not wait for it within the step. On AMD's
+//! cards a decode step runs it on its own stream (`ares_gpu::Device::splits_on_one_stream`),
+//! except behind layers recorded as a graph. Where it had a stream of its own: before
 //! the rows it reads are written again, in the next step, the step's stream waits for the
 //! last prediction of the step before ([`Part::predictions_done`]), which has ended long
 //! before.
@@ -114,7 +116,15 @@ impl<B: MixtureGpu> Part<B> {
         let list_bytes = self.f.ahead_list_bytes;
         let lists = state.buffer.ptr().offset(state.lists + (i * ahead) as u64 * list_bytes);
         let stream = match on {
-            Some(stream) => stream,
+            Some(stream) => {
+                // Layers of this step that ran as a graph predicted beside it, with the same
+                // logits buffer.
+                if state.pending {
+                    stream.wait_event(&state.done)?;
+                    state.pending = false;
+                }
+                stream
+            }
             None => {
                 state.stream.wait_event(&self.routed[i])?;
                 &state.stream
