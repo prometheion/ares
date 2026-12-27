@@ -503,6 +503,9 @@ pub struct Q4Kernels {
     indexer: Function,
     /// The block scores of a prompt's rows, eight together.
     scores_rows: Function,
+    /// `indexer` and `scores_rows` for rows with a weight for each head, made at their first use:
+    /// a model without weights does not wait for them.
+    weighted: Arc<OnceLock<Result<[Function; 2]>>>,
     /// The selection and its hand-over, on a device with the shared memory they need.
     select: Option<Function>,
     /// The two launches of the fused read, made at their first use ([`Q4Kernels::reads`]): no
@@ -535,6 +538,7 @@ impl Q4Kernels {
             ngram_conv: main(NGRAM_CONV)?,
             indexer: main(INDEXER)?,
             scores_rows: main(SCORES_ROWS)?,
+            weighted: Arc::new(OnceLock::new()),
             select: if device.physical().max_shared_memory >= SELECT_SHARED_BYTES {
                 Some(main(SELECT)?)
             } else {
@@ -1354,10 +1358,14 @@ impl Q4Kernels {
     /// the dense limit scores nothing and its part of `scores` is not written. `max_blocks` is
     /// the distance between the rows in `scores` and at least the blocks of the longest row.
     ///
+    /// `weights` (`[row][n_head]` f32, for the rows of the step like `u`) says how much each head
+    /// of a row counts, with a sign: `sum_e w[row0 + i][e] * max(0, u[row0 + i][e] . P[j])`.
+    /// `None`: every head counts 1.
+    ///
     /// # Safety
     ///
-    /// `attn_rows` and `u` (`[row][n_head][key_dim]` f32) must cover the rows of the launch,
-    /// `scores` `n_rows * max_blocks` f32, and the key table and pool every block the rows see,
+    /// `attn_rows`, `u` (`[row][n_head][key_dim]` f32) and `weights` must cover the rows of the
+    /// launch, `scores` `n_rows * max_blocks` f32, and the key table and pool every block the rows see,
     /// on the stream's device.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn block_scores(
@@ -1367,6 +1375,7 @@ impl Q4Kernels {
         format: KeyFormat,
         attn_rows: DevicePtr,
         u: DevicePtr,
+        weights: Option<DevicePtr>,
         key_table: DevicePtr,
         key_pool: DevicePtr,
         scores: DevicePtr,
@@ -1378,6 +1387,11 @@ impl Q4Kernels {
         if n_rows == 0 || max_blocks == 0 {
             return Ok(());
         }
+        let [indexer, scores_rows] = match weights {
+            Some(_) => self.weighted()?,
+            None => [&self.indexer, &self.scores_rows],
+        };
+        let weights = weights.unwrap_or(DevicePtr::NULL);
         // The rows of a prompt read each key once for eight of them (`q4_scores_rows.comp`, whose
         // shared memory holds four heads of 128 of each). A decode step keeps the kernel of one
         // row: its bits do not depend on the rows beside it.
@@ -1396,15 +1410,17 @@ impl Q4Kernels {
                 .u32(row0)
                 .u32(n_rows)
                 .u32(max_blocks)
-                .u32(shape.dense_limit());
+                .u32(shape.dense_limit())
+                .ptr(weights);
             let grid = [max_blocks.div_ceil(128), n_rows.div_ceil(8), 1];
             self.check_grid("block scores", grid)?;
             // SAFETY: the argument list matches q4_scores_rows.comp; the ranges are the caller's.
-            return unsafe { self.scores_rows.launch(stream, grid, args) };
+            return unsafe { scores_rows.launch(stream, grid, args) };
         }
         let args = IndexerArgs {
             attn_rows,
             iq: u,
+            raw: weights,
             q_norm: scores,
             key_table,
             key_pool,
@@ -1419,7 +1435,17 @@ impl Q4Kernels {
         let grid = [max_blocks.div_ceil(64), n_rows, 1];
         self.check_grid("block scores", grid)?;
         // SAFETY: the argument list matches q4_indexer.comp.
-        unsafe { self.indexer.launch(stream, grid, args.args()) }
+        unsafe { indexer.launch(stream, grid, args.args()) }
+    }
+
+    /// The score kernels for rows with a weight for each head.
+    fn weighted(&self) -> Result<[&Function; 2]> {
+        let made = self.weighted.get_or_init(|| {
+            let weighted =
+                |image: &[u8]| Module::load(&self.device, image)?.function_with("main", &[(0, 1)]);
+            Ok([weighted(INDEXER)?, weighted(SCORES_ROWS)?])
+        });
+        made.as_ref().map(|[one, many]| [one, many]).map_err(Clone::clone)
     }
 
     fn select_kernel(&self) -> Result<&Function> {

@@ -1989,6 +1989,7 @@ impl crate::IndexerKernels<Cuda> for ares_cuda::Q4Kernels {
         format: crate::KeyFormat,
         attn_rows: DevicePtr,
         u: DevicePtr,
+        weights: Option<DevicePtr>,
         key_table: DevicePtr,
         key_pool: DevicePtr,
         scores: DevicePtr,
@@ -1999,8 +2000,8 @@ impl crate::IndexerKernels<Cuda> for ares_cuda::Q4Kernels {
         // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::block_scores`.
         Ok(unsafe {
             ares_cuda::Q4Kernels::block_scores(
-                self, stream, shape, format, attn_rows, u, key_table, key_pool, scores, row0,
-                n_rows, max_blocks,
+                self, stream, shape, format, attn_rows, u, weights, key_table, key_pool, scores,
+                row0, n_rows, max_blocks,
             )
         }?)
     }

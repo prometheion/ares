@@ -58,6 +58,7 @@ pub trait IndexerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized 
         format: KeyFormat,
         attn_rows: DevicePtr,
         u: DevicePtr,
+        weights: Option<DevicePtr>,
         key_table: DevicePtr,
         key_pool: DevicePtr,
         scores: DevicePtr,

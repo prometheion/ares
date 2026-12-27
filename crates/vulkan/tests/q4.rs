@@ -19,7 +19,7 @@ use ares_vulkan::{
 
 use ares_testing::Rng;
 use ares_testing::blocks;
-use ares_testing::indexer::signed_rows;
+use ares_testing::indexer::{cell_score, head_weights, signed_rows};
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -779,6 +779,7 @@ fn indexer_pools_scores_and_carries(gpus: &[Gpu], shape: IndexerShape) {
                             format,
                             rows_b.ptr(),
                             u_b.ptr(),
+                            None,
                             table_b.ptr(),
                             pool_b.ptr(),
                             scores_b.ptr(),
@@ -890,6 +891,7 @@ fn the_scores_of_many_rows_are_those_of_each_row() {
                             format,
                             rows_b.ptr(),
                             u_b.ptr(),
+                            None,
                             table_b.ptr(),
                             pool.ptr(),
                             scores.ptr(),
@@ -915,6 +917,98 @@ fn the_scores_of_many_rows_are_those_of_each_row() {
                     let off = rel_max(&got[..scored], &alone[..scored]);
                     assert!(off < 1e-6, "{format:?}: row {r} off by {off}");
                 }
+            }
+        }
+    }
+}
+
+/// The scores of rows with a weight for each head, most of them negative (the CUDA tests' cases):
+/// the kernel of one row and the one of eight, at Mistral 5 Nano's shape and at shapes whose
+/// queries stay in the buffer, behind rows of the step that the launch leaves out.
+#[test]
+fn weighted_heads_score_with_their_signs() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(0x0411);
+    for ((n_head, key_dim), cells, block, top_k) in [
+        ((4u32, 128u32), 1024usize, 1u32, 512u32),
+        ((4, 128), 20_000, 1, 2048),
+        ((4, 128), 200_000, 1, 2048),
+        ((8, 128), 20_000, 1, 2048),
+        ((32, 128), 5000, 1, 512),
+        ((16, 256), 20_000, 4, 2048),
+    ] {
+        let shape = IndexerShape { n_head, key_dim, block, top_k, rope_dim: 0 };
+        let (ih, id) = (n_head as usize, key_dim as usize);
+        let bpe = 128 / block as usize;
+        let n_blocks = cells / block as usize;
+        let entries = n_blocks.div_ceil(bpe);
+        let halves: Vec<u16> =
+            (0..entries * bpe * id).map(|_| ares_quant::f32_to_f16(rng.unit())).collect();
+        let keys: Vec<f32> = halves.iter().map(|h| half_value(*h)).collect();
+        // Sequence 0 has the pool's slots in reverse, sequence 1 in order.
+        let table: Vec<u32> = (0..entries as u32).rev().chain(0..entries as u32).collect();
+        let key_of = |seq: usize, j: usize| -> &[f32] {
+            let at = table[seq * entries + j / bpe] as usize * bpe + j % bpe;
+            &keys[at * id..(at + 1) * id]
+        };
+        let stride = n_blocks as u32 + 3;
+        let before = 3usize;
+        for n in [1usize, 3, 21] {
+            let of = |row: usize| (row % 4 / 2, cells - 1 - row);
+            let attn: Vec<AttnRow> = (0..before + n)
+                .map(|row| {
+                    let (seq, pos) = of(row);
+                    let table = (seq * entries) as u32;
+                    AttnRow { table, pos: pos as u32, slot_base: 0, n_slots: 0 }
+                })
+                .collect();
+            let u = rng.floats((before + n) * ih * id, 1.0);
+            let weights = head_weights(&mut rng, before + n, ih);
+            for gpu in gpus {
+                let d = &gpu.device;
+                let bytes: Vec<u8> = halves.iter().flat_map(|h| h.to_le_bytes()).collect();
+                let pool = upload(d, &bytes);
+                let slots: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let table_b = upload(d, &slots);
+                let rows_b = upload(d, &AttnRow::to_bytes(&attn));
+                let (u_b, weights_b) = (upload_f32(d, &u), upload_f32(d, &weights));
+                let scores = DeviceBuffer::new(d, 4 * n as u64 * u64::from(stride)).unwrap();
+                // SAFETY: the buffers hold the step's rows, their queries and weights, the table,
+                // the pool and the scores of `n` rows.
+                unsafe {
+                    gpu.q4
+                        .block_scores(
+                            &gpu.stream,
+                            shape,
+                            KeyFormat::F16,
+                            rows_b.ptr(),
+                            u_b.ptr(),
+                            Some(weights_b.ptr()),
+                            table_b.ptr(),
+                            pool.ptr(),
+                            scores.ptr(),
+                            before as u32,
+                            n as u32,
+                            stride,
+                        )
+                        .unwrap();
+                }
+                gpu.stream.synchronize().unwrap();
+                let scores = read_f32(&scores, n * stride as usize);
+                let mut worst = 0.0f64;
+                for i in 0..n {
+                    let row = before + i;
+                    let (seq, pos) = of(row);
+                    let got = &scores[i * stride as usize..][..(pos + 1) / block as usize];
+                    let (ur, wr) = (&u[row * ih * id..][..ih * id], &weights[row * ih..][..ih]);
+                    let largest = got.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+                    for j in (0..got.len()).step_by(1 + got.len() / 1000) {
+                        let want = cell_score(ur, Some(wr), key_of(seq, j));
+                        worst = worst.max((f64::from(got[j]) - want).abs() / f64::from(largest));
+                    }
+                }
+                eprintln!("    {ih} x {id}, {cells} cells, {n} rows: off by {worst:.1e}");
+                assert!(worst < 5e-6, "{ih} x {id}, {cells} cells, {n} rows: {worst}");
             }
         }
     }

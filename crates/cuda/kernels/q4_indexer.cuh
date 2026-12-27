@@ -264,6 +264,14 @@ ARES_KERNEL ares_q4_indexer_commit(const AresStep* step, const Q4AttnRow* attn_r
 // ares_warp_sum, then the rectified sums over the heads in head order: the bits of the kernel
 // before, which summed one head at a time. Here the warp sums of 16 dot products at once
 // (q4_warp_sums) take 16 shuffles where 16 of ares_warp_sum take 80.
+//
+// WEIGHTED: the rows have a weight for each head, weights[row][e], which may be negative:
+//   score[row][j] = sum_e w[row][e] * max(0, u[row][e] . P[j])
+// w * max(0, u . P) is the sign of w times max(0, (|w| u) . P), so the size of a weight goes into
+// the queries where they are loaded, and the walk over the keys flips the signs of some parts. It
+// is a form of its own (ares_q4_block_scores*_weighted) and not a weight of 1.0 for a model
+// without weights: that gave the same bits, but the four weights took registers from the queries,
+// and four rows took 1.7 times as long (docs/dev/architecture/indexer.md).
 #define Q4_SCORE_MAX_IH 4
 #define Q4_SCORE_LANE_VALUES 4
 // The rows of a group of ares_q4_block_scores: their queries are in registers (4 x 4 x 4 a lane).
@@ -328,11 +336,18 @@ static __device__ __forceinline__ uint32_t q4_score_group(const Q4AttnRow* attn_
     return count;
 }
 
-template <int ROWS>
+// `part` with its sign turned round where the head's bit is set (bit 31 - e of `negative`).
+template <bool WEIGHTED>
+static __device__ __forceinline__ float q4_signed_part(float part, uint32_t negative, int e) {
+    return WEIGHTED ? __uint_as_float(__float_as_uint(part) ^ ((negative << e) & 0x80000000u)) : part;
+}
+
+template <int ROWS, bool WEIGHTED>
 static __device__ __forceinline__ void q4_block_scores(const Q4AttnRow* attn_rows, const float* u,
-                                                       const uint32_t* key_table, const uint8_t* key_pool,
-                                                       float* scores, uint64_t cfg, uint32_t row0, uint32_t n_rows,
-                                                       uint32_t score_stride, uint32_t span, uint32_t dense_limit) {
+                                                       const float* weights, const uint32_t* key_table,
+                                                       const uint8_t* key_pool, float* scores, uint64_t cfg,
+                                                       uint32_t row0, uint32_t n_rows, uint32_t score_stride,
+                                                       uint32_t span, uint32_t dense_limit) {
     constexpr int V = ROWS * Q4_SCORE_MAX_IH;  // the dot products of a key
     constexpr uint32_t S = V == 16 ? 1 : 3;     // lane (q * 4 + e) << S holds row q's head e
     __shared__ uint32_t tables[ROWS], blocks[ROWS];
@@ -361,6 +376,24 @@ static __device__ __forceinline__ void q4_block_scores(const Q4AttnRow* attn_row
     // writes row q.
     const uint32_t my_row = lane >> (S + 2);
     float* out = scores + (static_cast<size_t>(first) + my_row) * score_stride;
+    uint32_t negative = 0;  // the heads of my_row with a weight below 0
+    if constexpr (WEIGHTED) {
+#pragma unroll
+        for (int q = 0; q < ROWS; q++) {
+            const float* wr = weights + (static_cast<size_t>(row0) + first + q) * g.ih;
+#pragma unroll
+            for (int e = 0; e < Q4_SCORE_MAX_IH; e++) {
+                const float w = q < count && e < g.ih ? wr[e] : 0.0f;
+                if (q == my_row && w < 0.0f) {
+                    negative |= 0x80000000u >> e;
+                }
+#pragma unroll
+                for (int k = 0; k < Q4_SCORE_LANE_VALUES; k++) {
+                    uu[q][e][k] *= fabsf(w);
+                }
+            }
+        }
+    }
     // The runs of rows of one table, in order.
     for (uint32_t r0 = 0; r0 < count;) {
         uint32_t r1 = r0 + 1, run_blocks = blocks[r0];
@@ -424,7 +457,7 @@ static __device__ __forceinline__ void q4_block_scores(const Q4AttnRow* attn_row
                     const uint32_t from = (lane & (31u ^ ((4u << S) - 1u))) | (static_cast<uint32_t>(e) << S);
                     const float head = __shfl_sync(0xffffffffu, sum, from);
                     if (e < g.ih) {
-                        score += fmaxf(head, 0.0f);
+                        score += q4_signed_part<WEIGHTED>(fmaxf(head, 0.0f), negative, e);
                     }
                 }
                 if ((lane & ((4u << S) - 1u)) == 0 && jj[t] < my_blocks) {
@@ -436,20 +469,37 @@ static __device__ __forceinline__ void q4_block_scores(const Q4AttnRow* attn_row
     }
 }
 
-ARES_KERNEL __launch_bounds__(256) ares_q4_block_scores(const Q4AttnRow* attn_rows, const float* u,
-                                                        const uint32_t* key_table, const uint8_t* key_pool,
-                                                        float* scores, uint64_t cfg, uint32_t row0, uint32_t n_rows,
-                                                        uint32_t score_stride, uint32_t span, uint32_t dense_limit) {
-    q4_block_scores<Q4_SCORE_ROWS>(attn_rows, u, key_table, key_pool, scores, cfg, row0, n_rows, score_stride, span,
-                                   dense_limit);
+// `weights` is read by the weighted forms alone; the others get null.
+ARES_KERNEL __launch_bounds__(256)
+    ares_q4_block_scores(const Q4AttnRow* attn_rows, const float* u, const float* weights, const uint32_t* key_table,
+                         const uint8_t* key_pool, float* scores, uint64_t cfg, uint32_t row0, uint32_t n_rows,
+                         uint32_t score_stride, uint32_t span, uint32_t dense_limit) {
+    q4_block_scores<Q4_SCORE_ROWS, false>(attn_rows, u, weights, key_table, key_pool, scores, cfg, row0, n_rows, score_stride,
+                                          span, dense_limit);
 }
 
-ARES_KERNEL __launch_bounds__(256) ares_q4_block_scores_row(const Q4AttnRow* attn_rows, const float* u,
-                                                            const uint32_t* key_table, const uint8_t* key_pool,
-                                                            float* scores, uint64_t cfg, uint32_t row0,
-                                                            uint32_t n_rows, uint32_t score_stride, uint32_t span,
-                                                            uint32_t dense_limit) {
-    q4_block_scores<1>(attn_rows, u, key_table, key_pool, scores, cfg, row0, n_rows, score_stride, span, dense_limit);
+ARES_KERNEL __launch_bounds__(256)
+    ares_q4_block_scores_row(const Q4AttnRow* attn_rows, const float* u, const float* weights, const uint32_t* key_table,
+                             const uint8_t* key_pool, float* scores, uint64_t cfg, uint32_t row0, uint32_t n_rows,
+                             uint32_t score_stride, uint32_t span, uint32_t dense_limit) {
+    q4_block_scores<1, false>(attn_rows, u, weights, key_table, key_pool, scores, cfg, row0, n_rows, score_stride,
+                              span, dense_limit);
+}
+
+ARES_KERNEL __launch_bounds__(256)
+    ares_q4_block_scores_weighted(const Q4AttnRow* attn_rows, const float* u, const float* weights, const uint32_t* key_table,
+                                  const uint8_t* key_pool, float* scores, uint64_t cfg, uint32_t row0, uint32_t n_rows,
+                                  uint32_t score_stride, uint32_t span, uint32_t dense_limit) {
+    q4_block_scores<Q4_SCORE_ROWS, true>(attn_rows, u, weights, key_table, key_pool, scores, cfg, row0, n_rows, score_stride,
+                                         span, dense_limit);
+}
+
+ARES_KERNEL __launch_bounds__(256)
+    ares_q4_block_scores_row_weighted(const Q4AttnRow* attn_rows, const float* u, const float* weights, const uint32_t* key_table,
+                                      const uint8_t* key_pool, float* scores, uint64_t cfg, uint32_t row0, uint32_t n_rows,
+                                      uint32_t score_stride, uint32_t span, uint32_t dense_limit) {
+    q4_block_scores<1, true>(attn_rows, u, weights, key_table, key_pool, scores, cfg, row0, n_rows, score_stride,
+                             span, dense_limit);
 }
 
 // ares_q4_block_scores for wider shapes (more than 4 query heads, or keys of more than 128
@@ -461,13 +511,16 @@ ARES_KERNEL __launch_bounds__(256) ares_q4_block_scores_row(const Q4AttnRow* att
 #define Q4_WIDE_HEADS 16
 #define Q4_WIDE_MAX_ROWS 4
 
-ARES_KERNEL __launch_bounds__(256) ares_q4_block_scores_wide(const Q4AttnRow* attn_rows, const float* u,
-                                                             const uint32_t* key_table, const uint8_t* key_pool,
-                                                             float* scores, uint64_t cfg, uint32_t row0,
-                                                             uint32_t n_rows, uint32_t score_stride, uint32_t span,
-                                                             uint32_t dense_limit, uint32_t group) {
+template <bool WEIGHTED>
+static __device__ __forceinline__ void q4_block_scores_wide(const Q4AttnRow* attn_rows, const float* u,
+                                                            const float* weights, const uint32_t* key_table,
+                                                            const uint8_t* key_pool, float* scores, uint64_t cfg,
+                                                            uint32_t row0, uint32_t n_rows, uint32_t score_stride,
+                                                            uint32_t span, uint32_t dense_limit, uint32_t group) {
     extern __shared__ float uu[];
     __shared__ uint32_t tables[Q4_WIDE_MAX_ROWS], blocks[Q4_WIDE_MAX_ROWS];
+    // The signs of a row's weights, 16 heads a word from bit 31 down (a shape has at most 255).
+    __shared__ uint32_t negative[WEIGHTED ? Q4_WIDE_MAX_ROWS : 1][WEIGHTED ? 256 / Q4_WIDE_HEADS : 1];
     const Q4Geo g = q4_geo(cfg);
     const uint32_t count = q4_score_group(attn_rows, row0, n_rows, group, g.block, dense_limit, tables, blocks);
     const uint32_t first = blockIdx.y * group;
@@ -479,6 +532,21 @@ ARES_KERNEL __launch_bounds__(256) ares_q4_block_scores_wide(const Q4AttnRow* at
     const float* ur = u + (static_cast<size_t>(row0) + first) * row_values;
     for (uint32_t i = threadIdx.x; i < count * row_values; i += blockDim.x) {
         uu[i] = ur[i];
+        if constexpr (WEIGHTED) {
+            uu[i] *= fabsf(weights[(static_cast<size_t>(row0) + first) * g.ih + i / g.id]);
+        }
+    }
+    if constexpr (WEIGHTED) {
+        const uint32_t words = (g.ih + Q4_WIDE_HEADS - 1) / Q4_WIDE_HEADS;
+        for (uint32_t i = threadIdx.x; i < count * words; i += blockDim.x) {
+            const uint32_t q = i / words, e0 = i % words * Q4_WIDE_HEADS;
+            const float* wr = weights + (static_cast<size_t>(row0) + first + q) * g.ih;
+            uint32_t bits = 0;
+            for (uint32_t c = 0; c < Q4_WIDE_HEADS && e0 + c < g.ih; c++) {
+                bits |= wr[e0 + c] < 0.0f ? 0x80000000u >> c : 0u;
+            }
+            negative[q][e0 / Q4_WIDE_HEADS] = bits;
+        }
     }
     __syncthreads();
     for (uint32_t r0 = 0; r0 < count;) {
@@ -523,11 +591,12 @@ ARES_KERNEL __launch_bounds__(256) ares_q4_block_scores_wide(const Q4AttnRow* at
                         dots[c] = dot;
                     }
                     const float sum = q4_warp_sums<Q4_WIDE_HEADS>(dots, lane);
+                    const uint32_t signs = WEIGHTED ? negative[q][e0 / Q4_WIDE_HEADS] : 0u;
 #pragma unroll
                     for (int c = 0; c < Q4_WIDE_HEADS; c++) {
                         const float head = __shfl_sync(0xffffffffu, sum, 2 * c);
                         if (e0 + c < g.ih) {
-                            score += fmaxf(head, 0.0f);
+                            score += q4_signed_part<WEIGHTED>(fmaxf(head, 0.0f), signs, c);
                         }
                     }
                 }
@@ -538,4 +607,22 @@ ARES_KERNEL __launch_bounds__(256) ares_q4_block_scores_wide(const Q4AttnRow* at
         }
         r0 = r1;
     }
+}
+
+ARES_KERNEL __launch_bounds__(256)
+    ares_q4_block_scores_wide(const Q4AttnRow* attn_rows, const float* u, const float* weights,
+                              const uint32_t* key_table, const uint8_t* key_pool, float* scores, uint64_t cfg,
+                              uint32_t row0, uint32_t n_rows, uint32_t score_stride, uint32_t span,
+                              uint32_t dense_limit, uint32_t group) {
+    q4_block_scores_wide<false>(attn_rows, u, weights, key_table, key_pool, scores, cfg, row0, n_rows, score_stride,
+                                span, dense_limit, group);
+}
+
+ARES_KERNEL __launch_bounds__(256)
+    ares_q4_block_scores_wide_weighted(const Q4AttnRow* attn_rows, const float* u, const float* weights,
+                                       const uint32_t* key_table, const uint8_t* key_pool, float* scores,
+                                       uint64_t cfg, uint32_t row0, uint32_t n_rows, uint32_t score_stride,
+                                       uint32_t span, uint32_t dense_limit, uint32_t group) {
+    q4_block_scores_wide<true>(attn_rows, u, weights, key_table, key_pool, scores, cfg, row0, n_rows, score_stride,
+                               span, dense_limit, group);
 }

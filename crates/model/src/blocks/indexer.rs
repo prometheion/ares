@@ -304,6 +304,7 @@ impl Indexer {
                     self.keys,
                     s.plan_rows,
                     s.u,
+                    None,
                     s.keys.table,
                     s.keys.pool,
                     s.scores,

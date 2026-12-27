@@ -21,7 +21,7 @@ use ares_cuda::{
     Stream,
 };
 use ares_quant::act;
-use ares_testing::indexer::{best, signed_rows};
+use ares_testing::indexer::{best, cell_score, head_weights, signed_rows};
 use common::blocks::{TYPES, random_blocks};
 use common::{Rng, gpus, rel_max};
 
@@ -1611,6 +1611,7 @@ fn block_scores_match_and_the_selection_follows_the_rule() {
                         format,
                         rows_b.ptr(),
                         u_b.ptr(),
+                        None,
                         table_b.ptr(),
                         pool_b.ptr(),
                         scores_b.ptr(),
@@ -2066,6 +2067,7 @@ fn windows_score_and_select_as_one_row_at_a_time() {
                             format,
                             rows_b.ptr(),
                             u_b.ptr(),
+                            None,
                             table_b.ptr(),
                             pool_b.ptr(),
                             scores_b.ptr(),
@@ -2109,6 +2111,130 @@ fn windows_score_and_select_as_one_row_at_a_time() {
                 }
             }
             eprintln!("    {ih} x {id}, {cells} cells, {format:?}: {} launches", launches.len());
+        }
+    }
+}
+
+/// The scores of rows with a weight for each head, most of them negative: 1K, 20K and 200K single
+/// cells at Mistral 5 Nano's shape (4 heads of 128), 8 heads of 128, DeepSeek-V4.1's 32 of 128 and
+/// blocks of four at 16 of 256; steps of 1, 3, 4 and 64 rows of two sequences, behind rows that the
+/// launch leaves out. Every score is the definition's, a row's bits do not depend on the rows
+/// beside it, and the cells picked from the scores are the best, the lower of equal ones first.
+#[test]
+fn weighted_heads_score_with_their_signs() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        eprintln!("  {}", gpu.name());
+        let mut rng = Rng(0x0a5a_5e1e_c7ed_0411);
+        for (width, cells, block, top_k, format) in [
+            (NARROW, 1024usize, 1u32, 512u32, KeyFormat::F32),
+            (NARROW, 20_000, 1, 2048, KeyFormat::F16),
+            (NARROW, 200_000, 1, 2048, KeyFormat::F16),
+            ((8, 128), 20_000, 1, 2048, KeyFormat::F16),
+            ((32, 128), 20_000, 1, 512, KeyFormat::F16),
+            (WIDE, 20_000, 4, 2048, KeyFormat::F32),
+        ] {
+            let shape = IndexerShape { block, ..indexer_shape_of(width, top_k) };
+            let (ih, id) = (shape.n_head as usize, shape.key_dim as usize);
+            let n_blocks = cells / block as usize;
+            let bpe = 128 / block as usize;
+            let entries = n_blocks.div_ceil(bpe);
+            let random = rng.floats(entries * bpe * id, 1.0);
+            let (stored, pool_b) = match format {
+                KeyFormat::F32 => (random.clone(), gpu.floats(&random)),
+                KeyFormat::F16 => {
+                    let halves = f32_to_half_bytes(&random);
+                    (half_to_f32(&halves), gpu.bytes(&halves))
+                }
+            };
+            // Sequence 0 has the pool's slots in reverse, sequence 1 in order.
+            let table: Vec<u32> = (0..entries as u32).rev().chain(0..entries as u32).collect();
+            let table_b = gpu.words(&table);
+            let key_of = |seq: usize, j: usize| -> &[f32] {
+                let at = table[seq * entries + j / bpe] as usize * bpe + j % bpe;
+                &stored[at * id..(at + 1) * id]
+            };
+            let stride = n_blocks as u32 + 3;
+            let before = 3; // rows of the step in front of the launch's
+            for n in [1usize, 3, 4, 64] {
+                let of = |row: usize| (row % 4 / 2, cells - 1 - row);
+                let attn_rows: Vec<AttnRow> = (0..before + n)
+                    .map(|row| {
+                        let (seq, pos) = of(row);
+                        let table = (seq * entries) as u32;
+                        AttnRow { table, pos: pos as u32, slot_base: 0, n_slots: 0 }
+                    })
+                    .collect();
+                let u = rng.floats((before + n) * ih * id, 1.0);
+                let weights = head_weights(&mut rng, before + n, ih);
+                let rows_b = gpu.bytes(&AttnRow::to_bytes(&attn_rows));
+                let (u_b, weights_b) = (gpu.floats(&u), gpu.floats(&weights));
+                let run = |row0: usize, rows: usize| {
+                    let scores = gpu.empty(rows as u64 * u64::from(stride) * 4);
+                    unsafe {
+                        gpu.q4
+                            .block_scores(
+                                &gpu.stream,
+                                shape,
+                                format,
+                                rows_b.ptr(),
+                                u_b.ptr(),
+                                Some(weights_b.ptr()),
+                                table_b.ptr(),
+                                pool_b.ptr(),
+                                scores.ptr(),
+                                row0 as u32,
+                                rows as u32,
+                                stride,
+                            )
+                            .unwrap();
+                    }
+                    scores
+                };
+                let scores_b = run(before, n);
+                let scores = gpu.read(&scores_b, n * stride as usize);
+                let (mut worst, mut negative, mut seen) = (0.0f64, 0, 0);
+                for i in 0..n {
+                    let (seq, pos) = of(before + i);
+                    let got = &scores[i * stride as usize..][..(pos + 1) / block as usize];
+                    negative += got.iter().filter(|s| **s < 0.0).count();
+                    seen += got.len();
+                    let row = before + i;
+                    let (ur, wr) = (&u[row * ih * id..][..ih * id], &weights[row * ih..][..ih]);
+                    let step = if n <= 4 { 1.max(got.len() / 5000) } else { got.len() / 100 };
+                    let largest = got.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+                    for j in (0..got.len()).step_by(step).chain([got.len() - 1]) {
+                        let want = cell_score(ur, Some(wr), key_of(seq, j));
+                        worst = worst.max((f64::from(got[j]) - want).abs() / f64::from(largest));
+                    }
+                    if i < 5 {
+                        let alone = gpu.read(&run(row, 1), got.len());
+                        assert!(
+                            got.iter().zip(&alone).all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "{ih} x {id}, {cells} cells: row {i} of {n} is another alone"
+                        );
+                    }
+                }
+                let share = 100.0 * negative as f64 / seen as f64;
+                eprintln!(
+                    "    {ih} x {id}, {cells} cells, {format:?}, {n} rows: off by {worst:.1e}, \
+                     {share:.0} % negative"
+                );
+                assert!(worst < 1e-6, "{worst}");
+                assert!(n < 3 || share > 40.0, "a test of few negative scores: {share} %");
+                let rule = SelectionRule::CellBudget;
+                let cap = shape.max_ranges(0);
+                let launched = &attn_rows[before..];
+                let selected =
+                    run_select(&gpu, shape, rule, launched, &scores_b, stride, None, cap);
+                for (i, row) in launched.iter().enumerate() {
+                    let len = row.pos as usize + 1;
+                    let got = &scores[i * stride as usize..][..len / block as usize];
+                    let want = select_cells(rule, &shape, len, got);
+                    assert_eq!(selected.cells[i][0], want, "row {i} of {n}, {cells} cells");
+                }
+            }
         }
     }
 }
@@ -2580,6 +2706,7 @@ fn lists_reach_the_attention(
                     KeyFormat::F32,
                     rows_ptr,
                     u_b.ptr(),
+                    None,
                     key_table.ptr(),
                     key_pool.ptr(),
                     scores_b.ptr(),

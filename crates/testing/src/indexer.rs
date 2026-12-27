@@ -32,6 +32,39 @@ pub fn signed_rows(rng: &mut Rng, n: usize, k: usize) -> Vec<(&'static str, Vec<
     rows
 }
 
+/// Weights of `rows` rows for `heads` heads each: all negative, nine in ten negative, all positive
+/// and of both signs in turn. `u . P` of random values is below 0 for half of the heads, so a row
+/// with negative weights has some cells that no head likes, which score 0, above all others.
+pub fn head_weights(rng: &mut Rng, rows: usize, heads: usize) -> Vec<f32> {
+    let mut weights = Vec::with_capacity(rows * heads);
+    for row in 0..rows {
+        for _ in 0..heads {
+            let size = 0.05 + rng.unit().abs();
+            let negative = match row % 4 {
+                0 => true,
+                1 => rng.below(10) != 0,
+                2 => false,
+                _ => rng.below(2) == 0,
+            };
+            weights.push(if negative { -size } else { size });
+        }
+    }
+    weights
+}
+
+/// The score of a key for one row in f64, by its definition: the sum over the heads of
+/// `w * max(0, u . key)`, with every weight 1 where there are none. `u` holds the heads one behind
+/// the other, each as wide as the key.
+pub fn cell_score(u: &[f32], weights: Option<&[f32]>, key: &[f32]) -> f64 {
+    let heads = u.chunks_exact(key.len()).enumerate();
+    heads
+        .map(|(e, head)| {
+            let dot: f64 = head.iter().zip(key).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum();
+            weights.map_or(1.0, |w| f64::from(w[e])) * dot.max(0.0)
+        })
+        .sum()
+}
+
 /// The `k` places of the largest scores, ascending; of equal scores (`0.0` and `-0.0` are) the
 /// lower place. All of them when there are no more than `k`.
 pub fn best(scores: &[f32], k: usize) -> Vec<u32> {

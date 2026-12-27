@@ -145,7 +145,7 @@ pub fn times(ordinal: u32) -> Result<Vec<(String, f64)>> {
         // SAFETY: as above.
         unsafe {
             let score = || {
-                q4.block_scores(&stream, ishape, KeyFormat::F32, rows.ptr(), u.ptr(), key_table.ptr(), key_pool.ptr(), scores.ptr(), 0, 1, max_blocks)
+                q4.block_scores(&stream, ishape, KeyFormat::F32, rows.ptr(), u.ptr(), None, key_table.ptr(), key_pool.ptr(), scores.ptr(), 0, 1, max_blocks)
             };
             out.push((format!("block scores, one row of {cells} cells"), time(&stream, score)?));
             score()?;

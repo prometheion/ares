@@ -19,7 +19,8 @@
 //     of the rows row0 .. row0 + grid.y - 1 that see more than `dense_limit` cells; an invocation
 //     per block, the dot products in the order of the values (a first version: CUDA spreads a
 //     block over a warp). Any width the host's check takes: up to 4 heads of 128 the row's
-//     queries are staged in shared memory, wider ones are read from the buffer.
+//     queries are staged in shared memory, wider ones are read from the buffer. WEIGHTED: the sum
+//     of w[row][e] * max(0, u[row][e] . P[j]), with a weight for each head that may be negative.
 //
 // The sums of squares are trees in shared memory over the 64 invocations of a workgroup, so no
 // subgroup operation is needed.
@@ -28,12 +29,13 @@
 #extension GL_EXT_shader_16bit_storage : require
 
 layout(local_size_x = 64) in;
+layout(constant_id = 0) const bool WEIGHTED = false;  // mode 2
 
 layout(push_constant, std430) uniform Push {
     uint64_t step;
     uint64_t attn_rows;
     uint64_t iq;      // window: the queries; scores: u
-    uint64_t raw;     // window, commit: the raw keys
+    uint64_t raw;     // window, commit: the raw keys; scores: the weights, [row][head]
     uint64_t q_norm;  // window; scores: the scores
     uint64_t k_norm;
     uint64_t rope;
@@ -282,7 +284,8 @@ void scores() {
             const float q = staged ? uu[e * g_id + i] : ldf(queries + 4 * (e * g_id + i));
             dot += q * p;
         }
-        score += max(dot, 0.0);
+        const float part = max(dot, 0.0);
+        score += WEIGHTED ? part * ldf(pc.raw + 4 * (uint64_t(row) * g_ih + e)) : part;
     }
     FloatRef(pc.q_norm + 4 * (uint64_t(gl_WorkGroupID.y) * pc.which + j)).v[0] = score;
 }

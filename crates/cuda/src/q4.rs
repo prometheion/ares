@@ -427,6 +427,10 @@ pub struct Q4Kernels {
     block_scores: Function,
     block_scores_row: Function,
     block_scores_wide: Function,
+    /// The three above for rows with a weight for each head.
+    block_scores_weighted: Function,
+    block_scores_row_weighted: Function,
+    block_scores_wide_weighted: Function,
     select: Function,
     select_many: Function,
     select_chunks: Function,
@@ -481,6 +485,9 @@ impl Q4Kernels {
             block_scores: module.function("ares_q4_block_scores")?,
             block_scores_row: module.function("ares_q4_block_scores_row")?,
             block_scores_wide: module.function("ares_q4_block_scores_wide")?,
+            block_scores_weighted: module.function("ares_q4_block_scores_weighted")?,
+            block_scores_row_weighted: module.function("ares_q4_block_scores_row_weighted")?,
+            block_scores_wide_weighted: module.function("ares_q4_block_scores_wide_weighted")?,
             select: module.function("ares_q4_select")?,
             select_many: module.function("ares_q4_select_many")?,
             select_chunks: module.function("ares_q4_select_chunks")?,
@@ -905,6 +912,10 @@ impl Q4Kernels {
     /// distance between the rows in `scores` and at least the blocks of the
     /// longest row.
     ///
+    /// `weights` (`[row][n_head]` f32, for the rows of the step like `u`) says how much each head
+    /// of a row counts, with a sign: `sum_e w[row0 + i][e] * max(0, u[row0 + i][e] . P[j])`.
+    /// `None`: every head counts 1.
+    ///
     /// Consecutive rows of one sequence (a draft window's, a prompt's) are scored up to four
     /// at a time from one read of each key; the scores are those of one row at a time, bit for
     /// bit.
@@ -914,7 +925,7 @@ impl Q4Kernels {
     ///
     /// # Safety
     ///
-    /// `attn_rows` and `u` (`[row][n_head][key_dim]` f32) must cover the rows
+    /// `attn_rows`, `u` (`[row][n_head][key_dim]` f32) and `weights` must cover the rows
     /// of the launch, `scores` `n_rows * max_blocks` f32, and the key table
     /// and pool every block the rows see, on the stream's device.
     #[allow(clippy::too_many_arguments)]
@@ -925,6 +936,7 @@ impl Q4Kernels {
         format: KeyFormat,
         attn_rows: DevicePtr,
         u: DevicePtr,
+        weights: Option<DevicePtr>,
         key_table: DevicePtr,
         key_pool: DevicePtr,
         scores: DevicePtr,
@@ -961,6 +973,7 @@ impl Q4Kernels {
         let mut args = Args::new()
             .ptr(attn_rows)
             .ptr(u)
+            .ptr(weights.unwrap_or(DevicePtr::NULL))
             .ptr(key_table)
             .ptr(key_pool)
             .ptr(scores)
@@ -973,16 +986,24 @@ impl Q4Kernels {
         let grid = [max_blocks.div_ceil(span), groups, 1];
         if wide {
             args = args.u32(group);
-            // SAFETY: the argument list matches ares_q4_block_scores_wide; the queries of
-            // `group` rows take at most 32 KiB, or one row's at most 32 KiB by `check`.
-            unsafe {
-                self.block_scores_wide.launch(stream, grid, [256, 1, 1], group * staged, args)
-            }
+            let function = match weights {
+                Some(_) => &self.block_scores_wide_weighted,
+                None => &self.block_scores_wide,
+            };
+            // SAFETY: the argument list matches ares_q4_block_scores_wide and its weighted form;
+            // the queries of `group` rows take at most 32 KiB, or one row's at most 32 KiB by
+            // `check`.
+            unsafe { function.launch(stream, grid, [256, 1, 1], group * staged, args) }
         } else {
             // One row alone takes the kernel with one row's queries in registers, which holds
             // more threads on a multiprocessor.
-            let function = if group == 1 { &self.block_scores_row } else { &self.block_scores };
-            // SAFETY: the argument list matches ares_q4_block_scores and _row.
+            let function = match (group, weights) {
+                (1, None) => &self.block_scores_row,
+                (1, Some(_)) => &self.block_scores_row_weighted,
+                (_, None) => &self.block_scores,
+                (_, Some(_)) => &self.block_scores_weighted,
+            };
+            // SAFETY: the argument list matches ares_q4_block_scores and its forms.
             unsafe { function.launch(stream, grid, [256, 1, 1], 0, args) }
         }
     }

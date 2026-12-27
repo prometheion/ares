@@ -241,6 +241,7 @@ fn indexer_step<B: Gpu>(device: &B::Device, (n_head, key_dim): (u32, u32)) -> Wr
                 KeyFormat::F32,
                 s.at(attn_rows),
                 s.at(u),
+                None,
                 s.at(key_table),
                 s.at(key_pool),
                 s.at(scores),
