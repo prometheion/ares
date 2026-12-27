@@ -1293,10 +1293,15 @@ impl Planning<'_> {
         let ram = |part: &Options| self.ram_to_run(options, placement, part, page);
         let ((needs, transit), (now, _)) = (ram(&part), ram(self.part));
         // As the budget has it (`Budget::cut_to`): the cap of the devices' host heap on Vulkan
-        // holds for what is page-locked, and what is in transit comes on top of it.
+        // holds for what is page-locked, and on a heap of its own what is in transit comes on
+        // top of it; on a pool it is the same RAM.
         let (ram, _) = super::ram::lockable(options.ram, None);
         let heap = self.heap.map(|h| h.planned(self.pool_takes(devices, &footprint, pages, near)));
-        let limit = heap.map_or(ram, |heap| ram.min(heap.cap + transit));
+        let over = match heap {
+            Some(heap) if heap.pool.is_some() => 0,
+            _ => transit,
+        };
+        let limit = heap.map_or(ram, |heap| ram.min(heap.cap + over));
         let short_of_ram = (needs > limit).then(|| ShortOfRam {
             needs: Bytes(needs),
             more: Bytes(needs.saturating_sub(now)),
@@ -2250,8 +2255,9 @@ mod tests {
                 LoadOptions { ram: Some(1 << 40), cache, ..LoadOptions::new("dense.gguf") };
             plan.wide_steps(&options, &device, &one, (8, None), true).unwrap().short_of_ram
         };
-        assert!(wide_pool(takes + locked - 1).is_some(), "a byte too little of the pool");
-        assert_eq!(wide_pool(takes + locked), None, "the wide footprint and the lockable RAM fit");
+        let needed = locked + transit;
+        assert!(wide_pool(takes + needed - 1).is_some(), "a byte too little of the pool");
+        assert_eq!(wide_pool(takes + needed), None, "the wide footprint and the lockable RAM fit");
         std::fs::remove_file(&path).unwrap();
     }
 

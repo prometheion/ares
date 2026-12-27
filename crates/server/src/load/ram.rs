@@ -183,7 +183,10 @@ impl Budget {
     /// what the engine needs to run, which beside other models at `site` is no room (theirs
     /// may be what the cap left out).
     fn cut_to(&mut self, cap: &HeapCap, site: &Site, named: bool) -> Result<(), LoadError> {
-        if self.lockable() <= cap.cap {
+        // On a pool the ordinary memory in transit is the same RAM; on a heap of its own it is
+        // on top of the page-locked cap.
+        let over = if cap.pool.is_some() { 0 } else { self.transit };
+        if self.lockable() + self.transit - over <= cap.cap {
             tracing::info!(
                 "plan: page-locked RAM, at most {}, is within the devices' host heap: {}",
                 Bytes(self.lockable()),
@@ -191,16 +194,17 @@ impl Budget {
             );
             return Ok(());
         }
-        let ram = cap.cap + self.transit;
+        let ram = cap.cap + over;
         let needs = self.needs();
         if ram < needs.iter().map(|(_, bytes)| bytes).sum() {
             let refused = refuse(format!("{}; {}", plan::too_little_ram(ram, &needs), cap.why()));
             return Err(short(site, refused));
         }
+        let page_locked = ram - self.transit;
         tracing::info!(
             "plan: page-locked RAM is cut from {} to {} ({}): {}",
             Bytes(self.lockable()),
-            Bytes(cap.cap),
+            Bytes(page_locked),
             match named {
                 true => "--ram is cut to it",
                 false => "the limit of what the machine has is cut to it",
@@ -554,6 +558,21 @@ mod tests {
         let mut within = budget(16 * GIB, 2 * GIB);
         within.cut_to(&cap, &site(false), true).unwrap();
         assert_eq!((within.lockable(), within.why.as_str()), (16 * GIB, "what the machine has"));
+    }
+
+    /// On a pool the ordinary memory in transit is the same RAM, so the cap covers it; on a heap
+    /// of its own it comes on top of the page-locked cap.
+    #[test]
+    fn a_pool_cap_holds_the_buffers_in_transit_too() {
+        let mut cap = gtt(0);
+        cap.pool = Some((0, crate::load::pool::Pool { bytes: 52 * GIB, host: 13 * GIB }));
+        let mut plan = budget(30 * GIB, 2 * GIB);
+        plan.cut_to(&cap, &site(false), false).unwrap();
+        assert_eq!(plan.ram, cap.cap);
+        let mut off = budget(30 * GIB, 2 * GIB);
+        let heap = gtt(0);
+        off.cut_to(&heap, &site(false), false).unwrap();
+        assert_eq!(off.ram, heap.cap + off.transit);
     }
 
     #[test]
