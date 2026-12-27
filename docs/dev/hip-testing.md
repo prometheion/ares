@@ -232,6 +232,7 @@ Look at the `step profile` lines with 3 to 4.5 rows a step, at `one every ... ms
 | 8a has sections above 16 ms | something else waits too. Stop, start 8a once more with `GPU_MAX_HW_QUEUES=1` in front (HIP's own setting: one queue for all streams), and send both logs |
 | neither has any | the slow speed did not come. Send the three requests to 8b again, up to three times |
 | all sections of 8a are slower than the best of 8b by more than 1 ms | the copies cost the step more than we computed. That is worth knowing; go on |
+| 8a is slower than the fast sections of 8b only in lines with more launches a step (up to 76 more) | those steps predict the next layers' experts, now in their own time: we expect 1.4 to 2 ms in each. Send both lines |
 
 At the end of each line stands what the step asked of HIP. In 8b there should be 20 to 25 waits a step for an
 event still to come (one a layer, and half of the steps only draft), in the others next to none. The answers

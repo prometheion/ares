@@ -112,23 +112,35 @@ steps that run the model, by where the two were (from the first recurrent layer 
 - No step is on the wrong side. The slow second has fast steps, and in them the copies are in queue 2.
 - With the copies in queue 4 and the predictions in queue 3 a step is slow too.
 - In the fast second the stream of uploads is in queue 3. It waits for nothing there, and costs nothing.
-- The price is 14.7 ms over 794 launches, some 18 us each: the gap behind a launch goes from 3.6 to 19 us,
-  or a kernel shorter than that takes 14 to 15 us.
+- The price is 14.7 ms over 794 launches, some 18 us each on average.
 
-**No kernel is spared.** At first some kernels seemed to pay and others never. That came from sorting launches
-by the pause in front of them: a launch that pays by a pause leaves the class of short pauses, and what stays
-there are the launches of the fast steps.
+**Five of six launches pay, and nine kernels are spared.** The same launch of the step (its position from
+the first recurrent layer to the last, 793 of them) in the 19 steps with no copy or prediction in queue 2
+against the 45 fast ones; medians over the steps, then over a kernel's launches:
 
-- Kernels that are launched only inside layers pay in the same share of their launches: 58 % of
-  `ares_q4_read_rows_up_q8_0`, 59 % of `ares_expert_logits`, 59 % of `ares_expert_pick` and 55 % of
-  `ares_conv_window` stand behind a pause of 10 to 20 us in the slow seconds, against 9 % in the fast.
-- `ares_expert_group`, `ares_swiglu_quant`, `ares_gated_norm_quant` and `ares_delta_window_f32_d128` pay in
-  their own time instead: 14 to 15 us where they took 2 to 9. With the copies in queue 2 they take as long
-  as ever, in the slow second too.
+| | launches a step | own time, us | gap behind it, us |
+| --- | ---: | ---: | ---: |
+| `ares_swiglu_quant` | 38 | 2.0 to 14.4 | 3.6 to 22.4 |
+| `ares_gated_norm_quant` | 29 | 2.4 to 14.8 | 3.6 to 19.1 |
+| `ares_mmvq_two_q8_0` | 143 | 8.2 to 16.0 | 3.6 to 22.4 |
+| `ares_delta_window_f32_d128` | 29 | 9.3 to 15.8 | 3.6 to 19.0 |
+| `ares_expert_logits` | 38 | 13.5 to 19.2 | 3.6 to 19.2 |
+| `ares_mmvq_q8_0` | 47 | 23.0 to 23.0 | 3.6 to 18.8 |
+| `ares_expert_pick` | 38 | 3.9 to 4.1 | 3.6 to 4.0 |
+| `ares_conv_window` | 29 | 4.2 to 4.3 | 3.6 to 4.1 |
+| `ares_conv_commit` | 29 | 1.2 to 1.5 | 3.6 to 4.0 |
+| `ares_quantize_act` | 9 | 1.8 to 2.0 | 3.6 to 3.9 |
+
+- A launch that pays has a gap of about 19 us or more behind it, and a short kernel takes 14 to 19 us as
+  well. The 667 launches of these kernels pay some 22 us each.
+- The other 126 pay about 0.6 us. They are the last four of the table and `ares_q4_indexer_commit`,
+  `ares_q4_hand_over`, `ares_q4_read_write`, `ares_q4_ngram_decode` and `ares_q4_ngram_commit`. A pause in
+  front of one of them belongs to the kernel before it.
 - `ares_draft_put`, `ares_sample_top` and `ares_gather_rows` run behind the last router of a step, where
   nothing waits any more, and pay nothing.
 
-Not explained: when a launch pays by a pause and when in its own time, and why `ares_delta_commit_f32_d128`,
-which runs at the start of a step, pays so seldom.
+Not explained: why those nine are spared (their grid, workgroup, LDS and registers do not set them apart),
+when a launch pays in its own time too, and why `ares_delta_commit_f32_d128`, which runs at the start of a
+step and outside this window, pays so seldom. Nobody pays while no stream waits in queue 3.
 
 What was changed for it is in [hip.md](../architecture/hip.md#two-speeds-of-a-step).

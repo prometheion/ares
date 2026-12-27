@@ -162,8 +162,8 @@ impl crate::Device<Cuda> for ares_cuda::Device {
 
     /// The decode steps that are split here keep to one stream. Another stream that waits for the
     /// router of a layer is a barrier in another hardware queue of an AMD card, and while one waits
-    /// in the queue that shares a pipe with the step's, every launch of the step costs some 18 us
-    /// more (#514, `docs/dev/architecture/hip.md`, "Two speeds of a step").
+    /// in the queue that shares a pipe with the step's, a launch of the step costs some 18 us more on
+    /// average (#514, `docs/dev/architecture/hip.md`, "Two speeds of a step").
     fn splits_on_one_stream(&self) -> bool {
         crate::Device::expert_handoff(self) == crate::ExpertHandoff::Split
             && !COPIES_BESIDE_SPLIT_STEPS.load(Ordering::Relaxed)
