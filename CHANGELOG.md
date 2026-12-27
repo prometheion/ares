@@ -14,6 +14,8 @@ the release's notes.
 
 ### Bug fixes
 
+- A long prompt or a large grammar no longer holds up other requests while it is tokenized (#579)
+
 ### Other
 
 ## 0.1.0 - 2026-12-29

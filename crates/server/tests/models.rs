@@ -867,6 +867,41 @@ async fn reading_or_setting_lora_adapters_does_not_load_a_model_or_postpone_its_
     assert_eq!(w.machine.log(), ["load a", "unload a"]);
 }
 
+/// A request that still tokenizes its prompt in the engine holds its model:
+/// the client that left does not take the lease away with it (#402).
+#[tokio::test]
+async fn a_model_stays_while_the_prompt_of_a_client_that_left_is_tokenized() {
+    let gate = Gate::default();
+    let w = world("[a]\nmodel = /a.gguf\ncontext = 4\nidle-unload = 60\n", &[10]);
+    let app = router_over(w.models.clone(), Config::default());
+    drop(w.models.acquire("a").await.unwrap());
+    let engine = w.machine.engine("a");
+    engine.hold_submissions(&gate);
+    let call = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let body = r#"{"model": "a", "messages": [{"role": "user", "content": "hi"}]}"#;
+            post(&app, "/v1/chat/completions", body).await
+        }
+    });
+    eventually("the request to reach the engine", || engine.submitted().len() == 1).await;
+    call.abort();
+    let _ = call.await;
+
+    w.clock.advance(1000);
+    w.models.ask_unload("a").unwrap();
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(w.machine.log(), ["load a"], "the prompt still holds the model");
+    }
+
+    gate.open();
+    eventually("the cancel", || engine.cancelled().len() == 1).await;
+    w.until("a", "unloaded").await;
+    assert_eq!(engine.cancelled(), [engine.submitted()[0].id]);
+    assert_eq!(w.machine.log(), ["load a", "unload a"]);
+}
+
 // --- failures -------------------------------------------------------------------
 
 #[tokio::test]

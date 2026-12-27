@@ -250,7 +250,7 @@ async fn respond(
         let progress = parsed.stream && parsed.progress;
         let live = parsed.stream && parsed.timings_per_token;
         runs.push(
-            Generation::start(app, &lease, request, sorter)?.reporting(progress).timing(live),
+            Generation::start(app, &lease, request, sorter).await?.reporting(progress).timing(live),
         );
     }
     let response = if parsed.stream {
