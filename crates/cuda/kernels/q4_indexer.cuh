@@ -89,7 +89,7 @@ static __device__ __forceinline__ float q4_rotated(const float* x, const float2*
 // The norm of the ID values a warp staged in shared memory, in place: x / rms(x) * w, or with
 // `layer_norm` (x - mean) / sqrt(variance + eps) * w + b, whose ID biases lie behind the ID
 // weights. The mean is taken of the values less the first one, so that a key far from zero keeps
-// the digits of its spread (as ares_tower_norm_f32), and a constant key is its bias exactly.
+// the digits of its spread (as ares_layer_norm_f32), and a constant key is its bias exactly.
 static __device__ __forceinline__ void q4_head_norm(float* x, const Q4Geo& g, uint32_t lane, const float* weight,
                                                     float eps) {
     if (g.layer_norm) {

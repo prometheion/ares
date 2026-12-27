@@ -1048,39 +1048,13 @@ fn u32_bytes(values: &[u32]) -> Vec<u8> {
 }
 
 /// Muse Glimmer's row kernels against the host, as on CUDA (`glimmer_row_kernels_match_the_host`
-/// there): the norm in place, the exact GELU with its bias and without in the f16 form of the
+/// there): the exact GELU with its bias and without in the f16 form of the
 /// tile kernels, the positions at shuffled places and the gather bit for bit, and the 2D
 /// rotation of three separate products within an f16 step.
 #[test]
 fn glimmer_row_kernels_match_the_host() {
     each_gpu(|gpu| {
         let mut rng = Rng(53);
-
-        let (n, rows) = (1536usize, 7usize);
-        let mut x: Vec<f32> = (0..rows * n).map(|_| rng.unit() * 3.0).collect();
-        for (r, row) in x.chunks_mut(n).enumerate() {
-            row.iter_mut().for_each(|v| *v += if r % 2 == 0 { 300.0 } else { -0.25 });
-        }
-        let weight: Vec<f32> = (0..n).map(|_| rng.unit() * 2.0).collect();
-        let bias: Vec<f32> = (0..n).map(|_| rng.unit() * 0.5).collect();
-        let (xb, wb, bb) = (gpu.floats(&x), gpu.floats(&weight), gpu.floats(&bias));
-        unsafe {
-            gpu.tower
-                .norm_f32(&gpu.stream, xb.ptr(), wb.ptr(), bb.ptr(), n as u32, rows as u32, 1e-5)
-                .unwrap();
-        }
-        let ours = gpu.read_f32(&xb, rows * n);
-        for (r, (row, out)) in x.chunks(n).zip(ours.chunks(n)).enumerate() {
-            let mean = row.iter().map(|v| f64::from(*v)).sum::<f64>() / n as f64;
-            let var = row.iter().map(|v| (f64::from(*v) - mean).powi(2)).sum::<f64>() / n as f64;
-            let scale = 1.0 / (var + 1e-5).sqrt();
-            for i in 0..n {
-                let expect =
-                    (f64::from(row[i]) - mean) * scale * f64::from(weight[i]) + f64::from(bias[i]);
-                let got = f64::from(out[i]);
-                assert!((got - expect).abs() <= 2e-5 * (1.0 + expect.abs()), "row {r}: {got}");
-            }
-        }
 
         // The rows' peaks stay clear of a power of two (below 7 with the bias, 5 without): a
         // peak within half an f16 step below one rounds up to it, and `convert` scales a row

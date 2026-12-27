@@ -449,6 +449,23 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         Ok(unsafe { ares_cuda::Kernels::add_to_f32(self, stream, out, a, b, n) }?)
     }
 
+    unsafe fn layer_norm_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Kernels::layer_norm_f32`.
+        Ok(unsafe {
+            ares_cuda::Kernels::layer_norm_f32(self, stream, x, weight, bias, y, n, rows, eps)
+        }?)
+    }
+
     unsafe fn rms_norm_f32(
         &self,
         stream: &Stream,
@@ -2204,22 +2221,6 @@ impl crate::TowerKernels<Cuda> for ares_cuda::TowerKernels {
             ares_cuda::TowerKernels::attention_window(
                 self, stream, heads, out, shape, first, count, scale,
             )
-        }?)
-    }
-
-    unsafe fn norm_f32(
-        &self,
-        stream: &ares_cuda::Stream,
-        x: DevicePtr,
-        weight: DevicePtr,
-        bias: DevicePtr,
-        n: u32,
-        n_rows: u32,
-        eps: f32,
-    ) -> Result<()> {
-        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::norm_f32`.
-        Ok(unsafe {
-            ares_cuda::TowerKernels::norm_f32(self, stream, x, weight, bias, n, n_rows, eps)
         }?)
     }
 

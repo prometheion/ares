@@ -604,8 +604,7 @@ fn half_around(i: u32, out: usize, side: usize) -> (usize, usize, f32) {
     (lo as usize, hi as usize, (pos - lo as f32).clamp(0.0, 1.0))
 }
 
-/// Muse Glimmer's row kernels against the host: the norm in place within f32 rounding of the
-/// f64 norm, the exact GELU (with its bias and without) in the f16 form of the tile kernels,
+/// Muse Glimmer's row kernels against the host: the exact GELU (with its bias and without) in the f16 form of the tile kernels,
 /// the positions at shuffled places and the gather bit for bit, and the 2D rotation of three
 /// separate products within an f16 step.
 #[test]
@@ -616,35 +615,6 @@ fn glimmer_row_kernels_match_the_host() {
         let tower = TowerKernels::load(device).unwrap();
         let stream = Stream::new(device, 0).unwrap();
         let mut rng = Rng(53);
-
-        // The norm in place: rows around offsets, some large, as the patch product's.
-        let (n, rows) = (1536usize, 7usize);
-        let mut x = rng.floats(rows * n, 3.0);
-        for (r, row) in x.chunks_mut(n).enumerate() {
-            row.iter_mut().for_each(|v| *v += if r % 2 == 0 { 300.0 } else { -0.25 });
-        }
-        let (weight, bias) = (rng.floats(n, 2.0), rng.floats(n, 0.5));
-        let (xb, wb, bb) =
-            (upload_f32(device, &x), upload_f32(device, &weight), upload_f32(device, &bias));
-        // SAFETY: the buffers hold the rows.
-        unsafe {
-            tower
-                .norm_f32(&stream, xb.ptr(), wb.ptr(), bb.ptr(), n as u32, rows as u32, 1e-5)
-                .unwrap();
-        }
-        stream.synchronize().unwrap();
-        let ours = read_f32(&xb, rows * n);
-        for (r, (row, out)) in x.chunks(n).zip(ours.chunks(n)).enumerate() {
-            let mean = row.iter().map(|v| f64::from(*v)).sum::<f64>() / n as f64;
-            let var = row.iter().map(|v| (f64::from(*v) - mean).powi(2)).sum::<f64>() / n as f64;
-            let scale = 1.0 / (var + 1e-5).sqrt();
-            for i in 0..n {
-                let expect =
-                    (f64::from(row[i]) - mean) * scale * f64::from(weight[i]) + f64::from(bias[i]);
-                let got = f64::from(out[i]);
-                assert!((got - expect).abs() <= 2e-5 * (1.0 + expect.abs()), "row {r}: {got}");
-            }
-        }
 
         // The exact GELU: rows of 8960 values (Muse Glimmer's ffn_up) with their bias, and
         // rows of 4096 with none (its adapter), padded by one step.

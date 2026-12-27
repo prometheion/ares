@@ -17,7 +17,7 @@ use ares_core::GgmlType;
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::memory::DevicePtr;
-use crate::module::{Args, Function, Module};
+use crate::module::{Args, Function, Lazy, Module};
 use crate::prefill::{Precision, Prefill, PrefillFamily, PrefillPath};
 use crate::stream::Stream;
 use crate::weights::{self, Quantized};
@@ -28,6 +28,7 @@ pub use layout::{ActivationForm, Layout, LayoutKernel, LayoutRows, LayoutTable};
 
 static ADD_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_f32.spv"));
 static ADD_TO_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_to_f32.spv"));
+static LAYER_NORM_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layer_norm_f32.spv"));
 static RMS_NORM_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rms_norm_f32.spv"));
 static SCALE_SOFTCAP_F32: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/scale_softcap_f32.spv"));
@@ -61,6 +62,7 @@ struct Set {
     add_f32: Function,
     add_to_f32: Function,
     rms_norm_f32: Function,
+    layer_norm_f32: Arc<Lazy>,
     scale_softcap_f32: Function,
     sum32_f32: Function,
     /// Index `i` has workgroups of `32 * (i + 1)` invocations.
@@ -180,6 +182,7 @@ impl Kernels {
             add_f32: main(ADD_F32)?,
             add_to_f32: main(ADD_TO_F32)?,
             rms_norm_f32: main(RMS_NORM_F32)?,
+            layer_norm_f32: Lazy::new(device, LAYER_NORM_F32),
             scale_softcap_f32: main(SCALE_SOFTCAP_F32)?,
             sum32_f32: main(SUM32_F32)?,
             matvec_q4_k,
@@ -844,6 +847,38 @@ impl Kernels {
         let args = Args::new().ptr(x).ptr(weight).ptr(y).u32(n).u32(rows).f32(eps);
         // SAFETY: the argument list matches rms_norm_f32.comp.
         unsafe { self.0.rms_norm_f32.launch(stream, self.grid(rows), args) }
+    }
+
+    /// Layer norm of `rows` rows of `n` f32 values:
+    /// `y = (x - mean) / sqrt(variance + eps) * weight + bias`, the mean and variance in f32.
+    /// `n` a multiple of 4. `y` may be `x`.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `x` and `y` must address
+    /// `rows * n` f32 values and `weight` and `bias` `n` each.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn layer_norm_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        if n == 0 || !n.is_multiple_of(4) || n.checked_mul(rows).is_none() {
+            let what = format!("{rows} rows of {n} values: n a multiple of 4");
+            return Err(Error::invalid("layer norm", what));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(x).ptr(weight).ptr(bias).ptr(y).u32(n).u32(rows).f32(eps);
+        // SAFETY: the argument list matches layer_norm_f32.comp; the ranges are the caller's.
+        unsafe { self.0.layer_norm_f32.get()?.launch(stream, self.grid(rows), args) }
     }
 
     /// Scales `n` logits by `scale` and applies the tanh soft cap `cap * tanh(v / cap)`

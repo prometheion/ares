@@ -120,17 +120,6 @@ pub trait TowerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         scale: f32,
     ) -> Result<()>;
 
-    unsafe fn norm_f32(
-        &self,
-        stream: &B::Stream,
-        x: DevicePtr,
-        weight: DevicePtr,
-        bias: DevicePtr,
-        n: u32,
-        n_rows: u32,
-        eps: f32,
-    ) -> Result<()>;
-
     unsafe fn gelu_erf_f16(
         &self,
         stream: &B::Stream,

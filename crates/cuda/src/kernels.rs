@@ -10,7 +10,7 @@ use std::sync::Arc;
 use ares_core::GgmlType;
 
 use crate::device::Device;
-use crate::error::{Error, Result, check_align};
+use crate::error::{Error, Result, check_align, invalid};
 use crate::memory::{DeviceBuffer, DevicePtr};
 use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::{Event, Stream};
@@ -372,6 +372,7 @@ pub struct Kernels {
     sum_peer_f32: Function,
     sum_peer2_f32: Function,
     rms_norm_f32: Function,
+    layer_norm_f32: Function,
     scale_softcap_f32: Function,
     quantize_act: Function,
     /// The decode kernel of each type of [`TYPES`].
@@ -490,6 +491,26 @@ fn probe_full_rate(device: &Device, module: &Module) -> Result<bool> {
     Ok(best_f32 < best_f16 * CAPPED_ABOVE)
 }
 
+/// The bytes of shared memory of a block that holds a row of `floats` values, allowed for
+/// `function` where they pass what every kernel may take.
+pub(crate) fn row_shared(
+    device: &Device,
+    what: &'static str,
+    function: &Function,
+    floats: u32,
+) -> Result<u32> {
+    let bytes = floats
+        .checked_mul(4)
+        .filter(|b| *b <= device.info().max_shared_per_block_optin)
+        .ok_or_else(|| {
+            invalid(what, format!("a row of {floats} values does not fit in shared memory"))
+        })?;
+    if bytes > 48 << 10 {
+        function.allow_dynamic_shared(bytes)?;
+    }
+    Ok(bytes)
+}
+
 impl Kernels {
     /// Loads the kernel modules on `device`. This also measures, in a few
     /// milliseconds, whether its tensor cores run `mma` with f32 accumulation
@@ -525,6 +546,7 @@ impl Kernels {
             sum_peer_f32: module.function("ares_sum_peer_f32")?,
             sum_peer2_f32: module.function("ares_sum_peer2_f32")?,
             rms_norm_f32: module.function("ares_rms_norm_f32")?,
+            layer_norm_f32: module.function("ares_layer_norm_f32")?,
             scale_softcap_f32: module.function("ares_scale_softcap_f32")?,
             quantize_act: module.function("ares_quantize_act")?,
             decode,
@@ -859,6 +881,39 @@ impl Kernels {
         let args = Args::new().ptr(x).ptr(weight).ptr(y).u32(n).f32(eps);
         // SAFETY: the argument list matches ares_rms_norm_f32.
         unsafe { self.rms_norm_f32.launch(stream, [rows, 1, 1], [REDUCE_THREADS, 1, 1], 0, args) }
+    }
+
+    /// Layer norm of `rows` rows of `n` f32 values:
+    /// `y = (x - mean) / sqrt(variance + eps) * weight + bias`, the mean and variance in f32.
+    /// `n` a multiple of 4. `y` may be `x`.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `x` and `y` must address
+    /// `rows * n` f32 values, 16-byte aligned, and `weight` and `bias` `n` each.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn layer_norm_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        if n == 0 || !n.is_multiple_of(4) {
+            return Err(invalid("layer norm", format!("rows of {n} values: a multiple of 4")));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let shared = row_shared(&self.device, "layer norm", &self.layer_norm_f32, n)?;
+        let args = Args::new().ptr(x).ptr(weight).ptr(bias).ptr(y).u32(n).f32(eps);
+        let threads = [REDUCE_THREADS, 1, 1];
+        // SAFETY: the argument list matches ares_layer_norm_f32; the ranges are the caller's.
+        unsafe { self.layer_norm_f32.launch(stream, [rows, 1, 1], threads, shared, args) }
     }
 
     /// Scales `n` logits by `scale` and applies the tanh soft cap `cap * tanh(v / cap)`

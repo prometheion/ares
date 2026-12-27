@@ -170,9 +170,8 @@ right but slow for DeepSeek: 0.41 ms a row for 65 536 keys, where the keys alone
 - `ares_q4_indexer_commit` is not launched for blocks of one cell.
 
 **The norm in front of the queries' product** is `(x - mean) / sqrt(var + eps) * w + b` over the
-model's width. That kernel exists for the image tower on CUDA and Vulkan (`ares_tower_norm_f32`,
-`tower_norm_f32.comp`). It moves to the shared `Kernels` as `layer_norm_f32` with a place to write
-to, and the tower calls it there. In `pipeline/halves.rs`:
+model's width: `Kernels::layer_norm_f32` on CUDA and Vulkan, which was the image tower's and has a
+place to write to now. In `pipeline/halves.rs`:
 
 ```
 QueryNorm::Input:     Out = layer_norm(half's input);  prepare_for(Out);  iq = q @ Core
@@ -317,10 +316,10 @@ dropped, all negative scores alike, `-0.0` below `0.0`, the mean left in the key
 
 **In the pipelines, on small made-up models:**
 
-- **A whole file with single cells.** The reader of `qwen4exp` takes a compress ratio of 1 already,
-  and so does its reference. One case more in `synthetic/cases.rs`, dense and as a mixture, takes
-  blocks of one through every suite there is: placements, K and V in RAM, the prompt cache, windows,
-  graphs.
+- **A whole file with single cells.** The reader of `qwen4exp` takes a compress ratio of 1, and its
+  reference had nothing to learn. One case more in `synthetic/cases.rs`, dense and as a mixture,
+  takes blocks of one through every suite there is: placements, K and V in RAM, the prompt cache,
+  windows, graphs.
 - **The weighted kind through a changed description** (`HeldTo::Description`), on a model of one
   residual stream, held to the reference that reads the description. That reference learns an
   indexer: both scores, both norms, both places of the query's norm.
@@ -340,8 +339,8 @@ Lines are estimates, code and tests apart. Each is measured or tested alone.
 | 2 | `ares-cuda`: 2048 picks from long rows in rounds of chunks | 120 | 120 | done |
 | 3 | `ares-cuda, ares-gpu, ares-vulkan`: a weight for each head in the block scores | 160 | 200 | done |
 | 4 | The same crates: keys with a layer norm, a window without queries, no carry for blocks of one | 100 | 160 | done |
-| 5 | The same crates: the layer norm of f32 rows belongs to the shared kernels | 90, moved | 40 | |
-| 6 | `ares-model`: blocks of one cell, their rows of scores, a made-up file with them | 60 | 80 | |
+| 5 | The same crates: the layer norm of f32 rows belongs to the shared kernels | 90, moved | 40 | done |
+| 6 | `ares-model`: blocks of one cell, their rows of scores, a made-up file with them | 60 | 80 | done |
 | 7 | `ares-model`: the indexer's score and norms are kinds of the description | 260 | 220 | |
 | 8 | `ares-gpu, ares-model`: a step does not send the ranges the device writes | 90 | 60 | |
 | 9 | `ares-runtime, ares-server`: copies of far cells and picks have units of their own | 50 | 60 | |

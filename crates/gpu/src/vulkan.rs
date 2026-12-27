@@ -501,6 +501,24 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         Ok(unsafe { ares_vulkan::Kernels::add_to_f32(self, stream, vk(out), vk(a), vk(b), n) }?)
     }
 
+    unsafe fn layer_norm_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Kernels::layer_norm_f32`.
+        let (x, weight, bias, y) = (vk(x), vk(weight), vk(bias), vk(y));
+        Ok(unsafe {
+            ares_vulkan::Kernels::layer_norm_f32(self, stream, x, weight, bias, y, n, rows, eps)
+        }?)
+    }
+
     unsafe fn rms_norm_f32(
         &self,
         stream: &Stream,
@@ -2596,32 +2614,6 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
                 first,
                 count,
                 scale,
-            )
-        }?)
-    }
-
-    unsafe fn norm_f32(
-        &self,
-        stream: &Stream,
-        x: DevicePtr,
-        weight: DevicePtr,
-        bias: DevicePtr,
-        n: u32,
-        n_rows: u32,
-        eps: f32,
-    ) -> Result<()> {
-        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::norm_f32`, which
-        // the Vulkan twin shares.
-        Ok(unsafe {
-            ares_vulkan::TowerKernels::norm_f32(
-                self,
-                stream,
-                vk(x),
-                vk(weight),
-                vk(bias),
-                n,
-                n_rows,
-                eps,
             )
         }?)
     }

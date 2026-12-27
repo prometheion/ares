@@ -481,7 +481,7 @@ impl<B: Gpu> DeviceTower<B> {
                     pass.ph,
                 )?;
                 let (weight, bias) = (w(st.pre_ln.weight), w(st.pre_ln.bias));
-                self.tower.norm_f32(stream, x, weight, bias, e, pass.patches, eps)?;
+                self.kernels.layer_norm_f32(stream, x, weight, bias, x, e, pass.patches, eps)?;
             },
             // SAFETY: as said above.
             UnitKind::Block(l, b) => unsafe {

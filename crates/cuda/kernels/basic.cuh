@@ -90,6 +90,45 @@ ARES_KERNEL ares_rms_norm_f32(const float* x, const float* weight, float* y, uin
     }
 }
 
+// Layer norm of rows of `n` f32 values with weight and bias, `y` may be `x`; the mean and variance
+// in f32: Muse Glimmer's norm in front of its image tower's blocks (`v.pre_ln`), and the norm of
+// what an indexer's queries are made of (Mistral 5 Nano). The sums are of the values less the row's first value, which is exact for values near
+// it, so that a row far from zero keeps the digits of its spread: a mean of 300 is off by up to
+// half its last place (1.5e-5), which a value one away from it would carry as a part in 6e4.
+// One block per row, the row in shared memory (`n` floats, the launch's dynamic shared memory);
+// `n` a multiple of 4.
+ARES_KERNEL ares_layer_norm_f32(const float* x, const float* weight, const float* bias, float* y, uint32_t n,
+                                float eps) {
+    extern __shared__ __align__(16) float row[];
+    __shared__ float partial[32];
+    const float4* src = reinterpret_cast<const float4*>(x + static_cast<size_t>(blockIdx.x) * n);
+    float4* values = reinterpret_cast<float4*>(row);
+    for (uint32_t c = threadIdx.x; c < n / 4; c += blockDim.x) {
+        values[c] = src[c];
+    }
+    __syncthreads();
+    const float shift = row[0];
+    float sum = 0.0f;
+    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+        sum += __fsub_rn(row[i], shift);
+    }
+    // The mean less the shift.
+    const float mean = ares_block_sum(sum, partial) / static_cast<float>(n);
+    __syncthreads();
+    float squares = 0.0f;
+    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+        const float d = __fsub_rn(__fsub_rn(row[i], shift), mean);
+        squares += d * d;
+    }
+    const float variance = ares_block_sum(squares, partial) / static_cast<float>(n);
+    const float scale = 1.0f / sqrtf(variance + eps);
+    float* out = y + static_cast<size_t>(blockIdx.x) * n;
+    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
+        const float d = __fsub_rn(__fsub_rn(row[i], shift), mean);
+        out[i] = __fadd_rn(__fmul_rn(__fmul_rn(d, scale), weight[i]), bias[i]);
+    }
+}
+
 // dst[i] = src[i] for the n bytes at src, by the cores: src may be page-locked host memory
 // mapped for the device, which the loads read over the link, so the copy does not queue at the
 // link's copy engine behind other streams' copies. Words of 16 bytes where both addresses
