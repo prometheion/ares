@@ -174,7 +174,7 @@ def peaks(out):
 
 def share(one, peak):
     """The row's part of what the card can do, in percent."""
-    if not peak or one["peak"] == "link":
+    if not peak or one["peak"] == "link" or one["kernel"].startswith("attention, prompt"):  # Its products bound it, not the reading.
         return None
     if one["tops"] and one["peak"]:
         return 100 * one["tops"] / peak[one["peak"]]
@@ -240,14 +240,14 @@ def bench_table(out, choose=short):
     if peak:
         lines += [f"The card at most (loops of the instruction alone): int8 products {peak['int8']:.0f} TOPS, f16 products with f32 sums {peak['f16_f32']:.0f}, "
                   f"with f16 sums {peak['f16_f16']:.0f}, f32 {peak['f32']:.1f} TFLOPS; reading VRAM {peak['read_gbs']:.0f} GB/s.",
-                  "The share is of the product a kernel runs, or of the reading speed (above 100 %: part of the bytes come from the L2 cache).", ""]
+                  "The share is of the product a kernel runs, or of the reading speed (\"cache\": more than the VRAM gives, so the L2 cache serves much of it).", ""]
     failed = [(p.stem, r["said"]) for p in sorted((out / "benches").glob("*.json")) if (r := load(p)) and r.get("code")]
     lines += [f"- the bench `{name}` FAILED ({said}): see its output" for name, said in failed] + ([""] if failed else [])
     rows = []
     for one in choose(list(bench_rows(out))):
         part = share(one, peak)
         speed = f"{one['tops']:.1f} TOPS" if one["tops"] else f"{one['gbs']:.0f} GB/s" if one["gbs"] else ""
-        rows.append([one["kernel"], one["case"], f"{one['us']:.1f}", speed, f"{part:.0f} %" if part else "", one["note"]])
+        rows.append([one["kernel"], one["case"], f"{one['us']:.1f}", speed, "" if not part else "cache" if part > 100 else f"{part:.0f} %", one["note"]])
     return lines + markdown(["Kernel", "Case", "us", "Speed", "Share of the peak", ""], rows)
 
 
@@ -303,9 +303,15 @@ def kernels(path):
     return list(csv.DictReader(lines))
 
 
+def drafted(record):
+    """Says so where an engine drafted although no drafts were asked."""
+    drafts = sum((record[part].get("timings") or {}).get("draft_n") or 0 for part in ("prompt", "decode"))
+    return f" (it DRAFTED {drafts} tokens all the same)" if drafts and not record.get("drafts_asked", True) else ""
+
+
 def rates(record):
-    prompt, decode = record.get("prompt"), record.get("decode")
-    return f"prompt {prompt['prompt_rate']:.0f} tokens/s of {prompt['prompt_tokens']}, decode {decode['decode_rate']:.1f} tokens/s of {decode['written']}" if prompt and decode else record["said"]
+    prompt, decode, more = record.get("prompt"), record.get("decode"), " (--short)" if record.get("short") else ""
+    return f"prompt {prompt['prompt_rate']:.0f} tokens/s of {prompt['prompt_tokens']}, decode {decode['decode_rate']:.1f} tokens/s of {decode['written']}{more}{drafted(record)}" if prompt and decode else record["said"]
 
 
 def model_part(out):

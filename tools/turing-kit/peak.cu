@@ -1,4 +1,4 @@
-// What this card can do at most, for the shares in the table of tools/turing-kit.py: the products
+// What this card can do at most, for the shares in the table of tools/turing-kit/run.py: the products
 // Turing's tensor cores have, f32 on the ordinary cores, and a plain read of the card's memory.
 //
 //     nvcc -O3 -std=c++17 -arch=sm_75 -o peak peak.cu && ./peak

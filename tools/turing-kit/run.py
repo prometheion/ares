@@ -33,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 import zipfile
 
@@ -49,10 +50,19 @@ STAGES = ("facts", "build", "correct", "benches", "model", "strata", "pack")
 CUDA_SUITES = ["gpu", "prefill", "layout", "mmvq", "mmvq_two", "layers", "attention", "experts", "expert_rows", "q4",
                "sampler", "tower", "mesh_merge", "far_blocks", "dflash", "lora", "fault"]
 NOT_TURING = {"hip_kernels": "AMD cards only", "fp4": "class 12.0 only", "fp4_bench": "class 12.0 only"}
-MODEL_SUITES = ["qwen35_device", "qwen35_device_runtime", "qwen35_prefix", "qwen35_prefix_part", "qwen35_failure", "qwen4exp_device"]
+# The suites of ares-model that run kernels on made-up models.
+MODEL_SUITES = ["qwen35_device", "layers_gpu", "qwen35_windows", "qwen35_layout", "qwen35_device_types", "qwen35_device_runtime", "qwen35_embedding", "qwen35_images", "qwen35_lora",
+                "qwen35_mtp_device", "qwen35_prefix", "qwen35_prefix_part", "qwen35_prefix_mtp", "qwen35_failure", "muse_glimmer", "muse_glimmer_vision_device", "qwen4_dense",
+                "qwen4_dense_mtp", "qwen4exp_gpu", "qwen4exp_device", "qwen4exp_runtime", "qwen4exp_prefix", "lora_reference"]
+OTHER_SUITES = {
+    "dflash": "needs a real drafter file; the suite dflash of ares-cuda tests its kernels",
+    "qwen3vl_device": "needs a real projector file; the suite tower of ares-cuda tests its kernels",
+    "qwen35_mtp_runtime": "needs two cards",
+    "qwen35_decisions": "how the engine serves requests, on kernels the other suites test",
+    "qwen35_wire": "how the engine serves requests, on kernels the other suites test",
+}
 # These need a real model, named by the variable (docs/dev/README.md, "Tests").
-REAL_SUITES = {"qwen4exp_gpu": ("ARES_TEST_QWEN4_35B", "ARES_TEST_FLASH_NEXT"),
-               "qwen4exp_real": ("ARES_TEST_QWEN4_35B", "ARES_TEST_FLASH_NEXT")}
+REAL_SUITES = {"qwen4exp_real": ("ARES_TEST_QWEN4_35B", "ARES_TEST_FLASH_NEXT")}
 SHORT_SUITES = ["gpu", "prefill", "mmvq", "layers", "attention", "q4"]
 
 # Name, example, arguments of the whole run, arguments of --short (None: not in it).
@@ -96,6 +106,7 @@ MODELS = [
     ("Qwen3.8-Flash-Next-UD-IQ2_XS (three files)", 70, "experts in RAM and on the drive", "unsloth/Qwen3.8-Flash-Next-GGUF"),
 ]
 
+SERVER_BUILD = ("build", "--release", "-p", "ares-server", "--bin", "ares")
 STEP_LIMIT = 1800  # seconds after which a test or a bench is stopped: a kernel that never ends
 
 
@@ -182,6 +193,7 @@ class Kit:
         self.state = f"{hashlib.sha256(repr(sources).encode()).hexdigest()[:16]}-{args.test_build or 75}"
         self.archs = args.test_build or "75"
         self.child = None
+        self.server = None  # The program and the log file of the server that was started last.
         cards = query(["index", "name", "compute_cap"])
         if not cards:
             raise Stop("nvidia-smi names no card: the NVIDIA driver does not answer")
@@ -267,8 +279,42 @@ class Kit:
             self.failed += 1
         return record
 
+    def left(self):
+        """The processes of the last server that still run. nsys starts it outside the child's group."""
+        found = []
+        for entry in pathlib.Path("/proc").iterdir() if self.server else ():
+            if entry.name.isdigit():
+                try:
+                    words = (entry / "cmdline").read_bytes().split(b"\0")
+                    if os.readlink(entry / "exe") == self.server[0] and self.server[1].encode() in words:
+                        found.append(int(entry.name))
+                except OSError:
+                    continue
+        return found
+
+    def server_gone(self, seconds=60):
+        """Waits until the last server has ended and its port is free; one that does not end in time is killed by its PID."""
+        for limit in (seconds, 20):
+            until = time.monotonic() + limit
+            while time.monotonic() < until:
+                if not self.left() and not port_taken(self.args.port):
+                    self.server = None
+                    return
+                time.sleep(0.2)
+            for pid in self.left():
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        self.server = None
+
     def kill(self):
         """Ends the running child and what it started."""
+        self.kill_child()
+        if self.server:
+            self.server_gone()
+
+    def kill_child(self):
         if self.child is None:
             return
         for what, wait in ((signal.SIGTERM, 20), (signal.SIGKILL, 20)):
@@ -333,9 +379,12 @@ class Kit:
     def examples(self):
         return {path.stem for path in (REPO / "crates/cuda/examples").glob("*.rs")}
 
+    def cargo_command(self, more):
+        return ["cargo", *more, "--message-format=json-render-diagnostics"]
+
     def cargo(self, name, *more):
         """A cargo build; returns the programs it made and the build folder of ares-cuda."""
-        command = ["cargo", *more, "--message-format=json-render-diagnostics"]
+        command = self.cargo_command(more)
         listed = self.folder("build") / f"{name}.messages"
         with open(listed, "w") as out:
             record = self.step("build", name, command, limit=4 * 3600, stdout=out) if not self.done("build", name, command) else None
@@ -363,7 +412,8 @@ class Kit:
         nvcc = os.environ.get("NVCC") or tool("nvcc", *cuda_places())
         if not nvcc:
             raise Stop("nvcc is not found: install the CUDA toolkit 13, or set NVCC or CUDA_PATH (docs/user/quickstart.md)")
-        programs, folder = self.cargo("server", "build", "--release", "-p", "ares-server", "--bin", "ares")
+        self.room_for_the_build()
+        programs, folder = self.cargo("server", *SERVER_BUILD)
         more, _ = self.cargo("benches", "build", "--release", "-p", "ares-cuda", "--examples")
         programs |= more
         for package in ("ares-cuda", "ares-model"):
@@ -378,6 +428,13 @@ class Kit:
             programs["peak"] = str(peak)
         (self.out / "build/programs.json").write_text(json.dumps({"state": self.state, "programs": programs}))
         self.machine_code(folder)
+
+    def room_for_the_build(self):
+        """Stops before a build that would fill the drive."""
+        place = next(folder for folder in (self.target, *self.target.parents) if folder.exists())
+        free, needed = shutil.disk_usage(place).free / 2**30, 4 if self.done("build", "server", self.cargo_command(SERVER_BUILD)) else 12
+        if free < needed:
+            raise Stop(f"{free:.0f} GiB are free where cargo's target folder is and the build needs about {needed}: make room, or set CARGO_TARGET_DIR to a folder on another drive")
 
     def all_suites(self):
         """What is built: also the suites --short leaves out, so that a whole run after it builds nothing."""
@@ -420,6 +477,9 @@ class Kit:
                 say(f"  {suite}: not built")
                 continue
             self.suite(package, suite, program)
+        if not self.args.short:
+            for suite, why in OTHER_SUITES.items():
+                say(f"  {suite} is not run: {why}")
         nowhere = self.folder("correct") / "no-models"
         nowhere.mkdir(exist_ok=True)
         self.step("correct", "self-check", [programs["bin:ares"], "--self-check", "quick", "--devices", "CUDA0", "--models-dir", nowhere, "--self-check-models", nowhere,
@@ -518,9 +578,7 @@ class Kit:
         if not self.args.model:
             self.which_models()
             return
-        file = self.args.model.resolve()
-        if not file.is_file():
-            raise Stop(f"--model {file}: there is no such file")
+        file = model_file(self.args.model)
         kind, experts = gguf_kind(file)
         room = int(query(["memory.total"], self.card["index"])[0]["memory.total"])
         size = file.stat().st_size / 2**20
@@ -553,9 +611,10 @@ class Kit:
 
     def served(self, name, run, file):
         """One part of the stage with a server; a fault ends the part, not the run."""
-        command = [name, file, self.args.ram or ""]
-        if self.done("model", name, command):
-            say(f"  {name}: done before")
+        command = [name, file, self.args.ram or "", *(["--short"] if self.args.short else [])]
+        found = self.done("model", name, command)
+        if found:
+            say(f"  {name}: done before ({found['said']})")
             return
         begun = time.monotonic()
         try:
@@ -576,10 +635,13 @@ class Kit:
     def start(self, command, log, env=None, cwd=REPO):
         if port_taken(self.args.port):
             raise Stop(f"port {self.args.port} is in use: name another with --port")
+        words = list(map(str, command))
+        if "--log-file" in words:
+            self.server = (os.path.realpath(self.programs()["bin:ares"]), words[words.index("--log-file") + 1])
         cache = self.out / "cache"  # Nothing is read from or written to the user's own.
         cache.mkdir(parents=True, exist_ok=True)
         with open(log, "w") as out:
-            self.child = subprocess.Popen(list(map(str, command)), cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+            self.child = subprocess.Popen(words, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
                                           env={**self.env, "XDG_CACHE_HOME": str(cache), **(env or {})})
 
     def ready(self, seconds=1800):
@@ -679,32 +741,34 @@ class Kit:
         if not self.args.strata:
             say("  no --strata: skipped")
             return
-        if not self.args.model:
-            raise Stop("--strata needs --model: the same file on both engines")
-        file, ares, work = self.args.model.resolve(), self.programs()["bin:ares"], Work(self.args.short)
+        file, ares, work = model_file(self.args.model), self.programs()["bin:ares"], Work(self.args.short)
         config, python, terminal = find_strata(self.args.strata.resolve(), file)
         folder = self.folder("strata")
         given = json.loads(config.read_text())
+        settings = hashlib.sha256(config.read_bytes()).hexdigest()[:16]  # Never the text: the config can hold an API key.
         given["log"] = str(folder / "strata-engine.log")
         given["gpu"] = [int(self.card["index"])] if self.args.card is None else [self.args.card]
-        for name in ("port", "gpus_asked", "layer_split", "gpu_order", "gpu_roles", "vision"):
+        for name in ("api_key", "port", "gpus_asked", "layer_split", "gpu_order", "gpu_roles", "vision"):
             given.pop(name, None)
         if "--vision" in given["args"]:
             given["args"].remove("--vision")
         drafts = self.args.drafters != "none"
         if not drafts:
-            given["drafting"] = "off"
+            without_drafts(given)
         ours = folder / "strata.config"
         ours.write_text(json.dumps(given, indent=1))
         say(f"  Strata's settings: {config.name}, {'with' if drafts else 'without'} drafts on both sides")
         state = {f"XDG_{kind}_HOME": str(self.out / "strata-state") for kind in ("STATE", "DATA", "CONFIG", "CACHE")}
         # Strata picks the card by itself from `gpu`, so it has to see every one.
         env = {"PYTHONDONTWRITEBYTECODE": "1", "DO_NOT_TRACK": "1", "CUDA_VISIBLE_DEVICES": ",".join(c["index"] for c in query(["index"])), **state}
+        if not drafts:
+            env["STRATA_LOOKUP_MAX_T"] = "0"
         (self.out / "strata-state").mkdir(exist_ok=True)
         for number, engine in enumerate(("ares", "strata", "strata", "ares"), 1):
-            name, command = f"{number}-{engine}", [engine, file, self.args.ram or "", self.args.drafters, config.read_text()]
-            if self.done("strata", name, command):
-                say(f"  {name}: done before")
+            name, command = f"{number}-{engine}", [engine, file, self.args.ram or "", self.args.drafters, settings, *(["--short"] if self.args.short else [])]
+            found = self.done("strata", name, command)
+            if found:
+                say(f"  {name}: done before ({found['said']})")
                 continue
             begun = time.monotonic()
             try:
@@ -715,8 +779,8 @@ class Kit:
                                folder / f"{name}.out", env, terminal)
                 server = work.client(self.args.port, self.ready())
                 work.warm(server)
-                facts = {"said": "ok", "prompt": work.prompt(server), "decode": work.decode(server)}
-                say(f"  {name}: prompt {facts['prompt']['prompt_rate']:.0f}/s, decode {facts['decode']['decode_rate']:.1f}/s")
+                facts = {"said": "ok", "drafts_asked": drafts, "prompt": work.prompt(server), "decode": work.decode(server)}
+                say(f"  {name}: prompt {facts['prompt']['prompt_rate']:.0f}/s, decode {facts['decode']['decode_rate']:.1f}/s{table.drafted(facts)}")
             except (RuntimeError, OSError) as error:
                 self.failed += 1
                 facts = {"said": f"{type(error).__name__}: {error}"}
@@ -854,6 +918,33 @@ def gguf_kind(path):
     return kind, bool(found.get(f"{kind}.expert_count"))
 
 
+def model_file(path):
+    """`path` with its folder. A link stays one: Hugging Face's cache links the name to a file named by its hash, and the
+    engines read the name (the parts of a split file, a run config)."""
+    file = path.absolute()
+    if not file.is_file():
+        raise Stop(f"--model {file}: there is no such file")
+    return file
+
+
+DRAFT_OPTIONS = ("--mtp", "--spec", "--spec-min-p", "--spec-long-ctx", "--batch-mtp", "--draft")
+
+
+def without_drafts(given):
+    """Turns every draft off in a run config of Strata. `"drafting": "off"` alone keeps the drafts from the text so far, and
+    for Qwen4 the MTP block too. Without --spec no window is wider than one row."""
+    given |= {"drafting": "off", "mtp": False, "qwen4_mtp_mode": "off"}
+    for key in ("args", "user_args"):
+        words, kept, dropped = given.get(key) or [], [], False
+        for word in map(str, words):
+            if word.startswith("--"):
+                dropped = word in DRAFT_OPTIONS
+            if not dropped:
+                kept.append(word)
+        if words:
+            given[key] = kept
+
+
 def find_strata(place, model):
     """The run config of Strata's setup for `model`, its Python and the folder its server starts in."""
     if place.is_file():
@@ -888,6 +979,12 @@ class Cleaner:
     COMMON = {"root", "ares", "user", "admin", "ubuntu", "debian", "fedora", "arch", "nixos", "localhost", "linux", "home", "cuda", "test", "strata", "dev", "build", "server", "desktop", "pc"}
     ID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
+    SYSTEM = r"(?!(?:usr|opt/cuda|proc|sys|lib|lib64|bin|etc|dev|v1|rustc)/)"
+    PART = r"[^\s\"'`,;:()\[\]{}<>|/]+"
+    # Also inside a JSON text in a JSON text, where each quote has backslashes before it.
+    SECRETS = (r"(?i)(api[_-]?key(?:\\n|[\\\"'\s:=,])+)[^\s\"'\\,}\]]+", r"(?i)((?:token|api key)[\\\"']*\s*[:=]\s*[\\\"']*)(?=[^\s\"'\\,}\]]{8})[^\s\"'\\,}\]]+",
+               r"(?i)(\bbearer\s+)[^\s\"'\\,}\]]+")
+
     def __init__(self, folders, *files):
         """`folders`: what stands for the folders of this run. The folder of each file becomes `models`."""
         home = pathlib.Path.home()
@@ -899,13 +996,19 @@ class Cleaner:
         self.folders = {str(REPO): "checkout", **{str(folder): stands for folder, stands in folders.items()}}
         for file in files:
             if file:
-                self.folders[str(pathlib.Path(file).resolve().parent)] = "models"
+                for path in (pathlib.Path(file).absolute(), pathlib.Path(file).resolve()):
+                    self.folders[str(path.parent)] = "models"
 
     def __call__(self, text):
         for folder in sorted(self.folders, key=len, reverse=True):
             text = text.replace(folder, self.folders[folder])
-        # Any other folder: only the last part of the path stays. The system's own folders are no secret.
-        text = re.sub(r"(?:(?<![\w.~:/-])/|~/)(?!(?:usr|opt/cuda|proc|sys|lib|lib64|bin|etc|dev|v1|rustc)/)(?:[^\s\"'`,;:()\[\]{}<>|/]+/)+", ".../", text)
+        for secret in self.SECRETS:
+            text = re.sub(secret, r"\1REMOVED", text)
+        # Any other folder: only the last part of the path stays. The system's own folders are no secret. A folder's name may
+        # hold spaces between quotes, and elsewhere where a capital follows ("/mnt/Anna Smith/").
+        text = re.sub(r"\bfile://(?=/)", "", text)
+        text = re.sub(rf"(?<=[\"'])(?:/|~/){self.SYSTEM}(?:(?! -)[^\"'\n])*/", ".../", text)
+        text = re.sub(rf"(?:(?<![\w.~:/-])/|~/){self.SYSTEM}(?:{self.PART}(?: [A-Z]{self.PART[:-1]}*)*/)+", ".../", text)
         text = re.sub(self.ID, "ID", text, flags=re.I)
         text = re.sub(r"(?i)\b((?:serial|board)[ _-]?(?:number|id)?\"?\s*[:=]\s*\"?)[\w-]{6,}", r"\1REMOVED", text)
         text = re.sub(r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", "MAC", text, flags=re.I)
@@ -933,6 +1036,18 @@ DOES = {
     "strata": "the same file and prompts on Strata and on Ares in turn",
     "pack": "the table and one zip to send",
 }
+
+
+def check(kit, stages, args):
+    """What would stop a late stage, found before the first one."""
+    if args.model:
+        gguf_kind(model_file(args.model))
+    if args.strata and "strata" in stages:
+        if not args.model:
+            raise Stop("--strata needs --model: the same file on both engines")
+        find_strata(args.strata.resolve(), model_file(args.model))
+    if args.model and {"model", "strata"} & set(stages) and port_taken(args.port):
+        raise Stop(f"port {args.port} is in use: name another with --port")
 
 
 def show_plan(kit, stages, args):
@@ -971,23 +1086,39 @@ def main():
         parser.error("this kit runs on Linux only")
     stages = [stage for stage in STAGES if not args.stages or stage in args.stages]
     signal.signal(signal.SIGTERM, signal.default_int_handler)
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:  # A closed terminal; nohup ignores it.
+        signal.signal(signal.SIGHUP, signal.default_int_handler)
     kit = None
     try:
         kit = Kit(args)
         show_plan(kit, stages, args)
+        check(kit, stages, args)
         if args.plan:
             return 0
         kit.out.mkdir(parents=True, exist_ok=True)
+        stopped = None
         for stage in stages:
-            begun = time.monotonic()
+            if stopped and stage != "pack":  # What was done before is still worth sending.
+                continue
+            begun, why = time.monotonic(), ""
             say(f"{stage}: {DOES[stage]}")
-            getattr(kit, stage)()
+            try:
+                getattr(kit, stage)()
+            except Exception as error:
+                kit.kill()
+                if not isinstance(error, Stop):
+                    traceback.print_exc()
+                stopped, why = f"{stage}: {error}", f", stopped: {error}"
+                say(f"stopped: {error}")
             took = time.monotonic() - begun
             with open(kit.out / "times.txt", "a") as log:
-                log.write(f"{stage}{' --short' if args.short else ''}: {took:.0f} s\n")
+                log.write(f"{stage}{' --short' if args.short else ''}: {took:.0f} s{why}\n")
             say(f"{stage}: {minutes(took)}\n")
         if kit.failed:
             say(f"{kit.failed} test or bench failed. That is a result too: it is in the archive with its output.")
+        if stopped:
+            say(f"The run stopped early, at {stopped}")
+            return 1
         return 0
     except Stop as error:
         say(f"stopped: {error}")

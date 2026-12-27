@@ -7,6 +7,9 @@ import argparse
 import json
 import pathlib
 import re
+import signal
+import socket
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -61,7 +64,28 @@ class Outputs(unittest.TestCase):
         self.assertEqual(table.test_counts("test a ... ok\ntest b ... ")["failed"], ["b"])
 
 
+    def test_a_share_above_the_reading_speed_and_a_prompts_attention_have_no_percent(self):
+        peak = {"int8": 100.0, "read_gbs": 400}
+        self.assertIsNone(table.share(table.row("attention, prompt", "q8/q8, 1024 rows", 1.0, 100.0), peak))
+        self.assertEqual(table.share(table.row("attention, window", "q8/q8, 8 rows", 1.0, 100.0), peak), 25)
+
+    def test_the_table_says_when_strata_drafted_all_the_same(self):
+        part = {"prompt_rate": 60.0, "prompt_tokens": 9, "decode_rate": 5.0, "written": 128, "timings": {"draft_n": 16}}
+        self.assertIn("DRAFTED 32 tokens", table.rates({"drafts_asked": False, "prompt": part, "decode": part}))
+        self.assertNotIn("DRAFTED", table.rates({"drafts_asked": True, "prompt": part, "decode": part}))
+
+
 class Options(unittest.TestCase):
+    def test_every_suite_that_opens_a_card_is_run_or_named(self):
+        there = {path.stem for path in (run.REPO / "crates/model/tests").glob("*.rs")
+                 if re.search(r"ARES_TEST_CUDA|gpu::(gpu|enabled)\(|use common::gpu", path.read_text())}
+        self.assertEqual(there, (set(run.MODEL_SUITES) | set(run.OTHER_SUITES)) & {path.stem for path in (run.REPO / "crates/model/tests").glob("*.rs")})
+
+    def test_strata_gets_no_option_that_drafts(self):
+        given = {"args": ["--pack", "p", "--spec", "4", "--spec-min-p", "0.5", "--mtp", "folder", "--kv", "int8", "--batch-mtp"], "user_args": ["--spec", "3", "--prefill", "auto"]}
+        run.without_drafts(given)
+        self.assertEqual(given, {"args": ["--pack", "p", "--kv", "int8"], "user_args": ["--prefill", "auto"], "drafting": "off", "mtp": False, "qwen4_mtp_mode": "off"})
+
     def test_every_option_the_kit_gives_is_the_examples_own(self):
         kit = run.Kit.__new__(run.Kit)
         for name, example, whole, short in run.BENCHES:
@@ -77,6 +101,86 @@ class Options(unittest.TestCase):
     def test_every_example_is_run_or_named(self):
         there = {path.stem for path in (run.REPO / "crates/cuda/examples").glob("*.rs")}
         self.assertEqual(there - {example for _, example, _, _ in run.BENCHES} - set(run.OTHER_BENCHES) - set(run.NOT_TURING), set())
+
+
+class Runs(unittest.TestCase):
+    """How a run goes on, stops and cleans up, without a card."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = pathlib.Path(folder.name)
+        silent = unittest.mock.patch("run.say")
+        self.said = silent.start()
+        self.addCleanup(silent.stop)
+
+    def kit(self, **args):
+        kit = run.Kit.__new__(run.Kit)
+        kit.args = argparse.Namespace(**{"model": None, "strata": None, "short": False, "ram": None, "again": [], "card": None, "drafters": "none", "port": 1, **args})
+        kit.out, kit.target, kit.commit, kit.state, kit.child, kit.server, kit.failed = self.folder / "out", self.folder / "target", "0123456789ab", "state", None, None, 0
+        kit.card, kit.env = {"index": "0", "name": "card"}, {}
+        return kit
+
+    def test_a_whole_run_does_not_keep_the_short_numbers(self):
+        file, ran = self.folder / "m.gguf", []
+        for short in (True, False, False):
+            self.kit(short=short).served("profile", lambda: ran.append(short) or {"said": "a fault"}, file)
+        self.assertEqual(ran, [True, False])
+        self.assertIn("done before (a fault)", self.said.call_args[0][0])
+
+    def test_a_stop_in_a_late_stage_still_packs(self):
+        kit, ran = self.kit(), []
+        kit.facts = lambda: ran.append("facts")
+        kit.model = unittest.mock.Mock(side_effect=run.Stop("no more"))
+        kit.strata = lambda: ran.append("strata")
+        kit.pack = lambda: ran.append("pack")
+        with unittest.mock.patch("run.Kit", return_value=kit), unittest.mock.patch("run.show_plan"), unittest.mock.patch("sys.argv", ["run.py", "facts", "model", "strata", "pack"]):
+            self.assertEqual(run.main(), 1)
+        self.assertEqual(ran, ["facts", "pack"])
+        self.assertIn("stopped: no more", (kit.out / "times.txt").read_text())
+
+    def test_a_wrong_model_strata_or_port_is_found_before_the_first_stage(self):
+        kit = self.kit()
+        with self.assertRaisesRegex(run.Stop, "no such file"):
+            run.check(kit, ["model"], argparse.Namespace(model=self.folder / "none.gguf", strata=None, port=1))
+        file = self.folder / "m.gguf"
+        file.write_bytes(b"GGUF" + bytes(20))
+        with self.assertRaisesRegex(run.Stop, "no run config"):
+            run.check(kit, ["strata"], argparse.Namespace(model=file, strata=self.folder, port=1))
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+            with self.assertRaisesRegex(run.Stop, "is in use"):
+                run.check(kit, ["model"], argparse.Namespace(model=file, strata=None, port=other.getsockname()[1]))
+
+    def test_a_server_outside_the_childs_group_is_waited_for_and_then_killed(self):
+        for seconds, code in ((30, 0), (0.2, -signal.SIGKILL)):  # Ends by itself in time, or does not.
+            server = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({1 if code == 0 else 60})", "the.log"], start_new_session=True)
+            self.addCleanup(server.kill)
+            kit = self.kit()
+            kit.server = (str(pathlib.Path(f"/proc/{server.pid}/exe").readlink()), "the.log")
+            kit.server_gone(seconds)
+            self.assertEqual(server.wait(1), code)
+
+    def test_a_link_of_a_model_keeps_its_name(self):
+        (self.folder / "0123abcd").write_bytes(b"GGUF")
+        link = self.folder / "Q-00001-of-00002.gguf"
+        link.symlink_to("0123abcd")
+        self.assertEqual(run.model_file(link).name, link.name)
+
+    def test_no_key_of_strata_reaches_its_files(self):
+        config, model = self.folder / "strata-m.json", self.folder / "m.gguf"
+        config.write_text(json.dumps({"exe": "strata", "args": ["--native", str(model), "--spec", "4"], "api_key": "sk-secret-1", "port": 1}))
+        model.write_bytes(b"GGUF")
+        kit = self.kit(model=model, strata=config)
+        kit.start = unittest.mock.Mock(side_effect=RuntimeError("no server here"))
+        with unittest.mock.patch("run.find_strata", return_value=(config, "python", self.folder)), unittest.mock.patch.object(kit, "programs", return_value={"bin:ares": "ares"}), \
+                unittest.mock.patch("run.query", return_value=[]), unittest.mock.patch("time.sleep"):
+            kit.strata()
+        files = [path for path in kit.out.rglob("*") if path.is_file()]
+        self.assertEqual(len(files), 5)
+        for path in files:
+            self.assertNotIn("sk-secret", path.read_text(), path.name)
 
 
 class Archive(unittest.TestCase):
@@ -96,6 +200,26 @@ class Archive(unittest.TestCase):
         self.assertIn("models/model.gguf", text)
         self.assertIn(" target/release/ares ", text)
         self.assertIn("12:00:01", text)
+
+    def test_keys_and_tokens_go(self):
+        config = json.dumps({"api_key": "secret-1", "token": "secret-22", "args": ["--api-key", "secret-3"]}, indent=1)
+        text = self.clean()("\n".join([config, json.dumps({"command": config}), "--api-key secret-4 HF_TOKEN=secret-55 Authorization: Bearer secret-6"]))
+        self.assertNotIn("secret", text)
+        for words in ('"prompt_tokens": 2526, "first_token_s": 39.384', "eos token: 151645, 65.5 tokens/s"):
+            self.assertEqual(self.clean()(words), words)
+
+    def test_folders_with_spaces_and_file_addresses_go(self):
+        text = self.clean()("open /mnt/Anna Smith/models/x.gguf at 12 GB/s, file:///mnt/anna/y.gguf, '/data/my own things/z.gguf' and /mnt/anna/a.gguf 3 tokens/s")
+        self.assertEqual(text, "open .../x.gguf at 12 GB/s, .../y.gguf, '.../z.gguf' and .../a.gguf 3 tokens/s")
+
+    def test_a_link_and_its_file_have_both_folders_cleaned(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (pathlib.Path(folder) / "blobs").mkdir()
+            (pathlib.Path(folder) / "snap").mkdir()
+            (pathlib.Path(folder) / "blobs/01").write_text("")
+            link = pathlib.Path(folder) / "snap/m.gguf"
+            link.symlink_to("../blobs/01")
+            self.assertEqual(run.Cleaner({}, link)(f"{link} {link.resolve()}"), "models/m.gguf models/01")
 
     def test_what_is_no_secret_stays(self):
         text = "crates/cuda/src/x.rs:12 https://github.com/prometheion/ares /usr/lib/libcuda.so 3 rows/s http://127.0.0.1:80/v1/models"
