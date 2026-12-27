@@ -326,7 +326,11 @@ tools, the arguments follow the tool's JSON schema, string values with their
 `pattern`, `minLength`, `maxLength` and `format`. The model's template may write
 a call as tags around the name and each argument (Qwen3.8), as one JSON object
 between tags, or in a channel named after the tool (Muse Glimmer); the server
-reads the form off the template.
+reads the form off the template. No grammar can bind the replies of Muse Glimmer: its calls
+are read as the model writes them, and a namespace it makes up is taken off: `bash.bash`,
+`bash.exec` and `functions.bash` are calls of the tool `bash`. In a namespace the request does have
+(a tool `bash.run`), an unknown name such as `bash.exec` stays as the model wrote it; only
+`bash.bash` is still `bash`.
 
 | `tool_choice` | The reply |
 | --- | --- |
