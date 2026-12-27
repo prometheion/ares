@@ -159,6 +159,10 @@ pub struct SyntheticConfig {
     /// While set, the model's drafters cannot draft ([`Model::drafters_paused`]), as a
     /// real model's MTP block whose experts are lent to a prompt.
     pub mtp_paused: Arc<std::sync::atomic::AtomicBool>,
+    /// While set, the model says that the start of the next record reads what the last step
+    /// left in borrowed memory ([`Model::follow_is_due`]); [`Model::idle`] gives that memory
+    /// back and clears it.
+    pub follow_due: Arc<std::sync::atomic::AtomicBool>,
     /// The branch state slots the model says its steps hold for draft trees
     /// ([`Model::tree_branch_slots`]). `None`: what the rows of a step allow.
     pub tree_slots: Option<u32>,
@@ -206,6 +210,7 @@ impl SyntheticConfig {
             mtp_accuracy: Vec::new(),
             mtp_probability: None,
             mtp_paused: Arc::default(),
+            follow_due: Arc::default(),
             tree_slots: None,
             attention_span: 0,
             seed: 0x5eed,
@@ -829,6 +834,14 @@ impl Model for SyntheticModel {
 
     fn drafters_paused(&self) -> bool {
         self.config.mtp_paused.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn follow_is_due(&self) -> bool {
+        self.config.follow_due.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn idle(&self) {
+        self.config.follow_due.store(false, std::sync::atomic::Ordering::Release);
     }
 
     fn prefix_cache(&self) -> Option<PrefixCache> {

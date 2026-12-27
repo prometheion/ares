@@ -265,6 +265,9 @@ impl Model for Wrapped {
     fn idle(&self) {
         self.inner.idle();
     }
+    fn follow_is_due(&self) -> bool {
+        self.inner.follow_is_due()
+    }
     fn open(&self, cx: DeviceContext<'_>) -> Result<Box<dyn DeviceModel>, ModelError> {
         match &self.open {
             Some(open) => open(cx),
