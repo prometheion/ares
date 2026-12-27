@@ -685,8 +685,8 @@ impl ExpertRowKernels {
                 .u32(shape.n_embd)
                 .u32(n_rows);
             let values = shape.n_embd.checked_mul(n_rows).ok_or_else(geometry)?;
-            // SAFETY: the argument list matches expert_runs_act.comp; the rows lie in `act` and their
-            // codes in `hidden`, behind those of the hidden values.
+            // SAFETY: the argument list matches expert_runs_act.comp; the rows lie in `act` and
+            // their codes in `hidden`, behind those of the hidden values.
             unsafe { quantize.get()?.launch(stream, self.grid(values.div_ceil(1024)), args)? };
             let args = Args::new()
                 .ptr(addresses)

@@ -1065,7 +1065,15 @@ its plan byte for byte (`RowsPlan` reads both backends').
   It needs `shaderBufferInt64Atomics`, which NVIDIA's driver, RADV and ANV have on every GPU.
 - **The f16 activations** are this backend's dense rows; `Kernels::f16_activation_sections` tells
   the pass where the rows of a micro-batch go in its chunk.
-- Not built: f16 sums on the tiles (`mm_th`'s form), an int8 path, a kernel for items of 8 pairs.
+- **On narrow warps** (`expert_runs.glsl`; Intel) the experts of two quantized types whose dense
+  products measured fastest on the int8 path (`ExpertRowKernels::prepare`) run on the decode kernels'
+  integer products: a workgroup takes up to 16 pairs of an item and 32 hidden values or rows of down,
+  and an item of few pairs costs what its pairs do. The hidden buffer then holds int8 codes with a
+  (scale, sum) pair per 32, and behind them the rows' activations, quantized from the f16 ones
+  (`expert_runs_act.comp`); where both do not fit the f16 form's bytes, the tiles serve. The error is
+  that of a decode step twice over, about 2 % of a row's sum.
+- Not built: f16 sums on the tiles (`mm_th`'s form), an int8 path on cooperative matrices, a kernel
+  for items of 8 pairs.
 - **Tests** (`tests/expert_rows.rs`, CUDA's twins with the same bounds): the plan, every type in both
   roles and at real widths against the exact layer, missing experts, a row alone and in a batch, rows
   of any magnitude, small values beside a block of zeros, a row's sum in any order of its adds;

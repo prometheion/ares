@@ -105,9 +105,10 @@ const NARROW: [&str; 9] = [
 /// Output rows a narrow warp of a weight kernel computes.
 const NARROW_ROWS: u32 = 4;
 
-/// The decode kernels in narrow warps for many rows, `mmvq_<type>_run<n>x<rows>`: the activation rows of a
-/// launch, and the output rows of a warp, fewer the more of the others there are, since a lane keeps
-/// a sum of each pair. A weight is decoded once for all rows of a launch.
+/// The decode kernels in narrow warps for many rows, `mmvq_<type>_run<n>x<rows>`: the activation
+/// rows of a launch, for all of which a weight is decoded once, and the output rows of a warp. A
+/// lane keeps a sum of each pair of them; which shape is faster depends on the weight type, so the
+/// load measures (`src/kernels/paths.rs`).
 const RUNS: [(u32, u32); 2] = [(16, 2), (16, 4)];
 
 /// The output rows a narrow warp of the weight kernel `name` computes; `ARES_NARROW_ROWS=n` gives
@@ -481,7 +482,8 @@ fn main() {
             listing.push((name, rows, variants));
         }
     }
-    // The many-row expert kernels in narrow warps, for the quantized types (`shaders/expert_runs.glsl`).
+    // The many-row expert kernels in narrow warps, for the quantized types
+    // (`shaders/expert_runs.glsl`).
     for (ty, file) in EXPERT_TYPES {
         if ["f32", "f16", "bf16"].contains(&ty) {
             continue;
