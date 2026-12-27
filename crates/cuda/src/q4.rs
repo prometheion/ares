@@ -1069,10 +1069,9 @@ impl Q4Kernels {
     ///
     /// A row within the dense limit gets all its cells; its scores are not read.
     ///
-    /// The scores are used up: in a launch of no more rows than the device has multiprocessors
-    /// and a stride past 32 768 blocks, a row of more than 32 768 blocks is picked in chunks of
-    /// its blocks on blocks of threads of their own, and each chunk's best blocks are written
-    /// over the start of its scores (#300). Score the rows again before another selection.
+    /// The scores are used up: a row of more than 32 768 blocks is picked in chunks of its blocks
+    /// on blocks of threads of their own, and each chunk's best blocks are written over the start
+    /// of its scores (#300). Score the rows again before another selection.
     ///
     /// # Safety
     ///
@@ -1123,14 +1122,15 @@ impl Q4Kernels {
         // The histograms of the radix passes, 256 words per warp, and after them the list of a
         // row's picks, in the same shared memory: at most 32 KiB.
         let shared = |threads: u32| (threads / 32 * 256).max(shape.top_k / shape.block + 2) * 4;
-        // Past what a block of 1024 threads holds in registers, the scores of a few rows were
-        // read again from memory on each of the radix passes, by one multiprocessor a row: 133 us
-        // for a row of 786 432 cells on an RTX 4070 (#300). Such rows are picked in chunks of
-        // 8192 blocks first, a block of 256 threads each, and then among the chunks' picks by a
-        // block of 1024 threads, which picks a shorter row of the launch as before.
+        // Past what a block of 1024 threads holds in registers, the scores of a row were read
+        // again from memory on each of the radix passes, by one multiprocessor a row: 133 us for
+        // a row of 786 432 cells on an RTX 4070 (#300). Such rows are picked in chunks of 8192
+        // blocks first, a block of 256 threads each, and then among the chunks' picks by a block
+        // of 1024 threads, which picks a shorter row of the launch as before. The rows of a
+        // prompt too: 64 of 524 288 cells took a block of 256 threads each 285 us, in chunks 145.
         let picks = shape.most_picks();
         let held = SELECT_THREADS * SELECT_REG_PER;
-        if few && score_stride > held && picks <= SELECT_CHUNK_PICKS {
+        if score_stride > held && picks <= SELECT_CHUNK_PICKS {
             let threads = SELECT_MANY_THREADS;
             let mut chunks = score_stride.div_ceil(SELECT_CHUNK);
             let mut round = 0;
