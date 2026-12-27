@@ -540,6 +540,13 @@ middle of a stream, a stop), `replay/tests.rs`, and `real_webui.rs` on the synth
   misses is read all the same, in a turn of the others. A chat that names its conversation is read
   by the task that keeps it, so it goes on when its client leaves while it is read; its session
   begins when it is read, and until then a `DELETE` of its stream does not find it.
+- Requests and decisions are handed to the engine on tokio's blocking threads
+  (`bridge::hand_over`), not on the runtime's workers: the engine renders and tokenizes the whole
+  prompt and compiles its grammar before it answers, and on a worker the other requests and streams
+  of that worker would wait with it (#402). A client that leaves meanwhile still gets its
+  `request_finished` line, because the run exists before the call (#310). When the blocking task
+  returns, its armed guard finds no handler and cancels in the engine the request it has just
+  accepted.
 - A PDF has at most 4096 pages, its extracted text at most 4 MiB, and its page content and font
   streams decompress to at most 16 MiB together (measuring and extracting a page included). All
   PDFs of one request together give at most 16 MiB of text and decompress at most 64 MiB; each

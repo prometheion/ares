@@ -106,6 +106,7 @@ the release's notes.
 - The first steps of a load no longer count as use of a mixture's experts, so those kept in VRAM and RAM follow real texts alone (#564)
 - Without a usable GPU, Ares and `ares setup` say once what CUDA and what Vulkan lack and what to install (#559)
 - `ares setup` names every drafter it will fetch, and always shows how far a drafter's download is (#559)
+- A long prompt or a large grammar no longer holds up other requests while it is tokenized (#0)
 
 ### Other
 
