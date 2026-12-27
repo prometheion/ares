@@ -399,6 +399,33 @@ fn unsupported(physical: &Physical) -> Option<String> {
     None
 }
 
+/// The types of `types` whose rows of a prompt the int8 path computes fastest, by `measure`. A
+/// type whose measurement finds no memory keeps the tiles.
+fn faster_types(
+    types: impl IntoIterator<Item = GgmlType>,
+    measure: impl Fn(GgmlType) -> Result<PrefillPath>,
+) -> Result<Vec<GgmlType>> {
+    let mut faster = Vec::new();
+    for ty in types {
+        match measure(ty) {
+            Ok(PrefillPath::Int8) => {
+                if !faster.contains(&ty) {
+                    faster.push(ty);
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.is_out_of_memory() => {
+                eprintln!(
+                    "{ty}: the int8 measurement found no memory, so its rows of a prompt stay on \
+                     the f16 tiles: {error}"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(faster)
+}
+
 impl ExpertRowKernels {
     /// Why `device` cannot run these kernels, if it cannot: they need the quantized weight
     /// kernels' features, f16 arithmetic, 64-bit atomics, 39424 bytes of shared memory and a
@@ -496,10 +523,13 @@ impl ExpertRowKernels {
     pub fn prepare(&self, shapes: &[ExpertShape]) -> Result<()> {
         // Which kernels a type's experts take is the choice of its dense products.
         if let Some(runs) = &self.runs {
-            for ty in shapes.iter().flat_map(|shape| [shape.gate_ty, shape.down_ty]) {
-                let int8 = self.kernels.measure_prefill_path(ty)?.path == PrefillPath::Int8;
-                let mut faster = runs.faster.lock().unwrap_or_else(|e| e.into_inner());
-                if int8 && !faster.contains(&ty) {
+            let types = shapes.iter().flat_map(|shape| [shape.gate_ty, shape.down_ty]);
+            let measured = faster_types(types, |ty| {
+                self.kernels.measure_prefill_path(ty).map(|choice| choice.path)
+            })?;
+            let mut faster = runs.faster.lock().unwrap_or_else(|e| e.into_inner());
+            for ty in measured {
+                if !faster.contains(&ty) {
                     faster.push(ty);
                 }
             }
@@ -898,6 +928,39 @@ impl ExpertRowKernels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A measurement that finds no memory keeps the type on the f16 tiles; another error is
+    /// returned.
+    #[test]
+    fn a_type_that_cannot_be_measured_for_lack_of_memory_keeps_the_tiles() {
+        let types = [GgmlType::I8, GgmlType::Q4_K, GgmlType::F16];
+        let faster = faster_types(types, |ty| match ty {
+            GgmlType::I8 | GgmlType::F16 => Ok(PrefillPath::Int8),
+            GgmlType::Q4_K => {
+                Err(Error::vk("vkAllocateMemory", ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
+            }
+            other => panic!("unexpected type {other}"),
+        })
+        .expect("out of memory keeps the tiles");
+        assert_eq!(faster, vec![GgmlType::I8, GgmlType::F16]);
+
+        let error = faster_types(types, |ty| match ty {
+            GgmlType::I8 | GgmlType::F16 => Ok(PrefillPath::Int8),
+            GgmlType::Q4_K => {
+                Err(Error::vk("vkAllocateMemory", ash::vk::Result::ERROR_INITIALIZATION_FAILED))
+            }
+            other => panic!("unexpected type {other}"),
+        })
+        .expect_err("another error is returned");
+        assert!(
+            matches!(
+                error,
+                Error::Vulkan { code, .. }
+                    if code == ash::vk::Result::ERROR_INITIALIZATION_FAILED.as_raw()
+            ),
+            "{error}"
+        );
+    }
 
     /// Every weight type has its kernels in both roles, both families and every size.
     #[test]
