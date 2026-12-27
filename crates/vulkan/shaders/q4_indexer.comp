@@ -4,10 +4,11 @@
 // `ares_q4_indexer_commit` and `ares_q4_block_scores` (kernels/q4_indexer.cuh, which says where
 // the pooled keys, the carried state and the rows lie). The configuration word: bits 0-15 ID,
 // 16-23 IH (query heads), 24-31 B (cells per block), 32-47 rot (rotated values of a head),
-// 48-51 the format of the key pool (0 f32, 1 f16).
+// 48-51 the format of the key pool (0 f32, 1 f16), 52 the norm of queries and keys (0 RMS with a
+// weight, 1 a layer norm with a weight and, behind it, a bias).
 //
 //   mode 0, window: a workgroup per item. Items [0, n_rows * IH) are query heads,
-//     u[row][e] = rope(rms(iq[row][e]) * q_norm, row); then n_segs * max_new_blocks items, block b
+//     u[row][e] = rope(rms(iq[row][e]) * q_norm, row), and there are none with a null iq; then n_segs * max_new_blocks items, block b
 //     of the blocks segment s completes, whose pooled key
 //     P[j] = rope(rms(mean of the raw keys of its cells) * k_norm, its first cell)
 //     goes into the key pool (not for a replay, whose blocks are cached). The carried state is
@@ -59,6 +60,7 @@ const uint MAX_ID = 256;
 const uint THREADS = 64;
 
 uint g_id, g_ih, g_block, g_rot, g_fmt, g_bpe;
+bool g_layer_norm;
 uint64_t g_key_bytes, g_slot_bytes;
 
 void geometry() {
@@ -67,6 +69,7 @@ void geometry() {
     g_block = uint((pc.cfg >> 24) & 0xffu);
     g_rot = uint((pc.cfg >> 32) & 0xffffu);
     g_fmt = uint((pc.cfg >> 48) & 0xfu);
+    g_layer_norm = uint((pc.cfg >> 52) & 1u) == 1u;
     g_bpe = ENTRY_CELLS / g_block;
     g_key_bytes = uint64_t(g_id) * (g_fmt == 1u ? 2 : 4);
     g_slot_bytes = g_key_bytes * g_bpe;
@@ -84,14 +87,10 @@ uint row_pos(uint row) { return ldu(pc.attn_rows + 16 * uint64_t(row) + 4); }
 shared float x[MAX_ID];
 shared float red[THREADS];
 
-// The RMS scale of x[0..ID): 1 / sqrt(mean(x^2) + eps), the sum a tree over the workgroup.
-float rms_scale() {
+// The sum of `v` over the workgroup, a tree.
+float group_sum(float v) {
     const uint t = gl_LocalInvocationID.x;
-    precise float ssq = 0.0;
-    for (uint i = t; i < g_id; i += THREADS) {
-        ssq += x[i] * x[i];
-    }
-    red[t] = ssq;
+    red[t] = v;
     barrier();
     for (uint s = THREADS / 2; s > 0; s >>= 1) {
         if (t < s) {
@@ -100,8 +99,40 @@ float rms_scale() {
         }
         barrier();
     }
-    precise float mean = red[0] / float(g_id) + pc.eps;
-    return inversesqrt(mean);
+    return red[0];
+}
+
+// The norm of x[0..ID) in place, CUDA's `q4_head_norm`: x / rms(x) * w, or a layer norm, whose
+// mean is taken of the values less the first one and whose biases lie behind the weights.
+void head_norm(uint64_t weight) {
+    const uint t = gl_LocalInvocationID.x;
+    if (g_layer_norm) {
+        const float shift = x[0];
+        precise float sum = 0.0;
+        for (uint i = t; i < g_id; i += THREADS) {
+            sum += x[i] - shift;
+        }
+        const float mean = group_sum(sum) / float(g_id);  // less the shift
+        barrier();
+        for (uint i = t; i < g_id; i += THREADS) {
+            precise float d = (x[i] - shift) - mean;
+            x[i] = d;
+        }
+    }
+    precise float ssq = 0.0;
+    for (uint i = t; i < g_id; i += THREADS) {
+        ssq += x[i] * x[i];
+    }
+    precise float mean_square = group_sum(ssq) / float(g_id) + pc.eps;
+    const float scale = inversesqrt(mean_square);
+    for (uint i = t; i < g_id; i += THREADS) {
+        precise float v = x[i] * scale * ldf(weight + 4 * i);
+        if (g_layer_norm) {
+            v += ldf(weight + 4 * uint64_t(g_id + i));
+        }
+        x[i] = v;
+    }
+    barrier();
 }
 
 // Element i of the rotation of x, with the (cos, sin) pairs at `tab`: pair p < rot / 2 is
@@ -123,7 +154,7 @@ float rotated(uint64_t tab, uint i, uint half_rot) {
 void window() {
     const uint t = gl_LocalInvocationID.x;
     const uint64_t item = ares_group();
-    const uint64_t n_query = uint64_t(step_n_rows(pc.step)) * g_ih;
+    const uint64_t n_query = pc.iq != 0 ? uint64_t(step_n_rows(pc.step)) * g_ih : 0;
     const uint half_rot = g_rot >> 1;
     if (item < n_query) {
         const uint64_t row = item / g_ih;
@@ -131,12 +162,7 @@ void window() {
             x[i] = ldf(pc.iq + 4 * (item * g_id + i));
         }
         barrier();
-        const float scale = rms_scale();
-        for (uint i = t; i < g_id; i += THREADS) {
-            precise float v = x[i] * scale * ldf(pc.q_norm + 4 * i);
-            x[i] = v;
-        }
-        barrier();
+        head_norm(pc.q_norm);
         const uint64_t tab = pc.rope + 8 * row * half_rot;
         float rot_out[MAX_ID / THREADS];
         for (uint i = t, k = 0; i < g_id; i += THREADS, k++) {
@@ -187,12 +213,7 @@ void window() {
         x[i] = sum / float(g_block);
     }
     barrier();
-    const float scale = rms_scale();
-    for (uint i = t; i < g_id; i += THREADS) {
-        precise float v = x[i] * scale * ldf(pc.k_norm + 4 * i);
-        x[i] = v;
-    }
-    barrier();
+    head_norm(pc.k_norm);
     const uint64_t tab = first >= c0
         ? pc.rope + 8 * uint64_t(step_commit_row(pc.step, seg, first - c0)) * half_rot
         : carried + 4 * uint64_t(g_block - 1) * g_id;

@@ -8,7 +8,9 @@
 //! The shapes and records of the calls are `ares-cuda`'s plain data, as everywhere in this
 //! crate; the Vulkan side converts them into its twins.
 
-use crate::{CommitSet, DevicePtr, Gpu, IndexerShape, KeyFormat, Result, SelectionRule, StepDims};
+use crate::{
+    CommitSet, DevicePtr, Gpu, IndexNorm, IndexerShape, KeyFormat, Result, SelectionRule, StepDims,
+};
 
 /// The indexer's kernels on a device, with `ares_cuda::Q4Kernels`'s methods of these names.
 ///
@@ -25,9 +27,9 @@ pub trait IndexerKernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized 
         dims: StepDims,
         shape: IndexerShape,
         format: KeyFormat,
-        eps: f32,
+        norm: IndexNorm,
         attn_rows: DevicePtr,
-        iq: DevicePtr,
+        iq: Option<DevicePtr>,
         raw: DevicePtr,
         q_norm: DevicePtr,
         k_norm: DevicePtr,

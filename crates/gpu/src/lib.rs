@@ -76,8 +76,8 @@ pub use ares_cuda::{
     ROWS_TILES, RouteGroup, RouteRecord, RowsItem, RowsPlan, RowsPlanLayout, hidden_position,
 };
 pub use ares_cuda::{
-    HAND_OVER_MAX_PIECES, IndexerShape, KeyFormat, ListHandOver, NgramShape, SELECT_MAX_BLOCKS,
-    SELECT_MAX_PICKS, SelectionRule,
+    HAND_OVER_MAX_PIECES, IndexNorm, IndexerShape, KeyFormat, ListHandOver, NgramShape,
+    SELECT_MAX_BLOCKS, SELECT_MAX_PICKS, SelectionRule,
 };
 pub use ares_cuda::{HeadShape, PositionGrid};
 /// Plain data of a step and its route between devices, which both backends read (the step

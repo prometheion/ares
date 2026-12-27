@@ -879,6 +879,13 @@ fn vk_indexer(s: crate::IndexerShape) -> ares_vulkan::IndexerShape {
     }
 }
 
+fn vk_index_norm(norm: crate::IndexNorm) -> ares_vulkan::IndexNorm {
+    match norm {
+        crate::IndexNorm::Rms(eps) => ares_vulkan::IndexNorm::Rms(eps),
+        crate::IndexNorm::Layer(eps) => ares_vulkan::IndexNorm::Layer(eps),
+    }
+}
+
 fn vk_key_format(f: crate::KeyFormat) -> ares_vulkan::KeyFormat {
     match f {
         crate::KeyFormat::F32 => ares_vulkan::KeyFormat::F32,
@@ -2206,9 +2213,9 @@ impl crate::IndexerKernels<Vulkan> for ares_vulkan::Q4Kernels {
         dims: StepDims,
         shape: crate::IndexerShape,
         format: crate::KeyFormat,
-        eps: f32,
+        norm: crate::IndexNorm,
         attn_rows: DevicePtr,
-        iq: DevicePtr,
+        iq: Option<DevicePtr>,
         raw: DevicePtr,
         q_norm: DevicePtr,
         k_norm: DevicePtr,
@@ -2229,9 +2236,9 @@ impl crate::IndexerKernels<Vulkan> for ares_vulkan::Q4Kernels {
                 vk_dims(dims),
                 vk_indexer(shape),
                 vk_key_format(format),
-                eps,
+                vk_index_norm(norm),
                 vk(attn_rows),
-                vk(iq),
+                iq.map(vk),
                 vk(raw),
                 vk(q_norm),
                 vk(k_norm),

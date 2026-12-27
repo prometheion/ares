@@ -156,6 +156,39 @@ const _: () = {
     assert!(std::mem::offset_of!(AttnItem, total) == 24);
 };
 
+/// The norm of an indexer's query heads and of its keys ([`Q4Kernels::indexer_window`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IndexNorm {
+    /// `x / rms(x) * w`, the epsilon under the root.
+    Rms(f32),
+    /// `(x - mean) / sqrt(variance + eps) * w + b`: the biases lie directly behind the weights.
+    Layer(f32),
+}
+
+impl IndexNorm {
+    pub const fn eps(self) -> f32 {
+        match self {
+            IndexNorm::Rms(eps) | IndexNorm::Layer(eps) => eps,
+        }
+    }
+
+    /// The f32 values its tensor has for `n` values of `x`.
+    pub const fn values(self, n: usize) -> usize {
+        match self {
+            IndexNorm::Rms(_) => n,
+            IndexNorm::Layer(_) => 2 * n,
+        }
+    }
+
+    /// Its bit in the configuration word of the window.
+    const fn config(self) -> u64 {
+        match self {
+            IndexNorm::Rms(_) => 0,
+            IndexNorm::Layer(_) => 1 << 52,
+        }
+    }
+}
+
 /// How a row past the dense limit picks its cells. `ares_cuda::SelectionRule`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -274,6 +307,9 @@ impl IndexerShape {
     /// cells of the unfinished block (`block - 1` of them at most), then the rotation of its
     /// first cell.
     pub const fn carry_len(&self) -> u64 {
+        if self.block == 1 {
+            return 0;
+        }
         (self.block as u64 - 1) * self.key_dim as u64 + self.rope_dim as u64
     }
 
@@ -1254,9 +1290,9 @@ impl Q4Kernels {
         dims: StepDims,
         shape: IndexerShape,
         format: KeyFormat,
-        eps: f32,
+        norm: IndexNorm,
         attn_rows: DevicePtr,
-        iq: DevicePtr,
+        iq: Option<DevicePtr>,
         raw: DevicePtr,
         q_norm: DevicePtr,
         k_norm: DevicePtr,
@@ -1278,17 +1314,18 @@ impl Q4Kernels {
                 ),
             ));
         }
-        if dims.n_rows == 0 {
+        let max_new_blocks = dims.max_seg_rows.div_ceil(shape.block).max(1);
+        let queries = if iq.is_some() { u64::from(dims.n_rows) } else { 0 };
+        let items =
+            queries * u64::from(shape.n_head) + u64::from(dims.n_segs) * u64::from(max_new_blocks);
+        let items = u32::try_from(items).map_err(|_| Error::invalid("indexer", "too many rows"))?;
+        if dims.n_rows == 0 || items == 0 {
             return Ok(());
         }
-        let max_new_blocks = dims.max_seg_rows.div_ceil(shape.block).max(1);
-        let items = u64::from(dims.n_rows) * u64::from(shape.n_head)
-            + u64::from(dims.n_segs) * u64::from(max_new_blocks);
-        let items = u32::try_from(items).map_err(|_| Error::invalid("indexer", "too many rows"))?;
         let args = IndexerArgs {
             step,
             attn_rows,
-            iq,
+            iq: iq.unwrap_or(DevicePtr::NULL),
             raw,
             q_norm,
             k_norm,
@@ -1298,9 +1335,9 @@ impl Q4Kernels {
             carry_stride,
             key_table,
             key_pool,
-            cfg: shape.config(format),
+            cfg: shape.config(format) | norm.config(),
             mode: 0,
-            eps,
+            eps: norm.eps(),
             max_new_blocks,
             ..IndexerArgs::default()
         };
@@ -1332,7 +1369,7 @@ impl Q4Kernels {
     ) -> Result<()> {
         shape.check()?;
         check_alignment("indexer", carry, 8)?;
-        if dims.n_segs == 0 {
+        if dims.n_segs == 0 || shape.block == 1 {
             return Ok(());
         }
         let args = IndexerArgs {

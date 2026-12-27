@@ -181,6 +181,39 @@ impl KeyFormat {
     }
 }
 
+/// The norm of an indexer's query heads and of its keys ([`Q4Kernels::indexer_window`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IndexNorm {
+    /// `x / rms(x) * w`, the epsilon under the root.
+    Rms(f32),
+    /// `(x - mean) / sqrt(variance + eps) * w + b`: the biases lie directly behind the weights.
+    Layer(f32),
+}
+
+impl IndexNorm {
+    pub const fn eps(self) -> f32 {
+        match self {
+            IndexNorm::Rms(eps) | IndexNorm::Layer(eps) => eps,
+        }
+    }
+
+    /// The f32 values its tensor has for `n` values of `x`.
+    pub const fn values(self, n: usize) -> usize {
+        match self {
+            IndexNorm::Rms(_) => n,
+            IndexNorm::Layer(_) => 2 * n,
+        }
+    }
+
+    /// Its bit in the configuration word of the window.
+    const fn config(self) -> u64 {
+        match self {
+            IndexNorm::Rms(_) => 0,
+            IndexNorm::Layer(_) => 1 << 52,
+        }
+    }
+}
+
 /// How a row past the dense limit picks its cells (difference 1 of the
 /// architecture document).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,8 +259,12 @@ impl IndexerShape {
 
     /// The f32 values of the carried state of one sequence slot and layer:
     /// the raw keys of the cells of the unfinished block (`block - 1` of
-    /// them at most), then the rotation of its first cell.
+    /// them at most), then the rotation of its first cell. None with blocks of one cell, which
+    /// are never unfinished: [`Q4Kernels::indexer_commit`] does nothing then.
     pub const fn carry_len(&self) -> u64 {
+        if self.block == 1 {
+            return 0;
+        }
         (self.block as u64 - 1) * self.key_dim as u64 + self.rope_dim as u64
     }
 
@@ -792,6 +829,9 @@ impl Q4Kernels {
     /// - `attn_rows`: the attention plan's rows ([`AttnRow`] per row of the step).
     /// - `iq` `[row][n_head][key_dim]` and `raw` `[row][key_dim]`: the two
     ///   projections. `u_out` like `iq`; in place is allowed.
+    /// - `norm`: the norm of the queries and the keys, whose tensors are `q_norm` and `k_norm`.
+    /// - `iq` may be `None`: the queries are finished, or no row reads its own; then `q_norm` and
+    ///   `u_out` are not read or written.
     /// - `rope`: the table of `LayerKernels::rope_table` for `shape.rope_dim`.
     /// - `carry`: the carried state, `carry_stride` f32 per sequence slot
     ///   (at least [`IndexerShape::carry_len`]).
@@ -811,9 +851,9 @@ impl Q4Kernels {
         dims: StepDims,
         shape: IndexerShape,
         format: KeyFormat,
-        eps: f32,
+        norm: IndexNorm,
         attn_rows: DevicePtr,
-        iq: DevicePtr,
+        iq: Option<DevicePtr>,
         raw: DevicePtr,
         q_norm: DevicePtr,
         k_norm: DevicePtr,
@@ -835,18 +875,19 @@ impl Q4Kernels {
                 ),
             ));
         }
-        if dims.n_rows == 0 {
-            return Ok(());
-        }
         let max_new_blocks = dims.max_seg_rows.div_ceil(shape.block);
-        let items = u64::from(dims.n_rows) * u64::from(shape.n_head)
-            + u64::from(dims.n_segs) * u64::from(max_new_blocks);
+        let queries = if iq.is_some() { u64::from(dims.n_rows) } else { 0 };
+        let items =
+            queries * u64::from(shape.n_head) + u64::from(dims.n_segs) * u64::from(max_new_blocks);
         let blocks = u32::try_from(items.div_ceil(8))
             .map_err(|_| invalid("indexer", "too many rows".into()))?;
+        if dims.n_rows == 0 || blocks == 0 {
+            return Ok(());
+        }
         let args = Args::new()
             .ptr(step)
             .ptr(attn_rows)
-            .ptr(iq)
+            .ptr(iq.unwrap_or(DevicePtr::NULL))
             .ptr(raw)
             .ptr(q_norm)
             .ptr(k_norm)
@@ -856,8 +897,8 @@ impl Q4Kernels {
             .u64(carry_stride)
             .ptr(key_table)
             .ptr(key_pool)
-            .u64(shape.config(format))
-            .f32(eps)
+            .u64(shape.config(format) | norm.config())
+            .f32(norm.eps())
             .u32(max_new_blocks.max(1));
         // SAFETY: the argument list matches ares_q4_indexer_window.
         unsafe { self.indexer_window.launch(stream, [blocks, 1, 1], [256, 1, 1], 0, args) }
@@ -888,7 +929,7 @@ impl Q4Kernels {
     ) -> Result<()> {
         shape.check()?;
         check_all_aligned("indexer", &[carry], 8)?;
-        if dims.n_segs == 0 {
+        if dims.n_segs == 0 || shape.block == 1 {
             return Ok(());
         }
         let args = Args::new()

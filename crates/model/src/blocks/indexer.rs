@@ -28,8 +28,8 @@
 
 use ares_cuda::Segment;
 use ares_gpu::{
-    CommitSet, DevicePtr, ENTRY_CELLS, Gpu, IndexerKernels, IndexerShape, KeyFormat, ListedRow,
-    SELECT_MAX_BLOCKS, SelectionRule, StepDims,
+    CommitSet, DevicePtr, ENTRY_CELLS, Gpu, IndexNorm, IndexerKernels, IndexerShape, KeyFormat,
+    ListedRow, SELECT_MAX_BLOCKS, SelectionRule, StepDims,
 };
 use ares_runtime::ModelError;
 
@@ -191,7 +191,8 @@ impl Indexer {
         self.shape.max_ranges(0)
     }
 
-    /// The rows' indexer queries normed and rotated (into `u`, which may be `iq`), and the
+    /// The rows' indexer queries normed and rotated (into `u`, which may be `iq`; without an `iq`
+    /// no queries, and `u` and the first of `norms` are not looked at), and the
     /// blocks the rows complete pooled into the key pool, from the carry and `raw`, the rows'
     /// raw keys. `step` is the step's record on the device, `rope` its rotary table.
     ///
@@ -206,9 +207,9 @@ impl Indexer {
         stream: &B::Stream,
         step: DevicePtr,
         dims: StepDims,
-        eps: f32,
+        norm: IndexNorm,
         plan_rows: DevicePtr,
-        iq: DevicePtr,
+        iq: Option<DevicePtr>,
         raw: DevicePtr,
         norms: (DevicePtr, DevicePtr),
         rope: DevicePtr,
@@ -225,7 +226,7 @@ impl Indexer {
                 dims,
                 self.shape,
                 self.keys,
-                eps,
+                norm,
                 plan_rows,
                 iq,
                 raw,

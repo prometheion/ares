@@ -15,8 +15,8 @@
 use ares_core::GgmlType;
 use ares_cuda::{
     Arrival, Arrivals, AttendBuffers, AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat,
-    CacheGeometry, CommitSet, Departure, Departures, Device, DeviceBuffer, IndexerShape, Kernels,
-    KeyFormat, LayerKernels, ListHandOver, MixerMatrix, MixerReadShape, NgramShape, Plan,
+    CacheGeometry, CommitSet, Departure, Departures, Device, DeviceBuffer, IndexNorm, IndexerShape,
+    Kernels, KeyFormat, LayerKernels, ListHandOver, MixerMatrix, MixerReadShape, NgramShape, Plan,
     Q4Kernels, READ_ROWS, ReadChoice, ReadWrite, RopeParams, Segment, SelectionRule, StepRecord,
     Stream,
 };
@@ -1128,11 +1128,25 @@ fn rope_pairs(cell: usize) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// `rope(rms(x) * w)` at `cell`.
-fn norm_rope(x: &[f32], w: &[f32], cell: usize) -> Vec<f64> {
-    let normed = to_f32(&rms_norm(x, w, EPS));
+/// The norm of a query head or a key: `w` holds the weights, and behind them a layer norm's biases.
+fn index_norm(x: &[f32], w: &[f32], norm: IndexNorm) -> Vec<f64> {
+    let IndexNorm::Layer(eps) = norm else { return rms_norm(x, w, norm.eps()) };
+    let n = x.len() as f64;
+    let mean = x.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+    let variance = x.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>() / n;
+    let scale = 1.0 / (variance + f64::from(eps)).sqrt();
+    let (weights, biases) = w.split_at(x.len());
+    x.iter()
+        .zip(weights.iter().zip(biases))
+        .map(|(&v, (&w, &b))| (f64::from(v) - mean) * scale * f64::from(w) + f64::from(b))
+        .collect()
+}
+
+/// `rope(norm(x))` at `cell`, with the first `rot` values rotated.
+fn norm_rope(x: &[f32], w: &[f32], norm: IndexNorm, rot: usize, cell: usize) -> Vec<f64> {
+    let normed = to_f32(&index_norm(x, w, norm));
     let mut out: Vec<f64> = normed.iter().map(|&v| f64::from(v)).collect();
-    let pairs = rope_pairs(cell);
+    let pairs = if rot == 0 { Vec::new() } else { rope_pairs(cell) };
     let half = pairs.len();
     for (i, &(cos, sin)) in pairs.iter().enumerate() {
         let (x0, x1) = (f64::from(normed[i]), f64::from(normed[i + half]));
@@ -1143,12 +1157,12 @@ fn norm_rope(x: &[f32], w: &[f32], cell: usize) -> Vec<f64> {
 }
 
 /// The pooled key of a block from the raw keys of its cells.
-fn pool_key(raw: &[&[f32]], w: &[f32], first_cell: usize) -> Vec<f64> {
-    let id = w.len();
+fn pool_key(raw: &[&[f32]], w: &[f32], norm: IndexNorm, rot: usize, first_cell: usize) -> Vec<f64> {
+    let id = raw[0].len();
     let mean: Vec<f32> = (0..id)
         .map(|i| (raw.iter().map(|r| f64::from(r[i])).sum::<f64>() / raw.len() as f64) as f32)
         .collect();
-    norm_rope(&mean, w, first_cell)
+    norm_rope(&mean, w, norm, rot, first_cell)
 }
 
 fn half_to_f32(bytes: &[u8]) -> Vec<f32> {
@@ -1181,19 +1195,21 @@ struct HostSeq {
 
 /// Runs steps of three sequences, which begin at the positions `starts`, through the window
 /// and the commit and compares the pooled keys in the pool and the carried state with the
-/// oracle after every step.
+/// oracle after every step. Without `queries` the window makes keys alone.
 fn indexer_protocol(
     gpu: &Gpu,
-    width: (u32, u32),
+    shape: IndexerShape,
+    norm: IndexNorm,
+    queries: bool,
     format: KeyFormat,
     starts: [usize; 3],
 ) -> (f64, f64, f64) {
-    let shape = indexer_shape_of(width, 2048);
     let (id, ih, block) = (shape.key_dim as usize, shape.n_head as usize, shape.block as usize);
-    let half = ROPE.dim as usize / 2;
+    let (rot, bpe) = (shape.rope_dim as usize, shape.blocks_per_entry() as usize);
+    let half = rot / 2;
     let mut rng = Rng(0x0123_4567_89ab_cdef ^ format as u64);
-    let q_norm = rng.floats(id, 1.5);
-    let k_norm = rng.floats(id, 1.5);
+    let q_norm = rng.floats(norm.values(id), 1.5);
+    let k_norm = rng.floats(norm.values(id), 1.5);
     let (q_norm_b, k_norm_b) = (gpu.floats(&q_norm), gpu.floats(&k_norm));
 
     // Three sequences with tables of the same length, which reach 8 entries past the furthest
@@ -1264,7 +1280,10 @@ fn indexer_protocol(
                     n_slots: 0,
                 });
                 iq.extend(rng.floats(ih * id, 2.0));
-                raw.extend(rng.floats(id, 2.0));
+                // Keys of a layer norm lie away from zero, and one in five is one value.
+                let away = if matches!(norm, IndexNorm::Layer(_)) { 3.0 } else { 0.0 };
+                let spread = if away != 0.0 && rng.below(5) == 0 { 0.0 } else { 2.0 };
+                raw.extend(rng.floats(id, spread).into_iter().map(|v| v + away));
             }
         }
         let n_rows = attn_rows.len();
@@ -1272,7 +1291,7 @@ fn indexer_protocol(
         let dims = record.dims();
         let step_b = gpu.bytes(record.as_bytes());
         let rows_b = gpu.bytes(&AttnRow::to_bytes(&attn_rows));
-        let rope_b = gpu.empty((n_rows * half * 8) as u64);
+        let rope_b = gpu.empty((n_rows * ROPE.dim as usize * 4) as u64);
         let (iq_b, raw_b) = (gpu.floats(&iq), gpu.floats(&raw));
         let u_b = gpu.empty((n_rows * ih * id * 4) as u64);
         unsafe {
@@ -1284,9 +1303,9 @@ fn indexer_protocol(
                     dims,
                     shape,
                     format,
-                    EPS,
+                    norm,
                     rows_b.ptr(),
-                    iq_b.ptr(),
+                    queries.then(|| iq_b.ptr()),
                     raw_b.ptr(),
                     q_norm_b.ptr(),
                     k_norm_b.ptr(),
@@ -1316,10 +1335,10 @@ fn indexer_protocol(
         }
         // The queries.
         let u = gpu.read(&u_b, n_rows * ih * id);
-        for (row, attn_row) in attn_rows.iter().enumerate() {
+        for (row, attn_row) in attn_rows.iter().enumerate().filter(|_| queries) {
             for e in 0..ih {
                 let at = (row * ih + e) * id;
-                let want = norm_rope(&iq[at..at + id], &q_norm, attn_row.pos as usize);
+                let want = norm_rope(&iq[at..at + id], &q_norm, norm, rot, attn_row.pos as usize);
                 worst_u = worst_u.max(rel_max(&u[at..at + id], &want));
             }
         }
@@ -1363,10 +1382,10 @@ fn indexer_protocol(
             for j in 0..cells / block {
                 let members: Vec<&[f32]> =
                     (0..block).map(|m| seq.raw[j * block + m].as_slice()).collect();
-                let want = pool_key(&members, &k_norm, seq.start + j * block);
+                let want = pool_key(&members, &k_norm, norm, rot, seq.start + j * block);
                 let jj = seq.start / block + j;
-                let slot = slots[seq.table as usize + jj / 32] as usize;
-                let at = slot * slot_bytes as usize + (jj % 32) * id * format.bytes() as usize;
+                let slot = slots[seq.table as usize + jj / bpe] as usize;
+                let at = slot * slot_bytes as usize + (jj % bpe) * id * format.bytes() as usize;
                 let got = match format {
                     KeyFormat::F32 => pool_bytes[at..at + id * 4]
                         .as_chunks::<4>()
@@ -1409,10 +1428,22 @@ fn the_indexer_window_and_commit_follow_the_sequences() {
         let far = [8192 * 128 - 4, 2048 * 128 - 8, 4096 * 128 - 64];
         let runs = [KeyFormat::F32, KeyFormat::F16].map(|f| [(f, [0; 3]), (f, far)]);
         // The 35B's shape and transformers' default for a dense Qwen4 (#254).
-        let runs = [NARROW, WIDE].map(|w| runs.map(|r| r.map(|(f, s)| (w, f, s))));
-        for (width, format, starts) in runs.into_iter().flatten().flatten() {
-            let (u, pool, carry) = indexer_protocol(&gpu, width, format, starts);
-            eprintln!("  {} heads of {}, starts {starts:?}", width.0, width.1);
+        // Then blocks of one cell, which carry nothing: with a rotation, and with Mistral 5
+        // Nano's layer norm, without one and without queries of the window's own.
+        let single = IndexerShape { block: 1, ..indexer_shape_of(NARROW, 2048) };
+        let bare = IndexerShape { rope_dim: 0, ..single };
+        assert_eq!((single.carry_len(), bare.carry_len()), (0, 0));
+        let kinds = [
+            (indexer_shape_of(NARROW, 2048), IndexNorm::Rms(EPS), true),
+            (indexer_shape_of(WIDE, 2048), IndexNorm::Rms(EPS), true),
+            (single, IndexNorm::Rms(EPS), true),
+            (single, IndexNorm::Layer(1e-3), true),
+            (bare, IndexNorm::Layer(EPS), false),
+        ];
+        let runs = kinds.map(|kind| runs.map(|r| r.map(|(f, s)| (kind, f, s))));
+        for ((shape, norm, queries), format, starts) in runs.into_iter().flatten().flatten() {
+            let (u, pool, carry) = indexer_protocol(&gpu, shape, norm, queries, format, starts);
+            eprintln!("  {shape:?}, {norm:?}, starts {starts:?}");
             report(&format!("indexer queries rel_max ({format:?} pool)"), u);
             report(&format!("pooled keys rel_max ({format:?} pool)"), pool);
             report("carried rotation rel_max", carry);

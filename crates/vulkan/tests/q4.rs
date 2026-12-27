@@ -12,9 +12,9 @@ use std::sync::OnceLock;
 
 use ares_core::GgmlType;
 use ares_vulkan::{
-    AttnItem, AttnRow, CommitSet, Device, DeviceBuffer, DevicePtr, IndexerShape, Kernels,
-    KeyFormat, ListHandOver, NgramShape, Q4Kernels, Segment, SelectionRule, StepRecord, Stream,
-    test_devices,
+    AttnItem, AttnRow, CommitSet, Device, DeviceBuffer, DevicePtr, IndexNorm, IndexerShape,
+    Kernels, KeyFormat, ListHandOver, NgramShape, Q4Kernels, Segment, SelectionRule, StepRecord,
+    Stream, test_devices,
 };
 
 use ares_testing::Rng;
@@ -719,9 +719,9 @@ fn indexer_pools_scores_and_carries(gpus: &[Gpu], shape: IndexerShape) {
                             record.dims(),
                             shape,
                             format,
-                            eps,
+                            IndexNorm::Rms(eps),
                             rows_b.ptr(),
-                            iq_b.ptr(),
+                            Some(iq_b.ptr()),
                             raw_b.ptr(),
                             qn_b.ptr(),
                             kn_b.ptr(),

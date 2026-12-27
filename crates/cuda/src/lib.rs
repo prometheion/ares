@@ -104,9 +104,9 @@ pub use module::{Args, Function, MAX_ARGS, Module};
 pub use nvml::{DeviceUse, Process, device_use, use_is_counted};
 pub use q4::{
     Arrival, Arrivals, Departure, Departures, HAND_OVER_MAX_PIECES, INDEXER_MAX_KEY_DIM,
-    INDEXER_MAX_QUERY_VALUES, IndexerShape, KeyFormat, ListHandOver, MixerMatrix, MixerReadShape,
-    NgramShape, Q4Kernels, READ_PROBE_ROUNDS, READ_ROWS, ReadChoice, ReadWrite, SELECT_MAX_BLOCKS,
-    SELECT_MAX_PICKS, SelectionRule,
+    INDEXER_MAX_QUERY_VALUES, IndexNorm, IndexerShape, KeyFormat, ListHandOver, MixerMatrix,
+    MixerReadShape, NgramShape, Q4Kernels, READ_PROBE_ROUNDS, READ_ROWS, ReadChoice, ReadWrite,
+    SELECT_MAX_BLOCKS, SELECT_MAX_PICKS, SelectionRule,
 };
 pub use region::DeviceRegion;
 pub use sampler::{

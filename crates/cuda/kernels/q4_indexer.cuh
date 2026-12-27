@@ -24,7 +24,8 @@
 //
 // The configuration word of the kernels: bits 0-15 ID, 16-23 IH (query heads),
 // 24-31 B (cells per block), 32-47 rot (rotated values of a head), 48-51 the
-// format of the key pool (0 f32, 1 f16).
+// format of the key pool (0 f32, 1 f16), 52 the norm of queries and keys
+// (0 RMS with a weight, 1 a layer norm with a weight and a bias).
 #pragma once
 
 #include "common.cuh"
@@ -44,6 +45,7 @@ struct Q4AttnRow {
 
 struct Q4Geo {
     uint32_t id, ih, block, rot, fmt;
+    bool layer_norm;
     uint32_t bpe;       // blocks per entry
     size_t key_bytes;   // bytes of one pooled key in the pool
     size_t slot_bytes;  // bytes of a slot of the pool
@@ -56,6 +58,7 @@ static __device__ __forceinline__ Q4Geo q4_geo(uint64_t cfg) {
     g.block = static_cast<uint32_t>((cfg >> 24) & 0xffu);
     g.rot = static_cast<uint32_t>((cfg >> 32) & 0xffffu);
     g.fmt = static_cast<uint32_t>((cfg >> 48) & 0xfu);
+    g.layer_norm = ((cfg >> 52) & 1u) != 0;
     g.bpe = Q4_ENTRY_CELLS / g.block;
     g.key_bytes = static_cast<size_t>(g.id) * (g.fmt == Q4_KEY_F16 ? 2 : 4);
     g.slot_bytes = g.key_bytes * g.bpe;
@@ -83,9 +86,46 @@ static __device__ __forceinline__ float q4_rotated(const float* x, const float2*
     return x[i];
 }
 
-// The indexer of one attention layer for the rows of a step, one warp per item:
+// The norm of the ID values a warp staged in shared memory, in place: x / rms(x) * w, or with
+// `layer_norm` (x - mean) / sqrt(variance + eps) * w + b, whose ID biases lie behind the ID
+// weights. The mean is taken of the values less the first one, so that a key far from zero keeps
+// the digits of its spread (as ares_tower_norm_f32), and a constant key is its bias exactly.
+static __device__ __forceinline__ void q4_head_norm(float* x, const Q4Geo& g, uint32_t lane, const float* weight,
+                                                    float eps) {
+    if (g.layer_norm) {
+        __syncwarp();
+        const float shift = x[0];
+        float sum = 0.0f;
+        for (uint32_t i = lane; i < g.id; i += 32) {
+            sum += x[i] - shift;
+        }
+        const float mean = ares_warp_sum(sum) / static_cast<float>(g.id);  // less the shift
+        for (uint32_t i = lane; i < g.id; i += 32) {
+            x[i] = (x[i] - shift) - mean;
+        }
+    }
+    float ssq = 0.0f;
+    for (uint32_t i = lane; i < g.id; i += 32) {
+        ssq = fmaf(x[i], x[i], ssq);
+    }
+    ssq = ares_warp_sum(ssq);
+    const float scale = rsqrtf(ssq / static_cast<float>(g.id) + eps);
+    for (uint32_t i = lane; i < g.id; i += 32) {
+        x[i] = x[i] * scale * weight[i];
+    }
+    if (g.layer_norm) {
+        for (uint32_t i = lane; i < g.id; i += 32) {
+            x[i] += weight[g.id + i];
+        }
+    }
+    __syncwarp();
+}
+
+// The indexer of one attention layer for the rows of a step, one warp per item (rms: the norm of
+// q4_head_norm):
 //
-//   items [0, n_rows * IH): a query head. u[row][e] = rope(rms(iq[row][e]) * q_norm, row)
+//   items [0, n_rows * IH): a query head. u[row][e] = rope(rms(iq[row][e]) * q_norm, row).
+//   None with a null `iq`: the queries are finished, or no row reads.
 //   then n_segs * max_new_blocks items: block b of the blocks segment s
 //   completes. With c0 the cell of the segment's first row, block j = c0 / B + b
 //   is complete inside the window when j < (c0 + n_rows) / B, and its key is
@@ -109,25 +149,17 @@ ARES_KERNEL ares_q4_indexer_window(const AresStep* step, const Q4AttnRow* attn_r
     const Q4Geo g = q4_geo(cfg);
     const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const size_t item = static_cast<size_t>(blockIdx.x) * (blockDim.x >> 5) + warp;
-    const size_t n_query = static_cast<size_t>(step->n_rows) * g.ih;
+    const size_t n_query = iq != nullptr ? static_cast<size_t>(step->n_rows) * g.ih : 0;
     const uint32_t half = g.rot >> 1;
     float* x = stage[warp];
 
     if (item < n_query) {
         const size_t row = item / g.ih;
         const float* src = iq + item * g.id;
-        float ssq = 0.0f;
         for (uint32_t i = lane; i < g.id; i += 32) {
-            const float v = src[i];
-            x[i] = v;
-            ssq = fmaf(v, v, ssq);
+            x[i] = src[i];
         }
-        ssq = ares_warp_sum(ssq);
-        const float scale = rsqrtf(ssq / static_cast<float>(g.id) + eps);
-        for (uint32_t i = lane; i < g.id; i += 32) {
-            x[i] = x[i] * scale * q_norm[i];
-        }
-        __syncwarp();
+        q4_head_norm(x, g, lane, q_norm, eps);
         const float2* tab = rope + row * half;
         float* dst = u_out + item * g.id;
         for (uint32_t i = lane; i < g.id; i += 32) {
@@ -174,16 +206,7 @@ ARES_KERNEL ares_q4_indexer_window(const AresStep* step, const Q4AttnRow* attn_r
         }
         x[i] = sum / static_cast<float>(g.block);
     }
-    float ssq = 0.0f;
-    for (uint32_t i = lane; i < g.id; i += 32) {
-        ssq = fmaf(x[i], x[i], ssq);
-    }
-    ssq = ares_warp_sum(ssq);
-    const float scale = rsqrtf(ssq / static_cast<float>(g.id) + eps);
-    for (uint32_t i = lane; i < g.id; i += 32) {
-        x[i] = x[i] * scale * k_norm[i];
-    }
-    __syncwarp();
+    q4_head_norm(x, g, lane, k_norm, eps);
     const float2* tab =
         first >= c0
             ? rope + static_cast<size_t>(ares_commit_row(step, seg, first - c0)) * half
@@ -207,7 +230,8 @@ ARES_KERNEL ares_q4_indexer_window(const AresStep* step, const Q4AttnRow* attn_r
 // unfinished then too), so only the window's rows are written, and the
 // rotation when the block begins inside the window.
 //   which = 0: the segments that are not direct; 1: the direct ones; 2: both.
-// One block per segment, one thread per value.
+// One block per segment, one thread per value. Not launched for blocks of one cell (B = 1): none
+// is ever unfinished, and nothing is carried.
 ARES_KERNEL ares_q4_indexer_commit(const AresStep* step, const Q4AttnRow* attn_rows, const float* raw,
                                    const float2* rope, float* carry, uint64_t carry_stride, uint64_t cfg,
                                    uint32_t which) {

@@ -29,8 +29,8 @@ use std::path::PathBuf;
 use ares_core::GgmlType;
 use ares_cuda::{
     AttendBuffers, AttentionKernels, AttentionShape, AttnItem, AttnRow, AttnShape, CacheFormat,
-    CacheGeometry, CommitSet, Device, DeviceBuffer, DevicePtr, IndexerShape, Kernels, KeyFormat,
-    LayerKernels, ListHandOver, NgramShape, Plan, Q4Kernels, RopeParams, Segment,
+    CacheGeometry, CommitSet, Device, DeviceBuffer, DevicePtr, IndexNorm, IndexerShape, Kernels,
+    KeyFormat, LayerKernels, ListHandOver, NgramShape, Plan, Q4Kernels, RopeParams, Segment,
     SelectionRule as DeviceRule, StepDims, StepRecord, Stream,
 };
 use ares_gguf::Gguf;
@@ -594,9 +594,9 @@ fn every_kernel_matches_its_piece_of_the_reference() {
                     record.dims(),
                     ix,
                     KeyFormat::F32,
-                    c.rms_eps,
+                    IndexNorm::Rms(c.rms_eps),
                     rows_b.ptr(),
-                    iq_b.ptr(),
+                    Some(iq_b.ptr()),
                     raw_b.ptr(),
                     qn_b.ptr(),
                     kn_b.ptr(),
@@ -904,9 +904,9 @@ fn run_attention(
                 sa.dims,
                 ix,
                 KeyFormat::F32,
-                c.rms_eps,
+                IndexNorm::Rms(c.rms_eps),
                 plan_rows,
-                iq.ptr(),
+                Some(iq.ptr()),
                 raw.ptr(),
                 layer.norms[2].ptr(),
                 layer.norms[3].ptr(),

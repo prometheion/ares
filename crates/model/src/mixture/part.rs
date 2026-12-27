@@ -54,9 +54,9 @@ use std::sync::Arc;
 use ares_core::{GgmlType, Ledger};
 use ares_gpu::{
     ActivationForm, Arrival, Arrivals, CacheFormat, CommitSet, Departure, Departures, DevicePtr,
-    ENTRY_CELLS, ExpertChoice, ExpertSample, ExpertShape, KeptRows, KeyFormat, ListHandOver,
-    ListedRow, MAX_BATCH, MixerMatrix, OutputGate, Precision, ReadWrite, RopeParams, Route,
-    Segment, SelectionRule, StateFormat, StepDims, StepRecord, WeightLayout,
+    ENTRY_CELLS, ExpertChoice, ExpertSample, ExpertShape, IndexNorm, KeptRows, KeyFormat,
+    ListHandOver, ListedRow, MAX_BATCH, MixerMatrix, OutputGate, Precision, ReadWrite, RopeParams,
+    Route, Segment, SelectionRule, StateFormat, StepDims, StepRecord, WeightLayout,
 };
 use ares_quant::act;
 use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
@@ -3852,9 +3852,9 @@ impl<B: MixtureGpu> Part<B> {
                                 stream,
                                 step,
                                 launch,
-                                self.eps,
+                                IndexNorm::Rms(self.eps),
                                 plan_rows,
-                                scratch,
+                                None,
                                 kept.ptr().offset(at.kept_raw),
                                 (self.w.at(ixw.q_norm), self.w.at(ixw.k_norm)),
                                 self.at(s.rope),

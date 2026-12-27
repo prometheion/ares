@@ -5,7 +5,7 @@
 //! attention layer reads its indexer's window, commit and selection (`blocks/indexer.rs`) and, on lent VRAM or in a pass, the K and
 //! V beyond VRAM from a stage.
 
-use ares_gpu::{ActivationForm, AttentionShape, CommitSet, DevicePtr, RecurrentShape};
+use ares_gpu::{ActivationForm, AttentionShape, CommitSet, DevicePtr, IndexNorm, RecurrentShape};
 use ares_runtime::ModelError;
 
 use super::{AttentionAt, Part, Phase, RecurrentAt, StepEnv, kv_layer};
@@ -359,9 +359,9 @@ impl<B: MixtureGpu> Ops for Part<B> {
                 stream,
                 step,
                 dims,
-                self.eps,
+                IndexNorm::Rms(self.eps),
                 plan_rows,
-                iq,
+                Some(iq),
                 raw,
                 norms,
                 rope,

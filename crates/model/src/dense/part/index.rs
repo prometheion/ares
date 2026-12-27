@@ -25,7 +25,7 @@
 use ares_core::Ledger;
 use ares_cuda::Segment;
 use ares_gpu::{
-    CommitSet, DeviceBuffer as _, DevicePtr, ENTRY_CELLS, Gpu, IndexerKernels as _,
+    CommitSet, DeviceBuffer as _, DevicePtr, ENTRY_CELLS, Gpu, IndexNorm, IndexerKernels as _,
     PlanBuffers as _, StepDims, Stream as _,
 };
 use ares_runtime::ModelError;
@@ -256,9 +256,9 @@ impl<B: Gpu> Part<B> {
                 stream,
                 step,
                 dims,
-                self.eps,
+                IndexNorm::Rms(self.eps),
                 plan_rows,
-                iq,
+                Some(iq),
                 raw,
                 norms,
                 rope,
@@ -365,9 +365,9 @@ impl<B: Gpu> Part<B> {
                         stream,
                         step,
                         launch,
-                        self.eps,
+                        IndexNorm::Rms(self.eps),
                         plan.4.rows(),
-                        scratch,
+                        None,
                         raw,
                         (self.w.at(ixw.q_norm), self.w.at(ixw.k_norm)),
                         self.at(self.s.rope),
