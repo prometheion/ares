@@ -662,14 +662,15 @@ impl<B: SlotMemory> Slots<B> {
     /// since the last call.
     pub fn hand_over(&mut self, stream: &B::Stream) -> Result<(), StoreError> {
         let always = !self.stream.device().splits_on_one_stream();
-        let [uploads_sent, replies_sent] = std::mem::take(&mut self.sent);
-        if always || uploads_sent {
+        if always || self.sent[0] {
             let uploads = self.event()?;
             uploads.record(&self.stream)?;
             stream.wait_event(&uploads)?;
             self.spare.push(uploads);
+            // Only behind the wait: after an error the next call waits again.
+            self.sent[0] = false;
         }
-        if let Some(shares) = self.shares.as_ref().filter(|_| always || replies_sent) {
+        if let Some(shares) = self.shares.as_ref().filter(|_| always || self.sent[1]) {
             let replies = match self.spare.pop() {
                 Some(event) => event,
                 None => B::Event::new(self.stream.device())?,
@@ -677,6 +678,7 @@ impl<B: SlotMemory> Slots<B> {
             replies.record(&shares.reply)?;
             stream.wait_event(&replies)?;
             self.spare.push(replies);
+            self.sent[1] = false;
         }
         Ok(())
     }
