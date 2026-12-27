@@ -458,7 +458,16 @@ impl Shared {
     /// The limit and who holds it now, for a message ([`PinnedRam::who_holds`]).
     fn who_holds(&self) -> String {
         let books = self.books();
-        format!("the limit is {}; {}", Bytes(books.limit), books.holders())
+        if books.visible < books.limit {
+            format!(
+                "the limit is {}, of which the devices reach {}; {}",
+                Bytes(books.limit),
+                Bytes(books.visible),
+                books.holders()
+            )
+        } else {
+            format!("the limit is {}; {}", Bytes(books.limit), books.holders())
+        }
     }
 
     pub(crate) fn shares(&self) -> bool {
@@ -555,6 +564,13 @@ impl Shared {
             ram.sweep_checkpoints();
         }
     }
+}
+
+/// What has no room for the `short` bytes a request lacks, and what the operator can do about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lacking {
+    pub what: &'static str,
+    pub advice: &'static str,
 }
 
 /// The page-locked RAM of an engine and what it holds. Clones share the books.
@@ -1203,6 +1219,23 @@ impl PinnedRam {
         let room = books.limit.saturating_sub(books.used());
         let visible = books.visible.saturating_sub(books.used_visible());
         short.saturating_sub(room.saturating_sub(visible))
+    }
+
+    /// What lacks the `short` bytes of memory the devices reach: the limit, or the cap of the
+    /// devices' host heap alone ([`PinnedRam::short_of_limit`]), where more `--ram` is no help.
+    pub fn lacking(&self, short: u64) -> Lacking {
+        if self.short_of_limit(short) == 0 {
+            Lacking {
+                what: "the RAM the devices can reach (the cap of their host heap)",
+                advice: "start the server with a smaller --context or a smaller --parallel; more \
+                         --ram is no help here",
+            }
+        } else {
+            Lacking {
+                what: "the engine's RAM limit (--ram)",
+                advice: "start the server with more --ram",
+            }
+        }
     }
 
     /// Locks the chunks that checkpoint places `places` lie in on every device
@@ -2207,6 +2240,35 @@ mod tests {
             ram.experts_floor(ram.experts());
             assert_eq!(ram.experts_visible_most(), Some(50 * MIB), "{ordinary}");
         }
+    }
+
+    /// A lack only the cap of the devices' memory leaves names the cap; where the limit lacks room
+    /// too it names the limit, with a cap or without; `who_holds` names the cap below the limit.
+    #[test]
+    fn what_the_cap_alone_refuses_is_not_put_on_the_limit() {
+        let ram = PinnedRam::new(8 * GIB);
+        ram.cap_visible(2 * GIB);
+        ram.book_context(3 * GIB / 2).unwrap();
+        let lacks = ram.lacking(GIB);
+        assert!(lacks.what.contains("cap of their host heap"), "{lacks:?}");
+        assert!(lacks.advice.contains("more --ram is no help"), "{lacks:?}");
+        let who = ram.who_holds();
+        assert!(who.contains("8.00 GiB") && who.contains("2.00 GiB"), "{who}");
+
+        let ram = PinnedRam::new(8 * GIB);
+        ram.book_context(15 * GIB / 2).unwrap();
+        let lacks = ram.lacking(GIB);
+        assert_eq!(lacks.what, "the engine's RAM limit (--ram)", "{lacks:?}");
+        assert!(ram.who_holds().starts_with("the limit is 8.00 GiB; "), "{}", ram.who_holds());
+
+        // A cap below the limit, while the limit is what lacks the room too: the limit is named.
+        let ram = PinnedRam::new(8 * GIB);
+        ram.cap_visible(7 * GIB);
+        ram.want_experts(8 * GIB, 0);
+        ram.book_experts(7 * GIB).unwrap();
+        ram.book_ordinary(GIB / 2).unwrap();
+        let lacks = ram.lacking(GIB);
+        assert_eq!(lacks.what, "the engine's RAM limit (--ram)", "{lacks:?}");
     }
 
     /// K and V that lack only the devices' memory ask the tier for no ordinary memory.
