@@ -16,7 +16,6 @@ Coming:
 ## 1. Before the first release: 0.1.0
 
 What is left:
-- **Tool calls of Muse Glimmer:** a call that names its tool with a made-up namespace (`bash.bash`) reaches the tool that was meant.
 - **Vulkan:** experts that do not fit into the memory the driver lets a graphics card read lie in ordinary RAM instead of on the drive (#568).
 - **Fixes from the bug hunt:** pull requests #562 and #567.
 - **The release** (#314), started by hand from `main` once these are in. It brings one server binary for Linux x86_64, which runs on CUDA (13 or newer; Turing to Blackwell) where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL.
