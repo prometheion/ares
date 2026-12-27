@@ -1,13 +1,12 @@
 # Routers and experts as the description says
 
-**State (2026-12-26): being built, in the order of [the steps](#the-steps).** Done: 1.
-
-The mixture pipeline runs one kind of feed-forward half today, Qwen4's: a softmax router, SwiGLU
-experts that read the model's width, a shared expert behind a scalar gate, and experts in every
-layer. This page says how the pipeline runs the other kinds that two models bring: [Mistral 5
-Nano](../studies/mistral-5-nano.md), which proves the parts, and
-[DeepSeek-V4.1-Flash](../studies/deepseek-v41-flash.md), whose forms are built where they are the
-same kernel with another argument. The pipeline itself is in [`pipelines.md`](pipelines.md), the
+The mixture pipeline runs more kinds of feed-forward half than Qwen4's (a softmax router, SwiGLU
+experts that read the model's width, a shared expert behind a scalar gate, experts in every layer).
+This page says how it runs those that two models bring: [Mistral 5
+Nano](../studies/mistral-5-nano.md), whose forms prove the parts, and
+[DeepSeek-V4.1-Flash](../studies/deepseek-v41-flash.md), whose forms are there where they are the
+same kernel with another argument. Neither model has a row in the table of architectures yet: what
+they still lack is [below](#what-is-left-to-the-lanes-of-the-models). The pipeline itself is in [`pipelines.md`](pipelines.md), the
 store in [`experts.md`](experts.md). What was measured for this design is in
 [experiments/expert-kinds.md](../experiments/expert-kinds.md).
 
@@ -69,7 +68,7 @@ Four details that are easy to get wrong:
 `pipeline/shape.rs`. A field says only what no tensor says.
 
 ```rust
-/// What an expert, a shared expert or a dense part makes of its products.
+/// What an expert, a shared expert or a dense part makes of its products (`ares_core`).
 pub enum Activation {
     /// `silu(gate) * up`; with a clamp the gate is cut from above and `up` on both sides.
     SwiGlu { clamp: Option<f32> },
@@ -91,12 +90,13 @@ pub struct Experts {
     pub width: usize,
     pub ff: usize,
     pub shared_ff: usize,
-    pub router: Router,
+    pub router: RouterForm,
     pub activation: Activation,
     pub shared_activation: Activation,
 }
 
-pub struct Router {
+/// How a row picks its experts and what it weighs them with (`ares_core`).
+pub struct RouterForm {
     pub score: Score,          // Softmax, Sigmoid, SqrtSoftplus
     pub bias_on: BiasOn,       // Score, Logit; read only where the tensors have a bias
     pub scale: f32,            // 1 for Qwen4
@@ -113,10 +113,13 @@ pub struct Router {
 | `ExpertTensors::latent` | `Option<LatentTensors { down, norm, up }>` | the experts read the model's width |
 | `SharedTensors::scale` | `Option<Vec<f32>>` | no scalar gate |
 | `FfnTensors::gate` | `Option<Matrix>` | the shared expert or dense part has two matrices |
+| `FeedForwardTensors::None` | | the layer has no second half |
 
-What must agree is checked once, when the pipeline takes the description: `SquaredRelu` has no gate
-and `SwiGlu` has one; `width` is the up matrices' and differs from the model's exactly when `latent`
-is there. `Shape::experts()` stays: all layers with experts have the same ones. The dense pipeline
+A layer without a second half has no stream mixer in front of one (`LayerStreams::ffn`).
+
+What must agree is checked once, when the store's layout is made (`Tensors::check_feed_forward`):
+`SquaredRelu` has no gate and `SwiGlu` has one; `width` is the up matrices' and differs from the
+model's exactly when `latent` is there. `Shape::experts()` stays: all layers with experts have the same ones. The dense pipeline
 refuses by name a dense part that is not a plain SwiGLU, until a dense model has one.
 
 **What is not a field.** Where the router reads (in front of the mixer or behind it) comes with the
@@ -149,7 +152,7 @@ wt     = p / max(sum p over the picks, floor) * scale
   sum. The router's rule ranks its stand-ins by the choice.
 - **Prediction** ranks by the logits today, which is the order of the choice as long as there is no
   bias. With one it calls the same function.
-- **Vulkan:** the push constants grow from 92 to 116 bytes; 128 are guaranteed.
+- **Vulkan:** the push constants take 116 bytes; 128 are guaranteed.
 
 DeepSeek's second bias, for the cells of an image, is left to its lane: it needs a word per row that
 says which bias the row takes, in the decode record and in the wide steps.
@@ -219,15 +222,15 @@ the square of the input, which squared ReLU and SwiGLU do, and a clamp only make
 
 **HIP must not drop an argument.** Its many-row kernels define their own signatures in their own
 file, and a launch passes arguments by place, so an argument more would be dropped without a word.
-The signature becomes one macro that both files use, so that a kernel that does not take an argument
-does not compile.
+The signature of gate and up is one macro that both files use (`ARES_ER_GATE_UP_PARAMS`), so that a
+kernel that does not take an argument does not compile.
 
 ### A narrower width
 
 Mistral's experts read `z = latent_down @ c`, 768 values, and their sum goes through `latent_up @
 (rms(sum) * norm)`. The store's `ExpertShape::n_embd` is the experts' width, so the kernels, the
-host's share, the record's rows and the CPU's sums are 768 wide without a change. New are the parts
-around them, in `Part::moe`, `moe_wide` and `fold_experts`:
+host's share, the record's rows and the CPU's sums are 768 wide without a change. The parts
+around them are `part/latent.rs`, which `Part::moe`, `moe_wide` and `fold_experts` call:
 
 | | Up to 8 rows | Many rows | A pass |
 | --- | --- | --- | --- |
@@ -235,8 +238,8 @@ around them, in `Part::moe`, `moe_wide` and `fold_experts`:
 | Sum | a buffer of its own that starts at zero, the experts add | the fixed-point sums, folded into that buffer | as many rows a time as the scratch holds |
 | Behind | behind the host's share: norm, `latent_up`, added to the shared expert's output | behind the last round, in `fold_experts` | the same, a micro-batch at a time |
 
-They are products and norms that exist (`product`, `rms_norm_f32`, `add_f32`), six launches more in
-a decode layer. Fusing them is a matter of speed and waits for a profile of the real model.
+They are products and norms that exist (`product`, `rms_norm_f32`, `add_f32`), seven launches more
+in a decode layer. Fusing them is a matter of speed and waits for a profile of the real model.
 
 **A chunk of a pass is counted in bytes.** Ten picks of 4096 hidden values are 82.5 KiB a row,
 against 8.25 on the 35B. A chunk keeps its 8192 rows where their hidden values take at most 104 MiB,
@@ -264,8 +267,8 @@ same number.
 | Place | Change |
 | --- | --- |
 | `Layout::new`, `expert_map` (`mixture/feed.rs`) | over the layers with experts; the first layer of a part becomes the count of those before it. The rest of `Feed` stays |
-| `LayerW` (`mixture/load.rs`), `Part::layer` | `ffn` is nothing, dense or experts. Without a second half the pending output of the mixer waits for the next layer's read |
-| `Part::records`, `acts`, `routed`, `expert_at`, `slot_address` | by the number among the layers with experts |
+| `LayerW` (`mixture/load.rs`), `Part::layer` | `ffn` is nothing, dense or experts (`FfnW`). Without a second half the mixer's output is written into the streams at once, by a launch of its own: the next layer's read would write it with its norm, but its first half takes the buffers it lies in, and in a pass the next micro-batch does |
+| `Part::records`, `acts`, `routed`, `expert_at`, `slot_address` | by the number among the layers with experts (`Part::moe_of`, `moe_layer`) |
 | `Flow::mark_enqueued`, `enqueue_layer`, `wide_layer`, the graphs' pieces | count what was routed; a layer without experts raises nothing and waits for nothing |
 | `Part::predict` | the next layers with experts |
 | `enqueue_pass` (`runtime/pass.rs`) | such a layer has no record, no guess, no rounds. The guess for the next layer with experts starts in front of it, so the drive goes on |
@@ -305,71 +308,45 @@ What holds it:
 
 | Level | What | Held to |
 | --- | --- | --- |
-| Kernel, router (`crates/cuda/tests/experts.rs`, Vulkan's twin) | the three scores, no bias and a bias on either, scale, both floors, ties, 16 to 1024 experts, one row, eight, many, pruned, predicted | a reference in `f64` in the test, as today |
-| Kernel, experts (`experts.rs`, `expert_rows.rs`, twins) | every weight type as a pair of halves; clamps of 10 and of 0.5, where every value bends; squared ReLU with a bound of 16 and of 1; an odd count of tiles; a value that is no number shows in its row | the same |
-| The same expert | in a slot, uploaded while waited for, in RAM in place, claimed by the host | the same bits (but the CPU's, which are its own) |
-| CPU (`expert_store/cpu`) | every type and form against the decoder, with the written kernels and the portable path | the reference decoder |
-| Mistral's own numbers (`crates/model/tests/nemochonk_parts.rs`) | the feed-forward half of each layer of the tiny model, fed the reference's inputs: picks, weights, `z`, hidden values, sum, output; the real file where it is named | `nemochonk::Reference` |
-| Pipeline (`tests/mixture_pipeline.rs`) | two made-up models more, below, through the whole suite | a reference by the description |
+| Kernel, router (`crates/cuda/tests/experts.rs`, Vulkan's twin) | the three scores, no bias and a bias on either, scale, both floors, ties, 16 to 1024 experts, one row, eight, many, pruned, predicted | a reference in `f64` (`RouterForm` in `ares_core`) |
+| Kernel, experts (`experts.rs`, `expert_rows.rs`, twins) | every weight type, as the pair and as down: clamps of 10 and of 0.5, where most values are cut; squared ReLU with a bound of 16 and of 1, as a pair of halves | the same (`Activation::hidden`) |
+| Kernel, shared expert and dense part (`layers.rs`, `lora.rs`, `qwen35_layout.rs`) | the forms a product reads, of every activation; a gate that is missing or not read is refused | the same |
+| CPU (`expert_store/cpu/kernels.rs`) | every type and activation, with the written kernels and the portable path | the reference decoder |
+| Mistral's own numbers (`crates/model/tests/nemochonk_parts.rs`) | the feed-forward half of each layer of the tiny model, fed the inputs of `nemochonk::Reference`: picks, weights, output; the real file where it is named | the reference of the description (`pipeline/reference.rs`) is held to `nemochonk`'s, which is held to llama.cpp |
+| Pipeline (`tests/mixture_pipeline.rs`) | two made-up models more, below, through the whole suite: every layer by itself and the whole pass, few rows and many, on one device, by layers and on every layer, with the experts in VRAM, uploaded, read in RAM, from the file and on the CPU, in recorded graphs, in draft windows | the reference of the description |
+| Runtime (`tests/described_runtime.rs`) | their prompts in steps, on lent VRAM and layer by layer in passes, on one device and by layers, misses uploaded and on the CPU | the same |
 
 **The made-up models.** No file of an architecture in the table has these forms yet, so the
-mixture's suite gets what the dense one has: a case that changes the description of its file. The
-trunk stays the made-up Qwen4's. Its reference takes the feed-forward half from a function that
-reads the description (`pipeline/reference.rs`, `f64`, made of the pieces both references use).
+mixture's suite gets what the dense one has: a case that changes the description of its file
+(`synthetic/cases.rs`). The trunk stays the made-up Qwen4's, and `qwen4exp`'s reference takes the
+feed-forward halves from the one that reads the description.
 
-- **"a sigmoid router, narrow experts of two matrices, layers without experts"**: Mistral's forms.
-  The file has experts of 128 inner values in Q8_0, whose matrices are read with other sides (256 x
-  128 as 128 x 256, the same bytes); one layer takes its shared expert as a dense part, one has no
-  second half.
-- **"a root of softplus, clamps, no scalar gate"**: DeepSeek's forms, on every placement.
+- **"a sigmoid with a bias, narrow experts of two matrices, layers without experts"**: Mistral's
+  forms. The file has experts of 128 inner values in Q8_0, whose matrices are read with other sides
+  (256 x 128 as 128 x 256, the same bytes); one layer takes its shared expert as a dense part, one
+  has no second half.
+- **"a root of softplus with a bias, clamps, no scalar gate"**: DeepSeek's forms, on every placement.
 
-Both have a bias that moves picks, and matrices large enough that the clamps bite. A part that is
-right only for Qwen4 fails one of them.
+Both have a bias that moves picks, and activations that cut or bend many values: a test on the host
+says that the logits are others without each of them.
 
 Mistakes, and what finds each:
 
 | Mistake | Found by |
 | --- | --- |
-| The bias is in the weights | a bias of 1 on one expert, which every row then picks |
+| The bias is in the weights | a bias of 1 to 2 on one expert, which nearly every row then picks |
 | Hidden values of the second half in the place of the first | squared ReLU at every type: the two halves of up differ |
 | The clamp is missing on one path | the case with clamps, with experts in VRAM, in RAM, from the drive and on the CPU |
-| The norm in front of a late round | the first case with a tier of four experts a layer |
-| A layer counted twice or not at all | the first case, whose layers without experts lie between others |
+| The norm in front of a late round | the first case with misses in several rounds |
+| A layer counted twice or not at all | the first case, whose layers without experts lie in front of others |
 | An argument dropped on AMD | the build; then a tester's run of `expert_rows` |
 
-**What a tester with an AMD card must check** (no card is here): `expert_rows` and `experts` whole,
-then `mixture_pipeline` with `ARES_TEST_SPLIT_EXPERTS=1`. On RDNA 2 and 3 as well as 4, since the
-products differ there. Then the 35B's decode against the build before: AMD's compiler lays the
-epilogues out by itself, and nothing here measures that.
-
-## The steps
-
-Each compiles, is tested, and leaves Qwen4's bits as they are. Sizes are changed lines with tests,
-estimated.
-
-| # | Commit | Lines |
-| --- | --- | ---: |
-| 1 | `ExpertShape` gets the router's form, the router's width and the activation, with a constructor for a plain SwiGLU shape (some 60 places, nearly all tests); other values are refused by name | 350 |
-| 2 | The router's score, bias, scale and floor, CUDA and HIP: one row, several, many, pruned, predicted | 400 |
-| 3 | The same on Vulkan | 200 |
-| 4 | The activation behind the loop and pairs of halves in the decode kernels, CUDA and HIP; the kernels' A B A B | 450 |
-| 5 | The same for many rows, CUDA; the signature shared with HIP; HIP's epilogue | 450 |
-| 6 | Both on Vulkan | 400 |
-| 7 | The CPU's kernels | 250 |
-| 8 | The activation of the shared expert and the dense part, every backend | 300 |
-| 9 | The description: `Activation`, `Router`, the optional roles, the checks, the reference by the description; `nemochonk`'s experts as the pipeline's; `nemochonk_parts` | 600 |
-| 10 | The part runs them: bias, halves in the map of the file, shared expert without a scalar gate or a gate matrix. DeepSeek's case runs | 500 |
-| 11 | The narrower width in few rows, many rows and passes; a chunk counted in bytes | 650 |
-| 12 | Layers with a dense part and with none. Mistral's case runs | 650 |
-| 13 | The 35B's A B A B, the changelog, this page as what is | 150 |
-
-1 comes first. 2 and 3, 4 to 6, 7 and 8 do not depend on each other; 9 needs 1; 10 needs 2, 4, 5, 7,
-8 and 9; 11 and 12 need 10. The line of `Shape::check_mixture` that refuses a form goes with the
-commit that runs it on both backends.
-
-`cuda/fused-kernels` changes `mixture/part.rs`, `part/wide.rs` and `layer_act_f16.cuh` and is merged
-first. 8, 10 and 11 start behind it. The indexer's lane touches none of these files but
-`mixture/part.rs`.
+**What a tester with an AMD card must check.** `experts.cu`, `expertrows*.cu`, `layers.cu` and
+`lora.cu` compile for gfx1030, gfx1100 and gfx1201; no card has run them. `expert_rows` and `experts`
+of `ares-cuda` whole, then `mixture_pipeline` and `described_runtime` with
+`ARES_TEST_SPLIT_EXPERTS=1`, on RDNA 2 and 3 as well as 4, since the products differ there. Then the
+35B's decode and a prompt against the build before: AMD's compiler lays the epilogues out by itself,
+and nothing here measures that.
 
 ## What is left to the lanes of the models
 

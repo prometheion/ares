@@ -1,7 +1,6 @@
 # Routers and experts of other kinds: what was measured for the design
 
-For [architecture/expert-kinds.md](../architecture/expert-kinds.md). Host only: a compiler and the
-CPU reference. No timing on a card yet.
+For [architecture/expert-kinds.md](../architecture/expert-kinds.md).
 
 ## What the arguments cost the kernels
 
@@ -48,3 +47,22 @@ The error of a row's sum of experts against the exact one, median and largest: r
 does not hurt the hidden values' eight bits: they lose a third of what the input loses. Both were
 open questions of the [study](../studies/mistral-5-nano.md) (section 10, points 5 and 10). They hold
 for these short texts.
+
+## How far a made-up model spreads a rounding
+
+2026-12-27. The mixture's suite holds the whole pass to the reference, and a made-up model may turn
+the rounding of one layer into another choice of experts in the next. How much, the reference alone
+says: 64 rows, with noise of the given size (of a row's RMS) added behind each of the eight layers, the
+last residual against the one without, three texts. What a layer of the pipeline is off by itself
+is 2e-4 to 5e-3 (`every_layer_by_itself_matches_the_reference`).
+
+| Made-up model | Noise | Middle row | 90 % | Worst row |
+| --- | --- | --- | --- | --- |
+| Qwen4's | 2e-3 | 1.2 to 1.6e-2 | 6.5 to 8.2e-2 | 0.14 to 0.21 |
+| A root of softplus, clamps | 2e-3 | 2.5 to 5.9e-2 | 0.12 to 0.13 | 0.19 to 0.28 |
+| A sigmoid, narrow experts, norm of 0.5 to 1.5 | 2e-3 | 0.6 to 16e-2 | 0.17 to 0.62 | 0.55 to 0.79 |
+| The same, an eighth of that norm | 2e-3 | 0.6 to 2.3e-2 | 1.0 to 7.7e-2 | 0.12 to 0.20 |
+| The same | 4e-3 | 2.7 to 3.6e-2 | 0.08 to 0.11 | 0.19 to 0.20 |
+
+So the narrow case has the small norm, and the two cases may be 0.3 off in their logits where Qwen4's
+may be 0.2. What holds a part of a layer is the test of each layer alone.
