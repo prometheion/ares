@@ -441,7 +441,7 @@ pub(super) fn plan_bytes<B: Gpu>(
             planned += (items * (48 + 4 * 12)).next_multiple_of(PLAN_LINE);
         }
         // A step with a row past an indexer's dense limit reads device-made lists: the most
-        // pieces on every row, and the hand-over of each row behind the plan.
+        // pieces on every row, and the hand-over of each row in front of the plan.
         let listed = survey.indexer.as_ref().map_or(0, |ix| {
             let pieces = (config.target_blocks() / geo.kv_heads.max(1)).clamp(1, MAX_PIECES);
             let rows: Vec<ListedRow> = (0..opts.max_rows)
@@ -466,17 +466,41 @@ pub(super) fn plan_bytes<B: Gpu>(
 /// Where each plan of a step starts in the room for plans ([`plan_bytes`]).
 pub(super) const PLAN_LINE: u64 = 64;
 
+/// How far the plans of a step fill the room for plans: the end of the last one, and the end of
+/// what the host wrote, which is all a step sends (behind it lie ranges the device writes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Planned {
+    pub(super) used: usize,
+    pub(super) written: usize,
+}
+
+impl Planned {
+    /// Room for `bytes` that the host writes, on a line of its own; `None` when they do not fit.
+    pub(super) fn take<'r>(&mut self, room: &'r mut [u8], bytes: usize) -> Option<&'r mut [u8]> {
+        let at = self.used.next_multiple_of(PLAN_LINE as usize);
+        let taken = room.get_mut(at..at.checked_add(bytes)?)?;
+        (self.used, self.written) = (at + bytes, at + bytes);
+        Some(taken)
+    }
+}
+
 /// Writes `plan` into `room` (page-locked memory that one copy of the step
-/// sends to the device) after the `used` bytes the step's plans took before,
-/// and returns where it starts, a multiple of [`PLAN_LINE`]; `used` then covers
+/// sends to the device) after what the step's plans took before
+/// and returns where it starts, a multiple of [`PLAN_LINE`]; `planned` then covers
 /// it. `None` when the plan does not fit: the room holds every plan a step of
 /// the part can make, and a step neither allocates nor waits for the device
 /// for one that is larger (`Plan::upload` would do both).
-pub(super) fn stage_plan<B: Gpu>(room: &mut [u8], used: &mut usize, plan: &B::Plan) -> Option<u64> {
-    let at = used.next_multiple_of(PLAN_LINE as usize);
-    let bytes = plan.bytes() as usize;
-    plan.write(room.get_mut(at..at.checked_add(bytes)?)?);
-    *used = at + bytes;
+pub(super) fn stage_plan<B: Gpu>(
+    room: &mut [u8],
+    planned: &mut Planned,
+    plan: &B::Plan,
+) -> Option<u64> {
+    let (bytes, written) = (plan.bytes() as usize, plan.written() as usize);
+    let mut after = *planned;
+    plan.write(after.take(room, bytes)?);
+    let at = after.used - bytes;
+    after.written = at + written;
+    *planned = after;
     Some(at as u64)
 }
 
@@ -512,22 +536,30 @@ mod tests {
         let small_bytes = small.layout().bytes as usize;
         assert!(large.layout().bytes as usize > 2 * small_bytes);
         let mut room = vec![0u8; 2 * small_bytes.next_multiple_of(PLAN_LINE as usize)];
-        let mut used = 0;
+        let mut used = Planned { used: 0, written: 0 };
         assert_eq!(stage_plan::<Cuda>(&mut room, &mut used, &small), Some(0));
-        assert_eq!(used, small_bytes);
-        let before = room.clone();
+        assert_eq!((used.used, used.written), (small_bytes, small_bytes));
+        let (before, taken) = (room.clone(), used);
         assert_eq!(
             stage_plan::<Cuda>(&mut room, &mut used, &large),
             None,
             "the large plan is refused"
         );
-        assert_eq!((used, &room), (small_bytes, &before), "a refused plan leaves the room");
+        assert_eq!((used, &room), (taken, &before), "a refused plan leaves the room");
         let at =
             stage_plan::<Cuda>(&mut room, &mut used, &small).expect("a second small plan fits");
         assert_eq!(at, small_bytes.next_multiple_of(PLAN_LINE as usize) as u64);
         let mut written = vec![0u8; small_bytes];
         small.write(&mut written);
         assert_eq!(&room[at as usize..at as usize + small_bytes], &written[..]);
+        // The ranges a kernel writes take their room and are not among the bytes to send.
+        let row = ListedRow { row: 0, table: 0, pos: 9000, converted: 2, exact: 0 };
+        let (listed, _) = <ares_cuda::Plan as ares_gpu::Plan<Cuda>>::listed(1, &[row], 2, 8, 514);
+        let mut room = vec![0u8; listed.layout().bytes as usize];
+        let mut used = Planned { used: 0, written: 0 };
+        assert_eq!(stage_plan::<Cuda>(&mut room, &mut used, &listed), Some(0));
+        assert_eq!(used.used, room.len());
+        assert!(used.used - used.written >= 514 * 12, "{used:?}");
     }
 
     /// Every buffer of a scratch starts on a line, whatever the sizes of the

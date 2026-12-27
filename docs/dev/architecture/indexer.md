@@ -338,7 +338,7 @@ Lines are estimates, code and tests apart. Each is measured or tested alone.
 | 5 | The same crates: the layer norm of f32 rows belongs to the shared kernels | 90, moved | 40 | done |
 | 6 | `ares-model`: blocks of one cell, their rows of scores, a made-up file with them | 60 | 80 | done |
 | 7 | `ares-model`: the indexer's score and norms are kinds of the description | 260 | 220 | done |
-| 8 | `ares-gpu, ares-model`: a step does not send the ranges the device writes | 90 | 60 | |
+| 8 | `ares-gpu, ares-model`: a step does not send the ranges the device writes | 90 | 60 | done |
 | 9 | `ares-runtime, ares-server`: copies of far cells and picks have units of their own | 50 | 60 | |
 | 10 | `ares-cuda`: the long rows of a prompt in chunks | 20 | 30 | |
 | 11 | `ares-vulkan`: long rows in chunks, if measured faster | 150 | 40 | |

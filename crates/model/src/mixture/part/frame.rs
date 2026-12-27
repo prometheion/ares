@@ -175,7 +175,6 @@ pub(super) struct Inbox {
     pub(super) x: u64,
     pub(super) plan: u64,
     pub(super) plan_cap: u64,
-    pub(super) hands: u64,
     pub(super) ngram: u64,
     /// The record of the step before, with its accepted counts.
     pub(super) commit: u64,
@@ -343,6 +342,12 @@ impl PieceCarve {
 }
 
 impl Inbox {
+    /// Where the hand-overs of a plan's lists lie, one for each of the step's `rows`: right in
+    /// front of the record, with which they are sent.
+    pub(super) fn hands_at(&self, rows: u64) -> u64 {
+        self.record - rows * ListHandOver::BYTES as u64
+    }
+
     /// What the host sends with a step of `opts.max_rows` rows: the record,
     /// the attention plan with its hands (a part with attention layers), the
     /// n-gram rows (a part with the block) and the record of the step before,
@@ -366,6 +371,9 @@ impl Inbox {
             len = (len + bytes.max(16)).next_multiple_of(64);
             at
         };
+        // The hand-overs of a plan of lists, against the start of the record
+        // ([`Inbox::hands_at`]), so that a step without them sends none of their room.
+        take(att * whole * ListHandOver::BYTES as u64);
         // A record: header, a segment per slot, a token, four positions and
         // the tree table per row, the output rows, and the accepted tree
         // paths a commit appends.
@@ -380,8 +388,9 @@ impl Inbox {
                 + u64::from(ix.max_ranges(0)) * 12
                 + 32);
         inbox.plan_cap = att * (listed.max(64 << 10) + 96 * rows + 256).next_multiple_of(64);
+        // The ranges of a plan of lists come last in it, and the copy of a step ends where they
+        // begin.
         inbox.plan = take(inbox.plan_cap);
-        inbox.hands = take(att * whole * ListHandOver::BYTES as u64);
         inbox.ngram = take(gram * rows * ng.map_or(0, NgramShape::fetched_row_bytes));
         inbox.commit = take(inbox.record_cap);
         // The staged rows of a table of any type, at most four bytes a value,

@@ -449,7 +449,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
             counts: self.at(s.counts),
             rows: env.record.dims().n_rows,
             max_blocks: step_plan.max_blocks,
-            hands: self.inbox_at(ib.hands),
+            hands: self.inbox_at(ib.hands_at(u64::from(env.record.dims().n_rows))),
             items: base.offset(items),
         };
         // SAFETY: the caller's; the plan's bytes are in the inbox for the whole step.

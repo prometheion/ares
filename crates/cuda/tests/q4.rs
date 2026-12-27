@@ -2676,7 +2676,7 @@ fn lists_reach_the_attention(
                 })
                 .collect(),
             row_ids: (0..n as u32).collect(),
-            ranges: vec![0; n * cap as usize * 3],
+            device_ranges: n * cap as usize * 3,
             state_slots: n as u32 * pieces,
             needs_merge: true,
             ..Plan::default()

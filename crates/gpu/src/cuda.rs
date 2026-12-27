@@ -1446,6 +1446,10 @@ impl crate::Plan<Cuda> for ares_cuda::Plan {
         self.layout().bytes
     }
 
+    fn written(&self) -> u64 {
+        self.layout().written
+    }
+
     fn write(&self, dst: &mut [u8]) {
         ares_cuda::Plan::write(self, dst)
     }

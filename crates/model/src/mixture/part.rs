@@ -583,6 +583,36 @@ struct StepPlan<B: MixtureGpu = Cuda> {
     shadows: Vec<kv::Shadow>,
 }
 
+impl<B: MixtureGpu> StepPlan<B> {
+    /// Writes the plan, and the hand-overs of its lists where it has them, into their sections of
+    /// the inbox at `host`, and returns the bytes that a step sends, the record among them. The
+    /// ranges the device writes are behind them: they are room and nothing else.
+    ///
+    /// # Safety
+    ///
+    /// `host` must address the sections of `ib`, which no copy reads.
+    unsafe fn stage(&self, ib: &frame::Inbox, host: *mut u8) -> Result<Range<u64>, ModelError> {
+        let (bytes, written) = (self.plan.bytes(), self.plan.written());
+        if bytes > ib.plan_cap {
+            return Err(invalid(format!("an attention plan of {bytes} bytes")));
+        }
+        let mut from = ib.record;
+        // SAFETY: the caller's; the plan section holds `plan_cap` bytes, the room in front of the
+        // record a hand-over per row.
+        unsafe {
+            let to = std::slice::from_raw_parts_mut(host.add(ib.plan as usize), written as usize);
+            self.plan.write(to);
+            if let Some(hands) = &self.hands {
+                let bytes = ListHandOver::to_bytes(hands);
+                from = ib.hands_at(hands.len() as u64);
+                let to = host.add(from as usize);
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len());
+            }
+        }
+        Ok(from..ib.plan + written)
+    }
+}
+
 /// One device's part of the model.
 pub struct Part<B: MixtureGpu = Cuda> {
     index: usize,
@@ -2355,31 +2385,10 @@ impl<B: MixtureGpu> Part<B> {
             (None, true) => return Err(invalid("the part that embeds has no token rows")),
             _ => None,
         };
-        let mut sent = ib.record_cap;
+        let mut sent = ib.record..ib.record + ib.record_cap;
         if let Some(step_plan) = &plan {
-            let plan_bytes = step_plan.plan.bytes();
-            if plan_bytes > ib.plan_cap {
-                return Err(invalid(format!("an attention plan of {plan_bytes} bytes")));
-            }
-            // SAFETY: the plan section holds `plan_cap` bytes, the hands a
-            // record per row.
-            let bytes = unsafe {
-                std::slice::from_raw_parts_mut(host.add(ib.plan as usize), plan_bytes as usize)
-            };
-            step_plan.plan.write(bytes);
-            sent = ib.plan + plan_bytes;
-            if let Some(hands) = &step_plan.hands {
-                let bytes = ListHandOver::to_bytes(hands);
-                // SAFETY: as above.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        host.add(ib.hands as usize),
-                        bytes.len(),
-                    );
-                }
-                sent = ib.hands + bytes.len() as u64;
-            }
+            // SAFETY: the pinned buffer has the sections of `Inbox`, and no copy reads it now.
+            sent = unsafe { step_plan.stage(&ib, host) }?;
         }
         self.plan = plan;
         self.pending = None;
@@ -2388,7 +2397,8 @@ impl<B: MixtureGpu> Part<B> {
         // SAFETY: the inbox and the scratch are this part's, sized for the
         // most rows; the inbound residual is the caller's guarantee.
         unsafe {
-            stream.copy_from_host(self.inbox.ptr(), host.cast_const(), sent as usize)?;
+            let (to, bytes) = (self.inbox_at(sent.start), (sent.end - sent.start) as usize);
+            stream.copy_from_host(to, host.add(sent.start as usize).cast_const(), bytes)?;
             if let Some(k) = ring {
                 self.inbox_ring[k].1.record(stream)?;
             }

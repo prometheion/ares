@@ -299,7 +299,8 @@ impl PlanBuffers {
 }
 
 /// Where the four arrays of a plan lie in one block of bytes: offsets from its start,
-/// each a multiple of 16, and the length of the block.
+/// each a multiple of 16, and the length of the block. Ranges that a kernel writes come last,
+/// behind everything the host writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlanLayout {
     /// Offset of the items (48 bytes each).
@@ -310,6 +311,9 @@ pub struct PlanLayout {
     pub rows: u64,
     /// Offset of the row lists of the items (`u32` each).
     pub row_ids: u64,
+    /// Length of the part the host writes, from the start of the block: all of it, or what lies
+    /// in front of the ranges a kernel writes. A step sends no more than this.
+    pub written: u64,
     /// Length of the block.
     pub bytes: u64,
 }
@@ -322,8 +326,10 @@ impl Plan {
         let ranges = items + pad(self.items.len() * 48);
         let rows = ranges + pad(self.ranges.len() * 4);
         let row_ids = rows + pad(self.rows.len() * 16);
-        let bytes = (row_ids + pad(self.row_ids.len() * 4)).max(16);
-        PlanLayout { items, ranges, rows, row_ids, bytes }
+        let written = (row_ids + pad(self.row_ids.len() * 4)).max(16);
+        let ranges = if self.device_ranges > 0 { written } else { ranges };
+        let bytes = written + pad(self.device_ranges * 4);
+        PlanLayout { items, ranges, rows, row_ids, written, bytes }
     }
 
     /// Writes the plan's arrays into `dst` as the kernels read them, at the offsets of
@@ -332,10 +338,10 @@ impl Plan {
     ///
     /// # Panics
     ///
-    /// If `dst` is shorter than `layout().bytes`.
+    /// If `dst` is shorter than `layout().written`.
     pub fn write(&self, dst: &mut [u8]) {
         let layout = self.layout();
-        assert!(dst.len() as u64 >= layout.bytes, "the plan needs {} bytes", layout.bytes);
+        assert!(dst.len() as u64 >= layout.written, "the plan needs {} bytes", layout.written);
         let mut at = layout.items as usize;
         for item in &self.items {
             let words = [
@@ -379,8 +385,8 @@ impl Plan {
     /// # Safety
     ///
     /// When a launch that was given the returned buffers runs, `base` must address
-    /// `layout().bytes` bytes of live memory on the launch's device that hold the bytes
-    /// [`Plan::write`] produced for this plan.
+    /// `layout().bytes` bytes of live memory on the launch's device, of which the first
+    /// `layout().written` hold the bytes [`Plan::write`] produced for this plan.
     pub unsafe fn on_device(&self, base: DevicePtr) -> PlanBuffers {
         let layout = self.layout();
         PlanBuffers {

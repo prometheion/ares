@@ -1889,6 +1889,10 @@ impl crate::Plan<Vulkan> for ares_vulkan::Plan {
         self.layout().bytes
     }
 
+    fn written(&self) -> u64 {
+        self.layout().written
+    }
+
     fn write(&self, dst: &mut [u8]) {
         ares_vulkan::Plan::write(self, dst)
     }

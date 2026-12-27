@@ -52,7 +52,7 @@ mod tensor;
 use products::{Normed, Prepared};
 use profile::{BETWEEN, Marks};
 pub use profile::{PHASES, Phase, Profile};
-use scratch::{PLAN_LINE, Scratch, Survey, group_bytes, plan_bytes, stage_plan};
+use scratch::{Planned, Scratch, Survey, group_bytes, plan_bytes, stage_plan};
 
 use crate::blocks::far::FarPool;
 use crate::blocks::forms::Reach;
@@ -1457,7 +1457,7 @@ impl<B: Gpu> Part<B> {
             index.put_keys(env.stream, env.segments, &self.page_tab)?;
         }
         let first = self.ring_start(env.stream)?;
-        let mut planned = first;
+        let mut planned = Planned { used: first, written: first };
         let whole =
             [Group { first_row: 0, dims: env.dims, segments: env.segments.to_vec(), record: 0 }];
         // (A copy: a group past the dense limit is planned by a method of the part.)
@@ -1509,11 +1509,12 @@ impl<B: Gpu> Part<B> {
                     stage_plan::<B>(&mut self.plan_host, &mut planned, &plan).ok_or_else(|| {
                         invalid(format!(
                             "an attention plan of {} bytes ({heads} KV heads, a step of {} rows) \
-                         does not fit the {} bytes kept for the plans of a step, {planned} of \
+                         does not fit the {} bytes kept for the plans of a step, {} of \
                          them taken",
                             plan.bytes(),
                             env.dims.n_rows,
-                            self.plan_host.len()
+                            self.plan_host.len(),
+                            planned.used
                         ))
                     })?;
                 // SAFETY: the copy below puts the plan's bytes at `at` of the
@@ -1523,8 +1524,8 @@ impl<B: Gpu> Part<B> {
                 self.plans.push((g, ring, heads, window, buffers));
             }
         }
-        if planned > first {
-            // SAFETY: both buffers hold `planned` bytes (the plans were
+        if planned.written > first {
+            // SAFETY: both buffers hold the `planned` bytes (the plans were
             // written inside the pinned one), and the pinned one is not
             // written again before the next step, when this step has run (a ring's
             // bytes not before the device has passed them, `ring_start`).
@@ -1532,11 +1533,11 @@ impl<B: Gpu> Part<B> {
                 env.stream.copy_from_host(
                     self.plan_device.ptr().offset(first as u64),
                     self.plan_host.as_ptr().add(first),
-                    planned - first,
+                    planned.written - first,
                 )?;
             }
         }
-        self.ring_end(planned);
+        self.ring_end(planned.used);
         Ok(())
     }
 
@@ -1551,7 +1552,7 @@ impl<B: Gpu> Part<B> {
         g: usize,
         group: &Group,
         last: u32,
-        planned: &mut usize,
+        planned: &mut Planned,
     ) -> Result<(), ModelError> {
         let index = self.indexer.as_ref().ok_or_else(|| invalid("no indexer"))?;
         let geo = self.attention_at.iter().flatten().map(|at| at.geo).next();
@@ -1591,15 +1592,15 @@ impl<B: Gpu> Part<B> {
                  the plans of a step"
             ))
         };
-        let at = stage_plan::<B>(&mut self.plan_host, planned, &plan)
-            .ok_or_else(|| room("a plan of device-made lists"))?;
+        // The hand-overs in front of the plan, which ends with the ranges the device writes.
         let hands = ListHandOver::to_bytes(&hands);
-        let hands_at = planned.next_multiple_of(PLAN_LINE as usize);
-        self.plan_host
-            .get_mut(hands_at..hands_at + hands.len())
+        planned
+            .take(&mut self.plan_host, hands.len())
             .ok_or_else(|| room("the hand-overs of a plan"))?
             .copy_from_slice(&hands);
-        *planned = hands_at + hands.len();
+        let hands_at = planned.used - hands.len();
+        let at = stage_plan::<B>(&mut self.plan_host, planned, &plan)
+            .ok_or_else(|| room("a plan of device-made lists"))?;
         let base = self.plan_device.ptr().offset(at);
         let (items, ranges) = plan.list_arrays();
         // SAFETY: the copy at the end of `begin` puts the plan's bytes at `at` of the device's
