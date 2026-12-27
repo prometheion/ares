@@ -102,6 +102,10 @@ pub(super) struct Scratch {
     pub(super) hidden: u64,
     pub(super) sg: u64,
     pub(super) su: u64,
+    /// Of experts narrower than the model: their rows in f32, then the sum of their outputs, and
+    /// in a wide step the rows as the CPU reads them.
+    pub(super) z: u64,
+    pub(super) z_act: u64,
     pub(super) ysh: u64,
     pub(super) s: u64,
     // n-gram block.
@@ -425,11 +429,15 @@ pub(crate) struct Frame {
     /// scratch does not fit in them.
     pub(super) lent_pieces: Option<Vec<u64>>,
     pub(super) inbox: Inbox,
+    /// The layers of the part that have experts.
+    pub(crate) moe_layers: u64,
     pub(super) record_stride: u64,
     /// Bytes from one layer's input of the mixture of experts to the next,
     /// on the device (the whole activations) and on the host (what the CPU
     /// reads of them).
     pub(super) act_stride: u64,
+    /// The same of what experts narrower than the model read; 0 where they read those rows.
+    pub(super) latent_stride: u64,
     pub(super) act_host_stride: u64,
     pub(super) geo: CacheGeometry,
     pub(super) ix: IndexerShape,
@@ -648,6 +656,9 @@ impl Frame {
             any_ngram,
         } = Layers::of(c, opts, shape, streams, exact_slots);
 
+        // The layers the part has route records and inputs of experts for.
+        let moe_layers = c.moe_range(shape.first..shape.first + shape.shares.len()).len() as u64;
+
         // The scratch of a step.
         let mut s = Scratch::default();
         let mut carve = PieceCarve::new(pieces);
@@ -670,8 +681,14 @@ impl Frame {
         s.out = take!(whole * n * 4);
         let (rec, att) = (u64::from(any_recurrent), u64::from(any_attention));
         s.rope = take!(rows * att * (c.attention.rope.dim as u64 / 2) * 8);
-        let shared_ff = c.experts().shared_ff as u64;
-        s.act = take!(act_bytes((rec * vd).max(att * hq).max(shared_ff), whole));
+        // The shared expert's, or a dense part's of another layer.
+        let shared_ff = c.experts().shared_ff.max(c.widest_ff()) as u64;
+        // Experts narrower than the model: their input, then their sum (`part/latent.rs`).
+        let width = c.experts().width as u64;
+        let latent = u64::from(width != n);
+        // The widest output that a product reads next, which stands in `act` and `out_f16`.
+        let output = (rec * vd).max(att * hq).max(shared_ff).max(latent * width);
+        s.act = take!(act_bytes(output, whole));
         // Three groups of buffers that a layer uses one after the other: the read of a
         // stream mixer's, the recurrent or attention half's, and the n-gram block's (which
         // runs before the read of its layer). On lent VRAM (`overlay`) they lie in
@@ -757,7 +774,7 @@ impl Frame {
         let ahead_layers = if shape.role == Role::Worker {
             0
         } else {
-            opts.predict.min(2).min(shape.shares.len().saturating_sub(1) as u32)
+            opts.predict.min(2).min(moe_layers.saturating_sub(1) as u32)
         };
         // Wide steps predict the next layer's picks as well. A prompt read layer by layer
         // does not run the wide step's next-layer router (`part/wide.rs`), so where the
@@ -777,6 +794,7 @@ impl Frame {
         s.su = take!(whole * shared_ff * 4);
         s.ysh = take!(whole * n * 4);
         s.s = take!(whole * 4);
+        s.z = if latent > 0 { take!(whole * width * 4) } else { 0 };
         let logit_rows = u64::from(opts.logit_rows);
         let heads = u64::from(head);
         s.picked = take!(heads * logit_rows * n * 4);
@@ -801,13 +819,14 @@ impl Frame {
             let f16 = |width: u64| {
                 Kernels::prefill_activation_bytes(ares_gpu::PrefillPath::F16, width as u32, whole)
             };
-            s.out_f16 = take!(f16((rec * vd).max(att * hq).max(shared_ff)));
+            s.out_f16 = take!(f16(output));
+            s.z_act = if latent > 0 { take!(act_bytes(width, u64::from(whole))) } else { 0 };
             s.addresses = take!(wide::ROUNDS * 8 * c.experts().count as u64);
             s.plan_rows = take!(wide::plan_bytes(&expert_shape, whole));
             s.hidden_rows = take!(expert_shape.rows_hidden_bytes(whole));
             s.experts_f16 = take!(expert_shape.rows_activation_bytes(whole));
             s.experts_sum = take!(expert_shape.rows_sum_bytes(whole));
-            s.cpu_sums = take!(u64::from(opts.wide_cpu_rows()) * n * 4);
+            s.cpu_sums = take!(u64::from(opts.wide_cpu_rows()) * width * 4);
         }
         // A wide step on lent VRAM: every row of a prompt reads the cells of its
         // own pick, so a layer's K and V beyond VRAM are copied to VRAM once for
@@ -854,9 +873,11 @@ impl Frame {
             lends: false,
             lent_pieces,
             inbox,
+            moe_layers,
             record_stride: record_bytes.next_multiple_of(64),
             act_stride: act_bytes(n, u64::from(decode_rows)).next_multiple_of(64),
-            act_host_stride: (cpu_act_bytes(n as usize, decode_rows as usize) as u64)
+            latent_stride: latent * act_bytes(width, u64::from(decode_rows)).next_multiple_of(64),
+            act_host_stride: (cpu_act_bytes(width as usize, decode_rows as usize) as u64)
                 .next_multiple_of(64),
             geo,
             ix,
@@ -897,7 +918,7 @@ impl Frame {
             wide_ids_bytes: wide_ahead
                 * (4 * u64::from(expert_shape.top_k) * u64::from(wide_rows)).next_multiple_of(64),
             wide_cpu_host: if opts.max_rows > MAX_BATCH {
-                wide::cpu_host_bytes(n, opts.wide_cpu_rows())
+                wide::cpu_host_bytes(width, opts.wide_cpu_rows())
             } else {
                 0
             },
@@ -923,7 +944,7 @@ impl Frame {
     /// Bytes of the lists of predicted picks of every layer of the part, on the device and
     /// in page-locked memory.
     pub(super) fn predict_lists_bytes(&self) -> u64 {
-        u64::from(self.ahead_layers) * self.ahead_list_bytes * self.recurrent.len() as u64
+        u64::from(self.ahead_layers) * self.ahead_list_bytes * self.moe_layers
     }
 
     /// Bytes of recurrent state per sequence slot.
@@ -963,7 +984,7 @@ impl Frame {
             + tree_state
             + tree_kv
             + self.raw_bytes
-            + (self.record_stride + self.act_stride) * self.recurrent.len() as u64
+            + (self.record_stride + self.act_stride + self.latent_stride) * self.moe_layers
             + self.inbox.len
             + self.tables_bytes(opts)
             + self.x_bytes
@@ -1005,12 +1026,12 @@ impl Frame {
     }
 
     /// Bytes of page-locked host memory the part holds: the route records
-    /// and rows of `layers` layers, the step's inputs, the mirror of the
+    /// and rows of its layers with experts, the step's inputs, the mirror of the
     /// tables and the status word.
-    pub(crate) fn pinned_bytes(&self, opts: &Options, layers: usize) -> u64 {
-        (self.record_stride + self.act_host_stride + self.addr_stage) * layers as u64
+    pub(crate) fn pinned_bytes(&self, opts: &Options) -> u64 {
+        (self.record_stride + self.act_host_stride + self.addr_stage) * self.moe_layers
             + (u64::from(self.ahead_layers) * self.ahead_list_bytes + self.wide_ids_bytes)
-                * layers as u64
+                * self.moe_layers
             + self.inbox.host_len
             + self.tables_bytes(opts)
             + self.exact_host

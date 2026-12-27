@@ -35,8 +35,7 @@ use super::super::invalid;
 use super::super::misses::{Misses, SpanPicks, WideStats};
 use super::super::options::WorkerLag;
 use super::super::part::{
-    MicroPlan, PASS_RING, Part, PassAt, PassLayout, PassSizes, StepEnv, chunk_rows, chunks_of,
-    micro_batches_at,
+    MicroPlan, PASS_RING, Part, PassAt, PassLayout, PassSizes, StepEnv, chunks_of, micro_batches_at,
 };
 use super::device::MixtureDevice;
 use super::hand_over::{Choice, PartLoad, choose, counts_for};
@@ -245,10 +244,18 @@ fn pass_share(
 }
 
 /// The rows of a pass of `rows` rows in micro-batches of up to `width` rows (the last of at
-/// most `keep` rows): its micro-batches and the rows of each of its chunks.
-fn shape_of(rows: u32, width: u32, keep: u32, cuts: &[u32]) -> (Vec<(u32, u32)>, Vec<u32>) {
+/// most `keep` rows): its micro-batches and the rows of each of its chunks, on parts that keep
+/// `sizes`. The chunks are one device's as the other's: every device's experts have the same
+/// hidden values.
+fn shape_of(
+    sizes: &PassSizes,
+    rows: u32,
+    width: u32,
+    keep: u32,
+    cuts: &[u32],
+) -> (Vec<(u32, u32)>, Vec<u32>) {
     let micro_batches = micro_batches_at(rows, width, keep, cuts);
-    let chunks = chunks_of(&micro_batches, chunk_rows(width))
+    let chunks = chunks_of(&micro_batches, sizes.chunk_rows(width))
         .into_iter()
         .map(|range| micro_batches[range].iter().map(|(_, n)| n).sum())
         .collect();
@@ -267,7 +274,8 @@ pub(super) fn pass_fits(
     rows: u32,
     far_slots: u32,
 ) -> bool {
-    let (_, chunks) = shape_of(rows, width, keep, &[]);
+    let Some(first) = sizes.first() else { return true };
+    let (_, chunks) = shape_of(first, rows, width, keep, &[]);
     sizes.iter().zip(lendable).all(|(s, l)| PassLayout::new(s, &chunks, l, far_slots).is_some())
 }
 
@@ -282,7 +290,7 @@ pub(super) fn pass_held(
     rows: u32,
     far_slots: u32,
 ) -> Option<Vec<u64>> {
-    let (_, chunks) = shape_of(rows, width, keep, &[]);
+    let (_, chunks) = shape_of(sizes, rows, width, keep, &[]);
     PassLayout::new(sizes, &chunks, lendable, far_slots).map(|layout| layout.held)
 }
 
@@ -453,7 +461,8 @@ impl<B: MixtureGpu> Flow<B> {
     /// tiers measured (`hand_over.rs`), and logged where it is a choice. A pass that is no
     /// split by layers, or has no second group, is not handed over at all.
     fn choose_hand_over(&self, feed: &Feed<B>, key: &PassKey, width: u32) -> bool {
-        let (_, chunks) = shape_of(key.rows, width, self.own_rows, &key.cuts);
+        let Some(sizes) = self.pass_sizes.first() else { return true };
+        let (_, chunks) = shape_of(sizes, key.rows, width, self.own_rows, &key.cuts);
         let groups = chunk_groups(&chunks, true);
         if !self.by_layers || self.pass_sizes.len() < 2 || groups.len() < 2 {
             return true;
@@ -531,7 +540,8 @@ impl<B: MixtureGpu> Flow<B> {
         before: Option<&[Vec<u64>]>,
         far_slots: u32,
     ) -> Result<Option<PassPlaced>, ModelError> {
-        let (_, chunks) = shape_of(key.rows, width, self.own_rows, &key.cuts);
+        let sizes = self.pass_sizes.first().ok_or_else(|| invalid("no part reads passes"))?;
+        let (_, chunks) = shape_of(sizes, key.rows, width, self.own_rows, &key.cuts);
         let lend = before.is_none();
         let mut layouts = Vec::with_capacity(self.pass_sizes.len());
         let mut free: Vec<Vec<u64>> = Vec::with_capacity(self.pass_sizes.len());
@@ -657,7 +667,7 @@ impl<B: MixtureGpu> Flow<B> {
         routing: &Routing,
     ) -> Result<(), ModelError> {
         let mut feed = self.lock_feed();
-        let at = feed.layout().store_layer(index, layer);
+        let at = feed.store_layer(index, layer);
         if !feed.has_transit(at) {
             return Ok(());
         }
@@ -1327,10 +1337,13 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                     // first inbox back, and no kernel ran until they had all arrived (3.4 to 4.1 ms
                     // a layer of a 4K prompt on an RTX 4070; `docs/dev/experiments/qwen4-35b.md`,
                     // "The inbox by the cores").
-                    if run.next == group.micro.start + ahead && run.guessed != Some(i) {
-                        run.guessed = Some(i);
-                        let layer = self.part.layer_range().start + i;
-                        self.flow.guess_layer(self.index, layer, group.rows, &self.routing)?;
+                    // A layer without experts guesses those of the next that has some, so that
+                    // the drive goes on.
+                    let guess =
+                        self.part.next_moe(i).filter(|k| run.guessed.is_none_or(|g| g < *k));
+                    if let Some(k) = guess.filter(|_| run.next == group.micro.start + ahead) {
+                        run.guessed = Some(k);
+                        self.flow.guess_layer(self.index, k, group.rows, &self.routing)?;
                     }
                     // How far the pass has got, for the progress of its prompt: what this part
                     // has seen done, the layers of the parts before for the micro-batches it
@@ -1347,19 +1360,24 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                     );
                     step.share.fetch_max(done, Ordering::Relaxed);
                 }
+                let Some(moe) = self.part.moe_of(i) else {
+                    run.layer += 1;
+                    run.next = group.micro.start;
+                    continue;
+                };
                 // Every micro-batch of the group has routed: the picks of its rows go to the
                 // host, and the layer's experts run for all of them.
-                self.part.pass_routed(stream, i)?;
+                self.part.pass_routed(stream, moe)?;
                 if !follows {
                     let (host, copied) = run.picks.target();
                     // SAFETY: the buffer holds the picks of the group's rows. The copies run
                     // behind this layer's routers, which the device runs once the worker has
                     // sent its output of the layer before: until then the buffer holds that
                     // layer's picks, and no thread reads them any more (`SpanPicks`).
-                    unsafe { self.part.pass_record_to_host(i, host, copied)? };
-                    run.picks.mark(i);
+                    unsafe { self.part.pass_record_to_host(moe, host, copied)? };
+                    run.picks.mark(moe);
                 }
-                self.flow.mark_enqueued(self.index, i + 1);
+                self.flow.mark_enqueued(self.index, moe + 1);
                 let env = StepEnv {
                     trees: &[],
                     tree_parents: &[],
@@ -1379,7 +1397,7 @@ impl<B: MixtureGpu> MixtureDevice<B> {
                     &self.flow,
                     self.index,
                     &env,
-                    i,
+                    moe,
                     group.first,
                     group.rows,
                     &self.routing,
@@ -1653,7 +1671,7 @@ impl<B: MixtureGpu> MixtureDevice<B> {
             tokens: self.inputs.tokens.clone(),
             picks,
             fetched: None,
-            chunk: chunk_rows(width),
+            chunk: self.flow.pass_sizes.first().map_or(0, |sizes| sizes.chunk_rows(width)),
             groups,
             group: 0,
             layer: 0,
@@ -1667,9 +1685,9 @@ impl<B: MixtureGpu> MixtureDevice<B> {
     }
 }
 
-/// The routed experts of layer `layer` of `part` (the `index`-th) for all rows of a pass,
-/// whose picks reach the host in `picks`: [`Misses`] over the rows, serving the store until
-/// they are computed. Returns what the layer found and waited for.
+/// The routed experts of the `layer`-th layer with experts of `part` (the `index`-th) for all rows
+/// of a pass, whose picks reach the host in `picks`: [`Misses`] over the rows, serving the store
+/// until they are computed. Returns what the layer found and waited for.
 #[allow(clippy::too_many_arguments)]
 fn pass_experts<B: MixtureGpu>(
     part: &mut Part<B>,
@@ -1685,7 +1703,7 @@ fn pass_experts<B: MixtureGpu>(
     // A worker computes its experts of the picks the mixer's router made.
     let relay = routing.mixer.is_some();
     if let Some(lag) = flow.worker_lag.filter(|_| relay) {
-        flow.hold_worker(lag, layer, part.n_layers(), picks)?;
+        flow.hold_worker(lag, layer, part.n_moes(), picks)?;
     }
     let misses = {
         let feed = flow.lock_feed();

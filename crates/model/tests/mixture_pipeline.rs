@@ -22,8 +22,10 @@ use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::Gpu;
 use ares_model::architectures::ARCHITECTURES;
+use ares_model::dense::reference::Trace;
 use ares_model::mixture::{
-    InRam, MixtureGpu, ModelOptions, Options, Rows, Session, SessionOptions, Spread, Wanted,
+    InRam, LayerOut, MixtureGpu, ModelOptions, Options, Probe, Rows, Session, SessionOptions,
+    Spread, Wanted,
 };
 use ares_model::pipeline::Shape;
 use ares_model::synthetic::{Case, made_up};
@@ -63,6 +65,13 @@ fn models() -> Vec<Model> {
 }
 
 impl Model {
+    /// Whether devices can share every layer: each has experts, and none of them waits with a norm
+    /// for the sum of all.
+    fn shares_layers(&self) -> bool {
+        let c = &self.shape;
+        c.experts().width == c.n_embd && c.n_moe() == c.n_layer()
+    }
+
     fn tokens(&self, n: usize, seed: u64) -> Vec<u32> {
         let mut rng = Rng(seed);
         (0..n).map(|_| rng.below(self.shape.n_vocab as u64) as u32).collect()
@@ -86,7 +95,7 @@ enum Placement {
     Shared,
 }
 
-fn placements<D: TestDevice>() -> Vec<Placement> {
+fn placements<D: TestDevice>(model: &Model) -> Vec<Placement> {
     if D::count() < 2 {
         eprintln!("one device: the splits are not tested on {}", D::Gpu::NAME);
         return vec![Placement::One];
@@ -94,7 +103,8 @@ fn placements<D: TestDevice>() -> Vec<Placement> {
     let mut all = vec![Placement::One, Placement::Layers];
     // What two devices share a layer by is built on CUDA, as the tensor split of a dense model. Its
     // kernels wait in a step for the host, which a step split at the experts must not.
-    all.extend((D::TENSOR_SPLIT && !split_at_experts()).then_some(Placement::Shared));
+    let shares = D::TENSOR_SPLIT && !split_at_experts() && model.shares_layers();
+    all.extend(shares.then_some(Placement::Shared));
     all
 }
 
@@ -128,6 +138,17 @@ fn with_session<D: TestDevice<Gpu: MixtureGpu>, R>(
     experts: Experts,
     run: impl FnOnce(&mut Session<'_, D::Gpu>) -> R,
 ) -> (R, StoreStats) {
+    with_session_of::<D, R>(model, placement, experts, (8, Serve::Stream), run)
+}
+
+/// [`with_session`] with steps of up to `rows` rows, whose misses are served as `serve` says.
+fn with_session_of<D: TestDevice<Gpu: MixtureGpu>, R>(
+    model: &Model,
+    placement: Placement,
+    experts: Experts,
+    (rows, serve): (u32, Serve),
+    run: impl FnOnce(&mut Session<'_, D::Gpu>) -> R,
+) -> (R, StoreStats) {
     let gguf = Gguf::open(&model.path).unwrap();
     let (shape, tensors) = model.case.describe(&gguf);
     let c = &shape;
@@ -137,9 +158,9 @@ fn with_session<D: TestDevice<Gpu: MixtureGpu>, R>(
     };
     // The layers a device has experts of, and the devices a layer's experts lie on.
     let (layers, owners) = match placement {
-        Placement::Layers => (c.n_layer() / 2, 1),
-        Placement::One => (c.n_layer(), 1),
-        Placement::Shared => (c.n_layer(), 2),
+        Placement::Layers => (c.moe_range(0..c.n_layer() / 2).len(), 1),
+        Placement::One => (c.n_moe(), 1),
+        Placement::Shared => (c.n_moe(), 2),
     };
     // Every row of a step of eight may pick others.
     let few = c.experts().used * 8;
@@ -147,6 +168,7 @@ fn with_session<D: TestDevice<Gpu: MixtureGpu>, R>(
         model: ModelOptions {
             part: Options {
                 kv: (CacheFormat::Q8, CacheFormat::Q8),
+                max_rows: rows,
                 logit_rows: 8,
                 window_rows: 8,
                 cells: 512,
@@ -168,7 +190,7 @@ fn with_session<D: TestDevice<Gpu: MixtureGpu>, R>(
             reserve: Some(0),
             cpu_workers: Some(2),
             slot_bytes: (experts != Experts::Vram).then(|| model.slot_bytes(&gguf, few, layers)),
-            serve: Serve::Stream,
+            serve,
             in_ram: match experts {
                 Experts::InRam | Experts::InSmallRam => InRam::Always,
                 _ => InRam::Never,
@@ -176,7 +198,7 @@ fn with_session<D: TestDevice<Gpu: MixtureGpu>, R>(
             ..ModelOptions::default()
         },
         ram_tier: Some(match experts {
-            Experts::Drive | Experts::InSmallRam => (4 * c.n_layer() * owners) as u64 * (64 << 10),
+            Experts::Drive | Experts::InSmallRam => (4 * c.n_moe() * owners) as u64 * (64 << 10),
             _ => 64 << 20,
         }),
         ..SessionOptions::default()
@@ -212,17 +234,47 @@ macro_rules! everywhere {
     ($check:ident) => {
         for model in &models() {
             if enabled() {
-                for placement in placements::<ares_cuda::Device>() {
+                for placement in placements::<ares_cuda::Device>(model) {
                     $check::<ares_cuda::Device>(model, placement);
                 }
             }
             if vulkan_enabled() {
-                for placement in placements::<ares_vulkan::Device>() {
+                for placement in placements::<ares_vulkan::Device>(model) {
                     $check::<ares_vulkan::Device>(model, placement);
                 }
             }
         }
     };
+}
+
+/// Both devices on every layer are refused by name where the model's experts do not allow it, and
+/// left to itself such a model is split by layers.
+#[test]
+fn a_model_whose_layers_no_devices_share_says_why() {
+    use ares_model::mixture::{DeviceMemory, Placement as Placed, TensorChoice};
+    let choice = TensorChoice {
+        mixer: 0,
+        core_share: 0.5,
+        shared_on_mixer: false,
+        worker_shares: Vec::new(),
+    };
+    let memory = [1 << 30; 2].map(|budget| DeviceMemory::cuda(budget, 46));
+    let mut refused = 0;
+    for model in &models() {
+        let gguf = Gguf::open(&model.path).unwrap();
+        let (c, w) = model.case.describe(&gguf);
+        let opts = Options { cells: 512, ..Options::default() };
+        let route = ares_gpu::Route::Peer;
+        let placed = Placed::tensor(&c, &w, &opts, &memory, &choice, route, &[]);
+        assert_eq!(placed.is_ok(), model.shares_layers(), "{}", model.label);
+        if let Err(e) = placed {
+            assert!(e.to_string().contains("experts narrower than the model"), "{e}");
+            refused += 1;
+        }
+        let by_layers = Placed::plan(&c, &w, &opts, &memory).unwrap();
+        assert!(by_layers.tensor.is_none() && by_layers.devices.len() == 2);
+    }
+    assert!(refused > 0);
 }
 
 /// The logits of every row of a text are the reference's, and the most likely token its best or
@@ -311,6 +363,138 @@ fn experts_change_nothing<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placeme
     }
 }
 
+/// Runs each layer from the reference's residual in front of it, and keeps how far the residual
+/// behind it is from the reference's, per layer and row.
+struct ByLayer<'a> {
+    trace: &'a Trace,
+    /// The rows of the step among the text's.
+    rows: std::ops::Range<usize>,
+    off: Vec<Vec<f64>>,
+}
+
+impl<'a> ByLayer<'a> {
+    /// The reference's residual behind `layer` of the step's rows, and the values of a row.
+    fn residual(&self, layer: usize) -> (&'a [f32], usize) {
+        let hidden = &self.trace.hidden[layer];
+        let wide = hidden.len() / self.trace.logits.len();
+        (&hidden[self.rows.start * wide..self.rows.end * wide], wide)
+    }
+}
+
+impl Probe for ByLayer<'_> {
+    fn before(&mut self, layer: usize) -> Option<Vec<f32>> {
+        Some(self.residual(layer.checked_sub(1)?).0.to_vec())
+    }
+
+    fn after(&mut self, layer: usize, out: LayerOut<'_>) {
+        let (want, wide) = self.residual(layer);
+        let rows = out.residual.chunks_exact(wide).zip(want.chunks_exact(wide));
+        self.off[layer].extend(rows.map(|(got, want)| rel_l2(got, want)));
+    }
+}
+
+/// Every layer by itself, from the reference's residual in front of it, gives the reference's
+/// behind it: in steps of one to eight rows and of many, with every expert in its slot, with the
+/// misses brought there, and with those the CPU computes. A row whose router picks another expert
+/// at a near tie is further off, and few are; a part that is wrong moves every row of its layers.
+#[test]
+fn every_layer_by_itself_matches_the_reference() {
+    everywhere!(layers_match);
+}
+
+fn layers_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placement) {
+    let tokens = model.tokens(model.case.cells, 53);
+    let trace = model.case.trace(&Gguf::open(&model.path).unwrap(), &tokens);
+    let few = [vec![8; 4], vec![4; 4], vec![1; 16]].concat();
+    let many = [vec![40, 16], vec![1; 8]].concat();
+    for (rows, steps) in [(8, &few), (64, &many)] {
+        for (experts, serve) in [
+            (Experts::Vram, Serve::Stream),
+            (Experts::Uploaded, Serve::Stream),
+            (Experts::Uploaded, Serve::Cpu),
+        ] {
+            let run = |session: &mut Session<'_, D::Gpu>| {
+                let off = vec![Vec::new(); model.shape.n_layer()];
+                let mut probe = ByLayer { trace: &trace, rows: 0..0, off };
+                for rows in steps {
+                    probe.rows = probe.rows.end..probe.rows.end + rows;
+                    let tokens = &tokens[probe.rows.clone()];
+                    let rows = Rows { slot: 0, tokens, direct: true, wanted: Wanted::Last };
+                    session.step_probed(&[rows], &mut probe).unwrap();
+                }
+                probe.off
+            };
+            let (off, _) = with_session_of::<D, _>(model, placement, experts, (rows, serve), run);
+            let name = format!("{}, {} {placement:?}", model.label, D::Gpu::NAME);
+            let what = format!("{name}, steps of {rows} rows, {experts:?}, {serve:?}");
+            let mut near = 0;
+            let mut medians = Vec::new();
+            for (layer, mut off) in off.into_iter().enumerate() {
+                near += off.iter().filter(|off| **off > 2e-2).count();
+                off.sort_by(f64::total_cmp);
+                let median = off[off.len() / 2];
+                medians.push(format!("{median:.1e}"));
+                assert!(median < 1e-2, "{what}: layer {layer} is {median:.1e} off");
+            }
+            let all = tokens.len() * model.shape.n_layer();
+            eprintln!(
+                "RES {what}: the layers by themselves are {} off in the middle, {near} of {all} \
+                 rows by more than 2e-2",
+                medians.join(" ")
+            );
+            assert!(near * 20 <= all, "{what}: {near} of {all} rows are off");
+        }
+    }
+}
+
+/// A text read on the many-row kernels, in steps of 40 and 16 rows, and written on a token at a
+/// time gives the reference's logits: with every expert in its slot, with the misses brought from
+/// RAM and from the file in rounds of a layer, and with those the CPU takes of them.
+#[test]
+fn steps_of_many_rows_match_the_reference() {
+    everywhere!(many_rows_match);
+}
+
+fn many_rows_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Placement) {
+    let tokens = model.tokens(model.case.cells, 41);
+    let trace = model.case.trace(&Gguf::open(&model.path).unwrap(), &tokens);
+    let runs = [
+        (Experts::Vram, Serve::Stream),
+        (Experts::Uploaded, Serve::Stream),
+        (Experts::Drive, Serve::Stream),
+        (Experts::Uploaded, Serve::Cpu),
+    ];
+    for (experts, serve) in runs {
+        let run = |session: &mut Session<'_, D::Gpu>| {
+            let (mut at, mut worst) = (0, 0.0f64);
+            let ones = std::iter::repeat_n(1, tokens.len() - 56);
+            for rows in [40, 16].into_iter().chain(ones) {
+                let tokens = &tokens[at..at + rows];
+                session
+                    .step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::Last }])
+                    .unwrap();
+                at += rows;
+                worst = worst.max(rel_l2(session.logits(0).unwrap(), &trace.logits[at - 1]));
+            }
+            (worst, session.take_wide_stats())
+        };
+        let ((worst, wide), stats) =
+            with_session_of::<D, _>(model, placement, experts, (64, serve), run);
+        let what =
+            format!("{}, {} {placement:?}, {experts:?}, {serve:?}", model.label, D::Gpu::NAME);
+        eprintln!(
+            "RES {what}: many rows within {worst:.2e} of the reference; {} experts missed in {} \
+             layers, {} on the CPU; {} uploads",
+            wide.missing, wide.layers, wide.cpu_experts, stats.uploads
+        );
+        // The CPU rounds an expert's rows to eight bits where the many-row kernels keep f16.
+        let within = model.case.logits_within * if serve == Serve::Cpu { 2.0 } else { 1.0 };
+        assert!(worst < within, "{what}: {worst:.2e}");
+        assert_eq!(wide.missing == 0, experts == Experts::Vram, "{what}: {wide:?}");
+        assert_eq!(wide.cpu_experts > 0, serve == Serve::Cpu, "{what}: {wide:?}");
+    }
+}
+
 /// A draft window leaves the state untouched and its commit advances it by the accepted rows: the
 /// logits of the accepted rows are those of the same tokens run alone, up to the rounding of the
 /// 8-bit activations the rows of a step share.
@@ -380,7 +564,7 @@ fn a_layer_in_a_graph_gives_the_bits_of_its_launches() {
     }
     let experts = if split_at_experts() { Experts::InRam } else { Experts::Uploaded };
     for model in &models() {
-        for placement in placements::<ares_cuda::Device>() {
+        for placement in placements::<ares_cuda::Device>(model) {
             let tokens = model.tokens(64, 37);
             let run = |graphs: bool| {
                 let run = |session: &mut Session<'_, ares_gpu::Cuda>| {

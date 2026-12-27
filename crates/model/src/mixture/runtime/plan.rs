@@ -12,7 +12,7 @@ use super::super::feed::{Layout, read_block};
 use super::super::options::ModelOptions;
 use super::super::part::{Frame, Options, PartShape};
 use super::super::placement::{
-    Chosen, DeviceMemory, PartPlan, Placement, TensorChoice, choose, reads_fused,
+    Chosen, DeviceMemory, PartPlan, Placement, TensorChoice, choose, reads_fused, unshared,
 };
 use super::{OpenError, block_of};
 use crate::architectures;
@@ -414,7 +414,8 @@ pub fn place_for<C: ares_gpu::PlanConfig>(
     }
     Ok(
         if let Some(route) = shared
-            .filter(|_| memory.len() >= 2 && reads_fused(config, &weights, opts.lora.as_ref()))
+            .filter(|_| memory.len() >= 2 && unshared(config).is_none())
+            .filter(|_| reads_fused(config, &weights, opts.lora.as_ref()))
         {
             let choice = TensorChoice {
                 mixer: faster.min(memory.len() - 1),

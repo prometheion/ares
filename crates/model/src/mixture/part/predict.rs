@@ -82,11 +82,11 @@ impl<B: MixtureGpu> State<B> {
 }
 
 impl<B: MixtureGpu> Part<B> {
-    /// Enqueues the prediction of the picks of the layers after layer `i` of the part for the
-    /// `rows` rows of a decode step: `act` holds the rows the router of layer `i` read, and
-    /// the router's event has been recorded on the step's stream. Nothing for a part without
-    /// predictions, a layer without a layer behind it, a step of the many-row kernels, or a
-    /// step the board says to predict nothing in.
+    /// Enqueues the prediction of the picks of the layers with experts after the part's `i`-th for
+    /// the `rows` rows of a decode step: `act` holds the rows the router of layer `i` read, and the
+    /// router's event has been recorded on the step's stream. Nothing for a part without
+    /// predictions, a layer without a layer behind it, a step of the many-row kernels, or a step
+    /// the board says to predict nothing in.
     pub(super) fn enqueue_prediction(
         &mut self,
         i: usize,
@@ -96,11 +96,13 @@ impl<B: MixtureGpu> Part<B> {
     ) -> Result<(), ModelError> {
         let ahead = self.f.ahead_layers as usize;
         let depth = self.board.ahead_depth().min(ahead);
-        let Some(state) = self.predict.as_mut() else { return Ok(()) };
-        let layers = self.w.layers.len();
+        if self.predict.is_none() {
+            return Ok(());
+        }
+        let layers = self.moes.len();
         let routers: Vec<(DevicePtr, Option<DevicePtr>)> = (i + 1..layers.min(i + 1 + depth))
             .map(|at| {
-                let moe = &self.w.layers[at].moe;
+                let moe = self.moe_at(at);
                 let bias = moe.router_bias.map(|bias| self.w.at(bias));
                 moe.router
                     .map(|r| (self.w.at(r), bias))
@@ -110,7 +112,8 @@ impl<B: MixtureGpu> Part<B> {
         if routers.is_empty() || Self::is_wide(rows) {
             return Ok(());
         }
-        let shape = self.w.layers[i].moe.shape;
+        let shape = self.moe_at(i).shape;
+        let Some(state) = self.predict.as_mut() else { return Ok(()) };
         let list_bytes = self.f.ahead_list_bytes;
         let lists = state.buffer.ptr().offset(state.lists + (i * ahead) as u64 * list_bytes);
         state.stream.wait_event(&self.routed[i])?;
@@ -143,10 +146,10 @@ impl<B: MixtureGpu> Part<B> {
         Ok(())
     }
 
-    /// Enqueues the prediction of the next layer's picks at layer `i` of a wide step of `rows`
-    /// rows, on the step's `stream`: `act` holds the rows the router of layer `i` read (in
-    /// the activations' layout) and the router's event has been recorded. Nothing when the
-    /// board does not want it there, at the part's last layer, or for a router whose weights
+    /// Enqueues the prediction of the next layer's picks at the part's `i`-th layer with experts in
+    /// a wide step of `rows` rows, on the step's `stream`: `act` holds the rows the router of layer
+    /// `i` read (in the activations' layout) and the router's event has been recorded. Nothing when
+    /// the board does not want it there, at the part's last layer, or for a router whose weights
     /// the f16 tile kernels do not take.
     pub(super) fn enqueue_wide_prediction(
         &mut self,
@@ -155,17 +158,19 @@ impl<B: MixtureGpu> Part<B> {
         act: DevicePtr,
         rows: u32,
     ) -> Result<(), ModelError> {
-        let Some(state) = self.predict.as_mut() else { return Ok(()) };
         if self.f.wide_input_bytes == 0 || !self.board.wide_wanted(i) {
             return Ok(());
         }
-        let Some(next) = self.w.layers.get(i + 1) else { return Ok(()) };
-        let moe = next.moe;
+        if i + 1 >= self.moes.len() {
+            return Ok(());
+        }
+        let moe = *self.moe_at(i + 1);
         let Some(router) = moe.router else { return Ok(()) };
         let (n_in, n_out) = (moe.shape.router_width(), moe.shape.n_experts);
         let bias = moe.router_bias.map(|bias| self.w.at(bias));
         let tile = n_in.is_multiple_of(32).then_some(PrefillPath::F16);
         let Some(path) = moe.router_range.path(tile) else { return Ok(()) };
+        let Some(state) = self.predict.as_mut() else { return Ok(()) };
         let base = state.buffer.ptr();
         let (input, logits, record) = (
             base.offset(state.wide_input),

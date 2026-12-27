@@ -646,9 +646,9 @@ fn tables<'g, B: Gpu>(
                     "layer {layer} of several streams has no stream mixers"
                 ))
             })?;
-            streams
-                .blocks
-                .push([stream_mixer(layout, &mixers.mixer), stream_mixer(layout, &mixers.ffn)]);
+            // The dense pipeline opens no model with a layer that lacks its feed-forward part.
+            let ffn = mixers.ffn.as_ref().unwrap_or(&mixers.mixer);
+            streams.blocks.push([&mixers.mixer, ffn].map(|mixer| stream_mixer(layout, mixer)));
         }
     }
     // A draft block of the model's kind reads its final mix for the model's head, which it holds

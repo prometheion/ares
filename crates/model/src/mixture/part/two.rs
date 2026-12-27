@@ -123,8 +123,8 @@ impl<B: MixtureGpu> Part<B> {
     }
 
     /// The shared expert of a layer for the rows at `m`, scaled by its scalar gate where it has
-    /// one, into the layer's output `out`: what the routed experts add their weighted outputs to. In a
-    /// decode step on a backend with [`Kernels::matvec_two`] the scalar gate is computed
+    /// one, into the layer's output `out`: what the routed experts add their weighted outputs to.
+    /// In a decode step on a backend with [`Kernels::matvec_two`] the scalar gate is computed
     /// beside the gate and up, and the down product writes its outputs scaled.
     ///
     /// # Safety

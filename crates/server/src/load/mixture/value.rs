@@ -24,12 +24,17 @@ pub(super) fn usage_heat(
     ExpertProfile::read(&dir, &profile_key(gguf, config)).ok().flatten()
 }
 
-/// The bytes of one routed expert of each layer in the mixture of `gguf`. The slots of a layer
+/// The bytes of one routed expert of each layer with experts in the mixture of `gguf`. The slots of a layer
 /// take its experts' size: the 35B's are of three sizes.
 pub(super) fn layer_experts(gguf: &ares_gguf::Gguf) -> Result<Vec<u64>, LoadError> {
     let architecture = ares_model::architectures::of(gguf).ok_or(LoadError::NoArchitecture)?;
     let weights = (architecture.tensors)(gguf).map_err(model_error)?;
-    Ok(weights.layers.iter().map(|layer| layer.ffn.experts().expert_bytes()).collect())
+    Ok(weights
+        .layers
+        .iter()
+        .filter_map(|layer| layer.ffn.routed())
+        .map(|moe| moe.expert_bytes())
+        .collect())
 }
 
 /// What the expert slots of device `device` spare a step, layer by layer, as one [`Ask`] per
@@ -37,7 +42,7 @@ pub(super) fn layer_experts(gguf: &ares_gguf::Gguf) -> Result<Vec<u64>, LoadErro
 /// hottest expert it owns by `heat` (evenly where none is known), whose pick costs `prices`
 /// from the tier below for an expert of `expert` bytes, in proportion for the layer's own
 /// ([`worth::vram_gains`], `held` the share of what the tier in RAM wants that it holds). A
-/// slot of layer `l` takes `units[l]` bytes, and a layer keeps a row's picks (the store's
+/// slot of the `l`th layer with experts takes `units[l]` bytes, and a layer keeps a row's picks (the store's
 /// floor where the CPU serves what VRAM cannot take, `StoreConfig::vram_floor`).
 pub(super) fn slot_asks(
     config: &Shape,
@@ -49,9 +54,10 @@ pub(super) fn slot_asks(
 ) -> Vec<(usize, Ask)> {
     let experts = config.experts();
     let flat = vec![0.0f32; experts.count];
-    (0..config.n_layer())
-        .filter_map(|layer| {
-            let heat = heat.map_or(flat.as_slice(), |p| p.layer(layer));
+    // The profile and the experts' sizes are by the layers' numbers among those with experts.
+    (config.moe_layers(0..config.n_layer()).enumerate())
+        .filter_map(|(at, layer)| {
+            let heat = heat.map_or(flat.as_slice(), |p| p.layer(at));
             let all = worth::picks_of(heat, experts.used as u32);
             let mut owned: Vec<f64> = all
                 .iter()
@@ -63,7 +69,7 @@ pub(super) fn slot_asks(
                 return None;
             }
             owned.sort_by(|a, b| b.total_cmp(a));
-            let unit = units.get(layer).copied().unwrap_or(expert);
+            let unit = units.get(at).copied().unwrap_or(expert);
             let scale = unit as f64 / expert.max(1) as f64;
             let prices = ExpertPrices {
                 ram: prices.ram * scale,

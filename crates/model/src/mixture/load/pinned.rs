@@ -157,20 +157,27 @@ fn describe_arena(arena: &Arena<'_>, tables: &str, base: usize) -> String {
 fn as_pinned(mut tables: String) -> String {
     let form = format!(", form: {:?}", ares_gpu::ExpertForm::PLAIN);
     let activation = format!(" activation: {:?},", ares_gpu::Activation::PLAIN);
-    for plain in [&form, &activation, ", router_bias: None"] {
+    for plain in [&form, &activation, ", router_bias: None", ", latent: None"] {
         tables = tables.replace(plain, "");
     }
-    // The scalar gate and the gate matrix of a shared expert were no options.
-    for role in ["inp: Some(", ", gate: Some("] {
+    // The scalar gate and the gate matrix of a shared expert, and the mixer in front of the second
+    // half, were no options, and every layer had experts.
+    let options = [
+        ("inp: Some(", "inp: "),
+        (", gate: Some(", ", gate: "),
+        ("}, Some(StreamMixerW", "}, StreamMixerW"),
+        ("ffn: Experts(", "moe: "),
+    ];
+    for (role, before) in options {
         while let Some(at) = tables.find(role) {
-            let open = at + role.len();
+            let open = at + role.find('(').expect("a bracket") + 1;
             let mut depth = 1;
             let end = tables[open..].find(|c| {
                 depth += i32::from(c == '(') - i32::from(c == ')');
                 depth == 0
             });
             tables.remove(open + end.expect("a closing bracket"));
-            tables.replace_range(open - "Some(".len()..open, "");
+            tables.replace_range(at..at + role.len(), before);
         }
     }
     tables

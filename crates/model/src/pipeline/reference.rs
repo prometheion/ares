@@ -30,8 +30,8 @@ pub struct FeedForwardTrace {
 /// # Panics
 ///
 /// Panics for tensors that are not those of `ff`
-/// ([`Tensors::check_feed_forward`](super::Tensors::check_feed_forward)), and for a layer without
-/// a feed-forward part, which has no output.
+/// ([`Tensors::check_feed_forward`](super::Tensors::check_feed_forward)), and for a layer without a
+/// feed-forward part, which has no output.
 pub fn feed_forward(
     ff: &FeedForward,
     w: &FeedForwardTensors<'_>,

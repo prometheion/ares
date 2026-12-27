@@ -203,7 +203,7 @@ fn the_tensors_by_role_are_the_files_tensors() {
     let layer = |a: &LayerTensors<'_>, b: &weights::Layer<'_>, what: &str| {
         let streams = a.streams.as_ref().expect("the stream mixers");
         mixer(&streams.mixer, &b.attn_mixer, what);
-        mixer(&streams.ffn, &b.ffn_mixer, what);
+        mixer(streams.ffn.as_ref().unwrap(), &b.ffn_mixer, what);
         assert!(a.mixer_norm.is_empty() && a.ffn_norm.is_empty() && a.post_ffn_norm.is_none());
         match (&a.mixer, &b.mixer) {
             (MixerTensors::Recurrent(a), weights::Mixer::Recurrent(b)) => {

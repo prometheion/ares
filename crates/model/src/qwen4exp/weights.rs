@@ -921,7 +921,10 @@ impl<'g> From<Layer<'g>> for LayerTensors<'g> {
             post_ffn_norm: None,
             mixer,
             ffn,
-            streams: Some(LayerStreams { mixer: l.attn_mixer.into(), ffn: l.ffn_mixer.into() }),
+            streams: Some(LayerStreams {
+                mixer: l.attn_mixer.into(),
+                ffn: Some(l.ffn_mixer.into()),
+            }),
             lookup,
         }
     }

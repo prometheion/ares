@@ -336,7 +336,7 @@ fn the_dense_tensors_of_a_dense_qwen4_are_the_files_tensors() {
     for (layer, (t, w)) in tensors.layers.iter().zip(&weights.layers).enumerate() {
         let streams = t.streams.as_ref().expect("the stream mixers");
         assert!(same(&streams.mixer.up, &w.attn_mixer.up), "layer {layer}");
-        assert!(same(&streams.ffn.down, &w.ffn_mixer.down), "layer {layer}");
+        assert!(same(&streams.ffn.as_ref().unwrap().down, &w.ffn_mixer.down), "layer {layer}");
         assert_eq!(streams.mixer.norm, w.attn_mixer.norm, "layer {layer}");
         match (&t.mixer, &w.mixer) {
             (MixerTensors::Attention(a), Mixer::Attention(b)) => {

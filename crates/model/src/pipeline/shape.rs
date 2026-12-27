@@ -6,6 +6,8 @@
 //! of it ([`Shape::has_experts`], [`Shape::draft_trees`], [`Shape::splits_by_tensor`]) and not
 //! declared beside it.
 
+use std::ops::Range;
+
 use ares_core::{Activation, GgmlType, RouterForm};
 use ares_gpu::{CacheFormat, ENTRY_CELLS, ExpertForm, ExpertShape, OutputGate};
 
@@ -390,6 +392,23 @@ impl Shape {
         *self.ff.iter().find_map(FeedForward::experts).expect("a dense model has no experts")
     }
 
+    /// The layers with experts among `layers`, in the order of the model. What is kept per layer
+    /// of the expert store (its tiers, route records, usage profiles) is numbered by these.
+    pub fn moe_layers(&self, layers: Range<usize>) -> impl Iterator<Item = usize> + '_ {
+        layers.filter(|layer| self.ff[*layer].experts().is_some())
+    }
+
+    /// The numbers the layers with experts among `layers` have among all of them.
+    pub fn moe_range(&self, layers: Range<usize>) -> Range<usize> {
+        let first = self.moe_layers(0..layers.start).count();
+        first..first + self.moe_layers(layers).count()
+    }
+
+    /// The number of layers with experts.
+    pub fn n_moe(&self) -> usize {
+        self.moe_layers(0..self.n_layer()).count()
+    }
+
     /// Refuses, by its name, what the dense pipeline does not run.
     pub fn check_dense(&self) -> Result<(), NotDense> {
         let swiglu = |ff: &FeedForward| {
@@ -414,10 +433,8 @@ impl Shape {
         let indexer = self.attention_indexer();
         let what = if !self.has_experts() {
             "a model without experts"
-        } else if self.ff.iter().any(|ff| *ff != FeedForward::Experts(self.experts())) {
-            "layers without experts, or with others than the layers before"
-        } else if self.experts().width != self.n_embd {
-            "experts narrower than the model"
+        } else if self.ff.iter().filter_map(FeedForward::experts).any(|e| *e != self.experts()) {
+            "a layer with other experts than the layers before"
         } else if self.n_stream < 2 {
             "a residual of one stream"
         } else if attention().next().is_none() {
@@ -692,6 +709,13 @@ mod tests {
         taken.lookup = Some(lookup());
         assert_eq!(taken.check_mixture(), Ok(()));
         assert_eq!(taken.experts(), EXPERTS);
+        // Layers with a dense part or none are not among those the expert store counts.
+        let mut mixed = taken.clone();
+        (mixed.ff[0], mixed.ff[2]) = (FeedForward::swiglu(64), FeedForward::None);
+        assert_eq!(mixed.check_mixture(), Ok(()));
+        assert_eq!((mixed.moe_layers(0..4).collect::<Vec<_>>(), mixed.n_moe()), (vec![1, 3], 2));
+        assert_eq!((mixed.moe_range(0..1), mixed.moe_range(2..4)), (0..0, 1..2));
+        assert_eq!(taken.moe_range(1..3), 1..3);
         let refused = |change: fn(&mut Shape), named: &str| {
             let mut shape = taken.clone();
             change(&mut shape);
@@ -699,14 +723,9 @@ mod tests {
             assert!(error.contains(named), "{error} does not name {named}");
         };
         refused(|s| s.ff = vec![FeedForward::swiglu(128); 4], "without experts");
-        refused(|s| s.ff[2] = FeedForward::swiglu(128), "layers without experts");
         refused(
             |s| s.ff[2] = FeedForward::Experts(Experts { count: 32, ..EXPERTS }),
-            "others than the layers before",
-        );
-        refused(
-            |s| s.ff = vec![FeedForward::Experts(Experts { width: 64, ..EXPERTS }); 4],
-            "narrower than the model",
+            "other experts than the layers before",
         );
         refused(|s| s.n_stream = 1, "one stream");
         refused(|s| s.layers = vec![LayerKind::Recurrent; 4], "without attention layers");

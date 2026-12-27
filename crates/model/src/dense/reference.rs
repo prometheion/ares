@@ -1,11 +1,11 @@
 //! The CPU reference that reads the description: [`Shape`] and [`Tensors`] alone, whatever
-//! architecture they come from, so that a part of the pipeline can be held to it in a model no
-//! file of an architecture describes. It runs what is written here and refuses the rest by name:
+//! architecture they come from, so that a part of the pipeline can be held to it in a model no file
+//! of an architecture describes. It runs what is written here and refuses the rest by name:
 //! attention layers over every cell or a sliding window, with an output gate in the queries'
 //! matrix, of its own or none, with norms of the query and key heads or without, rotated or not,
 //! post-norms, every feed-forward part of a description (`pipeline/reference.rs`), one residual
-//! stream. New parts of the pipeline are added here; the
-//! references of the architectures stay as they are, held to llama.cpp's captures.
+//! stream. New parts of the pipeline are added here; the references of the architectures stay as
+//! they are, held to llama.cpp's captures.
 //!
 //! It computes a sequence from its first token on, in `f64` between the stored values, for
 //! clarity and not for speed.

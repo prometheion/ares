@@ -623,7 +623,7 @@ impl<B: MixtureGpu> Mixture<B> {
         }
         for d in 0..n {
             let PartPlan { first, shares, .. } = self.placement.part(c, d);
-            let layers = first..first + shares.len();
+            let layers = c.moe_range(first..first + shares.len());
             build.places[d] = places(&store, layers.clone(), layout, d);
             build.layer_slots[d] =
                 layers.map(|l| store.slots(layout.store_layer(d, l)).0).collect();

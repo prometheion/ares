@@ -205,10 +205,9 @@ pub(super) fn block_parts(w: &Tensors<'_>, layer: usize) -> (u64, u64) {
 pub(super) fn layer_parts(l: &crate::pipeline::LayerTensors<'_>) -> (u64, u64) {
     // A residual of several streams reads and writes each half through a stream mixer of its
     // own, which goes with the half.
-    let (mixer_streams, ffn_streams) = l
-        .streams
-        .as_ref()
-        .map_or((0, 0), |s| (stream_mixer_bytes(&s.mixer), stream_mixer_bytes(&s.ffn)));
+    let (mixer_streams, ffn_streams) = l.streams.as_ref().map_or((0, 0), |s| {
+        (stream_mixer_bytes(&s.mixer), s.ffn.as_ref().map_or(0, stream_mixer_bytes))
+    });
     let ffn = l.ffn.dense();
     let ffn = ffn.matrices().map(matrix_bytes).sum::<u64>() + ffn_streams;
     let mixer = mixer_streams
@@ -237,10 +236,9 @@ pub(super) fn layer_parts(l: &crate::pipeline::LayerTensors<'_>) -> (u64, u64) {
 /// mixer. Part of [`block_parts`]'s.
 pub(super) fn block_whole_parts(w: &Tensors<'_>, layer: usize) -> (u64, u64) {
     let l = &w.layers[layer];
-    let (mixer_streams, ffn_streams) = l
-        .streams
-        .as_ref()
-        .map_or((0, 0), |s| (stream_mixer_bytes(&s.mixer), stream_mixer_bytes(&s.ffn)));
+    let (mixer_streams, ffn_streams) = l.streams.as_ref().map_or((0, 0), |s| {
+        (stream_mixer_bytes(&s.mixer), s.ffn.as_ref().map_or(0, stream_mixer_bytes))
+    });
     let indexer = match &l.mixer {
         MixerTensors::Attention(a) => {
             a.indexer.as_ref().map_or(0, |ix| matrix_bytes(&ix.q) + matrix_bytes(&ix.k))

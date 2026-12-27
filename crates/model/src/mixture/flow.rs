@@ -1105,8 +1105,8 @@ impl<B: MixtureGpu> Flow<B> {
         Ok(())
     }
 
-    /// Part `index` has enqueued `layers` layers of the running step: the other part of a
-    /// shared layer may read its route record from now on.
+    /// Part `index` has enqueued `layers` layers with experts of the running step: the other part
+    /// of a shared layer may read its route record from now on.
     pub(super) fn mark_enqueued(&self, index: usize, layers: usize) {
         self.enqueued[index].store(layers, Ordering::Release);
     }
@@ -1123,7 +1123,7 @@ impl<B: MixtureGpu> Flow<B> {
     ) -> Result<(), ModelError> {
         let asked = B::READS_IN_RAM && ares_gpu::split_steps_run_ahead();
         let ahead = if asked && rows <= MAX_BATCH && part.may_run_ahead() {
-            self.lock_feed().layers_ahead(index, part.n_layers(), stream)?
+            self.lock_feed().layers_ahead(index, part.n_moes(), stream)?
         } else {
             Vec::new()
         };
@@ -1151,9 +1151,10 @@ impl<B: MixtureGpu> Flow<B> {
             false
         };
         HostClock::add(&self.host.launch, began);
-        self.mark_enqueued(index, i + 1);
+        let routed = part.moes_before(i + 1);
+        self.mark_enqueued(index, routed);
         if held {
-            self.hand_over(part, index, env, i)?;
+            self.hand_over(part, index, env, routed - 1)?;
         }
         Ok(())
     }
@@ -1190,12 +1191,13 @@ impl<B: MixtureGpu> Flow<B> {
         HostClock::add(&self.host.launch, began + idle);
         self.host.lead.fetch_add(idle.as_nanos() as u64, Ordering::Relaxed);
         self.layers_recorded.fetch_add(layers.len() as u64, Ordering::Relaxed);
-        self.mark_enqueued(index, layers.end);
+        self.mark_enqueued(index, part.moes_before(layers.end));
         Ok(())
     }
 
-    /// The experts of layer `i` of `part` (the `index`-th), which it holds back on a device
-    /// whose kernels cannot wait for a missing expert (`ares_gpu::ExpertHandoff::Split`,
+    /// The experts of the `i`-th layer with experts of `part` (the `index`-th), which it holds back
+    /// on a device whose kernels cannot wait for a missing expert
+    /// (`ares_gpu::ExpertHandoff::Split`,
     /// #214): what was enqueued goes to the device, the host serves the store until the
     /// layer's record is with it and every expert the record misses is handed over (uploaded
     /// with its table entry, or computed on the CPU and its sums sent,
@@ -1447,6 +1449,10 @@ pub(super) fn wide_layer<B: MixtureGpu>(
     layer: usize,
     turns: &mut [Turn<'_, '_, B>],
 ) -> Result<(), ModelError> {
+    // Layers that devices share all have experts, so the number is the same on each.
+    let Some(layer) = turns.first().and_then(|turn| turn.part.moe_of(layer)) else {
+        return Ok(());
+    };
     let mut misses = Vec::with_capacity(turns.len());
     for turn in turns.iter_mut() {
         let source = turn.routing.mixer.map(|mixer| flow.lock_feed().board(mixer));

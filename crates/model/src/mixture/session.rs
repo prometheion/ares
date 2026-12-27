@@ -490,13 +490,13 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         let mut store = build_store(plan, &layout, map, reader, slots, region, cpu)?;
         let in_ram = decide_in_ram(&mut store, &devices, &layout, model.in_ram, &prices)?;
         for (index, part) in parts.iter_mut().enumerate() {
-            let layers = part.layer_range();
+            let layers = c.moe_range(part.layer_range());
             part.set_experts(places(&store, layers, &layout, index))?;
         }
         if model.part.prune.is_some() {
             pinned.reserve(
                 format!("{name} pruning mask"),
-                PruneMask::<B>::bytes(c.n_layer(), c.experts().count),
+                PruneMask::<B>::bytes(c.n_moe(), c.experts().count),
             )?;
         }
         let boards = parts.iter().map(Part::board).collect();
@@ -647,8 +647,9 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
             .iter()
             .enumerate()
             .map(|(index, part)| {
-                let layer_slots = part
-                    .layer_range()
+                let layer_slots = self
+                    .c
+                    .moe_range(part.layer_range())
                     .map(|l| feed.store.slots(layout.store_layer(index, l)).0)
                     .collect();
                 let slots = self.placement.devices[index].slots;
@@ -661,7 +662,7 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
     pub fn ram_slots(&self) -> usize {
         let per_layer = if self.placement.tensor.is_some() { self.parts.len() } else { 1 };
         let feed = self.flow.lock_feed();
-        (0..self.c.n_layer() * per_layer).map(|at| feed.store.slots(at).1).sum()
+        (0..self.c.n_moe() * per_layer).map(|at| feed.store.slots(at).1).sum()
     }
 
     /// The cell the next row of the sequence in `slot` takes.
@@ -688,14 +689,14 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
         Ok(usage::seed_and_fill(&mut feed.store, &layout, &self.placement, profile)?)
     }
 
-    /// Brings the experts `experts_of(layer)` names for every layer into the
-    /// tiers, most wanted first, as far as the slots go: from the file into
+    /// Brings the experts `experts_of(layer)` names for every layer with experts (by its number
+    /// among them) into the tiers, most wanted first, as far as the slots go: from the file into
     /// VRAM, and into RAM what VRAM has no room for. Returns when nothing
     /// moves any more.
     pub fn fill(&mut self, experts_of: &mut dyn FnMut(usize) -> Vec<u32>) -> Result<Fill, Error> {
         let placement = &self.placement;
         self.flow.lock_feed().fill(
-            self.c.n_layer(),
+            self.c.n_moe(),
             self.c.experts().count,
             &|layer, expert| placement.owner(layer, expert),
             experts_of,
@@ -1002,7 +1003,13 @@ impl<'g, B: MixtureGpu> Session<'g, B> {
                         residual: &part.read_residual(rows)?,
                         core: &part.read_core_out(rows)?,
                         ffn: &part.read_ffn_out(rows)?,
-                        picks: picks_of(part.route_record(i), self.c.experts().used, dims.n_rows)?,
+                        picks: match part.moe_of(i) {
+                            Some(k) => {
+                                let used = self.c.experts().used;
+                                picks_of(part.route_record(k), used, dims.n_rows)?
+                            }
+                            None => Vec::new(),
+                        },
                         indexer,
                     };
                     probe.after(first_layer + i, out);

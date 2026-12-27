@@ -1,7 +1,7 @@
 //! The feed-forward halves of Mistral 5 Nano (`nemochonk`) as the pipeline describes them: the
 //! router with its bias, the narrow experts of two matrices, the shared expert and the dense parts,
-//! computed by the reference that reads the description (`ares_model::pipeline::reference`) from the
-//! inputs the architecture's own reference gives each layer. That one is held to llama.cpp
+//! computed by the reference that reads the description (`ares_model::pipeline::reference`) from
+//! the inputs the architecture's own reference gives each layer. That one is held to llama.cpp
 //! (`nemochonk.rs`), and the pipeline is held to the reference of the description
 //! (`mixture_pipeline.rs`).
 //!

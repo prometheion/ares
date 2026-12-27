@@ -55,7 +55,7 @@ use crate::blocks::rows::{HostTable, TOKEN_EMBD};
 use crate::blocks::slots::Declared;
 use crate::blocks::step;
 use crate::chat::ModelText;
-use crate::mixture::{describe, indexer_of};
+use crate::mixture::indexer_of;
 use crate::pipeline::model::{self, text_half};
 use crate::pipeline::{DraftBlock, Shape, StreamsBlockTensors, Tensors};
 use crate::vision::Projector;
@@ -241,6 +241,22 @@ impl<B: MixtureGpu> Mixture<B> {
         tokenizer: Tokenizer,
         name: impl Into<String>,
         devices: &[D],
+        opts: ModelOptions,
+        context: u32,
+    ) -> Result<Self, OpenError> {
+        let architecture = architectures::read(&gguf)?;
+        Self::described(architecture, gguf, tokenizer, name, devices, opts, context)
+    }
+
+    /// [`Mixture::new`] for a file that `architecture` describes, which need not be a row of the
+    /// table: the made-up models of the tests have parts no file of an architecture has
+    /// ([`crate::synthetic::Case::architecture`]).
+    pub fn described<D: GpuDevice<Gpu = B>>(
+        architecture: &'static Architecture,
+        gguf: Gguf,
+        tokenizer: Tokenizer,
+        name: impl Into<String>,
+        devices: &[D],
         mut opts: ModelOptions,
         context: u32,
     ) -> Result<Self, OpenError> {
@@ -253,7 +269,7 @@ impl<B: MixtureGpu> Mixture<B> {
         if opts.part.pool_pages == 0 {
             return choice("the pools of K/V and keys need a number of pages");
         }
-        let (architecture, mut shape) = describe(&gguf)?;
+        let mut shape = super::shape_of(architecture, &gguf)?;
         let trained = u32::try_from(shape.n_ctx).ok().filter(|&n| n > 0).ok_or_else(|| {
             OpenError::Choice(format!(
                 "the model's context length {} cannot be served",
@@ -306,11 +322,11 @@ impl<B: MixtureGpu> Mixture<B> {
             let shares = if opts.serve == Serve::Stream {
                 0
             } else {
-                (layers * layout.per_layer) as u64
+                (frame.moe_layers * layout.per_layer as u64)
                     * layout.shapes[0].host_share_bytes(opts.part.max_rows.min(MAX_BATCH))
             };
             // The entries the store copies through are a ring of 256 KiB.
-            pinned += frame.pinned_bytes(&opts.part, layers) + shares + (256 << 10);
+            pinned += frame.pinned_bytes(&opts.part) + shares + (256 << 10);
             // A peer without peer access to the part writes to it through host memory.
             if placement.tensor.as_ref().is_some_and(|t| t.route_of(index) == ares_gpu::Route::Host)
             {
@@ -318,7 +334,7 @@ impl<B: MixtureGpu> Mixture<B> {
             }
         }
         if opts.part.prune.is_some() {
-            pinned += PruneMask::<B>::bytes(shape.n_layer(), shape.experts().count);
+            pinned += PruneMask::<B>::bytes(shape.n_moe(), shape.experts().count);
         }
         // The n-gram table is read from the file row by row as tokens need them, never held
         // whole; the cache of its rows, the buffers of its reads and the rows of the widest
@@ -874,8 +890,8 @@ impl<B: MixtureGpu> Mixture<B> {
         Some(self.flow.get()?.lock_feed().store.slots(0))
     }
 
-    /// Brings the experts `experts_of(layer)` names for every layer into the
-    /// tiers before anything is served, most wanted first, as far as the slots
+    /// Brings the experts `experts_of(layer)` names for every layer with experts (by its number
+    /// among them) into the tiers before anything is served, most wanted first, as far as the slots
     /// go (a recorded routing, or every expert for a model that fits); the
     /// MTP block is asked for as the layer behind the model's last. Call it
     /// while no request runs; `None` before the parts are open.
@@ -889,7 +905,7 @@ impl<B: MixtureGpu> Mixture<B> {
         Some(
             flow.lock_feed()
                 .fill(
-                    c.n_layer(),
+                    c.n_moe(),
                     c.experts().count,
                     &|layer, expert| placement.owner(layer, expert),
                     experts_of,

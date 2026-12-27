@@ -29,7 +29,7 @@
 //!   the start ends at its next turn and nothing is filled while nothing
 //!   runs; the profile is still written when the model goes.
 //!
-//! The profile is per layer of the model and expert, whatever the placement:
+//! The profile is per layer with experts and expert, whatever the placement:
 //! when both devices share every layer, an expert's heat is the larger of
 //! the two halves of the store's layer, and it is seeded where the expert is
 //! owned. The MTP block's experts are not in it.
@@ -398,7 +398,7 @@ pub fn profile_key(gguf: &Gguf, c: &Shape) -> ProfileKey {
     for part in 0..gguf.n_parts() {
         crate::files::identity(gguf.path(part as u16), &mut identity);
     }
-    ProfileKey::new(&identity, c.n_layer() as u32, c.experts().count as u32)
+    ProfileKey::new(&identity, c.n_moe() as u32, c.experts().count as u32)
 }
 
 /// Seeds the heat of `store` with `profile` and fills the tiers from it in one

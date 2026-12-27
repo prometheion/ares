@@ -67,6 +67,7 @@ mod dflash;
 mod frame;
 mod graphs;
 mod halves;
+mod latent;
 mod mailbox;
 mod mtp;
 mod pass;
@@ -84,14 +85,12 @@ pub(super) use mailbox::HostFlags;
 use mailbox::Mailbox;
 #[cfg(test)]
 pub use pass::ChunkAt;
-pub use pass::{
-    MicroPlan, PASS_RING, PassAt, PassLayout, PassSizes, chunk_rows, chunks_of, micro_batches_at,
-};
+pub use pass::{MicroPlan, PASS_RING, PassAt, PassLayout, PassSizes, chunks_of, micro_batches_at};
 use regions::{LIST_CORE, LIST_MOE, LIST_RECORD};
 
 use super::board::Board;
 use super::load::{
-    DeviceWeights, LayerShare, LayerW, Mat, MixerW, MoeW, NgramW, Role, SharedW, StreamMixerW,
+    DeviceWeights, FfnW, LayerShare, LayerW, Mat, MixerW, MoeW, NgramW, Role, SharedW, StreamMixerW,
 };
 use super::prune::{PartPrune, PruneMask, PruneSetup};
 use super::session::IndexerOut;
@@ -589,6 +588,8 @@ pub struct Part<B: MixtureGpu = Cuda> {
     role: Role,
     /// Whether the part starts the residual from the embeddings.
     first: bool,
+    /// The layers of the part that have experts.
+    moes: Vec<usize>,
     /// Whether the reads run as two fused launches.
     fused: bool,
     /// Which of the two residual buffers holds the residual.
@@ -605,6 +606,8 @@ pub struct Part<B: MixtureGpu = Cuda> {
     f: Frame,
     // Model sizes.
     n: u32,
+    /// What the routed experts read and write: `n`, or a narrower width (`part/latent.rs`).
+    width: u32,
     hc: u32,
     wide: u32,
     rank: u32,
@@ -654,6 +657,8 @@ pub struct Part<B: MixtureGpu = Cuda> {
     records: B::DeviceBuffer,
     /// Per layer the input rows of its mixture of experts as activations.
     acts: B::DeviceBuffer,
+    /// The same of what its routed experts read, where they are narrower than the model.
+    latents: Option<B::DeviceBuffer>,
     /// What the host reads of the routers: the records and the rows.
     board: Arc<Board<B>>,
     routed: Vec<B::Event>,
@@ -672,7 +677,8 @@ pub struct Part<B: MixtureGpu = Cuda> {
     /// (or, on a worker, not yet sent).
     pending: Option<Pending>,
     /// The routed experts of a decode layer, enqueued up to their launch and held there
-    /// ([`Part::enqueue_layer_held`]): the layer's index and its weights.
+    /// ([`Part::enqueue_layer_held`]): the layer's number among those with
+    /// experts and its weights.
     held: Option<(usize, MoeW)>,
     /// The layers of the running step that are not split at their experts
     /// ([`Part::run_ahead`]).
@@ -815,7 +821,7 @@ impl<B: MixtureGpu> Part<B> {
         let starts = first == 0 && role != Role::Worker;
         let layers = first..first + shape.shares.len();
         let moes: Vec<&ExpertTensors<'_>> =
-            layers.clone().map(|l| weights.layers[l].ffn.experts()).collect();
+            weights.layers[layers.clone()].iter().filter_map(|layer| layer.ffn.routed()).collect();
         let mut part = Self::assemble(
             c,
             opts,
@@ -837,8 +843,14 @@ impl<B: MixtureGpu> Part<B> {
             part.head_tokens = Some(tokens);
         }
         if let Some(setup) = opts.prune.as_ref().filter(|_| role != Role::Worker) {
-            part.prune =
-                Some(PartPrune::new(name, device, ledger, setup, layers, c.experts().count)?);
+            part.prune = Some(PartPrune::new(
+                name,
+                device,
+                ledger,
+                setup,
+                c.moe_range(layers),
+                c.experts().count,
+            )?);
         }
         part.measure_mixers();
         part.measure_experts(&moes);
@@ -851,7 +863,7 @@ impl<B: MixtureGpu> Part<B> {
     /// one way measures nothing): mixers read through the chain have nothing to measure; a probe
     /// that fails leaves the shape on the two launches.
     pub(super) fn measure_mixers(&self) {
-        let mixers = self.w.layers.iter().filter_map(|l| l.mixers).flat_map(|(a, b)| [a, b]);
+        let mixers = self.w.layers.iter().flat_map(LayerW::stream_mixers);
         let mut shapes: Vec<(ares_gpu::MixerReadShape, bool)> = Vec::new();
         for m in mixers.chain(self.w.head.map(|h| h.mixer)) {
             let f16 = [Some(m.down), m.inject, Some(m.up)]
@@ -889,9 +901,9 @@ impl<B: MixtureGpu> Part<B> {
     /// The shapes of the routed experts of the part's layers, each once.
     fn expert_shapes(&self) -> Vec<ExpertShape> {
         let mut shapes: Vec<ExpertShape> = Vec::new();
-        for layer in &self.w.layers {
-            if !shapes.contains(&layer.moe.shape) {
-                shapes.push(layer.moe.shape);
+        for moe in self.w.moes() {
+            if !shapes.contains(&moe.shape) {
+                shapes.push(moe.shape);
             }
         }
         shapes
@@ -907,10 +919,9 @@ impl<B: MixtureGpu> Part<B> {
         for shape in self.expert_shapes() {
             let samples: Vec<ExpertSample<'_>> = self
                 .w
-                .layers
-                .iter()
+                .moes()
                 .zip(moes)
-                .find(|(layer, _)| layer.moe.shape == shape)
+                .find(|(moe, _)| moe.shape == shape)
                 .map(|(_, moe)| {
                     (0..moe.n_expert().min(SAMPLED_EXPERTS))
                         .map(|e| moe.matrices(e))
@@ -970,23 +981,20 @@ impl<B: MixtureGpu> Part<B> {
         label: &str,
     ) -> Result<Self, ModelError> {
         let mut mixer_types = Vec::new();
-        let mixers = w.layers.iter().filter_map(|l| l.mixers).flat_map(|(a, b)| [a, b]);
+        let mixers = w.layers.iter().flat_map(LayerW::stream_mixers);
         for mixer in mixers.chain(w.head.map(|h| h.mixer)) {
             mixer_types.extend([mixer.down.ty, mixer.up.ty]);
             mixer_types.extend(mixer.inject.map(|m| m.ty));
         }
         let q4 = B::q4(device)?;
-        let lora_mixers = w
-            .layers
-            .iter()
-            .filter_map(|l| l.mixers)
-            .flat_map(|(a, b)| [a, b])
-            .chain(w.head.map(|h| h.mixer))
-            .any(|m| {
-                m.down.lora != crate::pipeline::weights::NO_LORA
-                    || m.up.lora != crate::pipeline::weights::NO_LORA
-                    || m.inject.is_some_and(|m| m.lora != crate::pipeline::weights::NO_LORA)
-            });
+        let lora_mixers =
+            w.layers.iter().flat_map(LayerW::stream_mixers).chain(w.head.map(|h| h.mixer)).any(
+                |m| {
+                    m.down.lora != crate::pipeline::weights::NO_LORA
+                        || m.up.lora != crate::pipeline::weights::NO_LORA
+                        || m.inject.is_some_and(|m| m.lora != crate::pipeline::weights::NO_LORA)
+                },
+            );
         let fused = !lora_mixers
             && q4.mixer.reads_fused(
                 c.n_stream as u32,
@@ -1002,10 +1010,14 @@ impl<B: MixtureGpu> Part<B> {
             ));
         }
         ledger.reserve(format!("{label} step scratch"), f.own.len)?;
-        let records_bytes = (f.record_stride * w.layers.len() as u64).max(64);
+        let records_bytes = (f.record_stride * f.moe_layers).max(64);
         ledger.reserve(format!("{label} route records"), records_bytes)?;
-        let acts_bytes = (f.act_stride * w.layers.len() as u64).max(64);
+        let acts_bytes = (f.act_stride * f.moe_layers).max(64);
         ledger.reserve(format!("{label} expert inputs"), acts_bytes)?;
+        let latents_bytes = f.latent_stride * f.moe_layers;
+        if latents_bytes > 0 {
+            ledger.reserve(format!("{label} narrow expert inputs"), latents_bytes)?;
+        }
         ledger.reserve(format!("{label} step inputs"), f.inbox.len)?;
         let tables_bytes = f.tables_bytes(opts);
         ledger.reserve(format!("{label} page tables"), tables_bytes)?;
@@ -1127,6 +1139,8 @@ impl<B: MixtureGpu> Part<B> {
             .then(|| wide::State::open(device, &kernels, &w, opts, &f))
             .transpose()?;
         let a = &c.attention;
+        let with_experts = |(i, layer): (usize, &LayerW)| layer.ffn.moe().map(|_| i);
+        let moes: Vec<usize> = w.layers.iter().enumerate().filter_map(with_experts).collect();
         // Steps run on the own scratch until one is wider.
         let mut f = f;
         let lent_s = f.s;
@@ -1150,6 +1164,7 @@ impl<B: MixtureGpu> Part<B> {
             experts: B::ExpertKernels::load(device)?,
             side: B::Stream::new(device)?,
             n: c.n_embd as u32,
+            width: c.experts().width as u32,
             hc: c.n_stream as u32,
             wide: c.wide() as u32,
             rank: c.mixer_rank as u32,
@@ -1186,15 +1201,18 @@ impl<B: MixtureGpu> Part<B> {
             kept_raw,
             records: B::DeviceBuffer::new(device, records_bytes)?,
             acts: B::DeviceBuffer::new(device, acts_bytes)?,
+            latents: (latents_bytes > 0)
+                .then(|| B::DeviceBuffer::new(device, latents_bytes))
+                .transpose()?,
             board: Arc::new(Board::new(
                 device,
-                w.layers.len(),
+                moes.len(),
                 f.record_stride as usize,
                 f.act_host_stride as usize,
-                c.n_embd,
+                c.experts().width,
                 (f.ahead_layers as usize, f.ahead_list_bytes as usize, f.wide_ids_bytes as usize),
             )?),
-            routed: stream_events(w.layers.len())?,
+            routed: stream_events(moes.len())?,
             inbox_host: B::PinnedBuffer::new(device, f.inbox.host_len as usize)?,
             inbox: B::DeviceBuffer::new(device, f.inbox.len)?,
             inbox_ring: Vec::new(),
@@ -1242,6 +1260,7 @@ impl<B: MixtureGpu> Part<B> {
             token_rows: None,
             spliced: Vec::new(),
             head_tokens: None,
+            moes,
             w,
             f,
         })
@@ -1330,14 +1349,45 @@ impl<B: MixtureGpu> Part<B> {
         self.w.layers.len()
     }
 
+    /// The number of layers of the part that have experts. The route records, the inputs and the
+    /// places of the experts, and the expert store behind them, are numbered by these.
+    pub fn n_moes(&self) -> usize {
+        self.moes.len()
+    }
+
+    /// The number layer `i` of the part has among those with experts; `None` without any.
+    pub fn moe_of(&self, i: usize) -> Option<usize> {
+        self.moes.binary_search(&i).ok()
+    }
+
+    /// The first of the part's layers with experts from layer `i` on, by its number among them.
+    pub fn next_moe(&self, i: usize) -> Option<usize> {
+        Some(self.moes_before(i)).filter(|k| *k < self.moes.len())
+    }
+
+    /// How many of the part's layers before layer `i` have experts.
+    pub fn moes_before(&self, i: usize) -> usize {
+        self.moes.partition_point(|layer| *layer < i)
+    }
+
+    /// The layer of the model that is the part's `k`-th with experts.
+    pub fn moe_layer(&self, k: usize) -> usize {
+        self.w.layers[self.moes[k]].layer
+    }
+
+    /// The weights of the part's `k`-th layer with experts.
+    fn moe_at(&self, k: usize) -> &MoeW {
+        self.w.layers[self.moes[k]].ffn.moe().expect("a layer with experts")
+    }
+
     /// Tells the part where the expert store keeps the experts of its
-    /// layers, in the order of the part's layers.
+    /// layers, in the order of the part's layers with experts.
     pub fn set_experts(&mut self, at: Vec<ExpertAt>) -> Result<(), ModelError> {
-        if at.len() != self.w.layers.len() {
+        if at.len() != self.moes.len() {
             return Err(invalid(format!(
-                "{} expert places for {} layers",
+                "{} expert places for {} layers with experts",
                 at.len(),
-                self.w.layers.len()
+                self.moes.len()
             )));
         }
         self.expert_at = at;
@@ -1842,7 +1892,7 @@ impl<B: MixtureGpu> Part<B> {
         self.board.clone()
     }
 
-    /// The route record of the part's layer `i` as the host has it (see
+    /// The route record of the part's `i`-th layer with experts as the host has it (see
     /// [`Board::record`]).
     pub fn route_record(&self, i: usize) -> &[u8] {
         self.board.record(i)
@@ -2016,7 +2066,7 @@ impl<B: MixtureGpu> Part<B> {
                 s.n_rows, self.opts.window_rows
             )));
         }
-        if self.expert_at.len() != self.w.layers.len() {
+        if self.expert_at.len() != self.moes.len() {
             return Err(invalid("the part was not told where its experts are"));
         }
         if self.deferred.is_some() {
@@ -2269,7 +2319,7 @@ impl<B: MixtureGpu> Part<B> {
             if prune.reads_table() {
                 // A drafter's layer: what its slot table names now is what the step reads.
                 let table = self.expert_at[0].table;
-                let n_experts = self.w.layers[0].moe.shape.n_experts;
+                let n_experts = self.moe_at(0).shape.n_experts;
                 // SAFETY: the table is the store's for the layer, the bytes the pruning's.
                 unsafe { self.experts.present(stream, table, prune.layer(0).cached, n_experts)? };
             } else {
@@ -3095,7 +3145,8 @@ impl<B: MixtureGpu> Part<B> {
     /// Whether the running step is split at the experts of layer `i`: where the part splits its
     /// steps ([`Part::splits_steps`]) and the layer may need the host ([`Part::run_ahead`]).
     pub(super) fn splits_at_experts(&self, i: usize) -> bool {
-        self.splits_steps() && !self.ahead.get(i).copied().unwrap_or(false)
+        let Some(moe) = self.moe_of(i) else { return false };
+        self.splits_steps() && !self.ahead.get(moe).copied().unwrap_or(false)
     }
 
     /// Whether the part's steps are split at the experts and each layer's are all its own: the
@@ -3104,8 +3155,9 @@ impl<B: MixtureGpu> Part<B> {
         self.splits_steps() && self.role == Role::Whole && self.peers.is_empty()
     }
 
-    /// The layers of the step just begun that find every expert without the host, a flag each:
-    /// they are enqueued whole ([`Flow::look_ahead`](super::flow::Flow::look_ahead)). Empty: none.
+    /// The layers with experts of the step just begun that find every one without the host, a flag
+    /// each: they are enqueued whole ([`Flow::look_ahead`](super::flow::Flow::look_ahead)). Empty:
+    /// none.
     pub(super) fn run_ahead(&mut self, layers: Vec<bool>) {
         self.ahead = layers;
     }
@@ -3170,11 +3222,21 @@ impl<B: MixtureGpu> Part<B> {
                 relayed: self.relayed(LIST_CORE, i),
             }),
         });
+        let Some(ffn_mixer) = ffn_mixer else {
+            // A layer that is its mixer alone. What the next read would write with its norm lies
+            // in buffers of this half, which that layer's first half takes again (and in a pass
+            // the next micro-batch): it is written now.
+            self.flush(env)?;
+            return Ok(false);
+        };
         // The mixture of experts. Its input stays where the host can copy it
-        // from until the next step: a miss is computed from it.
+        // from until the next step: a miss is computed from it. A dense part's is read here only.
         let wide = Self::is_wide(rows);
-        let m =
-            if wide { self.at(s.m) } else { self.acts.ptr().offset(i as u64 * self.f.act_stride) };
+        let moe = self.moe_of(i);
+        let m = match moe {
+            Some(moe) if !wide => self.acts.ptr().offset(moe as u64 * self.f.act_stride),
+            _ => self.at(s.m),
+        };
         let write = self.take_write();
         let push = (n_peers > 0).then(|| Push {
             list: LIST_MOE,
@@ -3183,14 +3245,30 @@ impl<B: MixtureGpu> Part<B> {
             token: self.exchange_no(env, i, X_MOE_INPUT),
         });
         self.read(stream, &ffn_mixer, write, Some(self.at(s.inj_f)), m, push, rows)?;
-        self.moe(env, i, &layer.moe, hold)?;
+        let shared = match &layer.ffn {
+            FfnW::Experts(moe) => {
+                self.moe(env, i, moe, hold)?;
+                moe.shared.is_some()
+            }
+            FfnW::Dense(w) => {
+                // SAFETY: the read before wrote the rows at `m`; the output is this part's
+                // scratch.
+                unsafe {
+                    self.prepare_mixed(stream, rows)?;
+                    self.shared(stream, w, m, self.at(s.out), rows)?;
+                }
+                self.mark(stream, Phase::Dense)?;
+                false
+            }
+            FfnW::None => return Err(invalid("a read in front of no feed-forward part")),
+        };
         self.pending = Some(Pending::Moe {
             exchange: push.map(|_| Crossing {
                 no: self.exchange_no(env, i, X_MOE_PARTIAL),
                 regions: n_peers,
                 relayed: self.relayed(LIST_MOE, i),
             }),
-            shared: layer.moe.shared.is_some(),
+            shared,
         });
         Ok(self.held.is_some())
     }
@@ -3241,6 +3319,10 @@ impl<B: MixtureGpu> Part<B> {
             MixerW::Attention(_) => return Err(invalid("an attention layer on a worker")),
             MixerW::Empty => {}
         }
+        // Devices share only layers with experts (`Placement::tensor`).
+        let FfnW::Experts(moe) = &layer.ffn else {
+            return Err(invalid("a layer without experts on a worker"));
+        };
         // The mixer writes the input of the mixture of experts straight into
         // this layer's buffer. The shared expert's scalar gate is computed
         // from it while the kernel that waited is still there, and the
@@ -3251,18 +3333,18 @@ impl<B: MixtureGpu> Part<B> {
             let m = self.acts.ptr().offset(i as u64 * self.f.act_stride);
             m.offset(act::Layout::of(u64::from(rows) * u64::from(self.n)).values_at)
         };
-        let scale = layer.moe.shared.and_then(|sh| sh.inp);
+        let scale = moe.shared.and_then(|sh| sh.inp);
         let gate = scale.map(|inp| (self.w.mat(&inp), m_values, self.at(s.s)));
         let wait = (self.exchange_no(env, i, X_MOE_INPUT), Input::Moe(i));
         self.swap(env, Some(wait), gate, Some(self.at(s.out)))?;
-        if layer.moe.shared.is_some() && scale.is_none() {
+        if moe.shared.is_some() && scale.is_none() {
             // What scales the shared expert's output reads a value a row through a sigmoid: one of
             // 3.4e38 (every byte 0x7f) is exactly 1 behind it, and the output goes as it is.
             // SAFETY: scratch of this part, a value a row.
             unsafe { env.stream.fill(self.at(s.s), 0x7f, rows as usize * 4)? };
         }
         self.prepare_arrival(env.stream, rows)?;
-        self.moe(env, i, &layer.moe, false)?;
+        self.moe(env, i, moe, false)?;
         // In a pass the shared expert's gated output is in the experts' output already.
         let in_pass = self.pass_record().is_some();
         self.pending = Some(Pending::Moe {
@@ -3271,7 +3353,7 @@ impl<B: MixtureGpu> Part<B> {
                 regions: self.regions.as_ref().map_or(0, |r| r.1),
                 relayed: 0,
             }),
-            shared: layer.moe.shared.is_some() && !in_pass,
+            shared: moe.shared.is_some() && !in_pass,
         });
         Ok(())
     }
@@ -3376,13 +3458,15 @@ impl<B: MixtureGpu> Part<B> {
     ) -> Result<(), ModelError> {
         let stream = env.stream;
         let rows = env.record.dims().n_rows;
+        // The layer's number among those with experts, by which everything behind the router goes.
+        let k = self.moe_of(i).ok_or_else(|| invalid("a router in a layer without experts"))?;
         if Self::is_wide(rows) {
-            return self.moe_wide(env, i, w);
+            return self.moe_wide(env, k, w);
         }
         let s = self.f.s;
-        let at = self.expert_at[i];
-        let m = self.acts.ptr().offset(i as u64 * self.f.act_stride);
-        let record = self.records.ptr().offset(i as u64 * self.f.record_stride);
+        let at = self.expert_at[k];
+        let m = self.acts.ptr().offset(k as u64 * self.f.act_stride);
+        let record = self.records.ptr().offset(k as u64 * self.f.record_stride);
         let cap = w.shape.top_k * rows;
         let n_peers = self.peers.len() as u32;
         // SAFETY: scratch and weights as in `recurrent`; the slot table and
@@ -3425,7 +3509,7 @@ impl<B: MixtureGpu> Part<B> {
                         rows,
                         env.token,
                         prune.prune(),
-                        &prune.layer(i),
+                        &prune.layer(k),
                     )?,
                     None => self.experts.route(
                         stream, &w.shape, router, bias, m, logits, at.table, full, rows, env.token,
@@ -3450,16 +3534,21 @@ impl<B: MixtureGpu> Part<B> {
                 // The store learns a drafter's picks from these, after the step.
                 self.experts.count_picks(stream, &w.shape, record, block.counts(), rows)?;
             }
+            let input = self.expert_rows(k);
+            if let Some(latent) = &w.latent {
+                self.enter_experts(stream, latent, m, input, rows)?;
+            }
             if self.recording {
-                self.routed[i].record_in_graph(stream)?;
+                self.routed[k].record_in_graph(stream)?;
             } else {
-                self.routed[i].record(stream)?;
+                self.routed[k].record(stream)?;
             }
             self.after_router(graphs::Behind {
-                layer: i,
+                moe: k,
                 record,
                 record_bytes: w.shape.record_bytes(rows) as usize,
                 rows_at: m,
+                input,
                 rows,
                 token: env.token,
             })?;
@@ -3474,13 +3563,24 @@ impl<B: MixtureGpu> Part<B> {
             }
         }
         if hold && self.role != Role::Worker {
-            self.held = Some((i, *w));
+            self.held = Some((k, *w));
             return Ok(());
         }
-        self.routed_experts(env, i, w)
+        self.routed_experts(env, k, w)
     }
 
-    /// The routed experts of decode layer `i` through the slot table, behind its router.
+    /// The rows the routed experts of the part's `i`-th layer with experts read in a decode step,
+    /// as activations: the input of the layer's mixture of experts, or what [`Part::enter_experts`]
+    /// made of it.
+    fn expert_rows(&self, i: usize) -> DevicePtr {
+        match &self.latents {
+            Some(latents) => latents.ptr().offset(i as u64 * self.f.latent_stride),
+            None => self.acts.ptr().offset(i as u64 * self.f.act_stride),
+        }
+    }
+
+    /// The routed experts of the part's `i`-th layer with experts through the slot table, behind
+    /// its router, in a decode step.
     fn routed_experts(
         &mut self,
         env: &StepEnv<'_, B>,
@@ -3489,11 +3589,16 @@ impl<B: MixtureGpu> Part<B> {
     ) -> Result<(), ModelError> {
         let (stream, rows, s) = (env.stream, env.record.dims().n_rows, self.f.s);
         let at = self.expert_at[i];
-        let m = self.acts.ptr().offset(i as u64 * self.f.act_stride);
         let record = self.records.ptr().offset(i as u64 * self.f.record_stride);
+        let out = self.at(s.out);
+        // The experts add to the layer's output, or to a sum of their own that a norm waits for.
+        let sum = if w.latent.is_some() { self.at(s.z) } else { out };
         // SAFETY: as in `moe`: scratch of this part, the store's slot table and pool, the
         // record and the rows of this layer, written by its router.
         unsafe {
+            if w.latent.is_some() {
+                stream.fill(sum, 0, rows as usize * self.width as usize * 4)?;
+            }
             self.experts.experts(
                 stream,
                 &w.shape,
@@ -3501,13 +3606,16 @@ impl<B: MixtureGpu> Part<B> {
                 at.table,
                 at.far,
                 record,
-                m,
+                self.expert_rows(i),
                 self.at(s.hidden),
-                self.at(s.out),
+                sum,
                 at.host,
                 rows,
                 None,
             )?;
+            if let Some(latent) = &w.latent {
+                self.leave_experts(stream, latent, sum, out, rows)?;
+            }
         }
         self.mark(stream, Phase::Experts)
     }

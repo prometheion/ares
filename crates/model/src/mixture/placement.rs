@@ -52,7 +52,7 @@ use super::roles::{self, RoleTrial};
 use crate::blocks::invalid;
 use crate::lora::LoraSet;
 use crate::mixture::backend::prelude::*;
-use crate::pipeline::{MixerTensors, Shape, Tensors};
+use crate::pipeline::{ExpertTensors, MixerTensors, Shape, Tensors};
 
 /// What a device offers, with `C` its backend's planner configuration (CUDA's by default).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,9 +270,9 @@ fn whole_layers(
         .collect()
 }
 
-/// Bytes of one routed expert of `layer` in the file.
+/// Bytes of one routed expert of `layer` in the file; 0 for a layer without experts.
 fn expert_bytes(w: &Tensors<'_>, layer: usize) -> u64 {
-    w.layers[layer].ffn.experts().expert_bytes()
+    w.layers[layer].ffn.routed().map_or(0, ExpertTensors::expert_bytes)
 }
 
 impl Placement {
@@ -376,6 +376,11 @@ impl Placement {
             .zip(bounds.windows(2))
             .map(|(memory, pair)| {
                 let layers = pair[0]..pair[1];
+                if c.moe_range(layers.clone()).is_empty() {
+                    return Err(invalid(format!(
+                        "the layers {layers:?} have no experts: every device takes a layer with some"
+                    )));
+                }
                 Self::device(c, w, opts, memory, &weights, head, layers.clone())?.ok_or_else(|| {
                     ModelError::NoRoom(format!(
                         "the layers {layers:?} do not fit in {} MiB",
@@ -418,6 +423,11 @@ impl Placement {
             return Err(invalid(format!(
                 "{n} devices and {choice:?}: two or more devices share the layers, one of them \
                  the mixer, the workers' shares one per worker summing to 1"
+            )));
+        }
+        if let Some(what) = unshared(c) {
+            return Err(invalid(format!(
+                "every device on every layer is not built for {what}: split the model by layers"
             )));
         }
         let shares = core_shares(c, w, choice, n);
@@ -524,6 +534,10 @@ impl Placement {
         layers: Range<usize>,
     ) -> Result<Option<DevicePlan>, ModelError> {
         let head = layers.end == c.n_layer();
+        // A device without experts has no tier to give its room to, and no route record to send.
+        if c.moe_range(layers.clone()).is_empty() {
+            return Ok(None);
+        }
         let shape = PartShape::whole(c, layers.clone(), head);
         let frame = Frame::new_for(c, opts, &shape, memory.multiprocessors, &[], memory.plan)?;
         let dense = weights[layers.clone()].iter().sum::<u64>() + if head { head_bytes } else { 0 };
@@ -869,9 +883,21 @@ pub(super) fn reads_fused(c: &Shape, w: &Tensors<'_>, lora: Option<&Arc<LoraSet>
     )
 }
 
+/// What of a model's feed-forward parts keeps devices from sharing every layer, by its name. The
+/// exchange carries the experts' part of a row with the shared expert's, in every layer: a norm of
+/// the experts' sum would have to wait for every device's.
+pub(super) fn unshared(c: &Shape) -> Option<&'static str> {
+    if c.experts().width != c.n_embd {
+        Some("experts narrower than the model")
+    } else {
+        (c.n_moe() < c.n_layer()).then_some("layers without experts")
+    }
+}
+
 /// Whether an adapter of `set` has a pair on a matrix of a stream mixer of `w`.
 fn targets_mixer(w: &Tensors<'_>, set: &LoraSet) -> bool {
-    let streams = w.layers.iter().map(streams_of).flat_map(|s| [&s.mixer, &s.ffn]);
+    let streams =
+        w.layers.iter().map(streams_of).flat_map(|s| [Some(&s.mixer), s.ffn.as_ref()]).flatten();
     let names: HashSet<&str> = streams
         .chain([head_mixer_of(w)])
         .flat_map(|mixer| [Some(&mixer.down), Some(&mixer.up), mixer.inject.as_ref()])
@@ -927,7 +953,7 @@ pub(super) fn choose<B: MixtureGpu>(
                 .to_owned(),
         ));
     }
-    let fused = || reads_fused(c, w, part.lora.as_ref());
+    let fused = || unshared(c).is_none() && reads_fused(c, w, part.lora.as_ref());
     let route = || B::route_between(devices).map_err(Error::from);
     let shared = sharing(&opts.spread, B::EXCHANGE, bounds.is_some(), devices.len(), fused, route)?;
     // What is measured of devices that share the layers: the time of a read of a stream

@@ -66,6 +66,12 @@ impl<'g> Tensors<'g> {
                 }
                 _ => Err("the tensors are of another kind than the description's".into()),
             };
+            let streams = layer.streams.as_ref();
+            let read = streams.is_none_or(|s| s.ffn.is_some() != (*ff == FeedForward::None));
+            let checked = match read {
+                true => checked,
+                false => Err("a stream mixer in front of nothing, or none in front of it".into()),
+            };
             checked.map_err(|what| format!("layer {i}, feed-forward part: {what}"))?;
         }
         Ok(())
@@ -100,8 +106,8 @@ pub struct LayerTensors<'g> {
 pub struct LayerStreams<'g> {
     /// In front of the mixer.
     pub mixer: StreamMixerTensors<'g>,
-    /// In front of the feed-forward part.
-    pub ffn: StreamMixerTensors<'g>,
+    /// In front of the feed-forward part; `None` for a layer without one.
+    pub ffn: Option<StreamMixerTensors<'g>>,
 }
 
 /// A stream mixer of `n_stream` streams of `n_embd` values and rank `mixer_rank`

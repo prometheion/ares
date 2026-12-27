@@ -38,8 +38,8 @@ use crate::pipeline::{ExpertTensors, Shape, StreamsBlockTensors, Tensors};
 use ares_gpu::Cuda;
 
 /// Where the experts of the model of `w` are in its files, for a store with `per_layer` entries for
-/// each layer. With `mtp`, the experts of the model's MTP block are the store's layer 0, in a file
-/// of their own that the reader opens behind the model's parts ([`reader`]).
+/// each layer that has some. With `mtp`, the experts of the model's MTP block are the store's layer
+/// 0, in a file of their own that the reader opens behind the model's parts ([`reader`]).
 pub(super) fn expert_map(
     gguf: &Gguf,
     w: &Tensors<'_>,
@@ -54,7 +54,7 @@ pub(super) fn expert_map(
         (experts.n_expert(), spans.to_vec())
     };
     let block = mtp.map(|mtp| spans(mtp.block.layer.ffn.experts(), gguf.n_parts()));
-    let layers = w.layers.iter().map(|layer| spans(layer.ffn.experts(), 0));
+    let layers = w.layers.iter().filter_map(|layer| Some(spans(layer.ffn.routed()?, 0)));
     let layers = layers.flat_map(|layer| std::iter::repeat_n(layer, per_layer));
     ExpertMap::of_spans(block.into_iter().chain(layers))
 }
@@ -122,7 +122,8 @@ pub(super) struct MtpExperts<'a> {
 }
 
 /// How the experts of a model are laid out for the store: where each layer's
-/// matrices are in the file and in a slot, and which device runs which layer.
+/// matrices are in the file and in a slot, and which device runs which layer. The store counts the
+/// layers with experts ([`Shape::moe_layers`]): `layer` here is a layer's number among them.
 #[derive(Clone, Debug)]
 pub(super) struct Layout {
     /// One entry per layer of the store: a layer once per device that owns
@@ -154,7 +155,8 @@ impl Layout {
         mtp: Option<&MtpExperts<'_>>,
     ) -> Result<(Self, ExpertMap), Error> {
         let per_layer = if placement.tensor.is_some() { placement.devices.len() } else { 1 };
-        let store_layers = c.n_layer() * per_layer;
+        let moes: Vec<usize> = c.moe_layers(0..c.n_layer()).collect();
+        let store_layers = moes.len() * per_layer;
         w.check_feed_forward(c).map_err(Error::invalid)?;
         let map = expert_map(gguf, w, per_layer, mtp);
         let base = usize::from(mtp.is_some());
@@ -187,7 +189,7 @@ impl Layout {
             shapes.push(shape);
         }
         for at in 0..store_layers {
-            let layer = at / per_layer;
+            let layer = moes[at / per_layer];
             let shape = expert_shape(w.layers[layer].ffn.experts(), &experts);
             let device = if per_layer > 1 {
                 at % per_layer
@@ -553,7 +555,7 @@ fn ahead_experts(
 pub(super) struct Feed<B: MixtureGpu = Cuda> {
     pub store: ExpertStore<Slots<B>>,
     boards: Vec<Arc<Board<B>>>,
-    /// The first layer of every part.
+    /// The first layer of every part, by its number among the layers with experts.
     firsts: Vec<usize>,
     layout: Layout,
     used: u32,
@@ -793,6 +795,11 @@ impl<B: MixtureGpu> Feed<B> {
         Ok(())
     }
 
+    /// The layer of the store that the `layer`-th layer with experts of part `index` is.
+    pub(super) fn store_layer(&self, index: usize, layer: usize) -> usize {
+        self.layout.store_layer(index, self.firsts[index] + layer)
+    }
+
     /// The board of part `index`.
     pub(super) fn board(&self, index: usize) -> Arc<Board<B>> {
         self.boards[index].clone()
@@ -802,7 +809,7 @@ impl<B: MixtureGpu> Feed<B> {
         &self.layout
     }
 
-    /// The layers of the model that part `index` runs, when each part holds a range of
+    /// The layers with experts that part `index` runs, when each part holds a range of
     /// layers.
     pub(super) fn part_layers(&self, index: usize) -> std::ops::Range<usize> {
         let end = self
@@ -1043,7 +1050,7 @@ impl<B: MixtureGpu> Feed<B> {
                 }
                 let record = RouteRecord::parse(board.record(i), self.used, self.rows)
                     .ok_or_else(|| Error::invalid("a route record that is none"))?;
-                let at = self.layout.store_layer(index, self.firsts[index] + i);
+                let at = self.store_layer(index, i);
                 self.groups.clear();
                 self.groups.extend(record.groups());
                 self.remember_routes(at);
@@ -1188,7 +1195,7 @@ impl<B: MixtureGpu> Feed<B> {
         i: usize,
         stream: &B::Stream,
     ) -> Result<bool, Error> {
-        let at = self.layout.store_layer(index, self.firsts[index] + i);
+        let at = self.store_layer(index, i);
         if !self.store.misses_handed(at) {
             return Ok(false);
         }
@@ -1206,9 +1213,7 @@ impl<B: MixtureGpu> Feed<B> {
         layers: usize,
         stream: &B::Stream,
     ) -> Result<Vec<bool>, Error> {
-        let first = self.firsts[index];
-        let at: Vec<usize> =
-            (0..layers).map(|i| self.layout.store_layer(index, first + i)).collect();
+        let at: Vec<usize> = (0..layers).map(|i| self.store_layer(index, i)).collect();
         let ahead: Vec<bool> = at.iter().map(|layer| self.store.run_ahead(*layer)).collect();
         if let Some(i) = ahead.iter().position(|ahead| *ahead) {
             let (device, _) = self.store.place(at[i]);
@@ -1227,7 +1232,7 @@ impl<B: MixtureGpu> Feed<B> {
     ) -> Result<(), Error> {
         self.followed[index] = followed;
         self.wide.add(stats);
-        let at = self.layout.store_layer(index, self.firsts[index] + followed - 1);
+        let at = self.store_layer(index, followed - 1);
         if self.has_transit(at) {
             // What a layer takes when it waits for no expert is what a guessed read can
             // hide behind.
@@ -1669,7 +1674,7 @@ mod tests {
         let vram = layout.slot_vram(&placement, &[GIB, GIB]);
         assert!(layout.vram_held(&placement, &vram) >= layout.expert_bytes, "VRAM holds all");
         let slot = layout.ram_slots(block)[layout.base];
-        let experts = (c.n_layer() * c.experts().count) as u64;
+        let experts = (c.n_moe() * c.experts().count) as u64;
         let want = layout.ram_wanted(&placement, &vram, block);
         let staging = layout.ram_staging(block);
         assert!(want >= experts * slot + staging, "{want} for {experts} slots of {slot}");

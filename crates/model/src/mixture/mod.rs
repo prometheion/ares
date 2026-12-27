@@ -123,9 +123,14 @@ use crate::pipeline::shape::Indexer;
 /// name ([`Shape::check_mixture`]).
 pub fn describe(gguf: &Gguf) -> Result<(&'static Architecture, Shape), architectures::Error> {
     let architecture = architectures::read(gguf)?;
+    Ok((architecture, shape_of(architecture, gguf)?))
+}
+
+/// The shape of the mixture in `gguf` as `architecture` reads it, which the pipeline runs.
+fn shape_of(architecture: &Architecture, gguf: &Gguf) -> Result<Shape, architectures::Error> {
     let shape = (architecture.shape)(gguf)?;
     shape.check_mixture().map_err(architectures::Error::of)?;
-    Ok((architecture, shape))
+    Ok(shape)
 }
 
 /// The row of the model in `gguf` in the table of architectures.
