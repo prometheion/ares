@@ -69,10 +69,7 @@ where
         ssd: budget.ssd.clone(),
         max_rows: engine.max_rows,
         warm_up_prices: !engine.prices_later,
-        longest_step: devices
-            .iter()
-            .any(|device| shares_the_ram::<D::Gpu>(device))
-            .then_some(LONGEST_STEP),
+        longest_step: devices.iter().any(shares_the_ram::<D::Gpu>).then_some(LONGEST_STEP),
         max_request_context: options.max_request_context,
         generation_floor: options
             .generation_floor

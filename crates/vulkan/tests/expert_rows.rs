@@ -709,8 +709,8 @@ fn experts_on_integer_products_match_the_reference() {
                 let x = activations(&mut rng, n_rows, layer.shape.n_embd);
                 let picks = picks(&pattern, &layer.shape, n_rows, &mut rng);
                 let exact = exact(&layer, &x, &picks, n_rows, &|_| true);
-                let odd = |e: u32| e % 2 == 1;
-                let even = |e: u32| e % 2 == 0;
+                let odd = |e: u32| !e.is_multiple_of(2);
+                let even = |e: u32| e.is_multiple_of(2);
                 for rounds in [&[&(|_| true) as &dyn Fn(u32) -> bool][..], &[&odd, &even]] {
                     let run = run_rounds(&own, &layer, &x, &picks, n_rows, tile, rounds, None);
                     let off = relative_rms(
