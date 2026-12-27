@@ -209,6 +209,28 @@ fn picks(pos: u32, blocks: usize, rng: &mut Rng) -> Vec<Range<u32>> {
     ranges
 }
 
+/// A row's picks of an indexer that scores single cells: `cells` cells at random up to `pos`, some
+/// of them neighbours, and each block of 4 with one to four of them.
+fn single_picks(pos: u32, cells: usize, rng: &mut Rng) -> Vec<Range<u32>> {
+    let mut chosen = BTreeSet::new();
+    while chosen.len() < cells {
+        let cell = (rng.next() % u64::from(pos + 1)) as u32;
+        chosen.insert(cell);
+        // Now and then another cell of its block, beside it or apart from it.
+        if rng.next().is_multiple_of(3) {
+            chosen.insert(cell ^ (1 + (rng.next() % 3) as u32));
+        }
+    }
+    let mut ranges: Vec<Range<u32>> = Vec::new();
+    for c in chosen {
+        match ranges.last_mut() {
+            Some(r) if r.end == c => r.end += 1,
+            _ => ranges.push(c..c + 1),
+        }
+    }
+    ranges
+}
+
 /// A step of `rows` rows at the sequence's last cell, each with picks of its own, as the plan
 /// and as the select kernel's lists; or of rows that read every cell they see ([`Step::dense`]).
 struct Step {
@@ -232,13 +254,23 @@ impl Step {
         per_row: usize,
         seed: u64,
     ) -> Self {
-        let device = kernels.device();
-        let pos = TILES * TILE - 1;
         let mut rng = Rng(seed);
+        let all = (0..rows).map(|_| picks(TILES * TILE - 1, per_row, &mut rng)).collect();
+        Self::of(kernels, geo, all, rng)
+    }
+
+    /// A step of a row for each of `all`, the cells it reads.
+    fn of(
+        kernels: &AttentionKernels,
+        geo: &CacheGeometry,
+        all: Vec<Vec<Range<u32>>>,
+        mut rng: Rng,
+    ) -> Self {
+        let device = kernels.device();
+        let (pos, rows) = (TILES * TILE - 1, all.len() as u32);
         let entries: Vec<u32> = (0..TILES).map(|t| t | CONVERTED | FAR_ENTRY).collect();
         // The device's plan: on the Turing paths the shapes hold fewer vectors.
         let mut planner = Planner::new(*geo, kernels.plan_config(), rows);
-        let all: Vec<Vec<Range<u32>>> = (0..rows).map(|_| picks(pos, per_row, &mut rng)).collect();
         let cap = all.iter().map(Vec::len).max().unwrap() as u32;
         let (mut lists, mut counts) = (Vec::new(), Vec::new());
         for (row, ranges) in all.iter().enumerate() {
@@ -489,6 +521,35 @@ fn reading_the_copies_gives_the_bits_of_reading_the_far_pool() {
                     "{what}: {rows} dense rows, hits"
                 );
                 assert_eq!(copies.counters().copied, after.copied, "{what}: dense hits");
+            }
+        }
+    }
+}
+
+/// An indexer that picks single cells reads the copies too, whose blocks have four: the bits of
+/// reading the far pool where every block misses and where every block hits, each block copied
+/// once however many of its cells are read.
+#[test]
+fn picks_of_single_cells_read_the_copies_of_their_blocks() {
+    let Some(devices) = gpus() else { return };
+    for device in devices {
+        let kernels = AttentionKernels::load(device).unwrap();
+        let stream = Stream::new(device, 0).unwrap();
+        for geo in geometries() {
+            let what = format!("{} {:?} x {}", device.info().name, geo.k, geo.q_per_kv);
+            let seq = FarSequence::new(device, &kernels, &stream, geo);
+            let copies = Copies::new(device, &geo, 4096);
+            // SAFETY: the copies' buffers have their sizes.
+            unsafe { kernels.far_reset(&stream, &copies.far).unwrap() };
+            let mut rng = Rng(17);
+            let pos = TILES * TILE - 1;
+            let all = (0..2).map(|_| single_picks(pos, 700, &mut rng)).collect();
+            let step = Step::of(&kernels, &geo, all, rng);
+            let in_place = step.attend(&kernels, &stream, &seq, None);
+            for round in ["misses", "hits"] {
+                let read = step.attend(&kernels, &stream, &seq, Some(&copies));
+                assert_eq!(read, in_place, "{what}: {round}");
+                assert_eq!(copies.counters().copied, step.distinct(), "{what}: {round}");
             }
         }
     }

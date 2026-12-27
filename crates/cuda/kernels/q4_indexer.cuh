@@ -498,30 +498,33 @@ ARES_KERNEL __launch_bounds__(256)
     ares_q4_block_scores(const Q4AttnRow* attn_rows, const float* u, const float* weights, const uint32_t* key_table,
                          const uint8_t* key_pool, float* scores, uint64_t cfg, uint32_t row0, uint32_t n_rows,
                          uint32_t score_stride, uint32_t span, uint32_t dense_limit) {
-    q4_block_scores<Q4_SCORE_ROWS, false>(attn_rows, u, weights, key_table, key_pool, scores, cfg, row0, n_rows, score_stride,
-                                          span, dense_limit);
+    q4_block_scores<Q4_SCORE_ROWS, false>(attn_rows, u, weights, key_table, key_pool, scores, cfg, row0, n_rows,
+                                         score_stride, span, dense_limit);
 }
 
 ARES_KERNEL __launch_bounds__(256)
-    ares_q4_block_scores_row(const Q4AttnRow* attn_rows, const float* u, const float* weights, const uint32_t* key_table,
-                             const uint8_t* key_pool, float* scores, uint64_t cfg, uint32_t row0, uint32_t n_rows,
-                             uint32_t score_stride, uint32_t span, uint32_t dense_limit) {
+    ares_q4_block_scores_row(const Q4AttnRow* attn_rows, const float* u, const float* weights,
+                             const uint32_t* key_table, const uint8_t* key_pool, float* scores,
+                             uint64_t cfg, uint32_t row0, uint32_t n_rows, uint32_t score_stride,
+                             uint32_t span, uint32_t dense_limit) {
     q4_block_scores<1, false>(attn_rows, u, weights, key_table, key_pool, scores, cfg, row0, n_rows, score_stride,
                               span, dense_limit);
 }
 
 ARES_KERNEL __launch_bounds__(256)
-    ares_q4_block_scores_weighted(const Q4AttnRow* attn_rows, const float* u, const float* weights, const uint32_t* key_table,
-                                  const uint8_t* key_pool, float* scores, uint64_t cfg, uint32_t row0, uint32_t n_rows,
-                                  uint32_t score_stride, uint32_t span, uint32_t dense_limit) {
-    q4_block_scores<Q4_SCORE_ROWS, true>(attn_rows, u, weights, key_table, key_pool, scores, cfg, row0, n_rows, score_stride,
-                                         span, dense_limit);
+    ares_q4_block_scores_weighted(const Q4AttnRow* attn_rows, const float* u, const float* weights,
+                                  const uint32_t* key_table, const uint8_t* key_pool, float* scores,
+                                  uint64_t cfg, uint32_t row0, uint32_t n_rows, uint32_t score_stride,
+                                  uint32_t span, uint32_t dense_limit) {
+    q4_block_scores<Q4_SCORE_ROWS, true>(attn_rows, u, weights, key_table, key_pool, scores, cfg, row0, n_rows,
+                                        score_stride, span, dense_limit);
 }
 
 ARES_KERNEL __launch_bounds__(256)
-    ares_q4_block_scores_row_weighted(const Q4AttnRow* attn_rows, const float* u, const float* weights, const uint32_t* key_table,
-                                      const uint8_t* key_pool, float* scores, uint64_t cfg, uint32_t row0, uint32_t n_rows,
-                                      uint32_t score_stride, uint32_t span, uint32_t dense_limit) {
+    ares_q4_block_scores_row_weighted(const Q4AttnRow* attn_rows, const float* u, const float* weights,
+                                      const uint32_t* key_table, const uint8_t* key_pool, float* scores,
+                                      uint64_t cfg, uint32_t row0, uint32_t n_rows, uint32_t score_stride,
+                                      uint32_t span, uint32_t dense_limit) {
     q4_block_scores<1, true>(attn_rows, u, weights, key_table, key_pool, scores, cfg, row0, n_rows, score_stride,
                              span, dense_limit);
 }

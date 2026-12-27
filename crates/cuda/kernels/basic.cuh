@@ -92,9 +92,10 @@ ARES_KERNEL ares_rms_norm_f32(const float* x, const float* weight, float* y, uin
 
 // Layer norm of rows of `n` f32 values with weight and bias, `y` may be `x`; the mean and variance
 // in f32: Muse Glimmer's norm in front of its image tower's blocks (`v.pre_ln`), and the norm of
-// what an indexer's queries are made of (Mistral 5 Nano). The sums are of the values less the row's first value, which is exact for values near
-// it, so that a row far from zero keeps the digits of its spread: a mean of 300 is off by up to
-// half its last place (1.5e-5), which a value one away from it would carry as a part in 6e4.
+// what an indexer's queries are made of (Mistral 5 Nano). The sums are of the values less the
+// row's first value, which is exact for values near it, so that a row far from zero keeps the
+// digits of its spread: a mean of 300 is off by up to half its last place (1.5e-5), which a value
+// one away from it would carry as a part in 6e4.
 // One block per row, the row in shared memory (`n` floats, the launch's dynamic shared memory);
 // `n` a multiple of 4.
 ARES_KERNEL ares_layer_norm_f32(const float* x, const float* weight, const float* bias, float* y, uint32_t n,
