@@ -923,7 +923,7 @@ class Cleaner:
 
 # Minutes of each stage, whole and short. Measured with 16 threads and an RTX 4070; a 2080 Ti's benches take little longer,
 # since most of them run for a fixed time or a fixed number of launches.
-TAKES = {"facts": (0, 0), "build": (15, 15), "correct": (15, 4), "benches": (8, 2), "model": (5, 1), "strata": (20, 8), "pack": (0, 0)}
+TAKES = {"facts": (0, 0), "build": (15, 15), "correct": (20, 5), "benches": (8, 2), "model": (5, 1), "strata": (20, 8), "pack": (0, 0)}
 DOES = {
     "facts": "the card, the driver, the toolkit, the CPU, the RAM and the commit",
     "build": "the server, the benches and the tests for class 7.5 (only the first time)",
@@ -944,7 +944,7 @@ def show_plan(kit, stages, args):
         total += 0 if skipped else takes
         when = "skipped, no --" + stage if skipped else f"about {takes} min" if takes else "seconds"
         print(f"  {stage:<8} {when:<22} {DOES[stage]}")
-    print(f"\n  together about {total} minutes. It can be stopped with Ctrl-C and goes on with the same command.")
+    print(f"\n  together about {total} minutes on a fast machine. It can be stopped with Ctrl-C and goes on with the same command.")
     print(f"  It writes into {kit.out} and into cargo's target folder {kit.target}\n  (about 12 GB in all), nowhere else. It needs no root, downloads no model and sends nothing.")
     print("  Close what uses the card (browser, games, other engines) before the stages benches and model.\n", flush=True)
 
