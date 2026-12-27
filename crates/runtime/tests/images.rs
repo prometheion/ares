@@ -34,7 +34,10 @@ const END: u32 = 902;
 
 /// A model of words and images: `w` is a token, `[s nx ny]` an image of seed
 /// `s` with `nx x ny` rows between its two markers.
-struct Pictures;
+struct Pictures {
+    /// The rows a smaller piece of prompt is a whole number of; pieces have 64 rows then, else 8.
+    tiles: u32,
+}
 
 impl Model for Pictures {
     fn card(&self) -> ModelCard {
@@ -112,7 +115,11 @@ impl Model for Pictures {
     }
 
     fn prompt_rows(&self) -> u32 {
-        8
+        if self.tiles > 0 { 64 } else { 8 }
+    }
+
+    fn piece_multiple(&self) -> u32 {
+        self.tiles
     }
 
     fn logit_rows(&self) -> u32 {
@@ -151,6 +158,8 @@ struct Seen {
     jobs: u32,
     /// Steps paused between their pieces.
     paused: u32,
+    /// The rows of each segment of every step.
+    steps: Vec<Vec<u32>>,
 }
 
 /// Per slot: the rotary position the next cell must have, and where.
@@ -252,6 +261,7 @@ impl Executor for Checker {
         // The rows are checked in every piece; only the last one moves the positions on.
         let kept = self.next.clone();
         let mut seen = self.seen.lock().unwrap();
+        seen.steps.push((0..view.segments()).map(|s| view.segment(s).n_rows).collect());
         // Which rows take staged rows.
         let mut staged: HashMap<u32, [f32; 4]> = HashMap::new();
         for i in 0..view.image_runs() {
@@ -348,6 +358,15 @@ fn runtime_with(
     config: impl FnOnce(RuntimeConfig) -> RuntimeConfig,
     checker: impl FnOnce(Checker) -> Checker,
 ) -> (Runtime, Arc<Mutex<Seen>>) {
+    runtime_of(Pictures { tiles: 0 }, stage_rows, config, checker)
+}
+
+fn runtime_of(
+    model: Pictures,
+    stage_rows: usize,
+    config: impl FnOnce(RuntimeConfig) -> RuntimeConfig,
+    checker: impl FnOnce(Checker) -> Checker,
+) -> (Runtime, Arc<Mutex<Seen>>) {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let config = config(RuntimeConfig {
         pages: 256,
@@ -358,7 +377,7 @@ fn runtime_with(
         ..RuntimeConfig::default()
     });
     let executor = checker(Checker::new(stage_rows, seen.clone()));
-    (Runtime::start(Arc::new(Pictures), Box::new(executor), config).unwrap(), seen)
+    (Runtime::start(Arc::new(model), Box::new(executor), config).unwrap(), seen)
 }
 
 fn ask(runtime: &Runtime, prompt: &str, tokens: u32) -> Run {
@@ -467,6 +486,45 @@ fn a_paused_step_stages_its_image_rows_again_after_the_store_let_them_go() {
     assert!(seen.complaints.is_empty(), "{:#?}", seen.complaints);
     assert!(seen.paused >= 2, "{} pauses", seen.paused);
     assert_eq!(seen.passes, 2, "the paused step's rows were held for it, not computed again");
+    drop(seen);
+    runtime.shutdown();
+}
+
+/// A short prompt beside a long one makes their step small only when it can end in it: not while
+/// an image of it is not computed, and at once in the step whose tower pass computed the last.
+#[test]
+fn a_prompt_that_waits_for_an_image_does_not_make_the_shared_step_small() {
+    let (runtime, seen) = runtime_of(
+        Pictures { tiles: 8 },
+        64,
+        |config| config,
+        |mut checker| {
+            checker.piece = Duration::from_millis(3);
+            checker
+        },
+    );
+    let request = |prompt: String| GenerateRequest {
+        lora: None,
+        model: "pictures".into(),
+        prompt: Prompt::Text(prompt),
+        sampling: Sampling::default(),
+        max_tokens: Some(1),
+        ..common::request("", None)
+    };
+    let long = start(&runtime, request(vec!["w"; 3000].join(" "))).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while seen.lock().unwrap().steps.len() < 2 {
+        assert!(std::time::Instant::now() < deadline, "the long prompt never ran");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    // The tower computes one image a step: 8 of the 12 rows come before the second.
+    start(&runtime, request("w w [1,1,2] w [2,1,2] w".into())).unwrap().finish();
+    long.finish();
+    let seen = seen.lock().unwrap();
+    assert!(seen.complaints.is_empty(), "{:#?}", seen.complaints);
+    let shared: Vec<u32> =
+        seen.steps.iter().filter(|rows| rows.len() == 2).map(|rows| rows.iter().sum()).collect();
+    assert_eq!(shared, [64, 8], "{:?}", seen.steps);
     drop(seen);
     runtime.shutdown();
 }

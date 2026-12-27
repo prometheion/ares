@@ -1263,6 +1263,7 @@ fn engine(args: &Args, spread: &Spread, window: u32) {
         pipeline_rows: args.pipeline_rows,
         profile: args.profile.then(|| profile.clone()),
         graphs: !args.launches,
+        gangs: ares_gpu::Gangs::Measured,
         trees: !args.no_trees,
         // A qwen35 model's attention reads every cell: its K and V stay in VRAM.
         lora: None,

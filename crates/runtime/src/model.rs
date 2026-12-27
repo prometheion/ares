@@ -897,6 +897,14 @@ pub trait Model: Send + Sync + 'static {
         self.max_rows()
     }
 
+    /// The rows a piece of prompt that is cut to its time bound is a whole number of
+    /// ([`crate::RuntimeConfig::piece_ms`]), where the model's prompt kernels take any such
+    /// number from two on at about one price a row (one alone costs more a row, under a split
+    /// about 1.5 times as much). 0, the default: a piece too dear is halved.
+    fn piece_multiple(&self) -> u32 {
+        0
+    }
+
     /// The most rows of one step whose logits can be wanted: every row of a
     /// generating sequence (its newest token and its drafts) and the last
     /// row of a prompt.
