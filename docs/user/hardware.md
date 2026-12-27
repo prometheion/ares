@@ -98,10 +98,11 @@ much as one that finished. The whole list of what to run, and what to send back,
 
 **Intel and integrated GPUs are tried on one device only**, the integrated GPU of a Core Ultra 5
 235HX (Arrow Lake) with Mesa's driver: Qwen3.5-0.8B, the 27B in 2 bits and Qwen4 35B-A3B at IQ3_XXS
-load there without another GPU and answer right, at the speed of their memory
+load there without another GPU and answer right. On that device the 27B reads its weights at
+21 GB/s, where a plain read of the memory runs at 55 to 61 GB/s
 ([the measurements](../dev/experiments/vulkan-integrated.md)). Intel's cards and AMD's integrated
-GPUs take the same paths and have run nothing yet; reports are welcome
-([self-check.md](self-check.md)).
+GPUs have run nothing yet; reports are welcome ([self-check.md](self-check.md)). AMD's integrated
+GPUs share the pool of memory and the bound of a step, and take the kernels that AMD's cards take.
 
 **Devices.** A load without `--devices` takes the discrete GPUs when there is one, and leaves out
 an integrated GPU next to it (the one in most desktop processors), with a log line. A device that

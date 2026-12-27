@@ -36,7 +36,7 @@ the release's notes.
 - `--vram` caps Vulkan devices too (#532)
 - Chat templates may use most of what other models' templates do (slices with any bounds, `%`, `range`, `strftime_now`, `break`, `set` blocks, many filters), and one that would run without end, fill the memory or crash the server ends with an error (#547)
 - Without `--drafters` the first load measures the MTP block, DFlash2, both and none and keeps the fastest; Muse Glimmer drafts with DFlash2 by default (#519)
-- Models run on an integrated GPU alone through Vulkan, tried on an Intel Arrow Lake: its RAM is counted once, and prompts are read in steps no driver ends (#0)
+- Models run on an integrated GPU alone through Vulkan, tried on an Intel Arrow Lake: its RAM is counted once, and prompts are read in steps of about 5 s at most, as measured at load (#0)
 
 ### Performance
 
@@ -56,7 +56,7 @@ the release's notes.
 - On Vulkan a mixture's reply beside idle conversations that fill VRAM is 5 to 8 % faster: the idle ones make room for it (#551)
 - Muse Glimmer writes faster with its DFlash2 drafter, 6 to 53 % by text with UD-Q4_K_XL on a tensor split over two cards (#549)
 - `--generation-floor` is 15 tokens/s by default, not 20: a 27K prompt beside a reply is read 11 to 17 % sooner on two dense models, and the reply writes slower meanwhile (#553)
-- On Intel's GPUs the weight kernels run in the subgroups that spare their registers: replies 2 to 5 times faster on the one tried, and dense models that did not load do (#0)
+- On Intel's GPUs the weight kernels run in the subgroups that spare their registers: Qwen3.5-0.8B replies 3 times as fast on the one tried, and the 27B in 2 bits, which did not load, does (#0)
 - On one NVIDIA card dense models in small i-quants (`IQ2_XXS`, `IQ3_XXS`) read prompts faster: with a `--context` that leaves about 250 MiB free Muse Glimmer 17 to 19 % and the 27B 8 to 14 % on an RTX 4070, without one 5 % and 3 to 7 % (#571)
 - On several NVIDIA cards dense models read prompts 5 to 18 % faster alone, and four at once 2 to 10 % sooner, where the context leaves 120 to 240 MiB free on each card (#571)
 - Prompts of 27K tokens of the 27B on one NVIDIA card about 6 % faster at the same step, part of the gain above: no rest of a step reads the context alone (#571)

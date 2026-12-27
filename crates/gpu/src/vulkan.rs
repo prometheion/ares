@@ -852,7 +852,6 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         Ok(())
     }
 
-    /// Not measured: the device chose its path at load (`Kernels::prefill_path`).
     /// Measured on a device whose decode kernels run in narrow warps (`kernels/paths.rs`); the
     /// others choose their path from their rates at load.
     fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice> {

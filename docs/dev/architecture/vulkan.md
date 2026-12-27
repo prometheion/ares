@@ -52,12 +52,13 @@ batches of 256 and answered garbage (a 64-row step takes 18.8 s there).
   the 16-command cap until the current run has a measured batch: a prompt step after light decode
   steps would otherwise go out in batches of 256 at the decode's cost.
 - **A step of a prompt takes at most 5 s on unified memory** (`RuntimeConfig::longest_step`,
-  `rows_in_reach` in `crates/runtime/src/conductor/measure.rs`, #255): the measurement at load climbs
-  from 16 rows by doublings to the first size that passes the bound, so none of its steps takes more
-  than twice as long, and prompts are read in steps of the size before. The log names them. A
-  mixture is bound too: its step goes out layer by layer, so no driver ends it, but it holds the
-  other requests as long, and a row of the 35B costs 21 ms in a step of 128 and 19 in one of 1024.
-  Cards have no bound: what takes a mixture's step seconds there is the drive.
+  `rows_in_reach` in `crates/runtime/src/conductor/measure.rs`, #255): it is measured at the start
+  of a context and does not follow its depth, and it never goes below 16 rows (`FEWEST_BOUND`). The
+  measurement climbs from 16 rows by doublings to the first size that passes the bound, so none of
+  its steps takes more than twice as long, and prompts are read in steps of the size before. The
+  log names them. A mixture is bound too: its step goes out layer by layer, so no driver ends it,
+  but it holds the other requests as long, and a row of the 35B costs 21 ms in a step of 128 and 19
+  in one of 1024. Cards have no bound: what takes a mixture's step seconds there is the drive.
 - Not covered: one command that alone outlasts the timeout. The load warns when a measured step
   takes 5 s or more all the same (`long_step_warning` in `crates/server/src/load/start.rs`).
 
@@ -190,7 +191,7 @@ decode kernels, written for the 32 lanes of a cluster, spilled hundreds of them.
 | Switch | Effect |
 | --- | --- |
 | `ARES_TEST_VULKAN_SUBGROUP=<n>` | require width `n` in every pipeline where the device can run it (devices that cannot are skipped; 16 and 64 on NVIDIA); also on a one-width device, so the required-width path runs there. 16 or 8 on a device with narrow warps is the width of the kernels that have the form, whatever the statistics say; the others keep 32 |
-| `ARES_TEST_VULKAN_NO_DOUBLES=1` | hide `shaderFloat64`, so the sampler runs on its doubles made of integers |
+| `ARES_TEST_VULKAN_NO_DOUBLES=1` | hide `shaderFloat64`, so the sampler runs on its doubles made of 64-bit integers |
 | `ARES_TEST_VULKAN_PLAIN=1` | hide the cooperative matrices, so the paths without them run |
 | `ARES_TEST_VULKAN_CHECK_MATRICES=1` | check the cooperative matrices against the host at load on every device, also where the gate trusts the driver, so the check runs on the cards there are (`ares_vulkan::check_cooperative_matrices`) |
 | `ARES_TEST_VULKAN_DEVICE=<name>` | pick a device by name; also lists CPU devices, which the engine never uses (lavapipe: width 8 by default, 4 or 16 with `LP_NATIVE_VECTOR_WIDTH`, never 32, and 32 KiB of shared memory, so it runs only the first kernels; tests that need more skip it with the reason) |
@@ -771,11 +772,12 @@ The code is CUDA's operation for operation, except:
 | No 64-bit atomics: each vocabulary chunk writes its best score or sums to scratch, the next kernel reduces; a row's state is 128 bytes | optional on Vulkan |
 | Subgroup operations of any reported width (8 or more), shared memory for one value per subgroup; 64-bit maxima and sums through 32-bit halves or 16-bit limbs | no 64-bit subgroup types needed |
 | Single and double division corrected to the correctly rounded quotient (`div_rn`, `ddiv`); every operation `precise` | a shader's division is only within a few ulp; nothing may fuse |
-| `double` where the reference uses IEEE doubles (entropy and deviation of a set, dynamic temperature, mirostat's limit and exponent, the log of a probability's divisor) | `shaderFloat64`, or doubles made of 32-bit integers where the device has none |
+| `double` where the reference uses IEEE doubles (entropy and deviation of a set, dynamic temperature, mirostat's limit and exponent, the log of a probability's divisor) | `shaderFloat64`, or doubles made of 64-bit integers where the device has none |
 
 - **A device without `shaderFloat64`** (Intel's Xe GPUs) runs the same kernels with doubles made of
-  integers (`shaders/soft_double.glsl`; the shaders name the operations of `sample_double.glsl` and are
-  built twice). Every operation rounds as IEEE does, so a seed gives the same text there: the 1312 rows
+  64-bit integers (`shaders/soft_double.glsl`; the shaders name the operations of
+  `sample_double.glsl` and are built twice). Every operation rounds as IEEE does, so a seed gives the
+  same text there: the 1312 rows
   above are bit for bit the host's on an Arrow Lake iGPU, and `src/soft_double.rs` holds the same
   algorithm to the processor's doubles on the host. Taking those values to the CPU was the alternative;
   the few operations a row needs cost less than the wait for the host. A greedy row took 1.0 ms on that
