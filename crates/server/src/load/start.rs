@@ -25,6 +25,9 @@ pub(crate) struct Engine {
     pub window: u32,
     /// The most rows of a step; 0 for the model's own.
     pub max_rows: u32,
+    /// The rows a prompt read alone takes a step whatever it costs
+    /// ([`RuntimeConfig::lone_rows`]); 0 for all.
+    pub lone_rows: u32,
     /// The tokens of context, for the advice when an estimate was too low.
     pub context: u32,
     /// The loader measures the price of a step itself once the model serves
@@ -68,6 +71,7 @@ where
         cache_ram: budget.cache_ram(),
         ssd: budget.ssd.clone(),
         max_rows: engine.max_rows,
+        lone_rows: engine.lone_rows,
         warm_up_prices: !engine.prices_later,
         longest_step: devices.iter().any(shares_the_ram::<D::Gpu>).then_some(LONGEST_STEP),
         max_request_context: options.max_request_context,

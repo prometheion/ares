@@ -156,6 +156,11 @@ impl<'a> Estimate<'a> {
         self.architecture
     }
 
+    /// The model's tensors by role.
+    pub(super) fn tensors(&self) -> &Tensors<'a> {
+        &self.tensors
+    }
+
     /// The model's shape, as the pipeline reads it.
     pub fn shape(&self) -> &Shape {
         &self.shape

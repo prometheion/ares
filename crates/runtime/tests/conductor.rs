@@ -1215,6 +1215,140 @@ fn pieces_of(rt: &Runtime, steps: &Steps, prompt: &str) -> Vec<u32> {
     rows
 }
 
+/// A piece of prompt beside a reply is the largest whole number of the model's tiles that fits
+/// the time bound, and not half of a step that does not: with 20 us a row 1024 rows take 20 ms
+/// and 768 take 15, over a bound of 14, and 640 fit it with 13.
+#[test]
+fn a_piece_beside_a_reply_is_as_many_tiles_as_fit_its_time() {
+    for (multiple, piece) in [(128, 640), (0, 512)] {
+        let steps: Steps = Arc::default();
+        let model = model(|c| {
+            roomy(c);
+            c.max_rows = 1024;
+            c.piece_multiple = multiple;
+        });
+        let config = RuntimeConfig { piece_ms: 14.0, warm_up: true, ..config(false, 8192) };
+        let observer = watch(&steps);
+        let rt = runtime_with(&model, config, |e| {
+            e.with_pool(8192, 16)
+                .with_record_cost(|record| Duration::from_micros(20 * u64::from(record.rows())))
+                .with_observer(observer)
+        });
+        let generating = start(&rt, request(&Rng(21).prompt(30), None)).unwrap();
+        generating.wait_for_text(20);
+        let rows = pieces_of(&rt, &steps, &Rng(22).prompt(12_000));
+        // The next size up is tried once, where it was never measured.
+        let usual = rows.iter().filter(|rows| **rows == piece).count();
+        assert!(usual + 2 >= rows.len(), "tiles of {multiple}: {rows:?}");
+        assert!(rows.iter().all(|rows| *rows <= piece + 128), "tiles of {multiple}: {rows:?}");
+    }
+}
+
+/// A prompt read alone takes the widest step, or where the loader chose that width itself as many
+/// tiles as fit its bound, and never fewer rows than it named: with 20 us a row 1024 rows take
+/// 20 ms and 768 take 15, over a bound of 14, and 640 fit it with 13; with 60 us 512 take 31 ms
+/// and go all the same. A request that comes meanwhile waits for the step.
+#[test]
+fn a_prompt_alone_takes_a_wider_step_only_within_its_time() {
+    for (us, lone_rows, widest) in [(20, 0, 1024), (20, 512, 640), (60, 512, 512)] {
+        let steps: Steps = Arc::default();
+        let model = model(|c| {
+            roomy(c);
+            c.max_rows = 1024;
+            c.piece_multiple = 128;
+        });
+        let config =
+            RuntimeConfig { lone_rows, lone_ms: 14.0, warm_up: true, ..config(false, 8192) };
+        let observer = watch(&steps);
+        let rt = runtime_with(&model, config, |e| {
+            e.with_pool(8192, 16)
+                .with_record_cost(move |record| {
+                    Duration::from_micros(us * u64::from(record.rows()))
+                })
+                .with_observer(observer)
+        });
+        let rows = pieces_of(&rt, &steps, &Rng(23).prompt(12_000));
+        // The next size up is tried once, where it was never measured.
+        let usual = rows.iter().filter(|r| **r == widest).count();
+        assert!(usual > 1 && usual + 1 >= rows.len(), "{us} us a row, {lone_rows}: {rows:?}");
+        assert!(rows.iter().all(|r| *r <= widest + 128), "{us} us a row, {lone_rows}: {rows:?}");
+    }
+}
+
+/// A short prompt that comes while a long one is read shares a step of only the rows it needs,
+/// where the model's smaller steps cost little more a row: 30 rows in 128, and not in the 640 that
+/// fit the time bound, whose rest the long prompt would fill. The long one then goes on alone in
+/// its widest steps.
+#[test]
+fn a_short_prompt_does_not_wait_for_the_rows_of_the_long_one_beside_it() {
+    for (multiple, shared) in [(128, 128), (0, 512)] {
+        let steps: Arc<Mutex<Vec<Vec<u32>>>> = Arc::default();
+        let model = model(|c| {
+            roomy(c);
+            c.max_rows = 1024;
+            c.piece_multiple = multiple;
+        });
+        let config = RuntimeConfig { piece_ms: 14.0, warm_up: true, ..config(false, 8192) };
+        let seen = steps.clone();
+        let rt = runtime_with(&model, config, |e| {
+            e.with_pool(8192, 16)
+                .with_record_cost(|record| Duration::from_micros(20 * u64::from(record.rows())))
+                .with_observer(move |record: &ares_runtime::RecordView<'_>| {
+                    let rows = (0..record.segments()).map(|i| record.segment(i).n_rows);
+                    seen.lock().unwrap().push(rows.collect());
+                })
+        });
+        let before = steps.lock().unwrap().len();
+        let long = start(&rt, request(&Rng(24).prompt(30_000), Some(1))).unwrap();
+        while steps.lock().unwrap().len() < before + 3 {
+            std::thread::yield_now();
+        }
+        start(&rt, request(&Rng(25).prompt(30), Some(1))).unwrap().finish();
+        long.finish();
+        let steps = steps.lock().unwrap();
+        let both = steps[before..].iter().position(|rows| rows.len() == 2).expect("a shared step");
+        let steps = &steps[before + both..];
+        assert_eq!(steps[0].iter().sum::<u32>(), shared, "tiles of {multiple}: {:?}", steps[0]);
+        assert!(steps[1..].iter().any(|rows| rows == &[1024]), "tiles of {multiple}: {steps:?}");
+    }
+}
+
+/// A long prompt of a better priority than a short one that waits is read in full pieces: the
+/// planner gives it every row, so a step as small as the short one needs would only slow it. The
+/// short one gets its rows once the long one leaves some.
+#[test]
+fn a_short_prompt_of_a_worse_priority_does_not_make_the_steps_of_a_long_one_small() {
+    let steps: Arc<Mutex<Vec<Vec<u32>>>> = Arc::default();
+    let model = model(|c| {
+        roomy(c);
+        c.max_rows = 1024;
+        c.piece_multiple = 128;
+    });
+    let config = RuntimeConfig { piece_ms: 14.0, warm_up: true, ..config(false, 8192) };
+    let seen = steps.clone();
+    let rt = runtime_with(&model, config, |e| {
+        e.with_pool(8192, 16)
+            .with_record_cost(|record| Duration::from_micros(20 * u64::from(record.rows())))
+            .with_observer(move |record: &ares_runtime::RecordView<'_>| {
+                let rows = (0..record.segments()).map(|i| record.segment(i).n_rows);
+                seen.lock().unwrap().push(rows.collect());
+            })
+    });
+    let before = steps.lock().unwrap().len();
+    let ranked = |prompt: &str, priority| GenerateRequest { priority, ..request(prompt, Some(1)) };
+    let long = start(&rt, ranked(&Rng(24).prompt(30_000), -1)).unwrap();
+    while steps.lock().unwrap().len() < before + 3 {
+        std::thread::yield_now();
+    }
+    start(&rt, ranked(&Rng(25).prompt(30), 0)).unwrap().finish();
+    long.finish();
+    let steps = steps.lock().unwrap();
+    let rows: Vec<u32> = steps[before..].iter().map(|rows| rows.iter().sum()).collect();
+    assert!(rows.iter().filter(|rows| (512..1024).contains(*rows)).count() > 10, "{rows:?}");
+    // The end of the long prompt, and the short one if it is not in that step.
+    assert!(rows.iter().filter(|rows| **rows < 512).count() <= 2, "{rows:?}");
+}
+
 #[test]
 fn what_a_cell_costs_the_rounds_does_not_halve_the_steps_of_a_prompt() {
     // The turns of agents: 800 rows each on top of 2000 cells the cache has. 128

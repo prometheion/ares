@@ -20,15 +20,16 @@ use ares_gpu::{
     Plan as _, PlanBuffers as _, PlanConfig as _, Planner as _, Stream as _,
 };
 use ares_gpu::{
-    CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS, EmbedRows, Gpu, IndexerShape,
-    KeyFormat, ListHandOver, OutputGate, Precision, PushSlot, RopeParams, SelectionRule,
-    StateFormat, StepDims, Wire,
+    CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS, EmbedRows, GANG_MIN_ROWS,
+    GANG_STATUS_STUCK, Gangs, Gpu, IndexerShape, KeyFormat, ListHandOver, OutputGate, Precision,
+    PushSlot, RopeParams, SelectionRule, StateFormat, StepDims, Wire,
 };
 use ares_runtime::{GraphCounts, Links, Logits, ModelError, PinnedRam, Split};
 
 use super::choose::{Balance, LayoutReport, Layouts};
 use super::load::{DeviceWeights, LoadOptions, Mat, MixerW, read_matrix};
 use super::placement::Placement;
+use super::steps::{group_rows, most_groups};
 use crate::blocks::rows::{self, EmbeddingReport, HostTable, Stage};
 use crate::pipeline::Shape;
 use crate::pipeline::{DraftBlock, Tensors};
@@ -158,8 +159,10 @@ pub struct Options {
     /// step of at least twice as many certain rows is cut into groups of this
     /// size, and the devices work on different groups of the step at once.
     /// Under a tensor split, a step of more certain rows than this is cut
-    /// into groups of this size, and a group's partial results travel while
-    /// the device computes the next group. 0 keeps every step whole.
+    /// into two groups of this size or, for a wider step, of up to twice as
+    /// many rows, and a group's partial results travel while the device
+    /// computes the next group (`dense/steps.rs`, `group_rows`). 0 keeps every
+    /// step whole.
     ///
     /// The default of 256 is a measurement on compute capabilities 8.6 and
     /// 8.9 (RTX 3060 and RTX 4070, Qwen3.8-27B: 128 rows read a prompt 25 %
@@ -175,6 +178,10 @@ pub struct Options {
     /// tool of the tests and of `qwen35_run --launches`, which hold the graphs to the bits of
     /// the launches.
     pub graphs: bool,
+    /// Which products of wide steps take the kernels that decode a weight once a launch
+    /// (`ares_cuda::Kernels::measure_gangs`). The server always runs the measured choice; all and
+    /// none are a tool of the tests, which hold the two to the same bits.
+    pub gangs: Gangs,
     /// The LoRA adapters loaded with the model (llama.cpp's GGUF adapters).
     pub lora: Option<Arc<crate::lora::LoraSet>>,
     /// Pages of the pool of K/V and keys as the runtime lays it out (`DeviceContext::pages`):
@@ -218,6 +225,7 @@ impl Default for Options {
             pipeline_rows: 256,
             profile: None,
             graphs: true,
+            gangs: Gangs::default(),
             lora: None,
             pool_pages: 0,
             near_pages: None,
@@ -845,11 +853,8 @@ impl<B: Gpu> Part<B> {
         // change the text; prompts are read in groups under a split
         // (`Part::plan_groups`) and in whole steps otherwise.
         let decode_rows = 1;
-        let prompt_rows = match (placement.split, opts.pipeline_rows) {
-            (Split::Single, _) | (_, 0) => opts.max_rows,
-            (Split::Layer, per) if opts.max_rows < 2 * per => opts.max_rows,
-            (_, per) => per.min(opts.max_rows),
-        };
+        let prompt_rows =
+            group_rows(placement.split, opts.pipeline_rows, opts.max_rows).unwrap_or(opts.max_rows);
         let layers = B::LayerKernels::load(kernels)?;
         let w = DeviceWeights::load(
             device,
@@ -868,6 +873,8 @@ impl<B: Gpu> Part<B> {
                 precision: opts.precision,
                 decode_rows,
                 prompt_rows,
+                step_rows: opts.max_rows,
+                gangs: opts.gangs,
                 merged: placement.split == Split::Tensor && placement.n_devices() > 1,
             },
             balance,
@@ -1079,10 +1086,7 @@ impl<B: Gpu> Part<B> {
         // The marks of a step of a prompt, where the part holds the output head: a block's of
         // each group under a layer split, a block's under a tensor split (whose groups go
         // through each block together) or on one device.
-        let groups = match (placement.split, opts.pipeline_rows) {
-            (Split::Single, _) | (_, 0) => 1,
-            (_, per) => opts.max_rows.div_ceil(per) as usize,
-        };
+        let groups = most_groups(placement.split, opts.pipeline_rows, opts.max_rows).0 as usize;
         let progress_marks = if w.head.is_some() { w.blocks.len() * groups } else { 0 };
         let progress = progress::Progress::new(device, progress_marks)?;
         // The indexer's tables and kept keys, where a block of this part has an indexer.
@@ -1431,6 +1435,12 @@ impl<B: Gpu> Part<B> {
                 self.status_host[2],
                 self.status_host[3],
             ]);
+            if status & GANG_STATUS_STUCK != 0 {
+                return Err(invalid(
+                    "a product of the last step waited in vain for the blocks that decode its \
+                     weights (ares_cuda::GANG_STATUS_STUCK); its results are wrong",
+                ));
+            }
             if status != 0 {
                 return Err(invalid(format!(
                     "the K/V writer reported status {status:#x} in the last step \
@@ -1800,18 +1810,8 @@ impl<B: Gpu> Part<B> {
     fn plan_groups(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
         self.groups.clear();
         let n = env.dims.n_rows;
-        // A layer split hands over groups of `pipeline_rows` rows once there
-        // are two full ones; a tensor split cuts any step of more rows. The
-        // groups are full ones and a rest, not equal parts, so that all rows
-        // but the rest run at the size the parameter names: the tensor-core
-        // kernels are sensitive to it (Qwen3.8-27B on an RTX 4070 with an
-        // RTX 3060, the only cards measured: a prompt in groups of 171 rows
-        // is read at 1007 tokens per second and in groups of 256 at 1464).
-        let per = match (self.split, self.opts.pipeline_rows) {
-            (_, 0) | (Split::Single, _) => return Ok(()),
-            (Split::Layer, per) if n >= 2 * per => per,
-            (Split::Tensor, per) if n > per => per,
-            _ => return Ok(()),
+        let Some(per) = group_rows(self.split, self.opts.pipeline_rows, n) else {
+            return Ok(());
         };
         if env.segments.iter().any(|s| !s.direct) {
             return Ok(());
@@ -2034,7 +2034,8 @@ impl<B: Gpu> Part<B> {
     }
 
     fn finish(&mut self, env: &StepEnv<'_, B>) -> Result<(), ModelError> {
-        if self.attention.is_some() {
+        // The writers of K and V report there, and the products of wide steps.
+        if self.attention.is_some() || env.dims.n_rows >= GANG_MIN_ROWS {
             // SAFETY: the pinned word lives as long as the part and is read
             // only after the step has run.
             unsafe {

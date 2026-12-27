@@ -23,13 +23,13 @@ use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::GpuDevice;
 use ares_model::dense::{
-    Dense, EmbeddingReport, Estimate, Footprint, Options, Placement, Spread, checkpoint_bytes,
-    draft_window_limit, fit_shares,
+    Dense, EmbeddingReport, Estimate, Footprint, Options, Placement, Spread, WIDE_ROWS,
+    checkpoint_bytes, draft_window_limit, fit_shares, may_gain, wide_steps,
 };
 use ares_model::mixture::MixtureGpu;
 use ares_model::pipeline::Shape;
 use ares_model::vision::{self, Projector};
-use ares_runtime::{Backend, Runtime, worth};
+use ares_runtime::{Backend, Runtime, RuntimeConfig, SsdConfig, worth};
 use ares_tokenizer::Tokenizer;
 
 use super::devices::{
@@ -41,7 +41,7 @@ use super::files::{
 use super::host_heap::{Booking, HeapCap};
 use super::phases::{self, Built, Pipeline, Placed};
 use super::products::{
-    dflash_layouts_line, layouts_line, mixer_reads_line, probes_line, products_line,
+    dflash_layouts_line, gangs_line, layouts_line, mixer_reads_line, probes_line, products_line,
 };
 use super::ram::{Budget, Rest};
 use super::start::Engine;
@@ -245,6 +245,18 @@ impl Pipeline for DenseLoad<'_> {
             let (context, why) = plan.context(options, &config, site, &known, &footprint, fit)?;
             (context, why, Near::all())
         };
+        // Wider steps for a prompt, from what the context leaves.
+        let pages = plan::pool_pages(context, parallel);
+        let on_cuda = |h: &Held| h.device.backend() == plan::Backend::Cuda.name();
+        let split_pays = held.iter().all(on_cuda);
+        let wide = plan.wide_steps(options, &known, &placement, (pages, near.pages), split_pays);
+        let wide = match wide {
+            Some(wide) if plan.widens(&devices, &known, &wide)? => Some(wide),
+            _ => None,
+        };
+        let narrow_rows = part_options.max_rows;
+        let max_rows = if wide.is_some() { WIDE_ROWS } else { narrow_rows };
+        let footprint = wide.map_or(footprint, |wide| wide.footprint);
         let (trained, file) = (config.n_ctx as u32, config.attention.rope.yarn);
         let scalable = config.rotates_whole_context();
         let served = super::served_context(options, trained, file, scalable);
@@ -271,6 +283,7 @@ impl Pipeline for DenseLoad<'_> {
         }
         let heap = plan.heap;
         drop(plan);
+        part_options.max_rows = max_rows;
         part_options.pool_pages = pages;
         part_options.near_pages = near.pages;
 
@@ -305,6 +318,7 @@ impl Pipeline for DenseLoad<'_> {
                 context,
                 window,
                 drafts,
+                lone_rows: if max_rows > narrow_rows { narrow_rows } else { 0 },
                 near,
                 footprint,
                 held,
@@ -329,6 +343,9 @@ struct DensePlaced<'a> {
     /// The rows of a sequence's window, and whether the model drafts.
     window: u32,
     drafts: bool,
+    /// The rows a prompt read alone takes a step whatever it costs, where the plan chose wider
+    /// ones ([`RuntimeConfig::lone_rows`]); 0: all.
+    lone_rows: u32,
     /// The first pages whose K and V stay in VRAM.
     near: Near,
     /// What each device was estimated to take.
@@ -360,6 +377,7 @@ impl Placed for DensePlaced<'_> {
             parallel,
             window: if self.drafts { self.window } else { 1 },
             max_rows: options.batch.unwrap_or(0),
+            lone_rows: self.lone_rows,
             context: self.context,
             prices_later: false,
         };
@@ -1189,6 +1207,183 @@ impl Planning<'_> {
     }
 }
 
+/// Steps of [`WIDE_ROWS`] rows as the plan's last word ([`Planning::wide_steps`]).
+struct Wide {
+    /// Whether every device has the room for them beside the context.
+    fits: bool,
+    /// What the engine locks to run with them, where the RAM it may lock is less.
+    short_of_ram: Option<ShortOfRam>,
+    /// What the devices take with them.
+    footprint: Vec<Footprint>,
+    /// What each takes more than with the steps planned before.
+    more: Vec<Bytes>,
+}
+
+/// What steps of [`WIDE_ROWS`] rows need of the host's RAM, and what there is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShortOfRam {
+    needs: Bytes,
+    more: Bytes,
+    /// The most the engine may take, its ordinary memory included.
+    limit: Bytes,
+}
+
+impl Planning<'_> {
+    /// What the devices take with steps of [`WIDE_ROWS`] rows for prompts, and whether that fits
+    /// beside `pages` pages of context (the K and V of the first `near` in VRAM, `None`: of
+    /// all), the sequences and the drafter. These steps come last: no context gives way for them,
+    /// named or not, so what a measurement finds never changes how much a server holds.
+    /// An operator who names the rows (`--ubatch-size`, or `--batch-size`) has what they name.
+    /// Nor may they make a load fail that has the RAM for narrower ones: they stage more rows,
+    /// and the checkpoints of a model with sliding windows grow with its rings.
+    ///
+    /// `split_pays`: whether a split over several devices of this backend was measured to read
+    /// prompts faster with them: CUDA's. On Vulkan the 27B read 8K tokens 35 % slower with them
+    /// (and Muse Glimmer 9 % faster), and no split was measured on HIP.
+    fn wide_steps(
+        &self,
+        options: &LoadOptions,
+        devices: &[DeviceFacts],
+        placement: &Placement,
+        (pages, near): (u32, Option<u32>),
+        split_pays: bool,
+    ) -> Option<Wide> {
+        let rows = self.part.max_rows;
+        let named = options.ubatch.is_some() || options.batch.is_some();
+        if named || rows >= WIDE_ROWS || (devices.len() > 1 && !split_pays) {
+            return None;
+        }
+        let part = Options { max_rows: WIDE_ROWS, ..self.part.clone() };
+        let sms = multiprocessors_of(devices);
+        let footprint = self.estimate.footprint(placement, &part, self.parallel, &sms);
+        let narrow = self.footprint_of(placement, devices);
+        let fixed = |f: &Footprint| f.fixed(self.parallel);
+        let more: Vec<Bytes> = footprint
+            .iter()
+            .zip(&narrow)
+            .map(|(wide, narrow)| Bytes(fixed(wide).saturating_sub(fixed(narrow))))
+            .collect();
+        let has_room = |(d, f): (&DeviceFacts, &Footprint)| {
+            self.vram_of(f, pages, near) <= d.room.saturating_sub(VRAM_HEADROOM)
+        };
+        let fits = devices.iter().zip(&footprint).all(has_room);
+        let page: u64 = footprint.iter().map(|f| f.per_page).sum();
+        let ram = |part: &Options| self.ram_to_run(options, placement, part, page);
+        let ((needs, transit), (now, _)) = (ram(&part), ram(self.part));
+        // As the budget has it (`Budget::cut_to`): the cap of the devices' host heap on Vulkan
+        // holds for what is page-locked, and what is in transit comes on top of it.
+        let (ram, _) = super::ram::lockable(options.ram, None);
+        let limit = self.heap.map_or(ram, |heap| ram.min(heap.cap + transit));
+        let short_of_ram = (needs > limit).then(|| ShortOfRam {
+            needs: Bytes(needs),
+            more: Bytes(needs.saturating_sub(now)),
+            limit: Bytes(limit),
+        });
+        Some(Wide { fits, short_of_ram, footprint, more })
+    }
+
+    /// The RAM the engine takes to run with the options `part`, as known before the model is
+    /// built ([`Budget::of`] counts it exactly after): the token embedding table and the staged
+    /// rows, the image tower's weights, the checkpoints the prompt cache always keeps, with
+    /// `--cache` what passes through RAM to the drive (`page`: a page over all devices), and
+    /// [`plan::RUN_RAM`] for the step buffers. And what of it is ordinary memory, not
+    /// page-locked: the checkpoints in transit to the drive and back ([`SsdConfig::transit_ram`]).
+    fn ram_to_run(
+        &self,
+        options: &LoadOptions,
+        placement: &Placement,
+        part: &Options,
+        page: u64,
+    ) -> (u64, u64) {
+        let drive = options.cache.is_some();
+        let checkpoint: u64 = (0..placement.n_devices())
+            .map(|d| checkpoint_bytes(self.estimate.shape(), placement, d, part))
+            .sum();
+        let through = |page| if drive { SsdConfig::planned_ram(checkpoint, page) } else { 0 };
+        let needs = self.estimate.pinned_table(placement, part)
+            + self.tower_ram
+            + checkpoint * u64::from(ares_runtime::floor_places(self.parallel, drive))
+            + through(page)
+            + plan::RUN_RAM;
+        (needs, through(0))
+    }
+
+    /// Whether prompts are read in the steps `wide` on `opened`: where these and the RAM have
+    /// the room.
+    /// Several devices read them faster so whatever the file (`dense/steps.rs` of `ares-model`:
+    /// more or larger groups overlap). One device is measured ([`wide_steps`]). Without the room
+    /// the log says what a smaller context would give, where the file may gain at all.
+    fn widens<D: GpuDevice>(
+        &self,
+        opened: &[D],
+        devices: &[DeviceFacts],
+        wide: &Wide,
+    ) -> Result<bool, LoadError> {
+        let rows = self.part.max_rows;
+        let more = on_devices(&wide.more, devices);
+        if !wide.fits {
+            if opened.len() > 1 || may_gain::<D::Gpu>(&self.estimate, &opened[0]) {
+                tracing::info!(
+                    "prompts: steps of {rows} rows; steps of {WIDE_ROWS} may read them faster and \
+                     take {more} more of VRAM, which the context does not leave: a smaller \
+                     --context does{}",
+                    self.context_beside(devices, wide)
+                        .map_or(String::new(), |tokens| format!(" (by estimate {tokens})"))
+                );
+            }
+            return Ok(false);
+        }
+        if let Some(ram) = wide.short_of_ram {
+            if opened.len() > 1 || may_gain::<D::Gpu>(&self.estimate, &opened[0]) {
+                tracing::info!(
+                    "prompts: steps of {rows} rows; steps of {WIDE_ROWS} may read them faster and \
+                     take {} more of RAM: the engine needs up to {} to run with them, and may \
+                     take {}",
+                    ram.more,
+                    ram.needs,
+                    ram.limit
+                );
+            }
+            return Ok(false);
+        }
+        if opened.len() > 1 {
+            tracing::info!(
+                "prompts: steps of {WIDE_ROWS} rows, in groups the devices work on side by side; \
+                 {more} more of VRAM than steps of {rows}"
+            );
+            return Ok(true);
+        }
+        let begun = Instant::now();
+        let measured =
+            wide_steps::<D::Gpu>(&self.estimate, &opened[0], rows).map_err(model_error)?;
+        let Some(steps) = measured else { return Ok(false) };
+        let pays = steps.pay(RuntimeConfig::default().lone_ms);
+        tracing::info!(
+            "prompts: steps of {} rows; the weight products of {rows} rows take {:.1} ms in steps \
+             of {rows} rows and {:.1} ms in steps of {WIDE_ROWS}, which take {more} more of VRAM \
+             (measured in {:.0} ms)",
+            if pays { WIDE_ROWS } else { rows },
+            steps.products_ms[0],
+            steps.products_ms[1],
+            begun.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(pays)
+    }
+
+    /// The most tokens of context that leave the room for `wide`, where all K and V lie in VRAM.
+    fn context_beside(&self, devices: &[DeviceFacts], wide: &Wide) -> Option<u32> {
+        let tokens =
+            plan::pool_tokens(self.pages_that_fit(devices, &wide.footprint), self.parallel);
+        (!self.kv_in_ram && tokens >= 1024).then_some(tokens / 1024 * 1024)
+    }
+}
+
+/// `bytes` of each of `devices`, for the log.
+fn on_devices(bytes: &[Bytes], devices: &[DeviceFacts]) -> String {
+    let each = bytes.iter().zip(devices);
+    join(each.map(|(bytes, d)| format!("{bytes} on device {}", d.ordinal)), " and ")
+}
+
 /// The attention blocks device `index` of `placement` holds heads of.
 fn attention_layers(config: &Shape, placement: &Placement, index: usize) -> u32 {
     let blocks = &placement.devices[index].blocks;
@@ -1574,6 +1769,9 @@ fn log_taken(
             )
         );
         tracing::info!("device {}: {}", h.device.ordinal(), layouts_line(layouts));
+        if let Some(line) = gangs_line(&layouts.gangs) {
+            tracing::info!("device {}: {line}", h.device.ordinal());
+        }
         if !layouts.probes.is_empty() {
             tracing::debug!("device {}: {}", h.device.ordinal(), probes_line(layouts));
         }
@@ -1837,6 +2035,171 @@ mod tests {
         let refused = outlook(&two, &tensor, plan::Backend::Vulkan).unwrap_err().to_string();
         assert!(refused.contains("tensor split is not built on Vulkan"), "{refused}");
         assert!(refused.contains("--split layer"), "{refused}");
+    }
+
+    /// Steps of 1024 rows take what the context leaves and nothing of it: a context that fills a
+    /// device, named or not, keeps every page and the steps their rows; so do rows the operator
+    /// names, and a split of a backend whose splits were not measured.
+    #[test]
+    fn wide_steps_take_only_what_the_context_leaves() {
+        use ares_model::qwen35::synthetic::{Shape as Made, Synthetic};
+        let path = std::env::temp_dir()
+            .join(format!("ares-server-dense-wide-{}.gguf", std::process::id()));
+        std::fs::write(&path, Synthetic::new(Made::served()).bytes()).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let config = planned(&gguf).unwrap();
+        // A named limit: the test does not depend on what this machine has free.
+        let options = LoadOptions { ram: Some(8 << 30), ..LoadOptions::new("dense.gguf") };
+        let asked = Asked::read(&gguf, &config, &options, false).unwrap();
+        let part = asked.part_options(&options).unwrap();
+        let plan = Planning {
+            tensor_split: true,
+            estimate: Estimate::for_options(&gguf, &part).unwrap(),
+            part: &part,
+            parallel: asked.parallel,
+            smallest: 1024,
+            kv_in_ram: false,
+            tower_ram: 0,
+            tower: None,
+            heap: None,
+        };
+        let one = plan.estimate.place(&Spread::Single, &part).unwrap();
+        let on = |room: u64| [DeviceFacts { room, ..device(None) }];
+        let room =
+            |options: &LoadOptions, devices: &[DeviceFacts], placement: &Placement, pages| {
+                plan.wide_steps(options, devices, placement, (pages, None), true)
+                    .filter(|wide| wide.fits)
+            };
+        let pages = plan::pool_pages(1024, asked.parallel);
+        let big = on(64 << 30);
+        let narrow = plan.footprint_of(&one, &big)[0];
+        let wide = room(&options, &big, &one, pages).expect("room on 64 GiB");
+        let (taken, more) = (plan.vram_of(&wide.footprint[0], pages, None), wide.more[0].0);
+        assert_eq!(taken, plan.vram_of(&narrow, pages, None) + more);
+        assert!(more > 0);
+
+        // Exactly the room, and a byte less.
+        assert!(room(&options, &on(taken + VRAM_HEADROOM), &one, pages).is_some());
+        assert!(room(&options, &on(taken + VRAM_HEADROOM - 1), &one, pages).is_none());
+        // All the pages that fit with steps of 512 rows: nobody named them and they stay.
+        let full = on(taken + VRAM_HEADROOM + 40 * narrow.per_page);
+        let fit = plan.pages_that_fit(&full, &plan.footprint_of(&one, &full));
+        assert!(fit > pages);
+        assert!(room(&options, &full, &one, fit).is_none());
+        // The context the log names leaves the room.
+        let wide = plan.wide_steps(&options, &full, &one, (fit, None), true).unwrap();
+        let less = plan.context_beside(&full, &wide).expect("a context of 1024 tokens or more");
+        let less = plan::pool_pages(less, asked.parallel);
+        assert!(less < fit && room(&options, &full, &one, less).is_some());
+
+        for named in [
+            LoadOptions { ubatch: Some(512), ..options.clone() },
+            LoadOptions { batch: Some(256), ..options.clone() },
+        ] {
+            assert!(room(&named, &big, &one, pages).is_none());
+        }
+
+        let spread = Spread::Layer(vec![0.5, 0.5]);
+        let split = plan.estimate.place(&spread, &part).unwrap();
+        let two = [big[0].clone(), DeviceFacts { ordinal: 1, ..big[0].clone() }];
+        assert_eq!(room(&options, &two, &split, pages).unwrap().more.len(), 2);
+        assert!(plan.wide_steps(&options, &two, &split, (pages, None), false).is_none());
+        let tight = [big[0].clone(), DeviceFacts { ordinal: 1, ..on(VRAM_HEADROOM)[0].clone() }];
+        assert!(room(&options, &tight, &split, pages).is_none(), "every device needs the room");
+    }
+
+    /// Steps of 1024 rows never make a load fail for RAM that steps of 512 have the RAM for: the
+    /// checkpoints of a model with sliding windows hold its rings, which grow with the step, and
+    /// so do the staged rows. A limit between the two keeps the narrow steps; so it is with
+    /// checkpoints on their way to a drive, and with an image tower in RAM.
+    #[test]
+    fn wide_steps_take_no_ram_the_engine_needs_to_run() {
+        use ares_model::muse_glimmer::synthetic::Shape as Made;
+        let path =
+            std::env::temp_dir().join(format!("ares-server-wide-ram-{}.gguf", std::process::id()));
+        let made = Made { n_ctx: 1 << 16, ..Made::small(&[true, false], 64) };
+        std::fs::write(&path, made.bytes()).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let config = planned(&gguf).unwrap();
+        let options = LoadOptions::new("dense.gguf");
+        let asked = Asked::read(&gguf, &config, &options, false).unwrap();
+        let part = asked.part_options(&options).unwrap();
+        let tower = 5 << 20;
+        let mut plan = Planning {
+            tensor_split: true,
+            estimate: Estimate::for_options(&gguf, &part).unwrap(),
+            part: &part,
+            parallel: asked.parallel,
+            smallest: 1024,
+            kv_in_ram: false,
+            tower_ram: tower,
+            tower: None,
+            heap: None,
+        };
+        let one = plan.estimate.place(&Spread::Single, &part).unwrap();
+        let device = [DeviceFacts { room: 64 << 30, ..device(None) }];
+        let wide = Options { max_rows: WIDE_ROWS, ..part.clone() };
+        let checkpoint = |part: &Options| checkpoint_bytes(&config, &one, 0, part);
+        assert!(checkpoint(&wide) > checkpoint(&part), "the rings grow");
+        let page = plan.footprint_of(&one, &device)[0].per_page;
+
+        for cache in [None, Some(std::path::PathBuf::from("/cache"))] {
+            // Without a drive a checkpoint for each sequence and two; with one three, and three
+            // in transit with 16 pages.
+            let (places, pages) = match cache {
+                None => (u64::from(asked.parallel) + 2, 0),
+                Some(_) => (6, 16),
+            };
+            let needs = |part: &Options| {
+                plan.estimate.pinned_table(&one, part)
+                    + tower
+                    + places * checkpoint(part)
+                    + pages * page
+                    + plan::RUN_RAM
+            };
+            let wide_on = |ram: u64| {
+                let options =
+                    LoadOptions { ram: Some(ram), cache: cache.clone(), ..options.clone() };
+                plan.wide_steps(&options, &device, &one, (8, None), true).unwrap()
+            };
+            assert!(needs(&wide) > needs(&part));
+            assert_eq!(wide_on(needs(&wide)).short_of_ram, None);
+            let short = wide_on(needs(&wide) - 1);
+            assert!(short.fits, "the devices have the room");
+            let ram = short.short_of_ram.expect("a byte too little RAM");
+            assert_eq!(ram.needs.0, needs(&wide));
+            assert_eq!(ram.more.0, needs(&wide) - needs(&part));
+            assert!(wide_on(needs(&part)).short_of_ram.is_some(), "what narrow steps need");
+        }
+
+        // On Vulkan the cap of the host heap holds for what is page-locked: the three
+        // checkpoints in transit to the drive are ordinary memory and come on top of it.
+        let locked = plan.estimate.pinned_table(&one, &wide)
+            + tower
+            + 3 * checkpoint(&wide)
+            + 16 * page
+            + plan::RUN_RAM;
+        let transit = 3 * checkpoint(&wide);
+        let mut wide_under = |cap: u64, ram: u64| {
+            let heap = ares_vulkan::HeapState {
+                index: 0,
+                size: 0,
+                budget: None,
+                usage: None,
+                device_local: false,
+            };
+            plan.heap = Some(HeapCap { cap, ..HeapCap::of(0, heap, 0) });
+            let cache = Some(std::path::PathBuf::from("/cache"));
+            let options = LoadOptions { ram: Some(ram), cache, ..options.clone() };
+            plan.wide_steps(&options, &device, &one, (8, None), true).unwrap().short_of_ram
+        };
+        assert_eq!(wide_under(locked, 1 << 40), None, "what is locked fits the heap");
+        let short = wide_under(locked - 1, 1 << 40).expect("a byte too little of the heap");
+        assert_eq!((short.needs.0, short.limit.0), (locked + transit, locked - 1 + transit));
+        // `--ram` holds for both.
+        assert_eq!(wide_under(1 << 40, locked + transit), None);
+        assert!(wide_under(1 << 40, locked + transit - 1).is_some(), "a byte too little RAM");
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// Q9: a dense Qwen4 (an attention with an indexer) keeps the K and V of all pages but the

@@ -275,13 +275,41 @@ drafts that pay) or a **piece** of a prompt.
 - **The size of a piece.** A prompt read alone (nobody generates, no other prompt started)
   takes the widest step, `--batch-size` rows, which a mixture may run on VRAM its expert slots
   lend ([Flash-Next's prompts](flash-next-prompts.md)). Once another request waits, pieces stay
-  in the model's own memory (`Model::own_rows`, `--ubatch-size`), halved until the measured
+  in the model's own memory (`Model::own_rows`, `--ubatch-size`), cut until the measured
   price of a piece is at most `RuntimeConfig::piece_ms` (`PIECE_MS`, 650 ms), from a table of
-  the prompts' own steps; a size given up is tried again when its price is old
+  the prompts' own steps: to the next whole number of tiles for a model that names them
+  (`Model::piece_multiple`: 128 rows for a dense model on one device, a group of a split), else to
+  half; a size given up is tried again when its price is old
   ([The price of a step](speculation.md#the-price-of-a-step-is-a-table)). Beside rounds a piece is
-  `Model::prompt_rows`, where the model's prompt kernels reach their rate (`qwen35` under a
-  split: two groups of `pipeline_rows`, 256 each, since one group runs without the overlap of a
-  second).
+  at most `Model::prompt_rows`, where the model's prompt kernels reach their rate: for a dense
+  model its widest step. Under a split a step of one group (256 rows) runs without the overlap of a
+  second and costs about half as much again a row.
+  While nobody generates, a prompt that a piece holds whole makes it smaller where the model names
+  its tiles: twice the rows such prompts have left, in whole tiles (`Share::shared_piece`), since
+  half of a step goes to the prompt whose turn it is. So a short request's first token does not wait
+  for the rows of a long prompt that would fill the piece. Only prompts of the best priority among
+  those that can run now count: the planner serves them first, and one of a worse priority would get
+  nothing of the smaller step.
+- **The widest step of a dense model** (`dense/steps.rs`) has 512 rows, or 1024 where they pay and the
+  context leaves the VRAM. `--ubatch-size` names the rows instead.
+  - **They need RAM too:** more staged rows, and larger checkpoints where a model has sliding windows. The
+    plan takes them only where the engine can lock what it then needs to run (`Planning::ram_to_run`), so
+    they never make a load fail that has the RAM for 512 rows.
+  - **They come last in the plan** (`Planning::wide_steps`): the context, named or not, the sequences
+    and the drafter keep what they have. So a timing never changes how much context a server holds. A
+    context nobody names is all that fits, so on a card it fills the step stays at 512 rows; the log
+    then says how much context would leave the room. But a second model on the card finds less VRAM. An attention with an indexer gives the free VRAM
+    to its near pages, so it has wide steps only where its whole context lies in VRAM.
+  - **One device:** where the load measures that the weight products are at least 5 % faster a row
+    (`wide_steps`: files whose weights have [gang kernels](kernels.md#gang-kernels)).
+  - **A prompt read alone** takes these rows only while the step's price is at most
+    `RuntimeConfig::lone_ms` (1 s), else as many tiles as fit and 512 at least (`lone_rows`): a
+    request that comes meanwhile waits for the step. Rows the operator names have no such bound.
+  - **A split:** for every file on CUDA, where all devices have room. Not on Vulkan, where the 27B
+    read 8K tokens 35 % slower with them, nor on HIP, where nobody measured. The plan does not ask how
+    long a step takes there, so slow cards hold the VRAM and may not use it for a prompt alone. By layers
+    a step goes in groups of 256 rows, and four of them keep the devices busier than two; by tensor it
+    goes in two groups that overlap, and two of 512 rows cost less a row than two of 256 (`group_rows`).
 - **The floor** (`--generation-floor`, 15 tokens/s by default) is the one setting. While
   prompts wait, every generating sequence keeps that rate and prompts get the rest of the time.
   Generation gets at most half the time, and half whatever the floor while a request waits in

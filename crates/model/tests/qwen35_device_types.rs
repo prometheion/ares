@@ -15,6 +15,7 @@ mod common;
 use ares_core::GgmlType;
 use ares_cuda::{Device, Precision, Segment};
 use ares_gguf::Gguf;
+use ares_gpu::Gangs;
 use ares_model::dense::{Harness, Options};
 use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, Weights};
 use common::gpu::gpu;
@@ -25,7 +26,7 @@ use common::{Spec, Synth, TempDir};
 /// is valid in these types.
 fn random_blocks(ty: GgmlType, n_blocks: usize, rng: &mut Rng) -> Vec<u8> {
     let scales: &[usize] = match ty {
-        GgmlType::IQ2_XXS | GgmlType::IQ1_S => &[0],
+        GgmlType::IQ3_S | GgmlType::IQ2_XXS | GgmlType::IQ1_S => &[0],
         GgmlType::Q2_K => &[80, 82],
         _ => panic!("the test makes no blocks of {ty}"),
     };
@@ -188,6 +189,35 @@ fn a_model_in_two_bit_and_float_types_runs_prompts_of_any_length() {
         // f16.
         let worst = worst_logits(device, &model(ty, ty, false), ty.name(), &ROWS);
         assert!(worst < FLOAT_BOUND, "{ty}: logits {worst}");
+    }
+}
+
+/// A prompt step of a thousand rows says the same to the bit whether its products decode the
+/// weights once a launch, in memory the step's activations lend them, or tile by tile, and leaves
+/// the same state: nothing of the step reads what was lent. With matrices of types that have such
+/// kernels on either path, and beside them ones that have none and share their activations.
+#[test]
+fn a_wide_step_that_decodes_weights_once_says_the_same_to_the_bit() {
+    let Some(device) = gpu() else { return };
+    let ids: Vec<u32> = (0..1001).map(|i| ((i * 37 + 11) % 256) as u32).collect();
+    for ty in [GgmlType::IQ3_S, GgmlType::IQ2_XXS, GgmlType::IQ1_S] {
+        let dir = TempDir::new("gangs");
+        let gguf = Gguf::open(dir.file("model.gguf", &model(ty, GgmlType::Q8_0, false))).unwrap();
+        let c = Config::from_gguf(&gguf).unwrap();
+        let w = Weights::load(&gguf, &c).unwrap();
+        let said = |gangs: Gangs| -> Vec<Vec<u32>> {
+            let opts = Options { max_rows: 1024, gangs, ..Options::default() };
+            let mut harness =
+                Harness::open(device, &c.shape(), &w.tensors(), &opts, 1, 1280).unwrap();
+            let taken = harness.part().layouts().gangs.len();
+            let expected = gangs == Gangs::Always && !device.info().turing_paths();
+            assert_eq!(taken > 0, expected, "{ty} {gangs:?}: {taken} shapes");
+            let wide = harness.step(&direct(1000, 0), &ids[..1000], &[0, 499, 999]).unwrap();
+            let next = harness.step(&direct(1, 1000), &ids[1000..], &[0]).unwrap();
+            [wide, next].map(|logits| logits.iter().map(|v| v.to_bits()).collect()).to_vec()
+        };
+        let (once, by_tile) = (said(Gangs::Always), said(Gangs::Never));
+        assert!(once == by_tile, "{ty}: the logits differ");
     }
 }
 
