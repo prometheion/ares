@@ -262,10 +262,9 @@ impl Generation {
     ) -> Result<Self, ApiError> {
         let stops = request.stop.clone();
         let run = Run::start(
-            lease.engine(),
+            lease,
             request,
             app.config.event_buffer,
-            lease.flight(),
             app.stop.clone(),
             app.config.log_text,
         )

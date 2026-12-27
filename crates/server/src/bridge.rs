@@ -82,6 +82,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::error::ApiError;
 use crate::metrics::latency::{Latency, Took};
+use crate::models::Lease;
 use crate::running;
 
 /// What a request produces, minus the failures.
@@ -362,17 +363,20 @@ impl Drop for CancelGuard {
 /// dropped, and tokio drops what the task returns: the guard then cancels the request that the
 /// engine has just accepted.
 async fn hand_over(
-    engine: &Arc<dyn Engine>,
+    lease: &Lease,
     id: RequestId,
     submit: impl FnOnce(&dyn Engine) -> Result<(), ares_api::EngineError> + Send + 'static,
 ) -> Result<CancelGuard, ApiError> {
-    let owned = engine.clone();
-    let accepted = tokio::task::spawn_blocking(move || {
-        submit(&*owned).map(|()| CancelGuard { engine: owned, id, armed: true })
+    let held = lease.clone();
+    let (accepted, _held) = tokio::task::spawn_blocking(move || {
+        let engine = held.engine().clone();
+        let accepted = submit(&*engine).map(|()| CancelGuard { engine, id, armed: true });
+        // In this order: the guard cancels before the model is let go.
+        (accepted, held)
     })
     .await
     .map_err(|e| ApiError::internal(format!("the submission of the request was lost: {e}")))?;
-    accepted.map_err(|e| ApiError::from_engine(&**engine, e))
+    accepted.map_err(|e| ApiError::from_engine(&**lease.engine(), e))
 }
 
 /// A request that the engine has accepted.
@@ -507,10 +511,9 @@ impl Run {
     /// may wait for the handler (at least 1); with `log_text` the reply's text
     /// goes into the log at its end.
     pub async fn start(
-        engine: &Arc<dyn Engine>,
+        lease: &Lease,
         request: GenerateRequest,
         buffer: usize,
-        flight: &Arc<Flight>,
         stop: Stop,
         log_text: bool,
     ) -> Result<Self, ApiError> {
@@ -520,7 +523,7 @@ impl Run {
         // One extra slot for the terminal event, see the module documentation.
         let (tx, rx) = mpsc::channel(buffer.max(1) + 1);
         let overflow = Arc::new(Overflow::default());
-        let seat = Seat::take(flight);
+        let seat = Seat::take(lease.flight());
         let marks = Arc::new(Marks {
             started: Instant::now(),
             first: AtomicU64::new(0),
@@ -553,8 +556,8 @@ impl Run {
         let mut run = Self {
             rx,
             overflow,
-            guard: CancelGuard { engine: engine.clone(), id, armed: false },
-            engine: engine.clone(),
+            guard: CancelGuard { engine: lease.engine().clone(), id, armed: false },
+            engine: lease.engine().clone(),
             marks,
             seat,
             stop,
@@ -563,7 +566,7 @@ impl Run {
             text: log_text.then(String::new),
             told: Told::default(),
         };
-        match hand_over(engine, id, move |engine| engine.submit(request, sink)).await {
+        match hand_over(lease, id, move |engine| engine.submit(request, sink)).await {
             Ok(guard) => run.guard = guard,
             Err(error) => {
                 // The engine never had it: there is no end to tell.
@@ -1024,7 +1027,7 @@ impl std::fmt::Debug for DecisionRun {
 impl DecisionRun {
     /// Hands `request` to the engine.
     pub async fn start(
-        engine: &Arc<dyn Engine>,
+        lease: &Lease,
         request: DecisionRequest,
         stop: Stop,
     ) -> Result<Self, ApiError> {
@@ -1038,8 +1041,8 @@ impl DecisionRun {
             let _ = tx.send(outcome);
         });
 
-        let guard = hand_over(engine, id, move |engine| engine.decide(request, sink)).await?;
-        Ok(Self { rx, guard, engine: engine.clone(), started, stop, model })
+        let guard = hand_over(lease, id, move |engine| engine.decide(request, sink)).await?;
+        Ok(Self { rx, guard, engine: lease.engine().clone(), started, stop, model })
     }
 
     /// Waits for the answers, or the reason there will be none.
