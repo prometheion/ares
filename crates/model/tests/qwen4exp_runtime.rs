@@ -1841,6 +1841,7 @@ where
     assert!(loans >= 1, "{on}: the prompt ran on no loan");
     assert!(restored >= 1, "{on}: the next turn read its prompt again");
     assert!(judged.compared[0] >= 10, "{on}: too few chains to compare");
+    assert!(judged.wrong.is_empty(), "{on}: {:#?}", judged.wrong);
     assert!(share >= 0.6, "{on}: only {share:.3} of the chains' links agree");
 }
 
@@ -3677,6 +3678,7 @@ where
         cells_per_page: 128,
         max_slots: SLOTS,
         window_rows: 8,
+        cache_ram: 64 << 20,
         ..Default::default()
     };
     let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
