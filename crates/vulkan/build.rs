@@ -103,7 +103,7 @@ const NARROW: [&str; 9] = [
 ];
 
 /// Output rows a narrow warp of a weight kernel computes.
-const NARROW_ROWS: u32 = 2;
+const NARROW_ROWS: u32 = 4;
 
 /// The output rows a narrow warp of the weight kernel `name` computes; `ARES_NARROW_ROWS=n` gives
 /// every weight kernel `n`, for measuring.
