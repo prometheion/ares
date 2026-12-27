@@ -38,7 +38,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use ares_core::{Activation, ExpertForm, GgmlType};
+use ares_core::{ExpertForm, GgmlType};
 
 use crate::device::Device;
 use crate::error::{Error, Result};
@@ -294,13 +294,6 @@ impl ExpertShape {
             return Err(Error::invalid(
                 what,
                 format!("a router's width of {} is not groups of {ACT_GROUP}", self.router_width()),
-            ));
-        }
-        // The kernels take one activation so far.
-        if self.form.activation != Activation::PLAIN {
-            return Err(Error::invalid(
-                what,
-                format!("no kernel computes {:?}", self.form.activation),
             ));
         }
         Ok(())
@@ -1328,6 +1321,7 @@ impl ExpertKernels {
         }
         let hidden_scales = hidden.offset(shape.hidden_scales_offset(n_rows));
         let tables = self.quantized.tables();
+        let (act_form, clamp) = shape.form.activation.code();
 
         let args = Args::new()
             .ptr(pool)
@@ -1344,8 +1338,10 @@ impl ExpertKernels {
             .u32(shape.n_ff)
             .u32(n_rows)
             .u32(shape.top_k)
-            .u32(self.max_polls);
-        let tiles = shape.n_ff / GATE_UP_VALUES;
+            .u32(self.max_polls)
+            .u32(act_form)
+            .f32(clamp);
+        let tiles = shape.pair_rows() / GATE_UP_VALUES;
         // SAFETY: the argument list matches the gate and up kernels of expert_ffn.glsl; the
         // ranges are the caller's guarantee.
         unsafe { gate_up.launch(stream, [tiles, groups, 1], args)? };

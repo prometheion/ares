@@ -27,8 +27,8 @@ use std::sync::OnceLock;
 use ares_testing::Rng;
 use ares_testing::blocks::{blocks_of, random_blocks_of_one_size, real_blocks};
 use ares_vulkan::{
-    Device, DeviceBuffer, ExpertForm, ExpertRowKernels, ExpertShape, Kernels, PrefillPath,
-    ROWS_TILES, RowsPlan, Stream, test_devices,
+    Activation, Device, DeviceBuffer, ExpertForm, ExpertRowKernels, ExpertShape, Kernels,
+    PrefillPath, ROWS_TILES, RowsPlan, Stream, test_devices,
 };
 
 fn f32_bytes(values: &[f32]) -> Vec<u8> {
@@ -123,6 +123,18 @@ fn synthetic_layer_of(
     top_k: u32,
     seed: u64,
 ) -> Layer<'static> {
+    synthetic_layer_in(gate_ty, down_ty, Activation::PLAIN, n_experts, top_k, seed)
+}
+
+/// [`synthetic_layer_of`] with experts of `activation`: of two matrices for one without a gate.
+fn synthetic_layer_in(
+    gate_ty: GgmlType,
+    down_ty: GgmlType,
+    activation: Activation,
+    n_experts: u32,
+    top_k: u32,
+    seed: u64,
+) -> Layer<'static> {
     let n_ff = down_ty.block_values().max(128);
     let shape = ExpertShape {
         n_embd: 512,
@@ -131,10 +143,10 @@ fn synthetic_layer_of(
         top_k,
         gate_ty,
         down_ty,
-        form: ExpertForm::PLAIN,
+        form: ExpertForm { activation, ..ExpertForm::PLAIN },
     };
     layer_of(
-        format!("synthetic {gate_ty} and {down_ty}"),
+        format!("synthetic {gate_ty} and {down_ty}, {activation:?}"),
         shape,
         seed,
         &mut random_blocks_of_one_size,
@@ -151,7 +163,7 @@ fn layer_of(
 ) -> Layer<'static> {
     let (gate_ty, down_ty) = (shape.gate_ty, shape.down_ty);
     let mut rng = Rng(seed);
-    let gate_blocks = (shape.n_ff * shape.n_embd / gate_ty.block_values()) as usize;
+    let gate_blocks = (shape.pair_rows() * shape.n_embd / gate_ty.block_values()) as usize;
     let down_blocks = (shape.n_embd * shape.n_ff / down_ty.block_values()) as usize;
     let experts: Vec<[Vec<u8>; 3]> = (0..shape.n_experts)
         .map(|_| {
@@ -376,8 +388,15 @@ struct Exact {
     hidden: Vec<Vec<f64>>,
 }
 
-fn silu(x: f64) -> f64 {
-    x / (1.0 + (-x).exp())
+/// The activations beside SwiGLU, with the bounds of the models that have them and with bounds
+/// that nearly every value meets.
+fn activations_of_models() -> [Activation; 4] {
+    [
+        Activation::SwiGlu { clamp: Some(10.0) },
+        Activation::SwiGlu { clamp: Some(0.5) },
+        Activation::SquaredRelu { bound: 16.0 },
+        Activation::SquaredRelu { bound: 1.0 },
+    ]
 }
 
 fn dequantized(ty: GgmlType, bytes: &[u8], n: usize) -> Vec<f32> {
@@ -395,6 +414,7 @@ fn exact(
 ) -> Exact {
     let shape = &layer.shape;
     let (n, ff, k) = (shape.n_embd as usize, shape.n_ff as usize, shape.top_k as usize);
+    let rows = shape.pair_rows() as usize;
     let mut cache: std::collections::BTreeMap<u32, [Vec<f32>; 3]> = Default::default();
     let mut out = vec![0.0f64; n_rows as usize * n];
     let mut hidden = vec![vec![0.0f64; ff]; n_rows as usize * k];
@@ -409,8 +429,8 @@ fn exact(
             let [gate, up, down] = cache.entry(e).or_insert_with(|| {
                 let [g, u, d] = (layer.expert)(e);
                 [
-                    dequantized(shape.gate_ty, &g, ff * n),
-                    dequantized(shape.gate_ty, &u, ff * n),
+                    dequantized(shape.gate_ty, &g, rows * n),
+                    dequantized(shape.gate_ty, &u, rows * n),
                     dequantized(shape.down_ty, &d, n * ff),
                 ]
             });
@@ -418,8 +438,8 @@ fn exact(
                 m[i * len..(i + 1) * len].iter().zip(v).map(|(w, v)| f64::from(*w) * v).sum()
             };
             let xd: Vec<f64> = xr.iter().map(|v| f64::from(*v)).collect();
-            let h: Vec<f64> =
-                (0..ff).map(|i| silu(dot(gate, n, i, &xd)) * dot(up, n, i, &xd)).collect();
+            let of = |m: &[f32]| -> Vec<f64> { (0..rows).map(|i| dot(m, n, i, &xd)).collect() };
+            let h = shape.form.activation.hidden(&of(gate), &of(up));
             let weight = f64::from(picks.weights[pair]);
             for o in 0..n {
                 out[row * n + o] += weight * dot(down, ff, o, &h);
@@ -740,6 +760,29 @@ fn experts_of_every_weight_type_match_the_reference() {
     for (i, (gate_ty, down_ty)) in pairs.into_iter().enumerate() {
         let layer = synthetic_layer_of(gate_ty, down_ty, 24, 4, 500 + i as u64);
         check_layer_of_types(gpus, &layer, 0x9e3779b97f4a7c15 + i as u64, &steps);
+    }
+}
+
+/// Every activation with every weight type, as the pair and as down, on every tile.
+#[test]
+fn experts_of_every_activation_match_the_reference() {
+    let Some(gpus) = gpus() else { return };
+    let mut pairs: Vec<(GgmlType, GgmlType)> = Vec::new();
+    for ty in ExpertShape::types() {
+        pairs.push((ty, GgmlType::Q8_0));
+        pairs.push((GgmlType::Q4_0, ty));
+    }
+    let steps = [
+        (1u32, 8u32, Pattern::Random),
+        (9, 16, Pattern::OneExpertTakesEveryRow),
+        (30, 32, Pattern::EveryRowDifferent),
+        (70, 64, Pattern::Skewed),
+    ];
+    for activation in activations_of_models() {
+        for (i, (pair_ty, down_ty)) in pairs.iter().enumerate() {
+            let layer = synthetic_layer_in(*pair_ty, *down_ty, activation, 24, 4, 900 + i as u64);
+            check_layer_of_types(gpus, &layer, 0x2545f4914f6cdd1d + i as u64, &steps);
+        }
     }
 }
 

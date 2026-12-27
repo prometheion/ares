@@ -561,6 +561,7 @@ impl ExpertRowKernels {
         let geometry = || Error::invalid("expert shape", "sizes overflow");
         let up_offset =
             u32::try_from(shape.up_offset().ok_or_else(geometry)?).map_err(|_| geometry())?;
+        let (act_form, clamp) = shape.form.activation.code();
         let args = Args::new()
             .ptr(addresses)
             .ptr(plan)
@@ -574,12 +575,14 @@ impl ExpertRowKernels {
             .u32(shape.n_ff)
             .u32(shape.n_experts)
             .u32(pairs)
-            .u32(tile);
+            .u32(tile)
+            .u32(act_form)
+            .f32(clamp);
         let items = RowsPlanLayout::new(shape.n_experts, pairs, tile).max_items();
         let kernel = Self::sized(&self.typed(shape.gate_ty)?.gate_up, tile)?;
         // SAFETY: the argument list matches expert_rows_head.glsl; the ranges are the caller's
         // guarantee.
-        unsafe { kernel.launch(stream, self.groups(items, shape.n_ff / HIDDEN_ROWS)?, args) }
+        unsafe { kernel.launch(stream, self.groups(items, shape.pair_rows() / HIDDEN_ROWS)?, args) }
     }
 
     /// The grid of `items` items by `tiles` tiles of weight rows.

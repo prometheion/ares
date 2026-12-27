@@ -2,7 +2,8 @@
 // `kernels/expert_ffn.cuh` (read its comment for the design) with the same record, slots,
 // host share and arithmetic:
 //
-//   f(e)   = down_e @ (silu(gate_e @ m) * (up_e @ m))
+//   f(e)   = down_e @ (silu(gate_e @ m) * (up_e @ m))      or, without a gate,
+//   f(e)   = down_e @ squared_relu(up_e @ m)               (expert_act.glsl)
 //   out[b] += sum over the experts e of row b of wt[b][e] * f(e)
 //
 // in two launches that read each picked expert's weights once, however many rows picked it,
@@ -11,10 +12,12 @@
 // `expert_float.glsl` for F32, F16 and BF16).
 //
 // A file that includes this one defines the type first, and one of
-//   EXPERT_GATE_UP   ares_expert_gate_up: a workgroup of 8 warps per picked expert and 32 values
-//                    of its inner width; warp w computes values 4 w .. 4 w + 3 of the tile for
-//                    every row that picked the expert, then quantizes row w's 32 values for the
-//                    down product (int8 with a scale per 32, `quantize_act.comp`'s arithmetic)
+//   EXPERT_GATE_UP   ares_expert_gate_up: a workgroup of 8 warps per picked expert and 32 rows of
+//                    its pair of matrices; warp w computes the sums of values 4 w .. 4 w + 3 of
+//                    the tile for every row that picked the expert, then makes the hidden values
+//                    of row w and quantizes them for the down product (int8 with a scale per 32,
+//                    `quantize_act.comp`'s arithmetic). An expert without a gate is the two
+//                    halves of up's rows in the places of gate and up: two tiles of 32 values
 //   EXPERT_DOWN      ares_expert_down: 4 warps of ARES_MMVQ_ROWS output rows; each warp walks
 //                    the picked experts in ascending order and adds their weighted products to
 //                    the rows' outputs, so a row's experts are added in the same order whatever
@@ -61,6 +64,9 @@ layout(push_constant, std430) uniform Push {
     uint n_rows;
     uint k;
     uint polls;
+    // The activation and its clamp or bound (expert_act.glsl).
+    uint act;
+    float clamp_at;
 } pc;
 #else
 const uint NR = ARES_MMVQ_ROWS;
@@ -134,13 +140,38 @@ void dots(uint64_t wrow[NR], uint64_t q0, uint64_t ds0, uint arow[ARES_MAX_BATCH
 
 #ifdef EXPERT_GATE_UP
 
-shared float hidden[ARES_MAX_BATCH][32];
+#include "expert_act.glsl"
+
+// The products of the two weight rows of each value, by row of the step.
+shared float sums[2][ARES_MAX_BATCH][32];
 shared int slot_found;
 
-float expert_silu(float x) {
-    precise float denominator = 1.0 + exp(-x);
-    precise float y = x / denominator;
-    return y;
+// Makes the 32 hidden values of `row` in the tile `out_tile` of a pair and quantizes them, as
+// quantize_act.comp quantizes a group: a warp, each lane a value. `second`: of the second half
+// of an up without a gate.
+void store_hidden(uint row, bool live, bool found, uint second, uint lane, uint pair, uint out_tile) {
+    // An expert that never arrived poisons the rows that wanted it.
+    float v = 0.0;
+    if (live) {
+        v = uintBitsToFloat(0x7fc00000u);
+        if (found) {
+            v = pc.act == ACT_SWIGLU
+                    ? act_swiglu(sums[0][row][lane], sums[1][row][lane], pc.clamp_at)
+                    : act_squared_relu(sums[second][row][lane], pc.clamp_at);
+        }
+    }
+    const float amax = subgroupClusteredMax(abs(v), 32);
+    const float d = div_rn(amax, 127.0);
+    const float code = (amax != 0.0 && !isnan(amax)) ? round_away(div_rn(v, d)) : 0.0;
+    // The codes are integers of at most 127 in magnitude: this sum is exact in any order.
+    const float sum_codes = subgroupClusteredAdd(code, 32);
+    if (live) {
+        ByteOut(pc.hq + uint64_t(pair) * pc.n_ff + out_tile * 32 + lane).v[0] = uint8_t(int(code));
+        if (lane == 0) {
+            precise float s = d * sum_codes;
+            PairOut(pc.hds + 8 * (uint64_t(pair) * (pc.n_ff >> 5) + out_tile)).v[0] = vec2(d, s);
+        }
+    }
 }
 
 void main() {
@@ -213,8 +244,8 @@ void main() {
                     const float gv = subgroupClusteredAdd(acc[0][b], 32);
                     const float uv = subgroupClusteredAdd(acc[1][b], 32);
                     if (lane == 0) {
-                        precise float h = expert_silu(gv) * uv;
-                        hidden[b][in_tile] = h;
+                        sums[0][b][in_tile] = gv;
+                        sums[1][b][in_tile] = uv;
                     }
                 }
             }
@@ -222,23 +253,13 @@ void main() {
     }
     barrier();
 
-    // Warp b quantizes the tile's 32 values of row b, as quantize_act.comp quantizes a group.
+    // Warp b makes the tile's 32 values of row b.
     const uint row = warp;
     const bool live = row < NB && ((mask >> row) & 1u) != 0u;
-    // An expert that never arrived poisons the rows that wanted it.
-    const float v = !live ? 0.0 : (slot >= 0 ? hidden[row][lane] : uintBitsToFloat(0x7fc00000u));
-    const float amax = subgroupClusteredMax(abs(v), 32);
-    const float d = div_rn(amax, 127.0);
-    const float code = (amax != 0.0 && !isnan(amax)) ? round_away(div_rn(v, d)) : 0.0;
-    // The codes are integers of at most 127 in magnitude: this sum is exact in any order.
-    const float sum_codes = subgroupClusteredAdd(code, 32);
-    if (live) {
-        const uint pair = first_pair + pair_of_row(mask, row);
-        ByteOut(pc.hq + uint64_t(pair) * pc.n_ff + tile * 32 + lane).v[0] = uint8_t(int(code));
-        if (lane == 0) {
-            precise float s = d * sum_codes;
-            PairOut(pc.hds + 8 * (uint64_t(pair) * (pc.n_ff >> 5) + tile)).v[0] = vec2(d, s);
-        }
+    const uint pair = live ? first_pair + pair_of_row(mask, row) : 0u;
+    store_hidden(live ? row : 0u, live, slot >= 0, 0u, lane, pair, tile);
+    if (pc.act != ACT_SWIGLU) {
+        store_hidden(live ? row : 0u, live, slot >= 0, 1u, lane, pair, tile + (pc.n_ff >> 6));
     }
 }
 

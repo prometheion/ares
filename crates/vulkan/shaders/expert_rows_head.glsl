@@ -3,13 +3,15 @@
 // `expert_rows_core.glsl`, compiled per role, family and tile. The counterpart of CUDA's
 // `kernels/expertrows_gate_up.cuh` and `expertrows_down.cuh`.
 //
-//   gate_up (ER_DOWN 0)   hidden[pair] = silu(gate_e x) * (up_e x)
+//   gate_up (ER_DOWN 0)   hidden[pair] = silu(gate_e x) * (up_e x), or without a gate
+//                         squared_relu(up_e x) (expert_act.glsl)
 //   down    (ER_DOWN 1)   sum[row] += weight * (down_e hidden[pair]), in fixed point
 //                         (expert_rows_sum.glsl)
 //
 // for the pairs of the items of a plan (expert_rows_plan.glsl): an expert's weights are read once
 // for up to `ER_NT` of the pairs that picked it. A workgroup takes one item and 64 rows of
-// weights: 32 rows of gate and the same 32 of up (32 hidden values), or 64 rows of down.
+// weights: 32 rows of gate and the same 32 of up (32 hidden values), 32 rows of each half of an up
+// without a gate (64 hidden values), or 64 rows of down.
 //
 //   ER_COOP 1   the products on cooperative matrices of 16 x 16 x 16, f16 inputs and f32 sums, as
 //               `mm_f16_core.glsl`; subgroups of exactly 32
@@ -39,6 +41,8 @@
 #endif
 #if ER_DOWN
 #include "expert_rows_sum.glsl"
+#else
+#include "expert_act.glsl"
 #endif
 
 layout(local_size_x = 128) in;
@@ -57,6 +61,10 @@ layout(push_constant, std430) uniform Push {
     uint n_experts;
     uint n_pairs;
     uint tile;           // the pairs of an item of the plan, at most NT
+#if !ER_DOWN
+    uint act;            // the activation and its clamp or bound (expert_act.glsl)
+    float clamp_at;
+#endif
 } pc;
 
 const uint MT = 64;     // weight rows per workgroup
