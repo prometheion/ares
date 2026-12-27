@@ -26,6 +26,11 @@ use ares_core::units::Bytes;
 /// The share of the pool kept for the host's side where `--ram` names none.
 const HOST_SHARE: u64 = 4;
 
+/// What a cap named for the device leaves after what the process holds there already.
+fn part_left(cap: u64, own: u64) -> u64 {
+    cap.saturating_sub(own)
+}
+
 /// The memory a device and the host share, as a load found it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pool {
@@ -49,11 +54,12 @@ impl Pool {
         let free = device.mem_info().ok()?.free;
         let machine = super::ram::machine();
         let available = machine.available().map(|a| a.saturating_sub(machine.headroom()));
+        let vram = vram.map(|cap| part_left(cap, ares_gpu::own_vram(device).bytes));
         Some(Self::new(free, available, ram, vram))
     }
 
     /// The pool where the driver allows `free` and the machine has `available` less its headroom,
-    /// where it says; `ram` is `--ram`, `vram` the cap `--vram` sets for the device.
+    /// where it says; `ram` is `--ram`, `vram` what `--vram` still leaves on the device.
     fn new(free: u64, available: Option<u64>, ram: Option<u64>, vram: Option<u64>) -> Self {
         let bytes = available.map_or(free, |available| free.min(available));
         let host = match vram {
@@ -126,5 +132,11 @@ mod tests {
         // --vram names the device's part, so --ram has the rest.
         let ram = Pool::new(52 * GIB, None, Some(4 * GIB), Some(10 * GIB));
         assert_eq!(ram.device(), 10 * GIB);
+    }
+
+    #[test]
+    fn a_named_part_is_what_the_cap_leaves_after_what_the_process_holds() {
+        let pool = Pool::new(24 * GIB, None, None, Some(part_left(30 * GIB, 28 * GIB)));
+        assert_eq!((pool.device(), pool.host), (2 * GIB, 22 * GIB));
     }
 }
