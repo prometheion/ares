@@ -768,10 +768,17 @@ struct AresGateUpBlocks {
     static constexpr int value = 0;
 };
 
+// The bounds of a gate and up kernel. AMD's have none on the blocks: they were chosen from the
+// registers of NVIDIA's classes, and HIP's macro takes the comma of the template for one of its own.
+#if ARES_HIP
+#define ARES_GATE_UP_BOUNDS(T, NB) __launch_bounds__(ARES_EXPERT_GU_WARPS * 32)
+#else
+#define ARES_GATE_UP_BOUNDS(T, NB) __launch_bounds__(ARES_EXPERT_GU_WARPS * 32, AresGateUpBlocks<T, NB>::value)
+#endif
+
 // Defines the gate and up kernel `NAME` for the weight type `T` and steps of up to NB rows.
 #define ARES_EXPERT_GATE_UP_KERNEL(NAME, T, NB)                                                 \
-    extern "C" __global__ void __launch_bounds__(ARES_EXPERT_GU_WARPS * 32,                    \
-                                                 AresGateUpBlocks<T, NB>::value) NAME(          \
+    extern "C" __global__ void ARES_GATE_UP_BOUNDS(T, NB) NAME(                                 \
         const uint8_t* pool, uint64_t stride, uint32_t up_offset, const int32_t* slot_of,       \
         const AresFarExpert* far, const uint8_t* record, const int8_t* aq, int8_t* hq,          \
         float2* hds, const AresHostShare* host, uint32_t n_in, uint32_t n_ff, uint32_t n_rows,  \
