@@ -1731,6 +1731,7 @@ where
             wide,
             true,
             Serve::Stream,
+            0,
         );
         assert_eq!(runtime_rows(&model), (512, own), "{on}, {rows} rows");
         assert_eq!(
@@ -1806,6 +1807,7 @@ where
         wide,
         true,
         Serve::Measured,
+        64 << 20,
     );
     assert_eq!(runtime_rows(&model), (wide, own), "{on}: steps on VRAM the expert slots lend");
     runtime.measure_drafts(Some((DrafterKind::Mtp, 4)));
@@ -2804,6 +2806,7 @@ fn a_request_cuts_in<D: GpuDevice>(
             wide,
             false,
             Serve::Measured,
+            0,
         );
         assert_eq!(model.pass_micro(), Some(wide), "{what}: the rows of a micro-batch");
         (runtime, model)
@@ -3638,12 +3641,13 @@ fn start_passing_wide(
 ) -> (Runtime, Arc<Qwen4Exp>) {
     let devices = open_devices(placement);
     let serve = Serve::Measured;
-    start_passing_wide_on(devices, path, placement, pages, pass_rows, own, wide, false, serve)
+    start_passing_wide_on(devices, path, placement, pages, pass_rows, own, wide, false, serve, 0)
 }
 
 /// [`start_passing_wide`] on `devices` of any backend, the ones `placement` names, with the
 /// model's MTP block when `mtp` and the misses served as `serve` says (every one uploaded where
-/// the CPU's rows are to move no near tie a pass's residual left).
+/// the CPU's rows are to move no near tie a pass's residual left), with `cache_ram` bytes of RAM
+/// for the prompt cache.
 #[allow(clippy::too_many_arguments)]
 fn start_passing_wide_on<D: GpuDevice>(
     devices: Vec<D>,
@@ -3655,6 +3659,7 @@ fn start_passing_wide_on<D: GpuDevice>(
     wide: u32,
     mtp: bool,
     serve: Serve,
+    cache_ram: u64,
 ) -> (Runtime, Arc<Qwen4Exp<D::Gpu>>)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
@@ -3678,7 +3683,7 @@ where
         cells_per_page: 128,
         max_slots: SLOTS,
         window_rows: 8,
-        cache_ram: 64 << 20,
+        cache_ram,
         ..Default::default()
     };
     let model: Arc<dyn Model> = Arc::new(made(&inner, Cache::On));
