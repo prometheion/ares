@@ -168,6 +168,7 @@ one thing; each is set in front of the command of step 4 or 5, and a server with
 | `ARES_TEST_READ_IN_RAM=never` | step 5: experts in RAM are uploaded or computed by the CPU, and not read by the card where they lie. `always` reads them there whatever the load measured |
 | `ARES_TEST_HIP_AHEAD=1` | step 5: a layer whose every expert is in VRAM or in RAM is enqueued without waiting for the host |
 | `ARES_TEST_HIP_AHEAD=1 ARES_TEST_HIP_GRAPHS=1` | step 5: the same, and the pieces of a step (1 to 8 layers) all of whose layers are so are recorded as HIP graphs |
+| `ARES_TEST_HIP_SIDE_STREAMS=1` | step 5: a stream beside a decode step waits for its routers and copies their records, as before; step 8 compares the two |
 | `ARES_TEST_HIP_READ_ONE=1` | step 5: the mixers read in one launch. The step may hang: last, if at all |
 
 ### 7. The decode of the mixture
@@ -200,12 +201,41 @@ We look at:
   over the link" no lower than its upload; with `ARES_TEST_READ_IN_RAM` it says that the switch
   decided;
 - the `eval time` lines, and whether the answers begin alike;
-- what the step profile says behind `the mixture:`. With the third and fourth line it says how many of
-  the 40 layers a step enqueued without a wait and how many as recorded graphs. If those are not near
-  40, that run has measured something else.
+- what the step profile says behind `the mixture:`. It begins with how many of the 40 layers a step were
+  ahead of the host, with the fourth line also how many as recorded graphs. If the third and fourth line
+  are not near 40, that run has measured something else.
 
 Send the whole logs. After a memory fault do not go on
 ([before you start](#testing-an-amd-card-through-hip)).
+
+### 8. The two speeds of a step
+
+A decode step of the 35B took about 12 ms or about 20 on an RX 9070 XT and flipped between the two within an
+answer. Another stream waited for the step in a queue beside its own, and now none does
+([why](architecture/hip.md#two-speeds-of-a-step)). Four servers show whether that was it, each started afresh
+with the three requests of step 5 and nothing else on the card, in this order:
+
+```sh
+s() { target/release/ares --model qwen4-35b-a3b --devices ROCm0 --drafters mtp --context 32768 \
+    --ram 20G --port 8000 --step-profile 64 --log-file "$@"; }
+ARES_TEST_HIP_AHEAD=1 s 8a-ahead.log
+ARES_TEST_HIP_AHEAD=1 ARES_TEST_HIP_SIDE_STREAMS=1 s 8b-side-streams.log    # as it was: the two speeds
+ARES_TEST_HIP_AHEAD=1 s 8c-ahead.log
+s 8d-split.log                                                              # what the server does by itself
+```
+
+Look at the `step profile` lines with 3 to 4.5 rows a step, at `one every ... ms`:
+
+| What you see | What it says |
+| --- | --- |
+| 8a stays near 12 ms or below, 8b has sections above 16 | the cause is found and gone. Go on with 8c and 8d: they decide whether `ARES_TEST_HIP_AHEAD` becomes the rule |
+| 8a has sections above 16 ms | something else waits too. Stop, start 8a once more with `GPU_MAX_HW_QUEUES=1` in front (HIP's own setting: one queue for all streams), and send both logs |
+| neither has any | the slow speed did not come. Send the three requests to 8b again, up to three times |
+| all sections of 8a are slower than the best of 8b by more than 1 ms | the copies cost the step more than we computed. That is worth knowing; go on |
+
+At the end of each line stands what the step asked of HIP. In 8b there should be 20 to 25 waits a step for an
+event still to come (one a layer, and half of the steps only draft), in the others next to none. The answers
+must begin alike in all four. Stop at a hang, a fault or a wrong answer, and send that log.
 
 ## What a failure would tell
 
