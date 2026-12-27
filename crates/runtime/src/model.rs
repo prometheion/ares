@@ -899,7 +899,8 @@ pub trait Model: Send + Sync + 'static {
 
     /// The rows a piece of prompt that is cut to its time bound is a whole number of
     /// ([`crate::RuntimeConfig::piece_ms`]), where the model's prompt kernels take any such
-    /// number at about one price a row. 0, the default: a piece too dear is halved.
+    /// number from two on at about one price a row (one alone costs more a row, under a split
+    /// about 1.5 times as much). 0, the default: a piece too dear is halved.
     fn piece_multiple(&self) -> u32 {
         0
     }

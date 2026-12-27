@@ -66,7 +66,7 @@
 //! time ([`Pending::piece_rows`]): the request that waits gets its step after
 //! the one in flight and one piece at most. While nobody generates, a prompt
 //! that a piece holds whole makes that piece as small as it needs, where a
-//! smaller piece is no slower a row ([`Pending::piece_multiple`]): its first
+//! smaller piece costs little more a row ([`Pending::piece_multiple`]): its first
 //! token does not wait for a long prompt's rows beside its own.
 
 /// What the next step is for.
@@ -94,8 +94,11 @@ pub struct Pending<'a> {
     /// sequences included: what a step for prompts takes while another
     /// request waits.
     pub piece_rows: u32,
-    /// The rows a smaller piece is a whole number of where every such number costs about the
-    /// same a row (a dense model's prompt kernels); 0 where a smaller piece is a slower one.
+    /// The rows a smaller piece is a whole number of, for a model whose smaller pieces cost
+    /// little more a row (a dense one); 0 where a smaller piece is a slower one. From two of
+    /// them on a piece costs about the same a row whatever their number. One alone costs more:
+    /// under a split, where it is one group and nothing overlaps, about 1.5 times as much. It is
+    /// taken all the same for a short prompt beside a long one: it ends sooner than two.
     pub piece_multiple: u32,
     /// The most rows of a step: what a prompt read alone takes.
     pub max_rows: u32,
