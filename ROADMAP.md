@@ -17,6 +17,7 @@ Coming:
 
 What is left:
 - **Vulkan:** experts that do not fit into the memory the driver lets a graphics card read lie in ordinary RAM instead of on the drive (#568).
+- **Flash-Next:** its two drafters together, with experts on the drive, can end a request in a value that is not finite (#570).
 - **Fixes from the bug hunt:** pull requests #562 and #567.
 - **The release** (#314), started by hand from `main` once these are in. It brings one server binary for Linux x86_64, which runs on CUDA (13 or newer; Turing to Blackwell) where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL.
 
