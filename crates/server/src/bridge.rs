@@ -69,8 +69,9 @@
 //! that goes away cancels it the same way, by dropping the handler's future,
 //! which drops the [`CancelGuard`].
 
+use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use ares_api::{
@@ -78,7 +79,7 @@ use ares_api::{
     EngineStats, Event, EventSink, FinishReason, GenerateRequest, Progress, RequestId, TokenProbs,
     Usage,
 };
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
 use crate::error::ApiError;
 use crate::metrics::latency::{Latency, Took};
@@ -367,8 +368,10 @@ async fn hand_over(
     id: RequestId,
     submit: impl FnOnce(&dyn Engine) -> Result<(), ares_api::EngineError> + Send + 'static,
 ) -> Result<CancelGuard, ApiError> {
+    let turn = SUBMISSIONS.acquire().await.expect("nothing closes it");
     let held = lease.clone();
     let (accepted, _held) = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
         let engine = held.engine().clone();
         let accepted = submit(&*engine).map(|()| CancelGuard { engine, id, armed: true });
         // In this order: the guard cancels before the model is let go.
@@ -378,6 +381,14 @@ async fn hand_over(
     .map_err(|e| ApiError::internal(format!("the submission of the request was lost: {e}")))?;
     accepted.map_err(|e| ApiError::from_engine(&**lease.engine(), e))
 }
+
+/// Turns to hand a request to the engine, far below the 512 threads of the
+/// pool: bodies, statistics and loads of models keep threads of the same pool,
+/// and a request waits for its turn without a thread (#402).
+static SUBMISSIONS: LazyLock<Semaphore> = LazyLock::new(|| {
+    let processors = std::thread::available_parallelism().map_or(4, NonZero::get);
+    Semaphore::new((2 * processors).min(128))
+});
 
 /// A request that the engine has accepted.
 /// How often a request that waits for its engine looks whether the engine

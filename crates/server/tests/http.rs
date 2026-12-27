@@ -1075,6 +1075,41 @@ async fn a_client_that_leaves_while_its_prompt_is_tokenized_cancels_it_in_the_en
     assert_eq!(engine.cancelled(), [engine.submitted()[0].id]);
 }
 
+/// Submissions that are tokenized for long hold blocking threads of their own,
+/// with a cap: many at once leave threads for the rest (#402).
+#[tokio::test]
+async fn many_prompts_that_are_tokenized_leave_threads_for_the_rest() {
+    let gate = Gate::default();
+    let engine = MockEngine::script(vec![text("a"), done(FinishReason::Stop, 1, 1)]);
+    engine.set_stats(EngineStats::default());
+    engine.hold_submissions(&gate);
+    let app = app(&engine).await;
+    let mut calls = Vec::with_capacity(600);
+    for _ in 0..600 {
+        let app = app.clone();
+        calls.push(tokio::spawn(async move { post(&app, CHAT, &chat_body(json!({}))).await }));
+    }
+    // Wait until the submissions stop growing: all that may hold a thread of
+    // the engine hold one now.
+    let mut last = usize::MAX;
+    while engine.submitted().len() != last {
+        last = engine.submitted().len();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(last > 0, "the requests reached the engine");
+
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(3), get(&app, "/metrics"))
+        .await
+        .expect("the metrics answered within 3 s");
+    assert_eq!(answer.status(), StatusCode::OK);
+
+    gate.open();
+    for call in calls {
+        let response = call.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
 #[tokio::test]
 async fn a_client_that_leaves_a_stream_cancels_it_in_the_engine() {
     let engine = MockEngine::script(vec![text("a"), Step::UntilCancelled]);
