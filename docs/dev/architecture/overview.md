@@ -284,6 +284,10 @@ drafts that pay) or a **piece** of a prompt.
   at most `Model::prompt_rows`, where the model's prompt kernels reach their rate: for a dense
   model its widest step. Under a split a step of one group (256 rows) runs without the overlap of a
   second and costs about half as much again a row.
+  While nobody generates, a prompt that a piece holds whole makes it smaller where the model names
+  its tiles: twice the rows such prompts have left, in whole tiles (`Share::shared_piece`), since
+  half of a step goes to the prompt whose turn it is. So a short request's first token does not wait
+  for the rows of a long prompt that would fill the piece.
 - **The widest step of a dense model** (`dense/steps.rs`) has 512 rows, or 1024 where they pay and the
   context leaves the VRAM. `--ubatch-size` names the rows instead.
   - **They come last in the plan** (`Planning::wide_steps`): the context, named or not, the sequences

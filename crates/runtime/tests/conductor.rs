@@ -1275,6 +1275,44 @@ fn a_prompt_alone_takes_a_wider_step_only_within_its_time() {
     }
 }
 
+/// A short prompt that comes while a long one is read shares a step of only the rows it needs,
+/// where the model's smaller steps cost no more a row: 30 rows in 128, and not in the 640 that fit
+/// the time bound, whose rest the long prompt would fill. The long one then goes on alone in its
+/// widest steps.
+#[test]
+fn a_short_prompt_does_not_wait_for_the_rows_of_the_long_one_beside_it() {
+    for (multiple, shared) in [(128, 128), (0, 512)] {
+        let steps: Arc<Mutex<Vec<Vec<u32>>>> = Arc::default();
+        let model = model(|c| {
+            roomy(c);
+            c.max_rows = 1024;
+            c.piece_multiple = multiple;
+        });
+        let config = RuntimeConfig { piece_ms: 14.0, warm_up: true, ..config(false, 8192) };
+        let seen = steps.clone();
+        let rt = runtime_with(&model, config, |e| {
+            e.with_pool(8192, 16)
+                .with_record_cost(|record| Duration::from_micros(20 * u64::from(record.rows())))
+                .with_observer(move |record: &ares_runtime::RecordView<'_>| {
+                    let rows = (0..record.segments()).map(|i| record.segment(i).n_rows);
+                    seen.lock().unwrap().push(rows.collect());
+                })
+        });
+        let before = steps.lock().unwrap().len();
+        let long = start(&rt, request(&Rng(24).prompt(30_000), Some(1))).unwrap();
+        while steps.lock().unwrap().len() < before + 3 {
+            std::thread::yield_now();
+        }
+        start(&rt, request(&Rng(25).prompt(30), Some(1))).unwrap().finish();
+        long.finish();
+        let steps = steps.lock().unwrap();
+        let both = steps[before..].iter().position(|rows| rows.len() == 2).expect("a shared step");
+        let steps = &steps[before + both..];
+        assert_eq!(steps[0].iter().sum::<u32>(), shared, "tiles of {multiple}: {:?}", steps[0]);
+        assert!(steps[1..].iter().any(|rows| rows == &[1024]), "tiles of {multiple}: {steps:?}");
+    }
+}
+
 #[test]
 fn what_a_cell_costs_the_rounds_does_not_halve_the_steps_of_a_prompt() {
     // The turns of agents: 800 rows each on top of 2000 cells the cache has. 128

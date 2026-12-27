@@ -64,7 +64,10 @@
 //! expert slots of a mixture of experts lend it VRAM). Once another request
 //! waits, the steps of prompt shrink to a piece, which the caller bounds in
 //! time ([`Pending::piece_rows`]): the request that waits gets its step after
-//! the one in flight and one piece at most.
+//! the one in flight and one piece at most. While nobody generates, a prompt
+//! that a piece holds whole makes that piece as small as it needs, where a
+//! smaller piece is no slower a row ([`Pending::piece_multiple`]): its first
+//! token does not wait for a long prompt's rows beside its own.
 
 /// What the next step is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +92,9 @@ pub struct Pending<'a> {
     /// sequences included: what a step for prompts takes while another
     /// request waits.
     pub piece_rows: u32,
+    /// The rows a smaller piece is a whole number of where every such number costs about the
+    /// same a row (a dense model's prompt kernels); 0 where a smaller piece is a slower one.
+    pub piece_multiple: u32,
     /// The most rows of a step: what a prompt read alone takes.
     pub max_rows: u32,
     /// How the prompts that have started stand to the sequences that generate.
@@ -181,6 +187,28 @@ impl Share {
         }
     }
 
+    /// The rows of a step for several prompts while nobody generates, with a piece of `piece`
+    /// rows: twice what the prompts have left that such a piece holds together, the shortest
+    /// first, in whole [`Pending::piece_multiple`]s. The planner gives half of a step to the
+    /// prompt whose turn it is ([`plan`](crate::plan())), so those still complete in it, and do
+    /// not wait for the rows of a long prompt that would fill the piece.
+    fn shared_piece(pending: &Pending<'_>, piece: u32) -> u32 {
+        let multiple = pending.piece_multiple;
+        if multiple == 0 {
+            return piece;
+        }
+        let mut left: Vec<u32> = pending.prompts.iter().copied().filter(|&l| l > 0).collect();
+        left.sort_unstable();
+        let short = left.iter().fold(0, |sum: u32, &rows| match sum.saturating_add(rows) {
+            more if more <= piece => more,
+            _ => sum,
+        });
+        match short {
+            0 => piece,
+            rows => rows.saturating_mul(2).div_ceil(multiple).saturating_mul(multiple).min(piece),
+        }
+    }
+
     /// What the next step is. `price` is the time of a step of that many rows
     /// in milliseconds.
     pub fn next(&self, pending: &Pending<'_>, price: impl Fn(u32) -> f64) -> Turn {
@@ -196,7 +224,11 @@ impl Share {
         if pending.generating == 0 {
             // Alone, the widest step; next to another prompt, a piece, which
             // the planner shares between them.
-            return Turn::Piece { rows: if started == 1 { pending.max_rows } else { piece } };
+            let rows = match started {
+                1 => pending.max_rows,
+                _ => Self::shared_piece(pending, piece),
+            };
+            return Turn::Piece { rows };
         }
         if self.owed_ms <= 0.0 || pending.standing == Standing::Ahead {
             return Turn::Piece { rows };
@@ -266,7 +298,14 @@ mod tests {
     }
 
     fn pending(generating: u32, prompts: &[u32]) -> Pending<'_> {
-        Pending { generating, prompts, piece_rows: 256, max_rows: 512, standing: Standing::Level }
+        Pending {
+            generating,
+            prompts,
+            piece_rows: 256,
+            piece_multiple: 0,
+            max_rows: 512,
+            standing: Standing::Level,
+        }
     }
 
     /// A share whose rounds have given a generating sequence 2.31 tokens in
@@ -323,6 +362,35 @@ mod tests {
     fn a_prompt_that_waits_next_to_a_long_one_makes_the_steps_pieces() {
         let share = Share::new(20.0);
         assert_eq!(share.next(&pending(0, &[20_000, 40]), price), Turn::Piece { rows: 256 });
+    }
+
+    #[test]
+    fn a_short_prompt_makes_the_piece_it_shares_as_small_as_it_needs() {
+        let share = Share::new(20.0);
+        let rows = |piece_multiple, prompts: &[u32]| {
+            let pending =
+                Pending { piece_rows: 896, max_rows: 1024, piece_multiple, ..pending(0, prompts) };
+            match share.next(&pending, price) {
+                Turn::Piece { rows } => rows,
+                Turn::Round => panic!("nobody generates"),
+            }
+        };
+        // Half of the step is the long prompt's when its turn has come.
+        assert_eq!(rows(128, &[20_000, 40]), 128);
+        assert_eq!(rows(256, &[40, 20_000]), 256);
+        assert_eq!(rows(128, &[20_000, 300]), 640);
+        // Several short ones go together, and those that do not fit wait as before.
+        assert_eq!(rows(128, &[100, 20_000, 40]), 384);
+        assert_eq!(rows(128, &[800, 20_000, 40]), 896);
+        assert_eq!(rows(128, &[100, 100, 100, 100]), 896);
+        // Never more than a piece; nothing short, or a model whose smaller pieces are slower.
+        assert_eq!(rows(128, &[20_000, 700]), 896);
+        assert_eq!(rows(128, &[20_000, 9_000]), 896);
+        assert_eq!(rows(0, &[20_000, 40]), 896);
+        // Read alone, and beside a sequence that generates.
+        assert_eq!(rows(128, &[40]), 1024);
+        let beside = Pending { piece_multiple: 128, ..super::tests::pending(1, &[20_000, 40]) };
+        assert_eq!(share.next(&beside, price), Turn::Piece { rows: 255 });
     }
 
     #[test]

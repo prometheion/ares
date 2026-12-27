@@ -1989,6 +1989,7 @@ impl Conductor {
             generating,
             prompts: &self.prompt_rows,
             piece_rows: piece,
+            piece_multiple: self.model.piece_multiple(),
             max_rows: self.lone_rows(deepest),
             standing,
         };
