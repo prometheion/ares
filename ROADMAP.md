@@ -16,7 +16,7 @@ Coming:
 ## 1. Before the first release: 0.1.0
 
 What is left:
-- **Fixes from the bug hunt:** pull requests #562 and #567.
+- **Fixes from the bug hunt:** pull request #567.
 - **The release** (#314), started by hand from `main` once these are in. It brings one server binary for Linux x86_64, which runs on CUDA (13 or newer; Turing to Blackwell) where the NVIDIA driver is there and on Vulkan otherwise. Linux only: no Windows or WSL.
 
 The measurements for the README (#314) set every engine up the same way: the 27B against llama.cpp, the 35B and Flash-Next against Strata, with one request, four agents at once, and the memory held. The release does not wait for all of them.
