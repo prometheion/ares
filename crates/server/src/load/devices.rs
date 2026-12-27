@@ -230,11 +230,11 @@ impl LlamaPlace {
 }
 
 /// `VkDriverId` values that llama.cpp ranks when two drivers expose one GPU.
-mod driver_id {
+pub(super) mod driver_id {
     pub(super) const AMD_PROPRIETARY: i32 = 1;
     pub(super) const AMD_OPEN_SOURCE: i32 = 2;
     pub(super) const MESA_RADV: i32 = 3;
-    pub(super) const NVIDIA_PROPRIETARY: i32 = 4;
+    pub(in crate::load) const NVIDIA_PROPRIETARY: i32 = 4;
     pub(super) const INTEL_PROPRIETARY_WINDOWS: i32 = 5;
     pub(super) const INTEL_OPEN_SOURCE_MESA: i32 = 6;
     pub(super) const QUALCOMM_PROPRIETARY: i32 = 8;

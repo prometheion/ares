@@ -337,6 +337,22 @@ Below the limit, the engine holds what the machine has available less a small he
 other programs need memory, it gives memory back between steps, the prompt cache first, and takes
 it again when it is free.
 
+### On Vulkan the driver sets a second limit
+
+Memory that a Vulkan device reads lies in a heap of the driver's, which is smaller than the RAM.
+The engine page-locks no more than that heap less a rest, whatever `--ram` says; the load's log
+names the heap and what may be locked (`page-locked RAM is cut from ...`). CUDA has no such heap.
+
+| Driver | The heap | What the engine page-locks of it |
+| --- | --- | --- |
+| NVIDIA's own | three quarters of the RAM | all but 512 MiB |
+| AMD's on Linux (RADV, AMDVLK) | half of the RAM | three quarters of the heap |
+| others | the driver's | three quarters of the heap |
+
+On AMD the heap can be made larger with a parameter of the kernel, `ttm.pages_limit`, in pages of
+4 KiB: `ttm.pages_limit=12582912` on the kernel's command line is 48 GiB. (`amdgpu.gttsize`, in
+MiB, is the older name, which newer kernels warn about.) Ares has not been run with it.
+
 ### Several models
 
 With a preset file (`--models-preset`) several models can be loaded at once. How to write the

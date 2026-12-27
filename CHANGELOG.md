@@ -53,6 +53,7 @@ the release's notes.
 - On Vulkan a mixture's reply beside idle conversations that fill VRAM is 5 to 8 % faster: the idle ones make room for it (#551)
 - Muse Glimmer writes faster with its DFlash2 drafter, 6 to 53 % by text with UD-Q4_K_XL on a tensor split over two cards (#549)
 - `--generation-floor` is 15 tokens/s by default, not 20: a 27K prompt beside a reply is read 11 to 17 % sooner on two dense models, and the reply writes slower meanwhile (#553)
+- On Vulkan with NVIDIA's driver a mixture holds more experts in RAM: page-locked memory may take the driver's heap but for 512 MiB, not three quarters of it (#0)
 
 ### Bug fixes
 

@@ -473,8 +473,9 @@ mod tests {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
 
-    /// The tester's RX 9070 XT on a machine of 64 GB (#346): heap 0, the GTT, 31.35 GiB, of which
-    /// the process holds 40 MiB; with what the loaded models booked of it (`others`).
+    /// The tester's RX 9070 XT (RADV, driver 3) on a machine of 64 GB (#346): heap 0, the GTT,
+    /// 31.35 GiB, of which the process holds 40 MiB; with what the loaded models booked of it
+    /// (`others`).
     fn gtt(others: u64) -> HeapCap {
         let size = (31.35 * GIB as f64) as u64;
         let heap = HeapState {
@@ -484,7 +485,7 @@ mod tests {
             usage: Some(40 * MIB),
             device_local: false,
         };
-        HeapCap::of(0, heap, others)
+        HeapCap::of((0, 3), heap, others)
     }
 
     /// A budget that may page-lock `lockable`, of which the engine needs `required` to run, with

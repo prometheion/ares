@@ -260,8 +260,15 @@ default, and every submission must be able to make all of it resident: a tier of
 heap of 31.35 GiB lost the device at the first submission. So the load cuts what the engine
 page-locks (`Budget::lockable`, and the plan's `ram::lockable`) to the driver's budget for that
 heap (`VK_EXT_memory_budget`, else its size), less what the process holds there already, less a
-quarter of the heap (`HEADROOM_SHARE`: the driver's own use, and amdgpu's TTM limit of pages,
-which equals the GTT's size, so that a full heap swaps under every submission). Several models of
+headroom. The headroom is a quarter of the heap (`HEADROOM_SHARE`: the driver's own use, and
+amdgpu's TTM limit of pages, which equals the GTT's size, so that a full heap swaps under every
+submission), and on NVIDIA's own driver (by its `VkDriverId`; NVK is Mesa's and keeps the quarter)
+at most 512 MiB (`NVIDIA_HEADROOM`, #568). There the heap is a limit of the driver's for each
+process, three quarters of the RAM: filled to its size, every submission went through at full
+speed, and only the next allocation was refused
+([the measurement](../experiments/vulkan-host-heap.md)). Its budget is the heap's size however much
+other programs hold and however little RAM is free, so the cap does not keep the machine's
+memory there: the watch does ("Following the machine"), as on CUDA. Several models of
 one process (the router) share the heap, and an engine's tier and prompt cache grow to its limit
 after its load: so every loaded engine books its page-locked limit on the heaps of its Vulkan
 devices (`host_heap::Booking`, held by `Loaded` until the unload), and a load counts what the
