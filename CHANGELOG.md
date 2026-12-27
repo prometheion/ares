@@ -110,3 +110,4 @@ the release's notes.
 - The test of drafts beside a paused prompt pass no longer fails at a near tie, and a second one compares the bits (#563)
 - The user documents recommend `--cache` for agents and long conversations, and say what it costs (#559)
 - The results of 0.1.0 against Strata and llama.cpp, for one request and four agents (#560)
+- The results of 0.1.0 on an RTX 5060 Ti against Strata and llama.cpp, over the RAM each engine gets (#575)
