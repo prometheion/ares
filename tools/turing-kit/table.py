@@ -213,13 +213,17 @@ def bench_table(out):
 
 def clocks_table(out):
     """Whether the card held its clocks: the median and the lowest while a bench ran."""
+    def of(seen, field):
+        """The field's numbers: nvidia-smi says [N/A] for what a card does not tell, and some versions give fractions."""
+        return [float(one[field]) for one in seen if re.fullmatch(r"[\d.]+", one.get(field) or "")]
+
     rows = []
     for path in sorted((out / "benches").glob("*.clocks.csv")):
         with open(path) as file:
-            seen = [one for one in csv.DictReader(file) if (one.get("utilization.gpu") or "0").isdigit() and int(one["utilization.gpu"]) > 50]
-        if seen:
-            clocks = [int(one["clocks.sm"]) for one in seen if one["clocks.sm"].isdigit()]
-            rows.append([path.name.removesuffix(".clocks.csv"), statistics.median(clocks), min(clocks), max(int(one["temperature.gpu"]) for one in seen if one["temperature.gpu"].isdigit()),
+            seen = [one for one in csv.DictReader(file) if (of([one], "utilization.gpu") or [0])[0] > 50]
+        clocks, heat = of(seen, "clocks.sm"), of(seen, "temperature.gpu")
+        if clocks:
+            rows.append([path.name.removesuffix(".clocks.csv"), f"{statistics.median(clocks):.0f}", f"{min(clocks):.0f}", f"{max(heat):.0f}" if heat else "",
                          f"{seen[-1]['pcie.link.gen.current']}.0 x{seen[-1]['pcie.link.width.current']}"])
     return markdown(["Bench", "Clock, median MHz", "lowest", "Temperature at most", "PCIe"], rows) if rows else []
 

@@ -7,7 +7,7 @@
     python3 tools/turing-kit/run.py benches pack         these stages only
 
 The stages, in order: facts, build, correct, benches, model, strata, pack. A run that was stopped
-goes on where it was: what is done for this commit is not run again (--again NAME runs one anew).
+goes on where it was: what is done for these sources is not run again (--again NAME runs one anew).
 A test or a bench that fails is kept with its output, and the run goes on.
 
 It needs no root, writes only into --out and cargo's target folder, downloads no model and sends
@@ -55,26 +55,28 @@ REAL_SUITES = {"qwen4exp_gpu": ("ARES_TEST_QWEN4_35B", "ARES_TEST_FLASH_NEXT"),
                "qwen4exp_real": ("ARES_TEST_QWEN4_35B", "ARES_TEST_FLASH_NEXT")}
 SHORT_SUITES = ["gpu", "prefill", "mmvq", "layers", "attention", "q4"]
 
-# Name, example, arguments of the whole run, arguments of --short (None: not in it), minutes of each.
+# Name, example, arguments of the whole run, arguments of --short (None: not in it).
 # An option the checkout's example does not have is left out with its value, and the output says so.
 BENCHES = [
-    ("few-rows", "few_rows_bench", "--rows 1,2,3,4,8,16 all:17408x5120", "--rows 1,4 q4_K:17408x5120 q8_0:17408x5120 iq2_xxs:17408x5120"),
-    ("few-rows-small", "few_rows_bench", "--rows 1,4,8 --pool-mib 512 q4_K:2048x2048 q8_0:2048x2048 q8_0:512x2048", None),
-    ("prefill", "prefill_bench", "--rows 16,512,1024 --decode-rows 16", "--rows 1024 --types q4_K,q8_0 --decode-rows 0"),
-    ("attention", "attention_bench", "--windows 1,8,16", "--pairs q8/q8 --hist 32768 --rows 1 --seqs 1 --prompt 1024 --iters 10"),
-    ("attention-flash-next", "attention_bench", "--kv 2 --g 12 --pairs q8/q8 --windows 1,8", None),
+    ("few-rows", "few_rows_bench", "--rows 1,2,3,4,8,16 all:17408x5120",
+     "--rows 1,4,8 q4_K:17408x5120 q6_K:17408x5120 q8_0:17408x5120 q3_K:17408x5120 iq2_xxs:17408x5120 iq4_xs:17408x5120"),
+    ("few-rows-small", "few_rows_bench", "--rows 1,4,8 --pool-mib 512 q4_K:2048x2048 q8_0:2048x2048 q8_0:512x2048", "--rows 1 --pool-mib 512 q4_K:2048x2048 q8_0:2048x2048"),
+    ("prefill", "prefill_bench", "--rows 16,512,1024 --decode-rows 0 --paths int8,f16,f16flush,layout",
+     "--rows 512,1024 --types q4_K,q6_K,q8_0,q3_K,iq2_xxs,iq4_xs --decode-rows 0 --paths int8,f16,f16flush,layout"),
+    ("attention", "attention_bench", "--windows 1,8,16", "--pairs q8/q8 --hist 4096,32768 --rows 1,4 --seqs 1 --prompt 1024 --windows 8"),
+    ("attention-flash-next", "attention_bench", "--kv 2 --g 12 --pairs q8/q8 --windows 1,8", "--kv 2 --g 12 --pairs q8/q8 --hist 32768 --rows 1 --seqs 1 --prompt 1024"),
     ("attention-sliding", "sliding_bench", "", None),
     ("attention-from-ram", "far_attention_bench", "", None),
-    ("layers", "layers_bench", "0 all", "0 decode"),
-    ("mixer-flash-next", "mixer_read_bench", "--shape 4x2560x320", "--rows 1 --pool-mib 512 q8_0 bf16"),
-    ("mixer-35b", "mixer_read_bench", "--shape 4x2048x256", None),
+    ("layers", "layers_bench", "0 all", "0 all"),
+    ("mixer-flash-next", "mixer_read_bench", "--shape 4x2560x320", "--shape 4x2560x320 --rows 1,4 --pool-mib 512 q8_0 bf16"),
+    ("mixer-35b", "mixer_read_bench", "--shape 4x2048x256", "--shape 4x2048x256 --rows 1,4 --pool-mib 512 q8_0 bf16"),
     ("mixer-35b-f32-inject", "mixer_read_bench", "--shape 4x2048x256 --inject f32", None),
-    ("mixer-prompt", "mixer_read_bench", "--shape 4x2048x256 --prompt 64,512", None),
-    ("selection", "qsa_select_bench", "", "--cells 131072 --rows 1"),
+    ("mixer-prompt", "mixer_read_bench", "--shape 4x2048x256 --prompt 64,512", "--shape 4x2048x256 --prompt 512 q8_0 bf16"),
+    ("selection", "qsa_select_bench", "", "--cells 131072 --rows 1,4"),
     ("selection-dense", "qsa_select_bench", "--shape 16x256", None),
     ("two-products", "two_bench", "", "--rows 1"),
     ("experts", "expert_types_bench", "0", "0"),
-    ("sampler", "sampler_steps", "", None),
+    ("sampler", "sampler_steps", "", "--rows 1"),
     ("upload", "upload_bench", "", "--mib 512"),
 ]
 # Without one of these options in the checkout the bench would only repeat another line of the list.
@@ -173,10 +175,11 @@ class Kit:
         self.target = pathlib.Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "target").resolve()
         self.out = (args.out or self.target / "turing-kit").resolve()
         self.commit = output_of("git", "-C", str(REPO), "rev-parse", "HEAD") or "unknown"
-        # A changed file outside this folder is another build.
         self.changed = output_of("git", "-C", str(REPO), "status", "--porcelain", "--untracked-files=no") or ""
-        state = hashlib.sha256((output_of("git", "-C", str(REPO), "diff", "HEAD", "--", "crates", "Cargo.lock") or "").encode())
-        self.state = f"{self.commit[:12]}-{state.hexdigest()[:8]}-{args.test_build or 75}"
+        # What was done holds as long as the engine's sources are the same, whatever else a commit changes.
+        sources = [output_of("git", "-C", str(REPO), "rev-parse", "HEAD:crates", "HEAD:Cargo.lock", "HEAD:Cargo.toml"),
+                   output_of("git", "-C", str(REPO), "diff", "HEAD", "--", "crates", "Cargo.lock", "Cargo.toml")]
+        self.state = f"{hashlib.sha256(repr(sources).encode()).hexdigest()[:16]}-{args.test_build or 75}"
         self.archs = args.test_build or "75"
         self.child = None
         cards = query(["index", "name", "compute_cap"])
@@ -239,11 +242,13 @@ class Kit:
                 self.child = subprocess.Popen(list(map(str, command)), cwd=cwd, env={**self.env, **(env or {})}, stdin=subprocess.DEVNULL,
                                               stdout=stdout or log, stderr=log if stdout else subprocess.STDOUT, start_new_session=True)
             except OSError as error:
-                raise Stop(f"{command[0]} does not start: {error}")
+                code, why = 127, f"does not start: {error.strerror}"
+                log.write(f"{command[0]}: {error}\n")
             if sampler:
                 sampler.start()
             try:
-                code = self.child.wait(limit)
+                if self.child:
+                    code = self.child.wait(limit)
             except subprocess.TimeoutExpired:
                 why = f"stopped after {minutes(limit)}"
                 self.kill()
@@ -363,11 +368,13 @@ class Kit:
         programs |= more
         for package in ("ares-cuda", "ares-model"):
             tests = [f for p, s in self.all_suites() if p == package for f in ("--test", s)]
-            more, _ = self.cargo(f"tests-{package}", "test", "--no-run", "-p", package, *tests)
+            # In release: the reference on the CPU takes most of a suite's time, and the build has the kernels already.
+            more, _ = self.cargo(f"tests-{package}", "test", "--release", "--no-run", "-p", package, *tests)
             programs |= more
         peak = self.out / "build/peak"
         record = self.step("build", "peak", [nvcc, "-O3", "-std=c++17", "-arch=sm_75", "-o", peak, HERE / "peak.cu"])
         if record["code"] == 0:
+            peak.chmod(0o755)
             programs["peak"] = str(peak)
         (self.out / "build/programs.json").write_text(json.dumps({"state": self.state, "programs": programs}))
         self.machine_code(folder)
@@ -449,8 +456,12 @@ class Kit:
 
     def quiet(self):
         """What else is on the card, which would make every number wrong."""
-        now = query(["memory.used", "utilization.gpu"], self.card["index"])[0]
-        used, busy = (int(value) if value.isdigit() else 0 for value in now.values())
+        seen = []
+        for _ in range(3):  # The card still counts as busy for a moment after a bench.
+            time.sleep(1)
+            now = query(["memory.used", "utilization.gpu"], self.card["index"])[0]
+            seen.append([float(value) if re.fullmatch(r"[\d.]+", value) else 0 for value in now.values()])
+        used, busy = (round(min(values)) for values in zip(*seen))
         if used > 1500 or busy > 15:
             say(f"  ATTENTION: {used} MiB of the card are in use and it is {busy} % busy. Close what uses it: the times will be too long.")
 
@@ -625,6 +636,7 @@ class Kit:
                 if not text:
                     raise RuntimeError(f"nsys stats says nothing about the {part}")
                 (folder / f"kernels-{part}.csv").write_text(text + "\n")
+                report.with_suffix(".sqlite").unlink(missing_ok=True)  # What stats made of the report.
         finally:
             subprocess.run([nsys, "shutdown", f"--session={session}", "--kill=sigterm"], timeout=120, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
         return facts

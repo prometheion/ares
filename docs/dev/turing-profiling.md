@@ -11,74 +11,63 @@ its own where the kernels use what Turing lacks of Ampere (#26; how they work:
 | Run on a Turing card | never |
 | Tuned | not at all |
 
-This page is for someone with a Turing card: first whether it computes right, then where its time
-goes. The default build has the class; 75 joins `TESTED` in `crates/cuda/build.rs` when the suite
-passes on such a card.
+This page is for someone with a Turing card. One script does the work: whether the kernels compute
+right, how fast each one is against what the card can do, and where the time of a model goes. 75
+joins `TESTED` in `crates/cuda/build.rs` when the suites pass on such a card.
 
-## Build
+## Run it
 
-```sh
-export ARES_CUDA_ARCHS=75          # only Turing; the default builds 75,86,89,120
-cargo build --release -p ares-server
-# sm_75 code in every module (the build script writes them to target/release/build/ares-cuda/<hash>/out/)
-find target/release/build -path '*ares-cuda*' -name '*.fatbin' -exec cuobjdump -lelf {} +
-```
-
-The build warns that 7.5 is untested. The load log names the device as
-`Turing (7.5, RTX 20, GTX 16), the kernels' Turing paths (untested on a Turing card)`.
-
-## Correctness first
-
-Run the tests one card at a time, each with `--test-threads=1` (the variables are in
-[README.md](README.md#tests)). In this order, since each one leans on the one before:
-
-1. `ARES_TEST_CUDA=1 cargo test -p ares-cuda --test gpu --test prefill --test layout --test mmvq
-   --test mmvq_two --test layers -- --test-threads=1`: the weight kernels against the CPU
-   emulation (the `cp.async` stand-ins and the products of two and four smaller `mma`), the
-   layer kernels with the chunked delta rule (its products in f32 and its ring without
-   `mbarrier`).
-2. `... --test attention --test experts --test expert_rows --test q4 --test sampler --test tower
-   --test mesh_merge`: the attention in every shape Turing holds (at a head size of 256 the
-   planner cuts the items of Decode48 and Wide64 into Decode16's and the prompt kernel takes 64
-   vectors), the experts, the qwen4exp kernels, the sampler and the image tower.
-3. `cargo test -p ares-model --test qwen35_device --test qwen35_device_runtime --test
-   qwen35_prefix --test qwen35_prefix_part --test qwen35_failure` (dense models end to end
-   against the reference, on the synthetic served model). Then, with `ARES_TEST_QWEN4_35B` (and
-   `ARES_TEST_FLASH_NEXT` where it fits): `--test qwen4exp_device --test qwen4exp_gpu --test
-   qwen4exp_real`.
-4. `ares --self-check quick` with a models directory: the synthetic `qwen35` model against the
-   CPU reference on every device, and a summary to send.
-
-A test that fails is worth more than a fast kernel: send its output first.
-
-## Where the time goes
-
-Serve one model at a time on the card, with nothing else on it:
+You need Linux, Python 3.11 or newer and what Ares needs to build
+([quickstart.md](../user/quickstart.md)). Close what uses the card.
 
 ```sh
-target/release/ares --model Qwen3.8-27B-UD-IQ2_XXS.gguf --devices 0 --port 8000 --step-profile 64
-target/release/ares --model Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --devices 0 --ram 24G \
-    --port 8000 --step-profile 64
+python3 tools/turing-kit/run.py --plan               # what it does, how long, where it writes
+python3 tools/turing-kit/run.py --short              # first: about 10 minutes after the build
+python3 tools/turing-kit/run.py --model <file.gguf>  # then everything
 ```
 
-Then send one long prompt (8000 tokens or more) and one answer of 500 tokens with
-`temperature: 0`, and keep the log: the request's timings and the step profile's lines say how
-long a prompt step and a decode step take and how much of it is the host's.
+The last line names one zip to send. Without `--model` the script names files that fit the card; it
+downloads none.
 
-For the kernels, record the same two requests with Nsight Systems and then look at the
-heaviest kernels with Nsight Compute:
+| Stage | What it does |
+| --- | --- |
+| `facts` | card, driver, toolkit, PCIe link, CPU, RAM, commit |
+| `build` | server, benches and tests for class 7.5 only (`ARES_CUDA_ARCHS=75`), and whether every module has its machine code |
+| `correct` | the suites of `ares-cuda`, then those of `ares-model` on made-up models, then `ares --self-check quick`. A test that fails runs once more alone, since a kernel that faults takes the tests after it with it |
+| `benches` | what the card can do at most (`tools/turing-kit/peak.cu`: int8 and f16 products, reading VRAM), then every bench of `crates/cuda/examples` that times a kernel Turing runs |
+| `model` | a long prompt and a long reply, one at a time and without drafts: the step profile, the kernels' shares (`nsys`), the counters of the heaviest ones (`ncu`) |
+| `strata` | the same file and prompts on Ares and Strata in turn (A B B A), with `--strata <its folder>` |
+| `pack` | `table.md` (kernel, time, GB/s or TOPS, share of the peak) and the zip |
+
+- **Stages alone:** `run.py benches pack`. Everything goes into `turing-kit` in cargo's target folder.
+- **Stopped?** The same command goes on: what is done for the same sources is not run again, `--again
+  <name>` runs one anew.
+- **A failure** is kept with its output and the run goes on. It is worth more than a fast kernel.
+- **Other branches:** the script takes each bench's options from the checkout, so it runs on
+  `dev/0.2` too.
+- **The zip** has no user name, host name, folder or serial number. Look into it before you send it.
+- **`ncu` needs a right** most systems give to root only. Without it that part is skipped. The driver
+  option `NVreg_RestrictProfilingToAdminUsers=0` opens it; the script does not change it.
+- **No Turing card?** `--test-build 89` builds the Turing paths for another class and runs the same
+  there (`ARES_CUDA_TURING_PATHS=1`): a check of the script and of the results, not of the speed.
+
+## By hand
+
+One suite or one test, with its whole output (the variables: [README.md](README.md#tests)):
 
 ```sh
-nsys profile -t cuda,nvtx --cuda-graph-trace=node -o turing-decode \
-    target/release/ares --model <model> --devices 0 --port 8000
-# send the requests, stop the server with Ctrl-C
-nsys stats --report cuda_gpu_kern_sum turing-decode.nsys-rep > kernels.txt
-
-ncu --target-processes all -k regex:'ares_(mm_|mmr_|attn_|er_|delta_chunk)' -c 40 \
-    --set full -o turing-kernels target/release/ares --model <model> --devices 0 --port 8000
+ARES_CUDA_ARCHS=75 ARES_TEST_CUDA=1 cargo test -p ares-cuda --test layers -- --test-threads=1 --nocapture <test>
 ```
 
-The decode step runs as a CUDA graph: `--cuda-graph-trace=node` shows its kernels one by one.
+With `ARES_TEST_QWEN4_35B` or `ARES_TEST_FLASH_NEXT` set to a file, the script's `correct` also runs
+`qwen4exp_gpu` and `qwen4exp_real` on it.
+
+A kernel's source lines, for a bench that shows it slow (one bench loads faster than a server):
+
+```sh
+ncu -k regex:'ares_mmr_' --filter-mode per-launch-config -c 1 --set full -o layout-kernels \
+    target/release/examples/prefill_bench --types q4_K --rows 1024
+```
 
 ## The likely levers
 
@@ -92,11 +81,3 @@ What was replaced on Turing was chosen to be right, not fast.
 | Registers | at head size 256 the prompt kernel and Decode16 spill 16 and 32 bytes of stack a thread on sm_75 (8 and 0 on sm_86); `cuobjdump -res-usage` on a module's fat binary lists them | |
 | Threads: 1024 a multiprocessor (Ampere GeForce: 1536) | fewer blocks per launch at once; what is measured at load (the prompt kernel's blocks, the chunked delta rule's widths) adapts, the fixed shapes do not | |
 | The chunked delta rule | off by default on Turing, as on every class it was not timed on (`DELTA_CHUNK_CLASSES` in `crates/cuda/src/layers.rs`) | `layers_bench` times it against the row walk |
-
-## What to send back
-
-- the card, its driver, the CUDA toolkit and the commit;
-- the output of every test that failed, or the summary that all passed;
-- the self-check's summary;
-- the load log and the request timings with the step profile, per model;
-- `kernels.txt` and the Nsight Compute report of the heaviest kernels.
