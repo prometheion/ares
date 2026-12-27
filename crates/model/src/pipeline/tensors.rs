@@ -10,8 +10,10 @@
 
 use std::ops::Range;
 
-use super::shape::Experts;
-use crate::files::{ExpertStack, Matrix};
+use ares_core::Activation;
+
+use super::shape::{Experts, FeedForward, Shape};
+use crate::files::{ExpertPlace, ExpertStack, Matrix};
 
 /// Every tensor of a model that its pipeline reads. The rows of an n-gram table are none of them
 /// ([`super::shape::Lookup::TABLE`]).
@@ -42,6 +44,31 @@ impl<'g> Tensors<'g> {
     /// The matrix that turns the final hidden state into logits.
     pub fn head(&self) -> &Matrix<'g> {
         self.output.as_ref().unwrap_or(&self.embedding)
+    }
+
+    /// Refuses feed-forward parts that are not those `shape` describes: the two halves of a
+    /// description come from one file, and what both of them say has to agree.
+    pub fn check_feed_forward(&self, shape: &Shape) -> Result<(), String> {
+        let layers = self.layers.iter().zip(&shape.ff).enumerate();
+        for (i, (layer, ff)) in layers {
+            let checked = match (&layer.ffn, ff) {
+                (FeedForwardTensors::None, FeedForward::None) => Ok(()),
+                (FeedForwardTensors::Dense(ffn), FeedForward::Dense { ff, activation }) => {
+                    let gate = ffn.gate.as_ref().map(|gate| gate.rows());
+                    if gate != activation.has_gate().then_some(*ff) || ffn.up.rows() != *ff {
+                        Err(format!("the matrices are not those of {activation:?} over {ff}"))
+                    } else {
+                        Ok(())
+                    }
+                }
+                (FeedForwardTensors::Experts(moe), FeedForward::Experts(e)) => {
+                    moe.check(e, shape.n_embd)
+                }
+                _ => Err("the tensors are of another kind than the description's".into()),
+            };
+            checked.map_err(|what| format!("layer {i}, feed-forward part: {what}"))?;
+        }
+        Ok(())
     }
 }
 
@@ -186,6 +213,8 @@ pub struct IndexerTensors<'g> {
 /// The feed-forward part of a layer, by its kind ([`super::shape::FeedForward`]).
 #[derive(Clone, Debug)]
 pub enum FeedForwardTensors<'g> {
+    /// None: the layer is its mixer alone.
+    None,
     /// A dense one.
     Dense(FfnTensors<'g>),
     /// A mixture of experts (boxed: it is much larger than a dense part).
@@ -203,6 +232,7 @@ impl<'g> FeedForwardTensors<'g> {
         match self {
             Self::Dense(dense) => dense,
             Self::Experts(_) => panic!("a layer of experts has no dense feed-forward part"),
+            Self::None => panic!("the layer has no feed-forward part"),
         }
     }
 
@@ -210,46 +240,137 @@ impl<'g> FeedForwardTensors<'g> {
     ///
     /// # Panics
     ///
-    /// Panics for a dense layer: the mixture pipeline, which asks, opens no model with one
-    /// ([`super::Shape::check_mixture`]).
+    /// Panics for a layer without experts.
     pub fn experts(&self) -> &ExpertTensors<'g> {
+        self.routed().expect("the layer has no experts")
+    }
+
+    /// The mixture of experts, where the layer has one.
+    pub fn routed(&self) -> Option<&ExpertTensors<'g>> {
         match self {
-            Self::Experts(experts) => experts,
-            Self::Dense(_) => panic!("a dense layer has no experts"),
+            Self::Experts(experts) => Some(experts),
+            Self::None | Self::Dense(_) => None,
         }
     }
 }
 
-/// The tensors of a mixture of experts: the router, the routed experts, of which every one is a
-/// SwiGLU, and the shared expert beside them.
+/// The tensors of a mixture of experts: the router, the routed experts and the shared expert
+/// beside them.
 #[derive(Clone, Debug)]
 pub struct ExpertTensors<'g> {
     /// The router, `n_embd` to the experts.
     pub router: Matrix<'g>,
-    /// The gates of the routed experts, each `n_embd` to `ff`.
-    pub gate: ExpertStack<'g>,
-    /// Their up projections, each `n_embd` to `ff`.
+    /// What the choice of each expert has added ([`ares_core::BiasOn`] says to what), where the
+    /// router has a bias. It moves the picks and never their weights.
+    pub router_bias: Option<Vec<f32>>,
+    /// The gates of the routed experts, each their width to `ff`; `None` for experts of two
+    /// matrices ([`Experts::activation`]).
+    pub gate: Option<ExpertStack<'g>>,
+    /// Their up projections, each their width to `ff`.
     pub up: ExpertStack<'g>,
-    /// Their down projections, each `ff` to `n_embd`.
+    /// Their down projections, each `ff` to their width.
     pub down: ExpertStack<'g>,
+    /// The projections around experts of a width of their own; `None` where they read the
+    /// model's ([`Experts::width`]).
+    pub latent: Option<LatentTensors<'g>>,
     /// The shared expert.
     pub shared: SharedTensors<'g>,
 }
 
-impl ExpertTensors<'_> {
-    /// The stored bytes of one routed expert.
-    pub fn expert_bytes(&self) -> u64 {
-        [&self.gate, &self.up, &self.down].iter().map(|stack| stack.expert_bytes() as u64).sum()
+/// The way of a row into routed experts that are narrower than the model, and back:
+/// `up (rms(sum over the picks) * norm)`, where the picks read `down x`.
+#[derive(Clone, Debug)]
+pub struct LatentTensors<'g> {
+    /// The experts' input, `n_embd` to their width.
+    pub down: Matrix<'g>,
+    /// The weight of the norm of the experts' weighted sum.
+    pub norm: Vec<f32>,
+    /// The normed sum, the experts' width to `n_embd`.
+    pub up: Matrix<'g>,
+}
+
+impl<'g> ExpertTensors<'g> {
+    /// Routed experts of the layer.
+    pub fn n_expert(&self) -> usize {
+        self.up.n_expert()
     }
 
-    /// The numbers of these experts, of which a token uses `used`: a draft block's own, which no
-    /// key of the model's file has to say.
-    pub fn numbers(&self, used: usize) -> Experts {
+    /// The stored bytes of one routed expert.
+    pub fn expert_bytes(&self) -> u64 {
+        self.places().iter().map(|place| place.len as u64).sum()
+    }
+
+    /// Where the three matrices of a routed expert lie in the file, as the store keeps them and
+    /// the kernels read them: the pair and down. The pair is gate and up, or without a gate the
+    /// two halves of up's rows ([`ares_gpu::ExpertShape::pair_rows`]).
+    pub fn places(&self) -> [ExpertPlace; 3] {
+        let up = self.up.place();
+        let [first, second] = match &self.gate {
+            Some(gate) => [gate.place(), up],
+            None => {
+                let len = up.len / 2;
+                [ExpertPlace { len, ..up }, ExpertPlace { base: up.base + len as u64, len, ..up }]
+            }
+        };
+        [first, second, self.down.place()]
+    }
+
+    /// The bytes of the three matrices of routed expert `expert` ([`ExpertTensors::places`]).
+    pub fn matrices(&self, expert: usize) -> [&'g [u8]; 3] {
+        let up = self.up.expert(expert).bytes();
+        let (first, second) = match &self.gate {
+            Some(gate) => (gate.expert(expert).bytes(), up),
+            None => up.split_at(up.len() / 2),
+        };
+        [first, second, self.down.expert(expert).bytes()]
+    }
+
+    /// The numbers of these experts, whose forms are those of the model's experts `model`: a
+    /// draft block's own, which no key of the model's file has to say.
+    pub fn numbers(&self, model: &Experts) -> Experts {
         Experts {
-            count: self.gate.n_expert(),
-            used,
-            ff: self.gate.expert(0).rows(),
-            shared_ff: self.shared.ffn.gate.rows(),
+            count: self.n_expert(),
+            width: self.up.expert(0).cols(),
+            ff: self.up.expert(0).rows(),
+            shared_ff: self.shared.ffn.up.rows(),
+            ..*model
+        }
+    }
+
+    /// Refuses tensors that are not those of `experts` in a model of `n_embd` values: a matrix
+    /// that its activation does not name or misses, and projections around experts of the model's
+    /// own width, or none around narrower ones.
+    fn check(&self, experts: &Experts, n_embd: usize) -> Result<(), String> {
+        let gate = |what: &str, activation: Activation, has: bool| match activation.has_gate() {
+            wants if wants == has => Ok(()),
+            true => Err(format!("{what} has no gate matrix for {activation:?}")),
+            false => Err(format!("{what} has a gate matrix, which {activation:?} does not read")),
+        };
+        gate("a routed expert", experts.activation, self.gate.is_some())?;
+        gate("the shared expert", experts.shared_activation, self.shared.ffn.gate.is_some())?;
+        let (up, down) = (self.up.expert(0), self.down.expert(0));
+        let sizes = |m: &Matrix<'_>| (m.cols(), m.rows());
+        let (width, ff) = (experts.width, experts.ff);
+        let pair = self.gate.as_ref().map_or(sizes(&up), |gate| sizes(&gate.expert(0)));
+        if sizes(&up) != (width, ff) || pair != (width, ff) || sizes(&down) != (ff, width) {
+            return Err(format!("the routed experts are not {ff} values of {width}"));
+        }
+        if self.router_bias.as_ref().is_some_and(|bias| bias.len() != experts.count) {
+            return Err(format!("the router's bias has not {} values", experts.count));
+        }
+        match &self.latent {
+            None if width != n_embd => {
+                Err(format!("experts of {width} values in a model of {n_embd} lack projections"))
+            }
+            Some(_) if width == n_embd => Err("projections around experts of any width".into()),
+            Some(latent)
+                if sizes(&latent.down) != (n_embd, width)
+                    || sizes(&latent.up) != (width, n_embd)
+                    || latent.norm.len() != width =>
+            {
+                Err(format!("the experts' projections are not between {n_embd} and {width}"))
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -257,8 +378,8 @@ impl ExpertTensors<'_> {
 /// The tensors of the shared expert, which every token takes.
 #[derive(Clone, Debug)]
 pub struct SharedTensors<'g> {
-    /// The weights of its scalar gate, `n_embd` values.
-    pub scale: Vec<f32>,
+    /// The weights of its scalar gate, `n_embd` values; `None` for one that is added as it is.
+    pub scale: Option<Vec<f32>>,
     /// The expert, of the inner width `shared_ff`.
     pub ffn: FfnTensors<'g>,
 }
@@ -282,15 +403,33 @@ pub struct LookupTensors<'g> {
     pub conv: Vec<f32>,
 }
 
-/// The tensors of a feed-forward part (SwiGLU).
+/// The tensors of a feed-forward part: a SwiGLU's, or those of a part without a gate.
 #[derive(Clone, Debug)]
 pub struct FfnTensors<'g> {
-    /// The gate, `n_embd` to `n_ff`.
-    pub gate: Matrix<'g>,
+    /// The gate, `n_embd` to `n_ff`; `None` for an activation that reads none
+    /// ([`Activation::has_gate`]).
+    pub gate: Option<Matrix<'g>>,
     /// The up projection, `n_embd` to `n_ff`.
     pub up: Matrix<'g>,
     /// The down projection, `n_ff` to `n_embd`.
     pub down: Matrix<'g>,
+}
+
+impl<'g> FfnTensors<'g> {
+    /// The gate of a SwiGLU.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a part without one: the dense pipeline, which asks, opens no model with one
+    /// ([`super::Shape::check_dense`]).
+    pub fn swiglu_gate(&self) -> &Matrix<'g> {
+        self.gate.as_ref().expect("a SwiGLU has a gate")
+    }
+
+    /// Its matrices: the gate where it has one, up and down.
+    pub fn matrices(&self) -> impl Iterator<Item = &Matrix<'g>> {
+        self.gate.iter().chain([&self.up, &self.down])
+    }
 }
 
 /// The MTP layer: an attention layer that reads the normed embedding of the next token and

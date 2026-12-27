@@ -67,6 +67,9 @@ use crate::qwen4exp::weights::{
     StreamMixer, Weights,
 };
 
+use crate::pipeline::reference::feed_forward;
+use crate::pipeline::shape::{FeedForward, Shape as PipelineShape};
+use crate::pipeline::tensors::Tensors;
 use crate::reference::{conv_advance, logits_of};
 use ops::{matmul, par_ranges};
 use pieces::{conv_silu, delta_step, l2_norm};
@@ -388,6 +391,9 @@ pub struct Reference<'a, 'g> {
     /// The parts whose products round their activations ([`Reference::round_activations`]).
     rounded: Vec<RoundedPart>,
     newest: Option<(usize, usize)>,
+    /// The description whose feed-forward parts take the place of the file's
+    /// ([`Reference::with_feed_forward`]).
+    described: Option<(&'a PipelineShape, &'a Tensors<'g>)>,
 }
 
 impl<'a, 'g> Reference<'a, 'g> {
@@ -406,7 +412,17 @@ impl<'a, 'g> Reference<'a, 'g> {
             swapped: None,
             rounded: Vec::new(),
             newest: None,
+            described: None,
         }
+    }
+
+    /// The feed-forward parts of the layers are those of `shape` and `tensors`, computed by the
+    /// reference that reads a description (`pipeline/reference.rs`), and a layer without one
+    /// ends behind its mixer. For made-up models whose parts no file of this architecture has: the
+    /// rest of the model stays this reference's.
+    pub fn with_feed_forward(mut self, shape: &'a PipelineShape, tensors: &'a Tensors<'g>) -> Self {
+        self.described = Some((shape, tensors));
+        self
     }
 
     /// Uses `threads` threads for the large multiplications, the experts and
@@ -778,9 +794,20 @@ impl<'a, 'g> Reference<'a, 'g> {
         observer.tensor(Some(layer), "attn_out", n, &out);
         self.write(r, &out, &inj, n);
 
+        let described = self.described.map(|(c, w)| (&c.ff[layer], &w.layers[layer].ffn));
+        if let Some((FeedForward::None, _)) = described {
+            return LayerKept { rows, routing: Routing::default(), ngram };
+        }
         let (m, inj) = self.read(&weights.ffn_mixer, r, n);
         observer.tensor(Some(layer), "ffn_in", n, &m);
-        let (out, routing) = self.feed_forward(&weights.ffn, &m, n, layer, observer);
+        let (out, routing) = match described {
+            None => self.feed_forward(&weights.ffn, &m, n, layer, observer),
+            Some((ff, ffn)) => {
+                let trace = feed_forward(ff, ffn, &m, &m, n, c.rms_eps);
+                let (ids, weights) = trace.picks.into_iter().flatten().unzip();
+                (trace.out, Routing { ids, weights })
+            }
+        };
         observer.tensor(Some(layer), "ffn_out", n, &out);
         self.write(r, &out, &inj, n);
         observer.tensor(Some(layer), "layer_out", n, r);

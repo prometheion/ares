@@ -210,8 +210,7 @@ pub(super) fn layer_parts(l: &crate::pipeline::LayerTensors<'_>) -> (u64, u64) {
         .as_ref()
         .map_or((0, 0), |s| (stream_mixer_bytes(&s.mixer), stream_mixer_bytes(&s.ffn)));
     let ffn = l.ffn.dense();
-    let ffn =
-        matrix_bytes(&ffn.gate) + matrix_bytes(&ffn.up) + matrix_bytes(&ffn.down) + ffn_streams;
+    let ffn = ffn.matrices().map(matrix_bytes).sum::<u64>() + ffn_streams;
     let mixer = mixer_streams
         + match &l.mixer {
             MixerTensors::Recurrent(r) => {
@@ -593,7 +592,7 @@ mod tests {
             n_embd: 5120,
             n_stream: 1,
             mixer_rank: 0,
-            ff: vec![FeedForward::Dense { ff: 17408 }; 64],
+            ff: vec![FeedForward::swiglu(17408); 64],
             lookup: None,
             n_vocab: 248_320,
             n_ctx: 262_144,

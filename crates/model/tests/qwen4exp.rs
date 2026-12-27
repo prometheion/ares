@@ -232,8 +232,11 @@ fn the_tensors_by_role_are_the_files_tensors() {
         }
         let (a_moe, b_moe) = (a.ffn.experts(), b.moe());
         matrix(&a_moe.router, &b_moe.router, what);
-        let stacks =
-            [(&a_moe.gate, &b_moe.gate), (&a_moe.up, &b_moe.up), (&a_moe.down, &b_moe.down)];
+        let stacks = [
+            (a_moe.gate.as_ref().unwrap(), &b_moe.gate),
+            (&a_moe.up, &b_moe.up),
+            (&a_moe.down, &b_moe.down),
+        ];
         for (a, b) in stacks {
             assert_eq!(a.place(), b.place(), "{what}");
             for expert in [0, a.n_expert() - 1] {
@@ -242,8 +245,8 @@ fn the_tensors_by_role_are_the_files_tensors() {
         }
         let bytes = b_moe.gate.expert_bytes() + b_moe.up.expert_bytes() + b_moe.down.expert_bytes();
         assert_eq!(a_moe.expert_bytes(), bytes as u64, "{what}");
-        assert_eq!(a_moe.shared.scale, b_moe.shared_gate_inp, "{what}");
-        matrix(&a_moe.shared.ffn.gate, &b_moe.shared_gate, what);
+        assert_eq!(a_moe.shared.scale.as_ref(), Some(&b_moe.shared_gate_inp), "{what}");
+        matrix(a_moe.shared.ffn.gate.as_ref().unwrap(), &b_moe.shared_gate, what);
         matrix(&a_moe.shared.ffn.up, &b_moe.shared_up, what);
         matrix(&a_moe.shared.ffn.down, &b_moe.shared_down, what);
         assert_eq!(a.lookup.is_some(), b.ngram.is_some(), "{what}");

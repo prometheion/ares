@@ -319,9 +319,7 @@ impl<'a> Estimate<'a> {
                 match (placement.mtp().filter(|draft| draft.device == index), &w.mtp) {
                     (Some(_), Some(DraftBlock::Layer(mtp))) => {
                         let at = &mtp.attention;
-                        weights += matrix_bytes(&mtp.ffn.gate)
-                            + matrix_bytes(&mtp.ffn.up)
-                            + matrix_bytes(&mtp.ffn.down)
+                        weights += mtp.ffn.matrices().map(matrix_bytes).sum::<u64>()
                             + matrix_bytes(&at.q)
                             + matrix_bytes(&at.k)
                             + matrix_bytes(&at.v)

@@ -170,7 +170,8 @@ fn dense_types<B: MixtureGpu>(w: &DeviceWeights<B>) -> Vec<GgmlType> {
             MixerW::Empty => {}
         }
         if let Some(shared) = &layer.moe.shared {
-            types.extend([shared.gate.ty, shared.up.ty, shared.down.ty]);
+            types.extend(shared.gate.map(|gate| gate.ty));
+            types.extend([shared.up.ty, shared.down.ty]);
         }
     }
     types.retain(|ty| !is_float(*ty));
@@ -672,7 +673,7 @@ impl<B: MixtureGpu> Part<B> {
                 // scaled by its gate, is in it already, and the experts' input is kept.
                 let in_pass = self.pass_record().is_some();
                 if let Some(shared) = &w.shared {
-                    self.shared(stream, shared, m, rows)?;
+                    self.shared(stream, shared, m, self.at(s.ysh), rows)?;
                     if in_pass {
                         let (ysh, gate, out) = (self.at(s.ysh), self.at(s.s), self.at(s.out));
                         self.q4.mixer.gate_scale(stream, ysh, gate, out, rows, self.n)?;
@@ -693,13 +694,14 @@ impl<B: MixtureGpu> Part<B> {
                 return self.mark(stream, Phase::Experts);
             }
             let router = w.router.ok_or_else(|| invalid("a layer without its router"))?;
+            let bias = w.router_bias.map(|bias| self.w.at(bias));
             let record = self.at(s.rec_full);
             let bytes = record_bytes(&w.shape, rows);
             // The router is a float matrix like the others: `logits[b][e]` is its row `e`
             // times row `b`.
             let router = Mat {
                 ty: GgmlType::F32,
-                n_in: w.shape.n_embd,
+                n_in: w.shape.router_width(),
                 n_out: w.shape.n_experts,
                 at: router,
                 layout: ares_gpu::WeightLayout::File,
@@ -714,7 +716,7 @@ impl<B: MixtureGpu> Part<B> {
                 // experts' input into the chunk's, for the round that runs every chunk.
                 let logits = self.at(s.logits);
                 self.experts.pick_rows_into(
-                    stream, &w.shape, logits, None, chunk, rows, row0, chunk_rows,
+                    stream, &w.shape, logits, bias, chunk, rows, row0, chunk_rows,
                 )?;
                 self.routed[i].record(stream)?;
                 self.kernels.prepare_prefill_activations(
@@ -727,7 +729,8 @@ impl<B: MixtureGpu> Part<B> {
                 )?;
                 self.pass_keep_input(stream, self.at(s.experts_f16), rows)?;
             } else {
-                self.experts.pick_rows(stream, &w.shape, self.at(s.logits), None, record, rows)?;
+                let logits = self.at(s.logits);
+                self.experts.pick_rows(stream, &w.shape, logits, bias, record, rows)?;
                 self.routed[i].record(stream)?;
                 self.side.wait_event(&self.routed[i])?;
                 self.side.copy_to_host(self.board.record_dst(i), record, bytes as usize)?;
@@ -736,17 +739,7 @@ impl<B: MixtureGpu> Part<B> {
             }
             self.mark(stream, Phase::Experts)?;
             if let Some(shared) = &w.shared {
-                let src = self.act_f32(m, self.n, rows);
-                self.product(stream, &shared.inp, m, src, self.at(s.s), rows)?;
-                self.shared(stream, shared, m, rows)?;
-                self.q4.mixer.gate_scale(
-                    stream,
-                    self.at(s.ysh),
-                    self.at(s.s),
-                    self.at(s.out),
-                    rows,
-                    self.n,
-                )?;
+                self.shared_gated(stream, shared, m, rows)?;
             } else {
                 stream.fill(
                     self.at(s.out),

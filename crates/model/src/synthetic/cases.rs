@@ -1,12 +1,13 @@
 //! The made-up models of an architecture for the suites of the pipelines: small files that cover
 //! each kind of layer it has, each with the CPU reference it is held to.
 
-use ares_core::GgmlType;
+use ares_core::{Activation, BiasOn, GgmlType, RouterForm, Score};
 use ares_gguf::Gguf;
 
 use super::{muse_glimmer as muse, qwen4exp as qwen4};
 use crate::dense::reference::{self, Trace};
-use crate::pipeline::{GateTensors, MixerTensors, Shape, Tensors};
+use crate::pipeline::shape::FeedForward;
+use crate::pipeline::{FeedForwardTensors, GateTensors, MixerTensors, Shape, Tensors};
 use crate::{architectures, muse_glimmer, qwen4exp, qwen35};
 
 /// A made-up model of an architecture.
@@ -29,9 +30,17 @@ pub struct Case {
 enum HeldTo {
     /// The reference of its architecture.
     Architecture(fn(&Gguf, &[u32]) -> Trace),
-    /// The reference that reads the description ([`reference::run`]), for a model no file of an
-    /// architecture describes: the description of the file with this change.
-    Description(fn(&mut Shape, &mut Tensors<'_>)),
+    /// A reference that reads the description, for a model no file of an architecture describes:
+    /// the description of the file with a change.
+    Description { change: fn(&mut Shape, &mut Tensors<'_>), run: Described },
+}
+
+/// A reference of the description of the model in a file, given beside it.
+type Described = fn(&Gguf, &Shape, &Tensors<'_>, &[u32]) -> Trace;
+
+/// The reference of the dense pipeline's parts ([`reference::run`]).
+fn by_description(_: &Gguf, c: &Shape, w: &Tensors<'_>, tokens: &[u32]) -> Trace {
+    reference::run(c, w, tokens)
 }
 
 impl Case {
@@ -47,7 +56,7 @@ impl Case {
         let architecture = architectures::of(gguf).unwrap();
         let mut shape = (architecture.shape)(gguf).unwrap();
         let mut tensors = (architecture.tensors)(gguf).unwrap();
-        if let HeldTo::Description(change) = self.held_to {
+        if let HeldTo::Description { change, .. } = self.held_to {
             change(&mut shape, &mut tensors);
         }
         (shape, tensors)
@@ -57,9 +66,9 @@ impl Case {
     pub fn trace(&self, gguf: &Gguf, tokens: &[u32]) -> Trace {
         match self.held_to {
             HeldTo::Architecture(run) => run(gguf, tokens),
-            HeldTo::Description(_) => {
+            HeldTo::Description { run, .. } => {
                 let (shape, tensors) = self.describe(gguf);
-                reference::run(&shape, &tensors, tokens)
+                run(gguf, &shape, &tensors, tokens)
             }
         }
     }
@@ -119,7 +128,7 @@ fn muse_glimmer_cases() -> Vec<Case> {
         case("sliding and global attention", HeldTo::Architecture(reference)),
         case(
             "sliding and global attention without a gate and norms of the heads",
-            HeldTo::Description(bare_heads),
+            HeldTo::Description { change: bare_heads, run: by_description },
         ),
     ]
 }
@@ -166,7 +175,7 @@ fn qwen35_cases() -> Vec<Case> {
             "attention without norms of the heads",
             1,
             GgmlType::F32,
-            Some(HeldTo::Description(|_, w| without_norms(w))),
+            Some(HeldTo::Description { change: |_, w| without_norms(w), run: by_description }),
         ),
         case("attention", 1, GgmlType::F32),
         case("recurrent and attention", 2, GgmlType::F32),
@@ -195,15 +204,61 @@ fn qwen4exp_cases() -> Vec<Case> {
     // rows can pick, so that a tier smaller than that misses some.
     let mut mixture = qwen4::Synthetic::small_kernels(5);
     mixture.shape.n_expert = 96;
+    let experts = || mixture.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0);
     vec![
         case("streams, a dense part and an indexer", dense.bytes(), 300, 5e-2),
-        case(
-            "streams, experts, an indexer and an n-gram layer",
-            mixture.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0),
-            64,
-            0.2,
-        ),
+        case("streams, experts, an indexer and an n-gram layer", experts(), 64, 0.2),
+        Case {
+            name: "a root of softplus with a bias, clamps, no scalar gate",
+            file: experts(),
+            cells: 64,
+            logits_within: 0.2,
+            held_to: HeldTo::Description { change: clamped_experts, run: by_parts },
+        },
     ]
+}
+
+/// The reference of `qwen4exp` with the feed-forward parts of the description.
+fn by_parts(gguf: &Gguf, c: &Shape, w: &Tensors<'_>, tokens: &[u32]) -> Trace {
+    use qwen4exp::{Config, LogitRows, Reference, SequenceState, Weights};
+    let config = Config::from_gguf(gguf).unwrap();
+    let weights = Weights::load(gguf, &config).unwrap();
+    let mut state = SequenceState::new(&config);
+    let window = Reference::new(&config, &weights)
+        .with_feed_forward(c, w)
+        .forward(&mut state, tokens, LogitRows::All)
+        .unwrap();
+    Trace { logits: rows(&window.logits, config.n_vocab), hidden: window.residual }
+}
+
+/// A bias for the choice of `count` experts of layer `layer`, from 0 to `largest`; expert 5 has
+/// `favour` more, enough that nearly every row picks it.
+fn router_bias(count: usize, layer: usize, largest: f32, favour: f32) -> Vec<f32> {
+    let spread = |e: usize| ((e * 37 + layer * 11) % 17) as f32 / 16.0 * largest;
+    (0..count).map(|e| spread(e) + if e == 5 { favour } else { 0.0 }).collect()
+}
+
+/// The feed-forward parts of DeepSeek-V4.1-Flash in kind: the root of softplus as the router's
+/// score, with a bias on it for the choice alone and weights that add up to 1.5; clamps in the
+/// routed and the shared experts, so tight that they cut many values; a shared expert that is
+/// added as it is.
+fn clamped_experts(c: &mut Shape, w: &mut Tensors<'_>) {
+    for (i, (ff, layer)) in c.ff.iter_mut().zip(&mut w.layers).enumerate() {
+        let (FeedForward::Experts(e), FeedForwardTensors::Experts(moe)) = (ff, &mut layer.ffn)
+        else {
+            panic!("a layer of the file without experts");
+        };
+        e.router = RouterForm {
+            score: Score::SqrtSoftplus,
+            bias_on: BiasOn::Score,
+            scale: 1.5,
+            floor: 1e-20,
+        };
+        e.activation = Activation::SwiGlu { clamp: Some(1.0) };
+        e.shared_activation = Activation::SwiGlu { clamp: Some(0.7) };
+        moe.router_bias = Some(router_bias(e.count, i, 0.5, 2.0));
+        moe.shared.scale = None;
+    }
 }
 
 #[cfg(test)]
@@ -243,5 +298,52 @@ mod tests {
             compared += 1;
         }
         assert_eq!(compared, 2);
+    }
+
+    /// What a described mixture has that Qwen4 has not changes what it computes: without the
+    /// router's bias, or with an activation that cuts nothing, the logits are others by far more
+    /// than a pipeline may be off. A case whose values never met a clamp would test none.
+    #[test]
+    fn the_parts_of_a_described_mixture_decide_something() {
+        fn change(w: &mut FeedForwardTensors<'_>, ff: &mut FeedForward, what: &str) {
+            let (FeedForward::Experts(e), FeedForwardTensors::Experts(moe)) = (ff, w) else {
+                return;
+            };
+            match what {
+                "bias" => moe.router_bias = None,
+                "routed" => e.activation = without_bound(e.activation),
+                _ => e.shared_activation = without_bound(e.shared_activation),
+            }
+        }
+        fn without_bound(activation: Activation) -> Activation {
+            match activation {
+                Activation::SwiGlu { .. } => Activation::PLAIN,
+                Activation::SquaredRelu { .. } => Activation::SquaredRelu { bound: 1e6 },
+            }
+        }
+        let described = qwen4exp_cases().into_iter().filter(|case| !case.is_its_file());
+        for (at, case) in described.enumerate() {
+            let path = std::env::temp_dir()
+                .join(format!("ares-described-{at}-{}.gguf", std::process::id()));
+            std::fs::write(&path, &case.file).unwrap();
+            let gguf = Gguf::open(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let (shape, tensors) = case.describe(&gguf);
+            tensors.check_feed_forward(&shape).unwrap();
+            let tokens: Vec<u32> = (0..24u32).map(|i| (i * i * 13 + 3) % 96).collect();
+            let want = by_parts(&gguf, &shape, &tensors, &tokens).logits.concat();
+            for what in ["bias", "routed", "shared"] {
+                let (mut shape, mut tensors) = (shape.clone(), tensors.clone());
+                for (ff, layer) in shape.ff.iter_mut().zip(&mut tensors.layers) {
+                    change(&mut layer.ffn, ff, what);
+                }
+                let got = by_parts(&gguf, &shape, &tensors, &tokens).logits.concat();
+                let square = |v: &mut dyn Iterator<Item = f32>| v.map(|v| v * v).sum::<f32>();
+                let off = square(&mut got.iter().zip(&want).map(|(g, w)| g - w));
+                let off = (off / square(&mut want.iter().copied())).sqrt();
+                println!("RES {}: without its {what} the logits are {off:.2} off", case.name);
+                assert!(off > case.logits_within as f32, "{}: {what}: {off}", case.name);
+            }
+        }
     }
 }

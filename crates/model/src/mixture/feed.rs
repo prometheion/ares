@@ -47,12 +47,11 @@ pub(super) fn expert_map(
     mtp: Option<&MtpExperts<'_>>,
 ) -> ExpertMap {
     let spans = |experts: &ExpertTensors<'_>, parts_before: usize| {
-        let stacks = [&experts.gate, &experts.up, &experts.down].map(|stack| {
-            let place = stack.place();
+        let spans = experts.places().map(|place| {
             let file = FileId(parts_before as u16 + place.part);
             ExpertSpan { file, base: place.base, stride: place.stride, len: place.len }
         });
-        (experts.gate.n_expert(), stacks.to_vec())
+        (experts.n_expert(), spans.to_vec())
     };
     let block = mtp.map(|mtp| spans(mtp.block.layer.ffn.experts(), gguf.n_parts()));
     let layers = w.layers.iter().map(|layer| spans(layer.ffn.experts(), 0));
@@ -156,12 +155,13 @@ impl Layout {
     ) -> Result<(Self, ExpertMap), Error> {
         let per_layer = if placement.tensor.is_some() { placement.devices.len() } else { 1 };
         let store_layers = c.n_layer() * per_layer;
+        w.check_feed_forward(c).map_err(Error::invalid)?;
         let map = expert_map(gguf, w, per_layer, mtp);
         let base = usize::from(mtp.is_some());
         let mut specs = Vec::with_capacity(base + store_layers);
         let mut shapes = Vec::with_capacity(base + store_layers);
         let mut expert_bytes = 0u64;
-        let used = c.experts().used;
+        let experts = c.experts();
         let spec_of = |shape: &ExpertShape, device: usize, what: &str, drafter: bool| {
             let geometry = || Error::invalid(format!("{what}: the experts do not fit a slot"));
             Ok::<_, Error>(LayerSpec {
@@ -180,7 +180,7 @@ impl Layout {
             // The MTP block's experts are a layer of the tiers like the model's, by their
             // heat; a link leaves out what VRAM does not hold (a link that waited for an
             // expert would cost what a token costs).
-            let shape = expert_shape(mtp.block.layer.ffn.experts(), used);
+            let shape = expert_shape(mtp.block.layer.ffn.experts(), &experts);
             let spec = spec_of(&shape, mtp.device, "the mtp block", true)?;
             mtp_bytes = Some((mtp.device, spec.slot_bytes * u64::from(shape.n_experts)));
             specs.push(spec);
@@ -188,7 +188,7 @@ impl Layout {
         }
         for at in 0..store_layers {
             let layer = at / per_layer;
-            let shape = expert_shape(w.layers[layer].ffn.experts(), used);
+            let shape = expert_shape(w.layers[layer].ffn.experts(), &experts);
             let device = if per_layer > 1 {
                 at % per_layer
             } else {

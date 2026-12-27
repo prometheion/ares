@@ -53,10 +53,10 @@ use std::sync::Arc;
 
 use ares_core::{GgmlType, Ledger};
 use ares_gpu::{
-    Activation, ActivationForm, Arrival, Arrivals, CacheFormat, CommitSet, Departure, Departures,
-    DevicePtr, ENTRY_CELLS, ExpertChoice, ExpertSample, ExpertShape, KeptRows, KeyFormat,
-    ListHandOver, ListedRow, MAX_BATCH, MixerMatrix, OutputGate, Precision, ReadWrite, RopeParams,
-    Route, Segment, SelectionRule, StateFormat, StepDims, StepRecord, WeightLayout,
+    ActivationForm, Arrival, Arrivals, CacheFormat, CommitSet, Departure, Departures, DevicePtr,
+    ENTRY_CELLS, ExpertChoice, ExpertSample, ExpertShape, KeptRows, KeyFormat, ListHandOver,
+    ListedRow, MAX_BATCH, MixerMatrix, OutputGate, Precision, ReadWrite, RopeParams, Route,
+    Segment, SelectionRule, StateFormat, StepDims, StepRecord, WeightLayout,
 };
 use ares_quant::act;
 use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
@@ -912,12 +912,9 @@ impl<B: MixtureGpu> Part<B> {
                 .zip(moes)
                 .find(|(layer, _)| layer.moe.shape == shape)
                 .map(|(_, moe)| {
-                    (0..moe.gate.n_expert().min(SAMPLED_EXPERTS))
-                        .map(|e| ExpertSample {
-                            gate: moe.gate.expert(e).bytes(),
-                            up: moe.up.expert(e).bytes(),
-                            down: moe.down.expert(e).bytes(),
-                        })
+                    (0..moe.n_expert().min(SAMPLED_EXPERTS))
+                        .map(|e| moe.matrices(e))
+                        .map(|[gate, up, down]| ExpertSample { gate, up, down })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -3254,9 +3251,16 @@ impl<B: MixtureGpu> Part<B> {
             let m = self.acts.ptr().offset(i as u64 * self.f.act_stride);
             m.offset(act::Layout::of(u64::from(rows) * u64::from(self.n)).values_at)
         };
-        let gate = layer.moe.shared.map(|sh| (self.w.mat(&sh.inp), m_values, self.at(s.s)));
+        let scale = layer.moe.shared.and_then(|sh| sh.inp);
+        let gate = scale.map(|inp| (self.w.mat(&inp), m_values, self.at(s.s)));
         let wait = (self.exchange_no(env, i, X_MOE_INPUT), Input::Moe(i));
         self.swap(env, Some(wait), gate, Some(self.at(s.out)))?;
+        if layer.moe.shared.is_some() && scale.is_none() {
+            // What scales the shared expert's output reads a value a row through a sigmoid: one of
+            // 3.4e38 (every byte 0x7f) is exactly 1 behind it, and the output goes as it is.
+            // SAFETY: scratch of this part, a value a row.
+            unsafe { env.stream.fill(self.at(s.s), 0x7f, rows as usize * 4)? };
+        }
         self.prepare_arrival(env.stream, rows)?;
         self.moe(env, i, &layer.moe, false)?;
         // In a pass the shared expert's gated output is in the experts' output already.
@@ -3391,7 +3395,7 @@ impl<B: MixtureGpu> Part<B> {
                 // The shared expert while the mixer routes: its output is
                 // scaled by the scalar gate when it is sent.
                 if let Some(shared) = &w.shared {
-                    self.shared(stream, shared, m, rows)?;
+                    self.shared(stream, shared, m, self.at(s.ysh), rows)?;
                     self.mark(stream, Phase::Dense)?;
                 }
                 let flag = self.ports().ok_or_else(|| invalid("a worker without ports"))?;
@@ -3407,12 +3411,13 @@ impl<B: MixtureGpu> Part<B> {
                 let router = w.router.ok_or_else(|| invalid("a layer without its router"))?;
                 let full = if n_peers > 0 { self.at(s.rec_full) } else { record };
                 let (router, logits) = (self.w.at(router), self.at(s.logits));
+                let bias = w.router_bias.map(|bias| self.w.at(bias));
                 match &self.prune {
                     Some(prune) => self.experts.route_pruned(
                         stream,
                         &w.shape,
                         router,
-                        None,
+                        bias,
                         m,
                         logits,
                         at.table,
@@ -3423,7 +3428,7 @@ impl<B: MixtureGpu> Part<B> {
                         &prune.layer(i),
                     )?,
                     None => self.experts.route(
-                        stream, &w.shape, router, None, m, logits, at.table, full, rows, env.token,
+                        stream, &w.shape, router, bias, m, logits, at.table, full, rows, env.token,
                     )?,
                 }
                 if let (true, Some(owner)) = (n_peers > 0, &self.owner) {
@@ -3508,20 +3513,21 @@ impl<B: MixtureGpu> Part<B> {
     }
 
     /// The shared expert of a layer for the rows at `m`, without its scalar
-    /// gate, into the scratch `ysh`.
+    /// gate, into `out`.
     ///
     /// # Safety
     ///
-    /// `m` must hold the activations of `rows` rows.
+    /// `m` must hold the activations of `rows` rows, and `out` their outputs.
     unsafe fn shared(
         &self,
         stream: &B::Stream,
         shared: &SharedW,
         m: DevicePtr,
+        out: DevicePtr,
         rows: u32,
     ) -> Result<(), ModelError> {
         let s = self.f.s;
-        // SAFETY: scratch and weights of this part; `m` is the caller's.
+        // SAFETY: scratch and weights of this part; `m` and `out` are the caller's.
         unsafe {
             self.shared_up(stream, shared, m, rows, None)?;
             let down_lora = shared.down.lora != crate::pipeline::weights::NO_LORA
@@ -3529,17 +3535,17 @@ impl<B: MixtureGpu> Part<B> {
             let down_act = if down_lora {
                 self.kernels.hidden_f32(
                     stream,
-                    Activation::PLAIN,
-                    Some(self.at(s.sg)),
+                    shared.activation,
+                    shared.gate.map(|_| self.at(s.sg)),
                     self.at(s.su),
-                    self.at(s.sg),
-                    rows * shared.gate.n_out,
+                    self.at(s.su),
+                    rows * shared.up.n_out,
                 )?;
-                self.at(s.sg)
+                self.at(s.su)
             } else {
                 self.act_f32(self.at(s.act), shared.down.n_in, rows)
             };
-            self.product(stream, &shared.down, self.at(s.act), down_act, self.at(s.ysh), rows)?;
+            self.product(stream, &shared.down, self.at(s.act), down_act, out, rows)?;
         }
         Ok(())
     }

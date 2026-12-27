@@ -745,15 +745,8 @@ impl Frame {
         s.status = take!(16);
         let lora_rank = opts.lora.as_ref().map_or(0, |l| l.max_rank);
         s.lora = if lora_rank > 0 { take!(rows * u64::from(lora_rank) * 4) } else { 0 };
-        let expert_shape = ares_gpu::ExpertShape {
-            n_embd: n as u32,
-            n_ff: c.experts().ff as u32,
-            n_experts: c.experts().count as u32,
-            top_k: c.experts().used as u32,
-            gate_ty: GgmlType::IQ2_S,
-            down_ty: GgmlType::Q2_0,
-            form: ares_gpu::ExpertForm::PLAIN,
-        };
+        // The types of the matrices say nothing about the buffers of a step.
+        let expert_shape = c.experts().shape(c.n_embd, GgmlType::IQ2_S, GgmlType::Q2_0);
         // The records of the decode kernels have 8 rows; a wide step's record is the ids and
         // the weights of the router's picks.
         let decode_rows = opts.max_rows.min(MAX_BATCH);

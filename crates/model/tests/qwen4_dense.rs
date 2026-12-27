@@ -233,7 +233,7 @@ fn a_dense_file_loads_with_a_dense_feed_forward_part_in_every_layer_and_its_bloc
     // give its width then.
     let dense_of = |config: &Config, block: Option<FeedForward>| {
         assert!(config.is_dense());
-        assert_eq!(config.feed_forward, vec![FeedForward::Dense { ff }; config.n_layer]);
+        assert_eq!(config.feed_forward, vec![FeedForward::swiglu(ff); config.n_layer]);
         assert_eq!(config.block_feed_forward, block);
     };
     let check_ffn = |ffn: &FeedForwardWeights<'_>, what: &str| match ffn {
@@ -251,7 +251,7 @@ fn a_dense_file_loads_with_a_dense_feed_forward_part_in_every_layer_and_its_bloc
     ] {
         let gguf = open(name, &bytes);
         let config = Config::from_gguf(&gguf).expect("config");
-        let block = (name != "loads-per-layer").then_some(FeedForward::Dense { ff });
+        let block = (name != "loads-per-layer").then_some(FeedForward::swiglu(ff));
         dense_of(&config, block);
         let weights = Weights::load(&gguf, &config).expect("weights");
         for (layer, w) in weights.layers.iter().enumerate() {
@@ -291,7 +291,7 @@ fn the_dense_shape_of_a_dense_qwen4_is_its_configuration() {
         (s.n_embd, s.n_stream, s.mixer_rank)
     );
     let ff = model.shape.dense_ff.unwrap();
-    assert_eq!(shape.ff, vec![FeedForward::Dense { ff }; config.n_layer]);
+    assert_eq!(shape.ff, vec![FeedForward::swiglu(ff); config.n_layer]);
     assert_eq!(shape.recurrent.gate, ares_gpu::OutputGate::Sigmoid);
     assert_eq!(shape.recurrent.head_k_dim, config.recurrent.head_dim);
     assert_eq!(shape.recurrent.value_dim(), config.recurrent.value_dim());

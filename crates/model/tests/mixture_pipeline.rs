@@ -18,8 +18,7 @@
 
 use std::path::PathBuf;
 
-use ares_core::GgmlType;
-use ares_cuda::{CacheFormat, ExpertForm, ExpertShape};
+use ares_cuda::CacheFormat;
 use ares_gguf::Gguf;
 use ares_gpu::Gpu;
 use ares_model::architectures::ARCHITECTURES;
@@ -71,19 +70,10 @@ impl Model {
 
     /// The bytes of the slots of `experts` experts in each of `layers` layers.
     fn slot_bytes(&self, gguf: &Gguf, experts: usize, layers: usize) -> u64 {
-        let ty = |what: &str| -> GgmlType {
-            gguf.tensor(&format!("blk.0.ffn_{what}_exps.weight")).unwrap().ty
-        };
+        let (_, tensors) = self.case.describe(gguf);
+        let moe = tensors.layers.iter().find_map(|layer| layer.ffn.routed()).unwrap();
         let e = self.shape.experts();
-        let shape = ExpertShape {
-            n_embd: self.shape.n_embd as u32,
-            n_ff: e.ff as u32,
-            n_experts: e.count as u32,
-            top_k: e.used as u32,
-            gate_ty: ty("gate"),
-            down_ty: ty("down"),
-            form: ExpertForm::PLAIN,
-        };
+        let shape = e.shape(self.shape.n_embd, moe.up.ty(), moe.down.ty());
         (experts * layers) as u64 * shape.slot_bytes().unwrap()
     }
 }

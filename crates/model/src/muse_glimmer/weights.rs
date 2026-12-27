@@ -146,7 +146,7 @@ impl<'g> From<Layer<'g>> for LayerTensors<'g> {
                 indexer: None,
             }),
             ffn: FeedForwardTensors::Dense(FfnTensors {
-                gate: l.ffn_gate,
+                gate: Some(l.ffn_gate),
                 up: l.ffn_up,
                 down: l.ffn_down,
             }),

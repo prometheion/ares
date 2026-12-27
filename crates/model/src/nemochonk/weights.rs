@@ -21,6 +21,9 @@ use crate::nemochonk::config::{
     Mixer as MixerConfig,
 };
 use crate::nemochonk::error::{Error, Result};
+use crate::pipeline::{
+    ExpertTensors, FeedForwardTensors, FfnTensors, LatentTensors, SharedTensors,
+};
 
 /// What a tensor of the file that the table does not take is not part of.
 const OF: &str = "the nemochonk architecture";
@@ -195,6 +198,34 @@ pub struct Weights<'g> {
     pub output_norm: Vec<f32>,
     /// The layers.
     pub layers: Vec<Layer<'g>>,
+}
+
+impl<'g> Layer<'g> {
+    /// The layer's feed-forward part by role, as the pipelines read it
+    /// ([`Config::feed_forward`] is its other half): without the norms and the read of the streams
+    /// in front of it, which make its inputs.
+    pub fn feed_forward(&self) -> FeedForwardTensors<'g> {
+        let of = |ffn: &DenseFfn<'g>| FfnTensors { gate: None, up: ffn.up, down: ffn.down };
+        match self.second.as_ref().map(|second| &second.ffn) {
+            None => FeedForwardTensors::None,
+            Some(FeedForwardWeights::Dense(ffn)) => FeedForwardTensors::Dense(of(ffn)),
+            Some(FeedForwardWeights::Experts { moe, .. }) => {
+                FeedForwardTensors::Experts(Box::new(ExpertTensors {
+                    router: moe.router,
+                    router_bias: Some(moe.bias.clone()),
+                    gate: None,
+                    up: moe.up,
+                    down: moe.down,
+                    latent: Some(LatentTensors {
+                        down: moe.latent_down,
+                        norm: moe.routed_norm.clone(),
+                        up: moe.latent_up,
+                    }),
+                    shared: SharedTensors { scale: None, ffn: of(&moe.shared) },
+                }))
+            }
+        }
+    }
 }
 
 impl<'g> Weights<'g> {

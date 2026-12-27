@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use ares_cuda::{ExpertForm, ExpertShape, RouteRecord};
+use ares_cuda::{ExpertShape, RouteRecord};
 use ares_gguf::Gguf;
 use ares_model::mixture::{describe, profile_key};
 use ares_model::pipeline::{ExpertTensors, Shape};
@@ -194,15 +194,7 @@ fn dequant_row(cal: &Calibration, layer: usize, row: usize) -> Vec<f32> {
 }
 
 fn shape_of(c: &Shape, moe: &ExpertTensors<'_>) -> ExpertShape {
-    ExpertShape {
-        n_embd: c.n_embd as u32,
-        n_ff: c.experts().ff as u32,
-        n_experts: c.experts().count as u32,
-        top_k: c.experts().used as u32,
-        gate_ty: moe.gate.ty(),
-        down_ty: moe.down.ty(),
-        form: ExpertForm::PLAIN,
-    }
+    c.experts().shape(c.n_embd, moe.up.ty(), moe.down.ty())
 }
 
 /// The outputs of expert `e` on `rows` (`rows.len() * n_embd` values, row by
@@ -220,13 +212,9 @@ fn outputs(
     let mut out = Vec::with_capacity(rows.len() * n);
     for chunk in rows.chunks(8) {
         let act = gather_act(cal, layer, chunk);
-        let expert = CpuExpert {
-            gate: moe.gate.expert(e).bytes().as_ptr(),
-            up: moe.up.expert(e).bytes().as_ptr(),
-            down: moe.down.expert(e).bytes().as_ptr(),
-            rows: (1u32 << chunk.len()) - 1,
-            weight: [1.0; 8],
-        };
+        let [gate, up, down] = moe.matrices(e).map(<[u8]>::as_ptr);
+        let expert =
+            CpuExpert { gate, up, down, rows: (1u32 << chunk.len()) - 1, weight: [1.0; 8] };
         // SAFETY: the matrices are whole experts of the mapped file, which
         // lives as long as the weights.
         let job = unsafe { LayerJob::new(features, shape, chunk.len(), &act, &[expert])? };
@@ -356,7 +344,7 @@ fn top(scores: &[f64], n: usize, skip: usize) -> Vec<usize> {
 fn weight_sketch(moe: &ExpertTensors<'_>, e: usize, dim: usize) -> Vec<f32> {
     let mut sketch = vec![0.0f32; dim];
     let mut index = 0u64;
-    for m in [moe.gate.expert(e), moe.up.expert(e), moe.down.expert(e)] {
+    for m in moe.gate.iter().chain([&moe.up, &moe.down]).map(|stack| stack.expert(e)) {
         let mut row = vec![0.0f32; m.cols()];
         for r in 0..m.rows() {
             m.decode_row(r, &mut row);

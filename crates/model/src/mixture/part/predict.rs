@@ -100,9 +100,10 @@ impl<B: MixtureGpu> Part<B> {
         let layers = self.w.layers.len();
         let routers: Vec<(DevicePtr, Option<DevicePtr>)> = (i + 1..layers.min(i + 1 + depth))
             .map(|at| {
-                let router = self.w.layers[at].moe.router;
-                router
-                    .map(|r| (self.w.at(r), None))
+                let moe = &self.w.layers[at].moe;
+                let bias = moe.router_bias.map(|bias| self.w.at(bias));
+                moe.router
+                    .map(|r| (self.w.at(r), bias))
                     .ok_or_else(|| invalid("a layer without its router"))
             })
             .collect::<Result<_, _>>()?;
@@ -161,7 +162,8 @@ impl<B: MixtureGpu> Part<B> {
         let Some(next) = self.w.layers.get(i + 1) else { return Ok(()) };
         let moe = next.moe;
         let Some(router) = moe.router else { return Ok(()) };
-        let (n_in, n_out) = (moe.shape.n_embd, moe.shape.n_experts);
+        let (n_in, n_out) = (moe.shape.router_width(), moe.shape.n_experts);
+        let bias = moe.router_bias.map(|bias| self.w.at(bias));
         let tile = n_in.is_multiple_of(32).then_some(PrefillPath::F16);
         let Some(path) = moe.router_range.path(tile) else { return Ok(()) };
         let base = state.buffer.ptr();
@@ -200,7 +202,7 @@ impl<B: MixtureGpu> Part<B> {
                 n_out,
                 rows,
             )?;
-            self.experts.pick_rows(&state.stream, &moe.shape, logits, None, record, rows)?;
+            self.experts.pick_rows(&state.stream, &moe.shape, logits, bias, record, rows)?;
             state.stream.copy_to_host(self.board.wide_dst(i), record.offset(16), ids as usize)?;
         }
         self.board.wide_enqueued(i, rows, &state.stream)?;

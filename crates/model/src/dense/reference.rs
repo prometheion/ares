@@ -3,17 +3,17 @@
 //! file of an architecture describes. It runs what is written here and refuses the rest by name:
 //! attention layers over every cell or a sliding window, with an output gate in the queries'
 //! matrix, of its own or none, with norms of the query and key heads or without, rotated or not,
-//! post-norms, SwiGLU, one residual stream. New parts of the pipeline are added here; the
+//! post-norms, every feed-forward part of a description (`pipeline/reference.rs`), one residual
+//! stream. New parts of the pipeline are added here; the
 //! references of the architectures stay as they are, held to llama.cpp's captures.
 //!
 //! It computes a sequence from its first token on, in `f64` between the stored values, for
 //! clarity and not for speed.
 
-use crate::pipeline::tensors::{
-    AttentionTensors, GateTensors, LayerTensors, MixerTensors, Tensors,
-};
+use crate::pipeline::reference::feed_forward;
+use crate::pipeline::tensors::{AttentionTensors, GateTensors, MixerTensors, Tensors};
 use crate::pipeline::{LayerKind, Shape};
-use crate::reference::{attend, matmul, rms_scale, sigmoid, silu};
+use crate::reference::{attend, matmul, rms_scale, sigmoid};
 
 /// What the reference computes of a sequence.
 #[derive(Clone, Debug)]
@@ -51,7 +51,7 @@ pub fn run(c: &Shape, w: &Tensors<'_>, tokens: &[u32]) -> Trace {
         let mixed = attention_half(c, i, attention, &input, threads);
         add(&mut x, &mixed, layer.post_mixer_norm.as_deref(), c);
         let input = normed(&x, d, Some(&layer.ffn_norm), c.rms_eps);
-        let ffn = ffn_half(layer, &input, tokens.len(), threads);
+        let ffn = feed_forward(&c.ff[i], &layer.ffn, &input, &input, tokens.len(), c.rms_eps).out;
         add(&mut x, &ffn, layer.post_ffn_norm.as_deref(), c);
         hidden.push(x.clone());
     }
@@ -85,15 +85,6 @@ fn add(x: &mut [f32], half: &[f32], post: Option<&[f32]>, c: &Shape) {
         None => half,
     };
     x.iter_mut().zip(half).for_each(|(x, y)| *x = (f64::from(*x) + f64::from(*y)) as f32);
-}
-
-fn ffn_half(layer: &LayerTensors<'_>, x: &[f32], n: usize, threads: usize) -> Vec<f32> {
-    let ffn = layer.ffn.dense();
-    let gate = matmul(threads, &ffn.gate, x, n);
-    let up = matmul(threads, &ffn.up, x, n);
-    let product = |(g, u): (&f32, &f32)| (silu(f64::from(*g)) * f64::from(*u)) as f32;
-    let act: Vec<f32> = gate.iter().zip(&up).map(product).collect();
-    matmul(threads, &ffn.down, &act, n)
 }
 
 fn attention_half(

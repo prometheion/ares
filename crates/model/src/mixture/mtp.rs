@@ -114,7 +114,7 @@ pub(super) fn block_options(part: &Options) -> Options {
 /// The block `w` of the model `c` as a model of one layer ([`Shape::draft_block`]), with the
 /// experts its own matrices hold, as the store takes them; a token uses as many as in the model.
 pub(super) fn block_shape(c: &Shape, w: &StreamsBlockTensors<'_>) -> Shape {
-    c.draft_block(FeedForward::Experts(w.layer.ffn.experts().numbers(c.experts().used)))
+    c.draft_block(FeedForward::Experts(w.layer.ffn.experts().numbers(&c.experts())))
 }
 
 /// What the block took, for reports.
@@ -651,7 +651,7 @@ mod tests {
         let (own, models) = (block.experts(), c.experts());
         assert_eq!((own.count, own.ff), (24, 2 * models.ff));
         assert_eq!((own.used, own.shared_ff), (models.used, models.shared_ff));
-        let stored = expert_shape(w.layer.ffn.experts(), models.used);
+        let stored = expert_shape(w.layer.ffn.experts(), &models);
         assert_eq!((stored.n_experts as usize, stored.n_ff as usize), (own.count, own.ff));
         // The step's buffers follow: the scores of the router, the inner rows of an expert.
         let opts = block_options(&Options { max_slots: 2, cells: 4096, ..Options::default() });
