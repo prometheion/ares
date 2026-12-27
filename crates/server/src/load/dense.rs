@@ -177,7 +177,7 @@ impl Pipeline for DenseLoad<'_> {
         part_options.lora = lora.clone();
         // The merges of a tensor split are not built on Vulkan.
         let tensor_split = held.iter().all(|h| h.device.cuda().is_some());
-        let plan = Planning {
+        let mut plan = Planning {
             tensor_split,
             estimate: Estimate::for_options(&gguf, &part_options).map_err(model_error)?,
             part: &part_options,
@@ -213,6 +213,7 @@ impl Pipeline for DenseLoad<'_> {
                 }
                 tower_at = tower_at.map(|_| 0);
                 held = vec![keep];
+                plan.heap = HeapCap::of_held(&held, gguf.file_size());
             }
         }
         if options.attention != AttentionShares::ByContext && split != SplitKind::Tensor {
@@ -627,12 +628,11 @@ impl Planning<'_> {
         pages: u32,
         near: Option<u32>,
     ) -> u64 {
-        let Some(heap) = self.heap.as_ref().filter(|h| h.pool.is_some()) else { return 0 };
-        let pool = heap.pool.unwrap();
+        let Some((ordinal, pool)) = self.heap.and_then(|h| h.pool) else { return 0 };
         devices
             .iter()
             .zip(footprint)
-            .filter(|(d, _)| d.ordinal == heap.ordinal)
+            .filter(|(d, _)| d.ordinal == ordinal)
             .map(|(d, f)| pool.device().saturating_sub(d.room) + self.vram_of(f, pages, near))
             .sum()
     }
@@ -2277,7 +2277,7 @@ mod tests {
                 heap,
                 others: 0,
                 cap: pool.left(0),
-                pool: Some(pool),
+                pool: Some((0, pool)),
                 beside: u64::MAX,
             }),
         };
@@ -2295,6 +2295,61 @@ mod tests {
             Bytes(takes),
             Bytes(pool.bytes)
         );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The pool's cap counts the device whose pool it is, not the plain heap's ordinal when a
+    /// card beside it has the smaller cap.
+    #[test]
+    fn a_pool_cap_counts_the_device_whose_pool_it_is() {
+        use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
+        let made = Synthetic { shape: Made::small_dense_kernels(), ..Synthetic::small(5) };
+        let path = std::env::temp_dir()
+            .join(format!("ares-server-dense-pool-device-{}.gguf", std::process::id()));
+        std::fs::write(&path, made.bytes_merged(None, true)).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let config = planned(&gguf).unwrap();
+        let options = LoadOptions::new("dense.gguf");
+        let asked = Asked::read(&gguf, &config, &options, false).unwrap();
+        let part = Options { mtp: false, ..asked.part_options(&options).unwrap() };
+        let estimate = Estimate::for_options(&gguf, &part).unwrap();
+        let placement = estimate.place(&Spread::Single, &part).unwrap();
+        let f = estimate.footprint(&placement, &part, 1, &[device(None).multiprocessors])[0];
+        let pool = crate::load::pool::Pool { bytes: 52 << 30, host: 13 << 30 };
+        let plain = 23 << 30;
+        let heap = HeapCap {
+            ordinal: 1,
+            heap: ares_vulkan::HeapState {
+                index: 0,
+                size: (31.35 * (1u64 << 30) as f64) as u64,
+                budget: None,
+                usage: None,
+                device_local: false,
+            },
+            others: 0,
+            cap: plain,
+            beside: plain,
+            pool: Some((0, pool)),
+        };
+        let plan = Planning {
+            tensor_split: true,
+            estimate,
+            part: &part,
+            parallel: 1,
+            smallest: 1024,
+            kv_in_ram: true,
+            tower_ram: 0,
+            tower: None,
+            heap: Some(heap),
+        };
+        let devices = [
+            DeviceFacts { ordinal: 0, room: pool.device(), ..device(None) },
+            DeviceFacts { ordinal: 1, room: 0, ..device(None) },
+        ];
+        let footprint = [f, f];
+        let (pages, near) = (8, Some(2));
+        let expected = plan.vram_of(&f, pages, near);
+        assert_eq!(plan.pool_takes(&devices, &footprint, pages, near), expected);
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -2347,7 +2402,7 @@ mod tests {
                 others: 0,
                 // What `of_held` reckoned before the plan: the file's size alone.
                 cap: pool.left(gguf.file_size().min(pool.device())),
-                pool: Some(pool),
+                pool: Some((0, pool)),
                 beside: u64::MAX,
             }),
         };

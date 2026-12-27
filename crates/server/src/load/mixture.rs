@@ -1893,7 +1893,7 @@ fn pooled_device(device_part: u64, room: u64, experts: u64, devices: usize) -> u
 /// What the plan gives the device that shares the host's pool: its part less what the slots
 /// cannot fill, or 0 without a pool. `room` is what the keys and near pages leave for slots.
 fn pool_takes(heap: &HeapCap, placement: &Placement, room: u64) -> u64 {
-    let Some(pool) = heap.pool else { return 0 };
+    let Some((_, pool)) = heap.pool else { return 0 };
     let experts: u64 = placement.devices.iter().map(|d| d.experts).sum();
     pooled_device(pool.device(), room, experts, placement.devices.len())
 }

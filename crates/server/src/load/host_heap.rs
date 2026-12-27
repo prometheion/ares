@@ -46,9 +46,9 @@ pub(crate) struct HeapCap {
     pub(crate) others: u64,
     /// What the engine may page-lock under it.
     pub(crate) cap: u64,
-    /// The pool the device shares with the host, where its memory is the system's: then the cap
-    /// is what the device leaves of it.
-    pub(crate) pool: Option<Pool>,
+    /// The pool the device shares with the host, with the ordinal of the device whose pool it
+    /// is, where its memory is the system's: then the cap is what the device leaves of it.
+    pub(crate) pool: Option<(u32, Pool)>,
     /// The smallest cap of the devices whose host heap is their own, where the pool of another
     /// device set `cap`: `cap` never goes above it. `u64::MAX` without such a device.
     pub(crate) beside: u64,
@@ -91,12 +91,7 @@ impl HeapCap {
     /// model, whose files have `model` bytes, does not take of their pool. Another device with a
     /// host heap of its own keeps the cap of that heap: the smaller of the two holds.
     pub(crate) fn of_held(held: &[Held], model: u64) -> Option<Self> {
-        let cap = Self::among(&sides(held), |_, pool| model.min(pool.device()))?;
-        // The same estimate as device bytes: `planned` gives the cap `among` already gave.
-        Some(match cap.pool {
-            Some(pool) => cap.planned(model.min(pool.device())),
-            None => cap,
-        })
+        Self::among(&sides(held), |_, pool| model.min(pool.device()))
     }
 
     /// The cap of the devices `sides`, where `taken` says what a model has of a device's pool.
@@ -120,21 +115,18 @@ impl HeapCap {
                     others: s.others,
                     cap: pool.left(taken(s, &pool)),
                     beside: u64::MAX,
-                    pool: Some(pool),
+                    pool: Some((s.ordinal, pool)),
                 })
             })
             .min_by_key(|c| c.cap);
-        let beside = plain.as_ref().map_or(u64::MAX, |c| c.cap);
         match (plain, pooled) {
-            (Some(plain), Some(pooled)) if plain.cap <= pooled.cap => Some(Self {
-                ordinal: plain.ordinal,
-                heap: plain.heap,
-                others: plain.others,
-                cap: plain.cap,
-                beside,
+            (Some(plain), Some(pooled)) => Some(Self {
+                cap: plain.cap.min(pooled.cap),
+                beside: plain.cap,
                 pool: pooled.pool,
+                ..plain
             }),
-            (_, Some(pooled)) => Some(Self { beside, cap: pooled.cap.min(beside), ..pooled }),
+            (None, Some(pooled)) => Some(pooled),
             (plain, None) => plain,
         }
     }
@@ -143,7 +135,7 @@ impl HeapCap {
     /// same cap without a pool.
     pub(crate) fn planned(self, device_bytes: u64) -> Self {
         match self.pool {
-            Some(pool) => Self { cap: pool.left(device_bytes).min(self.beside), ..self },
+            Some((_, pool)) => Self { cap: pool.left(device_bytes).min(self.beside), ..self },
             None => self,
         }
     }
@@ -155,7 +147,7 @@ impl HeapCap {
 
     /// Why the cap is what it is, for the log and a refusal.
     pub(crate) fn why(&self) -> String {
-        if let Some(pool) = &self.pool {
+        if let Some((_, pool)) = &self.pool {
             let less = match self.beside != u64::MAX && self.cap == self.beside {
                 true => format!("; device {}'s own heap allows no more", self.ordinal),
                 false => String::new(),
@@ -383,11 +375,17 @@ mod tests {
         assert!(forty.why().contains(&format!("device {}", card.ordinal)), "{}", forty.why());
         assert_eq!(forty.planned(10 * GIB).cap, heap_cap);
         assert_eq!(forty.planned(pool.bytes - 17 * GIB).cap, 17 * GIB);
-        // 20 GiB left of the pool: the pool is the smaller cap.
+        // 20 GiB left of the pool: the pool is the smaller cap, the plain heap keeps its ordinal
+        // and the pool names its own device.
         let twenty = cap(32 * GIB);
         assert_eq!(twenty.cap, 20 * GIB);
-        assert_eq!(twenty.ordinal, pooled.ordinal);
+        assert_eq!(twenty.ordinal, card.ordinal);
+        assert_eq!(twenty.pool.map(|(ordinal, _)| ordinal), Some(pooled.ordinal));
         assert_eq!(twenty.planned(30 * GIB).cap, 22 * GIB);
+        // The pool leaves more after the plan: the card's own heap holds and why names it.
+        let back = twenty.planned(10 * GIB);
+        assert_eq!(back.cap, heap_cap);
+        assert!(back.why().contains(&format!("device {}", card.ordinal)), "{}", back.why());
     }
 
     /// Without a pool among the devices the cap is the smallest of their heaps, as `least` gives.
