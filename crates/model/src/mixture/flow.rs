@@ -148,7 +148,7 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     pub(super) own_rows: u32,
     pub(super) lent: Vec<Vec<u64>>,
     pub(super) lent_at: Vec<Option<Pieces>>,
-    /// Whether the running step runs on the loan.
+    /// Whether the running step, or the last one while none runs, runs on the loan.
     pub(super) on_loan: AtomicBool,
     /// Whether a loan holds slots of the MTP block's experts
     /// ([`ExpertStore::drafter_on_loan`](ares_runtime::expert_store::ExpertStore::drafter_on_loan)):
@@ -929,7 +929,9 @@ impl<B: MixtureGpu> Flow<B> {
     /// Nothing runs and nobody waits ([`Model::idle`](ares_runtime::Model::idle)):
     /// VRAM lent for wide steps and for a pass that has read its rows goes back
     /// now, so that the tiers have their slots while the engine idles, not at
-    /// the next step. No step follows to read what the last one left there.
+    /// the next step. What the last step left there has been read: where the MTP block still
+    /// has to follow its rows, the conductor runs a record without rows first
+    /// ([`Model::follow_is_due`](ares_runtime::Model::follow_is_due)).
     /// A pass that has not read all its rows keeps its loan.
     pub(super) fn idle(&self) {
         let mut feed = self.lock_feed();
