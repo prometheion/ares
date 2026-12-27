@@ -48,7 +48,7 @@ def prefill(text):
             if path == "layout":
                 taken = next((n for up_to, n in chosen.get(ty, []) if rows <= up_to), chosen.get(ty, [(0, "")])[-1][1])
                 product, name = ("f16_f16" if taken.endswith("h") else "f16_f32"), f"layout {taken}".strip()
-            yield row(f"weights, tensor cores, {name}", f"{ty}, {rows} rows", float(ms) * 1e3, tops=float(tops), peak=product, note="the one Ares takes" if fast else "")
+            yield row(f"weights, tensor cores, {name}", f"{ty}, {rows} rows", float(ms) * 1e3, tops=float(tops), peak=product, note="Ares's choice in the file's layout" if fast else "")
 
 
 def cells(line):
@@ -186,25 +186,65 @@ def markdown(titles, rows):
     return lines + ["| " + " | ".join(str(cell).replace("|", "/") for cell in one) + " |" for one in rows]
 
 
+# What the cases of a bench are of, where two benches time the same kernels.
+SHAPE = {"attention": "27B", "attention-flash-next": "Flash-Next", "mixer-35b-f32-inject": "inject in f32", "selection": "35B", "selection-dense": "16 heads of 256"}
+FULL_ONLY = {"mixer-35b-f32-inject", "selection-dense"}
+
+
 def bench_rows(out):
     for name, reader in READERS.items():
         path = out / "benches" / f"{name}.txt"
         if path.is_file():
             for one in reader(path.read_text(errors="replace")):
-                yield name, one
+                yield one | {"bench": name, "case": one["case"] + (f" ({SHAPE[name]})" if name in SHAPE else "")}
 
 
-def bench_table(out):
+# What the short table keeps of each kind of kernel, by its case; the full one is in kernels.md.
+KEPT = [
+    ("weights, tensor cores", r", (512|1024) rows$"),
+    ("weights", r", [18] rows$"),
+    ("attention, (decode|window)", r"^q8/q8, (1|8) rows, 1 sequences, 32768 cells"),
+    ("attention, prompt", r"^q8/q8, 1024 rows, "),
+    ("attention, K and V", r", 131072 cells"),
+    ("layer", r"^(1 seq x 1 row|512 rows)$"),
+    ("mixer read", r"^(q8_0|bf16|q4_K) \S+ (1|8|512) rows$"),
+    ("indexer", r"^(131072|393216) cells, 1 rows"),
+    ("two products", r", 1 rows$"),
+    ("experts, decode", r"gate and up, 1 row$"),
+    ("experts, many rows", r"gate and up, 512 rows$"),
+    ("sampler", r", 1 rows$"),
+    ("upload", r"^copies of (900|3072|65536) KiB, 1 streams"),
+]
+
+
+def short(rows):
+    """The rows a reader looks at first: one layout of a matrix, the fastest path of a prompt's product, a few cases."""
+    kept = [one for one in rows if one.get("bench") not in FULL_ONLY and next((bool(re.search(case, one["case"])) for kernel, case in KEPT if re.match(kernel, one["kernel"])), True)]
+    in_layout = {one["case"] for one in kept if one["kernel"] == "weights, device's layout"}
+    fastest = {}
+    for one in kept:
+        if one["kernel"].startswith("weights, tensor cores"):
+            fastest[one["case"]] = max(fastest.get(one["case"], one), one, key=lambda r: r["tops"])
+    wide = {case.split(",")[0] for case in fastest if case.endswith(", 1024 rows")}
+    for one in kept:
+        if one["kernel"].startswith("weights, tensor cores"):
+            if fastest[one["case"]] is one and (one["case"].endswith(", 1024 rows") or one["case"].split(",")[0] not in wide):
+                yield one
+        elif not (one["kernel"] == "weights, file's layout" and one["case"] in in_layout):
+            yield one
+
+
+def bench_table(out, choose=short):
     peak = peaks(out)
     lines = []
     if peak:
         lines += [f"The card at most (loops of the instruction alone): int8 products {peak['int8']:.0f} TOPS, f16 products with f32 sums {peak['f16_f32']:.0f}, "
                   f"with f16 sums {peak['f16_f16']:.0f}, f32 {peak['f32']:.1f} TFLOPS; reading VRAM {peak['read_gbs']:.0f} GB/s.",
-                  "The share is of the product a kernel runs, or of the reading speed.", ""]
+                  "The share is of the product a kernel runs, or of the reading speed (above 100 %: part of the bytes come from the L2 cache).", ""]
     failed = [(p.stem, r["said"]) for p in sorted((out / "benches").glob("*.json")) if (r := load(p)) and r.get("code")]
     lines += [f"- the bench `{name}` FAILED ({said}): see its output" for name, said in failed] + ([""] if failed else [])
     rows = []
-    for name, one in bench_rows(out):
+    for one in choose(list(bench_rows(out))):
         part = share(one, peak)
         speed = f"{one['tops']:.1f} TOPS" if one["tops"] else f"{one['gbs']:.0f} GB/s" if one["gbs"] else ""
         rows.append([one["kernel"], one["case"], f"{one['us']:.1f}", speed, f"{part:.0f} %" if part else "", one["note"]])
@@ -310,7 +350,7 @@ def whole(out):
                   f"- {facts['cpu']}, {facts['threads']} threads, {facts['ram_mib'].get('MemTotal', 0) / 1024:.0f} GiB of RAM; {facts['system']}, Linux {facts['kernel']}",
                   f"- commit {facts['commit'][:12]}{' with changes of its own' if facts['changed_files'] else ''}; {facts['tools']['nvcc']}",
                   *(["- A TEST BUILD: the Turing paths on a newer card. Its times say nothing about Turing."] if facts["turing_paths_test_build"] else [])]
-    for title, part in (("Correct?", correctness(out)), ("The model", model_part(out)), ("Against Strata", strata_part(out)), ("The kernels", bench_table(out)),
+    for title, part in (("Correct?", correctness(out)), ("The model", model_part(out)), ("Against Strata", strata_part(out)), ("The kernels (all cases: kernels.md)", bench_table(out)),
                         ("The clocks while the benches ran", clocks_table(out))):
         if part:
             lines += ["", f"## {title}", "", *part]

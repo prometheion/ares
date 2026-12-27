@@ -547,7 +547,7 @@ class Kit:
             return
         there = self.examples()
         if not experts and "weight_pass" in there:
-            self.step("model", "weight-pass", [programs["example:weight_pass"], file, "--rows", "1,4,8,512"], sample=True)
+            self.step("model", "weight-pass", [programs["example:weight_pass"], file, "--rows", "1,4,8"], sample=True)
         if experts and "expert_layer_bench" in there and "next" in file.name.lower():
             self.step("model", "expert-layer", [programs["example:expert_layer_bench"], file, "0"], sample=True)
 
@@ -733,9 +733,12 @@ class Kit:
     def pack(self):
         text = table.whole(self.out)
         (self.out / "table.md").write_text(text)
-        clean = Cleaner(self.args.model, self.args.strata)
+        (self.out / "kernels.md").write_text("\n".join(["# Every case of every bench", "", *table.bench_table(self.out, list)]) + "\n")
+        clean = Cleaner({self.out: "out", self.target: "target"}, self.args.model, self.args.strata)
         target = self.out / f"ares-turing-{self.commit[:8]}{'-short' if self.args.short else ''}.zip"
         left_out = []
+        for older in self.out.glob("ares-turing-*.zip"):  # One file to send, not several.
+            older.unlink()
         with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
             for path in sorted(self.out.rglob("*")):
                 name = path.relative_to(self.out)
@@ -885,14 +888,15 @@ class Cleaner:
     COMMON = {"root", "ares", "user", "admin", "ubuntu", "debian", "fedora", "arch", "nixos", "localhost", "linux", "home", "cuda", "test", "strata", "dev", "build", "server", "desktop", "pc"}
     ID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
-    def __init__(self, *files):
+    def __init__(self, folders, *files):
+        """`folders`: what stands for the folders of this run. The folder of each file becomes `models`."""
         home = pathlib.Path.home()
         host = os.uname().nodename
         self.names = {}
         for name, stands in ((host, "HOST"), (host.split(".")[0], "HOST"), (home.name, "USER"), (os.environ.get("USER", ""), "USER"), (os.environ.get("SUDO_USER", ""), "USER")):
             if name and name.lower() not in self.COMMON and len(name) > 1:
                 self.names[name] = stands
-        self.folders = {str(REPO): "ares-checkout", str(home): "~"}
+        self.folders = {str(REPO): "checkout", **{str(folder): stands for folder, stands in folders.items()}}
         for file in files:
             if file:
                 self.folders[str(pathlib.Path(file).resolve().parent)] = "models"
@@ -901,7 +905,7 @@ class Cleaner:
         for folder in sorted(self.folders, key=len, reverse=True):
             text = text.replace(folder, self.folders[folder])
         # Any other folder: only the last part of the path stays. The system's own folders are no secret.
-        text = re.sub(r"(?<![\w.~:/-])/(?!(?:usr|opt/cuda|proc|sys|lib|lib64|bin|etc|dev|v1)/)(?:[^\s\"'`,;:()\[\]{}<>|/]+/)+", ".../", text)
+        text = re.sub(r"(?:(?<![\w.~:/-])/|~/)(?!(?:usr|opt/cuda|proc|sys|lib|lib64|bin|etc|dev|v1|rustc)/)(?:[^\s\"'`,;:()\[\]{}<>|/]+/)+", ".../", text)
         text = re.sub(self.ID, "ID", text, flags=re.I)
         text = re.sub(r"(?i)\b((?:serial|board)[ _-]?(?:number|id)?\"?\s*[:=]\s*\"?)[\w-]{6,}", r"\1REMOVED", text)
         text = re.sub(r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", "MAC", text, flags=re.I)
@@ -917,8 +921,9 @@ class Cleaner:
 
 # ---- the plan ------------------------------------------------------------------------------------------------------
 
-# Minutes of each stage, whole and short, measured on an RTX 4070 and scaled to an RTX 2080 Ti.
-TAKES = {"facts": (0, 0), "build": (15, 15), "correct": (15, 4), "benches": (25, 3), "model": (12, 2), "strata": (20, 8), "pack": (0, 0)}
+# Minutes of each stage, whole and short. Measured with 16 threads and an RTX 4070; a 2080 Ti's benches take little longer,
+# since most of them run for a fixed time or a fixed number of launches.
+TAKES = {"facts": (0, 0), "build": (15, 15), "correct": (15, 4), "benches": (8, 2), "model": (5, 1), "strata": (20, 8), "pack": (0, 0)}
 DOES = {
     "facts": "the card, the driver, the toolkit, the CPU, the RAM and the commit",
     "build": "the server, the benches and the tests for class 7.5 (only the first time)",

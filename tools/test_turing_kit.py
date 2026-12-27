@@ -37,6 +37,12 @@ class Outputs(unittest.TestCase):
         self.assertEqual([(r["peak"], r["tops"], r["note"] != "") for r in rows], [("int8", 91.3, True), ("f16_f16", 60.9, False), ("f16_f16", 121.7, False)])
         self.assertAlmostEqual(table.share(rows[0], {"int8": 182.6, "read_gbs": 500}), 50)
 
+    def test_the_short_table_keeps_the_fastest_path_and_one_layout(self):
+        rows = [table.row("weights, tensor cores, int8", "q4_K, 1024 rows", 2.0, tops=90.0, peak="int8"), table.row("weights, tensor cores, f16", "q4_K, 1024 rows", 3.0, tops=60.0, peak="f16_f32"),
+                table.row("weights, tensor cores, int8", "q4_K, 512 rows", 1.0, tops=80.0, peak="int8"), table.row("weights, file's layout", "q4_K 8x8, 1 rows", 1.0, 1.0),
+                table.row("weights, device's layout", "q4_K 8x8, 1 rows", 1.0, 1.0), table.row("weights, file's layout", "iq2_xxs 8x8, 1 rows", 1.0, 1.0)]
+        self.assertEqual([rows.index(one) for one in table.short(rows)], [0, 4, 5])
+
     def test_the_mixers_read_of_both_checkouts(self):
         line = "  1 rows: down    5.00 us   400 GB/s | up    5.00 us   400 GB/s | both   10.00 us   400 GB/s | one launch    9.00 us   444 GB/s"
         head = "CUDA0 card (46 multiprocessors), 4 streams of 2048, rank 256\nq8_0 (2.23 MB a matrix, 240 copies of each)\n"
@@ -79,15 +85,16 @@ class Archive(unittest.TestCase):
         with unittest.mock.patch("pathlib.Path.home", return_value=home), \
                 unittest.mock.patch("os.uname", return_value=argparse.Namespace(nodename="blackbox.lan")), \
                 unittest.mock.patch.dict("os.environ", {"USER": "jo.doe"}):
-            return run.Cleaner(pathlib.Path("/mnt/games/llm/model.gguf"))
+            return run.Cleaner({pathlib.Path("/home/jo.doe/ares/target"): "target"}, pathlib.Path("/mnt/games/llm/model.gguf"))
 
     def test_names_folders_and_numbers_go(self):
         clean = self.clean()
-        text = clean("jo.doe@blackbox /home/jo.doe/x/a.log /mnt/games/llm/model.gguf '/data/Jo Private/b.gguf' /srv/secret/c.gguf "
+        text = clean("jo.doe@blackbox /home/jo.doe/wedding/a.log ~/taxes/b.log /home/jo.doe/ares/target/release/ares /mnt/games/llm/model.gguf '/data/Jo Private/b.gguf' /srv/secret/c.gguf "
                      "GPU-12345678-1234-1234-1234-123456789abc Serial Number: 0323456789012 aa:bb:cc:dd:ee:ff at 12:00:01")
-        for word in ("jo.doe", "blackbox", "games", "secret", "12345678", "0323456789012", "aa:bb"):
+        for word in ("jo.doe", "blackbox", "games", "secret", "wedding", "taxes", "12345678", "0323456789012", "aa:bb"):
             self.assertNotIn(word, text)
         self.assertIn("models/model.gguf", text)
+        self.assertIn(" target/release/ares ", text)
         self.assertIn("12:00:01", text)
 
     def test_what_is_no_secret_stays(self):
@@ -101,11 +108,11 @@ class Archive(unittest.TestCase):
                 (out / name).parent.mkdir(exist_ok=True)
                 (out / name).write_text("on blackbox\n")
             kit = run.Kit.__new__(run.Kit)
-            kit.out, kit.commit, kit.args = out, "0123456789ab", argparse.Namespace(model=None, strata=None, short=False)
+            kit.out, kit.target, kit.commit, kit.args = out, out / "none", "0123456789ab", argparse.Namespace(model=None, strata=None, short=False)
             with unittest.mock.patch("run.say"):
                 kit.pack()
             with zipfile.ZipFile(next(out.glob("*.zip"))) as archive:
-                self.assertEqual(sorted(archive.namelist()), ["ares-turing/benches/peak.txt", "ares-turing/model/kernels-prompt.csv", "ares-turing/table.md"])
+                self.assertEqual(sorted(archive.namelist()), ["ares-turing/benches/peak.txt", "ares-turing/kernels.md", "ares-turing/model/kernels-prompt.csv", "ares-turing/table.md"])
                 self.assertNotIn("blackbox", "".join(archive.read(name).decode() for name in archive.namelist()))
 
 
