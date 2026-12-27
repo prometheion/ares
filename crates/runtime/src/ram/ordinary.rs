@@ -53,8 +53,8 @@ impl Ordinary {
             (None, None) => unreachable!("one or the other"),
         };
         raise_the_limit();
-        // SAFETY: the caller's range, or the mapping of `own`. Locking brings the pages in.
-        let locked = unsafe { libc::mlock(ptr.as_ptr().cast(), len) } == 0;
+        // SAFETY: the caller's range, or the mapping of `own`.
+        let locked = unsafe { lock(ptr, len) };
         if !locked {
             // SAFETY: as above; nothing uses the memory yet.
             unsafe { bring_in(ptr, len) };
@@ -78,6 +78,24 @@ impl Drop for Ordinary {
             UNLOCKED.fetch_sub(self.len as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// Locks the pages in memory, which brings them in, or returns false with none of them locked.
+///
+/// # Safety
+///
+/// `len` bytes at `ptr`, whole mapped pages.
+unsafe fn lock(ptr: NonNull<u8>, len: usize) -> bool {
+    // SAFETY: the caller's.
+    unsafe {
+        if libc::mlock(ptr.as_ptr().cast(), len) == 0 {
+            return true;
+        }
+        // Pages that could not be brought in leave the range marked as locked, and what is locked
+        // does not go back to the system when the tier gives the piece up.
+        libc::munlock(ptr.as_ptr().cast(), len);
+    }
+    false
 }
 
 /// Raises what the process may lock to the most the system lets it, once.
@@ -118,6 +136,28 @@ unsafe fn bring_in(ptr: NonNull<u8>, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lock that fails because the pages cannot be brought in has marked the range: the mark has
+    /// to go, or the memory would not go back to the system.
+    #[test]
+    fn a_lock_that_fails_leaves_nothing_locked() {
+        let len = 64 << 10;
+        let own = Mapping::new(len, "a test").unwrap();
+        let ptr = NonNull::new(own.base.cast::<u8>()).unwrap();
+        // SAFETY: a mapping of its own, which nothing reads or writes.
+        unsafe {
+            assert_eq!(libc::mprotect(own.base, len, libc::PROT_NONE), 0);
+            assert!(!lock(ptr, len), "pages nobody may touch cannot be brought in");
+        }
+        let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let start = format!("{:x}-", own.base as usize);
+        let flags = maps
+            .lines()
+            .skip_while(|line| !line.starts_with(&start))
+            .find_map(|line| line.strip_prefix("VmFlags:"))
+            .expect("the mapping");
+        assert!(!flags.split_whitespace().any(|flag| flag == "lo"), "{flags}");
+    }
 
     #[test]
     fn a_piece_is_in_memory_at_once_and_is_its_owners() {
