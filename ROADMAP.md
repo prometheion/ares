@@ -29,6 +29,7 @@ The first release brings more testers. Before it come the bugs a user meets, the
   - #424: decode after a long prompt at full speed (half today in the first 300 tokens after a 32K prompt).
 - **Vulkan** (#42, with the AMD testers):
   - several cards for the dense models, the drafters under a layer split and `--vram` (done, #532);
+  - #568: experts that do not fit into the memory the driver lets a graphics card read lie in ordinary RAM instead of on the drive;
   - what a load measures is steady (done, #538); the pauses of long prompts come from NVIDIA's own Vulkan driver, and a way around them comes after the first release (#533).
 - **The first start:** it measures for some minutes what is fastest on the machine; the log, the web UI and the health route say so, how far it is and that it happens once (done, #531).
 - **Measurements for the README** (#314): the same setups for every engine, the 27B against llama.cpp and the 35B against Strata, with `tools/agent-load.py` (the 35B at Q8 and Flash-Next on one RTX 4070 with 512K context, 4 at once and about 22 GB of RAM; the 27B on two cards; the 35B and Flash-Next at once; on an RTX 4080 with about 40 GB of RAM the same plus the 27B), prompt and decode of one request, the throughput of four agents at once, and memory.
