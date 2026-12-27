@@ -200,7 +200,7 @@ Now:
 - **Partials travel as `f16`**, each row with a power-of-two factor so no finite value
   overflows. Every card adds the same rounded values in the same order, so all hold the same
   residual bit for bit. With exact products they travel as `f32`.
-- **A step of more than 256 rows is cut into groups**; one group's partials travel while the
+- **A step of more than 256 rows is cut into two groups** of up to 512 rows; one group's partials travel while the
   next computes (at 0.7 / 0.3, from 964 to 1464 tokens/s).
 - **Few rows** (a decode step) are pushed inside the merge kernel and need no order from the
   host.

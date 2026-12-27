@@ -5,8 +5,8 @@ use ares_core::GgmlType;
 
 use crate::WeightLayout;
 use crate::{
-    ActivationForm, DevicePtr, Gpu, MatvecTwo, Precision, PrefillChoice, PrefillFamily,
-    PrefillPath, Result,
+    ActivationForm, DevicePtr, GangAsk, GangChoice, Gpu, Lent, MatvecTwo, Precision, PrefillChoice,
+    PrefillFamily, PrefillPath, Result,
 };
 
 /// The weight kernels of a device (`ares_cuda::Kernels`, `ares_vulkan::Kernels`). The
@@ -346,6 +346,42 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n_out: u32,
         n_rows: u32,
     ) -> Result<()>;
+
+    /// [`Kernels::matmul`], the same bits, by a kernel that decodes every weight once a launch
+    /// into memory the caller lends, where that was measured to be faster
+    /// ([`Kernels::measure_gangs`]). A backend without such kernels takes its tile kernels.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::matmul_lent`.
+    unsafe fn matmul_lent(
+        &self,
+        stream: &B::Stream,
+        ty: GgmlType,
+        path: PrefillPath,
+        w: DevicePtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+        _lent: Lent,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee.
+        unsafe { self.matmul(stream, ty, path, w, act, y, n_in, n_out, n_rows) }
+    }
+
+    /// Whether some matrix of `ty` can be multiplied by a gang kernel on `device`
+    /// (`ares_cuda::Kernels::has_gang`); not on a backend without them.
+    fn has_gang(_device: &B::Device, _ty: GgmlType) -> bool {
+        false
+    }
+
+    /// From how many rows on the gang kernels multiply the shapes of `ask`, measured
+    /// (`ares_cuda::Kernels::measure_gangs`); nothing on a backend without them.
+    fn measure_gangs(&self, _ask: GangAsk<'_>) -> Result<Vec<GangChoice>> {
+        Ok(Vec::new())
+    }
 
     /// Whether a matrix of `ty` with rows of `n_in` values has a device layout.
     fn has_device_layout(ty: GgmlType, n_in: u32) -> bool;

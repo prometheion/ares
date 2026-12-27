@@ -16,11 +16,13 @@ use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::{Event, Stream};
 use types::TYPES;
 
+mod gang;
 mod layout;
 mod paths;
 mod timing;
 pub(crate) mod types;
 
+pub use gang::{GANG_MIN_ROWS, GANG_STATUS_STUCK, GangAsk, GangChoice, Gangs, Lent};
 pub use layout::{
     ActivationForm, FEW_ROWS, FewPlan, FewPlans, LayoutKernel, LayoutRows, LayoutTable,
     WeightLayout,
@@ -322,6 +324,8 @@ struct Prefill {
     types: Vec<PrefillKernels>,
     /// The kernels over the device layouts and their tables.
     layouts: layout::Layouts,
+    /// The kernels that decode every weight once a launch.
+    gangs: gang::GangKernels,
     convert_f16: Function,
     /// Whether `mma` with f32 accumulation runs as fast as with f16
     /// accumulation (measured at load).
@@ -402,6 +406,7 @@ impl Prefill {
         Ok(Self {
             types,
             layouts: layout::Layouts::load(&module, limit, amd)?,
+            gangs: gang::GangKernels::load(device)?,
             convert_f16: module.function("ares_convert_f16")?,
             // AMD's matrix cores sum f16 products in f32 at the rate they have.
             full_rate: amd || probe_full_rate(device, &module)?,

@@ -10,7 +10,9 @@ use ares_core::units::Bytes;
 use ares_cuda::{
     ExpertChoice, ExpertShape, MixerReadShape, PrefillChoice, PrefillPath, READ_ROWS, ReadChoice,
 };
-use ares_gpu::{LayoutSummary, MatrixCheck, MatrixOutcome, PrefillFamily, PrefillKernels};
+use ares_gpu::{
+    GangChoice, LayoutSummary, MatrixCheck, MatrixOutcome, PrefillFamily, PrefillKernels,
+};
 use ares_model::dense::LayoutReport;
 use ares_model::dflash::LayoutLoad;
 
@@ -258,6 +260,32 @@ pub(crate) fn probes_line(layouts: &LayoutReport) -> String {
     )
 }
 
+/// The log's line of the kernels that decode each weight once a launch, on one device, without
+/// its number: per shape of the file's layout that has them, from how many rows on they multiply
+/// it and the times that decided it; `None` where the steps are too narrow for them or no type
+/// of the model has them.
+pub(crate) fn gangs_line(gangs: &[GangChoice]) -> Option<String> {
+    let shapes = gangs.iter().map(|choice| {
+        let from = match choice.from_rows {
+            Some(rows) => format!("from {rows} rows"),
+            None => "never".to_owned(),
+        };
+        let times = choice
+            .measured
+            .iter()
+            .map(|(rows, tile, gang)| format!("{tile:.3} / {gang:.3} at {rows}"));
+        let (ty, n_out, n_in) = (choice.ty.name(), choice.n_out, choice.n_in);
+        format!("{ty} {n_out}x{n_in} {from} ({})", join(times, ", "))
+    });
+    (!gangs.is_empty()).then(|| {
+        format!(
+            "weights decoded once a step, by blocks that share them, where that is faster (ms of \
+             the tile kernel / of these at rows): {}",
+            join(shapes, "; ")
+        )
+    })
+}
+
 /// The log's line of what the DFlash drafter's load measured for its matrices in the device
 /// layout on one device, without its number: the types whose kernels it measured itself (the
 /// model's own are kept), how many shapes the matrices have, and how long the measuring took
@@ -355,6 +383,27 @@ mod tests {
     use ares_core::GgmlType;
 
     use super::*;
+
+    #[test]
+    fn the_line_says_from_how_many_rows_on_weights_are_decoded_once() {
+        assert_eq!(gangs_line(&[]), None);
+        let gang = |ty, from_rows| GangChoice {
+            ty,
+            n_out: 19968,
+            n_in: 6656,
+            path: PrefillPath::Int8,
+            measured: vec![(512, 1.8, 1.55), (1024, 3.6, 2.7)],
+            from_rows,
+        };
+        let line = gangs_line(&[gang(GgmlType::IQ3_S, Some(512)), gang(GgmlType::IQ1_S, None)]);
+        assert_eq!(
+            line.unwrap(),
+            "weights decoded once a step, by blocks that share them, where that is faster (ms of \
+             the tile kernel / of these at rows): iq3_s 19968x6656 from 512 rows (1.800 / 1.550 at \
+             512, 3.600 / 2.700 at 1024); iq1_s 19968x6656 never (1.800 / 1.550 at 512, 3.600 / \
+             2.700 at 1024)"
+        );
+    }
 
     #[test]
     fn the_line_names_the_rate_and_what_each_type_was_measured_to_take() {
