@@ -16,8 +16,9 @@
 // the other role, come through the decoders of the dense tile kernels
 // (expertrows_k.cu, expertrows_i.cu, expertrows_l.cu, expertrows_f.cu).
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-// The blocks a multiprocessor held before the activation was an argument.
-ARES_ER_GATE_UP_BLOCKS(ErIQ2XXS, 8, 3)
+// Measured with the activation as an argument (docs/dev/experiments/expert-kinds.md).
+ARES_ER_GATE_UP_BLOCKS(ErIQ2XXS, 1, 4)
+ARES_ER_GATE_UP_BLOCKS(ErIQ2XXS, 8, 2)
 #endif
 ARES_ER_GATE_UP_SIZES(ares_er_gate_up_iq2_s, ErIQ2S)
 ARES_ER_GATE_UP_SIZES(ares_er_gate_up_iq2_xxs, ErIQ2XXS)

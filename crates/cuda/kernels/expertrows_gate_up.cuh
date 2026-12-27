@@ -87,6 +87,28 @@ struct AresErGateUpBlocks {
     };
 
 #if !ARES_HIP  // AMD's: hip/expert_rows.cuh, included by expertrows_down.cuh
+// The accumulators of gate and up, times the scales `s` of their columns, to hidden values: of the
+// pair's product with a gate, of each half by itself without.
+template <int NB, bool GATED, class ACC>
+static __device__ __forceinline__ void ares_er_hidden(ACC& acc_g, ACC& acc_u, const float (&s)[2 * NB], uint32_t nb_act,
+                                                      float clamp) {
+#pragma unroll
+    for (int nb = 0; nb < NB; nb++) {
+        if (nb < nb_act) {
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const float a = acc_g[nb][i] * s[2 * nb + (i & 1)], b = acc_u[nb][i] * s[2 * nb + (i & 1)];
+                if (GATED) {
+                    acc_g[nb][i] = ares_act_swiglu(a, b, clamp);
+                } else {
+                    acc_g[nb][i] = ares_act_squared_relu(a, clamp);
+                    acc_u[nb][i] = ares_act_squared_relu(b, clamp);
+                }
+            }
+        }
+    }
+}
+
 template <class T, int NB, int STAGES>
 static __device__ __forceinline__ void ares_er_gate_up(
     const uint64_t* __restrict__ expert_addr, uint32_t up_offset, uint8_t* plan_bytes, const __half* __restrict__ xh,
@@ -228,22 +250,17 @@ static __device__ __forceinline__ void ares_er_gate_up(
     ares_er_cp_wait<0>();
 
     // The hidden values of the rows g and g + 8, for the columns 2 t and 2 t + 1 of each block
-    // of 8.
+    // of 8. One branch for all of them: a choice at each value took registers of the plain form.
+    float s[2 * NB];
 #pragma unroll
-    for (int nb = 0; nb < NB; nb++) {
-        if (nb < nb_act) {
-#pragma unroll
-            for (int e = 0; e < 2; e++) {
-                const uint32_t col = nb * 8 + 2 * t + e;
-                const float s = col < count ? xscale[rows_sm[col]] : 0.0f;
-#pragma unroll
-                for (int h = 0; h < 2; h++) {
-                    const float a = acc_g[nb][2 * h + e] * s, b = acc_u[nb][2 * h + e] * s;
-                    acc_g[nb][2 * h + e] = gated ? ares_act_swiglu(a, b, clamp) : ares_act_squared_relu(a, clamp);
-                    acc_u[nb][2 * h + e] = gated ? 0.0f : ares_act_squared_relu(b, clamp);
-                }
-            }
-        }
+    for (int i = 0; i < 2 * NB; i++) {
+        const uint32_t col = (i >> 1) * 8 + 2 * t + (i & 1);
+        s[i] = col < count ? xscale[rows_sm[col]] : 0.0f;
+    }
+    if (gated) {
+        ares_er_hidden<NB, true>(acc_g, acc_u, s, nb_act, clamp);
+    } else {
+        ares_er_hidden<NB, false>(acc_g, acc_u, s, nb_act, clamp);
     }
     for (uint32_t half = 0; half < (gated ? 1u : 2u); half++) {
         if (half != 0) {

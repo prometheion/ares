@@ -5,6 +5,12 @@
 #include "common.cuh"
 #include "expertrows_mm.cuh"
 
+// Measured with the activation as an argument (docs/dev/experiments/expert-kinds.md).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmQ6K>, 2, 1)
+ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmIQ4NL>, 2, 3)
+#endif
+
 ARES_ER_MM_TYPE(q4_K, EngMmQ4K)
 ARES_ER_MM_TYPE(q5_K, EngMmQ5K)
 ARES_ER_MM_TYPE(q6_K, EngMmQ6K)

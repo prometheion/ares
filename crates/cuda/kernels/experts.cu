@@ -24,10 +24,10 @@ extern "C" __global__ void __launch_bounds__(ARES_ROUTER_WARPS * 32) ares_expert
     ares_mmvf<AresF32, ARES_ROUTER_WARPS, 1>(w, aq, y, n_in, n_out, n_batch);
 }
 
-// The gate and up kernels that take more registers with the activation as an argument than before
-// it, enough of them that fewer blocks would share a multiprocessor. Bounded so, each has the
-// blocks it had, without a spill but for 28 bytes of Q2_K (ptxas of CUDA 13;
-// docs/dev/experiments/expert-kinds.md).
+// The gate and up kernels that the compiler gave other registers with the activation as an argument
+// than before it: more, enough that fewer blocks would share a multiprocessor, or fewer, at the
+// price of a slower loop. Bounded so, each is as fast as it was (examples/expert_types_bench.rs on
+// class 120; the registers of ptxas on the others; docs/dev/experiments/expert-kinds.md).
 #define ARES_GATE_UP_BLOCKS(T, NB, BLOCKS)           \
     template <>                                      \
     struct AresGateUpBlocks<T, NB> {                 \
@@ -35,9 +35,17 @@ extern "C" __global__ void __launch_bounds__(ARES_ROUTER_WARPS * 32) ares_expert
     };
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 ARES_GATE_UP_BLOCKS(EngIQ2S, 2, 4)
+ARES_GATE_UP_BLOCKS(EngIQ3S, 1, 3)
+ARES_GATE_UP_BLOCKS(EngIQ3S, 2, 3)
 ARES_GATE_UP_BLOCKS(EngIQ3S, ARES_MAX_BATCH, 3)
+ARES_GATE_UP_BLOCKS(EngIQ3XXS, 2, 3)
+ARES_GATE_UP_BLOCKS(EngIQ4NL, 1, 5)
+ARES_GATE_UP_BLOCKS(EngMXFP4, 4, 6)
 ARES_GATE_UP_BLOCKS(EngNVFP4, 2, 5)
-ARES_GATE_UP_BLOCKS(EngQ10, 1, 5)
+ARES_GATE_UP_BLOCKS(EngQ3K, 1, 5)
+ARES_GATE_UP_BLOCKS(EngQ51, 1, 5)
+ARES_GATE_UP_BLOCKS(EngQ6K, 2, 3)
+ARES_GATE_UP_BLOCKS(EngTQ10, 1, 4)
 ARES_GATE_UP_BLOCKS(EngTQ20, 4, 4)
 #else
 ARES_GATE_UP_BLOCKS(EngIQ1S, 1, 3)
