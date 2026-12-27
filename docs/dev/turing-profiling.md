@@ -7,7 +7,7 @@ its own where the kernels use what Turing lacks of Ampere (#26; how they work:
 | | State |
 | --- | --- |
 | Correct | held to the reference on an RTX 4070 and an RTX 3060, in a test build that compiles the Turing paths for those cards |
-| Built | the sm_75 machine code compiles |
+| Built | all 20 modules, the server, the tests and the benches build for sm_75 |
 | Run on a Turing card | never |
 | Tuned | not at all |
 
@@ -37,12 +37,17 @@ downloads none.
 | `benches` | what the card can do at most (`tools/turing-kit/peak.cu`: int8 and f16 products, reading VRAM), then every bench of `crates/cuda/examples` that times a kernel Turing runs |
 | `model` | a long prompt and a long reply, one at a time and without drafts: the step profile, the kernels' shares (`nsys`), the counters of the heaviest ones (`ncu`) |
 | `strata` | the same file and prompts on Ares and Strata in turn (A B B A), with `--strata <its folder>` |
-| `pack` | `table.md` (kernel, time, GB/s or TOPS, share of the peak) and the zip |
+| `pack` | `table.md` (kernel, time, GB/s or TOPS, share of the peak), `kernels.md` with every case, and the zip |
 
 - **Stages alone:** `run.py benches pack`. Everything goes into `turing-kit` in cargo's target folder.
 - **Stopped?** The same command goes on: what is done for the same sources is not run again, `--again
   <name>` runs one anew.
 - **A failure** is kept with its output and the run goes on. It is worth more than a fast kernel.
+- **One failure is known** with the Turing paths, on newer cards too: `qwen35_device`'s
+  `a_draft_window_and_its_commit_equal_the_direct_steps` in about one run of three, with `Fast:` and
+  numbers up to 0.105 against a limit of 0.1. It comes when the kernels measured at load for one
+  row and for a window are different ones, which round differently. Without the Turing paths the
+  numbers reach 0.093. Larger numbers, or `Exact:`, would be a fault.
 - **Other branches:** the script takes each bench's options from the checkout, so it runs on
   `dev/0.2` too.
 - **The zip** has no user name, host name, folder or serial number. Look into it before you send it.
