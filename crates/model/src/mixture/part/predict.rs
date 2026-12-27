@@ -6,13 +6,13 @@
 //! layers.
 //!
 //! The prediction writes only its own buffers (its logits and lists), so what the model computes
-//! is the same bit for bit with and without it. On CUDA it runs on a stream of its own that waits
-//! for the router's event, and the step's stream does not wait for it within the step. On AMD's
-//! cards a decode step runs it on its own stream (`ares_gpu::Device::splits_on_one_stream`),
-//! except behind layers recorded as a graph. Where it had a stream of its own: before
-//! the rows it reads are written again, in the next step, the step's stream waits for the
-//! last prediction of the step before ([`Part::predictions_done`]), which has ended long
-//! before.
+//! is the same bit for bit with and without it. On CUDA and Vulkan it runs on a stream of its own
+//! that waits for the router's event, and the step's stream does not wait for it within the step.
+//! On AMD's cards a decode step runs it on its own stream
+//! (`ares_gpu::Device::splits_on_one_stream`), except behind layers recorded as a graph. Where it
+//! had a stream of its own: before the rows it reads are written again, in the next step, the
+//! step's stream waits for the last prediction of the step before ([`Part::predictions_done`]),
+//! which has ended long before.
 //!
 //! A step predicts only as many layers ahead as the board says ([`Board::ahead_depth`]): the
 //! store's read-ahead takes the predictions only at the places of a list where they have been

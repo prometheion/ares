@@ -135,35 +135,34 @@ no part in it. The numbers are in
   waited for a kernel the step had not reached.
 - **What it cost.** In the trace the step's stream is always in queue 1. While a stream that waits for it
   is in queue 3, 667 of a step's 793 launches pay some 22 us each (18 over all launches): behind the
-  kernel, in its own time, or in both. Nine kernels do not pay, `ares_expert_pick` and
-  `ares_conv_window` among them, and why they are spared is not known. While the streams are in queues 2
-  and 4, no launch pays. All 66 steps of the excerpt fall on one side or
-  the other. A stream that does not wait may be in queue 3 at no cost.
+  kernel, in its own time, or in both. Nine kernels do not pay, `ares_expert_pick` and `ares_conv_window`
+  among them, and why they are spared is not known. While the streams are in queues 2 and 4, no launch
+  pays. All 66 steps of the excerpt fall on one side or the other. A stream that does not wait may be in
+  queue 3 at no cost.
 - **Why it flipped.** The runtime gives a stream that ran empty another queue at its next command, mostly
   between two steps, so the copies wandered through queues 2, 3 and 4.
 - **Why queue 3** is an inference: RDNA 4 has two compute pipes, and queues 1 and 3 would be on one of
   them. The pipe goes back and forth between a queue whose barrier waits and the step's. The firmware that
-  does it is not public. Nothing here says when the price is a pause and when it is the kernel's own time, or why some kernels
-  are spared.
+  does it is not public. Nothing here says when the price is a pause and when it is the kernel's own time,
+  or why some kernels are spared.
 
 Questions to HIP were not the cause: the step asks events only, and that enqueues nothing.
 
 **So a split step keeps to one stream on AMD's cards** (`Device::splits_on_one_stream`): it copies the
 record and the rows and predicts the next layers' experts itself, records no event for the router, and
 waits for the expert store's streams only where they got work since the last time (`Slots::hand_over`). A
-layer then has one event and no wait. The price is two small copies a layer in the step's own time, some
-9 us (computed from the trace). A step that predicts has two more kernels and a copy a layer in its own
-time: we estimate 35 to 50 us a layer, 1.4 to 2 ms a step. In the trace 8 of 66 steps predicted; a run that
-reads many experts from the drive predicts more often. The rows of a step of eight
-go in two copies, since one of more than 16 KB would have the step wait for the copy engine. **No card has
-run it yet.**
+layer then has one event and no wait. The price is two small copies a layer in the step's own time, some 9
+us (computed from the trace). A step that predicts has two more kernels and a copy a layer in its own
+time: we estimate 35 to 50 us a layer, 1.4 to 2 ms a step. In the trace 8 of 66 steps predicted; a run
+that reads many experts from the drive predicts more often. The rows of a step of eight go in two copies,
+since one of more than 16 KB would have the step wait for the copy engine. **No card has run it yet.**
 
 What can still wait beside a step: the copies behind layers recorded as graphs (`ARES_TEST_HIP_GRAPHS=1`),
 since they follow the launch of a piece (a prediction on the step's stream then waits for theirs, whose
-buffer it shares); a stream of the expert store behind a copy of the copy engine (an
-upload of an expert, for as long as it takes), a drafter on a stream of its own (DFlash2), and the copies
-and predictions of a prompt's wide steps, whose kernels are long. `GPU_MAX_HW_QUEUES=1` in the environment
-puts all streams into one queue, where nothing can take the pipe, but an upload then holds the step.
+buffer it shares); a stream of the expert store behind a copy of the copy engine (an upload of an expert,
+for as long as it takes), a drafter on a stream of its own (DFlash2), and the copies and predictions of a
+prompt's wide steps, whose kernels are long. `GPU_MAX_HW_QUEUES=1` in the environment puts all streams
+into one queue, where nothing can take the pipe, but an upload then holds the step.
 
 ## One source for the kernels
 
