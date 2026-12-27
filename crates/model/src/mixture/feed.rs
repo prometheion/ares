@@ -1024,6 +1024,25 @@ impl<B: MixtureGpu> Feed<B> {
         Ok(())
     }
 
+    /// A number that changes when a [`Feed::pump`] had something to do: a route record or a
+    /// layer's predictions followed, an expert read, uploaded, published where it lies, moved out,
+    /// or computed and its sums sent.
+    pub(super) fn moved(&self) -> u64 {
+        let stats = self.store.stats();
+        let layers: usize = self.followed.iter().chain(&self.ahead_followed).sum();
+        layers as u64
+            + stats.uploads
+            + stats.demand_reads
+            + stats.guess_reads
+            + stats.far_published
+            + stats.demotions
+            + stats.cpu_jobs
+            + stats.cpu_ms.len() as u64
+            + stats.transit_uploads
+            + stats.transit_reads
+            + stats.transit_ahead_reads
+    }
+
     /// Hands the route records that have arrived to the store, per part in
     /// the order of its layers, of the first `enqueued[part]` layers, and lets
     /// the store work. Never waits.
