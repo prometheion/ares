@@ -769,6 +769,7 @@ async fn decide_on(
         );
         let questions = decision.questions.clone();
         let run = DecisionRun::start(lease.engine(), decision, app.stop.clone())
+            .await
             .map_err(|e| Refusal::from_api(e, loc(i)))?;
         runs.push(((i, questions), run));
     }

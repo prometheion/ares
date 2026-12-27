@@ -1023,13 +1023,14 @@ impl std::fmt::Debug for DecisionRun {
 
 impl DecisionRun {
     /// Hands `request` to the engine.
-    pub fn start(
+    pub async fn start(
         engine: &Arc<dyn Engine>,
         request: DecisionRequest,
         stop: Stop,
     ) -> Result<Self, ApiError> {
         let id = request.id;
         let model = request.model.clone();
+        let started = Instant::now();
         let (tx, rx) = oneshot::channel();
         // A send fails only when the handler is gone, and then there is
         // nobody to tell.
@@ -1037,15 +1038,8 @@ impl DecisionRun {
             let _ = tx.send(outcome);
         });
 
-        engine.decide(request, sink).map_err(|e| ApiError::from_engine(&**engine, e))?;
-        Ok(Self {
-            rx,
-            guard: CancelGuard { engine: engine.clone(), id, armed: true },
-            engine: engine.clone(),
-            started: Instant::now(),
-            stop,
-            model,
-        })
+        let guard = hand_over(engine, id, move |engine| engine.decide(request, sink)).await?;
+        Ok(Self { rx, guard, engine: engine.clone(), started, stop, model })
     }
 
     /// Waits for the answers, or the reason there will be none.

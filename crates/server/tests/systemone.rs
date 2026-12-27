@@ -1131,3 +1131,22 @@ async fn a_slow_decision_does_not_hold_up_a_chat_completion() {
     assert_eq!(answer["answers"]["route"]["choice"], "billing");
     assert!(engine.cancelled().is_empty());
 }
+
+/// A decision whose prompt is tokenized for long does not hold up other
+/// requests while the engine prepares it (#402).
+#[tokio::test]
+async fn a_decision_that_is_tokenized_for_long_holds_up_no_other_request() {
+    let gate = Gate::default();
+    let engine = deciding();
+    engine.hold_submissions(&gate);
+    let app = app(&engine).await;
+    let call = tokio::spawn({
+        let app = app.clone();
+        async move { json(post(&app, SYSTEMONE, &decision_body(json!({}))).await).await }
+    });
+    eventually("the decision to reach the engine", || engine.decided().len() == 1).await;
+    assert_eq!(get(&app, "/health").await.status(), StatusCode::OK);
+    gate.open();
+    let (status, body) = call.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
