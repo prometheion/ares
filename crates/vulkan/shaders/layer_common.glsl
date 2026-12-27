@@ -20,6 +20,7 @@
 #include "common.glsl"
 #endif
 #extension GL_KHR_shader_subgroup_clustered : require
+#include "expert_act.glsl"
 
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer LVec4 { vec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer LVec4RO { vec4 v[]; };
@@ -95,9 +96,20 @@ float l_softplus(float x) {
 // tests hold the f16 form to the conversion of the f32 values the int8 form keeps, byte for
 // byte.
 
-// SwiGLU of four values: silu(gate) * up.
-vec4 swiglu4(vec4 gate, vec4 up) {
-    precise vec4 y = l_silu(gate) * up;
+// Four hidden values of a feed-forward part, of its products at `gate` and `up`: silu(gate) * up,
+// or the activation `act` and `clamp_at` name (expert_act.glsl; without a gate `gate` is not read).
+vec4 hidden4(uint64_t gate, uint64_t up, uint act, float clamp_at) {
+    vec4 u = ldv4(up);
+    if (act != ACT_SWIGLU) {
+        return vec4(act_squared_relu(u.x, clamp_at), act_squared_relu(u.y, clamp_at),
+                    act_squared_relu(u.z, clamp_at), act_squared_relu(u.w, clamp_at));
+    }
+    vec4 g = ldv4(gate);
+    // Choices and no min or max: a value that is no number passes as it is.
+    g = mix(g, vec4(clamp_at), greaterThan(g, vec4(clamp_at)));
+    u = mix(u, vec4(clamp_at), greaterThan(u, vec4(clamp_at)));
+    u = mix(u, vec4(-clamp_at), lessThan(u, vec4(-clamp_at)));
+    precise vec4 y = l_silu(g) * u;
     return y;
 }
 

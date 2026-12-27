@@ -211,7 +211,7 @@ template and no second kernel.
 | Vulkan, up to 8 rows | `expert_ffn.glsl` | as CUDA |
 | Vulkan, many rows | `expert_rows_core.glsl` | the epilogue, whose sums lie in shared memory already |
 | CPU | `expert_store/cpu/kernels.rs` | three places that call `silu(g) * u` call one function, and a task stores one or two tiles; `store_hidden` twice |
-| Shared expert and dense part | `ares_swiglu_quant`, `ares_swiglu_f16`, `ares_silu_mul_f32` and Vulkan's twins | `act` and `clamp`; without a gate the first address is 0 and only up is multiplied |
+| Shared expert and dense part | `ares_hidden_quant`, `ares_hidden_f16`, `ares_hidden_f32` and Vulkan's twins | `act` and `clamp`; without a gate the first address is 0 and only up is multiplied |
 
 One header holds the formulas for CUDA and HIP (`expert_act.cuh`), one include for GLSL, one
 function for the host. The fixed point of the many-row sums holds: it expects outputs that grow as

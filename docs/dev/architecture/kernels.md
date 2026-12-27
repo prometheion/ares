@@ -370,7 +370,7 @@ shape uses all 128 registers, 64 for the raw bytes of the next two items).
 ## LoRA kernels
 
 `crates/cuda/kernels/lora.cu` (loaded as its own module, `lora.fatbin`) and the Vulkan shaders
-`lora_rank`, `lora_add`, `lora_embed_add` and `silu_mul_f32` add an adapter's low-rank delta to a
+`lora_rank`, `lora_add`, `lora_embed_add` and `hidden_f32` add an adapter's low-rank delta to a
 product's output, with plain `f32` adapter matrices and one scale per row and adapter from the
 step record:
 
@@ -387,7 +387,7 @@ step record:
   so rows whose scales differ in one step read their own.
 - `lora_embed_add` does the same from the embedding table's flipped pair, reading each row's
   token through `ares_step_tokens` / `step_token`.
-- `silu_mul_f32` writes `silu(gate) * up` in plain `f32`, which an adapted down projection reads
+- `hidden_f32` writes `silu(gate) * up` in plain `f32`, which an adapted down projection reads
   when the model's own SwiGLU output is quantized for the weight path.
 
 ## Many-row expert kernels
@@ -610,7 +610,7 @@ norm's gate.
 | `head_norm` | norms per head |
 | `conv_window`, `conv_commit` | causal convolution with its window of earlier rows |
 | `delta_window`, `delta_commit` | gated delta rule: a window that reads the state, a commit that writes the accepted prefix. A step with a draft-tree segment runs `delta_tree` in place of the window (the same rows, plus the tree walk): the walk costs registers (213 and 198 against 167 and 168 on sm_89), which would cost every other step blocks per SM |
-| `gated_norm_quant`, `swiglu_quant` (and `_f16`) | gated output norm and SwiGLU fused with the quantization of the next product's activations |
+| `gated_norm_quant`, `hidden_quant` (and `_f16`) | gated output norm and SwiGLU fused with the quantization of the next product's activations |
 | `rope_table`, `attn_prep` | rotary table and the preparation of queries and keys |
 
 - **The rotary table is built per step in f64**: an f32 angle is off by about 0.01 rad at position

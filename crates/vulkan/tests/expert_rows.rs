@@ -806,8 +806,12 @@ fn check_layer_of_types(gpus: &[Gpu], layer: &Layer<'_>, seed: u64, steps: &[(u3
                 "{}: {n_rows} rows, tile {tile}: not a number",
                 layer.name
             );
-            assert!(dev.hidden <= 2e-3, "{}: hidden values off by {}", layer.name, dev.hidden);
-            assert!(dev.out <= 2e-3, "{}: output off by {}", layer.name, dev.out);
+            // Under a tight clamp every value is small, the ones whose product was large too: the
+            // rounding of the activations to f16 turns some near zero, and weighs more.
+            let tight = matches!(layer.shape.form.activation, Activation::SwiGlu { clamp: Some(c) } if c < 1.0);
+            let bound = if tight { 6e-3 } else { 2e-3 };
+            assert!(dev.hidden <= bound, "{}: hidden values off by {}", layer.name, dev.hidden);
+            assert!(dev.out <= bound, "{}: output off by {}", layer.name, dev.out);
             worst = (worst.0.max(dev.hidden), worst.1.max(dev.out));
         }
     }

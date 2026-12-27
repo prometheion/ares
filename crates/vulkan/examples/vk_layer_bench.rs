@@ -30,7 +30,7 @@
 // that outlive it; the sizes of a launch never exceed them.
 #![allow(clippy::undocumented_unsafe_blocks, clippy::redundant_closure)]
 
-use ares_core::GgmlType;
+use ares_core::{Activation, GgmlType};
 use ares_quant::act;
 use ares_vulkan::{
     AttentionShape, CommitSet, Device, DeviceBuffer, DevicePtr, EmbedRows, Event, KeptRows,
@@ -505,18 +505,35 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, on
                 + f64::from(ATTN.n_kv_head) * 256.0 * 8.0);
         (us, gbs(bytes, us))
     });
-    add("swiglu_quant (rows x 17408)", &mut |c| {
+    add("hidden_quant (rows x 17408)", &mut |c| {
         let n = c.rows() * FF;
         let us = rig.time(iters(c), |_| unsafe {
-            rig.layers.swiglu_quant(&rig.stream, gate.ptr(), up.ptr(), act_ff.ptr(), n).unwrap()
+            rig.layers
+                .hidden_quant(
+                    &rig.stream,
+                    Activation::PLAIN,
+                    Some(gate.ptr()),
+                    up.ptr(),
+                    act_ff.ptr(),
+                    n,
+                )
+                .unwrap()
         });
         (us, gbs(f64::from(n) * 8.0 + int8_bytes(f64::from(n)), us))
     });
     if f16 {
-        add("swiglu_f16 (rows x 17408)", &mut |c| {
+        add("hidden_f16 (rows x 17408)", &mut |c| {
             let us = rig.time(iters(c), |_| unsafe {
                 rig.layers
-                    .swiglu_f16(&rig.stream, gate.ptr(), up.ptr(), act_ff.ptr(), c.rows(), FF)
+                    .hidden_f16(
+                        &rig.stream,
+                        Activation::PLAIN,
+                        Some(gate.ptr()),
+                        up.ptr(),
+                        act_ff.ptr(),
+                        c.rows(),
+                        FF,
+                    )
                     .unwrap()
             });
             (us, gbs(f64::from(c.rows() * FF) * (8.0 + 2.0), us))

@@ -12,7 +12,7 @@
 //! gathered embedding by the row's token, with a token past the table left alone; the delta of the
 //! wanted rows, whose scale is that of their row in the step; and the f32 SwiGLU.
 
-use ares_cuda::{Kernels, Stream};
+use ares_cuda::{Activation, Kernels, Stream};
 use common::{Rng, gpus, read_f32, rel_max, u32_bytes, upload, upload_f32};
 
 mod common;
@@ -156,7 +156,18 @@ fn the_deltas_are_the_hosts() {
         let (gate, up) = (rng.floats(n, 30.0), rng.floats(n, 2.0));
         let (gb, ub) = (upload_f32(device, &gate), upload_f32(device, &up));
         // SAFETY: each buffer holds `n` values; the output may be the gate.
-        unsafe { kernels.silu_mul_f32(&stream, gb.ptr(), ub.ptr(), gb.ptr(), n as u32).unwrap() };
+        unsafe {
+            kernels
+                .hidden_f32(
+                    &stream,
+                    Activation::PLAIN,
+                    Some(gb.ptr()),
+                    ub.ptr(),
+                    gb.ptr(),
+                    n as u32,
+                )
+                .unwrap()
+        };
         stream.synchronize().unwrap();
         for (i, got) in read_f32(&gb, n).into_iter().enumerate() {
             let g = f64::from(gate[i]);
@@ -165,6 +176,17 @@ fn the_deltas_are_the_hosts() {
                 (f64::from(got) - want).abs() <= 1e-6 * want.abs() + 1e-12,
                 "SwiGLU {i}: {got}"
             );
+        }
+        // Without a gate, in place of up.
+        let squared = Activation::SquaredRelu { bound: 1.5 };
+        // SAFETY: as above.
+        unsafe {
+            kernels.hidden_f32(&stream, squared, None, ub.ptr(), ub.ptr(), n as u32).unwrap()
+        };
+        stream.synchronize().unwrap();
+        let wide: Vec<f64> = up.iter().map(|v| f64::from(*v)).collect();
+        for (got, want) in read_f32(&ub, n).into_iter().zip(squared.hidden(&wide, &[])) {
+            assert!((f64::from(got) - want).abs() <= 1e-6 * want + 1e-12, "{got} for {want}");
         }
     }
 }

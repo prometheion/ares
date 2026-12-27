@@ -673,7 +673,7 @@ impl<B: Gpu> MtpLayer<B> for PartLayer<'_, B> {
             part.product(stream, &ffn.up, xn, n, layer.at(s.g2))?;
             part.swiglu(stream, layer.at(s.g1), layer.at(s.g2), inner, n, &ffn.down)?;
             if ffn.down.lora != crate::pipeline::weights::NO_LORA {
-                part.silu_mul_f32(stream, layer.at(s.g1), layer.at(s.g2), n * inner)?;
+                part.hidden_f32(stream, layer.at(s.g1), layer.at(s.g2), n * inner)?;
             }
             part.product(stream, &ffn.down, layer.at(s.g1), n, p)?;
             part.kernels.add_f32(stream, x, p, n * d)?;

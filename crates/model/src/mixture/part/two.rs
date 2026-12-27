@@ -13,7 +13,7 @@
 //! [`Kernels::matvec_two`]: ares_gpu::Kernels::matvec_two
 //! [`Kernels::has_matvec_two`]: ares_gpu::Kernels::has_matvec_two
 
-use ares_gpu::{MatvecPart, MatvecTwo};
+use ares_gpu::{Activation, MatvecPart, MatvecTwo};
 
 use super::{DevicePtr, GgmlType, Mat, ModelError, Part, SharedW};
 use crate::mixture::backend::prelude::*;
@@ -101,11 +101,26 @@ impl<B: MixtureGpu> Part<B> {
             // The forms the product reads: both where the types differ.
             if self.wide_f16(rows) {
                 let out = self.at(s.out_f16);
-                self.layers.swiglu_f16(stream, sg, su, out, rows, shared.gate.n_out)?;
+                self.layers.hidden_f16(
+                    stream,
+                    Activation::PLAIN,
+                    Some(sg),
+                    su,
+                    out,
+                    rows,
+                    shared.gate.n_out,
+                )?;
             }
             if self.wide_int8(rows) {
                 let n = rows * shared.gate.n_out;
-                self.layers.swiglu_quant(stream, sg, su, self.at(s.act), n)?;
+                self.layers.hidden_quant(
+                    stream,
+                    Activation::PLAIN,
+                    Some(sg),
+                    su,
+                    self.at(s.act),
+                    n,
+                )?;
             }
         }
         Ok(())

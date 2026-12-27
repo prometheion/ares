@@ -53,10 +53,10 @@ use std::sync::Arc;
 
 use ares_core::{GgmlType, Ledger};
 use ares_gpu::{
-    ActivationForm, Arrival, Arrivals, CacheFormat, CommitSet, Departure, Departures, DevicePtr,
-    ENTRY_CELLS, ExpertChoice, ExpertSample, ExpertShape, KeptRows, KeyFormat, ListHandOver,
-    ListedRow, MAX_BATCH, MixerMatrix, OutputGate, Precision, ReadWrite, RopeParams, Route,
-    Segment, SelectionRule, StateFormat, StepDims, StepRecord, WeightLayout,
+    Activation, ActivationForm, Arrival, Arrivals, CacheFormat, CommitSet, Departure, Departures,
+    DevicePtr, ENTRY_CELLS, ExpertChoice, ExpertSample, ExpertShape, KeptRows, KeyFormat,
+    ListHandOver, ListedRow, MAX_BATCH, MixerMatrix, OutputGate, Precision, ReadWrite, RopeParams,
+    Route, Segment, SelectionRule, StateFormat, StepDims, StepRecord, WeightLayout,
 };
 use ares_quant::act;
 use ares_runtime::expert_store::cpu::act_bytes as cpu_act_bytes;
@@ -3527,9 +3527,10 @@ impl<B: MixtureGpu> Part<B> {
             let down_lora = shared.down.lora != crate::pipeline::weights::NO_LORA
                 && self.lora_group_active(shared.down.lora);
             let down_act = if down_lora {
-                self.kernels.silu_mul_f32(
+                self.kernels.hidden_f32(
                     stream,
-                    self.at(s.sg),
+                    Activation::PLAIN,
+                    Some(self.at(s.sg)),
                     self.at(s.su),
                     self.at(s.sg),
                     rows * shared.gate.n_out,

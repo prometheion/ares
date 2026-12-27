@@ -19,7 +19,7 @@
 // the same shapes; a comment on each of the launches would repeat that.
 #![allow(clippy::undocumented_unsafe_blocks)]
 
-use ares_core::GgmlType;
+use ares_core::{Activation, GgmlType};
 use ares_cuda::{
     AttentionShape, DELTA_CHUNK_MIN_ROWS, DELTA_CHUNK_STRIPES, DeltaPath, Device, DeviceBuffer,
     DevicePtr, EmbedRows, KeptRows, Kernels, LayerKernels, NormKind, OutputGate, RecurrentShape,
@@ -564,7 +564,14 @@ fn swiglu_with_quantization_is_the_separate_kernels() {
             let act = gpu.empty(act::Layout::of(n_values as u64).bytes);
             unsafe {
                 gpu.layers
-                    .swiglu_quant(&gpu.stream, gb.ptr(), ub.ptr(), act.ptr(), n_values as u32)
+                    .hidden_quant(
+                        &gpu.stream,
+                        Activation::PLAIN,
+                        Some(gb.ptr()),
+                        ub.ptr(),
+                        act.ptr(),
+                        n_values as u32,
+                    )
                     .unwrap();
             }
             let copy = check_fused_layout(&gpu, &act, n_values, "swiglu");
@@ -581,8 +588,66 @@ fn swiglu_with_quantization_is_the_separate_kernels() {
         }
         let b = gpu.floats(&[0.0; 64]);
         assert!(
-            unsafe { gpu.layers.swiglu_quant(&gpu.stream, b.ptr(), b.ptr(), b.ptr(), 40) }.is_err()
+            unsafe {
+                gpu.layers.hidden_quant(
+                    &gpu.stream,
+                    Activation::PLAIN,
+                    Some(b.ptr()),
+                    b.ptr(),
+                    b.ptr(),
+                    40,
+                )
+            }
+            .is_err()
         );
+    }
+}
+
+/// The other activations of a feed-forward part, in the form each of the two kernels writes: the
+/// formula of the reference, a value that is no number stays one, and a gate that the activation
+/// has no matrix for is refused, as is one that is missing.
+#[test]
+fn every_activation_of_a_part_matches_its_formula_in_both_forms() {
+    let Some(gpus) = gpus() else { return };
+    let activations = [
+        Activation::SwiGlu { clamp: Some(10.0) },
+        Activation::SwiGlu { clamp: Some(0.5) },
+        Activation::SquaredRelu { bound: 16.0 },
+        Activation::SquaredRelu { bound: 1.0 },
+    ];
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x5EED_0014);
+        let (rows, width) = (3u32, 4096u32);
+        let n = (rows * width) as usize;
+        let (gate, up) = (rng.floats(n, 12.0), rng.floats(n, 12.0));
+        let (gb, ub) = (gpu.floats(&gate), gpu.floats(&up));
+        let wide = |v: &[f32]| v.iter().map(|v| f64::from(*v)).collect::<Vec<f64>>();
+        for activation in activations {
+            let gate_ptr = activation.has_gate().then(|| gb.ptr());
+            // An up without a gate is one matrix here: the halves of the reference in one.
+            let want = match activation.has_gate() {
+                true => activation.hidden(&wide(&gate), &wide(&up)),
+                false => activation.hidden(&wide(&up), &[]),
+            };
+            let layout = act::Layout::of(n as u64);
+            let act = gpu.empty(layout.bytes);
+            // SAFETY: the buffers hold `n` values and their activations.
+            unsafe {
+                gpu.layers
+                    .hidden_quant(&gpu.stream, activation, gate_ptr, ub.ptr(), act.ptr(), n as u32)
+                    .unwrap();
+            }
+            let copy = check_fused_layout(&gpu, &act, n, "hidden values");
+            let err = rel_max(&copy, &want);
+            assert!(err < 1e-6, "{activation:?}: {err}");
+            // SAFETY: as above; refused before anything runs.
+            let other = unsafe {
+                let gate = if activation.has_gate() { None } else { Some(gb.ptr()) };
+                gpu.layers.hidden_quant(&gpu.stream, activation, gate, ub.ptr(), act.ptr(), 64)
+            };
+            assert!(other.is_err(), "{activation:?} with the other number of matrices");
+        }
     }
 }
 

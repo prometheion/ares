@@ -22,7 +22,7 @@
 
 use std::sync::OnceLock;
 
-use ares_core::GgmlType;
+use ares_core::{Activation, GgmlType};
 use ares_quant::act;
 use ares_vulkan::{
     ActivationForm, AttentionShape, Device, DeviceBuffer, DevicePtr, EmbedRows, KeptRows, Kernels,
@@ -661,7 +661,14 @@ fn swiglu_with_quantization_is_the_separate_kernels() {
             let act = gpu.empty(act::Layout::of(n_values as u64).bytes);
             unsafe {
                 gpu.layers
-                    .swiglu_quant(&gpu.stream, gb.ptr(), ub.ptr(), act.ptr(), n_values as u32)
+                    .hidden_quant(
+                        &gpu.stream,
+                        Activation::PLAIN,
+                        Some(gb.ptr()),
+                        ub.ptr(),
+                        act.ptr(),
+                        n_values as u32,
+                    )
                     .unwrap();
             }
             let copy = check_fused_layout(&gpu, &act, n_values, "swiglu");
@@ -677,11 +684,69 @@ fn swiglu_with_quantization_is_the_separate_kernels() {
             seen = seen.max(err);
             assert!(err < 3e-7, "swiglu n={n_values}: {err}");
         }
-        report(&gpu, "swiglu_quant", seen);
+        report(&gpu, "hidden_quant", seen);
         let b = gpu.floats(&[0.0; 64]);
         assert!(
-            unsafe { gpu.layers.swiglu_quant(&gpu.stream, b.ptr(), b.ptr(), b.ptr(), 40) }.is_err()
+            unsafe {
+                gpu.layers.hidden_quant(
+                    &gpu.stream,
+                    Activation::PLAIN,
+                    Some(b.ptr()),
+                    b.ptr(),
+                    b.ptr(),
+                    40,
+                )
+            }
+            .is_err()
         );
+    }
+}
+
+/// The other activations of a feed-forward part, in the form each of the two kernels writes: the
+/// formula of the reference, a value that is no number stays one, and a gate that the activation
+/// has no matrix for is refused, as is one that is missing.
+#[test]
+fn every_activation_of_a_part_matches_its_formula_in_both_forms() {
+    let Some(gpus) = gpus() else { return };
+    let activations = [
+        Activation::SwiGlu { clamp: Some(10.0) },
+        Activation::SwiGlu { clamp: Some(0.5) },
+        Activation::SquaredRelu { bound: 16.0 },
+        Activation::SquaredRelu { bound: 1.0 },
+    ];
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x5EED_0014);
+        let (rows, width) = (3u32, 4096u32);
+        let n = (rows * width) as usize;
+        let (gate, up) = (random_floats(&mut rng, n, 12.0), random_floats(&mut rng, n, 12.0));
+        let (gb, ub) = (gpu.floats(&gate), gpu.floats(&up));
+        let wide = |v: &[f32]| v.iter().map(|v| f64::from(*v)).collect::<Vec<f64>>();
+        for activation in activations {
+            let gate_ptr = activation.has_gate().then(|| gb.ptr());
+            // An up without a gate is one matrix here: the halves of the reference in one.
+            let want = match activation.has_gate() {
+                true => activation.hidden(&wide(&gate), &wide(&up)),
+                false => activation.hidden(&wide(&up), &[]),
+            };
+            let layout = act::Layout::of(n as u64);
+            let act = gpu.empty(layout.bytes);
+            // SAFETY: the buffers hold `n` values and their activations.
+            unsafe {
+                gpu.layers
+                    .hidden_quant(&gpu.stream, activation, gate_ptr, ub.ptr(), act.ptr(), n as u32)
+                    .unwrap();
+            }
+            let copy = check_fused_layout(&gpu, &act, n, "hidden values");
+            let err = rel_max(&copy, &want);
+            assert!(err < 1e-6, "{activation:?}: {err}");
+            // SAFETY: as above; refused before anything runs.
+            let other = unsafe {
+                let gate = if activation.has_gate() { None } else { Some(gb.ptr()) };
+                gpu.layers.hidden_quant(&gpu.stream, activation, gate, ub.ptr(), act.ptr(), 64)
+            };
+            assert!(other.is_err(), "{activation:?} with the other number of matrices");
+        }
     }
 }
 
@@ -1465,7 +1530,15 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
                         )
                     },
                     unsafe {
-                        gpu.layers.swiglu_f16(&gpu.stream, x.ptr(), x.ptr(), act.ptr(), 1, 128)
+                        gpu.layers.hidden_f16(
+                            &gpu.stream,
+                            Activation::PLAIN,
+                            Some(x.ptr()),
+                            x.ptr(),
+                            act.ptr(),
+                            1,
+                            128,
+                        )
                     },
                 ];
                 for result in refused {
@@ -1549,24 +1622,31 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
             }
         }
 
-        // SwiGLU: rows up to the width of a large feed-forward part.
+        // The hidden values of a feed-forward part: rows up to the width of a large one.
         for &(n, n_in) in &[(1u32, 3584u32), (4, 17408), (7, 32), (2, 10880)] {
             let values = u64::from(n) * u64::from(n_in);
             let gate = gpu.floats(&random_floats(&mut rng, values as usize, 5.0));
             let up = gpu.floats(&random_floats(&mut rng, values as usize, 3.0));
             let act = gpu.empty(act::Layout::of(values).bytes);
             let got = gpu.empty(f16_bytes(n_in, n));
-            unsafe {
-                gpu.layers
-                    .swiglu_quant(&gpu.stream, gate.ptr(), up.ptr(), act.ptr(), n * n_in)
-                    .unwrap();
-                gpu.layers
-                    .swiglu_f16(&gpu.stream, gate.ptr(), up.ptr(), got.ptr(), n, n_in)
-                    .unwrap();
+            for activation in [
+                Activation::PLAIN,
+                Activation::SwiGlu { clamp: Some(2.0) },
+                Activation::SquaredRelu { bound: 4.0 },
+            ] {
+                let gate = activation.has_gate().then(|| gate.ptr());
+                unsafe {
+                    gpu.layers
+                        .hidden_quant(&gpu.stream, activation, gate, up.ptr(), act.ptr(), n * n_in)
+                        .unwrap();
+                    gpu.layers
+                        .hidden_f16(&gpu.stream, activation, gate, up.ptr(), got.ptr(), n, n_in)
+                        .unwrap();
+                }
+                let want = convert(act.ptr().offset(act::Layout::of(values).values_at), n_in, n);
+                let got = gpu.read_bytes(&got, f16_bytes(n_in, n) as usize);
+                assert!(got == want, "{activation:?}, {n} rows of {n_in}");
             }
-            let want = convert(act.ptr().offset(act::Layout::of(values).values_at), n_in, n);
-            let got = gpu.read_bytes(&got, f16_bytes(n_in, n) as usize);
-            assert!(got == want, "swiglu, {n} rows of {n_in}");
         }
         println!("{}: the fused f16 activations equal the conversion", device.info().name);
     }

@@ -43,7 +43,7 @@ device matrix; an unbound pair refuses the load by name instead of being dropped
   values), placed only on the part that gathers the embedding table. A tied output head uses the
   same pair, transposing its sides for the matrix product; an embedding adapter therefore also
   applies to the tied head, as merged weights would, rather than as an unmerged PEFT adapter would.
-  The down projection of SwiGLU reads a plain `f32` activation (`silu_mul_f32`) when it is adapted,
+  The down projection of SwiGLU reads a plain `f32` activation (`hidden_f32`) when it is adapted,
   and a mixture's fused stream mixer gives way to the chain of products when one of its matrices is
   adapted: two devices that share every layer need the fused read, so with an adapter on a mixer
   matrix the auto spread keeps the layers apart and `--spread tensor` is refused by name at the
@@ -69,7 +69,7 @@ device matrix; an unbound pair refuses the load by name instead of being dropped
   page comes back from RAM or the SSD. Changing a global scale or the `lora` field is a
   different chain and computes its prompt again.
 - **Kernels and backends.** CUDA (`crates/cuda/kernels/lora.cu`, its own `lora.fatbin`) and
-  Vulkan (`lora_rank`, `lora_add`, `lora_embed_add`, `silu_mul_f32`) implement the rank product,
+  Vulkan (`lora_rank`, `lora_add`, `lora_embed_add`, `hidden_f32`) implement the rank product,
   the output addition, the embedding addition (reading the row's token through the step-record
   accessors) and the SwiGLU multiplication. Rows are on grid.x (folded over x and y on Vulkan)
   and the output blocks on grid.y/z, so no row count caps at 65535, and the transposed `B` is
@@ -77,7 +77,7 @@ device matrix; an unbound pair refuses the load by name instead of being dropped
   the largest rank the model loaded (in the frames of lent VRAM too: a part keeps the rank in its
   options, `LoraSet::rank_only`); `lora_rank` runs a block per row and eight ranks, a warp each
   (a workgroup per row and rank on Vulkan), so the few rows of a decode step spread `A` over the
-  device; `lora_add` and `silu_mul_f32` read and write the product's
+  device; `lora_add` and `hidden_f32` read and write the product's
   output in place. A gated norm whose output projection is adapted writes the post-norm f32
   values as well (to the same buffer the delta reads), in both dense and mixture pipelines.
 - **Memory.** Every device part places the sliced `A` and `B` matrices of its own weights as

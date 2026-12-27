@@ -42,7 +42,7 @@
 //!
 //! # Against `ares-cuda`
 //!
-//! - The fused kernels ([`LayerKernels::gated_norm_quant`], [`LayerKernels::swiglu_quant`])
+//! - The fused kernels ([`LayerKernels::gated_norm_quant`], [`LayerKernels::hidden_quant`])
 //!   write the quantized activations in this crate's format
 //!   ([`crate::Kernels::quantize_activations`]: codes and pairs) and, behind them, the f32
 //!   values they computed: the whole of [`ares_quant::act::Layout`], the copy at its
@@ -62,7 +62,7 @@
 
 use std::sync::Arc;
 
-use ares_core::GgmlType;
+use ares_core::{Activation, GgmlType};
 
 use crate::device::Device;
 use crate::error::{Error, Result};
@@ -681,9 +681,9 @@ pub struct LayerKernels {
     rope_table: Arc<Lazy>,
     attn_prep: Arc<Lazy>,
     gated_norm_quant: Arc<Lazy>,
-    swiglu_quant: Arc<Lazy>,
+    hidden_quant: Arc<Lazy>,
     gated_norm_f16: Arc<Lazy>,
-    swiglu_f16: Arc<Lazy>,
+    hidden_f16: Arc<Lazy>,
     place_rows: Arc<Lazy>,
     partial_to_wire: Arc<Lazy>,
     merge_wire: Arc<Lazy>,
@@ -718,6 +718,16 @@ fn check_align(what: &'static str, ptr: DevicePtr, align: u64) -> Result<()> {
 
 fn invalid(what: &'static str, detail: String) -> Error {
     Error::Invalid { what, detail }
+}
+
+/// Where the product with the gate matrix lies, as a kernel of `activation` takes it: null for an
+/// activation without a gate. A gate that is missing, or that nothing would read, is refused.
+pub(crate) fn gate_of(activation: Activation, gate: Option<DevicePtr>) -> Result<DevicePtr> {
+    match (activation.has_gate(), gate) {
+        (true, Some(gate)) => Ok(gate),
+        (false, None) => Ok(DevicePtr::NULL),
+        _ => Err(invalid("hidden values", format!("a gate for {activation:?}: {gate:?}"))),
+    }
 }
 
 impl LayerKernels {
@@ -762,9 +772,9 @@ impl LayerKernels {
             rope_table: lazy("layer_rope_table")?,
             attn_prep: lazy("layer_attn_prep")?,
             gated_norm_quant: lazy("layer_gated_norm_quant")?,
-            swiglu_quant: lazy("layer_swiglu_quant")?,
+            hidden_quant: lazy("layer_hidden_quant")?,
             gated_norm_f16: lazy("layer_gated_norm_f16")?,
-            swiglu_f16: lazy("layer_swiglu_f16")?,
+            hidden_f16: lazy("layer_hidden_f16")?,
             place_rows: lazy("layer_place_rows")?,
             partial_to_wire: lazy("layer_partial_to_wire")?,
             merge_wire: lazy("layer_merge_wire")?,
@@ -795,9 +805,9 @@ impl LayerKernels {
             &self.rope_table,
             &self.attn_prep,
             &self.gated_norm_quant,
-            &self.swiglu_quant,
+            &self.hidden_quant,
             &self.gated_norm_f16,
-            &self.swiglu_f16,
+            &self.hidden_f16,
             &self.place_rows,
             &self.partial_to_wire,
             &self.merge_wire,
@@ -1525,33 +1535,36 @@ impl LayerKernels {
         unsafe { self.gated_norm_quant.get()?.launch(stream, self.grid(items.div_ceil(8)), args) }
     }
 
-    /// `silu(gate) * up` quantized for the down projection, over `n_values`
-    /// values (a multiple of 32): `act` gets the layout of
+    /// The hidden values of a feed-forward part (what `activation` makes of the products `gate`
+    /// and `up`) quantized for the down projection, over `n_values` values (a multiple of 32): `act` gets the layout of
     /// `Kernels::quantize_activations`, then the f32 values
     /// (the bytes of [`ares_quant::act::Layout`]).
     ///
     /// # Safety
     ///
-    /// `gate` and `up` must address `n_values` f32 values (16-byte aligned),
+    /// `gate` (where the activation has one) and `up` must address `n_values` f32 values (16-byte aligned),
     /// `act` the bytes of [`ares_quant::act::Layout`] for them.
-    pub unsafe fn swiglu_quant(
+    pub unsafe fn hidden_quant(
         &self,
         stream: &Stream,
-        gate: DevicePtr,
+        activation: Activation,
+        gate: Option<DevicePtr>,
         up: DevicePtr,
         act: DevicePtr,
         n_values: u32,
     ) -> Result<()> {
         if n_values == 0 || !n_values.is_multiple_of(32) {
-            return Err(invalid("swiglu", format!("{n_values} values (a multiple of 32)")));
+            return Err(invalid("hidden values", format!("{n_values} values (a multiple of 32)")));
         }
+        let gate = gate_of(activation, gate)?;
         for p in [gate, up, act] {
-            check_align("swiglu", p, 16)?;
+            check_align("hidden values", p, 16)?;
         }
-        let args = Args::new().ptr(gate).ptr(up).ptr(act).u32(n_values);
+        let (act_form, clamp) = activation.code();
+        let args = Args::new().ptr(gate).ptr(up).ptr(act).u32(n_values).u32(act_form).f32(clamp);
         let threads = n_values / 4;
-        // SAFETY: the argument list matches layer_swiglu_quant.comp.
-        unsafe { self.swiglu_quant.get()?.launch(stream, self.grid(threads.div_ceil(256)), args) }
+        // SAFETY: the argument list matches layer_hidden_quant.comp.
+        unsafe { self.hidden_quant.get()?.launch(stream, self.grid(threads.div_ceil(256)), args) }
     }
 
     /// The gated norm of the recurrent block as f16 activations for the output projection:
@@ -1618,39 +1631,48 @@ impl LayerKernels {
         unsafe { self.gated_norm_f16.get()?.launch(stream, self.grid(n_rows), args) }
     }
 
-    /// `silu(gate) * up` as f16 activations for the down projection: `n_rows` rows of `n_in`
+    /// The hidden values of a feed-forward part (what `activation` makes of the products `gate`
+    /// and `up`) as f16 activations for the down projection: `n_rows` rows of `n_in`
     /// values (a multiple of 32), in the form of `Kernels::prepare_activations` with
     /// `ActivationForm::F16`, the bytes its conversion of the values
-    /// [`LayerKernels::swiglu_quant`] keeps would give. (CUDA's keeps a row in registers and
+    /// [`LayerKernels::hidden_quant`] keeps would give. (CUDA's keeps a row in registers and
     /// takes at most 24576 values; this one computes a row twice and takes any width.) A
     /// device without f16 arithmetic in shaders is refused by name, as for the gated norm.
     ///
     /// # Safety
     ///
-    /// `gate` and `up` must address `n_rows * n_in` f32 values and `act` the f16 activations
+    /// `gate` (where the activation has one) and `up` must address `n_rows * n_in` f32 values and `act` the f16 activations
     /// of `n_rows` rows of `n_in` values, all 16-byte aligned, on the stream's device.
-    pub unsafe fn swiglu_f16(
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn hidden_f16(
         &self,
         stream: &Stream,
-        gate: DevicePtr,
+        activation: Activation,
+        gate: Option<DevicePtr>,
         up: DevicePtr,
         act: DevicePtr,
         n_rows: u32,
         n_in: u32,
     ) -> Result<()> {
-        needs_float16(stream, "SwiGLU into f16 activations")?;
+        needs_float16(stream, "hidden values as f16 activations")?;
         if n_in == 0 || !n_in.is_multiple_of(32) {
-            return Err(invalid("swiglu", format!("rows of {n_in} values (a multiple of 32)")));
+            return Err(invalid(
+                "hidden values",
+                format!("rows of {n_in} values (a multiple of 32)"),
+            ));
         }
+        let gate = gate_of(activation, gate)?;
         for p in [gate, up, act] {
-            check_align("swiglu", p, 16)?;
+            check_align("hidden values", p, 16)?;
         }
         if n_rows == 0 {
             return Ok(());
         }
-        let args = Args::new().ptr(gate).ptr(up).ptr(act).u32(n_rows).u32(n_in);
-        // SAFETY: the argument list matches layer_swiglu_f16.comp.
-        unsafe { self.swiglu_f16.get()?.launch(stream, self.grid(n_rows), args) }
+        let (act_form, clamp) = activation.code();
+        let args =
+            Args::new().ptr(gate).ptr(up).ptr(act).u32(n_rows).u32(n_in).u32(act_form).f32(clamp);
+        // SAFETY: the argument list matches layer_hidden_f16.comp.
+        unsafe { self.hidden_f16.get()?.launch(stream, self.grid(n_rows), args) }
     }
 
     /// Puts `n_rows` rows of `width` f32 values at `src` into rows of `dst_width` values at

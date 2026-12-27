@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ares_core::GgmlType;
 use ares_cuda::Stream;
 
-use crate::{ActivationForm, DevicePtr, Gpu, Precision, PrefillChoice, PrefillPath, Result};
+use crate::{
+    Activation, ActivationForm, DevicePtr, Gpu, Precision, PrefillChoice, PrefillPath, Result,
+};
 use crate::{
     AttendBuffers, AttentionShape, CacheFormat, CacheGeometry, CommitSet, EmbedRows, MergeNorm,
     NormKind, OutputGate, PushSlot, RecurrentShape, RopeParams, SampleBatch, StateFormat, StepDims,
@@ -414,16 +416,17 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         }?)
     }
 
-    unsafe fn silu_mul_f32(
+    unsafe fn hidden_f32(
         &self,
         stream: &Stream,
-        gate: DevicePtr,
+        activation: Activation,
+        gate: Option<DevicePtr>,
         up: DevicePtr,
         out: DevicePtr,
         n: u32,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
-        Ok(unsafe { ares_cuda::Kernels::silu_mul_f32(self, stream, gate, up, out, n) }?)
+        Ok(unsafe { ares_cuda::Kernels::hidden_f32(self, stream, activation, gate, up, out, n) }?)
     }
 
     unsafe fn copy_bytes(
@@ -748,7 +751,7 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
 
 impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
     const GATED_NORM_F16_MAX_HEADS: u32 = ares_cuda::LayerKernels::GATED_NORM_F16_MAX_HEADS;
-    const SWIGLU_F16_MAX_WIDTH: u32 = ares_cuda::LayerKernels::SWIGLU_F16_MAX_WIDTH;
+    const HIDDEN_F16_MAX_WIDTH: u32 = ares_cuda::LayerKernels::HIDDEN_F16_MAX_WIDTH;
 
     fn load(kernels: &ares_cuda::Kernels) -> Result<Self> {
         Ok(ares_cuda::LayerKernels::load(kernels.device())?)
@@ -1042,16 +1045,19 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         }?)
     }
 
-    unsafe fn swiglu_quant(
+    unsafe fn hidden_quant(
         &self,
         stream: &Stream,
-        gate: DevicePtr,
+        activation: Activation,
+        gate: Option<DevicePtr>,
         up: DevicePtr,
         act: DevicePtr,
         n_values: u32,
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
-        Ok(unsafe { ares_cuda::LayerKernels::swiglu_quant(self, stream, gate, up, act, n_values) }?)
+        Ok(unsafe {
+            ares_cuda::LayerKernels::hidden_quant(self, stream, activation, gate, up, act, n_values)
+        }?)
     }
 
     unsafe fn gated_norm_f16(
@@ -1076,10 +1082,11 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         }?)
     }
 
-    unsafe fn swiglu_f16(
+    unsafe fn hidden_f16(
         &self,
         stream: &Stream,
-        gate: DevicePtr,
+        activation: Activation,
+        gate: Option<DevicePtr>,
         up: DevicePtr,
         act: DevicePtr,
         n_rows: u32,
@@ -1087,7 +1094,9 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
     ) -> Result<()> {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
-            ares_cuda::LayerKernels::swiglu_f16(self, stream, gate, up, act, n_rows, n_in)
+            ares_cuda::LayerKernels::hidden_f16(
+                self, stream, activation, gate, up, act, n_rows, n_in,
+            )
         }?)
     }
 

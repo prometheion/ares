@@ -13,6 +13,7 @@
 #include <cstring>
 
 #include "common.cuh"
+#include "expert_act.cuh"
 #include "layer_math.cuh"
 #include "layer_step.cuh"
 #include "quantize_act.cuh"
@@ -331,17 +332,18 @@ ARES_KERNEL ares_gated_norm_quant(const float* o, const float* z, const float* w
 }
 
 // ---------------------------------------------------------------------------
-// SwiGLU with the quantization of its result for the down projection:
-// y = silu(gate) * up over n_values (a multiple of 32), quantized into `q` in
-// the layout of ares_quantize_act. One thread per 4 values.
-ARES_KERNEL ares_swiglu_quant(const float* gate, const float* up, int8_t* q, uint32_t n_values) {
+// The hidden values of a feed-forward part with their quantization for the down
+// projection: silu(gate) * up, or the activation `act` and `clamp` name
+// (expert_act.cuh; without a gate `gate` is not read), over n_values (a multiple
+// of 32), quantized into `q` in the layout of ares_quantize_act. One thread per
+// 4 values.
+ARES_KERNEL ares_hidden_quant(const float* gate, const float* up, int8_t* q, uint32_t n_values, uint32_t act,
+                              float clamp) {
     const size_t chunk = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const bool live = chunk < (n_values >> 2);
     float4 y = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (live) {
-        const float4 g = reinterpret_cast<const float4*>(gate)[chunk];
-        const float4 u = reinterpret_cast<const float4*>(up)[chunk];
-        y = make_float4(ares_silu(g.x) * u.x, ares_silu(g.y) * u.y, ares_silu(g.z) * u.z, ares_silu(g.w) * u.w);
+        y = ares_act_at(reinterpret_cast<const float4*>(gate), reinterpret_cast<const float4*>(up), chunk, act, clamp);
     }
     ares_quant_chunk(y, live, chunk, q, n_values);
 }

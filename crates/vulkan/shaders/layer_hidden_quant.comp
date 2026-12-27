@@ -1,8 +1,8 @@
 #version 450
 #include "layer_common.glsl"
 
-// SwiGLU with the quantization of its result for the down projection:
-// y = silu(gate) * up over n_values (a multiple of 32), quantized into `q` in the layout
+// The hidden values of a feed-forward part (hidden4 in layer_common.glsl) with their quantization
+// for the down projection, over n_values (a multiple of 32), quantized into `q` in the layout
 // of quantize_act.comp with the f32 values behind (layer_common.glsl). One invocation per
 // 4 values. Grid: ceil(n_values / 1024) workgroups.
 layout(local_size_x = 256) in;
@@ -12,6 +12,8 @@ layout(push_constant, std430) uniform Push {
     uint64_t up;
     uint64_t q;
     uint n_values;
+    uint act;
+    float clamp_at;
 } pc;
 
 void main() {
@@ -19,7 +21,7 @@ void main() {
     const bool live = chunk < uint64_t(pc.n_values >> 2);
     vec4 y = vec4(0.0);
     if (live) {
-        y = swiglu4(ldv4(pc.gate + 16 * chunk), ldv4(pc.up + 16 * chunk));
+        y = hidden4(pc.gate + 16 * chunk, pc.up + 16 * chunk, pc.act, pc.clamp_at);
     }
     quant_chunk(y, live, chunk, pc.q, uint64_t(pc.n_values));
 }
