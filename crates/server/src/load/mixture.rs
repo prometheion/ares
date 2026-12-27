@@ -1879,6 +1879,18 @@ impl<B: MixtureGpu> Planning<'_, B> {
     }
 }
 
+/// The bytes a plan gives the device that shares the host's pool: its part less what the slots
+/// cannot fill. `room` is what the keys and near pages leave for slots, `experts` what all the
+/// experts of the device take; a tenth more counts for the rounding of slots, as `slot_floors`
+/// counts it. With several devices none of the part is left spare.
+fn pooled_device(device_part: u64, room: u64, experts: u64, devices: usize) -> u64 {
+    let spare = match devices {
+        1 => room.saturating_sub(experts + experts / 10),
+        _ => 0,
+    };
+    device_part.saturating_sub(spare)
+}
+
 /// The RAM for the K and V of a model whose K and V lie in RAM, for the context's plan
 /// ([`plan::KvRam::new`], the same for every pipeline): what the engine may lock
 /// ([`super::ram::lockable`], under the devices' host heap `heap` on Vulkan) beside the prompt
@@ -1912,8 +1924,16 @@ fn kv_ram(
     let tier = tier_want(gguf, mtp, placement, &room).map_err(model_error)?;
     let checkpoint =
         placement.devices.iter().map(|d| d.state).sum::<u64>() / u64::from(parallel.max(1));
+    let experts: u64 = placement.devices.iter().map(|d| d.experts).sum();
+    let planned = heap.map(|h| {
+        let given = h.pool.map_or(0, |pool| {
+            let room = room.first().copied().unwrap_or(0);
+            pooled_device(pool.device(), room, experts, placement.devices.len())
+        });
+        h.planned(given)
+    });
     Ok(plan::KvRam::new(
-        super::ram::lockable(options.ram, heap),
+        super::ram::lockable(options.ram, planned.as_ref()),
         checkpoint * u64::from(ares_runtime::floor_places(parallel, options.cache.is_some())),
         (tier.want, tier.floor),
         per_page,
@@ -3022,5 +3042,21 @@ mod tests {
         assert_eq!(price_to_move(price, 0, 1.0), Some(price));
         assert_eq!(price_to_move(price, 4096, 1.0), None);
         assert_eq!(price_to_move(price, 0, 0.52), None);
+    }
+
+    /// A plan on a shared pool gives the device its part less what its expert slots cannot fill,
+    /// counting a tenth more of the experts for the rounding of slots; two devices give all.
+    #[test]
+    fn the_plan_gives_a_pool_only_what_the_slots_can_fill() {
+        let part = 100 << 30;
+        let room = 12 << 30;
+        // Experts fill the room, with their tenth: all of the device's part is given.
+        assert_eq!(pooled_device(part, room, room, 1), part);
+        // Experts take a third of it: the rest is spare, out of the device's part.
+        let experts = room / 3;
+        let spare = room - (experts + experts / 10);
+        assert_eq!(pooled_device(part, room, experts, 1), part - spare);
+        // Two devices take no spare.
+        assert_eq!(pooled_device(part, room, experts, 2), part);
     }
 }
