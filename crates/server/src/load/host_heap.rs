@@ -11,7 +11,7 @@
 //! heap: no cap there.
 //!
 //! A device whose memory is the system's has one heap for both sides: there the cap is what the
-//! model leaves of the pool they share (`pool.rs`).
+//! plan leaves of the pool they share (`pool.rs`).
 //!
 //! Several models of one process (the router) share the heap. What an engine holds there grows
 //! after its load (the tier of experts and the prompt cache fill up to its limit), so what the
@@ -39,18 +39,20 @@ pub(crate) const HEADROOM_SHARE: u64 = 4;
 /// What the host-visible heap of the devices of a load allows the engine to page-lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HeapCap {
-    /// The device whose heap allows the least, and that heap.
+    /// The device whose heap allows the least among the devices whose host heap is their own, and
+    /// that heap; where only a pool sets the cap, the device whose pool it is.
     pub(crate) ordinal: u32,
     pub(crate) heap: HeapState,
     /// What the other engines of the process booked of that heap ([`Booking`]).
     pub(crate) others: u64,
     /// What the engine may page-lock under it.
     pub(crate) cap: u64,
-    /// The pool the device shares with the host, with the ordinal of the device whose pool it
-    /// is, where its memory is the system's: then the cap is what the device leaves of it.
+    /// The pool the load shares with the host and the ordinal of the device whose pool it is,
+    /// where its memory is the system's: then `cap` is what the plan leaves of it, or what the
+    /// plain heap beside it allows, whichever is less.
     pub(crate) pool: Option<(u32, Pool)>,
-    /// The smallest cap of the devices whose host heap is their own, where the pool of another
-    /// device set `cap`: `cap` never goes above it. `u64::MAX` without such a device.
+    /// The smallest cap of the devices whose host heap is their own, where the load has a pool:
+    /// `cap` never goes above it. `u64::MAX` without such a device.
     pub(crate) beside: u64,
 }
 

@@ -10,9 +10,9 @@
 //!   more than the driver allows ([`Pool::of`]).
 //! - The device may take it but for the host's share: `--ram` where it is named, at most half of
 //!   the pool, else a quarter. `--vram` names the device's part itself, and the host has the rest.
-//! - What the device leaves is the host's, also beyond its share: once the model is on the device
-//!   the engine page-locks at most the pool less what the device took ([`Pool::left`]). Before
-//!   that the plan reckons with the size of the model's file.
+//! - What the device leaves is the host's, also beyond its share: the engine page-locks at most
+//!   the pool less what the plan gives the device ([`Pool::left`]). Before that the plan reckons
+//!   with the size of the model's file.
 //!
 //! So a mixture whose experts fit the device's part has all of them in slots, and its tier in RAM
 //! wants none ([`ares_model::mixture`]: a tier is planned with the experts that no slot holds).
