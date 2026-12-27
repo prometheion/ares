@@ -914,9 +914,9 @@ class Cleaner:
         return text
 
     def finds(self, text):
-        """What of it is still in a text."""
+        """What of it is still in a text, inside a longer word. A short name is in many words by chance (kern in kernel)."""
         lower = text.lower()
-        return [name for name in [*self.names, str(pathlib.Path.home())] if len(name) > 3 and name.lower() in lower]
+        return [name for name in [*self.names, str(pathlib.Path.home())] if len(name) > 7 and name.lower() in lower]
 
 
 # ---- the plan ------------------------------------------------------------------------------------------------------
