@@ -596,26 +596,26 @@ impl CallSplitter {
     /// make a namespace up: Muse Glimmer, whose template shows it calls of
     /// `example_tool_name_1.example_function_name_1`, often writes `bash.bash` for `bash` at the
     /// start of a conversation, and `bash.exec` or `functions.bash` now and then. So a name that
-    /// no tool has is the tool before its first dot, or else the tool behind its last dot. When
+    /// no tool has is the tool before its first dot, or else the tool behind `functions.`. When
     /// the request has tools in a namespace of the part before the first dot, only `NAME.NAME` is
     /// resolved: anything else there may be a member the request does not have, and never another
-    /// tool. The part before the dot is vLLM's rule (`vllm/tool_parsers/muse_tool_parser.py`); the
-    /// part behind it is not. Any other name stays as it is, a tool's name with a dot first of all.
+    /// tool. The part before the dot is vLLM's rule (`vllm/tool_parsers/muse_tool_parser.py`);
+    /// `functions.` is Ares's own, and no other namespace gives way to what stands behind it, since
+    /// `todo.write` need not be the tool `write`. Any other name stays as it is, a tool's name with a dot first of all.
     fn offered<'a>(&self, name: &'a str) -> &'a str {
         let known = |name: &str| self.tools.contains_key(name);
         if known(name) {
             return name;
         }
-        let (Some((first, rest)), Some((_, last))) = (name.split_once('.'), name.rsplit_once('.'))
-        else {
+        let Some((first, rest)) = name.split_once('.') else {
             return name;
         };
         let space = &name[..=first.len()];
         let has_members = self.tools.keys().any(|tool| tool.starts_with(space));
         if known(first) && (rest == first || !has_members) {
             first
-        } else if known(last) && !has_members {
-            last
+        } else if first == "functions" && known(rest) && !has_members {
+            rest
         } else {
             name
         }

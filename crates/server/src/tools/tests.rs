@@ -879,14 +879,15 @@ fn called(name: &str, tools: &[&str]) -> (String, String, String) {
 }
 
 /// A namespace the model made up goes: the call is one of the tool before the first dot, or else
-/// behind the last one, with the arguments of its schema.
+/// behind `functions.`, with the arguments of its schema.
 #[test]
 fn a_made_up_namespace_is_taken_off_the_name_of_a_tool() {
-    let made_up =
-        ["bash.bash", "functions.bash", "default.tools.bash", "bash.exec", "bash.", "bash.run.it"];
+    let made_up = ["bash.bash", "functions.bash", "bash.exec", "bash.", "bash.run.it"];
     for name in ["bash"].into_iter().chain(made_up) {
         assert_eq!(called(name, &["bash", "read"]), call("bash", "{\"text\":\"5\"}"), "{name}");
     }
+    let offered = ["web.search", "bash"];
+    assert_eq!(called("functions.web.search", &offered), call("web.search", "{\"text\":\"5\"}"));
 }
 
 /// A name with a dot the client offers is that tool, also beside a tool of its bare name; and a
@@ -901,7 +902,6 @@ fn a_namespace_the_client_offers_stays_and_so_does_an_unknown_name() {
     for name in ["read", "files.write", "files.", ".", "", "Bash", "shell.run"] {
         assert_eq!(called(name, &offered), call(name, "{\"text\":5}"), "{name}");
     }
-    assert_eq!(called("other.bash", &offered), call("bash", "{\"text\":\"5\"}"));
     // A tool that is a namespace too: its unknown member is not the tool.
     let offered = ["web", "web.search"];
     assert_eq!(called("web.fetch", &offered), call("web.fetch", "{\"text\":5}"));
@@ -920,6 +920,8 @@ fn a_call_does_not_go_to_another_tool_behind_the_dot() {
     for (name, offered) in [
         ("github.delete", &["github.create_issue", "delete"][..]),
         ("web.fetch", &["web", "web.search", "fetch"]),
+        ("todo.write", &["write", "todo_write"]),
+        ("functions.write", &["write", "functions.read"]),
     ] {
         assert_eq!(called(name, offered), call(name, "{\"text\":5}"), "{name}");
     }

@@ -566,10 +566,10 @@ and in most calls after a client has refused one and sent the name back in the h
 2. else, when what stands before the first dot is the name of a tool, the call is that tool's, if
    the name is `NAME.NAME` or no tool of the request begins with `NAME.` (as in vLLM's
    `vllm/tool_parsers/muse_tool_parser.py`);
-3. else, when what stands behind the last dot is the name of a tool (`functions.bash`), the call is
-   that tool's, if no tool of the request begins with what stands before the first dot and the dot.
-   With `github.create_issue` and `delete`, `github.delete` is a missing member, not `delete`. This
-   step is Ares's own;
+3. else, when the name is `functions.` and the name of a tool, the call is that tool's, if no tool
+   of the request begins with `functions.`. This step is Ares's own. No other namespace gives way to
+   what stands behind it: `github.delete` need not be the tool `delete`, nor `todo.write` the tool
+   `write`;
 4. any other name goes on as it is.
 
 The tool found gives the schema the arguments are typed by. The rule is no option and asks for no
