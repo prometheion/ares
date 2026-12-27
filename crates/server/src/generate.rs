@@ -254,7 +254,7 @@ pub(crate) struct End {
 
 impl Generation {
     /// Hands `request` to the engine of `lease`; `sorter` sorts its reply.
-    pub fn start(
+    pub async fn start(
         app: &App,
         lease: &Lease,
         request: GenerateRequest,
@@ -268,7 +268,8 @@ impl Generation {
             lease.flight(),
             app.stop.clone(),
             app.config.log_text,
-        )?;
+        )
+        .await?;
         Ok(Self { run, sorter, stops, progress: false, live_timings: false, _lease: lease.clone() })
     }
 

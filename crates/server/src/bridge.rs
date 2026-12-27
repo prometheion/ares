@@ -354,6 +354,27 @@ impl Drop for CancelGuard {
     }
 }
 
+/// Hands a request to the engine on one of tokio's blocking threads: the engine renders and
+/// tokenizes the whole prompt and compiles its grammar before it answers, and on a worker the
+/// other requests and streams of that worker would wait with it (#402).
+///
+/// The guard comes back armed. When the client goes away meanwhile, the caller's future is
+/// dropped, and tokio drops what the task returns: the guard then cancels the request that the
+/// engine has just accepted.
+async fn hand_over(
+    engine: &Arc<dyn Engine>,
+    id: RequestId,
+    submit: impl FnOnce(&dyn Engine) -> Result<(), ares_api::EngineError> + Send + 'static,
+) -> Result<CancelGuard, ApiError> {
+    let owned = engine.clone();
+    let accepted = tokio::task::spawn_blocking(move || {
+        submit(&*owned).map(|()| CancelGuard { engine: owned, id, armed: true })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("the submission of the request was lost: {e}")))?;
+    accepted.map_err(|e| ApiError::from_engine(&**engine, e))
+}
+
 /// A request that the engine has accepted.
 /// How often a request that waits for its engine looks whether the engine
 /// has failed without telling it (a step its watchdog found stuck).
@@ -485,7 +506,7 @@ impl Run {
     /// Hands `request` to the engine. `buffer` is the number of events that
     /// may wait for the handler (at least 1); with `log_text` the reply's text
     /// goes into the log at its end.
-    pub fn start(
+    pub async fn start(
         engine: &Arc<dyn Engine>,
         request: GenerateRequest,
         buffer: usize,
@@ -529,12 +550,10 @@ impl Run {
             tx.try_send(event).is_ok()
         });
 
-        engine.submit(request, sink).map_err(|e| ApiError::from_engine(&**engine, e))?;
-        running::began(id, &model);
-        Ok(Self {
+        let mut run = Self {
             rx,
             overflow,
-            guard: CancelGuard { engine: engine.clone(), id, armed: true },
+            guard: CancelGuard { engine: engine.clone(), id, armed: false },
             engine: engine.clone(),
             marks,
             seat,
@@ -543,7 +562,17 @@ impl Run {
             seed,
             text: log_text.then(String::new),
             told: Told::default(),
-        })
+        };
+        match hand_over(engine, id, move |engine| engine.submit(request, sink)).await {
+            Ok(guard) => run.guard = guard,
+            Err(error) => {
+                // The engine never had it: there is no end to tell.
+                run.told.ended = true;
+                return Err(error);
+            }
+        }
+        running::began(id, &run.model);
+        Ok(run)
     }
 
     /// The next piece of the response, or the reason there will be none.

@@ -1034,6 +1034,47 @@ async fn a_client_that_leaves_a_plain_request_cancels_it_in_the_engine() {
     assert_eq!(engine.cancelled(), [engine.submitted()[0].id]);
 }
 
+/// A long prompt is tokenized in the engine before the request is accepted:
+/// the worker does not stand in that work, so other requests still answer
+/// (#402).
+#[tokio::test]
+async fn a_prompt_that_is_tokenized_for_long_holds_up_no_other_request() {
+    let gate = Gate::default();
+    let engine = MockEngine::script(vec![text("a"), done(FinishReason::Stop, 1, 1)]);
+    engine.hold_submissions(&gate);
+    let app = app(&engine).await;
+    let call = tokio::spawn({
+        let app = app.clone();
+        async move { json(post(&app, CHAT, &chat_body(json!({}))).await).await }
+    });
+    eventually("the request to reach the engine", || engine.submitted().len() == 1).await;
+    assert_eq!(get(&app, "/health").await.status(), StatusCode::OK);
+    gate.open();
+    let (status, body) = call.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A client that leaves while its prompt is still tokenized cancels the
+/// request in the engine as soon as the engine has accepted it (#402).
+#[tokio::test]
+async fn a_client_that_leaves_while_its_prompt_is_tokenized_cancels_it_in_the_engine() {
+    let gate = Gate::default();
+    let engine = MockEngine::script(vec![Step::UntilCancelled]);
+    engine.hold_submissions(&gate);
+    let app = app(&engine).await;
+    let call = tokio::spawn({
+        let app = app.clone();
+        async move { tower::ServiceExt::oneshot(app, post_request(CHAT, &chat_body(json!({})))).await }
+    });
+    eventually("the request to reach the engine", || engine.submitted().len() == 1).await;
+    // What hyper does when the connection closes: it drops the handler's future.
+    call.abort();
+    assert!(engine.cancelled().is_empty(), "the engine has not accepted it yet");
+    gate.open();
+    eventually("the cancel", || !engine.cancelled().is_empty()).await;
+    assert_eq!(engine.cancelled(), [engine.submitted()[0].id]);
+}
+
 #[tokio::test]
 async fn a_client_that_leaves_a_stream_cancels_it_in_the_engine() {
     let engine = MockEngine::script(vec![text("a"), Step::UntilCancelled]);
