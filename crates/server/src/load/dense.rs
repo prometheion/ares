@@ -1061,10 +1061,26 @@ impl Planning<'_> {
             .map(|d| checkpoint_bytes(config, placement, d, self.part))
             .sum();
         let far_page: u64 = parts.iter().map(|(kv, _)| kv).sum();
+        // What the plan gives the device that shares the host's pool: its weights, its step and
+        // state, the indexer's keys and the near pages. The rest of the pool is for page-locked
+        // RAM. `DeviceFacts` does not say which device has a pool, so the cap's ordinal names it.
+        let used: u64 = match self.heap.as_ref().filter(|h| h.pool.is_some()) {
+            Some(h) => devices
+                .iter()
+                .zip(footprint)
+                .zip(&parts)
+                .filter(|((d, _), _)| d.ordinal == h.ordinal)
+                .map(|((_, f), (kv, keys_page))| {
+                    f.fixed(parallel) + keys_page * u64::from(keys) + *kv * u64::from(near)
+                })
+                .sum(),
+            None => 0,
+        };
+        let heap = self.heap.map(|h| h.planned(used));
         // The runtime gives K and V what the limit leaves beside what the engine needs to run
         // (`ares_runtime::required_ram`), which holds the model's page-locked RAM: the token
         // embedding table where the host stages its rows, and the image tower's weights in RAM.
-        let (lockable, from) = super::ram::lockable(options.ram, self.heap.as_ref());
+        let (lockable, from) = super::ram::lockable(options.ram, heap.as_ref());
         let held = self.estimate.pinned_table(placement, self.part) + self.tower_ram;
         let ram = plan::KvRam::new(
             (lockable.saturating_sub(held), from),
@@ -2201,6 +2217,85 @@ mod tests {
         assert_eq!(wide_under(1 << 40, locked + transit), None);
         assert!(wide_under(1 << 40, locked + transit - 1).is_some(), "a byte too little RAM");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A dense model on an integrated GPU's pool: the near pages, the indexer's keys and the far
+    /// pages in RAM come out of one pool, so the plan cannot spend what the file's size alone
+    /// left for K and V in RAM.
+    #[test]
+    fn a_shared_pool_holds_the_near_and_the_far_pages_of_a_dense_model_together() {
+        use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
+        let shape = Made { n_ctx: 131_072, ..Made::small_dense_kernels() };
+        let made = Synthetic { shape, ..Synthetic::small(5) };
+        let path = std::env::temp_dir()
+            .join(format!("ares-server-dense-pool-{}.gguf", std::process::id()));
+        std::fs::write(&path, made.bytes_merged(None, true)).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let config = planned(&gguf).unwrap();
+        let options = LoadOptions { ram: Some(8 << 30), ..LoadOptions::new("dense.gguf") };
+        let asked = Asked::read(&gguf, &config, &options, false);
+        let part = Options { mtp: false, ..asked.unwrap().part_options(&options).unwrap() };
+        let estimate = Estimate::for_options(&gguf, &part).unwrap();
+        let placement = estimate.place(&Spread::Single, &part).unwrap();
+        let on = |room: u64| DeviceFacts { room, ..device(None) };
+        let f = estimate.footprint(&placement, &part, 1, &[on(64 << 30).multiprocessors])[0];
+        let keys_page = f.per_page - f.per_page_kv;
+        let model_context = config.n_ctx as u32;
+        let all = plan::pool_pages(model_context, 1);
+        // A pool whose device part holds the model and the keys of the whole context, and whose
+        // host share, with the machine's headroom, leaves less RAM than all the far pages need.
+        let bytes = VRAM_HEADROOM + f.fixed(1) + f.per_page_kv + keys_page * u64::from(all);
+        let pool = crate::load::pool::Pool { bytes, host: 0 };
+        let heap = ares_vulkan::HeapState {
+            index: 0,
+            size: pool.bytes,
+            budget: None,
+            usage: None,
+            device_local: true,
+        };
+        let plan = Planning {
+            tensor_split: true,
+            estimate,
+            part: &part,
+            parallel: 1,
+            smallest: 1024,
+            kv_in_ram: true,
+            tower_ram: 0,
+            tower: None,
+            heap: Some(HeapCap {
+                ordinal: 0,
+                heap,
+                others: 0,
+                // What `of_held` reckoned before the plan: the file's size alone.
+                cap: pool.left(gguf.file_size().min(pool.device())),
+                pool: Some(pool),
+                beside: u64::MAX,
+            }),
+        };
+        let d = on(pool.device());
+        let footprint = plan.footprint_of(&placement, std::slice::from_ref(&d));
+        let site =
+            Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
+        let found = plan
+            .context_in_ram(
+                &options,
+                &config,
+                &site,
+                std::slice::from_ref(&d),
+                &footprint,
+                &placement,
+            )
+            .unwrap();
+        assert!(found.context < model_context, "{} of {}", found.context, model_context);
+        let pages = plan::pool_pages(found.context, 1);
+        let near = found.near.pages.unwrap_or(pages);
+        let far = pages - near;
+        let total = f.fixed(1)
+            + keys_page * u64::from(all)
+            + f.per_page_kv * u64::from(near)
+            + f.per_page_kv * u64::from(far)
+            + plan::RUN_RAM;
+        assert!(total <= pool.bytes, "{} > {}", Bytes(total), Bytes(pool.bytes));
     }
 
     /// Q9: a dense Qwen4 (an attention with an indexer) keeps the K and V of all pages but the
