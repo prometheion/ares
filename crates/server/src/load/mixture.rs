@@ -281,7 +281,7 @@ impl Pipeline for MixtureLoad<'_> {
         }
         let bounds = shares_bounds(options, config.n_layer(), devices.len())?;
         // On Vulkan the page-locked memory stays under the devices' host heap (#346).
-        let heap = HeapCap::of_held(&held);
+        let heap = HeapCap::of_held(&held, gguf.file_size());
         // The longest sequence, as the load serves it (YaRN past the trained context, #344);
         // the default context stays the file's own, as in the dense pipeline.
         let (trained, file) = (config.n_ctx as u32, config.attention.rope.yarn);
@@ -411,6 +411,7 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
         let (options, parallel, context) = (self.options, self.parallel, &self.context);
         let tower_ram = model.projector().map_or(0, |p| p.pinned_bytes());
         let rest = Rest::Experts;
+        self.heap = HeapCap::once_built(self.heap, &self.held);
         let heap = self.heap.as_ref();
         let budget =
             Budget::of(&**model, options, self.site, parallel, (0, tower_ram), rest, heap)?;

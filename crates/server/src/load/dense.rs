@@ -190,7 +190,7 @@ impl Pipeline for DenseLoad<'_> {
                     asked.projector.as_ref().is_some_and(|p| p.home() == vision::Home::Vram)
                 })
                 .map(|at| (at, tower_bytes)),
-            heap: HeapCap::of_held(&held),
+            heap: HeapCap::of_held(&held, gguf.file_size()),
         };
 
         // Which devices, and how the model is spread over them.
@@ -351,6 +351,7 @@ impl Placed for DensePlaced<'_> {
         let tower_ram = model.projector().map_or(0, |p| p.pinned_bytes());
         let table = ares_runtime::Model::pinned_ram(&**model) - tower_ram;
         let rest = Rest::Cache;
+        self.heap = HeapCap::once_built(self.heap, &self.held);
         let heap = self.heap.as_ref();
         let budget =
             Budget::of(&**model, options, self.site, parallel, (table, tower_ram), rest, heap)?;

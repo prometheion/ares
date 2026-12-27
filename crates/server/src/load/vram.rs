@@ -9,7 +9,8 @@
 //! checked once when the server starts and set on every device a load opens
 //! (`ares_cuda::vram`, `ares_gpu::set_vulkan_vram_limit`), before anything is
 //! planned there. A CUDA device without a cap gets the reserve its state asks
-//! for at that moment (`ares_cuda::vram::reserve`); a Vulkan device keeps none.
+//! for at that moment (`ares_cuda::vram::reserve`); a Vulkan device keeps none, but one that
+//! shares the system's memory has its part of that pool for a cap (`load/pool.rs`).
 
 use std::sync::Mutex;
 
@@ -20,6 +21,7 @@ use ares_cuda::{Device, Vendor};
 use crate::plan::{Backend, BackendDevices, LoadOptions, VramCap};
 
 use super::LoadError;
+use super::pool::Pool;
 
 /// The cap the server was started with.
 static CAP: Mutex<Option<VramCap>> = Mutex::new(None);
@@ -164,10 +166,25 @@ pub(crate) fn vulkan_room_before(ordinal: u32, total: u64) -> u64 {
 }
 
 /// Sets what the engine leaves on the Vulkan device `device` (its cap, if it has one), and
-/// returns the words of the log for it: whose count the cap goes by, and what that covers.
-pub(crate) fn limit_vulkan(device: &ares_vulkan::Device) -> String {
+/// returns the words of the log for it: whose count the cap goes by, and what that covers. A
+/// device that shares the system's memory (`pool`) has its part of that pool for a cap, unless
+/// `--vram` names one.
+pub(crate) fn limit_vulkan(device: &ares_vulkan::Device, pool: Option<&Pool>) -> String {
     let cap = cap_of(device.ordinal());
-    ares_gpu::set_vulkan_vram_limit(device.ordinal(), cap.map(VramLimit::Cap));
+    let limit = |cap: Option<u64>| {
+        ares_gpu::set_vulkan_vram_limit(device.ordinal(), cap.map(VramLimit::Cap));
+    };
+    if let (None, Some(pool)) = (cap, pool) {
+        // The cap counts what the process holds there already.
+        limit(Some(ares_gpu::own_vram(device).bytes + pool.device()));
+        return format!(
+            "its part of the RAM it shares with the host, {}; {} stay for what the engine \
+             page-locks (--ram names that part, --vram this one)",
+            Bytes(pool.device()),
+            Bytes(pool.host)
+        );
+    }
+    limit(cap);
     match cap {
         Some(cap) => {
             let own = ares_gpu::own_vram(device);

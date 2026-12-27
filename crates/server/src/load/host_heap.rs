@@ -10,6 +10,9 @@
 //! this process already holds there, less a headroom. CUDA locks host memory without such a
 //! heap: no cap there.
 //!
+//! A device whose memory is the system's has one heap for both sides: there the cap is what the
+//! model leaves of the pool they share (`pool.rs`).
+//!
 //! Several models of one process (the router) share the heap. What an engine holds there grows
 //! after its load (the tier of experts and the prompt cache fill up to its limit), so what the
 //! process holds when the next model loads says too little: every loaded engine books its
@@ -25,6 +28,7 @@ use ares_vulkan::HeapState;
 
 use super::Held;
 use super::devices::Opened;
+use super::pool::Pool;
 
 /// The share of the heap kept free beside the engine's page-locked memory (a quarter): the
 /// driver's own use of it (command buffers, descriptors, what it moves out of a full VRAM) and on
@@ -42,6 +46,9 @@ pub(crate) struct HeapCap {
     pub(crate) others: u64,
     /// What the engine may page-lock under it.
     pub(crate) cap: u64,
+    /// The pool the device shares with the host, where its memory is the system's: then the cap
+    /// is what the device leaves of it.
+    pub(crate) pool: Option<Pool>,
 }
 
 impl HeapCap {
@@ -55,7 +62,7 @@ impl HeapCap {
         let cap = allows
             .saturating_sub(heap.usage.unwrap_or(0).max(others))
             .saturating_sub(heap.size / HEADROOM_SHARE);
-        Self { ordinal, heap, others, cap }
+        Self { ordinal, heap, others, cap, pool: None }
     }
 
     /// The smallest cap of the `heaps` of the devices of a load (ordinal, heap, and what the
@@ -68,13 +75,39 @@ impl HeapCap {
     }
 
     /// The cap of the Vulkan devices of `held`, with what the loaded engines booked of their
-    /// heaps; `None` on CUDA.
-    pub(crate) fn of_held(held: &[Held]) -> Option<Self> {
-        Self::least(
-            vulkan(held).filter_map(|(ordinal, device)| {
+    /// heaps; `None` on CUDA. A device that shares the system's memory leaves the host what the
+    /// model, whose files have `model` bytes, does not take of their pool.
+    pub(crate) fn of_held(held: &[Held], model: u64) -> Option<Self> {
+        Self::of_pool(held, |_, pool| Some(model.min(pool.device()))).or_else(|| {
+            Self::least(vulkan(held).filter_map(|(ordinal, device)| {
                 Some((ordinal, device.host_heap()?, booked(ordinal)))
-            }),
-        )
+            }))
+        })
+    }
+
+    /// The cap once the model is on the devices of `held`: of a pool the device shares with the
+    /// host what the model left, else `cap`, the plan's.
+    pub(crate) fn once_built(cap: Option<Self>, held: &[Held]) -> Option<Self> {
+        Self::of_pool(held, |h, _| Some(h.taken().ok()?.0)).or(cap)
+    }
+
+    /// The cap that the pools of the devices of `held` set that share the system's memory,
+    /// where a model has `taken` of a device's; `None` without such a device.
+    fn of_pool(held: &[Held], taken: impl Fn(&Held, &Pool) -> Option<u64>) -> Option<Self> {
+        held.iter()
+            .filter_map(|h| {
+                let (Opened::Vulkan(device, info), Some(pool)) = (&h.device, h.pool) else {
+                    return None;
+                };
+                Some(Self {
+                    ordinal: info.ordinal,
+                    heap: device.host_heap()?,
+                    others: booked(info.ordinal),
+                    cap: pool.left(taken(h, &pool)?),
+                    pool: Some(pool),
+                })
+            })
+            .min_by_key(|c| c.cap)
     }
 
     /// `limit`, the bytes the engine would page-lock, cut to the cap.
@@ -84,6 +117,14 @@ impl HeapCap {
 
     /// Why the cap is what it is, for the log and a refusal.
     pub(crate) fn why(&self) -> String {
+        if let Some(pool) = &self.pool {
+            return format!(
+                "device {}: {}, of which it leaves the host {}",
+                self.ordinal,
+                pool.why(),
+                Bytes(self.cap)
+            );
+        }
         let h = &self.heap;
         format!(
             "on Vulkan page-locked memory is memory of the heap device {} reads over the bus \
