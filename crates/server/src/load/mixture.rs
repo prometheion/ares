@@ -411,7 +411,8 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
         let (options, parallel, context) = (self.options, self.parallel, &self.context);
         let tower_ram = model.projector().map_or(0, |p| p.pinned_bytes());
         let rest = Rest::Experts;
-        self.heap = HeapCap::once_built(self.heap, &self.held);
+        let pinned = ares_runtime::Model::pinned_ram(&**model);
+        self.heap = HeapCap::once_built(self.heap, &self.held, pinned);
         let heap = self.heap.as_ref();
         let budget =
             Budget::of(&**model, options, self.site, parallel, (0, tower_ram), rest, heap)?;

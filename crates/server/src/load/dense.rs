@@ -366,9 +366,10 @@ impl Placed for DensePlaced<'_> {
         // cache's in RAM (the only other user in a model without experts).
         let (options, parallel) = (self.options, self.parallel);
         let tower_ram = model.projector().map_or(0, |p| p.pinned_bytes());
-        let table = ares_runtime::Model::pinned_ram(&**model) - tower_ram;
+        let pinned = ares_runtime::Model::pinned_ram(&**model);
+        let table = pinned - tower_ram;
         let rest = Rest::Cache;
-        self.heap = HeapCap::once_built(self.heap, &self.held);
+        self.heap = HeapCap::once_built(self.heap, &self.held, pinned);
         let heap = self.heap.as_ref();
         let budget =
             Budget::of(&**model, options, self.site, parallel, (table, tower_ram), rest, heap)?;
