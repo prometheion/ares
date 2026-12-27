@@ -12,6 +12,7 @@ use std::sync::Arc;
 use crate::blocks::arena::{ALIGN, Ranges, Source, row_bytes};
 use crate::files::Matrix;
 use crate::lora::{LoraSet, PairKind};
+use crate::pipeline::shape::QueryNorm;
 use ares_core::GgmlType;
 use ares_cuda::{Kernels, WeightRange};
 use ares_gpu::{RecurrentShape, WeightLayout};
@@ -132,13 +133,17 @@ pub(crate) struct AttentionW {
 }
 
 /// The indexer of a layer of sparse attention (`blocks/indexer.rs`): the products of its
-/// queries and keys and the offsets of their norms' `f32` weights.
+/// queries and keys, the offsets of their norms' `f32` weights (with a layer norm's biases behind
+/// them) and what makes the weights of its heads, where they have some.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IndexerW {
     pub q: Mat,
     pub k: Mat,
     pub q_norm: u64,
     pub k_norm: u64,
+    pub weights: Option<Mat>,
+    /// What `q_norm` norms.
+    pub query_norm: QueryNorm,
 }
 
 #[derive(Clone, Copy, Debug)]

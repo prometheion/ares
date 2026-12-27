@@ -1,11 +1,10 @@
 # The indexer's kinds
 
 An attention layer with an indexer reads a bounded number of cells a row, and the indexer picks
-them. Ares runs one kind of it today, Qwen4's. This page is the design of the others: what Mistral 5
-Nano needs, which comes first and proves the parts, and what of DeepSeek-V4.1-Flash is the same
-kernel with another argument. **Designed on 2026-12-26, not built** (a prototype was timed: [the
-probe](#the-probe)). A step that is built moves its paragraph into the present and its row in [the
-commits](#the-commits) to "done".
+them. Ares runs Qwen4's kind of it, and since 2026-12-27 what Mistral 5 Nano's needs, which proved
+the parts, and what of DeepSeek-V4.1-Flash's is the same kernel with another argument. Both
+pipelines and both backends run them. A model that has the kind and is served is still to come:
+[what is left to others](#what-is-left-to-others).
 
 The rules it follows are those of [pipelines.md](pipelines.md): a new kind in the description and a
 part in the pipeline, never a hook or a model's name. One source with arguments, no second pair
@@ -51,31 +50,31 @@ multiply by it.
 
 A field says only what a tensor cannot say.
 
-`pipeline::shape::Indexer` gets three fields:
+`pipeline::shape::Indexer` says its sizes (heads, width, cells of a block, budget) and:
 
 | Field | Values | Qwen4 | Mistral |
 | --- | --- | --- | --- |
 | `score` | `CellScore::Sum`, `CellScore::Weighted` | `Sum` | `Weighted` |
-| `key_norm` | `IndexNorm { kind: Rms or Layer, eps }` | `Rms`, the model's epsilon | `Layer`, 1e-6 |
+| `norm` | `IndexNorm::Rms(eps)`, `IndexNorm::Layer(eps)`, of keys and queries | `Rms`, the model's epsilon | `Layer`, 1e-6 |
 | `query_norm` | `QueryNorm::Heads`, `QueryNorm::Input`, `QueryNorm::None` | `Heads` | `Input` |
 
 - `score` must be in the shape, though the tensor of the weights says it too: the estimate before a
   load reads the shape alone, and weights cost a row `4 * heads` bytes.
 - One `IndexNorm` serves both norms: in both models they are of one kind with one epsilon.
-- `QueryNorm::None` is DeepSeek's. It is refused by name until its lane brings it.
-- `block` is 1 for single cells. It is the value the kernels' check already takes.
-- An `f32` ends the derived `Eq` of `Indexer` and `LayerKind`. `PartialEq` is all their users need.
+- `QueryNorm::None` is DeepSeek's. It is refused by name until its lane brings it, and so are
+  queries normed in front of their product in a model that rotates them (`Shape::check_*`).
+- `block` is 1 for single cells.
 
-`pipeline::tensors::IndexerTensors` gets:
+`pipeline::tensors::IndexerTensors` holds the matrices of the queries and the keys, and:
 
 | Role | Type | From the file |
 | --- | --- | --- |
 | `q_norm`, `k_norm` | `NormTensors { weight, bias: Option }` in place of a plain weight | `indexer.q_norm`, `indexer.k_norm`, `.weight` and `.bias` |
 | `weights` | `Option<Matrix>`, `n_embd` to `n_head` | `indexer.proj.weight` |
 
-When a model is assembled its shape and tensors are held against each other: `Weighted` with the
-matrix, `Layer` with both biases, `q_norm` as wide as `query_norm` says. Otherwise the load ends
-with the name of what is missing.
+When a layer is laid out its shape and tensors are held against each other
+(`IndexerTensors::checked`): `Weighted` with the matrix, `Layer` with both biases, `q_norm` as wide
+as `query_norm` says. Otherwise the load ends with the name of what is wrong.
 
 On the device (`IndexerW`) a layer norm's bias lies **directly behind its weight**. So a norm stays
 one address, and the window's kernel needs a flag and no further argument.
@@ -104,13 +103,13 @@ and fall into the same bins as before, shifted by 128 in the first digit. So its
 bit for bit, and no kind is needed.
 
 **2048 picks from long rows.** A row past 32 768 blocks is picked in chunks of at most 8192 blocks,
-each leaving its best `k`, and then among those (`ares_q4_select_chunks`, `_merge`). The chunks take
-at most 1025 picks today. Raised to 2048 alone, the merge would get more candidates than its
-registers hold from 131 073 cells on. So there are **rounds** between the two: a round takes the
-best `k` of the candidates of `8192 / k` neighbouring chunks and leaves them where the first of
-those chunks began. It is the body of the chunk kernel, which reads candidates in place of scores
-through the `Src` parameter of `q4_select_picks`, as the merge does today, compiled as
-`ares_q4_select_round`. The host launches rounds until the merge can hold the rest.
+each leaving its best `k`, and then among those (`ares_q4_select_chunks`, `_merge`). With 2048 picks
+the merge would get more candidates than its registers hold from 131 073 cells on. So there are
+**rounds** between the two: a round takes the best `k` of the candidates of `8192 / k` neighbouring
+chunks and leaves them where the first of those chunks began. It is the body of the chunk kernel,
+which reads candidates in place of scores through the `Src` parameter of `q4_select_picks`, as the
+merge does, compiled as `ares_q4_select_round`. The host launches rounds until the merge can hold
+the rest.
 
 | Cells of a row | Chunks | Rounds behind the first | Candidates of the merge |
 | ---: | ---: | ---: | ---: |
@@ -132,8 +131,8 @@ commit of its own with its own A B A B.
 
 ### Scores
 
-The body of `ares_q4_block_scores`, `_row` and `_wide` gets one argument, `weights` (`[row][head]`,
-f32), and a template parameter that says whether there are any. `Q4Kernels::block_scores` takes an
+The body of `ares_q4_block_scores`, `_row` and `_wide` has an argument `weights` (`[row][head]`,
+f32) and a template parameter that says whether there are any. `Q4Kernels::block_scores` takes an
 `Option` and launches the form for it.
 
 ```
@@ -148,9 +147,9 @@ change, not the buffer.
 **Why a compiled form and not a plain argument.** The first prototype multiplied by a weight that
 was 1.0 for Qwen4. The bits were the same, but four rows of Qwen4 took 1.7 times as long and one row
 8 to 14 % longer: the queries of four rows fill a thread's registers, and four more leave room for
-fewer threads. With the compiled form Qwen4's kernels are the instructions of today, and the
-weighted ones take the time of the plain ones for the same number of keys. It is one source and two
-names in the module, which costs the load some kilobytes.
+fewer threads. With the compiled form Qwen4's kernels keep their instructions, and the weighted ones
+take the time of the plain ones for the same number of keys. It is one source and two names in the
+module, which costs the load some kilobytes.
 
 The wide kernel (more than 4 heads or 128 values) does the same where it stages the queries in
 shared memory. It is the one that runs DeepSeek's 32 x 128 and the made-up Mistral's 8 x 128. It is
@@ -159,13 +158,13 @@ right but slow for DeepSeek: 0.41 ms a row for 65 536 keys, where the keys alone
 
 ### Queries and keys
 
-`ares_q4_indexer_window` keeps its arguments:
+`ares_q4_indexer_window` has the arguments it had for Qwen4:
 
 - Bit 52 of the configuration word says that the key's norm is a layer norm: mean, variance about
   it, `* weight + bias`, with the bias behind the weight. The sums are of the values less the first
   one, as the image tower's norm has it.
 - A null `iq` says that the queries are finished: no items for them. That is `QueryNorm::Input`. The
-  commit of a draft tree passes null too, where it runs one row of queries today that nobody reads.
+  commit of a draft tree passes null too.
 - `block` 1 and no rotation (`rope_dim` 0) work as they are: the mean of one key is that key.
 - `ares_q4_indexer_commit` is not launched for blocks of one cell.
 
@@ -175,23 +174,23 @@ place to write to now. In `pipeline/halves.rs`:
 
 ```
 QueryNorm::Input:     Out = layer_norm(half's input);  prepare_for(Out);  iq = q @ Core
-CellScore::Weighted:  IndexWeight = weights @ half's input
+CellScore::Weighted:  IndexWeight = weights @ half's input      (in front of the lines above)
 ```
 
 - `Buffer::Out` is free until the attention writes it and wide enough here (4096 values for 3072).
   Its size becomes the larger of the two, which adds nothing for a model we know.
 - The half's input is there as f32 in both pipelines (`half_input`, `act_values`). **The lane that
   writes Mistral's stream read must keep it so for attention layers.**
-- `Buffer::IndexWeight` is new: 16 bytes a row.
+- `Buffer::IndexWeight` takes 16 bytes a row.
 - A draft window keeps nothing more: queries, weights and picks belong to the step.
 
 ### Backends
 
-| | What changes | What to check |
+| | What it has | What to check |
 | --- | --- | --- |
-| CUDA | `q4_select.cuh`, `q4_indexer.cuh`, `basic.cuh` with the moved norm, `src/q4.rs` | the suites below on classes 86, 89 and 120 |
+| CUDA | `q4_select.cuh`, `q4_indexer.cuh`, `basic.cuh` with the layer norm, `src/q4.rs` | the suites below on classes 86, 89 and 120 |
 | HIP | Nothing of its own: no kernel of the indexer has a form under `kernels/hip/`, so none can ignore an argument | A tester runs the suite `q4` of `ares-cuda` and `qsa_select_bench --block 1 --signed --check` on a card. A weight that was ignored fails both |
-| Vulkan | `q4_select.comp` (the key), `q4_indexer.comp` (bit 52, no queries, weights), `q4_scores_rows.comp` (weights), the moved norm | see below |
+| Vulkan | `q4_select.comp`, `q4_indexer.comp` (bit 52, no queries, weights), `q4_scores_rows.comp` (weights), `layer_norm_f32.comp` | see below |
 | CPU | Nothing. The CPU computes experts; no indexer ever runs there. Its form is the reference | |
 
 Two limits shape the Vulkan twins:
@@ -209,37 +208,34 @@ there, at the end, if a measurement says they pay. No shader here depends on the
 
 ## The pipeline around it
 
-**Prompts.** `Indexer::select` walks the rows in pieces of `64 * block`. Everything else is as
-today.
+**Prompts.** `Indexer::select` walks the rows in pieces of `64 * block`.
 
 **Few rows and drafted windows.** A window writes the key of every row it has, also of drafts that
 may be rejected. The next step writes those cells again before any row sees them. A row's scores do
 not depend on the rows beside it: the kernels for one row and for groups of four compile from one
 body.
 
-**The ranges leave the copy to the device.** A step past the dense limit sends the whole plan with
-`max_ranges` triples a row, as zeros that the selection then writes. That is 6.2 KB a row for Qwen4
-and **24.6 KB for Mistral**: 12 MiB for 512 rows, about 4 ms on PCIe 3.0 x4, in every round of
-decode, because the hand-overs lie behind the plan's room. So:
+**The ranges are not in the copy to the device.** The selection writes the ranges of a step past the
+dense limit, `max_ranges` triples a row: 6.2 KB a row for Qwen4 and **24.6 KB for Mistral**, 12 MiB
+for 512 rows. Until 2026-12-27 they were sent as zeros, in every round of decode (the first point of
+[the TensorRT study](../studies/tensorrt-llm.md#1-the-inbox)). Now:
 
-- a listed plan puts its ranges last and says how many bytes the host writes;
-- the hand-overs go in front of the plan;
+- a listed plan puts its ranges last and says how many bytes the host writes (`Plan::written`);
+- the hand-overs lie in front of the plan;
 - the copy ends where the host's bytes end.
 
-Both pipelines and both backends share the code. For Qwen4 it is the same work with a smaller copy,
-3 MiB less a round (the first point of [the TensorRT
-study](../studies/tensorrt-llm.md#1-the-inbox)). It gets an A B A B of its own.
+Both pipelines and both backends share the code. Groups of rows of a step of the dense pipeline
+(`pipeline_rows`) have a plan each in one copy, which still covers the ranges between two of them.
 
 **K and V beyond VRAM.** The picks decide which far cells a row reads, as today: the lists are the
 same. Two units come apart:
 
 - The copies of far cells in VRAM hold blocks of 4 cells (`FAR_BLOCK_CELLS`), whatever the indexer
-  picks. The load prices a copy at the indexer's block (`load/mixture.rs`), so for single cells it
-  would count a quarter of the bytes. `worth::FarCopies` gets both units: `pick_cells` for the
-  number of slots, `copy_cells` for their bytes.
+  picks. `worth::FarCopies` has both units: `pick_cells` for the number of slots, `copy_cells` for
+  their bytes.
 - A miss brings four cells for one that is read. The gain is less by `(1 - kept) * reads *
   (copy_cells / pick_cells - 1)` times what a cell takes over the link, which the load has measured.
-  For Qwen4 the factor is 0, and the choice stays the same number.
+  For Qwen4 the factor is 0.
 - `near_price` measures a far cell with picks of the shape's block, so its price is right already.
   `FAR_KEPT` was measured on the 35B. How long the picks of single cells stay is for the lane with
   the real file; the counters are there.
@@ -341,7 +337,7 @@ Lines are estimates, code and tests apart. Each is measured or tested alone.
 | 4 | The same crates: keys with a layer norm, a window without queries, no carry for blocks of one | 100 | 160 | done |
 | 5 | The same crates: the layer norm of f32 rows belongs to the shared kernels | 90, moved | 40 | done |
 | 6 | `ares-model`: blocks of one cell, their rows of scores, a made-up file with them | 60 | 80 | done |
-| 7 | `ares-model`: the indexer's score and norms are kinds of the description | 260 | 220 | |
+| 7 | `ares-model`: the indexer's score and norms are kinds of the description | 260 | 220 | done |
 | 8 | `ares-gpu, ares-model`: a step does not send the ranges the device writes | 90 | 60 | |
 | 9 | `ares-runtime, ares-server`: copies of far cells and picks have units of their own | 50 | 60 | |
 | 10 | `ares-cuda`: the long rows of a prompt in chunks | 20 | 30 | |

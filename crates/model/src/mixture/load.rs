@@ -337,12 +337,20 @@ impl<'g> Layout<'g> {
                 let ix = ix.map(|ix| (self.matrix(&ix.q), self.matrix(&ix.k), ix));
                 let q_norm = a.q_norm.as_ref().map(|norm| self.floats(norm));
                 let k_norm = a.k_norm.as_ref().map(|norm| self.floats(norm));
-                let indexer = ix.map(|(q, k, ix)| IndexerW {
-                    q,
-                    k,
-                    q_norm: self.floats(&ix.q_norm),
-                    k_norm: self.floats(&ix.k_norm),
-                });
+                let indexer = match ix {
+                    None => None,
+                    Some((q, k, ix)) => {
+                        let described = ix.checked(c, layer).map_err(invalid)?;
+                        Some(IndexerW {
+                            q,
+                            k,
+                            q_norm: self.floats(&ix.q_norm.values()),
+                            k_norm: self.floats(&ix.k_norm.values()),
+                            weights: ix.weights.as_ref().map(|weights| self.matrix(weights)),
+                            query_norm: described.query_norm,
+                        })
+                    }
+                };
                 let ac = &c.attention;
                 MixerW::Attention(AttentionW {
                     n_head: ac.n_head as u32,

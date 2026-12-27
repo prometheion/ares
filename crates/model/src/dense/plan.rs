@@ -238,7 +238,7 @@ impl<'a> Estimate<'a> {
                 + 2 * r.n_v_heads as u64
                 + kd.max(hq)
                 + (kd + vd).max(hq)
-                + vd.max(hq)
+                + vd.max(hq).max(c.indexer_input() as u64)
                 + 2 * hkv)
             + 4 * a.rope.dim as u64
             + 3 * widest
@@ -892,9 +892,18 @@ mod tests {
     /// trunk with four streams of rank 320 and an indexer of 16 heads of 256 on its attention
     /// layers) by hand, with the MTP block.
     fn shape_h() -> Shape {
-        use crate::pipeline::shape::{Indexer, LayerKind};
+        use crate::pipeline::shape::{CellScore, Indexer, LayerKind, QueryNorm};
+        use ares_gpu::IndexNorm;
         let mut c = config_27b().shape();
-        let indexer = Indexer { n_head: 16, key_dim: 256, block: 4, top_k: 2048 };
+        let indexer = Indexer {
+            n_head: 16,
+            key_dim: 256,
+            block: 4,
+            top_k: 2048,
+            score: CellScore::Sum,
+            norm: IndexNorm::Rms(1e-6),
+            query_norm: QueryNorm::Heads,
+        };
         for kind in &mut c.layers {
             if let LayerKind::Attention { indexer: ix } = kind {
                 *ix = Some(indexer);

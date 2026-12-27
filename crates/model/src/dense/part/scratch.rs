@@ -17,6 +17,7 @@ use crate::blocks::recurrent::{self};
 use crate::blocks::rings::RingShape;
 use crate::blocks::slots::SlotLayout;
 use crate::pipeline::Shape;
+use crate::pipeline::shape::CellScore;
 
 /// The line of the devices' caches buffers of activations start on (CUDA's
 /// `Kernels::ACTIVATION_LINE`, which holds on the other backends' devices too).
@@ -100,6 +101,8 @@ pub(crate) struct Scratch {
     /// The indexer's queries (normed in place) and raw keys of the step's rows, the scores of
     /// the rows it scores at a time, and the counts of their lists.
     pub(crate) iq: u64,
+    /// The weights of the indexer's query heads.
+    pub(crate) iw: u64,
     pub(crate) raw: u64,
     pub(super) scores: u64,
     pub(super) counts: u64,
@@ -298,7 +301,9 @@ impl Scratch {
         let logit_rows = u64::from(opts.logit_rows);
         let head_rows = w.head.as_ref().map_or(0, |h| u64::from(h.n_out));
         let in_parts = w.head.as_ref().is_some_and(|h| h.parts.len() > 1);
-        let widths = [cd.max(2 * hq), vd.max(hkv), kd.max(hq), (kd + vd).max(hq), vd.max(hq)];
+        // The output of a mixer, and before it the normed input of an indexer's queries.
+        let out = vd.max(hq).max(c.indexer_input() as u64);
+        let widths = [cd.max(2 * hq), vd.max(hkv), kd.max(hq), (kd + vd).max(hq), out];
         let place = |width: u64| (rows * width * 4).next_multiple_of(64);
         let mixer: u64 = widths.iter().map(|w| place(*w)).sum();
         let region = take(mixer.max(2 * place(f)).max(if in_parts {
@@ -372,6 +377,10 @@ impl Scratch {
             let (heads, key) = (u64::from(ix.shape.n_head), u64::from(ix.shape.key_dim));
             s.iq = take(rows * heads * key * 4);
             s.raw = take(rows * key * 4);
+            let weighted = c.attention_indexer().is_some_and(|ix| ix.score == CellScore::Weighted);
+            if weighted {
+                s.iw = take(rows * heads * 4);
+            }
             s.scores = take(ix.scores_bytes(rows, 1, survey.cells));
             s.counts = take(rows * 16);
         }

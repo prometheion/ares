@@ -156,7 +156,9 @@ fn dense_types<B: MixtureGpu>(w: &DeviceWeights<B>) -> Vec<GgmlType> {
             }
             MixerW::Attention(a) => {
                 types.extend([a.q.ty, a.k.ty, a.v.ty, a.out.ty]);
-                types.extend(a.indexer.iter().flat_map(|ix| [ix.q.ty, ix.k.ty]));
+                types.extend(a.indexer.iter().flat_map(|ix| {
+                    [Some(ix.q), Some(ix.k), ix.weights].into_iter().flatten().map(|m| m.ty)
+                }));
             }
             MixerW::Empty => {}
         }

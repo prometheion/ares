@@ -7,9 +7,10 @@
 //! the values must describe a model that the reference can run.
 
 use ares_gguf::Gguf;
+use ares_gpu::IndexNorm;
 
 use crate::files::{FileError, Keys, MAX_BLOCKS, vocabulary};
-use crate::pipeline::shape::{Experts, FeedForward, Indexer, Lookup};
+use crate::pipeline::shape::{CellScore, Experts, FeedForward, Indexer, Lookup, QueryNorm};
 use crate::qwen4exp::error::{Error, Result};
 
 /// The architecture name in `general.architecture` and the prefix of its keys.
@@ -345,6 +346,7 @@ impl Config {
         let n_k_heads = keys.uint("ssm.group_count")?;
         let n_v_heads = keys.uint("ssm.time_step_rank")?;
 
+        let rms_eps = keys.float("attention.layer_norm_rms_epsilon")?;
         let mut config = Config {
             n_layer,
             n_nextn,
@@ -353,7 +355,7 @@ impl Config {
             mixer_rank: keys.uint("hyper_connection.low_rank")?,
             n_vocab: 0,
             n_ctx,
-            rms_eps: keys.float("attention.layer_norm_rms_epsilon")?,
+            rms_eps,
             attention_layers,
             attention: Attention {
                 n_head,
@@ -371,6 +373,9 @@ impl Config {
                 key_dim: keys.uint("attention.indexer.key_length")?,
                 block,
                 top_k,
+                score: CellScore::Sum,
+                norm: IndexNorm::Rms(rms_eps),
+                query_norm: QueryNorm::Heads,
             },
             recurrent: Recurrent {
                 conv_kernel: keys.uint("ssm.conv_kernel")?,

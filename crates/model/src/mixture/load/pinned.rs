@@ -142,6 +142,8 @@ fn describe_map(map: &ExpertMap, layers: usize) -> String {
 /// The tensors of an arena, their offsets and where their bytes come from, with the tables that
 /// name them.
 fn describe_arena(arena: &Arena<'_>, tables: &str, base: usize) -> String {
+    // What an indexer can have since, and Qwen4's has not.
+    let tables = &tables.replace(", weights: None, query_norm: Heads", "");
     let mut hash = Sha256::new();
     for item in &arena.items {
         hash.update(format!("\n{} {} ", item.at, item.source.len()));

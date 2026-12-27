@@ -259,6 +259,81 @@ fn matches_the_reference<D: GpuDevice>(device: &D, model: &Model) {
     }
 }
 
+/// Past the dense limit of an indexer every row reads the cells it picks: each layer, fed the rows
+/// the reference feeds it, gives the reference's output there too, in steps of many rows and rows
+/// alone. Two cells whose scores nearly tie at the edge of the picks may change places, and a row
+/// that reads the other of them is off by its share, so a few rows in a hundred may be: with the
+/// exact products fewer than with the fast ones, whose activations have 8 bits.
+#[test]
+fn rows_past_the_dense_limit_read_the_cells_the_reference_picks() {
+    let mut seen = 0;
+    for model in models().iter().filter(|m| m.shape.n_stream == 1) {
+        let Some(limit) = model.shape.attention_tree_rows() else { continue };
+        seen += 1;
+        for (precision, most) in [(Precision::Exact, 0.03), (Precision::Fast, 0.08)] {
+            if let Some(device) = gpu() {
+                reads_the_picks(device, model, limit as usize, precision, most);
+            }
+            if let Some(device) = vulkan() {
+                reads_the_picks(device, model, limit as usize, precision, most);
+            }
+        }
+    }
+    assert!(seen > 0, "no made-up model of one stream has an indexer");
+}
+
+fn reads_the_picks<D: GpuDevice>(
+    device: &D,
+    model: &Model,
+    limit: usize,
+    precision: Precision,
+    most: f64,
+) {
+    let gguf = model.gguf();
+    let tensors = model.case.describe(&gguf).1;
+    let c = &model.shape;
+    let tokens = model.tokens(model.case.cells, 0x0051_0E58);
+    let trace = model.trace(&tokens);
+    let d = c.n_embd;
+    let mut embedded = vec![0.0f32; tokens.len() * d];
+    for (row, token) in embedded.chunks_exact_mut(d).zip(&tokens) {
+        tensors.embedding.decode_row(*token as usize, row);
+    }
+    let cells = tokens.len().next_multiple_of(128) as u32;
+    let opts = Options { precision, ..options(CacheFormat::F16) };
+    let mut harness = Harness::<D::Gpu>::open(device, c, &tensors, &opts, 1, cells).unwrap();
+    let mut off = Vec::new();
+    for (at, n) in steps(tokens.len()) {
+        let input = |i: usize| match i {
+            0 => embedded[at * d..(at + n) * d].to_vec(),
+            _ => trace.hidden[i - 1][at * d..(at + n) * d].to_vec(),
+        };
+        let got = harness.blocks(&rows(0, at, n, true), |i| Some(input(i))).unwrap();
+        for (i, got) in got.iter().enumerate() {
+            let own = |x: &[f32], row: usize| -> Vec<f32> {
+                let of = row * d..(row + 1) * d;
+                x[of.clone()].iter().zip(&input(i)[of]).map(|(a, b)| a - b).collect()
+            };
+            let want = &trace.hidden[i][at * d..(at + n) * d];
+            off.extend(
+                (0..n).filter(|row| at + row >= limit).map(|r| rel_l2(&own(got, r), &own(want, r))),
+            );
+        }
+    }
+    let far = off.iter().filter(|e| **e > 1e-2).count();
+    off.sort_by(f64::total_cmp);
+    let (middle, worst) = (off[off.len() / 2], off[off.len() - 1]);
+    eprintln!(
+        "RES {}, {}, {precision:?}: past {limit} cells {far} of {} rows of a layer read another cell than the \
+         reference (the middle one off by {middle:.1e}, the worst by {worst:.1e})",
+        model.label,
+        D::Gpu::NAME,
+        off.len()
+    );
+    assert!(middle < 5e-3, "{middle}");
+    assert!((far as f64) < most * off.len() as f64, "{far} of {} rows", off.len());
+}
+
 /// A reply must not depend on what was drafted for it: the tokens run through two sequences, one
 /// a row at a time and one in windows of up to eight rows, some with a wrong draft that is
 /// rejected, give the same logits at every accepted row, and leave the same recurrent state and
@@ -306,7 +381,12 @@ fn windows_equal_rows<D: GpuDevice>(device: &D, model: &Model, format: CacheForm
         .collect();
     let (mut at, mut windows, mut rejected) = (prompt, 0, 0);
     while at < tokens.len() {
-        let n = (1 + rng.below(longest as u64) as usize).min(tokens.len() - at);
+        let mut n = (1 + rng.below(longest as u64) as usize).min(tokens.len() - at);
+        // A step that crosses an indexer's dense limit reads device-made lists for all its rows,
+        // with another kernel than a row within the limit takes alone: the windows end there.
+        if let Some(limit) = c.attention_tree_rows().map(|limit| limit as usize) {
+            n = if at < limit { n.min(limit - at) } else { n };
+        }
         let mut window = tokens[at..at + n].to_vec();
         let mut accepted = n;
         if n > 1 && rng.below(3) == 0 {

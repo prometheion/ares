@@ -3,10 +3,14 @@
 
 use ares_core::GgmlType;
 use ares_gguf::Gguf;
+use ares_gpu::IndexNorm;
 
 use super::{muse_glimmer as muse, qwen4exp as qwen4};
 use crate::dense::reference::{self, Trace};
-use crate::pipeline::{GateTensors, MixerTensors, Shape, Tensors};
+use crate::pipeline::shape::{CellScore, Indexer, QueryNorm};
+use crate::pipeline::{
+    GateTensors, IndexerTensors, LayerKind, MixerTensors, NormTensors, Shape, Tensors,
+};
 use crate::{architectures, muse_glimmer, qwen4exp, qwen35};
 
 /// A made-up model of an architecture.
@@ -91,6 +95,56 @@ fn bare_heads(_: &mut Shape, w: &mut Tensors<'_>) {
     }
 }
 
+/// Attention as Mistral 5 Nano has it, whose own file has other parts that no pipeline runs yet:
+/// bare heads without a rotation, and an indexer that scores every cell alone, with a weight for
+/// each of its four heads, a layer norm of the keys and one of what the queries are made of. The
+/// matrices are rows of others of the file.
+fn weighted_single_cells(shape: &mut Shape, w: &mut Tensors<'_>) {
+    bare_heads(shape, w);
+    // The file's queries have the gates in their matrix, which this attention has none of.
+    let queries = shape.attention.n_head * shape.attention.head_dim;
+    for layer in &mut w.layers {
+        if let MixerTensors::Attention(attention) = &mut layer.mixer {
+            attention.q = attention.q.slice(0..queries);
+        }
+    }
+    let (n_head, key_dim) = (4, 128);
+    let indexer = Indexer {
+        n_head,
+        key_dim,
+        block: 1,
+        top_k: 128,
+        score: CellScore::Weighted,
+        norm: IndexNorm::Layer(1e-6),
+        query_norm: QueryNorm::Input,
+    };
+    shape.layers.fill(LayerKind::Attention { indexer: Some(indexer) });
+    shape.rotary = vec![false; shape.layers.len()];
+    let norm = |weight: &[f32], n: usize| NormTensors {
+        weight: weight[..n].to_vec(),
+        bias: Some((0..n).map(|i| ((i * 37 % 64) as f32 - 31.5) / 64.0).collect()),
+    };
+    // Every layer takes the matrices of the next one.
+    let mut found: Vec<IndexerTensors<'_>> = Vec::new();
+    for layer in &w.layers {
+        let MixerTensors::Attention(a) = &layer.mixer else { panic!("a layer without attention") };
+        let ffn = layer.ffn.dense();
+        found.push(IndexerTensors {
+            q: a.v.slice(0..n_head * key_dim),
+            k: ffn.gate.slice(0..key_dim),
+            q_norm: norm(&layer.ffn_norm, shape.n_embd),
+            k_norm: norm(&layer.mixer_norm, key_dim),
+            weights: Some(ffn.up.slice(0..n_head)),
+        });
+    }
+    found.rotate_left(1);
+    for (layer, indexer) in w.layers.iter_mut().zip(found) {
+        if let MixerTensors::Attention(attention) = &mut layer.mixer {
+            attention.indexer = Some(Box::new(indexer));
+        }
+    }
+}
+
 fn without_norms(w: &mut Tensors<'_>) {
     for layer in &mut w.layers {
         if let MixerTensors::Attention(attention) = &mut layer.mixer {
@@ -169,6 +223,12 @@ fn qwen35_cases() -> Vec<Case> {
             Some(HeldTo::Description(|_, w| without_norms(w))),
         ),
         case("attention", 1, GgmlType::F32),
+        made(
+            "attention with an indexer that weighs its heads and scores single cells",
+            1,
+            GgmlType::F32,
+            Some(HeldTo::Description(weighted_single_cells)),
+        ),
         case("recurrent and attention", 2, GgmlType::F32),
         case("recurrent and attention in Q8_0", 2, GgmlType::Q8_0),
     ]

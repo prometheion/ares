@@ -34,6 +34,7 @@ use ares_gpu::{
 use ares_runtime::ModelError;
 
 use super::{PAGE_ENTRY, invalid, kv};
+use crate::pipeline::Shape;
 
 /// Rows past the dense limit score and select this many at a time, into one buffer of scores, so
 /// that the buffer does not grow with the rows of a step. A row's scores take 4 bytes per block
@@ -105,6 +106,8 @@ pub(crate) struct Indexer {
     pub keys: KeyFormat,
     /// How a row past the dense limit picks its cells.
     pub rule: SelectionRule,
+    /// The norm of the queries and the keys.
+    pub norm: IndexNorm,
 }
 
 /// Where a layer's carries lie: the first sequence slot's, and the words from one slot to the
@@ -129,6 +132,8 @@ pub(crate) struct Selection {
     pub plan_rows: DevicePtr,
     /// The rows' indexer queries, as [`Indexer::window`] left them.
     pub u: DevicePtr,
+    /// The weights of the rows' query heads, where the indexer has some.
+    pub weights: Option<DevicePtr>,
     pub keys: Keys,
     /// The buffer of scores of [`score_rows`] rows ([`Indexer::scores_bytes`]).
     pub scores: DevicePtr,
@@ -148,6 +153,13 @@ pub(crate) struct Selection {
 }
 
 impl Indexer {
+    /// The indexer of the attention layers of `c`, where they have one.
+    pub fn of(c: &Shape, keys: KeyFormat, rule: SelectionRule) -> Option<Self> {
+        let indexer = c.attention_indexer()?;
+        let shape = indexer.kernel_shape(c.indexer_rope());
+        Some(Self { shape, keys, rule, norm: indexer.norm })
+    }
+
     /// Refuses sequences of `cells` cells that the selection cannot take: past
     /// [`SELECT_MAX_BLOCKS`] blocks its kernels' digit counts and lists would overflow (#236 was
     /// the same kind of bound, met at 262 144 cells and checked nowhere).
@@ -210,7 +222,6 @@ impl Indexer {
         stream: &B::Stream,
         step: DevicePtr,
         dims: StepDims,
-        norm: IndexNorm,
         plan_rows: DevicePtr,
         iq: Option<DevicePtr>,
         raw: DevicePtr,
@@ -229,7 +240,7 @@ impl Indexer {
                 dims,
                 self.shape,
                 self.keys,
-                norm,
+                self.norm,
                 plan_rows,
                 iq,
                 raw,
@@ -308,7 +319,7 @@ impl Indexer {
                     self.keys,
                     s.plan_rows,
                     s.u,
-                    None,
+                    s.weights,
                     s.keys.table,
                     s.keys.pool,
                     s.scores,
@@ -344,7 +355,8 @@ mod tests {
 
     fn indexer() -> Indexer {
         let shape = IndexerShape { n_head: 4, key_dim: 128, block: 64, top_k: 2048, rope_dim: 64 };
-        Indexer { shape, keys: KeyFormat::F32, rule: SelectionRule::CellBudget }
+        let norm = IndexNorm::Rms(1e-6);
+        Indexer { shape, keys: KeyFormat::F32, rule: SelectionRule::CellBudget, norm }
     }
 
     #[test]

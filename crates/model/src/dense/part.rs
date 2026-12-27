@@ -20,9 +20,9 @@ use ares_gpu::{
     Plan as _, PlanBuffers as _, PlanConfig as _, Planner as _, Stream as _,
 };
 use ares_gpu::{
-    CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS, EmbedRows, Gpu, IndexerShape,
-    KeyFormat, ListHandOver, OutputGate, Precision, PushSlot, RopeParams, SelectionRule,
-    StateFormat, StepDims, Wire,
+    CacheFormat, CacheGeometry, Cuda, DevicePtr, ENTRY_CELLS, EmbedRows, Gpu, KeyFormat,
+    ListHandOver, OutputGate, Precision, PushSlot, RopeParams, SelectionRule, StateFormat,
+    StepDims, Wire,
 };
 use ares_runtime::{GraphCounts, Links, Logits, ModelError, PinnedRam, Split};
 
@@ -884,19 +884,9 @@ impl<B: Gpu> Part<B> {
         // more than 16 query heads a KV head) is refused here, not at the first step.
         attention_kernels.check(&geometry(c, opts.kv, c.attention.n_head_kv as u32))?;
         let plan_config = attention_kernels.plan_config();
-        let indexer = c.attention_indexer().map(|ix| Indexer {
-            shape: IndexerShape {
-                n_head: ix.n_head as u32,
-                key_dim: ix.key_dim as u32,
-                block: ix.block as u32,
-                top_k: ix.top_k as u32,
-                rope_dim: c.attention.rope.dim as u32,
-            },
-            // The pages count f32 keys (`pipeline::shape::Indexer::page_bytes`); the rule of the
-            // specification, as the mixture's default.
-            keys: KeyFormat::F32,
-            rule: SelectionRule::CellBudget,
-        });
+        // The pages count f32 keys (`pipeline::shape::Indexer::page_bytes`); the rule of the
+        // specification, as the mixture's default.
+        let indexer = Indexer::of(c, KeyFormat::F32, SelectionRule::CellBudget);
         let cells = table_stride.saturating_mul(ENTRY_CELLS);
         let mut survey =
             Survey::of(c, &w, opts, pages, exact_slots, max_slots, cells, indexer, plan_config);

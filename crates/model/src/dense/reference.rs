@@ -1,18 +1,22 @@
 //! The CPU reference that reads the description: [`Shape`] and [`Tensors`] alone, whatever
 //! architecture they come from, so that a part of the pipeline can be held to it in a model no
 //! file of an architecture describes. It runs what is written here and refuses the rest by name:
-//! attention layers over every cell or a sliding window, with an output gate in the queries'
-//! matrix, of its own or none, with norms of the query and key heads or without, rotated or not,
-//! post-norms, SwiGLU, one residual stream. New parts of the pipeline are added here; the
+//! attention layers over every cell, a sliding window or the cells an indexer picks (scores with
+//! a weight for each head or without, either norm, of the query heads or of their input), with an
+//! output gate in the queries' matrix, of its own or none, with norms of the query and key heads
+//! or without, rotated or not, post-norms, SwiGLU, one residual stream. New parts of the pipeline are added here; the
 //! references of the architectures stay as they are, held to llama.cpp's captures.
 //!
 //! It computes a sequence from its first token on, in `f64` between the stored values, for
 //! clarity and not for speed.
 
+use ares_gpu::IndexNorm;
+
+use crate::pipeline::Shape;
+use crate::pipeline::shape::{CellScore, Indexer, QueryNorm};
 use crate::pipeline::tensors::{
-    AttentionTensors, GateTensors, LayerTensors, MixerTensors, Tensors,
+    AttentionTensors, GateTensors, IndexerTensors, LayerTensors, MixerTensors, NormTensors, Tensors,
 };
-use crate::pipeline::{LayerKind, Shape};
 use crate::reference::{attend, matmul, rms_scale, sigmoid, silu};
 
 /// What the reference computes of a sequence.
@@ -43,7 +47,6 @@ pub fn run(c: &Shape, w: &Tensors<'_>, tokens: &[u32]) -> Trace {
     }
     let mut hidden = Vec::new();
     for (i, layer) in w.layers.iter().enumerate() {
-        assert_eq!(c.layers[i], LayerKind::Attention { indexer: None }, "layer {i}");
         let MixerTensors::Attention(attention) = &layer.mixer else {
             panic!("the reference has no recurrent layer");
         };
@@ -132,6 +135,12 @@ fn attention_half(
     let q = heads(q, a.q_norm.as_deref(), n_head);
     let k = heads(matmul(threads, &a.k, x, n), a.k_norm.as_deref(), n_kv);
     let v = matmul(threads, &a.v, x, n);
+    // The cells a row reads: those an indexer picks, or all of its window.
+    let picked = match (c.indexer(layer), &a.indexer) {
+        (Some(ix), Some(w)) => Some(picks(c, layer, &ix, w, x, threads)),
+        (None, None) => None,
+        _ => panic!("layer {layer}: an indexer in one half of the description alone"),
+    };
     let mut mixed = Vec::with_capacity(q.len());
     for (i, q) in q.chunks_exact(hd).enumerate() {
         let (row, kv) = (i / n_head, i % n_head / (n_head / n_kv));
@@ -141,13 +150,106 @@ fn attention_half(
             let at = (j * n_kv + kv) * hd;
             at..at + hd
         };
-        let sum = attend(q, (first..=row).map(|j| (&k[cell(&k, j)], &v[cell(&v, j)])));
+        let of = |j: usize| (&k[cell(&k, j)], &v[cell(&v, j)]);
+        let sum = match &picked {
+            Some(picked) => attend(q, picked[row].iter().map(|j| of(*j as usize))),
+            None => attend(q, (first..=row).map(of)),
+        };
         mixed.extend(sum.iter().enumerate().map(|(at, y)| {
             let gate = gate.as_ref().map_or(1.0, |gate| sigmoid(f64::from(gate[i * hd + at])));
             (y * gate) as f32
         }));
     }
     matmul(threads, &a.out, &mixed, n)
+}
+
+/// The norm of every `width` values of `x` as an indexer has it.
+fn index_normed(x: &[f32], width: usize, w: &NormTensors, norm: IndexNorm) -> Vec<f32> {
+    let IndexNorm::Layer(eps) = norm else {
+        return normed(x, width, Some(&w.weight), norm.eps());
+    };
+    let bias = w.bias.as_ref().expect("a layer norm has a bias");
+    let row = |row: &[f32]| -> Vec<f32> {
+        let mean = row.iter().map(|v| f64::from(*v)).sum::<f64>() / width as f64;
+        let less: Vec<f64> = row.iter().map(|v| f64::from(*v) - mean).collect();
+        let variance = less.iter().map(|v| v * v).sum::<f64>() / width as f64;
+        let scale = 1.0 / (variance + f64::from(eps)).sqrt();
+        let of = |i: usize| less[i] * scale * f64::from(w.weight[i]) + f64::from(bias[i]);
+        (0..width).map(|i| of(i) as f32).collect()
+    };
+    x.chunks_exact(width).flat_map(row).collect()
+}
+
+/// The cells every row of `x` reads, as the indexer of layer `layer` picks them: all it sees up
+/// to the dense limit, and past it the newest cells of the unfinished block and those of the
+/// blocks of the best scores, the lower of equal ones first.
+fn picks(
+    c: &Shape,
+    layer: usize,
+    ix: &Indexer,
+    w: &IndexerTensors<'_>,
+    x: &[f32],
+    threads: usize,
+) -> Vec<Vec<u32>> {
+    let (n, id) = (x.len() / c.n_embd, ix.key_dim);
+    let turned = |mut heads: Vec<f32>, position: &dyn Fn(usize) -> usize| {
+        if c.rotates(layer) {
+            for (i, head) in heads.chunks_exact_mut(id).enumerate() {
+                rotate(c, head, position(i));
+            }
+        }
+        heads
+    };
+    let u = match ix.query_norm {
+        QueryNorm::Heads => {
+            let heads = index_normed(&matmul(threads, &w.q, x, n), id, &w.q_norm, ix.norm);
+            turned(heads, &|i| i / ix.n_head)
+        }
+        QueryNorm::Input => {
+            matmul(threads, &w.q, &index_normed(x, c.n_embd, &w.q_norm, ix.norm), n)
+        }
+        QueryNorm::None => matmul(threads, &w.q, x, n),
+    };
+    let weights = w.weights.as_ref().map(|m| matmul(threads, m, x, n));
+    assert_eq!(weights.is_some(), ix.score == CellScore::Weighted, "layer {layer}");
+    let raw = matmul(threads, &w.k, x, n);
+    let pooled: Vec<f32> = raw
+        .chunks_exact(id * ix.block)
+        .flat_map(|cells| {
+            (0..id).map(move |i| {
+                let sum: f64 = cells.iter().skip(i).step_by(id).map(|v| f64::from(*v)).sum();
+                (sum / ix.block as f64) as f32
+            })
+        })
+        .collect();
+    let keys = turned(index_normed(&pooled, id, &w.k_norm, ix.norm), &|block| block * ix.block);
+    let keys: Vec<Vec<f64>> =
+        keys.chunks_exact(id).map(|key| key.iter().map(|v| f64::from(*v)).collect()).collect();
+    let score = |row: usize, key: &[f64]| -> f32 {
+        let heads = u[row * ix.n_head * id..][..ix.n_head * id].chunks_exact(id).enumerate();
+        let parts = heads.map(|(e, head)| {
+            let dot: f64 = head.iter().zip(key).map(|(a, b)| f64::from(*a) * b).sum();
+            weights.as_ref().map_or(1.0, |w| f64::from(w[row * ix.n_head + e])) * dot.max(0.0)
+        });
+        parts.sum::<f64>() as f32
+    };
+    let read = |row: usize| -> Vec<u32> {
+        let (seen, limit) = (row + 1, ix.dense_limit());
+        if seen <= limit {
+            return (0..seen as u32).collect();
+        }
+        let blocks = seen / ix.block;
+        let scores: Vec<f32> = keys[..blocks].iter().map(|key| score(row, key)).collect();
+        let mut order: Vec<usize> = (0..blocks).collect();
+        // A stable sort by value keeps the lower of equal scores in front.
+        order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).expect("a score is a number"));
+        let best = order.iter().flat_map(|&block| block * ix.block..(block + 1) * ix.block);
+        let mut cells: Vec<u32> =
+            (blocks * ix.block..seen).chain(best).take(limit).map(|cell| cell as u32).collect();
+        cells.sort_unstable();
+        cells
+    };
+    (0..n).map(read).collect()
 }
 
 /// Turns the rotated values of a head by a text's `position`.
@@ -168,5 +270,27 @@ fn rotate(c: &Shape, head: &mut [f32], position: usize) {
         let (a, b) = (f64::from(head[i]), f64::from(head[j]));
         head[i] = (a * cos - b * sin) as f32;
         head[j] = (a * sin + b * cos) as f32;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nemochonk::reference::pieces;
+
+    /// The indexer's parts are those of Mistral 5 Nano's reference, which is held to llama.cpp:
+    /// the layer norm and the cells picked by weighted scores.
+    #[test]
+    fn a_weighted_indexer_norms_and_picks_as_mistrals_reference() {
+        let mut rng = ares_testing::Rng(411);
+        let (weight, bias) = (rng.floats(16, 2.0), rng.floats(16, 1.0));
+        let x: Vec<f32> = rng.floats(48, 3.0).iter().map(|v| v + 5.0).collect();
+        let w = NormTensors { weight: weight.clone(), bias: Some(bias.clone()) };
+        let got = index_normed(&x, 16, &w, IndexNorm::Layer(1e-6));
+        for (x, got) in x.as_chunks::<16>().0.iter().zip(got.as_chunks::<16>().0) {
+            let mut want = [0.0; 16];
+            pieces::layer_norm(x, [&weight, &bias], 1e-6, &mut want);
+            assert_eq!(*got, want);
+        }
     }
 }

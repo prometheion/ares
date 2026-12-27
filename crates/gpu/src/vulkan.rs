@@ -512,8 +512,8 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         rows: u32,
         eps: f32,
     ) -> Result<()> {
-        // SAFETY: the caller keeps the contract of `ares_cuda::Kernels::layer_norm_f32`.
         let (x, weight, bias, y) = (vk(x), vk(weight), vk(bias), vk(y));
+        // SAFETY: the caller keeps the contract of `ares_cuda::Kernels::layer_norm_f32`.
         Ok(unsafe {
             ares_vulkan::Kernels::layer_norm_f32(self, stream, x, weight, bias, y, n, rows, eps)
         }?)

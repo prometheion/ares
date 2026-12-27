@@ -25,6 +25,7 @@ use crate::blocks::slots::{SlotLayout, TAILS_PER_SLOT};
 use crate::blocks::{invalid, kv, recurrent};
 
 use crate::pipeline::Shape;
+use crate::pipeline::shape::CellScore;
 
 /// The lists of a mixer's departures per layer ([`Frame::departure_bytes`]): the input of
 /// the recurrent half, the experts' input, the route record.
@@ -88,6 +89,8 @@ pub(super) struct Scratch {
     pub(super) v: u64,
     pub(super) agate: u64,
     pub(super) iq: u64,
+    /// The weights of the indexer's query heads.
+    pub(super) iw: u64,
     pub(super) raw: u64,
     pub(super) rope: u64,
     pub(super) scores: u64,
@@ -205,7 +208,7 @@ impl Layers {
     fn of(c: &Shape, opts: &Options, shape: &PartShape, streams: bool, exact_slots: u32) -> Self {
         let window = u64::from(opts.window_rows);
         let geo = geometry(c, opts.kv);
-        let indexer = Indexer { shape: indexer_shape(c), keys: opts.keys, rule: opts.rule };
+        let indexer = indexer_with(c, opts);
         let ng = ngram_shape(c);
         let pages = u64::from(opts.pages());
         // The converted entries of K and V of the pages in VRAM; the indexer's
@@ -499,15 +502,13 @@ pub(super) fn kv_layer(f: &Frame, at: &AttentionAt) -> kv::Layer {
     kv::Layer { geo: f.geo, pool: at.kv_pool, exact: at.exact, window: None, ring: false }
 }
 
+/// The indexer of the model's attention layers, which keeps and selects as `opts` say.
+fn indexer_with(c: &Shape, opts: &Options) -> Indexer {
+    Indexer::of(c, opts.keys, opts.rule).expect("a mixture's attention layers have an indexer")
+}
+
 pub(super) fn indexer_shape(c: &Shape) -> IndexerShape {
-    let indexer = indexer_of(c);
-    IndexerShape {
-        n_head: indexer.n_head as u32,
-        key_dim: indexer.key_dim as u32,
-        block: indexer.block as u32,
-        top_k: indexer.top_k as u32,
-        rope_dim: c.attention.rope.dim as u32,
-    }
+    indexer_of(c).kernel_shape(c.indexer_rope())
 }
 
 pub(in super::super) fn ngram_shape(c: &Shape) -> Option<NgramShape> {
@@ -613,7 +614,7 @@ impl Frame {
         let (wide, rank) = (c.wide() as u64, c.mixer_rank as u64);
         let geo = geometry(c, opts.kv);
         let ix = indexer_shape(c);
-        let indexer = Indexer { shape: ix, keys: opts.keys, rule: opts.rule };
+        let indexer = indexer_with(c, opts);
         indexer.check_cells(opts.cells)?;
         let ng = ngram_shape(c);
         let plan_config = frame_plan_config(multiprocessors);
@@ -671,7 +672,10 @@ impl Frame {
         let (rec, att) = (u64::from(any_recurrent), u64::from(any_attention));
         s.rope = take!(rows * att * (c.attention.rope.dim as u64 / 2) * 8);
         let shared_ff = c.experts().shared_ff as u64;
-        s.act = take!(act_bytes((rec * vd).max(att * hq).max(shared_ff), whole));
+        // The output of a half before its projection, and before it the normed input of an
+        // indexer's queries.
+        let core = (rec * vd).max(att * hq).max(att * c.indexer_input() as u64);
+        s.act = take!(act_bytes(core.max(shared_ff), whole));
         // Three groups of buffers that a layer uses one after the other: the read of a
         // stream mixer's, the recurrent or attention half's, and the n-gram block's (which
         // runs before the read of its layer). On lent VRAM (`overlay`) they lie in
@@ -695,11 +699,14 @@ impl Frame {
         s.beta = take!(whole * rec * nv * 4);
         s.q = take!(whole * (rec * kd).max(att * hq) * 4);
         s.kv = take!(whole * rec * (kd + vd) * 4);
-        s.o = take!(whole * (rec * vd).max(att * hq) * 4);
+        s.o = take!(whole * core * 4);
         s.k = take!(rows * att * hkv * 4);
         s.v = take!(rows * att * hkv * 4);
         s.agate = take!(whole * att * hq * 4);
         s.iq = take!(rows * att * iq * 4);
+        if indexer_of(c).score == CellScore::Weighted {
+            s.iw = take!(whole * att * u64::from(ix.n_head) * 4);
+        }
         s.raw = take!(rows * att * id * 4);
         // A row's block scores take 4 bytes per block of the longest sequence
         // (256 KiB a row at 262 144 cells): a step scores and selects its rows
@@ -807,7 +814,7 @@ impl Frame {
             let f16 = |width: u64| {
                 Kernels::prefill_activation_bytes(ares_gpu::PrefillPath::F16, width as u32, whole)
             };
-            s.out_f16 = take!(f16((rec * vd).max(att * hq).max(shared_ff)));
+            s.out_f16 = take!(f16(core.max(shared_ff)));
             s.addresses = take!(wide::ROUNDS * 8 * c.experts().count as u64);
             s.plan_rows = take!(wide::plan_bytes(&expert_shape, whole));
             s.hidden_rows = take!(expert_shape.rows_hidden_bytes(whole));
@@ -1063,7 +1070,8 @@ mod tests {
         let takes = |cells: u32, block: u32| {
             let shape = IndexerShape { n_head: 1, key_dim: 4, block, top_k: 8, rope_dim: 4 };
             let rule = SelectionRule::CellBudget;
-            let indexer = Indexer { shape, keys: KeyFormat::F32, rule };
+            let norm = ares_gpu::IndexNorm::Rms(1e-6);
+            let indexer = Indexer { shape, keys: KeyFormat::F32, rule, norm };
             indexer.check_cells(cells)
         };
         for block in [1, 2, 4] {
