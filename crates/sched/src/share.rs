@@ -220,7 +220,9 @@ impl Share {
         let can_run = || pending.ready.iter().filter(|p| p.rows > 0);
         let best = can_run().map(|p| p.priority).min();
         let mut first: Vec<&Ready> = can_run().filter(|p| Some(p.priority) == best).collect();
-        first.sort_unstable_by_key(|p| p.rows);
+        // Of two with the same rows the one cut at an image counts first, so that a step made for
+        // the whole one has room for both.
+        first.sort_unstable_by_key(|p| (p.rows, p.whole));
         // The rows up to the last prompt that ends within a piece.
         let (mut sum, mut short) = (0u32, 0);
         for prompt in first {
@@ -460,6 +462,9 @@ mod tests {
         assert_eq!(rows(&[(0, 20_000, 20_000), (-1, 40, 0), (0, 40, 40)]), 128);
         // Its rows that can run are read before the longer prompt's, and take room.
         assert_eq!(rows(&[(0, 20_000, 20_000), (0, 40, 10), (0, 60, 60)]), 256);
+        // So are they before those of a whole prompt of the same rows, whatever the order.
+        assert_eq!(rows(&[(0, 20_000, 20_000), (0, 40, 40), (0, 90, 40)]), 256);
+        assert_eq!(rows(&[(0, 20_000, 20_000), (0, 90, 40), (0, 40, 40)]), 256);
     }
 
     #[test]

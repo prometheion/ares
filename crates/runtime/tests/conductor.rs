@@ -1276,9 +1276,9 @@ fn a_prompt_alone_takes_a_wider_step_only_within_its_time() {
 }
 
 /// A short prompt that comes while a long one is read shares a step of only the rows it needs,
-/// where the model's smaller steps cost little more a row: 30 rows in 128, and not in the 640 that fit
-/// the time bound, whose rest the long prompt would fill. The long one then goes on alone in its
-/// widest steps.
+/// where the model's smaller steps cost little more a row: 30 rows in 128, and not in the 640 that
+/// fit the time bound, whose rest the long prompt would fill. The long one then goes on alone in
+/// its widest steps.
 #[test]
 fn a_short_prompt_does_not_wait_for_the_rows_of_the_long_one_beside_it() {
     for (multiple, shared) in [(128, 128), (0, 512)] {
