@@ -129,6 +129,15 @@ a matrix of another type, one for each output row (FP8 files), of the token embe
 mixer, or in an image projector. The scales of the inputs (`<matrix>.input_scale`) change nothing
 in Ares's products and are accepted.
 
+On an RTX 50 card the prompts of a dense NVFP4 model are multiplied in FP4 on both sides, where the
+load measures that faster (the detailed log says from how many rows on). Each value of a prompt's rows
+is then rounded to the sum of two FP4 numbers. On the one model it was measured on, a 9B, that moves
+the prediction of the next token by a KL divergence of 1.7e-4 from the exact products, against 5.2e-6
+without FP4; the most likely token is the same in 99.42 % of the rows, against 99.83 %, and all the
+others were near ties
+([the measurements](../dev/experiments/nvfp4.md#fp4-products-on-class-120-2026-12-26)). Replies are
+not computed this way. There is no option for it: a file in another weight type avoids it.
+
 The one tensor Ares reads in FP8 (`F8_E4M3`) is the 35B's n-gram table, with its scale.
 
 On a mixture the CPU computes experts that are missing on the card. Its fast kernels cover

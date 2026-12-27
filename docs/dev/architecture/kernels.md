@@ -261,7 +261,8 @@ for `sm_120a` alone and loaded only on class 12.0. The kernel is Basalt's port o
 - **A row is two terms of FP4**: the nearest FP4 numbers, and those of what is left. One term is 8 to
   9.5 % rms from the row, two are 0.8 to 0.9 %, as the 8-bit activations of the other types are (0.5 to
   1.1 %). The path it replaces is f16 (0.02 %): that is what the speed is paid with, a KL of 1.7e-4 from
-  the exact products on a 9B, with every other first token a near tie. A second term halves the rate.
+  the exact products on a 9B, the one model it was measured on; in 0.6 % of the rows another token
+  comes first, all of them near ties. A second term halves the rate.
 - **The matrix's factor** (below) multiplies the outputs, as in every other product.
 - **A row with a NaN or an infinity gives NaN.** FP4 has neither and its rounding drops a NaN, so the
   row's factor says it, and the request ends with an error as on every other path.
