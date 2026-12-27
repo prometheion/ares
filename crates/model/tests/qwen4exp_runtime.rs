@@ -2793,8 +2793,17 @@ fn a_request_cuts_in<D: GpuDevice>(
     let path = gguf_path_of(1, GgmlType::BF16, GgmlType::Q4_0);
     let own = 16;
     let start = || {
-        let (runtime, model) =
-            start_passing_wide_on(open(), &path, placement, 16, 512, own, wide, false);
+        let (runtime, model) = start_passing_wide_on(
+            open(),
+            &path,
+            placement,
+            16,
+            512,
+            own,
+            wide,
+            false,
+            Serve::Measured,
+        );
         assert_eq!(model.pass_micro(), Some(wide), "{what}: the rows of a micro-batch");
         (runtime, model)
     };
