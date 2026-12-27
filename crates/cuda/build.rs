@@ -107,6 +107,8 @@ const MODULES: &[&str] = &[
     "q4",
     "q4_reads",
     "q4_read_one",
+    "q4_wide",
+    "q4_read_tiles",
     "mmv_exact",
     "mmvq_two",
     "tower",

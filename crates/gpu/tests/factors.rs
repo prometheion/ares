@@ -130,6 +130,49 @@ fn a_factor_multiplies_the_outputs<B: Gpu>(device: B::Device) {
     }
 }
 
+/// A product in pieces of K (`Kernels::matmul_parts`) has the factor in every piece: with a power
+/// of two its sum is that without the factor times it, to the bit.
+fn a_product_in_pieces_has_the_factor_in_each<B: Gpu>(device: B::Device) {
+    let bench = Bench::<B>::new(device);
+    let (kernels, stream) = (&bench.kernels, &bench.stream);
+    let mut rng = Rng(0x2b7e_1516);
+    let (n_in, n_out, rows) = (2 * 1024 + 192u32, 133u32, 70u32);
+    let blocks = (n_out * n_in / 64) as usize;
+    let at = bench.holding(&blocks::random_blocks(&mut rng, TY, blocks));
+    let x: Vec<f32> = (0..rows * n_in).map(|_| rng.activation()).collect();
+    let x = bench.holding(&bytes(&x));
+    let pieces = B::Kernels::product_pieces(n_in, n_out);
+    let values = rows * n_out;
+    let parts = bench.holding(&vec![0u8; 4 * (pieces * values) as usize]);
+    let y = bench.holding(&vec![0u8; 4 * values as usize]);
+    for path in [PrefillPath::F16, PrefillPath::F16Flush] {
+        if !kernels.has_prefill_path(TY, path) {
+            continue;
+        }
+        let act = B::Kernels::prefill_activation_bytes(path, n_in, rows);
+        let act = bench.holding(&vec![0u8; act as usize]);
+        let (xs, a, p) = (x.ptr(), act.ptr(), parts.ptr());
+        unsafe { kernels.prepare_prefill_activations(stream, path, xs, a, n_in, rows).unwrap() };
+        let product = |factor: f32| {
+            let w = WeightPtr { at: at.ptr(), factor };
+            let made = unsafe {
+                kernels.matmul_parts(stream, TY, path, w, a, p, n_in, n_out, rows).unwrap()
+            };
+            assert_eq!(made, pieces, "{path:?}");
+            if made == 1 {
+                return bench.floats(&parts, values as usize);
+            }
+            unsafe { kernels.sum_pieces(stream, p, y.ptr(), values, made).unwrap() };
+            bench.floats(&y, values as usize)
+        };
+        let (plain, factor) = (product(1.0), 2f32.powi(-12));
+        assert!(plain.iter().any(|v| *v != 0.0), "{path:?}");
+        let want: Vec<u32> = plain.iter().map(|v| (v * factor).to_bits()).collect();
+        let with: Vec<u32> = product(factor).iter().map(|v| v.to_bits()).collect();
+        assert!(with == want, "{path:?}: a piece without the factor");
+    }
+}
+
 /// The largest weights an NVFP4 matrix can hold without its factor, times activations of one
 /// size and sign: 64 products of them are beyond an f16 sum.
 fn the_largest_weights_overflow_no_sum<B: Gpu>(device: B::Device) {
@@ -167,6 +210,7 @@ fn a_factor_of_another_type_is_refused<B: Gpu>(device: B::Device) {
 
 fn all<B: Gpu>(device: impl Fn() -> B::Device) {
     a_factor_multiplies_the_outputs::<B>(device());
+    a_product_in_pieces_has_the_factor_in_each::<B>(device());
     the_largest_weights_overflow_no_sum::<B>(device());
     a_factor_of_another_type_is_refused::<B>(device());
 }

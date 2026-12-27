@@ -417,8 +417,9 @@ VRAM, no expert on the drive; device time per step by kind, then the host):
 | Flash-Next IQ2_XS, 32k | 25.5-26.0 ms | 6.40 | 4.23 | 15.29 | 1.06 | 0.76 | 2.0-2.7 / 8.2-9.3 ms |
 
 The dense weights (2.27 GiB) are read near the card's bandwidth (5.7 ms against 4.8 at
-504 GB/s). The stream mixers are not: their 644 MiB of Q8_0 take 4.0 ms, 168 GB/s, a third of
-the bandwidth; that is the largest cost a kernel could cut (about 2.5 ms, 15 % of a step).
+504 GB/s). The stream mixers are not: their 347 MiB of Q8_0 take 4.0 ms, 91 GB/s, a fifth of
+the bandwidth; that is the largest cost a kernel could cut (about 3.2 ms, 19 % of a step). (Corrected on
+2026-12-25: this said 644 MiB and 168 GB/s, which is their size in BF16.)
 The experts are the 35B's eight picks of 1.86 MiB in each of 40 layers, and the CPU's share
 where VRAM has no slot.
 
@@ -1046,7 +1047,8 @@ them over all 46 of the RTX 4070 (at most two each; the RTX 3060's 28 take three
 way). So a read takes the one launch only where a probe at load found it faster for the shape
 and the number of rows (`Q4Kernels::measure_read`: copies of the mixer of random bytes, twice
 the L2 cache together, each way in bursts of 16, the fastest of five; logged at load as "stream
-mixers' fused reads measured"); unmeasured, the two launches. On the RTX 4070 the probe takes
+mixers' fused reads measured"; since 2026-12-26 "stream mixers' fused reads", and mixers in Q8_0 take
+neither, `blackwell.md`, "The mixers after it"); unmeasured, the two launches. On the RTX 4070 the probe takes
 the two launches for one row of Q5_K (20.9 / 20.9 to 22.7 / 23.0 us in five probes) and either
 for Q4_K (a tie), the one launch everywhere else; on the RTX 3060 the one launch for one row of
 every type. Beside the probe, a rule from the registers: the one launch only where its registers

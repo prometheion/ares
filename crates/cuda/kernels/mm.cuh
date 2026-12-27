@@ -378,13 +378,17 @@ static __device__ __forceinline__ typename T::Raw ares_mm_load(const uint8_t* ro
 // group of `group` activation tiles takes every weight tile in turn, so the
 // blocks that run together share their weights (and the activations of the group
 // stay in L2).
-static __device__ __forceinline__ void ares_mm_tile(uint32_t n_wt, uint32_t n_bt, uint32_t group, uint32_t& wt, uint32_t& bt) {
+static __device__ __forceinline__ void ares_mm_tile_of(uint32_t block, uint32_t n_wt, uint32_t n_bt, uint32_t group,
+                                                       uint32_t& wt, uint32_t& bt) {
     const uint32_t per_group = group * n_wt;
-    const uint32_t g = blockIdx.x / per_group;
-    const uint32_t rem = blockIdx.x - g * per_group;
+    const uint32_t g = block / per_group;
+    const uint32_t rem = block - g * per_group;
     const uint32_t size = min(group, n_bt - g * group);
     wt = rem / size;
     bt = g * group + rem % size;
+}
+static __device__ __forceinline__ void ares_mm_tile(uint32_t n_wt, uint32_t n_bt, uint32_t group, uint32_t& wt, uint32_t& bt) {
+    ares_mm_tile_of(blockIdx.x, n_wt, n_bt, group, wt, bt);
 }
 
 // ---------------------------------------------------------------------------
@@ -852,6 +856,13 @@ static __device__ __forceinline__ void ares_mm_i8(
 //        the factor 2^e the row was divided by so that its largest value is at
 //        most 1 (ares_convert_f16)
 //
+// A matrix with few rows gives a launch few blocks, each walking all of K: 256 rows and 512
+// activations are 8 blocks, on cards of 28 to 46 multiprocessors and more. So K can be cut: a
+// block sums `piece` values of K (a multiple of 256, whole blocks of every type; `n_in` for one
+// piece), the sums of piece p go to y + p * n_batch * n_out, and ares_mm_sum_pieces adds
+// them. The cut follows from the matrix's shape alone (Kernels::product_pieces), never from the
+// card or the rows, so the bits of a row depend on neither.
+//
 // The tile of the weights holds `sw * code - mw` as f16, made by packed f16x2
 // arithmetic straight from the codes (below); the products are summed either in
 // f32 (FLUSH = 0, the rate of the tensor cores on a card without the GeForce cap)
@@ -953,7 +964,8 @@ static __device__ __forceinline__ void ares_mm_decode_item(
 template <class T, int I, int J, int WM, int WN, int KC, int FLUSH = 0>
 static __device__ __forceinline__ void ares_mm_f16(
     const uint8_t* __restrict__ w, const __half* __restrict__ ax, float* __restrict__ y,
-    uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t group, uint32_t prefetch, float factor) {
+    uint32_t n_in, uint32_t n_out, uint32_t n_batch, uint32_t group, uint32_t prefetch, float factor,
+    uint32_t piece) {
     using Lay = AresMmLayout<T, I, J, KC, 2>;
     constexpr int NT = WM * WN * 32;
     constexpr int TM = I / WM, TN = J / WN, MT = TM / 16, NTL = TN / 8;
@@ -982,10 +994,15 @@ static __device__ __forceinline__ void ares_mm_f16(
     const uint32_t g = lane >> 2, t = lane & 3;
 #endif
     uint32_t wt, bt;
-    ares_mm_tile((n_out + I - 1) / I, (n_batch + J - 1) / J, group, wt, bt);
+    // The piece of K this block sums: `n_k` values from `k0` on, into the sums of that piece.
+    const uint32_t n_wt = (n_out + I - 1) / I, n_bt = (n_batch + J - 1) / J;
+    const uint32_t part = blockIdx.x / (n_wt * n_bt);
+    ares_mm_tile_of(blockIdx.x - part * (n_wt * n_bt), n_wt, n_bt, group, wt, bt);
+    const uint32_t k0 = part * piece, n_k = min(piece, n_in - k0);
+    y += static_cast<size_t>(part) * n_batch * n_out;
     const uint32_t row0 = wt * I, col0 = bt * J;
 
-    const uint32_t n_steps = (n_in + KC - 1) / KC;
+    const uint32_t n_steps = (n_k + KC - 1) / KC;
     const size_t row_bytes = static_cast<size_t>(n_in / T::BLOCK_VALUES) * T::BLOCK_BYTES;
 
     if (T::SMEM_BYTES > 0) {
@@ -1028,7 +1045,8 @@ static __device__ __forceinline__ void ares_mm_f16(
         const uint32_t r = item / SUBS, sub = item % SUBS;
         a_on[u] = unit < ITEMS;
         a_sub[u] = sub;
-        w_row[u] = w + static_cast<size_t>(min(row0 + r, n_out - 1)) * row_bytes;
+        w_row[u] = w + static_cast<size_t>(min(row0 + r, n_out - 1)) * row_bytes +
+                   static_cast<size_t>(k0 / T::BLOCK_VALUES) * T::BLOCK_BYTES;
         a_off[u] = r * PITCH + 2 * ((sub >> 1) * 64 + (sub & 1) * T::ITEM_STRIDE);
     }
     const __half* b_src[BI];
@@ -1038,17 +1056,17 @@ static __device__ __forceinline__ void ares_mm_f16(
     for (int u = 0; u < BI; u++) {
         const uint32_t item = tid + u * NT;
         const uint32_t c = item / PB, s = item % PB;
-        b_src[u] = ax + static_cast<size_t>(min(col0 + c, n_batch - 1)) * ares_act_f16_pitch(n_in) + 8 * s;
+        b_src[u] = ax + static_cast<size_t>(min(col0 + c, n_batch - 1)) * ares_act_f16_pitch(n_in) + k0 + 8 * s;
         b_dst[u] = c * PITCH + 16 * s;
         b_k[u] = 8 * s;
     }
-    const bool whole = (n_in & (KC - 1)) == 0;
+    const bool whole = (n_k & (KC - 1)) == 0;
 
     auto load_weights = [&](uint32_t step, typename T::Raw (&dst)[AUNITS]) {
 #pragma unroll
         for (int u = 0; u < AUNITS; u++) {
             const uint32_t g32 = step * SUBS + a_sub[u];
-            if (a_on[u] && (whole || 32 * g32 < n_in)) {
+            if (a_on[u] && (whole || 32 * g32 < n_k)) {
                 dst[u] = ares_mm_load<T, PIECES>(w_row[u], g32 >> 1, g32 & 1);
                 if (prefetch != 0) {
                     // Once per group of four steps and row, ask L2 for the bytes of the
@@ -1056,7 +1074,7 @@ static __device__ __forceinline__ void ares_mm_f16(
                     // GDDR6 serves badly; a request for the whole group makes it read lines.
                     const uint32_t chunk = g32 >> 1;
                     const uint32_t ahead = 64 * (chunk + 4);
-                    if ((chunk & 3) == 0 && ahead < n_in) {
+                    if ((chunk & 3) == 0 && ahead < n_k) {
                         const uint8_t* start = w_row[u] + static_cast<size_t>(ahead / T::BLOCK_VALUES) * T::BLOCK_BYTES;
                         constexpr int GROUP_BYTES = 256 / T::BLOCK_VALUES * T::BLOCK_BYTES;
                         // The two threads of a row share the lines: first, middle and last.
@@ -1079,7 +1097,7 @@ static __device__ __forceinline__ void ares_mm_f16(
         for (int u = 0; u < AUNITS; u++) {
             const uint32_t g32 = step * SUBS + a_sub[u];
             if (a_on[u]) {
-                const bool valid = whole || 32 * g32 < n_in;
+                const bool valid = whole || 32 * g32 < n_k;
                 uint32_t out[2][8];
                 ares_mm_decode_item<T>(src[u], g32 >> 1, g32 & 1, table, valid, out);
                 uint8_t* dst = a_s(stage) + a_off[u];
@@ -1098,7 +1116,7 @@ static __device__ __forceinline__ void ares_mm_f16(
     auto fetch_acts = [&](uint32_t step) {
 #pragma unroll
         for (int u = 0; u < BI; u++) {
-            const bool on = tid + u * NT < J * PB && (whole || KC * step + b_k[u] < n_in);
+            const bool on = tid + u * NT < J * PB && (whole || KC * step + b_k[u] < n_k);
             b_held[u] = on ? *reinterpret_cast<const uint4*>(b_src[u] + KC * step) : make_uint4(0, 0, 0, 0);
         }
     };
@@ -1115,7 +1133,7 @@ static __device__ __forceinline__ void ares_mm_f16(
 #pragma unroll
         for (int u = 0; u < BI; u++) {
             if (tid + u * NT < J * PB) {
-                const bool on = whole || KC * step + b_k[u] < n_in;
+                const bool on = whole || KC * step + b_k[u] < n_k;
                 ares_cp_async16(b_s(stage) + b_dst[u], b_src[u] + KC * step, on ? 16u : 0u);
             }
         }
@@ -1240,7 +1258,8 @@ static __device__ __forceinline__ void ares_mm_f16(
 }
 
 // One kernel of a type and a shape. `THREADS` and `BLOCKS` (blocks per SM) go
-// to `__launch_bounds__`; the shapes are in prefill.cu.
+// to `__launch_bounds__`; the shapes are in prefill.cu. The f16 kernels take the piece of K
+// a block sums as well (ARES_MM_KERNEL_F16; `n_in` for all of it).
 #define ARES_MM_KERNEL(NAME, THREADS, BLOCKS, VARIANT, T, I, J, WM, WN, KC, ACT, ...)           \
     extern "C" __global__ void __launch_bounds__(THREADS, BLOCKS) NAME(                         \
         const uint8_t* w, const ACT* act, float* y, uint32_t n_in, uint32_t n_out,              \
@@ -1248,6 +1267,26 @@ static __device__ __forceinline__ void ares_mm_f16(
         VARIANT<T, I, J, WM, WN, KC, ##__VA_ARGS__>(w, act, y, n_in, n_out, n_batch, group, prefetch, \
                                                     factor);                                     \
     }
+#define ARES_MM_KERNEL_F16(NAME, THREADS, BLOCKS, T, I, J, WM, WN, KC, ...)                     \
+    extern "C" __global__ void __launch_bounds__(THREADS, BLOCKS) NAME(                         \
+        const uint8_t* w, const __half* act, float* y, uint32_t n_in, uint32_t n_out,           \
+        uint32_t n_batch, uint32_t group, uint32_t prefetch, float factor, uint32_t piece) {     \
+        ares_mm_f16<T, I, J, WM, WN, KC, ##__VA_ARGS__>(w, act, y, n_in, n_out, n_batch, group,  \
+                                                        prefetch, factor, piece);                \
+    }
+
+// The sums of a product cut along K (`piece` of the f16 kernels): y[i] = the sum over the
+// pieces, in their order, of parts[piece][i], for `n` values. One thread per value.
+ARES_KERNEL ares_mm_sum_pieces(const float* parts, float* y, uint32_t n, uint32_t pieces) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float s = parts[i];
+        for (uint32_t p = 1; p < pieces; p++) {
+            s += parts[static_cast<size_t>(p) * n + i];
+        }
+        y[i] = s;
+    }
+}
 
 // The activations of the f16 variant: row b of n_in values as f16, divided by a
 // power of two chosen so that the row's largest value is below 1 (then no sum of

@@ -167,3 +167,264 @@ The Vulkan device tests of `ares-vulkan`, `ares-gpu`'s `backends` and the `qwen3
 `gpu::copies_and_fills_refuse_what_vulkan_cannot_do`, which expects the address past the end of a
 buffer to be in no buffer: on this driver the test's second buffer starts right there, so the
 fill is (rightly) accepted. A test assumption, not the card.
+
+## Qwen4-35B-A3B against Basalt 0.11.0 (2026-12-25)
+
+Where a decode step and a prompt of the 35B spend their time on this card, beside the fastest engine we
+know for it. What can be taken from it is ranked in [`basalt.md`](../studies/basalt.md), "The levers
+again, on 0.11.0".
+
+| | |
+| --- | --- |
+| Machine | the card above on a new mainboard, driver 620.85.02, no display, PCIe 4.0 x4, 62 GiB of RAM |
+| Ares | 749c735c (`dev/0.2`), `ARES_CUDA_ARCHS=120`, UD-Q4_K_XL (19.9 GiB of experts), `--ram 40G`, K and V in q8; 6 080 expert slots (59 %) |
+| Basalt | v0.11.0 (14a54d72, 2026-12-22), the release archive, its NVFP4 pack of 2026-12-15, `--resident-budget-gib 40 --kv int8` |
+| Runs | one exclusive hold each, the load 2 to 9 from the engines' own work; the same prompts from this repository, greedy, thinking off, 256 tokens a reply, context 140 000 |
+
+The files differ: the routed experts are Q4_K to Q6_K here (about 5.3 bits a weight) and NVFP4 there
+(4.5), and by Basalt's own measure the GGUF is the more exact one (KLD 0.0675 against 0.0721).
+
+### One conversation
+
+A B A B, both runs given; per depth a long prose prompt, then a code and a tool turn on top of it.
+
+| Decode, tokens/s (prose / code / tools) | 2K | 32K | 128K |
+| --- | --- | --- | --- |
+| Ares, no drafts | 61, 77 / 66, 76 / 70, 76 | 69, 71 / 74, 74 / 77, 76 | 63, 66 / 64, 65 / 70, 70 |
+| Basalt, no drafts | 108, 108 / 106, 106 / 108, 107 | 97, 98 / 108, 109 / 109, 108 | 75, 76 / 101, 102 / 103, 102 |
+| Ares, MTP | 113, 103 / 136, 131 / 147, 140 | 98, 87 / 133, 130 / 133, 122 | 79, 75 / 108, 138 / 116, 113 |
+| Basalt, DFlash2 | 198, 209 / 283, 272 / 360, 368 | 156, 179 / 355, 356 / 389, 324 | 97, 95 / 274, 317 / 252, 181 |
+| Basalt, MTP (one run) | 207 / 276 / 360 | 181 / 265 / 264 | 96 / 246 / 155 |
+| Ares, DFlash2 (one run) | 54 / 59 / 73 | 56 / 94 / 90 | 46 / 114 / 69 |
+
+With the MTP block both engines draft and accept about the same (prose at 2K: 155 to 169 of about 230,
+162 of 230), so the difference is the time of a window: about 25 ms here and 13 there.
+
+| Prompt | 2K | 16K | 32K | 128K |
+| --- | --- | --- | --- | --- |
+| Ares, cold, tokens/s | 796 (first of the server), 1 447 | 1 834, 1 847 | 1 925, 1 939 | 1 773, 1 706 |
+| Basalt, cold | 2 700, 2 693 | 7 088, 7 094 | 8 338, 8 323 | 8 579, 8 576 |
+| Ares, first token of a turn with 50 to 74 new tokens, s | 0.19 to 0.22 | 0.14 to 0.25 | 0.16 to 0.86 | 0.26 to 0.42 |
+| Basalt, the same | 0.19 to 0.48 | 0.19 to 0.46 | 0.18 to 0.46 | 0.23 to 0.50 |
+
+### Four agents at once
+
+`tools/agent-load.py`, 4 agents of 10 turns, the same work and tag, each engine with its drafter
+(MTP, DFlash2), order A B B A. The branch with several agents' prompts (`sched/agents-35b`) is not in
+this build. Basalt does not read `ignore_eos`: 1 and 9 of its 40 replies ended short.
+
+| | Ares | Basalt |
+| --- | --- | --- |
+| Turns a minute | 19.3, 19.1 | 37.5, 38.4 |
+| First token, median, s | 4.0, 4.3 | 2.2, 2.0 |
+| A prompt waits beside a reply, s of the run | 98.7 of 124.2, 94.2 of 125.4 | 34.0 of 64.1, 34.3 of 62.5 |
+| A reply alone, tokens/s | 63, 62 | 111, 121 |
+| Peak RAM with mapped files, GiB | 20.3, 20.5 | 16.7, 16.8 |
+
+So with several agents most of the run is prompts of 2K to 3K rows, not decode.
+
+### A decode step by its rows
+
+Ares: `qwen4exp_run --decode-at 2000,32000 --windows 1,4,8`, windows of the text's own next tokens; the
+kinds from `--breakdown` at 32K. Basalt: an nsys trace of 1, 4, 8 and 16 conversations of one row, the
+time by which each group moves the step on (its kernels overlap: at 4 rows 20.0 ms of kernels in 13.5).
+
+| ms | Ares, 1 / 4 / 8 rows | Basalt, 1 / 4 / 8 / 16 rows |
+| --- | --- | --- |
+| Step, median, 2K | 13.0 to 14.2 / 21.6 / 32.5 | 9.3 / 14.3 / 19.6 / 28.7 |
+| Step, median, 32K | 12.6 to 13.0 / 20.9 / 29.5 | |
+| Stream mixers | 1.98 / 3.18 / 4.96 | 0.94 / 1.21 / 1.33 |
+| Attention | 0.95 / 1.48 / 2.01 | 0.23 / 0.33 / 0.56 |
+| Dense, head and recurrent | 6.2 / 6.6 / 7.8 | 5.9 / 6.4 / 8.1 |
+| Routed experts, with router, exchange and the wait for the CPU | 4.8 / 8.1 / 13.0 | 1.9 / 5.4 / 8.2 |
+
+A step of Ares takes 8 rows at most (`MAX_BATCH`). 16 rows run on the kernels of prompts in 54.6 ms
+(experts 24.0, mixers 16.7, dense 11.7), no faster than two steps of 8.
+
+What the kernels say (nsys, `mixer_read_bench`, `few_rows_bench`):
+
+- **Mixers.** A step reads 81 of them, 4.5 MB each in Q8_0: 0.83 ms at the card's 430 GB/s. One row
+  takes 20.2 us a read (221 GB/s), 4 rows 34.9 and 8 rows 56.1, because the sums are f32 on the CUDA
+  cores and more than four rows read `down` twice. (The page of the 35B and #193 give the mixers as
+  644 MiB a step. That is their size in BF16; in Q8_0 the file has 347 MiB, so #193 ended at half the
+  bandwidth, not near it.)
+- **Attention of a sparse row** (`ares_attn_d256_r8`, past 2 048 cells): 100 us a layer at 1 row, 106 at
+  4 and 146 at 8 just past them, and about 63, 113 and 163 at 32K (the phase less its other kernels). A row
+  has 32 blocks, and a warp walks 32 cells one after the other, so it waits on memory. The tensor-core
+  kernel on as many dense cells takes 17 us; Basalt's sparse one 14, and 15 for its merge. Tried in a scratch
+  build, A B A B at 32K: those rows on today's tensor-core kernel bring attention from 0.95 to 0.66 ms at
+  1 row, 1.48 to 1.25 at 4, 2.01 to 1.92 at 8. For the rows of a prompt that kernel is slower (666 against
+  475 ms at 8 192 rows).
+  By itself (`attention_bench` with 512 blocks of 4 cells a row out of 32K, K and V in q8, 1 / 4 / 8 rows): 43 /
+  58 / 100 us on the direct kernel and 26 / 52 / 100 on the tensor cores here. With q4 the tensor cores win
+  only at 1 row (48 against 59 us; 97 against 76 at 4). On the tensor cores the RTX 4070 takes 28 / 55 / 83 us
+  and the RTX 3060 41 / 118 / 196; the direct kernel was not timed there.
+- **Dense matrices** are at the bandwidth at 1 row. The mixture keeps the file's layout, whose rate
+  falls with the rows. In the device layout, which only the dense pipeline uses, Q8_0 and Q6_K stay at
+  417 to 437 GB/s from 1 to 16 rows: the head 1.00 ms instead of 1.37 at 8 rows and 1.01 instead of 1.89
+  at 16, a 4096 x 2048 product 21.4 instead of 26.3 and 23.9 instead of 39.1 us.
+- **Programmatic launches** are worth little: in a chain of dependent products (scratch bench) at most
+  0.5 us a launch, and nothing from 1 MB on.
+
+### A prompt
+
+The server reading the 16K prompt under nsys (`--drafters none`): 7.88 s, the device busy for 7.19, the
+link for 1.33 (9.2 GB). It goes through a layer in micro-batches of 512 rows. Kernel time of the prompt:
+
+| s of the 16K prompt | Ares | Basalt (1.58 s in all) |
+| --- | --- | --- |
+| Stream mixers | about 2.2 | 0.35 |
+| Routed experts | 1.36 | 0.48 |
+| Dense int8 products | 1.03 | in the rest |
+| Attention of sparse rows, with the block scores | 1.01 | 0.38 |
+| Record and attention plan copied over the link | 0.75 | |
+| Recurrent layers | 0.36 | 0.12 |
+
+One micro-batch of a layer takes 3.87 ms before its routed experts, and the two mixer reads are 1.76 of
+them. One read, in us: the write and norm 126, its f16 copy 51, `down` 239, the squash and its copy 18,
+`up` 80, a second f16 copy 84, `inject` 217, the gated mean 65. `down` has 256 outputs and `inject` 4, so
+the tile kernel starts 8 blocks and 4 on 36 multiprocessors, each walking 8 192 values. By themselves
+(`prefill_bench`, 512 rows, f16): 256 x 8192 in 238 us, 256 x 1024 in 32. With the sum over K cut into
+eight pieces `down` is 64 blocks, two waves here: about 65 us (estimate). `inject` can be part of the norm's
+kernel, which holds its input, and the second f16 copy makes the values of the first again. So a read
+would take about 415 instead of 880 us. The other cards are the same (2026-12-25, shared lock, load 3 to 6):
+
+| us, 512 rows, Q8_0 in f16 | RTX 5060 Ti | RTX 4070 | RTX 3060 |
+| --- | --- | --- | --- |
+| `down`, 256 x 8192 | 238 | 230 | 336 |
+| `inject`, 4 x 8192 | 215 | 218 | 318 |
+| an eighth of `down`, 256 x 1024 | 32 | 31 | 45 |
+| `up`, 8192 x 256 | 77 | 61 | 158 |
+
+The copy is 4 MB a micro-batch and layer (0.64 ms on this x4 link) once a row reads past 2 048 cells, for
+the recurrent layers too, which have no attention plan.
+
+A pass of 2 048 rows with the experts in the tiers takes 0.90 s: mixers 0.19, dense 0.13, recurrent
+0.05, attention 0.02, experts 0.51, of which their kernels are 0.19 and the rest the wait for the CPU's
+experts.
+
+### The mixers after it (2026-12-25 and 26)
+
+The first two levers of the ranking in `basalt.md`, built: the kernels of a prompt's mixers and the read
+of 1 to 8 rows on the tensor cores. What they do is in
+[`flash-next.md`](../architecture/flash-next.md), "Files in any type", and
+[`flash-next-prompts.md`](../architecture/flash-next-prompts.md), "Wide steps". A read by itself
+(`mixer_read_bench`, Q8_0, four streams of 2048, rank 256; the RTX 5060 Ti under an exclusive hold, the
+others under the shared lock with builds beside them, load 26):
+
+| A read, us, before / after | RTX 5060 Ti | RTX 4070 | RTX 3060 |
+| --- | --- | --- | --- |
+| 1 row | 20.9 / 17.1 | 20.1 / 17.7 | 31.6 / 27.5 |
+| 2 rows | 28.5 / 20.1 | 32.3 / 20.3 | 53.6 / 29.9 |
+| 4 rows | 36.3 / 20.3 | 41.7 / 21.1 | 69.6 / 33.0 |
+| 8 rows | 58.5 / 23.4 | 66.4 / 25.9 | 120.8 / 41.1 |
+| 512 rows of a prompt | 873 / 298 | 794 / 289 | 1 325 / 648 |
+
+The 35B on the RTX 5060 Ti, A B A B, A the commit above (749c735c), B with both; the files, runs and holds
+as above:
+
+| | A | B |
+| --- | --- | --- |
+| Mixers in a step of 1 / 4 / 8 rows, device time, ms | 1.98 / 3.17 / 4.96 | 1.61 / 1.87 / 2.05 |
+| Step at 2K, median, ms | 13.4, 15.2 / 24.9, 22.3 / 35.9, 34.3 | 13.6, 13.5 / 20.9, 20.7 / 28.7, 30.0 |
+| Step at 32K | 13.0, 12.3 / 20.5, 19.6 / 39.7, 28.7 | 12.8, 12.8 / 19.4, 19.2 / 27.0, 28.2 |
+| Cold prompt of 16K, tokens/s | 1 803, 1 818 | 2 197, 2 200 |
+| Cold prompt of 32K | 1 891, 1 901 | 2 314, 2 331 |
+| Turn of 50 to 74 new tokens on 16K, first token, s | 0.14 to 0.28 | 0.12 to 0.21 |
+| Four agents, turns a minute | 18.7, 18.9 | 21.1, 21.3 |
+| Their first token, median, s | 4.2, 4.4 | 3.8, 3.7 |
+| Server ready, s | 18.4 to 20.5 | 18.4 to 20.9 |
+| Server stopped, s | 0.39 to 0.57 | 0.39 to 0.56 |
+| Peak VRAM, MiB | 15 666 to 15 736 | 15 672 to 15 738 |
+
+One row gains 0.4 ms of 13, which the steps' own spread hides. The gain is in prompts and in windows.
+With `dev/0.2` at 4c9d7abc merged, which reads several agents' prompts otherwise, against that commit
+(A B A B, another tag): four agents 21.1, 21.6 to 23.5, 24.3 turns a minute, their first token 3.2 to 2.6 s;
+16K cold 1 803, 1 817 to 2 192, 2 200 tokens/s.
+Again with `dev/0.2` at 39ecbeae merged (the general mixture pipeline), against that commit: four agents 21.2,
+21.6 to 24.5, 24.2, their first token 3.5, 3.3 to 2.5, 2.5 s; 16K cold 1 810, 1 820 to 2 187, 2 201 and 32K 1 883, 1 900
+to 2 298, 2 330 tokens/s; peak VRAM 15 734, 15 736 to 15 716, 15 738 MiB.
+
+**Quality.** The new reads round the normed streams, the low-rank values and the weights to f16, where the
+decode steps had f32. 512 rows of a text, in steps of 8 after a prompt of 2K and of 32K
+(`qwen4exp_run --divergence`, every miss uploaded; two runs of one build give the same bits). A is
+749c735c and B da07f1e6, the branch before the read on the tensor cores was a rule (its probe chose
+that read) and before `dev/0.2` was merged:
+
+| B against A | KL, mean (median) | Same top-1 | NLL of the text, B less A |
+| --- | --- | --- | --- |
+| Code, 2K | 1.5e-2 (7.1e-3) | 94.7 % | -0.0008 +- 0.0091 |
+| Code, 32K | 8.4e-3 (1.8e-3) | 96.7 % | -0.0004 +- 0.0066 |
+| Prose, 2K | 2.1e-2 (1.2e-2) | 94.0 % | -0.0080 +- 0.0108 |
+| Prose, 32K | 1.2e-2 (3.2e-3) | 97.1 % | -0.0060 +- 0.0082 |
+
+There is one control, the prompt's kernels alone, which leave the decode steps as they were and read a
+prompt in f16 as A does. It is as far from A (KL 1.4e-2, 9.4e-3, 2.2e-2 and 1.1e-2, top-1 93.0, 96.7, 91.8
+and 96.7 %). So the distance looks like what this model makes of any change in the last bits, as far as one
+control can show. The text is as likely as before. Of 64 greedy tokens B wrote the same as A after both
+texts; the control wrote the same after the prose and parted from A at token 48 after the code.
+
+On the made-up model (streams of 256 values, so the prompt's kernels only) on the RTX 4070, alone and with
+the RTX 3060, over twelve prompts of 300 tokens with every miss uploaded: 0.848 of the MTP block's links are
+the CPU reference's with the new kernels and 0.847 without them, and 3 of 906 first links against 12 of 905
+are no near tie of it (`dev/0.2` with 24ffe22d, 2026-12-26).
+
+**What the read of few rows taught** (time stamps in the blocks of one launch):
+
+- *Shared memory is the scarce thing.* A multiprocessor gives its blocks about 97 KiB, 3.5 MB over
+  the card for a mixer of 4.5. The first form kept whole tiles of weights there and took 30 us, since
+  the last group's blocks found no room and loaded their weights only once the others had ended. A
+  tile in four parts took 26.
+- *Loads that wait for each other cost more than the products.* The low-rank values summed four
+  streams value by value, 5.4 us of a read; four values at a time with every load on its way 1.
+- *For one row* each block norms its stream itself instead of waiting for one that does (2 us).
+- An L2 prefetch of the parts without room made it slower (17.9 to 20.5 us).
+- *BF16 and Q6_K* decoded into the same kernel: 34.8 against 27.3 us and 29.3 against 21.0 at one row,
+  42.7 against 75.0 and 40.8 against 58.9 at eight. A row must have the same bits in every step, so
+  a mixer is read one way, and they keep the CUDA cores.
+- *The device layout* was not tried: its few-row kernels run at the bandwidth, but a read is five launches
+  in a chain, about 22 us at any rows (estimate), and the matrices would be laid out anew at load.
+
+**What follows for the other backends** (nothing built, nothing measured):
+
+- *AMD through HIP* has the prompt's kernels (`q4_wide.cu` is built for it) and K in pieces. The read of
+  few rows is not built there: its blocks wait for each other ([`hip.md`](../architecture/hip.md)).
+- *Vulkan* reads a prompt's mixers with the pointwise shaders and whole rows of `down`. Both ideas carry
+  over: K of `down` in pieces of 1 024 values, and `inject` in the shader that norms the streams. Few
+  rows would take two dispatches with a barrier, since no order between workgroups is promised.
+
+**The sparse rows' attention, tried and dropped.** The third lever, for the rows of decode steps past 2 048
+cells, K and V in q8. By themselves (512 blocks of 4 cells a row, the merge with them), us:
+
+| Kernel | 1 row | 4 rows | 8 rows | Blocks a multiprocessor |
+| --- | --- | --- | --- | --- |
+| Direct, as it is | 33.2 | 82.9 | 132.5 | 3 |
+| Tensor cores, chunks of 32 cells, one on its way ahead | 20.3 | 72.4 | 141.6 | 1 |
+| The same with two on their way, as Basalt's `verify_attn` stages them | 21.0 | 75.6 | 147.5 | 1 |
+| Chunks of 16 cells, 7 warps | 28.1 | 56.7 | 111.0 | 2 |
+| Chunks of 16, K and V in one tile, 4 warps | 34.7 | 69.0 | 105.8 | 3 |
+
+- The staging gains nothing: a block is bound by its own decoding and products, and at several rows by how
+  many blocks a multiprocessor holds. With q4 the direct kernel wins from one row on (40 against 47 us).
+- In the 35B (chunks of 16, 7 warps, A B A B at 32K) attention went from 0.95 / 1.47 / 2.02 to 0.74 / 1.16 /
+  1.76 ms of device time a step at 1 / 4 / 8 rows. The steps did not get shorter: 12.1, 12.6 / 18.0, 18.6 /
+  26.9, 33.3 before, 13.2, 13.2 / 18.7, 18.7 / 27.1, 33.2 after.
+- It also gave a prompt's last row, read alone, another kernel than in a step of many rows, and two of the
+  runtime's tests parted at near ties (`drafts_change_no_token_in_any_placement`,
+  `two_sequences_at_once_say_what_each_says_alone`).
+- *The union of eight prompt rows' blocks* is not built. A row's sums would depend on which rows share its
+  union, so a prompt read in other passes would give other bits.
+
+### FP4 beside today's products
+
+17408 x 5120 with 512 rows, and the experts of one 35B layer (`prefill_bench`; Basalt's kernels in
+our bench of d2a53006, run again on this driver):
+
+| | ms | TOPS |
+| --- | --- | --- |
+| Ares, NVFP4 weights, f16 with f16 sums (the path the load takes) | 1.59 | 58 |
+| Ares, Q8_0, int8 | 1.58 | 58 |
+| Basalt, Q8_0 W8A8 (TMA) | 0.98 | 94 |
+| Basalt, NVFP4 W4A4, one activation term, with its rounding | 0.31 | 291 |
+| Basalt, 35B experts of a layer, W4A4, 512 / 1024 / 4096 rows | 1.23 / 1.27 / 2.03 | 21 / 41 / 102 |
+| Ares, 35B experts of a layer (UD-Q4_K_XL, in the runs above), 2048 / 8192 rows | 4.7 / 16.7 | |

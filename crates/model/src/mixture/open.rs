@@ -268,8 +268,8 @@ pub struct PartReport {
     /// Which decode kernels the experts of each shape of the part's layers take, measured on
     /// the device.
     pub experts: Vec<(ares_gpu::ExpertShape, ares_gpu::ExpertChoice)>,
-    /// Whether the fused reads of the part's stream mixers take one launch or two, per shape,
-    /// measured on the device.
+    /// How the fused reads of the part's stream mixers run on the device, per shape: on the
+    /// tensor cores, or in one launch or two, as measured.
     pub mixer_reads: Vec<(ares_gpu::MixerReadShape, ares_gpu::ReadChoice)>,
     /// What the DFlash drafter's load measured for the device layout, on the part that drives
     /// the drafter: on the drafter's own device when it has one ([`super::AwayReport`]).

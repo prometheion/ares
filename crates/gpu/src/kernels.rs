@@ -5,7 +5,7 @@ use ares_core::GgmlType;
 
 use crate::WeightLayout;
 use crate::{
-    ActivationForm, DevicePtr, Gpu, MatvecTwo, Precision, PrefillChoice, PrefillFamily,
+    ActivationForm, DevicePtr, Error, Gpu, MatvecTwo, Precision, PrefillChoice, PrefillFamily,
     PrefillPath, Result, WeightPtr,
 };
 
@@ -329,6 +329,52 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         n_out: u32,
         n_rows: u32,
     ) -> Result<()>;
+
+    /// Into how many pieces of K [`Kernels::matmul_parts`] cuts a product
+    /// (`ares_cuda::Kernels::product_pieces`); 1, the whole product, where a backend cuts none.
+    fn product_pieces(n_in: u32, n_out: u32) -> u32 {
+        let _ = (n_in, n_out);
+        1
+    }
+
+    /// [`Kernels::matmul`] in parts, whose sum is the product; returns how many.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::matmul_parts`.
+    unsafe fn matmul_parts(
+        &self,
+        stream: &B::Stream,
+        ty: GgmlType,
+        path: PrefillPath,
+        w: WeightPtr,
+        act: DevicePtr,
+        parts: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+    ) -> Result<u32> {
+        // SAFETY: the caller's.
+        unsafe { self.matmul(stream, ty, path, w, act, parts, n_in, n_out, n_rows)? };
+        Ok(1)
+    }
+
+    /// Adds the parts of a product; only a backend that cuts products has it.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::sum_pieces`.
+    unsafe fn sum_pieces(
+        &self,
+        stream: &B::Stream,
+        parts: DevicePtr,
+        y: DevicePtr,
+        values: u32,
+        pieces: u32,
+    ) -> Result<()> {
+        let _ = (stream, parts, y, values, pieces);
+        Err(Error::not_here("sum of a product's pieces"))
+    }
 
     /// Whether a matrix of `ty` with rows of `n_in` values has a device layout.
     fn has_device_layout(ty: GgmlType, n_in: u32) -> bool;

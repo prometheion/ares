@@ -750,6 +750,60 @@ static __device__ __forceinline__ void ares_q4_read_down_t(const float* r_src, f
     }
 }
 
+// The end of a read for the group `group` of 32 values of every row, whose gated values are
+// in shared memory, mixed[(row * hc + stream) * 32 + i]: their mean over the streams, quantized
+// into `act` and into every peer's memory, with a flag there (ares_q4_read_up_t has the
+// layouts). For warp t < rows, which writes row t; the whole warp must call it.
+static __device__ __forceinline__ void ares_q4_mix_rows(const float* mixed, int8_t* act, const AresPeer* peers,
+                                                        uint32_t n_peers, uint32_t token, uint32_t hc, uint32_t n,
+                                                        uint32_t rows, uint32_t group) {
+    const uint32_t lane = threadIdx.x & 31;
+    // Warp t has row t's group: lane i its value i. The arithmetic of ares_quantize_act.
+    const uint32_t t = threadIdx.x >> 5;
+    float m = 0.0f;
+    for (uint32_t s = 0; s < hc; s++) {
+        m += mixed[(t * hc + s) * 32 + lane];
+    }
+    m /= static_cast<float>(hc);
+    float amax = fabsf(m);
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+    }
+    const float d = amax / 127.0f;
+    const float code = amax != 0.0f ? roundf(m / d) : 0.0f;
+    const float sum_codes = ares_warp_sum(code);
+    // Four codes in a word, written by the first lane of the four.
+    uint32_t packed = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(code))) << (8 * (lane & 3));
+    packed |= __shfl_xor_sync(0xffffffffu, packed, 1);
+    packed |= __shfl_xor_sync(0xffffffffu, packed, 2);
+    const size_t n_values = static_cast<size_t>(rows) * n;
+    const size_t index = static_cast<size_t>(t) * n + group * 32 + lane;
+    for (uint32_t target = 0; target <= n_peers; target++) {
+        uint8_t* base = ARES_GLOBAL(target == 0 ? reinterpret_cast<uint8_t*>(act) : peers[target - 1].data);
+        if (base != nullptr) {
+            if ((lane & 3) == 0) {
+                reinterpret_cast<uint32_t*>(base)[index >> 2] = packed;
+            }
+            reinterpret_cast<float*>(base + ares_act_x_offset(n_values))[index] = m;
+            if (lane == 0) {
+                reinterpret_cast<float2*>(base + ares_act_ds_offset(n_values))[index >> 5] =
+                    make_float2(d, d * sum_codes);
+            }
+        }
+    }
+    if (n_peers > 0) {
+        __syncwarp();
+        if (lane == 0) {
+            // The data must be on its way before the flags that announce it.
+            __threadfence_system();
+            for (uint32_t k = 0; k < n_peers; k++) {
+                uint32_t* flags = ARES_GLOBAL(peers[k].flags);
+                *reinterpret_cast<volatile uint32_t*>(&flags[static_cast<size_t>(t) * (n >> 5) + group]) = token;
+            }
+        }
+    }
+}
+
 // The second launch of a read. Grid (n / 32): block g computes the values [32 g, 32 g + 32)
 // of the mixed input of every row and quantizes them as one group per row. ARES_Q4_UP_THREADS
 // threads; rows at most G (at most ARES_MAX_BATCH). The rows c * n + 32 g + i of `up` are copied
@@ -897,50 +951,7 @@ static __device__ __forceinline__ void ares_q4_read_up_t(const float* xn, const 
         return;
     }
 
-    // Warp t has row t's group: lane i its value i. The arithmetic of ares_quantize_act.
-    const uint32_t t = warp;
-    float m = 0.0f;
-    for (uint32_t s = 0; s < hc; s++) {
-        m += mixed[(t * hc + s) * 32 + lane];
-    }
-    m /= count;
-    float amax = fabsf(m);
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
-    }
-    const float d = amax / 127.0f;
-    const float code = amax != 0.0f ? roundf(m / d) : 0.0f;
-    const float sum_codes = ares_warp_sum(code);
-    // Four codes in a word, written by the first lane of the four.
-    uint32_t packed = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(code))) << (8 * (lane & 3));
-    packed |= __shfl_xor_sync(0xffffffffu, packed, 1);
-    packed |= __shfl_xor_sync(0xffffffffu, packed, 2);
-    const size_t n_values = static_cast<size_t>(rows) * n;
-    const size_t index = static_cast<size_t>(t) * n + group * 32 + lane;
-    for (uint32_t target = 0; target <= n_peers; target++) {
-        uint8_t* base = ARES_GLOBAL(target == 0 ? reinterpret_cast<uint8_t*>(act) : peers[target - 1].data);
-        if (base != nullptr) {
-            if ((lane & 3) == 0) {
-                reinterpret_cast<uint32_t*>(base)[index >> 2] = packed;
-            }
-            reinterpret_cast<float*>(base + ares_act_x_offset(n_values))[index] = m;
-            if (lane == 0) {
-                reinterpret_cast<float2*>(base + ares_act_ds_offset(n_values))[index >> 5] =
-                    make_float2(d, d * sum_codes);
-            }
-        }
-    }
-    if (n_peers > 0) {
-        __syncwarp();
-        if (lane == 0) {
-            // The data must be on its way before the flags that announce it.
-            __threadfence_system();
-            for (uint32_t k = 0; k < n_peers; k++) {
-                uint32_t* flags = ARES_GLOBAL(peers[k].flags);
-                *reinterpret_cast<volatile uint32_t*>(&flags[static_cast<size_t>(t) * (n >> 5) + group]) = token;
-            }
-        }
-    }
+    ares_q4_mix_rows(mixed, act, peers, n_peers, token, hc, n, rows, group);
 }
 
 // The launches of a read for one reader of `down` and `up` (`W`): `SUFFIX` names them, the

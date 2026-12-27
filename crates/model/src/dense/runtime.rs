@@ -114,8 +114,8 @@ pub struct PartReport {
     /// What the DFlash drafter's load measured for the device layout, on the device that holds
     /// the drafter.
     pub dflash: Option<crate::dflash::LayoutLoad>,
-    /// Whether the fused reads of the stream mixers take one launch or two, per shape,
-    /// measured on the device (empty for a model of one stream).
+    /// How the fused reads of the stream mixers run on the device, per shape: on the tensor
+    /// cores, or in one launch or two, as measured (empty for a model of one stream).
     pub mixer_reads: Vec<(ares_gpu::MixerReadShape, ares_gpu::ReadChoice)>,
     /// Every reservation in the device's ledger once the part was built: the
     /// runtime's (step record, page tables, pool of pages) and the part's own.
