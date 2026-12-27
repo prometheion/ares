@@ -34,6 +34,8 @@
 #define EXPERT_ON_HOST (-2)
 #define EXPERT_HOST_SUM_OFFSET 528
 
+#include "warp.glsl"
+
 layout(local_size_x = ARES_MMVQ_WARPS * 32) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer PollRef { uint v[]; };
@@ -41,7 +43,9 @@ layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer By
 layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer PairOut { vec2 v[]; };
 
 const uint NB = ARES_NB;
-const uint WARPS = ARES_MMVQ_WARPS;
+// More of them where a warp is narrower than 32 (warp.glsl): each then has fewer hidden values of
+// the tile, or output rows of its own.
+const uint WARPS = ARES_MMVQ_WARPS * 32 / WARP;
 
 #ifdef EXPERT_GATE_UP
 const uint NR = 2;
@@ -111,9 +115,16 @@ void dots(uint64_t wrow[NR], uint64_t q0, uint64_t ds0, uint arow[ARES_MAX_BATCH
           uint n_in, uint lane, inout float acc[NR][ARES_MAX_BATCH]) {
     const uint blocks_per_row = n_in / BLOCK_VALUES;
     const uint groups_per_row = n_in >> 5;
+#if ARES_NARROW
+    // As mmvq.glsl: a lane takes every WARP-th piece of the row.
+    for (uint piece = lane; piece < blocks_per_row * LANES; piece += WARP) {
+        const uint kb = piece / LANES;
+        const uint slot = piece % LANES;
+#else
     const uint slot = lane % LANES;
     const uint kb_step = 32 / LANES;
     for (uint kb = lane / LANES; kb < blocks_per_row; kb += kb_step) {
+#endif
         W wr[NR];
         [[unroll]] for (uint r = 0; r < NR; r++) {
             wr[r] = load_w(wrow[r] + uint64_t(kb) * BLOCK_BYTES, slot);
@@ -136,6 +147,43 @@ void dots(uint64_t wrow[NR], uint64_t q0, uint64_t ds0, uint arow[ARES_MAX_BATCH
 
 shared float hidden[ARES_MAX_BATCH][32];
 shared int slot_found;
+
+// The largest and the sum of a value of 32 consecutive invocations: of a warp of 32, or of several
+// narrower ones, whose own results cross through shared memory.
+#if ARES_NARROW
+shared float warp_largest[ARES_MMVQ_WARPS * 4];
+shared float warp_sum[ARES_MMVQ_WARPS * 4];
+
+float max32(float v, uint warp) {
+    float m = warp_max(v);
+    if (subgroupElect()) {
+        warp_largest[warp] = m;
+    }
+    barrier();
+    const uint first = warp & ~(32u / WARP - 1u);
+    for (uint i = 0u; i < 32u / WARP; ++i) {
+        m = max(m, warp_largest[first + i]);
+    }
+    return m;
+}
+
+float add32(float v, uint warp) {
+    const float mine = warp_add(v);
+    if (subgroupElect()) {
+        warp_sum[warp] = mine;
+    }
+    barrier();
+    const uint first = warp & ~(32u / WARP - 1u);
+    float s = 0.0;
+    for (uint i = 0u; i < 32u / WARP; ++i) {
+        s += warp_sum[first + i];
+    }
+    return s;
+}
+#else
+#define max32(v, warp) warp_max(v)
+#define add32(v, warp) warp_add(v)
+#endif
 
 float expert_silu(float x) {
     precise float denominator = 1.0 + exp(-x);
@@ -182,8 +230,8 @@ void main() {
         return;
     }
 
-    const uint lane = gl_SubgroupInvocationID & 31u;
-    const uint warp = gl_SubgroupID * (gl_SubgroupSize >> 5) + (gl_SubgroupInvocationID >> 5);
+    const uint lane = warp_lane();
+    const uint warp = warp_index();
     mmvq_lane = lane;
     const uint tile = gl_WorkGroupID.x;
 
@@ -210,8 +258,8 @@ void main() {
             dots(wrow, pc.aq, ds0, arow, mask, pc.n_in, lane, acc);
             [[unroll]] for (uint b = 0; b < NB; b++) {
                 if (((mask >> b) & 1u) != 0u) {
-                    const float gv = subgroupClusteredAdd(acc[0][b], 32);
-                    const float uv = subgroupClusteredAdd(acc[1][b], 32);
+                    const float gv = warp_add(acc[0][b]);
+                    const float uv = warp_add(acc[1][b]);
                     if (lane == 0) {
                         precise float h = expert_silu(gv) * uv;
                         hidden[b][in_tile] = h;
@@ -222,20 +270,28 @@ void main() {
     }
     barrier();
 
-    // Warp b quantizes the tile's 32 values of row b, as quantize_act.comp quantizes a group.
+    // 32 invocations, a warp of 32 or several narrower ones, quantize the tile's 32 values of a
+    // row, as quantize_act.comp quantizes a group.
+#if ARES_NARROW
+    const uint row = warp * WARP / 32;
+    const uint at_value = (warp * WARP + lane) & 31u;
+#else
     const uint row = warp;
+    const uint at_value = lane;
+#endif
     const bool live = row < NB && ((mask >> row) & 1u) != 0u;
     // An expert that never arrived poisons the rows that wanted it.
-    const float v = !live ? 0.0 : (slot >= 0 ? hidden[row][lane] : uintBitsToFloat(0x7fc00000u));
-    const float amax = subgroupClusteredMax(abs(v), 32);
+    const float v =
+        !live ? 0.0 : (slot >= 0 ? hidden[row][at_value] : uintBitsToFloat(0x7fc00000u));
+    const float amax = max32(abs(v), warp);
     const float d = div_rn(amax, 127.0);
     const float code = (amax != 0.0 && !isnan(amax)) ? round_away(div_rn(v, d)) : 0.0;
     // The codes are integers of at most 127 in magnitude: this sum is exact in any order.
-    const float sum_codes = subgroupClusteredAdd(code, 32);
+    const float sum_codes = add32(code, warp);
     if (live) {
         const uint pair = first_pair + pair_of_row(mask, row);
-        ByteOut(pc.hq + uint64_t(pair) * pc.n_ff + tile * 32 + lane).v[0] = uint8_t(int(code));
-        if (lane == 0) {
+        ByteOut(pc.hq + uint64_t(pair) * pc.n_ff + tile * 32 + at_value).v[0] = uint8_t(int(code));
+        if (at_value == 0) {
             precise float s = d * sum_codes;
             PairOut(pc.hds + 8 * (uint64_t(pair) * (pc.n_ff >> 5) + tile)).v[0] = vec2(d, s);
         }
@@ -247,8 +303,8 @@ void main() {
 void main() {
     const uint64_t group = ares_group();
     mmvq_init(gl_LocalInvocationID.x, pc.tables);
-    const uint lane = gl_SubgroupInvocationID & 31u;
-    const uint warp = gl_SubgroupID * (gl_SubgroupSize >> 5) + (gl_SubgroupInvocationID >> 5);
+    const uint lane = warp_lane();
+    const uint warp = warp_index();
     mmvq_lane = lane;
     const uint row0 = (uint(group) * WARPS + warp) * NR;
     const uint64_t row_bytes = uint64_t(pc.n_ff / BLOCK_VALUES) * BLOCK_BYTES;
@@ -318,7 +374,7 @@ void main() {
     [[unroll]] for (uint r = 0; r < NR; r++) {
         [[unroll]] for (uint b = 0; b < NB; b++) {
             if (b < pc.n_rows) {
-                precise float total = subgroupClusteredAdd(acc[r][b], 32);
+                precise float total = warp_add(acc[r][b]);
                 if (lane == 0 && row0 + r < pc.n_out) {
                     const uint64_t at = 4 * (uint64_t(b) * pc.n_out + row0 + r);
                     if (on_host) {

@@ -243,7 +243,8 @@ pub(crate) struct Inner {
     allocated: AtomicU64,
     /// Taken by a large allocation while it is made (`placement::Watch`).
     pub(crate) large: Mutex<()>,
-    /// The compiler statistics of pipelines (`ARES_VK_PIPELINE_STATS`), when asked for.
+    /// The compiler statistics of pipelines, when asked for (`ARES_VK_PIPELINE_STATS`) or needed
+    /// to choose a width (`Physical::narrow_widths`).
     pub(crate) pipeline_stats: Option<ash::khr::pipeline_executable_properties::Device>,
     /// File descriptors of memory (`VK_KHR_external_memory_fd`), when the device has them.
     pub(crate) memory_fd: Option<ash::khr::external_memory_fd::Device>,
@@ -396,12 +397,14 @@ impl Device {
             extensions.push(ash::ext::subgroup_size_control::NAME.as_ptr());
             features = features.push_next(&mut size_features);
         }
-        // The compiler's statistics of a pipeline (registers, instructions), when asked
-        // for with `ARES_VK_PIPELINE_STATS` and the driver has them.
+        // The compiler's statistics of a pipeline (registers, instructions), where the driver has
+        // them: when asked for with `ARES_VK_PIPELINE_STATS`, and on a device whose pipelines
+        // choose their width by the registers spilled (`Module::function_with`).
         let mut executable_features =
             vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR::default()
                 .pipeline_executable_info(true);
-        let pipeline_stats = std::env::var_os("ARES_VK_PIPELINE_STATS").is_some()
+        let pipeline_stats = (std::env::var_os("ARES_VK_PIPELINE_STATS").is_some()
+            || !physical.narrow_widths.is_empty())
             && physical.extensions.iter().any(|e| {
                 e.as_str() == ash::khr::pipeline_executable_properties::NAME.to_str().unwrap_or("")
             });
@@ -577,7 +580,7 @@ impl Device {
     /// `maxMemoryAllocationSize`): [`crate::DeviceBuffer::new`] refuses a larger one by name, and
     /// an arena that is larger is cut into buffers under it (#257).
     pub fn max_buffer_size(&self) -> u64 {
-        self.physical().max_buffer_size
+        self.physical().max_buffer_size - self.physical().tail_bytes()
     }
 
     /// How the device takes memory that the host reads and writes too: the RAM tier of experts,

@@ -104,8 +104,6 @@ mod device;
 mod dflash;
 #[cfg(test)]
 mod division;
-#[cfg(test)]
-mod soft_double;
 mod error;
 mod expert_rows;
 mod experts;
@@ -125,6 +123,8 @@ mod profile;
 mod q4;
 mod report;
 mod sampler;
+#[cfg(test)]
+mod soft_double;
 mod stream;
 mod testing;
 mod timeline;

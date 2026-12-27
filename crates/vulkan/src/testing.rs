@@ -69,12 +69,11 @@ pub fn test_devices() -> Result<Vec<u32>> {
         if wanted.as_ref().is_some_and(|w| !info.name.to_lowercase().contains(w.as_str())) {
             continue;
         }
-        let fixed = crate::instance::instance()?
-            .physical
-            .get(info.ordinal as usize)
-            .is_some_and(|physical| physical.width_fixed);
+        let physical = crate::instance::instance()?.physical.get(info.ordinal as usize);
+        let fixed = physical.is_some_and(|physical| physical.width_fixed);
         if let Some(n) = subgroup
             && (info.subgroup_size != n || !fixed)
+            && physical.is_none_or(|physical| physical.forced_warp != Some(n))
         {
             eprintln!(
                 "skipped on {}: it cannot run subgroups of {n} invocations in every pipeline \

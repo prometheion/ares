@@ -12,7 +12,7 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::kernels::MAX_BATCH;
 use crate::memory::{DeviceBuffer, DevicePtr};
-use crate::module::{Args, Function, Lazy, Module};
+use crate::module::{Args, Forms, Function, Lazy, Module};
 use crate::stream::Stream;
 
 // The shape of the launch of every weight kernel is `MMVQ_THREADS` threads and
@@ -38,8 +38,24 @@ fn shader(name: &str) -> Result<&'static Image> {
 }
 
 /// Every variant of the shader `name`, in the order build.rs made them.
+#[cfg(test)]
 pub(crate) fn variants(name: &str) -> Result<&'static [&'static [u8]]> {
     shader(name).map(|i| i.variants)
+}
+
+impl Image {
+    /// The variants with their forms in narrower warps, where the shader has them.
+    pub(crate) fn forms(&'static self) -> impl Iterator<Item = Forms> {
+        self.variants
+            .iter()
+            .enumerate()
+            .map(|(i, wide)| Forms { wide, narrow: self.narrow.get(i).copied() })
+    }
+}
+
+/// The forms of every variant of the shader `name` ([`Image::forms`]).
+pub(crate) fn forms(name: &str) -> Result<impl Iterator<Item = Forms> + use<>> {
+    shader(name).map(Image::forms)
 }
 
 /// The name of the shader whose SPIR-V `spirv` is (with its variant's number after a `#` where
@@ -137,8 +153,8 @@ struct Weight {
     /// The alignment in bytes the kernel needs of the matrix.
     align: u64,
     acts: Acts,
-    /// Output rows one workgroup computes.
-    rows_per_group: u32,
+    /// Output rows a warp of 32 computes, and a narrower one.
+    rows: (u32, u32),
     /// One pipeline, or one for each number of activation rows (1 to 8).
     functions: Vec<Arc<Lazy>>,
 }
@@ -147,9 +163,10 @@ struct Weight {
 #[derive(Debug, Clone)]
 struct Exact {
     ty: GgmlType,
-    /// Output rows one workgroup computes: kept here, since a launch that looked it up in
-    /// [`IMAGES`] cost more host time than recording it (a decode step makes hundreds).
-    rows_per_group: u32,
+    /// Output rows a warp of 32 computes, and a narrower one: kept here, since a launch that
+    /// looked them up in [`IMAGES`] cost more host time than recording it (a decode step makes
+    /// hundreds).
+    rows: (u32, u32),
     /// One pipeline for each number of activation rows.
     functions: Vec<Arc<Lazy>>,
 }
@@ -209,8 +226,8 @@ impl Quantized {
                     ty: *ty,
                     align: *align,
                     acts: *acts,
-                    rows_per_group: MMVQ_WARPS * image.rows,
-                    functions: image.variants.iter().map(|v| Lazy::new(device, v)).collect(),
+                    rows: (image.rows, image.narrow_rows),
+                    functions: Lazy::family(device, image.forms()),
                 }
             })
             .collect();
@@ -221,8 +238,8 @@ impl Quantized {
                 let image = shader(&format!("mmvx_{}", ty.name()))?;
                 Ok(Exact {
                     ty,
-                    rows_per_group: MMVQ_WARPS * image.rows,
-                    functions: image.variants.iter().map(|v| Lazy::new(device, v)).collect(),
+                    rows: (image.rows, image.narrow_rows),
+                    functions: Lazy::family(device, image.forms()),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -313,7 +330,7 @@ impl Quantized {
         n_batch: u32,
         grid_limit: u32,
     ) -> Result<()> {
-        let Some(Weight { align, acts, rows_per_group, functions, .. }) =
+        let Some(Weight { align, acts, rows, functions, .. }) =
             self.types.iter().find(|w| w.ty == ty)
         else {
             return Err(Error::invalid(
@@ -350,7 +367,7 @@ impl Quantized {
             Args::new().ptr(w).ptr(q).ptr(y).ptr(self.tables.ptr())
         };
         let args = args.u32(n_in).u32(n_out).u32(n_batch);
-        let groups = n_out.div_ceil(*rows_per_group);
+        let groups = n_out.div_ceil(function.rows_per_group(MMVQ_THREADS, rows.0, rows.1));
         // SAFETY: the argument list matches the mmvq_* shaders; the ranges are the
         // caller's guarantee.
         unsafe { function.launch(stream, crate::kernels::grid_1d(groups, grid_limit), args) }
@@ -376,8 +393,7 @@ impl Quantized {
             // SAFETY: the float kernels read the f32 section only.
             return unsafe { self.matvec(stream, ty, w, q, y, n_in, n_out, n_batch, grid_limit) };
         }
-        let Some(Exact { rows_per_group, functions, .. }) = self.exact.iter().find(|e| e.ty == ty)
-        else {
+        let Some(Exact { rows, functions, .. }) = self.exact.iter().find(|e| e.ty == ty) else {
             return Err(Error::invalid(
                 "exact weight kernel type",
                 format!("{ty} holds no weights"),
@@ -406,7 +422,7 @@ impl Quantized {
             .u32(n_out)
             .u32(n_batch)
             .ptr(self.tables.ptr());
-        let groups = n_out.div_ceil(*rows_per_group);
+        let groups = n_out.div_ceil(function.rows_per_group(MMVQ_THREADS, rows.0, rows.1));
         // SAFETY: the argument list matches mmvx.glsl (mmvf.glsl's with `tables`); the ranges are the
         // caller's guarantee.
         unsafe { function.launch(stream, crate::kernels::grid_1d(groups, grid_limit), args) }

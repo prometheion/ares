@@ -22,9 +22,14 @@ void mmvq_init(uint t, uint64_t tables) {}
 
 W load_w(uint64_t blk, uint s) {
     W w;
+#if ARES_NARROW
+    const uvec4 q = ld16_a2(blk + 2 + 16 * s);
+    w.q = uint[4](q.x, q.y, q.z, q.w);
+#else
     [[unroll]] for (uint i = 0; i < 4; i++) {
         w.q[i] = ld4_a2(blk + 2 + 16 * s + 4 * i);
     }
+#endif
     w.d = half_of(ld2(blk));
     return w;
 }

@@ -596,8 +596,8 @@ impl ExpertKernels {
         let typed = ExpertShape::types()
             .map(|ty| {
                 let lazy = |role: &str| -> Result<Vec<Arc<Lazy>>> {
-                    let variants = weights::variants(&format!("expert_{role}_{}", ty.name()))?;
-                    Ok(variants.iter().map(|v| Lazy::new(device, v)).collect())
+                    let forms = weights::forms(&format!("expert_{role}_{}", ty.name()))?;
+                    Ok(Lazy::family(device, forms))
                 };
                 Ok(Typed { ty, gate_up: lazy("gate_up")?, down: lazy("down")? })
             })
@@ -1295,7 +1295,7 @@ impl ExpertKernels {
             .u32(n_rows)
             .u32(shape.top_k)
             .u32(self.max_polls);
-        let blocks = shape.n_embd.div_ceil(DOWN_ROWS_PER_GROUP);
+        let blocks = shape.n_embd.div_ceil(DOWN_ROWS_PER_GROUP * down.warps_in_32());
         // SAFETY: the argument list matches the down kernels of expert_ffn.glsl.
         unsafe { down.launch(stream, self.grid(blocks), args) }
     }

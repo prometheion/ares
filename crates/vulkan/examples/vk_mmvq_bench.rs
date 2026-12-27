@@ -201,7 +201,10 @@ fn main() -> Result<()> {
             "  quantized kernels (median of 5 runs of {RUN} launches; share of the plain read / of CUDA's limit):"
         );
         for ty in FAST_TYPES {
-            if only_types.as_ref().is_some_and(|list| !list.iter().any(|t| t == ty.name())) {
+            if only_types
+                .as_ref()
+                .is_some_and(|list| !list.iter().any(|t| t.eq_ignore_ascii_case(ty.name())))
+            {
                 continue;
             }
             let w_bytes = ty.bytes_for(u64::from(N_OUT) * u64::from(N_IN)).expect("whole blocks");

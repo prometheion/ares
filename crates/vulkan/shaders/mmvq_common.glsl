@@ -57,8 +57,43 @@ float ldf1(uint64_t a) { return PF1(a).v[0]; }
 // Q3_K and the i-quants are 210, 110, 82 ... bytes, so half of them (or all, for
 // some types) start 2 bytes off a 4-byte boundary. Two 16-bit loads, as the CUDA
 // kernels do.
+//
+// In narrow warps (warp.glsl), for devices to which every load is a message of its own whatever
+// its width (Intel's), whole aligned words are read and shifted instead: one message. That reads
+// up to 4 bytes behind the last word, which a buffer has room for on such a device
+// (`Device::max_buffer_size`, `memory::TAIL_BYTES`).
+#ifndef ARES_NARROW
+#define ARES_NARROW 0
+#endif
+#if ARES_NARROW
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer P4x2 { uint a, b; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer P4x3 { uint a, b, c; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer P4x5 {
+    uint a, b, c, d, e;
+};
+uint a2_joined(uint low, uint high, bool odd) { return odd ? (low >> 16) | (high << 16) : low; }
+uint ld4_a2(uint64_t at) {
+    P4x2 p = P4x2(at & ~uint64_t(3));
+    return a2_joined(p.a, p.b, (uint(at) & 2u) != 0u);
+}
+uvec2 ld8_a2(uint64_t at) {
+    P4x3 p = P4x3(at & ~uint64_t(3));
+    const bool odd = (uint(at) & 2u) != 0u;
+    const uint middle = p.b;
+    return uvec2(a2_joined(p.a, middle, odd), a2_joined(middle, p.c, odd));
+}
+uvec4 ld16_a2(uint64_t at) {
+    P4x5 p = P4x5(at & ~uint64_t(3));
+    const bool odd = (uint(at) & 2u) != 0u;
+    const uint a = p.a, b = p.b, c = p.c, d = p.d, e = p.e;
+    return uvec4(a2_joined(a, b, odd), a2_joined(b, c, odd), a2_joined(c, d, odd),
+                 a2_joined(d, e, odd));
+}
+#else
 uint ld4_a2(uint64_t a) { return ld2(a) | (ld2(a + 2) << 16); }
 uvec2 ld8_a2(uint64_t a) { return uvec2(ld4_a2(a), ld4_a2(a + 4)); }
+uvec4 ld16_a2(uint64_t a) { return uvec4(ld8_a2(a), ld8_a2(a + 8)); }
+#endif
 
 // 32 bits from an address of any alignment: two aligned words and a funnel shift.
 // The second word is only read when the address is not aligned, so nothing past the

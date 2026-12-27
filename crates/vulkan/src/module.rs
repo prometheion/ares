@@ -218,6 +218,74 @@ pub(crate) fn workgroup(words: &[u32]) -> Workgroup {
     Workgroup::Unknown
 }
 
+/// The specialization constant that takes the width of a narrow warp (`shaders/warp.glsl`).
+const WARP_CONSTANT: u32 = 100;
+
+/// A shader in its two forms: `wide`, whose warps are 32 lanes, and `narrow`, whose warps are as
+/// wide as the pipeline's subgroups, 16 or 8 (`shaders/warp.glsl`; `None` for a shader without
+/// one).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Forms {
+    pub(crate) wide: &'static [u8],
+    pub(crate) narrow: Option<&'static [u8]>,
+}
+
+/// The kernel of `forms` on `device`, in warps of 32 or narrower.
+///
+/// It is made in warps of 32 first, as on every device. Where the driver's compiler says that it
+/// spilled registers there and the device can require narrower subgroups (Intel's,
+/// `Physical::narrow_widths`), it is made in warps of 16 and then of 8 until it spills none, and
+/// the form that spills least is kept: a lane of a subgroup half as wide has twice the registers.
+/// A device without such widths makes the wide form and nothing else.
+///
+/// `like` is a kernel whose warps this one takes without a choice of its own.
+pub(crate) fn warped(
+    device: &Device,
+    forms: Forms,
+    constants: &[(u32, u32)],
+    like: Option<&Function>,
+) -> Result<Function> {
+    let physical = device.physical();
+    let wide = || Module::load(device, forms.wide)?.pipeline("main", constants, Warp::Wide);
+    let Some(narrow) = forms.narrow.filter(|_| !physical.narrow_widths.is_empty()) else {
+        return wide().map(|(function, _)| function);
+    };
+    let narrow = Module::load(device, narrow)?;
+    match like.map(|function| function.0.warp_lanes) {
+        Some(32) => return wide().map(|(function, _)| function),
+        Some(lanes) => {
+            return narrow.pipeline("main", constants, Warp::Narrow(lanes)).map(|(f, _)| f);
+        }
+        None => {}
+    }
+    if let Some(lanes) = physical.forced_warp {
+        return narrow.pipeline("main", constants, Warp::Narrow(lanes)).map(|(f, _)| f);
+    }
+    let (mut best, spills) = wide()?;
+    // A driver that does not say what it spilled: the width of every other kernel stays.
+    let mut least = spills.unwrap_or(0);
+    for &lanes in &physical.narrow_widths {
+        if least == 0 {
+            break;
+        }
+        let (function, spills) = narrow.pipeline("main", constants, Warp::Narrow(lanes))?;
+        let spills = spills.unwrap_or(0);
+        if spills < least {
+            (best, least) = (function, spills);
+        }
+    }
+    Ok(best)
+}
+
+/// The warps a pipeline is made for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Warp {
+    /// 32 lanes, in the subgroups the module's pipelines require ([`Lanes`]).
+    Wide,
+    /// A subgroup of so many lanes each.
+    Narrow(u32),
+}
+
 impl Module {
     /// Loads a SPIR-V binary. Its kernels must follow the conventions of
     /// `shaders/common.glsl`: no descriptor sets, at most 128 bytes of push
@@ -264,9 +332,56 @@ impl Module {
     /// specialization constants as `(constant id, value)`. Every combination
     /// is its own pipeline.
     pub fn function_with(&self, name: &str, constants: &[(u32, u32)]) -> Result<Function> {
+        self.pipeline(name, constants, Warp::Wide).map(|(function, _)| function)
+    }
+
+    /// The subgroup width the module's pipelines require: the device's
+    /// (`Physical::required_subgroup`), 32 for a module of exactly 32 where the other
+    /// pipelines run at another width or at a width the compiler picks, none for one of any
+    /// width.
+    fn required_width(&self, name: &str) -> Result<Option<u32>> {
+        let physical = self.0.device.physical();
+        match self.0.lanes {
+            Lanes::Any => Ok(None),
+            Lanes::Exactly32 if physical.tiles_require_32() => {
+                if !physical.runs_32 {
+                    return Err(Error::Unsupported {
+                        device: physical.info.name.clone(),
+                        reason: format!(
+                            "{name} needs subgroups of exactly 32 invocations, which it cannot \
+                             require (its width: {})",
+                            physical.info.subgroup_size
+                        ),
+                    });
+                }
+                Ok(Some(32))
+            }
+            _ => Ok(physical.required_subgroup),
+        }
+    }
+
+    /// Makes one pipeline, and says how many registers its compiler spilled, where the device
+    /// is opened to tell (`Physical::narrow_widths`).
+    fn pipeline(
+        &self,
+        name: &str,
+        constants: &[(u32, u32)],
+        warp: Warp,
+    ) -> Result<(Function, Option<u64>)> {
         if !self.0.entries.iter().any(|entry| entry == name) {
             return Err(Error::NoSuchKernel(name.to_owned()));
         }
+        let device = &self.0.device;
+        let physical = device.physical();
+        let mut constants = constants.to_vec();
+        let required = match warp {
+            Warp::Wide => self.required_width(name)?,
+            Warp::Narrow(lanes) => {
+                constants.push((WARP_CONSTANT, lanes));
+                Some(lanes)
+            }
+        };
+        let constants = &constants[..];
         let c_name = CString::new(name).map_err(|_| Error::NoSuchKernel(name.to_owned()))?;
         let entries: Vec<vk::SpecializationMapEntry> = constants
             .iter()
@@ -279,36 +394,15 @@ impl Module {
             .collect();
         let data: Vec<u8> = constants.iter().flat_map(|(_, value)| value.to_le_bytes()).collect();
         let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        let device = &self.0.device;
         let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(self.0.raw)
             .name(&c_name)
             .specialization_info(&specialization);
-        // The subgroup width the device's pipelines require (`Physical::required_subgroup`),
-        // and 32 for a module of exactly 32 where the other pipelines run at another width or
-        // at a width the compiler picks. Every subgroup of a workgroup is asked to be full
-        // where the device can promise it and the workgroup is a multiple of the width (every
-        // kernel's is a multiple of 32, `tests::every_kernel_has_a_workgroup_of_whole_warps`):
-        // a device that picks widths would otherwise be free to leave lanes of a subgroup out.
-        let physical = device.physical();
-        let required = if self.0.lanes == Lanes::Any {
-            None
-        } else if self.0.lanes == Lanes::Exactly32 && physical.tiles_require_32() {
-            if !physical.runs_32 {
-                return Err(Error::Unsupported {
-                    device: physical.info.name.clone(),
-                    reason: format!(
-                        "{name} needs subgroups of exactly 32 invocations, which it cannot \
-                         require (its width: {})",
-                        physical.info.subgroup_size
-                    ),
-                });
-            }
-            Some(32)
-        } else {
-            physical.required_subgroup
-        };
+        // Every subgroup of a workgroup is asked to be full where the device can promise it and
+        // the workgroup is a multiple of the width (every kernel's is a multiple of 32,
+        // `tests::every_kernel_has_a_workgroup_of_whole_warps`): a device that picks widths would
+        // otherwise be free to leave lanes of a subgroup out.
         let mut width = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
             .required_subgroup_size(required.unwrap_or(0));
         if let Some(lanes) = required {
@@ -330,9 +424,6 @@ impl Module {
         }
         .map_err(|(_, code)| Error::vk("vkCreateComputePipelines", code))?;
         let took = begun.elapsed();
-        if let Some(stats) = &device.0.pipeline_stats {
-            print_pipeline_stats(stats, pipelines[0], name);
-        }
         // The kernel's name in a profile: the shader's, its entry point where that is not
         // `main`, and its constants.
         let mut label = self.0.name.to_string();
@@ -343,47 +434,86 @@ impl Module {
             let values: Vec<String> = constants.iter().map(|(_, v)| v.to_string()).collect();
             label = format!("{label}[{}]", values.join(","));
         }
+        let mut spills = None;
+        if let Some(stats) = &device.0.pipeline_stats {
+            let statistics = pipeline_statistics(stats, pipelines[0]);
+            spills = spilled(&statistics);
+            if std::env::var_os("ARES_VK_PIPELINE_STATS").is_some() {
+                print_pipeline_stats(&statistics, &label, required);
+            }
+        }
         let name: Arc<str> = Arc::from(label);
         device.count_pipeline(&name, took);
-        Ok(Function(Arc::new(FunctionInner { module: self.clone(), raw: pipelines[0], name })))
+        let warp_lanes = if let Warp::Narrow(lanes) = warp { lanes } else { 32 };
+        let inner = FunctionInner { module: self.clone(), raw: pipelines[0], name, warp_lanes };
+        Ok((Function(Arc::new(inner)), spills))
     }
 }
 
-/// Prints what the driver's compiler says about a pipeline (`ARES_VK_PIPELINE_STATS`): its
-/// statistics, which on NVIDIA are the register count, the size of the machine code and the
-/// shared memory. (The driver gives no disassembly.)
-fn print_pipeline_stats(
+/// What the driver's compiler says about a pipeline: the statistics of each of its executables
+/// (one, for a compute shader), by name.
+type Statistics = Vec<Vec<(String, f64)>>;
+
+fn pipeline_statistics(
     stats: &ash::khr::pipeline_executable_properties::Device,
     pipeline: vk::Pipeline,
-    name: &str,
-) {
-    let text = |c: std::result::Result<&std::ffi::CStr, std::ffi::FromBytesUntilNulError>| {
-        c.map_or_else(|_| String::new(), |n| n.to_string_lossy().into_owned())
-    };
+) -> Statistics {
     let info = vk::PipelineInfoKHR::default().pipeline(pipeline);
     // SAFETY: the pipeline was created with the capture flags on this device.
     let Ok(executables) = (unsafe { stats.get_pipeline_executable_properties(&info) }) else {
-        return;
+        return Vec::new();
     };
-    for index in 0..executables.len() {
-        let exe = vk::PipelineExecutableInfoKHR::default()
-            .pipeline(pipeline)
-            .executable_index(index as u32);
-        // SAFETY: as above; the index is one the driver listed.
-        let statistics =
-            unsafe { stats.get_pipeline_executable_statistics(&exe) }.unwrap_or_default();
-        let mut line = format!("pipeline {name}:");
-        for s in &statistics {
-            // SAFETY: the union member read is the one the statistic's format names.
-            let value = unsafe {
-                match s.format {
-                    vk::PipelineExecutableStatisticFormatKHR::BOOL32 => s.value.b32.to_string(),
-                    vk::PipelineExecutableStatisticFormatKHR::INT64 => s.value.i64.to_string(),
-                    vk::PipelineExecutableStatisticFormatKHR::UINT64 => s.value.u64.to_string(),
-                    _ => s.value.f64.to_string(),
-                }
-            };
-            line.push_str(&format!(" {}={value}", text(s.name_as_c_str())));
+    (0..executables.len())
+        .map(|index| {
+            let exe = vk::PipelineExecutableInfoKHR::default()
+                .pipeline(pipeline)
+                .executable_index(index as u32);
+            // SAFETY: as above; the index is one the driver listed.
+            let statistics =
+                unsafe { stats.get_pipeline_executable_statistics(&exe) }.unwrap_or_default();
+            statistics
+                .iter()
+                .map(|s| {
+                    let name = s
+                        .name_as_c_str()
+                        .map_or_else(|_| String::new(), |n| n.to_string_lossy().into_owned());
+                    // SAFETY: the union member read is the one the statistic's format names.
+                    let value = unsafe {
+                        match s.format {
+                            vk::PipelineExecutableStatisticFormatKHR::BOOL32 => {
+                                f64::from(s.value.b32)
+                            }
+                            vk::PipelineExecutableStatisticFormatKHR::INT64 => s.value.i64 as f64,
+                            vk::PipelineExecutableStatisticFormatKHR::UINT64 => s.value.u64 as f64,
+                            _ => s.value.f64,
+                        }
+                    };
+                    (name, value)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The registers a pipeline's compiler spilled to memory, where the driver counts them: the
+/// statistic that begins with "Spill" (Mesa's "Spills", "Spill Count").
+fn spilled(statistics: &Statistics) -> Option<u64> {
+    statistics
+        .iter()
+        .flatten()
+        .filter(|(name, _)| name.to_ascii_lowercase().starts_with("spill"))
+        .map(|(_, value)| *value as u64)
+        .reduce(|a, b| a + b)
+}
+
+/// Prints a pipeline's statistics (`ARES_VK_PIPELINE_STATS`), which on NVIDIA are the register
+/// count, the size of the machine code and the shared memory. (The driver gives no disassembly.)
+fn print_pipeline_stats(statistics: &Statistics, name: &str, required: Option<u32>) {
+    for executable in statistics {
+        let width = required.map_or(String::new(), |n| format!(" at {n}"));
+        let mut line = format!("pipeline {name}{width}:");
+        for (name, value) in executable {
+            line.push_str(&format!(" {name}={value}"));
         }
         eprintln!("{line}");
     }
@@ -394,6 +524,8 @@ struct FunctionInner {
     raw: vk::Pipeline,
     /// The kernel's name in a profile.
     name: Arc<str>,
+    /// The lanes of its warps, 32 unless the pipeline was made for narrower ones.
+    warp_lanes: u32,
 }
 
 impl Drop for FunctionInner {
@@ -496,6 +628,21 @@ impl Function {
         self.0.raw
     }
 
+    /// How many warps of this kernel 32 invocations make: 1 for the wide form, 2 or 4 for the
+    /// narrow one with warps of 16 or 8 (`shaders/warp.glsl`).
+    pub(crate) fn warps_in_32(&self) -> u32 {
+        32 / self.0.warp_lanes
+    }
+
+    /// The output rows a workgroup of `invocations` computes, where each warp has rows of its own:
+    /// `wide` a warp of 32, `narrow` a narrower one.
+    pub(crate) fn rows_per_group(&self, invocations: u32, wide: u32, narrow: u32) -> u32 {
+        match self.warps_in_32() {
+            1 => invocations / 32 * wide,
+            warps => invocations / 32 * warps * narrow,
+        }
+    }
+
     /// The kernel's name: its shader's, the entry point where it is not `main`, and the values
     /// of its specialization constants.
     pub fn name(&self) -> Arc<str> {
@@ -527,8 +674,10 @@ impl Function {
 /// same call), so that no step pays for a compilation.
 pub(crate) struct Lazy {
     device: Device,
-    image: &'static [u8],
+    forms: Forms,
     lanes: Lanes,
+    /// The kernel whose warps this one takes ([`Lazy::family`]).
+    like: Option<std::sync::Arc<Lazy>>,
     cell: std::sync::OnceLock<Function>,
 }
 
@@ -540,25 +689,48 @@ impl std::fmt::Debug for Lazy {
 
 impl Lazy {
     pub(crate) fn new(device: &Device, image: &'static [u8]) -> std::sync::Arc<Self> {
-        Self::with(device, image, Lanes::Device)
+        Self::with(device, Forms { wide: image, narrow: None }, Lanes::Device)
+    }
+
+    /// The kernels of one weight type for several numbers of rows, whose warps may be narrower
+    /// than 32 ([`warped`]). The first, the kernel of one row, which a decode step is made of,
+    /// chooses for all: the order in which a warp's lanes add up is in the last bits of a row's
+    /// result, which must not depend on how many rows a step has.
+    pub(crate) fn family(
+        device: &Device,
+        forms: impl Iterator<Item = Forms>,
+    ) -> Vec<std::sync::Arc<Self>> {
+        let mut made: Vec<std::sync::Arc<Self>> = Vec::new();
+        for forms in forms {
+            let like = made.first().cloned();
+            made.push(std::sync::Arc::new(Self {
+                device: device.clone(),
+                forms,
+                lanes: Lanes::Device,
+                like,
+                cell: std::sync::OnceLock::new(),
+            }));
+        }
+        made
     }
 
     /// A kernel written for subgroups of exactly 32 ([`Module::load_32`]).
     pub(crate) fn new_32(device: &Device, image: &'static [u8]) -> std::sync::Arc<Self> {
-        Self::with(device, image, Lanes::Exactly32)
+        Self::with(device, Forms { wide: image, narrow: None }, Lanes::Exactly32)
     }
 
     /// A kernel that uses no subgroup operation: its pipeline requires no width, so that the
     /// compiler picks the one that suits its registers ([`Lanes::Any`]).
     pub(crate) fn new_any(device: &Device, image: &'static [u8]) -> std::sync::Arc<Self> {
-        Self::with(device, image, Lanes::Any)
+        Self::with(device, Forms { wide: image, narrow: None }, Lanes::Any)
     }
 
-    fn with(device: &Device, image: &'static [u8], lanes: Lanes) -> std::sync::Arc<Self> {
+    fn with(device: &Device, forms: Forms, lanes: Lanes) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             device: device.clone(),
-            image,
+            forms,
             lanes,
+            like: None,
             cell: std::sync::OnceLock::new(),
         })
     }
@@ -569,7 +741,13 @@ impl Lazy {
         if let Some(function) = self.cell.get() {
             return Ok(function);
         }
-        let made = Module::load_with(&self.device, self.image, self.lanes)?.function("main")?;
+        let made = match self.lanes {
+            Lanes::Device => {
+                let like = self.like.as_ref().map(|first| first.get()).transpose()?;
+                warped(&self.device, self.forms, &[], like)?
+            }
+            lanes => Module::load_with(&self.device, self.forms.wide, lanes)?.function("main")?,
+        };
         Ok(self.cell.get_or_init(|| made))
     }
 }
