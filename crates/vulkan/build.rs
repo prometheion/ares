@@ -103,7 +103,7 @@ const NARROW: [&str; 9] = [
 ];
 
 /// Output rows a narrow warp of a weight kernel computes.
-const NARROW_ROWS: u32 = 4;
+const NARROW_ROWS: u32 = 2;
 
 /// The output rows a narrow warp of the weight kernel `name` computes; `ARES_NARROW_ROWS=n` gives
 /// every weight kernel `n`, for measuring.
@@ -269,7 +269,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GLSLC");
     println!("cargo:rerun-if-env-changed=ARES_SWEEP");
     println!("cargo:rerun-if-env-changed=ARES_NARROW_ROWS");
-    println!("cargo:rerun-if-env-changed=ARES_NARROW_BY_ROW");
     println!("cargo:rerun-if-env-changed=ARES_LT_STREAM");
     println!("cargo:rerun-if-env-changed=ARES_LT_KS");
     println!("cargo:rerun-if-env-changed=ARES_LT_DEPTH");
@@ -605,9 +604,6 @@ fn main() {
                     }
                     if job.narrow {
                         cmd.arg("-DARES_NARROW=1");
-                        if let Ok(by_row) = env::var("ARES_NARROW_BY_ROW") {
-                            cmd.arg(format!("-DARES_NARROW_BY_ROW={by_row}"));
-                        }
                     }
                     cmd.arg("-o").arg(&job.target).arg(&job.source);
                     let output = cmd

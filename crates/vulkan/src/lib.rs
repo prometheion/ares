@@ -161,6 +161,7 @@ pub use instance::{
 };
 pub use kernels::{
     ActivationForm, Kernels, Layout, LayoutKernel, LayoutRows, LayoutTable, MAX_BATCH,
+    PrefillChoice,
 };
 pub use layers::{
     AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, MAX_MERGE_WIDTH, MergeNorm,

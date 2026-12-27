@@ -214,6 +214,11 @@ pub(crate) fn check_alignment(what: &'static str, ptr: DevicePtr, align: u64) ->
     Ok(())
 }
 
+/// Where the (scale, sum) pairs of `n_rows` quantized rows of `n_in` values begin.
+fn scales_at(n_in: u32, n_rows: u32) -> u64 {
+    ares_quant::act::Layout::of(u64::from(n_in) * u64::from(n_rows)).pairs_at
+}
+
 impl Quantized {
     pub(crate) fn load(device: &Device) -> Result<Self> {
         let main = |image: &[u8]| Module::load(device, image)?.function("main");
@@ -359,6 +364,7 @@ impl Quantized {
         }
         check_alignment("weight matrix", w, *align)?;
         check_alignment("quantized activations", q, 16)?;
+        let scales = q.offset(scales_at(n_in, n_batch));
         // The float kernels need no codebook, and read the f32 values behind the codes.
         let args = if *acts == Acts::Float {
             let values = ares_quant::act::Layout::of(u64::from(n_in) * u64::from(n_batch));
@@ -367,10 +373,93 @@ impl Quantized {
             Args::new().ptr(w).ptr(q).ptr(y).ptr(self.tables.ptr())
         };
         let args = args.u32(n_in).u32(n_out).u32(n_batch);
+        let narrow = *acts != Acts::Float && function.warps_in_32() > 1;
+        let args = if narrow { args.ptr(scales) } else { args };
         let groups = n_out.div_ceil(function.rows_per_group(MMVQ_THREADS, rows.0, rows.1));
         // SAFETY: the argument list matches the mmvq_* shaders; the ranges are the
         // caller's guarantee.
         unsafe { function.launch(stream, crate::kernels::grid_1d(groups, grid_limit), args) }
+    }
+
+    /// Whether the decode kernels of `ty` run in warps narrower than 32 here and take some of the
+    /// rows of a longer run of activations ([`Quantized::matmul`]).
+    pub(crate) fn takes_runs(&self, ty: GgmlType) -> Result<bool> {
+        let Some(weight) = self.types.iter().find(|w| w.ty == ty && w.acts != Acts::Float) else {
+            return Ok(false);
+        };
+        Ok(weight.functions[0].get()?.warps_in_32() > 1)
+    }
+
+    /// The product of a matrix with any number of rows whose activations are quantized as one run
+    /// ([`Quantized::quantize_rows`]), in launches of up to [`MAX_BATCH`] rows that do not wait for
+    /// each other. For a type that [`Quantized::takes_runs`].
+    ///
+    /// # Safety
+    ///
+    /// As `Kernels::matmul` for the int8 path.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn matmul(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        w: DevicePtr,
+        q: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+        grid_limit: u32,
+    ) -> Result<()> {
+        let weight = self.types.iter().find(|t| t.ty == ty && t.acts != Acts::Float);
+        let Some(Weight { align, rows, functions, .. }) = weight else {
+            return Err(Error::invalid(
+                "weight kernel type",
+                format!("{ty} has no weight kernel that reads quantized activations"),
+            ));
+        };
+        if n_in == 0 || !n_in.is_multiple_of(ty.block_values()) {
+            return Err(Error::invalid(
+                "weight matrix",
+                format!("{n_in} columns are not a whole number of {ty} blocks"),
+            ));
+        }
+        if n_rows == 0 || n_in.checked_mul(n_rows).is_none() {
+            return Err(Error::invalid(
+                "prefill kernel batch",
+                format!("{n_rows} rows of {n_in} values: not 1 or more, or too many"),
+            ));
+        }
+        if n_out == 0 {
+            return Ok(());
+        }
+        check_alignment("weight matrix", w, *align)?;
+        check_alignment("quantized activations", q, 16)?;
+        let scales = q.offset(scales_at(n_in, n_rows));
+        for first in (0..n_rows).step_by(MAX_BATCH as usize) {
+            let n = MAX_BATCH.min(n_rows - first);
+            let function = functions[n as usize - 1].get()?;
+            debug_assert!(function.warps_in_32() > 1, "{ty}: a wide kernel reads no run");
+            if first > 0 {
+                stream.next_independent();
+            }
+            let first = u64::from(first);
+            let args = Args::new()
+                .ptr(w)
+                .ptr(q.offset(first * u64::from(n_in)))
+                .ptr(y.offset(first * u64::from(n_out) * 4))
+                .ptr(self.tables.ptr())
+                .u32(n_in)
+                .u32(n_out)
+                .u32(n)
+                .ptr(scales.offset(first * u64::from(n_in / 32) * 8));
+            let groups = n_out.div_ceil(function.rows_per_group(MMVQ_THREADS, rows.0, rows.1));
+            // SAFETY: the argument list matches the narrow form of mmvq.glsl; the rows of the
+            // launch lie in the ranges the caller guarantees.
+            unsafe {
+                function.launch(stream, crate::kernels::grid_1d(groups, grid_limit), args)?;
+            }
+        }
+        Ok(())
     }
 
     /// # Safety

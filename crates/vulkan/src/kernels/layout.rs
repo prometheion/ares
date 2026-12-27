@@ -558,8 +558,7 @@ impl Kernels {
             Precision::Fast if tile => {
                 // The device's path, where `ty` has a kernel of it (the int8 one is Q4_K's
                 // only), else the f16 one.
-                let path = self.prefill_path(Precision::Fast)?;
-                Ok(Some(if self.has_matmul(ty, path) { path } else { PrefillPath::F16 }))
+                Ok(Some(self.prefill_choice(ty)?.path))
             }
             // No tile kernel: the decode kernels are all there is.
             _ if decode => Ok(None),

@@ -551,20 +551,24 @@ fn activation_quantization_matches_the_cpu_on_random_values() {
     }
 }
 
-/// The tensor-core kernel against the same two references as the decode kernel: it must
+/// The int8 path of many rows against the same two references as the decode kernel: it must
 /// compute what the decode kernel computes, to f32 rounding, for any number of rows, with
-/// partial tiles on both sides (64 weight rows and 64 activation rows per workgroup).
+/// partial tiles on both sides (64 weight rows and 64 activation rows per workgroup). On
+/// cooperative matrices it is Q4_K's kernel; on a device whose decode kernels run in narrow warps
+/// it is those of every quantized type, over the rows in batches.
 #[test]
-fn matmul_q4k_computes_the_dequantized_product() {
+fn matmul_on_the_int8_path_computes_the_dequantized_product() {
     let Some(gpus) = gpus() else { return };
     let mut rng = Rng(0x7a11_f00d_0bad_cafe);
     for Gpu { device, kernels } in gpus {
-        if !kernels.has_matmul(GgmlType::Q4_K, PrefillPath::Int8) {
-            eprintln!("skipped on {}: no int8 cooperative matrices", device.info().name);
+        let types: Vec<GgmlType> =
+            TYPES.iter().copied().filter(|ty| kernels.has_matmul(*ty, PrefillPath::Int8)).collect();
+        if types.is_empty() {
+            eprintln!("skipped on {}: no int8 path", device.info().name);
             continue;
         }
         let stream = Stream::new(device).unwrap();
-        for (n_in, n_out, n_rows) in [
+        let shapes = [
             (256usize, 1usize, 1usize),
             (256, 64, 64),
             (512, 70, 65),
@@ -572,8 +576,14 @@ fn matmul_q4k_computes_the_dequantized_product() {
             (5120, 129, 200),
             (2560, 64, 1000),
             (17408, 77, 70),
-        ] {
-            let w = random_blocks(&mut rng, GgmlType::Q4_K, blocks_of(GgmlType::Q4_K, n_in, n_out));
+        ];
+        // Every shape for Q4_K, which every device with the path has, and three for the others.
+        let runs = types.iter().flat_map(|ty| {
+            let some = if *ty == GgmlType::Q4_K { &shapes[..] } else { &shapes[1..4] };
+            some.iter().map(|shape| (*ty, *shape))
+        });
+        for (ty, (n_in, n_out, n_rows)) in runs {
+            let w = random_blocks(&mut rng, ty, blocks_of(ty, n_in, n_out));
             let x: Vec<f32> = (0..n_in * n_rows).map(|_| rng.activation()).collect();
             let dw = DeviceBuffer::new(device, w.len() as u64).unwrap();
             dw.write(0, &w).unwrap();
@@ -599,7 +609,7 @@ fn matmul_q4k_computes_the_dequantized_product() {
                 kernels
                     .matmul(
                         &stream,
-                        GgmlType::Q4_K,
+                        ty,
                         PrefillPath::Int8,
                         dw.ptr(),
                         dq.ptr(),
@@ -612,15 +622,19 @@ fn matmul_q4k_computes_the_dequantized_product() {
             }
             stream.synchronize().unwrap();
             let have = read_f32(&dy, n_rows * n_out);
-            let dev = deviation(GgmlType::Q4_K, &w, &x, n_in, n_out, n_rows, &have);
+            let dev = deviation(ty, &w, &x, n_in, n_out, n_rows, &have);
             eprintln!(
-                "q4_K matmul {n_out}x{n_in} rows {n_rows} on {}: {}",
+                "{ty} matmul {n_out}x{n_in} rows {n_rows} on {}: {}",
                 device.info().name,
                 dev.describe()
             );
-            assert!(dev.tight < 5e-5, "{n_out}x{n_in} x{n_rows}: {}", dev.describe());
+            assert!(dev.tight < 5e-5, "{ty} {n_out}x{n_in} x{n_rows}: {}", dev.describe());
             if n_out * n_rows >= 16 {
-                assert!(dev.loose_scaled < 0.03, "{n_out}x{n_in} x{n_rows}: {}", dev.describe());
+                assert!(
+                    dev.loose_scaled < 0.03,
+                    "{ty} {n_out}x{n_in} x{n_rows}: {}",
+                    dev.describe()
+                );
             }
         }
     }

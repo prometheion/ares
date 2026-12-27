@@ -36,14 +36,10 @@
 //
 // Built with ARES_NARROW 1 (warp.glsl) the warps are 16 or 8 lanes wide, each with rows of its
 // own, so a workgroup computes 2 or 4 times as many rows. A block may then have more lanes than a
-// warp: a lane takes every WARP-th piece of the row, whichever block it lies in. What a lane loads
-// it uses before it loads more, as far as the loops allow, since these devices have few registers.
+// warp: a lane takes every WARP-th piece of the row, whichever block it lies in. It holds the pieces
+// of its few rows and one row of activations at a time, since these devices have few registers.
 
 #include "warp.glsl"
-
-#ifndef ARES_NARROW_BY_ROW
-#define ARES_NARROW_BY_ROW 1
-#endif
 
 layout(local_size_x = ARES_MMVQ_WARPS * 32) in;
 
@@ -55,6 +51,11 @@ layout(push_constant, std430) uniform Push {
     uint n_in;
     uint n_out;
     uint n_batch;
+#if ARES_NARROW
+    // Where the scales of the first of the rows are: behind the codes of the launch's rows, or of
+    // more, of which the launch takes some.
+    uint64_t scales;
+#endif
 } pc;
 
 // The number of activation rows when the kernel is built for one (ARES_NB, 1 to 8), so
@@ -90,7 +91,11 @@ void main() {
     const uint slot = lane % LANES;
     const uint kb_step = 32 / LANES;
 #endif
+#if ARES_NARROW
+    const uint64_t ad = pc.scales;
+#else
     const uint64_t ad = pc.aq + act_ds_offset(uint64_t(pc.n_batch) * pc.n_in);
+#endif
 
     // The rows past the end of the matrix repeat the last one; their results are
     // not written.
@@ -111,34 +116,17 @@ void main() {
     for (uint piece = lane; piece < pieces; piece += WARP) {
         const uint kb = piece / LANES;
         const uint slot = piece % LANES;
-        if (ARES_NARROW_BY_ROW != 0 && SPEC_BATCH <= ROWS) {
-            // The activations of the few rows stay, the weights go row by row.
-            A a[NB];
-            [[unroll]] for (uint b = 0; b < NB; b++) {
-                a[b] = load_a(
-                    pc.aq + uint64_t(b) * pc.n_in + uint64_t(kb) * BLOCK_VALUES,
-                    ad + 8 * (uint64_t(b) * groups_per_row + uint64_t(kb) * (BLOCK_VALUES / 32)),
-                    slot);
-            }
+        W wr[ROWS];
+        [[unroll]] for (uint r = 0; r < ROWS; r++) {
+            wr[r] = load_w(wrow[r] + uint64_t(kb) * BLOCK_BYTES, slot);
+        }
+        [[unroll]] for (uint b = 0; b < NB; b++) {
+            const A a = load_a(
+                pc.aq + uint64_t(b) * pc.n_in + uint64_t(kb) * BLOCK_VALUES,
+                ad + 8 * (uint64_t(b) * groups_per_row + uint64_t(kb) * (BLOCK_VALUES / 32)),
+                slot);
             [[unroll]] for (uint r = 0; r < ROWS; r++) {
-                const W w = load_w(wrow[r] + uint64_t(kb) * BLOCK_BYTES, slot);
-                [[unroll]] for (uint b = 0; b < NB; b++) {
-                    dot_acc(acc[r][b], w, a[b]);
-                }
-            }
-        } else {
-            W wr[ROWS];
-            [[unroll]] for (uint r = 0; r < ROWS; r++) {
-                wr[r] = load_w(wrow[r] + uint64_t(kb) * BLOCK_BYTES, slot);
-            }
-            [[unroll]] for (uint b = 0; b < NB; b++) {
-                const A a = load_a(
-                    pc.aq + uint64_t(b) * pc.n_in + uint64_t(kb) * BLOCK_VALUES,
-                    ad + 8 * (uint64_t(b) * groups_per_row + uint64_t(kb) * (BLOCK_VALUES / 32)),
-                    slot);
-                [[unroll]] for (uint r = 0; r < ROWS; r++) {
-                    dot_acc(acc[r][b], wr[r], a);
-                }
+                dot_acc(acc[r][b], wr[r], a);
             }
         }
     }

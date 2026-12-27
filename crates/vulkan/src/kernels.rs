@@ -23,8 +23,10 @@ use crate::stream::Stream;
 use crate::weights::{self, Quantized};
 
 mod layout;
+mod paths;
 
 pub use layout::{ActivationForm, Layout, LayoutKernel, LayoutRows, LayoutTable};
+pub use paths::PrefillChoice;
 
 static ADD_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_f32.spv"));
 static ADD_TO_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_to_f32.spv"));
@@ -350,10 +352,11 @@ impl Kernels {
         self.0.prefill.as_ref().is_some_and(|p| p.has_path(path))
     }
 
-    /// Whether [`Kernels::matmul`] has a tensor-core kernel for weights of type `ty` on
-    /// `path` on this device.
+    /// Whether [`Kernels::matmul`] has a kernel for weights of type `ty` on `path` on this
+    /// device: a prompt kernel, or on the int8 path the decode kernels in batches (`paths.rs`).
     pub fn has_matmul(&self, ty: GgmlType, path: PrefillPath) -> bool {
         self.0.prefill.as_ref().is_some_and(|p| p.has_matmul(ty, path))
+            || path == PrefillPath::Int8 && self.decodes_runs(ty).unwrap_or(false)
     }
 
     /// The bytes [`Kernels::prepare_prefill_activations`] writes for `n_rows` rows of
@@ -507,7 +510,12 @@ impl Kernels {
         n_out: u32,
         n_rows: u32,
     ) -> Result<()> {
-        // SAFETY: the caller's guarantee is the one of the function it forwards to.
+        if path == PrefillPath::Int8 && self.decodes_runs(ty)? {
+            let (quantized, limit) = (self.quantized()?, self.grid_limit());
+            // SAFETY: the caller's guarantee is the one of the function it forwards to.
+            return unsafe { quantized.matmul(stream, ty, w, act, y, n_in, n_out, n_rows, limit) };
+        }
+        // SAFETY: as above.
         unsafe {
             self.prefill()?.matmul(
                 stream,

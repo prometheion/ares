@@ -98,9 +98,16 @@ fn a_round_trip_through_the_facade_on_vulkan() {
         let kernels = <ares_vulkan::Kernels as ares_gpu::Kernels<Vulkan>>::load(device).unwrap();
         kernels.tune_layout(GgmlType::Q4_K, 5120, 5120).unwrap();
         if let Ok(path) = kernels.prefill_path_for(GgmlType::Q4_K, Precision::Fast) {
-            let choice = kernels.measure_prefill_path(GgmlType::Q4_K).unwrap();
-            assert!(!choice.measured);
-            assert_eq!(choice.path, path);
+            let choice =
+                ares_gpu::Kernels::<Vulkan>::measure_prefill_path(&kernels, GgmlType::Q4_K)
+                    .unwrap();
+            // Only a device whose decode kernels run in narrow warps measures (Intel's integrated
+            // GPUs), and takes what it measured from then on.
+            assert!(choice.measured || choice.path == path);
+            assert_eq!(
+                kernels.prefill_path_for(GgmlType::Q4_K, Precision::Fast).unwrap(),
+                choice.path
+            );
         }
         assert_eq!(
             <ares_vulkan::Kernels as ares_gpu::Kernels<Vulkan>>::decode_kernel_rows(GgmlType::Q4_K),

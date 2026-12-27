@@ -632,10 +632,14 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         ares_vulkan::Kernels::has_matmul(self, ty, path(p))
     }
 
-    /// The device's path for `precision` (chosen at load by its rates), where `ty` has a tile
+    /// The device's path for `precision` (chosen at load by its rates, or for `ty` by a
+    /// measurement: `ares_vulkan::Kernels::measure_prefill_path`), where `ty` has a tile
     /// kernel of it, and the f16 path where it has none (the int8 tile kernel is Q4_K's only).
     fn prefill_path_for(&self, ty: GgmlType, p: Precision) -> Result<PrefillPath> {
-        let chosen = ares_vulkan::Kernels::prefill_path(self, precision(p))?;
+        let chosen = match p {
+            Precision::Fast => ares_vulkan::Kernels::prefill_choice(self, ty)?.path,
+            Precision::Exact => ares_vulkan::Kernels::prefill_path(self, precision(p))?,
+        };
         if ares_vulkan::Kernels::has_matmul(self, ty, chosen) {
             return Ok(path_back(chosen));
         }
@@ -849,15 +853,20 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
     }
 
     /// Not measured: the device chose its path at load (`Kernels::prefill_path`).
+    /// Measured on a device whose decode kernels run in narrow warps (`kernels/paths.rs`); the
+    /// others choose their path from their rates at load.
     fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice> {
-        crate::Kernels::prefill_choice(self, ty)
+        Ok(choice_back(ares_vulkan::Kernels::measure_prefill_path(self, ty)?))
     }
 
-    /// Vulkan chooses its path from the device's properties at load: never measured.
     fn prefill_choice(&self, ty: GgmlType) -> Result<PrefillChoice> {
-        let path = crate::Kernels::prefill_path_for(self, ty, Precision::Fast)?;
-        Ok(PrefillChoice { ty, measured: false, path, probe_ms: [0.0; 3] })
+        Ok(choice_back(ares_vulkan::Kernels::prefill_choice(self, ty)?))
     }
+}
+
+fn choice_back(c: ares_vulkan::PrefillChoice) -> PrefillChoice {
+    let ares_vulkan::PrefillChoice { ty, measured, path, probe_ms } = c;
+    PrefillChoice { ty, measured, path: path_back(path), probe_ms }
 }
 
 fn vk_dims(d: StepDims) -> ares_vulkan::StepDims {
