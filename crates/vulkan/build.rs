@@ -582,7 +582,7 @@ fn main() {
         fs::write(
             &source,
             format!(
-                "#version 450\n#include \"mmvq_common.glsl\"\n#define EXACT_TY {id}u\n\
+                "#version 450\n#include \"mmvq_common.glsl\"\n#define EXACT_TY {id}\n\
                  #include \"mmvx.glsl\"\n"
             ),
         )
