@@ -44,7 +44,7 @@ downloads none.
   <name>` runs one anew.
 - **A failure** is kept with its output and the run goes on. It is worth more than a fast kernel.
 - **One failure is known** with the Turing paths, on newer cards too: `qwen35_device`'s
-  `a_draft_window_and_its_commit_equal_the_direct_steps` in about one run of three, with `Fast:` and
+  `a_draft_window_and_its_commit_equal_the_direct_steps` in 8 of 20 runs, with `Fast:` and
   numbers up to 0.105 against a limit of 0.1. It comes when the kernels measured at load for one
   row and for a window are different ones, which round differently. Without the Turing paths the
   numbers reach 0.093. Larger numbers, or `Exact:`, would be a fault.
