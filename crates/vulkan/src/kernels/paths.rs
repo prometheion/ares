@@ -114,7 +114,7 @@ impl Kernels {
         const COLUMNS: u32 = 4096;
         const BYTES: u64 = 24 << 20;
         const MOST_ROWS_OUT: u64 = 8192;
-        const ROWS: u32 = 48;
+        const ROWS: u32 = 64;
         const ROUNDS: usize = 3;
 
         let device = self.device();

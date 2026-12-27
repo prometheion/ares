@@ -108,7 +108,7 @@ const NARROW_ROWS: u32 = 4;
 /// The decode kernels in narrow warps for many rows, `mmvq_<type>_run<n>x<rows>`: the activation rows of a
 /// launch, and the output rows of a warp, fewer the more of the others there are, since a lane keeps
 /// a sum of each pair. A weight is decoded once for all rows of a launch.
-const RUNS: [(u32, u32); 4] = [(16, 2), (16, 4), (24, 2), (12, 4)];
+const RUNS: [(u32, u32); 2] = [(16, 2), (16, 4)];
 
 /// The output rows a narrow warp of the weight kernel `name` computes; `ARES_NARROW_ROWS=n` gives
 /// every weight kernel `n`, for measuring.
