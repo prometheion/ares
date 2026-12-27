@@ -22,8 +22,18 @@ design changes 17 of the 36, and one passes 64 (IQ2_S at 2 rows, 70); of the man
 the cards decides.
 
 The code behind the loops grows by 210 to 240 instructions a decode kernel (counted in four of
-them). The two many-row modules grow from 0.83 to 1.15 MB and from 2.39 to 3.03 MB a class; the
-epilogue is unrolled twice there, which can be undone where it does not pay.
+them). The compiled modules of the build that has the forms (2026-12-27, against `d0c2ab5a`), in MB:
+
+| Module | Class 89 before | after | Class 120 before | after |
+| --- | --- | --- | --- | --- |
+| `experts` | 5.91 | 6.29 | 7.06 | 8.74 |
+| `expertrows` | 0.84 | 1.16 | 0.99 | 1.39 |
+| `expertrows_k` | 2.40 | 3.03 | 2.51 | 3.33 |
+| `layers` | 0.87 | 0.89 | 1.11 | 1.13 |
+
+That is 1.4 MB of code more for class 89 and 2.9 MB for class 120. The server's binary for classes 86
+and 89 with Vulkan grows from 234 to 244 MB. The epilogue is unrolled twice in the many-row kernels,
+which can be undone where it does not pay.
 
 ## Mistral 5 Nano's router and hidden values
 
