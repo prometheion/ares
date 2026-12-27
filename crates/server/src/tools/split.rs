@@ -592,6 +592,20 @@ impl CallSplitter {
         false
     }
 
+    /// The tool of the request a call of `name` is for. Where no rule binds the reply a model may
+    /// put a namespace it made up before the name: Muse Glimmer, whose template shows it calls of
+    /// `example_tool_name_1.example_function_name_1`, now and then writes `bash.bash` for `bash`.
+    /// So a name that no tool has is read as what stands behind its last dot, when that is a tool.
+    /// Any other name stays as it is, a tool's name with a dot in it first of all.
+    fn offered<'a>(&self, name: &'a str) -> &'a str {
+        match name.rsplit_once('.') {
+            Some((_, bare)) if !self.tools.contains_key(name) && self.tools.contains_key(bare) => {
+                bare
+            }
+            _ => name,
+        }
+    }
+
     fn name(&mut self, parts: &mut Vec<Part>) -> bool {
         let open = self.format.after_trigger().to_owned();
         let trigger = self.format.trigger().to_owned();
@@ -619,7 +633,7 @@ impl CallSplitter {
                 }
             }
         }
-        let name = self.buffer[open.len()..open.len() + len].to_owned();
+        let name = self.offered(&self.buffer[open.len()..open.len() + len]).to_owned();
         self.buffer.drain(..after);
         self.schema = self.tools.get(&name).cloned();
         let index = self.calls;

@@ -554,6 +554,20 @@ layout and belongs to neither.
   not returned. llama-server and OpenAI do the same. A stop string that cuts a call gives the same
   call with `tool_calls` as the reason, as llama-server does.
 
+**A namespace the model made up.** Where no rule binds the name (a channeled template), it is what the
+model wrote. Muse Glimmer's template shows it calls of
+`example_tool_name_1.example_function_name_1`, and it now and then puts a namespace before the
+name of a tool that has none (`bash.bash`). `CallSplitter::offered` settles the name, for every
+API, before the call goes out:
+
+1. a name of a tool of the request stays, with or without a dot, also where the part behind its
+   dot is another tool;
+2. else, when what stands behind the last dot is the name of a tool, the call is that tool's;
+3. any other name goes on as it is.
+
+The tool found gives the schema the arguments are typed by. The rule is no option and asks for no
+template: where the grammar binds the name, it is always a tool's.
+
 **A call that drifted from the format** (row T05 of the
 [feature checklist](../studies/feature-checklist.md); `tools/recover.rs`). Where no rule binds (with
 `auto`, before the marker) a model may skip the marker and write `<function=NAME>` and its

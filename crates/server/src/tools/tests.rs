@@ -837,3 +837,73 @@ fn the_tagged_form_has_no_json_drift() {
     sorted.take(splitter.finish());
     assert_eq!((sorted.calls.len(), sorted.content.as_str()), (0, BARE));
 }
+
+/// The form of Muse Glimmer's calls.
+fn channel_format() -> ToolFormat {
+    ToolFormat {
+        call_open: "<atem:function_calls>\n<atem:invoke name=\"".into(),
+        name_close: "\">\n".into(),
+        param_open: "<atem:parameter name=\"".into(),
+        key_close: "\">".into(),
+        param_close: "</atem:parameter>\n".into(),
+        call_close: "</atem:invoke>\n</atem:function_calls>".into(),
+        before_calls: String::new(),
+        between_calls: String::new(),
+    }
+}
+
+/// What a call of `name` with the argument `text` 5 comes to, when the request offers `tools`,
+/// each with a text that is a string.
+fn called(name: &str, tools: &[&str]) -> (String, String, String) {
+    let schema: Json =
+        serde_json::from_value(json!({"properties": {"text": {"type": "string"}}})).unwrap();
+    let tools: HashMap<_, _> =
+        tools.iter().map(|name| ((*name).to_owned(), schema.clone())).collect();
+    let text = format!(
+        "<atem:function_calls>\n<atem:invoke name=\"{name}\">\n<atem:parameter \
+         name=\"text\">5</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+    );
+    let whole = {
+        let mut splitter =
+            CallSplitter::new(channel_format(), tools.clone(), true, "call_".into());
+        let mut sorted = Sorted::default();
+        sorted.take(splitter.push(&text));
+        sorted.take(splitter.finish());
+        sorted
+    };
+    for cut in every_cut(&text) {
+        let mut splitter =
+            CallSplitter::new(channel_format(), tools.clone(), true, "call_".into());
+        let mut sorted = Sorted::default();
+        sorted.take(splitter.push(&text[..cut]));
+        sorted.take(splitter.push(&text[cut..]));
+        sorted.take(splitter.finish());
+        assert_eq!(sorted, whole, "cut at {cut}");
+    }
+    assert_eq!((whole.content.as_str(), whole.calls.len()), ("", 1));
+    calls(&whole).remove(0)
+}
+
+/// A namespace the model made up goes: the call is one of the tool behind the last dot, with the
+/// arguments of its schema.
+#[test]
+fn a_made_up_namespace_is_taken_off_the_name_of_a_tool() {
+    for name in ["bash", "bash.bash", "functions.bash", "tool.bash", "default.tools.bash"] {
+        assert_eq!(called(name, &["bash", "read"]), call("bash", "{\"text\":\"5\"}"), "{name}");
+    }
+}
+
+/// A name with a dot the client offers is that tool, also beside a tool of its bare name; and a
+/// name the request does not know stays as the model wrote it.
+#[test]
+fn a_namespace_the_client_offers_stays_and_so_does_an_unknown_name() {
+    let offered = ["shell.bash", "bash", "files.read"];
+    for name in ["shell.bash", "bash", "files.read"] {
+        assert_eq!(called(name, &offered), call(name, "{\"text\":\"5\"}"));
+    }
+    // Without a schema the value is the JSON it reads as.
+    for name in ["read", "files.write", "bash.", ".", "bash.run", "Bash"] {
+        assert_eq!(called(name, &offered), call(name, "{\"text\":5}"), "{name}");
+    }
+    assert_eq!(called("other.bash", &offered), call("bash", "{\"text\":\"5\"}"));
+}

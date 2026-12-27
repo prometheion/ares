@@ -699,3 +699,53 @@ async fn tool_count_and_total_schema_size_are_bounded() {
     assert_eq!(error["param"], "tools", "{error}");
     assert!(error["message"].as_str().unwrap().contains("bytes of JSON"), "{error}");
 }
+
+/// Muse Glimmer's template shows the model calls with a namespace, and the model now and then
+/// makes one up (`get_weather.get_weather`): the call reaches the client under the tool's name
+/// with the arguments typed by its schema (a city of digits stays a string), on every API, whole
+/// and streamed. No rule binds such a
+/// reply, so the name is as the model wrote it.
+#[tokio::test]
+async fn a_namespace_the_model_made_up_does_not_reach_the_client() {
+    let said = " to=self<|message|>I look.<|eom|><|start|>assistant to=get_weather.get_weather\
+                <|message|><atem:function_calls>\n<atem:invoke name=\"get_weather.get_weather\">\n\
+                <atem:parameter name=\"city\">50667</atem:parameter>\n\
+                <atem:parameter name=\"days\">3</atem:parameter>\n\
+                </atem:invoke>\n</atem:function_calls><|eot|>";
+    let format = ChatFormat {
+        thinking: Some(channel_thinking()),
+        tools: Some(channel_tools()),
+        system_first: true,
+    };
+    let user = json!([{"role": "user", "content": "How is the weather in Köln?"}]);
+    let schema = &tools()[0]["function"]["parameters"];
+    let requests = [
+        (CHAT, json!({"messages": user, "tools": tools()})),
+        (
+            "/v1/messages",
+            json!({"messages": user, "max_tokens": 100,
+                "tools": [{"name": "get_weather", "input_schema": schema}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"input": user,
+                "tools": [{"type": "function", "name": "get_weather", "parameters": schema}]}),
+        ),
+    ];
+    for (path, request) in requests {
+        for stream in [false, true] {
+            let (_, app) = serve(says(said, 7, FinishReason::Stop), format.clone()).await;
+            let body = merged(request.clone(), json!({"model": "mock", "stream": stream}));
+            let response = post(&app, path, &body).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let answer = body_text(response).await;
+            assert!(answer.contains(r#""name":"get_weather""#), "{path} {stream}: {answer}");
+            assert!(!answer.contains("get_weather.get_weather"), "{path} {stream}: {answer}");
+            assert!(!answer.contains("atem"), "{path} {stream}: {answer}");
+            if !stream {
+                let plain = answer.replace('\\', "");
+                assert!(plain.contains(r#""city":"50667","days":3"#), "{path}: {answer}");
+            }
+        }
+    }
+}
