@@ -47,11 +47,16 @@ downloads none.
   (`qwen35_mtp_runtime`), and those that test how requests are served or how the kernels are called
   (`qwen35_decisions`, `qwen35_wire`, all of `ares-gpu` and `ares-runtime`).
 - **A failure** is kept with its output and the run goes on. It is worth more than a fast kernel.
-- **One failure is known** with the Turing paths, on newer cards too: `qwen35_device`'s
-  `a_draft_window_and_its_commit_equal_the_direct_steps` in 8 of 20 runs, with `Fast:` and
-  numbers up to 0.105 against a limit of 0.1. The likely cause, not proven: one row and a window
-  take different kernels, by what was measured at load, and those round differently. Without the
-  Turing paths the numbers reach 0.093. Larger numbers, or `Exact:`, would be a fault.
+- **Two failures are known** with the Turing paths, on newer cards too. Others would be news.
+  - `qwen35_device`'s `a_draft_window_and_its_commit_equal_the_direct_steps` in 8 of 20 runs, with
+    `Fast:` and numbers up to 0.105 against a limit of 0.1. The likely cause, not proven: one row and
+    a window take different kernels, by what was measured at load, and those round differently.
+    Without the Turing paths the numbers reach 0.093. Larger numbers, or `Exact:`, would be a fault.
+  - `qwen4_dense_mtp`'s
+    `the_dense_pipelines_block_drafts_what_the_reference_drafts_after_the_models_steps` in every run
+    (10 of 10, and 0 of 10 without the Turing paths): at `prompt 191, cell 200, link 3` one draft of
+    32 is another than the reference's, 0.261 of the logits' RMS behind it against a limit of 0.1.
+    The cause is not known. A draft is verified by the model, so a wrong one costs time, not text.
 - **Other branches:** the script takes each bench's options from the checkout, so it runs on
   `dev/0.2` too.
 - **The zip** has no user name, host name, serial number, key or token, and of a folder only its last
