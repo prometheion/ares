@@ -127,6 +127,9 @@ fn weights(shape: &MatrixShape) -> f64 {
     f64::from(shape.1) * f64::from(shape.2)
 }
 
+/// The kernels that measured them, and the matrices that [`gaining`] finds.
+type Gaining<B> = (<B as Gpu>::Kernels, Vec<MatrixShape>);
+
 /// The matrices of `all` whose products a wide step makes faster on `device`, where they are
 /// enough of the weights: those that [`served`] finds, without the ones that take the FP4 products
 /// in a step of `rows` rows (measured here, once a process). FP4 decodes nothing, so it is as fast
@@ -135,7 +138,7 @@ fn gaining<B: Gpu>(
     all: &[MatrixShape],
     device: &B::Device,
     rows: u32,
-) -> Result<Option<(B::Kernels, Vec<MatrixShape>)>, ModelError> {
+) -> Result<Option<Gaining<B>>, ModelError> {
     let Some(served) = served::<B>(all, device).filter(|_| rows < WIDE_ROWS) else {
         return Ok(None);
     };
