@@ -19,12 +19,12 @@
 #if ARES_HIP
 // AMD: a block has 64 KB of shared memory, NVIDIA's large f16 tiles take 72 (AMD_F16_LARGE in
 // src/kernels.rs).
-#define ARES_MM_F16_LARGE(NAME, T) ARES_MM_KERNEL(NAME, 256, 1, ares_mm_f16, T, 64, 128, 2, 4, 64, __half)
+#define ARES_MM_F16_LARGE(NAME, T) ARES_MM_KERNEL_F16(NAME, 256, 1, T, 64, 128, 2, 4, 64)
 #else
-#define ARES_MM_F16_LARGE(NAME, T) ARES_MM_KERNEL(NAME, 512, 1, ares_mm_f16, T, 128, 128, 4, 4, 64, __half)
+#define ARES_MM_F16_LARGE(NAME, T) ARES_MM_KERNEL_F16(NAME, 512, 1, T, 128, 128, 4, 4, 64)
 #endif
-#define ARES_MM_F16_MEDIUM(NAME, T) ARES_MM_KERNEL(NAME, 128, 2, ares_mm_f16, T, 64, 64, 2, 2, 64, __half)
-#define ARES_MM_F16_SMALL(NAME, T) ARES_MM_KERNEL(NAME, 128, 3, ares_mm_f16, T, 64, 32, 2, 2, 64, __half)
+#define ARES_MM_F16_MEDIUM(NAME, T) ARES_MM_KERNEL_F16(NAME, 128, 2, T, 64, 64, 2, 2, 64)
+#define ARES_MM_F16_SMALL(NAME, T) ARES_MM_KERNEL_F16(NAME, 128, 3, T, 64, 32, 2, 2, 64)
 
 // The f16 variant with f16 accumulation, flushed to f32 every ARES_MM_FLUSH mma of 16
 // values of K (see mm.cuh): ares_mm_h<|m|s>_<type>. The GeForce cards run it at twice
@@ -37,7 +37,7 @@
 #define ARES_MM_H_MEDIUM(NAME, T)
 #define ARES_MM_H_SMALL(NAME, T)
 #else
-#define ARES_MM_H_LARGE(NAME, T) ARES_MM_KERNEL(NAME, 512, 1, ares_mm_f16, T, 128, 128, 4, 4, 64, __half, ARES_MM_FLUSH)
-#define ARES_MM_H_MEDIUM(NAME, T) ARES_MM_KERNEL(NAME, 128, 2, ares_mm_f16, T, 64, 64, 2, 2, 64, __half, ARES_MM_FLUSH)
-#define ARES_MM_H_SMALL(NAME, T) ARES_MM_KERNEL(NAME, 128, 3, ares_mm_f16, T, 64, 32, 2, 2, 64, __half, ARES_MM_FLUSH)
+#define ARES_MM_H_LARGE(NAME, T) ARES_MM_KERNEL_F16(NAME, 512, 1, T, 128, 128, 4, 4, 64, ARES_MM_FLUSH)
+#define ARES_MM_H_MEDIUM(NAME, T) ARES_MM_KERNEL_F16(NAME, 128, 2, T, 64, 64, 2, 2, 64, ARES_MM_FLUSH)
+#define ARES_MM_H_SMALL(NAME, T) ARES_MM_KERNEL_F16(NAME, 128, 3, T, 64, 32, 2, 2, 64, ARES_MM_FLUSH)
 #endif

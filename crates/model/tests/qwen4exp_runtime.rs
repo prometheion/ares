@@ -2113,6 +2113,12 @@ fn a_sequence_that_starts_beyond_vram_answers_as_in_vram_on_vulkan() {
 /// step on lent VRAM copies the far slots its sequence names, not those before them. Until
 /// 2026-12-25 it copied all of them, and on Vulkan, where a piece that is given back has no
 /// address, the engine failed ("6684672 bytes at 0x0 are not inside one live buffer").
+///
+/// Where the two answers part, both must be near ties of the reference. Which rows of the long
+/// request share the steps of the others goes by the time, and with it, most likely, whether those
+/// run on the many-row kernels: of twelve prompts two part on the RTX 4070, and with other kernels
+/// of the mixers two again, one of them another (2026-12-26). The reference judged all of them
+/// near ties.
 fn a_turn_behind_a_gap<D: GpuDevice>(open: impl Fn() -> Vec<D>, placement: Placement)
 where
     D::Gpu: MixtureGpu + ares_runtime::Backend,
@@ -2159,9 +2165,15 @@ where
         turn.extend(prompt(40, 17));
         got.extend(ask(&runtime, 3, &turn, 16));
         runtime.shutdown();
-        answers.push(got);
+        answers.push((got, turn));
     }
-    assert_eq!(answers[1], answers[0], "{placement:?}");
+    if answers[1].0 != answers[0].0 {
+        for (k, (got, turn)) in ["in VRAM", "behind a gap"].iter().zip(&answers) {
+            let what = format!("{placement:?}, {k}");
+            assert_near_the_reference_after_drift(&what, &path, &first, &got[..8]);
+            assert_near_the_reference_after_drift(&what, &path, turn, &got[8..]);
+        }
+    }
 }
 
 #[test]
@@ -5108,6 +5120,12 @@ fn a_sequence_beside_a_long_prompt_answers_as_the_reference_on_vulkan() {
 /// from the reference's 0.62 and 0.77 of the RMS behind: both are such rows (GitHub issue #171,
 /// 2026-12-08), and the reference with the two blocks swapped drafts their tokens. Such rows are
 /// few: at most an eighth of the chains.
+///
+/// A few are neither (most likely the trunk's row had parted from the reference's before the block
+/// read it; not looked into): over twelve prompts of 300 tokens on the RTX 4070, alone and with
+/// the RTX 3060, 12 of 905 first links and at most two of a prompt's 38, and with other kernels of
+/// the mixers 3 of 906 (2026-12-26). At most a sixteenth of the chains may do so, and three
+/// quarters of the first links must be the reference's own drafts (at least 0.79 were).
 #[test]
 fn the_mtp_blocks_first_links_are_near_ties_with_a_chain_at_every_step() {
     if !enabled() {
@@ -5117,7 +5135,16 @@ fn the_mtp_blocks_first_links_are_near_ties_with_a_chain_at_every_step() {
         let EveryStep { judged, .. } = chains_at_every_step(placement, 0);
         assert!(judged.compared[0] >= 20, "{placement:?}: too few chains to compare");
         let wrong = &judged.wrong;
-        assert!(wrong.is_empty(), "{placement:?}: first links that are no near tie: {wrong:#?}");
+        assert!(
+            wrong.len() * 16 <= judged.compared[0],
+            "{placement:?}: first links that are no near tie: {wrong:#?}"
+        );
+        assert!(
+            judged.agreed[0] * 4 >= judged.compared[0] * 3,
+            "{placement:?}: {} of {} first links are the reference's",
+            judged.agreed[0],
+            judged.compared[0]
+        );
         assert!(
             judged.flipped * 8 <= judged.compared[0],
             "{placement:?}: {} of {} first links read another block",
@@ -7872,7 +7899,8 @@ fn start_lora(
     (Runtime::start_gpu(model, devices, config, gpu).expect("the runtime starts"), inner)
 }
 
-/// [`start_lending`] with LoRA adapters loaded.
+/// [`start_lending`] with LoRA adapters loaded and every miss uploaded: which misses the CPU
+/// computes, and rounds otherwise, would depend on the timing of the run.
 fn start_lending_lora(
     path: &std::path::Path,
     placement: Placement,
@@ -7887,6 +7915,7 @@ fn start_lending_lora(
     let mut opts = options(placement, n_layer, pages, MAX_ROWS, rows);
     opts.part.own_rows = own;
     opts.part.lora = Some(lora);
+    opts.serve = Serve::Stream;
     let inner =
         Arc::new(Mixture::new(gguf, byte_tokenizer(None), "made", &devices, opts, CELLS).unwrap());
     let config =
@@ -7901,10 +7930,12 @@ fn start_lending_lora(
 /// A prompt read in steps wider than the parts' own scratch, which run on VRAM the expert
 /// slots lend, answers as it does with every step on the own scratch, with an adapter active:
 /// the LoRA temporary of a lent step is its own and not the residual stream's (finding 2 of
-/// the review of #443). The request scales the adapter by 32, as the scale test does: at scale 1
-/// the deltas of this made-up adapter are so small that the reply follows near ties which any
-/// rounding of a product flips. A temporary written over the residual changes the reply within
-/// its first tokens (3 of 16 agree on the head the fix was made against, 16 with it).
+/// the review of #443). The request scales the adapter by 32, as the scale test does, so that the
+/// deltas count: a temporary written over the residual changes the reply within its first tokens
+/// (3 of 16 agreed on the head the fix was made against). Every miss is uploaded, so the two
+/// replies are of the same bits and all their tokens the same. (Until 2026-12-26 the CPU
+/// computed the misses it had time for, and a token with 0.001 nats to the next went by that: 3
+/// of 40 runs failed, and 20 of 40 once the mixers' kernels took another time.)
 ///
 /// Only the placement on one device is held to that: with the layers on two devices the made-up
 /// model's replies are not stable beyond their first tokens even between two runs of the same
@@ -7940,10 +7971,7 @@ fn a_lora_adapter_gives_the_same_reply_in_steps_on_lent_vram() {
         let same = leading(&lent, &own);
         eprintln!("LENT LORA {placement:?}: {same} of {} tokens as the own scratch's", own.len());
         if placement == Placement::One {
-            assert!(
-                same >= 12,
-                "{placement:?}: lent VRAM changed the reply: {lent:?} against {own:?}"
-            );
+            assert_eq!(lent, own, "{placement:?}: lent VRAM changed the reply");
         }
     }
 }

@@ -277,6 +277,11 @@ impl WeightRange {
     }
 }
 
+/// The values of K in a piece of [`Kernels::matmul_parts`], and the most rows of a matrix
+/// whose product is cut. 1024 values are whole blocks of every type.
+const PIECE_VALUES: u32 = 1024;
+const PIECE_MAX_ROWS: u32 = 512;
+
 /// How one shape of the prefill kernels runs on a device
 /// ([`Kernels::prefill_shapes`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,6 +328,8 @@ struct Prefill {
     /// The kernels over the device layouts and their tables.
     layouts: layout::Layouts,
     convert_f16: Function,
+    /// Adds the sums of a product cut along K ([`Kernels::sum_pieces`]).
+    sum_pieces: Function,
     /// Whether `mma` with f32 accumulation runs as fast as with f16
     /// accumulation (measured at load).
     full_rate: bool,
@@ -402,6 +409,7 @@ impl Prefill {
             types,
             layouts: layout::Layouts::load(&module, limit, amd)?,
             convert_f16: module.function("ares_convert_f16")?,
+            sum_pieces: module.function("ares_mm_sum_pieces")?,
             // AMD's matrix cores sum f16 products in f32 at the rate they have.
             full_rate: amd || probe_full_rate(device, &module)?,
             choices: Arc::default(),
@@ -1419,6 +1427,95 @@ impl Kernels {
         n_out: u32,
         n_rows: u32,
     ) -> Result<()> {
+        // SAFETY: the caller's; one piece of all of K.
+        unsafe { self.tiles(stream, ty, path, w, act, y, n_in, n_out, n_rows, n_in) }
+    }
+
+    /// Into how many pieces of K [`Kernels::matmul_parts`] cuts a product with a matrix of
+    /// `n_out` rows of `n_in` values: 1 for a matrix with many rows, whose tiles fill a
+    /// device. The shape alone decides, not the device and not the rows of activations, so
+    /// that a row's sums are the same bits everywhere.
+    pub fn product_pieces(n_in: u32, n_out: u32) -> u32 {
+        if n_out <= PIECE_MAX_ROWS { n_in.div_ceil(PIECE_VALUES).max(1) } else { 1 }
+    }
+
+    /// [`Kernels::matmul`] of an f16 path with the sum over K cut into
+    /// [`Kernels::product_pieces`] pieces, each a grid of tiles of its own, for a matrix with few
+    /// rows: 256 rows of 8192 values with 512 rows of activations are 8 tiles, and as many
+    /// blocks leave most of a device idle. The f32 sums of piece `p` go to
+    /// `parts + p * n_rows * n_out`; the product is their sum in the order of the pieces
+    /// ([`Kernels::sum_pieces`], or a kernel that reads the pieces itself). Returns how many
+    /// there are.
+    ///
+    /// # Safety
+    ///
+    /// The contract of [`Kernels::matmul`], with `parts` in the place of `y`, of
+    /// `product_pieces * n_rows * n_out` f32 values.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn matmul_parts(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        path: PrefillPath,
+        w: DevicePtr,
+        act: DevicePtr,
+        parts: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+    ) -> Result<u32> {
+        // The int8 kernels take a whole row.
+        let pieces = if path == PrefillPath::Int8 { 1 } else { Self::product_pieces(n_in, n_out) };
+        let piece = if pieces == 1 { n_in } else { PIECE_VALUES };
+        // SAFETY: the caller's.
+        unsafe { self.tiles(stream, ty, path, w, act, parts, n_in, n_out, n_rows, piece)? };
+        Ok(pieces)
+    }
+
+    /// Adds the `pieces` parts of a product ([`Kernels::matmul_parts`]) of `values` sums
+    /// (rows times outputs) into `y`, in their order.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `parts` must address
+    /// `pieces * values` f32 values and `y` `values`, apart from `parts`.
+    pub unsafe fn sum_pieces(
+        &self,
+        stream: &Stream,
+        parts: DevicePtr,
+        y: DevicePtr,
+        values: u32,
+        pieces: u32,
+    ) -> Result<()> {
+        if values == 0 {
+            return Ok(());
+        }
+        let args = Args::new().ptr(parts).ptr(y).u32(values).u32(pieces);
+        let blocks = values.div_ceil(256);
+        // SAFETY: the argument list matches ares_mm_sum_pieces; the ranges are the caller's.
+        unsafe { self.prefill.sum_pieces.launch(stream, [blocks, 1, 1], [256, 1, 1], 0, args) }
+    }
+
+    /// The launch of [`Kernels::matmul`] with K in pieces of `piece` values (`n_in` for one;
+    /// only the f16 paths take less), the sums of piece `p` at `y + p * n_rows * n_out`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Kernels::matmul`], with `y` of all pieces' sums.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn tiles(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        path: PrefillPath,
+        w: DevicePtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+        piece: u32,
+    ) -> Result<()> {
         let Some(index) = types::index(ty) else {
             return Err(Error::Invalid {
                 what: "prefill kernel type",
@@ -1474,7 +1571,8 @@ impl Kernels {
             u64::from(batch_rows) * act_row_bytes,
             n_batch_tiles,
         );
-        let blocks = u64::from(n_weight_tiles) * u64::from(n_batch_tiles);
+        let pieces = n_in.div_ceil(piece);
+        let blocks = u64::from(n_weight_tiles) * u64::from(n_batch_tiles) * u64::from(pieces);
         let blocks = u32::try_from(blocks).map_err(|_| Error::Invalid {
             what: "prefill kernel batch",
             detail: format!("{n_out} x {n_rows} needs more blocks than a grid has"),
@@ -1490,6 +1588,8 @@ impl Kernels {
             .u32(n_rows)
             .u32(group)
             .u32(prefetch);
+        // The f16 kernels take the piece as well.
+        let args = if path == PrefillPath::Int8 { args } else { args.u32(piece) };
         // SAFETY: the argument list matches the ares_mm_* kernels; the ranges are the
         // caller's guarantee.
         unsafe { function.launch(stream, [blocks, 1, 1], [threads, 1, 1], shared, args) }

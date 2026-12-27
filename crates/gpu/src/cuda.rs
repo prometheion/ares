@@ -598,6 +598,42 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         }?)
     }
 
+    fn product_pieces(n_in: u32, n_out: u32) -> u32 {
+        ares_cuda::Kernels::product_pieces(n_in, n_out)
+    }
+
+    unsafe fn matmul_parts(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        path: PrefillPath,
+        w: DevicePtr,
+        act: DevicePtr,
+        parts: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+    ) -> Result<u32> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::Kernels::matmul_parts(
+                self, stream, ty, path, w, act, parts, n_in, n_out, n_rows,
+            )
+        }?)
+    }
+
+    unsafe fn sum_pieces(
+        &self,
+        stream: &Stream,
+        parts: DevicePtr,
+        y: DevicePtr,
+        values: u32,
+        pieces: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::sum_pieces(self, stream, parts, y, values, pieces) }?)
+    }
+
     fn has_device_layout(ty: GgmlType, n_in: u32) -> bool {
         ares_cuda::Kernels::has_device_layout(ty, n_in)
     }
@@ -2805,6 +2841,57 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         }?)
     }
 
+    fn reads_wide(hc: u32, n: u32, rank: u32) -> bool {
+        ares_cuda::Q4Kernels::reads_wide(hc, n, rank)
+    }
+
+    unsafe fn wide_read(
+        &self,
+        stream: &Stream,
+        r: DevicePtr,
+        write: Option<(DevicePtr, DevicePtr)>,
+        norm: (DevicePtr, Option<DevicePtr>, DevicePtr),
+        inject: Option<(crate::MixerMatrix, DevicePtr)>,
+        rows: u32,
+        sizes: (u32, u32),
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::wide_read`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::wide_read(self, stream, r, write, norm, inject, rows, sizes, eps)
+        }?)
+    }
+
+    unsafe fn wide_squash(
+        &self,
+        stream: &Stream,
+        parts: (DevicePtr, u32),
+        lo: DevicePtr,
+        lo16: DevicePtr,
+        rows: u32,
+        rank: u32,
+        hc: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::wide_squash`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::wide_squash(self, stream, parts, lo, lo16, rows, rank, hc)
+        }?)
+    }
+
+    unsafe fn wide_mix(
+        &self,
+        stream: &Stream,
+        x16: DevicePtr,
+        gate: DevicePtr,
+        act: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::wide_mix`.
+        Ok(unsafe { ares_cuda::Q4Kernels::wide_mix(self, stream, x16, gate, act, rows, hc, n) }?)
+    }
+
     unsafe fn stream_write(
         &self,
         stream: &Stream,
@@ -2925,8 +3012,8 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         }?)
     }
 
-    fn measure_read(&self, shape: &crate::MixerReadShape) -> Result<crate::ReadChoice> {
-        Ok(ares_cuda::Q4Kernels::measure_read(self, shape)?)
+    fn measure_read(&self, shape: &crate::MixerReadShape, f16: bool) -> Result<crate::ReadChoice> {
+        Ok(ares_cuda::Q4Kernels::measure_read(self, shape, f16)?)
     }
 
     fn read_choices(&self) -> Vec<(crate::MixerReadShape, crate::ReadChoice)> {
