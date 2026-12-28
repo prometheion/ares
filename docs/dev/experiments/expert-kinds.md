@@ -70,9 +70,21 @@ brackets the best and the worst.
 - Every type gives the same bits as on dev/0.2 on the three cards, in both roles, at 1, 2, 4 and 8
   rows and on the four tiles.
 
-The 35B itself (UD-IQ3_XXS, one 5060 Ti, greedy, no drafts, `--ram 24G`, load 0.7 to 4.2), dev/0.2 and
-the branch in turn, before the last of these bounds: reading 32K tokens 2348, 2344, 2396 and 2408
-tokens a second, 64K 2659, 2653, 2656 and 2663; writing behind 64K 88.6, 87.9, 87.8 and 87.1.
+The 35B itself (UD-IQ3_XXS, one 5060 Ti, greedy, no drafts, `--ram 24G`, load 0.2 to 7.3), dev/0.2 and
+the branch in turn, tokens a second:
+
+| | dev/0.2 | branch | dev/0.2 | branch |
+| --- | ---: | ---: | ---: | ---: |
+| Reading 32K, the first prompt after the load | 2397 | 2396 | 2411 | 2391 |
+| Writing behind it | 75.3 | 74.2 | 75.8 | 73.8 |
+| Reading 64K | 2651 | 2653 | 2664 | 2652 |
+| Writing behind it | 86.2 | 87.6 | 87.4 | 88.4 |
+| Writing English, German, code | 97.8, 100.0, 96.2 | 95.6, 99.5, 96.3 | 97.0, 99.4, 96.6 | 96.0, 100.6, 95.4 |
+
+Its logits of 128 rows behind 33 000 tokens, the picks of every step and 64 greedy tokens are those of
+dev/0.2, bit for bit. The CPU's kernels take what they took (`expert_cpu_types`, three rounds in turn
+on the same host's 12 workers: gate and up 0.7 to 0.8 % more in the median of the types, down, whose
+code is the same, -0.8 to 1.6).
 
 ### On Vulkan
 
