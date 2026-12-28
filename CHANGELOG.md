@@ -31,7 +31,7 @@ the release's notes.
 - The JSON log has fields for a load (context, formats, RAM, estimate, devices) and for a request's experts; `/v1/models` says how far a load is (#466, #470, #473)
 - YaRN for a request longer than the model was trained for, where `--max-request-context` allows one (#475)
 - AMD cards through ROCm's HIP with `--backend hip`, in builds with ROCm's compiler; RDNA 3 and RDNA 2 are for testers (#514)
-- Cards of RDNA 4 run through HIP by themselves in such a build, where no other kind of card is beside them: with four agents an RX 9070 XT finishes 1.5 to 1.6 times as many turns a minute as through Vulkan (#0)
+- Cards of RDNA 4 run through HIP by themselves in such a build, where no other kind of card is beside them: with four agents an RX 9070 XT finishes 1.5 to 1.6 times as many turns a minute as through Vulkan (#583)
 - The DFlash2 drafter on Vulkan, beside the model or on a card of its own (#489)
 - Dense models split by layers over several Vulkan cards, also of two vendors (#532)
 - The DFlash2 drafter and the MTP block of a dense model under `--split layer`, on CUDA and Vulkan (#532)
