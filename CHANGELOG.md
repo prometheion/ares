@@ -38,6 +38,7 @@ the release's notes.
 - Chat templates may use most of what other models' templates do (slices with any bounds, `%`, `range`, `strftime_now`, `break`, `set` blocks, many filters), and one that would run without end, fill the memory or crash the server ends with an error (#547)
 - Without `--drafters` the first load measures the MTP block, DFlash2, both and none and keeps the fastest; Muse Glimmer drafts with DFlash2 by default (#519)
 - Models run on an integrated GPU alone through Vulkan, tried on an Intel Arrow Lake: its RAM is counted once, and prompts are read in steps of about 5 s at most, as measured at load (#0)
+- A mixture that fits its cards takes a longer context where the RAM bounds it: experts with a slot in VRAM are no longer booked for the RAM (#0)
 
 ### Performance
 

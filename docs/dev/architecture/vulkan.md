@@ -426,12 +426,13 @@ touched yet).
 the machine has available (ANV: nine tenths of it), and the machine says the same of its RAM. A load
 counts it once: the pool is the smaller of the two, less the machine's headroom. The device's part
 of it is what remains after the host's share, a quarter, or `--ram` where it is named (at most
-half); `--vram` names the device's part itself and the host has the rest (a cap larger than the
-pool is the whole pool). The cap on page-locked memory is worked out twice: before anything is
+half); `--vram` names the device's part itself and the host has the rest, at least an eighth of
+the pool for what the engine page-locks (a cap larger than the pool is the whole pool but for
+that eighth). The cap on page-locked memory is worked out twice: before anything is
 planned, from the model file's size (`HeapCap::of_held`); and from the plan itself, which the
 budget then takes (its weights, step and state, the indexer's keys and the near pages of a dense
-model; a mixture's part less the slots its experts cannot fill, a tenth of the experts counted
-for their rounding). So device and page-locked memory together never pass the pool's bytes, and
+model; a mixture's part less its spare, which is counted from the room the placement leaves the
+experts, a tenth of the experts counted for their rounding). So device and page-locked memory together never pass the pool's bytes, and
 a plan that does not fit is refused at the plan. A mixture whose experts fit the device's part
 has all of them in slots and none in the tier in RAM, which is planned with the experts no slot
 holds. Another device of the same load with a host heap of its own (a discrete card, or a host

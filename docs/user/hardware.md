@@ -143,7 +143,8 @@ it was, and the vendor's code.
 
 The memory of an integrated GPU is the machine's RAM. The plan counts it once: the GPU may take what
 the machine has available but for a quarter, or but for `--ram` where that is named, and what the
-model leaves is for K and V in RAM and the prompt cache. `--vram` caps the GPU's part. A mixture
+model leaves is for K and V in RAM and the prompt cache. `--vram` caps the GPU's part; an eighth of
+the memory always stays for the engine's page-locked part. A mixture
 whose experts fit has all of them there and keeps no copy in RAM. Memory a BIOS sets aside for an
 AMD integrated GPU may not be used, because the machine does not count it as available; that has
 not been tried.
