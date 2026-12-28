@@ -75,6 +75,7 @@ the release's notes.
 - On several cards the first load of a mixture compares all of them, a range of layers on each and the main card alone, and keeps the fastest (#586)
 - Qwen4-35B writes 2 to 6 % faster past the first 2051 tokens on two cards: a step no longer sends the lists the GPU writes itself (#587)
 - Vulkan picks the cells that sparse attention reads 3 to 7 times faster past 131 072 tokens when it writes (#587)
+- Prompts of Qwen4-35B on NVIDIA cards 1.5 % faster: its stream mixers are read in a quarter less time (#589)
 
 ### Bug fixes
 

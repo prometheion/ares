@@ -519,7 +519,8 @@ impl<B: MixtureGpu> Part<B> {
     /// ([`crate::blocks::mixer::Mixer::wide_read`]). The normed streams' f16 rows lie in the scratch
     /// of the float products, the low-rank values' in that of the normed streams' int8 rows,
     /// which no such step writes, and the parts of `down` in that of the gate, which `up` writes
-    /// once they are read. The normed streams' f32 values are made where `down` or `inject` has
+    /// once they are read, where its product does not take the mean along
+    /// ([`ares_gpu::MixerKernels::mixes_in_up`]). The normed streams' f32 values are made where `down` or `inject` has
     /// a LoRA delta, or `down` is no product of the tile kernels.
     ///
     /// # Safety
@@ -538,6 +539,12 @@ impl<B: MixtureGpu> Part<B> {
         let exact = lora(&mixer.down)
             || mixer.inject.as_ref().is_some_and(lora)
             || self.float_tiles(&mixer.down)?.is_none();
+        // A LoRA delta of `up` is added to its product before the mean, and a weight beyond f16
+        // needs the kernel that reads the weights as stored.
+        let sizes = (self.mixer.hc, self.n, self.rank);
+        let mix_in_up = !lora(&mixer.up)
+            && self.float_tiles(&mixer.up)? == Some(PrefillPath::F16)
+            && self.q4.mixer.mixes_in_up(mixer.up.ty, sizes);
         let buffers = Wide {
             xn16: self.at(s.float_f16),
             xn: exact.then_some(xn),
@@ -545,6 +552,7 @@ impl<B: MixtureGpu> Part<B> {
             lo: self.act_values(s.lo, self.rank, rows),
             lo16: self.at(s.xn),
             gate: self.at(s.gate),
+            mix_in_up,
         };
         let product = |which: Product, input: DevicePtr, output: DevicePtr| {
             // The rows' f32 values, as the last section of activations.

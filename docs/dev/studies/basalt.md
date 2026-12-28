@@ -327,9 +327,10 @@ as seconds of a 16K prompt of 7.9 s. All are estimates from the measured kernels
 
 Levers 1 and 2 are built and 3 was tried and dropped (2026-12-26, `blackwell.md`, "The mixers after
 it"): a cold 16K prompt 1 810 to 2 200 tokens/s, four agents 18.8 to 21.2 turns a minute, the mixers of a
-step 1.98 / 3.17 / 4.96 to 1.61 / 1.87 / 2.05 ms. Of lever 1 the fused read is left (one kernel from the write to
-`down`'s input and one from `up` to the gated mean): a read of 512 rows takes 298 us of the 135 estimated
-for Basalt's.
+step 1.98 / 3.17 / 4.96 to 1.61 / 1.87 / 2.05 ms. What was left of lever 1, the fused read (one kernel from the
+write to `down`'s input and one from `up` to the gated mean), is built since 2026-12-28 (`blackwell.md`, "A
+prompt's mixers without the gate in memory"): a read of 512 rows takes 261 instead of 342 us in the 35B, a
+cold 16K prompt gains 1.5 %. The 135 us estimated for Basalt's need its BF16 residual and its FP8 rows.
 
 What moved against the list above:
 
