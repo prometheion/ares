@@ -193,8 +193,10 @@ whole blocks of any drive. The inner width must be a multiple of 64 for the deco
 
 ### The activation behind the loop
 
-A form is two arguments: `act` (SwiGLU, or squared ReLU of a pair of halves) and `clamp`. No
-template and no second kernel. On Vulkan a specialization constant (`PLAIN` in `expert_act.glsl`)
+A form is two arguments: `act` (SwiGLU, or squared ReLU of a pair of halves) and `clamp`. That
+is the rule for every kernel; two exceptions keep the served models' speed. On CUDA ten of the
+many-row kernels have a second form ([below](#what-it-costs-qwen4-and-how-that-is-kept-at-nothing)).
+On Vulkan a specialization constant (`PLAIN` in `expert_act.glsl`)
 says beside them that the activation is SwiGLU without a clamp, so Qwen4's pipelines are what they
 were, and a model with another activation gets pipelines of its own from the same shaders: as push
 constants alone the forms took 1 to 3 % of gate and up there
@@ -207,9 +209,8 @@ constants alone the forms took 1 to 3 % of gate and up there
   branch made `nvcc` lay the loop out anew: some decode kernels grew from 62 to 72 registers and
   from 64 to 123, which leaves fewer blocks on a multiprocessor. So the decode kernel stores the two
   sums in shared memory, and the 32 lanes that quantize the values behind the barrier apply the
-  activation, side by side. The many-row kernel does it in its epilogue, as today. With that one
-  decode kernel of the 36 checked needs a bound on its blocks to stay where it is on classes 86 and
-  89, and one on class 120
+  activation, side by side. The many-row kernel does it in its epilogue, as today. Some kernels need
+  a bound on their blocks to stay as fast as they were
   ([measured](../experiments/expert-kinds.md#what-the-arguments-cost-the-kernels)).
 
 | Path | File | What changes |
@@ -295,7 +296,7 @@ it.
 | --- | --- | --- |
 | Launches, order, record, slot layout, plans, arenas | | the same; `tests/golden/mixture-plans.txt` does not change |
 | Bits | | the same: every new argument has a value that does nothing |
-| Registers | | the same steps, with a bound on the blocks of two kernels (from the compiler, classes 86, 89 and 120) |
+| Registers | | the same steps or fewer blocks where that was measured as fast: a bound on the blocks of some kernels (`ARES_GATE_UP_BLOCKS`, `ARES_ER_GATE_UP_BLOCKS`, by class) |
 | Instructions behind the loop | | about 230 more in a kernel, most of them the second half's, which Qwen4 skips |
 | Code on the card | | the many-row gate and up kernels grow by a quarter to two fifths; the build that lands them states the bytes |
 
@@ -307,10 +308,14 @@ What holds it:
 2. **Speed of the kernels.** `expert_layer_bench` and `expert_rows_bench`, A B A B under the
    exclusive lock, for the types of the 35B's files and of Flash-Next at 1, 2, 4, 8, 64, 512 and
    4096 rows. A kernel that is more than 1 % slower in both rounds gets a bound on its blocks, or
-   the step goes back.
+   the step goes back. The bounds in the tree were chosen from a sweep of every kernel with every
+   bound on the three classes of cards.
 3. **Speed of the model.** The 35B's decode at 64K and a prompt of 32K, A B A B, one card and two.
 4. If a kernel cannot be held, its form becomes a parameter of the template for that kernel alone.
-   That is the only case for a second kernel, and it needs the numbers in the commit.
+   That is the only case for a second kernel, and it needs the numbers in the commit. Ten many-row
+   kernels of 112 are such (`ARES_ER_GATE_UP_TWO`): the one of the usual name computes SwiGLU
+   without a clamp alone, `<name>_any_n<k>` beside it the other activations, from the same source.
+   `ExpertRowKernels` asks the module which it has. AMD's kernels have one form.
 
 ## Tests
 

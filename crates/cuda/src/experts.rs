@@ -46,7 +46,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use ares_core::{ExpertForm, GgmlType};
+use ares_core::{Activation, ExpertForm, GgmlType};
 
 use crate::device::Device;
 use crate::error::{Result, check_align, invalid};
@@ -1558,6 +1558,9 @@ static ROWS_IMAGES: [Image; 5] = [
 /// expert's weights once for more of them.
 pub const ROWS_TILES: [u32; 4] = [8, 16, 32, 64];
 
+/// What the names of the kernels for them end with.
+const ROWS_SUFFIXES: [&str; 4] = ["n1", "n2", "n4", "n8"];
+
 /// Pairs a block of the plan sorts (`ARES_ER_PLAN_THREADS`).
 const ROWS_PLAN_BLOCK: u32 = 1024;
 
@@ -1908,6 +1911,10 @@ pub struct ExpertRowKernels {
     /// tile, for gate and up and for down.
     gate_up: Vec<(u64, [Function; 4])>,
     down: Vec<(u64, [Function; 4])>,
+    /// Per type and tile the gate and up kernel of the activations that are not SwiGLU without a
+    /// clamp, where that of `gate_up` computes nothing else (`ARES_ER_GATE_UP_TWO` in
+    /// `kernels/expertrows_gate_up.cuh`).
+    gate_up_any: Vec<[Option<Function>; 4]>,
     /// Whether these are the kernels for AMD's cards, which stage less in shared memory.
     amd: bool,
     sum_add: Function,
@@ -1922,7 +1929,7 @@ impl ExpertRowKernels {
         // The kernels of one type by tile, each allowed the shared memory `shared` gives.
         let tiled = |module: &Module, name: &str, shared: &dyn Fn(u32) -> u64| {
             let mut functions = Vec::with_capacity(ROWS_TILES.len());
-            for (tile, suffix) in ROWS_TILES.into_iter().zip(["n1", "n2", "n4", "n8"]) {
+            for (tile, suffix) in ROWS_TILES.into_iter().zip(ROWS_SUFFIXES) {
                 let function = module.function(&format!("{name}_{suffix}"))?;
                 let bytes = shared(tile);
                 if bytes > limit {
@@ -1951,12 +1958,22 @@ impl ExpertRowKernels {
             })
         };
         let mut gate_up = Vec::with_capacity(TYPES.len());
+        let mut gate_up_any = Vec::with_capacity(TYPES.len());
         let mut down = Vec::with_capacity(TYPES.len());
         for t in &TYPES {
             let (gate_up_table, down_table) = rows_table_bytes(t);
             let name = format!("ares_er_gate_up_{}", t.ty);
             let shared = |tile| rows_gate_up_shared(gate_up_table, tile, amd);
-            gate_up.push((gate_up_table, tiled(holder(&name)?, &name, &shared)?));
+            let module = holder(&name)?;
+            gate_up.push((gate_up_table, tiled(module, &name, &shared)?));
+            let mut any = [None, None, None, None];
+            for ((any, tile), suffix) in any.iter_mut().zip(ROWS_TILES).zip(ROWS_SUFFIXES) {
+                if let Ok(function) = module.function(&format!("{name}_any_{suffix}")) {
+                    function.allow_dynamic_shared(shared(tile) as u32)?;
+                    *any = Some(function);
+                }
+            }
+            gate_up_any.push(any);
             let name = format!("ares_er_down_{}", t.ty);
             let shared = |tile| rows_down_shared(down_table, tile, amd);
             down.push((down_table, tiled(holder(&name)?, &name, &shared)?));
@@ -1970,6 +1987,7 @@ impl ExpertRowKernels {
             plan_scatter: module.function("ares_er_plan_scatter")?,
             gate_up,
             down,
+            gate_up_any,
             amd,
             sum_add: module.function("ares_er_sum_add")?,
             sum_fold: module.function("ares_er_sum_fold")?,
@@ -2103,8 +2121,13 @@ impl ExpertRowKernels {
         check_align("plan", plan, 16)?;
         check_align("activations", act, 16)?;
         check_align("hidden values", hidden, 16)?;
-        let Some((table, kernels)) = types::index(shape.gate_ty).map(|i| &self.gate_up[i]) else {
+        let Some(ty) = types::index(shape.gate_ty) else {
             return Err(invalid("expert shape", "no many-row kernel for the types".into()));
+        };
+        let (table, kernels) = &self.gate_up[ty];
+        let kernel = match &self.gate_up_any[ty][index] {
+            Some(any) if shape.form.activation != Activation::PLAIN => any,
+            _ => &kernels[index],
         };
         let geometry = || invalid("expert shape", "sizes overflow".into());
         let up_offset =
@@ -2130,7 +2153,7 @@ impl ExpertRowKernels {
         let shared = rows_gate_up_shared(*table, tile, self.amd) as u32;
         // SAFETY: the argument list matches the ares_er_gate_up_* kernels; the ranges
         // are the caller's guarantee.
-        unsafe { kernels[index].launch(stream, grid, [ROWS_THREADS, 1, 1], shared, args) }
+        unsafe { kernel.launch(stream, grid, [ROWS_THREADS, 1, 1], shared, args) }
     }
 
     /// Multiplies the hidden values of every pair of the plan whose expert has an

@@ -89,6 +89,15 @@ struct AresErGateUpBlocks {
         static constexpr int value = BLOCKS;  \
     };
 
+// Whether the kernel of T for items of 8 NB pairs computes SwiGLU without a clamp alone, for one
+// that no bound keeps as fast with the activation as an argument: the other activations have a
+// kernel of their own then, `<prefix>_any_n<NB>` (ARES_ER_GATE_UP_TWO; src/experts.rs takes it
+// where the module has one).
+template <class T, int NB>
+struct AresErPlain {
+    static constexpr bool value = false;
+};
+
 #if !ARES_HIP  // AMD's: hip/expert_rows.cuh, included by expertrows_down.cuh
 // The accumulators of gate and up, times the scales `s` of their columns and the factors `by` of
 // their matrices, to hidden values: of the pair's product with a gate, of each half by itself
@@ -114,12 +123,14 @@ static __device__ __forceinline__ void ares_er_hidden(ACC& acc_g, ACC& acc_u, co
     }
 }
 
-template <class T, int NB, int STAGES>
+// PLAIN: `act` and `clamp` are not read, the activation is SwiGLU without a clamp.
+template <class T, int NB, int STAGES, bool PLAIN>
 static __device__ __forceinline__ void ares_er_gate_up(
     const uint64_t* __restrict__ expert_addr, uint32_t up_offset, uint8_t* plan_bytes, const __half* __restrict__ xh,
     const float* __restrict__ xscale, __half* __restrict__ hidden, float* __restrict__ hscale, uint32_t n_embd, uint32_t n_ff,
     uint32_t n_experts, uint32_t n_pairs, const float4* __restrict__ expert_factors, uint32_t act, float clamp) {
-    const bool gated = act == ARES_ACT_SWIGLU;
+    const bool gated = PLAIN || act == ARES_ACT_SWIGLU;
+    clamp = PLAIN ? INFINITY : clamp;
     constexpr uint32_t NMAX = 8 * NB;
     constexpr uint32_t STAGE_BYTES = NMAX * 256;
     extern __shared__ __align__(16) uint8_t smem[];
@@ -331,8 +342,21 @@ static __device__ __forceinline__ void ares_er_gate_up(
 #define ARES_ER_GATE_UP_KERNEL(NAME, T, NB, STAGES)                                              \
     extern "C" __global__ void __launch_bounds__(ARES_ER_THREADS, AresErGateUpBlocks<T, NB>::value) \
         NAME(ARES_ER_GATE_UP_PARAMS) {                                                           \
-        ares_er_gate_up<T, NB, STAGES>(ARES_ER_GATE_UP_ARGS);                                    \
+        ares_er_gate_up<T, NB, STAGES, AresErPlain<T, NB>::value>(ARES_ER_GATE_UP_ARGS);         \
     }
+// In front of a type's kernels: that of NB blocks is SwiGLU's alone, and this one the others'.
+#define ARES_ER_GATE_UP_TWO(SUFFIX, T, NB, STAGES)                                               \
+    template <>                                                                                  \
+    struct AresErPlain<T, NB> {                                                                  \
+        static constexpr bool value = true;                                                      \
+    };                                                                                           \
+    extern "C" __global__ void __launch_bounds__(ARES_ER_THREADS)                                \
+        ares_er_gate_up_##SUFFIX##_any_n##NB(ARES_ER_GATE_UP_PARAMS) {                           \
+        ares_er_gate_up<T, NB, STAGES, false>(ARES_ER_GATE_UP_ARGS);                             \
+    }
+#else
+// AMD's kernels have one form.
+#define ARES_ER_GATE_UP_TWO(SUFFIX, T, NB, STAGES)
 #endif  // !ARES_HIP
 
 // The gate and up kernels of a type by tile (8 NB pairs): the stages of activations in

@@ -15,11 +15,18 @@
 // of Q2_0: the types of the model the kernels were made for. Every other type, and these in
 // the other role, come through the decoders of the dense tile kernels
 // (expertrows_k.cu, expertrows_i.cu, expertrows_l.cu, expertrows_f.cu).
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 // Measured with the activation as an argument (docs/dev/experiments/expert-kinds.md).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
 ARES_ER_GATE_UP_BLOCKS(ErIQ2XXS, 1, 4)
 ARES_ER_GATE_UP_BLOCKS(ErIQ2XXS, 8, 2)
+#else
+ARES_ER_GATE_UP_BLOCKS(ErIQ2XXS, 1, 2)
+ARES_ER_GATE_UP_BLOCKS(ErIQ1S, 4, 2)
 #endif
+// No bound keeps these as fast with the activation as an argument: SwiGLU without a clamp has them
+// to itself (the same page).
+ARES_ER_GATE_UP_TWO(iq2_xxs, ErIQ2XXS, 4, 3)
+ARES_ER_GATE_UP_TWO(iq1_m, ErIQ1M, 1, 3)
 ARES_ER_GATE_UP_SIZES(ares_er_gate_up_iq2_s, ErIQ2S)
 ARES_ER_GATE_UP_SIZES(ares_er_gate_up_iq2_xxs, ErIQ2XXS)
 ARES_ER_GATE_UP_SIZES(ares_er_gate_up_iq1_m, ErIQ1M)

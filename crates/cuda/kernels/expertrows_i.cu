@@ -5,13 +5,17 @@
 #include "common.cuh"
 #include "expertrows_mm.cuh"
 
-// The blocks a multiprocessor held before the activation was an argument.
+// Measured with the activation as an argument (docs/dev/experiments/expert-kinds.md).
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1200
 ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmIQ3XXS>, 4, 4)
-ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmIQ2XS>, 1, 6)
 ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmIQ2XS>, 4, 4)
 ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmQ20>, 2, 5)
+ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmQ20>, 8, 2)
 #endif
+
+// No bound keeps these as fast with the activation as an argument: SwiGLU without a clamp has them
+// to itself (the same page).
+ARES_ER_GATE_UP_TWO(iq2_xs, ErOfMm<EngMmIQ2XS>, 2, 3)
 
 ARES_ER_MM_TYPE(iq3_s, EngMmIQ3S)
 ARES_ER_MM_TYPE(iq3_xxs, EngMmIQ3XXS)
