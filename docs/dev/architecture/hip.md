@@ -3,8 +3,9 @@
 `ares-cuda` also drives AMD's cards, through the HIP runtime of ROCm 7 and newer (#514). **One card
 has run it, an RX 9070 XT** (RDNA 4), and it computed right; for RDNA 2 and 3 every kernel
 compiles, and those of RDNA 3 have run in an emulator
-([What has been checked](#what-has-been-checked)). The server runs it when `--backend hip`
-or `--devices ROCm0` asks for it; by itself it runs AMD's cards through [Vulkan](vulkan.md). Who has
+([What has been checked](#what-has-been-checked)). In a build with
+kernels for them the server takes HIP by itself for cards of RDNA 4, where it is faster than
+[Vulkan](vulkan.md); the others run through Vulkan unless `--backend hip` or `--devices ROCm0` asks. Who has
 a card finds the steps in [Testing an AMD card through HIP](../hip-testing.md).
 
 ## One crate, one driver table
@@ -34,7 +35,7 @@ call the same functions by other names, and every later change would have to be 
 
 | Matter | On AMD's cards |
 | --- | --- |
-| Choice without `--backend` | `load/devices.rs`, `automatic_backend`: CUDA first, as before; else HIP where Linux knows a card whose target is in `TESTED_GFX`; else Vulkan. **`TESTED_GFX` is empty**: a generation enters it when a self-check passed and a real model ran on a card of it, no slower than through Vulkan. RDNA 4 lacks the last. The reason in the log says what `--backend hip` would try. HIP's library is loaded only for a card of the list, for `--backend hip`, for `--list-devices`, for the self-check and for the message where no backend runs a GPU (`load/no_gpu.rs`, which names HIP only in a build that has it) on a machine with a card this build has kernels for, and never on a machine without an AMD GPU |
+| Choice without `--backend` | `load/devices.rs`, `automatic_backend`: CUDA first, as before; else HIP where Linux knows a card whose target is in `TESTED_GFX`; else Vulkan. **`TESTED_GFX` holds RDNA 4**: a generation enters it when a self-check passed and a real model ran on a card of it, no slower than through Vulkan ([the comparison](../experiments/hip-decode.md#hip-against-vulkan-with-several-agents)). RDNA 3 and 2 have run on no card. The reason in the log says what `--backend hip` would try. HIP's library is loaded only for a card of the list, for `--backend hip`, for `--list-devices`, for the self-check and for the message where no backend runs a GPU (`load/no_gpu.rs`, which names HIP only in a build that has it) on a machine with a card this build has kernels for, and never on a machine without an AMD GPU |
 | Names | `ROCm0`, as llama.cpp's build for HIP names them; the log's backend is HIP |
 | Integrated GPUs | left out beside a card, as on Vulkan (`Gfx::is_integrated`, by the target) |
 | Missing experts in a step | the step is split at each layer's experts, as on Vulkan (`ExpertHandoff::Split`): a kernel must not wait for a word that a copy of another stream writes ([why](#the-experts)) |

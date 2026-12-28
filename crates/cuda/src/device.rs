@@ -73,9 +73,10 @@ pub const BUILT_GFX: &[&str] = include!(concat!(env!("OUT_DIR"), "/gfx.rs"));
 /// The AMD targets, as [`BUILT_GFX`] names them, whose cards have shown that they compute right
 /// through HIP (a passed self-check and a real model on a card of that generation) and no slower
 /// than through Vulkan. The server takes HIP by itself only for these; for the others the
-/// operator names it, and Vulkan runs them otherwise. **None yet**: an RX 9070 XT (RDNA 4)
-/// computes right, its speed beside Vulkan's is not known (#514).
-pub const TESTED_GFX: &[&str] = &[];
+/// operator names it, and Vulkan runs them otherwise. RDNA 4: an RX 9070 XT, 1.5 to 1.6 times
+/// as many turns a minute as through Vulkan with four agents
+/// (`docs/dev/experiments/hip-decode.md`, #514). RDNA 3 and RDNA 2 have run on no card.
+pub const TESTED_GFX: &[&str] = &["gfx12-generic"];
 
 /// Whether this is a test build of the Turing paths (`ARES_CUDA_TURING_PATHS=1`, see
 /// `build.rs`): every class's machine code takes the paths the kernels have for Turing (7.5),

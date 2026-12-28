@@ -15,12 +15,13 @@ Ares's kernels compile for AMD's cards and the server drives them through ROCm's
 | --- | --- |
 | RX 9070 XT (gfx1201), ROCm 10.2, Linux 7.3.8, at `43599a4` (2026-12-24, by a tester) | The self-check passed. Of the tests of step 2, four failed, none for a wrong product: three expected of the card what is not so, and one read an address while the host was writing it, which AMD's kernels no longer do. One never ran, since that fault ended the process: `the_kernels_a_device_chooses_wait_for_missing_and_claimed_experts` (in `t experts`). All others passed. Qwen3.5-0.8B and Qwen4-35B-A3B with its MTP drafter answered as through Vulkan |
 | The same card at `f2184fe` (2026-12-25) | `t gpu`, `t attention` and `t experts` passed, all of each. The 35B through HIP against Vulkan: prompts 2 160 against 1 660 tokens/s, loads 14 against 22 s, decode 52 to 59 against 60 to 70 tokens/s ([why](experiments/hip-decode.md)) |
+| The same card at `b276e40` (2026-12-28) | With four agents 24.7 and 26.6 turns a minute against 16.4 and 16.9 through Vulkan on the 35B, 12.2 against 7.6 on a 27B ([the comparison](experiments/hip-decode.md#hip-against-vulkan-with-several-agents)). HIP is the default for RDNA 4 since |
 
 **What helps most now:**
 
-1. With an RX 9000: the decode of the 35B, which was slower than through Vulkan
-   ([what we found](experiments/hip-decode.md)): [step 7](#7-the-decode-of-the-mixture).
-2. With an RX 7000 or 6000: the steps from the first on.
+1. With an RX 7000 or 6000: the steps from the first on.
+2. With an RX 9000: a dense model's decode, one reply alone, which is about 15 % slower than through
+   Vulkan: step 4 with `ARES_TEST_HIP_GRAPHS=1` and without ([step 6](#6-speed-once-the-answers-are-right)).
 
 **Before you start.**
 

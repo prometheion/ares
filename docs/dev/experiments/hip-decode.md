@@ -163,3 +163,26 @@ servers, each started afresh, three requests each. The decode lines of the step 
   In the runs before it lasted from seconds to minutes.
 
 What was changed for it is in [hip.md](../architecture/hip.md#two-speeds-of-a-step).
+
+## HIP against Vulkan with several agents
+
+2026-12-28, the same tester's RX 9070 XT, `dev/0.2` at b276e408 built for gfx1201, nothing else on the card.
+Four servers in turn (HIP, Vulkan, Vulkan, HIP), `--parallel 4`, each with the same three pieces of work of
+`tools/agent-load.py`: one agent of four turns; one of two turns with 100 000 characters of tool output (prompts of
+34 700 and 25 800 new tokens); four agents of four turns. The 35B in UD-Q4_K_XL with `--context 131072 --ram 20G
+--drafters mtp`, a Qwen3.8-27B in IQ3_XXS with `--context 65536 --drafters none`. Two runs each:
+
+| | 35B, HIP | 35B, Vulkan | 27B, HIP | 27B, Vulkan |
+| --- | ---: | ---: | ---: | ---: |
+| Four agents, turns a minute | 24.70, 26.61 | 16.38, 16.88 | 12.22, 12.23 | 7.56, 7.58 |
+| Four agents, median first token, s | 2.21, 1.85 | 4.59, 4.51 | 9.12, 7.90 | 17.07, 17.21 |
+| Long prompts, median first token, s | 12.85, 12.84 | 16.91, 16.91 | 41.42, 41.58 | 129.40, 129.94 |
+| One agent, turns a minute | 15.04, 15.58 | 10.38, 11.17 | 7.22, 7.17 | 5.09, 5.09 |
+| One reply alone, tokens/s | 86.7, 99.5 | 66.1, 91.8 | 34.2, 34.1 | 40.6, 40.6 |
+
+- The two runs of a backend differ by 7 % at most in all but the last line; the backends by 1.3 to 3.1 times.
+- **The 27B's long prompt is about kernels, not host memory**: its K and V lie in VRAM on both sides. A step of 512
+  rows took 435 ms through HIP at the load and 691 through Vulkan, and later in the run single launches of Vulkan's
+  attention (`attn_item_d256_v16`) took up to 17 ms.
+- **One reply of the 27B is slower through HIP**: 29.6 ms a step against 25.0, with about 1 250 launches in each. On
+  the 0.8B `ARES_TEST_HIP_GRAPHS=1` had won 7 to 10 %; not tried on the 27B.

@@ -68,12 +68,16 @@ was not taken. With `--backend` the message names that backend alone.
 
 ### AMD cards through HIP
 
-**For testers** ([#514](https://github.com/prometheion/ares/issues/514)). AMD's cards run through
-Vulkan. A build with ROCm's compiler also has Ares's CUDA kernels for them, and `--backend hip` (or
-`--devices ROCm0`) runs them through ROCm's HIP. One card has run it, an RX 9070 XT: a dense model
-and Qwen4 35B-A3B answered as through Vulkan. RDNA 3 and RDNA 2 have not run it. The server does
-not choose HIP by itself until a card of that generation has shown that it runs right and no slower
-than through Vulkan; the log says how to try it.
+A build with ROCm's compiler has Ares's CUDA kernels for AMD's cards too, and runs them through
+ROCm's HIP. **Cards of RDNA 4 (RX 9000) take it by themselves** where ROCm's runtime is there: on an
+RX 9070 XT four agents finished 1.5 to 1.6 times as many turns a minute as through Vulkan, with
+Qwen4 35B-A3B and with a 27B ([the comparison](../dev/experiments/hip-decode.md#hip-against-vulkan-with-several-agents)).
+One reply alone of the 27B is written about 15 % slower; `--backend vulkan` takes Vulkan.
+
+**RDNA 3 and RDNA 2 are for testers** ([#514](https://github.com/prometheion/ares/issues/514)): no
+such card has run it, so they run through Vulkan unless `--backend hip` (or `--devices ROCm0`) asks
+for HIP. The log says how to try it. A build without ROCm's compiler runs every AMD card through
+Vulkan.
 
 | What | For HIP |
 | --- | --- |
