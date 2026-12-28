@@ -66,15 +66,20 @@ why: the context wanted and how much of it is in VRAM, and where the VRAM went.
 | RAM | step buffers, then checkpoints | step buffers, then the tier of experts, then the prompt cache ([Host memory](host-memory.md)) |
 | Drafters | the MTP block if the file has one; window 8 | `--drafters` by name or file; window 4, at most 8 ([Speculation](speculation.md)) |
 
-On several devices the first load of a mixture whose options name no split, shares or devices
-compares the ways it could be spread (`cards.rs`): over all the devices as a load chooses, a range
-of layers on each (only where the first puts every device on every layer), and the main device
-alone. Each way's price of a step is measured at load; the cost is the product of a step as wide as
-the sequences at once (at most 8 rows) and the widest step every way measured, and the cheapest way
-is kept that serves no shorter context and whose experts all have a place in VRAM or RAM — where a
-way reads experts from the drive, the prices do not show what their reads cost. The way is kept in
-a `.cards` file in the directory of the usage profiles (`--cache`, else the user's cache directory);
-later loads take it and `--split`, `--shares` or `--devices` skips the comparison.
+On several devices the first start of a mixture whose options name no split, shares or devices
+compares the ways it could be spread (`cards.rs`), before the drafters are compared and without
+them: over all the devices as a load chooses, a range of layers on each (only where the first puts
+every device on every layer), and the main device alone. Each way's price of a step is measured at
+load; the cost is the product of a step as wide as the sequences at once (at most 8 rows) and the
+widest step every way measured, and the cheapest way is kept that serves no shorter context and
+whose experts all have a place in VRAM or RAM — where a way reads experts from the drive, the
+prices do not show what their reads cost, and all the devices stay the way with that reason kept.
+The way is kept in a `.cards` file in the directory of the usage profiles (`--cache`, else the
+user's cache directory), keyed by what changes the answer; later loads take it and `--split`,
+`--shares` or `--devices` skips the comparison, and beside another loaded model the ways are not
+compared. A way that no longer loads, or that now reads the drive, gives way to all the devices for
+good. The prompt cache kept on the SSD belongs to a split, so what was kept under another one is
+not read.
 
 Before a mixture listens, its tiers of experts are filled from the usage profile kept for the
 model file (in `--cache`, else the user's cache directory). Without a profile it reads a short
