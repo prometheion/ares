@@ -65,7 +65,7 @@ use ares_runtime::{DropWatch, Runtime};
 
 pub use devices::list_devices;
 pub(crate) use devices::{
-    DeviceFacts, Held, automatic_backend, bandwidth, fixed_order, native_rates, usable_native,
+    DeviceFacts, Held, backend_of, bandwidth, fixed_order, native_rates, usable_native,
     usable_vulkan,
 };
 pub(crate) use drafters::LIMIT as DRAFTERS_LIMIT;

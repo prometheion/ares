@@ -693,7 +693,7 @@ fn beside_the_drafter(
 /// The backend of a load the operator named none for, and why: CUDA or Vulkan by the CUDA driver
 /// ([`default_backend`]), and in place of Vulkan HIP where every card of the machine is an AMD
 /// card of a generation it was tested on ([`with_amd_cards`]). HIP is loaded only for such cards.
-pub(crate) fn automatic_backend() -> Result<(Backend, String), String> {
+fn automatic_backend() -> Result<(Backend, String), String> {
     let library_named = std::env::var_os(ares_cuda::LIBRARY_ENV).is_some();
     let (backend, why) = default_backend(ares_cuda::devices_of(Vendor::Nvidia), library_named)?;
     if backend != Backend::Vulkan || ares_cuda::BUILT_GFX.is_empty() {
@@ -733,9 +733,14 @@ fn with_amd_cards(
     let of_a_card = |info: &DeviceInfo| !info.is_integrated() && info.gfx.is_some_and(through_hip);
     let others = cards.iter().map(|c| c.gfx).filter(|g| !g.is_integrated() && !through_hip(*g));
     let mut others: Vec<String> = others.map(|g| g.class_name()).collect();
+    // An AMD card without the compute driver is not in Linux's list, only in Vulkan's.
+    let listed = |at: ares_vulkan::PciAddress| {
+        let at = (at.domain, at.bus, at.device);
+        cards.iter().any(|c| (c.pci.domain, c.pci.bus, c.pci.device) == at)
+    };
     let foreign = |d: &ares_vulkan::DeviceInfo| {
         d.device_type == ares_vulkan::DeviceType::Discrete
-            && d.vendor_id != 0x1002
+            && (d.vendor_id != 0x1002 || d.pci.is_some_and(|at| !listed(at)))
             && d.storage_16bit
     };
     others.extend(vulkan().into_iter().filter(foreign).map(|d| d.name));
@@ -1951,6 +1956,11 @@ pub(super) mod tests {
         // Alone, with its twin, beside an integrated GPU, as Vulkan lists it too.
         assert_eq!(take(&[0x1201], vec![of(0x1002, Discrete)]).0, Backend::Hip);
         assert_eq!(take(&[0x1201, 0x1200, 0x1036], vec![of(0x8086, Integrated)]).0, Backend::Hip);
+        // An old AMD card that only Vulkan lists, at an address of its own.
+        let at = |bus| Some(ares_vulkan::PciAddress { domain: 0, bus, device: 0, function: 0 });
+        let old = |bus| ares_vulkan::DeviceInfo { pci: at(bus), ..of(0x1002, Discrete) };
+        assert_eq!(take(&[0x1201], vec![old(3)]).0, Backend::Hip);
+        assert_eq!(take(&[0x1201], vec![old(3), old(4)]).0, Backend::Vulkan);
         // Beside an RX 6800 (kernels nobody has tried), an RX 5700 (none), an NVIDIA card.
         for (cards, beside, named) in [
             (vec![0x1201, 0x1030], vec![], "RDNA 2"),

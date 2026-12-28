@@ -92,14 +92,11 @@ impl Machine {
     /// This machine, as a load with `options` would find it with nothing else of this server
     /// loaded. `dir` is where the models are.
     pub(crate) fn survey(options: &LoadOptions, dir: Option<&Path>) -> Self {
-        let found = match options.backend.or(options.device_backend) {
-            Some(backend) => Ok((backend, String::new())),
-            None => crate::load::automatic_backend(),
-        };
-        let (backend, devices) = match found {
+        // The load's own choice: another one here would plan on devices the load does not take.
+        let (backend, devices) = match crate::load::backend_of(options) {
             Ok((Backend::Vulkan, _)) => (Backend::Vulkan, vulkan(options)),
             Ok((backend, _)) => (backend, native(options, backend)),
-            Err(why) => (Backend::Cuda, Err(refuse(why))),
+            Err(why) => (Backend::Cuda, Err(why)),
         };
         let (devices, refused) = match devices {
             Ok(devices) => (devices, None),
