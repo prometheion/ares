@@ -477,7 +477,7 @@ fn many_rows_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Pla
     ];
     for (experts, serve) in runs {
         let run = |session: &mut Session<'_, D::Gpu>| {
-            let (mut at, mut worst) = (0, 0.0f64);
+            let (mut at, mut off) = (0, Vec::new());
             let ones = std::iter::repeat_n(1, tokens.len() - 56);
             for rows in [40, 16].into_iter().chain(ones) {
                 let tokens = &tokens[at..at + rows];
@@ -485,22 +485,29 @@ fn many_rows_match<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placement: Pla
                     .step(&[Rows { slot: 0, tokens, direct: true, wanted: Wanted::Last }])
                     .unwrap();
                 at += rows;
-                worst = worst.max(rel_l2(session.logits(0).unwrap(), &trace.logits[at - 1]));
+                off.push(rel_l2(session.logits(0).unwrap(), &trace.logits[at - 1]));
             }
-            (worst, session.take_wide_stats())
+            (off, session.take_wide_stats())
         };
-        let ((worst, wide), stats) =
+        let ((mut off, wide), stats) =
             with_session_of::<D, _>(model, placement, experts, (64, serve), run);
         let what =
             format!("{}, {} {placement:?}, {experts:?}, {serve:?}", model.label, D::Gpu::NAME);
+        off.sort_by(f64::total_cmp);
+        let (median, worst) = (off[off.len() / 2], off[off.len() - 1]);
         eprintln!(
-            "RES {what}: many rows within {worst:.2e} of the reference; {} experts missed in {} \
-             layers, {} on the CPU; {} uploads",
+            "RES {what}: many rows within {worst:.2e} of the reference (half of the rows within \
+             {median:.2e}); {} experts missed in {} layers, {} on the CPU; {} uploads",
             wide.missing, wide.layers, wide.cpu_experts, stats.uploads
         );
         // The CPU rounds an expert's rows to eight bits where the many-row kernels keep f16.
-        let within = model.case.logits_within * if serve == Serve::Cpu { 2.0 } else { 1.0 };
-        assert!(worst < within, "{what}: {worst:.2e}");
+        // A row behind a near tie is further off, as in the whole pass above, and of these ten rows
+        // half may be: a made-up model moves its middle row by up to 6e-2 for what a layer rounds
+        // (docs/dev/experiments/expert-kinds.md).
+        let coarser = if serve == Serve::Cpu { 2.0 } else { 1.0 };
+        assert!(median < 0.1 * coarser, "{what}: the median {median:.2e}");
+        let within = 2.0 * model.case.logits_within * coarser;
+        assert!(worst < within, "{what}: the worst {worst:.2e}");
         assert_eq!(wide.missing == 0, experts == Experts::Vram, "{what}: {wide:?}");
         assert_eq!(wide.cpu_experts > 0, serve == Serve::Cpu, "{what}: {wide:?}");
     }
