@@ -324,13 +324,27 @@ with llama.cpp's to 4.0e-4-7.5e-4 mean row RMS (Exact: 1.6e-3-2e-3).
 - `nemochonk_vision` (host): every refusal by name, the size table worked from llama.cpp's rule
   by hand, the OpenCV bicubic values and normalisation, the raster patches and their positions,
   the gather order, the row breaks and `[IMG_END]`, every stage's size and order, the one-line
-  property before attention, the attention stage against a plain loop computation, and golden
-  values of the made-up projector (taken from the reference after that stage check), and the
-  made-up projector's rows in `Arithmetic::ForkCpu` against llama.cpp's rows for three small
-  pictures (`tests/golden/nemochonk-vision-llama.txt`, mean row relative RMS at most 1e-3).
+  property before attention, the attention stage against a plain loop computation, golden
+  values of the made-up projector held to 1e-6 (taken from the reference after that stage check),
+  and the made-up projector's rows in `Arithmetic::ForkCpu` against llama.cpp's rows for three
+  small pictures (`tests/golden/nemochonk-vision-llama.txt`, mean row relative RMS at most 1e-3).
 - `nemochonk_vision_real`: the real `mmproj-BF16.gguf` header's every size and tensor shape,
   skipped unless `ARES_TEST_MISTRAL5_MMPROJ` names the file.
-- Owed: rows of a picture against llama.cpp (llama.cpp was not built here), and kernels.
+
+Compared with llama.cpp 50283ac0 on the CPU (only the projector file, no language model) by the
+independent review:
+
+| Picture | Size (both) | Pixels | Rows, order, breaks | Row rel. RMS mean / median / worst |
+| --- | --- | --- | --- | --- |
+| 56x56 | 56x56 | identical | 5, break exact | 3.4e-3 / - / 5.6e-3 |
+| 300x170 | 308x196 | identical | 83 = 11x7+6, exact | 2.7e-2 / 7.5e-3 / 0.83 (row 41) |
+| 616x420 | 616x420 | identical | 344, exact | 2.8e-2 / 1.0e-2 / 1.40 (row 267) |
+| made-up, base 10000 (12x12, 40x20, 13x7) | same | identical | 5/20/7, exact | 1.6-2e-3 / - / 3.7e-3 |
+| 8 more (2000x700, 3000x2000, 1x1000, 4000x10 ...) | same | identical | not run | pixels only |
+
+Sizes, 33 pictures: 23 equal, 10 differ at llama.cpp's default (its 2116-token cap; Ares uses
+3025). `Arithmetic::ForkCpu` emulates llama.cpp's CPU roundings; on 300 x 170 it gives mean row
+RMS 1.28e-2 (worst row 19 at 0.176). What is still owed: kernels.
 
 ## Images in a prompt
 

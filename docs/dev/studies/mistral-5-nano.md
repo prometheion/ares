@@ -656,8 +656,19 @@ Steps 5, 6 and 7 do not depend on each other. Step 3 depends on nothing.
 **Step 12's CPU part is built.** `crates/model/src/nemochonk/vision` holds the pixtral projector's
 description, its weight table, the image's sizes, patches, positions, merge and row breaks, a
 made-up projector and the CPU reference; `crates/model/tests/nemochonk_vision.rs` and
-`nemochonk_vision_real.rs` test them. It is not wired into the server, and a picture against
-llama.cpp is owed (`docs/dev/architecture/images.md`, "Pixtral's projector").
+`nemochonk_vision_real.rs` test them. It is not wired into the server. Its CPU reference was
+compared with llama.cpp 50283ac0 on the CPU (only the projector file, no language model):
+
+| Picture | Size (both) | Pixels | Rows, order, breaks | Row rel. RMS mean / median / worst |
+| --- | --- | --- | --- | --- |
+| 56x56 | 56x56 | identical | 5, break exact | 3.4e-3 / - / 5.6e-3 |
+| 300x170 | 308x196 | identical | 83 = 11x7+6, exact | 2.7e-2 / 7.5e-3 / 0.83 (row 41) |
+| 616x420 | 616x420 | identical | 344, exact | 2.8e-2 / 1.0e-2 / 1.40 (row 267) |
+| made-up, base 10000 (12x12, 40x20, 13x7) | same | identical | 5/20/7, exact | 1.6-2e-3 / - / 3.7e-3 |
+| 8 more (2000x700, 3000x2000, 1x1000, 4000x10 ...) | same | identical | not run | pixels only |
+
+Sizes, 33 pictures: 23 equal, 10 differ at llama.cpp's default (its 2116-token cap; Ares keeps
+3025). Kernels are still to come (`docs/dev/architecture/images.md`, "Pixtral's projector").
 
 ### The tiny model
 

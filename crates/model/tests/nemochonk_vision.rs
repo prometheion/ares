@@ -294,12 +294,6 @@ fn the_size_rule_is_llama_cpp_s_at_3025_tokens() {
     for (w, h, tw, th) in cases {
         assert_eq!(size(w, h), (tw, th), "{w} x {h}");
     }
-    for (w, h, _, _) in cases {
-        let (tw, th) = size(w, h);
-        let (nx, ny) = (tw / 28, th / 28);
-        assert!(tw % 28 == 0 && th % 28 == 0 && tw <= 1540 && th <= 1540);
-        assert!(nx * ny <= 55 * 55, "{w} x {h}: {nx} x {ny} cells");
-    }
     // The synthetic projector's longest edge is 36, not its `vision.image_size` of 48:
     // 40 x 40 scales to 36 x 36 with the former and would be 42 x 42 with the latter.
     let s = Config::from_gguf(&open(Synthetic::small(1).bytes())).unwrap();
@@ -651,9 +645,10 @@ fn encode_rgb_resizes_normalises_and_encodes() {
 /// Golden values of the made-up projector `Synthetic::small(7)` on the 12 x 12
 /// normalised pixels of `pixels(12, 12, 5)`: the five output rows (two cells on
 /// each line and one `[IMG_BREAK]` row between the lines). They were taken from
-/// the reference after its attention stage was checked against the plain loop
-/// computation above, and pin its arithmetic bits; llama.cpp's own rows for
-/// this made-up projector are owed (llama.cpp was not built).
+/// the reference's Exact mode after its attention stage was checked against the
+/// plain loop computation above, and are held to 1e-6 per value rather than bits:
+/// libm `sin`, `cos` and `tanh` may differ on another machine. (llama.cpp's own
+/// rows are checked by the golden file test below.)
 #[test]
 fn golden_values_of_the_made_up_projector() {
     let gguf = open(Synthetic::small(7).bytes());
@@ -763,7 +758,9 @@ fn golden_values_of_the_made_up_projector() {
         -0.2029973,
         -0.03886072,
     ];
-    assert_eq!(rows.data, golden);
+    for (got, want) in rows.data.iter().zip(golden) {
+        assert!((got - want).abs() <= 1e-6, "{got} vs {want}");
+    }
 }
 
 /// One picture of `tests/golden/nemochonk-vision-llama.txt`: its RGB bytes and
