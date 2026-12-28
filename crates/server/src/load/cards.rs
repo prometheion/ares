@@ -223,8 +223,14 @@ fn trial<B: Bench>(
         bench.unload(now);
     }
     match bench.load(chosen) {
-        Ok(next) => Ok((next, Some(verdict))),
+        Ok(next) => {
+            let verdict = (!bench.stopped()).then_some(verdict);
+            Ok((next, verdict))
+        }
         Err(error) if chosen != Way::All => {
+            if bench.stopped() {
+                return Err(error);
+            }
             tracing::warn!(
                 "plan: the model does not load {} again: {error}; it is loaded as the options are",
                 chosen.words()
@@ -644,6 +650,21 @@ mod tests {
         assert_eq!(bench.ways, [Way::All, Way::Layers]);
         assert_eq!((bench.loads, bench.unloads), (2, 1));
         assert_eq!(bench.loaded, Some(Way::Layers));
+
+        // Stopped during the last load, which is the way chosen: it is returned without a
+        // verdict, and no load follows.
+        let mut bench = Made::new(vec![
+            (Way::All, measured(17.6, 241.1, 4096)),
+            (Way::Layers, measured(18.4, 250.0, 4096)),
+            (Way::Main, measured(17.4, 239.0, 4096)),
+        ]);
+        bench.stop_from = Some(4);
+        let (loaded, verdict) = trial(&mut bench, 8).unwrap();
+        assert_eq!(loaded, Way::All);
+        assert!(verdict.is_none());
+        assert_eq!(bench.ways, [Way::All, Way::Layers, Way::Main, Way::All]);
+        assert_eq!((bench.loads, bench.unloads), (4, 3));
+        assert_eq!(bench.loaded, Some(Way::All));
     }
 
     /// What is kept reads back by its way and setup; a file with another setup or an unknown
