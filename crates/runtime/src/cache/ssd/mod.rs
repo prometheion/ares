@@ -661,6 +661,9 @@ pub(crate) struct Ssd {
     pace: Pace,
     /// How long the drive has when the engine ends ([`SsdConfig::stop_limit`]).
     stop_limit: Duration,
+    /// For tests: the stop's time is over when this is set, whatever the clock says.
+    #[cfg(test)]
+    stop_over: Arc<std::sync::atomic::AtomicBool>,
     /// The model resumes only from a checkpoint.
     recurrent: bool,
     pub(super) free_states: Vec<Vec<TransitPart>>,
@@ -861,6 +864,8 @@ impl Ssd {
             min_cells: u64::from(config.min_cells),
             pace: Pace::new(config.patience, Instant::now()),
             stop_limit: config.stop_limit,
+            #[cfg(test)]
+            stop_over: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             recurrent,
             free_states: Vec::new(),
             made_states: 0,
@@ -892,6 +897,12 @@ impl Ssd {
     /// The settled cells a text must hold before anything of it is written.
     pub(super) fn min_cells(&self) -> u64 {
         self.min_cells
+    }
+
+    /// For tests: the flag that says the stop's time is over.
+    #[cfg(test)]
+    pub(super) fn stop_over_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.stop_over.clone()
     }
 
     /// Whether the drive does not keep up with what the cache gives it.

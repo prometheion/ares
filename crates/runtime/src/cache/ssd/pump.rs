@@ -210,6 +210,31 @@ impl Cache {
             if most.is_zero() {
                 return None;
             }
+            #[cfg(test)]
+            let done = {
+                // A test may end the stop before the clock does.
+                let mut left = most;
+                loop {
+                    let over = draining.is_some_and(|end| Instant::now() >= end)
+                        || ssd.stop_over.load(std::sync::atomic::Ordering::Acquire);
+                    if over {
+                        break None;
+                    }
+                    let slice = left.min(Duration::from_millis(5));
+                    if slice.is_zero() {
+                        break None;
+                    }
+                    let began = Instant::now();
+                    let got = ssd.from_writer.recv_timeout(slice);
+                    left = left.saturating_sub(began.elapsed());
+                    match got {
+                        Ok(done) => break Some(done),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+                    }
+                }
+            };
+            #[cfg(not(test))]
             let done = ssd.from_writer.recv_timeout(most).ok();
             if draining.is_none() {
                 let spent = begun.elapsed();

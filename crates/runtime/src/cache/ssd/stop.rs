@@ -280,7 +280,11 @@ impl Cache {
     }
 
     /// Whether the time the stop has for the drive is over.
-    fn stop_is_over(&self) -> bool {
+    pub(super) fn stop_is_over(&self) -> bool {
+        #[cfg(test)]
+        if self.ssd.as_ref().is_some_and(|ssd| ssd.stop_over.load(Ordering::Acquire)) {
+            return true;
+        }
         self.draining.is_some_and(|end| Instant::now() >= end)
     }
 
