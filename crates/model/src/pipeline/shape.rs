@@ -7,7 +7,7 @@
 //! declared beside it.
 
 use ares_core::GgmlType;
-use ares_gpu::{CacheFormat, ENTRY_CELLS, OutputGate};
+use ares_gpu::{CacheFormat, ENTRY_CELLS, IndexNorm, IndexerShape, OutputGate};
 
 use crate::blocks::rings::{self, RingShape};
 
@@ -87,10 +87,34 @@ impl Recurrent {
     }
 }
 
-/// The indexer of a sparse attention layer (Qwen Sparse Attention, as `qwen4exp` has it): it
-/// pools the keys of blocks of `block` cells, and a row past [`Indexer::dense_limit`] cells
-/// reads only the cells its block scores pick.
+/// How an indexer's query heads score a block, each with the product `u . key` cut to 0 where it
+/// is negative.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellScore {
+    /// Their sum (qwen4exp).
+    Sum,
+    /// Their sum, each head's with a weight that a matrix makes of the half's input and that may
+    /// be negative (Mistral 5 Nano, `indexer.proj`). The model divides a row's scores by one
+    /// number, which changes no order and is left out.
+    Weighted,
+}
+
+/// What an indexer norms of its queries ([`Indexer::norm`] says how).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueryNorm {
+    /// Every query head behind the product that makes it (qwen4exp).
+    Heads,
+    /// The half's input, in front of that product; the heads are what it gives (Mistral 5 Nano).
+    Input,
+    /// Nothing (DeepSeek-V4.1).
+    None,
+}
+
+/// The indexer of a sparse attention layer: it keeps a key for every block of `block` cells, the
+/// mean of the cells' own keys, and a row past [`Indexer::dense_limit`] cells reads only the
+/// cells its block scores pick. Qwen Sparse Attention, as `qwen4exp` has it, scores blocks of
+/// four cells; an indexer with blocks of one scores every cell alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Indexer {
     /// Indexer query heads (qwen4exp: `attention.indexer.head_count`); the key has one head.
     pub n_head: usize,
@@ -102,9 +126,27 @@ pub struct Indexer {
     /// The selection budget in cells (qwen4exp: `attention.indexer.top_k`), a multiple of
     /// `block`.
     pub top_k: usize,
+    /// How the heads score a block.
+    pub score: CellScore,
+    /// The norm of its keys and of its queries.
+    pub norm: IndexNorm,
+    /// What of its queries is normed.
+    pub query_norm: QueryNorm,
 }
 
 impl Indexer {
+    /// Its sizes as the kernels take them, with the first `rope_dim` values of a head rotated
+    /// ([`Shape::indexer_rope`]).
+    pub fn kernel_shape(&self, rope_dim: usize) -> IndexerShape {
+        IndexerShape {
+            n_head: self.n_head as u32,
+            key_dim: self.key_dim as u32,
+            block: self.block as u32,
+            top_k: self.top_k as u32,
+            rope_dim: rope_dim as u32,
+        }
+    }
+
     /// The most cells a row reads without selection: `top_k + block - 1`.
     pub fn dense_limit(&self) -> usize {
         self.top_k + self.block - 1
@@ -118,20 +160,25 @@ impl Indexer {
 
     /// The bytes a sequence carries in its slot for one layer: the raw keys of the cells of
     /// its unfinished block (`block - 1` at most) and the rotation of the block's first cell
-    /// (`rope_dim` values), f32.
+    /// (`rope_dim` values), f32. Nothing with blocks of one cell, which are never unfinished.
     pub fn carry_bytes(&self, rope_dim: usize) -> u64 {
+        if self.block == 1 {
+            return 0;
+        }
         ((self.block as u64 - 1) * self.key_dim as u64 + rope_dim as u64) * 4
     }
 
     /// The bytes a row of a step takes for the indexer of one layer: its queries, its raw key
-    /// and its normed and rotated queries (f32), and the counts of its selection.
+    /// and its normed and rotated queries (f32), the weights of its heads where they have some,
+    /// and the counts of its selection.
     pub fn row_bytes(&self) -> u64 {
-        (2 * self.n_head * self.key_dim + self.key_dim) as u64 * 4 + 16
+        let weights = if self.score == CellScore::Weighted { self.n_head } else { 0 };
+        (2 * self.n_head * self.key_dim + self.key_dim + weights) as u64 * 4 + 16
     }
 }
 
 /// What a layer of a model mixes its tokens with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LayerKind {
     /// Attention over the K/V group ([`Shape::attention`]); with an `indexer`, a row past its
     /// dense limit reads only the cells the indexer picks.
@@ -359,7 +406,10 @@ impl Shape {
         let what = match (self.has_experts(), &self.lookup) {
             (true, _) => "experts",
             (_, Some(_)) => "the n-gram block (ple.*)",
-            _ => return Ok(()),
+            _ => match self.refused_indexer() {
+                Some(what) => what,
+                None => return Ok(()),
+            },
         };
         Err(NotDense { what })
     }
@@ -379,6 +429,8 @@ impl Shape {
             "a model without attention layers"
         } else if indexer.is_none() || attention().any(|layer| self.indexer(layer) != indexer) {
             "an attention layer without an indexer, or with another than the layers before"
+        } else if let Some(what) = self.refused_indexer() {
+            what
         } else if attention().any(|layer| self.window(layer).is_some()) {
             "a sliding window"
         } else if attention().any(|layer| !self.rotates(layer)) {
@@ -403,13 +455,15 @@ impl Shape {
     /// as a model of one layer, whose feed-forward part is `ff`: what a part that runs the block
     /// alone is built from.
     pub fn draft_block(&self, ff: FeedForward) -> Shape {
+        // It rotates its queries and keys where the attention layers do.
+        let rotates = (0..self.n_layer()).all(|l| !self.is_attention(l) || self.rotates(l));
         Shape {
             layers: vec![LayerKind::Attention { indexer: self.attention_indexer() }],
             ff: vec![ff],
             lookup: None,
             n_nextn: 0,
             windows: Vec::new(),
-            rotary: Vec::new(),
+            rotary: if rotates { Vec::new() } else { vec![false] },
             ..self.clone()
         }
     }
@@ -442,6 +496,36 @@ impl Shape {
     /// their kind) has too; `None` when they have none.
     pub fn attention_indexer(&self) -> Option<Indexer> {
         (0..self.n_layer()).find_map(|layer| self.indexer(layer))
+    }
+
+    /// The rotated values of an indexer's keys, and of its queries where their heads are normed:
+    /// those of the attention's own heads, and none where the attention rotates nothing.
+    pub fn indexer_rope(&self) -> usize {
+        let rotates = (0..self.n_layer()).any(|l| self.indexer(l).is_some() && self.rotates(l));
+        if rotates { self.attention.rope.dim } else { 0 }
+    }
+
+    /// The width of what an indexer's queries are made of where that is normed in front of their
+    /// product ([`QueryNorm::Input`]); 0 where it is not.
+    pub fn indexer_input(&self) -> usize {
+        match self.attention_indexer() {
+            Some(Indexer { query_norm: QueryNorm::Input, .. }) => self.n_embd,
+            _ => 0,
+        }
+    }
+
+    /// The name of a form of the indexer that neither pipeline runs, if the model has one.
+    fn refused_indexer(&self) -> Option<&'static str> {
+        let indexer = self.attention_indexer()?;
+        match indexer.query_norm {
+            QueryNorm::Heads => None,
+            QueryNorm::None => Some("an indexer whose queries have no norm"),
+            // The window rotates the queries it norms; these are finished before it.
+            QueryNorm::Input if self.indexer_rope() != 0 => {
+                Some("an indexer that rotates queries normed in front of their product")
+            }
+            QueryNorm::Input => None,
+        }
     }
 
     /// Whether draft trees are verified in the shared blocks, or chains alone. With a sliding
@@ -628,7 +712,15 @@ mod tests {
     /// takes the shape that has none of them. The block of such a model is a model of one layer.
     #[test]
     fn the_mixture_refuses_by_name_what_it_takes_for_granted() {
-        let indexer = Indexer { n_head: 3, key_dim: 128, block: 4, top_k: 8 };
+        let indexer = Indexer {
+            n_head: 3,
+            key_dim: 128,
+            block: 4,
+            top_k: 8,
+            score: CellScore::Sum,
+            norm: IndexNorm::Rms(1e-6),
+            query_norm: QueryNorm::Heads,
+        };
         let mut taken = sliding_shape(1 << 20);
         taken.layers = vec![LayerKind::Attention { indexer: Some(indexer) }; 4];
         taken.layers[0] = LayerKind::Recurrent;
@@ -655,6 +747,19 @@ mod tests {
         refused(|s| s.n_stream = 1, "one stream");
         refused(|s| s.layers = vec![LayerKind::Recurrent; 4], "without attention layers");
         refused(|s| s.layers[2] = LayerKind::Attention { indexer: None }, "without an indexer");
+        let with = |s: &mut Shape, query_norm| {
+            for kind in &mut s.layers {
+                if let LayerKind::Attention { indexer: Some(indexer) } = kind {
+                    indexer.query_norm = query_norm;
+                }
+            }
+        };
+        let (mut bare, mut input) = (taken.clone(), taken.clone());
+        with(&mut bare, QueryNorm::None);
+        with(&mut input, QueryNorm::Input);
+        assert!(bare.check_mixture().unwrap_err().to_string().contains("queries have no norm"));
+        assert!(input.check_mixture().unwrap_err().to_string().contains("rotates queries"));
+        assert_eq!((taken.indexer_input(), input.indexer_input()), (0, 128));
         refused(|s| s.windows = vec![None, None, None, Some(128)], "a sliding window");
         refused(|s| s.rotary = vec![true, true, true, false], "does not rotate");
         refused(|s| s.recurrent.head_v_dim = 64, "two widths");

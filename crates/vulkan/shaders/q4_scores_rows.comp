@@ -17,10 +17,15 @@
 // walk over the key, those of the next table in another. A dot product adds four products at a time
 // where the row kernel adds one, so a score may differ from its in the last bits.
 //
+// WEIGHTED: each head of a row counts as much as weights[row][e] says, with a sign, and the score
+// is the sum of w * max(0, u . P). The shared memory is full, so an invocation reads the weights
+// from the buffer.
+//
 // The host launches it for shapes of up to HEADS heads of up to DIM values, DIM a multiple of 4.
 #include "layer_common.glsl"
 
 layout(local_size_x = 128) in;
+layout(constant_id = 0) const bool WEIGHTED = false;
 
 layout(push_constant, std430) uniform Push {
     uint64_t attn_rows;
@@ -33,6 +38,7 @@ layout(push_constant, std430) uniform Push {
     uint n_rows;
     uint stride;
     uint dense_limit;
+    uint64_t weights;    // [row][head] f32 of the step's rows, or 0
 } pc;
 
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Halves { uvec2 v[]; };
@@ -84,6 +90,7 @@ void main() {
     }
     barrier();
 
+    const uint64_t weights = pc.weights + 4 * uint64_t(pc.row0 + first) * ih;
     const uint j = gl_WorkGroupID.x * THREADS + t;
     uint from = 0;
     while (from < count) {
@@ -125,7 +132,10 @@ void main() {
                 if (r >= from && r < to && j < blocks_of[r]) {
                     float score = 0.0;
                     [[unroll]] for (uint e = 0; e < HEADS; e++) {
-                        score += e < ih ? max(dots[r][e], 0.0) : 0.0;
+                        if (e < ih) {
+                            const float part = max(dots[r][e], 0.0);
+                            score += WEIGHTED ? part * ldf(weights + 4 * (r * ih + e)) : part;
+                        }
                     }
                     FloatRef(pc.scores + 4 * (uint64_t(first + r) * pc.stride + j)).v[0] = score;
                 }

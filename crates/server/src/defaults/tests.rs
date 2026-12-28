@@ -48,6 +48,126 @@ const VALUES: &[(&str, [&str; 3])] = &[
     ("--repeat-run-tokens", ["256", "8", "0"]),
 ];
 
+#[test]
+fn the_models_file_s_sampling_keys_become_the_fields_of_a_request() {
+    let dir = std::env::temp_dir().join(format!("ares-defaults-file-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("keys.gguf");
+    ares_gguf::GgufBuilder::new()
+        .str("general.architecture", "toy")
+        .f32("general.sampling.temp", 1.0)
+        .u32("general.sampling.top_k", 20)
+        .f32("general.sampling.top_p", 0.95)
+        .f32("general.sampling.min_p", 0.005)
+        .write(&path)
+        .unwrap();
+    let read = from_file(&ares_gguf::Gguf::open(&path).unwrap());
+    assert_eq!(
+        read.sampling,
+        Sampling {
+            temperature: Some(1.0),
+            top_k: Some(20),
+            top_p: Some(0.95),
+            min_p: Some(0.005),
+            ..Sampling::default()
+        }
+    );
+    assert!(read.notices.is_empty(), "{:?}", read.notices);
+
+    // Any GGUF number type is read, and top_k below 0 means off: 0.
+    let int_path = dir.join("ints.gguf");
+    ares_gguf::GgufBuilder::new()
+        .str("general.architecture", "toy")
+        .u32("general.sampling.temp", 1)
+        .f32("general.sampling.top_k", 20.0)
+        .u32("general.sampling.top_p", 1)
+        .u32("general.sampling.min_p", 0)
+        .write(&int_path)
+        .unwrap();
+    assert_eq!(
+        from_file(&ares_gguf::Gguf::open(&int_path).unwrap()).sampling,
+        Sampling {
+            temperature: Some(1.0),
+            top_k: Some(20),
+            top_p: Some(1.0),
+            min_p: Some(0.0),
+            ..Sampling::default()
+        }
+    );
+    let off_path = dir.join("off.gguf");
+    ares_gguf::GgufBuilder::new()
+        .str("general.architecture", "toy")
+        .i32("general.sampling.top_k", -1)
+        .write(&off_path)
+        .unwrap();
+    assert_eq!(
+        from_file(&ares_gguf::Gguf::open(&off_path).unwrap()).sampling,
+        Sampling { top_k: Some(0), ..Sampling::default() }
+    );
+
+    // Only the four keys are taken; the others are named once as not taken.
+    let old_path = dir.join("old.gguf");
+    ares_gguf::GgufBuilder::new()
+        .str("general.architecture", "toy")
+        .f32("general.sampling.xtc_probability", 0.5)
+        .f32("general.sampling.xtc_threshold", 0.2)
+        .u32("general.sampling.penalty_last_n", 128)
+        .f32("general.sampling.penalty_repeat", 1.1)
+        .u32("general.sampling.mirostat", 2)
+        .f32("general.sampling.mirostat_tau", 4.5)
+        .f32("general.sampling.mirostat_eta", 0.2)
+        .str("general.sampling.sequence", "top_k;temperature")
+        .write(&old_path)
+        .unwrap();
+    let old = from_file(&ares_gguf::Gguf::open(&old_path).unwrap());
+    assert_eq!(old.sampling, Sampling::default());
+    assert_eq!(old.notices.len(), 8, "{:?}", old.notices);
+    for key in [
+        "xtc_probability",
+        "xtc_threshold",
+        "penalty_last_n",
+        "penalty_repeat",
+        "mirostat",
+        "mirostat_tau",
+        "mirostat_eta",
+        "sequence",
+    ] {
+        let key = format!("general.sampling.{key}");
+        assert!(
+            old.notices.iter().any(|notice| notice.contains(&key) && notice.contains("not taken")),
+            "{key}: {:?}",
+            old.notices
+        );
+    }
+
+    // A file without the keys is no sampling, and a value outside the range
+    // names its real reason and is left out.
+    let bad_path = dir.join("bad.gguf");
+    ares_gguf::GgufBuilder::new()
+        .str("general.architecture", "toy")
+        .f32("general.sampling.temp", -1.0)
+        .u64("general.sampling.top_k", u64::from(u32::MAX) + 1)
+        .f32("general.sampling.top_p", 1.5)
+        .f32("general.sampling.min_p", -0.5)
+        .write(&bad_path)
+        .unwrap();
+    let bad = from_file(&ares_gguf::Gguf::open(&bad_path).unwrap());
+    assert_eq!(bad.sampling, Sampling::default());
+    let reason = |key: &str| {
+        bad.notices.iter().find(|notice| notice.contains(key)).unwrap_or_else(|| panic!("{key}"))
+    };
+    assert!(reason("general.sampling.temp").contains("finite number >= 0"));
+    assert!(reason("general.sampling.top_k").contains("above 4294967295"));
+    assert!(reason("general.sampling.top_p").contains("greater than 0 and at most 1"));
+    assert!(reason("general.sampling.min_p").contains("between 0 and 1"));
+    let empty_path = dir.join("empty.gguf");
+    ares_gguf::GgufBuilder::new().str("general.architecture", "toy").write(&empty_path).unwrap();
+    let empty = from_file(&ares_gguf::Gguf::open(&empty_path).unwrap());
+    assert_eq!(empty.sampling, Sampling::default());
+    assert!(empty.notices.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn setting(flag: &str) -> &'static Setting {
     settings().find(|(known, _)| *known == flag).expect("a setting").1
 }

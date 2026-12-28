@@ -738,6 +738,42 @@ pub fn load(options: &LoadOptions) -> Result<Loaded, LoadError> {
     load_at(options, &alone(options))
 }
 
+/// The sampling keys the main model file of `options` names under
+/// `general.sampling.*`, or why its file cannot be read (a model by name not
+/// downloaded yet, or a file the load refuses).
+pub(crate) fn file_sampling(
+    options: &LoadOptions,
+) -> Result<crate::defaults::FileSampling, String> {
+    #[cfg(test)]
+    test_hook::call(&options.model);
+    let options = crate::names::resolve(options).map_err(|e| e.to_string())?;
+    let gguf = Gguf::open(&options.model).map_err(|e| e.to_string())?;
+    Ok(crate::defaults::from_file(&gguf))
+}
+
+/// A hook for a unit test that makes the read of one model's file wait, to
+/// check that another model's request is not held up while it does.
+#[cfg(test)]
+pub(crate) mod test_hook {
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) type Hook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    pub(crate) fn set(hook: Option<Hook>) {
+        *HOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+    }
+
+    pub(crate) fn call(path: &Path) {
+        let hook = HOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        if let Some(hook) = hook {
+            hook(path);
+        }
+    }
+}
+
 /// What a model is, read from its file and its options without loading it:
 /// for `/props` of a model that is not loaded.
 #[derive(Debug, Clone)]

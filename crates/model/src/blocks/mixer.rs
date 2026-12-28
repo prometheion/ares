@@ -22,8 +22,9 @@
 //! ([`Mixer::chain_read`]), whose three products are the pipeline's (the exact products of its
 //! matrices, a wide step's tile kernels). For the rows of a prompt a backend can have a shorter
 //! chain ([`Mixer::wide_read`], [`ares_gpu::MixerKernels::reads_wide`]), whose kernels compute
-//! `inject xn` themselves and leave each product its input as f16 activations. The residual's
-//! buffers, the scratch, which way a step reads and the exchange with a peer are the pipeline's;
+//! `inject xn` themselves and leave each product its input as f16 activations; where the last of
+//! them multiplies `up` as well ([`ares_gpu::MixerKernels::mixes_in_up`]), the gate stays in its
+//! registers. The residual's buffers, the scratch, which way a step reads and the exchange with a peer are the pipeline's;
 //! the order of the launches and their arguments are the block's.
 
 use ares_gpu::{Departures, DevicePtr, Gpu, MixerKernels, MixerMatrix, ReadWrite};
@@ -88,7 +89,8 @@ pub(crate) struct Chain {
 /// The buffers of a wide read beside [`Read`]'s: the normed streams as f16 activations, and as
 /// f32 where a product of the pipeline's reads them so ([`Read::xn`] is not written), the parts
 /// of the down projection's output, the low-rank values (`rank` f32 a row, and f16 activations),
-/// and the mixer's gate.
+/// and the mixer's gate, which a read whose product of `up` takes the mean along
+/// (`mix_in_up`, [`ares_gpu::MixerKernels::wide_up_mix`]) does not write.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Wide {
     pub xn16: DevicePtr,
@@ -97,6 +99,7 @@ pub(crate) struct Wide {
     pub lo: DevicePtr,
     pub lo16: DevicePtr,
     pub gate: DevicePtr,
+    pub mix_in_up: bool,
 }
 
 impl Mixer {
@@ -187,8 +190,8 @@ impl Mixer {
     ///
     /// # Safety
     ///
-    /// The contracts of `ares_cuda::Q4Kernels::{read_down, wide_read, wide_squash, wide_mix}`,
-    /// and the products'.
+    /// The contracts of `ares_cuda::Q4Kernels::{read_down, wide_read, wide_squash, wide_mix,
+    /// wide_up_mix}`, and the products'.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn wide_read<B: Gpu>(
         &self,
@@ -212,8 +215,13 @@ impl Mixer {
             }
             let pieces = product(Product::Down, c.xn16, c.parts)?;
             kernels.wide_squash(stream, (c.parts, pieces), c.lo, c.lo16, rows, rank, hc)?;
-            product(Product::Up, c.lo16, c.gate)?;
-            kernels.wide_mix(stream, c.xn16, c.gate, rd.m, rows, hc, n)?;
+            if c.mix_in_up {
+                let sizes = (hc, n, rank);
+                kernels.wide_up_mix(stream, (c.lo16, c.xn16), w.up, rd.m, rows, sizes)?;
+            } else {
+                product(Product::Up, c.lo16, c.gate)?;
+                kernels.wide_mix(stream, c.xn16, c.gate, rd.m, rows, hc, n)?;
+            }
         }
         Ok(())
     }

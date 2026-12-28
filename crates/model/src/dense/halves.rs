@@ -31,6 +31,7 @@ impl<B: Gpu> Ops for Part<B> {
             Buffer::Key => s.k,
             Buffer::Gate => s.kv,
             Buffer::IndexQuery => s.iq,
+            Buffer::IndexWeight => s.iw,
         };
         Ok(self.rows(at, width))
     }
@@ -151,6 +152,16 @@ impl<B: Gpu> Ops for Part<B> {
         unsafe { Part::append(self, env, at, n_kv, k, v) }
     }
 
+    unsafe fn index_input(
+        &self,
+        env: &StepEnv<'_, B>,
+        w: &IndexerW,
+        to: DevicePtr,
+    ) -> Result<(), ModelError> {
+        // SAFETY: the caller's.
+        unsafe { Part::index_input(self, env, w, to) }
+    }
+
     unsafe fn index(
         &self,
         env: &StepEnv<'_, B>,
@@ -176,9 +187,10 @@ impl<B: Gpu> Ops for Part<B> {
         env: &StepEnv<'_, B>,
         at: &AttentionAt,
         iq: DevicePtr,
+        weights: Option<DevicePtr>,
     ) -> Result<(), ModelError> {
         // SAFETY: the caller's.
-        unsafe { Part::select(self, env, at, iq) }
+        unsafe { Part::select(self, env, at, iq, weights) }
     }
 
     unsafe fn attend(

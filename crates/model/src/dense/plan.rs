@@ -28,7 +28,7 @@ use super::placement::{
 };
 use super::runtime::Spread;
 use crate::architectures::{self, Architecture, Error};
-use crate::blocks::indexer::SCORE_ROWS;
+use crate::blocks::indexer::score_rows;
 use crate::pipeline::{DraftBlock, Shape, Tensors};
 
 /// What the parts of a model take on one device, by estimate.
@@ -84,7 +84,7 @@ fn block_of(name: &str) -> Option<usize> {
 }
 
 /// The bytes of the indexer's scores a page of context adds on device `index` (Q7): a part
-/// whose attention has an indexer scores up to [`SCORE_ROWS`] rows at a time over every block
+/// whose attention has an indexer scores up to [`score_rows`] rows at a time over every block
 /// of the longest sequence, 4 bytes each, and a sequence may take every page.
 fn scores_per_page(c: &Shape, placement: &Placement, index: usize, options: &Options) -> u64 {
     let has_indexer = placement.devices[index].blocks.iter().enumerate().any(|(layer, slice)| {
@@ -92,7 +92,7 @@ fn scores_per_page(c: &Shape, placement: &Placement, index: usize, options: &Opt
     });
     match (has_indexer, c.attention_indexer()) {
         (true, Some(ix)) => {
-            let rows = u64::from(options.max_rows.min(SCORE_ROWS));
+            let rows = u64::from(options.max_rows.min(score_rows(ix.block as u32)));
             rows * (u64::from(ares_gpu::ENTRY_CELLS) / ix.block as u64) * 4
         }
         _ => 0,
@@ -243,7 +243,7 @@ impl<'a> Estimate<'a> {
                 + 2 * r.n_v_heads as u64
                 + kd.max(hq)
                 + (kd + vd).max(hq)
-                + vd.max(hq)
+                + vd.max(hq).max(c.indexer_input() as u64)
                 + 2 * hkv)
             + 4 * a.rope.dim as u64
             + 3 * widest
@@ -898,9 +898,18 @@ mod tests {
     /// trunk with four streams of rank 320 and an indexer of 16 heads of 256 on its attention
     /// layers) by hand, with the MTP block.
     fn shape_h() -> Shape {
-        use crate::pipeline::shape::{Indexer, LayerKind};
+        use crate::pipeline::shape::{CellScore, Indexer, LayerKind, QueryNorm};
+        use ares_gpu::IndexNorm;
         let mut c = config_27b().shape();
-        let indexer = Indexer { n_head: 16, key_dim: 256, block: 4, top_k: 2048 };
+        let indexer = Indexer {
+            n_head: 16,
+            key_dim: 256,
+            block: 4,
+            top_k: 2048,
+            score: CellScore::Sum,
+            norm: IndexNorm::Rms(1e-6),
+            query_norm: QueryNorm::Heads,
+        };
         for kind in &mut c.layers {
             if let LayerKind::Attention { indexer: ix } = kind {
                 *ix = Some(indexer);

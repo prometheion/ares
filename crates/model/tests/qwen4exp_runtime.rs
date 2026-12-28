@@ -3083,9 +3083,19 @@ fn a_test_that_fails_in_the_middle_of_a_pass_leaves_the_devices_to_the_next() {
         let failed = std::thread::spawn({
             let (path, long, short) = (path.clone(), long.clone(), short.clone());
             move || {
-                let (runtime, _) = start_passing(&path, placement, 16, 512, 16);
+                let (runtime, model) = start_passing(&path, placement, 16, 512, 16);
+                let passes = model.passes().expect("the parts are open");
                 let (long_rx, _) = submit_timed(&runtime, 2, &long, 8);
-                std::thread::sleep(Duration::from_millis(5));
+                // The short request comes once the long prompt's pass has begun: a fixed sleep
+                // was not always enough on a loaded machine.
+                let waited = std::time::Instant::now();
+                while model.passes().expect("the parts are open") == passes {
+                    assert!(
+                        waited.elapsed() < Duration::from_secs(60),
+                        "the long prompt's pass never began"
+                    );
+                    std::thread::sleep(Duration::from_micros(50));
+                }
                 let (_short_rx, short_first) = submit_timed(&runtime, 3, &short, 8);
                 let deadline = std::time::Instant::now() + Duration::from_secs(60);
                 while short_first.lock().unwrap().is_none() {

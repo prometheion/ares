@@ -19,7 +19,7 @@
 //! - [`Indexer::commit`]: the raw keys of the rows that count go into the carry (a direct row
 //!   at once, a draft window's accepted rows at the next step's commit);
 //! - [`Indexer::select`]: the rows past the dense limit score the blocks they see
-//!   ([`SCORE_ROWS`] rows at a time, into one buffer of scores), select their cells as lists
+//!   ([`score_rows`] rows at a time, into one buffer of scores), select their cells as lists
 //!   by the kind of entry the tables name, and hand the lists over to the attention's plan.
 //!
 //! Which products make the queries and raw keys, where the scratch lies and how the lists are
@@ -28,17 +28,21 @@
 
 use ares_cuda::Segment;
 use ares_gpu::{
-    CommitSet, DevicePtr, ENTRY_CELLS, Gpu, IndexerKernels, IndexerShape, KeyFormat, ListedRow,
-    SELECT_MAX_BLOCKS, SelectionRule, StepDims,
+    CommitSet, DevicePtr, ENTRY_CELLS, Gpu, IndexNorm, IndexerKernels, IndexerShape, KeyFormat,
+    ListedRow, SELECT_MAX_BLOCKS, SelectionRule, StepDims,
 };
 use ares_runtime::ModelError;
 
 use super::{PAGE_ENTRY, invalid, kv};
+use crate::pipeline::Shape;
 
-/// Rows past the dense limit score and select this many at a time, into one buffer of scores: a
-/// row's scores take 4 bytes per block of the longest sequence (256 KiB a row at 262 144
-/// cells), so the buffer does not grow with the rows of a step.
-pub(crate) const SCORE_ROWS: u32 = 256;
+/// Rows past the dense limit score and select this many at a time, into one buffer of scores, so
+/// that the buffer does not grow with the rows of a step. A row's scores take 4 bytes per block
+/// of the longest sequence, so the rows go by the cells of a block, and the buffer takes 256
+/// bytes a cell whatever a block is: 256 rows of blocks of four, 64 of single cells.
+pub(crate) const fn score_rows(block: u32) -> u32 {
+    64 * block
+}
 
 /// The most pieces a row of a step of device-made lists reads its converted entries in
 /// ([`listed_rows`]).
@@ -102,6 +106,8 @@ pub(crate) struct Indexer {
     pub keys: KeyFormat,
     /// How a row past the dense limit picks its cells.
     pub rule: SelectionRule,
+    /// The norm of the queries and the keys.
+    pub norm: IndexNorm,
 }
 
 /// Where a layer's carries lie: the first sequence slot's, and the words from one slot to the
@@ -126,8 +132,10 @@ pub(crate) struct Selection {
     pub plan_rows: DevicePtr,
     /// The rows' indexer queries, as [`Indexer::window`] left them.
     pub u: DevicePtr,
+    /// The weights of the rows' query heads, where the indexer has some.
+    pub weights: Option<DevicePtr>,
     pub keys: Keys,
-    /// The buffer of scores of [`SCORE_ROWS`] rows ([`Indexer::scores_bytes`]).
+    /// The buffer of scores of [`score_rows`] rows ([`Indexer::scores_bytes`]).
     pub scores: DevicePtr,
     /// The page tables, where entries of two kinds (exact and converted) are listed apart;
     /// `None` where every entry is of one kind: one list.
@@ -145,6 +153,13 @@ pub(crate) struct Selection {
 }
 
 impl Indexer {
+    /// The indexer of the attention layers of `c`, where they have one.
+    pub fn of(c: &Shape, keys: KeyFormat, rule: SelectionRule) -> Option<Self> {
+        let indexer = c.attention_indexer()?;
+        let shape = indexer.kernel_shape(c.indexer_rope());
+        Some(Self { shape, keys, rule, norm: indexer.norm })
+    }
+
     /// Refuses sequences of `cells` cells that the selection cannot take: past
     /// [`SELECT_MAX_BLOCKS`] blocks its kernels' digit counts and lists would overflow (#236 was
     /// the same kind of bound, met at 262 144 cells and checked nowhere).
@@ -163,7 +178,7 @@ impl Indexer {
         self.shape.key_slot_bytes(self.keys)
     }
 
-    /// Bytes of a sequence's carry in one layer.
+    /// Bytes of a sequence's carry in one layer: none with blocks of one cell.
     pub fn carry_bytes(&self) -> u64 {
         self.shape.carry_len() * 4
     }
@@ -176,7 +191,7 @@ impl Indexer {
     /// Bytes of the buffer of scores of a step of up to `rows` rows over sequences of up to
     /// `cells` cells, in `layers` attention layers that keep their scores apart.
     pub fn scores_bytes(&self, rows: u64, layers: u64, cells: u32) -> u64 {
-        rows.min(u64::from(SCORE_ROWS)) * layers * self.max_blocks(cells) * 4
+        rows.min(u64::from(score_rows(self.shape.block))) * layers * self.max_blocks(cells) * 4
     }
 
     /// The key table's entry of a page whose page-table entry is `entry`: the keys of every
@@ -191,7 +206,8 @@ impl Indexer {
         self.shape.max_ranges(0)
     }
 
-    /// The rows' indexer queries normed and rotated (into `u`, which may be `iq`), and the
+    /// The rows' indexer queries normed and rotated (into `u`, which may be `iq`; without an `iq`
+    /// no queries, and `u` and the first of `norms` are not looked at), and the
     /// blocks the rows complete pooled into the key pool, from the carry and `raw`, the rows'
     /// raw keys. `step` is the step's record on the device, `rope` its rotary table.
     ///
@@ -206,9 +222,8 @@ impl Indexer {
         stream: &B::Stream,
         step: DevicePtr,
         dims: StepDims,
-        eps: f32,
         plan_rows: DevicePtr,
-        iq: DevicePtr,
+        iq: Option<DevicePtr>,
         raw: DevicePtr,
         norms: (DevicePtr, DevicePtr),
         rope: DevicePtr,
@@ -225,7 +240,7 @@ impl Indexer {
                 dims,
                 self.shape,
                 self.keys,
-                eps,
+                self.norm,
                 plan_rows,
                 iq,
                 raw,
@@ -280,7 +295,7 @@ impl Indexer {
     }
 
     /// The selection of the cells each row past the dense limit reads: the rows' block scores
-    /// and lists, [`SCORE_ROWS`] rows at a time, and the hand-over of the lists to the
+    /// and lists, [`score_rows`] rows at a time, and the hand-over of the lists to the
     /// attention's plan.
     ///
     /// # Safety
@@ -297,13 +312,14 @@ impl Indexer {
         // SAFETY: the caller's.
         unsafe {
             while row0 < s.rows {
-                let n = SCORE_ROWS.min(s.rows - row0);
+                let n = score_rows(self.shape.block).min(s.rows - row0);
                 kernels.block_scores(
                     stream,
                     self.shape,
                     self.keys,
                     s.plan_rows,
                     s.u,
+                    s.weights,
                     s.keys.table,
                     s.keys.pool,
                     s.scores,
@@ -339,7 +355,8 @@ mod tests {
 
     fn indexer() -> Indexer {
         let shape = IndexerShape { n_head: 4, key_dim: 128, block: 64, top_k: 2048, rope_dim: 64 };
-        Indexer { shape, keys: KeyFormat::F32, rule: SelectionRule::CellBudget }
+        let norm = IndexNorm::Rms(1e-6);
+        Indexer { shape, keys: KeyFormat::F32, rule: SelectionRule::CellBudget, norm }
     }
 
     #[test]
@@ -358,6 +375,10 @@ mod tests {
         assert_eq!(ix.max_blocks(65), 2);
         let cells = 262_144;
         assert_eq!(ix.scores_bytes(8, 1, cells), 8 * 4096 * 4);
-        assert_eq!(ix.scores_bytes(4096, 2, cells), u64::from(SCORE_ROWS) * 2 * 4096 * 4);
+        assert_eq!(ix.scores_bytes(8192, 2, cells), 64 * 64 * 2 * 4096 * 4);
+        // The same bytes for every size of a block.
+        let of = |block| Indexer { shape: IndexerShape { block, ..ix.shape }, ..ix };
+        assert_eq!(of(4).scores_bytes(4096, 1, cells), 256 * 65_536 * 4);
+        assert_eq!(of(1).scores_bytes(4096, 1, cells), 64 * 262_144 * 4);
     }
 }

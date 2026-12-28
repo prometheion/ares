@@ -25,7 +25,7 @@
 use ares_core::Ledger;
 use ares_cuda::Segment;
 use ares_gpu::{
-    CommitSet, DeviceBuffer as _, DevicePtr, ENTRY_CELLS, Gpu, IndexerKernels as _,
+    CommitSet, DeviceBuffer as _, DevicePtr, ENTRY_CELLS, Gpu, IndexerKernels as _, Kernels as _,
     PlanBuffers as _, StepDims, Stream as _,
 };
 use ares_runtime::ModelError;
@@ -33,6 +33,7 @@ use ares_runtime::ModelError;
 use super::{AttentionAt, IndexAt, Part, StepEnv};
 use crate::blocks::indexer::{Carry, Indexer, Keys, Selection};
 use crate::blocks::{PAGE_ENTRY, invalid, kv};
+use crate::pipeline::shape::QueryNorm;
 use crate::pipeline::weights::IndexerW;
 
 /// What a group of a step's rows that reads device-made lists has the selection write: the
@@ -225,9 +226,30 @@ impl<B: Gpu> Part<B> {
         Ok(self.rows(self.s.raw, ix.indexer.shape.key_dim))
     }
 
+    /// The norm of the half's plain f32 input that the indexer's queries are made of, into `to`.
+    ///
+    /// # Safety
+    ///
+    /// `to` must hold the step's rows of `n_embd` values; the read of the half was enqueued.
+    pub(crate) unsafe fn index_input(
+        &self,
+        env: &StepEnv<'_, B>,
+        w: &IndexerW,
+        to: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let ix = self.indexer.as_ref().ok_or_else(|| invalid("no indexer"))?;
+        let (weight, eps) = (self.w.at(w.q_norm), ix.indexer.norm.eps());
+        let (x, bias) = (self.half_input(), weight.offset(u64::from(self.d) * 4));
+        let rows = env.dims.n_rows;
+        // SAFETY: the caller's; the biases lie behind the weights (`IndexerTensors::checked`).
+        Ok(unsafe {
+            self.kernels.layer_norm_f32(env.stream, x, weight, bias, to, self.d, rows, eps)
+        }?)
+    }
+
     /// The indexer's window over the raw keys `raw` with the queries `iq` (normed and rotated
-    /// in place), the blocks the rows complete pooled into the key pool, and the commit of the
-    /// direct rows' raw keys into their carries.
+    /// in place, unless their input was normed), the blocks the rows complete pooled into the key
+    /// pool, and the commit of the direct rows' raw keys into their carries.
     ///
     /// # Safety
     ///
@@ -256,9 +278,8 @@ impl<B: Gpu> Part<B> {
                 stream,
                 step,
                 dims,
-                self.eps,
                 plan_rows,
-                iq,
+                (w.query_norm == QueryNorm::Heads).then_some(iq),
                 raw,
                 norms,
                 rope,
@@ -286,12 +307,14 @@ impl<B: Gpu> Part<B> {
     ///
     /// # Safety
     ///
-    /// As [`Part::index`], behind it: `iq` holds the queries its window left.
+    /// As [`Part::index`], behind it: `iq` holds the queries its window left, `weights` the
+    /// weights of their heads.
     pub(crate) unsafe fn select(
         &self,
         env: &StepEnv<'_, B>,
         at: &AttentionAt,
         iq: DevicePtr,
+        weights: Option<DevicePtr>,
     ) -> Result<(), ModelError> {
         let (index, ix) = self.index_of(at)?;
         let Some(listed) = ix.listed.iter().find(|l| l.group == self.group) else {
@@ -300,6 +323,7 @@ impl<B: Gpu> Part<B> {
         let selection = Selection {
             plan_rows: self.attention_plan(at.kv.ring, at.geo.kv_heads, at.kv.window)?.rows(),
             u: iq,
+            weights,
             keys: Keys { table: ix.key_table(), pool: env.pages.offset(index.key_pool) },
             scores: self.at(self.s.scores),
             // Without exact entries every entry is in the pool of stored formats: one list.
@@ -365,9 +389,8 @@ impl<B: Gpu> Part<B> {
                         stream,
                         step,
                         launch,
-                        self.eps,
                         plan.4.rows(),
-                        scratch,
+                        None,
                         raw,
                         (self.w.at(ixw.q_norm), self.w.at(ixw.k_norm)),
                         self.at(self.s.rope),

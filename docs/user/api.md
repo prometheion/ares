@@ -93,7 +93,12 @@ prompt and those marked "chat".
 
 The sampling fields are the fields of the options in
 [options.md](options.md#defaults-of-request-fields), with their ranges and
-defaults (`temperature`, `top_k`, ..., `samplers`, `seed`), and:
+defaults (`temperature`, `top_k`, ..., `samplers`, `seed`). A request's own
+value holds; where it leaves a field out, the option or preset key holds, then
+the main model file's `general.sampling.*` keys (`temp`, `top_k`, `top_p`,
+`min_p`), then the engine's own value. A request that names no temperature is
+not greedy when the model file or an option sets one; `"temperature": 0` is
+greedy. And:
 
 | Field | Notes |
 | --- | --- |
@@ -534,7 +539,7 @@ llama.cpp (Anthropic's API has no such member; it is refused there).
 
 | Route | Fields and answer |
 | --- | --- |
-| `/v1/models` | `{"object": "list", "data": [...]}`; each model has `id`, `aliases`, `status` (`{"value": ...}`: `unloaded`, `loading`, `loaded`, `unloading` or `failed`, with a `reason` for a failure or a load that waits for room, and for a model that loads `load`: `{"phase": "planning", "uploading", "warming up" or "measuring", "bytes_done", "bytes_total", "elapsed_seconds", "doing"}`, with `first_start` as [below](#while-the-model-loads), the weights uploaded to the devices of the files' size, as a model whose experts stay on the SSD uploads less than that; the phase only moves forward: a mixture fills its tiers of experts (`warming up`) and measures the price of a step after its upload, a dense model measures its price while it uploads, and a load that tries drafters measures them), `last_load_seconds` (how long its last load took), `defaults` (what a request gets for the fields it leaves out), `max_tokens_limit` if set, and `created` and `context_length` from its last load |
+| `/v1/models` | `{"object": "list", "data": [...]}`; each model has `id`, `aliases`, `status` (`{"value": ...}`: `unloaded`, `loading`, `loaded`, `unloading` or `failed`, with a `reason` for a failure or a load that waits for room, and for a model that loads `load`: `{"phase": "planning", "uploading", "warming up" or "measuring", "bytes_done", "bytes_total", "elapsed_seconds", "doing"}`, with `first_start` as [below](#while-the-model-loads), the weights uploaded to the devices of the files' size, as a model whose experts stay on the SSD uploads less than that; the phase only moves forward: a mixture fills its tiers of experts (`warming up`) and measures the price of a step after its upload, a dense model measures its price while it uploads, and a load that tries drafters measures them), `last_load_seconds` (how long its last load took), `defaults` (what a request gets for the fields it leaves out: the option or preset key, the main model file's `general.sampling.*`, else the engine's own), `max_tokens_limit` if set, and `created` and `context_length` from its last load |
 | `/lora-adapters` | `GET` answers `[{"id", "path", "scale"}, ...]` of the loaded model, without loading an unloaded one; `POST` takes an array of `{"id", "scale"}` entries and sets the global scales as llama.cpp does: every adapter not named is set to 0, an empty array turns every adapter off, and an entry without `scale` sets it to 0, answering `{"success": true}`; an unknown id or a malformed entry is a 400 and changes nothing. A request's own `lora` field overrides the global scales for that request. The global scales belong to the load: a reload or `idle-unload` starts them again at the `--lora` / `--lora-scaled` scales (or all 0 with `--lora-init-without-apply`). |
 | `/props` | `model`, `build_info` (what the binary is, as `ares --version` prints it), `loaded`, `context_length`, `default_generation_settings` (`params`, `n_ctx`), `chat_template`, `chat_template_caps` (tools, reasoning, effort, `enable_thinking`, thinks by default), `reasoning` (its tags), `modalities` (`vision` true when the model was loaded with `--mmproj`, or its preset names one; `audio` false), `drafters` (Ares' own: `active`, the drafters the model drafts with, and `left_out`, each with `name`, `why` and `named`, true where `--drafters` named it); a model that is not loaded is described from its file without a load |
 | `/tokenize` | `content` (a text, read as a completion prompt) or a chat request (`messages` and the chat fields); `parse_special: false` and `add_special` are refused; answers `{"tokens": [...]}`, with `with_pieces` `{"tokens": [{"id", "piece"}, ...]}` (the text, or its bytes where a token is not whole characters); at most 1,000,000 tokens and 16 MiB of pieces |
@@ -605,7 +610,8 @@ page calls, and what Ares answers, is in
   named the `/props` of a router is the server's own: `role`, `build_info`, `ui_agent`), `model_alias`,
   `total_slots` (`--parallel`), `modalities` with `vision`, `audio` and `video`,
   `chat_template_caps.reasoning_effort_levels` (the efforts the template honors, lowest first; empty for a
-  template that reads none), the defaults of the sampler under llama.cpp's names (`typ_p` beside
+  template that reads none), the defaults in force (the option or preset key, the main model file's
+  `general.sampling.*`, else the engine's own) under llama.cpp's names (`typ_p` beside
   `typical_p`), and `ui_agent`, true for a model whose template declares calls of tools: the page then
   runs its agent mode with the tools of the browser and the MCP servers it reaches itself.
   `cors_proxy_enabled` is false: the browser reaches MCP servers itself.

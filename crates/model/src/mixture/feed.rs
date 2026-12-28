@@ -21,7 +21,7 @@ use ares_runtime::expert_store::cpu::ExpertFactors;
 use ares_runtime::expert_store::cpu::{CpuPool, Placement as CpuPlacement, Topology};
 use ares_runtime::expert_store::{
     ExpertStore, FillOrder, FillPace, HostRegion, LayerSpec, Serve, Slots, StoreConfig, StorePlan,
-    TransitSizing, ram_matrix_bytes,
+    TierFill, TransitSizing, ram_matrix_bytes,
 };
 use ares_weights::{Lookahead, LookaheadRule};
 
@@ -33,7 +33,7 @@ use super::options::InRam;
 use super::part::ExpertAt;
 use super::placement::Placement;
 use super::prune::{PruneMask, PruneStats};
-use super::usage::START_STALL;
+use super::usage::{Log, START_STALL};
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::{ExpertTensors, Shape, StreamsBlockTensors, Tensors};
 use ares_gpu::Cuda;
@@ -496,6 +496,34 @@ pub struct Fill {
     pub time: Duration,
 }
 
+/// What a waiting fill still has to bring: the first unfinished layer and its device, the
+/// open lists, the experts left in them, the fill's reads and uploads, the store's reads and
+/// copies, and whether the store is settled.
+fn fill_waiting_line(
+    first: Option<(usize, usize)>,
+    lists: (usize, usize),
+    left: usize,
+    fill: (usize, usize),
+    store: (usize, usize),
+    settled: bool,
+) -> String {
+    let (open, all) = lists;
+    let (reads, uploads) = fill;
+    let (store_reads, copies) = store;
+    let at = match first {
+        Some((layer, device)) => format!("at layer {layer} on device {device}"),
+        None => "at no layer".to_owned(),
+    };
+    format!(
+        "{at}: {open} of {all} lists are open with {left} experts left; on their way: {reads} \
+         reads and {uploads} uploads of the fill, {store_reads} reads and {copies} copies in \
+         the store; the store is {}settled",
+        if settled { "" } else { "not " },
+    )
+}
+
+/// How long the fill may stand still before it says what it waits for.
+const FILL_WAIT_WARN: Duration = Duration::from_secs(5);
 /// The first MoE layers whose experts a token remembers from its last route,
 /// for reading ahead the experts of drafted tokens: router predictions reach
 /// only layers after a routed layer, not the first ones.
@@ -620,6 +648,8 @@ pub(super) struct Feed<B: MixtureGpu = Cuda> {
     trees: bool,
     /// The pruning of the routers, when the model prunes (`prune.rs`).
     prune: Option<FeedPrune<B>>,
+    /// Where the lines of a fill that stands still go.
+    log: Option<Log>,
 }
 
 /// What the store's side of pruning keeps: the mask it writes at the start
@@ -687,7 +717,13 @@ impl<B: MixtureGpu> Feed<B> {
             draft_nodes: Vec::new(),
             trees,
             prune: None,
+            log: None,
         }
+    }
+
+    /// Sets where the lines of a fill that stands still go.
+    pub(super) fn set_log(&mut self, log: Option<Log>) {
+        self.log = log;
     }
 
     /// The model prunes: `mask` is the one its parts copy at the start of a
@@ -884,10 +920,13 @@ impl<B: MixtureGpu> Feed<B> {
     /// way. Like the fill from a usage profile at the start, it gives the rest
     /// up only when nothing has moved for [`START_STALL`]: on a busy machine
     /// one read from the file can take seconds, and a bound of two seconds
-    /// left experts out that the tiers had room for.
+    /// left experts out that the tiers had room for. After 5 s without movement
+    /// it logs what is still missing, once a standstill, and once more when [`START_STALL`] is
+    /// over and it gives up.
     fn fill_lists(&mut self, lists: &[(usize, Vec<u32>)]) -> Result<(), Error> {
         let mut fill = self.store.plan_listed_fill(lists, FillOrder::File);
         let mut seen = (usize::MAX, Instant::now());
+        let mut warned = false;
         loop {
             self.store.advance_fill(&mut fill, FillPace::START)?;
             let settled = self.store.is_settled();
@@ -897,11 +936,56 @@ impl<B: MixtureGpu> Feed<B> {
             let left = fill.left() + usize::from(!settled);
             if left != seen.0 {
                 seen = (left, Instant::now());
-            } else if seen.1.elapsed() > START_STALL {
-                return Ok(());
+                warned = false;
+            } else {
+                let waited = seen.1.elapsed();
+                if !warned && waited >= FILL_WAIT_WARN {
+                    if let Some(log) = &self.log {
+                        log(&format!(
+                            "the expert fill has waited {} s {}",
+                            FILL_WAIT_WARN.as_secs(),
+                            self.fill_waiting(lists, &fill)
+                        ));
+                    }
+                    warned = true;
+                }
+                if waited > START_STALL {
+                    if let Some(log) = &self.log {
+                        log(&format!(
+                            "the expert fill is given up after {} s without movement, and what it \
+                             left out is read when a step picks it: {}",
+                            START_STALL.as_secs(),
+                            self.fill_waiting(lists, &fill)
+                        ));
+                    }
+                    return Ok(());
+                }
             }
             std::thread::sleep(Duration::from_micros(200));
         }
+    }
+
+    /// What the fill `fill` of `lists` still waits for.
+    fn fill_waiting(&self, lists: &[(usize, Vec<u32>)], fill: &TierFill) -> String {
+        let waiting = fill.waiting();
+        let (read_layers, copy_layers, copies) = self.store.on_its_way();
+        let first_layer = waiting
+            .first()
+            .map(|(layer, ..)| *layer)
+            .or_else(|| read_layers.first().copied())
+            .or_else(|| copy_layers.first().copied());
+        let first = first_layer.map(|layer| (layer, self.store.place(layer).0));
+        let left: usize = waiting.iter().map(|(_, lists, _, _)| *lists).sum();
+        let reads: usize = waiting.iter().map(|(_, _, reads, _)| *reads).sum();
+        let uploads: usize = waiting.iter().map(|(_, _, _, uploads)| *uploads).sum();
+        fill_waiting_line(
+            first,
+            (waiting.len(), lists.len()),
+            left,
+            (reads, uploads),
+            (read_layers.len(), copies.iter().sum()),
+            self.store.is_settled(),
+        )
     }
 
     /// Brings the experts of the MTP block into the tiers as far as its
@@ -1796,6 +1880,24 @@ mod tests {
                 "{ram} bytes, {drives} drives, {staging} slots: {refused:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod waiting_tests {
+    use super::*;
+
+    #[test]
+    fn a_fill_that_stands_still_names_the_layer_the_device_the_lists_and_the_reads() {
+        let line = fill_waiting_line(Some((7, 1)), (3, 5), 42, (4, 2), (6, 1), false);
+        assert!(line.contains("layer 7 on device 1"), "{line}");
+        assert!(line.contains("3 of 5 lists are open with 42 experts left"), "{line}");
+        assert!(line.contains("4 reads and 2 uploads of the fill"), "{line}");
+        assert!(line.contains("6 reads and 1 copies in the store"), "{line}");
+        assert!(line.contains("the store is not settled"), "{line}");
+        let line = fill_waiting_line(None, (0, 0), 0, (0, 0), (0, 0), true);
+        assert!(line.contains("at no layer"), "{line}");
+        assert!(line.contains("the store is settled"), "{line}");
     }
 }
 

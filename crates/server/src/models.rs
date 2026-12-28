@@ -54,7 +54,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use ares_api::{Engine, ModelCard};
+use ares_api::{Engine, ModelCard, Sampling};
 use tokio::sync::{Notify, broadcast, watch};
 
 use crate::ReasoningFormat;
@@ -63,6 +63,27 @@ use crate::defaults::Defaults;
 use crate::options::ModelOptions;
 use crate::preset::{Preset, Presets};
 use crate::say;
+
+/// Reads the sampling keys of the main files of `loads` in one blocking-pool
+/// task. On a multi-threaded runtime the worker waits in `block_in_place`, so
+/// other tasks keep running while the files are read.
+fn read_file_samplings(
+    loads: Vec<crate::plan::LoadOptions>,
+) -> Vec<Result<crate::defaults::FileSampling, String>> {
+    let (sent, heard) = std::sync::mpsc::sync_channel(1);
+    tokio::task::spawn_blocking(move || {
+        let read = loads.iter().map(crate::load::file_sampling).collect();
+        let _ = sent.send(read);
+    });
+    let wait = || heard.recv().expect("the file reads ended without a result");
+    if tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(wait)
+    } else {
+        wait()
+    }
+}
 
 /// What a load finds next to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +283,9 @@ pub struct Listed {
     pub status: ModelEvent,
     /// What a request to the model gets for the fields it leaves out.
     pub defaults: Arc<Defaults>,
+    /// Whether the main model file was read for its sampling keys the last
+    /// time they were read.
+    pub file_read: bool,
     /// How far its load has got, while it loads (#312).
     pub load: Option<crate::progress::Load>,
     /// How long its last load took, in seconds.
@@ -309,8 +333,16 @@ struct Running {
 
 struct Entry {
     preset: Arc<Preset>,
-    /// The preset's, for the requests to take with their hold.
+    /// The preset's under the model file's sampling fields, for the requests to
+    /// take with their hold.
     defaults: Arc<Defaults>,
+    /// What the main model file says under `general.sampling.*`, from the
+    /// last read; `None` when the file could not be read.
+    file_sampling: Option<Sampling>,
+    /// Whether the main model file was read the last time its keys were read.
+    file_read: bool,
+    /// The warnings about the file's sampling keys already written to the log.
+    notices: Vec<String>,
     phase: Phase,
     loaded: Option<Running>,
     card: Option<ModelCard>,
@@ -805,9 +837,60 @@ impl Shared {
             (entry.preset.clone(), site, room)
         };
         self.changed();
+        // The keys are read off the lock, at every load, on the blocking pool.
+        let options = preset.options.load.clone();
+        let read = tokio::task::spawn_blocking(move || crate::load::file_sampling(&options))
+            .await
+            .unwrap_or_else(|lost| {
+                Err(format!("reading the model file ended without a result: {lost}"))
+            });
+        // The result goes in under a short lock before the model counts as loaded.
+        let fresh = {
+            let mut state = self.lock();
+            let entry = &mut state.entries[index];
+            match &read {
+                Ok(file) => {
+                    let mut defaults = entry.preset.options.defaults.clone();
+                    defaults.under_file(&file.sampling);
+                    entry.defaults = Arc::new(defaults);
+                    entry.file_sampling = Some(file.sampling.clone());
+                    entry.file_read = true;
+                    let fresh: Vec<String> = file
+                        .notices
+                        .iter()
+                        .filter(|notice| !entry.notices.contains(notice))
+                        .cloned()
+                        .collect();
+                    entry.notices.extend(fresh.iter().cloned());
+                    fresh
+                }
+                Err(why) => {
+                    if entry.file_read {
+                        entry.file_read = false;
+                        tracing::info!(
+                            model = entry.preset.id.as_str(),
+                            "the model file can no longer be read ({why})"
+                        );
+                    }
+                    entry.file_sampling = None;
+                    entry.defaults = Arc::new(entry.preset.options.defaults.clone());
+                    Vec::new()
+                }
+            }
+        };
+        for notice in &fresh {
+            tracing::warn!("{notice}");
+        }
         let result = match site {
             Err(why) => Err(LoadFailure::NoRoom(why)),
             Ok(site) => {
+                if let Ok(file) = &read {
+                    tracing::info!(
+                        model = preset.id.as_str(),
+                        "{}",
+                        crate::defaults::file_line(&file.sampling)
+                    );
+                }
                 let loader = self.loader.clone();
                 let load = move || {
                     // A part of the limit that this model names is its whole from the start.
@@ -1131,33 +1214,62 @@ impl Models {
     /// limit. Must be called inside a Tokio runtime: the manager's task
     /// starts here.
     pub fn start(presets: Presets, loader: Arc<dyn Loader>, clock: Arc<dyn Clock>) -> Self {
+        // The files of all presets are read together on the blocking pool.
+        let loads: Vec<_> =
+            presets.models.iter().map(|preset| preset.options.load.clone()).collect();
+        let reads = read_file_samplings(loads);
         let entries: Vec<Entry> = presets
             .models
             .into_iter()
             .zip(1u64..)
-            .map(|(preset, ticket)| Entry {
-                wanted: preset.load_on_startup.then_some(ticket),
-                asked: preset.load_on_startup,
-                fetching: None,
-                fetched: false,
-                defaults: Arc::new(preset.options.defaults.clone()),
-                preset: Arc::new(preset),
-                phase: Phase::Unloaded,
-                loaded: None,
-                last_load_seconds: None,
-                card: None,
-                leases: 0,
-                waiters: 0,
-                owed: 0,
-                loaded_at: 0,
-                last_used: Duration::ZERO,
-                blocked: None,
-                gives_way_to: None,
-                unload_asked: false,
-                broken: None,
-                attempts: 0,
-                failure: None,
-                said: "unloaded",
+            .zip(reads)
+            .map(|((preset, ticket), read)| {
+                let (file_sampling, file_read, notices) = match read {
+                    Ok(file) => {
+                        for notice in &file.notices {
+                            tracing::warn!("{notice}");
+                        }
+                        (Some(file.sampling), true, file.notices)
+                    }
+                    Err(why) => {
+                        tracing::info!(
+                            model = preset.id.as_str(),
+                            "the model file cannot be read yet ({why})"
+                        );
+                        (None, false, Vec::new())
+                    }
+                };
+                let mut defaults = preset.options.defaults.clone();
+                if let Some(file) = &file_sampling {
+                    defaults.under_file(file);
+                }
+                Entry {
+                    wanted: preset.load_on_startup.then_some(ticket),
+                    asked: preset.load_on_startup,
+                    fetching: None,
+                    fetched: false,
+                    defaults: Arc::new(defaults),
+                    file_sampling,
+                    file_read,
+                    notices,
+                    preset: Arc::new(preset),
+                    phase: Phase::Unloaded,
+                    loaded: None,
+                    last_load_seconds: None,
+                    card: None,
+                    leases: 0,
+                    waiters: 0,
+                    owed: 0,
+                    loaded_at: 0,
+                    last_used: Duration::ZERO,
+                    blocked: None,
+                    gives_way_to: None,
+                    unload_asked: false,
+                    broken: None,
+                    attempts: 0,
+                    failure: None,
+                    said: "unloaded",
+                }
             })
             .collect();
         let shared = Arc::new(Shared {
@@ -1422,6 +1534,14 @@ impl Models {
         Some((*state.entries[index].preset).clone())
     }
 
+    /// What a request to `name` gets for the fields it leaves out, loaded or
+    /// not; `None` for a name no preset has.
+    pub fn defaults(&self, name: &str) -> Option<Arc<Defaults>> {
+        let state = self.shared.lock();
+        let index = self.shared.resolve(&state, name).ok()?;
+        Some(state.entries[index].defaults.clone())
+    }
+
     /// Every model with its state, in the order of the preset file.
     pub fn list(&self) -> Vec<Listed> {
         let state = self.shared.lock();
@@ -1434,6 +1554,7 @@ impl Models {
                 card: entry.card.clone(),
                 status: ModelEvent { model, status, reason },
                 defaults: entry.defaults.clone(),
+                file_read: entry.file_read,
                 load: (status == "loading")
                     .then(|| crate::progress::of(&entry.preset.id))
                     .flatten(),
@@ -1520,3 +1641,6 @@ impl Models {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

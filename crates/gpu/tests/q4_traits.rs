@@ -19,9 +19,9 @@
 use ares_core::GgmlType;
 use ares_cuda::{AttnRow, Segment, StepRecord};
 use ares_gpu::{
-    CommitSet, Cuda, DeviceBuffer as _, Gpu, IndexerKernels, IndexerShape, Kernels as _, KeyFormat,
-    LayerKernels as _, ListHandOver, NgramKernels, NgramShape, RopeParams, SelectionRule,
-    Stream as _, Vulkan,
+    CommitSet, Cuda, DeviceBuffer as _, Gpu, IndexNorm, IndexerKernels, IndexerShape, Kernels as _,
+    KeyFormat, LayerKernels as _, ListHandOver, NgramKernels, NgramShape, RopeParams,
+    SelectionRule, Stream as _, Vulkan,
 };
 
 /// Ends the process at once when it exits (see `tests/backends.rs`).
@@ -126,8 +126,13 @@ impl<'a, B: Gpu> Step<'a, B> {
 /// carried, its rows certain (committed at once); the second from its start, a draft window
 /// (committed at the end of the step). The window, both commits, the block scores, the
 /// selection and the hand-over of its lists to items of an attention plan.
-fn indexer_step<B: Gpu>(device: &B::Device, (n_head, key_dim): (u32, u32)) -> Written {
-    let shape = IndexerShape { n_head, key_dim, block: 4, top_k: 16, rope_dim: 32 };
+///
+/// With `other`, what Mistral 5 Nano's indexer has in place of Qwen4's: blocks of one cell,
+/// a layer norm, no queries of the window's own, a weight for each head.
+fn indexer_step<B: Gpu>(device: &B::Device, (n_head, key_dim): (u32, u32), other: bool) -> Written {
+    let block = if other { 1 } else { 4 };
+    let shape = IndexerShape { n_head, key_dim, block, top_k: 16, rope_dim: 32 };
+    let norm = if other { IndexNorm::Layer(1e-6) } else { IndexNorm::Rms(1e-6) };
     let (heads, id) = (shape.n_head as usize, shape.key_dim as usize);
     let segments = [
         Segment { row0: 0, n_rows: 5, slot: 0, pos0: 37, direct: true },
@@ -166,9 +171,11 @@ fn indexer_step<B: Gpu>(device: &B::Device, (n_head, key_dim): (u32, u32)) -> Wr
 
     let iq = s.put(&floats(&rng.floats(n_rows * heads * id)));
     let raw = s.put(&floats(&rng.floats(n_rows * id)));
-    let q_norm = s.put(&floats(&rng.floats(id)));
-    let k_norm = s.put(&floats(&rng.floats(id)));
+    let q_norm = s.put(&floats(&rng.floats(norm.values(id))));
+    let k_norm = s.put(&floats(&rng.floats(norm.values(id))));
     let u = s.put(&vec![0u8; n_rows * heads * id * 4]);
+    let weights = s.put(&floats(&rng.floats(n_rows * heads)));
+    let scored_queries = if other { iq } else { u };
     let carry_stride = shape.carry_len();
     let carry_len = 2 * carry_stride as usize;
     let carry = s.put(&floats(&rng.floats(carry_len)));
@@ -178,7 +185,7 @@ fn indexer_step<B: Gpu>(device: &B::Device, (n_head, key_dim): (u32, u32)) -> Wr
     let pool_len = 8 * slot_values;
     let key_pool = s.put(&floats(&rng.floats(pool_len)));
     let indexer = <B::IndexerKernels as IndexerKernels<B>>::load(device).unwrap();
-    let max_blocks = 11u32;
+    let max_blocks = 44 / block;
     let scores = s.put(&vec![0u8; n_rows * max_blocks as usize * 4]);
     let cap = shape.max_ranges(0);
     let lists = s.put(&vec![0u8; n_rows * 3 * cap as usize * 4]);
@@ -204,9 +211,9 @@ fn indexer_step<B: Gpu>(device: &B::Device, (n_head, key_dim): (u32, u32)) -> Wr
                 dims,
                 shape,
                 KeyFormat::F32,
-                1e-6,
+                norm,
                 s.at(attn_rows),
-                s.at(iq),
+                (!other).then(|| s.at(iq)),
                 s.at(raw),
                 s.at(q_norm),
                 s.at(k_norm),
@@ -240,7 +247,8 @@ fn indexer_step<B: Gpu>(device: &B::Device, (n_head, key_dim): (u32, u32)) -> Wr
                 shape,
                 KeyFormat::F32,
                 s.at(attn_rows),
-                s.at(u),
+                s.at(scored_queries),
+                other.then(|| s.at(weights)),
                 s.at(key_table),
                 s.at(key_pool),
                 s.at(scores),
@@ -281,7 +289,7 @@ fn indexer_step<B: Gpu>(device: &B::Device, (n_head, key_dim): (u32, u32)) -> Wr
     let scored: Vec<f32> = scored
         .chunks(max_blocks as usize)
         .zip(37u32..)
-        .flat_map(|(row, cell)| row[..(cell + 1) as usize / 4].to_vec())
+        .flat_map(|(row, cell)| row[..((cell + 1) / block) as usize].to_vec())
         .collect();
     Written {
         floats: vec![
@@ -434,9 +442,10 @@ fn the_indexer_and_the_ngram_block_give_the_same_on_both_backends_through_the_tr
         return;
     }
     let cuda = ares_cuda::Device::open(0, ares_cuda::Wait::Block).unwrap();
-    // A narrow shape, and transformers' default for a dense Qwen4 (16 heads of 256, #254).
-    let widths = [(3, 64), (16, 256)];
-    let indexer_cuda = widths.map(|width| indexer_step::<Cuda>(&cuda, width));
+    // A narrow shape, and transformers' default for a dense Qwen4 (16 heads of 256, #254); then
+    // Mistral 5 Nano's kinds at its shape, and with more heads.
+    let kinds = [((3, 64), false), ((16, 256), false), ((4, 128), true), ((8, 128), true)];
+    let indexer_cuda = kinds.map(|(width, other)| indexer_step::<Cuda>(&cuda, width, other));
     let ngram_cuda = ngram_step::<Cuda>(&cuda);
     // The scores of the rows past the dense limit are there, and every one of those rows has
     // its picks.
@@ -450,7 +459,7 @@ fn the_indexer_and_the_ngram_block_give_the_same_on_both_backends_through_the_tr
     };
     leave_at_exit();
     let vulkan = ares_vulkan::Device::open(ordinal).unwrap();
-    let indexer_vulkan = widths.map(|width| indexer_step::<Vulkan>(&vulkan, width));
+    let indexer_vulkan = kinds.map(|(width, other)| indexer_step::<Vulkan>(&vulkan, width, other));
     let ngram_vulkan = ngram_step::<Vulkan>(&vulkan);
     for (cuda, vulkan) in indexer_cuda.iter().zip(&indexer_vulkan) {
         agree("indexer", cuda, vulkan);

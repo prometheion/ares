@@ -69,7 +69,8 @@ field's name with dashes and takes the field's range.
 | `--max-tokens-limit` | the most tokens of any reply |
 
 - A request's own value always holds, also one that switches a sampler off (`top_k: 0`). A field
-  left out or `null` takes the model's default, else the engine's own ([Sampling](sampling.md)).
+  left out or `null` takes the option or preset key, else the main model file's
+  `general.sampling.*` key, else the engine's own ([Sampling](sampling.md)).
 - The defaults are filled where every generating route takes its model (`generate::prepare`), so
   they hold on all four routes, also for a field the route's API lacks (a Messages request gets
   the model's `min_p`).
@@ -77,7 +78,14 @@ field's name with dashes and takes the field's range.
 - `--seed` makes requests that name no seed reproducible, the one way to that on Messages and
   Responses. The `n` completions use the seed and the ones after it. `seed: -1` asks for a draw of
   its own.
-- Sampling settings in a model file's metadata are not read.
+- The main model file's four `general.sampling.*` keys (`temp`, `top_k`, `top_p`, `min_p`) are
+  read at every load, in `spawn_blocking` off the models' lock, into `Defaults::sampling` under the
+  options (`defaults::from_file`), with the result put in under a short lock before the model
+  counts as loaded. Any GGUF number type is accepted; `top_k` below 0 is 0 (off). A value outside
+  its option's range is left out with a warning naming the key, value and reason; any other
+  `general.sampling.*` key is named once as not taken; the load goes on. Only the main model's file
+  counts, not a projector's or a drafter's. The load logs one line with what came from the file, or
+  that the file names none.
 - llama-server's names are answered in a preset with the Ares name: `temp`, `typical`,
   `top-nsigma`, `dynatemp-exp`, `mirostat-lr`, `mirostat-ent`, `dry-sequence-breaker`,
   `sampler-seq`, `s`, and `n-predict` (`max-tokens`).
@@ -107,9 +115,13 @@ the same large number (the Messages API makes all its clients send one). The res
 
 **Where they show.** `GET /v1/models` has, per model, `defaults` (request field names, values as a
 request writes them: `{"temperature": 1.0, "top_p": 0.95, "max_tokens": 96000}`; `max_tokens` is
-what a request without a limit gets) and `max_tokens_limit` if set. A field not listed is the
-engine's own. The start log names them once per model. The start refuses, with file and line in
-a preset, a value outside its field's range and a default length above the limit wherever the two
+what a request without a limit gets; a field is the option or preset key, else the main model
+file's `general.sampling.*`, on an unloaded model too once its file was read) and
+`max_tokens_limit` if set. A field not listed is the engine's own. `/props` shows the same defaults
+in force. The start log names them once per model; a model whose file cannot be read yet is told
+once at info level, and its line says that its file is read when it loads. A load logs one line
+with what came from the file (or that it names none). The start refuses, with file and line in a
+preset, a value outside its field's range and a default length above the limit wherever the two
 stand.
 
 ## Thinking

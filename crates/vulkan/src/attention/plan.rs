@@ -302,7 +302,11 @@ pub struct Plan {
     /// two launches, one per kind of entry (converted, then exact), where the kinds run
     /// on different kernels.
     pub groups: Vec<(AttnShape, Range<usize>)>,
+    /// The ranges of cells of the items, three words each, as the host planned them.
     pub ranges: Vec<u32>,
+    /// The words of ranges that a kernel writes and the host does not know, in place of `ranges`
+    /// (an indexer's selection): the plan keeps room for them and sends nothing.
+    pub device_ranges: usize,
     pub rows: Vec<AttnRow>,
     pub row_ids: Vec<u32>,
     /// State slots used (each is `q_heads_on_device * (head_dim + 1)` floats).

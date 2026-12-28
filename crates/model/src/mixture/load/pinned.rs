@@ -143,6 +143,8 @@ fn describe_map(map: &ExpertMap, layers: usize) -> String {
 /// name them, but for the factors of matrices that have none, which the tables name since the
 /// digests were taken.
 fn describe_arena(arena: &Arena<'_>, tables: &str, base: usize) -> String {
+    // What an indexer can have since, and Qwen4's has not.
+    let tables = &tables.replace(", weights: None, query_norm: Heads", "");
     let mut hash = Sha256::new();
     for item in &arena.items {
         hash.update(format!("\n{} {} ", item.at, item.source.len()));

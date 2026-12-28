@@ -228,15 +228,21 @@ These options give a field of a request its default for this model. The option
 is the field's name with dashes (`--top-p` for `top_p`), and takes the values a
 request may send, in the forms below (a request's `top_k: -1` and llama.cpp's
 string of letters for `samplers` are a request's alone). A request's own value
-always holds. The defaults below are the
-engine's own: without options a reply is greedy.
+always holds; where it leaves a field out, the option or preset key holds, then
+the main model file's `general.sampling.*` key, then the engine's own value. Ares
+takes the four keys the files of its models carry: `temp`, `top_k`, `top_p` and
+`min_p`. A request that names no temperature is therefore not greedy when the
+model file names `temp` or an option sets `--temperature`; `--temperature 0` or
+`"temperature": 0` is greedy, and with only these four keys it is greedy for
+every file. A `general.sampling.*` key Ares does not take, and a value outside
+its option's range, is named in the log and not taken; the load goes on.
 
 | Option | Meaning | Values | Default |
 | --- | --- | --- | --- |
-| `--temperature <T>` | Temperature; `0` picks the most probable token | from 0 | `0` |
-| `--top-k <N>` | Keep the N most probable tokens | a number of tokens, `0` for all | `0` |
-| `--top-p <P>` | Keep the most probable tokens that hold P of the probability | above 0, at most 1 | `1` |
-| `--min-p <P>` | Drop tokens less than P times as probable as the best | 0 to 1 | `0` |
+| `--temperature <T>` | Temperature; `0` picks the most probable token | from 0 | the model file's `temp`, else `0` |
+| `--top-k <N>` | Keep the N most probable tokens | a number of tokens, `0` for all | the model file's `top_k`, else `0` |
+| `--top-p <P>` | Keep the most probable tokens that hold P of the probability | above 0, at most 1 | the model file's `top_p`, else `1` |
+| `--min-p <P>` | Drop tokens less than P times as probable as the best | 0 to 1 | the model file's `min_p`, else `0` |
 | `--typical-p <P>` | Locally typical sampling | above 0, at most 1; `1` is off | `1` |
 | `--top-n-sigma <N>` | Keep the tokens within N standard deviations of the best logit | a number; `0` or less is off | `0` |
 | `--xtc-probability <P>` | XTC: the chance that the most probable tokens are removed | 0 to 1 | `0` (off) |

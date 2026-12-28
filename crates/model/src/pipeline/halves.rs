@@ -11,8 +11,10 @@
 //!   delta rule over the block's state; the gated norm with `z`; the output projection.
 //! - An attention layer: the query with its output gate per head (and the indexer's query),
 //!   the keys and the values (and the indexer's keys); the norms of the query and key heads
-//!   (where the layer has them) and the rotation; the append to the K/V pool (and the indexer's window and commit of its pooled
-//!   keys); where the layer has an indexer, its selection of the cells a row reads; the
+//!   (where the layer has them) and the rotation; the append to the K/V pool (and the indexer's
+//!   window and commit of its pooled keys, with the queries of an indexer that norms their input
+//!   made behind the other products);
+//!   where the layer has an indexer, its selection of the cells a row reads; the
 //!   attention gated by the sigmoid of the gate, where the layer has one, which is in the
 //!   queries' matrix or in one of its own ([`GateW`]); the output projection.
 //!
@@ -24,6 +26,7 @@ use ares_gpu::{AttentionShape, DevicePtr, RecurrentShape};
 use ares_runtime::ModelError;
 
 use crate::blocks::recurrent::Inputs;
+use crate::pipeline::shape::QueryNorm;
 use crate::pipeline::weights::{AttentionW, GateW, IndexerW, Mat, RecurrentW};
 
 /// A scratch buffer of the step's rows a half writes.
@@ -33,7 +36,8 @@ pub(crate) enum Buffer {
     Z,
     /// The queries after their norm and rotation (attention), the recurrent block's queries.
     Query,
-    /// The output before its projection.
+    /// The output before its projection; before the attention writes it, the input of the
+    /// indexer's queries where that is normed ([`QueryNorm::Input`]).
     Out,
     /// The attention's queries with their gates, as the product writes them.
     QueryGate,
@@ -46,6 +50,8 @@ pub(crate) enum Buffer {
     Gate,
     /// The indexer's queries.
     IndexQuery,
+    /// The weights of the indexer's query heads.
+    IndexWeight,
 }
 
 /// What a product reads.
@@ -191,8 +197,16 @@ pub(crate) trait Ops {
         k: DevicePtr,
         v: DevicePtr,
     ) -> Result<(), ModelError>;
-    /// The indexer's window over its keys `raw` with its queries `iq` (normed in place), and
-    /// the commit of its pooled keys.
+    /// The norm of the half's input that the indexer's queries are made of, into `to`
+    /// ([`QueryNorm::Input`]).
+    unsafe fn index_input(
+        &self,
+        env: &Self::Env<'_>,
+        ix: &IndexerW,
+        to: DevicePtr,
+    ) -> Result<(), ModelError>;
+    /// The indexer's window over its keys `raw` with its queries `iq` (normed in place where the
+    /// window norms them, [`QueryNorm::Heads`]), and the commit of its pooled keys.
     unsafe fn index(
         &self,
         env: &Self::Env<'_>,
@@ -208,12 +222,13 @@ pub(crate) trait Ops {
         at: &Self::AttentionAt,
     ) -> Result<Option<DevicePtr>, ModelError>;
     /// The indexer's selection of the cells each row past its dense limit reads, where the
-    /// step has such rows.
+    /// step has such rows, by its queries and the weights of their heads where it has some.
     unsafe fn select(
         &self,
         env: &Self::Env<'_>,
         at: &Self::AttentionAt,
         iq: DevicePtr,
+        weights: Option<DevicePtr>,
     ) -> Result<(), ModelError>;
     /// The attention of the step's rows over the cells the plan gives them.
     #[allow(clippy::too_many_arguments)]
@@ -280,6 +295,10 @@ pub(crate) fn attend<P: Ops>(
         }
         None => None,
     };
+    let weights = match a.indexer.as_ref().and_then(|ix| ix.weights.as_ref()) {
+        Some(m) => Some((m, part.buffer(Buffer::IndexWeight, m.n_out)?)),
+        None => None,
+    };
     // Rows that only write keys prepare the keys alone: their buffers of queries may hold
     // fewer rows (the mixture's `Options::whole_rows`).
     let n_head = if keys_only { 0 } else { a.n_head };
@@ -307,10 +326,24 @@ pub(crate) fn attend<P: Ops>(
         part.product_two(env, &a.k, k_raw, &a.v, v, Input::Half)?;
         if let Some((ix, iq, raw)) = index {
             part.independent(env);
-            if keys_only {
+            if keys_only || ix.query_norm == QueryNorm::Input {
                 part.product(env, &ix.k, Input::Half, raw)?;
             } else {
                 part.product_two(env, &ix.q, iq, &ix.k, raw, Input::Half)?;
+            }
+            if !keys_only {
+                if let Some((m, to)) = weights {
+                    part.independent(env);
+                    part.product(env, m, Input::Half, to)?;
+                }
+                // Behind every product of the half's input, whose prepared rows may lie where
+                // those of the normed one go.
+                if ix.query_norm == QueryNorm::Input {
+                    let normed = part.buffer(Buffer::Out, ix.q.n_in)?;
+                    part.index_input(env, ix, normed)?;
+                    part.prepare_for(env, normed, ix.q.n_in, &[&ix.q])?;
+                    part.product(env, &ix.q, Input::Core, iq)?;
+                }
             }
         }
         part.mark(env, Mark::Products)?;
@@ -326,7 +359,7 @@ pub(crate) fn attend<P: Ops>(
         }
         let stage = part.far_stage(env, at)?;
         if let Some((_, iq, _)) = index {
-            part.select(env, at, iq)?;
+            part.select(env, at, iq, weights.map(|(_, at)| at))?;
         }
         let gate = (!matches!(a.gate, GateW::None)).then_some(gate);
         part.attend(env, at, a.n_kv, q, gate, o, stage)?;

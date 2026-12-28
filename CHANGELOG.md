@@ -8,6 +8,8 @@ the release's notes.
 
 ### Breaking changes
 
+- A request that names no temperature is no longer greedy: it takes the server's options or the model file's `general.sampling.*` defaults (`temp`, `top_k`, `top_p`, `min_p`); `--temperature 0` or `"temperature": 0` brings that back (#588)
+
 ### Features
 
 - Release binaries for Linux x86_64, with CUDA or Vulkan chosen at run time (#478)
@@ -72,6 +74,9 @@ the release's notes.
 - A request of a few dozen tokens beside a long prompt is answered sooner on dense models when nobody generates (numbers in docs/dev/experiments/muse-glimmer-strata.md) (#571)
 - Decode steps of a mixture on AMD cards through HIP no longer fall to about half speed for a while: they keep to one stream (#572)
 - On several cards the first load of a mixture compares all of them, a range of layers on each and the main card alone, and keeps the fastest (#586)
+- Qwen4-35B writes 2 to 6 % faster past the first 2051 tokens on two cards: a step no longer sends the lists the GPU writes itself (#587)
+- Vulkan picks the cells that sparse attention reads 3 to 7 times faster past 131 072 tokens when it writes (#587)
+- Prompts of Qwen4-35B on NVIDIA cards 1.5 % faster: its stream mixers are read in a quarter less time (#589)
 
 ### Bug fixes
 
@@ -120,6 +125,7 @@ the release's notes.
 - Without a usable GPU, Ares and `ares setup` say once what CUDA and what Vulkan lack and what to install (#559)
 - `ares setup` names every drafter it will fetch, and always shows how far a drafter's download is (#559)
 - A long prompt or a large grammar no longer holds up other requests while it is tokenized (#579)
+- A download or a prompt cache on the drive is no longer taken for in use when a program was started while the one before it ended (#590)
 
 ### Other
 

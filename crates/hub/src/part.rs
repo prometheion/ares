@@ -64,22 +64,25 @@ impl Part {
             }
             // Another process may have finished it between the opening and the lock, and given it
             // its name: what is open here is then the model file itself.
-            if !same(&part).map_err(io_error(&path))? {
+            let same = same(&part);
+            // From here on the drop unlocks it, on every way out.
+            let part = Self {
+                disk: part,
+                path: path.clone(),
+                have: 0,
+                hash: Sha256::new(),
+                unsynced: 0,
+                synced_at: Instant::now(),
+                broken: false,
+            };
+            if !same.map_err(io_error(&path))? {
                 continue;
             }
             if dir.kept(source, file) == Kept::Ready {
                 remove(&path).map_err(io_error(&path))?;
                 return Ok(None);
             }
-            return Ok(Some(Self {
-                disk: part,
-                path,
-                have: 0,
-                hash: Sha256::new(),
-                unsynced: 0,
-                synced_at: Instant::now(),
-                broken: false,
-            }));
+            return Ok(Some(part));
         }
     }
 
@@ -183,6 +186,14 @@ impl Part {
         dir.mark(source, file, file.sha256, &metadata).map_err(io_error(&path))?;
         let _ = fs::remove_file(dir::synced(&self.path));
         Ok(())
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        // A child forked while the lock was held inherited the open file, and with it the lock
+        // until its exec; unlocking here releases it in the child too.
+        let _ = self.disk.unlock();
     }
 }
 

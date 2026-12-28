@@ -8,9 +8,10 @@
 
 use ares_core::GgmlType;
 use ares_gguf::{Gguf, TensorInfo};
+use ares_gpu::IndexNorm;
 
 use crate::files::{FileError, Keys, MAX_BLOCKS, vocabulary};
-use crate::pipeline::shape::{Experts, FeedForward, Indexer, Lookup};
+use crate::pipeline::shape::{CellScore, Experts, FeedForward, Indexer, Lookup, QueryNorm};
 use crate::qwen4exp::error::{Error, Result};
 
 /// The architecture name in `general.architecture` and the prefix of its keys.
@@ -353,9 +354,9 @@ impl Config {
             ));
         }
         let top_k = keys.uint("attention.indexer.top_k")?;
-        if block == 1 || (block > 0 && !top_k.is_multiple_of(block)) {
+        if block > 0 && !top_k.is_multiple_of(block) {
             return inconsistent(format!(
-                "the compress ratio must be above 1 and divide attention.indexer.top_k, found \
+                "the compress ratio must divide attention.indexer.top_k, found \
                  {block} and {top_k}"
             ));
         }
@@ -378,6 +379,7 @@ impl Config {
         let n_k_heads = keys.uint("ssm.group_count")?;
         let n_v_heads = keys.uint("ssm.time_step_rank")?;
 
+        let rms_eps = keys.float("attention.layer_norm_rms_epsilon")?;
         let mut config = Config {
             n_layer,
             n_nextn,
@@ -387,7 +389,7 @@ impl Config {
             n_vocab: 0,
             n_ctx,
             default_context: None,
-            rms_eps: keys.float("attention.layer_norm_rms_epsilon")?,
+            rms_eps,
             attention_layers,
             attention: Attention {
                 n_head,
@@ -405,6 +407,9 @@ impl Config {
                 key_dim: keys.uint("attention.indexer.key_length")?,
                 block,
                 top_k,
+                score: CellScore::Sum,
+                norm: IndexNorm::Rms(rms_eps),
+                query_norm: QueryNorm::Heads,
             },
             recurrent: Recurrent {
                 conv_kernel: keys.uint("ssm.conv_kernel")?,
