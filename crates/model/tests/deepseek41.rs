@@ -361,6 +361,15 @@ fn a_key_or_value_the_implementation_does_not_know_is_refused_by_name() {
             if key == "deepseek41.attention.sliding_window"),
         "{err}"
     );
+    // A header without a tensor needs the tokenizer's token list for its vocabulary.
+    let mut e = header();
+    remove(&mut e, "tokenizer.ggml.tokens");
+    let err = refused("missing-vocabulary", &e);
+    assert!(
+        matches!(&err, Error::File(FileError::MissingKey { key })
+            if key == "tokenizer.ggml.tokens"),
+        "{err}"
+    );
     // A description whose keys are only partly there names the missing key.
     let mut e = header();
     remove(&mut e, "deepseek41.ple.layers");
@@ -517,6 +526,18 @@ fn relations_between_keys_are_refused_with_a_sentence_each() {
     let err = refused("relation-candidate-ratio", &e);
     assert!(matches!(&err, Error::Inconsistent { .. }), "{err}");
     assert!(err.to_string().contains("candidate mask is shared across one ratio"), "{err}");
+
+    // An Engram table whose row count overflows u64.
+    let mut e = header();
+    let mut vocab = vec![1u64; 12];
+    let mut offsets = vec![0u64; 12];
+    vocab[0] = u64::MAX;
+    offsets[1] = u64::MAX;
+    set(&mut e, "deepseek41.ple.head_vocab_sizes", Val::U64s(vocab));
+    set(&mut e, "deepseek41.ple.head_offsets", Val::U64s(offsets));
+    let err = refused("relation-engram-overflow", &e);
+    assert!(matches!(&err, Error::Inconsistent { .. }), "{err}");
+    assert!(err.to_string().contains("overflows at head 1"), "{err}");
 }
 
 /// The metadata of the real UD-IQ2_XXS header, without its token list so that
