@@ -108,6 +108,16 @@ impl<'g> Keys<'g> {
         self.uints(suffix)?.ok_or_else(|| FileError::MissingKey { key: self.name(suffix) })
     }
 
+    /// An array of floating point numbers, `None` when the key is absent.
+    pub(crate) fn floats(&self, suffix: &str) -> Result<Option<Vec<f32>>, FileError> {
+        self.array(suffix, "a number", |item| item.as_f64().map(|x| x as f32))
+    }
+
+    /// An array of floating point numbers that the file must have.
+    pub(crate) fn required_floats(&self, suffix: &str) -> Result<Vec<f32>, FileError> {
+        self.floats(suffix)?.ok_or_else(|| FileError::MissingKey { key: self.name(suffix) })
+    }
+
     /// An array of booleans, `None` when the key is absent.
     pub(crate) fn bools(&self, suffix: &str) -> Result<Option<Vec<bool>>, FileError> {
         self.array(suffix, "a boolean", |item| item.as_bool())

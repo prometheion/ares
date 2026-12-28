@@ -20,6 +20,7 @@ pub mod architectures;
 mod blocks;
 pub use blocks::arena::uploaded_bytes;
 pub mod chat;
+pub mod deepseek41;
 pub mod dense;
 pub mod dflash;
 pub mod drafters;
