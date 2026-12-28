@@ -20,8 +20,7 @@ Ares's kernels compile for AMD's cards and the server drives them through ROCm's
 **What helps most now:**
 
 1. With an RX 7000 or 6000: the steps from the first on.
-2. With an RX 9000: a dense model's decode, one reply alone, which is about 16 % slower than through
-   Vulkan: step 4 with `ARES_TEST_HIP_GRAPHS=1` and without ([step 6](#6-speed-once-the-answers-are-right)).
+2. With an RX 9060 (`gfx1200`), or two cards of RDNA 4: any of the steps. One RX 9070 XT is all that has run.
 
 **Before you start.**
 

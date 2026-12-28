@@ -187,5 +187,7 @@ Four servers in turn (HIP, Vulkan, Vulkan, HIP), `--parallel 4`, each with the s
   attention (`attn_item_d256_v16`) took up to 156 ms.
 - **One reply of the 27B is slower through HIP**, by 16 %: 29.6 ms a step against 25.0, with about 1 250 launches in
   each; and so is one that no other prompt delays among four agents, 21.3 and 25.2 tokens/s against 34.3 and 34.2
-  (over 6 to 19 s of replies). The turns count more: HIP is the default all the same. On
-  the 0.8B `ARES_TEST_HIP_GRAPHS=1` had won 7 to 10 %; not tried on the 27B.
+  (over 6 to 19 s of replies). The turns count more: HIP is the default all the same.
+- **Launches are not where it goes.** With `ARES_TEST_HIP_GRAPHS=1`, which had won 7 to 10 % on the 0.8B, the same reply
+  ran at 34.7 tokens/s and a step took 29.1 ms; the other lines did not move. By the load's probe the weight products
+  take 21.0 ms of a step, so about 8 ms are everything else: attention, norms, the recurrent layers.
