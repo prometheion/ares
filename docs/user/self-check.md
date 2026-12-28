@@ -89,7 +89,7 @@ the first that loads with the check's context is measured.
    The check runs CUDA's devices or HIP's, since one process runs only one of them: CUDA's where
    there is one this build runs, else HIP's in a build with kernels for the card. `--devices ROCm0`
    asks for HIP, and then the scenarios run through it too; without it they run on the backend a
-   server would choose, which for an AMD card is Vulkan
+   server would choose, which is HIP for RDNA 4 and Vulkan for the other AMD cards
    ([hardware.md](hardware.md#amd-cards-through-hip)).
 2. **The drive** of the first place named: its model and file system, and how fast the largest
    model file there reads past the page cache, in order by one reader in blocks of 8 MiB (1 GiB

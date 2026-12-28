@@ -500,13 +500,13 @@ pub const OPTIONS: &[Opt] = &[
         "--backend",
         "<NAME>",
         "cuda: the devices run through CUDA (the GPU classes it was tested on)\n\
-         hip: AMD's cards run through ROCm (in a build with kernels for them; for \
-         testers: one RX 9070 XT ran it)\n\
+         hip: AMD's cards run through ROCm (in a build with kernels for them; \
+         RDNA 3 and RDNA 2 are for testers)\n\
          vulkan: the devices run through the Vulkan backend (every GPU with a Vulkan driver, \
          but Intel and integrated GPUs are not supported yet; one device or --split layer; a \
          mixture of experts runs on one AMD card)\n\
-         [default: cuda where the CUDA driver reports a device of a class this build runs, \
-         else vulkan]",
+         [default: cuda where the CUDA driver reports a device of a class this build runs; \
+         else hip where every card is an RDNA 4 card the build has kernels for; else vulkan]",
     )
     .choices(&["cuda", "hip", "vulkan"]),
     Opt::model(

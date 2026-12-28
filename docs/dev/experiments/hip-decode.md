@@ -180,9 +180,12 @@ Four servers in turn (HIP, Vulkan, Vulkan, HIP), `--parallel 4`, each with the s
 | One agent, turns a minute | 15.04, 15.58 | 10.38, 11.17 | 7.22, 7.17 | 5.09, 5.09 |
 | One reply alone, tokens/s | 86.7, 99.5 | 66.1, 91.8 | 34.2, 34.1 | 40.6, 40.6 |
 
-- The two runs of a backend differ by 7 % at most in all but the last line; the backends by 1.3 to 3.1 times.
+- The two runs of a backend differ by up to 8 % in turns a minute and up to 19 % in the median first token; the
+  backends by 1.3 to 3.1 times in all but the last line.
 - **The 27B's long prompt is about kernels, not host memory**: its K and V lie in VRAM on both sides. A step of 512
   rows took 435 ms through HIP at the load and 691 through Vulkan, and later in the run single launches of Vulkan's
-  attention (`attn_item_d256_v16`) took up to 17 ms.
-- **One reply of the 27B is slower through HIP**: 29.6 ms a step against 25.0, with about 1 250 launches in each. On
+  attention (`attn_item_d256_v16`) took up to 156 ms.
+- **One reply of the 27B is slower through HIP**, by 16 %: 29.6 ms a step against 25.0, with about 1 250 launches in
+  each; and so is one that no other prompt delays among four agents, 21.3 and 25.2 tokens/s against 34.3 and 34.2
+  (over 6 to 19 s of replies). The turns count more: HIP is the default all the same. On
   the 0.8B `ARES_TEST_HIP_GRAPHS=1` had won 7 to 10 %; not tried on the 27B.

@@ -20,7 +20,7 @@ Ares's kernels compile for AMD's cards and the server drives them through ROCm's
 **What helps most now:**
 
 1. With an RX 7000 or 6000: the steps from the first on.
-2. With an RX 9000: a dense model's decode, one reply alone, which is about 15 % slower than through
+2. With an RX 9000: a dense model's decode, one reply alone, which is about 16 % slower than through
    Vulkan: step 4 with `ARES_TEST_HIP_GRAPHS=1` and without ([step 6](#6-speed-once-the-answers-are-right)).
 
 **Before you start.**
@@ -151,7 +151,7 @@ Ask as in step 4: a short question, a text of 8000 tokens or more, a second turn
 
 ### 6. Speed, once the answers are right
 
-Whether HIP is as fast as Vulkan decides whether the server ever takes it by itself. With nothing else on the card, on the 35B (step 5) and on a dense model that fits
+Whether HIP is as fast as Vulkan decides whether the server takes it by itself for a generation. With nothing else on the card, on the 35B (step 5) and on a dense model that fits
 (step 4; a 27B says more than the 0.8B):
 
 - the same three requests through `--devices ROCm0` and `--devices Vulkan0`, a text of 8000 tokens or

@@ -110,7 +110,7 @@ pub struct Options {
 impl Options {
     /// The load whose devices `--vram` is held against: the backend asked for, or the one a server
     /// takes by itself, but HIP where the check drives it ([`machine::native_of`]): a check takes
-    /// an AMD card this build has kernels for, tested or not, where a server takes Vulkan.
+    /// an AMD card this build has kernels for, tested or not, where a server takes Vulkan for the untested.
     pub fn capped(&self) -> LoadOptions {
         let hip = || Some(machine::native_of(None)).filter(|native| *native == Backend::Hip);
         LoadOptions {

@@ -326,7 +326,9 @@ impl Gfx {
     /// Whether the target is of GPUs in a processor, whose memory is the system's. No card has
     /// one of these.
     pub fn is_integrated(self) -> bool {
-        matches!(self.0, 0x1033 | 0x1035..=0x1037 | 0x1103 | 0x1150..=0x1153)
+        // Vega's first: the engine has no kernels for them, but one beside a card is no card.
+        matches!(self.0, 0x902 | 0x909 | 0x90c)
+            || matches!(self.0, 0x1033 | 0x1035..=0x1037 | 0x1103 | 0x1150..=0x1153)
     }
 
     /// Whether machine code of one of the targets `built` runs on this card: its own or its
@@ -391,7 +393,11 @@ mod tests {
             assert_eq!(Gfx(gfx).is_integrated(), integrated, "{gfx:x}");
             assert!(Gfx(gfx).class_name().ends_with(", integrated)"), "{gfx:x}");
         }
-        for card in [0x1030, 0x1032, 0x1100, 0x1102, 0x1200, 0x1201] {
+        assert!(
+            [0x902, 0x909, 0x90c].iter().all(|g| Gfx(*g).is_integrated()),
+            "Ryzen 2000 to 5000"
+        );
+        for card in [0x906, 0x1010, 0x1030, 0x1032, 0x1100, 0x1102, 0x1200, 0x1201] {
             assert!(!Gfx(card).is_integrated(), "{card:x}");
         }
     }

@@ -49,14 +49,15 @@ card through CUDA. [dev/turing-profiling.md](../dev/turing-profiling.md) says wh
 A class that is not tested can be named on purpose, and the build warns. A class below 7.5 is an
 error, and so is a class the installed `nvcc` does not list.
 
-### CUDA or Vulkan
+### CUDA, HIP or Vulkan
 
 Without `--backend` ([options.md](options.md)) the server picks:
 
 | The machine | Backend |
 | --- | --- |
 | The CUDA driver reports a device of a class this build runs | CUDA |
-| No CUDA driver, no CUDA device, or none of such a class | Vulkan |
+| None of that, a build with kernels for AMD's cards, and every card is of RDNA 4 (an integrated GPU does not count) | HIP |
+| Else: no CUDA driver, no CUDA device, or none of such a class | Vulkan. So a card of RDNA 4 beside one that HIP cannot run, or runs only by name, shares the work through Vulkan as before; the log names that card |
 | A CUDA driver older than the build needs (CUDA 13.0, the NVIDIA 580 series) | Vulkan, with a warning that names the driver's CUDA version, the one needed and the classes a newer driver runs through CUDA (the old driver is not asked for its GPUs) |
 | A CUDA driver that is there but fails (cuInit, a library that does not match the kernel module, a library `ARES_LIBCUDA` names that does not load) | the load is refused with its error; `--backend vulkan` takes Vulkan on purpose |
 | A build without the CUDA toolkit (no `nvcc`) | Vulkan only; every CUDA device is refused |
@@ -69,10 +70,10 @@ was not taken. With `--backend` the message names that backend alone.
 ### AMD cards through HIP
 
 A build with ROCm's compiler has Ares's CUDA kernels for AMD's cards too, and runs them through
-ROCm's HIP. **Cards of RDNA 4 (RX 9000) take it by themselves** where ROCm's runtime is there: on an
+ROCm's HIP. **Cards of RDNA 4 (RX 9000) take it by themselves** where ROCm's runtime is there and no other kind of card is: on an
 RX 9070 XT four agents finished 1.5 to 1.6 times as many turns a minute as through Vulkan, with
 Qwen4 35B-A3B and with a 27B ([the comparison](../dev/experiments/hip-decode.md#hip-against-vulkan-with-several-agents)).
-One reply alone of the 27B is written about 15 % slower; `--backend vulkan` takes Vulkan.
+One reply alone of the 27B is written about 16 % slower; `--backend vulkan` takes Vulkan.
 
 **RDNA 3 and RDNA 2 are for testers** ([#514](https://github.com/prometheion/ares/issues/514)): no
 such card has run it, so they run through Vulkan unless `--backend hip` (or `--devices ROCm0`) asks
@@ -202,7 +203,7 @@ device order: CUDA0 (430 GB/s), CUDA1 (330 GB/s) (the fastest by the copy rate m
 
 ### A drafter on a card of its own
 
-`--draft-device CUDA1` (`Vulkan1` on Vulkan) puts a mixture's DFlash drafter (`--drafters
+`--draft-device CUDA1` (`Vulkan1` on Vulkan, which an RDNA 4 card then takes too) puts a mixture's DFlash drafter (`--drafters
 dflash`) on a card the model does not use (`--devices 0`): the model on the cards `--devices`
 names, the drafter with its context and buffers on the other one. The model's card keeps that
 room for its expert slots. The drafter makes there the drafts it makes beside the model.

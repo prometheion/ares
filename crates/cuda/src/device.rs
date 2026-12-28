@@ -71,8 +71,8 @@ pub const BUILT_CLASSES: &[(u32, u32)] = include!(concat!(env!("OUT_DIR"), "/cla
 pub const BUILT_GFX: &[&str] = include!(concat!(env!("OUT_DIR"), "/gfx.rs"));
 
 /// The AMD targets, as [`BUILT_GFX`] names them, whose cards have shown that they compute right
-/// through HIP (a passed self-check and a real model on a card of that generation) and no slower
-/// than through Vulkan. The server takes HIP by itself only for these; for the others the
+/// through HIP (a passed self-check and a real model on a card of that generation) and that they
+/// finish no fewer turns than through Vulkan, alone and with several agents. The server takes HIP by itself only for these; for the others the
 /// operator names it, and Vulkan runs them otherwise. RDNA 4: an RX 9070 XT, 1.5 to 1.6 times
 /// as many turns a minute as through Vulkan with four agents
 /// (`docs/dev/experiments/hip-decode.md`, #514). RDNA 3 and RDNA 2 have run on no card.

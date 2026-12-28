@@ -26,7 +26,7 @@ ares-linux-x86_64/ares --version
 
 The binary picks the backend when it loads a model: CUDA where the NVIDIA driver is there and new
 enough, Vulkan otherwise, and the log says which and why. An NVIDIA driver older than CUDA 13
-runs the card through Vulkan, with a warning ([hardware.md](hardware.md#cuda-or-vulkan)).
+runs the card through Vulkan, with a warning ([hardware.md](hardware.md#cuda-hip-or-vulkan)).
 
 The rest of this page writes `ares` for the binary: `ares-linux-x86_64/ares` here, or
 `target/release/ares` for a build from the source.
