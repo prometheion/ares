@@ -8,7 +8,7 @@
 //! names, keys and values in the text, and takes what stands between them as
 //! the pieces of the format. Nothing is known by the name of a model.
 //!
-//! Two forms are understood. The first is the one of Qwen3.8's template: the
+//! Three forms are understood. The first is the one of Qwen3.8's template: the
 //! name of the tool in a tag, and every argument between a tag that names it
 //! and a tag that closes it, a string as it is and every other value as JSON.
 //!
@@ -29,6 +29,14 @@
 //! <tool_call>
 //! {"name": "NAME", "arguments": {"KEY": VALUE}}
 //! </tool_call>
+//! ```
+//!
+//! The third is Mistral's: the marker, the name, `[ARGS]` and one JSON object
+//! that ends the call, with nothing behind the object. The bracket that closes
+//! the object says where the call ends, so `call_close` is empty.
+//!
+//! ```text
+//! [TOOL_CALLS]NAME[ARGS]{"KEY": VALUE}
 //! ```
 //!
 //! The pieces are checked: the calls of the rendered message are written again
@@ -200,10 +208,14 @@ fn json_object(calls: &str, bare: bool) -> Option<ToolFormat> {
         before_calls: before_calls.to_owned(),
         between_calls: between_calls.to_owned(),
     };
-    let pieces = [&format.call_open, &format.name_close, &format.call_close];
     // The marker that tells a call has begun is a tag: a call that starts with
     // the bracket of its object has none, and any JSON in a reply would be one.
-    if pieces.iter().any(|piece| piece.is_empty()) || format.trigger().contains(['{', '"']) {
+    // The end of the call may be empty: the arguments are one JSON object, and
+    // its closing bracket is where the call ends.
+    if format.call_open.is_empty()
+        || format.name_close.is_empty()
+        || format.trigger().contains(['{', '"'])
+    {
         return None;
     }
     // The pieces and the objects the template wrote must write the three

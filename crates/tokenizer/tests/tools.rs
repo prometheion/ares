@@ -166,6 +166,27 @@ fn the_published_hermes_and_qwen25_templates_write_calls_as_a_json_object() {
     }
 }
 
+/// Mistral 5 Nano's form: a marker, the name, `[ARGS]` and one JSON object
+/// that ends the call, with nothing behind it.
+#[test]
+fn a_call_that_ends_with_its_object_has_a_format() {
+    let format = published("mistralai-NemoChonk").tool_format().expect("Mistral 5 Nano");
+    assert_eq!(
+        format,
+        ares_api::ToolFormat {
+            call_open: "[TOOL_CALLS]".into(),
+            name_close: "[ARGS]".into(),
+            param_open: String::new(),
+            key_close: String::new(),
+            param_close: String::new(),
+            call_close: String::new(),
+            before_calls: String::new(),
+            between_calls: String::new(),
+        }
+    );
+    assert_eq!(format.trigger(), "[TOOL_CALLS]");
+}
+
 /// The forms of the calls of every template of the collection: a line per
 /// template with the pieces that open a call, close the name and close the
 /// call, or `-` where the template has no form, and a line that says the
