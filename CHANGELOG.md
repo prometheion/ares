@@ -68,8 +68,8 @@ the release's notes.
 - Prompts of 27K tokens of the 27B on one NVIDIA card about 6 % faster at the same step, part of the gain above: no rest of a step reads the context alone (#571)
 - A request of a few dozen tokens beside a long prompt is answered sooner on dense models when nobody generates (numbers in docs/dev/experiments/muse-glimmer-strata.md) (#571)
 - Decode steps of a mixture on AMD cards through HIP no longer fall to about half speed for a while: they keep to one stream (#572)
-- Qwen4-35B writes 3 to 6 % faster past the first 2051 tokens on two cards: a step no longer sends the lists the GPU writes itself (#0)
-- Vulkan picks the cells that sparse attention reads 3 to 7 times faster past 131 072 tokens (#0)
+- Qwen4-35B writes 2 to 6 % faster past the first 2051 tokens on two cards: a step no longer sends the lists the GPU writes itself (#0)
+- Vulkan picks the cells that sparse attention reads 3 to 7 times faster past 131 072 tokens when it writes (#0)
 
 ### Bug fixes
 

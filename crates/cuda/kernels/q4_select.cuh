@@ -48,7 +48,7 @@
 #define Q4_SEL_NONE 0xffffffffu
 // The blocks of a chunk of a long row at most (#300): what a block of Q4_SEL_MANY_THREADS holds in
 // registers. A row past what a block of Q4_SEL_THREADS holds in registers (Q4_SEL_CHUNKED_FROM
-// blocks), in a launch of few rows, is picked in two kernels: ares_q4_select_chunks takes the best
+// blocks) is picked in two kernels: ares_q4_select_chunks takes the best
 // k of each chunk on a block of its own, so that the row's scores are read once and on many
 // multiprocessors (before, each of the radix passes read them again, on one multiprocessor), and
 // ares_q4_select_merge then picks among those candidates. The best k of a row are among the best
@@ -343,7 +343,7 @@ static __device__ __forceinline__ uint32_t q4_pick(Src src, uint32_t nb, uint32_
 }
 
 // Selection for the rows row0 .. row0 + grid.x - 1 of the step, one thread
-// block per row (THREADS of them). With CHUNKED, a row of more than Q4_SEL_CHUNK blocks picks
+// block per row (THREADS of them). With CHUNKED, a row of more than Q4_SEL_CHUNKED_FROM blocks picks
 // among the candidates ares_q4_select_chunks left in its scores.
 //
 //   scores   [row of the launch][score_stride] f32 from ares_q4_block_scores

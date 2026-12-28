@@ -8,8 +8,8 @@
 // weight, 1 a layer norm with a weight and, behind it, a bias).
 //
 //   mode 0, window: a workgroup per item. Items [0, n_rows * IH) are query heads,
-//     u[row][e] = rope(rms(iq[row][e]) * q_norm, row), and there are none with a null iq; then n_segs * max_new_blocks items, block b
-//     of the blocks segment s completes, whose pooled key
+//     u[row][e] = rope(rms(iq[row][e]) * q_norm, row), and there are none with a null iq; then
+//     n_segs * max_new_blocks items, block b of the blocks segment s completes, whose pooled key
 //     P[j] = rope(rms(mean of the raw keys of its cells) * k_norm, its first cell)
 //     goes into the key pool (not for a replay, whose blocks are cached). The carried state is
 //     read, not written.

@@ -68,7 +68,7 @@ are beside it, so a decode step could take it. It would change the last bits of 
 | 140 000 | 4 | 20.59, 17.98 | 17.46, 17.42 |
 
 Reading the 140 000 tokens took 109 and 90 s with the old build and 90 and 90 with the new one; the first of the four
-read the n-gram table's file from a cold drive. So prompts are level, and a decode step is 3 to 6 % shorter: it no longer
+read the n-gram table's file from a cold drive. So prompts are level, and a decode step is 2 to 6 % shorter: it no longer
 sends the ranges its selection writes, which with room for 2048 rows are 12.6 MB a step and a device. A part with room
 for fewer rows sent fewer.
 
