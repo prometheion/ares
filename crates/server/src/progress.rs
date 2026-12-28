@@ -335,8 +335,8 @@ pub(crate) fn first_start(measures: Duration, again: bool, skip: &str) {
 pub(crate) fn begin_tries(steps: u32, open: Vec<&'static str>) {
     with_here(|load| {
         load.tries = true;
-        load.open = open;
-        load.first.get_or_insert_default().steps = steps;
+        load.open.extend(open);
+        load.first.get_or_insert_default().steps += steps;
     });
 }
 
@@ -694,5 +694,29 @@ mod tests {
         earlier(model, 90);
         assert!(of(model).unwrap().doing.contains(" for 1 min 43 s"));
         finish();
+    }
+
+    /// A second `begin_tries` adds its steps and decisions to those there are, and a second
+    /// `first_start` does not print the notice again.
+    #[test]
+    fn a_second_trial_adds_its_steps_and_decisions() {
+        let model = "a-model-with-two-trials";
+        let (said, _) = logged(|| {
+            begin(model);
+            first_start(Duration::from_secs(6 * 60), false, "the split, first");
+            begin_tries(3, vec!["the split over the cards"]);
+            first_start(Duration::from_secs(8 * 60), false, "the drafters, second");
+            begin_tries(5, vec!["what drafts"]);
+            let load = of(model).unwrap();
+            assert_eq!(load.first.unwrap().steps, 8);
+            let done = finish();
+            assert_eq!(done.open, ["the split over the cards", "what drafts"]);
+            assert!(done.chosen.is_empty());
+        });
+        assert_eq!(said.matches("FIRST START").count(), 1, "{said}");
+        assert!(
+            said.contains("the split, first") && !said.contains("the drafters, second"),
+            "{said}"
+        );
     }
 }

@@ -2071,7 +2071,7 @@ fn name_of(drafter: &Drafter) -> String {
 }
 
 /// `options` without a drafter, and without the options of drafting.
-fn plain(options: &LoadOptions) -> LoadOptions {
+pub(super) fn plain(options: &LoadOptions) -> LoadOptions {
     LoadOptions {
         drafters: Some(Vec::new()),
         window: None,

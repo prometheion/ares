@@ -618,14 +618,20 @@ impl Loader for DeviceLoader {
         // other models leave of it.
         options.ram = site.named_ram;
         let loaded = crate::names::resolve(&options).and_then(|options| {
-            let mut one = |options: &LoadOptions| {
-                cards::load(options, site, self.drafters, &self.stop, &mut |options| {
-                    let options = LoadOptions { ram: site.ram, ..options.clone() };
-                    load_until(&options, site, &self.stop)
-                })
+            let mut plain = |options: &LoadOptions| {
+                let options = drafters::plain(options);
+                let options = LoadOptions { ram: site.ram, ..options };
+                load_until(&options, site, &self.stop)
             };
             let (mode, rooms) = (self.drafters, &vram::rooms);
-            drafters::load(&options, mode, site.beside, &self.stop, rooms, &mut one)
+            let mut rest = |options: &LoadOptions| {
+                let mut one = |options: &LoadOptions| {
+                    let options = LoadOptions { ram: site.ram, ..options.clone() };
+                    load_until(&options, site, &self.stop)
+                };
+                drafters::load(options, mode, site.beside, &self.stop, rooms, &mut one)
+            };
+            cards::load(&options, site, mode, &self.stop, &mut plain, &mut rest)
         });
         match loaded {
             Ok(loaded) => {
