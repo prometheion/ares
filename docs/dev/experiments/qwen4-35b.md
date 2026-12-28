@@ -55,7 +55,8 @@ most of it in layers 8 to 23, and 47 % of its rows of a layer pick other experts
 arithmetic that matters more for it (8-bit activations in the decode kernels) is not known.
 
 **Greedy answers through the runtime** (`qwen4exp_runtime`,
-`qwen4_35b_answers_within_the_measured_drift_from_the_reference_in_every_placement`: three answers of 32 tokens, each
+`qwen4_35b_answers_within_the_measured_drift_from_the_reference_in_every_placement`, whose bounds are others since
+["The drift test measured anew"](#the-drift-test-measured-anew-2026-12-27): three answers of 32 tokens, each
 placement, every miss uploaded and the CPU computing its share, judged along the answer by
 the reference): 36 of 576 tokens not the reference's most likely, the furthest 2.39 below it
 in its logits (the first token of the German answer, two devices by layers with the CPU's
@@ -167,6 +168,47 @@ drift over the layers and the answers that leave the near ties are the 35B's sen
 8-bit activations and the `q8` cache, which llama.cpp's CPU build shares. More precision (f16
 activations in the decode kernels, K and V in f16) is the only lever, at a cost in speed and
 VRAM; that the weak multilingual output is the model's stands (the owner's note).
+
+## The drift test measured anew (2026-12-27)
+
+With the stream mixers' read of few rows on the tensor cores ([blackwell.md](blackwell.md)) the test above
+failed in 4 of 12 runs on an RTX 5060 Ti, and in 0 of 10 with `dev/0.2`. Its bounds (3.0 below, 8 % other
+tokens) were those of the RTX 4070 and 3060, over 32 tokens an answer in both ways to serve a miss together.
+Now an answer has 96 tokens, so a run judges 288 in each way, and each way has bounds of its own.
+
+The 35B in UD-Q4_K_XL on the RTX 5060 Ti alone, load 7 to 11 where it was noted, tokens read along the answers by the reference;
+`dev/0.2` is 49d1aa76, the branch 767d6442 and the same kernels after it:
+
+| Of 288 tokens a run | Runs | Other than the most likely | More than 1.5 below it, a run | Furthest |
+| --- | --- | --- | --- | --- |
+| Every miss uploaded, `dev/0.2` | 2, the same | 17 | 0 | 1.31 |
+| Every miss uploaded, the branch | 11, the same | 20 | 2 | 2.23 |
+| The CPU computes a share, `dev/0.2` | 24 | 8 to 23, 14.1 in the mean | 0 to 4, 1.1 in the mean | 4.49 |
+| The CPU computes a share, the branch | 33 | 7 to 20, 13.5 in the mean | 0 to 4, 0.8 in the mean | 4.22 |
+
+- **The branch is not shown to be worse.** Where the CPU computes a share, which misses it takes goes by the
+  time, so the runs are samples, and the two builds are alike. With every miss uploaded a build writes one
+  text: one sample for each, and too little to tell them apart.
+- **The old bounds failed by chance.** In the first 32 tokens of its one text the branch has 9 other tokens
+  with every miss uploaded and `dev/0.2` 5, of the 15 of 192 that both ways could have; and a token more than
+  3 below comes in every eighth run of 288 where the CPU computes a share, with either build.
+- On the RTX 4070 and the RTX 3060 with IQ3_XXS (one run each: one card, by layers, both on every layer):
+  8, 8 and 9 other tokens with every miss uploaded, 8, 8 and 11 with the CPU's share, the furthest 2.54.
+
+**The bounds**, of 288 tokens: at most 10 % other than the most likely, at most 4 (every miss uploaded) or 5
+(the CPU's share) more than 1.5 below it, none more than 3.0 or 6.0. **What they catch**, one run each with a
+fault put in:
+
+| Fault | Every miss uploaded: other, beyond 1.5, furthest | The CPU's share | |
+| --- | --- | --- | --- |
+| No n-gram rows | 228, 174, 21.3 | 186, 146, 21.0 | fails |
+| Every second n-gram row lost | 35, 11, 6.36 | 25, 12, 5.07 | fails |
+| The CPU's share lost | 20, 2, 2.23 | 23, 9, 6.41 | fails |
+| The CPU's share halved | 20, 2, 2.23 | 21, 4, 5.07 | passes |
+| The CPU's share a fifth too small | 20, 2, 2.23 | 16, 4, 2.46 | passes |
+
+So the test holds the whole, not a small error of the CPU's share: that is for the tests of each layer and of the
+CPU's kernels against the device's.
 
 ## The MTP block (2026-12-06)
 
@@ -417,8 +459,9 @@ VRAM, no expert on the drive; device time per step by kind, then the host):
 | Flash-Next IQ2_XS, 32k | 25.5-26.0 ms | 6.40 | 4.23 | 15.29 | 1.06 | 0.76 | 2.0-2.7 / 8.2-9.3 ms |
 
 The dense weights (2.27 GiB) are read near the card's bandwidth (5.7 ms against 4.8 at
-504 GB/s). The stream mixers are not: their 644 MiB of Q8_0 take 4.0 ms, 168 GB/s, a third of
-the bandwidth; that is the largest cost a kernel could cut (about 2.5 ms, 15 % of a step).
+504 GB/s). The stream mixers are not: their 347 MiB of Q8_0 take 4.0 ms, 91 GB/s, a fifth of
+the bandwidth; that is the largest cost a kernel could cut (about 3.2 ms, 19 % of a step). (Corrected on
+2026-12-25: this said 644 MiB and 168 GB/s, which is their size in BF16.)
 The experts are the 35B's eight picks of 1.86 MiB in each of 40 layers, and the CPU's share
 where VRAM has no slot.
 
@@ -1046,7 +1089,8 @@ them over all 46 of the RTX 4070 (at most two each; the RTX 3060's 28 take three
 way). So a read takes the one launch only where a probe at load found it faster for the shape
 and the number of rows (`Q4Kernels::measure_read`: copies of the mixer of random bytes, twice
 the L2 cache together, each way in bursts of 16, the fastest of five; logged at load as "stream
-mixers' fused reads measured"); unmeasured, the two launches. On the RTX 4070 the probe takes
+mixers' fused reads measured"; since 2026-12-26 "stream mixers' fused reads", and mixers in Q8_0 take
+neither, `blackwell.md`, "The mixers after it"); unmeasured, the two launches. On the RTX 4070 the probe takes
 the two launches for one row of Q5_K (20.9 / 20.9 to 22.7 / 23.0 us in five probes) and either
 for Q4_K (a tie), the one launch everywhere else; on the RTX 3060 the one launch for one row of
 every type. Beside the probe, a rule from the registers: the one launch only where its registers

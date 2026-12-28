@@ -60,7 +60,15 @@ uint spread_pairs(uint x) {
 // The table lives in shared memory, 16 entries by 32 lanes, entry n of lane l at
 // n * 32 + l: lane l always reads bank l, so any 32 indices are conflict free, and
 // the compiler can address it with the lane's constant offset.
+//
+// In narrow warps (warp.glsl) a lookup is a message to shared memory whatever it brings, so the
+// table has an entry for a whole byte, the levels of both nibbles: that of the low one in byte
+// 0, that of the high one in byte 2, where a second lookup's fit between them.
+#if ARES_NARROW
+shared uint kvlut[256];
+#else
 shared uint kvlut[16 * 32];
+#endif
 
 // IQ4_NL's levels, unless the including file says which 16 signed bytes it maps
 // nibbles to (the 4-bit float types do).
@@ -68,6 +76,21 @@ shared uint kvlut[16 * 32];
 #define KV_TABLE ares_kvalues_iq4nl
 #endif
 
+#if ARES_NARROW
+void iq4_init(uint t) {
+    for (uint i = t; i < 256; i += ARES_MMVQ_WARPS * 32) {
+        kvlut[i] = (uint(KV_TABLE[i & 15u]) & 0xFFu) | ((uint(KV_TABLE[i >> 4]) & 0xFFu) << 16);
+    }
+    barrier();
+}
+
+void table16(uint q4, out int x, out int y) {
+    const uint a = kvlut[q4 & 0xFFu] | (kvlut[(q4 >> 8) & 0xFFu] << 8);
+    const uint b = kvlut[(q4 >> 16) & 0xFFu] | (kvlut[q4 >> 24] << 8);
+    x = int((a & 0xFFFFu) | (b << 16));
+    y = int((a >> 16) | (b & 0xFFFF0000u));
+}
+#else
 void iq4_init(uint t) {
     for (uint i = t; i < 16 * 32; i += ARES_MMVQ_WARPS * 32) {
         kvlut[i] = uint(KV_TABLE[i >> 5]) & 0xFFu;
@@ -87,6 +110,7 @@ void table16(uint q4, out int x, out int y) {
     x = int(lows);
     y = int(highs);
 }
+#endif
 
 // What a lane holds of the activations of a sub-block of 32 values.
 struct SubA {

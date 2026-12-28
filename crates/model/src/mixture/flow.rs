@@ -85,11 +85,14 @@ const FAR_SHRINK_WAIT: Duration = Duration::from_millis(200);
 /// K and V's wait (`FAR_WAIT` in `blocks/far/pools.rs`).
 const PLACES_WAIT: Duration = Duration::from_secs(10);
 
-/// Where the host's time of the steps went, in nanoseconds summed over the threads that
-/// drive them: enqueuing layers, the store's work (route records handed over, reads and
-/// copies polled; only by the thread that held it), waiting for the lead
-/// ([`LEAD_LAYERS`]) or at a layer the step is split at, and waiting for rows of the n-gram
-/// table. The store's work inside those waits counts as the store's.
+/// Where the host's time of the steps went, in nanoseconds summed over the threads that drive
+/// them: enqueuing layers, the store's work, waiting at the lead ([`LEAD_LAYERS`]) or at a layer
+/// the step is split at, and waiting for rows of the n-gram table. The wait at a layer is for the
+/// device until its route record is here, and then for the experts it misses: for the CPU's jobs,
+/// uploads and reads of the drive. A thread that waits looks at the store again and again: a look
+/// that found something to do (a route record handed over, a read or a copy that had ended) is the
+/// store's work, one that found nothing is part of the wait. Counted as the store's, it would make
+/// a slow device look like a slow store (#514).
 #[derive(Debug, Default)]
 pub(super) struct HostClock {
     launch: AtomicU64,
@@ -119,6 +122,8 @@ impl HostClock {
 /// for wide steps too, so a line with a prompt in it can say more of them than picks.)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Served {
+    /// Whether the steps are split at the experts, so that a layer can need the host.
+    pub(super) split: bool,
     /// Picks that had no slot in VRAM when their route record arrived; of them those the
     /// devices read where they lie in RAM, and those the CPU computed. The rest was uploaded.
     pub(super) misses: u64,
@@ -134,7 +139,8 @@ pub(super) struct Served {
 /// The mixture's part of a line of the step profile over `steps` steps: where the host's time
 /// of a step went, how many steps only drafted and what one took (`drafting`), how the misses of
 /// a step were served, and how many of the model's `layers` layers a step that ran them enqueued
-/// ahead of the host and as graphs, from `then` to `now`.
+/// ahead of the host and as graphs, from `then` to `now`. The layers come first, where the steps
+/// are split or recorded: they say what kind of step the other numbers are of.
 pub(super) fn profile_line(
     steps: u32,
     layers: usize,
@@ -148,24 +154,24 @@ pub(super) fn profile_line(
     let per = |now: u64, then: u64| now.saturating_sub(then) as f64 / n;
     let misses = per(now.misses, then.misses);
     let (in_place, cpu) = (per(now.in_place, then.in_place), per(now.cpu, then.cpu));
-    let mut line = format!(
-        "the mixture: {launch:.2} ms a step launching, {store:.2} ms the expert store's work, \
-         {lead:.2} ms waiting for route records and misses, {rows:.2} ms for rows of the n-gram \
-         table, {finish:.2} ms ending the step; {misses:.1} picks a step without a slot: \
-         {in_place:.1} read in RAM, {:.1} uploaded, {cpu:.1} computed by the CPU",
-        (misses - in_place - cpu).max(0.0)
-    );
-    let (ahead, recorded) =
-        (now.ahead.saturating_sub(then.ahead), now.recorded.saturating_sub(then.recorded));
-    if ahead + recorded > 0 {
-        let ran = f64::from(steps.saturating_sub(drafting.0).max(1));
-        line.push_str(&format!(
-            "; of the {layers} layers a step that ran the model enqueued {:.1} without a wait for \
-             the host and {:.1} as recorded graphs",
-            ahead as f64 / ran,
-            recorded as f64 / ran
-        ));
+    let ran = f64::from(steps.saturating_sub(drafting.0).max(1));
+    let a_step = |now: u64, then: u64| now.saturating_sub(then) as f64 / ran;
+    let mut line = "the mixture: ".to_owned();
+    if now.split {
+        let ahead = a_step(now.ahead, then.ahead);
+        line.push_str(&format!("{ahead:.1} of {layers} layers a step ahead of the host, "));
     }
+    if now.recorded > then.recorded {
+        let recorded = a_step(now.recorded, then.recorded);
+        line.push_str(&format!("{recorded:.1} of {layers} layers a step as recorded graphs, "));
+    }
+    line.push_str(&format!(
+        "{launch:.2} ms a step launching, {lead:.2} ms waiting for the device and for missing \
+         experts, {store:.2} ms the expert store's work, {rows:.2} ms for rows of the n-gram table, \
+         {finish:.2} ms ending the step; {misses:.1} picks a step without a slot: {in_place:.1} \
+         read in RAM, {:.1} uploaded, {cpu:.1} computed by the CPU",
+        (misses - in_place - cpu).max(0.0)
+    ));
     if drafting.0 > 0 {
         line.push_str(&format!(
             "; {} of the steps only drafted, {:.2} ms each",
@@ -285,6 +291,8 @@ pub(super) struct Flow<B: MixtureGpu = Cuda> {
     /// wait for the host ([`Flow::look_ahead`]), and those that ran in a recorded graph.
     pub(super) host: HostClock,
     pub(super) layers_ahead: AtomicU64,
+    /// Whether a part splits its steps at the experts ([`Part::splits_steps`]).
+    pub(super) split: AtomicBool,
     pub(super) layers_recorded: AtomicU64,
     /// Says when everything above has been dropped: the slots in VRAM, the RAM tier and the
     /// far pools. It stays the last field.
@@ -445,6 +453,7 @@ impl<B: MixtureGpu> Flow<B> {
             exits: (0..parts).map(|_| Mutex::new(None)).collect(),
             host: HostClock::default(),
             layers_ahead: AtomicU64::new(0),
+            split: AtomicBool::new(false),
             layers_recorded: AtomicU64::new(0),
             gone: DropLatch::new(),
         }
@@ -800,6 +809,7 @@ impl<B: MixtureGpu> Flow<B> {
         let totals = self.totals.lock().unwrap_or_else(|e| e.into_inner());
         let misses = |picks: u64, hits: u64| picks.saturating_sub(hits);
         Served {
+            split: self.split.load(Ordering::Relaxed),
             misses: misses(totals.picks, totals.hits) + misses(store.picks, store.hits),
             in_place: totals.read_in_place + store.far_reads,
             cpu: totals.cpu_experts + store.cpu_experts,
@@ -819,18 +829,21 @@ impl<B: MixtureGpu> Flow<B> {
         self.pump_timed().map(|_| ())
     }
 
-    /// [`Flow::pump`], and how long this thread served the store in it.
+    /// [`Flow::pump`], and how long this thread served the store in it: nothing where it found
+    /// nothing to do ([`HostClock`]).
     fn pump_timed(&self) -> Result<Duration, ModelError> {
         let mut served = Duration::ZERO;
         match self.feed.try_help() {
             Ok(Some(mut feed)) => {
-                let began = Instant::now();
+                let (began, before) = (Instant::now(), feed.moved());
                 let enqueued = self.enqueued_layers();
                 feed.pump(&enqueued)?;
                 for (counter, followed) in self.followed.iter().zip(feed.followed()) {
                     counter.store(*followed, Ordering::Release);
                 }
-                served = HostClock::add(&self.host.store, began);
+                if feed.moved() != before {
+                    served = HostClock::add(&self.host.store, began);
+                }
             }
             Ok(None) => {}
             Err(_) => return Err(invalid("the expert store was left broken by a failed step")),
@@ -1127,6 +1140,7 @@ impl<B: MixtureGpu> Flow<B> {
         } else {
             Vec::new()
         };
+        self.split.fetch_or(part.splits_steps(), Ordering::Relaxed);
         let count = ahead.iter().filter(|ahead| **ahead).count();
         self.layers_ahead.fetch_add(count as u64, Ordering::Relaxed);
         part.run_ahead(ahead);
@@ -1609,20 +1623,28 @@ mod tests {
     #[test]
     fn a_line_of_the_step_profile_says_where_the_host_was_and_how_misses_were_served() {
         let ms = Duration::from_millis;
-        let then = Served { misses: 100, in_place: 10, cpu: 50, ahead: 0, recorded: 0 };
-        let now = Served { misses: 260, in_place: 130, cpu: 70, ahead: 78, recorded: 60 };
+        let then =
+            Served { split: true, misses: 100, in_place: 10, cpu: 50, ahead: 0, recorded: 0 };
+        let now =
+            Served { split: true, misses: 260, in_place: 130, cpu: 70, ahead: 78, recorded: 60 };
         let host = [ms(8), ms(4), ms(40), ms(2), ms(6)];
         assert_eq!(
             profile_line(4, 40, host, (2, ms(9)), then, now),
-            "the mixture: 2.00 ms a step launching, 1.00 ms the expert store's work, 10.00 ms \
-             waiting for route records and misses, 1.50 ms for rows of the n-gram table, 0.50 ms \
-             ending the step; 40.0 picks a step without a slot: 30.0 read in RAM, 5.0 uploaded, \
-             5.0 computed by the CPU; of the 40 layers a step that ran the model enqueued 39.0 \
-             without a wait for the host and 30.0 as recorded graphs; 2 of the steps only \
+            "the mixture: 39.0 of 40 layers a step ahead of the host, 30.0 of 40 layers a step as \
+             recorded graphs, 2.00 ms a step launching, 10.00 ms waiting for the device \
+             and for missing experts, 1.00 ms the expert store's work, 1.50 ms for rows of the \
+             n-gram table, 0.50 ms ending the step; 40.0 picks a step without a slot: 30.0 \
+             read in RAM, 5.0 uploaded, 5.0 computed by the CPU; 2 of the steps only \
              drafted, 4.50 ms each"
         );
         let quiet = profile_line(4, 40, host, (0, ms(0)), now, now);
         assert!(quiet.ends_with("0.0 uploaded, 0.0 computed by the CPU"), "{quiet}");
+        // A step that is split says it also where no layer ran ahead; one that is not has no such
+        // number.
+        assert!(quiet.starts_with("the mixture: 0.0 of 40 layers a step ahead of the host, "));
+        let whole = Served { split: false, ..now };
+        let line = profile_line(4, 40, host, (0, ms(0)), whole, whole);
+        assert!(line.starts_with("the mixture: 2.00 ms a step launching, "), "{line}");
     }
 
     #[test]

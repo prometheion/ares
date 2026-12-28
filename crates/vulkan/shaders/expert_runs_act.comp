@@ -1,0 +1,55 @@
+#version 450
+#include "common.glsl"
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+// Quantizes the activation rows of the many-row expert kernels for those in narrow warps
+// (expert_runs.glsl): from the f16 rows, each divided by a power of two (convert_act_f16.comp), to
+// int8 codes and a (scale, sum) pair per 32 values, the arithmetic of quantize_act.comp. The pairs
+// lie behind the codes of all rows.
+// An invocation takes 4 consecutive values and a group is a cluster of 8 of them.
+// Grid: ceil(rows * n / 1024) workgroups.
+layout(local_size_x = 256) in;
+
+layout(push_constant, std430) uniform Push {
+    uint64_t rows;     // the f16 values
+    uint64_t factors;  // an f32 a row
+    uint64_t codes;
+    uint64_t pairs;
+    uint n;            // the values of a row, a multiple of 32
+    uint n_rows;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Pairs16 { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Factors { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer WordOut { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer PairOut { vec2 v[]; };
+
+void main() {
+    const uint index = uint(ares_group()) * 256 + gl_LocalInvocationID.x;
+    const uint row = index / (pc.n >> 2);
+    const bool live = row < pc.n_rows;
+    vec4 v = vec4(0.0);
+    if (live) {
+        const uvec2 h = Pairs16(pc.rows).v[index];
+        v = vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y)) * Factors(pc.factors).v[row];
+    }
+    float amax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+    amax = subgroupClusteredMax(amax, 8);
+    const float d = div_rn(amax, 127.0);
+    vec4 code = vec4(0.0);
+    if (amax != 0.0) {
+        code = vec4(
+            round_away(div_rn(v.x, d)), round_away(div_rn(v.y, d)), round_away(div_rn(v.z, d)),
+            round_away(div_rn(v.w, d)));
+    }
+    const float sum_codes = subgroupClusteredAdd(code.x + code.y + code.z + code.w, 8);
+    if (live) {
+        const ivec4 c = ivec4(code);
+        WordOut(pc.codes).v[index] =
+            (uint(c.x) & 0xFFu) | ((uint(c.y) & 0xFFu) << 8) | ((uint(c.z) & 0xFFu) << 16) | (uint(c.w) << 24);
+        if ((gl_LocalInvocationID.x & 7u) == 0u) {
+            PairOut(pc.pairs).v[index >> 3] = vec2(d, d * sum_codes);
+        }
+    }
+}

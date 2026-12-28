@@ -28,8 +28,14 @@
 // exp2, and a partial state keeps m + log2(l) as the CUDA kernels do. At the end the
 // accumulators are un-rotated (rotated V), divided by the sum of the weights and written as
 // the output with the gate applied, or as a partial state in the scratch for the merge.
+//
+// The clusters of 32 are subgroups of 32 or parts of wider ones. Where a lane has too few
+// registers at 32 the host makes the subgroups narrower (warp.glsl): the maxima and sums of the
+// chunk then come from 8 subgroups of 16 or 16 of 8, and what crosses them (the rotation of a
+// group, which runs before and after the loop over the cells) goes through shared memory.
 #version 450
 #include "attn_common.glsl"
+#include "warp.glsl"
 
 #ifndef ATTN_D
 #error "ATTN_D (the head size) is not defined"
@@ -85,9 +91,10 @@ shared vec4 Ps[CH * NV / 4u];
 // Where the V row of a cell and the mean of its tile are.
 shared uint64_t VRow[CH];
 shared uint64_t VMean[CH];
-// The maxima and sums of the four clusters, [cluster][v].
-shared float WM[4u * NV];
-shared float WS[4u * NV];
+// The maxima and sums of the clusters (four, or more of narrower warps), [cluster][v].
+const uint CLUSTERS = 128u / WARP;
+shared float WM[CLUSTERS * NV];
+shared float WS[CLUSTERS * NV];
 // The last visible cell of every vector.
 shared uint Lim[NV];
 // The running maximum and sum of the weights of every vector. One invocation per vector
@@ -95,6 +102,66 @@ shared uint Lim[NV];
 // that the accumulators and the scores need.
 shared float MS[NV];
 shared float LS[NV];
+
+// What differs between the clusters of 32 the kernel was written for and narrower warps. Of the wide
+// form it is the text that stood in the kernel, as macros.
+//
+// of_lane       the value of lane `to` of the invocation's cluster of 32: one of the lanes of its
+//               group of four, so within a warp of any width
+// chunk_max_of  the largest of the clusters' maxima of vector `v`
+// chunk_sum_of  the sum of the clusters' sums
+#if !ARES_NARROW
+#define of_lane(v, to) subgroupShuffle(v, cluster_lane(to))
+#define chunk_max_of(v) max(max(WM[v], WM[NV + v]), max(WM[2u * NV + v], WM[3u * NV + v]))
+#define chunk_sum_of(v) ((WS[v] + WS[NV + v]) + (WS[2u * NV + v] + WS[3u * NV + v]))
+#else
+float of_lane(float v, uint to) { return subgroupShuffle(v, to & (WARP - 1u)); }
+
+// A value of every invocation, for what crosses the warps.
+shared float Cross[128];
+
+// `rotate32` (attn_common.glsl), whose stages between lanes of one warp are shuffles and whose
+// wider ones go through shared memory, with the same operations in the same order. All
+// invocations of the workgroup call it together, since they wait for each other.
+float rotate32_warps(float v, uint tid) {
+    const uint lane = tid & 31u;
+    [[unroll]] for (uint h = 1u; h < 32u; h <<= 1) {
+        float o;
+        if (h < WARP) {
+            o = subgroupShuffleXor(v, h);
+        } else {
+            barrier();
+            Cross[tid] = v;
+            barrier();
+            o = Cross[tid ^ h];
+        }
+        precise float r = ((lane & h) != 0u) ? (o - v) : (v + o);
+        v = r;
+    }
+    precise float scaled = v * uintBitsToFloat(0x3e3504f3u);
+    return scaled;
+}
+
+float chunk_max_of(uint v) {
+    float m = WM[v];
+    [[unroll]] for (uint c = 1u; c < 16u; ++c) {
+        if (c < CLUSTERS) {
+            m = max(m, WM[c * NV + v]);
+        }
+    }
+    return m;
+}
+
+float chunk_sum_of(uint v) {
+    float s = WS[v];
+    [[unroll]] for (uint c = 1u; c < 16u; ++c) {
+        if (c < CLUSTERS) {
+            s += WS[c * NV + v];
+        }
+    }
+    return s;
+}
+#endif
 
 // The 32 values of the group at `grp` of a row in a `qB` format as f32, in the rotated domain:
 // code * scale, plus the group's slice of the tile mean at `mean` for the formats that have
@@ -247,8 +314,18 @@ void decode_v(bool conv, uint64_t vrow, uint64_t vmean, uint col0, out float val
 float of_get(uint v, uint col) { return Qs[(v * D + col) >> 2][col & 3u]; }
 
 void main() {
+#if ARES_NARROW
+    const uint tid = warp_index() * WARP + warp_lane();
+    const uint warp = tid >> 5, lane = tid & 31u;
+    // The warp whose maxima and sums the invocation takes part in, and its writer.
+    const uint cluster = warp_index();
+    const bool writes = warp_lane() == 0u;
+#else
     const uint tid = gl_LocalInvocationID.x;
     const uint warp = tid >> 5, lane = lane32();
+#define cluster warp
+#define writes (lane == 0u)
+#endif
     const uint64_t item = ares_group();
     if (item >= uint64_t(pc.count)) {
         return;
@@ -281,14 +358,22 @@ void main() {
                 const uint64_t row = ld4(pc.row_ids + 4ul * (row0 + v / G));
                 const uint64_t head = uint64_t(g.head0 + kv_head) * G + v % G;
                 x = ldf(pc.q + 4ul * ((row * g.kv_total * G + head) * D + gi * 32u + lane));
+#if !ARES_NARROW
                 if (krot) {
                     x = rotate32(x, lane);
                 }
                 x *= pc.scale_log2;
+#endif
             }
-            const float x1 = subgroupShuffle(x, cluster_lane((lane + 1u) & 31u));
-            const float x2 = subgroupShuffle(x, cluster_lane((lane + 2u) & 31u));
-            const float x3 = subgroupShuffle(x, cluster_lane((lane + 3u) & 31u));
+#if ARES_NARROW
+            if (krot) {
+                x = rotate32_warps(x, tid);
+            }
+            x *= pc.scale_log2;
+#endif
+            const float x1 = of_lane(x, (lane + 1u) & 31u);
+            const float x2 = of_lane(x, (lane + 2u) & 31u);
+            const float x3 = of_lane(x, (lane + 3u) & 31u);
             if ((lane & 3u) == 0u) {
                 Qs[v * (D / 4u) + gi * 8u + (lane >> 2)] = vec4(x, x1, x2, x3);
             }
@@ -362,17 +447,16 @@ void main() {
         scores(conv, krow, kmean, s);
         [[unroll]] for (uint v = 0u; v < NV; ++v) {
             s[v] = (valid && cell <= Lim[v]) ? s[v] : NEG_INF;
-            const float cluster_max = cl_max(s[v]);
-            if (lane == 0u) {
-                WM[warp * NV + v] = cluster_max;
+            const float cluster_max = warp_max(s[v]);
+            if (writes) {
+                WM[cluster * NV + v] = cluster_max;
             }
         }
         barrier();
 
         float alpha[NV];
         [[unroll]] for (uint v = 0u; v < NV; ++v) {
-            const float chunk_max =
-                max(max(WM[v], WM[NV + v]), max(WM[2u * NV + v], WM[3u * NV + v]));
+            const float chunk_max = chunk_max_of(v);
             const float m_old = MS[v];
             const float next = max(m_old, chunk_max);
             float p = 0.0;
@@ -382,9 +466,9 @@ void main() {
                 p = exp2(s[v] - next);
             }
             s[v] = p;
-            const float cluster_sum = subgroupClusteredAdd(p, 32);
-            if (lane == 0u) {
-                WS[warp * NV + v] = cluster_sum;
+            const float cluster_sum = warp_add(p);
+            if (writes) {
+                WS[cluster * NV + v] = cluster_sum;
             }
         }
         [[unroll]] for (uint vq = 0u; vq < NV / 4u; ++vq) {
@@ -395,13 +479,12 @@ void main() {
         // The vector `tid` takes the chunk into its running maximum and sum (the other
         // invocations are in the loop over the cells below).
         if (tid < NV) {
-            const float chunk_max = max(
-                max(WM[tid], WM[NV + tid]), max(WM[2u * NV + tid], WM[3u * NV + tid]));
+            const float chunk_max = chunk_max_of(tid);
             const float m_old = MS[tid];
             const float next = max(m_old, chunk_max);
             if (next != NEG_INF) {
                 LS[tid] = LS[tid] * exp2(m_old - next)
-                    + ((WS[tid] + WS[NV + tid]) + (WS[2u * NV + tid] + WS[3u * NV + tid]));
+                    + chunk_sum_of(tid);
                 MS[tid] = next;
             }
         }
@@ -437,17 +520,15 @@ void main() {
     // per vector: un-rotate, divide by the sum of the weights, write.
     [[unroll]] for (uint v = 0u; v < NV; ++v) {
         // Four consecutive columns are one vec4, written by the invocation that holds the first.
-        const uint next = cluster_lane((lane + 1u) & 31u);
+        const uint next = (lane + 1u) & 31u;
         vec4 c;
         if (DPT == 2u) {
             c = vec4(
-                acc[v][0], acc[v][DPT - 1u], subgroupShuffle(acc[v][0], next),
-                subgroupShuffle(acc[v][DPT - 1u], next));
+                acc[v][0], acc[v][DPT - 1u], of_lane(acc[v][0], next), of_lane(acc[v][DPT - 1u], next));
         } else {
             c = vec4(
-                acc[v][0], subgroupShuffle(acc[v][0], next),
-                subgroupShuffle(acc[v][0], cluster_lane((lane + 2u) & 31u)),
-                subgroupShuffle(acc[v][0], cluster_lane((lane + 3u) & 31u)));
+                acc[v][0], of_lane(acc[v][0], next), of_lane(acc[v][0], (lane + 2u) & 31u),
+                of_lane(acc[v][0], (lane + 3u) & 31u));
         }
         if (((tid * DPT) & 3u) == 0u) {
             Qs[(v * D + col0) >> 2] = c;
@@ -455,7 +536,16 @@ void main() {
     }
     barrier();
     const uint hq = g.H * G;
+    // With narrower warps the invocations wait for each other in the rotation, so all of them go
+    // through as many vectors, the ones past the item's without a trace.
+#if ARES_NARROW
+    for (uint of = warp; of < NV; of += 4u) {
+        const bool live = of < nvec;
+        const uint v = min(of, nvec - 1u);
+#else
     for (uint v = warp; v < nvec; v += 4u) {
+        const bool live = true;
+#endif
         const uint64_t row = ld4(pc.row_ids + 4ul * (row0 + v / G));
         const uint hl = kv_head * G + v % G;
         const float lv = LS[v];
@@ -465,9 +555,18 @@ void main() {
         for (uint gi = 0u; gi < GROUPS; ++gi) {
             float x = of_get(v, gi * 32u + lane);
             if (vrot) {
+#if ARES_NARROW
+                x = rotate32_warps(x, tid);
+#else
                 x = rotate32(x, lane);
+#endif
             }
             x *= inv;
+#if ARES_NARROW
+            if (!live) {
+                continue;
+            }
+#endif
             if (is_final) {
                 const uint64_t at = (row * g.kv_total * G + uint64_t(g.head0 * G + hl)) * D
                     + gi * 32u + lane;
@@ -479,7 +578,7 @@ void main() {
                 FloatRef(pc.st_acc + 4ul * (piece * D + gi * 32u + lane)).v[0] = x;
             }
         }
-        if (!is_final && lane == 0u) {
+        if (live && !is_final && lane == 0u) {
             FloatRef(pc.st_lse + 4ul * piece).v[0] = lv > 0.0 ? MS[v] + log2(lv) : NEG_INF;
         }
     }

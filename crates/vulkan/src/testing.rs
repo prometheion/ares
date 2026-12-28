@@ -13,8 +13,11 @@
 //!   ([`crate::require_subgroup_size`]), also on a device that would pick a width per pipeline
 //!   and on one whose only width is `n` (32 on NVIDIA: the path of a required width and full
 //!   subgroups then runs there); a device that cannot run them in every pipeline is skipped by
-//!   name.
+//!   name. 16 and 8 on a device that runs them beside 32 (Intel's) are asked of the kernels that
+//!   can run them (`shaders/warp.glsl`).
 //! - `ARES_TEST_VULKAN_PLAIN=1`: no cooperative matrices ([`crate::without_cooperative_matrices`]).
+//! - `ARES_TEST_VULKAN_NO_DOUBLES=1`: no `shaderFloat64` ([`crate::without_doubles`]), so the
+//!   sampler computes its doubles in integers.
 //! - `ARES_TEST_VULKAN_CHECK_MATRICES=1`: the cooperative matrices of every device are checked
 //!   against the host at load ([`crate::check_cooperative_matrices`]), also where the driver
 //!   and the architecture are ones the kernels were tested on.
@@ -44,6 +47,9 @@ pub fn test_devices() -> Result<Vec<u32>> {
             if std::env::var_os("ARES_TEST_VULKAN_PLAIN").is_some() {
                 crate::without_cooperative_matrices()?;
             }
+            if std::env::var_os("ARES_TEST_VULKAN_NO_DOUBLES").is_some() {
+                crate::without_doubles()?;
+            }
             if std::env::var_os("ARES_TEST_VULKAN_CHECK_MATRICES").is_some() {
                 crate::check_cooperative_matrices()?;
             }
@@ -63,12 +69,11 @@ pub fn test_devices() -> Result<Vec<u32>> {
         if wanted.as_ref().is_some_and(|w| !info.name.to_lowercase().contains(w.as_str())) {
             continue;
         }
-        let fixed = crate::instance::instance()?
-            .physical
-            .get(info.ordinal as usize)
-            .is_some_and(|physical| physical.width_fixed);
+        let physical = crate::instance::instance()?.physical.get(info.ordinal as usize);
+        let fixed = physical.is_some_and(|physical| physical.width_fixed);
         if let Some(n) = subgroup
             && (info.subgroup_size != n || !fixed)
+            && physical.is_none_or(|physical| physical.forced_warp != Some(n))
         {
             eprintln!(
                 "skipped on {}: it cannot run subgroups of {n} invocations in every pipeline \

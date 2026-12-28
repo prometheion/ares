@@ -301,6 +301,33 @@ fn a_replacing_file_replaces_a_tensor_of_a_single_file() {
     );
 }
 
+/// A tensor that belongs to the replaced one goes with it: the model's own is not kept beside a
+/// file that has none.
+#[test]
+fn what_a_replacing_file_may_hold_and_does_not_is_left_out() {
+    let dir = TempDir::new("replacing-beside");
+    let model = GgufBuilder::new()
+        .tensor_f32("table", &[2], &[3.0, 4.0])
+        .tensor_f32("table.scale", &[1], &[0.5])
+        .tensor_f32("a", &[2], &[1.0, 2.0]);
+    let model = dir.file("model.gguf", &model.build());
+    let plain = GgufBuilder::new().tensor_f32("table", &[2], &[7.0, 8.0]);
+    let plain = dir.file("plain.gguf", &plain.build());
+    let names = ["table", "table.scale"];
+    let gguf = Gguf::open_replacing(&model, &plain, &names).unwrap();
+    assert!(gguf.tensor("table.scale").is_none());
+    let held: Vec<&str> = gguf.tensors().iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(held, ["table", "a"]);
+    let scaled = GgufBuilder::new().tensor_f32("table.scale", &[1], &[0.25]).tensor_f32(
+        "table",
+        &[2],
+        &[7.0, 8.0],
+    );
+    let scaled = dir.file("scaled.gguf", &scaled.build());
+    let gguf = Gguf::open_replacing(&model, &scaled, &names).unwrap();
+    assert_eq!(gguf.data(gguf.tensor("table.scale").unwrap()), 0.25f32.to_le_bytes());
+}
+
 #[test]
 fn a_hollow_model_has_the_header_of_its_file_and_zeros_for_its_data() {
     let whole = sample().build();

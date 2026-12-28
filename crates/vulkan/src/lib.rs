@@ -72,8 +72,9 @@
 //!   [`Kernels::prepare`] and [`LayerKernels::prepare`] make them ahead of a step.
 //! - [`SamplerKernels`] is the sampler of `ares-cuda`'s `SamplerKernels` with the same steps,
 //!   records and exchange between devices, held to `ares-sampler`'s reference bit for bit
-//!   (see the `sampler` module). It needs `shaderFloat64`, 32 KiB of shared memory and
-//!   workgroups of 256 invocations, and a device without them is refused at load.
+//!   (see the `sampler` module), also on a device without `shaderFloat64`. It needs 32 KiB of
+//!   shared memory and workgroups of 256 invocations, and a device without them is refused at
+//!   load.
 //! - [`ExpertKernels`] has the router and the decode kernels of the experts with CUDA's entry
 //!   points (one form per type and number of rows, and a bounded wait for a missing expert; see
 //!   the `experts` module), and [`Q4Kernels`] the stream mixers' pointwise kernels, the n-gram
@@ -122,6 +123,8 @@ mod profile;
 mod q4;
 mod report;
 mod sampler;
+#[cfg(test)]
+mod soft_double;
 mod stream;
 mod testing;
 mod timeline;
@@ -154,10 +157,11 @@ pub use gate::{Architecture, MatrixGate};
 pub use host::{HostRegistration, PinnedBuffer, reaches};
 pub use instance::{
     AllocateWhy, HostRule, check_cooperative_matrices, require_subgroup_size,
-    with_processor_devices, without_cooperative_matrices,
+    with_processor_devices, without_cooperative_matrices, without_doubles,
 };
 pub use kernels::{
     ActivationForm, Kernels, Layout, LayoutKernel, LayoutRows, LayoutTable, MAX_BATCH,
+    PrefillChoice,
 };
 pub use layers::{
     AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, MAX_MERGE_WIDTH, MergeNorm,
@@ -165,8 +169,8 @@ pub use layers::{
     StepRecord, Wire, partial_wire_bytes,
 };
 pub use memory::{
-    DeviceBuffer, DevicePtr, HostFill, HostPages, ShareKind, SharedMemory, StagingBuffer,
-    host_bytes_outside_rss,
+    DeviceBuffer, DevicePtr, ExpertTable, HostFill, HostPages, ShareKind, SharedMemory,
+    StagingBuffer, WeightPtr, host_bytes_outside_rss,
 };
 pub use mesh::{Lane, MAX_DEVICES, Mesh, PUSH_MAX_VALUES, Parcel, Route, device_groups};
 pub use module::{Args, Function, MAX_ARGS, Module};

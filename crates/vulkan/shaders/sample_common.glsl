@@ -5,15 +5,15 @@
 // (`ares_sampler::arith`, `ares_sampler::sample_reference`):
 //
 // - Floating point is IEEE operations in round-to-nearest that the compiler may not fuse
-//   (`precise`: the helpers `fadd`, `fmul`, ... and `dadd`, `dmul`, ... below), the division is
-//   correctly rounded by a fused correction, and the exponential and the logarithm are the
-//   polynomials of the specification, not `exp` and `log`.
+//   (`precise`: the helpers `fadd`, `fmul`, ... below), the division is correctly rounded by a
+//   correction, and the exponential and the logarithm are the polynomials of the specification,
+//   not `exp` and `log`.
 // - Everything that is summed over tokens is an integer, so the order of the sum (invocations,
 //   workgroups, devices) does not matter.
 // - Special values are tested on the bits: a shader compiler may assume no NaN or infinity.
 //
-// The double precision functions need `shaderFloat64`; the host refuses a device without it
-// (`SamplerKernels::load`).
+// The few values in double precision are in `sample_double.glsl`, which the kernels that need them
+// include: in the device's doubles, or in 64-bit integers where it has none.
 #ifndef ARES_SAMPLE_COMMON
 #define ARES_SAMPLE_COMMON
 
@@ -139,8 +139,10 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer State {
     uint n_gather;
     // The raw logits' best, for probabilities of the model's own softmax.
     float raw_lmax;
-    // The logarithm of the weight of all tokens, for the model's own probabilities.
-    double raw_lnz;
+    // The logarithm of the weight of all tokens, for the model's own probabilities: the bits of
+    // an IEEE double (`sample_double.glsl`), so that only the kernels that compute with it need
+    // doubles, or the arithmetic that stands for them.
+    uint64_t raw_lnz;
     uint reserved[2];
 };
 
@@ -194,53 +196,6 @@ float fsub(float a, float b) { precise float r = a - b; return r; }
 float fmul(float a, float b) { precise float r = a * b; return r; }
 // a / b correctly rounded (the division of GLSL may be 2.5 ulp off): `div_rn` of common.glsl.
 float fdiv(float a, float b) { return div_rn(a, b); }
-double dadd(double a, double b) { precise double r = a + b; return r; }
-double dsub(double a, double b) { precise double r = a - b; return r; }
-double dmul(double a, double b) { precise double r = a * b; return r; }
-// a / b correctly rounded, as `div_rn` of common.glsl (which says why no `fma`) in double
-// precision: halves of 27 bits.
-void ares_dsplit(double x, out double hi, out double lo) {
-    precise double c = 134217729.0LF * x;
-    precise double h = c - (c - x);
-    precise double l = x - h;
-    hi = h;
-    lo = l;
-}
-double ares_dremainder(double a, double q, double b) {
-    double qh, ql, bh, bl;
-    ares_dsplit(q, qh, ql);
-    ares_dsplit(b, bh, bl);
-    precise double p = q * b;
-    precise double e = ((qh * bh - p) + qh * bl + ql * bh) + ql * bl;
-    precise double r = (a - p) - e;
-    return r;
-}
-double ddiv(double a, double b) {
-    if (a == 0.0LF || isinf(a) || isnan(a) || b == 0.0LF || isinf(b) || isnan(b)) {
-        precise double plain = a / b;
-        return plain;
-    }
-    int ea, eb;
-    const double ma = frexp(a, ea);
-    const double mb = frexp(b, eb);
-    precise double r = 1.0LF / mb;
-    precise double q0 = ma * r;
-    precise double step = ares_dremainder(ma, q0, mb) * r;
-    precise double q = q0 + step;
-    const double rem = ares_dremainder(ma, q, mb);
-    if (rem != 0.0LF) {
-        const bool above = (rem > 0.0LF) == (mb > 0.0LF);
-        const uint64_t bits = doubleBitsToUint64(q);
-        const double next = uint64BitsToDouble(above == (q > 0.0LF) ? bits + 1ul : bits - 1ul);
-        precise double gap = next - q;
-        precise double twice = rem + rem;
-        precise double limit = gap * mb;
-        if (abs(twice) > abs(limit)) {
-            q = next;
-        }
-    }
-    return ldexp(q, ea - eb);
-}
 
 // --- the keys of tokens ---------------------------------------------------------------------
 
@@ -368,75 +323,6 @@ float sample_gumbel(uint seed_lo, uint seed_hi, uint position, uint token) {
 // The uniform number that decides whether the XTC cut applies.
 float sample_xtc_draw(uint seed_lo, uint seed_hi, uint position) {
     return sample_unit(sample_philox(0u, position, 1u, seed_lo, seed_hi));
-}
-
-// --- double precision ------------------------------------------------------------------------
-
-const double LN2_HI = 6.93147180369123816490e-01LF;
-const double LN2_LO = 1.90821492927058770002e-10LF;
-const double LN2 = 0.693147180559945309417232LF;
-
-// The double whose bits are `v`.
-double double_of(uint64_t v) { return packDouble2x32(uvec2(uint(v), uint(v >> 32))); }
-
-uint64_t bits_of(double x) {
-    const uvec2 w = unpackDouble2x32(x);
-    return (uint64_t(w.y) << 32) | uint64_t(w.x);
-}
-
-// exp(x) for x between -700 and 700.
-double sample_exp_d(double x) {
-    x = x < -700.0LF ? -700.0LF : (x > 700.0LF ? 700.0LF : x);
-    const double k = floor(dadd(dmul(x, 1.44269504088896340736LF), 0.5LF));
-    const double r = dsub(dsub(x, dmul(k, LN2_HI)), dmul(k, LN2_LO));
-    double p = 1.0LF / 6227020800.0LF;
-    const double coef[13] = double[13](
-        1.0LF / 479001600.0LF, 1.0LF / 39916800.0LF, 1.0LF / 3628800.0LF, 1.0LF / 362880.0LF,
-        1.0LF / 40320.0LF, 1.0LF / 5040.0LF, 1.0LF / 720.0LF, 1.0LF / 120.0LF, 1.0LF / 24.0LF,
-        1.0LF / 6.0LF, 0.5LF, 1.0LF, 1.0LF);
-    [[unroll]] for (uint i = 0u; i < 13u; ++i) {
-        p = dadd(dmul(p, r), coef[i]);
-    }
-    return dmul(p, packDouble2x32(uvec2(0u, uint(int(k) + 1023) << 20)));
-}
-
-// ln(x) for a positive normal x.
-double sample_ln_d(double x) {
-    const uint64_t b = bits_of(x);
-    int64_t e = int64_t((b >> 52) & 0x7ffUL) - 1023L;
-    const uint64_t mant = b & 0x000fffffffffffffUL;
-    double m;
-    if (mant > 0x0006a09e667f3bcdUL) {
-        e += 1L;
-        m = double_of(mant | 0x3fe0000000000000UL);
-    } else {
-        m = double_of(mant | 0x3ff0000000000000UL);
-    }
-    const double s = ddiv(dsub(m, 1.0LF), dadd(m, 1.0LF));
-    const double z = dmul(s, s);
-    double p = 1.0LF / 23.0LF;
-    const double coef[11] = double[11](
-        1.0LF / 21.0LF, 1.0LF / 19.0LF, 1.0LF / 17.0LF, 1.0LF / 15.0LF, 1.0LF / 13.0LF,
-        1.0LF / 11.0LF, 1.0LF / 9.0LF, 1.0LF / 7.0LF, 1.0LF / 5.0LF, 1.0LF / 3.0LF, 1.0LF);
-    [[unroll]] for (uint i = 0u; i < 11u; ++i) {
-        p = dadd(dmul(p, z), coef[i]);
-    }
-    const double lm = dmul(dmul(2.0LF, s), p);
-    const double ed = double(e);
-    return dadd(dmul(ed, LN2_HI), dadd(dmul(ed, LN2_LO), lm));
-}
-
-// x to the power y for x >= 0.
-double sample_pow_d(double x, double y) {
-    if (bits_of(x) << 1 == 0ul) {
-        return y > 0.0LF ? 0.0LF : (y == 0.0LF ? 1.0LF : double_of(0x7ff0000000000000UL));
-    }
-    return sample_exp_d(dmul(y, sample_ln_d(x)));
-}
-
-// The natural logarithm of a fixed-point sum of weights (40 fractional bits).
-double sample_ln_fixed(uint64_t sum) {
-    return dsub(sample_ln_d(double(sum)), dmul(40.0LF, LN2));
 }
 
 // floor(sum * q / 2^32) for a fraction q of 2^32.

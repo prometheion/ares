@@ -484,6 +484,9 @@ pub struct Calibration {
     /// does the work of one of fewer, so the smaller one waited for something
     /// else (an expert from the drive).
     pub held: Vec<(u32, f64)>,
+    /// The most rows of a step from here on, where one of the usual size would outlast
+    /// [`RuntimeConfig::longest_step`](crate::RuntimeConfig::longest_step).
+    pub bounded: Option<u32>,
     /// Per drafter of the model ([`Model::drafters`](crate::Model::drafters)),
     /// `(drafts, milliseconds)` of the steps that only draft measured: empty
     /// for a model without drafters.

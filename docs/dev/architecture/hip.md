@@ -3,8 +3,9 @@
 `ares-cuda` also drives AMD's cards, through the HIP runtime of ROCm 7 and newer (#514). **One card
 has run it, an RX 9070 XT** (RDNA 4), and it computed right; for RDNA 2 and 3 every kernel
 compiles, and those of RDNA 3 have run in an emulator
-([What has been checked](#what-has-been-checked)). The server runs it when `--backend hip`
-or `--devices ROCm0` asks for it; by itself it runs AMD's cards through [Vulkan](vulkan.md). Who has
+([What has been checked](#what-has-been-checked)). In a build with
+kernels for them the server takes HIP by itself for cards of RDNA 4, where it is faster than
+[Vulkan](vulkan.md); the others run through Vulkan unless `--backend hip` or `--devices ROCm0` asks. Who has
 a card finds the steps in [Testing an AMD card through HIP](../hip-testing.md).
 
 ## One crate, one driver table
@@ -34,12 +35,13 @@ call the same functions by other names, and every later change would have to be 
 
 | Matter | On AMD's cards |
 | --- | --- |
-| Choice without `--backend` | `load/devices.rs`, `automatic_backend`: CUDA first, as before; else HIP where Linux knows a card whose target is in `TESTED_GFX`; else Vulkan. **`TESTED_GFX` is empty**: a generation enters it when a self-check passed and a real model ran on a card of it, no slower than through Vulkan. RDNA 4 lacks the last. The reason in the log says what `--backend hip` would try. HIP's library is loaded only for a card of the list, for `--backend hip`, for `--list-devices`, for the self-check and for the message where no backend runs a GPU (`load/no_gpu.rs`, which names HIP only in a build that has it) on a machine with a card this build has kernels for, and never on a machine without an AMD GPU |
+| Choice without `--backend` | `load/devices.rs`, `automatic_backend`: CUDA first, as before; else HIP where Linux knows a card whose target is in `TESTED_GFX`, and no other card (not an integrated GPU) that HIP lacks kernels for, has only untested ones for, or that is of another vendor: Vulkan runs such a mix as one; else Vulkan. **`TESTED_GFX` holds RDNA 4**: a generation enters it when a self-check passed and a real model finished no fewer turns on a card of it than through Vulkan, alone and with several agents ([the comparison](../experiments/hip-decode.md#hip-against-vulkan-with-several-agents)). RDNA 3 and 2 have run on no card. The reason in the log says what `--backend hip` would try. HIP's library is loaded only for a card of the list, for `--backend hip`, for `--list-devices`, for the self-check and for the message where no backend runs a GPU (`load/no_gpu.rs`, which names HIP only in a build that has it) on a machine with a card this build has kernels for, and never on a machine without an AMD GPU |
 | Names | `ROCm0`, as llama.cpp's build for HIP names them; the log's backend is HIP |
 | Integrated GPUs | left out beside a card, as on Vulkan (`Gfx::is_integrated`, by the target) |
 | Missing experts in a step | the step is split at each layer's experts, as on Vulkan (`ExpertHandoff::Split`): a kernel must not wait for a word that a copy of another stream writes ([why](#the-experts)) |
 | Missing experts that RAM holds | read there by the card where the load measures that no slower than an upload or the CPU's job ([experts.md](experts.md#members-loans-and-promotions)). `ARES_TEST_READ_IN_RAM=<always\|never>` decides it by hand. Then an expert that only the drive holds is never computed by the CPU either: what that does on a machine with most experts on the drive is not measured |
 | Layers that need nothing of the host | split all the same; `ARES_TEST_HIP_AHEAD=1` enqueues them without a wait, until a card has shown what that gives |
+| The copies of a layer's route record, and the prediction of the next layers' experts | in a decode step on the step's own stream, and not beside it as on CUDA ([why](#two-speeds-of-a-step)); `ARES_TEST_HIP_SIDE_STREAMS=1` puts them on streams of their own |
 | A mixture on several cards | a range of layers each: `--split tensor` is refused, since a worker's kernels wait in a step for missing experts |
 | Steps of few rows | launched kernel by kernel, without graphs; `ARES_TEST_HIP_GRAPHS=1` records them for a dense model, and with `ARES_TEST_HIP_AHEAD=1` for the pieces of a mixture's steps whose layers all need nothing of the host |
 | Checking the split at the experts without an AMD card | `ARES_TEST_SPLIT_EXPERTS=1` runs it on NVIDIA's |
@@ -88,6 +90,80 @@ runtime does where Linux's amdgpu driver has the SVM interface, which it uses by
 another address where it has not (`libhsakmt`, `fmm.c`). A load then ends with an error that says so
 (`ContextRegion::lock`, `lock_for_device`); it reads no wrong memory. On Linux 7.3 with
 `CONFIG_HSA_AMD_SVM=y` a mixture ran with half of its experts in RAM.
+
+## What a call puts into the card's queue
+
+Read in the runtime's source for ROCm 10.2 (`ROCm/rocm-systems`, `release/therock-10.2` at `43fa692e`,
+`projects/clr`; its switches are those of the packaged library). `rocm/` is `rocclr/device/rocm/`,
+`src/` is `hipamd/src/`.
+
+| Call | What it enqueues | Where |
+| --- | --- | --- |
+| a launch | one packet with the barrier bit (it waits for the packet before it), acquire at system scope on RDNA 4, release at the card's | `rocm/rocvirtual.cpp:2442`, `:4783` |
+| a copy of up to 16 KB | the same, a kernel (`__amd_rocclr_copyBuffer`); from the host with both scopes system | `rocm/rocblit.cpp:2792`, `:3334` |
+| a longer copy | a barrier with both scopes system, then the copy engine, which waits for its signal; the next packet of the stream waits for the engine's | `rocm/rocblit.cpp:490`, `:641` |
+| `hipEventRecord` | a barrier with both scopes system and a signal; no interrupt | `src/hip_event.cpp:190`, `rocm/rocvirtual.cpp:5389` |
+| `hipEventQuery` | nothing: it reads the signal | `src/hip_event.cpp:33`, `rocm/rocdevice.cpp:3302` |
+| `hipStreamWaitEvent` | nothing where the event has happened or is of the same stream; else a barrier without scopes that **stands in the waiting stream's queue until the signal comes**, with an interrupt when it is through | `src/hip_event.cpp:167`, `rocm/rocvirtual.cpp:5381` |
+| `hipStreamQuery` | a barrier with both scopes system, a signal and an interrupt, where work was enqueued since the last one | `src/hip_stream.cpp:656` |
+
+**Streams share four hardware queues** (`GPU_MAX_HW_QUEUES`), and the engine opens more streams than
+that. A stream that ran empty then gives its queue back, and at its next command takes one nobody holds,
+or the one with the least in it (`ReleaseHwQueue`, `getQueueFromPool`). So which queue a stream is in,
+and which other streams are beside it, changes while the server runs.
+
+**The queues share pipes.** A pipe is the part of the card that reads queues, one at a time. RDNA 4
+has two for compute, with four places each, and Linux's amdgpu keeps half of the places for itself
+(`gfx_v12_0.c`, `amdgpu_mes.c`): two places a pipe for programs. HIP's four queues fill all of them, so
+the queue of a step shares its pipe with another. RDNA 3 has four pipes.
+
+A line of `--step-profile` counts these calls (`crates/cuda/src/calls.rs`): launches, copies by a kernel
+and by the copy engine, events, waits for an event still to come and for one that had, and questions to
+events and to streams. The barriers of a step are its events, its waits for an event still to come and its
+questions to streams. Between two sections of one speed and another, a count that moves says what the step
+does otherwise; counts that do not move leave the card and the runtime's choice of queues.
+
+## Two speeds of a step
+
+At `39ecbea` a decode step of the 35B on the RX 9070 XT took about 12 ms or about 20 and flipped between
+them within an answer, both ways, with and without `ARES_TEST_HIP_AHEAD=1`. Clocks and power profiles had
+no part in it. The numbers are in
+[experiments/hip-decode.md](../experiments/hip-decode.md#two-speeds-of-a-step).
+
+- **What waited.** Behind each router another stream (`Part::side`) waited for the router's event and
+  copied the record to the host; in some steps the stream of the predictions did too. The host enqueues
+  ahead of the card, so while a step's layers ran, a barrier stood in that stream's hardware queue and
+  waited for a kernel the step had not reached.
+- **What it cost.** In the trace the step's stream is always in queue 1. While a stream that waits for it
+  is in queue 3, 667 of a step's 793 launches pay some 22 us each (18 over all launches): behind the
+  kernel, in its own time, or in both. Nine kernels do not pay, `ares_expert_pick` and `ares_conv_window`
+  among them, and why they are spared is not known. While the streams are in queues 2 and 4, no launch
+  pays. All 66 steps of the excerpt fall on one side or the other. A stream that does not wait may be in
+  queue 3 at no cost.
+- **Why it flipped.** The runtime gives a stream that ran empty another queue at its next command, mostly
+  between two steps, so the copies wandered through queues 2, 3 and 4.
+- **Why queue 3** is an inference: RDNA 4 has two compute pipes, and queues 1 and 3 would be on one of
+  them. The pipe goes back and forth between a queue whose barrier waits and the step's. The firmware that
+  does it is not public. Nothing here says when the price is a pause and when it is the kernel's own time,
+  or why some kernels are spared.
+
+Questions to HIP were not the cause: the step asks events only, and that enqueues nothing.
+
+**So a split step keeps to one stream on AMD's cards** (`Device::splits_on_one_stream`): it copies the
+record and the rows and predicts the next layers' experts itself, records no event for the router, and
+waits for the expert store's streams only where they got work since the last time (`Slots::hand_over`). A
+layer then has one event and no wait. The price is two small copies a layer in the step's own time, some 9
+us (computed from the trace). A step that predicts has two more kernels and a copy a layer in its own
+time: we estimate 35 to 50 us a layer, 1.4 to 2 ms a step. In the trace 8 of 66 steps predicted; a run
+that reads many experts from the drive predicts more often. The rows of a step of eight go in two copies,
+since one of more than 16 KB would have the step wait for the copy engine. **No card has run it yet.**
+
+What can still wait beside a step: the copies behind layers recorded as graphs (`ARES_TEST_HIP_GRAPHS=1`),
+since they follow the launch of a piece (a prediction on the step's stream then waits for theirs, whose
+buffer it shares); a stream of the expert store behind a copy of the copy engine (an upload of an expert,
+for as long as it takes), a drafter on a stream of its own (DFlash2), and the copies and predictions of a
+prompt's wide steps, whose kernels are long. `GPU_MAX_HW_QUEUES=1` in the environment puts all streams
+into one queue, where nothing can take the pipe, but an upload then holds the step.
 
 ## One source for the kernels
 
@@ -209,7 +285,9 @@ it otherwise. No attention kernel spills on RDNA 2, 3 or 4.
     kernel that spins holds its queue, in which the copy it waits for may stand.
 - **The mixers' read in one launch** is off on AMD: its second half spins until the first half's
   blocks are done, and HIP promises no order between the blocks of a launch. `ARES_TEST_HIP_READ_ONE=1`
-  tries it.
+  tries it. The read on the tensor cores (`kernels/q4_read_tiles.cuh`) waits the same way, across
+  three groups of blocks, and is not built for AMD: two or three launches without a wait would do its
+  work there, with products of 16 rows by 16 columns (`hip/products.cuh`).
 
 ## How it is built
 

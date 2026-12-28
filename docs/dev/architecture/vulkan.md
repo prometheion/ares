@@ -51,10 +51,16 @@ batches of 256 and answered garbage (a 64-row step takes 18.8 s there).
 - The host records far ahead of the device, so the cost measured last is of earlier work. Hence
   the 16-command cap until the current run has a measured batch: a prompt step after light decode
   steps would otherwise go out in batches of 256 at the decode's cost.
-- Not covered: one command that alone outlasts the timeout. Bounding a prompt step's rows by the
-  measured price of a step, and the load's step-price measurement stopping at a step of seconds,
-  are the pipelines' (#255). Until then the load warns when a measured step takes 5 s or more
-  (`long_step_warning` in `crates/server/src/load/start.rs`); `--ubatch-size` avoids it.
+- **A step of a prompt takes at most 5 s on unified memory** (`RuntimeConfig::longest_step`,
+  `rows_in_reach` in `crates/runtime/src/conductor/measure.rs`, #255): it is measured at the start
+  of a context and does not follow its depth, and it never goes below 16 rows (`FEWEST_BOUND`). The
+  measurement climbs from 16 rows by doublings to the first size that passes the bound, so none of
+  its steps takes more than twice as long, and prompts are read in steps of the size before. The
+  log names them. A mixture is bound too: its step goes out layer by layer, so no driver ends it,
+  but it holds the other requests as long, and a row of the 35B costs 21 ms in a step of 128 and 19
+  in one of 1024. Cards have no bound: what takes a mixture's step seconds there is the drive.
+- Not covered: one command that alone outlasts the timeout. The load warns when a measured step
+  takes 5 s or more all the same (`long_step_warning` in `crates/server/src/load/start.rs`).
 
 ### Barriers
 
@@ -151,7 +157,32 @@ device reports** (`choose_width` in `instance.rs`), never from its name.
 - A device that picks widths and can require none is refused for the weight, layer and attention
   kernels by name; a device that cannot run what a kernel needs is refused for that kernel.
 - Which width is faster on RDNA is not measured (#42); until it is, the rule stands and the
-  width is no measurement at load.
+  width is no measurement at load. What a tester of an RX 6000 to 9000 would run for it:
+  `vk_mmvq_bench` and `vk_attention_bench` with `ARES_TEST_VULKAN_SUBGROUP=32` and `=64`, and a
+  decode of the server with each. llama.cpp takes 32 for its attention and its matrix products
+  there (`docs/dev/studies/llama-cpp-vulkan.md`, 4).
+
+**Narrow warps** (#256, `shaders/warp.glsl`, `module::warped`). A lane of Intel's GPUs has 32
+registers' worth of 32-bit values in a subgroup of 32, 64 in one of 16 and 128 in one of 8, and the
+decode kernels, written for the 32 lanes of a cluster, spilled hundreds of them.
+
+- These kernels have a second form (`-DARES_NARROW=1`, the list `NARROW` in `build.rs`) whose warps
+  are the pipeline's subgroups of 16 or 8, each with output rows, heads or hidden values of its own:
+  a workgroup then does more units, and what 32 lanes must exchange goes through shared memory.
+  They are the weight kernels (`mmvq`, `mmvf`, `mmvx`), the experts' decode kernels, the attention's
+  items, the convolution, the head norms and the attention's preparation. The delta rule has
+  clusters of at most 8 lanes, so its one form runs at every width (`Lazy::new_clusters`).
+- **The compiler's statistics choose** (`VK_KHR_pipeline_executable_properties`): the wide form is
+  made first; where the driver says that it spilled registers and the device can require narrower
+  subgroups, 16 and then 8 are made until one spills none. The widest without spills was the fastest
+  or as fast for every weight type but the 16-bit floats at four rows. The kernels of one weight
+  type take the width of its one-row kernel, since the order in which lanes add up shows in the last
+  bits, and a row must not depend on how many rows a step has.
+- A device of one width, or of 32 and 64, has no narrow widths (`narrow_widths`): NVIDIA and AMD
+  make the wide form and nothing else, whose SPIR-V is what it was before there was a second.
+- The narrow form reads the 2-byte aligned blocks in whole words and shifts them, one message where
+  the wide one takes two or eight, so a buffer of such a device has 16 bytes behind its end
+  (`memory::TAIL_BYTES`), and a table lookup of the 4-bit codebooks answers for a whole byte.
 - The load log names every Vulkan device's driver, the width its pipelines require, the range a
   pipeline may require, whether the tile kernels require 32 apart, and its cooperative matrices.
 
@@ -159,7 +190,8 @@ device reports** (`choose_width` in `instance.rs`), never from its name.
 
 | Switch | Effect |
 | --- | --- |
-| `ARES_TEST_VULKAN_SUBGROUP=<n>` | require width `n` in every pipeline where the device can run it (devices that cannot are skipped; 16 and 64 on NVIDIA); also on a one-width device, so the required-width path runs there |
+| `ARES_TEST_VULKAN_SUBGROUP=<n>` | require width `n` in every pipeline where the device can run it (devices that cannot are skipped; 16 and 64 on NVIDIA); also on a one-width device, so the required-width path runs there. 16 or 8 on a device with narrow warps is the width of the kernels that have the form, whatever the statistics say; the others keep 32 |
+| `ARES_TEST_VULKAN_NO_DOUBLES=1` | hide `shaderFloat64`, so the sampler runs on its doubles made of 64-bit integers |
 | `ARES_TEST_VULKAN_PLAIN=1` | hide the cooperative matrices, so the paths without them run |
 | `ARES_TEST_VULKAN_CHECK_MATRICES=1` | check the cooperative matrices against the host at load on every device, also where the gate trusts the driver, so the check runs on the cards there are (`ares_vulkan::check_cooperative_matrices`) |
 | `ARES_TEST_VULKAN_DEVICE=<name>` | pick a device by name; also lists CPU devices, which the engine never uses (lavapipe: width 8 by default, 4 or 16 with `LP_NATIVE_VECTOR_WIDTH`, never 32, and 32 KiB of shared memory, so it runs only the first kernels; tests that need more skip it with the reason) |
@@ -388,7 +420,25 @@ A device is taken to share the system's memory when it is an integrated GPU (`Vk
 Intel iGPUs, AMD APUs): `Device::unified_memory`, `ares_gpu::Device::unified_memory` (#207). Its
 device-local heap is system memory, so a large allocation neither waits for memory given back nor
 is made twice, and nothing counts as displaced (the kernel's resident count there is only what was
-touched yet). The plan's one memory pool for such a device is the pipelines'.
+touched yet).
+
+**One pool in the plan** (`crates/server/src/load/pool.rs`, #207). The driver says of the heap what
+the machine has available (ANV: nine tenths of it), and the machine says the same of its RAM. A load
+counts it once: the pool is the smaller of the two, less the machine's headroom. The device's part
+of it is what remains after the host's share, a quarter, or `--ram` where it is named (at most
+half); `--vram` names the device's part itself and the host has the rest, at least an eighth of
+the pool for what the engine page-locks (a cap larger than the pool is the whole pool but for
+that eighth). The cap on page-locked memory is worked out twice: before anything is
+planned, from the model file's size (`HeapCap::of_held`); and from the plan itself, which the
+budget then takes (its weights, step and state, the indexer's keys and the near pages of a dense
+model; a mixture's part less its spare, which is counted from the room the placement leaves the
+experts, a tenth of the experts counted for their rounding). So device and page-locked memory together never pass the pool's bytes, and
+a plan that does not fit is refused at the plan. A mixture whose experts fit the device's part
+has all of them in slots and none in the tier in RAM, which is planned with the experts no slot
+holds. Another device of the same load with a host heap of its own (a discrete card, or a host
+heap that is not the device's own) keeps its cap: the smaller of the pool and that heap holds at
+both times. What other engines of the process booked is not subtracted from the pool: its bytes
+come from what the machine has available now, which their memory has already lowered.
 
 ### The largest buffer
 
@@ -557,10 +607,16 @@ fused multiply-adds on f16 pairs).
   the tiles sum in f32 only.
 - **Loop order**: the words of two pairs of K of a row are read together, and the next step's data
   is loaded after the products, not before (freeing their registers).
-- Not built: an int8 kernel without cooperative matrices (llama.cpp's `mul_mmq.comp`), f32
+- **The int8 path on narrow warps** (`src/kernels/paths.rs`). The decode kernels multiply four codes
+  with one integer dot product, and on the Arrow Lake iGPU eight rows of them ran at up to three
+  times the rate of the tiles. Their narrow form takes its scales by an address of its own, so a
+  launch reads eight rows of a longer run of activations, and `PrefillPath::Int8` of such a device is
+  those launches side by side, for every quantized type. Which path a type takes is measured at load
+  (`Kernels::measure_prefill_path`, 64 rows of a matrix of 24 MiB), as on CUDA. AMD cards without
+  cooperative matrices (RDNA2) keep the tiles; whether their decode kernels are faster there is for
+  a tester to say.
+- Not built: an int8 tile kernel without cooperative matrices (llama.cpp's `mul_mmq.comp`), f32
   decoders for a device without `shaderFloat16` (refused by name).
-- On an iGPU, prompt steps of a large model can outlast i915's 20 s and come back garbled (see
-  [Streams and submissions](#streams-and-submissions)).
 
 Numbers: [vulkan-kernels.md, "Prompts without cooperative matrices"](../experiments/vulkan-kernels.md#prompts-without-cooperative-matrices-216-2026-12-07).
 
@@ -726,12 +782,17 @@ The code is CUDA's operation for operation, except:
 | No 64-bit atomics: each vocabulary chunk writes its best score or sums to scratch, the next kernel reduces; a row's state is 128 bytes | optional on Vulkan |
 | Subgroup operations of any reported width (8 or more), shared memory for one value per subgroup; 64-bit maxima and sums through 32-bit halves or 16-bit limbs | no 64-bit subgroup types needed |
 | Single and double division corrected to the correctly rounded quotient (`div_rn`, `ddiv`); every operation `precise` | a shader's division is only within a few ulp; nothing may fuse |
-| `double` where the reference uses IEEE doubles (entropy and deviation of a set, dynamic temperature, mirostat's limit and exponent, the log of a probability's divisor) | needs `shaderFloat64` |
+| `double` where the reference uses IEEE doubles (entropy and deviation of a set, dynamic temperature, mirostat's limit and exponent, the log of a probability's divisor) | `shaderFloat64`, or doubles made of 64-bit integers where the device has none |
 
-- **A device without `shaderFloat64` is refused** at `SamplerKernels::load`: no other precision
-  is substituted, since a sampler off in the last bit would no longer give a seed the same text on
-  both backends. (A soft-float library would work everywhere; not built.) Denormal results and NaN
-  ordering are left to the device; the shaders test special logits on their bits.
+- **A device without `shaderFloat64`** (Intel's Xe GPUs) runs the same kernels with doubles made of
+  64-bit integers (`shaders/soft_double.glsl`; the shaders name the operations of
+  `sample_double.glsl` and are built twice). Every operation rounds as IEEE does, so a seed gives the
+  same text there: the 1312 rows
+  above are bit for bit the host's on an Arrow Lake iGPU, and `src/soft_double.rs` holds the same
+  algorithm to the processor's doubles on the host. Taking those values to the CPU was the alternative;
+  the few operations a row needs cost less than the wait for the host. A greedy row took 1.0 ms on that
+  GPU, one with top-k and top-p 2.2 ms.
+- Denormal results and NaN ordering are left to the device; the shaders test special logits on their bits.
 - Also refused: less than 32 KiB of shared memory (the descent's histograms) or workgroups under
   256 invocations, with the reported numbers. Nothing asks for a device's name.
 
@@ -1016,7 +1077,15 @@ its plan byte for byte (`RowsPlan` reads both backends').
   It needs `shaderBufferInt64Atomics`, which NVIDIA's driver, RADV and ANV have on every GPU.
 - **The f16 activations** are this backend's dense rows; `Kernels::f16_activation_sections` tells
   the pass where the rows of a micro-batch go in its chunk.
-- Not built: f16 sums on the tiles (`mm_th`'s form), an int8 path, a kernel for items of 8 pairs.
+- **On narrow warps** (`expert_runs.glsl`; Intel) the experts of two quantized types whose dense
+  products measured fastest on the int8 path (`ExpertRowKernels::prepare`) run on the decode kernels'
+  integer products: a workgroup takes up to 16 pairs of an item and 32 hidden values or rows of down,
+  and an item of few pairs costs what its pairs do. The hidden buffer then holds int8 codes with a
+  (scale, sum) pair per 32, and behind them the rows' activations, quantized from the f16 ones
+  (`expert_runs_act.comp`); where both do not fit the f16 form's bytes, the tiles serve. The error is
+  that of a decode step twice over, about 2 % of a row's sum.
+- Not built: f16 sums on the tiles (`mm_th`'s form), an int8 path on cooperative matrices, a kernel
+  for items of 8 pairs.
 - **Tests** (`tests/expert_rows.rs`, CUDA's twins with the same bounds): the plan, every type in both
   roles and at real widths against the exact layer, missing experts, a row alone and in a batch, rows
   of any magnitude, small values beside a block of zeros, a row's sum in any order of its adds;

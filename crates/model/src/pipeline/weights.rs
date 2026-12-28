@@ -32,6 +32,8 @@ pub(crate) struct Mat {
     /// f16; [`WeightRange::Any`] for every other type, and for every matrix of an arena that
     /// only measures sizes.
     pub range: WeightRange,
+    /// What every output of a product is multiplied by ([`Matrix::factor`]).
+    pub factor: f32,
     /// The group of LoRA entries targeting this matrix, or [`NO_LORA`].
     pub lora: u32,
 }
@@ -260,7 +262,7 @@ impl<'g> Arena<'g> {
         range: WeightRange,
     ) -> Mat {
         let at = self.len.next_multiple_of(ALIGN);
-        let mat = Mat { ty, n_in, n_out, at, layout, range, lora: NO_LORA };
+        let mat = Mat { ty, n_in, n_out, at, layout, range, factor: 1.0, lora: NO_LORA };
         let rearrange = (layout == WeightLayout::Device).then_some((ty, n_out, n_in));
         self.len = at + mat.bytes().max(source.len());
         self.items.push(Item { at, source, rearrange });
@@ -273,6 +275,7 @@ impl<'g> Arena<'g> {
         let (n_out, n_in) = (m.rows() as u32, m.cols() as u32);
         let mut mat =
             self.matrix(m.ty(), n_out, n_in, Source::Bytes(m.bytes()), WeightLayout::File, range);
+        mat.factor = m.factor();
         mat.lora = self.lora_group(m, None, None);
         mat
     }
@@ -289,6 +292,7 @@ impl<'g> Arena<'g> {
         };
         let range = self.range(m);
         let mut mat = self.matrix(ty, n_out, n_in, source, layout, range);
+        mat.factor = m.factor();
         mat.lora = self.lora_group(m, Some(&rows), None);
         mat
     }
@@ -308,6 +312,7 @@ impl<'g> Arena<'g> {
         };
         let range = self.range(m);
         let mut mat = self.matrix(m.ty(), m.rows() as u32, n_in, source, layout, range);
+        mat.factor = m.factor();
         mat.lora = self.lora_group(m, None, Some(&columns));
         mat
     }

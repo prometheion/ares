@@ -233,6 +233,47 @@ fn run_matmul(
     read_f32(&dy, n_rows * n_out)
 }
 
+/// The product of [`run_matmul`] made in parts (`Kernels::matmul_parts`) and summed
+/// (`Kernels::sum_pieces`), and how many parts there were.
+#[allow(clippy::too_many_arguments)]
+fn run_in_parts(
+    device: &Device,
+    kernels: &Kernels,
+    ty: GgmlType,
+    path: PrefillPath,
+    w: &[u8],
+    x: &[f32],
+    n_in: usize,
+    n_out: usize,
+    n_rows: usize,
+) -> (Vec<f32>, u32) {
+    let stream = Stream::new(device, 0).unwrap();
+    let dw = DeviceBuffer::new(device, w.len() as u64).unwrap();
+    dw.write(0, w).unwrap();
+    let dx = DeviceBuffer::new(device, x.len() as u64 * 4).unwrap();
+    dx.write(0, &f32_bytes(x)).unwrap();
+    let (n_in, n_out, n_rows) = (n_in as u32, n_out as u32, n_rows as u32);
+    let bytes = Kernels::prefill_activation_bytes(path, n_in, n_rows);
+    let act = DeviceBuffer::new(device, bytes).unwrap();
+    let values = n_rows * n_out;
+    let pieces = Kernels::product_pieces(n_in, n_out);
+    let parts = DeviceBuffer::new(device, u64::from(pieces * values) * 4).unwrap();
+    let dy = DeviceBuffer::new(device, u64::from(values) * 4).unwrap();
+    // SAFETY: the buffers were sized for these shapes just above.
+    let pieces = unsafe {
+        kernels
+            .prepare_prefill_activations(&stream, path, dx.ptr(), act.ptr(), n_in, n_rows)
+            .unwrap();
+        let (w, act, parts) = (dw.ptr(), act.ptr(), parts.ptr());
+        let pieces =
+            kernels.matmul_parts(&stream, ty, path, w, act, parts, n_in, n_out, n_rows).unwrap();
+        kernels.sum_pieces(&stream, parts, dy.ptr(), values, pieces).unwrap();
+        pieces
+    };
+    stream.synchronize().unwrap();
+    (read_f32(&dy, values as usize), pieces)
+}
+
 /// The output of the decode kernel (`Kernels::matvec`, at most 8 rows) on the
 /// same data, for the comparison of the families.
 #[allow(clippy::too_many_arguments)]
@@ -366,6 +407,49 @@ fn assert_within(path: PrefillPath, what: &str, dev: &Deviation, enough_outputs:
             PrefillPath::F16 | PrefillPath::F16Flush => 0.003,
         };
         assert!(dev.loose_scaled < bound, "{what}: far from the f32 product: {}", dev.describe());
+    }
+}
+
+/// A matrix with few rows is multiplied in pieces of K: the sum of the parts is the product, as
+/// exact as the whole one, for every type with rows that end inside a piece and inside a step, and
+/// a row has the same bits however many are beside it (the shape alone cuts, not the rows). A
+/// matrix with many rows, and the int8 path, stay whole.
+#[test]
+fn a_product_in_pieces_is_the_product() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(0x6c07_8965_11d2_3a9b);
+    assert_eq!(Kernels::product_pieces(8192, 256), 8);
+    assert_eq!(Kernels::product_pieces(8192, 4096), 1);
+    for device in gpus {
+        let kernels = Kernels::load(device).unwrap();
+        for ty in all_types() {
+            let bv = ty.block_values() as usize;
+            // The last piece is short, and with blocks of 32 values not whole steps of 64.
+            let n_in = if unit(ty) == 32 { 2 * 1024 + 32 * 5 } else { 2 * 1024 + 256 };
+            let (n_out, n_rows) = (133, 150);
+            let w = random_blocks(&mut rng, ty, n_in / bv * n_out);
+            let x: Vec<f32> = (0..n_in * n_rows).map(|_| rng.activation()).collect();
+            for path in paths_of(&kernels, ty) {
+                let what = format!("{ty} {n_out}x{n_in} x{n_rows} {path:?} in pieces");
+                let (have, pieces) =
+                    run_in_parts(device, &kernels, ty, path, &w, &x, n_in, n_out, n_rows);
+                assert_eq!(pieces, if path == PrefillPath::Int8 { 1 } else { 3 }, "{what}");
+                let dev = deviation(path, ty, &w, &x, &have, n_in, n_out, n_rows);
+                eprintln!("{what} on {}: {}", device.info().name, dev.describe());
+                assert_within(path, &what, &dev, true);
+                for rows in [1, 40, 65] {
+                    let some = &x[..n_in * rows];
+                    let (few, _) =
+                        run_in_parts(device, &kernels, ty, path, &w, some, n_in, n_out, rows);
+                    let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+                    assert_eq!(
+                        bits(&few),
+                        bits(&have[..rows * n_out]),
+                        "{what}: {rows} rows alone and among {n_rows}"
+                    );
+                }
+            }
+        }
     }
 }
 

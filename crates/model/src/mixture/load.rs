@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 
 use ares_core::{GgmlType, Ledger};
 use ares_gpu::{Arena as DeviceArena, Cuda};
-use ares_gpu::{DevicePtr, ExpertShape, RecurrentShape, WeightLayout, WeightRange};
+use ares_gpu::{
+    DevicePtr, ExpertShape, ExpertTable, RecurrentShape, WeightLayout, WeightPtr, WeightRange,
+};
 use ares_runtime::ModelError;
 
 use crate::blocks::arena::{self, ALIGN, Ranges, Reader, Source, columns_in, gather};
@@ -114,6 +116,9 @@ pub(crate) struct MoeW {
     /// The range of the router's weights, as [`Mat::range`].
     pub router_range: WeightRange,
     pub shared: Option<SharedW>,
+    /// The factors of the routed experts' matrices, a table of an entry an expert
+    /// ([`ares_gpu::ExpertTable`]), where the file has them.
+    pub factors: Option<u64>,
 }
 
 /// One layer of the model on a device.
@@ -415,13 +420,15 @@ impl<'g> Layout<'g> {
                 at: self.floats(&moe.shared.scale),
                 layout: WeightLayout::File,
                 range: WeightRange::of_largest(largest),
+                factor: 1.0,
                 lora: NO_LORA,
             },
             gate: self.matrix(gate),
             up: self.matrix(up),
             down: self.matrix(down),
         });
-        let moe = MoeW { shape, router, router_range, shared };
+        let factors = moe.factors().map(|table| self.floats(table.as_flattened()));
+        let moe = MoeW { shape, router, router_range, shared, factors };
         let ngram = w.lookup.as_ref().filter(|_| streams).map(|g| NgramW {
             key: self.exact_matrix(&g.key),
             value: self.exact_matrix(&g.value),
@@ -532,15 +539,21 @@ impl<B: MixtureGpu> DeviceWeights<B> {
         self.arena.ptr(at)
     }
 
-    /// The address of a matrix.
-    pub fn mat(&self, m: &Mat) -> DevicePtr {
-        if m.at == BORROWED { self.borrowed } else { self.at(m.at) }
+    /// The table at `at` of the experts of `moe` as the experts' kernels take it.
+    pub fn experts(&self, moe: &MoeW, at: DevicePtr) -> ExpertTable {
+        ExpertTable { at, factors: moe.factors.map_or(DevicePtr::NULL, |f| self.at(f)) }
+    }
+
+    /// A matrix as the products take it: its address and its factor.
+    pub fn mat(&self, m: &Mat) -> WeightPtr {
+        let at = if m.at == BORROWED { self.borrowed } else { self.at(m.at) };
+        WeightPtr { at, factor: m.factor }
     }
 
     /// The output head and where it is on the device, for an MTP block on
     /// the same device to read it. `None` for a part without the head.
     pub fn output(&self) -> Option<(Mat, DevicePtr)> {
-        self.head.map(|head| (head.output, self.mat(&head.output)))
+        self.head.map(|head| (head.output, self.mat(&head.output).at))
     }
 
     /// Bytes of the arena.

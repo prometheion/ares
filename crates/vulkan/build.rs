@@ -87,6 +87,37 @@ const SHAPES: [(&str, u32, bool, u32); 14] = [
     ("mmvf_bf16", 4, true, 2),
 ];
 
+/// The families of shaders that are built a second time in narrow warps (`shaders/warp.glsl`,
+/// `-DARES_NARROW=1`) as `<name>_narrow`: for devices whose lanes have too few registers in
+/// subgroups of 32 (Intel's). `module::warped` picks.
+const NARROW: [&str; 9] = [
+    "mmvq_",
+    "mmvf_",
+    "mmvx_",
+    "expert_gate_up_",
+    "expert_down_",
+    "attn_item_",
+    "layer_head_norm",
+    "layer_attn_prep",
+    "layer_conv_window",
+];
+
+/// Output rows a narrow warp of a weight kernel computes.
+const NARROW_ROWS: u32 = 4;
+
+/// The decode kernels in narrow warps for many rows, `mmvq_<type>_run<n>x<rows>`: the activation
+/// rows of a launch, for all of which a weight is decoded once, and the output rows of a warp. A
+/// lane keeps a sum of each pair of them; which shape is faster depends on the weight type, so the
+/// load measures (`src/kernels/paths.rs`).
+const RUNS: [(u32, u32); 2] = [(16, 2), (16, 4)];
+
+/// The output rows a narrow warp of the weight kernel `name` computes; `ARES_NARROW_ROWS=n` gives
+/// every weight kernel `n`, for measuring.
+fn narrow_rows(_name: &str) -> u32 {
+    env::var("ARES_NARROW_ROWS")
+        .map_or(NARROW_ROWS, |n| n.trim().parse().expect("ARES_NARROW_ROWS"))
+}
+
 /// The weight types with a device layout, in the order of `LT_TYPE` in
 /// `shaders/mml_types.glsl` (`ares_quant::layout::spec` lists the same twelve).
 const LAYOUT_TYPES: [&str; 12] = [
@@ -134,6 +165,12 @@ const ATTENTION_ITEMS: [(&str, &[&str]); 4] = [
     ("attn_item_d256_v16", &["-DATTN_D=256", "-DATTN_NV=16"]),
 ];
 
+/// The sampler's kernels that compute in double precision (`shaders/sample_double.glsl`): each is
+/// built a second time as `<name>_soft`, with that arithmetic in 64-bit integers, for devices
+/// without `shaderFloat64`. `src/sampler.rs` picks by the device.
+const SOFT_DOUBLE: [&str; 4] =
+    ["sample_stage_decide", "sample_miro1_decide", "lp_finish", "sample_probe"];
+
 /// The attention of the image tower (`shaders/tower_attention_tile.glsl`): a template compiled
 /// per head size (`TOWER_D`), the name, the template and its definitions. `src/tower.rs` names
 /// them the same way. The head size is a build variant of the kernel: 72 is the Qwen3.8
@@ -144,6 +181,10 @@ const TOWER_ATTENTION: [(&str, &str, &[&str]); 4] = [
     ("tower_attention_tile_d96", "tower_attention_tile.glsl", &["-DTOWER_D=96"]),
     ("tower_attention_cm_d96", "tower_attention_cm.glsl", &["-DTOWER_D=96"]),
 ];
+
+/// The pairs a workgroup of the many-row expert kernels in narrow warps takes (`ER_RUN`;
+/// `RUN_PAIRS` in `src/expert_rows.rs`).
+const EXPERT_RUN: u32 = 16;
 
 /// The weight types of the experts' decode kernels (`shaders/expert_ffn.glsl`, a template over
 /// the type): the name in the kernels' names and the file that defines the type. Every weight
@@ -237,6 +278,7 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders");
     println!("cargo:rerun-if-env-changed=GLSLC");
     println!("cargo:rerun-if-env-changed=ARES_SWEEP");
+    println!("cargo:rerun-if-env-changed=ARES_NARROW_ROWS");
     println!("cargo:rerun-if-env-changed=ARES_LT_STREAM");
     println!("cargo:rerun-if-env-changed=ARES_LT_KS");
     println!("cargo:rerun-if-env-changed=ARES_LT_DEPTH");
@@ -278,10 +320,17 @@ fn main() {
     // The weight kernels come in variants (see `Shape`); everything else is one shader.
     let mut images = String::from(
         "pub(crate) struct Image {\n    pub name: &'static str,\n    pub rows: u32,\n    \
-         pub variants: &'static [&'static [u8]],\n}\n\n\
+         pub variants: &'static [&'static [u8]],\n    \
+         /// The variants in narrow warps (`shaders/warp.glsl`), and the output rows of such a \
+         warp.\n    \
+         pub narrow: &'static [&'static [u8]],\n    pub narrow_rows: u32,\n    \
+         /// The kernels in narrow warps for many rows: the activation rows of a launch, the output \
+         rows of a warp, and the SPIR-V.\n    \
+         pub runs: &'static [(u32, u32, &'static [u8])],\n}\n\n\
          pub(crate) static IMAGES: &[Image] = &[\n",
     );
     // The compilations are independent: collect them, run them on all cores.
+    #[derive(Clone)]
     struct Job {
         source: PathBuf,
         target: PathBuf,
@@ -290,6 +339,8 @@ fn main() {
         unroll: u32,
         /// Definitions of a template's variant; they replace the weight kernels' own.
         defines: Vec<String>,
+        /// Whether it is the form in narrow warps.
+        narrow: bool,
     }
     let mut jobs = Vec::new();
     let mut listing = Vec::new();
@@ -310,8 +361,20 @@ fn main() {
                 batch: n,
                 unroll: shape.unroll,
                 defines: Vec::new(),
+                narrow: false,
             });
             variants.push(file);
+        }
+        for (n, rows) in RUNS.into_iter().filter(|_| name.starts_with("mmvq_")) {
+            jobs.push(Job {
+                source: source.clone(),
+                target: out.join(format!("{name}_run{n}x{rows}.spv")),
+                rows,
+                batch: n,
+                unroll: 1,
+                defines: Vec::new(),
+                narrow: true,
+            });
         }
         listing.push((name, shape.rows, variants));
     }
@@ -339,9 +402,24 @@ fn main() {
                 batch: 0,
                 unroll: 0,
                 defines,
+                narrow: false,
             });
             listing.push((name.clone(), 0, vec![name]));
         }
+    }
+    // The sampler's kernels with doubles, once more in 64-bit integers.
+    for name in SOFT_DOUBLE {
+        let variant = format!("{name}_soft");
+        jobs.push(Job {
+            source: Path::new("shaders").join(format!("{name}.comp")),
+            target: out.join(format!("{variant}.spv")),
+            rows: 0,
+            batch: 0,
+            unroll: 0,
+            defines: vec!["-DARES_SOFT_DOUBLE=1".to_owned()],
+            narrow: false,
+        });
+        listing.push((variant.clone(), 0, vec![variant]));
     }
     for (name, defines) in ATTENTION_ITEMS {
         jobs.push(Job {
@@ -351,6 +429,7 @@ fn main() {
             batch: 0,
             unroll: 0,
             defines: defines.iter().map(|d| (*d).to_owned()).collect(),
+            narrow: false,
         });
         listing.push((name.to_owned(), 0, vec![name.to_owned()]));
     }
@@ -362,6 +441,7 @@ fn main() {
             batch: 0,
             unroll: 0,
             defines: defines.iter().map(|d| (*d).to_owned()).collect(),
+            narrow: false,
         });
         listing.push((name.to_owned(), 0, vec![name.to_owned()]));
     }
@@ -395,10 +475,44 @@ fn main() {
                         format!("-DARES_MMVQ_ROWS={rows}"),
                         format!("-DARES_NB={n}"),
                     ],
+                    narrow: false,
                 });
                 variants.push(variant);
             }
             listing.push((name, rows, variants));
+        }
+    }
+    // The many-row expert kernels in narrow warps, for the quantized types
+    // (`shaders/expert_runs.glsl`).
+    for (ty, file) in EXPERT_TYPES {
+        if ["f32", "f16", "bf16"].contains(&ty) {
+            continue;
+        }
+        let source = generated.join(format!("expert_runs_{ty}.comp"));
+        fs::write(
+            &source,
+            format!(
+                "#version 450\n#include \"mmvq_common.glsl\"\n#include \"{file}\"\n\
+                 #include \"expert_runs.glsl\"\n"
+            ),
+        )
+        .expect("write a generated shader");
+        for (role, down) in [("gate_up", 0), ("down", 1)] {
+            let name = format!("expert_runs_{role}_{ty}");
+            jobs.push(Job {
+                source: source.clone(),
+                target: out.join(format!("{name}.spv")),
+                rows: 0,
+                batch: 0,
+                unroll: 0,
+                defines: vec![
+                    "-DARES_MMVQ_WARPS=4".to_owned(),
+                    format!("-DER_RUN={EXPERT_RUN}"),
+                    format!("-DER_DOWN={down}"),
+                ],
+                narrow: true,
+            });
+            listing.push((name.clone(), 0, vec![name]));
         }
     }
     // The f16 prefill kernels without cooperative matrices: a source of four includes per type
@@ -423,6 +537,7 @@ fn main() {
                 batch: 0,
                 unroll: 0,
                 defines: vec![format!("-DARES_ACC32={acc32}")],
+                narrow: false,
             });
             listing.push((name.clone(), 0, vec![name]));
         }
@@ -454,6 +569,7 @@ fn main() {
                             format!("-DER_COOP={coop}"),
                             format!("-DER_NT={n}"),
                         ],
+                        narrow: false,
                     });
                     listing.push((name.clone(), 0, vec![name]));
                 }
@@ -468,7 +584,7 @@ fn main() {
         fs::write(
             &source,
             format!(
-                "#version 450\n#include \"mmvq_common.glsl\"\n#define EXACT_TY {id}u\n\
+                "#version 450\n#include \"mmvq_common.glsl\"\n#define EXACT_TY {id}\n\
                  #include \"mmvx.glsl\"\n"
             ),
         )
@@ -487,11 +603,36 @@ fn main() {
                     format!("-DARES_MMVQ_ROWS={}", DEFAULT_SHAPE.rows),
                     format!("-DARES_NB={n}"),
                 ],
+                narrow: false,
             });
             variants.push(variant);
         }
         listing.push((name, DEFAULT_SHAPE.rows, variants));
     }
+    // The forms in narrow warps, beside the wide ones.
+    let is_narrow = |name: &str| NARROW.iter().any(|family| name.starts_with(family));
+    let narrow: Vec<Job> = jobs
+        .iter()
+        .filter(|job| !job.narrow)
+        .filter_map(|job| {
+            let name = job.target.file_stem().expect("a file name").to_string_lossy();
+            is_narrow(&name).then(|| {
+                let mut twin = job.clone();
+                twin.target = out.join(format!("{name}_narrow.spv"));
+                twin.narrow = true;
+                if name.starts_with("mm") {
+                    twin.rows = narrow_rows(&name);
+                    for define in &mut twin.defines {
+                        if define.starts_with("-DARES_MMVQ_ROWS=") {
+                            *define = format!("-DARES_MMVQ_ROWS={}", twin.rows);
+                        }
+                    }
+                }
+                twin
+            })
+        })
+        .collect();
+    jobs.extend(narrow);
     let next = AtomicUsize::new(0);
     let failure: Mutex<Option<String>> = Mutex::new(None);
     let threads = thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len());
@@ -519,6 +660,9 @@ fn main() {
                     } else {
                         cmd.args(&job.defines);
                     }
+                    if job.narrow {
+                        cmd.arg("-DARES_NARROW=1");
+                    }
                     cmd.arg("-o").arg(&job.target).arg(&job.source);
                     let output = cmd
                         .output()
@@ -540,15 +684,34 @@ fn main() {
         panic!("{message}");
     }
     for (name, rows, variants) in listing {
-        images.push_str(&format!(
-            "    Image {{ name: \"{name}\", rows: {rows}, variants: &[{}] }},\n",
+        let listed = |suffix: &str| {
             variants
                 .iter()
-                .map(|v| format!(
-                    "include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{v}.spv\")) as &[u8]"
-                ))
+                .map(|v| {
+                    format!(
+                        "include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{v}{suffix}.spv\")) as &[u8]"
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
+        };
+        let narrow = if is_narrow(&name) { listed("_narrow") } else { String::new() };
+        let narrow_rows = if name.starts_with("mm") { narrow_rows(&name) } else { rows };
+        let runs: Vec<String> = RUNS
+            .into_iter()
+            .filter(|_| name.starts_with("mmvq_"))
+            .map(|(n, rows)| {
+                format!(
+                    "({n}, {rows}, include_bytes!(concat!(env!(\"OUT_DIR\"), \
+                     \"/{name}_run{n}x{rows}.spv\")) as &[u8])"
+                )
+            })
+            .collect();
+        images.push_str(&format!(
+            "    Image {{ name: \"{name}\", rows: {rows}, variants: &[{}], narrow: &[{narrow}], \
+             narrow_rows: {narrow_rows}, runs: &[{}] }},\n",
+            listed(""),
+            runs.join(", ")
         ));
     }
     images.push_str("];\n");

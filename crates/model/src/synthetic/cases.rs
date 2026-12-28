@@ -25,6 +25,9 @@ pub struct Case {
     /// How far the pipelines' logits may be from the reference's, relative: what the kernels
     /// round for this model, with room.
     pub logits_within: f64,
+    /// How far behind the best token of the reference, in parts of its logits' RMS, a pick may be
+    /// where a prompt's step is handed over in groups of eight rows, which the decode kernels take.
+    pub grouped_picks_within: f64,
     held_to: HeldTo,
 }
 
@@ -68,6 +71,10 @@ impl Case {
         }
     }
 }
+
+/// How far behind the best token of the reference a pick may be ([`Case::grouped_picks_within`]) in
+/// whole steps, and for most models in groups.
+pub const PICKS_WITHIN: f64 = 0.13;
 
 /// The made-up models of `architecture`, by its name in the table
 /// ([`crate::architectures::ARCHITECTURES`]). An architecture without any fails the suites.
@@ -158,7 +165,8 @@ fn without_norms(w: &mut Tensors<'_>) {
 fn muse_glimmer_cases() -> Vec<Case> {
     let case = |name, held_to| {
         let file = muse::Shape::kernels().bytes();
-        Case { name, file, cells: 560, logits_within: 5e-2, held_to }
+        let grouped_picks_within = PICKS_WITHIN;
+        Case { name, file, cells: 560, logits_within: 5e-2, grouped_picks_within, held_to }
     };
     let reference = |gguf: &Gguf, tokens: &[u32]| {
         use muse_glimmer::{Config, LogitRows, Reference, SequenceState, Weights};
@@ -211,7 +219,13 @@ fn qwen35_cases() -> Vec<Case> {
             Trace { logits: rows(&window.logits, config.n_vocab), hidden: window.hidden }
         };
         let held_to = held_to.unwrap_or(HeldTo::Architecture(reference));
-        Case { name, file, cells: 560, logits_within: 1e-1, held_to }
+        // NVFP4's prompts are f16 products, its decode kernels round the activations to 8 bits. That
+        // rounding is as large for the same values in another type: over eight seeds the picks of
+        // groups are up to 0.14 behind in NVFP4, 0.32 in Q8_0 and 0.002 in F32
+        // (docs/dev/experiments/nvfp4.md).
+        let more = if matrix_type == GgmlType::NVFP4 { 2.0 } else { 1.0 };
+        let grouped_picks_within = more * PICKS_WITHIN;
+        Case { name, file, cells: 560, logits_within: 1e-1, grouped_picks_within, held_to }
     };
     let case = |name, interval, ty| made(name, interval, ty, None);
     vec![
@@ -231,6 +245,8 @@ fn qwen35_cases() -> Vec<Case> {
         ),
         case("recurrent and attention", 2, GgmlType::F32),
         case("recurrent and attention in Q8_0", 2, GgmlType::Q8_0),
+        // Every matrix with a factor of its own.
+        case("recurrent and attention in NVFP4", 2, GgmlType::NVFP4),
     ]
 }
 
@@ -248,7 +264,9 @@ fn qwen4exp_cases() -> Vec<Case> {
                 .unwrap();
             Trace { logits: rows(&window.logits, config.n_vocab), hidden: window.residual }
         };
-        Case { name, file, cells, logits_within, held_to: HeldTo::Architecture(reference) }
+        let held_to = HeldTo::Architecture(reference);
+        let grouped_picks_within = PICKS_WITHIN;
+        Case { name, file, cells, logits_within, grouped_picks_within, held_to }
     };
     let shape = qwen4::Shape::small_dense_kernels();
     let single = qwen4::Shape { block: 1, ..shape.clone() };
@@ -260,6 +278,9 @@ fn qwen4exp_cases() -> Vec<Case> {
     mixture.shape.n_expert = 96;
     let mut single_mixture = mixture.clone();
     single_mixture.shape.block = 1;
+    // A mixture as llama.cpp's converter makes one: the experts of NVFP4 with a factor each, and
+    // the n-gram table in FP8 with its own.
+    let nvfp4 = qwen4::Synthetic { lazy_type: Some(GgmlType::F8_E4M3), ..mixture.clone() };
     vec![
         case("streams, a dense part and an indexer", dense.bytes(), 300, 5e-2),
         case("streams, a dense part and an indexer of single cells", single.bytes(), 300, 5e-2),
@@ -272,6 +293,12 @@ fn qwen4exp_cases() -> Vec<Case> {
         case(
             "streams, experts and an indexer of single cells",
             single_mixture.bytes_with_experts(GgmlType::IQ2_S, GgmlType::Q2_0),
+            64,
+            0.2,
+        ),
+        case(
+            "the same in NVFP4 with factors",
+            nvfp4.bytes_with_experts(GgmlType::NVFP4, GgmlType::NVFP4),
             64,
             0.2,
         ),

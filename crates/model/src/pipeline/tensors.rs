@@ -11,6 +11,7 @@
 use std::ops::Range;
 
 use ares_gpu::IndexNorm;
+use ares_runtime::expert_store::cpu::ExpertFactors;
 
 use super::shape::{CellScore, Experts, Indexer, QueryNorm, Shape};
 use crate::files::{ExpertStack, Matrix};
@@ -303,6 +304,16 @@ impl ExpertTensors<'_> {
     /// The stored bytes of one routed expert.
     pub fn expert_bytes(&self) -> u64 {
         [&self.gate, &self.up, &self.down].iter().map(|stack| stack.expert_bytes() as u64).sum()
+    }
+
+    /// The factors of the routed experts' matrices as the kernels read them
+    /// ([`ExpertFactors`]): `None` where the file has none.
+    pub fn factors(&self) -> ExpertFactors {
+        let stacks = [&self.gate, &self.up, &self.down];
+        stacks.iter().any(|s| s.has_factors()).then(|| {
+            let of = |e: usize| [self.gate.factor(e), self.up.factor(e), self.down.factor(e), 1.0];
+            (0..self.gate.n_expert()).map(of).collect()
+        })
     }
 
     /// The numbers of these experts, of which a token uses `used`: a draft block's own, which no

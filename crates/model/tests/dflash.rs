@@ -784,7 +784,7 @@ fn drafts_of<B: Gpu>(
         let positions = group.iter().map(|&s| wanted[s] as usize).max().unwrap();
         let (h, rows) = drafter.pass_layers(&kernels, &stream, &seqs, &embed).unwrap();
         assert_eq!(rows as usize, group.len() * positions, "a pass runs the positions it takes");
-        drafter.head_product(&kernels, &stream, ty, range, head.ptr(), h, rows).unwrap();
+        drafter.head_product(&kernels, &stream, ty, range, head.ptr().into(), h, rows).unwrap();
         stream.synchronize().unwrap();
         let (scratch, _, h_off, _) = drafter.lattice();
         let hidden_rows = read_f32::<B>(scratch, h_off, rows as usize * d);

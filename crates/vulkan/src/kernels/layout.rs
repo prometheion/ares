@@ -25,7 +25,7 @@ use ares_core::GgmlType;
 use super::{Kernels, MAX_BATCH};
 use crate::device::{ComponentType, Device};
 use crate::error::{Error, Result};
-use crate::memory::{DeviceBuffer, DevicePtr};
+use crate::memory::{DeviceBuffer, DevicePtr, WeightPtr};
 use crate::module::{Args, Lazy, Module};
 use crate::prefill::{Precision, PrefillPath, has_shape};
 use crate::stream::{Event, Stream};
@@ -275,7 +275,8 @@ impl Layouts {
             .filter(|t| types.contains(&t.ty))
             .flat_map(|t| std::iter::once(&t.repack).chain(self.usable(t)))
             .collect();
-        super::parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
+        let Some(first) = all.first().copied() else { return Ok(()) };
+        crate::module::make_all(first.device(), &all)
     }
 
     /// The product kernels of a type that this device can run.
@@ -558,8 +559,7 @@ impl Kernels {
             Precision::Fast if tile => {
                 // The device's path, where `ty` has a kernel of it (the int8 one is Q4_K's
                 // only), else the f16 one.
-                let path = self.prefill_path(Precision::Fast)?;
-                Ok(Some(if self.has_matmul(ty, path) { path } else { PrefillPath::F16 }))
+                Ok(Some(self.prefill_choice(ty)?.path))
             }
             // No tile kernel: the decode kernels are all there is.
             _ if decode => Ok(None),
@@ -600,13 +600,14 @@ impl Kernels {
         ty: GgmlType,
         layout: Layout,
         precision: Precision,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
         n_out: u32,
         n_rows: u32,
     ) -> Result<()> {
+        let w = w.into();
         match layout {
             Layout::File => match self.file_path(ty, precision, n_rows)? {
                 // SAFETY: the caller's guarantee is the one of the function it forwards to.
@@ -617,9 +618,11 @@ impl Kernels {
                 },
             },
             Layout::Device => {
+                // No type whose matrices have a factor has a device layout.
+                crate::weights::check_factor(ty, w.factor)?;
                 let shape = self.layout_table(ty)?.shape(precision, n_rows);
                 // SAFETY: the caller's guarantee.
-                unsafe { self.layout_launch(stream, ty, shape, w, act, y, n_in, n_out, n_rows) }
+                unsafe { self.layout_launch(stream, ty, shape, w.at, act, y, n_in, n_out, n_rows) }
             }
         }
     }

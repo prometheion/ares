@@ -1,5 +1,6 @@
 #version 450
 #include "sample_pass.glsl"
+#include "sample_double.glsl"
 
 // What a row reports after its pick: the pick's logit from all devices, then the probabilities
 // of the pick and of the best alternatives, and for mirostat the surprise of the pick.
@@ -22,8 +23,8 @@ layout(push_constant, std430) uniform Push {
 } pc;
 
 // The logarithm of the probability of a token at distance `x`.
-float log_probability(float x, double ln_sum) {
-    return float(dsub(-double(x), ln_sum));
+float log_probability(float x, real64 ln_sum) {
+    return d_to_f32(dsub(dneg(d_from_f32(x)), ln_sum));
 }
 
 void main() {
@@ -52,13 +53,13 @@ void main() {
             raw = ldf(slot + 8ul);
         }
     }
-    const double lnz_set =
+    const real64 lnz_set =
         ((s.status & S_EMPTY) == 0u && (post_mode || (p.flags & F_MIROSTAT) != 0u))
-        ? sample_ln_fixed(s.sums[1]) : 0.0LF;
+        ? sample_ln_fixed(s.sums[1]) : ZERO_D;
     if ((p.flags & F_MIROSTAT) != 0u && found) {
         float d, x;
         sample_x(s, sample_key(s.l_max, corrected), d, x);
-        o.aux = float(ddiv(dadd(lnz_set, double(x)), LN2));
+        o.aux = d_to_f32(ddiv(dadd(lnz_set, d_from_f32(x)), LN2));
     }
     if (!raw_mode && !post_mode) {
         return;
@@ -83,13 +84,13 @@ void main() {
     } else {
         for (uint c = 0u; c < lp.n; ++c) {
             const float d = fsub(s.raw_lmax, lp.logprob[c]);
-            lp.logprob[c] = log_probability(d > 0.0 ? d : 0.0, s.raw_lnz);
+            lp.logprob[c] = log_probability(d > 0.0 ? d : 0.0, double_of(s.raw_lnz));
         }
         // A token without a finite logit has no probability: minus infinity stays (the
         // distance from a row's best would be NaN when no token has one).
         if (found && present(raw)) {
             const float d = fsub(s.raw_lmax, raw);
-            lp.chosen = log_probability(d > 0.0 ? d : 0.0, s.raw_lnz);
+            lp.chosen = log_probability(d > 0.0 ? d : 0.0, double_of(s.raw_lnz));
         }
     }
 }

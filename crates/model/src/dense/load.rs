@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ares_core::Ledger;
+use ares_gpu::WeightPtr;
 use ares_gpu::{Arena as DeviceArena, Device as _, Kernels as _, Stream as _};
 use ares_gpu::{
     Cuda, DevicePtr, EmbedRows, Gangs, Gpu, KeptRows, Precision, RecurrentShape, WeightLayout,
@@ -328,9 +329,9 @@ impl<B: Gpu> DeviceWeights<B> {
         self.arena.ptr(at)
     }
 
-    /// The address of a matrix.
-    pub fn mat(&self, m: &Mat) -> DevicePtr {
-        self.at(m.at)
+    /// A matrix as the products take it: its address and its factor.
+    pub fn mat(&self, m: &Mat) -> WeightPtr {
+        WeightPtr { at: self.at(m.at), factor: m.factor }
     }
 
     /// The bytes of the arena.
@@ -344,7 +345,7 @@ impl<B: Gpu> DeviceWeights<B> {
     pub fn embed_rows(&self, staged: DevicePtr) -> Option<EmbedRows> {
         let EmbedW { table, kept, .. } = self.embedding?;
         let kept = kept.map_or(KeptRows::NONE, |k| KeptRows {
-            rows: self.mat(&k.rows),
+            rows: self.at(k.rows.at),
             tokens: k.tokens.map_or(DevicePtr::NULL, |at| self.at(at)),
             count: k.rows.n_out,
         });
@@ -1104,8 +1105,8 @@ mod tests {
             hash_source(&mut hash, &item.source, base);
         }
         // The tables as they printed when the digests were taken: without the fields added since,
-        // where they say that a model has none of it (an indexer; an adapter; Muse Glimmer's
-        // second norms, a gate apart from the queries, layers without rotation and its pairing of
+        // where they say that a model has none of it (an indexer; an adapter; a matrix's factor; Muse
+        // Glimmer's second norms, a gate apart from the queries, layers without rotation and its pairing of
         // the rotated values). One that says otherwise stays, and changes the digest. The digest
         // of the MTP block's model is older than a hand-over's weights (#297), which the other one
         // names.
@@ -1114,6 +1115,7 @@ mod tests {
         for absent in [
             ", indexer: None",
             no_adapter.as_str(),
+            ", factor: 1.0",
             ", attn_post_norm: None, ffn_post_norm: None",
             ", gate: InQuery",
             ", rope: true, normal_rope: false",

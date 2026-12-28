@@ -338,7 +338,12 @@ struct EngMmMXFP4 {
 // NVFP4: 64 values in 36 bytes (4-byte aligned): four UE4M3 scale bytes, then four sub-blocks
 // of 16 values in 8 bytes each (low nibbles the first 8 values, high nibbles the next 8),
 // through the same 16 levels. The item is two sub-blocks, a run each, with a scale of its own.
+//
+// The scales are taken at a quarter. A weight without the factor of its matrix is as large as 2688,
+// and 64 products of it with activations of 1 are more than an f16 sum holds (F16Flush); of a
+// quarter they are 43008 at most, and the smallest weight there is (2^-10) is still a normal f16.
 struct EngMmNVFP4 {
+    static constexpr float UNIT = 4.0f;
     static constexpr int BLOCK_VALUES = 64;
     static constexpr int BLOCK_BYTES = 36;
     static constexpr int SMEM_BYTES = 0;
@@ -376,7 +381,7 @@ struct EngMmNVFP4 {
             o.w[4 * run + 1] = static_cast<uint32_t>(b.x);
             o.w[4 * run + 2] = static_cast<uint32_t>(a.y);
             o.w[4 * run + 3] = static_cast<uint32_t>(b.y);
-            o.sw[run] = ares_ue4m3_half((r.scales >> (8 * (2 * item + run))) & 0xFF);
+            o.sw[run] = ares_ue4m3_half((r.scales >> (8 * (2 * item + run))) & 0xFF) * (1.0f / UNIT);
             o.mw[run] = 0.0f;
         }
     }

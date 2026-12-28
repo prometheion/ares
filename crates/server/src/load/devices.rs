@@ -6,8 +6,9 @@ use ares_core::units::Bytes;
 use ares_cuda::{AmdGpu, Device, DeviceInfo, MemInfo, Vendor, Wait};
 use ares_model::qwen3vl;
 
+use super::pool::Pool;
 use super::{LoadError, join, refuse};
-use crate::plan::{AttentionShares, Backend, LoadOptions};
+use crate::plan::{AttentionShares, Backend, DraftDevice, LoadOptions};
 
 /// A device the server opened, of either backend, with its facts in the words of the CUDA
 /// layer, which the plan reads ([`DeviceInfo`]): on Vulkan what the loader reports, the
@@ -503,6 +504,8 @@ pub(crate) struct Held {
     /// The bytes it copies inside its memory a second, measured at load ([`copy_rate`]) where
     /// the load holds several devices.
     pub(crate) rate: Option<f64>,
+    /// The memory it shares with the host, where its memory is the system's.
+    pub(crate) pool: Option<Pool>,
 }
 
 impl Held {
@@ -672,13 +675,28 @@ pub(crate) fn backend_of(options: &LoadOptions) -> Result<(Backend, String), Loa
         (None, None) => {}
     }
     let (backend, why) = automatic_backend().map_err(refuse)?;
-    Ok((backend, format!("since {why}")))
+    Ok(beside_the_drafter(backend, format!("since {why}"), options.draft_device))
+}
+
+/// The choice `backend` with its reason, but Vulkan in place of HIP where `--draft-device` names a
+/// Vulkan device: the drafter and the model run on one backend, and both cards run through Vulkan.
+fn beside_the_drafter(
+    backend: Backend,
+    why: String,
+    drafter: Option<DraftDevice>,
+) -> (Backend, String) {
+    match (backend, drafter) {
+        (Backend::Hip, Some(DraftDevice::Own(_, Some(Backend::Vulkan)))) => {
+            (Backend::Vulkan, "as --draft-device names (a Vulkan device)".to_owned())
+        }
+        _ => (backend, why),
+    }
 }
 
 /// The backend of a load the operator named none for, and why: CUDA or Vulkan by the CUDA driver
-/// ([`default_backend`]), and in place of Vulkan HIP where there is an AMD card it was tested on
-/// ([`with_amd_cards`]). HIP is loaded only for such a card.
-pub(crate) fn automatic_backend() -> Result<(Backend, String), String> {
+/// ([`default_backend`]), and in place of Vulkan HIP where every card of the machine is an AMD
+/// card of a generation it was tested on ([`with_amd_cards`]). HIP is loaded only for such cards.
+fn automatic_backend() -> Result<(Backend, String), String> {
     let library_named = std::env::var_os(ares_cuda::LIBRARY_ENV).is_some();
     let (backend, why) = default_backend(ares_cuda::devices_of(Vendor::Nvidia), library_named)?;
     if backend != Backend::Vulkan || ares_cuda::BUILT_GFX.is_empty() {
@@ -686,19 +704,23 @@ pub(crate) fn automatic_backend() -> Result<(Backend, String), String> {
     }
     let hip = || ares_cuda::devices_of(Vendor::Amd);
     let kernels = (ares_cuda::BUILT_GFX, ares_cuda::TESTED_GFX);
-    Ok(with_amd_cards(why, &ares_cuda::amd_gpus(), kernels, hip))
+    let vulkan = || ares_vulkan::devices().unwrap_or_default();
+    Ok(with_amd_cards(why, &ares_cuda::amd_gpus(), kernels, hip, vulkan))
 }
 
 /// The backend of a machine whose choice by the CUDA driver is Vulkan, for the reason `why`, with
 /// the AMD GPUs `cards` that Linux knows, in a build with kernels for the targets `built`, of
 /// which `tested` have run on a card ([`ares_cuda::TESTED_GFX`]). HIP where one of the cards (not
-/// an integrated GPU) is of a tested target and `hip` reports it; else Vulkan, and the reason
+/// an integrated GPU) is of a tested target and `hip` reports it, and no other card would be lost
+/// or run untested kernels by it: every other AMD card is of a tested target too, and `vulkan`
+/// lists no card of another vendor that Vulkan would use beside it. Else Vulkan, and the reason
 /// says what HIP could run when it is named.
 fn with_amd_cards(
     why: String,
     cards: &[AmdGpu],
     (built, tested): (&[&str], &[&str]),
     hip: impl FnOnce() -> ares_cuda::Result<Vec<DeviceInfo>>,
+    vulkan: impl FnOnce() -> Vec<ares_vulkan::DeviceInfo>,
 ) -> (Backend, String) {
     let of_built: Vec<AmdGpu> = cards.iter().filter(|c| c.gfx.runs(built)).copied().collect();
     let Some(runs) = card_names(&of_built, tested) else {
@@ -710,9 +732,29 @@ fn with_amd_cards(
         });
         return (Backend::Vulkan, why + &untried);
     };
-    let of_a_card = |info: &DeviceInfo| {
-        !info.is_integrated() && info.gfx.is_some_and(|g| g.runs(built) && g.runs(tested))
+    let through_hip = |g: ares_cuda::Gfx| g.runs(built) && g.runs(tested);
+    let of_a_card = |info: &DeviceInfo| !info.is_integrated() && info.gfx.is_some_and(through_hip);
+    let others = cards.iter().map(|c| c.gfx).filter(|g| !g.is_integrated() && !through_hip(*g));
+    let mut others: Vec<String> = others.map(|g| g.class_name()).collect();
+    // An AMD card without the compute driver is not in Linux's list, only in Vulkan's.
+    let listed = |at: ares_vulkan::PciAddress| {
+        let at = (at.domain, at.bus, at.device);
+        cards.iter().any(|c| (c.pci.domain, c.pci.bus, c.pci.device) == at)
     };
+    let foreign = |d: &ares_vulkan::DeviceInfo| {
+        d.device_type == ares_vulkan::DeviceType::Discrete
+            && (d.vendor_id != 0x1002 || d.pci.is_some_and(|at| !listed(at)))
+            && d.storage_16bit
+    };
+    others.extend(vulkan().into_iter().filter(foreign).map(|d| d.name));
+    if !others.is_empty() {
+        let why = format!(
+            "{why}; HIP would run {runs}, but not {} beside it, so all run through Vulkan \
+             (--backend hip takes HIP)",
+            join(others, ", ")
+        );
+        return (Backend::Vulkan, why);
+    }
     match hip() {
         Ok(known) if known.iter().any(of_a_card) => {
             (Backend::Hip, format!("{why}, and there is an AMD card this build runs: {runs}"))
@@ -1215,7 +1257,8 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
             max_shared_per_block_optin: 0,
             l2_cache_bytes: 0,
         };
-        let limit = super::vram::limit_vulkan(&device);
+        let pool = Pool::of(&device, options.ram, super::vram::cap_of(info.ordinal));
+        let limit = super::vram::limit_vulkan(&device, pool.as_ref());
         let device = Opened::Vulkan(device, Box::new(facts));
         let memory = device.mem_info()?;
         let room = device.room()?;
@@ -1236,6 +1279,7 @@ fn hold_vulkan_devices(options: &LoadOptions) -> Result<(Vec<u32>, Vec<Held>), L
             usage,
             others,
             rate: None,
+            pool,
         });
         describe(&held[held.len() - 1]);
     }
@@ -1336,6 +1380,7 @@ fn hold_native_devices(
             usage: None,
             others: None,
             rate: None,
+            pool: None,
         });
         describe(&held[held.len() - 1]);
         if backend == Backend::Hip {
@@ -1434,10 +1479,14 @@ fn link_rate(info: &DeviceInfo) -> Option<f64> {
 }
 
 /// What the load log says of the kernels a CUDA device runs besides its class: the Turing paths
-/// on a Turing card (not tuned there) and in a test build of them on any card.
+/// on a Turing card (not tuned there) and in a test build of them on any card; and that an AMD card
+/// is of a generation nobody has tested ([`ares_cuda::TESTED_GFX`]).
 fn kernel_paths(info: &DeviceInfo) -> &'static str {
-    if info.vendor() == Vendor::Amd {
-        return ", kernels for testers so far (#514)";
+    if let Some(gfx) = info.gfx {
+        return match gfx.runs(ares_cuda::TESTED_GFX) {
+            true => "",
+            false => ", kernels for testers so far (#514)",
+        };
     }
     match (info.turing_paths(), ares_cuda::TURING_PATHS) {
         (false, _) => "",
@@ -1869,23 +1918,86 @@ pub(super) mod tests {
         let built = ["gfx11-generic", "gfx12-generic"];
         // No AMD GPU, one this build has no code for, or only an integrated one: as before.
         for cards in [vec![], vec![gpu(0x1030)], vec![gpu(0x1103)]] {
-            let choice = with_amd_cards(why(), &cards, (&built, &built), not_asked);
+            let choice = with_amd_cards(why(), &cards, (&built, &built), not_asked, Vec::new);
             assert_eq!(choice, (Backend::Vulkan, why()));
         }
         // A card of a generation nobody has tested.
         let cards = [gpu(0x1036), gpu(0x1201)];
-        let (backend, said) = with_amd_cards(why(), &cards, (&built, &[]), not_asked);
+        let (backend, said) = with_amd_cards(why(), &cards, (&built, &[]), not_asked, Vec::new);
         assert_eq!(backend, Backend::Vulkan);
         assert!(said.contains("--backend hip") && said.contains("RX 9070"), "{said}");
         // A tested one, as HIP reports it, fails to, or does not know it.
         let tested = (&built[..], &built[1..]);
-        let take = |hip| with_amd_cards(why(), &cards, tested, move || hip);
+        let take = |hip| with_amd_cards(why(), &cards, tested, move || hip, Vec::new);
         assert_eq!(take(Ok(vec![reported(0x1036), reported(0x1201)])).0, Backend::Hip);
         assert_eq!(take(Ok(vec![reported(0x1036)])).0, Backend::Vulkan);
         let missing = ares_cuda::Error::LibraryNotFound(Vendor::Amd, "libamdhip64".to_owned());
         let (backend, said) = take(Err(missing));
         assert_eq!(backend, Backend::Vulkan);
         assert!(said.contains("HIP driver library could not be loaded"), "{said}");
+    }
+
+    /// A card that HIP would leave out, or run with kernels nobody has tried, keeps the machine on
+    /// Vulkan, which runs them all; an integrated GPU does not.
+    #[test]
+    fn a_card_hip_cannot_take_keeps_the_machine_on_vulkan() {
+        let gpu = |gfx| AmdGpu {
+            pci: ares_cuda::PciAddress { domain: 0, bus: 3, device: 0 },
+            gfx: ares_cuda::Gfx(gfx),
+            gpu_id: 1,
+        };
+        let reported =
+            |gfx: u32| DeviceInfo { gfx: Some(ares_cuda::Gfx(gfx)), ..cuda_card(0, (0, 0)) };
+        let kernels = (&["gfx10-3-generic", "gfx12-generic"][..], &["gfx12-generic"][..]);
+        let take = |cards: &[u32], beside: Vec<ares_vulkan::DeviceInfo>| {
+            let known = cards.iter().map(|g| reported(*g)).collect();
+            let cards: Vec<AmdGpu> = cards.iter().map(|g| gpu(*g)).collect();
+            with_amd_cards("no CUDA".to_owned(), &cards, kernels, || Ok(known), || beside)
+        };
+        use ares_vulkan::DeviceType::{Discrete, Integrated};
+        let of = |vendor_id, device_type| ares_vulkan::DeviceInfo {
+            vendor_id,
+            ..vulkan_card(0, device_type)
+        };
+        // Alone, with its twin, beside an integrated GPU, as Vulkan lists it too.
+        assert_eq!(take(&[0x1201], vec![of(0x1002, Discrete)]).0, Backend::Hip);
+        assert_eq!(take(&[0x1201, 0x1200, 0x1036], vec![of(0x8086, Integrated)]).0, Backend::Hip);
+        // An old AMD card that only Vulkan lists, at an address of its own.
+        let at = |bus| Some(ares_vulkan::PciAddress { domain: 0, bus, device: 0, function: 0 });
+        let old = |bus| ares_vulkan::DeviceInfo { pci: at(bus), ..of(0x1002, Discrete) };
+        assert_eq!(take(&[0x1201], vec![old(3)]).0, Backend::Hip);
+        assert_eq!(take(&[0x1201], vec![old(3), old(4)]).0, Backend::Vulkan);
+        // Beside an RX 6800 (kernels nobody has tried), an RX 5700 (none), an NVIDIA card.
+        for (cards, beside, named) in [
+            (vec![0x1201, 0x1030], vec![], "RDNA 2"),
+            (vec![0x1201, 0x1010], vec![], "gfx1010"),
+            (vec![0x1201], vec![of(0x10de, Discrete)], "GPU 0"),
+        ] {
+            let (backend, said) = take(&cards, beside);
+            assert_eq!(backend, Backend::Vulkan, "{said}");
+            assert!(said.contains(named) && said.contains("--backend hip"), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_drafter_on_a_vulkan_device_takes_the_model_there() {
+        let choice = |backend, drafter| beside_the_drafter(backend, String::new(), drafter).0;
+        let on = |backend| Some(DraftDevice::Own(1, backend));
+        assert_eq!(choice(Backend::Hip, on(Some(Backend::Vulkan))), Backend::Vulkan);
+        for drafter in [None, Some(DraftDevice::Head), on(None), on(Some(Backend::Hip))] {
+            assert_eq!(choice(Backend::Hip, drafter), Backend::Hip);
+        }
+        // CUDA stays: the load refuses the drafter by name.
+        assert_eq!(choice(Backend::Cuda, on(Some(Backend::Vulkan))), Backend::Cuda);
+    }
+
+    #[test]
+    fn the_log_calls_the_kernels_of_an_untested_generation_so() {
+        let of = |gfx| {
+            kernel_paths(&DeviceInfo { gfx: Some(ares_cuda::Gfx(gfx)), ..cuda_card(0, (0, 0)) })
+        };
+        assert_eq!(of(0x1201), "");
+        assert!(of(0x1100).contains("testers") && of(0x1030).contains("testers"));
     }
 
     pub(in crate::load) fn vulkan_card(

@@ -43,7 +43,7 @@ use ares_core::GgmlType;
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::kernels::{MAX_BATCH, grid_1d};
-use crate::memory::DevicePtr;
+use crate::memory::{DevicePtr, ExpertTable};
 use crate::module::{Args, Function, Lazy, Module};
 use crate::stream::Stream;
 use crate::weights::{self, Quantized, check_alignment};
@@ -596,8 +596,8 @@ impl ExpertKernels {
         let typed = ExpertShape::types()
             .map(|ty| {
                 let lazy = |role: &str| -> Result<Vec<Arc<Lazy>>> {
-                    let variants = weights::variants(&format!("expert_{role}_{}", ty.name()))?;
-                    Ok(variants.iter().map(|v| Lazy::new(device, v)).collect())
+                    let forms = weights::forms(&format!("expert_{role}_{}", ty.name()))?;
+                    Ok(Lazy::family(device, forms))
                 };
                 Ok(Typed { ty, gate_up: lazy("gate_up")?, down: lazy("down")? })
             })
@@ -630,7 +630,7 @@ impl ExpertKernels {
             }
         }
         self.quantized.prepare(&[GgmlType::F32])?;
-        crate::kernels::parallel_map(&all, |lazy| lazy.get().map(|_| ())).map(|_| ())
+        crate::module::make_all(&self.device, &all)
     }
 
     /// The most times a workgroup polls for a missing expert or the host's sums
@@ -862,7 +862,7 @@ impl ExpertKernels {
             self.quantized.matvec(
                 stream,
                 GgmlType::F32,
-                router,
+                router.into(),
                 act,
                 logits,
                 shape.n_embd,
@@ -1212,7 +1212,7 @@ impl ExpertKernels {
         stream: &Stream,
         shape: &ExpertShape,
         pool: DevicePtr,
-        slot_table: DevicePtr,
+        slot_table: impl Into<ExpertTable>,
         far: Option<DevicePtr>,
         record: DevicePtr,
         act: DevicePtr,
@@ -1222,6 +1222,7 @@ impl ExpertKernels {
         n_rows: u32,
         groups: Option<u32>,
     ) -> Result<()> {
+        let slot_table = slot_table.into();
         shape.check()?;
         check_rows(n_rows)?;
         if far.is_some() {
@@ -1245,7 +1246,7 @@ impl ExpertKernels {
         let gate_up = kernels(shape.gate_ty)?.gate_up[rows].get()?;
         let down = kernels(shape.down_ty)?.down[rows].get()?;
         check_alignment("expert pool", pool, 16)?;
-        check_alignment("slot table", slot_table, 4)?;
+        check_alignment("slot table", slot_table.at, 4)?;
         check_alignment("route record", record, 4)?;
         check_alignment("activations", act, 16)?;
         check_alignment("hidden scratch", hidden, 16)?;
@@ -1261,7 +1262,7 @@ impl ExpertKernels {
         let args = Args::new()
             .ptr(pool)
             .u64(stride)
-            .ptr(slot_table)
+            .ptr(slot_table.at)
             .ptr(record)
             .ptr(act)
             .ptr(hidden)
@@ -1273,7 +1274,8 @@ impl ExpertKernels {
             .u32(shape.n_ff)
             .u32(n_rows)
             .u32(shape.top_k)
-            .u32(self.max_polls);
+            .u32(self.max_polls)
+            .ptr(slot_table.factors);
         let tiles = shape.n_ff / GATE_UP_VALUES;
         // SAFETY: the argument list matches the gate and up kernels of expert_ffn.glsl; the
         // ranges are the caller's guarantee.
@@ -1282,7 +1284,7 @@ impl ExpertKernels {
         let args = Args::new()
             .ptr(pool)
             .u64(stride)
-            .ptr(slot_table)
+            .ptr(slot_table.at)
             .ptr(record)
             .ptr(hidden)
             .ptr(hidden_scales)
@@ -1294,8 +1296,9 @@ impl ExpertKernels {
             .u32(shape.n_embd)
             .u32(n_rows)
             .u32(shape.top_k)
-            .u32(self.max_polls);
-        let blocks = shape.n_embd.div_ceil(DOWN_ROWS_PER_GROUP);
+            .u32(self.max_polls)
+            .ptr(slot_table.factors);
+        let blocks = shape.n_embd.div_ceil(DOWN_ROWS_PER_GROUP * down.warps_in_32());
         // SAFETY: the argument list matches the down kernels of expert_ffn.glsl.
         unsafe { down.launch(stream, self.grid(blocks), args) }
     }

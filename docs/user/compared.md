@@ -308,8 +308,8 @@ the same card. No measured run of several models against another engine exists.
   reads prompts of 26 100 tokens at 1760 to 1845
   ([#486](https://github.com/prometheion/ares/issues/486)), where it read them at 97 before a mixture's
   prompts ran in wide steps ([#513](https://github.com/prometheion/ares/pull/513)). Several AMD
-  cards, and an AMD card beside another, have not run. Intel and integrated GPUs are not
-  supported yet; they are planned for 0.2.0.
+  cards, and an AMD card beside another, have not run. Of Intel and integrated GPUs one has run
+  the models, an Arrow Lake processor's ([hardware.md](hardware.md#vulkan)).
 - **Strata**: Windows, Linux and Mac; NVIDIA RTX 20 to 50, AMD RX 7700 to 7900, RX 9060 and 9070,
   AI PRO R9700 (RX 6800 and 6900 experimental), Intel Arc on Linux, Apple Silicon, Strix Halo, DGX
   Spark ([Strata's README](https://github.com/Niko1221/Strata/blob/4f07a6b18/README.md#supported-hardware), its supported hardware).

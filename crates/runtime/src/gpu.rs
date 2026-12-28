@@ -1269,6 +1269,10 @@ impl<B: Backend> Worker<B> {
     ) -> Result<(DeviceTimes, bool), ModelError> {
         let mut times = DeviceTimes::default();
         let begun = Instant::now();
+        if self.profile.is_some() {
+            // From the first step on, so that a line does not hold what the load asked for.
+            B::count_driver_calls();
+        }
         times.wake_ns = self.clock.now_ns().saturating_sub(dispatched_ns);
 
         // SAFETY: the conductor wrote `meta.record_bytes` bytes of the record
@@ -1461,7 +1465,13 @@ impl<B: Backend> Worker<B> {
                 wait_ns: times.readback_ns,
                 conductor_ns: meta.conductor_ns,
             };
-            profile.add(&step, work, |steps| self.model.profile_note(steps));
+            profile.add(&step, work, |steps| {
+                // The calls are the process's, so the first device says them.
+                let calls = (self.index == 0).then(|| B::driver_calls(steps)).flatten();
+                let notes = [self.model.profile_note(steps), calls];
+                let notes: Vec<String> = notes.into_iter().flatten().collect();
+                (!notes.is_empty()).then(|| notes.join("; "))
+            });
         }
         times.device_ns = (f64::from(end.elapsed_ms_since(&self.start)?) * 1e6) as u64;
         if self.have_previous && !meta.after_idle {

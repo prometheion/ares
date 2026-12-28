@@ -3,6 +3,7 @@
 use std::ffi::{CString, c_void};
 use std::sync::Arc;
 
+use crate::calls::Call;
 use crate::device::Device;
 use crate::driver::Vendor;
 use crate::error::{Error, Result};
@@ -254,12 +255,46 @@ impl Function {
         shared_bytes: u32,
         args: Args,
     ) -> Result<()> {
-        let driver = stream.device().bind()?;
         let mut slots = args.slots;
         let mut pointers = [std::ptr::null_mut::<c_void>(); MAX_ARGS];
         for (pointer, slot) in pointers.iter_mut().zip(slots.iter_mut()).take(args.len) {
             *pointer = std::ptr::from_mut(slot).cast();
         }
+        // SAFETY: the caller's.
+        unsafe { self.launch_pointers(stream, grid, block, shared_bytes, &mut pointers) }
+    }
+
+    /// [`Function::launch`] of a kernel whose one parameter is a structure, `args`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Function::launch`]: `T` must be the kernel's structure, field by field.
+    pub(crate) unsafe fn launch_with<T>(
+        &self,
+        stream: &Stream,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_bytes: u32,
+        args: &T,
+    ) -> Result<()> {
+        let mut pointers = [std::ptr::from_ref(args).cast_mut().cast::<c_void>()];
+        // SAFETY: the caller's; the driver only reads the arguments.
+        unsafe { self.launch_pointers(stream, grid, block, shared_bytes, &mut pointers) }
+    }
+
+    /// # Safety
+    ///
+    /// As [`Function::launch`], with a valid pointer to each argument.
+    unsafe fn launch_pointers(
+        &self,
+        stream: &Stream,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_bytes: u32,
+        pointers: &mut [*mut c_void],
+    ) -> Result<()> {
+        let driver = stream.device().bind()?;
+        driver.count(|| Call::Launch);
         // SAFETY: the pointer array has one valid entry per kernel parameter
         // (the caller's guarantee) and the driver copies the values before it
         // returns.

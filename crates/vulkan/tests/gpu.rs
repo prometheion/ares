@@ -374,6 +374,19 @@ fn submit_ns(stream: &Stream, target: &DeviceBuffer, submits: u32) -> f64 {
     least
 }
 
+/// The driver's cached host memory from `allocate`, or `None` where `device` has none
+/// (`Error::Unsupported`, as on Intel's driver), printed as skipped. Other errors fail.
+fn cached_host<T>(name: &str, allocate: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+    match allocate() {
+        Ok(value) => Ok(Some(value)),
+        Err(error @ Error::Unsupported { .. }) => {
+            eprintln!("skipped on {name}: {error}");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// #182: a submission costs the host no more with much page-locked memory for the device than
 /// without. On RADV an import of host pages is named in every submission and amdgpu looks up
 /// every one of its pages each time, so after a long sequence had locked its checkpoints
@@ -404,26 +417,29 @@ fn a_submission_costs_the_host_no_more_with_much_memory_locked_for_the_device() 
         drop(locked);
         // The same bytes as the driver's cached memory, which the tier and the far pool take
         // on a device that takes no host pages (#438).
-        let allocated: Vec<PinnedBuffer> = (0..CHUNKS)
-            .map(|_| PinnedBuffer::allocated(device, CHUNK, HostFill::Any).unwrap())
-            .collect();
-        let with_allocated = submit_ns(&stream, &target, SUBMITS);
+        let allocated = cached_host(name, || -> Result<Vec<PinnedBuffer>> {
+            (0..CHUNKS).map(|_| PinnedBuffer::allocated(device, CHUNK, HostFill::Any)).collect()
+        })
+        .unwrap();
+        let with_allocated = allocated.as_ref().map(|_| submit_ns(&stream, &target, SUBMITS));
         drop(allocated);
-        eprintln!(
-            "{name}: a submission takes the host {:.1} us with {} MiB of the driver's cached \
-             memory ({})",
-            with_allocated / 1e3,
-            (CHUNK * CHUNKS) >> 20,
-            device.host_rule()
-        );
-        assert!(
-            with_allocated <= 2.0 * fresh + 50_000.0,
-            "{name}: a submission takes {:.1} us with {} MiB of the driver's cached memory, \
-             {:.1} us without",
-            with_allocated / 1e3,
-            (CHUNK * CHUNKS) >> 20,
-            fresh / 1e3
-        );
+        if let Some(with_allocated) = with_allocated {
+            eprintln!(
+                "{name}: a submission takes the host {:.1} us with {} MiB of the driver's cached \
+                 memory ({})",
+                with_allocated / 1e3,
+                (CHUNK * CHUNKS) >> 20,
+                device.host_rule()
+            );
+            assert!(
+                with_allocated <= 2.0 * fresh + 50_000.0,
+                "{name}: a submission takes {:.1} us with {} MiB of the driver's cached memory, \
+                 {:.1} us without",
+                with_allocated / 1e3,
+                (CHUNK * CHUNKS) >> 20,
+                fresh / 1e3
+            );
+        }
         if !device.imports_host_pages() {
             // The device takes no imports, so there is no cost of them to compare with.
             continue;
@@ -487,7 +503,11 @@ fn the_rss_counts_the_drivers_host_memory_as_the_rule_says() {
     for Gpu { device, .. } in gpus {
         let name = &device.info().name;
         let (before, outside) = (rss(), host_bytes_outside_rss());
-        let buffer = PinnedBuffer::allocated(device, LEN, HostFill::Zero).unwrap();
+        let Some(buffer) =
+            cached_host(name, || PinnedBuffer::allocated(device, LEN, HostFill::Zero)).unwrap()
+        else {
+            continue;
+        };
         let (during, counted) = (rss(), host_bytes_outside_rss());
         let delta = during - before;
         eprintln!(
@@ -523,7 +543,11 @@ fn memory_the_driver_allocates_for_the_host_is_cached_and_copied_from_and_to() {
     for Gpu { device, .. } in gpus {
         let name = &device.info().name;
         let stream = Stream::new(device).unwrap();
-        let mut source = PinnedBuffer::allocated(device, LEN, HostFill::Any).unwrap();
+        let Some(mut source) =
+            cached_host(name, || PinnedBuffer::allocated(device, LEN, HostFill::Any)).unwrap()
+        else {
+            continue;
+        };
         assert!(!source.is_import(), "{name}: the driver's own memory");
         let begun = Instant::now();
         for (i, byte) in source.iter_mut().enumerate() {
@@ -540,7 +564,11 @@ fn memory_the_driver_allocates_for_the_host_is_cached_and_copied_from_and_to() {
             LEN >> 20
         );
         let dev = DeviceBuffer::new(device, LEN as u64).unwrap();
-        let mut back = PinnedBuffer::allocated(device, LEN, HostFill::Zero).unwrap();
+        let Some(mut back) =
+            cached_host(name, || PinnedBuffer::allocated(device, LEN, HostFill::Zero)).unwrap()
+        else {
+            continue;
+        };
         assert!(back.iter().all(|b| *b == 0), "{name}: zeroed on request");
         assert!(source.device_ptr(device).is_ok(), "{name}: the kernels' address");
         assert!(back.device_ptr(device).is_ok(), "{name}: the kernels' address");
@@ -552,7 +580,11 @@ fn memory_the_driver_allocates_for_the_host_is_cached_and_copied_from_and_to() {
         stream.synchronize().unwrap();
         assert!(back[..] == source[..], "{name}: the round trip changed the bytes");
         // Inside the buffer, at offsets that are no multiple of anything.
-        let mut part = PinnedBuffer::allocated(device, 1 << 20, HostFill::Zero).unwrap();
+        let Some(mut part) =
+            cached_host(name, || PinnedBuffer::allocated(device, 1 << 20, HostFill::Zero)).unwrap()
+        else {
+            continue;
+        };
         // SAFETY: both ranges are inside the buffers.
         unsafe {
             stream

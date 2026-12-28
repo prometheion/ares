@@ -527,6 +527,7 @@ pub(in super::super) fn ngram_shape(c: &Shape) -> Option<NgramShape> {
         heads: g.n_heads() as u32,
         row_dim: g.row_dim as u32,
         ty: g.table_type,
+        factor: g.table_factor,
         conv_kernel: g.conv_kernel as u32,
         dilation: g.ngram_size as u32,
     })

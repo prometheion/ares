@@ -16,7 +16,8 @@
 //!   in about 9 % to 42 % fewer bytes than the source;
 //! - of a mixture's block its experts (Q4_K, where the rows are no whole blocks of it Q4_0; or Q2_0,
 //!   which has kernels of its own as gate, up and down); its dense matrices are little beside them;
-//! - no norm, no vector, and no matrix that takes as few bits already.
+//! - no norm, no vector, no matrix that takes as few bits already, and none that has a factor of its
+//!   own beside it (`<matrix>.scale`, of an NVFP4 file), which only its own type's kernels apply.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -228,7 +229,11 @@ impl<'g> Full<'g> {
         {
             return ty;
         }
+        let base = name.strip_suffix(".weight").unwrap_or(name);
+        let factor =
+            name.ends_with("scale") || self.gguf.tensor(&format!("{base}.scale")).is_some();
         let weights = match self.experts {
+            _ if factor => false,
             true => name.contains("_exps.") || name.contains(".experts."),
             false => {
                 ares_gguf::trimmed_dims(tensor.dims.as_slice()).len() == 2

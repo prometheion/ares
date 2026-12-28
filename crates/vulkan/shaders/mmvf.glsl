@@ -18,6 +18,8 @@
 //   x   n_batch rows of n_in f32 values, 16-byte aligned
 //   y   n_batch rows of n_out f32 values
 
+#include "warp.glsl"
+
 layout(local_size_x = ARES_MMVQ_WARPS * 32) in;
 
 layout(push_constant, std430) uniform Push {
@@ -29,6 +31,7 @@ layout(push_constant, std430) uniform Push {
     uint n_batch;
 #ifdef MMVF_ROW_BYTES
     uint64_t tables;
+    float factor;  // of the matrix, for a type whose matrices have one
 #endif
 } pc;
 
@@ -37,7 +40,8 @@ layout(push_constant, std430) uniform Push {
 const uint SPEC_BATCH = ARES_NB;
 const uint NB = SPEC_BATCH == 0 ? ARES_MAX_BATCH : SPEC_BATCH;
 
-const uint WARPS = ARES_MMVQ_WARPS;
+// More of them where a warp is narrower than 32 (warp.glsl), each with rows of its own.
+const uint WARPS = ARES_MMVQ_WARPS * 32 / WARP;
 const uint ROWS = ARES_MMVQ_ROWS;
 
 void main() {
@@ -45,8 +49,8 @@ void main() {
     if (group * (WARPS * ROWS) >= pc.n_out) {
         return;
     }
-    const uint lane = gl_SubgroupInvocationID & 31u;
-    const uint warp = gl_SubgroupID * (gl_SubgroupSize >> 5) + (gl_SubgroupInvocationID >> 5);
+    const uint lane = warp_lane();
+    const uint warp = warp_index();
     const uint row0 = uint(group) * (WARPS * ROWS) + warp * ROWS;
     const uint chunks = pc.n_in >> 3;
 #ifdef MMVF_ROW_BYTES
@@ -66,7 +70,7 @@ void main() {
         }
     }
 
-    for (uint c = lane; c < chunks; c += 32) {
+    for (uint c = lane; c < chunks; c += WARP) {
         float wv[ROWS][8];
         [[unroll]] for (uint r = 0; r < ROWS; r++) {
             float v[8];
@@ -106,7 +110,10 @@ void main() {
             if (SPEC_BATCH == 0 && b >= pc.n_batch) {
                 break;
             }
-            const float total = subgroupClusteredAdd(acc[r][b], 32);
+            float total = warp_add(acc[r][b]);
+#ifdef MMVF_FACTOR
+            total *= MMVF_FACTOR;
+#endif
             if (lane == 0 && row0 + r < pc.n_out) {
                 FloatRef(pc.y + 4 * (uint64_t(b) * pc.n_out + row0 + r)).v[0] = total;
             }

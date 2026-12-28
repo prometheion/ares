@@ -459,7 +459,7 @@ const NGRAM_MAX_TAPS: u32 = 8;
 const NGRAM_MAX_BACK: u32 = 32;
 
 /// The shapes of the hashed n-gram block. `ares_cuda::NgramShape`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NgramShape {
     /// Residual streams.
     pub n_stream: u32,
@@ -471,6 +471,8 @@ pub struct NgramShape {
     pub row_dim: u32,
     /// The type of the table's rows as the file stores them.
     pub ty: GgmlType,
+    /// What the decoded values are multiplied by (1 for most tables).
+    pub factor: f32,
     /// Taps of the convolution (4).
     pub conv_kernel: u32,
     /// Its dilation: the n-gram size (3).
@@ -509,7 +511,7 @@ impl NgramShape {
         if self.n_stream == 0 || self.n_embd == 0 {
             return bad(format!("{} streams of {}", self.n_stream, self.n_embd));
         }
-        if !self.ty.is_weight()
+        if !self.ty.is_table()
             || self.row_dim == 0
             || !self.row_dim.is_multiple_of(self.ty.block_values())
             || self.heads * self.row_dim != self.n_embd
@@ -1081,7 +1083,8 @@ impl Q4Kernels {
             .u32(shape.ty.id())
             .u32(shape.row_dim)
             .u32(row_bytes as u32)
-            .u32(n_values);
+            .u32(n_values)
+            .f32(shape.factor);
         // SAFETY: the argument list matches q4_ngram_decode.comp.
         unsafe { self.ngram_decode.launch(stream, self.grid(n_values.div_ceil(256)), args) }
     }
@@ -1638,6 +1641,7 @@ mod tests {
             heads: 16,
             row_dim: 160,
             ty: GgmlType::IQ4_NL,
+            factor: 1.0,
             conv_kernel: 4,
             dilation: 3,
         }
@@ -1653,10 +1657,10 @@ mod tests {
         assert!(s.check().is_ok());
         assert!(NgramShape { conv_kernel: 9, ..s }.check().is_err());
         assert!(NgramShape { heads: 15, ..s }.check().is_err());
-        // Every weight type whose blocks divide a row is taken; a row of 160 values is not
+        // Every type of a table whose blocks divide a row is taken; a row of 160 values is not
         // whole blocks of the 256-value types, and a type without weights is refused.
         for ty in ares_core::ggml_type::ALL_TYPES {
-            let fits = ty.is_weight() && 160 % ty.block_values() == 0;
+            let fits = ty.is_table() && 160 % ty.block_values() == 0;
             assert_eq!(NgramShape { ty, ..s }.check().is_ok(), fits, "{ty}");
         }
         assert!(NgramShape { ty: GgmlType::Q6_K, row_dim: 256, heads: 10, ..s }.check().is_ok());

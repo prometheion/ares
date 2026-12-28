@@ -45,6 +45,7 @@ pub struct NgramTable<'g> {
     row_dim: usize,
     row_bytes: usize,
     data: &'g [u8],
+    factor: f32,
 }
 
 impl<'g> NgramTable<'g> {
@@ -83,6 +84,9 @@ impl<'g> NgramTable<'g> {
         assert_eq!(out.len(), self.row_dim, "a row has {} values", self.row_dim);
         ares_quant::dequantize(self.ty, self.row_bytes(row), out)
             .expect("the type and length of the rows were checked when the table was built");
+        if self.factor != 1.0 {
+            out.iter_mut().for_each(|v| *v *= self.factor);
+        }
     }
 }
 
@@ -288,7 +292,7 @@ impl<'g> Weights<'g> {
             inject: None,
         };
         let ngram_table = match &c.ngram {
-            Some(ngram) => Some(ngram_table(t, ngram.row_dim, ngram.table_rows)?),
+            Some(ngram) => Some(ngram_table(t, ngram)?),
             None => None,
         };
 
@@ -683,11 +687,14 @@ fn norm_plus_one(t: &mut Table<'_>, name: &str, len: usize) -> Result<Vec<f32>> 
     Ok(w)
 }
 
-fn ngram_table<'g>(t: &mut Table<'g>, row_dim: usize, rows: u64) -> Result<NgramTable<'g>> {
+fn ngram_table<'g>(t: &mut Table<'g>, ngram: &Lookup) -> Result<NgramTable<'g>> {
+    let (row_dim, rows, factor) = (ngram.row_dim, ngram.table_rows, ngram.table_factor);
     let info = t.info(Lookup::TABLE, &[row_dim as u64, rows])?;
+    // The configuration read it.
+    t.find(Lookup::SCALE, &[1])?;
     let data = t.rows(info, row_dim, rows)?;
     let row_bytes = data.len() / rows as usize;
-    Ok(NgramTable { ty: info.ty, rows, row_dim, row_bytes, data })
+    Ok(NgramTable { ty: info.ty, rows, row_dim, row_bytes, data, factor })
 }
 
 fn stream_mixer<'g>(
@@ -705,11 +712,13 @@ fn stream_mixer<'g>(
         wide,
         [c.mixer_rank, c.n_stream],
     )?;
+    let up = t.matrix(&name("up"), c.mixer_rank, wide)?;
     Ok(StreamMixer {
         norm: t.vector(&name("norm"), wide)?,
-        down,
-        up: t.matrix(&name("up"), c.mixer_rank, wide)?,
-        inject: Some(inject),
+        // The fused read of a mixer knows no factors.
+        down: t.plain(down)?,
+        up: t.plain(up)?,
+        inject: Some(t.plain(inject)?),
     })
 }
 

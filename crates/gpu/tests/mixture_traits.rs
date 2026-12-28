@@ -234,7 +234,7 @@ fn expert_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
                 &s.stream,
                 &shape,
                 s.at(pool),
-                s.at(slot_table),
+                s.at(slot_table).into(),
                 None,
                 s.at(record),
                 s.at(act),
@@ -321,7 +321,7 @@ fn expert_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
                 &s.stream,
                 &shape,
                 s.at(pool),
-                s.at(slot_table),
+                s.at(slot_table).into(),
                 None,
                 s.at(record),
                 s.at(act),
@@ -441,7 +441,7 @@ fn expert_rows_step<B: Gpu>(device: &B::Device) -> Written {
                 &shape,
                 rows,
                 tile,
-                s.at(table),
+                s.at(table).into(),
                 s.at(plan),
                 s.at(act),
                 s.at(hidden),
@@ -631,7 +631,7 @@ fn exact_step<B: Gpu>(device: &B::Device, rows: u32) -> Written {
         let y = s.zeros(u64::from(4 * rows * n_out));
         unsafe {
             kernels
-                .matvec_exact(&s.stream, ty, s.at(w), s.at(act), s.at(y), n_in, n_out, rows)
+                .matvec_exact(&s.stream, ty, s.at(w).into(), s.at(act), s.at(y), n_in, n_out, rows)
                 .unwrap();
         }
         written.floats.push((name, s.read_floats(y, (rows * n_out) as usize)));

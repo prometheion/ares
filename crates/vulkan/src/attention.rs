@@ -79,7 +79,7 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::kernels::{grid_1d, parallel_map};
 use crate::memory::{DeviceBuffer, DevicePtr};
-use crate::module::{Args, Function, Lazy, Module};
+use crate::module::{Args, Function, Lazy, warped};
 use crate::stream::Stream;
 use crate::weights::image;
 
@@ -535,8 +535,8 @@ impl AttentionKernels {
             ));
         }
         let name = shape.kernel_name(geo.head_dim);
-        let made = Module::load(&self.0.device, image(&name)?)?
-            .function_with("main", &[(0, geo.k.id()), (1, geo.v.id())])?;
+        let forms = crate::weights::forms(&name)?.next().expect("a shader has a variant");
+        let made = warped(&self.0.device, forms, &[(0, geo.k.id()), (1, geo.v.id())], None)?;
         let mut items = self.0.items.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(items.entry(key).or_insert(made).clone())
     }
