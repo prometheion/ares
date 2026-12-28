@@ -16,7 +16,9 @@ ARES_ER_GATE_UP_BLOCKS(ErOfMm<EngMmIQ4NL>, 1, 2)
 // No bound keeps these as fast with the activation as an argument: SwiGLU without a clamp has them
 // to itself (the same page).
 ARES_ER_GATE_UP_TWO(q6_K, ErOfMm<EngMmQ6K>, 8, 2)
+ARES_ER_GATE_UP_TWO(q5_K, ErOfMm<EngMmQ5K>, 4, 3)
 ARES_ER_GATE_UP_TWO(q3_K, ErOfMm<EngMmQ3K>, 8, 2)
+ARES_ER_GATE_UP_TWO(q2_K, ErOfMm<EngMmQ2K>, 4, 3)
 ARES_ER_GATE_UP_TWO(q8_0, ErOfMm<EngMmQ80>, 2, 3)
 ARES_ER_GATE_UP_TWO(q8_0, ErOfMm<EngMmQ80>, 4, 3)
 

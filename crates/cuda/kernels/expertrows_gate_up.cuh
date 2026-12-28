@@ -130,7 +130,6 @@ static __device__ __forceinline__ void ares_er_gate_up(
     const float* __restrict__ xscale, __half* __restrict__ hidden, float* __restrict__ hscale, uint32_t n_embd, uint32_t n_ff,
     uint32_t n_experts, uint32_t n_pairs, const float4* __restrict__ expert_factors, uint32_t act, float clamp) {
     const bool gated = PLAIN || act == ARES_ACT_SWIGLU;
-    clamp = PLAIN ? INFINITY : clamp;
     constexpr uint32_t NMAX = 8 * NB;
     constexpr uint32_t STAGE_BYTES = NMAX * 256;
     extern __shared__ __align__(16) uint8_t smem[];
@@ -268,16 +267,18 @@ static __device__ __forceinline__ void ares_er_gate_up(
     // The hidden values of the rows g and g + 8, for the columns 2 t and 2 t + 1 of each block
     // of 8. One branch for all of them: a choice at each value took registers of the plain form.
     const float3 by = ares_expert_factors<T>(expert_factors, item.expert);
-    float s[2 * NB];
+    if constexpr (!PLAIN) {
+        float s[2 * NB];
 #pragma unroll
-    for (int i = 0; i < 2 * NB; i++) {
-        const uint32_t col = (i >> 1) * 8 + 2 * t + (i & 1);
-        s[i] = col < count ? xscale[rows_sm[col]] : 0.0f;
-    }
-    if (gated) {
-        ares_er_hidden<NB, true>(acc_g, acc_u, s, by, nb_act, clamp);
-    } else {
-        ares_er_hidden<NB, false>(acc_g, acc_u, s, by, nb_act, clamp);
+        for (int i = 0; i < 2 * NB; i++) {
+            const uint32_t col = (i >> 1) * 8 + 2 * t + (i & 1);
+            s[i] = col < count ? xscale[rows_sm[col]] : 0.0f;
+        }
+        if (gated) {
+            ares_er_hidden<NB, true>(acc_g, acc_u, s, by, nb_act, clamp);
+        } else {
+            ares_er_hidden<NB, false>(acc_g, acc_u, s, by, nb_act, clamp);
+        }
     }
     for (uint32_t half = 0; half < (gated ? 1u : 2u); half++) {
         if (half != 0) {
@@ -296,6 +297,15 @@ static __device__ __forceinline__ void ares_er_gate_up(
 #pragma unroll
                 for (int e = 0; e < 2; e++) {
                     const uint32_t col = nb * 8 + 2 * t + e;
+                    if constexpr (PLAIN) {
+                        // Value by value with its largest: apart, the loops took other registers.
+                        const float s = col < count ? xscale[rows_sm[col]] : 0.0f;
+                        const float sg = s * by.x, su = s * by.y;
+                        const float h0 = ares_silu(acc_g[nb][e] * sg) * (acc_u[nb][e] * su);
+                        const float h1 = ares_silu(acc_g[nb][2 + e] * sg) * (acc_u[nb][2 + e] * su);
+                        acc_g[nb][e] = h0;
+                        acc_g[nb][2 + e] = h1;
+                    }
                     float m = fmaxf(fabsf(acc_g[nb][e]), fabsf(acc_g[nb][2 + e]));
                     m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
                     m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 8));

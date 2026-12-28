@@ -194,7 +194,7 @@ whole blocks of any drive. The inner width must be a multiple of 64 for the deco
 ### The activation behind the loop
 
 A form is two arguments: `act` (SwiGLU, or squared ReLU of a pair of halves) and `clamp`. That
-is the rule for every kernel; two exceptions keep the served models' speed. On CUDA ten of the
+is the rule for every kernel; two exceptions keep the served models' speed. On CUDA 13 of the
 many-row kernels have a second form ([below](#what-it-costs-qwen4-and-how-that-is-kept-at-nothing)).
 On Vulkan a specialization constant (`PLAIN` in `expert_act.glsl`)
 says beside them that the activation is SwiGLU without a clamp, so Qwen4's pipelines are what they
@@ -312,7 +312,7 @@ What holds it:
    bound on the three classes of cards.
 3. **Speed of the model.** The 35B's decode at 64K and a prompt of 32K, A B A B, one card and two.
 4. If a kernel cannot be held, its form becomes a parameter of the template for that kernel alone.
-   That is the only case for a second kernel, and it needs the numbers in the commit. Ten many-row
+   That is the only case for a second kernel, and it needs the numbers in the commit. 13 many-row
    kernels of 112 are such (`ARES_ER_GATE_UP_TWO`): the one of the usual name computes SwiGLU
    without a clamp alone, `<name>_any_n<k>` beside it the other activations, from the same source.
    `ExpertRowKernels` asks the module which it has. AMD's kernels have one form.
