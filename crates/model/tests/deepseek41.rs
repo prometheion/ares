@@ -811,3 +811,165 @@ fn a_missing_wrongly_shaped_or_unknown_tensor_is_refused_by_name() {
     let weights = Weights::load(&gguf, &config).expect("the table is beside the shards");
     assert!(weights.engram_table.is_none());
 }
+
+fn open_bytes(name: &str, bytes: &[u8]) -> Gguf {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("deepseek41-{name}.gguf"));
+    std::fs::write(&path, bytes).expect("the test directory is writable");
+    Gguf::open(&path).expect("the writer makes a valid file")
+}
+
+#[test]
+fn the_made_up_file_reads_back_as_the_description_it_was_made_from() {
+    use ares_model::deepseek41::synthetic::{Shape, Synthetic};
+    let shape = Shape::tiny();
+    let model = Synthetic::tiny(1);
+    let bytes = model.bytes();
+    assert_eq!(bytes, Synthetic::tiny(1).bytes());
+    assert_ne!(bytes, Synthetic::tiny(2).bytes());
+    let gguf = open_bytes("tiny", &bytes);
+    let c = Config::from_gguf(&gguf).expect("the made-up configuration");
+    assert_eq!((c.n_layer, c.n_embd, c.n_vocab, c.n_ctx), (8, 64, 97, 2048));
+    assert_eq!((c.hyper_connection.count, c.wide()), (3, 192));
+    assert_eq!(c.hyper_connection.sinkhorn_iterations, shape.sinkhorn_iterations);
+    assert_eq!(c.hyper_connection.epsilon, 1e-6);
+    assert_eq!(c.rms_eps, 1e-5);
+
+    let a = &c.attention;
+    assert_eq!((a.n_head, a.n_head_kv, a.head_dim), (12, 1, 40));
+    assert_eq!((a.rope_dim, a.q_lora_rank), (16, 20));
+    assert_eq!((a.output_groups, a.output_lora_rank), (4, 14));
+    assert_eq!((a.q_dim(), a.group_cols()), (480, 120));
+    assert_eq!(a.sliding_window, 7);
+    assert_eq!((a.rope_freq_base, a.compressed_rope_freq_base), (10_000.0, 160_000.0));
+    assert_eq!((a.rope_scaling.factor, a.rope_scaling.original_context), (16.0, 512));
+    assert_eq!((a.rope_scaling.beta_fast, a.rope_scaling.beta_slow), (32.0, 2.0));
+    let ix = &a.indexer;
+    assert_eq!((ix.n_head, ix.key_dim, ix.top_k), (10, 24, 23));
+    assert_eq!((ix.candidate_source_layer, ix.candidate_top_k_blocks), (5, 6));
+    assert_eq!(ix.candidate_block_size, 2);
+
+    assert_eq!((c.experts.count, c.experts.used, c.experts.ff), (31, 13, 18));
+    assert_eq!(c.experts.shared, 1);
+    assert_eq!(c.experts.weights_scale, 1.5);
+    assert!(c.experts.weights_norm);
+    assert_eq!(c.experts.gating, Gating::SqrtSoftplus);
+
+    let compression: Vec<usize> = c.layers.iter().map(|l| l.compression).collect();
+    assert_eq!(compression, [0, 0, 2, 2, 2, 1, 1, 1]);
+    let kv: Vec<Option<usize>> = c.layers.iter().map(|l| l.kv_source).collect();
+    assert_eq!(kv, [None, None, Some(2), Some(2), Some(2), Some(5), Some(5), Some(5)]);
+    let indexer: Vec<Option<usize>> = c.layers.iter().map(|l| l.indexer_source).collect();
+    assert_eq!(indexer, [None, None, Some(2), Some(2), Some(2), Some(5), Some(5), Some(7)]);
+    assert!(c.is_kv_source(2) && c.is_kv_source(5));
+    assert!(!c.is_kv_source(7) && c.is_indexer_source(7));
+    let engram: Vec<bool> = c.layers.iter().map(|l| l.engram).collect();
+    assert_eq!(engram, [false, true, false, false, true, false, false, false]);
+    for (at, layer) in c.layers.iter().enumerate() {
+        assert_eq!(layer.clamp_exp, shape.layers[at].clamp_exp);
+        assert_eq!(layer.clamp_shexp, shape.layers[at].clamp_shexp);
+    }
+
+    let e = c.engram.as_ref().expect("Engram");
+    assert_eq!(e.layers, [1, 4]);
+    assert_eq!((e.ngram_size, e.heads_per_ngram, e.cols()), (9, 11, 88));
+    assert_eq!(e.row_dim, 22);
+    assert_eq!(e.multipliers.len(), 2 * 9);
+    assert_eq!(e.head_vocab_sizes.len(), 2 * 88);
+    assert_eq!(e.head_offsets.len(), 2 * 88);
+    assert_eq!(e.head_vocab_sizes[0], 100);
+    assert_eq!(e.head_offsets[1], 100);
+    assert_eq!(e.table_rows, shape.engram_table_rows());
+    assert_eq!(e.table_rows, 33_000);
+    assert_eq!(e.vocab_size, 400);
+    assert_eq!(e.compressed_vocab_size, 50);
+    assert_eq!(e.pad_token_id, 41);
+    assert_eq!(e.pad_token, 41);
+    assert_eq!(e.token_map.len(), 97);
+
+    let d = c.dspark.as_ref().expect("DSpark");
+    assert_eq!(d.block_size, 15);
+    assert_eq!(d.noise_token_id, 71);
+    assert_eq!(d.target_layers, [6, 7]);
+    assert_eq!((d.markov_rank, d.expert_count, d.expert_used_count), (30, 25, 19));
+
+    let w = Weights::load(&gguf, &c).expect("the made-up weights");
+    assert_eq!(w.layers.len(), 8);
+    let table = w.engram_table.as_ref().expect("the Engram table");
+    assert_eq!((table.rows(), table.cols()), (33_000, 22));
+    assert!(w.layers[2].compressor.as_ref().is_some_and(|c| c.gate.is_some()));
+    assert!(w.layers[5].compressor.as_ref().is_some_and(|c| c.gate.is_none()));
+    assert!(w.layers[0].compressor.is_none());
+    assert!(w.layers[2].indexer.as_ref().is_some_and(|i| i.k.is_some()));
+    assert!(w.layers[7].indexer.as_ref().is_some_and(|i| i.k.is_none()));
+    assert!(w.layers[3].indexer.is_none());
+    assert!(w.layers[1].engram.is_some() && w.layers[4].engram.is_some());
+    assert!(w.layers[0].engram.is_none());
+    assert_eq!(w.layers[0].moe.gate_exps.n_expert(), 31);
+}
+
+#[test]
+fn a_made_up_file_without_engram_or_dspark_loads() {
+    use ares_model::deepseek41::synthetic::{Shape, Synthetic};
+    let mut shape = Shape::tiny();
+    for layer in &mut shape.layers {
+        layer.engram = false;
+    }
+    shape.dspark = None;
+    let model = Synthetic { shape, seed: 2 };
+    let gguf = open_bytes("tiny-plain", &model.bytes());
+    let c = Config::from_gguf(&gguf).expect("config");
+    assert!(c.engram.is_none() && c.dspark.is_none());
+    assert!(c.layers.iter().all(|l| !l.engram));
+    let w = Weights::load(&gguf, &c).expect("weights");
+    assert!(w.engram_table.is_none());
+    assert!(w.layers.iter().all(|l| l.engram.is_none()));
+}
+
+#[test]
+fn the_made_up_file_refuses_a_missing_wrongly_shaped_or_unknown_tensor() {
+    use ares_model::deepseek41::synthetic::Synthetic;
+    let model = Synthetic::tiny(1);
+    let load = |name: &str, bytes: &[u8]| {
+        let gguf = open_bytes(name, bytes);
+        let config = Config::from_gguf(&gguf).expect("config");
+        Weights::load(&gguf, &config).map(|_| ()).unwrap_err()
+    };
+
+    let bytes = model.bytes();
+    let mut missing = bytes.clone();
+    let missing_name = b"blk.3.attn_norm.weight";
+    let at = bytes
+        .windows(missing_name.len())
+        .position(|w| w == missing_name)
+        .expect("the tensor's name");
+    missing[at] = b'X';
+    let e = load("tiny-missing", &missing);
+    assert!(
+        matches!(&e, Error::File(FileError::MissingTensor { name })
+            if name == "blk.3.attn_norm.weight"),
+        "{e}"
+    );
+
+    let name = b"blk.3.attn_output_a.weight";
+    let at = bytes.windows(name.len()).position(|w| w == name).expect("the tensor's name");
+    let dims_at = at + name.len() + 4;
+    let mut wrong = bytes.clone();
+    assert_eq!(&wrong[dims_at..dims_at + 8], &120u64.to_le_bytes());
+    wrong[dims_at..dims_at + 8].copy_from_slice(&104u64.to_le_bytes());
+    let e = load("tiny-shape", &wrong);
+    assert!(
+        matches!(&e, Error::File(FileError::TensorShape { name, found, expected })
+            if name == "blk.3.attn_output_a.weight"
+                && found == &[104, 56]
+                && expected == &[120, 56]),
+        "{e}"
+    );
+
+    let more = model.file().tensor_f32("blk.3.not_a_tensor.weight", &[8], &[0.0; 8]).build();
+    let e = load("tiny-more", &more);
+    assert!(
+        matches!(&e, Error::File(FileError::UnexpectedTensor { name, .. })
+            if name == "blk.3.not_a_tensor.weight"),
+        "{e}"
+    );
+}

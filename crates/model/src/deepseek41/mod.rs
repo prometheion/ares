@@ -10,6 +10,7 @@
 
 pub mod config;
 mod error;
+pub mod synthetic;
 pub mod weights;
 
 pub use config::{

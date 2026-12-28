@@ -13,6 +13,8 @@
 //!   and dense Qwen4 models, small and of realistic widths, written streamed;
 //! - [`nemochonk`] (`crates/model/src/nemochonk/synthetic`): the tiny model of Mistral 5
 //!   Nano's architecture, every kind of its layers and its MTP block;
+//! - [`deepseek41`] (`crates/model/src/deepseek41/synthetic`): the tiny model of
+//!   DeepSeek-V4.1-Flash's architecture, every kind of its layers and its Engram table;
 //! - [`muse_glimmer`] (`crates/model/src/muse_glimmer/synthetic`): attention with sliding windows
 //!   and without, a gate of its own and post-norms;
 //! - [`qwen3vl`] (`crates/model/src/qwen3vl/synthetic`): the image tower and
@@ -30,6 +32,7 @@ mod cases;
 pub use ares_testing::synthetic::vocab;
 pub use cases::{Case, PICKS_WITHIN, made_up};
 
+pub use crate::deepseek41::synthetic as deepseek41;
 pub use crate::muse_glimmer::synthetic as muse_glimmer;
 pub use crate::nemochonk::synthetic as nemochonk;
 pub use crate::qwen3vl::synthetic as qwen3vl;
