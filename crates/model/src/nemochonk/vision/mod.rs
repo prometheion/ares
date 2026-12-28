@@ -13,8 +13,10 @@
 //! row breaks), a CPU reference of the pass and a writer of made-up projectors.
 
 pub mod config;
+pub mod image;
 pub mod synthetic;
 pub mod weights;
 
 pub use config::Config;
+pub use image::{Order, Row, target_size};
 pub use weights::Weights;

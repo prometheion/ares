@@ -5,6 +5,9 @@
 
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_model::nemochonk::vision::config::{ARCHITECTURE, Config, PROJECTOR_TYPE};
+use ares_model::nemochonk::vision::image::{
+    IMG_BREAK, IMG_END, Order, Row, normalize, patch_rows, resize, target_size,
+};
 use ares_model::nemochonk::vision::synthetic::{Shape, Synthetic};
 use ares_model::nemochonk::vision::weights::Weights;
 use ares_testing::temp::TempDir;
@@ -182,4 +185,200 @@ fn a_file_of_another_shape_is_refused_by_name() {
 fn ares_max_blocks() -> usize {
     // The bound the configuration uses for block_count (crate::files::MAX_BLOCKS).
     4096
+}
+
+/// The real projector's shape (`mmproj-BF16.gguf`), as far as the size rule
+/// and the tests that need its sizes are concerned.
+fn real() -> Config {
+    Config {
+        patch: 14,
+        merge: 2,
+        n_embd: 2048,
+        n_ff: 6144,
+        n_layer: 30,
+        n_head: 16,
+        eps: 1e-5,
+        rope_base: 10000.0,
+        mean: [0.5; 3],
+        std: [0.5; 3],
+        n_out: 3072,
+        n_adapter: 3072,
+        image_size: 1540,
+        longest_edge: 1540,
+        pre_ln: true,
+        post_ln: false,
+        input_norm: true,
+    }
+}
+
+/// The size rule of llama.cpp's `mtmd_image_preprocessor_longest_edge::get_target_size`
+/// and `calc_size_preserved_ratio` (`tools/mtmd/mtmd-image.cpp:1083-1114` and
+/// `:192-233`, at 50283ac) with the pixtral keys of the real file
+/// (`mtmd-model.cpp:496-529`: longest side 1540, patch 14, merge 2, align 28,
+/// `image_resize_algo` `bicubic_opencv` so the pre-scale rounds half to even).
+/// The values were worked out by hand from that rule (and checked against a
+/// transcript of the two functions in Python).
+#[test]
+fn the_size_rule_gives_the_sizes_of_llama_cpp() {
+    let c = real();
+    let size = |w, h| target_size(&c, w, h).unwrap();
+    // (width, height, target width, target height)
+    let cases = [
+        // Tiny: both sides go up to one cell of 28 pixels.
+        (1, 1, 28, 28),
+        // One patch (14 px) and one cell (28 px).
+        (14, 14, 28, 28),
+        (28, 28, 28, 28),
+        // Not divisible by 28: both sides round up to the next cell.
+        (640, 480, 644, 504),
+        (641, 481, 644, 504),
+        // Very wide and very high: the long side becomes 1540 (55 cells), the
+        // short side is the rounded-down short edge raised to one cell.
+        (4000, 10, 1540, 28),
+        (10, 4000, 28, 1540),
+        (10000, 1, 1540, 28),
+        (1, 10000, 28, 1540),
+        (5000, 20, 1540, 28),
+        // Larger than the largest side: ratio 3000 / 1540, 2000 / ratio = 1026.67
+        // -> nearbyint 1027 -> ceil(1027 / 28) = 37 cells -> 1036.
+        (3000, 2000, 1540, 1036),
+        // 1920 x 1080: 1080 * 1540 / 1920 = 866.25 -> 866 -> ceil(866/28)=31 -> 868.
+        (1920, 1080, 1540, 868),
+        // A tie in the pre-scale goes to even: 57 * 1540 / 3080 = 28.5 -> 28,
+        // which is one cell; 58 / 2 = 29 -> ceil to 56.
+        (3080, 57, 1540, 28),
+        (57, 3080, 28, 1540),
+        (3080, 58, 1540, 56),
+        // The largest side itself, and just above it.
+        (1540, 1540, 1540, 1540),
+        (1541, 1541, 1540, 1540),
+        (1540, 100, 1540, 112),
+    ];
+    for (w, h, tw, th) in cases {
+        assert_eq!(size(w, h), (tw, th), "{w} x {h}");
+    }
+    for (w, h, _, _) in cases {
+        let (tw, th) = size(w, h);
+        let (nx, ny) = (tw / 28, th / 28);
+        assert!(tw % 28 == 0 && th % 28 == 0 && tw <= 1540 && th <= 1540);
+        assert!(nx * ny <= 55 * 55, "{w} x {h}: {nx} x {ny} cells");
+    }
+    // The synthetic projector's longest edge is 36, not its `vision.image_size` of 48:
+    // 40 x 40 scales to 36 x 36 with the former and would be 42 x 42 with the latter.
+    let s = Config::from_gguf(&open(Synthetic::small(1).bytes())).unwrap();
+    assert_eq!(target_size(&s, 40, 40).unwrap(), (36, 36));
+    assert_eq!(target_size(&s, 3, 3).unwrap(), (6, 6));
+    assert!(target_size(&c, 0, 10).is_err());
+    let e = target_size(&c, usize::MAX, 10).unwrap_err().to_string();
+    assert!(e.contains("size rule"), "{e}");
+}
+
+/// The resize is llama.cpp's OpenCV bicubic (`mtmd_image_f32::resize_bicubic_opencv`,
+/// `tools/mtmd/mtmd-image.cpp:37-93`): a = -0.75, four taps clamped at the edges, f32
+/// arithmetic without clipping, then divided by 255. The expected values are worked out by
+/// the filter's weights: 4 -> 2 has x = y = 0.5 and weights
+/// [a x y^2, ((a+2)x-(a+3))x^2+1, ...] = [-0.09375, 0.59375, 0.59375, -0.09375], so the
+/// first output of [0, 0, 255, 255] is -0.09375 and the second 1.09375 (overshoot is kept).
+#[test]
+fn pixels_are_resized_and_normalised_as_llama_cpp_does() {
+    let gray = |values: &[u8]| -> Vec<u8> { values.iter().flat_map(|v| [*v; 3]).collect() };
+    let at =
+        |pixels: &[f32]| -> Vec<f32> { pixels.as_chunks::<3>().0.iter().map(|p| p[0]).collect() };
+    assert_eq!(at(&resize(&gray(&[0, 0, 255, 255]), 4, 1, 2, 1)), [-0.09375, 1.09375]);
+    assert_eq!(at(&resize(&gray(&[0, 0, 255, 255]), 1, 4, 1, 2)), [-0.09375, 1.09375]);
+    let up = resize(&gray(&[100, 200]), 2, 1, 4, 1);
+    assert_eq!(at(&up), [0.350_796_58, 0.481_004_9, 0.695_465_7, 0.825_674]);
+    assert!(up.as_chunks::<3>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
+    // The same size is the bytes divided by 255, and the channels stay apart.
+    assert_eq!(resize(&[0, 128, 255], 1, 1, 1, 1), [0.0, 128.0 / 255.0, 1.0]);
+    let flat: Vec<u8> = [9u8, 130, 250].repeat(7 * 5);
+    let resized = resize(&flat, 7, 5, 9, 13);
+    for pixel in resized.as_chunks::<3>().0 {
+        for (got, want) in pixel.iter().zip([9.0f32 / 255.0, 130.0 / 255.0, 250.0 / 255.0]) {
+            assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+        }
+    }
+
+    // `(value - mean) / std` per channel, in f32 (`mtmd-impl.h:966-975`).
+    let c = Config::from_gguf(&open(Synthetic::small(1).bytes())).unwrap();
+    let pixels = [0.0f32, 0.5, 1.0];
+    let got = normalize(&c, &pixels);
+    let want = [(0.0f32 - 0.5) / 0.5, (0.5f32 - 0.4) / 0.25, (1.0f32 - 0.3) / 0.2];
+    assert_eq!(got, want);
+}
+
+/// The patches are cut in raster order (row by row, left to right), each row channel,
+/// patch row, column (llama.cpp's conv2d with the patch kernel's layout, mtmd-graph.cpp:342-352);
+/// their 2D rotary positions are (column, row) with no offset
+/// (mtmd-subcontext.cpp:2067-2079). A 2 x 2 cell of patches is gathered row by row into its
+/// merged row in the output's order (pixtral.cpp:35-53, im2col in ops.cpp:6923-6956).
+#[test]
+fn patches_keep_the_order_positions_and_merge_of_llama_cpp() {
+    let c = Config::from_gguf(&open(Synthetic::small(1).bytes())).unwrap();
+    let (width, height) = (12, 12); // 4 x 4 patches of 3 x 3 pixels: 2 x 2 cells
+    let pixels: Vec<f32> = (0..width * height * 3).map(|i| i as f32).collect();
+    let (rows, order) = patch_rows(&c, &pixels, width, height).unwrap();
+    assert_eq!((order.pw, order.ph, order.n_patches()), (4, 4, 16));
+    assert_eq!(
+        order.places,
+        [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (3, 0),
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (3, 2),
+            (0, 3),
+            (1, 3),
+            (2, 3),
+            (3, 3),
+        ]
+    );
+    // The position of each patch is (pos_w, pos_h) = (column, row).
+    for (i, &(x, y)) in order.places.iter().enumerate() {
+        assert_eq!((x as usize, y as usize), (i % 4, i / 4));
+    }
+    // Row i of the patches: channel, then the patch's pixel rows, then its columns.
+    assert_eq!(rows.len(), 16 * 27);
+    for (i, &(px, py)) in order.places.iter().enumerate() {
+        let (px, py) = (px as usize, py as usize);
+        let mut want = Vec::with_capacity(27);
+        for channel in 0..3 {
+            for ky in 0..3 {
+                for kx in 0..3 {
+                    let x = px * 3 + kx;
+                    let y = py * 3 + ky;
+                    want.push(pixels[(y * width + x) * 3 + channel]);
+                }
+            }
+        }
+        assert_eq!(&rows[i * 27..(i + 1) * 27], want.as_slice(), "patch {i}");
+    }
+    // Cells in row-major order; inside a cell the patches are (0,0), (0,1), (1,0), (1,1)
+    // of its 2 x 2 block (s = dy * 2 + dx), which the file stores as c * 4 + s.
+    assert_eq!(order.gather, [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]);
+    assert_eq!((order.cells(), order.lines()), (4, 2));
+
+    // Breaks: one [IMG_BREAK] row after every output line but the last, and no row after
+    // the last; [IMG_END] is the text marker after the image.
+    assert_eq!(order.rows(), [Row::Cell(0), Row::Cell(1), Row::Break, Row::Cell(2), Row::Cell(3),]);
+    assert_eq!(order.n_tokens(), 5);
+    let wide = Order::new(6, 6); // 3 x 3 cells: 9 cells and 2 breaks
+    assert_eq!(wide.n_tokens(), 11);
+    assert_eq!(wide.rows().iter().filter(|r| **r == Row::Break).count(), 2);
+    assert_eq!(wide.rows()[3], Row::Break);
+    assert_eq!(wide.rows()[7], Row::Break);
+    assert_eq!((IMG_BREAK, IMG_END), ("[IMG_BREAK]", "[IMG_END]"));
+
+    // An image not made of merged patches, or with the wrong number of values, is refused.
+    let e = patch_rows(&c, &pixels, 7, 6).unwrap_err().to_string();
+    assert!(e.contains("squares of 6 pixels"), "{e}");
+    let e = patch_rows(&c, &pixels[1..], width, height).unwrap_err().to_string();
+    assert!(e.contains("three values for every pixel"), "{e}");
 }
