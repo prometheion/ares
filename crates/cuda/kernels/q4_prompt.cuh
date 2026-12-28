@@ -36,14 +36,15 @@
 // block and lane it falls to. Not built for AMD's cards, whose reads keep q4_wide.cuh.
 #pragma once
 
-#include "act_f16.cuh"
 #include "common.cuh"
+
+#if !ARES_HIP
+
+#include "act_f16.cuh"
 #include "layer_math.cuh"
 #include "mm_types.cuh"
 #include "mm_types_more.cuh"
 #include "q4_fused.cuh"
-
-#if !ARES_HIP
 
 // The most streams of a mixer the two kernels take, and the most threads of a block of the first:
 // one for every four values of a stream.
