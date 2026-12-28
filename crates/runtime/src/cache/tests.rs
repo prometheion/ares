@@ -434,12 +434,19 @@ struct Gate {
     changed: std::sync::Condvar,
     /// How often the writer came to it.
     came: std::sync::atomic::AtomicUsize,
+    /// Set to true when the writer comes for the record after this many: the stop is over then.
+    stop_over: std::sync::Mutex<Option<(usize, Arc<std::sync::atomic::AtomicBool>)>>,
 }
 
 impl Default for Gate {
     fn default() -> Self {
         let (changed, came) = Default::default();
-        Self { open_for: std::sync::Mutex::new(usize::MAX), changed, came }
+        Self {
+            open_for: std::sync::Mutex::new(usize::MAX),
+            changed,
+            came,
+            stop_over: Default::default(),
+        }
     }
 }
 
@@ -456,10 +463,22 @@ impl Gate {
 
     /// The writer's side of it.
     fn pass(&self) {
-        self.came.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let came = self.came.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let stop = self.stop_over.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((after, flag)) = stop.as_ref()
+            && came > *after
+        {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        drop(stop);
         let open = self.open_for.lock().unwrap_or_else(|e| e.into_inner());
         let mut open = self.changed.wait_while(open, |open| *open == 0).unwrap();
         *open = if *open == usize::MAX { *open } else { *open - 1 };
+    }
+
+    /// Sets `flag` once the writer has finished `after` records and comes for the next.
+    fn stop_over_after(&self, after: usize, flag: Arc<std::sync::atomic::AtomicBool>) {
+        *self.stop_over.lock().unwrap_or_else(|e| e.into_inner()) = Some((after, flag));
     }
 
     /// Waits until the writer came for the `n`th time: that record cannot be taken back any
@@ -3017,7 +3036,7 @@ fn two_turns(f: &mut Following, i: u32) -> (Vec<ChainHash>, ChainHash) {
 }
 
 #[test]
-fn a_stop_that_runs_out_of_time_leaves_the_newest_conversations_whole_on_the_drive() {
+fn a_stop_whose_time_is_over_leaves_the_newest_conversations_whole_on_the_drive() {
     // The stop wrote every checkpoint before the first page. A drive at 70 MB/s took the two
     // minutes it had for about fifty of them, most of them replaced by a later turn, and the next
     // start found none of four conversations (#482).
@@ -3027,7 +3046,6 @@ fn a_stop_that_runs_out_of_time_leaves_the_newest_conversations_whole_on_the_dri
         let mut f = Following::shaped(&tag, true, 16 * STATE + 64 * PAGE, |ssd| SsdConfig {
             min_cells: PER_PAGE,
             patience: Duration::from_secs(20),
-            stop_limit: Duration::from_secs(1),
             ..ssd
         });
         // The log says that the time is over once what waited is dropped: the drive goes on then,
@@ -3047,8 +3065,11 @@ fn a_stop_that_runs_out_of_time_leaves_the_newest_conversations_whole_on_the_dri
         if behind {
             f.cache.ssd.as_mut().unwrap().short();
         }
-        // Three pages and a checkpoint for each of two conversations, and a page more.
+        // Three pages and a checkpoint for each of two conversations, and a page more. The stop
+        // is over when the writer comes for the tenth record, whatever the machine's speed.
         f.gate.open_for(9);
+        let stop = f.cache.ssd.as_ref().unwrap().stop_over_handle();
+        f.gate.stop_over_after(9, stop);
         f.cache.drain(&mut f.pool, &mut devices);
         let ssd = f.cache.ssd.as_ref().unwrap();
         let whole: Vec<bool> = (turns.iter())

@@ -646,6 +646,7 @@ impl<B: MixtureGpu> Mixture<B> {
         }
         let (mut feed, mask) =
             open::open_feed(store, boards, &self.placement, layout, c, &self.opts, device)?;
+        feed.set_log(self.log.clone());
         build.prune_mask = mask;
         let ordinals: Vec<u32> = build.devices.iter().flatten().map(|d| d.ordinal()).collect();
         // The tiers are the model's part of the pool of the process's expert tiers: the

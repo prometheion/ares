@@ -241,14 +241,18 @@ fn drop_other_parts(dir: &Dir, source: &Source, file: &File) {
         let found = entry.file_name();
         let found = found.to_string_lossy();
         let hash = found.strip_prefix(&head).and_then(|rest| rest.strip_suffix(".part"));
-        if other != own
-            && hash.is_some_and(|hash| {
-                hash.len() == 12 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
-            && DiskFile::open(&other).is_ok_and(|part| part.try_lock().is_ok())
-        {
-            let _ = part::remove(&other);
+        let ours = hash.is_some_and(|hash| {
+            hash.len() == 12 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        });
+        if other == own || !ours {
+            continue;
         }
+        let Ok(part) = DiskFile::open(&other) else { continue };
+        if part.try_lock().is_err() {
+            continue;
+        }
+        let _ = part::remove(&other);
+        let _ = part.unlock();
     }
 }
 
