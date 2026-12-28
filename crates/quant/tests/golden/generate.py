@@ -101,7 +101,7 @@ DEQUANT_IDS = [
     10, 11, 12, 13, 14, 15,  # q2_K .. q6_K q8_K
     16, 17, 18, 19, 20, 21, 22, 23, 29,  # iq2_xxs iq2_xs iq3_xxs iq1_s iq4_nl iq3_s iq2_s iq4_xs iq1_m
     34, 35,  # tq1_0 tq2_0
-    39, 40, 41, 42,  # mxfp4 nvfp4 q1_0 q2_0
+    39, 40, 41, 42, 43,  # mxfp4 nvfp4 q1_0 q2_0 f8_e4m3
 ]
 # ggml_type ids that have an encoder fixture.
 QUANT_IDS = [1, 30, 2, 3, 6, 7, 8, 12, 10]
@@ -592,7 +592,7 @@ def write_fixture(path, magic, ty, values, size, n_blocks, n_quantized, first, s
 def dequant_fixture(g, ty, rng):
     name = g.name(ty)
     values, size = g.geometry(ty)
-    n_quant, n_raw = COUNTS[name]
+    n_quant, n_raw = COUNTS.get(name, (0, 0))
     parts = []
     if ty in (1, 30):
         # f16 / bf16: every (sign, exponent) pair with a spread of mantissas,
@@ -618,13 +618,17 @@ def dequant_fixture(g, ty, rng):
         bits[: len(special)] = special
         blocks = bits.view(np.uint8).reshape(-1, 4)
         n_quant = 0
+    elif ty == 43:
+        # f8_e4m3: every byte, both NaNs among them.
+        blocks = np.arange(256, dtype=np.uint8).reshape(-1, 1)
+        n_quant = 0
     else:
         rows = data_rows(rng, n_quant, values)
         quantized = g.quantize(ty, rows, rng)
         raw = random_blocks(name, n_raw, size, rng)
         blocks = np.concatenate([quantized, raw])
     expected = g.dequantize(ty, blocks)
-    if name not in ("f32", "f16", "bf16"):  # these three get NaN and infinity patterns on purpose
+    if name not in ("f32", "f16", "bf16", "f8_e4m3"):  # these get NaN and infinity patterns on purpose
         assert not np.isnan(expected).any(), f"{name}: NaN in the reference output"
         if name != "mxfp4":
             assert np.isfinite(expected).all(), f"{name}: infinity in the reference output"

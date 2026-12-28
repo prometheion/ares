@@ -124,7 +124,7 @@ fn main() -> Result<()> {
                             {
                                 if rows_j > 0 {
                                     parts[j] = Some(MatvecPart {
-                                        w: pool.ptr().offset(at),
+                                        w: pool.ptr().offset(at).into(),
                                         y: ys[j].ptr(),
                                         n_out: rows_j,
                                     });

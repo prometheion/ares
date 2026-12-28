@@ -37,8 +37,18 @@ newest token of every generating sequence riding along), runs every layer at tha
     weight beyond f16, or of a width the tile kernels do not take, is multiplied eight rows at a
     time by the decode kernel on four streams (a launch of eight rows takes about 90 us whatever it
     multiplies).
-  - The fused read of a stream mixer is made for few rows, so a wide step reads mixers with the
-    separate kernels.
+  - The fused read of a stream mixer is made for few rows, so a wide step reads mixers with
+    separate kernels. On CUDA these are made for it (`Mixer::wide_read`, `kernels/q4_wide.cuh`),
+    each leaving the next product its input as the f16 rows it reads:
+    - `ares_q4_wide_read`, a block a row: the write of the half before, the norm, the normed
+      streams in f16 (in f32 as well only for a LoRA delta), and `inject`, whose four rows of
+      weights were four blocks as a product of their own;
+    - `down` on the tile kernels in pieces of K ([`kernels.md`](kernels.md), "A matrix with few
+      rows"), its parts in the scratch of the gate, which is written after them;
+    - `ares_q4_wide_squash`: the sum of the parts and the low-rank values;
+    - `up` on the tile kernels, then the gated mean of the f16 streams (`ares_q4_wide_mix`).
+  - Elsewhere (Vulkan) it is the chain of pointwise kernels with a product and a conversion per
+    matrix (`Mixer::chain_read`).
 - *The router* is a float product (`ffn_gate_inp` is F32) plus `pick_rows`: every row's pick ids
   and weights in the form `ExpertRowKernels::plan_rows` reads, without the decode kernels' groups
   of eight rows.

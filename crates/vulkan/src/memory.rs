@@ -54,6 +54,38 @@ impl DevicePtr {
 /// words, up to one word past the end of the last (`ld16_a2` in `shaders/mmvq_common.glsl`).
 pub(crate) const TAIL_BYTES: u64 = 16;
 
+/// A matrix of weights as its products take it: where its bytes are, and what every output is
+/// multiplied by. An NVFP4 file stores a matrix without its factor, which it keeps beside it
+/// (`<matrix>.scale`); any other matrix is its bytes ([`From`] an address, a factor of 1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeightPtr {
+    pub at: DevicePtr,
+    pub factor: f32,
+}
+
+impl From<DevicePtr> for WeightPtr {
+    fn from(at: DevicePtr) -> Self {
+        Self { at, factor: 1.0 }
+    }
+}
+
+/// The table of a layer's experts as their kernels take it: an entry an expert (its slot, or its
+/// address), and beside it the factors of the experts' matrices where the file has them
+/// ([`WeightPtr`]): four `f32` an expert, for gate, up, down and one that is not read, 16-byte
+/// aligned. A table [`From`] an address has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertTable {
+    pub at: DevicePtr,
+    /// Null where the file has none.
+    pub factors: DevicePtr,
+}
+
+impl From<DevicePtr> for ExpertTable {
+    fn from(at: DevicePtr) -> Self {
+        Self { at, factors: DevicePtr::NULL }
+    }
+}
+
 /// Refuses a buffer of more than `limit` bytes ([`Device::max_buffer_size`]) by name: the
 /// driver does not promise to make one (Mesa's ANV reports 4 GiB, #257), and one that it makes
 /// anyway is outside the specification.

@@ -166,11 +166,14 @@ none for Flash-Next's layers, and no programmatic launches.
 ### Ours
 
 - **Ares on the same 5060 Ti.** The 27B UD-IQ2_XXS decodes at 43.5 tokens/s and reads prompts at 943
-  (2k and 8k); the prompt kernels give 55 to 69 TOPS at 1 024 rows (`blackwell.md`). Qwen4-35B
-  on that card, Ares against Basalt with the same prompts, is the `tm35` lane's
-  (`/var/tmp/ares-tm35/report.md`, running on 2026-12-07); its numbers belong in
-  `docs/dev/experiments/` when they are in. On the development cards the 35B reads prompts at
-  1 359 to 1 578 tokens/s and decodes at 39 to 78 ("Speed by placement" in `qwen4-35b.md`).
+  (2k and 8k); the prompt kernels give 55 to 69 TOPS at 1 024 rows (`blackwell.md`). On the
+  development cards the 35B reads prompts at 1 359 to 1 578 tokens/s and decodes at 39 to 78 ("Speed by
+  placement" in `qwen4-35b.md`).
+- **The 35B on that card, both engines** (2026-12-25, Basalt 0.11.0 with its NVFP4 pack, Ares with
+  UD-Q4_K_XL, "Qwen4-35B-A3B against Basalt 0.11.0" in [`blackwell.md`](../experiments/blackwell.md)):
+  decode without drafts 61 to 77 tokens/s against 95 to 109 up to 32K, 63 to 70 against 75 to 103 at 128K;
+  with the best drafter 87 to 147 against 156 to 389; cold prompts 1 840 against 7 090 tokens/s at 16K; four
+  agents 19.2 against 38 turns a minute.
 - **The tensor cores' rates, per instruction** (2026-12-07, `/var/tmp/ares-basalt/bench/mma_peak.cu`:
   operands in registers, four independent chains per warp, eight blocks of four warps per
   multiprocessor, the best of five; the 5060 Ti under the test machine's lock, the RTX 4070 and
@@ -194,10 +197,11 @@ none for Flash-Next's layers, and no programmatic launches.
   but **not the block-scaled kinds**: MXFP8 with f32 sums runs at the full int8 rate. And FP8 never
   beats int8 on these cards (the 4070 runs it at half the int8 rate), so it pays only where the weights
   are FP8 already and are not integers in disguise.
-- **Basalt's FP4 and Q8_0 prompt kernels on the 5060 Ti** (`/var/tmp/ares-basalt/bench/basalt_fp4_bench.cu`:
-  `fp4_dense` at 17 408 x 5 120, `q8_gemm` at the same shape, and one 35B expert layer through
-  `fp4::run_batch` on random NVFP4 blocks) are queued behind the `tm35` runs on the test machine;
-  owed (`/var/tmp/ares-basalt/testing-owed.md`).
+- **Basalt's FP4 and Q8_0 prompt kernels on the 5060 Ti** (`fp4_dense` at 17 408 x 5 120, `q8_gemm` at the
+  same shape, and one 35B expert layer through `fp4::run_batch` on random NVFP4 blocks): 0.30 ms at 512
+  rows (302 TOPS; 291 with the rounding of the activations), 0.98 ms (94 TOPS), and 1.23, 1.27 and
+  2.03 ms at 512, 1 024 and 4 096 rows. Ares takes 1.59 ms for the same NVFP4 product and 1.58 for the
+  Q8_0 one.
 
 ## What GGUF can carry
 
@@ -277,3 +281,65 @@ need a module of their own, loaded only on such a device.
 Not to take: W4A4 in decode (Basalt measured the loss and did not take it); the converter's
 calibrated rounding (Ares opens GGUFs and makes none but its drafters' Q4 and Q2); int8 rows with a
 row scale for GGUF dense matrices (only by rounding Q8_0 again, for 6 % fewer bytes).
+
+## The levers again, on 0.11.0 (2026-12-25)
+
+Release 0.11.0 (`14a54d72`, 2 456 commits after the one above; `/var/tmp/ares-survey/src/basalt-0.11`)
+read for what is new in its kernels, and the ranking by what a real step of the 35B showed on the
+5060 Ti (the section of `blackwell.md` named above).
+
+**New in its kernels since `d2a53006`** (most of the change is files split by role):
+
+- **Experts in decode on tensor cores** (0.7.3): the NVFP4 tiles by bulk copy (`src/kernels/cuda/expert_tma.cuh`,
+  `moe_tile.cu`) with 16-bit activations also when experts lie in RAM, and a tile shape by the number of
+  pairs. The quality is the same as with 8 bits (KLD 0.0708 against 0.0713).
+- **The head as bit planes** (`i8p_head.cu`, `q6k_vhead.cu`): a pass over the upper 6 bits of 8 finds the rows
+  that can be among the best, and only those are computed whole. 0.91 instead of 1.2 ms a step (estimate).
+- **Weights loaded before the wait** in the hyper-connection chain (#1723, #3046), and wide windows of it in
+  tiles of 16 tokens.
+- A split of prompt attention over long unions (`qsa_prompt_union_split_d.cuh`) beside the union walk, batches
+  of up to 128 rows, windows of 32 rows for repeating text (`--spec 32`), an MXFP8 pack of the 35B, and a mode
+  in which two cards share every layer.
+
+**There already, and passed over above.** The text on attention says that nothing was found that Ares lacks.
+The measurements say otherwise:
+
+- **Sparse attention on tensor cores** (`qsa_dec_attn_body_verify.inc`, after NInfer's `sparse_gqa` compact
+  kernel): spans of 128 cells whatever the window, tiles of 32 staged ahead by `cp.async`. For prompts eight
+  rows walk the union of their blocks once (`qsa_prompt_union*`, after NInfer).
+- **The hyper-connection read of a prompt** (`hc_read_kernel`, `gr_up_mix_q_kernel` in
+  `prefill/kernels_body_hc.inc`): one kernel writes, norms, injects and encodes, and the up product takes the
+  gated mean in its epilogue, so no gate goes through memory.
+
+**Ranked by the milliseconds of a real step.** Decode at 1 / 4 / 8 rows (steps of 13 / 21 / 31 ms); prompt
+as seconds of a 16K prompt of 7.9 s. All are estimates from the measured kernels unless marked.
+
+| What | Decode saves, ms | Prompt saves, s | Cards | Size, risk |
+| --- | --- | --- | --- | --- |
+| 1. The mixers of a prompt: K of `down` cut into pieces, `inject` in the norm's kernel, one f16 copy; then one fused read as Basalt's | | 1.2; 1.9 with the fused read | all | small, low; then medium |
+| 2. The mixers from 1 to 8 rows by one kernel on tensor cores (f16, eight columns, Q8_0 as stored) | 0.4 / 1.6 / 3.3 | | all | medium; a row's bits must not change with the window |
+| 3. Sparse attention staged and on tensor cores (a port of `verify_attn`); for prompts the union of eight rows | 0.4 to 0.7 / 0.8 / 1.1 | 0.6 | all | medium; formats q7 to q4 need the rotated path |
+| 4. The record and the plan of a micro-batch sent once, the plan only to attention layers | | 0.7 at PCIe 4.0 x4 | all | small |
+| 5. The device layout for a mixture's dense matrices and head | 0.3 / 0.5 / 1.6 | not measured | all | small: the dense pipeline has it |
+| 6. NVFP4 experts in prompts on FP4 tensor cores | | 0.9 | 12.0 | large; only NVFP4 files, one term loses quality |
+| 7. Dense int8 products by TMA (94 against 58 TOPS) | | 0.4 | 9.0 and later | medium |
+| 8. Programmatic launches | at most 0.4 | | 9.0 and later | not worth it |
+
+Levers 1 and 2 are built and 3 was tried and dropped (2026-12-26, `blackwell.md`, "The mixers after
+it"): a cold 16K prompt 1 810 to 2 200 tokens/s, four agents 18.8 to 21.2 turns a minute, the mixers of a
+step 1.98 / 3.17 / 4.96 to 1.61 / 1.87 / 2.05 ms. Of lever 1 the fused read is left (one kernel from the write to
+`down`'s input and one from `up` to the gated mean): a read of 512 rows takes 298 us of the 135 estimated
+for Basalt's.
+
+What moved against the list above:
+
+- **The hyper-connections (2) stay first, but not where this study put them.** One row gains little by
+  now. Several rows and above all prompts do.
+- **FP4 for experts (3) falls behind for the 35B on a 16 GB card.** In a pass of 2 048 rows the experts'
+  kernels are 0.19 of 0.90 s, and the pass waits longer than that for the experts the CPU computes. FP4 is
+  worth most to a dense model whose file is NVFP4: there the products are nearly all of a prompt, and 57 TOPS
+  become 291 with one activation term, about half that with two (estimate).
+- **Programmatic launches (4) are out** (measured), and TensorRT-LLM's page says the same.
+- **NVFP4 GGUFs exist now, and people use them.** On 2026-12-25 Hugging Face lists dozens, one 27B with 1.3
+  million downloads. The four files of the 35B whose headers we read have a `.scale` per expert that is not
+  1, so Ares refuses all of them (#471).

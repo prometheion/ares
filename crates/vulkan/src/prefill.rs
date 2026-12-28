@@ -28,7 +28,7 @@ use crate::device::{ComponentType, Device};
 use crate::error::{Error, Result};
 use crate::gate::MatrixGate;
 use crate::instance::Physical;
-use crate::memory::{DeviceBuffer, DevicePtr};
+use crate::memory::{DeviceBuffer, DevicePtr, WeightPtr};
 use crate::module::{Args, Function, Lazy, Module};
 use crate::stream::{Event, Stream};
 use crate::weights::{check_alignment, image, quantized_activation_bytes};
@@ -637,7 +637,7 @@ impl Prefill {
         stream: &Stream,
         ty: GgmlType,
         path: PrefillPath,
-        w: DevicePtr,
+        w: WeightPtr,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -645,21 +645,22 @@ impl Prefill {
         n_rows: u32,
         grid_limit: u32,
     ) -> Result<()> {
+        crate::weights::check_factor(ty, w.factor)?;
         let (exact, flush) = match self.generic.iter().find(|(t, ..)| *t == ty) {
             Some((_, align, exact, flush)) => {
                 if path == PrefillPath::Int8 {
                     // SAFETY: the caller's guarantee is the one of the function it forwards to.
                     return unsafe {
-                        self.matmul_int8(stream, ty, w, act, y, n_in, n_out, n_rows, grid_limit)
+                        self.matmul_int8(stream, ty, w.at, act, y, n_in, n_out, n_rows, grid_limit)
                     };
                 }
-                check_alignment("weight matrix", w, *align)?;
+                check_alignment("weight matrix", w.at, *align)?;
                 (exact, flush)
             }
             None if path == PrefillPath::Int8 => {
                 // SAFETY: as above.
                 return unsafe {
-                    self.matmul_int8(stream, ty, w, act, y, n_in, n_out, n_rows, grid_limit)
+                    self.matmul_int8(stream, ty, w.at, act, y, n_in, n_out, n_rows, grid_limit)
                 };
             }
             None => {
@@ -712,14 +713,15 @@ impl Prefill {
             )
         })?;
         let args = Args::new()
-            .ptr(w)
+            .ptr(w.at)
             .ptr(act)
             .ptr(y)
             .ptr(self.tables)
             .u32(n_in)
             .u32(n_out)
             .u32(n_rows)
-            .u32(group);
+            .u32(group)
+            .f32(w.factor);
         // SAFETY: the argument list matches mm_{f,h}_<type>.comp; the ranges are the caller's.
         unsafe { function.launch(stream, crate::kernels::grid_1d(groups, grid_limit), args) }
     }

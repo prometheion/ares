@@ -209,7 +209,9 @@ it otherwise. No attention kernel spills on RDNA 2, 3 or 4.
     kernel that spins holds its queue, in which the copy it waits for may stand.
 - **The mixers' read in one launch** is off on AMD: its second half spins until the first half's
   blocks are done, and HIP promises no order between the blocks of a launch. `ARES_TEST_HIP_READ_ONE=1`
-  tries it.
+  tries it. The read on the tensor cores (`kernels/q4_read_tiles.cuh`) waits the same way, across
+  three groups of blocks, and is not built for AMD: two or three launches without a wait would do its
+  work there, with products of 16 rows by 16 columns (`hip/products.cuh`).
 
 ## How it is built
 

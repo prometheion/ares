@@ -41,7 +41,7 @@ use crate::error::{Error, Result};
 use crate::experts::ExpertShape;
 use crate::instance::Physical;
 use crate::kernels::{Kernels, grid_1d};
-use crate::memory::DevicePtr;
+use crate::memory::{DevicePtr, ExpertTable};
 use crate::module::{Args, Function, Lazy, Module};
 use crate::prefill::{GENERIC, Prefill, PrefillKernels, PrefillPath};
 use crate::stream::Stream;
@@ -691,13 +691,14 @@ impl ExpertRowKernels {
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: impl Into<ExpertTable>,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
     ) -> Result<()> {
+        let addresses = addresses.into();
         let pairs = Self::check_call(shape, n_rows, tile)?;
-        check_alignment("expert addresses", addresses, 8)?;
+        check_alignment("expert addresses", addresses.at, 8)?;
         check_alignment("plan", plan, 16)?;
         check_alignment("activations", act, 16)?;
         check_alignment("hidden values", hidden, 16)?;
@@ -719,7 +720,7 @@ impl ExpertRowKernels {
             // their codes in `hidden`, behind those of the hidden values.
             unsafe { quantize.get()?.launch(stream, self.grid(values.div_ceil(1024)), args)? };
             let args = Args::new()
-                .ptr(addresses)
+                .ptr(addresses.at)
                 .ptr(plan)
                 .ptr(hidden.offset(at.act))
                 .ptr(hidden.offset(at.act_pairs))
@@ -731,14 +732,15 @@ impl ExpertRowKernels {
                 .u32(shape.n_ff)
                 .u32(shape.n_experts)
                 .u32(pairs)
-                .u32(tile);
+                .u32(tile)
+                .ptr(addresses.factors);
             let grid = self.groups(items, shape.n_ff / RUN_ROWS * tile.div_ceil(RUN_PAIRS))?;
             // SAFETY: the argument list matches expert_runs.glsl; the ranges are the caller's
             // guarantee.
             return unsafe { gate_up.get()?.launch(stream, grid, args) };
         }
         let args = Args::new()
-            .ptr(addresses)
+            .ptr(addresses.at)
             .ptr(plan)
             .ptr(act)
             .ptr(act.offset(shape.rows_activation_scales_offset(n_rows)))
@@ -750,7 +752,8 @@ impl ExpertRowKernels {
             .u32(shape.n_ff)
             .u32(shape.n_experts)
             .u32(pairs)
-            .u32(tile);
+            .u32(tile)
+            .ptr(addresses.factors);
         let kernel = Self::sized(&self.typed(shape.gate_ty)?.gate_up, tile)?;
         // SAFETY: the argument list matches expert_rows_head.glsl; the ranges are the caller's
         // guarantee.
@@ -781,14 +784,15 @@ impl ExpertRowKernels {
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: impl Into<ExpertTable>,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
         sum: DevicePtr,
     ) -> Result<()> {
+        let addresses = addresses.into();
         let pairs = Self::check_call(shape, n_rows, tile)?;
-        check_alignment("expert addresses", addresses, 8)?;
+        check_alignment("expert addresses", addresses.at, 8)?;
         check_alignment("plan", plan, 16)?;
         check_alignment("hidden values", hidden, 16)?;
         check_alignment("activations", act, 16)?;
@@ -803,7 +807,7 @@ impl ExpertRowKernels {
             None => shape.rows_exponents_offset(n_rows),
         };
         let args = Args::new()
-            .ptr(addresses)
+            .ptr(addresses.at)
             .ptr(plan)
             .ptr(hidden)
             .ptr(hidden.offset(beside))
@@ -815,7 +819,8 @@ impl ExpertRowKernels {
             .u32(shape.n_embd)
             .u32(shape.n_experts)
             .u32(pairs)
-            .u32(tile);
+            .u32(tile)
+            .ptr(addresses.factors);
         if let Some(down) = run {
             let grid = self.groups(items, shape.n_embd / RUN_ROWS * tile.div_ceil(RUN_PAIRS))?;
             // SAFETY: the argument list matches expert_runs.glsl; the ranges are the caller's
@@ -839,12 +844,13 @@ impl ExpertRowKernels {
         shape: &ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: impl Into<ExpertTable>,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
         sum: DevicePtr,
     ) -> Result<()> {
+        let addresses = addresses.into();
         // SAFETY: the caller's guarantees are those of the functions called.
         unsafe {
             self.rows_gate_up(stream, shape, n_rows, tile, addresses, plan, act, hidden)?;

@@ -14,7 +14,8 @@
 // ares_mmvf_tile), so every output has the bits of that kernel. `scale` (may be null)
 // multiplies the outputs of the first matrix by sigmoid(scale[b]) for batch row b, with the
 // arithmetic of ares_q4_gate_scale: the shared expert's down product written already
-// scaled by its scalar gate.
+// scaled by its scalar gate. `factor0` and `factor1` are those of the two matrices, for a type
+// whose matrices have one (fp4_scales.cuh).
 //
 // Grid: the tiles of the first matrix, then those of the second, then those of the F32
 // matrix, a thread block each; for a type that walks (ARES_MMVQ_WALK_TABLE_BYTES) fewer
@@ -42,7 +43,7 @@ template <class T>
 static __device__ __forceinline__ void ares_mmvq_two(
     const uint8_t* w0, float* y0, uint32_t n_out0, const uint8_t* w1, float* y1, uint32_t n_out1,
     const uint8_t* side, float* y_side, uint32_t n_side, const float* scale, const int8_t* aq,
-    uint32_t n_in, uint32_t n_batch) {
+    uint32_t n_in, uint32_t n_batch, float factor0, float factor1) {
     __shared__ __align__(16) uint8_t smem[T::SMEM_BYTES > 0 ? T::SMEM_BYTES : 1];
     if (T::SMEM_BYTES > 0) {
         T::init(smem, threadIdx.x, ARES_MMVQ_WARPS * 32);
@@ -56,10 +57,10 @@ static __device__ __forceinline__ void ares_mmvq_two(
     const auto one = [&](const uint32_t tile) {
         if (tile < t0) {
             ares_mmvq_tile<T, ARES_MMVQ_WARPS, ARES_MMVQ_ROWS>(w0, aq, ad, y0, n_in, n_out0, n_batch, tile, smem,
-                                                               scale);
+                                                               scale, factor0);
         } else if (tile < t0 + t1) {
             ares_mmvq_tile<T, ARES_MMVQ_WARPS, ARES_MMVQ_ROWS>(w1, aq, ad, y1, n_in, n_out1, n_batch, tile - t0,
-                                                               smem, nullptr);
+                                                               smem, nullptr, factor1);
         } else {
             ares_mmvq_two_side(side, y_side, n_side, aq, n_in, n_batch, tile - t0 - t1);
         }
@@ -78,7 +79,7 @@ template <class T>
 static __device__ __forceinline__ void ares_mmvf_two(
     const uint8_t* w0, float* y0, uint32_t n_out0, const uint8_t* w1, float* y1, uint32_t n_out1,
     const uint8_t* side, float* y_side, uint32_t n_side, const float* scale, const int8_t* aq,
-    uint32_t n_in, uint32_t n_batch) {
+    uint32_t n_in, uint32_t n_batch, float, float) {
     const float* x = reinterpret_cast<const float*>(aq + ares_act_x_offset(static_cast<size_t>(n_batch) * n_in));
     const uint32_t t0 = (n_out0 + ARES_MMVQ_TILE_ROWS - 1) / ARES_MMVQ_TILE_ROWS;
     const uint32_t t1 = (n_out1 + ARES_MMVQ_TILE_ROWS - 1) / ARES_MMVQ_TILE_ROWS;
@@ -95,8 +96,9 @@ static __device__ __forceinline__ void ares_mmvf_two(
 #define ARES_MMVQ_TWO_ARGS                                                                     \
     const uint8_t *w0, float *y0, uint32_t n_out0, const uint8_t *w1, float *y1, uint32_t n_out1, \
         const uint8_t *side, float *y_side, uint32_t n_side, const float *scale, const int8_t *aq, \
-        uint32_t n_in, uint32_t n_batch
-#define ARES_MMVQ_TWO_PASS w0, y0, n_out0, w1, y1, n_out1, side, y_side, n_side, scale, aq, n_in, n_batch
+        uint32_t n_in, uint32_t n_batch, float factor0, float factor1
+#define ARES_MMVQ_TWO_PASS w0, y0, n_out0, w1, y1, n_out1, side, y_side, n_side, scale, aq, n_in, n_batch, \
+    factor0, factor1
 
 #define ARES_MMVQ_TWO_KERNEL(NAME, T)                                                          \
     extern "C" __global__ void __launch_bounds__(ARES_MMVQ_WARPS * 32) NAME(ARES_MMVQ_TWO_ARGS) { \

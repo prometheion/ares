@@ -108,9 +108,11 @@ static __device__ __forceinline__ float q4_group8_sum(float v) {
 // codes, a (scale, scale * sum of codes) pair per 32 values, the f32 values):
 //   m[row][i] = (1/hc) * sum_c xn[row][c][i] * sigmoid(gate[row][c][i])
 // One lane per float4 of m; a group of 32 values is 8 consecutive lanes, so n
-// is a multiple of 32 and the block size a multiple of 32.
-ARES_KERNEL ares_q4_mix_quant(const float* xn, const float* gate, int8_t* act, uint32_t rows, uint32_t hc,
-                              uint32_t n) {
+// is a multiple of 32 and the block size a multiple of 32. `load(row, k)` gives values
+// 4 k to 4 k + 3 of the normed streams of a row.
+template <class F>
+static __device__ __forceinline__ void ares_q4_mix_quant_of(F load, const float* gate, int8_t* act, uint32_t rows,
+                                                            uint32_t hc, uint32_t n) {
     const size_t chunk = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint32_t per_row = n >> 2;
     const size_t n_values = static_cast<size_t>(rows) * n;
@@ -119,10 +121,9 @@ ARES_KERNEL ares_q4_mix_quant(const float* xn, const float* gate, int8_t* act, u
     if (live) {
         const size_t row = chunk / per_row;
         const uint32_t k = static_cast<uint32_t>(chunk % per_row);
-        const float4* x4 = reinterpret_cast<const float4*>(xn + row * hc * n);
         const float4* g4 = reinterpret_cast<const float4*>(gate + row * hc * n);
         for (uint32_t c = 0; c < hc; c++) {
-            const float4 x = x4[static_cast<size_t>(c) * per_row + k];
+            const float4 x = load(row, static_cast<size_t>(c) * per_row + k);
             const float4 g = g4[static_cast<size_t>(c) * per_row + k];
             m.x = fmaf(x.x, ares_sigmoid(g.x), m.x);
             m.y = fmaf(x.y, ares_sigmoid(g.y), m.y);
@@ -157,4 +158,10 @@ ARES_KERNEL ares_q4_mix_quant(const float* xn, const float* gate, int8_t* act, u
                 make_float2(d, d * sum_codes);
         }
     }
+}
+
+ARES_KERNEL ares_q4_mix_quant(const float* xn, const float* gate, int8_t* act, uint32_t rows, uint32_t hc,
+                              uint32_t n) {
+    const auto load = [=](size_t row, size_t k) { return reinterpret_cast<const float4*>(xn + row * hc * n)[k]; };
+    ares_q4_mix_quant_of(load, gate, act, rows, hc, n);
 }

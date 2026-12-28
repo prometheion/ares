@@ -1349,8 +1349,12 @@ impl Planning<'_> {
     ) -> Result<bool, LoadError> {
         let rows = self.part.max_rows;
         let more = on_devices(&wide.more, devices);
+        let may_gain = || match opened {
+            [device] => may_gain::<D::Gpu>(&self.estimate, device, rows).map_err(model_error),
+            _ => Ok(true),
+        };
         if !wide.fits {
-            if opened.len() > 1 || may_gain::<D::Gpu>(&self.estimate, &opened[0]) {
+            if may_gain()? {
                 tracing::info!(
                     "prompts: steps of {rows} rows; steps of {WIDE_ROWS} may read them faster and \
                      take {more} more of VRAM, which the context does not leave: a smaller \
@@ -1362,7 +1366,7 @@ impl Planning<'_> {
             return Ok(false);
         }
         if let Some(ram) = wide.short_of_ram {
-            if opened.len() > 1 || may_gain::<D::Gpu>(&self.estimate, &opened[0]) {
+            if may_gain()? {
                 tracing::info!(
                     "prompts: steps of {rows} rows; steps of {WIDE_ROWS} may read them faster and \
                      take {} more of RAM: the engine needs up to {} to run with them, and may \

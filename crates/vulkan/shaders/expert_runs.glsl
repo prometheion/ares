@@ -42,6 +42,7 @@ layout(push_constant, std430) uniform Push {
     uint n_experts;
     uint n_pairs;
     uint tile;           // the pairs of an item of the plan
+    uint64_t factors;    // of the experts' matrices, four an expert; 0 where the file has none
 } pc;
 
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Addresses { uint64_t v[]; };
@@ -56,6 +57,15 @@ const uint NR = 2;
 const uint UNITS = ER_DOWN != 0 ? TILE / NR : TILE;
 
 shared uint act_row[NB];
+
+// What the outputs of matrix `which` (gate, up, down) of an expert are multiplied by.
+float expert_factor(uint expert, uint which) {
+#ifdef ARES_UNIT
+    return pc.factors == 0 ? ARES_UNIT : ldf1(pc.factors + 16 * uint64_t(expert) + 4 * which) * ARES_UNIT;
+#else
+    return 1.0;
+#endif
+}
 
 // The products of the NR weight rows at `wrow` with the run's activation rows: the loop of
 // mmvq.glsl in narrow warps.
@@ -169,13 +179,13 @@ void main() {
 #if ER_DOWN
                         const uint pos = first + b;
                         const uint row = plan_word(l.row, pos);
-                        const float weight = uintBitsToFloat(plan_word(l.weight, pos));
+                        const float weight = uintBitsToFloat(plan_word(l.weight, pos)) * expert_factor(expert, 2);
                         const int shift = sum_shift(ldf1(pc.beside + 4 * uint64_t(row)));
                         const uint64_t at = pc.output_ + 8 * (uint64_t(row) * pc.n_out + row0);
                         sum_add(at, ldexp(s0 * weight, shift));
                         sum_add(at + 8, ldexp(s1 * weight, shift));
 #else
-                        precise float h = expert_silu(s0) * s1;
+                        precise float h = expert_silu(s0 * expert_factor(expert, 0)) * (s1 * expert_factor(expert, 1));
                         hidden[b][unit] = h;
 #endif
                     }

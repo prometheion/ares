@@ -1076,6 +1076,7 @@ impl<B: MixtureGpu> Part<B> {
         record: Option<&[u8]>,
     ) -> Result<(), ModelError> {
         let shape = self.w.layers[i].moe.shape;
+        let table = self.w.experts(&self.w.layers[i].moe, table);
         let wide = self.wide_state.as_ref().ok_or_else(|| invalid("no wide state"))?;
         let state = self.pass.as_mut().ok_or_else(|| invalid("no pass is open"))?;
         if state.group.is_empty() || state.group.end > state.at.chunks.len() {

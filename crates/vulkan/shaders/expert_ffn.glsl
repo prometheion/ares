@@ -65,6 +65,7 @@ layout(push_constant, std430) uniform Push {
     uint n_rows;
     uint k;
     uint polls;
+    uint64_t factors;  // of the experts' matrices, four an expert; 0 where the file has none
 } pc;
 #else
 const uint NR = ARES_MMVQ_ROWS;
@@ -84,6 +85,7 @@ layout(push_constant, std430) uniform Push {
     uint n_rows;
     uint k;
     uint polls;
+    uint64_t factors;  // of the experts' matrices, four an expert; 0 where the file has none
 } pc;
 #endif
 
@@ -93,6 +95,13 @@ uint poll(uint64_t address) {
     return atomicLoad(PollRef(address).v[0], gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
                       gl_SemanticsAcquire);
 }
+
+#ifdef ARES_UNIT
+// What the outputs of matrix `which` (gate, up, down) of an expert are multiplied by.
+float expert_factor(uint expert, uint which) {
+    return pc.factors == 0 ? ARES_UNIT : ldf1(pc.factors + 16 * uint64_t(expert) + 4 * which) * ARES_UNIT;
+}
+#endif
 
 uint record_word(uint at) {
     return ld4(pc.record + 4 * uint64_t(at));
@@ -258,8 +267,12 @@ void main() {
             dots(wrow, pc.aq, ds0, arow, mask, pc.n_in, lane, acc);
             [[unroll]] for (uint b = 0; b < NB; b++) {
                 if (((mask >> b) & 1u) != 0u) {
-                    const float gv = warp_add(acc[0][b]);
-                    const float uv = warp_add(acc[1][b]);
+                    float gv = warp_add(acc[0][b]);
+                    float uv = warp_add(acc[1][b]);
+#ifdef ARES_UNIT
+                    gv *= expert_factor(expert, 0);
+                    uv *= expert_factor(expert, 1);
+#endif
                     if (lane == 0) {
                         precise float h = expert_silu(gv) * uv;
                         hidden[b][in_tile] = h;
@@ -352,7 +365,10 @@ void main() {
         }
         [[unroll]] for (uint b = 0; b < NB; b++) {
             if (((mask >> b) & 1u) != 0u) {
-                const float weight = uintBitsToFloat(record_word(at + 4 + b));
+                float weight = uintBitsToFloat(record_word(at + 4 + b));
+#ifdef ARES_UNIT
+                weight *= expert_factor(expert, 2);
+#endif
                 [[unroll]] for (uint r = 0; r < NR; r++) {
                     precise float sum = acc[r][b] + weight * part[r][b];
                     acc[r][b] = sum;

@@ -424,7 +424,8 @@ impl<B: Gpu> DeviceTower<B> {
                 stream,
                 m.ty,
                 PrefillPath::F16,
-                w,
+                // A projector with factors is refused when its file is read.
+                w.into(),
                 act,
                 y,
                 m.n_in,

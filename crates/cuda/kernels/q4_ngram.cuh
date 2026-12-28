@@ -28,17 +28,18 @@
 // Decodes the fetched table rows: per row of the step the rows of all heads one
 // after the other, each `row_dim` values of type `ty` (a ggml type id) in
 // `row_bytes` bytes, so table row t of the buffer is values t * row_dim ..
-// (t + 1) * row_dim - 1 of `emb`. One thread per value (weight_value.cuh decodes
+// (t + 1) * row_dim - 1 of `emb`, times `factor`. One thread per value (weight_value.cuh decodes
 // it: the real table is IQ4_NL, and the arithmetic is that of the kernel this one
 // replaced, which decoded IQ4_NL alone).
 ARES_KERNEL ares_q4_ngram_decode(const uint8_t* fetched, float* emb, uint32_t ty, uint32_t row_dim,
-                                 uint32_t row_bytes, uint32_t n_values) {
+                                 uint32_t row_bytes, uint32_t n_values, float factor) {
     const uint32_t v = blockIdx.x * blockDim.x + threadIdx.x;
     if (v >= n_values) {
         return;
     }
     const uint32_t table_row = v / row_dim;
-    emb[v] = ares_embed_value(fetched + static_cast<size_t>(table_row) * row_bytes, ty, v - table_row * row_dim);
+    const uint8_t* const row = fetched + static_cast<size_t>(table_row) * row_bytes;
+    emb[v] = ares_embed_value(row, ty, v - table_row * row_dim) * factor;
 }
 
 // The sum of `v` over all threads of the block in f64. `partial` has one

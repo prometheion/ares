@@ -180,7 +180,10 @@ void main() {
             if (n >= pc.n_rows) {
                 continue;
             }
-            const float factor = ldf1(scales + 4 * uint64_t(n));
+            float factor = ldf1(scales + 4 * uint64_t(n));
+#ifdef ARES_UNIT
+            factor *= pc.factor * ARES_UNIT;
+#endif
             [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
                 [[unroll]] for (uint j = 0; j < TM; j++) {
                     const uint m = wt * MT + warp_r * WM + wsir * WSUBM + tiwr * TM + j;

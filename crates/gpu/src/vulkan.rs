@@ -12,7 +12,7 @@ use crate::{ActivationForm, DevicePtr, Gpu, Precision, PrefillChoice, PrefillPat
 use crate::{
     AttendBuffers, AttentionShape, CacheFormat, CacheGeometry, CommitSet, EmbedRows, MergeNorm,
     NormKind, OutputGate, PushSlot, RecurrentShape, RopeParams, SampleBatch, StateFormat, StepDims,
-    WeightLayout, Wire,
+    WeightLayout, WeightPtr, Wire,
 };
 
 /// The Vulkan backend (`ares-vulkan`).
@@ -69,6 +69,14 @@ fn no_far_map(ptr: DevicePtr) -> Result<()> {
 /// An address of the Vulkan layer for one of the facade.
 pub(crate) fn vk(ptr: DevicePtr) -> ares_vulkan::DevicePtr {
     ares_vulkan::DevicePtr::from_raw(ptr.as_raw())
+}
+
+fn vk_weight(w: WeightPtr) -> ares_vulkan::WeightPtr {
+    ares_vulkan::WeightPtr { at: vk(w.at), factor: w.factor }
+}
+
+pub(crate) fn vk_table(table: crate::ExpertTable) -> ares_vulkan::ExpertTable {
+    ares_vulkan::ExpertTable { at: vk(table.at), factors: vk(table.factors) }
 }
 
 /// An address of the facade for one of the Vulkan layer.
@@ -543,7 +551,7 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: WeightPtr,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -556,7 +564,7 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
                 self,
                 stream,
                 ty,
-                vk(w),
+                vk_weight(w),
                 vk(q),
                 vk(y),
                 n_in,
@@ -570,7 +578,7 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: WeightPtr,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -583,7 +591,7 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
                 self,
                 stream,
                 ty,
-                vk(w),
+                vk_weight(w),
                 vk(q),
                 vk(y),
                 n_in,
@@ -696,7 +704,7 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         stream: &Stream,
         ty: GgmlType,
         p: PrefillPath,
-        w: DevicePtr,
+        w: WeightPtr,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -710,7 +718,7 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
                 stream,
                 ty,
                 path(p),
-                vk(w),
+                vk_weight(w),
                 vk(act),
                 vk(y),
                 n_in,
@@ -811,7 +819,7 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         ty: GgmlType,
         l: WeightLayout,
         p: Precision,
-        w: DevicePtr,
+        w: WeightPtr,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -826,7 +834,7 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
                 ty,
                 layout(l),
                 precision(p),
-                vk(w),
+                vk_weight(w),
                 vk(act),
                 vk(y),
                 n_in,
@@ -865,7 +873,7 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
 
 fn choice_back(c: ares_vulkan::PrefillChoice) -> PrefillChoice {
     let ares_vulkan::PrefillChoice { ty, measured, path, probe_ms } = c;
-    PrefillChoice { ty, measured, path: path_back(path), probe_ms }
+    PrefillChoice { ty, measured, path: path_back(path), probe_ms, fp4: None }
 }
 
 fn vk_dims(d: StepDims) -> ares_vulkan::StepDims {
@@ -908,6 +916,7 @@ fn vk_ngram(s: crate::NgramShape) -> ares_vulkan::NgramShape {
         heads: s.heads,
         row_dim: s.row_dim,
         ty: s.ty,
+        factor: s.factor,
         conv_kernel: s.conv_kernel,
         dilation: s.dilation,
     }
@@ -3130,6 +3139,7 @@ mod tests {
             heads: 16,
             row_dim: 128,
             ty: GgmlType::IQ4_NL,
+            factor: 0.5,
             conv_kernel: 4,
             dilation: 3,
         };
@@ -3141,6 +3151,7 @@ mod tests {
                 heads: 16,
                 row_dim: 128,
                 ty: GgmlType::IQ4_NL,
+                factor: 0.5,
                 conv_kernel: 4,
                 dilation: 3,
             }

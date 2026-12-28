@@ -51,6 +51,7 @@ layout(push_constant, std430) uniform Push {
     uint n_in;
     uint n_out;
     uint n_batch;
+    float factor;  // of the matrix, for a type whose matrices have one (fp4_scales.glsl)
 #if ARES_NARROW
     // Where the scales of the first of the rows are: behind the codes of the launch's rows, or of
     // more, of which the launch takes some.
@@ -192,7 +193,10 @@ void main() {
             if (SPEC_BATCH == 0 && b >= pc.n_batch) {
                 break;
             }
-            const float total = warp_add(acc[r][b]);
+            float total = warp_add(acc[r][b]);
+#ifdef ARES_UNIT
+            total *= pc.factor * ARES_UNIT;
+#endif
             if (lane == 0 && row0 + r < pc.n_out) {
                 FloatRef(pc.y + 4 * (uint64_t(b) * pc.n_out + row0 + r)).v[0] = total;
             }

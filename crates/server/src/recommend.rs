@@ -684,7 +684,7 @@ mod tests {
         // (room for the context and the bits), not by the share of experts VRAM and RAM hold.
         let muse = of("muse-glimmer", &machine);
         assert!(muse.quant.is_some(), "{}", muse.why);
-        assert_eq!(muse.quants.len(), 15);
+        assert_eq!(muse.quants.len(), 16);
         assert!(muse.why.contains("bits a weight"), "{}", muse.why);
     }
 

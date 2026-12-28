@@ -21,10 +21,10 @@ use ares_core::GgmlType;
 use ares_quant::act;
 
 use super::timing::time_best;
-use super::{Kernels, PrefillPath, Shape, TYPES, types};
+use super::{Kernels, PrefillPath, Shape, TYPES, check_factor, types};
 use crate::device::Device;
 use crate::error::{Error, Result, check_align};
-use crate::memory::{DeviceBuffer, DevicePtr};
+use crate::memory::{DeviceBuffer, DevicePtr, WeightPtr};
 use crate::module::{Args, Function, Image, Module, image};
 use crate::stream::{Event, Stream};
 
@@ -269,7 +269,7 @@ impl Kernels {
         stream: &Stream,
         ty: GgmlType,
         path: PrefillPath,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -277,6 +277,7 @@ impl Kernels {
         n_rows: u32,
         lent: Lent,
     ) -> Result<()> {
+        let w = w.into();
         let gang = n_rows >= GANG_MIN_ROWS && {
             let choices = self.prefill.gangs.choices.lock().unwrap_or_else(|e| e.into_inner());
             choices
@@ -306,7 +307,7 @@ impl Kernels {
         stream: &Stream,
         ty: GgmlType,
         path: PrefillPath,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -314,6 +315,7 @@ impl Kernels {
         n_rows: u32,
         lent: Lent,
     ) -> Result<bool> {
+        let w = w.into();
         let gangs = &self.prefill.gangs;
         let Some(function) = gangs.kernel(ty, path) else { return Ok(false) };
         if n_in == 0 || !n_in.is_multiple_of(STEP) || n_out == 0 || n_rows == 0 {
@@ -322,7 +324,8 @@ impl Kernels {
         let Some(ring) = ring(path, n_in, n_out, n_rows, gangs.blocks, &lent) else {
             return Ok(false);
         };
-        check_align("weight matrix", w, types::info(ty).map_or(16, |t| t.tile.align))?;
+        check_align("weight matrix", w.at, types::info(ty).map_or(16, |t| t.tile.align))?;
+        check_factor(ty, w.factor)?;
         check_align("prepared activations", act, 16)?;
         check_align("lent memory", lent.at, 16)?;
         check_align("status word", lent.status, 4)?;
@@ -441,7 +444,7 @@ unsafe fn launch(
     stream: &Stream,
     function: &Function,
     path: PrefillPath,
-    w: DevicePtr,
+    w: WeightPtr,
     act: DevicePtr,
     y: DevicePtr,
     (n_in, n_out, n_rows): (u32, u32, u32),
@@ -450,7 +453,7 @@ unsafe fn launch(
     lent: Lent,
 ) -> Result<()> {
     let args = Args::new()
-        .ptr(w)
+        .ptr(w.at)
         .ptr(act)
         .ptr(y)
         .ptr(lent.at.offset(ring.ring_at))
@@ -459,7 +462,8 @@ unsafe fn launch(
         .u32(n_in)
         .u32(n_out)
         .u32(n_rows)
-        .u32(ring.slots);
+        .u32(ring.slots)
+        .f32(w.factor);
     // SAFETY: the argument list matches the ares_gang_* kernels; the ranges are the caller's.
     unsafe {
         function.launch(stream, [blocks, 1, 1], [SHAPE.threads, 1, 1], shared_bytes(path), args)
@@ -694,8 +698,19 @@ mod tests {
                 // Every piece of the first weight tile is claimed already.
                 stream.fill(lent.at.offset(4 * STATE_WORDS), 0x01, 4).unwrap();
                 let shape = (n_in, n_out, rows);
-                launch(&stream, function, path, w.ptr(), act.ptr(), y.ptr(), shape, 4, ring, lent)
-                    .unwrap();
+                launch(
+                    &stream,
+                    function,
+                    path,
+                    w.ptr().into(),
+                    act.ptr(),
+                    y.ptr(),
+                    shape,
+                    4,
+                    ring,
+                    lent,
+                )
+                .unwrap();
                 assert_eq!(said(), GANG_STATUS_STUCK);
                 stream.fill(status.ptr(), 0, 4).unwrap();
                 let ran = kernels

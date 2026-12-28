@@ -1,8 +1,9 @@
 //! Times the fused read of a stream mixer (`Q4Kernels::read_down`, `Q4Kernels::read_up`)
 //! for the weight types its matrices come in, at a few activation rows: each launch alone,
-//! the pair, and the read in one launch (`Q4Kernels::read`), in microseconds and in GB/s of
-//! the bytes of its matrices. Where the read cannot run in one launch on the device, the line
-//! says so; after the rows, what `Q4Kernels::measure_read` (a loader's probe) chooses.
+//! the pair, the read in one launch and the read on the tensor cores (`Q4Kernels::read`), in
+//! microseconds and in GB/s of the bytes of its matrices. Where the device cannot read a mixer in
+//! one launch or on the tensor cores, the line says so or leaves it out; after the rows, what
+//! `Q4Kernels::time_read` (a loader's probe) says.
 //!
 //! The mixers of a model are read one after another and never twice in a step, so the
 //! matrices are walked from a pool larger than any L2 cache and every launch reads its
@@ -12,8 +13,13 @@
 //! ```sh
 //! cargo run --release -p ares-cuda --example mixer_read_bench -- \
 //!     [--device N] [--rows 1,2,4,8] [--shape 4x2560x320] [--inject f32] [--pool-mib 1024] \
-//!     [q8_0 bf16 ...]
+//!     [--prompt 64,512] [q8_0 bf16 ...]
 //! ```
+//!
+//! `--prompt` times the read of a prompt's rows instead, launch by launch: the kernels made for
+//! it (`Q4Kernels::wide_read`, `Kernels::matmul_parts`, `Q4Kernels::wide_squash`, the product of
+//! `up`, `Q4Kernels::wide_mix`) and the chain of the pointwise kernels with a product and a
+//! conversion of its own per matrix.
 //!
 //! `--shape` is the streams, the values of a stream and the rank (Flash-Next's mixers by
 //! default; the 35B's are `4x2048x256`). `inject` is of the type of `down`, as the files have
@@ -23,8 +29,8 @@
 use ares_core::GgmlType;
 use ares_core::ggml_type::ALL_TYPES;
 use ares_cuda::{
-    Device, DeviceBuffer, Event, MixerMatrix, MixerReadShape, Q4Kernels, ReadChoice, Result,
-    Stream, Wait, devices,
+    Device, DeviceBuffer, Event, Kernels, MixerMatrix, MixerReadShape, PrefillPath, Q4Kernels,
+    ReadChoice, Result, Stream, Wait, devices,
 };
 
 const BURST: u32 = 16;
@@ -36,6 +42,7 @@ const DEFAULT_TYPES: &[&str] = &[
 
 fn main() -> Result<()> {
     let mut rows = vec![1u32, 2, 4, 8];
+    let mut prompt: Vec<u32> = Vec::new();
     let mut only_device: Option<u32> = None;
     let mut pool_mib = 1024u64;
     let mut shape = (4u32, 2560u32, 320u32);
@@ -47,6 +54,10 @@ fn main() -> Result<()> {
             "--rows" => {
                 let value = args.next().expect("--rows needs a value");
                 rows = value.split(',').map(|v| v.parse().expect("--rows")).collect();
+            }
+            "--prompt" => {
+                let value = args.next().expect("--prompt needs a value");
+                prompt = value.split(',').map(|v| v.parse().expect("--prompt")).collect();
             }
             "--device" => {
                 only_device = Some(args.next().expect("--device").parse().expect("--device"))
@@ -73,7 +84,10 @@ fn main() -> Result<()> {
             "CUDA{} {} ({} multiprocessors), {} streams of {}, rank {}",
             info.ordinal, info.name, info.multiprocessors, shape.0, shape.1, shape.2
         );
-        for &ty in &types {
+        for &ty in types.iter().filter(|_| !prompt.is_empty()) {
+            bench_prompt(&device, &kernels, ty, shape, &prompt, pool_mib << 20)?;
+        }
+        for &ty in types.iter().filter(|_| prompt.is_empty()) {
             bench(&device, &kernels, ty, f32_inject, shape, &rows, pool_mib << 20)?;
         }
     }
@@ -162,10 +176,10 @@ fn bench(
         matrix_bytes as f64 / 1e6
     );
     let (start, end) = (Event::timed(device)?, Event::timed(device)?);
-    // The "one launch" column takes it wherever it can run; what a loader would choose is
-    // printed after the rows.
+    // The "one launch" and "tensor cores" columns take them wherever they can run; what the
+    // loader's probe says is printed after the rows.
     let shape = MixerReadShape { hc, n, rank, down: ty, inject: Some(inject_ty), up: ty };
-    kernels.keep_read_choice(&shape, ReadChoice::ONE_LAUNCH);
+    let on_tiles = kernels.can_read_in_tiles((hc, n, rank), (ty, Some(inject_ty), ty))?;
     for &rows in rows {
         let launch = |which: u32, at: usize| -> Result<()> {
             // SAFETY: every buffer is of this device and sized for `max_rows` rows of these
@@ -228,16 +242,19 @@ fn bench(
             }
             Ok(())
         };
-        let mut best = [f32::INFINITY; 4];
+        let mut best = [f32::INFINITY; 5];
+        let ways = if on_tiles { 5 } else { 4 };
         for round in 0..=ROUNDS {
-            for (k, best) in best.iter_mut().enumerate() {
+            for (k, best) in best.iter_mut().enumerate().take(ways) {
+                let choice = if k == 4 { ReadChoice::TILES } else { ReadChoice::ONE_LAUNCH };
+                kernels.keep_read_choice(&shape, choice);
                 start.record(&stream)?;
                 for i in 0..BURST as usize {
-                    let which = if k == 3 { 4 } else { k as u32 + 1 };
+                    let which = if k >= 3 { 4 } else { k as u32 + 1 };
                     // Each burst on copies no burst before it read lately: the pair and the
                     // one launch on the copies the launches alone just read would find them
                     // in L2.
-                    launch(which, ((round * 4 + k) * BURST as usize + i) % copies)?;
+                    launch(which, ((round * ways + k) * BURST as usize + i) % copies)?;
                 }
                 end.record(&stream)?;
                 end.synchronize()?;
@@ -248,8 +265,16 @@ fn bench(
         }
         let gb = |bytes: u64, ms: f32| bytes as f64 / (f64::from(ms) * 1e-3) / 1e9;
         let one = kernels.can_read_in_one_launch(rows, (hc, n, rank), (ty, Some(inject_ty), ty))?;
+        let tensor = match on_tiles {
+            true => format!(
+                " | tensor cores {:>7.2} us {:>5.0} GB/s",
+                best[4] * 1e3,
+                gb(2 * matrix_bytes, best[4])
+            ),
+            false => String::new(),
+        };
         println!(
-            "  {rows} rows: down {:>7.2} us {:>5.0} GB/s | up {:>7.2} us {:>5.0} GB/s | both {:>7.2} us {:>5.0} GB/s | one launch {:>7.2} us {:>5.0} GB/s{}",
+            "  {rows} rows: down {:>7.2} us {:>5.0} GB/s | up {:>7.2} us {:>5.0} GB/s | both {:>7.2} us {:>5.0} GB/s | one launch {:>7.2} us {:>5.0} GB/s{}{}",
             best[0] * 1e3,
             gb(matrix_bytes, best[0]),
             best[1] * 1e3,
@@ -259,19 +284,156 @@ fn bench(
             best[3] * 1e3,
             gb(2 * matrix_bytes, best[3]),
             if one { "" } else { " (the two launches)" },
+            tensor,
         );
     }
-    let choice = kernels.measure_read(&shape)?;
-    if choice.us.iter().any(|us| us[1] > 0.0) {
-        let each = choice.us.iter().zip(choice.one_launch).zip(ares_cuda::READ_ROWS);
+    let us = kernels.time_read(&shape)?;
+    let each = us.iter().zip(ares_cuda::READ_ROWS).filter(|(us, _)| us[0] > 0.0);
+    let each: Vec<String> =
+        each.map(|(us, rows)| format!("{rows} rows {:.2} / {:.2} us", us[0], us[1])).collect();
+    if !each.is_empty() {
+        println!("  time_read (two launches / one): {}", each.join(", "));
+    }
+    Ok(())
+}
+
+/// The read of `rows` rows of a prompt: microseconds of every launch, by themselves in bursts,
+/// and of a whole read, on the kernels made for it and on the chain of pointwise ones.
+fn bench_prompt(
+    device: &Device,
+    kernels: &Q4Kernels,
+    ty: GgmlType,
+    (hc, n, rank): (u32, u32, u32),
+    rows: &[u32],
+    pool_bytes: u64,
+) -> Result<()> {
+    let stream = Stream::new(device, 0)?;
+    let tiles = Kernels::load(device)?;
+    let wide = hc * n;
+    let matrix_bytes = ty.bytes_for(u64::from(wide) * u64::from(rank)).unwrap_or(0);
+    if !Q4Kernels::reads_wide(hc, n, rank)
+        || !wide.is_multiple_of(ty.block_values())
+        || !rank.is_multiple_of(ty.block_values())
+    {
+        println!("{}: rows are not whole blocks", ty.name());
+        return Ok(());
+    }
+    let copies = (pool_bytes / (2 * matrix_bytes)).clamp(2, 256) as usize;
+    let matrices = |seed: u64| -> Result<Vec<DeviceBuffer>> {
+        (0..copies)
+            .map(|i| buffer(device, &random_bytes(matrix_bytes, 2 * i as u64 + seed)))
+            .collect()
+    };
+    let (downs, ups) = (matrices(0)?, matrices(1)?);
+    let inject_bytes = ty.bytes_for(u64::from(hc) * u64::from(wide)).unwrap_or(0);
+    let inject = buffer(device, &random_bytes(inject_bytes, 9))?;
+    let most = *rows.iter().max().expect("rows");
+    let zeros = |values: u64| -> Result<DeviceBuffer> {
+        let b = DeviceBuffer::new(device, values * 4)?;
+        b.write(0, &vec![0; (values * 4) as usize])?;
+        Ok(b)
+    };
+    let values = |per_row: u32| zeros(u64::from(most) * u64::from(per_row));
+    let f16 = |per_row: u32| {
+        zeros(Kernels::prefill_activation_bytes(PrefillPath::F16, per_row, most).div_ceil(4))
+    };
+    let (r, norm, out, inj) = (values(wide)?, zeros(u64::from(wide))?, values(n)?, values(hc)?);
+    let (xn, x16, lo, lo16) = (values(wide)?, f16(wide)?, values(rank)?, f16(rank)?);
+    let pieces = Kernels::product_pieces(wide, rank);
+    let (parts, gate, act) = (values(rank * pieces)?, values(wide)?, values(3 * n)?);
+    let (start, end) = (Event::timed(device)?, Event::timed(device)?);
+    println!("{} (a prompt, {pieces} pieces of down, {copies} copies)", ty.name());
+    for &rows in rows {
+        let product = |w: &DeviceBuffer, x: &DeviceBuffer, y: &DeviceBuffer, (i, o): (u32, u32)| {
+            let path = PrefillPath::F16;
+            // SAFETY: as below.
+            unsafe { tiles.matmul(&stream, ty, path, w.ptr(), x.ptr(), y.ptr(), i, o, rows) }
+        };
+        let convert = |x: &DeviceBuffer, to: &DeviceBuffer, width: u32| {
+            let path = PrefillPath::F16;
+            // SAFETY: as below.
+            unsafe {
+                tiles.prepare_prefill_activations(&stream, path, x.ptr(), to.ptr(), width, rows)
+            }
+        };
+        let launch = |which: usize, at: usize| -> Result<()> {
+            let path = PrefillPath::F16;
+            let s = &stream;
+            // SAFETY: every buffer is of this device and sized for the most rows of these shapes;
+            // the matrices are whole.
+            unsafe {
+                match which {
+                    0 => kernels.wide_read(
+                        s,
+                        r.ptr(),
+                        Some((out.ptr(), inj.ptr())),
+                        (norm.ptr(), None, x16.ptr()),
+                        Some((MixerMatrix { ptr: inject.ptr(), ty }, inj.ptr())),
+                        rows,
+                        (hc, n),
+                        1e-6,
+                    ),
+                    1 => {
+                        let (w, x, y) = (downs[at].ptr(), x16.ptr(), parts.ptr());
+                        tiles.matmul_parts(s, ty, path, w, x, y, wide, rank, rows).map(|_| ())
+                    }
+                    2 => {
+                        let from = (parts.ptr(), pieces);
+                        kernels.wide_squash(s, from, lo.ptr(), lo16.ptr(), rows, rank, hc)
+                    }
+                    3 => product(&ups[at], &lo16, &gate, (rank, wide)),
+                    4 => kernels.wide_mix(s, x16.ptr(), gate.ptr(), act.ptr(), rows, hc, n),
+                    5 => kernels.stream_write_norm(
+                        s,
+                        r.ptr(),
+                        out.ptr(),
+                        inj.ptr(),
+                        norm.ptr(),
+                        xn.ptr(),
+                        rows,
+                        hc,
+                        n,
+                        1e-6,
+                    ),
+                    6 => convert(&xn, &x16, wide),
+                    7 => product(&downs[at], &x16, &parts, (wide, rank)),
+                    8 => kernels.squash(s, parts.ptr(), lo.ptr(), rows * rank, hc),
+                    9 => convert(&lo, &lo16, rank),
+                    10 => product(&inject, &x16, &inj, (wide, hc)),
+                    _ => kernels.mix_quant(s, xn.ptr(), gate.ptr(), act.ptr(), rows, hc, n),
+                }
+            }
+        };
+        let time = |list: &[usize]| -> Result<f32> {
+            let mut best = f32::INFINITY;
+            for round in 0..=ROUNDS {
+                start.record(&stream)?;
+                for i in 0..BURST as usize {
+                    for &which in list {
+                        launch(which, (round * BURST as usize + i) % copies)?;
+                    }
+                }
+                end.record(&stream)?;
+                end.synchronize()?;
+                if round > 0 {
+                    best = best.min(end.elapsed_ms_since(&start)? * 1e3 / BURST as f32);
+                }
+            }
+            Ok(best)
+        };
+        let names = ["read", "down", "squash", "up", "mix"];
+        let each = names.iter().enumerate();
         let each: Vec<String> = each
-            .filter(|((us, _), _)| us[1] > 0.0)
-            .map(|((us, one), rows)| {
-                let way = if one { "one" } else { "two" };
-                format!("{rows} rows {way} ({:.2} / {:.2} us)", us[0], us[1])
-            })
-            .collect();
-        println!("  measure_read chooses (two / one): {}", each.join(", "));
+            .map(|(k, name)| Ok(format!("{name} {:.1}", time(&[k])?)))
+            .collect::<Result<_>>()?;
+        println!("  {rows} rows: {} | {:.1} us a read", each.join(", "), time(&[0, 1, 2, 3, 4])?);
+        let names = ["norm", "copy", "down", "squash", "copy", "inject", "mix"];
+        let each = names.iter().enumerate();
+        let each: Vec<String> = each
+            .map(|(k, name)| Ok(format!("{name} {:.1}", time(&[k + 5])?)))
+            .collect::<Result<_>>()?;
+        let whole = time(&[5, 6, 7, 8, 9, 3, 6, 10, 11])?;
+        println!("    pointwise: {} | {whole:.1} us a read", each.join(", "));
     }
     Ok(())
 }

@@ -27,6 +27,9 @@ pub(super) struct Forms {
     pub(super) batched: bool,
     /// f16, at `act_h`.
     pub(super) f16: bool,
+    /// Two terms of FP4, at `act_h`: alone, for a group whose every matrix takes the FP4 product
+    /// (`Kernels::takes_fp4`).
+    pub(super) fp4: bool,
 }
 
 /// What a merge has prepared of an input already.
@@ -94,6 +97,12 @@ impl<B: Gpu> Part<B> {
     pub(super) fn forms(&self, mats: &[&Mat], n: u32) -> Result<Forms, ModelError> {
         let batched = self.in_batches(mats, n);
         let mut forms = Forms { batched, ..Forms::default() };
+        let takes_fp4 =
+            |m: &&Mat| m.layout == WeightLayout::File && self.kernels.takes_fp4(m.ty, m.n_in, n);
+        if !batched && self.opts.precision == Precision::Fast && mats.iter().all(takes_fp4) {
+            forms.fp4 = !mats.is_empty();
+            return Ok(forms);
+        }
         for m in mats {
             match m.layout {
                 WeightLayout::Device => forms.f16 = true,
@@ -145,7 +154,7 @@ impl<B: Gpu> Part<B> {
         have: Prepared,
     ) -> Result<(), ModelError> {
         let forms = self.forms(mats, n)?;
-        self.batched.set(forms.batched);
+        self.prepared_for(forms);
         let (act_q, act_h) = (self.at(self.s.act_q), self.at(self.s.act_h));
         let rows = if have.int8 {
             // The f32 copy at the end of the quantized layout.
@@ -154,7 +163,9 @@ impl<B: Gpu> Part<B> {
         } else {
             x
         };
-        if (forms.batched && (have.int8 || have.f16)) || (forms.int8 && have.f16 && !have.int8) {
+        if (forms.batched && (have.int8 || have.f16))
+            || ((forms.int8 || forms.fp4) && have.f16 && !have.int8)
+        {
             return Err(invalid(
                 "a merge prepared activations in another form than the half block reads",
             ));
@@ -192,8 +203,17 @@ impl<B: Gpu> Part<B> {
                     n,
                 )?;
             }
+            if forms.fp4 {
+                self.kernels.prepare_fp4(stream, rows, act_h, n_in, n)?;
+            }
         }
         Ok(())
+    }
+
+    /// Notes what the products that follow read.
+    fn prepared_for(&self, forms: Forms) {
+        self.batched.set(forms.batched);
+        self.fp4.set(forms.fp4);
     }
 
     /// The gated norm of the output `o` of a recurrent block with the gate
@@ -214,7 +234,7 @@ impl<B: Gpu> Part<B> {
     ) -> Result<(), ModelError> {
         let shape = r.shape;
         let form = self.forms(&[&r.out], n)?;
-        self.batched.set(form.batched);
+        self.prepared_for(form);
         let weight = self.w.at(r.ssm_norm);
         // An adapted output projection reads the gated norm's f32 values as its low-rank
         // delta's input; the fused kernels write them too when this matrix is adapted.
@@ -257,8 +277,8 @@ impl<B: Gpu> Part<B> {
                 )?;
             }
             // More heads than the fused kernel for f16 keeps: converted from
-            // the copy the quantizing one left.
-            if form.f16 {
+            // the copy the quantizing one left. So are the rows of FP4 products.
+            if form.f16 || form.fp4 {
                 let have = Prepared { int8: true, f16: false };
                 self.prepare(stream, o, shape.value_dim(), n, &[&r.out], have)?;
             }
@@ -283,7 +303,7 @@ impl<B: Gpu> Part<B> {
         down: &Mat,
     ) -> Result<(), ModelError> {
         let forms = self.forms(&[down], n)?;
-        self.batched.set(forms.batched);
+        self.prepared_for(forms);
         // SAFETY: the scratch holds either form of the widest input for the
         // most rows.
         unsafe {
@@ -302,8 +322,8 @@ impl<B: Gpu> Part<B> {
                 )?;
             }
             // A wider row than the fused kernel for f16 keeps: converted from
-            // the copy the quantizing one left.
-            if forms.f16 {
+            // the copy the quantizing one left. So are the rows of FP4 products.
+            if forms.f16 || forms.fp4 {
                 let have = Prepared { int8: true, f16: false };
                 self.prepare(stream, gate, inner, n, &[down], have)?;
             }
@@ -416,7 +436,21 @@ impl<B: Gpu> Part<B> {
             }
             return Ok(());
         }
-        if self.batched.get() {
+        if self.fp4.get() {
+            // SAFETY: the matrix is in the arena as the file stores it, the rows were prepared for
+            // this product.
+            unsafe {
+                self.kernels.product_fp4(
+                    stream,
+                    w,
+                    self.at(self.s.act_h),
+                    y,
+                    m.n_in,
+                    m.n_out,
+                    n,
+                )?;
+            }
+        } else if self.batched.get() {
             for (first, rows, act) in self.act_ranges(true, m.n_in, n) {
                 let at = y.offset(u64::from(first) * u64::from(m.n_out) * 4);
                 // SAFETY: the activations were prepared for this path and the range is

@@ -12,9 +12,9 @@ use crate::{
     PrefillPath, Result,
 };
 use crate::{
-    AttendBuffers, AttentionShape, CacheFormat, CacheGeometry, CommitSet, EmbedRows, MergeNorm,
-    NormKind, OutputGate, PushSlot, RecurrentShape, RopeParams, SampleBatch, StateFormat, StepDims,
-    WeightLayout, Wire,
+    AttendBuffers, AttentionShape, CacheFormat, CacheGeometry, CommitSet, EmbedRows, ExpertTable,
+    MergeNorm, NormKind, OutputGate, PushSlot, RecurrentShape, RopeParams, SampleBatch,
+    StateFormat, StepDims, WeightLayout, WeightPtr, Wire,
 };
 
 /// The CUDA backend (`ares-cuda`).
@@ -490,7 +490,7 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: WeightPtr,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -505,7 +505,7 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: WeightPtr,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -583,12 +583,44 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         }?)
     }
 
+    fn takes_fp4(&self, ty: GgmlType, n_in: u32, n_rows: u32) -> bool {
+        ares_cuda::Kernels::takes_fp4(self, ty, n_in, n_rows)
+    }
+
+    unsafe fn prepare_fp4(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        out: DevicePtr,
+        n_in: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::prepare_fp4(self, stream, x, out, n_in, n_rows) }?)
+    }
+
+    unsafe fn product_fp4(
+        &self,
+        stream: &Stream,
+        w: WeightPtr,
+        act: DevicePtr,
+        y: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::Kernels::product_fp4(self, stream, w, act, y, n_in, n_out, n_rows)
+        }?)
+    }
+
     unsafe fn matmul(
         &self,
         stream: &Stream,
         ty: GgmlType,
         path: PrefillPath,
-        w: DevicePtr,
+        w: WeightPtr,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -601,12 +633,48 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         }?)
     }
 
+    fn product_pieces(n_in: u32, n_out: u32) -> u32 {
+        ares_cuda::Kernels::product_pieces(n_in, n_out)
+    }
+
+    unsafe fn matmul_parts(
+        &self,
+        stream: &Stream,
+        ty: GgmlType,
+        path: PrefillPath,
+        w: WeightPtr,
+        act: DevicePtr,
+        parts: DevicePtr,
+        n_in: u32,
+        n_out: u32,
+        n_rows: u32,
+    ) -> Result<u32> {
+        // SAFETY: as above.
+        Ok(unsafe {
+            ares_cuda::Kernels::matmul_parts(
+                self, stream, ty, path, w, act, parts, n_in, n_out, n_rows,
+            )
+        }?)
+    }
+
+    unsafe fn sum_pieces(
+        &self,
+        stream: &Stream,
+        parts: DevicePtr,
+        y: DevicePtr,
+        values: u32,
+        pieces: u32,
+    ) -> Result<()> {
+        // SAFETY: as above.
+        Ok(unsafe { ares_cuda::Kernels::sum_pieces(self, stream, parts, y, values, pieces) }?)
+    }
+
     unsafe fn matmul_lent(
         &self,
         stream: &Stream,
         ty: GgmlType,
         path: PrefillPath,
-        w: DevicePtr,
+        w: WeightPtr,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -702,7 +770,7 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         ty: GgmlType,
         layout: WeightLayout,
         precision: Precision,
-        w: DevicePtr,
+        w: WeightPtr,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
@@ -739,6 +807,10 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
 
     fn measure_prefill_path(&self, ty: GgmlType) -> Result<PrefillChoice> {
         Ok(ares_cuda::Kernels::measure_prefill_path(self, ty)?)
+    }
+
+    fn measure_fp4(&self, ty: GgmlType) -> Result<PrefillChoice> {
+        Ok(ares_cuda::Kernels::measure_fp4(self, ty)?)
     }
 }
 
@@ -2646,7 +2718,7 @@ impl crate::ExpertKernels<Cuda> for ares_cuda::ExpertKernels {
         stream: &Stream,
         shape: &crate::ExpertShape,
         pool: DevicePtr,
-        slot_table: DevicePtr,
+        slot_table: ExpertTable,
         far: Option<DevicePtr>,
         record: DevicePtr,
         act: DevicePtr,
@@ -2710,7 +2782,7 @@ impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
         shape: &crate::ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: ExpertTable,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
@@ -2729,7 +2801,7 @@ impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
         shape: &crate::ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: ExpertTable,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
@@ -2781,7 +2853,7 @@ impl crate::ExpertRowKernels<Cuda> for ares_cuda::ExpertRowKernels {
         shape: &crate::ExpertShape,
         n_rows: u32,
         tile: u32,
-        addresses: DevicePtr,
+        addresses: ExpertTable,
         plan: DevicePtr,
         act: DevicePtr,
         hidden: DevicePtr,
@@ -2829,6 +2901,57 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         Ok(unsafe {
             ares_cuda::Q4Kernels::stream_norm(self, stream, r, norm, xn, rows, hc, n, eps)
         }?)
+    }
+
+    fn reads_wide(hc: u32, n: u32, rank: u32) -> bool {
+        ares_cuda::Q4Kernels::reads_wide(hc, n, rank)
+    }
+
+    unsafe fn wide_read(
+        &self,
+        stream: &Stream,
+        r: DevicePtr,
+        write: Option<(DevicePtr, DevicePtr)>,
+        norm: (DevicePtr, Option<DevicePtr>, DevicePtr),
+        inject: Option<(crate::MixerMatrix, DevicePtr)>,
+        rows: u32,
+        sizes: (u32, u32),
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::wide_read`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::wide_read(self, stream, r, write, norm, inject, rows, sizes, eps)
+        }?)
+    }
+
+    unsafe fn wide_squash(
+        &self,
+        stream: &Stream,
+        parts: (DevicePtr, u32),
+        lo: DevicePtr,
+        lo16: DevicePtr,
+        rows: u32,
+        rank: u32,
+        hc: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::wide_squash`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::wide_squash(self, stream, parts, lo, lo16, rows, rank, hc)
+        }?)
+    }
+
+    unsafe fn wide_mix(
+        &self,
+        stream: &Stream,
+        x16: DevicePtr,
+        gate: DevicePtr,
+        act: DevicePtr,
+        rows: u32,
+        hc: u32,
+        n: u32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::wide_mix`.
+        Ok(unsafe { ares_cuda::Q4Kernels::wide_mix(self, stream, x16, gate, act, rows, hc, n) }?)
     }
 
     unsafe fn stream_write(
@@ -2951,8 +3074,8 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         }?)
     }
 
-    fn measure_read(&self, shape: &crate::MixerReadShape) -> Result<crate::ReadChoice> {
-        Ok(ares_cuda::Q4Kernels::measure_read(self, shape)?)
+    fn measure_read(&self, shape: &crate::MixerReadShape, f16: bool) -> Result<crate::ReadChoice> {
+        Ok(ares_cuda::Q4Kernels::measure_read(self, shape, f16)?)
     }
 
     fn read_choices(&self) -> Vec<(crate::MixerReadShape, crate::ReadChoice)> {

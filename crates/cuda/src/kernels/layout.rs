@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 use ares_core::GgmlType;
 
 use super::timing::time_best;
-use super::{DEFAULT_SHARED, Kernels, MAX_BATCH, Precision, PrefillPath, types};
+use super::{DEFAULT_SHARED, Kernels, MAX_BATCH, Precision, PrefillPath, check_factor, types};
 use crate::device::Device;
 use crate::error::{Error, Result, check_align};
-use crate::memory::{DeviceBuffer, DevicePtr};
+use crate::memory::{DeviceBuffer, DevicePtr, WeightPtr};
 use crate::module::{Args, Function, Module};
 use crate::stream::{Event, Stream};
 
@@ -598,13 +598,14 @@ impl Kernels {
         ty: GgmlType,
         layout: WeightLayout,
         precision: Precision,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
         n_out: u32,
         n_rows: u32,
     ) -> Result<()> {
+        let w = w.into();
         match layout {
             WeightLayout::File => match self.file_path(ty, precision, n_rows)? {
                 // SAFETY: the caller's guarantee is the one of the decode kernels.
@@ -614,15 +615,18 @@ impl Kernels {
                     self.matmul(stream, ty, path, w, act, y, n_in, n_out, n_rows)
                 },
             },
+            // No type whose matrices have a factor has a device layout.
             WeightLayout::Device if n_rows <= FEW_ROWS => {
+                check_factor(ty, w.factor)?;
                 let plan = self.few_plan(ty, n_out, n_in)?.for_rows(n_rows);
                 // SAFETY: the caller's guarantee.
-                unsafe { self.few_launch(stream, ty, plan, w, act, y, n_in, n_out, n_rows) }
+                unsafe { self.few_launch(stream, ty, plan, w.at, act, y, n_in, n_out, n_rows) }
             }
             WeightLayout::Device => {
+                check_factor(ty, w.factor)?;
                 let shape = self.layout_table(ty)?.shape(precision, n_rows);
                 // SAFETY: the caller's guarantee.
-                unsafe { self.layout_launch(stream, ty, shape, w, act, y, n_in, n_out, n_rows) }
+                unsafe { self.layout_launch(stream, ty, shape, w.at, act, y, n_in, n_out, n_rows) }
             }
         }
     }

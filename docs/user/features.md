@@ -10,7 +10,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | | Qwen3.8 27B (`qwen35`) and Muse Glimmer 1.5 30B (`muse-glimmer`), dense | Flash-Next and Qwen4 35B-A3B (`qwen4exp`, mixtures of experts) |
 | --- | --- | --- |
 | Placements | one card, tensor split, layer split | one card, split by layers, both cards on every layer; the second card's role (experts only, or also a share of the dense parts) measured at the first load and kept per model, cards, driver and binary ([hardware.md](hardware.md#the-roles-of-the-cards)) |
-| Weight types | all 28 GGUF types; the per-matrix scales of NVFP4 and FP8 files must be 1 ([models.md](models.md#weight-types)) | all 28, in every tensor; the same for those scales |
+| Weight types | all 28 GGUF types; the scales of NVFP4 files are applied ([models.md](models.md#weight-types)) | all 28, in every tensor; the same for those scales |
 | K and V | `f16`, `q8` to `q4`, K and V apart (`--kv`) | the same; the MTP block's in `q4` |
 | The indexer's pooled keys | none (full attention) | `f16` |
 | Larger than VRAM | no | experts in VRAM slots, a RAM tier and on the SSD |
@@ -20,7 +20,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | DFlash2 drafts | chains or best-first draft trees, in every placement | chains or best-first draft trees, one card or both cards on every layer |
 | Prompt cache | RAM and SSD levels | RAM and SSD levels; its RAM is what the expert tier leaves |
 | Images | with `--mmproj`; Muse Glimmer through its own projector; video is refused by name | with `--mmproj`; a dense Qwen4 too |
-| N-gram table from another file | `--ngram-table` reads the 35B's table in BF16, Q8_0, Q5_1 or IQ4_NL from a file or, by type, one that is fetched in place of the quant's own; a quant without its second file runs ([models.md](models.md#the-35bs-n-gram-table-from-another-file)) | the same (Qwen4 35B-A3B) |
+| N-gram table from another file | `--ngram-table` reads the 35B's table in BF16, FP8, Q8_0, Q5_1 or IQ4_NL from a file or, by type, one that is fetched in place of the quant's own; a quant without its second file runs ([models.md](models.md#the-35bs-n-gram-table-from-another-file)) | the same (Qwen4 35B-A3B) |
 | Vulkan (AMD and every other GPU CUDA does not run; Intel and integrated GPUs tried on one device; `--backend vulkan`) | one card or split by layers; the MTP block and DFlash2, images with `--mmproj`; no tensor split | one card, or split by layers over NVIDIA cards; K and V in RAM, the MTP block and DFlash2, images with `--mmproj`; no tensor split ([hardware.md](hardware.md#vulkan)) |
 | AMD cards through HIP (`--backend hip`) | for testers: ran right on one RX 9070 XT; one card or split ([hardware.md](hardware.md#amd-cards-through-hip)) | the same; one card or split by layers |
 | LoRA adapters | llama.cpp GGUF adapters (`--lora`, `--lora-scaled`), scales per request (`lora`) or by `/lora-adapters`; dense projections, stream mixers, shared experts, the output head and the token embedding ([options.md](options.md#lora-adapters)); routed experts, the router, convolution taps, the n-gram table and the MTP block are refused by name | the same |

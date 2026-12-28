@@ -16,7 +16,7 @@ use ares_core::GgmlType;
 
 use crate::device::Device;
 use crate::error::{Error, Result};
-use crate::memory::DevicePtr;
+use crate::memory::{DevicePtr, WeightPtr};
 use crate::module::{Args, Function, Module};
 use crate::prefill::{Precision, Prefill, PrefillFamily, PrefillPath};
 use crate::stream::Stream;
@@ -452,7 +452,7 @@ impl Kernels {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         x: DevicePtr,
         scratch: DevicePtr,
         y: DevicePtr,
@@ -460,6 +460,7 @@ impl Kernels {
         n_out: u32,
         n_rows: u32,
     ) -> Result<()> {
+        let w = w.into();
         let mut done = 0;
         while done < n_rows {
             let n = (n_rows - done).min(MAX_BATCH);
@@ -503,13 +504,14 @@ impl Kernels {
         stream: &Stream,
         ty: GgmlType,
         path: PrefillPath,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         act: DevicePtr,
         y: DevicePtr,
         n_in: u32,
         n_out: u32,
         n_rows: u32,
     ) -> Result<()> {
+        let w = w.into();
         if path == PrefillPath::Int8 && self.decodes_runs(ty)? {
             let (quantized, limit) = (self.quantized()?, self.grid_limit());
             // SAFETY: the caller's guarantee is the one of the function it forwards to.
@@ -550,13 +552,14 @@ impl Kernels {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
         n_out: u32,
         n_batch: u32,
     ) -> Result<()> {
+        let w = w.into();
         let limit = self.grid_limit();
         // SAFETY: the caller's guarantee is the one of the function it forwards to.
         unsafe { self.quantized()?.matvec_exact(stream, ty, w, q, y, n_in, n_out, n_batch, limit) }
@@ -586,13 +589,14 @@ impl Kernels {
         &self,
         stream: &Stream,
         ty: GgmlType,
-        w: DevicePtr,
+        w: impl Into<WeightPtr>,
         q: DevicePtr,
         y: DevicePtr,
         n_in: u32,
         n_out: u32,
         n_batch: u32,
     ) -> Result<()> {
+        let w = w.into();
         let limit = self.0.device.physical().max_work_group_count[0];
         // SAFETY: the caller's guarantee is the one of the function it forwards to.
         unsafe { self.quantized()?.matvec(stream, ty, w, q, y, n_in, n_out, n_batch, limit) }

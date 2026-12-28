@@ -60,7 +60,8 @@ impl<B: Gpu> Part<B> {
     }
 
     fn mixer_weights(&self, m: &StreamMixerW, inject: bool) -> MixerWeights {
-        let matrix = |m: &Mat| MixerMatrix { ptr: self.w.mat(m), ty: m.ty };
+        // A mixer has no factors ([`Table::plain`](crate::files)).
+        let matrix = |m: &Mat| MixerMatrix { ptr: self.w.mat(m).at, ty: m.ty };
         MixerWeights {
             norm: self.w.at(m.norm),
             down: matrix(&m.down),
