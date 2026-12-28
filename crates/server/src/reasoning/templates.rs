@@ -492,7 +492,7 @@ fn qwen4s_efforts_reach_its_template_as_the_server_plans_them() {
     let Some(rig) = qwen4() else { return };
     let chat = ares_model::chat::chat_format(&rig.tokenizer, &rig.options(true));
     let format: ThinkingFormat = chat.thinking.expect(rig.name);
-    assert_eq!(format.refused_efforts, ["minimal", "medium"]);
+    assert_eq!(format.refused_efforts, ["minimal", "medium", "max"]);
     assert_eq!(effort_levels(&format), ["low", "high", "xhigh"]);
     let render = |asked: &str| {
         let mut variables = rig.options(true).variables;
