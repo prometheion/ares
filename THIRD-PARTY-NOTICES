@@ -277,7 +277,8 @@ SOFTWARE.
 Basalt
 ------
 https://github.com/jesdga95/basalt (commit d2a53006a478aa7a7ba381614dcca81b746db464,
-and 14a54d72362ff3c92d15acc19fd3054cf20bc3b6 for fp4.cuh and q4_prompt.cuh)
+and 14a54d72362ff3c92d15acc19fd3054cf20bc3b6 for fp4.cuh, q4_prompt.cuh and
+layer_streams.cuh)
 
 Used in: crates/cuda/kernels/layer_delta_chunk.cuh (the gated delta rule of
 prompts in chunks of 16 rows on the tensor cores: the preparation of a chunk's

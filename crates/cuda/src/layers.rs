@@ -731,6 +731,21 @@ pub enum DeltaPath {
     Chunks { min_rows: u32, stripe: u32 },
 }
 
+/// A read of a residual whose streams are mixed by constants ([`LayerKernels::stream_step`]).
+#[derive(Clone, Copy, Debug)]
+pub struct StreamRead {
+    /// What the sum takes of each stream (`hc` f32).
+    pub read: DevicePtr,
+    /// The weights of the RMS norm behind the sum (`n` f32).
+    pub norm: DevicePtr,
+    /// Where the rows go, as activations (`Kernels::quantize_activations`).
+    pub act: DevicePtr,
+}
+
+/// The most streams [`LayerKernels::stream_step`] takes (`ARES_STREAMS_MAX`), and the widest rows.
+const STREAMS_MAX: u32 = 4;
+const STREAMS_MAX_WIDTH: u32 = 8192;
+
 /// The layer kernels on one device.
 #[derive(Clone, Debug)]
 pub struct LayerKernels {
@@ -751,6 +766,7 @@ pub struct LayerKernels {
     merge_push2: Function,
     conv_window: Function,
     conv_commit: Function,
+    stream_step: Function,
     delta: DeltaKernels,
 }
 
@@ -809,6 +825,7 @@ impl LayerKernels {
             merge_push2: module.function("ares_merge_push2")?,
             conv_window: module.function("ares_conv_window")?,
             conv_commit: module.function("ares_conv_commit")?,
+            stream_step: module.function("ares_stream_step")?,
             delta,
         })
     }
@@ -1566,6 +1583,72 @@ impl LayerKernels {
                 state_slot_stride,
             )
         }
+    }
+
+    /// The step between two halves of a layer whose residual has streams mixed by constants: the
+    /// write of a half's output `update` into the `streams` (`h[s] = keep[s] * h[s] + write[s] * u`,
+    /// with `keep` and then `write` at the second address), then up to two reads of them,
+    /// `rms(sum_s read[s] * h[s]) * norm`, as activations. `streams` has `rows` rows of `hc`
+    /// streams of `n` f32 values and is written in place.
+    ///
+    /// # Safety
+    ///
+    /// `streams` must address `rows * hc * n` f32 values and the update `rows * n`, both 16-byte
+    /// aligned, its weights `2 * hc`; of every read the weights `hc`, the norm `n` values (16-byte
+    /// aligned) and the activations the bytes of `Kernels::quantize_activations` for `rows` rows of
+    /// `n` values, all on the stream's device.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn stream_step(
+        &self,
+        stream: &Stream,
+        streams: DevicePtr,
+        write: Option<(DevicePtr, DevicePtr)>,
+        reads: &[StreamRead],
+        rows: u32,
+        (hc, n): (u32, u32),
+        eps: f32,
+    ) -> Result<()> {
+        if hc == 0
+            || hc > STREAMS_MAX
+            || n == 0
+            || !n.is_multiple_of(32)
+            || n > STREAMS_MAX_WIDTH
+            || reads.len() > 2
+        {
+            return Err(invalid(
+                "stream step",
+                format!(
+                    "{} reads of {hc} streams of {n} values (two of {STREAMS_MAX} of \
+                     {STREAMS_MAX_WIDTH}, a multiple of 32)",
+                    reads.len()
+                ),
+            ));
+        }
+        check_align("streams", streams, 16)?;
+        if let Some((update, _)) = write {
+            check_align("the update of the streams", update, 16)?;
+        }
+        for read in reads {
+            check_align("the norm of a read of the streams", read.norm, 16)?;
+            check_align("the rows of a read of the streams", read.act, 16)?;
+        }
+        if rows == 0 || (write.is_none() && reads.is_empty()) {
+            return Ok(());
+        }
+        let (update, by) = write.unwrap_or((DevicePtr::NULL, DevicePtr::NULL));
+        let mut args = Args::new().ptr(streams).ptr(update).ptr(by);
+        for i in 0..2 {
+            let (read, norm, act) =
+                reads.get(i).map_or((DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL), |r| {
+                    (r.read, r.norm, r.act)
+                });
+            args = args.ptr(read).ptr(norm).ptr(act);
+        }
+        let args = args.u32(rows).u32(hc).u32(n).f32(eps);
+        // A thread for every four values of a row, up to a block's.
+        let threads = (n / 4).next_multiple_of(32).min(1024);
+        // SAFETY: the argument list matches ares_stream_step.
+        unsafe { self.stream_step.launch(stream, [rows, 1, 1], [threads, 1, 1], 0, args) }
     }
 
     /// The gated norm of the recurrent block followed by the quantization of

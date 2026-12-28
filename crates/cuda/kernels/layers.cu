@@ -11,6 +11,7 @@
 #include "layer_delta.cuh"
 #include "layer_act_f16.cuh"
 #include "layer_merge.cuh"
+#include "layer_streams.cuh"
 
 // The delta rule for the head width of both architectures (128): two lanes per
 // row of the matrix (64 values each in registers), 64 rows per block, 16 rows
