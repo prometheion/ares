@@ -13,8 +13,8 @@ use crate::{
 };
 use crate::{
     AttendBuffers, AttentionShape, CacheFormat, CacheGeometry, CommitSet, EmbedRows, ExpertTable,
-    MergeNorm, NormKind, OutputGate, PushSlot, RecurrentShape, RopeParams, SampleBatch,
-    StateFormat, StepDims, WeightLayout, WeightPtr, Wire,
+    GatedNorm, MergeNorm, NormKind, PushSlot, RecurrentShape, RopeParams, SampleBatch, StateFormat,
+    StepDims, StreamRead, WeightLayout, WeightPtr, Wire,
 };
 
 /// The CUDA backend (`ares-cuda`).
@@ -961,7 +961,7 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         dims: StepDims,
         shape: RecurrentShape,
         l2_eps: Option<f32>,
-        qkv: DevicePtr,
+        qkv: (DevicePtr, Option<u32>),
         taps: DevicePtr,
         conv_state: DevicePtr,
         conv_slot_stride: u64,
@@ -1072,7 +1072,7 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         dims: StepDims,
         shape: RecurrentShape,
         which: CommitSet,
-        qkv: DevicePtr,
+        qkv: (DevicePtr, Option<u32>),
         conv_state: DevicePtr,
         conv_slot_stride: u64,
     ) -> Result<()> {
@@ -1099,7 +1099,7 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         dims: StepDims,
         shape: RecurrentShape,
         format: StateFormat,
-        qkv: DevicePtr,
+        qkv: (DevicePtr, Option<u32>),
         kv: DevicePtr,
         alpha: DevicePtr,
         beta_in: DevicePtr,
@@ -1133,13 +1133,31 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         }?)
     }
 
+    unsafe fn stream_step(
+        &self,
+        stream: &Stream,
+        streams: DevicePtr,
+        write: Option<(DevicePtr, DevicePtr)>,
+        reads: &[StreamRead],
+        rows: u32,
+        sizes: (u32, u32),
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller's guarantee is the one of the call it forwards to.
+        Ok(unsafe {
+            ares_cuda::LayerKernels::stream_step(
+                self, stream, streams, write, reads, rows, sizes, eps,
+            )
+        }?)
+    }
+
     unsafe fn gated_norm_quant(
         &self,
         stream: &Stream,
-        gate: OutputGate,
+        norm: GatedNorm,
         o: DevicePtr,
         z: DevicePtr,
-        weight: DevicePtr,
+        weight: (DevicePtr, u32),
         act: DevicePtr,
         items: u32,
         width: u32,
@@ -1149,7 +1167,7 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
             ares_cuda::LayerKernels::gated_norm_quant(
-                self, stream, gate, o, z, weight, act, items, width, eps, f32_out,
+                self, stream, norm, o, z, weight, act, items, width, eps, f32_out,
             )
         }?)
     }
@@ -1172,10 +1190,10 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
     unsafe fn gated_norm_f16(
         &self,
         stream: &Stream,
-        gate: OutputGate,
+        norm: GatedNorm,
         o: DevicePtr,
         z: DevicePtr,
-        weight: DevicePtr,
+        weight: (DevicePtr, u32),
         act: DevicePtr,
         n_rows: u32,
         n_heads: u32,
@@ -1186,7 +1204,7 @@ impl crate::LayerKernels<Cuda> for ares_cuda::LayerKernels {
         // SAFETY: the caller's guarantee is the one of the call it forwards to.
         Ok(unsafe {
             ares_cuda::LayerKernels::gated_norm_f16(
-                self, stream, gate, o, z, weight, act, n_rows, n_heads, width, eps, f32_out,
+                self, stream, norm, o, z, weight, act, n_rows, n_heads, width, eps, f32_out,
             )
         }?)
     }

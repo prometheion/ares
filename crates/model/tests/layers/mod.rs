@@ -8,14 +8,17 @@
 
 use ares_core::{Activation, GgmlType};
 use ares_gguf::Gguf;
-use ares_model::qwen35::reference::pieces::{conv_silu, delta_step, l2_norm, sigmoid, softplus};
+use ares_model::nemochonk::reference::pieces::{
+    delta_product, rms_norm, stream_read, stream_write,
+};
+use ares_model::qwen35::reference::pieces::{conv_silu, l2_norm, sigmoid, softplus};
 use ares_model::qwen35::weights::{Matrix, Mixer};
 use ares_model::qwen35::{Config, LogitRows, Reference, SequenceState, StateStorage, Weights};
 use ares_quant::act;
 
 use super::backend::{
-    CommitSet, DeviceBuffer, DevicePtr, LayerKernels, OutputGate, RecurrentShape, Segment,
-    StateFormat, StepRecord,
+    CommitSet, DeviceBuffer, DevicePtr, GatedNorm, LayerKernels, OutputGate, RecurrentShape,
+    Segment, StateFormat, StepRecord, StreamRead,
 };
 use super::{
     CHUNK_LIMIT, Chain, F16_OUTPUT_LIMIT, Gpu, Mode, ROUNDED_EVERY_ROW, add_residual, chunked_from,
@@ -83,7 +86,7 @@ struct Params {
 /// The kept inputs of a window, as the reference computes them.
 struct RefWindow {
     q: Vec<f32>,
-    kv: Vec<f32>, // [row][key_dim + value_dim]: k^ then v
+    kv: Vec<f32>, // [row][kv_dim]: k^ of every update, then v of every update
     g: Vec<f32>,
     beta: Vec<f32>,
     out: Vec<f32>,
@@ -99,61 +102,83 @@ fn ref_window(
     storage: StateStorage,
 ) -> RefWindow {
     let sh = &p.shape;
-    let (dk, nv, nk) = (sh.head_dim as usize, sh.n_v_heads as usize, sh.n_k_heads as usize);
+    let (dk, nv) = (sh.head_dim as usize, sh.n_v_heads as usize);
     let (kd, vd, cd, kk) = (
         sh.key_dim() as usize,
         sh.value_dim() as usize,
         sh.conv_dim() as usize,
         sh.conv_kernel as usize - 1,
     );
+    let (normed, kvd, nb) = (sh.norm_dim() as usize, sh.kv_dim() as usize, sh.beta_dim() as usize);
     let mixed = conv_silu(&p.taps, kk, &seq.window, qkv, cd, n);
     let mut q = vec![0.0f32; n * kd];
-    let mut kv = vec![0.0f32; n * (kd + vd)];
+    let mut kv = vec![0.0f32; n * kvd];
     for t in 0..n {
         let row = &mixed[t * cd..(t + 1) * cd];
-        for h in 0..nk {
-            l2_norm(&row[h * dk..(h + 1) * dk], 1e-6, &mut q[t * kd + h * dk..][..dk]);
-            l2_norm(
-                &row[kd + h * dk..kd + (h + 1) * dk],
-                1e-6,
-                &mut kv[t * (kd + vd) + h * dk..][..dk],
-            );
+        let (q, kv) = (&mut q[t * kd..][..kd], &mut kv[t * kvd..][..kvd]);
+        for (from, to) in row[..kd].chunks_exact(dk).zip(q.chunks_exact_mut(dk)) {
+            l2_norm(from, 1e-6, to);
         }
-        kv[t * (kd + vd) + kd..(t + 1) * (kd + vd)].copy_from_slice(&row[2 * kd..]);
+        for (from, to) in row[kd..normed].chunks_exact(dk).zip(kv.chunks_exact_mut(dk)) {
+            l2_norm(from, 1e-6, to);
+        }
+        kv[normed - kd..].copy_from_slice(&row[normed..]);
     }
     let mut g = vec![0.0f32; n * nv];
-    let mut beta = vec![0.0f32; n * nv];
     for t in 0..n {
         for h in 0..nv {
             g[t * nv + h] = (softplus(f64::from(alpha[t * nv + h]) + f64::from(p.dt_bias[h]))
                 * f64::from(p.ssm_a[h])) as f32;
-            beta[t * nv + h] = sigmoid(f64::from(beta_in[t * nv + h])) as f32;
         }
     }
+    let beta = beta_in[..n * nb].iter().map(|v| sigmoid(f64::from(*v)) as f32).collect();
+    let mut w = RefWindow { q, kv, g, beta, out: vec![0.0f32; n * vd] };
     let mut out = vec![0.0f32; n * vd];
     let mut final_s = seq.s.clone(); // advanced in place by the window; only the outputs are kept
+    let dv = sh.head_v_dim as usize;
     for h in 0..nv {
-        let kh = h % nk;
-        let s = &mut final_s[h * dk * dk..(h + 1) * dk * dk];
+        let s = &mut final_s[h * dv * dk..(h + 1) * dv * dk];
         for t in 0..n {
-            let mut o = vec![0.0f32; dk];
-            delta_step(
-                s,
-                &q[t * kd + kh * dk..][..dk],
-                &kv[t * (kd + vd) + kh * dk..][..dk],
-                &kv[t * (kd + vd) + kd + h * dk..][..dk],
-                g[t * nv + h],
-                beta[t * nv + h],
-                Some(&mut o),
-            );
+            ref_row(sh, &w, t, h, s, Some(&mut out[t * vd + h * dv..][..dv]));
             // The matrix as the state holds it between two rows.
             if ROUNDED_EVERY_ROW {
-                storage.round(s, dk, dk);
+                storage.round(s, dv, dk);
             }
-            out[t * vd + h * dk..][..dk].copy_from_slice(&o);
         }
     }
-    RefWindow { q, kv, g, beta, out }
+    w.out = out;
+    w
+}
+
+/// Row `t` of a window for value head `h` on its matrix `s`, all updates of it.
+fn ref_row(
+    sh: &RecurrentShape,
+    w: &RefWindow,
+    t: usize,
+    h: usize,
+    s: &mut [f32],
+    out: Option<&mut [f32]>,
+) {
+    let (dk, dv, nv, nk) = (
+        sh.head_dim as usize,
+        sh.head_v_dim as usize,
+        sh.n_v_heads as usize,
+        sh.n_k_heads as usize,
+    );
+    let (kd, vd, keys) =
+        (sh.key_dim() as usize, sh.value_dim() as usize, (sh.norm_dim() - sh.key_dim()) as usize);
+    let kv = &w.kv[t * sh.kv_dim() as usize..][..sh.kv_dim() as usize];
+    let kh = h % nk;
+    let updates: Vec<(&[f32], &[f32], f32)> = (0..sh.updates as usize)
+        .map(|u| {
+            (
+                &kv[u * kd + kh * dk..][..dk],
+                &kv[keys + u * vd + h * dv..][..dv],
+                w.beta[t * sh.beta_dim() as usize + u * nv + h],
+            )
+        })
+        .collect();
+    delta_product(s, &w.q[t * kd + kh * dk..][..dk], &updates, w.g[t * nv + h], out);
 }
 
 /// The reference's commit of the first `accepted` rows of a window: the new
@@ -167,13 +192,8 @@ fn ref_commit(
     storage: StateStorage,
 ) {
     let sh = &p.shape;
-    let (dk, nv, nk) = (sh.head_dim as usize, sh.n_v_heads as usize, sh.n_k_heads as usize);
-    let (kd, vd, cd, kk) = (
-        sh.key_dim() as usize,
-        sh.value_dim() as usize,
-        sh.conv_dim() as usize,
-        sh.conv_kernel as usize - 1,
-    );
+    let (dk, dv) = (sh.head_dim as usize, sh.head_v_dim as usize);
+    let (cd, kk) = (sh.conv_dim() as usize, sh.conv_kernel as usize - 1);
     let old = seq.window.clone();
     for c in 0..cd {
         for i in 0..kk {
@@ -182,27 +202,49 @@ fn ref_commit(
                 if at < kk { old[c * kk + at] } else { qkv[(at - kk) * cd + c] };
         }
     }
-    for h in 0..nv {
-        let kh = h % nk;
-        let s = &mut seq.s[h * dk * dk..(h + 1) * dk * dk];
+    for (h, s) in seq.s.chunks_exact_mut(dv * dk).enumerate() {
         for t in 0..accepted {
-            delta_step(
-                s,
-                &w.q[t * kd + kh * dk..][..dk],
-                &w.kv[t * (kd + vd) + kh * dk..][..dk],
-                &w.kv[t * (kd + vd) + kd + h * dk..][..dk],
-                w.g[t * nv + h],
-                w.beta[t * nv + h],
-                None,
-            );
+            ref_row(sh, w, t, h, s, None);
             if ROUNDED_EVERY_ROW {
-                storage.round(s, dk, dk);
+                storage.round(s, dv, dk);
             }
         }
     }
     if !ROUNDED_EVERY_ROW && accepted > 0 {
-        storage.round(&mut seq.s, dk, dk);
+        storage.round(&mut seq.s, dv, dk);
     }
+}
+
+/// The delta rule of the Qwen models, and the delta product of Mistral 5 Nano in kind: three
+/// updates a row, values half as wide as keys, two value heads a key head, which it has not.
+const KINDS: [(&str, RecurrentShape); 2] = [
+    ("rule", RecurrentShape::delta_rule(2, 4, 128, 4)),
+    (
+        "product",
+        RecurrentShape {
+            n_k_heads: 2,
+            n_v_heads: 4,
+            head_dim: 128,
+            head_v_dim: 64,
+            updates: 3,
+            conv_kernel: 4,
+        },
+    ),
+];
+
+/// The raw projections `qkv` of `n` rows as three products leave them, the queries, the keys and
+/// the values, each with room for `rows` rows. What nothing wrote is a NaN.
+fn three_products(shape: &RecurrentShape, qkv: &[f32], n: usize, rows: usize) -> Vec<f32> {
+    let [kd, normed, cd] =
+        [shape.key_dim(), shape.norm_dim(), shape.conv_dim()].map(|v| v as usize);
+    let mut out = vec![f32::NAN; rows * cd];
+    for part in [0..kd, kd..normed, normed..cd] {
+        for (t, row) in qkv.chunks_exact(cd).take(n).enumerate() {
+            out[part.start * rows + t * part.len()..][..part.len()]
+                .copy_from_slice(&row[part.clone()]);
+        }
+    }
+    out
 }
 
 struct StepSpec {
@@ -216,6 +258,7 @@ struct StepSpec {
 /// reference, window by window, and compares everything after each step.
 fn recurrent_protocol(
     format: StateFormat,
+    shape: RecurrentShape,
     variant: &str,
     layers: &LayerKernels,
     gpu: &Gpu,
@@ -224,17 +267,24 @@ fn recurrent_protocol(
         StateFormat::F32 => StateStorage::F32,
         StateFormat::F16 => StateStorage::F16,
     };
-    let shape = RecurrentShape { n_k_heads: 2, n_v_heads: 4, head_dim: 128, conv_kernel: 4 };
     let nv = 4usize;
     let (kd, vd, cd, kk) =
         (shape.key_dim() as usize, shape.value_dim() as usize, shape.conv_dim() as usize, 3usize);
+    let (kvd, nb) = (shape.kv_dim() as usize, shape.beta_dim() as usize);
+    // A delta product's queries, keys and values are three products, each into rows of its own.
+    let apart = |rows: usize| (shape.updates > 1).then_some(rows as u32 + 3);
     let mut rng = Rng(0xDE17A + variant.len() as u64);
-    let p = Params {
+    let mut p = Params {
         shape,
         taps: rng.floats(cd * 4, 0.6),
         dt_bias: rng.floats(nv, 1.0),
         ssm_a: rng.floats(nv, 1.5).iter().map(|v| -v.exp()).collect(),
     };
+    if shape.updates > 1 {
+        // The largest factor of the published file: this head forgets its state at every row, by
+        // an exponent in the thousands.
+        p.ssm_a[nv - 1] = -2550.0;
+    }
     // Five sequences, slots permuted and strided: sequence 0 is at position 0.
     let slots = [3u32, 0, 4, 1, 2];
     let n_slots = 5usize;
@@ -309,7 +359,7 @@ fn recurrent_protocol(
     let (mut worst_out, mut worst_conv, mut worst_state) = (0.0f64, 0.0f64, 0.0f64);
     let mut f16_off = 0usize;
     // The sequences whose state went through the delta rule's chunks (`chunked_from`).
-    let chunked_from = chunked_from(gpu);
+    let chunked_from = if shape.updates == 1 { chunked_from(gpu) } else { u32::MAX };
     let mut chunked = [false; 5];
     let mut f16_off_chunked = 0usize;
     for (step_no, step) in steps.iter().enumerate() {
@@ -329,7 +379,7 @@ fn recurrent_protocol(
         let n = row0 as usize;
         let qkv = rng.floats(n * cd, 1.5);
         let alpha = rng.floats(n * nv, 2.0);
-        let beta_in = rng.floats(n * nv, 2.0);
+        let beta_in = rng.floats(n * nb, 2.0);
         let mut record = StepRecord::new(&segments, &vec![0; n], None, &[]).unwrap();
         let dims = record.dims();
         let step_buf = gpu.bytes(record.as_bytes());
@@ -345,7 +395,7 @@ fn recurrent_protocol(
                     &seqs[i],
                     &qkv[r0 * cd..(r0 + s.rows) * cd],
                     &alpha[r0 * nv..(r0 + s.rows) * nv],
-                    &beta_in[r0 * nv..(r0 + s.rows) * nv],
+                    &beta_in[r0 * nb..(r0 + s.rows) * nb],
                     s.rows,
                     storage,
                 )
@@ -353,9 +403,14 @@ fn recurrent_protocol(
             .collect();
 
         // The kernels.
-        let (qkv_b, alpha_b, beta_b) = (gpu.floats(&qkv), gpu.floats(&alpha), gpu.floats(&beta_in));
+        let apart = apart(n);
+        let raw = match apart {
+            None => gpu.floats(&qkv),
+            Some(rows) => gpu.floats(&three_products(&shape, &qkv, n, rows as usize)),
+        };
+        let (alpha_b, beta_b) = (gpu.floats(&alpha), gpu.floats(&beta_in));
         let q_b = gpu.empty((n * kd * 4) as u64);
-        let kv_b = gpu.empty((n * (kd + vd) * 4) as u64);
+        let kv_b = gpu.empty((n * kvd * 4) as u64);
         let out_b = gpu.empty((n * vd * 4) as u64);
         unsafe {
             layers
@@ -365,7 +420,7 @@ fn recurrent_protocol(
                     dims,
                     shape,
                     Some(1e-6),
-                    qkv_b.ptr(),
+                    (raw.ptr(), apart),
                     taps_b.ptr(),
                     conv_b.ptr(),
                     conv_stride as u64,
@@ -375,7 +430,7 @@ fn recurrent_protocol(
                 .unwrap();
         }
         // Read before the delta rule: its chunks keep their products in place of q and k.
-        let (got_q, got_kv) = (gpu.read(&q_b, n * kd), gpu.read(&kv_b, n * (kd + vd)));
+        let (got_q, got_kv) = (gpu.read(&q_b, n * kd), gpu.read(&kv_b, n * kvd));
         unsafe {
             layers
                 .delta_window(
@@ -405,7 +460,7 @@ fn recurrent_protocol(
                     dims,
                     shape,
                     CommitSet::Direct,
-                    qkv_b.ptr(),
+                    (raw.ptr(), apart),
                     conv_b.ptr(),
                     conv_stride as u64,
                 )
@@ -419,7 +474,7 @@ fn recurrent_protocol(
             let r0 = segments[i].row0 as usize;
             let w = &windows[i];
             let e_q = rel_max(&got_q[r0 * kd..(r0 + s.rows) * kd], &w.q);
-            let e_kv = rel_max(&got_kv[r0 * (kd + vd)..(r0 + s.rows) * (kd + vd)], &w.kv);
+            let e_kv = rel_max(&got_kv[r0 * kvd..(r0 + s.rows) * kvd], &w.kv);
             let e_out = rel_max(&got_out[r0 * vd..(r0 + s.rows) * vd], &w.out);
             assert!(
                 e_q < 2e-6 && e_kv < 2e-6,
@@ -448,7 +503,7 @@ fn recurrent_protocol(
                     dims,
                     shape,
                     format,
-                    qkv_b.ptr(),
+                    (raw.ptr(), apart),
                     kv_b.ptr(),
                     alpha_b.ptr(),
                     beta_b.ptr(),
@@ -516,13 +571,28 @@ fn recurrent_protocol(
     (worst_out, worst_conv, worst_state)
 }
 
+/// Every kind of delta rule on every variant of its kernels ([`delta_shapes`]).
+fn kinds(gpu: &Gpu, format: StateFormat) -> Vec<(String, RecurrentShape, LayerKernels)> {
+    let mut all = Vec::new();
+    for (kind, shape) in KINDS {
+        // The kernels of the product are built in one variant.
+        let variants = if shape.updates > 1 { 1 } else { usize::MAX };
+        for (variant, layers) in delta_shapes(gpu, format).into_iter().take(variants) {
+            all.push((format!("{kind} {variant}"), shape, layers));
+        }
+    }
+    all
+}
+
 #[test]
 fn recurrent_protocol_f32_matches_the_reference_for_every_shape() {
     let Some(gpus) = gpus() else { return };
     for device in gpus {
         let gpu = Gpu::new(device);
-        for (variant, layers) in delta_shapes(&gpu, StateFormat::F32) {
-            let (out, conv, state) = recurrent_protocol(StateFormat::F32, variant, &layers, &gpu);
+        for (variant, shape, layers) in kinds(&gpu, StateFormat::F32) {
+            let variant = variant.as_str();
+            let (out, conv, state) =
+                recurrent_protocol(StateFormat::F32, shape, variant, &layers, &gpu);
             report(&format!("{} f32 {variant} delta_out_rel_max", device.info().name), out);
             report(&format!("{} f32 {variant} conv_rel_max", device.info().name), conv);
             report(&format!("{} f32 {variant} state_rel_max", device.info().name), state);
@@ -535,11 +605,346 @@ fn recurrent_protocol_f16_state_matches_the_reference_holding_f16() {
     let Some(gpus) = gpus() else { return };
     for device in gpus {
         let gpu = Gpu::new(device);
-        for (variant, layers) in delta_shapes(&gpu, StateFormat::F16) {
-            let (out, conv, state) = recurrent_protocol(StateFormat::F16, variant, &layers, &gpu);
+        for (variant, shape, layers) in kinds(&gpu, StateFormat::F16) {
+            let variant = variant.as_str();
+            let (out, conv, state) =
+                recurrent_protocol(StateFormat::F16, shape, variant, &layers, &gpu);
             report(&format!("{} f16 {variant} delta_out_rel_max", device.info().name), out);
             report(&format!("{} f16 {variant} state_rel_max", device.info().name), state);
             let _ = conv;
+        }
+    }
+}
+
+/// The state and the outputs of a recurrent block over steps of one sequence, on the device: every
+/// step a window of rows, the first of them accepted.
+struct Walk<'a> {
+    gpu: &'a Gpu,
+    layers: &'a LayerKernels,
+    shape: RecurrentShape,
+    format: StateFormat,
+    /// Taps, decay bias and factor.
+    weights: [DeviceBuffer; 3],
+    conv: DeviceBuffer,
+    delta: DeviceBuffer,
+}
+
+/// The rows of a text as a recurrent block gets them: the projections, the decay's input and beta's.
+struct Rows {
+    qkv: Vec<f32>,
+    alpha: Vec<f32>,
+    beta: Vec<f32>,
+}
+
+impl Walk<'_> {
+    fn start<'a>(
+        gpu: &'a Gpu,
+        layers: &'a LayerKernels,
+        shape: RecurrentShape,
+        format: StateFormat,
+        weights: &[Vec<f32>; 3],
+    ) -> Walk<'a> {
+        let zeros = |bytes: u64| gpu.bytes(&vec![0u8; bytes as usize]);
+        Walk {
+            gpu,
+            layers,
+            shape,
+            format,
+            weights: weights.each_ref().map(|w| gpu.floats(w)),
+            conv: zeros(shape.conv_state_len() * 4),
+            delta: zeros(shape.delta_state_len() * format.bytes()),
+        }
+    }
+
+    /// Rows `at` of the text as one segment, the first `accepted` of them kept; `direct`: all are
+    /// certain. Returns the bits of the outputs.
+    fn step(
+        &self,
+        text: &Rows,
+        at: std::ops::Range<usize>,
+        direct: bool,
+        accepted: usize,
+    ) -> Vec<u32> {
+        let (gpu, shape, n) = (self.gpu, self.shape, at.len());
+        let (cd, nv, nb) =
+            (shape.conv_dim() as usize, shape.n_v_heads as usize, shape.beta_dim() as usize);
+        let segments = [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: 0, direct }];
+        let mut record = StepRecord::new(&segments, &vec![0; n], None, &[]).unwrap();
+        let (dims, step) = (record.dims(), gpu.bytes(record.as_bytes()));
+        let qkv = &text.qkv[at.start * cd..at.end * cd];
+        let apart = (shape.updates > 1).then_some(n as u32 + 1);
+        let raw = match apart {
+            None => gpu.floats(qkv),
+            Some(rows) => gpu.floats(&three_products(&shape, qkv, n, rows as usize)),
+        };
+        let raw_at = (raw.ptr(), apart);
+        let alpha = gpu.floats(&text.alpha[at.start * nv..at.end * nv]);
+        let beta = gpu.floats(&text.beta[at.start * nb..at.end * nb]);
+        let q = gpu.empty(n as u64 * u64::from(shape.key_dim()) * 4);
+        let kv = gpu.empty(n as u64 * u64::from(shape.kv_dim()) * 4);
+        let out = gpu.empty(n as u64 * u64::from(shape.value_dim()) * 4);
+        let [taps, dt, a] = self.weights.each_ref().map(DeviceBuffer::ptr);
+        let (conv, delta) = (self.conv.ptr(), self.delta.ptr());
+        let strides = (shape.conv_state_len(), shape.delta_state_len());
+        let stream = &gpu.stream;
+        // SAFETY: the buffers hold the step's rows and one slot of state.
+        unsafe {
+            let (k, step) = (self.layers, step.ptr());
+            k.conv_window(
+                stream,
+                step,
+                dims,
+                shape,
+                Some(1e-6),
+                raw_at,
+                taps,
+                conv,
+                strides.0,
+                q.ptr(),
+                kv.ptr(),
+            )
+            .unwrap();
+            k.delta_window(
+                stream,
+                step,
+                dims,
+                shape,
+                self.format,
+                q.ptr(),
+                kv.ptr(),
+                alpha.ptr(),
+                beta.ptr(),
+                dt,
+                a,
+                delta,
+                strides.1,
+                out.ptr(),
+                DevicePtr::NULL,
+                0,
+            )
+            .unwrap();
+            k.conv_commit(stream, step, dims, shape, CommitSet::Direct, raw_at, conv, strides.0)
+                .unwrap();
+        }
+        let outputs = gpu.read(&out, n * shape.value_dim() as usize);
+        if !direct {
+            record.set_accepted(0, accepted as u32).unwrap();
+            let step = gpu.bytes(record.as_bytes());
+            // SAFETY: as above; the window's inputs are untouched.
+            unsafe {
+                self.layers
+                    .commit(
+                        stream,
+                        step.ptr(),
+                        dims,
+                        shape,
+                        self.format,
+                        raw_at,
+                        kv.ptr(),
+                        alpha.ptr(),
+                        beta.ptr(),
+                        dt,
+                        a,
+                        conv,
+                        strides.0,
+                        delta,
+                        strides.1,
+                    )
+                    .unwrap();
+            }
+        }
+        outputs.iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// The bytes of the convolution's window and of the matrices.
+    fn state(&self) -> [Vec<u32>; 2] {
+        let words = |b: &DeviceBuffer, bytes: u64| {
+            self.gpu.read(b, (bytes / 4) as usize).iter().map(|v| v.to_bits()).collect()
+        };
+        [
+            words(&self.conv, self.shape.conv_state_len() * 4),
+            words(&self.delta, self.shape.delta_state_len() * self.format.bytes()),
+        ]
+    }
+}
+
+/// The rows of a window have the bits of the rows run one by one, and so has the state behind the
+/// accepted ones; a window of which nothing is accepted leaves the state as it was, and any cut of a
+/// prompt gives the bits of the whole (where no chunks take it, which round in another order).
+#[test]
+fn any_cut_of_the_rows_of_a_recurrent_block_gives_the_same_bits() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        for format in [StateFormat::F32, StateFormat::F16] {
+            for (what, shape, layers) in kinds(&gpu, format) {
+                let mut rng = Rng(0xB17);
+                let n = 60;
+                let (cd, nv) = (shape.conv_dim() as usize, shape.n_v_heads as usize);
+                let mut factors: Vec<f32> =
+                    rng.floats(nv, 1.0).iter().map(|v| -v.exp() / 8.0).collect();
+                factors[nv - 1] = -2550.0;
+                let weights = [rng.floats(cd * 4, 0.6), rng.floats(nv, 1.0), factors];
+                let text = Rows {
+                    qkv: rng.floats(n * cd, 1.5),
+                    alpha: rng.floats(n * nv, 2.0),
+                    beta: rng.floats(n * shape.beta_dim() as usize, 2.0),
+                };
+                let start = || Walk::start(&gpu, &layers, shape, format, &weights);
+                let vd = shape.value_dim() as usize;
+                // One by one: the outputs, and the state behind every row.
+                let alone = start();
+                let mut states = vec![alone.state()];
+                let mut outputs = Vec::new();
+                for t in 0..n {
+                    outputs.extend(alone.step(&text, t..t + 1, true, 1));
+                    states.push(alone.state());
+                }
+                let cuts: [&[usize]; 4] = [&[60], &[1, 59], &[17, 3, 40], &[8, 16, 9, 27]];
+                for cut in cuts {
+                    let walk = start();
+                    let (mut at, mut got) = (0, Vec::new());
+                    for rows in cut {
+                        got.extend(walk.step(&text, at..at + rows, true, *rows));
+                        at += rows;
+                        assert!(walk.state() == states[at], "{what} {format:?}: {cut:?} at {at}");
+                    }
+                    assert!(got == outputs, "{what} {format:?}: the outputs of {cut:?}");
+                }
+                // Windows of several rows, of which some are taken: the rows behind the last taken
+                // one are drafts that were wrong, and come again.
+                let walk = start();
+                let mut at = 0;
+                for (rows, taken) in
+                    [(8, 3), (4, 0), (8, 8), (1, 1), (5, 2), (20, 19), (8, 0), (3, 3)]
+                {
+                    let got = walk.step(&text, at..at + rows, false, taken);
+                    assert!(
+                        got == outputs[at * vd..(at + rows) * vd],
+                        "{what} {format:?}: a window of {rows} rows at {at}"
+                    );
+                    at += taken;
+                    assert!(
+                        walk.state() == states[at],
+                        "{what} {format:?}: the state behind {taken} of {rows} rows, at {at}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The write of a half into streams that constants mix, and up to two reads behind it, against the
+/// reference: the streams, the reads' values and their codes; and each row by itself gives the bits
+/// it has beside others.
+#[test]
+fn a_step_of_streams_mixed_by_constants_matches_the_reference() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x57E9);
+        for (hc, n, rows) in [(3usize, 3072usize, 1usize), (3, 256, 8), (2, 4128, 3), (4, 32, 70)] {
+            let h = rng.floats(rows * hc * n, 1.0);
+            let u = rng.floats(rows * n, 3.0);
+            let keep: Vec<f32> = (0..hc).map(|_| 0.9 + 0.07 * rng.unit().abs()).collect();
+            let write: Vec<f32> = (0..hc).map(|_| 2.0 * rng.unit().abs()).collect();
+            // The second read is so small that the epsilon decides its norm.
+            let read = [rng.floats(hc, 1.0), rng.floats(hc, 2e-3)];
+            let norm = [rng.floats(n, 1.0), rng.floats(n, 1.0)];
+            let by = gpu.floats(&[keep.as_slice(), &write].concat());
+            let u_b = gpu.floats(&u);
+            let (read_b, norm_b) =
+                (read.each_ref().map(|r| gpu.floats(r)), norm.each_ref().map(|w| gpu.floats(w)));
+            // Runs rows `at` in one launch: the streams and the values of each read.
+            let run = |at: std::ops::Range<usize>, writes: bool, reads: usize| {
+                let count = at.len();
+                let streams = gpu.floats(&h[at.start * hc * n..at.end * hc * n]);
+                let layout = act::Layout::of((count * n) as u64);
+                let acts = [0; 2].map(|_| gpu.empty(layout.bytes));
+                let of = |j: usize| StreamRead {
+                    read: read_b[j].ptr(),
+                    norm: norm_b[j].ptr(),
+                    act: acts[j].ptr(),
+                };
+                let update = u_b.ptr().offset((at.start * n * 4) as u64);
+                // SAFETY: the buffers hold the rows.
+                unsafe {
+                    gpu.layers
+                        .stream_step(
+                            &gpu.stream,
+                            streams.ptr(),
+                            writes.then_some((update, by.ptr())),
+                            &[of(0), of(1)][..reads],
+                            count as u32,
+                            (hc as u32, n as u32),
+                            1e-5,
+                        )
+                        .unwrap();
+                }
+                let all = (layout.bytes / 4) as usize;
+                let values = (layout.values_at / 4) as usize;
+                let got: Vec<(Vec<f32>, Vec<f32>)> = acts[..reads]
+                    .iter()
+                    .map(|act| {
+                        let act = gpu.read(act, all);
+                        (act[..values].to_vec(), act[values..][..count * n].to_vec())
+                    })
+                    .collect();
+                (gpu.read(&streams, count * hc * n), got)
+            };
+            let what = format!("{} {hc} x {n}, {rows} rows", device.info().name);
+            for (writes, reads) in [(true, 2), (true, 1), (true, 0), (false, 2)] {
+                let (streams, got) = run(0..rows, writes, reads);
+                let mut want = h.clone();
+                if writes {
+                    for (h, u) in want.chunks_exact_mut(hc * n).zip(u.chunks_exact(n)) {
+                        stream_write(h, &keep, &write, u);
+                    }
+                }
+                let off = rel_max(&streams, &want);
+                assert!(off < 2e-7, "{what}: the streams are {off:.1e} off");
+                for (j, (codes, values)) in got.iter().enumerate() {
+                    let mut wanted = Vec::new();
+                    for h in want.chunks_exact(hc * n) {
+                        let (mut sum, mut y) = (vec![0.0f32; n], vec![0.0f32; n]);
+                        stream_read(h, &read[j], &mut sum);
+                        rms_norm(&sum, &norm[j], 1e-5, &mut y);
+                        wanted.extend(y);
+                    }
+                    let off = rel_max(values, &wanted);
+                    assert!(off < 1e-6, "{what}: read {j} of {reads} is {off:.1e} off");
+                    // The codes are those of the quantizing kernel for the same values, which takes
+                    // the rows of a decode step.
+                    if rows > 8 {
+                        continue;
+                    }
+                    let x = gpu.floats(values);
+                    let act = gpu.empty(act::Layout::of((rows * n) as u64).bytes);
+                    // SAFETY: the buffers hold the rows.
+                    unsafe {
+                        gpu.kernels
+                            .quantize_activations(
+                                &gpu.stream,
+                                x.ptr(),
+                                act.ptr(),
+                                n as u32,
+                                rows as u32,
+                            )
+                            .unwrap();
+                    }
+                    let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+                    let plain = gpu.read(&act, codes.len());
+                    assert!(bits(&plain) == bits(codes), "{what}: the codes of read {j}");
+                }
+            }
+            let (streams, together) = run(0..rows, true, 2);
+            for row in 0..rows.min(4) {
+                let (alone, got) = run(row..row + 1, true, 2);
+                assert!(alone == streams[row * hc * n..(row + 1) * hc * n], "{what}: row {row}");
+                for (one, all) in got.iter().zip(&together) {
+                    assert!(one.1 == all.1[row * n..(row + 1) * n], "{what}: a read of row {row}");
+                }
+            }
         }
     }
 }
@@ -662,12 +1067,12 @@ fn run_block(
 ) -> DeviceBuffer {
     let gpu = chain.gpu;
     let r = &c.recurrent;
-    let shape = RecurrentShape {
-        n_k_heads: r.n_k_heads as u32,
-        n_v_heads: r.n_v_heads as u32,
-        head_dim: r.head_k_dim as u32,
-        conv_kernel: r.conv_kernel as u32,
-    };
+    let shape = RecurrentShape::delta_rule(
+        r.n_k_heads as u32,
+        r.n_v_heads as u32,
+        r.head_k_dim as u32,
+        r.conv_kernel as u32,
+    );
     let (d, nv, vd) = (c.n_embd, r.n_v_heads, r.value_dim());
     let segments = [Segment { row0: 0, n_rows: n as u32, slot: 0, pos0: 0, direct: false }];
     let mut record = StepRecord::new(&segments, &vec![0; n], None, &[]).unwrap();
@@ -700,7 +1105,7 @@ fn run_block(
                 dims,
                 shape,
                 Some(c.rms_eps),
-                qkv.ptr(),
+                (qkv.ptr(), None),
                 bw.taps.ptr(),
                 conv_state.ptr(),
                 conv_stride,
@@ -734,10 +1139,10 @@ fn run_block(
         gpu.layers
             .gated_norm_quant(
                 stream,
-                OutputGate::Silu,
+                GatedNorm::behind(OutputGate::Silu),
                 o.ptr(),
                 z.ptr(),
-                bw.ssm_norm.ptr(),
+                (bw.ssm_norm.ptr(), 1),
                 fused.ptr(),
                 (n * nv) as u32,
                 r.head_v_dim as u32,
@@ -788,7 +1193,7 @@ fn run_block(
                 dims,
                 shape,
                 format,
-                qkv.ptr(),
+                (qkv.ptr(), None),
                 kv.ptr(),
                 alpha.ptr(),
                 beta_in.ptr(),

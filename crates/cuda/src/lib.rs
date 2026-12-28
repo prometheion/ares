@@ -55,6 +55,7 @@ pub mod vram;
 
 pub use amdgpu::{AmdGpu, amd_gpus, link_directory, visible_memory};
 pub use ares_core::{Activation, BiasOn, ExpertForm, RouterForm, Score};
+pub use ares_core::{GatedNorm, OutputGate, RecurrentShape};
 pub use attention::{
     ATTN_STATUS_DIRECT_MEAN, ATTN_STATUS_NONFINITE, ATTN_STATUS_OVERFLOW, AttendBuffers,
     AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat, CacheGeometry, ENTRY_CELLS,
@@ -94,8 +95,8 @@ pub use kernels::{
     WeightRange,
 };
 pub use layers::{
-    AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, NormKind, OutputGate,
-    RecurrentShape, RopeParams, RopeYarn, Segment, StateFormat, StepDims, StepRecord, StreamRead,
+    AttentionShape, CommitSet, EmbedRows, KeptRows, LayerKernels, NormKind, RopeParams, RopeYarn,
+    Segment, StateFormat, StepDims, StepRecord, StreamRead,
 };
 pub use layers::{
     DELTA_CHUNK_MIN_ROWS, DELTA_CHUNK_ROWS, DELTA_CHUNK_STRIPES, DeltaPath, chunk_stripe,

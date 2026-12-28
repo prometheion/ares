@@ -20,8 +20,8 @@ use ares_api::{
     Engine, Event, EventSink, GenerateRequest, Message, Prompt, RequestId, Role, Sampling,
 };
 use ares_cuda::{
-    Activation, ActivationForm, Device, DeviceBuffer, Kernels, LayerKernels, MergeNorm, OutputGate,
-    Precision, Segment, Stream, Wait, Wire, device_count, partial_wire_bytes,
+    Activation, ActivationForm, Device, DeviceBuffer, GatedNorm, Kernels, LayerKernels, MergeNorm,
+    OutputGate, Precision, Segment, Stream, Wait, Wire, device_count, partial_wire_bytes,
 };
 use ares_gguf::Gguf;
 use ares_model::dense::{Dense, Harness, Layouts, Options, Spread};
@@ -107,10 +107,10 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
                 layers
                     .gated_norm_quant(
                         &stream,
-                        gate,
+                        GatedNorm::behind(gate),
                         o.ptr(),
                         z.ptr(),
-                        weight.ptr(),
+                        (weight.ptr(), 1),
                         act.ptr(),
                         n * heads,
                         width,
@@ -121,10 +121,10 @@ fn the_fused_kernels_write_the_f16_activations_of_a_conversion() {
                 layers
                     .gated_norm_f16(
                         &stream,
-                        gate,
+                        GatedNorm::behind(gate),
                         o.ptr(),
                         z.ptr(),
-                        weight.ptr(),
+                        (weight.ptr(), 1),
                         got.ptr(),
                         n,
                         heads,
@@ -532,10 +532,10 @@ fn the_fused_kernels_by_form() {
                         layers
                             .gated_norm_quant(
                                 &stream,
-                                silu,
+                                GatedNorm::behind(silu),
                                 o.ptr(),
                                 z.ptr(),
-                                w,
+                                (w, 1),
                                 act.ptr(),
                                 n * heads,
                                 128,
@@ -548,10 +548,10 @@ fn the_fused_kernels_by_form() {
                         layers
                             .gated_norm_f16(
                                 &stream,
-                                silu,
+                                GatedNorm::behind(silu),
                                 o.ptr(),
                                 z.ptr(),
-                                w,
+                                (w, 1),
                                 act.ptr(),
                                 n,
                                 heads,

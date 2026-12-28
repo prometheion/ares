@@ -5,8 +5,9 @@
 // The gated norm of the recurrent block as f16 activations for the output projection (CUDA's
 // `ares_gated_norm_f16`): for each of `n_rows` rows its `n_heads` heads of `w` values (64, 128
 // or 256),
-//   y = o / sqrt(mean(o^2) + eps) * weight * gate(z),  gate = silu (0) or sigmoid (1)
-// written as `n_rows` rows of `n_heads * w` f16 values in the form of convert_act_f16.comp
+//   y = o / sqrt(mean(o^2) + eps) * weight * gate(z)
+// or what else `gate_kind` says (`gated_item`), with `w` weights for all heads or for each
+// (`weight_heads` 1 or `n_heads`), written as `n_rows` rows of `n_heads * w` f16 values in the form of convert_act_f16.comp
 // (layer_f16.glsl). One workgroup per row; a cluster of 32 invocations takes the heads
 // `cluster`, `cluster + 8`, ... The row's power of two needs its largest magnitude before any
 // value is written, so the heads are computed twice, the second time to be written: the same
@@ -24,10 +25,15 @@ layout(push_constant, std430) uniform Push {
     uint w;
     float eps;
     uint gate_kind;
+    uint weight_heads;
     uint64_t f32_out;
 } pc;
 
 shared float peak[8];
+
+uint64_t head_weight(uint h) {
+    return pc.weight + (pc.weight_heads > 1u ? 4 * uint64_t(h) * pc.w : uint64_t(0));
+}
 
 void main() {
     const uint64_t group = ares_group();
@@ -45,8 +51,8 @@ void main() {
     float m = 0.0;
     for (uint h = cluster; h < pc.n_heads; h += 8) {
         vec4 y[2];
-        gated_item(orow + 4 * uint64_t(h) * pc.w, zrow + 4 * uint64_t(h) * pc.w, pc.weight, lane,
-                   pc.w, pc.eps, pc.gate_kind, y);
+        gated_item(orow + 4 * uint64_t(h) * pc.w, zrow + 4 * uint64_t(h) * pc.w, head_weight(h),
+                   lane, pc.w, pc.eps, pc.gate_kind, y);
         const vec4 a = max(abs(y[0]), abs(y[1]));
         m = max(m, max(max(a.x, a.y), max(a.z, a.w)));
     }
@@ -65,8 +71,8 @@ void main() {
     const uint64_t first = uint64_t(row) * n_in;
     for (uint h = cluster; h < pc.n_heads; h += 8) {
         vec4 y[2];
-        gated_item(orow + 4 * uint64_t(h) * pc.w, zrow + 4 * uint64_t(h) * pc.w, pc.weight, lane,
-                   pc.w, pc.eps, pc.gate_kind, y);
+        gated_item(orow + 4 * uint64_t(h) * pc.w, zrow + 4 * uint64_t(h) * pc.w, head_weight(h),
+                   lane, pc.w, pc.eps, pc.gate_kind, y);
         [[unroll]] for (uint k = 0; k < 2; k++) {
             const uint c = lane + 32 * k;
             if (c < chunks) {

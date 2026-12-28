@@ -10,8 +10,9 @@
 // oldest first). The window kernel reads that state and never writes it.
 //
 // Output: the first key_dim channels (queries) go to `q_out` [rows][key_dim],
-// the rest (keys, then values) to `kv_out` [rows][conv_dim - key_dim]; the
-// channels of queries and keys are normalised per head of 128 channels when
+// the rest (the keys of every update of the delta rule, then the values of every
+// update) to `kv_out` [rows][conv_dim - key_dim]; the first norm_dim channels,
+// queries and keys, are normalised per head of 128 channels when
 // `norm_eps >= 0`: x / sqrt(sum(x^2) + eps) with the epsilon inside the root.
 // `kv_out` is what the commit of the delta rule replays; `qkv` what the
 // commit of the window replays.
@@ -27,10 +28,38 @@
 #include "layer_step.cuh"
 
 #define ARES_CONV_MAX_TAPS 8
+// Blocks of the window a multiprocessor holds at once: what the kernel's registers
+// allowed when it read one product alone, held by this bound (three registers more
+// would leave one block less on classes 8.6 and 8.9).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#define ARES_CONV_BLOCKS 6
+#else
+#define ARES_CONV_BLOCKS 5
+#endif
 
-ARES_KERNEL ares_conv_window(const AresStep* step, const float* qkv, const float* taps, const float* conv_state,
+// Where the raw projections of channel c lie: `at[row * stride]` for a row of the
+// step. They are the rows of one product, conv_dim values each (`apart_rows` 0), or
+// of three, one behind the other, each with room for `apart_rows` rows: the queries
+// (key_dim values a row), the keys of every update (up to norm_dim) and the values.
+struct AresProjected {
+    const float* at;
+    uint32_t stride;
+};
+static __device__ __forceinline__ AresProjected ares_projected(const float* qkv, uint32_t c, uint32_t conv_dim,
+                                                               uint32_t key_dim, uint32_t norm_dim,
+                                                               uint32_t apart_rows) {
+    if (apart_rows == 0) {
+        return {qkv + c, conv_dim};
+    }
+    const uint32_t first = c < key_dim ? 0 : c < norm_dim ? key_dim : norm_dim;
+    const uint32_t end = c < key_dim ? key_dim : c < norm_dim ? norm_dim : conv_dim;
+    return {qkv + static_cast<size_t>(first) * apart_rows + (c - first), end - first};
+}
+
+ARES_KERNEL __launch_bounds__(128, ARES_CONV_BLOCKS) ares_conv_window(const AresStep* step, const float* qkv, const float* taps, const float* conv_state,
                              uint64_t slot_stride, float* q_out, float* kv_out, uint32_t conv_dim,
-                             uint32_t key_dim, uint32_t kernel, uint32_t chunk_rows, float norm_eps) {
+                             uint32_t key_dim, uint32_t norm_dim, uint32_t apart_rows, uint32_t kernel,
+                             uint32_t chunk_rows, float norm_eps) {
     const AresSeg seg = ares_step_segs(step)[blockIdx.z];
     const uint32_t t0 = blockIdx.y * chunk_rows;
     if (t0 >= seg.n_rows) {
@@ -43,8 +72,9 @@ ARES_KERNEL ares_conv_window(const AresStep* step, const float* qkv, const float
     if (c0 >= conv_dim) {
         return;  // a whole warp: tiles are 128 channels and conv_dim is a multiple of 128
     }
+    const AresProjected raw = ares_projected(qkv, c0, conv_dim, key_dim, norm_dim, apart_rows);
     const uint32_t kk = kernel - 1;
-    const bool normed = norm_eps >= 0.0f && c0 < 2 * key_dim;
+    const bool normed = norm_eps >= 0.0f && c0 < norm_dim;
 
     float w[4][ARES_CONV_MAX_TAPS];
 #pragma unroll
@@ -76,8 +106,8 @@ ARES_KERNEL ares_conv_window(const AresStep* step, const float* qkv, const float
                     }
                     float input;
                     if (cur >= 0) {
-                        input = qkv[(static_cast<size_t>(seg.row0) + static_cast<uint32_t>(cur)) *
-                                        conv_dim + c0 + ch];
+                        input = raw.at[(static_cast<size_t>(seg.row0) + static_cast<uint32_t>(cur)) *
+                                           raw.stride + ch];
                     } else {
                         const int depth = steps - 1;
                         const int past = behind - depth;
@@ -114,7 +144,7 @@ ARES_KERNEL ares_conv_window(const AresStep* step, const float* qkv, const float
             if (j < kk) {
                 // Input number (t0 - kk + j) of the segment; negative numbers are in the state.
                 const int64_t at = static_cast<int64_t>(t0) - kk + j;
-                value = at >= 0 ? qkv[(static_cast<size_t>(seg.row0) + at) * conv_dim + c0 + ch]
+                value = at >= 0 ? raw.at[(static_cast<size_t>(seg.row0) + at) * raw.stride + ch]
                                 : state[static_cast<size_t>(c0 + ch) * kk + (at + kk)];
             }
             win[j][ch] = value;
@@ -124,7 +154,7 @@ ARES_KERNEL ares_conv_window(const AresStep* step, const float* qkv, const float
 #pragma unroll 4
     for (uint32_t t = t0; t < t1; t++) {
         const size_t row = static_cast<size_t>(seg.row0) + t;
-        const float4 x4 = *reinterpret_cast<const float4*>(qkv + row * conv_dim + c0);
+        const float4 x4 = *reinterpret_cast<const float4*>(raw.at + row * raw.stride);
         float x[4] = {x4.x, x4.y, x4.z, x4.w};
         float y[4];
 #pragma unroll
@@ -172,7 +202,8 @@ ARES_KERNEL ares_conv_window(const AresStep* step, const float* qkv, const float
 // One thread per channel; the window is read completely before it is written,
 // so the update is in place.
 ARES_KERNEL ares_conv_commit(const AresStep* step, const float* qkv, float* conv_state, uint64_t slot_stride,
-                             uint32_t conv_dim, uint32_t kernel, uint32_t which) {
+                             uint32_t conv_dim, uint32_t key_dim, uint32_t norm_dim, uint32_t apart_rows,
+                             uint32_t kernel, uint32_t which) {
     const AresSeg seg = ares_step_segs(step)[blockIdx.y];
     const bool direct = (seg.flags & ARES_SEG_DIRECT) != 0;
     if ((which == 0 && direct) || (which == 1 && !direct)) {
@@ -183,6 +214,7 @@ ARES_KERNEL ares_conv_commit(const AresStep* step, const float* qkv, float* conv
     if (m == 0 || c >= conv_dim) {
         return;
     }
+    const AresProjected raw = ares_projected(qkv, c, conv_dim, key_dim, norm_dim, apart_rows);
     const uint32_t kk = kernel - 1;
     float* state = conv_state + static_cast<size_t>(seg.slot) * slot_stride + static_cast<size_t>(c) * kk;
     float old[ARES_CONV_MAX_TAPS - 1];
@@ -201,7 +233,7 @@ ARES_KERNEL ares_conv_commit(const AresStep* step, const float* qkv, float* conv
                     kept = old[j];
                 }
             }
-            state[i] = at < kk ? kept : qkv[static_cast<size_t>(ares_commit_row(step, seg, at - kk)) * conv_dim + c];
+            state[i] = at < kk ? kept : raw.at[static_cast<size_t>(ares_commit_row(step, seg, at - kk)) * raw.stride];
         }
     }
 }

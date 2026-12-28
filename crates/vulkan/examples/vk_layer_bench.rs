@@ -33,15 +33,14 @@
 use ares_core::{Activation, GgmlType};
 use ares_quant::act;
 use ares_vulkan::{
-    AttentionShape, CommitSet, Device, DeviceBuffer, DevicePtr, EmbedRows, Event, KeptRows,
-    Kernels, LayerKernels, MAX_BATCH, NormKind, OutputGate, RecurrentShape, Result, RopeParams,
-    Segment, StateFormat, StepDims, StepRecord, Stream, devices,
+    AttentionShape, CommitSet, Device, DeviceBuffer, DevicePtr, EmbedRows, Event, GatedNorm,
+    KeptRows, Kernels, LayerKernels, MAX_BATCH, NormKind, OutputGate, RecurrentShape, Result,
+    RopeParams, Segment, StateFormat, StepDims, StepRecord, Stream, devices,
 };
 
 const D: u32 = 5120;
 const FF: u32 = 17408;
-const SHAPE: RecurrentShape =
-    RecurrentShape { n_k_heads: 16, n_v_heads: 48, head_dim: 128, conv_kernel: 4 };
+const SHAPE: RecurrentShape = RecurrentShape::delta_rule(16, 48, 128, 4);
 const ATTN: AttentionShape = AttentionShape {
     n_head: 24,
     n_kv_head: 4,
@@ -163,22 +162,31 @@ fn print_table(title: &str, configs: &[Config], lines: &[Line]) {
 }
 
 /// Times every kernel for each configuration.
-fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, only: Option<&str>) {
+fn run(
+    rig: &Rig,
+    block: RecurrentShape,
+    configs: &[Config],
+    title: &str,
+    with_state_rotation: bool,
+    only: Option<&str>,
+) {
+    // The delta product reads the rows of three products.
+    let apart = (block.updates > 1).then(|| configs.iter().map(Config::rows).max().unwrap());
     let max_rows = configs.iter().map(Config::rows).max().unwrap();
     let max_seqs = configs.iter().map(|c| c.seqs).max().unwrap();
-    let vd = SHAPE.value_dim();
-    let kd = SHAPE.key_dim();
-    let cd = SHAPE.conv_dim();
-    let (conv_len, delta_len) = (SHAPE.conv_state_len(), SHAPE.delta_state_len());
+    let vd = block.value_dim();
+    let kd = block.key_dim();
+    let cd = block.conv_dim();
+    let (conv_len, delta_len) = (block.conv_state_len(), block.delta_state_len());
     let rows = u64::from(max_rows);
 
     // Activations. Values only need to be finite and of moderate size.
     let qkv = rig.half_floats(rows * u64::from(cd));
     let taps = rig.half_floats(u64::from(cd) * 4);
     let q_out = rig.buf(rows * u64::from(kd) * 4, 0);
-    let kv_out = rig.buf(rows * u64::from(kd + vd) * 4, 0);
+    let kv_out = rig.buf(rows * u64::from(block.kv_dim()) * 4, 0);
     let alpha = rig.half_floats(rows * 48);
-    let beta = rig.half_floats(rows * 48);
+    let beta = rig.half_floats(rows * u64::from(block.beta_dim()));
     let dt = rig.half_floats(48);
     let a: Vec<u8> = (0..48).flat_map(|i| (-0.5 - i as f32 * 0.05).to_le_bytes()).collect();
     let ssm_a = DeviceBuffer::new(&rig.device, 48 * 4).unwrap();
@@ -290,9 +298,9 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, on
                     &rig.stream,
                     step.ptr(),
                     rec.dims(),
-                    SHAPE,
+                    block,
                     Some(1e-6),
-                    qkv.ptr(),
+                    (qkv.ptr(), apart),
                     taps.ptr(),
                     conv_state.ptr().offset(off),
                     conv_stride,
@@ -320,9 +328,9 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, on
                     &rig.stream,
                     step.ptr(),
                     rec.dims(),
-                    SHAPE,
+                    block,
                     CommitSet::Deferred,
-                    qkv.ptr(),
+                    (qkv.ptr(), apart),
                     conv_state.ptr().offset(off),
                     conv_stride,
                 )
@@ -356,7 +364,7 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, on
                         &rig.stream,
                         step.ptr(),
                         rec.dims(),
-                        SHAPE,
+                        block,
                         format,
                         q_out.ptr(),
                         kv_out.ptr(),
@@ -404,7 +412,7 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, on
                         &rig.stream,
                         step.ptr(),
                         rec.dims(),
-                        SHAPE,
+                        block,
                         format,
                         kv_out.ptr(),
                         alpha.ptr(),
@@ -421,15 +429,15 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, on
         });
     }
     add("gated_norm_quant (silu)", &mut |c| {
-        let items = c.rows() * SHAPE.n_v_heads;
+        let items = c.rows() * block.n_v_heads;
         let us = rig.time(iters(c), |_| unsafe {
             rig.layers
                 .gated_norm_quant(
                     &rig.stream,
-                    OutputGate::Silu,
+                    GatedNorm::behind(OutputGate::Silu),
                     out.ptr(),
                     z.ptr(),
-                    norm_w.ptr(),
+                    (norm_w.ptr(), 1),
                     act_o.ptr(),
                     items,
                     128,
@@ -447,20 +455,20 @@ fn run(rig: &Rig, configs: &[Config], title: &str, with_state_rotation: bool, on
                 rig.layers
                     .gated_norm_f16(
                         &rig.stream,
-                        OutputGate::Silu,
+                        GatedNorm::behind(OutputGate::Silu),
                         out.ptr(),
                         z.ptr(),
-                        norm_w.ptr(),
+                        (norm_w.ptr(), 1),
                         act_o.ptr(),
                         c.rows(),
-                        SHAPE.n_v_heads,
+                        block.n_v_heads,
                         128,
                         1e-6,
                         None,
                     )
                     .unwrap()
             });
-            let n = f64::from(c.rows() * SHAPE.n_v_heads) * 128.0;
+            let n = f64::from(c.rows() * block.n_v_heads) * 128.0;
             (us, gbs(n * 8.0 + n * 2.0, us))
         });
     }
@@ -629,10 +637,10 @@ fn main() -> Result<()> {
         println!("\n=== Vulkan{} {}", info.ordinal, info.name);
         rig.layers.prepare()?;
         if which == "all" || which == "decode" {
-            run(&rig, &decode_configs(), "Decode steps", true, None);
+            run(&rig, SHAPE, &decode_configs(), "Decode steps", true, None);
         }
         if which == "all" || which == "prompt" {
-            run(&rig, &prompt_configs(), "Prompt rows of one sequence", false, None);
+            run(&rig, SHAPE, &prompt_configs(), "Prompt rows of one sequence", false, None);
         }
         if which == "variants" {
             // Only the delta rule, for every compiled shape of it.
@@ -646,6 +654,7 @@ fn main() -> Result<()> {
                 rig.layers.select_delta_variant(variant).unwrap();
                 run(
                     &rig,
+                    SHAPE,
                     &decode_configs(),
                     &format!("delta rule, shape {variant}: decode"),
                     true,
@@ -653,6 +662,7 @@ fn main() -> Result<()> {
                 );
                 run(
                     &rig,
+                    SHAPE,
                     &prompt_configs(),
                     &format!("delta rule, shape {variant}: prompt"),
                     false,
