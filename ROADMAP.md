@@ -29,7 +29,7 @@ Three pieces, in this order, with one exception: the kernels' part of the profil
 
 ### 1. New models
 
-Both pipelines read a model's description, so a new model becomes a description and the few kinds of layers, experts and routers that it needs first. #411 Mistral 5 Nano is the first one on the general mixture pipeline, and in work. #320 DeepSeek-V4.1-Flash with its drafter DSpark follows on top of it: a contributor's implementation (#555) is the reference for it, and it goes into the general pipeline step by step. Expert pruning comes with it, since most of that model's experts lie on the drive: opt-in, because it changes the answers, and with its loss measured. #566 Hy4.1-flash comes later, after the profile of the whole engine: it shares nearly all of its parts with these two.
+Both pipelines read a model's description, so a new model becomes a description and the few kinds of layers, experts and routers that it needs first. #411 Mistral 5 Nano is the first one on the general mixture pipeline, and in work. Its tool calls and its kind of sparse attention are on `dev/0.2`; its router comes next. Each model also gets defaults of its own: a context that fits what it costs in memory, and the sampling its maker recommends, which its file names. #320 DeepSeek-V4.1-Flash with its drafter DSpark follows on top of it: a contributor's implementation (#555) is the reference for it, and it goes into the general pipeline step by step. Expert pruning comes with it, since most of that model's experts lie on the drive: opt-in, because it changes the answers, and with its loss measured. #566 Hy4.1-flash comes later, after the profile of the whole engine: it shares nearly all of its parts with these two.
 
 ### 2. The profile (#451)
 
