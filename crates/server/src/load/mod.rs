@@ -23,6 +23,8 @@
 //! - `fetch.rs` fetches the files of a model by name that are not there.
 //! - `drafters.rs` finds and fetches the drafters of a load, writes them smaller
 //!   and chooses which file of each is kept, by `acceptance.rs`.
+//! - `cards.rs` compares the ways a mixture can be spread over several cards at
+//!   its first load, by the measured price of a step, and keeps the fastest.
 //! - `devices.rs` opens and describes the devices and their links.
 //! - `ram.rs` is the host RAM of both: one limit, what the engine needs to
 //!   run, and the machine it follows (`Budget`).
@@ -35,6 +37,8 @@
 //!   start, what the engine found when it started; and the price of a step.
 
 mod acceptance;
+#[cfg(test)]
+mod cards;
 mod dense;
 mod devices;
 mod drafters;
