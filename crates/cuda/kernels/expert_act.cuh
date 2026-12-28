@@ -35,6 +35,10 @@ static __device__ __forceinline__ float4 ares_act_at(const float4* gate, const f
     const float4 u = up[i];
     if (act == ARES_ACT_SWIGLU) {
         const float4 g = gate[i];
+        // The comparisons of a clamp for four values show in a kernel that does nothing else.
+        if (clamp == INFINITY) {
+            return make_float4(ares_silu(g.x) * u.x, ares_silu(g.y) * u.y, ares_silu(g.z) * u.z, ares_silu(g.w) * u.w);
+        }
         return make_float4(ares_act_swiglu(g.x, u.x, clamp), ares_act_swiglu(g.y, u.y, clamp),
                            ares_act_swiglu(g.z, u.z, clamp), ares_act_swiglu(g.w, u.w, clamp));
     }
