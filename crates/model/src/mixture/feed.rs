@@ -921,8 +921,8 @@ impl<B: MixtureGpu> Feed<B> {
     /// up only when nothing has moved for [`START_STALL`]: on a busy machine
     /// one read from the file can take seconds, and a bound of two seconds
     /// left experts out that the tiers had room for. After 5 s without movement
-    /// it logs once what is still missing, and at [`START_STALL`] it fails with
-    /// the same words.
+    /// it logs once what is still missing, and once more when [`START_STALL`] is
+    /// over and it gives up.
     fn fill_lists(&mut self, lists: &[(usize, Vec<u32>)]) -> Result<(), Error> {
         let mut fill = self.store.plan_listed_fill(lists, FillOrder::File);
         let mut seen = (usize::MAX, Instant::now());
@@ -950,11 +950,15 @@ impl<B: MixtureGpu> Feed<B> {
                     warned = true;
                 }
                 if waited > START_STALL {
-                    return Err(Error::invalid(format!(
-                        "the expert fill has waited {} s {}",
-                        START_STALL.as_secs(),
-                        self.fill_waiting(lists, &fill)
-                    )));
+                    if let Some(log) = &self.log {
+                        log(&format!(
+                            "the expert fill is given up after {} s without movement, and what it \
+                             left out is read when a step picks it: {}",
+                            START_STALL.as_secs(),
+                            self.fill_waiting(lists, &fill)
+                        ));
+                    }
+                    return Ok(());
                 }
             }
             std::thread::sleep(Duration::from_micros(200));

@@ -119,7 +119,7 @@ the release's notes.
 - Without a usable GPU, Ares and `ares setup` say once what CUDA and what Vulkan lack and what to install (#559)
 - `ares setup` names every drafter it will fetch, and always shows how far a drafter's download is (#559)
 - A long prompt or a large grammar no longer holds up other requests while it is tokenized (#579)
-- A download releases its part lock when it ends even if a child was forked meanwhile, and a fill of the expert tiers says what it waits for after 5 s and fails with it at 60 s (#0)
+- A second download of a file no longer fails with "another Ares downloads" when a program was started while the first one ended (#0)
 
 ### Other
 
