@@ -810,6 +810,82 @@ fn a_tool_that_the_json_form_cannot_write_is_refused() {
     assert!(rule("a\nb").is_err());
 }
 
+/// Mistral's form: the arguments are one JSON object that ends the call.
+fn open_json_format() -> ToolFormat {
+    ToolFormat {
+        call_open: "[TOOL_CALLS]".into(),
+        name_close: "[ARGS]".into(),
+        param_open: String::new(),
+        key_close: String::new(),
+        param_close: String::new(),
+        call_close: String::new(),
+        before_calls: String::new(),
+        between_calls: String::new(),
+    }
+}
+
+fn open_json_lark(rule: &Rule) -> String {
+    let (weather, format) = (weather(), open_json_format());
+    let tools = [
+        Callable { name: "get_weather", parameters: Some(&weather) },
+        Callable { name: "get", parameters: None },
+    ];
+    CallRule { format: &format, tools: &tools, parallel: rule.parallel, triggered: rule.triggered }
+        .lark()
+        .expect("a grammar")
+}
+
+fn open_json_call(name: &str, arguments: &str) -> String {
+    format!("[TOOL_CALLS]{name}[ARGS]{arguments}")
+}
+
+#[test]
+fn a_call_without_an_end_ends_with_its_json_object() {
+    let toy = toy();
+    let lark = open_json_lark(&WHOLE);
+    // The rule of a call has no empty literal behind its body.
+    for line in lark.lines().filter(|line| line.starts_with('b')) {
+        assert!(!line.trim_end().ends_with("\"\""), "{line}");
+    }
+    let sentence =
+        |name: &str, arguments: &str| is_sentence(&toy, &lark, &open_json_call(name, arguments));
+    assert!(sentence("get_weather", r#"{"city": "Köln", "days": 3}"#));
+    // A call with nested objects and brackets in strings.
+    assert!(sentence(
+        "get_weather",
+        r#"{"city": "Köln ]}[ {\"", "days": 3, "where": {"lat": 50.5}}"#
+    ));
+    // Two calls one behind the other without anything between.
+    let first = open_json_call("get_weather", r#"{"city": "Köln", "days": 3}"#);
+    let second = open_json_call("get", "{}");
+    assert!(is_sentence(&toy, &lark, &format!("{first}{second}")));
+    // What the schema does not allow: an unknown tool, a missing argument, a
+    // wrong type, a property nobody offered.
+    assert!(!sentence("get_time", "{}"));
+    assert!(!sentence("get_weather", r#"{"city": "a"}"#));
+    assert!(!sentence("get_weather", r#"{"city": "a", "days": "three"}"#));
+    assert!(!sentence("get_weather", r#"{"city": "a", "days": 3, "zip": 1}"#));
+    assert!(!sentence("get", r#"{"city": "a"}"#));
+    // A call cut inside its object.
+    let long = open_json_call("get_weather", r#"{"city": "Köln", "days": 3}"#);
+    for cut in [long.find("\"days\"").unwrap() + 2, long.len() - 1] {
+        assert_eq!(taken(&toy, &lark, &long[..cut]), (cut, false), "cut at {cut}");
+    }
+    // Text behind the object is no part of the call.
+    assert!(!is_sentence(&toy, &lark, &format!("{long} done")));
+    assert!(!is_sentence(&toy, &lark, &format!("{long}}}")));
+    // A single call, after the trigger: the text starts at the name.
+    let single = open_json_lark(&Rule { parallel: false, triggered: true });
+    let after = &open_json_call("get", "{}")["[TOOL_CALLS]".len()..];
+    assert!(is_sentence(&toy, &single, after));
+    assert!(!is_sentence(&toy, &single, &open_json_call("get", "{}")));
+    // With one call allowed a second one is refused.
+    assert!(!is_sentence(&toy, &single, &format!("{after}{}", open_json_call("get", "{}"))));
+    let whole_single = open_json_lark(&Rule { parallel: false, triggered: false });
+    assert!(is_sentence(&toy, &whole_single, &open_json_call("get", "{}")));
+    assert!(!is_sentence(&toy, &whole_single, &format!("{first}{second}")));
+}
+
 #[test]
 fn a_counted_string_has_the_masks_of_its_bounds_far_from_them_and_near_them() {
     // The grammar without a string's upper bound makes the masks far from it

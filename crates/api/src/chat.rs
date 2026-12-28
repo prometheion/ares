@@ -55,6 +55,19 @@ pub struct ChatFormat {
 /// arguments follow as a JSON object, and `call_close` is `"}\n</tool_call>"`.
 /// `param_open`, `key_close` and `param_close` are empty
 /// ([`ToolFormat::json_arguments`]).
+///
+/// A third form writes the same JSON object with no tag after it (Mistral's):
+/// the arguments follow a marker and the name, and the call ends where the
+/// object ends.
+///
+/// ```text
+/// [TOOL_CALLS]NAME[ARGS]{"KEY": VALUE}
+/// ```
+///
+/// `call_open` is `"[TOOL_CALLS]"`, `name_close` is `"[ARGS]"`, and
+/// `call_close` is empty, as are the three pieces of an argument. Only a form
+/// with JSON arguments may have an empty `call_close`: the bracket that closes
+/// the object ends the call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolFormat {
     /// From the start of a call to the name of the tool
@@ -69,7 +82,8 @@ pub struct ToolFormat {
     /// After the value (`"\n</parameter>\n"`).
     pub param_close: String,
     /// After the last argument, to the end of the call
-    /// (`"</function>\n</tool_call>"`).
+    /// (`"</function>\n</tool_call>"`). Empty when the call ends with its JSON
+    /// object (Mistral's form).
     pub call_close: String,
     /// What the template writes between the text of a message and its first
     /// call (`"\n\n"`).
@@ -121,7 +135,7 @@ pub struct ThinkingFormat {
     /// Whether the template reads `reasoning_effort`.
     pub effort: bool,
     /// The usual values of `reasoning_effort` (`minimal`, `low`, `medium`,
-    /// `high`, `xhigh`) that the template refuses, when it reads it.
+    /// `high`, `xhigh`, `max`) that the template refuses, when it reads it.
     #[serde(default)]
     pub refused_efforts: Vec<String>,
     /// When the template writes a reply as named channels between control

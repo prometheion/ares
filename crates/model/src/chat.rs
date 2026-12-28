@@ -711,6 +711,58 @@ mod tests {
         assert_eq!(reply(&text), "<think>x</think>y", "the end of the turn stays out");
     }
 
+    /// Mistral 5 Nano's template makes `[THINK]`, `[/THINK]`, `[TOOL_CALLS]` and `[ARGS]`
+    /// control tokens, and its calls end with their JSON object. The four tags are
+    /// written into the reply as text, as the tags of thinking are; `[INST]` is not.
+    #[test]
+    fn a_reply_writes_the_tags_of_a_call_without_an_end_even_where_they_are_control_tokens() {
+        let tokenizer =
+            tiny_tokenizer_with(&["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[INST]"]);
+        let ids = ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[INST]"]
+            .map(|tag| tokenizer.special_token_id(tag).unwrap());
+        let mut text = ModelText::new("tiny".into(), 64, tokenizer, 8);
+        text.format.thinking = Some(ThinkingFormat {
+            start: "[THINK]".into(),
+            end: "[/THINK]".into(),
+            prompt_on: String::new(),
+            prompt_off: String::new(),
+            on_by_default: true,
+            effort: true,
+            refused_efforts: vec!["minimal".into(), "medium".into(), "xhigh".into()],
+            channels: None,
+        });
+        text.format.tools = Some(ares_api::ToolFormat {
+            call_open: "[TOOL_CALLS]".into(),
+            name_close: "[ARGS]".into(),
+            param_open: String::new(),
+            key_close: String::new(),
+            param_close: String::new(),
+            call_close: String::new(),
+            before_calls: String::new(),
+            between_calls: String::new(),
+        });
+        text.preserved = preserved_tags(&text.tokenizer, &text.format);
+        assert_eq!(text.preserved, [ids[0], ids[1], ids[2], ids[3]]);
+        let mut out = Vec::new();
+        for token in [
+            ids[0],
+            u32::from(b'x'),
+            ids[1],
+            ids[2],
+            u32::from(b'f'),
+            ids[3],
+            u32::from(b'7'),
+            ids[4],
+        ] {
+            text.piece(token, &mut out);
+        }
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "[THINK]x[/THINK][TOOL_CALLS]f[ARGS]7",
+            "[INST] stays out of the reply"
+        );
+    }
+
     fn tiny_tokenizer() -> Tokenizer {
         tiny_tokenizer_with(&[])
     }

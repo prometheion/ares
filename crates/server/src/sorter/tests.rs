@@ -341,3 +341,43 @@ fn a_reply_in_channels_sorts_its_reasoning_commentary_and_atem_call() {
     let cuts: Vec<usize> = (1..planned.len()).filter(|at| planned.is_char_boundary(*at)).collect();
     assert_eq!(sorted_in(sorter(), planned, &cuts), expected);
 }
+
+/// Mistral's form: the prompt opens no block, the model writes `[THINK]` itself, and a call may
+/// come before the block is closed.
+#[test]
+fn a_call_without_an_end_ends_the_thinking_it_stands_in() {
+    let thinking = ThinkingFormat {
+        start: "[THINK]".into(),
+        end: "[/THINK]".into(),
+        prompt_on: String::new(),
+        prompt_off: String::new(),
+        ..thinking()
+    };
+    let format = ToolFormat {
+        call_open: "[TOOL_CALLS]".into(),
+        name_close: "[ARGS]".into(),
+        param_open: String::new(),
+        key_close: String::new(),
+        param_close: String::new(),
+        call_close: String::new(),
+        before_calls: String::new(),
+        between_calls: String::new(),
+    };
+    let sorter = || {
+        let tools = [("now".to_owned(), ares_api::Json::Object(Vec::new()))].into();
+        let calls = CallSplitter::new(format.clone(), tools, true, "call_".into());
+        Sorter::new(Splitter::extracting(&thinking, &thinking.prompt_on), Some(calls))
+    };
+    for (text, want) in [
+        ("[THINK]I look.[TOOL_CALLS]now[ARGS]{}", reply("I look.", "", &[("now", "{}")])),
+        ("[THINK]I look.[/THINK][TOOL_CALLS]now[ARGS]{}", reply("I look.", "", &[("now", "{}")])),
+        (
+            "[THINK]I look.[/THINK]Now.[TOOL_CALLS]now[ARGS]{}",
+            reply("I look.", "Now.", &[("now", "{}")]),
+        ),
+    ] {
+        assert_eq!(sorted_in(sorter(), text, &[]), want, "{text}");
+        let cuts: Vec<usize> = (1..text.len()).collect();
+        assert_eq!(sorted_in(sorter(), text, &cuts), want, "{text}, a letter at a time");
+    }
+}

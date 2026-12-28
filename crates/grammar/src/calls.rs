@@ -288,7 +288,13 @@ impl CallRule<'_> {
             } else {
                 self.body(index, tool, &mut rules, &mut uses_text)?
             };
-            rules.push(format!("b{index}: {body}{}", literal(&format.call_close)));
+            // A call whose end is empty ends with its JSON object: nothing
+            // stands after the body.
+            if format.call_close.is_empty() {
+                rules.push(format!("b{index}: {body}"));
+            } else {
+                rules.push(format!("b{index}: {body}{}", literal(&format.call_close)));
+            }
             let header = |open: &str| literal(&format!("{open}{name}{}", format.name_close));
             first.push(format!("{} b{index}", header(format.after_trigger())));
             next.push(format!("{} b{index}", header(&format.call_open)));
