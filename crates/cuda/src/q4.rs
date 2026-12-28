@@ -824,7 +824,7 @@ impl Q4Kernels {
             .u32(hc)
             .u32(n)
             .f32(eps);
-        let threads = if held { PROMPT_READ_GROUP * hc } else { WIDE_READ_THREADS };
+        let threads = if held { (n / 4).next_multiple_of(32) } else { WIDE_READ_THREADS };
         // SAFETY: the argument list matches the ares_q4_wide_read and ares_q4_prompt_read kernels
         // (one per type of `inject`; the second take no `xn`); the ranges are the caller's guarantee.
         unsafe { function.launch(stream, [rows, 1, 1], [threads, 1, 1], 0, args) }
@@ -2067,10 +2067,9 @@ const READ_UP_THREADS: u32 = 256;
 /// The threads of a block of [`Q4Kernels::wide_read`] (`ARES_Q4_WIDE_THREADS`).
 const WIDE_READ_THREADS: u32 = 512;
 
-/// The threads a stream of `ares_q4_prompt_read` has, and the widest stream it holds
-/// (`ARES_Q4_PROMPT_GROUP`, `ARES_Q4_PROMPT_MAX_N` in `kernels/q4_prompt.cuh`).
-const PROMPT_READ_GROUP: u32 = 256;
-const PROMPT_READ_MAX_N: u32 = 4096;
+/// The widest stream `ares_q4_prompt_read` takes: a block has a thread for every four of its
+/// values (`kernels/q4_prompt.cuh`), at most 1 024.
+const PROMPT_READ_MAX_N: u32 = 4 * 1024;
 
 /// The block of `ares_q4_up_mix` (`kernels/q4_prompt.cuh`): the most streams, the rows of the step
 /// and the values of the mixed input it computes, and its threads.

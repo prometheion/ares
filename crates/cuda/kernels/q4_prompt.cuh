@@ -12,9 +12,10 @@
 //
 // Ported from Basalt (https://github.com/jesdga95/basalt, commit
 // 14a54d72362ff3c92d15acc19fd3054cf20bc3b6, MIT License, Copyright (c) 2026 Jesus Gulfo),
-// src/models/qwen4exp/prefill/kernels_body_hc.inc: `hc_read_kernel` (a group of 256 threads per
-// stream, the streams' values held in registers from the write to the encoding, the dots of
-// `inject` over the held values) and `gr_up_mix_kernel` / `gr_up_mix_q_kernel` (tiles of 128 rows
+// src/models/qwen4exp/prefill/kernels_body_hc.inc: `hc_read_kernel` (the streams' values held in
+// registers from the write to the encoding, the dots of `inject` over the held values; there each
+// stream has 256 threads of its own, here every thread has a part of all streams, so that two
+// blocks fit a multiprocessor instead of one) and `gr_up_mix_kernel` / `gr_up_mix_q_kernel` (tiles of 128 rows
 // by 32 values of every stream, three stages of shared memory, the order of the weight rows that
 // gives a lane four adjacent values, the mean in the epilogue). Basalt follows ninfer's fused
 // prefill mix there (https://github.com/Neroued/ninfer, src/ops/gated_residual/mix/fp8/rtx5090/
@@ -40,11 +41,10 @@
 
 #if !ARES_HIP
 
-// The most streams of a mixer the two kernels take, and the most values of a stream the first does.
+// The most streams of a mixer the two kernels take, and the most threads of a block of the first:
+// one for every four values of a stream.
 #define ARES_Q4_PROMPT_STREAMS 4
-#define ARES_Q4_PROMPT_GROUP 256
-#define ARES_Q4_PROMPT_PARTS 4
-#define ARES_Q4_PROMPT_MAX_N (ARES_Q4_PROMPT_GROUP * ARES_Q4_PROMPT_PARTS * 4)
+#define ARES_Q4_PROMPT_MAX_THREADS 1024
 
 static __device__ __forceinline__ float ares_warp_max(float v) {
 #pragma unroll
@@ -54,75 +54,76 @@ static __device__ __forceinline__ float ares_warp_max(float v) {
     return v;
 }
 
-// The read of row `blockIdx.x` up to the product of `down`, with the arguments and results of
-// ares_q4_wide_read_t (q4_wide.cuh) but for the normed streams in f32, which it does not write.
-// ARES_Q4_PROMPT_GROUP threads per stream, one block per row; `inject` may be null.
+// The read of row `blockIdx.x` up to the product of `down`: the arguments and results of
+// ares_q4_wide_read_t (q4_wide.cuh) but for the normed streams in f32, which it does not give.
+// That kernel reads the residual it has just written again; here a thread holds its values from the
+// write to the f16 rows. One block per row, with a thread for four values of every stream (n / 4 of
+// them, rounded up to whole warps), so that it holds one run of them a stream.
 template <class W>
 static __device__ __forceinline__ void ares_q4_prompt_read_t(float* r, const float* block_out, const float* inj,
                                                              const float* norm, __half* x16, const uint8_t* inject,
                                                              float* inj_out, uint32_t ty, uint32_t block, uint32_t rows,
                                                              uint32_t hc, uint32_t n, float eps) {
-    constexpr int PARTS = ARES_Q4_PROMPT_PARTS;
-    __shared__ float squares[32], peaks[32], dots[ARES_Q4_PROMPT_STREAMS][32];
-    const uint32_t row = blockIdx.x, tid = threadIdx.x;
-    const uint32_t c = tid / ARES_Q4_PROMPT_GROUP, first = tid % ARES_Q4_PROMPT_GROUP;
-    const uint32_t lane = tid & 31, warp = tid >> 5, warps = blockDim.x >> 5;
+    constexpr uint32_t HC = ARES_Q4_PROMPT_STREAMS;
+    __shared__ float squares[HC][32], peaks[32], dots[HC][32];
+    const uint32_t row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, warps = blockDim.x >> 5;
     const uint32_t chunks = n >> 2;
-    float4* const r4 = reinterpret_cast<float4*>(r) + (static_cast<size_t>(row) * hc + c) * chunks;
-    const float4* const o4 = reinterpret_cast<const float4*>(block_out) + static_cast<size_t>(row) * chunks;
-    const float4* const w4 = reinterpret_cast<const float4*>(norm) + static_cast<size_t>(c) * chunks;
+    const bool live = tid < chunks, write = block_out != nullptr;
+    float4* const r4 = reinterpret_cast<float4*>(r) + static_cast<size_t>(row) * hc * chunks + tid;
+    const float4* const w4 = reinterpret_cast<const float4*>(norm) + tid;
+    const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    // This thread's values of its stream stay in registers to the end.
-    float4 v[PARTS];
+    // Every load is on its way before the first value is used.
+    float4 v[HC], o = zero;
+    float factor[HC];
 #pragma unroll
-    for (int p = 0; p < PARTS; p++) {
-        const uint32_t k = first + p * ARES_Q4_PROMPT_GROUP;
-        v[p] = k < chunks ? r4[k] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t c = 0; c < HC; c++) {
+        v[c] = live && c < hc ? r4[c * chunks] : zero;
+        factor[c] = write && c < hc ? inj[static_cast<size_t>(row) * hc + c] : 0.0f;
     }
-    const bool write = block_out != nullptr;
-    const float factor =
-        write ? 2.0f * ares_sigmoid(inj[static_cast<size_t>(row) * hc + c] / static_cast<float>(hc)) : 0.0f;
-    float ssq = 0.0f;
+    if (write && live) {
+        o = reinterpret_cast<const float4*>(block_out)[static_cast<size_t>(row) * chunks + tid];
+    }
 #pragma unroll
-    for (int p = 0; p < PARTS; p++) {
-        const uint32_t k = first + p * ARES_Q4_PROMPT_GROUP;
-        if (k < chunks) {
-            if (write) {
-                const float4 o = o4[k];
-                v[p] = make_float4(fmaf(o.x, factor, v[p].x), fmaf(o.y, factor, v[p].y), fmaf(o.z, factor, v[p].z),
-                                   fmaf(o.w, factor, v[p].w));
-                r4[k] = v[p];
+    for (uint32_t c = 0; c < HC; c++) {
+        if (c < hc) {
+            float4 x = v[c];
+            if (write && live) {
+                const float f = 2.0f * ares_sigmoid(factor[c] / static_cast<float>(hc));
+                x = make_float4(fmaf(o.x, f, x.x), fmaf(o.y, f, x.y), fmaf(o.z, f, x.z), fmaf(o.w, f, x.w));
+                r4[c * chunks] = x;
+                v[c] = x;
             }
-            ssq += (v[p].x * v[p].x + v[p].y * v[p].y) + (v[p].z * v[p].z + v[p].w * v[p].w);
+            const float ssq = ares_warp_sum((x.x * x.x + x.y * x.y) + (x.z * x.z + x.w * x.w));
+            if (lane == 0) {
+                squares[c][warp] = ssq;
+            }
         }
     }
-    ssq = ares_warp_sum(ssq);
-    if (lane == 0) {
-        squares[warp] = ssq;
-    }
     __syncthreads();
-    constexpr uint32_t WARPS = ARES_Q4_PROMPT_GROUP / 32;
-    const float scale = rsqrtf(ares_warp_sum(lane < WARPS ? squares[c * WARPS + lane] : 0.0f) / static_cast<float>(n) + eps);
-
     const uint32_t bv = (block & 0xffu) != 0 ? block & 0xffu : 256u;
     const size_t row_bytes = static_cast<size_t>(hc * n / bv) * (block >> 8);
-    float peak = 0.0f, dot[ARES_Q4_PROMPT_STREAMS];
+    float peak = 0.0f, dot[HC];
 #pragma unroll
-    for (int j = 0; j < ARES_Q4_PROMPT_STREAMS; j++) {
+    for (uint32_t j = 0; j < HC; j++) {
         dot[j] = 0.0f;
     }
 #pragma unroll
-    for (int p = 0; p < PARTS; p++) {
-        const uint32_t k = first + p * ARES_Q4_PROMPT_GROUP;
-        if (k < chunks) {
-            const float4 w = w4[k];
-            v[p] = make_float4(v[p].x * scale * w.x, v[p].y * scale * w.y, v[p].z * scale * w.z, v[p].w * scale * w.w);
-            peak = fmaxf(peak, ares_f16_act_max4(v[p]));
-            if (inject != nullptr) {
+    for (uint32_t c = 0; c < HC; c++) {
+        if (c < hc) {
+            const float ssq = ares_warp_sum(lane < warps ? squares[c][lane] : 0.0f);
+            const float scale = rsqrtf(ssq / static_cast<float>(n) + eps);
+            if (live) {
+                const uint32_t at = c * chunks;
+                const float4 w = w4[at], x = v[c];
+                v[c] = make_float4(x.x * scale * w.x, x.y * scale * w.y, x.z * scale * w.z, x.w * scale * w.w);
+                peak = fmaxf(peak, ares_f16_act_max4(v[c]));
+                if (inject != nullptr) {
 #pragma unroll
-                for (uint32_t j = 0; j < ARES_Q4_PROMPT_STREAMS; j++) {
-                    if (j < hc) {
-                        dot[j] += ares_q4_dot4(W::run4(inject + j * row_bytes, 4 * (c * chunks + k), ty), v[p]);
+                    for (uint32_t j = 0; j < HC; j++) {
+                        if (j < hc) {
+                            dot[j] += ares_q4_dot4(W::run4(inject + j * row_bytes, 4 * (at + tid), ty), v[c]);
+                        }
                     }
                 }
             }
@@ -132,9 +133,9 @@ static __device__ __forceinline__ void ares_q4_prompt_read_t(float* r, const flo
     if (lane == 0) {
         peaks[warp] = peak;
     }
-    if (inject != nullptr) {
 #pragma unroll
-        for (uint32_t j = 0; j < ARES_Q4_PROMPT_STREAMS; j++) {
+    for (uint32_t j = 0; j < HC; j++) {
+        if (inject != nullptr && j < hc) {
             const float s = ares_warp_sum(dot[j]);
             if (lane == 0) {
                 dots[j][warp] = s;
@@ -142,11 +143,12 @@ static __device__ __forceinline__ void ares_q4_prompt_read_t(float* r, const flo
         }
     }
     __syncthreads();
-    if (inject != nullptr && warp < hc) {
-        const float s = ares_warp_sum(lane < warps ? dots[warp][lane] : 0.0f);
-        if (lane == 0) {
-            inj_out[static_cast<size_t>(row) * hc + warp] = s;
+    if (inject != nullptr && tid < hc) {
+        float s = 0.0f;
+        for (uint32_t w = 0; w < warps; w++) {
+            s += dots[tid][w];
         }
+        inj_out[static_cast<size_t>(row) * hc + tid] = s;
     }
     float down, up;
     ares_f16_act_scale(ares_warp_max(lane < warps ? peaks[lane] : 0.0f), &down, &up);
@@ -155,16 +157,15 @@ static __device__ __forceinline__ void ares_q4_prompt_read_t(float* r, const flo
     }
     __half* const h = x16 + static_cast<size_t>(row) * ares_f16_act_pitch(hc * n);
 #pragma unroll
-    for (int p = 0; p < PARTS; p++) {
-        const uint32_t k = first + p * ARES_Q4_PROMPT_GROUP;
-        if (k < chunks) {
-            ares_f16_act_store(h, c * chunks + k, v[p], down);
+    for (uint32_t c = 0; c < HC; c++) {
+        if (live && c < hc) {
+            ares_f16_act_store(h, c * chunks + tid, v[c], down);
         }
     }
 }
 
 #define ARES_Q4_PROMPT_READ(NAME, W)                                                                          \
-    extern "C" __global__ void __launch_bounds__(ARES_Q4_PROMPT_GROUP * ARES_Q4_PROMPT_STREAMS)                \
+    extern "C" __global__ void __launch_bounds__(ARES_Q4_PROMPT_MAX_THREADS)                                   \
         NAME(float* r, const float* block_out, const float* inj, const float* norm, __half* x16,              \
              const uint8_t* inject, float* inj_out, uint32_t ty, uint32_t block, uint32_t rows, uint32_t hc,  \
              uint32_t n, float eps) {                                                                         \
