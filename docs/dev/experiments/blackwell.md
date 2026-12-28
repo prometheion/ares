@@ -420,22 +420,22 @@ both are 5 to 15 % shorter (more for few rows):
 
 | Rows | RTX 5060 Ti | RTX 4070 | RTX 3060 |
 | --- | --- | --- | --- |
-| 9 | 71 / 55 | 71 / 56 | 108 / 87 |
-| 32 | 69 / 59 | 64 / 59 | 90 / 86 |
-| 64 | 83 / 72 | 81 / 70 | 126 / 108 |
-| 128 | 126 / 107 | 117 / 103 | 207 / 177 |
-| 512 | 322 / 276 | 286 / 246 | 663 / 510 |
-| 1 024 | 660 / 540 | 577 / 448 | 1 221 / 925 |
+| 9 | 71 / 55 | 71 / 58 | 111 / 88 |
+| 32 | 69 / 59 | 63 / 59 | 91 / 86 |
+| 64 | 83 / 72 | 81 / 70 | 126 / 109 |
+| 128 | 126 / 107 | 115 / 104 | 200 / 167 |
+| 256 | 177 / 152 | 157 / 136 | 375 / 285 |
+| 512 | 322 / 276 | 286 / 246 | 651 / 494 |
+| 1 024 | 660 / 540 | 578 / 441 | 1 211 / 889 |
 
-(The 5060 Ti under an exclusive hold, load 1 to 2; the others beside builds, load 11 to 14, but for
-1 024 rows, which are from an exclusive hold before the last commit.) By launch, 512 rows, from time
-stamps, us:
+(The 5060 Ti under an exclusive hold, load 1 to 2; the others beside builds, load 11 to 13.) By launch,
+512 rows, from time stamps, us:
 
 | | A: read, down, squash, up, mean | B: read, down, squash, up with the mean |
 | --- | --- | --- |
 | RTX 5060 Ti | 126, 73, 14, 82, 27 | 116, 74, 8, 78 |
 | RTX 4070 | 110, 75, 6, 73, 23 | 100, 78, 6, 61 |
-| RTX 3060 | 231, 145, 20, 169, 96 | 182, 146, 19, 156 |
+| RTX 3060 | 231, 143, 20, 160, 97 | 175, 143, 20, 156 |
 
 The 35B (UD-Q4_K_XL, one RTX 5060 Ti, 40 GiB of RAM, load 2 to 8), A B A B:
 
