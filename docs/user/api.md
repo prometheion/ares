@@ -95,9 +95,10 @@ The sampling fields are the fields of the options in
 [options.md](options.md#defaults-of-request-fields), with their ranges and
 defaults (`temperature`, `top_k`, ..., `samplers`, `seed`). A request's own
 value holds; where it leaves a field out, the option or preset key holds, then
-the main model file's `general.sampling.*` key, then the engine's own value. A
-request that names no temperature is not greedy when the model file or an
-option sets one; `"temperature": 0` is greedy. And:
+the main model file's `general.sampling.*` keys (`temp`, `top_k`, `top_p`,
+`min_p`), then the engine's own value. A request that names no temperature is
+not greedy when the model file or an option sets one; `"temperature": 0` is
+greedy. And:
 
 | Field | Notes |
 | --- | --- |

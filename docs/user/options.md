@@ -229,12 +229,13 @@ is the field's name with dashes (`--top-p` for `top_p`), and takes the values a
 request may send, in the forms below (a request's `top_k: -1` and llama.cpp's
 string of letters for `samplers` are a request's alone). A request's own value
 always holds; where it leaves a field out, the option or preset key holds, then
-the main model file's `general.sampling.*` key, then the engine's own value. A
-request that names no temperature is therefore not greedy when the model file
-names `general.sampling.temp` or an option sets `--temperature`; `--temperature
-0` or `"temperature": 0` is greedy. A `general.sampling.*` key Ares has no
-option for, and a value outside its option's range, is named in the log and not
-taken; the load goes on.
+the main model file's `general.sampling.*` key, then the engine's own value. Ares
+takes the four keys the files of its models carry: `temp`, `top_k`, `top_p` and
+`min_p`. A request that names no temperature is therefore not greedy when the
+model file names `temp` or an option sets `--temperature`; `--temperature 0` or
+`"temperature": 0` is greedy, and with only these four keys it is greedy for
+every file. A `general.sampling.*` key Ares does not take, and a value outside
+its option's range, is named in the log and not taken; the load goes on.
 
 | Option | Meaning | Values | Default |
 | --- | --- | --- | --- |
@@ -244,23 +245,23 @@ taken; the load goes on.
 | `--min-p <P>` | Drop tokens less than P times as probable as the best | 0 to 1 | the model file's `min_p`, else `0` |
 | `--typical-p <P>` | Locally typical sampling | above 0, at most 1; `1` is off | `1` |
 | `--top-n-sigma <N>` | Keep the tokens within N standard deviations of the best logit | a number; `0` or less is off | `0` |
-| `--xtc-probability <P>` | XTC: the chance that the most probable tokens are removed | 0 to 1 | the model file's `xtc_probability`, else `0` (off) |
-| `--xtc-threshold <P>` | XTC: the probability from which a token is one of them | 0 to 1 | the model file's `xtc_threshold`, else `0.1` |
+| `--xtc-probability <P>` | XTC: the chance that the most probable tokens are removed | 0 to 1 | `0` (off) |
+| `--xtc-threshold <P>` | XTC: the probability from which a token is one of them | 0 to 1 | `0.1` |
 | `--dynatemp-range <R>` | A temperature that moves by R around `--temperature` with the entropy | from 0 | `0` (off) |
 | `--dynatemp-exponent <E>` | The exponent of that move | from 0 | `1` |
-| `--repeat-penalty <N>` | Lowers the logits of the tokens in the last `--repeat-last-n` tokens by this factor | above 0; `1` is off | the model file's `penalty_repeat`, else `1` |
+| `--repeat-penalty <N>` | Lowers the logits of the tokens in the last `--repeat-last-n` tokens by this factor | above 0; `1` is off | `1` |
 | `--presence-penalty <N>` | Subtracted once from the logits of those tokens | -2 to 2 | `0` |
 | `--frequency-penalty <N>` | Subtracted from their logits for every time they stand there | -2 to 2 | `0` |
-| `--repeat-last-n <N>` | The tokens the three penalties look at | 0 to 1024; `0` turns them off | the model file's `penalty_last_n`, else `64` |
+| `--repeat-last-n <N>` | The tokens the three penalties look at | 0 to 1024; `0` turns them off | `64` |
 | `--dry-multiplier <N>` | DRY, the penalty for a token that would repeat a sequence: its strength | from 0 | `0` (off) |
 | `--dry-base <N>` | DRY's base, which the penalty grows by with the length of the repeat | from 0 | `1.75` |
 | `--dry-allowed-length <N>` | The longest repeat DRY lets pass | up to 1024 | `2` |
 | `--dry-penalty-last-n <N>` | The tokens DRY looks back on | up to 1024 | `64` |
 | `--dry-sequence-breakers <JSON>` | Strings a repeated sequence does not reach across | a JSON array of strings | `["\n", ":", "\"", "*"]` |
-| `--mirostat <0\|1\|2>` | Mirostat in place of the other samplers | `0` (off), `1`, `2` | the model file's `mirostat`, else `0` |
-| `--mirostat-tau <N>` | Mirostat's target surprise | above 0 | the model file's `mirostat_tau`, else `5` |
-| `--mirostat-eta <N>` | Mirostat's rate | from 0 | the model file's `mirostat_eta`, else `0.1` |
-| `--samplers <LIST>` | The samplers that apply and their order | names separated by commas; `penalties` and `dry` first and once each, at most 16 others | the model file's `sequence` (llama.cpp's names separated by `;`), else `penalties,dry,top_n_sigma,top_k,typ_p,top_p,min_p,xtc,temperature` |
+| `--mirostat <0\|1\|2>` | Mirostat in place of the other samplers | `0` (off), `1`, `2` | `0` |
+| `--mirostat-tau <N>` | Mirostat's target surprise | above 0 | `5` |
+| `--mirostat-eta <N>` | Mirostat's rate | from 0 | `0.1` |
+| `--samplers <LIST>` | The samplers that apply and their order | names separated by commas; `penalties` and `dry` first and once each, at most 16 others | `penalties,dry,top_n_sigma,top_k,typ_p,top_p,min_p,xtc,temperature` |
 | `--seed <N>` | The seed of a request that names none, which then draws the same for the same prompt; a request asks for a draw of its own with `seed: -1` | a whole number from 0 | a new seed for every request |
 | `--reasoning-budget-tokens <N>` | The most tokens the thinking of a reply may take; then the budget's message and the end of the thinking are written, and the answer follows | a number of tokens | none: no budget |
 | `--reasoning-budget-message <TEXT>` | What is written before the end of the thinking when its budget is spent | text | none |

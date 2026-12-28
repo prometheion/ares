@@ -502,6 +502,22 @@ fn a_bad_sampling_value_warns_and_the_load_goes_on_and_a_file_without_keys_says_
 }
 
 #[test]
+fn the_start_log_says_a_model_whose_file_is_not_there_yet_is_read_when_it_loads() {
+    let dir = scratch("sampling-unread");
+    let ini = dir.join("models.ini");
+    let text =
+        format!("[m]\nmodel = qwen3.8-27b\nquant = UD-IQ1_S\nmodels-dir = {}\n", dir.display());
+    std::fs::write(&ini, text).unwrap();
+    let mut server = serve(&["--models-preset", ini.to_str().unwrap()]);
+    let log = server.logged().join("\n");
+    assert!(log.contains("the model file cannot be read yet"), "{log}");
+    assert!(log.contains("its file is read when it loads"), "{log}");
+    let list = server.get("/v1/models").json();
+    assert_eq!(list["data"][0]["id"], "m");
+    server.stop();
+}
+
+#[test]
 fn a_drafter_s_and_a_projector_s_sampling_keys_are_not_read() {
     let main = host_with_sampling("sampling-main", |b| b);
     let keys = scratch("sampling-other-keys").join("keys.gguf");

@@ -8,7 +8,7 @@ the release's notes.
 
 ### Breaking changes
 
-- A request that names no temperature is no longer greedy: it takes the model file's `general.sampling.*` defaults or the server's options; `--temperature 0` or `"temperature": 0` brings that back (#0)
+- A request that names no temperature is no longer greedy: it takes the server's options or the model file's `general.sampling.*` defaults (`temp`, `top_k`, `top_p`, `min_p`); `--temperature 0` or `"temperature": 0` brings that back (#0)
 
 ### Features
 

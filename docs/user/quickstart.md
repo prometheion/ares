@@ -187,9 +187,9 @@ curl http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/jso
 ```
 
 The reasoning comes back in `message.reasoning_content`, the answer in `message.content`. Add
-`"stream": true` for Server-Sent Events. Without sampling fields the reply takes the model file's
-`general.sampling.*` defaults, then the server's options, else the engine's own; `"temperature": 0`
-is greedy.
+`"stream": true` for Server-Sent Events. Without sampling fields the reply takes the server's
+options, then the model file's `general.sampling.*` defaults, else the engine's own; `"temperature":
+0` is greedy.
 
 ## Claude Code
 

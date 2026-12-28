@@ -101,15 +101,14 @@ the stages are.
 
 In order: the request's value, then the option or preset key if the server has one for that field
 (`--temperature`, `--top-p`, ...: see [The defaults of a model's requests](api.md#the-defaults-of-a-models-requests)),
-then the main model file's `general.sampling.*` key, else the engine's own. The file keys are
-`temp`, `top_k`, `top_p`, `min_p`, `xtc_probability`, `xtc_threshold`, `penalty_last_n` (for
-`repeat_last_n`), `penalty_repeat` (for `repeat_penalty`), `mirostat`, `mirostat_tau`,
-`mirostat_eta`, and `sequence` (llama.cpp's sampler names separated by `;`, for `samplers`, in an
-order that `order_problem` accepts). They are read once into `Defaults::sampling` when the file is
-read; a value outside its option's range is left out with a warning naming the key and the value, a
-key that is not taken is named once, and the load goes on. Only the main model's file counts, not a
-projector's or a drafter's. The load logs one line with what came from the file, and `/props` and
-`/v1/models` report the defaults in force. The engine's own values are:
+then the main model file's `general.sampling.*` key, else the engine's own. Ares takes the four
+keys the files of its models carry: `temp`, `top_k`, `top_p` and `min_p`, in any GGUF number type;
+`top_k` below 0 is 0 (off), as in llama.cpp. They are read at every load, off the models' lock,
+into `Defaults::sampling` under the options; a value outside its option's range is left out with a
+warning naming the key, value and reason, any other `general.sampling.*` key is named once as not
+taken, and the load goes on. Only the main model's file counts, not a projector's or a drafter's.
+The load logs one line with what came from the file, and `/props` and `/v1/models` report the
+defaults in force. The engine's own values are:
 
 | Field | Engine's own value |
 | --- | --- |

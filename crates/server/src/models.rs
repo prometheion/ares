@@ -283,6 +283,9 @@ pub struct Listed {
     pub status: ModelEvent,
     /// What a request to the model gets for the fields it leaves out.
     pub defaults: Arc<Defaults>,
+    /// Whether the main model file was read for its sampling keys the last
+    /// time they were read.
+    pub file_read: bool,
     /// How far its load has got, while it loads (#312).
     pub load: Option<crate::progress::Load>,
     /// How long its last load took, in seconds.
@@ -1551,6 +1554,7 @@ impl Models {
                 card: entry.card.clone(),
                 status: ModelEvent { model, status, reason },
                 defaults: entry.defaults.clone(),
+                file_read: entry.file_read,
                 load: (status == "loading")
                     .then(|| crate::progress::of(&entry.preset.id))
                     .flatten(),

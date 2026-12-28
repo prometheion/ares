@@ -522,7 +522,15 @@ async fn run(
     let models = Arc::new(Models::start(presets, loader, Arc::new(SystemClock::default())));
     // What a request to each model gets for the fields it leaves out, once.
     for model in models.list() {
-        tracing::info!(model = model.id.as_str(), "{}", model.defaults.as_ref());
+        if model.file_read {
+            tracing::info!(model = model.id.as_str(), "{}", model.defaults.as_ref());
+        } else {
+            tracing::info!(
+                model = model.id.as_str(),
+                "{}; its file is read when it loads",
+                model.defaults.as_ref()
+            );
+        }
     }
 
     // How far the stop has come: 1, no new connections and running requests

@@ -325,7 +325,7 @@ fn warm_up<B: MixtureGpu>(
         lora: None,
         model: name.to_owned(),
         prompt: Prompt::Text(WARM_UP.to_owned()),
-        sampling: Sampling { temperature: Some(0.0), ..Sampling::default() },
+        sampling: Sampling::default(),
         max_tokens: Some(WARM_UP_TOKENS),
         stop: Vec::new(),
         draft: true,
