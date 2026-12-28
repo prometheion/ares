@@ -653,6 +653,12 @@ below is rows and small additions. Its rule stays: a part is merged with the fir
 
 Steps 5, 6 and 7 do not depend on each other. Step 3 depends on nothing.
 
+**Step 12's CPU part is built.** `crates/model/src/nemochonk/vision` holds the pixtral projector's
+description, its weight table, the image's sizes, patches, positions, merge and row breaks, a
+made-up projector and the CPU reference; `crates/model/tests/nemochonk_vision.rs` and
+`nemochonk_vision_real.rs` test them. It is not wired into the server, and a picture against
+llama.cpp is owed (`docs/dev/architecture/images.md`, "Pixtral's projector").
+
 ### The tiny model
 
 It is the heart of the plan: a file of random weights with every kind of block, that llama.cpp reads too.
