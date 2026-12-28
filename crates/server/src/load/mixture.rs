@@ -37,8 +37,8 @@ use ares_model::mixture::{
     DeviceMemory, Mixture, MixtureGpu, ModelOptions, MtpWindow, OpenError, Options, Placement,
     PruneSetup, RoleMemory, Spread, TensorChoice, away_bytes, batch_rows, drafter_bytes,
     indexer_of, memory_of, mtp_page_bytes, near_price, page_parts, page_parts_for, place,
-    place_for, profile_key, reads_layer_by_layer, slot_floors, step_rows, step_rows_for, tier_want,
-    window_price,
+    place_for, profile_key, reads_layer_by_layer, slot_floors, step_growth, step_rows,
+    step_rows_for, tier_want, window_price,
 };
 use ares_model::pipeline::Shape;
 use ares_model::vision::Projector;
@@ -1119,7 +1119,12 @@ impl<B: MixtureGpu> Planning<'_, B> {
             .map(|(d, page)| d.slots + page * pages_of_trial)
             .collect();
         let rooms = rooms_of(&placement, page_bytes.iter().copied(), pages_of_trial);
-        let tower = self.asked.projector.as_ref().map_or(0, Projector::vram_bytes);
+        // What a pool's device takes that the trial does not hold: the image tower, and what the
+        // widest step `steps` may choose adds.
+        let widest = self.options.batch.unwrap_or(DEFAULT_BATCH).max(self.prompt_rows);
+        let later = self.asked.projector.as_ref().map_or(0, Projector::vram_bytes)
+            + step_growth(config, &trial_options.part, self.own_rows, widest)
+                .map_err(model_error)?;
         let floors = slot_floors(config, &placement);
         let parts = page_parts::<B>(&gguf, self.devices, &trial_options, &placement)
             .map_err(model_error)?;
@@ -1136,7 +1141,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let mtp = self.asked.mtp.as_ref().map(|(_, file)| file);
         let ram_of = |near| {
             kv_ram(
-                (self.options, self.heap.as_ref(), tower),
+                (self.options, self.heap.as_ref(), later),
                 &gguf,
                 mtp,
                 &placement,
@@ -1924,12 +1929,11 @@ fn final_heap(heap: Option<HeapCap>, placement: &Placement, tower: u64) -> Optio
 /// as the store books it ([`tier_want`]: its want and its floor) when device `d` has `rooms[d]`
 /// bytes for slots and keys, of which the indexer's keys of `context` tokens and the K and V of
 /// the near pages (`parts`) are taken out; the MTP block of `mtp` counts as the store counts it.
-/// `per_page` is what a page's K and V take in RAM. On a pool the image tower (`tower` bytes) and
-/// the final step stay with the device: the trial's step is of fewer rows and has no copies of far
-/// blocks, and a step takes a thirty-second of its device at most ([`step_rows`]).
+/// `per_page` is what a page's K and V take in RAM. On a pool `later` bytes stay with the device:
+/// what it takes that the trial's `placement` does not hold.
 #[allow(clippy::too_many_arguments)]
 fn kv_ram(
-    (options, heap, tower): (&LoadOptions, Option<&HeapCap>, u64),
+    (options, heap, later): (&LoadOptions, Option<&HeapCap>, u64),
     gguf: &Gguf,
     mtp: Option<&Gguf>,
     placement: &Placement,
@@ -1952,10 +1956,7 @@ fn kv_ram(
     let checkpoint =
         placement.devices.iter().map(|d| d.state).sum::<u64>() / u64::from(parallel.max(1));
     let room_for_slots = room.first().copied().unwrap_or(0);
-    let planned = heap.map(|h| {
-        let step = h.pool.map_or(0, |(_, pool)| pool.device() / 32);
-        h.planned(pool_takes(h, placement, room_for_slots, tower + step))
-    });
+    let planned = heap.map(|h| h.planned(pool_takes(h, placement, room_for_slots, later)));
     Ok(plan::KvRam::new(
         super::ram::lockable(options.ram, planned.as_ref()),
         super::ram::checkpoints_kept(
@@ -3140,7 +3141,7 @@ mod tests {
     /// host (#207).
     #[test]
     fn a_pool_larger_than_the_model_leaves_the_host_the_rest() {
-        let (path, gguf, _config, placement, parts, trial_pages) = roomy_mixture("pool-room");
+        let (path, gguf, config, placement, parts, trial_pages) = roomy_mixture("pool-room");
         let pool = crate::load::pool::Pool { bytes: 42 * GIB, host: 42 * GIB / 4 };
         let heap = HeapCap {
             ordinal: 0,
@@ -3177,18 +3178,24 @@ mod tests {
             Bytes(taken),
             Bytes(pool.bytes)
         );
-        // The context is planned on no more RAM than the final cap leaves, with a step's growth.
+        // The context is planned on no more RAM than the final cap leaves, and what the device
+        // takes later is not the host's; a wider step's growth is such a part.
         let options =
             LoadOptions { ram: Some(1 << 40), ..LoadOptions::new(path.to_str().unwrap()) };
         let pages = parts.iter().map(|(kv, keys)| kv + keys);
         let rooms = rooms_of(&placement, pages, u64::from(trial_pages));
-        let planned_ram = |tower| {
-            let (rows, near) = (DEFAULT_PARALLEL.min(MAX_ROWS), (TRIAL_CONTEXT, 1));
-            let on = (&options, Some(&heap), tower);
-            kv_ram(on, &gguf, None, &placement, (&rooms, &parts), near, 1 << 20, rows).unwrap().free
+        let rows = DEFAULT_PARALLEL.min(MAX_ROWS);
+        let free = |later| {
+            let on = (&options, Some(&heap), later);
+            let (rooms, tokens) = ((&rooms[..], &parts[..]), (TRIAL_CONTEXT, 1));
+            kv_ram(on, &gguf, None, &placement, rooms, tokens, 1 << 20, rows).unwrap().free
         };
-        assert!(planned_ram(0) + pool.device() / 32 <= planned.cap + (64 << 20));
-        assert_eq!(planned_ram(0) - planned_ram(GIB), GIB);
+        assert!(free(0) <= planned.cap);
+        assert_eq!(free(0) - free(GIB), GIB);
+        let part = Options { max_slots: rows, cells: TRIAL_CONTEXT, ..Options::default() };
+        let growth = |asked| step_growth(&config, &part, MAX_ROWS, asked).unwrap();
+        assert_eq!(growth(MAX_ROWS), 0);
+        assert!(0 < growth(DEFAULT_BATCH / 2) && growth(DEFAULT_BATCH / 2) < growth(DEFAULT_BATCH));
         std::fs::remove_file(&path).ok();
     }
 
