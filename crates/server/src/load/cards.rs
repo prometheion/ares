@@ -1147,6 +1147,42 @@ mod tests {
         assert_ne!(key(&options, &named, &gguf), base);
     }
 
+    /// A start without `--context` on a model with a default (Qwen4 35B-A3B:
+    /// 262144) and one with `--context 262144` must not mix up a stored way:
+    /// their keys name the default and the named context separately, and a
+    /// way kept for one is not read for the other.
+    #[test]
+    fn a_default_context_does_not_share_a_way_with_a_named_context() {
+        use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
+        let root = crate::load::fetch::hub_server::scratch("cards-default-context");
+        let made =
+            Synthetic { shape: Made { n_ctx: 1_048_576, ..Made::small() }, ..Synthetic::small(1) };
+        let path = root.join("model.gguf");
+        std::fs::write(&path, made.bytes()).unwrap();
+        let mut options = LoadOptions::new(&path);
+        options.cache = Some(root.clone());
+        let site = site();
+        let gguf = ares_gguf::Gguf::open(&path).unwrap();
+        let default_key = key(&options, &site, &gguf);
+        assert!(default_key.contains("default 262144"), "{default_key}");
+        let named = LoadOptions { context: Some(262_144), ..options.clone() };
+        let named_key = key(&named, &site, &gguf);
+        assert_ne!(default_key, named_key);
+        keep_way(&options, &site, Way::Main, "found for the default");
+        assert_eq!(
+            read_kept_for(&kept_file(&named, &site), &setup_key(&named, &site)),
+            None,
+            "a way found without --context is not read for a named context"
+        );
+        keep_way(&named, &site, Way::Layers, "found for the named context");
+        assert_eq!(
+            read_kept_for(&kept_file(&options, &site), &setup_key(&options, &site))
+                .map(|kept| kept.way),
+            Some(Way::Main),
+            "a way found for a named context is not read without --context"
+        );
+    }
+
     /// A mixture's file with no tensors, enough for a load to see a mixture and its key.
     fn options_at(root: &Path) -> LoadOptions {
         let path = root.join("model.gguf");
