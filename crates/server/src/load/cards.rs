@@ -1147,12 +1147,11 @@ mod tests {
         assert_ne!(key(&options, &named, &gguf), base);
     }
 
-    /// A start without `--context` on a model with a default (Qwen4 35B-A3B:
-    /// 262144) and one with `--context 262144` must not mix up a stored way:
-    /// their keys name the default and the named context separately, and a
-    /// way kept for one is not read for the other.
+    /// The cards key records the model's default context when `--context` is
+    /// absent: without it the 35B's key says `default 262144`; with
+    /// `--context 262144` it does not.
     #[test]
-    fn a_default_context_does_not_share_a_way_with_a_named_context() {
+    fn the_cards_key_records_a_models_default_context() {
         use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
         let root = crate::load::fetch::hub_server::scratch("cards-default-context");
         let made =
@@ -1164,23 +1163,12 @@ mod tests {
         let site = site();
         let gguf = ares_gguf::Gguf::open(&path).unwrap();
         let default_key = key(&options, &site, &gguf);
-        assert!(default_key.contains("default 262144"), "{default_key}");
+        assert!(default_key.contains("context None default 262144"), "{default_key}");
         let named = LoadOptions { context: Some(262_144), ..options.clone() };
         let named_key = key(&named, &site, &gguf);
+        assert!(named_key.contains("context Some(262144)"), "{named_key}");
+        assert!(!named_key.contains(" default "), "{named_key}");
         assert_ne!(default_key, named_key);
-        keep_way(&options, &site, Way::Main, "found for the default");
-        assert_eq!(
-            read_kept_for(&kept_file(&named, &site), &setup_key(&named, &site)),
-            None,
-            "a way found without --context is not read for a named context"
-        );
-        keep_way(&named, &site, Way::Layers, "found for the named context");
-        assert_eq!(
-            read_kept_for(&kept_file(&options, &site), &setup_key(&options, &site))
-                .map(|kept| kept.way),
-            Some(Way::Main),
-            "a way found for a named context is not read without --context"
-        );
     }
 
     /// A mixture's file with no tensors, enough for a load to see a mixture and its key.

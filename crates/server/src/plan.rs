@@ -1782,6 +1782,19 @@ mod tests {
         assert_eq!(asked.why(), "as asked");
     }
 
+    /// The least context a device is chosen for uses the wish: a small
+    /// default below 8192 lowers it, and a named --context is itself.
+    #[test]
+    fn the_smallest_context_for_a_device_follows_the_wish() {
+        let options = LoadOptions::new("model.gguf");
+        let small = default_wish(1_000_000, Some(4_096), None);
+        assert_eq!(smallest_context(&options, small), 4_096);
+        let named = LoadOptions { context: Some(2_000), ..options.clone() };
+        assert_eq!(smallest_context(&named, small), 2_000);
+        let none = own(1_000_000);
+        assert_eq!(smallest_context(&options, none), SINGLE_DEVICE_MIN_CONTEXT);
+    }
+
     #[test]
     fn a_mixtures_k_and_v_lie_in_ram_and_its_keys_in_vram() {
         let (gib, mib) = (1u64 << 30, 1u64 << 20);

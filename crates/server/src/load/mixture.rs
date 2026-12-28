@@ -2880,6 +2880,7 @@ impl SavedSpread {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ares_testing::temp::TempDir;
 
     /// #438: a load left to choose takes one device where several are open and one takes no host
     /// pages (AMD's Vulkan drivers), as the RAM tier of a mixture cannot be shared with it. A
@@ -3329,5 +3330,174 @@ mod tests {
         .unwrap();
         assert_eq!(ram.tier, ram.tier_floor, "the tier keeps only its floor");
         std::fs::remove_file(&path).ok();
+    }
+    fn mixture_planning<'a>(
+        options: &'a LoadOptions,
+        asked: &'a Asked,
+        site: &'a Site,
+        held: &'a [Held],
+        devices: &'a [ares_cuda::Device],
+        model_context: u32,
+        longest_request: u32,
+    ) -> Planning<'a, ares_gpu::Cuda> {
+        Planning {
+            options,
+            lora: None,
+            site,
+            asked,
+            held,
+            devices,
+            bounds: None,
+            own_rows: 1,
+            prompt_rows: 1,
+            model_context,
+            longest_request,
+            heap: None,
+        }
+    }
+
+    fn mixture_asked(options: &LoadOptions) -> Asked {
+        Asked {
+            kv: (CacheFormat::Q8, CacheFormat::Q8),
+            parallel: options.parallel.unwrap_or(DEFAULT_PARALLEL).min(MAX_ROWS),
+            window: 1,
+            mtp: None,
+            dflash: None,
+            drafter_bytes: 0,
+            vocabulary: None,
+            prune: None,
+            projector: None,
+        }
+    }
+
+    fn mixture_35b_shape() -> (TempDir, std::path::PathBuf, Gguf, Shape) {
+        use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
+        let dir = TempDir::new("mixture-default-plan");
+        let made = Synthetic {
+            shape: Made { n_ctx: 1_048_576, ..Made::small_kernels() },
+            ..Synthetic::small_kernels(1)
+        };
+        let path = dir.file("model.gguf", &made.bytes());
+        let gguf = Gguf::open(&path).unwrap();
+        let config = planned(&gguf).unwrap();
+        (dir, path, gguf, config)
+    }
+
+    /// `Planning::context`'s wish and pages take the model's default (262144
+    /// for the 35B), grown only with a named `--parallel`: 8 gives 524288;
+    /// `--context` alone is exact and keeps the asked keys' share.
+    #[test]
+    fn a_mixtures_planning_context_uses_the_default_wish() {
+        let (_dir, _path, _gguf, config) = mixture_35b_shape();
+        let site =
+            Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
+        let held: &[Held] = &[];
+        let devices: &[ares_cuda::Device] = &[];
+        let options = LoadOptions::new("m.gguf");
+        let asked = mixture_asked(&options);
+        let plan = mixture_planning(
+            &options,
+            &asked,
+            &site,
+            held,
+            devices,
+            config.n_ctx as u32,
+            config.n_ctx as u32,
+        );
+        let (named, wish, pages, share) = plan.wanted_context(&config);
+        assert_eq!(named, None);
+        assert_eq!((wish.tokens, wish.cause), (262_144, plan::WishCause::Default));
+        assert_eq!(pages, plan::pool_pages(262_144, asked.parallel));
+        assert_eq!(share, plan::KEYS_SHARE);
+
+        let eight_options = LoadOptions { parallel: Some(8), ..options.clone() };
+        let eight_asked = mixture_asked(&eight_options);
+        let eight_plan = mixture_planning(
+            &eight_options,
+            &eight_asked,
+            &site,
+            held,
+            devices,
+            config.n_ctx as u32,
+            config.n_ctx as u32,
+        );
+        let (named, wish, pages, share) = eight_plan.wanted_context(&config);
+        assert_eq!(named, None);
+        assert_eq!((wish.tokens, wish.cause), (524_288, plan::WishCause::Grown(8)));
+        assert_eq!(pages, plan::pool_pages(524_288, eight_asked.parallel));
+        assert_eq!(share, plan::KEYS_SHARE);
+
+        let named_options = LoadOptions { context: Some(131_072), ..options.clone() };
+        let named_asked = mixture_asked(&named_options);
+        let named_plan = mixture_planning(
+            &named_options,
+            &named_asked,
+            &site,
+            held,
+            devices,
+            config.n_ctx as u32,
+            config.n_ctx as u32,
+        );
+        let (context, wish, pages, share) = named_plan.wanted_context(&config);
+        assert_eq!(context, Some(131_072));
+        assert_eq!(wish.tokens, 262_144);
+        assert_eq!(pages, plan::pool_pages(131_072, named_asked.parallel));
+        assert_eq!(share, 1);
+    }
+
+    /// The near-page weighing's longest sequence takes the default wish
+    /// (262144 for the 35B), not the model's own 1048576; a named context or
+    /// `--parallel 8` is its own.
+    #[test]
+    fn a_mixtures_near_weighs_the_default_longest() {
+        let (_dir, _path, _gguf, config) = mixture_35b_shape();
+        let site =
+            Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
+        let held: &[Held] = &[];
+        let devices: &[ares_cuda::Device] = &[];
+        let options = LoadOptions::new("m.gguf");
+        let asked = mixture_asked(&options);
+        let plan = mixture_planning(
+            &options,
+            &asked,
+            &site,
+            held,
+            devices,
+            config.n_ctx as u32,
+            config.n_ctx as u32,
+        );
+        let wish =
+            plan::default_wish(config.n_ctx as u32, config.default_context, options.parallel);
+        assert_eq!(plan.near_longest(wish), 262_144);
+
+        let eight_options = LoadOptions { parallel: Some(8), ..options.clone() };
+        let eight_asked = mixture_asked(&eight_options);
+        let eight_plan = mixture_planning(
+            &eight_options,
+            &eight_asked,
+            &site,
+            held,
+            devices,
+            config.n_ctx as u32,
+            config.n_ctx as u32,
+        );
+        let wish =
+            plan::default_wish(config.n_ctx as u32, config.default_context, eight_options.parallel);
+        assert_eq!(eight_plan.near_longest(wish), 524_288);
+
+        let named_options = LoadOptions { context: Some(131_072), ..options.clone() };
+        let named_asked = mixture_asked(&named_options);
+        let named_plan = mixture_planning(
+            &named_options,
+            &named_asked,
+            &site,
+            held,
+            devices,
+            config.n_ctx as u32,
+            config.n_ctx as u32,
+        );
+        let wish =
+            plan::default_wish(config.n_ctx as u32, config.default_context, named_options.parallel);
+        assert_eq!(named_plan.near_longest(wish), 131_072);
     }
 }

@@ -446,7 +446,7 @@ mod tests {
     use crate::nemochonk::synthetic::{Holds, Synthetic};
 
     #[test]
-    fn the_default_context_is_a_megabyte_at_most_from_a_synthetic_file() {
+    fn the_default_context_is_1048576_from_a_synthetic_file() {
         let bytes = Synthetic::tiny(1).bytes(Holds::ModelAndBlock);
         let dir = ares_testing::temp::TempDir::new("nemochonk-default-context");
         let gguf = Gguf::open(dir.file("model.gguf", &bytes)).unwrap();

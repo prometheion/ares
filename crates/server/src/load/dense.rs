@@ -2067,6 +2067,201 @@ mod tests {
         assert_eq!(context, 65_536);
     }
 
+    /// The attention shares of a tensor split follow the default wish: the same
+    /// devices hold the pages of 131072 tokens (Muse's default) where they do
+    /// not hold the model's own 1048576.
+    #[test]
+    fn a_dense_models_spread_uses_the_default_wish() {
+        use ares_model::muse_glimmer::synthetic::Shape as Made;
+        let dir = ares_testing::temp::TempDir::new("dense-spread-default");
+        let made = Made { n_ctx: 1_048_576, ..Made::kernels() };
+        let path = dir.file("model.gguf", &made.bytes());
+        let gguf = Gguf::open(&path).unwrap();
+        let config = planned(&gguf).unwrap();
+        let options = LoadOptions::new("dense.gguf");
+        let asked = Asked::read(&gguf, &config, &options, false).unwrap();
+        let part = asked.part_options(&options).unwrap();
+        let wish =
+            plan::default_wish(config.n_ctx as u32, config.default_context, options.parallel);
+        let mut plan = Planning {
+            tensor_split: true,
+            estimate: Estimate::for_options(&gguf, &part).unwrap(),
+            part: &part,
+            parallel: asked.parallel,
+            smallest: plan::SINGLE_DEVICE_MIN_CONTEXT,
+            wish,
+            kv_in_ram: false,
+            tower_ram: 0,
+            tower: None,
+            heap: None,
+        };
+        let tensor = Spread::Tensor(vec![0.5, 0.5]);
+        let placement = plan.estimate.place(&tensor, &part).unwrap();
+        let sms = [device(None).multiprocessors; 2];
+        let f = plan.estimate.footprint(&placement, &part, plan.parallel, &sms)[0];
+        let pages = plan::pool_pages(131_072, plan.parallel);
+        let room = VRAM_HEADROOM + f.fixed(plan.parallel) + 2 * f.per_page * u64::from(pages);
+        let devices = [
+            DeviceFacts { room, bandwidth: 3.0, ..device(None) },
+            DeviceFacts { ordinal: 1, room, bandwidth: 1.0, ..device(None) },
+        ];
+        let site =
+            Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
+        let default_spread = plan
+            .spread(&options, &site, &devices, SplitKind::Tensor)
+            .expect("the default wish's pages fit")
+            .0;
+        plan.wish = plan::default_wish(config.n_ctx as u32, None, None);
+        let own = plan.spread(&options, &site, &devices, SplitKind::Tensor);
+        if let Ok((spread, _)) = own {
+            assert_ne!(spread, default_spread);
+        }
+    }
+
+    /// `context_in_ram` reads the wish: an indexed dense model with a default
+    /// holds the default where 1 GiB of RAM lets the model's own 1048576 take
+    /// more.
+    #[test]
+    fn a_dense_indexed_models_context_in_ram_uses_the_default_wish() {
+        use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
+        let dir = ares_testing::temp::TempDir::new("dense-ram-default");
+        let made = Synthetic {
+            shape: Made { n_ctx: 1_048_576, ..Made::small_dense_kernels() },
+            ..Synthetic::small(5)
+        };
+        let path = dir.file("model.gguf", &made.bytes_merged(None, true));
+        let gguf = Gguf::open(&path).unwrap();
+        let mut config = planned(&gguf).unwrap();
+        assert_eq!(config.default_context, None, "a dense Qwen4 has no default");
+        config.default_context = Some(262_144);
+        let options = LoadOptions::new("dense.gguf");
+        let asked = Asked::read(&gguf, &config, &options, false).unwrap();
+        let part = Options { mtp: false, ..asked.part_options(&options).unwrap() };
+        let wish =
+            plan::default_wish(config.n_ctx as u32, config.default_context, options.parallel);
+        assert_eq!(wish.tokens, 262_144);
+        let mut plan = Planning {
+            tensor_split: true,
+            estimate: Estimate::for_options(&gguf, &part).unwrap(),
+            part: &part,
+            parallel: asked.parallel,
+            smallest: plan::SINGLE_DEVICE_MIN_CONTEXT,
+            wish,
+            kv_in_ram: true,
+            tower_ram: 0,
+            tower: None,
+            heap: None,
+        };
+        let site =
+            Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
+        let placement = plan.estimate.place(&Spread::Single, &part).unwrap();
+        let probe = DeviceFacts { room: 64 << 30, ..device(None) };
+        let f = plan.footprint_of(&placement, std::slice::from_ref(&probe))[0];
+        let keys_page = f.per_page - f.per_page_kv;
+        let pages_own = u64::from(plan::pool_pages(1_048_576, plan.parallel));
+        let room = VRAM_HEADROOM + f.fixed(plan.parallel) + keys_page * pages_own + (32 << 20);
+        let tight = DeviceFacts { room, ..device(None) };
+        let footprint = plan.footprint_of(&placement, std::slice::from_ref(&tight));
+        let little = LoadOptions { ram: Some(1 << 30), ..options.clone() };
+        let found = plan
+            .context_in_ram(
+                &little,
+                &config,
+                &site,
+                std::slice::from_ref(&tight),
+                &footprint,
+                &placement,
+            )
+            .unwrap();
+        assert_eq!(found.context, 262_144, "{}", found.why);
+        assert!(
+            found.default_line.as_deref().unwrap_or_default().contains("262144 tokens")
+                || found.why.contains("262144 tokens"),
+            "{}",
+            found.why
+        );
+        plan.wish = plan::default_wish(config.n_ctx as u32, None, None);
+        let own = plan
+            .context_in_ram(
+                &little,
+                &config,
+                &site,
+                std::slice::from_ref(&tight),
+                &footprint,
+                &placement,
+            )
+            .unwrap();
+        assert!(own.context > 262_144, "{}", own.context);
+        assert_ne!(found.near.pages, own.near.pages);
+    }
+
+    /// The dense outlook reports min(fit, wish): Muse Glimmer's default 131072
+    /// (262144 with `--parallel 4`, 524288 with 8); a dense Qwen4 has no default
+    /// and its own 1048576 is reported where it fits.
+    #[test]
+    fn a_dense_outlook_uses_the_default_wish() {
+        use ares_model::muse_glimmer::synthetic::Shape as Muse;
+        use ares_model::qwen4exp::synthetic::{Shape as Made, Synthetic};
+        let dir = ares_testing::temp::TempDir::new("dense-outlook-default");
+        let big = DeviceFacts { room: 64 << 30, ..device(None) };
+        let muse_path = dir.file(
+            "muse.gguf",
+            &Muse { n_ctx: 1_048_576, ..Muse::small(&[true, false], 64) }.bytes(),
+        );
+        let muse = Gguf::open(&muse_path).unwrap();
+        let options = LoadOptions::new("dense.gguf");
+        let context = |options: &LoadOptions| {
+            super::super::outlook::dense(
+                &muse,
+                options,
+                std::slice::from_ref(&big),
+                plan::Backend::Cuda,
+            )
+            .unwrap()
+            .context
+        };
+        assert_eq!(context(&options), 131_072);
+        for (count, want) in [(4u32, 262_144u32), (8, 524_288)] {
+            let named = LoadOptions { parallel: Some(count), ..options.clone() };
+            assert_eq!(context(&named), want);
+        }
+        let dense = Synthetic {
+            shape: Made { n_ctx: 1_048_576, ..Made::small_dense_kernels() },
+            ..Synthetic::small(5)
+        };
+        let dense_path = dir.file("dense.gguf", &dense.bytes_merged(None, true));
+        let gguf = Gguf::open(&dense_path).unwrap();
+        let found = super::super::outlook::dense(
+            &gguf,
+            &options,
+            std::slice::from_ref(&big),
+            plan::Backend::Cuda,
+        )
+        .unwrap();
+        assert_eq!(found.context, 1_048_576, "a dense Qwen4 keeps its own context");
+    }
+
+    /// `Pipeline::plan` computes the wish once and its smallest context is the
+    /// shared helper's.
+    #[test]
+    fn a_dense_plans_smallest_context_is_the_shared_helper() {
+        use ares_model::muse_glimmer::synthetic::Shape as Made;
+        let dir = ares_testing::temp::TempDir::new("dense-plan-smallest");
+        let path = dir.file(
+            "model.gguf",
+            &Made { n_ctx: 1_048_576, ..Made::small(&[true, false], 64) }.bytes(),
+        );
+        let gguf = Gguf::open(&path).unwrap();
+        let options = LoadOptions::new("dense.gguf");
+        let site =
+            Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
+        let mut load = DenseLoad { gguf, options: &options, site: &site, ordinals: 1 };
+        let plan = load.plan().unwrap();
+        assert_eq!(plan.wish.tokens, 131_072);
+        assert_eq!(plan.smallest, plan::smallest_context(&options, plan.wish));
+        assert_eq!(plan.smallest, 8192);
+    }
+
     /// The formats of K and V are fields of a dense model's line too (#310), each its own.
     #[test]
     fn the_line_of_the_formats_has_them_as_fields() {
