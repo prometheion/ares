@@ -51,8 +51,8 @@ newest token of every generating sequence riding along), runs every layer at tha
       values of the mixed input in every stream. The sums stay in registers and go into the gated
       mean and its quantization, so the gate, four times the mixed input, never goes through
       memory. Both tiles give a row the same bits.
-  - Which kernels read a mixer is decided once for all steps, never by their rows, so a row has the
-    same bits however a prompt is cut (`Q4Kernels::mixes_in_up`: at most four streams, a type
+  - Which kernels read a mixer is decided once for all steps of more than 8 rows, never by
+    their rows, so a row has the same bits however a prompt is cut into such steps (`Q4Kernels::mixes_in_up`: at most four streams, a type
     without a factor, a block's shared memory). `kernels/q4_wide.cuh` has the steps apart
     (`ares_q4_wide_read`, `ares_q4_wide_squash`, `up` on the tile kernels, `ares_q4_wide_mix`):
     for AMD's cards, and in part for a LoRA delta, which is added between a product and what reads

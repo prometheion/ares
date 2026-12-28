@@ -843,7 +843,7 @@ impl Q4Kernels {
 
     /// Whether [`Q4Kernels::wide_up_mix`] runs the product of `up` of a mixer of these sizes with
     /// a matrix of type `ty`. The device decides by whether it is an AMD card and by its shared
-    /// memory for a block, never by the rows.
+    /// memory for a block, never by the rows; steps of at most 8 rows take the fused read.
     pub fn mixes_in_up(&self, ty: GgmlType, (hc, n, rank): (u32, u32, u32)) -> bool {
         Self::reads_wide(hc, n, rank)
             && hc <= UP_MIX_STREAMS

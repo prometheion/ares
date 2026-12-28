@@ -551,7 +551,8 @@ static __device__ __forceinline__ void ares_q4_up_mix_t(const __half* __restrict
             const float peak = fmaxf(shared[2 * at], shared[2 * at + 1]);
             const float d = peak / 127.0f;
             float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
-            if (peak != 0.0f) {
+            // Below this a group counts as zeros: 1 / d would leave f32, and 0 * inf is NaN.
+            if (peak > 1e-36f) {
                 const float inverse = 1.0f / d;
                 c0 = roundf(s.x * inverse);
                 c1 = roundf(s.y * inverse);

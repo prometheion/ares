@@ -416,7 +416,7 @@ Q8_0, four streams of 2 048, rank 256).
 
 A read in a model starts with a residual that has left the L2 cache, because the layer's other kernels
 ran since the last one. So this is a read behind a launch that sweeps the cache, us, A / B; back to back
-both are 5 to 15 % shorter (more for few rows):
+both are 1 to 40 % shorter, least for many rows:
 
 | Rows | RTX 5060 Ti | RTX 4070 | RTX 3060 |
 | --- | --- | --- | --- |

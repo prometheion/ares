@@ -592,17 +592,23 @@ fn the_up_product_with_the_mean_matches_its_formula() {
                 let rows = to - from;
                 let lo16 = f16_of(&lo[from * rank..to * rank], rank);
                 let x16 = f16_of(&xn[from * d..to * d], d);
-                let act = gpu.empty(act::Layout::of((rows * n) as u64).bytes);
+                // A row's worth of a pattern behind the last section, which no launch may touch.
+                let (bytes, guard) = (act::Layout::of((rows * n) as u64).bytes as usize, n * 4);
+                let act = gpu.bytes(&vec![0xa5u8; bytes + guard]);
                 let matrix = MixerMatrix { ptr: up_b.ptr(), ty };
                 unsafe {
                     let inputs = (lo16.ptr(), x16.ptr());
                     q4.wide_up_mix(s, inputs, matrix, act.ptr(), rows as u32, sizes).unwrap();
                 }
+                let behind = gpu.read_bytes(&act, bytes as u64, guard);
+                assert!(behind.iter().all(|b| *b == 0xa5), "{ty}: written past {rows} rows");
                 parts(&act, rows)
             };
             let (codes, pairs, values) = run(0, most);
             let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
-            for (from, to) in [(0, 1), (1, 34), (34, 162), (162, 163), (163, most), (0, 9)] {
+            let cuts =
+                [(0, 1), (1, 34), (34, 162), (162, 163), (163, most), (0, 9), (0, 64), (65, 129)];
+            for (from, to) in cuts {
                 let (c, p, v) = run(from, to);
                 assert!(c == codes[from * n..to * n], "{ty}: the codes of rows {from}..{to}");
                 let of = n / 32 * 2;
@@ -659,6 +665,58 @@ fn the_up_product_with_the_mean_matches_its_formula() {
             }
         }
         assert!(types >= 20 || device.info().gfx.is_some(), "{types} types");
+    }
+}
+
+/// Gates so far below zero that a group's largest value is beneath what f32 can divide by: the
+/// group's codes and sum are zeros, and nothing of the row is NaN.
+#[test]
+fn the_up_product_with_the_mean_stays_finite_under_closed_gates() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let (path, q4, s) = (PrefillPath::F16, &gpu.q4, &gpu.stream);
+        let (hc, n, rank) = (4usize, 256usize, 256usize);
+        let (d, sizes) = (hc * n, (hc as u32, n as u32, rank as u32));
+        if !q4.mixes_in_up(GgmlType::BF16, sizes) {
+            assert!(device.info().gfx.is_some());
+            continue;
+        }
+        // Every weight is 1, so a row's gates are all the sum of its low-rank values.
+        let up = gpu.bytes(&[0x80u8, 0x3f].repeat(d * rank));
+        let gates = [-60.0f32, -80.0, -82.0, -83.0, -84.0, -85.0, -86.0, -87.0, -88.0, -100.0];
+        let rows = gates.len();
+        let lo: Vec<f32> =
+            gates.iter().flat_map(|g| std::iter::repeat_n(g / rank as f32, rank)).collect();
+        let x: Vec<f32> = (0..rows * d).map(|i| [0.0f32, 1.0, -0.5, 0.25][i % 4]).collect();
+        let f16_of = |x: &[f32], width: usize| {
+            let (w32, r32) = (width as u32, rows as u32);
+            let to = gpu.empty(Kernels::prefill_activation_bytes(path, w32, r32));
+            let from = gpu.floats(x);
+            unsafe {
+                gpu.kernels
+                    .prepare_prefill_activations(s, path, from.ptr(), to.ptr(), w32, r32)
+                    .unwrap();
+            }
+            s.synchronize().unwrap();
+            to
+        };
+        let (lo16, x16) = (f16_of(&lo, rank), f16_of(&x, d));
+        let at = act::Layout::of((rows * n) as u64);
+        let act = gpu.empty(at.bytes);
+        let matrix = MixerMatrix { ptr: up.ptr(), ty: GgmlType::BF16 };
+        unsafe {
+            let inputs = (lo16.ptr(), x16.ptr());
+            q4.wide_up_mix(s, inputs, matrix, act.ptr(), rows as u32, sizes).unwrap();
+        }
+        let values = gpu.read_at(&act, at.values_at, rows * n);
+        let pairs = gpu.read_at(&act, at.pairs_at, rows * n / 32 * 2);
+        for (t, gate) in gates.iter().enumerate() {
+            let of = |v: &[f32], width: usize| v[t * width..][..width].to_vec();
+            let (v, p) = (of(&values, n), of(&pairs, n / 32 * 2));
+            assert!(v.iter().chain(&p).all(|v| v.is_finite()), "gates of {gate}: {:?}", &p[..2]);
+        }
+        assert!(values[..n].iter().any(|v| *v != 0.0), "gates of -60 leave values");
     }
 }
 
@@ -749,9 +807,16 @@ fn a_prompts_read_gives_a_row_the_same_bits_in_any_cut() {
             assert!(
                 whole[4].0.as_chunks::<4>().0.iter().all(|b| f32::from_le_bytes(*b).is_finite())
             );
-            for (from, to) in
-                [(0, 1), (1, 10), (10, 75), (75, 204), (204, 717), (717, most), (1023, most)]
-            {
+            for (from, to) in [
+                (0, 1),
+                (1, 10),
+                (10, 74),
+                (75, 204),
+                (204, 717),
+                (717, most),
+                (1023, most),
+                (65, 129),
+            ] {
                 for (k, ((cut, width), (all, _))) in run(from, to).iter().zip(&whole).enumerate() {
                     assert!(
                         *cut == all[from * width..to * width],
