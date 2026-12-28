@@ -684,8 +684,16 @@ impl CallSplitter {
     }
 
     /// What closes the call after its arguments: the rest of the format's
-    /// end. Anything else ends the call all the same, and is content.
+    /// end. Anything else ends the call all the same, and is content. An
+    /// empty end stands for nothing: the call is over at the bracket that
+    /// closed its JSON object, without waiting for more text.
     fn object_end(&mut self) -> bool {
+        if self.format.call_close.is_empty() {
+            // White space here is not the call's: how much of it had come would decide what the
+            // content behind the call begins with.
+            self.state = State::Text;
+            return true;
+        }
         match loose_prefix(&self.buffer, &self.format.call_close) {
             Loose::Is(len) => self.buffer.drain(..len).for_each(drop),
             Loose::Not => {}

@@ -31,7 +31,7 @@ const ANSWER: &str = "ANSWER_PROBE_c91d";
 
 /// The values of `reasoning_effort` that are tried, none of them is meant to be
 /// the default of any template.
-const EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
+const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// Reads how `template` handles thinking, or `None` if it has no thinking
 /// ([`ChatTemplate::thinking_format`]). Whether the model thinks when a
@@ -123,7 +123,7 @@ fn marker_before(text: &str) -> Option<usize> {
 }
 
 /// The length of the marker that starts `text`, or `None`.
-fn marker_after(text: &str) -> Option<usize> {
+pub(crate) fn marker_after(text: &str) -> Option<usize> {
     let close = match text.chars().next()? {
         '<' => '>',
         '[' => ']',

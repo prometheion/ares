@@ -323,7 +323,7 @@ async fn an_effort_the_template_refuses_is_its_default_for_high_and_refused_else
     assert_eq!(error["param"], "reasoning_effort");
     // The refusal names the levels the template takes.
     let message = error["message"].as_str().unwrap();
-    assert!(message.contains("takes low, medium, xhigh, none, off"), "{error}");
+    assert!(message.contains("takes low, medium, xhigh, max, none, off"), "{error}");
 
     // A template that takes `high` gets it.
     let (engine, app) = serve(reply(), Some(qwen_thinking()), ModelOptions::default()).await;

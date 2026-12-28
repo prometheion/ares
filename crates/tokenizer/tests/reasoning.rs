@@ -121,7 +121,7 @@ fn an_effort_the_template_refuses_does_not_hide_the_ones_it_takes() {
     );
     let format = detect(&source).unwrap();
     assert!(format.effort);
-    assert_eq!(format.refused_efforts, ["minimal", "high", "xhigh"]);
+    assert_eq!(format.refused_efforts, ["minimal", "high", "xhigh", "max"]);
     // A template that does not read the effort refuses none.
     let deaf = QWEN_LIKE.replace("reasoning_effort|default('xhigh') == 'low'", "false");
     assert_eq!(detect(&deaf).unwrap().refused_efforts, Vec::<String>::new());
@@ -222,6 +222,21 @@ fn qwen_format() -> ThinkingFormat {
     }
 }
 
+/// A chat template as its maker published it, from llama.cpp's collection.
+fn published(name: &str) -> ChatTemplate {
+    let path = format!("{}/tests/templates/{name}.jinja", env!("CARGO_MANIFEST_DIR"));
+    let source = std::fs::read_to_string(&path).unwrap();
+    ChatTemplate::new(&source, "<s>", "</s>").unwrap()
+}
+
+#[test]
+fn the_levels_of_the_template_of_mistral_5_nano() {
+    let format = published("mistralai-NemoChonk").thinking_format().expect("thinking");
+    assert_eq!(format.refused_efforts, ["minimal", "medium", "xhigh"]);
+    assert_eq!((format.start_tag(), format.end_tag()), ("[THINK]", "[/THINK]"));
+    assert_eq!((format.prompt_on.as_str(), format.prompt_off.as_str()), ("", ""));
+}
+
 #[test]
 fn the_template_of_qwen35_has_the_same_tags_and_reads_no_effort() {
     let Some(tokenizer) = tokenizer_of(SYNTHETIC, "synthetic qwen35") else { return };
@@ -235,7 +250,8 @@ fn the_template_of_qwen35_has_the_same_tags_and_reads_no_effort() {
 fn the_template_of_qwen38_27b_declares_the_qwen_format() {
     let Some(tokenizer) = tokenizer_of("ARES_TEST_QWEN38_27B", "Qwen3.8-27B") else { return };
     // It takes low, medium, high and xhigh.
-    let format = ThinkingFormat { refused_efforts: vec!["minimal".into()], ..qwen_format() };
+    let format =
+        ThinkingFormat { refused_efforts: vec!["minimal".into(), "max".into()], ..qwen_format() };
     assert_eq!(tokenizer.thinking_format(), Some(format));
     assert!(tokenizer.system_first());
 }
@@ -246,7 +262,7 @@ fn the_template_of_qwen38_flash_next_declares_the_qwen_format() {
         return;
     };
     // It takes low, medium and xhigh, its default.
-    let refused_efforts = vec!["minimal".into(), "high".into()];
+    let refused_efforts = vec!["minimal".into(), "high".into(), "max".into()];
     let format = ThinkingFormat { refused_efforts, ..qwen_format() };
     assert_eq!(tokenizer.thinking_format(), Some(format));
     assert!(tokenizer.system_first());
