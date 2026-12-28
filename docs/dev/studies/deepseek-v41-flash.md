@@ -933,6 +933,28 @@ layout from the drafter's file.
 Each step is one pull request or a few, can be merged alone, and has its own test. A step needs those before it
 unless it says otherwise.
 
+**Step 1 stands built.** `crates/model/src/deepseek41` has the configuration, the weight table by
+role and the writer of the made-up file; no pipeline runs the architecture. Its tests are
+`crates/model/tests/deepseek41.rs` (made-up headers and the made-up file), `deepseek41_real.rs`
+(`ARES_TEST_DEEPSEEK41`, the real part 1 header) and the golden list
+`crates/model/tests/golden/deepseek41-tensors.txt` made from the six parts' headers: 1043
+tensors. The header corrected or completed these points of the study:
+
+- `attention.compress_ratios` has 43 entries: the 40 model layers' ratios followed by three zeros
+  for the DSpark block (`headers.txt` line 41); the table above says only "three more".
+- The model header records the DSpark geometry itself in `deepseek41.dspark.*`: block size 5,
+  noise token 128 799, target layers 37, 38 and 39, Markov rank 256, 128 experts and 3 used
+  (`headers.txt` lines 64-69). The drafter file's keys are `dflash.*` (lines 1174-1206).
+- The Engram keys are `engram.vocab_size` 16 000 000, `engram.compressed_vocab_size` 99 092,
+  `engram.pad_token_id` 2 and `engram.token_map` of 129 280 entries (`headers.txt` lines 60-63).
+  `ple.layer_multipliers`, `ple.head_offsets` and `ple.head_vocab_sizes` are flat arrays of 8,
+  48 and 48 entries (lines 56-58), and the offsets are the running sums of the vocabularies.
+- The header has `embedding_length_out` 20 480 (four times 5120) and `hash_layer_count` 0
+  (`headers.txt` lines 46 and 59), which the table above did not name.
+- `per_layer_token_embd.weight` [256, 768 022 850] is the single tensor of part 6
+  (`headers.txt` line 1164). The weight table takes it when the model file holds it; it is left
+  out when the file has none.
+
 | Step | What | Held to |
 | --- | --- | --- |
 | 0 | The mixture pipeline takes a description: layer kinds, scoring, n-gram layers, stream mixer. No new model. | Qwen4's bits unchanged |
