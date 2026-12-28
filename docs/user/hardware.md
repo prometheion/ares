@@ -69,9 +69,9 @@ was not taken. With `--backend` the message names that backend alone.
 
 ### AMD cards through HIP
 
-A build with ROCm's compiler has Ares's CUDA kernels for AMD's cards too, and runs them through
-ROCm's HIP. **Cards of RDNA 4 (RX 9000) take it by themselves** where ROCm's runtime is there and no other kind of card is: on an
-RX 9070 XT four agents finished 1.5 to 1.6 times as many turns a minute as through Vulkan, with
+The release binary, and a build with ROCm's compiler, have Ares's CUDA kernels for AMD's cards too,
+and run them through ROCm's HIP. **Cards of RDNA 4 (RX 9000) take it by themselves** where
+ROCm's runtime is there and no other kind of card is: on an RX 9070 XT four agents finished 1.5 to 1.6 times as many turns a minute as through Vulkan, with
 Qwen4 35B-A3B and with a 27B ([the comparison](../dev/experiments/hip-decode.md#hip-against-vulkan-with-several-agents)).
 One reply alone of the 27B is written about 16 % slower; `--backend vulkan` takes Vulkan.
 
@@ -169,6 +169,17 @@ or 40) have not run, splits and placements over them included.
 | `--devices CUDA0,CUDA1` | the devices to use and their order, by name (`ares --list-devices`) or by the driver's number (`0,1`); default all, the fastest first |
 | `--split single\|tensor\|layer` | one device, a slice of every block on each device, or a range of blocks on each device |
 | `--shares 0.625,0.375` | each device's share of the weights under a split; for Flash-Next and Qwen4 35B-A3B only with `--split layer`, each device's share of the layers. Default by the copy rate measured at load on each device (by the memory bandwidth each device reports where one is not measured); a mixture's split by layers times a few splits at load and keeps the fastest ([options.md](options.md#where-the-model-goes)) |
+
+On two or more cards, at the first start and before the drafters are compared, the first load of a
+mixture whose split and devices no option names tries the ways it can be spread: over all the cards
+as a load chooses, a range of layers on each card, and the main card alone. It measures each way's
+price of a step, keeps the fastest, and writes it to a `.cards` file in the directory `--cache`
+names, else `$XDG_CACHE_HOME/ares` or `~/.cache/ares`: that is up to three loads more, once for
+these settings. The ways are compared again after an update of Ares or another context, `--ram`,
+`--vram`, `--parallel`, `--batch-size`, `--ubatch-size`, `--expert-prune`, projector or adapters. They
+are not compared beside another loaded model, nor where some experts have no place in VRAM or RAM:
+all the cards are the better way there. `--split`, `--shares`
+or `--devices` names the spread itself and skips the comparison.
 
 The defaults are in [options.md](options.md#where-the-model-goes). On Flash-Next and Qwen4
 35B-A3B, `--split tensor` takes two or more devices, and how they share a layer is measured at

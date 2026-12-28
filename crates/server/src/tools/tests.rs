@@ -684,6 +684,7 @@ fn calls_written_by_a_published_template_are_read_back() {
         "NousResearch-Hermes-2-Pro-Llama-3-8B-tool_use",
         "Qwen-Qwen2.5-7B-Instruct",
         "Qwen-QwQ-32B",
+        "mistralai-NemoChonk",
     ] {
         let path =
             format!("{}/../tokenizer/tests/templates/{name}.jinja", env!("CARGO_MANIFEST_DIR"));
@@ -699,6 +700,10 @@ fn calls_written_by_a_published_template_are_read_back() {
         let user = text.rfind("Hi").unwrap();
         let start = user + text[user..].find(format.trigger()).expect("a call");
         let end = text.rfind(&format.call_close).unwrap() + format.call_close.len();
+        // An empty end is found at the very end of the rendering: the last
+        // call ends with the bracket of its JSON object.
+        let end =
+            if format.call_close.is_empty() { text[..end].rfind('}').unwrap() + 1 } else { end };
         let (got, unread) = {
             let mut splitter = splitter_in(format.clone(), true);
             let mut sorted = Sorted::default();
@@ -712,6 +717,114 @@ fn calls_written_by_a_published_template_are_read_back() {
         let read: Value = serde_json::from_str(&got.calls[0].2).unwrap();
         assert_eq!(read, serde_json::from_str::<Value>(first).unwrap(), "{name}");
         assert_eq!((got.calls[1].1.as_str(), got.calls[1].2.as_str()), ("now", "{}"), "{name}");
+    }
+}
+
+/// Mistral 5 Nano's format: a marker, the name, `[ARGS]` and one JSON object
+/// that ends the call.
+fn without_end_format() -> ToolFormat {
+    ToolFormat {
+        call_open: "[TOOL_CALLS]".into(),
+        name_close: "[ARGS]".into(),
+        param_open: String::new(),
+        key_close: String::new(),
+        param_close: String::new(),
+        call_close: String::new(),
+        before_calls: String::new(),
+        between_calls: String::new(),
+    }
+}
+
+/// The reply sorted by a splitter for the format without an end, in the pieces `cuts` make of it.
+fn without_end_sorted_in(text: &str, cuts: &[usize], parallel: bool) -> (Sorted, usize) {
+    let mut splitter = splitter_in(without_end_format(), parallel);
+    let mut sorted = Sorted::default();
+    let mut from = 0;
+    for &cut in cuts.iter().chain([&text.len()]) {
+        sorted.take(splitter.push(&text[from..cut]));
+        from = cut;
+    }
+    sorted.take(splitter.finish());
+    (sorted, splitter.unread())
+}
+
+const WITHOUT_END: &str = r#"I will look.[TOOL_CALLS]get_weather[ARGS]{"city": "Köln [ARGS] }]{", "days": 3}[TOOL_CALLS]now[ARGS]{}"#;
+
+#[test]
+fn a_call_without_an_end_is_a_call_however_the_text_is_cut() {
+    let whole = without_end_sorted_in(WITHOUT_END, &[], true);
+    assert_eq!(whole.1, 0);
+    assert_eq!(whole.0.content, "I will look.");
+    assert_eq!(
+        calls(&whole.0),
+        [call("get_weather", r#"{"city": "Köln [ARGS] }]{", "days": 3}"#), call("now", "{}"),]
+    );
+    let cuts = every_cut(WITHOUT_END);
+    for &cut in &cuts {
+        assert_eq!(without_end_sorted_in(WITHOUT_END, &[cut], true), whole, "cut at {cut}");
+    }
+    assert_eq!(without_end_sorted_in(WITHOUT_END, &cuts, true), whole);
+    for step in [2, 3, 7] {
+        let step_cuts: Vec<usize> = cuts.iter().copied().step_by(step).collect();
+        assert_eq!(without_end_sorted_in(WITHOUT_END, &step_cuts, true), whole, "{step}");
+    }
+}
+
+/// What stands behind the last object, white space and all, is the content however the text is
+/// cut: there is no end of a call that the white space could belong to.
+#[test]
+fn text_behind_a_call_without_an_end_is_the_same_however_it_is_cut() {
+    let object = r#"[TOOL_CALLS]get_weather[ARGS]{"city": "Köln"}"#;
+    for (behind, content) in [
+        (" Thanks.", " Thanks."),
+        ("\n\nThanks.", "\n\nThanks."),
+        ("Thanks.", "Thanks."),
+        (" \n", ""),
+    ] {
+        let text = format!("{object}{behind}");
+        for parallel in [true, false] {
+            let whole = without_end_sorted_in(&text, &[], parallel);
+            assert_eq!(whole.0.content, content, "{behind:?}, parallel {parallel}");
+            assert_eq!(calls(&whole.0), [call("get_weather", r#"{"city": "Köln"}"#)]);
+            let cuts = every_cut(&text);
+            for &cut in &cuts {
+                assert_eq!(without_end_sorted_in(&text, &[cut], parallel), whole, "at {cut}");
+            }
+            for step in [1, 2, 3, 7] {
+                let some: Vec<usize> = cuts.iter().copied().step_by(step).collect();
+                assert_eq!(without_end_sorted_in(&text, &some, parallel), whole, "every {step}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_call_without_an_end_is_over_at_its_bracket() {
+    let text = r#"I will look.[TOOL_CALLS]get_weather[ARGS]{"city": "Köln", "days": 3}"#;
+    let mut splitter = splitter_in(without_end_format(), true);
+    let mut sorted = Sorted::default();
+    sorted.take(splitter.push(text));
+    assert_eq!(sorted.content, "I will look.");
+    assert_eq!(calls(&sorted), [call("get_weather", r#"{"city": "Köln", "days": 3}"#)]);
+    // The call ended with the bracket; the end of the reply adds nothing.
+    assert!(splitter.finish().is_empty(), "the call waits for no more text");
+    assert_eq!(splitter.unread(), 0);
+}
+
+#[test]
+fn a_marker_inside_a_string_of_the_arguments_is_text() {
+    let text = r#"[TOOL_CALLS]get_weather[ARGS]{"city": "say [TOOL_CALLS] now", "days": 3}"#;
+    let cuts = every_cut(text);
+    for cuts in [&[][..], &cuts] {
+        let (got, unread) = without_end_sorted_in(text, cuts, true);
+        assert_eq!(unread, 0);
+        assert_eq!(got.content, "");
+        assert_eq!(
+            calls(&got),
+            [call("get_weather", r#"{"city": "say [TOOL_CALLS] now", "days": 3}"#)]
+        );
+        let arguments: Value = serde_json::from_str(&got.calls[0].2).unwrap();
+        assert_eq!(arguments["city"], "say [TOOL_CALLS] now");
     }
 }
 

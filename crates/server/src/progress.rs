@@ -138,6 +138,8 @@ struct Open {
     /// What it does now, and the bytes uploaded when that began, and when.
     doing: (String, u64, Instant),
     first: Option<First>,
+    /// The parts of the first start that have said they measure, by how to do without each.
+    parts: Vec<String>,
     /// When the measurements of a first start began.
     measures: Instant,
     /// Its loads try something: their facts wait.
@@ -204,6 +206,7 @@ pub fn begin(model: &str) {
                 vram: Vec::new(),
                 doing: (LOOKS.to_owned(), uploaded, now),
                 first: None,
+                parts: Vec::new(),
                 measures: now,
                 tries: false,
                 facts: Vec::new(),
@@ -296,14 +299,28 @@ pub(crate) fn first_start(measures: Duration, again: bool, skip: &str) {
         // A minute for what a load does at a first start alone, and one for each 60 GiB.
         let own = Duration::from_secs(60 + (load.total >> 30));
         let minutes = (measures + own).as_secs().div_ceil(60);
-        if load.first.is_some() {
+        // A part that begins once more (the drafters', where a device of their own failed) has
+        // said so already.
+        if load.parts.iter().any(|part| part == skip) {
             return None;
+        }
+        load.parts.push(skip.to_owned());
+        if let Some(first) = &mut load.first {
+            // Another part of the same first start measures too: only its time is new.
+            let more = measures.as_secs().div_ceil(60);
+            first.minutes += more;
+            return Some((load.model.clone(), more, true));
         }
         load.first = Some(First { minutes, ..First::default() });
         load.measures = Instant::now();
-        Some((load.model.clone(), minutes))
+        Some((load.model.clone(), minutes, false))
     });
-    let Some((model, minutes)) = begun.flatten() else { return };
+    let Some((model, minutes, more)) = begun.flatten() else { return };
+    if more {
+        let what = if again { "measures what the last start left in doubt" } else { "measures" };
+        say!("Next it {what}, for up to about {minutes} minutes more. {skip}");
+        return;
+    }
     let name = say::name(&model);
     let (what, once) = match again {
         false => (
@@ -335,8 +352,12 @@ pub(crate) fn first_start(measures: Duration, again: bool, skip: &str) {
 pub(crate) fn begin_tries(steps: u32, open: Vec<&'static str>) {
     with_here(|load| {
         load.tries = true;
-        load.open = open;
-        load.first.get_or_insert_default().steps = steps;
+        // A part that begins once more has its steps and decisions there already.
+        let new = open.iter().any(|what| !load.open.contains(what)) || open.is_empty();
+        let first = load.first.get_or_insert_default();
+        first.steps = if new { first.steps + steps } else { first.steps.max(steps) };
+        load.open
+            .extend(open.into_iter().filter(|what| !load.open.contains(what)).collect::<Vec<_>>());
     });
 }
 
@@ -694,5 +715,31 @@ mod tests {
         earlier(model, 90);
         assert!(of(model).unwrap().doing.contains(" for 1 min 43 s"));
         finish();
+    }
+
+    /// A second `begin_tries` adds its steps and decisions to those there are, and a second
+    /// `first_start` says only what is new.
+    #[test]
+    fn a_second_trial_adds_its_steps_and_decisions() {
+        let model = "a-model-with-two-trials";
+        let (said, _) = logged(|| {
+            begin(model);
+            first_start(Duration::from_secs(6 * 60), false, "the split, first");
+            begin_tries(3, vec!["the split over the cards"]);
+            first_start(Duration::from_secs(8 * 60), false, "the drafters, second");
+            begin_tries(5, vec!["what drafts"]);
+            // The second part begins once more: nothing is said or counted twice.
+            first_start(Duration::from_secs(8 * 60), false, "the drafters, second");
+            begin_tries(5, vec!["what drafts"]);
+            let first = of(model).unwrap().first.unwrap();
+            assert_eq!((first.steps, first.minutes), (8, 7 + 8));
+            let done = finish();
+            assert_eq!(done.open, ["the split over the cards", "what drafts"]);
+            assert!(done.chosen.is_empty());
+        });
+        assert_eq!(said.matches("FIRST START").count(), 1, "{said}");
+        assert!(said.contains("the split, first"), "{said}");
+        // The second part says its own time and how to do without it.
+        assert_eq!(said.matches("up to about 8 minutes more. the drafters, second").count(), 1);
     }
 }

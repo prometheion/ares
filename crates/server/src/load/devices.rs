@@ -1114,8 +1114,23 @@ pub(crate) fn usable_native(
 /// The devices a load with `options` would use, in words: the backend, and of each its number, name
 /// and memory. No device is opened.
 pub(crate) fn hardware(options: &LoadOptions) -> Result<String, LoadError> {
+    let (backend, used) = hardware_devices(options)?;
+    Ok(hardware_said(backend, &used))
+}
+
+/// How many devices a load with `options` would use. No device is opened. `hardware` uses the same
+/// list.
+pub(crate) fn count(options: &LoadOptions) -> Result<usize, LoadError> {
+    Ok(hardware_devices(options)?.1.len())
+}
+
+/// One device of a load as `hardware` names it: its number, name and memory.
+type DeviceSaid = (u32, String, u64);
+
+/// The backend and the devices a load with `options` would use.
+fn hardware_devices(options: &LoadOptions) -> Result<(Backend, Vec<DeviceSaid>), LoadError> {
     let (backend, _) = backend_of(options)?;
-    let used: Vec<(u32, String, u64)> = match backend {
+    let used: Vec<DeviceSaid> = match backend {
         Backend::Cuda | Backend::Hip => {
             let used = usable_native(options, backend)?.into_iter();
             used.map(|info| (info.ordinal, info.name, info.total_memory)).collect()
@@ -1125,10 +1140,10 @@ pub(crate) fn hardware(options: &LoadOptions) -> Result<String, LoadError> {
             used.map(|info| (info.ordinal, info.name, info.total_memory)).collect()
         }
     };
-    Ok(hardware_said(backend, &used))
+    Ok((backend, used))
 }
 
-fn hardware_said(backend: Backend, used: &[(u32, String, u64)]) -> String {
+fn hardware_said(backend: Backend, used: &[DeviceSaid]) -> String {
     let each = used.iter().map(|(ordinal, name, memory)| {
         format!("{} {name} {memory}", backend.device_name(*ordinal))
     });

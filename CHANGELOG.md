@@ -38,8 +38,10 @@ the release's notes.
 - `--vram` caps Vulkan devices too (#532)
 - Chat templates may use most of what other models' templates do (slices with any bounds, `%`, `range`, `strftime_now`, `break`, `set` blocks, many filters), and one that would run without end, fill the memory or crash the server ends with an error (#547)
 - Without `--drafters` the first load measures the MTP block, DFlash2, both and none and keeps the fastest; Muse Glimmer drafts with DFlash2 by default (#519)
+- The release binary has the kernels for AMD's cards through HIP too (#584)
 - Models run on an integrated GPU alone through Vulkan, tried on an Intel Arrow Lake: its RAM is counted once, and prompts are read in steps of about 5 s at most, as measured at load (#582)
 - A mixture that fits its cards takes a longer context where the RAM bounds it: experts with a slot in VRAM are no longer booked for the RAM (#582)
+- Tool calls that end with their JSON object (Mistral's form) are read and held to their schema, and reasoning_effort takes max where the template knows it (#585)
 
 ### Performance
 
@@ -68,6 +70,7 @@ the release's notes.
 - Prompts of 27K tokens of the 27B on one NVIDIA card about 6 % faster at the same step, part of the gain above: no rest of a step reads the context alone (#571)
 - A request of a few dozen tokens beside a long prompt is answered sooner on dense models when nobody generates (numbers in docs/dev/experiments/muse-glimmer-strata.md) (#571)
 - Decode steps of a mixture on AMD cards through HIP no longer fall to about half speed for a while: they keep to one stream (#572)
+- On several cards the first load of a mixture compares all of them, a range of layers on each and the main card alone, and keeps the fastest (#586)
 - Qwen4-35B writes 2 to 6 % faster past the first 2051 tokens on two cards: a step no longer sends the lists the GPU writes itself (#0)
 - Vulkan picks the cells that sparse attention reads 3 to 7 times faster past 131 072 tokens when it writes (#0)
 

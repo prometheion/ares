@@ -377,8 +377,8 @@ of them control tokens, 532 391 merges, `<s>` in front [code: G]. The words [cod
 - punctuation takes line ends and `/` behind it; the space rules are the usual ones;
 - a word that is a token is that token, whatever the merges say.
 
-Ares refuses the name (`crates/tokenizer/src/vocab.rs:256-260`). The rules become one more row when
-the pre-tokenizers are records of rules, as the pipelines study proposes. Of the
+Ares reads the name: `tekken-num3` is a row of the pre-tokenizers (`crates/tokenizer/src/pretok.rs`), and
+the test of the model file compares its token ids with llama.cpp's (`tekken-num3_ids.txt`). Of the
 other models only GPT-OSS cuts letters on their case. `</s>` ends a reply and the file names it.
 
 ### 5.2 Template
@@ -395,14 +395,14 @@ The file's template mirrors Mistral's own tokenizer, version 15 [code: G]:
 
 (Without the line breaks.) Tools and settings stand once, in front of the first user turn.
 
-- **It would not load in Ares.** It uses the filters `map` and `list` and slices whose bounds are
-  computed. `crates/tokenizer/src/jinja.rs:31-34` has neither filter, and `:404` refuses the slices.
+- **It loads in Ares.** The dialect has the filters `map` and `list` and slices whose bounds are
+  computed, and the template renders llama.cpp's prompts in the collection test.
 - **The model always thinks.** The prompt opens no block, the model writes `[THINK]` itself. There is no
   way to switch it off.
-- **Effort is `low`, `high` or `max`.** The template refuses any other word. Ares's two lists of levels end
-  at `xhigh` and have no `max` (`crates/tokenizer/src/reasoning.rs:34`,
-  `crates/server/src/reasoning.rs:299`). The default is `high` in the card and the template, `low` in the
-  README of R.
+- **Effort is `low`, `high` or `max`.** The template refuses any other word. Ares reads the levels
+  off the template (it refuses `minimal`, `medium` and `xhigh`) and takes `max` like the others
+  (`crates/tokenizer/tests/reasoning.rs`, `the_levels_of_the_template_of_mistral_5_nano`). The
+  default is `high` in the card and the template, `low` in the README of R.
 - A JSON schema of the request belongs into `[MODEL_SETTINGS]`.
 - Reasoning of earlier turns stays in the prompt where the client sends it back. Then an agent's prefix does
   not change between turns, which suits the prompt cache. A client that leaves it out, or changes the
@@ -411,9 +411,12 @@ The file's template mirrors Mistral's own tokenizer, version 15 [code: G]:
 
 ### 5.3 Tool calls
 
-`[TOOL_CALLS]name[ARGS]{json}`, one after the other, with **nothing behind the object**. Ares reads a form
-off the template and knows JSON arguments, but refuses a form with an empty end
-(`crates/tokenizer/src/tools.rs:206`). The end is where the JSON object ends. `[TOOL_CALLS]`, `[ARGS]` and
+`[TOOL_CALLS]name[ARGS]{json}`, one after the other, with **nothing behind the object**. The form is
+read off the template now: the format has an empty `call_close`, the grammar ends a call at the
+bracket that closes its JSON object, the splitter reads the calls back however the reply is cut, and
+the tags are written into the reply as text (`crates/tokenizer/tests/tools.rs`,
+`crates/grammar/tests/calls.rs`, `crates/server/src/tools/tests.rs`, `crates/model/src/chat.rs`).
+The end is where the JSON object ends. `[TOOL_CALLS]`, `[ARGS]` and
 `[THINK]` are control tokens, so the same letters inside a string are ordinary text and must stay so.
 
 ### 5.4 Images
