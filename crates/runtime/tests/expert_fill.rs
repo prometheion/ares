@@ -168,6 +168,21 @@ fn an_expert_that_waits_for_its_upload_keeps_its_ram_slot() {
 }
 
 #[test]
+fn a_listed_fill_says_which_layers_lists_and_reads_it_still_waits_for() {
+    let mut rig = rig(8, 8, None);
+    let mut fill =
+        rig.store.plan_listed_fill(&[(0, (0..4).collect()), (2, vec![1, 2])], FillOrder::File);
+    assert_eq!(fill.waiting(), [(0, 4, 0, 0), (2, 2, 0, 0)]);
+    let one = FillPace { reads: 1, uploads: 1, demand: true };
+    rig.store.advance_fill(&mut fill, one).unwrap();
+    let waiting = fill.waiting();
+    assert_eq!(waiting.iter().map(|(_, lists, _, _)| *lists).sum::<usize>(), fill.todo().len());
+    assert!(waiting.iter().any(|(layer, lists, _, _)| *layer == 0 && *lists < 4), "{waiting:?}");
+    let (reads, _, _) = rig.store.on_its_way();
+    assert_eq!(reads, [0], "one read of layer 0 is on its way");
+}
+
+#[test]
 fn a_step_stops_the_idle_fill_at_once() {
     let mut rig = rig(4, 4, None);
     rig.heat(0, &[(1, 5.0), (2, 4.0), (3, 3.0), (4, 2.0), (5, 1.0)]);

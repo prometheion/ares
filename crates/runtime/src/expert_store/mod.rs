@@ -1308,6 +1308,30 @@ impl<D: SlotDevice> ExpertStore<D> {
         })
     }
 
+    /// What the store still has on its way: the layers of its reads from the file, the
+    /// layers of the copies queued for a device, and for each device how many copies wait.
+    pub fn on_its_way(&self) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        let mut reads: Vec<usize> = self.reads.values().map(|op| op.layer).collect();
+        reads.sort_unstable();
+        let mut copy_layers = Vec::new();
+        let mut copies = Vec::with_capacity(self.device_ops.len());
+        for queues in &self.device_ops {
+            let mut count = 0;
+            for &(_, op) in queues.iter().flatten() {
+                let layer = match op {
+                    DeviceOp::Upload { layer, .. }
+                    | DeviceOp::Promotion { layer, .. }
+                    | DeviceOp::Demote { layer, .. } => layer,
+                };
+                copy_layers.push(layer);
+                count += 1;
+            }
+            copies.push(count);
+        }
+        copy_layers.sort_unstable();
+        (reads, copy_layers, copies)
+    }
+
     /// Whether nothing is on its way: no read, no copy, nothing wanted.
     pub fn is_settled(&self) -> bool {
         self.wants.is_empty()

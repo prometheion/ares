@@ -33,7 +33,7 @@
 //! its tensors, one layer after the other. When idle, the hottest first, so
 //! that a request that stops the fill finds the experts that matter most.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use ares_weights::{Start, Want};
 
@@ -142,6 +142,25 @@ impl TierFill {
     /// (layer, expert, the tier it is meant for).
     pub fn todo(&self) -> Vec<(usize, u32, FillTier)> {
         self.todo.iter().map(|item| (item.layer, item.expert, item.tier)).collect()
+    }
+
+    /// What is still to come, by layer, in layer order: the experts not started in the
+    /// lists, the reads on their way, and those read that wait for an upload.
+    pub fn waiting(&self) -> Vec<(usize, usize, usize, usize)> {
+        let mut layers: BTreeMap<usize, (usize, usize, usize)> = BTreeMap::new();
+        for item in &self.todo {
+            layers.entry(item.layer).or_default().0 += 1;
+        }
+        for item in self.reading.iter().chain(&self.adopted) {
+            layers.entry(item.layer).or_default().1 += 1;
+        }
+        for item in &self.ready {
+            layers.entry(item.layer).or_default().2 += 1;
+        }
+        layers
+            .into_iter()
+            .map(|(layer, (lists, reads, uploads))| (layer, lists, reads, uploads))
+            .collect()
     }
 
     pub fn stats(&self) -> FillStats {
