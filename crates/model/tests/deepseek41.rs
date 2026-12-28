@@ -2,11 +2,13 @@
 //! description, its optional Engram and DSpark parts, and every refusal.
 //! The real part 1 header is in `deepseek41_real.rs`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
+use ares_core::GgmlType;
 use ares_gguf::{Gguf, GgufBuilder};
 use ares_model::deepseek41::Error;
-use ares_model::deepseek41::{Config, Gating};
+use ares_model::deepseek41::{Config, Gating, Weights};
 use ares_model::files::FileError;
 
 type Entries = Vec<(String, Val)>;
@@ -515,4 +517,297 @@ fn relations_between_keys_are_refused_with_a_sentence_each() {
     let err = refused("relation-candidate-ratio", &e);
     assert!(matches!(&err, Error::Inconsistent { .. }), "{err}");
     assert!(err.to_string().contains("candidate mask is shared across one ratio"), "{err}");
+}
+
+/// The metadata of the real UD-IQ2_XXS header, without its token list so that
+/// the vocabulary comes from the embedding table the golden list describes.
+fn real_header() -> Entries {
+    let mut e = header();
+    remove(&mut e, "tokenizer.ggml.tokens");
+    set(&mut e, "deepseek41.block_count", Val::U32(40));
+    set(&mut e, "deepseek41.context_length", Val::U32(1_048_576));
+    set(&mut e, "deepseek41.embedding_length", Val::U32(5120));
+    set(&mut e, "deepseek41.embedding_length_out", Val::U32(20480));
+    set(&mut e, "deepseek41.attention.head_count", Val::U32(64));
+    set(&mut e, "deepseek41.attention.key_length", Val::U32(512));
+    set(&mut e, "deepseek41.attention.value_length", Val::U32(512));
+    set(&mut e, "deepseek41.rope.dimension_count", Val::U32(64));
+    set(&mut e, "deepseek41.rope.scaling.original_context_length", Val::U32(65_536));
+    set(&mut e, "deepseek41.attention.sliding_window", Val::U32(128));
+    set(&mut e, "deepseek41.attention.q_lora_rank", Val::U32(1280));
+    set(&mut e, "deepseek41.attention.output_group_count", Val::U32(8));
+    set(&mut e, "deepseek41.attention.output_lora_rank", Val::U32(1024));
+    let ratios: Vec<u32> = [0, 0].into_iter().chain([2; 18]).chain([1; 20]).chain([0; 3]).collect();
+    set(&mut e, "deepseek41.attention.compress_ratios", Val::U32s(ratios));
+    set(&mut e, "deepseek41.attention.kv_source_layers", Val::U32s(vec![2, 8, 14, 20]));
+    set(&mut e, "deepseek41.attention.indexer.head_count", Val::U32(32));
+    set(&mut e, "deepseek41.attention.indexer.key_length", Val::U32(128));
+    set(&mut e, "deepseek41.attention.indexer.top_k", Val::U32(512));
+    set(
+        &mut e,
+        "deepseek41.attention.indexer.source_layers",
+        Val::U32s(vec![2, 8, 14, 20, 24, 28, 32, 36]),
+    );
+    set(&mut e, "deepseek41.attention.indexer.candidate_source_layer", Val::U32(20));
+    set(&mut e, "deepseek41.attention.indexer.candidate_top_k_blocks", Val::U32(2048));
+    set(&mut e, "deepseek41.attention.indexer.candidate_block_size", Val::U32(8));
+    set(&mut e, "deepseek41.expert_count", Val::U32(384));
+    set(&mut e, "deepseek41.expert_used_count", Val::U32(6));
+    set(&mut e, "deepseek41.expert_feed_forward_length", Val::U32(2304));
+    set(&mut e, "deepseek41.swiglu_clamp_exp", Val::F32s(vec![10.0; 40]));
+    set(&mut e, "deepseek41.swiglu_clamp_shexp", Val::F32s(vec![10.0; 40]));
+    set(&mut e, "deepseek41.hyper_connection.count", Val::U32(4));
+    set(&mut e, "deepseek41.hyper_connection.sinkhorn_iterations", Val::U32(20));
+    set(&mut e, "deepseek41.ple.layers", Val::U32s(vec![1, 14]));
+    set(&mut e, "deepseek41.ple.ngram_size", Val::U32(4));
+    set(&mut e, "deepseek41.ple.heads_per_ngram", Val::U32(8));
+    set(&mut e, "deepseek41.embedding_length_per_layer_input", Val::U32(256));
+    set(
+        &mut e,
+        "deepseek41.ple.layer_multipliers",
+        Val::U64s(vec![
+            76632096046245,
+            4839876093313,
+            35959672319349,
+            73987337458391,
+            67716810739261,
+            51510806800915,
+            30921347202721,
+            82619226485591,
+        ]),
+    );
+    set(
+        &mut e,
+        "deepseek41.ple.head_offsets",
+        Val::U64s(vec![
+            0, 16000057, 32000136, 48000217, 64000314, 80000435, 96000564, 112000697, 128000880,
+            144001069, 160001276, 176001487, 192001740, 208002017, 224002306, 240002613, 256002934,
+            272003273, 288003654, 304004047, 320004446, 336004849, 352005258, 368005705, 384006168,
+            400006645, 416007132, 432007631, 448008138, 464008649, 480009222, 496009831, 512010458,
+            528011125, 544011794, 560012487, 576013184, 592013895, 608014624, 624015383, 640016152,
+            656016933, 672017732, 688018545, 704019364, 720020205, 736021082, 752021961,
+        ]),
+    );
+    set(
+        &mut e,
+        "deepseek41.ple.head_vocab_sizes",
+        Val::U64s(vec![
+            16000057, 16000079, 16000081, 16000097, 16000121, 16000129, 16000133, 16000183,
+            16000189, 16000207, 16000211, 16000253, 16000277, 16000289, 16000307, 16000321,
+            16000339, 16000381, 16000393, 16000399, 16000403, 16000409, 16000447, 16000463,
+            16000477, 16000487, 16000499, 16000507, 16000511, 16000573, 16000609, 16000627,
+            16000667, 16000669, 16000693, 16000697, 16000711, 16000729, 16000759, 16000769,
+            16000781, 16000799, 16000813, 16000819, 16000841, 16000877, 16000879, 16000889,
+        ]),
+    );
+    set(&mut e, "deepseek41.engram.vocab_size", Val::U32(16_000_000));
+    set(&mut e, "deepseek41.engram.compressed_vocab_size", Val::U32(99_092));
+    set(
+        &mut e,
+        "deepseek41.engram.token_map",
+        Val::U32s((0..129_280u32).map(|i| i % 99_092).collect()),
+    );
+    set(&mut e, "deepseek41.dspark.block_size", Val::U32(5));
+    set(&mut e, "deepseek41.dspark.noise_token_id", Val::U32(128_799));
+    set(&mut e, "deepseek41.dspark.target_layers", Val::U32s(vec![37, 38, 39]));
+    set(&mut e, "deepseek41.dspark.markov_rank", Val::U32(256));
+    set(&mut e, "deepseek41.dspark.expert_count", Val::U32(128));
+    set(&mut e, "deepseek41.dspark.expert_used_count", Val::U32(3));
+    e
+}
+
+#[derive(Clone, Debug)]
+struct GoldenTensor {
+    name: String,
+    dims: Vec<u64>,
+    ty: GgmlType,
+}
+
+fn golden_tensors() -> Vec<GoldenTensor> {
+    let text = include_str!("golden/deepseek41-tensors.txt");
+    let mut tensors = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("TENSOR ") else { continue };
+        let (name, rest) = rest.split_once(" [").expect("a tensor's dims");
+        let (dims, rest) = rest.split_once("] type ").expect("a tensor's type");
+        let dims: Vec<u64> = dims.split(", ").map(|d| d.parse().expect("a dimension")).collect();
+        let id: u32 = rest.trim().parse().expect("a type id");
+        let ty = GgmlType::from_id(id).expect("a known type");
+        tensors.push(GoldenTensor { name: name.to_owned(), dims, ty });
+    }
+    tensors
+}
+
+fn put_str(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn put_value(out: &mut Vec<u8>, value: &Val) {
+    match value {
+        Val::U32(x) => {
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        Val::U64(x) => {
+            out.extend_from_slice(&10u32.to_le_bytes());
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        Val::F32(x) => {
+            out.extend_from_slice(&6u32.to_le_bytes());
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        Val::Bool(x) => {
+            out.extend_from_slice(&7u32.to_le_bytes());
+            out.push(u8::from(*x));
+        }
+        Val::Str(x) => {
+            out.extend_from_slice(&8u32.to_le_bytes());
+            put_str(out, x.as_bytes());
+        }
+        Val::U32s(x) => {
+            out.extend_from_slice(&9u32.to_le_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&(x.len() as u64).to_le_bytes());
+            for v in x {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        Val::U64s(x) => {
+            out.extend_from_slice(&9u32.to_le_bytes());
+            out.extend_from_slice(&10u32.to_le_bytes());
+            out.extend_from_slice(&(x.len() as u64).to_le_bytes());
+            for v in x {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        Val::F32s(x) => {
+            out.extend_from_slice(&9u32.to_le_bytes());
+            out.extend_from_slice(&6u32.to_le_bytes());
+            out.extend_from_slice(&(x.len() as u64).to_le_bytes());
+            for v in x {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        Val::Strs(x) => {
+            out.extend_from_slice(&9u32.to_le_bytes());
+            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&(x.len() as u64).to_le_bytes());
+            for v in x {
+                put_str(out, v.as_bytes());
+            }
+        }
+    }
+}
+
+fn align32(x: u64) -> u64 {
+    (x + 31) & !31
+}
+
+/// A hollow model file with `metadata` and the tensors of `tensors` (their
+/// shapes and types, all zeros): enough for the weight table to check every
+/// name and shape without allocating the weights.
+fn hollow(metadata: &Entries, tensors: &[GoldenTensor]) -> Gguf {
+    let mut header = Vec::new();
+    header.extend_from_slice(b"GGUF");
+    header.extend_from_slice(&3u32.to_le_bytes());
+    header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    header.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
+    for (key, value) in metadata {
+        put_str(&mut header, key.as_bytes());
+        put_value(&mut header, value);
+    }
+    let mut offset = 0u64;
+    for tensor in tensors {
+        put_str(&mut header, tensor.name.as_bytes());
+        header.extend_from_slice(&(tensor.dims.len() as u32).to_le_bytes());
+        for dim in &tensor.dims {
+            header.extend_from_slice(&dim.to_le_bytes());
+        }
+        header.extend_from_slice(&tensor.ty.id().to_le_bytes());
+        header.extend_from_slice(&offset.to_le_bytes());
+        let values = tensor.dims.iter().try_fold(1u64, |a, &b| a.checked_mul(b)).expect("values");
+        let size = tensor.ty.bytes_for(values).expect("a size");
+        offset = align32(offset + size);
+    }
+    let data_start = align32(header.len() as u64);
+    Gguf::hollow(&header, data_start + offset).expect("a hollow model header")
+}
+
+#[test]
+fn every_tensor_of_the_real_files_has_a_role_and_every_role_has_a_tensor() {
+    let tensors = golden_tensors();
+    assert_eq!(tensors.len(), 1043);
+    let mut names = HashSet::new();
+    for tensor in &tensors {
+        assert!(names.insert(tensor.name.as_str()), "{} twice", tensor.name);
+    }
+    let gguf = hollow(&real_header(), &tensors);
+    let config = Config::from_gguf(&gguf).expect("the real description");
+    let weights = Weights::load(&gguf, &config).expect("every tensor is taken by its role");
+    assert_eq!(weights.layers.len(), 40);
+    assert!(weights.engram_table.is_some());
+    assert!(weights.layers[1].engram.is_some() && weights.layers[14].engram.is_some());
+    assert!(weights.layers[0].engram.is_none());
+    assert!(weights.layers[2].compressor.as_ref().is_some_and(|c| c.gate.is_some()));
+    assert!(weights.layers[20].compressor.as_ref().is_some_and(|c| c.gate.is_none()));
+    assert!(weights.layers[24].compressor.is_none());
+    assert!(weights.layers[24].indexer.as_ref().is_some_and(|i| i.k.is_none()));
+    assert!(weights.layers[2].indexer.as_ref().is_some_and(|i| i.k.is_some()));
+    assert!(weights.layers[3].indexer.is_none());
+    assert_eq!(weights.layers[0].moe.gate_exps.n_expert(), 384);
+}
+
+#[test]
+fn a_missing_wrongly_shaped_or_unknown_tensor_is_refused_by_name() {
+    let base = golden_tensors();
+
+    let mut golden = base.clone();
+    golden.retain(|t| t.name != "blk.3.attn_norm.weight");
+    let gguf = hollow(&real_header(), &golden);
+    let config = Config::from_gguf(&gguf).expect("config");
+    let e = Weights::load(&gguf, &config).unwrap_err();
+    assert!(
+        matches!(&e, Error::File(FileError::MissingTensor { name })
+            if name == "blk.3.attn_norm.weight"),
+        "{e}"
+    );
+
+    let mut golden = base.clone();
+    let tensor = golden.iter_mut().find(|t| t.name == "blk.3.attn_output_a.weight").unwrap();
+    tensor.dims = vec![4096, 4096];
+    let gguf = hollow(&real_header(), &golden);
+    let config = Config::from_gguf(&gguf).expect("config");
+    let e = Weights::load(&gguf, &config).unwrap_err();
+    assert!(
+        matches!(&e, Error::File(FileError::TensorShape { name, found, expected })
+            if name == "blk.3.attn_output_a.weight"
+                && found == &[4096, 4096]
+                && expected == &[4096, 8192]),
+        "{e}"
+    );
+
+    let mut golden = base.clone();
+    golden.push(GoldenTensor {
+        name: "blk.3.not_a_tensor.weight".into(),
+        dims: vec![32],
+        ty: GgmlType::F32,
+    });
+    let gguf = hollow(&real_header(), &golden);
+    let config = Config::from_gguf(&gguf).expect("config");
+    let e = Weights::load(&gguf, &config).unwrap_err();
+    assert!(
+        matches!(&e, Error::File(FileError::UnexpectedTensor { name, .. })
+            if name == "blk.3.not_a_tensor.weight"),
+        "{e}"
+    );
+
+    // The Engram table may lie beside the model's shards: without the tensor
+    // the table still has no role, and its absence is not an error.
+    let mut golden = base;
+    golden.retain(|t| t.name != "per_layer_token_embd.weight");
+    let gguf = hollow(&real_header(), &golden);
+    let config = Config::from_gguf(&gguf).expect("config");
+    let weights = Weights::load(&gguf, &config).expect("the table is beside the shards");
+    assert!(weights.engram_table.is_none());
 }
