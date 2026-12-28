@@ -68,6 +68,7 @@ the release's notes.
 - Prompts of 27K tokens of the 27B on one NVIDIA card about 6 % faster at the same step, part of the gain above: no rest of a step reads the context alone (#571)
 - A request of a few dozen tokens beside a long prompt is answered sooner on dense models when nobody generates (numbers in docs/dev/experiments/muse-glimmer-strata.md) (#571)
 - Decode steps of a mixture on AMD cards through HIP no longer fall to about half speed for a while: they keep to one stream (#572)
+- On several cards the first load of a mixture compares all of them, a range of layers on each and the main card alone, and keeps the fastest (#0)
 
 ### Bug fixes
 
