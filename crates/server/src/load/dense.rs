@@ -282,8 +282,7 @@ impl Pipeline for DenseLoad<'_> {
                 Bytes(h.room),
             );
         }
-        let heap =
-            plan.heap.map(|h| h.planned(plan.pool_takes(&known, &footprint, pages, near.pages)));
+        let heap = plan.final_heap(&known, &footprint, pages, near.pages);
         drop(plan);
         part_options.max_rows = max_rows;
         part_options.pool_pages = pages;
@@ -635,6 +634,18 @@ impl Planning<'_> {
             .filter(|(d, _)| d.ordinal == ordinal)
             .map(|(d, f)| pool.device().saturating_sub(d.room) + self.vram_of(f, pages, near))
             .sum()
+    }
+
+    /// The cap of the devices' host heap once the model is placed: what the pool leaves after
+    /// what the plan takes there ([`Planning::pool_takes`]).
+    fn final_heap(
+        &self,
+        devices: &[DeviceFacts],
+        footprint: &[Footprint],
+        pages: u32,
+        near: Option<u32>,
+    ) -> Option<HeapCap> {
+        self.heap.map(|h| h.planned(self.pool_takes(devices, footprint, pages, near)))
     }
 
     /// What `f` takes of a device with a pool of `pages` pages of which the first `near` keep
@@ -2319,7 +2330,7 @@ mod tests {
         let pages = plan::pool_pages(config.n_ctx as u32, 1);
         let takes = plan.pool_takes(std::slice::from_ref(&d), &footprint, pages, None);
         assert!(takes > 0, "the model takes bytes of the pool");
-        let planned = plan.heap.unwrap().planned(takes);
+        let planned = plan.final_heap(std::slice::from_ref(&d), &footprint, pages, None).unwrap();
         assert!(planned.cap < pool.bytes, "{} of {}", Bytes(planned.cap), Bytes(pool.bytes));
         assert!(
             planned.cap + takes <= pool.bytes,

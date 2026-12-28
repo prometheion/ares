@@ -317,7 +317,7 @@ impl Pipeline for MixtureLoad<'_> {
             planning.steps(longest, pages, near, context.spread.clone())?;
         let opts = planning.session(longest, pages, near, spread, max_rows, pass_rows);
         let (placement, page_bytes) = planning.place(&opts)?;
-        let heap = heap.map(|h| h.planned(pool_takes(&h, &placement, placement.devices[0].room)));
+        let heap = final_heap(heap, &placement);
         // What a load measured: every device on every layer, or by layers where a trial chose it.
         let measured = match &placement.tensor {
             Some(tensor) => Some(Some(&tensor.choice)),
@@ -1904,6 +1904,12 @@ fn pool_takes(heap: &HeapCap, placement: &Placement, room: u64) -> u64 {
     pooled_device(pool.device(), room, experts, placement.devices.len())
 }
 
+/// The cap of the devices' host heap once the model is placed: what the pool leaves after what
+/// the placement takes there, the spare room of the device going to the host ([`pool_takes`]).
+fn final_heap(heap: Option<HeapCap>, placement: &Placement) -> Option<HeapCap> {
+    heap.map(|h| h.planned(pool_takes(&h, placement, placement.devices[0].room)))
+}
+
 /// The RAM for the K and V of a model whose K and V lie in RAM, for the context's plan
 /// ([`plan::KvRam::new`], the same for every pipeline): what the engine may lock
 /// ([`super::ram::lockable`], under the devices' host heap `heap` on Vulkan) beside the prompt
@@ -3134,7 +3140,7 @@ mod tests {
             pool: Some((0, pool)),
             beside: u64::MAX,
         };
-        let planned = heap.planned(pool_takes(&heap, &placement, placement.devices[0].room));
+        let planned = final_heap(Some(heap), &placement).unwrap();
         let host_share = pool.bytes - pool.device();
         assert!(
             planned.cap > host_share + pool.device() / 2,
