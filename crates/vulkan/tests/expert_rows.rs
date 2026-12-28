@@ -399,6 +399,13 @@ fn activations_of_models() -> [Activation; 4] {
     ]
 }
 
+/// Whether `activation` has so tight a clamp that every hidden value is small, the ones whose
+/// product was large too: the rounding of the activations, which turns some near zero, weighs more
+/// then.
+fn clamps_tight(activation: Activation) -> bool {
+    matches!(activation, Activation::SwiGlu { clamp: Some(clamp) } if clamp < 1.0)
+}
+
 fn dequantized(ty: GgmlType, bytes: &[u8], n: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; n];
     ares_quant::dequantize(ty, bytes, &mut out).unwrap();
@@ -765,7 +772,15 @@ fn experts_on_integer_products_match_the_reference() {
                         run.out.iter().zip(&exact.out).map(|(g, e)| (f64::from(*g), *e)),
                     );
                     eprintln!("{}: {n_rows} rows, tile {tile}: output {off:.2e} rms", layer.name);
-                    assert!(off <= 3e-2, "{}: {n_rows} rows, tile {tile}: {off}", layer.name);
+                    // The decode kernels, which round the rows to 8 bits too, are as far off under
+                    // the tight clamp: 15 %. Without it the outputs would be others altogether.
+                    // A square doubles what a value is off by.
+                    let bound = match activation {
+                        _ if clamps_tight(activation) => 0.25,
+                        Activation::SquaredRelu { .. } => 6e-2,
+                        Activation::SwiGlu { .. } => 3e-2,
+                    };
+                    assert!(off <= bound, "{}: {n_rows} rows, tile {tile}: {off}", layer.name);
                 }
             }
         }
@@ -960,11 +975,7 @@ fn check_layer_of_types(gpus: &[Gpu], layer: &Layer<'_>, seed: u64, steps: &[(u3
                 "{}: {n_rows} rows, tile {tile}: not a number",
                 layer.name
             );
-            // Under a tight clamp every value is small, the ones whose product was large too: the
-            // rounding of the activations to f16 turns some near zero, and weighs more.
-            let activation = layer.shape.form.activation;
-            let tight = matches!(activation, Activation::SwiGlu { clamp: Some(c) } if c < 1.0);
-            let bound = if tight { 1.2e-2 } else { 2e-3 };
+            let bound = if clamps_tight(layer.shape.form.activation) { 1.2e-2 } else { 2e-3 };
             assert!(dev.hidden <= bound, "{}: hidden values off by {}", layer.name, dev.hidden);
             assert!(dev.out <= bound, "{}: output off by {}", layer.name, dev.out);
             worst = (worst.0.max(dev.hidden), worst.1.max(dev.out));
