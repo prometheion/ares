@@ -317,7 +317,8 @@ impl Pipeline for MixtureLoad<'_> {
             planning.steps(longest, pages, near, context.spread.clone())?;
         let opts = planning.session(longest, pages, near, spread, max_rows, pass_rows);
         let (placement, page_bytes) = planning.place(&opts)?;
-        let heap = final_heap(heap, &placement);
+        let tower = asked.projector.as_ref().map_or(0, Projector::vram_bytes);
+        let heap = final_heap(heap, &placement, tower);
         // What a load measured: every device on every layer, or by layers where a trial chose it.
         let measured = match &placement.tensor {
             Some(tensor) => Some(Some(&tensor.choice)),
@@ -1117,12 +1118,8 @@ impl<B: MixtureGpu> Planning<'_, B> {
             .zip(&page_bytes)
             .map(|(d, page)| d.slots + page * pages_of_trial)
             .collect();
-        let rooms: Vec<u64> = placement
-            .devices
-            .iter()
-            .zip(&page_bytes)
-            .map(|(d, page)| d.room + page * pages_of_trial)
-            .collect();
+        let rooms = rooms_of(&placement, page_bytes.iter().copied(), pages_of_trial);
+        let tower = self.asked.projector.as_ref().map_or(0, Projector::vram_bytes);
         let floors = slot_floors(config, &placement);
         let parts = page_parts::<B>(&gguf, self.devices, &trial_options, &placement)
             .map_err(model_error)?;
@@ -1139,7 +1136,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         let mtp = self.asked.mtp.as_ref().map(|(_, file)| file);
         let ram_of = |near| {
             kv_ram(
-                (self.options, self.heap.as_ref()),
+                (self.options, self.heap.as_ref(), tower),
                 &gguf,
                 mtp,
                 &placement,
@@ -1897,17 +1894,26 @@ fn pooled_device(device_part: u64, room: u64, experts: u64, devices: usize) -> u
 }
 
 /// What the plan gives the device that shares the host's pool: its part less what the slots
-/// cannot fill, or 0 without a pool. `room` is what the keys and near pages leave for slots.
-fn pool_takes(heap: &HeapCap, placement: &Placement, room: u64) -> u64 {
+/// cannot fill, or 0 without a pool. `room` is what the keys and near pages leave for slots, and
+/// `beside` what else the device takes out of that room, which `placement` does not count.
+fn pool_takes(heap: &HeapCap, placement: &Placement, room: u64, beside: u64) -> u64 {
     let Some((_, pool)) = heap.pool else { return 0 };
     let experts: u64 = placement.devices.iter().map(|d| d.experts).sum();
+    let room = room.saturating_sub(beside);
     pooled_device(pool.device(), room, experts, placement.devices.len())
 }
 
+/// Per device, what the trial placement of a context's plan leaves for slots, keys and pages, not
+/// cut to what the experts can fill: its room and its own `pages` pages of `page_bytes` each.
+fn rooms_of(placement: &Placement, page_bytes: impl Iterator<Item = u64>, pages: u64) -> Vec<u64> {
+    placement.devices.iter().zip(page_bytes).map(|(d, page)| d.room + page * pages).collect()
+}
+
 /// The cap of the devices' host heap once the model is placed: what the pool leaves after what
-/// the placement takes there, the spare room of the device going to the host ([`pool_takes`]).
-fn final_heap(heap: Option<HeapCap>, placement: &Placement) -> Option<HeapCap> {
-    heap.map(|h| h.planned(pool_takes(&h, placement, placement.devices[0].room)))
+/// the placement takes there and the image tower's `tower` bytes, which the model books when it
+/// is opened; the spare room of the device goes to the host ([`pool_takes`]).
+fn final_heap(heap: Option<HeapCap>, placement: &Placement, tower: u64) -> Option<HeapCap> {
+    heap.map(|h| h.planned(pool_takes(&h, placement, placement.devices[0].room, tower)))
 }
 
 /// The RAM for the K and V of a model whose K and V lie in RAM, for the context's plan
@@ -1918,10 +1924,12 @@ fn final_heap(heap: Option<HeapCap>, placement: &Placement) -> Option<HeapCap> {
 /// as the store books it ([`tier_want`]: its want and its floor) when device `d` has `rooms[d]`
 /// bytes for slots and keys, of which the indexer's keys of `context` tokens and the K and V of
 /// the near pages (`parts`) are taken out; the MTP block of `mtp` counts as the store counts it.
-/// `per_page` is what a page's K and V take in RAM.
+/// `per_page` is what a page's K and V take in RAM. On a pool the image tower (`tower` bytes) and
+/// the final step stay with the device: the trial's step is of fewer rows and has no copies of far
+/// blocks, and a step takes a thirty-second of its device at most ([`step_rows`]).
 #[allow(clippy::too_many_arguments)]
 fn kv_ram(
-    (options, heap): (&LoadOptions, Option<&HeapCap>),
+    (options, heap, tower): (&LoadOptions, Option<&HeapCap>, u64),
     gguf: &Gguf,
     mtp: Option<&Gguf>,
     placement: &Placement,
@@ -1944,7 +1952,10 @@ fn kv_ram(
     let checkpoint =
         placement.devices.iter().map(|d| d.state).sum::<u64>() / u64::from(parallel.max(1));
     let room_for_slots = room.first().copied().unwrap_or(0);
-    let planned = heap.map(|h| h.planned(pool_takes(h, placement, room_for_slots)));
+    let planned = heap.map(|h| {
+        let step = h.pool.map_or(0, |(_, pool)| pool.device() / 32);
+        h.planned(pool_takes(h, placement, room_for_slots, tower + step))
+    });
     Ok(plan::KvRam::new(
         super::ram::lockable(options.ram, planned.as_ref()),
         super::ram::checkpoints_kept(
@@ -2079,12 +2090,8 @@ pub(super) fn outlook(
         .zip(&parts)
         .map(|(device, (kv, keys))| device.slots + (kv + keys) * u64::from(trial_pages))
         .collect();
-    let rooms: Vec<u64> = placement
-        .devices
-        .iter()
-        .zip(&parts)
-        .map(|(device, (kv, keys))| device.room + (kv + keys) * u64::from(trial_pages))
-        .collect();
+    let pages = parts.iter().map(|(kv, keys)| kv + keys);
+    let rooms = rooms_of(&placement, pages, u64::from(trial_pages));
     let floors = slot_floors(&config, &placement);
     let share = if options.context.is_some() { 1 } else { plan::KEYS_SHARE };
     let fit = plan::key_pages(&slots, &floors, &parts, share);
@@ -2097,7 +2104,16 @@ pub(super) fn outlook(
         // `drafter_bytes` alone.
         // The outlook measures nothing: page 0 alone is near, the most slots a load can have.
         let near = (context, 1);
-        kv_ram((options, None), gguf, None, &placement, (&rooms, &parts), near, per_page, parallel)
+        kv_ram(
+            (options, None, 0),
+            gguf,
+            None,
+            &placement,
+            (&rooms, &parts),
+            near,
+            per_page,
+            parallel,
+        )
     });
     let ram = ram.transpose()?;
     let context = plan::ContextPlan::new(options.context, model_context, fit, parallel, ram);
@@ -3124,7 +3140,7 @@ mod tests {
     /// host (#207).
     #[test]
     fn a_pool_larger_than_the_model_leaves_the_host_the_rest() {
-        let (path, gguf, _config, placement, _parts, _trial_pages) = roomy_mixture("pool-room");
+        let (path, gguf, _config, placement, parts, trial_pages) = roomy_mixture("pool-room");
         let pool = crate::load::pool::Pool { bytes: 42 * GIB, host: 42 * GIB / 4 };
         let heap = HeapCap {
             ordinal: 0,
@@ -3140,7 +3156,10 @@ mod tests {
             pool: Some((0, pool)),
             beside: u64::MAX,
         };
-        let planned = final_heap(Some(heap), &placement).unwrap();
+        let planned = final_heap(Some(heap), &placement, 0).unwrap();
+        // The tower's bytes on the device are not the host's.
+        let beside = final_heap(Some(heap), &placement, GIB).unwrap();
+        assert_eq!(planned.cap - beside.cap, GIB);
         let host_share = pool.bytes - pool.device();
         assert!(
             planned.cap > host_share + pool.device() / 2,
@@ -3158,6 +3177,18 @@ mod tests {
             Bytes(taken),
             Bytes(pool.bytes)
         );
+        // The context is planned on no more RAM than the final cap leaves, with a step's growth.
+        let options =
+            LoadOptions { ram: Some(1 << 40), ..LoadOptions::new(path.to_str().unwrap()) };
+        let pages = parts.iter().map(|(kv, keys)| kv + keys);
+        let rooms = rooms_of(&placement, pages, u64::from(trial_pages));
+        let planned_ram = |tower| {
+            let (rows, near) = (DEFAULT_PARALLEL.min(MAX_ROWS), (TRIAL_CONTEXT, 1));
+            let on = (&options, Some(&heap), tower);
+            kv_ram(on, &gguf, None, &placement, (&rooms, &parts), near, 1 << 20, rows).unwrap().free
+        };
+        assert!(planned_ram(0) + pool.device() / 32 <= planned.cap + (64 << 20));
+        assert_eq!(planned_ram(0) - planned_ram(GIB), GIB);
         std::fs::remove_file(&path).ok();
     }
 
@@ -3166,18 +3197,14 @@ mod tests {
     #[test]
     fn experts_with_a_slot_are_not_booked_for_the_ram() {
         let (path, gguf, _config, placement, parts, trial_pages) = roomy_mixture("slot-room");
-        let rooms: Vec<u64> = placement
-            .devices
-            .iter()
-            .zip(&parts)
-            .map(|(device, (kv, keys))| device.room + (kv + keys) * u64::from(trial_pages))
-            .collect();
+        let pages = parts.iter().map(|(kv, keys)| kv + keys);
+        let rooms = rooms_of(&placement, pages, u64::from(trial_pages));
         let parallel = DEFAULT_PARALLEL.min(MAX_ROWS);
         let per_page = parts.iter().map(|(kv, _)| kv).sum();
         let options =
             LoadOptions { ram: Some(1 << 30), ..LoadOptions::new(path.to_str().unwrap()) };
         let ram = kv_ram(
-            (&options, None),
+            (&options, None, 0),
             &gguf,
             None,
             &placement,
