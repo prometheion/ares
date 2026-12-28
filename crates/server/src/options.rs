@@ -853,12 +853,13 @@ pub const OPTIONS: &[Opt] = &[
         number,
         "<T>",
         "a number from 0 on (0 picks the best token)",
-        "0 picks the most probable token [default: 0]"
+        "0 picks the most probable token [default: the model file's, else 0]"
     )
     .heading(
         "What a request gets for a field it leaves out. An option has the name of the field \
          with dashes (--top-p for top_p), and a request's own value always holds. The \
-         defaults named here are the engine's own.",
+         defaults named here are the option, else the model file's general.sampling.* key, \
+         else the engine's own.",
     ),
     field!(
         "--top-k",
@@ -866,7 +867,7 @@ pub const OPTIONS: &[Opt] = &[
         count,
         "<N>",
         "a number of tokens, 0 for no cut",
-        "Keep the N most probable tokens, 0 for all [default: 0]"
+        "Keep the N most probable tokens, 0 for all [default: the model file's, else 0]"
     ),
     field!(
         "--top-p",
@@ -874,7 +875,8 @@ pub const OPTIONS: &[Opt] = &[
         number,
         "<P>",
         "a number above 0 and at most 1 (1 cuts nothing)",
-        "Keep the most probable tokens that hold P of the probability, 1 for all [default: 1]"
+        "Keep the most probable tokens that hold P of the probability, 1 for all \
+         [default: the model file's, else 1]"
     ),
     field!(
         "--min-p",
@@ -882,7 +884,8 @@ pub const OPTIONS: &[Opt] = &[
         number,
         "<P>",
         "a number from 0 to 1 (0 cuts nothing)",
-        "Drop tokens less than P times as probable as the best, 0 for none [default: 0]"
+        "Drop tokens less than P times as probable as the best, 0 for none \
+         [default: the model file's, else 0]"
     ),
     field!(
         "--typical-p",

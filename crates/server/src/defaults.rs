@@ -50,6 +50,7 @@
 //! `/v1/responses` says the limit in effect in `max_output_tokens`.
 
 use ares_api::Sampling;
+use ares_gguf::{Gguf, Value};
 
 use crate::openai::request::Parsed;
 use crate::options::{Invalid, OPTIONS};
@@ -242,6 +243,136 @@ pub(crate) const LOOP_PERIOD: &str = "--reasoning-loop-period";
 pub(crate) const MAX_TOKENS: &str = "--max-tokens";
 pub(crate) const MAX_TOKENS_LIMIT: &str = "--max-tokens-limit";
 
+/// The prefix of the sampling keys a model file carries (`general.sampling.*`).
+const FILE_PREFIX: &str = "general.sampling.";
+
+/// What a model file's sampling keys say, and the keys that were not taken.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FileSampling {
+    /// The fields of a request the file names.
+    pub sampling: Sampling,
+    /// One warning for each key of the file that was not taken, written to
+    /// the log once.
+    pub notices: Vec<String>,
+}
+
+/// Reads the sampling keys a model file names under `general.sampling.*` into
+/// the fields a request has. Ares takes the four keys its models carry: `temp`,
+/// `top_k`, `top_p` and `min_p`. A value outside the range of its option is
+/// left out with a warning that names the key and the value; any other key of
+/// the file is named once in the notices as not taken. Call it on the main
+/// model's file alone.
+pub(crate) fn from_file(gguf: &Gguf) -> FileSampling {
+    let mut sampling = Sampling::default();
+    let mut notices = Vec::new();
+    for (key, value) in gguf.metadata() {
+        let Some(name) = key.strip_prefix(FILE_PREFIX) else { continue };
+        match name {
+            "temp" => {
+                take_float(key, value, &mut sampling, &mut notices, |s, v| s.temperature = Some(v))
+            }
+            "top_k" => take_top_k(key, value, &mut sampling, &mut notices),
+            "top_p" => {
+                take_float(key, value, &mut sampling, &mut notices, |s, v| s.top_p = Some(v))
+            }
+            "min_p" => {
+                take_float(key, value, &mut sampling, &mut notices, |s, v| s.min_p = Some(v))
+            }
+            _ => warn_not_taken(
+                &mut notices,
+                key,
+                value,
+                "Ares takes only temp, top_k, top_p and min_p from a model file",
+            ),
+        }
+    }
+    FileSampling { sampling, notices }
+}
+
+/// A warning about a sampling key of a model file that is not taken, naming
+/// the key and the value.
+fn warn_not_taken(notices: &mut Vec<String>, key: &str, value: Value<'_>, why: impl AsRef<str>) {
+    notices.push(format!(
+        "the model file's sampling key '{key}' is not taken: {} (value {value})",
+        why.as_ref()
+    ));
+}
+
+/// The value of a GGUF number of any numeric type, as a floating-point number.
+fn number(value: Value<'_>) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_i64().map(|n| n as f64))
+        .or_else(|| value.as_u64().map(|n| n as f64))
+}
+
+/// Reads a floating-point key of a model file into the field `set` sets, when
+/// it is within the range of the option of that field.
+fn take_float(
+    key: &str,
+    value: Value<'_>,
+    out: &mut Sampling,
+    notices: &mut Vec<String>,
+    set: fn(&mut Sampling, f32),
+) {
+    let Some(number) = number(value) else {
+        warn_not_taken(notices, key, value, "it is not a number");
+        return;
+    };
+    let number = number as f32;
+    let mut one = Sampling::default();
+    set(&mut one, number);
+    if let Err(error) = one.validate() {
+        warn_not_taken(notices, key, value, error.to_string());
+        return;
+    }
+    set(out, number);
+}
+
+/// Reads `top_k`, in any numeric type; a value below 0 means off, as in
+/// llama.cpp, and is 0.
+fn take_top_k(key: &str, value: Value<'_>, out: &mut Sampling, notices: &mut Vec<String>) {
+    let Some(number) = number(value) else {
+        warn_not_taken(notices, key, value, "it is not a number");
+        return;
+    };
+    if !number.is_finite() {
+        warn_not_taken(notices, key, value, "it is not a finite number");
+        return;
+    }
+    if number < 0.0 {
+        out.top_k = Some(0);
+        return;
+    }
+    let number = number.trunc();
+    if number > f64::from(u32::MAX) {
+        warn_not_taken(notices, key, value, format!("it is above {}", u32::MAX));
+        return;
+    }
+    out.top_k = Some(number as u32);
+}
+
+/// The fields of `sampling` that have a default, written as a request writes
+/// them, each with a leading space.
+fn shown(sampling: &Sampling) -> String {
+    settings()
+        .filter_map(|(_, setting)| {
+            (setting.show)(sampling)
+                .map(|value| format!(" {}={}", setting.field, crate::routes::json_text(&value)))
+        })
+        .collect()
+}
+
+/// What a model file's sampling defaults say, in one line for the log of a load.
+pub(crate) fn file_line(file: &Sampling) -> String {
+    let fields = shown(file);
+    if fields.is_empty() {
+        "the model file names no sampling defaults".to_owned()
+    } else {
+        format!("the model file's sampling defaults:{fields}")
+    }
+}
+
 /// Sets the option `flag` (one of a row of [`OPTIONS`] with a [`Setting`],
 /// or the two of the length of a reply) to `value`.
 pub(crate) fn set(defaults: &mut Defaults, flag: &'static str, value: &str) -> Result<(), Invalid> {
@@ -305,6 +436,14 @@ impl Defaults {
         }
     }
 
+    /// Takes from `file` every sampling field the options left unset: a key of
+    /// the model's file holds where no option or preset key names its field.
+    pub(crate) fn under_file(&mut self, file: &Sampling) {
+        for (_, setting) in settings() {
+            (setting.fill)(&mut self.sampling, file);
+        }
+    }
+
     /// Gives a request what it leaves out: the sampler's fields, and the
     /// limit of its reply, which is also held to the most a request gets.
     pub(crate) fn apply(&self, parsed: &mut Parsed) {
@@ -343,12 +482,10 @@ impl Defaults {
 impl std::fmt::Display for Defaults {
     /// One line for the log of a start.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let shown = settings().filter_map(|(_, setting)| {
-            (setting.show)(&self.sampling)
-                .map(|value| format!(" {}={}", setting.field, crate::routes::json_text(&value)))
-        });
-        let length = self.length(None).0.map(|limit| format!(" max_tokens={limit}"));
-        let fields: String = shown.chain(length).collect();
+        let mut fields = shown(&self.sampling);
+        if let Some(limit) = self.length(None).0 {
+            fields.push_str(&format!(" max_tokens={limit}"));
+        }
         if fields.is_empty() {
             f.write_str("a field a request leaves out is the engine's own")?;
         } else {
