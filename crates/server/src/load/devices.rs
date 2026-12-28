@@ -1434,10 +1434,14 @@ fn link_rate(info: &DeviceInfo) -> Option<f64> {
 }
 
 /// What the load log says of the kernels a CUDA device runs besides its class: the Turing paths
-/// on a Turing card (not tuned there) and in a test build of them on any card.
+/// on a Turing card (not tuned there) and in a test build of them on any card; and that an AMD card
+/// is of a generation nobody has tested ([`ares_cuda::TESTED_GFX`]).
 fn kernel_paths(info: &DeviceInfo) -> &'static str {
-    if info.vendor() == Vendor::Amd {
-        return ", kernels for testers so far (#514)";
+    if let Some(gfx) = info.gfx {
+        return match gfx.runs(ares_cuda::TESTED_GFX) {
+            true => "",
+            false => ", kernels for testers so far (#514)",
+        };
     }
     match (info.turing_paths(), ares_cuda::TURING_PATHS) {
         (false, _) => "",
@@ -1886,6 +1890,15 @@ pub(super) mod tests {
         let (backend, said) = take(Err(missing));
         assert_eq!(backend, Backend::Vulkan);
         assert!(said.contains("HIP driver library could not be loaded"), "{said}");
+    }
+
+    #[test]
+    fn the_log_calls_the_kernels_of_an_untested_generation_so() {
+        let of = |gfx| {
+            kernel_paths(&DeviceInfo { gfx: Some(ares_cuda::Gfx(gfx)), ..cuda_card(0, (0, 0)) })
+        };
+        assert_eq!(of(0x1201), "");
+        assert!(of(0x1100).contains("testers") && of(0x1030).contains("testers"));
     }
 
     pub(in crate::load) fn vulkan_card(
