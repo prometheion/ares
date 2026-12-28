@@ -123,7 +123,7 @@ fn marker_before(text: &str) -> Option<usize> {
 }
 
 /// The length of the marker that starts `text`, or `None`.
-fn marker_after(text: &str) -> Option<usize> {
+pub(crate) fn marker_after(text: &str) -> Option<usize> {
     let close = match text.chars().next()? {
         '<' => '>',
         '[' => ']',

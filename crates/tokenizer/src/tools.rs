@@ -218,6 +218,14 @@ fn json_object(calls: &str, bare: bool) -> Option<ToolFormat> {
     {
         return None;
     }
+    // Without an end, what a template writes to close one call and open the next cannot be told
+    // apart, so the trigger must be one marker: `<|end|><|start|>assistant` would hold the end of a
+    // message, which a reply without a call writes too.
+    if format.call_close.is_empty()
+        && crate::reasoning::marker_after(format.trigger()) != Some(format.trigger().len())
+    {
+        return None;
+    }
     // The pieces and the objects the template wrote must write the three
     // calls exactly as the template did.
     let mut text = format.before_calls.clone();

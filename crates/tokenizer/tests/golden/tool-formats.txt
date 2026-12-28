@@ -56,7 +56,7 @@ ibm-granite-granite-4.1.jinja: <tool_call>\n{\"name\": \" | \", \"arguments\":  
 inclusionai-ling-3.0-flash.jinja: <tool_call> | \n | \n</tool_call>
 llama-cpp-deepseek-r1.jinja: -
 llama-cpp-rwkv-world.jinja: -
-llm-jp-llm-jp-4.1-8b-thinking.jinja: <|end|><|start|>assistant to=functions. | <|channel|>commentary <|constrain|> json<|message|> | 
+llm-jp-llm-jp-4.1-8b-thinking.jinja: -
 meetkai-functionary-medium-v3.1.jinja: <function= | > | </function>
 meetkai-functionary-medium-v3.2.jinja: -
 meta-llama-Llama-3.1-8B-Instruct.jinja: -

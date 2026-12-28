@@ -770,6 +770,34 @@ fn a_call_without_an_end_is_a_call_however_the_text_is_cut() {
     }
 }
 
+/// What stands behind the last object, white space and all, is the content however the text is
+/// cut: there is no end of a call that the white space could belong to.
+#[test]
+fn text_behind_a_call_without_an_end_is_the_same_however_it_is_cut() {
+    let object = r#"[TOOL_CALLS]get_weather[ARGS]{"city": "Köln"}"#;
+    for (behind, content) in [
+        (" Thanks.", " Thanks."),
+        ("\n\nThanks.", "\n\nThanks."),
+        ("Thanks.", "Thanks."),
+        (" \n", ""),
+    ] {
+        let text = format!("{object}{behind}");
+        for parallel in [true, false] {
+            let whole = without_end_sorted_in(&text, &[], parallel);
+            assert_eq!(whole.0.content, content, "{behind:?}, parallel {parallel}");
+            assert_eq!(calls(&whole.0), [call("get_weather", r#"{"city": "Köln"}"#)]);
+            let cuts = every_cut(&text);
+            for &cut in &cuts {
+                assert_eq!(without_end_sorted_in(&text, &[cut], parallel), whole, "at {cut}");
+            }
+            for step in [1, 2, 3, 7] {
+                let some: Vec<usize> = cuts.iter().copied().step_by(step).collect();
+                assert_eq!(without_end_sorted_in(&text, &some, parallel), whole, "every {step}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_call_without_an_end_is_over_at_its_bracket() {
     let text = r#"I will look.[TOOL_CALLS]get_weather[ARGS]{"city": "Köln", "days": 3}"#;
