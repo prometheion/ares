@@ -3036,7 +3036,7 @@ fn two_turns(f: &mut Following, i: u32) -> (Vec<ChainHash>, ChainHash) {
 }
 
 #[test]
-fn a_stop_that_runs_out_of_time_leaves_the_newest_conversations_whole_on_the_drive() {
+fn a_stop_whose_time_is_over_leaves_the_newest_conversations_whole_on_the_drive() {
     // The stop wrote every checkpoint before the first page. A drive at 70 MB/s took the two
     // minutes it had for about fifty of them, most of them replaced by a later turn, and the next
     // start found none of four conversations (#482).

@@ -218,7 +218,8 @@ impl Cache {
                     let over = draining.is_some_and(|end| Instant::now() >= end)
                         || ssd.stop_over.load(std::sync::atomic::Ordering::Acquire);
                     if over {
-                        break None;
+                        // What came before the end still counts.
+                        break ssd.from_writer.try_recv().ok();
                     }
                     let slice = left.min(Duration::from_millis(5));
                     if slice.is_zero() {

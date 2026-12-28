@@ -592,6 +592,18 @@ fn one_process_uses_a_store_at_a_time() {
     PageStore::open(&dir.0, fingerprint("a"), Config::default()).unwrap();
 }
 
+/// A child has every open file until its exec, as a copy of the handle does: the store is free
+/// all the same once it is closed.
+#[test]
+fn a_closed_store_is_free_while_a_copy_of_its_lock_is_open() {
+    let dir = TempDir::new("lock-copy");
+    let first = PageStore::open(&dir.0, fingerprint("a"), Config::default()).unwrap();
+    let copy = first.lock.try_clone().unwrap();
+    drop(first);
+    PageStore::open(&dir.0, fingerprint("a"), Config::default()).unwrap();
+    drop(copy);
+}
+
 #[test]
 fn a_segment_takes_its_size_at_once_and_is_cut_to_its_records() {
     let dir = TempDir::new("preallocate");

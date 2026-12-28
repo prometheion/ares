@@ -921,7 +921,7 @@ impl<B: MixtureGpu> Feed<B> {
     /// up only when nothing has moved for [`START_STALL`]: on a busy machine
     /// one read from the file can take seconds, and a bound of two seconds
     /// left experts out that the tiers had room for. After 5 s without movement
-    /// it logs once what is still missing, and once more when [`START_STALL`] is
+    /// it logs what is still missing, once a standstill, and once more when [`START_STALL`] is
     /// over and it gives up.
     fn fill_lists(&mut self, lists: &[(usize, Vec<u32>)]) -> Result<(), Error> {
         let mut fill = self.store.plan_listed_fill(lists, FillOrder::File);
