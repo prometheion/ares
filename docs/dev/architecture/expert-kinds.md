@@ -194,7 +194,11 @@ whole blocks of any drive. The inner width must be a multiple of 64 for the deco
 ### The activation behind the loop
 
 A form is two arguments: `act` (SwiGLU, or squared ReLU of a pair of halves) and `clamp`. No
-template and no second kernel, but for the one of Intel's integrated GPUs in the table below.
+template and no second kernel. On Vulkan a specialization constant (`PLAIN` in `expert_act.glsl`)
+says beside them that the activation is SwiGLU without a clamp, so Qwen4's pipelines are what they
+were, and a model with another activation gets pipelines of its own from the same shaders: as push
+constants alone the forms took 1 to 3 % of gate and up there
+([measured](../experiments/expert-kinds.md#on-vulkan)).
 
 - **The clamp is a comparison and a choice**, `g > c ? c : g`. Without a clamp `c` is infinity, the
   comparison never holds, and a value passes as it is, a NaN too (`fminf` would swallow it). So
@@ -216,7 +220,7 @@ template and no second kernel, but for the one of Intel's integrated GPUs in the
 | Down, every path | | nothing: hidden values are hidden values |
 | Vulkan, up to 8 rows | `expert_ffn.glsl` | as CUDA |
 | Vulkan, many rows | `expert_rows_core.glsl` | the epilogue, whose sums lie in shared memory already |
-| The same on the integer products (Intel's integrated GPUs) | `expert_runs.glsl` | the activation where a warp stores its value; the second half is quantized behind the first. A SwiGLU without a clamp has a pipeline of its own (the specialization constant `PLAIN`): as arguments the forms took 1 to 2 % there ([measured](../experiments/expert-kinds.md#on-intels-integrated-gpu)) |
+| The same on the integer products (Intel's integrated GPUs) | `expert_runs.glsl` | the activation where a warp stores its value; the second half is quantized behind the first |
 | CPU | `expert_store/cpu/kernels.rs` | three places that call `silu(g) * u` call one function, and a task stores one or two tiles; `store_hidden` twice |
 | Shared expert and dense part | `ares_hidden_quant`, `ares_hidden_f16`, `ares_hidden_f32` and Vulkan's twins | `act` and `clamp`; without a gate the first address is 0 and only up is multiplied |
 

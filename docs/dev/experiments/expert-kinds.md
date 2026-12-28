@@ -35,23 +35,33 @@ That is 1.4 MB of code more for class 89 and 2.9 MB for class 120. The server's 
 and 89 with Vulkan grows from 234 to 244 MB. The epilogue is unrolled twice in the many-row kernels,
 which can be undone where it does not pay.
 
-### On Intel's integrated GPU
+### On Vulkan
 
-2026-12-28, Arrow Lake (Core Ultra 5 235HX), the many-row kernels in narrow warps
-(`expert_runs.glsl`), `vk_expert_rows_bench` with the machine to itself, dev/0.2 `2f3657fe` and the
-branch in turn, five rounds, load 3 to 5. Gate and up in microseconds, the median and in brackets the
-range:
+2026-12-28, the LLM host, `vk_expert_rows_bench` with the machine to itself, dev/0.2 `2f3657fe` and
+the branch in turn, three rounds (five on the integrated GPU), load 3 to 5. Gate and up in
+microseconds, the medians: with `act` and `clamp` as push constants alone, and with a specialization
+constant beside them that says that both do nothing, each against dev/0.2 in the same run.
 
-| Types, rows | dev/0.2 | `act` and `clamp` as push constants | A specialization constant says that both do nothing |
-| --- | --- | --- | --- |
-| Q8_0, 64 | 20 009 (19 919 to 20 014) | 20 033 (20 020 to 20 134) | 19 996 (19 877 to 20 015) |
-| Q8_0, 512 | 53 095 (52 961 to 53 169) | 53 680 (53 596 to 53 731) | 53 060 (52 994 to 53 121) |
-| Q4_K, 64 | 7156 (7137 to 7196) | 7278 (7269 to 7329) | 7188 (7139 to 7273) |
-| Q4_K, 512 | 28 472 (28 357 to 28 483) | 28 965 (28 849 to 29 033) | 28 476 (28 451 to 28 491) |
+| Device, kernels | Types, rows | dev/0.2 | Push constants alone | dev/0.2 | With the constant |
+| --- | --- | ---: | ---: | ---: | ---: |
+| RTX 5060 Ti, cooperative matrices | IQ3_XXS, 512 | 1636 | 1650 | 1646 | 1631 |
+| | IQ3_XXS, 4096 | 5490 | 5605 | 5495 | 5485 |
+| | Q4_K, 4096 | 4590 | 4713 | 4589 | 4574 |
+| | Q8_0, 4096 | 7993 | 8123 | 8026 | 7986 |
+| Arrow Lake's GPU, integer products in narrow warps | Q4_K, 64 | 7156 | 7278 | 7187 | 7188 |
+| | Q4_K, 512 | 28 472 | 28 965 | 28 451 | 28 476 |
+| | Q8_0, 512 | 53 095 | 53 680 | 53 066 | 53 060 |
 
-So the plain SwiGLU keeps a pipeline of its own there. (The middle column is from a run of its own,
-against the dev/0.2 of the first column; beside the last column dev/0.2 took 28 451 and 53 066 at 512
-rows.)
+So 2 to 3 % of a prompt's gate and up on the one and 1 to 2 % on the other are gone with it. The
+decode kernels on the 5060 Ti (42 us for a row of ten experts, 473 for eight rows) were the same
+either way. The tiles in shared memory were measured there with the constant only: as fast as
+dev/0.2's.
+
+The hidden values of a shared expert or a dense part are kernels of their own (`vk_layer_bench`,
+17 408 values a row, one to eight rows, the same card): as f16 6.1 to 6.3 us on dev/0.2, 7.9 to 8.2
+with the push constants alone and 6.1 to 6.3 with the constant; quantized 2.1 to 4.5, 2.2 to 5.3 and
+2.1 to 4.4. CUDA's take 1.3 to 2.0 us there on dev/0.2 and 1.3 to 2.1 on the branch, whose one
+comparison for four values tells that there is no clamp; with twelve it was 2.2.
 
 ## Mistral 5 Nano's router and hidden values
 

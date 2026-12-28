@@ -287,12 +287,12 @@ void epilogue(uint weight_tile, PlanAt l) {
     }
     const float scale = ldf1(pc.scales + 4 * uint64_t(pair_row[n]));
     const float scale_a = scale * expert_factor(0), scale_b = scale * expert_factor(1);
-    const bool gated = pc.act == ACT_SWIGLU;
+    const bool gated = ACT_GATED;
     float v[HIDDEN_BLOCK];
     [[unroll]] for (uint j = 0; j < HIDDEN_BLOCK; j++) {
         const float a = staged_sum(n, 32 * h + j) * scale_a;
         const float b = staged_sum(n, 32 * h + 16 + j) * scale_b;
-        v[j] = gated ? act_swiglu(a, b, pc.clamp_at) : act_squared_relu(a, pc.clamp_at);
+        v[j] = gated ? ACT_OF_PAIR(a, b) : act_squared_relu(a, pc.clamp_at);
     }
     const uint block = 2 * weight_tile + h;
     store_block(item_first + n, block, v);
@@ -316,7 +316,7 @@ void main() {
     const uint weight_tiles = pc.n_out / MT;
 #else
     // 32 rows of the pair a workgroup; an up without a gate has half of its rows in each.
-    const uint weight_tiles = pc.n_out / (pc.act == ACT_SWIGLU ? MT / 2 : MT);
+    const uint weight_tiles = pc.n_out / (ACT_GATED ? MT / 2 : MT);
 #endif
     if (weight_tile >= weight_tiles || item >= plan_word(pc.plan, 0)) {
         return;

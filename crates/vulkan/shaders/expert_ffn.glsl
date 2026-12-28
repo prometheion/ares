@@ -213,8 +213,8 @@ void store_hidden(uint row, bool live, bool found, uint second, uint warp, uint 
     if (live) {
         v = uintBitsToFloat(0x7fc00000u);
         if (found) {
-            v = pc.act == ACT_SWIGLU
-                    ? act_swiglu(sums[0][row][at_value], sums[1][row][at_value], pc.clamp_at)
+            v = ACT_GATED
+                    ? ACT_OF_PAIR(sums[0][row][at_value], sums[1][row][at_value])
                     : act_squared_relu(sums[second][row][at_value], pc.clamp_at);
         }
     }
@@ -326,7 +326,7 @@ void main() {
     const bool live = row < NB && ((mask >> row) & 1u) != 0u;
     const uint pair = live ? first_pair + pair_of_row(mask, row) : 0u;
     store_hidden(live ? row : 0u, live, slot >= 0, 0u, warp, at_value, pair, tile);
-    if (pc.act != ACT_SWIGLU) {
+    if (!ACT_GATED) {
         store_hidden(live ? row : 0u, live, slot >= 0, 1u, warp, at_value, pair,
                      tile + (pc.n_ff >> 6));
     }

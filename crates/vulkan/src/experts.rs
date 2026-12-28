@@ -44,7 +44,7 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::kernels::{MAX_BATCH, grid_1d};
 use crate::memory::{DevicePtr, ExpertTable};
-use crate::module::{Args, Function, Lazy, Module};
+use crate::module::{Args, ByActivation, Function, Lazy, Module};
 use crate::stream::Stream;
 use crate::weights::{self, Quantized, check_alignment};
 
@@ -528,7 +528,7 @@ impl<'a> PredictedList<'a> {
 #[derive(Debug, Clone)]
 struct Typed {
     ty: GgmlType,
-    gate_up: Vec<Arc<Lazy>>,
+    gate_up: ByActivation,
     down: Vec<Arc<Lazy>>,
 }
 
@@ -640,7 +640,8 @@ impl ExpertKernels {
                     let forms = weights::forms(&format!("expert_{role}_{}", ty.name()))?;
                     Ok(Lazy::family(device, forms))
                 };
-                Ok(Typed { ty, gate_up: lazy("gate_up")?, down: lazy("down")? })
+                let gate_up = ByActivation::new(lazy("gate_up")?);
+                Ok(Typed { ty, gate_up, down: lazy("down")? })
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
@@ -664,7 +665,7 @@ impl ExpertKernels {
         let mut all = Vec::new();
         for t in &self.typed {
             if t.ty == shape.gate_ty {
-                all.extend(t.gate_up.iter());
+                all.extend(t.gate_up.of(shape.form.activation).iter());
             }
             if t.ty == shape.down_ty {
                 all.extend(t.down.iter());
@@ -1307,7 +1308,7 @@ impl ExpertKernels {
                 .find(|t| t.ty == ty)
                 .ok_or_else(|| Error::invalid("expert shape", format!("no expert kernel for {ty}")))
         };
-        let gate_up = kernels(shape.gate_ty)?.gate_up[rows].get()?;
+        let gate_up = kernels(shape.gate_ty)?.gate_up.of(shape.form.activation)[rows].get()?;
         let down = kernels(shape.down_ty)?.down[rows].get()?;
         check_alignment("expert pool", pool, 16)?;
         check_alignment("slot table", slot_table.at, 4)?;

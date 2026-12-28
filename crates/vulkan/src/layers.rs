@@ -68,7 +68,7 @@ use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::kernels::{Kernels, grid_1d};
 use crate::memory::DevicePtr;
-use crate::module::{Args, Function, Lazy};
+use crate::module::{Args, ByActivation, Function, Lazy};
 use crate::stream::Stream;
 use crate::weights::{forms, image};
 
@@ -681,9 +681,9 @@ pub struct LayerKernels {
     rope_table: Arc<Lazy>,
     attn_prep: Arc<Lazy>,
     gated_norm_quant: Arc<Lazy>,
-    hidden_quant: Arc<Lazy>,
+    hidden_quant: ByActivation,
     gated_norm_f16: Arc<Lazy>,
-    hidden_f16: Arc<Lazy>,
+    hidden_f16: ByActivation,
     place_rows: Arc<Lazy>,
     partial_to_wire: Arc<Lazy>,
     merge_wire: Arc<Lazy>,
@@ -777,9 +777,9 @@ impl LayerKernels {
             rope_table: lazy("layer_rope_table")?,
             attn_prep: narrow("layer_attn_prep")?,
             gated_norm_quant: lazy("layer_gated_norm_quant")?,
-            hidden_quant: lazy("layer_hidden_quant")?,
+            hidden_quant: ByActivation::new(vec![lazy("layer_hidden_quant")?]),
             gated_norm_f16: lazy("layer_gated_norm_f16")?,
-            hidden_f16: lazy("layer_hidden_f16")?,
+            hidden_f16: ByActivation::new(vec![lazy("layer_hidden_f16")?]),
             place_rows: lazy("layer_place_rows")?,
             partial_to_wire: lazy("layer_partial_to_wire")?,
             merge_wire: lazy("layer_merge_wire")?,
@@ -810,9 +810,9 @@ impl LayerKernels {
             &self.rope_table,
             &self.attn_prep,
             &self.gated_norm_quant,
-            &self.hidden_quant,
+            &self.hidden_quant.of(Activation::PLAIN)[0],
             &self.gated_norm_f16,
-            &self.hidden_f16,
+            &self.hidden_f16.of(Activation::PLAIN)[0],
             &self.place_rows,
             &self.partial_to_wire,
             &self.merge_wire,
@@ -1568,8 +1568,9 @@ impl LayerKernels {
         let (act_form, clamp) = activation.code();
         let args = Args::new().ptr(gate).ptr(up).ptr(act).u32(n_values).u32(act_form).f32(clamp);
         let threads = n_values / 4;
+        let kernel = self.hidden_quant.of(activation)[0].get()?;
         // SAFETY: the argument list matches layer_hidden_quant.comp.
-        unsafe { self.hidden_quant.get()?.launch(stream, self.grid(threads.div_ceil(256)), args) }
+        unsafe { kernel.launch(stream, self.grid(threads.div_ceil(256)), args) }
     }
 
     /// The gated norm of the recurrent block as f16 activations for the output projection:
@@ -1677,8 +1678,9 @@ impl LayerKernels {
         let (act_form, clamp) = activation.code();
         let args =
             Args::new().ptr(gate).ptr(up).ptr(act).u32(n_rows).u32(n_in).u32(act_form).f32(clamp);
+        let kernel = self.hidden_f16.of(activation)[0].get()?;
         // SAFETY: the argument list matches layer_hidden_f16.comp.
-        unsafe { self.hidden_f16.get()?.launch(stream, self.grid(n_rows), args) }
+        unsafe { kernel.launch(stream, self.grid(n_rows), args) }
     }
 
     /// Puts `n_rows` rows of `width` f32 values at `src` into rows of `dst_width` values at

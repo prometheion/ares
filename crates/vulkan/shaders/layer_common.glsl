@@ -100,6 +100,10 @@ float l_softplus(float x) {
 // or the activation `act` and `clamp_at` name (expert_act.glsl; without a gate `gate` is not read).
 vec4 hidden4(uint64_t gate, uint64_t up, uint act, float clamp_at) {
     vec4 u = ldv4(up);
+    if (PLAIN) {
+        precise vec4 y = l_silu(ldv4(gate)) * u;
+        return y;
+    }
     if (act != ACT_SWIGLU) {
         return vec4(act_squared_relu(u.x, clamp_at), act_squared_relu(u.y, clamp_at),
                     act_squared_relu(u.z, clamp_at), act_squared_relu(u.w, clamp_at));

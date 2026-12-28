@@ -7,6 +7,15 @@
 #define ACT_SWIGLU 0u
 #define ACT_SQUARED_RELU 1u
 
+// Whether the activation is SwiGLU without a clamp, known when the pipeline is made: as push
+// constants alone the forms took 1 to 3 % of the time of gate and up
+// (docs/dev/experiments/expert-kinds.md). The host makes the other pipeline where a model has
+// another activation (`NOT_PLAIN` in src/module.rs). The macros read the push constants `act` and
+// `clamp_at` of the kernel.
+layout(constant_id = 101) const bool PLAIN = true;
+#define ACT_GATED (PLAIN || pc.act == ACT_SWIGLU)
+#define ACT_OF_PAIR(g, u) (PLAIN ? act_plain(g, u) : act_swiglu(g, u, pc.clamp_at))
+
 // silu(gate) * up.
 float act_plain(float g, float u) {
     precise float denominator = 1.0 + exp(-g);

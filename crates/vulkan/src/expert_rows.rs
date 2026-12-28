@@ -34,7 +34,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use ares_core::{Activation, GgmlType};
+use ares_core::GgmlType;
 
 use crate::device::Device;
 use crate::error::{Error, Result};
@@ -42,7 +42,7 @@ use crate::experts::ExpertShape;
 use crate::instance::Physical;
 use crate::kernels::{Kernels, grid_1d};
 use crate::memory::{DevicePtr, ExpertTable};
-use crate::module::{Args, Function, Lazy, Module};
+use crate::module::{Args, ByActivation, Function, Lazy, Module};
 use crate::prefill::{GENERIC, Prefill, PrefillKernels, PrefillPath};
 use crate::stream::Stream;
 use crate::weights::{check_alignment, image};
@@ -306,15 +306,20 @@ impl ExpertShape {
     }
 }
 
-/// The kernels of a weight type in one role, by the pairs a workgroup takes.
-type Sizes = Vec<(u32, Arc<Lazy>)>;
-
-/// The kernels of a weight type.
+/// The kernels of a weight type, by the pairs a workgroup takes ([`family_pairs`]).
 #[derive(Debug, Clone)]
 struct Typed {
     ty: GgmlType,
-    gate_up: Sizes,
-    down: Sizes,
+    gate_up: ByActivation,
+    down: Vec<Arc<Lazy>>,
+}
+
+/// The pairs a workgroup of the tile kernels takes, in the order of a [`Typed`]'s kernels.
+fn family_pairs(family: PrefillKernels) -> &'static [u32] {
+    match family {
+        PrefillKernels::Cooperative => &MATRIX_PAIRS,
+        PrefillKernels::Tiles => &TILE_PAIRS,
+    }
 }
 
 /// The kernels in narrow warps (`shaders/expert_runs.glsl`), whose products are the decode kernels'
@@ -332,15 +337,9 @@ struct Runs {
 #[derive(Debug, Clone)]
 struct RunKernels {
     ty: GgmlType,
-    /// Gate and up of SwiGLU without a clamp.
-    plain: Arc<Lazy>,
-    /// Gate and up of any other activation: made where a model has one.
-    other: Arc<Lazy>,
+    gate_up: ByActivation,
     down: Arc<Lazy>,
 }
-
-/// The value of `PLAIN` in `shaders/expert_runs.glsl` for an activation that is not.
-const NOT_PLAIN: &[(u32, u32)] = &[(101, 0)];
 
 /// Where the parts of the hidden buffer lie for the kernels in narrow warps, in bytes: the codes of
 /// the hidden values of the pairs, their (scale, sum) pairs, the codes of the activation rows and
@@ -464,36 +463,34 @@ impl ExpertRowKernels {
             .filter(|_| kernels.has_prefill_path(PrefillPath::F16))
             .ok_or_else(|| refuse("the device has no f16 prefill kernels".into()))?
             .kernels;
-        let sizes = |role: &str, name: &str| -> Result<Sizes> {
-            let (letter, pairs): (_, &[u32]) = match family {
-                PrefillKernels::Cooperative => ("m", &MATRIX_PAIRS),
-                PrefillKernels::Tiles => ("t", &TILE_PAIRS),
+        let sizes = |role: &str, name: &str| -> Result<Vec<Arc<Lazy>>> {
+            let letter = match family {
+                PrefillKernels::Cooperative => "m",
+                PrefillKernels::Tiles => "t",
             };
-            pairs
+            family_pairs(family)
                 .iter()
                 .map(|n| {
                     let image = image(&format!("expert_rows_{role}_{letter}{n}_{name}"))?;
-                    Ok((
-                        *n,
-                        match family {
-                            PrefillKernels::Cooperative => Lazy::new_32(device, image),
-                            PrefillKernels::Tiles => Lazy::new_any(device, image),
-                        },
-                    ))
+                    Ok(match family {
+                        PrefillKernels::Cooperative => Lazy::new_32(device, image),
+                        PrefillKernels::Tiles => Lazy::new_any(device, image),
+                    })
                 })
                 .collect()
         };
         let typed = GENERIC
             .iter()
             .map(|(ty, name, _)| {
-                Ok(Typed { ty: *ty, gate_up: sizes("gate_up", name)?, down: sizes("down", name)? })
+                let gate_up = ByActivation::new(sizes("gate_up", name)?);
+                Ok(Typed { ty: *ty, gate_up, down: sizes("down", name)? })
             })
             .collect::<Result<Vec<_>>>()?;
         let runs = (family == PrefillKernels::Tiles && device.runs_narrow_warps())
             .then(|| -> Result<Runs> {
-                let lazy = |role: &str, ty: GgmlType, constants| -> Result<Arc<Lazy>> {
+                let lazy = |role: &str, ty: GgmlType| -> Result<Arc<Lazy>> {
                     let name = format!("expert_runs_{role}_{}", ty.name());
-                    Ok(Lazy::new_narrow(device, image(&name)?, constants))
+                    Ok(Lazy::new_narrow(device, image(&name)?))
                 };
                 let typed = GENERIC
                     .iter()
@@ -501,9 +498,8 @@ impl ExpertRowKernels {
                     .map(|(ty, ..)| {
                         Ok(RunKernels {
                             ty: *ty,
-                            plain: lazy("gate_up", *ty, &[])?,
-                            other: lazy("gate_up", *ty, NOT_PLAIN)?,
-                            down: lazy("down", *ty, &[])?,
+                            gate_up: ByActivation::new(vec![lazy("gate_up", *ty)?]),
+                            down: lazy("down", *ty)?,
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -561,11 +557,15 @@ impl ExpertRowKernels {
             }
         }
         for t in &self.typed {
-            if shapes.iter().any(|s| s.gate_ty == t.ty) {
-                all.extend(t.gate_up.iter().map(|(_, lazy)| lazy));
+            for shape in shapes.iter().filter(|s| s.gate_ty == t.ty) {
+                for lazy in t.gate_up.of(shape.form.activation) {
+                    if !all.iter().any(|other| Arc::ptr_eq(other, lazy)) {
+                        all.push(lazy);
+                    }
+                }
             }
             if shapes.iter().any(|s| s.down_ty == t.ty) {
-                all.extend(t.down.iter().map(|(_, lazy)| lazy));
+                all.extend(&t.down);
             }
         }
         crate::module::make_all(&self.device, &all)
@@ -586,10 +586,7 @@ impl ExpertRowKernels {
         let (Some(pair), Some(down)) = (of(shape.gate_ty), of(shape.down_ty)) else {
             return Ok(None);
         };
-        let gate_up = match shape.form.activation {
-            Activation::PLAIN => &pair.plain,
-            _ => &pair.other,
-        };
+        let gate_up = &pair.gate_up.of(shape.form.activation)[0];
         let faster = runs.faster.lock().unwrap_or_else(|e| e.into_inner());
         let chosen = faster.contains(&shape.gate_ty) && faster.contains(&shape.down_ty);
         let fits = RunsLayout::new(shape, n_rows).bytes <= shape.rows_hidden_bytes(n_rows);
@@ -687,10 +684,10 @@ impl ExpertRowKernels {
     }
 
     /// The kernel of `sizes` for items of `tile` pairs.
-    fn sized(sizes: &Sizes, tile: u32) -> Result<&Function> {
+    fn sized<'a>(&self, kernels: &'a [Arc<Lazy>], tile: u32) -> Result<&'a Function> {
+        let mut sizes = family_pairs(self.family).iter().zip(kernels);
         let (_, lazy) = sizes
-            .iter()
-            .find(|(pairs, _)| *pairs >= tile)
+            .find(|(pairs, _)| **pairs >= tile)
             .ok_or_else(|| Error::invalid("many-row experts", "no kernel for the tile"))?;
         lazy.get()
     }
@@ -783,7 +780,8 @@ impl ExpertRowKernels {
             .ptr(addresses.factors)
             .u32(act_form)
             .f32(clamp);
-        let kernel = Self::sized(&self.typed(shape.gate_ty)?.gate_up, tile)?;
+        let kernel =
+            self.sized(self.typed(shape.gate_ty)?.gate_up.of(shape.form.activation), tile)?;
         // SAFETY: the argument list matches expert_rows_head.glsl; the ranges are the caller's
         // guarantee.
         unsafe { kernel.launch(stream, self.groups(items, shape.pair_rows() / HIDDEN_ROWS)?, args) }
@@ -856,7 +854,7 @@ impl ExpertRowKernels {
             // guarantee.
             return unsafe { down.get()?.launch(stream, grid, args) };
         }
-        let kernel = Self::sized(&self.typed(shape.down_ty)?.down, tile)?;
+        let kernel = self.sized(&self.typed(shape.down_ty)?.down, tile)?;
         // SAFETY: as above.
         unsafe { kernel.launch(stream, self.groups(items, shape.n_embd / DOWN_ROWS)?, args) }
     }
