@@ -99,7 +99,7 @@ fn generate(
         lora: None,
         model: model.to_owned(),
         prompt: Prompt::Text(text.to_owned()),
-        sampling: Sampling::default(),
+        sampling: Sampling { temperature: Some(0.0), ..Sampling::default() },
         max_tokens: Some(max_tokens),
         stop: Vec::new(),
         draft: true,
