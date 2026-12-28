@@ -14,6 +14,7 @@ use crate::blocks::invalid;
 use crate::blocks::recurrent::Inputs;
 use crate::mixture::backend::prelude::*;
 use crate::pipeline::halves::{Buffer, Input, Mark, Ops};
+use crate::pipeline::shape::QueryNorm;
 use crate::pipeline::weights::{AttentionW, IndexerW, Mat, RecurrentW};
 
 impl<B: MixtureGpu> Part<B> {
@@ -50,6 +51,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
             Buffer::Key => s.k,
             Buffer::Gate => s.agate,
             Buffer::IndexQuery => s.iq,
+            Buffer::IndexWeight => s.iw,
         }))
     }
 
@@ -336,6 +338,20 @@ impl<B: MixtureGpu> Ops for Part<B> {
         }
     }
 
+    unsafe fn index_input(
+        &self,
+        env: &StepEnv<'_, B>,
+        ix: &IndexerW,
+        to: DevicePtr,
+    ) -> Result<(), ModelError> {
+        let (n, rows) = (self.n, env.record.dims().n_rows);
+        let (x, weight) = (self.act_values(self.f.s.m, n, rows), self.w.at(ix.q_norm));
+        let (bias, eps) = (weight.offset(u64::from(n) * 4), self.f.indexer.norm.eps());
+        // SAFETY: the caller's; the biases lie behind the weights (`IndexerTensors::checked`), and
+        // the read of the half left its plain f32 rows behind the quantized ones.
+        Ok(unsafe { self.kernels.layer_norm_f32(env.stream, x, weight, bias, to, n, rows, eps) }?)
+    }
+
     unsafe fn index(
         &self,
         env: &StepEnv<'_, B>,
@@ -359,9 +375,8 @@ impl<B: MixtureGpu> Ops for Part<B> {
                 stream,
                 step,
                 dims,
-                self.eps,
                 plan_rows,
-                iq,
+                (ix.query_norm == QueryNorm::Heads).then_some(iq),
                 raw,
                 norms,
                 rope,
@@ -410,6 +425,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
         env: &StepEnv<'_, B>,
         (_, at): &(usize, AttentionAt),
         iq: DevicePtr,
+        weights: Option<DevicePtr>,
     ) -> Result<(), ModelError> {
         let step_plan = self.plan.as_ref().ok_or_else(|| invalid("the step has no plan"))?;
         if step_plan.hands.is_none() {
@@ -424,6 +440,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
         let selection = Selection {
             plan_rows,
             u: iq,
+            weights,
             keys: self.index_key_table(env, at),
             scores: self.at(s.scores),
             // Without exact entries every entry is in the pool of stored formats: one list.
@@ -432,7 +449,7 @@ impl<B: MixtureGpu> Ops for Part<B> {
             counts: self.at(s.counts),
             rows: env.record.dims().n_rows,
             max_blocks: step_plan.max_blocks,
-            hands: self.inbox_at(ib.hands),
+            hands: self.inbox_at(ib.hands_at(u64::from(env.record.dims().n_rows))),
             items: base.offset(items),
         };
         // SAFETY: the caller's; the plan's bytes are in the inbox for the whole step.

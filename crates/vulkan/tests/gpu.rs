@@ -1211,6 +1211,55 @@ fn add_and_rms_norm_match_the_cpu() {
     }
 }
 
+/// The layer norm of f32 rows, into another buffer and in place (one result), within f32
+/// rounding of the f64 norm: rows around offsets, some large, and a row of one value, which is
+/// its bias.
+#[test]
+fn the_layer_norm_matches_its_formula() {
+    let Some(gpus) = gpus() else { return };
+    let mut rng = Rng(53);
+    for Gpu { device, kernels } in gpus {
+        let stream = Stream::new(device).unwrap();
+        for (n, rows, eps) in [(1536usize, 7usize, 1e-5f32), (3072, 3, 1e-6), (4096, 2, 1e-5)] {
+            let mut x: Vec<f32> = (0..rows * n).map(|_| rng.unit() * 3.0).collect();
+            for (r, row) in x.chunks_mut(n).enumerate() {
+                row.iter_mut().for_each(|v| *v += if r % 2 == 0 { 300.0 } else { -0.25 });
+            }
+            x[(rows - 1) * n..].fill(-1.7);
+            let weight: Vec<f32> = (0..n).map(|_| rng.unit() * 2.0).collect();
+            let bias: Vec<f32> = (0..n).map(|_| rng.unit() * 0.5).collect();
+            let (xb, wb, bb) =
+                (upload_f32(device, &x), upload_f32(device, &weight), upload_f32(device, &bias));
+            let out = DeviceBuffer::new(device, (rows * n * 4) as u64).unwrap();
+            // SAFETY: the buffers hold the rows, the weights and the biases.
+            unsafe {
+                for y in [out.ptr(), xb.ptr()] {
+                    let (n, rows) = (n as u32, rows as u32);
+                    kernels
+                        .layer_norm_f32(&stream, xb.ptr(), wb.ptr(), bb.ptr(), y, n, rows, eps)
+                        .unwrap();
+                }
+            }
+            stream.synchronize().unwrap();
+            let ours = read_f32(&out, rows * n);
+            assert_eq!(ours, read_f32(&xb, rows * n), "in place");
+            for (r, (row, out)) in x.chunks(n).zip(ours.chunks(n)).enumerate() {
+                let mean = row.iter().map(|v| f64::from(*v)).sum::<f64>() / n as f64;
+                let var =
+                    row.iter().map(|v| (f64::from(*v) - mean).powi(2)).sum::<f64>() / n as f64;
+                let scale = 1.0 / (var + f64::from(eps)).sqrt();
+                for i in 0..n {
+                    let want = (f64::from(row[i]) - mean) * scale * f64::from(weight[i])
+                        + f64::from(bias[i]);
+                    let got = f64::from(out[i]);
+                    assert!((got - want).abs() <= 2e-5 * (1.0 + want.abs()), "row {r}: {got}");
+                }
+            }
+            assert_eq!(ours[(rows - 1) * n..], bias, "a row of one value is its bias");
+        }
+    }
+}
+
 /// Normalising in place gives the same result as normalising into another
 /// buffer (the kernel documents that `y` may be `x`).
 #[test]

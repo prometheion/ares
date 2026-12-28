@@ -877,7 +877,7 @@ CUDA's arguments and is held to the same references.
 | --- | --- | --- | --- |
 | Dense products (`Kernels`) | `quantize_activations`, `prepare_activations`, `prepare_prefill_activations`, `matvec`, `matmul`, `product` | attention, recurrent and shared-expert matrices | has |
 | Exact products (`Kernels`) | `matvec_exact`; `prefill_choice` for the log | the stream mixers' down, up and inject, the n-gram block's key and value; f32 activations, a decoder per type | has, every type; the path is chosen at load, never measured |
-| Pointwise (`Kernels`) | `add_f32`, `rms_norm_f32` | the wide part's residual adds, the MTP block's norm | has |
+| Pointwise (`Kernels`) | `add_f32`, `rms_norm_f32`, `layer_norm_f32` | the wide part's residual adds, the MTP block's norm, the norm in front of an image tower's blocks and of an indexer's queries | has |
 | Layers (`LayerKernels`) | `embed_gather`, `gather_rows`, `rope_table`, `attn_prep`, `head_norm`, `conv_window`, `conv_commit`, `delta_window`, `delta_commit`, `commit`, `gated_norm_quant`, `swiglu_quant`, `gated_norm_f16`, `swiglu_f16` | recurrent layers and what lies between products | has |
 | Step record (`StepRecord`) | `new`, `set_accepted`, `accepted_offset`, `mark_replay`, `tokens_offset` | a step's rows by sequence; a replay segment writes no cells | has |
 | Attention (`AttentionKernels`) | `attend`, `append`, `convert` over lists of ranges | sparse attention over the indexer's picks | has, with the far pool (below) |
@@ -1126,6 +1126,8 @@ for a replay.
   keys once a row, and the scores were the largest kernel of a 16k prompt. A decode step keeps the
   kernel of one row, so a row's scores do not depend on the rows beside it. Shapes of more than 4
   heads or 128 values a key keep it too.
+- Rows with a weight for each head take the same two shaders with a specialization constant set, and
+  read the weights from the buffer ([indexer.md](indexer.md#scores)).
 - Any width a configuration gives, as on CUDA (#254: keys up to 256 values, up to 8192 query
   values a row): the scores stage a row's queries in shared memory up to 4 heads of 128 and read
   wider ones from the buffer, same values, same order.
@@ -1138,6 +1140,8 @@ and the cut of each list into the pieces the attention plan reserved.
 
 - Histograms with shared-memory atomics, prefix sums as trees, no subgroup operation; the picks
   are a list of block numbers in shared memory, so nothing grows with the row.
+- A row past 32 768 blocks is picked in chunks of 8192 first and in rounds among their candidates,
+  as on CUDA ([indexer.md](indexer.md#selection)): one workgroup reads its scores nine times.
 - Needs about 18 KiB of shared memory (above Vulkan's minimum of 16; refused by name below).
 - Tests: rows up to 1 048 576 cells (#236), runs of tied scores, both rules, tables of one and
   mixed kinds; cells equal to CUDA's reference selection. The plain data are twins of

@@ -509,6 +509,24 @@ impl crate::Kernels<Vulkan> for ares_vulkan::Kernels {
         Ok(unsafe { ares_vulkan::Kernels::add_to_f32(self, stream, vk(out), vk(a), vk(b), n) }?)
     }
 
+    unsafe fn layer_norm_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        let (x, weight, bias, y) = (vk(x), vk(weight), vk(bias), vk(y));
+        // SAFETY: the caller keeps the contract of `ares_cuda::Kernels::layer_norm_f32`.
+        Ok(unsafe {
+            ares_vulkan::Kernels::layer_norm_f32(self, stream, x, weight, bias, y, n, rows, eps)
+        }?)
+    }
+
     unsafe fn rms_norm_f32(
         &self,
         stream: &Stream,
@@ -892,6 +910,13 @@ fn vk_indexer(s: crate::IndexerShape) -> ares_vulkan::IndexerShape {
         block: s.block,
         top_k: s.top_k,
         rope_dim: s.rope_dim,
+    }
+}
+
+fn vk_index_norm(norm: crate::IndexNorm) -> ares_vulkan::IndexNorm {
+    match norm {
+        crate::IndexNorm::Rms(eps) => ares_vulkan::IndexNorm::Rms(eps),
+        crate::IndexNorm::Layer(eps) => ares_vulkan::IndexNorm::Layer(eps),
     }
 }
 
@@ -1881,6 +1906,10 @@ impl crate::Plan<Vulkan> for ares_vulkan::Plan {
         self.layout().bytes
     }
 
+    fn written(&self) -> u64 {
+        self.layout().written
+    }
+
     fn write(&self, dst: &mut [u8]) {
         ares_vulkan::Plan::write(self, dst)
     }
@@ -2223,9 +2252,9 @@ impl crate::IndexerKernels<Vulkan> for ares_vulkan::Q4Kernels {
         dims: StepDims,
         shape: crate::IndexerShape,
         format: crate::KeyFormat,
-        eps: f32,
+        norm: crate::IndexNorm,
         attn_rows: DevicePtr,
-        iq: DevicePtr,
+        iq: Option<DevicePtr>,
         raw: DevicePtr,
         q_norm: DevicePtr,
         k_norm: DevicePtr,
@@ -2246,9 +2275,9 @@ impl crate::IndexerKernels<Vulkan> for ares_vulkan::Q4Kernels {
                 vk_dims(dims),
                 vk_indexer(shape),
                 vk_key_format(format),
-                eps,
+                vk_index_norm(norm),
                 vk(attn_rows),
-                vk(iq),
+                iq.map(vk),
                 vk(raw),
                 vk(q_norm),
                 vk(k_norm),
@@ -2300,6 +2329,7 @@ impl crate::IndexerKernels<Vulkan> for ares_vulkan::Q4Kernels {
         format: crate::KeyFormat,
         attn_rows: DevicePtr,
         u: DevicePtr,
+        weights: Option<DevicePtr>,
         key_table: DevicePtr,
         key_pool: DevicePtr,
         scores: DevicePtr,
@@ -2316,6 +2346,7 @@ impl crate::IndexerKernels<Vulkan> for ares_vulkan::Q4Kernels {
                 vk_key_format(format),
                 vk(attn_rows),
                 vk(u),
+                weights.map(vk),
                 vk(key_table),
                 vk(key_pool),
                 vk(scores),
@@ -2604,32 +2635,6 @@ impl crate::TowerKernels<Vulkan> for ares_vulkan::TowerKernels {
                 first,
                 count,
                 scale,
-            )
-        }?)
-    }
-
-    unsafe fn norm_f32(
-        &self,
-        stream: &Stream,
-        x: DevicePtr,
-        weight: DevicePtr,
-        bias: DevicePtr,
-        n: u32,
-        n_rows: u32,
-        eps: f32,
-    ) -> Result<()> {
-        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::norm_f32`, which
-        // the Vulkan twin shares.
-        Ok(unsafe {
-            ares_vulkan::TowerKernels::norm_f32(
-                self,
-                stream,
-                vk(x),
-                vk(weight),
-                vk(bias),
-                n,
-                n_rows,
-                eps,
             )
         }?)
     }

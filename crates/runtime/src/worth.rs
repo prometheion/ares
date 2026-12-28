@@ -364,8 +364,13 @@ pub const FAR_KEPT: f64 = 0.62;
 pub struct FarCopies {
     /// What a far cell costs a decode row on the device, and its attention layers.
     pub kv: KvPages,
-    /// Cells of a block: the unit of the indexer's picks and of the copies.
-    pub block_cells: u32,
+    /// The cells of one of the indexer's picks, and those of one copy, which a miss brings whole.
+    /// An indexer that picks single cells has copies of more than it reads.
+    pub pick_cells: u32,
+    pub copy_cells: u32,
+    /// What bringing one cell of a layer over the link takes (seconds), for the cells of a copy
+    /// that no row asked for.
+    pub link_cell: f64,
     /// VRAM a slot takes over the device's attention layers.
     pub slot_bytes: u64,
     /// The share of the far blocks a row reads that the copies hold from the steps before
@@ -376,30 +381,40 @@ pub struct FarCopies {
 }
 
 impl FarCopies {
-    /// The slots a layer keeps: twice the blocks a decode row reads of it beyond the dense
+    /// The slots a layer keeps: twice the picks a decode row reads of it beyond the dense
     /// limit for every sequence a step serves, so that the picks of a step and those of the
-    /// step before fit, as a power of two, and at least `least`.
+    /// step before fit, as a power of two, and at least `least`. Picks smaller than a copy may
+    /// each lie in one of their own.
     pub fn slots(&self, least: u32) -> u32 {
-        let row = (self.kv.read_cells / self.block_cells.max(1)).max(1);
+        let row = (self.kv.read_cells / self.pick_cells.max(1)).max(1);
         (2 * row * self.sequences.max(1)).next_power_of_two().max(least)
     }
 
     /// What the copies spare a decode row of a sequence of `cells` cells whose first
     /// `near_cells` lie in VRAM: the share of its reads beyond them (spread over the sequence
     /// as [`KvPages::gain`] counts them), `kept` of those, at the price of a far cell on every
-    /// layer. Nothing within the dense limit, where a row reads its cells without picks.
+    /// layer, less what the misses bring beside the cells they are for. Nothing within the dense
+    /// limit, where a row reads its cells without picks.
     pub fn gain(&self, cells: u32, near_cells: u32) -> f64 {
         if cells <= self.kv.read_cells || cells <= near_cells {
             return 0.0;
         }
         let far = f64::from(cells - near_cells) / f64::from(cells);
         let reads = f64::from(self.kv.read_cells) * far;
-        self.kept * reads * self.kv.far_cell * f64::from(self.kv.layers)
+        (self.kept * reads * self.kv.far_cell - reads * self.missed()) * f64::from(self.kv.layers)
+    }
+
+    /// What the cells a miss brings beside the picked ones cost, over all the cells a row reads:
+    /// 0 where a pick is as large as a copy.
+    fn missed(&self) -> f64 {
+        let beside = f64::from(self.copy_cells) / f64::from(self.pick_cells.max(1)) - 1.0;
+        (1.0 - self.kept).max(0.0) * beside.max(0.0) * self.link_cell
     }
 
     /// What a near page spares where the copies serve the far reads: only the reads they miss.
     pub fn near_pages(&self) -> KvPages {
-        KvPages { far_cell: self.kv.far_cell * (1.0 - self.kept).max(0.0), ..self.kv }
+        let far_cell = self.kv.far_cell * (1.0 - self.kept).max(0.0) + self.missed();
+        KvPages { far_cell, ..self.kv }
     }
 }
 
@@ -491,7 +506,9 @@ mod tests {
     fn copies_of_far_blocks_hold_two_rows_of_picks_and_spare_what_the_next_step_reads_again() {
         let copies = FarCopies {
             kv: kv(100e-9),
-            block_cells: 4,
+            pick_cells: 4,
+            copy_cells: 4,
+            link_cell: 50e-9,
             slot_bytes: 43_520,
             kept: 0.9,
             sequences: 1,
@@ -509,11 +526,35 @@ mod tests {
         assert!((copies.near_pages().far_cell - 10e-9).abs() < 1e-18);
     }
 
+    /// Picks of single cells: a slot for each of a row's 2048, and a miss brings four cells for the
+    /// one it is for.
+    #[test]
+    fn copies_of_single_picked_cells_bring_more_than_a_row_reads() {
+        let blocks = FarCopies {
+            kv: kv(100e-9),
+            pick_cells: 4,
+            copy_cells: 4,
+            link_cell: 50e-9,
+            slot_bytes: 43_520,
+            kept: 0.9,
+            sequences: 1,
+        };
+        let cells = FarCopies { pick_cells: 1, ..blocks };
+        assert_eq!((blocks.slots(1024), cells.slots(1024)), (1024, 4096));
+        // Half of 2048 reads lie far, a tenth of them miss, and three cells come beside each.
+        let less = blocks.gain(200_000, 100_000) - cells.gain(200_000, 100_000);
+        assert!((less - 1024.0 * 0.1 * 3.0 * 50e-9 * 10.0).abs() < 1e-12, "{less}");
+        let spared = cells.near_pages().far_cell - blocks.near_pages().far_cell;
+        assert!((spared - 0.1 * 3.0 * 50e-9).abs() < 1e-18);
+    }
+
     #[test]
     fn copies_of_far_blocks_are_kept_where_they_spare_more_than_their_vram_as_slots() {
         let copies = FarCopies {
             kv: kv(100e-9),
-            block_cells: 4,
+            pick_cells: 4,
+            copy_cells: 4,
+            link_cell: 50e-9,
             slot_bytes: 43_520,
             kept: 0.9,
             sequences: 1,

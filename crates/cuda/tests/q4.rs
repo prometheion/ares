@@ -15,12 +15,13 @@
 use ares_core::GgmlType;
 use ares_cuda::{
     Arrival, Arrivals, AttendBuffers, AttentionKernels, AttnItem, AttnRow, AttnShape, CacheFormat,
-    CacheGeometry, CommitSet, Departure, Departures, Device, DeviceBuffer, IndexerShape, Kernels,
-    KeyFormat, LayerKernels, ListHandOver, MixerMatrix, MixerReadShape, NgramShape, Plan,
+    CacheGeometry, CommitSet, Departure, Departures, Device, DeviceBuffer, IndexNorm, IndexerShape,
+    Kernels, KeyFormat, LayerKernels, ListHandOver, MixerMatrix, MixerReadShape, NgramShape, Plan,
     PrefillPath, Q4Kernels, READ_ROWS, ReadChoice, ReadWrite, RopeParams, Segment, SelectionRule,
     StepRecord, Stream,
 };
 use ares_quant::act;
+use ares_testing::indexer::{ROUND_EDGES, best, cell_score, head_weights, long_rows, signed_rows};
 use common::blocks::{TYPES, random_blocks};
 use common::{Rng, gpus, rel_max};
 
@@ -1479,11 +1480,25 @@ fn rope_pairs(cell: usize) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// `rope(rms(x) * w)` at `cell`.
-fn norm_rope(x: &[f32], w: &[f32], cell: usize) -> Vec<f64> {
-    let normed = to_f32(&rms_norm(x, w, EPS));
+/// The norm of a query head or a key: `w` holds the weights, and behind them a layer norm's biases.
+fn index_norm(x: &[f32], w: &[f32], norm: IndexNorm) -> Vec<f64> {
+    let IndexNorm::Layer(eps) = norm else { return rms_norm(x, w, norm.eps()) };
+    let n = x.len() as f64;
+    let mean = x.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+    let variance = x.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>() / n;
+    let scale = 1.0 / (variance + f64::from(eps)).sqrt();
+    let (weights, biases) = w.split_at(x.len());
+    x.iter()
+        .zip(weights.iter().zip(biases))
+        .map(|(&v, (&w, &b))| (f64::from(v) - mean) * scale * f64::from(w) + f64::from(b))
+        .collect()
+}
+
+/// `rope(norm(x))` at `cell`, with the first `rot` values rotated.
+fn norm_rope(x: &[f32], w: &[f32], norm: IndexNorm, rot: usize, cell: usize) -> Vec<f64> {
+    let normed = to_f32(&index_norm(x, w, norm));
     let mut out: Vec<f64> = normed.iter().map(|&v| f64::from(v)).collect();
-    let pairs = rope_pairs(cell);
+    let pairs = if rot == 0 { Vec::new() } else { rope_pairs(cell) };
     let half = pairs.len();
     for (i, &(cos, sin)) in pairs.iter().enumerate() {
         let (x0, x1) = (f64::from(normed[i]), f64::from(normed[i + half]));
@@ -1494,12 +1509,12 @@ fn norm_rope(x: &[f32], w: &[f32], cell: usize) -> Vec<f64> {
 }
 
 /// The pooled key of a block from the raw keys of its cells.
-fn pool_key(raw: &[&[f32]], w: &[f32], first_cell: usize) -> Vec<f64> {
-    let id = w.len();
+fn pool_key(raw: &[&[f32]], w: &[f32], norm: IndexNorm, rot: usize, first_cell: usize) -> Vec<f64> {
+    let id = raw[0].len();
     let mean: Vec<f32> = (0..id)
         .map(|i| (raw.iter().map(|r| f64::from(r[i])).sum::<f64>() / raw.len() as f64) as f32)
         .collect();
-    norm_rope(&mean, w, first_cell)
+    norm_rope(&mean, w, norm, rot, first_cell)
 }
 
 fn half_to_f32(bytes: &[u8]) -> Vec<f32> {
@@ -1532,19 +1547,21 @@ struct HostSeq {
 
 /// Runs steps of three sequences, which begin at the positions `starts`, through the window
 /// and the commit and compares the pooled keys in the pool and the carried state with the
-/// oracle after every step.
+/// oracle after every step. Without `queries` the window makes keys alone.
 fn indexer_protocol(
     gpu: &Gpu,
-    width: (u32, u32),
+    shape: IndexerShape,
+    norm: IndexNorm,
+    queries: bool,
     format: KeyFormat,
     starts: [usize; 3],
 ) -> (f64, f64, f64) {
-    let shape = indexer_shape_of(width, 2048);
     let (id, ih, block) = (shape.key_dim as usize, shape.n_head as usize, shape.block as usize);
-    let half = ROPE.dim as usize / 2;
+    let (rot, bpe) = (shape.rope_dim as usize, shape.blocks_per_entry() as usize);
+    let half = rot / 2;
     let mut rng = Rng(0x0123_4567_89ab_cdef ^ format as u64);
-    let q_norm = rng.floats(id, 1.5);
-    let k_norm = rng.floats(id, 1.5);
+    let q_norm = rng.floats(norm.values(id), 1.5);
+    let k_norm = rng.floats(norm.values(id), 1.5);
     let (q_norm_b, k_norm_b) = (gpu.floats(&q_norm), gpu.floats(&k_norm));
 
     // Three sequences with tables of the same length, which reach 8 entries past the furthest
@@ -1615,7 +1632,10 @@ fn indexer_protocol(
                     n_slots: 0,
                 });
                 iq.extend(rng.floats(ih * id, 2.0));
-                raw.extend(rng.floats(id, 2.0));
+                // Keys of a layer norm lie away from zero, and one in five is one value.
+                let away = if matches!(norm, IndexNorm::Layer(_)) { 3.0 } else { 0.0 };
+                let spread = if away != 0.0 && rng.below(5) == 0 { 0.0 } else { 2.0 };
+                raw.extend(rng.floats(id, spread).into_iter().map(|v| v + away));
             }
         }
         let n_rows = attn_rows.len();
@@ -1623,7 +1643,7 @@ fn indexer_protocol(
         let dims = record.dims();
         let step_b = gpu.bytes(record.as_bytes());
         let rows_b = gpu.bytes(&AttnRow::to_bytes(&attn_rows));
-        let rope_b = gpu.empty((n_rows * half * 8) as u64);
+        let rope_b = gpu.empty((n_rows * ROPE.dim as usize * 4) as u64);
         let (iq_b, raw_b) = (gpu.floats(&iq), gpu.floats(&raw));
         let u_b = gpu.empty((n_rows * ih * id * 4) as u64);
         unsafe {
@@ -1635,9 +1655,9 @@ fn indexer_protocol(
                     dims,
                     shape,
                     format,
-                    EPS,
+                    norm,
                     rows_b.ptr(),
-                    iq_b.ptr(),
+                    queries.then(|| iq_b.ptr()),
                     raw_b.ptr(),
                     q_norm_b.ptr(),
                     k_norm_b.ptr(),
@@ -1667,10 +1687,10 @@ fn indexer_protocol(
         }
         // The queries.
         let u = gpu.read(&u_b, n_rows * ih * id);
-        for (row, attn_row) in attn_rows.iter().enumerate() {
+        for (row, attn_row) in attn_rows.iter().enumerate().filter(|_| queries) {
             for e in 0..ih {
                 let at = (row * ih + e) * id;
-                let want = norm_rope(&iq[at..at + id], &q_norm, attn_row.pos as usize);
+                let want = norm_rope(&iq[at..at + id], &q_norm, norm, rot, attn_row.pos as usize);
                 worst_u = worst_u.max(rel_max(&u[at..at + id], &want));
             }
         }
@@ -1714,10 +1734,10 @@ fn indexer_protocol(
             for j in 0..cells / block {
                 let members: Vec<&[f32]> =
                     (0..block).map(|m| seq.raw[j * block + m].as_slice()).collect();
-                let want = pool_key(&members, &k_norm, seq.start + j * block);
+                let want = pool_key(&members, &k_norm, norm, rot, seq.start + j * block);
                 let jj = seq.start / block + j;
-                let slot = slots[seq.table as usize + jj / 32] as usize;
-                let at = slot * slot_bytes as usize + (jj % 32) * id * format.bytes() as usize;
+                let slot = slots[seq.table as usize + jj / bpe] as usize;
+                let at = slot * slot_bytes as usize + (jj % bpe) * id * format.bytes() as usize;
                 let got = match format {
                     KeyFormat::F32 => pool_bytes[at..at + id * 4]
                         .as_chunks::<4>()
@@ -1760,10 +1780,22 @@ fn the_indexer_window_and_commit_follow_the_sequences() {
         let far = [8192 * 128 - 4, 2048 * 128 - 8, 4096 * 128 - 64];
         let runs = [KeyFormat::F32, KeyFormat::F16].map(|f| [(f, [0; 3]), (f, far)]);
         // The 35B's shape and transformers' default for a dense Qwen4 (#254).
-        let runs = [NARROW, WIDE].map(|w| runs.map(|r| r.map(|(f, s)| (w, f, s))));
-        for (width, format, starts) in runs.into_iter().flatten().flatten() {
-            let (u, pool, carry) = indexer_protocol(&gpu, width, format, starts);
-            eprintln!("  {} heads of {}, starts {starts:?}", width.0, width.1);
+        // Then blocks of one cell, which carry nothing: with a rotation, and with Mistral 5
+        // Nano's layer norm, without one and without queries of the window's own.
+        let single = IndexerShape { block: 1, ..indexer_shape_of(NARROW, 2048) };
+        let bare = IndexerShape { rope_dim: 0, ..single };
+        assert_eq!((single.carry_len(), bare.carry_len()), (0, 0));
+        let kinds = [
+            (indexer_shape_of(NARROW, 2048), IndexNorm::Rms(EPS), true),
+            (indexer_shape_of(WIDE, 2048), IndexNorm::Rms(EPS), true),
+            (single, IndexNorm::Rms(EPS), true),
+            (single, IndexNorm::Layer(1e-3), true),
+            (bare, IndexNorm::Layer(EPS), false),
+        ];
+        let runs = kinds.map(|kind| runs.map(|r| r.map(|(f, s)| (kind, f, s))));
+        for ((shape, norm, queries), format, starts) in runs.into_iter().flatten().flatten() {
+            let (u, pool, carry) = indexer_protocol(&gpu, shape, norm, queries, format, starts);
+            eprintln!("  {shape:?}, {norm:?}, starts {starts:?}");
             report(&format!("indexer queries rel_max ({format:?} pool)"), u);
             report(&format!("pooled keys rel_max ({format:?} pool)"), pool);
             report("carried rotation rel_max", carry);
@@ -1786,7 +1818,8 @@ fn select_cells(rule: SelectionRule, shape: &IndexerShape, n: usize, scores: &[f
     }
     let (blocks, tail) = (n / block, n % block);
     let mut order: Vec<u32> = (0..blocks as u32).collect();
-    order.sort_by(|&a, &b| scores[b as usize].total_cmp(&scores[a as usize]));
+    // A stable sort by value: equal scores, `0.0` and `-0.0` among them, keep the lower block first.
+    order.sort_by(|&a, &b| scores[b as usize].partial_cmp(&scores[a as usize]).unwrap());
     let budget = match rule {
         SelectionRule::CellBudget => limit - tail,
         SelectionRule::WholeBlocks => shape.top_k as usize,
@@ -1961,6 +1994,7 @@ fn block_scores_match_and_the_selection_follows_the_rule() {
                         format,
                         rows_b.ptr(),
                         u_b.ptr(),
+                        None,
                         table_b.ptr(),
                         pool_b.ptr(),
                         scores_b.ptr(),
@@ -2416,6 +2450,7 @@ fn windows_score_and_select_as_one_row_at_a_time() {
                             format,
                             rows_b.ptr(),
                             u_b.ptr(),
+                            None,
                             table_b.ptr(),
                             pool_b.ptr(),
                             scores_b.ptr(),
@@ -2459,6 +2494,130 @@ fn windows_score_and_select_as_one_row_at_a_time() {
                 }
             }
             eprintln!("    {ih} x {id}, {cells} cells, {format:?}: {} launches", launches.len());
+        }
+    }
+}
+
+/// The scores of rows with a weight for each head, most of them negative: 1K, 20K and 200K single
+/// cells at Mistral 5 Nano's shape (4 heads of 128), 8 heads of 128, DeepSeek-V4.1's 32 of 128 and
+/// blocks of four at 16 of 256; steps of 1, 3, 4 and 64 rows of two sequences, behind rows that the
+/// launch leaves out. Every score is the definition's, a row's bits do not depend on the rows
+/// beside it, and the cells picked from the scores are the best, the lower of equal ones first.
+#[test]
+fn weighted_heads_score_with_their_signs() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        eprintln!("  {}", gpu.name());
+        let mut rng = Rng(0x0a5a_5e1e_c7ed_0411);
+        for (width, cells, block, top_k, format) in [
+            (NARROW, 1024usize, 1u32, 512u32, KeyFormat::F32),
+            (NARROW, 20_000, 1, 2048, KeyFormat::F16),
+            (NARROW, 200_000, 1, 2048, KeyFormat::F16),
+            ((8, 128), 20_000, 1, 2048, KeyFormat::F16),
+            ((32, 128), 20_000, 1, 512, KeyFormat::F16),
+            (WIDE, 20_000, 4, 2048, KeyFormat::F32),
+        ] {
+            let shape = IndexerShape { block, ..indexer_shape_of(width, top_k) };
+            let (ih, id) = (shape.n_head as usize, shape.key_dim as usize);
+            let n_blocks = cells / block as usize;
+            let bpe = 128 / block as usize;
+            let entries = n_blocks.div_ceil(bpe);
+            let random = rng.floats(entries * bpe * id, 1.0);
+            let (stored, pool_b) = match format {
+                KeyFormat::F32 => (random.clone(), gpu.floats(&random)),
+                KeyFormat::F16 => {
+                    let halves = f32_to_half_bytes(&random);
+                    (half_to_f32(&halves), gpu.bytes(&halves))
+                }
+            };
+            // Sequence 0 has the pool's slots in reverse, sequence 1 in order.
+            let table: Vec<u32> = (0..entries as u32).rev().chain(0..entries as u32).collect();
+            let table_b = gpu.words(&table);
+            let key_of = |seq: usize, j: usize| -> &[f32] {
+                let at = table[seq * entries + j / bpe] as usize * bpe + j % bpe;
+                &stored[at * id..(at + 1) * id]
+            };
+            let stride = n_blocks as u32 + 3;
+            let before = 3; // rows of the step in front of the launch's
+            for n in [1usize, 3, 4, 64] {
+                let of = |row: usize| (row % 4 / 2, cells - 1 - row);
+                let attn_rows: Vec<AttnRow> = (0..before + n)
+                    .map(|row| {
+                        let (seq, pos) = of(row);
+                        let table = (seq * entries) as u32;
+                        AttnRow { table, pos: pos as u32, slot_base: 0, n_slots: 0 }
+                    })
+                    .collect();
+                let u = rng.floats((before + n) * ih * id, 1.0);
+                let weights = head_weights(&mut rng, before + n, ih);
+                let rows_b = gpu.bytes(&AttnRow::to_bytes(&attn_rows));
+                let (u_b, weights_b) = (gpu.floats(&u), gpu.floats(&weights));
+                let run = |row0: usize, rows: usize| {
+                    let scores = gpu.empty(rows as u64 * u64::from(stride) * 4);
+                    unsafe {
+                        gpu.q4
+                            .block_scores(
+                                &gpu.stream,
+                                shape,
+                                format,
+                                rows_b.ptr(),
+                                u_b.ptr(),
+                                Some(weights_b.ptr()),
+                                table_b.ptr(),
+                                pool_b.ptr(),
+                                scores.ptr(),
+                                row0 as u32,
+                                rows as u32,
+                                stride,
+                            )
+                            .unwrap();
+                    }
+                    scores
+                };
+                let scores_b = run(before, n);
+                let scores = gpu.read(&scores_b, n * stride as usize);
+                let (mut worst, mut negative, mut seen) = (0.0f64, 0, 0);
+                for i in 0..n {
+                    let (seq, pos) = of(before + i);
+                    let got = &scores[i * stride as usize..][..(pos + 1) / block as usize];
+                    negative += got.iter().filter(|s| **s < 0.0).count();
+                    seen += got.len();
+                    let row = before + i;
+                    let (ur, wr) = (&u[row * ih * id..][..ih * id], &weights[row * ih..][..ih]);
+                    let step = if n <= 4 { 1.max(got.len() / 5000) } else { got.len() / 100 };
+                    let largest = got.iter().fold(0.0f32, |a, s| a.max(s.abs()));
+                    for j in (0..got.len()).step_by(step).chain([got.len() - 1]) {
+                        let want = cell_score(ur, Some(wr), key_of(seq, j));
+                        worst = worst.max((f64::from(got[j]) - want).abs() / f64::from(largest));
+                    }
+                    if i < 5 {
+                        let alone = gpu.read(&run(row, 1), got.len());
+                        assert!(
+                            got.iter().zip(&alone).all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "{ih} x {id}, {cells} cells: row {i} of {n} is another alone"
+                        );
+                    }
+                }
+                let share = 100.0 * negative as f64 / seen as f64;
+                eprintln!(
+                    "    {ih} x {id}, {cells} cells, {format:?}, {n} rows: off by {worst:.1e}, \
+                     {share:.0} % negative"
+                );
+                assert!(worst < 1e-6, "{worst}");
+                assert!(n < 3 || share > 40.0, "a test of few negative scores: {share} %");
+                let rule = SelectionRule::CellBudget;
+                let cap = shape.max_ranges(0);
+                let launched = &attn_rows[before..];
+                let selected =
+                    run_select(&gpu, shape, rule, launched, &scores_b, stride, None, cap);
+                for (i, row) in launched.iter().enumerate() {
+                    let len = row.pos as usize + 1;
+                    let got = &scores[i * stride as usize..][..len / block as usize];
+                    let want = select_cells(rule, &shape, len, got);
+                    assert_eq!(selected.cells[i][0], want, "row {i} of {n}, {cells} cells");
+                }
+            }
         }
     }
 }
@@ -2569,6 +2728,113 @@ fn the_selection_holds_where_its_paths_change() {
             }
         }
         eprintln!("  {}: the selection holds at the edges of its paths", gpu.name());
+    }
+}
+
+/// 2048 picks from long rows of single cells: the chunks leave more candidates than the last
+/// kernel holds from 131 073 cells on, and rounds pick among them first. The longest row at each
+/// edge, shorter rows beside it that need fewer rounds or none, scores of few levels (most ties
+/// lie across the chunks) and spread ones: the picks are the reference's.
+#[test]
+fn the_selection_picks_long_rows_in_rounds() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x0a5a_5e1e_c7ed_2048);
+        let shape = IndexerShape { block: 1, ..indexer_shape(2048) };
+        for longest in ROUND_EDGES {
+            let (lengths, scores) = long_rows(&mut rng, longest);
+            let attn_rows: Vec<AttnRow> = lengths
+                .iter()
+                .map(|&n| AttnRow { table: 0, pos: n as u32 - 1, slot_base: 0, n_slots: 0 })
+                .collect();
+            let scores_b = gpu.floats(&scores);
+            for rule in [SelectionRule::CellBudget, SelectionRule::WholeBlocks] {
+                let selected = run_select(
+                    &gpu,
+                    shape,
+                    rule,
+                    &attn_rows,
+                    &scores_b,
+                    longest as u32,
+                    None,
+                    shape.max_ranges(0),
+                );
+                for (row, &n) in lengths.iter().enumerate() {
+                    let want = best(&scores[row * longest..][..n], 2048);
+                    assert_eq!(
+                        selected.cells[row][0], want,
+                        "longest {longest} cells, row {row} of {n}, {rule:?}"
+                    );
+                }
+            }
+        }
+        eprintln!("  {}: the picks of long rows are the best of all rounds", gpu.name());
+    }
+}
+
+/// Scores of both signs, as an indexer with a weight for each head gives them, in rows of blocks
+/// of one cell and of four: 512 picks of 1K cells and 2048 of 20K and 200K, a few rows and more
+/// than the device has multiprocessors. The picks are the best by value, `0.0` and `-0.0` one
+/// value, and of equal scores the lower cell.
+#[test]
+fn the_selection_orders_scores_of_both_signs() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let mut rng = Rng(0x0a5a_5e1e_c7ed_1000);
+        let sms = device.info().multiprocessors as usize;
+        for (cells, top_k, block) in [
+            (1024usize, 512u32, 1u32),
+            (20_000, 2048, 1),
+            (200_000, 2048, 1),
+            (20_000, 2048, 4),
+            (200_000, 2048, 4),
+        ] {
+            let shape = IndexerShape { block, ..indexer_shape(top_k) };
+            let stride = cells / block as usize;
+            let picks = (top_k / block) as usize;
+            let kinds = signed_rows(&mut rng, stride, picks);
+            for n_rows in [kinds.len(), sms + kinds.len()] {
+                let attn_rows: Vec<AttnRow> = (0..n_rows)
+                    .map(|i| AttnRow {
+                        table: 0,
+                        pos: (cells - 1 - i % 7) as u32,
+                        slot_base: 0,
+                        n_slots: 0,
+                    })
+                    .collect();
+                let scores: Vec<f32> =
+                    (0..n_rows).flat_map(|i| kinds[i % kinds.len()].1.iter().copied()).collect();
+                let scores_b = gpu.floats(&scores);
+                for rule in [SelectionRule::CellBudget, SelectionRule::WholeBlocks] {
+                    let selected = run_select(
+                        &gpu,
+                        shape,
+                        rule,
+                        &attn_rows,
+                        &scores_b,
+                        stride as u32,
+                        None,
+                        shape.max_ranges(0),
+                    );
+                    for (i, row) in attn_rows.iter().enumerate() {
+                        let (what, scores) = &kinds[i % kinds.len()];
+                        let n = row.pos as usize + 1;
+                        let seen = &scores[..n / block as usize];
+                        let want = select_cells(rule, &shape, n, seen);
+                        assert_eq!(
+                            selected.cells[i][0], want,
+                            "{what}: {n} cells in blocks of {block}, row {i} of {n_rows}, {rule:?}"
+                        );
+                        if block == 1 {
+                            assert_eq!(want, best(seen, picks), "one rule for single cells");
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("  {}: scores of both signs are in order", gpu.name());
     }
 }
 
@@ -2753,7 +3019,7 @@ fn lists_reach_the_attention(
                 })
                 .collect(),
             row_ids: (0..n as u32).collect(),
-            ranges: vec![0; n * cap as usize * 3],
+            device_ranges: n * cap as usize * 3,
             state_slots: n as u32 * pieces,
             needs_merge: true,
             ..Plan::default()
@@ -2814,6 +3080,7 @@ fn lists_reach_the_attention(
                     KeyFormat::F32,
                     rows_ptr,
                     u_b.ptr(),
+                    None,
                     key_table.ptr(),
                     key_pool.ptr(),
                     scores_b.ptr(),

@@ -28,7 +28,7 @@ use crate::pipeline::shape::{Experts, FeedForward, Lookup};
 use crate::pipeline::{
     AttentionTensors, Columns, ExpertTensors, FeedForwardTensors, FfnTensors, GateTensors,
     InboundTensors, IndexerTensors, LayerStreams, LayerTensors, LookupTensors, MixerTensors,
-    RecurrentTensors, SharedTensors, StreamMixerTensors, StreamsBlockTensors, Tensors,
+    NormTensors, RecurrentTensors, SharedTensors, StreamMixerTensors, StreamsBlockTensors, Tensors,
 };
 use crate::qwen4exp::config::Config;
 use crate::qwen4exp::error::{Error, Result};
@@ -886,12 +886,13 @@ impl<'g> From<Layer<'g>> for LayerTensors<'g> {
                 out: a.out,
                 q_norm: Some(a.q_norm),
                 k_norm: Some(a.k_norm),
-                indexer: Some(IndexerTensors {
+                indexer: Some(Box::new(IndexerTensors {
                     q: a.indexer_q,
                     k: a.indexer_k,
-                    q_norm: a.indexer_q_norm,
-                    k_norm: a.indexer_k_norm,
-                }),
+                    q_norm: NormTensors::rms(a.indexer_q_norm),
+                    k_norm: NormTensors::rms(a.indexer_k_norm),
+                    weights: None,
+                })),
             }),
         };
         let ffn = match l.ffn {
