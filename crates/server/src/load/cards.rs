@@ -5,9 +5,16 @@
 //! drive the hot experts of the price steps do not show what their reads cost.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::load::LoadError;
-use crate::plan::{LoadOptions, SplitKind};
+use ares_api::Engine;
+use ares_model::files::fingerprint;
+
+use super::{LoadError, Loaded, drafters, join, mixture};
+use crate::models::Site;
+use crate::plan::{DEFAULT_PARALLEL, DraftDevice, LoadOptions, SplitKind};
 
 /// How much cheaper another way's cost must be than the standing way's: a cost ratio below
 /// `1 / 1.06`, since the cost is a product of two step times and 3 % on each is within what two
@@ -150,7 +157,7 @@ fn why(sides: &[(Way, Side)], parallel: u32) -> String {
         return "the ways measured no step size in common".to_owned();
     };
     let at = |side: &Side, rows: u32| side.price(rows).expect("a size every way measured");
-    let said = super::join(
+    let said = join(
         sides.iter().map(|(way, side)| match rows == wide {
             true => format!("{:.1} ms {}", at(side, rows), way.words()),
             false => format!("{:.1} and {:.0} ms {}", at(side, rows), at(side, wide), way.words()),
@@ -228,10 +235,178 @@ fn trial<B: Bench>(
     }
 }
 
+/// The version of the comparison: the end of the key a kept way is kept under. It goes up when
+/// the comparison changes, so that older verdicts are measured again.
+const WAYS: u32 = 1;
+
+/// The kept files this process has tried the ways for, so that a trial runs once per setup in a
+/// process even where no verdict was kept.
+static TRIED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Whether this process has tried the ways for `path`.
+fn tried(path: &Path) -> bool {
+    TRIED.lock().unwrap_or_else(|e| e.into_inner()).contains(path)
+}
+
+/// Notes that this process has tried the ways for `path`.
+fn mark_tried(path: &Path) {
+    TRIED.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned());
+}
+
+/// What is kept of the way a load takes: the way, the setup it holds for, and the numbers in
+/// words.
+#[derive(Clone, Debug, PartialEq)]
+struct Kept {
+    way: Way,
+    setup: String,
+    why: String,
+}
+
+impl Kept {
+    /// The file as it is kept.
+    fn text(&self) -> String {
+        format!(
+            "{}\nsetup {}\n{}\nmeasured by ares {}. Without this file Ares measures again.\n",
+            self.way.name(),
+            self.setup,
+            self.why,
+            env!("CARGO_PKG_VERSION")
+        )
+    }
+
+    /// What [`Kept::text`] wrote, or `None` where it is not whole.
+    fn read(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        let way = Way::read(lines.next()?)?;
+        let setup = lines.next()?.strip_prefix("setup ")?.to_owned();
+        let why = lines.next()?.to_owned();
+        Some(Self { way, setup, why })
+    }
+}
+
+/// What is kept as `path` for the setup `key`: only a file whose setup line is `key`.
+fn read_kept_for(path: &Path, key: &str) -> Option<Kept> {
+    let kept = Kept::read(&drafters::read_kept(path)?)?;
+    (kept.setup == key).then_some(kept)
+}
+
+/// Whether the load leaves the choice of its split over the devices to Ares: it names no split,
+/// shares or devices, and no drafter on a device of its own.
+fn left_to_choose(options: &LoadOptions) -> bool {
+    options.split.is_none()
+        && options.shares.is_none()
+        && options.devices.is_none()
+        && !matches!(options.draft_device, Some(DraftDevice::Own(..)))
+}
+
+/// The bench of a real load: the model of `options` loaded as each way says, with the prices its
+/// snapshot measured.
+struct Real<'a> {
+    options: &'a LoadOptions,
+    stop: &'a AtomicBool,
+    one: &'a mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
+    /// The trial has begun: every load after the first clears what the one before it said.
+    begun: bool,
+}
+
+impl Bench for Real<'_> {
+    type Loaded = Loaded;
+
+    fn load(&mut self, way: Way) -> Result<Loaded, LoadError> {
+        if self.begun {
+            crate::progress::another_load();
+        }
+        self.begun = true;
+        (self.one)(&way.options(self.options))
+    }
+
+    fn unload(&mut self, loaded: Loaded) {
+        loaded.unload();
+    }
+
+    fn side(&self, loaded: &Loaded) -> Option<Side> {
+        let snapshot = loaded.runtime.snapshot()?;
+        let calibration = snapshot.calibration?;
+        Some(Side {
+            step_ms: calibration.step_ms,
+            context: loaded.runtime.models().first().map_or(0, |card| card.context_length),
+            reads_drive: loaded.reads_drive,
+        })
+    }
+
+    fn devices(&self, loaded: &Loaded) -> (usize, bool) {
+        (loaded.held.len(), loaded.every_layer)
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+}
+
+/// Loads the model of `options` the way kept for it, or tries the ways where none is kept.
+pub(super) fn load(
+    options: &LoadOptions,
+    site: &Site,
+    mode: drafters::Mode,
+    stop: &AtomicBool,
+    one: &mut dyn FnMut(&LoadOptions) -> Result<Loaded, LoadError>,
+) -> Result<Loaded, LoadError> {
+    if !left_to_choose(options) {
+        return one(options);
+    }
+    let Some(dir) = mixture::profile_dir(options) else {
+        return one(options);
+    };
+    let gguf = super::open(options)?;
+    if !drafters::mixture(&gguf) {
+        return one(options);
+    }
+    let key = format!(
+        "{} ways {WAYS}",
+        drafters::setup(&LoadOptions { ram: site.named_ram, ..options.clone() }, &gguf)
+    );
+    let path = dir.join(format!("{}.{}.cards", fingerprint(&gguf), drafters::hash_of(&key)));
+    if let Some(kept) = read_kept_for(&path, &key) {
+        match one(&kept.way.options(options)) {
+            Ok(loaded) => return Ok(loaded),
+            Err(LoadError::NoRoom(why)) => return Err(LoadError::NoRoom(why)),
+            Err(error) if kept.way == Way::All => return Err(error),
+            Err(error) => {
+                tracing::warn!(
+                    "plan: the model does not load {} as kept: {error}; it is loaded as the \
+                     options are",
+                    kept.way.words()
+                );
+                return one(options);
+            }
+        }
+    }
+    if mode != drafters::Mode::Decide || site.beside || tried(&path) {
+        return one(options);
+    }
+    mark_tried(&path);
+    let mut bench = Real { options, stop, one, begun: false };
+    let parallel = options.parallel.unwrap_or(DEFAULT_PARALLEL);
+    let (loaded, verdict) = trial(&mut bench, parallel)?;
+    if let Some(verdict) = &verdict {
+        let kept = Kept { way: verdict.way, setup: key, why: verdict.why.clone() };
+        if let Err(error) = drafters::write_kept(&path, kept.text()) {
+            tracing::warn!(
+                "{}: {error}: the way is measured again at the next load",
+                path.display()
+            );
+        }
+        tracing::info!("plan: the model runs {}: {}", verdict.way.words(), verdict.why);
+    }
+    Ok(loaded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{LoadOptions, SplitKind};
+    use crate::load::Loaded;
+    use crate::models::Site;
+    use crate::plan::{DraftDevice, LoadOptions, SplitKind};
 
     /// A made-up load: what each way measured, which ways fail, and how many loads and unloads
     /// it took. `load` asserts that nothing is loaded when it begins.
@@ -469,5 +644,57 @@ mod tests {
         assert_eq!(bench.ways, [Way::All, Way::Layers]);
         assert_eq!((bench.loads, bench.unloads), (2, 1));
         assert_eq!(bench.loaded, Some(Way::Layers));
+    }
+
+    /// What is kept reads back by its way and setup; a file with another setup or an unknown
+    /// first line gives nothing.
+    #[test]
+    fn what_is_kept_is_read_back_and_only_for_its_setup() {
+        let root = crate::load::fetch::hub_server::scratch("cards-kept");
+        let path = root.join("kept.cards");
+        let kept = |way: Way| Kept {
+            way,
+            setup: "ares 0 devices".to_owned(),
+            why: "a step of 8 rows and one of 512 took 17.6 and 241 ms".to_owned(),
+        };
+        for way in [Way::All, Way::Layers, Way::Main] {
+            let kept = kept(way);
+            assert_eq!(Kept::read(&kept.text()), Some(kept.clone()));
+            drafters::write_kept(&path, kept.text()).unwrap();
+            assert_eq!(read_kept_for(&path, "ares 0 devices"), Some(kept.clone()));
+            assert_eq!(read_kept_for(&path, "ares 0 devices with another setup"), None);
+        }
+        let unknown = "everything\nsetup ares 0 devices\nwhy\n";
+        drafters::write_kept(&path, unknown.to_owned()).unwrap();
+        assert_eq!(Kept::read(unknown), None);
+        assert_eq!(read_kept_for(&path, "ares 0 devices"), None);
+    }
+
+    /// A load that names its split, its shares or its devices, or a drafter on a device of its
+    /// own, goes to `one` once and with its options unchanged.
+    #[test]
+    fn a_load_that_names_its_split_or_devices_is_not_tried() {
+        let base = LoadOptions::new("no-such-model.gguf");
+        assert!(left_to_choose(&base));
+        let site =
+            Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
+        let stop = AtomicBool::new(false);
+        for options in [
+            LoadOptions { split: Some(SplitKind::Layer), ..base.clone() },
+            LoadOptions { shares: Some(vec![0.5, 0.5]), ..base.clone() },
+            LoadOptions { devices: Some(vec![0, 1]), ..base.clone() },
+            LoadOptions { draft_device: Some(DraftDevice::Own(0, None)), ..base.clone() },
+        ] {
+            assert!(!left_to_choose(&options), "{options:?}");
+            let mut asked = Vec::new();
+            let mut one = |options: &LoadOptions| {
+                asked.push(options.clone());
+                Err::<Loaded, LoadError>(LoadError::Options("only the closure".into()))
+            };
+            let error = load(&options, &site, drafters::Mode::Decide, &stop, &mut one).unwrap_err();
+            assert!(error.to_string().contains("only the closure"), "{error}");
+            assert_eq!(asked.len(), 1, "one call");
+            assert_eq!(asked[0], options);
+        }
     }
 }

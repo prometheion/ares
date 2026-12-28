@@ -64,7 +64,8 @@ use crate::models::Site;
 use crate::plan::{
     self, Backend, CELLS_PER_PAGE, DEFAULT_PARALLEL, DraftDevice, Drafter, LoadOptions, SplitKind,
 };
-use tiers::{fill_tiers, log_expert_costs, profile_dir};
+pub(in crate::load) use tiers::profile_dir;
+use tiers::{fill_tiers, log_expert_costs};
 use watch::{watch_drafts, watch_reads};
 
 /// The most rows of a step that generates (the newest token of every sequence and the drafts

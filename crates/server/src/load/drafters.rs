@@ -115,13 +115,13 @@ static BESIDE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 static UNWRITTEN: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
 
 /// The verdict kept as `path`, in this process where no file could be written.
-fn read_kept(path: &Path) -> Option<String> {
+pub(super) fn read_kept(path: &Path) -> Option<String> {
     let unwritten = UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     unwritten.get(path).cloned().or_else(|| fs::read_to_string(path).ok())
 }
 
 /// Keeps a verdict as `path`; where it cannot be written, in this process, and the error is said.
-fn write_kept(path: &Path, text: String) -> std::io::Result<()> {
+pub(super) fn write_kept(path: &Path, text: String) -> std::io::Result<()> {
     let parent = path.parent().map_or(Ok(()), fs::create_dir_all);
     let written = parent.and_then(|()| write_whole(path, text.as_bytes()));
     let mut unwritten = UNWRITTEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -456,7 +456,7 @@ struct Files {
 
 /// A hash of the text of a setup (FNV-1a), which names the files kept for it: loads with other
 /// devices or options keep theirs.
-fn hash_of(setup: &str) -> String {
+pub(super) fn hash_of(setup: &str) -> String {
     let hash = setup
         .bytes()
         .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
@@ -1130,7 +1130,7 @@ const WEIGH: u32 = 4;
 
 /// Whether the model of `gguf` is a mixture of experts, by its metadata: its layers route among
 /// experts (`<architecture>.expert_count`).
-fn mixture(gguf: &Gguf) -> bool {
+pub(super) fn mixture(gguf: &Gguf) -> bool {
     let count = gguf.architecture().and_then(|arch| gguf.u64(&format!("{arch}.expert_count")));
     count.is_some_and(|count| count > 0)
 }
@@ -1140,7 +1140,7 @@ fn mixture(gguf: &Gguf) -> bool {
 /// and of the indexer's pooled keys (the one served: a verdict measured with f32 keys does not
 /// stand for f16, which spares VRAM and decode time), and `--mtp-window` where it is on (named only
 /// then, so that the verdicts of before it stand).
-fn setup(options: &LoadOptions, gguf: &Gguf) -> String {
+pub(super) fn setup(options: &LoadOptions, gguf: &Gguf) -> String {
     // `ram` is what the operator named, for the model or for the server, never what other models
     // leave of it (`DeviceLoader::load`): that is another number for every set of them. A model that
     // keeps nothing in RAM that its speed or its context follow is not measured again for it.

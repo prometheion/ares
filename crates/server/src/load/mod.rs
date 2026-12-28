@@ -37,7 +37,6 @@
 //!   start, what the engine found when it started; and the price of a step.
 
 mod acceptance;
-#[cfg(test)]
 mod cards;
 mod dense;
 mod devices;
@@ -218,9 +217,9 @@ pub struct Loaded {
     /// the model is gone (`host_heap::Booking`).
     booking: Option<host_heap::Booking>,
     /// Whether every device holds a part of every layer of the model.
-    pub every_layer: bool,
+    every_layer: bool,
     /// Whether some experts have no place in VRAM or RAM (`Model::passes_read_the_drive`).
-    pub reads_drive: bool,
+    reads_drive: bool,
 }
 
 /// How long an unload waits, after the runtime's last handle has gone, for what of the model
@@ -620,8 +619,10 @@ impl Loader for DeviceLoader {
         options.ram = site.named_ram;
         let loaded = crate::names::resolve(&options).and_then(|options| {
             let mut one = |options: &LoadOptions| {
-                let options = LoadOptions { ram: site.ram, ..options.clone() };
-                load_until(&options, site, &self.stop)
+                cards::load(options, site, self.drafters, &self.stop, &mut |options| {
+                    let options = LoadOptions { ram: site.ram, ..options.clone() };
+                    load_until(&options, site, &self.stop)
+                })
             };
             let (mode, rooms) = (self.drafters, &vram::rooms);
             drafters::load(&options, mode, site.beside, &self.stop, rooms, &mut one)
