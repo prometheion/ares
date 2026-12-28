@@ -1941,7 +1941,12 @@ fn kv_ram(
     let planned = heap.map(|h| h.planned(pool_takes(h, placement, room_for_slots)));
     Ok(plan::KvRam::new(
         super::ram::lockable(options.ram, planned.as_ref()),
-        checkpoint * u64::from(ares_runtime::floor_places(parallel, options.cache.is_some())),
+        super::ram::checkpoints_kept(
+            checkpoint,
+            parallel,
+            options.cache.is_some(),
+            planned.as_ref(),
+        ),
         (tier.want, tier.floor),
         per_page,
     )

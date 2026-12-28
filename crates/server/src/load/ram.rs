@@ -53,6 +53,23 @@ fn cut_lockable((ram, from): (u64, RamFrom), heap: Option<&HeapCap>) -> (u64, Ra
     }
 }
 
+/// The bytes of checkpoints a context plan keeps beside K and V: the places the prompt cache never
+/// gives up, and with `--cache` on a pool the ones in transit to the drive and back, which are the
+/// same RAM there ([`Budget::cut_to`]).
+pub(crate) fn checkpoints_kept(
+    checkpoint: u64,
+    parallel: u32,
+    drive: bool,
+    heap: Option<&HeapCap>,
+) -> u64 {
+    let floor = checkpoint * u64::from(ares_runtime::floor_places(parallel, drive));
+    let transit = match drive && heap.is_some_and(|heap| heap.pool.is_some()) {
+        true => SsdConfig::planned_ram(checkpoint, 0),
+        false => 0,
+    };
+    floor + transit
+}
+
 /// Makes the engines of this process follow `machine`. For a test or a tool
 /// that gives the engine a memory of its own to follow (a machine with less
 /// than this one has, say); the server never calls it. Returns false, and
@@ -573,6 +590,29 @@ mod tests {
         let heap = gtt(0);
         off.cut_to(&heap, &site(false), false).unwrap();
         assert_eq!(off.ram, heap.cap + off.transit);
+    }
+
+    /// A context plan on a pool reserves the checkpoints in transit to the drive as well; without
+    /// a drive, and on a heap of its own, only the floor places.
+    #[test]
+    fn a_pool_keeps_the_checkpoints_in_transit_out_of_the_context() {
+        let pool = HeapCap {
+            pool: Some((0, crate::load::pool::Pool { bytes: 52 * GIB, host: 13 * GIB })),
+            ..gtt(0)
+        };
+        let own = gtt(0);
+        let checkpoint = 64 * MIB;
+        let parallel = 2;
+        let floor = |drive| u64::from(ares_runtime::floor_places(parallel, drive)) * checkpoint;
+        // Three floor places with a drive, and the three in transit.
+        assert_eq!(floor(true), 3 * checkpoint);
+        assert_eq!(
+            checkpoints_kept(checkpoint, parallel, true, Some(&pool)),
+            floor(true) + 3 * checkpoint
+        );
+        assert_eq!(checkpoints_kept(checkpoint, parallel, false, Some(&pool)), floor(false));
+        assert_eq!(checkpoints_kept(checkpoint, parallel, true, Some(&own)), floor(true));
+        assert_eq!(checkpoints_kept(checkpoint, parallel, true, None), floor(true));
     }
 
     #[test]

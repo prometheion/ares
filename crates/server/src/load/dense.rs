@@ -1089,7 +1089,12 @@ impl Planning<'_> {
         let held = self.estimate.pinned_table(placement, self.part) + self.tower_ram;
         let ram = plan::KvRam::new(
             (lockable.saturating_sub(held), from),
-            checkpoint * u64::from(ares_runtime::floor_places(parallel, options.cache.is_some())),
+            super::ram::checkpoints_kept(
+                checkpoint,
+                parallel,
+                options.cache.is_some(),
+                heap.as_ref(),
+            ),
             (0, 0),
             far_page,
         )
