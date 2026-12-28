@@ -317,7 +317,7 @@ impl Pipeline for MixtureLoad<'_> {
             planning.steps(longest, pages, near, context.spread.clone())?;
         let opts = planning.session(longest, pages, near, spread, max_rows, pass_rows);
         let (placement, page_bytes) = planning.place(&opts)?;
-        let heap = heap.map(|h| h.planned(pool_takes(&h, &placement, placement.devices[0].slots)));
+        let heap = heap.map(|h| h.planned(pool_takes(&h, &placement, placement.devices[0].room)));
         // What a load measured: every device on every layer, or by layers where a trial chose it.
         let measured = match &placement.tensor {
             Some(tensor) => Some(Some(&tensor.choice)),
@@ -1117,6 +1117,12 @@ impl<B: MixtureGpu> Planning<'_, B> {
             .zip(&page_bytes)
             .map(|(d, page)| d.slots + page * pages_of_trial)
             .collect();
+        let rooms: Vec<u64> = placement
+            .devices
+            .iter()
+            .zip(&page_bytes)
+            .map(|(d, page)| d.room + page * pages_of_trial)
+            .collect();
         let floors = slot_floors(config, &placement);
         let parts = page_parts::<B>(&gguf, self.devices, &trial_options, &placement)
             .map_err(model_error)?;
@@ -1137,7 +1143,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 &gguf,
                 mtp,
                 &placement,
-                (&slots, &parts),
+                (&rooms, &parts),
                 (context, near),
                 far_page,
                 parallel,
@@ -1903,9 +1909,9 @@ fn pool_takes(heap: &HeapCap, placement: &Placement, room: u64) -> u64 {
 /// ([`super::ram::lockable`], under the devices' host heap `heap` on Vulkan) beside the prompt
 /// cache's floor of checkpoints of recurrent state ([`ares_runtime::floor_places`]), and the tier
 /// of experts
-/// as the store books it ([`tier_want`]: its want and its floor) when device `d` has `slots[d]`
-/// for slots and keys, of which the indexer's keys of `context` tokens and the K and V of the
-/// near pages (`parts`) are taken out; the MTP block of `mtp` counts as the store counts it.
+/// as the store books it ([`tier_want`]: its want and its floor) when device `d` has `rooms[d]`
+/// bytes for slots and keys, of which the indexer's keys of `context` tokens and the K and V of
+/// the near pages (`parts`) are taken out; the MTP block of `mtp` counts as the store counts it.
 /// `per_page` is what a page's K and V take in RAM.
 #[allow(clippy::too_many_arguments)]
 fn kv_ram(
@@ -1913,7 +1919,7 @@ fn kv_ram(
     gguf: &Gguf,
     mtp: Option<&Gguf>,
     placement: &Placement,
-    (slots, parts): (&[u64], &[(u64, u64)]),
+    (rooms, parts): (&[u64], &[(u64, u64)]),
     (context, near): (u32, u32),
     per_page: u64,
     parallel: u32,
@@ -1921,7 +1927,7 @@ fn kv_ram(
     let pages = plan::pool_pages(context, parallel);
     let near_pages = near.clamp(1, pages.max(1));
     let near = u64::from(near_pages);
-    let room: Vec<u64> = slots
+    let room: Vec<u64> = rooms
         .iter()
         .zip(parts)
         .map(|(room, (kv, keys))| {
@@ -2062,6 +2068,12 @@ pub(super) fn outlook(
         .zip(&parts)
         .map(|(device, (kv, keys))| device.slots + (kv + keys) * u64::from(trial_pages))
         .collect();
+    let rooms: Vec<u64> = placement
+        .devices
+        .iter()
+        .zip(&parts)
+        .map(|(device, (kv, keys))| device.room + (kv + keys) * u64::from(trial_pages))
+        .collect();
     let floors = slot_floors(&config, &placement);
     let share = if options.context.is_some() { 1 } else { plan::KEYS_SHARE };
     let fit = plan::key_pages(&slots, &floors, &parts, share);
@@ -2074,7 +2086,7 @@ pub(super) fn outlook(
         // `drafter_bytes` alone.
         // The outlook measures nothing: page 0 alone is near, the most slots a load can have.
         let near = (context, 1);
-        kv_ram((options, None), gguf, None, &placement, (&slots, &parts), near, per_page, parallel)
+        kv_ram((options, None), gguf, None, &placement, (&rooms, &parts), near, per_page, parallel)
     });
     let ram = ram.transpose()?;
     let context = plan::ContextPlan::new(options.context, model_context, fit, parallel, ram);
@@ -2900,6 +2912,7 @@ mod tests {
             pools: 700 * MIB,
             step: 802 * MIB,
             slots: 8192 * MIB,
+            room: 13_445 * MIB,
             experts: 32_768 * MIB,
         };
         let lines = crate::load::json_lines(|| log_estimate(1, &plan, 7 * MIB, 13_445 * MIB));
@@ -3059,5 +3072,111 @@ mod tests {
         assert_eq!(pooled_device(part, room, experts, 1), part - spare);
         // Two devices take no spare.
         assert_eq!(pooled_device(part, room, experts, 2), part);
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    /// A made-up mixture placed on one device with far more memory than its experts need: a pool
+    /// of 42 GiB with 31.5 GiB for the device.
+    fn roomy_mixture(
+        name: &str,
+    ) -> (std::path::PathBuf, Gguf, Shape, Placement, Vec<(u64, u64)>, u32) {
+        use ares_model::qwen4exp::synthetic::Synthetic;
+        let made = Synthetic::small_kernels(3);
+        let path =
+            std::env::temp_dir().join(format!("ares-server-{name}-{}.gguf", std::process::id()));
+        made.write(&path).unwrap();
+        let gguf = Gguf::open(&path).unwrap();
+        let config = planned(&gguf).unwrap();
+        let parallel = DEFAULT_PARALLEL.min(MAX_ROWS);
+        let trial = TRIAL_CONTEXT.min(config.n_ctx as u32);
+        let trial_pages = plan::pool_pages(trial, parallel);
+        let opts = Options {
+            kv: (CacheFormat::Q8, CacheFormat::Q8),
+            keys: plan::SERVED_KEYS,
+            logit_rows: parallel,
+            max_rows: MAX_ROWS,
+            own_rows: MAX_ROWS,
+            max_slots: parallel,
+            cells: trial,
+            pool_pages: trial_pages,
+            ..Options::default()
+        };
+        let device = 42 * GIB - 42 * GIB / 4;
+        let memory = [DeviceMemory::cuda(device.saturating_sub(VRAM_HEADROOM), 46)];
+        let placement = place_for(&gguf, &config, &opts, &memory, None, None, 0).unwrap();
+        let parts = page_parts_for(&config, &[46], &opts, &placement).unwrap();
+        (path, gguf, config, placement, parts, trial_pages)
+    }
+
+    /// On a shared pool what a mixture's experts cannot fill of the device's part goes to the
+    /// host (#207).
+    #[test]
+    fn a_pool_larger_than_the_model_leaves_the_host_the_rest() {
+        let (path, gguf, _config, placement, _parts, _trial_pages) = roomy_mixture("pool-room");
+        let pool = crate::load::pool::Pool { bytes: 42 * GIB, host: 42 * GIB / 4 };
+        let heap = HeapCap {
+            ordinal: 0,
+            heap: ares_vulkan::HeapState {
+                index: 0,
+                size: pool.bytes,
+                budget: None,
+                usage: None,
+                device_local: true,
+            },
+            others: 0,
+            cap: pool.left(gguf.file_size().min(pool.device())),
+            pool: Some((0, pool)),
+            beside: u64::MAX,
+        };
+        let planned = heap.planned(pool_takes(&heap, &placement, placement.devices[0].room));
+        let host_share = pool.bytes - pool.device();
+        assert!(
+            planned.cap > host_share + pool.device() / 2,
+            "{} of {}, the host's share is {}",
+            Bytes(planned.cap),
+            Bytes(pool.bytes),
+            Bytes(host_share)
+        );
+        let plan = &placement.devices[0];
+        let taken = plan.weights + plan.state + plan.pools + plan.step + plan.experts;
+        assert!(
+            planned.cap + taken <= pool.bytes,
+            "{} + {} > {}",
+            Bytes(planned.cap),
+            Bytes(taken),
+            Bytes(pool.bytes)
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Experts with a slot in VRAM are not booked for the RAM tier, so a context planned in RAM
+    /// leaves the tier no more than its floor (#207).
+    #[test]
+    fn experts_with_a_slot_are_not_booked_for_the_ram() {
+        let (path, gguf, _config, placement, parts, trial_pages) = roomy_mixture("slot-room");
+        let rooms: Vec<u64> = placement
+            .devices
+            .iter()
+            .zip(&parts)
+            .map(|(device, (kv, keys))| device.room + (kv + keys) * u64::from(trial_pages))
+            .collect();
+        let parallel = DEFAULT_PARALLEL.min(MAX_ROWS);
+        let per_page = parts.iter().map(|(kv, _)| kv).sum();
+        let options =
+            LoadOptions { ram: Some(1 << 30), ..LoadOptions::new(path.to_str().unwrap()) };
+        let ram = kv_ram(
+            (&options, None),
+            &gguf,
+            None,
+            &placement,
+            (&rooms, &parts),
+            (1 << 20, 1),
+            per_page,
+            parallel,
+        )
+        .unwrap();
+        assert_eq!(ram.tier, ram.tier_floor, "the tier keeps only its floor");
+        std::fs::remove_file(&path).ok();
     }
 }
