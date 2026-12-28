@@ -77,3 +77,89 @@ his log shows 8 given up by one layer within seconds: such a layer is never comp
 
 What these give on an AMD card is not measured yet: [step 7](../hip-testing.md#7-the-decode-of-the-mixture)
 of the tests asks for it.
+
+## Two speeds of a step
+
+The same card and model at `39ecbea`, 2026-12-26 and 27, in four more rounds of #514: fifteen servers with
+`--step-profile 64`, ten with the clocks sampled, one under `rocprofv3 --kernel-trace`
+(`ARES_TEST_HIP_AHEAD=1`), six with and without the driver's profile for compute. All of them are the
+tester's; the sums over them are ours.
+
+**The steps that run the model take twice as long, those that only draft a little longer.** Sections of
+pure decode (3 to 4.5 rows a step), fast below 13 ms a step and slow from 18, the two kinds of steps taken
+apart; the median, and between which times eight of ten sections lie:
+
+| | sections | a step that runs the model, ms | a step that drafts, ms |
+| --- | ---: | ---: | ---: |
+| split at the experts, fast | 38 | 17.8 (16.0 to 19.2) | 6.1 (5.8 to 6.5) |
+| split at the experts, slow | 72 | 34.3 (32.2 to 43.1) | 7.0 (6.2 to 7.5) |
+| ahead of the host, fast | 65 | 17.2 (15.3 to 20.0) | 4.5 (4.0 to 6.8) |
+| ahead of the host, slow | 129 | 33.1 (30.9 to 35.2) | 6.8 (4.5 to 7.4) |
+
+Another 75 sections lie between the two.
+
+**It is the queue in which another stream waits.** The tester cut two seconds out of the trace, one mostly
+fast and one mostly slow, with the queue and the stream of every kernel. The step's stream is in queue 1
+throughout. The stream that copies the route records and the one that predicts the next layers' experts
+wait for the step's routers, and wander through queues 2, 3 and 4, nearly always between two steps. The
+steps that run the model, by where the two were (from the first recurrent layer to the last, 794 launches):
+
+| | steps | ms, median (least to most) | launches with a gap of 8 to 30 us behind them |
+| --- | ---: | ---: | ---: |
+| both in queue 2 or 4 | 45 | 16.8 (13.3 to 22.2) | 3 % (1 to 5) |
+| one of them in queue 3 | 21 | 31.5 (19.5 to 37.5) | 79 % (18 to 79) |
+
+- No step is on the wrong side. The slow second has fast steps, and in them the copies are in queue 2.
+- With the copies in queue 4 and the predictions in queue 3 a step is slow too.
+- In the fast second the stream of uploads is in queue 3. It waits for nothing there, and costs nothing.
+- The price is 14.7 ms over 794 launches, some 18 us each on average.
+
+**Five of six launches pay, and nine kernels are spared.** The same launch of the step (its position from
+the first recurrent layer to the last, 793 of them) in the 19 steps with no copy or prediction in queue 2
+against the 45 fast ones; medians over the steps, then over a kernel's launches:
+
+| | launches a step | own time, us | gap behind it, us |
+| --- | ---: | ---: | ---: |
+| `ares_swiglu_quant` | 38 | 2.0 to 14.4 | 3.6 to 22.4 |
+| `ares_gated_norm_quant` | 29 | 2.4 to 14.8 | 3.6 to 19.1 |
+| `ares_mmvq_two_q8_0` | 143 | 8.2 to 16.0 | 3.6 to 22.4 |
+| `ares_delta_window_f32_d128` | 29 | 9.3 to 15.8 | 3.6 to 19.0 |
+| `ares_expert_logits` | 38 | 13.5 to 19.2 | 3.6 to 19.2 |
+| `ares_mmvq_q8_0` | 47 | 23.0 to 23.0 | 3.6 to 18.8 |
+| `ares_expert_pick` | 38 | 3.9 to 4.1 | 3.6 to 4.0 |
+| `ares_conv_window` | 29 | 4.2 to 4.3 | 3.6 to 4.1 |
+| `ares_conv_commit` | 29 | 1.2 to 1.5 | 3.6 to 4.0 |
+| `ares_quantize_act` | 9 | 1.8 to 2.0 | 3.6 to 3.9 |
+
+- A launch that pays has a gap of about 19 us or more behind it, and a short kernel takes 14 to 19 us as
+  well. The 667 launches of these kernels pay some 22 us each.
+- The other 126 pay about 0.6 us. They are the last four of the table and `ares_q4_indexer_commit`,
+  `ares_q4_hand_over`, `ares_q4_read_write`, `ares_q4_ngram_decode` and `ares_q4_ngram_commit`. A pause in
+  front of one of them belongs to the kernel before it.
+- `ares_draft_put`, `ares_sample_top` and `ares_gather_rows` run behind the last router of a step, where
+  nothing waits any more, and pay nothing.
+
+Not explained: why those nine are spared (their grid, workgroup, LDS and registers do not set them apart),
+when a launch pays in its own time too, and why `ares_delta_commit_f32_d128`, which runs at the start of a
+step and outside this window, pays so seldom. Nobody pays while no stream waits in queue 3.
+
+**Measured with the change** (2026-12-28, the same tester's RX 9070 XT, 850eca48, the same model). Four
+servers, each started afresh, three requests each. The decode lines of the step profile, of steps with 3 to
+4.5 rows:
+
+| | lines | one step every, ms: least, middle, most | waits a step for an event still to come |
+| --- | ---: | --- | ---: |
+| one stream, `ARES_TEST_HIP_AHEAD=1` | 20 | 9.56, 10.54, 11.61 | 0.4 to 1.9 |
+| the same with `ARES_TEST_HIP_SIDE_STREAMS=1`, the old way | 21 | 11.08, 11.58, 18.01 | 23.9 to 26.2 |
+| the first again | 23 | 9.47, 10.72, 12.06 | 0.4 to 1.8 |
+| one stream, no switch | 20 | 9.59, 10.82, 12.52 | 0.4 to 1.3 |
+
+- With one stream no line is above 16 ms. The old way had three in a row at 17.7 to 18.0 ms, about 192 steps
+  right after the first prompt.
+- The old way also paid in the last, short step of that prompt: 25.2 ms for 20 rows against 17.2 to 18.3.
+- `ARES_TEST_HIP_AHEAD` stays a test switch: 10.54 and 10.72 ms with it against 10.82 without is within what the
+  two runs with it differ by, and their spread.
+- The slow part of the old way was short here (3.4 s), so the whole answers took about as long on all four.
+  In the runs before it lasted from seconds to minutes.
+
+What was changed for it is in [hip.md](../architecture/hip.md#two-speeds-of-a-step).

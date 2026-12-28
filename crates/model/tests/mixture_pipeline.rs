@@ -331,6 +331,56 @@ fn experts_change_nothing<D: TestDevice<Gpu: MixtureGpu>>(model: &Model, placeme
     }
 }
 
+/// On AMD's cards a decode step keeps to one stream (`ares_gpu::Device::splits_on_one_stream` says
+/// why): with every expert in VRAM no layer has another stream wait, and each records the one event
+/// the host reads its record by. With `ARES_TEST_HIP_SIDE_STREAMS` (`common::gpu::enabled`) a stream
+/// beside the step waits for the router of every layer. HIP's calls alone are counted, so nothing is
+/// checked on NVIDIA's cards.
+#[test]
+fn a_step_on_one_stream_has_no_other_wait_for_it() {
+    if !enabled() {
+        return;
+    }
+    for model in &models() {
+        waits_of_a_step(model);
+    }
+}
+
+fn waits_of_a_step(model: &Model) {
+    let tokens = model.tokens(24, 5);
+    let steps = tokens.len() as u64;
+    let (calls, _) =
+        with_session::<ares_cuda::Device, _>(model, Placement::One, Experts::Vram, |session| {
+            ares_cuda::count_hip_calls();
+            ares_cuda::take_hip_calls();
+            for token in &tokens {
+                let rows = Rows {
+                    slot: 0,
+                    tokens: std::slice::from_ref(token),
+                    direct: true,
+                    wanted: Wanted::Last,
+                };
+                session.step(&[rows]).unwrap();
+            }
+            ares_cuda::take_hip_calls()
+        });
+    let Some(calls) = calls else {
+        eprintln!("skipped: the calls are counted on AMD's cards");
+        return;
+    };
+    let layers = model.shape.n_layer() as u64;
+    let what = format!("{}: {}", model.label, calls.line(steps as u32));
+    eprintln!("RES {what}");
+    if std::env::var_os("ARES_TEST_HIP_SIDE_STREAMS").is_none() {
+        // What a step has beside its layers: its end, its status, the store's removals.
+        assert!(calls.waits() <= steps, "{what}");
+        assert!(calls.events() <= (layers + 4) * steps, "{what}");
+    } else {
+        assert!(calls.waits() >= layers * steps, "{what}");
+        assert!(calls.events() >= 2 * layers * steps, "{what}");
+    }
+}
+
 /// An NVFP4 file stores its matrices without a factor each, and the experts without one each
 /// (#471): with blocks 256 times larger and factors of 2^-8, which no kernel rounds, the logits
 /// are, to the bit, those of the same values in blocks alone.

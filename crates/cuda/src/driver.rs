@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 use libloading::Library;
 
+use crate::calls::{self, Call};
 use crate::error::{Error, Result};
 use crate::hip;
 use crate::sys::{Api, CONTEXT_FATAL_ERRORS, CUDA_SUCCESS, CUresult, hip_call};
@@ -178,6 +179,13 @@ impl Driver {
 
     pub(crate) fn vendor(&self) -> Vendor {
         self.vendor
+    }
+
+    /// Counts `call` for the step profile where the driver is HIP ([`crate::count_hip_calls`]).
+    pub(crate) fn count(&self, call: impl FnOnce() -> Call) {
+        if self.vendor == Vendor::Amd && calls::counting() {
+            calls::add(call());
+        }
     }
 
     /// Turns a driver return code into a result that names the call.

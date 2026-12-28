@@ -3,6 +3,7 @@
 use std::ffi::{CString, c_void};
 use std::sync::Arc;
 
+use crate::calls::Call;
 use crate::device::Device;
 use crate::driver::Vendor;
 use crate::error::{Error, Result};
@@ -293,6 +294,7 @@ impl Function {
         pointers: &mut [*mut c_void],
     ) -> Result<()> {
         let driver = stream.device().bind()?;
+        driver.count(|| Call::Launch);
         // SAFETY: the pointer array has one valid entry per kernel parameter
         // (the caller's guarantee) and the driver copies the values before it
         // returns.

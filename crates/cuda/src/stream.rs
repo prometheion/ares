@@ -10,6 +10,7 @@
 
 use std::sync::Mutex;
 
+use crate::calls::{self, Call};
 use crate::device::Device;
 use crate::error::Result;
 use crate::memory::{DeviceBuffer, DevicePtr};
@@ -65,6 +66,7 @@ impl Stream {
     /// Whether all work enqueued so far has finished, without waiting.
     pub fn is_idle(&self) -> Result<bool> {
         let driver = self.device.bind()?;
+        driver.count(|| Call::StreamQuery);
         // SAFETY: the stream is alive while `self` is.
         let code = unsafe { (driver.api.stream_query)(self.raw) };
         if code == CUDA_ERROR_NOT_READY {
@@ -77,6 +79,11 @@ impl Stream {
     /// The event may belong to another device.
     pub fn wait_event(&self, event: &Event) -> Result<()> {
         let driver = self.device.bind()?;
+        driver.count(|| {
+            // SAFETY: the handle is alive.
+            let done = unsafe { (driver.api.event_query)(event.raw) };
+            if done == CUDA_ERROR_NOT_READY { Call::WaitOpen } else { Call::WaitPast }
+        });
         // SAFETY: both handles are alive; flags must be 0.
         driver.check("cuStreamWaitEvent", unsafe {
             (driver.api.stream_wait_event)(self.raw, event.raw, 0)
@@ -93,6 +100,7 @@ impl Stream {
     /// `dst` must address `len` bytes of live memory on this stream's device.
     pub unsafe fn copy_from_host(&self, dst: DevicePtr, src: *const u8, len: usize) -> Result<()> {
         let driver = self.device.bind()?;
+        driver.count(|| calls::copy_of(len));
         // SAFETY: guaranteed by the caller.
         driver.check("cuMemcpyHtoDAsync", unsafe {
             (driver.api.memcpy_htod_async)(dst.0, src.cast(), len, self.raw)
@@ -109,6 +117,7 @@ impl Stream {
     /// device.
     pub unsafe fn copy_to_host(&self, dst: *mut u8, src: DevicePtr, len: usize) -> Result<()> {
         let driver = self.device.bind()?;
+        driver.count(|| calls::copy_of(len));
         // SAFETY: guaranteed by the caller.
         driver.check("cuMemcpyDtoHAsync", unsafe {
             (driver.api.memcpy_dtoh_async)(dst.cast(), src.0, len, self.raw)
@@ -123,6 +132,7 @@ impl Stream {
     /// overlap.
     pub unsafe fn copy(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
         let driver = self.device.bind()?;
+        driver.count(|| Call::SmallCopy);
         // SAFETY: guaranteed by the caller.
         driver.check("cuMemcpyDtoDAsync", unsafe {
             (driver.api.memcpy_dtod_async)(dst.0, src.0, len, self.raw)
@@ -141,6 +151,7 @@ impl Stream {
     /// unread, for the destination) until the copy has run.
     pub unsafe fn copy_any(&self, dst: DevicePtr, src: DevicePtr, len: usize) -> Result<()> {
         let driver = self.device.bind()?;
+        driver.count(|| calls::copy_of(len));
         // SAFETY: guaranteed by the caller.
         driver.check("cuMemcpyAsync", unsafe {
             (driver.api.memcpy_async)(dst.0, src.0, len, self.raw)
@@ -262,6 +273,7 @@ impl Event {
     /// this event's device.
     pub fn record(&self, stream: &Stream) -> Result<()> {
         let driver = self.device.bind()?;
+        driver.count(|| Call::Record);
         // SAFETY: both handles are alive.
         driver.check("cuEventRecord", unsafe { (driver.api.event_record)(self.raw, stream.raw) })
     }
@@ -269,6 +281,7 @@ impl Event {
     /// Whether the event has happened, without waiting.
     pub fn is_done(&self) -> Result<bool> {
         let driver = self.device.bind()?;
+        driver.count(|| Call::EventQuery);
         // SAFETY: the handle is alive.
         let code = unsafe { (driver.api.event_query)(self.raw) };
         if code == CUDA_ERROR_NOT_READY {

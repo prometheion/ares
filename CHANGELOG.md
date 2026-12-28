@@ -65,6 +65,7 @@ the release's notes.
 - On several NVIDIA cards dense models read prompts 5 to 18 % faster alone, and four at once 2 to 10 % sooner, where the context leaves 120 to 240 MiB free on each card (#571)
 - Prompts of 27K tokens of the 27B on one NVIDIA card about 6 % faster at the same step, part of the gain above: no rest of a step reads the context alone (#571)
 - A request of a few dozen tokens beside a long prompt is answered sooner on dense models when nobody generates (numbers in docs/dev/experiments/muse-glimmer-strata.md) (#571)
+- Decode steps of a mixture on AMD cards through HIP no longer fall to about half speed for a while: they keep to one stream (#572)
 
 ### Bug fixes
 
@@ -126,3 +127,4 @@ the release's notes.
 - The test of drafts beside a paused prompt pass no longer fails at a near tie, and a second one compares the bits (#563)
 - The user documents recommend `--cache` for agents and long conversations, and say what it costs (#559)
 - The results of 0.1.0 against Strata and llama.cpp, for one request and four agents (#560)
+- The step profile counts the wait for the card and for missing experts as one number, and not partly as the expert store's work, and on AMD cards through HIP says what a step asks of HIP (#572)
