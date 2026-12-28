@@ -124,7 +124,7 @@ the release's notes.
 - Without a usable GPU, Ares and `ares setup` say once what CUDA and what Vulkan lack and what to install (#559)
 - `ares setup` names every drafter it will fetch, and always shows how far a drafter's download is (#559)
 - A long prompt or a large grammar no longer holds up other requests while it is tokenized (#579)
-- A download or a prompt cache on the drive is no longer taken for in use when a program was started while the one before it ended (#0)
+- A download or a prompt cache on the drive is no longer taken for in use when a program was started while the one before it ended (#590)
 
 ### Other
 
