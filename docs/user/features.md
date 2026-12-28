@@ -72,7 +72,7 @@ runs on CUDA, tested on an RTX 4070 with an RTX 3060, an RTX 4060 Ti and an RTX 
 | Routes | OpenAI chat, completions, Responses (stateless); Anthropic Messages; `/v1/models`, `/health`, `/metrics`, `/props`, `/tokenize`, `/detokenize`, `/lora-adapters` ([api.md](api.md#routes)) |
 | LoRA scales | per request with `lora` (all three APIs) or globally with `POST /lora-adapters` ([api.md](api.md#other-routes)) |
 | Sampling | temperature, dynamic temperature, top-k, top-p, min-p, typical, top-n-sigma, XTC, penalties, DRY, logit bias, mirostat, seed, `n`, logprobs; on the device |
-| Defaults per model | every sampling field has an option; without one a reply is greedy |
+| Defaults per model | every sampling field has an option, and the model file's `general.sampling.*` keys fill what options leave open; a request that names no temperature is greedy only when neither names one (`--temperature 0` or `"temperature": 0`) |
 | Thinking | `reasoning_content` in and out, efforts, a token budget, ending it while it runs, a loop guard ([api.md](api.md#thinking)) |
 | Structured output | GBNF `grammar`, `json_schema`, `response_format`; the thinking stays free ([api.md](api.md#structured-output)) |
 | Tool calls | held to the tools' schemas by a grammar, streamed, also when opened inside the thinking; a call written without its marker is read back ([api.md](api.md#tool-calls)) |

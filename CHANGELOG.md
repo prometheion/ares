@@ -8,6 +8,8 @@ the release's notes.
 
 ### Breaking changes
 
+- A request that names no temperature is no longer greedy: it takes the model file's `general.sampling.*` defaults or the server's options; `--temperature 0` or `"temperature": 0` brings that back (#0)
+
 ### Features
 
 - Release binaries for Linux x86_64, with CUDA or Vulkan chosen at run time (#478)
