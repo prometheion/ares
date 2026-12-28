@@ -20,8 +20,10 @@
 ARES_ER_GATE_UP_BLOCKS(ErIQ2XXS, 1, 4)
 ARES_ER_GATE_UP_BLOCKS(ErIQ2XXS, 8, 2)
 #else
-ARES_ER_GATE_UP_BLOCKS(ErIQ2XXS, 1, 2)
 ARES_ER_GATE_UP_BLOCKS(ErIQ1S, 4, 2)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+ARES_ER_GATE_UP_BLOCKS(ErIQ2XXS, 1, 2)
+#endif
 #endif
 // No bound keeps these as fast with the activation as an argument: SwiGLU without a clamp has them
 // to itself (the same page).
