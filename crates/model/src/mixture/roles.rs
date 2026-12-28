@@ -696,9 +696,12 @@ fn time_choice<B: MixtureGpu>(
         pools.push(B::DeviceBuffer::new(device, part.pool_bytes().max(64))?);
         part.own_pages()?;
         let layers = part.layer_range();
-        let stride = layers
+        let model_layers: Vec<usize> = c.moe_layers(layers.clone()).collect();
+        let store_layers = c.moe_range(layers);
+        let moes = model_layers.len();
+        let stride = store_layers
             .clone()
-            .map(|layer| layout.specs[layout.store_layer(index, layer)].slot_bytes)
+            .map(|moe| layout.specs[layout.store_layer(index, moe)].slot_bytes)
             .max()
             .unwrap_or(1)
             .max(1);
@@ -713,15 +716,14 @@ fn time_choice<B: MixtureGpu>(
         // SAFETY: the whole buffer, of this device.
         unsafe { stream.fill(pool.ptr(), 0, (count * stride) as usize)? };
         stream.synchronize()?;
-        let entries: Vec<u8> = layers
-            .clone()
+        let entries: Vec<u8> = (0..moes)
             .flat_map(|_| (0..n_experts).flat_map(|e| ((e as u64 % count) as i32).to_le_bytes()))
             .collect();
         let table = B::DeviceBuffer::new(device, entries.len().max(64) as u64)?;
         table.write(0, &entries)?;
         let row = 4 * n_experts as u64;
         part.set_experts(
-            (0..layers.len())
+            (0..moes)
                 .map(|i| ExpertAt {
                     table: table.ptr().offset(i as u64 * row),
                     pool: pool.ptr(),
@@ -730,9 +732,10 @@ fn time_choice<B: MixtureGpu>(
                 })
                 .collect(),
         )?;
-        addresses[index] = layers
+        addresses[index] = model_layers
+            .iter()
             .enumerate()
-            .map(|(i, layer)| {
+            .map(|(i, &layer)| {
                 (0..n_experts as u32)
                     .map(|e| match placement.owner(layer, e) == index {
                         true => part.slot_address(i, e % count as u32),
@@ -868,17 +871,27 @@ impl<B: MixtureGpu> Runner<'_, B> {
                 for &device in &self.order {
                     self.parts[device].enqueue_layer(&env(device, i, None), i)?;
                 }
-                if rows > MAX_BATCH {
+                if rows > MAX_BATCH
+                    && let Some(moe) = self.parts[mixer].moe_of(i)
+                {
                     // The mixer computes its experts at once; the workers once the
                     // picks have reached the host, as in a step of the session.
-                    let addresses = &self.addresses[mixer][i];
-                    self.parts[mixer].experts_round(&env(mixer, i, None), i, addresses, None)?;
+                    let addresses = &self.addresses[mixer][moe];
+                    self.parts[mixer].experts_round(&env(mixer, i, None), moe, addresses, None)?;
                     self.parts[mixer].fold_experts(&env(mixer, i, None))?;
-                    let picks = self.picks(mixer, i)?;
+                    let picks = self.picks(mixer, moe)?;
                     for &worker in workers {
-                        let addresses = &self.addresses[worker][i];
+                        let Some(worker_moe) = self.parts[worker].moe_of(i) else {
+                            continue;
+                        };
+                        let addresses = &self.addresses[worker][worker_moe];
                         let env = env(worker, i, None);
-                        self.parts[worker].experts_round(&env, i, addresses, Some(&picks))?;
+                        self.parts[worker].experts_round(
+                            &env,
+                            worker_moe,
+                            addresses,
+                            Some(&picks),
+                        )?;
                         self.parts[worker].fold_experts(&env)?;
                     }
                 }
@@ -905,9 +918,11 @@ impl<B: MixtureGpu> Runner<'_, B> {
                 for i in 0..self.parts[device].n_layers() {
                     let env = env(device, i, None);
                     self.parts[device].enqueue_layer(&env, i)?;
-                    if rows > MAX_BATCH {
-                        let addresses = &self.addresses[device][i];
-                        self.parts[device].experts_round(&env, i, addresses, None)?;
+                    if rows > MAX_BATCH
+                        && let Some(moe) = self.parts[device].moe_of(i)
+                    {
+                        let addresses = &self.addresses[device][moe];
+                        self.parts[device].experts_round(&env, moe, addresses, None)?;
                         self.parts[device].fold_experts(&env)?;
                     }
                 }

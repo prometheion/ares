@@ -249,6 +249,80 @@ macro_rules! everywhere {
     };
 }
 
+/// A model whose layers no devices share, left to itself on two devices with no bounds given,
+/// times its splits by layers among the layers with experts, opens at the split kept and gives
+/// the reference's logits.
+#[test]
+fn a_model_left_to_itself_splits_by_layers_without_bounds() {
+    if enabled() {
+        auto_split::<ares_cuda::Device>();
+    }
+    if vulkan_enabled() {
+        auto_split::<ares_vulkan::Device>();
+    }
+}
+
+fn auto_split<D: TestDevice<Gpu: MixtureGpu>>() {
+    if D::count() < 2 {
+        eprintln!("skipped: two devices for the code to split the layers across");
+        return;
+    }
+    let model = models()
+        .into_iter()
+        .find(|model| !model.shares_layers())
+        .expect("a made-up mixture whose layers cannot all share every device");
+    let gguf = Gguf::open(&model.path).unwrap();
+    let (shape, tensors) = model.case.describe(&gguf);
+    let devices: Vec<D> = (0..2).map(<D as TestDevice>::open).collect();
+    let options = SessionOptions {
+        model: ModelOptions {
+            part: Options {
+                kv: (CacheFormat::Q8, CacheFormat::Q8),
+                max_rows: 64,
+                logit_rows: 8,
+                window_rows: 8,
+                cells: 512,
+                ..Options::default()
+            },
+            headroom: 512 << 20,
+            spread: Spread::Auto,
+            bounds: None,
+            reserve: Some(0),
+            cpu_workers: Some(2),
+            ..ModelOptions::default()
+        },
+        ram_tier: Some(64 << 20),
+        ..SessionOptions::default()
+    };
+    let mut session = Session::open(&gguf, &shape, &tensors, devices, options)
+        .unwrap_or_else(|e| panic!("{}, {}: {e}", model.label, D::Gpu::NAME));
+    assert!(session.placement().tensor.is_none(), "{}: split by layers", model.label);
+    let trial = session.placement().layers.as_ref().expect("the split by layers is timed");
+    assert!(!trial.times.is_empty(), "{}: no split was timed", model.label);
+    for pair in trial.bounds.windows(2) {
+        assert!(!shape.moe_range(pair[0]..pair[1]).is_empty(), "{:?}", trial.bounds);
+    }
+    let count = shape.experts().count as u32;
+    session.fill(&mut |_| (0..count).collect()).expect("the tiers fill");
+    let tokens = model.tokens(56, 29);
+    let got = read(&mut session, &tokens);
+    let trace = model.case.trace(&gguf, &tokens);
+    let mut off: Vec<f64> = got.iter().zip(&trace.logits).map(|(g, w)| rel_l2(g, w)).collect();
+    off.sort_by(f64::total_cmp);
+    let (median, worst) = (off[off.len() / 2], off[off.len() - 1]);
+    eprintln!(
+        "RES {}, auto split {}: logits within {worst:.2e} of the reference (half within \
+         {median:.2e})",
+        model.label,
+        D::Gpu::NAME
+    );
+    assert!(
+        median < 4e-2 && worst < 2.0 * model.case.logits_within,
+        "{}: median {median:.2e}, worst {worst:.2e}",
+        model.label
+    );
+}
+
 /// Both devices on every layer are refused by name where the model's experts do not allow it, and
 /// left to itself such a model is split by layers.
 #[test]
