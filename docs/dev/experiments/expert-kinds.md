@@ -35,6 +35,45 @@ That is 1.4 MB of code more for class 89 and 2.9 MB for class 120. The server's 
 and 89 with Vulkan grows from 234 to 244 MB. The epilogue is unrolled twice in the many-row kernels,
 which can be undone where it does not pay.
 
+### The bounds, and the kernels with a second form
+
+2026-12-28, dev/0.2 `2f3657fe` against the branch in turn, on an RTX 4070 (class 8.9), a 3060 (8.6)
+and a 5060 Ti (12.0). A layer of Flash-Next's widths with 64 experts of random bytes, each of the 28
+types as gate and up beside a down of Q2_0; the time is that of the whole layer. First every kernel
+with every bound of 2 to 7 blocks a multiprocessor, two rounds (load 1 to 3); then the choice, four
+rounds (load 14 to 18 on the local cards, 1 to 3 on the third; the device's own clock).
+
+How much longer a layer takes than on dev/0.2, in per cent: the median over the types, and in
+brackets the best and the worst.
+
+| Rows | 4070, bounds from the registers alone | 4070, the choice | 3060, bounds from the registers alone | 3060, the choice | 5060 Ti, the choice |
+| --- | --- | --- | --- | --- | --- |
+| 1 | -0.1 (-7.7 to 5.1) | -0.9 (-9.2 to 1.4) | -0.5 (-3.2 to 7.0) | -0.9 (-10.4 to 1.7) | -1.4 (-14.2 to 2.8) |
+| 2 | 0.0 (-3.0 to 2.9) | -0.1 (-2.4 to 2.4) | -0.1 (-3.4 to 3.8) | -0.2 (-3.5 to 0.5) | -0.4 (-24.8 to 0.8) |
+| 4 | -0.1 (-5.0 to 0.5) | -0.2 (-4.6 to 0.2) | -0.3 (-7.2 to 7.2) | -0.7 (-9.5 to 1.1) | -0.2 (-7.1 to 3.7) |
+| 8 | -0.7 (-4.1 to 0.3) | -0.6 (-4.3 to 0.4) | -1.1 (-12.2 to 1.0) | -1.4 (-10.3 to 0.6) | -0.4 (-4.8 to 0.7) |
+| many: 8 | -0.2 (-4.5 to 6.6) | -0.1 (-26.0 to 5.0) | 0.1 (-3.6 to 26.8) | -0.2 (-32.4 to 0.8) | 0.1 (-9.4 to 1.7) |
+| many: 64 | 0.1 (-6.9 to 7.7) | -0.1 (-15.3 to 1.8) | 0.2 (-3.4 to 4.4) | -0.2 (-4.1 to 1.2) | -0.2 (-6.5 to 1.4) |
+| many: 256 | 0.0 (-3.6 to 3.0) | 0.1 (-2.1 to 1.5) | -0.5 (-3.8 to 4.5) | -0.2 (-3.4 to 1.6) | 0.0 (-1.6 to 0.5) |
+| many: 512 | -0.1 (-5.1 to 6.6) | -0.3 (-5.7 to 1.0) | -0.2 (-2.7 to 3.9) | -0.4 (-3.1 to 0.4) | -0.7 (-3.1 to 0.9) |
+
+- **Registers are a hint and no time.** Bounds that kept the blocks of dev/0.2 cost IQ2_XS for few
+  pairs a quarter of its time and Q1_0 on the 3060 27 %.
+- **What no bound mends** was Q6_K for 64 pairs (5.0 and 2.5 % on the 4070 and the 3060), Q8_0 for 16
+  (3.7 and 4.4), Q5_0 (6.4 and 3.9), Q3_K, MXFP4, Q2_K (5.3 on the 5060 Ti), and four more by 2 %:
+  13 kernels of 112. SwiGLU without a clamp has those to itself; they compile to the registers and
+  the spills of dev/0.2 on all three classes.
+- **What is left** above 2 %: IQ4_NL for few pairs on the 4070 (5.0), Q2_K at two rows there (2.4),
+  MXFP4 at four rows on the 5060 Ti (3.7), Q5_1 and Q1_0 at one row there (2.4 and 2.8). None of
+  them is a type of the 35B's files or of Flash-Next's gate and up. Kernels whose code did not
+  change move by 1 to 3 % with their place in the module, so less than that says nothing.
+- Every type gives the same bits as on dev/0.2 on the three cards, in both roles, at 1, 2, 4 and 8
+  rows and on the four tiles.
+
+The 35B itself (UD-IQ3_XXS, one 5060 Ti, greedy, no drafts, `--ram 24G`, load 0.7 to 4.2), dev/0.2 and
+the branch in turn, before the last of these bounds: reading 32K tokens 2348, 2344, 2396 and 2408
+tokens a second, 64K 2659, 2653, 2656 and 2663; writing behind 64K 88.6, 87.9, 87.8 and 87.1.
+
 ### On Vulkan
 
 2026-12-28, the LLM host, `vk_expert_rows_bench` with the machine to itself, dev/0.2 `2f3657fe` and
