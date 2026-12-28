@@ -143,4 +143,23 @@ Not explained: why those nine are spared (their grid, workgroup, LDS and registe
 when a launch pays in its own time too, and why `ares_delta_commit_f32_d128`, which runs at the start of a
 step and outside this window, pays so seldom. Nobody pays while no stream waits in queue 3.
 
+**Measured with the change** (2026-12-28, the same tester's RX 9070 XT, 850eca48, the same model). Four
+servers, each started afresh, three requests each. The decode lines of the step profile, of steps with 3 to
+4.5 rows:
+
+| | lines | one step every, ms: least, middle, most | waits a step for an event still to come |
+| --- | ---: | --- | ---: |
+| one stream, `ARES_TEST_HIP_AHEAD=1` | 20 | 9.56, 10.54, 11.61 | 0.4 to 1.9 |
+| the same with `ARES_TEST_HIP_SIDE_STREAMS=1`, the old way | 21 | 11.08, 11.58, 18.01 | 23.9 to 26.2 |
+| the first again | 23 | 9.47, 10.72, 12.06 | 0.4 to 1.8 |
+| one stream, no switch | 20 | 9.59, 10.82, 12.52 | 0.4 to 1.3 |
+
+- With one stream no line is above 16 ms. The old way had three in a row at 17.7 to 18.0 ms, about 192 steps
+  right after the first prompt.
+- The old way also paid in the last, short step of that prompt: 25.2 ms for 20 rows against 17.2 to 18.3.
+- `ARES_TEST_HIP_AHEAD` stays a test switch: 10.54 and 10.72 ms with it against 10.82 without is within what the
+  two runs with it differ by, and their spread.
+- The slow part of the old way was short here (3.4 s), so the whole answers took about as long on all four.
+  In the runs before it lasted from seconds to minutes.
+
 What was changed for it is in [hip.md](../architecture/hip.md#two-speeds-of-a-step).
