@@ -136,7 +136,7 @@ fn help_json_gives_every_option_as_data() {
         (Some("number"), Some("model"))
     );
     assert_eq!(context["value"], "<TOKENS>");
-    assert!(context["default"].as_str().unwrap().starts_with("the model's own context"));
+    assert!(context["default"].as_str().unwrap().starts_with("the model's default context"));
     assert_eq!(context["group"], "Sequence state.");
     assert!(context["help"].as_str().unwrap().contains("Tokens of sequence state"));
     // A choice, a size, a switch with the spelling that switches it off.

@@ -539,9 +539,10 @@ pub const OPTIONS: &[Opt] = &[
          model's own, with YaRN). A model with full attention holds them in VRAM; one whose attention has an indexer (the qwen4 models) keeps its K and V in RAM inside \
          --ram and its indexer's keys in VRAM. A context whose K and V take more RAM than the \
          default gives them loads with a warning that says what is left for the experts and \
-         the prompt cache [default: the model's own context, as far as VRAM holds it, or the \
-         indexer's keys; with an indexer also as far as RAM holds its K and V beside the tier \
-         of experts, at least half of the free RAM]",
+         the prompt cache [default: the model's default context (262144 for Qwen4 35B-A3B, \
+         131072 for Muse Glimmer 1.5 30B; grown to 65536 per --parallel sequence), or the \
+         model's own, as far as VRAM holds it, or the indexer's keys; with an indexer also as \
+         far as RAM holds its K and V beside the tier of experts, at least half of the free RAM]",
     )
     .heading("Sequence state."),
     Opt::model(
