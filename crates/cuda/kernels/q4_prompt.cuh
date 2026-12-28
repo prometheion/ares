@@ -210,6 +210,12 @@ static __device__ __forceinline__ uint32_t ares_q4_up_value(uint32_t g) {
     return (g & 16) + 4 * (c >> 1) + 2 * db + (c & 1);
 }
 
+// 1 / (1 + e^-x) without the special cases of expf and of an exact division: above 88 it is 1 and
+// below -88 it is 0, as the exact one is to f32.
+static __device__ __forceinline__ float ares_q4_up_sigmoid(float x) {
+    return __fdividef(1.0f, 1.0f + __expf(-x));
+}
+
 // lo16   `rows` rows of `rank` f16 activations (ares_q4_wide_squash)
 // up     hc * n rows of `rank` values of the type T
 // x16    `rows` rows of hc * n f16 activations, the normed streams
@@ -231,6 +237,8 @@ static __device__ __forceinline__ void ares_q4_up_mix_t(const __half* __restrict
     const uint32_t wm = warp & 3, wn = warp >> 2;  // 32 rows of the step by 16 values
     const uint32_t row0 = blockIdx.y * ARES_Q4_UP_ROWS, i0 = blockIdx.x * ARES_Q4_UP_VALUES;
     const uint32_t steps = rank / KC;
+    // A warp without a row of the step decodes weights for the others and multiplies nothing.
+    const bool live = row0 + wm * 32 < rows;
     const size_t lo_pitch = ares_act_f16_pitch(rank), x_pitch = ares_act_f16_pitch(hc * n);
     const size_t up_bytes = static_cast<size_t>(rank / T::BLOCK_VALUES) * T::BLOCK_BYTES;
     uint8_t* const table = ares_dyn_smem + STAGES * Tile::STAGE;
@@ -239,14 +247,21 @@ static __device__ __forceinline__ void ares_q4_up_mix_t(const __half* __restrict
     }
 
     // The rows of the step: 16 bytes a thread and turn, by copies that run beside the products.
+    const __half* from[A_PIECES];
+    uint32_t to[A_PIECES];
+    bool on[A_PIECES];
+#pragma unroll
+    for (int u = 0; u < A_PIECES; u++) {
+        const uint32_t id = tid + u * THREADS, row = id / Tile::CHUNKS, chunk = id % Tile::CHUNKS;
+        on[u] = row0 + row < rows;
+        from[u] = lo16 + (on[u] ? row0 + row : 0) * lo_pitch + chunk * 8;
+        to[u] = Tile::at(row, chunk);
+    }
     auto load_rows = [&](uint32_t step) {
-        uint8_t* const to = ares_dyn_smem + (step % STAGES) * Tile::STAGE;
+        uint8_t* const stage = ares_dyn_smem + (step % STAGES) * Tile::STAGE;
 #pragma unroll
         for (int u = 0; u < A_PIECES; u++) {
-            const uint32_t id = tid + u * THREADS, row = id / Tile::CHUNKS, chunk = id % Tile::CHUNKS;
-            const bool on = row0 + row < rows;
-            const __half* from = lo16 + (on ? row0 + row : 0) * lo_pitch + step * KC + chunk * 8;
-            ares_cp_async16(to + Tile::at(row, chunk), from, on ? 16u : 0u);
+            ares_cp_async16(stage + to[u], from[u] + step * KC, on[u] ? 16u : 0u);
         }
         ares_cp_commit();
     };
@@ -332,25 +347,27 @@ static __device__ __forceinline__ void ares_q4_up_mix_t(const __half* __restrict
         }
         const uint8_t* const a_at = ares_dyn_smem + (step % STAGES) * Tile::STAGE;
         const uint8_t* const b_at = a_at + A_BYTES;
+        if (live) {
 #pragma unroll
-        for (int kk = 0; kk < KC / 16; kk++) {
-            uint32_t a[2][4], b[HC][4];
+            for (int kk = 0; kk < KC / 16; kk++) {
+                uint32_t a[2][4], b[HC][4];
 #pragma unroll
-            for (int mt = 0; mt < 2; mt++) {
-                ares_ldmatrix_x4(a[mt], a_at + Tile::at(wm * 32 + mt * 16 + (lane & 15), kk * 2 + (lane >> 4)));
-            }
-#pragma unroll
-            for (int c = 0; c < HC; c++) {
-                const uint32_t row = c * ARES_Q4_UP_VALUES + wn * 16 + (lane & 7) + ((lane >> 4) << 3);
-                ares_ldmatrix_x4(b[c], b_at + Tile::at(row, kk * 2 + ((lane >> 3) & 1)));
-            }
-#pragma unroll
-            for (int mt = 0; mt < 2; mt++) {
+                for (int mt = 0; mt < 2; mt++) {
+                    ares_ldmatrix_x4(a[mt], a_at + Tile::at(wm * 32 + mt * 16 + (lane & 15), kk * 2 + (lane >> 4)));
+                }
 #pragma unroll
                 for (int c = 0; c < HC; c++) {
+                    const uint32_t row = c * ARES_Q4_UP_VALUES + wn * 16 + (lane & 7) + ((lane >> 4) << 3);
+                    ares_ldmatrix_x4(b[c], b_at + Tile::at(row, kk * 2 + ((lane >> 3) & 1)));
+                }
 #pragma unroll
-                    for (int db = 0; db < 2; db++) {
-                        ares_mma_f16_k16(acc[mt][c][db], a[mt], b[c][db * 2], b[c][db * 2 + 1]);
+                for (int mt = 0; mt < 2; mt++) {
+#pragma unroll
+                    for (int c = 0; c < HC; c++) {
+#pragma unroll
+                        for (int db = 0; db < 2; db++) {
+                            ares_mma_f16_k16(acc[mt][c][db], a[mt], b[c][db * 2], b[c][db * 2 + 1]);
+                        }
                     }
                 }
             }
@@ -360,13 +377,16 @@ static __device__ __forceinline__ void ares_q4_up_mix_t(const __half* __restrict
         }
     }
 
-    // The mean, as ares_q4_mix_quant_of: a lane has four adjacent values of four rows of the step.
+    // The mean, by the formulas of ares_q4_mix_quant_of: a lane has four adjacent values of four
+    // rows of the step. The arithmetic is a fifth of the time of a block, so the divisions are by
+    // reciprocals and the sigmoid is of the fast functions (a few units in the last place of f32,
+    // where the f16 inputs have 13 bits less).
     const float* const lo_factors = reinterpret_cast<const float*>(
         reinterpret_cast<const uint8_t*>(lo16) + ares_act_ds_offset(static_cast<size_t>(rows) * lo_pitch * 2));
     const float* const x_factors = reinterpret_cast<const float*>(
         reinterpret_cast<const uint8_t*>(x16) + ares_act_ds_offset(static_cast<size_t>(rows) * x_pitch * 2));
     const uint32_t g = lane >> 2, q = lane & 3, i = i0 + wn * 16 + 4 * q;
-    const float count = static_cast<float>(hc);
+    const float share = 1.0f / static_cast<float>(hc);
     // A group of 32 values that shares a scale is two warps wide: they exchange their part of its
     // maximum, then of its codes' sum, over the products' shared memory.
     float* const shared = reinterpret_cast<float*>(ares_dyn_smem);
@@ -380,19 +400,25 @@ static __device__ __forceinline__ void ares_q4_up_mix_t(const __half* __restrict
             float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (row < rows) {
                 const float by = lo_factors[row], x_by = x_factors[row];
+                uint2 h[HC];
 #pragma unroll
                 for (uint32_t c = 0; c < HC; c++) {
                     if (c < hc) {
-                        const uint2 h = *reinterpret_cast<const uint2*>(x16 + row * x_pitch + static_cast<size_t>(c) * n + i);
-                        const float2 xa = __half22float2(*reinterpret_cast<const __half2*>(&h.x));
-                        const float2 xb = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
-                        s.x = fmaf(xa.x * x_by, ares_sigmoid(acc[mt][c][0][rh * 2] * by), s.x);
-                        s.y = fmaf(xa.y * x_by, ares_sigmoid(acc[mt][c][0][rh * 2 + 1] * by), s.y);
-                        s.z = fmaf(xb.x * x_by, ares_sigmoid(acc[mt][c][1][rh * 2] * by), s.z);
-                        s.w = fmaf(xb.y * x_by, ares_sigmoid(acc[mt][c][1][rh * 2 + 1] * by), s.w);
+                        h[c] = *reinterpret_cast<const uint2*>(x16 + row * x_pitch + static_cast<size_t>(c) * n + i);
                     }
                 }
-                s = make_float4(s.x / count, s.y / count, s.z / count, s.w / count);
+#pragma unroll
+                for (uint32_t c = 0; c < HC; c++) {
+                    if (c < hc) {
+                        const float2 xa = __half22float2(*reinterpret_cast<const __half2*>(&h[c].x));
+                        const float2 xb = __half22float2(*reinterpret_cast<const __half2*>(&h[c].y));
+                        s.x = fmaf(xa.x * x_by, ares_q4_up_sigmoid(acc[mt][c][0][rh * 2] * by), s.x);
+                        s.y = fmaf(xa.y * x_by, ares_q4_up_sigmoid(acc[mt][c][0][rh * 2 + 1] * by), s.y);
+                        s.z = fmaf(xb.x * x_by, ares_q4_up_sigmoid(acc[mt][c][1][rh * 2] * by), s.z);
+                        s.w = fmaf(xb.y * x_by, ares_q4_up_sigmoid(acc[mt][c][1][rh * 2 + 1] * by), s.w);
+                    }
+                }
+                s = make_float4(s.x * share, s.y * share, s.z * share, s.w * share);
             }
             m[mt][rh] = s;
             float peak = ares_f16_act_max4(s);
@@ -417,10 +443,11 @@ static __device__ __forceinline__ void ares_q4_up_mix_t(const __half* __restrict
             const float d = peak / 127.0f;
             float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
             if (peak != 0.0f) {
-                c0 = roundf(s.x / d);
-                c1 = roundf(s.y / d);
-                c2 = roundf(s.z / d);
-                c3 = roundf(s.w / d);
+                const float inverse = 1.0f / d;
+                c0 = roundf(s.x * inverse);
+                c1 = roundf(s.y * inverse);
+                c2 = roundf(s.z * inverse);
+                c3 = roundf(s.w * inverse);
             }
             scale[mt][rh] = d;
             // Whole numbers of at most 127: their f32 sum is exact in any order.

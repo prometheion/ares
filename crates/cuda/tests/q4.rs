@@ -576,6 +576,9 @@ fn the_up_product_with_the_mean_matches_its_formula() {
                 lo[t * rank..][..rank].iter_mut().for_each(|v| *v *= by.min(2.0));
                 xn[t * d..][..d].iter_mut().for_each(|v| *v *= by);
             }
+            // And one whose gates are hundreds, where a sigmoid is 0 or 1.
+            let far = most - 2;
+            lo[far * rank..][..rank].iter_mut().for_each(|v| *v *= 300.0);
             // The codes, the (scale, scale * sum) pairs and the values of rows `from..to`.
             let parts = |act: &DeviceBuffer, rows: usize| {
                 let at = act::Layout::of((rows * n) as u64);
@@ -633,6 +636,10 @@ fn the_up_product_with_the_mean_matches_its_formula() {
                 worst[0] = worst[0].max(rel_max(&values[t * n..][..n], &want));
                 worst[1] = worst[1].max(rel_max(&apart[t * n..][..n], &want));
             }
+            let of_far = |v: &[f32]| v[far * n..][..n].to_vec();
+            let want: Vec<f64> = of_far(&apart).into_iter().map(f64::from).collect();
+            let off = rel_max(&of_far(&values), &want);
+            assert!(off < 1e-6, "{ty}: a row of far gates {off}");
             report(&format!("up with the mean, {ty} rel_max"), worst[0]);
             assert!(worst[0] <= worst[1] * 1.01 + 1e-7, "{ty}: {worst:?} (itself, apart)");
             assert!(worst[0] < 5e-3, "{ty}: {worst:?}");
