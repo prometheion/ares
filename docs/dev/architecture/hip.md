@@ -310,7 +310,9 @@ compiler's first error. It fails only where `ARES_HIP_ARCHS` or `HIPCXX` asked f
   do not keep the same arrays in registers. After a change to a kernel look at the scratch memory of
   both: `.private_segment_fixed_size` in `llvm-readelf --notes`. A choice between two registers of a
   vector, and an array of HIP's `uint4`, are what went wrong so far.
-- **Release binaries** have no AMD kernels: the release workflow has no ROCm.
+- **The release binary** has AMD's kernels: its workflow fetches the compiler of ROCm 7.2.4
+  (`tools/rocm-compiler.sh`) and names the targets, so a build that cannot make them fails. CI builds
+  the same ones on every change (`AMD kernels` in `build.yml`).
 
 ## The host and the kernels agree
 

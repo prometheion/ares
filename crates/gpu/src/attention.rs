@@ -212,11 +212,14 @@ pub trait Plan<B: Gpu>: Clone + Send + std::fmt::Debug {
     fn state_slots(&self) -> u32;
     /// The bytes of its arrays as the kernels read them.
     fn bytes(&self) -> u64;
-    /// Writes the arrays into `dst` (at least [`Plan::bytes`]).
+    /// The bytes of them the host writes and a step sends, from their start: all, or what lies
+    /// in front of the ranges the device writes ([`Plan::listed`]).
+    fn written(&self) -> u64;
+    /// Writes the arrays into `dst` (at least [`Plan::written`]).
     fn write(&self, dst: &mut [u8]);
-    /// Where [`Plan::write`] puts the items and the ranges of cells: what a plan of
-    /// device-made lists ([`Plan::listed`]) has the selection write its lists into and hand
-    /// them over to, as offsets from where the arrays are.
+    /// Where the items and the ranges of cells lie: what a plan of device-made lists
+    /// ([`Plan::listed`]) has the selection hand its lists over to and write them into, as
+    /// offsets from where the arrays are.
     fn list_arrays(&self) -> (u64, u64);
     /// The arrays in a buffer of their own on `device`.
     fn upload(&self, device: &B::Device) -> Result<B::PlanBuffers>;
@@ -278,7 +281,7 @@ macro_rules! listed_plan {
             let mut plan = $backend::Plan {
                 rows: vec![AttnRow::default(); n_rows as usize],
                 row_ids: (0..n_rows).collect(),
-                ranges: vec![0; (n_rows * cap * 3) as usize],
+                device_ranges: (n_rows * cap * 3) as usize,
                 needs_merge: true,
                 ..$backend::Plan::default()
             };
@@ -369,7 +372,15 @@ mod tests {
         assert_eq!(hands, vk_hands);
         assert_eq!(cuda.state_slots, 10);
         assert_eq!(cuda.state_slots, vulkan.state_slots);
-        assert_eq!((cuda.ranges.len(), cuda.row_ids.len()), (45, 3));
+        assert_eq!((cuda.ranges.len(), cuda.device_ranges, cuda.row_ids.len()), (0, 45, 3));
+        // The ranges are the device's: behind all the host writes, and not in its bytes.
+        let layout = cuda.layout();
+        assert_eq!(layout.ranges, layout.written);
+        assert_eq!(layout.bytes, layout.written + 45 * 4 + 12);
+        assert_eq!(format!("{layout:?}"), format!("{:?}", vulkan.layout()));
+        let mut bytes = vec![0xa5u8; layout.written as usize];
+        cuda.write(&mut bytes);
+        assert_eq!(bytes[layout.row_ids as usize + 8..][..4], 2u32.to_le_bytes());
         assert_eq!(format!("{:?}", cuda.items), format!("{:?}", vulkan.items));
         assert_eq!(format!("{:?}", cuda.rows), format!("{:?}", vulkan.rows));
         // Converted pieces first (one launch), then the exact ones (another), two KV heads each.

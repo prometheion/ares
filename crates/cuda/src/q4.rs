@@ -147,9 +147,10 @@ const SELECT_REG_PER: u32 = 32;
 /// The blocks of a chunk of a long row at most (`Q4_SEL_CHUNK`): what a block of
 /// [`SELECT_MANY_THREADS`] holds in registers (#300).
 const SELECT_CHUNK: u32 = SELECT_MANY_THREADS * SELECT_REG_PER;
-/// The most blocks a row takes for which long rows are picked by chunks: a chunk's candidates,
-/// twice that many words with their numbers, are written over the start of its scores.
-const SELECT_CHUNK_PICKS: u32 = 1024;
+/// The most blocks a row takes for which long rows are picked by chunks (`Q4_SEL_CHUNK_PICKS`): a
+/// chunk's candidates, twice that many words with their numbers, are written over the start of
+/// its scores.
+const SELECT_CHUNK_PICKS: u32 = 2048;
 /// The widest key of the indexer ([`IndexerShape::key_dim`]): a head is staged in shared memory
 /// by the window.
 pub const INDEXER_MAX_KEY_DIM: u32 = 256;
@@ -184,6 +185,39 @@ impl KeyFormat {
         match self {
             KeyFormat::F32 => 4,
             KeyFormat::F16 => 2,
+        }
+    }
+}
+
+/// The norm of an indexer's query heads and of its keys ([`Q4Kernels::indexer_window`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum IndexNorm {
+    /// `x / rms(x) * w`, the epsilon under the root.
+    Rms(f32),
+    /// `(x - mean) / sqrt(variance + eps) * w + b`: the biases lie directly behind the weights.
+    Layer(f32),
+}
+
+impl IndexNorm {
+    pub const fn eps(self) -> f32 {
+        match self {
+            IndexNorm::Rms(eps) | IndexNorm::Layer(eps) => eps,
+        }
+    }
+
+    /// The f32 values its tensor has for `n` values of `x`.
+    pub const fn values(self, n: usize) -> usize {
+        match self {
+            IndexNorm::Rms(_) => n,
+            IndexNorm::Layer(_) => 2 * n,
+        }
+    }
+
+    /// Its bit in the configuration word of the window.
+    const fn config(self) -> u64 {
+        match self {
+            IndexNorm::Rms(_) => 0,
+            IndexNorm::Layer(_) => 1 << 52,
         }
     }
 }
@@ -233,8 +267,12 @@ impl IndexerShape {
 
     /// The f32 values of the carried state of one sequence slot and layer:
     /// the raw keys of the cells of the unfinished block (`block - 1` of
-    /// them at most), then the rotation of its first cell.
+    /// them at most), then the rotation of its first cell. None with blocks of one cell, which
+    /// are never unfinished: [`Q4Kernels::indexer_commit`] does nothing then.
     pub const fn carry_len(&self) -> u64 {
+        if self.block == 1 {
+            return 0;
+        }
         (self.block as u64 - 1) * self.key_dim as u64 + self.rope_dim as u64
     }
 
@@ -243,6 +281,12 @@ impl IndexerShape {
     /// times: the capacity [`Q4Kernels::select`] needs per row.
     pub const fn max_ranges(&self, kind_changes: u32) -> u32 {
         self.top_k / self.block + 2 + kind_changes
+    }
+
+    /// The most blocks a row past the dense limit takes, one that gives only part of its cells
+    /// among them.
+    const fn most_picks(&self) -> u32 {
+        self.dense_limit().div_ceil(self.block)
     }
 
     fn config(&self, format: KeyFormat) -> u64 {
@@ -430,9 +474,14 @@ pub struct Q4Kernels {
     block_scores: Function,
     block_scores_row: Function,
     block_scores_wide: Function,
+    /// The three above for rows with a weight for each head.
+    block_scores_weighted: Function,
+    block_scores_row_weighted: Function,
+    block_scores_wide_weighted: Function,
     select: Function,
     select_many: Function,
     select_chunks: Function,
+    select_round: Function,
     select_merge: Function,
     hand_over: Function,
     ngram_decode: Function,
@@ -501,9 +550,13 @@ impl Q4Kernels {
             block_scores: module.function("ares_q4_block_scores")?,
             block_scores_row: module.function("ares_q4_block_scores_row")?,
             block_scores_wide: module.function("ares_q4_block_scores_wide")?,
+            block_scores_weighted: module.function("ares_q4_block_scores_weighted")?,
+            block_scores_row_weighted: module.function("ares_q4_block_scores_row_weighted")?,
+            block_scores_wide_weighted: module.function("ares_q4_block_scores_wide_weighted")?,
             select: module.function("ares_q4_select")?,
             select_many: module.function("ares_q4_select_many")?,
             select_chunks: module.function("ares_q4_select_chunks")?,
+            select_round: module.function("ares_q4_select_round")?,
             select_merge: module.function("ares_q4_select_merge")?,
             hand_over: module.function("ares_q4_hand_over")?,
             ngram_decode: module.function("ares_q4_ngram_decode")?,
@@ -1082,6 +1135,9 @@ impl Q4Kernels {
     /// - `attn_rows`: the attention plan's rows ([`AttnRow`] per row of the step).
     /// - `iq` `[row][n_head][key_dim]` and `raw` `[row][key_dim]`: the two
     ///   projections. `u_out` like `iq`; in place is allowed.
+    /// - `norm`: the norm of the queries and the keys, whose tensors are `q_norm` and `k_norm`.
+    /// - `iq` may be `None`: the queries are finished, or no row reads its own; then `q_norm` and
+    ///   `u_out` are not read or written.
     /// - `rope`: the table of `LayerKernels::rope_table` for `shape.rope_dim`.
     /// - `carry`: the carried state, `carry_stride` f32 per sequence slot
     ///   (at least [`IndexerShape::carry_len`]).
@@ -1101,9 +1157,9 @@ impl Q4Kernels {
         dims: StepDims,
         shape: IndexerShape,
         format: KeyFormat,
-        eps: f32,
+        norm: IndexNorm,
         attn_rows: DevicePtr,
-        iq: DevicePtr,
+        iq: Option<DevicePtr>,
         raw: DevicePtr,
         q_norm: DevicePtr,
         k_norm: DevicePtr,
@@ -1125,18 +1181,19 @@ impl Q4Kernels {
                 ),
             ));
         }
-        if dims.n_rows == 0 {
-            return Ok(());
-        }
         let max_new_blocks = dims.max_seg_rows.div_ceil(shape.block);
-        let items = u64::from(dims.n_rows) * u64::from(shape.n_head)
-            + u64::from(dims.n_segs) * u64::from(max_new_blocks);
+        let queries = if iq.is_some() { u64::from(dims.n_rows) } else { 0 };
+        let items =
+            queries * u64::from(shape.n_head) + u64::from(dims.n_segs) * u64::from(max_new_blocks);
         let blocks = u32::try_from(items.div_ceil(8))
             .map_err(|_| invalid("indexer", "too many rows".into()))?;
+        if dims.n_rows == 0 || blocks == 0 {
+            return Ok(());
+        }
         let args = Args::new()
             .ptr(step)
             .ptr(attn_rows)
-            .ptr(iq)
+            .ptr(iq.unwrap_or(DevicePtr::NULL))
             .ptr(raw)
             .ptr(q_norm)
             .ptr(k_norm)
@@ -1146,8 +1203,8 @@ impl Q4Kernels {
             .u64(carry_stride)
             .ptr(key_table)
             .ptr(key_pool)
-            .u64(shape.config(format))
-            .f32(eps)
+            .u64(shape.config(format) | norm.config())
+            .f32(norm.eps())
             .u32(max_new_blocks.max(1));
         // SAFETY: the argument list matches ares_q4_indexer_window.
         unsafe { self.indexer_window.launch(stream, [blocks, 1, 1], [256, 1, 1], 0, args) }
@@ -1178,7 +1235,7 @@ impl Q4Kernels {
     ) -> Result<()> {
         shape.check()?;
         check_all_aligned("indexer", &[carry], 8)?;
-        if dims.n_segs == 0 {
+        if dims.n_segs == 0 || shape.block == 1 {
             return Ok(());
         }
         let args = Args::new()
@@ -1202,6 +1259,10 @@ impl Q4Kernels {
     /// distance between the rows in `scores` and at least the blocks of the
     /// longest row.
     ///
+    /// `weights` (`[row][n_head]` f32, for the rows of the step like `u`) says how much each head
+    /// of a row counts, with a sign: `sum_e w[row0 + i][e] * max(0, u[row0 + i][e] . P[j])`.
+    /// `None`: every head counts 1.
+    ///
     /// Consecutive rows of one sequence (a draft window's, a prompt's) are scored up to four
     /// at a time from one read of each key; the scores are those of one row at a time, bit for
     /// bit.
@@ -1211,7 +1272,7 @@ impl Q4Kernels {
     ///
     /// # Safety
     ///
-    /// `attn_rows` and `u` (`[row][n_head][key_dim]` f32) must cover the rows
+    /// `attn_rows`, `u` (`[row][n_head][key_dim]` f32) and `weights` must cover the rows
     /// of the launch, `scores` `n_rows * max_blocks` f32, and the key table
     /// and pool every block the rows see, on the stream's device.
     #[allow(clippy::too_many_arguments)]
@@ -1222,6 +1283,7 @@ impl Q4Kernels {
         format: KeyFormat,
         attn_rows: DevicePtr,
         u: DevicePtr,
+        weights: Option<DevicePtr>,
         key_table: DevicePtr,
         key_pool: DevicePtr,
         scores: DevicePtr,
@@ -1258,6 +1320,7 @@ impl Q4Kernels {
         let mut args = Args::new()
             .ptr(attn_rows)
             .ptr(u)
+            .ptr(weights.unwrap_or(DevicePtr::NULL))
             .ptr(key_table)
             .ptr(key_pool)
             .ptr(scores)
@@ -1270,16 +1333,24 @@ impl Q4Kernels {
         let grid = [max_blocks.div_ceil(span), groups, 1];
         if wide {
             args = args.u32(group);
-            // SAFETY: the argument list matches ares_q4_block_scores_wide; the queries of
-            // `group` rows take at most 32 KiB, or one row's at most 32 KiB by `check`.
-            unsafe {
-                self.block_scores_wide.launch(stream, grid, [256, 1, 1], group * staged, args)
-            }
+            let function = match weights {
+                Some(_) => &self.block_scores_wide_weighted,
+                None => &self.block_scores_wide,
+            };
+            // SAFETY: the argument list matches ares_q4_block_scores_wide and its weighted form;
+            // the queries of `group` rows take at most 32 KiB, or one row's at most 32 KiB by
+            // `check`.
+            unsafe { function.launch(stream, grid, [256, 1, 1], group * staged, args) }
         } else {
             // One row alone takes the kernel with one row's queries in registers, which holds
             // more threads on a multiprocessor.
-            let function = if group == 1 { &self.block_scores_row } else { &self.block_scores };
-            // SAFETY: the argument list matches ares_q4_block_scores and _row.
+            let function = match (group, weights) {
+                (1, None) => &self.block_scores_row,
+                (1, Some(_)) => &self.block_scores_row_weighted,
+                (_, None) => &self.block_scores,
+                (_, Some(_)) => &self.block_scores_weighted,
+            };
+            // SAFETY: the argument list matches ares_q4_block_scores and its forms.
             unsafe { function.launch(stream, grid, [256, 1, 1], 0, args) }
         }
     }
@@ -1304,10 +1375,9 @@ impl Q4Kernels {
     ///
     /// A row within the dense limit gets all its cells; its scores are not read.
     ///
-    /// The scores are used up: in a launch of no more rows than the device has multiprocessors
-    /// and a stride past 32 768 blocks, a row of more than 32 768 blocks is picked in chunks of
-    /// its blocks on blocks of threads of their own, and each chunk's best blocks are written
-    /// over the start of its scores (#300). Score the rows again before another selection.
+    /// The scores are used up: a row of more than 32 768 blocks is picked in chunks of its blocks
+    /// on blocks of threads of their own, and each chunk's best blocks are written over the start
+    /// of its scores (#300). Score the rows again before another selection.
     ///
     /// # Safety
     ///
@@ -1358,33 +1428,46 @@ impl Q4Kernels {
         // The histograms of the radix passes, 256 words per warp, and after them the list of a
         // row's picks, in the same shared memory: at most 32 KiB.
         let shared = |threads: u32| (threads / 32 * 256).max(shape.top_k / shape.block + 2) * 4;
-        // Past what a block of 1024 threads holds in registers, the scores of a few rows were
-        // read again from memory on each of the radix passes, by one multiprocessor a row: 133 us
-        // for a row of 786 432 cells on an RTX 4070 (#300). Such rows are picked in chunks of
-        // 8192 blocks first, a block of 256 threads each, and then among the chunks' picks by a
-        // block of 1024 threads, which picks a shorter row of the launch as before.
-        let picks = shape.top_k / shape.block + 1;
-        if few && score_stride > SELECT_THREADS * SELECT_REG_PER && picks <= SELECT_CHUNK_PICKS {
-            let chunks = score_stride.div_ceil(SELECT_CHUNK);
-            let chunk_args = Args::new()
-                .ptr(attn_rows)
-                .ptr(scores)
-                .u64(shape.config(KeyFormat::F32))
-                .u32(row0)
-                .u32(score_stride)
-                .u32(shape.top_k)
-                .u32(rule as u32);
+        // Past what a block of 1024 threads holds in registers, the scores of a row were read
+        // again from memory on each of the radix passes, by one multiprocessor a row: 133 us for
+        // a row of 786 432 cells on an RTX 4070 (#300). Such rows are picked in chunks of 8192
+        // blocks first, a block of 256 threads each, and then among the chunks' picks by a block
+        // of 1024 threads, which picks a shorter row of the launch as before. The rows of a
+        // prompt too: 64 of 524 288 cells took a block of 256 threads each 285 us, in chunks 145.
+        let picks = shape.most_picks();
+        let held = SELECT_THREADS * SELECT_REG_PER;
+        if score_stride > held && picks <= SELECT_CHUNK_PICKS {
             let threads = SELECT_MANY_THREADS;
-            // SAFETY: the argument list matches ares_q4_select_chunks; every row's chunks are
-            // within its stride of the scores.
-            unsafe {
-                self.select_chunks.launch(
-                    stream,
-                    [chunks, n_rows, 1],
-                    [threads, 1, 1],
-                    shared(threads),
-                    chunk_args,
-                )?;
+            let mut chunks = score_stride.div_ceil(SELECT_CHUNK);
+            let mut round = 0;
+            loop {
+                let mut chunk_args = Args::new()
+                    .ptr(attn_rows)
+                    .ptr(scores)
+                    .u64(shape.config(KeyFormat::F32))
+                    .u32(row0)
+                    .u32(score_stride)
+                    .u32(shape.top_k)
+                    .u32(rule as u32);
+                let function = if round == 0 {
+                    &self.select_chunks
+                } else {
+                    chunk_args = chunk_args.u32(round);
+                    &self.select_round
+                };
+                let grid = [chunks, n_rows, 1];
+                // SAFETY: the argument lists match ares_q4_select_chunks and _round; every row's
+                // chunks are within its stride of the scores.
+                unsafe {
+                    function.launch(stream, grid, [threads, 1, 1], shared(threads), chunk_args)?;
+                }
+                // The merge holds what the chunks left in registers, or a round picks among the
+                // candidates of neighbouring chunks first (2048 picks past 131 072 blocks).
+                if chunks * picks <= held {
+                    break;
+                }
+                chunks = chunks.div_ceil(SELECT_CHUNK / picks);
+                round += 1;
             }
             let threads = SELECT_THREADS;
             // SAFETY: the argument list matches ares_q4_select_merge.

@@ -15,11 +15,10 @@
 //! - attention of every patch of a window over every patch of it, no mask: the whole image for
 //!   Qwen's towers, windows of it for Muse Glimmer's sparse layers
 //!   (`shaders/tower_attention_tile.glsl`);
-//! - for Muse Glimmer: the layer norm in place that starts its residual, the exact (erf) GELU,
-//!   the learned positions at each patch's place, the 2D rotation of query and key from three
-//!   separate products, and a gather of rows (`shaders/tower_norm_f32.comp`,
-//!   `tower_gelu_erf_f16.comp`, `tower_positions_at.comp`, `tower_rotate_planes.comp`,
-//!   `tower_gather.comp`).
+//! - for Muse Glimmer: the exact (erf) GELU, the learned positions at each patch's place, the 2D
+//!   rotation of query and key from three separate products, and a gather of rows
+//!   (`shaders/tower_gelu_erf_f16.comp`, `tower_positions_at.comp`, `tower_rotate_planes.comp`,
+//!   `tower_gather.comp`). The layer norm that starts its residual is the shared kernels'.
 //!
 //! Qwen's patches are in the merger's order (the 2 x 2 groups row by row, inside a group (0,0),
 //! (0,1), (1,0), (1,1)); Muse Glimmer's in the order of its windows, with each patch's place in
@@ -210,7 +209,6 @@ pub struct TowerKernels {
     positions: Arc<Lazy>,
     rotate_heads: Arc<Lazy>,
     angles: Arc<Lazy>,
-    norm_f32: Arc<Lazy>,
     gelu_erf_f16: Arc<Lazy>,
     positions_at: Arc<Lazy>,
     rotate_planes: Arc<Lazy>,
@@ -255,7 +253,6 @@ impl TowerKernels {
             positions: lazy("tower_positions")?,
             rotate_heads: lazy("tower_rotate_heads")?,
             angles: lazy("tower_angles")?,
-            norm_f32: lazy("tower_norm_f32")?,
             gelu_erf_f16: lazy("tower_gelu_erf_f16")?,
             positions_at: lazy("tower_positions_at")?,
             rotate_planes: lazy("tower_rotate_planes")?,
@@ -395,7 +392,6 @@ impl TowerKernels {
             &self.place,
             &self.positions,
             &self.rotate_heads,
-            &self.norm_f32,
             &self.gelu_erf_f16,
             &self.positions_at,
             &self.rotate_planes,
@@ -691,41 +687,6 @@ impl TowerKernels {
             .f32(step);
         // SAFETY: the argument list matches tower_rotate_heads.comp.
         unsafe { self.rotate_heads.get()?.launch(stream, self.grid(n_rows), args) }
-    }
-
-    /// Layer norm of `n_rows` rows of `n` f32 values in place:
-    /// `(x - mean) / sqrt(variance + eps) * weight + bias`, the mean and variance in f32. Muse
-    /// Glimmer's norm before its blocks (`v.pre_ln`), whose output is the residual. `n` a
-    /// multiple of 4.
-    ///
-    /// # Safety
-    ///
-    /// On the stream's device and alive until the launch has run: `x` must address
-    /// `n_rows * n` f32 values and `weight` and `bias` `n` each.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn norm_f32(
-        &self,
-        stream: &Stream,
-        x: DevicePtr,
-        weight: DevicePtr,
-        bias: DevicePtr,
-        n: u32,
-        n_rows: u32,
-        eps: f32,
-    ) -> Result<()> {
-        if n == 0 || !n.is_multiple_of(4) || n.checked_mul(n_rows).is_none() {
-            return Err(invalid(
-                "tower norm",
-                format!("{n_rows} rows of {n} values: n a multiple of 4"),
-            ));
-        }
-        if n_rows == 0 {
-            return Ok(());
-        }
-        let args = Args::new().ptr(x).ptr(weight).ptr(bias).u32(n).u32(n_rows).f32(eps);
-        // SAFETY: the argument list matches tower_norm_f32.comp; the ranges are the caller's
-        // guarantee.
-        unsafe { self.norm_f32.get()?.launch(stream, self.grid(n_rows), args) }
     }
 
     /// The exact GELU, `0.5 x (1 + erf(x / sqrt 2))`, of `y + bias` for `n_rows` rows of `n`

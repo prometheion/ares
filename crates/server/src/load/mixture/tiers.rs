@@ -46,7 +46,7 @@ pub(super) const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 /// stores, which take only directories), otherwise in the user's cache
 /// directory (`$XDG_CACHE_HOME/ares`, `~/.cache/ares`). `None` when the user
 /// has neither.
-pub(super) fn profile_dir(options: &LoadOptions) -> Option<PathBuf> {
+pub(in crate::load) fn profile_dir(options: &LoadOptions) -> Option<PathBuf> {
     if let Some(dir) = &options.cache {
         return Some(dir.clone());
     }

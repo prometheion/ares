@@ -64,7 +64,8 @@ use crate::models::Site;
 use crate::plan::{
     self, Backend, CELLS_PER_PAGE, DEFAULT_PARALLEL, DraftDevice, Drafter, LoadOptions, SplitKind,
 };
-use tiers::{fill_tiers, log_expert_costs, profile_dir};
+pub(in crate::load) use tiers::profile_dir;
+use tiers::{fill_tiers, log_expert_costs};
 use watch::{watch_drafts, watch_reads};
 
 /// The most rows of a step that generates (the newest token of every sequence and the drafts
@@ -363,6 +364,7 @@ impl Pipeline for MixtureLoad<'_> {
                 window,
                 drafts,
                 rows: (own_rows, max_rows, pass_rows),
+                every_layer: placement.tensor.is_some(),
                 _backend: PhantomData,
             },
             model,
@@ -395,6 +397,8 @@ struct MixturePlaced<'a, B> {
     /// The rows of a step in the memory the parts keep, the most rows of a step, and the rows
     /// of a pass ([`log_steps_taken`]).
     rows: (u32, u32, u32),
+    /// Whether every device holds a part of every layer, as the placement says.
+    every_layer: bool,
     _backend: PhantomData<B>,
 }
 
@@ -508,7 +512,11 @@ impl<B: MixtureGpu> Placed for MixturePlaced<'_, B> {
         let gone = model.gone();
         let booking = Booking::of(&self.held, budget.lockable());
         let loaded = Loaded::new(runtime, self.name, self.held, budget.takes(self.site));
-        Ok(loaded.waiting_for(gone).booking(booking))
+        Ok(loaded
+            .waiting_for(gone)
+            .booking(booking)
+            .on_every_layer(self.every_layer)
+            .reading_the_drive(model.passes_read_the_drive()))
     }
 }
 
@@ -1451,13 +1459,18 @@ impl<B: MixtureGpu> Planning<'_, B> {
                 room,
                 slots: worth::Curve::of(&only),
             });
-            // A copy of a far block (#318): its K and V of every layer, and the state beside.
-            let block = u64::from(indexer_of(config).block.max(1) as u32);
+            // A copy of a far block (#318): its K and V of every layer, and the state beside. The
+            // blocks have their own cells, however few the indexer picks at a time.
+            let copy_cells = ares_cuda::FAR_BLOCK_CELLS;
             let slot_bytes = u64::from(layers)
-                * (price.layer_bytes * block / u64::from(plan::CELLS_PER_PAGE) + FAR_SLOT_STATE);
+                * (price.layer_bytes * u64::from(copy_cells) / u64::from(plan::CELLS_PER_PAGE)
+                    + FAR_SLOT_STATE);
+            let cell_bytes = price.layer_bytes as f64 / f64::from(plan::CELLS_PER_PAGE);
             copies.push(price.far_blocks.then_some(worth::FarCopies {
                 kv: kv_pages,
-                block_cells: block as u32,
+                pick_cells: indexer_of(config).block.max(1) as u32,
+                copy_cells,
+                link_cell: price.upload * cell_bytes / expert.max(1) as f64,
                 slot_bytes,
                 kept: worth::FAR_KEPT,
                 sequences: self.asked.parallel,
@@ -1524,7 +1537,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
                      a row reads are taken as kept from the step before), their VRAM as slots \
                      {:.1} us; with them {} near pages pay instead of {before}",
                     far_choice.slots,
-                    far[0].copies.block_cells,
+                    far[0].copies.copy_cells,
                     join(bytes.iter().map(|b| Bytes(*b).to_string()), " and "),
                     far_choice.gain * 1e6,
                     worth::FAR_KEPT * 100.0,
