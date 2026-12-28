@@ -336,7 +336,7 @@ impl Pipeline for MixtureLoad<'_> {
             pages,
             longest,
             parallel,
-            config.default_context,
+            context.default_line.as_deref(),
         );
         log_drafting(&asked, draft_held.as_ref());
         for ((plan, h), per_page) in placement.devices.iter().zip(&held).zip(&page_bytes) {
@@ -904,6 +904,8 @@ struct Context {
     far_page: u64,
     /// Why, for the log.
     why: String,
+    /// The load's line about the model's default context, where it has one.
+    default_line: Option<String>,
     /// The spread with the split a trial placement measured pinned.
     spread: Spread,
     /// The bounds of a split by layers the trial placement measured (`Placement::layers`),
@@ -1100,6 +1102,9 @@ impl<B: MixtureGpu> Planning<'_, B> {
     fn context(&self, config: &Shape, spread: Spread) -> Result<Context, LoadError> {
         let parallel = self.asked.parallel;
         let model_context = self.model_context;
+        let (asked, wish, wanted, share) = self.wanted_context(config);
+        let context = asked.unwrap_or(wish.tokens);
+        let longest = self.near_longest(wish);
         let trial = TRIAL_CONTEXT.min(model_context);
         let gguf = self.options.open_model()?;
         let kind = plan::AttentionKind::of(&gguf);
@@ -1150,11 +1155,6 @@ impl<B: MixtureGpu> Planning<'_, B> {
             None => 0,
         };
         let far_page = parts.iter().map(|(kv, _)| kv).sum::<u64>() + block;
-        let asked = self.options.context;
-        let wished = plan::default_wish(model_context, config.default_context, parallel);
-        let context = asked.unwrap_or(wished);
-        let wanted = plan::pool_pages(context, parallel);
-        let share = if asked.is_some() { 1 } else { plan::KEYS_SHARE };
         let mtp = self.asked.mtp.as_ref().map(|(_, file)| file);
         let ram_of = |near| {
             kv_ram(
@@ -1186,7 +1186,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             &placement,
             (&slots, &floors),
             &parts,
-            (wanted, share),
+            (wanted, share, longest),
             (held, heat.as_ref()),
         );
         // The pool of K/V and keys is one buffer a device, under its largest (#322): the near
@@ -1209,14 +1209,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
             .map(|((floor, (kv, _)), copies)| floor + kv * u64::from(near) + copies)
             .collect();
         let fit = plan::key_pages(&slots, &near_floors, &parts, share).min(in_buffer);
-        let plan = plan::ContextPlan::new(
-            asked,
-            model_context,
-            config.default_context,
-            fit,
-            parallel,
-            Some(ram),
-        );
+        let plan = plan::ContextPlan::new(asked, wish, fit, parallel, Some(ram));
         let all = plan::pool_pages(plan.context(), parallel);
         let numbers = || {
             join(
@@ -1341,9 +1334,28 @@ impl<B: MixtureGpu> Planning<'_, B> {
             far_most,
             far_page,
             why: plan.why(),
+            default_line: plan.default_line(),
             spread,
             bounds: placement.layers.as_ref().map(|trial| trial.bounds.clone()),
         })
+    }
+
+    /// The context asked (`--context`) or wished when none was named: the asked
+    /// value, the wish, the pages of all sequences, and the keys' share.
+    fn wanted_context(&self, config: &Shape) -> (Option<u32>, plan::Wish, u32, u64) {
+        let asked = self.options.context;
+        let wish =
+            plan::default_wish(self.model_context, config.default_context, self.options.parallel);
+        let tokens = asked.unwrap_or(wish.tokens);
+        let pages = plan::pool_pages(tokens, self.asked.parallel);
+        let share = if asked.is_some() { 1 } else { plan::KEYS_SHARE };
+        (asked, wish, pages, share)
+    }
+
+    /// The longest sequence the near-page weighing uses: the context asked or
+    /// wished, or less where one request holds less than the pool.
+    fn near_longest(&self, wish: plan::Wish) -> u32 {
+        self.options.context.unwrap_or(wish.tokens).min(self.longest_request)
     }
 
     /// The first pages of K and V that stay in VRAM, by value per byte (#211,
@@ -1367,7 +1379,7 @@ impl<B: MixtureGpu> Planning<'_, B> {
         placement: &Placement,
         (slots, floors): (&[u64], &[u64]),
         parts: &[(u64, u64)],
-        (wanted, share): (u32, u64),
+        (wanted, share, longest): (u32, u64, u32),
         (held, heat): (f64, Option<&ExpertProfile>),
     ) -> NearPlan {
         let experts: u64 = placement.devices.iter().map(|d| d.experts).sum();
@@ -1494,9 +1506,6 @@ impl<B: MixtureGpu> Planning<'_, B> {
         // sequence, the context or less where one request holds less than the pool, with the
         // near pages chosen without them, which they only shorten. With them a near page spares
         // only the reads they miss.
-        let wished =
-            plan::default_wish(self.model_context, config.default_context, self.asked.parallel);
-        let longest = self.options.context.unwrap_or(wished).min(self.longest_request);
         let far = copies
             .iter()
             .zip(&devices)
@@ -2122,12 +2131,12 @@ pub(super) fn outlook(
     let floors = slot_floors(&config, &placement);
     let share = if options.context.is_some() { 1 } else { plan::KEYS_SHARE };
     let fit = plan::key_pages(&slots, &floors, &parts, share);
-    let wished = plan::default_wish(model_context, config.default_context, parallel);
+    let wish = plan::default_wish(model_context, config.default_context, options.parallel);
     // Without a limit named the outlook knows no RAM of the machine it describes: the keys in
     // VRAM alone bound its context.
     let ram = options.ram.map(|_| {
         let per_page = parts.iter().map(|(kv, _)| kv).sum();
-        let context = options.context.unwrap_or(wished);
+        let context = options.context.unwrap_or(wish.tokens);
         // The drafters' files are not open here: the MTP block's experts count in
         // `drafter_bytes` alone.
         // The outlook measures nothing: page 0 alone is near, the most slots a load can have.
@@ -2144,14 +2153,7 @@ pub(super) fn outlook(
         )
     });
     let ram = ram.transpose()?;
-    let context = plan::ContextPlan::new(
-        options.context,
-        model_context,
-        config.default_context,
-        fit,
-        parallel,
-        ram,
-    );
+    let context = plan::ContextPlan::new(options.context, wish, fit, parallel, ram);
     let all = plan::pool_pages(context.context(), parallel);
     if options.context.is_some_and(|_| fit < all) || context.too_short().is_some() {
         return Err(LoadError::NoRoom(

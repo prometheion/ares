@@ -213,6 +213,14 @@ pub struct Config {
     pub ngram: Option<Lookup>,
 }
 
+/// The default context of a `qwen4exp` model whose file gives `n_ctx` and
+/// whether its layers are dense: Qwen4 35B-A3B's 262144 tokens when the file
+/// says 1048576 and its layers have experts; none for Flash-Next (262144) or a
+/// dense Qwen4.
+fn default_context(n_ctx: usize, dense: bool) -> Option<u32> {
+    (n_ctx == 1_048_576 && !dense).then_some(262_144)
+}
+
 impl Config {
     /// Reads and checks the configuration of the model in `gguf`.
     pub fn from_gguf(gguf: &Gguf) -> Result<Self> {
@@ -378,11 +386,7 @@ impl Config {
             mixer_rank: keys.uint("hyper_connection.low_rank")?,
             n_vocab: 0,
             n_ctx,
-            // Qwen4 35B-A3B's files name `qwen4exp.context_length` 1048576 and
-            // take the measured default of 262144 tokens; Qwen3.8 Flash-Next's
-            // files name 262144 and keep the model's own context. The key
-            // `context_length` tells the two apart.
-            default_context: (n_ctx == 1_048_576).then_some(262_144),
+            default_context: None,
             rms_eps: keys.float("attention.layer_norm_rms_epsilon")?,
             attention_layers,
             attention: Attention {
@@ -413,6 +417,13 @@ impl Config {
             ngram: None,
         };
         Self::feed_forward(&keys, &mut config, block_count)?;
+        // Qwen4 35B-A3B's files name `qwen4exp.context_length` 1048576 and take
+        // the measured default of 262144 tokens; Qwen3.8 Flash-Next's files name
+        // 262144 and keep the model's own context. A dense Qwen4 has no default.
+        // Left open: another Qwen4 mixture whose file says 1048576 takes this
+        // default too; no metadata key names the 35B beyond 1048576 and having
+        // experts (`expert_count`).
+        config.default_context = default_context(n_ctx, config.is_dense());
 
         if value_length != head_dim {
             return inconsistent(format!(
@@ -755,11 +766,16 @@ mod tests {
     }
 
     #[test]
-    fn the_default_context_tells_the_35b_from_flash_next() {
+    fn the_default_context_tells_the_35b_from_flash_next_and_a_dense_qwen4() {
         let qwen4_35b = Made { n_ctx: 1_048_576, ..Made::small() };
         let flash_next = Made { n_ctx: 262_144, ..Made::small() };
+        let dense = Made { n_ctx: 1_048_576, ..Made::small_dense() };
         assert_eq!(default_of(qwen4_35b), Some(262_144));
         assert_eq!(default_of(flash_next), None);
+        assert_eq!(default_of(dense), None);
         assert_eq!(default_of(Made::small()), None);
+        // The synthetic 35B widths as a dense model (T2) are dense and get none.
+        let t2 = Made::dense_35b();
+        assert_eq!(default_context(t2.n_ctx, t2.dense_ff.is_some()), None);
     }
 }

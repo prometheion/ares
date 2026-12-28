@@ -983,7 +983,7 @@ fn log_context(
     pages: u32,
     longest: u32,
     parallel: u32,
-    default_context: Option<u32>,
+    default_line: Option<&str>,
 ) {
     let longest = options.max_request_context.map_or(longest, |most| longest.min(most));
     let s = if parallel == 1 { "" } else { "s" };
@@ -993,8 +993,8 @@ fn log_context(
             "{context} tokens for {parallel} request{s} at once, at most {longest} for one"
         ),
     );
-    if options.context.is_none() && default_context.is_some() {
-        tracing::info!("context: {context} tokens is this model's default; --context changes it");
+    if let Some(line) = default_line {
+        tracing::info!("{line}");
     }
     tracing::info!(
         event = "load_context",
@@ -1269,7 +1269,7 @@ mod tests {
                 1024,
                 131_072,
                 1,
-                Some(131_072),
+                Some("context: 131072 tokens is this model's default; --context changes it"),
             );
         });
         let messages: Vec<&str> =
@@ -1281,9 +1281,7 @@ mod tests {
             "{messages:?}"
         );
         let named = LoadOptions { context: Some(131_072), ..LoadOptions::new("model.gguf") };
-        let lines = json_lines(|| {
-            log_context(&named, 131_072, "as asked", 1024, 131_072, 1, Some(131_072))
-        });
+        let lines = json_lines(|| log_context(&named, 131_072, "as asked", 1024, 131_072, 1, None));
         let messages: Vec<&str> =
             lines.iter().filter_map(|line| line["fields"]["message"].as_str()).collect();
         assert!(
