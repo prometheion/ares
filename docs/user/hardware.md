@@ -411,15 +411,19 @@ Every quant has 256 experts a layer over 40 layers. The plan puts as many as VRA
 slots and the rest into the RAM tier. What neither holds is read from the file while the model
 runs.
 
-With the default context, and `--ram` at three quarters of the machine's RAM as `ares setup` and
-the self-check count (`ares --self-check` says it for the machine at hand):
+These are the code's values for the server's default context (Qwen4 35B-A3B takes 262 144 tokens
+unless `--context` names another; Muse Glimmer 1.5 30B takes 262 144 too) and `--ram` at three
+quarters of the machine's RAM as `ares setup` and the self-check count (`ares --self-check` says it
+for the machine at hand):
 
 | Machine | All in VRAM and RAM up to | Recommended |
 | --- | --- | --- |
-| one 12 GiB card, 16 GiB of RAM | `UD-Q3_K_XL` (`UD-Q4_K_XL`: 23 % on the drive) | `UD-IQ4_NL` |
-| one 12 GiB card, 31 GiB of RAM | `UD-Q6_K_XL` | `UD-Q5_K_XL` |
-| two 12 GiB cards, 31 GiB of RAM | `UD-Q8_K_XL` (`UD-IQ4_XS` and smaller all in VRAM) | `UD-Q5_K_XL` |
-| one 16 GiB card, 62 GiB of RAM | `UD-Q8_K_XL` (`UD-IQ2_XS` and smaller all in VRAM) | `UD-Q5_K_XL` |
+| one 12 GiB card, 16 GiB of RAM | `UD-Q3_K_XL` | `UD-IQ4_XS` |
+| one 12 GiB card, 31 GiB of RAM | `UD-Q6_K_XL` | `UD-Q6_K_XL` |
+| two 12 GiB cards, 31 GiB of RAM | `UD-Q8_K_XL` | `UD-Q8_K_XL` |
+| one 16 GiB card, 62 GiB of RAM | `UD-Q8_K_XL` | `UD-Q8_K_XL` |
+
+These hold for the default context: with another `--context`, fewer experts may be held.
 
 What UD-Q4_K_XL held on one and on two 12 GiB cards is in
 [models.md](models.md#what-was-run).

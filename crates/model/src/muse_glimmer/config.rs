@@ -48,9 +48,10 @@ pub struct Config {
     pub n_vocab: usize,
     /// The longest context the model was trained for (`context_length`).
     pub n_ctx: usize,
-    /// The context a load wishes for when `--context` names none: 131072
-    /// tokens, because its K and V take VRAM; the choice of a quant plans with
-    /// 131072 already.
+    /// The context a load wishes for when `--context` names none: 262144
+    /// tokens, the owner's choice between depth and VRAM (its global layers
+    /// take 7072 bytes a token in q8). The choice of a quant keeps its first
+    /// rung at 131072.
     pub default_context: Option<u32>,
     /// The epsilon of the pre-attention, pre-FFN, final, and Q/K RMS norms
     /// (`attention.layer_norm_rms_epsilon`).
@@ -155,7 +156,7 @@ impl Config {
             n_ff,
             n_vocab,
             n_ctx,
-            default_context: Some(131_072),
+            default_context: Some(262_144),
             rms_eps,
             post_norm_eps: POST_NORM_EPS,
             attention: Attention {
@@ -283,14 +284,14 @@ mod tests {
     }
 
     #[test]
-    fn the_default_context_is_131072_from_a_synthetic_file() {
+    fn the_default_context_is_262144_from_a_synthetic_file() {
         let bytes = crate::muse_glimmer::synthetic::Shape::small(&[true, false], 4).bytes();
         let dir = ares_testing::temp::TempDir::new("muse-default-context");
         let gguf = Gguf::open(dir.file("model.gguf", &bytes)).unwrap();
         let config = Config::from_gguf(&gguf).unwrap();
         assert_eq!(
             (config.default_context, config.shape().default_context),
-            (Some(131_072), Some(131_072))
+            (Some(262_144), Some(262_144))
         );
     }
 

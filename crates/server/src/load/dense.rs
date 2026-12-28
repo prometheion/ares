@@ -1942,9 +1942,10 @@ mod tests {
     }
 
     /// Muse Glimmer's default context is a wish: without `--context` and
-    /// without `--parallel` 131072 of its 1048576 tokens; with `--parallel 4`
-    /// 262144; with 8 524288; memory holds less: less; its own is less: that;
-    /// `--context` above and below the default is exactly what was asked.
+    /// without `--parallel` 262144 of its 1048576 tokens; with `--parallel 4`
+    /// still 262144; with 8 524288; memory holds less: less; its own is less:
+    /// that; `--context` above and below the default is exactly what was
+    /// asked.
     #[test]
     fn a_dense_models_default_context_is_a_wish() {
         use ares_model::muse_glimmer::synthetic::Shape as Made;
@@ -1957,7 +1958,7 @@ mod tests {
         let path = dir.file("model.gguf", &made.bytes());
         let gguf = Gguf::open(&path).unwrap();
         let config = planned(&gguf).unwrap();
-        assert_eq!(config.default_context, Some(131_072));
+        assert_eq!(config.default_context, Some(262_144));
         let options = LoadOptions::new("dense.gguf");
         let asked = Asked::read(&gguf, &config, &options, false).unwrap();
         let part = asked.part_options(&options).unwrap();
@@ -1982,12 +1983,12 @@ mod tests {
         let (context, why, line) = plan
             .context(&options, &site, std::slice::from_ref(&device), &footprint, fit_plenty)
             .unwrap();
-        assert_eq!(context, 131_072);
-        assert!(why.starts_with("the model's default context is 131072 tokens"), "{why}");
+        assert_eq!(context, 262_144);
+        assert!(why.starts_with("the model's default context is 262144 tokens"), "{why}");
         assert!(
             line.as_deref()
                 .unwrap_or_default()
-                .contains("context: 131072 tokens is this model's default"),
+                .contains("context: 262144 tokens is this model's default"),
             "{line:?}"
         );
         // Memory holds less than the default: fewer tokens, rounded down to 1024.
@@ -1997,17 +1998,17 @@ mod tests {
             .context(&options, &site, std::slice::from_ref(&device), &footprint, fit_less)
             .unwrap();
         assert_eq!(context, plan::pool_tokens(fit_less, asked.parallel) / 1024 * 1024);
-        assert!(context < 131_072);
+        assert!(context < 262_144);
         // --context above and below the default is exactly what was asked.
-        for named in [200_000u32, 65_536] {
+        for named in [524_288u32, 131_072] {
             let options = LoadOptions { context: Some(named), ..options.clone() };
             let (context, why, line) = plan
                 .context(&options, &site, std::slice::from_ref(&device), &footprint, fit_plenty)
                 .unwrap();
             assert_eq!((context, why.as_str(), line), (named, "as asked", None));
         }
-        // --parallel 4 named: 131072 / 4 = 32768 is under 65536, so the wish
-        // grows to 4 * 65536 = 262144; --parallel 8 to 524288.
+        // --parallel 4 named leaves 262144 at 262144 (262144 / 4 = 65536);
+        // --parallel 8 grows it to 8 * 65536 = 524288.
         for (count, want) in [(4u32, 262_144u32), (8, 524_288)] {
             let named = LoadOptions { parallel: Some(count), ..options.clone() };
             let asked = Asked::read(&gguf, &config, &named, false).unwrap();
@@ -2033,8 +2034,13 @@ mod tests {
                 .context(&named, &site, std::slice::from_ref(&device), &footprint, fit)
                 .unwrap();
             assert_eq!(context, want);
-            assert!(why.contains(&format!("grown to {want} for {count} sequences")), "{why}");
-            assert!(line.unwrap().contains("grown for"), "{count}");
+            if count == 4 {
+                assert!(why.starts_with("the model's default context is 262144 tokens"), "{why}");
+                assert!(line.unwrap().contains("is this model's default"), "{count}");
+            } else {
+                assert!(why.contains(&format!("grown to {want} for {count} sequences")), "{why}");
+                assert!(line.unwrap().contains("grown for"), "{count}");
+            }
         }
 
         // The model's own context is less than the default: its own.
@@ -2068,7 +2074,7 @@ mod tests {
     }
 
     /// The attention shares of a tensor split follow the default wish: the same
-    /// devices hold the pages of 131072 tokens (Muse's default) where they do
+    /// devices hold the pages of 262144 tokens (Muse's default) where they do
     /// not hold the model's own 1048576.
     #[test]
     fn a_dense_models_spread_uses_the_default_wish() {
@@ -2099,7 +2105,7 @@ mod tests {
         let placement = plan.estimate.place(&tensor, &part).unwrap();
         let sms = [device(None).multiprocessors; 2];
         let f = plan.estimate.footprint(&placement, &part, plan.parallel, &sms)[0];
-        let pages = plan::pool_pages(131_072, plan.parallel);
+        let pages = plan::pool_pages(wish.tokens, plan.parallel);
         let room = VRAM_HEADROOM + f.fixed(plan.parallel) + 2 * f.per_page * u64::from(pages);
         let devices = [
             DeviceFacts { room, bandwidth: 3.0, ..device(None) },
@@ -2195,9 +2201,9 @@ mod tests {
         assert_ne!(found.near.pages, own.near.pages);
     }
 
-    /// The dense outlook reports min(fit, wish): Muse Glimmer's default 131072
-    /// (262144 with `--parallel 4`, 524288 with 8); a dense Qwen4 has no default
-    /// and its own 1048576 is reported where it fits.
+    /// The dense outlook reports min(fit, wish): Muse Glimmer's default 262144
+    /// (still 262144 with `--parallel 4`, 524288 with 8); a dense Qwen4 has no
+    /// default and its own 1048576 is reported where it fits.
     #[test]
     fn a_dense_outlook_uses_the_default_wish() {
         use ares_model::muse_glimmer::synthetic::Shape as Muse;
@@ -2220,7 +2226,7 @@ mod tests {
             .unwrap()
             .context
         };
-        assert_eq!(context(&options), 131_072);
+        assert_eq!(context(&options), 262_144);
         for (count, want) in [(4u32, 262_144u32), (8, 524_288)] {
             let named = LoadOptions { parallel: Some(count), ..options.clone() };
             assert_eq!(context(&named), want);
@@ -2257,7 +2263,7 @@ mod tests {
             Site { beside: false, ram: None, named_ram: None, ram_is_rest: false, shared: None };
         let mut load = DenseLoad { gguf, options: &options, site: &site, ordinals: 1 };
         let plan = load.plan().unwrap();
-        assert_eq!(plan.wish.tokens, 131_072);
+        assert_eq!(plan.wish.tokens, 262_144);
         assert_eq!(plan.smallest, plan::smallest_context(&options, plan.wish));
         assert_eq!(plan.smallest, 8192);
     }

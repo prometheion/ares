@@ -38,7 +38,7 @@ pub const DEFAULT_WINDOW: u32 = ares_cuda::MAX_BATCH;
 pub const DEFAULT_PARALLEL: u32 = 4;
 
 /// A single device is chosen for a model when it holds the weights and at
-/// least this much context (or the model's own context, if that is less).
+/// least this much context (or its wish, if that is less).
 /// Below that a split over more devices is the better default.
 pub const SINGLE_DEVICE_MIN_CONTEXT: u32 = 8192;
 
@@ -629,7 +629,7 @@ impl AttentionKind {
 }
 
 /// The share of the room above the slots' floors that the near pages of K and V may take at
-/// most ([`near_room`]): as the indexer's keys of the model's own context ([`KEYS_SHARE`]), the
+/// most ([`near_room`]): as the indexer's keys of the context wanted ([`KEYS_SHARE`]), the
 /// experts keep at least as much again.
 pub const NEAR_SHARE: u64 = 2;
 
@@ -639,8 +639,8 @@ pub const NEAR_SHARE: u64 = 2;
 /// indexer's keys of `wanted` pages take their room, the keys counted at the `share` that
 /// [`key_pages`] fits them with. So the near pages never make the context the keys fit shorter
 /// than `wanted` where page 0 alone would not (review 1 of the near pages: counted at a share of
-/// 1 while the keys were fitted at [`KEYS_SHARE`], they cut the model's own context of the 35B
-/// by up to a quarter on a card with 2.6 GiB above the floor, while the outlook named all of it).
+/// 1 while the keys were fitted at [`KEYS_SHARE`], they cut the context wanted of the 35B by up
+/// to a quarter on a card with 2.6 GiB above the floor, while the outlook named all of it).
 pub fn near_room(
     room: &[u64],
     floor: &[u64],
@@ -664,7 +664,7 @@ pub fn near_room(
 }
 
 /// The share of the room above the slots' floors that the indexer's keys of the
-/// model's own context may take on a device when the operator named no context
+/// context wanted may take on a device when the operator named no context
 /// ([`key_pages`]): the experts keep at least as much again above their floor.
 pub const KEYS_SHARE: u64 = 2;
 
@@ -1597,9 +1597,10 @@ mod tests {
 
     /// A model's default context is a wish: the smaller of it, the model's own
     /// context and what memory holds. Growth comes only from a named
-    /// `--parallel`: without one Muse's 131072 stays 131072; with
-    /// `--parallel 4` it is 262144 and with 8 it is 524288. `--context` stays
-    /// as asked.
+    /// `--parallel`: a made-up default 131072 stays 131072 without it, becomes
+    /// 262144 with `--parallel 4` and 524288 with 8; Muse Glimmer's 262144
+    /// stays 262144 with `--parallel 4` and becomes 524288 with 8. `--context`
+    /// stays as asked.
     #[test]
     fn a_models_default_context_is_a_wish_bounded_by_memory_its_own_and_parallel() {
         let (gib, per_page) = (1u64 << 30, 1_392_640);
@@ -1642,30 +1643,43 @@ mod tests {
             ContextPlan::new(None, wished(1_048_576, 262_144, Some(8)), u32::MAX, 8, plenty);
         assert_eq!(eight.context(), 524_288);
         assert_eq!(eight.wish.cause, WishCause::Grown(8));
-        // Muse Glimmer's default 131072: no named parallel is 131072; a named
-        // 4 grows to 262144; a named 8 grows to 524288; a model whose own context
-        // is 300000 bounds the grown wish at 300000.
-        let muse = ContextPlan::new(None, wished(1_048_576, 131_072, None), u32::MAX, 1, plenty);
-        assert_eq!(muse.context(), 131_072);
-        assert_eq!(muse.wish.cause, WishCause::Default);
-        let muse4 =
+        // A made-up model's default 131072: no named parallel is 131072; a
+        // named 4 grows to 262144; a named 8 grows to 524288; a model whose own
+        // context is 300000 bounds the grown wish at 300000.
+        let made_up = ContextPlan::new(None, wished(1_048_576, 131_072, None), u32::MAX, 1, plenty);
+        assert_eq!(made_up.context(), 131_072);
+        assert_eq!(made_up.wish.cause, WishCause::Default);
+        let made_up4 =
             ContextPlan::new(None, wished(1_048_576, 131_072, Some(4)), u32::MAX, 4, plenty);
-        assert_eq!(muse4.context(), 262_144);
-        let muse8 =
+        assert_eq!(made_up4.context(), 262_144);
+        let made_up8 =
             ContextPlan::new(None, wished(1_048_576, 131_072, Some(8)), u32::MAX, 8, plenty);
-        assert_eq!(muse8.context(), 524_288);
+        assert_eq!(made_up8.context(), 524_288);
         let bounded =
             ContextPlan::new(None, wished(300_000, 131_072, Some(8)), u32::MAX, 8, plenty);
         assert_eq!(bounded.context(), 300_000);
         assert_eq!(bounded.wish.cause, WishCause::Own);
+        // Muse Glimmer's default 262144: --parallel 4 leaves it 262144; 8
+        // grows it to 524288.
+        let muse = ContextPlan::new(None, wished(1_048_576, 262_144, None), u32::MAX, 1, plenty);
+        assert_eq!(muse.context(), 262_144);
+        assert_eq!(muse.wish.cause, WishCause::Default);
+        let muse4 =
+            ContextPlan::new(None, wished(1_048_576, 262_144, Some(4)), u32::MAX, 4, plenty);
+        assert_eq!(muse4.context(), 262_144);
+        assert_eq!(muse4.wish.cause, WishCause::Default);
+        let muse8 =
+            ContextPlan::new(None, wished(1_048_576, 262_144, Some(8)), u32::MAX, 8, plenty);
+        assert_eq!(muse8.context(), 524_288);
+        assert_eq!(muse8.wish.cause, WishCause::Grown(8));
         // No default keeps today's behaviour: the model's own context.
         let today = ContextPlan::new(None, own(262_144), u32::MAX, 8, plenty);
         assert_eq!((today.context(), today.wish.cause), (262_144, WishCause::Own));
         // A dense model's default context in VRAM.
-        let dense = ContextPlan::new(None, wished(1_048_576, 131_072, None), u32::MAX, 1, None);
-        assert_eq!(dense.context(), 131_072);
+        let dense = ContextPlan::new(None, wished(1_048_576, 262_144, None), u32::MAX, 1, None);
+        assert_eq!(dense.context(), 262_144);
         assert!(
-            dense.why().contains("the model's default context is 131072 tokens, all of it in VRAM"),
+            dense.why().contains("the model's default context is 262144 tokens, all of it in VRAM"),
             "{}",
             dense.why()
         );
@@ -1855,8 +1869,8 @@ mod tests {
     }
 
     /// The context follows the RAM (the owner, 2026-12-06): without `--context` the K and V of
-    /// the model's own context take what the tier of experts leaves of the free RAM, at least
-    /// half of it; a dense model has no tier and gives them all. A named context that takes more
+    /// the context wanted (the model's default or own) take what the tier of experts leaves of
+    /// the free RAM, at least half of it; a dense model has no tier and gives them all. A named context that takes more
     /// loads with a warning that says what is left, and is refused only where RAM cannot hold
     /// its K and V at all.
     #[test]
