@@ -34,7 +34,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use ares_core::GgmlType;
+use ares_core::{Activation, GgmlType};
 
 use crate::device::Device;
 use crate::error::{Error, Result};
@@ -323,11 +323,24 @@ struct Typed {
 struct Runs {
     /// Quantizes the activation rows (`shaders/expert_runs_act.comp`).
     act: Arc<Lazy>,
-    /// Per quantized type: gate and up, and down.
-    typed: Vec<(GgmlType, Arc<Lazy>, Arc<Lazy>)>,
+    typed: Vec<RunKernels>,
     /// The types [`ExpertRowKernels::prepare`] found faster so than on the tiles.
     faster: Arc<Mutex<Vec<GgmlType>>>,
 }
+
+/// The kernels in narrow warps of one quantized type.
+#[derive(Debug, Clone)]
+struct RunKernels {
+    ty: GgmlType,
+    /// Gate and up of SwiGLU without a clamp.
+    plain: Arc<Lazy>,
+    /// Gate and up of any other activation: made where a model has one.
+    other: Arc<Lazy>,
+    down: Arc<Lazy>,
+}
+
+/// The value of `PLAIN` in `shaders/expert_runs.glsl` for an activation that is not.
+const NOT_PLAIN: &[(u32, u32)] = &[(101, 0)];
 
 /// Where the parts of the hidden buffer lie for the kernels in narrow warps, in bytes: the codes of
 /// the hidden values of the pairs, their (scale, sum) pairs, the codes of the activation rows and
@@ -478,14 +491,21 @@ impl ExpertRowKernels {
             .collect::<Result<Vec<_>>>()?;
         let runs = (family == PrefillKernels::Tiles && device.runs_narrow_warps())
             .then(|| -> Result<Runs> {
-                let lazy = |role: &str, ty: GgmlType| -> Result<Arc<Lazy>> {
+                let lazy = |role: &str, ty: GgmlType, constants| -> Result<Arc<Lazy>> {
                     let name = format!("expert_runs_{role}_{}", ty.name());
-                    Ok(Lazy::new_narrow(device, image(&name)?))
+                    Ok(Lazy::new_narrow(device, image(&name)?, constants))
                 };
                 let typed = GENERIC
                     .iter()
                     .filter(|(ty, ..)| ty.is_quantized())
-                    .map(|(ty, ..)| Ok((*ty, lazy("gate_up", *ty)?, lazy("down", *ty)?)))
+                    .map(|(ty, ..)| {
+                        Ok(RunKernels {
+                            ty: *ty,
+                            plain: lazy("gate_up", *ty, &[])?,
+                            other: lazy("gate_up", *ty, NOT_PLAIN)?,
+                            down: lazy("down", *ty, &[])?,
+                        })
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 let act = Lazy::new(device, image("expert_runs_act")?);
                 Ok(Runs { act, typed, faster: Arc::default() })
@@ -562,15 +582,18 @@ impl ExpertRowKernels {
         n_rows: u32,
     ) -> Result<Option<(&Arc<Lazy>, &Arc<Lazy>, &Arc<Lazy>)>> {
         let Some(runs) = &self.runs else { return Ok(None) };
-        let of = |ty| runs.typed.iter().find(|(t, ..)| *t == ty);
-        let (Some((_, gate_up, _)), Some((_, _, down))) = (of(shape.gate_ty), of(shape.down_ty))
-        else {
+        let of = |ty| runs.typed.iter().find(|kernels| kernels.ty == ty);
+        let (Some(pair), Some(down)) = (of(shape.gate_ty), of(shape.down_ty)) else {
             return Ok(None);
+        };
+        let gate_up = match shape.form.activation {
+            Activation::PLAIN => &pair.plain,
+            _ => &pair.other,
         };
         let faster = runs.faster.lock().unwrap_or_else(|e| e.into_inner());
         let chosen = faster.contains(&shape.gate_ty) && faster.contains(&shape.down_ty);
         let fits = RunsLayout::new(shape, n_rows).bytes <= shape.rows_hidden_bytes(n_rows);
-        Ok((chosen && fits).then_some((&runs.act, gate_up, down)))
+        Ok((chosen && fits).then_some((&runs.act, gate_up, &down.down)))
     }
 
     /// Whether a call of `n_rows` rows of experts of `shape` runs on the integer products of the

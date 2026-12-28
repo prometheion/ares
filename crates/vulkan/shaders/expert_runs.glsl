@@ -101,8 +101,13 @@ void dots(uint64_t wrow[NR], uint count, uint lane, inout float acc[NR][NB]) {
 }
 
 #if !ER_DOWN
+// Whether the activation is SwiGLU without a clamp, known when the pipeline is made: the arguments
+// `act` and `clamp_at` took 1 to 2 % of the time of these kernels
+// (docs/dev/experiments/expert-kinds.md). expert_rows.rs makes the other pipeline where a model
+// has another activation.
+layout(constant_id = 101) const bool PLAIN = true;
 // The tile's hidden values, and without a gate those of the second half of up's rows.
-shared float hidden[2][NB][TILE];
+shared float hidden[PLAIN ? 1 : 2][NB][TILE];
 // Of the NB / 4 rows an invocation quantizes one after the other: each warp's maximum and sum.
 const uint TURNS = NB * TILE / (ARES_MMVQ_WARPS * 32);
 shared float parts[TURNS][ARES_MMVQ_WARPS * 4];
@@ -168,7 +173,7 @@ void main() {
     const uint weight_tiles = pc.n_out / TILE;
 #else
     // 32 rows of the pair a workgroup; an up without a gate has half of its rows in each.
-    const uint weight_tiles = pc.n_out / (pc.act == ACT_SWIGLU ? TILE : 2 * TILE);
+    const uint weight_tiles = pc.n_out / (PLAIN || pc.act == ACT_SWIGLU ? TILE : 2 * TILE);
 #endif
     const uint group = uint(ares_group());
     const uint item = group % max_items;
@@ -247,7 +252,9 @@ void main() {
 #else
                         const float a = s0 * expert_factor(expert, 0);
                         const float u = s1 * expert_factor(expert, 1);
-                        if (pc.act == ACT_SWIGLU) {
+                        if (PLAIN) {
+                            hidden[0][b][unit] = act_plain(a, u);
+                        } else if (pc.act == ACT_SWIGLU) {
                             hidden[0][b][unit] = act_swiglu(a, u, pc.clamp_at);
                         } else {
                             hidden[0][b][unit] = act_squared_relu(a, pc.clamp_at);
@@ -262,7 +269,7 @@ void main() {
 #if !ER_DOWN
     barrier();
     store_hidden(0u, weight_tile, first, count, warp, lane);
-    if (pc.act != ACT_SWIGLU) {
+    if (!PLAIN && pc.act != ACT_SWIGLU) {
         barrier();
         store_hidden(1u, weight_tile + (pc.n_out >> 6), first, count, warp, lane);
     }

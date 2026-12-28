@@ -35,6 +35,24 @@ That is 1.4 MB of code more for class 89 and 2.9 MB for class 120. The server's 
 and 89 with Vulkan grows from 234 to 244 MB. The epilogue is unrolled twice in the many-row kernels,
 which can be undone where it does not pay.
 
+### On Intel's integrated GPU
+
+2026-12-28, Arrow Lake (Core Ultra 5 235HX), the many-row kernels in narrow warps
+(`expert_runs.glsl`), `vk_expert_rows_bench` with the machine to itself, dev/0.2 `2f3657fe` and the
+branch in turn, five rounds, load 3 to 5. Gate and up in microseconds, the median and in brackets the
+range:
+
+| Types, rows | dev/0.2 | `act` and `clamp` as push constants | A specialization constant says that both do nothing |
+| --- | --- | --- | --- |
+| Q8_0, 64 | 20 009 (19 919 to 20 014) | 20 033 (20 020 to 20 134) | 19 996 (19 877 to 20 015) |
+| Q8_0, 512 | 53 095 (52 961 to 53 169) | 53 680 (53 596 to 53 731) | 53 060 (52 994 to 53 121) |
+| Q4_K, 64 | 7156 (7137 to 7196) | 7278 (7269 to 7329) | 7188 (7139 to 7273) |
+| Q4_K, 512 | 28 472 (28 357 to 28 483) | 28 965 (28 849 to 29 033) | 28 476 (28 451 to 28 491) |
+
+So the plain SwiGLU keeps a pipeline of its own there. (The middle column is from a run of its own,
+against the dev/0.2 of the first column; beside the last column dev/0.2 took 28 451 and 53 066 at 512
+rows.)
+
 ## Mistral 5 Nano's router and hidden values
 
 2026-12-26. UD-Q4_K_XL, the CPU reference, the three short texts of `nemochonk-real.txt` (60 rows:

@@ -282,7 +282,7 @@ pub(crate) fn warped(
 
 /// The kernel of a shader that has the narrow form alone, in warps of the widest of the device's
 /// narrow widths at which it spills no register, or the fewest.
-fn narrowed(device: &Device, image: &[u8]) -> Result<Function> {
+fn narrowed(device: &Device, image: &[u8], constants: &[(u32, u32)]) -> Result<Function> {
     let physical = device.physical();
     let module = Module::load(device, image)?;
     let widths = match physical.forced_warp {
@@ -291,7 +291,7 @@ fn narrowed(device: &Device, image: &[u8]) -> Result<Function> {
     };
     let mut best: Option<(Function, u64)> = None;
     for lanes in widths {
-        let (function, spills) = module.pipeline("main", &[], Warp::Narrow(lanes))?;
+        let (function, spills) = module.pipeline("main", constants, Warp::Narrow(lanes))?;
         let spills = spills.unwrap_or(0);
         if best.as_ref().is_none_or(|(_, least)| spills < *least) {
             best = Some((function, spills));
@@ -705,6 +705,8 @@ pub(crate) struct Lazy {
     device: Device,
     forms: Forms,
     lanes: Lanes,
+    /// The specialization constants of a narrow form ([`Lazy::new_narrow`]).
+    constants: &'static [(u32, u32)],
     /// The kernel whose warps this one takes ([`Lazy::family`]).
     like: Option<std::sync::Arc<Lazy>>,
     cell: std::sync::OnceLock<Function>,
@@ -741,6 +743,7 @@ impl Lazy {
                 device: device.clone(),
                 forms,
                 lanes: Lanes::Device,
+                constants: &[],
                 like,
                 cell: std::sync::OnceLock::new(),
             }));
@@ -758,14 +761,27 @@ impl Lazy {
             device: first.device.clone(),
             forms: Forms { wide: image, narrow: Some(image) },
             lanes: Lanes::Device,
+            constants: &[],
             like: Some(first.clone()),
             cell: std::sync::OnceLock::new(),
         })
     }
 
-    /// A kernel that has the narrow form alone ([`narrowed`]).
-    pub(crate) fn new_narrow(device: &Device, image: &'static [u8]) -> std::sync::Arc<Self> {
-        Self::with(device, Forms { wide: image, narrow: None }, Lanes::Narrow)
+    /// A kernel that has the narrow form alone ([`narrowed`]), with values for its specialization
+    /// constants.
+    pub(crate) fn new_narrow(
+        device: &Device,
+        image: &'static [u8],
+        constants: &'static [(u32, u32)],
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            device: device.clone(),
+            forms: Forms { wide: image, narrow: None },
+            lanes: Lanes::Narrow,
+            constants,
+            like: None,
+            cell: std::sync::OnceLock::new(),
+        })
     }
 
     /// A kernel in the form that suits the device ([`warped`]), whose launches are the same in both.
@@ -795,6 +811,7 @@ impl Lazy {
             device: device.clone(),
             forms,
             lanes,
+            constants: &[],
             like: None,
             cell: std::sync::OnceLock::new(),
         })
@@ -814,7 +831,7 @@ impl Lazy {
                 };
                 warped(&self.device, self.forms, &[], like)?
             }
-            Lanes::Narrow => narrowed(&self.device, self.forms.wide)?,
+            Lanes::Narrow => narrowed(&self.device, self.forms.wide, self.constants)?,
             lanes => Module::load_with(&self.device, self.forms.wide, lanes)?.function("main")?,
         };
         Ok(self.cell.get_or_init(|| made))
