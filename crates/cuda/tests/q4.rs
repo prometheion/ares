@@ -662,6 +662,107 @@ fn the_up_product_with_the_mean_matches_its_formula() {
     }
 }
 
+/// The whole read of a prompt's rows, launch after launch as `Mixer::wide_read` runs them, from 1 to
+/// 1 024 rows: a row leaves the same residual, inject values and mixed input, bit for bit, whatever
+/// rows its launches have beside it.
+#[test]
+fn a_prompts_read_gives_a_row_the_same_bits_in_any_cut() {
+    let Some(gpus) = gpus() else { return };
+    for device in gpus {
+        let gpu = Gpu::new(device);
+        let (path, q4, s) = (PrefillPath::F16, &gpu.q4, &gpu.stream);
+        let mut rng = Rng(0x7d12_40f5_c3b9_6e81);
+        // Pieces of `down`: two and one; the second has streams of a width of its own.
+        for (ty, hc, n, rank) in
+            [(GgmlType::Q8_0, 4usize, 512usize, 256usize), (GgmlType::BF16, 3, 160, 96)]
+        {
+            let (d, most) = (hc * n, 1024usize);
+            let sizes = (hc as u32, n as u32, rank as u32);
+            if !q4.mixes_in_up(ty, sizes) {
+                assert!(device.info().gfx.is_some(), "{ty}");
+                continue;
+            }
+            let mut matrix = |rows: usize, width: usize| {
+                random_blocks(&mut rng, ty, rows * width / ty.block_values() as usize)
+            };
+            let [down, up, inject] =
+                [matrix(rank, d), matrix(d, rank), matrix(hc, d)].map(|m| gpu.bytes(&m));
+            let of = |b: &DeviceBuffer| MixerMatrix { ptr: b.ptr(), ty };
+            let norm = gpu.floats(&rng.floats(d, 1.5));
+            let (r, out) = (rng.floats(most * d, 3.0), rng.floats(most * n, 2.0));
+            let inj = rng.floats(most * hc, 6.0);
+            let run = |from: usize, to: usize| {
+                let rows = to - from;
+                let (r32, d32) = (rows as u32, d as u32);
+                let f16 =
+                    |width: u32| gpu.empty(Kernels::prefill_activation_bytes(path, width, r32));
+                let r_b = gpu.floats(&r[from * d..to * d]);
+                let (out_b, inj_b) =
+                    (gpu.floats(&out[from * n..to * n]), gpu.floats(&inj[from * hc..to * hc]));
+                let (x16, lo16) = (f16(d32), f16(sizes.2));
+                let lo = gpu.empty((rows * rank * 4) as u64);
+                let pieces = Kernels::product_pieces(d32, sizes.2);
+                let parts = gpu.empty(u64::from(pieces) * (rows * rank * 4) as u64);
+                let act = gpu.empty(act::Layout::of((rows * n) as u64).bytes);
+                unsafe {
+                    let write = Some((out_b.ptr(), inj_b.ptr()));
+                    let to = (norm.ptr(), None, x16.ptr());
+                    let product = Some((of(&inject), inj_b.ptr()));
+                    q4.wide_read(s, r_b.ptr(), write, to, product, r32, (sizes.0, sizes.1), EPS)
+                        .unwrap();
+                    gpu.kernels
+                        .matmul_parts(
+                            s,
+                            ty,
+                            path,
+                            down.ptr(),
+                            x16.ptr(),
+                            parts.ptr(),
+                            d32,
+                            sizes.2,
+                            r32,
+                        )
+                        .unwrap();
+                    q4.wide_squash(
+                        s,
+                        (parts.ptr(), pieces),
+                        lo.ptr(),
+                        lo16.ptr(),
+                        r32,
+                        sizes.2,
+                        sizes.0,
+                    )
+                    .unwrap();
+                    q4.wide_up_mix(s, (lo16.ptr(), x16.ptr()), of(&up), act.ptr(), r32, sizes)
+                        .unwrap();
+                }
+                let at = act::Layout::of((rows * n) as u64);
+                [
+                    (gpu.read_bytes(&r_b, 0, rows * d * 4), d * 4),
+                    (gpu.read_bytes(&inj_b, 0, rows * hc * 4), hc * 4),
+                    (gpu.read_bytes(&act, 0, rows * n), n),
+                    (gpu.read_bytes(&act, at.pairs_at, rows * n / 4), n / 4),
+                    (gpu.read_bytes(&act, at.values_at, rows * n * 4), n * 4),
+                ]
+            };
+            let whole = run(0, most);
+            assert!(
+                whole[4].0.as_chunks::<4>().0.iter().all(|b| f32::from_le_bytes(*b).is_finite())
+            );
+            for (from, to) in
+                [(0, 1), (1, 10), (10, 75), (75, 204), (204, 717), (717, most), (1023, most)]
+            {
+                for (k, ((cut, width), (all, _))) in run(from, to).iter().zip(&whole).enumerate() {
+                    assert!(
+                        *cut == all[from * width..to * width],
+                        "{ty}: part {k} of rows {from}..{to}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The f64 reference of a fused read of `rows` rows (no write in front): the mixed input
 /// `m` (`rows * n`) and the inject values (`rows * hc`), from the residual `r`, the norm
 /// weights and the decoded matrices (`down`: `rank` rows of `hc * n`, `inject`: `hc` rows of

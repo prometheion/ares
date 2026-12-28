@@ -349,7 +349,9 @@ fn bench_prompt(
     let (parts, gate, act) = (values(rank * pieces)?, values(wide)?, values(3 * n)?);
     let (start, end) = (Event::timed(device)?, Event::timed(device)?);
     let other = zeros(16 << 20)?;
-    let stamps = (0..2 * SWEPT).map(|_| Event::timed(device)).collect::<Result<Vec<_>>>()?;
+    let stamps = (0..SWEPT)
+        .map(|_| Ok([Event::timed(device)?, Event::timed(device)?]))
+        .collect::<Result<Vec<_>>>()?;
     let fused = kernels.mixes_in_up(ty, (hc, n, rank));
     println!("{} (a prompt, {pieces} pieces of down, {copies} copies)", ty.name());
     for &rows in rows {
@@ -436,7 +438,7 @@ fn bench_prompt(
             Ok(best)
         };
         let swept = |list: &[usize]| -> Result<f32> {
-            for (at, pair) in stamps.chunks_exact(2).enumerate() {
+            for (at, pair) in stamps.iter().enumerate() {
                 // SAFETY: the buffer has 64 MiB.
                 unsafe { stream.fill(other.ptr(), 0, 64 << 20)? };
                 pair[0].record(&stream)?;
@@ -447,7 +449,7 @@ fn bench_prompt(
             }
             stream.synchronize()?;
             let mut us = stamps
-                .chunks_exact(2)
+                .iter()
                 .map(|pair| Ok(pair[1].elapsed_ms_since(&pair[0])? * 1e3))
                 .collect::<Result<Vec<f32>>>()?;
             us.sort_by(f32::total_cmp);
