@@ -49,6 +49,9 @@
 // one for every four values of a stream.
 #define ARES_Q4_PROMPT_STREAMS 4
 #define ARES_Q4_PROMPT_MAX_THREADS 1024
+// The rows of a step that ask L2 for the weights of `inject`: more than start at once on a card
+// find them there.
+#define ARES_Q4_PROMPT_FIRST 64
 
 static __device__ __forceinline__ float ares_warp_max(float v) {
 #pragma unroll
@@ -77,12 +80,30 @@ static __device__ __forceinline__ void ares_q4_prompt_read_t(float* r, const flo
     const float4* const w4 = reinterpret_cast<const float4*>(norm) + tid;
     const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    // Every load is on its way before the first value is used.
-    float4 v[HC], o = zero;
+    // The first rows of a step find the mixer's weights in no cache. `inject` is read behind the
+    // first wait of the block, a stream at a time: they ask L2 for this thread's part of it now, a
+    // thread for eight (at most a line of 128 bytes).
+    const uint32_t bv = (block & 0xffu) != 0 ? block & 0xffu : 256u;
+    const size_t row_bytes = static_cast<size_t>(hc * n / bv) * (block >> 8);
+    if (inject != nullptr && live && row < ARES_Q4_PROMPT_FIRST && lane % 8 == 0) {
+#pragma unroll
+        for (uint32_t c = 0; c < HC; c++) {
+#pragma unroll
+            for (uint32_t j = 0; j < HC; j++) {
+                if (c < hc && j < hc) {
+                    const uint32_t at = 4 * (c * chunks + tid) / bv;
+                    ares_prefetch_l2(inject + j * row_bytes + static_cast<size_t>(at) * (block >> 8));
+                }
+            }
+        }
+    }
+    // Every load is on its way before the first value is used, the norm's weights too.
+    float4 v[HC], w[HC], o = zero;
     float factor[HC];
 #pragma unroll
     for (uint32_t c = 0; c < HC; c++) {
         v[c] = live && c < hc ? r4[c * chunks] : zero;
+        w[c] = live && c < hc ? w4[c * chunks] : zero;
         factor[c] = write && c < hc ? inj[static_cast<size_t>(row) * hc + c] : 0.0f;
     }
     if (write && live) {
@@ -105,8 +126,6 @@ static __device__ __forceinline__ void ares_q4_prompt_read_t(float* r, const flo
         }
     }
     __syncthreads();
-    const uint32_t bv = (block & 0xffu) != 0 ? block & 0xffu : 256u;
-    const size_t row_bytes = static_cast<size_t>(hc * n / bv) * (block >> 8);
     float peak = 0.0f, dot[HC];
 #pragma unroll
     for (uint32_t j = 0; j < HC; j++) {
@@ -119,8 +138,8 @@ static __device__ __forceinline__ void ares_q4_prompt_read_t(float* r, const flo
             const float scale = rsqrtf(ssq / static_cast<float>(n) + eps);
             if (live) {
                 const uint32_t at = c * chunks;
-                const float4 w = w4[at], x = v[c];
-                v[c] = make_float4(x.x * scale * w.x, x.y * scale * w.y, x.z * scale * w.z, x.w * scale * w.w);
+                const float4 x = v[c], y = w[c];
+                v[c] = make_float4(x.x * scale * y.x, x.y * scale * y.y, x.z * scale * y.z, x.w * scale * y.w);
                 peak = fmaxf(peak, ares_f16_act_max4(v[c]));
                 if (inject != nullptr) {
 #pragma unroll
