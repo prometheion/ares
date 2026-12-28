@@ -1072,6 +1072,10 @@ its plan byte for byte (`RowsPlan` reads both backends').
   signed byte) lies behind the values: CUDA keeps an f32 per 64, in as many bytes. The down kernel
   brings a pair's blocks to its largest exponent as it loads them, since a cooperative matrix takes
   no factor per column. A block of zeros has the least exponent, so that it never sets the pair's.
+- **The activation** and its clamp are push constants ([expert-kinds.md](expert-kinds.md)). Beside
+  them a specialization constant says that it is SwiGLU without a clamp, and the pipelines of the
+  models that have that one know no other (`ByActivation` in `src/module.rs`; the decode kernels and
+  a shared expert's have it too).
 - **The sum into a row** is fixed point in 64-bit integers, in CUDA's units (`expert_rows_sum.glsl`,
   `expert_rows_sum.comp`; [kernels.md](kernels.md)), added atomically: the same bits in any order.
   It needs `shaderBufferInt64Atomics`, which NVIDIA's driver, RADV and ANV have on every GPU.
