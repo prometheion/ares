@@ -69,7 +69,7 @@ fn the_models_file_s_sampling_keys_become_the_fields_of_a_request() {
         .str("general.sampling.sequence", "dry;top_k;temperature")
         .write(&path)
         .unwrap();
-    let read = from_file(&ares_gguf::Gguf::open(&path).unwrap());
+    let read = from_file(&ares_gguf::Gguf::open(&path).unwrap()).sampling;
     assert_eq!(
         read,
         Sampling {
@@ -101,11 +101,14 @@ fn the_models_file_s_sampling_keys_become_the_fields_of_a_request() {
         .str("general.sampling.sequence", "top_k;penalties")
         .write(&bad_path)
         .unwrap();
-    let bad = from_file(&ares_gguf::Gguf::open(&bad_path).unwrap());
+    let bad = from_file(&ares_gguf::Gguf::open(&bad_path).unwrap()).sampling;
     assert_eq!(bad, Sampling::default());
     let empty_path = dir.join("empty.gguf");
     ares_gguf::GgufBuilder::new().str("general.architecture", "toy").write(&empty_path).unwrap();
-    assert_eq!(from_file(&ares_gguf::Gguf::open(&empty_path).unwrap()), Sampling::default());
+    assert_eq!(
+        from_file(&ares_gguf::Gguf::open(&empty_path).unwrap()).sampling,
+        Sampling::default()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

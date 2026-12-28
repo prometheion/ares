@@ -17,7 +17,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ares_api::{Engine, EngineError, FinishReason, ModelCard};
+use ares_api::{Engine, EngineError, FinishReason, ModelCard, Sampling};
 use ares_server::models::{
     AcquireError, Clock, Drafting, Lease, LeftOut, LoadFailure, Loader, Models, Site, Unit,
 };
@@ -1760,4 +1760,91 @@ async fn a_decision_batch_one_model_at_a_time_takes_a_model_that_gives_way_last(
     assert_eq!(value["results"].as_array().unwrap().len(), 2, "{value}");
     assert_eq!(within("the other client", other).await.unwrap().unwrap(), "b");
     assert_eq!(w.machine.log(), ["load a", "unload a", "load b", "unload b", "load a"]);
+}
+
+/// A GGUF of the toy architecture with the four sampling keys.
+fn sampling_gguf(path: &Path, temp: f32, top_k: u32, top_p: f32, min_p: f32) {
+    ares_gguf::GgufBuilder::new()
+        .str("general.architecture", "toy")
+        .f32("general.sampling.temp", temp)
+        .u32("general.sampling.top_k", top_k)
+        .f32("general.sampling.top_p", top_p)
+        .f32("general.sampling.min_p", min_p)
+        .tensor_f32("w", &[1], &[0.0])
+        .write(path)
+        .unwrap();
+}
+
+async fn ask_a_model(app: &axum::Router, model: &str) {
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let (status, answer) = json(post(app, "/v1/chat/completions", &body.to_string()).await).await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+/// A model's file is read again at each load: one that appears after the start
+/// gives its defaults from the next load on, and one replaced between an
+/// unload and a load gives the new values, in the next request and in
+/// `/v1/models`.
+#[tokio::test]
+async fn a_model_file_that_appears_or_changes_is_read_again_at_each_load() {
+    let dir = common::scratch("models-file-read-again");
+    let path = dir.join("a.gguf");
+    let ini = format!("[a]\nmodel = {}\ncontext = 4\n", path.display());
+    let w = world(&ini, &[10]);
+    let app = router_over(w.models.clone(), Config::default());
+
+    // No file at the start: the model loads with the engine's own values.
+    ask_a_model(&app, "a").await;
+    let sampling = w.machine.engine("a").submitted().last().unwrap().sampling.clone();
+    assert_eq!(sampling, Sampling::default());
+    let (_, list) = json(get(&app, "/v1/models").await).await;
+    assert_eq!(list["data"][0]["defaults"], serde_json::json!({}));
+
+    // The file appears, and the next load reads it.
+    sampling_gguf(&path, 1.0, 20, 0.95, 0.005);
+    w.models.ask_unload("a").unwrap();
+    w.until("a", "unloaded").await;
+    ask_a_model(&app, "a").await;
+    let expected = Sampling {
+        temperature: Some(1.0),
+        top_k: Some(20),
+        top_p: Some(0.95),
+        min_p: Some(0.005),
+        ..Sampling::default()
+    };
+    let sampling = w.machine.engine("a").submitted().last().unwrap().sampling.clone();
+    assert_eq!(sampling, expected);
+    let (_, list) = json(get(&app, "/v1/models").await).await;
+    assert_eq!(
+        list["data"][0]["defaults"],
+        serde_json::json!({
+            "temperature": 1.0, "top_k": 20, "top_p": 0.95, "min_p": 0.005
+        })
+    );
+
+    // The file is replaced between an unload and a load.
+    let _ = std::fs::remove_file(&path);
+    sampling_gguf(&path, 0.3, 5, 0.8, 0.01);
+    w.models.ask_unload("a").unwrap();
+    w.until("a", "unloaded").await;
+    ask_a_model(&app, "a").await;
+    let expected = Sampling {
+        temperature: Some(0.3),
+        top_k: Some(5),
+        top_p: Some(0.8),
+        min_p: Some(0.01),
+        ..Sampling::default()
+    };
+    let sampling = w.machine.engine("a").submitted().last().unwrap().sampling.clone();
+    assert_eq!(sampling, expected);
+    let (_, list) = json(get(&app, "/v1/models").await).await;
+    assert_eq!(
+        list["data"][0]["defaults"],
+        serde_json::json!({
+            "temperature": 0.3, "top_k": 5, "top_p": 0.8, "min_p": 0.01
+        })
+    );
 }

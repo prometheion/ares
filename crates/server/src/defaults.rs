@@ -246,64 +246,94 @@ pub(crate) const MAX_TOKENS_LIMIT: &str = "--max-tokens-limit";
 /// The prefix of the sampling keys a model file carries (`general.sampling.*`).
 const FILE_PREFIX: &str = "general.sampling.";
 
-/// Reads the sampling defaults a model file names under `general.sampling.*`
-/// into the fields a request has. A value outside the range of its option is
-/// left out with a warning that names the key and the value; a key that is not
-/// taken is named once. Call it on the main model's file alone.
-pub(crate) fn from_file(gguf: &Gguf) -> Sampling {
+/// What a model file's sampling keys say, and the keys that were not taken.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FileSampling {
+    /// The fields of a request the file names.
+    pub sampling: Sampling,
+    /// One warning for each key of the file that was not taken, written to
+    /// the log once.
+    pub notices: Vec<String>,
+}
+
+/// Reads the sampling keys a model file names under `general.sampling.*` into
+/// the fields a request has. A value outside the range of its option is left
+/// out with a warning that names the key and the value; a key that is not
+/// taken is named once in the notices. Call it on the main model's file alone.
+pub(crate) fn from_file(gguf: &Gguf) -> FileSampling {
     let mut sampling = Sampling::default();
+    let mut notices = Vec::new();
     for (key, value) in gguf.metadata() {
         let Some(name) = key.strip_prefix(FILE_PREFIX) else { continue };
         match name {
             // llama.cpp's names and meanings (`llama-arch.cpp`, `common.cpp`).
-            "temp" => take_float(key, value, &mut sampling, |s, v| s.temperature = Some(v)),
-            "top_k" => take_count(key, value, &mut sampling, |s, v| s.top_k = Some(v)),
-            "top_p" => take_float(key, value, &mut sampling, |s, v| s.top_p = Some(v)),
-            "min_p" => take_float(key, value, &mut sampling, |s, v| s.min_p = Some(v)),
-            "xtc_probability" => {
-                take_float(key, value, &mut sampling, |s, v| s.xtc_probability = Some(v))
+            "temp" => {
+                take_float(key, value, &mut sampling, &mut notices, |s, v| s.temperature = Some(v))
             }
-            "xtc_threshold" => {
-                take_float(key, value, &mut sampling, |s, v| s.xtc_threshold = Some(v))
+            "top_k" => {
+                take_count(key, value, &mut sampling, &mut notices, |s, v| s.top_k = Some(v))
             }
-            "penalty_last_n" => {
-                take_count(key, value, &mut sampling, |s, v| s.repeat_last_n = Some(v))
+            "top_p" => {
+                take_float(key, value, &mut sampling, &mut notices, |s, v| s.top_p = Some(v))
             }
-            "penalty_repeat" => {
-                take_float(key, value, &mut sampling, |s, v| s.repeat_penalty = Some(v))
+            "min_p" => {
+                take_float(key, value, &mut sampling, &mut notices, |s, v| s.min_p = Some(v))
             }
-            "mirostat" => take_version(key, value, &mut sampling, |s, v| s.mirostat = Some(v)),
+            "xtc_probability" => take_float(key, value, &mut sampling, &mut notices, |s, v| {
+                s.xtc_probability = Some(v)
+            }),
+            "xtc_threshold" => take_float(key, value, &mut sampling, &mut notices, |s, v| {
+                s.xtc_threshold = Some(v)
+            }),
+            "penalty_last_n" => take_count(key, value, &mut sampling, &mut notices, |s, v| {
+                s.repeat_last_n = Some(v)
+            }),
+            "penalty_repeat" => take_float(key, value, &mut sampling, &mut notices, |s, v| {
+                s.repeat_penalty = Some(v)
+            }),
+            "mirostat" => {
+                take_version(key, value, &mut sampling, &mut notices, |s, v| s.mirostat = Some(v))
+            }
             "mirostat_tau" => {
-                take_float(key, value, &mut sampling, |s, v| s.mirostat_tau = Some(v))
+                take_float(key, value, &mut sampling, &mut notices, |s, v| s.mirostat_tau = Some(v))
             }
             "mirostat_eta" => {
-                take_float(key, value, &mut sampling, |s, v| s.mirostat_eta = Some(v))
+                take_float(key, value, &mut sampling, &mut notices, |s, v| s.mirostat_eta = Some(v))
             }
-            "sequence" => take_sequence(key, value, &mut sampling),
-            _ => warn_not_taken(key, value, "Ares has no option for it".to_owned()),
+            "sequence" => take_sequence(key, value, &mut notices, &mut sampling),
+            _ => warn_not_taken(&mut notices, key, value, "Ares has no option for it"),
         }
     }
-    sampling
+    FileSampling { sampling, notices }
 }
 
 /// A warning about a sampling key of a model file that is not taken, naming
 /// the key and the value.
-fn warn_not_taken(key: &str, value: Value<'_>, why: String) {
-    tracing::warn!("the model file's sampling key '{key}' is not taken: {why} (value {value})");
+fn warn_not_taken(notices: &mut Vec<String>, key: &str, value: Value<'_>, why: impl AsRef<str>) {
+    notices.push(format!(
+        "the model file's sampling key '{key}' is not taken: {} (value {value})",
+        why.as_ref()
+    ));
 }
 
 /// Reads a floating-point key of a model file into the field `set` sets, when
 /// it is within the range of the option of that field.
-fn take_float(key: &str, value: Value<'_>, out: &mut Sampling, set: fn(&mut Sampling, f32)) {
+fn take_float(
+    key: &str,
+    value: Value<'_>,
+    out: &mut Sampling,
+    notices: &mut Vec<String>,
+    set: fn(&mut Sampling, f32),
+) {
     let Some(number) = value.as_f64() else {
-        warn_not_taken(key, value, "it is not a number".to_owned());
+        warn_not_taken(notices, key, value, "it is not a number");
         return;
     };
     let number = number as f32;
     let mut one = Sampling::default();
     set(&mut one, number);
     if let Err(error) = one.validate() {
-        warn_not_taken(key, value, error.to_string());
+        warn_not_taken(notices, key, value, error.to_string());
         return;
     }
     set(out, number);
@@ -311,30 +341,42 @@ fn take_float(key: &str, value: Value<'_>, out: &mut Sampling, set: fn(&mut Samp
 
 /// Reads a whole-number key of a model file into the field `set` sets, when
 /// it is within the range of the option of that field.
-fn take_count(key: &str, value: Value<'_>, out: &mut Sampling, set: fn(&mut Sampling, u32)) {
+fn take_count(
+    key: &str,
+    value: Value<'_>,
+    out: &mut Sampling,
+    notices: &mut Vec<String>,
+    set: fn(&mut Sampling, u32),
+) {
     let Some(number) = value.as_u64().and_then(|n| u32::try_from(n).ok()) else {
-        warn_not_taken(key, value, "it is not a whole number".to_owned());
+        warn_not_taken(notices, key, value, "it is not a whole number");
         return;
     };
     let mut one = Sampling::default();
     set(&mut one, number);
     if let Err(error) = one.validate() {
-        warn_not_taken(key, value, error.to_string());
+        warn_not_taken(notices, key, value, error.to_string());
         return;
     }
     set(out, number);
 }
 
 /// Reads `mirostat`, a numbered version, into its field when within range.
-fn take_version(key: &str, value: Value<'_>, out: &mut Sampling, set: fn(&mut Sampling, u8)) {
+fn take_version(
+    key: &str,
+    value: Value<'_>,
+    out: &mut Sampling,
+    notices: &mut Vec<String>,
+    set: fn(&mut Sampling, u8),
+) {
     let Some(number) = value.as_u64().and_then(|n| u8::try_from(n).ok()) else {
-        warn_not_taken(key, value, "it is not 0, 1 or 2".to_owned());
+        warn_not_taken(notices, key, value, "it is not 0, 1 or 2");
         return;
     };
     let mut one = Sampling::default();
     set(&mut one, number);
     if let Err(error) = one.validate() {
-        warn_not_taken(key, value, error.to_string());
+        warn_not_taken(notices, key, value, error.to_string());
         return;
     }
     set(out, number);
@@ -342,19 +384,19 @@ fn take_version(key: &str, value: Value<'_>, out: &mut Sampling, set: fn(&mut Sa
 
 /// Reads `sequence`, llama.cpp's samplers in order separated by `;`, into the
 /// order Ares runs.
-fn take_sequence(key: &str, value: Value<'_>, out: &mut Sampling) {
+fn take_sequence(key: &str, value: Value<'_>, notices: &mut Vec<String>, out: &mut Sampling) {
     let Some(text) = value.as_str() else {
-        warn_not_taken(key, value, "it is not a string".to_owned());
+        warn_not_taken(notices, key, value, "it is not a string");
         return;
     };
     let kinds: Option<Vec<SamplerKind>> =
         text.split(';').map(|name| SamplerKind::from_name(name.trim())).collect();
     let Some(kinds) = kinds else {
-        warn_not_taken(key, value, "a sampler's name is not one Ares runs".to_owned());
+        warn_not_taken(notices, key, value, "a sampler's name is not one Ares runs");
         return;
     };
     if let Some(problem) = SamplerKind::order_problem(&kinds) {
-        warn_not_taken(key, value, problem);
+        warn_not_taken(notices, key, value, problem);
         return;
     }
     out.samplers = Some(kinds);
