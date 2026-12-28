@@ -177,7 +177,9 @@ CellScore::Weighted:  IndexWeight = weights @ half's input      (in front of the
 
 - `Buffer::Out` is free until the attention writes it and wide enough here (4096 values for 3072).
   Its size becomes the larger of the two, which adds nothing for a model we know.
-- The half's input is there as f32 in both pipelines (`half_input`, `act_values`). **The lane that
+- The half's input is there as f32 in both pipelines (`half_input`, `act_values`); in the dense one the
+  merge of a tensor split writes it so because `Readers::plain` asks for it, and `attention_readers`
+  names every matrix that needs the input in a prepared form, the weights' among them. **The lane that
   writes Mistral's stream read must keep it so for attention layers.**
 - `Buffer::IndexWeight` takes 16 bytes a row.
 - A draft window keeps nothing more: queries, weights and picks belong to the step.
@@ -263,7 +265,7 @@ of the indexer. A sequence may be cut at any cell, not only where a block ends.
 | Rows of scores | 256 as before | the golden plans hold it | none |
 | Chunks for a prompt's long rows | same picks | none | their selection 1.5 to 2 times faster past 131 072 cells |
 | Chunks on Vulkan | same picks | none | the selection 3.4 times faster at 262 144 cells, 7 at a million |
-| Ranges out of the copy | same | the inbox keeps its size on the device | a decode step 3 to 6 % shorter where a part has room for 2048 rows |
+| Ranges out of the copy | same | the inbox keeps its size on the device | a decode step 2 to 6 % shorter where a part has room for 2048 rows |
 
 What holds it:
 
@@ -273,7 +275,7 @@ What holds it:
 - the 35B (IQ3_XXS on two cards) at 6000 and 33 000 cells: 64 rows of logits and 32 greedy tokens
   are those of `39ecbeae` bit for bit;
 - A B A B under the exclusive lock ([experiments/indexer-kinds.md](../experiments/indexer-kinds.md)):
-  the kernels of a few rows level, a decode step of the 35B 3 to 6 % shorter at 8000 and 140 000
+  the kernels of a few rows level, a decode step of the 35B 2 to 6 % shorter at 8000 and 140 000
   cells, prompts level.
 
 ## What single cells cost
@@ -311,6 +313,10 @@ the mean left in the key, the bias left out.
   residual stream in the dense pipeline, held to the reference that reads the description, which
   has an indexer with both scores, both norms and both places of the query's norm. Every layer is
   compared past the dense limit as well.
+  A second case has its matrices in Q8_0 and the weights in F32, as the published files do, so the
+  products of one input take it in different forms. **Not run:** the kind under a tensor split, since
+  the placement tests open only files that are what they say. A host test holds the list of what reads
+  an attention block's input (`attention_readers`), which that path depends on.
 - **The made-up Mistral 5 Nano** runs when its other parts do. Its suite then covers this lane
   without a line, with eight heads. The real file has four, so the case above has four. Until then
   **no test runs the mixture's side of the weighted kind**: `index_input`, the weights' buffer and

@@ -7,6 +7,7 @@ use ares_gpu::IndexNorm;
 
 use super::{muse_glimmer as muse, qwen4exp as qwen4};
 use crate::dense::reference::{self, Trace};
+use crate::files::Matrix;
 use crate::pipeline::shape::{CellScore, Indexer, QueryNorm};
 use crate::pipeline::{
     GateTensors, IndexerTensors, LayerKind, MixerTensors, NormTensors, Shape, Tensors,
@@ -105,7 +106,8 @@ fn bare_heads(_: &mut Shape, w: &mut Tensors<'_>) {
 /// Attention as Mistral 5 Nano has it, whose own file has other parts that no pipeline runs yet:
 /// bare heads without a rotation, and an indexer that scores every cell alone, with a weight for
 /// each of its four heads, a layer norm of the keys and one of what the queries are made of. The
-/// matrices are rows of others of the file.
+/// matrices are rows of others of the file, the weights' in F32 whatever the others are, as the
+/// published files have them.
 fn weighted_single_cells(shape: &mut Shape, w: &mut Tensors<'_>) {
     bare_heads(shape, w);
     // The file's queries have the gates in their matrix, which this attention has none of.
@@ -141,7 +143,7 @@ fn weighted_single_cells(shape: &mut Shape, w: &mut Tensors<'_>) {
             k: ffn.gate.slice(0..key_dim),
             q_norm: norm(&layer.ffn_norm, shape.n_embd),
             k_norm: norm(&layer.mixer_norm, key_dim),
-            weights: Some(ffn.up.slice(0..n_head)),
+            weights: Some(floats(&ffn.up.slice(0..n_head))),
         });
     }
     found.rotate_left(1);
@@ -150,6 +152,13 @@ fn weighted_single_cells(shape: &mut Shape, w: &mut Tensors<'_>) {
             attention.indexer = Some(Box::new(indexer));
         }
     }
+}
+
+/// `matrix` in F32. Its bytes stay for the life of the process: a description only borrows what the
+/// file holds, and this is a few rows of a test's model.
+fn floats(matrix: &Matrix<'_>) -> Matrix<'static> {
+    let bytes: Vec<u8> = matrix.decode().iter().flat_map(|v| v.to_le_bytes()).collect();
+    Matrix::new(GgmlType::F32, matrix.rows(), matrix.cols(), bytes.leak())
 }
 
 fn without_norms(w: &mut Tensors<'_>) {
@@ -241,6 +250,12 @@ fn qwen35_cases() -> Vec<Case> {
             "attention with an indexer that weighs its heads and scores single cells",
             1,
             GgmlType::F32,
+            Some(HeldTo::Description(weighted_single_cells)),
+        ),
+        made(
+            "attention with a weighted indexer of single cells in Q8_0, the weights in F32",
+            1,
+            GgmlType::Q8_0,
             Some(HeldTo::Description(weighted_single_cells)),
         ),
         case("recurrent and attention", 2, GgmlType::F32),

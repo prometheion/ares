@@ -9,10 +9,11 @@
 use ares_gpu::{DevicePtr, Gpu};
 use ares_runtime::{ModelError, Split};
 
-use super::super::load::{BlockW, GateW, Mat, MixerW};
+use super::super::load::{AttentionW, BlockW, GateW, Mat, MixerW};
 use super::{Part, StepEnv};
 use crate::blocks::invalid;
 use crate::dense::halves;
+use crate::pipeline::shape::QueryNorm;
 
 /// A half of a block: what a device computes between two merges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,8 +28,11 @@ pub(super) enum Half {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Readers<'b> {
     pub(super) weight: DevicePtr,
-    mats: [&'b Mat; 6],
+    mats: [&'b Mat; 7],
     count: usize,
+    /// Whether something beside the products reads the normalised rows as plain f32, in whatever
+    /// forms the matrices take them ([`reads_plain`]).
+    pub(super) plain: bool,
 }
 
 impl<'b> Readers<'b> {
@@ -36,6 +40,32 @@ impl<'b> Readers<'b> {
     pub(super) fn mats(&self) -> &[&'b Mat] {
         &self.mats[..self.count]
     }
+}
+
+/// The matrices of an attention block that read its normalised input, and how many: the three of
+/// the heads, the indexer's (its queries' only where they read this input and not a norm of it of
+/// their own; the weights of its heads where it has them) and a gate of its own.
+fn attention_readers(a: &AttentionW) -> ([&Mat; 7], usize) {
+    let mut mats = [&a.q, &a.k, &a.v, &a.v, &a.v, &a.v, &a.v];
+    let queries = a.indexer.as_ref().filter(|ix| ix.query_norm != QueryNorm::Input).map(|ix| &ix.q);
+    let keys = a.indexer.as_ref().map(|ix| &ix.k);
+    let weights = a.indexer.as_ref().and_then(|ix| ix.weights.as_ref());
+    let gate = match &a.gate {
+        GateW::Own(gate) => Some(gate),
+        GateW::InQuery | GateW::None => None,
+    };
+    let mut count = 3;
+    for mat in [queries, keys, weights, gate].into_iter().flatten() {
+        mats[count] = mat;
+        count += 1;
+    }
+    (mats, count)
+}
+
+/// Whether the attention block `a` reads its normalised input as plain f32: the norm its indexer's
+/// queries are made of does (`Part::index_input`).
+fn reads_plain(a: &AttentionW) -> bool {
+    a.indexer.as_ref().is_some_and(|ix| ix.query_norm == QueryNorm::Input)
 }
 
 impl<B: Gpu> Part<B> {
@@ -64,34 +94,27 @@ impl<B: Gpu> Part<B> {
         match half {
             Half::Mixer => match &block.mixer {
                 MixerW::Recurrent(r) => {
-                    let mats = [&r.qkv, &r.z, &r.beta, &r.alpha, &r.alpha, &r.alpha];
+                    let mats = [&r.qkv, &r.z, &r.beta, &r.alpha, &r.alpha, &r.alpha, &r.alpha];
                     Some(self.readers_of(block.attn_norm, mats, 4))
                 }
-                // The indexer's two projections and a gate of its own read the normed input too.
-                MixerW::Attention(a) => Some(match (&a.indexer, &a.gate) {
-                    (Some(ix), GateW::Own(gate)) => {
-                        self.readers_of(block.attn_norm, [&a.q, &a.k, &a.v, &ix.q, &ix.k, gate], 6)
-                    }
-                    (Some(ix), GateW::InQuery | GateW::None) => {
-                        self.readers_of(block.attn_norm, [&a.q, &a.k, &a.v, &ix.q, &ix.k, &ix.k], 5)
-                    }
-                    (None, GateW::Own(gate)) => {
-                        self.readers_of(block.attn_norm, [&a.q, &a.k, &a.v, gate, &a.q, &a.q], 4)
-                    }
-                    (None, GateW::InQuery | GateW::None) => {
-                        self.readers_of(block.attn_norm, [&a.q, &a.k, &a.v, &a.v, &a.v, &a.v], 3)
-                    }
-                }),
+                MixerW::Attention(a) => {
+                    let (mats, count) = attention_readers(a);
+                    Some(Readers {
+                        plain: reads_plain(a),
+                        ..self.readers_of(block.attn_norm, mats, count)
+                    })
+                }
                 MixerW::Empty => None,
             },
             Half::Ffn => block.ffn.as_ref().map(|f| {
-                self.readers_of(block.post_norm, [&f.gate, &f.up, &f.up, &f.up, &f.up, &f.up], 2)
+                let mats = [&f.gate, &f.up, &f.up, &f.up, &f.up, &f.up, &f.up];
+                self.readers_of(block.post_norm, mats, 2)
             }),
         }
     }
 
-    fn readers_of<'b>(&self, norm: u64, mats: [&'b Mat; 6], count: usize) -> Readers<'b> {
-        Readers { weight: self.w.at(norm), mats, count }
+    fn readers_of<'b>(&self, norm: u64, mats: [&'b Mat; 7], count: usize) -> Readers<'b> {
+        Readers { weight: self.w.at(norm), mats, count, plain: false }
     }
 
     /// A half this device holds nothing of (a tensor split's share of none of its heads or
@@ -160,5 +183,63 @@ impl<B: Gpu> Part<B> {
             true => self.stream_read(env, block, half),
             false => self.normed_half(env, block, half),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ares_core::GgmlType;
+    use ares_gpu::{WeightLayout, WeightRange};
+
+    use super::super::super::load::IndexerW;
+    use super::*;
+    use crate::pipeline::weights::NO_LORA;
+
+    /// A matrix told from the others by where it lies.
+    fn mat(at: u64) -> Mat {
+        Mat {
+            ty: GgmlType::F32,
+            n_in: 64,
+            n_out: 64,
+            at,
+            layout: WeightLayout::File,
+            range: WeightRange::Any,
+            factor: 1.0,
+            lora: NO_LORA,
+        }
+    }
+
+    fn attention(gate: GateW, indexer: Option<IndexerW>) -> AttentionW {
+        let (q, k, v, out) = (mat(1), mat(2), mat(3), mat(4));
+        let (q_norm, k_norm) = (None, None);
+        let (n_head, n_kv, rope, normal_rope) = (1, 1, false, false);
+        AttentionW { n_head, n_kv, q, gate, k, v, out, q_norm, k_norm, rope, normal_rope, indexer }
+    }
+
+    /// Every matrix that multiplies an attention block's input is in the list the input is
+    /// prepared for, and none that reads something else: one that is missing reads what an
+    /// earlier half left in the form it takes, without an error.
+    #[test]
+    fn the_input_of_an_attention_block_is_prepared_for_all_that_read_it() {
+        let read = |a: &AttentionW| {
+            let (mats, count) = attention_readers(a);
+            (mats[..count].iter().map(|m| m.at).collect::<Vec<_>>(), reads_plain(a))
+        };
+        let own = GateW::Own(mat(9));
+        assert_eq!(read(&attention(GateW::InQuery, None)), (vec![1, 2, 3], false));
+        assert_eq!(read(&attention(own, None)), (vec![1, 2, 3, 9], false));
+        let indexer = |weights, query_norm| {
+            let (q, k) = (mat(5), mat(6));
+            Some(IndexerW { q, k, q_norm: 0, k_norm: 0, weights, query_norm })
+        };
+        // Qwen4's: the norm is of the query heads.
+        let qwen4 = indexer(None, QueryNorm::Heads);
+        assert_eq!(read(&attention(GateW::InQuery, qwen4)), (vec![1, 2, 3, 5, 6], false));
+        assert_eq!(read(&attention(own, qwen4)), (vec![1, 2, 3, 5, 6, 9], false));
+        // Mistral 5 Nano's: the queries read a norm of the input, the weights the input.
+        let mistral = indexer(Some(mat(7)), QueryNorm::Input);
+        assert_eq!(read(&attention(GateW::None, mistral)), (vec![1, 2, 3, 6, 7], true));
+        let all = indexer(Some(mat(7)), QueryNorm::None);
+        assert_eq!(read(&attention(own, all)), (vec![1, 2, 3, 5, 6, 7, 9], false));
     }
 }
