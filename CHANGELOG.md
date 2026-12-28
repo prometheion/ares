@@ -102,6 +102,7 @@ the release's notes.
 - Muse Glimmer's tool calls reach the client under the tool's name when the model makes up a namespace, as `bash.bash` for `bash`, which it did in one of six first calls (#569)
 - `POST /models/load` for a model that is being unloaded loads it afterwards; the answer was success and nothing followed (#565)
 - A mixture with the MTP block and DFlash2 together, or with the MTP block and `--kv` below `q8`, no longer stops with "writing K and V reported status 0x1" after a long prompt whose answer was one token (#573)
+- On Vulkan a request without room in the memory the devices reach says so and no longer asks for more --ram (#0)
 
 ### Other
 

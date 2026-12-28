@@ -1034,14 +1034,16 @@ fn shrink_line(shrink: &RamShrink, kept: ares_runtime::Kept) -> String {
 }
 
 /// The log line of a tier of experts that takes no ordinary RAM past the `most` bytes the devices
-/// reach, though it can use `want`: staging would take too much of them ([`ExpertStore::can_stage`]).
-/// The plan of the load, which does not know the staging, said it would.
+/// reach, though it can use `want`: it has no page-locked buffers for copies from there, because
+/// they would take more than an eighth of the devices' part, or the cap became smaller after the
+/// plan of the load, which does not know the staging, said it would ([`ExpertStore::can_stage`]).
 fn ends_at_the_cap_line(most: u64, want: u64) -> String {
     use ares_core::units::Bytes;
     format!(
         "the tier of experts ends at the {} of RAM the devices reach, of the {} it can use, and \
-         takes no ordinary RAM as the plan has it: the page-locked buffers its copies from there \
-         need would take more than an eighth of it. The other experts are read from the drive",
+         takes no ordinary RAM as the plan has it: it has no page-locked buffers for copies from \
+         there (they would take more than an eighth of the devices' part, or the cap became \
+         smaller after the plan). The other experts are read from the drive",
         Bytes(most),
         Bytes(want),
     )
@@ -1061,6 +1063,7 @@ mod tests {
         let line = ends_at_the_cap_line(1 << 30, 5 << 30);
         assert!(line.contains("1.00 GiB") && line.contains("5.00 GiB"), "{line}");
         assert!(line.contains("no ordinary RAM"), "{line}");
+        assert!(line.contains("after the plan"), "{line}");
     }
 
     /// The tier says for whom it gave way, where that is the prompt cache: a conversation that
