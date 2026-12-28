@@ -1670,6 +1670,118 @@ mod tests {
             dense.why()
         );
     }
+    /// The log line and `why` say what decided: the default, the growth, the
+    /// model's own, or memory, with both numbers where the context is not the
+    /// default and that `--context` changes it.
+    #[test]
+    fn the_context_log_and_why_say_what_decided() {
+        let (gib, per_page) = (1u64 << 30, 1_392_640);
+        let plenty = Some(KvRam {
+            free: 64 * gib,
+            from: RamFrom::Named,
+            tier: 0,
+            tier_floor: 0,
+            per_page,
+            near: 1,
+        });
+        // The default: context is the model's default.
+        let default = ContextPlan::new(None, wished(1_048_576, 262_144, None), u32::MAX, 1, plenty);
+        assert_eq!(
+            default.default_line().as_deref(),
+            Some("context: 262144 tokens is this model's default; --context changes it")
+        );
+        assert!(
+            default.why().contains("the model's default context is 262144 tokens"),
+            "{}",
+            default.why()
+        );
+        assert!(!default.why().contains("--context changes it"), "{}", default.why());
+        // Growth: both numbers, the growth, and --context changes it.
+        let grown =
+            ContextPlan::new(None, wished(1_048_576, 131_072, Some(4)), u32::MAX, 4, plenty);
+        let line = grown.default_line().unwrap();
+        assert!(line.contains("context: 262144 tokens;"), "{line}");
+        assert!(
+            line.contains("this model's default is 131072, grown for 4 sequences to 262144"),
+            "{line}"
+        );
+        assert!(line.ends_with("--context changes it"), "{line}");
+        assert!(
+            grown.why().contains(
+                "the model's default context is 131072 tokens, grown to 262144 for 4 sequences"
+            ),
+            "{}",
+            grown.why()
+        );
+        assert!(grown.why().contains("--context changes it"), "{}", grown.why());
+        // The model's own: both numbers, the model's own context, and --context changes it.
+        let own = ContextPlan::new(None, wished(65_536, 131_072, None), u32::MAX, 1, plenty);
+        let line = own.default_line().unwrap();
+        assert!(line.contains("context: 65536 tokens;"), "{line}");
+        assert!(
+            line.contains("this model's default is 131072, the model's own context is 65536"),
+            "{line}"
+        );
+        assert!(line.ends_with("--context changes it"), "{line}");
+        assert!(
+            own.why()
+                .contains("the model's default context is 131072 tokens and the model's own context is 65536 tokens"),
+            "{}",
+            own.why()
+        );
+        assert!(own.why().contains("--context changes it"), "{}", own.why());
+        // Memory (VRAM): both numbers, memory holds less, and --context changes it.
+        let holding = |tokens| pool_pages(tokens, 1);
+        let memory =
+            ContextPlan::new(None, wished(1_048_576, 262_144, None), holding(100_000), 1, None);
+        let held = memory.context();
+        let line = memory.default_line().unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "context: {held} tokens; this model's default is 262144, memory holds less; \
+                 --context changes it"
+            )
+        );
+        assert!(
+            memory.why().contains(&format!(
+                "the model's default context is 262144 tokens, and the devices' \
+                     VRAM holds {held} of them"
+            )),
+            "{}",
+            memory.why()
+        );
+        assert!(memory.why().contains("--context changes it"), "{}", memory.why());
+        // Memory (RAM): both numbers, the RAM holds the K and V of fewer, --context changes it.
+        let little = Some(KvRam {
+            free: 200 << 20,
+            from: RamFrom::Named,
+            tier: 0,
+            tier_floor: 0,
+            per_page,
+            near: 1,
+        });
+        let ram = ContextPlan::new(None, wished(1_048_576, 262_144, None), u32::MAX, 1, little);
+        let held = ram.context();
+        assert!((8192..262_144).contains(&held), "{held}");
+        let line = ram.default_line().unwrap();
+        assert!(
+            line.contains(&format!("context: {held} tokens; this model's default is 262144")),
+            "{line}"
+        );
+        assert!(
+            line.contains("memory holds less") && line.ends_with("--context changes it"),
+            "{line}"
+        );
+        assert!(ram.why().contains("the RAM holds the K and V of"), "{}", ram.why());
+        assert!(ram.why().contains("--context changes it"), "{}", ram.why());
+        // A named --context has no default line.
+        let asked =
+            ContextPlan::new(Some(131_072), wished(1_048_576, 262_144, None), u32::MAX, 1, None);
+        assert_eq!(asked.default_line(), None);
+        assert_eq!(asked.why(), "as asked");
+    }
+
     #[test]
     fn a_mixtures_k_and_v_lie_in_ram_and_its_keys_in_vram() {
         let (gib, mib) = (1u64 << 30, 1u64 << 20);
