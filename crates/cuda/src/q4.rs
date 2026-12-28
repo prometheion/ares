@@ -107,6 +107,8 @@ static READ_TILES_IMAGE: Image = image!("q4_read_tiles");
 const TILES_TYPE: GgmlType = GgmlType::Q8_0;
 /// The read of the stream mixer for the rows of a prompt (`kernels/q4_wide.cu`).
 static WIDE_IMAGE: Image = image!("q4_wide");
+/// The parts of it that keep the mixer's gate out of memory (`kernels/q4_prompt.cu`).
+static PROMPT_IMAGE: Image = image!("q4_prompt");
 
 // The kernels read these two types of the attention module by offset.
 const _: () = {
@@ -462,6 +464,11 @@ pub struct Q4Kernels {
     wide_reads: Vec<(GgmlType, Function)>,
     wide_squash: Function,
     wide_mix: Function,
+    /// The same with the streams' values held in registers ([`Q4Kernels::holds_streams`]), per
+    /// type of `inject`, and the product of `up` with the gated mean
+    /// ([`Q4Kernels::wide_up_mix`]), per type of `up`; none on AMD's cards.
+    prompt_reads: Vec<(GgmlType, Function)>,
+    up_mixes: Vec<(GgmlType, Function)>,
     swap: Function,
     route_split: Function,
     route_recv: Function,
@@ -481,6 +488,7 @@ impl Q4Kernels {
         let module = Module::built(device, &IMAGE)?;
         let both = Module::built(device, &READ_ONE_IMAGE)?;
         let wide = Module::built(device, &WIDE_IMAGE)?;
+        let (prompt_reads, up_mixes) = Self::load_prompt(device)?;
         Ok(Self {
             device: device.clone(),
             stream: module.function("ares_q4_stream")?,
@@ -518,6 +526,8 @@ impl Q4Kernels {
                 .collect::<Result<_>>()?,
             wide_squash: wide.function("ares_q4_wide_squash")?,
             wide_mix: wide.function("ares_q4_wide_mix")?,
+            prompt_reads,
+            up_mixes,
             swap: module.function("ares_q4_swap")?,
             route_split: module.function("ares_q4_route_split")?,
             route_recv: module.function("ares_q4_route_recv")?,
@@ -555,6 +565,36 @@ impl Q4Kernels {
                 Ok(Read { ty, ..read })
             })
             .collect()
+    }
+
+    /// The kernels of `kernels/q4_prompt.cu` by the type of the matrix they read: the first part of
+    /// a prompt's read, and the product of `up` with the mean. None on AMD's cards, and none of
+    /// the second for a type whose tiles do not fit the shared memory of a block.
+    #[allow(clippy::type_complexity)]
+    fn load_prompt(
+        device: &Device,
+    ) -> Result<(Vec<(GgmlType, Function)>, Vec<(GgmlType, Function)>)> {
+        if device.info().gfx.is_some() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let module = Module::built(device, &PROMPT_IMAGE)?;
+        let weights = || ALL_TYPES.into_iter().filter(|ty| ty.is_weight());
+        let reads = weights()
+            .map(|ty| {
+                Ok((ty, module.function(&format!("ares_q4_prompt_read{}", read_suffix(ty)))?))
+            })
+            .collect::<Result<_>>()?;
+        let limit = device.info().max_shared_per_block_optin;
+        let mut mixes = Vec::new();
+        for ty in weights().filter(|ty| types::info(*ty).is_some_and(|t| !t.factor)) {
+            let bytes = up_mix_shared_bytes(ty);
+            if bytes <= limit {
+                let function = module.function(&format!("ares_q4_up_mix_{ty}"))?;
+                function.allow_dynamic_shared(bytes)?;
+                mixes.push((ty, function));
+            }
+        }
+        Ok((reads, mixes))
     }
 
     /// The read on the tensor cores of matrices of [`TILES_TYPE`], for one row and for several;
@@ -765,18 +805,16 @@ impl Q4Kernels {
         let code = matrix_code(ty, hc * n)?;
         let (matrix, inj_out) = inject.map_or((null, null), |(m, out)| (m.ptr, out));
         check_all_aligned("wide read", &[r, block_out, norm, xn, x16, matrix], 16)?;
-        let function = &self
-            .wide_reads
+        let held = xn == null && Self::holds_streams(hc, n) && !self.prompt_reads.is_empty();
+        let functions = if held { &self.prompt_reads } else { &self.wide_reads };
+        let function = &functions
             .iter()
             .find(|(of, _)| *of == ty)
             .ok_or_else(|| invalid("wide read", format!("a matrix of {ty}")))?
             .1;
-        let args = Args::new()
-            .ptr(r)
-            .ptr(block_out)
-            .ptr(inj)
-            .ptr(norm)
-            .ptr(xn)
+        let args = Args::new().ptr(r).ptr(block_out).ptr(inj).ptr(norm);
+        let args = if held { args } else { args.ptr(xn) };
+        let args = args
             .ptr(x16)
             .ptr(matrix)
             .ptr(inj_out)
@@ -786,9 +824,70 @@ impl Q4Kernels {
             .u32(hc)
             .u32(n)
             .f32(eps);
-        // SAFETY: the argument list matches the ares_q4_wide_read kernels (one per type of
-        // `inject`); the ranges are the caller's guarantee.
-        unsafe { function.launch(stream, [rows, 1, 1], [WIDE_READ_THREADS, 1, 1], 0, args) }
+        let threads = if held { PROMPT_READ_GROUP * hc } else { WIDE_READ_THREADS };
+        // SAFETY: the argument list matches the ares_q4_wide_read and ares_q4_prompt_read kernels
+        // (one per type of `inject`; the second take no `xn`); the ranges are the caller's guarantee.
+        unsafe { function.launch(stream, [rows, 1, 1], [threads, 1, 1], 0, args) }
+    }
+
+    /// Whether the read of a prompt's rows holds the values of `hc` streams of `n` in registers
+    /// (`ares_q4_prompt_read` in `kernels/q4_prompt.cuh`).
+    fn holds_streams(hc: u32, n: u32) -> bool {
+        hc <= UP_MIX_STREAMS && n <= PROMPT_READ_MAX_N
+    }
+
+    /// Whether [`Q4Kernels::wide_up_mix`] runs the product of `up` of a mixer of these sizes with
+    /// a matrix of type `ty`. The device decides by whether it is an AMD card and by its shared
+    /// memory for a block, never by the rows.
+    pub fn mixes_in_up(&self, ty: GgmlType, (hc, n, rank): (u32, u32, u32)) -> bool {
+        Self::reads_wide(hc, n, rank)
+            && hc <= UP_MIX_STREAMS
+            && rank.is_multiple_of(ty.block_values().max(up_mix_step(ty)))
+            && self.up_mixes.iter().any(|(of, _)| *of == ty)
+    }
+
+    /// The product of `up` and [`Q4Kernels::wide_mix`] of a read of any number of rows in one
+    /// launch, with no gate in memory: the mixed input at `act` (the layout of
+    /// [`Q4Kernels::mix_quant`]) from the low-rank values at `lo16` as
+    /// [`Q4Kernels::wide_squash`] left them and the normed streams at `x16` as
+    /// [`Q4Kernels::wide_read`] did.
+    ///
+    /// # Safety
+    ///
+    /// On the stream's device and alive until the launch has run: `lo16` and `x16` the f16 form of
+    /// `rows` rows of `rank` and of `hc * n` values, `up` `hc * n` rows of `rank` values of its
+    /// type, none of them above the f16 range, `act` the bytes of [`Q4Kernels::mix_quant`].
+    pub unsafe fn wide_up_mix(
+        &self,
+        stream: &Stream,
+        (lo16, x16): (DevicePtr, DevicePtr),
+        up: MixerMatrix,
+        act: DevicePtr,
+        rows: u32,
+        (hc, n, rank): (u32, u32, u32),
+    ) -> Result<()> {
+        if !self.mixes_in_up(up.ty, (hc, n, rank)) {
+            return Err(invalid(
+                "up with the mean",
+                format!("{hc} streams of {n}, rank {rank}, in {}", up.ty),
+            ));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        check_all_aligned("up with the mean", &[lo16, x16, act], 16)?;
+        if let Some(info) = types::info(up.ty) {
+            check_align("up with the mean", up.ptr, info.tile.align)?;
+        }
+        let of_type = self.up_mixes.iter().find(|(of, _)| *of == up.ty);
+        let (_, function) = of_type.expect("mixes_in_up found it");
+        let grid = [n / UP_MIX_VALUES, rows.div_ceil(UP_MIX_ROWS), 1];
+        let args =
+            Args::new().ptr(lo16).ptr(up.ptr).ptr(x16).ptr(act).u32(rows).u32(hc).u32(n).u32(rank);
+        let shared = up_mix_shared_bytes(up.ty);
+        // SAFETY: the argument list matches the ares_q4_up_mix kernels; the ranges are the
+        // caller's guarantee.
+        unsafe { function.launch(stream, grid, [UP_MIX_THREADS, 1, 1], shared, args) }
     }
 
     /// [`Q4Kernels::squash`] of a read of any number of rows, of the product of `down` as the
@@ -1967,6 +2066,34 @@ const RELAY_MAX_BLOCKS: u32 = 128;
 const READ_UP_THREADS: u32 = 256;
 /// The threads of a block of [`Q4Kernels::wide_read`] (`ARES_Q4_WIDE_THREADS`).
 const WIDE_READ_THREADS: u32 = 512;
+
+/// The threads a stream of `ares_q4_prompt_read` has, and the widest stream it holds
+/// (`ARES_Q4_PROMPT_GROUP`, `ARES_Q4_PROMPT_MAX_N` in `kernels/q4_prompt.cuh`).
+const PROMPT_READ_GROUP: u32 = 256;
+const PROMPT_READ_MAX_N: u32 = 4096;
+
+/// The block of `ares_q4_up_mix` (`kernels/q4_prompt.cuh`): the most streams, the rows of the step
+/// and the values of the mixed input it computes, and its threads.
+const UP_MIX_STREAMS: u32 = 4;
+const UP_MIX_ROWS: u32 = 128;
+const UP_MIX_VALUES: u32 = 32;
+const UP_MIX_THREADS: u32 = 256;
+
+/// The values of K in a stage of `ares_q4_up_mix`'s tiles for a type (`AresQ4UpTile::KC`): the
+/// decoders of two types cut a row into items that lie 64 values apart.
+fn up_mix_step(ty: GgmlType) -> u32 {
+    if matches!(ty, GgmlType::Q4_K | GgmlType::Q5_K) { 64 } else { 32 }
+}
+
+/// The dynamic shared memory of a block of `ares_q4_up_mix` (`AresQ4UpTile::BYTES`): three stages of
+/// 32 values of K, or two of 64, of the rows of the step and the weights as f16, and the type's
+/// table.
+fn up_mix_shared_bytes(ty: GgmlType) -> u32 {
+    let step = up_mix_step(ty);
+    let stages = if step == 32 { 3 } else { 2 };
+    let table = types::info(ty).map_or(0, |t| t.tile.table);
+    stages * (UP_MIX_ROWS + UP_MIX_STREAMS * UP_MIX_VALUES) * 2 * step + table
+}
 /// The most rows a fused read takes (`ARES_MAX_BATCH`).
 const READ_MAX_ROWS: u32 = 8;
 

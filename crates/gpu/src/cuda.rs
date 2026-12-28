@@ -2980,6 +2980,25 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
         Ok(unsafe { ares_cuda::Q4Kernels::wide_mix(self, stream, x16, gate, act, rows, hc, n) }?)
     }
 
+    fn mixes_in_up(&self, ty: GgmlType, sizes: (u32, u32, u32)) -> bool {
+        ares_cuda::Q4Kernels::mixes_in_up(self, ty, sizes)
+    }
+
+    unsafe fn wide_up_mix(
+        &self,
+        stream: &Stream,
+        inputs: (DevicePtr, DevicePtr),
+        up: crate::MixerMatrix,
+        act: DevicePtr,
+        rows: u32,
+        sizes: (u32, u32, u32),
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::wide_up_mix`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::wide_up_mix(self, stream, inputs, up, act, rows, sizes)
+        }?)
+    }
+
     unsafe fn stream_write(
         &self,
         stream: &Stream,

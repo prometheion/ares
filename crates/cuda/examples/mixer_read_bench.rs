@@ -18,8 +18,12 @@
 //!
 //! `--prompt` times the read of a prompt's rows instead, launch by launch: the kernels made for
 //! it (`Q4Kernels::wide_read`, `Kernels::matmul_parts`, `Q4Kernels::wide_squash`, the product of
-//! `up`, `Q4Kernels::wide_mix`) and the chain of the pointwise kernels with a product and a
-//! conversion of its own per matrix.
+//! `up` with the gated mean, `Q4Kernels::wide_up_mix`), the same with that product and the mean
+//! by kernels of their own (`Q4Kernels::wide_mix`), and the chain of the pointwise kernels with a
+//! product and a conversion of its own per matrix. Every launch and the whole read are timed in
+//! bursts, back to back; "behind a sweep" is a read whose residual has left the L2 cache, as in a
+//! model, where a layer's other kernels run between two reads: the median of reads timed one by
+//! one, each behind a launch that fills 64 MiB.
 //!
 //! `--shape` is the streams, the values of a stream and the rank (Flash-Next's mixers by
 //! default; the 35B's are `4x2048x256`). `inject` is of the type of `down`, as the files have
@@ -35,6 +39,8 @@ use ares_cuda::{
 
 const BURST: u32 = 16;
 const ROUNDS: usize = 10;
+/// The reads of a prompt timed one by one behind a sweep of the L2 cache.
+const SWEPT: usize = 64;
 const DEFAULT_TYPES: &[&str] = &[
     "f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl", "q4_K", "q5_K", "q6_K",
     "q3_K",
@@ -342,6 +348,9 @@ fn bench_prompt(
     let pieces = Kernels::product_pieces(wide, rank);
     let (parts, gate, act) = (values(rank * pieces)?, values(wide)?, values(3 * n)?);
     let (start, end) = (Event::timed(device)?, Event::timed(device)?);
+    let other = zeros(16 << 20)?;
+    let stamps = (0..2 * SWEPT).map(|_| Event::timed(device)).collect::<Result<Vec<_>>>()?;
+    let fused = kernels.mixes_in_up(ty, (hc, n, rank));
     println!("{} (a prompt, {pieces} pieces of down, {copies} copies)", ty.name());
     for &rows in rows {
         let product = |w: &DeviceBuffer, x: &DeviceBuffer, y: &DeviceBuffer, (i, o): (u32, u32)| {
@@ -400,7 +409,12 @@ fn bench_prompt(
                     8 => kernels.squash(s, parts.ptr(), lo.ptr(), rows * rank, hc),
                     9 => convert(&lo, &lo16, rank),
                     10 => product(&inject, &x16, &inj, (wide, hc)),
-                    _ => kernels.mix_quant(s, xn.ptr(), gate.ptr(), act.ptr(), rows, hc, n),
+                    11 => kernels.mix_quant(s, xn.ptr(), gate.ptr(), act.ptr(), rows, hc, n),
+                    _ => {
+                        let (up, sizes) = (MixerMatrix { ptr: ups[at].ptr(), ty }, (hc, n, rank));
+                        let inputs = (lo16.ptr(), x16.ptr());
+                        kernels.wide_up_mix(s, inputs, up, act.ptr(), rows, sizes)
+                    }
                 }
             }
         };
@@ -421,12 +435,41 @@ fn bench_prompt(
             }
             Ok(best)
         };
-        let names = ["read", "down", "squash", "up", "mix"];
-        let each = names.iter().enumerate();
-        let each: Vec<String> = each
-            .map(|(k, name)| Ok(format!("{name} {:.1}", time(&[k])?)))
-            .collect::<Result<_>>()?;
-        println!("  {rows} rows: {} | {:.1} us a read", each.join(", "), time(&[0, 1, 2, 3, 4])?);
+        let swept = |list: &[usize]| -> Result<f32> {
+            for (at, pair) in stamps.chunks_exact(2).enumerate() {
+                // SAFETY: the buffer has 64 MiB.
+                unsafe { stream.fill(other.ptr(), 0, 64 << 20)? };
+                pair[0].record(&stream)?;
+                for &which in list {
+                    launch(which, at % copies)?;
+                }
+                pair[1].record(&stream)?;
+            }
+            stream.synchronize()?;
+            let mut us = stamps
+                .chunks_exact(2)
+                .map(|pair| Ok(pair[1].elapsed_ms_since(&pair[0])? * 1e3))
+                .collect::<Result<Vec<f32>>>()?;
+            us.sort_by(f32::total_cmp);
+            Ok(us[us.len() / 2])
+        };
+        let ways: [&[(usize, &str)]; 2] = [
+            &[(0, "read"), (1, "down"), (2, "squash"), (12, "up and mean")],
+            &[(0, "read"), (1, "down"), (2, "squash"), (3, "up"), (4, "mean")],
+        ];
+        for way in ways.into_iter().filter(|way| fused || way.len() == 5) {
+            let each: Vec<String> = way
+                .iter()
+                .map(|(k, name)| Ok(format!("{name} {:.1}", time(&[*k])?)))
+                .collect::<Result<_>>()?;
+            let list: Vec<usize> = way.iter().map(|(k, _)| *k).collect();
+            println!(
+                "  {rows} rows: {} | {:.1} us a read, {:.1} behind a sweep",
+                each.join(", "),
+                time(&list)?,
+                swept(&list)?
+            );
+        }
         let names = ["norm", "copy", "down", "squash", "copy", "inject", "mix"];
         let each = names.iter().enumerate();
         let each: Vec<String> = each

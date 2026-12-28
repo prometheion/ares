@@ -88,7 +88,8 @@ pub(crate) struct Chain {
 /// The buffers of a wide read beside [`Read`]'s: the normed streams as f16 activations, and as
 /// f32 where a product of the pipeline's reads them so ([`Read::xn`] is not written), the parts
 /// of the down projection's output, the low-rank values (`rank` f32 a row, and f16 activations),
-/// and the mixer's gate.
+/// and the mixer's gate, which a read whose product of `up` takes the mean along
+/// (`mix_in_up`, [`ares_gpu::MixerKernels::wide_up_mix`]) does not write.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Wide {
     pub xn16: DevicePtr,
@@ -97,6 +98,7 @@ pub(crate) struct Wide {
     pub lo: DevicePtr,
     pub lo16: DevicePtr,
     pub gate: DevicePtr,
+    pub mix_in_up: bool,
 }
 
 impl Mixer {
@@ -187,8 +189,8 @@ impl Mixer {
     ///
     /// # Safety
     ///
-    /// The contracts of `ares_cuda::Q4Kernels::{read_down, wide_read, wide_squash, wide_mix}`,
-    /// and the products'.
+    /// The contracts of `ares_cuda::Q4Kernels::{read_down, wide_read, wide_squash, wide_mix,
+    /// wide_up_mix}`, and the products'.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn wide_read<B: Gpu>(
         &self,
@@ -212,8 +214,13 @@ impl Mixer {
             }
             let pieces = product(Product::Down, c.xn16, c.parts)?;
             kernels.wide_squash(stream, (c.parts, pieces), c.lo, c.lo16, rows, rank, hc)?;
-            product(Product::Up, c.lo16, c.gate)?;
-            kernels.wide_mix(stream, c.xn16, c.gate, rd.m, rows, hc, n)?;
+            if c.mix_in_up {
+                let sizes = (hc, n, rank);
+                kernels.wide_up_mix(stream, (c.lo16, c.xn16), w.up, rd.m, rows, sizes)?;
+            } else {
+                product(Product::Up, c.lo16, c.gate)?;
+                kernels.wide_mix(stream, c.xn16, c.gate, rd.m, rows, hc, n)?;
+            }
         }
         Ok(())
     }

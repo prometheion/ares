@@ -1,0 +1,468 @@
+// The read of the stream mixer of qwen4exp for the rows of a prompt, without the gate in memory:
+//
+//   ares_q4_prompt_read  a block a row: the write of the last half block's output, the norm of the
+//                        streams, the normed values as f16 activations (the input of the product
+//                        of `down`), and `inject @ xn`
+//   ares_q4_up_mix       the product of `up` on the tensor cores, whose sums stay in registers and
+//                        go straight into the gated mean of the streams and its quantization
+//
+// Between the two are the product of `down` in pieces (mm.cuh) and ares_q4_wide_squash
+// (q4_wide.cuh), which has the whole read by kernels of its own for the steps: `up`'s sums there go
+// through memory, four times the bytes of the mixed input, written once and read once.
+//
+// Ported from Basalt (https://github.com/jesdga95/basalt, commit
+// 14a54d72362ff3c92d15acc19fd3054cf20bc3b6, MIT License, Copyright (c) 2026 Jesus Gulfo),
+// src/models/qwen4exp/prefill/kernels_body_hc.inc: `hc_read_kernel` (a group of 256 threads per
+// stream, the streams' values held in registers from the write to the encoding, the dots of
+// `inject` over the held values) and `gr_up_mix_kernel` / `gr_up_mix_q_kernel` (tiles of 128 rows
+// by 32 values of every stream, three stages of shared memory, the order of the weight rows that
+// gives a lane four adjacent values, the mean in the epilogue). Basalt follows ninfer's fused
+// prefill mix there (https://github.com/Neroued/ninfer, src/ops/gated_residual/mix/fp8/rtx5090/
+// fused_prefill.cuh, Apache License 2.0). What differs here:
+//
+//   - the matrices are in the file's type and decoded by the readers of the tile kernels
+//     (mm_types.cuh) and of the fused read (q4_fused.cuh), not converted to rows of FP8;
+//   - the products are of f16 with f32 sums, the residual is f32, and the normed streams are read
+//     back as the f16 rows the product of `down` reads;
+//   - the mixed input is written as quantized activations (quantize_act.cuh);
+//   - the widths are arguments.
+//
+// A row's bits depend on the shape of the mixer alone: a sum is one chain over K in order whatever
+// block and lane it falls to. Not built for AMD's cards, whose reads keep q4_wide.cuh.
+#pragma once
+
+#include "act_f16.cuh"
+#include "common.cuh"
+#include "layer_math.cuh"
+#include "mm_types.cuh"
+#include "mm_types_more.cuh"
+#include "q4_fused.cuh"
+
+#if !ARES_HIP
+
+// The most streams of a mixer the two kernels take, and the most values of a stream the first does.
+#define ARES_Q4_PROMPT_STREAMS 4
+#define ARES_Q4_PROMPT_GROUP 256
+#define ARES_Q4_PROMPT_PARTS 4
+#define ARES_Q4_PROMPT_MAX_N (ARES_Q4_PROMPT_GROUP * ARES_Q4_PROMPT_PARTS * 4)
+
+static __device__ __forceinline__ float ares_warp_max(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
+    }
+    return v;
+}
+
+// The read of row `blockIdx.x` up to the product of `down`, with the arguments and results of
+// ares_q4_wide_read_t (q4_wide.cuh) but for the normed streams in f32, which it does not write.
+// ARES_Q4_PROMPT_GROUP threads per stream, one block per row; `inject` may be null.
+template <class W>
+static __device__ __forceinline__ void ares_q4_prompt_read_t(float* r, const float* block_out, const float* inj,
+                                                             const float* norm, __half* x16, const uint8_t* inject,
+                                                             float* inj_out, uint32_t ty, uint32_t block, uint32_t rows,
+                                                             uint32_t hc, uint32_t n, float eps) {
+    constexpr int PARTS = ARES_Q4_PROMPT_PARTS;
+    __shared__ float squares[32], peaks[32], dots[ARES_Q4_PROMPT_STREAMS][32];
+    const uint32_t row = blockIdx.x, tid = threadIdx.x;
+    const uint32_t c = tid / ARES_Q4_PROMPT_GROUP, first = tid % ARES_Q4_PROMPT_GROUP;
+    const uint32_t lane = tid & 31, warp = tid >> 5, warps = blockDim.x >> 5;
+    const uint32_t chunks = n >> 2;
+    float4* const r4 = reinterpret_cast<float4*>(r) + (static_cast<size_t>(row) * hc + c) * chunks;
+    const float4* const o4 = reinterpret_cast<const float4*>(block_out) + static_cast<size_t>(row) * chunks;
+    const float4* const w4 = reinterpret_cast<const float4*>(norm) + static_cast<size_t>(c) * chunks;
+
+    // This thread's values of its stream stay in registers to the end.
+    float4 v[PARTS];
+#pragma unroll
+    for (int p = 0; p < PARTS; p++) {
+        const uint32_t k = first + p * ARES_Q4_PROMPT_GROUP;
+        v[p] = k < chunks ? r4[k] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    const bool write = block_out != nullptr;
+    const float factor =
+        write ? 2.0f * ares_sigmoid(inj[static_cast<size_t>(row) * hc + c] / static_cast<float>(hc)) : 0.0f;
+    float ssq = 0.0f;
+#pragma unroll
+    for (int p = 0; p < PARTS; p++) {
+        const uint32_t k = first + p * ARES_Q4_PROMPT_GROUP;
+        if (k < chunks) {
+            if (write) {
+                const float4 o = o4[k];
+                v[p] = make_float4(fmaf(o.x, factor, v[p].x), fmaf(o.y, factor, v[p].y), fmaf(o.z, factor, v[p].z),
+                                   fmaf(o.w, factor, v[p].w));
+                r4[k] = v[p];
+            }
+            ssq += (v[p].x * v[p].x + v[p].y * v[p].y) + (v[p].z * v[p].z + v[p].w * v[p].w);
+        }
+    }
+    ssq = ares_warp_sum(ssq);
+    if (lane == 0) {
+        squares[warp] = ssq;
+    }
+    __syncthreads();
+    constexpr uint32_t WARPS = ARES_Q4_PROMPT_GROUP / 32;
+    const float scale = rsqrtf(ares_warp_sum(lane < WARPS ? squares[c * WARPS + lane] : 0.0f) / static_cast<float>(n) + eps);
+
+    const uint32_t bv = (block & 0xffu) != 0 ? block & 0xffu : 256u;
+    const size_t row_bytes = static_cast<size_t>(hc * n / bv) * (block >> 8);
+    float peak = 0.0f, dot[ARES_Q4_PROMPT_STREAMS];
+#pragma unroll
+    for (int j = 0; j < ARES_Q4_PROMPT_STREAMS; j++) {
+        dot[j] = 0.0f;
+    }
+#pragma unroll
+    for (int p = 0; p < PARTS; p++) {
+        const uint32_t k = first + p * ARES_Q4_PROMPT_GROUP;
+        if (k < chunks) {
+            const float4 w = w4[k];
+            v[p] = make_float4(v[p].x * scale * w.x, v[p].y * scale * w.y, v[p].z * scale * w.z, v[p].w * scale * w.w);
+            peak = fmaxf(peak, ares_f16_act_max4(v[p]));
+            if (inject != nullptr) {
+#pragma unroll
+                for (uint32_t j = 0; j < ARES_Q4_PROMPT_STREAMS; j++) {
+                    if (j < hc) {
+                        dot[j] += ares_q4_dot4(W::run4(inject + j * row_bytes, 4 * (c * chunks + k), ty), v[p]);
+                    }
+                }
+            }
+        }
+    }
+    peak = ares_warp_max(peak);
+    if (lane == 0) {
+        peaks[warp] = peak;
+    }
+    if (inject != nullptr) {
+#pragma unroll
+        for (uint32_t j = 0; j < ARES_Q4_PROMPT_STREAMS; j++) {
+            const float s = ares_warp_sum(dot[j]);
+            if (lane == 0) {
+                dots[j][warp] = s;
+            }
+        }
+    }
+    __syncthreads();
+    if (inject != nullptr && warp < hc) {
+        const float s = ares_warp_sum(lane < warps ? dots[warp][lane] : 0.0f);
+        if (lane == 0) {
+            inj_out[static_cast<size_t>(row) * hc + warp] = s;
+        }
+    }
+    float down, up;
+    ares_f16_act_scale(ares_warp_max(lane < warps ? peaks[lane] : 0.0f), &down, &up);
+    if (tid == 0) {
+        ares_f16_act_factors(x16, hc * n, rows)[row] = up;
+    }
+    __half* const h = x16 + static_cast<size_t>(row) * ares_f16_act_pitch(hc * n);
+#pragma unroll
+    for (int p = 0; p < PARTS; p++) {
+        const uint32_t k = first + p * ARES_Q4_PROMPT_GROUP;
+        if (k < chunks) {
+            ares_f16_act_store(h, c * chunks + k, v[p], down);
+        }
+    }
+}
+
+#define ARES_Q4_PROMPT_READ(NAME, W)                                                                          \
+    extern "C" __global__ void __launch_bounds__(ARES_Q4_PROMPT_GROUP * ARES_Q4_PROMPT_STREAMS)                \
+        NAME(float* r, const float* block_out, const float* inj, const float* norm, __half* x16,              \
+             const uint8_t* inject, float* inj_out, uint32_t ty, uint32_t block, uint32_t rows, uint32_t hc,  \
+             uint32_t n, float eps) {                                                                         \
+        ares_q4_prompt_read_t<W>(r, block_out, inj, norm, x16, inject, inj_out, ty, block, rows, hc, n, eps); \
+    }
+
+// ---------------------------------------------------------------------------
+// The product of `up` with the gated mean.
+//
+// A block takes ARES_Q4_UP_ROWS rows of the step and ARES_Q4_UP_VALUES values of the mixed input,
+// so the rows of `up` of those values in every stream: 128 at four streams. The rows of the step
+// are the A operand of `mma` (16 rows) and the weights the B operand (8 columns); a warp has 32
+// rows and 16 values, all streams.
+#define ARES_Q4_UP_ROWS 128
+#define ARES_Q4_UP_VALUES 32
+#define ARES_Q4_UP_WEIGHTS (ARES_Q4_PROMPT_STREAMS * ARES_Q4_UP_VALUES)
+
+// The tiles in shared memory: `KC` values of K a stage, rows without a gap. Two of the types cut
+// an item of 32 values into runs 32 values apart (mm.cuh), so their stages hold 64.
+template <class T>
+struct AresQ4UpTile {
+    static constexpr int KC = T::RUN_STRIDE == 16 ? 32 : 64;
+    static constexpr int STAGES = KC == 32 ? 3 : 2;
+    static constexpr int ROW = KC * 2;  // bytes
+    static constexpr int CHUNKS = ROW / 16;
+    static constexpr int STAGE = (ARES_Q4_UP_ROWS + ARES_Q4_UP_WEIGHTS) * ROW;
+    static constexpr int BYTES = STAGES * STAGE + T::SMEM_BYTES;
+    // Blocks that fit a multiprocessor (its blocks share about 100 KB).
+    static constexpr int BLOCKS = STAGES * STAGE <= 49152 ? 2 : 1;
+    // Where 16 bytes of a row are: their index is mixed with the row's, so that the eight rows an
+    // `ldmatrix` reads lie in distinct banks.
+    static __device__ __forceinline__ uint32_t at(uint32_t row, uint32_t chunk) {
+        return row * ROW + ((chunk ^ ((row / (128 / ROW)) & (CHUNKS - 1))) << 4);
+    }
+};
+
+// The value of the mixed input (of a block's 32) whose weights are column `g` of the tile. A warp
+// has two instructions' columns, eight each; column c of instruction db is value 4 (c / 2) + 2 db +
+// c % 2, so the lane that holds columns 2 q and 2 q + 1 of both has the values 4 q to 4 q + 3.
+static __device__ __forceinline__ uint32_t ares_q4_up_value(uint32_t g) {
+    const uint32_t s = g & 15, db = s >> 3, c = s & 7;
+    return (g & 16) + 4 * (c >> 1) + 2 * db + (c & 1);
+}
+
+// lo16   `rows` rows of `rank` f16 activations (ares_q4_wide_squash)
+// up     hc * n rows of `rank` values of the type T
+// x16    `rows` rows of hc * n f16 activations, the normed streams
+// act    the mixed input as quantized activations over rows * n values:
+//          m[row][i] = (1 / hc) * sum_c x[row][c][i] * sigmoid(sum_k up[c n + i][k] * lo[row][k])
+// rank and n are multiples of 32 (rank of 64 where a stage has as many), hc is at most
+// ARES_Q4_PROMPT_STREAMS. The grid is n / 32 blocks by a block for every ARES_Q4_UP_ROWS rows.
+template <class T>
+static __device__ __forceinline__ void ares_q4_up_mix_t(const __half* __restrict__ lo16, const uint8_t* __restrict__ up,
+                                                        const __half* __restrict__ x16, int8_t* __restrict__ act,
+                                                        uint32_t rows, uint32_t hc, uint32_t n, uint32_t rank) {
+    using Tile = AresQ4UpTile<T>;
+    constexpr int STAGES = Tile::STAGES, KC = Tile::KC, HC = ARES_Q4_PROMPT_STREAMS;
+    constexpr uint32_t THREADS = 256, A_BYTES = ARES_Q4_UP_ROWS * Tile::ROW;
+    constexpr int A_PIECES = ARES_Q4_UP_ROWS * Tile::CHUNKS / THREADS, ITEMS = KC / 32;
+    static_assert(!AresFactor<T>::value, "the mixers of these files have no factors");
+    ares_check_smem(Tile::BYTES);
+    const uint32_t tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const uint32_t wm = warp & 3, wn = warp >> 2;  // 32 rows of the step by 16 values
+    const uint32_t row0 = blockIdx.y * ARES_Q4_UP_ROWS, i0 = blockIdx.x * ARES_Q4_UP_VALUES;
+    const uint32_t steps = rank / KC;
+    const size_t lo_pitch = ares_act_f16_pitch(rank), x_pitch = ares_act_f16_pitch(hc * n);
+    const size_t up_bytes = static_cast<size_t>(rank / T::BLOCK_VALUES) * T::BLOCK_BYTES;
+    uint8_t* const table = ares_dyn_smem + STAGES * Tile::STAGE;
+    if (T::SMEM_BYTES > 0) {
+        T::init(table, tid, THREADS);
+    }
+
+    // The rows of the step: 16 bytes a thread and turn, by copies that run beside the products.
+    auto load_rows = [&](uint32_t step) {
+        uint8_t* const to = ares_dyn_smem + (step % STAGES) * Tile::STAGE;
+#pragma unroll
+        for (int u = 0; u < A_PIECES; u++) {
+            const uint32_t id = tid + u * THREADS, row = id / Tile::CHUNKS, chunk = id % Tile::CHUNKS;
+            const bool on = row0 + row < rows;
+            const __half* from = lo16 + (on ? row0 + row : 0) * lo_pitch + step * KC + chunk * 8;
+            ares_cp_async16(to + Tile::at(row, chunk), from, on ? 16u : 0u);
+        }
+        ares_cp_commit();
+    };
+    // The weights: an item of 32 values of a row a thread, read into registers and decoded into the
+    // tile after the products of the step before.
+    const uint32_t item = tid % ITEMS, weight = tid / ITEMS;
+    const uint32_t stream = weight / ARES_Q4_UP_VALUES;
+    const bool decodes = weight < ARES_Q4_UP_WEIGHTS && stream < hc;
+    const uint8_t* const w_row =
+        up + (static_cast<size_t>(stream) * n + i0 + ares_q4_up_value(weight % ARES_Q4_UP_VALUES)) * up_bytes;
+    auto load_weights = [&](uint32_t step, typename T::Raw& raw) {
+        if (decodes) {
+            const uint32_t g32 = step * ITEMS + item;
+            raw = ares_mm_load<T, true>(w_row, g32 >> 1, g32 & 1);
+        }
+    };
+    auto store_weights = [&](uint32_t step, const typename T::Raw& raw) {
+        if (decodes) {
+            const uint32_t g32 = step * ITEMS + item;
+            uint32_t v[2][8];
+            ares_mm_decode_item<T>(raw, g32 >> 1, g32 & 1, table, true, v);
+            uint8_t* const to = ares_dyn_smem + (step % STAGES) * Tile::STAGE + A_BYTES;
+#pragma unroll
+            for (int run = 0; run < 2; run++) {
+                const uint32_t chunk = (item * T::ITEM_STRIDE + run * T::RUN_STRIDE) >> 3;
+                *reinterpret_cast<uint4*>(to + Tile::at(weight, chunk)) = make_uint4(v[run][0], v[run][1], v[run][2], v[run][3]);
+                *reinterpret_cast<uint4*>(to + Tile::at(weight, chunk + 1)) = make_uint4(v[run][4], v[run][5], v[run][6], v[run][7]);
+            }
+        }
+    };
+
+    // The streams' values the mean reads, into L2 while the product runs.
+#pragma unroll
+    for (int u = 0; u < 2; u++) {
+        const uint32_t id = tid + u * THREADS, row = row0 + id / HC, c = id % HC;
+        if (row < rows && c < hc) {
+            ares_prefetch_l2(x16 + row * x_pitch + static_cast<size_t>(c) * n + i0);
+        }
+    }
+    float acc[2][HC][2][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; mt++) {
+#pragma unroll
+        for (int c = 0; c < HC; c++) {
+#pragma unroll
+            for (int db = 0; db < 2; db++) {
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    acc[mt][c][db][e] = 0.0f;
+                }
+            }
+        }
+    }
+    typename T::Raw raw[STAGES - 1];
+#pragma unroll
+    for (int s = 0; s < STAGES - 1; s++) {
+        if (s < static_cast<int>(steps)) {
+            load_rows(s);
+            load_weights(s, raw[s]);
+        }
+    }
+    if (T::SMEM_BYTES > 0) {
+        __syncthreads();
+    }
+#pragma unroll
+    for (int s = 0; s < STAGES - 1; s++) {
+        if (s < static_cast<int>(steps)) {
+            store_weights(s, raw[s]);
+        }
+    }
+#pragma unroll 1
+    for (uint32_t step = 0; step < steps; step++) {
+        const uint32_t next = step + STAGES - 1;
+        if (next <= steps) {
+            ares_cp_wait_group<STAGES - 2>();
+        } else {
+            ares_cp_wait_all();
+        }
+        __syncthreads();
+        if (next < steps) {
+            load_rows(next);
+            load_weights(next, raw[0]);
+        }
+        const uint8_t* const a_at = ares_dyn_smem + (step % STAGES) * Tile::STAGE;
+        const uint8_t* const b_at = a_at + A_BYTES;
+#pragma unroll
+        for (int kk = 0; kk < KC / 16; kk++) {
+            uint32_t a[2][4], b[HC][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; mt++) {
+                ares_ldmatrix_x4(a[mt], a_at + Tile::at(wm * 32 + mt * 16 + (lane & 15), kk * 2 + (lane >> 4)));
+            }
+#pragma unroll
+            for (int c = 0; c < HC; c++) {
+                const uint32_t row = c * ARES_Q4_UP_VALUES + wn * 16 + (lane & 7) + ((lane >> 4) << 3);
+                ares_ldmatrix_x4(b[c], b_at + Tile::at(row, kk * 2 + ((lane >> 3) & 1)));
+            }
+#pragma unroll
+            for (int mt = 0; mt < 2; mt++) {
+#pragma unroll
+                for (int c = 0; c < HC; c++) {
+#pragma unroll
+                    for (int db = 0; db < 2; db++) {
+                        ares_mma_f16_k16(acc[mt][c][db], a[mt], b[c][db * 2], b[c][db * 2 + 1]);
+                    }
+                }
+            }
+        }
+        if (next < steps) {
+            store_weights(next, raw[0]);
+        }
+    }
+
+    // The mean, as ares_q4_mix_quant_of: a lane has four adjacent values of four rows of the step.
+    const float* const lo_factors = reinterpret_cast<const float*>(
+        reinterpret_cast<const uint8_t*>(lo16) + ares_act_ds_offset(static_cast<size_t>(rows) * lo_pitch * 2));
+    const float* const x_factors = reinterpret_cast<const float*>(
+        reinterpret_cast<const uint8_t*>(x16) + ares_act_ds_offset(static_cast<size_t>(rows) * x_pitch * 2));
+    const uint32_t g = lane >> 2, q = lane & 3, i = i0 + wn * 16 + 4 * q;
+    const float count = static_cast<float>(hc);
+    // A group of 32 values that shares a scale is two warps wide: they exchange their part of its
+    // maximum, then of its codes' sum, over the products' shared memory.
+    float* const shared = reinterpret_cast<float*>(ares_dyn_smem);
+    float4 m[2][2];
+    __syncthreads();
+#pragma unroll
+    for (int mt = 0; mt < 2; mt++) {
+#pragma unroll
+        for (int rh = 0; rh < 2; rh++) {
+            const uint32_t at = wm * 32 + mt * 16 + rh * 8 + g, row = row0 + at;
+            float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (row < rows) {
+                const float by = lo_factors[row], x_by = x_factors[row];
+#pragma unroll
+                for (uint32_t c = 0; c < HC; c++) {
+                    if (c < hc) {
+                        const uint2 h = *reinterpret_cast<const uint2*>(x16 + row * x_pitch + static_cast<size_t>(c) * n + i);
+                        const float2 xa = __half22float2(*reinterpret_cast<const __half2*>(&h.x));
+                        const float2 xb = __half22float2(*reinterpret_cast<const __half2*>(&h.y));
+                        s.x = fmaf(xa.x * x_by, ares_sigmoid(acc[mt][c][0][rh * 2] * by), s.x);
+                        s.y = fmaf(xa.y * x_by, ares_sigmoid(acc[mt][c][0][rh * 2 + 1] * by), s.y);
+                        s.z = fmaf(xb.x * x_by, ares_sigmoid(acc[mt][c][1][rh * 2] * by), s.z);
+                        s.w = fmaf(xb.y * x_by, ares_sigmoid(acc[mt][c][1][rh * 2 + 1] * by), s.w);
+                    }
+                }
+                s = make_float4(s.x / count, s.y / count, s.z / count, s.w / count);
+            }
+            m[mt][rh] = s;
+            float peak = ares_f16_act_max4(s);
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 1));
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, 2));
+            if (q == 0) {
+                shared[2 * at + wn] = peak;
+            }
+        }
+    }
+    __syncthreads();
+    const size_t values = static_cast<size_t>(rows) * n;
+    uint8_t* const base = reinterpret_cast<uint8_t*>(act);
+    float scale[2][2];
+#pragma unroll
+    for (int mt = 0; mt < 2; mt++) {
+#pragma unroll
+        for (int rh = 0; rh < 2; rh++) {
+            const uint32_t at = wm * 32 + mt * 16 + rh * 8 + g, row = row0 + at;
+            const float4 s = m[mt][rh];
+            const float peak = fmaxf(shared[2 * at], shared[2 * at + 1]);
+            const float d = peak / 127.0f;
+            float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+            if (peak != 0.0f) {
+                c0 = roundf(s.x / d);
+                c1 = roundf(s.y / d);
+                c2 = roundf(s.z / d);
+                c3 = roundf(s.w / d);
+            }
+            scale[mt][rh] = d;
+            // Whole numbers of at most 127: their f32 sum is exact in any order.
+            float sum = (c0 + c1) + (c2 + c3);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+            if (q == 0) {
+                shared[2 * (ARES_Q4_UP_ROWS + at) + wn] = sum;
+            }
+            if (row < rows) {
+                const size_t chunk = (static_cast<size_t>(row) * n + i) >> 2;
+                reinterpret_cast<uint32_t*>(base)[chunk] =
+                    static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(c0))) |
+                    (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(c1))) << 8) |
+                    (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(c2))) << 16) |
+                    (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(c3))) << 24);
+                reinterpret_cast<float4*>(base + ares_act_x_offset(values))[chunk] = s;
+            }
+        }
+    }
+    __syncthreads();
+    if (wn == 0 && q == 0) {
+#pragma unroll
+        for (int mt = 0; mt < 2; mt++) {
+#pragma unroll
+            for (int rh = 0; rh < 2; rh++) {
+                const uint32_t at = wm * 32 + mt * 16 + rh * 8 + g, row = row0 + at;
+                if (row < rows) {
+                    const float sum = shared[2 * (ARES_Q4_UP_ROWS + at)] + shared[2 * (ARES_Q4_UP_ROWS + at) + 1];
+                    const float d = scale[mt][rh];
+                    reinterpret_cast<float2*>(base + ares_act_ds_offset(values))[(static_cast<size_t>(row) * n + i0) >> 5] =
+                        make_float2(d, d * sum);
+                }
+            }
+        }
+    }
+}
+
+#define ARES_Q4_UP_MIX(NAME, T)                                                                                   \
+    extern "C" __global__ void __launch_bounds__(256, AresQ4UpTile<T>::BLOCKS)                                    \
+        ares_q4_up_mix_##NAME(const __half* lo16, const uint8_t* up, const __half* x16, int8_t* act, uint32_t rows, \
+                              uint32_t hc, uint32_t n, uint32_t rank) {                                           \
+        ares_q4_up_mix_t<T>(lo16, up, x16, act, rows, hc, n, rank);                                               \
+    }
+
+#endif  // !ARES_HIP

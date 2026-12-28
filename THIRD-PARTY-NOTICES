@@ -273,15 +273,19 @@ SOFTWARE.
 Basalt
 ------
 https://github.com/jesdga95/basalt (commit d2a53006a478aa7a7ba381614dcca81b746db464,
-and 14a54d72362ff3c92d15acc19fd3054cf20bc3b6 for fp4.cuh)
+and 14a54d72362ff3c92d15acc19fd3054cf20bc3b6 for fp4.cuh and q4_prompt.cuh)
 
 Used in: crates/cuda/kernels/layer_delta_chunk.cuh (the gated delta rule of
 prompts in chunks of 16 rows on the tensor cores: the preparation of a chunk's
 q and k, its solve (I + L)^-1 diag(beta) and decayed products, and the
 recurrence with the state in mma accumulators, a producer warp and a ring of
-stages; src/kernels/cuda/gdn_prompt.cu), and crates/cuda/kernels/fp4.cuh with
+stages; src/kernels/cuda/gdn_prompt.cu), crates/cuda/kernels/fp4.cuh with
 crates/cuda/src/kernels/fp4.rs (the FP4 products of dense prompts on compute
-12.0 and the rounding of their activations; src/prefill/fp4_dense.cu).
+12.0 and the rounding of their activations; src/prefill/fp4_dense.cu), and
+crates/cuda/kernels/q4_prompt.cuh (the read of a stream mixer for the rows of a
+prompt: the write, norm, inject product and encoding in one kernel, and the
+product of `up` with the gated mean in its epilogue;
+src/models/qwen4exp/prefill/kernels_body_hc.inc).
 
 MIT License
 
@@ -327,8 +331,10 @@ https://github.com/Neroued/ninfer
 Used in: crates/cuda/kernels/layer_delta_chunk.cuh, through Basalt's port: the
 pipeline of the chunked recurrence, its warp-local state and the fragment order
 of its 16 x 16 controls
-(src/ops/linear_attention/gated_delta_net/recurrence/rtx5090/chunk_recurrence.cuh).
-By Neroued and the ninfer contributors.
+(src/ops/linear_attention/gated_delta_net/recurrence/rtx5090/chunk_recurrence.cuh);
+and crates/cuda/kernels/q4_prompt.cuh, through Basalt's port: the fused mix of
+prompt rows (src/ops/gated_residual/mix/fp8/rtx5090/fused_prefill.cuh). By
+Neroued and the ninfer contributors.
 
 Licensed under the Apache License, Version 2.0 (the same text as Ares's
 LICENSE).
