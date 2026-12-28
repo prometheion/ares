@@ -42,7 +42,7 @@ Both pipelines read a model's description, so a new model becomes a description 
 **It goes through six parts, in this order.** Each gathers the levers known so far with what was measured, gives every one a number for a whole agent run, and adds what the profile finds. A lever is then built, joined with others into one design, or struck out because it is not worth it. None is built before that, apart from the kernels and what the first release takes:
 1. #540, **several requests at once**, steps and the host;
 2. #541, **prompts of mixtures**, the decode right after them (#424: half speed in the first 300 tokens after a 32K prompt), and K and V beyond VRAM;
-3. #542, **SSD streaming and little RAM**. A guess of the next experts trained once for each model is tried on recordings before that, as soon as Mistral 5 Nano runs: on the 35B, Flash-Next and Mistral. Weighed first there: **#94, stand-in experts** (opt-in, as they change the output): a rare expert that only the drive holds is replaced by one in memory, on prompts and in replies;
+3. #542, **SSD streaming and little RAM**. The goal: half of a mixture's experts on the drive, and hardly any slowdown. A guess of the next experts trained once for each model is tried on recordings before that, as soon as Mistral 5 Nano runs: on the 35B, Flash-Next and Mistral. Weighed first there: **#94, stand-in experts** (opt-in, as they change the output): a rare expert that only the drive holds is replaced by one in memory, on prompts and in replies;
 4. #543, **two and more cards**;
 5. #544, **drafting**;
 6. #545, **kernels, card classes and the CPU**: what the early round left, and the CPU's part.
