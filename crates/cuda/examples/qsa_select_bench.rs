@@ -12,19 +12,23 @@
 //! ```sh
 //! cargo run --release -p ares-cuda --example qsa_select_bench -- \
 //!     [--device N] [--cells 131072,393216,786432] [--rows 1,4] [--shape 4x128] \
-//!     [--top-k 2048] [--layers 10] [--keys f32|f16]
+//!     [--top-k 2048] [--layers 10] [--keys f32|f16] [--block 4] [--signed] [--check]
 //! ```
 //!
 //! `--shape` is the indexer's query heads and key values (the 35B's 4 x 128 by default;
 //! transformers' default for a dense Qwen4 is 16 x 256). The rows are the last cells of the
 //! sequence. `--keys` is the format of the pooled keys (f16, as the server serves them, unless
-//! given).
+//! given). `--block` is the cells of a block (1: an indexer that scores every cell alone).
+//! `--signed` gives each head of a row a weight, three in four negative, so that most scores are.
+//! `--check` compares the picks of single cells with a sort of the scores first, and says how
+//! many rows differ: a card no test suite runs on shows here that its kernels are right.
 
 use ares_cuda::{
     AttnRow, Device, DeviceBuffer, Event, IndexerShape, KeyFormat, Q4Kernels, Result,
     SelectionRule, Stream, Wait, devices,
 };
 use ares_testing::Rng;
+use ares_testing::indexer::best;
 
 const ROUNDS: usize = 8;
 
@@ -36,6 +40,8 @@ fn main() -> Result<()> {
     let mut top_k = 2048u32;
     let mut layers = 10usize;
     let mut keys = KeyFormat::F16;
+    let mut block = 4u32;
+    let mut run = Run { signed: false, check: false };
     let mut args = std::env::args().skip(1);
     let list = |value: String| -> Vec<u32> {
         value.split(',').map(|v| v.parse().expect("a list of numbers")).collect()
@@ -49,6 +55,9 @@ fn main() -> Result<()> {
             }
             "--top-k" => top_k = args.next().expect("--top-k").parse().expect("--top-k"),
             "--layers" => layers = args.next().expect("--layers").parse().expect("--layers"),
+            "--block" => block = args.next().expect("--block").parse().expect("--block"),
+            "--signed" => run.signed = true,
+            "--check" => run.check = true,
             "--keys" => {
                 keys = match args.next().expect("--keys needs a value").as_str() {
                     "f32" => KeyFormat::F32,
@@ -64,7 +73,7 @@ fn main() -> Result<()> {
             other => panic!("unknown argument {other}"),
         }
     }
-    let shape = IndexerShape { n_head: shape.0, key_dim: shape.1, block: 4, top_k, rope_dim: 64 };
+    let shape = IndexerShape { n_head: shape.0, key_dim: shape.1, block, top_k, rope_dim: 64 };
     for info in devices()?.into_iter().filter(|i| only_device.is_none_or(|d| d == i.ordinal)) {
         let device = Device::open(info.ordinal, Wait::Spin)?;
         let kernels = Q4Kernels::load(&device)?;
@@ -74,7 +83,7 @@ fn main() -> Result<()> {
             info.ordinal, info.name, info.multiprocessors, shape.n_head, shape.key_dim
         );
         for &n in &cells {
-            bench(&device, &kernels, shape, keys, n, &rows, layers)?;
+            bench(&device, &kernels, shape, keys, n, &rows, layers, run)?;
         }
     }
     Ok(())
@@ -97,6 +106,20 @@ fn floats(device: &Device, values: &[f32]) -> Result<DeviceBuffer> {
     Ok(buffer)
 }
 
+fn words(buffer: &DeviceBuffer, n: usize) -> Result<Vec<u32>> {
+    let mut bytes = vec![0u8; 4 * n];
+    buffer.read(0, &mut bytes)?;
+    Ok(bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect())
+}
+
+/// What is run besides the times of the plain kernels.
+#[derive(Clone, Copy)]
+struct Run {
+    signed: bool,
+    check: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn bench(
     device: &Device,
     kernels: &Q4Kernels,
@@ -105,6 +128,7 @@ fn bench(
     cells: u32,
     rows: &[u32],
     layers: usize,
+    run: Run,
 ) -> Result<()> {
     let stream = Stream::new(device, 0)?;
     let mut rng = Rng(0x5e1e_c7ed_0000_0001 ^ u64::from(cells));
@@ -135,6 +159,12 @@ fn bench(
         .map(|_| rng.unit())
         .collect();
     let u = floats(device, &u)?;
+    // Mostly negative weights, so that most scores are negative.
+    let w: Vec<f32> = (0..max_rows as usize * shape.n_head as usize)
+        .map(|i| if i % 4 == 3 { 0.3 } else { -1.0 } * rng.unit().abs())
+        .collect();
+    let w_all = floats(device, &w)?;
+    let w = run.signed.then(|| w_all.ptr());
     let stride = n_blocks as u32 + 1;
     let scores: Vec<DeviceBuffer> = (0..layers)
         .map(|_| DeviceBuffer::new(device, u64::from(max_rows) * u64::from(stride) * 4))
@@ -160,6 +190,7 @@ fn bench(
                         keys,
                         attn.ptr(),
                         u.ptr(),
+                        w,
                         table.ptr(),
                         pools[layer].ptr(),
                         scores[layer].ptr(),
@@ -187,6 +218,32 @@ fn bench(
             }
             Ok(())
         };
+        if run.check {
+            assert_eq!(block, 1, "--check is for blocks of one cell");
+            launch(1, 0)?;
+            stream.synchronize()?;
+            let got = words(&scores[0], (n_rows * stride) as usize)?;
+            launch(2, 0)?;
+            stream.synchronize()?;
+            let ranges = words(&lists, (n_rows * cap * 3) as usize)?;
+            let count = words(&counts, 4 * n_rows as usize)?;
+            let (mut wrong, mut negative, mut seen) = (0, 0usize, 0usize);
+            for i in 0..n_rows as usize {
+                let n = (cells - n_rows) as usize + i + 1;
+                let row: Vec<f32> =
+                    got[i * stride as usize..][..n].iter().map(|b| f32::from_bits(*b)).collect();
+                negative += row.iter().filter(|s| **s < 0.0).count();
+                seen += n;
+                let list = ranges[i * cap as usize * 3..].as_chunks::<3>().0;
+                let picks: Vec<u32> =
+                    list[..count[4 * i] as usize].iter().flat_map(|r| r[0]..r[1]).collect();
+                wrong += usize::from(picks != best(&row, shape.top_k as usize));
+            }
+            let share = 100.0 * negative as f64 / seen as f64;
+            println!(
+                "  check: {wrong} of {n_rows} rows wrong, {share:.0} % of the scores negative"
+            );
+        }
         let mut best = [f32::INFINITY; 3];
         for round in 0..=ROUNDS {
             for (k, best) in best.iter_mut().enumerate() {

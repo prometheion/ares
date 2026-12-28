@@ -23,6 +23,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | --- | --- |
 | [`overview.md`](architecture/overview.md) | Principles, crates, the shared model layer, a step, threads, what is taken from where, open questions, scope |
 | [`pipelines.md`](architecture/pipelines.md) | The dense and the mixture pipeline: where their code lives, what is written twice, the steps to one target |
+| [`indexer.md`](architecture/indexer.md) | The indexer's kinds: weighted scores, single cells, what Mistral 5 Nano asks of it, which the kernels and both pipelines run, and where the rest of DeepSeek-V4.1-Flash's goes |
 | [`sequence-state.md`](architecture/sequence-state.md) | Pages, K/V formats, the reference for attention |
 | [`prompt-cache.md`](architecture/prompt-cache.md) | The prompt cache's levels in RAM and on SSD |
 | [`speculation.md`](architecture/speculation.md) | The draft policy, prices, the chain, the n-gram drafter, the MTP driver, drafter kinds, DFlash |
@@ -76,6 +77,7 @@ Some documents name paths on the development machine (notes, benches and capture
 | [`load-and-stop.md`](experiments/load-and-stop.md) | a model loaded again in the same process, a stop while Flash-Next's tiers fill, a first start on Vulkan |
 | [`lora.md`](experiments/lora.md) | LoRA adapters on the 27B: load, unload, VRAM and the cost of unused and active rank-16 and rank-64 adapters |
 | [`qwen4-35b.md`](experiments/qwen4-35b.md) | Qwen4-35B-A3B against the reference, its MTP block, speed and memory by placement, images |
+| [`indexer-kinds.md`](experiments/indexer-kinds.md) | weighted scores, signed order and rounds of chunks in the indexer's kernels: the prototype, and the finished kernels against the ones before |
 | [`draft-vocab.md`](experiments/draft-vocab.md) | the ready draft vocabularies against the fork's list and none |
 | [`blackwell.md`](experiments/blackwell.md) | the RTX 5060 Ti (sm_120): the GPU suite, what it measures at load, the self-check |
 | [`nvfp4.md`](experiments/nvfp4.md) | NVFP4 files with scales against llama.cpp beside ordinary quants, speed on files without scales, what the made-up models' limits rest on, FP4 products on Blackwell |

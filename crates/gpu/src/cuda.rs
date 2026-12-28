@@ -478,6 +478,23 @@ impl crate::Kernels<Cuda> for ares_cuda::Kernels {
         Ok(unsafe { ares_cuda::Kernels::add_to_f32(self, stream, out, a, b, n) }?)
     }
 
+    unsafe fn layer_norm_f32(
+        &self,
+        stream: &Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Kernels::layer_norm_f32`.
+        Ok(unsafe {
+            ares_cuda::Kernels::layer_norm_f32(self, stream, x, weight, bias, y, n, rows, eps)
+        }?)
+    }
+
     unsafe fn rms_norm_f32(
         &self,
         stream: &Stream,
@@ -1559,6 +1576,10 @@ impl crate::Plan<Cuda> for ares_cuda::Plan {
         self.layout().bytes
     }
 
+    fn written(&self) -> u64 {
+        self.layout().written
+    }
+
     fn write(&self, dst: &mut [u8]) {
         ares_cuda::Plan::write(self, dst)
     }
@@ -2043,9 +2064,9 @@ impl crate::IndexerKernels<Cuda> for ares_cuda::Q4Kernels {
         dims: StepDims,
         shape: crate::IndexerShape,
         format: crate::KeyFormat,
-        eps: f32,
+        norm: crate::IndexNorm,
         attn_rows: DevicePtr,
-        iq: DevicePtr,
+        iq: Option<DevicePtr>,
         raw: DevicePtr,
         q_norm: DevicePtr,
         k_norm: DevicePtr,
@@ -2065,7 +2086,7 @@ impl crate::IndexerKernels<Cuda> for ares_cuda::Q4Kernels {
                 dims,
                 shape,
                 format,
-                eps,
+                norm,
                 attn_rows,
                 iq,
                 raw,
@@ -2119,6 +2140,7 @@ impl crate::IndexerKernels<Cuda> for ares_cuda::Q4Kernels {
         format: crate::KeyFormat,
         attn_rows: DevicePtr,
         u: DevicePtr,
+        weights: Option<DevicePtr>,
         key_table: DevicePtr,
         key_pool: DevicePtr,
         scores: DevicePtr,
@@ -2129,8 +2151,8 @@ impl crate::IndexerKernels<Cuda> for ares_cuda::Q4Kernels {
         // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::block_scores`.
         Ok(unsafe {
             ares_cuda::Q4Kernels::block_scores(
-                self, stream, shape, format, attn_rows, u, key_table, key_pool, scores, row0,
-                n_rows, max_blocks,
+                self, stream, shape, format, attn_rows, u, weights, key_table, key_pool, scores,
+                row0, n_rows, max_blocks,
             )
         }?)
     }
@@ -2333,22 +2355,6 @@ impl crate::TowerKernels<Cuda> for ares_cuda::TowerKernels {
             ares_cuda::TowerKernels::attention_window(
                 self, stream, heads, out, shape, first, count, scale,
             )
-        }?)
-    }
-
-    unsafe fn norm_f32(
-        &self,
-        stream: &ares_cuda::Stream,
-        x: DevicePtr,
-        weight: DevicePtr,
-        bias: DevicePtr,
-        n: u32,
-        n_rows: u32,
-        eps: f32,
-    ) -> Result<()> {
-        // SAFETY: the caller keeps the contract of `ares_cuda::TowerKernels::norm_f32`.
-        Ok(unsafe {
-            ares_cuda::TowerKernels::norm_f32(self, stream, x, weight, bias, n, n_rows, eps)
         }?)
     }
 
@@ -2978,6 +2984,25 @@ impl crate::MixerKernels<Cuda> for ares_cuda::Q4Kernels {
     ) -> Result<()> {
         // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::wide_mix`.
         Ok(unsafe { ares_cuda::Q4Kernels::wide_mix(self, stream, x16, gate, act, rows, hc, n) }?)
+    }
+
+    fn mixes_in_up(&self, ty: GgmlType, sizes: (u32, u32, u32)) -> bool {
+        ares_cuda::Q4Kernels::mixes_in_up(self, ty, sizes)
+    }
+
+    unsafe fn wide_up_mix(
+        &self,
+        stream: &Stream,
+        inputs: (DevicePtr, DevicePtr),
+        up: crate::MixerMatrix,
+        act: DevicePtr,
+        rows: u32,
+        sizes: (u32, u32, u32),
+    ) -> Result<()> {
+        // SAFETY: the caller keeps the contract of `ares_cuda::Q4Kernels::wide_up_mix`.
+        Ok(unsafe {
+            ares_cuda::Q4Kernels::wide_up_mix(self, stream, inputs, up, act, rows, sizes)
+        }?)
     }
 
     unsafe fn stream_write(

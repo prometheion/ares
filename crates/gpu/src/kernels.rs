@@ -164,6 +164,23 @@ pub trait Kernels<B: Gpu>: Clone + Send + Sync + std::fmt::Debug + Sized {
         eps: f32,
     ) -> Result<()>;
 
+    /// Layer norm of `rows` rows of `n` values with `weight` and `bias`; `y` may be `x`.
+    ///
+    /// # Safety
+    ///
+    /// As `ares_cuda::Kernels::layer_norm_f32`.
+    unsafe fn layer_norm_f32(
+        &self,
+        stream: &B::Stream,
+        x: DevicePtr,
+        weight: DevicePtr,
+        bias: DevicePtr,
+        y: DevicePtr,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) -> Result<()>;
+
     /// Scales `n` logits by `scale` and applies the tanh soft cap `cap * tanh(v / cap)` when
     /// `cap > 0`, in place.
     ///

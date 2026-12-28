@@ -45,6 +45,7 @@ use crate::blocks::rows::TableShape;
 use crate::files::Matrix;
 use crate::lora::LoraSet;
 use crate::pipeline::Shape;
+use crate::pipeline::shape::QueryNorm;
 use crate::pipeline::tensors::{
     AttentionTensors, Columns, DraftBlock, FfnTensors, GateTensors, InboundTensors, MixerTensors,
     MtpTensors, StreamMixerTensors, Tensors,
@@ -1000,19 +1001,37 @@ fn block<'g, B: Gpu>(
             let indexer = match &a.indexer {
                 None => None,
                 Some(ix) => {
+                    let described = ix.checked(c, layer).map_err(ModelError::Invalid)?;
                     let (q_rows, k_rows) = (one(0..ix.q.rows()), one(0..ix.k.rows()));
-                    let read = layout.choose(
-                        &[rows_shape(&ix.q, &q_rows), rows_shape(&ix.k, &k_rows)],
-                        usage,
-                        normed,
-                        mixer_half,
-                    )?;
-                    Some(IndexerW {
-                        q: layout.rows(&ix.q, q_rows, read[0]),
-                        k: layout.rows(&ix.k, k_rows, read[1]),
-                        q_norm: layout.floats(&ix.q_norm),
-                        k_norm: layout.floats(&ix.k_norm),
-                    })
+                    let (q_shape, k_shape) =
+                        (rows_shape(&ix.q, &q_rows), rows_shape(&ix.k, &k_rows));
+                    // Queries of the normed input read what a launch in front of them prepares.
+                    let (q_layout, k_layout) = match described.query_norm {
+                        QueryNorm::Input => {
+                            let q = layout.choose(&[q_shape], usage, Prep::Launch, mixer_half)?;
+                            (q[0], layout.choose(&[k_shape], usage, normed, mixer_half)?[0])
+                        }
+                        QueryNorm::Heads | QueryNorm::None => {
+                            let read =
+                                layout.choose(&[q_shape, k_shape], usage, normed, mixer_half)?;
+                            (read[0], read[1])
+                        }
+                    };
+                    let q = layout.rows(&ix.q, q_rows, q_layout);
+                    let k = layout.rows(&ix.k, k_rows, k_layout);
+                    let q_norm = layout.floats(&ix.q_norm.values());
+                    let k_norm = layout.floats(&ix.k_norm.values());
+                    let weights = match &ix.weights {
+                        None => None,
+                        Some(m) => {
+                            let rows = one(0..m.rows());
+                            let shape = rows_shape(m, &rows);
+                            let read = layout.choose(&[shape], usage, normed, mixer_half)?;
+                            Some(layout.rows(m, rows, read[0]))
+                        }
+                    };
+                    let query_norm = described.query_norm;
+                    Some(IndexerW { q, k, q_norm, k_norm, weights, query_norm })
                 }
             };
             MixerW::Attention(AttentionW {

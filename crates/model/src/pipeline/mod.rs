@@ -27,6 +27,6 @@ pub use shape::{LayerKind, Shape};
 pub use tensors::{
     AttentionTensors, Columns, DraftBlock, ExpertTensors, FeedForwardTensors, FfnTensors,
     GateTensors, InboundTensors, IndexerTensors, LayerStreams, LayerTensors, LookupTensors,
-    MixerTensors, MtpTensors, RecurrentTensors, SharedTensors, StreamMixerTensors,
+    MixerTensors, MtpTensors, NormTensors, RecurrentTensors, SharedTensors, StreamMixerTensors,
     StreamsBlockTensors, Tensors,
 };

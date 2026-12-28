@@ -342,7 +342,7 @@ fn the_dense_tensors_of_a_dense_qwen4_are_the_files_tensors() {
             (MixerTensors::Attention(a), Mixer::Attention(b)) => {
                 let ix = a.indexer.as_ref().expect("the indexer");
                 assert!(same(&ix.q, &b.indexer_q) && same(&ix.k, &b.indexer_k), "layer {layer}");
-                assert_eq!(ix.k_norm, b.indexer_k_norm, "layer {layer}");
+                assert_eq!(ix.k_norm.weight, b.indexer_k_norm, "layer {layer}");
                 assert!(same(&a.q, &b.q) && same(&a.out, &b.out), "layer {layer}");
             }
             (MixerTensors::Recurrent(a), Mixer::Recurrent(b)) => {

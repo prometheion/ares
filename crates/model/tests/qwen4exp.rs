@@ -226,7 +226,8 @@ fn the_tensors_by_role_are_the_files_tensors() {
                 let ix = a.indexer.as_ref().expect("the indexer");
                 matrix(&ix.q, &b.indexer_q, what);
                 matrix(&ix.k, &b.indexer_k, what);
-                assert_eq!((&ix.q_norm, &ix.k_norm), (&b.indexer_q_norm, &b.indexer_k_norm));
+                let norms = (&ix.q_norm.weight, &ix.k_norm.weight);
+                assert_eq!(norms, (&b.indexer_q_norm, &b.indexer_k_norm));
             }
             _ => panic!("{what}: another kind of mixer"),
         }

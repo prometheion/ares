@@ -1,5 +1,5 @@
 // The row kernels Muse Glimmer's image tower (`muse-glimmer-1.5`, src/tower.rs) needs besides
-// those of `tower_rows.cuh`: the layer norm that starts the residual, the exact (erf) GELU, the
+// those of `tower_rows.cuh`: the exact (erf) GELU, the
 // learned positions at each patch's place in the image, the rotation of query and key from
 // separate products by the patch's column and row, and a gather of rows.
 //
@@ -9,44 +9,6 @@
 #pragma once
 
 #include "tower_rows.cuh"
-
-// Layer norm of `n_rows` rows of `n` f32 values in place, with weight and bias, the mean and
-// variance in f32: the norm that starts the residual (`v.pre_ln`), whose output is the residual
-// itself. The sums are of the values less the row's first value, which is exact for values near
-// it, so that a row far from zero keeps the digits of its spread: a mean of 300 is off by up to
-// half its last place (1.5e-5), which a value one away from it would carry as a part in 6e4.
-// One block per row, the row in shared memory (`n` floats, the launch's dynamic shared memory);
-// `n` a multiple of 4.
-ARES_KERNEL ares_tower_norm_f32(float* x, const float* weight, const float* bias, uint32_t n, float eps) {
-    extern __shared__ __align__(16) float row[];
-    __shared__ float partial[32];
-    float4* src = reinterpret_cast<float4*>(x + static_cast<size_t>(blockIdx.x) * n);
-    float4* values = reinterpret_cast<float4*>(row);
-    for (uint32_t c = threadIdx.x; c < n / 4; c += blockDim.x) {
-        values[c] = src[c];
-    }
-    __syncthreads();
-    const float shift = row[0];
-    float sum = 0.0f;
-    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-        sum += __fsub_rn(row[i], shift);
-    }
-    // The mean less the shift.
-    const float mean = ares_block_sum(sum, partial) / static_cast<float>(n);
-    __syncthreads();
-    float squares = 0.0f;
-    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-        const float d = __fsub_rn(__fsub_rn(row[i], shift), mean);
-        squares += d * d;
-    }
-    const float variance = ares_block_sum(squares, partial) / static_cast<float>(n);
-    const float scale = 1.0f / sqrtf(variance + eps);
-    float* out = x + static_cast<size_t>(blockIdx.x) * n;
-    for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
-        const float d = __fsub_rn(__fsub_rn(row[i], shift), mean);
-        out[i] = __fadd_rn(__fmul_rn(__fmul_rn(d, scale), weight[i]), bias[i]);
-    }
-}
 
 // The exact GELU, 0.5 x (1 + erf(x / sqrt 2)), in f32; below -5.5, where 1 + erf cancels, as
 // 0.5 x erfc(-x / sqrt 2) (ggml's CPU `ggml_gelu_erf_f32`).
