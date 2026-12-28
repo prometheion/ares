@@ -14,9 +14,11 @@
 
 pub mod config;
 pub mod image;
+pub mod reference;
 pub mod synthetic;
 pub mod weights;
 
 pub use config::Config;
 pub use image::{Order, Row, target_size};
+pub use reference::{Reference, Rows, Stage};
 pub use weights::Weights;

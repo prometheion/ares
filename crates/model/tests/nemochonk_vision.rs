@@ -8,6 +8,7 @@ use ares_model::nemochonk::vision::config::{ARCHITECTURE, Config, PROJECTOR_TYPE
 use ares_model::nemochonk::vision::image::{
     IMG_BREAK, IMG_END, Order, Row, normalize, patch_rows, resize, target_size,
 };
+use ares_model::nemochonk::vision::reference::{Reference, Rows, Stage};
 use ares_model::nemochonk::vision::synthetic::{Shape, Synthetic};
 use ares_model::nemochonk::vision::weights::Weights;
 use ares_testing::temp::TempDir;
@@ -381,4 +382,350 @@ fn patches_keep_the_order_positions_and_merge_of_llama_cpp() {
     assert!(e.contains("squares of 6 pixels"), "{e}");
     let e = patch_rows(&c, &pixels[1..], width, height).unwrap_err().to_string();
     assert!(e.contains("three values for every pixel"), "{e}");
+}
+
+/// Normalised pixels from a seed.
+fn pixels(width: usize, height: usize, seed: u64) -> Vec<f32> {
+    let mut rng = ares_testing::Rng(seed);
+    (0..width * height * 3).map(|_| rng.unit()).collect()
+}
+
+fn trace(
+    r: &Reference<'_>,
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+) -> (Vec<(Stage, Vec<f32>)>, Rows) {
+    let mut stages = Vec::new();
+    let rows = r
+        .encode_traced(pixels, width, height, &mut |stage, values| {
+            stages.push((stage, values.to_vec()));
+        })
+        .unwrap();
+    (stages, rows)
+}
+
+fn stage(stages: &[(Stage, Vec<f32>)], which: Stage) -> &[f32] {
+    stages.iter().find(|(s, _)| *s == which).map(|(_, v)| v.as_slice()).unwrap()
+}
+
+/// The reference computes every stage of the pass and the image's rows, with the
+/// `[IMG_BREAK]` rows after each line but the last, and the same bits on one thread.
+#[test]
+fn the_reference_stages_and_rows_of_the_made_up_projector() {
+    let gguf = open(Synthetic::small(7).bytes());
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let r = Reference::new(&c, &w);
+    let p = pixels(12, 12, 5); // 4 x 4 patches of 3 x 3: 2 x 2 merged cells
+    let (stages, rows) = trace(&r, &p, 12, 12);
+    let mut expected = vec![Stage::Patches, Stage::PreNorm];
+    for l in 0..2 {
+        expected.extend([
+            Stage::Ln1(l),
+            Stage::QueryRotated(l),
+            Stage::KeyRotated(l),
+            Stage::Value(l),
+            Stage::Attention(l),
+            Stage::AttentionOut(l),
+            Stage::Residual(l),
+            Stage::Ln2(l),
+            Stage::Hidden(l),
+            Stage::Mlp(l),
+            Stage::Block(l),
+        ]);
+    }
+    expected.extend([
+        Stage::PostNorm,
+        Stage::InputNorm,
+        Stage::Merged,
+        Stage::Merger,
+        Stage::AdapterHidden,
+        Stage::AdapterOut,
+        Stage::Output,
+    ]);
+    assert_eq!(stages.iter().map(|(s, _)| *s).collect::<Vec<_>>(), expected);
+    let e = c.n_embd;
+    let n = 16;
+    for s in [Stage::Patches, Stage::PreNorm, Stage::PostNorm, Stage::InputNorm] {
+        assert_eq!(stage(&stages, s).len(), n * e, "{s:?}");
+    }
+    for l in 0..2 {
+        assert_eq!(stage(&stages, Stage::Ln1(l)).len(), n * e);
+        assert_eq!(stage(&stages, Stage::QueryRotated(l)).len(), n * e);
+        assert_eq!(stage(&stages, Stage::KeyRotated(l)).len(), n * e);
+        assert_eq!(stage(&stages, Stage::Value(l)).len(), n * e);
+        assert_eq!(stage(&stages, Stage::Attention(l)).len(), n * e);
+        assert_eq!(stage(&stages, Stage::AttentionOut(l)).len(), n * e);
+        assert_eq!(stage(&stages, Stage::Residual(l)).len(), n * e);
+        assert_eq!(stage(&stages, Stage::Ln2(l)).len(), n * e);
+        assert_eq!(stage(&stages, Stage::Hidden(l)).len(), n * c.n_ff);
+        assert_eq!(stage(&stages, Stage::Mlp(l)).len(), n * e);
+        assert_eq!(stage(&stages, Stage::Block(l)).len(), n * e);
+    }
+    assert_eq!(stage(&stages, Stage::Merged).len(), 4 * c.merged_width());
+    assert_eq!(stage(&stages, Stage::Merger).len(), 4 * e);
+    assert_eq!(stage(&stages, Stage::AdapterHidden).len(), 4 * c.n_adapter);
+    assert_eq!(stage(&stages, Stage::AdapterOut).len(), 4 * c.n_out);
+    for (s, values) in &stages {
+        assert!(values.iter().all(|v| v.is_finite()), "{s:?}");
+    }
+
+    // The output rows: 2 x 2 cells, then one [IMG_BREAK] row between the two lines.
+    assert_eq!((rows.nx, rows.ny, rows.width), (2, 2, 20));
+    assert_eq!(rows.n_rows(), 5);
+    assert_eq!(rows.data.len(), 5 * 20);
+    assert_eq!(rows.data, stage(&stages, Stage::Output));
+    let out = stage(&stages, Stage::AdapterOut);
+    for (cell, from) in [(0, 0), (1, 20), (3, 40), (4, 60)] {
+        let row = &rows.data[cell * 20..(cell + 1) * 20];
+        assert_eq!(row, &out[from..from + 20], "row {cell}");
+    }
+    assert_eq!(&rows.data[2 * 20..3 * 20], w.img_break.as_slice());
+    assert_eq!(IMG_END, "[IMG_END]");
+    assert!(rows.data.iter().all(|v| v.is_finite()));
+
+    let one = r.with_threads(1).encode(&p, 12, 12).unwrap();
+    assert_eq!(one, rows, "the rows do not depend on the threads");
+}
+
+/// One line alone against the same line in a larger image where the positions
+/// allow it: the top line of a 2 x 1-cell image and of a 2 x 2-cell image has
+/// the same patches at the same 2D positions (columns 0..4, rows 0 and 1), so
+/// every stage before attention is identical; attention itself reads the whole
+/// image and differs. The outputs of the one-line image have no break row.
+#[test]
+fn a_line_alone_matches_the_same_line_of_a_larger_image_before_attention() {
+    let gguf = open(Synthetic::small(7).bytes());
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let r = Reference::new(&c, &w);
+    let a = pixels(12, 6, 11); // 4 x 2 patches: 2 x 1 cells, one line
+    let mut b = pixels(12, 12, 12);
+    b[..12 * 6 * 3].copy_from_slice(&a);
+    let (_, order_a) = patch_rows(&c, &a, 12, 6).unwrap();
+    let (_, order_b) = patch_rows(&c, &b, 12, 12).unwrap();
+    assert_eq!(order_a.places, order_b.places[..8]);
+    let (stages_a, rows_a) = trace(&r, &a, 12, 6);
+    let (stages_b, rows_b) = trace(&r, &b, 12, 12);
+    let e = c.n_embd;
+    for s in [
+        Stage::Patches,
+        Stage::PreNorm,
+        Stage::Ln1(0),
+        Stage::QueryRotated(0),
+        Stage::KeyRotated(0),
+        Stage::Value(0),
+    ] {
+        assert_eq!(stage(&stages_a, s), &stage(&stages_b, s)[..8 * e], "{s:?}");
+    }
+    assert_ne!(
+        stage(&stages_a, Stage::Attention(0)),
+        &stage(&stages_b, Stage::Attention(0))[..8 * e]
+    );
+    assert_ne!(stage(&stages_a, Stage::Output), &stage(&stages_b, Stage::Output)[..2 * 20]);
+    assert_eq!(rows_a.n_rows(), 2, "one line has no [IMG_BREAK] row");
+    assert_eq!(rows_b.n_rows(), 5, "two lines have one [IMG_BREAK] row");
+    assert_eq!((rows_a.nx, rows_a.ny), (2, 1));
+    assert_eq!((rows_b.nx, rows_b.ny), (2, 2));
+}
+
+fn slow_attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    n_embd: usize,
+    head_dim: usize,
+    n_head: usize,
+    n: usize,
+) -> Vec<f32> {
+    let scale = 1.0 / (head_dim as f64).sqrt();
+    let mut out = vec![0.0f32; n * n_embd];
+    for i in 0..n {
+        for head in 0..n_head {
+            let at = |row: &[f32], d: usize| row[i * n_embd + head * head_dim + d];
+            let key_at = |row: &[f32], j: usize, d: usize| row[j * n_embd + head * head_dim + d];
+            let mut scores = vec![0.0f64; n];
+            for (j, score) in scores.iter_mut().enumerate() {
+                let mut dot = 0.0f64;
+                for d in 0..head_dim {
+                    dot += f64::from(at(q, d)) * f64::from(key_at(k, j, d));
+                }
+                *score = dot * scale;
+            }
+            let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+            let total: f64 = weights.iter().sum();
+            for d in 0..head_dim {
+                let mut sum = 0.0f64;
+                for (j, weight) in weights.iter().enumerate() {
+                    sum += weight * f64::from(key_at(v, j, d));
+                }
+                out[i * n_embd + head * head_dim + d] = (sum / total) as f32;
+            }
+        }
+    }
+    out
+}
+
+/// The attention of block 0, computed plainly in loops, agrees with the reference's stage.
+#[test]
+fn a_plain_slow_attention_agrees_with_the_reference() {
+    let gguf = open(Synthetic::small(7).bytes());
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let r = Reference::new(&c, &w);
+    let p = pixels(12, 12, 5);
+    let (stages, _) = trace(&r, &p, 12, 12);
+    let (q, k, v) = (
+        stage(&stages, Stage::QueryRotated(0)),
+        stage(&stages, Stage::KeyRotated(0)),
+        stage(&stages, Stage::Value(0)),
+    );
+    let slow = slow_attention(q, k, v, c.n_embd, c.head_dim(), c.n_head, 16);
+    let fast = stage(&stages, Stage::Attention(0));
+    let (mut worst, mut largest) = (0.0f64, 0.0f64);
+    for (a, b) in fast.iter().zip(&slow) {
+        worst = worst.max((f64::from(*a) - f64::from(*b)).abs());
+        largest = largest.max(f64::from(*b).abs());
+    }
+    assert!(worst <= 1e-5 * largest.max(1.0), "largest diff {worst} against {largest}");
+}
+
+/// An image given as 8-bit RGB takes the size rule, the OpenCV bicubic resize and
+/// the normalisation before the pass.
+#[test]
+fn encode_rgb_resizes_normalises_and_encodes() {
+    let gguf = open(Synthetic::small(7).bytes());
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let r = Reference::new(&c, &w);
+    let rgb: Vec<u8> = (0..40 * 20 * 3).map(|i| (i * 7 % 251) as u8).collect();
+    let got = r.encode_rgb(&rgb, 40, 20).unwrap();
+    let (tw, th) = target_size(&c, 40, 20).unwrap();
+    assert_eq!((tw, th), (36, 18));
+    let manual = r.encode(&normalize(&c, &resize(&rgb, 40, 20, tw, th)), tw, th).unwrap();
+    assert_eq!(got, manual);
+    assert_eq!((got.nx, got.ny, got.width), (6, 3, 20));
+    assert_eq!(got.n_rows(), 6 * 3 + 3 - 1);
+    let e = r.encode_rgb(&rgb[1..], 40, 20).unwrap_err().to_string();
+    assert!(e.contains("three bytes for every pixel"), "{e}");
+}
+
+/// Golden values of the made-up projector `Synthetic::small(7)` on the 12 x 12
+/// normalised pixels of `pixels(12, 12, 5)`: the five output rows (two cells on
+/// each line and one `[IMG_BREAK]` row between the lines). They were taken from
+/// the reference after its attention stage was checked against the plain loop
+/// computation above, and pin its arithmetic bits; llama.cpp's own rows for
+/// this made-up projector are owed (llama.cpp was not built).
+#[test]
+fn golden_values_of_the_made_up_projector() {
+    let gguf = open(Synthetic::small(7).bytes());
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let r = Reference::new(&c, &w);
+    let rows = r.encode(&pixels(12, 12, 5), 12, 12).unwrap();
+    let golden: [f32; 100] = [
+        0.083436824,
+        0.0054575703,
+        -0.111067355,
+        -0.22488888,
+        0.256206,
+        -0.0017786033,
+        0.27532208,
+        0.2388299,
+        -0.07209247,
+        -0.031070862,
+        -0.27385557,
+        0.21170342,
+        0.32083437,
+        -0.0375955,
+        -0.09338132,
+        -0.33184615,
+        0.4539552,
+        -0.31706095,
+        0.10773882,
+        0.20990293,
+        -0.54872847,
+        -0.065779425,
+        -0.45481303,
+        -0.022301722,
+        -0.27495953,
+        0.23493867,
+        -0.45190665,
+        0.10178364,
+        -0.45299643,
+        0.068836346,
+        0.132719,
+        -0.02828878,
+        0.79352206,
+        -0.13575102,
+        0.033074576,
+        0.07762558,
+        0.07448766,
+        0.20779356,
+        0.11652899,
+        0.15417454,
+        -0.89143634,
+        0.4551059,
+        -0.9210795,
+        0.76731753,
+        -0.6665921,
+        -0.84103847,
+        -0.1966523,
+        -0.5253444,
+        0.4163996,
+        -0.58721817,
+        0.47704673,
+        -0.93829143,
+        0.4172566,
+        -0.42846394,
+        0.4790491,
+        -0.30744565,
+        -0.99531806,
+        -0.16387892,
+        0.57282555,
+        0.17834175,
+        -0.32376292,
+        -0.20415227,
+        -0.49717885,
+        0.21466687,
+        -0.40818933,
+        -0.28402498,
+        -0.13037609,
+        0.38399586,
+        -0.62660116,
+        -0.018179854,
+        0.09347332,
+        0.20848213,
+        0.33104193,
+        -0.11355839,
+        0.034884527,
+        0.16660869,
+        -0.009486271,
+        0.10813073,
+        0.16951162,
+        0.03255284,
+        -0.51979554,
+        -0.15702415,
+        -0.4904568,
+        0.0142897,
+        -0.46082896,
+        -0.44672567,
+        -0.3035435,
+        0.28587574,
+        -0.0077711535,
+        0.19086121,
+        0.13970105,
+        0.5629079,
+        0.47591028,
+        -0.2052074,
+        0.8147718,
+        0.46876368,
+        0.2240122,
+        -0.15411836,
+        -0.2011118,
+        -0.036044564,
+    ];
+    assert_eq!(rows.data, golden);
 }
