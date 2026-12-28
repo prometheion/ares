@@ -468,6 +468,7 @@ pub struct Q4Kernels {
     /// type of `inject`, and the product of `up` with the gated mean
     /// ([`Q4Kernels::wide_up_mix`]), per type of `up`; none on AMD's cards.
     prompt_reads: Vec<(GgmlType, Function)>,
+    prompt_squash: Option<Function>,
     up_mixes: Vec<(GgmlType, Function)>,
     swap: Function,
     route_split: Function,
@@ -488,7 +489,7 @@ impl Q4Kernels {
         let module = Module::built(device, &IMAGE)?;
         let both = Module::built(device, &READ_ONE_IMAGE)?;
         let wide = Module::built(device, &WIDE_IMAGE)?;
-        let (prompt_reads, up_mixes) = Self::load_prompt(device)?;
+        let (prompt_reads, prompt_squash, up_mixes) = Self::load_prompt(device)?;
         Ok(Self {
             device: device.clone(),
             stream: module.function("ares_q4_stream")?,
@@ -527,6 +528,7 @@ impl Q4Kernels {
             wide_squash: wide.function("ares_q4_wide_squash")?,
             wide_mix: wide.function("ares_q4_wide_mix")?,
             prompt_reads,
+            prompt_squash,
             up_mixes,
             swap: module.function("ares_q4_swap")?,
             route_split: module.function("ares_q4_route_split")?,
@@ -567,15 +569,16 @@ impl Q4Kernels {
             .collect()
     }
 
-    /// The kernels of `kernels/q4_prompt.cu` by the type of the matrix they read: the first part of
-    /// a prompt's read, and the product of `up` with the mean. None on AMD's cards, and none of
-    /// the second for a type whose tiles do not fit the shared memory of a block.
+    /// The kernels of `kernels/q4_prompt.cu`: the first part of a prompt's read by the type of
+    /// `inject`, the squash, and the product of `up` with the mean by the type of `up`. None on
+    /// AMD's cards, and none of the last for a type whose tiles do not fit the shared memory of a
+    /// block.
     #[allow(clippy::type_complexity)]
     fn load_prompt(
         device: &Device,
-    ) -> Result<(Vec<(GgmlType, Function)>, Vec<(GgmlType, Function)>)> {
+    ) -> Result<(Vec<(GgmlType, Function)>, Option<Function>, Vec<(GgmlType, Function)>)> {
         if device.info().gfx.is_some() {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), None, Vec::new()));
         }
         let module = Module::built(device, &PROMPT_IMAGE)?;
         let weights = || ALL_TYPES.into_iter().filter(|ty| ty.is_weight());
@@ -594,7 +597,7 @@ impl Q4Kernels {
                 mixes.push((ty, function));
             }
         }
-        Ok((reads, mixes))
+        Ok((reads, Some(module.function("ares_q4_prompt_squash")?), mixes))
     }
 
     /// The read on the tensor cores of matrices of [`TILES_TYPE`], for one row and for several;
@@ -898,7 +901,7 @@ impl Q4Kernels {
     ///
     /// On the stream's device and alive until the launch has run: `parts` `pieces * rows *
     /// rank` f32 values, `lo` `rows * rank`, `lo16` the bytes of the f16 form
-    /// (`Kernels::prefill_activation_bytes`), 16-byte aligned.
+    /// (`Kernels::prefill_activation_bytes`), all 16-byte aligned.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn wide_squash(
         &self,
@@ -916,11 +919,17 @@ impl Q4Kernels {
         if rows == 0 {
             return Ok(());
         }
-        check_align("wide squash", lo16, 16)?;
+        check_all_aligned("wide squash", &[parts, lo, lo16], 16)?;
         let args =
             Args::new().ptr(parts).ptr(lo).ptr(lo16).u32(pieces).u32(rows).u32(rank).f32(hc as f32);
-        // SAFETY: the argument list matches ares_q4_wide_squash; the ranges are the caller's.
-        unsafe { self.wide_squash.launch(stream, [rows, 1, 1], [256, 1, 1], 0, args) }
+        // The two kernels give the same bits.
+        let (function, threads) = match &self.prompt_squash {
+            Some(f) if pieces <= PROMPT_SQUASH_PIECES => (f, PROMPT_SQUASH_THREADS),
+            _ => (&self.wide_squash, 256),
+        };
+        // SAFETY: the argument list matches ares_q4_wide_squash and ares_q4_prompt_squash; the
+        // ranges are the caller's.
+        unsafe { function.launch(stream, [rows, 1, 1], [threads, 1, 1], 0, args) }
     }
 
     /// [`Q4Kernels::mix_quant`] of the normed streams as [`Q4Kernels::wide_read`] left them at `x16`.
@@ -2070,6 +2079,11 @@ const WIDE_READ_THREADS: u32 = 512;
 /// The widest stream `ares_q4_prompt_read` takes: a block has a thread for every four of its
 /// values (`kernels/q4_prompt.cuh`), at most 1 024.
 const PROMPT_READ_MAX_N: u32 = 4 * 1024;
+
+/// The most parts of `down` `ares_q4_prompt_squash` adds, and the threads of its blocks
+/// (`ARES_Q4_PROMPT_PIECES`, `ARES_Q4_PROMPT_SQUASH_THREADS` in `kernels/q4_prompt.cuh`).
+const PROMPT_SQUASH_PIECES: u32 = 16;
+const PROMPT_SQUASH_THREADS: u32 = 64;
 
 /// The block of `ares_q4_up_mix` (`kernels/q4_prompt.cuh`): the most streams, the rows of the step
 /// and the values of the mixed input it computes, and its threads.

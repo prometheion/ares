@@ -1,25 +1,29 @@
 // The read of the stream mixer of qwen4exp for the rows of a prompt, without the gate in memory:
 //
-//   ares_q4_prompt_read  a block a row: the write of the last half block's output, the norm of the
-//                        streams, the normed values as f16 activations (the input of the product
-//                        of `down`), and `inject @ xn`
-//   ares_q4_up_mix       the product of `up` on the tensor cores, whose sums stay in registers and
-//                        go straight into the gated mean of the streams and its quantization
+//   ares_q4_prompt_read    a block a row: the write of the last half block's output, the norm of
+//                          the streams, the normed values as f16 activations (the input of the
+//                          product of `down`), and `inject @ xn`
+//   ares_q4_prompt_squash  lo = silu(down / hc) from the pieces of `down @ xn`, as f32 and f16
+//   ares_q4_up_mix         the product of `up` on the tensor cores, whose sums stay in registers
+//                          and go straight into the gated mean of the streams and its quantization
 //
-// Between the two are the product of `down` in pieces (mm.cuh) and ares_q4_wide_squash
-// (q4_wide.cuh), which has the whole read by kernels of its own for the steps: `up`'s sums there go
-// through memory, four times the bytes of the mixed input, written once and read once.
+// Between the first two is the product of `down` in pieces (mm.cuh). The kernels of q4_wide.cuh
+// have the steps apart: `up`'s sums go through memory there, four times the bytes of the mixed
+// input, written once and read once.
 //
-// Ported from Basalt (https://github.com/jesdga95/basalt, commit
+// The first and the last are ported from Basalt (https://github.com/jesdga95/basalt, commit
 // 14a54d72362ff3c92d15acc19fd3054cf20bc3b6, MIT License, Copyright (c) 2026 Jesus Gulfo),
-// src/models/qwen4exp/prefill/kernels_body_hc.inc: `hc_read_kernel` (the streams' values held in
-// registers from the write to the encoding, the dots of `inject` over the held values; there each
-// stream has 256 threads of its own, here every thread has a part of all streams, so that two
-// blocks fit a multiprocessor instead of one) and `gr_up_mix_kernel` / `gr_up_mix_q_kernel` (tiles of 128 rows
-// by 32 values of every stream, three stages of shared memory, the order of the weight rows that
-// gives a lane four adjacent values, the mean in the epilogue). Basalt follows ninfer's fused
-// prefill mix there (https://github.com/Neroued/ninfer, src/ops/gated_residual/mix/fp8/rtx5090/
-// fused_prefill.cuh, Apache License 2.0). What differs here:
+// src/models/qwen4exp/prefill/kernels_body_hc.inc:
+//
+//   - `hc_read_kernel`: the streams' values held in registers from the write to the encoding, and
+//     the dots of `inject` over the held values. A stream has 256 threads of its own there; here
+//     every thread has a part of all streams, so that two blocks fit a multiprocessor, not one;
+//   - `gr_up_mix_kernel` and `gr_up_mix_q_kernel`: tiles of 128 rows by 32 values of every stream,
+//     three stages of shared memory, the order of the weight rows that gives a lane four adjacent
+//     values, and the mean in the epilogue.
+//
+// Basalt follows ninfer's fused prefill mix there (https://github.com/Neroued/ninfer,
+// src/ops/gated_residual/mix/fp8/rtx5090/fused_prefill.cuh, Apache License 2.0). What differs here:
 //
 //   - the matrices are in the file's type and decoded by the readers of the tile kernels
 //     (mm_types.cuh) and of the fused read (q4_fused.cuh), not converted to rows of FP8;
@@ -171,6 +175,65 @@ static __device__ __forceinline__ void ares_q4_prompt_read_t(float* r, const flo
              uint32_t n, float eps) {                                                                         \
         ares_q4_prompt_read_t<W>(r, block_out, inj, norm, x16, inject, inj_out, ty, block, rows, hc, n, eps); \
     }
+
+// ---------------------------------------------------------------------------
+// The low-rank values, with the arguments and the bits of ares_q4_wide_squash (q4_wide.cuh), for
+// up to ARES_Q4_PROMPT_PIECES parts of `down`. That kernel reads the parts of a value one after the
+// other, each a wait for L2; here a thread has four values and asks for them in every part at once.
+// One block per row; a rank of ARES_Q4_MAX_RANK is four turns of its 64 threads.
+#define ARES_Q4_PROMPT_PIECES 16
+#define ARES_Q4_PROMPT_SQUASH_THREADS 64
+
+extern "C" __global__ void __launch_bounds__(ARES_Q4_PROMPT_SQUASH_THREADS)
+    ares_q4_prompt_squash(const float* parts, float* lo, __half* lo16, uint32_t pieces, uint32_t rows, uint32_t rank,
+                          float hc) {
+    constexpr uint32_t PIECES = ARES_Q4_PROMPT_PIECES, THREADS = ARES_Q4_PROMPT_SQUASH_THREADS;
+    constexpr uint32_t TURNS = ARES_Q4_MAX_RANK / 4 / THREADS;
+    __shared__ float partial[32];
+    const uint32_t row = blockIdx.x, chunks = rank >> 2;
+    const size_t at = static_cast<size_t>(row) * chunks, all = static_cast<size_t>(rows) * chunks;
+    const float4* const p4 = reinterpret_cast<const float4*>(parts) + at;
+    float4 v[TURNS];
+    float peak = 0.0f;
+#pragma unroll
+    for (uint32_t u = 0; u < TURNS; u++) {
+        const uint32_t i = threadIdx.x + u * THREADS;
+        v[u] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (i < chunks) {
+            float4 part[PIECES];
+#pragma unroll
+            for (uint32_t p = 0; p < PIECES; p++) {
+                if (p < pieces) {
+                    part[p] = p4[p * all + i];
+                }
+            }
+            float4 s = part[0];
+#pragma unroll
+            for (uint32_t p = 1; p < PIECES; p++) {
+                if (p < pieces) {
+                    s = make_float4(s.x + part[p].x, s.y + part[p].y, s.z + part[p].z, s.w + part[p].w);
+                }
+            }
+            v[u] = make_float4(ares_silu(s.x / hc), ares_silu(s.y / hc), ares_silu(s.z / hc), ares_silu(s.w / hc));
+            reinterpret_cast<float4*>(lo)[at + i] = v[u];
+            peak = fmaxf(peak, ares_f16_act_max4(v[u]));
+        }
+    }
+    peak = ares_f16_act_block_max(peak, partial);
+    float down, up;
+    ares_f16_act_scale(peak, &down, &up);
+    if (threadIdx.x == 0) {
+        ares_f16_act_factors(lo16, rank, rows)[row] = up;
+    }
+    __half* const h = lo16 + static_cast<size_t>(row) * ares_f16_act_pitch(rank);
+#pragma unroll
+    for (uint32_t u = 0; u < TURNS; u++) {
+        const uint32_t i = threadIdx.x + u * THREADS;
+        if (i < chunks) {
+            ares_f16_act_store(h, i, v[u], down);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // The product of `up` with the gated mean.

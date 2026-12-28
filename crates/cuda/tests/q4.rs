@@ -490,7 +490,9 @@ fn the_wide_read_matches_its_formulas() {
             let worst = rel_max(&held_i, &want);
             assert!(worst < 2e-4, "{ty}, held: {worst}");
         }
-        for (rows, rank, pieces, hc) in [(9usize, 256usize, 8usize, 4usize), (3, 320, 1, 3)] {
+        for (rows, rank, pieces, hc) in
+            [(9usize, 256usize, 8usize, 4usize), (3, 320, 1, 3), (2, 1024, 16, 4), (5, 32, 17, 2)]
+        {
             let parts = rng.floats(pieces * rows * rank, 3.0);
             let parts_b = gpu.floats(&parts);
             let lo = gpu.empty((rows * rank * 4) as u64);
