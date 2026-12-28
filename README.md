@@ -70,7 +70,7 @@ starts Ares, checks that it came up and serves the models on one address.
 
 ### The server alone
 
-**The release binary** for Linux x86_64 holds CUDA and Vulkan and picks one when it loads a model:
+**The release binary** for Linux x86_64 holds CUDA, HIP and Vulkan and picks one when it loads a model:
 
 ```sh
 curl -LO https://github.com/prometheion/ares/releases/latest/download/ares-linux-x86_64.tar.gz

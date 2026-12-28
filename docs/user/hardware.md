@@ -69,8 +69,8 @@ was not taken. With `--backend` the message names that backend alone.
 
 ### AMD cards through HIP
 
-A build with ROCm's compiler has Ares's CUDA kernels for AMD's cards too, and runs them through
-ROCm's HIP. **Cards of RDNA 4 (RX 9000) take it by themselves** where ROCm's runtime is there and no other kind of card is: on an
+The release binary, and a build with ROCm's compiler, have Ares's CUDA kernels for AMD's cards too,
+and run them through ROCm's HIP. **Cards of RDNA 4 (RX 9000) take it by themselves** where ROCm's runtime is there and no other kind of card is: on an
 RX 9070 XT four agents finished 1.5 to 1.6 times as many turns a minute as through Vulkan, with
 Qwen4 35B-A3B and with a 27B ([the comparison](../dev/experiments/hip-decode.md#hip-against-vulkan-with-several-agents)).
 One reply alone of the 27B is written about 16 % slower; `--backend vulkan` takes Vulkan.
