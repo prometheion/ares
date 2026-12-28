@@ -7,7 +7,7 @@
 
 use ares_api::{Tool, ToolCall};
 use ares_gguf::Gguf;
-use ares_tokenizer::{ChatOptions, EncodeOptions, Message, Tokenizer};
+use ares_tokenizer::{ChatOptions, ChatTemplate, EncodeOptions, Message, Tokenizer};
 
 mod common;
 
@@ -164,4 +164,40 @@ fn the_published_hermes_and_qwen25_templates_write_calls_as_a_json_object() {
         assert_eq!(format, json_object(), "{name}");
         assert_eq!(format.trigger(), "<tool_call>");
     }
+}
+
+/// The forms of the calls of every template of the collection: a line per
+/// template with the pieces that open a call, close the name and close the
+/// call, or `-` where the template has no form, and a line that says the
+/// template is refused where `ChatTemplate::new` refuses it.
+#[test]
+fn the_collection_has_the_formats_it_had() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut names: Vec<String> = std::fs::read_dir(dir.join("templates"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "jinja"))
+        .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    let mut lines = String::new();
+    for name in names {
+        let source = std::fs::read_to_string(dir.join("templates").join(&name)).unwrap();
+        let line = match ChatTemplate::new(&source, "<s>", "</s>") {
+            Err(error) => format!("{name}: refused ({error})"),
+            Ok(template) => match template.tool_format() {
+                None => format!("{name}: -"),
+                Some(format) => format!(
+                    "{name}: {} | {} | {}",
+                    format.call_open.escape_debug(),
+                    format.name_close.escape_debug(),
+                    format.call_close.escape_debug(),
+                ),
+            },
+        };
+        lines.push_str(&line);
+        lines.push('\n');
+    }
+    let golden = dir.join("golden/tool-formats.txt");
+    assert_eq!(std::fs::read_to_string(&golden).unwrap(), lines);
 }
