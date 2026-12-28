@@ -448,8 +448,9 @@ fn clamped_experts(c: &mut Shape, w: &mut Tensors<'_>) {
 /// The feed-forward parts of Mistral 5 Nano in kind: a sigmoid as the router's score, with a bias
 /// on it for the choice alone; experts of two matrices with a squared ReLU that bends, half as wide
 /// as the model between two projections and behind a norm of their sum; shared experts and a dense
-/// part of the same activation, which are added as they are. The first layer has the dense part,
-/// the fifth nothing behind its mixer, and both lie in front of layers with experts.
+/// part of the same activation, which are added as they are. The first and the last layer have
+/// the dense part, the second and the fifth nothing behind their mixers: two layers without
+/// experts in a row in front, and one at the model's end.
 fn narrow_experts(c: &mut Shape, w: &mut Tensors<'_>) {
     let activation = Activation::SquaredRelu { bound: 1.5 };
     for (i, (ff, layer)) in c.ff.iter_mut().zip(&mut w.layers).enumerate() {
@@ -461,12 +462,12 @@ fn narrow_experts(c: &mut Shape, w: &mut Tensors<'_>) {
         let latent_down = moe.shared.ffn.gate.take().expect("a gate matrix");
         moe.shared.scale = None;
         match i {
-            0 => {
+            0 | 7 => {
                 *ff = FeedForward::Dense { ff: e.shared_ff, activation };
                 layer.ffn = FeedForwardTensors::Dense(moe.shared.ffn.clone());
                 continue;
             }
-            4 => {
+            1 | 4 => {
                 *ff = FeedForward::None;
                 layer.ffn = FeedForwardTensors::None;
                 layer.streams.as_mut().expect("stream mixers").ffn = None;
