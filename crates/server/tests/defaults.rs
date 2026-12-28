@@ -540,7 +540,8 @@ async fn the_file_s_sampling_fields_sit_under_options_and_under_the_request() {
     });
     let text = format!(
         "[*]\nmax-tokens = 100\n[with]\nmodel = {}\ntop-p = 0.8\n\
-         [plain]\nmodel = {}\n[bad]\nmodel = {}\n",
+         [fileonly]\nmodel = {}\n[plain]\nmodel = {}\n[bad]\nmodel = {}\n",
+        with.display(),
         with.display(),
         plain.display(),
         bad.display()
@@ -567,6 +568,30 @@ async fn the_file_s_sampling_fields_sit_under_options_and_under_the_request() {
         ("with", json!({"temperature": 0.5}), Sampling { temperature: Some(0.5), ..with.clone() }),
         // Temperature 0 is greedy, and is a value.
         ("with", json!({"temperature": 0}), Sampling { temperature: Some(0.0), ..with.clone() }),
+        // With no option for top_p the request's temperature keeps the file's
+        // top_p and top_k.
+        (
+            "fileonly",
+            json!({"temperature": 0.5}),
+            Sampling {
+                temperature: Some(0.5),
+                top_k: Some(20),
+                top_p: Some(0.95),
+                min_p: Some(0.005),
+                ..Sampling::default()
+            },
+        ),
+        (
+            "fileonly",
+            json!({"temperature": 0}),
+            Sampling {
+                temperature: Some(0.0),
+                top_k: Some(20),
+                top_p: Some(0.95),
+                min_p: Some(0.005),
+                ..Sampling::default()
+            },
+        ),
         // A file without the keys leaves the engine's own values in force.
         ("plain", json!({}), Sampling::default()),
         // A value outside the option's range is not taken; the load goes on.
