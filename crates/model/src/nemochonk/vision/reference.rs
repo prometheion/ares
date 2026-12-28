@@ -23,15 +23,38 @@
 //! after the last line (`pixtral.cpp:65-84`). `[IMG_END]` is the text marker
 //! `mtmd` writes after the image (`tools/mtmd/mtmd.cpp:1239-1248`, `:2278-2279`),
 //! not a row of the pass.
+//!
+//! [`Arithmetic::ForkCpu`] adds the roundings of llama.cpp's CPU path
+//! (50283ac0): the patch rows and patch kernel to f16, the input of every
+//! BF16 matrix to bf16, the rotated queries, keys and values to f16 before
+//! attention, and the adapter's GELU through f16 (`gelu_fork`), as
+//! `ares-side/reference-emulation.patch` of the review does. It is not what a
+//! device should match.
+
+use ares_core::GgmlType;
+use ares_quant::{bf16_to_f32, f32_to_bf16};
 
 use crate::files::Matrix;
 use crate::nemochonk::vision::Config;
 use crate::nemochonk::vision::image::{Order, Row, normalize, patch_rows, resize, target_size};
 use crate::nemochonk::vision::weights::Weights;
 use crate::qwen3vl::error::{Error, Result};
-use crate::qwen3vl::reference::{add, gelu, matmul};
+use crate::qwen3vl::reference::{add, gelu, gelu_fork, matmul, to_half};
 use crate::reference::{rms_norm, silu};
 use crate::vision::reference::{AttentionShape, attention, merge, rotate};
+
+/// Which roundings the reference applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arithmetic {
+    /// The pass as defined: no value is rounded below `f32`.
+    Exact,
+    /// With the roundings of llama.cpp's CPU path (50283ac0): the patch rows
+    /// and patch kernel to f16, the input of every BF16 matrix to bf16, queries,
+    /// keys and values to f16 before attention, and the adapter's GELU through
+    /// f16 (`gelu_fork`). Matrices of other types read their rows as they are;
+    /// the attention is in `f32` as there.
+    ForkCpu,
+}
 
 /// A point of the pass whose values [`Reference::encode_traced`] hands out.
 /// The values are rows of the tower's width in the tower's order unless said
@@ -115,18 +138,24 @@ pub struct Reference<'a> {
     config: &'a Config,
     weights: &'a Weights<'a>,
     threads: usize,
+    arithmetic: Arithmetic,
 }
 
 impl<'a> Reference<'a> {
-    /// A reference on all cores.
+    /// A reference in [`Arithmetic::Exact`] on all cores.
     pub fn new(config: &'a Config, weights: &'a Weights<'a>) -> Self {
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        Self { config, weights, threads }
+        Self { config, weights, threads, arithmetic: Arithmetic::Exact }
     }
 
     /// The same on up to `threads` threads. The rows do not depend on it.
     pub fn with_threads(self, threads: usize) -> Self {
         Self { threads: threads.max(1), ..self }
+    }
+
+    /// The same with other roundings.
+    pub fn with_arithmetic(self, arithmetic: Arithmetic) -> Self {
+        Self { arithmetic, ..self }
     }
 
     /// The rows of an image given as 8-bit RGB pixels of any size: the size
@@ -175,12 +204,17 @@ impl<'a> Reference<'a> {
             tap(Stage::Ln1(l), &normed);
             let mut query = self.product(&block.q, &normed, n);
             let mut key = self.product(&block.k, &normed, n);
-            let value = self.product(&block.v, &normed, n);
+            let mut value = self.product(&block.v, &normed, n);
             rotate(&mut query, e, c.head_dim(), &rotation);
             rotate(&mut key, e, c.head_dim(), &rotation);
             tap(Stage::QueryRotated(l), &query);
             tap(Stage::KeyRotated(l), &key);
             tap(Stage::Value(l), &value);
+            if self.arithmetic == Arithmetic::ForkCpu {
+                for t in [&mut query, &mut key, &mut value] {
+                    t.iter_mut().for_each(|v| *v = to_half(*v));
+                }
+            }
             let attended = attention(
                 &query,
                 &key,
@@ -244,6 +278,18 @@ impl<'a> Reference<'a> {
     /// The patch rows through the single patch kernel. No bias.
     fn patches(&self, rows: Vec<f32>, n_patches: usize) -> Vec<f32> {
         let c = self.config;
+        if self.arithmetic == Arithmetic::ForkCpu {
+            let half =
+                |values: &[f32]| -> Vec<f32> { values.iter().map(|v| to_half(*v)).collect() };
+            return matmul(
+                self.threads,
+                &half(&self.weights.patch),
+                c.n_embd,
+                c.patch_len(),
+                &half(&rows),
+                n_patches,
+            );
+        }
         matmul(self.threads, &self.weights.patch, c.n_embd, c.patch_len(), &rows, n_patches)
     }
 
@@ -281,15 +327,25 @@ impl<'a> Reference<'a> {
     /// `x` through a matrix: `n` rows.
     fn product(&self, m: &Matrix<'_>, x: &[f32], n: usize) -> Vec<f32> {
         let weights = m.decode();
+        let rounded: Vec<f32>;
+        let x = if self.arithmetic == Arithmetic::ForkCpu && m.ty() == GgmlType::BF16 {
+            rounded = x.iter().map(|v| bf16_to_f32(f32_to_bf16(*v))).collect();
+            &rounded
+        } else {
+            x
+        };
         matmul(self.threads, &weights, m.rows(), m.cols(), x, n)
     }
 
-    /// The tanh GELU of every value, in place.
+    /// The tanh GELU of every value, in place; llama.cpp's f16 table in [`Arithmetic::ForkCpu`].
     fn gelu(&self, x: &mut [f32]) {
+        let fork = self.arithmetic == Arithmetic::ForkCpu;
         let per = x.len().div_ceil(self.threads).max(1);
         std::thread::scope(|scope| {
             for part in x.chunks_mut(per) {
-                scope.spawn(move || part.iter_mut().for_each(|v| *v = gelu(*v)));
+                scope.spawn(move || {
+                    part.iter_mut().for_each(|v| *v = if fork { gelu_fork(*v) } else { gelu(*v) });
+                });
             }
         });
     }

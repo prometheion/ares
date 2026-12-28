@@ -307,7 +307,17 @@ pairs turns by row, the second by column, interleaved frequencies), full attenti
 patches, output matrix, residual, RMS norm, `silu(gate) * up`, down matrix and residual; optional
 `v.post_ln` RMS norm and the required `mm.input_norm` RMS norm; the merge; `mm.patch_merger`; `mm.1`, the tanh GELU and
 `mm.2`; then the `[IMG_BREAK]` rows. Every stage can be tapped (`Stage`). The rows include the
-break rows: `nx * ny + ny - 1` rows of `n_out` values.
+break rows: `nx * ny + ny - 1` rows of `n_out` values. `Arithmetic::ForkCpu` adds llama.cpp's
+CPU roundings (`ares-side/reference-emulation.patch` of the review): the patch rows and kernel to
+f16, the inputs of BF16 matrices to bf16, queries, keys and values to f16 before attention, and the
+adapter GELU through f16.
+
+**How kernels are judged.** A kernel is held to the exact reference by the picture's mean row RMS
+over its rows, not row by row: from layer 19 a few tokens reach norms of 1e5 and amplify any
+rounding, so single rows can be far while the picture's mean stays small (llama.cpp's CPU path
+differs from the exact reference by 2.7e-2 mean on 300 x 170 with a worst row of 0.83, and by
+2.8e-2 mean with 1.40 on 616 x 420). In `Arithmetic::ForkCpu` the made-up projector's rows agree
+with llama.cpp's to 4.0e-4-7.5e-4 mean row RMS (Exact: 1.6e-3-2e-3).
 
 **Checked.**
 
@@ -315,7 +325,9 @@ break rows: `nx * ny + ny - 1` rows of `n_out` values.
   by hand, the OpenCV bicubic values and normalisation, the raster patches and their positions,
   the gather order, the row breaks and `[IMG_END]`, every stage's size and order, the one-line
   property before attention, the attention stage against a plain loop computation, and golden
-  values of the made-up projector (taken from the reference after that stage check).
+  values of the made-up projector (taken from the reference after that stage check), and the
+  made-up projector's rows in `Arithmetic::ForkCpu` against llama.cpp's rows for three small
+  pictures (`tests/golden/nemochonk-vision-llama.txt`, mean row relative RMS at most 1e-3).
 - `nemochonk_vision_real`: the real `mmproj-BF16.gguf` header's every size and tensor shape,
   skipped unless `ARES_TEST_MISTRAL5_MMPROJ` names the file.
 - Owed: rows of a picture against llama.cpp (llama.cpp was not built here), and kernels.

@@ -8,7 +8,7 @@ use ares_model::nemochonk::vision::config::{ARCHITECTURE, Config, PROJECTOR_TYPE
 use ares_model::nemochonk::vision::image::{
     IMG_BREAK, IMG_END, Order, Row, normalize, patch_rows, resize, target_size,
 };
-use ares_model::nemochonk::vision::reference::{Reference, Rows, Stage};
+use ares_model::nemochonk::vision::reference::{Arithmetic, Reference, Rows, Stage};
 use ares_model::nemochonk::vision::synthetic::{Shape, Synthetic};
 use ares_model::nemochonk::vision::weights::Weights;
 use ares_testing::temp::TempDir;
@@ -764,4 +764,133 @@ fn golden_values_of_the_made_up_projector() {
         -0.03886072,
     ];
     assert_eq!(rows.data, golden);
+}
+
+/// One picture of `tests/golden/nemochonk-vision-llama.txt`: its RGB bytes and
+/// the rows llama.cpp computed for `Synthetic::small(7)`.
+struct LlamaPicture {
+    width: usize,
+    height: usize,
+    rgb: Vec<u8>,
+    rows: usize,
+    row_width: usize,
+    data: Vec<f32>,
+}
+
+fn llama_pictures() -> Vec<LlamaPicture> {
+    let mut pictures: Vec<LlamaPicture> = Vec::new();
+    for (line_no, raw) in include_str!("golden/nemochonk-vision-llama.txt").lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        let field = words.next().unwrap();
+        match field {
+            "picture" => {
+                let mut number = || words.next().unwrap().parse::<usize>().unwrap();
+                let picture = LlamaPicture {
+                    width: number(),
+                    height: number(),
+                    rgb: Vec::new(),
+                    rows: number(),
+                    row_width: number(),
+                    data: Vec::new(),
+                };
+                assert!(words.next().is_none(), "line {}", line_no + 1);
+                pictures.push(picture);
+            }
+            "rgb" => {
+                let hex = words.next().unwrap();
+                assert!(words.next().is_none(), "line {}", line_no + 1);
+                let picture = pictures.last_mut().expect("a picture before its rgb");
+                let nibble = |c: u8| match c {
+                    b'0'..=b'9' => c - b'0',
+                    b'a'..=b'f' => c - b'a' + 10,
+                    other => panic!("line {}: not hex: {}", line_no + 1, other as char),
+                };
+                picture.rgb = hex
+                    .as_bytes()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|p| nibble(p[0]) * 16 + nibble(p[1]))
+                    .collect();
+                assert_eq!(
+                    picture.rgb.len(),
+                    picture.width * picture.height * 3,
+                    "line {}",
+                    line_no + 1
+                );
+            }
+            "row" => {
+                let index: usize = words.next().unwrap().parse().unwrap();
+                let picture = pictures.last_mut().expect("a picture before its rows");
+                assert_eq!(index, picture.data.len() / picture.row_width, "line {}", line_no + 1);
+                let row: Vec<f32> = words.map(|word| word.parse::<f32>().unwrap()).collect();
+                assert_eq!(row.len(), picture.row_width, "line {}", line_no + 1);
+                picture.data.extend(row);
+            }
+            other => panic!("line {}: unknown '{other}'", line_no + 1),
+        }
+    }
+    for picture in &pictures {
+        assert_eq!(picture.data.len(), picture.rows * picture.row_width);
+    }
+    assert_eq!(pictures.len(), 3);
+    pictures
+}
+
+/// The bound on the picture's mean row relative RMS against llama.cpp's rows
+/// for the made-up projector in `Arithmetic::ForkCpu` mode: measured 4.0e-4,
+/// 7.5e-4 and 6.9e-4 on the three pictures; Exact is 1.6e-3 to 2e-3, per the
+/// review's table.
+const LLAMA_BOUND: f64 = 1e-3;
+
+/// The made-up projector, in the mode that rounds as llama.cpp's CPU path
+/// does, agrees with the rows llama.cpp wrote for three small pictures.
+#[test]
+fn the_made_up_projector_matches_llama_cpp_in_fork_cpu_mode() {
+    let gguf = open(Synthetic::small(7).bytes());
+    let c = Config::from_gguf(&gguf).unwrap();
+    let w = Weights::load(&gguf, &c).unwrap();
+    let r = Reference::new(&c, &w).with_arithmetic(Arithmetic::ForkCpu);
+    for picture in llama_pictures() {
+        let rows = r.encode_rgb(&picture.rgb, picture.width, picture.height).unwrap();
+        assert_eq!(
+            (rows.n_rows(), rows.width),
+            (picture.rows, picture.row_width),
+            "{} x {}",
+            picture.width,
+            picture.height
+        );
+        assert_eq!(rows.data.len(), picture.data.len());
+        let n = picture.row_width;
+        let (mut sum, mut worst) = (0.0f64, (0usize, 0.0f64));
+        for i in 0..picture.rows {
+            let a = &rows.data[i * n..(i + 1) * n];
+            let b = &picture.data[i * n..(i + 1) * n];
+            let (mut num, mut den) = (0.0f64, 0.0f64);
+            for (x, y) in a.iter().zip(b) {
+                let d = f64::from(*x) - f64::from(*y);
+                num += d * d;
+                den += f64::from(*y) * f64::from(*y);
+            }
+            let rel = (num / den).sqrt();
+            assert!(rel.is_finite(), "{} x {} row {i}: {rel}", picture.width, picture.height);
+            sum += rel;
+            if rel > worst.1 {
+                worst = (i, rel);
+            }
+        }
+        let mean = sum / picture.rows as f64;
+        assert!(
+            mean <= LLAMA_BOUND,
+            "{} x {}: mean row rel RMS {mean:.3e} > {LLAMA_BOUND:.1e} (worst row {} {:.3e})",
+            picture.width,
+            picture.height,
+            worst.0,
+            worst.1
+        );
+    }
 }

@@ -20,5 +20,5 @@ pub mod weights;
 
 pub use config::Config;
 pub use image::{Order, Row, target_size};
-pub use reference::{Reference, Rows, Stage};
+pub use reference::{Arithmetic, Reference, Rows, Stage};
 pub use weights::Weights;
