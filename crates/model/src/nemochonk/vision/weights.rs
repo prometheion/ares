@@ -53,9 +53,9 @@ pub struct Weights<'g> {
     pub post_ln: Option<Vec<f32>>,
     /// The blocks, first to last.
     pub blocks: Vec<Block<'g>>,
-    /// The RMS norm before the 2 x 2 merge (`mm.input_norm.weight`), when
-    /// present.
-    pub input_norm: Option<Vec<f32>>,
+    /// The RMS norm before the 2 x 2 merge (`mm.input_norm.weight`), required
+    /// as llama.cpp always applies it (`tools/mtmd/models/pixtral.cpp:38`).
+    pub input_norm: Vec<f32>,
     /// The 2 x 2 merge: `4 * n_embd` to `n_embd` (`mm.patch_merger.weight`).
     pub patch_merger: Matrix<'g>,
     /// The adapter: `n_embd` to `n_adapter` then `n_adapter` to `n_out`
@@ -91,7 +91,7 @@ impl<'g> Weights<'g> {
                     })
                 })
                 .collect::<Result<_>>()?,
-            input_norm: t.optional_floats("mm.input_norm.weight", &[e as u64])?,
+            input_norm: t.vector("mm.input_norm.weight", e)?,
             patch_merger: t.matrix("mm.patch_merger.weight", c.merged_width(), e)?,
             mm: [
                 t.matrix("mm.1.weight", e, c.n_adapter)?,

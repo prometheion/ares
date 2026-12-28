@@ -58,7 +58,9 @@ pub struct Config {
     pub n_head: usize,
     /// The epsilon of every RMS norm (`vision.attention.layer_norm_epsilon`).
     pub eps: f32,
-    /// The base of the rotation's angles (`clip.rope.freq_base`).
+    /// The base of the rotation's angles (`clip.rope.freq_base`). Ares reads
+    /// the key; llama.cpp hard-codes 10000 for pixtral and never reads it
+    /// (`tools/mtmd/mtmd-model.cpp:502`).
     pub rope_base: f32,
     /// What is subtracted from a pixel value in `0..=1`, per channel
     /// (`vision.image_mean`).
@@ -83,9 +85,6 @@ pub struct Config {
     /// Whether the file holds `v.post_ln.weight` (an RMS norm after the last
     /// block, `tools/mtmd/mtmd-graph.cpp:330-332`); the real file has none.
     pub post_ln: bool,
-    /// Whether the file holds `mm.input_norm.weight` (the RMS norm in front of
-    /// the 2 x 2 merge, `tools/mtmd/models/pixtral.cpp:38`).
-    pub input_norm: bool,
 }
 
 impl Config {
@@ -148,8 +147,10 @@ impl Config {
         let n_head = keys.uint("vision.attention.head_count")?;
         let image_size = keys.uint("vision.image_size")?;
         let longest_edge = keys.uint("vision.preproc_image_size")?;
-        let eps = keys.float("vision.attention.layer_norm_epsilon")?;
-        let rope_base = keys.float("rope.freq_base")?;
+        let eps = finite_float(&keys, "vision.attention.layer_norm_epsilon")?;
+        // llama.cpp hard-codes 10000 for pixtral and never reads this key
+        // (`tools/mtmd/mtmd-model.cpp:502`); Ares reads it.
+        let rope_base = finite_float(&keys, "rope.freq_base")?;
         let mean = triple(&keys, "vision.image_mean")?;
         let std = triple(&keys, "vision.image_std")?;
         let n_out = keys.uint("vision.projection_dim")?;
@@ -171,9 +172,18 @@ impl Config {
                 "clip.vision.patch_size {patch} times clip.vision.spatial_merge_size {merge} overflows"
             ));
         };
+        if patch.checked_mul(patch).and_then(|v| v.checked_mul(3)).is_none() {
+            return inconsistent(format!("clip.vision.patch_size {patch} overflows its patch"));
+        }
+        if merge.checked_mul(merge).and_then(|v| v.checked_mul(n_embd)).is_none() {
+            return inconsistent(format!(
+                "clip.vision.embedding_length {n_embd} overflows the merged row width"
+            ));
+        }
         let n_tokens_per_side = longest_edge.div_ceil(align);
         // llama.cpp's check of the preprocessing image size (mtmd-model.cpp:510-514).
-        if (n_tokens_per_side as u64) * (align as u64) > u64::from(i32::MAX.isqrt() as u32) {
+        let side_pixels = n_tokens_per_side.checked_mul(align);
+        if side_pixels.is_none_or(|pixels| pixels > i32::MAX.isqrt() as usize) {
             return inconsistent(format!(
                 "clip.vision.preproc_image_size {longest_edge} is too large with patches of \
                  {align} pixels: {n_tokens_per_side} tokens a side"
@@ -214,9 +224,19 @@ impl Config {
             longest_edge,
             pre_ln: gguf.tensor("v.pre_ln.weight").is_some(),
             post_ln: gguf.tensor("v.post_ln.weight").is_some(),
-            input_norm: gguf.tensor("mm.input_norm.weight").is_some(),
         })
     }
+}
+
+/// A float of `key` that stays finite and above zero as an `f32`, as
+/// [`Keys::float`] checks before the cast.
+fn finite_float(keys: &Keys<'_>, key: &str) -> Result<f32> {
+    let value = keys.float(key)?;
+    if !(value.is_finite() && value > 0.0) {
+        let problem = format!("is {value}, not a finite f32 above zero");
+        return Err(keys.bad(key, problem).into());
+    }
+    Ok(value)
 }
 
 fn kind(key: &'static str, found: &str, expected: &'static str) -> Error {

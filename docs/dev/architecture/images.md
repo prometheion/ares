@@ -277,15 +277,19 @@ side of 1540 pixels, rotation base 10000, epsilon 1e-5, and `clip.use_silu` true
 hidden width 3072 is read from `mm.1.weight`. Its tensors are one patch kernel (F32), the
 `[IMG_BREAK]` row, `v.pre_ln`, 30 blocks of RMS norm weights and BF16 q, k, v, out, gate, up and
 down matrices without biases, `mm.input_norm`, the F32 `mm.patch_merger`, and the BF16 adapter
-`mm.1` and `mm.2`. `v.pre_ln`, `v.post_ln` and `mm.input_norm` are optional and recorded in the
-description. The made-up projector (`synthetic`) has two layers and small sizes all different
+`mm.1` and `mm.2`. `v.pre_ln` and `v.post_ln` are optional and recorded in the description;
+`mm.input_norm` is required. The made-up projector (`synthetic`) has two layers, rope base 10000
+as llama.cpp's pixtral uses, and small sizes all different
 from each other (`patch` 3, width 32, heads 4 of 8, 44 feed-forward, adapter 26, output 20,
 longest side 36 and `vision.image_size` 48).
 
-**The image** (`image`). The size rule is llama.cpp's longest-edge preprocessor
-(`mtmd-image.cpp:1083-1114`, `:192-233`, `mtmd-model.cpp:496-529`): when a side is longer than the
-longest side, both are scaled by its ratio and rounded to the nearest whole pixel, ties to even, at
-least one; both are then raised to the next multiple of patch times merge (28). The resize is
+**The image** (`image`). The size rule is llama.cpp's longest-edge preprocessor at
+`--image-max-tokens 3025` (55 x 55 merged cells; `mtmd-image.cpp:1083-1114`, `:192-233`,
+`mtmd-model.cpp:496-529`): when a side is longer than the longest side, both are scaled by its
+ratio and rounded to the nearest whole pixel, ties to even, at least one; both are then raised to
+the next multiple of patch times merge (28). By itself llama.cpp caps an image at 2116 tokens
+(`mtmd-model.h:297-300`), where 1540 x 1540 becomes 1288 x 1288; Ares keeps the maker's 3025 and
+gives 1540 x 1540. The resize is
 llama.cpp's OpenCV bicubic (`mtmd-image.cpp:37-93`): `a = -0.75`, four clamped taps in `f32`, no
 clipping, then `/ 255`, followed by `(value - mean) / std`. Patches come in raster order, each
 channel by channel and pixel row by column (`build_inp`); their 2D positions are `pos_w` = column
@@ -301,7 +305,7 @@ built in `f32` as ggml builds them. The pass is the patch kernel; optional `v.pr
 each block's RMS norm, query, key, value, 2D rotation of adjacent pairs (the first half of the
 pairs turns by row, the second by column, interleaved frequencies), full attention over all
 patches, output matrix, residual, RMS norm, `silu(gate) * up`, down matrix and residual; optional
-`v.post_ln` and `mm.input_norm` RMS norms; the merge; `mm.patch_merger`; `mm.1`, the tanh GELU and
+`v.post_ln` RMS norm and the required `mm.input_norm` RMS norm; the merge; `mm.patch_merger`; `mm.1`, the tanh GELU and
 `mm.2`; then the `[IMG_BREAK]` rows. Every stage can be tapped (`Stage`). The rows include the
 break rows: `nx * ny + ny - 1` rows of `n_out` values.
 

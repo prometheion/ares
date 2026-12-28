@@ -43,15 +43,14 @@ pub const IMG_END: &str = "[IMG_END]";
 ///
 /// This is `mtmd_image_preprocessor_longest_edge::get_target_size`
 /// (`tools/mtmd/mtmd-image.cpp:1083-1114`) with `image_round_half_even` set
-/// (the real file's `bicubic_opencv`): when a side is longer than
-/// [`Config::longest_edge`], both sides are multiplied by `longest / longest
-/// side` and rounded to the nearest integer, ties to even, at least one pixel.
-/// Then `calc_size_preserved_ratio` (`:192-233`) runs with `min_pixels = 0`,
-/// `max_pixels = n_tokens_per_side^2 * align^2` and `longest_edge = min(longest,
-/// max(side))`. For these values the scale it takes is always 1 (the pre-scale
-/// already made the longer side `longest_edge`, and otherwise `longest_edge`
-/// is the longer side), so both sides are raised to the next multiple of
-/// [`Config::align`], which keeps them within the largest image's limits.
+/// (the real file's `bicubic_opencv`), at `--image-max-tokens 3025` (55 x 55
+/// merged cells for the real file's longest side of 1540 pixels): when a side
+/// is longer than [`Config::longest_edge`], both sides are multiplied by
+/// `longest / longest side` and rounded to the nearest integer, ties to even,
+/// at least one pixel; then `calc_size_preserved_ratio` (`:192-233`) raises
+/// both to the next multiple of [`Config::align`]. By itself llama.cpp caps at
+/// 2116 tokens (`tools/mtmd/mtmd-model.h:297-300`), where 1540 x 1540 becomes
+/// 1288 x 1288; Ares keeps the maker's 3025 and gives 1540 x 1540.
 pub fn target_size(config: &Config, width: usize, height: usize) -> Result<(usize, usize)> {
     let image = |problem: &str| Error::Image { width, height, problem: problem.to_owned() };
     if width == 0 || height == 0 {

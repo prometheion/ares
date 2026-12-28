@@ -16,7 +16,7 @@
 //! one kernel, optional `v.pre_ln` RMS norm, the blocks (RMS norm, query, key,
 //! value, 2D rotation of adjacent pairs, full attention, output matrix,
 //! residual, RMS norm, SiLU-gated MLP, residual), optional `v.post_ln` RMS norm,
-//! optional `mm.input_norm` RMS norm, the 2 x 2 merge of patches into rows of
+//! the required `mm.input_norm` RMS norm, the 2 x 2 merge of patches into rows of
 //! `4 * n_embd`, `mm.patch_merger` to `n_embd`, the adapter `mm.1` with the
 //! tanh GELU and `mm.2` to `n_out`, and finally the rows the graph emits:
 //! every line of merged cells with one `[IMG_BREAK]` row after it, except
@@ -69,8 +69,7 @@ pub enum Stage {
     /// After the norm after the last block (or the same rows where the file
     /// has no `v.post_ln.weight`).
     PostNorm,
-    /// After the norm before the merge (or the same rows where the file has no
-    /// `mm.input_norm.weight`).
+    /// After the required `mm.input_norm` norm before the merge.
     InputNorm,
     /// The merged rows going into the patch merger: rows of `4 * n_embd`, in
     /// the cells' order.
@@ -214,9 +213,7 @@ impl<'a> Reference<'a> {
             x = rms_norm_rows(&x, weight, c.eps);
         }
         tap(Stage::PostNorm, &x);
-        if let Some(weight) = &w.input_norm {
-            x = rms_norm_rows(&x, weight, c.eps);
-        }
+        x = rms_norm_rows(&x, &w.input_norm, c.eps);
         tap(Stage::InputNorm, &x);
 
         let merged = merge(&x, e, &order.gather);

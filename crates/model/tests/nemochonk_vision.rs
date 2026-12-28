@@ -49,23 +49,25 @@ fn the_configuration_is_read_from_the_metadata_and_the_tables() {
     );
     assert_eq!((c.head_dim(), c.patch_len(), c.align(), c.merged_width()), (8, 27, 6, 128));
     assert_eq!((c.mean, c.std, c.eps, c.rope_base), (s.mean, s.std, s.eps, s.rope_base));
-    assert_eq!((c.pre_ln, c.post_ln, c.input_norm), (s.pre_ln, s.post_ln, s.input_norm));
-    assert_eq!((c.pre_ln, c.post_ln, c.input_norm), (true, false, true));
+    assert_eq!(c.rope_base, 10000.0);
+    assert_eq!((c.pre_ln, c.post_ln), (s.pre_ln, s.post_ln));
+    assert_eq!((c.pre_ln, c.post_ln), (true, false));
     let w = Weights::load(&gguf, &c).unwrap();
     assert_eq!(w.blocks.len(), 2);
     assert_eq!(w.img_break.len(), 20);
     assert_eq!((w.patch.len(), w.patch_merger.cols(), w.patch_merger.rows()), (27 * 32, 128, 32));
     assert_eq!((w.mm[0].cols(), w.mm[0].rows()), (32, 26));
     assert_eq!((w.mm[1].cols(), w.mm[1].rows()), (26, 20));
-    assert!(w.pre_ln.is_some() && w.post_ln.is_none() && w.input_norm.is_some());
+    assert_eq!(w.input_norm.len(), 32);
+    assert!(w.pre_ln.is_some() && w.post_ln.is_none());
 
     // The norms the file holds are the ones the description names.
-    let shape = Shape { pre_ln: false, post_ln: true, input_norm: false, ..Shape::small() };
+    let shape = Shape { pre_ln: false, post_ln: true, ..Shape::small() };
     let gguf = open(Synthetic::new(shape).bytes());
     let c = Config::from_gguf(&gguf).unwrap();
-    assert_eq!((c.pre_ln, c.post_ln, c.input_norm), (false, true, false));
+    assert_eq!((c.pre_ln, c.post_ln), (false, true));
     let w = Weights::load(&gguf, &c).unwrap();
-    assert!(w.pre_ln.is_none() && w.post_ln.is_some() && w.input_norm.is_none());
+    assert!(w.pre_ln.is_none() && w.post_ln.is_some());
 }
 
 /// A key the pass does not know, another projector type, a missing key, a
@@ -167,12 +169,12 @@ fn a_file_of_another_shape_is_refused_by_name() {
     assert!(e.contains("v.patch_embd.weight"), "{e}");
     let e = error(small.builder().tensor_f32("v.patch_embd.weight.1", &[3, 3, 3, 32], &[0.0; 864]));
     assert!(e.contains("v.patch_embd.weight.1") && e.contains("the projector"), "{e}");
-    let e = error(small.builder_except(&["mm.input_norm.weight"]).tensor_f32(
-        "mm.input_norm.bias",
-        &[32],
-        &[0.0; 32],
-    ));
+    let e = error(small.builder().tensor_f32("mm.input_norm.bias", &[32], &[0.0; 32]));
     assert!(e.contains("mm.input_norm.bias"), "{e}");
+
+    // mm.input_norm is required.
+    let e = error(small.builder_except(&["mm.input_norm.weight"]));
+    assert!(e.contains("mm.input_norm.weight"), "{e}");
 
     // A head that cannot be rotated, and preprocessing limits that overflow.
     let bad_head = Shape { n_embd: 12, n_head: 2, ..Shape::small() };
@@ -181,6 +183,38 @@ fn a_file_of_another_shape_is_refused_by_name() {
     let huge = Shape { longest_edge: 100_000, ..Shape::small() };
     let e = error(Synthetic::new(huge).builder());
     assert!(e.contains("preproc_image_size"), "{e}");
+
+    // Sizes whose arithmetic would overflow the host are refused by name.
+    let e = error(
+        small
+            .builder_except(&["clip.vision.preproc_image_size"])
+            .u64("clip.vision.preproc_image_size", u64::MAX),
+    );
+    assert!(e.contains("clip.vision.preproc_image_size"), "{e}");
+    let e = error(
+        small.builder_except(&["clip.vision.patch_size"]).u64("clip.vision.patch_size", u64::MAX),
+    );
+    assert!(e.contains("clip.vision.patch_size"), "{e}");
+    let e = error(
+        small
+            .builder_except(&["clip.vision.embedding_length", "clip.vision.attention.head_count"])
+            .u64("clip.vision.embedding_length", 1 << 62)
+            .u32("clip.vision.attention.head_count", 1),
+    );
+    assert!(e.contains("embedding_length"), "{e}");
+    // A float that is not finite after the cast to f32 is refused by name.
+    let e = error(small.builder_except(&["clip.rope.freq_base"]).raw(
+        "clip.rope.freq_base",
+        ares_gguf::ValueType::F64,
+        &1e39f64.to_le_bytes(),
+    ));
+    assert!(e.contains("clip.rope.freq_base") && e.contains("finite"), "{e}");
+    let e = error(small.builder_except(&["clip.vision.attention.layer_norm_epsilon"]).raw(
+        "clip.vision.attention.layer_norm_epsilon",
+        ares_gguf::ValueType::F64,
+        &1e39f64.to_le_bytes(),
+    ));
+    assert!(e.contains("clip.vision.attention.layer_norm_epsilon") && e.contains("finite"), "{e}");
 }
 
 fn ares_max_blocks() -> usize {
@@ -208,7 +242,6 @@ fn real() -> Config {
         longest_edge: 1540,
         pre_ln: true,
         post_ln: false,
-        input_norm: true,
     }
 }
 
@@ -217,10 +250,13 @@ fn real() -> Config {
 /// `:192-233`, at 50283ac) with the pixtral keys of the real file
 /// (`mtmd-model.cpp:496-529`: longest side 1540, patch 14, merge 2, align 28,
 /// `image_resize_algo` `bicubic_opencv` so the pre-scale rounds half to even).
+/// This is llama.cpp's rule at `--image-max-tokens 3025` (55 x 55 merged cells).
+/// By itself llama.cpp caps images at 2116 tokens (`mtmd-model.h:297-300`), where
+/// 1540 x 1540 becomes 1288 x 1288; Ares keeps the maker's 3025.
 /// The values were worked out by hand from that rule (and checked against a
 /// transcript of the two functions in Python).
 #[test]
-fn the_size_rule_gives_the_sizes_of_llama_cpp() {
+fn the_size_rule_is_llama_cpp_s_at_3025_tokens() {
     let c = real();
     let size = |w, h| target_size(&c, w, h).unwrap();
     // (width, height, target width, target height)
@@ -626,46 +662,46 @@ fn golden_values_of_the_made_up_projector() {
     let r = Reference::new(&c, &w);
     let rows = r.encode(&pixels(12, 12, 5), 12, 12).unwrap();
     let golden: [f32; 100] = [
-        0.083436824,
-        0.0054575703,
-        -0.111067355,
-        -0.22488888,
-        0.256206,
-        -0.0017786033,
-        0.27532208,
-        0.2388299,
-        -0.07209247,
-        -0.031070862,
-        -0.27385557,
-        0.21170342,
-        0.32083437,
-        -0.0375955,
-        -0.09338132,
-        -0.33184615,
-        0.4539552,
-        -0.31706095,
-        0.10773882,
-        0.20990293,
-        -0.54872847,
-        -0.065779425,
-        -0.45481303,
-        -0.022301722,
-        -0.27495953,
-        0.23493867,
-        -0.45190665,
-        0.10178364,
-        -0.45299643,
-        0.068836346,
-        0.132719,
-        -0.02828878,
-        0.79352206,
-        -0.13575102,
-        0.033074576,
-        0.07762558,
-        0.07448766,
-        0.20779356,
-        0.11652899,
-        0.15417454,
+        0.081309065,
+        0.0026834905,
+        -0.10653812,
+        -0.22775516,
+        0.26297504,
+        -0.002540666,
+        0.27684608,
+        0.24213468,
+        -0.05991048,
+        -0.037011065,
+        -0.26962233,
+        0.21127568,
+        0.31876448,
+        -0.03282757,
+        -0.093405776,
+        -0.32791597,
+        0.45170408,
+        -0.32081378,
+        0.10769138,
+        0.21121313,
+        -0.54635817,
+        -0.062963404,
+        -0.45295832,
+        -0.014078994,
+        -0.27566668,
+        0.23060241,
+        -0.4496435,
+        0.10803914,
+        -0.4550752,
+        0.071480766,
+        0.12929383,
+        -0.023003979,
+        0.7965984,
+        -0.1388407,
+        0.023693154,
+        0.0686958,
+        0.086816974,
+        0.20012343,
+        0.116164945,
+        0.15629558,
         -0.89143634,
         0.4551059,
         -0.9210795,
@@ -686,46 +722,46 @@ fn golden_values_of_the_made_up_projector() {
         -0.16387892,
         0.57282555,
         0.17834175,
-        -0.32376292,
-        -0.20415227,
-        -0.49717885,
-        0.21466687,
-        -0.40818933,
-        -0.28402498,
-        -0.13037609,
-        0.38399586,
-        -0.62660116,
-        -0.018179854,
-        0.09347332,
-        0.20848213,
-        0.33104193,
-        -0.11355839,
-        0.034884527,
-        0.16660869,
-        -0.009486271,
-        0.10813073,
-        0.16951162,
-        0.03255284,
-        -0.51979554,
-        -0.15702415,
-        -0.4904568,
-        0.0142897,
-        -0.46082896,
-        -0.44672567,
-        -0.3035435,
-        0.28587574,
-        -0.0077711535,
-        0.19086121,
-        0.13970105,
-        0.5629079,
-        0.47591028,
-        -0.2052074,
-        0.8147718,
-        0.46876368,
-        0.2240122,
-        -0.15411836,
-        -0.2011118,
-        -0.036044564,
+        -0.32791916,
+        -0.20344733,
+        -0.49774823,
+        0.21553817,
+        -0.41012967,
+        -0.28698552,
+        -0.12844227,
+        0.38342106,
+        -0.6257886,
+        -0.022614108,
+        0.095771186,
+        0.20717224,
+        0.32972288,
+        -0.114790216,
+        0.03308392,
+        0.16733976,
+        -0.014615046,
+        0.10565538,
+        0.17215782,
+        0.031637564,
+        -0.51903003,
+        -0.15835105,
+        -0.48940215,
+        0.019447163,
+        -0.46356732,
+        -0.44483894,
+        -0.30058247,
+        0.28236327,
+        -0.007644856,
+        0.19308102,
+        0.13828121,
+        0.5585478,
+        0.47750735,
+        -0.20469835,
+        0.81215364,
+        0.4637125,
+        0.22597706,
+        -0.15600577,
+        -0.2029973,
+        -0.03886072,
     ];
     assert_eq!(rows.data, golden);
 }

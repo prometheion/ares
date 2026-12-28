@@ -31,10 +31,11 @@ fn the_real_header_has_every_size_of_the_projector() {
     for (got, want) in c.std.iter().zip([0.268_629_55f32, 0.261_302_6, 0.275_777_1]) {
         assert!((got - want).abs() < 1e-6, "std {got} vs {want}");
     }
-    assert_eq!((c.pre_ln, c.post_ln, c.input_norm), (true, false, true));
+    assert_eq!((c.pre_ln, c.post_ln), (true, false));
 
     let w = Weights::load(&gguf, &c).unwrap();
     assert_eq!(w.blocks.len(), 30);
+    assert_eq!(w.input_norm.len(), 2048);
     assert_eq!(w.patch.len(), 588 * 2048);
     assert_eq!((w.patch_merger.cols(), w.patch_merger.rows()), (8192, 2048));
     assert_eq!(w.patch_merger.ty(), ares_core::GgmlType::F32);

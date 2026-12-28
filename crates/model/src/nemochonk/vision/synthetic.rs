@@ -5,10 +5,11 @@
 //! 2 x 2 merge, width 32, four heads of eight, a feed-forward part of 44, an
 //! adapter of 26 and rows of 20, a largest side of 36 pixels and a 48-pixel
 //! `vision.image_size`; every size is different from every other so that a
-//! swapped size is seen. Its norms are the real file's: `v.pre_ln` and
-//! `mm.input_norm` are there, `v.post_ln` is not, and no norm has a bias. The
-//! adapter's matrices are BF16 as the real file's; the blocks' and the patch
-//! merger's are F32. Every value depends only on the seed and the tensor's name.
+//! swapped size is seen. Its rotation base is 10000 as llama.cpp's pixtral
+//! uses. Its norms are the real file's: `v.pre_ln` and `mm.input_norm` are
+//! there, `v.post_ln` is not, and no norm has a bias. The adapter's matrices
+//! are BF16 as the real file's; the blocks' and the patch merger's are F32.
+//! Every value depends only on the seed and the tensor's name.
 
 use std::path::Path;
 
@@ -35,7 +36,6 @@ pub struct Shape {
     pub std: [f32; 3],
     pub pre_ln: bool,
     pub post_ln: bool,
-    pub input_norm: bool,
     pub seed: u64,
 }
 
@@ -54,12 +54,11 @@ impl Shape {
             image_size: 48,
             longest_edge: 36,
             eps: 1e-4,
-            rope_base: 1000.0,
+            rope_base: 10000.0,
             mean: [0.5, 0.4, 0.3],
             std: [0.5, 0.25, 0.2],
             pre_ln: true,
             post_ln: false,
-            input_norm: true,
             seed: 7,
         }
     }
@@ -172,9 +171,7 @@ impl Synthetic {
         if s.post_ln {
             b = norm(b, "v.post_ln.weight", e);
         }
-        if s.input_norm {
-            b = norm(b, "mm.input_norm.weight", e);
-        }
+        b = norm(b, "mm.input_norm.weight", e);
         for i in 0..s.n_layer {
             let block = |part: &str| format!("v.blk.{i}.{part}");
             b = norm(b, &block("ln1.weight"), e);
