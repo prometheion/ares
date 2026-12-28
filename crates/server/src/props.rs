@@ -209,6 +209,7 @@ fn body_of(
 /// when the preset names a projector.
 async fn unloaded(app: &App, name: &str, router: bool) -> Result<Json, ApiError> {
     let preset = app.models.preset(name).ok_or_else(|| ApiError::not_found(name))?;
+    let defaults = app.models.defaults(name).ok_or_else(|| ApiError::not_found(name))?;
     let options = preset.options.load.clone();
     let looked_at = options.clone();
     let absent = tokio::task::spawn_blocking(move || crate::names::missing(&looked_at));
@@ -216,8 +217,7 @@ async fn unloaded(app: &App, name: &str, router: bool) -> Result<Json, ApiError>
         // A model by name: there is no file to read yet.
         let vision = options.mmproj.is_some();
         let slots = slots_of(app, name);
-        let defaults = &preset.options.defaults;
-        let mut body = body_of(&preset.id, defaults, None, vision, slots, router);
+        let mut body = body_of(&preset.id, &defaults, None, vision, slots, router);
         body.insert("loaded", false.into());
         body.insert("not_downloaded", format!("{what} is not downloaded yet").into());
         return Ok(body);
@@ -226,10 +226,9 @@ async fn unloaded(app: &App, name: &str, router: bool) -> Result<Json, ApiError>
         .await
         .map_err(|e| ApiError::internal(format!("the description was lost: {e}")))?
         .map_err(|e| ApiError::internal(format!("model {}: {e}", preset.id)))?;
-    let defaults = &preset.options.defaults;
     let vision = preset.options.load.mmproj.is_some();
     let slots = slots_of(app, name);
-    let mut body = body_of(&preset.id, defaults, Some(&described.format), vision, slots, router);
+    let mut body = body_of(&preset.id, &defaults, Some(&described.format), vision, slots, router);
     body.insert("loaded", false.into());
     if let Some(length) = described.context_length {
         context(&mut body, length);

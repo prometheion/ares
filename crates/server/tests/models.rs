@@ -1466,6 +1466,9 @@ fn tiny_model_file(dir: &Path) -> std::path::PathBuf {
                     {% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
     let file = ares_gguf::GgufBuilder::new()
         .str("general.architecture", "tiny")
+        .f32("general.sampling.temp", 1.0)
+        .u32("general.sampling.top_k", 20)
+        .f32("general.sampling.top_p", 0.95)
         .u32("tiny.context_length", 8192)
         .str("tokenizer.ggml.model", "gpt2")
         .str("tokenizer.ggml.pre", "qwen35")
@@ -1500,14 +1503,32 @@ async fn props_of_a_model_that_is_not_loaded_are_read_from_its_preset_and_file()
     assert_eq!(props["build_info"], ares_server::BUILD_INFO);
     assert_eq!(props["loaded"], false);
     assert_eq!(props["context_length"], 8192, "the file's own");
-    assert_eq!(props["default_generation_settings"]["params"]["temperature"], 0.5);
+    // The option's temperature holds over the file's; the file's other keys
+    // are the defaults.
+    assert_eq!(
+        props["default_generation_settings"]["params"],
+        serde_json::json!({"temperature": 0.5, "top_k": 20, "top_p": 0.95})
+    );
     assert!(props["chat_template"].as_str().unwrap().contains("<|im_start|>"), "{props}");
     assert_eq!(props["chat_template_caps"]["supports_tools"], false);
     assert_eq!(props["modalities"]["vision"], false);
     // A context the preset names is what it says, and so is a projector.
     let (_, props) = json(get(&app, "/props?model=u").await).await;
     assert_eq!(props["context_length"], 2048);
+    assert_eq!(
+        props["default_generation_settings"]["params"],
+        serde_json::json!({"temperature": 1.0, "top_k": 20, "top_p": 0.95})
+    );
     assert_eq!(props["modalities"]["vision"], true, "{props}");
+    let (_, list) = json(get(&app, "/v1/models").await).await;
+    assert_eq!(
+        list["data"][0]["defaults"],
+        serde_json::json!({"temperature": 0.5, "top_k": 20, "top_p": 0.95})
+    );
+    assert_eq!(
+        list["data"][1]["defaults"],
+        serde_json::json!({"temperature": 1.0, "top_k": 20, "top_p": 0.95})
+    );
     // Nothing was loaded for it.
     assert!(w.is("t", "unloaded") && w.is("u", "unloaded"));
     // A name no preset has is not found.

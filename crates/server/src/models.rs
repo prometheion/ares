@@ -799,7 +799,7 @@ impl Shared {
     }
 
     async fn load_entry(&self, index: usize) {
-        let (preset, site, room) = {
+        let (preset, site, room, file_sampling) = {
             let mut state = self.lock();
             let site = self.site(&state, index);
             let room = self.shared_room(&state, Some(index));
@@ -816,12 +816,19 @@ impl Shared {
                 entry.file_sampling = Some(file);
             }
             self.say(entry, None);
-            (entry.preset.clone(), site, room)
+            (entry.preset.clone(), site, room, entry.file_sampling.clone())
         };
         self.changed();
         let result = match site {
             Err(why) => Err(LoadFailure::NoRoom(why)),
             Ok(site) => {
+                if let Some(file) = &file_sampling {
+                    tracing::info!(
+                        model = preset.id.as_str(),
+                        "{}",
+                        crate::defaults::file_line(file)
+                    );
+                }
                 let loader = self.loader.clone();
                 let load = move || {
                     // A part of the limit that this model names is its whole from the start.
@@ -1442,6 +1449,14 @@ impl Models {
         let state = self.shared.lock();
         let index = self.shared.resolve(&state, name).ok()?;
         Some((*state.entries[index].preset).clone())
+    }
+
+    /// What a request to `name` gets for the fields it leaves out, loaded or
+    /// not; `None` for a name no preset has.
+    pub fn defaults(&self, name: &str) -> Option<Arc<Defaults>> {
+        let state = self.shared.lock();
+        let index = self.shared.resolve(&state, name).ok()?;
+        Some(state.entries[index].defaults.clone())
     }
 
     /// Every model with its state, in the order of the preset file.

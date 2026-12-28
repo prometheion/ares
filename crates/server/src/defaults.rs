@@ -360,6 +360,27 @@ fn take_sequence(key: &str, value: Value<'_>, out: &mut Sampling) {
     out.samplers = Some(kinds);
 }
 
+/// The fields of `sampling` that have a default, written as a request writes
+/// them, each with a leading space.
+fn shown(sampling: &Sampling) -> String {
+    settings()
+        .filter_map(|(_, setting)| {
+            (setting.show)(sampling)
+                .map(|value| format!(" {}={}", setting.field, crate::routes::json_text(&value)))
+        })
+        .collect()
+}
+
+/// What a model file's sampling defaults say, in one line for the log of a load.
+pub(crate) fn file_line(file: &Sampling) -> String {
+    let fields = shown(file);
+    if fields.is_empty() {
+        "the model file names no sampling defaults".to_owned()
+    } else {
+        format!("the model file's sampling defaults:{fields}")
+    }
+}
+
 /// Sets the option `flag` (one of a row of [`OPTIONS`] with a [`Setting`],
 /// or the two of the length of a reply) to `value`.
 pub(crate) fn set(defaults: &mut Defaults, flag: &'static str, value: &str) -> Result<(), Invalid> {
@@ -469,12 +490,10 @@ impl Defaults {
 impl std::fmt::Display for Defaults {
     /// One line for the log of a start.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let shown = settings().filter_map(|(_, setting)| {
-            (setting.show)(&self.sampling)
-                .map(|value| format!(" {}={}", setting.field, crate::routes::json_text(&value)))
-        });
-        let length = self.length(None).0.map(|limit| format!(" max_tokens={limit}"));
-        let fields: String = shown.chain(length).collect();
+        let mut fields = shown(&self.sampling);
+        if let Some(limit) = self.length(None).0 {
+            fields.push_str(&format!(" max_tokens={limit}"));
+        }
         if fields.is_empty() {
             f.write_str("a field a request leaves out is the engine's own")?;
         } else {

@@ -517,13 +517,13 @@ async fn run(
     progress::listens_at(&address, single.is_some());
 
     let offered = presets.models.len();
-    // What a request to each model gets for the fields it leaves out, once.
-    for preset in &presets.models {
-        tracing::info!(model = preset.id.as_str(), "{}", preset.options.defaults);
-    }
     // The one client there is: what it fetches is what a model by name needs.
     let loader = Arc::new(DeviceLoader::fetching(ares_hub::Hub::hugging_face()));
     let models = Arc::new(Models::start(presets, loader, Arc::new(SystemClock::default())));
+    // What a request to each model gets for the fields it leaves out, once.
+    for model in models.list() {
+        tracing::info!(model = model.id.as_str(), "{}", model.defaults.as_ref());
+    }
 
     // How far the stop has come: 1, no new connections and running requests
     // finish; 2, they are ended. The signals step it up one at a time, and a

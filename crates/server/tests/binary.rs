@@ -416,6 +416,119 @@ fn the_defaults_of_requests_are_checked_before_anything_is_started() {
     }
 }
 
+/// A host model with the sampling keys `build` adds.
+fn host_with_sampling(name: &str, build: impl FnOnce(GgufBuilder) -> GgufBuilder) -> PathBuf {
+    let path = scratch(name).join("host.gguf");
+    build(GgufBuilder::new().str("general.architecture", "ares-host"))
+        .tensor_f32("w", &[1], &[0.0])
+        .write(&path)
+        .unwrap();
+    path
+}
+
+#[test]
+fn the_model_file_s_sampling_defaults_are_logged_reported_and_given_to_a_request() {
+    let model = host_with_sampling("sampling-keys", |b| {
+        b.f32("general.sampling.temp", 1.0)
+            .u32("general.sampling.top_k", 20)
+            .f32("general.sampling.top_p", 0.95)
+            .f32("general.sampling.min_p", 0.005)
+            .f32("general.sampling.not_a_known_key", 0.25)
+    });
+    let mut server = serve(&["--model", model.to_str().unwrap(), "--top-p", "0.8"]);
+    let props = server.get("/props").json();
+    assert_eq!(
+        props["default_generation_settings"]["params"],
+        json!({"temperature": 1.0, "top_k": 20, "top_p": 0.8, "min_p": 0.005}),
+        "{props}"
+    );
+    let list = server.get("/v1/models").json();
+    assert_eq!(
+        list["data"][0]["defaults"],
+        json!({"temperature": 1.0, "top_k": 20, "top_p": 0.8, "min_p": 0.005}),
+        "{list}"
+    );
+    let log = server.logged().join("\n");
+    assert!(
+        log.contains(
+            "the model file's sampling defaults: temperature=1.0 top_k=20 top_p=0.95 min_p=0.005"
+        ),
+        "{log}"
+    );
+    // A key Ares does not take is named once in the log.
+    assert_eq!(log.matches("general.sampling.not_a_known_key").count(), 1, "{log}");
+    let body = json!({
+        "model": server.model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1,
+    });
+    let reply = server.post("/v1/chat/completions", &body);
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let log = server.stop().join("\n");
+    assert!(log.contains("temperature 1, top_k 20, top_p 0.8, min_p 0.005"), "{log}");
+}
+
+#[test]
+fn a_bad_sampling_value_warns_and_the_load_goes_on_and_a_file_without_keys_says_so() {
+    let model = host_with_sampling("sampling-bad", |b| {
+        b.f32("general.sampling.temp", 1.0).f32("general.sampling.top_p", 1.5)
+    });
+    let mut server = serve(&["--model", model.to_str().unwrap()]);
+    assert_eq!(server.get("/health").status, 200);
+    let props = server.get("/props").json();
+    assert_eq!(
+        props["default_generation_settings"]["params"],
+        json!({"temperature": 1.0}),
+        "{props}"
+    );
+    let log = server.logged().join("\n");
+    assert!(
+        log.contains("general.sampling.top_p") && log.contains("1.5") && log.contains("not taken"),
+        "{log}"
+    );
+    let body = json!({"model": server.model, "prompt": "hello", "max_tokens": 1});
+    assert_eq!(server.post("/v1/completions", &body).status, 200);
+    server.stop();
+
+    let plain = host_with_sampling("sampling-none", |b| b);
+    let mut server = serve(&["--model", plain.to_str().unwrap()]);
+    let log = server.logged().join("\n");
+    assert!(log.contains("the model file names no sampling defaults"), "{log}");
+    let list = server.get("/v1/models").json();
+    assert_eq!(list["data"][0]["defaults"], json!({}), "{list}");
+    server.stop();
+}
+
+#[test]
+fn a_drafter_s_and_a_projector_s_sampling_keys_are_not_read() {
+    let main = host_with_sampling("sampling-main", |b| b);
+    let keys = scratch("sampling-other-keys").join("keys.gguf");
+    GgufBuilder::new()
+        .str("general.architecture", "clip")
+        .f32("general.sampling.temp", 1.0)
+        .u32("general.sampling.top_k", 20)
+        .f32("general.sampling.top_p", 0.95)
+        .tensor_f32("w", &[1], &[0.0])
+        .write(&keys)
+        .unwrap();
+    let mut server = serve(&[
+        "--model",
+        main.to_str().unwrap(),
+        "--mmproj",
+        keys.to_str().unwrap(),
+        "--drafters",
+        keys.to_str().unwrap(),
+    ]);
+    let list = server.get("/v1/models").json();
+    assert_eq!(list["data"][0]["defaults"], json!({}), "{list}");
+    let props = server.get("/props").json();
+    assert_eq!(props["default_generation_settings"]["params"], json!({}), "{props}");
+    let log = server.logged().join("\n");
+    assert!(log.contains("the model file names no sampling defaults"), "{log}");
+    assert!(!log.contains("general.sampling"), "{log}");
+    server.stop();
+}
+
 /// A server of a preset file loads no model before a request names one, so
 /// it starts without a device: its log and its model list are looked at, and
 /// it is stopped.
