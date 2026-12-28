@@ -9,7 +9,8 @@
 //! - The pool is what the machine has available less the headroom the engine leaves it, and no
 //!   more than the driver allows ([`Pool::of`]).
 //! - The device may take it but for the host's share: `--ram` where it is named, at most half of
-//!   the pool, else a quarter. `--vram` names the device's part itself, and the host has the rest.
+//!   the pool, else a quarter. `--vram` names the device's part itself, and the host has the
+//!   rest, at least an eighth of the pool.
 //! - What the device leaves is the host's, also beyond its share: the engine page-locks at most
 //!   the pool less what the plan gives the device ([`Pool::left`]). Before that the plan reckons
 //!   with the size of the model's file.
@@ -25,6 +26,10 @@ use ares_core::units::Bytes;
 
 /// The share of the pool kept for the host's side where `--ram` names none.
 const HOST_SHARE: u64 = 4;
+
+/// The least share of the pool that stays for the host's side whatever `--vram` names: a load
+/// needs page-locked memory to run (the token table, the step buffers, the checkpoints).
+const HOST_LEAST: u64 = 8;
 
 /// What a cap named for the device leaves after what the process holds there already.
 fn part_left(cap: u64, own: u64) -> u64 {
@@ -64,7 +69,7 @@ impl Pool {
         let bytes = available.map_or(free, |available| free.min(available));
         let host = match vram {
             // What the operator gives the device is its part, and the host has the rest.
-            Some(vram) => bytes - vram.min(bytes),
+            Some(vram) => (bytes - vram.min(bytes)).max(bytes / HOST_LEAST),
             None => ram.map_or(bytes / HOST_SHARE, |ram| ram.min(bytes / 2)),
         };
         Self { bytes, host }
@@ -123,12 +128,12 @@ mod tests {
     fn a_named_part_of_the_device_leaves_the_host_the_rest() {
         let named = |vram| Pool::new(52 * GIB, None, None, Some(vram));
         let fifty = named(50 * GIB);
-        assert_eq!((fifty.device(), fifty.host), (50 * GIB, 2 * GIB));
+        assert_eq!((fifty.device(), fifty.host), (45 * GIB + GIB / 2, 6 * GIB + GIB / 2));
         let ten = named(10 * GIB);
         assert_eq!((ten.device(), ten.host), (10 * GIB, 42 * GIB));
-        // A part larger than the pool is the whole pool.
+        // A part larger than the pool leaves the host its eighth.
         let whole = named(100 * GIB);
-        assert_eq!((whole.device(), whole.host), (52 * GIB, 0));
+        assert_eq!((whole.device(), whole.host), (45 * GIB + GIB / 2, 6 * GIB + GIB / 2));
         // --vram names the device's part, so --ram has the rest.
         let ram = Pool::new(52 * GIB, None, Some(4 * GIB), Some(10 * GIB));
         assert_eq!(ram.device(), 10 * GIB);

@@ -165,18 +165,28 @@ pub(crate) fn vulkan_room_before(ordinal: u32, total: u64) -> u64 {
     cap_of(ordinal).map_or(total, |cap| total.min(cap))
 }
 
+/// The limit of a Vulkan device of `own` bytes the process holds there already: `own` plus the
+/// device's part of `pool` where its memory is the system's, else `cap` (`--vram`).
+fn vulkan_limit(cap: Option<u64>, own: u64, pool: Option<&Pool>) -> Option<u64> {
+    match pool {
+        Some(pool) => Some(own + pool.device()),
+        None => cap,
+    }
+}
+
 /// Sets what the engine leaves on the Vulkan device `device` (its cap, if it has one), and
 /// returns the words of the log for it: whose count the cap goes by, and what that covers. A
-/// device that shares the system's memory (`pool`) has its part of that pool for a cap, unless
+/// device that shares the system's memory (`pool`) has its part of that pool for a cap, also when
 /// `--vram` names one.
 pub(crate) fn limit_vulkan(device: &ares_vulkan::Device, pool: Option<&Pool>) -> String {
     let cap = cap_of(device.ordinal());
-    let limit = |cap: Option<u64>| {
-        ares_gpu::set_vulkan_vram_limit(device.ordinal(), cap.map(VramLimit::Cap));
+    let own = ares_gpu::own_vram(device);
+    let limit = |limit: Option<u64>| {
+        ares_gpu::set_vulkan_vram_limit(device.ordinal(), limit.map(VramLimit::Cap));
     };
     if let (None, Some(pool)) = (cap, pool) {
         // The cap counts what the process holds there already.
-        limit(Some(ares_gpu::own_vram(device).bytes + pool.device()));
+        limit(vulkan_limit(cap, own.bytes, Some(pool)));
         return format!(
             "its part of the RAM it shares with the host, {}; {} stay for what the engine \
              page-locks (--ram names that part, --vram this one)",
@@ -184,17 +194,21 @@ pub(crate) fn limit_vulkan(device: &ares_vulkan::Device, pool: Option<&Pool>) ->
             Bytes(pool.host)
         );
     }
-    limit(cap);
+    limit(vulkan_limit(cap, own.bytes, pool));
     match cap {
         Some(cap) => {
-            let own = ares_gpu::own_vram(device);
-            let tighter = pool.filter(|pool| pool.bytes < cap).map_or(String::new(), |pool| {
-                format!(
-                    "; the pool of memory it shares with the host is smaller, {} for the device \
-                     and what the engine page-locks",
-                    Bytes(pool.bytes)
-                )
-            });
+            let tighter = pool.filter(|pool| pool.device() < cap.saturating_sub(own.bytes)).map_or(
+                String::new(),
+                |pool| {
+                    format!(
+                        "; of the pool of {} it shares with the host its part is {}, and {} stay \
+                         for what the engine page-locks",
+                        Bytes(pool.bytes),
+                        Bytes(pool.device()),
+                        Bytes(pool.host)
+                    )
+                },
+            );
             format!(
                 "a cap of {} (--vram), of which the engine holds {} there already ({}){tighter}",
                 Bytes(cap),
@@ -323,5 +337,14 @@ mod tests {
         assert_eq!(said, "device 1 is not one the engine uses (--devices); it uses Vulkan0");
         let said = check("0:13G", &loads, &known).unwrap_err();
         assert!(said.starts_with("13.00 GiB for CUDA0 is more"), "{said}");
+    }
+
+    /// A pool's device part is the limit also under a named cap: the cap leaves what the device
+    /// holds plus its part of the pool.
+    #[test]
+    fn the_limit_of_a_pool_is_its_part_also_under_a_cap() {
+        let pool = Pool { bytes: 12 * GIB, host: 3 * GIB / 2 };
+        assert_eq!(vulkan_limit(Some(14 * GIB), GIB, Some(&pool)), Some(23 * GIB / 2));
+        assert_eq!(vulkan_limit(Some(14 * GIB), GIB, None), Some(14 * GIB));
     }
 }
