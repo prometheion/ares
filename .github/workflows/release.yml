@@ -43,6 +43,9 @@ env:
   # The machine code of the binary: Turing, Ampere (A100 and RTX 30), Ada and Blackwell. No
   # PTX: ares-cuda refuses every class it has no machine code for, and those run on Vulkan.
   RELEASE_CUDA_ARCHS: 75,80,86,89,120
+  # The code for AMD's cards through HIP: RDNA 2, RDNA 3 and 4, about 9 MB. Named, so that a
+  # build that cannot make them fails instead of leaving them out.
+  RELEASE_HIP_ARCHS: gfx10-3-generic,gfx11-generic,gfx12-generic
   # The oldest glibc the binary runs on: RHEL 8 and its rebuilds, Debian 10, Ubuntu 20.04.
   RELEASE_GLIBC: "2.28"
   # The linker that builds against that glibc, pinned (ziglang.org's index gives the sum).
@@ -76,7 +79,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential curl ca-certificates git pkg-config python3 xz-utils
+            build-essential curl ca-certificates git libxml2 pkg-config python3 xz-utils
 
       # The whole history: the tags, to refuse a version that has one.
       - uses: actions/checkout@v4
@@ -163,11 +166,16 @@ jobs:
           echo /opt/zig >> "$GITHUB_PATH"
           cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
 
+      # After the host tests, which open no GPU and need none of these kernels.
+      - name: AMD's compiler
+        run: tools/rocm-compiler.sh /opt/amd
+
       # Linked by zig against the glibc of RELEASE_GLIBC, so it runs on distributions older
-      # than this image's. The CUDA kernels and the shaders are built as everywhere.
+      # than this image's. The kernels and the shaders are built as everywhere.
       - name: Build
         run: |
-          ARES_CUDA_ARCHS="$RELEASE_CUDA_ARCHS" cargo zigbuild --release --locked \
+          ROCM_PATH=/opt/amd/opt/rocm ARES_HIP_ARCHS="$RELEASE_HIP_ARCHS" \
+            ARES_CUDA_ARCHS="$RELEASE_CUDA_ARCHS" cargo zigbuild --release --locked \
             -p ares-server --bin ares --target "x86_64-unknown-linux-gnu.$RELEASE_GLIBC"
 
       - name: Check the binary

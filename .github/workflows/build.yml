@@ -48,7 +48,7 @@ jobs:
       - name: Tests of the drafter converter
         run: python3 tools/test_dflash_gguf.py
 
-  # The three that build the kernels and shaders run side by side, each with a
+  # The three that build the CUDA kernels and shaders run side by side, each with a
   # cache of its own, so the slowest of them sets the time of a run.
   build:
     strategy:
@@ -142,3 +142,41 @@ jobs:
       - name: Disk
         if: always()
         run: df -h
+
+  # The kernels of AMD's cards from the same sources, by ROCm's compiler: no other task has it, so
+  # without this one a change for NVIDIA breaks them unseen. The CUDA kernels are the other tasks'.
+  amd-kernels:
+    name: AMD kernels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: mirror.gcr.io/nvidia/cuda@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: System packages
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential curl ca-certificates git libxml2 pkg-config python3
+
+      - uses: actions/checkout@v4
+
+      - name: Git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Rust
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: AMD's compiler
+        run: tools/rocm-compiler.sh /opt/amd
+
+      - name: Build
+        env:
+          ROCM_PATH: /opt/amd/opt/rocm
+          ARES_HIP_ARCHS: gfx10-3-generic,gfx11-generic,gfx12-generic
+          ARES_CUDA_ARCHS: "89"
+        run: cargo build -p ares-cuda
