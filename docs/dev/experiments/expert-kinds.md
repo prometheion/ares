@@ -95,9 +95,20 @@ gate and up are IQ3_S in 18 layers of 41:
 | Writing behind the first prompt, of 32K | 77.5 | 78.4 | 76.1 | 77.6 |
 
 **Behind the first prompt after the load** one card writes 1 to 2.5 % slower and two cards 1.6 % faster.
-A server writes a text of its own in each run there, while the experts still come back into VRAM. On
-one text for both builds (`qwen4exp_run --decode-at 1000,32000`, 256 steps, four rounds in turn, the
-5060 Ti) a step takes 11.04 ms on both behind 1000 tokens, and 10.12 and 10.14 ms behind 32 000.
+A server writes a text of its own in each run there, while the experts still come back into VRAM. So
+one text for both builds, `qwen4exp_run --decode-at`, 256 steps, in turn and exclusive, the mean of
+the rounds in ms a step:
+
+| | dev/0.2 | branch |
+| --- | ---: | ---: |
+| 5060 Ti, behind 1000 tokens, four rounds | 11.04 | 11.04 |
+| Behind 32 000 | 10.12 | 10.14 |
+| RTX 4070, behind 32 000, four rounds | 9.12 | 9.00 |
+| Behind 1000, cold tiers, five rounds | 9.75 | 9.92 |
+| The steps among those in which no expert was missing (median) | 7.99 | 8.00 |
+| Experts missing a step | 1.9 to 2.5 | 1.6 to 3.1 |
+
+What moves is how many experts a cold run misses, not what a step takes.
 
 The logits of 128 rows behind 33 000 tokens and 64 greedy tokens are those of
 dev/0.2, bit for bit, on the 5060 Ti and on the 4070; so are 49 rows of short steps and draft windows
