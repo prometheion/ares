@@ -10,7 +10,8 @@
 //! that), or the chain of separate kernels (`stream_norm`, the products, `squash`, `mix_quant`).
 //! A backend can have that chain's pointwise kernels in the forms the products read and write,
 //! each with what comes before it (`wide_read`, `wide_squash`, `wide_mix`, where
-//! [`MixerKernels::reads_wide`] says so). Both backends have the pointwise kernels with CUDA's
+//! [`MixerKernels::reads_wide`] says so), and the last of them in one launch with the product of
+//! `up` (`wide_up_mix`, where [`MixerKernels::mixes_in_up`] says so). Both backends have the pointwise kernels with CUDA's
 //! arguments; the exchange needs a route into the peer's memory that a kernel writes and polls,
 //! which Vulkan does not have, so it refuses by name there.
 

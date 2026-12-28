@@ -22,8 +22,9 @@
 //! ([`Mixer::chain_read`]), whose three products are the pipeline's (the exact products of its
 //! matrices, a wide step's tile kernels). For the rows of a prompt a backend can have a shorter
 //! chain ([`Mixer::wide_read`], [`ares_gpu::MixerKernels::reads_wide`]), whose kernels compute
-//! `inject xn` themselves and leave each product its input as f16 activations. The residual's
-//! buffers, the scratch, which way a step reads and the exchange with a peer are the pipeline's;
+//! `inject xn` themselves and leave each product its input as f16 activations; where the last of
+//! them multiplies `up` as well ([`ares_gpu::MixerKernels::mixes_in_up`]), the gate stays in its
+//! registers. The residual's buffers, the scratch, which way a step reads and the exchange with a peer are the pipeline's;
 //! the order of the launches and their arguments are the block's.
 
 use ares_gpu::{Departures, DevicePtr, Gpu, MixerKernels, MixerMatrix, ReadWrite};
